@@ -76,7 +76,7 @@ enum Command {
         #[arg(long, default_value = "1024")]
         disk_reserve_mib: u64,
         /// Maximum number of concurrent namespace, TAP, and firewall setups.
-        #[arg(long, default_value = "16")]
+        #[arg(long, default_value = "8")]
         network_setup_concurrency: NonZeroUsize,
         #[arg(long, default_value = "/usr/local/bin/jailer")]
         jailer: PathBuf,
