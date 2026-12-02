@@ -13,23 +13,27 @@ use uuid::Uuid;
 
 pub const SNAPSHOT_FORMAT_VERSION: &str = "v0";
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct Capabilities {
     pub pause: bool,
     pub snapshots: bool,
+    pub vmm_version: String,
+    pub cpu_model: String,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct PreparedImage {
     pub image_ref: String,
     pub kernel_ref: String,
     pub kernel_args: Vec<String>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct MachineConfig {
     pub image: PreparedImage,
     pub resources: Resources,
+    pub egress: pp_profile::Egress,
+    pub readiness: Vec<pp_profile::ReadinessCheck>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -58,6 +62,8 @@ pub enum VmmError {
     SnapshotNotFound(Uuid),
     #[error("snapshot {0} is incompatible with this driver")]
     IncompatibleSnapshot(Uuid),
+    #[error("guest operations are unavailable")]
+    GuestUnavailable,
     #[error("{0}")]
     Driver(String),
 }
@@ -75,4 +81,11 @@ pub trait Vmm: Send {
     fn restore(&mut self, id: Uuid, snapshot: &Snapshot) -> Result<(), VmmError>;
     fn stop(&mut self, id: Uuid) -> Result<(), VmmError>;
     fn destroy(&mut self, id: Uuid) -> Result<(), VmmError>;
+    fn guest(
+        &mut self,
+        _id: Uuid,
+        _request: pp_guest::Request,
+    ) -> Result<pp_guest::Reply, VmmError> {
+        Err(VmmError::GuestUnavailable)
+    }
 }

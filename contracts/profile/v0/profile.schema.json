@@ -97,7 +97,7 @@
       "type": "object",
       "properties": {
         "host": {
-          "description": "Exact hostname or IP address.",
+          "description": "Exact hostname, IP address, or IP CIDR.",
           "type": "string",
           "minLength": 1
         },

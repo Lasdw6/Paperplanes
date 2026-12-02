@@ -62,6 +62,8 @@ impl Vmm for FakeVmm {
         Capabilities {
             pause: true,
             snapshots: true,
+            vmm_version: env!("CARGO_PKG_VERSION").into(),
+            cpu_model: "fake".into(),
         }
     }
 
@@ -166,6 +168,8 @@ mod tests {
             &MachineConfig {
                 image,
                 resources: profile.resources,
+                egress: profile.egress,
+                readiness: profile.readiness,
             },
         )
         .unwrap();

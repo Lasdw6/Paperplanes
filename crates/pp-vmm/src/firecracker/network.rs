@@ -1,0 +1,266 @@
+use pp_profile::Egress;
+use std::{
+    fs,
+    io::{self, Write},
+    net::Ipv4Addr,
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+};
+use uuid::Uuid;
+
+pub const TAP: &str = "tap0";
+pub const GUEST_IP: &str = "172.30.0.2";
+const GATEWAY: &str = "172.30.0.1";
+const UPLINK: &str = "uplink";
+const TRANSIT_RANGE: &str = "198.18.0.0/15";
+
+pub struct Network {
+    namespace: String,
+    host_dev: String,
+    table: String,
+    host_ip: Ipv4Addr,
+    namespace_ip: Ipv4Addr,
+}
+
+impl Network {
+    pub fn new(id: Uuid, slot: u16) -> Self {
+        let short = id.simple().to_string();
+        let offset = slot * 4;
+        let [high, low] = offset.to_be_bytes();
+        Self {
+            namespace: format!("pp-{short}"),
+            host_dev: format!("ppv{slot:03x}{}", &short[..8]),
+            table: format!("pp_{short}"),
+            host_ip: Ipv4Addr::new(198, 18, high, low + 1),
+            namespace_ip: Ipv4Addr::new(198, 18, high, low + 2),
+        }
+    }
+
+    pub fn path(&self) -> PathBuf {
+        Path::new("/run/netns").join(&self.namespace)
+    }
+
+    pub fn boot_arg() -> String {
+        format!("ip={GUEST_IP}::{GATEWAY}:255.255.255.252:paperplanes:eth0:off")
+    }
+
+    pub fn create(&self, uid: u32, egress: &Egress) -> io::Result<()> {
+        let policy = namespace_policy(egress)?;
+        ip(&["netns", "add", &self.namespace])?;
+        ip(&[
+            "link",
+            "add",
+            &self.host_dev,
+            "type",
+            "veth",
+            "peer",
+            "name",
+            UPLINK,
+            "netns",
+            &self.namespace,
+        ])?;
+        self.ns(&[
+            "ip",
+            "tuntap",
+            "add",
+            "dev",
+            TAP,
+            "mode",
+            "tap",
+            "user",
+            &uid.to_string(),
+        ])?;
+        self.ns(&["ip", "addr", "add", &format!("{GATEWAY}/30"), "dev", TAP])?;
+        self.ns(&[
+            "ip",
+            "addr",
+            "add",
+            &format!("{}/30", self.namespace_ip),
+            "dev",
+            UPLINK,
+        ])?;
+        ip(&[
+            "addr",
+            "add",
+            &format!("{}/30", self.host_ip),
+            "dev",
+            &self.host_dev,
+        ])?;
+        let dev = &self.host_dev;
+        let table = &self.table;
+        let addr = self.namespace_ip;
+        let root_policy = format!(
+            r#"
+table inet {table} {{
+    chain input {{
+        type filter hook input priority -10; policy accept;
+        iifname "{dev}" drop
+    }}
+    chain forward {{
+        type filter hook forward priority -10; policy accept;
+        iifname "{dev}" oifname "ppv*" drop
+        iifname "{dev}" ip daddr 169.254.0.0/16 drop
+        iifname "{dev}" ip daddr {TRANSIT_RANGE} drop
+        iifname "{dev}" ip saddr {addr} ct state {{ new, established }} accept
+        iifname "{dev}" drop
+        oifname "{dev}" ip daddr {addr} ct state {{ established, related }} accept
+        oifname "{dev}" drop
+    }}
+}}
+table ip {table} {{
+    chain nat {{
+        type nat hook postrouting priority srcnat; policy accept;
+        iifname "{dev}" ip saddr {addr} masquerade
+    }}
+}}
+"#
+        );
+        nft(&mut Command::new("nft"), &root_policy)?;
+        let mut ns_nft = Command::new("ip");
+        ns_nft.args(["netns", "exec", &self.namespace, "nft"]);
+        nft(&mut ns_nft, &policy)?;
+        for dev in ["lo", TAP, UPLINK] {
+            self.ns(&["ip", "link", "set", "dev", dev, "up"])?;
+        }
+        ip(&["link", "set", "dev", &self.host_dev, "up"])?;
+        self.ns(&[
+            "ip",
+            "route",
+            "add",
+            "default",
+            "via",
+            &self.host_ip.to_string(),
+        ])?;
+        self.ns(&["sysctl", "-qw", "net.ipv4.ip_forward=1"])
+    }
+
+    pub fn remove(&self) -> io::Result<()> {
+        // A missing link or namespace also occurs when the node restarts after host boot.
+        let mut error = None;
+        if Path::new("/sys/class/net").join(&self.host_dev).exists() {
+            error = ip(&["link", "del", &self.host_dev]).err();
+        }
+        if self.path().exists()
+            && let Err(failure) = ip(&["netns", "del", &self.namespace])
+        {
+            error.get_or_insert(failure);
+        }
+        match output(Command::new("nft").args(["list", "tables"])) {
+            Ok(tables) => {
+                let tables = String::from_utf8_lossy(&tables);
+                for family in ["inet", "ip"] {
+                    if tables
+                        .lines()
+                        .any(|line| line == format!("table {family} {}", self.table))
+                        && let Err(failure) = output(Command::new("nft").args([
+                            "delete",
+                            "table",
+                            family,
+                            &self.table,
+                        ]))
+                    {
+                        error.get_or_insert(failure);
+                    }
+                }
+            }
+            Err(failure) => {
+                error.get_or_insert(failure);
+            }
+        }
+        error.map_or(Ok(()), Err)
+    }
+
+    pub fn host_forwarding() -> io::Result<()> {
+        if fs::read_to_string("/proc/sys/net/ipv4/ip_forward")?.trim() != "1" {
+            return Err(io::Error::other(
+                "enable host net.ipv4.ip_forward before running the node",
+            ));
+        }
+        Ok(())
+    }
+
+    fn ns(&self, args: &[&str]) -> io::Result<()> {
+        output(
+            Command::new("ip")
+                .args(["netns", "exec", &self.namespace])
+                .args(args),
+        )
+        .map(drop)
+    }
+}
+
+fn namespace_policy(egress: &Egress) -> io::Result<String> {
+    use std::fmt::Write as _;
+    let mut rules = String::new();
+    for rule in &egress.allowlist {
+        let (address, prefix) = match rule.host.split_once('/') {
+            Some((ip, prefix)) => (ip, prefix.parse::<u8>().ok().filter(|prefix| *prefix <= 32)),
+            None => (rule.host.as_str(), Some(32)),
+        };
+        let (Ok(address), Some(prefix)) = (address.parse::<Ipv4Addr>(), prefix) else {
+            return Err(io::Error::other(
+                "Firecracker egress rules require an IPv4 address or CIDR",
+            ));
+        };
+        writeln!(rules, r#"        iifname "{TAP}" oifname "{UPLINK}" ip saddr {GUEST_IP} ip daddr {address}/{prefix} tcp dport {} ct state {{ new, established }} accept"#, rule.port)
+            .expect("writing to a string succeeds");
+    }
+    Ok(format!(
+        r#"
+table inet paperplanes {{
+    chain input {{
+        type filter hook input priority filter; policy drop;
+    }}
+    chain forward {{
+        type filter hook forward priority filter; policy drop;
+        iifname "{TAP}" ip daddr 169.254.0.0/16 drop
+        iifname "{TAP}" ip daddr {TRANSIT_RANGE} drop
+{rules}
+        iifname "{UPLINK}" oifname "{TAP}" ip daddr {GUEST_IP} ct state {{ established, related }} accept
+    }}
+}}
+table ip paperplanes {{
+    chain nat {{
+        type nat hook postrouting priority srcnat; policy accept;
+        oifname "{UPLINK}" ip saddr {GUEST_IP} masquerade
+    }}
+}}
+"#
+    ))
+}
+
+fn ip(args: &[&str]) -> io::Result<()> {
+    output(Command::new("ip").args(args)).map(drop)
+}
+
+fn nft(command: &mut Command, rules: &str) -> io::Result<()> {
+    let mut child = command
+        .args(["-f", "-"])
+        .stdin(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let result = child
+        .stdin
+        .take()
+        .expect("nft stdin is piped")
+        .write_all(rules.as_bytes());
+    let output = child.wait_with_output()?;
+    if !output.status.success() {
+        return Err(io::Error::other(format!(
+            "nft: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+    result
+}
+
+pub fn output(command: &mut Command) -> io::Result<Vec<u8>> {
+    let output = command.output()?;
+    if output.status.success() {
+        return Ok(output.stdout);
+    }
+    Err(io::Error::other(format!(
+        "{command:?}: {}",
+        String::from_utf8_lossy(&output.stderr).trim()
+    )))
+}

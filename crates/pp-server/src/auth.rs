@@ -1,35 +1,119 @@
 use crate::http_error::HttpError;
 use axum::{
     extract::{Request, State},
-    http::{StatusCode, header},
+    http::{HeaderMap, Method, StatusCode, header},
     middleware::Next,
     response::Response,
 };
 use pp_api::ErrorCode;
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
 use std::sync::Arc;
 use subtle::ConstantTimeEq;
 use thiserror::Error;
 
 #[derive(Clone)]
-pub struct RuntimeToken(Arc<str>);
+pub struct RuntimeToken(Arc<[ScopedToken]>);
+
+#[derive(Clone, Copy, Deserialize, PartialEq, PartialOrd)]
+#[serde(rename_all = "snake_case")]
+enum Scope {
+    Read,
+    Operate,
+    Admin,
+}
+
+struct ScopedToken {
+    digest: [u8; 32],
+    scope: Scope,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TokenEntry {
+    sha256: String,
+    scope: Scope,
+}
 
 #[derive(Debug, Error)]
-#[error("runtime token must be a nonempty bearer token")]
+#[error("expected a nonempty JSON array of unique SHA-256 token hashes and scopes")]
 pub struct InvalidToken;
 
 impl RuntimeToken {
+    /// Constructs an administrator credential for embedding and contract tests.
     pub fn new(value: &str) -> Result<Self, InvalidToken> {
         let value = value.trim_end_matches(['\r', '\n']);
-        let prefix = value.trim_end_matches('=');
-        if prefix.is_empty()
-            || !prefix
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || b"-._~+/".contains(&byte))
-        {
+        if !valid_bearer(value) {
             return Err(InvalidToken);
         }
-        Ok(Self(value.into()))
+        Ok(Self(Arc::from([ScopedToken {
+            digest: Sha256::digest(value).into(),
+            scope: Scope::Admin,
+        }])))
     }
+
+    pub fn from_hash_file(value: &str) -> Result<Self, InvalidToken> {
+        let entries: Vec<TokenEntry> = serde_json::from_str(value).map_err(|_| InvalidToken)?;
+        let mut tokens: Vec<ScopedToken> = Vec::new();
+        for entry in entries {
+            let digest = decode_hash(&entry.sha256).ok_or(InvalidToken)?;
+            if tokens.iter().any(|token| token.digest == digest) {
+                return Err(InvalidToken);
+            }
+            tokens.push(ScopedToken {
+                digest,
+                scope: entry.scope,
+            });
+        }
+        if tokens.is_empty() {
+            return Err(InvalidToken);
+        }
+        Ok(Self(tokens.into()))
+    }
+
+    fn scope(&self, headers: &HeaderMap) -> Option<Scope> {
+        let digest = Sha256::digest(bearer(headers)?);
+        let mut scope = None;
+        for token in self.0.iter() {
+            if bool::from(token.digest.ct_eq(digest.as_slice())) {
+                scope = Some(token.scope);
+            }
+        }
+        scope
+    }
+
+    pub(crate) fn permits_admin(&self, headers: &HeaderMap) -> bool {
+        self.scope(headers) == Some(Scope::Admin)
+    }
+}
+
+fn decode_hash(value: &str) -> Option<[u8; 32]> {
+    let bytes = value.as_bytes();
+    if bytes.len() != 64 {
+        return None;
+    }
+    let mut digest = [0; 32];
+    for (byte, pair) in digest.iter_mut().zip(bytes.chunks_exact(2)) {
+        *byte =
+            ((pair[0] as char).to_digit(16)? as u8) << 4 | (pair[1] as char).to_digit(16)? as u8;
+    }
+    Some(digest)
+}
+
+fn valid_bearer(value: &str) -> bool {
+    let prefix = value.trim_end_matches('=');
+    !prefix.is_empty()
+        && prefix
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"-._~+/".contains(&byte))
+}
+
+fn bearer(headers: &HeaderMap) -> Option<&str> {
+    let mut auth = headers.get_all(header::AUTHORIZATION).iter();
+    let (scheme, token) = auth.next()?.to_str().ok()?.split_once(' ')?;
+    let token = token.trim_start_matches(' ');
+    (auth.next().is_none() && scheme.eq_ignore_ascii_case("Bearer") && valid_bearer(token))
+        .then_some(token)
 }
 
 pub(crate) async fn require_bearer(
@@ -37,21 +121,32 @@ pub(crate) async fn require_bearer(
     request: Request,
     next: Next,
 ) -> Result<Response, HttpError> {
-    let mut auth = request.headers().get_all(header::AUTHORIZATION).iter();
-    let token = auth
-        .next()
-        .and_then(|header| header.to_str().ok())
-        .and_then(|value| value.split_once(' '))
-        .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("Bearer"))
-        .map(|(_, token)| token.trim_start_matches(' '));
-    if auth.next().is_none()
-        && token.is_some_and(|token| bool::from(token.as_bytes().ct_eq(expected.0.as_bytes())))
-    {
-        return Ok(next.run(request).await);
+    let scope = expected.scope(request.headers()).ok_or_else(|| {
+        HttpError::new(
+            StatusCode::UNAUTHORIZED,
+            ErrorCode::Unauthorized,
+            "valid bearer token required",
+        )
+    })?;
+    let required = match *request.method() {
+        Method::DELETE => Scope::Admin,
+        Method::GET | Method::HEAD
+            if !request
+                .uri()
+                .path()
+                .strip_prefix("/v0/sandboxes/")
+                .is_some_and(|path| path.ends_with("/files")) =>
+        {
+            Scope::Read
+        }
+        _ => Scope::Operate,
+    };
+    if scope < required {
+        return Err(HttpError::new(
+            StatusCode::FORBIDDEN,
+            ErrorCode::Forbidden,
+            "insufficient token scope",
+        ));
     }
-    Err(HttpError::new(
-        StatusCode::UNAUTHORIZED,
-        ErrorCode::Unauthorized,
-        "valid bearer token required",
-    ))
+    Ok(next.run(request).await)
 }

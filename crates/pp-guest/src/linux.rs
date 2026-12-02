@@ -1,0 +1,317 @@
+use pp_api::{ExecRequest, ExecResult};
+use pp_guest::{FileData, MAX_EXEC_OUTPUT, MAX_FILE_BYTES, PORT, Reply, Request, exec_timeout};
+use std::{
+    ffi::CString,
+    fs::{self, File, OpenOptions},
+    io::{self, Read, Write},
+    mem,
+    os::{
+        fd::{AsRawFd, FromRawFd, OwnedFd},
+        unix::{
+            ffi::OsStrExt,
+            fs::OpenOptionsExt,
+            net::UnixStream,
+            process::{CommandExt, ExitStatusExt},
+        },
+    },
+    process::{Command, Stdio},
+    ptr, thread,
+    time::{Duration, Instant},
+};
+
+pub fn run() -> io::Result<()> {
+    if std::process::id() == 1 {
+        init()
+    } else {
+        listen()
+    }
+}
+
+fn init() -> io::Result<()> {
+    let shm_bytes = std::env::var("PP_SHM_MB")
+        .ok()
+        .and_then(|value| value.parse::<u32>().ok())
+        .map_or(64 * 1024 * 1024, |mib| {
+            (u64::from(mib) * 1024 * 1024).max(4096)
+        });
+    let shm_options = CString::new(format!("size={shm_bytes}")).expect("numeric mount option");
+    for (target, kind, flags, options) in [
+        (c"/proc", c"proc", 0, ptr::null()),
+        (c"/sys", c"sysfs", 0, ptr::null()),
+        (
+            c"/dev/shm",
+            c"tmpfs",
+            libc::MS_NODEV | libc::MS_NOSUID,
+            shm_options.as_ptr().cast(),
+        ),
+    ] {
+        fs::create_dir_all(std::ffi::OsStr::from_bytes(target.to_bytes()))?;
+        // The boot image provides these directories and the flags are Linux mount flags.
+        if unsafe {
+            libc::mount(
+                kind.as_ptr(),
+                target.as_ptr(),
+                kind.as_ptr(),
+                flags,
+                options,
+            )
+        } < 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    loop {
+        let agent = Command::new("/sbin/pp-guest").spawn()?;
+        let agent_pid = agent.id() as i32;
+        loop {
+            // PID 1 adopts and reaps guest descendants, including the agent itself.
+            let pid = unsafe { libc::waitpid(-1, ptr::null_mut(), 0) };
+            if pid == agent_pid {
+                break;
+            }
+            if pid < 0 && io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        thread::sleep(Duration::from_millis(250));
+    }
+}
+
+fn listen() -> io::Result<()> {
+    // The listener owns the descriptor and accepts only the hypervisor's host CID.
+    let socket = unsafe { libc::socket(libc::AF_VSOCK, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
+    if socket < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let socket = unsafe { OwnedFd::from_raw_fd(socket) };
+    let mut address: libc::sockaddr_vm = unsafe { mem::zeroed() };
+    address.svm_family = libc::AF_VSOCK as libc::sa_family_t;
+    address.svm_cid = libc::VMADDR_CID_ANY;
+    address.svm_port = PORT;
+    let address_len = mem::size_of_val(&address) as libc::socklen_t;
+    if unsafe {
+        libc::bind(
+            socket.as_raw_fd(),
+            ptr::from_ref(&address).cast(),
+            address_len,
+        )
+    } < 0
+        || unsafe { libc::listen(socket.as_raw_fd(), 32) } < 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    loop {
+        let mut length = address_len;
+        let fd = unsafe {
+            libc::accept4(
+                socket.as_raw_fd(),
+                ptr::from_mut(&mut address).cast(),
+                &mut length,
+                libc::SOCK_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(error);
+        }
+        // UnixStream's I/O and timeout methods operate directly on SOCK_STREAM descriptors.
+        let mut stream = unsafe { UnixStream::from_raw_fd(fd) };
+        if address.svm_cid != libc::VMADDR_CID_HOST {
+            continue;
+        }
+        stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+        stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+        if let Ok(request) = pp_guest::read_frame(&mut stream) {
+            let reply = handle(request);
+            let _ = pp_guest::write_frame(&mut stream, &reply);
+        }
+    }
+}
+
+fn handle(request: Request) -> Reply {
+    let result = match request {
+        Request::Health => Ok(Reply::Ok),
+        Request::Exec(request) => exec(request).map(Reply::Exec),
+        Request::Read { path } => read(&path).map(|bytes| Reply::File(FileData::encode(&bytes))),
+        Request::Write { path, data } => data
+            .decode()
+            .and_then(|bytes| write(&path, &bytes))
+            .map(|()| Reply::Ok),
+        Request::SetClock { unix_ns } => set_clock(unix_ns).map(|()| Reply::Ok),
+    };
+    result.unwrap_or_else(|error| match error.kind() {
+        io::ErrorKind::NotFound => Reply::NotFound,
+        io::ErrorKind::InvalidInput | io::ErrorKind::InvalidData => Reply::Invalid,
+        _ => Reply::Failed,
+    })
+}
+
+fn set_clock(unix_ns: u64) -> io::Result<()> {
+    let time = libc::timespec {
+        tv_sec: (unix_ns / 1_000_000_000)
+            .try_into()
+            .map_err(io::Error::other)?,
+        tv_nsec: (unix_ns % 1_000_000_000) as libc::c_long,
+    };
+    if unsafe { libc::clock_settime(libc::CLOCK_REALTIME, &time) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn check_path(path: &str) -> io::Result<()> {
+    if !path.starts_with('/') || path.contains('\0') {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    Ok(())
+}
+
+fn read(path: &str) -> io::Result<Vec<u8>> {
+    check_path(path)?;
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let mut bytes = Vec::new();
+    file.take((MAX_FILE_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > MAX_FILE_BYTES {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    Ok(bytes)
+}
+
+fn write(path: &str, bytes: &[u8]) -> io::Result<()> {
+    check_path(path)?;
+    let mut file: File = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .custom_flags(libc::O_NONBLOCK)
+        .mode(0o600)
+        .open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    file.set_len(0)?;
+    file.write_all(bytes)?;
+    file.sync_all()
+}
+
+fn exec(request: ExecRequest) -> io::Result<ExecResult> {
+    let (program, args) = request
+        .argv
+        .split_first()
+        .ok_or(io::ErrorKind::InvalidInput)?;
+    let timeout = Duration::from_millis(exec_timeout(&request).into());
+    let mut child = match Command::new(program)
+        .args(args)
+        .env_clear()
+        .env(
+            "PATH",
+            "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+        )
+        .env("HOME", "/root")
+        .env("LANG", "C.UTF-8")
+        .current_dir("/root")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .process_group(0)
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(error)
+            if error.kind() == io::ErrorKind::NotFound
+                || error.kind() == io::ErrorKind::PermissionDenied =>
+        {
+            return Ok(ExecResult {
+                exit_code: if error.kind() == io::ErrorKind::NotFound {
+                    127
+                } else {
+                    126
+                },
+                stdout: String::new(),
+                stderr: error.to_string(),
+            });
+        }
+        Err(error) => return Err(error),
+    };
+    let mut stdout = Output::new(child.stdout.take().expect("stdout is piped"));
+    let mut stderr = Output::new(child.stderr.take().expect("stderr is piped"));
+    let deadline = Instant::now() + timeout;
+    let result = (|| -> io::Result<Option<i32>> {
+        stdout.nonblocking()?;
+        stderr.nonblocking()?;
+        loop {
+            stdout.drain()?;
+            stderr.drain()?;
+            if let Some(status) = child.try_wait()? {
+                stdout.drain()?;
+                stderr.drain()?;
+                return Ok(Some(
+                    status
+                        .code()
+                        .unwrap_or_else(|| 128 + status.signal().unwrap_or(0)),
+                ));
+            }
+            if Instant::now() >= deadline {
+                return Ok(None);
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+    })();
+    if !matches!(result, Ok(Some(_))) {
+        // The child is placed in its own group so command descendants receive the timeout signal.
+        unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
+        let _ = child.wait();
+    }
+    Ok(ExecResult {
+        exit_code: result?.unwrap_or(124),
+        stdout: String::from_utf8_lossy(&stdout.bytes).into_owned(),
+        stderr: String::from_utf8_lossy(&stderr.bytes).into_owned(),
+    })
+}
+
+struct Output<T> {
+    pipe: T,
+    bytes: Vec<u8>,
+}
+
+impl<T: Read + AsRawFd> Output<T> {
+    fn new(pipe: T) -> Self {
+        Self {
+            pipe,
+            bytes: Vec::new(),
+        }
+    }
+
+    fn nonblocking(&self) -> io::Result<()> {
+        if unsafe { libc::fcntl(self.pipe.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    fn drain(&mut self) -> io::Result<()> {
+        let mut buffer = [0; 8192];
+        for _ in 0..16 {
+            match self.pipe.read(&mut buffer) {
+                Ok(0) => break,
+                Ok(count) => {
+                    let retained = count.min(MAX_EXEC_OUTPUT - self.bytes.len());
+                    self.bytes.extend_from_slice(&buffer[..retained]);
+                }
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
+    }
+}

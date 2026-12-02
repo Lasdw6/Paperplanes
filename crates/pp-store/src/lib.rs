@@ -1,14 +1,19 @@
 //! SQLite persistence for the self-hosted runtime.
 
-use pp_api::{Node, NodeState, ProfileInfo, Sandbox, SandboxState, Template};
+use pp_api::{
+    CapacityDetails, CapacityScope, Node, NodeState, ProfileInfo, Sandbox, SandboxState, Template,
+};
 use pp_profile::Profile;
-use rusqlite::{Connection, OptionalExtension, Params, Row, params, types::Type};
+use rusqlite::{
+    Connection, OptionalExtension, Params, Row, TransactionBehavior, params, types::Type,
+};
 use std::fs::{File, OpenOptions};
 use std::path::Path;
 use thiserror::Error;
 use uuid::Uuid;
 
-const SCHEMA_VERSION: u32 = 1;
+const SCHEMA_VERSION: u32 = 2;
+const IDEMPOTENCY_TTL_MS: u64 = 24 * 60 * 60 * 1_000;
 const SANDBOX_COLUMNS: &str = "id, profile_id, template_id, node_id, state, labels, created_at_ms";
 
 #[derive(Debug, Error)]
@@ -29,6 +34,16 @@ pub enum StoreError {
     Timestamp,
     #[error("sandbox {0} is missing or already deleted")]
     SandboxMissing(Uuid),
+    #[error("sandbox capacity reached")]
+    Capacity(CapacityDetails),
+}
+
+pub enum Reservation {
+    New,
+    Replay(Sandbox),
+    Pending,
+    KeyConflict,
+    UnknownProfile,
 }
 
 pub struct Store {
@@ -63,9 +78,12 @@ impl Store {
         db.pragma_update(None, "foreign_keys", true)?;
         let version = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
         match version {
-            0 => {
+            0 | 1 => {
                 let tx = db.transaction()?;
-                tx.execute_batch(include_str!("../migrations/0001_initial.sql"))?;
+                if version == 0 {
+                    tx.execute_batch(include_str!("../migrations/0001_initial.sql"))?;
+                }
+                tx.execute_batch(include_str!("../migrations/0002_admission.sql"))?;
                 tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
                 tx.commit()?;
             }
@@ -176,12 +194,76 @@ impl Store {
         )
     }
 
-    pub fn insert_sandbox(&self, sandbox: &Sandbox, key: Option<&str>) -> Result<(), StoreError> {
-        self.db.execute(
+    pub fn reserve_sandbox(
+        &mut self,
+        sandbox: &Sandbox,
+        key: Option<&str>,
+        max_per_node: Option<u32>,
+        max_sandboxes: u32,
+    ) -> Result<Reservation, StoreError> {
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        expire_keys(&tx, &self.account_id, sandbox.created_at_ms)?;
+        if let Some(key) = key {
+            let previous = tx
+                .query_row(
+                    &format!(
+                        "SELECT {SANDBOX_COLUMNS}, ready FROM sandboxes
+                     WHERE account_id = ?1 AND idempotency_key = ?2"
+                    ),
+                    params![self.account_id, key],
+                    |row| Ok((sandbox_row(row)?, row.get::<_, bool>(7)?)),
+                )
+                .optional()?;
+            if let Some((mut original, ready)) = previous {
+                tx.commit()?;
+                if original.profile_id != sandbox.profile_id || original.labels != sandbox.labels {
+                    return Ok(Reservation::KeyConflict);
+                }
+                original.state = SandboxState::Running;
+                return Ok(if ready {
+                    Reservation::Replay(original)
+                } else {
+                    Reservation::Pending
+                });
+            }
+        }
+        let Some(max_per_node) = max_per_node else {
+            tx.commit()?;
+            return Ok(Reservation::UnknownProfile);
+        };
+        let (total, on_node): (u32, u32) = tx.query_row(
+            "SELECT count(*), count(*) FILTER (
+                 WHERE account_id = ?1 AND node_id = ?2 AND profile_id = ?3
+             ) FROM sandboxes WHERE deleted = 0",
+            params![self.account_id, sandbox.node_id, sandbox.profile_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        let capacity = if total >= max_sandboxes {
+            Some(CapacityDetails {
+                scope: CapacityScope::Server,
+                limit: max_sandboxes,
+                current: total,
+            })
+        } else if on_node >= max_per_node {
+            Some(CapacityDetails {
+                scope: CapacityScope::Profile,
+                limit: max_per_node,
+                current: on_node,
+            })
+        } else {
+            None
+        };
+        if let Some(details) = capacity {
+            tx.commit()?;
+            return Err(StoreError::Capacity(details));
+        }
+        tx.execute(
             "INSERT INTO sandboxes (
                 account_id, id, profile_id, template_id, node_id, state, labels, created_at_ms,
-                idempotency_key
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                idempotency_key, ready
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0)",
             params![
                 self.account_id,
                 sandbox.id,
@@ -194,6 +276,35 @@ impl Store {
                 key,
             ],
         )?;
+        tx.commit()?;
+        Ok(Reservation::New)
+    }
+
+    pub fn finish_reservation(&self, id: Uuid) -> Result<(), StoreError> {
+        self.update_sandbox(
+            id,
+            "UPDATE sandboxes SET ready = 1 WHERE account_id = ?1 AND id = ?2 AND ready = 0",
+            params![self.account_id, id],
+        )
+    }
+
+    pub fn cancel_reservation(&self, id: Uuid) -> Result<(), StoreError> {
+        self.update_sandbox(
+            id,
+            "DELETE FROM sandboxes WHERE account_id = ?1 AND id = ?2 AND ready = 0",
+            params![self.account_id, id],
+        )
+    }
+
+    pub fn pending_sandboxes(&self) -> Result<Vec<Sandbox>, StoreError> {
+        self.list(
+            &format!("SELECT {SANDBOX_COLUMNS} FROM sandboxes WHERE account_id = ?1 AND ready = 0"),
+            sandbox_row,
+        )
+    }
+
+    pub fn purge_expired_keys(&self, now_ms: u64) -> Result<(), StoreError> {
+        expire_keys(&self.db, &self.account_id, now_ms)?;
         Ok(())
     }
 
@@ -201,7 +312,7 @@ impl Store {
         self.list(
             &format!(
                 "SELECT {SANDBOX_COLUMNS} FROM sandboxes
-                      WHERE account_id = ?1 AND deleted = 0 ORDER BY created_at_ms, id"
+                      WHERE account_id = ?1 AND deleted = 0 AND ready = 1 ORDER BY created_at_ms, id"
             ),
             sandbox_row,
         )
@@ -212,21 +323,10 @@ impl Store {
         self.find(
             &format!(
                 "SELECT {SANDBOX_COLUMNS}, deleted FROM sandboxes
-                      WHERE account_id = ?1 AND id = ?2"
+                      WHERE account_id = ?1 AND id = ?2 AND ready = 1"
             ),
             id,
             |row| Ok((sandbox_row(row)?, row.get(7)?)),
-        )
-    }
-
-    pub fn sandbox_by_idempotency_key(&self, key: &str) -> Result<Option<Sandbox>, StoreError> {
-        self.find(
-            &format!(
-                "SELECT {SANDBOX_COLUMNS} FROM sandboxes
-                      WHERE account_id = ?1 AND idempotency_key = ?2"
-            ),
-            key,
-            sandbox_row,
         )
     }
 
@@ -274,6 +374,20 @@ impl Store {
         let rows = statement.query_map([&self.account_id], map)?;
         Ok(rows.collect::<Result<_, _>>()?)
     }
+}
+
+fn expire_keys(db: &Connection, account_id: &str, now_ms: u64) -> Result<(), StoreError> {
+    if let Some(cutoff) = now_ms.checked_sub(IDEMPOTENCY_TTL_MS) {
+        db.execute(
+            "UPDATE sandboxes SET idempotency_key = NULL
+             WHERE account_id = ?1 AND idempotency_key IS NOT NULL AND created_at_ms <= ?2",
+            params![
+                account_id,
+                i64::try_from(cutoff).map_err(|_| StoreError::Timestamp)?
+            ],
+        )?;
+    }
+    Ok(())
 }
 
 fn sandbox_state_name(state: SandboxState) -> &'static str {
@@ -326,4 +440,51 @@ fn node_row(row: &Row<'_>) -> rusqlite::Result<Node> {
         state: NodeState::Ready,
         protocol_version: row.get(1)?,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn idempotency_key_replays_including_deleted_rows_until_24_hours() {
+        let mut store = Store::in_memory("ttl").unwrap();
+        let profile = pp_profile::built_in_profiles().unwrap().remove(0);
+        let node = Node {
+            id: "node".into(),
+            protocol_version: pp_api::NODE_PROTOCOL_VERSION.into(),
+            state: NodeState::Ready,
+        };
+        let original = Sandbox {
+            id: Uuid::new_v4(),
+            profile_id: profile.id.clone(),
+            template_id: profile.id.clone(),
+            node_id: node.id.clone(),
+            state: SandboxState::Running,
+            labels: Default::default(),
+            created_at_ms: IDEMPOTENCY_TTL_MS,
+        };
+        store.register_catalog(&[profile], &node).unwrap();
+        let mut reserve =
+            |sandbox: &Sandbox| store.reserve_sandbox(sandbox, Some("key"), Some(10), 10);
+        assert!(matches!(reserve(&original).unwrap(), Reservation::New));
+        store.finish_reservation(original.id).unwrap();
+        store.mark_sandbox_deleted(original.id).unwrap();
+        let mut retry = Sandbox {
+            id: Uuid::new_v4(),
+            created_at_ms: original.created_at_ms + IDEMPOTENCY_TTL_MS - 1,
+            ..original.clone()
+        };
+        assert!(matches!(
+            store.reserve_sandbox(&retry, Some("key"), Some(10), 10).unwrap(),
+            Reservation::Replay(sandbox) if sandbox == original
+        ));
+        retry.created_at_ms += 1;
+        assert!(matches!(
+            store
+                .reserve_sandbox(&retry, Some("key"), Some(10), 10)
+                .unwrap(),
+            Reservation::New
+        ));
+    }
 }

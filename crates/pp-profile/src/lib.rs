@@ -116,7 +116,7 @@ pub enum EgressMode {
 #[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct EgressRule {
-    /// Exact hostname or IP address.
+    /// Exact hostname, IP address, or IP CIDR.
     #[schemars(length(min = 1))]
     pub host: String,
     /// Destination TCP port.
@@ -168,7 +168,7 @@ impl Profile {
             .any(|rule| !valid_host(&rule.host))
         {
             return Err(ValidationError(
-                "egress hosts must be exact hostnames or IP addresses",
+                "egress hosts must be exact hostnames, IP addresses, or IP CIDRs",
             ));
         }
         Ok(())
@@ -176,6 +176,13 @@ impl Profile {
 }
 
 fn valid_host(host: &str) -> bool {
+    if let Some((host, prefix)) = host.split_once('/') {
+        return match (host.parse::<IpAddr>(), prefix.parse::<u8>()) {
+            (Ok(IpAddr::V4(_)), Ok(prefix)) => prefix <= 32,
+            (Ok(IpAddr::V6(_)), Ok(prefix)) => prefix <= 128,
+            _ => false,
+        };
+    }
     host.parse::<IpAddr>().is_ok()
         || (host.len() <= 253
             && host.split('.').all(|label| {
