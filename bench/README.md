@@ -30,7 +30,8 @@ admission, node admission, disk staging, cgroup preparation, network setup,
 jailer spawn through Firecracker API readiness, Firecracker configuration
 and `InstanceStart`, and guest health and clock synchronization. The jailer's
 own cgroup setup falls inside jailer spawn. Kernel and guest initialization
-after `InstanceStart` fall inside guest readiness.
+after `InstanceStart` fall inside guest readiness. Disk staging and networking
+can overlap, so phase durations should be read individually.
 
 For a cold-cache run, sync and drop the kernel's page, dentry, and inode
 caches on the dedicated host immediately before launching the benchmark.

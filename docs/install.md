@@ -123,6 +123,9 @@ Each sandbox has a cgroup v2 CPU quota matching its vCPUs and a memory limit
 that includes monitor overhead and 512 MiB for host-side disk writeback.
 The block device limits bandwidth to 40 MiB/s so writes stay within that
 budget. Each VM accepts one in-flight guest request.
+The bundled guest signals readiness over vsock after it starts listening for
+commands. Images without guest protocol metadata use the health probe for
+compatibility.
 If the node restarts, it discards running and starting VMs, cleans up their
 resources and releases the slots. Completed snapshots persist.
 <code>ppr.ignore</code> is reserved for discovery and rejected on create.

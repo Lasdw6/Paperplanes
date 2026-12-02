@@ -88,6 +88,7 @@ impl Vmm for FakeVmm {
             image_ref: guest.image_ref.clone(),
             kernel_ref: guest.kernel_ref.clone(),
             kernel_args: guest.kernel_args.clone(),
+            agent_protocol: 0,
         })
     }
 

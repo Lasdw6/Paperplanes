@@ -68,33 +68,10 @@ impl Network {
             "netns",
             &self.namespace,
         ])?;
-        self.ns(&[
-            "ip",
-            "tuntap",
-            "add",
-            "dev",
-            self.tap(),
-            "mode",
-            "tap",
-            "user",
-            &uid.to_string(),
-        ])?;
-        self.ns(&[
-            "ip",
-            "addr",
-            "add",
-            &format!("{GATEWAY}/30"),
-            "dev",
-            self.tap(),
-        ])?;
-        self.ns(&[
-            "ip",
-            "addr",
-            "add",
-            &format!("{}/30", self.namespace_ip),
-            "dev",
-            UPLINK,
-        ])?;
+        self.ns_batch(&format!(
+            "tuntap add dev {} mode tap user {uid}\naddr add {GATEWAY}/30 dev {}\naddr add {}/30 dev {UPLINK}\n",
+            self.tap(), self.tap(), self.namespace_ip,
+        ))?;
         ip(&[
             "addr",
             "add",
@@ -135,18 +112,11 @@ table ip {table} {{
         let mut ns_nft = Command::new("ip");
         ns_nft.args(["netns", "exec", &self.namespace, "nft"]);
         nft(&mut ns_nft, &policy)?;
-        for dev in ["lo", self.tap(), UPLINK] {
-            self.ns(&["ip", "link", "set", "dev", dev, "up"])?;
-        }
+        self.ns_batch(&format!(
+            "link set dev lo up\nlink set dev {} up\nlink set dev {UPLINK} up\nroute add default via {}\n",
+            self.tap(), self.host_ip,
+        ))?;
         ip(&["link", "set", "dev", &self.host_dev, "up"])?;
-        self.ns(&[
-            "ip",
-            "route",
-            "add",
-            "default",
-            "via",
-            &self.host_ip.to_string(),
-        ])?;
         self.ns(&["sysctl", "-qw", "net.ipv4.ip_forward=1"])
     }
 
@@ -241,6 +211,12 @@ table ip {table} {{
         )
         .map(drop)
     }
+
+    fn ns_batch(&self, commands: &str) -> io::Result<()> {
+        let mut command = Command::new("ip");
+        command.args(["netns", "exec", &self.namespace, "ip", "-batch", "-"]);
+        feed(&mut command, commands)
+    }
 }
 
 fn default_tap() -> String {
@@ -297,20 +273,23 @@ fn ip(args: &[&str]) -> io::Result<()> {
 }
 
 fn nft(command: &mut Command, rules: &str) -> io::Result<()> {
+    feed(command.args(["-f", "-"]), rules)
+}
+
+fn feed(command: &mut Command, input: &str) -> io::Result<()> {
     let mut child = command
-        .args(["-f", "-"])
         .stdin(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
     let result = child
         .stdin
         .take()
-        .expect("nft stdin is piped")
-        .write_all(rules.as_bytes());
+        .expect("command stdin is piped")
+        .write_all(input.as_bytes());
     let output = child.wait_with_output()?;
     if !output.status.success() {
         return Err(io::Error::other(format!(
-            "nft: {}",
+            "{command:?}: {}",
             String::from_utf8_lossy(&output.stderr).trim()
         )));
     }
