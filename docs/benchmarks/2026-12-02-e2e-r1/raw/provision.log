@@ -1,0 +1,9 @@
+2026-12-02T07:01:36.3068026Z provision start
+2026-12-02T07:03:10.0347549Z provision start
+2026-12-02T07:03:50.7874457Z Spot attempt c7i.metal-24xl us-east-2b
+2026-12-02T07:04:13.7235108Z provision start
+2026-12-02T07:04:17.6433833Z Spot attempt c7i.metal-24xl us-east-2b
+2026-12-02T07:04:25.0855843Z Spot unavailable InsufficientInstanceCapacity
+2026-12-02T07:04:28.9469854Z Spot attempt c7i.metal-24xl us-east-2c
+2026-12-02T07:04:31.9474633Z Spot launch accepted c7i.metal-24xl us-east-2c
+2026-12-02T07:04:34.7557622Z Console launch accepted t3.medium

@@ -1,0 +1,12 @@
+Pilot package install start 2026-12-02T07:09:09.384Z
+Reading package lists...
+Building dependency tree...
+Reading state information...
+unzip is already the newest version (6.0-28ubuntu4.1).
+openssl is already the newest version (3.0.13-0ubuntu3.17).
+curl is already the newest version (8.5.0-2ubuntu10.16).
+0 upgraded, 0 newly installed, 0 to remove and 14 not upgraded.
+SHA256SUMS: OK
+pilot-linux-x86_64.tar.gz: OK
+pilot 0.1.0
+pilot: allowing sandbox deletes requires an approval public key

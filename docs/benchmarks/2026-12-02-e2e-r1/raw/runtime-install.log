@@ -1,0 +1,193 @@
+runtime install start 2026-12-02T07:05:13.868Z
+Reading package lists...
+Building dependency tree...
+Reading state information...
+curl is already the newest version (8.5.0-2ubuntu10.16).
+curl set to manually installed.
+The following additional packages will be installed:
+  git-man libjq1 libssl3t64
+Suggested packages:
+  git-daemon-run | git-daemon-sysvinit git-doc git-email git-gui gitk gitweb
+  git-cvs git-mediawiki git-svn zip
+The following NEW packages will be installed:
+  unzip
+The following packages will be upgraded:
+  ca-certificates git git-man jq libjq1 libssl3t64 openssl
+7 upgraded, 1 newly installed, 0 to remove and 14 not upgraded.
+Need to get 8252 kB of archives.
+After this operation, 385 kB of additional disk space will be used.
+Get:1 http://us-east-2.ec2.archive.ubuntu.com/ubuntu noble-updates/main amd64 libssl3t64 amd64 3.0.13-0ubuntu3.17 [1947 kB]
+Get:2 http://us-east-2.ec2.archive.ubuntu.com/ubuntu noble-updates/main amd64 openssl amd64 3.0.13-0ubuntu3.17 [1002 kB]
+Get:3 http://us-east-2.ec2.archive.ubuntu.com/ubuntu noble-updates/main amd64 ca-certificates all 20261130ubuntu[address] [131 kB]
+Get:4 http://us-east-2.ec2.archive.ubuntu.com/ubuntu noble-updates/main amd64 git-man all 1:2.43.0-1ubuntu7.5 [1101 kB]
+Get:5 http://us-east-2.ec2.archive.ubuntu.com/ubuntu noble-updates/main amd64 git amd64 1:2.43.0-1ubuntu7.5 [3687 kB]
+Get:6 http://us-east-2.ec2.archive.ubuntu.com/ubuntu noble-updates/main amd64 jq amd64 1.7.1-3ubuntu[address] [65.8 kB]
+Get:7 http://us-east-2.ec2.archive.ubuntu.com/ubuntu noble-updates/main amd64 libjq1 amd64 1.7.1-3ubuntu[address] [143 kB]
+Get:8 http://us-east-2.ec2.archive.ubuntu.com/ubuntu noble-updates/main amd64 unzip amd64 6.0-28ubuntu4.1 [174 kB]
+debconf: unable to initialize frontend: Dialog
+debconf: (Dialog frontend will not work on a dumb terminal, an emacs shell buffer, or without a controlling terminal.)
+debconf: falling back to frontend: Readline
+debconf: unable to initialize frontend: Readline
+debconf: (This frontend requires a controlling tty.)
+debconf: falling back to frontend: Teletype
+dpkg-preconfigure: unable to re-open stdin:
+Fetched 8252 kB in 0s (99.8 MB/s)
+(Reading database ...
+(Reading database ... 5%
+(Reading database ... 10%
+(Reading database ... 15%
+(Reading database ... 20%
+(Reading database ... 25%
+(Reading database ... 30%
+(Reading database ... 35%
+(Reading database ... 40%
+(Reading database ... 45%
+(Reading database ... 50%
+(Reading database ... 55%
+(Reading database ... 60%
+(Reading database ... 65%
+(Reading database ... 70%
+(Reading database ... 75%
+(Reading database ... 80%
+(Reading database ... 85%
+(Reading database ... 90%
+(Reading database ... 95%
+(Reading database ... 100%
+(Reading database ... 79306 files and directories currently installed.)
+Preparing to unpack .../libssl3t64_3.0.13-0ubuntu3.17_amd64.deb ...
+Unpacking libssl3t64:amd64 (3.0.13-0ubuntu3.17) over (3.0.13-0ubuntu3.16) ...
+Setting up libssl3t64:amd64 (3.0.13-0ubuntu3.17) ...
+(Reading database ...
+(Reading database ... 5%
+(Reading database ... 10%
+(Reading database ... 15%
+(Reading database ... 20%
+(Reading database ... 25%
+(Reading database ... 30%
+(Reading database ... 35%
+(Reading database ... 40%
+(Reading database ... 45%
+(Reading database ... 50%
+(Reading database ... 55%
+(Reading database ... 60%
+(Reading database ... 65%
+(Reading database ... 70%
+(Reading database ... 75%
+(Reading database ... 80%
+(Reading database ... 85%
+(Reading database ... 90%
+(Reading database ... 95%
+(Reading database ... 100%
+(Reading database ... 79306 files and directories currently installed.)
+Preparing to unpack .../0-openssl_3.0.13-0ubuntu3.17_amd64.deb ...
+Unpacking openssl (3.0.13-0ubuntu3.17) over (3.0.13-0ubuntu3.16) ...
+Preparing to unpack .../1-ca-certificates_20261130ubuntu[address]_all.deb ...
+Unpacking ca-certificates (20261130ubuntu[address]) over (20260816ubuntu[address]) ...
+Preparing to unpack .../2-git-man_1%3a2.43.0-1ubuntu7.5_all.deb ...
+Unpacking git-man (1:2.43.0-1ubuntu7.5) over (1:2.43.0-1ubuntu7.4) ...
+Preparing to unpack .../3-git_1%3a2.43.0-1ubuntu7.5_amd64.deb ...
+Unpacking git (1:2.43.0-1ubuntu7.5) over (1:2.43.0-1ubuntu7.4) ...
+Preparing to unpack .../4-jq_1.7.1-3ubuntu[address]_amd64.deb ...
+Unpacking jq (1.7.1-3ubuntu[address]) over (1.7.1-3ubuntu[address]) ...
+Preparing to unpack .../5-libjq1_1.7.1-3ubuntu[address]_amd64.deb ...
+Unpacking libjq1:amd64 (1.7.1-3ubuntu[address]) over (1.7.1-3ubuntu[address]) ...
+Selecting previously unselected package unzip.
+Preparing to unpack .../6-unzip_6.0-28ubuntu4.1_amd64.deb ...
+Unpacking unzip (6.0-28ubuntu4.1) ...
+Setting up libjq1:amd64 (1.7.1-3ubuntu[address]) ...
+Setting up unzip (6.0-28ubuntu4.1) ...
+Setting up jq (1.7.1-3ubuntu[address]) ...
+Setting up git-man (1:2.43.0-1ubuntu7.5) ...
+Setting up openssl (3.0.13-0ubuntu3.17) ...
+Setting up ca-certificates (20261130ubuntu[address]) ...
+debconf: unable to initialize frontend: Dialog
+debconf: (Dialog frontend will not work on a dumb terminal, an emacs shell buffer, or without a controlling terminal.)
+debconf: falling back to frontend: Readline
+debconf: unable to initialize frontend: Readline
+debconf: (This frontend requires a controlling tty.)
+debconf: falling back to frontend: Teletype
+Updating certificates in /etc/ssl/certs...
+rehash: warning: skipping ca-certificates.crt,it does not contain exactly one certificate or CRL
+0 added, 8 removed; done.
+Running hooks in /etc/ca-certificates/update.d...
+done.
+Setting up git (1:2.43.0-1ubuntu7.5) ...
+Processing triggers for man-db (2.12.0-4build2) ...
+Processing triggers for libc-bin (2.39-0ubuntu8.12) ...
+debconf: unable to initialize frontend: Dialog
+debconf: (Dialog frontend will not work on a dumb terminal, an emacs shell buffer, or without a controlling terminal.)
+debconf: falling back to frontend: Readline
+debconf: unable to initialize frontend: Readline
+debconf: (This frontend requires a controlling tty.)
+debconf: falling back to frontend: Teletype
+
+Running kernel seems to be up-to-date.
+
+The processor microcode seems to be up-to-date.
+
+Restarting services...
+ /etc/needrestart/restart.d/systemd-manager
+ systemctl restart packagekit.service ssh.service systemd-journald.service systemd-networkd.service systemd-resolved.service systemd-timedated.service systemd-udevd.service udisks2.service
+
+Service restarts being deferred:
+ systemctl restart systemd-logind.service
+
+No containers need to be restarted.
+
+User sessions running outdated binaries:
+ ubuntu @ session #5: sshd[2332]
+ ubuntu @ user manager service: systemd[2142]
+
+No VM guests are running outdated hypervisor (qemu) binaries on this host.
+Cloning into 'Paperplanes'...
+Note: switching to '3751f77e33c035c600cc31f538dd04fc74a43468'.
+
+You are in 'detached HEAD' state. You can look around, make experimental
+changes and commit them, and you can discard any commits you make in this
+state without impacting any branches by switching back to a branch.
+
+If you want to create a new branch to retain commits you create, you may
+do so (now or later) by using -c with the switch command. Example:
+
+  git switch -c <new-branch-name>
+
+Or undo this operation with:
+
+  git switch -
+
+Turn off this advice by setting config variable advice.detachedHead to false
+
+paperplanes: OK
+pp-guest: OK
+vmlinux: OK
+rootfs.ext4.zst: OK
+ee185d5060a26fc920b1756edc57d491046fc099d5a9d267d4b8f422a18db112  SHA256SUMS
+runtime service install start 2026-12-02T07:05:35.402Z
+Reading package lists...
+Building dependency tree...
+Reading state information...
+ca-certificates is already the newest version (20261130ubuntu[address]).
+ca-certificates set to manually installed.
+curl is already the newest version (8.5.0-2ubuntu10.16).
+e2fsprogs is already the newest version (1.47.0-2.4~exp1ubuntu4.1).
+e2fsprogs set to manually installed.
+iproute2 is already the newest version (6.1.0-1ubuntu6.4).
+iproute2 set to manually installed.
+jq is already the newest version (1.7.1-3ubuntu[address]).
+jq set to manually installed.
+nftables is already the newest version (1.0.9-1ubuntu0.1).
+nftables set to manually installed.
+openssl is already the newest version (3.0.13-0ubuntu3.17).
+openssl set to manually installed.
+util-linux is already the newest version (2.39.3-9ubuntu6.6).
+zstd is already the newest version (1.5.5+dfsg2-2build1.1).
+zstd set to manually installed.
+0 upgraded, 0 newly installed, 0 to remove and 14 not upgraded.
+/tmp/tmp.OTT7EcRnrN/build/rootfs.ext4.zst: 4294967296 bytes
+Created symlink /etc/systemd/system/sockets.target.wants/paperplanes-node.socket → /etc/systemd/system/paperplanes-node.socket.
+Created symlink /etc/systemd/system/multi-user.target.wants/paperplanes-node.service → /etc/systemd/system/paperplanes-node.service.
+Created symlink /etc/systemd/system/multi-user.target.wants/paperplanes-server.service → /etc/systemd/system/paperplanes-server.service.
+active
+active
+{"status":"ok"}{"number_of_nodes":0}
+runtime healthy 2026-12-02T07:05:40.476Z

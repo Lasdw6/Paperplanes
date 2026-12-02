@@ -1,0 +1,11 @@
+{"at": "2026-12-02T07:17:58.389794+00:00", "phase": "runtime inventory", "count": 5, "states": ["running", "running", "running", "running", "running"]}
+{"at": "2026-12-02T07:17:58.393716+00:00", "phase": "exec uname", "sandbox": 1, "status": 200, "latency_ms": 3.86, "ok": true, "kernel": "6.1.155"}
+{"at": "2026-12-02T07:17:58.402779+00:00", "phase": "file round trip", "sandbox": 1, "write_status": 204, "read_status": 200, "write_ms": 8.28, "read_ms": 0.74, "bytes": 25, "match": true}
+{"at": "2026-12-02T07:17:58.408869+00:00", "phase": "exec uname", "sandbox": 2, "status": 200, "latency_ms": 6.05, "ok": true, "kernel": "6.1.155"}
+{"at": "2026-12-02T07:17:58.417161+00:00", "phase": "file round trip", "sandbox": 2, "write_status": 204, "read_status": 200, "write_ms": 7.72, "read_ms": 0.55, "bytes": 25, "match": true}
+{"at": "2026-12-02T07:17:58.423022+00:00", "phase": "exec uname", "sandbox": 3, "status": 200, "latency_ms": 5.83, "ok": true, "kernel": "6.1.155"}
+{"at": "2026-12-02T07:17:58.431507+00:00", "phase": "file round trip", "sandbox": 3, "write_status": 204, "read_status": 200, "write_ms": 7.77, "read_ms": 0.69, "bytes": 25, "match": true}
+{"at": "2026-12-02T07:17:58.437652+00:00", "phase": "exec uname", "sandbox": 4, "status": 200, "latency_ms": 6.11, "ok": true, "kernel": "6.1.155"}
+{"at": "2026-12-02T07:17:58.445716+00:00", "phase": "file round trip", "sandbox": 4, "write_status": 204, "read_status": 200, "write_ms": 7.44, "read_ms": 0.6, "bytes": 25, "match": true}
+{"at": "2026-12-02T07:17:58.451630+00:00", "phase": "exec uname", "sandbox": 5, "status": 200, "latency_ms": 5.88, "ok": true, "kernel": "6.1.155"}
+{"at": "2026-12-02T07:17:58.459574+00:00", "phase": "file round trip", "sandbox": 5, "write_status": 204, "read_status": 200, "write_ms": 7.37, "read_ms": 0.55, "bytes": 25, "match": true}

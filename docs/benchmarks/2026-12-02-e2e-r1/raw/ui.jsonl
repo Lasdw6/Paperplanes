@@ -1,0 +1,33 @@
+{"at":"2026-12-02T07:07:01.448Z","phase":"login start"}
+{"at":"2026-12-02T07:07:03.437Z","phase":"signed in","secureContext":true}
+{"at":"2026-12-02T07:07:50.607Z","phase":"onboarding blocked Settings","onlyAction":"Continue with GitHub"}
+{"at":"2026-12-02T07:08:09.643Z","phase":"onboarding error","message":"GitHub App installation is unavailable. Configure the app callback or link a verified installation to this account."}
+{"at":"2026-12-02T07:08:24.150Z","phase":"Settings reached through explicit navigation after onboarding","workaround":"Open Settings URL directly"}
+{"at":"2026-12-02T07:08:29.836Z","phase":"Pilot enrollment start"}
+{"at":"2026-12-02T07:08:31.169Z","phase":"Pilot bundle downloaded"}
+{"at":"2026-12-02T07:09:04.436Z","phase":"CDP WebAuthn authenticator ready","userVerification":true}
+{"at":"2026-12-02T07:09:21.477Z","phase":"virtual authenticator registration downloaded","policy":"hardware first"}
+{"at":"2026-12-02T07:09:52.329Z","phase":"second virtual authenticator registration downloaded","policy":"any"}
+{"at":"2026-12-02T07:10:26.508Z","phase":"hardware-rejected credential removed from virtual authenticator"}
+{"at":"2026-12-02T07:10:59.084Z","phase":"Pilot Connected visible in Settings","evidence":"Connected · 0.1.0 · Last heartbeat just now"}
+{"at":"2026-12-02T07:12:30.057Z","phase":"first UI create approval click"}
+{"at":"2026-12-02T07:12:37.116Z","phase":"UI create decision response","sample":1,"http":200,"latency_ms":7059,"status":"verified","keys":["id","pilot_id","pilot_name","op","params","profile_id","status","result","account_id","tier"]}
+{"at":"2026-12-02T07:13:01.244Z","phase":"first running Fleet row visible","sample":1,"provider":"Paperplanes self-hosted"}
+{"at":"2026-12-02T07:13:46.864Z","phase":"UI create decision response","sample":2,"http":200,"latency_ms":13245,"status":"verified"}
+{"at":"2026-12-02T07:13:56.888Z","phase":"UI Fleet create visible","sample":2,"click_to_row_ms":28509,"approve_to_row_ms":23269,"providerRows":2}
+{"at":"2026-12-02T07:14:16.236Z","phase":"UI create decision response","sample":3,"http":200,"latency_ms":14614,"status":"verified"}
+{"at":"2026-12-02T07:14:27.297Z","phase":"UI Fleet create visible","sample":3,"click_to_row_ms":30408,"approve_to_row_ms":25675,"providerRows":3}
+{"at":"2026-12-02T07:14:47.071Z","phase":"UI create decision response","sample":4,"http":200,"latency_ms":13986,"status":"verified"}
+{"at":"2026-12-02T07:15:12.515Z","phase":"Fleet provider column evidence","header":1,"rows":4}
+{"at":"2026-12-02T07:16:05.072Z","phase":"UI create decision response","sample":5,"http":200,"latency_ms":25396,"status":"verified"}
+{"at":"2026-12-02T07:16:26.895Z","phase":"UI Fleet create visible","sample":5,"click_to_row_ms":56068,"approve_to_row_ms":47219,"providerRows":5}
+{"at":"2026-12-02T07:16:26.911Z","phase":"five Paperplanes self-hosted rows in account Fleet","providerColumn":1,"rows":5,"providerSpecificNav":0}
+{"at":"2026-12-02T07:16:59.140Z","phase":"UI pause decision response","http":200,"status":"verified","runtimeState":"paused","latency_ms":26298}
+{"at":"2026-12-02T07:17:56.295Z","phase":"UI resume decision response","http":200,"status":"verified","runtimeState":"running","latency_ms":30485}
+{"at":"2026-12-02T07:18:41.918Z","phase":"unsigned delete refused","http":400,"error":"Verify this delete with a registered passkey or CLI approval key.","inventoryUnchanged":true,"runtimeSandboxCount":5}
+{"at":"2026-12-02T07:20:18.558Z","phase":"UI create past capacity refused","http":200,"status":"failed","error":"The runtime has reached its sandbox capacity.","message":["The runtime has reached its sandbox capacity."],"runtimeSandboxCount":5,"latency_ms":38812}
+{"at":"2026-12-02T07:20:28.273Z","phase":"UI passkey delete approval click"}
+{"at":"2026-12-02T07:20:50.468Z","phase":"UI passkey delete observed at runtime","http":404,"approveToRuntimeGoneMs":22203,"runtimeObservedAt":"2026-12-02T07:20:50.516953+00:00"}
+{"at":"2026-12-02T07:20:52.956Z","phase":"UI passkey delete result","http":200,"status":"verified","approveToVerifiedMs":24691}
+{"at":"2026-12-02T07:21:18.750Z","phase":"Fleet after UI passkey delete","rows":4}
+{"at":"2026-12-02T07:24:47.436Z","phase":"CLI signer delete","http":200,"status":"verified","runtimeStatus":404,"runtimeSandboxCount":3,"signToVerifiedMs":26433,"signToObservedMs":28080}

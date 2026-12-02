@@ -1,0 +1,11 @@
+runtime/paperplanes SHA256 OK
+runtime/pp-guest SHA256 OK
+runtime/vmlinux SHA256 OK
+runtime/rootfs.ext4.zst SHA256 OK
+pilot/pilot-linux-x86_64.tar.gz SHA256 OK
+runtime/SHA256SUMS verified_attestations=1
+runtime/paperplanes verified_attestations=1
+runtime/pp-guest verified_attestations=1
+runtime/vmlinux verified_attestations=1
+runtime/rootfs.ext4.zst verified_attestations=1
+pilot/pilot-linux-x86_64.tar.gz verified_attestations=1

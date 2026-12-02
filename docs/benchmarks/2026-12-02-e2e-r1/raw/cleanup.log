@@ -1,0 +1,22 @@
+2026-12-02T07:25:20.5086600Z cleanup start
+2026-12-02T07:25:26.6303859Z cancel Spot requests OK
+2026-12-02T07:25:28.6471405Z terminate instances OK
+2026-12-02T07:32:50.9697410Z wait for termination OK
+2026-12-02T07:32:56.9035396Z delete SSH key pair OK
+2026-12-02T07:32:58.8772611Z revoke gateway security group reference OK
+2026-12-02T07:33:01.1674016Z delete console security group OK
+2026-12-02T07:33:03.2040502Z delete metal security group OK
+2026-12-02T07:33:05.2028299Z delete subnet OK
+2026-12-02T07:33:07.1831284Z delete subnet OK
+2026-12-02T07:33:09.1733429Z detach internet gateway OK
+2026-12-02T07:33:10.8445973Z delete internet gateway OK
+2026-12-02T07:33:12.6643632Z delete test VPC OK
+2026-12-02T07:33:16.7010288Z remove tags from terminated instance records OK
+2026-12-02T07:33:20.3759835Z remove tags from closed Spot request records OK
+2026-12-02T07:33:39.1780833Z tagged counts {"instances":"0","volumes":"0","snapshots":"0","keys":"0","groups":"0","vpcs":"0","subnets":"0","gateways":"0","interfaces":"0","spotRequests":"0","taggingApi":"9"}
+2026-12-02T07:33:39.1917732Z cleanup elapsed_seconds=498.68
+2026-12-02T07:34:40.5147402Z cleaned 8 residual EC2 tag records after backing resources were gone
+2026-12-02T07:35:07.1875906Z tagged counts {"instances":"0","volumes":"0","snapshots":"0","keys":"0","groups":"0","vpcs":"0","subnets":"0","gateways":"0","interfaces":"0","spotRequests":"0","taggingApi":"1","groupRules":"0","ec2TagRecords":"0"}
+2026-12-02T07:35:49.8868654Z requested untag of deleted group index entry, response error codes []
+2026-12-02T07:36:01.0078317Z tagged counts {"instances":"0","volumes":"0","snapshots":"0","keys":"0","groups":"0","vpcs":"0","subnets":"0","gateways":"0","interfaces":"0","spotRequests":"0","taggingApi":"0","groupRules":"0","ec2TagRecords":"0"}
+2026-12-02T07:36:01.0096129Z cleanup elapsed_seconds=640.5
