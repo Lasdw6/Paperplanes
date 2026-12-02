@@ -1,6 +1,7 @@
 import importlib.util
 from pathlib import Path
 import subprocess
+import time
 import unittest
 from unittest.mock import patch
 
@@ -48,6 +49,21 @@ class SnapshotRecoveryTests(unittest.TestCase):
         validator.node("describe", "test-token")
         self.assertEqual(call.call_args.args[3]["node_protocol_version"], "v1")
         self.assertEqual(call.call_args.args[3]["node_protocol_version"], validator.NODE_PROTOCOL_VERSION)
+
+    @patch.object(validator, "node")
+    @patch.object(validator, "isolate_node_restore")
+    def test_restore_timeout_still_has_a_separate_cleanup_budget(self, isolated, node):
+        isolated.return_value.__enter__.return_value = time.monotonic() + 35
+        node.side_effect = [TimeoutError("restore timed out"), (200, {"message": {"result": "ok"}}, 1)]
+        with self.assertRaisesRegex(TimeoutError, "restore timed out"):
+            validator.check_snapshot_restore({"metadata": {"cpu_model": "test"}}, "test-token")
+        restore, delete = node.call_args_list
+        self.assertEqual(restore.args[0], "restore")
+        self.assertEqual(delete.args[0], "delete")
+        self.assertEqual(restore.kwargs["id"], delete.kwargs["id"])
+        self.assertGreater(restore.kwargs["timeout"], 0)
+        self.assertGreater(delete.kwargs["timeout"], restore.kwargs["timeout"])
+        self.assertLessEqual(delete.kwargs["timeout"], 35)
 
 
 if __name__ == "__main__":

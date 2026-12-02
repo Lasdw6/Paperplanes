@@ -31,6 +31,9 @@ NODE_PROTOCOL_VERSION = "v1"
 CGROUPS = Path("/sys/fs/cgroup/paperplanes-vms")
 DATABASE = "/var/lib/paperplanes/server/runtime.sqlite3"
 LIMIT = 10
+RESTORE_WATCHDOG_SECONDS = 45
+RESTORE_CLEANUP_SECONDS = 12
+RESTORE_WATCHDOG_MARGIN_SECONDS = 5
 
 
 class NodeConnection(http.client.HTTPConnection):
@@ -47,19 +50,31 @@ def mark(label):
     print(f"{datetime.now(timezone.utc).isoformat()} {label}", flush=True)
 
 
-def call(method, path, token=None, payload=None, headers=None, local_node=False):
+def call(method, path, token=None, payload=None, headers=None, local_node=False, timeout=380):
     headers = dict(headers or {})
     if token:
         headers["Authorization"] = f"Bearer {token}"
     if isinstance(payload, dict):
         headers["Content-Type"] = "application/json"
         payload = json.dumps(payload).encode()
-    conn = (NodeConnection if local_node else http.client.HTTPConnection)("localhost", 8080, timeout=380)
+    conn = (NodeConnection if local_node else http.client.HTTPConnection)("localhost", 8080, timeout=timeout)
     start = time.monotonic()
+    deadline = start + timeout
+
+    def remaining():
+        seconds = deadline - time.monotonic()
+        if seconds <= 0:
+            raise TimeoutError(f"{method} {path} timed out")
+        return seconds
+
     try:
         conn.request(method, path, body=payload, headers=headers)
+        conn.sock.settimeout(remaining())
         response = conn.getresponse()
+        if conn.sock is not None:
+            conn.sock.settimeout(remaining())
         body = response.read()
+        remaining()
         if response.getheader("Content-Type", "").partition(";")[0] == "application/json":
             body = json.loads(body)
         return response.status, body, 1000 * (time.monotonic() - start)
@@ -130,11 +145,11 @@ def clock_skew(sandbox, token):
     return skew
 
 
-def node(operation, shared, version=NODE_PROTOCOL_VERSION, **fields):
+def node(operation, shared, version=NODE_PROTOCOL_VERSION, *, timeout=380, **fields):
     return call(
         "POST", "/node", shared,
         {"node_protocol_version": version, "message": {"operation": operation, **fields}},
-        local_node=True,
+        local_node=True, timeout=timeout,
     )
 
 
@@ -142,11 +157,12 @@ def node(operation, shared, version=NODE_PROTOCOL_VERSION, **fields):
 def isolate_node_restore():
     service = "paperplanes-server.service"
     watchdog = f"paperplanes-validation-recover-{uuid.uuid4().hex}"
+    stop_by = time.monotonic() + RESTORE_WATCHDOG_SECONDS - RESTORE_WATCHDOG_MARGIN_SECONDS
     # Let PID 1 own both the stop and the restart. ExecStopPost runs even if
     # the worker dies or the validator disappears and RuntimeMaxSec elapses.
     subprocess.run([
         "systemd-run", "--quiet", "--collect", "--unit", watchdog,
-        "--service-type=exec", "--property=RuntimeMaxSec=45s",
+        "--service-type=exec", f"--property=RuntimeMaxSec={RESTORE_WATCHDOG_SECONDS}s",
         f"--property=ExecStopPost=/usr/bin/systemctl start {service}",
         "/bin/sh", "-c", f"/usr/bin/systemctl stop {service} && exec /usr/bin/sleep infinity",
     ], check=True)
@@ -159,7 +175,7 @@ def isolate_node_restore():
             if time.monotonic() >= deadline:
                 raise TimeoutError("API did not stop for the isolated restore")
             time.sleep(0.05)
-        yield
+        yield stop_by
     finally:
         subprocess.run(
             ["systemctl", "stop", watchdog + ".service"], check=False,
@@ -171,28 +187,36 @@ def isolate_node_restore():
 
 def check_snapshot_restore(snapshot, shared):
     # This driver-level restore does not have a scheduler reservation.
-    with isolate_node_restore():
+    with isolate_node_restore() as cleanup_deadline:
+        restore_deadline = cleanup_deadline - RESTORE_CLEANUP_SECONDS
         restored = str(uuid.uuid4())
+
+        def command(operation, deadline=restore_deadline, **fields):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError(f"{operation} exceeded the isolated snapshot test budget")
+            return expect(200, node(operation, shared, timeout=remaining, id=restored, **fields))
+
         try:
             incompatible = json.loads(json.dumps(snapshot))
             incompatible["metadata"]["cpu_model"] = "compatibility-check"
-            reply, _ = expect(200, node("restore", shared, id=restored, snapshot=incompatible))
+            reply, _ = command("restore", snapshot=incompatible)
             assert "incompatible" in reply["message"].get("value", ""), reply
-            reply, _ = expect(200, node("restore", shared, id=restored, snapshot=snapshot))
+            reply, _ = command("restore", snapshot=snapshot)
             assert reply["message"]["result"] == "ok", reply
-            reply, _ = expect(200, node("set_paused", shared, id=restored, paused=False))
+            reply, _ = command("set_paused", paused=False)
             assert reply["message"]["result"] == "ok", reply
             before = time.time_ns()
-            reply, _ = expect(200, node("guest", shared, id=restored, request={"op": "exec", "argv": ["date", "+%s%N"]}))
+            reply, _ = command("guest", request={"op": "exec", "argv": ["date", "+%s%N"]})
             after = time.time_ns()
             restored_time = int(reply["message"]["value"]["value"]["stdout"])
             skew = abs(restored_time - (before + after) // 2) / 1e9
             assert skew < 1
-            reply, _ = expect(200, node("guest", shared, id=restored, request={"op": "read", "path": "/root/round-trip"}))
+            reply, _ = command("guest", request={"op": "read", "path": "/root/round-trip"})
             assert reply["message"]["value"] == {"status": "file", "value": "AHBoYXNlLTENCv8="}, reply
             print(f"Full snapshot restored with its private disk and guest clock skew={skew:.6f} s. CPU mismatch rejected.")
         finally:
-            reply, _ = expect(200, node("delete", shared, id=restored))
+            reply, _ = command("delete", deadline=cleanup_deadline)
             assert reply["message"]["result"] == "ok", reply
 
 

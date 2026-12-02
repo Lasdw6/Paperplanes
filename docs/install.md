@@ -170,9 +170,12 @@ the clones prepared so far available.
 If the node restarts, it discards running and starting VMs, cleans up their
 resources and releases the slots. Completed snapshots persist.
 The node checks the create deadline before a new boot, warm resume, or pool
-adoption. If a create times out, its reservation remains in SQLite until
-the node joins the create and confirms resource cleanup. The server retries
-unacknowledged cleanup and reconciles node resources against SQLite.
+adoption. Firecracker and guest RPCs, including readiness, clock sync and
+warm initialization, use the remaining launch budget. On expiry the node
+stops the VM before reclaiming its resources. The reservation remains in
+SQLite until the node joins the create and confirms resource cleanup. The
+server retries unacknowledged cleanup and reconciles node resources against
+SQLite. Private admin restore and pause/resume have their own timeouts.
 <code>ppr.ignore</code> is reserved for discovery and rejected on create.
 For an upgrade from the loopback-based runtime, drain existing sandboxes
 before running this installer and retain any snapshots you want to migrate.

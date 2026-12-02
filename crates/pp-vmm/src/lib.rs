@@ -217,16 +217,26 @@ impl<'a> CreateCheck<'a> {
     }
 
     pub fn check(self) -> Result<(), VmmError> {
+        self.limit(Duration::MAX).map(drop)
+    }
+
+    fn limit(self, timeout: Duration) -> Result<Duration, VmmError> {
         if self.is_cancelled() {
             return Err(VmmError::Driver("sandbox create was cancelled".into()));
         }
-        if self
-            .expires_at_us
-            .is_some_and(|deadline| deadline <= create_clock_us())
-        {
+        let Some(deadline) = self.expires_at_us else {
+            return Ok(timeout);
+        };
+        let remaining = deadline.saturating_sub(create_clock_us());
+        if remaining == 0 {
             return Err(VmmError::Driver("sandbox create deadline expired".into()));
         }
-        Ok(())
+        Ok(timeout.min(Duration::from_micros(remaining)))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn io_timeout(self, own_timeout: Duration) -> std::io::Result<Duration> {
+        self.limit(own_timeout).map_err(std::io::Error::other)
     }
 }
 

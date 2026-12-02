@@ -12,6 +12,7 @@ use std::{
     os::unix::fs::{MetadataExt, PermissionsExt, chown},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, atomic::Ordering},
+    time::Duration,
 };
 use uuid::Uuid;
 
@@ -268,12 +269,19 @@ fn capture(
     check: CreateCheck<'_>,
 ) -> Result<Snapshot, VmmError> {
     vmm.start_checked(id, check)?;
-    match vmm.guest(id, Request::SyncForSnapshot)? {
+    let machine = vmm.machine(id)?;
+    let timeout = check
+        .io_timeout(Duration::from_secs(5))
+        .map_err(driver_error)?;
+    match machine
+        .guest(Request::SyncForSnapshot, timeout, None)
+        .map_err(driver_error)?
+    {
         Reply::Ok => {}
         _ => return Err(VmmError::Driver("guest filesystem sync failed".into())),
     }
-    vmm.pause(id)?;
-    vmm.capture_snapshot(id, directory)
+    vmm.pause_checked(id, check)?;
+    vmm.capture_snapshot(id, directory, check)
 }
 
 fn initialize(vmm: &Firecracker, id: Uuid, check: CreateCheck<'_>) -> io::Result<()> {
@@ -283,15 +291,18 @@ fn initialize(vmm: &Firecracker, id: Uuid, check: CreateCheck<'_>) -> io::Result
     File::open("/dev/urandom")?.read_exact(&mut seed)?;
     let machine_id = id.simple().to_string();
     // The guest's listening socket survives, but Firecracker resets transport.
-    let reply = retry(machine.readiness_timeout(), |remaining| {
-        let request = Request::InitializeClone {
-            machine_id: machine_id.clone(),
-            seed,
-        };
-        machine.guest(request, remaining, None)
-    })?;
+    let reply = retry(
+        check.io_timeout(machine.readiness_timeout())?,
+        |remaining| {
+            let request = Request::InitializeClone {
+                machine_id: machine_id.clone(),
+                seed,
+            };
+            machine.guest(request, check.io_timeout(remaining)?, None)
+        },
+    )?;
     match reply {
-        Reply::Ok => machine.sync_clock(),
+        Reply::Ok => machine.sync_clock(check),
         _ => Err(io::Error::other("guest clone initialization failed")),
     }
 }

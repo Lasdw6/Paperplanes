@@ -154,8 +154,9 @@ pub fn api(
     path: &str,
     body: Value,
     check: CreateCheck<'_>,
+    timeout: Duration,
 ) -> io::Result<Value> {
-    let mut socket = connect(socket, uid, Duration::from_secs(30))?;
+    let mut socket = connect(socket, uid, check.io_timeout(timeout)?)?;
     let body = if body.is_null() {
         Vec::new()
     } else {
@@ -416,6 +417,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("api.sock");
         let listener = UnixListener::bind(&path).unwrap();
+        listener.set_nonblocking(true).unwrap();
         let cancelled = std::sync::atomic::AtomicBool::new(false);
         for (method, endpoint, request) in [
             (
@@ -432,17 +434,47 @@ mod tests {
                 endpoint,
                 request,
                 CreateCheck::new(&cancelled, crate::create_clock_us()),
+                Duration::from_secs(30),
             )
             .unwrap_err();
             assert!(error.to_string().contains("deadline expired"));
-            let (mut stream, _) = listener.accept().unwrap();
-            stream
-                .set_read_timeout(Some(Duration::from_secs(1)))
-                .unwrap();
-            assert_eq!(stream.read(&mut [0]).unwrap(), 0);
+            assert_eq!(
+                listener.accept().unwrap_err().kind(),
+                io::ErrorKind::WouldBlock
+            );
         }
     }
 
+    #[test]
+    fn waits_for_the_firecracker_reply_only_until_the_create_deadline() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("api.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let cancelled = std::sync::atomic::AtomicBool::new(false);
+        let deadline_us = crate::create_clock_us() + 500_000;
+        let fixture = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let mut request = Vec::new();
+            stream.read_to_end(&mut request).unwrap();
+            assert!(request.starts_with(b"PUT /actions HTTP/1.1"));
+        });
+        let error = api(
+            &path,
+            unsafe { libc::geteuid() },
+            "PUT",
+            "/actions",
+            serde_json::json!({"action_type": "InstanceStart"}),
+            CreateCheck::new(&cancelled, deadline_us),
+            Duration::from_secs(30),
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(crate::create_clock_us() - deadline_us < 2_000_000);
+        fixture.join().unwrap();
+    }
     #[test]
     fn checks_deadline_again_if_the_launch_write_crosses_it() {
         struct DelayedWrite {

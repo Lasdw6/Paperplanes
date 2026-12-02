@@ -536,7 +536,7 @@ impl Firecracker {
         check.check().map_err(io::Error::other)?;
         *process = Some(Process::new(command.spawn()?)?);
         drop(process);
-        machine.wait_api()?;
+        machine.wait_api(check)?;
         // The jailer initially gives Firecracker ownership to create its API socket.
         fchown(&root_dir, Some(0), Some(0))?;
         root_dir.set_permissions(fs::Permissions::from_mode(0o711))
@@ -644,10 +644,7 @@ impl Vmm for Firecracker {
             ready
         };
         let _guest_ready = CreatePhase::begin(id, "guest_ready");
-        machine
-            .wait_guest(ready)
-            .and_then(|()| machine.sync_clock())
-            .map_err(driver_error)
+        machine.finish_boot(ready, check).map_err(driver_error)
     }
 
     fn start_warm(
@@ -661,12 +658,7 @@ impl Vmm for Firecracker {
     }
 
     fn pause(&self, id: Uuid) -> Result<(), VmmError> {
-        let machine = self.machine(id)?;
-        let _lifecycle = machine.lifecycle.lock().map_err(lock_error)?;
-        machine
-            .api("PATCH", "/vm", json!({"state":"Paused"}))
-            .map(|_| ())
-            .map_err(driver_error)
+        self.pause_checked(id, CreateCheck::default())
     }
 
     fn resume(&self, id: Uuid) -> Result<(), VmmError> {
@@ -677,7 +669,11 @@ impl Vmm for Firecracker {
                 .api("PATCH", "/vm", json!({"state":"Resumed"}))
                 .map_err(driver_error)?;
         }
-        if let Err(error) = machine.wait_guest(None).and_then(|()| machine.sync_clock()) {
+        let check = CreateCheck::default();
+        if let Err(error) = machine
+            .wait_guest(None, check)
+            .and_then(|()| machine.sync_clock(check))
+        {
             if let Err(rollback) = machine.api("PATCH", "/vm", json!({"state":"Paused"})) {
                 return Err(VmmError::Driver(format!(
                     "{error}; pause rollback failed: {rollback}"
@@ -689,7 +685,7 @@ impl Vmm for Firecracker {
     }
 
     fn snapshot(&self, id: Uuid) -> Result<Snapshot, VmmError> {
-        self.capture_snapshot(id, &self.snapshots)
+        self.capture_snapshot(id, &self.snapshots, CreateCheck::default())
     }
 
     fn restore(&self, id: Uuid, snapshot: &Snapshot) -> Result<(), VmmError> {
@@ -823,10 +819,28 @@ fn bound_guest_exec(
 }
 
 impl Firecracker {
-    fn capture_snapshot(&self, id: Uuid, directory: &Path) -> Result<Snapshot, VmmError> {
+    fn pause_checked(&self, id: Uuid, check: CreateCheck<'_>) -> Result<(), VmmError> {
         let machine = self.machine(id)?;
         let _lifecycle = machine.lifecycle.lock().map_err(lock_error)?;
-        if machine.state().map_err(driver_error)? != "Paused" {
+        machine
+            .api_checked("PATCH", "/vm", json!({"state":"Paused"}), check)
+            .map(|_| ())
+            .map_err(driver_error)
+    }
+
+    fn capture_snapshot(
+        &self,
+        id: Uuid,
+        directory: &Path,
+        check: CreateCheck<'_>,
+    ) -> Result<Snapshot, VmmError> {
+        let machine = self.machine(id)?;
+        let _lifecycle = machine.lifecycle.lock().map_err(lock_error)?;
+        if machine
+            .state(check, Duration::from_secs(30))
+            .map_err(driver_error)?
+            != "Paused"
+        {
             return Err(VmmError::InvalidState {
                 id,
                 operation: "snapshot",
@@ -840,7 +854,7 @@ impl Firecracker {
         let dir = directory.join(snapshot.id.to_string());
         fs::create_dir(&dir).map_err(driver_error)?;
         let result = machine
-            .make_snapshot(&dir, &self.verified_bases)
+            .make_snapshot(&dir, &self.verified_bases, check)
             .and_then(|()| {
                 write_json(
                     &dir.join("snapshot.json"),
@@ -916,12 +930,17 @@ impl Machine {
     }
 
     fn terminate(&self) -> io::Result<()> {
+        self.terminate_process()?;
+        host::remove_cgroup(self.record.id)
+    }
+
+    fn terminate_process(&self) -> io::Result<()> {
         let mut process = self.process.lock().map_err(lock_io_error)?;
         if let Some(child) = process.as_mut() {
             child.terminate()?;
             *process = None;
         }
-        host::remove_cgroup(self.record.id)
+        Ok(())
     }
 
     fn stage(
@@ -986,24 +1005,33 @@ impl Machine {
             path,
             body,
             check,
+            Duration::from_secs(30),
         )
     }
 
-    fn state(&self) -> io::Result<String> {
-        self.api("GET", "/", serde_json::Value::Null)?["state"]
+    fn state(&self, check: CreateCheck<'_>, timeout: Duration) -> io::Result<String> {
+        api(
+            &self.root().join("api.sock"),
+            self.uid(),
+            "GET",
+            "/",
+            serde_json::Value::Null,
+            check,
+            timeout,
+        )?["state"]
             .as_str()
             .map(str::to_owned)
             .ok_or_else(|| io::Error::other("Firecracker did not report its VM state"))
     }
 
-    fn wait_api(&self) -> io::Result<()> {
-        retry(Duration::from_secs(3), |_| {
+    fn wait_api(&self, check: CreateCheck<'_>) -> io::Result<()> {
+        retry(check.io_timeout(Duration::from_secs(3))?, |_| {
             if !self.alive()? {
                 return Err(io::Error::other(
                     "Firecracker exited before its API became ready",
                 ));
             }
-            self.state().map(drop)
+            self.state(check, Duration::from_secs(30)).map(drop)
         })
     }
 
@@ -1025,37 +1053,41 @@ impl Machine {
         if digest.is_some() {
             boot_args.push("PP_SHARED_ROOTFS=1".into());
         }
-        self.api(
+        self.api_checked(
             "PUT",
             "/boot-source",
             json!({
                 "kernel_image_path": "/vmlinux", "boot_args": boot_args.join(" "),
             }),
+            check,
         )?;
-        self.api(
+        self.api_checked(
             "PUT",
             "/machine-config",
             json!({
                 "vcpu_count": config.resources.vcpu, "mem_size_mib": config.resources.memory_mb,
             }),
+            check,
         )?;
         if let Some(digest) = digest {
-            self.attach_drive("rootfs", &rootfs::base_name(digest)?, true, true)?;
-            self.attach_drive("upper", rootfs::UPPER, false, false)?;
+            self.attach_drive("rootfs", &rootfs::base_name(digest)?, true, true, check)?;
+            self.attach_drive("upper", rootfs::UPPER, false, false, check)?;
         } else {
-            self.attach_drive("rootfs", rootfs::LEGACY_ROOT, true, false)?;
+            self.attach_drive("rootfs", rootfs::LEGACY_ROOT, true, false, check)?;
         }
-        self.api(
+        self.api_checked(
             "PUT",
             "/network-interfaces/eth0",
             json!({
                 "iface_id": "eth0", "host_dev_name": self.record.network.tap(), "guest_mac": "02:00:00:00:00:02",
             }),
+            check,
         )?;
-        self.api(
+        self.api_checked(
             "PUT",
             "/vsock",
             json!({"guest_cid": 3, "uds_path": "/run/guest.sock"}),
+            check,
         )?;
         self.api_checked(
             "PUT",
@@ -1072,8 +1104,9 @@ impl Machine {
         file: &str,
         is_root_device: bool,
         is_read_only: bool,
+        check: CreateCheck<'_>,
     ) -> io::Result<()> {
-        self.api(
+        self.api_checked(
             "PUT",
             &format!("/drives/{id}"),
             json!({
@@ -1082,6 +1115,7 @@ impl Machine {
                 "cache_type": "Writeback",
                 "rate_limiter": {"bandwidth": {"size": host::DISK_BYTES_PER_REFILL, "refill_time": host::DISK_REFILL_MS}},
             }),
+            check,
         ).map(drop)
     }
 
@@ -1110,8 +1144,20 @@ impl Machine {
         Duration::from_millis(timeout_ms.into())
     }
 
-    fn wait_guest(&self, ready: Option<GuestReady>) -> io::Result<()> {
-        let timeout = self.readiness_timeout();
+    fn finish_boot(&self, ready: Option<GuestReady>, check: CreateCheck<'_>) -> io::Result<()> {
+        let ready = self
+            .wait_guest(ready, check)
+            .and_then(|()| self.sync_clock(check));
+        if let Err(expired) = check.check() {
+            // Stop the VMM before the node joins the launch and reclaims the jail and network.
+            self.terminate_process()?;
+            return Err(io::Error::other(expired));
+        }
+        ready
+    }
+
+    fn wait_guest(&self, ready: Option<GuestReady>, check: CreateCheck<'_>) -> io::Result<()> {
+        let timeout = check.io_timeout(self.readiness_timeout())?;
         if let Some(ready) = ready {
             let pidfd = self
                 .process
@@ -1121,7 +1167,7 @@ impl Machine {
                 .ok_or_else(|| io::Error::from(io::ErrorKind::BrokenPipe))?
                 .pidfd
                 .try_clone()?;
-            return ready.wait(&pidfd, self.uid(), timeout);
+            return ready.wait(&pidfd, self.uid(), check.io_timeout(timeout)?);
         }
         retry(timeout, |remaining| {
             if !self.alive()? {
@@ -1129,7 +1175,7 @@ impl Machine {
             }
             match self.guest(
                 Request::Health,
-                remaining.min(Duration::from_millis(250)),
+                check.io_timeout(remaining.min(Duration::from_millis(250)))?,
                 None,
             )? {
                 Reply::Ok => Ok(()),
@@ -1138,15 +1184,24 @@ impl Machine {
         })
     }
 
-    fn sync_clock(&self) -> io::Result<()> {
+    fn sync_clock(&self, check: CreateCheck<'_>) -> io::Result<()> {
         let unix_ns = unix_time_ns()?;
-        match self.guest(Request::SetClock { unix_ns }, Duration::from_secs(1), None)? {
+        match self.guest(
+            Request::SetClock { unix_ns },
+            check.io_timeout(Duration::from_secs(1))?,
+            None,
+        )? {
             Reply::Ok => Ok(()),
             _ => Err(io::Error::other("guest clock synchronization failed")),
         }
     }
 
-    fn make_snapshot(&self, dir: &Path, bases: &rootfs::VerifiedBases) -> io::Result<()> {
+    fn make_snapshot(
+        &self,
+        dir: &Path,
+        bases: &rootfs::VerifiedBases,
+        check: CreateCheck<'_>,
+    ) -> io::Result<()> {
         let root = self.root();
         for name in ["snapshot-memory", "snapshot-state"] {
             let target = root.join(name);
@@ -1159,9 +1214,9 @@ impl Machine {
             fchown(&file, Some(self.uid()), Some(self.uid()))?;
         }
         let result = (|| -> io::Result<()> {
-            self.api("PUT", "/snapshot/create", json!({
+            self.api_checked("PUT", "/snapshot/create", json!({
                 "snapshot_type": "Full", "snapshot_path": "/snapshot-state", "mem_file_path": "/snapshot-memory",
-            }))?;
+            }), check)?;
             fs::rename(root.join("snapshot-state"), dir.join(VM_STATE))?;
             fs::rename(root.join("snapshot-memory"), dir.join(MEMORY))?;
             let mode = if self.reserved_disk_mib.load(Ordering::Acquire) == 0 {
@@ -1431,6 +1486,57 @@ fn driver_error(error: io::Error) -> VmmError {
 mod tests {
     use super::*;
     use pp_guest::ExecTimings;
+
+    #[test]
+    fn a_guest_blocked_in_readiness_is_killed_within_the_deadline_grace() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().join("root");
+        fs::create_dir_all(root.join("run")).unwrap();
+        let uid = unsafe { libc::geteuid() };
+        let ready = GuestReady::bind(&root, uid).unwrap();
+        let process = Process::new(Command::new("sleep").arg("10").spawn().unwrap()).unwrap();
+        let pidfd = process.pidfd.try_clone().unwrap();
+        let profile = pp_profile::built_in_profiles().unwrap().remove(0);
+        let id = Uuid::new_v4();
+        let machine = Machine {
+            directory: directory.path().to_owned(),
+            record: MachineRecord {
+                id,
+                slot: 0,
+                uid,
+                root,
+                network: Network::new(id, 0),
+                config: MachineConfig {
+                    image: crate::FakeVmm::default()
+                        .prepare_image(&profile.guest)
+                        .unwrap(),
+                    resources: profile.resources,
+                    egress: profile.egress,
+                    readiness: profile.readiness,
+                },
+            },
+            process: Mutex::new(Some(process)),
+            lifecycle: Mutex::new(()),
+            guest_operation: Mutex::new(()),
+            reserved_disk_mib: AtomicU64::new(0),
+            network_started: AtomicBool::new(false),
+            internal: AtomicBool::new(false),
+        };
+        let cancelled = AtomicBool::new(false);
+        let deadline_us = crate::create_clock_us() + 200_000;
+        let error = machine
+            .finish_boot(Some(ready), CreateCheck::new(&cancelled, deadline_us))
+            .unwrap_err();
+        assert!(error.to_string().contains("deadline expired"));
+        assert!(crate::create_clock_us() - deadline_us < 2_000_000);
+        let mut child = libc::pollfd {
+            fd: pidfd.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        assert_eq!(unsafe { libc::poll(&mut child, 1, 0) }, 1);
+        assert!(!machine.alive().unwrap());
+    }
 
     #[test]
     fn untrusted_exec_telemetry_stays_inside_the_host_measurement() {
