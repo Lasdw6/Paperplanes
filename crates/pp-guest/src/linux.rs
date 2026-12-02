@@ -144,11 +144,9 @@ fn handle(request: Request) -> Reply {
         Request::SyncForSnapshot => File::open("/")
             .and_then(|root| syscall_result(unsafe { libc::syncfs(root.as_raw_fd()) }))
             .map(|()| Reply::Ok),
-        Request::InitializeClone {
-            machine_id,
-            unix_ns,
-            seed,
-        } => initialize_clone(&machine_id, unix_ns, seed).map(|()| Reply::Ok),
+        Request::InitializeClone { machine_id, seed } => {
+            initialize_clone(&machine_id, seed).map(|()| Reply::Ok)
+        }
     };
     result.unwrap_or_else(|error| match error.kind() {
         io::ErrorKind::NotFound => Reply::NotFound,
@@ -157,11 +155,10 @@ fn handle(request: Request) -> Reply {
     })
 }
 
-fn initialize_clone(machine_id: &str, unix_ns: u64, seed: [u8; 32]) -> io::Result<()> {
+fn initialize_clone(machine_id: &str, seed: [u8; 32]) -> io::Result<()> {
     if machine_id.len() != 32 || !machine_id.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return Err(io::ErrorKind::InvalidInput.into());
     }
-    set_clock(unix_ns)?;
     let hostname = format!("pp-{machine_id}");
     syscall_result(unsafe { libc::sethostname(hostname.as_ptr().cast(), hostname.len()) })?;
     fs::write("/etc/hostname", format!("{hostname}\n"))?;

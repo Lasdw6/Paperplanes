@@ -1,4 +1,4 @@
-use super::{Firecracker, driver_error, lock_error, retry, unix_time_ns};
+use super::{Firecracker, MEMORY, SnapshotFiles, VM_STATE, driver_error, lock_error, retry};
 use crate::{CreatePhase, MachineConfig, Snapshot, Vmm, VmmError};
 use pp_guest::{Reply, Request};
 use pp_profile::{Profile, StartMode};
@@ -7,10 +7,9 @@ use std::{
     collections::HashMap,
     fs::{self, File},
     io::{self, Read},
-    os::unix::fs::MetadataExt,
+    os::unix::fs::{MetadataExt, PermissionsExt, chown},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, atomic::Ordering},
-    time::Duration,
 };
 use uuid::Uuid;
 
@@ -105,7 +104,7 @@ impl WarmStarts {
 
         if pooled.is_none() {
             vmm.verify_snapshot(&base.directory, &base.snapshot)?;
-            vmm.restore_at(id, config, &base.directory, false)?;
+            vmm.restore_at(id, config, SnapshotFiles::Template(&base.directory), false)?;
         }
         let _guest_ready = CreatePhase::begin(id, "guest_ready");
         if let Err(error) = initialize(vmm, id) {
@@ -147,7 +146,7 @@ impl WarmStarts {
         vmm.verify_snapshot(&base.directory, &base.snapshot)?;
         while cache.pool.len() < usize::from(size) {
             let id = Uuid::new_v4();
-            vmm.restore_at(id, &config, &base.directory, true)?;
+            vmm.restore_at(id, &config, SnapshotFiles::Template(&base.directory), true)?;
             cache.pool.push(id);
         }
         Ok(())
@@ -184,12 +183,19 @@ impl WarmStarts {
         let mut template = config.clone();
         template.egress.allowlist.clear();
         vmm.allocate(id, &template, None, true)?;
-        let result = capture(vmm, id, &self.directory).map(|snapshot| {
-            Arc::new(Base {
+        let result = capture(vmm, id, &self.directory).and_then(|snapshot| {
+            let base = Arc::new(Base {
                 directory: self.directory.join(snapshot.id.to_string()),
                 snapshot,
                 signature,
-            })
+            });
+            for name in [MEMORY, VM_STATE] {
+                let path = base.directory.join(name);
+                chown(&path, Some(0), Some(0)).map_err(driver_error)?;
+                fs::set_permissions(path, fs::Permissions::from_mode(0o444))
+                    .map_err(driver_error)?;
+            }
+            Ok(base)
         });
         let cleanup = vmm.delete(id);
         let base = match (result, cleanup) {
@@ -223,16 +229,15 @@ fn initialize(vmm: &Firecracker, id: Uuid) -> io::Result<()> {
     File::open("/dev/urandom")?.read_exact(&mut seed)?;
     let machine_id = id.simple().to_string();
     // The guest's listening socket survives, but Firecracker resets transport.
-    let reply = retry(Duration::from_secs(3), |remaining| {
+    let reply = retry(machine.readiness_timeout(), |remaining| {
         let request = Request::InitializeClone {
             machine_id: machine_id.clone(),
-            unix_ns: unix_time_ns()?,
             seed,
         };
         machine.guest(request, remaining)
     })?;
     match reply {
-        Reply::Ok => Ok(()),
+        Reply::Ok => machine.sync_clock(),
         _ => Err(io::Error::other("guest clone initialization failed")),
     }
 }
