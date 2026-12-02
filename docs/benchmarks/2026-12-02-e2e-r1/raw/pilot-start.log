@@ -1,0 +1,11 @@
+any registration import start 2026-12-02T07:10:12.577Z
+{"event":"approval_key_add","account_id":"[redacted]","pilot_id":"[redacted]","recorded_at_ms":1796195412603,"credential_id_sha256":"[redacted]","attestation_policy":"any","warning":"Trust on first use: the console could substitute its own key during enrollment or rotation."}
+WARNING: Trust on first use: the console could substitute its own key during enrollment or rotation.
+trust_on_first_use_audit_entries=1
+configuration is valid
+approval journal provisioned
+Created symlink /etc/systemd/system/multi-user.target.wants/pilot.service → /etc/systemd/system/pilot.service.
+Pilot service start requested 2026-12-02T07:10:12.797Z
+active
+2026-12-02T07:10:13.127054+00:00
+Pilot reported console session established 2026-12-02T07:10:13.957Z

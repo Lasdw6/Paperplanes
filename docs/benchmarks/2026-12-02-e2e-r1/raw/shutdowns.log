@@ -1,0 +1,2 @@
+metal instance_initiated_shutdown_behavior=terminate
+console instance_initiated_shutdown_behavior=terminate
