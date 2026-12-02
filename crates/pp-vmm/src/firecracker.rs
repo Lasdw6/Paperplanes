@@ -66,12 +66,15 @@ pub struct Firecracker {
     snapshot_disk_mib: AtomicU64,
     network_setups: NetworkSetups,
     limits: HostLimits,
+    cpu_capacity: u64,
     metadata: SnapshotMetadata,
     _lock: File,
 }
 
 pub struct HostLimits {
     pub memory_reserve_mib: u64,
+    pub memory_overcommit_ratio: f64,
+    pub vcpu_overcommit_factor: f64,
     pub disk_reserve_mib: u64,
     pub network_setup_concurrency: NonZeroUsize,
 }
@@ -239,6 +242,16 @@ impl Firecracker {
 
         host::prepare_cgroups()?;
         reconcile(&instances, &snapshots)?;
+        if !(1.0..=10.0).contains(&limits.memory_overcommit_ratio)
+            || !(1.0..=32.0).contains(&limits.vcpu_overcommit_factor)
+        {
+            return Err(io::Error::other(
+                "memory ratio must be 1–10 and vCPU factor must be 1–32",
+            ));
+        }
+        let cpu_capacity =
+            (host::physical_cores()? as f64 * limits.vcpu_overcommit_factor).floor() as u64;
+        host::memory_limits(limits.memory_reserve_mib, limits.memory_overcommit_ratio)?;
         let warm = WarmStarts::open(sandbox_dir.join("warm-snapshots"))?;
         Ok(Self {
             assets,
@@ -252,6 +265,7 @@ impl Firecracker {
             snapshot_disk_mib: AtomicU64::new(0),
             network_setups: NetworkSetups::new(limits.network_setup_concurrency),
             limits,
+            cpu_capacity,
             metadata: SnapshotMetadata {
                 format_version: SNAPSHOT_FORMAT_VERSION.into(),
                 vmm: "firecracker".into(),
@@ -317,8 +331,22 @@ impl Firecracker {
             .values()
             .map(|machine| memory_mib(&machine.record.config.resources))
             .sum();
-        let memory = available_memory_mib(self.limits.memory_reserve_mib, reserved_memory)
-            .map_err(driver_error)?;
+        let reserved_cpu = machines
+            .values()
+            .map(|machine| u64::from(machine.record.config.resources.vcpu.get()))
+            .sum();
+        check_capacity(
+            "vcpu",
+            self.cpu_capacity.saturating_sub(reserved_cpu),
+            reserved_cpu,
+            u64::from(config.resources.vcpu.get()),
+        )?;
+        let memory = available_memory_mib(
+            self.limits.memory_reserve_mib,
+            reserved_memory,
+            self.limits.memory_overcommit_ratio,
+        )
+        .map_err(driver_error)?;
         check_capacity(
             "memory",
             memory,

@@ -73,6 +73,12 @@ enum Command {
         profiles_dir: Option<PathBuf>,
         #[arg(long, default_value = "2048")]
         memory_reserve_mib: u64,
+        /// Ratio of reserved sandbox memory to allocatable physical memory.
+        #[arg(long, default_value = "1.0")]
+        memory_overcommit_ratio: f64,
+        /// Maximum admitted vCPUs per online physical core.
+        #[arg(long, default_value = "4.0")]
+        vcpu_overcommit_factor: f64,
         #[arg(long, default_value = "1024")]
         disk_reserve_mib: u64,
         /// Maximum number of concurrent namespace, TAP, and firewall setups.
@@ -139,6 +145,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
             database_dir,
             profiles_dir,
             memory_reserve_mib,
+            memory_overcommit_ratio,
+            vcpu_overcommit_factor,
             disk_reserve_mib,
             network_setup_concurrency,
             jailer,
@@ -155,6 +163,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
                 &firecracker,
                 pp_vmm::firecracker::HostLimits {
                     memory_reserve_mib,
+                    memory_overcommit_ratio,
+                    vcpu_overcommit_factor,
                     disk_reserve_mib,
                     network_setup_concurrency,
                 },

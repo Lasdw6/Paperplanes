@@ -126,6 +126,37 @@ Each sandbox has a cgroup v2 CPU quota matching its vCPUs and a memory limit
 that includes monitor overhead and 512 MiB for host-side disk writeback.
 The block device limits bandwidth to 40 MiB/s so writes stay within that
 budget. Each VM accepts one in-flight guest request.
+Memory overcommit defaults to <code>1.0</code> on fresh installs and
+upgrades. Enable it with <code>--memory-overcommit-ratio</code> at install,
+or set <code>MEMORY_OVERCOMMIT_RATIO</code> in
+<code>/etc/paperplanes/node.env</code> and restart the drained node.
+The configured ratio multiplies physical RAM minus the host reserve for
+reservation accounting. When enabled, admission also requires room for the
+incoming VM's full budget above the larger of the reserve and 5% of physical
+RAM. Linux memory PSI blocks new creates at 10% partial or 1% full stalls
+over the previous 10 seconds. An unavailable or unreadable PSI file fails
+admission. At a memory or PSI watermark the node returns HTTP 409 and
+existing guests continue. The node does not evict running guests.
+
+The sandbox cgroup subtree has an aggregate hard limit when memory
+overcommit is enabled. It leaves the same 5% or configured reserve outside
+the sandbox limit and maintains each VM's existing soft and hard limits.
+A guest that faults more memory after admission can hit reclaim and,
+at the limit, Linux can OOM-kill a process in the sandbox subtree.
+The runtime does not target the API, node, or other host services.
+Plan for guest failure if several tenants hit their limits simultaneously.
+Firecracker ballooning and free-page reporting are follow-up work.
+
+CPU admission counts configured vCPUs across all VMs, including paused
+pool members and VMs still starting. The budget is online physical cores
+times <code>--vcpu-overcommit-factor</code>, rounded down, with a default
+of <code>4.0</code>. Set <code>VCPU_OVERCOMMIT_FACTOR</code> in the same
+environment file to change it. On a 192 GiB, 36-core host dedicated to
+short-lived headless workloads, start with memory ratio <code>1.5</code>
+and vCPU factor <code>6.0</code> to reserve up to 100 profiles at 2 vCPU
+and 2 GiB, subject to runtime pressure and the other limits. Leave memory
+overcommit disabled for guests that routinely use their full allocation.
+
 The node flag <code>--network-setup-concurrency</code> limits concurrent
 namespace, TAP, and firewall setup. The default is eight concurrent setups.
 Waiting setups receive permits in arrival order. Each sandbox receives its own network.

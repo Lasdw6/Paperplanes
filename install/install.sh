@@ -3,7 +3,7 @@ set -euo pipefail
 umask 077
 
 usage() {
-    echo "Usage: $0 [--token-config HASHES.json] [--max-sandboxes LIMIT] [--profiles-dir DIRECTORY] [--rootfs IMAGE] [--sandbox-dir DIRECTORY] [--memory-reserve-mib MIB] [--disk-reserve-mib MIB] [--release vVERSION]"
+    echo "Usage: $0 [--token-config HASHES.json] [--max-sandboxes LIMIT] [--profiles-dir DIRECTORY] [--rootfs IMAGE] [--sandbox-dir DIRECTORY] [--memory-reserve-mib MIB] [--memory-overcommit-ratio RATIO] [--vcpu-overcommit-factor FACTOR] [--disk-reserve-mib MIB] [--release vVERSION]"
 }
 
 rootfs=
@@ -12,11 +12,13 @@ profiles_dir=
 max_sandboxes=64
 sandbox_dir=
 memory_reserve=
+memory_overcommit=
+vcpu_overcommit=
 disk_reserve=
 release=
 while (( $# )); do
     case "$1" in
-        --rootfs|--token-config|--max-sandboxes|--profiles-dir|--sandbox-dir|--memory-reserve-mib|--disk-reserve-mib|--release)
+        --rootfs|--token-config|--max-sandboxes|--profiles-dir|--sandbox-dir|--memory-reserve-mib|--memory-overcommit-ratio|--vcpu-overcommit-factor|--disk-reserve-mib|--release)
             if (( $# < 2 )); then usage >&2; exit 2; fi
             case "$1" in
                 --rootfs) rootfs="$2" ;;
@@ -25,6 +27,8 @@ while (( $# )); do
                 --profiles-dir) profiles_dir="$2" ;;
                 --sandbox-dir) sandbox_dir="$2" ;;
                 --memory-reserve-mib) memory_reserve="$2" ;;
+                --memory-overcommit-ratio) memory_overcommit="$2" ;;
+                --vcpu-overcommit-factor) vcpu_overcommit="$2" ;;
                 --disk-reserve-mib) disk_reserve="$2" ;;
                 --release) release="$2" ;;
             esac
@@ -70,6 +74,16 @@ sandbox_dir="${sandbox_dir:-$(previous SANDBOX_DIR)}"
 sandbox_dir="${sandbox_dir:-/var/lib/paperplanes-sandboxes}"
 memory_reserve="${memory_reserve:-$(previous MEMORY_RESERVE_MIB)}"
 memory_reserve="${memory_reserve:-2048}"
+memory_overcommit="${memory_overcommit:-$(previous MEMORY_OVERCOMMIT_RATIO)}"
+memory_overcommit="${memory_overcommit:-1.0}"
+vcpu_overcommit="${vcpu_overcommit:-$(previous VCPU_OVERCOMMIT_FACTOR)}"
+vcpu_overcommit="${vcpu_overcommit:-4.0}"
+if [[ ! "$memory_overcommit" =~ ^[0-9]{1,2}(\.[0-9]{1,3})?$ ||
+      ! "$vcpu_overcommit" =~ ^[0-9]{1,2}(\.[0-9]{1,3})?$ ]] ||
+   ! awk -v m="$memory_overcommit" -v c="$vcpu_overcommit" 'BEGIN { exit !(m>=1 && m<=10 && c>=1 && c<=32) }'; then
+    echo "Set the memory overcommit ratio to 1–10 and the vCPU overcommit factor to 1–32." >&2
+    exit 2
+fi
 disk_reserve="${disk_reserve:-$(previous DISK_RESERVE_MIB)}"
 disk_reserve="${disk_reserve:-1024}"
 if [[ ! "$sandbox_dir" =~ ^/[a-zA-Z0-9_./-]+$ || ! -d "$sandbox_dir" ||
@@ -259,8 +273,8 @@ fi
 if [[ ! -f "$config/server.env" ]]; then
     printf 'MAX_SANDBOXES=%s\n' "$max_sandboxes" > "$config/server.env"
 fi
-printf 'SANDBOX_DIR=%s\nMEMORY_RESERVE_MIB=%s\nDISK_RESERVE_MIB=%s\n' \
-    "$sandbox_dir" "$memory_reserve" "$disk_reserve" > "$config/node.env"
+printf 'SANDBOX_DIR=%s\nMEMORY_RESERVE_MIB=%s\nDISK_RESERVE_MIB=%s\nMEMORY_OVERCOMMIT_RATIO=%s\nVCPU_OVERCOMMIT_FACTOR=%s\n' \
+    "$sandbox_dir" "$memory_reserve" "$disk_reserve" "$memory_overcommit" "$vcpu_overcommit" > "$config/node.env"
 install -d -m 0755 /etc/systemd/system/paperplanes-node.service.d
 printf '[Unit]\nRequiresMountsFor=%s\n\n[Service]\nReadWritePaths=%s\n' "$sandbox_dir" "$sandbox_dir" \
     > /etc/systemd/system/paperplanes-node.service.d/storage.conf

@@ -1,6 +1,7 @@
 use crate::VmmError;
 use pp_profile::Resources;
 use std::{
+    collections::HashSet,
     ffi::CString,
     fs, io,
     mem::MaybeUninit,
@@ -74,7 +75,24 @@ pub fn remove_cgroup(id: Uuid) -> io::Result<()> {
     }
 }
 
-pub fn available_memory_mib(reserve: u64, reserved: u64) -> io::Result<u64> {
+pub fn memory_limits(reserve: u64, ratio: f64) -> io::Result<()> {
+    let path = cgroup_root().join("memory.max");
+    if ratio > 1.0 {
+        let (total, _) = meminfo()?;
+        let max = total.saturating_sub(headroom_mib(total, reserve));
+        if max == 0 {
+            return Err(io::Error::other(
+                "memory reserve leaves no room for sandboxes",
+            ));
+        }
+        fs::write(path, (max * MIB).to_string())?;
+    } else if path.exists() {
+        fs::write(path, "max")?;
+    }
+    Ok(())
+}
+
+fn meminfo() -> io::Result<(u64, u64)> {
     let contents = fs::read_to_string("/proc/meminfo")?;
     let value = |name: &str| -> io::Result<u64> {
         contents
@@ -88,10 +106,78 @@ pub fn available_memory_mib(reserve: u64, reserved: u64) -> io::Result<u64> {
             .map(|kib| kib / 1024)
             .ok_or_else(|| io::Error::other(format!("missing {name} in /proc/meminfo")))
     };
-    let available = value("MemTotal")?
-        .saturating_sub(reserved)
-        .min(value("MemAvailable")?);
-    Ok(available.saturating_sub(reserve))
+    Ok((value("MemTotal")?, value("MemAvailable")?))
+}
+
+pub fn available_memory_mib(reserve: u64, reserved: u64, ratio: f64) -> io::Result<u64> {
+    let (total, available) = meminfo()?;
+    if ratio == 1.0 {
+        return Ok(total
+            .saturating_sub(reserved)
+            .min(available)
+            .saturating_sub(reserve));
+    }
+    let capacity = (total.saturating_sub(reserve) as f64 * ratio).floor() as u64;
+    let physically_available = available.saturating_sub(headroom_mib(total, reserve));
+    if physically_available == 0 || pressured(&fs::read_to_string("/proc/pressure/memory")?)? {
+        return Ok(0);
+    }
+    Ok(capacity.saturating_sub(reserved).min(physically_available))
+}
+
+fn headroom_mib(total: u64, reserve: u64) -> u64 {
+    reserve.max(total.div_ceil(20))
+}
+
+fn pressured(contents: &str) -> io::Result<bool> {
+    let avg10 = |kind| {
+        contents
+            .lines()
+            .find_map(|line| {
+                let (name, fields) = line.split_once(' ')?;
+                (name == kind)
+                    .then(|| {
+                        fields.split_whitespace().find_map(|field| {
+                            field
+                                .strip_prefix("avg10=")?
+                                .parse::<f64>()
+                                .ok()
+                                .filter(|value| value.is_finite())
+                        })
+                    })
+                    .flatten()
+            })
+            .ok_or_else(|| io::Error::other("invalid /proc/pressure/memory"))
+    };
+    Ok(avg10("some")? >= 10.0 || avg10("full")? >= 1.0)
+}
+
+pub fn physical_cores() -> io::Result<u64> {
+    let mut cores = HashSet::new();
+    for entry in fs::read_dir("/sys/devices/system/cpu")? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if !name
+            .to_str()
+            .and_then(|name| name.strip_prefix("cpu"))
+            .is_some_and(|index| index.parse::<u32>().is_ok())
+        {
+            continue;
+        }
+        match fs::read_to_string(entry.path().join("online")) {
+            Ok(value) if value.trim() == "0" => continue,
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+        cores.insert(fs::read_to_string(
+            entry.path().join("topology/thread_siblings_list"),
+        )?);
+    }
+    if cores.is_empty() {
+        return Err(io::Error::other("no online CPU topology available"));
+    }
+    Ok(cores.len() as u64)
 }
 
 pub fn available_disk_mib(path: &Path, reserve: u64, staging: u64) -> io::Result<u64> {
@@ -181,6 +267,22 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn memory_pressure_blocks_on_either_avg10_watermark() {
+        let reading = |some, full| {
+            format!(
+                "some avg10={some} avg60=50.00 total=42\nfull avg10={full} avg60=50.00 total=51"
+            )
+        };
+        assert!(!pressured(&reading("9.99", "0.99")).unwrap());
+        assert!(pressured(&reading("10.00", "0.00")).unwrap());
+        assert!(pressured(&reading("0.00", "1.00")).unwrap());
+        assert!(pressured(&reading("0.00", "NaN")).is_err());
+        assert!(pressured("some avg10=0.00").is_err());
+        assert_eq!(headroom_mib(193_029, 2_048), 9_652);
+        assert_eq!(headroom_mib(4_096, 2_048), 2_048);
     }
 
     #[test]
