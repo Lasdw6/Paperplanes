@@ -18,22 +18,11 @@ pub const MAX_FRAME: usize = 2 * 1024 * 1024;
 pub enum Request {
     Health,
     Exec(ExecRequest),
-    Read {
-        path: String,
-    },
-    Write {
-        path: String,
-        data: FileData,
-    },
-    SetClock {
-        unix_ns: u64,
-    },
+    Read { path: String },
+    Write { path: String, data: FileData },
+    SetClock { unix_ns: u64 },
     SyncForSnapshot,
-    InitializeClone {
-        machine_id: String,
-        unix_ns: u64,
-        seed: [u8; 32],
-    },
+    InitializeClone { machine_id: String, seed: [u8; 32] },
 }
 
 #[derive(Debug, Deserialize, Serialize)]

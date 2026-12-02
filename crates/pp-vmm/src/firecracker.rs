@@ -113,6 +113,20 @@ struct SnapshotRecord {
     config: MachineConfig,
 }
 
+#[derive(Clone, Copy)]
+enum SnapshotFiles<'a> {
+    Manual(&'a Path),
+    Template(&'a Path),
+}
+
+impl<'a> SnapshotFiles<'a> {
+    fn directory(self) -> &'a Path {
+        match self {
+            Self::Manual(path) | Self::Template(path) => path,
+        }
+    }
+}
+
 impl Firecracker {
     pub fn open(
         assets: &Path,
@@ -259,7 +273,7 @@ impl Firecracker {
         &self,
         id: Uuid,
         config: &MachineConfig,
-        snapshot: Option<&Path>,
+        snapshot: Option<SnapshotFiles<'_>>,
         internal: bool,
     ) -> Result<(), VmmError> {
         let admission = CreatePhase::begin(id, "host_admit");
@@ -271,7 +285,7 @@ impl Firecracker {
             }
         }
         let mut requested_disk = disk_mib(config);
-        if let Some(dir) = snapshot {
+        if let Some(SnapshotFiles::Manual(dir)) = snapshot {
             for name in [MEMORY, VM_STATE] {
                 requested_disk += fs::metadata(dir.join(name))
                     .map_err(driver_error)?
@@ -612,7 +626,7 @@ impl Vmm for Firecracker {
     fn restore(&self, id: Uuid, snapshot: &Snapshot) -> Result<(), VmmError> {
         let dir = self.snapshots.join(snapshot.id.to_string());
         let record = self.verify_snapshot(&dir, snapshot)?;
-        self.restore_at(id, &record.config, &dir, false)
+        self.restore_at(id, &record.config, SnapshotFiles::Manual(&dir), false)
     }
 
     fn stop(&self, id: Uuid) -> Result<(), VmmError> {
@@ -692,10 +706,10 @@ impl Firecracker {
         &self,
         id: Uuid,
         config: &MachineConfig,
-        dir: &Path,
+        files: SnapshotFiles<'_>,
         internal: bool,
     ) -> Result<(), VmmError> {
-        self.allocate(id, config, Some(dir), internal)?;
+        self.allocate(id, config, Some(files), internal)?;
         let machine = self.machine(id)?;
         let result = (|| -> io::Result<()> {
             let _lifecycle = machine.lifecycle.lock().map_err(lock_io_error)?;
@@ -751,14 +765,14 @@ impl Machine {
         host::remove_cgroup(self.record.id)
     }
 
-    fn stage(&self, snapshot: Option<&Path>) -> io::Result<bool> {
+    fn stage(&self, snapshot: Option<SnapshotFiles<'_>>) -> io::Result<bool> {
         let root = self.root();
         fs::create_dir_all(root.join("run"))?;
         chown(root.join("run"), Some(self.uid()), Some(self.uid()))?;
         fs::set_permissions(root.join("run"), fs::Permissions::from_mode(0o700))?;
         let disk = root.join(ROOTFS);
         let base_image = Path::new(&self.record.config.image.image_ref);
-        let snapshot_disk = snapshot.map(|dir| dir.join(ROOTFS));
+        let snapshot_disk = snapshot.map(|files| files.directory().join(ROOTFS));
         let rootfs = snapshot_disk.as_deref().unwrap_or(base_image);
         let disk_bytes = u64::from(self.record.config.resources.disk_mb.get()) * MIB;
         let image = File::open(rootfs)?;
@@ -789,10 +803,18 @@ impl Machine {
             &root.join(KERNEL),
         )?;
         fs::set_permissions(root.join(KERNEL), fs::Permissions::from_mode(0o444))?;
-        if let Some(dir) = snapshot {
+        if let Some(files) = snapshot {
             for name in [MEMORY, VM_STATE] {
-                clone_file(&dir.join(name), &root.join(name))?;
-                fs::set_permissions(root.join(name), fs::Permissions::from_mode(0o444))?;
+                let source = files.directory().join(name);
+                let destination = root.join(name);
+                match files {
+                    SnapshotFiles::Manual(_) => {
+                        clone_file(&source, &destination)?;
+                        fs::set_permissions(&destination, fs::Permissions::from_mode(0o444))?;
+                    }
+                    // Private mappings share clean pages from the root-owned inode.
+                    SnapshotFiles::Template(_) => fs::hard_link(source, destination)?,
+                }
             }
         }
         Ok(cloned)
@@ -890,8 +912,8 @@ impl Machine {
         )
     }
 
-    fn wait_guest(&self, ready: Option<GuestReady>) -> io::Result<()> {
-        let timeout = self
+    fn readiness_timeout(&self) -> Duration {
+        let timeout_ms = self
             .record
             .config
             .readiness
@@ -902,7 +924,11 @@ impl Machine {
             })
             .min()
             .unwrap_or(15_000);
-        let timeout = Duration::from_millis(timeout.into());
+        Duration::from_millis(timeout_ms.into())
+    }
+
+    fn wait_guest(&self, ready: Option<GuestReady>) -> io::Result<()> {
+        let timeout = self.readiness_timeout();
         if let Some(ready) = ready {
             let pidfd = self
                 .process
