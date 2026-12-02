@@ -8,7 +8,10 @@ pub use fake::FakeVmm;
 
 use pp_profile::{Guest, Resources};
 use serde::{Deserialize, Serialize};
-use std::time::{Duration, Instant};
+use std::{
+    sync::atomic::{AtomicBool, Ordering},
+    time::{Duration, Instant},
+};
 use thiserror::Error;
 use uuid::Uuid;
 
@@ -64,7 +67,7 @@ pub fn record_exec_phase(sandbox: Uuid, phase: &'static str, elapsed: Duration) 
 }
 
 #[cfg(target_os = "linux")]
-fn monotonic_micros() -> Option<u64> {
+pub fn monotonic_micros() -> Option<u64> {
     let mut time = libc::timespec {
         tv_sec: 0,
         tv_nsec: 0,
@@ -156,6 +159,7 @@ pub trait Vmm: Send + Sync {
         _id: Uuid,
         _profile: &str,
         _config: &MachineConfig,
+        _cancelled: &AtomicBool,
     ) -> Result<(), VmmError> {
         Err(VmmError::Driver(
             "warm starts are unavailable on this node".into(),
@@ -180,7 +184,17 @@ pub trait Vmm: Send + Sync {
         }
     }
     fn inventory(&self) -> Result<Vec<Uuid>, VmmError>;
+    fn untracked_jails(&self) -> Result<Vec<Uuid>, VmmError> {
+        Ok(Vec::new())
+    }
     fn guest(&self, _id: Uuid, _request: pp_guest::Request) -> Result<pp_guest::Reply, VmmError> {
         Err(VmmError::GuestUnavailable)
     }
+}
+
+pub fn check_create_cancelled(cancelled: &AtomicBool) -> Result<(), VmmError> {
+    if cancelled.load(Ordering::Acquire) {
+        return Err(VmmError::Driver("sandbox create was cancelled".into()));
+    }
+    Ok(())
 }

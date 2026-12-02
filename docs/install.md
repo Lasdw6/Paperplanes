@@ -145,8 +145,11 @@ private upper drive. The host lower file is root-owned and mode
 init process mounts the guest root with OverlayFS. Each upper file lives
 inside its own jail, has the workload's disk size, and holds the full disk
 reservation until removal. The writable drive keeps the 40 MiB/s
-writeback limit. The host records the base digest in the snapshot and
-keeps a read-only link to that exact inode. [Linux OverlayFS](https://docs.kernel.org/filesystems/overlayfs.html)
+writeback limit. The node verifies the SHA-256 from the base file bytes on
+first use, opens the digest-named file without following symlinks, and pins
+the verified inode. The snapshot records the digest and keeps a read-only
+link to that inode. Restore requires the writable disk to match its recorded
+size exactly. [Linux OverlayFS](https://docs.kernel.org/filesystems/overlayfs.html)
 
 The clones share root-owned, read-only snapshot backing files. Firecracker
 maps guest memory privately, so writes belong to the individual clone.
@@ -166,12 +169,16 @@ the clones prepared so far available.
 
 If the node restarts, it discards running and starting VMs, cleans up their
 resources and releases the slots. Completed snapshots persist.
+If an individual create times out, its reservation remains in SQLite until
+the node joins the create and confirms resource cleanup. The server retries
+unacknowledged cleanup and reconciles node resources against SQLite.
 <code>ppr.ignore</code> is reserved for discovery and rejected on create.
 For an upgrade from the loopback-based runtime, drain existing sandboxes
 before running this installer and retain any snapshots you want to migrate.
 
 For any upgrade or reinstall, drain the node using approved sandbox deletes
 and stop the API, node, and node socket before running the installer.
+Upgrade both services together for the private node protocol v1.
 
 ~~~bash
 sudo systemctl stop paperplanes-server paperplanes-node.socket paperplanes-node

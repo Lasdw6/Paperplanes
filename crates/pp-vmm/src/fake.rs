@@ -97,7 +97,14 @@ impl Vmm for FakeVmm {
         self.state()?.insert(id, VmState::Created)
     }
 
-    fn start_warm(&self, id: Uuid, _profile: &str, config: &MachineConfig) -> Result<(), VmmError> {
+    fn start_warm(
+        &self,
+        id: Uuid,
+        _profile: &str,
+        config: &MachineConfig,
+        cancelled: &std::sync::atomic::AtomicBool,
+    ) -> Result<(), VmmError> {
+        crate::check_create_cancelled(cancelled)?;
         self.create(id, config)?;
         self.start(id)
     }

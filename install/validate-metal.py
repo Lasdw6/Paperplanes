@@ -265,7 +265,7 @@ def validate(tokens):
     read, operate, admin = (tokens[name] for name in ("read", "operate", "admin"))
     shared = Path("/etc/paperplanes/node.token").read_text().strip()
     describe, _ = expect(200, node("describe", shared))
-    assert describe["node_protocol_version"] == "v0"
+    assert describe["node_protocol_version"] == "v1"
     capabilities = describe["message"]["value"]
     assert capabilities["pause"] and capabilities["snapshots"]
     print(f"Node protocol v0, Firecracker {capabilities['vmm_version']}, CPU {capabilities['cpu_model']}")

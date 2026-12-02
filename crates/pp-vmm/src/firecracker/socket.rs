@@ -2,13 +2,13 @@ use crate::record_exec_phase;
 use pp_guest::{Reply, Request};
 use serde_json::Value;
 use std::{
-    fs::{self, File},
+    fs,
     io::{self, BufRead, BufReader, Read, Write},
     mem,
     os::{
         fd::{AsRawFd, OwnedFd},
         unix::{
-            fs::{PermissionsExt, chown},
+            fs::{MetadataExt, OpenOptionsExt, PermissionsExt, chown},
             net::{UnixListener, UnixStream},
         },
     },
@@ -24,25 +24,37 @@ pub struct GuestReady {
 }
 
 impl GuestReady {
-    pub fn bind(run: &Path, uid: u32) -> io::Result<Self> {
+    pub fn bind(root: &Path, uid: u32) -> io::Result<Self> {
         let name = format!("guest.sock_{}", pp_guest::READY_PORT);
-        let path = run.join(&name);
-        match fs::remove_file(&path) {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error),
+        let dir = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(root)?;
+        let metadata = dir.metadata()?;
+        if metadata.uid() != unsafe { libc::geteuid() } || metadata.mode() & 0o022 != 0 {
+            return Err(io::Error::other(
+                "readiness socket staging directory is writable by the jail",
+            ));
         }
-        // Resolve the directory through its descriptor to keep the bind address
-        // below sockaddr_un's length limit on existing installations.
-        let dir = File::open(run)?;
-        let address = format!("/proc/self/fd/{}/{}", dir.as_raw_fd(), name);
-        let ready = Self {
-            listener: UnixListener::bind(address)?,
-            path,
+        let root_fd = PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()));
+        let run = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(root_fd.join("run"))?;
+        let staging = root_fd.join(".guest-ready");
+        super::unlink(&staging)?;
+        // Use the trusted directory for metadata changes, then publish the socket
+        // by renaming it. A jail-owned entry at the destination is replaced as-is.
+        let mut ready = Self {
+            listener: UnixListener::bind(&staging)?,
+            path: staging,
         };
         fs::set_permissions(&ready.path, fs::Permissions::from_mode(0o600))?;
-        chown(&ready.path, Some(uid), Some(uid))?;
+        chown(&ready.path, Some(uid), None)?;
         ready.listener.set_nonblocking(true)?;
+        let target = PathBuf::from(format!("/proc/self/fd/{}", run.as_raw_fd())).join(&name);
+        fs::rename(&ready.path, target)?;
+        ready.path = root.join("run").join(name);
         Ok(ready)
     }
 
@@ -272,7 +284,46 @@ fn line(reader: &mut impl BufRead) -> io::Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{os::unix::net::UnixListener, thread};
+    use std::{
+        os::unix::{
+            fs::{FileTypeExt, symlink},
+            net::UnixListener,
+        },
+        thread,
+    };
+
+    #[test]
+    fn readiness_socket_replaces_a_symlink_without_touching_its_target() {
+        let jail = tempfile::tempdir().unwrap();
+        let run = jail.path().join("run");
+        fs::create_dir(&run).unwrap();
+        let outside = tempfile::NamedTempFile::new().unwrap();
+        let sentinel = outside.path();
+        fs::set_permissions(sentinel, fs::Permissions::from_mode(0o640)).unwrap();
+        let before = fs::metadata(sentinel).unwrap();
+        let socket = run.join(format!("guest.sock_{}", pp_guest::READY_PORT));
+        symlink(sentinel, &socket).unwrap();
+
+        let ready = GuestReady::bind(jail.path(), unsafe { libc::geteuid() }).unwrap();
+        let peer = UnixStream::connect(&socket).unwrap();
+        let (accepted, _) = ready.listener.accept().unwrap();
+        ensure_peer(&accepted, unsafe { libc::geteuid() }).unwrap();
+        drop(peer);
+        assert!(
+            fs::symlink_metadata(&socket)
+                .unwrap()
+                .file_type()
+                .is_socket()
+        );
+        let after = fs::metadata(sentinel).unwrap();
+        assert_eq!(
+            (before.ino(), before.uid(), before.mode()),
+            (after.ino(), after.uid(), after.mode())
+        );
+        drop(ready);
+        assert!(!socket.exists());
+        assert!(!jail.path().join(".guest-ready").exists());
+    }
 
     #[test]
     fn guest_deadline_includes_handshake_and_partial_reply() {

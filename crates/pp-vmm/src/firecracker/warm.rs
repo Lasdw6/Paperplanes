@@ -1,5 +1,5 @@
 use super::{Firecracker, MEMORY, SnapshotFiles, VM_STATE, driver_error, lock_error, retry};
-use crate::{CreatePhase, MachineConfig, Snapshot, Vmm, VmmError};
+use crate::{CreatePhase, MachineConfig, Snapshot, Vmm, VmmError, check_create_cancelled};
 use pp_guest::{Reply, Request};
 use pp_profile::{Profile, StartMode};
 use serde_json::json;
@@ -9,7 +9,10 @@ use std::{
     io::{self, Read},
     os::unix::fs::{MetadataExt, PermissionsExt, chown},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, atomic::Ordering},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 use uuid::Uuid;
 
@@ -92,30 +95,40 @@ impl WarmStarts {
         id: Uuid,
         profile: &str,
         config: &MachineConfig,
+        cancelled: &AtomicBool,
     ) -> Result<(), VmmError> {
         let lookup = CreatePhase::begin(id, "warm_lookup");
         let config = vmm.configure_warm_root(config.clone())?;
         let slot = self.slot(profile)?;
         let mut cache = slot.lock().map_err(lock_error)?;
+        check_create_cancelled(cancelled)?;
         let base = self.base(vmm, &config, &mut cache)?;
-        let pooled = cache.pool.last().copied();
-        if let Some(pooled) = pooled {
+        check_create_cancelled(cancelled)?;
+        let mut adopted = false;
+        while let Some(pooled) = cache.pool.pop() {
             let mut machines = vmm.machines()?;
             if machines.contains_key(&id) {
                 return Err(VmmError::AlreadyExists(id));
             }
-            let machine = machines.remove(&pooled).ok_or(VmmError::NotFound(pooled))?;
-            machine.internal.store(false, Ordering::Release);
-            machines.insert(id, machine);
-            cache.pool.pop();
+            if let Some(machine) = machines.get(&pooled)
+                && machine.internal.load(Ordering::Acquire)
+            {
+                let machine = machines.remove(&pooled).expect("pool entry is present");
+                machine.internal.store(false, Ordering::Release);
+                machines.insert(id, machine);
+                adopted = true;
+                break;
+            }
         }
         drop(cache);
         drop(lookup);
 
-        if pooled.is_none() {
+        if !adopted {
             vmm.verify_snapshot(&base.directory, &base.snapshot)?;
+            check_create_cancelled(cancelled)?;
             vmm.restore_at(id, &config, SnapshotFiles::Template(&base.directory), false)?;
         }
+        check_create_cancelled(cancelled)?;
         let _guest_ready = CreatePhase::begin(id, "guest_ready");
         if let Err(error) = initialize(vmm, id) {
             return Err(vmm.failed_create(id, error));

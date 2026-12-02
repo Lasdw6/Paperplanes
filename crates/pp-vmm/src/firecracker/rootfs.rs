@@ -1,11 +1,21 @@
 use super::{copy_file, host, network::output};
 use crate::MachineConfig;
+use sha2::{Digest, Sha256};
 use std::{
+    collections::HashMap,
+    ffi::CString,
     fs::{self, File, OpenOptions},
-    io,
-    os::unix::fs::{MetadataExt, OpenOptionsExt, chown},
+    io::{self, Read},
+    os::{
+        fd::AsRawFd,
+        unix::{
+            ffi::OsStrExt,
+            fs::{MetadataExt, OpenOptionsExt, fchown},
+        },
+    },
     path::{Path, PathBuf},
     process::Command,
+    sync::Mutex,
 };
 
 pub(super) const LEGACY_ROOT: &str = "rootfs.ext4";
@@ -22,20 +32,24 @@ pub(super) fn base_name(digest: &str) -> io::Result<String> {
     Ok(format!("agent-rootfs-{digest}.ext4"))
 }
 
-fn base_metadata(path: &Path, digest: &str) -> io::Result<fs::Metadata> {
+fn open_base(path: &Path, digest: &str) -> io::Result<File> {
     let expected = base_name(digest)?;
     if path.file_name().and_then(|name| name.to_str()) != Some(expected.as_str()) {
         return Err(io::Error::other(
             "base image path does not match its SHA-256",
         ));
     }
-    let metadata = fs::symlink_metadata(path)?;
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    let metadata = file.metadata()?;
     if !metadata.is_file() || metadata.uid() != 0 || metadata.mode() & 0o7777 != 0o444 {
         return Err(io::Error::other(
             "shared base image must be a root-owned 0444 file",
         ));
     }
-    Ok(metadata)
+    Ok(file)
 }
 
 pub(super) fn managed_base(path: &Path, base_directory: &Path) -> io::Result<(PathBuf, String)> {
@@ -45,25 +59,120 @@ pub(super) fn managed_base(path: &Path, base_directory: &Path) -> io::Result<(Pa
             "shared base directory must be writable only by root",
         ));
     }
-    let path = path.canonicalize()?;
-    if path.parent() != Some(base_directory) {
+    // The installer alias may be a symlink. Do not resolve the digest-named entry itself.
+    let target = match fs::read_link(path) {
+        Ok(target) => path.parent().expect("asset path has a parent").join(target),
+        Err(error) if error.kind() == io::ErrorKind::InvalidInput => path.to_owned(),
+        Err(error) => return Err(error),
+    };
+    let parent = target
+        .parent()
+        .ok_or_else(|| io::Error::other("missing base image directory"))?;
+    if parent.canonicalize()? != base_directory {
         return Err(io::Error::other(
             "shared base image must reside on the sandbox volume",
         ));
     }
-    let digest = path
+    let digest = target
         .file_name()
         .and_then(|name| name.to_str())
         .and_then(|name| name.strip_prefix("agent-rootfs-"))
         .and_then(|name| name.strip_suffix(".ext4"))
         .ok_or_else(|| io::Error::other("shared base image must have a content-addressed path"))?
         .to_owned();
-    base_metadata(&path, &digest)?;
+    let path = base_directory.join(base_name(&digest)?);
     Ok((path, digest))
 }
 
-pub(super) fn check_snapshot_base(directory: &Path, digest: &str) -> io::Result<()> {
-    base_metadata(&directory.join(base_name(digest)?), digest).map(drop)
+#[derive(Default)]
+pub(super) struct VerifiedBases(Mutex<HashMap<String, PinnedBase>>);
+
+struct PinnedBase {
+    file: File,
+    stamp: BaseStamp,
+}
+
+#[derive(PartialEq)]
+struct BaseStamp {
+    device: u64,
+    inode: u64,
+    size: u64,
+    modified: (i64, i64),
+}
+
+impl From<fs::Metadata> for BaseStamp {
+    fn from(metadata: fs::Metadata) -> Self {
+        Self {
+            device: metadata.dev(),
+            inode: metadata.ino(),
+            size: metadata.len(),
+            modified: (metadata.mtime(), metadata.mtime_nsec()),
+        }
+    }
+}
+
+impl PinnedBase {
+    fn verify(file: File, stamp: BaseStamp, digest: &str) -> io::Result<Self> {
+        let mut stream = &file;
+        let mut hash = Sha256::new();
+        let mut buffer = [0; 128 * 1024];
+        loop {
+            let read = stream.read(&mut buffer)?;
+            if read == 0 {
+                break;
+            }
+            hash.update(&buffer[..read]);
+        }
+        if format!("{:x}", hash.finalize()) != digest || BaseStamp::from(file.metadata()?) != stamp
+        {
+            return Err(io::Error::other(
+                "shared base image failed its SHA-256 verification",
+            ));
+        }
+        Ok(Self { file, stamp })
+    }
+}
+
+impl VerifiedBases {
+    pub(super) fn open(&self, path: &Path, digest: &str) -> io::Result<File> {
+        let file = open_base(path, digest)?;
+        self.verify_open(file, digest)
+    }
+
+    fn verify_open(&self, file: File, digest: &str) -> io::Result<File> {
+        let stamp = BaseStamp::from(file.metadata()?);
+        let mut bases = self.0.lock().map_err(super::lock_io_error)?;
+        if let Some(base) = bases.get(digest) {
+            if base.stamp != stamp {
+                return Err(io::Error::other(
+                    "shared base image differs from the verified inode",
+                ));
+            }
+            return base.file.try_clone();
+        }
+        let base = PinnedBase::verify(file, stamp, digest)?;
+        let file = base.file.try_clone()?;
+        bases.insert(digest.to_owned(), base);
+        Ok(file)
+    }
+}
+
+fn link_base(file: &File, destination: &Path) -> io::Result<()> {
+    let source = CString::new(format!("/proc/self/fd/{}", file.as_raw_fd()))?;
+    let destination = CString::new(destination.as_os_str().as_bytes())?;
+    if unsafe {
+        libc::linkat(
+            libc::AT_FDCWD,
+            source.as_ptr(),
+            libc::AT_FDCWD,
+            destination.as_ptr(),
+            libc::AT_SYMLINK_FOLLOW,
+        )
+    } < 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 pub(super) fn stage(
@@ -71,6 +180,7 @@ pub(super) fn stage(
     config: &MachineConfig,
     snapshot: Option<&Path>,
     uid: u32,
+    bases: &VerifiedBases,
 ) -> io::Result<bool> {
     let disk_bytes = u64::from(config.resources.disk_mb.get()) * host::MIB;
     let image = Path::new(&config.image.image_ref);
@@ -81,21 +191,23 @@ pub(super) fn stage(
             &root.join(LEGACY_ROOT),
             disk_bytes,
             uid,
+            snapshot.is_some(),
         );
     };
 
     let base_name = base_name(digest)?;
     let saved = snapshot.map(|directory| directory.join(&base_name));
     let source = saved.as_deref().unwrap_or(image);
-    if base_metadata(source, digest)?.len() > disk_bytes {
+    let base = bases.open(source, digest)?;
+    if base.metadata()?.len() > disk_bytes {
         return Err(io::Error::other(
             "profile disk is smaller than the base image",
         ));
     }
-    fs::hard_link(source, root.join(&base_name))?;
+    link_base(&base, &root.join(&base_name))?;
     let upper = root.join(UPPER);
     if let Some(directory) = snapshot {
-        return stage_writable(&directory.join(UPPER), &upper, disk_bytes, uid);
+        return stage_writable(&directory.join(UPPER), &upper, disk_bytes, uid, true);
     }
 
     let file = private_disk(&upper)?;
@@ -112,7 +224,7 @@ pub(super) fn stage(
             ])
             .arg(&upper),
     )?;
-    chown(&upper, Some(uid), Some(uid))?;
+    fchown(&file, Some(uid), Some(uid))?;
     // The sparse writable layer retains its full promised capacity.
     Ok(true)
 }
@@ -125,9 +237,20 @@ fn private_disk(path: &Path) -> io::Result<File> {
         .open(path)
 }
 
-fn stage_writable(source: &Path, target: &Path, disk_bytes: u64, uid: u32) -> io::Result<bool> {
+fn stage_writable(
+    source: &Path,
+    target: &Path,
+    disk_bytes: u64,
+    uid: u32,
+    snapshot: bool,
+) -> io::Result<bool> {
     let image = File::open(source)?;
     let source_bytes = image.metadata()?.len();
+    if snapshot && disk_bytes != source_bytes {
+        return Err(io::Error::other(
+            "snapshot disk size does not match the profile disk",
+        ));
+    }
     if disk_bytes < source_bytes {
         return Err(io::Error::other(
             "profile disk is smaller than the base image",
@@ -141,10 +264,10 @@ fn stage_writable(source: &Path, target: &Path, disk_bytes: u64, uid: u32) -> io
         copy_file(source, target, "--reflink=never")?;
         host::allocate_disk(&file, disk_bytes)?;
     }
-    if disk_bytes > source_bytes {
+    if !snapshot && disk_bytes > source_bytes {
         output(Command::new("resize2fs").arg(target))?;
     }
-    chown(target, Some(uid), Some(uid))?;
+    fchown(&file, Some(uid), Some(uid))?;
     Ok(cloned)
 }
 
@@ -153,12 +276,13 @@ pub(super) fn capture(
     directory: &Path,
     digest: Option<&str>,
     reflink: &str,
+    bases: &VerifiedBases,
 ) -> io::Result<()> {
     if let Some(digest) = digest {
         let name = base_name(digest)?;
         let source = root.join(&name);
-        base_metadata(&source, digest)?;
-        fs::hard_link(source, directory.join(name))?;
+        let base = bases.open(&source, digest)?;
+        link_base(&base, &directory.join(name))?;
         copy_file(&root.join(UPPER), &directory.join(UPPER), reflink)
     } else {
         copy_file(
@@ -166,5 +290,71 @@ pub(super) fn capture(
             &directory.join(LEGACY_ROOT),
             reflink,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn base_verification_checks_bytes_and_pins_the_inode() {
+        let directory = tempfile::tempdir().unwrap();
+        let original = b"valid base image";
+        let digest = format!("{:x}", Sha256::digest(original));
+        let base = directory.path().join(base_name(&digest).unwrap());
+        let bases = VerifiedBases::default();
+        fs::write(&base, b"invalid base image").unwrap();
+        let error = bases
+            .verify_open(File::open(&base).unwrap(), &digest)
+            .unwrap_err();
+        assert!(error.to_string().contains("SHA-256"));
+
+        fs::write(&base, original).unwrap();
+        let pin = bases
+            .verify_open(File::open(&base).unwrap(), &digest)
+            .unwrap();
+        let snapshot = directory.path().join("snapshot");
+        fs::create_dir(&snapshot).unwrap();
+        let snapshot_base = snapshot.join(base.file_name().unwrap());
+        link_base(&pin, &snapshot_base).unwrap();
+        assert!(
+            bases
+                .verify_open(File::open(&snapshot_base).unwrap(), &digest)
+                .is_ok()
+        );
+        fs::remove_file(&base).unwrap();
+        fs::write(&base, original).unwrap();
+        let error = bases
+            .verify_open(File::open(&base).unwrap(), &digest)
+            .unwrap_err();
+        assert!(error.to_string().contains("verified inode"));
+
+        fs::remove_file(&base).unwrap();
+        symlink(&snapshot_base, &base).unwrap();
+        assert_eq!(
+            open_base(&base, &digest).unwrap_err().raw_os_error(),
+            Some(libc::ELOOP)
+        );
+        assert_eq!(
+            fs::metadata(snapshot_base).unwrap().ino(),
+            pin.metadata().unwrap().ino()
+        );
+    }
+
+    #[test]
+    fn snapshot_disks_are_never_resized() {
+        let directory = tempfile::tempdir().unwrap();
+        for name in [LEGACY_ROOT, UPPER] {
+            let source = directory.path().join(name);
+            let target = directory.path().join("staged");
+            fs::write(&source, b"guest bytes").unwrap();
+            for size in [1, 1024 * 1024] {
+                let error = stage_writable(&source, &target, size, 0, true).unwrap_err();
+                assert!(error.to_string().contains("snapshot disk size"));
+                assert!(!target.exists());
+            }
+        }
     }
 }

@@ -201,7 +201,10 @@ async fn scoped_token_hashes_and_node_protocol_version_are_enforced() {
         pp_vmm::FakeVmm::default(),
         RuntimeToken::new(TOKEN).unwrap(),
     );
-    for (version, status) in [("future", StatusCode::CONFLICT), ("v0", StatusCode::OK)] {
+    for (version, status) in [
+        ("v0", StatusCode::CONFLICT),
+        (pp_api::NODE_PROTOCOL_VERSION, StatusCode::OK),
+    ] {
         let response = send_json(
             &node,
             request(Method::POST, "/node"),
