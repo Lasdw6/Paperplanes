@@ -1,0 +1,516 @@
+use super::*;
+use crate::runtime::{CreateOutcome, Runtime, RuntimeError};
+use pp_api::{CreateSandbox, Node, NodeState as ApiNodeState, Sandbox, SandboxState};
+use pp_store::{Reservation, Store};
+use pp_vmm::{FakeVmm, PreparedImage};
+use std::{
+    fs, io,
+    num::NonZeroU32,
+    path::PathBuf,
+    sync::{atomic::AtomicUsize, mpsc},
+    thread,
+    time::Instant,
+};
+use tokio::{net::TcpListener, sync::oneshot, task::spawn_blocking};
+
+struct Gate {
+    entered: oneshot::Sender<Uuid>,
+    cancelled: oneshot::Sender<()>,
+    release: mpsc::Receiver<()>,
+}
+
+struct TestVmm {
+    driver: FakeVmm,
+    artifacts: PathBuf,
+    gate: Mutex<Option<Gate>>,
+    delay_launch_once: AtomicBool,
+    delay_after_launch_once: AtomicBool,
+    starts: Arc<AtomicUsize>,
+    fail_delete: Option<Uuid>,
+    fail_template_cleanup: Option<Arc<AtomicBool>>,
+    template: Mutex<Option<Uuid>>,
+}
+
+impl TestVmm {
+    fn new(artifacts: PathBuf) -> Self {
+        Self {
+            driver: FakeVmm::default(),
+            artifacts,
+            gate: Mutex::new(None),
+            delay_launch_once: AtomicBool::new(false),
+            delay_after_launch_once: AtomicBool::new(false),
+            starts: Arc::new(AtomicUsize::new(0)),
+            fail_delete: None,
+            fail_template_cleanup: None,
+            template: Mutex::new(None),
+        }
+    }
+}
+
+impl Vmm for TestVmm {
+    fn capabilities(&self) -> Capabilities {
+        self.driver.capabilities()
+    }
+
+    fn prepare_image(&self, guest: &pp_profile::Guest) -> Result<PreparedImage, VmmError> {
+        self.driver.prepare_image(guest)
+    }
+
+    fn create(&self, id: Uuid, config: &MachineConfig) -> Result<(), VmmError> {
+        let dir = self.artifacts.join(id.to_string());
+        fs::create_dir(&dir).map_err(driver_error)?;
+        for name in ["jail", "netns", "tap"] {
+            fs::create_dir(dir.join(name)).map_err(driver_error)?;
+        }
+        self.driver.create(id, config)
+    }
+
+    fn start(&self, id: Uuid) -> Result<(), VmmError> {
+        self.driver.start(id)?;
+        self.starts.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+
+    fn start_checked(&self, id: Uuid, check: CreateCheck<'_>) -> Result<(), VmmError> {
+        if self.delay_launch_once.swap(false, Ordering::AcqRel) {
+            check.check()?;
+            thread::sleep(Duration::from_millis(350));
+        }
+        check.check()?;
+        self.start(id)?;
+        if self.delay_after_launch_once.swap(false, Ordering::AcqRel) {
+            thread::sleep(Duration::from_millis(350));
+        }
+        Ok(())
+    }
+
+    fn start_warm(
+        &self,
+        id: Uuid,
+        _profile: &str,
+        config: &MachineConfig,
+        check: CreateCheck<'_>,
+    ) -> Result<(), VmmError> {
+        if let Some(gate) = self.gate.lock().unwrap().take() {
+            gate.entered.send(id).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !check.is_cancelled() {
+                assert!(Instant::now() < deadline, "Delete did not cancel the claim");
+                thread::sleep(Duration::from_millis(1));
+            }
+            gate.cancelled.send(()).unwrap();
+            gate.release.recv_timeout(Duration::from_secs(5)).unwrap();
+        }
+        if self
+            .fail_template_cleanup
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Acquire))
+        {
+            self.create(id, config)?;
+            *self.template.lock().unwrap() = Some(id);
+            return self.delete(id);
+        }
+        // Simulate a launch past its last cancellation checkpoint.
+        self.create(id, config)?;
+        self.start(id)
+    }
+
+    fn pause(&self, id: Uuid) -> Result<(), VmmError> {
+        self.driver.pause(id)
+    }
+
+    fn resume(&self, id: Uuid) -> Result<(), VmmError> {
+        self.driver.resume(id)
+    }
+
+    fn snapshot(&self, id: Uuid) -> Result<Snapshot, VmmError> {
+        self.driver.snapshot(id)
+    }
+
+    fn restore(&self, id: Uuid, snapshot: &Snapshot) -> Result<(), VmmError> {
+        self.driver.restore(id, snapshot)
+    }
+
+    fn stop(&self, id: Uuid) -> Result<(), VmmError> {
+        self.driver.stop(id)
+    }
+
+    fn destroy(&self, id: Uuid) -> Result<(), VmmError> {
+        self.driver.destroy(id)
+    }
+
+    fn delete(&self, id: Uuid) -> Result<(), VmmError> {
+        if self.fail_delete == Some(id) {
+            return Err(VmmError::Driver(
+                "injected persistent cleanup failure".into(),
+            ));
+        }
+        if self
+            .fail_template_cleanup
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Acquire))
+            && *self.template.lock().unwrap() == Some(id)
+        {
+            return Err(VmmError::Driver(
+                "injected warm template cleanup failure".into(),
+            ));
+        }
+        self.driver.delete(id)?;
+        match fs::remove_dir_all(self.artifacts.join(id.to_string())) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(driver_error(error)),
+        }
+    }
+
+    fn inventory(&self) -> Result<Vec<Uuid>, VmmError> {
+        self.driver.inventory()
+    }
+
+    fn untracked_jails(&self) -> Result<Vec<Uuid>, VmmError> {
+        let live = self.inventory()?;
+        Ok(fs::read_dir(&self.artifacts)
+            .map_err(driver_error)?
+            .map(|entry| {
+                entry
+                    .unwrap()
+                    .file_name()
+                    .to_str()
+                    .unwrap()
+                    .parse()
+                    .unwrap()
+            })
+            .filter(|id| !live.contains(id))
+            .collect())
+    }
+}
+
+const TOKEN: &str = "warm-lifecycle-test-token";
+
+fn client(address: std::net::SocketAddr) -> NodeClient {
+    let agent = ureq::Agent::config_builder()
+        .proxy(None)
+        .timeout_global(Some(Duration::from_millis(600)))
+        .build()
+        .new_agent();
+    NodeClient::with_agent(format!("http://{address}/node"), TOKEN.into(), agent).unwrap()
+}
+
+async fn serve_fixture(fixture: TestVmm) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(
+            listener,
+            node_router(fixture, RuntimeToken::new(TOKEN).unwrap()),
+        )
+        .await
+        .unwrap();
+    });
+    (address, server)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn timed_out_warm_create_is_joined_before_capacity_is_released() {
+    let artifacts = tempfile::tempdir().unwrap();
+    let (entered, saw_entered) = oneshot::channel();
+    let (cancelled, saw_cancelled) = oneshot::channel();
+    let (release, released) = mpsc::channel();
+    let mut fixture = TestVmm::new(artifacts.path().to_owned());
+    *fixture.gate.get_mut().unwrap() = Some(Gate {
+        entered,
+        cancelled,
+        release: released,
+    });
+    let (address, server) = serve_fixture(fixture).await;
+    let mut profile = pp_profile::built_in_profiles().unwrap().remove(0);
+    profile.start = StartMode::Warm { pool_size: None };
+    let request = CreateSandbox {
+        profile_id: profile.id.clone(),
+        labels: Default::default(),
+    };
+    let runtime = spawn_blocking({
+        let profile = profile.clone();
+        move || {
+            Arc::new(
+                Runtime::new(
+                    Store::in_memory("warm-cancel").unwrap(),
+                    &[profile],
+                    Some(client(address)),
+                    NonZeroU32::MIN,
+                )
+                .unwrap(),
+            )
+        }
+    })
+    .await
+    .unwrap();
+
+    let first = spawn_blocking({
+        let runtime = Arc::clone(&runtime);
+        let request = request.clone();
+        move || runtime.create(&request, None, Instant::now(), Instant::now())
+    });
+    let id = tokio::time::timeout(Duration::from_secs(5), saw_entered)
+        .await
+        .unwrap()
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), saw_cancelled)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        runtime.store().unwrap().pending_sandboxes().unwrap()[0].id,
+        id
+    );
+    assert!(matches!(
+        runtime.create(&request, None, Instant::now(), Instant::now()),
+        Err(RuntimeError::Capacity(_))
+    ));
+    assert!(!first.is_finished());
+    release.send(()).unwrap();
+    assert!(matches!(
+        first.await.unwrap(),
+        Err(RuntimeError::Driver(error)) if error.to_string().to_lowercase().contains("timeout")
+    ));
+    assert!(
+        runtime
+            .store()
+            .unwrap()
+            .pending_sandboxes()
+            .unwrap()
+            .is_empty()
+    );
+    assert!(!artifacts.path().join(id.to_string()).exists());
+
+    spawn_blocking(move || {
+        let client = client(address);
+        assert!(matches!(
+            client.call(NodeRequest::Create {
+                id,
+                profile: Box::new(profile.clone()),
+                expires_at_us: client.create_deadline_us(),
+            }),
+            Err(VmmError::Driver(error)) if error.contains("cancelled")
+        ));
+        let orphan = Uuid::new_v4();
+        assert!(matches!(
+            client
+                .call(NodeRequest::Create {
+                    id: orphan,
+                    profile: Box::new(profile),
+                    expires_at_us: client.create_deadline_us(),
+                })
+                .unwrap(),
+            NodeReply::Ok
+        ));
+        let orphan_jail = artifacts.path().join(Uuid::new_v4().to_string());
+        fs::create_dir(&orphan_jail).unwrap();
+        assert!(matches!(
+            client.call(NodeRequest::Inventory).unwrap(),
+            NodeReply::Inventory { machines, .. } if machines == vec![orphan]
+        ));
+        runtime.reconcile_node().unwrap();
+        assert!(matches!(
+            client.call(NodeRequest::Inventory).unwrap(),
+            NodeReply::Inventory { machines, untracked_jails }
+                if machines.is_empty() && untracked_jails.is_empty()
+        ));
+        assert!(fs::read_dir(artifacts.path()).unwrap().next().is_none());
+        let Ok(CreateOutcome::Ready(replacement)) =
+            runtime.create(&request, None, Instant::now(), Instant::now())
+        else {
+            panic!("capacity was not returned");
+        };
+        assert!(matches!(
+            runtime.create(&request, None, Instant::now(), Instant::now()),
+            Err(RuntimeError::Capacity(_))
+        ));
+        runtime.delete(replacement.id).unwrap();
+        assert!(fs::read_dir(artifacts.path()).unwrap().next().is_none());
+    })
+    .await
+    .unwrap();
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn registered_create_cannot_start_after_its_launch_deadline() {
+    check_expired_create(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_vm_started_during_an_expired_claim_is_cleaned_up_before_ack() {
+    check_expired_create(true).await;
+}
+
+async fn check_expired_create(started_before_cleanup: bool) {
+    let artifacts = tempfile::tempdir().unwrap();
+    let fixture = TestVmm::new(artifacts.path().to_owned());
+    fixture
+        .delay_launch_once
+        .store(!started_before_cleanup, Ordering::Relaxed);
+    fixture
+        .delay_after_launch_once
+        .store(started_before_cleanup, Ordering::Relaxed);
+    let starts = Arc::clone(&fixture.starts);
+    let (address, server) = serve_fixture(fixture).await;
+    spawn_blocking(move || {
+        let profile = pp_profile::built_in_profiles().unwrap().remove(0);
+        let request = CreateSandbox {
+            profile_id: profile.id.clone(),
+            labels: Default::default(),
+        };
+        let mut node = client(address);
+        node.create_window = Duration::from_millis(250);
+        let runtime = Runtime::new(
+            Store::in_memory("expire-launch").unwrap(),
+            &[profile],
+            Some(node),
+            NonZeroU32::MIN,
+        )
+        .unwrap();
+        assert!(matches!(
+            runtime.create(&request, None, Instant::now(), Instant::now()),
+            Err(RuntimeError::Driver(error)) if error.to_string().contains("deadline expired")
+        ));
+        assert_eq!(
+            starts.load(Ordering::Relaxed),
+            usize::from(started_before_cleanup)
+        );
+        assert!(
+            runtime
+                .store()
+                .unwrap()
+                .pending_sandboxes()
+                .unwrap()
+                .is_empty()
+        );
+        assert!(fs::read_dir(artifacts.path()).unwrap().next().is_none());
+        let Ok(CreateOutcome::Ready(replacement)) =
+            runtime.create(&request, None, Instant::now(), Instant::now())
+        else {
+            panic!("expired launch did not return capacity");
+        };
+        assert!(matches!(
+            runtime.create(&request, None, Instant::now(), Instant::now()),
+            Err(RuntimeError::Capacity(_))
+        ));
+        assert_eq!(
+            starts.load(Ordering::Relaxed),
+            usize::from(started_before_cleanup) + 1
+        );
+        runtime.delete(replacement.id).unwrap();
+    })
+    .await
+    .unwrap();
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn failed_warm_template_cleanup_keeps_the_public_reservation_until_it_is_reaped() {
+    let artifacts = tempfile::tempdir().unwrap();
+    let fail_cleanup = Arc::new(AtomicBool::new(true));
+    let mut fixture = TestVmm::new(artifacts.path().to_owned());
+    fixture.fail_template_cleanup = Some(Arc::clone(&fail_cleanup));
+    let (address, server) = serve_fixture(fixture).await;
+    spawn_blocking(move || {
+        let mut profile = pp_profile::built_in_profiles().unwrap().remove(0);
+        profile.start = StartMode::Warm { pool_size: None };
+        let request = CreateSandbox { profile_id: profile.id.clone(), labels: Default::default() };
+        let runtime = Runtime::new(
+            Store::in_memory("warm-template-cleanup").unwrap(), &[profile],
+            Some(client(address)), NonZeroU32::MIN,
+        ).unwrap();
+        assert!(matches!(
+            runtime.create(&request, None, Instant::now(), Instant::now()),
+            Err(RuntimeError::Driver(error)) if error.to_string().contains("template cleanup failure")
+        ));
+        let pending = runtime.store().unwrap().pending_sandboxes().unwrap();
+        assert_eq!(pending.len(), 1);
+        let template = artifacts.path().join(pending[0].id.to_string());
+        assert!(template.join("jail").exists());
+        runtime.reconcile_node().unwrap();
+        assert_eq!(runtime.store().unwrap().pending_sandboxes().unwrap().len(), 1);
+        assert!(matches!(
+            runtime.create(&request, None, Instant::now(), Instant::now()),
+            Err(RuntimeError::Capacity(_))
+        ));
+        fail_cleanup.store(false, Ordering::Release);
+        runtime.reconcile_node().unwrap();
+        assert!(!template.exists());
+        assert!(runtime.store().unwrap().pending_sandboxes().unwrap().is_empty());
+        let Ok(CreateOutcome::Ready(replacement)) =
+            runtime.create(&request, None, Instant::now(), Instant::now()) else {
+                panic!("reaping the template did not return capacity");
+        };
+        runtime.delete(replacement.id).unwrap();
+    }).await.unwrap();
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn persistent_cleanup_failure_keeps_its_reservation_and_other_recovery_continues() {
+    let artifacts = tempfile::tempdir().unwrap();
+    let failed = Uuid::from_u128(1);
+    let healthy = Uuid::from_u128(2);
+    let mut fixture = TestVmm::new(artifacts.path().to_owned());
+    fixture.fail_delete = Some(failed);
+    let (address, server) = serve_fixture(fixture).await;
+    spawn_blocking(move || {
+        let profile = pp_profile::built_in_profiles().unwrap().remove(0);
+        let mut store = Store::in_memory("continue-reconciliation").unwrap();
+        store
+            .register_catalog(
+                std::slice::from_ref(&profile),
+                &Node {
+                    id: REMOTE_NODE.into(),
+                    state: ApiNodeState::Ready,
+                    protocol_version: NODE_PROTOCOL_VERSION.into(),
+                },
+            )
+            .unwrap();
+        for id in [failed, healthy] {
+            fs::create_dir(artifacts.path().join(id.to_string())).unwrap();
+            let result = store
+                .reserve_sandbox(
+                    &Sandbox {
+                        id,
+                        template_id: profile.id.clone(),
+                        profile_id: profile.id.clone(),
+                        node_id: REMOTE_NODE.into(),
+                        state: SandboxState::Running,
+                        labels: Default::default(),
+                        created_at_ms: 1,
+                    },
+                    None,
+                    Some(2),
+                    2,
+                )
+                .unwrap();
+            assert!(matches!(result, Reservation::New));
+        }
+        let runtime = Runtime::new(
+            store,
+            &[profile],
+            Some(client(address)),
+            NonZeroU32::new(2).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            runtime.store().unwrap().pending_sandboxes().unwrap().len(),
+            2
+        );
+        runtime.reconcile_node().unwrap();
+        let pending = runtime.store().unwrap().pending_sandboxes().unwrap();
+        assert_eq!(
+            pending.iter().map(|sandbox| sandbox.id).collect::<Vec<_>>(),
+            [failed]
+        );
+        assert!(artifacts.path().join(failed.to_string()).exists());
+        assert!(!artifacts.path().join(healthy.to_string()).exists());
+    })
+    .await
+    .unwrap();
+    server.abort();
+}

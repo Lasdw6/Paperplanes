@@ -1,7 +1,7 @@
 use pp_api::{ExecRequest, ExecResult};
 use pp_guest::{
-    ExecReply, ExecTimings, FileData, MAX_EXEC_OUTPUT, MAX_FILE_BYTES, PORT, Reply, Request,
-    exec_timeout,
+    ExecReply, ExecTimings, FileData, MAX_EXEC_OUTPUT, MAX_FILE_BYTES, PORT, READY_PORT, Reply,
+    Request, exec_timeout,
 };
 use std::{
     ffi::CString,
@@ -31,6 +31,9 @@ pub fn run() -> io::Result<()> {
 }
 
 fn init() -> io::Result<()> {
+    if std::env::var("PP_SHARED_ROOTFS").as_deref() == Ok("1") {
+        mount_shared_root()?;
+    }
     let shm_bytes = std::env::var("PP_SHM_MB")
         .ok()
         .and_then(|value| value.parse::<u32>().ok())
@@ -80,17 +83,63 @@ fn init() -> io::Result<()> {
     }
 }
 
-fn listen() -> io::Result<()> {
-    // The listener owns the descriptor and accepts only the hypervisor's host CID.
-    let socket = unsafe { libc::socket(libc::AF_VSOCK, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
-    if socket < 0 {
+fn mount_shared_root() -> io::Result<()> {
+    // The kernel booted from the read-only vda. Only vdb can receive writes.
+    syscall_result(unsafe {
+        libc::mount(
+            ptr::null(),
+            c"/".as_ptr(),
+            ptr::null(),
+            libc::MS_REC | libc::MS_PRIVATE,
+            ptr::null(),
+        )
+    })?;
+    syscall_result(unsafe {
+        libc::mount(
+            c"/dev/vdb".as_ptr(),
+            c"/mnt".as_ptr(),
+            c"ext4".as_ptr(),
+            0,
+            ptr::null(),
+        )
+    })?;
+    for path in ["/mnt/upper", "/mnt/work", "/mnt/root"] {
+        fs::create_dir_all(path)?;
+    }
+    syscall_result(unsafe {
+        libc::mount(
+            c"overlay".as_ptr(),
+            c"/mnt/root".as_ptr(),
+            c"overlay".as_ptr(),
+            0,
+            c"lowerdir=/,upperdir=/mnt/upper,workdir=/mnt/work"
+                .as_ptr()
+                .cast(),
+        )
+    })?;
+    std::env::set_current_dir("/mnt/root")?;
+    // Stack the old root under the new one and detach its mount tree. OverlayFS
+    // keeps references to the immutable lower and the private writable layer.
+    if unsafe { libc::syscall(libc::SYS_pivot_root, c".".as_ptr(), c".".as_ptr()) } < 0 {
         return Err(io::Error::last_os_error());
     }
-    let socket = unsafe { OwnedFd::from_raw_fd(socket) };
-    let mut address: libc::sockaddr_vm = unsafe { mem::zeroed() };
-    address.svm_family = libc::AF_VSOCK as libc::sa_family_t;
-    address.svm_cid = libc::VMADDR_CID_ANY;
-    address.svm_port = PORT;
+    syscall_result(unsafe { libc::umount2(c".".as_ptr(), libc::MNT_DETACH) })?;
+    std::env::set_current_dir("/")?;
+    syscall_result(unsafe {
+        libc::mount(
+            c"devtmpfs".as_ptr(),
+            c"/dev".as_ptr(),
+            c"devtmpfs".as_ptr(),
+            0,
+            ptr::null(),
+        )
+    })
+}
+
+fn listen() -> io::Result<()> {
+    // The listener owns the descriptor and accepts only the hypervisor's host CID.
+    let socket = vsock()?;
+    let mut address = vsock_address(libc::VMADDR_CID_ANY, PORT);
     let address_len = mem::size_of_val(&address) as libc::socklen_t;
     if unsafe {
         libc::bind(
@@ -102,6 +151,10 @@ fn listen() -> io::Result<()> {
         || unsafe { libc::listen(socket.as_raw_fd(), 32) } < 0
     {
         return Err(io::Error::last_os_error());
+    }
+    if std::env::var_os("PP_NOTIFY_READY").is_some() {
+        // A supervised restart can happen after the host listener has closed.
+        let _ = notify_ready();
     }
     loop {
         let mut length = address_len;
@@ -135,6 +188,38 @@ fn listen() -> io::Result<()> {
     }
 }
 
+fn vsock() -> io::Result<OwnedFd> {
+    let fd = unsafe { libc::socket(libc::AF_VSOCK, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+fn vsock_address(cid: u32, port: u32) -> libc::sockaddr_vm {
+    let mut address: libc::sockaddr_vm = unsafe { mem::zeroed() };
+    address.svm_family = libc::AF_VSOCK as libc::sa_family_t;
+    address.svm_cid = cid;
+    address.svm_port = port;
+    address
+}
+
+fn notify_ready() -> io::Result<()> {
+    let socket = vsock()?;
+    let address = vsock_address(libc::VMADDR_CID_HOST, READY_PORT);
+    if unsafe {
+        libc::connect(
+            socket.as_raw_fd(),
+            ptr::from_ref(&address).cast(),
+            mem::size_of_val(&address) as libc::socklen_t,
+        )
+    } < 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 fn handle(request: Request, accepted: Instant) -> Reply {
     let result = match request {
         Request::Health => Ok(Reply::Ok),
@@ -145,12 +230,53 @@ fn handle(request: Request, accepted: Instant) -> Reply {
             .and_then(|bytes| write(&path, &bytes))
             .map(|()| Reply::Ok),
         Request::SetClock { unix_ns } => set_clock(unix_ns).map(|()| Reply::Ok),
+        Request::SyncForSnapshot => File::open("/")
+            .and_then(|root| syscall_result(unsafe { libc::syncfs(root.as_raw_fd()) }))
+            .map(|()| Reply::Ok),
+        Request::InitializeClone { machine_id, seed } => {
+            initialize_clone(&machine_id, seed).map(|()| Reply::Ok)
+        }
     };
     result.unwrap_or_else(|error| match error.kind() {
         io::ErrorKind::NotFound => Reply::NotFound,
         io::ErrorKind::InvalidInput | io::ErrorKind::InvalidData => Reply::Invalid,
         _ => Reply::Failed,
     })
+}
+
+fn initialize_clone(machine_id: &str, seed: [u8; 32]) -> io::Result<()> {
+    if machine_id.len() != 32 || !machine_id.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let hostname = format!("pp-{machine_id}");
+    syscall_result(unsafe { libc::sethostname(hostname.as_ptr().cast(), hostname.len()) })?;
+    fs::write("/etc/hostname", format!("{hostname}\n"))?;
+    fs::write("/etc/machine-id", format!("{machine_id}\n"))?;
+
+    // Linux's rand_pool_info has two integer fields followed by the entropy.
+    #[repr(C)]
+    struct Seed {
+        entropy_bits: libc::c_int,
+        length: libc::c_int,
+        bytes: [u8; 32],
+    }
+    let random = File::open("/dev/random")?;
+    let seed = Seed {
+        entropy_bits: 256,
+        length: 32,
+        bytes: seed,
+    };
+    let add_entropy = libc::_IOW::<[libc::c_int; 2]>(u32::from(b'R'), 0x03);
+    let reseed = libc::_IO(u32::from(b'R'), 0x07);
+    syscall_result(unsafe { libc::ioctl(random.as_raw_fd(), add_entropy, ptr::from_ref(&seed)) })?;
+    syscall_result(unsafe { libc::ioctl(random.as_raw_fd(), reseed) })
+}
+
+fn syscall_result(result: libc::c_int) -> io::Result<()> {
+    if result < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 fn set_clock(unix_ns: u64) -> io::Result<()> {

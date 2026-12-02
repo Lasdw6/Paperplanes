@@ -1,36 +1,179 @@
-use crate::record_exec_phase;
+use crate::{CreateCheck, record_exec_phase};
 use pp_guest::{Reply, Request};
 use serde_json::Value;
 use std::{
+    ffi::{CStr, CString},
+    fs::{self, File},
     io::{self, BufRead, BufReader, Read, Write},
     mem,
     os::{
-        fd::{AsRawFd, OwnedFd},
-        unix::net::UnixStream,
+        fd::{AsRawFd, FromRawFd, OwnedFd},
+        unix::{
+            fs::{MetadataExt, OpenOptionsExt, PermissionsExt, chown},
+            net::{UnixListener, UnixStream},
+        },
     },
-    path::Path,
+    path::{Path, PathBuf},
     ptr,
     time::{Duration, Instant},
 };
 use uuid::Uuid;
 
-pub fn api(socket: &Path, uid: u32, method: &str, path: &str, body: Value) -> io::Result<Value> {
-    let mut socket = connect(socket, uid, Duration::from_secs(30))?;
+pub struct GuestReady {
+    listener: UnixListener,
+    directory: File,
+    name: CString,
+}
+
+impl GuestReady {
+    pub fn bind(root: &Path, uid: u32) -> io::Result<Self> {
+        let name = CString::new(format!("guest.sock_{}", pp_guest::READY_PORT))?;
+        let dir = open_directory(root)?;
+        let metadata = dir.metadata()?;
+        if metadata.uid() != unsafe { libc::geteuid() } || metadata.mode() & 0o022 != 0 {
+            return Err(io::Error::other(
+                "readiness socket staging directory is writable by the jail",
+            ));
+        }
+        let run = open_child_directory(&dir, c"run")?;
+        let staging = fd_path(&dir).join(".guest-ready");
+        unlink_at(&dir, c".guest-ready")?;
+        // Use the trusted directory for metadata changes, then publish the socket
+        // by renaming it. A jail-owned entry at the destination is replaced as-is.
+        let listener = UnixListener::bind(&staging)?;
+        let publish = (|| -> io::Result<()> {
+            fs::set_permissions(&staging, fs::Permissions::from_mode(0o600))?;
+            chown(&staging, Some(uid), None)?;
+            listener.set_nonblocking(true)?;
+            if unsafe {
+                libc::renameat(
+                    dir.as_raw_fd(),
+                    c".guest-ready".as_ptr(),
+                    run.as_raw_fd(),
+                    name.as_ptr(),
+                )
+            } < 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        })();
+        if let Err(error) = publish {
+            let _ = unlink_at(&dir, c".guest-ready");
+            return Err(error);
+        }
+        Ok(Self {
+            listener,
+            directory: run,
+            name,
+        })
+    }
+
+    pub fn wait(&self, pidfd: &OwnedFd, uid: u32, timeout: Duration) -> io::Result<()> {
+        let deadline = Instant::now() + timeout;
+        let mut fds = [
+            libc::pollfd {
+                fd: self.listener.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: pidfd.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "guest ready notification timed out",
+                ));
+            }
+            let ms = remaining.as_millis().max(1).try_into().unwrap_or(i32::MAX);
+            let count = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, ms) };
+            if count < 0 {
+                let error = io::Error::last_os_error();
+                if error.kind() != io::ErrorKind::Interrupted {
+                    return Err(error);
+                }
+                continue;
+            }
+            if fds[1].revents != 0 {
+                return Err(io::Error::from(io::ErrorKind::BrokenPipe));
+            }
+            if fds[0].revents != 0 {
+                let (stream, _) = self.listener.accept()?;
+                return ensure_peer(&stream, uid);
+            }
+        }
+    }
+}
+
+impl Drop for GuestReady {
+    fn drop(&mut self) {
+        let _ = unlink_at(&self.directory, &self.name);
+    }
+}
+
+fn fd_path(dir: &File) -> PathBuf {
+    PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()))
+}
+
+pub(super) fn open_directory(path: &Path) -> io::Result<File> {
+    fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(path)
+}
+
+pub(super) fn open_child_directory(dir: &File, name: &CStr) -> io::Result<File> {
+    let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    let fd = unsafe { libc::openat(dir.as_raw_fd(), name.as_ptr(), flags) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(unsafe { File::from_raw_fd(fd) })
+}
+
+pub(super) fn unlink_at(dir: &File, name: &CStr) -> io::Result<()> {
+    if unsafe { libc::unlinkat(dir.as_raw_fd(), name.as_ptr(), 0) } < 0 {
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::NotFound {
+            return Err(error);
+        }
+    }
+    Ok(())
+}
+
+pub fn api(
+    socket: &Path,
+    uid: u32,
+    method: &str,
+    path: &str,
+    body: Value,
+    check: CreateCheck<'_>,
+    timeout: Duration,
+) -> io::Result<Value> {
+    let mut socket = connect(socket, uid, check.io_timeout(timeout)?)?;
     let body = if body.is_null() {
         Vec::new()
     } else {
         serde_json::to_vec(&body)?
     };
-    write!(socket, "{method} {path} HTTP/1.1\r\nHost: localhost\r\n")?;
+    let mut request = Vec::with_capacity(128 + body.len());
+    write!(request, "{method} {path} HTTP/1.1\r\nHost: localhost\r\n")?;
     if !body.is_empty() {
         write!(
-            socket,
+            request,
             "Content-Type: application/json\r\nContent-Length: {}\r\n",
             body.len()
         )?;
     }
-    socket.write_all(b"\r\n")?;
-    socket.write_all(&body)?;
+    request.extend_from_slice(b"\r\n");
+    request.extend_from_slice(&body);
+    write_api_request(&mut socket, &request, check)?;
     let mut reader = BufReader::new(socket);
     let status = line(&mut reader)?;
     let code = status
@@ -70,6 +213,17 @@ pub fn api(socket: &Path, uid: u32, method: &str, path: &str, body: Value) -> io
     }
 }
 
+fn write_api_request(
+    socket: &mut impl Write,
+    request: &[u8],
+    check: CreateCheck<'_>,
+) -> io::Result<()> {
+    check.check().map_err(io::Error::other)?;
+    let written = socket.write_all(request);
+    check.check().map_err(io::Error::other)?;
+    written
+}
+
 pub fn guest(
     socket: &Path,
     uid: u32,
@@ -107,6 +261,12 @@ fn connect(path: &Path, uid: u32, timeout: Duration) -> io::Result<DeadlineStrea
     socket.connect(&socket2::SockAddr::unix(path)?)?;
     let stream = UnixStream::from(OwnedFd::from(socket));
     // A mutable socket directory in the jail must never redirect requests to a host service.
+    ensure_peer(&stream, uid)?;
+    stream.set_nonblocking(false)?;
+    Ok(DeadlineStream { stream, deadline })
+}
+
+fn ensure_peer(stream: &UnixStream, uid: u32) -> io::Result<()> {
     let mut credentials: libc::ucred = unsafe { mem::zeroed() };
     let mut length = mem::size_of_val(&credentials) as libc::socklen_t;
     if unsafe {
@@ -127,8 +287,7 @@ fn connect(path: &Path, uid: u32, timeout: Duration) -> io::Result<DeadlineStrea
             "unexpected Firecracker socket owner",
         ));
     }
-    stream.set_nonblocking(false)?;
-    Ok(DeadlineStream { stream, deadline })
+    Ok(())
 }
 
 struct DeadlineStream {
@@ -187,7 +346,171 @@ fn line(reader: &mut impl BufRead) -> io::Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{os::unix::net::UnixListener, thread};
+    use std::{
+        os::unix::{
+            fs::{FileTypeExt, symlink},
+            net::UnixListener,
+        },
+        thread,
+    };
+
+    #[test]
+    fn readiness_socket_replaces_a_symlink_without_touching_its_target() {
+        let jail = tempfile::tempdir().unwrap();
+        let run = jail.path().join("run");
+        fs::create_dir(&run).unwrap();
+        let outside = tempfile::NamedTempFile::new().unwrap();
+        let sentinel = outside.path();
+        fs::set_permissions(sentinel, fs::Permissions::from_mode(0o640)).unwrap();
+        let before = fs::metadata(sentinel).unwrap();
+        let socket = run.join(format!("guest.sock_{}", pp_guest::READY_PORT));
+        symlink(sentinel, &socket).unwrap();
+
+        let ready = GuestReady::bind(jail.path(), unsafe { libc::geteuid() }).unwrap();
+        let peer = UnixStream::connect(&socket).unwrap();
+        let (accepted, _) = ready.listener.accept().unwrap();
+        ensure_peer(&accepted, unsafe { libc::geteuid() }).unwrap();
+        drop(peer);
+        assert!(
+            fs::symlink_metadata(&socket)
+                .unwrap()
+                .file_type()
+                .is_socket()
+        );
+        let after = fs::metadata(sentinel).unwrap();
+        assert_eq!(
+            (before.ino(), before.uid(), before.mode()),
+            (after.ino(), after.uid(), after.mode())
+        );
+        drop(ready);
+        assert!(!socket.exists());
+        assert!(!jail.path().join(".guest-ready").exists());
+    }
+
+    #[test]
+    fn readiness_socket_rejects_a_symlinked_socket_directory() {
+        let jail = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        symlink(outside.path(), jail.path().join("run")).unwrap();
+        assert!(GuestReady::bind(jail.path(), unsafe { libc::geteuid() }).is_err());
+        assert!(fs::read_dir(outside.path()).unwrap().next().is_none());
+    }
+
+    #[test]
+    fn readiness_cleanup_uses_the_original_directory_even_if_its_path_changes() {
+        let jail = tempfile::tempdir().unwrap();
+        let run = jail.path().join("run");
+        let moved = jail.path().join("moved");
+        let name = format!("guest.sock_{}", pp_guest::READY_PORT);
+        fs::create_dir(&run).unwrap();
+        let ready = GuestReady::bind(jail.path(), unsafe { libc::geteuid() }).unwrap();
+        fs::rename(&run, &moved).unwrap();
+        fs::create_dir(&run).unwrap();
+        fs::write(run.join(&name), b"replacement").unwrap();
+        drop(ready);
+        assert!(!moved.join(&name).exists());
+        assert_eq!(fs::read(run.join(&name)).unwrap(), b"replacement");
+    }
+
+    #[test]
+    fn expired_firecracker_launch_writes_no_request() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("api.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let cancelled = std::sync::atomic::AtomicBool::new(false);
+        for (method, endpoint, request) in [
+            (
+                "PUT",
+                "/actions",
+                serde_json::json!({"action_type": "InstanceStart"}),
+            ),
+            ("PATCH", "/vm", serde_json::json!({"state": "Resumed"})),
+        ] {
+            let error = api(
+                &path,
+                unsafe { libc::geteuid() },
+                method,
+                endpoint,
+                request,
+                CreateCheck::new(&cancelled, crate::create_clock_us()),
+                Duration::from_secs(30),
+            )
+            .unwrap_err();
+            assert!(error.to_string().contains("deadline expired"));
+            assert_eq!(
+                listener.accept().unwrap_err().kind(),
+                io::ErrorKind::WouldBlock
+            );
+        }
+    }
+
+    #[test]
+    fn waits_for_the_firecracker_reply_only_until_the_create_deadline() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("api.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let cancelled = std::sync::atomic::AtomicBool::new(false);
+        let deadline_us = crate::create_clock_us() + 500_000;
+        let fixture = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let mut request = Vec::new();
+            stream.read_to_end(&mut request).unwrap();
+            assert!(request.starts_with(b"PUT /actions HTTP/1.1"));
+        });
+        let error = api(
+            &path,
+            unsafe { libc::geteuid() },
+            "PUT",
+            "/actions",
+            serde_json::json!({"action_type": "InstanceStart"}),
+            CreateCheck::new(&cancelled, deadline_us),
+            Duration::from_secs(30),
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(crate::create_clock_us() - deadline_us < 2_000_000);
+        fixture.join().unwrap();
+    }
+    #[test]
+    fn checks_deadline_again_if_the_launch_write_crosses_it() {
+        struct DelayedWrite {
+            deadline_us: u64,
+            bytes: Vec<u8>,
+        }
+
+        impl Write for DelayedWrite {
+            fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+                while crate::create_clock_us() < self.deadline_us {
+                    thread::sleep(Duration::from_millis(1));
+                }
+                self.bytes.write(data)
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let deadline_us = crate::create_clock_us() + 500_000;
+        let mut socket = DelayedWrite {
+            deadline_us,
+            bytes: Vec::new(),
+        };
+        let cancelled = std::sync::atomic::AtomicBool::new(false);
+        let request = b"PUT /actions HTTP/1.1\r\n\r\n";
+        let error = write_api_request(
+            &mut socket,
+            request,
+            CreateCheck::new(&cancelled, deadline_us),
+        )
+        .unwrap_err();
+        assert_eq!(socket.bytes, request);
+        assert!(error.to_string().contains("deadline expired"));
+    }
 
     #[test]
     fn guest_deadline_includes_handshake_and_partial_reply() {

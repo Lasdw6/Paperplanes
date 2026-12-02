@@ -8,15 +8,24 @@ use axum::{
 use pp_api::NODE_PROTOCOL_VERSION;
 use pp_guest::{Reply as GuestReply, Request as GuestRequest};
 use pp_profile::{Profile, StartMode};
-use pp_vmm::{Capabilities, MachineConfig, Snapshot, Vmm, VmmError};
+use pp_vmm::{Capabilities, CreateCheck, MachineConfig, Snapshot, Vmm, VmmError, create_clock_us};
 use serde::{Deserialize, Serialize};
-use std::{sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
+use tokio::sync::watch;
 use uuid::Uuid;
 
 #[cfg(target_os = "linux")]
 mod transport;
 
 pub(crate) const REMOTE_NODE: &str = "local-firecracker";
+pub(crate) const NODE_REQUEST_TIMEOUT: Duration = Duration::from_secs(360);
 
 #[derive(Deserialize, Serialize)]
 struct Envelope<T> {
@@ -38,12 +47,29 @@ impl<T> Envelope<T> {
 pub(crate) enum NodeRequest {
     Describe,
     Inventory,
-    Create { id: Uuid, profile: Box<Profile> },
-    SetPaused { id: Uuid, paused: bool },
-    Delete { id: Uuid },
-    Guest { id: Uuid, request: GuestRequest },
-    Snapshot { id: Uuid },
-    Restore { id: Uuid, snapshot: Snapshot },
+    Create {
+        id: Uuid,
+        profile: Box<Profile>,
+        expires_at_us: u64,
+    },
+    SetPaused {
+        id: Uuid,
+        paused: bool,
+    },
+    Delete {
+        id: Uuid,
+    },
+    Guest {
+        id: Uuid,
+        request: GuestRequest,
+    },
+    Snapshot {
+        id: Uuid,
+    },
+    Restore {
+        id: Uuid,
+        snapshot: Snapshot,
+    },
 }
 
 #[derive(Deserialize, Serialize)]
@@ -51,18 +77,25 @@ pub(crate) enum NodeRequest {
 pub(crate) enum NodeReply {
     Ok,
     Capabilities(Capabilities),
-    Inventory(Vec<Uuid>),
+    Inventory {
+        machines: Vec<Uuid>,
+        untracked_jails: Vec<Uuid>,
+    },
     Guest(GuestReply),
     Snapshot(Snapshot),
     Error(String),
     GuestBusy,
-    HostCapacity { limit: u32, current: u32 },
+    HostCapacity {
+        limit: u32,
+        current: u32,
+    },
 }
 
 pub struct NodeClient {
     endpoint: String,
     token: String,
     agent: ureq::Agent,
+    create_window: Duration,
 }
 
 impl NodeClient {
@@ -98,7 +131,12 @@ impl NodeClient {
             endpoint,
             token,
             agent,
+            create_window: NODE_REQUEST_TIMEOUT,
         })
+    }
+
+    pub(crate) fn create_deadline_us(&self) -> u64 {
+        create_clock_us() + self.create_window.as_micros() as u64
     }
 
     pub(crate) fn call(&self, request: NodeRequest) -> Result<NodeReply, VmmError> {
@@ -129,14 +167,87 @@ fn node_config() -> ureq::config::Config {
         .proxy(None)
         .max_redirects(0)
         .timeout_connect(Some(Duration::from_secs(3)))
-        .timeout_global(Some(Duration::from_secs(360)))
+        .timeout_global(Some(NODE_REQUEST_TIMEOUT))
         .build()
+}
+
+const REQUEST_WINDOW_US: u64 = NODE_REQUEST_TIMEOUT.as_secs() * 1_000_000;
+
+#[derive(Default)]
+struct CreateClaims {
+    active: HashMap<Uuid, Arc<CreateClaim>>,
+    cancelled: HashMap<Uuid, u64>,
+    prune_after_us: u64,
+}
+
+impl CreateClaims {
+    fn prune(&mut self, now: u64) {
+        if now >= self.prune_after_us {
+            self.cancelled.retain(|_, expires| *expires > now);
+            self.prune_after_us = now + REQUEST_WINDOW_US;
+        }
+    }
+}
+
+#[derive(Default)]
+struct CreateClaim {
+    cancelled: AtomicBool,
+    finished: watch::Sender<bool>,
+}
+
+struct ClaimGuard {
+    state: Arc<Mutex<CreateClaims>>,
+    id: Uuid,
+    claim: Arc<CreateClaim>,
+}
+
+impl ClaimGuard {
+    fn register(
+        state: &Arc<Mutex<CreateClaims>>,
+        id: Uuid,
+        expires_at_us: u64,
+    ) -> Result<Self, VmmError> {
+        let now = create_clock_us();
+        let mut claims = state.lock().map_err(driver_error)?;
+        claims.prune(now);
+        if expires_at_us <= now
+            || expires_at_us > now + REQUEST_WINDOW_US
+            || claims
+                .cancelled
+                .get(&id)
+                .is_some_and(|expires| *expires > now)
+        {
+            return Err(VmmError::Driver(
+                "sandbox create was cancelled or expired".into(),
+            ));
+        }
+        if claims.active.contains_key(&id) {
+            return Err(VmmError::AlreadyExists(id));
+        }
+        let claim = Arc::new(CreateClaim::default());
+        claims.active.insert(id, Arc::clone(&claim));
+        Ok(Self {
+            state: Arc::clone(state),
+            id,
+            claim,
+        })
+    }
+}
+
+impl Drop for ClaimGuard {
+    fn drop(&mut self) {
+        if let Ok(mut claims) = self.state.lock() {
+            claims.active.remove(&self.id);
+        }
+        self.claim.finished.send_replace(true);
+    }
 }
 
 #[derive(Clone)]
 struct NodeState {
     vmm: Arc<dyn Vmm>,
     guest_workers: Arc<GuestSlots>,
+    creates: Arc<Mutex<CreateClaims>>,
     auth: RuntimeToken,
 }
 
@@ -148,6 +259,7 @@ pub fn node_router(vmm: impl Vmm + 'static, auth: RuntimeToken) -> Router {
             .with_state(NodeState {
                 vmm: Arc::new(vmm),
                 guest_workers: Arc::new(GuestSlots::default()),
+                creates: Arc::new(Mutex::new(CreateClaims::default())),
                 auth,
             }),
     )
@@ -165,6 +277,47 @@ async fn handle_node(
     if request.node_protocol_version != NODE_PROTOCOL_VERSION {
         return Err(StatusCode::CONFLICT);
     }
+    if let NodeRequest::Delete { id } = request.message {
+        // Fence a Create that has been sent but has not reached this handler.
+        let pending = {
+            let now = create_clock_us();
+            let mut creates = state
+                .creates
+                .lock()
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            creates.prune(now);
+            creates.cancelled.insert(id, now + REQUEST_WINDOW_US);
+            creates.active.get(&id).map(|claim| {
+                claim.cancelled.store(true, Ordering::Release);
+                claim.finished.subscribe()
+            })
+        };
+        // The cleanup continues even if the API loses its connection while joining.
+        let reply = tokio::spawn(async move {
+            if let Some(mut pending) = pending {
+                let _ = pending.wait_for(|finished| *finished).await;
+            }
+            tokio::task::spawn_blocking(move || {
+                reply_for(state.vmm.delete(id).map(|()| NodeReply::Ok))
+            })
+            .await
+        })
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        return Ok(Json(Envelope::new(reply)));
+    }
+    let claim = if let NodeRequest::Create {
+        id, expires_at_us, ..
+    } = &request.message
+    {
+        match ClaimGuard::register(&state.creates, *id, *expires_at_us) {
+            Ok(claim) => Some((claim, *expires_at_us)),
+            Err(error) => return Ok(Json(Envelope::new(reply_for(Err(error))))),
+        }
+    } else {
+        None
+    };
     let permit = if let NodeRequest::Guest { id, .. } = &request.message {
         match state.guest_workers.acquire(*id) {
             Ok(permit) => Some(permit),
@@ -176,43 +329,67 @@ async fn handle_node(
     };
     let reply = tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        let result = match &request.message {
-            NodeRequest::Create { profile, .. } if !matches!(profile.start, StartMode::Cold) => {
-                Err(VmmError::Driver("this node supports cold starts".into()))
-            }
-            _ => apply(state.vmm.as_ref(), request.message),
-        };
-        match result {
-            Ok(reply) => reply,
-            Err(VmmError::GuestBusy) => NodeReply::GuestBusy,
-            Err(VmmError::HostCapacity { limit, current, .. }) => {
-                NodeReply::HostCapacity { limit, current }
-            }
-            Err(error) => NodeReply::Error(error.to_string()),
-        }
+        let check = claim
+            .as_ref()
+            .map_or_else(CreateCheck::default, |(guard, deadline)| {
+                CreateCheck::new(&guard.claim.cancelled, *deadline)
+            });
+        reply_for(apply(state.vmm.as_ref(), request.message, check))
     })
     .await
     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     Ok(Json(Envelope::new(reply)))
 }
 
-pub(crate) fn apply(vmm: &dyn Vmm, request: NodeRequest) -> Result<NodeReply, VmmError> {
+fn reply_for(result: Result<NodeReply, VmmError>) -> NodeReply {
+    match result {
+        Ok(reply) => reply,
+        Err(VmmError::GuestBusy) => NodeReply::GuestBusy,
+        Err(VmmError::HostCapacity { limit, current, .. }) => {
+            NodeReply::HostCapacity { limit, current }
+        }
+        Err(error) => NodeReply::Error(error.to_string()),
+    }
+}
+
+pub(crate) fn apply(
+    vmm: &dyn Vmm,
+    request: NodeRequest,
+    check: CreateCheck<'_>,
+) -> Result<NodeReply, VmmError> {
     match request {
         NodeRequest::Describe => return Ok(NodeReply::Capabilities(vmm.capabilities())),
-        NodeRequest::Inventory => return Ok(NodeReply::Inventory(vmm.inventory()?)),
-        NodeRequest::Create { id, profile } => {
+        NodeRequest::Inventory => {
+            return Ok(NodeReply::Inventory {
+                machines: vmm.inventory()?,
+                untracked_jails: vmm.untracked_jails()?,
+            });
+        }
+        NodeRequest::Create { id, profile, .. } => {
+            check.check()?;
             profile.validate().map_err(driver_error)?;
-            let image = vmm.prepare_image(&profile.guest)?;
-            vmm.create(
-                id,
-                &MachineConfig {
-                    image,
-                    resources: profile.resources,
-                    egress: profile.egress,
-                    readiness: profile.readiness,
-                },
-            )?;
-            if let Err(error) = vmm.start(id) {
+            let config = MachineConfig {
+                image: vmm.prepare_image(&profile.guest)?,
+                resources: profile.resources,
+                egress: profile.egress,
+                readiness: profile.readiness,
+            };
+            let started = match profile.start {
+                StartMode::Cold => {
+                    vmm.create(id, &config)?;
+                    vmm.start_checked(id, check)
+                }
+                StartMode::Warm { .. } => {
+                    vmm.start_warm(id, &profile.id, &config, check)?;
+                    Ok(())
+                }
+                StartMode::WarmSnapshot { .. } => {
+                    return Err(VmmError::Driver(
+                        "use start.mode = warm for snapshot-backed starts".into(),
+                    ));
+                }
+            };
+            if let Err(error) = started.and_then(|()| check.check()) {
                 if let Err(cleanup) = vmm.delete(id) {
                     return Err(VmmError::Driver(format!(
                         "{error}; cleanup failed: {cleanup}"
@@ -234,6 +411,9 @@ pub(crate) fn apply(vmm: &dyn Vmm, request: NodeRequest) -> Result<NodeReply, Vm
 fn driver_error(error: impl std::fmt::Display) -> VmmError {
     VmmError::Driver(error.to_string())
 }
+
+#[cfg(test)]
+mod lifecycle_tests;
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests {

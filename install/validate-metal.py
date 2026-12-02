@@ -3,6 +3,7 @@
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from datetime import datetime, timezone
 import hashlib
 import http.client
@@ -26,9 +27,13 @@ import uuid
 
 STATE = Path("/var/lib/paperplanes-sandboxes")
 NODE_SOCKET = "/run/paperplanes-node.sock"
+NODE_PROTOCOL_VERSION = "v1"
 CGROUPS = Path("/sys/fs/cgroup/paperplanes-vms")
 DATABASE = "/var/lib/paperplanes/server/runtime.sqlite3"
 LIMIT = 10
+RESTORE_WATCHDOG_SECONDS = 45
+RESTORE_CLEANUP_SECONDS = 12
+RESTORE_WATCHDOG_MARGIN_SECONDS = 5
 
 
 class NodeConnection(http.client.HTTPConnection):
@@ -45,19 +50,31 @@ def mark(label):
     print(f"{datetime.now(timezone.utc).isoformat()} {label}", flush=True)
 
 
-def call(method, path, token=None, payload=None, headers=None, local_node=False):
+def call(method, path, token=None, payload=None, headers=None, local_node=False, timeout=380):
     headers = dict(headers or {})
     if token:
         headers["Authorization"] = f"Bearer {token}"
     if isinstance(payload, dict):
         headers["Content-Type"] = "application/json"
         payload = json.dumps(payload).encode()
-    conn = (NodeConnection if local_node else http.client.HTTPConnection)("localhost", 8080, timeout=380)
+    conn = (NodeConnection if local_node else http.client.HTTPConnection)("localhost", 8080, timeout=timeout)
     start = time.monotonic()
+    deadline = start + timeout
+
+    def remaining():
+        seconds = deadline - time.monotonic()
+        if seconds <= 0:
+            raise TimeoutError(f"{method} {path} timed out")
+        return seconds
+
     try:
         conn.request(method, path, body=payload, headers=headers)
+        conn.sock.settimeout(remaining())
         response = conn.getresponse()
+        if conn.sock is not None:
+            conn.sock.settimeout(remaining())
         body = response.read()
+        remaining()
         if response.getheader("Content-Type", "").partition(";")[0] == "application/json":
             body = json.loads(body)
         return response.status, body, 1000 * (time.monotonic() - start)
@@ -128,12 +145,79 @@ def clock_skew(sandbox, token):
     return skew
 
 
-def node(operation, shared, version="v0", **fields):
+def node(operation, shared, version=NODE_PROTOCOL_VERSION, *, timeout=380, **fields):
     return call(
         "POST", "/node", shared,
         {"node_protocol_version": version, "message": {"operation": operation, **fields}},
-        local_node=True,
+        local_node=True, timeout=timeout,
     )
+
+
+@contextmanager
+def isolate_node_restore():
+    service = "paperplanes-server.service"
+    watchdog = f"paperplanes-validation-recover-{uuid.uuid4().hex}"
+    stop_by = time.monotonic() + RESTORE_WATCHDOG_SECONDS - RESTORE_WATCHDOG_MARGIN_SECONDS
+    # Let PID 1 own both the stop and the restart. ExecStopPost runs even if
+    # the worker dies or the validator disappears and RuntimeMaxSec elapses.
+    subprocess.run([
+        "systemd-run", "--quiet", "--collect", "--unit", watchdog,
+        "--service-type=exec", f"--property=RuntimeMaxSec={RESTORE_WATCHDOG_SECONDS}s",
+        f"--property=ExecStopPost=/usr/bin/systemctl start {service}",
+        "/bin/sh", "-c", f"/usr/bin/systemctl stop {service} && exec /usr/bin/sleep infinity",
+    ], check=True)
+    try:
+        deadline = time.monotonic() + 15
+        while subprocess.check_output(
+            ["systemctl", "show", "--property=ActiveState", "--value", service],
+            text=True,
+        ).strip() != "inactive":
+            if time.monotonic() >= deadline:
+                raise TimeoutError("API did not stop for the isolated restore")
+            time.sleep(0.05)
+        yield stop_by
+    finally:
+        subprocess.run(
+            ["systemctl", "stop", watchdog + ".service"], check=False,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        subprocess.run(["systemctl", "start", service], check=True)
+        await_health()
+
+
+def check_snapshot_restore(snapshot, shared):
+    # This driver-level restore does not have a scheduler reservation.
+    with isolate_node_restore() as cleanup_deadline:
+        restore_deadline = cleanup_deadline - RESTORE_CLEANUP_SECONDS
+        restored = str(uuid.uuid4())
+
+        def command(operation, deadline=restore_deadline, **fields):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError(f"{operation} exceeded the isolated snapshot test budget")
+            return expect(200, node(operation, shared, timeout=remaining, id=restored, **fields))
+
+        try:
+            incompatible = json.loads(json.dumps(snapshot))
+            incompatible["metadata"]["cpu_model"] = "compatibility-check"
+            reply, _ = command("restore", snapshot=incompatible)
+            assert "incompatible" in reply["message"].get("value", ""), reply
+            reply, _ = command("restore", snapshot=snapshot)
+            assert reply["message"]["result"] == "ok", reply
+            reply, _ = command("set_paused", paused=False)
+            assert reply["message"]["result"] == "ok", reply
+            before = time.time_ns()
+            reply, _ = command("guest", request={"op": "exec", "argv": ["date", "+%s%N"]})
+            after = time.time_ns()
+            restored_time = int(reply["message"]["value"]["value"]["stdout"])
+            skew = abs(restored_time - (before + after) // 2) / 1e9
+            assert skew < 1
+            reply, _ = command("guest", request={"op": "read", "path": "/root/round-trip"})
+            assert reply["message"]["value"] == {"status": "file", "value": "AHBoYXNlLTENCv8="}, reply
+            print(f"Full snapshot restored with its private disk and guest clock skew={skew:.6f} s. CPU mismatch rejected.")
+        finally:
+            reply, _ = command("delete", deadline=cleanup_deadline)
+            assert reply["message"]["result"] == "ok", reply
 
 
 def check_network(sandbox, token, allowed):
@@ -162,6 +246,12 @@ def check_clean():
 
 def cpu_usage(group):
     return int(dict(row.split() for row in (group / "cpu.stat").read_text().splitlines())["usage_usec"])
+
+
+def check_disk_cap(disk):
+    # Reflink clones may retain holes even when their guest filesystem is full.
+    assert disk.stat().st_size == 4 * 1024**3
+    assert shutil.disk_usage(disk.parent).free > 0
 
 
 def resource_limits(vm, peer, read, operate):
@@ -200,7 +290,7 @@ def resource_limits(vm, peer, read, operate):
         result, _ = fill.result()
     assert result["exit_code"] != 0 and "No space left on device" in result["stderr"], result
     disk = STATE / "jails" / "firecracker" / str(uuid.UUID(vm)) / "root/rootfs.ext4"
-    assert disk.stat().st_blocks * 512 >= disk.stat().st_size == 4 * 1024**3
+    check_disk_cap(disk)
     _, after_ms = expect(200, call("GET", "/v0/sandboxes", read))
     file_round_trip(peer, operate)
     expect(200, call("POST", vm_path + "/exec", operate, {"argv": ["rm", "-f", "/root/volume-fill"]}))
@@ -265,11 +355,11 @@ def validate(tokens):
     read, operate, admin = (tokens[name] for name in ("read", "operate", "admin"))
     shared = Path("/etc/paperplanes/node.token").read_text().strip()
     describe, _ = expect(200, node("describe", shared))
-    assert describe["node_protocol_version"] == "v0"
+    assert describe["node_protocol_version"] == NODE_PROTOCOL_VERSION
     capabilities = describe["message"]["value"]
     assert capabilities["pause"] and capabilities["snapshots"]
-    print(f"Node protocol v0, Firecracker {capabilities['vmm_version']}, CPU {capabilities['cpu_model']}")
-    expect(409, node("describe", shared, version="mismatch"))
+    print(f"Node protocol {NODE_PROTOCOL_VERSION}, Firecracker {capabilities['vmm_version']}, CPU {capabilities['cpu_model']}")
+    expect(409, node("describe", shared, version="v0"))
     expect(401, node("describe", "invalid-validation-token"))
     expect(403, call("POST", "/v0/sandboxes", read, {"profile_id": "agent"}))
     expect(400, call("POST", "/v0/sandboxes", operate, {"profile_id": "agent", "labels": {"ppr.ignore": "true"}}))
@@ -330,7 +420,6 @@ def validate(tokens):
     print(f"Pause={pause_ms:.2f} ms resume={resume_ms:.2f} ms guest clock skew={skew:.6f} s.")
 
     snapshot = None
-    restored = None
     try:
         expect(200, call("POST", path + "/pause", operate))
         reply, _ = expect(200, node("snapshot", shared, id=first_id))
@@ -338,28 +427,8 @@ def validate(tokens):
         snapshot = reply["message"]["value"]
         expect(204, call("DELETE", path, admin))
         time.sleep(1.1)
-        restored = str(uuid.uuid4())
-        incompatible = json.loads(json.dumps(snapshot))
-        incompatible["metadata"]["cpu_model"] = "compatibility-check"
-        reply, _ = expect(200, node("restore", shared, id=restored, snapshot=incompatible))
-        assert "incompatible" in reply["message"].get("value", ""), reply
-        reply, _ = expect(200, node("restore", shared, id=restored, snapshot=snapshot))
-        assert reply["message"]["result"] == "ok", reply
-        reply, _ = expect(200, node("set_paused", shared, id=restored, paused=False))
-        assert reply["message"]["result"] == "ok", reply
-        before = time.time_ns()
-        reply, _ = expect(200, node("guest", shared, id=restored, request={"op": "exec", "argv": ["date", "+%s%N"]}))
-        after = time.time_ns()
-        restored_time = int(reply["message"]["value"]["value"]["stdout"])
-        skew = abs(restored_time - (before + after) // 2) / 1e9
-        assert skew < 1
-        reply, _ = expect(200, node("guest", shared, id=restored, request={"op": "read", "path": "/root/round-trip"}))
-        assert reply["message"]["value"] == {"status": "file", "value": "AHBoYXNlLTENCv8="}, reply
-        print(f"Full snapshot restored with its private disk and guest clock skew={skew:.6f} s. CPU mismatch rejected.")
+        check_snapshot_restore(snapshot, shared)
     finally:
-        if restored:
-            reply, _ = expect(200, node("delete", shared, id=restored))
-            assert reply["message"]["result"] == "ok", reply
         if snapshot:
             shutil.rmtree(STATE / "snapshots" / str(uuid.UUID(snapshot["id"])))
 

@@ -6,20 +6,20 @@ use pp_api::{
 use pp_guest::{Reply, Request};
 use pp_profile::{Profile, ValidationError};
 use pp_store::{Reservation, Store, StoreError};
-use pp_vmm::{CreatePhase, FakeVmm, VmmError, record_exec_phase};
+use pp_vmm::{CreateCheck, CreatePhase, FakeVmm, VmmError, record_exec_phase};
 use std::{
     collections::{HashMap, HashSet},
-    hash::{DefaultHasher, Hash, Hasher},
     num::NonZeroU32,
     sync::{Arc, Mutex, MutexGuard, Weak},
-    time::{Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use thiserror::Error;
+use tokio::sync::watch;
 use uuid::Uuid;
 
 const FAKE_NODE: &str = "local-fake";
 const PROTECTED_LABEL: &str = "ppr.ignore";
-const SANDBOX_LOCKS: usize = 64;
+const RECONCILE_LOG_INTERVAL: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Error)]
 pub enum RuntimeError {
@@ -60,8 +60,15 @@ impl Backend {
 
     fn call(&self, request: NodeRequest) -> Result<NodeReply, RuntimeError> {
         match self {
-            Self::Fake(vmm) => Ok(apply(vmm, request)?),
+            Self::Fake(vmm) => Ok(apply(vmm, request, CreateCheck::default())?),
             Self::Node(node) => Ok(node.call(request)?),
+        }
+    }
+
+    fn delete(&self, id: Uuid) -> Result<(), RuntimeError> {
+        match self.call(NodeRequest::Delete { id })? {
+            NodeReply::Ok => Ok(()),
+            _ => Err(VmmError::Driver("unexpected node delete response".into()).into()),
         }
     }
 }
@@ -71,7 +78,13 @@ pub(crate) struct Runtime {
     backend: Backend,
     max_sandboxes: NonZeroU32,
     sandbox_locks: Mutex<HashMap<Uuid, Weak<Mutex<()>>>>,
-    key_locks: [Mutex<()>; SANDBOX_LOCKS],
+    reservations_changed: watch::Sender<()>,
+    reconciliation_errors: Mutex<HashMap<Uuid, Instant>>,
+}
+
+pub(crate) enum CreateOutcome {
+    Ready(Sandbox),
+    Pending(Uuid),
 }
 
 impl Runtime {
@@ -114,22 +127,24 @@ impl Runtime {
             backend,
             max_sandboxes,
             sandbox_locks: Mutex::new(HashMap::new()),
-            key_locks: std::array::from_fn(|_| Mutex::new(())),
+            reservations_changed: watch::Sender::new(()),
+            reconciliation_errors: Mutex::new(HashMap::new()),
         };
         runtime.recover()?;
         Ok(runtime)
     }
 
     fn recover(&self) -> Result<(), RuntimeError> {
-        let pending = self.store()?.pending_sandboxes()?;
-        for sandbox in pending {
-            if sandbox.node_id == self.backend.id() && !sandbox.labels.contains_key(PROTECTED_LABEL)
-            {
-                self.backend.call(NodeRequest::Delete { id: sandbox.id })?;
-                self.store()?.cancel_reservation(sandbox.id)?;
-            }
-        }
+        // Remote cleanup runs in maintenance. The API can start while the node
+        // is finishing a timed-out launch, with its reservation still counted.
         if matches!(self.backend, Backend::Fake(_)) {
+            let pending = self.store()?.pending_sandboxes()?;
+            for sandbox in pending {
+                if sandbox.node_id == FAKE_NODE && !sandbox.labels.contains_key(PROTECTED_LABEL) {
+                    self.backend.delete(sandbox.id)?;
+                    self.cancel_reservation(sandbox.id)?;
+                }
+            }
             let sandboxes = self.store()?.sandboxes()?;
             for sandbox in sandboxes
                 .into_iter()
@@ -145,7 +160,6 @@ impl Runtime {
                 }
             }
         }
-        self.reconcile_node()?;
         self.purge_keys()
     }
 
@@ -153,39 +167,101 @@ impl Runtime {
         let Backend::Node(node) = &self.backend else {
             return Ok(());
         };
+        if let Ok(mut errors) = self.reconciliation_errors.lock() {
+            errors.retain(|_, logged| logged.elapsed() < RECONCILE_LOG_INTERVAL);
+        }
         let (active, pending) = {
             let store = self.store()?;
             (store.sandboxes()?, store.pending_sandboxes()?)
         };
-        let NodeReply::Inventory(ids) = node.call(NodeRequest::Inventory)? else {
+        let NodeReply::Inventory {
+            machines,
+            untracked_jails,
+        } = node.call(NodeRequest::Inventory)?
+        else {
             return Err(VmmError::Driver("invalid node inventory response".into()).into());
         };
-        let ids: HashSet<_> = ids.into_iter().collect();
-        for (sandboxes, pending) in [(active, false), (pending, true)] {
-            for sandbox in sandboxes {
-                if sandbox.node_id != self.backend.id()
-                    || sandbox.labels.contains_key(PROTECTED_LABEL)
-                    || ids.contains(&sandbox.id)
-                {
-                    continue;
-                }
-                let lock = self.sandbox_lock(sandbox.id)?;
-                let Ok(_guard) = lock.try_lock() else {
-                    continue;
-                };
-                let store = self.store()?;
-                let result = if pending {
-                    store.cancel_reservation(sandbox.id)
-                } else {
-                    store.mark_sandbox_deleted(sandbox.id)
-                };
-                match result {
-                    Ok(()) | Err(StoreError::SandboxMissing(_)) => {}
-                    Err(error) => return Err(error.into()),
-                }
+        let known: HashSet<_> = active
+            .iter()
+            .chain(&pending)
+            .map(|sandbox| sandbox.id)
+            .collect();
+        for &id in machines.iter().chain(&untracked_jails) {
+            if known.contains(&id) {
+                continue;
+            }
+            if let Err(error) = self.reconcile_orphan(id) {
+                self.log_reconciliation_error(id, &error);
+            }
+        }
+        let machines: HashSet<_> = machines.into_iter().collect();
+        let missing = active
+            .iter()
+            .filter(|sandbox| !machines.contains(&sandbox.id))
+            .map(|sandbox| (sandbox, false));
+        for (sandbox, pending) in missing.chain(pending.iter().map(|sandbox| (sandbox, true))) {
+            if let Err(error) = self.reconcile_sandbox(sandbox, pending) {
+                self.log_reconciliation_error(sandbox.id, &error);
             }
         }
         Ok(())
+    }
+
+    fn log_reconciliation_error(&self, id: Uuid, error: &RuntimeError) {
+        if let Ok(mut errors) = self.reconciliation_errors.lock()
+            && should_log_reconciliation_error(&mut errors, id, Instant::now())
+        {
+            tracing::error!(sandbox = %id, %error, "sandbox reconciliation failed");
+        }
+    }
+
+    fn reconcile_orphan(&self, id: Uuid) -> Result<(), RuntimeError> {
+        let lock = self.sandbox_lock(id)?;
+        let Ok(_guard) = lock.try_lock() else {
+            return Ok(());
+        };
+        let orphan = {
+            let store = self.store()?;
+            match store.reservation_result(id)? {
+                None => true,
+                Some((sandbox, ready)) => {
+                    ready
+                        && !sandbox.labels.contains_key(PROTECTED_LABEL)
+                        && store.sandbox(id)?.is_some_and(|(_, deleted)| deleted)
+                }
+            }
+        };
+        if orphan {
+            self.backend.delete(id)?;
+            tracing::warn!(sandbox = %id, "removed orphaned node resources");
+        }
+        Ok(())
+    }
+
+    fn reconcile_sandbox(&self, sandbox: &Sandbox, pending: bool) -> Result<(), RuntimeError> {
+        if sandbox.node_id != self.backend.id() || sandbox.labels.contains_key(PROTECTED_LABEL) {
+            return Ok(());
+        }
+        let lock = self.sandbox_lock(sandbox.id)?;
+        let Ok(_guard) = lock.try_lock() else {
+            return Ok(());
+        };
+        let current = self.store()?.reservation_result(sandbox.id)?;
+        if !current.is_some_and(|(_, ready)| ready != pending) {
+            return Ok(());
+        }
+        self.backend.delete(sandbox.id)?;
+        let result = if pending {
+            self.cancel_reservation(sandbox.id)
+        } else {
+            self.store()?
+                .mark_sandbox_deleted(sandbox.id)
+                .map_err(RuntimeError::from)
+        };
+        match result {
+            Ok(()) | Err(RuntimeError::Store(StoreError::SandboxMissing(_))) => Ok(()),
+            Err(error) => Err(error),
+        }
     }
 
     pub(crate) fn store(&self) -> Result<MutexGuard<'_, Store>, RuntimeError> {
@@ -213,11 +289,12 @@ impl Runtime {
 
     pub(crate) fn create(
         &self,
-        request: CreateSandbox,
+        request: &CreateSandbox,
         key: Option<&str>,
         started: Instant,
-    ) -> Result<Sandbox, RuntimeError> {
-        let mutate_wait = started.elapsed();
+        mutation_started: Instant,
+    ) -> Result<CreateOutcome, RuntimeError> {
+        let mutate_wait = mutation_started.elapsed();
         if request.labels.contains_key(PROTECTED_LABEL) {
             return Err(RuntimeError::BadRequest(
                 "ppr.ignore is reserved for discovery",
@@ -226,31 +303,20 @@ impl Runtime {
         let id = Uuid::new_v4();
         CreatePhase::record(id, "mutate_wait", mutate_wait);
         let admission = CreatePhase::begin(id, "admit");
-        let _key_lock = if let Some(key) = key {
-            let mut hash = DefaultHasher::new();
-            key.hash(&mut hash);
-            Some(
-                self.key_locks[hash.finish() as usize % SANDBOX_LOCKS]
-                    .lock()
-                    .map_err(|_| RuntimeError::Poisoned)?,
-            )
-        } else {
-            None
-        };
-        let mut store = self.store()?;
-        let profile = store.profile_definition(&request.profile_id)?;
         let sandbox = Sandbox {
             id,
             template_id: request.profile_id.clone(),
-            profile_id: request.profile_id,
+            profile_id: request.profile_id.clone(),
             node_id: self.backend.id().into(),
             state: SandboxState::Running,
-            labels: request.labels,
+            labels: request.labels.clone(),
             created_at_ms: now_ms()?,
         };
 
         let lock = self.sandbox_lock(sandbox.id)?;
         let _sandbox_lock = lock.lock().map_err(|_| RuntimeError::Poisoned)?;
+        let mut store = self.store()?;
+        let profile = store.profile_definition(&request.profile_id)?;
         match store.reserve_sandbox(
             &sandbox,
             key,
@@ -258,10 +324,8 @@ impl Runtime {
             self.max_sandboxes.get(),
         ) {
             Ok(Reservation::New) => {}
-            Ok(Reservation::Replay(original)) => return Ok(original),
-            Ok(Reservation::Pending) => {
-                return Err(RuntimeError::Conflict("sandbox is being created"));
-            }
+            Ok(Reservation::Replay(original)) => return Ok(CreateOutcome::Ready(original)),
+            Ok(Reservation::Pending(id)) => return Ok(CreateOutcome::Pending(id)),
             Ok(Reservation::KeyConflict) => {
                 return Err(RuntimeError::Conflict("idempotency key already used"));
             }
@@ -276,10 +340,10 @@ impl Runtime {
         let profile = profile.expect("reservation requires a known profile");
         if let Err(error) = self
             .start_vm(sandbox.id, profile)
-            .and_then(|()| Ok(self.store()?.finish_reservation(sandbox.id)?))
+            .and_then(|()| self.finish_reservation(sandbox.id))
         {
-            match self.backend.call(NodeRequest::Delete { id: sandbox.id }) {
-                Ok(_) => self.store()?.cancel_reservation(sandbox.id)?,
+            match self.backend.delete(sandbox.id) {
+                Ok(()) => self.cancel_reservation(sandbox.id)?,
                 Err(cleanup) => {
                     tracing::error!(sandbox = %sandbox.id, %cleanup, "sandbox reservation cleanup failed")
                 }
@@ -287,7 +351,40 @@ impl Runtime {
             return Err(error);
         }
         CreatePhase::record(id, "critical_path", started.elapsed());
-        Ok(sandbox)
+        Ok(CreateOutcome::Ready(sandbox))
+    }
+
+    pub(crate) fn reservation_events(&self) -> watch::Receiver<()> {
+        self.reservations_changed.subscribe()
+    }
+
+    pub(crate) fn reservation_result(
+        &self,
+        reservation: Uuid,
+    ) -> Result<Option<CreateOutcome>, RuntimeError> {
+        Ok(self
+            .store()?
+            .reservation_result(reservation)?
+            .map(|(mut sandbox, ready)| {
+                if ready {
+                    sandbox.state = SandboxState::Running;
+                    CreateOutcome::Ready(sandbox)
+                } else {
+                    CreateOutcome::Pending(reservation)
+                }
+            }))
+    }
+
+    fn finish_reservation(&self, id: Uuid) -> Result<(), RuntimeError> {
+        self.store()?.finish_reservation(id)?;
+        self.reservations_changed.send_replace(());
+        Ok(())
+    }
+
+    fn cancel_reservation(&self, id: Uuid) -> Result<(), RuntimeError> {
+        self.store()?.cancel_reservation(id)?;
+        self.reservations_changed.send_replace(());
+        Ok(())
     }
 
     pub(crate) fn get(&self, id: Uuid) -> Result<Sandbox, RuntimeError> {
@@ -330,6 +427,8 @@ impl Runtime {
     }
 
     pub(crate) fn delete(&self, id: Uuid) -> Result<(), RuntimeError> {
+        let lock = self.sandbox_lock(id)?;
+        let _guard = lock.lock().map_err(|_| RuntimeError::Poisoned)?;
         let (sandbox, deleted) = self
             .store()?
             .sandbox(id)?
@@ -339,7 +438,7 @@ impl Runtime {
             return Ok(());
         }
         self.ensure_current_node(&sandbox)?;
-        self.backend.call(NodeRequest::Delete { id })?;
+        self.backend.delete(id)?;
         match self.store()?.mark_sandbox_deleted(id) {
             Ok(()) | Err(StoreError::SandboxMissing(_)) => Ok(()),
             Err(error) => Err(error.into()),
@@ -394,9 +493,14 @@ impl Runtime {
     }
 
     fn start_vm(&self, id: Uuid, profile: Profile) -> Result<(), RuntimeError> {
+        let expires_at_us = match &self.backend {
+            Backend::Node(node) => node.create_deadline_us(),
+            Backend::Fake(_) => 0,
+        };
         let reply = self.backend.call(NodeRequest::Create {
             id,
             profile: Box::new(profile),
+            expires_at_us,
         })?;
         match reply {
             NodeReply::Ok => Ok(()),
@@ -410,6 +514,21 @@ impl Runtime {
             _ => Err(VmmError::Driver("unexpected node create response".into()).into()),
         }
     }
+}
+
+fn should_log_reconciliation_error(
+    errors: &mut HashMap<Uuid, Instant>,
+    id: Uuid,
+    now: Instant,
+) -> bool {
+    if errors
+        .get(&id)
+        .is_some_and(|logged| now.duration_since(*logged) < RECONCILE_LOG_INTERVAL)
+    {
+        return false;
+    }
+    errors.insert(id, now);
+    true
 }
 
 fn now_ms() -> Result<u64, RuntimeError> {
@@ -426,4 +545,102 @@ fn ensure_unprotected(sandbox: &Sandbox) -> Result<(), RuntimeError> {
         return Err(RuntimeError::Conflict("sandbox is protected by ppr.ignore"));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reconciliation_throttles_repeated_errors_independently_per_id() {
+        let mut errors = HashMap::new();
+        let first = Uuid::new_v4();
+        let second = Uuid::new_v4();
+        let started = Instant::now();
+        let next_sweep = started + Duration::from_secs(5);
+        assert!(should_log_reconciliation_error(&mut errors, first, started));
+        assert!(!should_log_reconciliation_error(
+            &mut errors,
+            first,
+            next_sweep
+        ));
+        assert!(should_log_reconciliation_error(
+            &mut errors,
+            second,
+            next_sweep
+        ));
+        let next_interval = started + RECONCILE_LOG_INTERVAL;
+        assert!(should_log_reconciliation_error(
+            &mut errors,
+            first,
+            next_interval
+        ));
+        assert!(!should_log_reconciliation_error(
+            &mut errors,
+            second,
+            next_interval
+        ));
+    }
+    use crate::{AppState, guest_slots::GuestSlots};
+    use std::time::Duration;
+    use tokio::sync::Semaphore;
+
+    #[tokio::test]
+    async fn pending_duplicate_replays_the_result_without_holding_a_lifecycle_worker() {
+        let runtime = Arc::new(
+            Runtime::new(
+                Store::in_memory("test").unwrap(),
+                &pp_profile::built_in_profiles().unwrap(),
+                None,
+                NonZeroU32::new(2).unwrap(),
+            )
+            .unwrap(),
+        );
+        let original = Sandbox {
+            id: Uuid::new_v4(),
+            profile_id: "agent".into(),
+            template_id: "agent".into(),
+            node_id: FAKE_NODE.into(),
+            state: SandboxState::Running,
+            labels: Default::default(),
+            created_at_ms: now_ms().unwrap(),
+        };
+        assert!(matches!(
+            runtime
+                .store()
+                .unwrap()
+                .reserve_sandbox(&original, Some("claim"), Some(2), 2)
+                .unwrap(),
+            Reservation::New
+        ));
+        let state = AppState {
+            runtime: Arc::clone(&runtime),
+            guests: Arc::new(GuestSlots::default()),
+            mutations: Arc::new(Semaphore::new(1)),
+        };
+        let request = CreateSandbox {
+            profile_id: original.profile_id.clone(),
+            labels: Default::default(),
+        };
+        let duplicate = state.clone().create(request.clone(), Some("claim".into()));
+        tokio::pin!(duplicate);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::select! {
+                biased;
+                _ = &mut duplicate => panic!("duplicate completed before the reservation"),
+                permit = state.mutations.acquire() => drop(permit.unwrap()),
+            }
+        })
+        .await
+        .expect("duplicate released the lifecycle worker");
+        let Ok(unrelated) = state.create(request, Some("different".into())).await else {
+            panic!("the unrelated reservation failed");
+        };
+        assert_ne!(unrelated.id, original.id);
+        runtime.finish_reservation(original.id).unwrap();
+        let Ok(replayed) = duplicate.await else {
+            panic!("the duplicate did not replay the completed reservation");
+        };
+        assert_eq!(replayed, original);
+    }
 }

@@ -10,6 +10,9 @@ use std::{
     path::{Path, PathBuf},
 };
 
+#[cfg(target_os = "linux")]
+use std::num::NonZeroUsize;
+
 const INSTALLATION_ACCOUNT: &str = "local";
 
 #[derive(Parser)]
@@ -65,10 +68,16 @@ enum Command {
         sandbox_dir: PathBuf,
         #[arg(long, default_value = "/var/lib/paperplanes/server")]
         database_dir: PathBuf,
+        /// Workload profiles to use when preparing a configured warm pool.
+        #[arg(long)]
+        profiles_dir: Option<PathBuf>,
         #[arg(long, default_value = "2048")]
         memory_reserve_mib: u64,
         #[arg(long, default_value = "1024")]
         disk_reserve_mib: u64,
+        /// Maximum number of concurrent namespace, TAP, and firewall setups.
+        #[arg(long, default_value = "8")]
+        network_setup_concurrency: NonZeroUsize,
         #[arg(long, default_value = "/usr/local/bin/jailer")]
         jailer: PathBuf,
         #[arg(long, default_value = "/usr/local/bin/firecracker")]
@@ -128,8 +137,10 @@ async fn main() -> Result<(), Box<dyn Error>> {
             state,
             sandbox_dir,
             database_dir,
+            profiles_dir,
             memory_reserve_mib,
             disk_reserve_mib,
+            network_setup_concurrency,
             jailer,
             firecracker,
         } => {
@@ -145,8 +156,12 @@ async fn main() -> Result<(), Box<dyn Error>> {
                 pp_vmm::firecracker::HostLimits {
                     memory_reserve_mib,
                     disk_reserve_mib,
+                    network_setup_concurrency,
                 },
             )?;
+            if let Some(dir) = profiles_dir {
+                vmm.prepare_warm_pools(&load_profiles(&dir)?);
+            }
             let router = pp_server::node_router(vmm, auth);
             axum::serve(listener, router)
                 .with_graceful_shutdown(shutdown())

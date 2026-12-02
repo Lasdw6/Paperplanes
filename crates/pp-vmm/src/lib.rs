@@ -8,7 +8,10 @@ pub use fake::FakeVmm;
 
 use pp_profile::{Guest, Resources};
 use serde::{Deserialize, Serialize};
-use std::time::{Duration, Instant};
+use std::{
+    sync::atomic::{AtomicBool, Ordering},
+    time::{Duration, Instant},
+};
 use thiserror::Error;
 use uuid::Uuid;
 
@@ -92,6 +95,10 @@ pub struct PreparedImage {
     pub image_ref: String,
     pub kernel_ref: String,
     pub kernel_args: Vec<String>,
+    #[serde(default)]
+    pub agent_protocol: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rootfs_sha256: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -147,6 +154,21 @@ pub trait Vmm: Send + Sync {
     fn prepare_image(&self, guest: &Guest) -> Result<PreparedImage, VmmError>;
     fn create(&self, id: Uuid, config: &MachineConfig) -> Result<(), VmmError>;
     fn start(&self, id: Uuid) -> Result<(), VmmError>;
+    fn start_checked(&self, id: Uuid, check: CreateCheck<'_>) -> Result<(), VmmError> {
+        check.check()?;
+        self.start(id)
+    }
+    fn start_warm(
+        &self,
+        _id: Uuid,
+        _profile: &str,
+        _config: &MachineConfig,
+        _check: CreateCheck<'_>,
+    ) -> Result<(), VmmError> {
+        Err(VmmError::Driver(
+            "warm starts are unavailable on this node".into(),
+        ))
+    }
     fn pause(&self, id: Uuid) -> Result<(), VmmError>;
     fn resume(&self, id: Uuid) -> Result<(), VmmError>;
     /// Takes a snapshot while the VM is paused.
@@ -166,7 +188,67 @@ pub trait Vmm: Send + Sync {
         }
     }
     fn inventory(&self) -> Result<Vec<Uuid>, VmmError>;
+    fn untracked_jails(&self) -> Result<Vec<Uuid>, VmmError> {
+        Ok(Vec::new())
+    }
     fn guest(&self, _id: Uuid, _request: pp_guest::Request) -> Result<pp_guest::Reply, VmmError> {
         Err(VmmError::GuestUnavailable)
     }
+}
+
+/// Launch authorization shared by the API and node on the same host.
+#[derive(Clone, Copy, Default)]
+pub struct CreateCheck<'a> {
+    cancelled: Option<&'a AtomicBool>,
+    expires_at_us: Option<u64>,
+}
+
+impl<'a> CreateCheck<'a> {
+    pub fn new(cancelled: &'a AtomicBool, expires_at_us: u64) -> Self {
+        Self {
+            cancelled: Some(cancelled),
+            expires_at_us: Some(expires_at_us),
+        }
+    }
+
+    pub fn is_cancelled(self) -> bool {
+        self.cancelled
+            .is_some_and(|flag| flag.load(Ordering::Acquire))
+    }
+
+    pub fn check(self) -> Result<(), VmmError> {
+        self.limit(Duration::MAX).map(drop)
+    }
+
+    fn limit(self, timeout: Duration) -> Result<Duration, VmmError> {
+        if self.is_cancelled() {
+            return Err(VmmError::Driver("sandbox create was cancelled".into()));
+        }
+        let Some(deadline) = self.expires_at_us else {
+            return Ok(timeout);
+        };
+        let remaining = deadline.saturating_sub(create_clock_us());
+        if remaining == 0 {
+            return Err(VmmError::Driver("sandbox create deadline expired".into()));
+        }
+        Ok(timeout.min(Duration::from_micros(remaining)))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn io_timeout(self, own_timeout: Duration) -> std::io::Result<Duration> {
+        self.limit(own_timeout).map_err(std::io::Error::other)
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub fn create_clock_us() -> u64 {
+    monotonic_micros().expect("Linux monotonic clock is available")
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn create_clock_us() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("development node clock is after the Unix epoch")
+        .as_micros() as u64
 }

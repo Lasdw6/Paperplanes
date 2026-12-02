@@ -98,9 +98,11 @@ The node syncs each VM record before starting the jailer. On restart the node
 terminates stale VM cgroups and removes their jail directories, network
 namespaces, TAPs, veth links, and nftables tables. The server reconciles its
 inventory and releases reservations after the node reports clean state.
-Completed snapshots remain in the sandbox filesystem and can be restored
-through a manual node operation. Installer assets and SQLite live under
-<code>/var/lib/paperplanes</code>.
+Reconciliation runs in the background and continues past individual cleanup
+failures. Completed snapshots remain in the sandbox filesystem. Before
+isolating its raw restore, the metal validator delegates the API stop and
+bounded restart to a systemd watchdog. Installer assets and SQLite
+live under <code>/var/lib/paperplanes</code>.
 
 ## Control and data paths
 

@@ -114,23 +114,75 @@ plus monitor overhead and budgets the sandbox's fixed-size disk. On a reflink
 filesystem, the node clones the root filesystem and retains each running
 sandbox's full disk budget for future writes. Keep other writes off the sandbox
 filesystem so the node can enforce its reserve. The installer stages the base
-image on the sandbox volume. To use reflinks for custom images, place their
-root filesystems in <code>base-images</code> on that volume and link them from
-the node's assets directory. A create
+image on the sandbox volume under a path containing its SHA-256 digest.
+Upgrades publish a new immutable file and update the active asset link.
+Existing base files remain available to snapshots that pin their digest.
+To use reflinks for custom images, place their root filesystems in
+<code>base-images</code> on that volume and link them from the node's assets
+directory. A create
 that would consume the headroom returns HTTP 409 <code>capacity_exceeded</code>
 with scope <code>host</code> and the limiting resource's counts in MiB.
 Each sandbox has a cgroup v2 CPU quota matching its vCPUs and a memory limit
 that includes monitor overhead and 512 MiB for host-side disk writeback.
 The block device limits bandwidth to 40 MiB/s so writes stay within that
 budget. Each VM accepts one in-flight guest request.
+The node flag <code>--network-setup-concurrency</code> limits concurrent
+namespace, TAP, and firewall setup. The default is eight concurrent setups.
+Waiting setups receive permits in arrival order. Each sandbox receives its own network.
+The bundled guest signals readiness over vsock after it starts listening for
+commands. Images without guest protocol metadata use the health probe for
+compatibility.
+
+To enable snapshot-backed starts, set a workload profile to
+<code>{"mode":"warm"}</code> in its <code>start</code> field and use the
+bundled guest image. The first create boots one private template through
+guest readiness with egress blocked, flushes its disk, and captures the
+template. The node checks the stored Firecracker version and CPU model before
+restoring it into a separate jail with a fresh namespace and TAP device.
+A current bundled warm image boots with a shared lower root drive and a
+private upper drive. The host lower file is root-owned and mode
+<code>0444</code>, and Firecracker exposes it read-only to each guest. The
+init process mounts the guest root with OverlayFS. Each upper file lives
+inside its own jail, has the workload's disk size, and holds the full disk
+reservation until removal. The writable drive keeps the 40 MiB/s
+writeback limit. The node verifies the SHA-256 from the base file bytes on
+first use, opens the digest-named file without following symlinks, and pins
+the verified inode. The snapshot records the digest and keeps a read-only
+link to that inode. Restore requires the writable disk to match its recorded
+size exactly. [Linux OverlayFS](https://docs.kernel.org/filesystems/overlayfs.html)
+
+The clones share root-owned, read-only snapshot backing files. Firecracker
+maps guest memory privately, so writes belong to the individual clone.
+[Firecracker snapshot memory](https://github.com/firecracker-microvm/firecracker/blob/v1.14.1/docs/snapshotting/snapshot-support.md#overview)
+Before serving commands, the clone synchronizes UTC over vsock, receives a
+new <code>/etc/machine-id</code>, updates its persistent and running hostname,
+and reseeds its kernel RNG with 256 bits from the host. Templates contain
+the bundled guest agent and the files baked into the image. The node rebuilds
+the template after a node restart or an image, kernel, or workload definition
+change. [Firecracker snapshot security](https://github.com/firecracker-microvm/firecracker/blob/v1.14.1/docs/snapshotting/snapshot-support.md#snapshot-security-and-uniqueness)
+
+Set <code>"pool_size": 2</code> in that same <code>start</code> object to
+provision two paused clones when the node starts. Idle clones count against
+host resource admission. After the initial pool is consumed, creates restore
+from the cached template. A capacity error during pool preparation leaves
+the clones prepared so far available.
+
 If the node restarts, it discards running and starting VMs, cleans up their
 resources and releases the slots. Completed snapshots persist.
+The node checks the create deadline before a new boot, warm resume, or pool
+adoption. Firecracker and guest RPCs, including readiness, clock sync and
+warm initialization, use the remaining launch budget. On expiry the node
+stops the VM before reclaiming its resources. The reservation remains in
+SQLite until the node joins the create and confirms resource cleanup. The
+server retries unacknowledged cleanup and reconciles node resources against
+SQLite. Private admin restore and pause/resume have their own timeouts.
 <code>ppr.ignore</code> is reserved for discovery and rejected on create.
 For an upgrade from the loopback-based runtime, drain existing sandboxes
 before running this installer and retain any snapshots you want to migrate.
 
 For any upgrade or reinstall, drain the node using approved sandbox deletes
 and stop the API, node, and node socket before running the installer.
+Upgrade both services together for the private node protocol v1.
 
 ~~~bash
 sudo systemctl stop paperplanes-server paperplanes-node.socket paperplanes-node

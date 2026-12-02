@@ -88,11 +88,25 @@ impl Vmm for FakeVmm {
             image_ref: guest.image_ref.clone(),
             kernel_ref: guest.kernel_ref.clone(),
             kernel_args: guest.kernel_args.clone(),
+            agent_protocol: 0,
+            rootfs_sha256: None,
         })
     }
 
     fn create(&self, id: Uuid, _config: &MachineConfig) -> Result<(), VmmError> {
         self.state()?.insert(id, VmState::Created)
+    }
+
+    fn start_warm(
+        &self,
+        id: Uuid,
+        _profile: &str,
+        config: &MachineConfig,
+        check: crate::CreateCheck<'_>,
+    ) -> Result<(), VmmError> {
+        check.check()?;
+        self.create(id, config)?;
+        self.start_checked(id, check)
     }
 
     fn start(&self, id: Uuid) -> Result<(), VmmError> {
