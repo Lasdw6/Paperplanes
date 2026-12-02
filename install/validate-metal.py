@@ -3,6 +3,7 @@
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
 import hashlib
 import http.client
 import json
@@ -22,6 +23,10 @@ import uuid
 
 STATE = Path("/var/lib/paperplanes/node")
 LIMIT = 10
+
+
+def mark(label):
+    print(f"{datetime.now(timezone.utc).isoformat()} {label}", flush=True)
 
 
 def call(method, path, token=None, payload=None, headers=None, port=8080):
@@ -155,8 +160,10 @@ def validate(tokens):
             {"Idempotency-Key": f"metal-{index}"},
         )
 
+    mark("Concurrent create batch started")
     with ThreadPoolExecutor(max_workers=LIMIT + 1) as pool:
         results = list(pool.map(create, range(LIMIT + 1)))
+    mark("Concurrent create batch completed")
     winners = [(index, *expect(201, result)) for index, result in enumerate(results) if result[0] == 201]
     losers = [result for result in results if result[0] != 201]
     for result in losers:
@@ -176,6 +183,8 @@ def validate(tokens):
         vm_id = vm["id"]
         result, elapsed = execute(vm_id, operate, ["uname", "-a"])
         assert result["exit_code"] == 0 and result["stdout"].startswith("Linux "), result
+        if index == 1:
+            mark("First successful guest exec")
         path = file_round_trip(vm_id, operate)
         timings.append(elapsed)
         print(f"Sandbox {index:02d} uname -a and binary file round trip passed ({elapsed:.2f} ms exec).")
@@ -273,7 +282,7 @@ def main():
         agent["admission"]["max_per_node"] = 1
         agent["egress"]["allowlist"] = [{"host": "1.1.1.1/32", "port": 443}]
         (profile_dir / "agent-allow-test.json").write_text(json.dumps(agent) + "\n")
-        print("Running the public source installer with a fleet cap of ten.", flush=True)
+        mark("Running the public source installer with a fleet cap of ten")
         subprocess.run([
             "bash", checkout / "install/install.sh", "--token-config", config,
             "--max-sandboxes", str(LIMIT), "--profiles-dir", profile_dir,
@@ -281,6 +290,7 @@ def main():
         if args.reuse_installed:
             subprocess.run(["systemctl", "restart", "paperplanes-node.service", "paperplanes-server.service"], check=True)
     await_health()
+    mark("Public source installation ready for API calls")
     try:
         validate(tokens)
     finally:

@@ -38,4 +38,5 @@ jobs:
           cargo build --locked --release -p paperplanes -p pp-guest --target x86_64-unknown-linux-musl
           file target/x86_64-unknown-linux-musl/release/paperplanes | grep -E 'statically linked|static-pie linked'
           file target/x86_64-unknown-linux-musl/release/pp-guest | grep -E 'statically linked|static-pie linked'
-          bash -n install/install.sh images/build-rootfs.sh
+          bash -n install/install.sh
+          bash -n images/build-rootfs.sh
