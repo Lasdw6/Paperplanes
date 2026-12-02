@@ -8,7 +8,7 @@ pub use fake::FakeVmm;
 
 use pp_profile::{Guest, Resources};
 use serde::{Deserialize, Serialize};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use thiserror::Error;
 use uuid::Uuid;
 
@@ -33,18 +33,39 @@ impl CreatePhase {
             _span: span.entered(),
         }
     }
+
+    pub fn record(sandbox: Uuid, phase: &'static str, elapsed: Duration) {
+        tracing::info!(
+            target: "pp_create",
+            %sandbox,
+            phase,
+            elapsed_us = elapsed.as_micros() as u64,
+            end_monotonic_us = monotonic_micros(),
+            "sandbox create phase"
+        );
+    }
 }
 
 impl Drop for CreatePhase {
     fn drop(&mut self) {
-        tracing::info!(
-            target: "pp_create",
-            sandbox = %self.sandbox,
-            phase = self.phase,
-            elapsed_us = self.start.elapsed().as_micros() as u64,
-            "sandbox create phase"
-        );
+        Self::record(self.sandbox, self.phase, self.start.elapsed());
     }
+}
+
+#[cfg(target_os = "linux")]
+fn monotonic_micros() -> Option<u64> {
+    let mut time = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // CLOCK_MONOTONIC is shared by both Linux runtime services on the host.
+    let status = unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut time) };
+    (status == 0).then(|| time.tv_sec as u64 * 1_000_000 + time.tv_nsec as u64 / 1_000)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn monotonic_micros() -> Option<u64> {
+    None
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]

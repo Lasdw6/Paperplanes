@@ -15,6 +15,8 @@ preallocation. The SQLite database uses a separate filesystem.
 Time to first successful command in seconds, with successful attempts in
 parentheses.
 
+Both revisions' [per-attempt timings](02-copy-on-write.jsonl) are available.
+
 | N | Cache | Before p50 / p95 / p99 (pass) | After p50 / p95 / p99 (pass) |
 |---:|---|---:|---:|
 | 10 | cold | 4.660 / 5.046 / 5.443 (30/30) | 1.647 / 2.476 / 2.477 (30/30) |

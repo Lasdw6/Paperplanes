@@ -32,7 +32,11 @@ use pp_profile::Profile;
 use pp_store::Store;
 use runtime::Runtime;
 use serde::{Deserialize, de::DeserializeOwned};
-use std::{num::NonZeroU32, sync::Arc, time::Duration};
+use std::{
+    num::NonZeroU32,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 use uuid::Uuid;
 
 #[derive(Clone)]
@@ -198,8 +202,9 @@ async fn create_sandbox(
 ) -> Result<(StatusCode, Json<Sandbox>), HttpError> {
     let Json(request) = request.map_err(|_| HttpError::bad_request("invalid create payload"))?;
     let key = idempotency_key(&headers)?;
+    let started = Instant::now();
     let sandbox = state
-        .mutate(move |runtime| runtime.create(request, key.as_deref()))
+        .mutate(move |runtime| runtime.create(request, key.as_deref(), started))
         .await?;
     Ok((StatusCode::CREATED, Json(sandbox)))
 }
