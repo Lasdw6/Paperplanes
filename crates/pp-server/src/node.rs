@@ -1,4 +1,4 @@
-use crate::RuntimeToken;
+use crate::{RuntimeToken, guest_slots::GuestSlots};
 use axum::{
     Json, Router,
     extract::{DefaultBodyLimit, State},
@@ -10,12 +10,11 @@ use pp_guest::{Reply as GuestReply, Request as GuestRequest};
 use pp_profile::{Profile, StartMode};
 use pp_vmm::{Capabilities, MachineConfig, Snapshot, Vmm, VmmError};
 use serde::{Deserialize, Serialize};
-use std::{
-    net::SocketAddr,
-    sync::{Arc, Mutex},
-    time::Duration,
-};
+use std::{sync::Arc, time::Duration};
 use uuid::Uuid;
+
+#[cfg(target_os = "linux")]
+mod transport;
 
 pub(crate) const REMOTE_NODE: &str = "local-firecracker";
 
@@ -38,6 +37,7 @@ impl<T> Envelope<T> {
 #[serde(tag = "operation", rename_all = "snake_case")]
 pub(crate) enum NodeRequest {
     Describe,
+    Inventory,
     Create { id: Uuid, profile: Box<Profile> },
     SetPaused { id: Uuid, paused: bool },
     Delete { id: Uuid },
@@ -51,9 +51,12 @@ pub(crate) enum NodeRequest {
 pub(crate) enum NodeReply {
     Ok,
     Capabilities(Capabilities),
+    Inventory(Vec<Uuid>),
     Guest(GuestReply),
     Snapshot(Snapshot),
     Error(String),
+    GuestBusy,
+    HostCapacity { limit: u32, current: u32 },
 }
 
 pub struct NodeClient {
@@ -63,23 +66,36 @@ pub struct NodeClient {
 }
 
 impl NodeClient {
-    pub fn new(address: SocketAddr, token: String) -> Result<Self, VmmError> {
+    #[cfg(target_os = "linux")]
+    pub fn new(path: std::path::PathBuf, uid: u32, token: String) -> Result<Self, VmmError> {
+        let agent = ureq::Agent::with_parts(
+            node_config(),
+            transport::UnixConnector { path, uid },
+            ureq::unversioned::resolver::DefaultResolver::default(),
+        );
+        Self::with_agent("http://127.0.0.1/node".into(), token, agent)
+    }
+
+    /// TCP is available for non-Linux development only.
+    #[cfg(not(target_os = "linux"))]
+    pub fn new_dev(address: std::net::SocketAddr, token: String) -> Result<Self, VmmError> {
         if !address.ip().is_loopback() {
             return Err(VmmError::Driver(
-                "node protocol requires a loopback address".into(),
+                "development node protocol requires a loopback address".into(),
             ));
         }
+        Self::with_agent(
+            format!("http://{address}/node"),
+            token,
+            node_config().new_agent(),
+        )
+    }
+
+    fn with_agent(endpoint: String, token: String, agent: ureq::Agent) -> Result<Self, VmmError> {
         let token = token.trim_end_matches(['\r', '\n']).to_owned();
         RuntimeToken::new(&token).map_err(driver_error)?;
-        let agent = ureq::Agent::config_builder()
-            .proxy(None)
-            .max_redirects(0)
-            .timeout_connect(Some(Duration::from_secs(3)))
-            .timeout_global(Some(Duration::from_secs(360)))
-            .build()
-            .new_agent();
         Ok(Self {
-            endpoint: format!("http://{address}/node"),
+            endpoint,
             token,
             agent,
         })
@@ -102,14 +118,25 @@ impl NodeClient {
         }
         match reply.message {
             NodeReply::Error(message) => Err(VmmError::Driver(message)),
+            NodeReply::GuestBusy => Err(VmmError::GuestBusy),
             reply => Ok(reply),
         }
     }
 }
 
+fn node_config() -> ureq::config::Config {
+    ureq::Agent::config_builder()
+        .proxy(None)
+        .max_redirects(0)
+        .timeout_connect(Some(Duration::from_secs(3)))
+        .timeout_global(Some(Duration::from_secs(360)))
+        .build()
+}
+
 #[derive(Clone)]
 struct NodeState {
-    vmm: Arc<Mutex<Box<dyn Vmm>>>,
+    vmm: Arc<dyn Vmm>,
+    guest_workers: Arc<GuestSlots>,
     auth: RuntimeToken,
 }
 
@@ -119,7 +146,8 @@ pub fn node_router(vmm: impl Vmm + 'static, auth: RuntimeToken) -> Router {
             .route("/node", post(handle_node))
             .layer(DefaultBodyLimit::max(pp_guest::MAX_FRAME + 4096))
             .with_state(NodeState {
-                vmm: Arc::new(Mutex::new(Box::new(vmm))),
+                vmm: Arc::new(vmm),
+                guest_workers: Arc::new(GuestSlots::default()),
                 auth,
             }),
     )
@@ -137,30 +165,41 @@ async fn handle_node(
     if request.node_protocol_version != NODE_PROTOCOL_VERSION {
         return Err(StatusCode::CONFLICT);
     }
+    let permit = if let NodeRequest::Guest { id, .. } = &request.message {
+        match state.guest_workers.acquire(*id) {
+            Ok(permit) => Some(permit),
+            Err(VmmError::GuestBusy) => return Ok(Json(Envelope::new(NodeReply::GuestBusy))),
+            Err(_) => return Err(StatusCode::INTERNAL_SERVER_ERROR),
+        }
+    } else {
+        None
+    };
     let reply = tokio::task::spawn_blocking(move || {
-        let mut vmm = state
-            .vmm
-            .lock()
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        let _permit = permit;
         let result = match &request.message {
             NodeRequest::Create { profile, .. } if !matches!(profile.start, StartMode::Cold) => {
                 Err(VmmError::Driver("this node supports cold starts".into()))
             }
-            _ => apply(vmm.as_mut(), request.message),
+            _ => apply(state.vmm.as_ref(), request.message),
         };
-        Ok::<_, StatusCode>(match result {
+        match result {
             Ok(reply) => reply,
+            Err(VmmError::GuestBusy) => NodeReply::GuestBusy,
+            Err(VmmError::HostCapacity { limit, current, .. }) => {
+                NodeReply::HostCapacity { limit, current }
+            }
             Err(error) => NodeReply::Error(error.to_string()),
-        })
+        }
     })
     .await
-    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)??;
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     Ok(Json(Envelope::new(reply)))
 }
 
-pub(crate) fn apply(vmm: &mut dyn Vmm, request: NodeRequest) -> Result<NodeReply, VmmError> {
+pub(crate) fn apply(vmm: &dyn Vmm, request: NodeRequest) -> Result<NodeReply, VmmError> {
     match request {
         NodeRequest::Describe => return Ok(NodeReply::Capabilities(vmm.capabilities())),
+        NodeRequest::Inventory => return Ok(NodeReply::Inventory(vmm.inventory()?)),
         NodeRequest::Create { id, profile } => {
             profile.validate().map_err(driver_error)?;
             let image = vmm.prepare_image(&profile.guest)?;
@@ -192,7 +231,7 @@ pub(crate) fn apply(vmm: &mut dyn Vmm, request: NodeRequest) -> Result<NodeReply
     Ok(NodeReply::Ok)
 }
 
-fn remove(vmm: &mut dyn Vmm, id: Uuid) -> Result<(), VmmError> {
+fn remove(vmm: &dyn Vmm, id: Uuid) -> Result<(), VmmError> {
     match vmm.stop(id) {
         Ok(()) | Err(VmmError::NotFound(_)) => {}
         Err(error) => return Err(error),
@@ -205,4 +244,32 @@ fn remove(vmm: &mut dyn Vmm, id: Uuid) -> Result<(), VmmError> {
 
 fn driver_error(error: impl std::fmt::Display) -> VmmError {
     VmmError::Driver(error.to_string())
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use std::{io::Read, os::unix::net::UnixListener, thread};
+
+    #[test]
+    fn node_client_writes_nothing_when_peer_uid_does_not_match() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("node.sock");
+        let socket = UnixListener::bind(&path).unwrap();
+        let fixture = thread::spawn(move || {
+            let (mut stream, _) = socket.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            assert_eq!(stream.read(&mut [0]).unwrap(), 0);
+        });
+        let wrong_uid = unsafe { libc::geteuid() }.wrapping_add(1);
+        let client = NodeClient::new(path, wrong_uid, "synthetic-test-token".into()).unwrap();
+        let error = client.call(NodeRequest::Describe).err().unwrap();
+        assert!(
+            error.to_string().contains("unexpected node socket UID"),
+            "{error}"
+        );
+        fixture.join().unwrap();
+    }
 }

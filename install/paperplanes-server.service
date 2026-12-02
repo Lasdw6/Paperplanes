@@ -1,12 +1,14 @@
 [Unit]
 Description=Paperplanes runtime API
-After=paperplanes-node.service
-Requires=paperplanes-node.service
+After=paperplanes-node.socket paperplanes-node.service
+Requires=paperplanes-node.socket
+Wants=paperplanes-node.service
 
 [Service]
 Type=simple
 User=paperplanes
 Group=paperplanes
+SupplementaryGroups=paperplanes-node
 EnvironmentFile=/etc/paperplanes/server.env
 ExecStart=/usr/local/bin/paperplanes server --database /var/lib/paperplanes/server/runtime.sqlite3 --token-file /etc/paperplanes/runtime-tokens.json --profiles-dir /etc/paperplanes/profiles --max-sandboxes ${MAX_SANDBOXES}
 Restart=on-failure

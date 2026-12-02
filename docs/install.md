@@ -47,6 +47,27 @@ printf '[{"scope":"read","sha256":"%s"},{"scope":"operate","sha256":"%s"},{"scop
 
 ## Install and start the services
 
+Mount a separate ext4 filesystem at <code>/var/lib/paperplanes-sandboxes</code>
+and add its UUID to <code>/etc/fstab</code> so it mounts at boot. Use a
+root-owned mount directory that only root can write. The filesystem must
+allow device nodes inside Firecracker jails. Choose capacity for the sum
+of the profiles' maximum disks, plus snapshots and the free-space reserve.
+For ten default <code>agent</code> sandboxes, a 64 GiB volume leaves space
+for the ten 4 GiB disks and snapshot tests. SQLite stays under
+<code>/var/lib/paperplanes/server</code> on a separate filesystem.
+
+For a new, blank volume, identify its device with <code>lsblk -f</code>,
+then substitute its actual device path for <code>/dev/DEVICE</code> below.
+Provisioned ext4 filesystems can be mounted directly.
+
+~~~bash
+sudo mkfs.ext4 /dev/DEVICE
+sudo mkdir -p /var/lib/paperplanes-sandboxes
+disk_uuid=$(sudo blkid -s UUID -o value /dev/DEVICE)
+printf 'UUID=%s /var/lib/paperplanes-sandboxes ext4 defaults 0 2\n' "$disk_uuid" | sudo tee -a /etc/fstab
+sudo mount /var/lib/paperplanes-sandboxes
+~~~
+
 ~~~bash
 sudo bash install/install.sh --token-config "$token_dir/runtime-tokens.json"
 ~~~
@@ -60,15 +81,56 @@ Firecracker archive, including jailer, and the upstream CI guest kernel.
 It builds an ext4 root filesystem from the pinned Debian Bookworm Slim OCI
 image with <code>pp-guest</code> installed as PID 1. The upstream downloads
 and hashes are recorded in the [image manifest](../images/manifest.json).
+Downloads and compilation use the locked, unprivileged
+<code>paperplanes-build</code> account. The installer uses root to preserve
+file ownership while assembling the ext4 image and to register the services.
 
-The runtime API and node bind to loopback on ports 8080 and 8081 respectively.
-The installer generates a separate server-to-node credential, installs both
-systemd services, and sets the fleet limit to 64. Set a different limit on a
+For a published tag, check out the tag and add <code>--release vVERSION</code>
+to install the prebuilt binaries, kernel, and root filesystem. The installer
+verifies their SHA-256 checksums. The release workflow attests each artifact
+and the checksum file. You can verify a downloaded artifact with
+<code>gh attestation verify FILE --repo Lasdw6/Paperplanes</code>.
+
+The runtime API binds to loopback port 8080. Systemd listens for the node
+on <code>/run/paperplanes-node.sock</code> with mode <code>0660</code> and
+group <code>paperplanes-node</code>. The API checks the socket's root UID
+before sending the separate node credential. The non-Linux development
+CLI offers <code>--fake</code> and an explicit <code>--dev-node</code> TCP
+option for development peers.
+
+Set a different fleet limit than the default 64 on a
 fresh install with <code>--max-sandboxes</code>. To change it after install,
 edit <code>MAX_SANDBOXES</code> in <code>/etc/paperplanes/server.env</code>
 and restart <code>paperplanes-server</code>. To supply a set of workload
 profiles at install, pass <code>--profiles-dir</code>. The installed profiles
 are in <code>/etc/paperplanes/profiles</code>.
+
+Use <code>--sandbox-dir</code> for a different mount path.
+<code>--memory-reserve-mib</code> and <code>--disk-reserve-mib</code> set
+headroom and default to 2048 MiB and 1024 MiB. Admission reserves guest RAM
+plus monitor overhead and preallocates the sandbox's fixed-size disk. A create
+that would consume the headroom returns HTTP 409 <code>capacity_exceeded</code>
+with scope <code>host</code> and the limiting resource's counts in MiB.
+Each sandbox has a cgroup v2 CPU quota matching its vCPUs and a memory limit
+including monitor overhead. Each VM accepts one in-flight guest request.
+If the node restarts, it discards running and starting VMs, cleans up their
+resources and releases the slots. Completed snapshots persist.
+<code>ppr.ignore</code> is reserved for discovery and rejected on create.
+For an upgrade from the loopback-based runtime, drain existing sandboxes
+before running this installer and retain any snapshots you want to migrate.
+
+The privileged node uses systemd <code>NoNewPrivileges</code>,
+<code>ProtectSystem=strict</code>, and <code>PrivateTmp</code>.
+Its capability bounding set is limited to these operations.
+
+| Capability | Required for |
+| --- | --- |
+| <code>CAP_CHOWN</code>, <code>CAP_DAC_OVERRIDE</code>, <code>CAP_FOWNER</code> | Stage and clean files owned by per-VM users and connect to their sockets |
+| <code>CAP_KILL</code> | Terminate jailed VMs |
+| <code>CAP_MKNOD</code> | Create KVM and TUN devices inside the jail |
+| <code>CAP_NET_ADMIN</code> | Configure TAP, veth, routes, and nftables |
+| <code>CAP_SETGID</code>, <code>CAP_SETUID</code> | Switch jailer to the sandbox's UID and GID |
+| <code>CAP_SYS_ADMIN</code>, <code>CAP_SYS_CHROOT</code> | Create and enter network and mount namespaces and pivot into the jail |
 
 ## Verify the installation
 

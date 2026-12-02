@@ -1,4 +1,5 @@
 use pp_profile::Egress;
+use serde::{Deserialize, Serialize};
 use std::{
     fs,
     io::{self, Write},
@@ -14,6 +15,7 @@ const GATEWAY: &str = "172.30.0.1";
 const UPLINK: &str = "uplink";
 const TRANSIT_RANGE: &str = "198.18.0.0/15";
 
+#[derive(Deserialize, Eq, PartialEq, Serialize)]
 pub struct Network {
     namespace: String,
     host_dev: String,
@@ -170,6 +172,44 @@ table ip {table} {{
         error.map_or(Ok(()), Err)
     }
 
+    pub fn remove_orphans() -> io::Result<()> {
+        for entry in fs::read_dir("/sys/class/net")? {
+            let entry = entry?;
+            let name = entry.file_name();
+            if let Some(name) = name.to_str()
+                && name.strip_prefix("ppv").is_some_and(|suffix| {
+                    suffix.len() == 11 && suffix.bytes().all(|byte| byte.is_ascii_hexdigit())
+                })
+            {
+                ip(&["link", "del", name])?;
+            }
+        }
+        if Path::new("/run/netns").exists() {
+            for entry in fs::read_dir("/run/netns")? {
+                let entry = entry?;
+                if let Some(name) = entry.file_name().to_str()
+                    && runtime_name(name, "pp-")
+                {
+                    ip(&["netns", "del", name])?;
+                }
+            }
+        }
+        let tables = output(Command::new("nft").args(["list", "tables"]))?;
+        for line in std::str::from_utf8(&tables)
+            .map_err(io::Error::other)?
+            .lines()
+        {
+            let mut fields = line.split_whitespace();
+            if let (Some("table"), Some(family @ ("inet" | "ip")), Some(name), None) =
+                (fields.next(), fields.next(), fields.next(), fields.next())
+                && runtime_name(name, "pp_")
+            {
+                output(Command::new("nft").args(["delete", "table", family, name]))?;
+            }
+        }
+        Ok(())
+    }
+
     pub fn host_forwarding() -> io::Result<()> {
         if fs::read_to_string("/proc/sys/net/ipv4/ip_forward")?.trim() != "1" {
             return Err(io::Error::other(
@@ -187,6 +227,11 @@ table ip {table} {{
         )
         .map(drop)
     }
+}
+
+fn runtime_name(name: &str, prefix: &str) -> bool {
+    name.strip_prefix(prefix)
+        .is_some_and(|suffix| suffix.len() == 32 && Uuid::parse_str(suffix).is_ok())
 }
 
 fn namespace_policy(egress: &Egress) -> io::Result<String> {

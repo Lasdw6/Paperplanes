@@ -1,6 +1,7 @@
 //! Axum implementation of the Paperplanes runtime API v0.
 
 mod auth;
+mod guest_slots;
 mod http_error;
 mod node;
 mod runtime;
@@ -20,6 +21,7 @@ use axum::{
     middleware,
     routing::{get, post},
 };
+use guest_slots::GuestSlots;
 use http_error::HttpError;
 use pp_api::{
     CreateSandbox, ErrorCode, ExecRequest, ExecResult, Health, HealthStatus, List, Node,
@@ -34,7 +36,7 @@ use std::{num::NonZeroU32, sync::Arc, time::Duration};
 use uuid::Uuid;
 
 #[derive(Clone)]
-struct AppState(Arc<Runtime>);
+struct AppState(Arc<Runtime>, Arc<GuestSlots>);
 
 impl AppState {
     async fn run<T: Send + 'static>(
@@ -45,6 +47,15 @@ impl AppState {
             .await
             .map_err(HttpError::internal)?;
         result.map_err(Into::into)
+    }
+
+    async fn guest(self, id: Uuid, request: GuestRequest) -> Result<Reply, HttpError> {
+        let permit = self.1.acquire(id).map_err(RuntimeError::from)?;
+        self.run(move |runtime| {
+            let _permit = permit;
+            runtime.guest(id, request)
+        })
+        .await
     }
 }
 
@@ -84,26 +95,33 @@ pub fn server_router(
     node: Option<NodeClient>,
     max_sandboxes: NonZeroU32,
 ) -> Result<Router, RuntimeError> {
-    let state = AppState(Arc::new(Runtime::new(
-        store,
-        profiles,
-        node,
-        max_sandboxes,
-    )?));
+    let state = AppState(
+        Arc::new(Runtime::new(store, profiles, node, max_sandboxes)?),
+        Arc::new(GuestSlots::default()),
+    );
     if let Ok(handle) = tokio::runtime::Handle::try_current() {
         let runtime = Arc::downgrade(&state.0);
         handle.spawn(async move {
+            let mut sweeps = 0;
             loop {
-                tokio::time::sleep(Duration::from_secs(60)).await;
+                tokio::time::sleep(Duration::from_secs(5)).await;
                 let Some(runtime) = runtime.upgrade() else {
                     break;
                 };
-                match tokio::task::spawn_blocking(move || runtime.purge_keys()).await {
+                sweeps = (sweeps + 1) % 12;
+                match tokio::task::spawn_blocking(move || {
+                    if sweeps == 0 {
+                        runtime.purge_keys()?;
+                    }
+                    runtime.reconcile_node()
+                })
+                .await
+                {
                     Ok(Ok(())) => {}
                     Ok(Err(error)) => {
                         tracing::error!(%error, "could not purge expired idempotency keys")
                     }
-                    Err(error) => tracing::error!(%error, "idempotency purge task failed"),
+                    Err(error) => tracing::error!(%error, "runtime maintenance task failed"),
                 }
             }
         });
@@ -239,10 +257,7 @@ async fn exec(
     {
         return Err(HttpError::bad_request("invalid argv or timeout_ms"));
     }
-    match state
-        .run(move |runtime| runtime.guest(id, GuestRequest::Exec(request)))
-        .await?
-    {
+    match state.guest(id, GuestRequest::Exec(request)).await? {
         Reply::Exec(result) => Ok(Json(result)),
         _ => Err(HttpError::internal("unexpected guest exec response")),
     }
@@ -259,10 +274,7 @@ async fn read_file(
     query: Result<Query<FileQuery>, QueryRejection>,
 ) -> Result<([(axum::http::HeaderName, &'static str); 1], Vec<u8>), HttpError> {
     let path = check_file_path(query)?;
-    match state
-        .run(move |runtime| runtime.guest(id, GuestRequest::Read { path }))
-        .await?
-    {
+    match state.guest(id, GuestRequest::Read { path }).await? {
         Reply::File(data) => Ok((
             [(header::CONTENT_TYPE, "application/octet-stream")],
             data.decode().map_err(HttpError::internal)?,
@@ -290,10 +302,7 @@ async fn write_file(
     }
     let body = body.map_err(|_| HttpError::bad_request("file body must be at most 1 MiB"))?;
     let data = FileData::encode(&body);
-    match state
-        .run(move |runtime| runtime.guest(id, GuestRequest::Write { path, data }))
-        .await?
-    {
+    match state.guest(id, GuestRequest::Write { path, data }).await? {
         Reply::Ok => Ok(StatusCode::NO_CONTENT),
         _ => Err(HttpError::internal("unexpected guest file response")),
     }

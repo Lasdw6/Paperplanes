@@ -1,15 +1,17 @@
 use crate::node::{NodeClient, NodeReply, NodeRequest, REMOTE_NODE, apply};
 use pp_api::{
-    CapacityDetails, CreateSandbox, NODE_PROTOCOL_VERSION, Node, NodeState, Sandbox, SandboxState,
+    CapacityDetails, CapacityScope, CreateSandbox, NODE_PROTOCOL_VERSION, Node, NodeState, Sandbox,
+    SandboxState,
 };
 use pp_guest::{Reply, Request};
 use pp_profile::{Profile, ValidationError};
 use pp_store::{Reservation, Store, StoreError};
 use pp_vmm::{FakeVmm, VmmError};
 use std::{
+    collections::{HashMap, HashSet},
     hash::{DefaultHasher, Hash, Hasher},
     num::NonZeroU32,
-    sync::{Mutex, MutexGuard},
+    sync::{Arc, Mutex, MutexGuard, Weak},
     time::{SystemTime, UNIX_EPOCH},
 };
 use thiserror::Error;
@@ -44,7 +46,7 @@ pub enum RuntimeError {
 }
 
 enum Backend {
-    Fake(Mutex<FakeVmm>),
+    Fake(FakeVmm),
     Node(NodeClient),
 }
 
@@ -58,10 +60,7 @@ impl Backend {
 
     fn call(&self, request: NodeRequest) -> Result<NodeReply, RuntimeError> {
         match self {
-            Self::Fake(vmm) => {
-                let mut vmm = vmm.lock().map_err(|_| RuntimeError::Poisoned)?;
-                Ok(apply(&mut *vmm, request)?)
-            }
+            Self::Fake(vmm) => Ok(apply(vmm, request)?),
             Self::Node(node) => Ok(node.call(request)?),
         }
     }
@@ -71,7 +70,7 @@ pub(crate) struct Runtime {
     store: Mutex<Store>,
     backend: Backend,
     max_sandboxes: NonZeroU32,
-    sandbox_locks: [Mutex<()>; SANDBOX_LOCKS],
+    sandbox_locks: Mutex<HashMap<Uuid, Weak<Mutex<()>>>>,
     key_locks: [Mutex<()>; SANDBOX_LOCKS],
 }
 
@@ -100,7 +99,7 @@ impl Runtime {
                 }
                 Backend::Node(node)
             }
-            None => Backend::Fake(Mutex::new(FakeVmm::default())),
+            None => Backend::Fake(FakeVmm::default()),
         };
         store.register_catalog(
             profiles,
@@ -114,7 +113,7 @@ impl Runtime {
             store: Mutex::new(store),
             backend,
             max_sandboxes,
-            sandbox_locks: std::array::from_fn(|_| Mutex::new(())),
+            sandbox_locks: Mutex::new(HashMap::new()),
             key_locks: std::array::from_fn(|_| Mutex::new(())),
         };
         runtime.recover()?;
@@ -146,7 +145,47 @@ impl Runtime {
                 }
             }
         }
+        self.reconcile_node()?;
         self.purge_keys()
+    }
+
+    pub(crate) fn reconcile_node(&self) -> Result<(), RuntimeError> {
+        let Backend::Node(node) = &self.backend else {
+            return Ok(());
+        };
+        let (active, pending) = {
+            let store = self.store()?;
+            (store.sandboxes()?, store.pending_sandboxes()?)
+        };
+        let NodeReply::Inventory(ids) = node.call(NodeRequest::Inventory)? else {
+            return Err(VmmError::Driver("invalid node inventory response".into()).into());
+        };
+        let ids: HashSet<_> = ids.into_iter().collect();
+        for (sandboxes, pending) in [(active, false), (pending, true)] {
+            for sandbox in sandboxes {
+                if sandbox.node_id != self.backend.id()
+                    || sandbox.labels.contains_key(PROTECTED_LABEL)
+                    || ids.contains(&sandbox.id)
+                {
+                    continue;
+                }
+                let lock = self.sandbox_lock(sandbox.id)?;
+                let Ok(_guard) = lock.try_lock() else {
+                    continue;
+                };
+                let store = self.store()?;
+                let result = if pending {
+                    store.cancel_reservation(sandbox.id)
+                } else {
+                    store.mark_sandbox_deleted(sandbox.id)
+                };
+                match result {
+                    Ok(()) | Err(StoreError::SandboxMissing(_)) => {}
+                    Err(error) => return Err(error.into()),
+                }
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn store(&self) -> Result<MutexGuard<'_, Store>, RuntimeError> {
@@ -158,11 +197,18 @@ impl Runtime {
         Ok(())
     }
 
-    fn lock_sandbox(&self, id: Uuid) -> Result<MutexGuard<'_, ()>, RuntimeError> {
-        let index = usize::from(id.as_bytes()[15]) % SANDBOX_LOCKS;
-        self.sandbox_locks[index]
+    fn sandbox_lock(&self, id: Uuid) -> Result<Arc<Mutex<()>>, RuntimeError> {
+        let mut locks = self
+            .sandbox_locks
             .lock()
-            .map_err(|_| RuntimeError::Poisoned)
+            .map_err(|_| RuntimeError::Poisoned)?;
+        locks.retain(|_, lock| lock.strong_count() != 0);
+        if let Some(lock) = locks.get(&id).and_then(Weak::upgrade) {
+            return Ok(lock);
+        }
+        let lock = Arc::new(Mutex::new(()));
+        locks.insert(id, Arc::downgrade(&lock));
+        Ok(lock)
     }
 
     pub(crate) fn create(
@@ -170,6 +216,11 @@ impl Runtime {
         request: CreateSandbox,
         key: Option<&str>,
     ) -> Result<Sandbox, RuntimeError> {
+        if request.labels.contains_key(PROTECTED_LABEL) {
+            return Err(RuntimeError::BadRequest(
+                "ppr.ignore is reserved for discovery",
+            ));
+        }
         let _key_lock = if let Some(key) = key {
             let mut hash = DefaultHasher::new();
             key.hash(&mut hash);
@@ -193,6 +244,8 @@ impl Runtime {
             created_at_ms: now_ms()?,
         };
 
+        let lock = self.sandbox_lock(sandbox.id)?;
+        let _sandbox_lock = lock.lock().map_err(|_| RuntimeError::Poisoned)?;
         match store.reserve_sandbox(
             &sandbox,
             key,
@@ -239,7 +292,8 @@ impl Runtime {
     }
 
     pub(crate) fn set_state(&self, id: Uuid, state: SandboxState) -> Result<Sandbox, RuntimeError> {
-        let _sandbox_lock = self.lock_sandbox(id)?;
+        let lock = self.sandbox_lock(id)?;
+        let _sandbox_lock = lock.lock().map_err(|_| RuntimeError::Poisoned)?;
         let mut sandbox = self.get(id)?;
         ensure_unprotected(&sandbox)?;
         self.ensure_current_node(&sandbox)?;
@@ -257,7 +311,8 @@ impl Runtime {
     }
 
     pub(crate) fn delete(&self, id: Uuid) -> Result<(), RuntimeError> {
-        let _sandbox_lock = self.lock_sandbox(id)?;
+        let lock = self.sandbox_lock(id)?;
+        let _sandbox_lock = lock.lock().map_err(|_| RuntimeError::Poisoned)?;
         let (sandbox, deleted) = self
             .store()?
             .sandbox(id)?
@@ -273,7 +328,6 @@ impl Runtime {
     }
 
     pub(crate) fn guest(&self, id: Uuid, request: Request) -> Result<Reply, RuntimeError> {
-        let _sandbox_lock = self.lock_sandbox(id)?;
         let sandbox = self.get(id)?;
         ensure_unprotected(&sandbox)?;
         self.ensure_current_node(&sandbox)?;
@@ -313,11 +367,21 @@ impl Runtime {
     }
 
     fn start_vm(&self, id: Uuid, profile: Profile) -> Result<(), RuntimeError> {
-        self.backend.call(NodeRequest::Create {
+        let reply = self.backend.call(NodeRequest::Create {
             id,
             profile: Box::new(profile),
         })?;
-        Ok(())
+        match reply {
+            NodeReply::Ok => Ok(()),
+            NodeReply::HostCapacity { limit, current } => {
+                Err(RuntimeError::Capacity(CapacityDetails {
+                    scope: CapacityScope::Host,
+                    limit,
+                    current,
+                }))
+            }
+            _ => Err(VmmError::Driver("unexpected node create response".into()).into()),
+        }
     }
 }
 

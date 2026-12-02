@@ -758,6 +758,7 @@ version = "0.0.0"
 dependencies = [
  "axum",
  "clap",
+ "libc",
  "pp-api",
  "pp-profile",
  "pp-server",
@@ -837,6 +838,7 @@ name = "pp-server"
 version = "0.0.0"
 dependencies = [
  "axum",
+ "libc",
  "pp-api",
  "pp-guest",
  "pp-profile",
@@ -845,6 +847,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "socket2",
  "subtle",
  "tempfile",
  "thiserror",
@@ -876,6 +879,8 @@ dependencies = [
  "pp-profile",
  "serde",
  "serde_json",
+ "socket2",
+ "tempfile",
  "thiserror",
  "uuid",
 ]

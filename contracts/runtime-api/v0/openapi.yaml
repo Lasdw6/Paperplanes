@@ -754,6 +754,7 @@ components:
     CapacityScope:
       type: string
       enum:
+      - host
       - node
       - server
       - profile

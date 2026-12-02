@@ -27,8 +27,13 @@ fi
 work="$(mktemp -d)"
 staged="$(mktemp -- "${output}.XXXXXX")"
 trap 'rm -rf -- "$work"; rm -f -- "$staged"' EXIT
-skopeo --override-os linux --override-arch amd64 copy "docker://$image" "oci:$work/image:rootfs"
-umoci unpack --image "$work/image:rootfs" "$work/bundle"
+if [[ -n "${PAPERPLANES_OCI_LAYOUT:-}" ]]; then
+    oci_layout="$PAPERPLANES_OCI_LAYOUT"
+else
+    oci_layout="$work/image"
+    skopeo --override-os linux --override-arch amd64 copy "docker://$image" "oci:$oci_layout:rootfs"
+fi
+umoci unpack --image "$oci_layout:rootfs" "$work/bundle"
 root="$work/bundle/rootfs"
 install -Dm 0755 "$guest" "$root/sbin/pp-guest"
 mkdir -p "$root"/{dev,proc,root,sys,tmp}

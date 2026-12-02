@@ -1,0 +1,13 @@
+[Unit]
+Description=Paperplanes private node API
+
+[Socket]
+ListenStream=/run/paperplanes-node.sock
+SocketUser=root
+SocketGroup=paperplanes-node
+SocketMode=0660
+FileDescriptorName=node
+RemoveOnStop=true
+
+[Install]
+WantedBy=sockets.target

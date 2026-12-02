@@ -3,7 +3,10 @@ use crate::{
     SnapshotMetadata, Vmm, VmmError,
 };
 use pp_profile::Guest;
-use std::collections::{HashMap, HashSet, hash_map::Entry};
+use std::{
+    collections::{HashMap, HashSet, hash_map::Entry},
+    sync::{Mutex, MutexGuard},
+};
 use uuid::Uuid;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -17,11 +20,16 @@ enum VmState {
 /// An in-memory driver for development and contract tests. It runs no guest code.
 #[derive(Default)]
 pub struct FakeVmm {
+    state: Mutex<State>,
+}
+
+#[derive(Default)]
+struct State {
     machines: HashMap<Uuid, VmState>,
     snapshots: HashSet<Uuid>,
 }
 
-impl FakeVmm {
+impl State {
     fn insert(&mut self, id: Uuid, state: VmState) -> Result<(), VmmError> {
         match self.machines.entry(id) {
             Entry::Vacant(entry) => {
@@ -57,6 +65,14 @@ impl FakeVmm {
     }
 }
 
+impl FakeVmm {
+    fn state(&self) -> Result<MutexGuard<'_, State>, VmmError> {
+        self.state
+            .lock()
+            .map_err(|_| VmmError::Driver("fake VMM lock was poisoned".into()))
+    }
+}
+
 impl Vmm for FakeVmm {
     fn capabilities(&self) -> Capabilities {
         Capabilities {
@@ -67,7 +83,7 @@ impl Vmm for FakeVmm {
         }
     }
 
-    fn prepare_image(&mut self, guest: &Guest) -> Result<PreparedImage, VmmError> {
+    fn prepare_image(&self, guest: &Guest) -> Result<PreparedImage, VmmError> {
         Ok(PreparedImage {
             image_ref: guest.image_ref.clone(),
             kernel_ref: guest.kernel_ref.clone(),
@@ -75,12 +91,12 @@ impl Vmm for FakeVmm {
         })
     }
 
-    fn create(&mut self, id: Uuid, _config: &MachineConfig) -> Result<(), VmmError> {
-        self.insert(id, VmState::Created)
+    fn create(&self, id: Uuid, _config: &MachineConfig) -> Result<(), VmmError> {
+        self.state()?.insert(id, VmState::Created)
     }
 
-    fn start(&mut self, id: Uuid) -> Result<(), VmmError> {
-        self.transition(
+    fn start(&self, id: Uuid) -> Result<(), VmmError> {
+        self.state()?.transition(
             id,
             &[VmState::Created, VmState::Stopped],
             VmState::Running,
@@ -88,22 +104,25 @@ impl Vmm for FakeVmm {
         )
     }
 
-    fn pause(&mut self, id: Uuid) -> Result<(), VmmError> {
-        self.transition(id, &[VmState::Running], VmState::Paused, "pause")
+    fn pause(&self, id: Uuid) -> Result<(), VmmError> {
+        self.state()?
+            .transition(id, &[VmState::Running], VmState::Paused, "pause")
     }
 
-    fn resume(&mut self, id: Uuid) -> Result<(), VmmError> {
-        self.transition(id, &[VmState::Paused], VmState::Running, "resume")
+    fn resume(&self, id: Uuid) -> Result<(), VmmError> {
+        self.state()?
+            .transition(id, &[VmState::Paused], VmState::Running, "resume")
     }
 
-    fn snapshot(&mut self, id: Uuid) -> Result<Snapshot, VmmError> {
-        match self.machines.get(&id) {
+    fn snapshot(&self, id: Uuid) -> Result<Snapshot, VmmError> {
+        let mut state = self.state()?;
+        match state.machines.get(&id) {
             Some(VmState::Paused) => {
                 let snapshot = Snapshot {
                     id: Uuid::new_v4(),
-                    metadata: Self::snapshot_metadata(),
+                    metadata: State::snapshot_metadata(),
                 };
-                self.snapshots.insert(snapshot.id);
+                state.snapshots.insert(snapshot.id);
                 Ok(snapshot)
             }
             Some(_) => Err(VmmError::InvalidState {
@@ -114,18 +133,19 @@ impl Vmm for FakeVmm {
         }
     }
 
-    fn restore(&mut self, id: Uuid, snapshot: &Snapshot) -> Result<(), VmmError> {
-        if snapshot.metadata != Self::snapshot_metadata() {
+    fn restore(&self, id: Uuid, snapshot: &Snapshot) -> Result<(), VmmError> {
+        if snapshot.metadata != State::snapshot_metadata() {
             return Err(VmmError::IncompatibleSnapshot(snapshot.id));
         }
-        if !self.snapshots.contains(&snapshot.id) {
+        let mut state = self.state()?;
+        if !state.snapshots.contains(&snapshot.id) {
             return Err(VmmError::SnapshotNotFound(snapshot.id));
         }
-        self.insert(id, VmState::Paused)
+        state.insert(id, VmState::Paused)
     }
 
-    fn stop(&mut self, id: Uuid) -> Result<(), VmmError> {
-        self.transition(
+    fn stop(&self, id: Uuid) -> Result<(), VmmError> {
+        self.state()?.transition(
             id,
             &[
                 VmState::Created,
@@ -138,10 +158,11 @@ impl Vmm for FakeVmm {
         )
     }
 
-    fn destroy(&mut self, id: Uuid) -> Result<(), VmmError> {
-        match self.machines.get(&id) {
+    fn destroy(&self, id: Uuid) -> Result<(), VmmError> {
+        let mut state = self.state()?;
+        match state.machines.get(&id) {
             Some(VmState::Created | VmState::Stopped) => {
-                self.machines.remove(&id);
+                state.machines.remove(&id);
                 Ok(())
             }
             Some(_) => Err(VmmError::InvalidState {
@@ -151,6 +172,10 @@ impl Vmm for FakeVmm {
             None => Err(VmmError::NotFound(id)),
         }
     }
+
+    fn inventory(&self) -> Result<Vec<Uuid>, VmmError> {
+        Ok(self.state()?.machines.keys().copied().collect())
+    }
 }
 
 #[cfg(test)]
@@ -159,7 +184,7 @@ mod tests {
 
     #[test]
     fn restores_a_paused_snapshot_on_a_compatible_driver() {
-        let mut vmm = FakeVmm::default();
+        let vmm = FakeVmm::default();
         let profile = pp_profile::built_in_profiles().unwrap().remove(0);
         let image = vmm.prepare_image(&profile.guest).unwrap();
         let id = Uuid::new_v4();

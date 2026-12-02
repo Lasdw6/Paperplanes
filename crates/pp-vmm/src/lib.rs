@@ -64,28 +64,33 @@ pub enum VmmError {
     IncompatibleSnapshot(Uuid),
     #[error("guest operations are unavailable")]
     GuestUnavailable,
+    #[error("sandbox already has an active guest operation")]
+    GuestBusy,
+    #[error("host {resource} capacity reached")]
+    HostCapacity {
+        resource: &'static str,
+        limit: u32,
+        current: u32,
+    },
     #[error("{0}")]
     Driver(String),
 }
 
-pub trait Vmm: Send {
+pub trait Vmm: Send + Sync {
     fn capabilities(&self) -> Capabilities;
-    fn prepare_image(&mut self, guest: &Guest) -> Result<PreparedImage, VmmError>;
-    fn create(&mut self, id: Uuid, config: &MachineConfig) -> Result<(), VmmError>;
-    fn start(&mut self, id: Uuid) -> Result<(), VmmError>;
-    fn pause(&mut self, id: Uuid) -> Result<(), VmmError>;
-    fn resume(&mut self, id: Uuid) -> Result<(), VmmError>;
+    fn prepare_image(&self, guest: &Guest) -> Result<PreparedImage, VmmError>;
+    fn create(&self, id: Uuid, config: &MachineConfig) -> Result<(), VmmError>;
+    fn start(&self, id: Uuid) -> Result<(), VmmError>;
+    fn pause(&self, id: Uuid) -> Result<(), VmmError>;
+    fn resume(&self, id: Uuid) -> Result<(), VmmError>;
     /// Takes a snapshot while the VM is paused.
-    fn snapshot(&mut self, id: Uuid) -> Result<Snapshot, VmmError>;
+    fn snapshot(&self, id: Uuid) -> Result<Snapshot, VmmError>;
     /// Restores a snapshot as a paused VM.
-    fn restore(&mut self, id: Uuid, snapshot: &Snapshot) -> Result<(), VmmError>;
-    fn stop(&mut self, id: Uuid) -> Result<(), VmmError>;
-    fn destroy(&mut self, id: Uuid) -> Result<(), VmmError>;
-    fn guest(
-        &mut self,
-        _id: Uuid,
-        _request: pp_guest::Request,
-    ) -> Result<pp_guest::Reply, VmmError> {
+    fn restore(&self, id: Uuid, snapshot: &Snapshot) -> Result<(), VmmError>;
+    fn stop(&self, id: Uuid) -> Result<(), VmmError>;
+    fn destroy(&self, id: Uuid) -> Result<(), VmmError>;
+    fn inventory(&self) -> Result<Vec<Uuid>, VmmError>;
+    fn guest(&self, _id: Uuid, _request: pp_guest::Request) -> Result<pp_guest::Reply, VmmError> {
         Err(VmmError::GuestUnavailable)
     }
 }

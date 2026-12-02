@@ -1,0 +1,42 @@
+name: Release
+
+on:
+  push:
+    tags: [v*]
+
+permissions:
+  contents: write
+  id-token: write
+  attestations: write
+
+jobs:
+  linux-amd64:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools e2fsprogs jq skopeo umoci zstd
+      - name: Build and checksum release files
+        env:
+          CC_x86_64_unknown_linux_musl: musl-gcc
+        run: |
+          cargo build --locked --release --target x86_64-unknown-linux-musl -p paperplanes -p pp-guest
+          mkdir dist
+          cp target/x86_64-unknown-linux-musl/release/{paperplanes,pp-guest} dist/
+          curl --fail --silent --show-error --location --proto '=https' "$(jq -er .kernel.url images/manifest.json)" -o dist/vmlinux
+          printf '%s  %s\n' "$(jq -er .kernel.sha256 images/manifest.json)" dist/vmlinux | sha256sum --check
+          sudo bash images/build-rootfs.sh dist/pp-guest "$RUNNER_TEMP/rootfs.ext4"
+          sudo chown "$(id -u):$(id -g)" "$RUNNER_TEMP/rootfs.ext4"
+          zstd -T0 --no-progress "$RUNNER_TEMP/rootfs.ext4" -o dist/rootfs.ext4.zst
+          (cd dist; sha256sum paperplanes pp-guest vmlinux rootfs.ext4.zst > SHA256SUMS)
+      - uses: actions/attest-build-provenance@v3
+        with:
+          subject-path: dist/*
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --generate-notes

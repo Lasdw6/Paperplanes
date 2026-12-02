@@ -6,7 +6,7 @@ use std::{
     os::{fd::AsRawFd, unix::net::UnixStream},
     path::Path,
     ptr,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 pub fn api(socket: &Path, uid: u32, method: &str, path: &str, body: Value) -> io::Result<Value> {
@@ -79,8 +79,12 @@ pub fn guest(socket: &Path, uid: u32, request: Request, timeout: Duration) -> io
     pp_guest::read_frame(&mut reader)
 }
 
-fn connect(path: &Path, uid: u32, timeout: Duration) -> io::Result<UnixStream> {
-    let stream = UnixStream::connect(path)?;
+fn connect(path: &Path, uid: u32, timeout: Duration) -> io::Result<DeadlineStream> {
+    let deadline = Instant::now() + timeout;
+    let socket = socket2::Socket::new(socket2::Domain::UNIX, socket2::Type::STREAM, None)?;
+    socket.set_nonblocking(true)?;
+    socket.connect(&socket2::SockAddr::unix(path)?)?;
+    let stream = UnixStream::from(socket);
     // A mutable socket directory in the jail must never redirect requests to a host service.
     let mut credentials: libc::ucred = unsafe { mem::zeroed() };
     let mut length = mem::size_of_val(&credentials) as libc::socklen_t;
@@ -102,9 +106,49 @@ fn connect(path: &Path, uid: u32, timeout: Duration) -> io::Result<UnixStream> {
             "unexpected Firecracker socket owner",
         ));
     }
-    stream.set_read_timeout(Some(timeout))?;
-    stream.set_write_timeout(Some(timeout))?;
-    Ok(stream)
+    stream.set_nonblocking(false)?;
+    Ok(DeadlineStream { stream, deadline })
+}
+
+struct DeadlineStream {
+    stream: UnixStream,
+    deadline: Instant,
+}
+
+impl DeadlineStream {
+    fn remaining(&self) -> io::Result<Option<Duration>> {
+        let remaining = self.deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(io::Error::from(io::ErrorKind::TimedOut));
+        }
+        Ok(Some(remaining))
+    }
+}
+
+impl Read for DeadlineStream {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        self.stream.set_read_timeout(self.remaining()?)?;
+        self.stream.read(buffer).map_err(normalize_timeout)
+    }
+}
+
+impl Write for DeadlineStream {
+    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+        self.stream.set_write_timeout(self.remaining()?)?;
+        self.stream.write(buffer).map_err(normalize_timeout)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn normalize_timeout(error: io::Error) -> io::Error {
+    if error.kind() == io::ErrorKind::WouldBlock {
+        io::Error::from(io::ErrorKind::TimedOut)
+    } else {
+        error
+    }
 }
 
 fn line(reader: &mut impl BufRead) -> io::Result<String> {
@@ -117,4 +161,41 @@ fn line(reader: &mut impl BufRead) -> io::Result<String> {
         ));
     }
     Ok(line)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{os::unix::net::UnixListener, thread};
+
+    #[test]
+    fn guest_deadline_includes_handshake_and_partial_reply() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("guest.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let fixture = thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(&mut socket);
+            assert!(line(&mut reader).unwrap().starts_with("CONNECT "));
+            thread::sleep(Duration::from_millis(80));
+            socket.write_all(b"OK 123\n").unwrap();
+            let _: Request = pp_guest::read_frame(&mut socket).unwrap();
+            let mut reply = Vec::new();
+            pp_guest::write_frame(&mut reply, &Reply::Ok).unwrap();
+            for byte in reply {
+                if socket.write_all(&[byte]).is_err() {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(35));
+            }
+        });
+        let result = guest(
+            &path,
+            unsafe { libc::geteuid() },
+            Request::Health,
+            Duration::from_millis(220),
+        );
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        fixture.join().unwrap();
+    }
 }

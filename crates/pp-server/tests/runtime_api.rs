@@ -454,33 +454,17 @@ async fn catalog_routes_and_guest_placeholders_match_the_contract() {
         .await;
     }
 
-    let protected: Sandbox = read(
+    assert_error(
         create(
             &app,
             None,
             json!({"profile_id":"agent","labels":{"ppr.ignore":"true"}}),
         )
         .await,
-        StatusCode::CREATED,
+        StatusCode::BAD_REQUEST,
+        ErrorCode::BadRequest,
     )
     .await;
-    let protected_path = format!("{SANDBOXES}/{}", protected.id);
-    for (method, path) in [
-        (Method::DELETE, protected_path.clone()),
-        (Method::POST, format!("{protected_path}/pause")),
-        (Method::POST, format!("{protected_path}/resume")),
-        (
-            Method::GET,
-            format!("{protected_path}/files?path=%2Ftmp%2Fexample"),
-        ),
-    ] {
-        assert_error(
-            call(&app, method, &path).await,
-            StatusCode::CONFLICT,
-            ErrorCode::Conflict,
-        )
-        .await;
-    }
 }
 
 #[tokio::test]

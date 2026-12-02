@@ -62,6 +62,11 @@ impl From<RuntimeError> for HttpError {
                 ErrorCode::NotImplemented,
                 "guest operations are unavailable",
             ),
+            RuntimeError::Driver(VmmError::GuestBusy) => Self::new(
+                StatusCode::CONFLICT,
+                ErrorCode::Conflict,
+                "sandbox already has an active guest operation or guest workers are busy",
+            ),
             error => Self::internal(error),
         }
     }

@@ -120,6 +120,7 @@ pub struct CapacityDetails {
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum CapacityScope {
+    Host,
     Node,
     Server,
     Profile,

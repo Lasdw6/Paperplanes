@@ -1,9 +1,14 @@
 //! Single-host, jailed Firecracker driver for Linux.
 
+mod host;
 mod network;
 mod socket;
 
 use self::{
+    host::{
+        CGROUP_PARENT, MIB, allocate_disk, available_disk_mib, available_memory_mib, cgroup_limits,
+        check_capacity, memory_mib,
+    },
     network::{Network, TAP, output},
     socket::{api, guest},
 };
@@ -23,11 +28,16 @@ use std::{
         fd::{AsRawFd, FromRawFd, OwnedFd},
         unix::{
             ffi::OsStrExt,
-            fs::{FileTypeExt, OpenOptionsExt, PermissionsExt, chown},
+            fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt, chown},
+            process::CommandExt,
         },
     },
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
+    sync::{
+        Arc, Mutex, MutexGuard, TryLockError,
+        atomic::{AtomicBool, Ordering},
+    },
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -47,23 +57,34 @@ pub struct Firecracker {
     binary: PathBuf,
     jails: PathBuf,
     snapshots: PathBuf,
-    machines: HashMap<Uuid, Machine>,
+    machines: Mutex<HashMap<Uuid, Arc<Machine>>>,
+    limits: HostLimits,
     metadata: SnapshotMetadata,
     _lock: File,
 }
 
-#[derive(Clone, Deserialize, Serialize)]
+pub struct HostLimits {
+    pub memory_reserve_mib: u64,
+    pub disk_reserve_mib: u64,
+}
+
+#[derive(Deserialize, Serialize)]
 struct MachineRecord {
+    id: Uuid,
     slot: u16,
+    uid: u32,
+    root: PathBuf,
+    network: Network,
     config: MachineConfig,
-    pid: Option<u32>,
-    boot_id: String,
 }
 
 struct Machine {
     directory: PathBuf,
     record: MachineRecord,
-    process: Option<Process>,
+    process: Mutex<Option<Process>>,
+    lifecycle: Mutex<()>,
+    guest_operation: Mutex<()>,
+    disk_staging: AtomicBool,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -76,13 +97,33 @@ impl Firecracker {
     pub fn open(
         assets: &Path,
         state: &Path,
+        sandbox_dir: &Path,
+        database_dir: &Path,
         jailer: &Path,
         binary: &Path,
+        limits: HostLimits,
     ) -> Result<Self, VmmError> {
-        Self::initialize(assets, state, jailer, binary).map_err(driver_error)
+        Self::initialize(
+            assets,
+            state,
+            sandbox_dir,
+            database_dir,
+            jailer,
+            binary,
+            limits,
+        )
+        .map_err(driver_error)
     }
 
-    fn initialize(assets: &Path, state: &Path, jailer: &Path, binary: &Path) -> io::Result<Self> {
+    fn initialize(
+        assets: &Path,
+        state: &Path,
+        sandbox_dir: &Path,
+        database_dir: &Path,
+        jailer: &Path,
+        binary: &Path,
+        limits: HostLimits,
+    ) -> io::Result<Self> {
         if !fs::metadata("/dev/kvm").is_ok_and(|meta| meta.file_type().is_char_device()) {
             return Err(io::Error::other(
                 "/dev/kvm is required. Use an x86-64 Linux KVM host such as AWS metal or Hetzner dedicated.",
@@ -123,9 +164,27 @@ impl Firecracker {
             .mode(0o600)
             .open(state.join("node.lock"))?;
         lock.try_lock().map_err(io::Error::other)?;
-        let jails = state.join("jails");
+        let legacy_instances = state.join("jails").join(binary_name);
+        if legacy_instances.exists() && fs::read_dir(legacy_instances)?.next().is_some() {
+            return Err(io::Error::other(
+                "remove active sandboxes with the previous runtime before upgrading",
+            ));
+        }
+        let sandbox_dir = sandbox_dir.canonicalize()?;
+        let disks = fs::metadata(&sandbox_dir)?;
+        if disks.dev() == fs::metadata(database_dir)?.dev() {
+            return Err(io::Error::other(
+                "sandbox disks and SQLite require separate filesystems",
+            ));
+        }
+        if disks.uid() != 0 || disks.mode() & 0o022 != 0 {
+            return Err(io::Error::other(
+                "the sandbox directory must be root-owned and writable only by root",
+            ));
+        }
+        let jails = sandbox_dir.join("jails");
         let instances = jails.join(binary_name);
-        let snapshots = state.join("snapshots");
+        let snapshots = sandbox_dir.join("snapshots");
         fs::create_dir_all(&instances)?;
         fs::create_dir_all(&snapshots)?;
         if instances
@@ -141,44 +200,16 @@ impl Firecracker {
             ));
         }
 
-        let boot = boot_id()?;
-        let mut machines = HashMap::new();
-        let mut slots = HashSet::new();
-        for entry in fs::read_dir(instances)? {
-            let entry = entry?;
-            let Ok(id) = entry.file_name().to_string_lossy().parse::<Uuid>() else {
-                continue;
-            };
-            let directory = entry.path();
-            let record: MachineRecord = match read_json(&directory.join("vm.json")) {
-                Ok(record) => record,
-                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-                Err(error) => return Err(error),
-            };
-            if record.slot >= MAX_SLOTS || !slots.insert(record.slot) {
-                return Err(io::Error::other(
-                    "invalid or duplicate Firecracker network slot",
-                ));
-            }
-            let mut machine = Machine {
-                directory,
-                record,
-                process: None,
-            };
-            if let Some(pid) = machine.record.pid
-                && machine.record.boot_id == boot
-            {
-                machine.process = Process::adopt(pid, &machine.root())?;
-            }
-            machines.insert(id, machine);
-        }
+        host::prepare_cgroups()?;
+        reconcile(&instances, &snapshots)?;
         Ok(Self {
             assets,
             jailer,
             binary,
             jails,
             snapshots,
-            machines,
+            machines: Mutex::new(HashMap::new()),
+            limits,
             metadata: SnapshotMetadata {
                 format_version: SNAPSHOT_FORMAT_VERSION.into(),
                 vmm: "firecracker".into(),
@@ -189,14 +220,18 @@ impl Firecracker {
         })
     }
 
-    fn machine(&self, id: Uuid) -> Result<&Machine, VmmError> {
-        self.machines.get(&id).ok_or(VmmError::NotFound(id))
+    fn machines(&self) -> Result<MutexGuard<'_, HashMap<Uuid, Arc<Machine>>>, VmmError> {
+        self.machines.lock().map_err(lock_error)
     }
 
-    fn allocate(&mut self, id: Uuid, config: &MachineConfig) -> Result<(), VmmError> {
-        if self.machines.contains_key(&id) {
-            return Err(VmmError::AlreadyExists(id));
-        }
+    fn machine(&self, id: Uuid) -> Result<Arc<Machine>, VmmError> {
+        self.machines()?
+            .get(&id)
+            .cloned()
+            .ok_or(VmmError::NotFound(id))
+    }
+
+    fn allocate(&self, id: Uuid, config: &MachineConfig, rootfs: &Path) -> Result<(), VmmError> {
         for check in &config.readiness {
             if !matches!(check, ReadinessCheck::GuestAgent { .. }) {
                 return Err(VmmError::Driver(
@@ -204,78 +239,107 @@ impl Firecracker {
                 ));
             }
         }
-        let slots: HashSet<_> = self
-            .machines
+        let mut machines = self.machines()?;
+        if machines.contains_key(&id) {
+            return Err(VmmError::AlreadyExists(id));
+        }
+        let slots: HashSet<_> = machines
             .values()
             .map(|machine| machine.record.slot)
             .collect();
         let slot = (0..MAX_SLOTS)
             .find(|slot| !slots.contains(slot))
             .ok_or_else(|| VmmError::Driver("Firecracker network slots exhausted".into()))?;
+        let reserved_memory = machines
+            .values()
+            .map(|machine| memory_mib(&machine.record.config.resources))
+            .sum();
+        let memory = available_memory_mib(self.limits.memory_reserve_mib, reserved_memory)
+            .map_err(driver_error)?;
+        check_capacity(
+            "memory",
+            memory,
+            reserved_memory,
+            memory_mib(&config.resources),
+        )?;
+        let staging_disk = machines
+            .values()
+            .filter(|machine| machine.disk_staging.load(Ordering::Acquire))
+            .map(|machine| machine.disk_mib())
+            .sum();
+        let disk = available_disk_mib(&self.jails, self.limits.disk_reserve_mib, staging_disk)
+            .map_err(driver_error)?;
+        let requested_disk = disk_mib(config);
+        check_capacity("disk", disk, staging_disk, requested_disk)?;
         let directory = self
             .jails
             .join(self.binary.file_name().expect("validated binary name"))
             .join(id.to_string());
         let record = MachineRecord {
+            id,
             slot,
+            uid: UID_BASE + u32::from(slot),
+            root: directory.join("root"),
+            network: Network::new(id, slot),
             config: config.clone(),
-            pid: None,
-            boot_id: boot_id().map_err(driver_error)?,
         };
         fs::create_dir(&directory).map_err(driver_error)?;
-        let machine = Machine {
+        let machine = Arc::new(Machine {
             directory,
             record,
-            process: None,
-        };
+            process: Mutex::new(None),
+            lifecycle: Mutex::new(()),
+            guest_operation: Mutex::new(()),
+            disk_staging: AtomicBool::new(true),
+        });
         if let Err(error) = machine.save() {
             let _ = fs::remove_dir_all(&machine.directory);
             return Err(driver_error(error));
         }
-        self.machines.insert(id, machine);
-        Ok(())
-    }
-
-    fn create_from(
-        &mut self,
-        id: Uuid,
-        config: &MachineConfig,
-        rootfs: &Path,
-    ) -> Result<(), VmmError> {
-        self.allocate(id, config)?;
-        let result = self.machine(id)?.stage(rootfs);
-        if let Err(error) = result {
-            return Err(self.failed_create(id, error));
+        let lifecycle = machine.lifecycle.lock().map_err(lock_error)?;
+        machines.insert(id, Arc::clone(&machine));
+        drop(machines);
+        let result = machine.stage(rootfs);
+        if result.is_ok() {
+            machine.disk_staging.store(false, Ordering::Release);
         }
-        Ok(())
+        drop(lifecycle);
+        match result {
+            Ok(()) => Ok(()),
+            Err(error) if error.raw_os_error() == Some(libc::ENOSPC) => {
+                self.destroy(id)?;
+                Err(VmmError::HostCapacity {
+                    resource: "disk",
+                    limit: 0,
+                    current: 0,
+                })
+            }
+            Err(error) => Err(self.failed_create(id, error)),
+        }
     }
 
-    fn failed_create(&mut self, id: Uuid, error: io::Error) -> VmmError {
+    fn failed_create(&self, id: Uuid, error: io::Error) -> VmmError {
         match self.stop(id).and_then(|()| self.destroy(id)) {
             Ok(()) => driver_error(error),
             Err(cleanup) => VmmError::Driver(format!("{error}; cleanup failed: {cleanup}")),
         }
     }
 
-    fn spawn(&mut self, id: Uuid) -> io::Result<()> {
-        let machine = self.machines.get_mut(&id).expect("allocated machine");
-        if machine
-            .process
-            .as_ref()
-            .is_some_and(|process| process.alive())
-        {
+    fn spawn(&self, machine: &Machine) -> io::Result<()> {
+        if machine.alive()? {
             return Err(io::Error::other("Firecracker process is already running"));
         }
         machine.terminate()?;
-        let network = Network::new(id, machine.record.slot);
+        let network = &machine.record.network;
         network.remove()?;
         network.create(machine.uid(), &machine.record.config.egress)?;
         let root = machine.root();
         unlink(&root.join("api.sock"))?;
         unlink(&root.join("run/guest.sock"))?;
         let uid = machine.uid().to_string();
-        let child = Command::new(&self.jailer)
-            .args(["--id", &id.to_string(), "--exec-file"])
+        let mut command = Command::new(&self.jailer);
+        command
+            .args(["--id", &machine.record.id.to_string(), "--exec-file"])
             .arg(&self.binary)
             .args([
                 "--uid",
@@ -284,25 +348,40 @@ impl Firecracker {
                 &uid,
                 "--cgroup-version",
                 "2",
-                "--chroot-base-dir",
-            ])
+                "--parent-cgroup",
+                CGROUP_PARENT,
+            ]);
+        for limit in cgroup_limits(&machine.record.config.resources) {
+            command.arg("--cgroup").arg(limit);
+        }
+        command
+            .arg("--chroot-base-dir")
             .arg(&self.jails)
             .arg("--netns")
             .arg(network.path())
             .args(["--", "--api-sock", "/api.sock"])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::inherit())
-            .spawn()?;
-        machine.record.pid = Some(child.id());
-        machine.record.boot_id = boot_id()?;
-        machine.process = Some(Process::new(child)?);
-        machine.save()?;
+            .stderr(Stdio::inherit());
+        let parent = std::process::id();
+        // Until the jailer joins the VM cgroup, it must die with the node. The
+        // jailer's privilege drop clears PDEATHSIG after joining the cgroup.
+        unsafe {
+            command.pre_exec(move || {
+                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                if libc::getppid() as u32 != parent {
+                    return Err(io::Error::from_raw_os_error(libc::ESRCH));
+                }
+                Ok(())
+            });
+        }
+        *machine.process.lock().map_err(lock_io_error)? = Some(Process::new(command.spawn()?)?);
         machine.wait_api()?;
-        // The jailer gives Firecracker ownership of its jail root to create its API socket.
-        // After that, only the per-VM run directory needs to accept new sockets.
-        chown(&root, Some(0), Some(0))?;
-        fs::set_permissions(&root, fs::Permissions::from_mode(0o711))
+        // The jailer initially gives Firecracker ownership to create its API socket.
+        chown(root, Some(0), Some(0))?;
+        fs::set_permissions(root, fs::Permissions::from_mode(0o711))
     }
 
     fn verify_snapshot(&self, snapshot: &Snapshot) -> Result<SnapshotRecord, VmmError> {
@@ -337,7 +416,7 @@ impl Vmm for Firecracker {
         }
     }
 
-    fn prepare_image(&mut self, guest: &Guest) -> Result<PreparedImage, VmmError> {
+    fn prepare_image(&self, guest: &Guest) -> Result<PreparedImage, VmmError> {
         let image = resolve_asset(&self.assets, &guest.image_ref, "ext4").map_err(driver_error)?;
         let kernel =
             resolve_asset(&self.assets, &guest.kernel_ref, "vmlinux").map_err(driver_error)?;
@@ -348,29 +427,41 @@ impl Vmm for Firecracker {
         })
     }
 
-    fn create(&mut self, id: Uuid, config: &MachineConfig) -> Result<(), VmmError> {
-        self.create_from(id, config, Path::new(&config.image.image_ref))
+    fn create(&self, id: Uuid, config: &MachineConfig) -> Result<(), VmmError> {
+        self.allocate(id, config, Path::new(&config.image.image_ref))
     }
 
-    fn start(&mut self, id: Uuid) -> Result<(), VmmError> {
-        self.machine(id)?;
-        self.spawn(id)
-            .and_then(|()| self.machines[&id].cold_boot())
+    fn start(&self, id: Uuid) -> Result<(), VmmError> {
+        let machine = self.machine(id)?;
+        {
+            let _lifecycle = machine.lifecycle.lock().map_err(lock_error)?;
+            self.spawn(&machine)
+                .and_then(|()| machine.cold_boot())
+                .map_err(driver_error)?;
+        }
+        machine
+            .wait_guest()
+            .and_then(|()| machine.sync_clock())
             .map_err(driver_error)
     }
 
-    fn pause(&mut self, id: Uuid) -> Result<(), VmmError> {
-        self.machine(id)?
+    fn pause(&self, id: Uuid) -> Result<(), VmmError> {
+        let machine = self.machine(id)?;
+        let _lifecycle = machine.lifecycle.lock().map_err(lock_error)?;
+        machine
             .api("PATCH", "/vm", json!({"state":"Paused"}))
             .map(|_| ())
             .map_err(driver_error)
     }
 
-    fn resume(&mut self, id: Uuid) -> Result<(), VmmError> {
+    fn resume(&self, id: Uuid) -> Result<(), VmmError> {
         let machine = self.machine(id)?;
-        machine
-            .api("PATCH", "/vm", json!({"state":"Resumed"}))
-            .map_err(driver_error)?;
+        {
+            let _lifecycle = machine.lifecycle.lock().map_err(lock_error)?;
+            machine
+                .api("PATCH", "/vm", json!({"state":"Resumed"}))
+                .map_err(driver_error)?;
+        }
         if let Err(error) = machine.wait_guest().and_then(|()| machine.sync_clock()) {
             if let Err(rollback) = machine.api("PATCH", "/vm", json!({"state":"Paused"})) {
                 return Err(VmmError::Driver(format!(
@@ -382,8 +473,9 @@ impl Vmm for Firecracker {
         Ok(())
     }
 
-    fn snapshot(&mut self, id: Uuid) -> Result<Snapshot, VmmError> {
+    fn snapshot(&self, id: Uuid) -> Result<Snapshot, VmmError> {
         let machine = self.machine(id)?;
+        let _lifecycle = machine.lifecycle.lock().map_err(lock_error)?;
         if machine.state().map_err(driver_error)? != "Paused" {
             return Err(VmmError::InvalidState {
                 id,
@@ -412,18 +504,20 @@ impl Vmm for Firecracker {
         Ok(snapshot)
     }
 
-    fn restore(&mut self, id: Uuid, snapshot: &Snapshot) -> Result<(), VmmError> {
+    fn restore(&self, id: Uuid, snapshot: &Snapshot) -> Result<(), VmmError> {
         let record = self.verify_snapshot(snapshot)?;
         let dir = self.snapshots.join(snapshot.id.to_string());
-        self.create_from(id, &record.config, &dir.join(ROOTFS))?;
+        self.allocate(id, &record.config, &dir.join(ROOTFS))?;
+        let machine = self.machine(id)?;
         let result = (|| -> io::Result<()> {
-            let root = self.machines[&id].root();
+            let _lifecycle = machine.lifecycle.lock().map_err(lock_io_error)?;
+            let root = machine.root();
             for name in [MEMORY, VM_STATE] {
                 clone_file(&dir.join(name), &root.join(name))?;
                 fs::set_permissions(root.join(name), fs::Permissions::from_mode(0o444))?;
             }
-            self.spawn(id)?;
-            self.machines[&id].api(
+            self.spawn(&machine)?;
+            machine.api(
                 "PUT",
                 "/snapshot/load",
                 json!({
@@ -440,29 +534,39 @@ impl Vmm for Firecracker {
         Ok(())
     }
 
-    fn stop(&mut self, id: Uuid) -> Result<(), VmmError> {
-        let machine = self.machines.get_mut(&id).ok_or(VmmError::NotFound(id))?;
+    fn stop(&self, id: Uuid) -> Result<(), VmmError> {
+        let machine = self.machine(id)?;
+        let _lifecycle = machine.lifecycle.lock().map_err(lock_error)?;
         machine.terminate().map_err(driver_error)
     }
 
-    fn destroy(&mut self, id: Uuid) -> Result<(), VmmError> {
+    fn destroy(&self, id: Uuid) -> Result<(), VmmError> {
         let machine = self.machine(id)?;
-        if machine.process.as_ref().is_some_and(Process::alive) {
+        let _lifecycle = machine.lifecycle.lock().map_err(lock_error)?;
+        if machine.alive().map_err(driver_error)? {
             return Err(VmmError::InvalidState {
                 id,
                 operation: "destroy",
             });
         }
-        Network::new(id, machine.record.slot)
-            .remove()
-            .map_err(driver_error)?;
+        host::remove_cgroup(id).map_err(driver_error)?;
+        machine.record.network.remove().map_err(driver_error)?;
         fs::remove_dir_all(&machine.directory).map_err(driver_error)?;
-        self.machines.remove(&id);
+        self.machines()?.remove(&id);
         Ok(())
     }
 
-    fn guest(&mut self, id: Uuid, request: Request) -> Result<Reply, VmmError> {
+    fn inventory(&self) -> Result<Vec<Uuid>, VmmError> {
+        Ok(self.machines()?.keys().copied().collect())
+    }
+
+    fn guest(&self, id: Uuid, request: Request) -> Result<Reply, VmmError> {
         let machine = self.machine(id)?;
+        let _active = match machine.guest_operation.try_lock() {
+            Ok(active) => active,
+            Err(TryLockError::WouldBlock) => return Err(VmmError::GuestBusy),
+            Err(TryLockError::Poisoned(error)) => return Err(lock_error(error)),
+        };
         let timeout = match &request {
             Request::Exec(request) => {
                 Duration::from_millis(pp_guest::exec_timeout(request).into())
@@ -476,24 +580,38 @@ impl Vmm for Firecracker {
 
 impl Machine {
     fn uid(&self) -> u32 {
-        UID_BASE + u32::from(self.record.slot)
+        self.record.uid
     }
 
-    fn root(&self) -> PathBuf {
-        self.directory.join("root")
+    fn root(&self) -> &Path {
+        &self.record.root
+    }
+
+    fn disk_mib(&self) -> u64 {
+        disk_mib(&self.record.config)
     }
 
     fn save(&self) -> io::Result<()> {
-        write_json(&self.directory.join("vm.json"), &self.record)
+        write_json(&self.directory.join("vm.json"), &self.record)?;
+        File::open(self.directory.parent().expect("VM directory has a parent"))?.sync_all()
     }
 
-    fn terminate(&mut self) -> io::Result<()> {
-        if let Some(process) = &mut self.process {
-            process.terminate()?;
-            self.process = None;
+    fn alive(&self) -> io::Result<bool> {
+        Ok(self
+            .process
+            .lock()
+            .map_err(lock_io_error)?
+            .as_ref()
+            .is_some_and(Process::alive))
+    }
+
+    fn terminate(&self) -> io::Result<()> {
+        let mut process = self.process.lock().map_err(lock_io_error)?;
+        if let Some(child) = process.as_mut() {
+            child.terminate()?;
+            *process = None;
         }
-        self.record.pid = None;
-        self.save()
+        host::remove_cgroup(self.record.id)
     }
 
     fn stage(&self, rootfs: &Path) -> io::Result<()> {
@@ -502,20 +620,22 @@ impl Machine {
         chown(root.join("run"), Some(self.uid()), Some(self.uid()))?;
         fs::set_permissions(root.join("run"), fs::Permissions::from_mode(0o700))?;
         let disk = root.join(ROOTFS);
-        let disk_bytes = u64::from(self.record.config.resources.disk_mb.get()) * 1024 * 1024;
+        let disk_bytes = u64::from(self.record.config.resources.disk_mb.get()) * MIB;
         let base = fs::metadata(rootfs)?.len();
         if disk_bytes < base {
             return Err(io::Error::other(
                 "profile disk is smaller than the base image",
             ));
         }
-        clone_file(rootfs, &disk)?;
+        output(
+            Command::new("cp")
+                .args(["--reflink=never", "--sparse=always", "--"])
+                .arg(rootfs)
+                .arg(&disk),
+        )?;
         fs::set_permissions(&disk, fs::Permissions::from_mode(0o600))?;
+        allocate_disk(&OpenOptions::new().write(true).open(&disk)?, disk_bytes)?;
         if disk_bytes > base {
-            OpenOptions::new()
-                .write(true)
-                .open(&disk)?
-                .set_len(disk_bytes)?;
             output(Command::new("resize2fs").arg(&disk))?;
         }
         chown(&disk, Some(self.uid()), Some(self.uid()))?;
@@ -549,8 +669,8 @@ impl Machine {
     }
 
     fn wait_api(&self) -> io::Result<()> {
-        retry(Duration::from_secs(3), || {
-            if !self.process.as_ref().is_some_and(Process::alive) {
+        retry(Duration::from_secs(3), |_| {
+            if !self.alive()? {
                 return Err(io::Error::other(
                     "Firecracker exited before its API became ready",
                 ));
@@ -602,8 +722,7 @@ impl Machine {
             json!({"guest_cid": 3, "uds_path": "/run/guest.sock"}),
         )?;
         self.api("PUT", "/actions", json!({"action_type": "InstanceStart"}))?;
-        self.wait_guest()?;
-        self.sync_clock()
+        Ok(())
     }
 
     fn guest(&self, request: Request, timeout: Duration) -> io::Result<Reply> {
@@ -627,8 +746,11 @@ impl Machine {
             })
             .min()
             .unwrap_or(15_000);
-        retry(Duration::from_millis(timeout.into()), || {
-            match self.guest(Request::Health, Duration::from_millis(250))? {
+        retry(Duration::from_millis(timeout.into()), |remaining| {
+            if !self.alive()? {
+                return Err(io::Error::from(io::ErrorKind::BrokenPipe));
+            }
+            match self.guest(Request::Health, remaining.min(Duration::from_millis(250)))? {
                 Reply::Ok => Ok(()),
                 _ => Err(io::Error::other("guest did not report ready")),
             }
@@ -706,22 +828,6 @@ impl Process {
         }
     }
 
-    fn adopt(pid: u32, root: &Path) -> io::Result<Option<Self>> {
-        let pidfd = match Self::open(pid) {
-            Ok(pidfd) => pidfd,
-            Err(error) if error.raw_os_error() == Some(libc::ESRCH) => return Ok(None),
-            Err(error) => return Err(error),
-        };
-        let process = Self { pidfd, child: None };
-        let actual = fs::read_link(format!("/proc/{pid}/root"));
-        match actual {
-            Ok(actual) if actual == root => Ok(Some(process)),
-            Ok(_) => Ok(None),
-            Err(_) if !process.alive() => Ok(None),
-            Err(error) => Err(error),
-        }
-    }
-
     fn alive(&self) -> bool {
         matches!(self.wait_exit(0), Ok(false))
     }
@@ -777,13 +883,22 @@ impl Process {
     }
 }
 
-fn retry(timeout: Duration, mut check: impl FnMut() -> io::Result<()>) -> io::Result<()> {
-    let start = Instant::now();
+fn retry(timeout: Duration, mut check: impl FnMut(Duration) -> io::Result<()>) -> io::Result<()> {
+    let deadline = Instant::now() + timeout;
     loop {
-        match check() {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        match check(remaining) {
             Ok(()) => return Ok(()),
-            Err(error) if start.elapsed() >= timeout => return Err(error),
-            Err(_) => thread::sleep(Duration::from_millis(20)),
+            Err(error)
+                if Instant::now() >= deadline || error.kind() == io::ErrorKind::BrokenPipe =>
+            {
+                return Err(error);
+            }
+            Err(_) => thread::sleep(
+                deadline
+                    .saturating_duration_since(Instant::now())
+                    .min(Duration::from_millis(20)),
+            ),
         }
     }
 }
@@ -832,7 +947,8 @@ fn write_json(path: &Path, value: &impl Serialize) -> io::Result<()> {
         .open(&temp)?;
     serde_json::to_writer(&file, value)?;
     file.sync_all()?;
-    fs::rename(temp, path)
+    fs::rename(temp, path)?;
+    File::open(path.parent().expect("record has a parent directory"))?.sync_all()
 }
 
 fn unlink(path: &Path) -> io::Result<()> {
@@ -843,10 +959,60 @@ fn unlink(path: &Path) -> io::Result<()> {
     }
 }
 
-fn boot_id() -> io::Result<String> {
-    Ok(fs::read_to_string("/proc/sys/kernel/random/boot_id")?
-        .trim()
-        .to_owned())
+fn lock_io_error<T>(_: std::sync::PoisonError<T>) -> io::Error {
+    io::Error::other("Firecracker lock was poisoned")
+}
+
+fn lock_error<T>(_: std::sync::PoisonError<T>) -> VmmError {
+    VmmError::Driver("Firecracker lock was poisoned".into())
+}
+
+fn disk_mib(config: &MachineConfig) -> u64 {
+    u64::from(config.resources.disk_mb.get())
+        + fs::metadata(&config.image.kernel_ref).map_or(0, |file| file.len().div_ceil(MIB))
+        + 16
+}
+
+fn reconcile(instances: &Path, snapshots: &Path) -> io::Result<()> {
+    // Before the node starts accepting requests, kill any VM from the previous
+    // daemon, even one whose jailer joined its cgroup before create returned.
+    for entry in fs::read_dir(host::cgroup_root())? {
+        let entry = entry?;
+        if let Ok(id) = entry.file_name().to_string_lossy().parse::<Uuid>() {
+            host::remove_cgroup(id)?;
+        }
+    }
+    for entry in fs::read_dir(instances)? {
+        let entry = entry?;
+        let Ok(id) = entry.file_name().to_string_lossy().parse::<Uuid>() else {
+            continue;
+        };
+        let dir = entry.path();
+        match read_json::<MachineRecord>(&dir.join("vm.json")) {
+            Ok(record)
+                if record.id == id
+                    && record.root == dir.join("root")
+                    && record.slot < MAX_SLOTS
+                    && record.uid == UID_BASE + u32::from(record.slot)
+                    && record.network == Network::new(id, record.slot) =>
+            {
+                record.network.remove()?;
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            _ => return Err(io::Error::other(format!("invalid VM record for {id}"))),
+        }
+        fs::remove_dir_all(dir)?;
+    }
+    Network::remove_orphans()?;
+    for entry in fs::read_dir(snapshots)? {
+        let entry = entry?;
+        if entry.file_name().to_string_lossy().parse::<Uuid>().is_ok()
+            && !entry.path().join("snapshot.json").exists()
+        {
+            fs::remove_dir_all(entry.path())?;
+        }
+    }
+    Ok(())
 }
 
 fn driver_error(error: io::Error) -> VmmError {

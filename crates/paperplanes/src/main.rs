@@ -33,8 +33,16 @@ enum Command {
         /// Directory of JSON workload profiles to register in place of the defaults.
         #[arg(long)]
         profiles_dir: Option<PathBuf>,
-        #[arg(long, default_value = "127.0.0.1:8081")]
-        node: SocketAddr,
+        #[cfg(target_os = "linux")]
+        #[arg(long, default_value = "/run/paperplanes-node.sock")]
+        node_socket: PathBuf,
+        #[cfg(target_os = "linux")]
+        #[arg(long, default_value = "0")]
+        node_uid: u32,
+        /// Development only. Use a loopback TCP node without peer credentials.
+        #[cfg(not(target_os = "linux"))]
+        #[arg(long, required_unless_present = "fake")]
+        dev_node: Option<SocketAddr>,
         #[arg(long, default_value = "/etc/paperplanes/node.token")]
         node_token_file: PathBuf,
         /// Maximum number of active and starting sandboxes across the server.
@@ -44,16 +52,23 @@ enum Command {
         #[arg(long)]
         fake: bool,
     },
-    /// Start the Linux Firecracker node on a loopback address.
+    /// Start the Linux Firecracker node with a systemd-activated Unix socket.
+    #[cfg(target_os = "linux")]
     Node {
-        #[arg(long, default_value = "127.0.0.1:8081")]
-        bind: SocketAddr,
         #[arg(long, default_value = "/etc/paperplanes/node.token")]
         token_file: PathBuf,
         #[arg(long, default_value = "/var/lib/paperplanes/assets")]
         assets: PathBuf,
         #[arg(long, default_value = "/var/lib/paperplanes/node")]
         state: PathBuf,
+        #[arg(long, default_value = "/var/lib/paperplanes-sandboxes")]
+        sandbox_dir: PathBuf,
+        #[arg(long, default_value = "/var/lib/paperplanes/server")]
+        database_dir: PathBuf,
+        #[arg(long, default_value = "2048")]
+        memory_reserve_mib: u64,
+        #[arg(long, default_value = "1024")]
+        disk_reserve_mib: u64,
         #[arg(long, default_value = "/usr/local/bin/jailer")]
         jailer: PathBuf,
         #[arg(long, default_value = "/usr/local/bin/firecracker")]
@@ -67,13 +82,18 @@ enum Command {
 async fn main() -> Result<(), Box<dyn Error>> {
     let cli = Cli::parse();
     tracing_subscriber::fmt::init();
-    let (bind, router) = match cli.command {
+    match cli.command {
         Command::Server {
             bind,
             database,
             token_file,
             profiles_dir,
-            node,
+            #[cfg(target_os = "linux")]
+            node_socket,
+            #[cfg(target_os = "linux")]
+            node_uid,
+            #[cfg(not(target_os = "linux"))]
+            dev_node,
             node_token_file,
             max_sandboxes,
             fake,
@@ -87,28 +107,50 @@ async fn main() -> Result<(), Box<dyn Error>> {
             let node = if fake {
                 None
             } else {
-                Some(NodeClient::new(node, fs::read_to_string(node_token_file)?)?)
+                let token = fs::read_to_string(node_token_file)?;
+                #[cfg(target_os = "linux")]
+                let node = NodeClient::new(node_socket, node_uid, token)?;
+                #[cfg(not(target_os = "linux"))]
+                let node = NodeClient::new_dev(dev_node.expect("required by clap"), token)?;
+                Some(node)
             };
-            (
-                bind,
-                server_router(store, token, &profiles, node, max_sandboxes)?,
-            )
+            let router = server_router(store, token, &profiles, node, max_sandboxes)?;
+            let listener = tokio::net::TcpListener::bind(bind).await?;
+            tracing::info!(address = %listener.local_addr()?, "Paperplanes listening");
+            axum::serve(listener, router)
+                .with_graceful_shutdown(shutdown())
+                .await?;
         }
+        #[cfg(target_os = "linux")]
         Command::Node {
-            bind,
             token_file,
             assets,
             state,
+            sandbox_dir,
+            database_dir,
+            memory_reserve_mib,
+            disk_reserve_mib,
             jailer,
             firecracker,
         } => {
-            if !bind.ip().is_loopback() {
-                return Err(io::Error::other("the node must bind to a loopback address").into());
-            }
-            (
-                bind,
-                start_node(&token_file, &assets, &state, &jailer, &firecracker)?,
-            )
+            let listener = activated_listener()?;
+            let auth = RuntimeToken::new(&fs::read_to_string(token_file)?)?;
+            let vmm = pp_vmm::firecracker::Firecracker::open(
+                &assets,
+                &state,
+                &sandbox_dir,
+                &database_dir,
+                &jailer,
+                &firecracker,
+                pp_vmm::firecracker::HostLimits {
+                    memory_reserve_mib,
+                    disk_reserve_mib,
+                },
+            )?;
+            let router = pp_server::node_router(vmm, auth);
+            axum::serve(listener, router)
+                .with_graceful_shutdown(shutdown())
+                .await?;
         }
         Command::Version => {
             println!(
@@ -117,15 +159,34 @@ async fn main() -> Result<(), Box<dyn Error>> {
                 pp_api::API_VERSION,
                 pp_api::NODE_PROTOCOL_VERSION
             );
-            return Ok(());
         }
-    };
-    let listener = tokio::net::TcpListener::bind(bind).await?;
-    tracing::info!(address = %listener.local_addr()?, "Paperplanes listening");
-    axum::serve(listener, router)
-        .with_graceful_shutdown(shutdown())
-        .await?;
+    }
     Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn activated_listener() -> io::Result<tokio::net::UnixListener> {
+    use std::{env, os::fd::FromRawFd};
+
+    if env::var("LISTEN_PID").ok().and_then(|pid| pid.parse().ok()) != Some(std::process::id())
+        || env::var("LISTEN_FDS").as_deref() != Ok("1")
+        || env::var("LISTEN_FDNAMES").as_deref() != Ok("node")
+    {
+        return Err(io::Error::other(
+            "the node requires paperplanes-node.socket activation",
+        ));
+    }
+    // systemd passes the single listening socket as fd 3.
+    let listener = unsafe { std::os::unix::net::UnixListener::from_raw_fd(3) };
+    listener
+        .local_addr()?
+        .as_pathname()
+        .ok_or_else(|| io::Error::other("expected a pathname Unix listener"))?;
+    listener.set_nonblocking(true)?;
+    if unsafe { libc::fcntl(3, libc::F_SETFD, libc::FD_CLOEXEC) } == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    tokio::net::UnixListener::from_std(listener)
 }
 
 async fn shutdown() {
@@ -142,30 +203,6 @@ async fn shutdown() {
     if let Err(error) = tokio::signal::ctrl_c().await {
         tracing::error!(%error, "could not listen for shutdown");
     }
-}
-
-#[cfg(target_os = "linux")]
-fn start_node(
-    token: &Path,
-    assets: &Path,
-    state: &Path,
-    jailer: &Path,
-    binary: &Path,
-) -> Result<axum::Router, Box<dyn Error>> {
-    let auth = RuntimeToken::new(&fs::read_to_string(token)?)?;
-    let vmm = pp_vmm::firecracker::Firecracker::open(assets, state, jailer, binary)?;
-    Ok(pp_server::node_router(vmm, auth))
-}
-
-#[cfg(not(target_os = "linux"))]
-fn start_node(
-    _: &Path,
-    _: &Path,
-    _: &Path,
-    _: &Path,
-    _: &Path,
-) -> Result<axum::Router, Box<dyn Error>> {
-    Err(io::Error::other("the Firecracker node requires x86-64 Linux with /dev/kvm").into())
 }
 
 fn load_profiles(dir: &Path) -> io::Result<Vec<Profile>> {
