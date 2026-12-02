@@ -346,6 +346,7 @@ mod tests {
             guest_operation: Mutex::new(()),
             reserved_disk_mib: AtomicU64::new(0),
             network_started: AtomicBool::new(false),
+            network_prepared: AtomicBool::new(false),
             internal: AtomicBool::new(true),
         });
         let machines = Mutex::new(HashMap::from([(pooled, Arc::clone(&machine))]));

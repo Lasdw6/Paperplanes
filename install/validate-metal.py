@@ -495,6 +495,7 @@ def main():
             subprocess.run([
                 "bash", checkout / "install/install.sh", "--token-config", config,
                 "--max-sandboxes", str(LIMIT), "--profiles-dir", profile_dir,
+                "--network-pool-size", "0",
             ], check=True)
         if args.reuse_installed and not args.tokens_file:
             subprocess.run(["systemctl", "restart", "paperplanes-node.service", "paperplanes-server.service"], check=True)

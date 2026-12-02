@@ -11,7 +11,7 @@ use self::{
         CGROUP_PARENT, MIB, available_disk_mib, available_memory_mib, cgroup_limits,
         check_capacity, memory_mib,
     },
-    network::{Network, NetworkSetups, output},
+    network::{Network, NetworkPool, NetworkSetups, output},
     socket::{GuestReady, api, guest, open_child_directory, open_directory, unlink_at},
     warm::WarmStarts,
 };
@@ -64,7 +64,8 @@ pub struct Firecracker {
     verified_bases: rootfs::VerifiedBases,
     machines: Mutex<HashMap<Uuid, Arc<Machine>>>,
     snapshot_disk_mib: AtomicU64,
-    network_setups: NetworkSetups,
+    network_setups: Arc<NetworkSetups>,
+    network_pool: Arc<NetworkPool>,
     limits: HostLimits,
     cpu_capacity: u64,
     metadata: SnapshotMetadata,
@@ -77,6 +78,7 @@ pub struct HostLimits {
     pub vcpu_overcommit_factor: f64,
     pub disk_reserve_mib: u64,
     pub network_setup_concurrency: NonZeroUsize,
+    pub network_pool_size: u16,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -97,6 +99,7 @@ struct Machine {
     guest_operation: Mutex<()>,
     reserved_disk_mib: AtomicU64,
     network_started: AtomicBool,
+    network_prepared: AtomicBool,
     internal: AtomicBool,
 }
 
@@ -253,6 +256,16 @@ impl Firecracker {
             (host::physical_cores()? as f64 * limits.vcpu_overcommit_factor).floor() as u64;
         host::memory_limits(limits.memory_reserve_mib, limits.memory_overcommit_ratio)?;
         let warm = WarmStarts::open(sandbox_dir.join("warm-snapshots"))?;
+        if limits.network_pool_size > 256 {
+            return Err(io::Error::other("network pool cannot exceed 256 stacks"));
+        }
+        let network_setups = Arc::new(NetworkSetups::new(limits.network_setup_concurrency));
+        let network_pool = Arc::new(NetworkPool::new(
+            usize::from(limits.network_pool_size),
+            MAX_SLOTS,
+            UID_BASE,
+        ));
+        network_pool.start(&network_setups, limits.network_setup_concurrency.get())?;
         Ok(Self {
             assets,
             jailer,
@@ -263,7 +276,8 @@ impl Firecracker {
             verified_bases: rootfs::VerifiedBases::default(),
             machines: Mutex::new(HashMap::new()),
             snapshot_disk_mib: AtomicU64::new(0),
-            network_setups: NetworkSetups::new(limits.network_setup_concurrency),
+            network_setups,
+            network_pool,
             limits,
             cpu_capacity,
             metadata: SnapshotMetadata {
@@ -320,13 +334,6 @@ impl Firecracker {
         if machines.contains_key(&id) {
             return Err(VmmError::AlreadyExists(id));
         }
-        let slots: HashSet<_> = machines
-            .values()
-            .map(|machine| machine.record.slot)
-            .collect();
-        let slot = (0..MAX_SLOTS)
-            .find(|slot| !slots.contains(slot))
-            .ok_or_else(|| VmmError::Driver("Firecracker network slots exhausted".into()))?;
         let reserved_memory = machines
             .values()
             .map(|machine| memory_mib(&machine.record.config.resources))
@@ -355,15 +362,22 @@ impl Firecracker {
         )?;
         self.check_disk(&machines, requested_disk)?;
         let directory = self.instances().join(id.to_string());
+        let (slot, network, prepared) = self
+            .network_pool
+            .claim(id)
+            .ok_or_else(|| VmmError::Driver("Firecracker network slots exhausted".into()))?;
+        if let Err(error) = fs::create_dir(&directory) {
+            self.network_pool.abandon(slot, network, prepared);
+            return Err(driver_error(error));
+        }
         let record = MachineRecord {
             id,
             slot,
             uid: UID_BASE + u32::from(slot),
             root: directory.join("root"),
-            network: Network::new(id, slot),
+            network,
             config: config.clone(),
         };
-        fs::create_dir(&directory).map_err(driver_error)?;
         let machine = Arc::new(Machine {
             directory,
             record,
@@ -372,10 +386,13 @@ impl Firecracker {
             guest_operation: Mutex::new(()),
             reserved_disk_mib: AtomicU64::new(requested_disk),
             network_started: AtomicBool::new(false),
+            network_prepared: AtomicBool::new(prepared),
             internal: AtomicBool::new(internal),
         });
         if let Err(error) = machine.save() {
             let _ = fs::remove_dir_all(&machine.directory);
+            self.network_pool
+                .abandon(slot, machine.record.network.clone(), prepared);
             return Err(driver_error(error));
         }
         let lifecycle = machine.lifecycle.lock().map_err(lock_error)?;
@@ -482,6 +499,7 @@ impl Firecracker {
             return Err(driver_error(error));
         }
         self.machines()?.remove(&id);
+        self.network_pool.release(machine.record.slot);
         Ok(())
     }
 
@@ -501,7 +519,11 @@ impl Firecracker {
         let limits = cgroup_limits(&machine.record.config.resources);
         drop(cgroup);
         let network = &machine.record.network;
-        {
+        if machine.network_prepared.swap(false, Ordering::Relaxed) {
+            let _network = CreatePhase::begin(machine.record.id, "network_pool_claim");
+            machine.network_started.store(true, Ordering::Relaxed);
+            network.apply_egress(&machine.record.config.egress)?;
+        } else {
             let waiting = CreatePhase::begin(machine.record.id, "netns_wait");
             let _slot = self.network_setups.acquire();
             check.check().map_err(io::Error::other)?;
@@ -1496,7 +1518,7 @@ fn remove_jail(dir: &Path, id: Uuid) -> io::Result<()> {
                 && record.root == dir.join("root")
                 && record.slot < MAX_SLOTS
                 && record.uid == UID_BASE + u32::from(record.slot)
-                && record.network == Network::new(id, record.slot) =>
+                && record.network.matches_slot(record.slot) =>
         {
             record.network.remove()?;
         }
@@ -1548,6 +1570,7 @@ mod tests {
             guest_operation: Mutex::new(()),
             reserved_disk_mib: AtomicU64::new(0),
             network_started: AtomicBool::new(false),
+            network_prepared: AtomicBool::new(false),
             internal: AtomicBool::new(false),
         };
         let cancelled = AtomicBool::new(false);

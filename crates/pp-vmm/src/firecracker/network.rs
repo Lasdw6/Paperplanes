@@ -1,14 +1,16 @@
-use pp_profile::Egress;
+use pp_profile::{Egress, EgressMode};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::VecDeque,
+    collections::{HashSet, VecDeque},
     fs,
     io::{self, Write},
     net::Ipv4Addr,
     num::NonZeroUsize,
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::{Mutex, PoisonError, mpsc},
+    sync::{Arc, Mutex, PoisonError, mpsc},
+    thread,
+    time::Duration,
 };
 use uuid::Uuid;
 
@@ -68,7 +70,144 @@ impl Drop for NetworkSetup<'_> {
     }
 }
 
-#[derive(Deserialize, Eq, PartialEq, Serialize)]
+/// Slots cover both ready stacks and machines, so two live links never share a
+/// transit address or TAP owner. Used stacks are destroyed before freeing a slot.
+pub(super) struct NetworkPool {
+    target: usize,
+    max_slots: u16,
+    uid_base: u32,
+    slots: Mutex<NetworkSlots>,
+}
+
+#[derive(Default)]
+struct NetworkSlots {
+    occupied: HashSet<u16>,
+    ready: Vec<(u16, Network)>,
+    building: usize,
+}
+
+impl NetworkPool {
+    pub(super) fn new(target: usize, max_slots: u16, uid_base: u32) -> Self {
+        Self {
+            target,
+            max_slots,
+            uid_base,
+            slots: Mutex::new(NetworkSlots::default()),
+        }
+    }
+
+    pub(super) fn start(
+        self: &Arc<Self>,
+        setups: &Arc<NetworkSetups>,
+        concurrency: usize,
+    ) -> io::Result<()> {
+        if self.target == 0 {
+            return Ok(());
+        }
+        thread::scope(|scope| {
+            for _ in 0..concurrency.min(self.target) {
+                scope.spawn(|| while self.refill_one(setups) {});
+            }
+        });
+        let pool = Arc::downgrade(self);
+        let setups = Arc::clone(setups);
+        thread::Builder::new()
+            .name("paperplanes-network-pool".into())
+            .spawn(move || {
+                while let Some(pool) = pool.upgrade() {
+                    if !pool.refill_one(&setups) {
+                        drop(pool);
+                        thread::sleep(Duration::from_millis(250));
+                    }
+                }
+            })?;
+        Ok(())
+    }
+
+    pub(super) fn claim(&self, id: Uuid) -> Option<(u16, Network, bool)> {
+        let mut slots = self.slots.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((slot, network)) = slots.ready.pop() {
+            return Some((slot, network, true));
+        }
+        let slot = self.reserve(&mut slots)?;
+        Some((slot, Network::new(id, slot), false))
+    }
+
+    pub(super) fn abandon(&self, slot: u16, network: Network, prepared: bool) {
+        if prepared {
+            self.slots
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .ready
+                .push((slot, network));
+        } else {
+            self.release(slot);
+        }
+    }
+
+    pub(super) fn release(&self, slot: u16) {
+        self.slots
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .occupied
+            .remove(&slot);
+    }
+
+    fn reserve(&self, slots: &mut NetworkSlots) -> Option<u16> {
+        let slot = (0..self.max_slots).find(|slot| !slots.occupied.contains(slot))?;
+        slots.occupied.insert(slot);
+        Some(slot)
+    }
+
+    fn refill_one(&self, setups: &NetworkSetups) -> bool {
+        let slot = {
+            let mut slots = self.slots.lock().unwrap_or_else(PoisonError::into_inner);
+            if slots.ready.len() + slots.building >= self.target {
+                return false;
+            }
+            let Some(slot) = self.reserve(&mut slots) else {
+                return false;
+            };
+            slots.building += 1;
+            slot
+        };
+        let _permit = setups.acquire();
+        let network = Network::new(Uuid::new_v4(), slot);
+        let result = network.create(
+            self.uid_base + u32::from(slot),
+            &Egress {
+                mode: EgressMode::DenyByDefault,
+                allowlist: Vec::new(),
+            },
+        );
+        let reusable = match &result {
+            Ok(()) => true,
+            Err(error) => {
+                tracing::warn!(%error, "could not prepare network stack");
+                match network.remove() {
+                    Ok(()) => true,
+                    Err(cleanup) => {
+                        tracing::error!(%cleanup, slot, "quarantining network slot");
+                        false
+                    }
+                }
+            }
+        };
+        let mut slots = self.slots.lock().unwrap_or_else(PoisonError::into_inner);
+        slots.building -= 1;
+        if result.is_ok() {
+            slots.ready.push((slot, network));
+            true
+        } else {
+            if reusable {
+                slots.occupied.remove(&slot);
+            }
+            false
+        }
+    }
+}
+
+#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
 pub struct Network {
     namespace: String,
     host_dev: String,
@@ -94,6 +233,13 @@ impl Network {
         }
     }
 
+    pub fn matches_slot(&self, slot: u16) -> bool {
+        self.namespace
+            .strip_prefix("pp-")
+            .and_then(|name| Uuid::parse_str(name).ok())
+            .is_some_and(|id| *self == Self::new(id, slot))
+    }
+
     pub fn path(&self) -> PathBuf {
         Path::new("/run/netns").join(&self.namespace)
     }
@@ -108,6 +254,7 @@ impl Network {
 
     pub fn create(&self, uid: u32, egress: &Egress) -> io::Result<()> {
         let policy = namespace_policy(egress)?;
+        self.clear_conntrack()?;
         ip(&["netns", "add", &self.namespace])?;
         ip(&[
             "link",
@@ -162,15 +309,51 @@ table ip {table} {{
 "#
         );
         nft(&mut Command::new("nft"), &root_policy)?;
-        let mut ns_nft = Command::new("ip");
-        ns_nft.args(["netns", "exec", &self.namespace, "nft"]);
-        nft(&mut ns_nft, &policy)?;
+        self.install_policy(&policy)?;
         self.ns_batch(&format!(
             "link set dev lo up\nlink set dev {} up\nlink set dev {UPLINK} up\nroute add default via {}\n",
             self.tap(), self.host_ip,
         ))?;
         ip(&["link", "set", "dev", &self.host_dev, "up"])?;
         self.ns(&["sysctl", "-qw", "net.ipv4.ip_forward=1"])
+    }
+
+    pub fn apply_egress(&self, egress: &Egress) -> io::Result<()> {
+        if egress.allowlist.is_empty() {
+            return Ok(());
+        }
+        let policy = namespace_policy(egress)?;
+        self.install_policy(&format!(
+            "delete table inet paperplanes\ndelete table ip paperplanes\n{policy}"
+        ))
+    }
+
+    fn install_policy(&self, policy: &str) -> io::Result<()> {
+        let mut command = Command::new("ip");
+        command.args(["netns", "exec", &self.namespace, "nft"]);
+        nft(&mut command, policy)
+    }
+
+    fn clear_conntrack(&self) -> io::Result<()> {
+        let address = self.namespace_ip.to_string();
+        for direction in ["--orig-src", "--orig-dst"] {
+            let reply = Command::new("conntrack")
+                .env("LC_ALL", "C")
+                .args(["-D", "-f", "ipv4", direction, &address])
+                .output()?;
+            let stderr = String::from_utf8_lossy(&reply.stderr);
+            let no_entries = reply.status.code() == Some(1)
+                && stderr.lines().count() == 1
+                && stderr
+                    .trim_end()
+                    .ends_with(": 0 flow entries have been deleted.");
+            if !reply.status.success() && !no_entries {
+                return Err(io::Error::other(format!(
+                    "could not clear conntrack: {stderr}"
+                )));
+            }
+        }
+        Ok(())
     }
 
     pub fn remove(&self) -> io::Result<()> {
@@ -206,7 +389,7 @@ table ip {table} {{
                 error.get_or_insert(failure);
             }
         }
-        error.map_or(Ok(()), Err)
+        error.map_or_else(|| self.clear_conntrack(), Err)
     }
 
     pub fn remove_orphans() -> io::Result<()> {
@@ -370,6 +553,89 @@ mod tests {
         },
         thread,
     };
+
+    #[test]
+    #[ignore = "requires a dedicated Linux network namespace and root privileges"]
+    fn recreates_a_stack_without_tenant_rules_links_or_conntrack() {
+        assert_eq!(std::env::var("PP_NETWORK_POOL_TEST").as_deref(), Ok("1"));
+        let setups = NetworkSetups::new(NonZeroUsize::MIN);
+        let pool = NetworkPool::new(1, 1, 200_000);
+        assert!(pool.refill_one(&setups));
+        let (slot, first, prepared) = pool.claim(Uuid::new_v4()).unwrap();
+        assert!(prepared);
+        assert!(pool.claim(Uuid::new_v4()).is_none());
+
+        let addr = first.namespace_ip.to_string();
+        let namespace_rules = |network: &Network| {
+            output(Command::new("ip").args([
+                "netns",
+                "exec",
+                &network.namespace,
+                "nft",
+                "list",
+                "tables",
+            ]))
+            .unwrap()
+        };
+        first
+            .ns(&["nft", "add", "table", "inet", "tenant_marker"])
+            .unwrap();
+        first
+            .ns(&["ip", "link", "add", "tenant-dummy", "type", "dummy"])
+            .unwrap();
+        output(Command::new("conntrack").args([
+            "-I",
+            "-p",
+            "udp",
+            "--orig-src",
+            &addr,
+            "--orig-dst",
+            "192.0.2.1",
+            "--sport",
+            "4242",
+            "--dport",
+            "4343",
+            "--timeout",
+            "60",
+        ]))
+        .unwrap();
+        let conntrack = || {
+            output(Command::new("conntrack").args(["-L", "-f", "ipv4", "--orig-src", &addr]))
+                .unwrap()
+        };
+        assert!(!conntrack().is_empty());
+
+        first.remove().unwrap();
+        assert!(!first.path().exists());
+        assert!(!Path::new("/sys/class/net").join(&first.host_dev).exists());
+        assert!(conntrack().is_empty());
+        let host_tables = output(Command::new("nft").args(["list", "tables"])).unwrap();
+        assert!(
+            !String::from_utf8(host_tables)
+                .unwrap()
+                .contains(&first.table)
+        );
+        pool.release(slot);
+
+        assert!(pool.refill_one(&setups));
+        let (next_slot, next, prepared) = pool.claim(Uuid::new_v4()).unwrap();
+        assert_eq!(slot, next_slot);
+        assert!(prepared);
+        assert_ne!(first.namespace, next.namespace);
+        assert_eq!(first.namespace_ip, next.namespace_ip);
+        assert!(
+            !String::from_utf8(namespace_rules(&next))
+                .unwrap()
+                .contains("tenant_marker")
+        );
+        assert!(
+            next.ns(&["ip", "link", "show", "dev", "tenant-dummy"])
+                .is_err()
+        );
+        assert!(conntrack().is_empty());
+        next.remove().unwrap();
+        pool.release(next_slot);
+    }
 
     #[test]
     fn bounds_concurrent_network_setups_and_returns_all_permits() {

@@ -7,7 +7,7 @@ Requires=paperplanes-node.socket
 [Service]
 Type=simple
 EnvironmentFile=/etc/paperplanes/node.env
-ExecStart=/usr/local/bin/paperplanes node --sandbox-dir ${SANDBOX_DIR} --memory-reserve-mib ${MEMORY_RESERVE_MIB} --disk-reserve-mib ${DISK_RESERVE_MIB} --memory-overcommit-ratio ${MEMORY_OVERCOMMIT_RATIO} --vcpu-overcommit-factor ${VCPU_OVERCOMMIT_FACTOR} --profiles-dir /etc/paperplanes/profiles
+ExecStart=/usr/local/bin/paperplanes node --sandbox-dir ${SANDBOX_DIR} --memory-reserve-mib ${MEMORY_RESERVE_MIB} --disk-reserve-mib ${DISK_RESERVE_MIB} --memory-overcommit-ratio ${MEMORY_OVERCOMMIT_RATIO} --vcpu-overcommit-factor ${VCPU_OVERCOMMIT_FACTOR} --network-pool-size ${NETWORK_POOL_SIZE} --network-setup-concurrency ${NETWORK_SETUP_CONCURRENCY} --profiles-dir /etc/paperplanes/profiles
 Restart=on-failure
 RestartSec=2
 UMask=0077

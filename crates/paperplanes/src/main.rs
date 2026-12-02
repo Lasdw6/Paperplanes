@@ -82,8 +82,11 @@ enum Command {
         #[arg(long, default_value = "1024")]
         disk_reserve_mib: u64,
         /// Maximum number of concurrent namespace, TAP, and firewall setups.
-        #[arg(long, default_value = "8")]
+        #[arg(long, default_value = "16")]
         network_setup_concurrency: NonZeroUsize,
+        /// Number of idle, unassigned network stacks to prepare.
+        #[arg(long, default_value = "16", value_parser = clap::value_parser!(u16).range(0..=256))]
+        network_pool_size: u16,
         #[arg(long, default_value = "/usr/local/bin/jailer")]
         jailer: PathBuf,
         #[arg(long, default_value = "/usr/local/bin/firecracker")]
@@ -149,6 +152,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
             vcpu_overcommit_factor,
             disk_reserve_mib,
             network_setup_concurrency,
+            network_pool_size,
             jailer,
             firecracker,
         } => {
@@ -167,6 +171,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
                     vcpu_overcommit_factor,
                     disk_reserve_mib,
                     network_setup_concurrency,
+                    network_pool_size,
                 },
             )?;
             if let Some(dir) = profiles_dir {

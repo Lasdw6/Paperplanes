@@ -158,8 +158,20 @@ and 2 GiB, subject to runtime pressure and the other limits. Leave memory
 overcommit disabled for guests that routinely use their full allocation.
 
 The node flag <code>--network-setup-concurrency</code> limits concurrent
-namespace, TAP, and firewall setup. The default is eight concurrent setups.
-Waiting setups receive permits in arrival order. Each sandbox receives its own network.
+namespace, TAP, and firewall setup. The default is 16 concurrent setups.
+Waiting setups receive permits in arrival order. The node starts with a pool
+of 16 unassigned stacks and refills it in the background. Change the target
+with <code>--network-pool-size</code> at install, or set
+<code>NETWORK_POOL_SIZE</code> in <code>/etc/paperplanes/node.env</code>
+before restarting the drained node. Set it to zero to disable pre-creation.
+Set <code>NETWORK_SETUP_CONCURRENCY</code> in the same file to change
+the setup limit. At pool exhaustion the node creates stacks on demand.
+
+Each stack starts with deny-by-default egress. The node installs the
+profile allowlist before starting a guest. Released stacks are destroyed,
+including their namespaces, TAPs, veths, firewall tables and transit-address
+conntrack entries. A slot becomes available for a newly created stack only
+after successful cleanup.
 The bundled guest signals readiness over vsock after it starts listening for
 commands. Images without guest protocol metadata use the health probe for
 compatibility.
