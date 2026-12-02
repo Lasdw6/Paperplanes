@@ -4,9 +4,10 @@
 
 The server owns the HTTP API, scheduling, and SQLite state. The node owns
 the microVMs. The same <code>paperplanes</code> binary provides both roles.
-The server uses TCP port 8080 and the node uses port 8081 by default.
-The node listens on loopback and validates a separate local credential
-and <code>node_protocol_version</code> on each request. Both processes serve
+The server uses TCP port 8080 by default. The node uses a systemd-activated
+Unix socket. The server checks <code>SO_PEERCRED</code> before sending the
+node credential. The node validates that credential and
+<code>node_protocol_version</code> on each request. Both processes serve
 <code>/healthz</code> and <code>/v0/healthz</code>.
 
 Each installation has one local account scope and one server per SQLite
@@ -18,7 +19,9 @@ the sandbox is published as ready. A rejected create returns HTTP 409 and
 <code>capacity_exceeded</code> with <code>scope</code>, <code>limit</code>, and
 <code>current</code> in the error details. The fleet limit uses
 <code>server</code>. A workload's <code>admission.max_per_node</code> uses
-<code>profile</code> and counts that profile on the selected node.
+<code>profile</code> and counts that profile on the selected node. The node
+also reserves the profile's memory and disk against per-host headroom.
+A rejection at that layer has scope <code>host</code>.
 
 Idempotency keys replay committed create responses for 24 hours, including
 after deletion. The server purges expired keys during admission, on startup,
@@ -31,8 +34,7 @@ bearer tokens. Read scope serves inventory, operate scope allows sandbox
 lifecycle and guest operations, and admin scope allows deletion. Pilot
 verifies signed human approval before calling delete on the console path.
 Direct runtime clients are administered by the local operator. The server
-protects sandboxes marked <code>ppr.ignore</code> from mutations and guest
-operations.
+rejects the discovery label <code>ppr.ignore</code> on create.
 
 ## Images and guest operations
 
@@ -45,16 +47,17 @@ instead. For an alternate trusted OCI base, pass its digest to
 <code>images/build-rootfs.sh</code> with the guest binary and output path.
 Use the same Linux tools and guest binary when rebuilding.
 
-Each sandbox has a writable private ext4 root disk. GNU <code>cp --reflink=auto
---sparse=always</code> clones extents where the host filesystem supports
-copy-on-write and otherwise copies allocated data into an independent sparse
-file. The base image remains read-only, with no qcow layer. The agent image
-is 4 GiB logical size. Larger workload disks grow with <code>resize2fs</code>.
+Each sandbox has a private fixed-size ext4 root disk on a separate filesystem
+from SQLite. The node copies the base image and preallocates all disk blocks.
+The agent disk is 4 GiB. The node runs <code>resize2fs</code> before booting
+profiles with larger disks. Snapshot and restore staging also reserve space.
 
 The node runs one jailer-managed Firecracker process per VM under a dedicated
 UID and GID from the range 200000–204095. Reserve that range for the node
-on the host. The guest agent uses a host-initiated vsock protocol with bounded
-messages. The public API carries UTF-8 exec output, replacing invalid bytes.
+on the host. Each jailer creates a cgroup v2 memory and CPU limit for its VM.
+The guest agent uses a host-initiated vsock protocol with bounded messages.
+Each operation has one deadline across the handshake, request, and reply.
+One guest request may be active per VM. The public API carries UTF-8 exec output, replacing invalid bytes.
 Raw binary file transfers use <code>application/octet-stream</code>.
 The guest agent runs commands as root inside the VM.
 
@@ -91,11 +94,13 @@ agent steps <code>CLOCK_REALTIME</code>. Paused VM clock synchronization uses
 the same path. Snapshot and restore are node operations in this phase.
 The public runtime API exposes cold create, pause, and resume.
 
-The node can re-adopt live jailed processes on a daemon restart on the same
-host and boot. A host reboot ends in-memory guest state. After a host reboot
-the operator can delete persisted sandbox records and create new sandboxes.
-Restoring a saved snapshot is a manual node operation. Installer assets,
-node state, and server state live under <code>/var/lib/paperplanes</code>.
+The node syncs each VM record before starting the jailer. On restart the node
+terminates stale VM cgroups and removes their jail directories, network
+namespaces, TAPs, veth links, and nftables tables. The server reconciles its
+inventory and releases reservations after the node reports clean state.
+Completed snapshots remain in the sandbox filesystem and can be restored
+through a manual node operation. Installer assets and SQLite live under
+<code>/var/lib/paperplanes</code>.
 
 ## Control and data paths
 

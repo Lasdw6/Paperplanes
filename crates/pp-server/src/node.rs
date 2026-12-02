@@ -213,7 +213,7 @@ pub(crate) fn apply(vmm: &dyn Vmm, request: NodeRequest) -> Result<NodeReply, Vm
                 },
             )?;
             if let Err(error) = vmm.start(id) {
-                if let Err(cleanup) = remove(vmm, id) {
+                if let Err(cleanup) = vmm.delete(id) {
                     return Err(VmmError::Driver(format!(
                         "{error}; cleanup failed: {cleanup}"
                     )));
@@ -223,23 +223,12 @@ pub(crate) fn apply(vmm: &dyn Vmm, request: NodeRequest) -> Result<NodeReply, Vm
         }
         NodeRequest::SetPaused { id, paused: true } => vmm.pause(id)?,
         NodeRequest::SetPaused { id, paused: false } => vmm.resume(id)?,
-        NodeRequest::Delete { id } => remove(vmm, id)?,
+        NodeRequest::Delete { id } => vmm.delete(id)?,
         NodeRequest::Guest { id, request } => return Ok(NodeReply::Guest(vmm.guest(id, request)?)),
         NodeRequest::Snapshot { id } => return Ok(NodeReply::Snapshot(vmm.snapshot(id)?)),
         NodeRequest::Restore { id, snapshot } => vmm.restore(id, &snapshot)?,
     }
     Ok(NodeReply::Ok)
-}
-
-fn remove(vmm: &dyn Vmm, id: Uuid) -> Result<(), VmmError> {
-    match vmm.stop(id) {
-        Ok(()) | Err(VmmError::NotFound(_)) => {}
-        Err(error) => return Err(error),
-    }
-    match vmm.destroy(id) {
-        Ok(()) | Err(VmmError::NotFound(_)) => Ok(()),
-        Err(error) => Err(error),
-    }
 }
 
 fn driver_error(error: impl std::fmt::Display) -> VmmError {

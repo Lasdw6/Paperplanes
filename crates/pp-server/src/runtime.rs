@@ -293,7 +293,13 @@ impl Runtime {
 
     pub(crate) fn set_state(&self, id: Uuid, state: SandboxState) -> Result<Sandbox, RuntimeError> {
         let lock = self.sandbox_lock(id)?;
-        let _sandbox_lock = lock.lock().map_err(|_| RuntimeError::Poisoned)?;
+        let _sandbox_lock = match lock.try_lock() {
+            Ok(lock) => lock,
+            Err(std::sync::TryLockError::WouldBlock) => {
+                return Err(RuntimeError::Conflict("sandbox is changing state"));
+            }
+            Err(std::sync::TryLockError::Poisoned(_)) => return Err(RuntimeError::Poisoned),
+        };
         let mut sandbox = self.get(id)?;
         ensure_unprotected(&sandbox)?;
         self.ensure_current_node(&sandbox)?;
@@ -302,17 +308,21 @@ impl Runtime {
         }
 
         self.set_vm_state(id, state)?;
-        if let Err(error) = self.store()?.update_sandbox_state(id, state) {
-            self.set_vm_state(id, sandbox.state)?;
-            return Err(error.into());
+        match self.store()?.update_sandbox_state(id, state) {
+            Ok(()) => {}
+            Err(StoreError::SandboxMissing(_)) => {
+                return Err(RuntimeError::NotFound("sandbox not found"));
+            }
+            Err(error) => {
+                self.set_vm_state(id, sandbox.state)?;
+                return Err(error.into());
+            }
         }
         sandbox.state = state;
         Ok(sandbox)
     }
 
     pub(crate) fn delete(&self, id: Uuid) -> Result<(), RuntimeError> {
-        let lock = self.sandbox_lock(id)?;
-        let _sandbox_lock = lock.lock().map_err(|_| RuntimeError::Poisoned)?;
         let (sandbox, deleted) = self
             .store()?
             .sandbox(id)?
@@ -323,8 +333,10 @@ impl Runtime {
         }
         self.ensure_current_node(&sandbox)?;
         self.backend.call(NodeRequest::Delete { id })?;
-        self.store()?.mark_sandbox_deleted(id)?;
-        Ok(())
+        match self.store()?.mark_sandbox_deleted(id) {
+            Ok(()) | Err(StoreError::SandboxMissing(_)) => Ok(()),
+            Err(error) => Err(error.into()),
+        }
     }
 
     pub(crate) fn guest(&self, id: Uuid, request: Request) -> Result<Reply, RuntimeError> {

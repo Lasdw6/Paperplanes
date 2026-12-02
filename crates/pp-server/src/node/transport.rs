@@ -1,6 +1,9 @@
 use std::{
     io::{self, Read, Write},
-    os::{fd::AsRawFd, unix::net::UnixStream},
+    os::{
+        fd::{AsRawFd, OwnedFd},
+        unix::net::UnixStream,
+    },
     path::PathBuf,
     time::Instant,
 };
@@ -28,7 +31,7 @@ impl Connector for UnixConnector {
         let socket = socket2::Socket::new(socket2::Domain::UNIX, socket2::Type::STREAM, None)?;
         socket.set_nonblocking(true)?;
         socket.connect(&socket2::SockAddr::unix(&self.path)?)?;
-        let stream = UnixStream::from(socket);
+        let stream = UnixStream::from(OwnedFd::from(socket));
         let mut credentials = std::mem::MaybeUninit::<libc::ucred>::uninit();
         let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
         // The kernel supplies the peer's credentials before ureq writes the HTTP request.

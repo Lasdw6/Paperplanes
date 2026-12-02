@@ -89,6 +89,16 @@ pub trait Vmm: Send + Sync {
     fn restore(&self, id: Uuid, snapshot: &Snapshot) -> Result<(), VmmError>;
     fn stop(&self, id: Uuid) -> Result<(), VmmError>;
     fn destroy(&self, id: Uuid) -> Result<(), VmmError>;
+    fn delete(&self, id: Uuid) -> Result<(), VmmError> {
+        match self.stop(id) {
+            Ok(()) | Err(VmmError::NotFound(_)) => {}
+            Err(error) => return Err(error),
+        }
+        match self.destroy(id) {
+            Ok(()) | Err(VmmError::NotFound(_)) => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
     fn inventory(&self) -> Result<Vec<Uuid>, VmmError>;
     fn guest(&self, _id: Uuid, _request: pp_guest::Request) -> Result<pp_guest::Reply, VmmError> {
         Err(VmmError::GuestUnavailable)

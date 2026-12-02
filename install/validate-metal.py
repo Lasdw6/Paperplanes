@@ -168,7 +168,8 @@ def resource_limits(vm, peer, read, operate):
     group = CGROUPS / str(uuid.UUID(vm))
     assert (group / "cpu.max").read_text().split() == ["100000", "100000"]
     memory_limit = int((group / "memory.max").read_text())
-    assert memory_limit == (1024 + 128 + 64) * 1024**2
+    assert memory_limit == (1024 + 128 + 64 + 512) * 1024**2
+    assert int((group / "memory.high").read_text()) == memory_limit - 128 * 1024**2
     assert (group / "memory.swap.max").read_text().strip() == "0"
     meminfo, elapsed = execute(vm, operate, ["sh", "-c", "head -1 /proc/meminfo"])
     assert 800 * 1024 < int(meminfo["stdout"].split()[1]) <= 1024 * 1024
@@ -192,7 +193,7 @@ def resource_limits(vm, peer, read, operate):
     start = time.monotonic()
     with ThreadPoolExecutor(max_workers=1) as pool:
         fill = pool.submit(execute, vm, operate,
-                           ["dd", "if=/dev/zero", "of=/root/volume-fill", "bs=8M", "status=none"], 120_000)
+                           ["dd", "if=/dev/zero", "of=/root/volume-fill", "bs=8M", "status=none", "conv=fsync"], 150_000)
         _, inventory_ms = expect(200, call("GET", "/v0/sandboxes", read))
         other, other_ms = execute(peer, operate, ["sh", "-c", "echo peer-ok"])
         assert other["stdout"].strip() == "peer-ok"

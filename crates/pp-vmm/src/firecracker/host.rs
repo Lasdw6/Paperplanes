@@ -13,20 +13,23 @@ use uuid::Uuid;
 
 pub const MIB: u64 = 1024 * 1024;
 pub const CGROUP_PARENT: &str = "paperplanes-vms";
+pub const DISK_BYTES_PER_REFILL: u64 = 4 * MIB;
+pub const DISK_REFILL_MS: u64 = 100;
 const CGROUP_MOUNT: &str = "/sys/fs/cgroup";
 
 pub fn memory_mib(resources: &Resources) -> u64 {
     let guest = u64::from(resources.memory_mb.get());
-    // Account for the monitor, vCPU stacks, device emulation and host-side caches.
-    guest + 128 + guest.div_ceil(16)
+    // Reserve separate room for dirty host pages from Firecracker's disk writes.
+    guest + 128 + guest.div_ceil(16) + 512
 }
 
-pub fn cgroup_limits(resources: &Resources) -> [String; 3] {
+pub fn cgroup_limits(resources: &Resources) -> [String; 4] {
     let memory = memory_mib(resources) * MIB;
     let period = 100_000_u64;
     let quota = u64::from(resources.vcpu.get()) * period;
     [
         format!("memory.max={memory}"),
+        format!("memory.high={}", memory - 128 * MIB),
         "memory.swap.max=0".into(),
         format!("cpu.max={quota} {period}"),
     ]
@@ -148,6 +151,7 @@ mod tests {
             cgroup_limits(&resources),
             [
                 format!("memory.max={}", memory * MIB),
+                format!("memory.high={}", (memory - 128) * MIB),
                 "memory.swap.max=0".into(),
                 format!(
                     "cpu.max={} 100000",

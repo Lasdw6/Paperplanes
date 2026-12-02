@@ -112,7 +112,9 @@ plus monitor overhead and preallocates the sandbox's fixed-size disk. A create
 that would consume the headroom returns HTTP 409 <code>capacity_exceeded</code>
 with scope <code>host</code> and the limiting resource's counts in MiB.
 Each sandbox has a cgroup v2 CPU quota matching its vCPUs and a memory limit
-including monitor overhead. Each VM accepts one in-flight guest request.
+that includes monitor overhead and 512 MiB for host-side disk writeback.
+The block device limits bandwidth to 40 MiB/s so writes stay within that
+budget. Each VM accepts one in-flight guest request.
 If the node restarts, it discards running and starting VMs, cleans up their
 resources and releases the slots. Completed snapshots persist.
 <code>ppr.ignore</code> is reserved for discovery and rejected on create.

@@ -36,24 +36,43 @@ use std::{num::NonZeroU32, sync::Arc, time::Duration};
 use uuid::Uuid;
 
 #[derive(Clone)]
-struct AppState(Arc<Runtime>, Arc<GuestSlots>);
+struct AppState {
+    runtime: Arc<Runtime>,
+    guests: Arc<GuestSlots>,
+    mutations: Arc<tokio::sync::Semaphore>,
+}
 
 impl AppState {
     async fn run<T: Send + 'static>(
         self,
         operation: impl FnOnce(&Runtime) -> Result<T, RuntimeError> + Send + 'static,
     ) -> Result<T, HttpError> {
-        let result = tokio::task::spawn_blocking(move || operation(&self.0))
+        let result = tokio::task::spawn_blocking(move || operation(&self.runtime))
             .await
             .map_err(HttpError::internal)?;
         result.map_err(Into::into)
     }
 
     async fn guest(self, id: Uuid, request: GuestRequest) -> Result<Reply, HttpError> {
-        let permit = self.1.acquire(id).map_err(RuntimeError::from)?;
+        let permit = self.guests.acquire(id).map_err(RuntimeError::from)?;
         self.run(move |runtime| {
             let _permit = permit;
             runtime.guest(id, request)
+        })
+        .await
+    }
+
+    async fn mutate<T: Send + 'static>(
+        self,
+        operation: impl FnOnce(&Runtime) -> Result<T, RuntimeError> + Send + 'static,
+    ) -> Result<T, HttpError> {
+        // Reserve blocking workers for deletes even during a burst of creates or resumes.
+        let permit = Arc::clone(&self.mutations)
+            .try_acquire_owned()
+            .map_err(|_| RuntimeError::Conflict("sandbox lifecycle workers are busy"))?;
+        self.run(move |runtime| {
+            let _permit = permit;
+            operation(runtime)
         })
         .await
     }
@@ -95,12 +114,13 @@ pub fn server_router(
     node: Option<NodeClient>,
     max_sandboxes: NonZeroU32,
 ) -> Result<Router, RuntimeError> {
-    let state = AppState(
-        Arc::new(Runtime::new(store, profiles, node, max_sandboxes)?),
-        Arc::new(GuestSlots::default()),
-    );
+    let state = AppState {
+        runtime: Arc::new(Runtime::new(store, profiles, node, max_sandboxes)?),
+        guests: Arc::new(GuestSlots::default()),
+        mutations: Arc::new(tokio::sync::Semaphore::new(128)),
+    };
     if let Ok(handle) = tokio::runtime::Handle::try_current() {
-        let runtime = Arc::downgrade(&state.0);
+        let runtime = Arc::downgrade(&state.runtime);
         handle.spawn(async move {
             let mut sweeps = 0;
             loop {
@@ -119,7 +139,7 @@ pub fn server_router(
                 {
                     Ok(Ok(())) => {}
                     Ok(Err(error)) => {
-                        tracing::error!(%error, "could not purge expired idempotency keys")
+                        tracing::error!(%error, "runtime maintenance failed")
                     }
                     Err(error) => tracing::error!(%error, "runtime maintenance task failed"),
                 }
@@ -179,7 +199,7 @@ async fn create_sandbox(
     let Json(request) = request.map_err(|_| HttpError::bad_request("invalid create payload"))?;
     let key = idempotency_key(&headers)?;
     let sandbox = state
-        .run(move |runtime| runtime.create(request, key.as_deref()))
+        .mutate(move |runtime| runtime.create(request, key.as_deref()))
         .await?;
     Ok((StatusCode::CREATED, Json(sandbox)))
 }
@@ -219,7 +239,7 @@ async fn pause_sandbox(
     ApiPath(id): ApiPath<Uuid>,
 ) -> Result<Json<Sandbox>, HttpError> {
     state
-        .run(move |runtime| runtime.set_state(id, SandboxState::Paused))
+        .mutate(move |runtime| runtime.set_state(id, SandboxState::Paused))
         .await
         .map(Json)
 }
@@ -229,7 +249,7 @@ async fn resume_sandbox(
     ApiPath(id): ApiPath<Uuid>,
 ) -> Result<Json<Sandbox>, HttpError> {
     state
-        .run(move |runtime| runtime.set_state(id, SandboxState::Running))
+        .mutate(move |runtime| runtime.set_state(id, SandboxState::Running))
         .await
         .map(Json)
 }

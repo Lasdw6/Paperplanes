@@ -3,7 +3,10 @@ use serde_json::Value;
 use std::{
     io::{self, BufRead, BufReader, Read, Write},
     mem,
-    os::{fd::AsRawFd, unix::net::UnixStream},
+    os::{
+        fd::{AsRawFd, OwnedFd},
+        unix::net::UnixStream,
+    },
     path::Path,
     ptr,
     time::{Duration, Instant},
@@ -84,7 +87,7 @@ fn connect(path: &Path, uid: u32, timeout: Duration) -> io::Result<DeadlineStrea
     let socket = socket2::Socket::new(socket2::Domain::UNIX, socket2::Type::STREAM, None)?;
     socket.set_nonblocking(true)?;
     socket.connect(&socket2::SockAddr::unix(path)?)?;
-    let stream = UnixStream::from(socket);
+    let stream = UnixStream::from(OwnedFd::from(socket));
     // A mutable socket directory in the jail must never redirect requests to a host service.
     let mut credentials: libc::ucred = unsafe { mem::zeroed() };
     let mut length = mem::size_of_val(&credentials) as libc::socklen_t;

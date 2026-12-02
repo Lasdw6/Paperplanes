@@ -36,7 +36,7 @@ use std::{
     process::{Child, Command, Stdio},
     sync::{
         Arc, Mutex, MutexGuard, TryLockError,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicU64, Ordering},
     },
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -58,6 +58,7 @@ pub struct Firecracker {
     jails: PathBuf,
     snapshots: PathBuf,
     machines: Mutex<HashMap<Uuid, Arc<Machine>>>,
+    snapshot_disk_mib: AtomicU64,
     limits: HostLimits,
     metadata: SnapshotMetadata,
     _lock: File,
@@ -84,7 +85,18 @@ struct Machine {
     process: Mutex<Option<Process>>,
     lifecycle: Mutex<()>,
     guest_operation: Mutex<()>,
-    disk_staging: AtomicBool,
+    staging_mib: AtomicU64,
+}
+
+struct SnapshotSpace<'a> {
+    reserved: &'a AtomicU64,
+    mib: u64,
+}
+
+impl Drop for SnapshotSpace<'_> {
+    fn drop(&mut self) {
+        self.reserved.fetch_sub(self.mib, Ordering::AcqRel);
+    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -209,6 +221,7 @@ impl Firecracker {
             jails,
             snapshots,
             machines: Mutex::new(HashMap::new()),
+            snapshot_disk_mib: AtomicU64::new(0),
             limits,
             metadata: SnapshotMetadata {
                 format_version: SNAPSHOT_FORMAT_VERSION.into(),
@@ -231,12 +244,26 @@ impl Firecracker {
             .ok_or(VmmError::NotFound(id))
     }
 
-    fn allocate(&self, id: Uuid, config: &MachineConfig, rootfs: &Path) -> Result<(), VmmError> {
+    fn allocate(
+        &self,
+        id: Uuid,
+        config: &MachineConfig,
+        snapshot: Option<&Path>,
+    ) -> Result<(), VmmError> {
         for check in &config.readiness {
             if !matches!(check, ReadinessCheck::GuestAgent { .. }) {
                 return Err(VmmError::Driver(
                     "Firecracker currently supports guest-agent readiness".into(),
                 ));
+            }
+        }
+        let mut requested_disk = disk_mib(config);
+        if let Some(dir) = snapshot {
+            for name in [MEMORY, VM_STATE] {
+                requested_disk += fs::metadata(dir.join(name))
+                    .map_err(driver_error)?
+                    .len()
+                    .div_ceil(MIB);
             }
         }
         let mut machines = self.machines()?;
@@ -262,15 +289,7 @@ impl Firecracker {
             reserved_memory,
             memory_mib(&config.resources),
         )?;
-        let staging_disk = machines
-            .values()
-            .filter(|machine| machine.disk_staging.load(Ordering::Acquire))
-            .map(|machine| machine.disk_mib())
-            .sum();
-        let disk = available_disk_mib(&self.jails, self.limits.disk_reserve_mib, staging_disk)
-            .map_err(driver_error)?;
-        let requested_disk = disk_mib(config);
-        check_capacity("disk", disk, staging_disk, requested_disk)?;
+        self.check_disk(&machines, requested_disk)?;
         let directory = self
             .jails
             .join(self.binary.file_name().expect("validated binary name"))
@@ -290,7 +309,7 @@ impl Firecracker {
             process: Mutex::new(None),
             lifecycle: Mutex::new(()),
             guest_operation: Mutex::new(()),
-            disk_staging: AtomicBool::new(true),
+            staging_mib: AtomicU64::new(requested_disk),
         });
         if let Err(error) = machine.save() {
             let _ = fs::remove_dir_all(&machine.directory);
@@ -299,9 +318,9 @@ impl Firecracker {
         let lifecycle = machine.lifecycle.lock().map_err(lock_error)?;
         machines.insert(id, Arc::clone(&machine));
         drop(machines);
-        let result = machine.stage(rootfs);
+        let result = machine.stage(snapshot);
         if result.is_ok() {
-            machine.disk_staging.store(false, Ordering::Release);
+            machine.staging_mib.store(0, Ordering::Release);
         }
         drop(lifecycle);
         match result {
@@ -318,14 +337,75 @@ impl Firecracker {
         }
     }
 
+    fn check_disk(
+        &self,
+        machines: &HashMap<Uuid, Arc<Machine>>,
+        requested: u64,
+    ) -> Result<(), VmmError> {
+        let staging = self.snapshot_disk_mib.load(Ordering::Acquire)
+            + machines
+                .values()
+                .map(|machine| machine.staging_mib.load(Ordering::Acquire))
+                .sum::<u64>();
+        let disk = available_disk_mib(&self.jails, self.limits.disk_reserve_mib, staging)
+            .map_err(driver_error)?;
+        check_capacity("disk", disk, staging, requested)
+    }
+
+    fn reserve_snapshot(&self, config: &MachineConfig) -> Result<SnapshotSpace<'_>, VmmError> {
+        let mib = disk_mib(config) + u64::from(config.resources.memory_mb.get());
+        let machines = self.machines()?;
+        self.check_disk(&machines, mib)?;
+        self.snapshot_disk_mib.fetch_add(mib, Ordering::AcqRel);
+        Ok(SnapshotSpace {
+            reserved: &self.snapshot_disk_mib,
+            mib,
+        })
+    }
+
     fn failed_create(&self, id: Uuid, error: io::Error) -> VmmError {
-        match self.stop(id).and_then(|()| self.destroy(id)) {
+        match self.delete(id) {
             Ok(()) => driver_error(error),
             Err(cleanup) => VmmError::Driver(format!("{error}; cleanup failed: {cleanup}")),
         }
     }
 
+    fn remove_vm(&self, id: Uuid, stop: bool) -> Result<(), VmmError> {
+        let machine = match self.machine(id) {
+            Err(VmmError::NotFound(_)) if stop => return Ok(()),
+            result => result?,
+        };
+        let _lifecycle = machine.lifecycle.lock().map_err(lock_error)?;
+        if !self
+            .machines()?
+            .get(&id)
+            .is_some_and(|current| Arc::ptr_eq(current, &machine))
+        {
+            return Ok(());
+        }
+        if stop {
+            machine.terminate().map_err(driver_error)?;
+        } else if machine.alive().map_err(driver_error)? {
+            return Err(VmmError::InvalidState {
+                id,
+                operation: "destroy",
+            });
+        } else {
+            host::remove_cgroup(id).map_err(driver_error)?;
+        }
+        machine.record.network.remove().map_err(driver_error)?;
+        fs::remove_dir_all(&machine.directory).map_err(driver_error)?;
+        self.machines()?.remove(&id);
+        Ok(())
+    }
+
     fn spawn(&self, machine: &Machine) -> io::Result<()> {
+        if !machine.root().is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "VM jail was removed",
+            ));
+        }
         if machine.alive()? {
             return Err(io::Error::other("Firecracker process is already running"));
         }
@@ -428,7 +508,7 @@ impl Vmm for Firecracker {
     }
 
     fn create(&self, id: Uuid, config: &MachineConfig) -> Result<(), VmmError> {
-        self.allocate(id, config, Path::new(&config.image.image_ref))
+        self.allocate(id, config, None)
     }
 
     fn start(&self, id: Uuid) -> Result<(), VmmError> {
@@ -482,6 +562,7 @@ impl Vmm for Firecracker {
                 operation: "snapshot",
             });
         }
+        let _space = self.reserve_snapshot(&machine.record.config)?;
         let snapshot = Snapshot {
             id: Uuid::new_v4(),
             metadata: self.metadata.clone(),
@@ -507,15 +588,10 @@ impl Vmm for Firecracker {
     fn restore(&self, id: Uuid, snapshot: &Snapshot) -> Result<(), VmmError> {
         let record = self.verify_snapshot(snapshot)?;
         let dir = self.snapshots.join(snapshot.id.to_string());
-        self.allocate(id, &record.config, &dir.join(ROOTFS))?;
+        self.allocate(id, &record.config, Some(&dir))?;
         let machine = self.machine(id)?;
         let result = (|| -> io::Result<()> {
             let _lifecycle = machine.lifecycle.lock().map_err(lock_io_error)?;
-            let root = machine.root();
-            for name in [MEMORY, VM_STATE] {
-                clone_file(&dir.join(name), &root.join(name))?;
-                fs::set_permissions(root.join(name), fs::Permissions::from_mode(0o444))?;
-            }
             self.spawn(&machine)?;
             machine.api(
                 "PUT",
@@ -541,19 +617,11 @@ impl Vmm for Firecracker {
     }
 
     fn destroy(&self, id: Uuid) -> Result<(), VmmError> {
-        let machine = self.machine(id)?;
-        let _lifecycle = machine.lifecycle.lock().map_err(lock_error)?;
-        if machine.alive().map_err(driver_error)? {
-            return Err(VmmError::InvalidState {
-                id,
-                operation: "destroy",
-            });
-        }
-        host::remove_cgroup(id).map_err(driver_error)?;
-        machine.record.network.remove().map_err(driver_error)?;
-        fs::remove_dir_all(&machine.directory).map_err(driver_error)?;
-        self.machines()?.remove(&id);
-        Ok(())
+        self.remove_vm(id, false)
+    }
+
+    fn delete(&self, id: Uuid) -> Result<(), VmmError> {
+        self.remove_vm(id, true)
     }
 
     fn inventory(&self) -> Result<Vec<Uuid>, VmmError> {
@@ -587,10 +655,6 @@ impl Machine {
         &self.record.root
     }
 
-    fn disk_mib(&self) -> u64 {
-        disk_mib(&self.record.config)
-    }
-
     fn save(&self) -> io::Result<()> {
         write_json(&self.directory.join("vm.json"), &self.record)?;
         File::open(self.directory.parent().expect("VM directory has a parent"))?.sync_all()
@@ -614,12 +678,15 @@ impl Machine {
         host::remove_cgroup(self.record.id)
     }
 
-    fn stage(&self, rootfs: &Path) -> io::Result<()> {
+    fn stage(&self, snapshot: Option<&Path>) -> io::Result<()> {
         let root = self.root();
         fs::create_dir_all(root.join("run"))?;
         chown(root.join("run"), Some(self.uid()), Some(self.uid()))?;
         fs::set_permissions(root.join("run"), fs::Permissions::from_mode(0o700))?;
         let disk = root.join(ROOTFS);
+        let base_image = Path::new(&self.record.config.image.image_ref);
+        let snapshot_disk = snapshot.map(|dir| dir.join(ROOTFS));
+        let rootfs = snapshot_disk.as_deref().unwrap_or(base_image);
         let disk_bytes = u64::from(self.record.config.resources.disk_mb.get()) * MIB;
         let base = fs::metadata(rootfs)?.len();
         if disk_bytes < base {
@@ -643,7 +710,14 @@ impl Machine {
             Path::new(&self.record.config.image.kernel_ref),
             &root.join(KERNEL),
         )?;
-        fs::set_permissions(root.join(KERNEL), fs::Permissions::from_mode(0o444))
+        fs::set_permissions(root.join(KERNEL), fs::Permissions::from_mode(0o444))?;
+        if let Some(dir) = snapshot {
+            for name in [MEMORY, VM_STATE] {
+                clone_file(&dir.join(name), &root.join(name))?;
+                fs::set_permissions(root.join(name), fs::Permissions::from_mode(0o444))?;
+            }
+        }
+        Ok(())
     }
 
     fn api(
@@ -707,6 +781,7 @@ impl Machine {
             json!({
                 "drive_id": "rootfs", "path_on_host": "/rootfs.ext4",
                 "is_root_device": true, "is_read_only": false, "cache_type": "Writeback",
+                "rate_limiter": {"bandwidth": {"size": host::DISK_BYTES_PER_REFILL, "refill_time": host::DISK_REFILL_MS}},
             }),
         )?;
         self.api(
