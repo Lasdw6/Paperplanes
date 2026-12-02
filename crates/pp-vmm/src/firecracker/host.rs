@@ -15,6 +15,8 @@ pub const MIB: u64 = 1024 * 1024;
 pub const CGROUP_PARENT: &str = "paperplanes-vms";
 pub const DISK_BYTES_PER_REFILL: u64 = 4 * MIB;
 pub const DISK_REFILL_MS: u64 = 100;
+// Even if consumed entirely by writes, this fits inside the writeback budget.
+pub const DISK_BOOT_BURST_BYTES: u64 = 32 * MIB;
 const CGROUP_MOUNT: &str = "/sys/fs/cgroup";
 
 pub fn memory_mib(resources: &Resources) -> u64 {

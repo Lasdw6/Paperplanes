@@ -536,6 +536,7 @@ impl Vmm for Firecracker {
         machine
             .wait_guest()
             .and_then(|()| machine.sync_clock())
+            .and_then(|()| machine.limit_steady_disk())
             .map_err(driver_error)
     }
 
@@ -800,7 +801,7 @@ impl Machine {
             json!({
                 "drive_id": "rootfs", "path_on_host": "/rootfs.ext4",
                 "is_root_device": true, "is_read_only": false, "cache_type": "Writeback",
-                "rate_limiter": {"bandwidth": {"size": host::DISK_BYTES_PER_REFILL, "refill_time": host::DISK_REFILL_MS}},
+                "rate_limiter": disk_rate_limiter(host::DISK_BOOT_BURST_BYTES),
             }),
         )?;
         self.api(
@@ -817,6 +818,15 @@ impl Machine {
         )?;
         self.api("PUT", "/actions", json!({"action_type": "InstanceStart"}))?;
         Ok(())
+    }
+
+    fn limit_steady_disk(&self) -> io::Result<()> {
+        self.api(
+            "PATCH",
+            "/drives/rootfs",
+            json!({"drive_id": "rootfs", "rate_limiter": disk_rate_limiter(0)}),
+        )
+        .map(drop)
     }
 
     fn guest(&self, request: Request, timeout: Duration) -> io::Result<Reply> {
@@ -1075,6 +1085,14 @@ fn disk_mib(config: &MachineConfig) -> u64 {
     u64::from(config.resources.disk_mb.get())
         + fs::metadata(&config.image.kernel_ref).map_or(0, |file| file.len().div_ceil(MIB))
         + 16
+}
+
+fn disk_rate_limiter(one_time_burst: u64) -> serde_json::Value {
+    json!({"bandwidth": {
+        "size": host::DISK_BYTES_PER_REFILL,
+        "refill_time": host::DISK_REFILL_MS,
+        "one_time_burst": one_time_burst,
+    }})
 }
 
 fn reconcile(instances: &Path, snapshots: &Path) -> io::Result<()> {
