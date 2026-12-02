@@ -5,7 +5,7 @@ use pp_api::{
 };
 use pp_guest::{Reply, Request};
 use pp_profile::{Profile, ValidationError};
-use pp_store::{Reservation, Store, StoreError};
+use pp_store::{AdmissionConnections, Reservation, Store, StoreError};
 use pp_vmm::{CreateCheck, CreatePhase, FakeVmm, VmmError, record_exec_phase};
 use std::{
     collections::{HashMap, HashSet},
@@ -75,6 +75,7 @@ impl Backend {
 
 pub(crate) struct Runtime {
     store: Mutex<Store>,
+    admission_connections: Option<AdmissionConnections>,
     backend: Backend,
     max_sandboxes: NonZeroU32,
     sandbox_locks: Mutex<HashMap<Uuid, Weak<Mutex<()>>>>,
@@ -123,6 +124,7 @@ impl Runtime {
             },
         )?;
         let runtime = Self {
+            admission_connections: store.admission_connections(),
             store: Mutex::new(store),
             backend,
             max_sandboxes,
@@ -315,27 +317,39 @@ impl Runtime {
 
         let lock = self.sandbox_lock(sandbox.id)?;
         let _sandbox_lock = lock.lock().map_err(|_| RuntimeError::Poisoned)?;
-        let mut store = self.store()?;
-        let profile = store.profile_definition(&request.profile_id)?;
-        match store.reserve_sandbox(
-            &sandbox,
-            key,
-            profile.as_ref().map(|p| p.admission.max_per_node.get()),
-            self.max_sandboxes.get(),
-        ) {
-            Ok(Reservation::New) => {}
-            Ok(Reservation::Replay(original)) => return Ok(CreateOutcome::Ready(original)),
-            Ok(Reservation::Pending(id)) => return Ok(CreateOutcome::Pending(id)),
-            Ok(Reservation::KeyConflict) => {
+        let reserve = |store: &mut Store| -> Result<_, RuntimeError> {
+            let profile = store.profile_definition(&request.profile_id)?;
+            let reservation = store
+                .reserve_sandbox(
+                    &sandbox,
+                    key,
+                    profile.as_ref().map(|p| p.admission.max_per_node.get()),
+                    self.max_sandboxes.get(),
+                )
+                .map_err(|error| match error {
+                    StoreError::Capacity(details) => RuntimeError::Capacity(details),
+                    error => RuntimeError::Store(error),
+                })?;
+            Ok((profile, reservation))
+        };
+        let (profile, reservation) = if let Some(connections) = &self.admission_connections {
+            let mut connection = connections.connect()?;
+            reserve(&mut connection)?
+        } else {
+            let mut store = self.store()?;
+            reserve(&mut store)?
+        };
+        match reservation {
+            Reservation::New => {}
+            Reservation::Replay(original) => return Ok(CreateOutcome::Ready(original)),
+            Reservation::Pending(id) => return Ok(CreateOutcome::Pending(id)),
+            Reservation::KeyConflict => {
                 return Err(RuntimeError::Conflict("idempotency key already used"));
             }
-            Ok(Reservation::UnknownProfile) => {
+            Reservation::UnknownProfile => {
                 return Err(RuntimeError::NotFound("profile not found"));
             }
-            Err(StoreError::Capacity(details)) => return Err(RuntimeError::Capacity(details)),
-            Err(error) => return Err(error.into()),
         }
-        drop(store);
         drop(admission);
         let profile = profile.expect("reservation requires a known profile");
         if let Err(error) = self

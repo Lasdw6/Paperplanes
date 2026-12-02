@@ -5,10 +5,13 @@ use pp_api::{
 };
 use pp_profile::Profile;
 use rusqlite::{
-    Connection, OptionalExtension, Params, Row, TransactionBehavior, params, types::Type,
+    Connection, OpenFlags, OptionalExtension, Params, Row, TransactionBehavior, params, types::Type,
 };
 use std::fs::{File, OpenOptions};
-use std::path::Path;
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 use thiserror::Error;
 use uuid::Uuid;
 
@@ -49,7 +52,36 @@ pub enum Reservation {
 pub struct Store {
     db: Connection,
     account_id: String,
-    _lock: Option<File>,
+    file: Option<Arc<StoreFile>>,
+}
+
+struct StoreFile {
+    path: PathBuf,
+    _lock: File,
+}
+
+/// Opens admission connections to a file-backed store while keeping the server lock alive.
+pub struct AdmissionConnections {
+    file: Arc<StoreFile>,
+    account_id: String,
+}
+
+impl AdmissionConnections {
+    pub fn connect(&self) -> Result<Store, StoreError> {
+        let db = Connection::open_with_flags(&self.file.path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        configure_file(&db)?;
+        Ok(Store {
+            db,
+            account_id: self.account_id.clone(),
+            file: Some(Arc::clone(&self.file)),
+        })
+    }
+}
+
+fn configure_file(db: &Connection) -> Result<(), StoreError> {
+    db.pragma_update(None, "foreign_keys", true)?;
+    db.pragma_update(None, "synchronous", "FULL")?;
+    Ok(())
 }
 
 impl Store {
@@ -63,7 +95,14 @@ impl Store {
             .write(true)
             .open(lock_path)?;
         lock.try_lock().map_err(StoreError::Locked)?;
-        Self::initialize(Connection::open(path)?, account_id, Some(lock))
+        let db = Connection::open(path)?;
+        db.pragma_update(None, "journal_mode", "WAL")?;
+        configure_file(&db)?;
+        let file = StoreFile {
+            path: path.canonicalize()?,
+            _lock: lock,
+        };
+        Self::initialize(db, account_id, Some(Arc::new(file)))
     }
 
     pub fn in_memory(account_id: &str) -> Result<Self, StoreError> {
@@ -73,7 +112,7 @@ impl Store {
     fn initialize(
         mut db: Connection,
         account_id: &str,
-        lock: Option<File>,
+        file: Option<Arc<StoreFile>>,
     ) -> Result<Self, StoreError> {
         db.pragma_update(None, "foreign_keys", true)?;
         let version = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
@@ -93,7 +132,14 @@ impl Store {
         Ok(Self {
             db,
             account_id: account_id.to_owned(),
-            _lock: lock,
+            file,
+        })
+    }
+
+    pub fn admission_connections(&self) -> Option<AdmissionConnections> {
+        Some(AdmissionConnections {
+            file: Arc::clone(self.file.as_ref()?),
+            account_id: self.account_id.clone(),
         })
     }
 

@@ -76,11 +76,54 @@ async fn create(app: &Router, key: Option<&str>, body: Value) -> Response {
 }
 
 #[tokio::test]
-async fn concurrent_creates_enforce_the_profile_and_server_caps() {
+async fn a_hundred_concurrent_duplicate_keys_share_one_file_backed_reservation() {
+    let dir = tempfile::tempdir().unwrap();
     let mut profiles = pp_profile::built_in_profiles().unwrap();
     profiles[0].admission.max_per_node = NonZeroU32::MIN;
     let app = server_router(
-        Store::in_memory("capacity").unwrap(),
+        Store::open(&dir.path().join("runtime.sqlite"), "capacity").unwrap(),
+        RuntimeToken::new(TOKEN).unwrap(),
+        &profiles,
+        None,
+        NonZeroU32::MIN,
+    )
+    .unwrap();
+    let mut attempts = tokio::task::JoinSet::new();
+    for _ in 0..100 {
+        let app = app.clone();
+        attempts.spawn(async move {
+            create(&app, Some("same-request"), json!({"profile_id": "agent"})).await
+        });
+    }
+    let mut id = None;
+    while let Some(response) = attempts.join_next().await {
+        let response: Sandbox = read(response.unwrap(), StatusCode::CREATED).await;
+        assert_eq!(response.id, *id.get_or_insert(response.id));
+    }
+    let inventory: List<Sandbox> =
+        read(call(&app, Method::GET, SANDBOXES).await, StatusCode::OK).await;
+    assert_eq!(inventory.items.len(), 1);
+    assert_eq!(inventory.items[0].id, id.unwrap());
+    assert_error(
+        create(
+            &app,
+            Some("different-request"),
+            json!({"profile_id": "agent"}),
+        )
+        .await,
+        StatusCode::CONFLICT,
+        ErrorCode::CapacityExceeded,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn concurrent_creates_enforce_the_profile_and_server_caps() {
+    let mut profiles = pp_profile::built_in_profiles().unwrap();
+    profiles[0].admission.max_per_node = NonZeroU32::MIN;
+    let dir = tempfile::tempdir().unwrap();
+    let app = server_router(
+        Store::open(&dir.path().join("runtime.sqlite"), "capacity").unwrap(),
         RuntimeToken::new(TOKEN).unwrap(),
         &profiles,
         None,
