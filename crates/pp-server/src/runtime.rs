@@ -6,7 +6,7 @@ use pp_api::{
 use pp_guest::{Reply, Request};
 use pp_profile::{Profile, ValidationError};
 use pp_store::{Reservation, Store, StoreError};
-use pp_vmm::{FakeVmm, VmmError};
+use pp_vmm::{CreatePhase, FakeVmm, VmmError};
 use std::{
     collections::{HashMap, HashSet},
     hash::{DefaultHasher, Hash, Hasher},
@@ -221,6 +221,8 @@ impl Runtime {
                 "ppr.ignore is reserved for discovery",
             ));
         }
+        let id = Uuid::new_v4();
+        let admission = CreatePhase::begin(id, "admit");
         let _key_lock = if let Some(key) = key {
             let mut hash = DefaultHasher::new();
             key.hash(&mut hash);
@@ -235,7 +237,7 @@ impl Runtime {
         let mut store = self.store()?;
         let profile = store.profile_definition(&request.profile_id)?;
         let sandbox = Sandbox {
-            id: Uuid::new_v4(),
+            id,
             template_id: request.profile_id.clone(),
             profile_id: request.profile_id,
             node_id: self.backend.id().into(),
@@ -267,6 +269,7 @@ impl Runtime {
             Err(error) => return Err(error.into()),
         }
         drop(store);
+        drop(admission);
         let profile = profile.expect("reservation requires a known profile");
         if let Err(error) = self
             .start_vm(sandbox.id, profile)

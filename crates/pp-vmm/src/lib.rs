@@ -8,10 +8,44 @@ pub use fake::FakeVmm;
 
 use pp_profile::{Guest, Resources};
 use serde::{Deserialize, Serialize};
+use std::time::Instant;
 use thiserror::Error;
 use uuid::Uuid;
 
 pub const SNAPSHOT_FORMAT_VERSION: &str = "v0";
+
+/// A synchronous create phase correlated across the runtime and node by sandbox ID.
+#[must_use]
+pub struct CreatePhase {
+    sandbox: Uuid,
+    phase: &'static str,
+    start: Instant,
+    _span: tracing::span::EnteredSpan,
+}
+
+impl CreatePhase {
+    pub fn begin(sandbox: Uuid, phase: &'static str) -> Self {
+        let span = tracing::debug_span!(target: "pp_create", "create_phase", %sandbox, phase);
+        Self {
+            sandbox,
+            phase,
+            start: Instant::now(),
+            _span: span.entered(),
+        }
+    }
+}
+
+impl Drop for CreatePhase {
+    fn drop(&mut self) {
+        tracing::info!(
+            target: "pp_create",
+            sandbox = %self.sandbox,
+            phase = self.phase,
+            elapsed_us = self.start.elapsed().as_micros() as u64,
+            "sandbox create phase"
+        );
+    }
+}
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct Capabilities {

@@ -19,7 +19,7 @@ jobs:
       - name: Install build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y musl-tools e2fsprogs jq skopeo umoci zstd
+          sudo apt-get install -y musl-tools e2fsprogs jq skopeo umoci xz-utils zstd
       - name: Build and checksum release files
         env:
           CC_x86_64_unknown_linux_musl: musl-gcc
@@ -29,7 +29,8 @@ jobs:
           cp target/x86_64-unknown-linux-musl/release/{paperplanes,pp-guest} dist/
           curl --fail --silent --show-error --location --proto '=https' "$(jq -er .kernel.url images/manifest.json)" -o dist/vmlinux
           printf '%s  %s\n' "$(jq -er .kernel.sha256 images/manifest.json)" dist/vmlinux | sha256sum --check
-          sudo bash images/build-rootfs.sh dist/pp-guest "$RUNNER_TEMP/rootfs.ext4"
+          curl --fail --silent --show-error --location --proto '=https' "$(jq -er .nodejs.url images/manifest.json)" -o "$RUNNER_TEMP/node.tar.xz"
+          sudo bash images/build-rootfs.sh dist/pp-guest "$RUNNER_TEMP/rootfs.ext4" "$RUNNER_TEMP/node.tar.xz"
           sudo chown "$(id -u):$(id -g)" "$RUNNER_TEMP/rootfs.ext4"
           zstd -T0 --no-progress "$RUNNER_TEMP/rootfs.ext4" -o dist/rootfs.ext4.zst
           (cd dist; sha256sum paperplanes pp-guest vmlinux rootfs.ext4.zst > SHA256SUMS)
