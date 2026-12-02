@@ -40,25 +40,3 @@ After, cold-cache N=100 phase percentiles in milliseconds.
 Both p50 and p95 fell at every tested concurrency and cache condition,
 with every attempt succeeding. Cold-cache N=100 disk staging fell from
 21.939 seconds p95 to 124 milliseconds p95.
-
-## Disk-fill and installer validation
-
-A fresh Ubuntu 24.04 `c7i.metal-24xl` ran the merged CoW revision at
-`23eaf98` using the source installer and a 640 GiB XFS sandbox volume. Two
-public API creates produced live agent sandboxes. The installer refused
-to stage while the node held its lock. `filefrag` confirmed shared XFS
-extents on the guest's 4 GiB root disk.
-
-One guest wrote with `dd` and `conv=fsync` until its filesystem returned
-ENOSPC after 102.447 seconds. The sibling ran `node -v` in 435.729 ms
-during the fill and ran it again afterward. The SQLite-backed inventory
-returned both sandbox IDs in 0.660 ms during the fill. SQLite and the
-sandbox volume used separate devices. The host volume's available space
-fell from 642,186 MiB to a minimum of 638,451 MiB. The writing VM's cgroup
-reported zero OOM events and zero OOM kills. Both test sandboxes were
-deleted through the runtime API.
-
-After draining, the operator stopped the node and its socket, seeded a
-stale installer staging filename, and ran the next source install. The
-installer reclaimed the stale file under the node lock and the services
-started healthy.
