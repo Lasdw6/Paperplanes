@@ -1,0 +1,121 @@
+//! Paperplanes runtime API v0 wire types.
+
+mod contract;
+
+pub use contract::openapi;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use utoipa::ToSchema;
+use uuid::Uuid;
+
+pub const API_VERSION: &str = "v0";
+pub const NODE_PROTOCOL_VERSION: &str = "v0";
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize, ToSchema)]
+pub struct CreateSandbox {
+    pub profile_id: String,
+    #[serde(default)]
+    pub labels: BTreeMap<String, String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize, ToSchema)]
+pub struct Sandbox {
+    pub id: Uuid,
+    pub profile_id: String,
+    pub template_id: String,
+    pub node_id: String,
+    pub state: SandboxState,
+    pub labels: BTreeMap<String, String>,
+    /// Unix time in milliseconds.
+    pub created_at_ms: u64,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SandboxState {
+    Running,
+    Paused,
+}
+
+#[derive(Debug, Deserialize, Serialize, ToSchema)]
+pub struct List<T> {
+    pub items: Vec<T>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize, ToSchema)]
+pub struct Template {
+    pub id: String,
+    pub image_ref: String,
+    pub kernel_ref: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize, ToSchema)]
+pub struct ProfileInfo {
+    pub id: String,
+    pub template_id: String,
+    pub schema_version: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize, ToSchema)]
+pub struct Node {
+    pub id: String,
+    pub state: NodeState,
+    pub protocol_version: String,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum NodeState {
+    Ready,
+}
+
+#[derive(Debug, Deserialize, Eq, PartialEq, Serialize, ToSchema)]
+pub struct Health {
+    pub status: HealthStatus,
+}
+
+#[derive(Debug, Deserialize, Eq, PartialEq, Serialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum HealthStatus {
+    Ok,
+}
+
+#[derive(Debug, Deserialize, Serialize, ToSchema)]
+pub struct ExecRequest {
+    #[schema(min_items = 1)]
+    pub argv: Vec<String>,
+    #[schema(minimum = 1)]
+    pub timeout_ms: Option<u32>,
+}
+
+#[derive(Debug, Deserialize, Serialize, ToSchema)]
+pub struct ExecResult {
+    pub exit_code: i32,
+    /// UTF-8 output, with invalid bytes replaced.
+    pub stdout: String,
+    /// UTF-8 output, with invalid bytes replaced.
+    pub stderr: String,
+}
+
+#[derive(Debug, Deserialize, Serialize, ToSchema)]
+pub struct ErrorEnvelope {
+    pub error: ApiError,
+}
+
+#[derive(Debug, Deserialize, Serialize, ToSchema)]
+pub struct ApiError {
+    pub code: ErrorCode,
+    pub message: String,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ErrorCode {
+    BadRequest,
+    Unauthorized,
+    NotFound,
+    MethodNotAllowed,
+    Conflict,
+    NotImplemented,
+    Internal,
+}

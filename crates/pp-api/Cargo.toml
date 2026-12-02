@@ -1,0 +1,11 @@
+[package]
+name = "pp-api"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+serde.workspace = true
+utoipa = { version = "5", features = ["uuid", "yaml"] }
+uuid.workspace = true

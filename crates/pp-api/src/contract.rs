@@ -1,0 +1,280 @@
+//! OpenAPI operations and their wire types.
+#![allow(dead_code)] // The operation functions carry documentation only.
+
+use crate::*;
+use utoipa::openapi::security::{HttpAuthScheme, HttpBuilder, SecurityScheme};
+use utoipa::{Modify, OpenApi};
+
+#[derive(OpenApi)]
+#[openapi(
+    info(title = "Paperplanes runtime API", version = API_VERSION, description = "Self-hosted sandbox lifecycle and inventory.", license(name = "Apache-2.0")),
+    paths(
+        health,
+        create_sandbox, list_sandboxes, get_sandbox, delete_sandbox,
+        pause_sandbox, resume_sandbox, exec, read_file, write_file,
+        list_templates, get_template, list_profiles, get_profile, list_nodes, get_node,
+    ),
+    modifiers(&BearerAuth),
+    security(("runtime_bearer" = []))
+)]
+struct RuntimeApi;
+
+#[derive(ToSchema)]
+#[schema(format = Binary)]
+struct FileContent(String);
+
+struct BearerAuth;
+
+impl Modify for BearerAuth {
+    fn modify(&self, api: &mut utoipa::openapi::OpenApi) {
+        api.components
+            .get_or_insert_with(Default::default)
+            .add_security_scheme(
+                "runtime_bearer",
+                SecurityScheme::Http(HttpBuilder::new().scheme(HttpAuthScheme::Bearer).build()),
+            );
+    }
+}
+
+pub fn openapi() -> utoipa::openapi::OpenApi {
+    RuntimeApi::openapi()
+}
+
+#[utoipa::path(
+    get, path = "/v0/healthz", tag = "health",
+    operation_id = "getHealth", security(()),
+    responses((status = 200, description = "Process is healthy", body = Health))
+)]
+fn health() {}
+
+#[utoipa::path(
+    post, path = "/v0/sandboxes", tag = "sandboxes",
+    operation_id = "createSandbox",
+    request_body = CreateSandbox,
+    params(("Idempotency-Key" = Option<String>, Header, min_length = 1, max_length = 128,
+        description = "1–128 visible ASCII characters. Replay the original 201 for the same request, including after deletion.")),
+    responses(
+        (status = 201, description = "Sandbox created or original creation replayed", body = Sandbox),
+        (status = 400, description = "Invalid request or idempotency key", body = ErrorEnvelope),
+        (status = 401, description = "Bearer token required", body = ErrorEnvelope),
+        (status = 404, description = "Profile not found", body = ErrorEnvelope),
+        (status = 409, description = "Key already used for a different request", body = ErrorEnvelope),
+        (status = 500, description = "Internal error", body = ErrorEnvelope)
+    )
+)]
+fn create_sandbox() {}
+
+#[utoipa::path(
+    get, path = "/v0/sandboxes", tag = "sandboxes",
+    operation_id = "listSandboxes",
+    responses(
+        (status = 200, description = "Active sandboxes", body = List<Sandbox>),
+        (status = 401, description = "Bearer token required", body = ErrorEnvelope),
+        (status = 500, description = "Internal error", body = ErrorEnvelope)
+    )
+)]
+fn list_sandboxes() {}
+
+#[utoipa::path(
+    get, path = "/v0/sandboxes/{sandbox_id}", tag = "sandboxes",
+    operation_id = "getSandbox",
+    params(("sandbox_id" = Uuid, Path)),
+    responses(
+        (status = 200, description = "Sandbox", body = Sandbox),
+        (status = 400, description = "Invalid sandbox ID", body = ErrorEnvelope),
+        (status = 401, description = "Bearer token required", body = ErrorEnvelope),
+        (status = 404, description = "Sandbox not found", body = ErrorEnvelope),
+        (status = 500, description = "Internal error", body = ErrorEnvelope)
+    )
+)]
+fn get_sandbox() {}
+
+#[utoipa::path(
+    delete, path = "/v0/sandboxes/{sandbox_id}", tag = "sandboxes",
+    operation_id = "deleteSandbox",
+    description = "The local caller must have authorization to delete. Pilot verifies human approval before issuing this request.",
+    params(("sandbox_id" = Uuid, Path)),
+    responses(
+        (status = 204, description = "Sandbox deleted or already deleted"),
+        (status = 400, description = "Invalid sandbox ID", body = ErrorEnvelope),
+        (status = 401, description = "Bearer token required", body = ErrorEnvelope),
+        (status = 404, description = "Sandbox not found", body = ErrorEnvelope),
+        (status = 409, description = "Sandbox is protected", body = ErrorEnvelope),
+        (status = 500, description = "Internal error", body = ErrorEnvelope)
+    )
+)]
+fn delete_sandbox() {}
+
+#[utoipa::path(
+    post, path = "/v0/sandboxes/{sandbox_id}/pause", tag = "sandboxes",
+    operation_id = "pauseSandbox",
+    params(("sandbox_id" = Uuid, Path)),
+    responses(
+        (status = 200, description = "Paused sandbox", body = Sandbox),
+        (status = 400, description = "Invalid sandbox ID", body = ErrorEnvelope),
+        (status = 401, description = "Bearer token required", body = ErrorEnvelope),
+        (status = 404, description = "Sandbox not found", body = ErrorEnvelope),
+        (status = 409, description = "Sandbox is protected", body = ErrorEnvelope),
+        (status = 500, description = "Internal error", body = ErrorEnvelope)
+    )
+)]
+fn pause_sandbox() {}
+
+#[utoipa::path(
+    post, path = "/v0/sandboxes/{sandbox_id}/resume", tag = "sandboxes",
+    operation_id = "resumeSandbox",
+    params(("sandbox_id" = Uuid, Path)),
+    responses(
+        (status = 200, description = "Running sandbox", body = Sandbox),
+        (status = 400, description = "Invalid sandbox ID", body = ErrorEnvelope),
+        (status = 401, description = "Bearer token required", body = ErrorEnvelope),
+        (status = 404, description = "Sandbox not found", body = ErrorEnvelope),
+        (status = 409, description = "Sandbox is protected", body = ErrorEnvelope),
+        (status = 500, description = "Internal error", body = ErrorEnvelope)
+    )
+)]
+fn resume_sandbox() {}
+
+#[utoipa::path(
+    post, path = "/v0/sandboxes/{sandbox_id}/exec", tag = "sandboxes",
+    operation_id = "execSandbox",
+    params(("sandbox_id" = Uuid, Path)),
+    request_body = ExecRequest,
+    responses(
+        (status = 200, description = "Completed guest command", body = ExecResult),
+        (status = 400, description = "Invalid sandbox ID or request", body = ErrorEnvelope),
+        (status = 401, description = "Bearer token required", body = ErrorEnvelope),
+        (status = 404, description = "Sandbox not found", body = ErrorEnvelope),
+        (status = 409, description = "Sandbox is protected or paused", body = ErrorEnvelope),
+        (status = 501, description = "Guest commands unavailable in phase 0", body = ErrorEnvelope),
+        (status = 500, description = "Internal error", body = ErrorEnvelope)
+    )
+)]
+fn exec() {}
+
+#[utoipa::path(
+    get, path = "/v0/sandboxes/{sandbox_id}/files", tag = "sandboxes",
+    operation_id = "readSandboxFile",
+    params(
+        ("sandbox_id" = Uuid, Path),
+        ("path" = String, Query, description = "Absolute guest filesystem path")
+    ),
+    responses(
+        (status = 200, description = "File bytes", content_type = "application/octet-stream", body = inline(FileContent)),
+        (status = 400, description = "Invalid sandbox ID or path", body = ErrorEnvelope),
+        (status = 401, description = "Bearer token required", body = ErrorEnvelope),
+        (status = 404, description = "Sandbox or guest file not found", body = ErrorEnvelope),
+        (status = 409, description = "Sandbox is protected or paused", body = ErrorEnvelope),
+        (status = 501, description = "Guest files unavailable in phase 0", body = ErrorEnvelope),
+        (status = 500, description = "Internal error", body = ErrorEnvelope)
+    )
+)]
+fn read_file() {}
+
+#[utoipa::path(
+    put, path = "/v0/sandboxes/{sandbox_id}/files", tag = "sandboxes",
+    operation_id = "writeSandboxFile",
+    params(
+        ("sandbox_id" = Uuid, Path),
+        ("path" = String, Query, description = "Absolute guest filesystem path")
+    ),
+    request_body(content = inline(FileContent), content_type = "application/octet-stream"),
+    responses(
+        (status = 204, description = "File written"),
+        (status = 400, description = "Invalid sandbox ID or path", body = ErrorEnvelope),
+        (status = 401, description = "Bearer token required", body = ErrorEnvelope),
+        (status = 404, description = "Sandbox not found", body = ErrorEnvelope),
+        (status = 409, description = "Sandbox is protected or paused", body = ErrorEnvelope),
+        (status = 501, description = "Guest files unavailable in phase 0", body = ErrorEnvelope),
+        (status = 500, description = "Internal error", body = ErrorEnvelope)
+    )
+)]
+fn write_file() {}
+
+#[utoipa::path(
+    get, path = "/v0/templates", tag = "templates",
+    operation_id = "listTemplates",
+    responses(
+        (status = 200, description = "Available templates", body = List<Template>),
+        (status = 401, description = "Bearer token required", body = ErrorEnvelope),
+        (status = 500, description = "Internal error", body = ErrorEnvelope)
+    )
+)]
+fn list_templates() {}
+
+#[utoipa::path(
+    get, path = "/v0/templates/{template_id}", tag = "templates",
+    operation_id = "getTemplate",
+    params(("template_id" = String, Path)),
+    responses(
+        (status = 200, description = "Template", body = Template),
+        (status = 400, description = "Invalid template ID", body = ErrorEnvelope),
+        (status = 401, description = "Bearer token required", body = ErrorEnvelope),
+        (status = 404, description = "Template not found", body = ErrorEnvelope),
+        (status = 500, description = "Internal error", body = ErrorEnvelope)
+    )
+)]
+fn get_template() {}
+
+#[utoipa::path(
+    get, path = "/v0/profiles", tag = "profiles",
+    operation_id = "listProfiles",
+    responses(
+        (status = 200, description = "Available profiles", body = List<ProfileInfo>),
+        (status = 401, description = "Bearer token required", body = ErrorEnvelope),
+        (status = 500, description = "Internal error", body = ErrorEnvelope)
+    )
+)]
+fn list_profiles() {}
+
+#[utoipa::path(
+    get, path = "/v0/profiles/{profile_id}", tag = "profiles",
+    operation_id = "getProfile",
+    params(("profile_id" = String, Path)),
+    responses(
+        (status = 200, description = "Profile metadata", body = ProfileInfo),
+        (status = 400, description = "Invalid profile ID", body = ErrorEnvelope),
+        (status = 401, description = "Bearer token required", body = ErrorEnvelope),
+        (status = 404, description = "Profile not found", body = ErrorEnvelope),
+        (status = 500, description = "Internal error", body = ErrorEnvelope)
+    )
+)]
+fn get_profile() {}
+
+#[utoipa::path(
+    get, path = "/v0/nodes", tag = "nodes",
+    operation_id = "listNodes",
+    responses(
+        (status = 200, description = "Known nodes", body = List<Node>),
+        (status = 401, description = "Bearer token required", body = ErrorEnvelope),
+        (status = 500, description = "Internal error", body = ErrorEnvelope)
+    )
+)]
+fn list_nodes() {}
+
+#[utoipa::path(
+    get, path = "/v0/nodes/{node_id}", tag = "nodes",
+    operation_id = "getNode",
+    params(("node_id" = String, Path)),
+    responses(
+        (status = 200, description = "Node", body = Node),
+        (status = 400, description = "Invalid node ID", body = ErrorEnvelope),
+        (status = 401, description = "Bearer token required", body = ErrorEnvelope),
+        (status = 404, description = "Node not found", body = ErrorEnvelope),
+        (status = 500, description = "Internal error", body = ErrorEnvelope)
+    )
+)]
+fn get_node() {}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn checked_in_openapi_matches_wire_types_and_operations() {
+        let checked_in = include_str!("../../../contracts/runtime-api/v0/openapi.yaml");
+        let generated = super::openapi().to_yaml().unwrap();
+        assert_eq!(
+            checked_in, generated,
+            "regenerate with cargo run --quiet -p pp-api --example export_openapi"
+        );
+    }
+}
