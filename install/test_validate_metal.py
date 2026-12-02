@@ -3,6 +3,7 @@ from pathlib import Path
 import subprocess
 import time
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
 
@@ -64,6 +65,17 @@ class SnapshotRecoveryTests(unittest.TestCase):
         self.assertGreater(restore.kwargs["timeout"], 0)
         self.assertGreater(delete.kwargs["timeout"], restore.kwargs["timeout"])
         self.assertLessEqual(delete.kwargs["timeout"], 35)
+
+
+class DiskCapTests(unittest.TestCase):
+    def test_full_guest_can_have_a_sparse_capped_host_file(self):
+        disk = Path("rootfs.ext4")
+        with patch.object(Path, "stat", return_value=SimpleNamespace(st_size=4 * 1024**3, st_blocks=100)):
+            with patch.object(validator.shutil, "disk_usage", return_value=SimpleNamespace(free=10)):
+                validator.check_disk_cap(disk)
+            with patch.object(validator.shutil, "disk_usage", return_value=SimpleNamespace(free=0)):
+                with self.assertRaises(AssertionError):
+                    validator.check_disk_cap(disk)
 
 
 if __name__ == "__main__":

@@ -248,6 +248,12 @@ def cpu_usage(group):
     return int(dict(row.split() for row in (group / "cpu.stat").read_text().splitlines())["usage_usec"])
 
 
+def check_disk_cap(disk):
+    # Reflink clones may retain holes even when their guest filesystem is full.
+    assert disk.stat().st_size == 4 * 1024**3
+    assert shutil.disk_usage(disk.parent).free > 0
+
+
 def resource_limits(vm, peer, read, operate):
     group = CGROUPS / str(uuid.UUID(vm))
     assert (group / "cpu.max").read_text().split() == ["100000", "100000"]
@@ -284,7 +290,7 @@ def resource_limits(vm, peer, read, operate):
         result, _ = fill.result()
     assert result["exit_code"] != 0 and "No space left on device" in result["stderr"], result
     disk = STATE / "jails" / "firecracker" / str(uuid.UUID(vm)) / "root/rootfs.ext4"
-    assert disk.stat().st_blocks * 512 >= disk.stat().st_size == 4 * 1024**3
+    check_disk_cap(disk)
     _, after_ms = expect(200, call("GET", "/v0/sandboxes", read))
     file_round_trip(peer, operate)
     expect(200, call("POST", vm_path + "/exec", operate, {"argv": ["rm", "-f", "/root/volume-fill"]}))
