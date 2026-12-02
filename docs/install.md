@@ -133,9 +133,18 @@ The bundled guest signals readiness over vsock after it starts listening for
 commands. Images without guest protocol metadata use the health probe for
 compatibility.
 
-To enable snapshot-backed starts, set a workload profile to
-<code>{"mode":"warm"}</code> in its <code>start</code> field and use the
-bundled guest image. The first create boots one private template through
+Profile definitions are immutable once registered. Before the first install,
+set any custom admission limits or start mode in a profile directory and pass
+<code>--profiles-dir</code>. For an installed definition, keep the existing
+file and copy it to a new profile ID before changing fields. Start both
+services with the new profile available and use its new ID in create calls.
+Plan a maintenance window and drain sandboxes using approved deletes before
+restarting the node. Editing a registered definition under its old ID prevents
+the API service from starting.
+
+For a snapshot-backed workload profile, use <code>{"mode":"warm"}</code>
+in its <code>start</code> field and use the bundled guest image. The first
+create boots one private template through
 guest readiness with egress blocked, flushes its disk, and captures the
 template. The node checks the stored Firecracker version and CPU model before
 restoring it into a separate jail with a fresh namespace and TAP device.
