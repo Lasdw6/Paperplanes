@@ -137,7 +137,16 @@ PP_BENCH_PROFILE=agent-dax-r2 pnpm exec tsx packages/benchsdk-runner/dist/bin.js
 
 ## AWS teardown
 
-The runner has terminated. EC2 is completing metal host termination.
-The final regional inventory will be recorded when teardown is verified.
+All AWS CLI calls used the `baselayer` profile. EC2 recorded the
+termination request at `22:35:54 UTC`. The metal host required a
+force-termination retry before its attached resources were released.
+Final inventory at
+`2026-12-02T22:54:34Z` showed zero active instances, non-default VPCs,
+key pairs, launch templates, Elastic IPs and EBS volumes in
+`us-east-1`, `us-east-2` and `us-west-2`. The regional checks
+also found zero benchmark-owned subnets, security groups, route tables,
+internet gateways, network interfaces, network ACLs, security group
+rules, active Spot requests and active fleets.
 
-[Before inventory](compute-sdk-metal-2026-12-02/raw/aws-before.json)
+[Before inventory](compute-sdk-metal-2026-12-02/raw/aws-before.json) ·
+[Final inventory](compute-sdk-metal-2026-12-02/raw/aws-after.json)
