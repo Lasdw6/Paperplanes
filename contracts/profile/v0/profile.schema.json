@@ -1,0 +1,341 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Profile",
+  "type": "object",
+  "properties": {
+    "admission": {
+      "$ref": "#/$defs/Admission"
+    },
+    "egress": {
+      "$ref": "#/$defs/Egress"
+    },
+    "guest": {
+      "$ref": "#/$defs/Guest"
+    },
+    "id": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9-]{0,62}$"
+    },
+    "lifecycle": {
+      "$ref": "#/$defs/Lifecycle"
+    },
+    "readiness": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/ReadinessCheck"
+      }
+    },
+    "resources": {
+      "$ref": "#/$defs/Resources"
+    },
+    "schema_version": {
+      "$ref": "#/$defs/ProfileVersion"
+    },
+    "start": {
+      "$ref": "#/$defs/StartMode"
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "id",
+    "resources",
+    "guest",
+    "start",
+    "lifecycle",
+    "admission",
+    "readiness",
+    "egress"
+  ],
+  "$defs": {
+    "Admission": {
+      "type": "object",
+      "properties": {
+        "launch_concurrency": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 1
+        },
+        "max_per_node": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 1
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "launch_concurrency",
+        "max_per_node"
+      ]
+    },
+    "Egress": {
+      "type": "object",
+      "properties": {
+        "allowlist": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/EgressRule"
+          }
+        },
+        "mode": {
+          "$ref": "#/$defs/EgressMode"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "mode",
+        "allowlist"
+      ]
+    },
+    "EgressMode": {
+      "type": "string",
+      "enum": [
+        "deny_by_default"
+      ]
+    },
+    "EgressRule": {
+      "type": "object",
+      "properties": {
+        "host": {
+          "description": "Exact hostname or IP address.",
+          "type": "string",
+          "minLength": 1
+        },
+        "port": {
+          "description": "Destination TCP port.",
+          "type": "integer",
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 1
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "host",
+        "port"
+      ]
+    },
+    "Guest": {
+      "type": "object",
+      "properties": {
+        "image_ref": {
+          "description": "Image or root filesystem artifact reference.",
+          "type": "string",
+          "minLength": 1
+        },
+        "kernel_args": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "kernel_ref": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "image_ref",
+        "kernel_ref",
+        "kernel_args"
+      ]
+    },
+    "Lifecycle": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "mode": {
+              "type": "string",
+              "const": "delete"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "mode"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "idle_after_seconds": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 1
+            },
+            "mode": {
+              "type": "string",
+              "const": "park_when_idle"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "mode",
+            "idle_after_seconds"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "mode": {
+              "type": "string",
+              "const": "durable"
+            },
+            "store_ref": {
+              "description": "Destination in local object-store configuration.",
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "mode",
+            "store_ref"
+          ]
+        }
+      ]
+    },
+    "ProfileVersion": {
+      "type": "string",
+      "enum": [
+        "v0"
+      ]
+    },
+    "ReadinessCheck": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "guest_agent"
+            },
+            "timeout_ms": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 1
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "timeout_ms"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "http"
+            },
+            "path": {
+              "type": "string",
+              "pattern": "^/"
+            },
+            "port": {
+              "type": "integer",
+              "format": "uint16",
+              "maximum": 65535,
+              "minimum": 1
+            },
+            "timeout_ms": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 1
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "port",
+            "path",
+            "timeout_ms"
+          ]
+        }
+      ]
+    },
+    "Resources": {
+      "type": "object",
+      "properties": {
+        "disk_mb": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 1
+        },
+        "memory_mb": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 1
+        },
+        "shm_mb": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "vcpu": {
+          "type": "integer",
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 1
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "vcpu",
+        "memory_mb",
+        "disk_mb",
+        "shm_mb"
+      ]
+    },
+    "StartMode": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "mode": {
+              "type": "string",
+              "const": "cold"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "mode"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "mode": {
+              "type": "string",
+              "const": "warm_snapshot"
+            },
+            "warm_level": {
+              "$ref": "#/$defs/WarmLevel"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "mode",
+            "warm_level"
+          ]
+        }
+      ]
+    },
+    "WarmLevel": {
+      "oneOf": [
+        {
+          "description": "Capture after guest boot.",
+          "type": "string",
+          "const": "booted"
+        },
+        {
+          "description": "Capture after all readiness checks pass.",
+          "type": "string",
+          "const": "ready"
+        }
+      ]
+    }
+  }
+}

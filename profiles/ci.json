@@ -1,0 +1,11 @@
+{
+  "schema_version": "v0",
+  "id": "ci",
+  "resources": { "vcpu": 2, "memory_mb": 4096, "disk_mb": 16384, "shm_mb": 128 },
+  "guest": { "image_ref": "ci-rootfs", "kernel_ref": "linux-x86_64", "kernel_args": [] },
+  "start": { "mode": "cold" },
+  "lifecycle": { "mode": "delete" },
+  "admission": { "launch_concurrency": 2, "max_per_node": 4 },
+  "readiness": [{ "kind": "guest_agent", "timeout_ms": 30000 }],
+  "egress": { "mode": "deny_by_default", "allowlist": [] }
+}

@@ -1,0 +1,71 @@
+use crate::RuntimeError;
+use axum::{
+    Json,
+    http::{StatusCode, header},
+    response::{IntoResponse, Response},
+};
+use pp_api::{ApiError, ErrorCode, ErrorEnvelope};
+use std::fmt::Display;
+
+pub(crate) struct HttpError {
+    status: StatusCode,
+    code: ErrorCode,
+    message: &'static str,
+}
+
+impl HttpError {
+    pub(crate) fn new(status: StatusCode, code: ErrorCode, message: &'static str) -> Self {
+        Self {
+            status,
+            code,
+            message,
+        }
+    }
+
+    pub(crate) fn bad_request(message: &'static str) -> Self {
+        Self::new(StatusCode::BAD_REQUEST, ErrorCode::BadRequest, message)
+    }
+
+    pub(crate) fn not_found(message: &'static str) -> Self {
+        Self::new(StatusCode::NOT_FOUND, ErrorCode::NotFound, message)
+    }
+
+    pub(crate) fn internal(error: impl Display) -> Self {
+        tracing::error!(%error, "runtime request failed");
+        Self::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            ErrorCode::Internal,
+            "internal error",
+        )
+    }
+}
+
+impl From<RuntimeError> for HttpError {
+    fn from(error: RuntimeError) -> Self {
+        match error {
+            RuntimeError::NotFound(message) => Self::not_found(message),
+            RuntimeError::Conflict(message) => {
+                Self::new(StatusCode::CONFLICT, ErrorCode::Conflict, message)
+            }
+            error => Self::internal(error),
+        }
+    }
+}
+
+impl IntoResponse for HttpError {
+    fn into_response(self) -> Response {
+        let body = ErrorEnvelope {
+            error: ApiError {
+                code: self.code,
+                message: self.message.into(),
+            },
+        };
+        let mut response = (self.status, Json(body)).into_response();
+        if self.status == StatusCode::UNAUTHORIZED {
+            response
+                .headers_mut()
+                .insert(header::WWW_AUTHENTICATE, "Bearer".parse().unwrap());
+        }
+        response
+    }
+}
