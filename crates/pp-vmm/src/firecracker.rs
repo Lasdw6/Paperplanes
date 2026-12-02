@@ -85,7 +85,7 @@ struct Machine {
     process: Mutex<Option<Process>>,
     lifecycle: Mutex<()>,
     guest_operation: Mutex<()>,
-    staging_mib: AtomicU64,
+    reserved_disk_mib: AtomicU64,
 }
 
 struct SnapshotSpace<'a> {
@@ -310,7 +310,7 @@ impl Firecracker {
             process: Mutex::new(None),
             lifecycle: Mutex::new(()),
             guest_operation: Mutex::new(()),
-            staging_mib: AtomicU64::new(requested_disk),
+            reserved_disk_mib: AtomicU64::new(requested_disk),
         });
         if let Err(error) = machine.save() {
             let _ = fs::remove_dir_all(&machine.directory);
@@ -323,12 +323,13 @@ impl Firecracker {
         let staging = CreatePhase::begin(id, "disk_stage");
         let result = machine.stage(snapshot);
         drop(staging);
-        if result.is_ok() {
-            machine.staging_mib.store(0, Ordering::Release);
+        if let Ok(copy_on_write) = result {
+            let promised = if copy_on_write { disk_mib(config) } else { 0 };
+            machine.reserved_disk_mib.store(promised, Ordering::Release);
         }
         drop(lifecycle);
         match result {
-            Ok(()) => Ok(()),
+            Ok(_) => Ok(()),
             Err(error) if error.raw_os_error() == Some(libc::ENOSPC) => {
                 self.destroy(id)?;
                 Err(VmmError::HostCapacity {
@@ -346,14 +347,16 @@ impl Firecracker {
         machines: &HashMap<Uuid, Arc<Machine>>,
         requested: u64,
     ) -> Result<(), VmmError> {
-        let staging = self.snapshot_disk_mib.load(Ordering::Acquire)
+        // Clones retain the full logical budget until deletion. statvfs also
+        // sees any extents already written, so the admission bound is conservative.
+        let reserved = self.snapshot_disk_mib.load(Ordering::Acquire)
             + machines
                 .values()
-                .map(|machine| machine.staging_mib.load(Ordering::Acquire))
+                .map(|machine| machine.reserved_disk_mib.load(Ordering::Acquire))
                 .sum::<u64>();
-        let disk = available_disk_mib(&self.jails, self.limits.disk_reserve_mib, staging)
+        let disk = available_disk_mib(&self.jails, self.limits.disk_reserve_mib, reserved)
             .map_err(driver_error)?;
-        check_capacity("disk", disk, staging, requested)
+        check_capacity("disk", disk, reserved, requested)
     }
 
     fn reserve_snapshot(&self, config: &MachineConfig) -> Result<SnapshotSpace<'_>, VmmError> {
@@ -689,7 +692,7 @@ impl Machine {
         host::remove_cgroup(self.record.id)
     }
 
-    fn stage(&self, snapshot: Option<&Path>) -> io::Result<()> {
+    fn stage(&self, snapshot: Option<&Path>) -> io::Result<bool> {
         let root = self.root();
         fs::create_dir_all(root.join("run"))?;
         chown(root.join("run"), Some(self.uid()), Some(self.uid()))?;
@@ -699,20 +702,25 @@ impl Machine {
         let snapshot_disk = snapshot.map(|dir| dir.join(ROOTFS));
         let rootfs = snapshot_disk.as_deref().unwrap_or(base_image);
         let disk_bytes = u64::from(self.record.config.resources.disk_mb.get()) * MIB;
-        let base = fs::metadata(rootfs)?.len();
+        let image = File::open(rootfs)?;
+        let base = image.metadata()?.len();
         if disk_bytes < base {
             return Err(io::Error::other(
                 "profile disk is smaller than the base image",
             ));
         }
-        output(
-            Command::new("cp")
-                .args(["--reflink=never", "--sparse=always", "--"])
-                .arg(rootfs)
-                .arg(&disk),
-        )?;
-        fs::set_permissions(&disk, fs::Permissions::from_mode(0o600))?;
-        allocate_disk(&OpenOptions::new().write(true).open(&disk)?, disk_bytes)?;
+        let target = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&disk)?;
+        let cloned = host::reflink(&image, &target)?;
+        if cloned {
+            target.set_len(disk_bytes)?;
+        } else {
+            copy_file(rootfs, &disk, "--reflink=never")?;
+            allocate_disk(&target, disk_bytes)?;
+        }
         if disk_bytes > base {
             output(Command::new("resize2fs").arg(&disk))?;
         }
@@ -728,7 +736,7 @@ impl Machine {
                 fs::set_permissions(root.join(name), fs::Permissions::from_mode(0o444))?;
             }
         }
-        Ok(())
+        Ok(cloned)
     }
 
     fn api(
@@ -875,7 +883,13 @@ impl Machine {
             }))?;
             fs::rename(root.join("snapshot-state"), dir.join(VM_STATE))?;
             fs::rename(root.join("snapshot-memory"), dir.join(MEMORY))?;
-            clone_file(&root.join(ROOTFS), &dir.join(ROOTFS))
+            let mode = if self.reserved_disk_mib.load(Ordering::Acquire) == 0 {
+                // Avoid turning a preallocated disk into an unbudgeted clone.
+                "--reflink=never"
+            } else {
+                "--reflink=auto"
+            };
+            copy_file(&root.join(ROOTFS), &dir.join(ROOTFS), mode)
         })();
         if result.is_err() {
             let _ = unlink(&root.join("snapshot-memory"));
@@ -1010,9 +1024,13 @@ fn resolve_asset(directory: &Path, name: &str, extension: &str) -> io::Result<Pa
 }
 
 fn clone_file(from: &Path, to: &Path) -> io::Result<()> {
+    copy_file(from, to, "--reflink=auto")
+}
+
+fn copy_file(from: &Path, to: &Path, reflink: &str) -> io::Result<()> {
     output(
         Command::new("cp")
-            .args(["--reflink=auto", "--sparse=always", "--"])
+            .args([reflink, "--sparse=always", "--"])
             .arg(from)
             .arg(to),
     )

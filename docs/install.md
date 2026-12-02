@@ -47,7 +47,7 @@ printf '[{"scope":"read","sha256":"%s"},{"scope":"operate","sha256":"%s"},{"scop
 
 ## Install and start the services
 
-Mount a separate ext4 filesystem at <code>/var/lib/paperplanes-sandboxes</code>
+Mount a separate XFS filesystem with reflink enabled at <code>/var/lib/paperplanes-sandboxes</code>
 and add its UUID to <code>/etc/fstab</code> so it mounts at boot. Use a
 root-owned mount directory that only root can write. The filesystem must
 allow device nodes inside Firecracker jails. Choose capacity for the sum
@@ -58,13 +58,14 @@ for the ten 4 GiB disks and snapshot tests. SQLite stays under
 
 For a new, blank volume, identify its device with <code>lsblk -f</code>,
 then substitute its actual device path for <code>/dev/DEVICE</code> below.
-Provisioned ext4 filesystems can be mounted directly.
+Existing ext4 filesystems use a copy and preallocation for each sandbox disk.
 
 ~~~bash
-sudo mkfs.ext4 /dev/DEVICE
+sudo apt-get install -y xfsprogs
+sudo mkfs.xfs -m reflink=1 /dev/DEVICE
 sudo mkdir -p /var/lib/paperplanes-sandboxes
 disk_uuid=$(sudo blkid -s UUID -o value /dev/DEVICE)
-printf 'UUID=%s /var/lib/paperplanes-sandboxes ext4 defaults 0 2\n' "$disk_uuid" | sudo tee -a /etc/fstab
+printf 'UUID=%s /var/lib/paperplanes-sandboxes xfs defaults 0 0\n' "$disk_uuid" | sudo tee -a /etc/fstab
 sudo mount /var/lib/paperplanes-sandboxes
 ~~~
 
@@ -109,7 +110,13 @@ are in <code>/etc/paperplanes/profiles</code>.
 Use <code>--sandbox-dir</code> for a different mount path.
 <code>--memory-reserve-mib</code> and <code>--disk-reserve-mib</code> set
 headroom and default to 2048 MiB and 1024 MiB. Admission reserves guest RAM
-plus monitor overhead and preallocates the sandbox's fixed-size disk. A create
+plus monitor overhead and budgets the sandbox's fixed-size disk. On a reflink
+filesystem, the node clones the root filesystem and retains each running
+sandbox's full disk budget for future writes. Keep other writes off the sandbox
+filesystem so the node can enforce its reserve. The installer stages the base
+image on the sandbox volume. To use reflinks for custom images, place their
+root filesystems in <code>base-images</code> on that volume and link them from
+the node's assets directory. A create
 that would consume the headroom returns HTTP 409 <code>capacity_exceeded</code>
 with scope <code>host</code> and the limiting resource's counts in MiB.
 Each sandbox has a cgroup v2 CPU quota matching its vCPUs and a memory limit
@@ -121,6 +128,18 @@ resources and releases the slots. Completed snapshots persist.
 <code>ppr.ignore</code> is reserved for discovery and rejected on create.
 For an upgrade from the loopback-based runtime, drain existing sandboxes
 before running this installer and retain any snapshots you want to migrate.
+
+For any upgrade or reinstall, drain the node using approved sandbox deletes
+and stop the API, node, and node socket before running the installer.
+
+~~~bash
+sudo systemctl stop paperplanes-server paperplanes-node.socket paperplanes-node
+~~~
+
+The installer uses the node's lock while it stages the base image. It
+refuses to stage an image while the node can admit sandboxes or when jail
+directories remain on the sandbox volume. It also reclaims stale installer
+staging files under that lock and starts the services after installation.
 
 The privileged node uses systemd <code>NoNewPrivileges</code>,
 <code>ProtectSystem=strict</code>, and <code>PrivateTmp</code>.

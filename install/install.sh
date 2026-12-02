@@ -95,6 +95,30 @@ if [[ ! -f "$config/runtime-tokens.json" && ! -f "$token_config" ]]; then
     echo "Provide a file of runtime bearer-token hashes with --token-config." >&2
     exit 2
 fi
+
+install -d -m 0755 "$data"
+install -d -m 0700 "$data/node"
+exec {node_lock_fd}<>"$data/node/node.lock"
+if ! flock --nonblock "$node_lock_fd"; then
+    echo "Drain sandboxes and stop the runtime services and node socket before installing." >&2
+    exit 2
+fi
+# The node holds this lock while it can admit work. Check for jails left by a
+# stopped node too, since its disk promises can outlive the service process.
+for directory in "$sandbox_dir/jails" "$sandbox_dir/base-images"; do
+    if [[ -L "$directory" ]]; then
+        echo "Use real jail and base-image directories on the sandbox filesystem." >&2
+        exit 2
+    fi
+done
+if [[ -d "$sandbox_dir/jails" ]]; then
+    existing_jail="$(find "$sandbox_dir/jails" -mindepth 2 -maxdepth 2 -type d -print -quit)"
+    if [[ -n "$existing_jail" ]]; then
+        echo "The sandbox filesystem still has jails. Drain the node before staging a base image." >&2
+        exit 2
+    fi
+fi
+
 packages=(ca-certificates curl e2fsprogs iproute2 jq nftables openssl util-linux)
 if [[ -n "$release" ]]; then
     packages+=(zstd)
@@ -106,7 +130,14 @@ apt-get update -qq
 DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "${packages[@]}"
 
 work="$(mktemp -d)"
-trap 'rm -rf -- "$work"' EXIT
+staged_rootfs=
+cleanup() {
+    if [[ -n "$staged_rootfs" ]]; then rm -f -- "$staged_rootfs"; fi
+    rm -rf -- "$work"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 if ! id paperplanes-build >/dev/null 2>&1; then
     useradd --system --user-group --no-create-home --shell /usr/sbin/nologin paperplanes-build
 fi
@@ -178,7 +209,7 @@ fi
 if ! getent group paperplanes-node >/dev/null; then
     groupadd --system paperplanes-node
 fi
-install -d -m 0755 "$data" "$data/assets"
+install -d -m 0755 "$data" "$data/assets" "$sandbox_dir/base-images"
 install -d -m 0700 "$data/node"
 install -d -m 0750 -o paperplanes -g paperplanes "$data/server"
 install -d -m 0750 -g paperplanes "$config" "$config/profiles"
@@ -186,10 +217,13 @@ install -m 0755 "$bin/paperplanes" /usr/local/bin/paperplanes
 install -m 0755 "$build/release-$version-x86_64/firecracker-$version-x86_64" /usr/local/bin/firecracker
 install -m 0755 "$build/release-$version-x86_64/jailer-$version-x86_64" /usr/local/bin/jailer
 install -m 0644 "$build/vmlinux" "$data/assets/linux-x86_64.vmlinux"
-staged="$(mktemp -- "$data/assets/.rootfs.XXXXXX")"
-cp --reflink=auto --sparse=always -- "$rootfs" "$staged"
-chmod 0444 "$staged"
-mv -T -- "$staged" "$data/assets/agent-rootfs.ext4"
+find "$sandbox_dir/base-images" -maxdepth 1 -type f -uid 0 -name '.rootfs.??????' -delete
+staged_rootfs="$(mktemp -- "$sandbox_dir/base-images/.rootfs.XXXXXX")"
+cp --reflink=auto --sparse=always -- "$rootfs" "$staged_rootfs"
+chmod 0444 "$staged_rootfs"
+mv -T -- "$staged_rootfs" "$sandbox_dir/base-images/agent-rootfs.ext4"
+staged_rootfs=
+ln -sfn -- "$sandbox_dir/base-images/agent-rootfs.ext4" "$data/assets/agent-rootfs.ext4"
 
 if [[ -n "$token_config" ]]; then
     jq -e 'type == "array" and length > 0 and all(.[]; (keys == ["scope","sha256"]) and (.scope | IN("read","operate","admin")) and (.sha256 | test("^[[:xdigit:]]{64}$"))) and ([.[].sha256 | ascii_downcase] | length == (unique | length))' \
@@ -220,4 +254,5 @@ install -m 0644 "$source_dir/install/paperplanes-node.socket" /etc/systemd/syste
 install -m 0644 "$source_dir/install/paperplanes-tmpfiles.conf" /etc/tmpfiles.d/paperplanes.conf
 systemd-tmpfiles --create /etc/tmpfiles.d/paperplanes.conf
 systemctl daemon-reload
+exec {node_lock_fd}>&-
 systemctl enable --now paperplanes-node.socket paperplanes-node.service paperplanes-server.service
