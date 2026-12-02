@@ -1,4 +1,4 @@
-use super::{Firecracker, driver_error, lock_error, unix_time_ns};
+use super::{Firecracker, driver_error, lock_error, retry, unix_time_ns};
 use crate::{CreatePhase, MachineConfig, Snapshot, Vmm, VmmError};
 use pp_guest::{Reply, Request};
 use pp_profile::{Profile, StartMode};
@@ -221,12 +221,17 @@ fn initialize(vmm: &Firecracker, id: Uuid) -> io::Result<()> {
     machine.api("PATCH", "/vm", json!({"state": "Resumed"}))?;
     let mut seed = [0; 32];
     File::open("/dev/urandom")?.read_exact(&mut seed)?;
-    let request = Request::InitializeClone {
-        machine_id: id.simple().to_string(),
-        unix_ns: unix_time_ns()?,
-        seed,
-    };
-    match machine.guest(request, Duration::from_secs(3))? {
+    let machine_id = id.simple().to_string();
+    // The guest's listening socket survives, but Firecracker resets transport.
+    let reply = retry(Duration::from_secs(3), |remaining| {
+        let request = Request::InitializeClone {
+            machine_id: machine_id.clone(),
+            unix_ns: unix_time_ns()?,
+            seed,
+        };
+        machine.guest(request, remaining)
+    })?;
+    match reply {
         Reply::Ok => Ok(()),
         _ => Err(io::Error::other("guest clone initialization failed")),
     }
