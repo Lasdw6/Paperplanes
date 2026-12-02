@@ -82,8 +82,12 @@ fetch rustup "$work/rustup-init"
 chmod 0700 "$work/rustup-init"
 echo "Building static runtime and guest binaries with Rust $rust_toolchain"
 rust_env=("CARGO_HOME=$work/cargo" "RUSTUP_HOME=$work/rustup")
-env "${rust_env[@]}" "$work/rustup-init" -y --no-modify-path --profile minimal +    --default-toolchain "$rust_toolchain" --target "$target"
-env "${rust_env[@]}" CC_x86_64_unknown_linux_musl=musl-gcc +    "$work/cargo/bin/cargo" +"$rust_toolchain" build --locked --release +    --manifest-path "$source_dir/Cargo.toml" --target-dir "$work/target" +    --target "$target" -p paperplanes -p pp-guest
+env "${rust_env[@]}" "$work/rustup-init" -y --no-modify-path --profile minimal \
+    --default-toolchain "$rust_toolchain" --target "$target"
+env "${rust_env[@]}" CC_x86_64_unknown_linux_musl=musl-gcc \
+    "$work/cargo/bin/cargo" +"$rust_toolchain" build --locked --release \
+    --manifest-path "$source_dir/Cargo.toml" --target-dir "$work/target" \
+    --target "$target" -p paperplanes -p pp-guest
 bin="$work/target/$target/release"
 
 fetch firecracker "$work/firecracker.tgz"
