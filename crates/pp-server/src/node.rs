@@ -8,7 +8,7 @@ use axum::{
 use pp_api::NODE_PROTOCOL_VERSION;
 use pp_guest::{Reply as GuestReply, Request as GuestRequest};
 use pp_profile::{Profile, StartMode};
-use pp_vmm::{Capabilities, MachineConfig, Snapshot, Vmm, VmmError};
+use pp_vmm::{Capabilities, CreateCheck, MachineConfig, Snapshot, Vmm, VmmError, create_clock_us};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
@@ -95,6 +95,7 @@ pub struct NodeClient {
     endpoint: String,
     token: String,
     agent: ureq::Agent,
+    create_window: Duration,
 }
 
 impl NodeClient {
@@ -130,7 +131,12 @@ impl NodeClient {
             endpoint,
             token,
             agent,
+            create_window: NODE_REQUEST_TIMEOUT,
         })
+    }
+
+    pub(crate) fn create_deadline_us(&self) -> u64 {
+        create_clock_us() + self.create_window.as_micros() as u64
     }
 
     pub(crate) fn call(&self, request: NodeRequest) -> Result<NodeReply, VmmError> {
@@ -167,23 +173,6 @@ fn node_config() -> ureq::config::Config {
 
 const REQUEST_WINDOW_US: u64 = NODE_REQUEST_TIMEOUT.as_secs() * 1_000_000;
 
-#[cfg(target_os = "linux")]
-fn node_time_us() -> u64 {
-    pp_vmm::monotonic_micros().expect("Linux monotonic clock is available")
-}
-
-#[cfg(not(target_os = "linux"))]
-fn node_time_us() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .expect("node clock is after the Unix epoch")
-        .as_micros() as u64
-}
-
-pub(crate) fn create_deadline_us() -> u64 {
-    node_time_us() + REQUEST_WINDOW_US
-}
-
 #[derive(Default)]
 struct CreateClaims {
     active: HashMap<Uuid, Arc<CreateClaim>>,
@@ -218,7 +207,7 @@ impl ClaimGuard {
         id: Uuid,
         expires_at_us: u64,
     ) -> Result<Self, VmmError> {
-        let now = node_time_us();
+        let now = create_clock_us();
         let mut claims = state.lock().map_err(driver_error)?;
         claims.prune(now);
         if expires_at_us <= now
@@ -291,7 +280,7 @@ async fn handle_node(
     if let NodeRequest::Delete { id } = request.message {
         // Fence a Create that has been sent but has not reached this handler.
         let pending = {
-            let now = node_time_us();
+            let now = create_clock_us();
             let mut creates = state
                 .creates
                 .lock()
@@ -323,7 +312,7 @@ async fn handle_node(
     } = &request.message
     {
         match ClaimGuard::register(&state.creates, *id, *expires_at_us) {
-            Ok(claim) => Some(claim),
+            Ok(claim) => Some((claim, *expires_at_us)),
             Err(error) => return Ok(Json(Envelope::new(reply_for(Err(error))))),
         }
     } else {
@@ -340,11 +329,12 @@ async fn handle_node(
     };
     let reply = tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        let uncancelled = AtomicBool::new(false);
-        let cancelled = claim
+        let check = claim
             .as_ref()
-            .map_or(&uncancelled, |guard| &guard.claim.cancelled);
-        reply_for(apply(state.vmm.as_ref(), request.message, cancelled))
+            .map_or_else(CreateCheck::default, |(guard, deadline)| {
+                CreateCheck::new(&guard.claim.cancelled, *deadline)
+            });
+        reply_for(apply(state.vmm.as_ref(), request.message, check))
     })
     .await
     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
@@ -365,7 +355,7 @@ fn reply_for(result: Result<NodeReply, VmmError>) -> NodeReply {
 pub(crate) fn apply(
     vmm: &dyn Vmm,
     request: NodeRequest,
-    cancelled: &AtomicBool,
+    check: CreateCheck<'_>,
 ) -> Result<NodeReply, VmmError> {
     match request {
         NodeRequest::Describe => return Ok(NodeReply::Capabilities(vmm.capabilities())),
@@ -376,7 +366,7 @@ pub(crate) fn apply(
             });
         }
         NodeRequest::Create { id, profile, .. } => {
-            pp_vmm::check_create_cancelled(cancelled)?;
+            check.check()?;
             profile.validate().map_err(driver_error)?;
             let config = MachineConfig {
                 image: vmm.prepare_image(&profile.guest)?,
@@ -387,7 +377,7 @@ pub(crate) fn apply(
             match profile.start {
                 StartMode::Cold => {}
                 StartMode::Warm { .. } => {
-                    vmm.start_warm(id, &profile.id, &config, cancelled)?;
+                    vmm.start_warm(id, &profile.id, &config, check)?;
                     return Ok(NodeReply::Ok);
                 }
                 StartMode::WarmSnapshot { .. } => {
@@ -397,8 +387,7 @@ pub(crate) fn apply(
                 }
             }
             vmm.create(id, &config)?;
-            pp_vmm::check_create_cancelled(cancelled)?;
-            if let Err(error) = vmm.start(id) {
+            if let Err(error) = vmm.start_checked(id, check) {
                 if let Err(cleanup) = vmm.delete(id) {
                     return Err(VmmError::Driver(format!(
                         "{error}; cleanup failed: {cleanup}"

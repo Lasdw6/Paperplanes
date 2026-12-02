@@ -1,4 +1,4 @@
-use crate::node::{NodeClient, NodeReply, NodeRequest, REMOTE_NODE, apply, create_deadline_us};
+use crate::node::{NodeClient, NodeReply, NodeRequest, REMOTE_NODE, apply};
 use pp_api::{
     CapacityDetails, CapacityScope, CreateSandbox, NODE_PROTOCOL_VERSION, Node, NodeState, Sandbox,
     SandboxState,
@@ -6,11 +6,11 @@ use pp_api::{
 use pp_guest::{Reply, Request};
 use pp_profile::{Profile, ValidationError};
 use pp_store::{Reservation, Store, StoreError};
-use pp_vmm::{CreatePhase, FakeVmm, VmmError, record_exec_phase};
+use pp_vmm::{CreateCheck, CreatePhase, FakeVmm, VmmError, record_exec_phase};
 use std::{
     collections::{HashMap, HashSet},
     num::NonZeroU32,
-    sync::{Arc, Mutex, MutexGuard, Weak, atomic::AtomicBool},
+    sync::{Arc, Mutex, MutexGuard, Weak},
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
 use thiserror::Error;
@@ -59,7 +59,7 @@ impl Backend {
 
     fn call(&self, request: NodeRequest) -> Result<NodeReply, RuntimeError> {
         match self {
-            Self::Fake(vmm) => Ok(apply(vmm, request, &AtomicBool::new(false))?),
+            Self::Fake(vmm) => Ok(apply(vmm, request, CreateCheck::default())?),
             Self::Node(node) => Ok(node.call(request)?),
         }
     }
@@ -132,15 +132,16 @@ impl Runtime {
     }
 
     fn recover(&self) -> Result<(), RuntimeError> {
-        let pending = self.store()?.pending_sandboxes()?;
-        for sandbox in pending {
-            if sandbox.node_id == self.backend.id() && !sandbox.labels.contains_key(PROTECTED_LABEL)
-            {
-                self.backend.delete(sandbox.id)?;
-                self.cancel_reservation(sandbox.id)?;
-            }
-        }
+        // Remote cleanup runs in maintenance. The API can start while the node
+        // is finishing a timed-out launch, with its reservation still counted.
         if matches!(self.backend, Backend::Fake(_)) {
+            let pending = self.store()?.pending_sandboxes()?;
+            for sandbox in pending {
+                if sandbox.node_id == FAKE_NODE && !sandbox.labels.contains_key(PROTECTED_LABEL) {
+                    self.backend.delete(sandbox.id)?;
+                    self.cancel_reservation(sandbox.id)?;
+                }
+            }
             let sandboxes = self.store()?.sandboxes()?;
             for sandbox in sandboxes
                 .into_iter()
@@ -156,7 +157,6 @@ impl Runtime {
                 }
             }
         }
-        self.reconcile_node()?;
         self.purge_keys()
     }
 
@@ -184,35 +184,42 @@ impl Runtime {
             if known.contains(&id) {
                 continue;
             }
-            let lock = self.sandbox_lock(id)?;
-            let Ok(_guard) = lock.try_lock() else {
-                continue;
-            };
-            let orphan = {
-                let store = self.store()?;
-                match store.reservation_result(id)? {
-                    None => true,
-                    Some((sandbox, ready)) => {
-                        ready
-                            && !sandbox.labels.contains_key(PROTECTED_LABEL)
-                            && store.sandbox(id)?.is_some_and(|(_, deleted)| deleted)
-                    }
-                }
-            };
-            if orphan {
-                self.backend.delete(id)?;
-                tracing::warn!(sandbox = %id, "removed orphaned node resources");
+            if let Err(error) = self.reconcile_orphan(id) {
+                tracing::error!(sandbox = %id, %error, "orphan cleanup failed");
             }
         }
         let machines: HashSet<_> = machines.into_iter().collect();
-        for sandbox in active
+        let missing = active
             .iter()
             .filter(|sandbox| !machines.contains(&sandbox.id))
-        {
-            self.reconcile_sandbox(sandbox, false)?;
+            .map(|sandbox| (sandbox, false));
+        for (sandbox, pending) in missing.chain(pending.iter().map(|sandbox| (sandbox, true))) {
+            if let Err(error) = self.reconcile_sandbox(sandbox, pending) {
+                tracing::error!(sandbox = %sandbox.id, %error, "sandbox reconciliation failed");
+            }
         }
-        for sandbox in &pending {
-            self.reconcile_sandbox(sandbox, true)?;
+        Ok(())
+    }
+
+    fn reconcile_orphan(&self, id: Uuid) -> Result<(), RuntimeError> {
+        let lock = self.sandbox_lock(id)?;
+        let Ok(_guard) = lock.try_lock() else {
+            return Ok(());
+        };
+        let orphan = {
+            let store = self.store()?;
+            match store.reservation_result(id)? {
+                None => true,
+                Some((sandbox, ready)) => {
+                    ready
+                        && !sandbox.labels.contains_key(PROTECTED_LABEL)
+                        && store.sandbox(id)?.is_some_and(|(_, deleted)| deleted)
+                }
+            }
+        };
+        if orphan {
+            self.backend.delete(id)?;
+            tracing::warn!(sandbox = %id, "removed orphaned node resources");
         }
         Ok(())
     }
@@ -472,10 +479,14 @@ impl Runtime {
     }
 
     fn start_vm(&self, id: Uuid, profile: Profile) -> Result<(), RuntimeError> {
+        let expires_at_us = match &self.backend {
+            Backend::Node(node) => node.create_deadline_us(),
+            Backend::Fake(_) => 0,
+        };
         let reply = self.backend.call(NodeRequest::Create {
             id,
             profile: Box::new(profile),
-            expires_at_us: create_deadline_us(),
+            expires_at_us,
         })?;
         match reply {
             NodeReply::Ok => Ok(()),

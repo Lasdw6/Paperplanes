@@ -102,11 +102,11 @@ impl Vmm for FakeVmm {
         id: Uuid,
         _profile: &str,
         config: &MachineConfig,
-        cancelled: &std::sync::atomic::AtomicBool,
+        check: crate::CreateCheck<'_>,
     ) -> Result<(), VmmError> {
-        crate::check_create_cancelled(cancelled)?;
+        check.check()?;
         self.create(id, config)?;
-        self.start(id)
+        self.start_checked(id, check)
     }
 
     fn start(&self, id: Uuid) -> Result<(), VmmError> {

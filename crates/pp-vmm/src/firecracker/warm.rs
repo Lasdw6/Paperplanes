@@ -1,5 +1,5 @@
 use super::{Firecracker, MEMORY, SnapshotFiles, VM_STATE, driver_error, lock_error, retry};
-use crate::{CreatePhase, MachineConfig, Snapshot, Vmm, VmmError, check_create_cancelled};
+use crate::{CreateCheck, CreatePhase, MachineConfig, Snapshot, Vmm, VmmError};
 use pp_guest::{Reply, Request};
 use pp_profile::{Profile, StartMode};
 use serde_json::json;
@@ -9,10 +9,7 @@ use std::{
     io::{self, Read},
     os::unix::fs::{MetadataExt, PermissionsExt, chown},
     path::{Path, PathBuf},
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, Mutex, atomic::Ordering},
 };
 use uuid::Uuid;
 
@@ -95,21 +92,23 @@ impl WarmStarts {
         id: Uuid,
         profile: &str,
         config: &MachineConfig,
-        cancelled: &AtomicBool,
+        check: CreateCheck<'_>,
     ) -> Result<(), VmmError> {
         let lookup = CreatePhase::begin(id, "warm_lookup");
         let config = vmm.configure_warm_root(config.clone())?;
         let slot = self.slot(profile)?;
         let mut cache = slot.lock().map_err(lock_error)?;
-        check_create_cancelled(cancelled)?;
-        let base = self.base(vmm, &config, &mut cache)?;
-        check_create_cancelled(cancelled)?;
+        check.check()?;
+        let base = self.base(vmm, &config, &mut cache, check)?;
+        check.check()?;
         let mut adopted = false;
-        while let Some(pooled) = cache.pool.pop() {
+        while let Some(pooled) = cache.pool.last().copied() {
             let mut machines = vmm.machines()?;
+            check.check()?;
             if machines.contains_key(&id) {
                 return Err(VmmError::AlreadyExists(id));
             }
+            cache.pool.pop();
             if let Some(machine) = machines.get(&pooled)
                 && machine.internal.load(Ordering::Acquire)
             {
@@ -125,12 +124,17 @@ impl WarmStarts {
 
         if !adopted {
             vmm.verify_snapshot(&base.directory, &base.snapshot)?;
-            check_create_cancelled(cancelled)?;
-            vmm.restore_at(id, &config, SnapshotFiles::Template(&base.directory), false)?;
+            check.check()?;
+            vmm.restore_at(
+                id,
+                &config,
+                SnapshotFiles::Template(&base.directory),
+                false,
+                check,
+            )?;
         }
-        check_create_cancelled(cancelled)?;
         let _guest_ready = CreatePhase::begin(id, "guest_ready");
-        if let Err(error) = initialize(vmm, id) {
+        if let Err(error) = initialize(vmm, id, check) {
             return Err(vmm.failed_create(id, error));
         }
         Ok(())
@@ -165,11 +169,18 @@ impl WarmStarts {
         })?;
         let slot = self.slot(&profile.id)?;
         let mut cache = slot.lock().map_err(lock_error)?;
-        let base = self.base(vmm, &config, &mut cache)?;
+        let check = CreateCheck::default();
+        let base = self.base(vmm, &config, &mut cache, check)?;
         vmm.verify_snapshot(&base.directory, &base.snapshot)?;
         while cache.pool.len() < usize::from(size) {
             let id = Uuid::new_v4();
-            vmm.restore_at(id, &config, SnapshotFiles::Template(&base.directory), true)?;
+            vmm.restore_at(
+                id,
+                &config,
+                SnapshotFiles::Template(&base.directory),
+                true,
+                check,
+            )?;
             cache.pool.push(id);
         }
         Ok(())
@@ -185,6 +196,7 @@ impl WarmStarts {
         vmm: &Firecracker,
         config: &MachineConfig,
         cache: &mut ProfileCache,
+        check: CreateCheck<'_>,
     ) -> Result<Arc<Base>, VmmError> {
         if config.image.agent_protocol < 2 {
             return Err(VmmError::Driver(
@@ -206,7 +218,7 @@ impl WarmStarts {
         let mut template = config.clone();
         template.egress.allowlist.clear();
         vmm.allocate(id, &template, None, true)?;
-        let result = capture(vmm, id, &self.directory).and_then(|snapshot| {
+        let result = capture(vmm, id, &self.directory, check).and_then(|snapshot| {
             let base = Arc::new(Base {
                 directory: self.directory.join(snapshot.id.to_string()),
                 snapshot,
@@ -235,8 +247,13 @@ impl WarmStarts {
     }
 }
 
-fn capture(vmm: &Firecracker, id: Uuid, directory: &Path) -> Result<Snapshot, VmmError> {
-    vmm.start(id)?;
+fn capture(
+    vmm: &Firecracker,
+    id: Uuid,
+    directory: &Path,
+    check: CreateCheck<'_>,
+) -> Result<Snapshot, VmmError> {
+    vmm.start_checked(id, check)?;
     match vmm.guest(id, Request::SyncForSnapshot)? {
         Reply::Ok => {}
         _ => return Err(VmmError::Driver("guest filesystem sync failed".into())),
@@ -245,9 +262,9 @@ fn capture(vmm: &Firecracker, id: Uuid, directory: &Path) -> Result<Snapshot, Vm
     vmm.capture_snapshot(id, directory)
 }
 
-fn initialize(vmm: &Firecracker, id: Uuid) -> io::Result<()> {
+fn initialize(vmm: &Firecracker, id: Uuid, check: CreateCheck<'_>) -> io::Result<()> {
     let machine = vmm.machine(id).map_err(io::Error::other)?;
-    machine.api("PATCH", "/vm", json!({"state": "Resumed"}))?;
+    machine.api_checked("PATCH", "/vm", json!({"state": "Resumed"}), check)?;
     let mut seed = [0; 32];
     File::open("/dev/urandom")?.read_exact(&mut seed)?;
     let machine_id = id.simple().to_string();

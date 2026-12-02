@@ -12,12 +12,12 @@ use self::{
         check_capacity, memory_mib,
     },
     network::{Network, NetworkSetups, output},
-    socket::{GuestReady, api, guest},
+    socket::{GuestReady, api, guest, open_child_directory, open_directory, unlink_at},
     warm::WarmStarts,
 };
 use crate::{
-    Capabilities, CreatePhase, MachineConfig, PreparedImage, SNAPSHOT_FORMAT_VERSION, Snapshot,
-    SnapshotMetadata, Vmm, VmmError,
+    Capabilities, CreateCheck, CreatePhase, MachineConfig, PreparedImage, SNAPSHOT_FORMAT_VERSION,
+    Snapshot, SnapshotMetadata, Vmm, VmmError,
 };
 use pp_guest::{Reply, Request};
 use pp_profile::{Guest, ReadinessCheck};
@@ -457,7 +457,8 @@ impl Firecracker {
         Ok(())
     }
 
-    fn spawn(&self, machine: &Machine) -> io::Result<()> {
+    fn spawn(&self, machine: &Machine, check: CreateCheck<'_>) -> io::Result<()> {
+        check.check().map_err(io::Error::other)?;
         if !machine.root().is_dir() {
             return Err(io::Error::new(
                 io::ErrorKind::NotFound,
@@ -475,6 +476,7 @@ impl Firecracker {
         {
             let waiting = CreatePhase::begin(machine.record.id, "netns_wait");
             let _slot = self.network_setups.acquire();
+            check.check().map_err(io::Error::other)?;
             drop(waiting);
             let _network = CreatePhase::begin(machine.record.id, "netns_tap_nft");
             if machine.network_started.swap(true, Ordering::Relaxed) {
@@ -483,13 +485,12 @@ impl Firecracker {
             network.create(machine.uid(), &machine.record.config.egress)?;
         }
         let _spawn = CreatePhase::begin(machine.record.id, "jailer_spawn");
+        check.check().map_err(io::Error::other)?;
         let root = machine.root();
-        let root_dir = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
-            .open(root)?;
-        unlink(&root.join("api.sock"))?;
-        unlink(&root.join("run/guest.sock"))?;
+        let root_dir = open_directory(root)?;
+        let run = open_child_directory(&root_dir, c"run")?;
+        unlink_at(&root_dir, c"api.sock")?;
+        unlink_at(&run, c"guest.sock")?;
         let uid = machine.uid().to_string();
         let mut command = Command::new(&self.jailer);
         command
@@ -531,7 +532,10 @@ impl Firecracker {
                 Ok(())
             });
         }
-        *machine.process.lock().map_err(lock_io_error)? = Some(Process::new(command.spawn()?)?);
+        let mut process = machine.process.lock().map_err(lock_io_error)?;
+        check.check().map_err(io::Error::other)?;
+        *process = Some(Process::new(command.spawn()?)?);
+        drop(process);
         machine.wait_api()?;
         // The jailer initially gives Firecracker ownership to create its API socket.
         fchown(&root_dir, Some(0), Some(0))?;
@@ -621,16 +625,22 @@ impl Vmm for Firecracker {
     }
 
     fn start(&self, id: Uuid) -> Result<(), VmmError> {
+        self.start_checked(id, CreateCheck::default())
+    }
+
+    fn start_checked(&self, id: Uuid, check: CreateCheck<'_>) -> Result<(), VmmError> {
         let machine = self.machine(id)?;
         let ready = {
             let _lifecycle = machine.lifecycle.lock().map_err(lock_error)?;
-            self.spawn(&machine).map_err(driver_error)?;
+            self.spawn(&machine, check).map_err(driver_error)?;
             let ready = (machine.record.config.image.agent_protocol >= 1)
                 .then(|| GuestReady::bind(machine.root(), machine.uid()))
                 .transpose()
                 .map_err(driver_error)?;
             let _boot = CreatePhase::begin(id, "firecracker_boot");
-            machine.cold_boot(ready.is_some()).map_err(driver_error)?;
+            machine
+                .cold_boot(ready.is_some(), check)
+                .map_err(driver_error)?;
             ready
         };
         let _guest_ready = CreatePhase::begin(id, "guest_ready");
@@ -645,9 +655,9 @@ impl Vmm for Firecracker {
         id: Uuid,
         profile: &str,
         config: &MachineConfig,
-        cancelled: &AtomicBool,
+        check: CreateCheck<'_>,
     ) -> Result<(), VmmError> {
-        self.warm.launch(self, id, profile, config, cancelled)
+        self.warm.launch(self, id, profile, config, check)
     }
 
     fn pause(&self, id: Uuid) -> Result<(), VmmError> {
@@ -685,7 +695,13 @@ impl Vmm for Firecracker {
     fn restore(&self, id: Uuid, snapshot: &Snapshot) -> Result<(), VmmError> {
         let dir = self.snapshots.join(snapshot.id.to_string());
         let record = self.verify_snapshot(&dir, snapshot)?;
-        self.restore_at(id, &record.config, SnapshotFiles::Manual(&dir), false)
+        self.restore_at(
+            id,
+            &record.config,
+            SnapshotFiles::Manual(&dir),
+            false,
+            CreateCheck::default(),
+        )
     }
 
     fn stop(&self, id: Uuid) -> Result<(), VmmError> {
@@ -848,14 +864,16 @@ impl Firecracker {
         config: &MachineConfig,
         files: SnapshotFiles<'_>,
         internal: bool,
+        check: CreateCheck<'_>,
     ) -> Result<(), VmmError> {
         self.allocate(id, config, Some(files), internal)?;
         let machine = self.machine(id)?;
         let result = (|| -> io::Result<()> {
             let _lifecycle = machine.lifecycle.lock().map_err(lock_io_error)?;
-            self.spawn(&machine)?;
+            self.spawn(&machine, check)?;
             let _restore = CreatePhase::begin(id, "snapshot_load");
-            machine.api(
+            check.check().map_err(io::Error::other)?;
+            machine.api_checked(
                 "PUT",
                 "/snapshot/load",
                 json!({
@@ -863,6 +881,7 @@ impl Firecracker {
                     "mem_backend": {"backend_type": "File", "backend_path": "/memory"},
                     "resume_vm": false,
                 }),
+                check,
             )?;
             Ok(())
         })();
@@ -950,12 +969,23 @@ impl Machine {
         path: &str,
         body: serde_json::Value,
     ) -> io::Result<serde_json::Value> {
+        self.api_checked(method, path, body, CreateCheck::default())
+    }
+
+    fn api_checked(
+        &self,
+        method: &str,
+        path: &str,
+        body: serde_json::Value,
+        check: CreateCheck<'_>,
+    ) -> io::Result<serde_json::Value> {
         api(
             &self.root().join("api.sock"),
             self.uid(),
             method,
             path,
             body,
+            check,
         )
     }
 
@@ -977,7 +1007,7 @@ impl Machine {
         })
     }
 
-    fn cold_boot(&self, notify_ready: bool) -> io::Result<()> {
+    fn cold_boot(&self, notify_ready: bool, check: CreateCheck<'_>) -> io::Result<()> {
         let config = &self.record.config;
         let digest = config.image.rootfs_sha256.as_deref();
         let access = if digest.is_some() { "ro" } else { "rw" };
@@ -1027,7 +1057,12 @@ impl Machine {
             "/vsock",
             json!({"guest_cid": 3, "uds_path": "/run/guest.sock"}),
         )?;
-        self.api("PUT", "/actions", json!({"action_type": "InstanceStart"}))?;
+        self.api_checked(
+            "PUT",
+            "/actions",
+            json!({"action_type": "InstanceStart"}),
+            check,
+        )?;
         Ok(())
     }
 

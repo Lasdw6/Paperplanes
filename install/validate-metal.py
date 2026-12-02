@@ -26,6 +26,7 @@ import uuid
 
 STATE = Path("/var/lib/paperplanes-sandboxes")
 NODE_SOCKET = "/run/paperplanes-node.sock"
+NODE_PROTOCOL_VERSION = "v1"
 CGROUPS = Path("/sys/fs/cgroup/paperplanes-vms")
 DATABASE = "/var/lib/paperplanes/server/runtime.sqlite3"
 LIMIT = 10
@@ -128,7 +129,7 @@ def clock_skew(sandbox, token):
     return skew
 
 
-def node(operation, shared, version="v0", **fields):
+def node(operation, shared, version=NODE_PROTOCOL_VERSION, **fields):
     return call(
         "POST", "/node", shared,
         {"node_protocol_version": version, "message": {"operation": operation, **fields}},
@@ -265,11 +266,11 @@ def validate(tokens):
     read, operate, admin = (tokens[name] for name in ("read", "operate", "admin"))
     shared = Path("/etc/paperplanes/node.token").read_text().strip()
     describe, _ = expect(200, node("describe", shared))
-    assert describe["node_protocol_version"] == "v1"
+    assert describe["node_protocol_version"] == NODE_PROTOCOL_VERSION
     capabilities = describe["message"]["value"]
     assert capabilities["pause"] and capabilities["snapshots"]
-    print(f"Node protocol v0, Firecracker {capabilities['vmm_version']}, CPU {capabilities['cpu_model']}")
-    expect(409, node("describe", shared, version="mismatch"))
+    print(f"Node protocol {NODE_PROTOCOL_VERSION}, Firecracker {capabilities['vmm_version']}, CPU {capabilities['cpu_model']}")
+    expect(409, node("describe", shared, version="v0"))
     expect(401, node("describe", "invalid-validation-token"))
     expect(403, call("POST", "/v0/sandboxes", read, {"profile_id": "agent"}))
     expect(400, call("POST", "/v0/sandboxes", operate, {"profile_id": "agent", "labels": {"ppr.ignore": "true"}}))
@@ -331,6 +332,7 @@ def validate(tokens):
 
     snapshot = None
     restored = None
+    server_stopped = False
     try:
         expect(200, call("POST", path + "/pause", operate))
         reply, _ = expect(200, node("snapshot", shared, id=first_id))
@@ -338,6 +340,10 @@ def validate(tokens):
         snapshot = reply["message"]["value"]
         expect(204, call("DELETE", path, admin))
         time.sleep(1.1)
+        # This driver-level restore has no SQLite reservation. Exercise it
+        # against the isolated node while server reconciliation is stopped.
+        subprocess.run(["systemctl", "stop", "paperplanes-server.service"], check=True)
+        server_stopped = True
         restored = str(uuid.uuid4())
         incompatible = json.loads(json.dumps(snapshot))
         incompatible["metadata"]["cpu_model"] = "compatibility-check"
@@ -357,11 +363,16 @@ def validate(tokens):
         assert reply["message"]["value"] == {"status": "file", "value": "AHBoYXNlLTENCv8="}, reply
         print(f"Full snapshot restored with its private disk and guest clock skew={skew:.6f} s. CPU mismatch rejected.")
     finally:
-        if restored:
-            reply, _ = expect(200, node("delete", shared, id=restored))
-            assert reply["message"]["result"] == "ok", reply
-        if snapshot:
-            shutil.rmtree(STATE / "snapshots" / str(uuid.UUID(snapshot["id"])))
+        try:
+            if restored:
+                reply, _ = expect(200, node("delete", shared, id=restored))
+                assert reply["message"]["result"] == "ok", reply
+            if snapshot:
+                shutil.rmtree(STATE / "snapshots" / str(uuid.UUID(snapshot["id"])))
+        finally:
+            if server_stopped:
+                subprocess.run(["systemctl", "start", "paperplanes-server.service"], check=True)
+                await_health()
 
     blocked, peer = [vm["id"] for _, vm, _ in winners[1:3]]
     resource_limits(blocked, peer, read, operate)

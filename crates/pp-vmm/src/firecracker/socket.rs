@@ -1,12 +1,13 @@
-use crate::record_exec_phase;
+use crate::{CreateCheck, record_exec_phase};
 use pp_guest::{Reply, Request};
 use serde_json::Value;
 use std::{
-    fs,
+    ffi::{CStr, CString},
+    fs::{self, File},
     io::{self, BufRead, BufReader, Read, Write},
     mem,
     os::{
-        fd::{AsRawFd, OwnedFd},
+        fd::{AsRawFd, FromRawFd, OwnedFd},
         unix::{
             fs::{MetadataExt, OpenOptionsExt, PermissionsExt, chown},
             net::{UnixListener, UnixStream},
@@ -20,42 +21,52 @@ use uuid::Uuid;
 
 pub struct GuestReady {
     listener: UnixListener,
-    path: PathBuf,
+    directory: File,
+    name: CString,
 }
 
 impl GuestReady {
     pub fn bind(root: &Path, uid: u32) -> io::Result<Self> {
-        let name = format!("guest.sock_{}", pp_guest::READY_PORT);
-        let dir = fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
-            .open(root)?;
+        let name = CString::new(format!("guest.sock_{}", pp_guest::READY_PORT))?;
+        let dir = open_directory(root)?;
         let metadata = dir.metadata()?;
         if metadata.uid() != unsafe { libc::geteuid() } || metadata.mode() & 0o022 != 0 {
             return Err(io::Error::other(
                 "readiness socket staging directory is writable by the jail",
             ));
         }
-        let root_fd = PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()));
-        let run = fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
-            .open(root_fd.join("run"))?;
-        let staging = root_fd.join(".guest-ready");
-        super::unlink(&staging)?;
+        let run = open_child_directory(&dir, c"run")?;
+        let staging = fd_path(&dir).join(".guest-ready");
+        unlink_at(&dir, c".guest-ready")?;
         // Use the trusted directory for metadata changes, then publish the socket
         // by renaming it. A jail-owned entry at the destination is replaced as-is.
-        let mut ready = Self {
-            listener: UnixListener::bind(&staging)?,
-            path: staging,
-        };
-        fs::set_permissions(&ready.path, fs::Permissions::from_mode(0o600))?;
-        chown(&ready.path, Some(uid), None)?;
-        ready.listener.set_nonblocking(true)?;
-        let target = PathBuf::from(format!("/proc/self/fd/{}", run.as_raw_fd())).join(&name);
-        fs::rename(&ready.path, target)?;
-        ready.path = root.join("run").join(name);
-        Ok(ready)
+        let listener = UnixListener::bind(&staging)?;
+        let publish = (|| -> io::Result<()> {
+            fs::set_permissions(&staging, fs::Permissions::from_mode(0o600))?;
+            chown(&staging, Some(uid), None)?;
+            listener.set_nonblocking(true)?;
+            if unsafe {
+                libc::renameat(
+                    dir.as_raw_fd(),
+                    c".guest-ready".as_ptr(),
+                    run.as_raw_fd(),
+                    name.as_ptr(),
+                )
+            } < 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        })();
+        if let Err(error) = publish {
+            let _ = unlink_at(&dir, c".guest-ready");
+            return Err(error);
+        }
+        Ok(Self {
+            listener,
+            directory: run,
+            name,
+        })
     }
 
     pub fn wait(&self, pidfd: &OwnedFd, uid: u32, timeout: Duration) -> io::Result<()> {
@@ -102,27 +113,67 @@ impl GuestReady {
 
 impl Drop for GuestReady {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
+        let _ = unlink_at(&self.directory, &self.name);
     }
 }
 
-pub fn api(socket: &Path, uid: u32, method: &str, path: &str, body: Value) -> io::Result<Value> {
+fn fd_path(dir: &File) -> PathBuf {
+    PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()))
+}
+
+pub(super) fn open_directory(path: &Path) -> io::Result<File> {
+    fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(path)
+}
+
+pub(super) fn open_child_directory(dir: &File, name: &CStr) -> io::Result<File> {
+    let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    let fd = unsafe { libc::openat(dir.as_raw_fd(), name.as_ptr(), flags) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(unsafe { File::from_raw_fd(fd) })
+}
+
+pub(super) fn unlink_at(dir: &File, name: &CStr) -> io::Result<()> {
+    if unsafe { libc::unlinkat(dir.as_raw_fd(), name.as_ptr(), 0) } < 0 {
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::NotFound {
+            return Err(error);
+        }
+    }
+    Ok(())
+}
+
+pub fn api(
+    socket: &Path,
+    uid: u32,
+    method: &str,
+    path: &str,
+    body: Value,
+    check: CreateCheck<'_>,
+) -> io::Result<Value> {
     let mut socket = connect(socket, uid, Duration::from_secs(30))?;
     let body = if body.is_null() {
         Vec::new()
     } else {
         serde_json::to_vec(&body)?
     };
-    write!(socket, "{method} {path} HTTP/1.1\r\nHost: localhost\r\n")?;
+    let mut request = Vec::with_capacity(128 + body.len());
+    write!(request, "{method} {path} HTTP/1.1\r\nHost: localhost\r\n")?;
     if !body.is_empty() {
         write!(
-            socket,
+            request,
             "Content-Type: application/json\r\nContent-Length: {}\r\n",
             body.len()
         )?;
     }
-    socket.write_all(b"\r\n")?;
-    socket.write_all(&body)?;
+    request.extend_from_slice(b"\r\n");
+    request.extend_from_slice(&body);
+    check.check().map_err(io::Error::other)?;
+    socket.write_all(&request)?;
     let mut reader = BufReader::new(socket);
     let status = line(&mut reader)?;
     let code = status
@@ -323,6 +374,63 @@ mod tests {
         drop(ready);
         assert!(!socket.exists());
         assert!(!jail.path().join(".guest-ready").exists());
+    }
+
+    #[test]
+    fn readiness_socket_rejects_a_symlinked_socket_directory() {
+        let jail = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        symlink(outside.path(), jail.path().join("run")).unwrap();
+        assert!(GuestReady::bind(jail.path(), unsafe { libc::geteuid() }).is_err());
+        assert!(fs::read_dir(outside.path()).unwrap().next().is_none());
+    }
+
+    #[test]
+    fn readiness_cleanup_uses_the_original_directory_even_if_its_path_changes() {
+        let jail = tempfile::tempdir().unwrap();
+        let run = jail.path().join("run");
+        let moved = jail.path().join("moved");
+        let name = format!("guest.sock_{}", pp_guest::READY_PORT);
+        fs::create_dir(&run).unwrap();
+        let ready = GuestReady::bind(jail.path(), unsafe { libc::geteuid() }).unwrap();
+        fs::rename(&run, &moved).unwrap();
+        fs::create_dir(&run).unwrap();
+        fs::write(run.join(&name), b"replacement").unwrap();
+        drop(ready);
+        assert!(!moved.join(&name).exists());
+        assert_eq!(fs::read(run.join(&name)).unwrap(), b"replacement");
+    }
+
+    #[test]
+    fn expired_firecracker_launch_writes_no_request() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("api.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let cancelled = std::sync::atomic::AtomicBool::new(false);
+        for (method, endpoint, request) in [
+            (
+                "PUT",
+                "/actions",
+                serde_json::json!({"action_type": "InstanceStart"}),
+            ),
+            ("PATCH", "/vm", serde_json::json!({"state": "Resumed"})),
+        ] {
+            let error = api(
+                &path,
+                unsafe { libc::geteuid() },
+                method,
+                endpoint,
+                request,
+                CreateCheck::new(&cancelled, crate::create_clock_us()),
+            )
+            .unwrap_err();
+            assert!(error.to_string().contains("deadline expired"));
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(1)))
+                .unwrap();
+            assert_eq!(stream.read(&mut [0]).unwrap(), 0);
+        }
     }
 
     #[test]

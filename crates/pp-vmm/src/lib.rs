@@ -67,7 +67,7 @@ pub fn record_exec_phase(sandbox: Uuid, phase: &'static str, elapsed: Duration) 
 }
 
 #[cfg(target_os = "linux")]
-pub fn monotonic_micros() -> Option<u64> {
+fn monotonic_micros() -> Option<u64> {
     let mut time = libc::timespec {
         tv_sec: 0,
         tv_nsec: 0,
@@ -154,12 +154,16 @@ pub trait Vmm: Send + Sync {
     fn prepare_image(&self, guest: &Guest) -> Result<PreparedImage, VmmError>;
     fn create(&self, id: Uuid, config: &MachineConfig) -> Result<(), VmmError>;
     fn start(&self, id: Uuid) -> Result<(), VmmError>;
+    fn start_checked(&self, id: Uuid, check: CreateCheck<'_>) -> Result<(), VmmError> {
+        check.check()?;
+        self.start(id)
+    }
     fn start_warm(
         &self,
         _id: Uuid,
         _profile: &str,
         _config: &MachineConfig,
-        _cancelled: &AtomicBool,
+        _check: CreateCheck<'_>,
     ) -> Result<(), VmmError> {
         Err(VmmError::Driver(
             "warm starts are unavailable on this node".into(),
@@ -192,9 +196,49 @@ pub trait Vmm: Send + Sync {
     }
 }
 
-pub fn check_create_cancelled(cancelled: &AtomicBool) -> Result<(), VmmError> {
-    if cancelled.load(Ordering::Acquire) {
-        return Err(VmmError::Driver("sandbox create was cancelled".into()));
+/// Launch authorization shared by the API and node on the same host.
+#[derive(Clone, Copy, Default)]
+pub struct CreateCheck<'a> {
+    cancelled: Option<&'a AtomicBool>,
+    expires_at_us: Option<u64>,
+}
+
+impl<'a> CreateCheck<'a> {
+    pub fn new(cancelled: &'a AtomicBool, expires_at_us: u64) -> Self {
+        Self {
+            cancelled: Some(cancelled),
+            expires_at_us: Some(expires_at_us),
+        }
     }
-    Ok(())
+
+    pub fn is_cancelled(self) -> bool {
+        self.cancelled
+            .is_some_and(|flag| flag.load(Ordering::Acquire))
+    }
+
+    pub fn check(self) -> Result<(), VmmError> {
+        if self.is_cancelled() {
+            return Err(VmmError::Driver("sandbox create was cancelled".into()));
+        }
+        if self
+            .expires_at_us
+            .is_some_and(|deadline| deadline <= create_clock_us())
+        {
+            return Err(VmmError::Driver("sandbox create deadline expired".into()));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub fn create_clock_us() -> u64 {
+    monotonic_micros().expect("Linux monotonic clock is available")
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn create_clock_us() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("development node clock is after the Unix epoch")
+        .as_micros() as u64
 }

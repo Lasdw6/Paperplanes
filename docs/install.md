@@ -169,7 +169,8 @@ the clones prepared so far available.
 
 If the node restarts, it discards running and starting VMs, cleans up their
 resources and releases the slots. Completed snapshots persist.
-If an individual create times out, its reservation remains in SQLite until
+The node checks the create deadline before a new boot, warm resume, or pool
+adoption. If a create times out, its reservation remains in SQLite until
 the node joins the create and confirms resource cleanup. The server retries
 unacknowledged cleanup and reconciles node resources against SQLite.
 <code>ppr.ignore</code> is reserved for discovery and rejected on create.
