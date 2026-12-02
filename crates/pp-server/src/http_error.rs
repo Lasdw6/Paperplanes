@@ -4,13 +4,15 @@ use axum::{
     http::{StatusCode, header},
     response::{IntoResponse, Response},
 };
-use pp_api::{ApiError, ErrorCode, ErrorEnvelope};
+use pp_api::{ApiError, CapacityDetails, ErrorCode, ErrorEnvelope};
+use pp_vmm::VmmError;
 use std::fmt::Display;
 
 pub(crate) struct HttpError {
     status: StatusCode,
     code: ErrorCode,
     message: &'static str,
+    details: Option<CapacityDetails>,
 }
 
 impl HttpError {
@@ -19,6 +21,7 @@ impl HttpError {
             status,
             code,
             message,
+            details: None,
         }
     }
 
@@ -44,9 +47,26 @@ impl From<RuntimeError> for HttpError {
     fn from(error: RuntimeError) -> Self {
         match error {
             RuntimeError::NotFound(message) => Self::not_found(message),
+            RuntimeError::BadRequest(message) => Self::bad_request(message),
             RuntimeError::Conflict(message) => {
                 Self::new(StatusCode::CONFLICT, ErrorCode::Conflict, message)
             }
+            RuntimeError::Capacity(details) => Self {
+                status: StatusCode::CONFLICT,
+                code: ErrorCode::CapacityExceeded,
+                message: "sandbox capacity reached",
+                details: Some(details),
+            },
+            RuntimeError::Driver(VmmError::GuestUnavailable) => Self::new(
+                StatusCode::NOT_IMPLEMENTED,
+                ErrorCode::NotImplemented,
+                "guest operations are unavailable",
+            ),
+            RuntimeError::Driver(VmmError::GuestBusy) => Self::new(
+                StatusCode::CONFLICT,
+                ErrorCode::Conflict,
+                "sandbox already has an active guest operation or guest workers are busy",
+            ),
             error => Self::internal(error),
         }
     }
@@ -58,6 +78,7 @@ impl IntoResponse for HttpError {
             error: ApiError {
                 code: self.code,
                 message: self.message.into(),
+                details: self.details,
             },
         };
         let mut response = (self.status, Json(body)).into_response();

@@ -13,23 +13,27 @@ use uuid::Uuid;
 
 pub const SNAPSHOT_FORMAT_VERSION: &str = "v0";
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct Capabilities {
     pub pause: bool,
     pub snapshots: bool,
+    pub vmm_version: String,
+    pub cpu_model: String,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct PreparedImage {
     pub image_ref: String,
     pub kernel_ref: String,
     pub kernel_args: Vec<String>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct MachineConfig {
     pub image: PreparedImage,
     pub resources: Resources,
+    pub egress: pp_profile::Egress,
+    pub readiness: Vec<pp_profile::ReadinessCheck>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -58,21 +62,45 @@ pub enum VmmError {
     SnapshotNotFound(Uuid),
     #[error("snapshot {0} is incompatible with this driver")]
     IncompatibleSnapshot(Uuid),
+    #[error("guest operations are unavailable")]
+    GuestUnavailable,
+    #[error("sandbox already has an active guest operation")]
+    GuestBusy,
+    #[error("host {resource} capacity reached")]
+    HostCapacity {
+        resource: &'static str,
+        limit: u32,
+        current: u32,
+    },
     #[error("{0}")]
     Driver(String),
 }
 
-pub trait Vmm: Send {
+pub trait Vmm: Send + Sync {
     fn capabilities(&self) -> Capabilities;
-    fn prepare_image(&mut self, guest: &Guest) -> Result<PreparedImage, VmmError>;
-    fn create(&mut self, id: Uuid, config: &MachineConfig) -> Result<(), VmmError>;
-    fn start(&mut self, id: Uuid) -> Result<(), VmmError>;
-    fn pause(&mut self, id: Uuid) -> Result<(), VmmError>;
-    fn resume(&mut self, id: Uuid) -> Result<(), VmmError>;
+    fn prepare_image(&self, guest: &Guest) -> Result<PreparedImage, VmmError>;
+    fn create(&self, id: Uuid, config: &MachineConfig) -> Result<(), VmmError>;
+    fn start(&self, id: Uuid) -> Result<(), VmmError>;
+    fn pause(&self, id: Uuid) -> Result<(), VmmError>;
+    fn resume(&self, id: Uuid) -> Result<(), VmmError>;
     /// Takes a snapshot while the VM is paused.
-    fn snapshot(&mut self, id: Uuid) -> Result<Snapshot, VmmError>;
+    fn snapshot(&self, id: Uuid) -> Result<Snapshot, VmmError>;
     /// Restores a snapshot as a paused VM.
-    fn restore(&mut self, id: Uuid, snapshot: &Snapshot) -> Result<(), VmmError>;
-    fn stop(&mut self, id: Uuid) -> Result<(), VmmError>;
-    fn destroy(&mut self, id: Uuid) -> Result<(), VmmError>;
+    fn restore(&self, id: Uuid, snapshot: &Snapshot) -> Result<(), VmmError>;
+    fn stop(&self, id: Uuid) -> Result<(), VmmError>;
+    fn destroy(&self, id: Uuid) -> Result<(), VmmError>;
+    fn delete(&self, id: Uuid) -> Result<(), VmmError> {
+        match self.stop(id) {
+            Ok(()) | Err(VmmError::NotFound(_)) => {}
+            Err(error) => return Err(error),
+        }
+        match self.destroy(id) {
+            Ok(()) | Err(VmmError::NotFound(_)) => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
+    fn inventory(&self) -> Result<Vec<Uuid>, VmmError>;
+    fn guest(&self, _id: Uuid, _request: pp_guest::Request) -> Result<pp_guest::Reply, VmmError> {
+        Err(VmmError::GuestUnavailable)
+    }
 }

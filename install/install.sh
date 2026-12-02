@@ -1,0 +1,221 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+
+usage() {
+    echo "Usage: $0 [--token-config HASHES.json] [--max-sandboxes LIMIT] [--profiles-dir DIRECTORY] [--rootfs IMAGE] [--sandbox-dir DIRECTORY] [--memory-reserve-mib MIB] [--disk-reserve-mib MIB] [--release vVERSION]"
+}
+
+rootfs=
+token_config=
+profiles_dir=
+max_sandboxes=64
+sandbox_dir=
+memory_reserve=
+disk_reserve=
+release=
+while (( $# )); do
+    case "$1" in
+        --rootfs|--token-config|--max-sandboxes|--profiles-dir|--sandbox-dir|--memory-reserve-mib|--disk-reserve-mib|--release)
+            if (( $# < 2 )); then usage >&2; exit 2; fi
+            case "$1" in
+                --rootfs) rootfs="$2" ;;
+                --token-config) token_config="$2" ;;
+                --max-sandboxes) max_sandboxes="$2" ;;
+                --profiles-dir) profiles_dir="$2" ;;
+                --sandbox-dir) sandbox_dir="$2" ;;
+                --memory-reserve-mib) memory_reserve="$2" ;;
+                --disk-reserve-mib) disk_reserve="$2" ;;
+                --release) release="$2" ;;
+            esac
+            shift 2 ;;
+        --help) usage; exit 0 ;;
+        *) usage >&2; exit 2 ;;
+    esac
+done
+
+if [[ $EUID -ne 0 ]]; then echo "Run the installer as root." >&2; exit 1; fi
+if [[ "$(uname -s):$(uname -m)" != Linux:x86_64 || ! -c /dev/kvm ]]; then
+    echo "An x86-64 Linux host with usable /dev/kvm is required. Use AWS bare metal or Hetzner dedicated. Hetzner Cloud and other hosts without KVM are unsupported." >&2
+    exit 1
+fi
+if ! python3 - <<'PY'
+import fcntl
+import os
+with open("/dev/kvm", "rb+", buffering=0) as kvm:
+    if fcntl.ioctl(kvm, 0xAE00, 0) != 12:
+        raise SystemExit("unexpected KVM API version")
+    os.close(fcntl.ioctl(kvm, 0xAE01, 0))
+PY
+then
+    echo "KVM preflight failed. Check /dev/kvm access and CPU virtualization support." >&2
+    exit 1
+fi
+if [[ ! "$max_sandboxes" =~ ^[1-9][0-9]{0,9}$ ]] || (( max_sandboxes > 4294967295 )); then
+    echo "The sandbox limit must be a positive 32-bit integer." >&2
+    exit 2
+fi
+
+source_dir="$(dirname -- "$(dirname -- "$(realpath -- "$0")")")"
+manifest="$source_dir/images/manifest.json"
+profiles_dir="${profiles_dir:-$source_dir/profiles}"
+config=/etc/paperplanes
+data=/var/lib/paperplanes
+previous() {
+    if [[ -f "$config/node.env" ]]; then sed -n "s/^$1=//p" "$config/node.env"; fi
+}
+sandbox_dir="${sandbox_dir:-$(previous SANDBOX_DIR)}"
+sandbox_dir="${sandbox_dir:-/var/lib/paperplanes-sandboxes}"
+memory_reserve="${memory_reserve:-$(previous MEMORY_RESERVE_MIB)}"
+memory_reserve="${memory_reserve:-2048}"
+disk_reserve="${disk_reserve:-$(previous DISK_RESERVE_MIB)}"
+disk_reserve="${disk_reserve:-1024}"
+if [[ ! "$sandbox_dir" =~ ^/[a-zA-Z0-9_./-]+$ || ! -d "$sandbox_dir" ||
+      ! "$memory_reserve" =~ ^[0-9]{1,9}$ || ! "$disk_reserve" =~ ^[0-9]{1,9}$ ||
+      ( -n "$release" && ! "$release" =~ ^v[0-9][0-9A-Za-z.-]*$ ) ]]; then
+    echo "Provide an existing absolute sandbox directory, numeric reserves in MiB, and a v* tag for release installs." >&2
+    exit 2
+fi
+sandbox_dir="$(realpath -- "$sandbox_dir")"
+if [[ ! "$sandbox_dir" =~ ^/[a-zA-Z0-9_./-]+$ || "$(stat -c %u "$sandbox_dir")" != 0 ||
+      "$(stat -c %d "$sandbox_dir")" == "$(stat -c %d "$data/server" 2>/dev/null || stat -c %d /var/lib)" ]]; then
+    echo "Mount a root-owned sandbox directory on a filesystem separate from SQLite." >&2
+    exit 2
+fi
+if [[ -d "$data/node/jails/firecracker" ]] &&
+   [[ -n "$(find "$data/node/jails/firecracker" -mindepth 1 -maxdepth 1 -print -quit)" ]]; then
+    echo "Remove active sandboxes with the previous runtime before upgrading." >&2
+    exit 2
+fi
+if [[ ! -f "$source_dir/Cargo.lock" || ! -d "$profiles_dir" || ( -n "$rootfs" && ! -f "$rootfs" ) ]]; then
+    echo "Run the installer from a complete source checkout and provide existing profile and image paths." >&2
+    exit 2
+fi
+if [[ ! -f "$config/runtime-tokens.json" && ! -f "$token_config" ]]; then
+    echo "Provide a file of runtime bearer-token hashes with --token-config." >&2
+    exit 2
+fi
+packages=(ca-certificates curl e2fsprogs iproute2 jq nftables openssl util-linux)
+if [[ -n "$release" ]]; then
+    packages+=(zstd)
+else
+    packages+=(build-essential musl-tools)
+    if [[ -z "$rootfs" ]]; then packages+=(skopeo umoci); fi
+fi
+apt-get update -qq
+DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "${packages[@]}"
+
+work="$(mktemp -d)"
+trap 'rm -rf -- "$work"' EXIT
+if ! id paperplanes-build >/dev/null 2>&1; then
+    useradd --system --user-group --no-create-home --shell /usr/sbin/nologin paperplanes-build
+fi
+chmod 0711 "$work"
+build="$work/build"
+install -d -m 0700 -o paperplanes-build -g paperplanes-build "$build"
+as_builder() (
+    cd "$build"
+    runuser -u paperplanes-build -- env -i HOME="$build" PATH=/usr/bin:/bin "$@"
+)
+fetch() {
+    local part="$1" path="$2" url sum
+    url="$(jq -er ".$part.url" "$manifest")"
+    sum="$(jq -er ".$part.sha256" "$manifest")"
+    as_builder curl -fsSL --retry 3 --proto '=https' "$url" -o "$path"
+    printf '%s  %s\n' "$sum" "$path" | sha256sum --check --status
+}
+version="$(jq -er .firecracker.version "$manifest")"
+fetch firecracker "$build/firecracker.tgz"
+as_builder tar -xzf "$build/firecracker.tgz" -C "$build"
+if [[ -n "$release" ]]; then
+    bin="$build"
+    release_url="https://github.com/Lasdw6/Paperplanes/releases/download/$release"
+    files=(paperplanes pp-guest vmlinux rootfs.ext4.zst)
+    for file in SHA256SUMS "${files[@]}"; do
+        as_builder curl -fsSL --retry 3 --proto '=https' "$release_url/$file" -o "$build/$file"
+    done
+    for file in "${files[@]}"; do
+        awk -v file="$file" '$2 == file {print; n++} END {if (n != 1) exit 1}' "$build/SHA256SUMS" |
+            as_builder sha256sum --check --strict --status -
+    done
+    if [[ -z "$rootfs" ]]; then
+        as_builder zstd --decompress --no-progress -o "$build/rootfs.ext4" "$build/rootfs.ext4.zst"
+        rootfs="$build/rootfs.ext4"
+    fi
+else
+    rust_toolchain="$(jq -er .rustup.toolchain "$manifest")"
+    target=x86_64-unknown-linux-musl
+    fetch rustup "$build/rustup-init"
+    chmod 0700 "$build/rustup-init"
+    mkdir "$build/source"
+    cp -R -- "$source_dir/Cargo.toml" "$source_dir/Cargo.lock" "$source_dir/rust-toolchain.toml" \
+        "$source_dir/crates" "$source_dir/profiles" "$build/source"
+    chown -R paperplanes-build:paperplanes-build "$build/source"
+    echo "Building static runtime and guest binaries with Rust $rust_toolchain"
+    builder_home="$(getent passwd paperplanes-build | cut -d: -f6)"
+    rust_env=("HOME=$builder_home" "CARGO_HOME=$build/cargo" "RUSTUP_HOME=$build/rustup")
+    as_builder env "${rust_env[@]}" "$build/rustup-init" -y --no-modify-path --profile minimal \
+        --default-toolchain "$rust_toolchain" --target "$target"
+    as_builder env "${rust_env[@]}" CC_x86_64_unknown_linux_musl=musl-gcc \
+        "$build/cargo/bin/cargo" +"$rust_toolchain" build --locked --release \
+        --manifest-path "$build/source/Cargo.toml" --target-dir "$build/target" \
+        --target "$target" -p paperplanes -p pp-guest
+    bin="$build/target/$target/release"
+    fetch kernel "$build/vmlinux"
+    if [[ -z "$rootfs" ]]; then
+        image="$(jq -er .rootfs.oci "$manifest")"
+        as_builder skopeo --override-os linux --override-arch amd64 copy "docker://$image" "oci:$build/image:rootfs"
+        PAPERPLANES_OCI_LAYOUT="$build/image" bash "$source_dir/images/build-rootfs.sh" "$bin/pp-guest" "$work/rootfs.ext4"
+        rootfs="$work/rootfs.ext4"
+    fi
+fi
+
+if ! id paperplanes >/dev/null 2>&1; then
+    useradd --system --user-group --no-create-home --shell /usr/sbin/nologin paperplanes
+fi
+if ! getent group paperplanes-node >/dev/null; then
+    groupadd --system paperplanes-node
+fi
+install -d -m 0755 "$data" "$data/assets"
+install -d -m 0700 "$data/node"
+install -d -m 0750 -o paperplanes -g paperplanes "$data/server"
+install -d -m 0750 -g paperplanes "$config" "$config/profiles"
+install -m 0755 "$bin/paperplanes" /usr/local/bin/paperplanes
+install -m 0755 "$build/release-$version-x86_64/firecracker-$version-x86_64" /usr/local/bin/firecracker
+install -m 0755 "$build/release-$version-x86_64/jailer-$version-x86_64" /usr/local/bin/jailer
+install -m 0644 "$build/vmlinux" "$data/assets/linux-x86_64.vmlinux"
+staged="$(mktemp -- "$data/assets/.rootfs.XXXXXX")"
+cp --reflink=auto --sparse=always -- "$rootfs" "$staged"
+chmod 0444 "$staged"
+mv -T -- "$staged" "$data/assets/agent-rootfs.ext4"
+
+if [[ -n "$token_config" ]]; then
+    jq -e 'type == "array" and length > 0 and all(.[]; (keys == ["scope","sha256"]) and (.scope | IN("read","operate","admin")) and (.sha256 | test("^[[:xdigit:]]{64}$"))) and ([.[].sha256 | ascii_downcase] | length == (unique | length))' \
+        "$token_config" >/dev/null
+    install -m 0640 -g paperplanes "$token_config" "$config/runtime-tokens.json"
+fi
+if [[ ! -f "$config/node.token" ]]; then
+    openssl rand -hex 32 > "$work/node.token"
+    install -m 0640 -g paperplanes "$work/node.token" "$config/node.token"
+fi
+if [[ ! -f "$config/server.env" ]]; then
+    printf 'MAX_SANDBOXES=%s\n' "$max_sandboxes" > "$config/server.env"
+fi
+printf 'SANDBOX_DIR=%s\nMEMORY_RESERVE_MIB=%s\nDISK_RESERVE_MIB=%s\n' \
+    "$sandbox_dir" "$memory_reserve" "$disk_reserve" > "$config/node.env"
+install -d -m 0755 /etc/systemd/system/paperplanes-node.service.d
+printf '[Unit]\nRequiresMountsFor=%s\n\n[Service]\nReadWritePaths=%s\n' "$sandbox_dir" "$sandbox_dir" \
+    > /etc/systemd/system/paperplanes-node.service.d/storage.conf
+for profile in "$profiles_dir"/*.json; do
+    target="$config/profiles/$(basename -- "$profile")"
+    if [[ ! -e "$target" ]]; then install -m 0640 -g paperplanes "$profile" "$target"; fi
+done
+
+printf 'net.ipv4.ip_forward = 1\n' > /etc/sysctl.d/90-paperplanes-forwarding.conf
+sysctl -q -p /etc/sysctl.d/90-paperplanes-forwarding.conf
+install -m 0644 "$source_dir"/install/*.service /etc/systemd/system/
+install -m 0644 "$source_dir/install/paperplanes-node.socket" /etc/systemd/system/
+install -m 0644 "$source_dir/install/paperplanes-tmpfiles.conf" /etc/tmpfiles.d/paperplanes.conf
+systemd-tmpfiles --create /etc/tmpfiles.d/paperplanes.conf
+systemctl daemon-reload
+systemctl enable --now paperplanes-node.socket paperplanes-node.service paperplanes-server.service

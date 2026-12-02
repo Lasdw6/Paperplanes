@@ -8,17 +8,24 @@ rust-version.workspace = true
 [dependencies]
 axum.workspace = true
 pp-api.workspace = true
+pp-guest.workspace = true
 pp-profile.workspace = true
 pp-store.workspace = true
 pp-vmm.workspace = true
 serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
 subtle = "2.6"
 thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 uuid.workspace = true
+ureq = { version = "3", default-features = false, features = ["json"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+socket2 = "0.6"
 
 [dev-dependencies]
-serde_json.workspace = true
 tempfile = "3"
 tower = { version = "0.5", features = ["util"] }

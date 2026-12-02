@@ -2,6 +2,7 @@
 members = [
     "crates/paperplanes",
     "crates/pp-api",
+    "crates/pp-guest",
     "crates/pp-profile",
     "crates/pp-server",
     "crates/pp-store",
@@ -18,13 +19,15 @@ rust-version = "1.96"
 [workspace.dependencies]
 axum = "0.8"
 pp-api = { path = "crates/pp-api" }
+pp-guest = { path = "crates/pp-guest" }
 pp-profile = { path = "crates/pp-profile" }
 pp-server = { path = "crates/pp-server" }
 pp-store = { path = "crates/pp-store" }
 pp-vmm = { path = "crates/pp-vmm" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.10"
 thiserror = "2"
-tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "sync"] }
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 tracing = "0.1"
 uuid = { version = "1", features = ["serde", "v4"] }

@@ -5,13 +5,15 @@ use axum::{
     response::Response,
 };
 use pp_api::{
-    ErrorCode, ErrorEnvelope, Health, HealthStatus, List, Node, ProfileInfo, Sandbox, SandboxState,
-    Template,
+    CapacityDetails, CapacityScope, ErrorCode, ErrorEnvelope, Health, HealthStatus, List, Node,
+    ProfileInfo, Sandbox, SandboxState, Template,
 };
-use pp_server::{RuntimeToken, health_router, runtime_router};
+use pp_server::{RuntimeToken, health_router, node_router, runtime_router, server_router};
 use pp_store::{Store, StoreError};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::num::NonZeroU32;
 use tower::ServiceExt;
 
 const TOKEN: &str = "test-token";
@@ -71,6 +73,143 @@ async fn create(app: &Router, key: Option<&str>, body: Value) -> Response {
         req = req.header("Idempotency-Key", key);
     }
     send_json(app, req, body).await
+}
+
+#[tokio::test]
+async fn concurrent_creates_enforce_the_profile_and_server_caps() {
+    let mut profiles = pp_profile::built_in_profiles().unwrap();
+    profiles[0].admission.max_per_node = NonZeroU32::MIN;
+    let app = server_router(
+        Store::in_memory("capacity").unwrap(),
+        RuntimeToken::new(TOKEN).unwrap(),
+        &profiles,
+        None,
+        NonZeroU32::new(2).unwrap(),
+    )
+    .unwrap();
+    let mut attempts = tokio::task::JoinSet::new();
+    for _ in 0..8 {
+        let app = app.clone();
+        attempts.spawn(async move { create(&app, None, json!({"profile_id": "agent"})).await });
+    }
+    let mut admitted = 0;
+    while let Some(response) = attempts.join_next().await {
+        let response = response.unwrap();
+        if response.status() == StatusCode::CREATED {
+            admitted += 1;
+        } else {
+            let error: ErrorEnvelope = read(response, StatusCode::CONFLICT).await;
+            assert_eq!(error.error.code, ErrorCode::CapacityExceeded);
+            assert_eq!(
+                error.error.details,
+                Some(CapacityDetails {
+                    scope: CapacityScope::Profile,
+                    limit: 1,
+                    current: 1,
+                })
+            );
+        }
+    }
+    assert_eq!(admitted, 1);
+    assert_eq!(
+        create(&app, None, json!({"profile_id": "ci"}))
+            .await
+            .status(),
+        StatusCode::CREATED
+    );
+    let error: ErrorEnvelope = read(
+        create(&app, None, json!({"profile_id": "browser"})).await,
+        StatusCode::CONFLICT,
+    )
+    .await;
+    assert_eq!(error.error.code, ErrorCode::CapacityExceeded);
+    assert_eq!(
+        error.error.details,
+        Some(CapacityDetails {
+            scope: CapacityScope::Server,
+            limit: 2,
+            current: 2,
+        })
+    );
+}
+
+#[tokio::test]
+async fn scoped_token_hashes_and_node_protocol_version_are_enforced() {
+    let config: Vec<_> = ["read", "operate", "admin"]
+        .into_iter()
+        .map(|scope| json!({"scope": scope, "sha256": format!("{:x}", Sha256::digest(scope))}))
+        .collect();
+    let app = runtime_router(
+        Store::in_memory("scopes").unwrap(),
+        RuntimeToken::from_hash_file(&json!(config).to_string()).unwrap(),
+        &pp_profile::built_in_profiles().unwrap(),
+    )
+    .unwrap();
+    let bearer = |method: Method, path: &str, scope: &str| {
+        Request::builder()
+            .method(method)
+            .uri(path)
+            .header(header::AUTHORIZATION, format!("Bearer {scope}"))
+    };
+    assert_eq!(
+        send(&app, bearer(Method::GET, SANDBOXES, "read"), Body::empty())
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    assert_error(
+        send_json(
+            &app,
+            bearer(Method::POST, SANDBOXES, "read"),
+            json!({"profile_id":"agent"}),
+        )
+        .await,
+        StatusCode::FORBIDDEN,
+        ErrorCode::Forbidden,
+    )
+    .await;
+    let sandbox: Sandbox = read(
+        send_json(
+            &app,
+            bearer(Method::POST, SANDBOXES, "operate"),
+            json!({"profile_id":"agent"}),
+        )
+        .await,
+        StatusCode::CREATED,
+    )
+    .await;
+    let path = format!("{SANDBOXES}/{}", sandbox.id);
+    assert_error(
+        send(
+            &app,
+            bearer(Method::DELETE, &path, "operate"),
+            Body::empty(),
+        )
+        .await,
+        StatusCode::FORBIDDEN,
+        ErrorCode::Forbidden,
+    )
+    .await;
+    assert_eq!(
+        send(&app, bearer(Method::DELETE, &path, "admin"), Body::empty())
+            .await
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+
+    let node = node_router(
+        pp_vmm::FakeVmm::default(),
+        RuntimeToken::new(TOKEN).unwrap(),
+    );
+    for (version, status) in [("future", StatusCode::CONFLICT), ("v0", StatusCode::OK)] {
+        let response = send_json(
+            &node,
+            request(Method::POST, "/node"),
+            json!({"node_protocol_version": version, "message": {"operation": "describe"}}),
+        )
+        .await;
+        assert_eq!(response.status(), status);
+    }
 }
 
 #[tokio::test]
@@ -315,33 +454,17 @@ async fn catalog_routes_and_guest_placeholders_match_the_contract() {
         .await;
     }
 
-    let protected: Sandbox = read(
+    assert_error(
         create(
             &app,
             None,
             json!({"profile_id":"agent","labels":{"ppr.ignore":"true"}}),
         )
         .await,
-        StatusCode::CREATED,
+        StatusCode::BAD_REQUEST,
+        ErrorCode::BadRequest,
     )
     .await;
-    let protected_path = format!("{SANDBOXES}/{}", protected.id);
-    for (method, path) in [
-        (Method::DELETE, protected_path.clone()),
-        (Method::POST, format!("{protected_path}/pause")),
-        (Method::POST, format!("{protected_path}/resume")),
-        (
-            Method::GET,
-            format!("{protected_path}/files?path=%2Ftmp%2Fexample"),
-        ),
-    ] {
-        assert_error(
-            call(&app, method, &path).await,
-            StatusCode::CONFLICT,
-            ErrorCode::Conflict,
-        )
-        .await;
-    }
 }
 
 #[tokio::test]

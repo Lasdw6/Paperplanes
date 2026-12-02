@@ -1,0 +1,180 @@
+# Install Paperplanes on Ubuntu 24.04
+
+Use an x86-64 Ubuntu 24.04 host with working <code>/dev/kvm</code>, outbound
+internet access, and systemd. AWS bare metal and Hetzner dedicated servers
+provide KVM. The installer checks that it can create a KVM VM before making
+system changes.
+
+## Get the source
+
+~~~bash
+sudo apt-get update
+sudo apt-get install -y ca-certificates git openssl
+git clone https://github.com/Lasdw6/Paperplanes.git
+cd Paperplanes
+~~~
+
+For a pinned deployment, check out the intended Git tag or commit before
+running the installer. During review, the Phase 1 installer is on the
+<code>phase1/firecracker</code> branch.
+
+## Create runtime tokens
+
+Run these commands in a Bash session you can use for the verification below.
+Save each bearer value in the client or secret manager that will use it.
+The local configuration contains only hashes.
+
+~~~bash
+umask 077
+token_dir=$(mktemp -d)
+read_token=$(openssl rand -hex 32)
+operate_token=$(openssl rand -hex 32)
+admin_token=$(openssl rand -hex 32)
+
+hash_token() {
+    printf '%s' "$1" | sha256sum | cut -d ' ' -f 1
+}
+printf '[{"scope":"read","sha256":"%s"},{"scope":"operate","sha256":"%s"},{"scope":"admin","sha256":"%s"}]\n' \
+    "$(hash_token "$read_token")" "$(hash_token "$operate_token")" "$(hash_token "$admin_token")" \
+    > "$token_dir/runtime-tokens.json"
+~~~
+
+| Scope | Access |
+| --- | --- |
+| <code>read</code> | Sandbox inventory, workload profiles, templates, and nodes |
+| <code>operate</code> | Read access plus create, pause, resume, exec, and guest file reads and writes |
+| <code>admin</code> | Operate access plus delete |
+
+## Install and start the services
+
+Mount a separate ext4 filesystem at <code>/var/lib/paperplanes-sandboxes</code>
+and add its UUID to <code>/etc/fstab</code> so it mounts at boot. Use a
+root-owned mount directory that only root can write. The filesystem must
+allow device nodes inside Firecracker jails. Choose capacity for the sum
+of the profiles' maximum disks, plus snapshots and the free-space reserve.
+For ten default <code>agent</code> sandboxes, a 64 GiB volume leaves space
+for the ten 4 GiB disks and snapshot tests. SQLite stays under
+<code>/var/lib/paperplanes/server</code> on a separate filesystem.
+
+For a new, blank volume, identify its device with <code>lsblk -f</code>,
+then substitute its actual device path for <code>/dev/DEVICE</code> below.
+Provisioned ext4 filesystems can be mounted directly.
+
+~~~bash
+sudo mkfs.ext4 /dev/DEVICE
+sudo mkdir -p /var/lib/paperplanes-sandboxes
+disk_uuid=$(sudo blkid -s UUID -o value /dev/DEVICE)
+printf 'UUID=%s /var/lib/paperplanes-sandboxes ext4 defaults 0 2\n' "$disk_uuid" | sudo tee -a /etc/fstab
+sudo mount /var/lib/paperplanes-sandboxes
+~~~
+
+~~~bash
+sudo bash install/install.sh --token-config "$token_dir/runtime-tokens.json"
+~~~
+
+The installer installs the Ubuntu build and network tools it needs. It
+fetches the checksum-pinned Rust bootstrap binary, installs the pinned
+toolchain in a temporary directory, and uses the checked-in
+<code>Cargo.lock</code> to build static <code>paperplanes</code> and
+<code>pp-guest</code> binaries from the checkout. It verifies the upstream
+Firecracker archive, including jailer, and the upstream CI guest kernel.
+It builds an ext4 root filesystem from the pinned Debian Bookworm Slim OCI
+image with <code>pp-guest</code> installed as PID 1. The upstream downloads
+and hashes are recorded in the [image manifest](../images/manifest.json).
+Downloads and compilation use the locked, unprivileged
+<code>paperplanes-build</code> account. The installer uses root to preserve
+file ownership while assembling the ext4 image and to register the services.
+
+For a published tag, check out the tag and add <code>--release vVERSION</code>
+to install the prebuilt binaries, kernel, and root filesystem. The installer
+verifies their SHA-256 checksums. The release workflow attests each artifact
+and the checksum file. You can verify a downloaded artifact with
+<code>gh attestation verify FILE --repo Lasdw6/Paperplanes</code>.
+
+The runtime API binds to loopback port 8080. Systemd listens for the node
+on <code>/run/paperplanes-node.sock</code> with mode <code>0660</code> and
+group <code>paperplanes-node</code>. The API checks the socket's root UID
+before sending the separate node credential. The non-Linux development
+CLI offers <code>--fake</code> and an explicit <code>--dev-node</code> TCP
+option for development peers.
+
+Set a different fleet limit than the default 64 on a
+fresh install with <code>--max-sandboxes</code>. To change it after install,
+edit <code>MAX_SANDBOXES</code> in <code>/etc/paperplanes/server.env</code>
+and restart <code>paperplanes-server</code>. To supply a set of workload
+profiles at install, pass <code>--profiles-dir</code>. The installed profiles
+are in <code>/etc/paperplanes/profiles</code>.
+
+Use <code>--sandbox-dir</code> for a different mount path.
+<code>--memory-reserve-mib</code> and <code>--disk-reserve-mib</code> set
+headroom and default to 2048 MiB and 1024 MiB. Admission reserves guest RAM
+plus monitor overhead and preallocates the sandbox's fixed-size disk. A create
+that would consume the headroom returns HTTP 409 <code>capacity_exceeded</code>
+with scope <code>host</code> and the limiting resource's counts in MiB.
+Each sandbox has a cgroup v2 CPU quota matching its vCPUs and a memory limit
+that includes monitor overhead and 512 MiB for host-side disk writeback.
+The block device limits bandwidth to 40 MiB/s so writes stay within that
+budget. Each VM accepts one in-flight guest request.
+If the node restarts, it discards running and starting VMs, cleans up their
+resources and releases the slots. Completed snapshots persist.
+<code>ppr.ignore</code> is reserved for discovery and rejected on create.
+For an upgrade from the loopback-based runtime, drain existing sandboxes
+before running this installer and retain any snapshots you want to migrate.
+
+The privileged node uses systemd <code>NoNewPrivileges</code>,
+<code>ProtectSystem=strict</code>, and <code>PrivateTmp</code>.
+Its capability bounding set is limited to these operations.
+
+| Capability | Required for |
+| --- | --- |
+| <code>CAP_CHOWN</code>, <code>CAP_DAC_OVERRIDE</code>, <code>CAP_FOWNER</code> | Stage and clean files owned by per-VM users and connect to their sockets |
+| <code>CAP_KILL</code> | Terminate jailed VMs |
+| <code>CAP_MKNOD</code> | Create KVM and TUN devices inside the jail |
+| <code>CAP_NET_ADMIN</code> | Configure TAP, veth, routes, and nftables |
+| <code>CAP_SETGID</code>, <code>CAP_SETUID</code> | Switch jailer to the sandbox's UID and GID |
+| <code>CAP_SYS_ADMIN</code>, <code>CAP_SYS_CHROOT</code> | Create and enter network and mount namespaces and pivot into the jail |
+
+## Verify the installation
+
+Check both services and the authenticated inventory.
+
+~~~bash
+sudo systemctl is-active paperplanes-node paperplanes-server
+api=http://127.0.0.1:8080/v0
+curl -fsS --retry 10 --retry-connrefused "$api/healthz"
+curl -fsS -H "Authorization: Bearer $read_token" "$api/nodes"
+~~~
+
+Create an <code>agent</code> sandbox, run a command, and retrieve a file.
+
+~~~bash
+sandbox_id=$(
+    curl -fsS -H "Authorization: Bearer $operate_token" \
+        -H 'Content-Type: application/json' -d '{"profile_id":"agent"}' \
+        "$api/sandboxes" | jq -er .id
+)
+sandbox="$api/sandboxes/$sandbox_id"
+
+curl -fsS -H "Authorization: Bearer $operate_token" \
+    -H 'Content-Type: application/json' -d '{"argv":["uname","-a"]}' "$sandbox/exec"
+
+printf 'Paperplanes file check\n' | curl -fsS -X PUT \
+    -H "Authorization: Bearer $operate_token" -H 'Content-Type: application/octet-stream' \
+    --data-binary @- "$sandbox/files?path=/root/install-check"
+curl -fsS -H "Authorization: Bearer $operate_token" "$sandbox/files?path=/root/install-check"
+~~~
+
+Verify the operate token receives HTTP 403 on delete, then delete the test
+sandbox with the admin token.
+
+~~~bash
+status=$(
+    curl -sS -o /dev/null -w '%{http_code}' -X DELETE \
+        -H "Authorization: Bearer $operate_token" "$sandbox"
+)
+test "$status" = 403
+curl -fsS -X DELETE -H "Authorization: Bearer $admin_token" "$sandbox"
+~~~
+
+If startup fails, inspect both service logs with <code>sudo journalctl -u
+paperplanes-node -u paperplanes-server</code>.
