@@ -1,0 +1,40 @@
+{
+  "release": "v0.1.0-alpha.3",
+  "installed_runtime_commit": "44f3527e93dfab28b3dbc6b8303d195759e987ea",
+  "installed_runtime_sha256": "ee4265ad1b98ccd3ace64a94a27df1ec01352d26916b8ff79e9db47b3a2e2b05",
+  "release_checksums": {
+    "paperplanes": "ee4265ad1b98ccd3ace64a94a27df1ec01352d26916b8ff79e9db47b3a2e2b05",
+    "pp-guest": "d17755ce06296d774e2fbbcc5fdcbe596f85d07e97a1e2514ecb4ad45151af22",
+    "vmlinux": "e41c7048bd2475e7e788153823fcb9166a7e0b78c4c443bd6446d015fa735f53",
+    "rootfs.ext4.zst": "f7d67013e2decaf749027b82e38e2cbac9ef4e1cb54134fe76dddc3684171566"
+  },
+  "verified_attestation_run": "https://github.com/Lasdw6/Paperplanes/actions/runs/46983313884/attempts/1",
+  "availability_zone": "us-east-2c",
+  "metal_type": "m5n.metal",
+  "runner_type": "t3.medium",
+  "metal_launch_utc": "2026-12-02T22:21:49+00:00",
+  "runner_launch_utc": "2026-12-02T22:22:00+00:00",
+  "metal_ubuntu_release": "24.04",
+  "sandbox_storage": {
+    "filesystem": "XFS",
+    "reflink": true,
+    "size_gib": 640,
+    "iops": 6000,
+    "throughput_mib_per_second": 500
+  },
+  "computesdk_revision": "5cf32d05b39e97a15072cf1b546dba7117d84a85",
+  "computesdk_provider_framework": "2.1.31",
+  "runner_node": "v24.23.0",
+  "runner_pnpm": "10.33.0",
+  "guest_node": "v24.23.0",
+  "visible_vcpus": 96,
+  "kernel": "7.0.0-1018-aws",
+  "xfs    639.7G rw,relatime,inode64,logbufs": "8,logbsize=32k,sunit=8,swidth=8,noquota",
+  "firecracker_version": "Firecracker v1.14.1",
+  "visible_memory_mib": 386557,
+  "host_setup_seconds": 23,
+  "release_install_seconds": 62,
+  "tls_setup_seconds": 0,
+  "cpu_model": "Intel(R) Xeon(R) Platinum 8259CL CPU @ 2.50GHz",
+  "dax_helper_commit": "c0913ecdf237d1beaeb1c2332165701481e12ff2"
+}

@@ -1,0 +1,3 @@
+{"sample": 1, "phase": "mutate_wait", "elapsed_ms": 0.083}
+{"sample": 1, "phase": "admit", "elapsed_ms": 10.175}
+{"sample": 1, "phase": "warm_lookup", "elapsed_ms": 0.01}
