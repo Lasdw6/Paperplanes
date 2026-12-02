@@ -1,0 +1,30 @@
+[workspace]
+members = [
+    "crates/paperplanes",
+    "crates/pp-api",
+    "crates/pp-profile",
+    "crates/pp-server",
+    "crates/pp-store",
+    "crates/pp-vmm",
+]
+resolver = "3"
+
+[workspace.package]
+version = "0.0.0"
+edition = "2024"
+license = "Apache-2.0"
+rust-version = "1.96"
+
+[workspace.dependencies]
+axum = "0.8"
+pp-api = { path = "crates/pp-api" }
+pp-profile = { path = "crates/pp-profile" }
+pp-server = { path = "crates/pp-server" }
+pp-store = { path = "crates/pp-store" }
+pp-vmm = { path = "crates/pp-vmm" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "sync"] }
+tracing = "0.1"
+uuid = { version = "1", features = ["serde", "v4"] }

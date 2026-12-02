@@ -1,0 +1,249 @@
+//! Versioned workload profiles shared by the server and node.
+
+use schemars::{JsonSchema, Schema};
+use serde::{Deserialize, Serialize};
+use std::net::IpAddr;
+use std::num::{NonZeroU16, NonZeroU32};
+use thiserror::Error;
+
+pub const SCHEMA_VERSION: &str = "v0";
+
+#[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Profile {
+    pub schema_version: ProfileVersion,
+    #[schemars(regex(pattern = "^[a-z][a-z0-9-]{0,62}$"))]
+    pub id: String,
+    pub resources: Resources,
+    pub guest: Guest,
+    pub start: StartMode,
+    pub lifecycle: Lifecycle,
+    pub admission: Admission,
+    pub readiness: Vec<ReadinessCheck>,
+    pub egress: Egress,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProfileVersion {
+    V0,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Resources {
+    pub vcpu: NonZeroU16,
+    pub memory_mb: NonZeroU32,
+    pub disk_mb: NonZeroU32,
+    pub shm_mb: u32,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Guest {
+    /// Image or root filesystem artifact reference.
+    #[schemars(length(min = 1))]
+    pub image_ref: String,
+    #[schemars(length(min = 1))]
+    pub kernel_ref: String,
+    pub kernel_args: Vec<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
+#[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
+pub enum StartMode {
+    Cold,
+    WarmSnapshot { warm_level: WarmLevel },
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WarmLevel {
+    /// Capture after guest boot.
+    Booted,
+    /// Capture after all readiness checks pass.
+    Ready,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
+#[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Lifecycle {
+    Delete,
+    ParkWhenIdle {
+        idle_after_seconds: NonZeroU32,
+    },
+    Durable {
+        /// Destination in local object-store configuration.
+        #[schemars(length(min = 1))]
+        store_ref: String,
+    },
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Admission {
+    pub launch_concurrency: NonZeroU32,
+    pub max_per_node: NonZeroU32,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ReadinessCheck {
+    GuestAgent {
+        timeout_ms: NonZeroU32,
+    },
+    Http {
+        port: NonZeroU16,
+        #[schemars(regex(pattern = "^/"))]
+        path: String,
+        timeout_ms: NonZeroU32,
+    },
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Egress {
+    pub mode: EgressMode,
+    pub allowlist: Vec<EgressRule>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EgressMode {
+    DenyByDefault,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct EgressRule {
+    /// Exact hostname or IP address.
+    #[schemars(length(min = 1))]
+    pub host: String,
+    /// Destination TCP port.
+    pub port: NonZeroU16,
+}
+
+#[derive(Debug, Error)]
+#[error("invalid workload profile: {0}")]
+pub struct ValidationError(&'static str);
+
+impl Profile {
+    /// Checks cross-field constraints and reference syntax after deserialization.
+    pub fn validate(&self) -> Result<(), ValidationError> {
+        let id = self.id.as_bytes();
+        if !id.first().is_some_and(u8::is_ascii_lowercase)
+            || id.len() > 63
+            || !id
+                .iter()
+                .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || *byte == b'-')
+        {
+            return Err(ValidationError("id must match ^[a-z][a-z0-9-]{0,62}$"));
+        }
+        if self.resources.shm_mb > self.resources.memory_mb.get() {
+            return Err(ValidationError("shm_mb cannot exceed memory_mb"));
+        }
+        if self.guest.image_ref.trim().is_empty() || self.guest.kernel_ref.trim().is_empty() {
+            return Err(ValidationError(
+                "guest image_ref and kernel_ref are required",
+            ));
+        }
+        if let Lifecycle::Durable { store_ref, .. } = &self.lifecycle
+            && store_ref.trim().is_empty()
+        {
+            return Err(ValidationError("durable lifecycle requires a store_ref"));
+        }
+        for check in &self.readiness {
+            if let ReadinessCheck::Http { path, .. } = check
+                && (!path.starts_with('/') || path.starts_with("//") || path.contains('#'))
+            {
+                return Err(ValidationError(
+                    "HTTP readiness requires an origin-relative path",
+                ));
+            }
+        }
+        if self
+            .egress
+            .allowlist
+            .iter()
+            .any(|rule| !valid_host(&rule.host))
+        {
+            return Err(ValidationError(
+                "egress hosts must be exact hostnames or IP addresses",
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn valid_host(host: &str) -> bool {
+    host.parse::<IpAddr>().is_ok()
+        || (host.len() <= 253
+            && host.split('.').all(|label| {
+                label.len() <= 63
+                    && label
+                        .as_bytes()
+                        .first()
+                        .is_some_and(u8::is_ascii_alphanumeric)
+                    && label
+                        .as_bytes()
+                        .last()
+                        .is_some_and(u8::is_ascii_alphanumeric)
+                    && label
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+            }))
+}
+
+pub fn schema() -> Schema {
+    schemars::schema_for!(Profile)
+}
+
+pub fn built_in_profiles() -> Result<Vec<Profile>, serde_json::Error> {
+    [
+        include_str!("../../../profiles/agent.json"),
+        include_str!("../../../profiles/browser.json"),
+        include_str!("../../../profiles/desktop.json"),
+        include_str!("../../../profiles/ci.json"),
+    ]
+    .into_iter()
+    .map(serde_json::from_str)
+    .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn checked_in_schema_matches_profile_types() {
+        let checked_in = include_str!("../../../contracts/profile/v0/profile.schema.json");
+        let schema_json = serde_json::to_string_pretty(&schema()).unwrap();
+        assert_eq!(
+            checked_in,
+            format!("{schema_json}\n"),
+            "regenerate with cargo run --quiet -p pp-profile --example export_schema"
+        );
+    }
+
+    #[test]
+    fn validates_examples_and_rejects_invalid_settings() {
+        let mut profiles = built_in_profiles().unwrap();
+        assert_eq!(profiles.len(), 4);
+        for profile in &profiles {
+            profile.validate().unwrap();
+        }
+
+        let profile = &mut profiles[0];
+        profile.resources.shm_mb = u32::MAX;
+        assert!(profile.validate().is_err());
+        profile.resources.shm_mb = 0;
+        profile.egress.allowlist.push(EgressRule {
+            host: "*.example.com".into(),
+            port: NonZeroU16::new(443).unwrap(),
+        });
+        assert!(profile.validate().is_err());
+        profile.egress.allowlist[0].host = "::1".into();
+        profile.validate().unwrap();
+        assert!(serde_json::from_str::<NonZeroU32>("0").is_err());
+    }
+}

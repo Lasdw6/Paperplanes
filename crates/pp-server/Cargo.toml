@@ -1,0 +1,24 @@
+[package]
+name = "pp-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+axum.workspace = true
+pp-api.workspace = true
+pp-profile.workspace = true
+pp-store.workspace = true
+pp-vmm.workspace = true
+serde.workspace = true
+subtle = "2.6"
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+tempfile = "3"
+tower = { version = "0.5", features = ["util"] }

@@ -1,0 +1,14 @@
+{
+  "schema_version": "v0",
+  "id": "browser",
+  "resources": { "vcpu": 2, "memory_mb": 2048, "disk_mb": 8192, "shm_mb": 256 },
+  "guest": { "image_ref": "browser-rootfs", "kernel_ref": "linux-x86_64", "kernel_args": [] },
+  "start": { "mode": "warm_snapshot", "warm_level": "ready" },
+  "lifecycle": { "mode": "delete" },
+  "admission": { "launch_concurrency": 2, "max_per_node": 8 },
+  "readiness": [
+    { "kind": "guest_agent", "timeout_ms": 15000 },
+    { "kind": "http", "port": 8080, "path": "/healthz", "timeout_ms": 15000 }
+  ],
+  "egress": { "mode": "deny_by_default", "allowlist": [] }
+}

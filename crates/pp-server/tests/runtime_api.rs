@@ -1,0 +1,361 @@
+use axum::{
+    Router,
+    body::{Body, to_bytes},
+    http::{Method, Request, StatusCode, header, request::Builder},
+    response::Response,
+};
+use pp_api::{
+    ErrorCode, ErrorEnvelope, Health, HealthStatus, List, Node, ProfileInfo, Sandbox, SandboxState,
+    Template,
+};
+use pp_server::{RuntimeToken, health_router, runtime_router};
+use pp_store::{Store, StoreError};
+use serde::de::DeserializeOwned;
+use serde_json::{Value, json};
+use tower::ServiceExt;
+
+const TOKEN: &str = "test-token";
+const SANDBOXES: &str = "/v0/sandboxes";
+
+fn app(store: Store) -> Router {
+    runtime_router(
+        store,
+        RuntimeToken::new(TOKEN).unwrap(),
+        &pp_profile::built_in_profiles().unwrap(),
+    )
+    .unwrap()
+}
+
+fn in_memory() -> Router {
+    app(Store::in_memory("test").unwrap())
+}
+
+fn request(method: Method, path: &str) -> Builder {
+    Request::builder()
+        .method(method)
+        .uri(path)
+        .header(header::AUTHORIZATION, format!("Bearer {TOKEN}"))
+}
+
+async fn send(app: &Router, req: Builder, body: Body) -> Response {
+    app.clone().oneshot(req.body(body).unwrap()).await.unwrap()
+}
+
+async fn call(app: &Router, method: Method, path: &str) -> Response {
+    send(app, request(method, path), Body::empty()).await
+}
+
+async fn send_json(app: &Router, req: Builder, body: Value) -> Response {
+    send(
+        app,
+        req.header(header::CONTENT_TYPE, "application/json"),
+        Body::from(body.to_string()),
+    )
+    .await
+}
+
+async fn read<T: DeserializeOwned>(response: Response, status: StatusCode) -> T {
+    assert_eq!(response.status(), status);
+    let body = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+    serde_json::from_slice(&body).unwrap()
+}
+
+async fn assert_error(response: Response, status: StatusCode, code: ErrorCode) {
+    let error: ErrorEnvelope = read(response, status).await;
+    assert_eq!(error.error.code, code);
+}
+
+async fn create(app: &Router, key: Option<&str>, body: Value) -> Response {
+    let mut req = request(Method::POST, SANDBOXES);
+    if let Some(key) = key {
+        req = req.header("Idempotency-Key", key);
+    }
+    send_json(app, req, body).await
+}
+
+#[tokio::test]
+async fn serves_health_and_requires_bearer_auth_for_inventory() {
+    for router in [health_router(), in_memory()] {
+        for path in ["/healthz", "/v0/healthz"] {
+            let result: Health = read(
+                send(&router, Request::builder().uri(path), Body::empty()).await,
+                StatusCode::OK,
+            )
+            .await;
+            assert_eq!(result.status, HealthStatus::Ok);
+        }
+    }
+
+    let app = in_memory();
+    for auth in [None, Some("Bearer wrong"), Some("Basic test-token")] {
+        let mut req = Request::builder().uri(SANDBOXES);
+        if let Some(auth) = auth {
+            req = req.header(header::AUTHORIZATION, auth);
+        }
+        let response = send(&app, req, Body::empty()).await;
+        assert_eq!(response.headers()[header::WWW_AUTHENTICATE], "Bearer");
+        assert_error(response, StatusCode::UNAUTHORIZED, ErrorCode::Unauthorized).await;
+    }
+
+    assert_error(
+        call(&app, Method::GET, "/v0/missing").await,
+        StatusCode::NOT_FOUND,
+        ErrorCode::NotFound,
+    )
+    .await;
+    let wrong_method = call(&app, Method::PUT, SANDBOXES).await;
+    assert!(
+        wrong_method.headers()[header::ALLOW]
+            .to_str()
+            .unwrap()
+            .contains("POST")
+    );
+    assert_error(
+        wrong_method,
+        StatusCode::METHOD_NOT_ALLOWED,
+        ErrorCode::MethodNotAllowed,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn sandbox_lifecycle_and_create_replay() {
+    let app = in_memory();
+    let original = json!({"profile_id":"agent","labels":{"purpose":"test"}});
+    let created: Sandbox = read(
+        create(&app, Some("once"), original.clone()).await,
+        StatusCode::CREATED,
+    )
+    .await;
+    assert_eq!(created.state, SandboxState::Running);
+
+    let path = format!("{SANDBOXES}/{}", created.id);
+    let fetched: Sandbox = read(call(&app, Method::GET, &path).await, StatusCode::OK).await;
+    assert_eq!(fetched, created);
+    let listed: List<Sandbox> =
+        read(call(&app, Method::GET, SANDBOXES).await, StatusCode::OK).await;
+    assert_eq!(listed.items, std::slice::from_ref(&created));
+
+    for _ in 0..2 {
+        let paused: Sandbox = read(
+            call(&app, Method::POST, &format!("{path}/pause")).await,
+            StatusCode::OK,
+        )
+        .await;
+        assert_eq!(paused.state, SandboxState::Paused);
+    }
+    let replay: Sandbox = read(
+        create(&app, Some("once"), original.clone()).await,
+        StatusCode::CREATED,
+    )
+    .await;
+    assert_eq!(replay, created);
+
+    let resumed: Sandbox = read(
+        call(&app, Method::POST, &format!("{path}/resume")).await,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(resumed, created);
+
+    for _ in 0..2 {
+        assert_eq!(
+            call(&app, Method::DELETE, &path).await.status(),
+            StatusCode::NO_CONTENT
+        );
+    }
+    assert_error(
+        call(&app, Method::GET, &path).await,
+        StatusCode::NOT_FOUND,
+        ErrorCode::NotFound,
+    )
+    .await;
+    let listed: List<Sandbox> =
+        read(call(&app, Method::GET, SANDBOXES).await, StatusCode::OK).await;
+    assert!(listed.items.is_empty());
+
+    let replay: Sandbox = read(
+        create(&app, Some("once"), original).await,
+        StatusCode::CREATED,
+    )
+    .await;
+    assert_eq!(replay, created);
+    assert_error(
+        create(&app, Some("once"), json!({"profile_id":"ci"})).await,
+        StatusCode::CONFLICT,
+        ErrorCode::Conflict,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn concurrent_retries_and_restarts_preserve_lifecycle() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("runtime.sqlite3");
+    let router = app(Store::open(&path, "test").unwrap());
+    assert!(matches!(
+        Store::open(&path, "test"),
+        Err(StoreError::Locked(_))
+    ));
+    let body = json!({"profile_id":"ci"});
+    let (first, second) = tokio::join!(
+        create(&router, Some("retry"), body.clone()),
+        create(&router, Some("retry"), body.clone()),
+    );
+    let created: Sandbox = read(first, StatusCode::CREATED).await;
+    let replay: Sandbox = read(second, StatusCode::CREATED).await;
+    assert_eq!(replay, created);
+
+    let endpoint = format!("{SANDBOXES}/{}", created.id);
+    let response = call(&router, Method::POST, &format!("{endpoint}/pause")).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    drop(router);
+
+    let reopened = app(Store::open(&path, "test").unwrap());
+    let current: Sandbox = read(
+        call(&reopened, Method::GET, &endpoint).await,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(current.state, SandboxState::Paused);
+    let replay: Sandbox = read(
+        create(&reopened, Some("retry"), body).await,
+        StatusCode::CREATED,
+    )
+    .await;
+    assert_eq!(replay, created);
+    let resumed: Sandbox = read(
+        call(&reopened, Method::POST, &format!("{endpoint}/resume")).await,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(resumed, created);
+    assert_eq!(
+        call(&reopened, Method::DELETE, &endpoint).await.status(),
+        StatusCode::NO_CONTENT
+    );
+    drop(reopened);
+
+    let other_account = app(Store::open(&path, "other").unwrap());
+    assert_error(
+        call(&other_account, Method::GET, &endpoint).await,
+        StatusCode::NOT_FOUND,
+        ErrorCode::NotFound,
+    )
+    .await;
+    let other: Sandbox = read(
+        create(&other_account, Some("retry"), json!({"profile_id":"agent"})).await,
+        StatusCode::CREATED,
+    )
+    .await;
+    assert_ne!(other.id, created.id);
+}
+
+#[tokio::test]
+async fn catalog_routes_and_guest_placeholders_match_the_contract() {
+    let app = in_memory();
+    let templates: List<Template> = read(
+        call(&app, Method::GET, "/v0/templates").await,
+        StatusCode::OK,
+    )
+    .await;
+    let profiles: List<ProfileInfo> = read(
+        call(&app, Method::GET, "/v0/profiles").await,
+        StatusCode::OK,
+    )
+    .await;
+    let nodes: List<Node> = read(call(&app, Method::GET, "/v0/nodes").await, StatusCode::OK).await;
+    assert_eq!(templates.items.len(), 4);
+    assert_eq!(profiles.items.len(), 4);
+    assert_eq!(nodes.items.len(), 1);
+    for (collection, id) in [
+        ("templates", templates.items[0].id.as_str()),
+        ("profiles", profiles.items[0].id.as_str()),
+        ("nodes", nodes.items[0].id.as_str()),
+    ] {
+        let item: Value = read(
+            call(&app, Method::GET, &format!("/v0/{collection}/{id}")).await,
+            StatusCode::OK,
+        )
+        .await;
+        assert_eq!(item["id"], id);
+        assert_error(
+            call(&app, Method::GET, &format!("/v0/{collection}/missing")).await,
+            StatusCode::NOT_FOUND,
+            ErrorCode::NotFound,
+        )
+        .await;
+    }
+
+    let created: Sandbox = read(
+        create(&app, None, json!({"profile_id":"agent"})).await,
+        StatusCode::CREATED,
+    )
+    .await;
+    let path = format!("{SANDBOXES}/{}", created.id);
+    let exec = send_json(
+        &app,
+        request(Method::POST, &format!("{path}/exec")),
+        json!({"argv":["true"]}),
+    )
+    .await;
+    let files = format!("{path}/files?path=%2Ftmp%2Fexample");
+    let write = send(
+        &app,
+        request(Method::PUT, &files).header(header::CONTENT_TYPE, "application/octet-stream"),
+        Body::from("bytes"),
+    )
+    .await;
+    for response in [exec, write, call(&app, Method::GET, &files).await] {
+        assert_error(
+            response,
+            StatusCode::NOT_IMPLEMENTED,
+            ErrorCode::NotImplemented,
+        )
+        .await;
+    }
+
+    let protected: Sandbox = read(
+        create(
+            &app,
+            None,
+            json!({"profile_id":"agent","labels":{"ppr.ignore":"true"}}),
+        )
+        .await,
+        StatusCode::CREATED,
+    )
+    .await;
+    let protected_path = format!("{SANDBOXES}/{}", protected.id);
+    for (method, path) in [
+        (Method::DELETE, protected_path.clone()),
+        (Method::POST, format!("{protected_path}/pause")),
+        (Method::POST, format!("{protected_path}/resume")),
+        (
+            Method::GET,
+            format!("{protected_path}/files?path=%2Ftmp%2Fexample"),
+        ),
+    ] {
+        assert_error(
+            call(&app, method, &path).await,
+            StatusCode::CONFLICT,
+            ErrorCode::Conflict,
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn invalid_inputs_use_the_error_envelope() {
+    let app = in_memory();
+    let malformed = send(
+        &app,
+        request(Method::POST, SANDBOXES).header(header::CONTENT_TYPE, "application/json"),
+        Body::from("{"),
+    )
+    .await;
+    let key = create(&app, Some("not valid"), json!({"profile_id":"agent"})).await;
+    let bad_id = call(&app, Method::GET, &format!("{SANDBOXES}/invalid")).await;
+    for response in [malformed, key, bad_id] {
+        assert_error(response, StatusCode::BAD_REQUEST, ErrorCode::BadRequest).await;
+    }
+}
