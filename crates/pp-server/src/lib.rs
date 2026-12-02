@@ -30,7 +30,7 @@ use pp_api::{
 use pp_guest::{FileData, MAX_FILE_BYTES, Reply, Request as GuestRequest};
 use pp_profile::Profile;
 use pp_store::Store;
-use runtime::Runtime;
+use runtime::{CreateOutcome, Runtime};
 use serde::{Deserialize, de::DeserializeOwned};
 use std::{
     num::NonZeroU32,
@@ -79,6 +79,62 @@ impl AppState {
             operation(runtime)
         })
         .await
+    }
+
+    async fn create(
+        self,
+        request: CreateSandbox,
+        key: Option<String>,
+    ) -> Result<Sandbox, HttpError> {
+        let started = Instant::now();
+        let request = Arc::new(request);
+        // Subscribe before claiming so a fast completion cannot be missed.
+        let mut events = self.runtime.reservation_events();
+        loop {
+            let attempt = Arc::clone(&request);
+            let attempt_key = key.clone();
+            let mutation_started = Instant::now();
+            let outcome = self
+                .clone()
+                .mutate(move |runtime| {
+                    runtime.create(&attempt, attempt_key.as_deref(), started, mutation_started)
+                })
+                .await?;
+            match outcome {
+                CreateOutcome::Ready(sandbox) => return Ok(sandbox),
+                CreateOutcome::Pending(id) => {
+                    if let Some(sandbox) = self.wait_for_reservation(id, &mut events).await? {
+                        return Ok(sandbox);
+                    }
+                    // A failed create released its claim. Reserve again atomically.
+                }
+            }
+        }
+    }
+
+    async fn wait_for_reservation(
+        &self,
+        id: Uuid,
+        events: &mut tokio::sync::watch::Receiver<()>,
+    ) -> Result<Option<Sandbox>, HttpError> {
+        // Allow the owner to finish both its node request and any cleanup request.
+        tokio::time::timeout(node::NODE_REQUEST_TIMEOUT * 2, async {
+            loop {
+                match self
+                    .clone()
+                    .run(move |runtime| runtime.reservation_result(id))
+                    .await?
+                {
+                    Some(CreateOutcome::Ready(sandbox)) => return Ok(Some(sandbox)),
+                    None => return Ok(None),
+                    Some(CreateOutcome::Pending(_)) => {
+                        events.changed().await.map_err(HttpError::internal)?;
+                    }
+                }
+            }
+        })
+        .await
+        .map_err(|_| RuntimeError::Conflict("sandbox is being created"))?
     }
 }
 
@@ -202,10 +258,7 @@ async fn create_sandbox(
 ) -> Result<(StatusCode, Json<Sandbox>), HttpError> {
     let Json(request) = request.map_err(|_| HttpError::bad_request("invalid create payload"))?;
     let key = idempotency_key(&headers)?;
-    let started = Instant::now();
-    let sandbox = state
-        .mutate(move |runtime| runtime.create(request, key.as_deref(), started))
-        .await?;
+    let sandbox = state.create(request, key).await?;
     Ok((StatusCode::CREATED, Json(sandbox)))
 }
 

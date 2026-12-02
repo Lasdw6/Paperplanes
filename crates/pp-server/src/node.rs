@@ -17,6 +17,7 @@ use uuid::Uuid;
 mod transport;
 
 pub(crate) const REMOTE_NODE: &str = "local-firecracker";
+pub(crate) const NODE_REQUEST_TIMEOUT: Duration = Duration::from_secs(360);
 
 #[derive(Deserialize, Serialize)]
 struct Envelope<T> {
@@ -129,7 +130,7 @@ fn node_config() -> ureq::config::Config {
         .proxy(None)
         .max_redirects(0)
         .timeout_connect(Some(Duration::from_secs(3)))
-        .timeout_global(Some(Duration::from_secs(360)))
+        .timeout_global(Some(NODE_REQUEST_TIMEOUT))
         .build()
 }
 

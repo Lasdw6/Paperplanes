@@ -9,17 +9,16 @@ use pp_store::{Reservation, Store, StoreError};
 use pp_vmm::{CreatePhase, FakeVmm, VmmError};
 use std::{
     collections::{HashMap, HashSet},
-    hash::{DefaultHasher, Hash, Hasher},
     num::NonZeroU32,
     sync::{Arc, Mutex, MutexGuard, Weak},
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
 use thiserror::Error;
+use tokio::sync::watch;
 use uuid::Uuid;
 
 const FAKE_NODE: &str = "local-fake";
 const PROTECTED_LABEL: &str = "ppr.ignore";
-const SANDBOX_LOCKS: usize = 64;
 
 #[derive(Debug, Error)]
 pub enum RuntimeError {
@@ -71,7 +70,12 @@ pub(crate) struct Runtime {
     backend: Backend,
     max_sandboxes: NonZeroU32,
     sandbox_locks: Mutex<HashMap<Uuid, Weak<Mutex<()>>>>,
-    key_locks: [Mutex<()>; SANDBOX_LOCKS],
+    reservations_changed: watch::Sender<()>,
+}
+
+pub(crate) enum CreateOutcome {
+    Ready(Sandbox),
+    Pending(Uuid),
 }
 
 impl Runtime {
@@ -114,7 +118,7 @@ impl Runtime {
             backend,
             max_sandboxes,
             sandbox_locks: Mutex::new(HashMap::new()),
-            key_locks: std::array::from_fn(|_| Mutex::new(())),
+            reservations_changed: watch::Sender::new(()),
         };
         runtime.recover()?;
         Ok(runtime)
@@ -126,7 +130,7 @@ impl Runtime {
             if sandbox.node_id == self.backend.id() && !sandbox.labels.contains_key(PROTECTED_LABEL)
             {
                 self.backend.call(NodeRequest::Delete { id: sandbox.id })?;
-                self.store()?.cancel_reservation(sandbox.id)?;
+                self.cancel_reservation(sandbox.id)?;
             }
         }
         if matches!(self.backend, Backend::Fake(_)) {
@@ -173,15 +177,16 @@ impl Runtime {
                 let Ok(_guard) = lock.try_lock() else {
                     continue;
                 };
-                let store = self.store()?;
                 let result = if pending {
-                    store.cancel_reservation(sandbox.id)
+                    self.cancel_reservation(sandbox.id)
                 } else {
-                    store.mark_sandbox_deleted(sandbox.id)
+                    self.store()?
+                        .mark_sandbox_deleted(sandbox.id)
+                        .map_err(RuntimeError::from)
                 };
                 match result {
-                    Ok(()) | Err(StoreError::SandboxMissing(_)) => {}
-                    Err(error) => return Err(error.into()),
+                    Ok(()) | Err(RuntimeError::Store(StoreError::SandboxMissing(_))) => {}
+                    Err(error) => return Err(error),
                 }
             }
         }
@@ -213,11 +218,12 @@ impl Runtime {
 
     pub(crate) fn create(
         &self,
-        request: CreateSandbox,
+        request: &CreateSandbox,
         key: Option<&str>,
         started: Instant,
-    ) -> Result<Sandbox, RuntimeError> {
-        let mutate_wait = started.elapsed();
+        mutation_started: Instant,
+    ) -> Result<CreateOutcome, RuntimeError> {
+        let mutate_wait = mutation_started.elapsed();
         if request.labels.contains_key(PROTECTED_LABEL) {
             return Err(RuntimeError::BadRequest(
                 "ppr.ignore is reserved for discovery",
@@ -226,31 +232,20 @@ impl Runtime {
         let id = Uuid::new_v4();
         CreatePhase::record(id, "mutate_wait", mutate_wait);
         let admission = CreatePhase::begin(id, "admit");
-        let _key_lock = if let Some(key) = key {
-            let mut hash = DefaultHasher::new();
-            key.hash(&mut hash);
-            Some(
-                self.key_locks[hash.finish() as usize % SANDBOX_LOCKS]
-                    .lock()
-                    .map_err(|_| RuntimeError::Poisoned)?,
-            )
-        } else {
-            None
-        };
-        let mut store = self.store()?;
-        let profile = store.profile_definition(&request.profile_id)?;
         let sandbox = Sandbox {
             id,
             template_id: request.profile_id.clone(),
-            profile_id: request.profile_id,
+            profile_id: request.profile_id.clone(),
             node_id: self.backend.id().into(),
             state: SandboxState::Running,
-            labels: request.labels,
+            labels: request.labels.clone(),
             created_at_ms: now_ms()?,
         };
 
         let lock = self.sandbox_lock(sandbox.id)?;
         let _sandbox_lock = lock.lock().map_err(|_| RuntimeError::Poisoned)?;
+        let mut store = self.store()?;
+        let profile = store.profile_definition(&request.profile_id)?;
         match store.reserve_sandbox(
             &sandbox,
             key,
@@ -258,10 +253,8 @@ impl Runtime {
             self.max_sandboxes.get(),
         ) {
             Ok(Reservation::New) => {}
-            Ok(Reservation::Replay(original)) => return Ok(original),
-            Ok(Reservation::Pending) => {
-                return Err(RuntimeError::Conflict("sandbox is being created"));
-            }
+            Ok(Reservation::Replay(original)) => return Ok(CreateOutcome::Ready(original)),
+            Ok(Reservation::Pending(id)) => return Ok(CreateOutcome::Pending(id)),
             Ok(Reservation::KeyConflict) => {
                 return Err(RuntimeError::Conflict("idempotency key already used"));
             }
@@ -276,10 +269,10 @@ impl Runtime {
         let profile = profile.expect("reservation requires a known profile");
         if let Err(error) = self
             .start_vm(sandbox.id, profile)
-            .and_then(|()| Ok(self.store()?.finish_reservation(sandbox.id)?))
+            .and_then(|()| self.finish_reservation(sandbox.id))
         {
             match self.backend.call(NodeRequest::Delete { id: sandbox.id }) {
-                Ok(_) => self.store()?.cancel_reservation(sandbox.id)?,
+                Ok(_) => self.cancel_reservation(sandbox.id)?,
                 Err(cleanup) => {
                     tracing::error!(sandbox = %sandbox.id, %cleanup, "sandbox reservation cleanup failed")
                 }
@@ -287,7 +280,40 @@ impl Runtime {
             return Err(error);
         }
         CreatePhase::record(id, "critical_path", started.elapsed());
-        Ok(sandbox)
+        Ok(CreateOutcome::Ready(sandbox))
+    }
+
+    pub(crate) fn reservation_events(&self) -> watch::Receiver<()> {
+        self.reservations_changed.subscribe()
+    }
+
+    pub(crate) fn reservation_result(
+        &self,
+        reservation: Uuid,
+    ) -> Result<Option<CreateOutcome>, RuntimeError> {
+        Ok(self
+            .store()?
+            .reservation_result(reservation)?
+            .map(|(mut sandbox, ready)| {
+                if ready {
+                    sandbox.state = SandboxState::Running;
+                    CreateOutcome::Ready(sandbox)
+                } else {
+                    CreateOutcome::Pending(reservation)
+                }
+            }))
+    }
+
+    fn finish_reservation(&self, id: Uuid) -> Result<(), RuntimeError> {
+        self.store()?.finish_reservation(id)?;
+        self.reservations_changed.send_replace(());
+        Ok(())
+    }
+
+    fn cancel_reservation(&self, id: Uuid) -> Result<(), RuntimeError> {
+        self.store()?.cancel_reservation(id)?;
+        self.reservations_changed.send_replace(());
+        Ok(())
     }
 
     pub(crate) fn get(&self, id: Uuid) -> Result<Sandbox, RuntimeError> {
@@ -418,4 +444,71 @@ fn ensure_unprotected(sandbox: &Sandbox) -> Result<(), RuntimeError> {
         return Err(RuntimeError::Conflict("sandbox is protected by ppr.ignore"));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{AppState, guest_slots::GuestSlots};
+    use std::time::Duration;
+    use tokio::sync::Semaphore;
+
+    #[tokio::test]
+    async fn pending_duplicate_replays_the_result_without_holding_a_lifecycle_worker() {
+        let runtime = Arc::new(
+            Runtime::new(
+                Store::in_memory("test").unwrap(),
+                &pp_profile::built_in_profiles().unwrap(),
+                None,
+                NonZeroU32::new(2).unwrap(),
+            )
+            .unwrap(),
+        );
+        let original = Sandbox {
+            id: Uuid::new_v4(),
+            profile_id: "agent".into(),
+            template_id: "agent".into(),
+            node_id: FAKE_NODE.into(),
+            state: SandboxState::Running,
+            labels: Default::default(),
+            created_at_ms: now_ms().unwrap(),
+        };
+        assert!(matches!(
+            runtime
+                .store()
+                .unwrap()
+                .reserve_sandbox(&original, Some("claim"), Some(2), 2)
+                .unwrap(),
+            Reservation::New
+        ));
+        let state = AppState {
+            runtime: Arc::clone(&runtime),
+            guests: Arc::new(GuestSlots::default()),
+            mutations: Arc::new(Semaphore::new(1)),
+        };
+        let request = CreateSandbox {
+            profile_id: original.profile_id.clone(),
+            labels: Default::default(),
+        };
+        let duplicate = state.clone().create(request.clone(), Some("claim".into()));
+        tokio::pin!(duplicate);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::select! {
+                biased;
+                _ = &mut duplicate => panic!("duplicate completed before the reservation"),
+                permit = state.mutations.acquire() => drop(permit.unwrap()),
+            }
+        })
+        .await
+        .expect("duplicate released the lifecycle worker");
+        let Ok(unrelated) = state.create(request, Some("different".into())).await else {
+            panic!("the unrelated reservation failed");
+        };
+        assert_ne!(unrelated.id, original.id);
+        runtime.finish_reservation(original.id).unwrap();
+        let Ok(replayed) = duplicate.await else {
+            panic!("the duplicate did not replay the completed reservation");
+        };
+        assert_eq!(replayed, original);
+    }
 }
