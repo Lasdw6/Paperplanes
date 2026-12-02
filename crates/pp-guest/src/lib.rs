@@ -26,11 +26,27 @@ pub enum Request {
 #[serde(tag = "status", content = "value", rename_all = "snake_case")]
 pub enum Reply {
     Ok,
-    Exec(ExecResult),
+    Exec(ExecReply),
     File(FileData),
     NotFound,
     Invalid,
     Failed,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct ExecReply {
+    #[serde(flatten)]
+    pub result: ExecResult,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timings: Option<ExecTimings>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct ExecTimings {
+    pub receive_us: u64,
+    pub spawn_us: u64,
+    pub run_us: u64,
+    pub read_bytes: Option<u64>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -87,4 +103,31 @@ pub fn exec_timeout(request: &ExecRequest) -> u32 {
         .timeout_ms
         .unwrap_or(DEFAULT_EXEC_TIMEOUT_MS)
         .min(MAX_EXEC_TIMEOUT_MS)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{from_value, json, to_value};
+
+    #[test]
+    fn exec_reply_remains_compatible_with_guests_and_nodes_without_timings() {
+        let legacy = json!({"status": "exec", "value": {"exit_code": 0, "stdout": "v24.23.0", "stderr": ""}});
+        let Reply::Exec(mut reply) = from_value(legacy.clone()).unwrap() else {
+            panic!("expected a legacy exec reply");
+        };
+        assert!(reply.timings.is_none());
+        reply.timings = Some(ExecTimings {
+            receive_us: 5,
+            spawn_us: 20,
+            run_us: 200,
+            read_bytes: Some(512),
+        });
+        let value = to_value(Reply::Exec(reply)).unwrap();
+        let old_result: ExecResult = from_value(value["value"].clone()).unwrap();
+        assert_eq!(
+            old_result.stdout,
+            legacy["value"]["stdout"].as_str().unwrap()
+        );
+    }
 }

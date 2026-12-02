@@ -6,7 +6,7 @@ use pp_api::{
 use pp_guest::{Reply, Request};
 use pp_profile::{Profile, ValidationError};
 use pp_store::{Reservation, Store, StoreError};
-use pp_vmm::{CreatePhase, FakeVmm, VmmError};
+use pp_vmm::{CreatePhase, FakeVmm, VmmError, record_exec_phase};
 use std::{
     collections::{HashMap, HashSet},
     hash::{DefaultHasher, Hash, Hasher},
@@ -346,12 +346,20 @@ impl Runtime {
         }
     }
 
-    pub(crate) fn guest(&self, id: Uuid, request: Request) -> Result<Reply, RuntimeError> {
+    pub(crate) fn guest(
+        &self,
+        id: Uuid,
+        request: Request,
+        admission: Option<Instant>,
+    ) -> Result<Reply, RuntimeError> {
         let sandbox = self.get(id)?;
         ensure_unprotected(&sandbox)?;
         self.ensure_current_node(&sandbox)?;
         if sandbox.state == SandboxState::Paused {
             return Err(RuntimeError::Conflict("sandbox is paused"));
+        }
+        if let Some(started) = admission {
+            record_exec_phase(id, "exec_admit", started.elapsed());
         }
         match self.backend.call(NodeRequest::Guest { id, request })? {
             NodeReply::Guest(Reply::NotFound) => {

@@ -52,6 +52,17 @@ impl Drop for CreatePhase {
     }
 }
 
+pub fn record_exec_phase(sandbox: Uuid, phase: &'static str, elapsed: Duration) {
+    tracing::info!(
+        target: "pp_exec",
+        %sandbox,
+        phase,
+        elapsed_us = elapsed.as_micros() as u64,
+        end_monotonic_us = monotonic_micros(),
+        "sandbox exec phase"
+    );
+}
+
 #[cfg(target_os = "linux")]
 fn monotonic_micros() -> Option<u64> {
     let mut time = libc::timespec {

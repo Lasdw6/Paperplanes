@@ -14,7 +14,7 @@ use self::{
 };
 use crate::{
     Capabilities, CreatePhase, MachineConfig, PreparedImage, SNAPSHOT_FORMAT_VERSION, Snapshot,
-    SnapshotMetadata, Vmm, VmmError,
+    SnapshotMetadata, Vmm, VmmError, record_exec_phase,
 };
 use pp_guest::{Reply, Request};
 use pp_profile::{Guest, ReadinessCheck};
@@ -656,7 +656,28 @@ impl Vmm for Firecracker {
             }
             _ => Duration::from_secs(5),
         };
-        machine.guest(request, timeout).map_err(driver_error)
+        let exec = matches!(&request, Request::Exec(_));
+        let reply = machine
+            .guest(request, timeout, exec.then_some(id))
+            .map_err(driver_error)?;
+        if let Reply::Exec(response) = &reply
+            && let Some(timings) = &response.timings
+        {
+            for (phase, elapsed) in [
+                ("exec_received", timings.receive_us),
+                ("exec_spawned", timings.spawn_us),
+                ("exec_exited", timings.run_us),
+            ] {
+                record_exec_phase(id, phase, Duration::from_micros(elapsed));
+            }
+            if let Some(read_bytes) = timings.read_bytes {
+                tracing::info!(
+                    target: "pp_exec", sandbox = %id, read_bytes,
+                    "sandbox exec guest disk"
+                );
+            }
+        }
+        Ok(reply)
     }
 }
 
@@ -819,12 +840,13 @@ impl Machine {
         Ok(())
     }
 
-    fn guest(&self, request: Request, timeout: Duration) -> io::Result<Reply> {
+    fn guest(&self, request: Request, timeout: Duration, exec: Option<Uuid>) -> io::Result<Reply> {
         guest(
             &self.root().join("run/guest.sock"),
             self.uid(),
             request,
             timeout,
+            exec,
         )
     }
 
@@ -844,7 +866,11 @@ impl Machine {
             if !self.alive()? {
                 return Err(io::Error::from(io::ErrorKind::BrokenPipe));
             }
-            match self.guest(Request::Health, remaining.min(Duration::from_millis(250)))? {
+            match self.guest(
+                Request::Health,
+                remaining.min(Duration::from_millis(250)),
+                None,
+            )? {
                 Reply::Ok => Ok(()),
                 _ => Err(io::Error::other("guest did not report ready")),
             }
@@ -859,7 +885,7 @@ impl Machine {
                 .as_nanos(),
         )
         .map_err(io::Error::other)?;
-        match self.guest(Request::SetClock { unix_ns }, Duration::from_secs(1))? {
+        match self.guest(Request::SetClock { unix_ns }, Duration::from_secs(1), None)? {
             Reply::Ok => Ok(()),
             _ => Err(io::Error::other("guest clock synchronization failed")),
         }

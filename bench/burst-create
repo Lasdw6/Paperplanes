@@ -6,11 +6,12 @@ from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 import json
 import math
+import os
 from pathlib import Path
 import re
 import subprocess
 import sys
-from threading import Barrier
+from threading import Barrier, Event, Thread
 import time
 from urllib.error import HTTPError, URLError
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
@@ -22,15 +23,81 @@ class NoRedirect(HTTPRedirectHandler):
         return None
 
 
-def percentiles(values):
+def percentiles(values, unit="ms"):
     ordered = sorted(values)
     result = {"samples": len(ordered)}
     for percentile in (50, 95, 99):
-        result[f"p{percentile}_ms"] = (
+        label = f"p{percentile}_{unit}" if unit else f"p{percentile}"
+        result[label] = (
             round(ordered[math.ceil(len(ordered) * percentile / 100) - 1], 3)
             if ordered else None
         )
     return result
+
+
+class HostSampler:
+    """Sample CPU ticks, runnable tasks and block reads on the sandbox volume."""
+
+    def __init__(self, sandbox_volume):
+        device = sandbox_volume.stat().st_dev
+        self.block_stat = Path(f"/sys/dev/block/{os.major(device)}:{os.minor(device)}/stat")
+        self.stop = Event()
+        self.samples = []
+        self.error = None
+        self.started = time.perf_counter_ns()
+
+    def snapshot(self):
+        lines = Path("/proc/stat").read_text().splitlines()
+        cpu = tuple(int(field) for field in lines[0].split()[1:9])
+        runnable = next(int(line.split()[1]) for line in lines if line.startswith("procs_running "))
+        disk_bytes = int(self.block_stat.read_text().split()[2]) * 512
+        return (time.perf_counter_ns() - self.started) / 1e6, cpu, runnable, disk_bytes
+
+    def run(self):
+        try:
+            previous = self.snapshot()
+            while True:
+                done = self.stop.wait(0.1)
+                current = self.snapshot()
+                start_ms, prior_cpu, _, prior_bytes = previous
+                end_ms, cpu, runnable, disk_bytes = current
+                # The kernel can report a small decrease in iowait across reads.
+                ticks = [max(0, now - before) for now, before in zip(cpu, prior_cpu)]
+                total = sum(ticks)
+                if total:
+                    user, nice, system, idle, iowait, irq, softirq, steal = ticks
+                    self.samples.append({
+                        "start_ms": start_ms, "end_ms": end_ms, "runnable": runnable,
+                        "us": 100 * (user + nice) / total,
+                        "sy": 100 * (system + irq + softirq) / total,
+                        "id": 100 * idle / total, "wa": 100 * iowait / total,
+                        "st": 100 * steal / total,
+                        "disk_read_bytes": max(0, disk_bytes - prior_bytes),
+                    })
+                if done:
+                    return
+                previous = current
+        except (OSError, ValueError, IndexError, StopIteration) as error:
+            self.error = type(error).__name__
+
+
+def cgroup_counters(sandbox_id):
+    parent = Path("/sys/fs/cgroup/paperplanes-vms") / sandbox_id
+    try:
+        memory = dict(line.split() for line in (parent / "memory.stat").read_text().splitlines())
+        counters = {name: int(memory[name]) for name in ("pgfault", "pgmajfault")}
+    except (OSError, ValueError, KeyError):
+        return {}
+    try:
+        io_stats = (parent / "io.stat").read_text().split()
+        if not io_stats or any(field.startswith("rbytes=") for field in io_stats):
+            counters["host_read_bytes"] = sum(int(field[7:]) for field in io_stats if field.startswith("rbytes="))
+    except (OSError, ValueError):
+        pass
+    return counters
+
+
+EXEC_COUNTERS = ("pgfault", "pgmajfault", "host_read_bytes")
 
 
 def journal_phases(since, sandbox_ids):
@@ -44,7 +111,7 @@ def journal_phases(since, sandbox_ids):
     # tracing-subscriber can preserve terminal formatting in journal messages.
     messages = re.sub(r"\x1b\[[0-9;]*m", "", result.stdout)
     for sandbox, phase, elapsed, end in re.findall(
-        r'pp_create: sandbox create phase sandbox=([a-f0-9-]+) phase="([a-z_]+)"'
+        r'pp_(?:create|exec): sandbox (?:create|exec) phase sandbox=([a-f0-9-]+) phase="([a-z_]+)"'
         r' elapsed_us=(\d+)(?: end_monotonic_us=(\d+))?',
         messages,
     ):
@@ -57,15 +124,31 @@ def journal_phases(since, sandbox_ids):
         node = phases_us.get("warm_lookup") or phases_us.get("host_admit")
         if admit and node and node[0] >= admit[1]:
             phases[sandbox]["node_rpc"] = (node[0] - admit[1]) / 1000
-    return phases
+        exec_admit = phases_us.get("exec_admit")
+        vsock = phases_us.get("vsock_connect")
+        if exec_admit and vsock and vsock[0] >= exec_admit[1]:
+            phases[sandbox]["exec_node_dispatch"] = (vsock[0] - exec_admit[1]) / 1000
+    guest_reads = {
+        sandbox: int(read_bytes) for sandbox, read_bytes in re.findall(
+            r'pp_exec: sandbox exec guest disk sandbox=([a-f0-9-]+) read_bytes=(\d+)', messages,
+        ) if sandbox in sandbox_ids
+    }
+    return phases, guest_reads
 
 
 def summarize(samples):
     successful = [sample for sample in samples if sample["success"]]
     phases = defaultdict(list)
+    counters = defaultdict(list)
     for sample in samples:
         for phase, elapsed in sample.get("phase_ms", {}).items():
             phases[phase].append(elapsed)
+        stats = sample.get("exec_counters", {})
+        for name in EXEC_COUNTERS:
+            if f"{name}_before" in stats and f"{name}_after" in stats:
+                counters[name].append(stats[f"{name}_after"] - stats[f"{name}_before"])
+        if "guest_read_bytes" in stats:
+            counters["guest_read_bytes"].append(stats["guest_read_bytes"])
     return {
         "attempts": len(samples),
         "successes": len(successful),
@@ -73,6 +156,7 @@ def summarize(samples):
         "create": percentiles([sample["create_ms"] for sample in samples if "create_ms" in sample]),
         "tti": percentiles([sample["tti_ms"] for sample in successful]),
         "phases": {phase: percentiles(values) for phase, values in sorted(phases.items())},
+        "exec_counters": {name: percentiles(values, unit=None) for name, values in sorted(counters.items())},
     }
 
 
@@ -101,6 +185,17 @@ def compare(argv):
                         row[metric] = float(sample[metric])
                 row["phase_ms"] = {phase: float(value) for phase, value in sample.get("phase_ms", {}).items()
                                    if re.fullmatch(r"[a-z_]+", phase)}
+                stats = sample.get("exec_counters", {})
+                counter_names = [f"{name}_{edge}" for name in EXEC_COUNTERS for edge in ("before", "after")]
+                counter_names.append("guest_read_bytes")
+                if stats:
+                    row["exec_counters"] = {name: int(stats[name]) for name in counter_names if name in stats}
+                timeline = sample.get("burst_ms", {})
+                if timeline:
+                    row["burst_ms"] = {
+                        field: float(timeline[field]) for field in ("create_request", "create_response", "exec_request", "exec_response")
+                        if field in timeline
+                    }
                 groups[(row["concurrency"], row.get("cache", ""))][side].append(row)
 
     comparisons = []
@@ -130,6 +225,8 @@ def main():
     parser.add_argument("--repetition", type=int, help="label a repeated run")
     parser.add_argument("--token-file", type=Path, required=True, help="plain bearer token file")
     parser.add_argument("--journal", action="store_true", help="read local service phase logs")
+    parser.add_argument("--host-stats", type=Path, metavar="SANDBOX_VOLUME",
+                        help="sample Linux host and dedicated-volume stats during the burst")
     parser.add_argument("--delete-created", action="store_true", help="delete only this burst's sandboxes using an admin token")
     args = parser.parse_args()
     if args.concurrency < 1:
@@ -163,14 +260,27 @@ def main():
             sandbox = request(opener, "POST", "/sandboxes", {
                 "profile_id": args.profile, "labels": {"pp.bench.burst": run_id},
             }, key=f"burst-{run_id}-{index}")
-            sample["create_ms"] = (time.perf_counter_ns() - started) / 1e6
+            created = time.perf_counter_ns()
+            sample["create_ms"] = (created - started) / 1e6
             sandbox_id = str(UUID(sandbox["id"]))
             sample["sandbox_id"] = sandbox_id
             phase = "exec"
-            result = request(opener, "POST", f"/sandboxes/{sandbox_id}/exec", {"argv": ["node", "-v"]})
+            if sampler:
+                sample["burst_ms"] = {"create_request": (started - sampler.started) / 1e6,
+                                      "create_response": (created - sampler.started) / 1e6}
+                sample["exec_counters"] = {f"{name}_before": value for name, value in cgroup_counters(sandbox_id).items()}
+                sample["burst_ms"]["exec_request"] = (time.perf_counter_ns() - sampler.started) / 1e6
+            try:
+                result = request(opener, "POST", f"/sandboxes/{sandbox_id}/exec", {"argv": ["node", "-v"]})
+                completed = time.perf_counter_ns()
+                if sampler:
+                    sample["burst_ms"]["exec_response"] = (completed - sampler.started) / 1e6
+            finally:
+                if sampler:
+                    sample["exec_counters"].update({f"{name}_after": value for name, value in cgroup_counters(sandbox_id).items()})
             if result["exit_code"] == 0 and re.fullmatch(r"v\d+\.\d+\.\d+", result["stdout"].strip()):
                 sample.update(success=True, node=result["stdout"].strip(),
-                              tti_ms=(time.perf_counter_ns() - started) / 1e6)
+                              tti_ms=(completed - started) / 1e6)
             else:
                 sample["error"] = f"exec: node -v returned exit code {result['exit_code']} or invalid output"
         except HTTPError as error:
@@ -179,8 +289,17 @@ def main():
             sample["error"] = f"{phase}: {type(error).__name__}"
         return sample
 
-    with ThreadPoolExecutor(max_workers=args.concurrency) as pool:
-        samples = list(pool.map(create, range(args.concurrency)))
+    sampler = HostSampler(args.host_stats) if args.host_stats else None
+    monitor = Thread(target=sampler.run) if sampler else None
+    if monitor:
+        monitor.start()
+    try:
+        with ThreadPoolExecutor(max_workers=args.concurrency) as pool:
+            samples = list(pool.map(create, range(args.concurrency)))
+    finally:
+        if monitor:
+            sampler.stop.set()
+            monitor.join()
 
     cleanup_errors = []
     if args.delete_created:
@@ -199,11 +318,21 @@ def main():
         except (URLError, OSError, ValueError, KeyError) as error:
             cleanup_errors.append(f"inventory: {error}")
 
-    if args.journal:
-        phase_map = journal_phases(since, {sample["sandbox_id"] for sample in samples if "sandbox_id" in sample})
-        for sample in samples:
-            if "sandbox_id" in sample:
-                sample["phase_ms"] = phase_map.get(sample["sandbox_id"], {})
+    sandbox_ids = {sample["sandbox_id"] for sample in samples if "sandbox_id" in sample}
+    phase_map, guest_reads = journal_phases(since, sandbox_ids) if args.journal else ({}, {})
+    for sample in samples:
+        sandbox_id = sample.get("sandbox_id")
+        phases = phase_map.get(sandbox_id, {})
+        if sandbox_id in guest_reads:
+            sample.setdefault("exec_counters", {})["guest_read_bytes"] = guest_reads[sandbox_id]
+        if sample["success"]:
+            after_create = sample["tti_ms"] - sample["create_ms"]
+            phases["client_after_create"] = after_create
+            tracked = ("exec_admit", "exec_node_dispatch", "rpc_total")
+            if all(phase in phases for phase in tracked):
+                phases["client_exec_other"] = max(0, after_create - sum(phases[phase] for phase in tracked))
+        if phases:
+            sample["phase_ms"] = phases
 
     summary = summarize(samples)
     print(json.dumps({
@@ -215,6 +344,7 @@ def main():
         **summary,
         "cleanup_errors": cleanup_errors,
         "samples": samples,
+        "host_stats": {"samples": sampler.samples, "error": sampler.error} if sampler else None,
     }))
     return int(summary["successes"] != args.concurrency or bool(cleanup_errors))
 
