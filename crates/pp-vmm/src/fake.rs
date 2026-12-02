@@ -96,6 +96,11 @@ impl Vmm for FakeVmm {
         self.state()?.insert(id, VmState::Created)
     }
 
+    fn start_warm(&self, id: Uuid, _profile: &str, config: &MachineConfig) -> Result<(), VmmError> {
+        self.create(id, config)?;
+        self.start(id)
+    }
+
     fn start(&self, id: Uuid) -> Result<(), VmmError> {
         self.state()?.transition(
             id,

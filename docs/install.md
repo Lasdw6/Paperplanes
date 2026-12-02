@@ -129,6 +129,26 @@ arrival order. Each sandbox receives its own network.
 The bundled guest signals readiness over vsock after it starts listening for
 commands. Images without guest protocol metadata use the health probe for
 compatibility.
+
+To enable snapshot-backed starts, set a workload profile to
+<code>{"mode":"warm"}</code> in its <code>start</code> field and use the
+bundled guest image. The first create boots one private template through
+guest readiness with egress blocked, flushes its disk, and captures the
+template. The node checks the stored Firecracker version and CPU model before
+restoring it into a separate jail with a fresh namespace and TAP device.
+Before serving commands, the clone synchronizes UTC over vsock, receives a
+new <code>/etc/machine-id</code>, updates its persistent and running hostname,
+and reseeds its kernel RNG with 256 bits from the host. Templates contain
+the bundled guest agent and the files baked into the image. The node rebuilds
+the template after a node restart or an image, kernel, or workload definition
+change. [Firecracker snapshot security](https://github.com/firecracker-microvm/firecracker/blob/v1.14.1/docs/snapshotting/snapshot-support.md#snapshot-security-and-uniqueness)
+
+Set <code>"pool_size": 2</code> in that same <code>start</code> object to
+provision two paused clones when the node starts. Idle clones count against
+host resource admission. After the initial pool is consumed, creates restore
+from the cached template. A capacity error during pool preparation leaves
+the clones prepared so far available.
+
 If the node restarts, it discards running and starting VMs, cleans up their
 resources and releases the slots. Completed snapshots persist.
 <code>ppr.ignore</code> is reserved for discovery and rejected on create.

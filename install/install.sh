@@ -227,7 +227,7 @@ mv -T -- "$staged_rootfs" "$sandbox_dir/base-images/agent-rootfs.ext4"
 staged_rootfs=
 ln -sfn -- "$sandbox_dir/base-images/agent-rootfs.ext4" "$data/assets/agent-rootfs.ext4"
 if "$managed_image"; then
-    printf '1\n' > "$data/assets/agent-rootfs.pp-guest"
+    printf '2\n' > "$data/assets/agent-rootfs.pp-guest"
 else
     rm -f -- "$data/assets/agent-rootfs.pp-guest"
 fi
