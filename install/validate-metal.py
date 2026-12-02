@@ -13,7 +13,10 @@ from pathlib import Path
 import platform
 import secrets
 import shutil
+import socket
+import sqlite3
 import statistics
+import struct
 import subprocess
 import tempfile
 import time
@@ -21,22 +24,35 @@ import urllib.parse
 import uuid
 
 
-STATE = Path("/var/lib/paperplanes/node")
+STATE = Path("/var/lib/paperplanes-sandboxes")
+NODE_SOCKET = "/run/paperplanes-node.sock"
+CGROUPS = Path("/sys/fs/cgroup/paperplanes-vms")
+DATABASE = "/var/lib/paperplanes/server/runtime.sqlite3"
 LIMIT = 10
+
+
+class NodeConnection(http.client.HTTPConnection):
+    def connect(self):
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.settimeout(self.timeout)
+        self.sock.connect(NODE_SOCKET)
+        peer = self.sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
+        if struct.unpack("3i", peer)[1] != 0:
+            raise PermissionError("unexpected node socket UID")
 
 
 def mark(label):
     print(f"{datetime.now(timezone.utc).isoformat()} {label}", flush=True)
 
 
-def call(method, path, token=None, payload=None, headers=None, port=8080):
+def call(method, path, token=None, payload=None, headers=None, local_node=False):
     headers = dict(headers or {})
     if token:
         headers["Authorization"] = f"Bearer {token}"
     if isinstance(payload, dict):
         headers["Content-Type"] = "application/json"
         payload = json.dumps(payload).encode()
-    conn = http.client.HTTPConnection("localhost", port, timeout=380)
+    conn = (NodeConnection if local_node else http.client.HTTPConnection)("localhost", 8080, timeout=380)
     start = time.monotonic()
     try:
         conn.request(method, path, body=payload, headers=headers)
@@ -116,7 +132,7 @@ def node(operation, shared, version="v0", **fields):
     return call(
         "POST", "/node", shared,
         {"node_protocol_version": version, "message": {"operation": operation, **fields}},
-        port=8081,
+        local_node=True,
     )
 
 
@@ -137,9 +153,111 @@ def check_clean():
     assert not any(link["ifname"].startswith("ppv") for link in links)
     assert not any(" pp_" in line for line in tables.splitlines())
     assert processes.returncode == 1
+    assert subprocess.run(["pgrep", "-x", "jailer"], capture_output=True, check=False).returncode == 1
     assert not list((STATE / "jails" / "firecracker").iterdir())
     assert not list((STATE / "snapshots").iterdir())
-    print("Cleanup verified: zero Firecracker processes, jails, snapshots, namespaces, TAP/veth pairs or nftables tables.")
+    assert not any(path.is_dir() for path in CGROUPS.iterdir())
+    print("Cleanup verified: zero jailer/Firecracker processes, cgroups, jails, snapshots, namespaces, TAP/veth pairs or nftables tables.")
+
+
+def cpu_usage(group):
+    return int(dict(row.split() for row in (group / "cpu.stat").read_text().splitlines())["usage_usec"])
+
+
+def resource_limits(vm, peer, read, operate):
+    group = CGROUPS / str(uuid.UUID(vm))
+    assert (group / "cpu.max").read_text().split() == ["100000", "100000"]
+    memory_limit = int((group / "memory.max").read_text())
+    assert memory_limit == (1024 + 128 + 64) * 1024**2
+    assert (group / "memory.swap.max").read_text().strip() == "0"
+    meminfo, elapsed = execute(vm, operate, ["sh", "-c", "head -1 /proc/meminfo"])
+    assert 800 * 1024 < int(meminfo["stdout"].split()[1]) <= 1024 * 1024
+    pressure, pressure_ms = execute(vm, operate,
+                                    ["awk", 'BEGIN { for (i=0;i<1500000;i++) a[i]=sprintf("%1024s","x") }'],
+                                    timeout=35_000)
+    assert pressure["exit_code"] == 137, pressure
+    before = cpu_usage(group)
+    started = time.monotonic_ns()
+    execute(vm, operate, ["sh", "-c", "timeout 4 yes >/dev/null"], timeout=6500)
+    wall = (time.monotonic_ns() - started) / 1000
+    used = cpu_usage(group) - before
+    peak = int((group / "memory.peak").read_text())
+    assert 0 < peak <= memory_limit
+    assert 0 < used <= wall * 1.15
+    print(f"VM cgroup memory.max={memory_limit} bytes, memory.peak={peak} bytes, "
+          f"CPU usage={used / 1000:.2f} ms in {wall / 1000:.2f} ms, guest memory query={elapsed:.2f} ms. "
+          f"Over-limit guest allocation was OOM-killed in {pressure_ms:.2f} ms.")
+
+    vm_path = sandbox_path(vm)
+    start = time.monotonic()
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        fill = pool.submit(execute, vm, operate,
+                           ["dd", "if=/dev/zero", "of=/root/volume-fill", "bs=8M", "status=none"], 120_000)
+        _, inventory_ms = expect(200, call("GET", "/v0/sandboxes", read))
+        other, other_ms = execute(peer, operate, ["sh", "-c", "echo peer-ok"])
+        assert other["stdout"].strip() == "peer-ok"
+        result, _ = fill.result()
+    assert result["exit_code"] != 0 and "No space left on device" in result["stderr"], result
+    disk = STATE / "jails" / "firecracker" / str(uuid.UUID(vm)) / "root/rootfs.ext4"
+    assert disk.stat().st_blocks * 512 >= disk.stat().st_size == 4 * 1024**3
+    _, after_ms = expect(200, call("GET", "/v0/sandboxes", read))
+    file_round_trip(peer, operate)
+    expect(200, call("POST", vm_path + "/exec", operate, {"argv": ["rm", "-f", "/root/volume-fill"]}))
+    print(f"Disk fill stopped at the 4 GiB image after {time.monotonic() - start:.2f} s. "
+          f"Peer exec {other_ms:.2f} ms. SQLite inventory during/after fill {inventory_ms:.2f}/{after_ms:.2f} ms.")
+
+
+def check_guest_isolation(vm, peer, operate, admin):
+    path = sandbox_path(vm)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        waiting = pool.submit(call, "POST", path + "/exec", operate, {"argv": ["sleep", "90"], "timeout_ms": 100_000})
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            response = call("POST", path + "/exec", operate, {"argv": ["true"]})
+            if response[0] == 409:
+                break
+            time.sleep(0.02)
+        else:
+            raise AssertionError("guest operation never held the per-VM slot")
+        _, peer_ms = execute(peer, operate, ["true"])
+        _, delete_ms = expect(204, call("DELETE", path, admin))
+        assert delete_ms < 3_000
+        assert waiting.result(timeout=6)[0] != 200
+    print(f"While a guest request was pending, peer exec took {peer_ms:.2f} ms and same-VM delete {delete_ms:.2f} ms.")
+
+
+def check_crash_recovery(read, operate, admin):
+    service = "paperplanes-node.service"
+    pid = int(subprocess.check_output(["systemctl", "show", "--property=MainPID", "--value", service]))
+    start = time.monotonic()
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        creating = pool.submit(call, "POST", "/v0/sandboxes", operate, {"profile_id": "agent"})
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            if any(path.is_dir() for path in CGROUPS.iterdir()):
+                break
+            time.sleep(0.002)
+        else:
+            raise AssertionError("create did not reach its VMM cgroup")
+        assert not creating.done(), "create completed before the failure was triggered"
+        os.kill(pid, 9)
+        assert creating.result(timeout=30)[0] != 201
+    deadline = time.monotonic() + 15
+    while time.monotonic() < deadline:
+        new_pid = int(subprocess.check_output(["systemctl", "show", "--property=MainPID", "--value", service]))
+        with sqlite3.connect(f"file:{DATABASE}?mode=ro", uri=True) as conn:
+            reserved = conn.execute("SELECT count(*) FROM sandboxes WHERE deleted = 0").fetchone()[0]
+        if new_pid not in (0, pid) and reserved == 0:
+            break
+        time.sleep(0.1)
+    else:
+        raise AssertionError("node restart did not release the reservation")
+    check_clean()
+    inventory, _ = expect(200, call("GET", "/v0/sandboxes", read))
+    assert not inventory["items"]
+    created, _ = expect(201, call("POST", "/v0/sandboxes", operate, {"profile_id": "agent"}))
+    expect(204, call("DELETE", sandbox_path(created["id"]), admin))
+    print(f"SIGKILL during create recovered, passed cleanup, and admitted a replacement in {time.monotonic() - start:.2f} s.")
 
 
 def validate(tokens):
@@ -153,6 +271,9 @@ def validate(tokens):
     expect(409, node("describe", shared, version="mismatch"))
     expect(401, node("describe", "invalid-validation-token"))
     expect(403, call("POST", "/v0/sandboxes", read, {"profile_id": "agent"}))
+    expect(400, call("POST", "/v0/sandboxes", operate, {"profile_id": "agent", "labels": {"ppr.ignore": "true"}}))
+    oversized, _ = expect(409, call("POST", "/v0/sandboxes", operate, {"profile_id": "agent-oversized-test"}))
+    assert oversized["error"]["code"] == "capacity_exceeded" and oversized["error"]["details"]["scope"] == "host"
 
     def create(index):
         return call(
@@ -240,7 +361,10 @@ def validate(tokens):
         if snapshot:
             shutil.rmtree(STATE / "snapshots" / str(uuid.UUID(snapshot["id"])))
 
-    for _, vm, _ in winners[1:]:
+    blocked, peer = [vm["id"] for _, vm, _ in winners[1:3]]
+    resource_limits(blocked, peer, read, operate)
+    check_guest_isolation(blocked, peer, operate, admin)
+    for _, vm, _ in winners[2:]:
         expect(204, call("DELETE", sandbox_path(vm["id"]), admin))
     assert expect(201, create(original_index))[0] == first
     print("Admin deleted all ten sandboxes and the original idempotency response replayed after deletion.")
@@ -253,22 +377,26 @@ def validate(tokens):
     check_network(allowed["id"], operate, allowed=True)
     expect(204, call("DELETE", sandbox_path(allowed["id"]), admin))
     check_clean()
+    check_crash_recovery(read, operate, admin)
+    check_clean()
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("checkout", type=Path, help="public Paperplanes source checkout")
     parser.add_argument("--reuse-installed", action="store_true", help="rerun on the same dedicated validation host")
+    parser.add_argument("--tokens-file", type=Path, help="reuse scoped test tokens from a documented source installation")
     args = parser.parse_args()
     checkout = args.checkout.resolve()
     if os.geteuid() != 0:
         parser.error("run as root on a fresh dedicated host")
-    if not args.reuse_installed and Path("/etc/paperplanes").exists():
+    if not args.reuse_installed and not args.tokens_file and Path("/etc/paperplanes").exists():
         parser.error("this harness requires a fresh host")
-    if args.reuse_installed:
+    if args.reuse_installed or args.tokens_file:
         check_clean()
     print(f"Host kernel {platform.release()} ({platform.machine()})", flush=True)
-    tokens = {scope: secrets.token_hex(32) for scope in ("read", "operate", "admin")}
+    tokens = (json.loads(args.tokens_file.read_text()) if args.tokens_file
+              else {scope: secrets.token_hex(32) for scope in ("read", "operate", "admin")})
     with tempfile.TemporaryDirectory(prefix="paperplanes-validation-") as tempdir:
         config = Path(tempdir) / "hashes.json"
         config.write_text(json.dumps([
@@ -282,12 +410,22 @@ def main():
         agent["admission"]["max_per_node"] = 1
         agent["egress"]["allowlist"] = [{"host": "1.1.1.1/32", "port": 443}]
         (profile_dir / "agent-allow-test.json").write_text(json.dumps(agent) + "\n")
-        mark("Running the public source installer with a fleet cap of ten")
-        subprocess.run([
-            "bash", checkout / "install/install.sh", "--token-config", config,
-            "--max-sandboxes", str(LIMIT), "--profiles-dir", profile_dir,
-        ], check=True)
-        if args.reuse_installed:
+        agent["id"] = "agent-oversized-test"
+        agent["resources"]["disk_mb"] = 1024 * 1024
+        (profile_dir / "agent-oversized-test.json").write_text(json.dumps(agent) + "\n")
+        if args.tokens_file:
+            for name in ("agent-allow-test.json", "agent-oversized-test.json"):
+                subprocess.run(["install", "-m", "0640", "-g", "paperplanes", profile_dir / name,
+                                "/etc/paperplanes/profiles"], check=True)
+            Path("/etc/paperplanes/server.env").write_text(f"MAX_SANDBOXES={LIMIT}\n")
+            subprocess.run(["systemctl", "restart", "paperplanes-server.service"], check=True)
+        else:
+            mark("Running the public source installer with a fleet cap of ten")
+            subprocess.run([
+                "bash", checkout / "install/install.sh", "--token-config", config,
+                "--max-sandboxes", str(LIMIT), "--profiles-dir", profile_dir,
+            ], check=True)
+        if args.reuse_installed and not args.tokens_file:
             subprocess.run(["systemctl", "restart", "paperplanes-node.service", "paperplanes-server.service"], check=True)
     await_health()
     mark("Public source installation ready for API calls")
