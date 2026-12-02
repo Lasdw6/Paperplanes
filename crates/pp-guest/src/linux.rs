@@ -1,5 +1,8 @@
 use pp_api::{ExecRequest, ExecResult};
-use pp_guest::{FileData, MAX_EXEC_OUTPUT, MAX_FILE_BYTES, PORT, Reply, Request, exec_timeout};
+use pp_guest::{
+    ExecReply, ExecTimings, FileData, MAX_EXEC_OUTPUT, MAX_FILE_BYTES, PORT, Reply, Request,
+    exec_timeout,
+};
 use std::{
     ffi::CString,
     fs::{self, File, OpenOptions},
@@ -122,19 +125,20 @@ fn listen() -> io::Result<()> {
         if address.svm_cid != libc::VMADDR_CID_HOST {
             continue;
         }
+        let accepted = Instant::now();
         stream.set_read_timeout(Some(Duration::from_secs(5)))?;
         stream.set_write_timeout(Some(Duration::from_secs(5)))?;
         if let Ok(request) = pp_guest::read_frame(&mut stream) {
-            let reply = handle(request);
+            let reply = handle(request, accepted);
             let _ = pp_guest::write_frame(&mut stream, &reply);
         }
     }
 }
 
-fn handle(request: Request) -> Reply {
+fn handle(request: Request, accepted: Instant) -> Reply {
     let result = match request {
         Request::Health => Ok(Reply::Ok),
-        Request::Exec(request) => exec(request).map(Reply::Exec),
+        Request::Exec(request) => exec(request, accepted).map(Reply::Exec),
         Request::Read { path } => read(&path).map(|bytes| Reply::File(FileData::encode(&bytes))),
         Request::Write { path, data } => data
             .decode()
@@ -204,7 +208,9 @@ fn write(path: &str, bytes: &[u8]) -> io::Result<()> {
     file.sync_all()
 }
 
-fn exec(request: ExecRequest) -> io::Result<ExecResult> {
+fn exec(request: ExecRequest, accepted: Instant) -> io::Result<ExecReply> {
+    let received = Instant::now();
+    let read_before = root_disk_read_bytes();
     let (program, args) = request
         .argv
         .split_first()
@@ -231,18 +237,22 @@ fn exec(request: ExecRequest) -> io::Result<ExecResult> {
             if error.kind() == io::ErrorKind::NotFound
                 || error.kind() == io::ErrorKind::PermissionDenied =>
         {
-            return Ok(ExecResult {
-                exit_code: if error.kind() == io::ErrorKind::NotFound {
-                    127
-                } else {
-                    126
+            return Ok(ExecReply {
+                result: ExecResult {
+                    exit_code: if error.kind() == io::ErrorKind::NotFound {
+                        127
+                    } else {
+                        126
+                    },
+                    stdout: String::new(),
+                    stderr: error.to_string(),
                 },
-                stdout: String::new(),
-                stderr: error.to_string(),
+                timings: None,
             });
         }
         Err(error) => return Err(error),
     };
+    let spawned = Instant::now();
     let mut stdout = Output::new(child.stdout.take().expect("stdout is piped"));
     let mut stderr = Output::new(child.stderr.take().expect("stderr is piped"));
     let deadline = Instant::now() + timeout;
@@ -272,11 +282,29 @@ fn exec(request: ExecRequest) -> io::Result<ExecResult> {
         unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
         let _ = child.wait();
     }
-    Ok(ExecResult {
-        exit_code: result?.unwrap_or(124),
-        stdout: String::from_utf8_lossy(&stdout.bytes).into_owned(),
-        stderr: String::from_utf8_lossy(&stderr.bytes).into_owned(),
+    let exited = Instant::now();
+    let read_bytes = read_before
+        .zip(root_disk_read_bytes())
+        .and_then(|(before, after)| after.checked_sub(before));
+    Ok(ExecReply {
+        result: ExecResult {
+            exit_code: result?.unwrap_or(124),
+            stdout: String::from_utf8_lossy(&stdout.bytes).into_owned(),
+            stderr: String::from_utf8_lossy(&stderr.bytes).into_owned(),
+        },
+        timings: Some(ExecTimings {
+            receive_us: received.duration_since(accepted).as_micros() as u64,
+            spawn_us: spawned.duration_since(received).as_micros() as u64,
+            run_us: exited.duration_since(spawned).as_micros() as u64,
+            read_bytes,
+        }),
     })
+}
+
+fn root_disk_read_bytes() -> Option<u64> {
+    let stats = fs::read_to_string("/sys/block/vda/stat").ok()?;
+    let sectors: u64 = stats.split_whitespace().nth(2)?.parse().ok()?;
+    sectors.checked_mul(512)
 }
 
 struct Output<T> {

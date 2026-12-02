@@ -58,10 +58,11 @@ impl AppState {
     }
 
     async fn guest(self, id: Uuid, request: GuestRequest) -> Result<Reply, HttpError> {
+        let admission = matches!(&request, GuestRequest::Exec(_)).then(Instant::now);
         let permit = self.guests.acquire(id).map_err(RuntimeError::from)?;
         self.run(move |runtime| {
             let _permit = permit;
-            runtime.guest(id, request)
+            runtime.guest(id, request, admission)
         })
         .await
     }
@@ -283,7 +284,7 @@ async fn exec(
         return Err(HttpError::bad_request("invalid argv or timeout_ms"));
     }
     match state.guest(id, GuestRequest::Exec(request)).await? {
-        Reply::Exec(result) => Ok(Json(result)),
+        Reply::Exec(reply) => Ok(Json(reply.result)),
         _ => Err(HttpError::internal("unexpected guest exec response")),
     }
 }

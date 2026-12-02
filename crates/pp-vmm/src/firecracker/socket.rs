@@ -1,3 +1,4 @@
+use crate::record_exec_phase;
 use pp_guest::{Reply, Request};
 use serde_json::Value;
 use std::{
@@ -11,6 +12,7 @@ use std::{
     ptr,
     time::{Duration, Instant},
 };
+use uuid::Uuid;
 
 pub fn api(socket: &Path, uid: u32, method: &str, path: &str, body: Value) -> io::Result<Value> {
     let mut socket = connect(socket, uid, Duration::from_secs(30))?;
@@ -68,18 +70,34 @@ pub fn api(socket: &Path, uid: u32, method: &str, path: &str, body: Value) -> io
     }
 }
 
-pub fn guest(socket: &Path, uid: u32, request: Request, timeout: Duration) -> io::Result<Reply> {
-    let mut stream = connect(socket, uid, timeout)?;
-    // Firecracker parses the CONNECT line from a nonblocking socket as soon as it is readable.
-    stream.write_all(format!("CONNECT {}\n", pp_guest::PORT).as_bytes())?;
-    let mut reader = BufReader::new(stream);
-    if !line(&mut reader)?.starts_with("OK ") {
-        return Err(io::Error::other(
-            "Firecracker rejected the guest vsock connection",
-        ));
+pub fn guest(
+    socket: &Path,
+    uid: u32,
+    request: Request,
+    timeout: Duration,
+    exec: Option<Uuid>,
+) -> io::Result<Reply> {
+    let timing = exec.map(|id| (id, Instant::now()));
+    let reply = (|| {
+        let mut stream = connect(socket, uid, timeout)?;
+        // Firecracker parses the CONNECT line from a nonblocking socket as soon as it is readable.
+        stream.write_all(format!("CONNECT {}\n", pp_guest::PORT).as_bytes())?;
+        let mut reader = BufReader::new(stream);
+        if !line(&mut reader)?.starts_with("OK ") {
+            return Err(io::Error::other(
+                "Firecracker rejected the guest vsock connection",
+            ));
+        }
+        if let Some((id, started)) = timing {
+            record_exec_phase(id, "vsock_connect", started.elapsed());
+        }
+        pp_guest::write_frame(reader.get_mut(), &request)?;
+        pp_guest::read_frame(&mut reader)
+    })();
+    if let Some((id, started)) = timing {
+        record_exec_phase(id, "rpc_total", started.elapsed());
     }
-    pp_guest::write_frame(reader.get_mut(), &request)?;
-    pp_guest::read_frame(&mut reader)
+    reply
 }
 
 fn connect(path: &Path, uid: u32, timeout: Duration) -> io::Result<DeadlineStream> {
@@ -197,6 +215,7 @@ mod tests {
             unsafe { libc::geteuid() },
             Request::Health,
             Duration::from_millis(220),
+            None,
         );
         assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
         fixture.join().unwrap();

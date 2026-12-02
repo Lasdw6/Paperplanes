@@ -60,6 +60,40 @@ attempt position, outcome, and timing values. Use it for publication. Keep
 original reports local because they contain sandbox IDs and can include
 connection or cleanup errors.
 
+## First-command diagnostics
+
+With `--journal`, the client measures `client_after_create` from the create
+response through the successful command response. The API's `exec_admit`
+includes the guest slot, blocking-worker dispatch, and sandbox lookup.
+`exec_node_dispatch` covers the local node request up to the vsock call.
+`rpc_total` includes the vsock handshake (`vsock_connect`) and guest reply.
+`client_exec_other` is the remaining client-observed time after those three
+host intervals, including HTTP and benchmark overhead.
+
+Guest agents that emit timing metadata add `exec_received` from accepting
+the connection to decoding the request, `exec_spawned` from decode through
+child creation, and `exec_exited` from spawn through observed exit. These
+values use the guest monotonic clock and describe work within the host RPC.
+The guest also reports block read bytes from its virtio root disk when the
+kernel exposes them.
+
+On a dedicated Linux node, collect host and sandbox counters alongside the
+phase logs by passing the sandbox volume mount to `--host-stats`:
+
+```sh
+sudo python3 bench/burst-create -n 100 --token-file "$token_file" --delete-created \
+  --journal --host-stats /var/lib/paperplanes-sandboxes
+```
+
+The results include 100 ms host samples with CPU user, system, idle,
+I/O wait, and steal percentages, runnable tasks, and sandbox-volume read
+bytes. Per-attempt entries include the cgroup page-fault and read-byte
+counters around the first exec and relative request and response times.
+`compare` aggregates the counter deltas and includes the allowlisted
+values and relative times in the sanitized export. Missing counters remain
+absent. Host and guest block bytes measure different layers of the same
+I/O. [Linux CPU accounting](https://docs.kernel.org/filesystems/proc.html#miscellaneous-kernel-statistics-in-proc-stat), [block I/O statistics](https://docs.kernel.org/admin-guide/iostats.html), [cgroup v2 statistics](https://docs.kernel.org/admin-guide/cgroup-v2.html)
+
 For a cold-cache run, sync and drop the kernel's page, dentry, and inode
 caches on the dedicated host immediately before launching the benchmark.
 Run the warm-cache trial immediately afterward on the same host with the
