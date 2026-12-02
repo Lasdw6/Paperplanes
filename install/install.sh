@@ -100,7 +100,7 @@ if [[ -n "$release" ]]; then
     packages+=(zstd)
 else
     packages+=(build-essential musl-tools)
-    if [[ -z "$rootfs" ]]; then packages+=(skopeo umoci); fi
+    if [[ -z "$rootfs" ]]; then packages+=(skopeo umoci xz-utils); fi
 fi
 apt-get update -qq
 DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "${packages[@]}"
@@ -165,7 +165,9 @@ else
     if [[ -z "$rootfs" ]]; then
         image="$(jq -er .rootfs.oci "$manifest")"
         as_builder skopeo --override-os linux --override-arch amd64 copy "docker://$image" "oci:$build/image:rootfs"
-        PAPERPLANES_OCI_LAYOUT="$build/image" bash "$source_dir/images/build-rootfs.sh" "$bin/pp-guest" "$work/rootfs.ext4"
+        fetch nodejs "$build/node.tar.xz"
+        PAPERPLANES_OCI_LAYOUT="$build/image" bash "$source_dir/images/build-rootfs.sh" \
+            "$bin/pp-guest" "$work/rootfs.ext4" "$build/node.tar.xz"
         rootfs="$work/rootfs.ext4"
     fi
 fi

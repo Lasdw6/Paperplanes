@@ -882,6 +882,7 @@ dependencies = [
  "socket2",
  "tempfile",
  "thiserror",
+ "tracing",
  "uuid",
 ]
 

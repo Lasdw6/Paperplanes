@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-if [[ $# -lt 2 || $# -gt 3 ]]; then
-    echo "Usage: $0 GUEST_BINARY OUTPUT.ext4 [OCI_IMAGE]" >&2
+if [[ $# -lt 3 || $# -gt 4 ]]; then
+    echo "Usage: $0 GUEST_BINARY OUTPUT.ext4 NODE_ARCHIVE [OCI_IMAGE]" >&2
     exit 2
 fi
 if [[ $EUID -ne 0 ]]; then
@@ -13,7 +13,8 @@ fi
 manifest="$(dirname -- "$(realpath -- "$0")")/manifest.json"
 guest="$(realpath -- "$1")"
 output="$(realpath -m -- "$2")"
-image="${3:-$(jq -er .rootfs.oci "$manifest")}"
+node_archive="$(realpath -- "$3")"
+image="${4:-$(jq -er .rootfs.oci "$manifest")}"
 size="$(jq -er .rootfs.size_mib "$manifest")"
 if [[ ! "$image" =~ @sha256:[[:xdigit:]]{64}$ ]]; then
     echo "Use an OCI image pinned by SHA-256 digest." >&2
@@ -36,6 +37,11 @@ fi
 umoci unpack --image "$oci_layout:rootfs" "$work/bundle"
 root="$work/bundle/rootfs"
 install -Dm 0755 "$guest" "$root/sbin/pp-guest"
+printf '%s  %s\n' "$(jq -er .nodejs.sha256 "$manifest")" "$node_archive" | sha256sum --check --status
+node_release="node-$(jq -er .nodejs.version "$manifest")-linux-x64"
+tar -xJf "$node_archive" -C "$work" "$node_release/bin/node" "$node_release/LICENSE"
+install -Dm 0755 "$work/$node_release/bin/node" "$root/usr/local/bin/node"
+install -Dm 0644 "$work/$node_release/LICENSE" "$root/usr/local/share/doc/nodejs/LICENSE"
 mkdir -p "$root"/{dev,proc,root,sys,tmp}
 chmod 1777 "$root/tmp"
 

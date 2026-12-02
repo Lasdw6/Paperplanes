@@ -13,7 +13,7 @@ use self::{
     socket::{api, guest},
 };
 use crate::{
-    Capabilities, MachineConfig, PreparedImage, SNAPSHOT_FORMAT_VERSION, Snapshot,
+    Capabilities, CreatePhase, MachineConfig, PreparedImage, SNAPSHOT_FORMAT_VERSION, Snapshot,
     SnapshotMetadata, Vmm, VmmError,
 };
 use pp_guest::{Reply, Request};
@@ -250,6 +250,7 @@ impl Firecracker {
         config: &MachineConfig,
         snapshot: Option<&Path>,
     ) -> Result<(), VmmError> {
+        let admission = CreatePhase::begin(id, "host_admit");
         for check in &config.readiness {
             if !matches!(check, ReadinessCheck::GuestAgent { .. }) {
                 return Err(VmmError::Driver(
@@ -318,7 +319,10 @@ impl Firecracker {
         let lifecycle = machine.lifecycle.lock().map_err(lock_error)?;
         machines.insert(id, Arc::clone(&machine));
         drop(machines);
+        drop(admission);
+        let staging = CreatePhase::begin(id, "disk_stage");
         let result = machine.stage(snapshot);
+        drop(staging);
         if result.is_ok() {
             machine.staging_mib.store(0, Ordering::Release);
         }
@@ -409,10 +413,16 @@ impl Firecracker {
         if machine.alive()? {
             return Err(io::Error::other("Firecracker process is already running"));
         }
+        let cgroup = CreatePhase::begin(machine.record.id, "cgroup");
         machine.terminate()?;
+        let limits = cgroup_limits(&machine.record.config.resources);
+        drop(cgroup);
+        let network_setup = CreatePhase::begin(machine.record.id, "netns_tap_nft");
         let network = &machine.record.network;
         network.remove()?;
         network.create(machine.uid(), &machine.record.config.egress)?;
+        drop(network_setup);
+        let _spawn = CreatePhase::begin(machine.record.id, "jailer_spawn");
         let root = machine.root();
         unlink(&root.join("api.sock"))?;
         unlink(&root.join("run/guest.sock"))?;
@@ -431,7 +441,7 @@ impl Firecracker {
                 "--parent-cgroup",
                 CGROUP_PARENT,
             ]);
-        for limit in cgroup_limits(&machine.record.config.resources) {
+        for limit in limits {
             command.arg("--cgroup").arg(limit);
         }
         command
@@ -515,10 +525,11 @@ impl Vmm for Firecracker {
         let machine = self.machine(id)?;
         {
             let _lifecycle = machine.lifecycle.lock().map_err(lock_error)?;
-            self.spawn(&machine)
-                .and_then(|()| machine.cold_boot())
-                .map_err(driver_error)?;
+            self.spawn(&machine).map_err(driver_error)?;
+            let _boot = CreatePhase::begin(id, "firecracker_boot");
+            machine.cold_boot().map_err(driver_error)?;
         }
+        let _guest_ready = CreatePhase::begin(id, "guest_ready");
         machine
             .wait_guest()
             .and_then(|()| machine.sync_clock())

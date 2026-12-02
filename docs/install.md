@@ -79,7 +79,8 @@ toolchain in a temporary directory, and uses the checked-in
 <code>pp-guest</code> binaries from the checkout. It verifies the upstream
 Firecracker archive, including jailer, and the upstream CI guest kernel.
 It builds an ext4 root filesystem from the pinned Debian Bookworm Slim OCI
-image with <code>pp-guest</code> installed as PID 1. The upstream downloads
+image with <code>pp-guest</code> installed as PID 1 and the checksum-pinned
+Node.js runtime available as <code>node</code>. The upstream downloads
 and hashes are recorded in the [image manifest](../images/manifest.json).
 Downloads and compilation use the locked, unprivileged
 <code>paperplanes-build</code> account. The installer uses root to preserve

@@ -1,0 +1,155 @@
+#!/usr/bin/env python3
+"""Measure one burst from sandbox create to a successful node -v."""
+
+import argparse
+from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
+import json
+import math
+from pathlib import Path
+import re
+import subprocess
+from threading import Barrier
+import time
+from urllib.error import HTTPError, URLError
+from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
+from uuid import UUID, uuid4
+
+
+class NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+def percentiles(values):
+    ordered = sorted(values)
+    result = {"samples": len(ordered)}
+    for percentile in (50, 95, 99):
+        result[f"p{percentile}_ms"] = (
+            round(ordered[math.ceil(len(ordered) * percentile / 100) - 1], 3)
+            if ordered else None
+        )
+    return result
+
+
+def journal_phases(since, sandbox_ids):
+    result = subprocess.run(
+        ["journalctl", "--since", f"@{since}", "-u", "paperplanes-server",
+         "-u", "paperplanes-node", "--no-pager", "-o", "cat"],
+        check=True, text=True, stdout=subprocess.PIPE,
+    )
+    phases = defaultdict(dict)
+    # tracing-subscriber can preserve terminal formatting in journal messages.
+    messages = re.sub(r"\x1b\[[0-9;]*m", "", result.stdout)
+    for sandbox, phase, elapsed in re.findall(
+        r'pp_create: sandbox create phase sandbox=([a-f0-9-]+) phase="([a-z_]+)" elapsed_us=(\d+)',
+        messages,
+    ):
+        if sandbox in sandbox_ids:
+            phases[sandbox][phase] = int(elapsed) / 1000
+    return phases
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("-n", "--concurrency", type=int, required=True)
+    parser.add_argument("--api", default="http://127.0.0.1:8080/v0")
+    parser.add_argument("--profile", default="agent")
+    parser.add_argument("--token-file", type=Path, required=True, help="plain bearer token file")
+    parser.add_argument("--journal", action="store_true", help="read local service phase logs")
+    parser.add_argument("--delete-created", action="store_true", help="delete only this burst's sandboxes using an admin token")
+    args = parser.parse_args()
+    if args.concurrency < 1:
+        parser.error("concurrency must be positive")
+    token = args.token_file.read_text(encoding="utf-8").strip()
+    if not token:
+        parser.error("token file is empty")
+
+    run_id = uuid4().hex
+    gate = Barrier(args.concurrency)
+    since = int(time.time())
+
+    def request(opener, method, path, data=None, key=None):
+        headers = {"Authorization": f"Bearer {token}"}
+        if key is not None:
+            headers["Idempotency-Key"] = key
+        if data is not None:
+            headers["Content-Type"] = "application/json"
+            data = json.dumps(data).encode()
+        req = Request(args.api.rstrip("/") + path, data, headers, method=method)
+        with opener.open(req, timeout=370) as response:
+            return json.load(response) if response.status != 204 else None
+
+    def create(index):
+        opener = build_opener(ProxyHandler({}), NoRedirect())
+        sample = {"index": index, "success": False}
+        gate.wait()
+        started = time.perf_counter_ns()
+        phase = "create"
+        try:
+            sandbox = request(opener, "POST", "/sandboxes", {
+                "profile_id": args.profile, "labels": {"pp.bench.burst": run_id},
+            }, key=f"burst-{run_id}-{index}")
+            sample["create_ms"] = (time.perf_counter_ns() - started) / 1e6
+            sandbox_id = str(UUID(sandbox["id"]))
+            sample["sandbox_id"] = sandbox_id
+            phase = "exec"
+            result = request(opener, "POST", f"/sandboxes/{sandbox_id}/exec", {"argv": ["node", "-v"]})
+            if result["exit_code"] == 0 and re.fullmatch(r"v\d+\.\d+\.\d+", result["stdout"].strip()):
+                sample.update(success=True, node=result["stdout"].strip(),
+                              tti_ms=(time.perf_counter_ns() - started) / 1e6)
+            else:
+                sample["error"] = f"exec: node -v returned exit code {result['exit_code']} or invalid output"
+        except HTTPError as error:
+            sample["error"] = f"{phase}: HTTP {error.code}"
+        except (URLError, OSError, ValueError, KeyError, TypeError) as error:
+            sample["error"] = f"{phase}: {type(error).__name__}"
+        return sample
+
+    with ThreadPoolExecutor(max_workers=args.concurrency) as pool:
+        samples = list(pool.map(create, range(args.concurrency)))
+
+    cleanup_errors = []
+    if args.delete_created:
+        opener = build_opener(ProxyHandler({}), NoRedirect())
+        try:
+            active = request(opener, "GET", "/sandboxes")["items"]
+            for sandbox in active:
+                labels = sandbox.get("labels", {})
+                if labels.get("pp.bench.burst") != run_id or "ppr.ignore" in labels:
+                    continue
+                sandbox_id = str(UUID(sandbox["id"]))
+                try:
+                    request(opener, "DELETE", f"/sandboxes/{sandbox_id}")
+                except (URLError, OSError) as error:
+                    cleanup_errors.append(f"{sandbox_id}: {error}")
+        except (URLError, OSError, ValueError, KeyError) as error:
+            cleanup_errors.append(f"inventory: {error}")
+
+    successful = [sample for sample in samples if sample["success"]]
+    phases = defaultdict(list)
+    if args.journal:
+        phase_map = journal_phases(since, {sample["sandbox_id"] for sample in successful})
+        for sample in successful:
+            timings = phase_map.get(sample["sandbox_id"], {})
+            sample["phase_ms"] = timings
+            for phase, elapsed in timings.items():
+                phases[phase].append(elapsed)
+
+    print(json.dumps({
+        "run_id": run_id,
+        "concurrency": args.concurrency,
+        "profile": args.profile,
+        "successes": len(successful),
+        "success_rate": len(successful) / args.concurrency,
+        "create": percentiles([sample["create_ms"] for sample in samples if "create_ms" in sample]),
+        "tti": percentiles([sample["tti_ms"] for sample in successful]),
+        "phases": {phase: percentiles(values) for phase, values in sorted(phases.items())},
+        "cleanup_errors": cleanup_errors,
+        "samples": samples,
+    }))
+    return int(len(successful) != args.concurrency or bool(cleanup_errors))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
