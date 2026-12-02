@@ -1,0 +1,44 @@
+{
+  "region": "us-east-2",
+  "before_provisioning": {
+    "active_instances": 0,
+    "tag_api": 0
+  },
+  "before_teardown": {
+    "active_instances": 2,
+    "volumes": 3,
+    "network_interfaces": 2,
+    "security_groups": 2,
+    "subnets": 3,
+    "network_acls": 1,
+    "route_tables": 2,
+    "internet_gateways": 1,
+    "vpcs": 1,
+    "key_pairs": 1,
+    "launch_templates": 1,
+    "active_fleets": 0,
+    "snapshots": 0,
+    "spot_requests": 1,
+    "tag_api": 21
+  },
+  "after_teardown": {
+    "active_instances": 0,
+    "volumes": 0,
+    "network_interfaces": 0,
+    "security_groups": 0,
+    "subnets": 0,
+    "network_acls": 0,
+    "route_tables": 0,
+    "internet_gateways": 0,
+    "vpcs": 0,
+    "key_pairs": 0,
+    "launch_templates": 0,
+    "active_fleets": 0,
+    "snapshots": 0,
+    "spot_requests": 0,
+    "tag_api": 0,
+    "ec2_tag_records": 0
+  },
+  "runtime_sandboxes_before_teardown": 0,
+  "teardown_seconds": 1145.7
+}

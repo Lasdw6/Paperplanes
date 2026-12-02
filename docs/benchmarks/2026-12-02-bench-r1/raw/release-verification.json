@@ -1,0 +1,10 @@
+{
+  "tag": "v0.1.0-alpha.2",
+  "commit": "a0d70dce6b37721b3651fa7749dae3e12d45fcb0",
+  "installed_paperplanes_sha256": "90497222767d3eb884cd1f1d7223adfdbc9d807529fc038ccbdf742886562df5",
+  "published_paperplanes_sha256": "90497222767d3eb884cd1f1d7223adfdbc9d807529fc038ccbdf742886562df5",
+  "installed_from_release_assets": true,
+  "node_service_active": true,
+  "server_service_active": true,
+  "private_https_health": "ok"
+}

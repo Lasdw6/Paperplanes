@@ -1,0 +1,333 @@
+{
+  "version": "1.1",
+  "timestamp": "2026-12-02T15:54:06.072Z",
+  "environment": {
+    "node": "v24.23.0",
+    "platform": "linux",
+    "arch": "x64"
+  },
+  "config": {
+    "iterations": 100,
+    "timeoutMs": 120000
+  },
+  "results": [
+    {
+      "provider": "paperplanes",
+      "mode": "concurrent",
+      "concurrency": 100,
+      "wallClockMs": 2859.32,
+      "timeToFirstReadyMs": 2623.19,
+      "iterations": [
+        {
+          "ttiMs": 2636.47
+        },
+        {
+          "ttiMs": 2637.38
+        },
+        {
+          "ttiMs": 2634.8
+        },
+        {
+          "ttiMs": 2636.6
+        },
+        {
+          "ttiMs": 2637.94
+        },
+        {
+          "ttiMs": 2626.72
+        },
+        {
+          "ttiMs": 2851.78
+        },
+        {
+          "ttiMs": 2859.32
+        },
+        {
+          "ttiMs": 2623.19
+        },
+        {
+          "ttiMs": 2854.97
+        },
+        {
+          "error": "Error"
+        },
+        {
+          "error": "Error"
+        },
+        {
+          "error": "Error"
+        },
+        {
+          "error": "Error"
+        },
+        {
+          "error": "Error"
+        },
+        {
+          "error": "Error"
+        },
+        {
+          "error": "Error"
+        },
+        {
+          "error": "Error"
+        },
+        {
+          "error": "Error"
+        },
+        {
+          "error": "Error"
+        },
+        {
+          "error": "Error"
+        },
+        {
+          "error": "Error"
+        },
+        {
+          "error": "Error"
+        },
+        {
+          "error": "Error"
+        },
+        {
+          "error": "Error"
+        },
+        {
+          "error": "Error"
+        },
+        {
+          "error": "Error"
+        },
+        {
+          "error": "Error"
+        },
+        {
+          "error": "Error"
+        },
+        {
+          "error": "Error"
+        },
+        {
+          "error": "Error"
+        },
+        {
+          "error": "Error"
+        },
+        {
+          "error": "Error"
+        },
+        {
+          "error": "Error"
+        },
+        {
+          "error": "Error"
+        },
+        {
+          "error": "Error"
+        },
+        {
+          "error": "Error"
+        },
+        {
+          "error": "Error"
+        },
+        {
+          "error": "Error"
+        },
+        {
+          "error": "Error"
+        },
+        {
+          "error": "Error"
+        },
+        {
+          "error": "Error"
+        },
+        {
+          "error": "Error"
+        },
+        {
+          "error": "Error"
+        },
+        {
+          "error": "Error"
+        },
+        {
+          "error": "Error"
+        },
+        {
+          "error": "Error"
+        },
+        {
+          "error": "Error"
+        },
+        {
+          "error": "Error"
+        },
+        {
+          "error": "Error"
+        },
+        {
+          "error": "Error"
+        },
+        {
+          "error": "Error"
+        },
+        {
+          "error": "Error"
+        },
+        {
+          "error": "Error"
+        },
+        {
+          "error": "Error"
+        },
+        {
+          "error": "Error"
+        },
+        {
+          "error": "Error"
+        },
+        {
+          "error": "Error"
+        },
+        {
+          "error": "Error"
+        },
+        {
+          "error": "Error"
+        },
+        {
+          "error": "Error"
+        },
+        {
+          "error": "Error"
+        },
+        {
+          "error": "Error"
+        },
+        {
+          "error": "Error"
+        },
+        {
+          "error": "Error"
+        },
+        {
+          "error": "Error"
+        },
+        {
+          "error": "Error"
+        },
+        {
+          "error": "Error"
+        },
+        {
+          "error": "Error"
+        },
+        {
+          "error": "Error"
+        },
+        {
+          "error": "Error"
+        },
+        {
+          "error": "Error"
+        },
+        {
+          "error": "Error"
+        },
+        {
+          "error": "Error"
+        },
+        {
+          "error": "Error"
+        },
+        {
+          "error": "Error"
+        },
+        {
+          "error": "Error"
+        },
+        {
+          "error": "Error"
+        },
+        {
+          "error": "Error"
+        },
+        {
+          "error": "Error"
+        },
+        {
+          "error": "Error"
+        },
+        {
+          "error": "Error"
+        },
+        {
+          "error": "Error"
+        },
+        {
+          "error": "Error"
+        },
+        {
+          "error": "Error"
+        },
+        {
+          "error": "Error"
+        },
+        {
+          "error": "Error"
+        },
+        {
+          "error": "Error"
+        },
+        {
+          "error": "Error"
+        },
+        {
+          "error": "Error"
+        },
+        {
+          "error": "Error"
+        },
+        {
+          "error": "Error"
+        },
+        {
+          "error": "Error"
+        },
+        {
+          "error": "Error"
+        },
+        {
+          "error": "Error"
+        },
+        {
+          "error": "Error"
+        },
+        {
+          "error": "Error"
+        },
+        {
+          "error": "Error"
+        },
+        {
+          "error": "Error"
+        },
+        {
+          "error": "Error"
+        }
+      ],
+      "summary": {
+        "ttiMs": {
+          "median": 2636.99,
+          "p95": 2859.32,
+          "p99": 2859.32
+        }
+      },
+      "compositeScore": 7.27,
+      "successRate": 0.1
+    }
+  ]
+}
