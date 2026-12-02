@@ -1,64 +1,45 @@
 # Paperplanes
 
-Paperplanes is an Apache-2.0 sandbox runtime designed for teams that want to
-run Firecracker microVMs on their own servers and tune them per workload.
-It runs with local SQLite state and requires no hosted Paperplanes account.
+Paperplanes is an Apache-2.0 sandbox runtime for teams that want to run
+Firecracker microVMs on their own servers and tune them per workload. It uses
+local SQLite state and runs without a hosted Paperplanes account.
 
-**Status: pre-alpha (phase 0).** The server uses an in-memory fake VMM for
-sandbox lifecycle operations. Guest commands and files return HTTP 501.
-The node process serves health endpoints. Real isolation, guest traffic,
-and host-side egress enforcement are phase 1 and later work.
+**Status · pre-alpha.** The <code>agent</code> workload boots on a single x86-64
+Linux KVM host. The API creates, pauses, resumes, and deletes sandboxes.
+It also executes commands and transfers files inside them.
 
-## Run locally
+## Install on a KVM host
 
-Install Rust 1.96 or later. In a POSIX shell, generate a local API token and start
-the server:
+Follow the [Ubuntu 24.04 installation guide](docs/install.md) to build and
+install from the public checkout, configure token scopes, and verify a sandbox
+through the runtime API.
 
-~~~sh
-token_file=$(mktemp)
-openssl rand -hex 32 > "$token_file"
-cargo run -p paperplanes -- server --token-file "$token_file"
-~~~
+## Run without KVM for API development
 
-In another terminal:
+Use the token hash file format in the install guide on Windows or Linux with
+Rust 1.96 or later. The development driver serves inventory and lifecycle
+requests and returns HTTP 501 for guest operations.
 
 ~~~sh
+cargo run -p paperplanes -- server --fake --token-file /path/to/runtime-tokens.json
 curl --fail http://127.0.0.1:8080/healthz
-cargo run -p paperplanes -- node
 ~~~
 
-The node serves health on port 8081 by default. Both roles bind to loopback
-unless configured otherwise. On Windows, pass the path to a UTF-8 file
-containing a randomly generated bearer token to the same server command.
-
-See the [v0 HTTP contract](contracts/runtime-api/v0/openapi.yaml) for API calls
-and the [profile schema](contracts/profile/v0/profile.schema.json) to configure
-workloads. Four [example profiles](profiles/) are built in. Pass
-<code>--profiles-dir</code> to register your own JSON files.
+See the [HTTP contract](contracts/runtime-api/v0/openapi.yaml) and
+[profile schema](contracts/profile/v0/profile.schema.json). The installer reads
+workload profiles from <code>/etc/paperplanes/profiles</code>. Use a new profile
+ID for a changed definition. The browser, desktop, and CI examples remain
+declarative in this release.
 
 ## Architecture
 
 ~~~text
-Local API client ───────► paperplanes server ─── SQLite
-                               │
-                               ├── FakeVmm (phase 0)
-                               └── paperplanes node ─── Firecracker (planned)
-
-Client ═════ per-host forwarder ═════ guest (planned data path)
-Console ─── outbound-enrolled Pilot ─── local API (planned control path)
+Local API client ──► paperplanes server ── SQLite
+                             │
+                             └── paperplanes node ── jailed microVM ── guest agent
 ~~~
 
-The server and node are subcommands of the same binary. Read
-[the architecture notes](docs/architecture.md) for the control and data paths,
-snapshot compatibility, and the Linux static build.
-
-## Roadmap
-
-1. Boot and operate real microVMs on one x86-64 Linux host with <code>/dev/kvm</code>,
-   starting with AWS bare-metal instances. Integrate the guest agent and Pilot.
-2. Add host-local forwarding, multi-node scheduling, object-store snapshots,
-   and Hetzner dedicated-host support.
-3. Validate park and wake, workload density, and rolling upgrades on KVM hosts.
-
-See [CONTRIBUTING.md](CONTRIBUTING.md) for development and
-[SECURITY.md](SECURITY.md) for vulnerability reporting.
+The server and node are subcommands of the same binary. The
+[architecture notes](docs/architecture.md) describe admission, networking,
+images, snapshots, and recovery. See [CONTRIBUTING.md](CONTRIBUTING.md) for
+development and [SECURITY.md](SECURITY.md) for vulnerability reporting.

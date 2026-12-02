@@ -1,0 +1,16 @@
+[Unit]
+Description=Paperplanes sandbox node
+After=network-online.target systemd-sysctl.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/paperplanes node
+Restart=on-failure
+RestartSec=2
+UMask=0077
+# The node re-adopts jailed processes after a daemon restart.
+KillMode=process
+
+[Install]
+WantedBy=multi-user.target

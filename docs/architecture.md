@@ -2,62 +2,105 @@
 
 ## Server and node
 
-The server owns the HTTP API, scheduling decisions, and SQLite state. The node
-owns local VM lifecycle operations through a VMM driver. The same
-<code>paperplanes</code> binary provides both roles. Phase 0 runs an embedded
-<code>FakeVmm</code> inside the server and registers it as <code>local-fake</code>.
-The standalone node serves process health.
+The server owns the HTTP API, scheduling, and SQLite state. The node owns
+the microVMs. The same <code>paperplanes</code> binary provides both roles.
+The server uses TCP port 8080 and the node uses port 8081 by default.
+The node listens on loopback and validates a separate local credential
+and <code>node_protocol_version</code> on each request. Both processes serve
+<code>/healthz</code> and <code>/v0/healthz</code>.
 
-The default catalog has one template per workload profile. A profile's ID
-identifies its persisted definition and template. Use a new ID to change a
-registered definition. Catalog reads return metadata. Profile files declare
-resources, guest boot settings, warm starts, lifecycle, admission limits,
-readiness checks, and host egress policy. Phase 0 persists these policies
-for use by a future node driver. Both health paths (<code>/healthz</code> and <code>/v0/healthz</code>)
-report that the process is serving HTTP.
+Each installation has one local account scope and one server per SQLite
+state file. Queries and composite foreign keys enforce the account scope.
+A file lock guards exclusive server ownership. An immediate SQLite transaction
+checks both capacity limits and records a reservation before the node boots
+a microVM. A reservation counts toward both limits until cleanup succeeds or
+the sandbox is published as ready. A rejected create returns HTTP 409 and
+<code>capacity_exceeded</code> with <code>scope</code>, <code>limit</code>, and
+<code>current</code> in the error details. The fleet limit uses
+<code>server</code>. A workload's <code>admission.max_per_node</code> uses
+<code>profile</code> and counts that profile on the selected node.
 
-Phase 0 uses one local account scope per installation and one server process
-per SQLite state file. The store enforces account scope in its queries and
-composite foreign keys. A local file lock guards exclusive server ownership. On restart, the
-server reconstructs active fake VMs from SQLite. Deleted rows retain their
-idempotency keys so retries return the original creation response.
+Idempotency keys replay committed create responses for 24 hours, including
+after deletion. The server purges expired keys during admission, on startup,
+and once a minute while running. A failed boot releases its reservation
+after the node confirms cleanup. On restart the server retries cleanup for
+incomplete reservations it owns.
 
-The local operator provides the runtime bearer token through a file. The
-runtime protects sandboxes marked <code>ppr.ignore</code> from mutations and guest
-operations. On the console path, Pilot verifies a human's signed approval
-before calling delete. Direct runtime clients are administered by the operator.
+The runtime token configuration holds SHA-256 digests of randomly generated
+bearer tokens. Read scope serves inventory, operate scope allows sandbox
+lifecycle and guest operations, and admin scope allows deletion. Pilot
+verifies signed human approval before calling delete on the console path.
+Direct runtime clients are administered by the local operator. The server
+protects sandboxes marked <code>ppr.ignore</code> from mutations and guest
+operations.
+
+## Images and guest operations
+
+The installer verifies the upstream bundled Firecracker and jailer release
+and the upstream CI guest kernel against [the image manifest](../images/manifest.json).
+The root filesystem builder unpacks a digest-pinned Debian Bookworm Slim OCI
+image and installs the static <code>pp-guest</code> binary as PID 1. The
+result is an ext4 image. A local image can be passed with <code>--rootfs</code>
+instead. For an alternate trusted OCI base, pass its digest to
+<code>images/build-rootfs.sh</code> with the guest binary and output path.
+Use the same Linux tools and guest binary when rebuilding.
+
+Each sandbox has a writable private ext4 root disk. GNU <code>cp --reflink=auto
+--sparse=always</code> clones extents where the host filesystem supports
+copy-on-write and otherwise copies allocated data into an independent sparse
+file. The base image remains read-only, with no qcow layer. The agent image
+is 4 GiB logical size. Larger workload disks grow with <code>resize2fs</code>.
+
+The node runs one jailer-managed Firecracker process per VM under a dedicated
+UID and GID from the range 200000–204095. Reserve that range for the node
+on the host. The guest agent uses a host-initiated vsock protocol with bounded
+messages. The public API carries UTF-8 exec output, replacing invalid bytes.
+Raw binary file transfers use <code>application/octet-stream</code>.
+The guest agent runs commands as root inside the VM.
+
+## Network isolation
+
+Every VM has a dedicated network namespace, TAP, and a routed veth pair.
+Guest IPv4 identity stays fixed inside its namespace. Each veth pair has its
+own transit address in the reserved <code>198.18.0.0/15</code> range. Avoid an
+overlap with host routes. Namespace-local and host nftables chains implement
+two stages of NAT. Namespace rules deny forwarding by default and accept
+only explicitly allowed IPv4 addresses or CIDRs and TCP destination ports,
+plus connection-tracked replies. Host rules deny guest traffic to local
+services, other sandbox links, and link-local metadata services. IPv6
+forwarding from VMs is denied. Host forwarding must be enabled and existing
+host firewall policy can impose additional restrictions.
+
+The phase 1 allowlist uses addresses and ports. DNS-based policies and
+hostname verification using TLS SNI are future work. Guest operations
+travel through vsock and do not depend on guest egress. A per-host data
+forwarder for client traffic is planned separately.
+
+## Snapshots and recovery
+
+The driver can take a full snapshot while a VM is paused. It preserves
+the Firecracker state file, memory file, and a private root disk clone.
+The disk is captured with the VM paused. A restored VM gets a fresh
+namespace with the same guest-facing network identity. Snapshot metadata
+records the snapshot format version, VMM, Firecracker version, and host CPU
+model. The driver rejects mismatches before creating destination resources.
+
+Restore leaves the destination paused. On resume, the node waits for the
+guest agent via vsock and sends its current wall-clock time. The guest
+agent steps <code>CLOCK_REALTIME</code>. Paused VM clock synchronization uses
+the same path. Snapshot and restore are node operations in this phase.
+The public runtime API exposes cold create, pause, and resume.
+
+The node can re-adopt live jailed processes on a daemon restart on the same
+host and boot. A host reboot ends in-memory guest state. After a host reboot
+the operator can delete persisted sandbox records and create new sandboxes.
+Restoring a saved snapshot is a manual node operation. Installer assets,
+node state, and server state live under <code>/var/lib/paperplanes</code>.
 
 ## Control and data paths
 
-A self-hosted runtime can operate independently. An optional Pilot instance
+A self-hosted runtime operates independently. An optional Pilot instance
 opens an outbound authenticated connection to the Paperplanes console and
-calls the local runtime API when authorized. Guest traffic stays between the
-client, the per-host forwarder, and the guest.
-
-Clients will connect to guests through a per-host forwarder. The forwarder
-will run in a separate process from the node daemon so rolling daemon upgrades
-can preserve established connections. Host networking will deny outbound
-guest traffic by default and enforce the workload profile's allowlist.
-
-## VMM and snapshots
-
-The Linux driver will use unmodified upstream Firecracker builds pinned by
-version, download URL, and SHA-256. The first deployment target is x86-64 Linux
-with KVM. Node protocol and snapshot format versions are independent of HTTP API
-versioning.
-
-A snapshot records its format version, VMM identity, VMM build version, and
-CPU model. For Firecracker the VMM build version is the pinned Firecracker
-version. Placement must check these fields against the destination before
-restore. Cross-host and cross-version restore require explicit compatibility
-evidence.
-
-## Static binary
-
-On x86-64 Linux, install a musl C toolchain (for example, <code>musl-tools</code>
-on Debian or Ubuntu), then build the static runtime:
-
-~~~sh
-rustup target add x86_64-unknown-linux-musl
-CC_x86_64_unknown_linux_musl=musl-gcc cargo build --locked --release -p paperplanes --target x86_64-unknown-linux-musl
-~~~
+calls the local API when authorized. Guest traffic stays between the node
+and guest. A future host-local forwarder can expose guest services directly
+to authorized clients.
