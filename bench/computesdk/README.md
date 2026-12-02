@@ -71,7 +71,9 @@ DAX uses the same registry entry. On the dedicated runtime host, prepare a
 separate headless profile with the upstream 8 vCPU and 16 GiB target,
 20 GiB disk and access to the public package sources and OpenCode checkout.
 The script creates a separate root filesystem from the released image,
-pins the package endpoint IPv4 addresses, and registers a new profile.
+pins the package endpoint IPv4 addresses, and registers a cold-start
+profile. The customized image lacks the clone initialization metadata
+that warm starts require.
 Restart both services after the TTI run and after its sandboxes are gone.
 
 ```sh

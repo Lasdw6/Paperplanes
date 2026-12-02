@@ -40,6 +40,6 @@ ln -s "$image" "$assets/$id.ext4"
 jq --arg id "$id" --slurpfile allowlist "$scratch/allowlist.json" '
     .id=$id | .guest.image_ref=$id | .resources.vcpu=8 |
     .resources.memory_mb=16384 | .resources.disk_mb=20480 |
-    .egress.allowlist=$allowlist[0]
+    .start={mode: "cold"} | .egress.allowlist=$allowlist[0]
 ' "$profiles/agent.json" > "$scratch/profile.json"
 install -m 0640 -g paperplanes "$scratch/profile.json" "$profiles/$id.json"
