@@ -23,13 +23,24 @@
     "security_groups": 3,
     "key_pairs": 1
   },
-  "teardown_observation": {
-    "console": "terminated",
-    "customer": "shutting-down",
-    "spot_request": "cancelled",
-    "fleet": "deleted_terminating",
-    "customer_ebs_volumes_attached": 2,
-    "force_termination_request_accepted": true,
-    "zero_resource_verification": "pending"
+  "teardown_elapsed_s": 1599.3,
+  "after_teardown": {
+    "active_instances": 0,
+    "volumes": 0,
+    "snapshots": 0,
+    "networks": 0,
+    "subnets": 0,
+    "routes": 0,
+    "gateways": 0,
+    "security_groups": 0,
+    "key_pairs": 0,
+    "interfaces": 0,
+    "templates": 0,
+    "network_acls": 0,
+    "active_fleets": 0,
+    "active_spot_requests": 0,
+    "ec2_tag_records": 0,
+    "resource_groups_tagging_api": 0,
+    "vpcs_in_region": 0
   }
 }

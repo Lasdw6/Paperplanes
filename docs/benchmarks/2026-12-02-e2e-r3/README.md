@@ -24,7 +24,7 @@ The workstation matched the Pilot archive checksum and verified its attestation 
 | 8. Refusals | Pass | Unsigned console delete returned 400 and left all five sandboxes. The operate-token delete returned 403. A sixth direct create returned 409 `capacity_exceeded`. The sixth UI create failed with the runtime-capacity message. |
 | 9. Approved deletes | Pass | The passkey delete was acknowledged, verified, returned 404 on direct read and disappeared from Fleet. A separate Ed25519 CLI-signed delete verified and returned 404. |
 | 10. Force certificate renewal | Pass | `pilot renew --now` changed the serial. Pilot reported connected after renewal. Matched WebSocket upgrade probes with the correct subprotocol returned 101 for the new credential and no HTTP response for the superseded credential. |
-| 11. Teardown | Pending AWS termination | The console host terminated. EC2 still reports the metal host as `shutting-down` after the accepted force-termination request. [Resource inventory](raw/inventory.json) |
+| 11. Teardown | Pass | Both hosts terminated. EC2 describe calls and the Resource Groups Tagging API returned zero tagged test resources after 26m 39s. [Resource inventory](raw/inventory.json) |
 
 `npm run check` passed on Windows and Ubuntu. `npm test` passed 209/209 on Ubuntu. Windows passed 208/209 with the known shell-command assertion in `aws.test.ts`.
 

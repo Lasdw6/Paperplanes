@@ -69,4 +69,6 @@ Prerequisites were EC2 VPC, subnet, route, ACL, security-group, EBS, key-pair, t
 
 ## Teardown
 
-The start and pre-teardown EC2 and Resource Groups Tagging API inventories are in [raw/inventory.json](raw/inventory.json). The console host terminated and the Spot request was cancelled. AWS accepted force termination for the metal host after it remained in `shutting-down` for over ten minutes. Final verification is pending EC2 termination. Round 1 teardown took 10m 40s. [AWS forced termination](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/instance-terminate-methods.html)
+Teardown took **26m 39s**, compared with **10m 40s** in round 1. AWS accepted force termination after the metal host remained in `shutting-down` for over ten minutes. EC2 subsequently showed both instances terminated. The Spot request was cancelled and the instant Fleet was deleted. After confirming the volumes and network resources were gone, the cleanup removed stale tags on the deleted and terminated resource records. Both EC2 describe calls and the Resource Groups Tagging API returned zero tagged resources. The browser, tunnel and temporary credentials were also removed. [AWS forced termination](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/instance-terminate-methods.html)
+
+The initial, pre-teardown and final inventories are in [raw/inventory.json](raw/inventory.json).
