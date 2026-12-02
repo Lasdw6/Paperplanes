@@ -94,6 +94,8 @@ pub struct PreparedImage {
     pub kernel_args: Vec<String>,
     #[serde(default)]
     pub agent_protocol: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rootfs_sha256: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]

@@ -42,7 +42,7 @@ node_release="node-$(jq -er .nodejs.version "$manifest")-linux-x64"
 tar -xJf "$node_archive" -C "$work" "$node_release/bin/node" "$node_release/LICENSE"
 install -Dm 0755 "$work/$node_release/bin/node" "$root/usr/local/bin/node"
 install -Dm 0644 "$work/$node_release/LICENSE" "$root/usr/local/share/doc/nodejs/LICENSE"
-mkdir -p "$root"/{dev,proc,root,sys,tmp}
+mkdir -p "$root"/{dev,mnt,proc,root,sys,tmp}
 chmod 1777 "$root/tmp"
 
 epoch="${SOURCE_DATE_EPOCH:-1704067200}"

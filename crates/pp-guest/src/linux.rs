@@ -31,6 +31,9 @@ pub fn run() -> io::Result<()> {
 }
 
 fn init() -> io::Result<()> {
+    if std::env::var("PP_SHARED_ROOTFS").as_deref() == Ok("1") {
+        mount_shared_root()?;
+    }
     let shm_bytes = std::env::var("PP_SHM_MB")
         .ok()
         .and_then(|value| value.parse::<u32>().ok())
@@ -78,6 +81,59 @@ fn init() -> io::Result<()> {
         }
         thread::sleep(Duration::from_millis(250));
     }
+}
+
+fn mount_shared_root() -> io::Result<()> {
+    // The kernel booted from the read-only vda. Only vdb can receive writes.
+    syscall_result(unsafe {
+        libc::mount(
+            ptr::null(),
+            c"/".as_ptr(),
+            ptr::null(),
+            libc::MS_REC | libc::MS_PRIVATE,
+            ptr::null(),
+        )
+    })?;
+    syscall_result(unsafe {
+        libc::mount(
+            c"/dev/vdb".as_ptr(),
+            c"/mnt".as_ptr(),
+            c"ext4".as_ptr(),
+            0,
+            ptr::null(),
+        )
+    })?;
+    for path in ["/mnt/upper", "/mnt/work", "/mnt/root"] {
+        fs::create_dir_all(path)?;
+    }
+    syscall_result(unsafe {
+        libc::mount(
+            c"overlay".as_ptr(),
+            c"/mnt/root".as_ptr(),
+            c"overlay".as_ptr(),
+            0,
+            c"lowerdir=/,upperdir=/mnt/upper,workdir=/mnt/work"
+                .as_ptr()
+                .cast(),
+        )
+    })?;
+    std::env::set_current_dir("/mnt/root")?;
+    // Stack the old root under the new one and detach its mount tree. OverlayFS
+    // keeps references to the immutable lower and the private writable layer.
+    if unsafe { libc::syscall(libc::SYS_pivot_root, c".".as_ptr(), c".".as_ptr()) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    syscall_result(unsafe { libc::umount2(c".".as_ptr(), libc::MNT_DETACH) })?;
+    std::env::set_current_dir("/")?;
+    syscall_result(unsafe {
+        libc::mount(
+            c"devtmpfs".as_ptr(),
+            c"/dev".as_ptr(),
+            c"devtmpfs".as_ptr(),
+            0,
+            ptr::null(),
+        )
+    })
 }
 
 fn listen() -> io::Result<()> {

@@ -40,15 +40,24 @@ struct Signature {
 
 impl Signature {
     fn new(config: &MachineConfig) -> io::Result<Self> {
-        fn stamp(path: &str) -> io::Result<(u64, u64, i64, i64)> {
+        fn stamp(path: &str, shared: bool) -> io::Result<(u64, u64, i64, i64)> {
             let file = fs::metadata(path)?;
-            Ok((file.dev(), file.ino(), file.ctime(), file.ctime_nsec()))
+            // Linking the immutable base into a jail updates ctime without changing its contents.
+            let changed = if shared {
+                (file.mtime(), file.mtime_nsec())
+            } else {
+                (file.ctime(), file.ctime_nsec())
+            };
+            Ok((file.dev(), file.ino(), changed.0, changed.1))
         }
         Ok(Self {
             config: serde_json::to_vec(config)?,
             assets: [
-                stamp(&config.image.image_ref)?,
-                stamp(&config.image.kernel_ref)?,
+                stamp(
+                    &config.image.image_ref,
+                    config.image.rootfs_sha256.is_some(),
+                )?,
+                stamp(&config.image.kernel_ref, false)?,
             ],
         })
     }
@@ -85,9 +94,10 @@ impl WarmStarts {
         config: &MachineConfig,
     ) -> Result<(), VmmError> {
         let lookup = CreatePhase::begin(id, "warm_lookup");
+        let config = vmm.configure_warm_root(config.clone())?;
         let slot = self.slot(profile)?;
         let mut cache = slot.lock().map_err(lock_error)?;
-        let base = self.base(vmm, config, &mut cache)?;
+        let base = self.base(vmm, &config, &mut cache)?;
         let pooled = cache.pool.last().copied();
         if let Some(pooled) = pooled {
             let mut machines = vmm.machines()?;
@@ -104,7 +114,7 @@ impl WarmStarts {
 
         if pooled.is_none() {
             vmm.verify_snapshot(&base.directory, &base.snapshot)?;
-            vmm.restore_at(id, config, SnapshotFiles::Template(&base.directory), false)?;
+            vmm.restore_at(id, &config, SnapshotFiles::Template(&base.directory), false)?;
         }
         let _guest_ready = CreatePhase::begin(id, "guest_ready");
         if let Err(error) = initialize(vmm, id) {
@@ -134,12 +144,12 @@ impl WarmStarts {
         profile
             .validate()
             .map_err(|error| VmmError::Driver(error.to_string()))?;
-        let config = MachineConfig {
+        let config = vmm.configure_warm_root(MachineConfig {
             image: vmm.prepare_image(&profile.guest)?,
             resources: profile.resources.clone(),
             egress: profile.egress.clone(),
             readiness: profile.readiness.clone(),
-        };
+        })?;
         let slot = self.slot(&profile.id)?;
         let mut cache = slot.lock().map_err(lock_error)?;
         let base = self.base(vmm, &config, &mut cache)?;

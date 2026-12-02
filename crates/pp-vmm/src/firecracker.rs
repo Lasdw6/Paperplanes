@@ -2,12 +2,13 @@
 
 mod host;
 mod network;
+mod rootfs;
 mod socket;
 mod warm;
 
 use self::{
     host::{
-        CGROUP_PARENT, MIB, allocate_disk, available_disk_mib, available_memory_mib, cgroup_limits,
+        CGROUP_PARENT, MIB, available_disk_mib, available_memory_mib, cgroup_limits,
         check_capacity, memory_mib,
     },
     network::{Network, NetworkSetups, output},
@@ -49,7 +50,6 @@ use uuid::Uuid;
 const MAX_SLOTS: u16 = 4096;
 const UID_BASE: u32 = 200_000;
 const FIRECRACKER_VERSION: &str = "v1.14.1";
-const ROOTFS: &str = "rootfs.ext4";
 const KERNEL: &str = "vmlinux";
 const MEMORY: &str = "memory";
 const VM_STATE: &str = "vmstate";
@@ -111,6 +111,8 @@ impl Drop for SnapshotSpace<'_> {
 struct SnapshotRecord {
     snapshot: Snapshot,
     config: MachineConfig,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    rootfs_sha256: Option<String>,
 }
 
 #[derive(Clone, Copy)]
@@ -523,10 +525,30 @@ impl Firecracker {
                 driver_error(error)
             }
         })?;
-        if &record.snapshot != snapshot {
+        if &record.snapshot != snapshot || record.rootfs_sha256 != record.config.image.rootfs_sha256
+        {
             return Err(VmmError::IncompatibleSnapshot(snapshot.id));
         }
+        if let Some(digest) = record.rootfs_sha256.as_deref() {
+            rootfs::check_snapshot_base(dir, digest).map_err(driver_error)?;
+        }
         Ok(record)
+    }
+
+    fn configure_warm_root(&self, mut config: MachineConfig) -> Result<MachineConfig, VmmError> {
+        if config.image.agent_protocol >= 3 {
+            let directory = self
+                .jails
+                .parent()
+                .expect("jails directory has a parent")
+                .join("base-images");
+            let (image, digest) =
+                rootfs::managed_base(Path::new(&config.image.image_ref), &directory)
+                    .map_err(driver_error)?;
+            config.image.image_ref = image.to_string_lossy().into_owned();
+            config.image.rootfs_sha256 = Some(digest);
+        }
+        Ok(config)
     }
 
     pub fn prepare_warm_pools(&self, profiles: &[pp_profile::Profile]) {
@@ -560,6 +582,7 @@ impl Vmm for Firecracker {
             kernel_ref: kernel.to_string_lossy().into_owned(),
             kernel_args: guest.kernel_args.clone(),
             agent_protocol,
+            rootfs_sha256: None,
         })
     }
 
@@ -713,6 +736,7 @@ impl Firecracker {
                 &SnapshotRecord {
                     snapshot: snapshot.clone(),
                     config: machine.record.config.clone(),
+                    rootfs_sha256: machine.record.config.image.rootfs_sha256.clone(),
                 },
             )
         });
@@ -791,34 +815,12 @@ impl Machine {
         fs::create_dir_all(root.join("run"))?;
         chown(root.join("run"), Some(self.uid()), Some(self.uid()))?;
         fs::set_permissions(root.join("run"), fs::Permissions::from_mode(0o700))?;
-        let disk = root.join(ROOTFS);
-        let base_image = Path::new(&self.record.config.image.image_ref);
-        let snapshot_disk = snapshot.map(|files| files.directory().join(ROOTFS));
-        let rootfs = snapshot_disk.as_deref().unwrap_or(base_image);
-        let disk_bytes = u64::from(self.record.config.resources.disk_mb.get()) * MIB;
-        let image = File::open(rootfs)?;
-        let base = image.metadata()?.len();
-        if disk_bytes < base {
-            return Err(io::Error::other(
-                "profile disk is smaller than the base image",
-            ));
-        }
-        let target = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&disk)?;
-        let cloned = host::reflink(&image, &target)?;
-        if cloned {
-            target.set_len(disk_bytes)?;
-        } else {
-            copy_file(rootfs, &disk, "--reflink=never")?;
-            allocate_disk(&target, disk_bytes)?;
-        }
-        if disk_bytes > base {
-            output(Command::new("resize2fs").arg(&disk))?;
-        }
-        chown(&disk, Some(self.uid()), Some(self.uid()))?;
+        let cloned = rootfs::stage(
+            root,
+            &self.record.config,
+            snapshot.map(SnapshotFiles::directory),
+            self.uid(),
+        )?;
         clone_file(
             Path::new(&self.record.config.image.kernel_ref),
             &root.join(KERNEL),
@@ -876,14 +878,21 @@ impl Machine {
 
     fn cold_boot(&self, notify_ready: bool) -> io::Result<()> {
         let config = &self.record.config;
+        let digest = config.image.rootfs_sha256.as_deref();
+        let access = if digest.is_some() { "ro" } else { "rw" };
         let mut boot_args = vec![
-            "console=ttyS0 reboot=k panic=1 pci=off root=/dev/vda rw init=/sbin/pp-guest devtmpfs.mount=1".to_owned(),
+            format!(
+                "console=ttyS0 reboot=k panic=1 pci=off root=/dev/vda {access} init=/sbin/pp-guest devtmpfs.mount=1"
+            ),
             Network::boot_arg(),
             format!("PP_SHM_MB={}", config.resources.shm_mb),
         ];
         boot_args.extend(config.image.kernel_args.iter().cloned());
         if notify_ready {
             boot_args.push("PP_NOTIFY_READY=1".into());
+        }
+        if digest.is_some() {
+            boot_args.push("PP_SHARED_ROOTFS=1".into());
         }
         self.api(
             "PUT",
@@ -899,15 +908,12 @@ impl Machine {
                 "vcpu_count": config.resources.vcpu, "mem_size_mib": config.resources.memory_mb,
             }),
         )?;
-        self.api(
-            "PUT",
-            "/drives/rootfs",
-            json!({
-                "drive_id": "rootfs", "path_on_host": "/rootfs.ext4",
-                "is_root_device": true, "is_read_only": false, "cache_type": "Writeback",
-                "rate_limiter": {"bandwidth": {"size": host::DISK_BYTES_PER_REFILL, "refill_time": host::DISK_REFILL_MS}},
-            }),
-        )?;
+        if let Some(digest) = digest {
+            self.attach_drive("rootfs", &rootfs::base_name(digest)?, true, true)?;
+            self.attach_drive("upper", rootfs::UPPER, false, false)?;
+        } else {
+            self.attach_drive("rootfs", rootfs::LEGACY_ROOT, true, false)?;
+        }
         self.api(
             "PUT",
             "/network-interfaces/eth0",
@@ -922,6 +928,25 @@ impl Machine {
         )?;
         self.api("PUT", "/actions", json!({"action_type": "InstanceStart"}))?;
         Ok(())
+    }
+
+    fn attach_drive(
+        &self,
+        id: &str,
+        file: &str,
+        is_root_device: bool,
+        is_read_only: bool,
+    ) -> io::Result<()> {
+        self.api(
+            "PUT",
+            &format!("/drives/{id}"),
+            json!({
+                "drive_id": id, "path_on_host": format!("/{file}"),
+                "is_root_device": is_root_device, "is_read_only": is_read_only,
+                "cache_type": "Writeback",
+                "rate_limiter": {"bandwidth": {"size": host::DISK_BYTES_PER_REFILL, "refill_time": host::DISK_REFILL_MS}},
+            }),
+        ).map(drop)
     }
 
     fn guest(&self, request: Request, timeout: Duration, exec: Option<Uuid>) -> io::Result<Reply> {
@@ -1009,7 +1034,12 @@ impl Machine {
             } else {
                 "--reflink=auto"
             };
-            copy_file(&root.join(ROOTFS), &dir.join(ROOTFS), mode)
+            rootfs::capture(
+                root,
+                dir,
+                self.record.config.image.rootfs_sha256.as_deref(),
+                mode,
+            )
         })();
         if result.is_err() {
             let _ = unlink(&root.join("snapshot-memory"));

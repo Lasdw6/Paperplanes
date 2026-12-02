@@ -89,6 +89,7 @@ impl Vmm for FakeVmm {
             kernel_ref: guest.kernel_ref.clone(),
             kernel_args: guest.kernel_args.clone(),
             agent_protocol: 0,
+            rootfs_sha256: None,
         })
     }
 

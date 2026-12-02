@@ -114,9 +114,12 @@ plus monitor overhead and budgets the sandbox's fixed-size disk. On a reflink
 filesystem, the node clones the root filesystem and retains each running
 sandbox's full disk budget for future writes. Keep other writes off the sandbox
 filesystem so the node can enforce its reserve. The installer stages the base
-image on the sandbox volume. To use reflinks for custom images, place their
-root filesystems in <code>base-images</code> on that volume and link them from
-the node's assets directory. A create
+image on the sandbox volume under a path containing its SHA-256 digest.
+Upgrades publish a new immutable file and update the active asset link.
+Existing base files remain available to snapshots that pin their digest.
+To use reflinks for custom images, place their root filesystems in
+<code>base-images</code> on that volume and link them from the node's assets
+directory. A create
 that would consume the headroom returns HTTP 409 <code>capacity_exceeded</code>
 with scope <code>host</code> and the limiting resource's counts in MiB.
 Each sandbox has a cgroup v2 CPU quota matching its vCPUs and a memory limit
@@ -136,6 +139,15 @@ bundled guest image. The first create boots one private template through
 guest readiness with egress blocked, flushes its disk, and captures the
 template. The node checks the stored Firecracker version and CPU model before
 restoring it into a separate jail with a fresh namespace and TAP device.
+A current bundled warm image boots with a shared lower root drive and a
+private upper drive. The host lower file is root-owned and mode
+<code>0444</code>, and Firecracker exposes it read-only to each guest. The
+init process mounts the guest root with OverlayFS. Each upper file lives
+inside its own jail, has the workload's disk size, and holds the full disk
+reservation until removal. The writable drive keeps the 40 MiB/s
+writeback limit. The host records the base digest in the snapshot and
+keeps a read-only link to that exact inode. [Linux OverlayFS](https://docs.kernel.org/filesystems/overlayfs.html)
+
 The clones share root-owned, read-only snapshot backing files. Firecracker
 maps guest memory privately, so writes belong to the individual clone.
 [Firecracker snapshot memory](https://github.com/firecracker-microvm/firecracker/blob/v1.14.1/docs/snapshotting/snapshot-support.md#overview)

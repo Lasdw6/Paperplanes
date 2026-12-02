@@ -223,11 +223,26 @@ find "$sandbox_dir/base-images" -maxdepth 1 -type f -uid 0 -name '.rootfs.??????
 staged_rootfs="$(mktemp -- "$sandbox_dir/base-images/.rootfs.XXXXXX")"
 cp --reflink=auto --sparse=always -- "$rootfs" "$staged_rootfs"
 chmod 0444 "$staged_rootfs"
-mv -T -- "$staged_rootfs" "$sandbox_dir/base-images/agent-rootfs.ext4"
+read -r base_digest _ < <(sha256sum -- "$staged_rootfs")
+if [[ ! "$base_digest" =~ ^[0-9a-f]{64}$ ]]; then
+    echo "Could not compute the base image SHA-256." >&2
+    exit 1
+fi
+base_image="$sandbox_dir/base-images/agent-rootfs-$base_digest.ext4"
+if [[ -e "$base_image" || -L "$base_image" ]]; then
+    if [[ ! -f "$base_image" || -L "$base_image" || "$(stat -c '%u:%a' -- "$base_image")" != '0:444' ]] ||
+        ! printf '%s  %s\n' "$base_digest" "$base_image" | sha256sum --check --status; then
+        echo "The existing content-addressed base image failed validation." >&2
+        exit 1
+    fi
+else
+    ln -- "$staged_rootfs" "$base_image"
+fi
+rm -f -- "$staged_rootfs"
 staged_rootfs=
-ln -sfn -- "$sandbox_dir/base-images/agent-rootfs.ext4" "$data/assets/agent-rootfs.ext4"
+ln -sfn -- "$base_image" "$data/assets/agent-rootfs.ext4"
 if "$managed_image"; then
-    printf '2\n' > "$data/assets/agent-rootfs.pp-guest"
+    printf '3\n' > "$data/assets/agent-rootfs.pp-guest"
 else
     rm -f -- "$data/assets/agent-rootfs.pp-guest"
 fi
