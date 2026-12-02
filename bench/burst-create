@@ -39,9 +39,11 @@ def journal_phases(since, sandbox_ids):
         check=True, text=True, stdout=subprocess.PIPE,
     )
     phases = defaultdict(dict)
+    # tracing-subscriber can preserve terminal formatting in journal messages.
+    messages = re.sub(r"\x1b\[[0-9;]*m", "", result.stdout)
     for sandbox, phase, elapsed in re.findall(
         r'pp_create: sandbox create phase sandbox=([a-f0-9-]+) phase="([a-z_]+)" elapsed_us=(\d+)',
-        result.stdout,
+        messages,
     ):
         if sandbox in sandbox_ids:
             phases[sandbox][phase] = int(elapsed) / 1000
