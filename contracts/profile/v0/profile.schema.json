@@ -309,6 +309,28 @@
           "properties": {
             "mode": {
               "type": "string",
+              "const": "warm"
+            },
+            "pool_size": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint16",
+              "maximum": 65535,
+              "minimum": 1
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "mode"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "mode": {
+              "type": "string",
               "const": "warm_snapshot"
             },
             "warm_level": {

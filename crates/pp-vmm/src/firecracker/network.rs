@@ -1,11 +1,14 @@
 use pp_profile::Egress;
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::VecDeque,
     fs,
     io::{self, Write},
     net::Ipv4Addr,
+    num::NonZeroUsize,
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    sync::{Mutex, PoisonError, mpsc},
 };
 use uuid::Uuid;
 
@@ -14,6 +17,56 @@ pub const GUEST_IP: &str = "172.30.0.2";
 const GATEWAY: &str = "172.30.0.1";
 const UPLINK: &str = "uplink";
 const TRANSIT_RANGE: &str = "198.18.0.0/15";
+
+/// Hands off namespace setup permits in arrival order without waking other waiters.
+pub(super) struct NetworkSetups {
+    queue: Mutex<NetworkSetupQueue>,
+}
+
+struct NetworkSetupQueue {
+    available: usize,
+    waiting: VecDeque<mpsc::Sender<()>>,
+}
+
+impl NetworkSetups {
+    pub(super) fn new(limit: NonZeroUsize) -> Self {
+        Self {
+            queue: Mutex::new(NetworkSetupQueue {
+                available: limit.get(),
+                waiting: VecDeque::new(),
+            }),
+        }
+    }
+
+    pub(super) fn acquire(&self) -> NetworkSetup<'_> {
+        let mut queue = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
+        if queue.available > 0 {
+            queue.available -= 1;
+        } else {
+            let (notify, granted) = mpsc::channel();
+            queue.waiting.push_back(notify);
+            drop(queue);
+            granted
+                .recv()
+                .expect("queued permit is owned by the active semaphore");
+        }
+        NetworkSetup(self)
+    }
+}
+
+pub(super) struct NetworkSetup<'a>(&'a NetworkSetups);
+
+impl Drop for NetworkSetup<'_> {
+    fn drop(&mut self) {
+        let mut queue = self.0.queue.lock().unwrap_or_else(PoisonError::into_inner);
+        while let Some(next) = queue.waiting.pop_front() {
+            if next.send(()).is_ok() {
+                return;
+            }
+        }
+        queue.available += 1;
+    }
+}
 
 #[derive(Deserialize, Eq, PartialEq, Serialize)]
 pub struct Network {
@@ -68,33 +121,10 @@ impl Network {
             "netns",
             &self.namespace,
         ])?;
-        self.ns(&[
-            "ip",
-            "tuntap",
-            "add",
-            "dev",
-            self.tap(),
-            "mode",
-            "tap",
-            "user",
-            &uid.to_string(),
-        ])?;
-        self.ns(&[
-            "ip",
-            "addr",
-            "add",
-            &format!("{GATEWAY}/30"),
-            "dev",
-            self.tap(),
-        ])?;
-        self.ns(&[
-            "ip",
-            "addr",
-            "add",
-            &format!("{}/30", self.namespace_ip),
-            "dev",
-            UPLINK,
-        ])?;
+        self.ns_batch(&format!(
+            "tuntap add dev {} mode tap user {uid}\naddr add {GATEWAY}/30 dev {}\naddr add {}/30 dev {UPLINK}\n",
+            self.tap(), self.tap(), self.namespace_ip,
+        ))?;
         ip(&[
             "addr",
             "add",
@@ -135,18 +165,11 @@ table ip {table} {{
         let mut ns_nft = Command::new("ip");
         ns_nft.args(["netns", "exec", &self.namespace, "nft"]);
         nft(&mut ns_nft, &policy)?;
-        for dev in ["lo", self.tap(), UPLINK] {
-            self.ns(&["ip", "link", "set", "dev", dev, "up"])?;
-        }
+        self.ns_batch(&format!(
+            "link set dev lo up\nlink set dev {} up\nlink set dev {UPLINK} up\nroute add default via {}\n",
+            self.tap(), self.host_ip,
+        ))?;
         ip(&["link", "set", "dev", &self.host_dev, "up"])?;
-        self.ns(&[
-            "ip",
-            "route",
-            "add",
-            "default",
-            "via",
-            &self.host_ip.to_string(),
-        ])?;
         self.ns(&["sysctl", "-qw", "net.ipv4.ip_forward=1"])
     }
 
@@ -241,6 +264,12 @@ table ip {table} {{
         )
         .map(drop)
     }
+
+    fn ns_batch(&self, commands: &str) -> io::Result<()> {
+        let mut command = Command::new("ip");
+        command.args(["netns", "exec", &self.namespace, "ip", "-batch", "-"]);
+        feed(&mut command, commands)
+    }
 }
 
 fn default_tap() -> String {
@@ -297,20 +326,23 @@ fn ip(args: &[&str]) -> io::Result<()> {
 }
 
 fn nft(command: &mut Command, rules: &str) -> io::Result<()> {
+    feed(command.args(["-f", "-"]), rules)
+}
+
+fn feed(command: &mut Command, input: &str) -> io::Result<()> {
     let mut child = command
-        .args(["-f", "-"])
         .stdin(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
     let result = child
         .stdin
         .take()
-        .expect("nft stdin is piped")
-        .write_all(rules.as_bytes());
+        .expect("command stdin is piped")
+        .write_all(input.as_bytes());
     let output = child.wait_with_output()?;
     if !output.status.success() {
         return Err(io::Error::other(format!(
-            "nft: {}",
+            "{command:?}: {}",
             String::from_utf8_lossy(&output.stderr).trim()
         )));
     }
@@ -326,4 +358,54 @@ pub fn output(command: &mut Command) -> io::Result<Vec<u8>> {
         "{command:?}: {}",
         String::from_utf8_lossy(&output.stderr).trim()
     )))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        sync::{
+            Barrier,
+            atomic::{AtomicUsize, Ordering},
+        },
+        thread,
+    };
+
+    #[test]
+    fn bounds_concurrent_network_setups_and_returns_all_permits() {
+        let limit = NonZeroUsize::new(3).unwrap();
+        let setups = NetworkSetups::new(limit);
+        let workers = 16;
+        let start = Barrier::new(workers);
+        let in_progress = AtomicUsize::new(0);
+        thread::scope(|scope| {
+            for _ in 0..workers {
+                scope.spawn(|| {
+                    start.wait();
+                    let _permit = setups.acquire();
+                    assert!(in_progress.fetch_add(1, Ordering::Relaxed) < limit.get());
+                    thread::yield_now();
+                    in_progress.fetch_sub(1, Ordering::Relaxed);
+                });
+            }
+        });
+        assert_eq!(setups.queue.lock().unwrap().available, limit.get());
+    }
+
+    #[test]
+    fn hands_released_permits_to_the_oldest_waiter() {
+        let setups = NetworkSetups::new(NonZeroUsize::MIN);
+        let permit = setups.acquire();
+        let (first, first_ready) = mpsc::channel();
+        let (second, second_ready) = mpsc::channel();
+        setups.queue.lock().unwrap().waiting.extend([first, second]);
+
+        drop(permit);
+        first_ready.try_recv().unwrap();
+        assert_eq!(second_ready.try_recv(), Err(mpsc::TryRecvError::Empty));
+        assert_eq!(setups.queue.lock().unwrap().available, 0);
+
+        drop(NetworkSetup(&setups));
+        second_ready.try_recv().unwrap();
+    }
 }

@@ -92,6 +92,8 @@ pub struct PreparedImage {
     pub image_ref: String,
     pub kernel_ref: String,
     pub kernel_args: Vec<String>,
+    #[serde(default)]
+    pub agent_protocol: u32,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -147,6 +149,16 @@ pub trait Vmm: Send + Sync {
     fn prepare_image(&self, guest: &Guest) -> Result<PreparedImage, VmmError>;
     fn create(&self, id: Uuid, config: &MachineConfig) -> Result<(), VmmError>;
     fn start(&self, id: Uuid) -> Result<(), VmmError>;
+    fn start_warm(
+        &self,
+        _id: Uuid,
+        _profile: &str,
+        _config: &MachineConfig,
+    ) -> Result<(), VmmError> {
+        Err(VmmError::Driver(
+            "warm starts are unavailable on this node".into(),
+        ))
+    }
     fn pause(&self, id: Uuid) -> Result<(), VmmError>;
     fn resume(&self, id: Uuid) -> Result<(), VmmError>;
     /// Takes a snapshot while the VM is paused.

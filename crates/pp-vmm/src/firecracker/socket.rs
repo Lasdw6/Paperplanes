@@ -2,17 +2,97 @@ use crate::record_exec_phase;
 use pp_guest::{Reply, Request};
 use serde_json::Value;
 use std::{
+    fs::{self, File},
     io::{self, BufRead, BufReader, Read, Write},
     mem,
     os::{
         fd::{AsRawFd, OwnedFd},
-        unix::net::UnixStream,
+        unix::{
+            fs::{PermissionsExt, chown},
+            net::{UnixListener, UnixStream},
+        },
     },
-    path::Path,
+    path::{Path, PathBuf},
     ptr,
     time::{Duration, Instant},
 };
 use uuid::Uuid;
+
+pub struct GuestReady {
+    listener: UnixListener,
+    path: PathBuf,
+}
+
+impl GuestReady {
+    pub fn bind(run: &Path, uid: u32) -> io::Result<Self> {
+        let name = format!("guest.sock_{}", pp_guest::READY_PORT);
+        let path = run.join(&name);
+        match fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+        // Resolve the directory through its descriptor to keep the bind address
+        // below sockaddr_un's length limit on existing installations.
+        let dir = File::open(run)?;
+        let address = format!("/proc/self/fd/{}/{}", dir.as_raw_fd(), name);
+        let ready = Self {
+            listener: UnixListener::bind(address)?,
+            path,
+        };
+        fs::set_permissions(&ready.path, fs::Permissions::from_mode(0o600))?;
+        chown(&ready.path, Some(uid), Some(uid))?;
+        ready.listener.set_nonblocking(true)?;
+        Ok(ready)
+    }
+
+    pub fn wait(&self, pidfd: &OwnedFd, uid: u32, timeout: Duration) -> io::Result<()> {
+        let deadline = Instant::now() + timeout;
+        let mut fds = [
+            libc::pollfd {
+                fd: self.listener.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: pidfd.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "guest ready notification timed out",
+                ));
+            }
+            let ms = remaining.as_millis().max(1).try_into().unwrap_or(i32::MAX);
+            let count = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, ms) };
+            if count < 0 {
+                let error = io::Error::last_os_error();
+                if error.kind() != io::ErrorKind::Interrupted {
+                    return Err(error);
+                }
+                continue;
+            }
+            if fds[1].revents != 0 {
+                return Err(io::Error::from(io::ErrorKind::BrokenPipe));
+            }
+            if fds[0].revents != 0 {
+                let (stream, _) = self.listener.accept()?;
+                return ensure_peer(&stream, uid);
+            }
+        }
+    }
+}
+
+impl Drop for GuestReady {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
 
 pub fn api(socket: &Path, uid: u32, method: &str, path: &str, body: Value) -> io::Result<Value> {
     let mut socket = connect(socket, uid, Duration::from_secs(30))?;
@@ -107,6 +187,12 @@ fn connect(path: &Path, uid: u32, timeout: Duration) -> io::Result<DeadlineStrea
     socket.connect(&socket2::SockAddr::unix(path)?)?;
     let stream = UnixStream::from(OwnedFd::from(socket));
     // A mutable socket directory in the jail must never redirect requests to a host service.
+    ensure_peer(&stream, uid)?;
+    stream.set_nonblocking(false)?;
+    Ok(DeadlineStream { stream, deadline })
+}
+
+fn ensure_peer(stream: &UnixStream, uid: u32) -> io::Result<()> {
     let mut credentials: libc::ucred = unsafe { mem::zeroed() };
     let mut length = mem::size_of_val(&credentials) as libc::socklen_t;
     if unsafe {
@@ -127,8 +213,7 @@ fn connect(path: &Path, uid: u32, timeout: Duration) -> io::Result<DeadlineStrea
             "unexpected Firecracker socket owner",
         ));
     }
-    stream.set_nonblocking(false)?;
-    Ok(DeadlineStream { stream, deadline })
+    Ok(())
 }
 
 struct DeadlineStream {
