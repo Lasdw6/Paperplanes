@@ -88,6 +88,7 @@ impl Vmm for TestVmm {
         &self,
         id: Uuid,
         _profile: &str,
+        _warmup: &[Vec<String>],
         config: &MachineConfig,
         check: CreateCheck<'_>,
     ) -> Result<(), VmmError> {
@@ -224,7 +225,10 @@ async fn timed_out_warm_create_is_joined_before_capacity_is_released() {
     });
     let (address, server) = serve_fixture(fixture).await;
     let mut profile = pp_profile::built_in_profiles().unwrap().remove(0);
-    profile.start = StartMode::Warm { pool_size: None };
+    profile.start = StartMode::Warm {
+        pool_size: None,
+        warmup: Vec::new(),
+    };
     let request = CreateSandbox {
         profile_id: profile.id.clone(),
         labels: Default::default(),
@@ -356,7 +360,8 @@ async fn check_expired_create(started_before_cleanup: bool) {
     let starts = Arc::clone(&fixture.starts);
     let (address, server) = serve_fixture(fixture).await;
     spawn_blocking(move || {
-        let profile = pp_profile::built_in_profiles().unwrap().remove(0);
+        let mut profile = pp_profile::built_in_profiles().unwrap().remove(0);
+        profile.start = StartMode::Cold;
         let request = CreateSandbox {
             profile_id: profile.id.clone(),
             labels: Default::default(),
@@ -416,7 +421,7 @@ async fn failed_warm_template_cleanup_keeps_the_public_reservation_until_it_is_r
     let (address, server) = serve_fixture(fixture).await;
     spawn_blocking(move || {
         let mut profile = pp_profile::built_in_profiles().unwrap().remove(0);
-        profile.start = StartMode::Warm { pool_size: None };
+        profile.start = StartMode::Warm { pool_size: None, warmup: Vec::new() };
         let request = CreateSandbox { profile_id: profile.id.clone(), labels: Default::default() };
         let runtime = Runtime::new(
             Store::in_memory("warm-template-cleanup").unwrap(), &[profile],

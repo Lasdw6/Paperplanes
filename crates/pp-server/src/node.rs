@@ -379,8 +379,8 @@ pub(crate) fn apply(
                     vmm.create(id, &config)?;
                     vmm.start_checked(id, check)
                 }
-                StartMode::Warm { .. } => {
-                    vmm.start_warm(id, &profile.id, &config, check)?;
+                StartMode::Warm { warmup, .. } => {
+                    vmm.start_warm(id, &profile.id, &warmup, &config, check)?;
                     Ok(())
                 }
                 StartMode::WarmSnapshot { .. } => {

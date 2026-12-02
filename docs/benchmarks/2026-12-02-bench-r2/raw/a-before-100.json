@@ -1,0 +1,333 @@
+{
+  "version": "1.1",
+  "timestamp": "2026-12-02T16:30:30.105Z",
+  "environment": {
+    "node": "v24.23.0",
+    "platform": "linux",
+    "arch": "x64"
+  },
+  "config": {
+    "iterations": 100,
+    "timeoutMs": 120000
+  },
+  "results": [
+    {
+      "provider": "paperplanes",
+      "mode": "concurrent",
+      "concurrency": 100,
+      "wallClockMs": 4227.05,
+      "timeToFirstReadyMs": 2268.32,
+      "iterations": [
+        {
+          "ttiMs": 2268.32
+        },
+        {
+          "ttiMs": 2409.01
+        },
+        {
+          "ttiMs": 2641.71
+        },
+        {
+          "ttiMs": 2633.37
+        },
+        {
+          "ttiMs": 2373.84
+        },
+        {
+          "ttiMs": 2427.95
+        },
+        {
+          "ttiMs": 2541.04
+        },
+        {
+          "ttiMs": 2538.13
+        },
+        {
+          "ttiMs": 2512.45
+        },
+        {
+          "ttiMs": 2624.71
+        },
+        {
+          "ttiMs": 2669.59
+        },
+        {
+          "ttiMs": 2664.32
+        },
+        {
+          "ttiMs": 2692.26
+        },
+        {
+          "ttiMs": 2647.29
+        },
+        {
+          "ttiMs": 2682.27
+        },
+        {
+          "ttiMs": 2751.92
+        },
+        {
+          "ttiMs": 2557.7
+        },
+        {
+          "ttiMs": 2676.16
+        },
+        {
+          "ttiMs": 2753.47
+        },
+        {
+          "ttiMs": 2754.76
+        },
+        {
+          "ttiMs": 2794.05
+        },
+        {
+          "ttiMs": 2761.56
+        },
+        {
+          "ttiMs": 2814.98
+        },
+        {
+          "ttiMs": 2821.33
+        },
+        {
+          "ttiMs": 2795.53
+        },
+        {
+          "ttiMs": 2842.32
+        },
+        {
+          "ttiMs": 2835.64
+        },
+        {
+          "ttiMs": 2827.77
+        },
+        {
+          "ttiMs": 2927.09
+        },
+        {
+          "ttiMs": 2822.48
+        },
+        {
+          "ttiMs": 2836.41
+        },
+        {
+          "ttiMs": 3405.05
+        },
+        {
+          "ttiMs": 2892.47
+        },
+        {
+          "ttiMs": 2895.94
+        },
+        {
+          "ttiMs": 2738.92
+        },
+        {
+          "ttiMs": 2945.79
+        },
+        {
+          "ttiMs": 2986.6
+        },
+        {
+          "ttiMs": 3152.84
+        },
+        {
+          "ttiMs": 3667.38
+        },
+        {
+          "ttiMs": 3712.31
+        },
+        {
+          "ttiMs": 3300.27
+        },
+        {
+          "ttiMs": 3823.55
+        },
+        {
+          "ttiMs": 3801.24
+        },
+        {
+          "ttiMs": 3784.4
+        },
+        {
+          "ttiMs": 4209.54
+        },
+        {
+          "ttiMs": 3729.22
+        },
+        {
+          "ttiMs": 4226.05
+        },
+        {
+          "ttiMs": 3778.63
+        },
+        {
+          "ttiMs": 3841.38
+        },
+        {
+          "ttiMs": 3941.44
+        },
+        {
+          "ttiMs": 3921.87
+        },
+        {
+          "ttiMs": 3853.38
+        },
+        {
+          "ttiMs": 3946.39
+        },
+        {
+          "ttiMs": 3895.21
+        },
+        {
+          "ttiMs": 3943.94
+        },
+        {
+          "ttiMs": 3884.73
+        },
+        {
+          "ttiMs": 4219.46
+        },
+        {
+          "ttiMs": 3928.43
+        },
+        {
+          "ttiMs": 3995.81
+        },
+        {
+          "ttiMs": 4039.48
+        },
+        {
+          "ttiMs": 3973.94
+        },
+        {
+          "ttiMs": 4036.18
+        },
+        {
+          "ttiMs": 4065.98
+        },
+        {
+          "ttiMs": 4053.17
+        },
+        {
+          "ttiMs": 4066.69
+        },
+        {
+          "ttiMs": 4018.15
+        },
+        {
+          "ttiMs": 4058.13
+        },
+        {
+          "error": "Error"
+        },
+        {
+          "error": "Error"
+        },
+        {
+          "error": "Error"
+        },
+        {
+          "error": "Error"
+        },
+        {
+          "error": "Error"
+        },
+        {
+          "error": "Error"
+        },
+        {
+          "error": "Error"
+        },
+        {
+          "error": "Error"
+        },
+        {
+          "error": "Error"
+        },
+        {
+          "error": "Error"
+        },
+        {
+          "error": "Error"
+        },
+        {
+          "error": "Error"
+        },
+        {
+          "error": "Error"
+        },
+        {
+          "error": "Error"
+        },
+        {
+          "error": "Error"
+        },
+        {
+          "error": "Error"
+        },
+        {
+          "error": "Error"
+        },
+        {
+          "error": "Error"
+        },
+        {
+          "error": "Error"
+        },
+        {
+          "error": "Error"
+        },
+        {
+          "error": "Error"
+        },
+        {
+          "error": "Error"
+        },
+        {
+          "error": "Error"
+        },
+        {
+          "error": "Error"
+        },
+        {
+          "error": "Error"
+        },
+        {
+          "error": "Error"
+        },
+        {
+          "error": "Error"
+        },
+        {
+          "error": "Error"
+        },
+        {
+          "error": "Error"
+        },
+        {
+          "error": "Error"
+        },
+        {
+          "error": "Error"
+        },
+        {
+          "error": "Error"
+        },
+        {
+          "error": "Error"
+        }
+      ],
+      "summary": {
+        "ttiMs": {
+          "median": 2927.09,
+          "p95": 4053.17,
+          "p99": 4066.69
+        }
+      },
+      "compositeScore": 44.36,
+      "successRate": 0.67
+    }
+  ]
+}

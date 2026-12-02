@@ -56,6 +56,9 @@ pub enum StartMode {
     Warm {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pool_size: Option<NonZeroU16>,
+        /// Commands run in order inside the network-isolated template.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        warmup: Vec<Vec<String>>,
     },
     WarmSnapshot {
         warm_level: WarmLevel,
@@ -150,10 +153,21 @@ impl Profile {
         }
         if let StartMode::Warm {
             pool_size: Some(size),
+            ..
         } = self.start
             && u32::from(size.get()) > self.admission.max_per_node.get()
         {
             return Err(ValidationError("pool_size cannot exceed max_per_node"));
+        }
+        if let StartMode::Warm { warmup, .. } = &self.start
+            && warmup.iter().any(|argv| {
+                argv.first().is_none_or(|program| program.is_empty())
+                    || argv.iter().any(|arg| arg.contains('\0'))
+            })
+        {
+            return Err(ValidationError(
+                "warmup commands require a program and cannot contain NUL",
+            ));
         }
         if self.guest.image_ref.trim().is_empty() || self.guest.kernel_ref.trim().is_empty() {
             return Err(ValidationError(
@@ -243,6 +257,21 @@ mod tests {
             format!("{schema_json}\n"),
             "regenerate with cargo run --quiet -p pp-profile --example export_schema"
         );
+    }
+
+    #[test]
+    fn warmup_is_optional_and_requires_valid_argument_vectors() {
+        let mut profile = built_in_profiles().unwrap().remove(0);
+        profile.start = serde_json::from_str(r#"{"mode":"warm"}"#).unwrap();
+        assert_eq!(
+            serde_json::to_string(&profile.start).unwrap(),
+            r#"{"mode":"warm"}"#
+        );
+        for warmup in [r#"[[]]"#, r#"[[""]]"#, r#"[["node","\u0000"]]"#] {
+            profile.start =
+                serde_json::from_str(&format!(r#"{{"mode":"warm","warmup":{warmup}}}"#)).unwrap();
+            assert!(profile.validate().is_err());
+        }
     }
 
     #[test]

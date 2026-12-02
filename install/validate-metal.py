@@ -483,6 +483,7 @@ def main():
         (profile_dir / "agent-allow-test.json").write_text(json.dumps(agent) + "\n")
         agent["id"] = "agent-oversized-test"
         agent["resources"]["disk_mb"] = 1024 * 1024
+        agent["start"] = {"mode": "cold"}
         (profile_dir / "agent-oversized-test.json").write_text(json.dumps(agent) + "\n")
         if args.tokens_file:
             for name in ("agent-allow-test.json", "agent-oversized-test.json"):

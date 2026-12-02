@@ -54,7 +54,7 @@ for task in cancel-async-tasks log-summary-date-ranges; do
     chmod 0444 "$filesystem"
     ln -s "$filesystem" "$assets/$id.ext4"
     jq --arg id "$id" --slurpfile allowlist "$scratch/allowlist.json" '
-        .id=$id | .guest.image_ref=$id | .resources.memory_mb=2048 |
+        .id=$id | .start={"mode":"cold"} | .guest.image_ref=$id | .resources.memory_mb=2048 |
         .resources.disk_mb=10240 | .egress.allowlist=$allowlist[0]
     ' "$runtime/profiles/agent.json" > "$scratch/profile.json"
     install -m 0640 -g paperplanes "$scratch/profile.json" "/etc/paperplanes/profiles/$id.json"

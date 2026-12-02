@@ -1,0 +1,63 @@
+{
+  "version": "1.1",
+  "timestamp": "2026-12-02T16:30:13.069Z",
+  "environment": {
+    "node": "v24.23.0",
+    "platform": "linux",
+    "arch": "x64"
+  },
+  "config": {
+    "iterations": 10,
+    "timeoutMs": 120000
+  },
+  "results": [
+    {
+      "provider": "paperplanes",
+      "mode": "concurrent",
+      "concurrency": 10,
+      "wallClockMs": 2006.74,
+      "timeToFirstReadyMs": 1902.82,
+      "iterations": [
+        {
+          "ttiMs": 2006.74
+        },
+        {
+          "ttiMs": 1971.85
+        },
+        {
+          "ttiMs": 1986.1
+        },
+        {
+          "ttiMs": 1980.03
+        },
+        {
+          "ttiMs": 1978.92
+        },
+        {
+          "ttiMs": 1911.22
+        },
+        {
+          "ttiMs": 1901.82
+        },
+        {
+          "ttiMs": 1987.92
+        },
+        {
+          "ttiMs": 1982.61
+        },
+        {
+          "ttiMs": 2002.93
+        }
+      ],
+      "summary": {
+        "ttiMs": {
+          "median": 1981.32,
+          "p95": 2006.74,
+          "p99": 2006.74
+        }
+      },
+      "compositeScore": 80.09,
+      "successRate": 1
+    }
+  ]
+}

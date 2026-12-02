@@ -69,7 +69,7 @@ struct Signature {
 }
 
 impl Signature {
-    fn new(config: &MachineConfig) -> io::Result<Self> {
+    fn new(config: &MachineConfig, warmup: &[Vec<String>]) -> io::Result<Self> {
         fn stamp(path: &str, shared: bool) -> io::Result<(u64, u64, i64, i64)> {
             let file = fs::metadata(path)?;
             // Linking the immutable base into a jail updates ctime without changing its contents.
@@ -81,7 +81,7 @@ impl Signature {
             Ok((file.dev(), file.ino(), changed.0, changed.1))
         }
         Ok(Self {
-            config: serde_json::to_vec(config)?,
+            config: serde_json::to_vec(&(config, warmup))?,
             assets: [
                 stamp(
                     &config.image.image_ref,
@@ -121,6 +121,7 @@ impl WarmStarts {
         vmm: &Firecracker,
         id: Uuid,
         profile: &str,
+        warmup: &[Vec<String>],
         config: &MachineConfig,
         check: CreateCheck<'_>,
     ) -> Result<(), VmmError> {
@@ -129,7 +130,7 @@ impl WarmStarts {
         let slot = self.slot(profile)?;
         let mut cache = slot.lock().map_err(lock_error)?;
         check.check()?;
-        let base = self.base(vmm, id, &config, &mut cache, check)?;
+        let base = self.base(vmm, id, &config, warmup, &mut cache, check)?;
         check.check()?;
         let adopted = cache.adopt(id, &vmm.machines, check)?;
         drop(cache);
@@ -153,23 +154,27 @@ impl WarmStarts {
         Ok(())
     }
 
-    pub fn prepare_pools(&self, vmm: &Firecracker, profiles: &[Profile]) {
+    pub fn prepare_profiles(&self, vmm: &Firecracker, profiles: &[Profile]) {
         for profile in profiles {
-            if let StartMode::Warm {
-                pool_size: Some(size),
-            } = profile.start
-                && let Err(error) = self.prepare_pool(vmm, profile, size.get())
+            if let StartMode::Warm { pool_size, warmup } = &profile.start
+                && let Err(error) = self.prepare_profile(
+                    vmm,
+                    profile,
+                    pool_size.map_or(0, |size| size.get()),
+                    warmup,
+                )
             {
-                tracing::warn!(profile = %profile.id, %error, "warm pool preparation stopped");
+                tracing::warn!(profile = %profile.id, %error, "warm profile preparation stopped");
             }
         }
     }
 
-    fn prepare_pool(
+    fn prepare_profile(
         &self,
         vmm: &Firecracker,
         profile: &Profile,
         size: u16,
+        warmup: &[Vec<String>],
     ) -> Result<(), VmmError> {
         profile
             .validate()
@@ -183,7 +188,7 @@ impl WarmStarts {
         let slot = self.slot(&profile.id)?;
         let mut cache = slot.lock().map_err(lock_error)?;
         let check = CreateCheck::default();
-        let base = self.base(vmm, Uuid::new_v4(), &config, &mut cache, check)?;
+        let base = self.base(vmm, Uuid::new_v4(), &config, warmup, &mut cache, check)?;
         vmm.verify_snapshot(&base.directory, &base.snapshot)?;
         while cache.pool.len() < usize::from(size) {
             let id = Uuid::new_v4();
@@ -209,6 +214,7 @@ impl WarmStarts {
         vmm: &Firecracker,
         id: Uuid,
         config: &MachineConfig,
+        warmup: &[Vec<String>],
         cache: &mut ProfileCache,
         check: CreateCheck<'_>,
     ) -> Result<Arc<Base>, VmmError> {
@@ -217,7 +223,7 @@ impl WarmStarts {
                 "warm starts require a guest image with clone initialization support".into(),
             ));
         }
-        let signature = Signature::new(config).map_err(driver_error)?;
+        let signature = Signature::new(config, warmup).map_err(driver_error)?;
         if let Some(base) = &cache.base
             && base.signature == signature
         {
@@ -233,7 +239,7 @@ impl WarmStarts {
         // A request builds its temporary VM under the same ID as its reservation.
         // The clone can use that ID only after the template jail has been removed.
         vmm.allocate(id, &template, None, true)?;
-        let result = capture(vmm, id, &self.directory, check).and_then(|snapshot| {
+        let result = capture(vmm, id, &self.directory, warmup, check).and_then(|snapshot| {
             let base = Arc::new(Base {
                 directory: self.directory.join(snapshot.id.to_string()),
                 snapshot,
@@ -266,10 +272,33 @@ fn capture(
     vmm: &Firecracker,
     id: Uuid,
     directory: &Path,
+    warmup: &[Vec<String>],
     check: CreateCheck<'_>,
 ) -> Result<Snapshot, VmmError> {
     vmm.start_checked(id, check)?;
     let machine = vmm.machine(id)?;
+    for (index, argv) in warmup.iter().enumerate() {
+        let timeout_ms = pp_guest::DEFAULT_EXEC_TIMEOUT_MS;
+        let timeout = check
+            .io_timeout(Duration::from_millis(u64::from(timeout_ms) + 1_000))
+            .map_err(driver_error)?;
+        let request = Request::Exec(pp_api::ExecRequest {
+            argv: argv.clone(),
+            timeout_ms: Some(timeout_ms),
+        });
+        match machine
+            .guest(request, timeout, None)
+            .map_err(driver_error)?
+        {
+            Reply::Exec(reply) if reply.result.exit_code == 0 => {}
+            _ => {
+                return Err(VmmError::Driver(format!(
+                    "warmup command {} failed",
+                    index + 1
+                )));
+            }
+        }
+    }
     let timeout = check
         .io_timeout(Duration::from_secs(5))
         .map_err(driver_error)?;
