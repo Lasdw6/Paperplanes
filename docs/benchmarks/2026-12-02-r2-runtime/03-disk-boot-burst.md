@@ -12,6 +12,8 @@ on the same host and guest image as the [CoW comparison](02-copy-on-write.md).
 Time to first successful command in seconds, with successful attempts in
 parentheses.
 
+Both revisions' [per-attempt timings](03-disk-boot-burst.jsonl) are available.
+
 | N | Cache | Before p50 / p95 / p99 (pass) | After p50 / p95 / p99 (pass) |
 |---:|---|---:|---:|
 | 10 | cold | 1.647 / 2.476 / 2.477 (30/30) | 1.649 / 1.662 / 2.483 (30/30) |
