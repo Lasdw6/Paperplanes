@@ -1,0 +1,10 @@
+{"mode": "concurrent", "sample": 6, "create_status": 409, "create_ms": 319.048113000008, "error_code": "capacity_exceeded", "error_details": {"scope": "profile", "limit": 16, "current": 16}}
+{"mode": "concurrent", "sample": 4, "create_status": 409, "create_ms": 322.12724299995443, "error_code": "capacity_exceeded", "error_details": {"scope": "profile", "limit": 16, "current": 16}}
+{"mode": "concurrent", "sample": 7, "create_status": 409, "create_ms": 321.3843259999294, "error_code": "capacity_exceeded", "error_details": {"scope": "profile", "limit": 16, "current": 16}}
+{"mode": "concurrent", "sample": 9, "create_status": 409, "create_ms": 320.9655969999403, "error_code": "capacity_exceeded", "error_details": {"scope": "profile", "limit": 16, "current": 16}}
+{"mode": "concurrent", "sample": 10, "create_status": 409, "create_ms": 321.8476650000639, "error_code": "capacity_exceeded", "error_details": {"scope": "profile", "limit": 16, "current": 16}}
+{"mode": "concurrent", "sample": 8, "create_status": 409, "create_ms": 323.03537299992513, "error_code": "capacity_exceeded", "error_details": {"scope": "profile", "limit": 16, "current": 16}}
+{"mode": "concurrent", "sample": 3, "create_status": 409, "create_ms": 346.46655200003806, "error_code": "capacity_exceeded", "error_details": {"scope": "profile", "limit": 16, "current": 16}}
+{"mode": "concurrent", "sample": 1, "create_status": 409, "create_ms": 347.90401199995813, "error_code": "capacity_exceeded", "error_details": {"scope": "profile", "limit": 16, "current": 16}}
+{"mode": "concurrent", "sample": 2, "create_status": 409, "create_ms": 347.4975169999652, "error_code": "capacity_exceeded", "error_details": {"scope": "profile", "limit": 16, "current": 16}}
+{"mode": "concurrent", "sample": 5, "create_status": 409, "create_ms": 345.4068069999039, "error_code": "capacity_exceeded", "error_details": {"scope": "profile", "limit": 16, "current": 16}}

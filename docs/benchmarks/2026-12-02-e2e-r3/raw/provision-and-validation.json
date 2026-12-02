@@ -1,0 +1,42 @@
+{
+  "region": "us-east-2",
+  "placement": "us-east-2a",
+  "fleet_strategy": "capacity-optimized",
+  "candidate_zones": ["us-east-2a", "us-east-2b", "us-east-2c"],
+  "candidate_types": [
+    "c7i.metal-24xl",
+    "c5.metal",
+    "m7i.metal-24xl",
+    "c5d.metal",
+    "m5.metal",
+    "m5d.metal",
+    "r5.metal",
+    "c5n.metal"
+  ],
+  "standard_spot_vcpu_quota": 96,
+  "customer_vcpu": 72,
+  "fleet_accepted_since_start_s": 9.9,
+  "instances_running_since_start_s": 17.4,
+  "customer_type": "c5n.metal",
+  "console_type": "t3.medium",
+  "customer_disk_gib": 128,
+  "customer_ssh_since_start_s": 52.14,
+  "runtime_batch_elapsed_s": 70.01,
+  "console_ssh_since_start_s": 51.96,
+  "console_batch_start_since_provision_s": 53.2,
+  "console_batch_elapsed_s": 26.47,
+  "console_commit": "4bbdb7b9931635d25c5dca436b34b104f2954157",
+  "tests": {
+    "ubuntu": {
+      "typecheck": "passed",
+      "tests_passed": 209,
+      "suites_passed": 30
+    },
+    "windows": {
+      "typecheck": "passed",
+      "tests_passed": 208,
+      "tests_failed": 1,
+      "known_failed_file": "aws.test.ts"
+    }
+  }
+}

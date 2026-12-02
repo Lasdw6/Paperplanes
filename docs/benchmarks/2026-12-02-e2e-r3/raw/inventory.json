@@ -1,0 +1,46 @@
+{
+  "tag_filter": "project=paperplanes-test",
+  "region": "us-east-2",
+  "before_provisioning": {
+    "ec2_tag_records": 0,
+    "resource_groups_tagging_api": 0,
+    "vpcs_in_region": 0
+  },
+  "before_teardown": {
+    "resource_groups_tagging_api": 22,
+    "instances": 2,
+    "active_spot_requests": 1,
+    "active_fleets": 1,
+    "launch_templates": 1,
+    "volumes": 3,
+    "snapshots": 0,
+    "network_interfaces": 2,
+    "vpcs": 1,
+    "subnets": 3,
+    "route_tables": 2,
+    "internet_gateways": 1,
+    "network_acls": 1,
+    "security_groups": 3,
+    "key_pairs": 1
+  },
+  "teardown_elapsed_s": 1599.3,
+  "after_teardown": {
+    "active_instances": 0,
+    "volumes": 0,
+    "snapshots": 0,
+    "networks": 0,
+    "subnets": 0,
+    "routes": 0,
+    "gateways": 0,
+    "security_groups": 0,
+    "key_pairs": 0,
+    "interfaces": 0,
+    "templates": 0,
+    "network_acls": 0,
+    "active_fleets": 0,
+    "active_spot_requests": 0,
+    "ec2_tag_records": 0,
+    "resource_groups_tagging_api": 0,
+    "vpcs_in_region": 0
+  }
+}

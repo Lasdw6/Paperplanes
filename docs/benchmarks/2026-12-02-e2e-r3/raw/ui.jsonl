@@ -1,0 +1,52 @@
+{"event": "browser_enrollment_downloaded", "since_start_s": 223.453, "normal_onboarding": true}
+{"event": "pilot_setup", "since_start_s": 226.194, "exit_code": 0}
+{"event": "hardware_attestation", "since_start_s": 229.716, "accepted": false}
+{"event": "any_attestation", "since_start_s": 233.799, "accepted": true, "warning": true}
+{"event": "pilot_connected", "since_start_s": 235.171}
+{"event": "browser_harness_retry", "since_start_s": 315.009, "reason": "Fleet locator did not match the navigation link"}
+{"event": "pilot_connected", "since_start_s": 318.398}
+{"event": "ui_action", "since_start_s": 326.588, "operation": "create", "http": 200, "initial_status": "verified", "approve_to_response_ms": 6879.39, "approve_to_confirmation_ms": 6882.21, "server_timing": "pilot-approve;dur=3887.04"}
+{"event": "fleet_row", "since_start_s": 334.545, "operation": "create", "click_to_visible_ms": 15916.89}
+{"event": "first_guest_exec", "since_start_s": 335.818, "output": [{"status": 200, "exec": {"exit_code": 0, "stdout": "v24.23.0\n", "stderr": ""}, "elapsed_ms": 444.8750880000034}, {"write": 204, "read": 200, "exact_bytes": true}]}
+{"event": "ui_action", "since_start_s": 341.721, "operation": "create", "http": 200, "initial_status": "verified", "approve_to_response_ms": 4230.97, "approve_to_confirmation_ms": 4235.32, "server_timing": "pilot-approve;dur=3095.26"}
+{"event": "fleet_row", "since_start_s": 352.25, "operation": "create", "click_to_visible_ms": 16433.37}
+{"event": "ui_action", "since_start_s": 358.576, "operation": "create", "http": 200, "initial_status": "verified", "approve_to_response_ms": 5184.67, "approve_to_confirmation_ms": 5187.21, "server_timing": "pilot-approve;dur=4109.40"}
+{"event": "fleet_row", "since_start_s": 367.055, "operation": "create", "click_to_visible_ms": 14804.18}
+{"event": "ui_action", "since_start_s": 374.287, "operation": "create", "http": 200, "initial_status": "verified", "approve_to_response_ms": 5578.02, "approve_to_confirmation_ms": 5582.71, "server_timing": "pilot-approve;dur=4366.59"}
+{"event": "fleet_row", "since_start_s": 381.764, "operation": "create", "click_to_visible_ms": 14709.53}
+{"event": "ui_action", "since_start_s": 388.715, "operation": "create", "http": 200, "initial_status": "verified", "approve_to_response_ms": 5762.26, "approve_to_confirmation_ms": 5767.74, "server_timing": "pilot-approve;dur=4534.71"}
+{"event": "fleet_row", "since_start_s": 400.763, "operation": "create", "click_to_visible_ms": 18996.99}
+{"event": "ui_action", "since_start_s": 409.176, "operation": "pause", "http": 200, "initial_status": "verified", "approve_to_response_ms": 8303.24, "approve_to_confirmation_ms": 8309.24, "server_timing": "pilot-approve;dur=4618.73"}
+{"event": "runtime_state", "since_start_s": 410.592, "operation": "pause", "status": 200, "state": "paused", "details_to_fleet_ms": 9726.67}
+{"event": "ui_action", "since_start_s": 428.218, "operation": "resume", "http": 200, "initial_status": "verified", "approve_to_response_ms": 8611.97, "approve_to_confirmation_ms": 8617.36, "server_timing": "pilot-approve;dur=4825.49"}
+{"event": "runtime_state", "since_start_s": 441.095, "operation": "resume", "status": 200, "state": "running", "details_to_fleet_ms": 21496.28}
+{"event": "guest_probe", "since_start_s": 442.609, "output": [{"status": 200, "exec": {"exit_code": 0, "stdout": "v24.23.0\n", "stderr": ""}, "elapsed_ms": 430.9155959999771}, {"write": 204, "read": 200, "exact_bytes": true}]}
+{"event": "guest_probe", "since_start_s": 443.745, "output": [{"status": 200, "exec": {"exit_code": 0, "stdout": "v24.23.0\n", "stderr": ""}, "elapsed_ms": 431.1245949999716}, {"write": 204, "read": 200, "exact_bytes": true}]}
+{"event": "guest_probe", "since_start_s": 445.335, "output": [{"status": 200, "exec": {"exit_code": 0, "stdout": "v24.23.0\n", "stderr": ""}, "elapsed_ms": 444.35659800001304}, {"write": 204, "read": 200, "exact_bytes": true}]}
+{"event": "guest_probe", "since_start_s": 446.457, "output": [{"status": 200, "exec": {"exit_code": 0, "stdout": "v24.23.0\n", "stderr": ""}, "elapsed_ms": 444.39626199999793}, {"write": 204, "read": 200, "exact_bytes": true}]}
+{"event": "unsigned_delete_refused", "since_start_s": 450.218, "http": 400, "sandbox_count": 5}
+{"event": "runtime_refusals", "since_start_s": 450.942, "output": [{"operate_delete": 403}, {"capacity": 409, "error": "capacity_exceeded"}]}
+{"event": "ui_action", "since_start_s": 462.668, "operation": "create", "http": 200, "initial_status": "failed", "approve_to_response_ms": 8036.43, "approve_to_confirmation_ms": 8042.42, "server_timing": "pilot-approve;dur=1559.74"}
+{"event": "ui_action", "since_start_s": 473.01, "operation": "delete", "http": 200, "initial_status": "running", "approve_to_response_ms": 6317.09, "approve_to_confirmation_ms": 10197.52, "server_timing": "pilot-approve;dur=4519.04"}
+{"event": "runtime_state", "since_start_s": 474.179, "operation": "delete", "status": 404, "state": null, "details_to_fleet_ms": 11365.61}
+{"event": "renewal", "since_start_s": 493.293, "serial_changed": true, "connected": true, "old_upgrade_http": "000"}
+{"event": "browser_measure", "since_start_s": 493.299, "operation": "create", "measure": "passkey", "duration_ms": 7.4}
+{"event": "browser_measure", "since_start_s": 493.299, "operation": "create", "measure": "decision", "duration_ms": 4490.4}
+{"event": "browser_measure", "since_start_s": 493.301, "operation": "create", "measure": "passkey", "duration_ms": 13.5}
+{"event": "browser_measure", "since_start_s": 493.301, "operation": "create", "measure": "decision", "duration_ms": 3354.8}
+{"event": "browser_measure", "since_start_s": 493.301, "operation": "create", "measure": "passkey", "duration_ms": 11.4}
+{"event": "browser_measure", "since_start_s": 493.301, "operation": "create", "measure": "decision", "duration_ms": 4331.3}
+{"event": "browser_measure", "since_start_s": 493.301, "operation": "create", "measure": "passkey", "duration_ms": 9}
+{"event": "browser_measure", "since_start_s": 493.301, "operation": "create", "measure": "decision", "duration_ms": 4721.3}
+{"event": "browser_measure", "since_start_s": 493.303, "operation": "create", "measure": "passkey", "duration_ms": 12.4}
+{"event": "browser_measure", "since_start_s": 493.303, "operation": "create", "measure": "decision", "duration_ms": 4915.1}
+{"event": "browser_measure", "since_start_s": 493.303, "operation": "pause", "measure": "passkey", "duration_ms": 14}
+{"event": "browser_measure", "since_start_s": 493.305, "operation": "pause", "measure": "decision", "duration_ms": 4890.8}
+{"event": "browser_measure", "since_start_s": 493.305, "operation": "resume", "measure": "passkey", "duration_ms": 15}
+{"event": "browser_measure", "since_start_s": 493.306, "operation": "resume", "measure": "decision", "duration_ms": 5233.1}
+{"event": "browser_measure", "since_start_s": 493.306, "operation": "create", "measure": "passkey", "duration_ms": 9}
+{"event": "browser_measure", "since_start_s": 493.306, "operation": "create", "measure": "decision", "duration_ms": 2104.4}
+{"event": "browser_measure", "since_start_s": 493.306, "operation": "delete", "measure": "passkey", "duration_ms": 10.1}
+{"event": "browser_measure", "since_start_s": 493.306, "operation": "delete", "measure": "fleet", "duration_ms": 13193.6}
+{"event": "browser_measure", "since_start_s": 493.309, "operation": "delete", "measure": "decision", "duration_ms": 4941.2}
+{"event": "browser_measure", "since_start_s": 493.309, "operation": "delete", "measure": "delete-confirm", "duration_ms": 3442.3}
