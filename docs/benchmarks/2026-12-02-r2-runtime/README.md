@@ -45,6 +45,8 @@ establishes a baseline for the next changes.
 
 Time to first successful command in seconds, with successful attempts in parentheses.
 
+Both revisions' [per-attempt timings](01-instrumentation.jsonl) are available. The original revision emits no phase logs.
+
 | N | Cache | Before p50 / p95 / p99 (pass) | After p50 / p95 / p99 (pass) |
 |---:|---|---:|---:|
 | 10 | cold | 4.664 / 5.116 / 5.611 (30/30) | 4.660 / 5.046 / 5.443 (30/30) |
