@@ -19,6 +19,8 @@ const TRANSIT_RANGE: &str = "198.18.0.0/15";
 pub struct Network {
     namespace: String,
     host_dev: String,
+    #[serde(default = "default_tap")]
+    tap: String,
     table: String,
     host_ip: Ipv4Addr,
     namespace_ip: Ipv4Addr,
@@ -32,6 +34,7 @@ impl Network {
         Self {
             namespace: format!("pp-{short}"),
             host_dev: format!("ppv{slot:03x}{}", &short[..8]),
+            tap: default_tap(),
             table: format!("pp_{short}"),
             host_ip: Ipv4Addr::new(198, 18, high, low + 1),
             namespace_ip: Ipv4Addr::new(198, 18, high, low + 2),
@@ -40,6 +43,10 @@ impl Network {
 
     pub fn path(&self) -> PathBuf {
         Path::new("/run/netns").join(&self.namespace)
+    }
+
+    pub fn tap(&self) -> &str {
+        &self.tap
     }
 
     pub fn boot_arg() -> String {
@@ -66,13 +73,20 @@ impl Network {
             "tuntap",
             "add",
             "dev",
-            TAP,
+            self.tap(),
             "mode",
             "tap",
             "user",
             &uid.to_string(),
         ])?;
-        self.ns(&["ip", "addr", "add", &format!("{GATEWAY}/30"), "dev", TAP])?;
+        self.ns(&[
+            "ip",
+            "addr",
+            "add",
+            &format!("{GATEWAY}/30"),
+            "dev",
+            self.tap(),
+        ])?;
         self.ns(&[
             "ip",
             "addr",
@@ -121,7 +135,7 @@ table ip {table} {{
         let mut ns_nft = Command::new("ip");
         ns_nft.args(["netns", "exec", &self.namespace, "nft"]);
         nft(&mut ns_nft, &policy)?;
-        for dev in ["lo", TAP, UPLINK] {
+        for dev in ["lo", self.tap(), UPLINK] {
             self.ns(&["ip", "link", "set", "dev", dev, "up"])?;
         }
         ip(&["link", "set", "dev", &self.host_dev, "up"])?;
@@ -227,6 +241,10 @@ table ip {table} {{
         )
         .map(drop)
     }
+}
+
+fn default_tap() -> String {
+    TAP.into()
 }
 
 fn runtime_name(name: &str, prefix: &str) -> bool {

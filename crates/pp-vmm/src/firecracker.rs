@@ -9,7 +9,7 @@ use self::{
         CGROUP_PARENT, MIB, allocate_disk, available_disk_mib, available_memory_mib, cgroup_limits,
         check_capacity, memory_mib,
     },
-    network::{Network, TAP, output},
+    network::{Network, output},
     socket::{api, guest},
 };
 use crate::{
@@ -788,7 +788,7 @@ impl Machine {
             "PUT",
             "/network-interfaces/eth0",
             json!({
-                "iface_id": "eth0", "host_dev_name": TAP, "guest_mac": "02:00:00:00:00:02",
+                "iface_id": "eth0", "host_dev_name": self.record.network.tap(), "guest_mac": "02:00:00:00:00:02",
             }),
         )?;
         self.api(

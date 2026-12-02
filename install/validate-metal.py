@@ -275,11 +275,12 @@ def validate(tokens):
     expect(400, call("POST", "/v0/sandboxes", operate, {"profile_id": "agent", "labels": {"ppr.ignore": "true"}}))
     oversized, _ = expect(409, call("POST", "/v0/sandboxes", operate, {"profile_id": "agent-oversized-test"}))
     assert oversized["error"]["code"] == "capacity_exceeded" and oversized["error"]["details"]["scope"] == "host"
+    run_key = uuid.uuid4().hex
 
     def create(index):
         return call(
             "POST", "/v0/sandboxes", operate, {"profile_id": "agent"},
-            {"Idempotency-Key": f"metal-{index}"},
+            {"Idempotency-Key": f"metal-{run_key}-{index}"},
         )
 
     mark("Concurrent create batch started")

@@ -152,10 +152,12 @@ else
         "$source_dir/crates" "$source_dir/profiles" "$build/source"
     chown -R paperplanes-build:paperplanes-build "$build/source"
     echo "Building static runtime and guest binaries with Rust $rust_toolchain"
-    as_builder "$build/rustup-init" -y --no-modify-path --profile minimal \
+    builder_home="$(getent passwd paperplanes-build | cut -d: -f6)"
+    rust_env=("HOME=$builder_home" "CARGO_HOME=$build/cargo" "RUSTUP_HOME=$build/rustup")
+    as_builder env "${rust_env[@]}" "$build/rustup-init" -y --no-modify-path --profile minimal \
         --default-toolchain "$rust_toolchain" --target "$target"
-    as_builder env CC_x86_64_unknown_linux_musl=musl-gcc \
-        "$build/.cargo/bin/cargo" +"$rust_toolchain" build --locked --release \
+    as_builder env "${rust_env[@]}" CC_x86_64_unknown_linux_musl=musl-gcc \
+        "$build/cargo/bin/cargo" +"$rust_toolchain" build --locked --release \
         --manifest-path "$build/source/Cargo.toml" --target-dir "$build/target" \
         --target "$target" -p paperplanes -p pp-guest
     bin="$build/target/$target/release"
