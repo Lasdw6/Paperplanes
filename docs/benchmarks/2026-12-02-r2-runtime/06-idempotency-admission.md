@@ -15,6 +15,8 @@ has 640 GiB. See the [benchmark methodology](README.md).
 Time to first successful command in seconds, with successful attempts in
 parentheses.
 
+Both revisions' [per-attempt timings](06-idempotency-admission.jsonl) are available.
+
 | N | Cache | Before p50 / p95 / p99 (pass) | After p50 / p95 / p99 (pass) |
 |---:|---|---:|---:|
 | 10 | cold | 1.647 / 2.483 / 2.508 (30/30) | 1.655 / 1.691 / 1.692 (30/30) |
