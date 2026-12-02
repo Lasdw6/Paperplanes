@@ -106,6 +106,23 @@ pub struct ErrorEnvelope {
 pub struct ApiError {
     pub code: ErrorCode,
     pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub details: Option<CapacityDetails>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize, ToSchema)]
+pub struct CapacityDetails {
+    pub scope: CapacityScope,
+    pub limit: u32,
+    pub current: u32,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum CapacityScope {
+    Node,
+    Server,
+    Profile,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize, ToSchema)]
@@ -113,9 +130,11 @@ pub struct ApiError {
 pub enum ErrorCode {
     BadRequest,
     Unauthorized,
+    Forbidden,
     NotFound,
     MethodNotAllowed,
     Conflict,
+    CapacityExceeded,
     NotImplemented,
     Internal,
 }

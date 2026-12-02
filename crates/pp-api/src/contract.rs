@@ -50,15 +50,17 @@ fn health() {}
 #[utoipa::path(
     post, path = "/v0/sandboxes", tag = "sandboxes",
     operation_id = "createSandbox",
+    description = "Requires operate scope. Capacity conflicts use capacity_exceeded and include the scope, limit and current reservation count.",
     request_body = CreateSandbox,
     params(("Idempotency-Key" = Option<String>, Header, min_length = 1, max_length = 128,
-        description = "1–128 visible ASCII characters. Replay the original 201 for the same request, including after deletion.")),
+        description = "1–128 visible ASCII characters. For 24 hours, replay the original 201 for the same request, including after deletion.")),
     responses(
         (status = 201, description = "Sandbox created or original creation replayed", body = Sandbox),
         (status = 400, description = "Invalid request or idempotency key", body = ErrorEnvelope),
         (status = 401, description = "Bearer token required", body = ErrorEnvelope),
+        (status = 403, description = "Operate token scope required", body = ErrorEnvelope),
         (status = 404, description = "Profile not found", body = ErrorEnvelope),
-        (status = 409, description = "Key already used for a different request", body = ErrorEnvelope),
+        (status = 409, description = "Idempotency conflict or capacity exceeded", body = ErrorEnvelope),
         (status = 500, description = "Internal error", body = ErrorEnvelope)
     )
 )]
@@ -92,12 +94,13 @@ fn get_sandbox() {}
 #[utoipa::path(
     delete, path = "/v0/sandboxes/{sandbox_id}", tag = "sandboxes",
     operation_id = "deleteSandbox",
-    description = "The local caller must have authorization to delete. Pilot verifies human approval before issuing this request.",
+    description = "The local caller must use an admin token. Pilot verifies human approval before issuing this request.",
     params(("sandbox_id" = Uuid, Path)),
     responses(
         (status = 204, description = "Sandbox deleted or already deleted"),
         (status = 400, description = "Invalid sandbox ID", body = ErrorEnvelope),
         (status = 401, description = "Bearer token required", body = ErrorEnvelope),
+        (status = 403, description = "Admin token scope required", body = ErrorEnvelope),
         (status = 404, description = "Sandbox not found", body = ErrorEnvelope),
         (status = 409, description = "Sandbox is protected", body = ErrorEnvelope),
         (status = 500, description = "Internal error", body = ErrorEnvelope)
@@ -113,6 +116,7 @@ fn delete_sandbox() {}
         (status = 200, description = "Paused sandbox", body = Sandbox),
         (status = 400, description = "Invalid sandbox ID", body = ErrorEnvelope),
         (status = 401, description = "Bearer token required", body = ErrorEnvelope),
+        (status = 403, description = "Operate token scope required", body = ErrorEnvelope),
         (status = 404, description = "Sandbox not found", body = ErrorEnvelope),
         (status = 409, description = "Sandbox is protected", body = ErrorEnvelope),
         (status = 500, description = "Internal error", body = ErrorEnvelope)
@@ -128,6 +132,7 @@ fn pause_sandbox() {}
         (status = 200, description = "Running sandbox", body = Sandbox),
         (status = 400, description = "Invalid sandbox ID", body = ErrorEnvelope),
         (status = 401, description = "Bearer token required", body = ErrorEnvelope),
+        (status = 403, description = "Operate token scope required", body = ErrorEnvelope),
         (status = 404, description = "Sandbox not found", body = ErrorEnvelope),
         (status = 409, description = "Sandbox is protected", body = ErrorEnvelope),
         (status = 500, description = "Internal error", body = ErrorEnvelope)
@@ -138,15 +143,17 @@ fn resume_sandbox() {}
 #[utoipa::path(
     post, path = "/v0/sandboxes/{sandbox_id}/exec", tag = "sandboxes",
     operation_id = "execSandbox",
+    description = "Runs a command inside the guest. Defaults to 30 seconds, up to 300 seconds. Each output stream is retained up to 128 KiB. A timed-out command returns exit code 124.",
     params(("sandbox_id" = Uuid, Path)),
     request_body = ExecRequest,
     responses(
         (status = 200, description = "Completed guest command", body = ExecResult),
         (status = 400, description = "Invalid sandbox ID or request", body = ErrorEnvelope),
         (status = 401, description = "Bearer token required", body = ErrorEnvelope),
+        (status = 403, description = "Operate token scope required", body = ErrorEnvelope),
         (status = 404, description = "Sandbox not found", body = ErrorEnvelope),
         (status = 409, description = "Sandbox is protected or paused", body = ErrorEnvelope),
-        (status = 501, description = "Guest commands unavailable in phase 0", body = ErrorEnvelope),
+        (status = 501, description = "Guest commands unavailable on this driver", body = ErrorEnvelope),
         (status = 500, description = "Internal error", body = ErrorEnvelope)
     )
 )]
@@ -155,6 +162,7 @@ fn exec() {}
 #[utoipa::path(
     get, path = "/v0/sandboxes/{sandbox_id}/files", tag = "sandboxes",
     operation_id = "readSandboxFile",
+    description = "Reads up to 1 MiB from a regular guest file.",
     params(
         ("sandbox_id" = Uuid, Path),
         ("path" = String, Query, description = "Absolute guest filesystem path")
@@ -163,9 +171,10 @@ fn exec() {}
         (status = 200, description = "File bytes", content_type = "application/octet-stream", body = inline(FileContent)),
         (status = 400, description = "Invalid sandbox ID or path", body = ErrorEnvelope),
         (status = 401, description = "Bearer token required", body = ErrorEnvelope),
+        (status = 403, description = "Operate token scope required", body = ErrorEnvelope),
         (status = 404, description = "Sandbox or guest file not found", body = ErrorEnvelope),
         (status = 409, description = "Sandbox is protected or paused", body = ErrorEnvelope),
-        (status = 501, description = "Guest files unavailable in phase 0", body = ErrorEnvelope),
+        (status = 501, description = "Guest files unavailable on this driver", body = ErrorEnvelope),
         (status = 500, description = "Internal error", body = ErrorEnvelope)
     )
 )]
@@ -174,6 +183,7 @@ fn read_file() {}
 #[utoipa::path(
     put, path = "/v0/sandboxes/{sandbox_id}/files", tag = "sandboxes",
     operation_id = "writeSandboxFile",
+    description = "Writes up to 1 MiB to a regular guest file.",
     params(
         ("sandbox_id" = Uuid, Path),
         ("path" = String, Query, description = "Absolute guest filesystem path")
@@ -183,9 +193,10 @@ fn read_file() {}
         (status = 204, description = "File written"),
         (status = 400, description = "Invalid sandbox ID or path", body = ErrorEnvelope),
         (status = 401, description = "Bearer token required", body = ErrorEnvelope),
+        (status = 403, description = "Operate token scope required", body = ErrorEnvelope),
         (status = 404, description = "Sandbox not found", body = ErrorEnvelope),
         (status = 409, description = "Sandbox is protected or paused", body = ErrorEnvelope),
-        (status = 501, description = "Guest files unavailable in phase 0", body = ErrorEnvelope),
+        (status = 501, description = "Guest files unavailable on this driver", body = ErrorEnvelope),
         (status = 500, description = "Internal error", body = ErrorEnvelope)
     )
 )]
