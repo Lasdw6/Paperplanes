@@ -129,6 +129,18 @@ resources and releases the slots. Completed snapshots persist.
 For an upgrade from the loopback-based runtime, drain existing sandboxes
 before running this installer and retain any snapshots you want to migrate.
 
+For any upgrade or reinstall, drain the node using approved sandbox deletes
+and stop the API, node, and node socket before running the installer.
+
+~~~bash
+sudo systemctl stop paperplanes-server paperplanes-node.socket paperplanes-node
+~~~
+
+The installer uses the node's lock while it stages the base image. It
+refuses to stage an image while the node can admit sandboxes or when jail
+directories remain on the sandbox volume. It also reclaims stale installer
+staging files under that lock and starts the services after installation.
+
 The privileged node uses systemd <code>NoNewPrivileges</code>,
 <code>ProtectSystem=strict</code>, and <code>PrivateTmp</code>.
 Its capability bounding set is limited to these operations.
