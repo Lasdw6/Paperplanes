@@ -178,7 +178,7 @@ fi
 if ! getent group paperplanes-node >/dev/null; then
     groupadd --system paperplanes-node
 fi
-install -d -m 0755 "$data" "$data/assets"
+install -d -m 0755 "$data" "$data/assets" "$sandbox_dir/base-images"
 install -d -m 0700 "$data/node"
 install -d -m 0750 -o paperplanes -g paperplanes "$data/server"
 install -d -m 0750 -g paperplanes "$config" "$config/profiles"
@@ -186,10 +186,11 @@ install -m 0755 "$bin/paperplanes" /usr/local/bin/paperplanes
 install -m 0755 "$build/release-$version-x86_64/firecracker-$version-x86_64" /usr/local/bin/firecracker
 install -m 0755 "$build/release-$version-x86_64/jailer-$version-x86_64" /usr/local/bin/jailer
 install -m 0644 "$build/vmlinux" "$data/assets/linux-x86_64.vmlinux"
-staged="$(mktemp -- "$data/assets/.rootfs.XXXXXX")"
+staged="$(mktemp -- "$sandbox_dir/base-images/.rootfs.XXXXXX")"
 cp --reflink=auto --sparse=always -- "$rootfs" "$staged"
 chmod 0444 "$staged"
-mv -T -- "$staged" "$data/assets/agent-rootfs.ext4"
+mv -T -- "$staged" "$sandbox_dir/base-images/agent-rootfs.ext4"
+ln -sfn -- "$sandbox_dir/base-images/agent-rootfs.ext4" "$data/assets/agent-rootfs.ext4"
 
 if [[ -n "$token_config" ]]; then
     jq -e 'type == "array" and length > 0 and all(.[]; (keys == ["scope","sha256"]) and (.scope | IN("read","operate","admin")) and (.sha256 | test("^[[:xdigit:]]{64}$"))) and ([.[].sha256 | ascii_downcase] | length == (unique | length))' \

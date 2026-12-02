@@ -137,6 +137,19 @@ pub fn allocate_disk(file: &fs::File, bytes: u64) -> io::Result<()> {
     }
 }
 
+/// Share the source's extents when the mounted filesystem supports reflink.
+pub fn reflink(source: &fs::File, destination: &fs::File) -> io::Result<bool> {
+    let result = unsafe { libc::ioctl(destination.as_raw_fd(), libc::FICLONE, source.as_raw_fd()) };
+    if result == 0 {
+        return Ok(true);
+    }
+    let error = io::Error::last_os_error();
+    match error.raw_os_error() {
+        Some(libc::EOPNOTSUPP | libc::ENOTTY | libc::EXDEV | libc::EINVAL) => Ok(false),
+        _ => Err(error),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
