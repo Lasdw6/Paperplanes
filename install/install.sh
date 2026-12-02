@@ -33,6 +33,8 @@ while (( $# )); do
         *) usage >&2; exit 2 ;;
     esac
 done
+managed_image=false
+if [[ -z "$rootfs" ]]; then managed_image=true; fi
 
 if [[ $EUID -ne 0 ]]; then echo "Run the installer as root." >&2; exit 1; fi
 if [[ "$(uname -s):$(uname -m)" != Linux:x86_64 || ! -c /dev/kvm ]]; then
@@ -224,6 +226,11 @@ chmod 0444 "$staged_rootfs"
 mv -T -- "$staged_rootfs" "$sandbox_dir/base-images/agent-rootfs.ext4"
 staged_rootfs=
 ln -sfn -- "$sandbox_dir/base-images/agent-rootfs.ext4" "$data/assets/agent-rootfs.ext4"
+if "$managed_image"; then
+    printf '2\n' > "$data/assets/agent-rootfs.pp-guest"
+else
+    rm -f -- "$data/assets/agent-rootfs.pp-guest"
+fi
 
 if [[ -n "$token_config" ]]; then
     jq -e 'type == "array" and length > 0 and all(.[]; (keys == ["scope","sha256"]) and (.scope | IN("read","operate","admin")) and (.sha256 | test("^[[:xdigit:]]{64}$"))) and ([.[].sha256 | ascii_downcase] | length == (unique | length))' \

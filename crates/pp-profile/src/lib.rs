@@ -53,7 +53,13 @@ pub struct Guest {
 #[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
 pub enum StartMode {
     Cold,
-    WarmSnapshot { warm_level: WarmLevel },
+    Warm {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pool_size: Option<NonZeroU16>,
+    },
+    WarmSnapshot {
+        warm_level: WarmLevel,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
@@ -141,6 +147,13 @@ impl Profile {
         }
         if self.resources.shm_mb > self.resources.memory_mb.get() {
             return Err(ValidationError("shm_mb cannot exceed memory_mb"));
+        }
+        if let StartMode::Warm {
+            pool_size: Some(size),
+        } = self.start
+            && u32::from(size.get()) > self.admission.max_per_node.get()
+        {
+            return Err(ValidationError("pool_size cannot exceed max_per_node"));
         }
         if self.guest.image_ref.trim().is_empty() || self.guest.kernel_ref.trim().is_empty() {
             return Err(ValidationError(

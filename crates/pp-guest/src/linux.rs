@@ -141,12 +141,56 @@ fn handle(request: Request) -> Reply {
             .and_then(|bytes| write(&path, &bytes))
             .map(|()| Reply::Ok),
         Request::SetClock { unix_ns } => set_clock(unix_ns).map(|()| Reply::Ok),
+        Request::SyncForSnapshot => File::open("/")
+            .and_then(|root| syscall_result(unsafe { libc::syncfs(root.as_raw_fd()) }))
+            .map(|()| Reply::Ok),
+        Request::InitializeClone {
+            machine_id,
+            unix_ns,
+            seed,
+        } => initialize_clone(&machine_id, unix_ns, seed).map(|()| Reply::Ok),
     };
     result.unwrap_or_else(|error| match error.kind() {
         io::ErrorKind::NotFound => Reply::NotFound,
         io::ErrorKind::InvalidInput | io::ErrorKind::InvalidData => Reply::Invalid,
         _ => Reply::Failed,
     })
+}
+
+fn initialize_clone(machine_id: &str, unix_ns: u64, seed: [u8; 32]) -> io::Result<()> {
+    if machine_id.len() != 32 || !machine_id.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    set_clock(unix_ns)?;
+    let hostname = format!("pp-{machine_id}");
+    syscall_result(unsafe { libc::sethostname(hostname.as_ptr().cast(), hostname.len()) })?;
+    fs::write("/etc/hostname", format!("{hostname}\n"))?;
+    fs::write("/etc/machine-id", format!("{machine_id}\n"))?;
+
+    // Linux's rand_pool_info has two integer fields followed by the entropy.
+    #[repr(C)]
+    struct Seed {
+        entropy_bits: libc::c_int,
+        length: libc::c_int,
+        bytes: [u8; 32],
+    }
+    let random = File::open("/dev/random")?;
+    let seed = Seed {
+        entropy_bits: 256,
+        length: 32,
+        bytes: seed,
+    };
+    let add_entropy = libc::_IOW::<[libc::c_int; 2]>(u32::from(b'R'), 0x03);
+    let reseed = libc::_IO(u32::from(b'R'), 0x07);
+    syscall_result(unsafe { libc::ioctl(random.as_raw_fd(), add_entropy, ptr::from_ref(&seed)) })?;
+    syscall_result(unsafe { libc::ioctl(random.as_raw_fd(), reseed) })
+}
+
+fn syscall_result(result: libc::c_int) -> io::Result<()> {
+    if result < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 fn set_clock(unix_ns: u64) -> io::Result<()> {

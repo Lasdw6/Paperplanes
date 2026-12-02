@@ -176,13 +176,7 @@ async fn handle_node(
     };
     let reply = tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        let result = match &request.message {
-            NodeRequest::Create { profile, .. } if !matches!(profile.start, StartMode::Cold) => {
-                Err(VmmError::Driver("this node supports cold starts".into()))
-            }
-            _ => apply(state.vmm.as_ref(), request.message),
-        };
-        match result {
+        match apply(state.vmm.as_ref(), request.message) {
             Ok(reply) => reply,
             Err(VmmError::GuestBusy) => NodeReply::GuestBusy,
             Err(VmmError::HostCapacity { limit, current, .. }) => {
@@ -202,16 +196,17 @@ pub(crate) fn apply(vmm: &dyn Vmm, request: NodeRequest) -> Result<NodeReply, Vm
         NodeRequest::Inventory => return Ok(NodeReply::Inventory(vmm.inventory()?)),
         NodeRequest::Create { id, profile } => {
             profile.validate().map_err(driver_error)?;
-            let image = vmm.prepare_image(&profile.guest)?;
-            vmm.create(
-                id,
-                &MachineConfig {
-                    image,
-                    resources: profile.resources,
-                    egress: profile.egress,
-                    readiness: profile.readiness,
-                },
-            )?;
+            let config = MachineConfig {
+                image: vmm.prepare_image(&profile.guest)?,
+                resources: profile.resources,
+                egress: profile.egress,
+                readiness: profile.readiness,
+            };
+            if !matches!(profile.start, StartMode::Cold) {
+                vmm.start_warm(id, &profile.id, &config)?;
+                return Ok(NodeReply::Ok);
+            }
+            vmm.create(id, &config)?;
             if let Err(error) = vmm.start(id) {
                 if let Err(cleanup) = vmm.delete(id) {
                     return Err(VmmError::Driver(format!(

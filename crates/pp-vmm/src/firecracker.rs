@@ -3,6 +3,7 @@
 mod host;
 mod network;
 mod socket;
+mod warm;
 
 use self::{
     host::{
@@ -11,6 +12,7 @@ use self::{
     },
     network::{Network, output},
     socket::{api, guest},
+    warm::WarmStarts,
 };
 use crate::{
     Capabilities, CreatePhase, MachineConfig, PreparedImage, SNAPSHOT_FORMAT_VERSION, Snapshot,
@@ -36,7 +38,7 @@ use std::{
     process::{Child, Command, Stdio},
     sync::{
         Arc, Mutex, MutexGuard, TryLockError,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -57,6 +59,7 @@ pub struct Firecracker {
     binary: PathBuf,
     jails: PathBuf,
     snapshots: PathBuf,
+    warm: WarmStarts,
     machines: Mutex<HashMap<Uuid, Arc<Machine>>>,
     snapshot_disk_mib: AtomicU64,
     limits: HostLimits,
@@ -86,6 +89,7 @@ struct Machine {
     lifecycle: Mutex<()>,
     guest_operation: Mutex<()>,
     reserved_disk_mib: AtomicU64,
+    internal: AtomicBool,
 }
 
 struct SnapshotSpace<'a> {
@@ -214,12 +218,14 @@ impl Firecracker {
 
         host::prepare_cgroups()?;
         reconcile(&instances, &snapshots)?;
+        let warm = WarmStarts::open(sandbox_dir.join("warm-snapshots"))?;
         Ok(Self {
             assets,
             jailer,
             binary,
             jails,
             snapshots,
+            warm,
             machines: Mutex::new(HashMap::new()),
             snapshot_disk_mib: AtomicU64::new(0),
             limits,
@@ -249,6 +255,7 @@ impl Firecracker {
         id: Uuid,
         config: &MachineConfig,
         snapshot: Option<&Path>,
+        internal: bool,
     ) -> Result<(), VmmError> {
         let admission = CreatePhase::begin(id, "host_admit");
         for check in &config.readiness {
@@ -311,6 +318,7 @@ impl Firecracker {
             lifecycle: Mutex::new(()),
             guest_operation: Mutex::new(()),
             reserved_disk_mib: AtomicU64::new(requested_disk),
+            internal: AtomicBool::new(internal),
         });
         if let Err(error) = machine.save() {
             let _ = fs::remove_dir_all(&machine.directory);
@@ -398,7 +406,7 @@ impl Firecracker {
                 operation: "destroy",
             });
         } else {
-            host::remove_cgroup(id).map_err(driver_error)?;
+            host::remove_cgroup(machine.record.id).map_err(driver_error)?;
         }
         machine.record.network.remove().map_err(driver_error)?;
         fs::remove_dir_all(&machine.directory).map_err(driver_error)?;
@@ -477,14 +485,11 @@ impl Firecracker {
         fs::set_permissions(root, fs::Permissions::from_mode(0o711))
     }
 
-    fn verify_snapshot(&self, snapshot: &Snapshot) -> Result<SnapshotRecord, VmmError> {
+    fn verify_snapshot(&self, dir: &Path, snapshot: &Snapshot) -> Result<SnapshotRecord, VmmError> {
         if snapshot.metadata != self.metadata {
             return Err(VmmError::IncompatibleSnapshot(snapshot.id));
         }
-        let path = self
-            .snapshots
-            .join(snapshot.id.to_string())
-            .join("snapshot.json");
+        let path = dir.join("snapshot.json");
         let record: SnapshotRecord = read_json(&path).map_err(|error| {
             if error.kind() == io::ErrorKind::NotFound {
                 VmmError::SnapshotNotFound(snapshot.id)
@@ -496,6 +501,10 @@ impl Firecracker {
             return Err(VmmError::IncompatibleSnapshot(snapshot.id));
         }
         Ok(record)
+    }
+
+    pub fn prepare_warm_pools(&self, profiles: &[pp_profile::Profile]) {
+        self.warm.prepare_pools(self, profiles);
     }
 }
 
@@ -513,15 +522,23 @@ impl Vmm for Firecracker {
         let image = resolve_asset(&self.assets, &guest.image_ref, "ext4").map_err(driver_error)?;
         let kernel =
             resolve_asset(&self.assets, &guest.kernel_ref, "vmlinux").map_err(driver_error)?;
+        let agent_protocol = match fs::read_to_string(image.with_extension("pp-guest")) {
+            Ok(version) => version.trim().parse::<u32>().map_err(|_| {
+                VmmError::Driver("invalid guest protocol version in image metadata".into())
+            })?,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => 0,
+            Err(error) => return Err(driver_error(error)),
+        };
         Ok(PreparedImage {
             image_ref: image.to_string_lossy().into_owned(),
             kernel_ref: kernel.to_string_lossy().into_owned(),
             kernel_args: guest.kernel_args.clone(),
+            agent_protocol,
         })
     }
 
     fn create(&self, id: Uuid, config: &MachineConfig) -> Result<(), VmmError> {
-        self.allocate(id, config, None)
+        self.allocate(id, config, None, false)
     }
 
     fn start(&self, id: Uuid) -> Result<(), VmmError> {
@@ -537,6 +554,10 @@ impl Vmm for Firecracker {
             .wait_guest()
             .and_then(|()| machine.sync_clock())
             .map_err(driver_error)
+    }
+
+    fn start_warm(&self, id: Uuid, profile: &str, config: &MachineConfig) -> Result<(), VmmError> {
+        self.warm.launch(self, id, profile, config)
     }
 
     fn pause(&self, id: Uuid) -> Result<(), VmmError> {
@@ -568,60 +589,13 @@ impl Vmm for Firecracker {
     }
 
     fn snapshot(&self, id: Uuid) -> Result<Snapshot, VmmError> {
-        let machine = self.machine(id)?;
-        let _lifecycle = machine.lifecycle.lock().map_err(lock_error)?;
-        if machine.state().map_err(driver_error)? != "Paused" {
-            return Err(VmmError::InvalidState {
-                id,
-                operation: "snapshot",
-            });
-        }
-        let _space = self.reserve_snapshot(&machine.record.config)?;
-        let snapshot = Snapshot {
-            id: Uuid::new_v4(),
-            metadata: self.metadata.clone(),
-        };
-        let dir = self.snapshots.join(snapshot.id.to_string());
-        fs::create_dir(&dir).map_err(driver_error)?;
-        let result = machine.make_snapshot(&dir).and_then(|()| {
-            write_json(
-                &dir.join("snapshot.json"),
-                &SnapshotRecord {
-                    snapshot: snapshot.clone(),
-                    config: machine.record.config.clone(),
-                },
-            )
-        });
-        if let Err(error) = result {
-            let _ = fs::remove_dir_all(&dir);
-            return Err(driver_error(error));
-        }
-        Ok(snapshot)
+        self.capture_snapshot(id, &self.snapshots)
     }
 
     fn restore(&self, id: Uuid, snapshot: &Snapshot) -> Result<(), VmmError> {
-        let record = self.verify_snapshot(snapshot)?;
         let dir = self.snapshots.join(snapshot.id.to_string());
-        self.allocate(id, &record.config, Some(&dir))?;
-        let machine = self.machine(id)?;
-        let result = (|| -> io::Result<()> {
-            let _lifecycle = machine.lifecycle.lock().map_err(lock_io_error)?;
-            self.spawn(&machine)?;
-            machine.api(
-                "PUT",
-                "/snapshot/load",
-                json!({
-                    "snapshot_path": "/vmstate",
-                    "mem_backend": {"backend_type": "File", "backend_path": "/memory"},
-                    "resume_vm": false,
-                }),
-            )?;
-            Ok(())
-        })();
-        if let Err(error) = result {
-            return Err(self.failed_create(id, error));
-        }
-        Ok(())
+        let record = self.verify_snapshot(&dir, snapshot)?;
+        self.restore_at(id, &record.config, &dir, false)
     }
 
     fn stop(&self, id: Uuid) -> Result<(), VmmError> {
@@ -639,7 +613,11 @@ impl Vmm for Firecracker {
     }
 
     fn inventory(&self) -> Result<Vec<Uuid>, VmmError> {
-        Ok(self.machines()?.keys().copied().collect())
+        Ok(self
+            .machines()?
+            .iter()
+            .filter_map(|(id, vm)| (!vm.internal.load(Ordering::Acquire)).then_some(*id))
+            .collect())
     }
 
     fn guest(&self, id: Uuid, request: Request) -> Result<Reply, VmmError> {
@@ -657,6 +635,70 @@ impl Vmm for Firecracker {
             _ => Duration::from_secs(5),
         };
         machine.guest(request, timeout).map_err(driver_error)
+    }
+}
+
+impl Firecracker {
+    fn capture_snapshot(&self, id: Uuid, directory: &Path) -> Result<Snapshot, VmmError> {
+        let machine = self.machine(id)?;
+        let _lifecycle = machine.lifecycle.lock().map_err(lock_error)?;
+        if machine.state().map_err(driver_error)? != "Paused" {
+            return Err(VmmError::InvalidState {
+                id,
+                operation: "snapshot",
+            });
+        }
+        let _space = self.reserve_snapshot(&machine.record.config)?;
+        let snapshot = Snapshot {
+            id: Uuid::new_v4(),
+            metadata: self.metadata.clone(),
+        };
+        let dir = directory.join(snapshot.id.to_string());
+        fs::create_dir(&dir).map_err(driver_error)?;
+        let result = machine.make_snapshot(&dir).and_then(|()| {
+            write_json(
+                &dir.join("snapshot.json"),
+                &SnapshotRecord {
+                    snapshot: snapshot.clone(),
+                    config: machine.record.config.clone(),
+                },
+            )
+        });
+        if let Err(error) = result {
+            let _ = fs::remove_dir_all(&dir);
+            return Err(driver_error(error));
+        }
+        Ok(snapshot)
+    }
+
+    fn restore_at(
+        &self,
+        id: Uuid,
+        config: &MachineConfig,
+        dir: &Path,
+        internal: bool,
+    ) -> Result<(), VmmError> {
+        self.allocate(id, config, Some(dir), internal)?;
+        let machine = self.machine(id)?;
+        let result = (|| -> io::Result<()> {
+            let _lifecycle = machine.lifecycle.lock().map_err(lock_io_error)?;
+            self.spawn(&machine)?;
+            let _restore = CreatePhase::begin(id, "snapshot_load");
+            machine.api(
+                "PUT",
+                "/snapshot/load",
+                json!({
+                    "snapshot_path": "/vmstate",
+                    "mem_backend": {"backend_type": "File", "backend_path": "/memory"},
+                    "resume_vm": false,
+                }),
+            )?;
+            Ok(())
+        })();
+        if let Err(error) = result {
+            return Err(self.failed_create(id, error));
+        }
+        Ok(())
     }
 }
 
@@ -852,13 +894,7 @@ impl Machine {
     }
 
     fn sync_clock(&self) -> io::Result<()> {
-        let unix_ns = u64::try_from(
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_err(io::Error::other)?
-                .as_nanos(),
-        )
-        .map_err(io::Error::other)?;
+        let unix_ns = unix_time_ns()?;
         match self.guest(Request::SetClock { unix_ns }, Duration::from_secs(1))? {
             Reply::Ok => Ok(()),
             _ => Err(io::Error::other("guest clock synchronization failed")),
@@ -897,6 +933,13 @@ impl Machine {
         }
         result
     }
+}
+
+fn unix_time_ns() -> io::Result<u64> {
+    let unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(io::Error::other)?;
+    u64::try_from(unix.as_nanos()).map_err(io::Error::other)
 }
 
 struct Process {

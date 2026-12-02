@@ -88,11 +88,17 @@ impl Vmm for FakeVmm {
             image_ref: guest.image_ref.clone(),
             kernel_ref: guest.kernel_ref.clone(),
             kernel_args: guest.kernel_args.clone(),
+            agent_protocol: 0,
         })
     }
 
     fn create(&self, id: Uuid, _config: &MachineConfig) -> Result<(), VmmError> {
         self.state()?.insert(id, VmState::Created)
+    }
+
+    fn start_warm(&self, id: Uuid, _profile: &str, config: &MachineConfig) -> Result<(), VmmError> {
+        self.create(id, config)?;
+        self.start(id)
     }
 
     fn start(&self, id: Uuid) -> Result<(), VmmError> {
