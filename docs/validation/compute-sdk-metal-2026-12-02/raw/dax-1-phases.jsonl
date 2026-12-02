@@ -1,0 +1,18 @@
+{"sample": 1, "phase": "mutate_wait", "elapsed_ms": 0.075}
+{"sample": 1, "phase": "admit", "elapsed_ms": 9.386}
+{"sample": 1, "phase": "host_admit", "elapsed_ms": 3.442}
+{"sample": 1, "phase": "disk_stage", "elapsed_ms": 18.679}
+{"sample": 1, "phase": "cgroup", "elapsed_ms": 0.016}
+{"sample": 1, "phase": "netns_wait", "elapsed_ms": 0.0}
+{"sample": 1, "phase": "netns_tap_nft", "elapsed_ms": 28.862}
+{"sample": 1, "phase": "jailer_spawn", "elapsed_ms": 22.476}
+{"sample": 1, "phase": "firecracker_boot", "elapsed_ms": 19.044}
+{"sample": 1, "phase": "guest_ready", "elapsed_ms": 1044.878}
+{"sample": 1, "phase": "critical_path", "elapsed_ms": 1158.896}
+{"sample": 1, "phase": "exec_admit", "elapsed_ms": 0.151}
+{"sample": 1, "phase": "vsock_connect", "elapsed_ms": 0.429}
+{"sample": 1, "phase": "rpc_total", "elapsed_ms": 214721.228}
+{"sample": 1, "phase": "exec_received", "elapsed_ms": 0.418}
+{"sample": 1, "phase": "exec_spawned", "elapsed_ms": 7.173}
+{"sample": 1, "phase": "exec_exited", "elapsed_ms": 214711.342}
+{"sample": 1, "guest_read_bytes": 232779776}
