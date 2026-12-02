@@ -1026,12 +1026,12 @@ impl Process {
     }
 }
 
-fn retry(timeout: Duration, mut check: impl FnMut(Duration) -> io::Result<()>) -> io::Result<()> {
+fn retry<T>(timeout: Duration, mut check: impl FnMut(Duration) -> io::Result<T>) -> io::Result<T> {
     let deadline = Instant::now() + timeout;
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
         match check(remaining) {
-            Ok(()) => return Ok(()),
+            Ok(value) => return Ok(value),
             Err(error)
                 if Instant::now() >= deadline || error.kind() == io::ErrorKind::BrokenPipe =>
             {
