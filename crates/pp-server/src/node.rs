@@ -203,9 +203,17 @@ pub(crate) fn apply(vmm: &dyn Vmm, request: NodeRequest) -> Result<NodeReply, Vm
                 egress: profile.egress,
                 readiness: profile.readiness,
             };
-            if !matches!(profile.start, StartMode::Cold) {
-                vmm.start_warm(id, &profile.id, &config)?;
-                return Ok(NodeReply::Ok);
+            match profile.start {
+                StartMode::Cold => {}
+                StartMode::Warm { .. } => {
+                    vmm.start_warm(id, &profile.id, &config)?;
+                    return Ok(NodeReply::Ok);
+                }
+                StartMode::WarmSnapshot { .. } => {
+                    return Err(VmmError::Driver(
+                        "use start.mode = warm for snapshot-backed starts".into(),
+                    ));
+                }
             }
             vmm.create(id, &config)?;
             if let Err(error) = vmm.start(id) {
