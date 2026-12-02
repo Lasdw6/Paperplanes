@@ -1,0 +1,116 @@
+{
+  "harbor": "0.27.0",
+  "dataset": "terminal-bench@2.0",
+  "concurrency": 2,
+  "agent": "oracle",
+  "trials": [
+    {
+      "run": 1,
+      "task": "cancel-async-tasks",
+      "provision_s": 1.19,
+      "environment_setup_s": 1.384,
+      "agent_execution_s": 0.172,
+      "verifier_s": 0.083,
+      "trial_s": 1.904,
+      "exception": "NonZeroAgentExitCodeError",
+      "rewards": null,
+      "diagnostic": null
+    },
+    {
+      "run": 1,
+      "task": "log-summary-date-ranges",
+      "provision_s": 1.115,
+      "environment_setup_s": 1.116,
+      "agent_execution_s": 0.151,
+      "verifier_s": 0.075,
+      "trial_s": 1.821,
+      "exception": "NonZeroAgentExitCodeError",
+      "rewards": null,
+      "diagnostic": null
+    },
+    {
+      "run": 2,
+      "task": "cancel-async-tasks",
+      "provision_s": 1.126,
+      "environment_setup_s": 1.27,
+      "agent_execution_s": 0.112,
+      "verifier_s": 6.311,
+      "trial_s": 7.935,
+      "exception": null,
+      "rewards": {
+        "reward": 0.0
+      },
+      "diagnostic": "missing UV release host"
+    },
+    {
+      "run": 2,
+      "task": "log-summary-date-ranges",
+      "provision_s": 1.089,
+      "environment_setup_s": 1.199,
+      "agent_execution_s": 3.379,
+      "verifier_s": 5.103,
+      "trial_s": 9.955,
+      "exception": null,
+      "rewards": {
+        "reward": 0.0
+      },
+      "diagnostic": "missing UV release host"
+    },
+    {
+      "run": 3,
+      "task": "cancel-async-tasks",
+      "provision_s": 1.106,
+      "environment_setup_s": 1.264,
+      "agent_execution_s": 0.116,
+      "verifier_s": 22.971,
+      "trial_s": 24.604,
+      "exception": null,
+      "rewards": {
+        "reward": 1.0
+      },
+      "diagnostic": null
+    },
+    {
+      "run": 3,
+      "task": "log-summary-date-ranges",
+      "provision_s": 1.089,
+      "environment_setup_s": 1.19,
+      "agent_execution_s": 3.271,
+      "verifier_s": 7.604,
+      "trial_s": 12.355,
+      "exception": null,
+      "rewards": {
+        "reward": 0.0
+      },
+      "diagnostic": "verifier output includes failure"
+    },
+    {
+      "run": 4,
+      "task": "cancel-async-tasks",
+      "provision_s": 1.129,
+      "environment_setup_s": 1.3,
+      "agent_execution_s": 0.106,
+      "verifier_s": 22.693,
+      "trial_s": 24.331,
+      "exception": null,
+      "rewards": {
+        "reward": 1.0
+      },
+      "diagnostic": null
+    },
+    {
+      "run": 4,
+      "task": "log-summary-date-ranges",
+      "provision_s": 1.112,
+      "environment_setup_s": 1.229,
+      "agent_execution_s": 12.265,
+      "verifier_s": 7.555,
+      "trial_s": 21.313,
+      "exception": null,
+      "rewards": {
+        "reward": 1.0
+      },
+      "diagnostic": null
+    }
+  ]
+}

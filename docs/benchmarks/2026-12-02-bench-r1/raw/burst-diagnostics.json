@@ -1,0 +1,108 @@
+{
+  "host": {
+    "host": "c5n.metal",
+    "client": "t3.medium",
+    "az": "us-east-2a",
+    "host_cpu": 72,
+    "host_mem_mib": 193029,
+    "host_setup_s": 24,
+    "release_install_s": 18,
+    "tls_setup_s": 1,
+    "first_success_since_host_launch_s": 362.18
+  },
+  "http_create_failures": {
+    "409": 33
+  },
+  "successful_phase_ms": {
+    "admit": {
+      "samples": 67,
+      "p50": 334.195,
+      "p95": 645.611
+    },
+    "cgroup": {
+      "samples": 67,
+      "p50": 0.03,
+      "p95": 11.816
+    },
+    "critical_path": {
+      "samples": 67,
+      "p50": 2015.98,
+      "p95": 2892.293
+    },
+    "disk_stage": {
+      "samples": 67,
+      "p50": 19.657,
+      "p95": 27.037
+    },
+    "exec_admit": {
+      "samples": 67,
+      "p50": 6.98,
+      "p95": 28.266
+    },
+    "exec_exited": {
+      "samples": 67,
+      "p50": 540.864,
+      "p95": 1048.245
+    },
+    "exec_received": {
+      "samples": 67,
+      "p50": 0.203,
+      "p95": 0.434
+    },
+    "exec_spawned": {
+      "samples": 67,
+      "p50": 9.79,
+      "p95": 39.153
+    },
+    "firecracker_boot": {
+      "samples": 67,
+      "p50": 25.335,
+      "p95": 50.311
+    },
+    "guest_ready": {
+      "samples": 67,
+      "p50": 1063.596,
+      "p95": 1137.792
+    },
+    "host_admit": {
+      "samples": 67,
+      "p50": 4.604,
+      "p95": 7.501
+    },
+    "jailer_spawn": {
+      "samples": 67,
+      "p50": 45.058,
+      "p95": 49.061
+    },
+    "mutate_wait": {
+      "samples": 67,
+      "p50": 0.122,
+      "p95": 0.193
+    },
+    "netns_tap_nft": {
+      "samples": 67,
+      "p50": 194.02,
+      "p95": 325.066
+    },
+    "netns_wait": {
+      "samples": 67,
+      "p50": 333.161,
+      "p95": 863.451
+    },
+    "rpc_total": {
+      "samples": 67,
+      "p50": 549.126,
+      "p95": 1080.78
+    },
+    "vsock_connect": {
+      "samples": 67,
+      "p50": 0.278,
+      "p95": 0.731
+    }
+  },
+  "guest_read_bytes": {
+    "samples": 67,
+    "p50": 20611072,
+    "p95": 20627456
+  }
+}
