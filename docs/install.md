@@ -142,11 +142,20 @@ Plan a maintenance window and drain sandboxes using approved deletes before
 restarting the node. Editing a registered definition under its old ID prevents
 the API service from starting.
 
-For a snapshot-backed workload profile, use <code>{"mode":"warm"}</code>
-in its <code>start</code> field and use the bundled guest image. The first
-create boots one private template through
-guest readiness with egress blocked, flushes its disk, and captures the
-template. The node checks the stored Firecracker version and CPU model before
+The bundled <code>agent</code> profile uses snapshot-backed warm starts
+on fresh installs. On startup the node boots a private template for each
+warm profile with egress blocked, waits for guest readiness, runs any
+configured warmup commands, flushes the disk, and captures the template.
+The node completes this preparation before systemd starts the API.
+The bundled warmup runs <code>node -v</code> and reads the entire Node
+binary into the guest page cache. Custom warm profiles can set
+<code>start.warmup</code> to an ordered array of command argument arrays.
+Each command has 30 seconds and must exit successfully. Keep warmup
+limited to deterministic work without secrets or tenant data because the
+template's memory and disk are inherited by every clone. Startup logs
+report preparation failures. Already registered profiles retain their
+existing start mode on upgrade. Use a new profile ID to opt in.
+The node checks the stored Firecracker version and CPU model before
 restoring it into a separate jail with a fresh namespace and TAP device.
 A current bundled warm image boots with a shared lower root drive and a
 private upper drive. The host lower file is root-owned and mode

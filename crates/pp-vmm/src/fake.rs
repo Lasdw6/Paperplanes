@@ -101,6 +101,7 @@ impl Vmm for FakeVmm {
         &self,
         id: Uuid,
         _profile: &str,
+        _warmup: &[Vec<String>],
         config: &MachineConfig,
         check: crate::CreateCheck<'_>,
     ) -> Result<(), VmmError> {

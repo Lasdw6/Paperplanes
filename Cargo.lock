@@ -875,6 +875,7 @@ name = "pp-vmm"
 version = "0.0.0"
 dependencies = [
  "libc",
+ "pp-api",
  "pp-guest",
  "pp-profile",
  "serde",

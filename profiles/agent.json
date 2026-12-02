@@ -3,7 +3,7 @@
   "id": "agent",
   "resources": { "vcpu": 1, "memory_mb": 1024, "disk_mb": 4096, "shm_mb": 64 },
   "guest": { "image_ref": "agent-rootfs", "kernel_ref": "linux-x86_64", "kernel_args": [] },
-  "start": { "mode": "cold" },
+  "start": { "mode": "warm", "warmup": [["node", "-v"], ["dd", "if=/usr/local/bin/node", "of=/dev/null", "bs=1M", "status=none"]] },
   "lifecycle": { "mode": "delete" },
   "admission": { "launch_concurrency": 4, "max_per_node": 16 },
   "readiness": [{ "kind": "guest_agent", "timeout_ms": 15000 }],

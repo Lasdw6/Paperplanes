@@ -68,7 +68,7 @@ enum Command {
         sandbox_dir: PathBuf,
         #[arg(long, default_value = "/var/lib/paperplanes/server")]
         database_dir: PathBuf,
-        /// Workload profiles to use when preparing a configured warm pool.
+        /// Directory of workload profiles to prepare before accepting requests.
         #[arg(long)]
         profiles_dir: Option<PathBuf>,
         #[arg(long, default_value = "2048")]
@@ -159,10 +159,13 @@ async fn main() -> Result<(), Box<dyn Error>> {
                     network_setup_concurrency,
                 },
             )?;
-            if let Some(dir) = profiles_dir {
-                vmm.prepare_warm_pools(&load_profiles(&dir)?);
-            }
+            let profiles = match profiles_dir {
+                Some(dir) => load_profiles(&dir)?,
+                None => pp_profile::built_in_profiles()?,
+            };
+            vmm.prepare_warm_profiles(&profiles);
             let router = pp_server::node_router(vmm, auth);
+            notify_node_ready()?;
             axum::serve(listener, router)
                 .with_graceful_shutdown(shutdown())
                 .await?;
@@ -175,6 +178,29 @@ async fn main() -> Result<(), Box<dyn Error>> {
                 pp_api::NODE_PROTOCOL_VERSION
             );
         }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn notify_node_ready() -> io::Result<()> {
+    use std::{
+        env,
+        os::{
+            linux::net::SocketAddrExt,
+            unix::{
+                ffi::OsStrExt,
+                net::{SocketAddr, UnixDatagram},
+            },
+        },
+    };
+
+    if let Some(address) = env::var_os("NOTIFY_SOCKET") {
+        let address = match address.as_bytes().strip_prefix(b"@") {
+            Some(name) => SocketAddr::from_abstract_name(name)?,
+            None => SocketAddr::from_pathname(address)?,
+        };
+        UnixDatagram::unbound()?.send_to_addr(b"READY=1", &address)?;
     }
     Ok(())
 }

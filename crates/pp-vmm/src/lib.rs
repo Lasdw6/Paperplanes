@@ -162,6 +162,7 @@ pub trait Vmm: Send + Sync {
         &self,
         _id: Uuid,
         _profile: &str,
+        _warmup: &[Vec<String>],
         _config: &MachineConfig,
         _check: CreateCheck<'_>,
     ) -> Result<(), VmmError> {

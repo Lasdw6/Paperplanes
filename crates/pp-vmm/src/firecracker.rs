@@ -585,8 +585,8 @@ impl Firecracker {
         Ok(config)
     }
 
-    pub fn prepare_warm_pools(&self, profiles: &[pp_profile::Profile]) {
-        self.warm.prepare_pools(self, profiles);
+    pub fn prepare_warm_profiles(&self, profiles: &[pp_profile::Profile]) {
+        self.warm.prepare_profiles(self, profiles);
     }
 }
 
@@ -651,10 +651,11 @@ impl Vmm for Firecracker {
         &self,
         id: Uuid,
         profile: &str,
+        warmup: &[Vec<String>],
         config: &MachineConfig,
         check: CreateCheck<'_>,
     ) -> Result<(), VmmError> {
-        self.warm.launch(self, id, profile, config, check)
+        self.warm.launch(self, id, profile, warmup, config, check)
     }
 
     fn pause(&self, id: Uuid) -> Result<(), VmmError> {

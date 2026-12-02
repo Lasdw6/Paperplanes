@@ -319,6 +319,16 @@
               "format": "uint16",
               "maximum": 65535,
               "minimum": 1
+            },
+            "warmup": {
+              "description": "Commands run in order inside the network-isolated template.",
+              "type": "array",
+              "items": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
             }
           },
           "additionalProperties": false,
