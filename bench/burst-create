@@ -9,6 +9,7 @@ import math
 from pathlib import Path
 import re
 import subprocess
+import sys
 from threading import Barrier
 import time
 from urllib.error import HTTPError, URLError
@@ -39,22 +40,94 @@ def journal_phases(since, sandbox_ids):
         check=True, text=True, stdout=subprocess.PIPE,
     )
     phases = defaultdict(dict)
+    timestamps = defaultdict(dict)
     # tracing-subscriber can preserve terminal formatting in journal messages.
     messages = re.sub(r"\x1b\[[0-9;]*m", "", result.stdout)
-    for sandbox, phase, elapsed in re.findall(
-        r'pp_create: sandbox create phase sandbox=([a-f0-9-]+) phase="([a-z_]+)" elapsed_us=(\d+)',
+    for sandbox, phase, elapsed, end in re.findall(
+        r'pp_create: sandbox create phase sandbox=([a-f0-9-]+) phase="([a-z_]+)"'
+        r' elapsed_us=(\d+)(?: end_monotonic_us=(\d+))?',
         messages,
     ):
         if sandbox in sandbox_ids:
             phases[sandbox][phase] = int(elapsed) / 1000
+            if end:
+                timestamps[sandbox][phase] = (int(end) - int(elapsed), int(end))
+    for sandbox, phases_us in timestamps.items():
+        admit = phases_us.get("admit")
+        node = phases_us.get("warm_lookup") or phases_us.get("host_admit")
+        if admit and node and node[0] >= admit[1]:
+            phases[sandbox]["node_rpc"] = (node[0] - admit[1]) / 1000
     return phases
 
 
+def summarize(samples):
+    successful = [sample for sample in samples if sample["success"]]
+    phases = defaultdict(list)
+    for sample in samples:
+        for phase, elapsed in sample.get("phase_ms", {}).items():
+            phases[phase].append(elapsed)
+    return {
+        "attempts": len(samples),
+        "successes": len(successful),
+        "success_rate": len(successful) / len(samples),
+        "create": percentiles([sample["create_ms"] for sample in samples if "create_ms" in sample]),
+        "tti": percentiles([sample["tti_ms"] for sample in successful]),
+        "phases": {phase: percentiles(values) for phase, values in sorted(phases.items())},
+    }
+
+
+def compare(argv):
+    parser = argparse.ArgumentParser(description="Compare before and after burst reports.")
+    parser.add_argument("--before", type=Path, nargs="+", required=True)
+    parser.add_argument("--after", type=Path, nargs="+", required=True)
+    parser.add_argument("--samples-jsonl", type=Path, help="write sanitized per-attempt timing rows")
+    args = parser.parse_args(argv)
+    groups = defaultdict(lambda: {"before": [], "after": []})
+    for side in ("before", "after"):
+        for path in getattr(args, side):
+            run = json.loads(path.read_text(encoding="utf-8"))
+            if run["cleanup_errors"] or len(run["samples"]) != run["concurrency"]:
+                parser.error(f"incomplete run or cleanup error in {path}")
+            cache = run.get("cache")
+            repetition = run.get("repetition")
+            for sample in run["samples"]:
+                row = {"side": side, "concurrency": int(run["concurrency"]),
+                       "repetition": int(repetition) if repetition is not None else None,
+                       "attempt": int(sample["index"]), "success": bool(sample["success"])}
+                if cache in ("cold", "warm"):
+                    row["cache"] = cache
+                for metric in ("create_ms", "tti_ms"):
+                    if metric in sample:
+                        row[metric] = float(sample[metric])
+                row["phase_ms"] = {phase: float(value) for phase, value in sample.get("phase_ms", {}).items()
+                                   if re.fullmatch(r"[a-z_]+", phase)}
+                groups[(row["concurrency"], row.get("cache", ""))][side].append(row)
+
+    comparisons = []
+    for (concurrency, cache), sides in sorted(groups.items()):
+        if not sides["before"] or not sides["after"]:
+            parser.error(f"both sides need samples at N={concurrency} cache={cache or 'unspecified'}")
+        comparisons.append({"concurrency": concurrency, "cache": cache or None,
+                            **{side: summarize(samples) for side, samples in sides.items()}})
+    if args.samples_jsonl:
+        with args.samples_jsonl.open("w", encoding="utf-8", newline="\n") as output:
+            for _, sides in sorted(groups.items()):
+                for samples in sides.values():
+                    for row in samples:
+                        output.write(json.dumps(row, separators=(",", ":"), allow_nan=False) + "\n")
+    print(json.dumps({"comparisons": comparisons}, allow_nan=False))
+    return 0
+
+
 def main():
+    if sys.argv[1:2] == ["compare"]:
+        return compare(sys.argv[2:])
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("-n", "--concurrency", type=int, required=True)
     parser.add_argument("--api", default="http://127.0.0.1:8080/v0")
     parser.add_argument("--profile", default="agent")
+    parser.add_argument("--cache", choices=("cold", "warm"), help="label the host cache condition")
+    parser.add_argument("--repetition", type=int, help="label a repeated run")
     parser.add_argument("--token-file", type=Path, required=True, help="plain bearer token file")
     parser.add_argument("--journal", action="store_true", help="read local service phase logs")
     parser.add_argument("--delete-created", action="store_true", help="delete only this burst's sandboxes using an admin token")
@@ -126,29 +199,24 @@ def main():
         except (URLError, OSError, ValueError, KeyError) as error:
             cleanup_errors.append(f"inventory: {error}")
 
-    successful = [sample for sample in samples if sample["success"]]
-    phases = defaultdict(list)
     if args.journal:
-        phase_map = journal_phases(since, {sample["sandbox_id"] for sample in successful})
-        for sample in successful:
-            timings = phase_map.get(sample["sandbox_id"], {})
-            sample["phase_ms"] = timings
-            for phase, elapsed in timings.items():
-                phases[phase].append(elapsed)
+        phase_map = journal_phases(since, {sample["sandbox_id"] for sample in samples if "sandbox_id" in sample})
+        for sample in samples:
+            if "sandbox_id" in sample:
+                sample["phase_ms"] = phase_map.get(sample["sandbox_id"], {})
 
+    summary = summarize(samples)
     print(json.dumps({
         "run_id": run_id,
         "concurrency": args.concurrency,
         "profile": args.profile,
-        "successes": len(successful),
-        "success_rate": len(successful) / args.concurrency,
-        "create": percentiles([sample["create_ms"] for sample in samples if "create_ms" in sample]),
-        "tti": percentiles([sample["tti_ms"] for sample in successful]),
-        "phases": {phase: percentiles(values) for phase, values in sorted(phases.items())},
+        "cache": args.cache,
+        "repetition": args.repetition,
+        **summary,
         "cleanup_errors": cleanup_errors,
         "samples": samples,
     }))
-    return int(len(successful) != args.concurrency or bool(cleanup_errors))
+    return int(summary["successes"] != args.concurrency or bool(cleanup_errors))
 
 
 if __name__ == "__main__":

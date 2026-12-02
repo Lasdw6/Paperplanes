@@ -12,7 +12,7 @@ use std::{
     hash::{DefaultHasher, Hash, Hasher},
     num::NonZeroU32,
     sync::{Arc, Mutex, MutexGuard, Weak},
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Instant, SystemTime, UNIX_EPOCH},
 };
 use thiserror::Error;
 use uuid::Uuid;
@@ -215,13 +215,16 @@ impl Runtime {
         &self,
         request: CreateSandbox,
         key: Option<&str>,
+        started: Instant,
     ) -> Result<Sandbox, RuntimeError> {
+        let mutate_wait = started.elapsed();
         if request.labels.contains_key(PROTECTED_LABEL) {
             return Err(RuntimeError::BadRequest(
                 "ppr.ignore is reserved for discovery",
             ));
         }
         let id = Uuid::new_v4();
+        CreatePhase::record(id, "mutate_wait", mutate_wait);
         let admission = CreatePhase::begin(id, "admit");
         let _key_lock = if let Some(key) = key {
             let mut hash = DefaultHasher::new();
@@ -283,6 +286,7 @@ impl Runtime {
             }
             return Err(error);
         }
+        CreatePhase::record(id, "critical_path", started.elapsed());
         Ok(sandbox)
     }
 
