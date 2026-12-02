@@ -1,0 +1,32 @@
+{
+  "runtime": {
+    "tag": "v0.1.0-alpha.2",
+    "commit": "a0d70dce6b37721b3651fa7749dae3e12d45fcb0",
+    "verified_sha256": [
+      "paperplanes",
+      "pp-guest",
+      "rootfs.ext4.zst",
+      "vmlinux"
+    ],
+    "verified_attestation": [
+      "paperplanes",
+      "pp-guest",
+      "rootfs.ext4.zst",
+      "vmlinux",
+      "SHA256SUMS"
+    ],
+    "attestation_ref": "refs/tags/v0.1.0-alpha.2",
+    "installer_host_sha256_pass": true,
+    "alpha_1_prerelease": true,
+    "alpha_2_prerelease": true,
+    "latest_stable_exists": false
+  },
+  "pilot": {
+    "tag": "v0.1.0-alpha.2",
+    "archive": "pilot-linux-x86_64.tar.gz",
+    "workstation_sha256_pass": true,
+    "workstation_attestation_pass": true,
+    "host_matches_attested_digest": true,
+    "attestation_ref": "refs/tags/v0.1.0-alpha.2"
+  }
+}

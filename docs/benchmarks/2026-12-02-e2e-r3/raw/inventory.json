@@ -1,0 +1,35 @@
+{
+  "tag_filter": "project=paperplanes-test",
+  "region": "us-east-2",
+  "before_provisioning": {
+    "ec2_tag_records": 0,
+    "resource_groups_tagging_api": 0,
+    "vpcs_in_region": 0
+  },
+  "before_teardown": {
+    "resource_groups_tagging_api": 22,
+    "instances": 2,
+    "active_spot_requests": 1,
+    "active_fleets": 1,
+    "launch_templates": 1,
+    "volumes": 3,
+    "snapshots": 0,
+    "network_interfaces": 2,
+    "vpcs": 1,
+    "subnets": 3,
+    "route_tables": 2,
+    "internet_gateways": 1,
+    "network_acls": 1,
+    "security_groups": 3,
+    "key_pairs": 1
+  },
+  "teardown_observation": {
+    "console": "terminated",
+    "customer": "shutting-down",
+    "spot_request": "cancelled",
+    "fleet": "deleted_terminating",
+    "customer_ebs_volumes_attached": 2,
+    "force_termination_request_accepted": true,
+    "zero_resource_verification": "pending"
+  }
+}

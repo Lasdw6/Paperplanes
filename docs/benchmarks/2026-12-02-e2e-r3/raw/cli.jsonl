@@ -1,0 +1,13 @@
+{"event": "cli_signed_delete", "http": 200, "sandbox_http": 404, "acknowledge_ms": 2625.0, "verified_ms": 5797.0}
+{"event": "runtime_benchmark", "samples": 20, "successful": 13}
+{"event": "benchmark_slot_released_with_signed_approval", "sample": 1}
+{"event": "benchmark_slot_released_with_signed_approval", "sample": 2}
+{"event": "benchmark_slot_released_with_signed_approval", "sample": 3}
+{"event": "benchmark_slot_released_with_signed_approval", "sample": 4}
+{"event": "benchmark_slot_released_with_signed_approval", "sample": 5}
+{"event": "benchmark_slot_released_with_signed_approval", "sample": 6}
+{"event": "benchmark_slot_released_with_signed_approval", "sample": 7}
+{"event": "benchmark_slot_released_with_signed_approval", "sample": 8}
+{"event": "benchmark_slot_released_with_signed_approval", "sample": 9}
+{"event": "benchmark_slot_released_with_signed_approval", "sample": 10}
+{"event": "runtime_burst_retry", "preexisting_sandboxes": 6, "samples": 10, "successful": 10}

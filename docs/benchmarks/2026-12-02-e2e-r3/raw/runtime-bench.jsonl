@@ -1,0 +1,20 @@
+{"mode": "sequential", "sample": 1, "create_status": 201, "create_ms": 1100.480159999961, "exec_status": 200, "exit_code": 0, "exec_ms": 416.65449799995713, "first_exec_ms": 1517.1867529999759, "node_version": "v24.23.0"}
+{"mode": "sequential", "sample": 2, "create_status": 201, "create_ms": 1043.0777740000394, "exec_status": 200, "exit_code": 0, "exec_ms": 407.3716979999631, "first_exec_ms": 1450.5032710000023, "node_version": "v24.23.0"}
+{"mode": "sequential", "sample": 3, "create_status": 201, "create_ms": 1044.382158000019, "exec_status": 200, "exit_code": 0, "exec_ms": 410.0514639999915, "first_exec_ms": 1454.484773000047, "node_version": "v24.23.0"}
+{"mode": "sequential", "sample": 4, "create_status": 201, "create_ms": 1069.9247489999948, "exec_status": 200, "exit_code": 0, "exec_ms": 409.99568199993064, "first_exec_ms": 1479.9655300000154, "node_version": "v24.23.0"}
+{"mode": "sequential", "sample": 5, "create_status": 201, "create_ms": 1065.8964689999948, "exec_status": 200, "exit_code": 0, "exec_ms": 405.4428030000281, "first_exec_ms": 1471.3867370001026, "node_version": "v24.23.0"}
+{"mode": "sequential", "sample": 6, "create_status": 201, "create_ms": 1051.5148629999658, "exec_status": 200, "exit_code": 0, "exec_ms": 406.31064399997285, "first_exec_ms": 1457.873458999984, "node_version": "v24.23.0"}
+{"mode": "sequential", "sample": 7, "create_status": 201, "create_ms": 1070.4387550000547, "exec_status": 200, "exit_code": 0, "exec_ms": 406.8790569999692, "first_exec_ms": 1477.3609439999973, "node_version": "v24.23.0"}
+{"mode": "sequential", "sample": 8, "create_status": 201, "create_ms": 1052.2219580000183, "exec_status": 200, "exit_code": 0, "exec_ms": 499.01485299994874, "first_exec_ms": 1551.2755149999293, "node_version": "v24.23.0"}
+{"mode": "sequential", "sample": 9, "create_status": 201, "create_ms": 1076.7572330000803, "exec_status": 200, "exit_code": 0, "exec_ms": 424.13655500001823, "first_exec_ms": 1500.967762000073, "node_version": "v24.23.0"}
+{"mode": "sequential", "sample": 10, "create_status": 201, "create_ms": 1059.0551660000074, "exec_status": 200, "exit_code": 0, "exec_ms": 420.1100539999061, "first_exec_ms": 1479.2104540000537, "node_version": "v24.23.0"}
+{"mode": "concurrent", "sample": 4, "create_status": 409, "create_ms": 35.55859400000827}
+{"mode": "concurrent", "sample": 5, "create_status": 409, "create_ms": 35.34226800002216}
+{"mode": "concurrent", "sample": 6, "create_status": 409, "create_ms": 35.490429000105905}
+{"mode": "concurrent", "sample": 7, "create_status": 409, "create_ms": 35.17446099999688}
+{"mode": "concurrent", "sample": 10, "create_status": 409, "create_ms": 34.260187999962}
+{"mode": "concurrent", "sample": 8, "create_status": 409, "create_ms": 35.1709579999806}
+{"mode": "concurrent", "sample": 9, "create_status": 409, "create_ms": 34.7765790000949}
+{"mode": "concurrent", "sample": 2, "create_status": 201, "create_ms": 1089.084875000026, "exec_status": 200, "exit_code": 0, "exec_ms": 411.2750029999006, "first_exec_ms": 1500.4389359999095, "node_version": "v24.23.0"}
+{"mode": "concurrent", "sample": 1, "create_status": 201, "create_ms": 1077.6857210000799, "exec_status": 200, "exit_code": 0, "exec_ms": 500.4030689999581, "first_exec_ms": 1578.148398000053, "node_version": "v24.23.0"}
+{"mode": "concurrent", "sample": 3, "create_status": 201, "create_ms": 1099.4612509999797, "exec_status": 200, "exit_code": 0, "exec_ms": 496.1342199999308, "first_exec_ms": 1595.6462770000144, "node_version": "v24.23.0"}
