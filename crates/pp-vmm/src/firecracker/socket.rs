@@ -172,8 +172,7 @@ pub fn api(
     }
     request.extend_from_slice(b"\r\n");
     request.extend_from_slice(&body);
-    check.check().map_err(io::Error::other)?;
-    socket.write_all(&request)?;
+    write_api_request(&mut socket, &request, check)?;
     let mut reader = BufReader::new(socket);
     let status = line(&mut reader)?;
     let code = status
@@ -211,6 +210,17 @@ pub fn api(
     } else {
         Ok(serde_json::from_slice(&bytes)?)
     }
+}
+
+fn write_api_request(
+    socket: &mut impl Write,
+    request: &[u8],
+    check: CreateCheck<'_>,
+) -> io::Result<()> {
+    check.check().map_err(io::Error::other)?;
+    let written = socket.write_all(request);
+    check.check().map_err(io::Error::other)?;
+    written
 }
 
 pub fn guest(
@@ -431,6 +441,43 @@ mod tests {
                 .unwrap();
             assert_eq!(stream.read(&mut [0]).unwrap(), 0);
         }
+    }
+
+    #[test]
+    fn checks_deadline_again_if_the_launch_write_crosses_it() {
+        struct DelayedWrite {
+            deadline_us: u64,
+            bytes: Vec<u8>,
+        }
+
+        impl Write for DelayedWrite {
+            fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+                while crate::create_clock_us() < self.deadline_us {
+                    thread::sleep(Duration::from_millis(1));
+                }
+                self.bytes.write(data)
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let deadline_us = crate::create_clock_us() + 500_000;
+        let mut socket = DelayedWrite {
+            deadline_us,
+            bytes: Vec::new(),
+        };
+        let cancelled = std::sync::atomic::AtomicBool::new(false);
+        let request = b"PUT /actions HTTP/1.1\r\n\r\n";
+        let error = write_api_request(
+            &mut socket,
+            request,
+            CreateCheck::new(&cancelled, deadline_us),
+        )
+        .unwrap_err();
+        assert_eq!(socket.bytes, request);
+        assert!(error.to_string().contains("deadline expired"));
     }
 
     #[test]

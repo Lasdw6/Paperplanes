@@ -99,10 +99,10 @@ terminates stale VM cgroups and removes their jail directories, network
 namespaces, TAPs, veth links, and nftables tables. The server reconciles its
 inventory and releases reservations after the node reports clean state.
 Reconciliation runs in the background and continues past individual cleanup
-failures. Completed snapshots remain in the sandbox filesystem. Manual
-driver tests can restore a snapshot against an isolated node with the server
-stopped because those VMs have no scheduler reservation. Installer assets
-and SQLite live under <code>/var/lib/paperplanes</code>.
+failures. Completed snapshots remain in the sandbox filesystem. Before
+isolating its raw restore, the metal validator delegates the API stop and
+bounded restart to a systemd watchdog. Installer assets and SQLite
+live under <code>/var/lib/paperplanes</code>.
 
 ## Control and data paths
 

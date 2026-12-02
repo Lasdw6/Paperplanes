@@ -1,4 +1,6 @@
-use super::{Firecracker, MEMORY, SnapshotFiles, VM_STATE, driver_error, lock_error, retry};
+use super::{
+    Firecracker, MEMORY, Machine, SnapshotFiles, VM_STATE, driver_error, lock_error, retry,
+};
 use crate::{CreateCheck, CreatePhase, MachineConfig, Snapshot, Vmm, VmmError};
 use pp_guest::{Reply, Request};
 use pp_profile::{Profile, StartMode};
@@ -24,6 +26,33 @@ pub struct WarmStarts {
 struct ProfileCache {
     base: Option<Arc<Base>>,
     pool: Vec<Uuid>,
+}
+
+impl ProfileCache {
+    fn adopt(
+        &mut self,
+        id: Uuid,
+        machines: &Mutex<HashMap<Uuid, Arc<Machine>>>,
+        check: CreateCheck<'_>,
+    ) -> Result<bool, VmmError> {
+        while let Some(pooled) = self.pool.last().copied() {
+            let mut machines = machines.lock().map_err(lock_error)?;
+            check.check()?;
+            if machines.contains_key(&id) {
+                return Err(VmmError::AlreadyExists(id));
+            }
+            self.pool.pop();
+            if let Some(machine) = machines.get(&pooled)
+                && machine.internal.load(Ordering::Acquire)
+            {
+                let machine = machines.remove(&pooled).expect("pool entry is present");
+                machine.internal.store(false, Ordering::Release);
+                machines.insert(id, machine);
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
 }
 
 struct Base {
@@ -99,26 +128,9 @@ impl WarmStarts {
         let slot = self.slot(profile)?;
         let mut cache = slot.lock().map_err(lock_error)?;
         check.check()?;
-        let base = self.base(vmm, &config, &mut cache, check)?;
+        let base = self.base(vmm, id, &config, &mut cache, check)?;
         check.check()?;
-        let mut adopted = false;
-        while let Some(pooled) = cache.pool.last().copied() {
-            let mut machines = vmm.machines()?;
-            check.check()?;
-            if machines.contains_key(&id) {
-                return Err(VmmError::AlreadyExists(id));
-            }
-            cache.pool.pop();
-            if let Some(machine) = machines.get(&pooled)
-                && machine.internal.load(Ordering::Acquire)
-            {
-                let machine = machines.remove(&pooled).expect("pool entry is present");
-                machine.internal.store(false, Ordering::Release);
-                machines.insert(id, machine);
-                adopted = true;
-                break;
-            }
-        }
+        let adopted = cache.adopt(id, &vmm.machines, check)?;
         drop(cache);
         drop(lookup);
 
@@ -170,7 +182,7 @@ impl WarmStarts {
         let slot = self.slot(&profile.id)?;
         let mut cache = slot.lock().map_err(lock_error)?;
         let check = CreateCheck::default();
-        let base = self.base(vmm, &config, &mut cache, check)?;
+        let base = self.base(vmm, Uuid::new_v4(), &config, &mut cache, check)?;
         vmm.verify_snapshot(&base.directory, &base.snapshot)?;
         while cache.pool.len() < usize::from(size) {
             let id = Uuid::new_v4();
@@ -194,6 +206,7 @@ impl WarmStarts {
     fn base(
         &self,
         vmm: &Firecracker,
+        id: Uuid,
         config: &MachineConfig,
         cache: &mut ProfileCache,
         check: CreateCheck<'_>,
@@ -214,9 +227,10 @@ impl WarmStarts {
             cache.pool.pop();
         }
         cache.base = None;
-        let id = Uuid::new_v4();
         let mut template = config.clone();
         template.egress.allowlist.clear();
+        // A request builds its temporary VM under the same ID as its reservation.
+        // The clone can use that ID only after the template jail has been removed.
         vmm.allocate(id, &template, None, true)?;
         let result = capture(vmm, id, &self.directory, check).and_then(|snapshot| {
             let base = Arc::new(Base {
@@ -279,5 +293,80 @@ fn initialize(vmm: &Firecracker, id: Uuid, check: CreateCheck<'_>) -> io::Result
     match reply {
         Reply::Ok => machine.sync_clock(),
         _ => Err(io::Error::other("guest clone initialization failed")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::firecracker::{MachineRecord, Network};
+    use crate::{FakeVmm, create_clock_us};
+    use std::{
+        sync::atomic::{AtomicBool, AtomicU64},
+        thread,
+        time::Duration,
+    };
+
+    #[test]
+    fn expiry_while_waiting_to_adopt_keeps_the_pool_machine_available() {
+        let mut profile = pp_profile::built_in_profiles().unwrap().remove(0);
+        profile.egress.allowlist.clear();
+        let config = MachineConfig {
+            image: FakeVmm::default().prepare_image(&profile.guest).unwrap(),
+            resources: profile.resources,
+            egress: profile.egress,
+            readiness: profile.readiness,
+        };
+        let pooled = Uuid::new_v4();
+        let requested = Uuid::new_v4();
+        let directory = tempfile::tempdir().unwrap();
+        let machine = Arc::new(Machine {
+            directory: directory.path().to_owned(),
+            record: MachineRecord {
+                id: pooled,
+                slot: 0,
+                uid: 1,
+                root: directory.path().join("root"),
+                network: Network::new(pooled, 0),
+                config,
+            },
+            process: Mutex::new(None),
+            lifecycle: Mutex::new(()),
+            guest_operation: Mutex::new(()),
+            reserved_disk_mib: AtomicU64::new(0),
+            network_started: AtomicBool::new(false),
+            internal: AtomicBool::new(true),
+        });
+        let machines = Mutex::new(HashMap::from([(pooled, Arc::clone(&machine))]));
+        let mut cache = ProfileCache {
+            pool: vec![pooled],
+            ..ProfileCache::default()
+        };
+        let cancelled = AtomicBool::new(false);
+        let expiry = create_clock_us() + 100_000;
+        let guard = machines.lock().unwrap();
+        thread::scope(|scope| {
+            let adoption = scope
+                .spawn(|| cache.adopt(requested, &machines, CreateCheck::new(&cancelled, expiry)));
+            while create_clock_us() < expiry {
+                thread::sleep(Duration::from_millis(1));
+            }
+            drop(guard);
+            assert!(adoption.join().unwrap().is_err());
+        });
+        assert_eq!(cache.pool, [pooled]);
+        assert!(machine.internal.load(Ordering::Acquire));
+        assert!(!machines.lock().unwrap().contains_key(&requested));
+
+        assert!(
+            cache
+                .adopt(requested, &machines, CreateCheck::default())
+                .unwrap()
+        );
+        assert!(cache.pool.is_empty());
+        assert!(!machine.internal.load(Ordering::Acquire));
+        let machines = machines.lock().unwrap();
+        assert!(!machines.contains_key(&pooled));
+        assert!(Arc::ptr_eq(&machines[&requested], &machine));
     }
 }

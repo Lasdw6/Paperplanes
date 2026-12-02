@@ -24,8 +24,11 @@ struct TestVmm {
     artifacts: PathBuf,
     gate: Mutex<Option<Gate>>,
     delay_launch_once: AtomicBool,
+    delay_after_launch_once: AtomicBool,
     starts: Arc<AtomicUsize>,
     fail_delete: Option<Uuid>,
+    fail_template_cleanup: Option<Arc<AtomicBool>>,
+    template: Mutex<Option<Uuid>>,
 }
 
 impl TestVmm {
@@ -35,8 +38,11 @@ impl TestVmm {
             artifacts,
             gate: Mutex::new(None),
             delay_launch_once: AtomicBool::new(false),
+            delay_after_launch_once: AtomicBool::new(false),
             starts: Arc::new(AtomicUsize::new(0)),
             fail_delete: None,
+            fail_template_cleanup: None,
+            template: Mutex::new(None),
         }
     }
 }
@@ -71,7 +77,11 @@ impl Vmm for TestVmm {
             thread::sleep(Duration::from_millis(350));
         }
         check.check()?;
-        self.start(id)
+        self.start(id)?;
+        if self.delay_after_launch_once.swap(false, Ordering::AcqRel) {
+            thread::sleep(Duration::from_millis(350));
+        }
+        Ok(())
     }
 
     fn start_warm(
@@ -90,6 +100,15 @@ impl Vmm for TestVmm {
             }
             gate.cancelled.send(()).unwrap();
             gate.release.recv_timeout(Duration::from_secs(5)).unwrap();
+        }
+        if self
+            .fail_template_cleanup
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Acquire))
+        {
+            self.create(id, config)?;
+            *self.template.lock().unwrap() = Some(id);
+            return self.delete(id);
         }
         // Simulate a launch past its last cancellation checkpoint.
         self.create(id, config)?;
@@ -124,6 +143,16 @@ impl Vmm for TestVmm {
         if self.fail_delete == Some(id) {
             return Err(VmmError::Driver(
                 "injected persistent cleanup failure".into(),
+            ));
+        }
+        if self
+            .fail_template_cleanup
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Acquire))
+            && *self.template.lock().unwrap() == Some(id)
+        {
+            return Err(VmmError::Driver(
+                "injected warm template cleanup failure".into(),
             ));
         }
         self.driver.delete(id)?;
@@ -307,9 +336,23 @@ async fn timed_out_warm_create_is_joined_before_capacity_is_released() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn registered_create_cannot_start_after_its_launch_deadline() {
+    check_expired_create(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_vm_started_during_an_expired_claim_is_cleaned_up_before_ack() {
+    check_expired_create(true).await;
+}
+
+async fn check_expired_create(started_before_cleanup: bool) {
     let artifacts = tempfile::tempdir().unwrap();
     let fixture = TestVmm::new(artifacts.path().to_owned());
-    fixture.delay_launch_once.store(true, Ordering::Relaxed);
+    fixture
+        .delay_launch_once
+        .store(!started_before_cleanup, Ordering::Relaxed);
+    fixture
+        .delay_after_launch_once
+        .store(started_before_cleanup, Ordering::Relaxed);
     let starts = Arc::clone(&fixture.starts);
     let (address, server) = serve_fixture(fixture).await;
     spawn_blocking(move || {
@@ -331,7 +374,10 @@ async fn registered_create_cannot_start_after_its_launch_deadline() {
             runtime.create(&request, None, Instant::now(), Instant::now()),
             Err(RuntimeError::Driver(error)) if error.to_string().contains("deadline expired")
         ));
-        assert_eq!(starts.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            starts.load(Ordering::Relaxed),
+            usize::from(started_before_cleanup)
+        );
         assert!(
             runtime
                 .store()
@@ -350,11 +396,56 @@ async fn registered_create_cannot_start_after_its_launch_deadline() {
             runtime.create(&request, None, Instant::now(), Instant::now()),
             Err(RuntimeError::Capacity(_))
         ));
-        assert_eq!(starts.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            starts.load(Ordering::Relaxed),
+            usize::from(started_before_cleanup) + 1
+        );
         runtime.delete(replacement.id).unwrap();
     })
     .await
     .unwrap();
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn failed_warm_template_cleanup_keeps_the_public_reservation_until_it_is_reaped() {
+    let artifacts = tempfile::tempdir().unwrap();
+    let fail_cleanup = Arc::new(AtomicBool::new(true));
+    let mut fixture = TestVmm::new(artifacts.path().to_owned());
+    fixture.fail_template_cleanup = Some(Arc::clone(&fail_cleanup));
+    let (address, server) = serve_fixture(fixture).await;
+    spawn_blocking(move || {
+        let mut profile = pp_profile::built_in_profiles().unwrap().remove(0);
+        profile.start = StartMode::Warm { pool_size: None };
+        let request = CreateSandbox { profile_id: profile.id.clone(), labels: Default::default() };
+        let runtime = Runtime::new(
+            Store::in_memory("warm-template-cleanup").unwrap(), &[profile],
+            Some(client(address)), NonZeroU32::MIN,
+        ).unwrap();
+        assert!(matches!(
+            runtime.create(&request, None, Instant::now(), Instant::now()),
+            Err(RuntimeError::Driver(error)) if error.to_string().contains("template cleanup failure")
+        ));
+        let pending = runtime.store().unwrap().pending_sandboxes().unwrap();
+        assert_eq!(pending.len(), 1);
+        let template = artifacts.path().join(pending[0].id.to_string());
+        assert!(template.join("jail").exists());
+        runtime.reconcile_node().unwrap();
+        assert_eq!(runtime.store().unwrap().pending_sandboxes().unwrap().len(), 1);
+        assert!(matches!(
+            runtime.create(&request, None, Instant::now(), Instant::now()),
+            Err(RuntimeError::Capacity(_))
+        ));
+        fail_cleanup.store(false, Ordering::Release);
+        runtime.reconcile_node().unwrap();
+        assert!(!template.exists());
+        assert!(runtime.store().unwrap().pending_sandboxes().unwrap().is_empty());
+        let Ok(CreateOutcome::Ready(replacement)) =
+            runtime.create(&request, None, Instant::now(), Instant::now()) else {
+                panic!("reaping the template did not return capacity");
+        };
+        runtime.delete(replacement.id).unwrap();
+    }).await.unwrap();
     server.abort();
 }
 

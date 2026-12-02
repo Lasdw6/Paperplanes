@@ -11,7 +11,7 @@ use std::{
     collections::{HashMap, HashSet},
     num::NonZeroU32,
     sync::{Arc, Mutex, MutexGuard, Weak},
-    time::{Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use thiserror::Error;
 use tokio::sync::watch;
@@ -19,6 +19,7 @@ use uuid::Uuid;
 
 const FAKE_NODE: &str = "local-fake";
 const PROTECTED_LABEL: &str = "ppr.ignore";
+const RECONCILE_LOG_INTERVAL: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Error)]
 pub enum RuntimeError {
@@ -78,6 +79,7 @@ pub(crate) struct Runtime {
     max_sandboxes: NonZeroU32,
     sandbox_locks: Mutex<HashMap<Uuid, Weak<Mutex<()>>>>,
     reservations_changed: watch::Sender<()>,
+    reconciliation_errors: Mutex<HashMap<Uuid, Instant>>,
 }
 
 pub(crate) enum CreateOutcome {
@@ -126,6 +128,7 @@ impl Runtime {
             max_sandboxes,
             sandbox_locks: Mutex::new(HashMap::new()),
             reservations_changed: watch::Sender::new(()),
+            reconciliation_errors: Mutex::new(HashMap::new()),
         };
         runtime.recover()?;
         Ok(runtime)
@@ -164,6 +167,9 @@ impl Runtime {
         let Backend::Node(node) = &self.backend else {
             return Ok(());
         };
+        if let Ok(mut errors) = self.reconciliation_errors.lock() {
+            errors.retain(|_, logged| logged.elapsed() < RECONCILE_LOG_INTERVAL);
+        }
         let (active, pending) = {
             let store = self.store()?;
             (store.sandboxes()?, store.pending_sandboxes()?)
@@ -185,7 +191,7 @@ impl Runtime {
                 continue;
             }
             if let Err(error) = self.reconcile_orphan(id) {
-                tracing::error!(sandbox = %id, %error, "orphan cleanup failed");
+                self.log_reconciliation_error(id, &error);
             }
         }
         let machines: HashSet<_> = machines.into_iter().collect();
@@ -195,10 +201,18 @@ impl Runtime {
             .map(|sandbox| (sandbox, false));
         for (sandbox, pending) in missing.chain(pending.iter().map(|sandbox| (sandbox, true))) {
             if let Err(error) = self.reconcile_sandbox(sandbox, pending) {
-                tracing::error!(sandbox = %sandbox.id, %error, "sandbox reconciliation failed");
+                self.log_reconciliation_error(sandbox.id, &error);
             }
         }
         Ok(())
+    }
+
+    fn log_reconciliation_error(&self, id: Uuid, error: &RuntimeError) {
+        if let Ok(mut errors) = self.reconciliation_errors.lock()
+            && should_log_reconciliation_error(&mut errors, id, Instant::now())
+        {
+            tracing::error!(sandbox = %id, %error, "sandbox reconciliation failed");
+        }
     }
 
     fn reconcile_orphan(&self, id: Uuid) -> Result<(), RuntimeError> {
@@ -502,6 +516,21 @@ impl Runtime {
     }
 }
 
+fn should_log_reconciliation_error(
+    errors: &mut HashMap<Uuid, Instant>,
+    id: Uuid,
+    now: Instant,
+) -> bool {
+    if errors
+        .get(&id)
+        .is_some_and(|logged| now.duration_since(*logged) < RECONCILE_LOG_INTERVAL)
+    {
+        return false;
+    }
+    errors.insert(id, now);
+    true
+}
+
 fn now_ms() -> Result<u64, RuntimeError> {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -521,6 +550,37 @@ fn ensure_unprotected(sandbox: &Sandbox) -> Result<(), RuntimeError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reconciliation_throttles_repeated_errors_independently_per_id() {
+        let mut errors = HashMap::new();
+        let first = Uuid::new_v4();
+        let second = Uuid::new_v4();
+        let started = Instant::now();
+        let next_sweep = started + Duration::from_secs(5);
+        assert!(should_log_reconciliation_error(&mut errors, first, started));
+        assert!(!should_log_reconciliation_error(
+            &mut errors,
+            first,
+            next_sweep
+        ));
+        assert!(should_log_reconciliation_error(
+            &mut errors,
+            second,
+            next_sweep
+        ));
+        let next_interval = started + RECONCILE_LOG_INTERVAL;
+        assert!(should_log_reconciliation_error(
+            &mut errors,
+            first,
+            next_interval
+        ));
+        assert!(!should_log_reconciliation_error(
+            &mut errors,
+            second,
+            next_interval
+        ));
+    }
     use crate::{AppState, guest_slots::GuestSlots};
     use std::time::Duration;
     use tokio::sync::Semaphore;

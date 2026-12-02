@@ -374,20 +374,22 @@ pub(crate) fn apply(
                 egress: profile.egress,
                 readiness: profile.readiness,
             };
-            match profile.start {
-                StartMode::Cold => {}
+            let started = match profile.start {
+                StartMode::Cold => {
+                    vmm.create(id, &config)?;
+                    vmm.start_checked(id, check)
+                }
                 StartMode::Warm { .. } => {
                     vmm.start_warm(id, &profile.id, &config, check)?;
-                    return Ok(NodeReply::Ok);
+                    Ok(())
                 }
                 StartMode::WarmSnapshot { .. } => {
                     return Err(VmmError::Driver(
                         "use start.mode = warm for snapshot-backed starts".into(),
                     ));
                 }
-            }
-            vmm.create(id, &config)?;
-            if let Err(error) = vmm.start_checked(id, check) {
+            };
+            if let Err(error) = started.and_then(|()| check.check()) {
                 if let Err(cleanup) = vmm.delete(id) {
                     return Err(VmmError::Driver(format!(
                         "{error}; cleanup failed: {cleanup}"
