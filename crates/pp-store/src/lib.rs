@@ -41,7 +41,7 @@ pub enum StoreError {
 pub enum Reservation {
     New,
     Replay(Sandbox),
-    Pending,
+    Pending(Uuid),
     KeyConflict,
     UnknownProfile,
 }
@@ -225,7 +225,7 @@ impl Store {
                 return Ok(if ready {
                     Reservation::Replay(original)
                 } else {
-                    Reservation::Pending
+                    Reservation::Pending(original.id)
                 });
             }
         }
@@ -285,6 +285,17 @@ impl Store {
             id,
             "UPDATE sandboxes SET ready = 1 WHERE account_id = ?1 AND id = ?2 AND ready = 0",
             params![self.account_id, id],
+        )
+    }
+
+    /// Reads a claim and its readiness, including completed claims later deleted.
+    pub fn reservation_result(&self, id: Uuid) -> Result<Option<(Sandbox, bool)>, StoreError> {
+        self.find(
+            &format!(
+                "SELECT {SANDBOX_COLUMNS}, ready FROM sandboxes WHERE account_id = ?1 AND id = ?2"
+            ),
+            id,
+            |row| Ok((sandbox_row(row)?, row.get(7)?)),
         )
     }
 
