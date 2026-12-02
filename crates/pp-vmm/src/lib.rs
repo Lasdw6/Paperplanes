@@ -81,6 +81,8 @@ pub struct PreparedImage {
     pub image_ref: String,
     pub kernel_ref: String,
     pub kernel_args: Vec<String>,
+    #[serde(default)]
+    pub agent_protocol: u32,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]

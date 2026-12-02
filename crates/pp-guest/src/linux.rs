@@ -1,5 +1,7 @@
 use pp_api::{ExecRequest, ExecResult};
-use pp_guest::{FileData, MAX_EXEC_OUTPUT, MAX_FILE_BYTES, PORT, Reply, Request, exec_timeout};
+use pp_guest::{
+    FileData, MAX_EXEC_OUTPUT, MAX_FILE_BYTES, PORT, READY_PORT, Reply, Request, exec_timeout,
+};
 use std::{
     ffi::CString,
     fs::{self, File, OpenOptions},
@@ -79,15 +81,8 @@ fn init() -> io::Result<()> {
 
 fn listen() -> io::Result<()> {
     // The listener owns the descriptor and accepts only the hypervisor's host CID.
-    let socket = unsafe { libc::socket(libc::AF_VSOCK, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
-    if socket < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let socket = unsafe { OwnedFd::from_raw_fd(socket) };
-    let mut address: libc::sockaddr_vm = unsafe { mem::zeroed() };
-    address.svm_family = libc::AF_VSOCK as libc::sa_family_t;
-    address.svm_cid = libc::VMADDR_CID_ANY;
-    address.svm_port = PORT;
+    let socket = vsock()?;
+    let mut address = vsock_address(libc::VMADDR_CID_ANY, PORT);
     let address_len = mem::size_of_val(&address) as libc::socklen_t;
     if unsafe {
         libc::bind(
@@ -99,6 +94,10 @@ fn listen() -> io::Result<()> {
         || unsafe { libc::listen(socket.as_raw_fd(), 32) } < 0
     {
         return Err(io::Error::last_os_error());
+    }
+    if std::env::var_os("PP_NOTIFY_READY").is_some() {
+        // A supervised restart can happen after the host listener has closed.
+        let _ = notify_ready();
     }
     loop {
         let mut length = address_len;
@@ -129,6 +128,38 @@ fn listen() -> io::Result<()> {
             let _ = pp_guest::write_frame(&mut stream, &reply);
         }
     }
+}
+
+fn vsock() -> io::Result<OwnedFd> {
+    let fd = unsafe { libc::socket(libc::AF_VSOCK, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+fn vsock_address(cid: u32, port: u32) -> libc::sockaddr_vm {
+    let mut address: libc::sockaddr_vm = unsafe { mem::zeroed() };
+    address.svm_family = libc::AF_VSOCK as libc::sa_family_t;
+    address.svm_cid = cid;
+    address.svm_port = port;
+    address
+}
+
+fn notify_ready() -> io::Result<()> {
+    let socket = vsock()?;
+    let address = vsock_address(libc::VMADDR_CID_HOST, READY_PORT);
+    if unsafe {
+        libc::connect(
+            socket.as_raw_fd(),
+            ptr::from_ref(&address).cast(),
+            mem::size_of_val(&address) as libc::socklen_t,
+        )
+    } < 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 fn handle(request: Request) -> Reply {

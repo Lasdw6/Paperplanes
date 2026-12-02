@@ -10,7 +10,7 @@ use self::{
         check_capacity, memory_mib,
     },
     network::{Network, output},
-    socket::{api, guest},
+    socket::{GuestReady, api, guest},
 };
 use crate::{
     Capabilities, CreatePhase, MachineConfig, PreparedImage, SNAPSHOT_FORMAT_VERSION, Snapshot,
@@ -36,7 +36,7 @@ use std::{
     process::{Child, Command, Stdio},
     sync::{
         Arc, Mutex, MutexGuard, TryLockError,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -86,6 +86,7 @@ struct Machine {
     lifecycle: Mutex<()>,
     guest_operation: Mutex<()>,
     reserved_disk_mib: AtomicU64,
+    network_prepared: AtomicBool,
 }
 
 struct SnapshotSpace<'a> {
@@ -311,6 +312,7 @@ impl Firecracker {
             lifecycle: Mutex::new(()),
             guest_operation: Mutex::new(()),
             reserved_disk_mib: AtomicU64::new(requested_disk),
+            network_prepared: AtomicBool::new(false),
         });
         if let Err(error) = machine.save() {
             let _ = fs::remove_dir_all(&machine.directory);
@@ -320,9 +322,22 @@ impl Firecracker {
         machines.insert(id, Arc::clone(&machine));
         drop(machines);
         drop(admission);
-        let staging = CreatePhase::begin(id, "disk_stage");
-        let result = machine.stage(snapshot);
-        drop(staging);
+        let result = thread::scope(|scope| -> io::Result<bool> {
+            let network = thread::Builder::new().spawn_scoped(scope, || {
+                let _network = CreatePhase::begin(id, "netns_tap_nft");
+                machine.record.network.create(machine.uid(), &config.egress)
+            })?;
+            let staging = CreatePhase::begin(id, "disk_stage");
+            let disk = machine.stage(snapshot);
+            drop(staging);
+            let network = network
+                .join()
+                .map_err(|_| io::Error::other("network setup panicked"))?;
+            let cloned = disk?;
+            network?;
+            machine.network_prepared.store(true, Ordering::Release);
+            Ok(cloned)
+        });
         if let Ok(copy_on_write) = result {
             let promised = if copy_on_write { disk_mib(config) } else { 0 };
             machine.reserved_disk_mib.store(promised, Ordering::Release);
@@ -420,11 +435,12 @@ impl Firecracker {
         machine.terminate()?;
         let limits = cgroup_limits(&machine.record.config.resources);
         drop(cgroup);
-        let network_setup = CreatePhase::begin(machine.record.id, "netns_tap_nft");
         let network = &machine.record.network;
-        network.remove()?;
-        network.create(machine.uid(), &machine.record.config.egress)?;
-        drop(network_setup);
+        if !machine.network_prepared.swap(false, Ordering::AcqRel) {
+            let _network = CreatePhase::begin(machine.record.id, "netns_tap_nft");
+            network.remove()?;
+            network.create(machine.uid(), &machine.record.config.egress)?;
+        }
         let _spawn = CreatePhase::begin(machine.record.id, "jailer_spawn");
         let root = machine.root();
         unlink(&root.join("api.sock"))?;
@@ -513,10 +529,18 @@ impl Vmm for Firecracker {
         let image = resolve_asset(&self.assets, &guest.image_ref, "ext4").map_err(driver_error)?;
         let kernel =
             resolve_asset(&self.assets, &guest.kernel_ref, "vmlinux").map_err(driver_error)?;
+        let agent_protocol = match fs::read_to_string(image.with_extension("pp-guest")) {
+            Ok(version) => version.trim().parse::<u32>().map_err(|_| {
+                VmmError::Driver("invalid guest protocol version in image metadata".into())
+            })?,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => 0,
+            Err(error) => return Err(driver_error(error)),
+        };
         Ok(PreparedImage {
             image_ref: image.to_string_lossy().into_owned(),
             kernel_ref: kernel.to_string_lossy().into_owned(),
             kernel_args: guest.kernel_args.clone(),
+            agent_protocol,
         })
     }
 
@@ -526,15 +550,20 @@ impl Vmm for Firecracker {
 
     fn start(&self, id: Uuid) -> Result<(), VmmError> {
         let machine = self.machine(id)?;
-        {
+        let ready = {
             let _lifecycle = machine.lifecycle.lock().map_err(lock_error)?;
             self.spawn(&machine).map_err(driver_error)?;
+            let ready = (machine.record.config.image.agent_protocol >= 1)
+                .then(|| GuestReady::bind(&machine.root().join("run"), machine.uid()))
+                .transpose()
+                .map_err(driver_error)?;
             let _boot = CreatePhase::begin(id, "firecracker_boot");
-            machine.cold_boot().map_err(driver_error)?;
-        }
+            machine.cold_boot(ready.is_some()).map_err(driver_error)?;
+            ready
+        };
         let _guest_ready = CreatePhase::begin(id, "guest_ready");
         machine
-            .wait_guest()
+            .wait_guest(ready)
             .and_then(|()| machine.sync_clock())
             .map_err(driver_error)
     }
@@ -556,7 +585,7 @@ impl Vmm for Firecracker {
                 .api("PATCH", "/vm", json!({"state":"Resumed"}))
                 .map_err(driver_error)?;
         }
-        if let Err(error) = machine.wait_guest().and_then(|()| machine.sync_clock()) {
+        if let Err(error) = machine.wait_guest(None).and_then(|()| machine.sync_clock()) {
             if let Err(rollback) = machine.api("PATCH", "/vm", json!({"state":"Paused"})) {
                 return Err(VmmError::Driver(format!(
                     "{error}; pause rollback failed: {rollback}"
@@ -772,7 +801,7 @@ impl Machine {
         })
     }
 
-    fn cold_boot(&self) -> io::Result<()> {
+    fn cold_boot(&self, notify_ready: bool) -> io::Result<()> {
         let config = &self.record.config;
         let mut boot_args = vec![
             "console=ttyS0 reboot=k panic=1 pci=off root=/dev/vda rw init=/sbin/pp-guest devtmpfs.mount=1".to_owned(),
@@ -780,6 +809,9 @@ impl Machine {
             format!("PP_SHM_MB={}", config.resources.shm_mb),
         ];
         boot_args.extend(config.image.kernel_args.iter().cloned());
+        if notify_ready {
+            boot_args.push("PP_NOTIFY_READY=1".into());
+        }
         self.api(
             "PUT",
             "/boot-source",
@@ -828,7 +860,7 @@ impl Machine {
         )
     }
 
-    fn wait_guest(&self) -> io::Result<()> {
+    fn wait_guest(&self, ready: Option<GuestReady>) -> io::Result<()> {
         let timeout = self
             .record
             .config
@@ -840,7 +872,19 @@ impl Machine {
             })
             .min()
             .unwrap_or(15_000);
-        retry(Duration::from_millis(timeout.into()), |remaining| {
+        let timeout = Duration::from_millis(timeout.into());
+        if let Some(ready) = ready {
+            let pidfd = self
+                .process
+                .lock()
+                .map_err(lock_io_error)?
+                .as_ref()
+                .ok_or_else(|| io::Error::from(io::ErrorKind::BrokenPipe))?
+                .pidfd
+                .try_clone()?;
+            return ready.wait(&pidfd, self.uid(), timeout);
+        }
+        retry(timeout, |remaining| {
             if !self.alive()? {
                 return Err(io::Error::from(io::ErrorKind::BrokenPipe));
             }
