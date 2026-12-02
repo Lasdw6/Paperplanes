@@ -9,7 +9,7 @@ use self::{
         CGROUP_PARENT, MIB, allocate_disk, available_disk_mib, available_memory_mib, cgroup_limits,
         check_capacity, memory_mib,
     },
-    network::{Network, output},
+    network::{Network, NetworkSetups, output},
     socket::{GuestReady, api, guest},
 };
 use crate::{
@@ -24,6 +24,7 @@ use std::{
     collections::{HashMap, HashSet},
     fs::{self, File, OpenOptions},
     io,
+    num::NonZeroUsize,
     os::{
         fd::{AsRawFd, FromRawFd, OwnedFd},
         unix::{
@@ -59,6 +60,7 @@ pub struct Firecracker {
     snapshots: PathBuf,
     machines: Mutex<HashMap<Uuid, Arc<Machine>>>,
     snapshot_disk_mib: AtomicU64,
+    network_setups: NetworkSetups,
     limits: HostLimits,
     metadata: SnapshotMetadata,
     _lock: File,
@@ -67,6 +69,7 @@ pub struct Firecracker {
 pub struct HostLimits {
     pub memory_reserve_mib: u64,
     pub disk_reserve_mib: u64,
+    pub network_setup_concurrency: NonZeroUsize,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -86,7 +89,7 @@ struct Machine {
     lifecycle: Mutex<()>,
     guest_operation: Mutex<()>,
     reserved_disk_mib: AtomicU64,
-    network_prepared: AtomicBool,
+    network_started: AtomicBool,
 }
 
 struct SnapshotSpace<'a> {
@@ -223,6 +226,7 @@ impl Firecracker {
             snapshots,
             machines: Mutex::new(HashMap::new()),
             snapshot_disk_mib: AtomicU64::new(0),
+            network_setups: NetworkSetups::new(limits.network_setup_concurrency),
             limits,
             metadata: SnapshotMetadata {
                 format_version: SNAPSHOT_FORMAT_VERSION.into(),
@@ -312,7 +316,7 @@ impl Firecracker {
             lifecycle: Mutex::new(()),
             guest_operation: Mutex::new(()),
             reserved_disk_mib: AtomicU64::new(requested_disk),
-            network_prepared: AtomicBool::new(false),
+            network_started: AtomicBool::new(false),
         });
         if let Err(error) = machine.save() {
             let _ = fs::remove_dir_all(&machine.directory);
@@ -322,22 +326,9 @@ impl Firecracker {
         machines.insert(id, Arc::clone(&machine));
         drop(machines);
         drop(admission);
-        let result = thread::scope(|scope| -> io::Result<bool> {
-            let network = thread::Builder::new().spawn_scoped(scope, || {
-                let _network = CreatePhase::begin(id, "netns_tap_nft");
-                machine.record.network.create(machine.uid(), &config.egress)
-            })?;
-            let staging = CreatePhase::begin(id, "disk_stage");
-            let disk = machine.stage(snapshot);
-            drop(staging);
-            let network = network
-                .join()
-                .map_err(|_| io::Error::other("network setup panicked"))?;
-            let cloned = disk?;
-            network?;
-            machine.network_prepared.store(true, Ordering::Release);
-            Ok(cloned)
-        });
+        let staging = CreatePhase::begin(id, "disk_stage");
+        let result = machine.stage(snapshot);
+        drop(staging);
         if let Ok(copy_on_write) = result {
             let promised = if copy_on_write { disk_mib(config) } else { 0 };
             machine.reserved_disk_mib.store(promised, Ordering::Release);
@@ -436,9 +427,14 @@ impl Firecracker {
         let limits = cgroup_limits(&machine.record.config.resources);
         drop(cgroup);
         let network = &machine.record.network;
-        if !machine.network_prepared.swap(false, Ordering::AcqRel) {
+        {
+            let waiting = CreatePhase::begin(machine.record.id, "netns_wait");
+            let _slot = self.network_setups.acquire();
+            drop(waiting);
             let _network = CreatePhase::begin(machine.record.id, "netns_tap_nft");
-            network.remove()?;
+            if machine.network_started.swap(true, Ordering::Relaxed) {
+                network.remove()?;
+            }
             network.create(machine.uid(), &machine.record.config.egress)?;
         }
         let _spawn = CreatePhase::begin(machine.record.id, "jailer_spawn");

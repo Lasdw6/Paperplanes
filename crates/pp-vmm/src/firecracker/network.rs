@@ -4,8 +4,10 @@ use std::{
     fs,
     io::{self, Write},
     net::Ipv4Addr,
+    num::NonZeroUsize,
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    sync::{Condvar, Mutex, PoisonError},
 };
 use uuid::Uuid;
 
@@ -14,6 +16,48 @@ pub const GUEST_IP: &str = "172.30.0.2";
 const GATEWAY: &str = "172.30.0.1";
 const UPLINK: &str = "uplink";
 const TRANSIT_RANGE: &str = "198.18.0.0/15";
+
+/// Counts namespace setups running in the node's existing blocking workers.
+pub(super) struct NetworkSetups {
+    available: Mutex<usize>,
+    released: Condvar,
+}
+
+impl NetworkSetups {
+    pub(super) fn new(limit: NonZeroUsize) -> Self {
+        Self {
+            available: Mutex::new(limit.get()),
+            released: Condvar::new(),
+        }
+    }
+
+    pub(super) fn acquire(&self) -> NetworkSetup<'_> {
+        let available = self
+            .available
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let mut available = self
+            .released
+            .wait_while(available, |count| *count == 0)
+            .unwrap_or_else(PoisonError::into_inner);
+        *available -= 1;
+        NetworkSetup(self)
+    }
+}
+
+pub(super) struct NetworkSetup<'a>(&'a NetworkSetups);
+
+impl Drop for NetworkSetup<'_> {
+    fn drop(&mut self) {
+        let mut available = self
+            .0
+            .available
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        *available += 1;
+        self.0.released.notify_one();
+    }
+}
 
 #[derive(Deserialize, Eq, PartialEq, Serialize)]
 pub struct Network {
@@ -305,4 +349,37 @@ pub fn output(command: &mut Command) -> io::Result<Vec<u8>> {
         "{command:?}: {}",
         String::from_utf8_lossy(&output.stderr).trim()
     )))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        sync::{
+            Barrier,
+            atomic::{AtomicUsize, Ordering},
+        },
+        thread,
+    };
+
+    #[test]
+    fn bounds_concurrent_network_setups_and_returns_all_permits() {
+        let limit = NonZeroUsize::new(3).unwrap();
+        let setups = NetworkSetups::new(limit);
+        let workers = 16;
+        let start = Barrier::new(workers);
+        let in_progress = AtomicUsize::new(0);
+        thread::scope(|scope| {
+            for _ in 0..workers {
+                scope.spawn(|| {
+                    start.wait();
+                    let _permit = setups.acquire();
+                    assert!(in_progress.fetch_add(1, Ordering::Relaxed) < limit.get());
+                    thread::yield_now();
+                    in_progress.fetch_sub(1, Ordering::Relaxed);
+                });
+            }
+        });
+        assert_eq!(*setups.available.lock().unwrap(), limit.get());
+    }
 }
