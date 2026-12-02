@@ -93,7 +93,8 @@ fn decode_hash(value: &str) -> Option<[u8; 32]> {
         return None;
     }
     let mut digest = [0; 32];
-    for (byte, pair) in digest.iter_mut().zip(bytes.chunks_exact(2)) {
+    let (pairs, _) = bytes.as_chunks::<2>();
+    for (byte, pair) in digest.iter_mut().zip(pairs) {
         *byte =
             ((pair[0] as char).to_digit(16)? as u8) << 4 | (pair[1] as char).to_digit(16)? as u8;
     }
