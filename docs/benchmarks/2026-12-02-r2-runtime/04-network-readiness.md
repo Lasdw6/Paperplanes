@@ -16,6 +16,8 @@ of available sandbox disk. See the [methodology](README.md).
 Time to first successful command in seconds, with successful attempts in
 parentheses.
 
+Both revisions' [per-attempt timings](04-network-readiness.jsonl) are available.
+
 | N | Cache | Before p50 / p95 / p99 (pass) | After p50 / p95 / p99 (pass) |
 |---:|---|---:|---:|
 | 10 | cold | 1.649 / 2.479 / 2.493 (30/30) | 1.539 / 2.306 / 2.320 (30/30) |
