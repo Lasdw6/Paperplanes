@@ -11,7 +11,7 @@ use self::{
         CGROUP_PARENT, MIB, available_disk_mib, available_memory_mib, cgroup_limits,
         check_capacity, memory_mib,
     },
-    network::{Network, NetworkPool, NetworkSetups, output},
+    network::{HostNetwork, Network, NetworkPool, NetworkSetups, output},
     socket::{GuestReady, api, guest, open_child_directory, open_directory, unlink_at},
     warm::WarmStarts,
 };
@@ -67,6 +67,7 @@ pub struct Firecracker {
     snapshot_disk_mib: AtomicU64,
     network_setups: NetworkSetups,
     network_pool: NetworkPool,
+    host_network: Arc<HostNetwork>,
     limits: HostLimits,
     metadata: SnapshotMetadata,
     _lock: File,
@@ -204,6 +205,7 @@ impl Firecracker {
             .mode(0o600)
             .open(state.join("node.lock"))?;
         lock.try_lock().map_err(io::Error::other)?;
+        let host_network = Arc::new(HostNetwork::lock()?);
         let legacy_instances = state.join("jails").join(binary_name);
         if legacy_instances.exists() && fs::read_dir(legacy_instances)?.next().is_some() {
             return Err(io::Error::other(
@@ -241,7 +243,8 @@ impl Firecracker {
         }
 
         host::prepare_cgroups()?;
-        reconcile(&instances, &snapshots)?;
+        reconcile(&host_network, &instances, &snapshots)?;
+        host_network.install()?;
         let warm = WarmStarts::open(sandbox_dir.join("warm-snapshots"))?;
         Ok(Self {
             assets,
@@ -254,7 +257,8 @@ impl Firecracker {
             machines: Mutex::new(HashMap::new()),
             snapshot_disk_mib: AtomicU64::new(0),
             network_setups: NetworkSetups::new(limits.network_setup_concurrency),
-            network_pool: NetworkPool::new(MAX_SLOTS, UID_BASE),
+            network_pool: NetworkPool::new(Arc::clone(&host_network), MAX_SLOTS, UID_BASE),
+            host_network,
             limits,
             metadata: SnapshotMetadata {
                 format_version: SNAPSHOT_FORMAT_VERSION.into(),
@@ -361,6 +365,7 @@ impl Firecracker {
                     Err(driver_error(error))
                 }
                 Err(cleanup) => {
+                    self.network_pool.commit(prepared);
                     machines.insert(id, Arc::clone(&machine));
                     machine.internal.store(false, Ordering::Release);
                     Err(VmmError::Driver(format!(
@@ -369,6 +374,7 @@ impl Firecracker {
                 }
             };
         }
+        self.network_pool.commit(prepared);
         let lifecycle = machine.lifecycle.lock().map_err(lock_error)?;
         machines.insert(id, Arc::clone(&machine));
         drop(machines);
@@ -445,7 +451,7 @@ impl Firecracker {
                 }
                 let dir = self.instances().join(id.to_string());
                 host::remove_cgroup(id).map_err(driver_error)?;
-                return remove_jail(&dir, id).map_err(driver_error);
+                return remove_jail(&dir, id, Some(&self.host_network)).map_err(driver_error);
             }
             result => result?,
         };
@@ -469,7 +475,9 @@ impl Firecracker {
             } else {
                 host::remove_cgroup(machine.record.id)?;
             }
-            machine.record.network.remove()?;
+            if machine.network_started.load(Ordering::Relaxed) {
+                machine.record.network.remove(&self.host_network)?;
+            }
             fs::remove_dir_all(&machine.directory)
         })();
         if let Err(error) = cleanup {
@@ -500,7 +508,7 @@ impl Firecracker {
         let network = &machine.record.network;
         if machine.network_prepared.swap(false, Ordering::Relaxed) {
             let _network = CreatePhase::begin(machine.record.id, "network_pool_claim");
-            network.apply_egress(&machine.record.config.egress)?;
+            network.apply_egress(&self.host_network, &machine.record.config.egress)?;
         } else {
             let waiting = CreatePhase::begin(machine.record.id, "netns_wait");
             let _slot = self.network_setups.acquire();
@@ -508,9 +516,13 @@ impl Firecracker {
             drop(waiting);
             let _network = CreatePhase::begin(machine.record.id, "netns_tap_nft");
             if machine.network_started.swap(true, Ordering::Relaxed) {
-                network.remove()?;
+                network.remove(&self.host_network)?;
             }
-            network.create(machine.uid(), &machine.record.config.egress)?;
+            network.create(
+                &self.host_network,
+                machine.uid(),
+                &machine.record.config.egress,
+            )?;
         }
         let _spawn = CreatePhase::begin(machine.record.id, "jailer_spawn");
         check.check().map_err(io::Error::other)?;
@@ -1512,7 +1524,7 @@ fn network_pool_target(
         .min(u64::from(MAX_NETWORK_POOL_SIZE)) as usize
 }
 
-fn reconcile(instances: &Path, snapshots: &Path) -> io::Result<()> {
+fn reconcile(host_network: &HostNetwork, instances: &Path, snapshots: &Path) -> io::Result<()> {
     // Before the node starts accepting requests, kill any VM from the previous
     // daemon, even one whose jailer joined its cgroup before create returned.
     for entry in fs::read_dir(host::cgroup_root())? {
@@ -1521,14 +1533,14 @@ fn reconcile(instances: &Path, snapshots: &Path) -> io::Result<()> {
             host::remove_cgroup(id)?;
         }
     }
+    host_network.remove_orphans()?;
     for entry in fs::read_dir(instances)? {
         let entry = entry?;
         let Ok(id) = entry.file_name().to_string_lossy().parse::<Uuid>() else {
             continue;
         };
-        remove_jail(&entry.path(), id)?;
+        remove_jail(&entry.path(), id, None)?;
     }
-    Network::remove_orphans()?;
     for entry in fs::read_dir(snapshots)? {
         let entry = entry?;
         if entry.file_name().to_string_lossy().parse::<Uuid>().is_ok()
@@ -1540,7 +1552,7 @@ fn reconcile(instances: &Path, snapshots: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn remove_jail(dir: &Path, id: Uuid) -> io::Result<()> {
+fn remove_jail(dir: &Path, id: Uuid, host_network: Option<&HostNetwork>) -> io::Result<()> {
     match fs::symlink_metadata(dir) {
         Ok(metadata)
             if metadata.is_dir() && metadata.uid() == 0 && metadata.mode() & 0o022 == 0 => {}
@@ -1556,7 +1568,9 @@ fn remove_jail(dir: &Path, id: Uuid) -> io::Result<()> {
                 && record.uid == UID_BASE + u32::from(record.slot)
                 && record.network.matches_slot(record.slot) =>
         {
-            record.network.remove()?;
+            if let Some(host_network) = host_network {
+                record.network.remove(host_network)?;
+            }
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         _ => return Err(io::Error::other(format!("invalid VM record for {id}"))),
