@@ -135,18 +135,22 @@ fn dirty_limits(meminfo: &str) -> Option<(u64, u64)> {
 
 #[test]
 fn dirty_limits_scale_down_with_guest_memory_and_cap_large_guests() {
-    assert_eq!(
-        dirty_limits("MemTotal: 262144 kB"),
-        Some((8 << 20, 16 << 20))
-    );
-    assert_eq!(
-        dirty_limits("MemTotal: 1048576 kB"),
-        Some((32 << 20, 64 << 20))
-    );
-    assert_eq!(
-        dirty_limits("MemTotal: 16777216 kB"),
-        Some((64 << 20, 192 << 20))
-    );
+    for (memory_mib, background_mib, limit_mib) in [
+        (256, 8, 16),
+        (1_024, 32, 64),
+        (2_048, 64, 128),
+        (3_072, 64, 192),
+        (4_096, 64, 192),
+        (8_192, 64, 192),
+        (16_384, 64, 192),
+    ] {
+        let meminfo = format!("MemTotal: {} kB", memory_mib * 1024);
+        assert_eq!(
+            dirty_limits(&meminfo),
+            Some((background_mib << 20, limit_mib << 20)),
+            "{memory_mib} MiB guest"
+        );
+    }
     assert_eq!(dirty_limits("MemTotal: invalid kB"), None);
     assert_eq!(dirty_limits("MemFree: 4096 kB"), None);
 }
