@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 """Stream Linux host samples over the runner's SSH session. Read-only."""
 import argparse
+from contextlib import closing
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
 import select
+import sqlite3
 import subprocess
 import sys
 import time
@@ -96,7 +98,7 @@ def config_for(service):
         name, _, inline = arg.partition("=")
         if name in {"--max-sandboxes", "--sandbox-dir", "--memory-reserve-mib",
                     "--disk-reserve-mib", "--network-pool-size", "--network-setup-concurrency",
-                    "--profiles-dir"}:
+                    "--profiles-dir", "--database"}:
             flags[name] = inline or argv[i + 1]
     with Path(f"/proc/{pid}/exe").open("rb") as binary:
         digest = hashlib.file_digest(binary, "sha256").hexdigest()
@@ -180,11 +182,24 @@ def journal(since):
             raise RuntimeError("journalctl failed")
 
 
+def ensure_empty(database):
+    # Internal paused clones are not customer sandboxes and have no store row.
+    with closing(sqlite3.connect(Path(database).resolve().as_uri() + "?mode=ro", uri=True)) as conn:
+        if conn.execute("SELECT 1 FROM sandboxes WHERE deleted = 0 LIMIT 1").fetchone():
+            raise RuntimeError("Drain this dedicated runtime host before changing its benchmark profiles")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--profile", required=True)
+    operation = parser.add_mutually_exclusive_group(required=True)
+    operation.add_argument("--profile")
+    operation.add_argument("--check-empty", action="store_true")
     parser.add_argument("--interval", type=float, default=2)
     args = parser.parse_args()
+    if args.check_empty:
+        config = config_for("paperplanes-server")
+        ensure_empty(config["flags"]["--database"])
+        return
     if not re.fullmatch(r"[a-z0-9][a-z0-9-]*", args.profile) or args.interval <= 0:
         parser.error("invalid profile name or interval")
     if not Path("/dev/kvm").exists():

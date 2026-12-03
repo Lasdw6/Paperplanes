@@ -231,11 +231,11 @@ async function runGuest(vm, isFailed) {
 
 const settlingMs = 5000;
 async function trial(sampler, count, label, full, profile, holdMs) {
+  if ((await request('GET')).items.length) throw new Error('Sandbox inventory must be empty before a trial');
   const vms = Array.from({ length: count }, (_, slot) => ({ slot, metrics: {} }));
   const active = { label, count, vms, windows: {} };
   sampler.begin();
   const before = await sampler.nextSample();
-  if (Object.keys(before.vms).length) throw new Error('VM cgroups remain on the dedicated host');
   active.windows.create = [before.seq];
   await Promise.all(vms.map(async (vm) => {
     const started = performance.now();
