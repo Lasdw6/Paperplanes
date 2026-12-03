@@ -36,10 +36,10 @@ impl Fixture {
     }
 
     fn open_with_density(&self, density: u32) -> Arc<Firecracker> {
-        self.open_with_disk_limits(density, 1_500)
+        self.open_with_disk_limits(density, None)
     }
 
-    fn open_with_disk_limits(&self, density: u32, iops: u32) -> Arc<Firecracker> {
+    fn open_with_disk_limits(&self, density: u32, iops: Option<u32>) -> Arc<Firecracker> {
         let database = self.directory.join("db");
         fs::create_dir_all(&database).unwrap();
         Arc::new(
@@ -177,7 +177,7 @@ fn exec_with_timeout(vmm: &Firecracker, id: Uuid, command: &str, timeout_ms: u32
 fn disk_credits_burst_then_return_to_the_sustained_share() {
     let fixture = Fixture::from_env();
     // Leave enough physical IOPS for the guest bandwidth bucket to set the pace.
-    let vmm = fixture.open_with_disk_limits(4, 12_000);
+    let vmm = fixture.open_with_disk_limits(4, Some(12_000));
     let (_, mut config) = profile_and_config(&vmm);
     config.resources.disk_mb = NonZeroU32::new(4_096).unwrap();
     config.resources.disk_io = None;

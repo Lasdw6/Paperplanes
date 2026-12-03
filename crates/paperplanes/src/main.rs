@@ -90,13 +90,13 @@ enum Command {
         #[arg(long, env = "PP_NODE_DISK_WRITE_MIB_PER_SEC")]
         disk_write_mib_per_sec: Option<NonZeroU32>,
         /// Maximum physical reads per second across all sandboxes.
-        #[arg(long, env = "PP_NODE_DISK_READ_IOPS", default_value = "1500",
+        #[arg(long, env = "PP_NODE_DISK_READ_IOPS",
             value_parser = clap::value_parser!(u32).range(2..i64::from(u32::MAX)))]
-        disk_read_iops: u32,
+        disk_read_iops: Option<u32>,
         /// Maximum physical writes per second across all sandboxes.
-        #[arg(long, env = "PP_NODE_DISK_WRITE_IOPS", default_value = "1500",
+        #[arg(long, env = "PP_NODE_DISK_WRITE_IOPS",
             value_parser = clap::value_parser!(u32).range(2..i64::from(u32::MAX)))]
-        disk_write_iops: u32,
+        disk_write_iops: Option<u32>,
         /// Refillable bandwidth credits per sandbox. Zero uses a small pacing bucket.
         #[arg(long, env = "PP_NODE_DISK_BURST_CREDIT_MIB", default_value = "3072")]
         disk_burst_credit_mib: u32,

@@ -31,8 +31,8 @@ pub struct DiskBudget {
     pub bandwidth_mib_per_sec: NonZeroU32,
     pub read_mib_per_sec: Option<NonZeroU32>,
     pub write_mib_per_sec: Option<NonZeroU32>,
-    pub read_iops: u32,
-    pub write_iops: u32,
+    pub read_iops: Option<u32>,
+    pub write_iops: Option<u32>,
     pub burst_credit_mib: u32,
     pub peak_mib_per_sec: Option<NonZeroU32>,
     pub ops_per_sec: Option<NonZeroU32>,
@@ -426,14 +426,15 @@ pub(super) struct VolumeIo {
     device: String,
     read_mib_per_sec: NonZeroU32,
     write_mib_per_sec: NonZeroU32,
-    read_iops: u32,
-    write_iops: u32,
+    read_iops: Option<u32>,
+    write_iops: Option<u32>,
 }
 
 impl VolumeIo {
     pub fn prepare(sandbox_dir: &Path, budget: &DiskBudget) -> io::Result<Self> {
         if ![budget.read_iops, budget.write_iops]
             .into_iter()
+            .flatten()
             .all(|iops| (2..u32::MAX).contains(&iops))
         {
             return Err(io::Error::other(
@@ -486,11 +487,15 @@ impl VolumeIo {
             |rate: NonZeroU32| u64::from(peak.map_or(rate, |limit| limit.min(rate)).get()) * MIB;
         let read = bytes(self.read_mib_per_sec);
         let write = bytes(self.write_mib_per_sec);
+        let iops = |limit: Option<u32>| limit.map_or_else(|| "max".into(), |iops| iops.to_string());
         let limits = format!(
             "{} rbps={read} wbps={write} riops={} wiops={}",
-            self.device, self.read_iops, self.write_iops
+            self.device,
+            iops(self.read_iops),
+            iops(self.write_iops)
         );
-        // io.max updates one device entry at a time, including on restart.
+        // Update both directions explicitly so dropping a setting clears the
+        // previous ceiling, including when the node reuses its cgroup.
         fs::write(group.join("io.max"), &limits).map_err(|error| {
             io::Error::other(format!(
                 "could not set {}/io.max for sandbox device {}: {error}",
@@ -715,8 +720,8 @@ mod tests {
             bandwidth_mib_per_sec: NonZeroU32::new(500).unwrap(),
             read_mib_per_sec: None,
             write_mib_per_sec: None,
-            read_iops: 1_500,
-            write_iops: 1_500,
+            read_iops: None,
+            write_iops: None,
             burst_credit_mib: 3_072,
             peak_mib_per_sec: None,
             ops_per_sec: None,
@@ -765,6 +770,37 @@ mod tests {
     }
 
     #[test]
+    fn physical_iops_limits_can_be_set_and_cleared_independently() {
+        let directory = tempfile::tempdir().unwrap();
+        let rate = disk_budget().bandwidth_mib_per_sec;
+        let mut volume = VolumeIo {
+            device: "8:0".into(),
+            read_mib_per_sec: rate,
+            write_mib_per_sec: rate,
+            read_iops: Some(4_000),
+            write_iops: Some(2_000),
+        };
+        let limits = || fs::read_to_string(directory.path().join("io.max")).unwrap();
+        volume.set_bandwidth(directory.path(), None).unwrap();
+        assert_eq!(
+            limits(),
+            "8:0 rbps=524288000 wbps=524288000 riops=4000 wiops=2000"
+        );
+        volume.read_iops = None;
+        volume.set_bandwidth(directory.path(), None).unwrap();
+        assert_eq!(
+            limits(),
+            "8:0 rbps=524288000 wbps=524288000 riops=max wiops=2000"
+        );
+        volume.write_iops = None;
+        volume.set_bandwidth(directory.path(), None).unwrap();
+        assert_eq!(
+            limits(),
+            "8:0 rbps=524288000 wbps=524288000 riops=max wiops=max"
+        );
+    }
+
+    #[test]
     #[ignore = "requires root and a writable cgroup v2 hierarchy"]
     fn physical_iops_limit_is_shared_by_siblings_in_each_direction() {
         use std::process::Command;
@@ -773,12 +809,12 @@ mod tests {
         let cgroups = Path::new(CGROUP_MOUNT);
         let parent = cgroups.join(format!("paperplanes-io-test-{}", Uuid::new_v4()));
         let budget = disk_budget();
-        let volume = VolumeIo {
+        let mut volume = VolumeIo {
             device: volume_device(data.path()).unwrap(),
             read_mib_per_sec: budget.bandwidth_mib_per_sec,
             write_mib_per_sec: budget.bandwidth_mib_per_sec,
-            read_iops: 200,
-            write_iops: 200,
+            read_iops: Some(200),
+            write_iops: Some(200),
         };
         fs::write(cgroups.join("cgroup.subtree_control"), "+io").unwrap();
         fs::create_dir(&parent).unwrap();
@@ -844,6 +880,11 @@ mod tests {
                     "{mode} IOPS cap was not shared: {first:?}, {second:?}"
                 );
             }
+            volume.read_iops = None;
+            volume.write_iops = None;
+            // On the same live cgroup, removing the settings must clear both
+            // operation caps while retaining a bandwidth ceiling.
+            volume.set_bandwidth(&parent, NonZeroU32::new(100)).unwrap();
         });
         for index in 0..4 {
             let group = parent.join(index.to_string());

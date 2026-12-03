@@ -197,13 +197,16 @@ separately.
 On a volume with a combined throughput limit, set
 `PP_NODE_DISK_READ_MIB_PER_SEC` and `PP_NODE_DISK_WRITE_MIB_PER_SEC`
 (`--disk-read-mib-per-sec` and `--disk-write-mib-per-sec`) so their sum
-fits the provisioned mixed throughput. The physical IOPS ceilings default to
-1,500 reads/s and 1,500 writes/s across the VMs. Set
+fits the provisioned mixed throughput. Physical IOPS ceilings are unset by
+default because usable IOPS depend on the volume and the workload's request
+sizes. To limit small requests across the VMs, set
 `PP_NODE_DISK_READ_IOPS` and `PP_NODE_DISK_WRITE_IOPS`
-(`--disk-read-iops` and `--disk-write-iops`) for the volume's mixed IOPS
-capacity. The physical limits cover small requests independently of the
-optional guest operation budget. Leave headroom under both provisioned
-limits for staging and snapshot copies.
+(`--disk-read-iops` and `--disk-write-iops`) from the volume's provisioned
+IOPS and the observed read/write mix. When both directions share a provisioned
+IOPS budget, choose ceilings whose sum leaves headroom for staging and snapshot
+copies. Measure device operations on the host using `io.stat` for the VM
+cgroups or the device's completed read and write counters. The physical
+ceilings operate independently of the optional guest block operation budget.
 
 Mount XFS or ext4 on a dedicated direct block device or a partition on it.
 Node startup fails when it cannot resolve or configure the device, including
