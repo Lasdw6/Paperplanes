@@ -8,8 +8,8 @@ mod warm;
 
 use self::{
     host::{
-        CGROUP_PARENT, DiskRateLimit, LaunchCredits, MIB, VolumeIo, available_disk_mib,
-        available_memory_mib, cgroup_limits, check_capacity, memory_mib,
+        CGROUP_PARENT, DiskRateLimit, LaunchCredits, MIB, TEMPLATE_CGROUP_PARENT, VolumeIo,
+        available_disk_mib, available_memory_mib, cgroup_limits, check_capacity, memory_mib,
     },
     network::{HostNetwork, Network, NetworkPool, NetworkSetups, output},
     socket::{
@@ -113,6 +113,7 @@ struct Machine {
     removing: AtomicBool,
     clone_pending: AtomicBool,
     spawned: AtomicBool,
+    template: bool,
     warm_profile: Option<String>,
     updated_disk_rate_limit: Mutex<Option<DiskRateLimit>>,
 }
@@ -342,8 +343,10 @@ impl Firecracker {
                     .div_ceil(MIB);
             }
         }
+        let template = internal && snapshot.is_none();
         let disk_rate_limit = match snapshot {
             Some(SnapshotFiles::Manual(_, limit)) => limit,
+            None if template => Some(DiskRateLimit::TEMPLATE),
             _ => Some(self.disk_rate_limit(config, u32::MAX)),
         };
         let directory = self.instances().join(id.to_string());
@@ -411,6 +414,7 @@ impl Firecracker {
             removing: AtomicBool::new(false),
             spawned: AtomicBool::new(false),
             clone_pending: AtomicBool::new(warm_profile.is_some()),
+            template,
             warm_profile,
             updated_disk_rate_limit: Mutex::new(None),
         });
@@ -561,7 +565,8 @@ impl Firecracker {
                     return Ok(());
                 }
                 let dir = self.instances().join(id.to_string());
-                host::remove_cgroup(id).map_err(driver_error)?;
+                host::remove_cgroup(CGROUP_PARENT, id).map_err(driver_error)?;
+                host::remove_cgroup(TEMPLATE_CGROUP_PARENT, id).map_err(driver_error)?;
                 return remove_jail(&dir, id, Some(&self.host_network)).map_err(driver_error);
             }
             result => result?,
@@ -593,7 +598,7 @@ impl Firecracker {
             if stop {
                 machine.terminate()?;
             } else {
-                host::remove_cgroup(machine.record.id)?;
+                host::remove_cgroup(machine.cgroup_parent(), machine.record.id)?;
             }
             if machine.network_started.load(Ordering::Relaxed) {
                 machine.record.network.remove(&self.host_network)?;
@@ -675,7 +680,7 @@ impl Firecracker {
                 "--cgroup-version",
                 "2",
                 "--parent-cgroup",
-                CGROUP_PARENT,
+                machine.cgroup_parent(),
             ]);
         for limit in limits {
             command.arg("--cgroup").arg(limit);
@@ -714,11 +719,13 @@ impl Firecracker {
             let _ready = CreatePhase::begin(machine.record.id, "jailer_api_ready");
             machine.wait_api(check)?;
         }
-        if let Err(error) = self.volume_io.set_peak(
-            machine.record.id,
-            &machine.record.config.resources,
-            &self.limits.disk_budget,
-        ) {
+        if !machine.template
+            && let Err(error) = self.volume_io.set_peak(
+                machine.record.id,
+                &machine.record.config.resources,
+                &self.limits.disk_budget,
+            )
+        {
             machine.terminate()?;
             return Err(error);
         }
@@ -888,7 +895,7 @@ impl Vmm for Firecracker {
                 .transpose()
                 .map_err(driver_error)?;
             let _boot = CreatePhase::begin(id, "firecracker_boot");
-            if !machine.internal.load(Ordering::Acquire) {
+            if !machine.template && !machine.internal.load(Ordering::Acquire) {
                 let limit = self
                     .launch_disk_rate_limit(&machine.record.config)
                     .map_err(driver_error)?;
@@ -1001,7 +1008,8 @@ impl Vmm for Firecracker {
 
     fn guest(&self, id: Uuid, mut request: Request) -> Result<Reply, VmmError> {
         let machine = self.machine(id)?;
-        if machine.internal.load(Ordering::Acquire)
+        if machine.template
+            || machine.internal.load(Ordering::Acquire)
             || machine.clone_pending.load(Ordering::Acquire)
             || machine.removing.load(Ordering::Acquire)
         {
@@ -1258,6 +1266,8 @@ impl Firecracker {
     }
 
     fn grant_disk_credits(&self, requested: u32, exact: bool) -> io::Result<u32> {
+        // Keep the shared guard local to accounting. Each VM applies the
+        // result separately, including when its Firecracker API stalls.
         let mut credits = self.launch_credits.lock().map_err(lock_io_error)?;
         Ok(credits.grant(requested, exact, Instant::now()))
     }
@@ -1270,6 +1280,14 @@ impl Firecracker {
 }
 
 impl Machine {
+    fn cgroup_parent(&self) -> &'static str {
+        if self.template {
+            TEMPLATE_CGROUP_PARENT
+        } else {
+            CGROUP_PARENT
+        }
+    }
+
     fn disk_rate_limit(&self) -> io::Result<DiskRateLimit> {
         Ok(self
             .saved_disk_rate_limit()?
@@ -1348,7 +1366,7 @@ impl Machine {
 
     fn terminate(&self) -> io::Result<()> {
         self.terminate_process()?;
-        host::remove_cgroup(self.record.id)
+        host::remove_cgroup(self.cgroup_parent(), self.record.id)
     }
 
     fn terminate_process(&self) -> io::Result<()> {
@@ -1471,7 +1489,7 @@ impl Machine {
         if notify_ready {
             boot_args.push("PP_NOTIFY_READY=1".into());
         }
-        if self.internal.load(Ordering::Acquire) {
+        if self.template {
             boot_args.push("PP_CLONE_TEMPLATE=1".into());
         }
         if digest.is_some() {
@@ -1911,10 +1929,17 @@ fn network_pool_target(
 fn reconcile(host_network: &HostNetwork, instances: &Path, snapshots: &Path) -> io::Result<()> {
     // Before the node starts accepting requests, kill any VM from the previous
     // daemon, even one whose jailer joined its cgroup before create returned.
-    for entry in fs::read_dir(host::cgroup_root())? {
-        let entry = entry?;
-        if let Ok(id) = entry.file_name().to_string_lossy().parse::<Uuid>() {
-            host::remove_cgroup(id)?;
+    for parent in [CGROUP_PARENT, TEMPLATE_CGROUP_PARENT] {
+        let entries = match fs::read_dir(host::cgroup_parent(parent)) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
+        for entry in entries {
+            let entry = entry?;
+            if let Ok(id) = entry.file_name().to_string_lossy().parse::<Uuid>() {
+                host::remove_cgroup(parent, id)?;
+            }
         }
     }
     host_network.remove_orphans()?;
@@ -2050,6 +2075,7 @@ mod tests {
             removing: AtomicBool::new(false),
             clone_pending: AtomicBool::new(false),
             spawned: AtomicBool::new(true),
+            template: false,
             warm_profile: None,
             updated_disk_rate_limit: Mutex::new(None),
         };

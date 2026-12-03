@@ -185,10 +185,58 @@ fn disk_credits_burst_then_return_to_the_sustained_share() {
     let id = Uuid::new_v4();
     vmm.create(id, &config).unwrap();
     vmm.start(id).unwrap();
+    assert_disk_burst_and_sustained_share(&vmm, id);
+    vmm.delete(id).unwrap();
+}
+
+#[test]
+#[ignore = "requires Firecracker, KVM and an isolated root-owned test fixture"]
+fn adopted_clone_uses_customer_disk_budget_after_the_template_probe() {
+    let fixture = Fixture::from_env();
+    let vmm = fixture.open_with_disk_limits(4, Some(12_000));
+    let (mut profile, mut config) = profile_and_config(&vmm);
+    // The two warm-clone drives split this sustained rate. Writes to the
+    // private upper drive should settle near 125 MiB/s.
+    config.resources.disk_mb = NonZeroU32::new(4_096).unwrap();
+    config.resources.disk_io = Some(pp_profile::DiskIo {
+        bandwidth_mib_per_sec: NonZeroU32::new(250),
+        peak_mib_per_sec: NonZeroU32::new(300),
+        ..pp_profile::DiskIo::default()
+    });
+    profile.resources = config.resources.clone();
+    profile.start = StartMode::Warm {
+        pool_size: Some(1),
+        warmup: vec![vec!["node".into(), "-v".into()]],
+    };
+    vmm.prepare_warm_profiles(std::slice::from_ref(&profile))
+        .unwrap();
+    let slot = vmm.warm.slot(&profile.id).unwrap();
+    let pooled = {
+        let cache = slot.cache.lock().unwrap();
+        assert!(cache.base.as_ref().unwrap().probed_node);
+        cache.pool[0]
+    };
+    let limits = cgroup_root().join(pooled.to_string()).join("io.max");
+    let before = fs::read_to_string(&limits).unwrap();
+    assert!(before.contains("rbps=314572800 wbps=314572800"));
+    let id = start(&vmm, &profile, &config);
+    let machine = vmm.machine(id).unwrap();
+    assert_eq!(machine.record.id, pooled);
+    assert_eq!(fs::read_to_string(limits).unwrap(), before);
+    assert_eq!(
+        machine.disk_rate_limit().unwrap().refillable_credit_mib,
+        3_072
+    );
+    assert_disk_burst_and_sustained_share(&vmm, id);
+    vmm.delete(id).unwrap();
+    vmm.shutdown_warm_pool().unwrap();
+}
+
+fn assert_disk_burst_and_sustained_share(vmm: &Firecracker, id: Uuid) {
     // Keep the virtio queue busy with concurrent direct writes. Reuse the
     // same 2 GiB of extents and use one flush after the measured windows.
     let output = exec_with_timeout(
-        &vmm,
+        vmm,
         id,
         r#"
             write_window() {
@@ -208,7 +256,6 @@ fn disk_credits_burst_then_return_to_the_sustained_share() {
         "#,
         165_000,
     );
-    vmm.delete(id).unwrap();
     let rates = output
         .lines()
         .map(|line| 2_048.0 * 1e9 / line.parse::<f64>().unwrap())

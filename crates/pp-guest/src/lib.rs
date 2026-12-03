@@ -14,6 +14,11 @@ pub const DEFAULT_EXEC_TIMEOUT_MS: u32 = 30_000;
 pub const MAX_EXEC_TIMEOUT_MS: u32 = 300_000;
 pub const MAX_FRAME: usize = 2 * 1024 * 1024;
 
+/// The only command the private clone template accepts before reseeding.
+pub fn is_template_probe(argv: &[String]) -> bool {
+    argv == ["node", "-v"]
+}
+
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum Request {

@@ -120,6 +120,7 @@ struct Base {
     snapshot: Snapshot,
     directory: PathBuf,
     signature: Signature,
+    probed_node: bool,
 }
 
 #[derive(PartialEq)]
@@ -194,7 +195,8 @@ impl WarmStarts {
         let mut cache = slot.cache.lock().map_err(lock_error)?;
         check.check()?;
         cache.last_launch_or_eviction = Some(Instant::now());
-        let base = self.base(vmm, id, &config, &mut cache, check)?;
+        let probe_node = uses_template_probe(warmup);
+        let base = self.base(vmm, id, &config, &mut cache, probe_node, check)?;
         check.check()?;
         let adopted = cache.adopt(id, &vmm.machines, check)?;
         drop(cache);
@@ -232,17 +234,29 @@ impl WarmStarts {
             initialize(&machine, id, check)?;
             {
                 let _warmup = CreatePhase::begin(id, "clone_warmup");
-                run_warmup(&machine, warmup, check)?;
+                if !(probe_node && base.probed_node) {
+                    run_warmup(&machine, warmup, check)?;
+                }
             }
             // Drain initialization and warmup writes before granting credits
             // to the sandbox. Older agents only support this RPC on templates.
-            let timeout = check.io_timeout(machine.readiness_timeout())?;
-            let limit = match machine.guest(Request::PrepareClone, timeout, None)? {
-                Reply::ClonePrepared => vmm.launch_disk_rate_limit(&config)?,
+            let flushed = {
+                let _flush = CreatePhase::begin(id, "clone_flush");
+                let timeout = check.io_timeout(machine.readiness_timeout())?;
+                machine.guest(Request::PrepareClone, timeout, None)?
+            };
+            let limit = match flushed {
+                Reply::ClonePrepared => {
+                    let _grant = CreatePhase::begin(id, "clone_credit_grant");
+                    vmm.launch_disk_rate_limit(&config)?
+                }
                 Reply::Invalid => vmm.disk_rate_limit(&config, 0),
                 _ => return Err(io::Error::other("guest could not flush clone writes")),
             };
-            machine.update_disk_rate_limit(limit, true, check)?;
+            {
+                let _patch = CreatePhase::begin(id, "clone_disk_limit");
+                machine.update_disk_rate_limit(limit, true, check)?;
+            }
             {
                 let _egress = CreatePhase::begin(id, "clone_egress");
                 machine
@@ -272,13 +286,13 @@ impl WarmStarts {
         // Capture the bases first so a large pool cannot prevent another
         // profile's template from being built during startup.
         for profile in profiles {
-            let StartMode::Warm { pool_size, .. } = &profile.start else {
+            let StartMode::Warm { pool_size, warmup } = &profile.start else {
                 continue;
             };
             let target = pool_size
                 .map_or(profile.admission.max_per_node.get(), u32::from)
                 .min(u32::from(MAX_SLOTS)) as usize;
-            match self.prepare_profile(vmm, profile) {
+            match self.prepare_profile(vmm, profile, uses_template_probe(warmup)) {
                 Ok(slot) if target > 0 => pools.push(PoolProfile {
                     id: profile.id.clone(),
                     slot,
@@ -359,6 +373,7 @@ impl WarmStarts {
         &self,
         vmm: &Firecracker,
         profile: &Profile,
+        probe_node: bool,
     ) -> Result<Arc<ProfileSlot>, VmmError> {
         profile
             .validate()
@@ -378,6 +393,7 @@ impl WarmStarts {
                 Uuid::new_v4(),
                 &config,
                 &mut cache,
+                probe_node,
                 CreateCheck::default(),
             )?;
         }
@@ -420,6 +436,7 @@ impl WarmStarts {
         id: Uuid,
         config: &MachineConfig,
         cache: &mut ProfileCache,
+        probe_node: bool,
         check: CreateCheck<'_>,
     ) -> Result<Arc<Base>, VmmError> {
         if config.image.agent_protocol < pp_guest::CLONE_PROTOCOL {
@@ -443,22 +460,25 @@ impl WarmStarts {
         // A request builds its temporary VM under the same ID as its reservation.
         // The clone can use that ID only after the template jail has been removed.
         vmm.allocate(id, &template, None, true)?;
-        let result = capture(vmm, id, &self.directory, check).and_then(|snapshot| {
-            let base = Arc::new(Base {
-                config: config.clone(),
-                directory: self.directory.join(snapshot.id.to_string()),
-                snapshot,
-                signature,
-            });
-            for name in [MEMORY, VM_STATE] {
-                let path = base.directory.join(name);
-                chown(&path, Some(0), Some(0)).map_err(driver_error)?;
-                fs::set_permissions(path, fs::Permissions::from_mode(0o444))
-                    .map_err(driver_error)?;
-            }
-            vmm.verify_snapshot(&base.directory, &base.snapshot)?;
-            Ok(base)
-        });
+        let result = capture(vmm, id, &self.directory, probe_node, check).and_then(
+            |(snapshot, probed_node)| {
+                let base = Arc::new(Base {
+                    config: config.clone(),
+                    directory: self.directory.join(snapshot.id.to_string()),
+                    snapshot,
+                    signature,
+                    probed_node,
+                });
+                for name in [MEMORY, VM_STATE] {
+                    let path = base.directory.join(name);
+                    chown(&path, Some(0), Some(0)).map_err(driver_error)?;
+                    fs::set_permissions(path, fs::Permissions::from_mode(0o444))
+                        .map_err(driver_error)?;
+                }
+                vmm.verify_snapshot(&base.directory, &base.snapshot)?;
+                Ok(base)
+            },
+        );
         let cleanup = vmm.delete(id);
         let base = match (result, cleanup) {
             (Ok(base), Ok(())) => base,
@@ -552,10 +572,32 @@ fn capture(
     vmm: &Firecracker,
     id: Uuid,
     directory: &Path,
+    probe_node: bool,
     check: CreateCheck<'_>,
-) -> Result<Snapshot, VmmError> {
+) -> Result<(Snapshot, bool), VmmError> {
     vmm.start_checked(id, check)?;
     let machine = vmm.machine(id)?;
+    let probed_node = if probe_node {
+        let _probe = CreatePhase::begin(id, "template_node_probe");
+        let timeout = check
+            .io_timeout(Duration::from_secs(5))
+            .map_err(driver_error)?;
+        let request = Request::exec(pp_api::ExecRequest {
+            argv: vec!["node".into(), "-v".into()],
+            timeout_ms: Some(4_000),
+        });
+        match machine
+            .guest(request, timeout, None)
+            .map_err(driver_error)?
+        {
+            Reply::Exec(reply) if reply.result.exit_code == 0 => true,
+            // Existing guest images accept Exec only after clone initialization.
+            Reply::Invalid => false,
+            _ => return Err(VmmError::Driver("template Node probe failed".into())),
+        }
+    } else {
+        false
+    };
     let timeout = check
         .io_timeout(Duration::from_secs(5))
         .map_err(driver_error)?;
@@ -570,8 +612,18 @@ fn capture(
             ));
         }
     }
+    // The snapshot is also used by clones with per-clone warmup and by older
+    // guests. Never carry the private template's I/O budget into those VMs.
+    let limit = vmm.disk_rate_limit(&machine.record.config, u32::MAX);
+    machine
+        .update_disk_rate_limit(limit, true, check)
+        .map_err(driver_error)?;
     vmm.pause_checked(id, check)?;
-    vmm.capture_snapshot(id, directory, check)
+    Ok((vmm.capture_snapshot(id, directory, check)?, probed_node))
+}
+
+fn uses_template_probe(warmup: &[Vec<String>]) -> bool {
+    matches!(warmup, [argv] if pp_guest::is_template_probe(argv))
 }
 
 fn run_warmup(machine: &Machine, warmup: &[Vec<String>], check: CreateCheck<'_>) -> io::Result<()> {
@@ -655,6 +707,19 @@ mod tests {
     };
 
     #[test]
+    fn only_the_standalone_node_version_probe_can_run_before_clone_init() {
+        let probe = vec!["node".to_owned(), "-v".to_owned()];
+        assert!(uses_template_probe(std::slice::from_ref(&probe)));
+        assert!(!uses_template_probe(&[probe.clone(), probe]));
+        assert!(!uses_template_probe(&[vec![
+            "node".into(),
+            "-e".into(),
+            "console.log(process.env)".into(),
+        ]]));
+        assert!(!uses_template_probe(&[]));
+    }
+
+    #[test]
     fn clone_initialization_rejects_legacy_and_failure_replies() {
         for reply in [
             Reply::Ok,
@@ -729,6 +794,7 @@ mod tests {
             removing: AtomicBool::new(false),
             clone_pending: AtomicBool::new(true),
             spawned: AtomicBool::new(true),
+            template: false,
             warm_profile: Some("agent".into()),
             updated_disk_rate_limit: Mutex::new(None),
         })

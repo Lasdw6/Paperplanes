@@ -225,6 +225,13 @@ fn listen(template: bool, ack: Option<UnixStream>) -> io::Result<()> {
                 match request {
                     Request::Health => Reply::Ok,
                     Request::PrepareClone => flush_clone_root().unwrap_or(Reply::Failed),
+                    Request::Exec {
+                        argv, timeout_ms, ..
+                    } if pp_guest::is_template_probe(&argv) => {
+                        exec(ExecRequest { argv, timeout_ms }, accepted, false)
+                            .map(Reply::Exec)
+                            .unwrap_or(Reply::Failed)
+                    }
                     Request::InitializeClone {
                         machine_id,
                         seed,

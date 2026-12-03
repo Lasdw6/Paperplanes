@@ -263,7 +263,8 @@ guest buckets when the launch allowance can cover their saved credit
 capacity. Otherwise, they use the current pacing buckets. Warm clones
 receive their own credit grant after the guest flushes its initialization
 and warmup writes. Older agents that cannot flush after initialization use
-pacing buckets. Physical ceilings apply throughout restore and warmup.
+pacing buckets. Physical ceilings apply throughout clone restore and
+per-clone warmup. Private templates have their own startup I/O budget.
 
 ### Profiles, images, and snapshots
 
@@ -309,10 +310,14 @@ initialization fails. Each clone uses a separate network namespace and a
 unique host-side address. The guest-side address and MAC are local to
 that namespace.
 
-Configured warmup commands run on each initialized clone while egress is
-still blocked. Custom profiles can set <code>start.warmup</code> to an
-ordered array of argument arrays. Each command has 30 seconds and must
-exit successfully. The node then applies the workload's egress rules.
+The bundled standalone <code>node -v</code> probe runs on the private
+template before capture on supported guest images. This warms the guest's
+file cache before clones enter the pool. Older images run the probe after
+clone initialization. Custom profiles can set <code>start.warmup</code>
+to an ordered array of argument arrays. Other commands run on each
+initialized clone while egress is blocked. Each per-clone command has
+30 seconds and must exit successfully. The node then applies the
+workload's egress rules.
 It rebuilds templates when the node restarts or the image, kernel, or
 workload definition changes. [Firecracker snapshot security](https://github.com/firecracker-microvm/firecracker/blob/v1.14.1/docs/snapshotting/snapshot-support.md#snapshot-security-and-uniqueness)
 
