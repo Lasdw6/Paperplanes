@@ -84,6 +84,8 @@ impl HostNetwork {
     }
 
     pub(super) fn install(&self) -> io::Result<()> {
+        // External replies arrive addressed to the host's NAT IP. Reject
+        // direct transit traffic before it can recreate a freed slot's tuples.
         self.nft(&format!(
             r#"
 table inet {HOST_TABLE} {{
@@ -92,6 +94,16 @@ table inet {HOST_TABLE} {{
     }}
     set links {{
         type ifname . ipv4_addr
+    }}
+    chain prerouting {{
+        type filter hook prerouting priority raw; policy accept;
+        ip daddr {SLOT_RANGE} drop
+        iifname . ip saddr @links accept
+        ip saddr {SLOT_RANGE} drop
+    }}
+    chain output {{
+        type filter hook output priority raw; policy accept;
+        ip daddr {SLOT_RANGE} drop
     }}
     chain input {{
         type filter hook input priority -10; policy accept;
