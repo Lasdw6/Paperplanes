@@ -1,7 +1,7 @@
 use pp_api::{ExecRequest, ExecResult};
 use pp_guest::{
-    ExecReply, ExecTimings, FileData, MAX_EXEC_OUTPUT, MAX_FILE_BYTES, PORT, READY_PORT, Reply,
-    Request, exec_timeout,
+    ExecReply, ExecTimings, ExecVmCounters, FileData, MAX_EXEC_OUTPUT, MAX_FILE_BYTES, PORT,
+    READY_PORT, Reply, Request, exec_timeout,
 };
 use std::{
     ffi::CString,
@@ -303,7 +303,11 @@ fn enable_guest_gro() -> io::Result<()> {
 fn handle(request: Request, accepted: Instant) -> Reply {
     let result = match request {
         Request::Health => Ok(Reply::Ok),
-        Request::Exec(request) => exec(request, accepted).map(Reply::Exec),
+        Request::Exec {
+            argv,
+            timeout_ms,
+            vm_stats,
+        } => exec(ExecRequest { argv, timeout_ms }, accepted, vm_stats).map(Reply::Exec),
         Request::Read { path } => read(&path).map(|bytes| Reply::File(FileData::encode(&bytes))),
         Request::Write { path, data } => data
             .decode()
@@ -644,14 +648,15 @@ fn write(path: &str, bytes: &[u8]) -> io::Result<()> {
     file.sync_all()
 }
 
-fn exec(request: ExecRequest, accepted: Instant) -> io::Result<ExecReply> {
+fn exec(request: ExecRequest, accepted: Instant, vm_stats: bool) -> io::Result<ExecReply> {
     let received = Instant::now();
     let io_before = GuestIo::sample();
     let (program, args) = request
         .argv
         .split_first()
         .ok_or(io::ErrorKind::InvalidInput)?;
-    let timeout = Duration::from_millis(exec_timeout(&request).into());
+    let timeout = Duration::from_millis(exec_timeout(request.timeout_ms).into());
+    let vm_before = if vm_stats { GuestVm::sample() } else { None };
     let mut child = match Command::new(program)
         .args(args)
         .env_clear()
@@ -682,6 +687,7 @@ fn exec(request: ExecRequest, accepted: Instant) -> io::Result<ExecReply> {
                     },
                     stdout: String::new(),
                     stderr: error.to_string(),
+                    guest_oom_kills: None,
                 },
                 timings: None,
             });
@@ -720,12 +726,17 @@ fn exec(request: ExecRequest, accepted: Instant) -> io::Result<ExecReply> {
     }
     let exited = Instant::now();
     let io_after = GuestIo::sample();
-    let delta = |before: Option<u64>, after: Option<u64>| after?.checked_sub(before?);
+    let vm = vm_before.and_then(|before| Some((before, GuestVm::sample()?)));
+    let guest_oom_kills = vm
+        .as_ref()
+        .and_then(|(before, after)| delta(before.oom_kill, after.oom_kill))
+        .filter(|&count| count > 0);
     Ok(ExecReply {
         result: ExecResult {
             exit_code: result?.unwrap_or(124),
             stdout: String::from_utf8_lossy(&stdout.bytes).into_owned(),
             stderr: String::from_utf8_lossy(&stderr.bytes).into_owned(),
+            guest_oom_kills,
         },
         timings: Some(ExecTimings {
             receive_us: received.duration_since(accepted).as_micros() as u64,
@@ -735,8 +746,97 @@ fn exec(request: ExecRequest, accepted: Instant) -> io::Result<ExecReply> {
             write_bytes: delta(io_before.write_bytes, io_after.write_bytes),
             rx_bytes: delta(io_before.rx_bytes, io_after.rx_bytes),
             tx_bytes: delta(io_before.tx_bytes, io_after.tx_bytes),
+            vm: vm.map(|(before, after)| Box::new(before.delta(after))),
         }),
     })
+}
+
+fn delta(before: Option<u64>, after: Option<u64>) -> Option<u64> {
+    after?.checked_sub(before?)
+}
+
+#[derive(Default)]
+struct GuestVm {
+    oom_kill: Option<u64>,
+    stats: ExecVmCounters,
+}
+
+impl GuestVm {
+    fn sample() -> Option<Self> {
+        let contents = fs::read_to_string("/proc/vmstat").ok()?;
+        Some(Self::parse(&contents))
+    }
+
+    fn parse(contents: &str) -> Self {
+        let mut vm = Self::default();
+        for line in contents.lines() {
+            let Some((key, value)) = line.split_once(' ') else {
+                continue;
+            };
+            let counter = match key {
+                "oom_kill" => &mut vm.oom_kill,
+                "pgmajfault" => &mut vm.stats.major_faults,
+                "pgscan_direct" => &mut vm.stats.scanned_direct,
+                "pgscan_kswapd" => &mut vm.stats.scanned_kswapd,
+                "pgsteal_direct" => &mut vm.stats.reclaimed_direct,
+                "pgsteal_kswapd" => &mut vm.stats.reclaimed_kswapd,
+                _ => continue,
+            };
+            *counter = value.trim().parse().ok();
+        }
+        vm
+    }
+
+    fn delta(self, after: Self) -> ExecVmCounters {
+        ExecVmCounters {
+            major_faults: delta(self.stats.major_faults, after.stats.major_faults),
+            scanned_direct: delta(self.stats.scanned_direct, after.stats.scanned_direct),
+            scanned_kswapd: delta(self.stats.scanned_kswapd, after.stats.scanned_kswapd),
+            reclaimed_direct: delta(self.stats.reclaimed_direct, after.stats.reclaimed_direct),
+            reclaimed_kswapd: delta(self.stats.reclaimed_kswapd, after.stats.reclaimed_kswapd),
+        }
+    }
+}
+
+#[test]
+fn vmstat_preserves_unavailable_counters_and_distinguishes_oom_kills() {
+    let before = GuestVm::parse(
+        "oom_kill 2
+pgmajfault 4
+pgscan_direct 5
+pgscan_direct_throttle 100
+pgscan_kswapd 10
+pgsteal_direct 12
+",
+    );
+    let after = GuestVm::parse(
+        "oom_kill 3
+pgmajfault 4
+pgscan_direct 16
+pgscan_direct_throttle 200
+pgscan_kswapd 7
+pgsteal_direct invalid
+pgsteal_kswapd 19
+",
+    );
+    assert_eq!(delta(before.oom_kill, after.oom_kill), Some(1));
+    assert_eq!(
+        GuestVm::parse(
+            "oom_kill 0
+"
+        )
+        .oom_kill,
+        Some(0)
+    );
+    assert_eq!(GuestVm::parse("").oom_kill, None);
+    assert_eq!(
+        before.delta(after),
+        ExecVmCounters {
+            major_faults: Some(0),
+            scanned_direct: Some(11),
+            ..ExecVmCounters::default()
+        }
+    );
 }
 
 struct GuestIo {

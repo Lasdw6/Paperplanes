@@ -569,7 +569,7 @@ fn run_warmup(machine: &Machine, warmup: &[Vec<String>], check: CreateCheck<'_>)
     for (index, argv) in warmup.iter().enumerate() {
         let timeout_ms = pp_guest::DEFAULT_EXEC_TIMEOUT_MS;
         let timeout = check.io_timeout(Duration::from_millis(u64::from(timeout_ms) + 1_000))?;
-        let request = Request::Exec(pp_api::ExecRequest {
+        let request = Request::exec(pp_api::ExecRequest {
             argv: argv.clone(),
             timeout_ms: Some(timeout_ms),
         });

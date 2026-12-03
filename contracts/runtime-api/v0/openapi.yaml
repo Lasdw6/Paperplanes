@@ -902,6 +902,14 @@ components:
         exit_code:
           type: integer
           format: int32
+        guest_oom_kills:
+          type:
+          - integer
+          - 'null'
+          format: int64
+          description: Guest-reported OOM kills during this command. Omitted when diagnostics are off or no valid count is available.
+          maximum: 1000000
+          minimum: 1
         stderr:
           type: string
           description: UTF-8 output, with invalid bytes replaced.

@@ -88,6 +88,9 @@ pub struct ExecRequest {
     pub timeout_ms: Option<u32>,
 }
 
+/// Upper bound for a guest's reported count over a single exec.
+pub const MAX_GUEST_OOM_KILLS: u64 = 1_000_000;
+
 #[derive(Debug, Deserialize, Serialize, ToSchema)]
 pub struct ExecResult {
     pub exit_code: i32,
@@ -95,6 +98,29 @@ pub struct ExecResult {
     pub stdout: String,
     /// UTF-8 output, with invalid bytes replaced.
     pub stderr: String,
+    /// Guest-reported OOM kills during this command. Omitted when diagnostics are off or no valid count is available.
+    #[schema(minimum = 1, maximum = 1_000_000)]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_guest_oom_kills",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub guest_oom_kills: Option<u64>,
+}
+
+fn deserialize_guest_oom_kills<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<u64>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum GuestCount {
+        Count(u64),
+        Invalid(serde::de::IgnoredAny),
+    }
+    match GuestCount::deserialize(deserializer)? {
+        GuestCount::Count(count) if (1..=MAX_GUEST_OOM_KILLS).contains(&count) => Ok(Some(count)),
+        _ => Ok(None),
+    }
 }
 
 #[derive(Debug, Deserialize, Serialize, ToSchema)]
