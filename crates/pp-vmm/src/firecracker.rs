@@ -323,6 +323,7 @@ impl Firecracker {
         config: &MachineConfig,
         snapshot: Option<SnapshotFiles<'_>>,
         internal: bool,
+        cold_warm_profile: Option<&str>,
     ) -> Result<Arc<Machine>, VmmError> {
         let admission = CreatePhase::begin(id, "host_admit");
         for check in &config.readiness {
@@ -346,12 +347,13 @@ impl Firecracker {
             Some(SnapshotFiles::Manual(_, limit)) => limit,
             Some(SnapshotFiles::Template(..)) => Some(self.disk_rate_limit(config, 0)),
             None if internal => Some(DiskRateLimit::TEMPLATE),
+            None if cold_warm_profile.is_some() => Some(self.disk_rate_limit(config, 0)),
             _ => Some(self.disk_rate_limit(config, u32::MAX)),
         };
         let directory = self.instances().join(id.to_string());
         let warm_profile = match snapshot {
             Some(SnapshotFiles::Template(_, profile)) => Some(profile.to_owned()),
-            _ => None,
+            _ => cold_warm_profile.map(str::to_owned),
         };
 
         let (mut machines, (slot, network, prepared), waited) = loop {
@@ -873,7 +875,7 @@ impl Vmm for Firecracker {
     }
 
     fn create(&self, id: Uuid, config: &MachineConfig) -> Result<(), VmmError> {
-        self.allocate(id, config, None, false).map(drop)
+        self.allocate(id, config, None, false, None).map(drop)
     }
 
     fn start(&self, id: Uuid) -> Result<(), VmmError> {
@@ -890,7 +892,7 @@ impl Vmm for Firecracker {
                 .transpose()
                 .map_err(driver_error)?;
             let _boot = CreatePhase::begin(id, "firecracker_boot");
-            if !machine.internal.load(Ordering::Acquire) {
+            if !machine.awaiting_clone_init() {
                 let limit = self
                     .launch_disk_rate_limit(&machine.record.config)
                     .map_err(driver_error)?;
@@ -1216,7 +1218,7 @@ impl Firecracker {
         internal: bool,
         check: CreateCheck<'_>,
     ) -> Result<Arc<Machine>, VmmError> {
-        let machine = self.allocate(id, config, Some(files), internal)?;
+        let machine = self.allocate(id, config, Some(files), internal, None)?;
         let lifecycle = machine.lifecycle.lock().map_err(lock_error)?;
         let result = (|| -> io::Result<()> {
             self.spawn(&machine, check)?;
@@ -1473,7 +1475,7 @@ impl Machine {
         if notify_ready {
             boot_args.push("PP_NOTIFY_READY=1".into());
         }
-        if self.internal.load(Ordering::Acquire) {
+        if self.awaiting_clone_init() {
             boot_args.push("PP_CLONE_TEMPLATE=1".into());
         }
         if digest.is_some() {
@@ -1554,7 +1556,7 @@ impl Machine {
         &self,
         request: Request,
         timeout: Duration,
-        timing: Option<GuestTiming>,
+        timing: Option<GuestTiming<'_>>,
     ) -> io::Result<Reply> {
         guest(
             &self.root().join("run/guest.sock"),
@@ -1580,9 +1582,13 @@ impl Machine {
         Duration::from_millis(timeout_ms.into())
     }
 
+    fn awaiting_clone_init(&self) -> bool {
+        self.internal.load(Ordering::Acquire) || self.clone_pending.load(Ordering::Acquire)
+    }
+
     fn finish_boot(&self, ready: Option<GuestReady>, check: CreateCheck<'_>) -> io::Result<()> {
         let ready = self.wait_guest(ready, check).and_then(|()| {
-            if self.internal.load(Ordering::Acquire) {
+            if self.awaiting_clone_init() {
                 return Ok(());
             }
             self.sync_clock(check)

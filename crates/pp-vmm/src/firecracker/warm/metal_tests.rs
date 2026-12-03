@@ -155,6 +155,201 @@ fn start(vmm: &Firecracker, profile: &Profile, config: &MachineConfig) -> Uuid {
     id
 }
 
+#[test]
+#[ignore = "requires Firecracker, KVM and an isolated root-owned test fixture"]
+fn concurrent_pool_adoption_stress() {
+    fn count(name: &str, default: usize) -> usize {
+        env::var(name).map_or(default, |value| value.parse().unwrap())
+    }
+
+    let width = count("PP_WARM_POOL_TEST_WIDTH", 8);
+    let rounds = count("PP_WARM_POOL_TEST_ROUNDS", 200);
+    assert!((1..=32).contains(&width) && rounds > 0);
+    let fixture = Fixture::from_env();
+    let vmm = fixture.open_with_density(width as u32);
+    let (mut profile, mut config) = profile_and_config(&vmm);
+    profile.admission.max_per_node = NonZeroU32::new(width as u32).unwrap();
+    config.max_per_node = Some(profile.admission.max_per_node);
+    let StartMode::Warm { warmup, .. } = &profile.start else {
+        unreachable!()
+    };
+    let pool = PoolProfile {
+        id: profile.id.clone(),
+        slot: vmm.warm.prepare_profile(&vmm, &profile, false).unwrap(),
+        target: width,
+    };
+    let mut failures = 0;
+    let mut latencies = Vec::with_capacity(rounds * width);
+    for round in 1..=rounds {
+        for _ in 0..width {
+            assert!(refill_one(&vmm, &pool, false).unwrap(), "round {round}");
+        }
+        let pooled: HashSet<_> = pool
+            .slot
+            .cache
+            .lock()
+            .unwrap()
+            .pool
+            .iter()
+            .copied()
+            .collect();
+        let barrier = std::sync::Barrier::new(width);
+        let results = thread::scope(|scope| {
+            let jobs: Vec<_> = (0..width)
+                .map(|_| {
+                    scope.spawn(|| {
+                        let id = Uuid::new_v4();
+                        barrier.wait();
+                        let started = Instant::now();
+                        let result = vmm.start_warm(
+                            id,
+                            &profile.id,
+                            warmup,
+                            &config,
+                            CreateCheck::default(),
+                        );
+                        (id, started.elapsed(), result)
+                    })
+                })
+                .collect();
+            jobs.into_iter()
+                .map(|job| job.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+        for (id, elapsed, result) in results {
+            match result {
+                Ok(()) if pooled.contains(&vmm.machine(id).unwrap().record.id) => {
+                    latencies.push(elapsed);
+                }
+                Ok(()) => {
+                    failures += 1;
+                    eprintln!("round {round} sandbox {id} replaced its pooled clone ({elapsed:?})");
+                }
+                Err(error) => {
+                    failures += 1;
+                    eprintln!("round {round} sandbox {id} failed after {elapsed:?}: {error}");
+                }
+            }
+            vmm.delete(id).unwrap();
+        }
+        assert!(vmm.inventory().unwrap().is_empty());
+        if round % 10 == 0 {
+            println!("completed {round}/{rounds} rounds with {failures} failures");
+        }
+    }
+    latencies.sort_unstable();
+    if !latencies.is_empty() {
+        let percentile = |p: usize| latencies[(latencies.len() * p).div_ceil(100) - 1];
+        println!(
+            "burst create p50={:?} p95={:?} p99={:?}",
+            percentile(50),
+            percentile(95),
+            percentile(99)
+        );
+    }
+    assert_eq!(
+        failures,
+        0,
+        "{failures}/{} pooled clone failures",
+        rounds * width
+    );
+}
+
+#[test]
+#[ignore = "requires Firecracker, KVM and an isolated root-owned test fixture"]
+fn failed_guest_initialization_discards_clone_and_serves_create() {
+    let fixture = Fixture::from_env();
+    let vmm = fixture.open();
+    let (profile, config) = profile_and_config(&vmm);
+    let pool = PoolProfile {
+        id: profile.id.clone(),
+        slot: vmm.warm.prepare_profile(&vmm, &profile, false).unwrap(),
+        target: 2,
+    };
+    for replace_from_pool in [true, false] {
+        // Allow exactly one full grant, and refill slowly enough that a
+        // discarded VM receiving a grant would deprive its replacement.
+        let budget = DiskBudget {
+            burst_credit_mib: 1_536,
+            bandwidth_mib_per_sec: NonZeroU32::MIN,
+            ..vmm.limits.disk_budget
+        };
+        *vmm.launch_credits.lock().unwrap() = LaunchCredits::new(&budget, Instant::now());
+        if replace_from_pool {
+            assert!(refill_one(&vmm, &pool, false).unwrap());
+        }
+        let replacement = pool.slot.cache.lock().unwrap().pool.last().copied();
+        assert!(refill_one(&vmm, &pool, false).unwrap());
+        let poisoned = *pool.slot.cache.lock().unwrap().pool.last().unwrap();
+        let machine = vmm.machine(poisoned).unwrap();
+        machine
+            .api("PATCH", "/vm", json!({"state":"Resumed"}))
+            .unwrap();
+        let reply = retry(Duration::from_secs(3), Duration::from_millis(5), |_| {
+            machine.guest(
+                Request::InitializeClone {
+                    machine_id: "invalid".into(),
+                    seed: [7; 32],
+                    unix_ns: unix_time_ns()?,
+                    nonce: Some(Uuid::new_v4().simple().to_string()),
+                },
+                Duration::from_millis(250),
+                None,
+            )
+        })
+        .unwrap();
+        assert!(matches!(
+            reply,
+            Reply::CloneInitFailed(pp_guest::CloneInitStage::Identity)
+        ));
+        assert!(matches!(
+            vmm.guest(
+                poisoned,
+                Request::exec(pp_api::ExecRequest {
+                    argv: vec!["true".into()],
+                    timeout_ms: None,
+                })
+            ),
+            Err(VmmError::InvalidState { .. })
+        ));
+        assert!(!namespace_has_egress(&machine));
+        assert_eq!(machine.disk_rate_limit().unwrap().refillable_credit_mib, 0);
+        machine
+            .api("PATCH", "/vm", json!({"state":"Paused"}))
+            .unwrap();
+        let id = start(&vmm, &profile, &config);
+        assert!(!machine.directory.exists());
+        assert!(!machine.alive().unwrap());
+        assert!(!machine.record.network.path().exists());
+        assert!(!cgroup_root().join(poisoned.to_string()).exists());
+        let adopted = vmm.machine(id).unwrap();
+        assert_eq!(adopted.record.id, replacement.unwrap_or(id));
+        assert_eq!(
+            adopted.disk_rate_limit().unwrap().refillable_credit_mib,
+            3_072
+        );
+        assert!(namespace_has_egress(&adopted));
+        assert!(matches!(
+            adopted
+                .guest(
+                    Request::ConfirmClone {
+                        machine_id: id.simple().to_string()
+                    },
+                    Duration::from_millis(250),
+                    None,
+                )
+                .unwrap(),
+            Reply::Invalid
+        ));
+        assert_eq!(
+            exec(&vmm, id, "cat /etc/machine-id; cat /root/warmup-id"),
+            format!("{0}\n{0}\n", id.simple())
+        );
+        vmm.delete(id).unwrap();
+        assert!(vmm.inventory().unwrap().is_empty());
+    }
+}
+
 fn exec(vmm: &Firecracker, id: Uuid, command: &str) -> String {
     exec_with_timeout(vmm, id, command, 2_000)
 }
@@ -261,16 +456,23 @@ fn assert_disk_burst_and_sustained_share(vmm: &Firecracker, id: Uuid) {
         "#,
         165_000,
     );
-    let rates = output
+    let elapsed = output
         .lines()
-        .map(|line| 2_048.0 * 1e9 / line.parse::<f64>().unwrap())
+        .map(|line| line.parse::<u64>().unwrap())
         .collect::<Vec<_>>();
-    assert_eq!(rates.len(), 6);
+    assert_eq!(elapsed.len(), 6);
+    let rate =
+        |windows: &[u64]| 2_048.0 * windows.len() as f64 * 1e9 / windows.iter().sum::<u64>() as f64;
+    let rates = elapsed
+        .iter()
+        .map(|ns| rate(std::slice::from_ref(ns)))
+        .collect::<Vec<_>>();
+    let sustained = rate(&elapsed[2..]);
     println!("2 GiB write windows (MiB/s): {rates:.1?}");
     assert!(rates[0] > 175.0, "initial write should spend credits");
     assert!(
-        (110.0..=140.0).contains(&rates[5]),
-        "sustained writes should converge to 125 MiB/s"
+        (110.0..=140.0).contains(&sustained),
+        "sustained writes should converge to 125 MiB/s, measured {sustained:.1} MiB/s"
     );
 }
 

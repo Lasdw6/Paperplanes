@@ -120,6 +120,7 @@ struct Base {
     snapshot: Snapshot,
     directory: PathBuf,
     signature: Signature,
+    recoverable_init: bool,
 }
 
 #[derive(PartialEq)]
@@ -223,56 +224,46 @@ impl WarmStarts {
                 result => result?,
             }
         };
-        let _guest_ready = CreatePhase::begin(id, "guest_ready");
-        let _lifecycle = machine.lifecycle.lock().map_err(lock_error)?;
-        let initialized = (|| -> io::Result<()> {
-            if machine.removing.load(Ordering::Acquire) {
-                return Err(io::Error::other("clone was removed before initialization"));
-            }
-            initialize(&machine, id, check)?;
-            {
-                let _warmup = CreatePhase::begin(id, "clone_warmup");
-                run_warmup(&machine, warmup, check)?;
-            }
-            // Drain initialization and warmup writes before granting credits
-            // to the sandbox. Older agents only support this RPC on templates.
-            let flushed = {
-                let _flush = CreatePhase::begin(id, "clone_flush");
-                let timeout = check.io_timeout(machine.readiness_timeout())?;
-                machine.guest(
-                    Request::PrepareClone {
-                        prefetch_node: false,
-                    },
-                    timeout,
-                    None,
-                )?
-            };
-            let limit = match flushed {
-                Reply::ClonePrepared => {
-                    let _grant = CreatePhase::begin(id, "clone_credit_grant");
-                    vmm.launch_disk_rate_limit(&config)?
-                }
-                Reply::Invalid => vmm.disk_rate_limit(&config, 0),
-                _ => return Err(io::Error::other("guest could not flush clone writes")),
-            };
-            {
-                let _patch = CreatePhase::begin(id, "clone_disk_limit");
-                machine.update_disk_rate_limit(limit, true, check)?;
-            }
-            {
-                let _egress = CreatePhase::begin(id, "clone_egress");
-                machine
-                    .record
-                    .network
-                    .apply_egress(&vmm.host_network, &config.egress)?;
-            }
-            machine.clone_pending.store(false, Ordering::Release);
-            Ok(())
-        })();
-        if let Err(error) = initialized {
-            return Err(vmm.failed_create_locked(id, &machine, error));
+        let launch = CloneLaunch {
+            id,
+            warmup,
+            config: &config,
+            check,
+            recoverable_init: base.recoverable_init,
+        };
+        if launch.complete(vmm, &machine, true)?.is_none() {
+            return Ok(());
         }
-        Ok(())
+        check.check()?;
+        let replacement = {
+            let mut cache = slot.cache.lock().map_err(lock_error)?;
+            if cache
+                .base
+                .as_ref()
+                .is_some_and(|current| Arc::ptr_eq(current, &base))
+            {
+                cache.adopt(id, &vmm.machines, check)?
+            } else {
+                None
+            }
+        };
+        if let Some(replacement) = replacement {
+            CreatePhase::record(id, "warm_pool_replace", Duration::ZERO);
+            if launch.complete(vmm, &replacement, true)?.is_none() {
+                return Ok(());
+            }
+        }
+
+        check.check()?;
+        let _cold = CreatePhase::begin(id, "warm_cold_fallback");
+        let machine = vmm.allocate(id, &config, None, false, Some(profile))?;
+        if let Err(error) = vmm.start_checked(id, check) {
+            let _lifecycle = machine.lifecycle.lock().map_err(lock_error)?;
+            return Err(vmm.failed_create_locked(id, &machine, io::Error::other(error)));
+        }
+        launch
+            .complete(vmm, &machine, false)?
+            .map_or(Ok(()), |error| Err(driver_error(error)))
     }
 
     pub fn prepare_profiles(
@@ -461,23 +452,26 @@ impl WarmStarts {
         template.egress.allowlist.clear();
         // A request builds its temporary VM under the same ID as its reservation.
         // The clone can use that ID only after the template jail has been removed.
-        vmm.allocate(id, &template, None, true)?;
-        let result = capture(vmm, id, &self.directory, prefetch_node, check).and_then(|snapshot| {
-            let base = Arc::new(Base {
-                config: config.clone(),
-                directory: self.directory.join(snapshot.id.to_string()),
-                snapshot,
-                signature,
-            });
-            for name in [MEMORY, VM_STATE] {
-                let path = base.directory.join(name);
-                chown(&path, Some(0), Some(0)).map_err(driver_error)?;
-                fs::set_permissions(path, fs::Permissions::from_mode(0o444))
-                    .map_err(driver_error)?;
-            }
-            vmm.verify_snapshot(&base.directory, &base.snapshot)?;
-            Ok(base)
-        });
+        vmm.allocate(id, &template, None, true, None)?;
+        let result = capture(vmm, id, &self.directory, prefetch_node, check).and_then(
+            |(snapshot, recoverable_init)| {
+                let base = Arc::new(Base {
+                    config: config.clone(),
+                    directory: self.directory.join(snapshot.id.to_string()),
+                    snapshot,
+                    signature,
+                    recoverable_init,
+                });
+                for name in [MEMORY, VM_STATE] {
+                    let path = base.directory.join(name);
+                    chown(&path, Some(0), Some(0)).map_err(driver_error)?;
+                    fs::set_permissions(path, fs::Permissions::from_mode(0o444))
+                        .map_err(driver_error)?;
+                }
+                vmm.verify_snapshot(&base.directory, &base.snapshot)?;
+                Ok(base)
+            },
+        );
         let cleanup = vmm.delete(id);
         let base = match (result, cleanup) {
             (Ok(base), Ok(())) => base,
@@ -490,6 +484,86 @@ impl WarmStarts {
         };
         cache.base = Some(Arc::clone(&base));
         Ok(base)
+    }
+}
+
+struct CloneLaunch<'a> {
+    id: Uuid,
+    warmup: &'a [Vec<String>],
+    config: &'a MachineConfig,
+    check: CreateCheck<'a>,
+    recoverable_init: bool,
+}
+
+impl CloneLaunch<'_> {
+    fn complete(
+        &self,
+        vmm: &Firecracker,
+        machine: &Arc<Machine>,
+        resume: bool,
+    ) -> Result<Option<io::Error>, VmmError> {
+        let Self {
+            id,
+            warmup,
+            config,
+            check,
+            recoverable_init,
+        } = *self;
+        let _guest_ready = CreatePhase::begin(id, "guest_ready");
+        let _lifecycle = machine.lifecycle.lock().map_err(lock_error)?;
+        if machine.removing.load(Ordering::Acquire) {
+            return Err(VmmError::NotFound(id));
+        }
+        if let Err(error) = initialize(machine, id, check, resume, recoverable_init) {
+            tracing::warn!(sandbox = %id, clone = %machine.record.id, resume, %error, "discarding clone after initialization failure");
+            vmm.remove_locked(id, machine, true).map_err(|cleanup| {
+                VmmError::Driver(format!("{error}; cleanup failed: {cleanup}"))
+            })?;
+            return Ok(Some(error));
+        }
+        let result = (|| -> io::Result<()> {
+            {
+                let _warmup = CreatePhase::begin(id, "clone_warmup");
+                run_warmup(machine, warmup, check)?;
+            }
+            // Drain initialization and warmup writes before granting credits.
+            let flushed = {
+                let _flush = CreatePhase::begin(id, "clone_flush");
+                machine.guest(
+                    Request::PrepareClone {
+                        prefetch_node: false,
+                        recoverable_init: false,
+                    },
+                    check.io_timeout(machine.readiness_timeout())?,
+                    None,
+                )?
+            };
+            let limit = match flushed {
+                Reply::ClonePrepared => {
+                    let _grant = CreatePhase::begin(id, "clone_credit_grant");
+                    vmm.launch_disk_rate_limit(config)?
+                }
+                Reply::Invalid => vmm.disk_rate_limit(config, 0),
+                _ => return Err(io::Error::other("guest could not flush clone writes")),
+            };
+            {
+                let _patch = CreatePhase::begin(id, "clone_disk_limit");
+                machine.update_disk_rate_limit(limit, true, check)?;
+            }
+            {
+                let _egress = CreatePhase::begin(id, "clone_egress");
+                check.check().map_err(io::Error::other)?;
+                machine
+                    .record
+                    .network
+                    .apply_egress(&vmm.host_network, &config.egress)?;
+            }
+            machine.clone_pending.store(false, Ordering::Release);
+            Ok(())
+        })();
+        result
+            .map(|()| None)
+            .map_err(|error| vmm.failed_create_locked(id, machine, error))
     }
 }
 
@@ -573,23 +647,31 @@ fn capture(
     directory: &Path,
     prefetch_node: bool,
     check: CreateCheck<'_>,
-) -> Result<Snapshot, VmmError> {
+) -> Result<(Snapshot, bool), VmmError> {
     vmm.start_checked(id, check)?;
     let machine = vmm.machine(id)?;
     let timeout = check
         .io_timeout(Duration::from_secs(5))
         .map_err(driver_error)?;
-    match machine
-        .guest(Request::PrepareClone { prefetch_node }, timeout, None)
+    let recoverable_init = match machine
+        .guest(
+            Request::PrepareClone {
+                prefetch_node,
+                recoverable_init: true,
+            },
+            timeout,
+            None,
+        )
         .map_err(driver_error)?
     {
-        Reply::ClonePrepared => {}
+        Reply::ClonePrepared => false,
+        Reply::ClonePreparedWithRecovery => true,
         _ => {
             return Err(VmmError::Driver(
                 "guest did not prepare a clone template".into(),
             ));
         }
-    }
+    };
     // Clones initialize and warm up at workload rates. Launch credits are
     // charged and installed only after those writes have been flushed.
     let limit = vmm.disk_rate_limit(&machine.record.config, 0);
@@ -597,7 +679,10 @@ fn capture(
         .update_disk_rate_limit(limit, true, check)
         .map_err(driver_error)?;
     vmm.pause_checked(id, check)?;
-    vmm.capture_snapshot(id, directory, check)
+    Ok((
+        vmm.capture_snapshot(id, directory, check)?,
+        recoverable_init,
+    ))
 }
 
 fn prefetch_node(warmup: &[Vec<String>]) -> bool {
@@ -631,42 +716,107 @@ fn clone_identity(id: Uuid) -> io::Result<(String, [u8; 32])> {
     Ok((id.simple().to_string(), seed))
 }
 
-fn initialize(machine: &Machine, id: Uuid, check: CreateCheck<'_>) -> io::Result<()> {
+fn initialize(
+    machine: &Machine,
+    id: Uuid,
+    check: CreateCheck<'_>,
+    resume: bool,
+    recoverable: bool,
+) -> io::Result<()> {
     let (machine_id, seed) = clone_identity(id)?;
-    {
+    if resume {
         let _resume = CreatePhase::begin(id, "warm_resume");
         machine.api_checked("PATCH", "/vm", json!({"state": "Resumed"}), check)?;
     }
     let _initialize = CreatePhase::begin(id, "clone_initialize");
+    confirm_initialization(
+        id,
+        machine_id,
+        seed,
+        recoverable,
+        machine.readiness_timeout(),
+        check,
+        |request, timeout, request_started| {
+            machine.guest(
+                request,
+                timeout,
+                Some(GuestTiming::CloneInit(id, request_started)),
+            )
+        },
+    )
+}
+
+fn confirm_initialization(
+    id: Uuid,
+    machine_id: String,
+    seed: [u8; 32],
+    recoverable: bool,
+    timeout: Duration,
+    check: CreateCheck<'_>,
+    mut rpc: impl FnMut(Request, Duration, &mut bool) -> io::Result<Reply>,
+) -> io::Result<()> {
+    let nonce = recoverable.then(|| Uuid::new_v4().simple().to_string());
     // The guest listener survives but the snapshot resets the transport.
-    // Leave room for another handshake if the first connection stalls.
+    // Once an initialization write may have reached the guest, reconnect only
+    // to retrieve the proof. The fresh listener must never learn the nonce
+    // from the confirmation request.
+    let started = Instant::now();
     let mut attempts = 0_u64;
-    let reply = retry(
-        check.io_timeout(machine.readiness_timeout())?,
+    let mut request_started = false;
+    let result = retry(
+        check.io_timeout(timeout)?,
         Duration::from_millis(5),
         |remaining| {
             attempts += 1;
             let _rpc = CreatePhase::begin(id, "clone_initialize_rpc");
-            let request = Request::InitializeClone {
-                machine_id: machine_id.clone(),
-                seed,
-                unix_ns: unix_time_ns()?,
+            let timeout = match check.io_timeout(remaining.min(Duration::from_millis(250))) {
+                Ok(timeout) => timeout,
+                Err(error) => return Ok(Err(error)),
             };
-            machine.guest(
-                request,
-                check.io_timeout(remaining.min(Duration::from_millis(250)))?,
-                Some(GuestTiming::CloneInit(id)),
-            )
+            let request = if recoverable && request_started {
+                Request::ConfirmClone {
+                    machine_id: machine_id.clone(),
+                }
+            } else {
+                Request::InitializeClone {
+                    machine_id: machine_id.clone(),
+                    seed,
+                    unix_ns: unix_time_ns()?,
+                    nonce: nonce.clone(),
+                }
+            };
+            match rpc(request, timeout, &mut request_started) {
+                Ok(reply) => Ok(require_initialized(reply, &machine_id, nonce.as_deref())),
+                Err(error) if error.kind() == io::ErrorKind::BrokenPipe => {
+                    Err(io::Error::new(io::ErrorKind::ConnectionReset, error))
+                }
+                Err(error) => Err(error),
+            }
         },
-    );
-    tracing::debug!(target: "pp_create", sandbox = %id, attempts, "clone initialization attempts");
-    require_initialized(reply?)
+    )
+    .and_then(|result| result);
+    tracing::debug!(target: "pp_create", sandbox = %id, attempts, elapsed_ms = started.elapsed().as_millis(), "clone initialization attempts");
+    result
 }
 
-fn require_initialized(reply: Reply) -> io::Result<()> {
+fn require_initialized(
+    reply: Reply,
+    expected_id: &str,
+    expected_nonce: Option<&str>,
+) -> io::Result<()> {
     match reply {
-        Reply::CloneInitialized => Ok(()),
-        _ => Err(io::Error::other("guest clone initialization failed")),
+        Reply::CloneInitConfirmed { machine_id, nonce }
+            if machine_id == expected_id && Some(nonce.as_str()) == expected_nonce =>
+        {
+            Ok(())
+        }
+        Reply::CloneInitialized if expected_nonce.is_none() => Ok(()),
+        Reply::CloneInitFailed(stage) => Err(io::Error::other(format!(
+            "guest clone initialization failed at {stage:?}"
+        ))),
+        _ => Err(io::Error::other(
+            "guest did not confirm clone initialization",
+        )),
     }
 }
 
@@ -699,15 +849,75 @@ mod tests {
 
     #[test]
     fn clone_initialization_rejects_legacy_and_failure_replies() {
+        let id = "expected";
+        let nonce = "current";
         for reply in [
             Reply::Ok,
             Reply::ClonePrepared,
             Reply::Failed,
             Reply::Invalid,
+            Reply::CloneInitialized,
+            Reply::CloneInitConfirmed {
+                machine_id: id.into(),
+                nonce: "old".into(),
+            },
+            Reply::CloneInitConfirmed {
+                machine_id: "wrong".into(),
+                nonce: nonce.into(),
+            },
         ] {
-            assert!(require_initialized(reply).is_err());
+            assert!(require_initialized(reply, id, Some(nonce)).is_err());
         }
-        assert!(require_initialized(Reply::CloneInitialized).is_ok());
+        assert!(require_initialized(Reply::CloneInitialized, id, None).is_ok());
+        let error = require_initialized(
+            Reply::CloneInitFailed(pp_guest::CloneInitStage::Identity),
+            id,
+            Some(nonce),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("Identity"));
+    }
+
+    #[test]
+    fn clone_acknowledgement_is_recovered_after_the_first_connection_closes() {
+        let id = Uuid::new_v4();
+        let (identity, seed) = clone_identity(id).unwrap();
+        let mut completed = None;
+        let mut connected = false;
+        confirm_initialization(
+            id,
+            identity.clone(),
+            seed,
+            true,
+            Duration::from_secs(1),
+            CreateCheck::default(),
+            |request, _, request_started| match request {
+                Request::InitializeClone {
+                    machine_id,
+                    seed: sent_seed,
+                    nonce: Some(nonce),
+                    ..
+                } => {
+                    assert_eq!(machine_id, identity);
+                    assert_eq!(sent_seed, seed);
+                    assert!(completed.is_none(), "initialization was already sent");
+                    if !connected {
+                        connected = true;
+                        return Err(io::ErrorKind::BrokenPipe.into());
+                    }
+                    *request_started = true;
+                    completed = Some(nonce);
+                    Err(io::ErrorKind::BrokenPipe.into())
+                }
+                Request::ConfirmClone { machine_id } => {
+                    assert_eq!(machine_id, identity);
+                    let nonce = completed.take().expect("initialization was sent first");
+                    Ok(Reply::CloneInitConfirmed { machine_id, nonce })
+                }
+                _ => panic!("unexpected clone initialization request"),
+            },
+        )
+        .unwrap();
     }
 
     #[test]
