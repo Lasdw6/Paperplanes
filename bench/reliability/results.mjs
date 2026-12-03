@@ -21,33 +21,73 @@ export function createOutcome(status, data) {
   return status === 201 && typeof data?.id === 'string' && data.state === 'running' ? 'ok' : 'failed';
 }
 
-export function execOutcome(status, data, expectedTimeout) {
+export function execOutcome(status, data, expectedTimeout, customerDeadline = expectedTimeout) {
   if (status !== 200 || data?.guest_oom_kills > 0) return 'failed';
-  if (expectedTimeout && data?.exit_code === 124) return 'timeout';
+  if (customerDeadline && data?.exit_code === 124) return 'timeout';
   return !expectedTimeout && data?.exit_code === 0 ? 'ok' : 'failed';
 }
 
-const count = (events, outcomes) => events.filter((event) => outcomes.includes(event.outcome)).length;
 const rate = (n, d) => d ? n / d : null;
 
-export function summarize(events, sandboxMs, deaths) {
-  const creates = events.filter((e) => e.operation === 'create');
-  const execs = events.filter((e) => e.operation === 'exec');
-  const createGood = count(creates, ['ok']);
-  const capacity = count(creates, ['capacity']);
-  const execGood = count(execs, ['ok', 'timeout']);
-  const times = creates.filter((e) => e.outcome === 'ok').map((e) => e.duration_ms).sort((a, b) => a - b);
-  const percentile = (p) => times[Math.ceil(p * times.length) - 1] ?? null;
-  const hours = sandboxMs / 3_600_000;
-  return {
-    create: { attempts: creates.length, success: createGood, capacity, failed: creates.length - createGood - capacity,
-      success_rate: rate(createGood, creates.length - capacity), capacity_rate: rate(capacity, creates.length),
-      latency_ms: { n: times.length, p50: percentile(0.5), p99: percentile(0.99), p999: percentile(0.999) } },
-    exec: { attempts: execs.length, success: execGood, failed: execs.length - execGood,
-      customer_timeouts: count(execs, ['timeout']), success_rate: rate(execGood, execs.length) },
-    survival: { unexpected_deaths: deaths, sandbox_hours: hours, deaths_per_1000_hours: rate(deaths * 1000, hours),
-      zero_death_95pct_upper_per_1000_hours: deaths === 0 ? rate(-Math.log(0.05) * 1000, hours) : null },
-  };
+export function exposure(from, to, windows) {
+  const all = Math.max(0, to - from);
+  const injected = windows.reduce((sum, [a, b]) => sum + Math.max(0, Math.min(to, b) - Math.max(from, a)), 0);
+  return { all, steady: Math.max(0, all - injected) };
+}
+
+export class SliCounters {
+  createAttempts = 0;
+  createCapacity = 0;
+  capacityByScope = new Map();
+  latencies = [];
+  execAttempts = 0;
+  execGood = 0;
+  timeouts = 0;
+  deaths = 0;
+
+  add(event) {
+    switch (event.operation) {
+      case 'create':
+        this.createAttempts++;
+        if (event.outcome === 'ok') this.latencies.push(event.duration_ms);
+        if (event.outcome === 'capacity') {
+          this.createCapacity++;
+          const scope = event.error?.details?.scope ?? 'missing';
+          this.capacityByScope.set(scope, (this.capacityByScope.get(scope) ?? 0) + 1);
+        }
+        break;
+      case 'exec':
+        this.execAttempts++;
+        if (event.outcome === 'ok' || event.outcome === 'timeout') this.execGood++;
+        if (event.outcome === 'timeout') this.timeouts++;
+        break;
+      case 'survival':
+        if (event.outcome === 'death') this.deaths++;
+        break;
+    }
+  }
+
+  summarize(sandboxMs) {
+    const times = [...this.latencies].sort((a, b) => a - b);
+    const success = times.length;
+    const percentile = (p) => times[Math.ceil(p * times.length) - 1] ?? null;
+    const hours = sandboxMs / 3_600_000;
+    return {
+      create: {
+        attempts: this.createAttempts, success, capacity: this.createCapacity,
+        capacity_by_scope: Object.fromEntries(this.capacityByScope),
+        failed: this.createAttempts - success - this.createCapacity,
+        success_rate: rate(success, this.createAttempts - this.createCapacity),
+        capacity_rate: rate(this.createCapacity, this.createAttempts),
+        latency_ms: { n: success, p50: percentile(0.5), p99: percentile(0.99), p999: percentile(0.999) },
+      },
+      exec: { attempts: this.execAttempts, success: this.execGood, failed: this.execAttempts - this.execGood,
+        customer_timeouts: this.timeouts, success_rate: rate(this.execGood, this.execAttempts) },
+      survival: { unexpected_deaths: this.deaths, sandbox_hours: hours,
+        deaths_per_1000_hours: rate(this.deaths * 1000, hours),
+        zero_death_95pct_upper_per_1000_hours: this.deaths === 0 ? rate(-Math.log(0.05) * 1000, hours) : null },
+    };
+  }
 }
 
 export function releaseGate(sli, faults, leaks, durationMs, release) {
@@ -139,4 +179,16 @@ export function leftovers(snapshot, ids, networks, previouslyStarted) {
     }
   }
   return found;
+}
+
+export function untrackedResources(before, after) {
+  if (!before?.node_diagnostics || !after?.node_diagnostics) return ['node diagnostics unavailable'];
+  const orphanIds = (sample, key) => {
+    const tracked = new Set(sample.node_diagnostics.instances.map(({ instance_id }) => instance_id));
+    return Object.keys(sample[key]).filter((id) => !tracked.has(id));
+  };
+  return ['cgroups', 'jails'].flatMap((key) => {
+    const earlier = new Set(orphanIds(before, key));
+    return orphanIds(after, key).filter((id) => earlier.has(id)).map((id) => 'untracked ' + key + ' ' + id);
+  });
 }

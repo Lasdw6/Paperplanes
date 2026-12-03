@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import secrets
+import signal
 import subprocess
 import threading
 import time
@@ -84,7 +85,15 @@ def spot(config, hold):
             "active_from_ms": start, "active_to_ms": now()}
 
 
+def interrupted(signum, _frame):
+    raise SystemExit(128 + signum)
+
+
 def main():
+    signal.signal(signal.SIGTERM, interrupted)
+    if hasattr(signal, "SIGHUP"):
+        signal.signal(signal.SIGHUP, interrupted)
+
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("mode", choices=("window", "spot"))
     parser.add_argument("config", type=Path)

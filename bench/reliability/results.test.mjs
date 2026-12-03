@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { checkCredits, createOutcome, execOutcome, leftovers, recoveryAfter, releaseGate, summarize } from './results.mjs';
+import { checkCredits, createOutcome, execOutcome, exposure, leftovers, recoveryAfter, releaseGate, SliCounters } from './results.mjs';
 
 test('only typed capacity rejections leave the create denominator', () => {
   assert.equal(createOutcome(409, { error: { code: 'capacity_exceeded' } }), 'capacity');
@@ -12,12 +12,14 @@ test('only typed capacity rejections leave the create denominator', () => {
 test('customer deadline response is successful and a transport timeout fails', () => {
   assert.equal(execOutcome(200, { exit_code: 124 }, true), 'timeout');
   assert.equal(execOutcome(200, { exit_code: 124 }, false), 'failed');
+  assert.equal(execOutcome(200, { exit_code: 124 }, false, true), 'timeout');
   assert.equal(execOutcome(undefined, undefined, true), 'failed');
   assert.equal(execOutcome(200, { exit_code: 0, guest_oom_kills: 1 }, false), 'failed');
 });
 
 test('rates keep zero denominators missing and tails use nearest rank', () => {
-  const empty = summarize([], 0, 0);
+  const counters = new SliCounters();
+  const empty = counters.summarize(0);
   assert.equal(empty.create.success_rate, null);
   assert.equal(empty.survival.deaths_per_1000_hours, null);
   const rows = Array.from({ length: 1000 }, (_, i) => ({
@@ -25,7 +27,9 @@ test('rates keep zero denominators missing and tails use nearest rank', () => {
   }));
   rows.push({ operation: 'create', outcome: 'capacity' }, { operation: 'create', outcome: 'failed' },
     { operation: 'exec', outcome: 'timeout' }, { operation: 'exec', outcome: 'failed' });
-  const stats = summarize(rows, 7_200_000, 2);
+  rows.push({ operation: 'survival', outcome: 'death' }, { operation: 'survival', outcome: 'death' });
+  for (const row of rows) counters.add(row);
+  const stats = counters.summarize(7_200_000);
   assert.equal(stats.create.success_rate, 1000 / 1001);
   assert.equal(stats.create.capacity_rate, 1 / 1002);
   assert.deepEqual(stats.create.latency_ms, { n: 1000, p50: 500, p99: 990, p999: 999 });
@@ -66,4 +70,11 @@ test('credit accounting tolerates grant timing and detects a lost launch balance
   assert.equal(checkCredits(before, snapshot(10000, 6250, 1000)).ok, true);
   assert.equal(checkCredits(before, snapshot(10000, 5000, 1000)).ok, false);
   assert.equal(checkCredits(before, snapshot(10000, 12000, 0, 2)).ok, true);
+});
+
+test('steady sandbox time subtracts the birth time and only overlapping fault windows', () => {
+  assert.deepEqual(exposure(100, 300, []), { all: 200, steady: 200 });
+  assert.deepEqual(exposure(100, 300, [[30, 120], [200, 215], [290, 350]]),
+    { all: 200, steady: 155 });
+  assert.deepEqual(exposure(100, 90, []), { all: 0, steady: 0 });
 });

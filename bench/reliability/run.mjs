@@ -6,7 +6,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { isDeepStrictEqual, parseArgs, promisify } from 'node:util';
 import { PaperplanesHttpClient } from '../../clients/node/index.js';
 import { workloads } from '../density/workloads.mjs';
-import { checkCredits, createOutcome, execOutcome, leftovers, recoveryAfter, releaseGate, scenarios, summarize } from './results.mjs';
+import { checkCredits, createOutcome, execOutcome, exposure, leftovers, recoveryAfter, releaseGate, scenarios, SliCounters, untrackedResources } from './results.mjs';
 
 const { values: options } = parseArgs({ options: {
   density: { type: 'string' }, fraction: { type: 'string', default: '0.8' },
@@ -50,7 +50,10 @@ const live = new Map();
 const history = [];
 const networkHistory = {};
 const hostTrends = new Map();
-const events = [];
+const allCounters = new SliCounters();
+const steadyCounters = new SliCounters();
+let ambiguousCreate = false;
+let steadyTelemetryFailure = false;
 const faults = [];
 let stopped = false;
 let activeFault;
@@ -70,7 +73,15 @@ function record(event, at = performance.now()) {
   if (started === undefined) return;
   const row = { time_ms: Date.now(), elapsed_ms: at - started, fault: activeFault?.index, ...event };
   appendFileSync(join(options.out, 'events.jsonl'), JSON.stringify(row) + '\n');
-  events.push(row);
+  if (row.elapsed_ms >= 0 && row.elapsed_ms < deadline - started) {
+    allCounters.add(row);
+    if (row.fault === undefined) steadyCounters.add(row);
+  }
+  if (activeFault && row.fault === activeFault.index) activeFault.events.push(row);
+  if (row.operation === 'create' && row.outcome === 'failed' && !row.status) ambiguousCreate = true;
+  if (row.operation === 'host-sample' && row.outcome === 'failed' && row.fault === undefined) {
+    steadyTelemetryFailure = true;
+  }
 }
 
 async function host(args, timeout = 15_000) {
@@ -205,13 +216,13 @@ async function guest(vm, phase, argv, { timeout = 15_000, expectedTimeout = fals
   const fault = activeFault?.index;
   const reply = await request('POST', '/' + vm.id + '/exec', { argv, timeout_ms: timeout },
     undefined, timeout + 5_000);
-  let outcome = execOutcome(reply.status, reply.body, expectedTimeout);
-  if (stdout !== undefined && reply.body?.stdout?.trim() !== stdout) outcome = 'failed';
+  let outcome = execOutcome(reply.status, reply.body, expectedTimeout, timeout !== undefined);
+  if (outcome === 'ok' && stdout !== undefined && reply.body?.stdout?.trim() !== stdout) outcome = 'failed';
   record({ operation: 'exec', phase, role: vm.role, id: vm.id, fault, started_ms: wall, outcome,
     status: reply.status, error: reply.error ?? reply.body?.error, exit_code: reply.body?.exit_code,
     stderr: outcome === 'failed' ? reply.body?.stderr?.slice(-512) : undefined,
     duration_ms: performance.now() - at }, at);
-  return outcome !== 'failed';
+  return outcome === 'ok' || (expectedTimeout && outcome === 'timeout');
 }
 
 async function seed(vm) {
@@ -262,9 +273,7 @@ async function cleanup() {
       }
       await Promise.all(owned.map((vm) => destroy(live.get(vm.id) ?? vm)));
       error = owned.length ? 'owned sandboxes still present' : undefined;
-      const ambiguous = options['cleanup-run'] || events.some((e) => e.operation === 'create' &&
-        e.outcome === 'failed' && !e.status);
-      if (!error && !ambiguous) return;
+      if (!error && !options['cleanup-run'] && !ambiguousCreate) return;
     } catch (cause) {
       error = cause.message;
     }
@@ -359,7 +368,7 @@ function setupPlan(duration) {
   }
   let previous = 0;
   return plan.map(({ name, at, hold = 20, hook }, index) => {
-    const spec = scenarios[name];
+    const spec = Object.hasOwn(scenarios, name) ? scenarios[name] : undefined;
     if (!spec || !calculate(Math.max(previous + 1, 15), duration / 1000 - 1, at) ||
         !calculate(5, 120, hold) || (spec.hook && !hook) ||
         (hook && (!Array.isArray(hook) || !hook[0]?.startsWith('/') || hook.some((v) => typeof v !== 'string')))) {
@@ -386,32 +395,51 @@ function context(scoped, marked = [...live.values()]) {
 }
 
 async function faultRun(scheduled) {
-  const { name, hold, hook, spec, index } = scheduled;
+  const { name, hold, hook, spec } = scheduled;
   const start = Date.now();
   const candidate = [...live.values()].filter((vm) => vm.durable &&
     (name !== 'crash-host' || (vm.role !== 'ci' && vm.instance)));
   const before = new Set(candidate.map((vm) => vm.id));
   const beforeHost = lastHost;
   const oldBoot = beforeHost?.boot_id;
-  const fault = { ...scheduled, start, before, status: 'fail', checks: [] };
+  const fault = { ...scheduled, start, elapsed_start_ms: performance.now() - started, before, status: 'fail', checks: [], events: [] };
   activeFault = fault;
   record({ operation: 'fault', outcome: 'start', name });
   const check = (name, passed, evidence) => fault.checks.push({ name, passed: Boolean(passed), evidence });
   try {
+    if ((await inventory()).some((vm) => vm.labels?.[runLabel] !== runId || Object.hasOwn(vm.labels, 'ppr.ignore'))) {
+      throw new Error('Fault injection requires a dedicated fleet containing only this run');
+    }
     const args = ['fault', name, '--hold', String(hold),
       ...(name === 'kill-vmm' ? candidate.flatMap((vm) => ['--sandbox', vm.id]) : [])];
     fault.injection = hook ? await runHook(hook, context(scheduled, candidate), (hold + 180) * 1000)
       : await host(args, (hold + 60) * 1000);
     const injected = fault.injection;
     check('fault applied', hook ? injected.applied === true : true, injected);
+    if (spec.storage || spec.available || name === 'runner-loss') {
+      if (!Number.isFinite(injected.active_from_ms) || !Number.isFinite(injected.active_to_ms) ||
+          injected.active_to_ms < injected.active_from_ms) throw new Error('Missing valid fault interval');
+    }
     const recoveryOrigin = injected.active_to_ms ?? start;
     const stopBy = recoveryOrigin + spec.max_ms;
-    const faultEvents = () => events.filter((event) => event.fault === index);
-    while (active() && Date.now() < stopBy && recoveryAfter(faultEvents(), recoveryOrigin) === null) {
-      await sleep(1000);
-    }
-    const recovered = recoveryAfter(faultEvents(), recoveryOrigin);
-    const during = faultEvents().filter((e) => e.started_ms >= (injected.active_from_ms ?? start) &&
+    const rebooted = name === 'reboot' || name === 'crash-host';
+    const service = injected.service;
+    const newGeneration = () => {
+      if (rebooted) return Boolean(lastHost?.boot_id && lastHost.boot_id !== oldBoot);
+      if (service) return Boolean(lastHost?.services[service]?.pid && lastHost.services[service].pid !== injected.old_pid);
+      return true;
+    };
+    let generationAt;
+    const recovery = () => {
+      if (!newGeneration()) return null;
+      if (rebooted || service) generationAt ??= lastHost.unix_ms;
+      const probes = generationAt ? fault.events.filter((e) => e.started_ms >= generationAt) : fault.events;
+      return recoveryAfter(probes, recoveryOrigin);
+    };
+    while (active() && Date.now() < stopBy && recovery() === null) await sleep(1000);
+    const recovered = recovery();
+    if (service) check('service process replaced', newGeneration(), lastHost?.services[service]);
+    const during = fault.events.filter((e) => e.started_ms >= (injected.active_from_ms ?? start) &&
       (injected.active_to_ms === undefined || e.time_ms <= injected.active_to_ms));
     fault.recovery_ms = spec.available && during.some((e) => e.operation === 'exec' && e.outcome === 'ok') &&
       !during.some((e) => ['create', 'exec'].includes(e.operation) && e.outcome === 'failed') ? 0 : recovered;
@@ -454,6 +482,7 @@ async function faultRun(scheduled) {
     // Let the standard five-second reconciler run several times before reading
     // its state. The victims remain untouched by the runner through this point.
     await until(performance.now() + 30_000);
+    const prior = lastHost;
     const after = await snapshot(true);
     if (spec.losesFleet) {
       check('pre-fault sandbox VMMs gone', before.size > 0 && candidate.every((vm) => !hasVmm(after, vm)));
@@ -467,11 +496,13 @@ async function faultRun(scheduled) {
       const sentinels = candidate.filter((vm) => vm.role !== 'ci' && vm.id !== injected.victim &&
         (!vm.end || vm.death));
       check('surviving sentinels preserved', (sentinels.length > 0 || (name === 'kill-vmm' && before.size === 1)) &&
-        sentinels.every((vm) => hasVmm(after, vm) && after.sqlite.active?.[vm.id]),
+        sentinels.every((vm) => hasVmm(after, vm) && after.sqlite.active?.[vm.id] && fault.events.some((e) =>
+          e.id === vm.id && e.phase === 'heartbeat' && e.outcome === 'ok' && e.started_ms >= recoveryOrigin)),
       sentinels.map((vm) => vm.id));
     }
     const retired = spec.losesFleet ? [...before] : name === 'kill-vmm' ? [injected.victim] : [];
-    fault.leaks = leftovers(after, retired.filter(Boolean), networkHistory, { runId, known });
+    fault.leaks = [...leftovers(after, retired.filter(Boolean), networkHistory, { runId, known }),
+      ...untrackedResources(prior, after)];
     check('no fault resource leaks', fault.leaks.length === 0, fault.leaks);
     const credits = checkCredits(beforeHost, after);
     check('launch disk credit balance', credits.ok, credits);
@@ -483,7 +514,8 @@ async function faultRun(scheduled) {
     record({ operation: 'fault', outcome: fault.status, name });
     activeFault = undefined;
     fault.end = Date.now();
-    faults.push({ ...fault, before: [...before], spec: undefined, hook: undefined });
+    fault.elapsed_end_ms = performance.now() - started;
+    faults.push({ ...fault, before: [...before], spec: undefined, hook: undefined, events: undefined });
     save();
   }
 }
@@ -510,22 +542,18 @@ async function cloneStress() {
 }
 
 function slis() {
-  const measured = events.filter((e) => e.elapsed_ms >= 0 && e.elapsed_ms < measuredMs);
-  const windows = faults.map((f) => [f.start - report.started_unix_ms, f.end - report.started_unix_ms]);
+  const windows = faults.map((f) => [f.elapsed_start_ms, f.elapsed_end_ms]);
+  if (activeFault) windows.push([activeFault.elapsed_start_ms, measuredMs]);
   let total = 0;
   let steady = 0;
   for (const vm of history) {
     const from = Math.max(0, vm.born - started);
     const to = Math.min(measuredMs, (vm.end ?? deadline) - started);
-    if (to <= from) continue;
-    total += to - from;
-    const injected = windows.reduce((sum, [a, b]) => sum + Math.max(0, Math.min(to, b) - Math.max(from, a)), 0);
-    steady += to - injected;
+    const lifetime = exposure(from, to, windows);
+    total += lifetime.all;
+    steady += lifetime.steady;
   }
-  const steadyEvents = measured.filter((e) => e.fault === undefined);
-  const deaths = (rows) => rows.filter((e) => e.operation === 'survival').length;
-  return { all: summarize(measured, total, deaths(measured)),
-    steady: summarize(steadyEvents, steady, deaths(steadyEvents)) };
+  return { all: allCounters.summarize(total), steady: steadyCounters.summarize(steady) };
 }
 
 function save() {
@@ -535,11 +563,9 @@ function save() {
   report.disk_credits = 'node launch-bucket balance and per-VM grants; remaining Firecracker byte buckets unavailable';
   report.measured_ms = measuredMs;
   if (started !== undefined) report.slis = slis();
-  const steadyTelemetryFailures = events.some((e) =>
-    e.operation === 'host-sample' && e.outcome === 'failed' && e.fault === undefined);
   if (report.slis) {
     report.gate = releaseGate(report.slis.steady, faults, report.final_leaks, measuredMs, options.release);
-    if (report.error || report.cleanup_error || steadyTelemetryFailures || report.clone_init?.status === 'fail') {
+    if (report.error || report.cleanup_error || steadyTelemetryFailure || report.clone_init?.status === 'fail') {
       report.gate.failed.push('run, cleanup, telemetry or clone-init validation');
       report.gate.status = 'flagged';
     }
@@ -660,10 +686,12 @@ async function main() {
     await sampling;
     try {
       await cleanup();
+      const prior = await snapshot();
       await sleep(sampleMs);
       const final = await snapshot(true);
       report.final_checkpoint = final;
-      report.final_leaks = leftovers(final, known, networkHistory, { runId, known });
+      report.final_leaks = [...leftovers(final, known, networkHistory, { runId, known }),
+        ...untrackedResources(prior, final)];
       if (!isDeepStrictEqual(final.sqlite.quick_check, ['ok'])) report.final_leaks.push('SQLite quick_check');
       report.final_credits = checkCredits(warmed, final);
       if (!report.final_credits.ok) report.final_leaks.push('launch disk credit balance');
