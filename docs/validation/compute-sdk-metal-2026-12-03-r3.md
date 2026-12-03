@@ -343,6 +343,15 @@ reclaim, block and Ethernet deltas, and host CPU throttling,
 
 ## AWS teardown
 
-The r7iz pair has terminated. EC2 is still releasing the m5n metal host. The final three-region inventory is pending.
+The before inventory at `2026-12-03T12:50:35Z` and final inventory
+at `2026-12-03T13:46:07Z` showed zero active instances, EBS volumes,
+ENIs, non-default VPCs, key pairs, launch templates and Elastic IPs in
+us-east-1, us-east-2 and us-west-2. The benchmark tag queries also
+returned zero subnets, gateways, route tables, security groups and rules,
+ACLs, active Spot requests and fleets. Both owner-scoped pairs were
+torn down after their measurements. EC2 recorded termination requests
+at 13:17:54 UTC for r7iz and 13:25:08 UTC for m5n. Owner-scoped cleanup
+finished at 13:26:41 UTC and 13:45:44 UTC, respectively. Both metal
+instances received force termination retries while shutting down.
 
-[Before inventory](compute-sdk-metal-2026-12-03-r3/raw/aws-before.json)
+[Before inventory](compute-sdk-metal-2026-12-03-r3/raw/aws-before.json) | [Final inventory](compute-sdk-metal-2026-12-03-r3/raw/aws-after.json)
