@@ -106,8 +106,10 @@ can multiplex upstream requests with
 Node workloads can install the client from this checkout and keep one
 instance per runtime origin. The pool opens connections on demand, prefers
 TLS HTTP/2 via ALPN, and allows up to 128 connections for HTTP/1.1 by
-default. It keeps idle HTTP/1.1 connections for 30 seconds unless the
-server advertises a different timeout, bounded by 60 seconds.
+default. A client accepts up to 256 active and queued requests by default.
+Set `maxRequests` to size that limit for the caller. Idle HTTP/2 sessions
+and HTTP/1.1 connections expire after 30 seconds. An HTTP/1.1 server can
+advertise a different idle timeout, bounded by 60 seconds.
 
 ```sh
 npm install --install-links /path/to/paperplanes-runtime/clients/node
@@ -138,9 +140,12 @@ listen backlog defaults to 511, and the Paperplanes loopback TCP listener
 requests 128 through Mio. The Round 3 counters recorded zero listen
 overflows, listen drops, and SYN retransmits. The r7iz proxy recorded
 resumption for 99 new exec connections, so TLS resumption was already working.
+Use a dedicated shared session cache for each TLS trust boundary so NGINX can
+rotate ticket keys automatically. Keep TLS early data disabled because the
+runtime serves requests that change state.
 [NGINX HTTP/2](https://nginx.org/en/docs/http/ngx_http_v2_module.html#http2) ·
 [NGINX keep-alive and listen options](https://nginx.org/en/docs/http/ngx_http_core_module.html#keepalive_timeout) ·
-[NGINX TLS sessions](https://nginx.org/en/docs/http/ngx_http_ssl_module.html#ssl_session_tickets) ·
+[NGINX TLS sessions](https://nginx.org/en/docs/http/ngx_http_ssl_module.html#ssl_session_cache) ·
 [Mio TCP backlog](https://github.com/tokio-rs/mio/blob/v1.2.5/src/net/tcp/listener.rs#L85-L94)
 
 Create and exec responses carry `Server-Timing` with API processing

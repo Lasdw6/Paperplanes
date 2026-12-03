@@ -17,12 +17,15 @@ async function listen(server, protocol) {
 }
 
 async function runWave(client, path, count) {
-  const replies = await Promise.all(Array.from({ length: count }, async () => {
-    const response = await client.request(path, { method: 'POST', body: '{}' });
+  const credentials = Array.from({ length: count }, (_, index) => `Bearer ${path}-${index}`);
+  const replies = await Promise.all(credentials.map(async (authorization) => {
+    const response = await client.request(path, {
+      method: 'POST', body: '{}', headers: { Authorization: authorization },
+    });
     assert.equal(response.status, 200);
     return response.text();
   }));
-  assert.deepEqual(replies, Array(count).fill('ok'));
+  assert.deepEqual(replies, credentials);
 }
 
 test('uses and reuses a bounded HTTP/1.1 pool', async (t) => {
@@ -39,7 +42,7 @@ test('uses and reuses a bounded HTTP/1.1 pool', async (t) => {
     request.resume();
     setTimeout(() => {
       concurrent--;
-      response.end('ok');
+      response.end(request.headers.authorization);
     }, 20);
   });
   server.on('connection', () => connections++);
@@ -52,7 +55,37 @@ test('uses and reuses a bounded HTTP/1.1 pool', async (t) => {
   assert.equal(connections, 2);
   assert.equal(peakConcurrent, 2);
   await assert.rejects(client.request('//example.invalid/', { headers: { Authorization: 'Bearer test' } }), /runtime API origin/);
+  await assert.rejects(client.request(`blob:${origin}/test`), /runtime API origin/);
+  await assert.rejects(client.request('/', { headers: { Host: 'another.example' } }), /origin determines the Host/);
   await assert.rejects(client.request('/redirect'), TypeError);
+});
+
+test('bounds active and queued requests and recovers when a request completes', async (t) => {
+  let release;
+  const held = new Promise((resolve) => { release = resolve; });
+  const server = createServer(async (_request, response) => {
+    await held;
+    response.end('ok');
+  });
+  const client = new PaperplanesHttpClient(await listen(server, 'http'), { connections: 1, maxRequests: 2 });
+  t.after(async () => {
+    release();
+    await client.close();
+    server.close();
+  });
+  const started = once(server, 'request');
+  const first = client.request('/');
+  await started;
+  const second = client.request('/');
+  await assert.rejects(client.request('/'), (error) => {
+    assert.equal(error.cause?.message, 'Paperplanes HTTP request limit reached');
+    return true;
+  });
+  release();
+  for (const pending of [first, second]) {
+    assert.equal(await (await pending).text(), 'ok');
+  }
+  assert.equal(await (await client.request('/')).text(), 'ok');
 });
 
 test('negotiates TLS HTTP/2 and multiplexes both request waves', async (t) => {
@@ -80,7 +113,7 @@ test('negotiates TLS HTTP/2 and multiplexes both request waves', async (t) => {
     request.resume();
     setTimeout(() => {
       concurrent--;
-      response.end('ok');
+      response.end(request.headers.authorization);
     }, 20);
   });
   t.after(() => server.close());
@@ -88,6 +121,7 @@ test('negotiates TLS HTTP/2 and multiplexes both request waves', async (t) => {
   t.after(() => client.close());
   await runWave(client, '/create', 100);
   await runWave(client, '/exec', 100);
+  await assert.rejects(client.request('/', { headers: { host: 'another.example' } }), /origin determines the Host/);
   assert.equal(sessions, 1);
   assert.ok(peakConcurrent > 1);
 });

@@ -146,14 +146,18 @@ const provider = defineProvider<Sandbox, Config>({
 });
 
 // ComputeSDK calls createCompute for each iteration in the same runner.
-let httpClient: PaperplanesHttpClient | undefined;
+let httpClient: { url: string; client: PaperplanesHttpClient } | undefined;
 
 export const paperplanesParticipant = {
   name: 'paperplanes',
   requiredEnvVars: ['PP_BENCH_URL', 'PP_BENCH_OPERATE_TOKEN', 'PP_BENCH_ADMIN_TOKEN'],
   createCompute: () => {
+    const url = process.env.PP_BENCH_URL!;
+    if (httpClient?.url !== url) {
+      httpClient = { url, client: new PaperplanesHttpClient(url) };
+    }
     return provider({
-      client: httpClient ??= new PaperplanesHttpClient(process.env.PP_BENCH_URL!),
+      client: httpClient.client,
       operateToken: process.env.PP_BENCH_OPERATE_TOKEN!,
       adminToken: process.env.PP_BENCH_ADMIN_TOKEN!,
       profileId: process.env.PP_BENCH_PROFILE ?? 'agent',
