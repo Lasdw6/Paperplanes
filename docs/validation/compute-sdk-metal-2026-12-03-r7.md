@@ -15,9 +15,9 @@ production defaults. IOPS caps were unset.
 
 Burst adopted 100/100 paused clones with exec sampling off. The round 5 Burst p50 was 0.323 s.
 The round 6 DAX took 68.423 s, with a 29.374 s install. The runner invoked the second DAX
-0.007 s after the first command returned, with the node still running. The two fresh sandboxes
-received 3,072 and 3,072 MiB at launch. Their grants were 67.0 s apart, longer than the 24.6 s
-needed to replenish one full grant.
+0.007 s after the first command returned, with the node still running. Each fresh sandbox
+received 3,072 MiB at launch. Their grants were 67.0 s apart, longer than the 24.6 s needed to
+replenish one full grant.
 
 [Burst attempts and spans](compute-sdk-metal-2026-12-03-r7/raw/burst.json.gz) · [DAX results and launch grants](compute-sdk-metal-2026-12-03-r7/raw/dax-pair.json.gz) · [Host and pins](compute-sdk-metal-2026-12-03-r7/raw/environment.json) · [Release provenance](compute-sdk-metal-2026-12-03-r7/raw/release-verification.json) · [Main CI](https://github.com/Lasdw6/Paperplanes/actions/runs/47198402594) · [Release workflow](https://github.com/Lasdw6/Paperplanes/actions/runs/47198901029)
 
@@ -34,8 +34,7 @@ The node sampled exec counters with `pp_exec_stats=debug`.
 
 An initial diagnostic snapshot charged its output pages to the VMM cgroup and triggered a
 VMM-cgroup OOM on the host. The completed diagnostic preallocated the snapshot buffer from the
-host observer outside the VMM cgroup. The official results used neither snapshots nor the
-diagnostic host tracing.
+host observer outside the VMM cgroup. Both instruments ran only during diagnostics.
 
 During install, the host node cgroup averaged 7.3 MiB/s reads and 190.6 MiB/s writes on the
 sandbox device. The highest sampled one-second rates were 58.0 and 529.8 MiB/s. The kernel
@@ -63,4 +62,7 @@ limits. Modal's 8 vCPU are 4 physical cores.
 
 ## Teardown
 
-Teardown is in progress.
+The final inventory at 2026-12-03T21:06:05Z found zero active instances, volumes, and ENIs in
+us-east-1, us-east-2, and us-west-2.
+
+[Before inventory](compute-sdk-metal-2026-12-03-r7/raw/aws-before.json) · [Final inventory](compute-sdk-metal-2026-12-03-r7/raw/aws-after.json)
