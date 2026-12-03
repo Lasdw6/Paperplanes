@@ -50,6 +50,12 @@ pub struct ExecTimings {
     pub spawn_us: u64,
     pub run_us: u64,
     pub read_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub write_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rx_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tx_bytes: Option<u64>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -125,6 +131,9 @@ mod tests {
             spawn_us: 20,
             run_us: 200,
             read_bytes: Some(512),
+            write_bytes: Some(1024),
+            rx_bytes: Some(1500),
+            tx_bytes: None,
         });
         let value = to_value(Reply::Exec(reply)).unwrap();
         let old_result: ExecResult = from_value(value["value"].clone()).unwrap();

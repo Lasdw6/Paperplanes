@@ -75,6 +75,19 @@ enum Command {
         memory_reserve_mib: u64,
         #[arg(long, default_value = "1024")]
         disk_reserve_mib: u64,
+        /// Sustained MiB/s available on the sandbox volume.
+        #[arg(
+            long,
+            env = "PP_NODE_DISK_BANDWIDTH_MIB_PER_SEC",
+            default_value = "500"
+        )]
+        disk_bandwidth_mib_per_sec: NonZeroU32,
+        /// Sustained IOPS available on the sandbox volume.
+        #[arg(long, env = "PP_NODE_DISK_OPS_PER_SEC", default_value = "6000")]
+        disk_ops_per_sec: NonZeroU32,
+        /// Expected number of sandboxes using the disk heavily at once.
+        #[arg(long, env = "PP_NODE_DISK_ACTIVE_SANDBOXES", default_value = "4")]
+        disk_active_sandboxes: NonZeroU32,
         /// Maximum number of concurrent namespace, TAP, and firewall setups.
         #[arg(long, default_value = "8")]
         network_setup_concurrency: NonZeroUsize,
@@ -140,6 +153,9 @@ async fn main() -> Result<(), Box<dyn Error>> {
             profiles_dir,
             memory_reserve_mib,
             disk_reserve_mib,
+            disk_bandwidth_mib_per_sec,
+            disk_ops_per_sec,
+            disk_active_sandboxes,
             network_setup_concurrency,
             jailer,
             firecracker,
@@ -156,6 +172,11 @@ async fn main() -> Result<(), Box<dyn Error>> {
                 pp_vmm::firecracker::HostLimits {
                     memory_reserve_mib,
                     disk_reserve_mib,
+                    disk_budget: pp_vmm::firecracker::DiskBudget {
+                        bandwidth_mib_per_sec: disk_bandwidth_mib_per_sec,
+                        ops_per_sec: disk_ops_per_sec,
+                        active_sandboxes: disk_active_sandboxes,
+                    },
                     network_setup_concurrency,
                 },
             )?;
