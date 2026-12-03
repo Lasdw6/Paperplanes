@@ -522,8 +522,12 @@ fn volume_device(directory: &Path) -> io::Result<String> {
     if unsafe { libc::statfs(path.as_ptr(), info.as_mut_ptr()) } != 0 {
         return Err(io::Error::last_os_error());
     }
-    let fs_type = unsafe { info.assume_init() }.f_type;
-    if !matches!(fs_type, libc::XFS_SUPER_MAGIC | libc::EXT4_SUPER_MAGIC) {
+    // statfs uses signed f_type on glibc and unsigned f_type on musl.
+    let fs_type = i128::from(unsafe { info.assume_init() }.f_type);
+    if ![libc::XFS_SUPER_MAGIC, libc::EXT4_SUPER_MAGIC]
+        .map(i128::from)
+        .contains(&fs_type)
+    {
         return Err(io::Error::other("sandbox I/O limits require XFS or ext4"));
     }
     let dev = directory.metadata()?.dev();
