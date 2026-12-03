@@ -1,5 +1,8 @@
 use super::*;
-use crate::firecracker::{DiskBudget, HostLimits, host::cgroup_root};
+use crate::firecracker::{
+    DiskBudget, HostLimits,
+    host::{LaunchCredits, cgroup_root},
+};
 use std::{
     collections::HashSet,
     env,
@@ -33,6 +36,10 @@ impl Fixture {
     }
 
     fn open_with_density(&self, density: u32) -> Arc<Firecracker> {
+        self.open_with_disk_limits(density, 1_500)
+    }
+
+    fn open_with_disk_limits(&self, density: u32, iops: u32) -> Arc<Firecracker> {
         let database = self.directory.join("db");
         fs::create_dir_all(&database).unwrap();
         Arc::new(
@@ -50,8 +57,8 @@ impl Fixture {
                         bandwidth_mib_per_sec: NonZeroU32::new(500).unwrap(),
                         read_mib_per_sec: None,
                         write_mib_per_sec: None,
-                        read_iops: 1_500,
-                        write_iops: 1_500,
+                        read_iops: iops,
+                        write_iops: iops,
                         burst_credit_mib: 3_072,
                         peak_mib_per_sec: None,
                         ops_per_sec: None,
@@ -169,7 +176,8 @@ fn exec_with_timeout(vmm: &Firecracker, id: Uuid, command: &str, timeout_ms: u32
 #[ignore = "requires Firecracker, KVM and an isolated root-owned test fixture"]
 fn disk_credits_burst_then_return_to_the_sustained_share() {
     let fixture = Fixture::from_env();
-    let vmm = fixture.open_with_density(4);
+    // Leave enough physical IOPS for the guest bandwidth bucket to set the pace.
+    let vmm = fixture.open_with_disk_limits(4, 12_000);
     let (_, mut config) = profile_and_config(&vmm);
     config.resources.disk_mb = NonZeroU32::new(4_096).unwrap();
     config.resources.disk_io = None;
@@ -212,6 +220,45 @@ fn disk_credits_burst_then_return_to_the_sustained_share() {
         (110.0..=140.0).contains(&rates[5]),
         "sustained writes should converge to 125 MiB/s"
     );
+}
+
+#[test]
+#[ignore = "requires Firecracker, KVM and an isolated root-owned test fixture"]
+fn manual_snapshot_restore_accounts_for_saved_credits() {
+    let fixture = Fixture::from_env();
+    let vmm = fixture.open_with_density(4);
+    let (_, config) = profile_and_config(&vmm);
+    let original = Uuid::new_v4();
+    vmm.create(original, &config).unwrap();
+    vmm.start(original).unwrap();
+    exec(
+        &vmm,
+        original,
+        "printf snapshot > /root/snapshot-marker; sync",
+    );
+    vmm.pause(original).unwrap();
+    let snapshot = vmm.snapshot(original).unwrap();
+    vmm.delete(original).unwrap();
+
+    for expected in [3_072, 0] {
+        if expected == 0 {
+            let no_credits = DiskBudget {
+                burst_credit_mib: 0,
+                ..vmm.limits.disk_budget
+            };
+            *vmm.launch_credits.lock().unwrap() = LaunchCredits::new(&no_credits, Instant::now());
+        }
+        let restored = Uuid::new_v4();
+        vmm.restore(restored, &snapshot).unwrap();
+        let limit = vmm.machine(restored).unwrap().disk_rate_limit().unwrap();
+        assert_eq!(limit.refillable_credit_mib, expected);
+        vmm.resume(restored).unwrap();
+        assert_eq!(
+            exec(&vmm, restored, "cat /root/snapshot-marker"),
+            "snapshot"
+        );
+        vmm.delete(restored).unwrap();
+    }
 }
 
 fn namespace_has_egress(vm: &Machine) -> bool {

@@ -172,7 +172,8 @@ across four concurrently disk-heavy sandboxes. Each gets 125 MiB/s at that
 density. A sandbox starts with 3,072 MiB of refillable byte credits so short
 installs and builds can use spare volume throughput. Idle credits replenish
 at the sandbox's sustained rate. A completely drained bucket at 125 MiB/s
-takes about 25 seconds to fill. Long-running I/O settles at its sustained rate.
+takes about 25 seconds to fill. The sustained rate ceilings, physical IOPS
+limits and volume capacity bound long-running I/O.
 Set
 <code>PP_NODE_DISK_BANDWIDTH_MIB_PER_SEC</code>,
 <code>PP_NODE_DISK_OPS_PER_SEC</code> and
