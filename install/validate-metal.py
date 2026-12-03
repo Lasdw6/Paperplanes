@@ -477,6 +477,10 @@ def main():
         profile_dir = Path(tempdir) / "profiles"
         shutil.copytree(checkout / "profiles", profile_dir)
         agent = json.loads((profile_dir / "agent.json").read_text())
+        # This fault-injection run waits for a new jail and expects no idle VMs.
+        if not args.tokens_file and agent["start"]["mode"] == "warm":
+            agent["start"]["pool_size"] = 0
+            (profile_dir / "agent.json").write_text(json.dumps(agent) + "\n")
         agent["id"] = "agent-allow-test"
         agent["admission"]["max_per_node"] = 1
         agent["egress"]["allowlist"] = [{"host": "1.1.1.1/32", "port": 443}]

@@ -9,8 +9,8 @@ use pp_api::NODE_PROTOCOL_VERSION;
 use pp_guest::{Reply as GuestReply, Request as GuestRequest};
 use pp_profile::{Profile, StartMode};
 use pp_vmm::{
-    Capabilities, CreateCheck, MachineConfig, Snapshot, Vmm, VmmError, create_clock_us,
-    record_exec_phase,
+    Capabilities, CreateCheck, CreatePhase, MachineConfig, Snapshot, Vmm, VmmError,
+    create_clock_us, record_exec_phase,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -156,6 +156,10 @@ impl NodeClient {
     }
 
     pub(crate) fn call(&self, request: NodeRequest) -> Result<NodeReply, VmmError> {
+        let _rpc = match &request {
+            NodeRequest::Create { id, .. } => Some(CreatePhase::begin(*id, "node_create_rpc")),
+            _ => None,
+        };
         let exec_id = request.exec_id();
         let start = Instant::now();
         let response = self
@@ -281,12 +285,16 @@ struct NodeState {
 }
 
 pub fn node_router(vmm: impl Vmm + 'static, auth: RuntimeToken) -> Router {
+    node_router_shared(Arc::new(vmm), auth)
+}
+
+pub fn node_router_shared(vmm: Arc<dyn Vmm>, auth: RuntimeToken) -> Router {
     crate::health_router().merge(
         Router::new()
             .route("/node", post(handle_node))
             .layer(DefaultBodyLimit::max(pp_guest::MAX_FRAME + 4096))
             .with_state(NodeState {
-                vmm: Arc::new(vmm),
+                vmm,
                 guest_workers: Arc::new(GuestSlots::default()),
                 creates: Arc::new(Mutex::new(CreateClaims::default())),
                 auth,
@@ -356,10 +364,18 @@ async fn handle_node(
     } else {
         None
     };
-    let exec_id = request.message.exec_id();
     let queued = Instant::now();
+    let exec_id = request.message.exec_id();
+    let create = match &request.message {
+        NodeRequest::Create { id, .. } => Some(*id),
+        _ => None,
+    };
     let reply = tokio::task::spawn_blocking(move || {
         let _permit = permit;
+        let _worker = create.map(|id| {
+            CreatePhase::record(id, "node_create_worker_wait", queued.elapsed());
+            CreatePhase::begin(id, "node_create_worker")
+        });
         if let Some(id) = exec_id {
             record_exec_phase(id, "exec_node_worker_wait", queued.elapsed());
         }

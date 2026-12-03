@@ -60,6 +60,11 @@ install -Dm 0755 "$work/$node_release/bin/node" "$root/usr/local/bin/node"
 install -Dm 0644 "$work/$node_release/LICENSE" "$root/usr/local/share/doc/nodejs/LICENSE"
 mkdir -p "$root"/{dev,mnt,proc,root,sys,tmp}
 chmod 1777 "$root/tmp"
+# These files must never carry the image build machine's identity into a guest.
+rm -f -- "$root/etc/machine-id" "$root"/etc/ssh/ssh_host_* "$root/var/lib/systemd/random-seed"
+install -m 0444 /dev/null "$root/etc/machine-id"
+install -d "$root/var/lib/dbus"
+ln -sfn /etc/machine-id "$root/var/lib/dbus/machine-id"
 
 epoch="${SOURCE_DATE_EPOCH:-1704067200}"
 export E2FSPROGS_FAKE_TIME="$epoch"

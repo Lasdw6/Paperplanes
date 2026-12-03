@@ -314,6 +314,44 @@ pub fn remove_cgroup(id: Uuid) -> io::Result<()> {
     }
 }
 
+pub(super) fn vm_fd_capacity() -> io::Result<usize> {
+    let mut limit = MaybeUninit::<libc::rlimit>::uninit();
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, limit.as_mut_ptr()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let soft = unsafe { limit.assume_init() }.rlim_cur;
+    let open = fs::read_dir("/proc/self/fd")?.count() as u64;
+    Ok(fd_capacity(soft, open))
+}
+
+pub(super) fn host_fd_headroom(vcpus: u16) -> io::Result<bool> {
+    let usage = fs::read_to_string("/proc/sys/fs/file-nr")?;
+    let counts = || {
+        let mut fields = usage.split_ascii_whitespace().map(str::parse::<u64>);
+        Some((
+            fields.next()?.ok()?,
+            fields.next()?.ok()?,
+            fields.next()?.ok()?,
+        ))
+    };
+    let (allocated, unused, limit) =
+        counts().ok_or_else(|| io::Error::other("invalid Linux file table accounting"))?;
+    let available = limit.saturating_sub(allocated.saturating_sub(unused));
+    // Reserve space for the VMM's KVM, device and thread descriptors, and
+    // keep room for other services and cleanup under system-wide pressure.
+    Ok(available >= 1_024 + 64 + 8 * u64::from(vcpus))
+}
+
+fn fd_capacity(soft: u64, open: u64) -> usize {
+    // In addition to one persistent pidfd per VM, leave room for parallel
+    // staging, socket calls and child processes, and keep a cleanup reserve.
+    const FD_PER_VM: u64 = 8;
+    const FD_RESERVE: u64 = 64;
+    (soft.saturating_sub(open).saturating_sub(FD_RESERVE) / FD_PER_VM)
+        .try_into()
+        .unwrap_or(usize::MAX)
+}
+
 pub fn available_memory_mib(reserve: u64, reserved: u64) -> io::Result<u64> {
     let contents = fs::read_to_string("/proc/meminfo")?;
     let value = |name: &str| -> io::Result<u64> {
@@ -392,6 +430,13 @@ pub fn reflink(source: &fs::File, destination: &fs::File) -> io::Result<bool> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn fd_budget_preserves_cleanup_and_parallel_work_headroom() {
+        assert_eq!(super::fd_capacity(64, 4), 0);
+        assert_eq!(super::fd_capacity(128, 8), 7);
+        assert_eq!(super::fd_capacity(1024, 8), 119);
+    }
+
     use super::*;
 
     #[test]

@@ -7,6 +7,7 @@ use std::io::{self, Read, Write};
 
 pub const PORT: u32 = 4010;
 pub const READY_PORT: u32 = 4011;
+pub const CLONE_PROTOCOL: u32 = 4;
 pub const MAX_FILE_BYTES: usize = 1024 * 1024;
 pub const MAX_EXEC_OUTPUT: usize = 128 * 1024;
 pub const DEFAULT_EXEC_TIMEOUT_MS: u32 = 30_000;
@@ -18,17 +19,30 @@ pub const MAX_FRAME: usize = 2 * 1024 * 1024;
 pub enum Request {
     Health,
     Exec(ExecRequest),
-    Read { path: String },
-    Write { path: String, data: FileData },
-    SetClock { unix_ns: u64 },
-    SyncForSnapshot,
-    InitializeClone { machine_id: String, seed: [u8; 32] },
+    Read {
+        path: String,
+    },
+    Write {
+        path: String,
+        data: FileData,
+    },
+    SetClock {
+        unix_ns: u64,
+    },
+    PrepareClone,
+    InitializeClone {
+        machine_id: String,
+        seed: [u8; 32],
+        unix_ns: u64,
+    },
 }
 
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(tag = "status", content = "value", rename_all = "snake_case")]
 pub enum Reply {
     Ok,
+    ClonePrepared,
+    CloneInitialized,
     Exec(ExecReply),
     File(FileData),
     NotFound,
@@ -118,6 +132,32 @@ pub fn exec_timeout(request: &ExecRequest) -> u32 {
 mod tests {
     use super::*;
     use serde_json::{from_value, json, to_value};
+
+    #[test]
+    fn clone_initialization_requires_a_clock_and_explicit_acknowledgement() {
+        let seed = [7; 32];
+        let machine_id = "9a75af19f0c94b62a63e879f73242ab3";
+        let legacy = json!({"op": "initialize_clone", "machine_id": machine_id, "seed": seed});
+        assert!(from_value::<Request>(legacy).is_err());
+        let current = to_value(Request::InitializeClone {
+            machine_id: machine_id.to_owned(),
+            seed,
+            unix_ns: 123,
+        })
+        .unwrap();
+        assert!(matches!(
+            from_value(current).unwrap(),
+            Request::InitializeClone { unix_ns: 123, .. }
+        ));
+        assert_eq!(
+            to_value(Reply::ClonePrepared).unwrap(),
+            json!({"status":"clone_prepared"})
+        );
+        assert_eq!(
+            to_value(Reply::CloneInitialized).unwrap(),
+            json!({"status":"clone_initialized"})
+        );
+    }
 
     #[test]
     fn exec_reply_remains_compatible_with_guests_and_nodes_without_timings() {

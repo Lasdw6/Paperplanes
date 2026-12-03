@@ -68,8 +68,8 @@ pub enum StartMode {
     Cold,
     Warm {
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        pool_size: Option<NonZeroU16>,
-        /// Commands run in order inside the network-isolated template.
+        pool_size: Option<u16>,
+        /// Commands run in order after each clone initializes, with egress blocked.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         warmup: Vec<Vec<String>>,
     },
@@ -186,7 +186,7 @@ impl Profile {
             pool_size: Some(size),
             ..
         } = self.start
-            && u32::from(size.get()) > self.admission.max_per_node.get()
+            && u32::from(size) > self.admission.max_per_node.get()
         {
             return Err(ValidationError("pool_size cannot exceed max_per_node"));
         }

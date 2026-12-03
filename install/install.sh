@@ -257,7 +257,7 @@ rm -f -- "$staged_rootfs"
 staged_rootfs=
 ln -sfn -- "$base_image" "$data/assets/agent-rootfs.ext4"
 if "$managed_image"; then
-    printf '3\n' > "$data/assets/agent-rootfs.pp-guest"
+    printf '4\n' > "$data/assets/agent-rootfs.pp-guest"
 else
     rm -f -- "$data/assets/agent-rootfs.pp-guest"
 fi

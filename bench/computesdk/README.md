@@ -59,6 +59,12 @@ public harness writes `results/burst_tti/latest.json`. The task emits a
 sandbox ID in its logs for correlation. Replace those IDs with sample
 numbers before publishing traces.
 
+For latency diagnosis, set `PP_BENCH_TRACE_HTTP=1` and capture stderr. The
+adapter prints request start, socket send, response headers and body completion
+for create and first exec. Join each `paperplanes_burst_http` row to the node
+and server `pp_create` phases by sandbox ID. Compare durations within each
+process because the runner and node use different monotonic clocks.
+
 To repeat with a different CPU, memory or disk allocation, copy the
 released `agent.json` to a new profile ID. Set
 `resources.vcpu`, `resources.memory_mb`, `resources.disk_mb` and

@@ -1,3 +1,5 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
+import { channel } from 'node:diagnostics_channel';
 import { defineProvider } from '@computesdk/provider';
 import type { RunCommandOptions } from 'computesdk';
 
@@ -11,11 +13,33 @@ interface Config {
 interface Sandbox {
   config: Config;
   id: string;
+  createTrace?: HttpTrace;
 }
 
-async function request(config: Config, method: string, path: string, body?: object) {
+interface HttpTrace {
+  startMs: number;
+  sentMs?: number;
+  headersMs?: number;
+  bodyMs?: number;
+}
+
+const traceHttp = process.env.PP_BENCH_TRACE_HTTP === '1';
+const httpTrace = new AsyncLocalStorage<HttpTrace>();
+if (traceHttp) {
+  const requests = new WeakMap<object, HttpTrace>();
+  channel('undici:request:create').subscribe((message) => {
+    const trace = httpTrace.getStore();
+    if (trace) requests.set((message as { request: object }).request, trace);
+  });
+  channel('undici:client:sendHeaders').subscribe((message) => {
+    const trace = requests.get((message as { request: object }).request);
+    if (trace) trace.sentMs ??= performance.now();
+  });
+}
+
+async function request(config: Config, method: string, path: string, body?: object, trace?: HttpTrace) {
   const token = method === 'DELETE' ? config.adminToken : config.operateToken;
-  const response = await fetch(new URL(`/v0/sandboxes${path}`, config.baseUrl), {
+  const send = () => fetch(new URL(`/v0/sandboxes${path}`, config.baseUrl), {
     method,
     headers: {
       Authorization: `Bearer ${token}`,
@@ -24,6 +48,9 @@ async function request(config: Config, method: string, path: string, body?: obje
     body: body ? JSON.stringify(body) : undefined,
     redirect: 'error',
   });
+  if (!trace) return send();
+  const response = await httpTrace.run(trace, send);
+  trace.headersMs = performance.now();
   return response;
 }
 
@@ -38,10 +65,12 @@ const provider = defineProvider<Sandbox, Config>({
   methods: {
     instances: {
       create: async (config) => {
-        const response = await request(config, 'POST', '', { profile_id: config.profileId });
+        const createTrace: HttpTrace | undefined = traceHttp ? { startMs: performance.now() } : undefined;
+        const response = await request(config, 'POST', '', { profile_id: config.profileId }, createTrace);
         requireSuccess(response, 'create');
         const { id } = await response.json();
-        return { instance: { config, id }, instanceId: id };
+        if (createTrace) createTrace.bodyMs = performance.now();
+        return { instance: { config, id, ...(createTrace ? { createTrace } : {}) }, instanceId: id };
       },
       getById: async (config, id) => {
         const response = await request(config, 'GET', `/${encodeURIComponent(id)}`);
@@ -60,7 +89,10 @@ const provider = defineProvider<Sandbox, Config>({
         const response = await request(config, 'DELETE', `/${encodeURIComponent(id)}`);
         if (response.status !== 404) requireSuccess(response, 'destroy');
       },
-      runCommand: async ({ config, id }, command, options?: RunCommandOptions) => {
+      runCommand: async (sandbox, command, options?: RunCommandOptions) => {
+        const { config, id, createTrace } = sandbox;
+        delete sandbox.createTrace;
+        const execTrace: HttpTrace | undefined = createTrace ? { startMs: performance.now() } : undefined;
         const { cwd, env, timeout } = options ?? {};
         const argv = cwd
           ? ['/bin/sh', '-c', 'cd -- "$1" && exec /bin/sh -c "$2"', 'paperplanes', cwd, command]
@@ -69,9 +101,13 @@ const provider = defineProvider<Sandbox, Config>({
         const response = await request(config, 'POST', `/${encodeURIComponent(id)}/exec`, {
           argv,
           timeout_ms: timeout,
-        });
+        }, execTrace);
         requireSuccess(response, 'exec');
         const { exit_code, stdout, stderr } = await response.json();
+        if (execTrace) {
+          execTrace.bodyMs = performance.now();
+          console.error(JSON.stringify({ event: 'paperplanes_burst_http', id, create: createTrace, exec: execTrace }));
+        }
         return { exitCode: exit_code, stdout, stderr };
       },
     },

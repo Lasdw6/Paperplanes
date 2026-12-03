@@ -202,17 +202,12 @@ the API service from starting.
 
 The bundled <code>agent</code> profile uses snapshot-backed warm starts
 on fresh installs. On startup the node boots a private template for each
-warm profile with egress blocked, waits for guest readiness, runs any
-configured warmup commands, flushes the disk, and captures the template.
-The node completes this preparation before systemd starts the API.
-The bundled warmup runs <code>node -v</code> and reads the entire Node
-binary into the guest page cache. Custom warm profiles can set
-<code>start.warmup</code> to an ordered array of command argument arrays.
-Each command has 30 seconds and must exit successfully. Keep warmup
-limited to deterministic work without secrets or tenant data because the
-template's memory and disk are inherited by every clone. Startup logs
-report preparation failures. Already registered profiles retain their
-existing start mode on upgrade. Use a new profile ID to opt in.
+warm profile with egress blocked. The guest bootstrap flushes the disk
+and the node captures the template before systemd starts the API.
+Warm profiles require a guest image that supports the clone bootstrap
+protocol. Use trusted images without credentials or tenant data baked in.
+Startup logs report preparation failures. Already registered profiles
+retain their existing start mode on upgrade. Use a new profile ID to opt in.
 The node checks the stored Firecracker version and CPU model before
 restoring it into a separate jail with a fresh namespace and TAP device.
 A current bundled warm image boots with a shared lower root drive and a
@@ -230,18 +225,29 @@ size exactly. [Linux OverlayFS](https://docs.kernel.org/filesystems/overlayfs.ht
 The clones share root-owned, read-only snapshot backing files. Firecracker
 maps guest memory privately, so writes belong to the individual clone.
 [Firecracker snapshot memory](https://github.com/firecracker-microvm/firecracker/blob/v1.14.1/docs/snapshotting/snapshot-support.md#overview)
-Before serving commands, the clone synchronizes UTC over vsock, receives a
-new <code>/etc/machine-id</code>, updates its persistent and running hostname,
-and reseeds its kernel RNG with 256 bits from the host. Templates contain
-the bundled guest agent and the files baked into the image. The node rebuilds
-the template after a node restart or an image, kernel, or workload definition
-change. [Firecracker snapshot security](https://github.com/firecracker-microvm/firecracker/blob/v1.14.1/docs/snapshotting/snapshot-support.md#snapshot-security-and-uniqueness)
+Before serving commands, the clone reseeds its kernel RNG with 256 bits
+from the host, synchronizes UTC over vsock, and sets a unique machine ID
+and hostname. The bootstrap re-executes guest PID 1 and spawns a fresh guest
+agent before acknowledging initialization. The node discards a clone if
+initialization fails. Each clone uses a separate network namespace and a
+unique host-side address. The guest-side address and MAC are local to
+that namespace.
 
-Set <code>"pool_size": 2</code> in that same <code>start</code> object to
-provision two paused clones when the node starts. Idle clones count against
-host resource admission. After the initial pool is consumed, creates restore
-from the cached template. A capacity error during pool preparation leaves
-the clones prepared so far available.
+Configured warmup commands run on each initialized clone while egress is
+still blocked. Custom profiles can set <code>start.warmup</code> to an
+ordered array of argument arrays. Each command has 30 seconds and must
+exit successfully. The node then applies the workload's egress rules.
+It rebuilds templates when the node restarts or the image, kernel, or
+workload definition changes. [Firecracker snapshot security](https://github.com/firecracker-microvm/firecracker/blob/v1.14.1/docs/snapshotting/snapshot-support.md#snapshot-security-and-uniqueness)
+
+A warm profile prepares paused clones up to its <code>max_per_node</code>,
+subject to available host memory, disk, file descriptors and network slots. Set
+<code>"pool_size": 2</code> to cap the idle pool at two clones or
+<code>"pool_size": 0</code> to use the template without a pool. Startup begins
+prefilling for up to 20 seconds. The node continues filling in the background
+as capacity frees up. A create can restore from the template
+when its pool is empty, and foreground operations can reclaim idle clones
+under host capacity pressure.
 
 If the node restarts, it discards running and starting VMs, cleans up their
 resources and releases the slots. Completed snapshots persist.
