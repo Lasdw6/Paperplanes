@@ -152,7 +152,7 @@ export function checkCredits(before, after) {
   return { ok, current: b, lower_mib: lower, upper_mib: upper, granted_mib: spent };
 }
 
-export function leftovers(snapshot, ids, networks, previouslyStarted) {
+export function leftovers(snapshot, ids, networks, { runId, known, minUnacknowledgedAgeMs = 0 }) {
   if (!snapshot?.sqlite?.active) return ['SQLite inventory unavailable'];
   const found = [];
   for (const id of ids) {
@@ -174,7 +174,8 @@ export function leftovers(snapshot, ids, networks, previouslyStarted) {
     }
   }
   for (const [id, row] of Object.entries(snapshot.sqlite.active)) {
-    if (row.labels?.['bench.reliability.run'] === previouslyStarted.runId && !previouslyStarted.known.has(id)) {
+    const oldEnough = minUnacknowledgedAgeMs === 0 || snapshot.unix_ms - row.created_at_ms >= minUnacknowledgedAgeMs;
+    if (row.labels?.['bench.reliability.run'] === runId && !known.has(id) && oldEnough) {
       found.push((row.ready ? 'unacknowledged create ' : 'pending reservation ') + id);
     }
   }

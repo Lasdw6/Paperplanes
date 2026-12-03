@@ -78,3 +78,15 @@ test('steady sandbox time subtracts the birth time and only overlapping fault wi
     { all: 200, steady: 155 });
   assert.deepEqual(exposure(100, 90, []), { all: 0, steady: 0 });
 });
+
+test('a new in-flight reservation during post-fault churn is not a stranded row', () => {
+  const sample = {
+    unix_ms: 50_000,
+    sqlite: { active: {
+      fresh: { ready: false, created_at_ms: 49_900, labels: { 'bench.reliability.run': 'run' } },
+      stale: { ready: false, created_at_ms: 10_000, labels: { 'bench.reliability.run': 'run' } },
+    } },
+  };
+  assert.deepEqual(leftovers(sample, [], {}, { runId: 'run', known: new Set(), minUnacknowledgedAgeMs: 30_000 }),
+    ['pending reservation stale']);
+});

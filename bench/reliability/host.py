@@ -79,11 +79,11 @@ def resources(storage, node):
 def sql_inventory(check=False):
     try:
         with sqlite3.connect(DATABASE.as_uri() + "?mode=ro", uri=True, timeout=2) as db:
-            rows = db.execute("SELECT id, ready, state, labels FROM sandboxes WHERE deleted = 0").fetchall()
+            rows = db.execute("SELECT id, ready, state, labels, created_at_ms FROM sandboxes WHERE deleted = 0").fetchall()
             return {
                 "active": {str(UUID(bytes=id)): {"ready": bool(ready), "state": state,
-                                               "labels": json.loads(labels)}
-                           for id, ready, state, labels in rows},
+                                               "labels": json.loads(labels), "created_at_ms": created}
+                           for id, ready, state, labels, created in rows},
                 "tombstones": db.execute("SELECT count(*) FROM sandboxes WHERE deleted = 1").fetchone()[0] if check else None,
                 "quick_check": [row[0] for row in db.execute("PRAGMA quick_check")] if check else None,
             }

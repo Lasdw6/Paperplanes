@@ -44,6 +44,7 @@ const hasVmm = (sample, vm) => Boolean(sample?.cgroups[instanceOf(sample, vm)]?.
 const guestMarker = '/root/.paperplanes-reliability-marker';
 const sampleMs = 5000;
 const cleanupGraceMs = 60_000;
+const reconciliationGraceMs = 30_000;
 const probeTimeoutMs = 25_000;
 const known = new Set();
 const live = new Map();
@@ -485,7 +486,7 @@ async function faultRun(scheduled) {
     }
     // Let the standard five-second reconciler run several times before reading
     // its state. The victims remain untouched by the runner through this point.
-    await until(performance.now() + 30_000);
+    await until(performance.now() + reconciliationGraceMs);
     const prior = lastHost;
     const after = await snapshot(true);
     if (spec.losesFleet) {
@@ -505,7 +506,8 @@ async function faultRun(scheduled) {
       sentinels.map((vm) => vm.id));
     }
     const retired = spec.losesFleet ? [...before] : name === 'kill-vmm' ? [injected.victim] : [];
-    fault.leaks = [...leftovers(after, retired.filter(Boolean), networkHistory, { runId, known }),
+    const owned = { runId, known, minUnacknowledgedAgeMs: reconciliationGraceMs };
+    fault.leaks = [...leftovers(after, retired.filter(Boolean), networkHistory, owned),
       ...untrackedResources(prior, after)];
     check('no fault resource leaks', fault.leaks.length === 0, fault.leaks);
     const credits = checkCredits(beforeHost, after);
