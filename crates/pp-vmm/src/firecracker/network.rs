@@ -1,11 +1,22 @@
+mod pool;
+
+pub(super) use pool::NetworkPool;
+
 use pp_profile::Egress;
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::VecDeque,
-    fs,
-    io::{self, Write},
+    collections::{BTreeSet, VecDeque},
+    fs::{self, DirBuilder, File, OpenOptions},
+    io::{self, BufRead, BufReader, Write},
     net::Ipv4Addr,
     num::NonZeroUsize,
+    os::{
+        fd::AsRawFd,
+        unix::{
+            fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
+            process::CommandExt,
+        },
+    },
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{Mutex, PoisonError, mpsc},
@@ -17,6 +28,221 @@ pub const GUEST_IP: &str = "172.30.0.2";
 const GATEWAY: &str = "172.30.0.1";
 const UPLINK: &str = "uplink";
 const TRANSIT_RANGE: &str = "198.18.0.0/15";
+const SLOT_NETWORK: Ipv4Addr = Ipv4Addr::new(198, 18, 0, 0);
+const SLOT_PREFIX: u8 = 18;
+const HOST_TABLE: &str = "paperplanes_host";
+const HOST_LOCK_DIR: &str = "/run/paperplanes-host";
+
+/// Owns the host network and cgroups even when nodes use different state paths.
+pub(super) struct HostNetwork(File);
+
+impl HostNetwork {
+    pub(super) fn lock() -> io::Result<Self> {
+        DirBuilder::new()
+            .mode(0o700)
+            .recursive(true)
+            .create(HOST_LOCK_DIR)?;
+        let directory = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
+            .open(HOST_LOCK_DIR)?;
+        let metadata = directory.metadata()?;
+        if metadata.uid() != 0 || metadata.mode() & 0o077 != 0 {
+            return Err(io::Error::other(format!(
+                "{HOST_LOCK_DIR} must be accessible only to root"
+            )));
+        }
+        directory.try_lock().map_err(|error| {
+            io::Error::other(format!("could not lock {HOST_LOCK_DIR}: {error}"))
+        })?;
+        fs::create_dir_all("/run/netns")?;
+        Ok(Self(directory))
+    }
+
+    fn command(&self, program: &str) -> Command {
+        let mut command = Command::new(program);
+        let fd = self.0.as_raw_fd();
+        // A helper can still be in a privileged syscall when the node dies.
+        // Keep the same flock alive until that helper exits. Only network
+        // helpers inherit it, so surviving jailers cannot prevent recovery.
+        unsafe {
+            command.pre_exec(move || {
+                if libc::fcntl(fd, libc::F_SETFD, 0) == -1 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        command
+    }
+
+    fn ip(&self, args: &[&str]) -> io::Result<()> {
+        output(self.command("ip").args(args)).map(drop)
+    }
+
+    fn nft(&self, rules: &str) -> io::Result<()> {
+        nft(&mut self.command("nft"), rules)
+    }
+
+    pub(super) fn install(&self) -> io::Result<()> {
+        // External replies arrive addressed to the host's NAT IP. Reject
+        // direct transit traffic before it can recreate a freed slot's tuples.
+        let slot_range = format!("{SLOT_NETWORK}/{SLOT_PREFIX}");
+        self.nft(&format!(
+            r#"
+table inet {HOST_TABLE} {{
+    set sandbox_devices {{
+        type ifname;
+    }}
+    set sandbox_links {{
+        type ifname . ipv4_addr;
+    }}
+    chain prerouting {{
+        type filter hook prerouting priority raw; policy accept;
+        ip daddr {slot_range} drop
+        iifname . ip saddr @sandbox_links accept
+        ip saddr {slot_range} drop
+    }}
+    chain output {{
+        type filter hook output priority raw; policy accept;
+        ip daddr {slot_range} ip protocol != icmp drop
+        ip saddr {slot_range} ip protocol != icmp drop
+    }}
+    chain input {{
+        type filter hook input priority -10; policy accept;
+        iifname @sandbox_devices drop
+    }}
+    chain forward {{
+        type filter hook forward priority -10; policy accept;
+        iifname @sandbox_devices oifname @sandbox_devices drop
+        iifname @sandbox_devices ip daddr {{ 169.254.0.0/16, {TRANSIT_RANGE} }} drop
+        iifname @sandbox_devices tcp flags & (fin | syn | rst | ack) != syn ct state new drop
+        iifname . ip saddr @sandbox_links ct direction original ct state {{ new, established }} accept
+        iifname @sandbox_devices drop
+        oifname . ip daddr @sandbox_links ct direction reply ct state {{ established, related }} accept
+        oifname @sandbox_devices drop
+    }}
+    chain nat {{
+        type nat hook postrouting priority srcnat; policy accept;
+        iifname . ip saddr @sandbox_links masquerade
+    }}
+}}
+"#
+        ))?;
+        self.clear_recovered_conntrack(&slot_range)
+    }
+
+    pub(super) fn remove_orphans(&self) -> io::Result<()> {
+        for entry in fs::read_dir("/sys/class/net")? {
+            let name = entry?.file_name();
+            if let Some(name) = name.to_str()
+                && let Some(suffix) = name.strip_prefix("ppv")
+                && suffix.len() == 11
+                && suffix.bytes().all(|byte| byte.is_ascii_hexdigit())
+            {
+                self.ip(&["link", "del", name])?;
+            }
+        }
+        for entry in fs::read_dir("/run/netns")? {
+            if let Some(name) = entry?.file_name().to_str()
+                && runtime_name(name, "pp-")
+            {
+                self.ip(&["netns", "del", name])?;
+            }
+        }
+        let tables = output(self.command("nft").args(["list", "tables"]))?;
+        for line in std::str::from_utf8(&tables)
+            .map_err(io::Error::other)?
+            .lines()
+        {
+            let mut fields = line.split_whitespace();
+            if let (Some("table"), Some(family @ ("inet" | "ip")), Some(name), None) =
+                (fields.next(), fields.next(), fields.next(), fields.next())
+                && (runtime_name(name, "pp_") || (family == "inet" && name == HOST_TABLE))
+            {
+                output(self.command("nft").args(["delete", "table", family, name]))?;
+            }
+        }
+        Ok(())
+    }
+
+    fn clear_recovered_conntrack(&self, slot_range: &str) -> io::Result<()> {
+        // A crash can leave conntrack state with no interface to identify its
+        // slot. Only the original direction supports CIDR filters. Flush it
+        // first, then collect any remaining transit IPs from the table dump.
+        for field in ["--orig-src", "--orig-dst"] {
+            self.delete_conntrack(field, slot_range)?;
+        }
+        let mut child = self
+            .command("conntrack")
+            .env("LC_ALL", "C")
+            .args(["-L", "-f", "ipv4"])
+            .stdout(Stdio::piped())
+            .spawn()?;
+        let stdout = child.stdout.take().expect("conntrack stdout is piped");
+        let addresses = remaining_transit_addresses(BufReader::new(stdout));
+        if !child.wait()?.success() {
+            return Err(io::Error::other("could not list host conntrack entries"));
+        }
+        for address in addresses? {
+            self.clear_conntrack(address)?;
+        }
+        Ok(())
+    }
+
+    fn clear_conntrack(&self, address: Ipv4Addr) -> io::Result<()> {
+        let address = address.to_string();
+        for field in ["--orig-src", "--orig-dst", "--reply-src", "--reply-dst"] {
+            self.delete_conntrack(field, &address)?;
+        }
+        Ok(())
+    }
+
+    fn delete_conntrack(&self, field: &str, address: &str) -> io::Result<()> {
+        let reply = self
+            .command("conntrack")
+            .env("LC_ALL", "C")
+            .args(["-D", "-f", "ipv4", field, address])
+            .output()?;
+        let stderr = String::from_utf8_lossy(&reply.stderr);
+        let no_entries = reply.status.code() == Some(1)
+            && stderr.lines().count() == 1
+            && stderr
+                .trim_end()
+                .ends_with(": 0 flow entries have been deleted.");
+        if !reply.status.success() && !no_entries {
+            return Err(io::Error::other(format!(
+                "could not clear conntrack for {address}: {stderr}"
+            )));
+        }
+        Ok(())
+    }
+}
+
+fn remaining_transit_addresses(reader: impl BufRead) -> io::Result<BTreeSet<Ipv4Addr>> {
+    let mut addresses = BTreeSet::new();
+    let mask = u32::MAX << (32 - SLOT_PREFIX);
+    for line in reader.lines() {
+        let line = line?;
+        let fields = line.split_whitespace().filter_map(|field| {
+            field
+                .strip_prefix("src=")
+                .or_else(|| field.strip_prefix("dst="))
+        });
+        let mut count = 0;
+        for field in fields {
+            let address = field.parse::<Ipv4Addr>().map_err(io::Error::other)?;
+            if u32::from(address) & mask == u32::from(SLOT_NETWORK) {
+                addresses.insert(address);
+            }
+            count += 1;
+        }
+        if count != 4 {
+            return Err(io::Error::other("incomplete host conntrack tuple"));
+        }
+    }
+    Ok(addresses)
+}
 
 /// Hands off namespace setup permits in arrival order without waking other waiters.
 pub(super) struct NetworkSetups {
@@ -68,7 +294,7 @@ impl Drop for NetworkSetup<'_> {
     }
 }
 
-#[derive(Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
 pub struct Network {
     namespace: String,
     host_dev: String,
@@ -82,20 +308,26 @@ pub struct Network {
 impl Network {
     pub fn new(id: Uuid, slot: u16) -> Self {
         let short = id.simple().to_string();
-        let offset = slot * 4;
-        let [high, low] = offset.to_be_bytes();
+        let [high, low] = (slot * 4).to_be_bytes();
         Self {
             namespace: format!("pp-{short}"),
             host_dev: format!("ppv{slot:03x}{}", &short[..8]),
             tap: default_tap(),
             table: format!("pp_{short}"),
             host_ip: Ipv4Addr::new(198, 18, high, low + 1),
-            namespace_ip: Ipv4Addr::new(198, 18, high, low + 2),
+            namespace_ip: namespace_ip(slot),
         }
     }
 
     pub fn path(&self) -> PathBuf {
         Path::new("/run/netns").join(&self.namespace)
+    }
+
+    pub fn matches_slot(&self, slot: u16) -> bool {
+        self.namespace
+            .strip_prefix("pp-")
+            .and_then(|name| Uuid::parse_str(name).ok())
+            .is_some_and(|id| *self == Self::new(id, slot))
     }
 
     pub fn tap(&self) -> &str {
@@ -106,10 +338,10 @@ impl Network {
         format!("ip={GUEST_IP}::{GATEWAY}:255.255.255.252:paperplanes:eth0:off")
     }
 
-    pub fn create(&self, uid: u32, egress: &Egress) -> io::Result<()> {
+    pub fn create(&self, host: &HostNetwork, uid: u32, egress: &Egress) -> io::Result<()> {
         let policy = namespace_policy(egress)?;
-        ip(&["netns", "add", &self.namespace])?;
-        ip(&[
+        host.ip(&["netns", "add", &self.namespace])?;
+        host.ip(&[
             "link",
             "add",
             &self.host_dev,
@@ -121,130 +353,72 @@ impl Network {
             "netns",
             &self.namespace,
         ])?;
-        self.ns_batch(&format!(
+        self.ns_batch(host, &format!(
             "tuntap add dev {} mode tap user {uid}\naddr add {GATEWAY}/30 dev {}\naddr add {}/30 dev {UPLINK}\n",
             self.tap(), self.tap(), self.namespace_ip,
         ))?;
-        ip(&[
+        host.ip(&[
             "addr",
             "add",
             &format!("{}/30", self.host_ip),
             "dev",
             &self.host_dev,
         ])?;
-        let dev = &self.host_dev;
-        let table = &self.table;
-        let addr = self.namespace_ip;
-        let root_policy = format!(
-            r#"
-table inet {table} {{
-    chain input {{
-        type filter hook input priority -10; policy accept;
-        iifname "{dev}" drop
-    }}
-    chain forward {{
-        type filter hook forward priority -10; policy accept;
-        iifname "{dev}" oifname "ppv*" drop
-        iifname "{dev}" ip daddr 169.254.0.0/16 drop
-        iifname "{dev}" ip daddr {TRANSIT_RANGE} drop
-        iifname "{dev}" ip saddr {addr} ct state {{ new, established }} accept
-        iifname "{dev}" drop
-        oifname "{dev}" ip daddr {addr} ct state {{ established, related }} accept
-        oifname "{dev}" drop
-    }}
-}}
-table ip {table} {{
-    chain nat {{
-        type nat hook postrouting priority srcnat; policy accept;
-        iifname "{dev}" ip saddr {addr} masquerade
-    }}
-}}
-"#
-        );
-        nft(&mut Command::new("nft"), &root_policy)?;
-        let mut ns_nft = Command::new("ip");
-        ns_nft.args(["netns", "exec", &self.namespace, "nft"]);
-        nft(&mut ns_nft, &policy)?;
-        self.ns_batch(&format!(
+        self.update_host_firewall(host, "add")?;
+        self.install_policy(host, &policy)?;
+        self.ns_batch(host, &format!(
             "link set dev lo up\nlink set dev {} up\nlink set dev {UPLINK} up\nroute add default via {}\n",
             self.tap(), self.host_ip,
         ))?;
-        ip(&["link", "set", "dev", &self.host_dev, "up"])?;
-        self.ns(&["sysctl", "-qw", "net.ipv4.ip_forward=1"])
+        self.ns(host, &["sysctl", "-qw", "net.ipv4.ip_forward=1"])?;
+        host.ip(&["link", "set", "dev", &self.host_dev, "up"])
     }
 
-    pub fn remove(&self) -> io::Result<()> {
-        // A missing link or namespace also occurs when the node restarts after host boot.
-        let mut error = None;
-        if Path::new("/sys/class/net").join(&self.host_dev).exists() {
-            error = ip(&["link", "del", &self.host_dev]).err();
+    pub fn apply_egress(&self, host: &HostNetwork, egress: &Egress) -> io::Result<()> {
+        // Ready stacks have never run a VM and have an empty egress chain.
+        if egress.allowlist.is_empty() {
+            return Ok(());
         }
-        if self.path().exists()
-            && let Err(failure) = ip(&["netns", "del", &self.namespace])
-        {
-            error.get_or_insert(failure);
+        let rules = egress_rules(egress)?;
+        let mut batch = String::new();
+        for rule in rules.lines() {
+            use std::fmt::Write as _;
+            writeln!(batch, "add rule inet paperplanes egress {rule}")
+                .expect("writing to a string succeeds");
         }
-        match output(Command::new("nft").args(["list", "tables"])) {
-            Ok(tables) => {
-                let tables = String::from_utf8_lossy(&tables);
-                for family in ["inet", "ip"] {
-                    if tables
-                        .lines()
-                        .any(|line| line == format!("table {family} {}", self.table))
-                        && let Err(failure) = output(Command::new("nft").args([
-                            "delete",
-                            "table",
-                            family,
-                            &self.table,
-                        ]))
-                    {
-                        error.get_or_insert(failure);
-                    }
-                }
-            }
-            Err(failure) => {
-                error.get_or_insert(failure);
-            }
-        }
-        error.map_or(Ok(()), Err)
+        self.install_policy(host, &batch)
     }
 
-    pub fn remove_orphans() -> io::Result<()> {
-        for entry in fs::read_dir("/sys/class/net")? {
-            let entry = entry?;
-            let name = entry.file_name();
-            if let Some(name) = name.to_str()
-                && name.strip_prefix("ppv").is_some_and(|suffix| {
-                    suffix.len() == 11 && suffix.bytes().all(|byte| byte.is_ascii_hexdigit())
-                })
-            {
-                ip(&["link", "del", name])?;
-            }
-        }
-        if Path::new("/run/netns").exists() {
-            for entry in fs::read_dir("/run/netns")? {
-                let entry = entry?;
-                if let Some(name) = entry.file_name().to_str()
-                    && runtime_name(name, "pp-")
-                {
-                    ip(&["netns", "del", name])?;
-                }
-            }
-        }
-        let tables = output(Command::new("nft").args(["list", "tables"]))?;
-        for line in std::str::from_utf8(&tables)
-            .map_err(io::Error::other)?
-            .lines()
+    fn install_policy(&self, host: &HostNetwork, policy: &str) -> io::Result<()> {
+        let mut command = host.command("ip");
+        command.args(["netns", "exec", &self.namespace, "nft"]);
+        nft(&mut command, policy)
+    }
+
+    pub fn remove(&self, host: &HostNetwork) -> io::Result<()> {
+        // Disconnect the peer before flushing. A failed cleanup keeps the
+        // slot reserved, and retries can start after any of these steps.
+        if Path::new("/sys/class/net")
+            .join(&self.host_dev)
+            .try_exists()?
         {
-            let mut fields = line.split_whitespace();
-            if let (Some("table"), Some(family @ ("inet" | "ip")), Some(name), None) =
-                (fields.next(), fields.next(), fields.next(), fields.next())
-                && runtime_name(name, "pp_")
-            {
-                output(Command::new("nft").args(["delete", "table", family, name]))?;
-            }
+            host.ip(&["link", "del", &self.host_dev])?;
         }
-        Ok(())
+        if self.path().try_exists()? {
+            host.ip(&["netns", "del", &self.namespace])?;
+        }
+        self.update_host_firewall(host, "destroy")?;
+        host.clear_conntrack(self.namespace_ip)
+    }
+
+    fn update_host_firewall(&self, host: &HostNetwork, operation: &str) -> io::Result<()> {
+        let dev = &self.host_dev;
+        let addr = self.namespace_ip;
+        host.nft(&format!(
+            r#"{operation} element inet {HOST_TABLE} sandbox_devices {{ "{dev}" }}
+{operation} element inet {HOST_TABLE} sandbox_links {{ "{dev}" . {addr} }}
+"#,
+        ))
     }
 
     pub fn host_forwarding() -> io::Result<()> {
@@ -256,20 +430,25 @@ table ip {table} {{
         Ok(())
     }
 
-    fn ns(&self, args: &[&str]) -> io::Result<()> {
+    fn ns(&self, host: &HostNetwork, args: &[&str]) -> io::Result<()> {
         output(
-            Command::new("ip")
+            host.command("ip")
                 .args(["netns", "exec", &self.namespace])
                 .args(args),
         )
         .map(drop)
     }
 
-    fn ns_batch(&self, commands: &str) -> io::Result<()> {
-        let mut command = Command::new("ip");
+    fn ns_batch(&self, host: &HostNetwork, commands: &str) -> io::Result<()> {
+        let mut command = host.command("ip");
         command.args(["netns", "exec", &self.namespace, "ip", "-batch", "-"]);
         feed(&mut command, commands)
     }
+}
+
+fn namespace_ip(slot: u16) -> Ipv4Addr {
+    let [high, low] = (slot * 4).to_be_bytes();
+    Ipv4Addr::new(198, 18, high, low + 2)
 }
 
 fn default_tap() -> String {
@@ -281,7 +460,7 @@ fn runtime_name(name: &str, prefix: &str) -> bool {
         .is_some_and(|suffix| suffix.len() == 32 && Uuid::parse_str(suffix).is_ok())
 }
 
-fn namespace_policy(egress: &Egress) -> io::Result<String> {
+fn egress_rules(egress: &Egress) -> io::Result<String> {
     use std::fmt::Write as _;
     let mut rules = String::new();
     for rule in &egress.allowlist {
@@ -294,9 +473,14 @@ fn namespace_policy(egress: &Egress) -> io::Result<String> {
                 "Firecracker egress rules require an IPv4 address or CIDR",
             ));
         };
-        writeln!(rules, r#"        iifname "{TAP}" oifname "{UPLINK}" ip saddr {GUEST_IP} ip daddr {address}/{prefix} tcp dport {} ct state {{ new, established }} accept"#, rule.port)
+        writeln!(rules, r#"iifname "{TAP}" oifname "{UPLINK}" ip saddr {GUEST_IP} ip daddr {address}/{prefix} tcp dport {} ct state {{ new, established }} accept"#, rule.port)
             .expect("writing to a string succeeds");
     }
+    Ok(rules)
+}
+
+fn namespace_policy(egress: &Egress) -> io::Result<String> {
+    let rules = egress_rules(egress)?;
     Ok(format!(
         r#"
 table inet paperplanes {{
@@ -307,9 +491,12 @@ table inet paperplanes {{
         type filter hook forward priority filter; policy drop;
         iifname "{TAP}" ip daddr 169.254.0.0/16 drop
         iifname "{TAP}" ip daddr {TRANSIT_RANGE} drop
-{rules}
-        iifname "{UPLINK}" oifname "{TAP}" ip daddr {GUEST_IP} ct state {{ established, related }} accept
+        iifname "{TAP}" tcp flags & (fin | syn | rst | ack) != syn ct state new drop
+        iifname "{TAP}" ct direction original jump egress
+        iifname "{UPLINK}" oifname "{TAP}" ip daddr {GUEST_IP} ct direction reply ct state {{ established, related }} accept
     }}
+    chain egress {{
+{rules}    }}
 }}
 table ip paperplanes {{
     chain nat {{
@@ -319,10 +506,6 @@ table ip paperplanes {{
 }}
 "#
     ))
-}
-
-fn ip(args: &[&str]) -> io::Result<()> {
-    output(Command::new("ip").args(args)).map(drop)
 }
 
 fn nft(command: &mut Command, rules: &str) -> io::Result<()> {
@@ -370,6 +553,21 @@ mod tests {
         },
         thread,
     };
+
+    #[test]
+    fn finds_recovered_transit_addresses_in_both_directions() {
+        let entries = b"udp 17 10 src=192.0.2.1 dst=192.0.2.2 sport=42 dport=43 src=198.18.0.2 dst=192.0.2.1\n\
+                        tcp 6 10 src=198.18.63.254 dst=192.0.2.2 sport=42 dport=43 src=192.0.2.2 dst=198.18.64.2\n";
+        let actual = remaining_transit_addresses(&entries[..]).unwrap();
+        assert_eq!(
+            actual,
+            BTreeSet::from([
+                "198.18.0.2".parse().unwrap(),
+                "198.18.63.254".parse().unwrap()
+            ])
+        );
+        assert!(remaining_transit_addresses(&b"src=192.0.2.1\n"[..]).is_err());
+    }
 
     #[test]
     fn bounds_concurrent_network_setups_and_returns_all_permits() {

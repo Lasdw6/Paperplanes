@@ -88,9 +88,12 @@ enum Command {
         /// Expected number of sandboxes using the disk heavily at once.
         #[arg(long, env = "PP_NODE_DISK_ACTIVE_SANDBOXES", default_value = "4")]
         disk_active_sandboxes: NonZeroU32,
-        /// Maximum number of concurrent namespace, TAP, and firewall setups.
-        #[arg(long, default_value = "8")]
+        /// Maximum concurrent on-demand network setups.
+        #[arg(long, default_value_t = network_setup_concurrency())]
         network_setup_concurrency: NonZeroUsize,
+        /// Number of idle network stacks to prepare. Defaults to host and profile capacity.
+        #[arg(long, value_parser = clap::value_parser!(u16).range(0..=i64::from(pp_vmm::firecracker::MAX_NETWORK_POOL_SIZE)))]
+        network_pool_size: Option<u16>,
         #[arg(long, default_value = "/usr/local/bin/jailer")]
         jailer: PathBuf,
         #[arg(long, default_value = "/usr/local/bin/firecracker")]
@@ -157,12 +160,13 @@ async fn main() -> Result<(), Box<dyn Error>> {
             disk_ops_per_sec,
             disk_active_sandboxes,
             network_setup_concurrency,
+            network_pool_size,
             jailer,
             firecracker,
         } => {
             let listener = activated_listener()?;
             let auth = RuntimeToken::new(&fs::read_to_string(token_file)?)?;
-            let vmm = pp_vmm::firecracker::Firecracker::open(
+            let mut vmm = pp_vmm::firecracker::Firecracker::open(
                 &assets,
                 &state,
                 &sandbox_dir,
@@ -185,6 +189,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
                 None => pp_profile::built_in_profiles()?,
             };
             vmm.prepare_warm_profiles(&profiles);
+            vmm.prepare_network_pool(&profiles, network_pool_size)?;
             let router = pp_server::node_router(vmm, auth);
             notify_node_ready()?;
             axum::serve(listener, router)
@@ -201,6 +206,12 @@ async fn main() -> Result<(), Box<dyn Error>> {
         }
     }
     Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn network_setup_concurrency() -> NonZeroUsize {
+    let cpus = std::thread::available_parallelism().map_or(8, NonZeroUsize::get);
+    NonZeroUsize::new(cpus.clamp(8, 32)).expect("the lower bound is positive")
 }
 
 #[cfg(target_os = "linux")]

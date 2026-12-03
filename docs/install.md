@@ -129,9 +129,24 @@ with scope <code>host</code> and the limiting resource's counts in MiB.
 Each sandbox has a cgroup v2 CPU quota matching its vCPUs and a memory limit
 that includes monitor overhead and 512 MiB for host-side disk writeback.
 Each VM accepts one in-flight guest request.
-The node flag <code>--network-setup-concurrency</code> limits concurrent
-namespace, TAP, and firewall setup. The default is eight concurrent setups.
-Waiting setups receive permits in arrival order. Each sandbox receives its own network.
+
+The node prepares isolated namespace, TAP, and firewall stacks before it
+signals readiness. By default, the pool covers the largest burst that one
+installed workload profile can admit, bounded by its <code>max_per_node</code>,
+available host memory and disk, and 256 stacks. The node gives each sandbox a
+stack with its own egress rules, destroys that stack on deletion, and refills
+the pool in the background. Pass <code>--network-pool-size</code> to the
+installer or node to set the number of idle stacks explicitly. A value
+of 0 disables prebuilding. Use 0 for an existing installation when
+running the metal validation script's zero-network-resources check.
+
+When the pool is empty, the node builds stacks on demand. The default setup
+concurrency follows the CPUs available to the node, with a minimum of 8 and
+a maximum of 32. Waiting on-demand setups receive permits in arrival order.
+Pass <code>--network-setup-concurrency</code> to the installer or node to
+override the default. The <code>network_pool_claim</code> phase measures egress
+configuration on a pool hit. <code>netns_wait</code> and
+<code>netns_tap_nft</code> measure on-demand setup.
 The bundled guest signals readiness over vsock after it starts listening for
 commands. Images without guest protocol metadata use the health probe for
 compatibility.

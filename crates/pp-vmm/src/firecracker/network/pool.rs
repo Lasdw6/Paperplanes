@@ -1,0 +1,597 @@
+use super::{HostNetwork, Network};
+use pp_profile::{Egress, EgressMode};
+use std::{
+    collections::VecDeque,
+    io,
+    sync::{
+        Arc, Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread::{self, JoinHandle},
+    time::{Duration, Instant},
+};
+use uuid::Uuid;
+
+const REFILL_INTERVAL: Duration = Duration::from_millis(250);
+
+pub(in crate::firecracker) struct NetworkPool {
+    state: Arc<PoolState>,
+    worker: Option<JoinHandle<()>>,
+}
+
+struct PoolState {
+    host: Arc<HostNetwork>,
+    slots: Mutex<Slots>,
+    uid_base: u32,
+    stopping: AtomicBool,
+}
+
+struct Slots {
+    free: Vec<u16>,
+    ready: Vec<(u16, Network)>,
+    cleaning: VecDeque<(u16, Network)>,
+    building: usize,
+    uncommitted: usize,
+    last_claim: Option<Instant>,
+}
+
+impl NetworkPool {
+    pub(in crate::firecracker) fn new(
+        host: Arc<HostNetwork>,
+        max_slots: u16,
+        uid_base: u32,
+    ) -> Self {
+        Self {
+            state: Arc::new(PoolState {
+                host,
+                slots: Mutex::new(Slots {
+                    free: (0..max_slots).rev().collect(),
+                    ready: Vec::new(),
+                    cleaning: VecDeque::new(),
+                    building: 0,
+                    uncommitted: 0,
+                    last_claim: None,
+                }),
+                uid_base,
+                stopping: AtomicBool::new(false),
+            }),
+            worker: None,
+        }
+    }
+
+    pub(in crate::firecracker) fn start(
+        &mut self,
+        target: usize,
+        concurrency: usize,
+    ) -> io::Result<()> {
+        if self.worker.is_some() {
+            return Err(io::Error::other("network pool is already running"));
+        }
+        if target == 0 {
+            return Ok(());
+        }
+        // Let iproute2 set up the namespace mount before creating stacks in parallel.
+        if self.state.refill_one(target, false) {
+            thread::scope(|scope| {
+                for _ in 0..concurrency.min(target - 1) {
+                    scope.spawn(|| while self.state.refill_one(target, false) {});
+                }
+            });
+        }
+        tracing::info!(
+            target,
+            ready = self.state.slots().ready.len(),
+            "network pool prepared"
+        );
+        let state = Arc::clone(&self.state);
+        self.worker = Some(
+            thread::Builder::new()
+                .name("paperplanes-network-pool".into())
+                .spawn(move || {
+                    while !state.stopping.load(Ordering::Acquire) {
+                        if !state.retry_cleanup() || !state.refill_one(target, true) {
+                            thread::park_timeout(REFILL_INTERVAL);
+                        }
+                    }
+                })?,
+        );
+        Ok(())
+    }
+
+    pub(in crate::firecracker) fn claim(&self, id: Uuid) -> Option<(u16, Network, bool)> {
+        let mut slots = self.state.slots();
+        slots.last_claim = Some(Instant::now());
+        if let Some((slot, network)) = slots.ready.pop() {
+            slots.uncommitted += 1;
+            return Some((slot, network, true));
+        }
+        let slot = slots.free.pop()?;
+        Some((slot, Network::new(id, slot), false))
+    }
+
+    // Only a stack that has never been assigned to a VM can return to ready.
+    pub(in crate::firecracker) fn abandon(&self, slot: u16, network: Network, prepared: bool) {
+        let mut slots = self.state.slots();
+        if prepared {
+            slots.uncommitted -= 1;
+            slots.ready.push((slot, network));
+        } else {
+            slots.free.push(slot);
+        }
+    }
+
+    pub(in crate::firecracker) fn commit(&self, prepared: bool) {
+        if prepared {
+            self.state.slots().uncommitted -= 1;
+        }
+    }
+
+    pub(in crate::firecracker) fn release(&self, slot: u16) {
+        self.state.slots().free.push(slot);
+    }
+}
+
+impl Drop for NetworkPool {
+    fn drop(&mut self) {
+        if let Some(worker) = self.worker.take() {
+            self.state.stopping.store(true, Ordering::Release);
+            worker.thread().unpark();
+            if worker.join().is_err() {
+                tracing::error!("network refill worker panicked");
+            }
+        }
+        let mut slots = self.state.slots();
+        let ready = std::mem::take(&mut slots.ready);
+        let cleaning = std::mem::take(&mut slots.cleaning);
+        drop(slots);
+        for (slot, network) in ready.into_iter().chain(cleaning) {
+            if let Err(error) = network.remove(&self.state.host) {
+                tracing::warn!(slot, %error, "network stack will be cleaned up on restart");
+            }
+        }
+    }
+}
+
+impl PoolState {
+    fn slots(&self) -> MutexGuard<'_, Slots> {
+        self.slots.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn reserve_build(&self, target: usize, background: bool) -> Option<u16> {
+        let mut slots = self.slots();
+        if slots.ready.len() + slots.building + slots.uncommitted >= target
+            || !slots.cleaning.is_empty()
+        {
+            return None;
+        }
+        // Refill one stack at a time after a burst, using no foreground setup
+        // permits. Keep a cold slot available near the namespace limit.
+        if background
+            && (slots.free.len() <= 1
+                || slots
+                    .last_claim
+                    .is_some_and(|claim| claim.elapsed() < REFILL_INTERVAL))
+        {
+            return None;
+        }
+        let slot = slots.free.pop()?;
+        slots.building += 1;
+        Some(slot)
+    }
+
+    fn refill_one(&self, target: usize, background: bool) -> bool {
+        let Some(slot) = self.reserve_build(target, background) else {
+            return false;
+        };
+        let network = Network::new(Uuid::new_v4(), slot);
+        let egress = Egress {
+            mode: EgressMode::DenyByDefault,
+            allowlist: Vec::new(),
+        };
+        if let Err(error) = network.create(&self.host, self.uid_base + u32::from(slot), &egress) {
+            tracing::warn!(slot, %error, "could not prepare network stack");
+            let cleanup = network.remove(&self.host);
+            let mut slots = self.slots();
+            slots.building -= 1;
+            if let Err(error) = cleanup {
+                tracing::warn!(slot, %error, "will retry network cleanup before reusing slot");
+                slots.cleaning.push_back((slot, network));
+            } else {
+                slots.free.push(slot);
+            }
+            return false;
+        }
+        let mut slots = self.slots();
+        slots.building -= 1;
+        slots.ready.push((slot, network));
+        true
+    }
+
+    fn retry_cleanup(&self) -> bool {
+        let pending = self.slots().cleaning.pop_front();
+        let Some((slot, network)) = pending else {
+            return true;
+        };
+        if network.remove(&self.host).is_ok() {
+            self.slots().free.push(slot);
+            true
+        } else {
+            self.slots().cleaning.push_back((slot, network));
+            false
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::firecracker::network::{HOST_TABLE, output};
+    use pp_profile::EgressRule;
+    use std::{
+        collections::HashSet,
+        io::{BufRead, BufReader},
+        path::Path,
+        process::{Command, Stdio},
+    };
+
+    #[test]
+    fn ready_building_and_claimed_stacks_share_one_slot_budget() {
+        let host = Arc::new(HostNetwork(tempfile::tempfile().unwrap()));
+        let pool = NetworkPool::new(host, 3, 200_000);
+        let ready = pool.state.reserve_build(1, false).unwrap();
+        assert!(pool.state.reserve_build(1, false).is_none());
+        let network = Network::new(Uuid::new_v4(), ready);
+        {
+            let mut slots = pool.state.slots();
+            slots.building -= 1;
+            slots.ready.push((ready, network.clone()));
+        }
+        let (slot, claimed, prepared) = pool.claim(Uuid::new_v4()).unwrap();
+        assert!(prepared && slot == ready && claimed == network);
+        assert!(pool.state.reserve_build(1, false).is_none());
+        pool.abandon(slot, claimed, prepared);
+        let (slot, _, prepared) = pool.claim(Uuid::new_v4()).unwrap();
+        assert!(prepared && slot == ready);
+        pool.commit(prepared);
+
+        let building = pool.state.reserve_build(1, false).unwrap();
+        let (cold, cold_network, prepared) = pool.claim(Uuid::new_v4()).unwrap();
+        assert!(!prepared);
+        assert_eq!(HashSet::from([ready, building, cold]).len(), 3);
+        assert!(pool.claim(Uuid::new_v4()).is_none());
+        pool.abandon(cold, cold_network, false);
+        assert_eq!(pool.claim(Uuid::new_v4()).unwrap().0, cold);
+        pool.release(cold);
+        pool.release(ready);
+        assert!(pool.state.reserve_build(1, true).is_none());
+    }
+
+    #[test]
+    fn background_refill_leaves_capacity_for_cold_claims() {
+        let host = Arc::new(HostNetwork(tempfile::tempfile().unwrap()));
+        let pool = NetworkPool::new(host, 2, 200_000);
+        assert!(pool.state.reserve_build(2, true).is_some());
+        assert!(pool.state.reserve_build(2, true).is_none());
+        assert!(pool.claim(Uuid::new_v4()).is_some());
+    }
+
+    #[test]
+    #[ignore = "requires root in a dedicated Linux mount and network namespace"]
+    fn isolates_egress_between_claims_and_cleans_up_networks() {
+        assert_eq!(std::env::var("PP_NETWORK_POOL_TEST").as_deref(), Ok("1"));
+        let host = Arc::new(HostNetwork::lock().unwrap());
+        assert!(HostNetwork::lock().is_err());
+        host.remove_orphans().unwrap();
+        host.install().unwrap();
+        let mut pool = NetworkPool::new(Arc::clone(&host), 2, 200_000);
+        pool.start(1, 1).unwrap();
+        let (slot, first, prepared) = pool.claim(Uuid::new_v4()).unwrap();
+        assert!(prepared && first.matches_slot(slot));
+        pool.commit(prepared);
+        let (cold, cold_network, prepared) = pool.claim(Uuid::new_v4()).unwrap();
+        assert!(!prepared);
+        assert_ne!(first.namespace_ip, cold_network.namespace_ip);
+        assert!(pool.claim(Uuid::new_v4()).is_none());
+        pool.abandon(cold, cold_network, prepared);
+
+        let egress = |address: &str| Egress {
+            mode: EgressMode::DenyByDefault,
+            allowlist: vec![EgressRule {
+                host: address.into(),
+                port: 443_u16.try_into().unwrap(),
+            }],
+        };
+        let rules = |network: &Network| {
+            String::from_utf8(
+                output(Command::new("ip").args([
+                    "netns",
+                    "exec",
+                    &network.namespace,
+                    "nft",
+                    "list",
+                    "chain",
+                    "inet",
+                    "paperplanes",
+                    "egress",
+                ]))
+                .unwrap(),
+            )
+            .unwrap()
+        };
+        let seed_conntrack = |original: &str, reply: &str| {
+            output(Command::new("conntrack").args([
+                "-I",
+                "-p",
+                "udp",
+                "--orig-src",
+                original,
+                "--orig-dst",
+                "192.0.2.1",
+                "--reply-src",
+                reply,
+                "--reply-dst",
+                original,
+                "--sport",
+                "4242",
+                "--dport",
+                "4343",
+                "--reply-port-src",
+                "4343",
+                "--reply-port-dst",
+                "4242",
+                "--timeout",
+                "60",
+            ]))
+            .unwrap();
+        };
+        let conntrack = |field: &str, network: &Network| {
+            output(Command::new("conntrack").args([
+                "-L",
+                "-f",
+                "ipv4",
+                field,
+                &network.namespace_ip.to_string(),
+            ]))
+            .unwrap()
+        };
+        let assert_removed = |network: &Network| {
+            assert!(!network.path().exists());
+            assert!(!Path::new("/sys/class/net").join(&network.host_dev).exists());
+            let host_rules = output(Command::new("nft").args(["list", "ruleset"])).unwrap();
+            assert!(
+                !String::from_utf8(host_rules)
+                    .unwrap()
+                    .contains(&network.host_dev)
+            );
+            assert!(conntrack("--orig-src", network).is_empty());
+            assert!(conntrack("--reply-src", network).is_empty());
+        };
+
+        assert!(!rules(&first).contains("accept"));
+        // A rejected allowlist must leave even its valid first entry uninstalled.
+        let mut rejected = egress("192.0.2.10");
+        rejected.allowlist.extend(egress("invalid IPv4").allowlist);
+        assert!(first.apply_egress(&host, &rejected).is_err());
+        assert!(!rules(&first).contains("accept"));
+        check_tcp_egress(&host, &first, &egress("192.0.2.250"));
+        assert!(rules(&first).contains("192.0.2.250"));
+        first
+            .ns(
+                &host,
+                &["ip", "link", "add", "tenant-dummy", "type", "dummy"],
+            )
+            .unwrap();
+        first
+            .ns_batch(&host, "route add blackhole 203.0.113.0/24\nneigh replace 198.18.0.1 lladdr 02:00:00:00:12:34 nud permanent dev uplink\n")
+            .unwrap();
+        seed_conntrack(&first.namespace_ip.to_string(), "192.0.2.1");
+        seed_conntrack("192.0.2.2", &first.namespace_ip.to_string());
+        assert!(!conntrack("--orig-src", &first).is_empty());
+        assert!(!conntrack("--reply-src", &first).is_empty());
+        first.remove(&host).unwrap();
+        assert_removed(&first);
+        pool.release(slot);
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while pool.state.slots().ready.is_empty() {
+            assert!(
+                Instant::now() < deadline,
+                "the background worker did not refill"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        let (next_slot, next, prepared) = pool.claim(Uuid::new_v4()).unwrap();
+        assert!(prepared && next_slot == slot);
+        assert_ne!(first.namespace, next.namespace);
+        assert_eq!(first.namespace_ip, next.namespace_ip);
+        assert!(
+            next.ns(&host, &["ip", "link", "show", "dev", "tenant-dummy"])
+                .is_err()
+        );
+        assert!(
+            output(host.command("ip").args([
+                "-n",
+                &next.namespace,
+                "route",
+                "show",
+                "203.0.113.0/24",
+            ]))
+            .unwrap()
+            .is_empty()
+        );
+        assert!(
+            output(host.command("ip").args([
+                "-n",
+                &next.namespace,
+                "neigh",
+                "show",
+                "nud",
+                "permanent",
+            ]))
+            .unwrap()
+            .is_empty()
+        );
+        assert!(!rules(&next).contains("accept"));
+        next.apply_egress(&host, &egress("192.0.2.20")).unwrap();
+        assert!(rules(&next).contains("192.0.2.20"));
+        assert!(!rules(&next).contains("192.0.2.250"));
+        seed_conntrack("192.0.2.2", &next.namespace_ip.to_string());
+
+        // The claimed stack is outside the idle pool. The startup sweep also
+        // removes stacks without a surviving machine record after a crash.
+        drop(pool);
+        assert!(next.path().exists());
+        // Also exercise a crash after the veth was removed but before conntrack was flushed.
+        host.ip(&["link", "del", &next.host_dev]).unwrap();
+        assert!(!conntrack("--reply-src", &next).is_empty());
+        host.remove_orphans().unwrap();
+        host.install().unwrap();
+        assert_removed(&next);
+
+        // A broken host firewall leaves a partial setup. Its IP stays reserved
+        // until an idempotent cleanup succeeds.
+        host.nft(&format!(
+            "delete table inet {HOST_TABLE}\ntable inet {HOST_TABLE} {{\n    set sandbox_devices {{ type inet_service; }}\n}}\n"
+        ))
+        .unwrap();
+        let pool = NetworkPool::new(Arc::clone(&host), 2, 200_000);
+        assert!(!pool.state.refill_one(1, false));
+        assert_eq!(pool.state.slots().cleaning.len(), 1);
+        let (other, _, _) = pool.claim(Uuid::new_v4()).unwrap();
+        assert_eq!(other, 1);
+        assert!(pool.claim(Uuid::new_v4()).is_none());
+        host.remove_orphans().unwrap();
+        host.install().unwrap();
+        assert!(pool.state.retry_cleanup());
+        assert_eq!(pool.claim(Uuid::new_v4()).unwrap().0, 0);
+        drop(pool);
+
+        let mut pool = NetworkPool::new(Arc::clone(&host), 128, 200_000);
+        pool.start(100, 32).unwrap();
+        let slots = pool.state.slots();
+        assert_eq!(slots.ready.len(), 100);
+        let addresses: HashSet<_> = slots
+            .ready
+            .iter()
+            .map(|(_, net)| net.namespace_ip)
+            .collect();
+        assert_eq!(addresses.len(), 100);
+        assert_eq!(
+            output(Command::new("nft").args(["list", "tables"])).unwrap(),
+            format!("table inet {HOST_TABLE}\n").as_bytes(),
+        );
+        let idle = slots.ready[0].1.clone();
+        drop(slots);
+        drop(pool);
+        assert_removed(&idle);
+        host.remove_orphans().unwrap();
+        assert!(
+            !std::fs::read_dir("/run/netns")
+                .unwrap()
+                .any(|entry| entry.is_ok())
+        );
+        assert!(
+            output(Command::new("nft").args(["list", "tables"]))
+                .unwrap()
+                .is_empty()
+        );
+
+        let mut helper = host.command("sleep").arg("60").spawn().unwrap();
+        drop(host);
+        assert!(HostNetwork::lock().is_err());
+        helper.kill().unwrap();
+        helper.wait().unwrap();
+        assert!(HostNetwork::lock().is_ok());
+    }
+
+    fn check_tcp_egress(host: &HostNetwork, network: &Network, policy: &Egress) {
+        let guest = "test-guest";
+        let peer = "test-peer";
+        host.ip(&["netns", "add", guest]).unwrap();
+        host.ip(&["netns", "add", peer]).unwrap();
+        output(
+            host.command("sysctl")
+                .args(["-qw", "net.ipv4.ip_forward=1"]),
+        )
+        .unwrap();
+
+        // Substitute a veth for the TAP to exercise the real packet path without KVM.
+        network.ns_batch(host, "link del tap0\nlink add tap0 type veth peer name eth0 netns test-guest\naddr add 172.30.0.1/30 dev tap0\nlink set tap0 up\n").unwrap();
+        host.ip(&["-n", guest, "addr", "add", "172.30.0.2/30", "dev", "eth0"])
+            .unwrap();
+        host.ip(&["-n", guest, "link", "set", "eth0", "up"])
+            .unwrap();
+        host.ip(&["-n", guest, "route", "add", "default", "via", "172.30.0.1"])
+            .unwrap();
+        host.ip(&[
+            "link", "add", "test-ext", "type", "veth", "peer", "name", "eth0", "netns", peer,
+        ])
+        .unwrap();
+        host.ip(&["addr", "add", "192.0.2.249/30", "dev", "test-ext"])
+            .unwrap();
+        host.ip(&["link", "set", "test-ext", "up"]).unwrap();
+        host.ip(&["-n", peer, "addr", "add", "192.0.2.250/30", "dev", "eth0"])
+            .unwrap();
+        host.ip(&["-n", peer, "link", "set", "eth0", "up"]).unwrap();
+
+        let mut server = host
+            .command("ip")
+            .args([
+                "netns",
+                "exec",
+                peer,
+                "python3",
+                "-c",
+                r#"
+import socket
+with socket.socket() as listener:
+    listener.bind(('192.0.2.250', 443))
+    listener.listen()
+    listener.settimeout(15)
+    print('ready', flush=True)
+    connection, address = listener.accept()
+    with connection:
+        assert address[0] == '192.0.2.249'
+        connection.sendall(b'ok')
+"#,
+            ])
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut ready = String::new();
+        BufReader::new(server.stdout.take().unwrap())
+            .read_line(&mut ready)
+            .unwrap();
+        assert_eq!(ready.trim_end(), "ready");
+
+        let connect = || {
+            output(host.command("ip").args([
+                "netns",
+                "exec",
+                guest,
+                "python3",
+                "-c",
+                r#"
+import socket
+with socket.create_connection(('192.0.2.250', 443), timeout=1) as conn:
+    assert conn.makefile('rb').read(2) == b'ok'
+"#,
+            ]))
+        };
+        assert!(connect().is_err());
+        network
+            .install_policy(host, "rename chain inet paperplanes egress egress_disabled")
+            .unwrap();
+        assert!(network.apply_egress(host, policy).is_err());
+        assert!(connect().is_err());
+        network
+            .install_policy(host, "rename chain inet paperplanes egress_disabled egress")
+            .unwrap();
+        network.apply_egress(host, policy).unwrap();
+        connect().unwrap();
+        assert!(server.wait().unwrap().success());
+
+        host.ip(&["netns", "del", guest]).unwrap();
+        host.ip(&["netns", "del", peer]).unwrap();
+    }
+}

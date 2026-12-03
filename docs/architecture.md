@@ -69,15 +69,18 @@ The guest agent runs commands as root inside the VM.
 ## Network isolation
 
 Every VM has a dedicated network namespace, TAP, and a routed veth pair.
-Guest IPv4 identity stays fixed inside its namespace. Each veth pair has its
+The guest IPv4 address and MAC stay fixed on that VM's private link. Each veth pair has its
 own transit address in the reserved <code>198.18.0.0/15</code> range. Avoid an
-overlap with host routes. Namespace-local and host nftables chains implement
-two stages of NAT. Namespace rules deny forwarding by default and accept
+overlap with host routes. Namespace-local nftables chains and a shared host
+table implement two stages of NAT. The host table matches each veth name
+together with its transit IP. Namespace rules deny forwarding by default and accept
 only explicitly allowed IPv4 addresses or CIDRs and TCP destination ports,
 plus connection-tracked replies. Host rules deny guest traffic to local
 services, other sandbox links, and link-local metadata services. IPv6
 forwarding from VMs is denied. Host forwarding must be enabled and existing
-host firewall policy can impose additional restrictions.
+host firewall policy can impose additional restrictions. Run one node per
+host. The node and its network commands hold a host-wide lock. Startup can
+reclaim resources once any surviving network commands release that lock.
 
 The phase 1 allowlist uses addresses and ports. DNS-based policies and
 hostname verification using TLS SNI are future work. Guest operations
