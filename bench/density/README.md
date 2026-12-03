@@ -1,0 +1,73 @@
+# Bare-metal sandbox density
+
+A density knee is the highest measured concurrent VM count that passes before the first degraded count. The report is specific to the machine, storage, runtime build, active profile limits and workload. Run each tier separately on a dedicated bare-metal host with a separate Linux runner.
+
+| Tier | VM | Workload and observations |
+| --- | --- | --- |
+| `idle` | 2 vCPU / 2 GiB / 4 GiB, warm Burst | Create a burst and keep every VM running. Probe with a short exec every 5 seconds. Measure create, exec, per-VM Firecracker RSS, VM cgroup charges and host memory headroom. |
+| `small` | Same warm Burst profile | Run two fixed PBKDF2 workers, then install a fixed 1 MiB local npm package with an empty npm cache and issue a short exec. Repeat throughout the hold. The local package keeps workload bytes constant and uses the stock deny-by-default policy. This tier exercises CPU and disk. |
+| `large` | 8 vCPU / 16 GiB / 20 GiB, cold DAX | Install Bun 1.3.14 and shallow-fetch the pinned OpenCode revision once per VM. Repeat the upstream `bun install` and `bun typecheck` phases with fresh dependencies and a fresh Bun package cache each cycle. Issue a short exec between cycles. The setup follows the [pinned ComputeSDK workload](https://github.com/computesdk/benchmarks/blob/5cf32d05b39e97a15072cf1b546dba7117d84a85/benchmarks/scripts/dax-benchmark.sh) and uses the bundled image's system packages. |
+
+## How the harness finds the knee
+
+1. Establish the same-host single-VM baseline from 20 sequential creates with fresh guests. Five of those trials run the full workload. Every density step creates a fresh cohort concurrently, waits for every VM to be ready, runs the same setup, then starts the hold together. The hold is at least 300 seconds and four completed cycles per VM by default. Active guests run continuously and issue the short exec between cycles because the runtime allows one guest operation per VM.
+2. Step through 2, 4, 8, 16, 32, 48, 64 and 96 where applicable, the integer capacities at 1:1, 2:1 and 4:1, and a count 25% beyond 4:1 if admission permits. The default sweep includes one VM above the smaller of the installed server and profile caps so an otherwise passing sweep verifies the production admission boundary. The count at each ratio is `floor(physical_cores × ratio / vCPU_per_VM)`. Physical cores are unique online socket/core pairs from `lscpu`. SMT threads are counted separately. Pinning, disabling SMT or changing the CPU quota would change the production configuration.
+3. Compare nearest-rank p50 and p95 for each runner-observed metric, in milliseconds. Every VM contributes up to four evenly distributed observations for each repeated metric so faster guests receive equal weight. Create and fixture timings contribute once per VM. A metric degrades when **both** its p50 is more than 10% slower **and** its p95 is more than 20% slower than the single-VM baseline for that metric. Preserve the raw per-VM observations and the sample counts. Setup has five single-VM observations, so its baseline p95 is a maximum. Repeat any boundary driven by setup or another low-sample metric before using it for a capacity commitment.
+4. Any sandbox/API error, failed command, VM loss, OOM kill or timeout also fails a step. Host PSI fails a step when `memory.full` exceeds 1% or `io.full` exceeds 5% in two successive 2-second intervals in the same phase. Full PSI measures time when all non-idle tasks stall. One percent memory full indicates host-wide reclaim with little headroom. Five percent I/O full allows short filesystem flush stalls while ruling out sustained host-wide I/O saturation. CPU PSI is evidence for attribution. Missing host telemetry, an unverified host/API pairing or a failed baseline invalidates the run.
+5. Stop opening larger cohorts after a failing step. Bisect its interval with the preceding pass to get adjacent passing and failing counts, assuming local monotonicity. A fully passing custom sweep reports a lower bound. Repeat the adjacent counts with `--counts PASS,FAIL` to check jitter or a nonmonotonic boundary. Each ratio row gives the target, the highest measured passing count within the cap and whether the target was reached or was above earlier degradation. A stock limit can prevent measuring higher ratios. Retain those results as censored by the limit.
+
+The headline includes the cost of a concurrent create burst. A create-bound knee can precede any steady-state CPU or disk limit. The phase windows show where that happened. Use the same runner, its transport, image, stock profiles and capacity limits in every paired run.
+
+### Attribute the limit
+
+`report.json` stores the installed profile, runtime binary SHA-256, service arguments, workload/hold metrics, phase-level counters and binding-resource evidence at the first failed count. `host.jsonl` records timestamped PSI totals, CPU ticks including steal, host and per-VM cgroups, memory events and RSS, filesystem free space, device I/O, per-interface counters and TCP stats, open files, netns inventory and available runtime journal events. The two files join on sampler sequence and sandbox ID. `summary.md` gives the staircase at a glance. Treat IDs and journal text as internal data.
+
+| Suspect | Check against the previous passing step |
+| --- | --- |
+| CPU | Host busy and CPU `some` PSI rise together, with more runnable tasks. Compare steal, cgroup CPU throttling, and the CPU/typecheck phases to separate VM quotas, host contention and noisy neighbors. |
+| RAM | Compare host MemAvailable, memory `full` PSI, swap, reclaim and OOM counters with each guest's reservation and the cgroup anon/file charge. Snapshot mappings can count shared pages in multiple VMM RSS totals. Compare summed RSS with the aggregate cgroup charge increase and host MemAvailable change. A small resident footprint shows physical memory savings. Admission still reserves guest RAM against host capacity, so call it effective overcommit only if admitted guest allocations actually exceed usable host RAM without pressure. |
+| Disk bandwidth or IOPS | Compare device p95 MiB/s and IOPS with the provisioned volume and instance limits, and cgroup `io.stat`, `io.max`, reclaim and `io.pressure` with install latency. A hit on the cgroup byte limit can occur while the device has headroom. Compute device and cgroup rates over the same time range. |
+| Network | Compare uplink byte/s, drops and TCP retransmits with DAX fetch/install and the configured NIC limit. Verify registry/peer pacing separately when transfers slow below line rate. The runner can also add transport delay, so capture its CPU and steal when the runtime spans stay flat. |
+| Runtime | Read the API capacity scope and rejected operation. Compare profile/server limits, the TAP/netns inventory or network errors, process/system FD use and SQLite `admit_store_wait`/`admit_commit` against total create time. Bind the host scope to RAM or disk using the node admission log and the sampled reserves. Report the binding resource as undetermined if signals remain ambiguous. |
+
+Record whether [PR #46](https://github.com/Lasdw6/Paperplanes/pull/46) is present in the **installed** build. With refillable credits, separate create/setup from steady hold and look at the repeated install cycles after the initial burst. Compare the provisioned physical disk, parent cgroup bytes/s and the per-guest sustained allowance. Physical IOPS caps are opt-in in #46. Leave credits, IOPS settings, disk engine, systemd defaults, network pool and memory reserves at the deployed values. Keep pre-#46 and post-#46 results separate. No cache flush or guest sysctl override is part of the run.
+
+## Run on metal
+
+Use the [runtime install procedure](../../docs/install.md), a dedicated empty fleet, its production Firecracker/image, and a private HTTPS endpoint or loopback tunnel. Run the API and sampler against the same physical node. The collector requires Linux cgroup v2, PSI, Python 3.11+, and noninteractive SSH access to the specific root-owned sampler as root via `sudo -n`. The AWS reference volume is one 640 GiB gp3 with 6,000 IOPS and 500 MiB/s on the sandbox filesystem. Check the effective block device in the metadata and record aggregate instance limits if those are lower.
+
+Set `tier` to `idle`, `small` or `large` on each machine. On the metal host, from the runtime checkout:
+
+```sh
+sudo bash bench/density/prepare-host.sh "$tier"
+```
+
+The command reuses the installed tier profile when present. It otherwise derives Burst from the installed agent profile or calls the existing DAX profile helper. It changes the workload allocation/image as needed and inherits the installed profile admission limit. A fresh default install has server `max_sandboxes=64` and the stock agent profile has `max_per_node=16`. The historical 100-way Burst comparison used a different deployment declaration. Keep actual deployed limits when measuring production density.
+
+On the separate runner, use Node 24.23.0 and set `PP_BENCH_URL`, `PP_BENCH_OPERATE_TOKEN` and `PP_BENCH_ADMIN_TOKEN` through the runner's secret store as for [ComputeSDK](../computesdk/README.md). Set `METAL_SSH` to the verified SSH destination (e.g. `bench@metal.internal`). An operator authorizes deletion of the ephemeral VMs for this run with the explicit flag.
+
+```sh
+npm ci --prefix clients/node --ignore-scripts
+node bench/density/run.mjs "$tier" --host "$METAL_SSH" \
+  --host-script /usr/local/libexec/paperplanes-density-host.py \
+  --disk-mib-s 500 --disk-iops 6000 \
+  --out "density-$tier-$(date -u +%Y%m%dT%H%M%SZ)" --approve-delete-created
+```
+
+Adjust the disk reference values to match the observed volume. Supply `--uplink IFACE --uplink-mbit-s RATE` if the measured network ceiling is known. These values affect attribution only. Use `--profile ID` for a matching already-installed profile and install the collector with the same host command. A run uses the same pooled Node HTTP client as ComputeSDK. Its own runner retains all VMs for each hold, records v0 errors and labels owned sandboxes for cleanup. Existing `pp_create`, `pp_exec` and `pp_exec_stats` events are captured when the shipped log level emits them. Higher-volume debug logging belongs in a separate diagnostic pass.
+
+Each new cohort starts after the preceding run's owned guests are gone. Cleanup lists only to identify this run's unique label and deletes only those IDs with operator approval. The API also protects `ppr.ignore`. After a hard runner interruption, review the run ID in `report.json` and authorize recovery on the same dedicated API:
+
+```sh
+node bench/density/run.mjs --cleanup-run "$RUN_ID" --approve-delete-created
+```
+
+## Record measured results
+
+| Tier | 1:1 target / knee | 2:1 target / knee | 4:1 target / knee | Highest pass / first fail | Binding resource |
+| --- | --- | --- | --- | --- | --- |
+| Idle / parked | pending | pending | pending | pending | pending |
+| Active, small | pending | pending | pending | pending | pending |
+| Active, large | pending | pending | pending | pending | pending |
+
+Record instance model and AZ, physical cores and logical CPUs, RAM, kernel, runtime revision and hashes, filesystem and storage provisioned rates, runner shape and transport, and the test date. Keep a production policy variant per report. Price the measured results with the [cost model](cost.md).

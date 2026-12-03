@@ -21,6 +21,13 @@ jobs:
           node-version: 24.23.0
       - run: npm ci --ignore-scripts
       - run: npm test
+      - name: Check density harness
+        working-directory: .
+        run: |
+          node --test bench/density/results.test.mjs
+          node bench/density/run.mjs --help
+          bash -n bench/density/prepare-host.sh
+          python3 -B bench/density/cost.py r7iz.metal-16xl
 
   rust:
     runs-on: ubuntu-latest

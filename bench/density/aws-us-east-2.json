@@ -1,0 +1,186 @@
+{
+  "date": "2026-12-03",
+  "region": "us-east-2",
+  "spot_start": "2026-11-03T20:38:45+00:00",
+  "spot_end": "2026-12-03T20:38:45+00:00",
+  "compute_sp_no_upfront_offerings": {
+    "1": "e9f4da60-99bf-4336-8a6f-bf5cb5b520e6",
+    "3": "943c087b-5a13-457c-bf73-f794e776ed3f"
+  },
+  "instances": {
+    "r7iz.metal-16xl": {
+      "on_demand": 5.952,
+      "sku": "53MJDW7C24CEJF98",
+      "compute_sp_1y": 4.33047,
+      "compute_sp_3y": 2.828,
+      "spot_median": 1.6349,
+      "spot_max": 2.7672,
+      "spot_zone_hours": {
+        "us-east-2a": 720.0,
+        "us-east-2b": 720.0,
+        "us-east-2c": 720.0
+      },
+      "spot_advisor": "<5%"
+    },
+    "m5n.metal": {
+      "on_demand": 5.712,
+      "sku": "JCJT9ETR764XHRVY",
+      "compute_sp_1y": 4.168,
+      "compute_sp_3y": 2.529,
+      "spot_median": 1.1169,
+      "spot_max": 1.3397,
+      "spot_zone_hours": {
+        "us-east-2a": 720.0,
+        "us-east-2b": 720.0,
+        "us-east-2c": 720.0
+      },
+      "spot_advisor": "<5%"
+    },
+    "m7i.metal-24xl": {
+      "on_demand": 4.8384,
+      "sku": "6BFDGGDTV83T6WDG",
+      "compute_sp_1y": 3.5547,
+      "compute_sp_3y": 2.45378,
+      "spot_median": 1.2667,
+      "spot_max": 1.9248,
+      "spot_zone_hours": {
+        "us-east-2a": 720.0,
+        "us-east-2b": 720.0,
+        "us-east-2c": 720.0
+      },
+      "spot_advisor": "10-15%"
+    },
+    "m7i.metal-48xl": {
+      "on_demand": 9.6768,
+      "sku": "XPVRJ9D7YT87XBCH",
+      "compute_sp_1y": 7.1094,
+      "compute_sp_3y": 4.90755,
+      "spot_median": 2.0777,
+      "spot_max": 3.0651,
+      "spot_zone_hours": {
+        "us-east-2a": 720.0,
+        "us-east-2b": 720.0,
+        "us-east-2c": 720.0
+      },
+      "spot_advisor": "<5%"
+    },
+    "c7i.metal-24xl": {
+      "on_demand": 4.284,
+      "sku": "X7XJX736FYQA5XZT",
+      "compute_sp_1y": 3.09584,
+      "compute_sp_3y": 2.06842,
+      "spot_median": 1.257,
+      "spot_max": 1.7395,
+      "spot_zone_hours": {
+        "us-east-2a": 720.0,
+        "us-east-2b": 720.0,
+        "us-east-2c": 720.0
+      },
+      "spot_advisor": "10-15%"
+    },
+    "c7i.metal-48xl": {
+      "on_demand": 8.568,
+      "sku": "WTSXT357HUR7X527",
+      "compute_sp_1y": 6.19168,
+      "compute_sp_3y": 4.13684,
+      "spot_median": 2.0098,
+      "spot_max": 2.8322,
+      "spot_zone_hours": {
+        "us-east-2a": 720.0,
+        "us-east-2b": 720.0,
+        "us-east-2c": 720.0
+      },
+      "spot_advisor": "15-20%"
+    },
+    "m8i.metal-48xl": {
+      "on_demand": 10.16064,
+      "sku": "2MC2J83E4KZH83HV",
+      "compute_sp_1y": 7.46487,
+      "compute_sp_3y": 5.15293,
+      "spot_median": 2.9106,
+      "spot_max": 3.7716,
+      "spot_zone_hours": {
+        "us-east-2a": 720.0,
+        "us-east-2b": 720.0,
+        "us-east-2c": 720.0
+      },
+      "spot_advisor": "<5%"
+    },
+    "m8i.metal-96xl": {
+      "on_demand": 20.32128,
+      "sku": "UCGEZKH9NQXFA2ZW",
+      "compute_sp_1y": 14.92974,
+      "compute_sp_3y": 10.30586,
+      "spot_median": 2.6352,
+      "spot_max": 8.521,
+      "spot_zone_hours": {
+        "us-east-2a": 720.0,
+        "us-east-2b": 720.0,
+        "us-east-2c": 720.0
+      },
+      "spot_advisor": ">20%"
+    },
+    "c8i.metal-48xl": {
+      "on_demand": 8.99616,
+      "sku": "9QJG9D2K46FV3VHF",
+      "compute_sp_1y": 6.50109,
+      "compute_sp_3y": 4.34357,
+      "spot_median": 1.6777,
+      "spot_max": 2.5987,
+      "spot_zone_hours": {
+        "us-east-2a": 720.0,
+        "us-east-2b": 720.0,
+        "us-east-2c": 720.0
+      },
+      "spot_advisor": "15-20%"
+    },
+    "c8i.metal-96xl": {
+      "on_demand": 17.99232,
+      "sku": "6KVQ2DUGWMHQ3BYF",
+      "compute_sp_1y": 13.00219,
+      "compute_sp_3y": 8.68714,
+      "spot_median": 3.3452,
+      "spot_max": 17.123,
+      "spot_zone_hours": {
+        "us-east-2a": 720.0,
+        "us-east-2b": 720.0,
+        "us-east-2c": 720.0
+      },
+      "spot_advisor": ">20%"
+    },
+    "m7a.metal-48xl": {
+      "on_demand": 11.12832,
+      "sku": "BH4B5WNM6XUXN9QV",
+      "compute_sp_1y": 8.17581,
+      "compute_sp_3y": 5.64369,
+      "spot_median": 2.645,
+      "spot_max": 3.3304,
+      "spot_zone_hours": {
+        "us-east-2a": 720.0,
+        "us-east-2b": 720.0,
+        "us-east-2c": 720.0
+      },
+      "spot_advisor": "5-10%"
+    },
+    "t3.medium": {
+      "on_demand": 0.0416,
+      "sku": "YR3MEJZD3USM8NC3",
+      "compute_sp_1y": 0.03,
+      "compute_sp_3y": 0.0206
+    }
+  },
+  "gp3": {
+    "gib_month": {
+      "usd": 0.08,
+      "sku": "M6UGCCQ3CDJQAA37"
+    },
+    "iops_month": {
+      "usd": 0.005,
+      "sku": "M7SNV383JPWT8MVX"
+    },
+    "mibps_month": {
+      "usd": 0.04,
+      "sku": "KZJJ34U6VU5DJ9CM"
+    }
+  }
+}
