@@ -9,6 +9,7 @@ use std::{
     num::NonZeroU32,
     path::{Path, PathBuf},
 };
+use tracing_subscriber::{filter::Targets, layer::SubscriberExt};
 
 #[cfg(target_os = "linux")]
 use std::num::NonZeroUsize;
@@ -106,7 +107,13 @@ enum Command {
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
     let cli = Cli::parse();
-    tracing_subscriber::fmt::init();
+    let targets = tracing_targets(std::env::var("RUST_LOG").as_deref().unwrap_or(""));
+    // Install tracing directly. The log bridge would forward raw node HTTP trace dumps.
+    tracing::subscriber::set_global_default(
+        tracing_subscriber::registry()
+            .with(tracing_subscriber::fmt::layer())
+            .with(targets),
+    )?;
     match cli.command {
         Command::Server {
             bind,
@@ -142,9 +149,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
             let router = server_router(store, token, &profiles, node, max_sandboxes)?;
             let listener = tokio::net::TcpListener::bind(bind).await?;
             tracing::info!(address = %listener.local_addr()?, "Paperplanes listening");
-            axum::serve(listener, router)
-                .with_graceful_shutdown(shutdown())
-                .await?;
+            pp_server::serve_api(listener, router, shutdown()).await?;
         }
         #[cfg(target_os = "linux")]
         Command::Node {
@@ -217,6 +222,15 @@ async fn main() -> Result<(), Box<dyn Error>> {
         }
     }
     Ok(())
+}
+
+fn tracing_targets(config: &str) -> Targets {
+    let targets = config.parse::<Targets>().unwrap_or_default();
+    if targets.default_level().is_some() {
+        targets
+    } else {
+        targets.with_default(tracing::Level::INFO)
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -310,4 +324,19 @@ fn load_profiles(dir: &Path) -> io::Result<Vec<Profile>> {
             })
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tracing::Level;
+
+    #[test]
+    fn tracing_targets_enable_requested_timing_events() {
+        let targets = tracing_targets("pp_http=debug,pp_exec=debug");
+        assert!(targets.would_enable("pp_http", &Level::DEBUG));
+        assert!(targets.would_enable("pp_exec", &Level::DEBUG));
+        assert!(targets.would_enable("paperplanes", &Level::INFO));
+        assert!(!targets.would_enable("paperplanes", &Level::DEBUG));
+    }
 }

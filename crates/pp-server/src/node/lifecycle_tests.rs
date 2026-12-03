@@ -26,6 +26,7 @@ struct TestVmm {
     delay_launch_once: AtomicBool,
     delay_after_launch_once: AtomicBool,
     starts: Arc<AtomicUsize>,
+    execs: Option<Arc<AtomicUsize>>,
     fail_delete: Option<Uuid>,
     fail_template_cleanup: Option<Arc<AtomicBool>>,
     template: Mutex<Option<Uuid>>,
@@ -40,6 +41,7 @@ impl TestVmm {
             delay_launch_once: AtomicBool::new(false),
             delay_after_launch_once: AtomicBool::new(false),
             starts: Arc::new(AtomicUsize::new(0)),
+            execs: None,
             fail_delete: None,
             fail_template_cleanup: None,
             template: Mutex::new(None),
@@ -164,6 +166,23 @@ impl Vmm for TestVmm {
         }
     }
 
+    fn guest(&self, _id: Uuid, request: GuestRequest) -> Result<GuestReply, VmmError> {
+        match (&self.execs, request) {
+            (Some(execs), GuestRequest::Exec(request)) => {
+                execs.fetch_add(1, Ordering::Relaxed);
+                Ok(GuestReply::Exec(pp_guest::ExecReply {
+                    result: pp_api::ExecResult {
+                        exit_code: 0,
+                        stdout: request.argv.join(" "),
+                        stderr: String::new(),
+                    },
+                    timings: None,
+                }))
+            }
+            _ => Err(VmmError::GuestUnavailable),
+        }
+    }
+
     fn inventory(&self) -> Result<Vec<Uuid>, VmmError> {
         self.driver.inventory()
     }
@@ -209,6 +228,58 @@ async fn serve_fixture(fixture: TestVmm) -> (std::net::SocketAddr, tokio::task::
         .unwrap();
     });
     (address, server)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn concurrent_create_and_exec_retries_execute_one_command() {
+    use axum::{
+        body::{Body, to_bytes},
+        http::Request,
+    };
+    use pp_api::{CreateAndExecResult, InitialExec};
+    use tower::ServiceExt;
+
+    let artifacts = tempfile::tempdir().unwrap();
+    let execs = Arc::new(AtomicUsize::new(0));
+    let mut fixture = TestVmm::new(artifacts.path().to_path_buf());
+    fixture.execs = Some(execs.clone());
+    let (address, node) = serve_fixture(fixture).await;
+    let app = spawn_blocking(move || {
+        crate::server_router(
+            Store::in_memory("combined-race").unwrap(),
+            RuntimeToken::new(TOKEN).unwrap(),
+            &pp_profile::built_in_profiles().unwrap(),
+            Some(client(address)),
+            NonZeroU32::MIN,
+        )
+        .unwrap()
+    })
+    .await
+    .unwrap();
+    let call = || async {
+        let request = Request::post("/v0/sandboxes/create-and-exec")
+            .header("authorization", format!("Bearer {TOKEN}"))
+            .header("content-type", "application/json")
+            .header("idempotency-key", "same-create")
+            .body(Body::from(
+                r#"{"sandbox":{"profile_id":"agent"},"exec":{"argv":["node","-v"]}}"#,
+            ))
+            .unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let body = to_bytes(response.into_body(), 4096).await.unwrap();
+        serde_json::from_slice::<CreateAndExecResult>(&body).unwrap()
+    };
+    let (first, second) = tokio::join!(call(), call());
+    assert_eq!(first.sandbox, second.sandbox);
+    assert_eq!(execs.load(Ordering::Relaxed), 1);
+    let completed = match (first.exec, second.exec) {
+        (InitialExec::Completed { result }, InitialExec::Replay)
+        | (InitialExec::Replay, InitialExec::Completed { result }) => result,
+        other => panic!("expected one result and one replay, got {other:?}"),
+    };
+    assert_eq!(completed.stdout, "node -v");
+    node.abort();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -489,7 +560,7 @@ async fn persistent_cleanup_failure_keeps_its_reservation_and_other_recovery_con
             let result = store
                 .reserve_sandbox(&PreparedReservation::new(&sandbox).unwrap(), None, 2, 2)
                 .unwrap();
-            assert!(matches!(result, Reservation::New { .. }));
+            assert!(matches!(result, Reservation::New));
         }
         let runtime = Runtime::new(
             store,

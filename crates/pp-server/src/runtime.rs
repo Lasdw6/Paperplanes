@@ -1,11 +1,15 @@
 use crate::node::{NodeClient, NodeReply, NodeRequest, REMOTE_NODE, apply};
+use crate::reservation_writer::{ReservationWriter, Write};
 use pp_api::{
     CapacityDetails, CapacityScope, CreateSandbox, NODE_PROTOCOL_VERSION, Node, NodeState, Sandbox,
     SandboxState,
 };
 use pp_guest::{Reply, Request};
 use pp_profile::{Profile, ValidationError};
-use pp_store::{ExistingReservation, PreparedReservation, Reservation, Store, StoreError};
+use pp_store::{
+    ExistingReservation, PreparedReservation, Reservation, ReservationWriteResult, Store,
+    StoreError,
+};
 use pp_vmm::{CreateCheck, CreatePhase, FakeVmm, VmmError, record_exec_phase};
 use std::{
     collections::{HashMap, HashSet},
@@ -37,6 +41,10 @@ pub enum RuntimeError {
     MissingProfile(String),
     #[error(transparent)]
     Store(#[from] StoreError),
+    #[error("sandbox reservation batch failed: {0}")]
+    ReservationCommit(#[source] Arc<StoreError>),
+    #[error("sandbox reservation writer stopped")]
+    ReservationWriterStopped,
     #[error(transparent)]
     Driver(#[from] VmmError),
     #[error("system time is outside the supported range")]
@@ -74,7 +82,8 @@ impl Backend {
 }
 
 pub(crate) struct Runtime {
-    store: Mutex<Store>,
+    store: Arc<Mutex<Store>>,
+    reservation_writer: ReservationWriter,
     reader: Option<Mutex<Store>>,
     profiles: HashMap<String, Profile>,
     backend: Backend,
@@ -86,6 +95,7 @@ pub(crate) struct Runtime {
 
 pub(crate) enum CreateOutcome {
     Ready(Sandbox),
+    Replay(Sandbox),
     Pending(Uuid),
 }
 
@@ -130,8 +140,12 @@ impl Runtime {
             .into_iter()
             .map(|profile| (profile.id.clone(), profile))
             .collect();
+        let store = Arc::new(Mutex::new(store));
+        let reservation_writer =
+            ReservationWriter::start(Arc::clone(&store)).map_err(StoreError::from)?;
         let runtime = Self {
-            store: Mutex::new(store),
+            store,
+            reservation_writer,
             reader,
             profiles,
             backend,
@@ -282,7 +296,7 @@ impl Runtime {
     pub(crate) fn read_store(&self) -> Result<MutexGuard<'_, Store>, RuntimeError> {
         self.reader
             .as_ref()
-            .unwrap_or(&self.store)
+            .unwrap_or(self.store.as_ref())
             .lock()
             .map_err(|_| RuntimeError::Poisoned)
     }
@@ -352,24 +366,34 @@ impl Runtime {
         let lock = self.sandbox_lock(id)?;
         let _sandbox_lock = lock.lock().map_err(|_| RuntimeError::Poisoned)?;
         let waiting = Instant::now();
-        let mut store = self.store()?;
-        let store_wait = waiting.elapsed();
-        let writing = Instant::now();
-        let reservation = store.reserve_sandbox(
-            &prepared,
-            key,
-            profile.admission.max_per_node.get(),
-            self.max_sandboxes.get(),
+        let committed = self
+            .reservation_writer
+            .write(Write::Reserve {
+                request: prepared,
+                key: key.map(str::to_owned),
+                max_per_node: profile.admission.max_per_node.get(),
+                max_sandboxes: self.max_sandboxes.get(),
+            })
+            .map_err(|error| match error {
+                RuntimeError::Store(StoreError::Capacity(details)) => {
+                    RuntimeError::Capacity(details)
+                }
+                error => error,
+            })?;
+        CreatePhase::record(id, "admit_store_wait", committed.wait);
+        CreatePhase::record(
+            id,
+            "admit_reserve",
+            waiting.elapsed().saturating_sub(committed.wait),
         );
-        let write_elapsed = writing.elapsed();
-        drop(store);
-        CreatePhase::record(id, "admit_store_wait", store_wait);
-        CreatePhase::record(id, "admit_reserve", write_elapsed);
-        match reservation {
-            Ok(Reservation::New { commit }) => CreatePhase::record(id, "admit_commit", commit),
-            Ok(Reservation::Existing(previous)) => return create_replay(previous),
-            Err(StoreError::Capacity(details)) => return Err(RuntimeError::Capacity(details)),
-            Err(error) => return Err(error.into()),
+        match committed.result {
+            ReservationWriteResult::Reserve(Reservation::New) => {
+                CreatePhase::record(id, "admit_commit", committed.commit);
+            }
+            ReservationWriteResult::Reserve(Reservation::Existing(previous)) => {
+                return create_replay(previous);
+            }
+            ReservationWriteResult::Ready => unreachable!("expected a reservation"),
         }
         drop(admission);
         if let Err(error) = self
@@ -402,7 +426,7 @@ impl Runtime {
             .map(|(mut sandbox, ready)| {
                 if ready {
                     sandbox.state = SandboxState::Running;
-                    CreateOutcome::Ready(sandbox)
+                    CreateOutcome::Replay(sandbox)
                 } else {
                     CreateOutcome::Pending(reservation)
                 }
@@ -410,7 +434,11 @@ impl Runtime {
     }
 
     fn finish_reservation(&self, id: Uuid) -> Result<(), RuntimeError> {
-        self.store()?.finish_reservation(id)?;
+        let started = Instant::now();
+        let committed = self.reservation_writer.write(Write::Ready(id))?;
+        CreatePhase::record(id, "ready_store_wait", committed.wait);
+        CreatePhase::record(id, "ready_commit", committed.commit);
+        CreatePhase::record(id, "ready_write", started.elapsed());
         self.reservations_changed.send_replace(());
         Ok(())
     }
@@ -557,7 +585,7 @@ impl Runtime {
 
 fn create_replay(previous: ExistingReservation) -> Result<CreateOutcome, RuntimeError> {
     match previous {
-        ExistingReservation::Replay(sandbox) => Ok(CreateOutcome::Ready(sandbox)),
+        ExistingReservation::Replay(sandbox) => Ok(CreateOutcome::Replay(sandbox)),
         ExistingReservation::Pending(id) => Ok(CreateOutcome::Pending(id)),
         ExistingReservation::KeyConflict => {
             Err(RuntimeError::Conflict("idempotency key already used"))
@@ -678,6 +706,88 @@ mod tests {
         });
     }
 
+    #[test]
+    fn crash_preserves_committed_pending_and_ready_reservations() {
+        const CHILD_DB: &str = "PP_TEST_CRASH_RESERVATIONS_DB";
+        let profiles = pp_profile::built_in_profiles().unwrap();
+        let limit = NonZeroU32::new(2).unwrap();
+        let request = CreateSandbox {
+            profile_id: "agent".into(),
+            labels: Default::default(),
+        };
+        let open = |path: &std::path::Path| Store::open(path, "crash").unwrap();
+
+        if let Some(path) = std::env::var_os(CHILD_DB) {
+            let runtime = Runtime::new(open(path.as_ref()), &profiles, None, limit).unwrap();
+            let started = Instant::now();
+            assert!(matches!(
+                runtime
+                    .create(&request, Some("ready"), started, started)
+                    .unwrap(),
+                CreateOutcome::Ready(_)
+            ));
+            let pending = Sandbox {
+                id: Uuid::new_v4(),
+                template_id: "agent".into(),
+                profile_id: "agent".into(),
+                node_id: FAKE_NODE.into(),
+                state: SandboxState::Running,
+                labels: Default::default(),
+                created_at_ms: now_ms().unwrap(),
+            };
+            assert!(matches!(
+                runtime
+                    .reservation_writer
+                    .write(Write::Reserve {
+                        request: PreparedReservation::new(&pending).unwrap(),
+                        key: Some("pending".into()),
+                        max_per_node: 2,
+                        max_sandboxes: 2,
+                    })
+                    .unwrap()
+                    .result,
+                ReservationWriteResult::Reserve(Reservation::New)
+            ));
+            // Leave WAL recovery to the next process. Dropping Runtime would
+            // join the writer and close SQLite cleanly.
+            std::process::exit(0);
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("runtime.sqlite3");
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "runtime::tests::crash_preserves_committed_pending_and_ready_reservations",
+            ])
+            .env(CHILD_DB, &path)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let mut store = open(&path);
+        let ready = store.sandboxes().unwrap().pop().unwrap();
+        let pending = store.pending_sandboxes().unwrap().pop().unwrap();
+        let replacement = Sandbox {
+            id: Uuid::new_v4(),
+            ..pending.clone()
+        };
+        assert!(
+            matches!(store.reserve_sandbox(&PreparedReservation::new(&replacement).unwrap(), None, 2, 2),
+            Err(StoreError::Capacity(details)) if details.current == 2)
+        );
+        let runtime = Runtime::new(store, &profiles, None, limit).unwrap();
+        assert!(runtime.reservation_result(pending.id).unwrap().is_none());
+        let started = Instant::now();
+        assert!(matches!(
+            runtime.create(&request, Some("ready"), started, started).unwrap(),
+            CreateOutcome::Replay(replay) if replay == ready
+        ));
+        assert!(matches!(
+            runtime.create(&request, Some("pending"), started, started).unwrap(),
+            CreateOutcome::Ready(sandbox) if sandbox.id != pending.id
+        ));
+    }
+
     #[tokio::test]
     async fn pending_duplicate_replays_the_result_without_holding_a_lifecycle_worker() {
         let runtime = Arc::new(
@@ -709,7 +819,7 @@ mod tests {
                     2
                 )
                 .unwrap(),
-            Reservation::New { .. }
+            Reservation::New
         ));
         let state = AppState {
             runtime: Arc::clone(&runtime),
@@ -734,11 +844,11 @@ mod tests {
         let Ok(unrelated) = state.create(request, Some("different".into())).await else {
             panic!("the unrelated reservation failed");
         };
-        assert_ne!(unrelated.id, original.id);
+        assert_ne!(unrelated.0.id, original.id);
         runtime.finish_reservation(original.id).unwrap();
         let Ok(replayed) = duplicate.await else {
             panic!("the duplicate did not replay the completed reservation");
         };
-        assert_eq!(replayed, original);
+        assert_eq!(replayed, (original, false));
     }
 }

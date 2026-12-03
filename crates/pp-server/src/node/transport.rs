@@ -1,10 +1,11 @@
 use std::{
+    fs,
     io::{self, Read, Write},
     os::{
         fd::{AsRawFd, OwnedFd},
-        unix::net::UnixStream,
+        unix::{fs::MetadataExt, net::UnixStream},
     },
-    path::PathBuf,
+    path::{Path, PathBuf},
     time::Instant,
 };
 use ureq::{
@@ -28,37 +29,32 @@ impl Connector for UnixConnector {
         details: &ConnectionDetails,
         _: Option<()>,
     ) -> Result<Option<Self::Out>, Error> {
+        let identity = socket_identity(&self.path)?;
         let socket = socket2::Socket::new(socket2::Domain::UNIX, socket2::Type::STREAM, None)?;
         socket.set_nonblocking(true)?;
         socket.connect(&socket2::SockAddr::unix(&self.path)?)?;
         let stream = UnixStream::from(OwnedFd::from(socket));
-        let mut credentials = std::mem::MaybeUninit::<libc::ucred>::uninit();
-        let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
-        // The kernel supplies the peer's credentials before ureq writes the HTTP request.
-        if unsafe {
-            libc::getsockopt(
-                stream.as_raw_fd(),
-                libc::SOL_SOCKET,
-                libc::SO_PEERCRED,
-                credentials.as_mut_ptr().cast(),
-                &mut len,
-            )
-        } < 0
-        {
-            return Err(io::Error::last_os_error().into());
-        }
-        if len as usize != std::mem::size_of::<libc::ucred>()
-            || unsafe { credentials.assume_init() }.uid != self.uid
-        {
+        let peer = peer_credentials(&stream)?;
+        if peer.uid != self.uid {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 "unexpected node socket UID",
             )
             .into());
         }
+        if socket_identity(&self.path)? != identity {
+            return Err(io::Error::new(
+                io::ErrorKind::ConnectionAborted,
+                "node socket changed during connect",
+            )
+            .into());
+        }
         stream.set_nonblocking(false)?;
         Ok(Some(VerifiedSocket {
             stream,
+            path: self.path.clone(),
+            identity,
+            peer,
             buffers: LazyBuffers::new(
                 details.config.input_buffer_size(),
                 details.config.output_buffer_size(),
@@ -67,9 +63,50 @@ impl Connector for UnixConnector {
     }
 }
 
+fn socket_identity(path: &Path) -> io::Result<(u64, u64)> {
+    let metadata = fs::metadata(path)?;
+    Ok((metadata.dev(), metadata.ino()))
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct PeerCredentials {
+    pid: libc::pid_t,
+    uid: libc::uid_t,
+    gid: libc::gid_t,
+}
+
+fn peer_credentials(stream: &UnixStream) -> io::Result<PeerCredentials> {
+    let mut credentials = std::mem::MaybeUninit::<libc::ucred>::uninit();
+    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    // The kernel supplies the peer's credentials before ureq writes the HTTP request.
+    if unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            credentials.as_mut_ptr().cast(),
+            &mut len,
+        )
+    } < 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    if len as usize != std::mem::size_of::<libc::ucred>() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid node socket credentials",
+        ));
+    }
+    let libc::ucred { pid, uid, gid } = unsafe { credentials.assume_init() };
+    Ok(PeerCredentials { pid, uid, gid })
+}
+
 #[derive(Debug)]
 pub(super) struct VerifiedSocket {
     stream: UnixStream,
+    path: PathBuf,
+    identity: (u64, u64),
+    peer: PeerCredentials,
     buffers: LazyBuffers,
 }
 
@@ -107,7 +144,71 @@ impl Transport for VerifiedSocket {
     }
 
     fn is_open(&mut self) -> bool {
-        // Each call reconnects and checks the kernel credentials.
-        false
+        // Reject EOF and unexpected bytes still in the socket. ureq separately
+        // rejects connections with unconsumed bytes in its receive buffer.
+        let mut byte = 0u8;
+        let read = unsafe {
+            libc::recv(
+                self.stream.as_raw_fd(),
+                (&mut byte as *mut u8).cast(),
+                1,
+                libc::MSG_PEEK | libc::MSG_DONTWAIT,
+            )
+        };
+        read == -1
+            && io::Error::last_os_error().kind() == io::ErrorKind::WouldBlock
+            // A zero-byte send detects peer read shutdown without changing the stream.
+            && unsafe {
+                libc::send(
+                    self.stream.as_raw_fd(),
+                    std::ptr::null(),
+                    0,
+                    libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL,
+                )
+            } == 0
+            && socket_identity(&self.path).is_ok_and(|identity| identity == self.identity)
+            && peer_credentials(&self.stream).is_ok_and(|peer| peer == self.peer)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{net::Shutdown, os::unix::net::UnixListener};
+
+    #[test]
+    fn reuse_requires_current_endpoint_and_idle_stream() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("node.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let connect = || {
+            let stream = UnixStream::connect(&path).unwrap();
+            let client = VerifiedSocket {
+                identity: socket_identity(&path).unwrap(),
+                peer: peer_credentials(&stream).unwrap(),
+                stream,
+                path: path.clone(),
+                buffers: LazyBuffers::new(1, 1),
+            };
+            (client, listener.accept().unwrap().0)
+        };
+
+        let (mut client, mut server) = connect();
+        assert!(client.is_open());
+        server.write_all(&[0]).unwrap();
+        assert!(!client.is_open());
+
+        let (mut client, server) = connect();
+        server.shutdown(Shutdown::Write).unwrap();
+        assert!(!client.is_open());
+
+        let (mut client, server) = connect();
+        server.shutdown(Shutdown::Read).unwrap();
+        assert!(!client.is_open());
+
+        let (mut client, _server) = connect();
+        fs::remove_file(&path).unwrap();
+        let _replacement = UnixListener::bind(&path).unwrap();
+        assert!(!client.is_open());
     }
 }

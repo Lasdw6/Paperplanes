@@ -17,7 +17,7 @@ license = "Apache-2.0"
 rust-version = "1.96"
 
 [workspace.dependencies]
-axum = "0.8"
+axum = { version = "0.8", features = ["http2"] }
 pp-api = { path = "crates/pp-api" }
 pp-guest = { path = "crates/pp-guest" }
 pp-profile = { path = "crates/pp-profile" }

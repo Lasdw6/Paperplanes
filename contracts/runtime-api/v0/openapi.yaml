@@ -241,6 +241,72 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorEnvelope'
+  /v0/sandboxes/create-and-exec:
+    post:
+      tags:
+      - sandboxes
+      description: Requires operate scope. Attempts the command after a new sandbox is ready. Idempotency covers the sandbox request. Replays return the original sandbox and an exec status of replay. The 201 includes the sandbox when exec returns an error. An exec transport error can leave the command outcome unknown. A completed command can have a nonzero exit code.
+      operationId: createAndExec
+      parameters:
+      - name: Idempotency-Key
+        in: header
+        description: 1-128 visible ASCII characters. Replays the sandbox create for the same profile and labels for 24 hours, including after deletion.
+        required: false
+        schema:
+          type:
+          - string
+          - 'null'
+          maxLength: 128
+          minLength: 1
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateAndExecRequest'
+        required: true
+      responses:
+        '201':
+          description: Sandbox created or original creation replayed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CreateAndExecResult'
+        '400':
+          description: Invalid request or idempotency key
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '401':
+          description: Bearer token required
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '403':
+          description: Operate token scope required
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '404':
+          description: Profile not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '409':
+          description: Idempotency conflict or capacity exceeded
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '500':
+          description: Internal error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
   /v0/sandboxes/{sandbox_id}:
     get:
       tags:
@@ -758,6 +824,26 @@ components:
       - node
       - server
       - profile
+    CreateAndExecRequest:
+      type: object
+      required:
+      - sandbox
+      - exec
+      properties:
+        exec:
+          $ref: '#/components/schemas/ExecRequest'
+        sandbox:
+          $ref: '#/components/schemas/CreateSandbox'
+    CreateAndExecResult:
+      type: object
+      required:
+      - sandbox
+      - exec
+      properties:
+        exec:
+          $ref: '#/components/schemas/InitialExec'
+        sandbox:
+          $ref: '#/components/schemas/Sandbox'
     CreateSandbox:
       type: object
       required:
@@ -833,6 +919,38 @@ components:
       type: string
       enum:
       - ok
+    InitialExec:
+      oneOf:
+      - type: object
+        required:
+        - result
+        - status
+        properties:
+          result:
+            $ref: '#/components/schemas/ExecResult'
+          status:
+            type: string
+            enum:
+            - completed
+      - type: object
+        required:
+        - error
+        - status
+        properties:
+          error:
+            $ref: '#/components/schemas/ApiError'
+          status:
+            type: string
+            enum:
+            - failed
+      - type: object
+        required:
+        - status
+        properties:
+          status:
+            type: string
+            enum:
+            - replay
     List_Node:
       type: object
       required:
