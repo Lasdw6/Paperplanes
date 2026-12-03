@@ -207,6 +207,23 @@ fn warm_pool_clone_isolation_refill_and_crash_recovery() {
     assert!(vmm.inventory().unwrap().is_empty());
 
     let (profile, config) = profile_and_config(&vmm);
+    let cold = Uuid::new_v4();
+    let mut cold_config = config.clone();
+    cold_config.image.agent_protocol = 0;
+    vmm.create(cold, &cold_config).unwrap();
+    vmm.start(cold).unwrap();
+    let cold_hostname = exec(&vmm, cold, "hostname; getent ahostsv4 \"$(hostname)\"");
+    let mut cold_lines = cold_hostname.lines();
+    assert_eq!(cold_lines.next(), Some("paperplanes"));
+    assert_eq!(
+        cold_lines
+            .next()
+            .unwrap()
+            .split_whitespace()
+            .collect::<Vec<_>>(),
+        ["127.0.1.1", "STREAM", "paperplanes"]
+    );
+    vmm.delete(cold).unwrap();
     let mut legacy = config.clone();
     legacy.image.agent_protocol = pp_guest::CLONE_PROTOCOL - 1;
     assert!(
@@ -250,12 +267,16 @@ fn warm_pool_clone_isolation_refill_and_crash_recovery() {
         let output = exec(
             &vmm,
             id,
-            "cmp /etc/machine-id /root/warmup-id; cmp /etc/machine-id /var/lib/dbus/machine-id; cat /etc/machine-id; hostname; date +%s; cat /proc/sys/kernel/random/boot_id; od -An -N32 -tx1 /dev/urandom",
+            "cmp /etc/machine-id /root/warmup-id; cmp /etc/machine-id /var/lib/dbus/machine-id; cat /etc/machine-id; hostname; getent ahostsv4 \"$(hostname)\" | grep STREAM; date +%s; cat /proc/sys/kernel/random/boot_id; od -An -N32 -tx1 /dev/urandom",
         );
         let mut lines = output.lines();
         let identity = id.simple().to_string();
         assert_eq!(lines.next(), Some(identity.as_str()));
         assert_eq!(lines.next(), Some(format!("pp-{identity}").as_str()));
+        assert_eq!(
+            lines.next().unwrap().split_whitespace().collect::<Vec<_>>(),
+            ["127.0.1.1", "STREAM", &format!("pp-{identity}")]
+        );
         let guest_seconds = lines.next().unwrap().parse::<u64>().unwrap();
         assert!((unix_time_ns().unwrap() / 1_000_000_000).abs_diff(guest_seconds) < 5);
         let boot_id = lines.next().unwrap().parse::<Uuid>().unwrap();

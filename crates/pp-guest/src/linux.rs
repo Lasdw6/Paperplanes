@@ -8,15 +8,17 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{self, Read, Write},
     mem,
+    net::IpAddr,
     os::{
         fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
         unix::{
             ffi::OsStrExt,
-            fs::{OpenOptionsExt, symlink},
+            fs::{MetadataExt, OpenOptionsExt, PermissionsExt, fchown, symlink},
             net::UnixStream,
             process::{CommandExt, ExitStatusExt},
         },
     },
+    path::Path,
     process::{Command, Stdio},
     ptr, thread,
     time::{Duration, Instant},
@@ -43,6 +45,7 @@ pub fn run() -> io::Result<()> {
     }
     if inherited.is_none() {
         mount_filesystems()?;
+        register_hostname(Path::new("/etc/hosts"), &kernel_hostname()?, None)?;
         if std::env::var("PP_CLONE_TEMPLATE").as_deref() == Ok("1") {
             return listen(true, None);
         }
@@ -340,7 +343,9 @@ fn set_identity(machine_id: &str) -> io::Result<()> {
     if machine_id.len() != 32 || !machine_id.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return Err(io::ErrorKind::InvalidInput.into());
     }
+    let previous_hostname = kernel_hostname()?;
     let hostname = format!("pp-{machine_id}");
+    register_hostname(Path::new("/etc/hosts"), &hostname, Some(&previous_hostname))?;
     syscall_result(unsafe { libc::sethostname(hostname.as_ptr().cast(), hostname.len()) })?;
     fs::write("/etc/hostname", format!("{hostname}\n"))?;
     fs::write("/etc/machine-id", format!("{machine_id}\n"))?;
@@ -351,6 +356,210 @@ fn set_identity(machine_id: &str) -> io::Result<()> {
         Err(error) => return Err(error),
     }
     symlink("/etc/machine-id", "/var/lib/dbus/machine-id")
+}
+
+fn kernel_hostname() -> io::Result<String> {
+    let mut hostname = fs::read_to_string("/proc/sys/kernel/hostname")?;
+    if hostname.ends_with('\n') {
+        hostname.pop();
+    }
+    validate_hostname(&hostname)?;
+    Ok(hostname)
+}
+
+fn validate_hostname(hostname: &str) -> io::Result<()> {
+    let valid_label = |label: &str| {
+        let bytes = label.as_bytes();
+        bytes.len() <= 63
+            && bytes.first().is_some_and(u8::is_ascii_alphanumeric)
+            && bytes.last().is_some_and(u8::is_ascii_alphanumeric)
+            && bytes
+                .iter()
+                .all(|byte| byte.is_ascii_alphanumeric() || *byte == b'-')
+    };
+    if hostname.len() <= 64
+        && hostname
+            .strip_suffix('.')
+            .unwrap_or(hostname)
+            .split('.')
+            .all(valid_label)
+    {
+        Ok(())
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid kernel hostname",
+        ))
+    }
+}
+
+fn register_hostname(path: &Path, hostname: &str, previous: Option<&str>) -> io::Result<()> {
+    validate_hostname(hostname)?;
+    let (metadata, hosts) = match fs::symlink_metadata(path) {
+        Ok(_) => {
+            let metadata = fs::metadata(path)?;
+            if !metadata.is_file() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "/etc/hosts must be a regular file",
+                ));
+            }
+            (Some(metadata), fs::read(path)?)
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => (
+            None,
+            b"127.0.0.1 localhost\n::1 localhost ip6-localhost ip6-loopback\n".to_vec(),
+        ),
+        Err(error) => return Err(error),
+    };
+    let updated = hosts_with_hostname(&hosts, hostname, previous);
+    if metadata.is_some() && updated == hosts {
+        return Ok(());
+    }
+    let mut replacement =
+        tempfile::NamedTempFile::new_in(path.parent().ok_or(io::ErrorKind::InvalidInput)?)?;
+    replacement.write_all(&updated)?;
+    let mode = if let Some(metadata) = metadata {
+        fchown(
+            replacement.as_file(),
+            Some(metadata.uid()),
+            Some(metadata.gid()),
+        )?;
+        metadata.permissions().mode()
+    } else {
+        0o644
+    };
+    replacement
+        .as_file()
+        .set_permissions(fs::Permissions::from_mode(mode))?;
+    replacement.as_file().sync_all()?;
+    replacement.persist(path)?;
+    Ok(())
+}
+
+fn managed_hostname_entry(hostname: &str) -> String {
+    format!("127.0.1.1 {hostname} # managed by pp-guest\n")
+}
+
+fn hosts_with_hostname(hosts: &[u8], hostname: &str, previous: Option<&str>) -> Vec<u8> {
+    let previous_entry = previous.map(managed_hostname_entry);
+    let entries = hosts.split_inclusive(|&byte| byte == b'\n').filter(|line| {
+        previous_entry
+            .as_ref()
+            .is_none_or(|entry| *line != entry.as_bytes())
+    });
+    let has_hostname = entries.clone().any(|line| {
+        let mut fields = line
+            .split(|&byte| byte == b'#')
+            .next()
+            .unwrap_or_default()
+            .split(|byte| byte.is_ascii_whitespace())
+            .filter(|field| !field.is_empty());
+        let has_address = fields
+            .next()
+            .and_then(|address| std::str::from_utf8(address).ok())
+            .is_some_and(|address| address.parse::<IpAddr>().is_ok());
+        has_address && fields.any(|alias| alias.eq_ignore_ascii_case(hostname.as_bytes()))
+    });
+    let mut updated = Vec::new();
+    if !has_hostname {
+        updated.extend(managed_hostname_entry(hostname).bytes());
+    }
+    updated.extend(entries.flatten().copied());
+    updated
+}
+
+#[cfg(test)]
+mod hostname_tests {
+    use super::*;
+
+    #[test]
+    fn cold_boot_adds_the_hostname_without_changing_image_entries() {
+        let image_hosts = b"127.0.0.1 localhost\n192.0.2.1 packages.example # image entry\n";
+        let updated = hosts_with_hostname(image_hosts, "paperplanes", None);
+        assert_eq!(
+            updated,
+            b"127.0.1.1 paperplanes # managed by pp-guest\n127.0.0.1 localhost\n192.0.2.1 packages.example # image entry\n"
+        );
+        assert_eq!(hosts_with_hostname(&updated, "paperplanes", None), updated);
+    }
+
+    #[test]
+    fn each_clone_replaces_the_template_entry_with_its_own_hostname() {
+        let image_hosts =
+            b"127.0.1.1 image-alias # managed by pp-guest\n::1 localhost\n# keep this comment\xff";
+        let template = hosts_with_hostname(image_hosts, "paperplanes", None);
+        for machine_id in ["0".repeat(32), "1".repeat(32)] {
+            let hostname = format!("pp-{machine_id}");
+            let clone = hosts_with_hostname(&template, &hostname, Some("paperplanes"));
+            assert_eq!(clone, hosts_with_hostname(image_hosts, &hostname, None));
+        }
+    }
+
+    #[test]
+    fn respects_existing_hostname_and_preserves_custom_aliases() {
+        let image_hosts = b"192.0.2.1 short-name PAPERPLANES # image entry\n";
+        assert_eq!(
+            hosts_with_hostname(image_hosts, "paperplanes", None),
+            image_hosts
+        );
+        let edited = b"127.0.1.1 paperplanes custom-alias # managed by pp-guest\n";
+        assert!(hosts_with_hostname(edited, "pp-clone", Some("paperplanes")).ends_with(edited));
+    }
+
+    #[test]
+    fn replaces_hosts_without_truncating_open_readers_or_a_symlink_target() {
+        let directory = tempfile::tempdir().unwrap();
+        let target = directory.path().join("image-hosts");
+        let path = directory.path().join("hosts");
+        let resolver = directory.path().join("resolv.conf");
+        let original = b"127.0.0.1 localhost\n";
+        fs::write(&target, original).unwrap();
+        fs::write(&resolver, b"nameserver 192.0.2.53\n").unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o640)).unwrap();
+        symlink(&target, &path).unwrap();
+        let mut reader = File::open(&path).unwrap();
+
+        register_hostname(&path, "pp-clone", None).unwrap();
+
+        let mut old_contents = Vec::new();
+        reader.read_to_end(&mut old_contents).unwrap();
+        assert_eq!(old_contents, original);
+        assert!(!fs::symlink_metadata(&path).unwrap().is_symlink());
+        assert_eq!(fs::read(&target).unwrap(), original);
+        assert_eq!(
+            fs::read(&path).unwrap(),
+            hosts_with_hostname(original, "pp-clone", None)
+        );
+        assert_eq!(fs::metadata(&path).unwrap().mode() & 0o777, 0o640);
+        assert_eq!(fs::read(&resolver).unwrap(), b"nameserver 192.0.2.53\n");
+    }
+
+    #[test]
+    fn rejects_invalid_hostname_and_non_regular_hosts() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("hosts");
+        for hostname in [
+            "",
+            "hostname # comment",
+            "hostname\n127.0.0.1 other",
+            "a..b",
+            "name\0alias",
+        ] {
+            assert_eq!(
+                register_hostname(&path, hostname, None).unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
+        }
+        assert!(!path.exists());
+        fs::create_dir(&path).unwrap();
+        assert_eq!(
+            register_hostname(&path, "pp-clone", None)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+    }
 }
 
 fn reseed(seed: [u8; 32]) -> io::Result<()> {
