@@ -175,6 +175,7 @@ impl Vmm for TestVmm {
                         exit_code: 0,
                         stdout: request.argv.join(" "),
                         stderr: String::new(),
+                        guest_oom_kills: None,
                     },
                     timings: None,
                 }))

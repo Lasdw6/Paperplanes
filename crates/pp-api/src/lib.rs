@@ -95,6 +95,9 @@ pub struct ExecResult {
     pub stdout: String,
     /// UTF-8 output, with invalid bytes replaced.
     pub stderr: String,
+    /// Guest-wide OOM kills observed during this command. Omitted when none were observed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guest_oom_kills: Option<u64>,
 }
 
 #[derive(Debug, Deserialize, Serialize, ToSchema)]

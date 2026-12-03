@@ -902,6 +902,13 @@ components:
         exit_code:
           type: integer
           format: int32
+        guest_oom_kills:
+          type:
+          - integer
+          - 'null'
+          format: int64
+          description: Guest-wide OOM kills observed during this command. Omitted when none were observed.
+          minimum: 0
         stderr:
           type: string
           description: UTF-8 output, with invalid bytes replaced.

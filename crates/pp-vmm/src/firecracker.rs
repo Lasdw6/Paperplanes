@@ -1004,6 +1004,16 @@ impl Vmm for Firecracker {
             counters.log_delta(host::ExecCounters::sample(machine.record.id), id);
         }
         let mut reply = reply.map_err(driver_error)?;
+        if let Reply::Exec(response) = &reply
+            && let Some(guest_oom_kills) = response.result.guest_oom_kills
+            && guest_oom_kills > 0
+        {
+            tracing::warn!(
+                target: "pp_exec", sandbox = %id, guest_oom_kills,
+                exit_code = response.result.exit_code, source = "guest_reported", trusted = false,
+                "guest OOM kills observed during sandbox exec"
+            );
+        }
         if let Reply::Exec(response) = &mut reply
             && let Some(timings) = response.timings.take()
             && let Some(timings) = bound_guest_exec(
@@ -1039,6 +1049,16 @@ impl Vmm for Firecracker {
                 tx_bytes = ?timings.tx_bytes, source = "guest_reported", trusted = false,
                 "sandbox exec guest I/O"
             );
+            if let Some(vm) = &timings.vm {
+                tracing::debug!(
+                    target: "pp_exec_stats", sandbox = %id,
+                    major_faults = ?vm.major_faults,
+                    scanned_direct = ?vm.scanned_direct, scanned_kswapd = ?vm.scanned_kswapd,
+                    reclaimed_direct = ?vm.reclaimed_direct, reclaimed_kswapd = ?vm.reclaimed_kswapd,
+                    source = "guest_reported", trusted = false,
+                    "sandbox exec guest VM counters"
+                );
+            }
             response.timings = Some(timings);
         }
         Ok(reply)
@@ -1936,6 +1956,7 @@ mod tests {
             write_bytes: Some(512),
             rx_bytes: None,
             tx_bytes: None,
+            vm: None,
         };
         let limit = DiskRateLimit::LEGACY.plausible_bytes(host, 1);
         let clamped = bound_guest_exec(plausible(1_900, 1_000), host, limit).unwrap();

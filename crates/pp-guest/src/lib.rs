@@ -70,6 +70,17 @@ pub struct ExecTimings {
     pub rx_bytes: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tx_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vm: Option<Box<ExecVmCounters>>,
+}
+
+#[derive(Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+pub struct ExecVmCounters {
+    pub major_faults: Option<u64>,
+    pub scanned_direct: Option<u64>,
+    pub scanned_kswapd: Option<u64>,
+    pub reclaimed_direct: Option<u64>,
+    pub reclaimed_kswapd: Option<u64>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -166,6 +177,9 @@ mod tests {
             panic!("expected a legacy exec reply");
         };
         assert!(reply.timings.is_none());
+        assert!(reply.result.guest_oom_kills.is_none());
+        reply.result.guest_oom_kills = Some(1);
+        reply.result.exit_code = 1;
         reply.timings = Some(ExecTimings {
             receive_us: 5,
             spawn_us: 20,
@@ -174,8 +188,14 @@ mod tests {
             write_bytes: Some(1024),
             rx_bytes: Some(1500),
             tx_bytes: None,
+            vm: Some(Box::new(ExecVmCounters {
+                scanned_direct: Some(20),
+                ..ExecVmCounters::default()
+            })),
         });
         let value = to_value(Reply::Exec(reply)).unwrap();
+        assert_eq!(value["value"]["guest_oom_kills"], 1);
+        assert_eq!(value["value"]["timings"]["vm"]["scanned_direct"], 20);
         let old_result: ExecResult = from_value(value["value"].clone()).unwrap();
         assert_eq!(
             old_result.stdout,
