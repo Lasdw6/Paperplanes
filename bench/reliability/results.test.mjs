@@ -1,0 +1,69 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { checkCredits, createOutcome, execOutcome, leftovers, recoveryAfter, releaseGate, summarize } from './results.mjs';
+
+test('only typed capacity rejections leave the create denominator', () => {
+  assert.equal(createOutcome(409, { error: { code: 'capacity_exceeded' } }), 'capacity');
+  assert.equal(createOutcome(409, { error: { code: 'conflict' } }), 'failed');
+  assert.equal(createOutcome(201, { id: 'vm', state: 'starting' }), 'failed');
+  assert.equal(createOutcome(201, { id: 'vm', state: 'running' }), 'ok');
+});
+
+test('customer deadline response is successful and a transport timeout fails', () => {
+  assert.equal(execOutcome(200, { exit_code: 124 }, true), 'timeout');
+  assert.equal(execOutcome(200, { exit_code: 124 }, false), 'failed');
+  assert.equal(execOutcome(undefined, undefined, true), 'failed');
+  assert.equal(execOutcome(200, { exit_code: 0, guest_oom_kills: 1 }, false), 'failed');
+});
+
+test('rates keep zero denominators missing and tails use nearest rank', () => {
+  const empty = summarize([], 0, 0);
+  assert.equal(empty.create.success_rate, null);
+  assert.equal(empty.survival.deaths_per_1000_hours, null);
+  const rows = Array.from({ length: 1000 }, (_, i) => ({
+    operation: 'create', outcome: 'ok', duration_ms: i + 1,
+  }));
+  rows.push({ operation: 'create', outcome: 'capacity' }, { operation: 'create', outcome: 'failed' },
+    { operation: 'exec', outcome: 'timeout' }, { operation: 'exec', outcome: 'failed' });
+  const stats = summarize(rows, 7_200_000, 2);
+  assert.equal(stats.create.success_rate, 1000 / 1001);
+  assert.equal(stats.create.capacity_rate, 1 / 1002);
+  assert.deepEqual(stats.create.latency_ms, { n: 1000, p50: 500, p99: 990, p999: 999 });
+  assert.equal(stats.exec.success_rate, 0.5);
+  assert.equal(stats.survival.deaths_per_1000_hours, 1000);
+  assert.equal(releaseGate(stats, [], [], 600_000, false).status, 'flagged');
+  assert.equal(releaseGate(empty, [], [], 600_000, true).status, 'incomplete');
+});
+
+test('recovery needs three completed probes after restoration and after the last failure', () => {
+  const probe = (start, outcome) => ({
+    operation: 'recovery-probe', started_ms: start, time_ms: start + 1, outcome,
+  });
+  const initial = [probe(1, 'ok'), probe(2, 'ok'), probe(3, 'ok'), probe(4, 'failed'), probe(5, 'ok'), probe(6, 'ok')];
+  assert.equal(recoveryAfter(initial, 3), null);
+  assert.equal(recoveryAfter([...initial, probe(7, 'ok')], 3), 5);
+});
+
+test('retired resources and unacknowledged creates remain visible beside warm pool resources', () => {
+  const sample = {
+    sqlite: { active: { stale: { ready: true, labels: { 'bench.reliability.run': 'run' } } }, tombstones: 25 },
+    jails: { warm: {}, old: {} }, cgroups: { old: [], warm: [{ pid: 1 }] },
+    netns: ['pp-warm', 'pp-old'], host_veths: ['ppv1'], mounts: [],
+  };
+  assert.deepEqual(leftovers(sample, ['old'], { old: { host_dev: 'ppv1', namespace: 'pp-old' } },
+    { runId: 'run', known: new Set(['old']) }),
+  ['jailer directory old', 'cgroup old', 'veth/slot old', 'TAP/network namespace old', 'unacknowledged create stale']);
+});
+
+test('credit accounting tolerates grant timing and detects a lost launch balance', () => {
+  const snapshot = (ms, available, granted, pid = 1) => ({
+    boot_id: 'boot', diagnostic_monotonic_ms: ms, services: { 'paperplanes-node': { pid } },
+    node_diagnostics: { launch_credits: {
+      available_mib: available, granted_mib: granted, capacity_mib: 12000, refill_mib_per_second: 125,
+    } },
+  });
+  const before = snapshot(0, 6000, 0);
+  assert.equal(checkCredits(before, snapshot(10000, 6250, 1000)).ok, true);
+  assert.equal(checkCredits(before, snapshot(10000, 5000, 1000)).ok, false);
+  assert.equal(checkCredits(before, snapshot(10000, 12000, 0, 2)).ok, true);
+});

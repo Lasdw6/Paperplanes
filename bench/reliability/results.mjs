@@ -1,0 +1,142 @@
+export const scenarios = {
+  'kill-node': { max_ms: 90_000, losesFleet: true },
+  'kill-server': { max_ms: 30_000, preserve: true },
+  'kill-vmm': { max_ms: 60_000, preserve: true },
+  'restart-node': { max_ms: 90_000, losesFleet: true },
+  'restart-server': { max_ms: 30_000, preserve: true },
+  reboot: { max_ms: 180_000, losesFleet: true },
+  'crash-host': { max_ms: 180_000, losesFleet: true, hook: true },
+  'full-sandboxes': { max_ms: 60_000, preserve: true, storage: true },
+  'full-state': { max_ms: 60_000, preserve: true, storage: true },
+  'sqlite-read-only': { max_ms: 60_000, preserve: true, storage: true },
+  'sqlite-fsync': { max_ms: 60_000, preserve: true, storage: true, hook: true },
+  'pilot-loss': { max_ms: 10_000, preserve: true, available: true, hook: true },
+  'runner-loss': { max_ms: 30_000, preserve: true, hook: true },
+  'spot-notice': { max_ms: 30_000, preserve: true, available: true, hook: true },
+  upgrade: { max_ms: 180_000, hook: true },
+};
+
+export function createOutcome(status, data) {
+  if (status === 409 && data?.error?.code === 'capacity_exceeded') return 'capacity';
+  return status === 201 && typeof data?.id === 'string' && data.state === 'running' ? 'ok' : 'failed';
+}
+
+export function execOutcome(status, data, expectedTimeout) {
+  if (status !== 200 || data?.guest_oom_kills > 0) return 'failed';
+  if (expectedTimeout && data?.exit_code === 124) return 'timeout';
+  return !expectedTimeout && data?.exit_code === 0 ? 'ok' : 'failed';
+}
+
+const count = (events, outcomes) => events.filter((event) => outcomes.includes(event.outcome)).length;
+const rate = (n, d) => d ? n / d : null;
+
+export function summarize(events, sandboxMs, deaths) {
+  const creates = events.filter((e) => e.operation === 'create');
+  const execs = events.filter((e) => e.operation === 'exec');
+  const createGood = count(creates, ['ok']);
+  const capacity = count(creates, ['capacity']);
+  const execGood = count(execs, ['ok', 'timeout']);
+  const times = creates.filter((e) => e.outcome === 'ok').map((e) => e.duration_ms).sort((a, b) => a - b);
+  const percentile = (p) => times[Math.ceil(p * times.length) - 1] ?? null;
+  const hours = sandboxMs / 3_600_000;
+  return {
+    create: { attempts: creates.length, success: createGood, capacity, failed: creates.length - createGood - capacity,
+      success_rate: rate(createGood, creates.length - capacity), capacity_rate: rate(capacity, creates.length),
+      latency_ms: { n: times.length, p50: percentile(0.5), p99: percentile(0.99), p999: percentile(0.999) } },
+    exec: { attempts: execs.length, success: execGood, failed: execs.length - execGood,
+      customer_timeouts: count(execs, ['timeout']), success_rate: rate(execGood, execs.length) },
+    survival: { unexpected_deaths: deaths, sandbox_hours: hours, deaths_per_1000_hours: rate(deaths * 1000, hours),
+      zero_death_95pct_upper_per_1000_hours: deaths === 0 ? rate(-Math.log(0.05) * 1000, hours) : null },
+  };
+}
+
+export function releaseGate(sli, faults, leaks, durationMs, release) {
+  const failed = [];
+  const insufficient = [];
+  const { create, exec, survival } = sli;
+  for (const [name, value, target] of [
+    ['create success', create.success_rate, 0.999], ['exec success', exec.success_rate, 0.9995],
+    ['capacity headroom', create.capacity_rate === null ? null : 1 - create.capacity_rate, 0.999],
+  ]) {
+    if (value === null) insufficient.push(name);
+    else if (value < target) failed.push(name);
+  }
+  for (const [key, target] of [['p50', 300], ['p99', 1000], ['p999', 2500]]) {
+    if (create.latency_ms[key] === null) insufficient.push('create latency ' + key);
+    else if (create.latency_ms[key] > target) failed.push('create latency ' + key);
+  }
+  if (survival.deaths_per_1000_hours > 1) failed.push('sandbox survival');
+  if (survival.sandbox_hours < 100) insufficient.push('100 sandbox-hours');
+  if (create.latency_ms.n < 1000) insufficient.push('1000 successful creates');
+  if (exec.attempts < 2000) insufficient.push('2000 execs');
+  if (durationMs < 24 * 3_600_000) insufficient.push('24 hours of soak');
+  if (!leaks) insufficient.push('final resource checkpoint');
+  else if (leaks.length) failed.push('final resource leaks');
+  for (const name of Object.keys(scenarios)) {
+    const runs = faults.filter((fault) => fault.name === name);
+    if (runs.some((fault) => fault.status === 'fail')) failed.push(name);
+    if (!runs.some((fault) => fault.status === 'pass') &&
+        !(name === 'sqlite-fsync' && faults.some((f) => f.name === 'sqlite-read-only' && f.status === 'pass')) &&
+        !(name === 'sqlite-read-only' && faults.some((f) => f.name === 'sqlite-fsync' && f.status === 'pass'))) {
+      insufficient.push(name);
+    }
+  }
+  return { status: failed.length ? 'flagged' : insufficient.length || !release ? 'incomplete' : 'pass',
+    failed, insufficient, mode: release ? 'release' : 'local' };
+}
+
+export function recoveryAfter(events, origin) {
+  // Timed faults start recovery when the impairment is removed.
+  const probes = events.filter((event) => event.operation === 'recovery-probe' && event.started_ms >= origin);
+  const lastFailure = probes.findLastIndex((event) => event.outcome !== 'ok');
+  const good = probes.slice(lastFailure + 1);
+  return good.length >= 3 ? Math.max(0, good[2].time_ms - origin) : null;
+}
+
+export function checkCredits(before, after) {
+  const a = before?.node_diagnostics?.launch_credits;
+  const b = after?.node_diagnostics?.launch_credits;
+  if (!a || !b) return { ok: false, reason: 'missing node credit diagnostics' };
+  const bounded = b.available_mib >= 0 && b.available_mib <= b.capacity_mib;
+  const restarted = before.boot_id !== after.boot_id ||
+    before.services['paperplanes-node']?.pid !== after.services['paperplanes-node']?.pid;
+  if (restarted) return { ok: bounded, restarted, current: b };
+  const seconds = (after.diagnostic_monotonic_ms - before.diagnostic_monotonic_ms) / 1000;
+  const refill = seconds * b.refill_mib_per_second;
+  const spent = b.granted_mib - a.granted_mib;
+  // Any grant order consistent with the observations lies between these bounds.
+  const lower = Math.max(0, Math.min(b.capacity_mib, a.available_mib + refill) - spent);
+  const upper = Math.min(b.capacity_mib, a.available_mib + refill - spent);
+  const ok = bounded && seconds >= 0 && spent >= 0 &&
+    b.available_mib >= lower - 4 && b.available_mib <= upper + 4;
+  return { ok, current: b, lower_mib: lower, upper_mib: upper, granted_mib: spent };
+}
+
+export function leftovers(snapshot, ids, networks, previouslyStarted) {
+  if (!snapshot?.sqlite?.active) return ['SQLite inventory unavailable'];
+  const found = [];
+  for (const id of ids) {
+    if (snapshot.sqlite.active[id]) found.push('SQLite active ' + id);
+    if (snapshot.node_diagnostics?.instances.some((entry) => entry.sandbox_id === id)) {
+      found.push('node slot and disk grant ' + id);
+    }
+    const network = networks[id];
+    const instance = network?.instance_id ?? id;
+    if (snapshot.jails[instance]) found.push('jailer directory ' + id);
+    if (snapshot.cgroups[instance]) found.push('cgroup ' + id);
+    if (snapshot.cgroups[instance]?.length) found.push('VMM ' + id);
+    if (snapshot.mounts.some((mount) => mount.slice(1).some((path) => path.includes(instance)))) {
+      found.push('jailer mount ' + id);
+    }
+    if (network && snapshot.host_veths.includes(network.host_dev)) found.push('veth/slot ' + id);
+    if (snapshot.netns.includes(network?.namespace ?? 'pp-' + instance.replaceAll('-', ''))) {
+      found.push('TAP/network namespace ' + id);
+    }
+  }
+  for (const [id, row] of Object.entries(snapshot.sqlite.active)) {
+    if (row.labels?.['bench.reliability.run'] === previouslyStarted.runId && !previouslyStarted.known.has(id)) {
+      found.push((row.ready ? 'unacknowledged create ' : 'pending reservation ') + id);
+    }
+  }
+  return found;
+}

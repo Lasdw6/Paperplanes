@@ -1,5 +1,5 @@
 use super::MAX_SLOTS;
-use crate::VmmError;
+use crate::{LaunchCreditDiagnostics, VmmError};
 use pp_profile::Resources;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -111,6 +111,7 @@ pub(super) struct LaunchCredits {
     capacity: u128,
     bandwidth_mib_per_sec: u128,
     slots: u128,
+    granted_mib: u64,
     updated: Instant,
 }
 
@@ -126,16 +127,30 @@ impl LaunchCredits {
             capacity,
             bandwidth_mib_per_sec: u128::from(budget.bandwidth_mib_per_sec.get()),
             slots,
+            granted_mib: 0,
             updated: now,
         }
     }
 
-    pub fn grant(&mut self, requested_mib: u32, exact: bool, now: Instant) -> u32 {
+    fn available_at(&self, now: Instant) -> u128 {
         let elapsed = now.duration_since(self.updated).as_nanos();
-        self.available = self
-            .available
+        self.available
             .saturating_add(elapsed.saturating_mul(self.bandwidth_mib_per_sec))
-            .min(self.capacity);
+            .min(self.capacity)
+    }
+
+    pub(super) fn diagnostics(&self, now: Instant) -> LaunchCreditDiagnostics {
+        let units_per_mib = Self::NANOS_PER_SEC * self.slots;
+        LaunchCreditDiagnostics {
+            available_mib: (self.available_at(now) / units_per_mib) as u64,
+            capacity_mib: (self.capacity / units_per_mib) as u64,
+            granted_mib: self.granted_mib,
+            refill_mib_per_second: self.bandwidth_mib_per_sec as f64 / self.slots as f64,
+        }
+    }
+
+    pub fn grant(&mut self, requested_mib: u32, exact: bool, now: Instant) -> u32 {
+        self.available = self.available_at(now);
         self.updated = now;
         let units_per_mib = Self::NANOS_PER_SEC * self.slots;
         let requested = u128::from(requested_mib) * units_per_mib;
@@ -144,6 +159,7 @@ impl LaunchCredits {
         }
         let granted = (self.available.min(requested) / units_per_mib) as u32;
         self.available -= u128::from(granted) * units_per_mib;
+        self.granted_mib = self.granted_mib.saturating_add(u64::from(granted));
         granted
     }
 }
