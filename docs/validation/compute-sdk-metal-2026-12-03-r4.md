@@ -1,8 +1,8 @@
 # ComputeSDK validation on AWS bare metal, round 4
 
-- **m5n.metal** completed 100/100 Burst attempts with a 0.604 s p50. DAX took 96.364 s
+- **m5n.metal** completed 100/100 Burst attempts with a 0.433 s p50. DAX took 96.364 s
   with the default Sync budget and 98.644 s with node-wide vCPU weighting.
-- **r7iz.metal-16xl** completed 100/100 Burst attempts with a 0.319 s p50. DAX took 69.892
+- **r7iz.metal-16xl** completed 100/100 Burst attempts with a 0.268 s p50. DAX took 69.892
   s with the default Sync budget and 74.759 s with node-wide vCPU weighting.
 
 ## Release verification
@@ -16,8 +16,8 @@ The fix passed 100 isolated repetitions, all runtime API tests and main CI befor
 The normal Release workflow published `v0.1.0-alpha.8` from
 `41e80ee8a773cf4b77f31179dbb1731f4f91579d`. GitHub CLI verified all five SLSA attestations
 for the exact tag, commit and release workflow with self-hosted runners disallowed. The
-manifest and release digests matched all four payloads. Both installed binary digests
-matched the verified release.
+manifest and release digests matched all four payloads. All installed runtime binaries
+matched the verified release digest.
 
 [Capacity test fix](https://github.com/Lasdw6/Paperplanes/pull/39) · [Main CI](https://github.com/Lasdw6/Paperplanes/actions/runs/47131716491) · [alpha.8 release](https://github.com/Lasdw6/Paperplanes/releases/tag/v0.1.0-alpha.8) · [Asset verification](compute-sdk-metal-2026-12-03-r4/raw/release-verification.json) · [Host and runner details](compute-sdk-metal-2026-12-03-r4/raw/environment.json)
 
@@ -32,8 +32,8 @@ matched the verified release.
 | Round 3, alpha.6 | r7iz.metal-16xl | 100/100 | 2.006 s | 2.045 s | 2.048 s | 85.084 s | — |
 | Round 3 rerun, alpha.7 | m5n.metal | 100/100 | 0.544 s | 0.718 s | 0.720 s | 115.480 s | — |
 | Round 3 rerun, alpha.7 | r7iz.metal-16xl | 100/100 | 0.553 s | 0.580 s | 0.598 s | 84.995 s | — |
-| Round 4, alpha.8 | m5n.metal | 100/100 | 0.604 s | 1.195 s | 1.206 s | 96.364 s | 98.644 s |
-| Round 4, alpha.8 | r7iz.metal-16xl | 100/100 | 0.319 s | 0.379 s | 0.382 s | 69.892 s | 74.759 s |
+| Round 4, alpha.8 | m5n.metal | 100/100 | 0.433 s | 0.488 s | 0.524 s | 96.364 s | 98.644 s |
+| Round 4, alpha.8 | r7iz.metal-16xl | 100/100 | 0.268 s | 0.330 s | 0.332 s | 69.892 s | 74.759 s |
 
 Burst measures create through the first successful `node -v`. ComputeSDK trims the fastest
 and slowest 5% for its reported percentiles. The raw archives retain all 100 attempts and
@@ -43,6 +43,17 @@ measured once per host, on a fresh guest.
 Round 4 used the pooled Node client and enabled HTTP/2 on the private NGINX listener, with
 keepalive to the runtime API. Round 3 used the same private TLS topology with HTTP/1.1.
 The across-round Burst comparison includes the change in transport.
+
+The first Burst pass sampled exec counters because `pp_exec=debug` matched the
+`pp_exec_stats` target. The headline Burst runs used fresh pairs of the same host and
+runner types with `pp_exec_stats=off`. Both corrected Burst journals recorded zero exec
+counter samples. All four official DAX runs came from the initial pairs.
+
+The archived round 3 alpha.7 Burst traces labeled as sampling disabled each contain 100
+host cgroup counter samples. The round 3 to round 4 Burst comparison incorporates the
+instrumentation change as well as the runtime and transport changes.
+
+[Round 3 m5n traces](compute-sdk-metal-2026-12-03-r3/raw/alpha7-lite-m5n-burst.json.gz) · [Round 3 r7iz traces](compute-sdk-metal-2026-12-03-r3/raw/alpha7-lite-r7iz-burst.json.gz)
 
 [Baseline](compute-sdk-metal-2026-12-02.md) · [Round 2](compute-sdk-metal-2026-12-03-r2.md) · [Round 3](compute-sdk-metal-2026-12-03-r3.md)
 
@@ -88,54 +99,53 @@ event.
 
 | Span | m5n.metal | r7iz.metal-16xl |
 | --- | ---: | ---: |
-| Runner create pre-send | 114.76 / 162.13 | 41.34 / 44.13 |
-| Runner exec pre-send | 0.32 / 0.50 | 0.23 / 0.41 |
-| Create HTTP decode | 1.31 / 3.56 | 0.46 / 0.95 |
-| Admission | 8.44 / 17.38 | 6.75 / 8.91 |
-| Admission commit | 3.46 / 3.57 | 3.72 / 3.72 |
-| Node create RPC | 274.75 / 412.25 | 144.81 / 187.02 |
-| Node worker wait | 0.33 / 0.65 | 0.27 / 0.62 |
+| Runner create pre-send | 41.34 / 43.67 | 37.90 / 40.35 |
+| Runner exec pre-send | 0.25 / 0.41 | 0.26 / 0.39 |
+| Create HTTP decode | 1.87 / 4.00 | 0.54 / 1.06 |
+| Admission | 8.54 / 9.88 | 5.04 / 8.87 |
+| Admission commit | 3.46 / 3.67 | 1.38 / 1.59 |
+| Node create RPC | 276.58 / 321.31 | 141.30 / 193.64 |
+| Node worker wait | 0.26 / 0.61 | 0.26 / 1.96 |
 | Jailer | — | — |
-| Warm lookup | 0.27 / 0.87 | 0.14 / 0.47 |
+| Warm lookup | 0.26 / 1.35 | 0.09 / 0.89 |
 | Adopt paused clone | 0.00 / 0.00 | 0.00 / 0.00 |
-| Clone init | 22.75 / 37.27 | 23.04 / 32.68 |
-| Clone warmup | 229.94 / 357.06 | 107.34 / 142.19 |
-| API create response ready | 301.38 / 443.27 | 163.30 / 204.65 |
-| Exec HTTP decode | 0.03 / 0.15 | 0.06 / 0.18 |
-| Exec Node RPC to headers | 41.63 / 492.44 | 17.00 / 26.84 |
-| Exec VSock RPC | 13.13 / 30.73 | 7.50 / 12.08 |
-| Exec child runtime | 10.41 / 12.54 | 6.23 / 8.47 |
-| API exec response ready | 41.83 / 492.84 | 17.49 / 28.05 |
-| Runner create send to headers | 324.14 / 479.62 | 193.75 / 247.94 |
-| Runner exec send to headers | 55.95 / 500.06 | 51.25 / 72.51 |
-| Runner exec response read | 0.20 / 0.36 | 0.16 / 0.27 |
+| Clone init | 20.98 / 26.91 | 19.09 / 26.58 |
+| Clone warmup | 225.23 / 272.99 | 105.81 / 144.50 |
+| API create response ready | 306.06 / 353.03 | 155.32 / 209.32 |
+| Exec HTTP decode | 0.03 / 0.24 | 0.02 / 0.10 |
+| Exec Node RPC to headers | 20.50 / 46.39 | 17.14 / 26.11 |
+| Exec VSock RPC | 12.95 / 22.74 | 11.24 / 15.01 |
+| Exec child runtime | 10.41 / 12.53 | 6.24 / 10.48 |
+| API exec response ready | 21.10 / 46.66 | 17.66 / 26.75 |
+| Runner create send to headers | 324.25 / 399.79 | 178.41 / 240.91 |
+| Runner exec send to headers | 38.61 / 60.23 | 28.66 / 44.17 |
+| Runner exec response read | 0.18 / 0.32 | 0.15 / 0.28 |
 
 The pool census recorded paused Firecracker VMs before the run. A pool adoption records
 that an existing VM was claimed. The zero-duration adoption event is a marker. Warm lookup
 and clone initialization have separate timers. Jailer setup ran during pool preparation.
 
-- m5n.metal had 0/100 joined create-plus-exec request intervals in the 1.24 to 1.27 s
-  round 2 band. Its slowest untrimmed TTI was 1.222 s.
-- r7iz.metal-16xl had 0/100 joined create-plus-exec request intervals in the 1.24 to 1.27
-  s round 2 band. Its slowest untrimmed TTI was 0.385 s.
+- m5n.metal had 0/100 full TTI samples in the 1.24 to 1.27 s round 2 band. Its slowest
+  untrimmed TTI was 0.528 s.
+- r7iz.metal-16xl had 0/100 full TTI samples in the 1.24 to 1.27 s round 2 band. Its
+  slowest untrimmed TTI was 0.336 s.
 
-The m5n tail reached 1.222 s on the full ComputeSDK timer. Its ten slowest joined traces
-spent more time in clone warmup and the first exec's Node RPC. Their pre-send and measured
-child runtimes were comparable to the rest of the run.
+The table compares the ten slowest m5n samples by joined create and first-exec interval
+with the other ninety.
 
 | m5n span, p50 in ms | Faster 90 | Slowest 10 |
 | --- | ---: | ---: |
-| Runner create pre-send | 117.3 | 109.7 |
-| Clone warmup | 221.5 | 347.5 |
-| Exec Node RPC to headers | 39.7 | 493.5 |
-| Exec Node guest operation | 29.3 | 317.1 |
-| Exec VSock RPC | 12.8 | 23.0 |
+| Runner create pre-send | 41.4 | 41.0 |
+| Clone warmup | 200.2 | 267.0 |
+| Exec Node RPC to headers | 20.1 | 20.6 |
+| Exec Node guest operation | 14.8 | 12.6 |
+| Exec VSock RPC | 14.1 | 12.3 |
 | Exec child runtime | 10.4 | 8.3 |
 
-The median guest-operation time outside the measured VSock RPC rose from 16.4 ms to 293.6
-ms. The median remainder in API-to-Node RPC after accounting for its Node worker wait and
-guest operation also rose from 6.2 ms to 170.8 ms. The spans localize the delay to these
-intervals. They lack scheduler-level attribution within the intervals.
+For the faster and slower cohorts, respectively, the median guest-operation time outside
+the VSock RPC was 0.2 and 0.3 ms. The median API-to-Node RPC remainder after its Node
+worker wait and guest operation was 5.1 and 8.0 ms. These spans measure the intervals at
+the request level.
 
 ## DAX with default and weighted Sync
 
@@ -174,7 +184,7 @@ The comparison below uses the default Sync runs for the round 2 targets.
 
 | Runtime host | Burst target | DAX target |
 | --- | --- | --- |
-| m5n.metal | 0.500 s p50 (missed) | 80 s (missed) |
+| m5n.metal | 0.500 s p50 (met) | 80 s (missed) |
 | r7iz.metal-16xl | 0.500 s p50 (met) | 60 s (missed) |
 
 Round 3 measured a 20.070 s identity lookup while Git was resolving the sandbox hostname.
@@ -240,9 +250,10 @@ trusted certificate. Set `PP_BENCH_OPERATE_TOKEN` and `PP_BENCH_ADMIN_TOKEN` fro
 scoped tokens used by the installer.
 
 The Burst profile uses 2 vCPU, 2 GiB RAM and 4 GiB disk. Before the run, verify 100 paused
-clones and zero active sandboxes. Enable
-`RUST_LOG=info,pp_create=debug,pp_exec=debug,pp_http=debug` on the node and API server.
-Exec counter sampling stays off for Burst. Add `pp_exec_stats=debug` on the node for the
+clones and zero active sandboxes. Set
+`RUST_LOG=info,pp_create=debug,pp_exec=debug,pp_http=debug,pp_exec_stats=off` on the node
+and API server for Burst. The explicit `off` overrides the `pp_exec` prefix. Check that
+the journal contains zero exec counter samples. Use `pp_exec_stats=debug` on the node for
 DAX diagnostics.
 
 ```sh
@@ -280,5 +291,5 @@ official guest command stays unchanged.
 
 ## AWS teardown
 
-The r7iz pair has been removed. EC2 is finishing termination of the m5n host. The final
-regional inventory will follow cleanup.
+The initial pairs were removed and the regional inventory returned zero. EC2 is completing
+teardown of the corrected Burst pairs. The final regional inventory will follow cleanup.
