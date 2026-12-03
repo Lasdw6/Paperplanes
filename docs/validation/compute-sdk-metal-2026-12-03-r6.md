@@ -77,4 +77,8 @@ the 55 ms pre-send increase unattributed.
 
 [MTU, offloads, retransmits, thread CPU and packet-cost evidence](compute-sdk-metal-2026-12-03-r6/raw/network.json.gz) · [Round 5 runner CloudWatch samples](compute-sdk-metal-2026-12-03-r6/raw/round-5-runner-credits.json)
 
-The S3 fixture was deleted. EC2 teardown is in progress.
+The final inventory at `2026-12-03T18:12:17Z` counted zero active instances, EBS volumes, and
+ENIs in us-east-1, us-east-2 and us-west-2, along with zero remaining test VPC, networking, or
+launch resources. The regional S3 fixture was deleted.
+
+[Before inventory](compute-sdk-metal-2026-12-03-r6/raw/aws-before.json) · [Final inventory](compute-sdk-metal-2026-12-03-r6/raw/aws-after.json) · [S3 cleanup evidence](compute-sdk-metal-2026-12-03-r6/raw/s3-cleanup.json)
