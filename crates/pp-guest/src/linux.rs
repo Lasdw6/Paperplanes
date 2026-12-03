@@ -238,8 +238,9 @@ fn enable_guest_gro() -> io::Result<()> {
         *slot = byte as libc::c_char;
     }
     request.ifr_ifru.ifru_data = gro.as_mut_ptr().cast();
-    // SAFETY: Both request and its data outlive the ioctl.
-    syscall_result(unsafe { libc::ioctl(socket.as_raw_fd(), libc::SIOCETHTOOL, &mut request) })
+    // SAFETY: Both request and its data outlive the ioctl. The request fits in
+    // both libc ioctl command types (c_int on musl, c_ulong on glibc).
+    syscall_result(unsafe { libc::ioctl(socket.as_raw_fd(), libc::SIOCETHTOOL as _, &mut request) })
 }
 
 fn handle(request: Request, accepted: Instant) -> Reply {
