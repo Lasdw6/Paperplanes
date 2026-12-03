@@ -78,8 +78,8 @@ still queues on the SQLite writer, with a commit near 3 ms at the median.
 Host admission, jailer spawn and guest readiness contribute to the
 remaining create time. The first exec spends little time on admission
 after the reader split. The benchmark also includes connection,
-request scheduling and exec outside the API create span. The idempotency read sub-phase requires an idempotency key,
-which the adapter omits.
+request scheduling and exec outside the API create span. The idempotency
+read sub-phase requires an idempotency key, which the adapter omits.
 
 ## DAX phase results
 
@@ -112,8 +112,8 @@ The published runs execute the complete upstream script once. These
 counters come from separate fresh sandboxes that execute each workload
 step in order in the same guest. The runtime records VM-wide guest block
 and Ethernet deltas and host cgroup counters. Guest block rates count
-logical completions. EBS sees physical operations after host caching and
-coalescing.
+logical completions. Host caching, coalescing and filesystem metadata
+change the operations that reach EBS.
 
 | Run | Phase | Guest elapsed (s) | Guest block ops/s | Guest writes (MiB) | Guest RX (MiB) | VM CPU (s) | CPU throttled (s) | memory.high events | Host I/O pressure (s) |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -243,9 +243,19 @@ counters. Inventory was empty between workloads and after diagnostics.
 
 ## AWS teardown
 
-The alpha.4 m5n host and alpha.5 r7iz host passed the owner-scoped
-resource inventory. Termination was requested for the final m5n host.
-The account-wide three-region verification is pending.
+Every AWS CLI call used the `baselayer` profile. The resources carried
+the benchmark tag and a run owner tag. EC2 held the original m5n host
+in shutdown after termination was requested, so the final A launch
+waited for Spot quota while the newer host ran on-demand. EC2 recorded
+termination requests at 04:37:50 UTC for the initial pair, 04:48:39 UTC
+for the newer pair, and 05:07:07 UTC for the final m5n pair on December 3.
+
+At `2026-12-03T05:28:00Z` the account-wide inventory showed zero active
+instances, non-default VPCs, key pairs, launch templates, Elastic IPs and
+EBS volumes in us-east-1, us-east-2 and us-west-2. The owner-scoped checks
+also showed zero benchmark subnets, internet gateways, route tables,
+security groups and rules, network interfaces and ACLs, active Spot
+requests and fleets.
 
 [Before inventory](compute-sdk-metal-2026-12-03-r2/raw/aws-before.json) ·
-[Owner teardown to date](compute-sdk-metal-2026-12-03-r2/raw/aws-after.json)
+[Owner teardown and final inventory](compute-sdk-metal-2026-12-03-r2/raw/aws-after.json)
