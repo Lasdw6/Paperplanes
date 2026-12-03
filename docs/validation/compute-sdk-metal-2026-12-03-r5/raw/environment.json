@@ -25,5 +25,6 @@
     "xfs    639.7G rw,relatime,inode64,logbufs=8,logbsize=32k,noquota",
     "runtime_binary_digest=4ab87b157fa74157033706882c332b820491e1bdf3182cd2bd4ea08a4d4b920c  /usr/local/bin/paperplanes",
     "firecracker_version=Firecracker v1.14.1"
-  ]
+  ],
+  "cleanup_finished_utc": "2026-12-03T17:22:01.3114310Z"
 }

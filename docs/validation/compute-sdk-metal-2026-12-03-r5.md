@@ -61,4 +61,8 @@ disk.
 
 [Release](https://github.com/Lasdw6/Paperplanes/releases/tag/v0.1.0-alpha.9) · [Provenance and main CI](compute-sdk-metal-2026-12-03-r5/raw/release-verification.json) · [Host and runner details](compute-sdk-metal-2026-12-03-r5/raw/environment.json)
 
-The benchmark pair is terminating. The final AWS inventory will follow EC2 cleanup.
+The final inventory at `2026-12-03T17:22:34Z` found zero active instances, EBS volumes and
+ENIs in us-east-1, us-east-2 and us-west-2. Both benchmark instances and their tagged
+resources were removed.
+
+[Before inventory](compute-sdk-metal-2026-12-03-r5/raw/aws-before.json) · [Final inventory](compute-sdk-metal-2026-12-03-r5/raw/aws-after.json)
