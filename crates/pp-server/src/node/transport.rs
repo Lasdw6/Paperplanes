@@ -157,6 +157,15 @@ impl Transport for VerifiedSocket {
         };
         read == -1
             && io::Error::last_os_error().kind() == io::ErrorKind::WouldBlock
+            // A zero-byte send detects peer read shutdown without changing the stream.
+            && unsafe {
+                libc::send(
+                    self.stream.as_raw_fd(),
+                    std::ptr::null(),
+                    0,
+                    libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL,
+                )
+            } == 0
             && socket_identity(&self.path).is_ok_and(|identity| identity == self.identity)
             && peer_credentials(&self.stream).is_ok_and(|peer| peer == self.peer)
     }
@@ -191,6 +200,10 @@ mod tests {
 
         let (mut client, server) = connect();
         server.shutdown(Shutdown::Write).unwrap();
+        assert!(!client.is_open());
+
+        let (mut client, server) = connect();
+        server.shutdown(Shutdown::Read).unwrap();
         assert!(!client.is_open());
 
         let (mut client, _server) = connect();
