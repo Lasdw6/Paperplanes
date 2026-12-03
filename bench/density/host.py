@@ -3,11 +3,13 @@
 import argparse
 from contextlib import closing
 import hashlib
+import http.client
 import json
 import os
 from pathlib import Path
 import re
 import select
+import socket
 import sqlite3
 import subprocess
 import sys
@@ -67,7 +69,24 @@ def counters(group):
     }
 
 
-def sandboxes():
+def firecracker_state(storage, name):
+    for record in (storage / "jails").glob(f"*/{name}/vm.json"):
+        try:
+            jail = Path(json.loads(record.read_text())["root"])
+            with socket.socket(socket.AF_UNIX) as handle:
+                handle.settimeout(0.25)
+                handle.connect(str(jail / "api.sock"))
+                handle.sendall(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+                response = http.client.HTTPResponse(handle)
+                response.begin()
+                if response.status == 200:
+                    return json.load(response)["state"]
+        except (OSError, ValueError, KeyError, http.client.HTTPException):
+            continue
+    return None
+
+
+def sandboxes(storage):
     result = {}
     for group in sorted(CGROUP.iterdir()):
         if not UUID.fullmatch(group.name):
@@ -81,6 +100,7 @@ def sandboxes():
         if rss:
             result[group.name] = {
                 **counters(group),
+                "state": firecracker_state(storage, group.name),
                 "rss_kib": {k: sum(p.get(k, 0) for p in rss)
                             for k in ("VmRSS", "RssAnon", "RssFile", "RssShmem")},
             }
@@ -160,7 +180,7 @@ def sample(config, storage, device):
         "service_fds": fds,
         "netns": sorted(p.name for p in Path("/run/netns").glob("*")),
         "parent_cgroup": counters(CGROUP),
-        "vms": sandboxes(),
+        "vms": sandboxes(storage),
     }
 
 

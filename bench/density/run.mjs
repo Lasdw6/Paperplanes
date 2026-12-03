@@ -7,7 +7,7 @@ import { createInterface } from 'node:readline';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { parseArgs } from 'node:util';
 import { PaperplanesHttpClient } from '../../clients/node/index.js';
-import { summarizeHost, assess, quantiles, ratioCounts, planCounts } from './results.mjs';
+import { summarizeHost, assess, quantiles, ratioCounts, planCounts, runningCgroups } from './results.mjs';
 import { workloads } from './workloads.mjs';
 
 const { positionals: [tier], values: options } = parseArgs({
@@ -236,6 +236,7 @@ async function trial(sampler, count, label, full, profile, holdMs) {
   const active = { label, count, vms, windows: {} };
   sampler.begin();
   const before = await sampler.nextSample();
+  if (runningCgroups(before).length) throw new Error('Firecracker guests are still running on the dedicated host');
   active.windows.create = [before.seq];
   await Promise.all(vms.map(async (vm) => {
     const started = performance.now();
@@ -252,7 +253,8 @@ async function trial(sampler, count, label, full, profile, holdMs) {
       vm.failure = failureOf(error, 'create');
     }
   }));
-  active.windows.create.push((await sampler.nextSample()).seq);
+  const afterCreate = await sampler.nextSample();
+  active.windows.create.push(afterCreate.seq);
 
   const isFailed = () => vms.some((vm) => vm.failure);
   if (full && !isFailed() && !interrupted) {
@@ -267,8 +269,10 @@ async function trial(sampler, count, label, full, profile, holdMs) {
     }
   }
   const samples = sampler.samples();
-  active.host = summarizeHost(samples, active.windows, vms.map((vm) => vm.id).filter(Boolean),
-    sampler.meta(), report.capacity_reference);
+  // Adopting a paused clone changes its API ID, while its kernel cgroup keeps the jail ID.
+  const hostIds = workout.mode === 'warm' ? runningCgroups(afterCreate) : vms.map((vm) => vm.id).filter(Boolean);
+  active.host_vmm_ids = hostIds;
+  active.host = summarizeHost(samples, active.windows, hostIds, sampler.meta(), report.capacity_reference);
   return active;
 }
 

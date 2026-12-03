@@ -80,6 +80,10 @@ function summarizePhase(samples, capacity, meta) {
   };
 }
 
+export function runningCgroups(sample) {
+  return Object.keys(sample.vms).filter((id) => sample.vms[id].state === 'Running');
+}
+
 export function summarizeHost(samples, windows, ids, meta, capacity) {
   const phases = {};
   for (const [phase, [from, to]] of Object.entries(windows)) {
