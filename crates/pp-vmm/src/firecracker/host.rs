@@ -809,16 +809,16 @@ mod tests {
         let cgroups = Path::new(CGROUP_MOUNT);
         let parent = cgroups.join(format!("paperplanes-io-test-{}", Uuid::new_v4()));
         let budget = disk_budget();
-        let mut volume = VolumeIo {
-            device: volume_device(data.path()).unwrap(),
-            read_mib_per_sec: budget.bandwidth_mib_per_sec,
-            write_mib_per_sec: budget.bandwidth_mib_per_sec,
-            read_iops: Some(200),
-            write_iops: Some(200),
-        };
         fs::write(cgroups.join("cgroup.subtree_control"), "+io").unwrap();
         fs::create_dir(&parent).unwrap();
         let result = std::panic::catch_unwind(|| {
+            let mut volume = VolumeIo {
+                device: volume_device(data.path()).unwrap(),
+                read_mib_per_sec: budget.bandwidth_mib_per_sec,
+                write_mib_per_sec: budget.bandwidth_mib_per_sec,
+                read_iops: Some(200),
+                write_iops: Some(200),
+            };
             fs::write(parent.join("cgroup.subtree_control"), "+io").unwrap();
             volume.set_bandwidth(&parent, None).unwrap();
             // Reapplying the same policy on restart must preserve all four ceilings.
