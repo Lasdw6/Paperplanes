@@ -101,7 +101,7 @@ fn list_sandboxes() {}
     operation_id = "getSandbox",
     params(("sandbox_id" = Uuid, Path)),
     responses(
-        (status = 200, description = "Sandbox", body = Sandbox),
+        (status = 200, description = "Sandbox, including terminal state after VM loss", body = Sandbox),
         (status = 400, description = "Invalid sandbox ID", body = ErrorEnvelope),
         (status = 401, description = "Bearer token required", body = ErrorEnvelope),
         (status = 404, description = "Sandbox not found", body = ErrorEnvelope),
@@ -138,6 +138,7 @@ fn delete_sandbox() {}
         (status = 403, description = "Operate token scope required", body = ErrorEnvelope),
         (status = 404, description = "Sandbox not found", body = ErrorEnvelope),
         (status = 409, description = "Sandbox is protected", body = ErrorEnvelope),
+        (status = 410, description = "Sandbox VM exited", body = ErrorEnvelope),
         (status = 500, description = "Internal error", body = ErrorEnvelope)
     )
 )]
@@ -154,6 +155,7 @@ fn pause_sandbox() {}
         (status = 403, description = "Operate token scope required", body = ErrorEnvelope),
         (status = 404, description = "Sandbox not found", body = ErrorEnvelope),
         (status = 409, description = "Sandbox is protected", body = ErrorEnvelope),
+        (status = 410, description = "Sandbox VM exited", body = ErrorEnvelope),
         (status = 500, description = "Internal error", body = ErrorEnvelope)
     )
 )]
@@ -173,6 +175,7 @@ fn resume_sandbox() {}
         (status = 404, description = "Sandbox not found", body = ErrorEnvelope),
         (status = 409, description = "Sandbox is protected or paused", body = ErrorEnvelope),
         (status = 501, description = "Guest commands unavailable on this driver", body = ErrorEnvelope),
+        (status = 410, description = "Sandbox VM exited", body = ErrorEnvelope),
         (status = 500, description = "Internal error", body = ErrorEnvelope)
     )
 )]
@@ -194,6 +197,7 @@ fn exec() {}
         (status = 404, description = "Sandbox or guest file not found", body = ErrorEnvelope),
         (status = 409, description = "Sandbox is protected or paused", body = ErrorEnvelope),
         (status = 501, description = "Guest files unavailable on this driver", body = ErrorEnvelope),
+        (status = 410, description = "Sandbox VM exited", body = ErrorEnvelope),
         (status = 500, description = "Internal error", body = ErrorEnvelope)
     )
 )]
@@ -216,6 +220,7 @@ fn read_file() {}
         (status = 404, description = "Sandbox not found", body = ErrorEnvelope),
         (status = 409, description = "Sandbox is protected or paused", body = ErrorEnvelope),
         (status = 501, description = "Guest files unavailable on this driver", body = ErrorEnvelope),
+        (status = 410, description = "Sandbox VM exited", body = ErrorEnvelope),
         (status = 500, description = "Internal error", body = ErrorEnvelope)
     )
 )]

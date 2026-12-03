@@ -35,6 +35,7 @@ pub struct Sandbox {
 pub enum SandboxState {
     Running,
     Paused,
+    Dead,
 }
 
 #[derive(Debug, Deserialize, Serialize, ToSchema)]
@@ -175,6 +176,7 @@ pub enum CapacityScope {
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ErrorCode {
+    SandboxDead,
     BadRequest,
     Unauthorized,
     Forbidden,

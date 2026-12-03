@@ -100,6 +100,7 @@ impl ProfileCache {
             if let Some(machine) = machines.get(&pooled)
                 && machine.internal.load(Ordering::Acquire)
                 && !machine.removing.load(Ordering::Acquire)
+                && !machine.process_exited().map_err(driver_error)?
             {
                 let machine = machines.remove(&pooled).expect("pool entry is present");
                 machine.internal.store(false, Ordering::Release);
@@ -980,6 +981,7 @@ mod tests {
             network_prepared: AtomicBool::new(false),
             internal: AtomicBool::new(true),
             removing: AtomicBool::new(false),
+            exited: AtomicBool::new(false),
             clone_pending: AtomicBool::new(true),
             spawned: AtomicBool::new(true),
             warm_profile: Some("agent".into()),

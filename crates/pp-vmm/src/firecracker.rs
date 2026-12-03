@@ -2,6 +2,7 @@
 
 mod host;
 mod network;
+mod reaper;
 mod rootfs;
 mod socket;
 mod warm;
@@ -50,6 +51,7 @@ use std::{
 use uuid::Uuid;
 
 pub use host::DiskBudget;
+pub use reaper::ExitReaper;
 
 const MAX_SLOTS: u16 = 4096;
 pub const MAX_NETWORK_POOL_SIZE: u16 = 256;
@@ -69,6 +71,7 @@ pub struct Firecracker {
     warm: WarmStarts,
     verified_bases: rootfs::VerifiedBases,
     machines: Mutex<HashMap<Uuid, Arc<Machine>>>,
+    exit_events: Arc<reaper::ExitEvents>,
     snapshot_disk_mib: AtomicU64,
     network_setups: NetworkSetups,
     network_pool: NetworkPool,
@@ -111,6 +114,7 @@ struct Machine {
     network_prepared: AtomicBool,
     internal: AtomicBool,
     removing: AtomicBool,
+    exited: AtomicBool,
     clone_pending: AtomicBool,
     spawned: AtomicBool,
     warm_profile: Option<String>,
@@ -283,6 +287,7 @@ impl Firecracker {
             warm,
             verified_bases: rootfs::VerifiedBases::default(),
             machines: Mutex::new(HashMap::new()),
+            exit_events: Arc::new(reaper::ExitEvents::new()?),
             snapshot_disk_mib: AtomicU64::new(0),
             network_setups: NetworkSetups::new(limits.network_setup_concurrency),
             network_pool: NetworkPool::new(Arc::clone(&host_network), MAX_SLOTS, UID_BASE),
@@ -413,6 +418,7 @@ impl Firecracker {
             network_prepared: AtomicBool::new(prepared),
             internal: AtomicBool::new(internal),
             removing: AtomicBool::new(false),
+            exited: AtomicBool::new(false),
             spawned: AtomicBool::new(false),
             clone_pending: AtomicBool::new(warm_profile.is_some()),
             warm_profile,
@@ -712,7 +718,8 @@ impl Firecracker {
             let mut process = machine.process.lock().map_err(lock_io_error)?;
             check.check().map_err(io::Error::other)?;
             machine.spawned.store(true, Ordering::Relaxed);
-            *process = Some(Process::new(command.spawn()?)?);
+            let child = process.insert(Process::new(command.spawn()?)?);
+            child.watch(Arc::clone(&self.exit_events))?;
         }
         {
             let _ready = CreatePhase::begin(machine.record.id, "jailer_api_ready");
@@ -982,7 +989,10 @@ impl Vmm for Firecracker {
         Ok(self
             .machines()?
             .iter()
-            .filter_map(|(id, vm)| (!vm.internal.load(Ordering::Acquire)).then_some(*id))
+            .filter_map(|(id, vm)| {
+                (!vm.internal.load(Ordering::Acquire) && !vm.exited.load(Ordering::Acquire))
+                    .then_some(*id)
+            })
             .collect())
     }
 
@@ -1032,6 +1042,11 @@ impl Vmm for Firecracker {
 
     fn guest(&self, id: Uuid, mut request: Request) -> Result<Reply, VmmError> {
         let machine = self.machine(id)?;
+        if machine.exited.load(Ordering::Acquire)
+            || machine.process_exited().map_err(driver_error)?
+        {
+            return Err(VmmError::NotFound(id));
+        }
         if machine.internal.load(Ordering::Acquire)
             || machine.clone_pending.load(Ordering::Acquire)
             || machine.removing.load(Ordering::Acquire)
@@ -1067,7 +1082,15 @@ impl Vmm for Firecracker {
         if let Some(counters) = counters {
             counters.log_delta(host::ExecCounters::sample(machine.record.id), id);
         }
-        let mut reply = reply.map_err(driver_error)?;
+        let mut reply = match reply {
+            Err(_)
+                if machine.exited.load(Ordering::Acquire)
+                    || machine.process_exited().map_err(driver_error)? =>
+            {
+                return Err(VmmError::NotFound(id));
+            }
+            reply => reply.map_err(driver_error)?,
+        };
         let Reply::Exec(response) = &mut reply else {
             return Ok(reply);
         };
@@ -1375,6 +1398,14 @@ impl Machine {
             .map_err(lock_io_error)?
             .as_ref()
             .is_some_and(Process::alive))
+    }
+
+    fn process_exited(&self) -> io::Result<bool> {
+        self.process
+            .lock()
+            .map_err(lock_io_error)?
+            .as_ref()
+            .map_or(Ok(false), |process| process.wait_exit(0))
     }
 
     fn terminate(&self) -> io::Result<()> {
@@ -1723,6 +1754,7 @@ fn unix_time_ns() -> io::Result<u64> {
 struct Process {
     pidfd: OwnedFd,
     child: Option<Child>,
+    exit_events: Option<Arc<reaper::ExitEvents>>,
 }
 
 impl Process {
@@ -1740,6 +1772,7 @@ impl Process {
             Ok(pidfd) => Ok(Self {
                 pidfd,
                 child: Some(child),
+                exit_events: None,
             }),
             Err(error) => {
                 let _ = child.kill();
@@ -1773,7 +1806,20 @@ impl Process {
         }
     }
 
+    fn watch(&mut self, events: Arc<reaper::ExitEvents>) -> io::Result<()> {
+        events.watch(&self.pidfd)?;
+        self.exit_events = Some(events);
+        Ok(())
+    }
+
+    fn unwatch(&mut self) {
+        if let Some(events) = self.exit_events.take() {
+            events.unwatch(&self.pidfd);
+        }
+    }
+
     fn terminate(&mut self) -> io::Result<()> {
+        self.unwatch();
         if !self.wait_exit(0)? {
             let result = unsafe {
                 libc::syscall(
@@ -1801,6 +1847,12 @@ impl Process {
             child.wait()?;
         }
         Ok(())
+    }
+}
+
+impl Drop for Process {
+    fn drop(&mut self) {
+        self.unwatch();
     }
 }
 
@@ -2083,6 +2135,7 @@ mod tests {
             network_prepared: AtomicBool::new(false),
             internal: AtomicBool::new(false),
             removing: AtomicBool::new(false),
+            exited: AtomicBool::new(false),
             clone_pending: AtomicBool::new(false),
             spawned: AtomicBool::new(true),
             warm_profile: None,

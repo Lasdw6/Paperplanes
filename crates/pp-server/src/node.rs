@@ -102,6 +102,7 @@ pub(crate) enum NodeReply {
     Snapshot(Snapshot),
     Error(String),
     GuestBusy,
+    VmMissing(Uuid),
     HostCapacity {
         limit: u32,
         current: u32,
@@ -189,6 +190,7 @@ impl NodeClient {
         match reply.message {
             NodeReply::Error(message) => Err(VmmError::Driver(message)),
             NodeReply::GuestBusy => Err(VmmError::GuestBusy),
+            NodeReply::VmMissing(id) => Err(VmmError::NotFound(id)),
             reply => Ok(reply),
         }
     }
@@ -402,6 +404,7 @@ fn reply_for(result: Result<NodeReply, VmmError>) -> NodeReply {
     match result {
         Ok(reply) => reply,
         Err(VmmError::GuestBusy) => NodeReply::GuestBusy,
+        Err(VmmError::NotFound(id)) => NodeReply::VmMissing(id),
         Err(VmmError::HostCapacity { limit, current, .. }) => {
             NodeReply::HostCapacity { limit, current }
         }
