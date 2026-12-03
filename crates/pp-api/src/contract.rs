@@ -69,7 +69,7 @@ fn create_sandbox() {}
 #[utoipa::path(
     post, path = "/v0/sandboxes/create-and-exec", tag = "sandboxes",
     operation_id = "createAndExec",
-    description = "Requires operate scope. Runs the command once after a new sandbox is ready. Idempotency covers the sandbox request. Replays return the original sandbox and an exec status of replay. The 201 includes the sandbox even if the initial command could not be run. A completed command can have a nonzero exit code.",
+    description = "Requires operate scope. Attempts the command after a new sandbox is ready. Idempotency covers the sandbox request. Replays return the original sandbox and an exec status of replay. The 201 includes the sandbox when exec returns an error. An exec transport error can leave the command outcome unknown. A completed command can have a nonzero exit code.",
     request_body = CreateAndExecRequest,
     params(("Idempotency-Key" = Option<String>, Header, min_length = 1, max_length = 128,
         description = "1-128 visible ASCII characters. Replays the sandbox create for the same profile and labels for 24 hours, including after deletion.")),

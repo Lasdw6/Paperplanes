@@ -157,3 +157,66 @@ fn run(store: &Mutex<Store>, receive: &mpsc::Receiver<QueuedWrite>) {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pp_api::{Node, NodeState, Sandbox, SandboxState};
+
+    #[test]
+    fn failed_batch_returns_the_same_commit_error_to_every_waiter() {
+        let mut store = Store::in_memory("batch-error").unwrap();
+        let profiles = pp_profile::built_in_profiles().unwrap();
+        let node = Node {
+            id: "node".into(),
+            state: NodeState::Ready,
+            protocol_version: pp_api::NODE_PROTOCOL_VERSION.into(),
+        };
+        store.register_catalog(&profiles, &node).unwrap();
+        let sandbox = Sandbox {
+            id: Uuid::new_v4(),
+            profile_id: "agent".into(),
+            template_id: "agent".into(),
+            node_id: node.id,
+            state: SandboxState::Running,
+            labels: Default::default(),
+            created_at_ms: 1,
+        };
+        let (send, receive) = mpsc::channel();
+        let queue = || {
+            let (reply, result) = mpsc::channel();
+            send.send(QueuedWrite {
+                write: Write::Reserve {
+                    request: PreparedReservation::new(&sandbox).unwrap(),
+                    key: None,
+                    max_per_node: 2,
+                    max_sandboxes: 2,
+                },
+                queued: Instant::now(),
+                reply,
+            })
+            .unwrap();
+            result
+        };
+        // Both writes collide on the sandbox identity, after the first insert.
+        let first = queue();
+        let second = queue();
+        drop(send);
+        let store = Mutex::new(store);
+        run(&store, &receive);
+
+        let get_error = |reply: mpsc::Receiver<_>| match reply.try_recv() {
+            Ok(Err(RuntimeError::ReservationCommit(error))) => error,
+            _ => panic!("expected a batch commit error"),
+        };
+        assert!(Arc::ptr_eq(&get_error(first), &get_error(second)));
+        assert!(
+            store
+                .lock()
+                .unwrap()
+                .pending_sandboxes()
+                .unwrap()
+                .is_empty()
+        );
+    }
+}

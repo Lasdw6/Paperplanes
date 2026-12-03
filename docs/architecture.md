@@ -5,9 +5,10 @@
 The server owns the HTTP API, scheduling, and SQLite state. The node owns
 the microVMs. The same <code>paperplanes</code> binary provides both roles.
 The server uses TCP port 8080 by default. The node uses a systemd-activated
-Unix socket. The server verifies <code>SO_PEERCRED</code> on every new
-connection before sending the node credential. It can reuse an open, idle
-connection to the same verified peer. The node validates that credential and
+Unix socket. The server verifies <code>SO_PEERCRED</code> on new connections
+before sending the node credential. Each client has its own bounded pool.
+Before reusing an idle connection, the server checks its peer credentials and
+that the socket path still identifies the same endpoint. The node validates that credential and
 <code>node_protocol_version</code> on each request. Both processes serve
 <code>/healthz</code> and <code>/v0/healthz</code>.
 
@@ -29,7 +30,9 @@ reports a failed transaction to each caller in the batch. A crash before
 reservation commit leaves no VM to recover. A crash after reservation
 commit leaves a pending row until reconciliation confirms node cleanup.
 A crash after readiness commit preserves the create response for a keyed
-retry, even if the original response never reached the client.
+retry, even if the original response never reached the client. A ready
+sandbox remains listed and counts against capacity in this case. Use an
+idempotency key to recover its ID after a lost response.
 
 A rejected create returns HTTP 409 and <code>capacity_exceeded</code> with <code>scope</code>,
 <code>limit</code>, and <code>current</code> in the error details. The fleet limit uses
@@ -81,11 +84,12 @@ The guest agent runs commands as root inside the VM.
 To run a first command without waiting for a create response, send
 `POST /v0/sandboxes/create-and-exec` with `sandbox` and `exec` request
 objects. The response is HTTP 201 once the sandbox is durable and includes
-its ID even when the command fails to run. The result has an `exec.status`
+its ID when exec returns an error. The result has an `exec.status`
 of `completed`, `failed`, or `replay`. A completed command can exit
 nonzero. Idempotency applies to the sandbox's profile and labels. A replay
 returns the original sandbox and skips command execution. An interrupted
-call can leave the initial command outcome unknown. The runtime keeps
+call or an exec transport error can leave the initial command outcome unknown.
+The runtime keeps
 sandbox state and the idempotency key, while command output is returned
 to the original caller.
 

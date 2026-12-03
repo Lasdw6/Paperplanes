@@ -225,6 +225,41 @@ async fn create_and_exec_validates_before_admission_and_replays_only_the_sandbox
 }
 
 #[tokio::test]
+async fn create_and_exec_shares_create_capacity_and_preserves_the_created_sandbox() {
+    let app = pp_server::server_router(
+        Store::in_memory("combined-capacity").unwrap(),
+        RuntimeToken::new(TOKEN).unwrap(),
+        &pp_profile::built_in_profiles().unwrap(),
+        None,
+        NonZeroU32::MIN,
+    )
+    .unwrap();
+    let body = json!({"sandbox": {"profile_id": "agent"}, "exec": {"argv": ["node", "-v"]}});
+    let combined = || request(Method::POST, "/v0/sandboxes/create-and-exec");
+    let original: CreateAndExecResult = read(
+        send_json(&app, combined(), body.clone()).await,
+        StatusCode::CREATED,
+    )
+    .await;
+    assert!(matches!(original.exec, InitialExec::Failed { .. }));
+    assert_error(
+        create(&app, None, json!({"profile_id": "agent"})).await,
+        StatusCode::CONFLICT,
+        ErrorCode::CapacityExceeded,
+    )
+    .await;
+    assert_error(
+        send_json(&app, combined(), body).await,
+        StatusCode::CONFLICT,
+        ErrorCode::CapacityExceeded,
+    )
+    .await;
+    let listed: List<Sandbox> =
+        read(call(&app, Method::GET, SANDBOXES).await, StatusCode::OK).await;
+    assert_eq!(listed.items, [original.sandbox]);
+}
+
+#[tokio::test]
 async fn scoped_token_hashes_and_node_protocol_version_are_enforced() {
     let config: Vec<_> = ["read", "operate", "admin"]
         .into_iter()
@@ -253,6 +288,17 @@ async fn scoped_token_hashes_and_node_protocol_version_are_enforced() {
             &app,
             bearer(Method::POST, SANDBOXES, "read"),
             json!({"profile_id":"agent"}),
+        )
+        .await,
+        StatusCode::FORBIDDEN,
+        ErrorCode::Forbidden,
+    )
+    .await;
+    assert_error(
+        send_json(
+            &app,
+            bearer(Method::POST, "/v0/sandboxes/create-and-exec", "read"),
+            json!({"sandbox": {"profile_id":"agent"}, "exec": {"argv": ["node", "-v"]}}),
         )
         .await,
         StatusCode::FORBIDDEN,
