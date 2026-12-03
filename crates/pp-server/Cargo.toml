@@ -7,6 +7,7 @@ rust-version.workspace = true
 
 [dependencies]
 axum.workspace = true
+http-body = "1"
 pp-api.workspace = true
 pp-guest.workspace = true
 pp-profile.workspace = true

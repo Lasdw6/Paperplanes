@@ -8,7 +8,10 @@ use axum::{
 use pp_api::NODE_PROTOCOL_VERSION;
 use pp_guest::{Reply as GuestReply, Request as GuestRequest};
 use pp_profile::{Profile, StartMode};
-use pp_vmm::{Capabilities, CreateCheck, MachineConfig, Snapshot, Vmm, VmmError, create_clock_us};
+use pp_vmm::{
+    Capabilities, CreateCheck, MachineConfig, Snapshot, Vmm, VmmError, create_clock_us,
+    record_exec_phase,
+};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
@@ -16,7 +19,7 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::sync::watch;
 use uuid::Uuid;
@@ -70,6 +73,18 @@ pub(crate) enum NodeRequest {
         id: Uuid,
         snapshot: Snapshot,
     },
+}
+
+impl NodeRequest {
+    fn exec_id(&self) -> Option<Uuid> {
+        match self {
+            Self::Guest {
+                id,
+                request: GuestRequest::Exec(_),
+            } => Some(*id),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -140,17 +155,27 @@ impl NodeClient {
     }
 
     pub(crate) fn call(&self, request: NodeRequest) -> Result<NodeReply, VmmError> {
-        let reply: Envelope<NodeReply> = self
+        let exec_id = request.exec_id();
+        let start = Instant::now();
+        let response = self
             .agent
             .post(&self.endpoint)
             .header("authorization", format!("Bearer {}", self.token))
             .send_json(Envelope::new(request))
-            .map_err(driver_error)?
+            .map_err(driver_error);
+        if let Some(id) = exec_id {
+            record_exec_phase(id, "exec_node_headers", start.elapsed());
+        }
+        let body = Instant::now();
+        let reply: Envelope<NodeReply> = response?
             .body_mut()
             .with_config()
             .limit(pp_guest::MAX_FRAME as u64 + 4096)
             .read_json()
             .map_err(driver_error)?;
+        if let Some(id) = exec_id {
+            record_exec_phase(id, "exec_node_body", body.elapsed());
+        }
         if reply.node_protocol_version != NODE_PROTOCOL_VERSION {
             return Err(VmmError::Driver("node protocol version mismatch".into()));
         }
@@ -166,6 +191,9 @@ fn node_config() -> ureq::config::Config {
     ureq::Agent::config_builder()
         .proxy(None)
         .max_redirects(0)
+        // Keep a connection for each potentially concurrent first exec after a burst.
+        .max_idle_connections(crate::guest_slots::MAX_GUEST_WORKERS)
+        .max_idle_connections_per_host(crate::guest_slots::MAX_GUEST_WORKERS)
         .timeout_connect(Some(Duration::from_secs(3)))
         .timeout_global(Some(NODE_REQUEST_TIMEOUT))
         .build()
@@ -327,14 +355,24 @@ async fn handle_node(
     } else {
         None
     };
+    let exec_id = request.message.exec_id();
+    let queued = Instant::now();
     let reply = tokio::task::spawn_blocking(move || {
         let _permit = permit;
+        if let Some(id) = exec_id {
+            record_exec_phase(id, "exec_node_worker_wait", queued.elapsed());
+        }
         let check = claim
             .as_ref()
             .map_or_else(CreateCheck::default, |(guard, deadline)| {
                 CreateCheck::new(&guard.claim.cancelled, *deadline)
             });
-        reply_for(apply(state.vmm.as_ref(), request.message, check))
+        let started = Instant::now();
+        let reply = apply(state.vmm.as_ref(), request.message, check);
+        if let Some(id) = exec_id {
+            record_exec_phase(id, "exec_node_guest", started.elapsed());
+        }
+        reply_for(reply)
     })
     .await
     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
@@ -420,6 +458,60 @@ mod lifecycle_tests;
 mod tests {
     use super::*;
     use std::{io::Read, os::unix::net::UnixListener, thread};
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn node_client_reuses_a_verified_socket_and_reconnects_when_it_closes() {
+        use axum::serve::ListenerExt;
+        use std::sync::atomic::AtomicUsize;
+        use tokio::{net::UnixListener, sync::oneshot, task::spawn_blocking};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("node.sock");
+        let uid = unsafe { libc::geteuid() };
+        let token = "synthetic-test-token";
+        let mut client = NodeClient::new(path.clone(), uid, token.into()).unwrap();
+
+        for _ in 0..2 {
+            let accepts = Arc::new(AtomicUsize::new(0));
+            let connections = accepts.clone();
+            let listener = UnixListener::bind(&path).unwrap().tap_io(move |_| {
+                connections.fetch_add(1, Ordering::Relaxed);
+            });
+            let (stop, shutdown) = oneshot::channel::<()>();
+            let server = tokio::spawn(async move {
+                axum::serve(
+                    listener,
+                    node_router(
+                        pp_vmm::FakeVmm::default(),
+                        RuntimeToken::new(token).unwrap(),
+                    ),
+                )
+                .with_graceful_shutdown(async {
+                    let _ = shutdown.await;
+                })
+                .await
+                .unwrap();
+            });
+            client = spawn_blocking(move || {
+                for _ in 0..2 {
+                    assert!(matches!(
+                        client.call(NodeRequest::Describe).unwrap(),
+                        NodeReply::Capabilities(_)
+                    ));
+                }
+                client
+            })
+            .await
+            .unwrap();
+            assert_eq!(accepts.load(Ordering::Relaxed), 1);
+            stop.send(()).unwrap();
+            tokio::time::timeout(Duration::from_secs(3), server)
+                .await
+                .unwrap()
+                .unwrap();
+            std::fs::remove_file(&path).unwrap();
+        }
+    }
 
     #[test]
     fn node_client_writes_nothing_when_peer_uid_does_not_match() {

@@ -5,8 +5,9 @@
 The server owns the HTTP API, scheduling, and SQLite state. The node owns
 the microVMs. The same <code>paperplanes</code> binary provides both roles.
 The server uses TCP port 8080 by default. The node uses a systemd-activated
-Unix socket. The server checks <code>SO_PEERCRED</code> before sending the
-node credential. The node validates that credential and
+Unix socket. The server verifies <code>SO_PEERCRED</code> on every new
+connection before sending the node credential. It can reuse an open, idle
+connection to the same verified peer. The node validates that credential and
 <code>node_protocol_version</code> on each request. Both processes serve
 <code>/healthz</code> and <code>/v0/healthz</code>.
 
@@ -16,10 +17,21 @@ A file lock guards exclusive server ownership. The state file lives on a
 local filesystem. SQLite uses write-ahead logging so a read-only connection
 can serve sandbox lookups while the writer commits. `synchronous=FULL`
 flushes committed reservations and readiness updates to durable storage.
-An immediate transaction checks both capacity limits and records the
-reservation before the node boots a microVM. Pending and ready sandboxes
-both count against capacity until cleanup succeeds. A rejected create returns
-HTTP 409 and <code>capacity_exceeded</code> with <code>scope</code>,
+One writer collects create reservations and readiness updates for up to
+3 ms per batch, with at most 128 writes in a transaction. An immediate
+transaction uses SQLite as the authority for both capacity limits and
+idempotency. Each later claim sees preceding writes in the batch. Pending
+and ready sandboxes both count against capacity until cleanup succeeds.
+
+The server starts the VM only after the reservation batch commits. It
+returns HTTP 201 only after a second batch commits readiness. The writer
+reports a failed transaction to each caller in the batch. A crash before
+reservation commit leaves no VM to recover. A crash after reservation
+commit leaves a pending row until reconciliation confirms node cleanup.
+A crash after readiness commit preserves the create response for a keyed
+retry, even if the original response never reached the client.
+
+A rejected create returns HTTP 409 and <code>capacity_exceeded</code> with <code>scope</code>,
 <code>limit</code>, and <code>current</code> in the error details. The fleet limit uses
 <code>server</code>. A workload's <code>admission.max_per_node</code> uses
 <code>profile</code> and counts that profile on the selected node. The node
@@ -65,6 +77,54 @@ VM. Requests above either limit receive an immediate busy response. The
 public API carries UTF-8 exec output, replacing invalid bytes.
 Raw binary file transfers use <code>application/octet-stream</code>.
 The guest agent runs commands as root inside the VM.
+
+To run a first command without waiting for a create response, send
+`POST /v0/sandboxes/create-and-exec` with `sandbox` and `exec` request
+objects. The response is HTTP 201 once the sandbox is durable and includes
+its ID even when the command fails to run. The result has an `exec.status`
+of `completed`, `failed`, or `replay`. A completed command can exit
+nonzero. Idempotency applies to the sandbox's profile and labels. A replay
+returns the original sandbox and skips command execution. An interrupted
+call can leave the initial command outcome unknown. The runtime keeps
+sandbox state and the idempotency key, while command output is returned
+to the original caller.
+
+## HTTP latency diagnostics
+
+The API uses HTTP/1.1 keep-alive and accepts cleartext HTTP/2 prior
+knowledge on the loopback listener for a TLS proxy. It sets
+`TCP_NODELAY` on accepted TCP sockets. Keep TLS termination on the
+proxy and allow persistent connections on both legs. For example, Caddy
+can multiplex upstream requests with
+`reverse_proxy h2c://127.0.0.1:8080`.
+[Reverse proxy transport options](https://caddyserver.com/docs/caddyfile/directives/reverse_proxy)
+
+Create and exec responses carry `Server-Timing` with API processing
+time in milliseconds and `X-Paperplanes-Sandbox-Id` for joining proxy
+logs. An exec emits one length-delimited JSON result after the guest
+command completes. Keep the proxy's response buffering disabled if it
+would otherwise hold the completed body.
+
+For a metal rerun, enable `RUST_LOG=info,pp_http=debug,pp_reservations=debug`
+on the API and keep the normal `pp_create` and `pp_exec` logs on both
+processes. Keep the client and runner configuration fixed. Join create and
+first exec by sandbox ID before computing percentiles.
+
+| Where | Measure |
+| --- | --- |
+| Client to TLS edge | Log the front connection ID, new or reused connection, TLS handshake time and negotiated ALPN at the proxy. A proxy that reports handshake time on every request should be counted once per connection. With HAProxy, `%Th` measures handshake time, `%TR` measures request receive time, and `%Tr` and `%Ta` measure upstream response headers and the full active request. [HAProxy log fields](https://www.haproxy.com/documentation/haproxy-configuration-manual/new//2-8r1/) |
+| TLS edge to API | Capture upstream connect and response times separately. `pp_http` logs `protocol`, `connection_id` and `request_number` for the server-side leg. |
+| Create response | `pp_http` logs request decode, serialization, response readiness and the time until Hyper polls the body. `pp_create` logs admission and readiness waits and commits. |
+| First exec | Compare create body handoff with exec request arrival by subtracting `response_ready_us` from the exec response-ready timestamp. `request_decode_us` separates request decoding from handler work. The gap includes transport and client scheduling. `pp_exec` logs API worker and lookup time, node response headers and body decode, node worker and guest RPC time, and the existing vsock and guest phases. |
+| Exec response delivery | Compare the API's body handoff timestamp with the proxy's response completion on the same host. The handoff measures when the HTTP stack reads the frame. Proxy completion and the client timer cover subsequent delivery. |
+
+Proxy timings are needed for the external TLS leg because the runtime
+sees the upstream connection. Separate phase medians are useful for
+comparison, while a residual such as client scheduling must be computed
+from paired requests. The round 2 raw results contain aggregate phase
+summaries and client iteration times, so they cannot partition the
+267 ms m5n and 375 ms r7iz differences between the reported medians.
+[Round 2 metal results](validation/compute-sdk-metal-2026-12-03-r2.md)
 
 ## Network isolation
 

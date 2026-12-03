@@ -142,9 +142,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
             let router = server_router(store, token, &profiles, node, max_sandboxes)?;
             let listener = tokio::net::TcpListener::bind(bind).await?;
             tracing::info!(address = %listener.local_addr()?, "Paperplanes listening");
-            axum::serve(listener, router)
-                .with_graceful_shutdown(shutdown())
-                .await?;
+            pp_server::serve_api(listener, router, shutdown()).await?;
         }
         #[cfg(target_os = "linux")]
         Command::Node {

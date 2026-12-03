@@ -41,6 +41,14 @@ impl HttpError {
             "internal error",
         )
     }
+
+    pub(crate) fn api_error(self) -> ApiError {
+        ApiError {
+            code: self.code,
+            message: self.message.into(),
+            details: self.details,
+        }
+    }
 }
 
 impl From<RuntimeError> for HttpError {
@@ -74,15 +82,12 @@ impl From<RuntimeError> for HttpError {
 
 impl IntoResponse for HttpError {
     fn into_response(self) -> Response {
+        let status = self.status;
         let body = ErrorEnvelope {
-            error: ApiError {
-                code: self.code,
-                message: self.message.into(),
-                details: self.details,
-            },
+            error: self.api_error(),
         };
-        let mut response = (self.status, Json(body)).into_response();
-        if self.status == StatusCode::UNAUTHORIZED {
+        let mut response = (status, Json(body)).into_response();
+        if status == StatusCode::UNAUTHORIZED {
             response
                 .headers_mut()
                 .insert(header::WWW_AUTHENTICATE, "Bearer".parse().unwrap());

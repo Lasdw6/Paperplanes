@@ -107,7 +107,17 @@ impl Transport for VerifiedSocket {
     }
 
     fn is_open(&mut self) -> bool {
-        // Each call reconnects and checks the kernel credentials.
-        false
+        // A pooled socket retains the peer verified at connect. Reuse it only
+        // while idle and open. A new socket always verifies the peer again.
+        let mut byte = 0u8;
+        let read = unsafe {
+            libc::recv(
+                self.stream.as_raw_fd(),
+                (&mut byte as *mut u8).cast(),
+                1,
+                libc::MSG_PEEK | libc::MSG_DONTWAIT,
+            )
+        };
+        read == -1 && io::Error::last_os_error().kind() == io::ErrorKind::WouldBlock
     }
 }
