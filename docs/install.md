@@ -151,7 +151,7 @@ The bundled guest signals readiness over vsock after it starts listening for
 commands. Images without guest protocol metadata use the health probe for
 compatibility.
 
-The node defaults to a sandbox-volume budget of 500 MiB/s and 6,000 IOPS
+The node defaults to a sandbox-volume bandwidth budget of 500 MiB/s
 across four concurrently disk-heavy sandboxes. Set
 <code>PP_NODE_DISK_BANDWIDTH_MIB_PER_SEC</code>,
 <code>PP_NODE_DISK_OPS_PER_SEC</code> and
@@ -161,7 +161,10 @@ capacity and expected contention. The equivalent flags are
 <code>--disk-bandwidth-mib-per-sec</code>, <code>--disk-ops-per-sec</code>
 and <code>--disk-active-sandboxes</code>. Linux reports volume capacity
 and activity, while provisioned bandwidth and IOPS come from the storage
-configuration or a representative host measurement.
+configuration or a representative host measurement. Set an operation budget
+explicitly to limit guest block requests. Guest block requests can be cached
+or combined on the host, so the EBS provisioned IOPS alone do not determine
+an appropriate guest limit.
 
 Each profile defaults to the host budget divided by the lesser of that
 density and its <code>admission.max_per_node</code>. A profile can set any
@@ -170,8 +173,11 @@ of <code>resources.disk_io.bandwidth_mib_per_sec</code>,
 to override its sandbox budget. Firecracker splits the budget across the
 sandbox's virtio block devices and applies it to reads and writes together.
 The default one-time burst is up to one second's byte budget, capped at
-64 MiB per sandbox, and one second's operation budget. Set a burst to zero
-to disable its extra allowance. Snapshot restores inherit the captured
+64 MiB per sandbox. With an operation limit, the default operation burst
+is one second's allocation. A profile that sets only an operation burst
+uses the node's operation budget or the previous 6,000 operations/s
+node budget divided by density if the node budget is absent. Set a burst
+to zero to disable its extra allowance. Snapshot restores inherit the captured
 buckets, including any remaining burst. These per-sandbox limits size
 expected demand. Disk-heavy workloads exceeding the configured density
 can still contend on the volume.

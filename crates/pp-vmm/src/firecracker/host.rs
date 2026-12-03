@@ -19,7 +19,7 @@ const CGROUP_MOUNT: &str = "/sys/fs/cgroup";
 
 pub struct DiskBudget {
     pub bandwidth_mib_per_sec: NonZeroU32,
-    pub ops_per_sec: NonZeroU32,
+    pub ops_per_sec: Option<NonZeroU32>,
     pub active_sandboxes: NonZeroU32,
 }
 
@@ -38,14 +38,18 @@ impl DiskBudget {
             || u64::from(self.bandwidth_mib_per_sec.get()) * MIB / density,
             |mib| u64::from(mib.get()) * MIB,
         );
-        let ops = overrides.ops_per_sec.map_or_else(
-            || u64::from(self.ops_per_sec.get()) / density,
-            |ops| u64::from(ops.get()),
-        );
+        // A profile with an explicit burst keeps the previous fallback rate.
+        let node_ops = self
+            .ops_per_sec
+            .map(NonZeroU32::get)
+            .or_else(|| overrides.burst_ops.map(|_| 6_000));
+        let ops = overrides
+            .ops_per_sec
+            .map(|ops| u64::from(ops.get()))
+            .or_else(|| node_ops.map(|ops| u64::from(ops) / density));
         let burst_bytes = overrides
             .burst_mib
             .map_or(bytes.min(64 * MIB), |mib| u64::from(mib) * MIB);
-        let burst_ops = overrides.burst_ops.map_or(ops, u64::from);
         let bytes_per_sec = (bytes / drives).max(1);
         // Keep the previous 4 MiB capacity even for very low rates, so normal
         // virtio requests fit in a bucket. Extend the interval to match.
@@ -56,9 +60,9 @@ impl DiskBudget {
                 one_time_burst: burst_bytes / drives,
                 refill_time,
             },
-            ops: Some(TokenBucket {
+            ops: ops.map(|ops| TokenBucket {
                 size: (ops / drives).max(1),
-                one_time_burst: burst_ops / drives,
+                one_time_burst: overrides.burst_ops.map_or(ops, u64::from) / drives,
                 refill_time: 1_000,
             }),
         }
@@ -295,9 +299,9 @@ mod tests {
     #[test]
     fn disk_buckets_use_the_node_budget_profile_density_and_drive_count() {
         let mut profile = pp_profile::built_in_profiles().unwrap().remove(0);
-        let budget = DiskBudget {
+        let mut budget = DiskBudget {
             bandwidth_mib_per_sec: NonZeroU32::new(500).unwrap(),
-            ops_per_sec: NonZeroU32::new(6_000).unwrap(),
+            ops_per_sec: None,
             active_sandboxes: NonZeroU32::new(4).unwrap(),
         };
         let limiter =
@@ -305,16 +309,31 @@ mod tests {
         assert_eq!(limiter.bandwidth.size, 125 * MIB / 10);
         assert_eq!(limiter.bandwidth.refill_time, 100);
         assert_eq!(limiter.bandwidth.one_time_burst, 64 * MIB);
-        assert_eq!(limiter.ops.unwrap().size, 1_500);
+        assert_eq!(limiter.ops, None);
         assert_eq!(
             limiter.plausible_bytes(Duration::ZERO, 1),
             89 * u128::from(MIB)
         );
 
+        budget.ops_per_sec = NonZeroU32::new(6_000);
+        let limiter =
+            budget.rate_limit(&profile.resources, Some(profile.admission.max_per_node), 1);
+        assert_eq!(limiter.ops.unwrap().size, 1_500);
+
         let limiter = budget.rate_limit(&profile.resources, Some(NonZeroU32::MIN), 2);
         assert_eq!(limiter.bandwidth.size, 25 * MIB);
         assert_eq!(limiter.bandwidth.one_time_burst, 32 * MIB);
         assert_eq!(limiter.ops.unwrap().size, 3_000);
+
+        budget.ops_per_sec = None;
+        profile.resources.disk_io = Some(pp_profile::DiskIo {
+            burst_ops: Some(10),
+            ..pp_profile::DiskIo::default()
+        });
+        let limiter = budget.rate_limit(&profile.resources, None, 1);
+        let ops = limiter.ops.unwrap();
+        assert_eq!(ops.size, 1_500);
+        assert_eq!(ops.one_time_burst, 10);
 
         profile.resources.disk_io = Some(pp_profile::DiskIo {
             bandwidth_mib_per_sec: Some(NonZeroU32::MIN),

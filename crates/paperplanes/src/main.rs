@@ -82,9 +82,9 @@ enum Command {
             default_value = "500"
         )]
         disk_bandwidth_mib_per_sec: NonZeroU32,
-        /// Sustained IOPS available on the sandbox volume.
-        #[arg(long, env = "PP_NODE_DISK_OPS_PER_SEC", default_value = "6000")]
-        disk_ops_per_sec: NonZeroU32,
+        /// Optional node budget for guest block operations per second.
+        #[arg(long, env = "PP_NODE_DISK_OPS_PER_SEC")]
+        disk_ops_per_sec: Option<NonZeroU32>,
         /// Expected number of sandboxes using the disk heavily at once.
         #[arg(long, env = "PP_NODE_DISK_ACTIVE_SANDBOXES", default_value = "4")]
         disk_active_sandboxes: NonZeroU32,
