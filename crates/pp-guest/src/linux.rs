@@ -43,6 +43,8 @@ pub fn run() -> io::Result<()> {
     }
     if inherited.is_none() {
         mount_filesystems()?;
+        let hostname = fs::read_to_string("/proc/sys/kernel/hostname")?;
+        register_hostname(hostname.trim_end_matches('\n'))?;
         if std::env::var("PP_CLONE_TEMPLATE").as_deref() == Ok("1") {
             return listen(true, None);
         }
@@ -343,6 +345,7 @@ fn set_identity(machine_id: &str) -> io::Result<()> {
     let hostname = format!("pp-{machine_id}");
     syscall_result(unsafe { libc::sethostname(hostname.as_ptr().cast(), hostname.len()) })?;
     fs::write("/etc/hostname", format!("{hostname}\n"))?;
+    register_hostname(&hostname)?;
     fs::write("/etc/machine-id", format!("{machine_id}\n"))?;
     fs::create_dir_all("/var/lib/dbus")?;
     match fs::remove_file("/var/lib/dbus/machine-id") {
@@ -351,6 +354,61 @@ fn set_identity(machine_id: &str) -> io::Result<()> {
         Err(error) => return Err(error),
     }
     symlink("/etc/machine-id", "/var/lib/dbus/machine-id")
+}
+
+const HOSTNAME_MARKER: &[u8] = b" # managed by pp-guest";
+
+fn register_hostname(hostname: &str) -> io::Result<()> {
+    const HOSTS: &str = "/etc/hosts";
+    let hosts = match fs::read(HOSTS) {
+        Ok(hosts) => hosts,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            b"127.0.0.1 localhost\n::1 localhost ip6-localhost ip6-loopback\n".to_vec()
+        }
+        Err(error) => return Err(error),
+    };
+    fs::write(HOSTS, hosts_with_hostname(&hosts, hostname))
+}
+
+fn hosts_with_hostname(hosts: &[u8], hostname: &str) -> Vec<u8> {
+    let mut updated = format!("127.0.1.1 {hostname}").into_bytes();
+    updated.extend(HOSTNAME_MARKER);
+    updated.push(b'\n');
+    // The clone replaces the template's entry and keeps image-provided aliases.
+    for line in hosts.split_inclusive(|&byte| byte == b'\n') {
+        let entry = line.trim_ascii_end();
+        if !(entry.starts_with(b"127.0.1.1 ") && entry.ends_with(HOSTNAME_MARKER)) {
+            updated.extend(line);
+        }
+    }
+    updated
+}
+
+#[cfg(test)]
+mod hostname_tests {
+    use super::*;
+
+    #[test]
+    fn cold_boot_adds_the_hostname_without_changing_image_entries() {
+        let image_hosts = b"127.0.0.1 localhost\n192.0.2.1 packages.example # image entry\n";
+        let updated = hosts_with_hostname(image_hosts, "paperplanes");
+        assert_eq!(
+            updated,
+            b"127.0.1.1 paperplanes # managed by pp-guest\n127.0.0.1 localhost\n192.0.2.1 packages.example # image entry\n"
+        );
+        assert_eq!(hosts_with_hostname(&updated, "paperplanes"), updated);
+    }
+
+    #[test]
+    fn each_clone_replaces_the_template_entry_with_its_own_hostname() {
+        let image_hosts = b"127.0.1.1 image-alias\n::1 localhost\n# keep this comment\xff";
+        let template = hosts_with_hostname(image_hosts, "paperplanes");
+        for machine_id in ["0".repeat(32), "1".repeat(32)] {
+            let hostname = format!("pp-{machine_id}");
+            let clone = hosts_with_hostname(&template, &hostname);
+            assert_eq!(clone, hosts_with_hostname(image_hosts, &hostname));
+        }
+    }
 }
 
 fn reseed(seed: [u8; 32]) -> io::Result<()> {
