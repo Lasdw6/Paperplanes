@@ -19,7 +19,6 @@ use uuid::Uuid;
 
 pub const MIB: u64 = 1024 * 1024;
 pub const CGROUP_PARENT: &str = "paperplanes-vms";
-pub const TEMPLATE_CGROUP_PARENT: &str = "paperplanes-templates";
 const CGROUP_MOUNT: &str = "/sys/fs/cgroup";
 const CPU_PERIOD_US: u64 = 100_000;
 const VMM_CPU_HEADROOM_US: u64 = CPU_PERIOD_US / 4;
@@ -319,11 +318,7 @@ pub fn cgroup_limits(resources: &Resources) -> [String; 4] {
 }
 
 pub fn cgroup_root() -> PathBuf {
-    cgroup_parent(CGROUP_PARENT)
-}
-
-pub fn cgroup_parent(parent: &str) -> PathBuf {
-    Path::new(CGROUP_MOUNT).join(parent)
+    Path::new(CGROUP_MOUNT).join(CGROUP_PARENT)
 }
 
 pub(super) struct ExecCounters {
@@ -584,8 +579,8 @@ fn resolve_volume_device(sysfs: &Path, number: &str) -> io::Result<String> {
     Ok(fs::read_to_string(disk.join("dev"))?.trim().to_owned())
 }
 
-pub fn remove_cgroup(parent: &str, id: Uuid) -> io::Result<()> {
-    let dir = cgroup_parent(parent).join(id.to_string());
+pub fn remove_cgroup(id: Uuid) -> io::Result<()> {
+    let dir = cgroup_root().join(id.to_string());
     match fs::write(dir.join("cgroup.kill"), b"1") {
         Ok(()) => {}
         Err(error) if error.kind() == io::ErrorKind::NotFound && !dir.exists() => return Ok(()),

@@ -191,7 +191,7 @@ fn disk_credits_burst_then_return_to_the_sustained_share() {
 
 #[test]
 #[ignore = "requires Firecracker, KVM and an isolated root-owned test fixture"]
-fn adopted_clone_uses_customer_disk_budget_after_the_template_probe() {
+fn adopted_clone_uses_customer_disk_budget_after_template_prefetch() {
     let fixture = Fixture::from_env();
     let vmm = fixture.open_with_disk_limits(4, Some(12_000));
     let (mut profile, mut config) = profile_and_config(&vmm);
@@ -211,11 +211,15 @@ fn adopted_clone_uses_customer_disk_budget_after_the_template_probe() {
     vmm.prepare_warm_profiles(std::slice::from_ref(&profile))
         .unwrap();
     let slot = vmm.warm.slot(&profile.id).unwrap();
-    let pooled = {
-        let cache = slot.cache.lock().unwrap();
-        assert!(cache.base.as_ref().unwrap().probed_node);
-        cache.pool[0]
-    };
+    let pooled = slot.cache.lock().unwrap().pool[0];
+    assert_eq!(
+        vmm.machine(pooled)
+            .unwrap()
+            .disk_rate_limit()
+            .unwrap()
+            .refillable_credit_mib,
+        0
+    );
     let limits = cgroup_root().join(pooled.to_string()).join("io.max");
     let before = fs::read_to_string(&limits).unwrap();
     assert!(before.contains("rbps=314572800 wbps=314572800"));
@@ -227,6 +231,7 @@ fn adopted_clone_uses_customer_disk_budget_after_the_template_probe() {
         machine.disk_rate_limit().unwrap().refillable_credit_mib,
         3_072
     );
+    assert!(exec(&vmm, id, "node -v").starts_with('v'));
     assert_disk_burst_and_sustained_share(&vmm, id);
     vmm.delete(id).unwrap();
     vmm.shutdown_warm_pool().unwrap();

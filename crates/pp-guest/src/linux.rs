@@ -224,13 +224,13 @@ fn listen(template: bool, ack: Option<UnixStream>) -> io::Result<()> {
             let reply = if template {
                 match request {
                     Request::Health => Reply::Ok,
-                    Request::PrepareClone => flush_clone_root().unwrap_or(Reply::Failed),
-                    Request::Exec {
-                        argv, timeout_ms, ..
-                    } if pp_guest::is_template_probe(&argv) => {
-                        exec(ExecRequest { argv, timeout_ms }, accepted, false)
-                            .map(Reply::Exec)
-                            .unwrap_or(Reply::Failed)
+                    Request::PrepareClone { prefetch_node } => {
+                        if prefetch_node {
+                            // The executable belongs to the image and may be a
+                            // custom program. Only warm its file cache.
+                            let _ = prefetch_node_binary(Path::new("/usr/local/bin/node"));
+                        }
+                        flush_clone_root().unwrap_or(Reply::Failed)
                     }
                     Request::InitializeClone {
                         machine_id,
@@ -308,6 +308,21 @@ fn flush_clone_root() -> io::Result<Reply> {
     Ok(Reply::ClonePrepared)
 }
 
+fn prefetch_node_binary(path: &Path) -> io::Result<()> {
+    if !path.symlink_metadata()?.is_file() {
+        return Ok(());
+    }
+    let mut file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOATIME | libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?
+        .take(128 * 1024 * 1024);
+    let deadline = Instant::now() + Duration::from_secs(1);
+    let mut buffer = [0; 64 * 1024];
+    while Instant::now() < deadline && file.read(&mut buffer)? != 0 {}
+    Ok(())
+}
+
 fn handle(request: Request, accepted: Instant) -> Reply {
     let result = match request {
         Request::Health => Ok(Reply::Ok),
@@ -322,7 +337,7 @@ fn handle(request: Request, accepted: Instant) -> Reply {
             .and_then(|bytes| write(&path, &bytes))
             .map(|()| Reply::Ok),
         Request::SetClock { unix_ns } => set_clock(unix_ns).map(|()| Reply::Ok),
-        Request::PrepareClone => flush_clone_root(),
+        Request::PrepareClone { .. } => flush_clone_root(),
         Request::InitializeClone { .. } => Ok(Reply::Invalid),
     };
     result.unwrap_or_else(|error| match error.kind() {
