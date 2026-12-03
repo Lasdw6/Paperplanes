@@ -9,7 +9,7 @@ use utoipa::ToSchema;
 use uuid::Uuid;
 
 pub const API_VERSION: &str = "v0";
-pub const NODE_PROTOCOL_VERSION: &str = "v1";
+pub const NODE_PROTOCOL_VERSION: &str = "v2";
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize, ToSchema)]
 pub struct CreateSandbox {

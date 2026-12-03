@@ -5,16 +5,19 @@ use pp_api::{
 };
 use pp_profile::Profile;
 use rusqlite::{
-    Connection, OptionalExtension, Params, Row, TransactionBehavior, params, types::Type,
+    Connection, OpenFlags, OptionalExtension, Params, Row, TransactionBehavior, params, types::Type,
 };
 use std::fs::{File, OpenOptions};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 use thiserror::Error;
 use uuid::Uuid;
 
 const SCHEMA_VERSION: u32 = 2;
 const IDEMPOTENCY_TTL_MS: u64 = 24 * 60 * 60 * 1_000;
 const SANDBOX_COLUMNS: &str = "id, profile_id, template_id, node_id, state, labels, created_at_ms";
+const BUSY_TIMEOUT: Duration = Duration::from_secs(3);
 
 #[derive(Debug, Error)]
 pub enum StoreError {
@@ -28,6 +31,8 @@ pub enum StoreError {
     Locked(#[source] std::fs::TryLockError),
     #[error("unsupported SQLite schema version {0}")]
     UnsupportedVersion(u32),
+    #[error("SQLite did not enable WAL mode (journal mode is {0})")]
+    JournalMode(String),
     #[error("workload profile {0} has changed; use a new profile ID for a new definition")]
     ProfileChanged(String),
     #[error("sandbox timestamp exceeds SQLite integer range")]
@@ -39,17 +44,45 @@ pub enum StoreError {
 }
 
 pub enum Reservation {
-    New,
+    New { commit: Duration },
+    Existing(ExistingReservation),
+}
+
+pub enum ExistingReservation {
     Replay(Sandbox),
     Pending(Uuid),
     KeyConflict,
-    UnknownProfile,
+}
+
+pub struct PreparedReservation<'a> {
+    sandbox: &'a Sandbox,
+    labels: String,
+    timestamp: i64,
+}
+
+impl<'a> PreparedReservation<'a> {
+    pub fn new(sandbox: &'a Sandbox) -> Result<Self, StoreError> {
+        Ok(Self {
+            sandbox,
+            labels: serde_json::to_string(&sandbox.labels)?,
+            timestamp: i64::try_from(sandbox.created_at_ms).map_err(|_| StoreError::Timestamp)?,
+        })
+    }
+
+    fn key_cutoff(&self) -> i64 {
+        self.timestamp - IDEMPOTENCY_TTL_MS as i64
+    }
 }
 
 pub struct Store {
     db: Connection,
     account_id: String,
-    _lock: Option<File>,
+    file: Option<Arc<DatabaseFile>>,
+}
+
+struct DatabaseFile {
+    path: PathBuf,
+    _lock: File,
 }
 
 impl Store {
@@ -63,7 +96,21 @@ impl Store {
             .write(true)
             .open(lock_path)?;
         lock.try_lock().map_err(StoreError::Locked)?;
-        Self::initialize(Connection::open(path)?, account_id, Some(lock))
+        let path = std::path::absolute(path)?;
+        let db = Connection::open(&path)?;
+        db.busy_timeout(BUSY_TIMEOUT)?;
+        let journal: String =
+            db.pragma_update_and_check(None, "journal_mode", "WAL", |row| row.get(0))?;
+        if journal != "wal" {
+            return Err(StoreError::JournalMode(journal));
+        }
+        // A committed claim or readiness update must survive a host crash.
+        db.pragma_update(None, "synchronous", "FULL")?;
+        Self::initialize(
+            db,
+            account_id,
+            Some(Arc::new(DatabaseFile { path, _lock: lock })),
+        )
     }
 
     pub fn in_memory(account_id: &str) -> Result<Self, StoreError> {
@@ -73,7 +120,7 @@ impl Store {
     fn initialize(
         mut db: Connection,
         account_id: &str,
-        lock: Option<File>,
+        file: Option<Arc<DatabaseFile>>,
     ) -> Result<Self, StoreError> {
         db.pragma_update(None, "foreign_keys", true)?;
         let version = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
@@ -93,8 +140,22 @@ impl Store {
         Ok(Self {
             db,
             account_id: account_id.to_owned(),
-            _lock: lock,
+            file,
         })
+    }
+
+    /// Opens a reader on the same WAL while retaining the exclusive server lock.
+    pub fn open_reader(&self) -> Result<Option<Self>, StoreError> {
+        let Some(file) = &self.file else {
+            return Ok(None);
+        };
+        let db = Connection::open_with_flags(&file.path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        db.busy_timeout(BUSY_TIMEOUT)?;
+        Ok(Some(Self {
+            db,
+            account_id: self.account_id.clone(),
+            file: Some(Arc::clone(file)),
+        }))
     }
 
     pub fn register_catalog(
@@ -137,16 +198,15 @@ impl Store {
         Ok(())
     }
 
-    pub fn profile_definition(&self, id: &str) -> Result<Option<Profile>, StoreError> {
-        let definition: Option<String> = self.find(
-            "SELECT definition FROM profiles WHERE account_id = ?1 AND id = ?2",
-            id,
+    pub fn profile_definitions(&self) -> Result<Vec<Profile>, StoreError> {
+        let definitions: Vec<String> = self.list(
+            "SELECT definition FROM profiles WHERE account_id = ?1",
             |row| row.get(0),
         )?;
-        Ok(definition
-            .as_deref()
-            .map(serde_json::from_str)
-            .transpose()?)
+        Ok(definitions
+            .iter()
+            .map(|value| serde_json::from_str(value))
+            .collect::<Result<_, _>>()?)
     }
 
     pub fn profiles(&self) -> Result<Vec<ProfileInfo>, StoreError> {
@@ -194,52 +254,46 @@ impl Store {
         )
     }
 
+    pub fn idempotent_reservation(
+        &self,
+        request: &PreparedReservation<'_>,
+        key: &str,
+    ) -> Result<Option<ExistingReservation>, StoreError> {
+        idempotent_reservation(&self.db, &self.account_id, request, key)
+    }
+
     pub fn reserve_sandbox(
         &mut self,
-        sandbox: &Sandbox,
+        request: &PreparedReservation<'_>,
         key: Option<&str>,
-        max_per_node: Option<u32>,
+        max_per_node: u32,
         max_sandboxes: u32,
     ) -> Result<Reservation, StoreError> {
+        let sandbox = request.sandbox;
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        expire_keys(&tx, &self.account_id, sandbox.created_at_ms)?;
-        if let Some(key) = key {
-            let previous = tx
-                .query_row(
-                    &format!(
-                        "SELECT {SANDBOX_COLUMNS}, ready FROM sandboxes
-                     WHERE account_id = ?1 AND idempotency_key = ?2"
-                    ),
-                    params![self.account_id, key],
-                    |row| Ok((sandbox_row(row)?, row.get::<_, bool>(7)?)),
-                )
-                .optional()?;
-            if let Some((mut original, ready)) = previous {
-                tx.commit()?;
-                if original.profile_id != sandbox.profile_id || original.labels != sandbox.labels {
-                    return Ok(Reservation::KeyConflict);
-                }
-                original.state = SandboxState::Running;
-                return Ok(if ready {
-                    Reservation::Replay(original)
-                } else {
-                    Reservation::Pending(original.id)
-                });
-            }
+        // The read connection may have missed a concurrent claim. Check
+        // again under the same transaction as capacity and the insert.
+        if let Some(key) = key
+            && let Some(previous) = idempotent_reservation(&tx, &self.account_id, request, key)?
+        {
+            return Ok(Reservation::Existing(previous));
         }
-        let Some(max_per_node) = max_per_node else {
-            tx.commit()?;
-            return Ok(Reservation::UnknownProfile);
-        };
-        let (total, on_node): (u32, u32) = tx.query_row(
-            "SELECT count(*), count(*) FILTER (
-                 WHERE account_id = ?1 AND node_id = ?2 AND profile_id = ?3
-             ) FROM sandboxes WHERE deleted = 0",
-            params![self.account_id, sandbox.node_id, sandbox.profile_id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )?;
+
+        // Both counts use the capacity index and include pending reservations.
+        // The server cap counts every account in this database.
+        let (total, on_node): (u32, u32) = tx
+            .prepare_cached(
+                "SELECT
+                    (SELECT count(*) FROM sandboxes WHERE deleted = 0),
+                    (SELECT count(*) FROM sandboxes
+                     WHERE deleted = 0 AND account_id = ?1 AND node_id = ?2 AND profile_id = ?3)",
+            )?
+            .query_row(
+                params![self.account_id, sandbox.node_id, sandbox.profile_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
         let capacity = if total >= max_sandboxes {
             Some(CapacityDetails {
                 scope: CapacityScope::Server,
@@ -256,28 +310,38 @@ impl Store {
             None
         };
         if let Some(details) = capacity {
-            tx.commit()?;
             return Err(StoreError::Capacity(details));
         }
-        tx.execute(
+        if let Some(key) = key {
+            // Only reclaim this key here. Maintenance sweeps other expired keys.
+            tx.prepare_cached(
+                "UPDATE sandboxes SET idempotency_key = NULL
+                 WHERE account_id = ?1 AND idempotency_key = ?2 AND created_at_ms <= ?3",
+            )?
+            .execute(params![self.account_id, key, request.key_cutoff()])?;
+        }
+        tx.prepare_cached(
             "INSERT INTO sandboxes (
                 account_id, id, profile_id, template_id, node_id, state, labels, created_at_ms,
                 idempotency_key, ready
              ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0)",
-            params![
-                self.account_id,
-                sandbox.id,
-                sandbox.profile_id,
-                sandbox.template_id,
-                sandbox.node_id,
-                sandbox_state_name(sandbox.state),
-                serde_json::to_string(&sandbox.labels)?,
-                i64::try_from(sandbox.created_at_ms).map_err(|_| StoreError::Timestamp)?,
-                key,
-            ],
-        )?;
+        )?
+        .execute(params![
+            self.account_id,
+            sandbox.id,
+            sandbox.profile_id,
+            sandbox.template_id,
+            sandbox.node_id,
+            sandbox_state_name(sandbox.state),
+            request.labels,
+            request.timestamp,
+            key,
+        ])?;
+        let started = Instant::now();
         tx.commit()?;
-        Ok(Reservation::New)
+        Ok(Reservation::New {
+            commit: started.elapsed(),
+        })
     }
 
     pub fn finish_reservation(&self, id: Uuid) -> Result<(), StoreError> {
@@ -358,7 +422,7 @@ impl Store {
     }
 
     fn update_sandbox(&self, id: Uuid, sql: &str, params: impl Params) -> Result<(), StoreError> {
-        if self.db.execute(sql, params)? == 0 {
+        if self.db.prepare_cached(sql)?.execute(params)? == 0 {
             return Err(StoreError::SandboxMissing(id));
         }
         Ok(())
@@ -372,7 +436,8 @@ impl Store {
     ) -> Result<Option<T>, StoreError> {
         Ok(self
             .db
-            .query_row(sql, params![self.account_id, id], map)
+            .prepare_cached(sql)?
+            .query_row(params![self.account_id, id], map)
             .optional()?)
     }
 
@@ -381,22 +446,52 @@ impl Store {
         sql: &str,
         map: impl FnMut(&Row<'_>) -> rusqlite::Result<T>,
     ) -> Result<Vec<T>, StoreError> {
-        let mut statement = self.db.prepare(sql)?;
+        let mut statement = self.db.prepare_cached(sql)?;
         let rows = statement.query_map([&self.account_id], map)?;
         Ok(rows.collect::<Result<_, _>>()?)
     }
 }
 
+fn idempotent_reservation(
+    db: &Connection,
+    account_id: &str,
+    request: &PreparedReservation<'_>,
+    key: &str,
+) -> Result<Option<ExistingReservation>, StoreError> {
+    let previous = db
+        .prepare_cached(concat!(
+            "SELECT id, profile_id, template_id, node_id, state, labels, created_at_ms, ready ",
+            "FROM sandboxes WHERE account_id = ?1 AND idempotency_key = ?2 AND created_at_ms > ?3"
+        ))?
+        .query_row(params![account_id, key, request.key_cutoff()], |row| {
+            Ok((sandbox_row(row)?, row.get::<_, bool>(7)?))
+        })
+        .optional()?;
+    Ok(previous.map(|(mut original, ready)| {
+        if original.profile_id != request.sandbox.profile_id
+            || original.labels != request.sandbox.labels
+        {
+            return ExistingReservation::KeyConflict;
+        }
+        original.state = SandboxState::Running;
+        if ready {
+            ExistingReservation::Replay(original)
+        } else {
+            ExistingReservation::Pending(original.id)
+        }
+    }))
+}
+
 fn expire_keys(db: &Connection, account_id: &str, now_ms: u64) -> Result<(), StoreError> {
     if let Some(cutoff) = now_ms.checked_sub(IDEMPOTENCY_TTL_MS) {
-        db.execute(
+        db.prepare_cached(
             "UPDATE sandboxes SET idempotency_key = NULL
              WHERE account_id = ?1 AND idempotency_key IS NOT NULL AND created_at_ms <= ?2",
-            params![
-                account_id,
-                i64::try_from(cutoff).map_err(|_| StoreError::Timestamp)?
-            ],
-        )?;
+        )?
+        .execute(params![
+            account_id,
+            i64::try_from(cutoff).map_err(|_| StoreError::Timestamp)?
+        ])?;
     }
     Ok(())
 }
@@ -458,6 +553,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn catalog_accepts_profiles_registered_with_legacy_admission_fields() {
+        let mut store = Store::in_memory("legacy-profile").unwrap();
+        let profiles = pp_profile::built_in_profiles().unwrap();
+        let profile = &profiles[0];
+        let node = Node {
+            id: "node".into(),
+            protocol_version: pp_api::NODE_PROTOCOL_VERSION.into(),
+            state: NodeState::Ready,
+        };
+        store.register_catalog(&profiles, &node).unwrap();
+        let mut legacy = serde_json::to_value(profile).unwrap();
+        legacy["admission"]["launch_concurrency"] = 4.into();
+        store
+            .db
+            .execute(
+                "UPDATE profiles SET definition = ?1 WHERE account_id = ?2 AND id = ?3",
+                params![legacy.to_string(), store.account_id, profile.id],
+            )
+            .unwrap();
+        store.register_catalog(&profiles, &node).unwrap();
+        assert!(store.profile_definitions().unwrap().contains(profile));
+    }
+
+    #[test]
     fn idempotency_key_replays_including_deleted_rows_until_24_hours() {
         let mut store = Store::in_memory("ttl").unwrap();
         let profile = pp_profile::built_in_profiles().unwrap().remove(0);
@@ -476,9 +595,18 @@ mod tests {
             created_at_ms: IDEMPOTENCY_TTL_MS,
         };
         store.register_catalog(&[profile], &node).unwrap();
-        let mut reserve =
-            |sandbox: &Sandbox| store.reserve_sandbox(sandbox, Some("key"), Some(10), 10);
-        assert!(matches!(reserve(&original).unwrap(), Reservation::New));
+        let mut reserve = |sandbox: &Sandbox| {
+            store.reserve_sandbox(
+                &PreparedReservation::new(sandbox).unwrap(),
+                Some("key"),
+                10,
+                10,
+            )
+        };
+        assert!(matches!(
+            reserve(&original).unwrap(),
+            Reservation::New { .. }
+        ));
         store.finish_reservation(original.id).unwrap();
         store.mark_sandbox_deleted(original.id).unwrap();
         let mut retry = Sandbox {
@@ -487,15 +615,20 @@ mod tests {
             ..original.clone()
         };
         assert!(matches!(
-            store.reserve_sandbox(&retry, Some("key"), Some(10), 10).unwrap(),
-            Reservation::Replay(sandbox) if sandbox == original
+            store.reserve_sandbox(&PreparedReservation::new(&retry).unwrap(), Some("key"), 10, 10).unwrap(),
+            Reservation::Existing(ExistingReservation::Replay(sandbox)) if sandbox == original
         ));
         retry.created_at_ms += 1;
         assert!(matches!(
             store
-                .reserve_sandbox(&retry, Some("key"), Some(10), 10)
+                .reserve_sandbox(
+                    &PreparedReservation::new(&retry).unwrap(),
+                    Some("key"),
+                    10,
+                    10
+                )
                 .unwrap(),
-            Reservation::New
+            Reservation::New { .. }
         ));
     }
 }

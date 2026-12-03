@@ -200,7 +200,7 @@ before running this installer and retain any snapshots you want to migrate.
 
 For any upgrade or reinstall, drain the node using approved sandbox deletes
 and stop the API, node, and node socket before running the installer.
-Upgrade both services together for the private node protocol v1.
+Upgrade both services together so they use the same private node protocol version.
 
 ~~~bash
 sudo systemctl stop paperplanes-server paperplanes-node.socket paperplanes-node

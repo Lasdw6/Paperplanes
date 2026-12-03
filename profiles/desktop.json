@@ -5,7 +5,7 @@
   "guest": { "image_ref": "desktop-rootfs", "kernel_ref": "linux-x86_64", "kernel_args": [] },
   "start": { "mode": "warm_snapshot", "warm_level": "ready" },
   "lifecycle": { "mode": "park_when_idle", "idle_after_seconds": 600 },
-  "admission": { "launch_concurrency": 1, "max_per_node": 4 },
+  "admission": { "max_per_node": 4 },
   "readiness": [{ "kind": "guest_agent", "timeout_ms": 30000 }],
   "egress": { "mode": "deny_by_default", "allowlist": [] }
 }

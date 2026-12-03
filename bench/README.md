@@ -62,9 +62,16 @@ connection or cleanup errors.
 
 ## First-command diagnostics
 
+Create phase logs break `admit` down into request preparation
+(`admit_prepare`), the optional key lookup (`admit_idempotency_read`),
+waiting for the SQLite writer (`admit_store_wait`), and the reservation
+transaction (`admit_reserve`). `admit_commit` is the commit time within
+`admit_reserve`.
+
 With `--journal`, the client measures `client_after_create` from the create
 response through the successful command response. The API's `exec_admit`
-includes the guest slot, blocking-worker dispatch, and sandbox lookup.
+includes the guest slot check (`exec_guest_slot`), blocking-worker dispatch
+(`exec_worker_wait`), and sandbox lookup (`exec_lookup`).
 `exec_node_dispatch` covers the local node request up to the vsock call.
 `rpc_total` includes the vsock handshake (`vsock_connect`) and guest reply.
 `client_exec_other` is the remaining client-observed time after those three
