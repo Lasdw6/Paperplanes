@@ -168,15 +168,18 @@ explicitly to limit guest block requests. Guest block requests can be cached
 or combined on the host, so the EBS provisioned IOPS alone do not determine
 an appropriate guest limit.
 
-For each profile, the effective density is the lesser of the node's
-configured density and the profile's <code>admission.max_per_node</code>.
-The sandbox receives one share of bandwidth per vCPU. The calculation
-reserves one baseline share for each other sandbox in the effective
-density. The resulting fraction of the host budget is
-<code>vcpu / (vcpu + effective_density - 1)</code>. With the default node
-budget and an effective density of four, 1, 2, 4, and 8 vCPU sandboxes get
-125, 200, about 286, and about 364 MiB/s respectively. The same fraction
-applies to the node's operation budget when configured. A profile can set any
+The default divides the node budget by the lesser of the configured
+density and the profile's <code>admission.max_per_node</code>. To enable
+vCPU weighting, set <code>PP_NODE_DISK_MAX_WEIGHT_VCPUS</code> above its
+default of one. In weighted mode, the node reserves the maximum weight
+for every expected disk-heavy slot, using the node density for all profiles.
+Each sandbox gets <code>min(vcpu, max_weight_vcpus) /
+(node_density * max_weight_vcpus)</code> of the bandwidth and any
+configured operation budget. At 500 MiB/s, density four, and a maximum
+weight of eight, 1, 2, 4, and 8 vCPU sandboxes get up to 15.625, 31.25,
+62.5, and 125 MiB/s respectively. Four sandboxes at the maximum weight
+fit within the node's sustained bandwidth budget. The density used in
+the calculation is capped by the node's 4,096 network slots. A profile can set any
 of <code>resources.disk_io.bandwidth_mib_per_sec</code>,
 <code>ops_per_sec</code>, <code>burst_mib</code> and <code>burst_ops</code>
 to override its sandbox budget. Firecracker splits the budget across the
@@ -191,13 +194,13 @@ snapshot. Both engines use <code>Writeback</code> and honor guest flushes.
 The default one-time burst is up to one second's byte budget, capped at
 64 MiB per sandbox. With an operation limit, the default operation burst
 is one second's allocation. A profile that sets only an operation burst
-uses its weighted share of the node's operation budget. The fallback node
+uses its share of the node's operation budget. The fallback node
 budget for that calculation is 6,000 operations/s. Set a burst
 to zero to disable its extra allowance. Snapshot restores inherit the captured
 buckets, including any remaining burst. These per-sandbox limits size
-expected demand. Several larger sandboxes doing I/O at the same time can
-still contend on the volume. Use the measured volume capacity and workload
-mix to size the node budget and density.
+expected demand. One-time bursts, explicit overrides, and disk-heavy demand
+above the configured density can still contend on the volume. Use the measured
+volume capacity and workload mix to size the node budget and density.
 
 Profile definitions are immutable once registered. Before the first install,
 set any custom admission limits or start mode in a profile directory and pass

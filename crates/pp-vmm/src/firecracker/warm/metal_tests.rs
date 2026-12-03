@@ -3,7 +3,7 @@ use crate::firecracker::{DiskBudget, HostLimits};
 use std::{
     collections::HashSet,
     env,
-    num::{NonZeroU32, NonZeroUsize},
+    num::{NonZeroU16, NonZeroU32, NonZeroUsize},
     process::{Child, Command},
 };
 
@@ -46,6 +46,7 @@ impl Fixture {
                         bandwidth_mib_per_sec: NonZeroU32::new(500).unwrap(),
                         ops_per_sec: None,
                         active_sandboxes: NonZeroU32::new(2).unwrap(),
+                        max_weight_vcpus: NonZeroU16::MIN,
                     },
                     network_setup_concurrency: NonZeroUsize::new(2).unwrap(),
                 },
