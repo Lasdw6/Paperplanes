@@ -1,6 +1,6 @@
 use super::{
-    Firecracker, GuestTiming, MAX_SLOTS, MEMORY, Machine, SnapshotFiles, VM_STATE, driver_error,
-    lock_error, retry, unix_time_ns,
+    Firecracker, GuestTiming, MAX_SLOTS, MEMORY, Machine, SnapshotFiles, VM_STATE,
+    WARM_PROFILE_SLOTS, driver_error, lock_error, retry, unix_time_ns,
 };
 use crate::{CreateCheck, CreatePhase, MachineConfig, Snapshot, Vmm, VmmError};
 use pp_guest::{Reply, Request};
@@ -12,31 +12,74 @@ use std::{
     io::{self, Read},
     os::unix::fs::{MetadataExt, PermissionsExt, chown},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, atomic::Ordering},
-    thread,
+    sync::{
+        Arc, Condvar, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
 use uuid::Uuid;
 
-type ProfileSlot = Arc<Mutex<ProfileCache>>;
+#[derive(Default)]
+struct ProfileSlot {
+    cache: Mutex<ProfileCache>,
+    refill_done: Condvar,
+}
 const REFILL_INTERVAL: Duration = Duration::from_millis(250);
+const STARTUP_REFILL_BUDGET: Duration = Duration::from_secs(20);
+
+impl ProfileSlot {
+    fn adopt_after_refill(
+        &self,
+        vmm: &Firecracker,
+        id: Uuid,
+        base: &Arc<Base>,
+        check: CreateCheck<'_>,
+    ) -> Result<Option<Arc<Machine>>, VmmError> {
+        let mut cache = self.cache.lock().map_err(lock_error)?;
+        while cache
+            .base
+            .as_ref()
+            .is_some_and(|current| Arc::ptr_eq(current, base))
+        {
+            if let Some(machine) = cache.adopt(id, &vmm.machines, check)? {
+                return Ok(Some(machine));
+            }
+            if !cache.refilling {
+                break;
+            }
+            let timeout = check
+                .io_timeout(Duration::from_millis(50))
+                .map_err(driver_error)?;
+            (cache, _) = self
+                .refill_done
+                .wait_timeout(cache, timeout)
+                .map_err(lock_error)?;
+        }
+        Ok(None)
+    }
+}
 
 struct PoolProfile {
     id: String,
-    slot: ProfileSlot,
+    slot: Arc<ProfileSlot>,
     target: usize,
 }
 
 pub struct WarmStarts {
     directory: PathBuf,
-    profiles: Mutex<HashMap<String, ProfileSlot>>,
+    profiles: Mutex<HashMap<String, Arc<ProfileSlot>>>,
     eviction: Mutex<()>,
+    worker: Mutex<Option<JoinHandle<()>>>,
+    stopping: AtomicBool,
 }
 
 #[derive(Default)]
 struct ProfileCache {
     base: Option<Arc<Base>>,
     pool: Vec<Uuid>,
+    refilling: bool,
     last_launch_or_eviction: Option<Instant>,
 }
 
@@ -46,24 +89,25 @@ impl ProfileCache {
         id: Uuid,
         machines: &Mutex<HashMap<Uuid, Arc<Machine>>>,
         check: CreateCheck<'_>,
-    ) -> Result<bool, VmmError> {
+    ) -> Result<Option<Arc<Machine>>, VmmError> {
         while let Some(pooled) = self.pool.last().copied() {
             let mut machines = machines.lock().map_err(lock_error)?;
             check.check()?;
-            if machines.contains_key(&id) {
+            if machines.contains_key(&id) || machines.values().any(|vm| vm.record.id == id) {
                 return Err(VmmError::AlreadyExists(id));
             }
             self.pool.pop();
             if let Some(machine) = machines.get(&pooled)
                 && machine.internal.load(Ordering::Acquire)
+                && !machine.removing.load(Ordering::Acquire)
             {
                 let machine = machines.remove(&pooled).expect("pool entry is present");
                 machine.internal.store(false, Ordering::Release);
-                machines.insert(id, machine);
-                return Ok(true);
+                machines.insert(id, Arc::clone(&machine));
+                return Ok(Some(machine));
             }
         }
-        Ok(false)
+        Ok(None)
     }
 
     fn can_refill(&self, target: usize, active: usize, max_per_node: usize) -> bool {
@@ -85,7 +129,7 @@ struct Signature {
 }
 
 impl Signature {
-    fn new(config: &MachineConfig, warmup: &[Vec<String>]) -> io::Result<Self> {
+    fn new(config: &MachineConfig) -> io::Result<Self> {
         fn stamp(path: &str, shared: bool) -> io::Result<(u64, u64, i64, i64)> {
             let file = fs::metadata(path)?;
             // Linking the immutable base into a jail updates ctime without changing its contents.
@@ -97,7 +141,7 @@ impl Signature {
             Ok((file.dev(), file.ino(), changed.0, changed.1))
         }
         Ok(Self {
-            config: serde_json::to_vec(&(config, warmup))?,
+            config: serde_json::to_vec(config)?,
             assets: [
                 stamp(
                     &config.image.image_ref,
@@ -130,6 +174,8 @@ impl WarmStarts {
             directory,
             profiles: Mutex::new(HashMap::new()),
             eviction: Mutex::new(()),
+            worker: Mutex::new(None),
+            stopping: AtomicBool::new(false),
         })
     }
 
@@ -145,32 +191,55 @@ impl WarmStarts {
         let lookup = CreatePhase::begin(id, "warm_lookup");
         let config = vmm.configure_warm_root(config.clone())?;
         let slot = self.slot(profile)?;
-        let mut cache = slot.lock().map_err(lock_error)?;
+        let mut cache = slot.cache.lock().map_err(lock_error)?;
         check.check()?;
         cache.last_launch_or_eviction = Some(Instant::now());
-        let base = self.base(vmm, id, &config, warmup, &mut cache, check)?;
+        let base = self.base(vmm, id, &config, &mut cache, check)?;
         check.check()?;
         let adopted = cache.adopt(id, &vmm.machines, check)?;
         drop(cache);
         drop(lookup);
 
-        if adopted {
+        let machine = if let Some(machine) = adopted {
             CreatePhase::record(id, "warm_pool_adopt", Duration::ZERO);
+            machine
         } else {
             CreatePhase::record(id, "warm_pool_miss", Duration::ZERO);
             vmm.verify_snapshot(&base.directory, &base.snapshot)?;
             check.check()?;
-            vmm.restore_at(
-                id,
-                &config,
-                SnapshotFiles::Template(&base.directory, profile),
-                false,
-                check,
-            )?;
-        }
+            let files = SnapshotFiles::Template(&base.directory, profile);
+            match vmm.restore_at(id, &config, files, false, check) {
+                Err(VmmError::HostCapacity {
+                    resource: WARM_PROFILE_SLOTS,
+                    ..
+                }) => {
+                    // Refill may have reserved the final slot while this request
+                    // was moving from the pool lookup to host admission.
+                    match slot.adopt_after_refill(vmm, id, &base, check)? {
+                        Some(machine) => machine,
+                        None => vmm.restore_at(id, &config, files, false, check)?,
+                    }
+                }
+                result => result?,
+            }
+        };
         let _guest_ready = CreatePhase::begin(id, "guest_ready");
-        if let Err(error) = initialize(vmm, id, check) {
-            return Err(vmm.failed_create(id, error));
+        let _lifecycle = machine.lifecycle.lock().map_err(lock_error)?;
+        let initialized = (|| -> io::Result<()> {
+            if machine.removing.load(Ordering::Acquire) {
+                return Err(io::Error::other("clone was removed before initialization"));
+            }
+            initialize(&machine, id, check)?;
+            run_warmup(&machine, warmup, check)?;
+            machine
+                .record
+                .network
+                .apply_egress(&vmm.host_network, &config.egress)?;
+            machine.clone_pending.store(false, Ordering::Release);
+            Ok(())
+        })();
+        if let Err(error) = initialized {
+            return Err(vmm.failed_create_locked(id, &machine, error));
         }
         Ok(())
     }
@@ -180,17 +249,21 @@ impl WarmStarts {
         vmm: &Arc<Firecracker>,
         profiles: &[Profile],
     ) -> Result<(), VmmError> {
+        let mut worker = self.worker.lock().map_err(lock_error)?;
+        if worker.is_some() || self.stopping.load(Ordering::Acquire) {
+            return Err(VmmError::Driver("warm pool cannot be started twice".into()));
+        }
         let mut pools = Vec::new();
         // Capture the bases first so a large pool cannot prevent another
         // profile's template from being built during startup.
         for profile in profiles {
-            let StartMode::Warm { pool_size, warmup } = &profile.start else {
+            let StartMode::Warm { pool_size, .. } = &profile.start else {
                 continue;
             };
             let target = pool_size
                 .map_or(profile.admission.max_per_node.get(), u32::from)
                 .min(u32::from(MAX_SLOTS)) as usize;
-            match self.prepare_profile(vmm, profile, warmup) {
+            match self.prepare_profile(vmm, profile) {
                 Ok(slot) if target > 0 => pools.push(PoolProfile {
                     id: profile.id.clone(),
                     slot,
@@ -203,8 +276,9 @@ impl WarmStarts {
             }
         }
         pools.sort_by_key(|pool| std::cmp::Reverse(pool.target));
+        let deadline = Instant::now() + STARTUP_REFILL_BUDGET;
         for pool in &pools {
-            loop {
+            while Instant::now() < deadline {
                 match refill_one(vmm, pool, false) {
                     Ok(true) => {}
                     Ok(false) => break,
@@ -214,17 +288,23 @@ impl WarmStarts {
                     }
                 }
             }
-            let ready = pool.slot.lock().map_err(lock_error)?.pool.len();
+            let ready = pool.slot.cache.lock().map_err(lock_error)?.pool.len();
             tracing::info!(profile = %pool.id, target = pool.target, ready, "warm pool prepared");
         }
         if !pools.is_empty() {
             let vmm = Arc::downgrade(vmm);
-            thread::Builder::new()
+            *worker = Some(thread::Builder::new()
                 .name("paperplanes-warm-pool".into())
                 .spawn(move || loop {
                     let Some(vmm) = vmm.upgrade() else { break };
+                    if vmm.warm.stopping.load(Ordering::Acquire) {
+                        break;
+                    }
                     let mut filled = false;
                     for pool in &pools {
+                        if vmm.warm.stopping.load(Ordering::Acquire) {
+                            return;
+                        }
                         match refill_one(&vmm, pool, true) {
                             Ok(result) => filled |= result,
                             Err(error) => tracing::warn!(profile = %pool.id, %error, "warm pool refill failed"),
@@ -232,10 +312,30 @@ impl WarmStarts {
                     }
                     drop(vmm);
                     if !filled {
-                        thread::sleep(REFILL_INTERVAL);
+                        thread::park_timeout(REFILL_INTERVAL);
                     }
                 })
-                .map_err(driver_error)?;
+                .map_err(driver_error)?);
+        }
+        Ok(())
+    }
+
+    pub(super) fn stop_refill(&self) {
+        self.stopping.store(true, Ordering::Release);
+        if let Ok(worker) = self.worker.lock()
+            && let Some(worker) = worker.as_ref()
+        {
+            worker.thread().unpark();
+        }
+    }
+
+    pub(super) fn join_refill(&self) -> Result<(), VmmError> {
+        self.stop_refill();
+        let worker = self.worker.lock().map_err(lock_error)?.take();
+        if let Some(worker) = worker {
+            worker
+                .join()
+                .map_err(|_| VmmError::Driver("warm pool worker panicked".into()))?;
         }
         Ok(())
     }
@@ -244,8 +344,7 @@ impl WarmStarts {
         &self,
         vmm: &Firecracker,
         profile: &Profile,
-        warmup: &[Vec<String>],
-    ) -> Result<ProfileSlot, VmmError> {
+    ) -> Result<Arc<ProfileSlot>, VmmError> {
         profile
             .validate()
             .map_err(|error| VmmError::Driver(error.to_string()))?;
@@ -258,12 +357,11 @@ impl WarmStarts {
         })?;
         let slot = self.slot(&profile.id)?;
         {
-            let mut cache = slot.lock().map_err(lock_error)?;
+            let mut cache = slot.cache.lock().map_err(lock_error)?;
             self.base(
                 vmm,
                 Uuid::new_v4(),
                 &config,
-                warmup,
                 &mut cache,
                 CreateCheck::default(),
             )?;
@@ -283,7 +381,7 @@ impl WarmStarts {
         for slot in slots {
             // A request can be rebuilding its own template while reserving
             // space. Eviction only considers available clones.
-            let Ok(mut cache) = slot.try_lock() else {
+            let Ok(mut cache) = slot.cache.try_lock() else {
                 continue;
             };
             if let Some(id) = cache.pool.pop() {
@@ -296,7 +394,7 @@ impl WarmStarts {
         Ok(false)
     }
 
-    fn slot(&self, profile: &str) -> Result<ProfileSlot, VmmError> {
+    fn slot(&self, profile: &str) -> Result<Arc<ProfileSlot>, VmmError> {
         let mut profiles = self.profiles.lock().map_err(lock_error)?;
         Ok(Arc::clone(profiles.entry(profile.into()).or_default()))
     }
@@ -306,16 +404,15 @@ impl WarmStarts {
         vmm: &Firecracker,
         id: Uuid,
         config: &MachineConfig,
-        warmup: &[Vec<String>],
         cache: &mut ProfileCache,
         check: CreateCheck<'_>,
     ) -> Result<Arc<Base>, VmmError> {
-        if config.image.agent_protocol < 2 {
+        if config.image.agent_protocol < pp_guest::CLONE_PROTOCOL {
             return Err(VmmError::Driver(
                 "warm starts require a guest image with clone initialization support".into(),
             ));
         }
-        let signature = Signature::new(config, warmup).map_err(driver_error)?;
+        let signature = Signature::new(config).map_err(driver_error)?;
         if let Some(base) = &cache.base
             && base.signature == signature
         {
@@ -331,7 +428,7 @@ impl WarmStarts {
         // A request builds its temporary VM under the same ID as its reservation.
         // The clone can use that ID only after the template jail has been removed.
         vmm.allocate(id, &template, None, true)?;
-        let result = capture(vmm, id, &self.directory, warmup, check).and_then(|snapshot| {
+        let result = capture(vmm, id, &self.directory, check).and_then(|snapshot| {
             let base = Arc::new(Base {
                 config: config.clone(),
                 directory: self.directory.join(snapshot.id.to_string()),
@@ -364,7 +461,14 @@ impl WarmStarts {
 
 fn refill_one(vmm: &Firecracker, pool: &PoolProfile, background: bool) -> Result<bool, VmmError> {
     let base = {
-        let cache = pool.slot.lock().map_err(lock_error)?;
+        let mut cache = pool.slot.cache.lock().map_err(lock_error)?;
+        let machines = vmm.machines()?;
+        cache.pool.retain(|id| {
+            machines.get(id).is_some_and(|machine| {
+                machine.internal.load(Ordering::Acquire)
+                    && !machine.removing.load(Ordering::Acquire)
+            })
+        });
         let Some(base) = &cache.base else {
             return Ok(false);
         };
@@ -375,41 +479,50 @@ fn refill_one(vmm: &Firecracker, pool: &PoolProfile, background: bool) -> Result
         {
             return Ok(false);
         }
-        let active = vmm
-            .machines()?
+        let active = machines
             .values()
             .filter(|machine| {
                 machine.warm_profile.as_deref() == Some(pool.id.as_str())
                     && !machine.internal.load(Ordering::Acquire)
             })
             .count();
+        drop(machines);
         let max_per_node = base
             .config
             .max_per_node
             .map_or(usize::from(MAX_SLOTS), |max| max.get() as usize);
-        if !cache.can_refill(pool.target, active, max_per_node) {
+        if cache.refilling || !cache.can_refill(pool.target, active, max_per_node) {
             return Ok(false);
         }
-        Arc::clone(base)
+        if !super::host::host_fd_headroom(base.config.resources.vcpu.get()).map_err(driver_error)? {
+            return Ok(false);
+        }
+        let base = Arc::clone(base);
+        cache.refilling = true;
+        base
     };
 
     let id = Uuid::new_v4();
-    match vmm.restore_at(
+    let restored = vmm.restore_at(
         id,
         &base.config,
         SnapshotFiles::Template(&base.directory, &pool.id),
         true,
         CreateCheck::default(),
-    ) {
-        Ok(()) => {}
+    );
+    let mut cache = pool.slot.cache.lock().map_err(lock_error)?;
+    cache.refilling = false;
+    pool.slot.refill_done.notify_all();
+    match restored {
+        Ok(_) => {}
         Err(VmmError::HostCapacity { .. }) => return Ok(false),
         Err(error) => return Err(error),
     }
-    let mut cache = pool.slot.lock().map_err(lock_error)?;
-    if cache
-        .base
-        .as_ref()
-        .is_some_and(|current| Arc::ptr_eq(current, &base))
+    if !vmm.warm.stopping.load(Ordering::Acquire)
+        && cache
+            .base
+            .as_ref()
+            .is_some_and(|current| Arc::ptr_eq(current, &base))
     {
         cache.pool.push(id);
         return Ok(true);
@@ -424,55 +537,56 @@ fn capture(
     vmm: &Firecracker,
     id: Uuid,
     directory: &Path,
-    warmup: &[Vec<String>],
     check: CreateCheck<'_>,
 ) -> Result<Snapshot, VmmError> {
     vmm.start_checked(id, check)?;
     let machine = vmm.machine(id)?;
+    let timeout = check
+        .io_timeout(Duration::from_secs(5))
+        .map_err(driver_error)?;
+    match machine
+        .guest(Request::PrepareClone, timeout, None)
+        .map_err(driver_error)?
+    {
+        Reply::ClonePrepared => {}
+        _ => {
+            return Err(VmmError::Driver(
+                "guest did not prepare a clone template".into(),
+            ));
+        }
+    }
+    vmm.pause_checked(id, check)?;
+    vmm.capture_snapshot(id, directory, check)
+}
+
+fn run_warmup(machine: &Machine, warmup: &[Vec<String>], check: CreateCheck<'_>) -> io::Result<()> {
     for (index, argv) in warmup.iter().enumerate() {
         let timeout_ms = pp_guest::DEFAULT_EXEC_TIMEOUT_MS;
-        let timeout = check
-            .io_timeout(Duration::from_millis(u64::from(timeout_ms) + 1_000))
-            .map_err(driver_error)?;
+        let timeout = check.io_timeout(Duration::from_millis(u64::from(timeout_ms) + 1_000))?;
         let request = Request::Exec(pp_api::ExecRequest {
             argv: argv.clone(),
             timeout_ms: Some(timeout_ms),
         });
-        match machine
-            .guest(request, timeout, None)
-            .map_err(driver_error)?
-        {
+        match machine.guest(request, timeout, None)? {
             Reply::Exec(reply) if reply.result.exit_code == 0 => {}
             _ => {
-                return Err(VmmError::Driver(format!(
+                return Err(io::Error::other(format!(
                     "warmup command {} failed",
                     index + 1
                 )));
             }
         }
     }
-    let timeout = check
-        .io_timeout(Duration::from_secs(5))
-        .map_err(driver_error)?;
-    match machine
-        .guest(Request::SyncForSnapshot, timeout, None)
-        .map_err(driver_error)?
-    {
-        Reply::Ok => {}
-        _ => return Err(VmmError::Driver("guest filesystem sync failed".into())),
-    }
-    vmm.pause_checked(id, check)?;
-    vmm.capture_snapshot(id, directory, check)
+    Ok(())
 }
 
 fn clone_identity(id: Uuid) -> io::Result<(String, [u8; 32])> {
     let mut seed = [0; 32];
-    File::open("/dev/urandom")?.read_exact(&mut seed)?;
+    File::open("/dev/random")?.read_exact(&mut seed)?;
     Ok((id.simple().to_string(), seed))
 }
 
-fn initialize(vmm: &Firecracker, id: Uuid, check: CreateCheck<'_>) -> io::Result<()> {
-    let machine = vmm.machine(id).map_err(io::Error::other)?;
+fn initialize(machine: &Machine, id: Uuid, check: CreateCheck<'_>) -> io::Result<()> {
     let (machine_id, seed) = clone_identity(id)?;
     {
         let _resume = CreatePhase::begin(id, "warm_resume");
@@ -491,7 +605,7 @@ fn initialize(vmm: &Firecracker, id: Uuid, check: CreateCheck<'_>) -> io::Result
             let request = Request::InitializeClone {
                 machine_id: machine_id.clone(),
                 seed,
-                unix_ns: Some(unix_time_ns()?),
+                unix_ns: unix_time_ns()?,
             };
             machine.guest(
                 request,
@@ -501,12 +615,12 @@ fn initialize(vmm: &Firecracker, id: Uuid, check: CreateCheck<'_>) -> io::Result
         },
     );
     tracing::debug!(target: "pp_create", sandbox = %id, attempts, "clone initialization attempts");
-    match reply? {
+    require_initialized(reply?)
+}
+
+fn require_initialized(reply: Reply) -> io::Result<()> {
+    match reply {
         Reply::CloneInitialized => Ok(()),
-        Reply::Ok => {
-            let _legacy_clock = CreatePhase::begin(id, "clone_legacy_clock");
-            machine.sync_clock(check)
-        }
         _ => Err(io::Error::other("guest clone initialization failed")),
     }
 }
@@ -524,6 +638,19 @@ mod tests {
         thread,
         time::Duration,
     };
+
+    #[test]
+    fn clone_initialization_rejects_legacy_and_failure_replies() {
+        for reply in [
+            Reply::Ok,
+            Reply::ClonePrepared,
+            Reply::Failed,
+            Reply::Invalid,
+        ] {
+            assert!(require_initialized(reply).is_err());
+        }
+        assert!(require_initialized(Reply::CloneInitialized).is_ok());
+    }
 
     #[test]
     fn clone_identity_uses_the_request_id_and_fresh_host_entropy() {
@@ -556,8 +683,7 @@ mod tests {
         assert!(cache.can_refill(2, 98, 100));
     }
 
-    #[test]
-    fn expiry_while_waiting_to_adopt_keeps_the_pool_machine_available() {
+    fn pooled_machine(pooled: Uuid, directory: &Path) -> Arc<Machine> {
         let mut profile = pp_profile::built_in_profiles().unwrap().remove(0);
         profile.egress.allowlist.clear();
         let config = MachineConfig {
@@ -567,16 +693,13 @@ mod tests {
             egress: profile.egress,
             readiness: profile.readiness,
         };
-        let pooled = Uuid::new_v4();
-        let requested = Uuid::new_v4();
-        let directory = tempfile::tempdir().unwrap();
-        let machine = Arc::new(Machine {
-            directory: directory.path().to_owned(),
+        Arc::new(Machine {
+            directory: directory.to_owned(),
             record: MachineRecord {
                 id: pooled,
                 slot: 0,
                 uid: 1,
-                root: directory.path().join("root"),
+                root: directory.join("root"),
                 network: Network::new(pooled, 0),
                 config,
                 disk_rate_limit: None,
@@ -588,9 +711,46 @@ mod tests {
             network_started: AtomicBool::new(false),
             network_prepared: AtomicBool::new(false),
             internal: AtomicBool::new(true),
+            removing: AtomicBool::new(false),
+            clone_pending: AtomicBool::new(true),
             spawned: AtomicBool::new(true),
             warm_profile: Some("agent".into()),
-        });
+        })
+    }
+
+    #[test]
+    fn deletion_fence_prevents_adoption_and_retains_its_reservation() {
+        let id = Uuid::new_v4();
+        let requested = Uuid::new_v4();
+        let directory = tempfile::tempdir().unwrap();
+        let machine = pooled_machine(id, directory.path());
+        let machines = Mutex::new(HashMap::from([(id, Arc::clone(&machine))]));
+        let mut cache = ProfileCache {
+            pool: vec![id],
+            ..ProfileCache::default()
+        };
+        {
+            let _machines = machines.lock().unwrap();
+            machine.removing.store(true, Ordering::Release);
+        }
+        assert!(
+            cache
+                .adopt(requested, &machines, CreateCheck::default())
+                .unwrap()
+                .is_none()
+        );
+        assert!(cache.pool.is_empty());
+        let machines = machines.lock().unwrap();
+        assert!(Arc::ptr_eq(&machines[&id], &machine));
+        assert!(!machines.contains_key(&requested));
+    }
+
+    #[test]
+    fn expiry_while_waiting_to_adopt_keeps_the_pool_machine_available() {
+        let pooled = Uuid::new_v4();
+        let requested = Uuid::new_v4();
+        let directory = tempfile::tempdir().unwrap();
+        let machine = pooled_machine(pooled, directory.path());
         let machines = Mutex::new(HashMap::from([(pooled, Arc::clone(&machine))]));
         let mut cache = ProfileCache {
             pool: vec![pooled],
@@ -616,6 +776,7 @@ mod tests {
             cache
                 .adopt(requested, &machines, CreateCheck::default())
                 .unwrap()
+                .is_some()
         );
         assert!(cache.pool.is_empty());
         assert!(!machine.internal.load(Ordering::Acquire));

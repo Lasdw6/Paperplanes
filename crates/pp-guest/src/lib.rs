@@ -7,6 +7,7 @@ use std::io::{self, Read, Write};
 
 pub const PORT: u32 = 4010;
 pub const READY_PORT: u32 = 4011;
+pub const CLONE_PROTOCOL: u32 = 4;
 pub const MAX_FILE_BYTES: usize = 1024 * 1024;
 pub const MAX_EXEC_OUTPUT: usize = 128 * 1024;
 pub const DEFAULT_EXEC_TIMEOUT_MS: u32 = 30_000;
@@ -28,12 +29,11 @@ pub enum Request {
     SetClock {
         unix_ns: u64,
     },
-    SyncForSnapshot,
+    PrepareClone,
     InitializeClone {
         machine_id: String,
         seed: [u8; 32],
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        unix_ns: Option<u64>,
+        unix_ns: u64,
     },
 }
 
@@ -41,6 +41,7 @@ pub enum Request {
 #[serde(tag = "status", content = "value", rename_all = "snake_case")]
 pub enum Reply {
     Ok,
+    ClonePrepared,
     CloneInitialized,
     Exec(ExecReply),
     File(FileData),
@@ -133,38 +134,29 @@ mod tests {
     use serde_json::{from_value, json, to_value};
 
     #[test]
-    fn clone_clock_extension_preserves_legacy_requests_and_replies() {
-        #[derive(Deserialize)]
-        #[serde(tag = "op", rename_all = "snake_case")]
-        enum LegacyRequest {
-            InitializeClone { machine_id: String, seed: [u8; 32] },
-        }
-        let machine_id = "9a75af19f0c94b62a63e879f73242ab3".to_owned();
+    fn clone_initialization_requires_a_clock_and_explicit_acknowledgement() {
         let seed = [7; 32];
+        let machine_id = "9a75af19f0c94b62a63e879f73242ab3";
         let legacy = json!({"op": "initialize_clone", "machine_id": machine_id, "seed": seed});
-        assert!(matches!(
-            from_value(legacy).unwrap(),
-            Request::InitializeClone { unix_ns: None, .. }
-        ));
-        let extension = to_value(Request::InitializeClone {
-            machine_id: machine_id.clone(),
+        assert!(from_value::<Request>(legacy).is_err());
+        let current = to_value(Request::InitializeClone {
+            machine_id: machine_id.to_owned(),
             seed,
-            unix_ns: Some(123),
+            unix_ns: 123,
         })
         .unwrap();
-        let LegacyRequest::InitializeClone {
-            machine_id: old_id,
-            seed: old_seed,
-        } = from_value(extension).unwrap();
-        assert_eq!((old_id, old_seed), (machine_id, seed));
         assert!(matches!(
-            from_value(json!({"status": "ok"})).unwrap(),
-            Reply::Ok
+            from_value(current).unwrap(),
+            Request::InitializeClone { unix_ns: 123, .. }
         ));
-        assert!(matches!(
-            from_value(json!({"status": "clone_initialized"})).unwrap(),
-            Reply::CloneInitialized
-        ));
+        assert_eq!(
+            to_value(Reply::ClonePrepared).unwrap(),
+            json!({"status":"clone_prepared"})
+        );
+        assert_eq!(
+            to_value(Reply::CloneInitialized).unwrap(),
+            json!({"status":"clone_initialized"})
+        );
     }
 
     #[test]

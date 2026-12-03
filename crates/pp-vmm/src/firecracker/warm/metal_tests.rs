@@ -135,7 +135,7 @@ fn exec(vmm: &Firecracker, id: Uuid, command: &str) -> String {
 }
 
 /// Run as root in a dedicated Linux network and mount namespace on a KVM host.
-/// The fixture has assets/ with linux-x86_64.vmlinux and a protocol-3 agent
+/// The fixture has assets/ with linux-x86_64.vmlinux and a protocol-4 agent
 /// rootfs alias to an immutable base image under s/base-images/. The empty
 /// sandbox filesystem s/ must be mounted separately from the fixture directory.
 #[test]
@@ -181,11 +181,11 @@ fn warm_pool_clone_isolation_refill_and_crash_recovery() {
     vmm.prepare_warm_profiles(std::slice::from_ref(&profile))
         .unwrap();
     let slot = vmm.warm.slot(&profile.id).unwrap();
-    let initial: HashSet<_> = slot.lock().unwrap().pool.iter().copied().collect();
+    let initial: HashSet<_> = slot.cache.lock().unwrap().pool.iter().copied().collect();
     assert_eq!(initial.len(), 2);
     let first = start(&vmm, &profile, &config);
     let second = start(&vmm, &profile, &config);
-    assert!(slot.lock().unwrap().pool.is_empty());
+    assert!(slot.cache.lock().unwrap().pool.is_empty());
     let first_host = vmm.machine(first).unwrap().record.id;
     let second_host = vmm.machine(second).unwrap().record.id;
     assert_eq!(HashSet::from([first_host, second_host]), initial);
@@ -217,11 +217,11 @@ fn warm_pool_clone_isolation_refill_and_crash_recovery() {
         second,
         "test ! -e /root/first-clone; printf second > /root/second-clone",
     );
-    assert!(!slot.lock().unwrap().can_refill(2, 2, 2));
+    assert!(!slot.cache.lock().unwrap().can_refill(2, 2, 2));
     vmm.delete(first).unwrap();
 
-    wait_for(|| slot.lock().unwrap().pool.len() == 1);
-    let replacement_host = slot.lock().unwrap().pool[0];
+    wait_for(|| slot.cache.lock().unwrap().pool.len() == 1);
+    let replacement_host = slot.cache.lock().unwrap().pool[0];
     assert!(!initial.contains(&replacement_host));
     let replacement = start(&vmm, &profile, &config);
     assert_eq!(
@@ -237,7 +237,7 @@ fn warm_pool_clone_isolation_refill_and_crash_recovery() {
         replacement,
         "test ! -e /root/first-clone && test ! -e /root/second-clone",
     );
-    slot.lock().unwrap().base = None;
+    slot.cache.lock().unwrap().base = None;
     vmm.delete(second).unwrap();
     vmm.delete(replacement).unwrap();
     assert!(vmm.inventory().unwrap().is_empty());

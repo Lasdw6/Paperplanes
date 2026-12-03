@@ -9,10 +9,10 @@ use std::{
     io::{self, Read, Write},
     mem,
     os::{
-        fd::{AsRawFd, FromRawFd, OwnedFd},
+        fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
         unix::{
             ffi::OsStrExt,
-            fs::OpenOptionsExt,
+            fs::{OpenOptionsExt, symlink},
             net::UnixStream,
             process::{CommandExt, ExitStatusExt},
         },
@@ -23,14 +23,34 @@ use std::{
 };
 
 pub fn run() -> io::Result<()> {
-    if std::process::id() == 1 {
-        init()
+    // The clone acknowledgement socket is inherited only across the explicit
+    // bootstrap exec and the first supervised agent spawn.
+    let mut args = std::env::args_os().skip(1);
+    let inherited = if args.next().as_deref() == Some(std::ffi::OsStr::new("--clone-ack-fd")) {
+        let fd = args
+            .next()
+            .and_then(|fd| fd.to_str()?.parse::<RawFd>().ok())
+            .filter(|&fd| fd > 2)
+            .ok_or(io::ErrorKind::InvalidInput)?;
+        syscall_result(unsafe { libc::fcntl(fd, libc::F_GETFD) })?;
+        // The controlled launcher reserved this descriptor for the acknowledgement.
+        Some(unsafe { UnixStream::from_raw_fd(fd) })
     } else {
-        listen()
+        None
+    };
+    if std::process::id() != 1 {
+        return listen(false, inherited);
     }
+    if inherited.is_none() {
+        mount_filesystems()?;
+        if std::env::var("PP_CLONE_TEMPLATE").as_deref() == Ok("1") {
+            return listen(true, None);
+        }
+    }
+    supervise(inherited)
 }
 
-fn init() -> io::Result<()> {
+fn mount_filesystems() -> io::Result<()> {
     if std::env::var("PP_SHARED_ROOTFS").as_deref() == Ok("1") {
         mount_shared_root()?;
     }
@@ -69,9 +89,18 @@ fn init() -> io::Result<()> {
     if let Err(error) = enable_guest_gro() {
         eprintln!("could not enable software GRO on eth0: {error}");
     }
+    Ok(())
+}
+
+fn supervise(ack: Option<UnixStream>) -> io::Result<()> {
+    let mut agent = Command::new("/sbin/pp-guest");
+    if let Some(ack) = &ack {
+        agent.arg("--clone-ack-fd").arg(ack.as_raw_fd().to_string());
+    }
+    let mut child = agent.spawn()?;
+    drop(ack);
     loop {
-        let agent = Command::new("/sbin/pp-guest").spawn()?;
-        let agent_pid = agent.id() as i32;
+        let agent_pid = child.id() as i32;
         loop {
             // PID 1 adopts and reaps guest descendants, including the agent itself.
             let pid = unsafe { libc::waitpid(-1, ptr::null_mut(), 0) };
@@ -83,6 +112,7 @@ fn init() -> io::Result<()> {
             }
         }
         thread::sleep(Duration::from_millis(250));
+        child = Command::new("/sbin/pp-guest").spawn()?;
     }
 }
 
@@ -139,7 +169,7 @@ fn mount_shared_root() -> io::Result<()> {
     })
 }
 
-fn listen() -> io::Result<()> {
+fn listen(template: bool, ack: Option<UnixStream>) -> io::Result<()> {
     // The listener owns the descriptor and accepts only the hypervisor's host CID.
     let socket = vsock()?;
     let mut address = vsock_address(libc::VMADDR_CID_ANY, PORT);
@@ -155,7 +185,10 @@ fn listen() -> io::Result<()> {
     {
         return Err(io::Error::last_os_error());
     }
-    if std::env::var_os("PP_NOTIFY_READY").is_some() {
+    if let Some(mut ack) = ack {
+        // The fresh agent is accepting connections even if the host timed out.
+        pp_guest::write_frame(&mut ack, &Reply::CloneInitialized)?;
+    } else if std::env::var_os("PP_NOTIFY_READY").is_some() {
         // A supervised restart can happen after the host listener has closed.
         let _ = notify_ready();
     }
@@ -185,7 +218,28 @@ fn listen() -> io::Result<()> {
         stream.set_read_timeout(Some(Duration::from_secs(5)))?;
         stream.set_write_timeout(Some(Duration::from_secs(5)))?;
         if let Ok(request) = pp_guest::read_frame(&mut stream) {
-            let reply = handle(request, accepted);
+            let reply = if template {
+                match request {
+                    Request::Health => Reply::Ok,
+                    Request::PrepareClone => match File::open("/")
+                        .and_then(|root| syscall_result(unsafe { libc::syncfs(root.as_raw_fd()) }))
+                    {
+                        Ok(()) => Reply::ClonePrepared,
+                        Err(_) => Reply::Failed,
+                    },
+                    Request::InitializeClone {
+                        machine_id,
+                        seed,
+                        unix_ns,
+                    } => match initialize_clone(&machine_id, seed, unix_ns, &stream) {
+                        Ok(()) => unreachable!("successful exec replaces the bootstrap"),
+                        Err(_) => Reply::Failed,
+                    },
+                    _ => Reply::Invalid,
+                }
+            } else {
+                handle(request, accepted)
+            };
             let _ = pp_guest::write_frame(&mut stream, &reply);
         }
     }
@@ -253,17 +307,7 @@ fn handle(request: Request, accepted: Instant) -> Reply {
             .and_then(|bytes| write(&path, &bytes))
             .map(|()| Reply::Ok),
         Request::SetClock { unix_ns } => set_clock(unix_ns).map(|()| Reply::Ok),
-        Request::SyncForSnapshot => File::open("/")
-            .and_then(|root| syscall_result(unsafe { libc::syncfs(root.as_raw_fd()) }))
-            .map(|()| Reply::Ok),
-        Request::InitializeClone {
-            machine_id,
-            seed,
-            unix_ns,
-        } => initialize_clone(&machine_id, seed).and_then(|()| match unix_ns {
-            Some(unix_ns) => set_clock(unix_ns).map(|()| Reply::CloneInitialized),
-            None => Ok(Reply::Ok),
-        }),
+        Request::PrepareClone | Request::InitializeClone { .. } => Ok(Reply::Invalid),
     };
     result.unwrap_or_else(|error| match error.kind() {
         io::ErrorKind::NotFound => Reply::NotFound,
@@ -272,7 +316,27 @@ fn handle(request: Request, accepted: Instant) -> Reply {
     })
 }
 
-fn initialize_clone(machine_id: &str, seed: [u8; 32]) -> io::Result<()> {
+fn initialize_clone(
+    machine_id: &str,
+    seed: [u8; 32],
+    unix_ns: u64,
+    stream: &UnixStream,
+) -> io::Result<()> {
+    reseed(seed)?;
+    set_clock(unix_ns)?;
+    set_identity(machine_id)?;
+
+    // Re-exec PID 1 so its AT_RANDOM and any libc/Rust process state come
+    // from the reseeded kernel. The normal agent is first spawned after this.
+    let fd = stream.as_raw_fd();
+    syscall_result(unsafe { libc::fcntl(fd, libc::F_SETFD, 0) })?;
+    Err(Command::new("/sbin/pp-guest")
+        .arg("--clone-ack-fd")
+        .arg(fd.to_string())
+        .exec())
+}
+
+fn set_identity(machine_id: &str) -> io::Result<()> {
     if machine_id.len() != 32 || !machine_id.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return Err(io::ErrorKind::InvalidInput.into());
     }
@@ -280,7 +344,16 @@ fn initialize_clone(machine_id: &str, seed: [u8; 32]) -> io::Result<()> {
     syscall_result(unsafe { libc::sethostname(hostname.as_ptr().cast(), hostname.len()) })?;
     fs::write("/etc/hostname", format!("{hostname}\n"))?;
     fs::write("/etc/machine-id", format!("{machine_id}\n"))?;
+    fs::create_dir_all("/var/lib/dbus")?;
+    match fs::remove_file("/var/lib/dbus/machine-id") {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    symlink("/etc/machine-id", "/var/lib/dbus/machine-id")
+}
 
+fn reseed(seed: [u8; 32]) -> io::Result<()> {
     // Linux's rand_pool_info has two integer fields followed by the entropy.
     #[repr(C)]
     struct Seed {

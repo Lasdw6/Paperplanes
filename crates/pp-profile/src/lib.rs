@@ -69,7 +69,7 @@ pub enum StartMode {
     Warm {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pool_size: Option<u16>,
-        /// Commands run in order inside the network-isolated template.
+        /// Commands run in order after each clone initializes, with egress blocked.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         warmup: Vec<Vec<String>>,
     },
