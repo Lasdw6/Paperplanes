@@ -237,11 +237,13 @@ the bundled guest agent and the files baked into the image. The node rebuilds
 the template after a node restart or an image, kernel, or workload definition
 change. [Firecracker snapshot security](https://github.com/firecracker-microvm/firecracker/blob/v1.14.1/docs/snapshotting/snapshot-support.md#snapshot-security-and-uniqueness)
 
-Set <code>"pool_size": 2</code> in that same <code>start</code> object to
-provision two paused clones when the node starts. Idle clones count against
-host resource admission. After the initial pool is consumed, creates restore
-from the cached template. A capacity error during pool preparation leaves
-the clones prepared so far available.
+A warm profile prepares paused clones up to its <code>max_per_node</code>,
+subject to available host memory, disk and network slots. Set
+<code>"pool_size": 2</code> to cap the idle pool at two clones or
+<code>"pool_size": 0</code> to use the template without a pool. The node refills
+in the background as capacity frees up. A create can restore from the template
+when its pool is empty, and foreground operations can reclaim idle clones
+under host capacity pressure.
 
 If the node restarts, it discards running and starting VMs, cleans up their
 resources and releases the slots. Completed snapshots persist.

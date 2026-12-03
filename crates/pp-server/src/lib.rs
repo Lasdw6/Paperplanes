@@ -7,7 +7,7 @@ mod node;
 mod runtime;
 
 pub use auth::{InvalidToken, RuntimeToken};
-pub use node::{NodeClient, node_router};
+pub use node::{NodeClient, node_router, node_router_shared};
 pub use runtime::RuntimeError;
 
 use axum::{

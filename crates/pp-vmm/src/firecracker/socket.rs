@@ -1,4 +1,4 @@
-use crate::{CreateCheck, record_exec_phase};
+use crate::{CreateCheck, CreatePhase, record_exec_phase};
 use pp_guest::{Reply, Request};
 use serde_json::Value;
 use std::{
@@ -224,14 +224,19 @@ fn write_api_request(
     written
 }
 
+pub(super) enum GuestTiming {
+    Exec(Uuid),
+    CloneInit(Uuid),
+}
+
 pub fn guest(
     socket: &Path,
     uid: u32,
     request: Request,
     timeout: Duration,
-    exec: Option<Uuid>,
+    timing: Option<GuestTiming>,
 ) -> io::Result<Reply> {
-    let timing = exec.map(|id| (id, Instant::now()));
+    let started = Instant::now();
     let reply = (|| {
         let mut stream = connect(socket, uid, timeout)?;
         // Firecracker parses the CONNECT line from a nonblocking socket as soon as it is readable.
@@ -242,13 +247,19 @@ pub fn guest(
                 "Firecracker rejected the guest vsock connection",
             ));
         }
-        if let Some((id, started)) = timing {
-            record_exec_phase(id, "vsock_connect", started.elapsed());
+        match timing {
+            Some(GuestTiming::Exec(id)) => {
+                record_exec_phase(id, "vsock_connect", started.elapsed())
+            }
+            Some(GuestTiming::CloneInit(id)) => {
+                CreatePhase::record(id, "clone_vsock_connect", started.elapsed())
+            }
+            None => {}
         }
         pp_guest::write_frame(reader.get_mut(), &request)?;
         pp_guest::read_frame(&mut reader)
     })();
-    if let Some((id, started)) = timing {
+    if let Some(GuestTiming::Exec(id)) = timing {
         record_exec_phase(id, "rpc_total", started.elapsed());
     }
     reply

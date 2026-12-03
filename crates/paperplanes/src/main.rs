@@ -188,9 +188,10 @@ async fn main() -> Result<(), Box<dyn Error>> {
                 Some(dir) => load_profiles(&dir)?,
                 None => pp_profile::built_in_profiles()?,
             };
-            vmm.prepare_warm_profiles(&profiles);
             vmm.prepare_network_pool(&profiles, network_pool_size)?;
-            let router = pp_server::node_router(vmm, auth);
+            let vmm = std::sync::Arc::new(vmm);
+            vmm.prepare_warm_profiles(&profiles)?;
+            let router = pp_server::node_router_shared(vmm, auth);
             notify_node_ready()?;
             axum::serve(listener, router)
                 .with_graceful_shutdown(shutdown())

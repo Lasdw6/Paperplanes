@@ -18,17 +18,30 @@ pub const MAX_FRAME: usize = 2 * 1024 * 1024;
 pub enum Request {
     Health,
     Exec(ExecRequest),
-    Read { path: String },
-    Write { path: String, data: FileData },
-    SetClock { unix_ns: u64 },
+    Read {
+        path: String,
+    },
+    Write {
+        path: String,
+        data: FileData,
+    },
+    SetClock {
+        unix_ns: u64,
+    },
     SyncForSnapshot,
-    InitializeClone { machine_id: String, seed: [u8; 32] },
+    InitializeClone {
+        machine_id: String,
+        seed: [u8; 32],
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        unix_ns: Option<u64>,
+    },
 }
 
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(tag = "status", content = "value", rename_all = "snake_case")]
 pub enum Reply {
     Ok,
+    CloneInitialized,
     Exec(ExecReply),
     File(FileData),
     NotFound,
@@ -118,6 +131,41 @@ pub fn exec_timeout(request: &ExecRequest) -> u32 {
 mod tests {
     use super::*;
     use serde_json::{from_value, json, to_value};
+
+    #[test]
+    fn clone_clock_extension_preserves_legacy_requests_and_replies() {
+        #[derive(Deserialize)]
+        #[serde(tag = "op", rename_all = "snake_case")]
+        enum LegacyRequest {
+            InitializeClone { machine_id: String, seed: [u8; 32] },
+        }
+        let machine_id = "9a75af19f0c94b62a63e879f73242ab3".to_owned();
+        let seed = [7; 32];
+        let legacy = json!({"op": "initialize_clone", "machine_id": machine_id, "seed": seed});
+        assert!(matches!(
+            from_value(legacy).unwrap(),
+            Request::InitializeClone { unix_ns: None, .. }
+        ));
+        let extension = to_value(Request::InitializeClone {
+            machine_id: machine_id.clone(),
+            seed,
+            unix_ns: Some(123),
+        })
+        .unwrap();
+        let LegacyRequest::InitializeClone {
+            machine_id: old_id,
+            seed: old_seed,
+        } = from_value(extension).unwrap();
+        assert_eq!((old_id, old_seed), (machine_id, seed));
+        assert!(matches!(
+            from_value(json!({"status": "ok"})).unwrap(),
+            Reply::Ok
+        ));
+        assert!(matches!(
+            from_value(json!({"status": "clone_initialized"})).unwrap(),
+            Reply::CloneInitialized
+        ));
+    }
 
     #[test]
     fn exec_reply_remains_compatible_with_guests_and_nodes_without_timings() {

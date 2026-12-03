@@ -256,9 +256,14 @@ fn handle(request: Request, accepted: Instant) -> Reply {
         Request::SyncForSnapshot => File::open("/")
             .and_then(|root| syscall_result(unsafe { libc::syncfs(root.as_raw_fd()) }))
             .map(|()| Reply::Ok),
-        Request::InitializeClone { machine_id, seed } => {
-            initialize_clone(&machine_id, seed).map(|()| Reply::Ok)
-        }
+        Request::InitializeClone {
+            machine_id,
+            seed,
+            unix_ns,
+        } => initialize_clone(&machine_id, seed).and_then(|()| match unix_ns {
+            Some(unix_ns) => set_clock(unix_ns).map(|()| Reply::CloneInitialized),
+            None => Ok(Reply::Ok),
+        }),
     };
     result.unwrap_or_else(|error| match error.kind() {
         io::ErrorKind::NotFound => Reply::NotFound,
