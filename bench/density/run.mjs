@@ -1,0 +1,463 @@
+import { randomUUID } from 'node:crypto';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { mkdirSync, writeFileSync, openSync, closeSync } from 'node:fs';
+import { join } from 'node:path';
+import { createInterface } from 'node:readline';
+import { setTimeout as sleep } from 'node:timers/promises';
+import { parseArgs } from 'node:util';
+import { PaperplanesHttpClient } from '../../clients/node/index.js';
+import { summarizeHost, assess, quantiles } from './results.mjs';
+import { workloads } from './workloads.mjs';
+
+const { positionals: [tier], values: options } = parseArgs({
+  allowPositionals: true,
+  options: {
+    host: { type: 'string' }, 'host-script': { type: 'string' },
+    out: { type: 'string' }, profile: { type: 'string' },
+    counts: { type: 'string' }, 'hold-seconds': { type: 'string', default: '300' },
+    'disk-mib-s': { type: 'string' }, 'disk-iops': { type: 'string' },
+    uplink: { type: 'string' }, 'uplink-mbit-s': { type: 'string' },
+    'approve-delete-created': { type: 'boolean' },
+    'cleanup-run': { type: 'string' }, help: { type: 'boolean', short: 'h' },
+  },
+});
+const usage = 'node bench/density/run.mjs idle|small|large --host USER@HOST --host-script /ABS/host.py --out NEW_DIR --approve-delete-created';
+if (options.help) {
+  console.log(usage);
+  process.exit(0);
+}
+const workout = workloads[tier];
+const { PP_BENCH_URL: url, PP_BENCH_OPERATE_TOKEN: operate, PP_BENCH_ADMIN_TOKEN: admin } = process.env;
+if (!url || !operate || !admin || !options['approve-delete-created']) {
+  throw new Error('Supply PP_BENCH_URL, the operate and admin bearers, and human approval via --approve-delete-created.');
+}
+
+const isUuid = (id) => /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(id);
+const runId = options['cleanup-run'] ?? randomUUID();
+if (!isUuid(runId)) throw new Error('Invalid --cleanup-run UUID');
+const report = { run_id: runId, started_at: new Date().toISOString(), tier, baseline_trials: [], steps: [] };
+let client;
+let interrupted = false;
+for (const signal of ['SIGINT', 'SIGTERM']) {
+  process.on(signal, () => {
+    interrupted = true;
+    console.error('Stopping after in-flight calls; preserving results and checking owned VMs.');
+  });
+}
+const assertRunning = () => {
+  if (interrupted) throw new Error('Interrupted by operator');
+};
+
+async function request(method, path = '', body, timeout = 60_000, key) {
+  const response = await client.request('/v0/sandboxes' + path, {
+    method,
+    headers: {
+      Authorization: 'Bearer ' + (method === 'DELETE' ? admin : operate),
+      ...(body && { 'Content-Type': 'application/json' }),
+      ...(key && { 'Idempotency-Key': key }),
+    },
+    body: body && JSON.stringify(body),
+    signal: AbortSignal.timeout(timeout),
+  });
+  if (response.status === 204 || (method === 'DELETE' && response.status === 404)) {
+    await response.body?.cancel();
+    return null;
+  }
+  const data = await response.json().catch((error) => {
+    if (response.ok) throw error;
+    return {};
+  });
+  if (!response.ok) {
+    const failure = new Error(data.error?.message ?? 'HTTP ' + response.status);
+    failure.status = response.status;
+    failure.details = data.error?.details;
+    throw failure;
+  }
+  return data;
+}
+
+async function cleanup(ambiguous = false) {
+  // A canceled create may finish on the server. Check the label again after
+  // a quiet period in that case, and leave a recovery command in the report.
+  const attempts = ambiguous ? 7 : 2;
+  for (let attempt = 0; attempt < attempts; attempt++) {
+    const owned = (await request('GET')).items.filter((vm) => vm.labels?.['bench.density.run'] === runId);
+    const protectedVm = owned.find((vm) => 'ppr.ignore' in vm.labels || !isUuid(vm.id));
+    if (protectedVm) throw new Error('Owned VM is protected or has an invalid ID: ' + protectedVm.id);
+    if (owned.length === 0 && (!ambiguous || attempt === attempts - 1)) return;
+    for (let offset = 0; offset < owned.length; offset += 16) {
+      const deleted = await Promise.allSettled(owned.slice(offset, offset + 16)
+        .map((vm) => request('DELETE', '/' + vm.id)));
+      const failed = deleted.find((result) => result.status === 'rejected');
+      if (failed) throw failed.reason;
+    }
+    if (ambiguous) await sleep(10_000);
+  }
+  if ((await request('GET')).items.some((vm) => vm.labels?.['bench.density.run'] === runId)) {
+    throw new Error('Benchmark VMs remain after cleanup');
+  }
+}
+
+const failureOf = (error, stage) => ({
+  stage, message: error.message, status: error.status, details: error.details,
+  transport_cause: error.cause?.message,
+});
+
+function launchSampler(profile, logPath) {
+  const ssh = spawn('ssh', [
+    '-T', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10',
+    '-o', 'ServerAliveInterval=5', '-o', 'ServerAliveCountMax=2',
+    '--', options.host, 'sudo', '-n', 'python3', '-u', options['host-script'], '--profile', profile,
+  ], { stdio: ['pipe', 'pipe', 'inherit'] });
+  const fd = openSync(logPath, 'wx');
+  let error;
+  let ended = false;
+  let meta;
+  let seq = 0;
+  let stageSamples = [];
+  const notify = new EventTarget();
+  ssh.on('error', (reason) => { error = reason; });
+  ssh.stdin.on('error', (reason) => { error ??= reason; });
+  ssh.once('close', (code) => {
+    ended = true;
+    if (code !== 0) error ??= new Error('Host sampler exited: ' + code);
+    closeSync(fd);
+    notify.dispatchEvent(new Event('sample'));
+  });
+  createInterface({ input: ssh.stdout }).on('line', (line) => {
+    try {
+      const record = JSON.parse(line);
+      if (record.meta) meta = record.meta;
+      else if (record.monotonic_ms !== undefined) {
+        record.seq = ++seq;
+        stageSamples.push(record);
+      }
+      writeFileSync(fd, JSON.stringify(record) + '\n');
+    } catch (reason) {
+      error = reason;
+    }
+    notify.dispatchEvent(new Event('sample'));
+  });
+
+  async function nextSample() {
+    const previous = seq;
+    while (!error && !ended && seq === previous) {
+      await once(notify, 'sample', { signal: AbortSignal.timeout(15_000) });
+    }
+    if (error || ended) throw error ?? new Error('Host telemetry ended');
+    return stageSamples.at(-1);
+  }
+  return {
+    nextSample,
+    meta: () => meta,
+    begin: () => { stageSamples = []; },
+    samples: () => stageSamples,
+    close: async () => {
+      if (!ended) {
+        ssh.stdin.end();
+        try {
+          await once(ssh, 'close', { signal: AbortSignal.timeout(20_000) });
+        } catch {
+          ssh.kill();
+          throw new Error('Host sampler did not exit on EOF');
+        }
+      }
+      if (error) throw error;
+    },
+  };
+}
+
+function recordMetric(vm, name, ms) {
+  (vm.metrics[name] ??= []).push(ms);
+}
+
+async function exec(vm, stage, argv, timeout = 300_000) {
+  assertRunning();
+  const started = performance.now();
+  const result = await request('POST', '/' + vm.id + '/exec', { argv, timeout_ms: timeout }, timeout + 5000);
+  if (result.exit_code !== 0 || result.guest_oom_kills > 0) {
+    throw new Error('guest exec exit ' + result.exit_code + ', OOM ' + (result.guest_oom_kills ?? 0)
+      + ': ' + result.stderr.slice(-1600));
+  }
+  if (stage) recordMetric(vm, stage, performance.now() - started);
+  return result.stdout.trim();
+}
+
+const oomCommand = ['awk', '$1 == "oom_kill" {print $2}', '/proc/vmstat'];
+const guestOom = async (vm) => {
+  const count = await exec(vm, null, oomCommand, 10_000);
+  if (!/^\d+$/.test(count)) throw new Error('Guest oom_kill counter unavailable');
+  return Number(count);
+};
+
+async function runGuest(vm, isFailed) {
+  let stage = 'oom-baseline';
+  try {
+    const oomBefore = await guestOom(vm);
+    stage = 'fixture';
+    if (workout.prepare) await exec(vm, stage, workout.prepare);
+    return async (endAt) => {
+      try {
+        let cycles = 0;
+        let nextIdleProbe = performance.now();
+        do {
+          if (interrupted || isFailed()) break;
+          for (const [name, argv] of workout.phases) {
+            stage = name;
+            await exec(vm, name, argv);
+          }
+          stage = 'exec';
+          const marker = await exec(vm, stage, ['/bin/echo', 'density-ready'], 10_000);
+          if (marker !== 'density-ready') throw new Error('Unexpected probe response');
+          cycles++;
+          if (tier === 'idle') {
+            nextIdleProbe += 5000;
+            await sleep(Math.max(0, Math.min(endAt, nextIdleProbe) - performance.now()));
+          }
+        } while (performance.now() < endAt || cycles < 4);
+        stage = 'oom-check';
+        const oomAfter = await guestOom(vm);
+        if (oomAfter > oomBefore) throw new Error('Guest OOM kill counter increased by ' + (oomAfter - oomBefore));
+      } catch (error) {
+        vm.failure = failureOf(error, stage);
+      }
+    };
+  } catch (error) {
+    vm.failure = failureOf(error, stage);
+    return null;
+  }
+}
+
+const nearestSteps = (physical, vcpu) => [1, 2, 4].map((ratio) => Math.floor(physical / vcpu * ratio));
+function schedule(physical, vcpu, override) {
+  const ratios = nearestSteps(physical, vcpu);
+  const target = ratios[2];
+  const sequence = override ? override.split(',').map(Number)
+    : [2, 4, 8, 16, 32, 48, 64, 96, ...ratios, Math.ceil(target * 1.25)]
+      .filter((n) => n >= 2 && n <= Math.max(2, Math.ceil(target * 1.25)));
+  if (sequence.some((n) => !Number.isSafeInteger(n) || n < 2)) {
+    throw new Error('Step counts must be integers of at least 2');
+  }
+  return [...new Set(sequence)].sort((a, b) => a - b);
+}
+
+const settlingMs = 5000;
+async function trial(sampler, count, label, full, profile, holdMs) {
+  const vms = Array.from({ length: count }, (_, slot) => ({ slot, metrics: {} }));
+  const active = { label, count, vms, windows: {} };
+  sampler.begin();
+  const before = await sampler.nextSample();
+  if (Object.keys(before.vms).length) throw new Error('VM cgroups remain on the dedicated host');
+  active.windows.create = [before.seq];
+  await Promise.all(vms.map(async (vm) => {
+    const started = performance.now();
+    try {
+      const sandbox = await request('POST', '', {
+        profile_id: profile,
+        labels: { 'bench.density.run': runId, 'bench.density.trial': label },
+      }, 180_000, [runId, label, vm.slot].join('-'));
+      if (!isUuid(sandbox.id)) throw new Error('Create response lacks a VM UUID');
+      vm.id = sandbox.id;
+      if (sandbox.state !== 'running') throw new Error('Create returned a VM that is not running');
+      recordMetric(vm, 'create', performance.now() - started);
+    } catch (error) {
+      vm.failure = failureOf(error, 'create');
+    }
+  }));
+  active.windows.create.push((await sampler.nextSample()).seq);
+
+  const isFailed = () => vms.some((vm) => vm.failure);
+  if (full && !isFailed() && !interrupted) {
+    active.windows.setup = [active.windows.create.at(-1)];
+    const guests = await Promise.all(vms.map((vm) => runGuest(vm, isFailed)));
+    active.windows.setup.push((await sampler.nextSample()).seq);
+    if (!isFailed() && !interrupted) {
+      active.windows.hold = [active.windows.setup.at(-1)];
+      const endAt = performance.now() + holdMs;
+      await Promise.all(guests.map((guest) => guest(endAt)));
+      active.windows.hold.push((await sampler.nextSample()).seq);
+    }
+  }
+  const samples = sampler.samples();
+  active.host = summarizeHost(samples, active.windows, vms.map((vm) => vm.id).filter(Boolean),
+    sampler.meta(), report.capacity_reference);
+  return active;
+}
+
+function metricSummary(trials) {
+  const values = {};
+  for (const { vms } of trials) {
+    for (const { metrics } of vms) {
+      for (const [metric, observations] of Object.entries(metrics)) {
+        // Sample uniformly within the hold and give each VM equal weight even
+        // when some finish more cycles. The unabridged data stays in report.json.
+        const selected = observations.length <= 4 ? observations : Array.from({ length: 4 },
+          (_, i) => observations[Math.round(i * (observations.length - 1) / 3)]);
+        (values[metric] ??= []).push(...selected);
+      }
+    }
+  }
+  return Object.fromEntries(Object.entries(values).map(([name, observations]) => [name, quantiles(observations)]));
+}
+
+function summary() {
+  const rows = [
+    '| Trial | N | vCPU:pCPU | Create p50/p95 ms | Exec p50/p95 ms | RSS median MiB/VM | Result |',
+    '| --- | ---: | ---: | ---: | ---: | ---: | --- |',
+  ];
+  const timing = (p) => p ? p.p50.toFixed(2) + ' / ' + p.p95.toFixed(2) : '—';
+  const rss = (row) => row.host.memory_footprint?.per_vm_rss_mib?.p50.toFixed(1) ?? '—';
+  if (report.baseline) {
+    rows.push('| Baseline | 1 | — | ' + timing(report.baseline.create) + ' | ' + timing(report.baseline.exec) + ' | — | single VM |');
+  }
+  for (const row of report.steps) {
+    rows.push('| ' + [row.label, row.count, row.ratio.toFixed(2), timing(row.metrics.create), timing(row.metrics.exec),
+      rss(row), row.reasons.length ? 'degraded (' + row.reasons.join(', ') + ')' : 'pass'].join(' | ') + ' |');
+  }
+  if (report.knee) {
+    rows.push('', 'Highest passing count: ' + report.knee.last_pass
+      + (report.knee.first_fail ? '. First failing count: ' + report.knee.first_fail : ' (lower bound).'),
+    'Binding-resource evidence: ' + (report.knee.evidence.join('; ') || 'undetermined'));
+    for (const cap of report.overcommit) {
+      rows.push('- ' + cap.cap + ':1 target (' + cap.target + ' VMs): ' + cap.status
+        + ', highest measured passing N within cap ' + (cap.last_pass ?? '—'));
+    }
+  }
+  if (report.error) rows.push('', 'Incomplete: ' + report.error.message);
+  return rows.join('\n') + '\n';
+}
+
+async function main() {
+  client = new PaperplanesHttpClient(url);
+  if (options['cleanup-run']) {
+    await cleanup(true);
+    console.log('Verified cleanup for run ' + runId);
+    return;
+  }
+  if (!workout || !options.out || !/^[\w.@:-]+$/.test(options.host ?? '')
+      || !/^\/[\w./-]+$/.test(options['host-script'] ?? '')) throw new Error(usage);
+  const profile = options.profile ?? workout.profile;
+  const holdMs = Number(options['hold-seconds']) * 1000;
+  if (!/^[a-z0-9][a-z0-9-]*$/.test(profile) || !Number.isSafeInteger(holdMs) || holdMs < 20_000) {
+    throw new Error('Use a valid profile ID and at least 20 seconds of hold time');
+  }
+  const out = options.out;
+  report.capacity_reference = {
+    disk_mib_s: Number(options['disk-mib-s'] ?? 0),
+    disk_iops: Number(options['disk-iops'] ?? 0),
+    uplink: options.uplink,
+    uplink_mbit_s: Number(options['uplink-mbit-s'] ?? 0),
+  };
+  if (Object.values(report.capacity_reference).some((v) => typeof v === 'number' && (!Number.isFinite(v) || v < 0))
+      || Boolean(options.uplink) !== Boolean(report.capacity_reference.uplink_mbit_s)) {
+    throw new Error('Use nonnegative capacity references and supply --uplink and --uplink-mbit-s together');
+  }
+  mkdirSync(out);
+  report.hold_ms = holdMs;
+  report.cleanup = 'node bench/density/run.mjs --cleanup-run ' + runId + ' --approve-delete-created';
+  const save = () => {
+    writeFileSync(join(out, 'report.json'), JSON.stringify(report, null, 2) + '\n');
+    writeFileSync(join(out, 'summary.md'), summary());
+  };
+  save();
+  console.error('Density run ' + runId + ' (' + tier + '); recording to ' + out);
+
+  let sampler;
+  let needsCleanup = false;
+  try {
+    if ((await request('GET')).items.length) throw new Error('Runtime API must start with an empty dedicated fleet');
+    sampler = launchSampler(profile, join(out, 'host.jsonl'));
+    await sampler.nextSample();
+    report.host = sampler.meta();
+    const { resources, start, lifecycle } = report.host.profile;
+    if (resources.vcpu !== workout.vcpu || resources.memory_mb !== workout.memory
+        || start.mode !== workout.mode || lifecycle.mode !== 'delete') {
+      throw new Error('Installed profile does not match the tier allocation, start mode and delete lifecycle');
+    }
+    // Includes the physical-core targets even when admission is expected to
+    // stop the sweep sooner. Repeat on a different host for a higher reachable ratio.
+    const physical = report.host.cpu.physical;
+    report.counts = schedule(physical, workout.vcpu, options.counts);
+
+    async function measure(count, label, full, target) {
+      assertRunning();
+      needsCleanup = true;
+      const step = await trial(sampler, count, label, full, profile, holdMs);
+      step.metrics = metricSummary([step]);
+      step.ratio = count * workout.vcpu / physical;
+      target.push(step);
+      step.reasons = [];
+      step.reasons = assess(step, report.baseline, full ? workout.metrics : ['create']);
+      save();
+      const ambiguous = step.vms.some(({ failure }) => failure?.stage === 'create' && failure.status === undefined);
+      await cleanup(ambiguous);
+      needsCleanup = false;
+      console.error(label + ': N=' + count + ' ' + (step.reasons.join(', ') || 'pass'));
+      await sleep(settlingMs);
+      return step;
+    }
+
+    for (let i = 1; i <= 20; i++) {
+      const baseline = await measure(1, 'baseline-' + i, i <= 5, report.baseline_trials);
+      if (baseline.reasons.length) throw new Error('Single-VM baseline failed: ' + baseline.reasons.join(', '));
+    }
+    report.baseline = metricSummary(report.baseline_trials);
+    let pass = 1;
+    let fail;
+    for (const count of report.counts) {
+      const step = await measure(count, 'sweep-' + count, true, report.steps);
+      if (step.reasons.length) {
+        fail = step;
+        break;
+      }
+      pass = count;
+    }
+    while (fail && fail.count - pass > 1) {
+      const count = Math.floor((fail.count + pass) / 2);
+      const step = await measure(count, 'refine-' + count, true, report.steps);
+      if (step.reasons.length) fail = step;
+      else pass = count;
+    }
+    assertRunning();
+    report.knee = { last_pass: pass, first_fail: fail?.count ?? null, evidence: fail?.evidence ?? [] };
+    report.overcommit = nearestSteps(physical, workout.vcpu).map((target, i) => ({
+      cap: 2 ** i, target,
+      status: target < 1 ? 'one VM exceeds cap'
+        : target === 1 || report.steps.some((step) => step.count === target && !step.reasons.length) ? 'tested and passed'
+        : target === fail?.count ? 'tested and degraded'
+        : fail && target > fail.count ? 'above first degradation'
+        : 'target untested',
+      last_pass: Math.max(0, ...(target >= 1 ? [1] : []),
+        ...report.steps.filter((s) => s.count <= target && !s.reasons.length).map((s) => s.count)) || null,
+    }));
+  } catch (error) {
+    report.error = failureOf(error, 'controller');
+    throw error;
+  } finally {
+    try {
+      if (needsCleanup) await cleanup(true);
+    } catch (error) {
+      report.cleanup_error = failureOf(error, 'cleanup');
+      console.error(report.cleanup);
+      throw error;
+    } finally {
+      try {
+        await sampler?.close();
+      } catch (error) {
+        report.error ??= failureOf(error, 'telemetry');
+        throw error;
+      } finally {
+        report.completed_at = new Date().toISOString();
+        save();
+      }
+    }
+  }
+  console.log(summary());
+}
+
+try {
+  await main();
+} finally {
+  await client?.close();
+}

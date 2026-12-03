@@ -1,0 +1,222 @@
+#!/usr/bin/env python3
+"""Stream Linux host samples over the runner's SSH session. Read-only."""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import select
+import subprocess
+import sys
+import time
+
+CGROUP = Path("/sys/fs/cgroup/paperplanes-vms")
+SERVICES = ("paperplanes-node", "paperplanes-server")
+UUID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
+
+
+def read(path):
+    try:
+        return Path(path).read_text()
+    except (FileNotFoundError, ProcessLookupError, PermissionError):
+        return None
+
+
+def command(*args):
+    return subprocess.check_output(args, text=True, timeout=10).strip()
+
+
+def values(path, keys):
+    content = read(path)
+    if content is None:
+        return None
+    result = {}
+    for line in content.splitlines():
+        name, *fields = line.split()
+        name = name.rstrip(":")
+        if name in keys:
+            result[name] = int(fields[0])
+    return result
+
+
+def pressure(path):
+    content = read(path)
+    if content is None:
+        return None
+    return {line[0]: int(line[-1].split("=")[1])
+            for line in (row.split() for row in content.splitlines())}
+
+
+def counters(group):
+    return {
+        "cpu": values(group / "cpu.stat",
+                      {"usage_usec", "user_usec", "system_usec", "nr_periods",
+                       "nr_throttled", "throttled_usec"}),
+        "cpu_max": read(group / "cpu.max"),
+        "mem_events": values(group / "memory.events", {"high", "max", "oom", "oom_kill"}),
+        "mem_current": int(read(group / "memory.current") or 0),
+        "mem_stat": values(group / "memory.stat",
+                           {"anon", "file", "kernel", "file_dirty", "file_writeback",
+                            "pgfault", "pgmajfault", "pgscan_direct"}),
+        "io": read(group / "io.stat"),
+        "io_max": read(group / "io.max"),
+        "io_psi_us": pressure(group / "io.pressure"),
+    }
+
+
+def sandboxes():
+    result = {}
+    for group in sorted(CGROUP.iterdir()):
+        if not UUID.fullmatch(group.name):
+            continue
+        pids = (read(group / "cgroup.procs") or "").split()
+        rss = []
+        for pid in pids:
+            record = values(f"/proc/{pid}/status", {"VmRSS", "RssAnon", "RssFile", "RssShmem"})
+            if record and "VmRSS" in record:
+                rss.append(record)
+        if rss:
+            result[group.name] = {
+                **counters(group),
+                "rss_kib": {k: sum(p.get(k, 0) for p in rss)
+                            for k in ("VmRSS", "RssAnon", "RssFile", "RssShmem")},
+            }
+    return result
+
+
+def config_for(service):
+    pid = int(command("systemctl", "show", "-p", "MainPID", "--value", service))
+    if not pid:
+        raise RuntimeError(f"{service} is not running")
+    argv = (read(f"/proc/{pid}/cmdline") or "").rstrip("\0").split("\0")
+    env = (read(f"/proc/{pid}/environ") or "").split("\0")
+    flags = {}
+    for i, arg in enumerate(argv):
+        name, _, inline = arg.partition("=")
+        if name in {"--max-sandboxes", "--sandbox-dir", "--memory-reserve-mib",
+                    "--disk-reserve-mib", "--network-pool-size", "--network-setup-concurrency",
+                    "--profiles-dir"}:
+            flags[name] = inline or argv[i + 1]
+    with Path(f"/proc/{pid}/exe").open("rb") as binary:
+        digest = hashlib.file_digest(binary, "sha256").hexdigest()
+    return {"pid": pid, "flags": flags, "sha256": digest,
+            "disk_env": dict(item.split("=", 1) for item in env
+                             if item.startswith("PP_NODE_DISK_") and "=" in item)}
+
+
+def cpu_topology():
+    online = set()
+    cores = set()
+    for row in command("lscpu", "-p=CPU,CORE,SOCKET,ONLINE").splitlines():
+        if row.startswith("#"):
+            continue
+        cpu, core, socket, enabled = row.split(",")
+        if enabled == "Y":
+            online.add(cpu)
+            cores.add((socket, core))
+    if not online or any("" in core for core in cores):
+        raise RuntimeError("Cannot determine online physical cores with lscpu")
+    return {"logical": len(online), "physical": len(cores), "lscpu": command("lscpu")}
+
+
+def disk_stats(device):
+    for line in Path("/proc/diskstats").read_text().splitlines():
+        major, minor, _, *stats = line.split()
+        if f"{major}:{minor}" == device:
+            return [int(field) for field in stats]
+    raise RuntimeError(f"No /proc/diskstats row for {device}")
+
+
+def sample(config, storage, device):
+    stat = Path("/proc/stat").read_text().splitlines()
+    cpu = [int(field) for field in stat[0].split()[1:9]]
+    fds = {}
+    for service, data in config.items():
+        process = Path(f"/proc/{data['pid']}")
+        if not process.exists():
+            raise RuntimeError(f"{service} exited during sampling")
+        fds[service] = sum(1 for _ in (process / "fd").iterdir())
+    statfs = os.statvfs(storage)
+    net = {}
+    for row in Path("/proc/net/dev").read_text().splitlines()[2:]:
+        name, data = row.split(":")
+        net[name.strip()] = [int(field) for field in data.split()]
+    return {
+        "monotonic_ms": time.monotonic_ns() // 1_000_000,
+        "unix_ms": time.time_ns() // 1_000_000,
+        "psi_us": {key: pressure(f"/proc/pressure/{key}") for key in ("cpu", "memory", "io")},
+        "cpu_ticks": cpu,
+        "runnable": int(next(row.split()[1] for row in stat if row.startswith("procs_running "))),
+        "memory_kib": values("/proc/meminfo", {"MemTotal", "MemAvailable", "SwapTotal", "SwapFree"}),
+        "vmstat": values("/proc/vmstat", {"oom_kill", "pgscan_direct", "pswpin", "pswpout"}),
+        "diskstats": disk_stats(device),
+        "disk_available_bytes": statfs.f_bavail * statfs.f_frsize,
+        "network": net,
+        "tcp": read("/proc/net/snmp"),
+        "file_nr": [int(n) for n in Path("/proc/sys/fs/file-nr").read_text().split()],
+        "service_fds": fds,
+        "netns": sorted(p.name for p in Path("/run/netns").glob("*")),
+        "parent_cgroup": counters(CGROUP),
+        "vms": sandboxes(),
+    }
+
+
+def emit(obj):
+    print(json.dumps(obj, separators=(",", ":")), flush=True)
+
+
+def journal(since):
+    # Capture the shipped timing/counter targets when logging already emits them.
+    # Use the same service selection and plain messages as bench/burst-create.
+    args = ["journalctl", "--since", f"@{since}", "--no-pager", "-o", "cat",
+            "-g", "pp_(create|exec|exec_stats)|host capacity|network pool|sandbox capacity"]
+    for service in SERVICES:
+        args.extend(["-u", service])
+    with subprocess.Popen(args, text=True, stdout=subprocess.PIPE) as process:
+        for line in process.stdout:
+            emit({"journal": re.sub(r"\x1b\[[0-9;]*m", "", line.rstrip())})
+        if process.wait() not in (0, 1):
+            raise RuntimeError("journalctl failed")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--profile", required=True)
+    parser.add_argument("--interval", type=float, default=2)
+    args = parser.parse_args()
+    if not re.fullmatch(r"[a-z0-9][a-z0-9-]*", args.profile) or args.interval <= 0:
+        parser.error("invalid profile name or interval")
+    if not Path("/dev/kvm").exists():
+        parser.error("/dev/kvm is unavailable")
+    if not CGROUP.exists() or any(not pressure(f"/proc/pressure/{r}") for r in ("cpu", "memory", "io")):
+        parser.error("Linux PSI and Paperplanes cgroup v2 are required")
+    config = {service: config_for(service) for service in SERVICES}
+    node = config["paperplanes-node"]
+    storage = Path(node["flags"]["--sandbox-dir"])
+    profile_path = Path(node["flags"]["--profiles-dir"], f"{args.profile}.json")
+    profile = json.loads(profile_path.read_text())
+    device = command("findmnt", "-n", "-o", "MAJ:MIN", "-T", str(storage))
+    since = int(time.time())
+    service_limits = {service: command("systemctl", "show", "-p", "LimitNOFILE", "--value", service)
+                      for service in SERVICES}
+    emit({"meta": {
+        "host": command("hostname"), "kernel": command("uname", "-r"),
+        "cpu": cpu_topology(), "services": config, "profile": profile,
+        "mount": command("findmnt", "-n", "-o", "SOURCE,FSTYPE,OPTIONS", "-T", str(storage)),
+        "block_major_minor": device, "interval_s": args.interval, "service_fd_limits": service_limits,
+    }})
+    while True:
+        start = time.monotonic()
+        emit(sample(config, storage, device))
+        remaining = max(0, args.interval - (time.monotonic() - start))
+        if select.select([sys.stdin], [], [], remaining)[0] and not sys.stdin.readline():
+            break
+    journal(since)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except BrokenPipeError:
+        sys.exit(1)
