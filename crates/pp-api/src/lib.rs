@@ -98,6 +98,26 @@ pub struct ExecResult {
 }
 
 #[derive(Debug, Deserialize, Serialize, ToSchema)]
+pub struct CreateAndExecRequest {
+    pub sandbox: CreateSandbox,
+    pub exec: ExecRequest,
+}
+
+#[derive(Debug, Deserialize, Serialize, ToSchema)]
+pub struct CreateAndExecResult {
+    pub sandbox: Sandbox,
+    pub exec: InitialExec,
+}
+
+#[derive(Debug, Deserialize, Serialize, ToSchema)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum InitialExec {
+    Completed { result: ExecResult },
+    Failed { error: ApiError },
+    Replay,
+}
+
+#[derive(Debug, Deserialize, Serialize, ToSchema)]
 pub struct ErrorEnvelope {
     pub error: ApiError,
 }

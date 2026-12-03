@@ -7,6 +7,7 @@ use pp_profile::Profile;
 use rusqlite::{
     Connection, OpenFlags, OptionalExtension, Params, Row, TransactionBehavior, params, types::Type,
 };
+use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -44,7 +45,7 @@ pub enum StoreError {
 }
 
 pub enum Reservation {
-    New { commit: Duration },
+    New,
     Existing(ExistingReservation),
 }
 
@@ -54,16 +55,36 @@ pub enum ExistingReservation {
     KeyConflict,
 }
 
-pub struct PreparedReservation<'a> {
-    sandbox: &'a Sandbox,
+pub enum ReservationWrite<'a> {
+    Reserve {
+        request: &'a PreparedReservation,
+        key: Option<&'a str>,
+        max_per_node: u32,
+        max_sandboxes: u32,
+    },
+    Ready(Uuid),
+}
+
+pub enum ReservationWriteResult {
+    Reserve(Reservation),
+    Ready,
+}
+
+pub struct CommittedReservations {
+    pub results: Vec<Result<ReservationWriteResult, StoreError>>,
+    pub commit: Duration,
+}
+
+pub struct PreparedReservation {
+    sandbox: Sandbox,
     labels: String,
     timestamp: i64,
 }
 
-impl<'a> PreparedReservation<'a> {
-    pub fn new(sandbox: &'a Sandbox) -> Result<Self, StoreError> {
+impl PreparedReservation {
+    pub fn new(sandbox: &Sandbox) -> Result<Self, StoreError> {
         Ok(Self {
-            sandbox,
+            sandbox: sandbox.clone(),
             labels: serde_json::to_string(&sandbox.labels)?,
             timestamp: i64::try_from(sandbox.created_at_ms).map_err(|_| StoreError::Timestamp)?,
         })
@@ -256,7 +277,7 @@ impl Store {
 
     pub fn idempotent_reservation(
         &self,
-        request: &PreparedReservation<'_>,
+        request: &PreparedReservation,
         key: &str,
     ) -> Result<Option<ExistingReservation>, StoreError> {
         idempotent_reservation(&self.db, &self.account_id, request, key)
@@ -264,92 +285,66 @@ impl Store {
 
     pub fn reserve_sandbox(
         &mut self,
-        request: &PreparedReservation<'_>,
+        request: &PreparedReservation,
         key: Option<&str>,
         max_per_node: u32,
         max_sandboxes: u32,
     ) -> Result<Reservation, StoreError> {
-        let sandbox = request.sandbox;
+        let batch = self.write_reservations([ReservationWrite::Reserve {
+            request,
+            key,
+            max_per_node,
+            max_sandboxes,
+        }])?;
+        match batch
+            .results
+            .into_iter()
+            .next()
+            .expect("one write result")?
+        {
+            ReservationWriteResult::Reserve(reservation) => Ok(reservation),
+            ReservationWriteResult::Ready => unreachable!("expected a reservation"),
+        }
+    }
+
+    /// Applies a batch in order. Only capacity and missing-row errors are local
+    /// to a request. Unexpected SQLite errors roll back the entire transaction.
+    pub fn write_reservations<'a>(
+        &mut self,
+        writes: impl IntoIterator<Item = ReservationWrite<'a>>,
+    ) -> Result<CommittedReservations, StoreError> {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        // The read connection may have missed a concurrent claim. Check
-        // again under the same transaction as capacity and the insert.
-        if let Some(key) = key
-            && let Some(previous) = idempotent_reservation(&tx, &self.account_id, request, key)?
-        {
-            return Ok(Reservation::Existing(previous));
+        let mut counts = AdmissionCounts::default();
+        let mut results = Vec::new();
+        for write in writes {
+            let result = match write {
+                ReservationWrite::Reserve { request, key, max_per_node, max_sandboxes } => {
+                    match reserve(&tx, &self.account_id, &mut counts, request, key, max_per_node, max_sandboxes) {
+                        Ok(reservation) => Ok(ReservationWriteResult::Reserve(reservation)),
+                        Err(error @ StoreError::Capacity(_)) => Err(error),
+                        Err(error) => return Err(error),
+                    }
+                }
+                ReservationWrite::Ready(id) => {
+                    if tx.prepare_cached(
+                        "UPDATE sandboxes SET ready = 1 WHERE account_id = ?1 AND id = ?2 AND ready = 0",
+                    )?.execute(params![self.account_id, id])? == 0 {
+                        Err(StoreError::SandboxMissing(id))
+                    } else {
+                        Ok(ReservationWriteResult::Ready)
+                    }
+                }
+            };
+            results.push(result);
         }
-
-        // Both counts use the capacity index and include pending reservations.
-        // The server cap counts every account in this database.
-        let (total, on_node): (u32, u32) = tx
-            .prepare_cached(
-                "SELECT
-                    (SELECT count(*) FROM sandboxes WHERE deleted = 0),
-                    (SELECT count(*) FROM sandboxes
-                     WHERE deleted = 0 AND account_id = ?1 AND node_id = ?2 AND profile_id = ?3)",
-            )?
-            .query_row(
-                params![self.account_id, sandbox.node_id, sandbox.profile_id],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )?;
-        let capacity = if total >= max_sandboxes {
-            Some(CapacityDetails {
-                scope: CapacityScope::Server,
-                limit: max_sandboxes,
-                current: total,
-            })
-        } else if on_node >= max_per_node {
-            Some(CapacityDetails {
-                scope: CapacityScope::Profile,
-                limit: max_per_node,
-                current: on_node,
-            })
-        } else {
-            None
-        };
-        if let Some(details) = capacity {
-            return Err(StoreError::Capacity(details));
-        }
-        if let Some(key) = key {
-            // Only reclaim this key here. Maintenance sweeps other expired keys.
-            tx.prepare_cached(
-                "UPDATE sandboxes SET idempotency_key = NULL
-                 WHERE account_id = ?1 AND idempotency_key = ?2 AND created_at_ms <= ?3",
-            )?
-            .execute(params![self.account_id, key, request.key_cutoff()])?;
-        }
-        tx.prepare_cached(
-            "INSERT INTO sandboxes (
-                account_id, id, profile_id, template_id, node_id, state, labels, created_at_ms,
-                idempotency_key, ready
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0)",
-        )?
-        .execute(params![
-            self.account_id,
-            sandbox.id,
-            sandbox.profile_id,
-            sandbox.template_id,
-            sandbox.node_id,
-            sandbox_state_name(sandbox.state),
-            request.labels,
-            request.timestamp,
-            key,
-        ])?;
         let started = Instant::now();
         tx.commit()?;
-        Ok(Reservation::New {
+        Ok(CommittedReservations {
+            results,
             commit: started.elapsed(),
         })
-    }
-
-    pub fn finish_reservation(&self, id: Uuid) -> Result<(), StoreError> {
-        self.update_sandbox(
-            id,
-            "UPDATE sandboxes SET ready = 1 WHERE account_id = ?1 AND id = ?2 AND ready = 0",
-            params![self.account_id, id],
-        )
     }
 
     /// Reads a claim and its readiness, including completed claims later deleted.
@@ -452,10 +447,100 @@ impl Store {
     }
 }
 
+#[derive(Default)]
+struct AdmissionCounts<'a> {
+    total: Option<u32>,
+    per_profile: HashMap<(&'a str, &'a str), u32>,
+}
+
+fn reserve<'a>(
+    db: &Connection,
+    account_id: &str,
+    counts: &mut AdmissionCounts<'a>,
+    request: &'a PreparedReservation,
+    key: Option<&str>,
+    max_per_node: u32,
+    max_sandboxes: u32,
+) -> Result<Reservation, StoreError> {
+    if let Some(key) = key
+        && let Some(previous) = idempotent_reservation(db, account_id, request, key)?
+    {
+        return Ok(Reservation::Existing(previous));
+    }
+
+    // Counts are scoped to the transaction and include pending reservations.
+    // The server limit counts every account in the database.
+    let total = match &mut counts.total {
+        Some(total) => total,
+        slot @ None => slot.insert(
+            db.prepare_cached("SELECT count(*) FROM sandboxes WHERE deleted = 0")?
+                .query_row([], |row| row.get(0))?,
+        ),
+    };
+    if *total >= max_sandboxes {
+        return Err(StoreError::Capacity(CapacityDetails {
+            scope: CapacityScope::Server,
+            limit: max_sandboxes,
+            current: *total,
+        }));
+    }
+    let sandbox = &request.sandbox;
+    let on_node = match counts
+        .per_profile
+        .entry((&sandbox.node_id, &sandbox.profile_id))
+    {
+        std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+        std::collections::hash_map::Entry::Vacant(entry) => entry.insert(
+            db.prepare_cached(
+                "SELECT count(*) FROM sandboxes
+             WHERE deleted = 0 AND account_id = ?1 AND node_id = ?2 AND profile_id = ?3",
+            )?
+            .query_row(
+                params![account_id, sandbox.node_id, sandbox.profile_id],
+                |row| row.get(0),
+            )?,
+        ),
+    };
+    if *on_node >= max_per_node {
+        return Err(StoreError::Capacity(CapacityDetails {
+            scope: CapacityScope::Profile,
+            limit: max_per_node,
+            current: *on_node,
+        }));
+    }
+    if let Some(key) = key {
+        db.prepare_cached(
+            "UPDATE sandboxes SET idempotency_key = NULL
+             WHERE account_id = ?1 AND idempotency_key = ?2 AND created_at_ms <= ?3",
+        )?
+        .execute(params![account_id, key, request.key_cutoff()])?;
+    }
+    db.prepare_cached(
+        "INSERT INTO sandboxes (
+            account_id, id, profile_id, template_id, node_id, state, labels, created_at_ms,
+            idempotency_key, ready
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0)",
+    )?
+    .execute(params![
+        account_id,
+        sandbox.id,
+        sandbox.profile_id,
+        sandbox.template_id,
+        sandbox.node_id,
+        sandbox_state_name(sandbox.state),
+        request.labels,
+        request.timestamp,
+        key,
+    ])?;
+    *total += 1;
+    *on_node += 1;
+    Ok(Reservation::New)
+}
+
 fn idempotent_reservation(
     db: &Connection,
     account_id: &str,
-    request: &PreparedReservation<'_>,
+    request: &PreparedReservation,
     key: &str,
 ) -> Result<Option<ExistingReservation>, StoreError> {
     let previous = db
@@ -577,6 +662,80 @@ mod tests {
     }
 
     #[test]
+    fn failed_batch_rolls_back_other_reservations_and_readiness() {
+        let mut store = Store::in_memory("rollback").unwrap();
+        let profiles = pp_profile::built_in_profiles().unwrap();
+        let node = Node {
+            id: "node".into(),
+            protocol_version: pp_api::NODE_PROTOCOL_VERSION.into(),
+            state: NodeState::Ready,
+        };
+        store.register_catalog(&profiles, &node).unwrap();
+        let sandbox = Sandbox {
+            id: Uuid::new_v4(),
+            profile_id: "agent".into(),
+            template_id: "agent".into(),
+            node_id: node.id,
+            state: SandboxState::Running,
+            labels: Default::default(),
+            created_at_ms: IDEMPOTENCY_TTL_MS,
+        };
+        let reserve = |request, key| ReservationWrite::Reserve {
+            request,
+            key,
+            max_per_node: 3,
+            max_sandboxes: 3,
+        };
+        store
+            .reserve_sandbox(&PreparedReservation::new(&sandbox).unwrap(), None, 3, 3)
+            .unwrap();
+        store
+            .db
+            .execute_batch(
+                "CREATE TRIGGER fail_reservation BEFORE INSERT ON sandboxes
+             WHEN NEW.idempotency_key = 'fail'
+             BEGIN SELECT RAISE(ABORT, 'injected write failure'); END;",
+            )
+            .unwrap();
+        let new = Sandbox {
+            id: Uuid::new_v4(),
+            ..sandbox.clone()
+        };
+        let failed = Sandbox {
+            id: Uuid::new_v4(),
+            ..sandbox.clone()
+        };
+        let prepared_new = PreparedReservation::new(&new).unwrap();
+        let prepared_failed = PreparedReservation::new(&failed).unwrap();
+        assert!(matches!(
+            store.write_reservations([
+                ReservationWrite::Ready(sandbox.id),
+                reserve(&prepared_new, Some("retry")),
+                reserve(&prepared_failed, Some("fail")),
+            ]),
+            Err(StoreError::Sqlite(_))
+        ));
+        assert_eq!(
+            store.reservation_result(sandbox.id).unwrap(),
+            Some((sandbox.clone(), false))
+        );
+        assert!(store.reservation_result(new.id).unwrap().is_none());
+        let results = store
+            .write_reservations([
+                ReservationWrite::Ready(sandbox.id),
+                reserve(&prepared_new, Some("retry")),
+                reserve(&prepared_failed, Some("retry")),
+            ])
+            .unwrap()
+            .results;
+        assert!(matches!(results.as_slice(), [
+            Ok(ReservationWriteResult::Ready),
+            Ok(ReservationWriteResult::Reserve(Reservation::New)),
+            Ok(ReservationWriteResult::Reserve(Reservation::Existing(ExistingReservation::Pending(id)))),
+        ] if *id == new.id));
+    }
+
+    #[test]
     fn idempotency_key_replays_including_deleted_rows_until_24_hours() {
         let mut store = Store::in_memory("ttl").unwrap();
         let profile = pp_profile::built_in_profiles().unwrap().remove(0);
@@ -603,11 +762,15 @@ mod tests {
                 10,
             )
         };
+        assert!(matches!(reserve(&original).unwrap(), Reservation::New));
         assert!(matches!(
-            reserve(&original).unwrap(),
-            Reservation::New { .. }
+            store
+                .write_reservations([ReservationWrite::Ready(original.id)])
+                .unwrap()
+                .results
+                .as_slice(),
+            [Ok(ReservationWriteResult::Ready)]
         ));
-        store.finish_reservation(original.id).unwrap();
         store.mark_sandbox_deleted(original.id).unwrap();
         let mut retry = Sandbox {
             id: Uuid::new_v4(),
@@ -628,7 +791,7 @@ mod tests {
                     10
                 )
                 .unwrap(),
-            Reservation::New { .. }
+            Reservation::New
         ));
     }
 }

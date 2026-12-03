@@ -3,15 +3,18 @@
 mod auth;
 mod guest_slots;
 mod http_error;
+mod http_timing;
 mod node;
+mod reservation_writer;
 mod runtime;
 
 pub use auth::{InvalidToken, RuntimeToken};
+pub use http_timing::serve_api;
 pub use node::{NodeClient, node_router};
 pub use runtime::RuntimeError;
 
 use axum::{
-    Json, Router,
+    Extension, Json, Router,
     body::Bytes,
     extract::{
         DefaultBodyLimit, FromRequestParts, Path, Query, State,
@@ -19,13 +22,15 @@ use axum::{
     },
     http::{HeaderMap, StatusCode, header, request::Parts},
     middleware,
+    response::{IntoResponse, Response},
     routing::{get, post},
 };
 use guest_slots::GuestSlots;
 use http_error::HttpError;
+use http_timing::RequestTiming;
 use pp_api::{
-    CreateSandbox, ErrorCode, ExecRequest, ExecResult, Health, HealthStatus, List, Node,
-    ProfileInfo, Sandbox, SandboxState, Template,
+    CreateAndExecRequest, CreateAndExecResult, CreateSandbox, ErrorCode, ExecRequest, ExecResult,
+    Health, HealthStatus, InitialExec, List, Node, ProfileInfo, Sandbox, SandboxState, Template,
 };
 use pp_guest::{FileData, MAX_FILE_BYTES, Reply, Request as GuestRequest};
 use pp_profile::Profile;
@@ -93,7 +98,7 @@ impl AppState {
         self,
         request: CreateSandbox,
         key: Option<String>,
-    ) -> Result<Sandbox, HttpError> {
+    ) -> Result<(Sandbox, bool), HttpError> {
         let started = Instant::now();
         let request = Arc::new(request);
         // Subscribe before claiming so a fast completion cannot be missed.
@@ -109,10 +114,11 @@ impl AppState {
                 })
                 .await?;
             match outcome {
-                CreateOutcome::Ready(sandbox) => return Ok(sandbox),
+                CreateOutcome::Ready(sandbox) => return Ok((sandbox, true)),
+                CreateOutcome::Replay(sandbox) => return Ok((sandbox, false)),
                 CreateOutcome::Pending(id) => {
                     if let Some(sandbox) = self.wait_for_reservation(id, &mut events).await? {
-                        return Ok(sandbox);
+                        return Ok((sandbox, false));
                     }
                     // A failed create released its claim. Reserve again atomically.
                 }
@@ -133,7 +139,9 @@ impl AppState {
                     .run(move |runtime| runtime.reservation_result(id))
                     .await?
                 {
-                    Some(CreateOutcome::Ready(sandbox)) => return Ok(Some(sandbox)),
+                    Some(CreateOutcome::Ready(sandbox) | CreateOutcome::Replay(sandbox)) => {
+                        return Ok(Some(sandbox));
+                    }
                     None => return Ok(None),
                     Some(CreateOutcome::Pending(_)) => {
                         events.changed().await.map_err(HttpError::internal)?;
@@ -216,6 +224,7 @@ pub fn server_router(
     }
     let api = Router::new()
         .route("/v0/sandboxes", post(create_sandbox).get(list_sandboxes))
+        .route("/v0/sandboxes/create-and-exec", post(create_and_exec))
         .route(
             "/v0/sandboxes/{sandbox_id}",
             get(get_sandbox).delete(delete_sandbox),
@@ -238,7 +247,9 @@ pub fn server_router(
         .method_not_allowed_fallback(method_not_allowed)
         .route_layer(middleware::from_fn_with_state(token, auth::require_bearer))
         .with_state(state);
-    Ok(health_router().merge(api))
+    Ok(health_router()
+        .merge(api)
+        .layer(middleware::from_fn(http_timing::measure)))
 }
 
 async fn health() -> Json<Health> {
@@ -261,13 +272,50 @@ async fn method_not_allowed() -> HttpError {
 
 async fn create_sandbox(
     State(state): State<AppState>,
+    Extension(timing): Extension<RequestTiming>,
     headers: HeaderMap,
     request: Result<Json<CreateSandbox>, JsonRejection>,
-) -> Result<(StatusCode, Json<Sandbox>), HttpError> {
+) -> Result<Response, HttpError> {
+    let handler = Instant::now();
     let Json(request) = request.map_err(|_| HttpError::bad_request("invalid create payload"))?;
     let key = idempotency_key(&headers)?;
-    let sandbox = state.create(request, key).await?;
-    Ok((StatusCode::CREATED, Json(sandbox)))
+    let (sandbox, _) = state.create(request, key).await?;
+    let id = sandbox.id;
+    let serialize = Instant::now();
+    let response = (StatusCode::CREATED, Json(sandbox)).into_response();
+    Ok(timing.response(id, "create", handler, serialize, response))
+}
+
+async fn create_and_exec(
+    State(state): State<AppState>,
+    Extension(timing): Extension<RequestTiming>,
+    headers: HeaderMap,
+    request: Result<Json<CreateAndExecRequest>, JsonRejection>,
+) -> Result<Response, HttpError> {
+    let handler = Instant::now();
+    let Json(request) =
+        request.map_err(|_| HttpError::bad_request("invalid create-and-exec payload"))?;
+    let key = idempotency_key(&headers)?;
+    validate_exec(&request.exec)?;
+    let (sandbox, fresh) = state.clone().create(request.sandbox, key).await?;
+    let id = sandbox.id;
+    let exec = if fresh {
+        match run_exec(state, id, request.exec).await {
+            Ok(result) => InitialExec::Completed { result },
+            Err(error) => InitialExec::Failed {
+                error: error.api_error(),
+            },
+        }
+    } else {
+        InitialExec::Replay
+    };
+    let serialize = Instant::now();
+    let response = (
+        StatusCode::CREATED,
+        Json(CreateAndExecResult { sandbox, exec }),
+    )
+        .into_response();
+    Ok(timing.response(id, "create_and_exec", handler, serialize, response))
 }
 
 fn idempotency_key(headers: &HeaderMap) -> Result<Option<String>, HttpError> {
@@ -330,10 +378,20 @@ async fn delete_sandbox(
 
 async fn exec(
     State(state): State<AppState>,
+    Extension(timing): Extension<RequestTiming>,
     ApiPath(id): ApiPath<Uuid>,
     request: Result<Json<ExecRequest>, JsonRejection>,
-) -> Result<Json<ExecResult>, HttpError> {
+) -> Result<Response, HttpError> {
+    let handler = Instant::now();
     let Json(request) = request.map_err(|_| HttpError::bad_request("invalid exec payload"))?;
+    validate_exec(&request)?;
+    let result = run_exec(state, id, request).await;
+    let serialize = Instant::now();
+    let response = result.map(Json).into_response();
+    Ok(timing.response(id, "exec", handler, serialize, response))
+}
+
+fn validate_exec(request: &ExecRequest) -> Result<(), HttpError> {
     if request
         .argv
         .first()
@@ -343,8 +401,16 @@ async fn exec(
     {
         return Err(HttpError::bad_request("invalid argv or timeout_ms"));
     }
+    Ok(())
+}
+
+async fn run_exec(
+    state: AppState,
+    id: Uuid,
+    request: ExecRequest,
+) -> Result<ExecResult, HttpError> {
     match state.guest(id, GuestRequest::Exec(request)).await? {
-        Reply::Exec(reply) => Ok(Json(reply.result)),
+        Reply::Exec(reply) => Ok(reply.result),
         _ => Err(HttpError::internal("unexpected guest exec response")),
     }
 }

@@ -5,6 +5,8 @@ use std::{
 };
 use uuid::Uuid;
 
+pub(crate) const MAX_GUEST_WORKERS: usize = 128;
+
 /// Keeps guest work below Tokio's blocking pool capacity and allows one operation per VM.
 #[derive(Default)]
 pub(crate) struct GuestSlots(Mutex<HashSet<Uuid>>);
@@ -15,7 +17,7 @@ impl GuestSlots {
             .0
             .lock()
             .map_err(|_| VmmError::Driver("guest slot lock was poisoned".into()))?;
-        if active.len() >= 128 || !active.insert(id) {
+        if active.len() >= MAX_GUEST_WORKERS || !active.insert(id) {
             return Err(VmmError::GuestBusy);
         }
         Ok(GuestPermit(Arc::clone(self), id))

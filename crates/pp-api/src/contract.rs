@@ -10,7 +10,7 @@ use utoipa::{Modify, OpenApi};
     info(title = "Paperplanes runtime API", version = API_VERSION, description = "Self-hosted sandbox lifecycle and inventory.", license(name = "Apache-2.0")),
     paths(
         health,
-        create_sandbox, list_sandboxes, get_sandbox, delete_sandbox,
+        create_sandbox, create_and_exec, list_sandboxes, get_sandbox, delete_sandbox,
         pause_sandbox, resume_sandbox, exec, read_file, write_file,
         list_templates, get_template, list_profiles, get_profile, list_nodes, get_node,
     ),
@@ -65,6 +65,25 @@ fn health() {}
     )
 )]
 fn create_sandbox() {}
+
+#[utoipa::path(
+    post, path = "/v0/sandboxes/create-and-exec", tag = "sandboxes",
+    operation_id = "createAndExec",
+    description = "Requires operate scope. Attempts the command after a new sandbox is ready. Idempotency covers the sandbox request. Replays return the original sandbox and an exec status of replay. The 201 includes the sandbox when exec returns an error. An exec transport error can leave the command outcome unknown. A completed command can have a nonzero exit code.",
+    request_body = CreateAndExecRequest,
+    params(("Idempotency-Key" = Option<String>, Header, min_length = 1, max_length = 128,
+        description = "1-128 visible ASCII characters. Replays the sandbox create for the same profile and labels for 24 hours, including after deletion.")),
+    responses(
+        (status = 201, description = "Sandbox created or original creation replayed", body = CreateAndExecResult),
+        (status = 400, description = "Invalid request or idempotency key", body = ErrorEnvelope),
+        (status = 401, description = "Bearer token required", body = ErrorEnvelope),
+        (status = 403, description = "Operate token scope required", body = ErrorEnvelope),
+        (status = 404, description = "Profile not found", body = ErrorEnvelope),
+        (status = 409, description = "Idempotency conflict or capacity exceeded", body = ErrorEnvelope),
+        (status = 500, description = "Internal error", body = ErrorEnvelope)
+    )
+)]
+fn create_and_exec() {}
 
 #[utoipa::path(
     get, path = "/v0/sandboxes", tag = "sandboxes",

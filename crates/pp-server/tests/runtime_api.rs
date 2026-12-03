@@ -5,8 +5,8 @@ use axum::{
     response::Response,
 };
 use pp_api::{
-    CapacityDetails, CapacityScope, ErrorCode, ErrorEnvelope, Health, HealthStatus, List, Node,
-    ProfileInfo, Sandbox, SandboxState, Template,
+    CapacityDetails, CapacityScope, CreateAndExecResult, ErrorCode, ErrorEnvelope, Health,
+    HealthStatus, InitialExec, List, Node, ProfileInfo, Sandbox, SandboxState, Template,
 };
 use pp_server::{RuntimeToken, health_router, node_router, runtime_router, server_router};
 use pp_store::{Store, StoreError};
@@ -89,9 +89,13 @@ async fn concurrent_creates_enforce_the_profile_and_server_caps() {
     )
     .unwrap();
     let mut attempts = tokio::task::JoinSet::new();
-    for _ in 0..8 {
-        let app = app.clone();
-        attempts.spawn(async move { create(&app, None, json!({"profile_id": "agent"})).await });
+    let start = std::sync::Arc::new(tokio::sync::Barrier::new(100));
+    for _ in 0..100 {
+        let (app, start) = (app.clone(), start.clone());
+        attempts.spawn(async move {
+            start.wait().await;
+            create(&app, None, json!({"profile_id": "agent"})).await
+        });
     }
     let mut admitted = 0;
     while let Some(response) = attempts.join_next().await {
@@ -181,6 +185,81 @@ async fn parallel_creates_for_one_key_share_one_reservation_at_capacity() {
 }
 
 #[tokio::test]
+async fn create_and_exec_validates_before_admission_and_replays_only_the_sandbox() {
+    let app = in_memory();
+    let req = || {
+        request(Method::POST, "/v0/sandboxes/create-and-exec").header("Idempotency-Key", "combined")
+    };
+    let invalid = json!({"sandbox": {"profile_id": "agent"}, "exec": {"argv": []}});
+    assert_error(
+        send_json(&app, req(), invalid).await,
+        StatusCode::BAD_REQUEST,
+        ErrorCode::BadRequest,
+    )
+    .await;
+    let listed: List<Sandbox> =
+        read(call(&app, Method::GET, SANDBOXES).await, StatusCode::OK).await;
+    assert!(listed.items.is_empty());
+
+    let body = json!({"sandbox": {"profile_id": "agent"}, "exec": {"argv": ["node", "-v"]}});
+    let response = send_json(&app, req(), body.clone()).await;
+    assert!(
+        response.headers()["server-timing"]
+            .to_str()
+            .unwrap()
+            .starts_with("runtime;dur=")
+    );
+    let header = response.headers()["x-paperplanes-sandbox-id"]
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let original: CreateAndExecResult = read(response, StatusCode::CREATED).await;
+    assert_eq!(header, original.sandbox.id.to_string());
+    assert!(
+        matches!(original.exec, InitialExec::Failed { error } if error.code == ErrorCode::NotImplemented)
+    );
+    let replay: CreateAndExecResult =
+        read(send_json(&app, req(), body).await, StatusCode::CREATED).await;
+    assert_eq!(replay.sandbox, original.sandbox);
+    assert!(matches!(replay.exec, InitialExec::Replay));
+}
+
+#[tokio::test]
+async fn create_and_exec_shares_create_capacity_and_preserves_the_created_sandbox() {
+    let app = pp_server::server_router(
+        Store::in_memory("combined-capacity").unwrap(),
+        RuntimeToken::new(TOKEN).unwrap(),
+        &pp_profile::built_in_profiles().unwrap(),
+        None,
+        NonZeroU32::MIN,
+    )
+    .unwrap();
+    let body = json!({"sandbox": {"profile_id": "agent"}, "exec": {"argv": ["node", "-v"]}});
+    let combined = || request(Method::POST, "/v0/sandboxes/create-and-exec");
+    let original: CreateAndExecResult = read(
+        send_json(&app, combined(), body.clone()).await,
+        StatusCode::CREATED,
+    )
+    .await;
+    assert!(matches!(original.exec, InitialExec::Failed { .. }));
+    assert_error(
+        create(&app, None, json!({"profile_id": "agent"})).await,
+        StatusCode::CONFLICT,
+        ErrorCode::CapacityExceeded,
+    )
+    .await;
+    assert_error(
+        send_json(&app, combined(), body).await,
+        StatusCode::CONFLICT,
+        ErrorCode::CapacityExceeded,
+    )
+    .await;
+    let listed: List<Sandbox> =
+        read(call(&app, Method::GET, SANDBOXES).await, StatusCode::OK).await;
+    assert_eq!(listed.items, [original.sandbox]);
+}
+
+#[tokio::test]
 async fn scoped_token_hashes_and_node_protocol_version_are_enforced() {
     let config: Vec<_> = ["read", "operate", "admin"]
         .into_iter()
@@ -209,6 +288,17 @@ async fn scoped_token_hashes_and_node_protocol_version_are_enforced() {
             &app,
             bearer(Method::POST, SANDBOXES, "read"),
             json!({"profile_id":"agent"}),
+        )
+        .await,
+        StatusCode::FORBIDDEN,
+        ErrorCode::Forbidden,
+    )
+    .await;
+    assert_error(
+        send_json(
+            &app,
+            bearer(Method::POST, "/v0/sandboxes/create-and-exec", "read"),
+            json!({"sandbox": {"profile_id":"agent"}, "exec": {"argv": ["node", "-v"]}}),
         )
         .await,
         StatusCode::FORBIDDEN,
