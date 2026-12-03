@@ -230,11 +230,17 @@ impl WarmStarts {
                 return Err(io::Error::other("clone was removed before initialization"));
             }
             initialize(&machine, id, check)?;
-            run_warmup(&machine, warmup, check)?;
-            machine
-                .record
-                .network
-                .apply_egress(&vmm.host_network, &config.egress)?;
+            {
+                let _warmup = CreatePhase::begin(id, "clone_warmup");
+                run_warmup(&machine, warmup, check)?;
+            }
+            {
+                let _egress = CreatePhase::begin(id, "clone_egress");
+                machine
+                    .record
+                    .network
+                    .apply_egress(&vmm.host_network, &config.egress)?;
+            }
             machine.clone_pending.store(false, Ordering::Release);
             Ok(())
         })();
