@@ -165,8 +165,16 @@ filesystem ships an empty `/etc/resolv.conf`, and image builds use the host
 resolver only while installing packages. Custom images that use DNS should
 configure their own reachable nameservers and resolver options.
 
-The node defaults to a sandbox-volume bandwidth budget of 500 MiB/s
-across four concurrently disk-heavy sandboxes. Set
+### Disk I/O
+
+The node defaults to a sustained guest bandwidth budget of 500 MiB/s
+across four concurrently disk-heavy sandboxes. Each gets 125 MiB/s at that
+density. A sandbox starts with 3,072 MiB of refillable byte credits so short
+installs and builds can use spare volume throughput. Idle credits replenish
+at the sandbox's sustained rate. A completely drained bucket at 125 MiB/s
+takes about 25 seconds to fill. The sustained rate ceilings, physical IOPS
+limits and volume capacity bound long-running I/O.
+Set
 <code>PP_NODE_DISK_BANDWIDTH_MIB_PER_SEC</code>,
 <code>PP_NODE_DISK_OPS_PER_SEC</code> and
 <code>PP_NODE_DISK_ACTIVE_SANDBOXES</code> in a
@@ -180,6 +188,37 @@ explicitly to limit guest block requests. Guest block requests can be cached
 or combined on the host, so the EBS provisioned IOPS alone do not determine
 an appropriate guest limit.
 
+The node applies cgroup v2 `io.max` to all VMMs on the sandbox block
+device. Backlogged VM cgroups share the kernel's throttle queue. These
+ceilings bound traffic across VMs. An account's share also depends on how
+many VM slots it uses. The aggregate physical read and write ceilings each
+default to the configured node bandwidth. Linux meters the two directions
+separately.
+On a volume with a combined throughput limit, set
+`PP_NODE_DISK_READ_MIB_PER_SEC` and `PP_NODE_DISK_WRITE_MIB_PER_SEC`
+(`--disk-read-mib-per-sec` and `--disk-write-mib-per-sec`) so their sum
+fits the provisioned mixed throughput. Physical IOPS ceilings are unset by
+default because usable IOPS depend on the volume and the workload's request
+sizes. To limit small requests across the VMs, set
+`PP_NODE_DISK_READ_IOPS` and `PP_NODE_DISK_WRITE_IOPS`
+(`--disk-read-iops` and `--disk-write-iops`) from the volume's provisioned
+IOPS and the observed read/write mix. When both directions share a provisioned
+IOPS budget, choose ceilings whose sum leaves headroom for staging and snapshot
+copies. Measure device operations on the host using `io.stat` for the VM
+cgroups or the device's completed read and write counters. The physical
+ceilings operate independently of the optional guest block operation budget.
+
+Mount XFS or ext4 on a dedicated direct block device or a partition on it.
+Node startup fails when it cannot resolve or configure the device, including
+device mapper, LVM, RAID and loop-backed mounts. Keep filesystem journals and
+data on the same volume.
+
+Set `PP_NODE_DISK_BURST_CREDIT_MIB` (`--disk-burst-credit-mib`)
+to change the node's default credit capacity. Zero gives new sandboxes a
+small Firecracker pacing bucket. Set `PP_NODE_DISK_PEAK_MIB_PER_SEC`
+(`--disk-peak-mib-per-sec`) to put a lower physical read and write ceiling
+on each VM. By default each VM inherits the volume's ceilings.
+
 The default divides the node budget by the lesser of the configured
 density and the profile's <code>admission.max_per_node</code>. To enable
 vCPU weighting, set <code>PP_NODE_DISK_MAX_WEIGHT_VCPUS</code> above its
@@ -191,11 +230,22 @@ configured operation budget. At 500 MiB/s, density four, and a maximum
 weight of eight, 1, 2, 4, and 8 vCPU sandboxes get up to 15.625, 31.25,
 62.5, and 125 MiB/s respectively. Four sandboxes at the maximum weight
 fit within the node's sustained bandwidth budget. The density used in
-the calculation is capped by the node's 4,096 network slots. A profile can set any
-of <code>resources.disk_io.bandwidth_mib_per_sec</code>,
-<code>ops_per_sec</code>, <code>burst_mib</code> and <code>burst_ops</code>
-to override its sandbox budget. Firecracker splits the budget across the
-sandbox's virtio block devices and applies it to reads and writes together.
+the calculation is capped by the node's 4,096 network slots.
+
+A workload profile can set `resources.disk_io.bandwidth_mib_per_sec`,
+`ops_per_sec`, or `burst_credit_mib` to override its sandbox budget.
+Its `peak_mib_per_sec` can lower the physical ceiling within the node's
+limits. Firecracker applies byte and operation budgets to reads and writes
+together. It divides the sustained rate and operations between virtio
+drives in a shared-root sandbox and puts the refillable byte credits on
+the writable drive.
+
+A node starts with an initial-credit allowance of its default credit size
+times its expected active sandbox count. It replenishes that allowance at
+one sandbox's default sustained share. A cold start or warm clone receives
+up to its configured credit size from the allowance, and deleting a sandbox
+doesn't return its grant. Under rapid creation, new sandboxes may get a
+smaller credit capacity. They keep their sustained rate.
 
 The default drive engine is <code>Sync</code>. To compare the preview
 <code>Async</code> engine on a test node, set
@@ -203,16 +253,19 @@ The default drive engine is <code>Sync</code>. To compare the preview
 the node. New writable drive attachments use it and fall back to Sync when
 Firecracker cannot set up io_uring. The engine is retained in a saved VM
 snapshot. Both engines use <code>Writeback</code> and honor guest flushes.
-The default one-time burst is up to one second's byte budget, capped at
-64 MiB per sandbox. With an operation limit, the default operation burst
-is one second's allocation. A profile that sets only an operation burst
-uses its share of the node's operation budget. The fallback node
-budget for that calculation is 6,000 operations/s. Set a burst
-to zero to disable its extra allowance. Snapshot restores inherit the captured
-buckets, including any remaining burst. These per-sandbox limits size
-expected demand. One-time bursts, explicit overrides, and disk-heavy demand
-above the configured density can still contend on the volume. Use the measured
-volume capacity and workload mix to size the node budget and density.
+With an operation limit, the initial operation burst is one second's
+allocation. A profile that sets only `burst_ops` uses its share of the node's
+operation budget, with a fallback of 6,000 operations/s across the node.
+An existing profile with an explicit `burst_mib` keeps its one-time byte
+allowance and can opt into refillable credits with `burst_credit_mib`.
+Manual snapshot restores use the current physical ceilings and retain saved
+guest buckets when the launch allowance can cover their saved credit
+capacity. Otherwise, they use the current pacing buckets. Warm clones
+receive their own credit grant after the guest flushes its initialization
+and warmup writes. Older agents that cannot flush after initialization use
+pacing buckets. Physical ceilings apply throughout restore and warmup.
+
+### Profiles, images, and snapshots
 
 Profile definitions are immutable once registered. Before the first install,
 set any custom admission limits or start mode in a profile directory and pass

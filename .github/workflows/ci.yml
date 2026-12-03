@@ -32,6 +32,11 @@ jobs:
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
       - run: python3 -B -m unittest discover -s install -p test_validate_metal.py
+      - name: Test physical IOPS limits
+        run: |
+          test_bin="$(cargo test -p pp-vmm --locked --no-run --message-format=json |
+            jq -r 'select(.reason == "compiler-artifact" and .profile.test and .target.name == "pp_vmm") | .executable')"
+          sudo "$test_bin" --ignored --exact firecracker::host::tests::physical_iops_limit_is_shared_by_siblings_in_each_direction
       - name: Test network pool isolation and cleanup
         run: |
           sudo apt-get update

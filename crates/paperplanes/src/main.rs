@@ -83,6 +83,26 @@ enum Command {
             default_value = "500"
         )]
         disk_bandwidth_mib_per_sec: NonZeroU32,
+        /// Optional physical read ceiling for all sandboxes on the volume.
+        #[arg(long, env = "PP_NODE_DISK_READ_MIB_PER_SEC")]
+        disk_read_mib_per_sec: Option<NonZeroU32>,
+        /// Optional physical write ceiling for all sandboxes on the volume.
+        #[arg(long, env = "PP_NODE_DISK_WRITE_MIB_PER_SEC")]
+        disk_write_mib_per_sec: Option<NonZeroU32>,
+        /// Maximum physical reads per second across all sandboxes.
+        #[arg(long, env = "PP_NODE_DISK_READ_IOPS",
+            value_parser = clap::value_parser!(u32).range(2..i64::from(u32::MAX)))]
+        disk_read_iops: Option<u32>,
+        /// Maximum physical writes per second across all sandboxes.
+        #[arg(long, env = "PP_NODE_DISK_WRITE_IOPS",
+            value_parser = clap::value_parser!(u32).range(2..i64::from(u32::MAX)))]
+        disk_write_iops: Option<u32>,
+        /// Refillable bandwidth credits per sandbox. Zero uses a small pacing bucket.
+        #[arg(long, env = "PP_NODE_DISK_BURST_CREDIT_MIB", default_value = "3072")]
+        disk_burst_credit_mib: u32,
+        /// Optional physical read and write ceilings for each sandbox.
+        #[arg(long, env = "PP_NODE_DISK_PEAK_MIB_PER_SEC")]
+        disk_peak_mib_per_sec: Option<NonZeroU32>,
         /// Optional node budget for guest block operations per second.
         #[arg(long, env = "PP_NODE_DISK_OPS_PER_SEC")]
         disk_ops_per_sec: Option<NonZeroU32>,
@@ -165,6 +185,12 @@ async fn main() -> Result<(), Box<dyn Error>> {
             memory_reserve_mib,
             disk_reserve_mib,
             disk_bandwidth_mib_per_sec,
+            disk_read_mib_per_sec,
+            disk_write_mib_per_sec,
+            disk_read_iops,
+            disk_write_iops,
+            disk_burst_credit_mib,
+            disk_peak_mib_per_sec,
             disk_ops_per_sec,
             disk_active_sandboxes,
             disk_max_weight_vcpus,
@@ -187,6 +213,12 @@ async fn main() -> Result<(), Box<dyn Error>> {
                     disk_reserve_mib,
                     disk_budget: pp_vmm::firecracker::DiskBudget {
                         bandwidth_mib_per_sec: disk_bandwidth_mib_per_sec,
+                        read_mib_per_sec: disk_read_mib_per_sec,
+                        write_mib_per_sec: disk_write_mib_per_sec,
+                        read_iops: disk_read_iops,
+                        write_iops: disk_write_iops,
+                        burst_credit_mib: disk_burst_credit_mib,
+                        peak_mib_per_sec: disk_peak_mib_per_sec,
                         ops_per_sec: disk_ops_per_sec,
                         active_sandboxes: disk_active_sandboxes,
                         max_weight_vcpus: disk_max_weight_vcpus,

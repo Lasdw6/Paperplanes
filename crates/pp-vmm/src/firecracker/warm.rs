@@ -234,6 +234,15 @@ impl WarmStarts {
                 let _warmup = CreatePhase::begin(id, "clone_warmup");
                 run_warmup(&machine, warmup, check)?;
             }
+            // Drain initialization and warmup writes before granting credits
+            // to the sandbox. Older agents only support this RPC on templates.
+            let timeout = check.io_timeout(machine.readiness_timeout())?;
+            let limit = match machine.guest(Request::PrepareClone, timeout, None)? {
+                Reply::ClonePrepared => vmm.launch_disk_rate_limit(&config)?,
+                Reply::Invalid => vmm.disk_rate_limit(&config, 0),
+                _ => return Err(io::Error::other("guest could not flush clone writes")),
+            };
+            machine.update_disk_rate_limit(limit, true, check)?;
             {
                 let _egress = CreatePhase::begin(id, "clone_egress");
                 machine
@@ -721,6 +730,7 @@ mod tests {
             clone_pending: AtomicBool::new(true),
             spawned: AtomicBool::new(true),
             warm_profile: Some("agent".into()),
+            updated_disk_rate_limit: Mutex::new(None),
         })
     }
 

@@ -74,6 +74,15 @@
           "format": "uint32",
           "minimum": 1
         },
+        "burst_credit_mib": {
+          "description": "Refillable bandwidth credits in MiB. Zero uses a small pacing bucket.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0
+        },
         "burst_mib": {
           "description": "Additional one-time budget. Zero disables the extra burst.",
           "type": [
@@ -92,6 +101,15 @@
           "minimum": 0
         },
         "ops_per_sec": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 1
+        },
+        "peak_mib_per_sec": {
+          "description": "Physical read and write ceilings in MiB/s, each capped by the node's limits.",
           "type": [
             "integer",
             "null"

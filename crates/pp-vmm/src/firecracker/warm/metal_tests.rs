@@ -1,5 +1,8 @@
 use super::*;
-use crate::firecracker::{DiskBudget, HostLimits};
+use crate::firecracker::{
+    DiskBudget, HostLimits,
+    host::{LaunchCredits, cgroup_root},
+};
 use std::{
     collections::HashSet,
     env,
@@ -29,6 +32,14 @@ impl Fixture {
     }
 
     fn open(&self) -> Arc<Firecracker> {
+        self.open_with_density(2)
+    }
+
+    fn open_with_density(&self, density: u32) -> Arc<Firecracker> {
+        self.open_with_disk_limits(density, None)
+    }
+
+    fn open_with_disk_limits(&self, density: u32, iops: Option<u32>) -> Arc<Firecracker> {
         let database = self.directory.join("db");
         fs::create_dir_all(&database).unwrap();
         Arc::new(
@@ -44,8 +55,14 @@ impl Fixture {
                     disk_reserve_mib: 0,
                     disk_budget: DiskBudget {
                         bandwidth_mib_per_sec: NonZeroU32::new(500).unwrap(),
+                        read_mib_per_sec: None,
+                        write_mib_per_sec: None,
+                        read_iops: iops,
+                        write_iops: iops,
+                        burst_credit_mib: 3_072,
+                        peak_mib_per_sec: None,
                         ops_per_sec: None,
-                        active_sandboxes: NonZeroU32::new(2).unwrap(),
+                        active_sandboxes: NonZeroU32::new(density).unwrap(),
                         max_weight_vcpus: NonZeroU16::MIN,
                     },
                     network_setup_concurrency: NonZeroUsize::new(2).unwrap(),
@@ -101,6 +118,10 @@ fn profile_and_config(vmm: &Firecracker) -> (Profile, MachineConfig) {
         .unwrap()
         .try_into()
         .unwrap();
+    profile.resources.disk_io = Some(pp_profile::DiskIo {
+        peak_mib_per_sec: NonZeroU32::new(300),
+        ..pp_profile::DiskIo::default()
+    });
     profile.admission.max_per_node = 2_u32.try_into().unwrap();
     profile.egress.allowlist = vec![pp_profile::EgressRule {
         host: "1.1.1.1/32".into(),
@@ -135,15 +156,109 @@ fn start(vmm: &Firecracker, profile: &Profile, config: &MachineConfig) -> Uuid {
 }
 
 fn exec(vmm: &Firecracker, id: Uuid, command: &str) -> String {
+    exec_with_timeout(vmm, id, command, 2_000)
+}
+
+fn exec_with_timeout(vmm: &Firecracker, id: Uuid, command: &str, timeout_ms: u32) -> String {
     let request = Request::exec(pp_api::ExecRequest {
         argv: vec!["/bin/sh".into(), "-ec".into(), command.into()],
-        timeout_ms: Some(2_000),
+        timeout_ms: Some(timeout_ms),
     });
     let Reply::Exec(reply) = vmm.guest(id, request).unwrap() else {
         panic!("expected an exec reply");
     };
     assert_eq!(reply.result.exit_code, 0, "{}", reply.result.stderr);
     reply.result.stdout
+}
+
+/// Uses the same isolated fixture as the warm pool test.
+#[test]
+#[ignore = "requires Firecracker, KVM and an isolated root-owned test fixture"]
+fn disk_credits_burst_then_return_to_the_sustained_share() {
+    let fixture = Fixture::from_env();
+    // Leave enough physical IOPS for the guest bandwidth bucket to set the pace.
+    let vmm = fixture.open_with_disk_limits(4, Some(12_000));
+    let (_, mut config) = profile_and_config(&vmm);
+    config.resources.disk_mb = NonZeroU32::new(4_096).unwrap();
+    config.resources.disk_io = None;
+    config.max_per_node = NonZeroU32::new(4);
+    let id = Uuid::new_v4();
+    vmm.create(id, &config).unwrap();
+    vmm.start(id).unwrap();
+    // Keep the virtio queue busy with concurrent direct writes. Reuse the
+    // same 2 GiB of extents and use one flush after the measured windows.
+    let output = exec_with_timeout(
+        &vmm,
+        id,
+        r#"
+            write_window() {
+                start=$(date +%s%N)
+                pids=
+                for stream in 1 2 3 4; do
+                    dd if=/dev/zero of="/root/disk-credits-$stream" bs=1M count=512 \
+                        oflag=direct conv=notrunc status=none &
+                    pids="$pids $!"
+                done
+                for pid in $pids; do wait "$pid"; done
+                end=$(date +%s%N)
+                printf '%s\n' "$((end - start))"
+            }
+            for segment in 1 2 3 4 5 6; do write_window; done
+            sync
+        "#,
+        165_000,
+    );
+    vmm.delete(id).unwrap();
+    let rates = output
+        .lines()
+        .map(|line| 2_048.0 * 1e9 / line.parse::<f64>().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(rates.len(), 6);
+    println!("2 GiB write windows (MiB/s): {rates:.1?}");
+    assert!(rates[0] > 175.0, "initial write should spend credits");
+    assert!(
+        (110.0..=140.0).contains(&rates[5]),
+        "sustained writes should converge to 125 MiB/s"
+    );
+}
+
+#[test]
+#[ignore = "requires Firecracker, KVM and an isolated root-owned test fixture"]
+fn manual_snapshot_restore_accounts_for_saved_credits() {
+    let fixture = Fixture::from_env();
+    let vmm = fixture.open_with_density(4);
+    let (_, config) = profile_and_config(&vmm);
+    let original = Uuid::new_v4();
+    vmm.create(original, &config).unwrap();
+    vmm.start(original).unwrap();
+    exec(
+        &vmm,
+        original,
+        "printf snapshot > /root/snapshot-marker; sync",
+    );
+    vmm.pause(original).unwrap();
+    let snapshot = vmm.snapshot(original).unwrap();
+    vmm.delete(original).unwrap();
+
+    for expected in [3_072, 0] {
+        if expected == 0 {
+            let no_credits = DiskBudget {
+                burst_credit_mib: 0,
+                ..vmm.limits.disk_budget
+            };
+            *vmm.launch_credits.lock().unwrap() = LaunchCredits::new(&no_credits, Instant::now());
+        }
+        let restored = Uuid::new_v4();
+        vmm.restore(restored, &snapshot).unwrap();
+        let limit = vmm.machine(restored).unwrap().disk_rate_limit().unwrap();
+        assert_eq!(limit.refillable_credit_mib, expected);
+        vmm.resume(restored).unwrap();
+        assert_eq!(
+            exec(&vmm, restored, "cat /root/snapshot-marker"),
+            "snapshot"
+        );
+        vmm.delete(restored).unwrap();
+    }
 }
 
 fn namespace_has_egress(vm: &Machine) -> bool {
@@ -224,6 +339,13 @@ fn warm_pool_clone_isolation_refill_and_crash_recovery() {
             .collect::<Vec<_>>(),
         ["127.0.1.1", "STREAM", "paperplanes"]
     );
+    vmm.pause(cold).unwrap();
+    let snapshot = vmm.snapshot(cold).unwrap();
+    let restored = Uuid::new_v4();
+    vmm.restore(restored, &snapshot).unwrap();
+    vmm.resume(restored).unwrap();
+    assert_eq!(exec(&vmm, restored, "hostname"), "paperplanes\n");
+    vmm.delete(restored).unwrap();
     vmm.delete(cold).unwrap();
     let mut legacy = config.clone();
     legacy.image.agent_protocol = pp_guest::CLONE_PROTOCOL - 1;
@@ -259,6 +381,10 @@ fn warm_pool_clone_isolation_refill_and_crash_recovery() {
     assert!(namespace_has_egress(&vmm.machine(first).unwrap()));
     assert!(namespace_has_egress(&vmm.machine(second).unwrap()));
     assert_eq!(HashSet::from([first_host, second_host]), initial);
+    for id in [first_host, second_host] {
+        let limits = fs::read_to_string(cgroup_root().join(id.to_string()).join("io.max")).unwrap();
+        assert!(limits.contains("rbps=314572800 wbps=314572800"), "{limits}");
+    }
     assert_eq!(
         vmm.inventory().unwrap().into_iter().collect::<HashSet<_>>(),
         HashSet::from([first, second])
