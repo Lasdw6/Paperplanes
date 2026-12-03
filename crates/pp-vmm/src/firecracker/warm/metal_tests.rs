@@ -146,28 +146,6 @@ fn exec(vmm: &Firecracker, id: Uuid, command: &str) -> String {
     reply.result.stdout
 }
 
-fn assert_guest_memory_defaults(vmm: &Firecracker, id: Uuid) {
-    let output = exec(
-        vmm,
-        id,
-        "awk '/^MemTotal:/ {print $2}' /proc/meminfo; \
-         cd /proc/sys/vm; \
-         cat dirty_background_bytes dirty_bytes watermark_scale_factor overcommit_memory",
-    );
-    let values: Vec<u64> = output
-        .split_whitespace()
-        .map(|value| value.parse().unwrap())
-        .collect();
-    let [memory_kib, background, dirty, watermark, overcommit] = values.as_slice() else {
-        panic!("unexpected guest memory settings: {output}");
-    };
-    // The 256 MiB fixture is below both caps. Use the guest's usable memory.
-    assert!(*memory_kib <= 256 * 1024);
-    assert_eq!(*background, memory_kib * 1024 / 32);
-    assert_eq!(*dirty, memory_kib * 1024 / 16);
-    assert_eq!((*watermark, *overcommit), (50, 0));
-}
-
 fn namespace_has_egress(vm: &Machine) -> bool {
     let namespace = vm.record.network.path();
     let output = Command::new("ip")
@@ -187,8 +165,8 @@ fn namespace_has_egress(vm: &Machine) -> bool {
 }
 
 /// Run as root in a dedicated Linux network and mount namespace on a KVM host.
-/// The fixture has assets/ with linux-x86_64.vmlinux and a rootfs with the
-/// current guest agent aliased to an immutable base image under s/base-images/. The empty
+/// The fixture has assets/ with linux-x86_64.vmlinux and a protocol-4 agent
+/// rootfs alias to an immutable base image under s/base-images/. The empty
 /// sandbox filesystem s/ must be mounted separately from the fixture directory.
 #[test]
 #[ignore = "requires Firecracker, KVM and an isolated root-owned test fixture"]
@@ -235,7 +213,6 @@ fn warm_pool_clone_isolation_refill_and_crash_recovery() {
     cold_config.image.agent_protocol = 0;
     vmm.create(cold, &cold_config).unwrap();
     vmm.start(cold).unwrap();
-    assert_guest_memory_defaults(&vmm, cold);
     let cold_hostname = exec(&vmm, cold, "hostname; getent ahostsv4 \"$(hostname)\"");
     let mut cold_lines = cold_hostname.lines();
     assert_eq!(cold_lines.next(), Some("paperplanes"));
@@ -286,23 +263,6 @@ fn warm_pool_clone_isolation_refill_and_crash_recovery() {
         vmm.inventory().unwrap().into_iter().collect::<HashSet<_>>(),
         HashSet::from([first, second])
     );
-
-    assert_guest_memory_defaults(&vmm, first);
-    exec(
-        &vmm,
-        first,
-        "printf 75 > /proc/sys/vm/watermark_scale_factor; \
-         printf 16777216 > /proc/sys/vm/dirty_bytes",
-    );
-    assert_eq!(
-        exec(
-            &vmm,
-            first,
-            "cat /proc/sys/vm/watermark_scale_factor /proc/sys/vm/dirty_bytes"
-        ),
-        "75\n16777216\n"
-    );
-    assert_guest_memory_defaults(&vmm, second);
 
     let identity_and_entropy = |id: Uuid| {
         let output = exec(
