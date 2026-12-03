@@ -30,6 +30,7 @@ use pp_api::{
 use pp_guest::{FileData, MAX_FILE_BYTES, Reply, Request as GuestRequest};
 use pp_profile::Profile;
 use pp_store::Store;
+use pp_vmm::record_exec_phase;
 use runtime::{CreateOutcome, Runtime};
 use serde::{Deserialize, de::DeserializeOwned};
 use std::{
@@ -60,8 +61,14 @@ impl AppState {
     async fn guest(self, id: Uuid, request: GuestRequest) -> Result<Reply, HttpError> {
         let admission = matches!(&request, GuestRequest::Exec(_)).then(Instant::now);
         let permit = self.guests.acquire(id).map_err(RuntimeError::from)?;
+        let queued = admission.map(|_| Instant::now());
         self.run(move |runtime| {
             let _permit = permit;
+            if let Some((started, queued)) = admission.zip(queued) {
+                let worker_wait = queued.elapsed();
+                record_exec_phase(id, "exec_guest_slot", queued.duration_since(started));
+                record_exec_phase(id, "exec_worker_wait", worker_wait);
+            }
             runtime.guest(id, request, admission)
         })
         .await
@@ -281,7 +288,7 @@ fn idempotency_key(headers: &HeaderMap) -> Result<Option<String>, HttpError> {
 
 async fn list_sandboxes(State(state): State<AppState>) -> Result<Json<List<Sandbox>>, HttpError> {
     let items = state
-        .run(|runtime| Ok(runtime.store()?.sandboxes()?))
+        .run(|runtime| Ok(runtime.read_store()?.sandboxes()?))
         .await?;
     Ok(Json(List { items }))
 }
@@ -399,7 +406,7 @@ fn check_file_path(query: Result<Query<FileQuery>, QueryRejection>) -> Result<St
 
 async fn list_templates(State(state): State<AppState>) -> Result<Json<List<Template>>, HttpError> {
     let items = state
-        .run(|runtime| Ok(runtime.store()?.templates()?))
+        .run(|runtime| Ok(runtime.read_store()?.templates()?))
         .await?;
     Ok(Json(List { items }))
 }
@@ -409,7 +416,7 @@ async fn get_template(
     ApiPath(id): ApiPath<String>,
 ) -> Result<Json<Template>, HttpError> {
     state
-        .run(move |runtime| Ok(runtime.store()?.template(&id)?))
+        .run(move |runtime| Ok(runtime.read_store()?.template(&id)?))
         .await?
         .map(Json)
         .ok_or_else(|| HttpError::not_found("template not found"))
@@ -419,7 +426,7 @@ async fn list_profiles(
     State(state): State<AppState>,
 ) -> Result<Json<List<ProfileInfo>>, HttpError> {
     let items = state
-        .run(|runtime| Ok(runtime.store()?.profiles()?))
+        .run(|runtime| Ok(runtime.read_store()?.profiles()?))
         .await?;
     Ok(Json(List { items }))
 }
@@ -429,14 +436,16 @@ async fn get_profile(
     ApiPath(id): ApiPath<String>,
 ) -> Result<Json<ProfileInfo>, HttpError> {
     state
-        .run(move |runtime| Ok(runtime.store()?.profile(&id)?))
+        .run(move |runtime| Ok(runtime.read_store()?.profile(&id)?))
         .await?
         .map(Json)
         .ok_or_else(|| HttpError::not_found("profile not found"))
 }
 
 async fn list_nodes(State(state): State<AppState>) -> Result<Json<List<Node>>, HttpError> {
-    let items = state.run(|runtime| Ok(runtime.store()?.nodes()?)).await?;
+    let items = state
+        .run(|runtime| Ok(runtime.read_store()?.nodes()?))
+        .await?;
     Ok(Json(List { items }))
 }
 
@@ -445,7 +454,7 @@ async fn get_node(
     ApiPath(id): ApiPath<String>,
 ) -> Result<Json<Node>, HttpError> {
     state
-        .run(move |runtime| Ok(runtime.store()?.node(&id)?))
+        .run(move |runtime| Ok(runtime.read_store()?.node(&id)?))
         .await?
         .map(Json)
         .ok_or_else(|| HttpError::not_found("node not found"))

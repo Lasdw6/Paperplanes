@@ -73,8 +73,8 @@ environments.
   The 62-second install includes preparing the warm templates for the
   bundled agent and Burst profiles before the API listens.
 - Burst used 2 vCPUs, 2 GiB RAM and 4 GiB disk per guest, with the
-  released warm profile, deny-by-default egress, the shipped launch and
-  network concurrency, and 100 profile and fleet slots. The 2,816 MiB
+  released warm profile, deny-by-default egress, the shipped network setup
+  concurrency, and 100 profile and fleet slots. The 2,816 MiB
   per-VM memory reservation plus the 2,048 MiB host reserve fit all 100
   guests without memory overcommit. The earlier 193,029 MiB host
   [admitted 67 of 100](../benchmarks/2026-12-02-bench-r2/README.md).
@@ -101,9 +101,8 @@ environments.
 Follow the [ComputeSDK harness guide](../../bench/computesdk/README.md)
 and substitute release `v0.1.0-alpha.3` for the runtime install. Before
 installing, create the Burst profile from the tagged `agent.json` and
-set the resources and slots listed above. Use the default launch
-concurrency. On the runner with the documented adapter and TLS environment,
-invoke the original benchmark commands.
+set the resources and slots listed above. On the runner with the documented
+adapter and TLS environment, invoke the original benchmark commands.
 
 ```sh
 PP_BENCH_PROFILE=agent-burst pnpm exec tsx packages/benchsdk-runner/dist/bin.js run \

@@ -5,7 +5,7 @@ use pp_api::{
 };
 use pp_guest::{Reply, Request};
 use pp_profile::{Profile, ValidationError};
-use pp_store::{Reservation, Store, StoreError};
+use pp_store::{ExistingReservation, PreparedReservation, Reservation, Store, StoreError};
 use pp_vmm::{CreateCheck, CreatePhase, FakeVmm, VmmError, record_exec_phase};
 use std::{
     collections::{HashMap, HashSet},
@@ -75,6 +75,8 @@ impl Backend {
 
 pub(crate) struct Runtime {
     store: Mutex<Store>,
+    reader: Option<Mutex<Store>>,
+    profiles: HashMap<String, Profile>,
     backend: Backend,
     max_sandboxes: NonZeroU32,
     sandbox_locks: Mutex<HashMap<Uuid, Weak<Mutex<()>>>>,
@@ -122,8 +124,16 @@ impl Runtime {
                 protocol_version: NODE_PROTOCOL_VERSION.into(),
             },
         )?;
+        let reader = store.open_reader()?.map(Mutex::new);
+        let profiles = store
+            .profile_definitions()?
+            .into_iter()
+            .map(|profile| (profile.id.clone(), profile))
+            .collect();
         let runtime = Self {
             store: Mutex::new(store),
+            reader,
+            profiles,
             backend,
             max_sandboxes,
             sandbox_locks: Mutex::new(HashMap::new()),
@@ -138,21 +148,22 @@ impl Runtime {
         // Remote cleanup runs in maintenance. The API can start while the node
         // is finishing a timed-out launch, with its reservation still counted.
         if matches!(self.backend, Backend::Fake(_)) {
-            let pending = self.store()?.pending_sandboxes()?;
+            let pending = self.read_store()?.pending_sandboxes()?;
             for sandbox in pending {
                 if sandbox.node_id == FAKE_NODE && !sandbox.labels.contains_key(PROTECTED_LABEL) {
                     self.backend.delete(sandbox.id)?;
                     self.cancel_reservation(sandbox.id)?;
                 }
             }
-            let sandboxes = self.store()?.sandboxes()?;
+            let sandboxes = self.read_store()?.sandboxes()?;
             for sandbox in sandboxes
                 .into_iter()
                 .filter(|sandbox| sandbox.node_id == FAKE_NODE)
             {
                 let profile = self
-                    .store()?
-                    .profile_definition(&sandbox.profile_id)?
+                    .profiles
+                    .get(&sandbox.profile_id)
+                    .cloned()
                     .ok_or_else(|| RuntimeError::MissingProfile(sandbox.profile_id.clone()))?;
                 self.start_vm(sandbox.id, profile)?;
                 if sandbox.state == SandboxState::Paused {
@@ -171,7 +182,7 @@ impl Runtime {
             errors.retain(|_, logged| logged.elapsed() < RECONCILE_LOG_INTERVAL);
         }
         let (active, pending) = {
-            let store = self.store()?;
+            let store = self.read_store()?;
             (store.sandboxes()?, store.pending_sandboxes()?)
         };
         let NodeReply::Inventory {
@@ -221,7 +232,7 @@ impl Runtime {
             return Ok(());
         };
         let orphan = {
-            let store = self.store()?;
+            let store = self.read_store()?;
             match store.reservation_result(id)? {
                 None => true,
                 Some((sandbox, ready)) => {
@@ -246,7 +257,7 @@ impl Runtime {
         let Ok(_guard) = lock.try_lock() else {
             return Ok(());
         };
-        let current = self.store()?.reservation_result(sandbox.id)?;
+        let current = self.read_store()?.reservation_result(sandbox.id)?;
         if !current.is_some_and(|(_, ready)| ready != pending) {
             return Ok(());
         }
@@ -266,6 +277,14 @@ impl Runtime {
 
     pub(crate) fn store(&self) -> Result<MutexGuard<'_, Store>, RuntimeError> {
         self.store.lock().map_err(|_| RuntimeError::Poisoned)
+    }
+
+    pub(crate) fn read_store(&self) -> Result<MutexGuard<'_, Store>, RuntimeError> {
+        self.reader
+            .as_ref()
+            .unwrap_or(&self.store)
+            .lock()
+            .map_err(|_| RuntimeError::Poisoned)
     }
 
     pub(crate) fn purge_keys(&self) -> Result<(), RuntimeError> {
@@ -303,6 +322,7 @@ impl Runtime {
         let id = Uuid::new_v4();
         CreatePhase::record(id, "mutate_wait", mutate_wait);
         let admission = CreatePhase::begin(id, "admit");
+        let preparation = Instant::now();
         let sandbox = Sandbox {
             id,
             template_id: request.profile_id.clone(),
@@ -313,33 +333,47 @@ impl Runtime {
             created_at_ms: now_ms()?,
         };
 
-        let lock = self.sandbox_lock(sandbox.id)?;
+        let profile = self.profiles.get(&sandbox.profile_id);
+        let prepared = PreparedReservation::new(&sandbox)?;
+        CreatePhase::record(id, "admit_prepare", preparation.elapsed());
+
+        if let Some(key) = key {
+            let started = Instant::now();
+            let previous = self.read_store()?.idempotent_reservation(&prepared, key)?;
+            CreatePhase::record(id, "admit_idempotency_read", started.elapsed());
+            if let Some(previous) = previous {
+                return create_replay(previous);
+            }
+        }
+        let profile = profile.ok_or(RuntimeError::NotFound("profile not found"))?;
+
+        // Hold the sandbox lock from reservation through launch so reconciliation
+        // cannot cancel a create that is still owned by this request.
+        let lock = self.sandbox_lock(id)?;
         let _sandbox_lock = lock.lock().map_err(|_| RuntimeError::Poisoned)?;
+        let waiting = Instant::now();
         let mut store = self.store()?;
-        let profile = store.profile_definition(&request.profile_id)?;
-        match store.reserve_sandbox(
-            &sandbox,
+        let store_wait = waiting.elapsed();
+        let writing = Instant::now();
+        let reservation = store.reserve_sandbox(
+            &prepared,
             key,
-            profile.as_ref().map(|p| p.admission.max_per_node.get()),
+            profile.admission.max_per_node.get(),
             self.max_sandboxes.get(),
-        ) {
-            Ok(Reservation::New) => {}
-            Ok(Reservation::Replay(original)) => return Ok(CreateOutcome::Ready(original)),
-            Ok(Reservation::Pending(id)) => return Ok(CreateOutcome::Pending(id)),
-            Ok(Reservation::KeyConflict) => {
-                return Err(RuntimeError::Conflict("idempotency key already used"));
-            }
-            Ok(Reservation::UnknownProfile) => {
-                return Err(RuntimeError::NotFound("profile not found"));
-            }
+        );
+        let write_elapsed = writing.elapsed();
+        drop(store);
+        CreatePhase::record(id, "admit_store_wait", store_wait);
+        CreatePhase::record(id, "admit_reserve", write_elapsed);
+        match reservation {
+            Ok(Reservation::New { commit }) => CreatePhase::record(id, "admit_commit", commit),
+            Ok(Reservation::Existing(previous)) => return create_replay(previous),
             Err(StoreError::Capacity(details)) => return Err(RuntimeError::Capacity(details)),
             Err(error) => return Err(error.into()),
         }
-        drop(store);
         drop(admission);
-        let profile = profile.expect("reservation requires a known profile");
         if let Err(error) = self
-            .start_vm(sandbox.id, profile)
+            .start_vm(sandbox.id, profile.clone())
             .and_then(|()| self.finish_reservation(sandbox.id))
         {
             match self.backend.delete(sandbox.id) {
@@ -363,7 +397,7 @@ impl Runtime {
         reservation: Uuid,
     ) -> Result<Option<CreateOutcome>, RuntimeError> {
         Ok(self
-            .store()?
+            .read_store()?
             .reservation_result(reservation)?
             .map(|(mut sandbox, ready)| {
                 if ready {
@@ -388,7 +422,7 @@ impl Runtime {
     }
 
     pub(crate) fn get(&self, id: Uuid) -> Result<Sandbox, RuntimeError> {
-        self.store()?
+        self.read_store()?
             .sandbox(id)?
             .filter(|(_, deleted)| !deleted)
             .map(|(sandbox, _)| sandbox)
@@ -430,7 +464,7 @@ impl Runtime {
         let lock = self.sandbox_lock(id)?;
         let _guard = lock.lock().map_err(|_| RuntimeError::Poisoned)?;
         let (sandbox, deleted) = self
-            .store()?
+            .read_store()?
             .sandbox(id)?
             .ok_or(RuntimeError::NotFound("sandbox not found"))?;
         ensure_unprotected(&sandbox)?;
@@ -451,11 +485,16 @@ impl Runtime {
         request: Request,
         admission: Option<Instant>,
     ) -> Result<Reply, RuntimeError> {
+        let lookup = admission.map(|_| Instant::now());
         let sandbox = self.get(id)?;
+        let lookup = lookup.map(|started| started.elapsed());
         ensure_unprotected(&sandbox)?;
         self.ensure_current_node(&sandbox)?;
         if sandbox.state == SandboxState::Paused {
             return Err(RuntimeError::Conflict("sandbox is paused"));
+        }
+        if let Some(lookup) = lookup {
+            record_exec_phase(id, "exec_lookup", lookup);
         }
         if let Some(started) = admission {
             record_exec_phase(id, "exec_admit", started.elapsed());
@@ -512,6 +551,16 @@ impl Runtime {
                 }))
             }
             _ => Err(VmmError::Driver("unexpected node create response".into()).into()),
+        }
+    }
+}
+
+fn create_replay(previous: ExistingReservation) -> Result<CreateOutcome, RuntimeError> {
+    match previous {
+        ExistingReservation::Replay(sandbox) => Ok(CreateOutcome::Ready(sandbox)),
+        ExistingReservation::Pending(id) => Ok(CreateOutcome::Pending(id)),
+        ExistingReservation::KeyConflict => {
+            Err(RuntimeError::Conflict("idempotency key already used"))
         }
     }
 }
@@ -585,6 +634,50 @@ mod tests {
     use std::time::Duration;
     use tokio::sync::Semaphore;
 
+    #[test]
+    fn guest_lookup_can_run_while_a_create_holds_the_writer() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = Runtime::new(
+            Store::open(&dir.path().join("runtime.sqlite3"), "test").unwrap(),
+            &pp_profile::built_in_profiles().unwrap(),
+            None,
+            NonZeroU32::new(2).unwrap(),
+        )
+        .unwrap();
+        let started = Instant::now();
+        let CreateOutcome::Ready(sandbox) = runtime
+            .create(
+                &CreateSandbox {
+                    profile_id: "agent".into(),
+                    labels: Default::default(),
+                },
+                None,
+                started,
+                started,
+            )
+            .unwrap()
+        else {
+            panic!("create did not finish");
+        };
+
+        std::thread::scope(|scope| {
+            let writer = runtime.store().unwrap();
+            let (finished, result) = std::sync::mpsc::channel();
+            let runtime = &runtime;
+            scope.spawn(move || {
+                let reply = runtime.guest(sandbox.id, Request::Health, None);
+                let _ = finished.send(reply);
+            });
+            let reply = result.recv_timeout(Duration::from_secs(2));
+            drop(writer);
+            // The fake backend returns this only after the sandbox lookup.
+            assert!(matches!(
+                reply.unwrap(),
+                Err(RuntimeError::Driver(VmmError::GuestUnavailable))
+            ));
+        });
+    }
+
     #[tokio::test]
     async fn pending_duplicate_replays_the_result_without_holding_a_lifecycle_worker() {
         let runtime = Arc::new(
@@ -609,9 +702,14 @@ mod tests {
             runtime
                 .store()
                 .unwrap()
-                .reserve_sandbox(&original, Some("claim"), Some(2), 2)
+                .reserve_sandbox(
+                    &PreparedReservation::new(&original).unwrap(),
+                    Some("claim"),
+                    2,
+                    2
+                )
                 .unwrap(),
-            Reservation::New
+            Reservation::New { .. }
         ));
         let state = AppState {
             runtime: Arc::clone(&runtime),

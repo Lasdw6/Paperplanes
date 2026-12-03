@@ -8,7 +8,7 @@ and the admin bearer for cleanup of the temporary sandboxes it creates.
 
 To reproduce the 100-attempt configuration, prepare a profile directory
 before installing release `v0.1.0-alpha.2`. Use the bundled headless Node
-image and keep the shipped start mode and launch concurrency.
+image and keep the shipped start mode.
 
 ```sh
 mkdir bench-profiles

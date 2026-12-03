@@ -1,7 +1,7 @@
 use super::*;
 use crate::runtime::{CreateOutcome, Runtime, RuntimeError};
 use pp_api::{CreateSandbox, Node, NodeState as ApiNodeState, Sandbox, SandboxState};
-use pp_store::{Reservation, Store};
+use pp_store::{PreparedReservation, Reservation, Store};
 use pp_vmm::{FakeVmm, PreparedImage};
 use std::{
     fs, io,
@@ -477,23 +477,19 @@ async fn persistent_cleanup_failure_keeps_its_reservation_and_other_recovery_con
             .unwrap();
         for id in [failed, healthy] {
             fs::create_dir(artifacts.path().join(id.to_string())).unwrap();
+            let sandbox = Sandbox {
+                id,
+                template_id: profile.id.clone(),
+                profile_id: profile.id.clone(),
+                node_id: REMOTE_NODE.into(),
+                state: SandboxState::Running,
+                labels: Default::default(),
+                created_at_ms: 1,
+            };
             let result = store
-                .reserve_sandbox(
-                    &Sandbox {
-                        id,
-                        template_id: profile.id.clone(),
-                        profile_id: profile.id.clone(),
-                        node_id: REMOTE_NODE.into(),
-                        state: SandboxState::Running,
-                        labels: Default::default(),
-                        created_at_ms: 1,
-                    },
-                    None,
-                    Some(2),
-                    2,
-                )
+                .reserve_sandbox(&PreparedReservation::new(&sandbox).unwrap(), None, 2, 2)
                 .unwrap();
-            assert!(matches!(result, Reservation::New));
+            assert!(matches!(result, Reservation::New { .. }));
         }
         let runtime = Runtime::new(
             store,

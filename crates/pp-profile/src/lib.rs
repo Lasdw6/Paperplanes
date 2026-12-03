@@ -101,11 +101,29 @@ pub enum Lifecycle {
     },
 }
 
-#[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
+#[derive(Clone, Debug, Eq, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Admission {
-    pub launch_concurrency: NonZeroU32,
     pub max_per_node: NonZeroU32,
+}
+
+impl<'de> Deserialize<'de> for Admission {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct PersistedAdmission {
+            // Existing installed profiles and SQLite catalog definitions can
+            // still contain this formerly accepted field.
+            #[serde(rename = "launch_concurrency")]
+            _launch_concurrency: Option<NonZeroU32>,
+            max_per_node: NonZeroU32,
+        }
+
+        let parsed = PersistedAdmission::deserialize(deserializer)?;
+        Ok(Self {
+            max_per_node: parsed.max_per_node,
+        })
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
