@@ -106,6 +106,7 @@ pub(crate) enum NodeReply {
     },
 }
 
+/// Owns the connection pool for one runtime's fixed node endpoint and credential.
 pub struct NodeClient {
     endpoint: String,
     token: String,
