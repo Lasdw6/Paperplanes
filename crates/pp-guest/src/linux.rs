@@ -224,12 +224,7 @@ fn listen(template: bool, ack: Option<UnixStream>) -> io::Result<()> {
             let reply = if template {
                 match request {
                     Request::Health => Reply::Ok,
-                    Request::PrepareClone => match File::open("/")
-                        .and_then(|root| syscall_result(unsafe { libc::syncfs(root.as_raw_fd()) }))
-                    {
-                        Ok(()) => Reply::ClonePrepared,
-                        Err(_) => Reply::Failed,
-                    },
+                    Request::PrepareClone => flush_clone_root().unwrap_or(Reply::Failed),
                     Request::InitializeClone {
                         machine_id,
                         seed,
@@ -300,6 +295,12 @@ fn enable_guest_gro() -> io::Result<()> {
     syscall_result(unsafe { libc::ioctl(socket.as_raw_fd(), libc::SIOCETHTOOL as _, &mut request) })
 }
 
+fn flush_clone_root() -> io::Result<Reply> {
+    let root = File::open("/")?;
+    syscall_result(unsafe { libc::syncfs(root.as_raw_fd()) })?;
+    Ok(Reply::ClonePrepared)
+}
+
 fn handle(request: Request, accepted: Instant) -> Reply {
     let result = match request {
         Request::Health => Ok(Reply::Ok),
@@ -314,7 +315,8 @@ fn handle(request: Request, accepted: Instant) -> Reply {
             .and_then(|bytes| write(&path, &bytes))
             .map(|()| Reply::Ok),
         Request::SetClock { unix_ns } => set_clock(unix_ns).map(|()| Reply::Ok),
-        Request::PrepareClone | Request::InitializeClone { .. } => Ok(Reply::Invalid),
+        Request::PrepareClone => flush_clone_root(),
+        Request::InitializeClone { .. } => Ok(Reply::Invalid),
     };
     result.unwrap_or_else(|error| match error.kind() {
         io::ErrorKind::NotFound => Reply::NotFound,

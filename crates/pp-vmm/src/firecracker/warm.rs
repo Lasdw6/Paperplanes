@@ -234,6 +234,15 @@ impl WarmStarts {
                 let _warmup = CreatePhase::begin(id, "clone_warmup");
                 run_warmup(&machine, warmup, check)?;
             }
+            // Drain initialization and warmup writes before granting credits
+            // to the sandbox. Older agents only support this RPC on templates.
+            let timeout = check.io_timeout(machine.readiness_timeout())?;
+            match machine.guest(Request::PrepareClone, timeout, None)? {
+                Reply::ClonePrepared | Reply::Invalid => {}
+                _ => return Err(io::Error::other("guest could not flush clone writes")),
+            }
+            machine.reset_disk_credits(check)?;
+            vmm.set_disk_peak(&machine)?;
             {
                 let _egress = CreatePhase::begin(id, "clone_egress");
                 machine

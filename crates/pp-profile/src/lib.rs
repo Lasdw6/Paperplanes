@@ -46,6 +46,12 @@ pub struct Resources {
 pub struct DiskIo {
     pub bandwidth_mib_per_sec: Option<NonZeroU32>,
     pub ops_per_sec: Option<NonZeroU32>,
+    /// Refillable bandwidth credits in MiB. Zero uses a small pacing bucket.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub burst_credit_mib: Option<u32>,
+    /// Physical read and write ceilings in MiB/s, each capped by the node's limits.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub peak_mib_per_sec: Option<NonZeroU32>,
     /// Additional one-time budget. Zero disables the extra burst.
     pub burst_mib: Option<u32>,
     pub burst_ops: Option<u32>,
@@ -315,8 +321,10 @@ mod tests {
 
         profile["resources"]["disk_io"] = serde_json::json!({
             "bandwidth_mib_per_sec": 125,
+            "burst_credit_mib": 0,
             "burst_mib": 0,
-            "ops_per_sec": 2400
+            "ops_per_sec": 2400,
+            "peak_mib_per_sec": 300
         });
         let overrides = serde_json::from_value::<Profile>(profile.clone())
             .unwrap()
@@ -325,10 +333,15 @@ mod tests {
             .unwrap();
         assert_eq!(overrides.bandwidth_mib_per_sec.unwrap().get(), 125);
         assert_eq!(overrides.ops_per_sec.unwrap().get(), 2400);
+        assert_eq!(overrides.burst_credit_mib, Some(0));
+        assert_eq!(overrides.peak_mib_per_sec.unwrap().get(), 300);
         assert_eq!(overrides.burst_mib, Some(0));
         assert_eq!(overrides.burst_ops, None);
-        profile["resources"]["disk_io"]["ops_per_sec"] = 0.into();
-        assert!(serde_json::from_value::<Profile>(profile).is_err());
+        for field in ["ops_per_sec", "peak_mib_per_sec"] {
+            let mut invalid = profile.clone();
+            invalid["resources"]["disk_io"][field] = 0.into();
+            assert!(serde_json::from_value::<Profile>(invalid).is_err());
+        }
     }
 
     #[test]

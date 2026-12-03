@@ -28,8 +28,9 @@ curl --fail http://127.0.0.1:8080/healthz
 See the [HTTP contract](contracts/runtime-api/v0/openapi.yaml) and
 [profile schema](contracts/profile/v0/profile.schema.json). The installer reads
 workload profiles from <code>/etc/paperplanes/profiles</code>. Use a new profile
-ID for a changed definition. The browser, desktop, and CI examples remain
-declarative in this release.
+ID for a changed definition. See [disk I/O settings](docs/install.md#disk-io)
+for profile bandwidth, burst credits, and peak overrides. The browser,
+desktop, and CI examples remain declarative in this release.
 
 ## Architecture
 

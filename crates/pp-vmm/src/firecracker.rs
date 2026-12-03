@@ -8,8 +8,8 @@ mod warm;
 
 use self::{
     host::{
-        CGROUP_PARENT, DiskRateLimit, MIB, available_disk_mib, available_memory_mib, cgroup_limits,
-        check_capacity, memory_mib,
+        CGROUP_PARENT, DiskRateLimit, MIB, VolumeIo, available_disk_mib, available_memory_mib,
+        cgroup_limits, check_capacity, memory_mib,
     },
     network::{HostNetwork, Network, NetworkPool, NetworkSetups, output},
     socket::{
@@ -74,6 +74,7 @@ pub struct Firecracker {
     network_pool: NetworkPool,
     host_network: Arc<HostNetwork>,
     limits: HostLimits,
+    volume_io: VolumeIo,
     fd_capacity: usize,
     metadata: SnapshotMetadata,
     _lock: File,
@@ -257,7 +258,7 @@ impl Firecracker {
             ));
         }
 
-        host::prepare_cgroups()?;
+        let volume_io = VolumeIo::prepare(&sandbox_dir, &limits.disk_budget)?;
         reconcile(&host_network, &instances, &snapshots)?;
         host_network.install()?;
         let warm = WarmStarts::open(sandbox_dir.join("warm-snapshots"))?;
@@ -275,6 +276,7 @@ impl Firecracker {
             network_pool: NetworkPool::new(Arc::clone(&host_network), MAX_SLOTS, UID_BASE),
             host_network,
             limits,
+            volume_io,
             fd_capacity: host::vm_fd_capacity()?,
             metadata: SnapshotMetadata {
                 format_version: SNAPSHOT_FORMAT_VERSION.into(),
@@ -863,6 +865,10 @@ impl Vmm for Firecracker {
         let ready = {
             let _lifecycle = machine.lifecycle.lock().map_err(lock_error)?;
             self.spawn(&machine, check).map_err(driver_error)?;
+            if let Err(error) = self.set_disk_peak(&machine) {
+                machine.terminate().map_err(driver_error)?;
+                return Err(driver_error(error));
+            }
             let ready = (machine.record.config.image.agent_protocol >= 1)
                 .then(|| GuestReady::bind(machine.root(), machine.uid()))
                 .transpose()
@@ -1201,6 +1207,9 @@ impl Firecracker {
                 }),
                 check,
             )?;
+            if !machine.clone_pending.load(Ordering::Acquire) {
+                self.set_disk_peak(&machine)?;
+            }
             Ok(())
         })();
         if let Err(error) = result {
@@ -1209,11 +1218,34 @@ impl Firecracker {
         drop(lifecycle);
         Ok(machine)
     }
+
+    fn set_disk_peak(&self, machine: &Machine) -> io::Result<()> {
+        self.volume_io.set_peak(
+            machine.record.id,
+            &machine.record.config.resources,
+            &self.limits.disk_budget,
+        )
+    }
 }
 
 impl Machine {
     fn disk_rate_limit(&self) -> DiskRateLimit {
         self.record.disk_rate_limit.unwrap_or(DiskRateLimit::LEGACY)
+    }
+
+    fn reset_disk_credits(&self, check: CreateCheck<'_>) -> io::Result<()> {
+        let limit = self.disk_rate_limit();
+        let shared_root = self.record.config.image.rootfs_sha256.is_some();
+        let drives = [("rootfs", shared_root), ("upper", false)];
+        for (id, read_only) in drives.into_iter().take(if shared_root { 2 } else { 1 }) {
+            self.api_checked(
+                "PATCH",
+                &format!("/drives/{id}"),
+                json!({"drive_id": id, "rate_limiter": limit.for_device(read_only)}),
+                check,
+            )?;
+        }
+        Ok(())
     }
 
     fn uid(&self) -> u32 {
