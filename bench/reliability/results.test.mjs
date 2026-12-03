@@ -27,7 +27,8 @@ test('rates keep zero denominators missing and tails use nearest rank', () => {
   }));
   rows.push({ operation: 'create', outcome: 'capacity' }, { operation: 'create', outcome: 'failed' },
     { operation: 'exec', outcome: 'timeout' }, { operation: 'exec', outcome: 'failed' });
-  rows.push({ operation: 'survival', outcome: 'death' }, { operation: 'survival', outcome: 'death' });
+  rows.push({ operation: 'survival', outcome: 'death' }, { operation: 'survival', outcome: 'death' },
+    { operation: 'survival', outcome: 'retired' });
   for (const row of rows) counters.add(row);
   const stats = counters.summarize(7_200_000);
   assert.equal(stats.create.success_rate, 1000 / 1001);

@@ -124,8 +124,8 @@ async function snapshot(check = false) {
         vm.death = true;
         vm.deathFault = vm.missing.fault;
         live.delete(vm.id);
-        record({ operation: 'survival', outcome: 'death', id: vm.id, role: vm.role,
-          fault: vm.deathFault }, vm.end);
+        const outcome = vm.deleteStarted <= vm.end ? 'retired' : 'death';
+        record({ operation: 'survival', outcome, id: vm.id, role: vm.role, fault: vm.deathFault }, vm.end);
       }
     }
   }
@@ -256,6 +256,7 @@ async function pause(vm, pauseVm) {
 async function destroy(vm) {
   vm.deleting = true;
   const at = performance.now();
+  vm.deleteStarted ??= at;
   const response = await request('DELETE', '/' + vm.id);
   const ok = [204, 404].includes(response.status);
   vm.deleting = false;
