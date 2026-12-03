@@ -91,16 +91,16 @@ impl HostNetwork {
         self.nft(&format!(
             r#"
 table inet {HOST_TABLE} {{
-    set devices {{
-        type ifname
+    set sandbox_devices {{
+        type ifname;
     }}
-    set links {{
-        type ifname . ipv4_addr
+    set sandbox_links {{
+        type ifname . ipv4_addr;
     }}
     chain prerouting {{
         type filter hook prerouting priority raw; policy accept;
         ip daddr {slot_range} drop
-        iifname . ip saddr @links accept
+        iifname . ip saddr @sandbox_links accept
         ip saddr {slot_range} drop
     }}
     chain output {{
@@ -110,21 +110,21 @@ table inet {HOST_TABLE} {{
     }}
     chain input {{
         type filter hook input priority -10; policy accept;
-        iifname @devices drop
+        iifname @sandbox_devices drop
     }}
     chain forward {{
         type filter hook forward priority -10; policy accept;
-        iifname @devices oifname @devices drop
-        iifname @devices ip daddr {{ 169.254.0.0/16, {TRANSIT_RANGE} }} drop
-        iifname @devices tcp flags & (fin | syn | rst | ack) != syn ct state new drop
-        iifname . ip saddr @links ct direction original ct state {{ new, established }} accept
-        iifname @devices drop
-        oifname . ip daddr @links ct direction reply ct state {{ established, related }} accept
-        oifname @devices drop
+        iifname @sandbox_devices oifname @sandbox_devices drop
+        iifname @sandbox_devices ip daddr {{ 169.254.0.0/16, {TRANSIT_RANGE} }} drop
+        iifname @sandbox_devices tcp flags & (fin | syn | rst | ack) != syn ct state new drop
+        iifname . ip saddr @sandbox_links ct direction original ct state {{ new, established }} accept
+        iifname @sandbox_devices drop
+        oifname . ip daddr @sandbox_links ct direction reply ct state {{ established, related }} accept
+        oifname @sandbox_devices drop
     }}
     chain nat {{
         type nat hook postrouting priority srcnat; policy accept;
-        iifname . ip saddr @links masquerade
+        iifname . ip saddr @sandbox_links masquerade
     }}
 }}
 "#
@@ -415,8 +415,8 @@ impl Network {
         let dev = &self.host_dev;
         let addr = self.namespace_ip;
         host.nft(&format!(
-            r#"{operation} element inet {HOST_TABLE} devices {{ "{dev}" }}
-{operation} element inet {HOST_TABLE} links {{ "{dev}" . {addr} }}
+            r#"{operation} element inet {HOST_TABLE} sandbox_devices {{ "{dev}" }}
+{operation} element inet {HOST_TABLE} sandbox_links {{ "{dev}" . {addr} }}
 "#,
         ))
     }

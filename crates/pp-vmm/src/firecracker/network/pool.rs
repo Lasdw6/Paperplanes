@@ -451,7 +451,7 @@ mod tests {
         // A broken host firewall leaves a partial setup. Its IP stays reserved
         // until an idempotent cleanup succeeds.
         host.nft(&format!(
-            "delete table inet {HOST_TABLE}\ntable inet {HOST_TABLE} {{ set devices {{ type inet_service; }} }}\n"
+            "delete table inet {HOST_TABLE}\ntable inet {HOST_TABLE} {{ set sandbox_devices {{ type inet_service; }} }}\n"
         ))
         .unwrap();
         let pool = NetworkPool::new(Arc::clone(&host), 2, 200_000);
@@ -580,12 +580,12 @@ with socket.create_connection(('192.0.2.250', 443), timeout=1) as conn:
         };
         assert!(connect().is_err());
         network
-            .install_policy(host, "rename chain inet paperplanes egress disabled")
+            .install_policy(host, "rename chain inet paperplanes egress egress_disabled")
             .unwrap();
         assert!(network.apply_egress(host, policy).is_err());
         assert!(connect().is_err());
         network
-            .install_policy(host, "rename chain inet paperplanes disabled egress")
+            .install_policy(host, "rename chain inet paperplanes egress_disabled egress")
             .unwrap();
         network.apply_egress(host, policy).unwrap();
         connect().unwrap();
