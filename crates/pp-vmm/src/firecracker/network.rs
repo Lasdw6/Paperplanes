@@ -103,7 +103,8 @@ table inet {HOST_TABLE} {{
     }}
     chain output {{
         type filter hook output priority raw; policy accept;
-        ip daddr {SLOT_RANGE} drop
+        ip daddr {SLOT_RANGE} ip protocol != icmp drop
+        ip saddr {SLOT_RANGE} ip protocol != icmp drop
     }}
     chain input {{
         type filter hook input priority -10; policy accept;
