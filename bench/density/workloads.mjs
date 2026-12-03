@@ -11,7 +11,7 @@ const smallFixture = shell(String.raw`
       fs.writeFileSync("module-" + i + ".js", "module.exports = " + JSON.stringify("x".repeat(8192)) + "\n");
     }
   '
-  npm pack --offline --ignore-scripts --pack-destination /tmp/pp-density --silent
+  node /tmp/pp-density/npm/bin/npm-cli.js pack --offline --ignore-scripts --pack-destination /tmp/pp-density --silent
 `);
 const cpuLoop = ['node', '-e', String.raw`
   const { Worker } = require('node:worker_threads');
@@ -24,7 +24,7 @@ const cpuLoop = ['node', '-e', String.raw`
 const smallInstall = shell(String.raw`
   cd /tmp/pp-density/install
   rm -rf node_modules package.json package-lock.json ../npm-cache
-  npm install --cache ../npm-cache --offline --ignore-scripts --no-audit --no-fund \
+  node /tmp/pp-density/npm/bin/npm-cli.js install --cache ../npm-cache --offline --ignore-scripts --no-audit --no-fund \
     --silent /tmp/pp-density/density-fixture-1.0.0.tgz
   test -f node_modules/density-fixture/module-127.js
 `);

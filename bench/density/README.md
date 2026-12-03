@@ -5,7 +5,7 @@ A density knee is the highest measured concurrent VM count that passes before th
 | Tier | VM | Workload and observations |
 | --- | --- | --- |
 | `idle` | 2 vCPU / 2 GiB / 4 GiB, warm Burst | Create a burst and keep every VM running. Probe with a short exec every 5 seconds. Measure create, exec, per-VM Firecracker RSS, VM cgroup charges and host memory headroom. |
-| `small` | Same warm Burst profile | Run two fixed PBKDF2 workers, then install a fixed 1 MiB local npm package with an empty npm cache and issue a short exec. Repeat throughout the hold. The local package keeps workload bytes constant and uses the stock deny-by-default policy. This tier exercises CPU and disk. |
+| `small` | Same warm Burst profile | Run two fixed PBKDF2 workers, then install a fixed 1 MiB local npm package with an empty npm cache and issue a short exec. Repeat throughout the hold. Setup copies npm from the pinned runner using the sandbox file API, keeping the released guest image and the stock deny-by-default policy. The local package keeps workload bytes constant. This tier exercises CPU and disk. |
 | `large` | 8 vCPU / 16 GiB / 20 GiB, cold DAX | Install Bun 1.3.14 and shallow-fetch the pinned OpenCode revision once per VM. Repeat the upstream `bun install` and `bun typecheck` phases with fresh dependencies and a fresh Bun package cache each cycle. Issue a short exec between cycles. The setup follows the [pinned ComputeSDK workload](https://github.com/computesdk/benchmarks/blob/5cf32d05b39e97a15072cf1b546dba7117d84a85/benchmarks/scripts/dax-benchmark.sh) and uses the bundled image's system packages. |
 
 ## How the harness finds the knee

@@ -1,8 +1,8 @@
 import { randomUUID } from 'node:crypto';
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdirSync, writeFileSync, openSync, closeSync } from 'node:fs';
-import { join } from 'node:path';
+import { mkdirSync, writeFileSync, openSync, closeSync, realpathSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { parseArgs } from 'node:util';
@@ -38,6 +38,7 @@ const runId = options['cleanup-run'] ?? randomUUID();
 if (!isUuid(runId)) throw new Error('Invalid --cleanup-run UUID');
 const report = { run_id: runId, started_at: new Date().toISOString(), tier, baseline_trials: [], steps: [] };
 let client;
+let npmArchive;
 let interrupted = false;
 for (const signal of ['SIGINT', 'SIGTERM']) {
   process.on(signal, () => {
@@ -50,14 +51,15 @@ const assertRunning = () => {
 };
 
 async function request(method, path = '', body, timeout = 60_000, key) {
+  const binary = Buffer.isBuffer(body);
   const response = await client.request('/v0/sandboxes' + path, {
     method,
     headers: {
       Authorization: 'Bearer ' + (method === 'DELETE' ? admin : operate),
-      ...(body && { 'Content-Type': 'application/json' }),
+      ...(body && { 'Content-Type': binary ? 'application/octet-stream' : 'application/json' }),
       ...(key && { 'Idempotency-Key': key }),
     },
-    body: body && JSON.stringify(body),
+    body: binary ? body : body && JSON.stringify(body),
     signal: AbortSignal.timeout(timeout),
   });
   if (response.status === 204 || (method === 'DELETE' && response.status === 404)) {
@@ -191,11 +193,27 @@ const guestOom = async (vm) => {
   return Number(count);
 };
 
+async function stageNpm(vm) {
+  // The installed guest ships the Node executable, and the pinned runner ships npm too.
+  const runnerModules = resolve(dirname(realpathSync(process.execPath)), '../lib/node_modules');
+  npmArchive ??= execFileSync('tar', ['-czf', '-', '-C', runnerModules, 'npm'], { maxBuffer: 16 * 1024 * 1024 });
+  const partSize = 512 * 1024;
+  await exec(vm, null, ['/usr/bin/mkdir', '-p', '/tmp/pp-density']);
+  for (let at = 0; at < npmArchive.length; at += partSize) {
+    assertRunning();
+    const index = String(at / partSize).padStart(4, '0');
+    const path = '/tmp/pp-density/npm-part-' + index;
+    await request('PUT', '/' + vm.id + '/files?path=' + encodeURIComponent(path), npmArchive.subarray(at, at + partSize));
+  }
+  await exec(vm, null, ['/bin/bash', '-euc', 'set -o pipefail; cd /tmp/pp-density; cat npm-part-* | tar -xz; rm -f -- npm-part-*']);
+}
+
 async function runGuest(vm, isFailed) {
   let stage = 'oom-baseline';
   try {
     const oomBefore = await guestOom(vm);
     stage = 'fixture';
+    if (tier === 'small') await stageNpm(vm);
     if (workout.prepare) await exec(vm, stage, workout.prepare);
     return async (endAt) => {
       try {
