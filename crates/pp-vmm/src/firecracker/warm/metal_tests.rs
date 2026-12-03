@@ -223,7 +223,7 @@ fn warm_pool_clone_isolation_refill_and_crash_recovery() {
             .collect::<Vec<_>>(),
         ["127.0.1.1", "STREAM", "paperplanes"]
     );
-    vmm.destroy(cold).unwrap();
+    vmm.delete(cold).unwrap();
     let mut legacy = config.clone();
     legacy.image.agent_protocol = pp_guest::CLONE_PROTOCOL - 1;
     assert!(
