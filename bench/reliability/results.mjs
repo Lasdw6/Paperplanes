@@ -29,6 +29,17 @@ export function execOutcome(status, data, expectedTimeout, customerDeadline = ex
 
 const rate = (n, d) => d ? n / d : null;
 
+export function storageAdmissions(scenario, attempts) {
+  // A full state volume can still reuse allocated SQLite/WAL pages.
+  const committed = attempts.filter((event) => event.outcome === 'ok').length;
+  const rejected = attempts.filter((event) => event.status === 500 ||
+    (scenario === 'full-sandboxes' && event.outcome === 'capacity')).length;
+  const ok = scenario === 'full-state'
+    ? attempts.length > 0 && committed + rejected === attempts.length
+    : rejected > 0;
+  return { ok, attempts: attempts.length, committed, rejected };
+}
+
 export function attemptFault(event, windows) {
   if (event.fault !== undefined || !['create', 'exec'].includes(event.operation)) return event.fault;
   const end = event.elapsed_ms + event.duration_ms;

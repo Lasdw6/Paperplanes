@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { attemptFault, checkCredits, createOutcome, execOutcome, exposure, leftovers, recoveryAfter, releaseGate, SliCounters } from './results.mjs';
+import { attemptFault, checkCredits, createOutcome, execOutcome, exposure, leftovers, recoveryAfter, releaseGate, SliCounters, storageAdmissions } from './results.mjs';
 
 test('only typed capacity rejections leave the create denominator', () => {
   assert.equal(createOutcome(409, { error: { code: 'capacity_exceeded' } }), 'capacity');
@@ -98,4 +98,15 @@ test('an in-flight create or exec interrupted by a fault belongs to the fault wi
   assert.equal(attemptFault({ operation: 'exec', elapsed_ms: 16_000, duration_ms: 1000 }, windows), undefined);
   assert.equal(attemptFault({ operation: 'exec', elapsed_ms: 50_000, duration_ms: 1000 }, windows), undefined);
   assert.equal(attemptFault({ operation: 'survival', elapsed_ms: 16_559, duration_ms: 3749 }, windows), undefined);
+});
+
+test('full state can commit from allocated WAL pages or fail safely', () => {
+  const commit = { outcome: 'ok', status: 201 };
+  const rejected = { outcome: 'failed', status: 500 };
+  assert.deepEqual(storageAdmissions('full-state', [commit, rejected]),
+    { ok: true, attempts: 2, committed: 1, rejected: 1 });
+  assert.equal(storageAdmissions('full-state', []).ok, false);
+  assert.equal(storageAdmissions('full-state', [{ outcome: 'failed' }]).ok, false);
+  assert.equal(storageAdmissions('sqlite-fsync', [commit]).ok, false);
+  assert.equal(storageAdmissions('sqlite-fsync', [rejected]).ok, true);
 });

@@ -6,7 +6,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { isDeepStrictEqual, parseArgs, promisify } from 'node:util';
 import { PaperplanesHttpClient } from '../../clients/node/index.js';
 import { workloads } from '../density/workloads.mjs';
-import { attemptFault, checkCredits, createOutcome, execOutcome, exposure, leftovers, recoveryAfter, releaseGate, scenarios, SliCounters, untrackedResources } from './results.mjs';
+import { attemptFault, checkCredits, createOutcome, execOutcome, exposure, leftovers, recoveryAfter, releaseGate, scenarios, SliCounters, storageAdmissions, untrackedResources } from './results.mjs';
 
 const { values: options } = parseArgs({ options: {
   density: { type: 'string' }, fraction: { type: 'string', default: '0.8' },
@@ -452,9 +452,8 @@ async function faultRun(scheduled) {
     check('three fresh create and exec round trips', fault.recovery_ms !== null && fault.recovery_ms <= spec.max_ms,
       fault.recovery_ms);
     if (spec.storage) {
-      const failedWrites = during.filter((e) => e.operation === 'create' && e.outcome !== 'ok');
-      check('create rejected during confirmed storage fault', failedWrites.some((e) =>
-        name === 'full-sandboxes' ? (e.outcome === 'capacity' || e.status === 500) : e.status === 500), failedWrites.length);
+      const admissions = storageAdmissions(name, during.filter((e) => e.operation === 'create'));
+      check('create behavior during confirmed storage fault', admissions.ok, admissions);
       check('existing guest exec during storage fault', during.some((e) =>
         e.operation === 'exec' && e.outcome === 'ok' && before.has(e.id)));
       check('storage impairment confirmed', name.startsWith('full-') ? injected.enospc === true
