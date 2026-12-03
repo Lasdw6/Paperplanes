@@ -35,10 +35,14 @@ impl DiskBudget {
     ) -> DiskRateLimit {
         let density =
             max_per_node.map_or(self.active_sandboxes, |max| max.min(self.active_sandboxes));
-        let density = u64::from(density.get());
+        let weight = u128::from(resources.vcpu.get());
+        // Give this sandbox one share per vCPU and reserve one baseline share
+        // for each other expected disk-heavy sandbox. The result fits in budget.
+        let shares = weight + u128::from(density.get()) - 1;
+        let sandbox_share = |budget: u64| (u128::from(budget) * weight / shares) as u64;
         let overrides = resources.disk_io.unwrap_or_default();
         let bytes = overrides.bandwidth_mib_per_sec.map_or_else(
-            || u64::from(self.bandwidth_mib_per_sec.get()) * MIB / density,
+            || sandbox_share(u64::from(self.bandwidth_mib_per_sec.get()) * MIB),
             |mib| u64::from(mib.get()) * MIB,
         );
         // A profile with an explicit burst keeps the previous fallback rate.
@@ -49,7 +53,7 @@ impl DiskBudget {
         let ops = overrides
             .ops_per_sec
             .map(|ops| u64::from(ops.get()))
-            .or_else(|| node_ops.map(|ops| u64::from(ops) / density));
+            .or_else(|| node_ops.map(|ops| sandbox_share(u64::from(ops))));
         let burst_bytes = overrides
             .burst_mib
             .map_or(bytes.min(64 * MIB), |mib| u64::from(mib) * MIB);
@@ -492,6 +496,45 @@ mod tests {
                 "ops": {"size": 350, "one_time_burst": 5, "refill_time": 1_000}
             })
         );
+    }
+
+    #[test]
+    fn larger_sandboxes_get_more_disk_bandwidth_and_configured_ops() {
+        let mut resources = pp_profile::built_in_profiles().unwrap().remove(0).resources;
+        let budget = DiskBudget {
+            bandwidth_mib_per_sec: NonZeroU32::new(500).unwrap(),
+            ops_per_sec: NonZeroU32::new(6_000),
+            active_sandboxes: NonZeroU32::new(4).unwrap(),
+        };
+        resources.vcpu = 2.try_into().unwrap();
+        let doubled = budget.rate_limit(&resources, None, 1);
+        assert_eq!(doubled.bandwidth.size, 200 * MIB / 10);
+        assert_eq!(doubled.ops.unwrap().size, 2_400);
+
+        resources.vcpu = 8.try_into().unwrap();
+        let large = budget.rate_limit(&resources, None, 1);
+        assert_eq!(large.bandwidth.size, 400 * MIB / 11);
+        assert_eq!(large.bandwidth.one_time_burst, 64 * MIB);
+        assert_eq!(large.ops.unwrap().size, 48_000 / 11);
+
+        let two_drives = budget.rate_limit(&resources, None, 2);
+        assert_eq!(two_drives.bandwidth.size, large.bandwidth.size / 2);
+        assert_eq!(two_drives.bandwidth.one_time_burst, 32 * MIB);
+        assert_eq!(two_drives.ops.unwrap().size, large.ops.unwrap().size / 2);
+        assert_eq!(two_drives.ops.unwrap().one_time_burst, 24_000 / 11);
+
+        let single_slot = budget.rate_limit(&resources, Some(NonZeroU32::MIN), 1);
+        assert_eq!(single_slot.bandwidth.size, 500 * MIB / 10);
+        assert_eq!(single_slot.ops.unwrap().size, 6_000);
+
+        resources.disk_io = Some(pp_profile::DiskIo {
+            bandwidth_mib_per_sec: NonZeroU32::new(125),
+            ops_per_sec: NonZeroU32::new(1_500),
+            ..pp_profile::DiskIo::default()
+        });
+        let overridden = budget.rate_limit(&resources, None, 1);
+        assert_eq!(overridden.bandwidth.size, 125 * MIB / 10);
+        assert_eq!(overridden.ops.unwrap().size, 1_500);
     }
 
     #[test]

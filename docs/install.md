@@ -168,8 +168,15 @@ explicitly to limit guest block requests. Guest block requests can be cached
 or combined on the host, so the EBS provisioned IOPS alone do not determine
 an appropriate guest limit.
 
-Each profile defaults to the host budget divided by the lesser of that
-density and its <code>admission.max_per_node</code>. A profile can set any
+For each profile, the effective density is the lesser of the node's
+configured density and the profile's <code>admission.max_per_node</code>.
+The sandbox receives one share of bandwidth per vCPU. The calculation
+reserves one baseline share for each other sandbox in the effective
+density. The resulting fraction of the host budget is
+<code>vcpu / (vcpu + effective_density - 1)</code>. With the default node
+budget and an effective density of four, 1, 2, 4, and 8 vCPU sandboxes get
+125, 200, about 286, and about 364 MiB/s respectively. The same fraction
+applies to the node's operation budget when configured. A profile can set any
 of <code>resources.disk_io.bandwidth_mib_per_sec</code>,
 <code>ops_per_sec</code>, <code>burst_mib</code> and <code>burst_ops</code>
 to override its sandbox budget. Firecracker splits the budget across the
@@ -184,12 +191,13 @@ snapshot. Both engines use <code>Writeback</code> and honor guest flushes.
 The default one-time burst is up to one second's byte budget, capped at
 64 MiB per sandbox. With an operation limit, the default operation burst
 is one second's allocation. A profile that sets only an operation burst
-uses the node's operation budget or the previous 6,000 operations/s
-node budget divided by density if the node budget is absent. Set a burst
+uses its weighted share of the node's operation budget. The fallback node
+budget for that calculation is 6,000 operations/s. Set a burst
 to zero to disable its extra allowance. Snapshot restores inherit the captured
 buckets, including any remaining burst. These per-sandbox limits size
-expected demand. Disk-heavy workloads exceeding the configured density
-can still contend on the volume.
+expected demand. Several larger sandboxes doing I/O at the same time can
+still contend on the volume. Use the measured volume capacity and workload
+mix to size the node budget and density.
 
 Profile definitions are immutable once registered. Before the first install,
 set any custom admission limits or start mode in a profile directory and pass
