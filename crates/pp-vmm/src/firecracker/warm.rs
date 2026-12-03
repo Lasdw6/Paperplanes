@@ -194,7 +194,7 @@ impl WarmStarts {
         let mut cache = slot.cache.lock().map_err(lock_error)?;
         check.check()?;
         cache.last_launch_or_eviction = Some(Instant::now());
-        let base = self.base(vmm, id, &config, &mut cache, check)?;
+        let base = self.base(vmm, id, &config, &mut cache, prefetch_node(warmup), check)?;
         check.check()?;
         let adopted = cache.adopt(id, &vmm.machines, check)?;
         drop(cache);
@@ -236,13 +236,29 @@ impl WarmStarts {
             }
             // Drain initialization and warmup writes before granting credits
             // to the sandbox. Older agents only support this RPC on templates.
-            let timeout = check.io_timeout(machine.readiness_timeout())?;
-            let limit = match machine.guest(Request::PrepareClone, timeout, None)? {
-                Reply::ClonePrepared => vmm.launch_disk_rate_limit(&config)?,
+            let flushed = {
+                let _flush = CreatePhase::begin(id, "clone_flush");
+                let timeout = check.io_timeout(machine.readiness_timeout())?;
+                machine.guest(
+                    Request::PrepareClone {
+                        prefetch_node: false,
+                    },
+                    timeout,
+                    None,
+                )?
+            };
+            let limit = match flushed {
+                Reply::ClonePrepared => {
+                    let _grant = CreatePhase::begin(id, "clone_credit_grant");
+                    vmm.launch_disk_rate_limit(&config)?
+                }
                 Reply::Invalid => vmm.disk_rate_limit(&config, 0),
                 _ => return Err(io::Error::other("guest could not flush clone writes")),
             };
-            machine.update_disk_rate_limit(limit, true, check)?;
+            {
+                let _patch = CreatePhase::begin(id, "clone_disk_limit");
+                machine.update_disk_rate_limit(limit, true, check)?;
+            }
             {
                 let _egress = CreatePhase::begin(id, "clone_egress");
                 machine
@@ -272,13 +288,13 @@ impl WarmStarts {
         // Capture the bases first so a large pool cannot prevent another
         // profile's template from being built during startup.
         for profile in profiles {
-            let StartMode::Warm { pool_size, .. } = &profile.start else {
+            let StartMode::Warm { pool_size, warmup } = &profile.start else {
                 continue;
             };
             let target = pool_size
                 .map_or(profile.admission.max_per_node.get(), u32::from)
                 .min(u32::from(MAX_SLOTS)) as usize;
-            match self.prepare_profile(vmm, profile) {
+            match self.prepare_profile(vmm, profile, prefetch_node(warmup)) {
                 Ok(slot) if target > 0 => pools.push(PoolProfile {
                     id: profile.id.clone(),
                     slot,
@@ -359,6 +375,7 @@ impl WarmStarts {
         &self,
         vmm: &Firecracker,
         profile: &Profile,
+        prefetch_node: bool,
     ) -> Result<Arc<ProfileSlot>, VmmError> {
         profile
             .validate()
@@ -378,6 +395,7 @@ impl WarmStarts {
                 Uuid::new_v4(),
                 &config,
                 &mut cache,
+                prefetch_node,
                 CreateCheck::default(),
             )?;
         }
@@ -420,6 +438,7 @@ impl WarmStarts {
         id: Uuid,
         config: &MachineConfig,
         cache: &mut ProfileCache,
+        prefetch_node: bool,
         check: CreateCheck<'_>,
     ) -> Result<Arc<Base>, VmmError> {
         if config.image.agent_protocol < pp_guest::CLONE_PROTOCOL {
@@ -443,7 +462,7 @@ impl WarmStarts {
         // A request builds its temporary VM under the same ID as its reservation.
         // The clone can use that ID only after the template jail has been removed.
         vmm.allocate(id, &template, None, true)?;
-        let result = capture(vmm, id, &self.directory, check).and_then(|snapshot| {
+        let result = capture(vmm, id, &self.directory, prefetch_node, check).and_then(|snapshot| {
             let base = Arc::new(Base {
                 config: config.clone(),
                 directory: self.directory.join(snapshot.id.to_string()),
@@ -552,6 +571,7 @@ fn capture(
     vmm: &Firecracker,
     id: Uuid,
     directory: &Path,
+    prefetch_node: bool,
     check: CreateCheck<'_>,
 ) -> Result<Snapshot, VmmError> {
     vmm.start_checked(id, check)?;
@@ -560,7 +580,7 @@ fn capture(
         .io_timeout(Duration::from_secs(5))
         .map_err(driver_error)?;
     match machine
-        .guest(Request::PrepareClone, timeout, None)
+        .guest(Request::PrepareClone { prefetch_node }, timeout, None)
         .map_err(driver_error)?
     {
         Reply::ClonePrepared => {}
@@ -570,8 +590,18 @@ fn capture(
             ));
         }
     }
+    // Clones initialize and warm up at workload rates. Launch credits are
+    // charged and installed only after those writes have been flushed.
+    let limit = vmm.disk_rate_limit(&machine.record.config, 0);
+    machine
+        .update_disk_rate_limit(limit, true, check)
+        .map_err(driver_error)?;
     vmm.pause_checked(id, check)?;
     vmm.capture_snapshot(id, directory, check)
+}
+
+fn prefetch_node(warmup: &[Vec<String>]) -> bool {
+    matches!(warmup, [argv] if argv == &["node", "-v"])
 }
 
 fn run_warmup(machine: &Machine, warmup: &[Vec<String>], check: CreateCheck<'_>) -> io::Result<()> {
@@ -653,6 +683,19 @@ mod tests {
         thread,
         time::Duration,
     };
+
+    #[test]
+    fn standalone_node_version_probe_requests_a_template_prefetch() {
+        let probe = vec!["node".to_owned(), "-v".to_owned()];
+        assert!(prefetch_node(std::slice::from_ref(&probe)));
+        assert!(!prefetch_node(&[probe.clone(), probe]));
+        assert!(!prefetch_node(&[vec![
+            "node".into(),
+            "-e".into(),
+            "console.log(process.env)".into(),
+        ]]));
+        assert!(!prefetch_node(&[]));
+    }
 
     #[test]
     fn clone_initialization_rejects_legacy_and_failure_replies() {

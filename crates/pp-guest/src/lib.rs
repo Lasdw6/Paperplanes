@@ -34,7 +34,10 @@ pub enum Request {
     SetClock {
         unix_ns: u64,
     },
-    PrepareClone,
+    PrepareClone {
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        prefetch_node: bool,
+    },
     InitializeClone {
         machine_id: String,
         seed: [u8; 32],
@@ -201,6 +204,37 @@ mod tests {
             to_value(Reply::CloneInitialized).unwrap(),
             json!({"status":"clone_initialized"})
         );
+    }
+
+    #[test]
+    fn template_prefetch_is_compatible_with_protocol_four() {
+        #[derive(Deserialize)]
+        #[serde(tag = "op", rename_all = "snake_case")]
+        enum LegacyRequest {
+            PrepareClone,
+        }
+
+        let legacy = json!({"op":"prepare_clone"});
+        let request: Request = from_value(legacy.clone()).unwrap();
+        assert!(matches!(
+            request,
+            Request::PrepareClone {
+                prefetch_node: false
+            }
+        ));
+        assert_eq!(to_value(request).unwrap(), legacy);
+
+        let request = Request::PrepareClone {
+            prefetch_node: true,
+        };
+        let prefetch = to_value(request).unwrap();
+        let LegacyRequest::PrepareClone = from_value(prefetch.clone()).unwrap();
+        assert!(matches!(
+            from_value(prefetch).unwrap(),
+            Request::PrepareClone {
+                prefetch_node: true
+            }
+        ));
     }
 
     #[test]

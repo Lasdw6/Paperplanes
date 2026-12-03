@@ -259,6 +259,17 @@ impl DiskRateLimit {
         refillable_credit_mib: 0,
     };
 
+    // The private template may read the runtime executable before any sandbox
+    // exists. Restore the workload's limits before capturing the template.
+    pub const TEMPLATE: Self = Self {
+        bandwidth: TokenBucket {
+            size: 64 * MIB,
+            one_time_burst: 0,
+            refill_time: 100,
+        },
+        ..Self::LEGACY
+    };
+
     pub(super) fn for_device(mut self, read_only: bool) -> Self {
         if read_only {
             self.bandwidth = self.read_only_bandwidth.unwrap_or(self.bandwidth);
@@ -746,6 +757,38 @@ mod tests {
         assert_eq!(credits.grant(3_072, false, second), 0);
         let later = second + Duration::from_millis(24_576);
         assert_eq!(credits.grant(3_072, true, later), 3_072);
+    }
+
+    #[test]
+    fn simultaneous_launches_charge_each_credit_once() {
+        use std::sync::{Barrier, Mutex};
+
+        let now = Instant::now();
+        let credits = Mutex::new(LaunchCredits::new(&disk_budget(), now));
+        let start = Barrier::new(100);
+        let grants = thread::scope(|scope| {
+            let launches: Vec<_> = (0..100)
+                .map(|index| {
+                    let start = &start;
+                    let credits = &credits;
+                    scope.spawn(move || {
+                        start.wait();
+                        credits.lock().unwrap().grant(128, index % 2 == 0, now)
+                    })
+                })
+                .collect();
+            launches
+                .into_iter()
+                .map(|launch| launch.join().unwrap())
+                .sum::<u32>()
+        });
+        assert_eq!(grants, 4 * 3_072);
+        let mut credits = credits.into_inner().unwrap();
+        assert_eq!(credits.grant(3_072, false, now), 0);
+        assert_eq!(
+            credits.grant(3_072, false, now + Duration::from_millis(100)),
+            12
+        );
     }
 
     #[test]

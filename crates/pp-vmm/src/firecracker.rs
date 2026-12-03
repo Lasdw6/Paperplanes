@@ -344,6 +344,8 @@ impl Firecracker {
         }
         let disk_rate_limit = match snapshot {
             Some(SnapshotFiles::Manual(_, limit)) => limit,
+            Some(SnapshotFiles::Template(..)) => Some(self.disk_rate_limit(config, 0)),
+            None if internal => Some(DiskRateLimit::TEMPLATE),
             _ => Some(self.disk_rate_limit(config, u32::MAX)),
         };
         let directory = self.instances().join(id.to_string());
