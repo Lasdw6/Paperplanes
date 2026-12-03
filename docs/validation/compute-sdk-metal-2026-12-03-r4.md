@@ -131,7 +131,8 @@ and clone initialization have separate timers. Jailer setup ran during pool prep
   slowest untrimmed TTI was 0.336 s.
 
 The table compares the ten slowest m5n samples by joined create and first-exec interval
-with the other ninety.
+with the other ninety. Clone warmup accounts for most of the measured create path on both
+hosts and is the largest measured difference between the m5n cohorts.
 
 | m5n span, p50 in ms | Faster 90 | Slowest 10 |
 | --- | ---: | ---: |
@@ -291,5 +292,12 @@ official guest command stays unchanged.
 
 ## AWS teardown
 
-The initial pairs were removed and the regional inventory returned zero. EC2 is completing
-teardown of the corrected Burst pairs. The final regional inventory will follow cleanup.
+The preflight at `2026-12-03T14:44:51Z` and the final inventory at `2026-12-03T15:58:04Z`
+both found zero active instances, EBS volumes and ENIs in us-east-1, us-east-2 and
+us-west-2. The inventory between Burst passes also returned zero. All four owner-tagged
+host/runner pairs and their dependent resources were removed. The inventories also found
+zero non-default VPCs, key pairs, launch templates and Elastic IPs, and zero
+benchmark-tagged subnets, gateways, route tables, security groups and rules, ACLs, active
+Spot requests and fleets.
+
+[Before inventory](compute-sdk-metal-2026-12-03-r4/raw/aws-before.json) · [Between passes](compute-sdk-metal-2026-12-03-r4/raw/aws-between.json) · [Final inventory](compute-sdk-metal-2026-12-03-r4/raw/aws-after.json)

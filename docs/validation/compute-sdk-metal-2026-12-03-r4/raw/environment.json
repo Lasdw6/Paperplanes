@@ -77,7 +77,8 @@
         "xfs    639.7G rw,relatime,inode64,logbufs=8,logbsize=32k,sunit=8,swidth=8,noquota",
         "runtime_binary_digest=f77a6fe55887ffa69257708cf0bd88b6eb06f33783451f82055221a53bcf3f93  /usr/local/bin/paperplanes",
         "firecracker_version=Firecracker v1.14.1"
-      ]
+      ],
+      "cleanup_finished_utc": "2026-12-03T15:57:26.9137683Z"
     },
     "r7iz": {
       "runtime_host": "r7iz.metal-16xl",
@@ -98,7 +99,8 @@
         "xfs    639.7G rw,relatime,inode64,logbufs=8,logbsize=32k,noquota",
         "runtime_binary_digest=f77a6fe55887ffa69257708cf0bd88b6eb06f33783451f82055221a53bcf3f93  /usr/local/bin/paperplanes",
         "firecracker_version=Firecracker v1.14.1"
-      ]
+      ],
+      "cleanup_finished_utc": "2026-12-03T15:43:56.0178029Z"
     }
   }
 }
