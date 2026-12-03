@@ -18,8 +18,8 @@ use self::{
     warm::WarmStarts,
 };
 use crate::{
-    Capabilities, CreateCheck, CreatePhase, MachineConfig, PreparedImage, SNAPSHOT_FORMAT_VERSION,
-    Snapshot, SnapshotMetadata, Vmm, VmmError,
+    Capabilities, CreateCheck, CreatePhase, InstanceDiagnostics, MachineConfig, NodeDiagnostics,
+    PreparedImage, SNAPSHOT_FORMAT_VERSION, Snapshot, SnapshotMetadata, Vmm, VmmError,
 };
 use pp_guest::{Reply, Request};
 use pp_profile::{Guest, Profile, ReadinessCheck, Resources};
@@ -984,6 +984,33 @@ impl Vmm for Firecracker {
             .iter()
             .filter_map(|(id, vm)| (!vm.internal.load(Ordering::Acquire)).then_some(*id))
             .collect())
+    }
+
+    fn diagnostics(&self) -> Result<NodeDiagnostics, VmmError> {
+        let instances = self
+            .machines()?
+            .iter()
+            .map(|(&sandbox_id, machine)| {
+                Ok(InstanceDiagnostics {
+                    sandbox_id,
+                    instance_id: machine.record.id,
+                    internal: machine.internal.load(Ordering::Acquire),
+                    disk_credit_mib: machine
+                        .saved_disk_rate_limit()
+                        .map_err(driver_error)?
+                        .map(|limit| limit.refillable_credit_mib),
+                })
+            })
+            .collect::<Result<_, VmmError>>()?;
+        let launch_credits = self
+            .launch_credits
+            .lock()
+            .map_err(lock_error)?
+            .diagnostics(Instant::now());
+        Ok(NodeDiagnostics {
+            instances,
+            launch_credits: Some(launch_credits),
+        })
     }
 
     fn untracked_jails(&self) -> Result<Vec<Uuid>, VmmError> {

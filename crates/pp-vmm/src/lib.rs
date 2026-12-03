@@ -91,6 +91,28 @@ pub struct Capabilities {
     pub cpu_model: String,
 }
 
+#[derive(Debug, Default, Deserialize, Serialize)]
+pub struct NodeDiagnostics {
+    pub instances: Vec<InstanceDiagnostics>,
+    pub launch_credits: Option<LaunchCreditDiagnostics>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct InstanceDiagnostics {
+    pub sandbox_id: Uuid,
+    pub instance_id: Uuid,
+    pub internal: bool,
+    pub disk_credit_mib: Option<u32>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct LaunchCreditDiagnostics {
+    pub available_mib: u64,
+    pub capacity_mib: u64,
+    pub granted_mib: u64,
+    pub refill_mib_per_second: f64,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct PreparedImage {
     pub image_ref: String,
@@ -192,6 +214,9 @@ pub trait Vmm: Send + Sync {
         }
     }
     fn inventory(&self) -> Result<Vec<Uuid>, VmmError>;
+    fn diagnostics(&self) -> Result<NodeDiagnostics, VmmError> {
+        Ok(NodeDiagnostics::default())
+    }
     fn untracked_jails(&self) -> Result<Vec<Uuid>, VmmError> {
         Ok(Vec::new())
     }

@@ -1,0 +1,113 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { attemptFault, checkCredits, createOutcome, execOutcome, exposure, leftovers, recoveryAfter, releaseGate, SliCounters, storageAdmissions } from './results.mjs';
+
+test('only typed capacity rejections leave the create denominator', () => {
+  assert.equal(createOutcome(409, { error: { code: 'capacity_exceeded' } }), 'capacity');
+  assert.equal(createOutcome(409, { error: { code: 'conflict' } }), 'failed');
+  assert.equal(createOutcome(201, { id: 'vm', state: 'starting' }), 'failed');
+  assert.equal(createOutcome(201, { id: 'vm', state: 'running' }), 'ok');
+});
+
+test('customer deadline response is successful and a transport timeout fails', () => {
+  assert.equal(execOutcome(200, { exit_code: 124 }, true), 'timeout');
+  assert.equal(execOutcome(200, { exit_code: 124 }, false), 'failed');
+  assert.equal(execOutcome(200, { exit_code: 124 }, false, true), 'timeout');
+  assert.equal(execOutcome(undefined, undefined, true), 'failed');
+  assert.equal(execOutcome(200, { exit_code: 0, guest_oom_kills: 1 }, false), 'failed');
+});
+
+test('rates keep zero denominators missing and tails use nearest rank', () => {
+  const counters = new SliCounters();
+  const empty = counters.summarize(0);
+  assert.equal(empty.create.success_rate, null);
+  assert.equal(empty.survival.deaths_per_1000_hours, null);
+  const rows = Array.from({ length: 1000 }, (_, i) => ({
+    operation: 'create', outcome: 'ok', duration_ms: i + 1,
+  }));
+  rows.push({ operation: 'create', outcome: 'capacity' }, { operation: 'create', outcome: 'failed' },
+    { operation: 'exec', outcome: 'timeout' }, { operation: 'exec', outcome: 'failed' });
+  rows.push({ operation: 'survival', outcome: 'death' }, { operation: 'survival', outcome: 'death' },
+    { operation: 'survival', outcome: 'retired' });
+  for (const row of rows) counters.add(row);
+  const stats = counters.summarize(7_200_000);
+  assert.equal(stats.create.success_rate, 1000 / 1001);
+  assert.equal(stats.create.capacity_rate, 1 / 1002);
+  assert.deepEqual(stats.create.latency_ms, { n: 1000, p50: 500, p99: 990, p999: 999 });
+  assert.equal(stats.exec.success_rate, 0.5);
+  assert.equal(stats.survival.deaths_per_1000_hours, 1000);
+  assert.equal(releaseGate(stats, [], [], 600_000, false).status, 'flagged');
+  assert.equal(releaseGate(empty, [], [], 600_000, true).status, 'incomplete');
+});
+
+test('recovery needs three completed probes after restoration and after the last failure', () => {
+  const probe = (start, outcome) => ({
+    operation: 'recovery-probe', started_ms: start, time_ms: start + 1, outcome,
+  });
+  const initial = [probe(1, 'ok'), probe(2, 'ok'), probe(3, 'ok'), probe(4, 'failed'), probe(5, 'ok'), probe(6, 'ok')];
+  assert.equal(recoveryAfter(initial, 3), null);
+  assert.equal(recoveryAfter([...initial, probe(7, 'ok')], 3), 5);
+});
+
+test('retired resources and unacknowledged creates remain visible beside warm pool resources', () => {
+  const sample = {
+    sqlite: { active: { stale: { ready: true, labels: { 'bench.reliability.run': 'run' } } }, tombstones: 25 },
+    jails: { warm: {}, physical: {} }, cgroups: { physical: [], warm: [{ pid: 1 }] },
+    netns: ['pp-warm', 'pp-old'], host_veths: ['ppv1'], mounts: [],
+  };
+  assert.deepEqual(leftovers(sample, ['old'], { old: { instance_id: 'physical', host_dev: 'ppv1', namespace: 'pp-old' } },
+    { runId: 'run', known: new Set(['old']) }),
+  ['jailer directory old', 'cgroup old', 'veth/slot old', 'TAP/network namespace old', 'unacknowledged create stale']);
+});
+
+test('credit accounting tolerates grant timing and detects a lost launch balance', () => {
+  const snapshot = (ms, available, granted, pid = 1) => ({
+    boot_id: 'boot', diagnostic_monotonic_ms: ms, services: { 'paperplanes-node': { pid } },
+    node_diagnostics: { launch_credits: {
+      available_mib: available, granted_mib: granted, capacity_mib: 12000, refill_mib_per_second: 125,
+    } },
+  });
+  const before = snapshot(0, 6000, 0);
+  assert.equal(checkCredits(before, snapshot(10000, 6250, 1000)).ok, true);
+  assert.equal(checkCredits(before, snapshot(10000, 5000, 1000)).ok, false);
+  assert.equal(checkCredits(before, snapshot(10000, 12000, 0, 2)).ok, true);
+});
+
+test('steady sandbox time subtracts the birth time and only overlapping fault windows', () => {
+  assert.deepEqual(exposure(100, 300, []), { all: 200, steady: 200 });
+  assert.deepEqual(exposure(100, 300, [[30, 120], [200, 215], [290, 350]]),
+    { all: 200, steady: 155 });
+  assert.deepEqual(exposure(100, 90, []), { all: 0, steady: 0 });
+});
+
+test('a new in-flight reservation during post-fault churn is not a stranded row', () => {
+  const sample = {
+    unix_ms: 50_000,
+    sqlite: { active: {
+      fresh: { ready: false, created_at_ms: 49_900, labels: { 'bench.reliability.run': 'run' } },
+      stale: { ready: false, created_at_ms: 10_000, labels: { 'bench.reliability.run': 'run' } },
+    } },
+  };
+  assert.deepEqual(leftovers(sample, [], {}, { runId: 'run', known: new Set(), minUnacknowledgedAgeMs: 30_000 }),
+    ['pending reservation stale']);
+});
+
+test('an in-flight create or exec interrupted by a fault belongs to the fault window', () => {
+  const windows = [{ index: 1, elapsed_start_ms: 20_000, elapsed_end_ms: 50_000 }];
+  assert.equal(attemptFault({ operation: 'exec', elapsed_ms: 16_559, duration_ms: 3749 }, windows), 1);
+  assert.equal(attemptFault({ operation: 'create', elapsed_ms: 2900, duration_ms: 51_000 }, windows), 1);
+  assert.equal(attemptFault({ operation: 'exec', elapsed_ms: 16_000, duration_ms: 1000 }, windows), undefined);
+  assert.equal(attemptFault({ operation: 'exec', elapsed_ms: 50_000, duration_ms: 1000 }, windows), undefined);
+  assert.equal(attemptFault({ operation: 'survival', elapsed_ms: 16_559, duration_ms: 3749 }, windows), undefined);
+});
+
+test('full state can commit from allocated WAL pages or fail safely', () => {
+  const commit = { outcome: 'ok', status: 201 };
+  const rejected = { outcome: 'failed', status: 500 };
+  assert.deepEqual(storageAdmissions('full-state', [commit, rejected]),
+    { ok: true, attempts: 2, committed: 1, rejected: 1 });
+  assert.equal(storageAdmissions('full-state', []).ok, false);
+  assert.equal(storageAdmissions('full-state', [{ outcome: 'failed' }]).ok, false);
+  assert.equal(storageAdmissions('sqlite-fsync', [commit]).ok, false);
+  assert.equal(storageAdmissions('sqlite-fsync', [rejected]).ok, true);
+});
