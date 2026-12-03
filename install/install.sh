@@ -3,7 +3,7 @@ set -euo pipefail
 umask 077
 
 usage() {
-    echo "Usage: $0 [--token-config HASHES.json] [--max-sandboxes LIMIT] [--profiles-dir DIRECTORY] [--rootfs IMAGE] [--sandbox-dir DIRECTORY] [--memory-reserve-mib MIB] [--disk-reserve-mib MIB] [--release vVERSION]"
+    echo "Usage: $0 [--token-config HASHES.json] [--max-sandboxes LIMIT] [--profiles-dir DIRECTORY] [--rootfs IMAGE] [--sandbox-dir DIRECTORY] [--memory-reserve-mib MIB] [--disk-reserve-mib MIB] [--network-pool-size COUNT] [--network-setup-concurrency COUNT] [--release vVERSION]"
 }
 
 rootfs=
@@ -13,10 +13,12 @@ max_sandboxes=64
 sandbox_dir=
 memory_reserve=
 disk_reserve=
+network_pool_size=
+network_setup_concurrency=
 release=
 while (( $# )); do
     case "$1" in
-        --rootfs|--token-config|--max-sandboxes|--profiles-dir|--sandbox-dir|--memory-reserve-mib|--disk-reserve-mib|--release)
+        --rootfs|--token-config|--max-sandboxes|--profiles-dir|--sandbox-dir|--memory-reserve-mib|--disk-reserve-mib|--network-pool-size|--network-setup-concurrency|--release)
             if (( $# < 2 )); then usage >&2; exit 2; fi
             case "$1" in
                 --rootfs) rootfs="$2" ;;
@@ -26,6 +28,8 @@ while (( $# )); do
                 --sandbox-dir) sandbox_dir="$2" ;;
                 --memory-reserve-mib) memory_reserve="$2" ;;
                 --disk-reserve-mib) disk_reserve="$2" ;;
+                --network-pool-size) network_pool_size="$2" ;;
+                --network-setup-concurrency) network_setup_concurrency="$2" ;;
                 --release) release="$2" ;;
             esac
             shift 2 ;;
@@ -72,6 +76,17 @@ memory_reserve="${memory_reserve:-$(previous MEMORY_RESERVE_MIB)}"
 memory_reserve="${memory_reserve:-2048}"
 disk_reserve="${disk_reserve:-$(previous DISK_RESERVE_MIB)}"
 disk_reserve="${disk_reserve:-1024}"
+network_pool_size="${network_pool_size:-$(previous NETWORK_POOL_SIZE)}"
+network_setup_concurrency="${network_setup_concurrency:-$(previous NETWORK_SETUP_CONCURRENCY)}"
+if [[ -n "$network_pool_size" ]] &&
+   { [[ ! "$network_pool_size" =~ ^(0|[1-9][0-9]{0,2})$ ]] || (( network_pool_size > 256 )); }; then
+    echo "Set the network pool size to an integer from 0 to 256." >&2
+    exit 2
+fi
+if [[ -n "$network_setup_concurrency" && ! "$network_setup_concurrency" =~ ^[1-9][0-9]{0,8}$ ]]; then
+    echo "Set network setup concurrency to a positive integer of up to nine digits." >&2
+    exit 2
+fi
 if [[ ! "$sandbox_dir" =~ ^/[a-zA-Z0-9_./-]+$ || ! -d "$sandbox_dir" ||
       ! "$memory_reserve" =~ ^[0-9]{1,9}$ || ! "$disk_reserve" =~ ^[0-9]{1,9}$ ||
       ( -n "$release" && ! "$release" =~ ^v[0-9][0-9A-Za-z.-]*$ ) ]]; then
@@ -121,7 +136,7 @@ if [[ -d "$sandbox_dir/jails" ]]; then
     fi
 fi
 
-packages=(ca-certificates curl e2fsprogs iproute2 jq nftables openssl util-linux)
+packages=(ca-certificates conntrack curl e2fsprogs iproute2 jq nftables openssl util-linux)
 if [[ -n "$release" ]]; then
     packages+=(zstd)
 else
@@ -261,6 +276,16 @@ if [[ ! -f "$config/server.env" ]]; then
 fi
 printf 'SANDBOX_DIR=%s\nMEMORY_RESERVE_MIB=%s\nDISK_RESERVE_MIB=%s\n' \
     "$sandbox_dir" "$memory_reserve" "$disk_reserve" > "$config/node.env"
+printf 'NETWORK_POOL_SIZE=%s\nNETWORK_SETUP_CONCURRENCY=%s\n' \
+    "$network_pool_size" "$network_setup_concurrency" >> "$config/node.env"
+node_network_args=()
+if [[ -n "$network_pool_size" ]]; then
+    node_network_args+=("--network-pool-size=$network_pool_size")
+fi
+if [[ -n "$network_setup_concurrency" ]]; then
+    node_network_args+=("--network-setup-concurrency=$network_setup_concurrency")
+fi
+printf 'NODE_NETWORK_ARGS="%s"\n' "${node_network_args[*]}" >> "$config/node.env"
 install -d -m 0755 /etc/systemd/system/paperplanes-node.service.d
 printf '[Unit]\nRequiresMountsFor=%s\n\n[Service]\nReadWritePaths=%s\n' "$sandbox_dir" "$sandbox_dir" \
     > /etc/systemd/system/paperplanes-node.service.d/storage.conf

@@ -19,6 +19,19 @@ jobs:
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
       - run: python3 -B -m unittest discover -s install -p test_validate_metal.py
+      - name: Test network pool isolation and cleanup
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends conntrack iproute2 nftables
+          sudo modprobe tun
+          test_bin="$(cargo test -p pp-vmm --locked --no-run --message-format=json |
+            jq -r 'select(.reason == "compiler-artifact" and .profile.test and .target.name == "pp_vmm") | .executable')"
+          sudo unshare --mount --net --propagation private -- sh -ec '
+            mount -t tmpfs tmpfs /run
+            mount -t sysfs sysfs /sys
+            export PP_NETWORK_POOL_TEST=1
+            exec "$1" --ignored --exact firecracker::network::pool::tests::isolates_egress_between_claims_and_cleans_up_networks
+          ' sh "$test_bin"
 
   static-linux:
     runs-on: ubuntu-latest

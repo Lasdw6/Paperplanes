@@ -1,3 +1,7 @@
+mod pool;
+
+pub(super) use pool::NetworkPool;
+
 use pp_profile::Egress;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -68,7 +72,7 @@ impl Drop for NetworkSetup<'_> {
     }
 }
 
-#[derive(Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
 pub struct Network {
     namespace: String,
     host_dev: String,
@@ -82,20 +86,26 @@ pub struct Network {
 impl Network {
     pub fn new(id: Uuid, slot: u16) -> Self {
         let short = id.simple().to_string();
-        let offset = slot * 4;
-        let [high, low] = offset.to_be_bytes();
+        let [high, low] = (slot * 4).to_be_bytes();
         Self {
             namespace: format!("pp-{short}"),
             host_dev: format!("ppv{slot:03x}{}", &short[..8]),
             tap: default_tap(),
             table: format!("pp_{short}"),
             host_ip: Ipv4Addr::new(198, 18, high, low + 1),
-            namespace_ip: Ipv4Addr::new(198, 18, high, low + 2),
+            namespace_ip: namespace_ip(slot),
         }
     }
 
     pub fn path(&self) -> PathBuf {
         Path::new("/run/netns").join(&self.namespace)
+    }
+
+    pub fn matches_slot(&self, slot: u16) -> bool {
+        self.namespace
+            .strip_prefix("pp-")
+            .and_then(|name| Uuid::parse_str(name).ok())
+            .is_some_and(|id| *self == Self::new(id, slot))
     }
 
     pub fn tap(&self) -> &str {
@@ -108,6 +118,8 @@ impl Network {
 
     pub fn create(&self, uid: u32, egress: &Egress) -> io::Result<()> {
         let policy = namespace_policy(egress)?;
+        // A crash can leave host conntrack entries without a surviving link.
+        Self::clear_conntrack(self.namespace_ip)?;
         ip(&["netns", "add", &self.namespace])?;
         ip(&[
             "link",
@@ -162,15 +174,56 @@ table ip {table} {{
 "#
         );
         nft(&mut Command::new("nft"), &root_policy)?;
-        let mut ns_nft = Command::new("ip");
-        ns_nft.args(["netns", "exec", &self.namespace, "nft"]);
-        nft(&mut ns_nft, &policy)?;
+        self.install_policy(&policy)?;
         self.ns_batch(&format!(
             "link set dev lo up\nlink set dev {} up\nlink set dev {UPLINK} up\nroute add default via {}\n",
             self.tap(), self.host_ip,
         ))?;
         ip(&["link", "set", "dev", &self.host_dev, "up"])?;
         self.ns(&["sysctl", "-qw", "net.ipv4.ip_forward=1"])
+    }
+
+    pub fn apply_egress(&self, egress: &Egress) -> io::Result<()> {
+        // Ready stacks have never run a VM and have an empty egress chain.
+        if egress.allowlist.is_empty() {
+            return Ok(());
+        }
+        let rules = egress_rules(egress)?;
+        let mut batch = String::new();
+        for rule in rules.lines() {
+            use std::fmt::Write as _;
+            writeln!(batch, "add rule inet paperplanes egress {rule}")
+                .expect("writing to a string succeeds");
+        }
+        self.install_policy(&batch)
+    }
+
+    fn install_policy(&self, policy: &str) -> io::Result<()> {
+        let mut command = Command::new("ip");
+        command.args(["netns", "exec", &self.namespace, "nft"]);
+        nft(&mut command, policy)
+    }
+
+    fn clear_conntrack(address: Ipv4Addr) -> io::Result<()> {
+        let address = address.to_string();
+        for direction in ["--orig-src", "--orig-dst"] {
+            let reply = Command::new("conntrack")
+                .env("LC_ALL", "C")
+                .args(["-D", "-f", "ipv4", direction, &address])
+                .output()?;
+            let stderr = String::from_utf8_lossy(&reply.stderr);
+            let no_entries = reply.status.code() == Some(1)
+                && stderr.lines().count() == 1
+                && stderr
+                    .trim_end()
+                    .ends_with(": 0 flow entries have been deleted.");
+            if !reply.status.success() && !no_entries {
+                return Err(io::Error::other(format!(
+                    "could not clear conntrack for {address}: {stderr}"
+                )));
+            }
+        }
+        Ok(())
     }
 
     pub fn remove(&self) -> io::Result<()> {
@@ -206,7 +259,7 @@ table ip {table} {{
                 error.get_or_insert(failure);
             }
         }
-        error.map_or(Ok(()), Err)
+        error.map_or_else(|| Self::clear_conntrack(self.namespace_ip), Err)
     }
 
     pub fn remove_orphans() -> io::Result<()> {
@@ -214,11 +267,13 @@ table ip {table} {{
             let entry = entry?;
             let name = entry.file_name();
             if let Some(name) = name.to_str()
-                && name.strip_prefix("ppv").is_some_and(|suffix| {
-                    suffix.len() == 11 && suffix.bytes().all(|byte| byte.is_ascii_hexdigit())
-                })
+                && let Some(suffix) = name.strip_prefix("ppv")
+                && suffix.len() == 11
+                && suffix.bytes().all(|byte| byte.is_ascii_hexdigit())
             {
+                let slot = u16::from_str_radix(&suffix[..3], 16).expect("verified hex slot");
                 ip(&["link", "del", name])?;
+                Self::clear_conntrack(namespace_ip(slot))?;
             }
         }
         if Path::new("/run/netns").exists() {
@@ -272,6 +327,11 @@ table ip {table} {{
     }
 }
 
+fn namespace_ip(slot: u16) -> Ipv4Addr {
+    let [high, low] = (slot * 4).to_be_bytes();
+    Ipv4Addr::new(198, 18, high, low + 2)
+}
+
 fn default_tap() -> String {
     TAP.into()
 }
@@ -281,7 +341,7 @@ fn runtime_name(name: &str, prefix: &str) -> bool {
         .is_some_and(|suffix| suffix.len() == 32 && Uuid::parse_str(suffix).is_ok())
 }
 
-fn namespace_policy(egress: &Egress) -> io::Result<String> {
+fn egress_rules(egress: &Egress) -> io::Result<String> {
     use std::fmt::Write as _;
     let mut rules = String::new();
     for rule in &egress.allowlist {
@@ -294,9 +354,14 @@ fn namespace_policy(egress: &Egress) -> io::Result<String> {
                 "Firecracker egress rules require an IPv4 address or CIDR",
             ));
         };
-        writeln!(rules, r#"        iifname "{TAP}" oifname "{UPLINK}" ip saddr {GUEST_IP} ip daddr {address}/{prefix} tcp dport {} ct state {{ new, established }} accept"#, rule.port)
+        writeln!(rules, r#"iifname "{TAP}" oifname "{UPLINK}" ip saddr {GUEST_IP} ip daddr {address}/{prefix} tcp dport {} ct state {{ new, established }} accept"#, rule.port)
             .expect("writing to a string succeeds");
     }
+    Ok(rules)
+}
+
+fn namespace_policy(egress: &Egress) -> io::Result<String> {
+    let rules = egress_rules(egress)?;
     Ok(format!(
         r#"
 table inet paperplanes {{
@@ -307,9 +372,11 @@ table inet paperplanes {{
         type filter hook forward priority filter; policy drop;
         iifname "{TAP}" ip daddr 169.254.0.0/16 drop
         iifname "{TAP}" ip daddr {TRANSIT_RANGE} drop
-{rules}
+        jump egress
         iifname "{UPLINK}" oifname "{TAP}" ip daddr {GUEST_IP} ct state {{ established, related }} accept
     }}
+    chain egress {{
+{rules}    }}
 }}
 table ip paperplanes {{
     chain nat {{
