@@ -79,7 +79,20 @@ async fn create(app: &Router, key: Option<&str>, body: Value) -> Response {
 async fn concurrent_creates_enforce_the_profile_and_server_caps() {
     let dir = tempfile::tempdir().unwrap();
     let mut profiles = pp_profile::built_in_profiles().unwrap();
-    profiles[0].admission.max_per_node = NonZeroU32::MIN;
+    profiles
+        .iter_mut()
+        .find(|profile| profile.id == "agent")
+        .unwrap()
+        .admission
+        .max_per_node = NonZeroU32::MIN;
+    // Both contenders for the last slot need a supported launch mode.
+    let mut alternate = profiles
+        .iter()
+        .find(|profile| profile.id == "ci")
+        .unwrap()
+        .clone();
+    alternate.id = "ci-alternate".into();
+    profiles.push(alternate);
     let app = server_router(
         Store::open(&dir.path().join("runtime.sqlite3"), "capacity").unwrap(),
         RuntimeToken::new(TOKEN).unwrap(),
@@ -116,14 +129,14 @@ async fn concurrent_creates_enforce_the_profile_and_server_caps() {
         }
     }
     assert_eq!(admitted, 1);
-    let (ci, browser) = tokio::join!(
+    let (ci, alternate) = tokio::join!(
         create(&app, None, json!({"profile_id": "ci"})),
-        create(&app, None, json!({"profile_id": "browser"})),
+        create(&app, None, json!({"profile_id": "ci-alternate"})),
     );
     let rejected = if ci.status() == StatusCode::CREATED {
-        browser
+        alternate
     } else {
-        assert_eq!(browser.status(), StatusCode::CREATED);
+        assert_eq!(alternate.status(), StatusCode::CREATED);
         ci
     };
     let error: ErrorEnvelope = read(rejected, StatusCode::CONFLICT).await;
@@ -136,6 +149,9 @@ async fn concurrent_creates_enforce_the_profile_and_server_caps() {
             current: 2,
         })
     );
+    let listed: List<Sandbox> =
+        read(call(&app, Method::GET, SANDBOXES).await, StatusCode::OK).await;
+    assert_eq!(listed.items.len(), 2);
 }
 
 #[tokio::test]
