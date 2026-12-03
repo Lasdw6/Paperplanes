@@ -1223,19 +1223,22 @@ impl Machine {
         is_read_only: bool,
         check: CreateCheck<'_>,
     ) -> io::Result<()> {
-        self.api_checked(
-            "PUT",
-            &format!("/drives/{id}"),
-            json!({
-                "drive_id": id, "path_on_host": format!("/{file}"),
-                "is_root_device": is_root_device, "is_read_only": is_read_only,
-                "cache_type": "Writeback",
-                "io_engine": "Sync",
-                "rate_limiter": self.disk_rate_limit(),
-            }),
-            check,
-        )
-        .map(drop)
+        let path = format!("/drives/{id}");
+        let prefer_async = std::env::var("PP_NODE_DISK_IO_ENGINE").as_deref() == Ok("Async");
+        let io_engine = host::configure_drive(
+            id,
+            file,
+            is_root_device,
+            is_read_only,
+            self.disk_rate_limit(),
+            prefer_async,
+            |body| self.api_checked("PUT", &path, body, check).map(drop),
+        )?;
+        tracing::debug!(
+            target: "pp_exec_stats", sandbox = %self.record.id, drive = id, io_engine,
+            "sandbox drive attached"
+        );
+        Ok(())
     }
 
     fn guest(&self, request: Request, timeout: Duration, exec: Option<Uuid>) -> io::Result<Reply> {

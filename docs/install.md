@@ -126,8 +126,10 @@ To use reflinks for custom images, place their root filesystems in
 directory. A create
 that would consume the headroom returns HTTP 409 <code>capacity_exceeded</code>
 with scope <code>host</code> and the limiting resource's counts in MiB.
-Each sandbox has a cgroup v2 CPU quota matching its vCPUs and a memory limit
-that includes monitor overhead and 512 MiB for host-side disk writeback.
+Each sandbox has a cgroup v2 CPU quota for its vCPUs plus a quarter of one
+host core for the monitor and I/O work. Its memory limit includes monitor
+overhead and a host-side drive cache allowance of one-quarter of guest memory,
+bounded between 512 MiB and 4 GiB. Host admission reserves the full limit.
 Each VM accepts one in-flight guest request.
 
 The node prepares isolated namespace, TAP, and firewall stacks before it
@@ -172,6 +174,13 @@ of <code>resources.disk_io.bandwidth_mib_per_sec</code>,
 <code>ops_per_sec</code>, <code>burst_mib</code> and <code>burst_ops</code>
 to override its sandbox budget. Firecracker splits the budget across the
 sandbox's virtio block devices and applies it to reads and writes together.
+
+The default drive engine is <code>Sync</code>. To compare the preview
+<code>Async</code> engine on a test node, set
+<code>PP_NODE_DISK_IO_ENGINE=Async</code> in a node service drop-in and restart
+the node. New writable drive attachments use it and fall back to Sync when
+Firecracker cannot set up io_uring. The engine is retained in a saved VM
+snapshot. Both engines use <code>Writeback</code> and honor guest flushes.
 The default one-time burst is up to one second's byte budget, capped at
 64 MiB per sandbox. With an operation limit, the default operation burst
 is one second's allocation. A profile that sets only an operation burst

@@ -136,7 +136,7 @@ if [[ -d "$sandbox_dir/jails" ]]; then
     fi
 fi
 
-packages=(ca-certificates conntrack curl e2fsprogs iproute2 jq nftables openssl util-linux)
+packages=(ca-certificates conntrack curl e2fsprogs ethtool iproute2 jq nftables openssl util-linux)
 if [[ -n "$release" ]]; then
     packages+=(zstd)
 else

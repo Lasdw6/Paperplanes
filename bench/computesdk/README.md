@@ -102,8 +102,13 @@ remains after the bundled image supplies the tools.
 
 - Set `RUST_LOG=info,pp_exec_stats=debug` on the node for the diagnostic
   run. Correlate `pp_create`, `pp_exec` and `pp_exec_stats` by sandbox ID.
-  The new exec events include guest block write and Ethernet byte deltas,
-  cgroup CPU use and throttling, memory.high events and I/O pressure time.
+  Exec events include guest block write and Ethernet byte deltas, cgroup
+  CPU use and throttling, vCPU thread CPU time, memory.high and memory.max
+  events, host direct reclaim scans, and I/O pressure time. The end-of-exec
+  memory snapshot reports peak and current charges plus anonymous, kernel,
+  file, dirty and writeback bytes. Subtract vCPU CPU time from cgroup CPU
+  time to estimate other CPU usage. Pair a fall in host reclaim with the
+  guest's `pgscan_direct` and typecheck wall time.
   Guest counters describe the whole VM during the exec and are guest-reported.
   The original DAX run executes all phases in a single call. For phase
   attribution, run each upstream step as a separate diagnostic exec on the
@@ -113,31 +118,42 @@ remains after the bundled image supplies the tools.
   Compare the fetch's RX bytes and elapsed time with a controlled TCP
   download to `/dev/null` from an allowed endpoint and the same download
   directly on the host. Record link MTU and `ethtool -k` on the guest,
-  namespace TAP, both veth endpoints and the physical uplink.
+  namespace TAP, both veth endpoints and the physical uplink. Take
+  `ip -s link` and `nstat -asz TcpRetransSegs TcpExtTCPRcvCoalesce`
+  readings before and after each transfer. Check that allowed downloads
+  complete and a fresh connection to a non-allowlisted endpoint is blocked.
 - Compare host and guest `/proc/cpuinfo` flags for AVX2, BMI2 and other
   features used by the toolchain. The runtime supplies eight vCPUs for DAX
   and leaves Firecracker's optional CPU template unset. The host quota is
-  eight CPU-seconds per second for the whole VM, including device emulation.
+  8.25 CPU-seconds per second for the whole VM, including device emulation.
   Look for cgroup throttling and memory.high events during install and
   typecheck before attributing time to either limit.
 
 The network path uses a virtio-net TAP, a veth pair, stateful forwarding and
 masquerade in the namespace and host. The upstream 6.1 guest config builds
-virtio-net in. Firecracker negotiates checksum and TCP segmentation offloads
-with it and configures TAP offloads from the negotiated guest features. The
-runtime has no network rate limiter. NAT lookups track connections in both
-namespaces and the forward chains check packets, but the single-sandbox trace
-has no evidence that either layer is saturated. Use the counters and controlled
-download to localize the bottleneck before changing the MTU or firewall path.
+virtio-net in. Firecracker configures TAP checksum and segmentation offloads
+from the negotiated virtio features. The runtime requests software GRO on the
+veth interfaces and the bundled guest requests it on eth0. The routed sandbox
+path uses a 1500-byte MTU so a jumbo-capable uplink can still serve peers reached
+over standard Ethernet paths. NAT and egress filtering apply to the same
+routed traffic.
 [Guest kernel config](https://github.com/firecracker-microvm/firecracker/blob/v1.14.1/resources/guest_configs/microvm-kernel-ci-x86_64-6.1.config) ·
 [Firecracker virtio-net device](https://github.com/firecracker-microvm/firecracker/blob/v1.14.1/src/vmm/src/devices/virtio/net/device.rs)
 
 Firecracker v1.14.1 supports the `Async` block engine on hosts with
 io_uring support, starting at Linux 5.10.51. Upstream measured higher
 parallel uncached I/O throughput on NVMe and documents additional CPU
-use and device setup latency. Paperplanes uses `Sync` while Async remains
-in developer preview. `Writeback` preserves guest flush semantics for
-snapshots and durable data. Quantify their cost on the target filesystem
-before changing either choice.
+use and device setup latency. Test `PP_NODE_DISK_IO_ENGINE=Async` on a
+dedicated node and compare against the default `Sync` with repeated cold
+checkouts on the same storage. Verify the selected engine in the drive
+attachment event or Firecracker's `GET /vm/config`. Capture deltas in completed
+reads, writes, flushes and their timings from guest `/proc/diskstats`.
+Use `findmnt -o TARGET,FSTYPE,OPTIONS` to confirm the mount and
+`/sys/block/vd*/queue/{scheduler,nr_requests,write_cache}` and
+`/sys/block/vd*/mq/*/nr_tags` to record the active scheduler and queue depth.
+The pinned release exposes a single queue per drive with 256 descriptors.
+The writable ext4 upper and overlay mounts use `noatime`. Ext4 keeps its
+default journal commit interval and barriers. `Writeback` honors guest
+flushes with either engine.
 [Firecracker block I/O engine](https://github.com/firecracker-microvm/firecracker/blob/v1.14.1/docs/api_requests/block-io-engine.md) ·
 [Firecracker block caching](https://github.com/firecracker-microvm/firecracker/blob/v1.14.1/docs/api_requests/block-caching.md)
