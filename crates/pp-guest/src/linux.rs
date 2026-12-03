@@ -303,7 +303,11 @@ fn enable_guest_gro() -> io::Result<()> {
 fn handle(request: Request, accepted: Instant) -> Reply {
     let result = match request {
         Request::Health => Ok(Reply::Ok),
-        Request::Exec(request) => exec(request, accepted).map(Reply::Exec),
+        Request::Exec {
+            argv,
+            timeout_ms,
+            vm_stats,
+        } => exec(ExecRequest { argv, timeout_ms }, accepted, vm_stats).map(Reply::Exec),
         Request::Read { path } => read(&path).map(|bytes| Reply::File(FileData::encode(&bytes))),
         Request::Write { path, data } => data
             .decode()
@@ -644,15 +648,15 @@ fn write(path: &str, bytes: &[u8]) -> io::Result<()> {
     file.sync_all()
 }
 
-fn exec(request: ExecRequest, accepted: Instant) -> io::Result<ExecReply> {
+fn exec(request: ExecRequest, accepted: Instant, vm_stats: bool) -> io::Result<ExecReply> {
     let received = Instant::now();
     let io_before = GuestIo::sample();
-    let vm_before = GuestVm::sample();
     let (program, args) = request
         .argv
         .split_first()
         .ok_or(io::ErrorKind::InvalidInput)?;
-    let timeout = Duration::from_millis(exec_timeout(&request).into());
+    let timeout = Duration::from_millis(exec_timeout(request.timeout_ms).into());
+    let vm_before = if vm_stats { GuestVm::sample() } else { None };
     let mut child = match Command::new(program)
         .args(args)
         .env_clear()
@@ -722,10 +726,9 @@ fn exec(request: ExecRequest, accepted: Instant) -> io::Result<ExecReply> {
     }
     let exited = Instant::now();
     let io_after = GuestIo::sample();
-    let vm_after = GuestVm::sample();
-    let guest_oom_kills = vm_before
+    let vm = vm_before.and_then(|before| Some((before, GuestVm::sample()?)));
+    let guest_oom_kills = vm
         .as_ref()
-        .zip(vm_after.as_ref())
         .and_then(|(before, after)| delta(before.oom_kill, after.oom_kill))
         .filter(|&count| count > 0);
     Ok(ExecReply {
@@ -743,9 +746,7 @@ fn exec(request: ExecRequest, accepted: Instant) -> io::Result<ExecReply> {
             write_bytes: delta(io_before.write_bytes, io_after.write_bytes),
             rx_bytes: delta(io_before.rx_bytes, io_after.rx_bytes),
             tx_bytes: delta(io_before.tx_bytes, io_after.tx_bytes),
-            vm: vm_before
-                .zip(vm_after)
-                .map(|(before, after)| Box::new(before.delta(after))),
+            vm: vm.map(|(before, after)| Box::new(before.delta(after))),
         }),
     })
 }

@@ -135,7 +135,7 @@ fn start(vmm: &Firecracker, profile: &Profile, config: &MachineConfig) -> Uuid {
 }
 
 fn exec(vmm: &Firecracker, id: Uuid, command: &str) -> String {
-    let request = Request::Exec(pp_api::ExecRequest {
+    let request = Request::exec(pp_api::ExecRequest {
         argv: vec!["/bin/sh".into(), "-ec".into(), command.into()],
         timeout_ms: Some(2_000),
     });

@@ -80,7 +80,7 @@ impl NodeRequest {
         match self {
             Self::Guest {
                 id,
-                request: GuestRequest::Exec(_),
+                request: GuestRequest::Exec { .. },
             } => Some(*id),
             _ => None,
         }

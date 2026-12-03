@@ -64,7 +64,7 @@ impl AppState {
     }
 
     async fn guest(self, id: Uuid, request: GuestRequest) -> Result<Reply, HttpError> {
-        let admission = matches!(&request, GuestRequest::Exec(_)).then(Instant::now);
+        let admission = matches!(&request, GuestRequest::Exec { .. }).then(Instant::now);
         let permit = self.guests.acquire(id).map_err(RuntimeError::from)?;
         let queued = admission.map(|_| Instant::now());
         self.run(move |runtime| {
@@ -409,7 +409,7 @@ async fn run_exec(
     id: Uuid,
     request: ExecRequest,
 ) -> Result<ExecResult, HttpError> {
-    match state.guest(id, GuestRequest::Exec(request)).await? {
+    match state.guest(id, GuestRequest::exec(request)).await? {
         Reply::Exec(reply) => Ok(reply.result),
         _ => Err(HttpError::internal("unexpected guest exec response")),
     }

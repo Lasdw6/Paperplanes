@@ -18,7 +18,12 @@ pub const MAX_FRAME: usize = 2 * 1024 * 1024;
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum Request {
     Health,
-    Exec(ExecRequest),
+    Exec {
+        argv: Vec<String>,
+        timeout_ms: Option<u32>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        vm_stats: bool,
+    },
     Read {
         path: String,
     },
@@ -35,6 +40,16 @@ pub enum Request {
         seed: [u8; 32],
         unix_ns: u64,
     },
+}
+
+impl Request {
+    pub fn exec(request: ExecRequest) -> Self {
+        Self::Exec {
+            argv: request.argv,
+            timeout_ms: request.timeout_ms,
+            vm_stats: false,
+        }
+    }
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -70,7 +85,11 @@ pub struct ExecTimings {
     pub rx_bytes: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tx_bytes: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_vm_counters",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub vm: Option<Box<ExecVmCounters>>,
 }
 
@@ -81,6 +100,21 @@ pub struct ExecVmCounters {
     pub scanned_kswapd: Option<u64>,
     pub reclaimed_direct: Option<u64>,
     pub reclaimed_kswapd: Option<u64>,
+}
+
+fn deserialize_vm_counters<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Box<ExecVmCounters>>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum VmPayload {
+        Counters(Box<ExecVmCounters>),
+        Invalid(serde::de::IgnoredAny),
+    }
+    match VmPayload::deserialize(deserializer)? {
+        VmPayload::Counters(counters) => Ok(Some(counters)),
+        VmPayload::Invalid(_) => Ok(None),
+    }
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -132,9 +166,8 @@ pub fn read_frame<T: DeserializeOwned>(reader: &mut impl Read) -> io::Result<T> 
     Ok(serde_json::from_slice(&bytes)?)
 }
 
-pub fn exec_timeout(request: &ExecRequest) -> u32 {
-    request
-        .timeout_ms
+pub fn exec_timeout(timeout_ms: Option<u32>) -> u32 {
+    timeout_ms
         .unwrap_or(DEFAULT_EXEC_TIMEOUT_MS)
         .min(MAX_EXEC_TIMEOUT_MS)
 }
@@ -171,7 +204,37 @@ mod tests {
     }
 
     #[test]
+    fn exec_sampling_requires_an_explicit_request() {
+        #[derive(Deserialize)]
+        #[serde(tag = "op", rename_all = "snake_case")]
+        enum LegacyRequest {
+            Exec(ExecRequest),
+        }
+        let legacy = json!({"op": "exec", "argv": ["true"], "timeout_ms": null});
+        let request: Request = from_value(legacy.clone()).unwrap();
+        assert!(matches!(
+            request,
+            Request::Exec {
+                vm_stats: false,
+                ..
+            }
+        ));
+        assert_eq!(to_value(request).unwrap(), legacy);
+        let enabled = json!({"op": "exec", "argv": ["true"], "timeout_ms": null, "vm_stats": true});
+        let request: Request = from_value(enabled.clone()).unwrap();
+        assert!(matches!(request, Request::Exec { vm_stats: true, .. }));
+        let LegacyRequest::Exec(request) = from_value(enabled).unwrap();
+        assert_eq!(request.argv, ["true"]);
+    }
+
+    #[test]
     fn exec_reply_remains_compatible_with_guests_and_nodes_without_timings() {
+        #[derive(Deserialize)]
+        struct LegacyResult {
+            exit_code: i32,
+            stdout: String,
+            stderr: String,
+        }
         let legacy = json!({"status": "exec", "value": {"exit_code": 0, "stdout": "v24.23.0", "stderr": ""}});
         let Reply::Exec(mut reply) = from_value(legacy.clone()).unwrap() else {
             panic!("expected a legacy exec reply");
@@ -196,10 +259,46 @@ mod tests {
         let value = to_value(Reply::Exec(reply)).unwrap();
         assert_eq!(value["value"]["guest_oom_kills"], 1);
         assert_eq!(value["value"]["timings"]["vm"]["scanned_direct"], 20);
-        let old_result: ExecResult = from_value(value["value"].clone()).unwrap();
+        let old_result: LegacyResult = from_value(value["value"].clone()).unwrap();
+        assert_eq!(old_result.exit_code, 1);
         assert_eq!(
             old_result.stdout,
             legacy["value"]["stdout"].as_str().unwrap()
         );
+        assert!(old_result.stderr.is_empty());
+        let Reply::Exec(reply) = from_value(value).unwrap() else {
+            panic!("expected an exec reply");
+        };
+        assert_eq!(reply.result.exit_code, 1);
+        assert_eq!(reply.result.guest_oom_kills, Some(1));
+    }
+
+    #[test]
+    fn invalid_optional_diagnostics_preserve_the_exit_status() {
+        for invalid_count in [
+            json!(0),
+            json!(-1),
+            json!(u64::MAX),
+            json!("1"),
+            json!(null),
+        ] {
+            let fixture = json!({
+                "status": "exec",
+                "value": {
+                    "exit_code": 137, "stdout": "", "stderr": "",
+                    "guest_oom_kills": invalid_count,
+                    "timings": {
+                        "receive_us": 1, "spawn_us": 2, "run_us": 3,
+                        "vm": {"major_faults": -1}
+                    }
+                }
+            });
+            let Reply::Exec(reply) = from_value(fixture).unwrap() else {
+                panic!("expected an exec reply");
+            };
+            assert_eq!(reply.result.exit_code, 137);
+            assert!(reply.result.guest_oom_kills.is_none());
+            assert!(reply.timings.unwrap().vm.is_none());
+        }
     }
 }

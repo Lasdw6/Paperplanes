@@ -168,12 +168,12 @@ impl Vmm for TestVmm {
 
     fn guest(&self, _id: Uuid, request: GuestRequest) -> Result<GuestReply, VmmError> {
         match (&self.execs, request) {
-            (Some(execs), GuestRequest::Exec(request)) => {
+            (Some(execs), GuestRequest::Exec { argv, .. }) => {
                 execs.fetch_add(1, Ordering::Relaxed);
                 Ok(GuestReply::Exec(pp_guest::ExecReply {
                     result: pp_api::ExecResult {
                         exit_code: 0,
-                        stdout: request.argv.join(" "),
+                        stdout: argv.join(" "),
                         stderr: String::new(),
                         guest_oom_kills: None,
                     },
