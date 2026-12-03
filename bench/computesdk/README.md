@@ -36,6 +36,7 @@ git fetch --depth 1 https://github.com/computesdk/benchmarks.git \
 git checkout --detach FETCH_HEAD
 pnpm install --frozen-lockfile --ignore-scripts
 pnpm -r --filter './packages/**' run build
+pnpm add -Dw "file:$PP_RUNTIME_CHECKOUT/clients/node" --ignore-scripts
 cp "$PP_RUNTIME_CHECKOUT/bench/computesdk/paperplanes.ts" benchmarks/sandbox/
 cat >> benchmarks/sandbox/providers.ts <<'TS'
 
@@ -58,6 +59,12 @@ Supply the URL and bearer values through your runner's secret store. The
 public harness writes `results/burst_tti/latest.json`. The task emits a
 sandbox ID in its logs for correlation. Replace those IDs with sample
 numbers before publishing traces.
+
+The adapter shares the runtime's Node HTTP client across ComputeSDK
+iterations. It negotiates HTTP/2 when the TLS proxy offers it and falls
+back to pooled HTTP/1.1. Enable HTTP/2 on the proxy's client-facing
+listener and record negotiated ALPN and connection reuse alongside the
+runner spans. See [HTTP transport settings](../../docs/architecture.md#http-latency-diagnostics).
 
 For latency diagnosis, set `PP_BENCH_TRACE_HTTP=1` and capture stderr. The
 adapter prints request start, socket send, response headers and body completion
