@@ -101,9 +101,17 @@ fn profile_and_config(vmm: &Firecracker) -> (Profile, MachineConfig) {
         .try_into()
         .unwrap();
     profile.admission.max_per_node = 2_u32.try_into().unwrap();
+    profile.egress.allowlist = vec![pp_profile::EgressRule {
+        host: "1.1.1.1/32".into(),
+        port: 443_u16.try_into().unwrap(),
+    }];
     profile.start = StartMode::Warm {
         pool_size: None,
-        warmup: Vec::new(),
+        warmup: vec![vec![
+            "/bin/sh".into(),
+            "-ec".into(),
+            "cat /etc/machine-id > /root/warmup-id".into(),
+        ]],
     };
     let config = MachineConfig {
         image,
@@ -117,7 +125,10 @@ fn profile_and_config(vmm: &Firecracker) -> (Profile, MachineConfig) {
 
 fn start(vmm: &Firecracker, profile: &Profile, config: &MachineConfig) -> Uuid {
     let id = Uuid::new_v4();
-    vmm.start_warm(id, &profile.id, &[], config, CreateCheck::default())
+    let StartMode::Warm { warmup, .. } = &profile.start else {
+        unreachable!()
+    };
+    vmm.start_warm(id, &profile.id, warmup, config, CreateCheck::default())
         .unwrap();
     id
 }
@@ -132,6 +143,24 @@ fn exec(vmm: &Firecracker, id: Uuid, command: &str) -> String {
     };
     assert_eq!(reply.result.exit_code, 0, "{}", reply.result.stderr);
     reply.result.stdout
+}
+
+fn namespace_has_egress(vm: &Machine) -> bool {
+    let namespace = vm.record.network.path();
+    let output = Command::new("ip")
+        .args(["netns", "exec"])
+        .arg(namespace.file_name().unwrap())
+        .args(["nft", "list", "chain", "inet", "paperplanes", "egress"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout)
+        .unwrap()
+        .contains("1.1.1.1")
 }
 
 /// Run as root in a dedicated Linux network and mount namespace on a KVM host.
@@ -178,16 +207,39 @@ fn warm_pool_clone_isolation_refill_and_crash_recovery() {
     assert!(vmm.inventory().unwrap().is_empty());
 
     let (profile, config) = profile_and_config(&vmm);
+    let mut legacy = config.clone();
+    legacy.image.agent_protocol = pp_guest::CLONE_PROTOCOL - 1;
+    assert!(
+        vmm.start_warm(
+            Uuid::new_v4(),
+            &profile.id,
+            &[],
+            &legacy,
+            CreateCheck::default()
+        )
+        .is_err()
+    );
+    assert_eq!(fs::read_dir(&jails).unwrap().count(), 0);
+
     vmm.prepare_warm_profiles(std::slice::from_ref(&profile))
         .unwrap();
     let slot = vmm.warm.slot(&profile.id).unwrap();
     let initial: HashSet<_> = slot.cache.lock().unwrap().pool.iter().copied().collect();
     assert_eq!(initial.len(), 2);
-    let first = start(&vmm, &profile, &config);
-    let second = start(&vmm, &profile, &config);
+    for &idle in &initial {
+        assert!(vmm.guest(idle, Request::Health).is_err());
+        assert!(!namespace_has_egress(&vmm.machine(idle).unwrap()));
+    }
+    let (first, second) = thread::scope(|scope| {
+        let first = scope.spawn(|| start(&vmm, &profile, &config));
+        let second = scope.spawn(|| start(&vmm, &profile, &config));
+        (first.join().unwrap(), second.join().unwrap())
+    });
     assert!(slot.cache.lock().unwrap().pool.is_empty());
     let first_host = vmm.machine(first).unwrap().record.id;
     let second_host = vmm.machine(second).unwrap().record.id;
+    assert!(namespace_has_egress(&vmm.machine(first).unwrap()));
+    assert!(namespace_has_egress(&vmm.machine(second).unwrap()));
     assert_eq!(HashSet::from([first_host, second_host]), initial);
     assert_eq!(
         vmm.inventory().unwrap().into_iter().collect::<HashSet<_>>(),
@@ -198,7 +250,7 @@ fn warm_pool_clone_isolation_refill_and_crash_recovery() {
         let output = exec(
             &vmm,
             id,
-            "cat /etc/machine-id; hostname; date +%s; od -An -N32 -tx1 /dev/urandom",
+            "cmp /etc/machine-id /root/warmup-id; cmp /etc/machine-id /var/lib/dbus/machine-id; cat /etc/machine-id; hostname; date +%s; cat /proc/sys/kernel/random/boot_id; od -An -N32 -tx1 /dev/urandom",
         );
         let mut lines = output.lines();
         let identity = id.simple().to_string();
@@ -206,11 +258,19 @@ fn warm_pool_clone_isolation_refill_and_crash_recovery() {
         assert_eq!(lines.next(), Some(format!("pp-{identity}").as_str()));
         let guest_seconds = lines.next().unwrap().parse::<u64>().unwrap();
         assert!((unix_time_ns().unwrap() / 1_000_000_000).abs_diff(guest_seconds) < 5);
+        let boot_id = lines.next().unwrap().parse::<Uuid>().unwrap();
         let bytes = lines.flat_map(str::split_whitespace).collect::<Vec<_>>();
         assert_eq!(bytes.len(), 32);
-        bytes.join("")
+        (boot_id, bytes.join(""))
     };
-    assert_ne!(identity_and_entropy(first), identity_and_entropy(second));
+    let (first_boot, first_bytes) = identity_and_entropy(first);
+    let (second_boot, second_bytes) = identity_and_entropy(second);
+    assert_ne!(first_boot, second_boot);
+    assert_ne!(first_bytes, second_bytes);
+    assert_ne!(
+        vmm.machine(first).unwrap().record.network.path(),
+        vmm.machine(second).unwrap().record.network.path()
+    );
     exec(&vmm, first, "printf first > /root/first-clone");
     exec(
         &vmm,
@@ -218,6 +278,21 @@ fn warm_pool_clone_isolation_refill_and_crash_recovery() {
         "test ! -e /root/first-clone; printf second > /root/second-clone",
     );
     assert!(!slot.cache.lock().unwrap().can_refill(2, 2, 2));
+    assert!(matches!(
+        vmm.start_warm(
+            Uuid::new_v4(),
+            &profile.id,
+            &[],
+            &config,
+            CreateCheck::default()
+        ),
+        Err(VmmError::HostCapacity {
+            resource: WARM_PROFILE_SLOTS,
+            limit: 2,
+            current: 2
+        })
+    ));
+    assert_eq!(fs::read_dir(&jails).unwrap().count(), 2);
     vmm.delete(first).unwrap();
 
     wait_for(|| slot.cache.lock().unwrap().pool.len() == 1);
@@ -237,8 +312,11 @@ fn warm_pool_clone_isolation_refill_and_crash_recovery() {
         replacement,
         "test ! -e /root/first-clone && test ! -e /root/second-clone",
     );
-    slot.cache.lock().unwrap().base = None;
     vmm.delete(second).unwrap();
+    wait_for(|| slot.cache.lock().unwrap().pool.len() == 1);
+    vmm.shutdown_warm_pool().unwrap();
+    assert_eq!(fs::read_dir(&jails).unwrap().count(), 1);
+    assert_eq!(vmm.inventory().unwrap(), vec![replacement]);
     vmm.delete(replacement).unwrap();
     assert!(vmm.inventory().unwrap().is_empty());
 }
