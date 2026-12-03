@@ -1,0 +1,106 @@
+{
+  "region": "us-east-2",
+  "benchmark_commit": "5cf32d05b39e97a15072cf1b546dba7117d84a85",
+  "runner_node": "24.23.0",
+  "runner_pnpm": "10.33.0",
+  "sandbox_volume": {
+    "encrypted": true,
+    "type": "gp3",
+    "size_gib": 640,
+    "iops": 6000,
+    "throughput_mib_per_sec": 500,
+    "filesystem": "XFS reflink"
+  },
+  "hosts": {
+    "m5n": {
+      "runtime_host": "m5n.metal",
+      "runner": "t3.medium",
+      "runner_and_host_zone": "us-east-2c",
+      "runtime_host_ami": "ami-0a4a53369c20b0ccf",
+      "runner_ami": "ami-0a4a53369c20b0ccf",
+      "runtime_host_launch_utc": "2026-12-03T14:55:58+00:00",
+      "runner_launch_utc": "2026-12-03T14:56:02+00:00",
+      "metal_lifecycle": "spot",
+      "facts": [
+        "runtime_commit=41e80ee8a773cf4b77f31179dbb1731f4f91579d",
+        "guest_node=v24.23.0",
+        "visible_vcpus=96",
+        "visible_memory_kib=395834748",
+        "kernel=7.0.0-1018-aws",
+        "model name\t: Intel(R) Xeon(R) Platinum 8259CL CPU @ 2.50GHz",
+        "xfs    639.7G rw,relatime,inode64,logbufs=8,logbsize=32k,sunit=8,swidth=8,noquota",
+        "runtime_binary_digest=f77a6fe55887ffa69257708cf0bd88b6eb06f33783451f82055221a53bcf3f93  /usr/local/bin/paperplanes",
+        "firecracker_version=Firecracker v1.14.1"
+      ],
+      "cleanup_finished_utc": "2026-12-03T15:28:44.6381270Z"
+    },
+    "r7iz": {
+      "runtime_host": "r7iz.metal-16xl",
+      "runner": "t3.medium",
+      "runner_and_host_zone": "us-east-2c",
+      "runtime_host_ami": "ami-0a4a53369c20b0ccf",
+      "runner_ami": "ami-0a4a53369c20b0ccf",
+      "runtime_host_launch_utc": "2026-12-03T14:55:57+00:00",
+      "runner_launch_utc": "2026-12-03T14:56:02+00:00",
+      "metal_lifecycle": "on-demand",
+      "facts": [
+        "runtime_commit=41e80ee8a773cf4b77f31179dbb1731f4f91579d",
+        "guest_node=v24.23.0",
+        "visible_vcpus=64",
+        "visible_memory_kib=527946692",
+        "kernel=7.0.0-1018-aws",
+        "model name\t: Intel(R) Xeon(R) Gold 6455B",
+        "xfs    639.7G rw,relatime,inode64,logbufs=8,logbsize=32k,noquota",
+        "runtime_binary_digest=f77a6fe55887ffa69257708cf0bd88b6eb06f33783451f82055221a53bcf3f93  /usr/local/bin/paperplanes",
+        "firecracker_version=Firecracker v1.14.1"
+      ],
+      "cleanup_finished_utc": "2026-12-03T15:17:28.9827142Z"
+    }
+  },
+  "burst_hosts": {
+    "m5n": {
+      "runtime_host": "m5n.metal",
+      "runner": "t3.medium",
+      "runner_and_host_zone": "us-east-2c",
+      "runtime_host_ami": "ami-0a4a53369c20b0ccf",
+      "runner_ami": "ami-0a4a53369c20b0ccf",
+      "runtime_host_launch_utc": "2026-12-03T15:33:53+00:00",
+      "runner_launch_utc": "2026-12-03T15:33:57+00:00",
+      "metal_lifecycle": "spot",
+      "facts": [
+        "runtime_commit=41e80ee8a773cf4b77f31179dbb1731f4f91579d",
+        "guest_node=v24.23.0",
+        "visible_vcpus=96",
+        "visible_memory_kib=395834756",
+        "kernel=7.0.0-1018-aws",
+        "model name\t: Intel(R) Xeon(R) Platinum 8259CL CPU @ 2.50GHz",
+        "xfs    639.7G rw,relatime,inode64,logbufs=8,logbsize=32k,sunit=8,swidth=8,noquota",
+        "runtime_binary_digest=f77a6fe55887ffa69257708cf0bd88b6eb06f33783451f82055221a53bcf3f93  /usr/local/bin/paperplanes",
+        "firecracker_version=Firecracker v1.14.1"
+      ],
+      "cleanup_finished_utc": "2026-12-03T15:57:26.9137683Z"
+    },
+    "r7iz": {
+      "runtime_host": "r7iz.metal-16xl",
+      "runner": "t3.medium",
+      "runner_and_host_zone": "us-east-2c",
+      "runtime_host_ami": "ami-0a4a53369c20b0ccf",
+      "runner_ami": "ami-0a4a53369c20b0ccf",
+      "runtime_host_launch_utc": "2026-12-03T15:31:18+00:00",
+      "runner_launch_utc": "2026-12-03T15:31:23+00:00",
+      "metal_lifecycle": "on-demand",
+      "facts": [
+        "runtime_commit=41e80ee8a773cf4b77f31179dbb1731f4f91579d",
+        "guest_node=v24.23.0",
+        "visible_vcpus=64",
+        "visible_memory_kib=527946708",
+        "kernel=7.0.0-1018-aws",
+        "model name\t: Intel(R) Xeon(R) Gold 6455B",
+        "xfs    639.7G rw,relatime,inode64,logbufs=8,logbsize=32k,noquota",
+        "runtime_binary_digest=f77a6fe55887ffa69257708cf0bd88b6eb06f33783451f82055221a53bcf3f93  /usr/local/bin/paperplanes",
+        "firecracker_version=Firecracker v1.14.1"
+      ],
+      "cleanup_finished_utc": "2026-12-03T15:43:56.0178029Z"
+    }
+  }
+}
