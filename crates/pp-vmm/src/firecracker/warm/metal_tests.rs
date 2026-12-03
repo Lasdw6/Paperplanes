@@ -267,6 +267,14 @@ fn failed_guest_initialization_discards_clone_and_serves_create() {
         target: 2,
     };
     for replace_from_pool in [true, false] {
+        // Allow exactly one full grant, and refill slowly enough that a
+        // discarded VM receiving a grant would deprive its replacement.
+        let budget = DiskBudget {
+            burst_credit_mib: 1_536,
+            bandwidth_mib_per_sec: NonZeroU32::MIN,
+            ..vmm.limits.disk_budget
+        };
+        *vmm.launch_credits.lock().unwrap() = LaunchCredits::new(&budget, Instant::now());
         if replace_from_pool {
             assert!(refill_one(&vmm, &pool, false).unwrap());
         }
@@ -294,18 +302,45 @@ fn failed_guest_initialization_discards_clone_and_serves_create() {
             reply,
             Reply::CloneInitFailed(pp_guest::CloneInitStage::Identity)
         ));
-        assert!(vmm.guest(poisoned, Request::Health).is_err());
+        assert!(matches!(
+            vmm.guest(
+                poisoned,
+                Request::exec(pp_api::ExecRequest {
+                    argv: vec!["true".into()],
+                    timeout_ms: None,
+                })
+            ),
+            Err(VmmError::InvalidState { .. })
+        ));
         assert!(!namespace_has_egress(&machine));
+        assert_eq!(machine.disk_rate_limit().unwrap().refillable_credit_mib, 0);
         machine
             .api("PATCH", "/vm", json!({"state":"Paused"}))
             .unwrap();
         let id = start(&vmm, &profile, &config);
         assert!(!machine.directory.exists());
+        assert!(!machine.alive().unwrap());
+        assert!(!machine.record.network.path().exists());
+        assert!(!cgroup_root().join(poisoned.to_string()).exists());
+        let adopted = vmm.machine(id).unwrap();
+        assert_eq!(adopted.record.id, replacement.unwrap_or(id));
         assert_eq!(
-            vmm.machine(id).unwrap().record.id,
-            replacement.unwrap_or(id)
+            adopted.disk_rate_limit().unwrap().refillable_credit_mib,
+            3_072
         );
-        assert!(namespace_has_egress(&vmm.machine(id).unwrap()));
+        assert!(namespace_has_egress(&adopted));
+        assert!(matches!(
+            adopted
+                .guest(
+                    Request::ConfirmClone {
+                        machine_id: id.simple().to_string()
+                    },
+                    Duration::from_millis(250),
+                    None,
+                )
+                .unwrap(),
+            Reply::Invalid
+        ));
         assert_eq!(
             exec(&vmm, id, "cat /etc/machine-id; cat /root/warmup-id"),
             format!("{0}\n{0}\n", id.simple())

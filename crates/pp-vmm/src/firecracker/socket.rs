@@ -224,9 +224,9 @@ fn write_api_request(
     written
 }
 
-pub(super) enum GuestTiming {
+pub(super) enum GuestTiming<'a> {
     Exec(Uuid),
-    CloneInit(Uuid),
+    CloneInit(Uuid, &'a mut bool),
 }
 
 pub fn guest(
@@ -234,7 +234,7 @@ pub fn guest(
     uid: u32,
     request: Request,
     timeout: Duration,
-    timing: Option<GuestTiming>,
+    mut timing: Option<GuestTiming<'_>>,
 ) -> io::Result<Reply> {
     let started = Instant::now();
     let mut stage = "unix_connect";
@@ -249,12 +249,13 @@ pub fn guest(
                 "Firecracker rejected the guest vsock connection",
             ));
         }
-        match timing {
+        match &mut timing {
             Some(GuestTiming::Exec(id)) => {
-                record_exec_phase(id, "vsock_connect", started.elapsed())
+                record_exec_phase(*id, "vsock_connect", started.elapsed())
             }
-            Some(GuestTiming::CloneInit(id)) => {
-                CreatePhase::record(id, "clone_vsock_connect", started.elapsed())
+            Some(GuestTiming::CloneInit(id, request_started)) => {
+                CreatePhase::record(*id, "clone_vsock_connect", started.elapsed());
+                **request_started = true;
             }
             None => {}
         }
@@ -265,7 +266,7 @@ pub fn guest(
     })();
     match timing {
         Some(GuestTiming::Exec(id)) => record_exec_phase(id, "rpc_total", started.elapsed()),
-        Some(GuestTiming::CloneInit(id)) if let Err(error) = &reply => {
+        Some(GuestTiming::CloneInit(id, _)) if let Err(error) = &reply => {
             tracing::debug!(
                 target: "pp_create", sandbox = %id, stage, %error,
                 elapsed_us = started.elapsed().as_micros(), "clone initialization transport failed"

@@ -1556,7 +1556,7 @@ impl Machine {
         &self,
         request: Request,
         timeout: Duration,
-        timing: Option<GuestTiming>,
+        timing: Option<GuestTiming<'_>>,
     ) -> io::Result<Reply> {
         guest(
             &self.root().join("run/guest.sock"),

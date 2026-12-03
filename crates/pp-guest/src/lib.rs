@@ -47,6 +47,9 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         nonce: Option<String>,
     },
+    ConfirmClone {
+        machine_id: String,
+    },
 }
 
 impl Request {

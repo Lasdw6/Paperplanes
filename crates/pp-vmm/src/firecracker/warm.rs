@@ -552,6 +552,7 @@ impl CloneLaunch<'_> {
             }
             {
                 let _egress = CreatePhase::begin(id, "clone_egress");
+                check.check().map_err(io::Error::other)?;
                 machine
                     .record
                     .network
@@ -735,7 +736,13 @@ fn initialize(
         recoverable,
         machine.readiness_timeout(),
         check,
-        |request, timeout| machine.guest(request, timeout, Some(GuestTiming::CloneInit(id))),
+        |request, timeout, request_started| {
+            machine.guest(
+                request,
+                timeout,
+                Some(GuestTiming::CloneInit(id, request_started)),
+            )
+        },
     )
 }
 
@@ -746,13 +753,16 @@ fn confirm_initialization(
     recoverable: bool,
     timeout: Duration,
     check: CreateCheck<'_>,
-    mut rpc: impl FnMut(Request, Duration) -> io::Result<Reply>,
+    mut rpc: impl FnMut(Request, Duration, &mut bool) -> io::Result<Reply>,
 ) -> io::Result<()> {
     let nonce = recoverable.then(|| Uuid::new_v4().simple().to_string());
     // The guest listener survives but the snapshot resets the transport.
-    // Each attempt uses a fresh connection with the same initialization nonce.
+    // Once an initialization write may have reached the guest, reconnect only
+    // to retrieve the proof. The fresh listener must never learn the nonce
+    // from the confirmation request.
     let started = Instant::now();
     let mut attempts = 0_u64;
+    let mut request_started = false;
     let result = retry(
         check.io_timeout(timeout)?,
         Duration::from_millis(5),
@@ -763,13 +773,19 @@ fn confirm_initialization(
                 Ok(timeout) => timeout,
                 Err(error) => return Ok(Err(error)),
             };
-            let request = Request::InitializeClone {
-                machine_id: machine_id.clone(),
-                seed,
-                unix_ns: unix_time_ns()?,
-                nonce: nonce.clone(),
+            let request = if recoverable && request_started {
+                Request::ConfirmClone {
+                    machine_id: machine_id.clone(),
+                }
+            } else {
+                Request::InitializeClone {
+                    machine_id: machine_id.clone(),
+                    seed,
+                    unix_ns: unix_time_ns()?,
+                    nonce: nonce.clone(),
+                }
             };
-            match rpc(request, timeout) {
+            match rpc(request, timeout, &mut request_started) {
                 Ok(reply) => Ok(require_initialized(reply, &machine_id, nonce.as_deref())),
                 Err(error) if error.kind() == io::ErrorKind::BrokenPipe => {
                     Err(io::Error::new(io::ErrorKind::ConnectionReset, error))
@@ -867,6 +883,7 @@ mod tests {
         let id = Uuid::new_v4();
         let (identity, seed) = clone_identity(id).unwrap();
         let mut completed = None;
+        let mut connected = false;
         confirm_initialization(
             id,
             identity.clone(),
@@ -874,25 +891,30 @@ mod tests {
             true,
             Duration::from_secs(1),
             CreateCheck::default(),
-            |request, _| {
-                let Request::InitializeClone {
+            |request, _, request_started| match request {
+                Request::InitializeClone {
                     machine_id,
                     seed: sent_seed,
                     nonce: Some(nonce),
                     ..
-                } = request
-                else {
-                    panic!("expected a nonce-bound initialization request")
-                };
-                assert_eq!(machine_id, identity);
-                assert_eq!(sent_seed, seed);
-                if let Some(original) = &completed {
-                    assert_eq!(&nonce, original);
-                    Ok(Reply::CloneInitConfirmed { machine_id, nonce })
-                } else {
+                } => {
+                    assert_eq!(machine_id, identity);
+                    assert_eq!(sent_seed, seed);
+                    assert!(completed.is_none(), "initialization was already sent");
+                    if !connected {
+                        connected = true;
+                        return Err(io::ErrorKind::BrokenPipe.into());
+                    }
+                    *request_started = true;
                     completed = Some(nonce);
                     Err(io::ErrorKind::BrokenPipe.into())
                 }
+                Request::ConfirmClone { machine_id } => {
+                    assert_eq!(machine_id, identity);
+                    let nonce = completed.take().expect("initialization was sent first");
+                    Ok(Reply::CloneInitConfirmed { machine_id, nonce })
+                }
+                _ => panic!("unexpected clone initialization request"),
             },
         )
         .unwrap();
