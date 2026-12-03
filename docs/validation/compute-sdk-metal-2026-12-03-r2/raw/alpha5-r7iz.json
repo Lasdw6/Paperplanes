@@ -1,0 +1,1090 @@
+{
+  "burst": {
+    "version": "1.1",
+    "timestamp": "2026-12-03T04:44:20.234Z",
+    "environment": {
+      "node": "v24.23.0",
+      "platform": "linux",
+      "arch": "x64"
+    },
+    "config": {
+      "iterations": 100,
+      "timeoutMs": 120000
+    },
+    "results": [
+      {
+        "provider": "paperplanes",
+        "mode": "concurrent",
+        "concurrency": 100,
+        "wallClockMs": 910.29,
+        "timeToFirstReadyMs": 630.51,
+        "iterations": [
+          {
+            "ttiMs": 738.54
+          },
+          {
+            "ttiMs": 653.3
+          },
+          {
+            "ttiMs": 734.05
+          },
+          {
+            "ttiMs": 733.13
+          },
+          {
+            "ttiMs": 732.19
+          },
+          {
+            "ttiMs": 735.57
+          },
+          {
+            "ttiMs": 629.51
+          },
+          {
+            "ttiMs": 712.67
+          },
+          {
+            "ttiMs": 764.37
+          },
+          {
+            "ttiMs": 743.72
+          },
+          {
+            "ttiMs": 760.73
+          },
+          {
+            "ttiMs": 747.5
+          },
+          {
+            "ttiMs": 762.67
+          },
+          {
+            "ttiMs": 761.27
+          },
+          {
+            "ttiMs": 763.99
+          },
+          {
+            "ttiMs": 752.87
+          },
+          {
+            "ttiMs": 750.64
+          },
+          {
+            "ttiMs": 743.6
+          },
+          {
+            "ttiMs": 745.19
+          },
+          {
+            "ttiMs": 744.63
+          },
+          {
+            "ttiMs": 763.2
+          },
+          {
+            "ttiMs": 754.94
+          },
+          {
+            "ttiMs": 762.68
+          },
+          {
+            "ttiMs": 751.42
+          },
+          {
+            "ttiMs": 764.52
+          },
+          {
+            "ttiMs": 768.04
+          },
+          {
+            "ttiMs": 764.87
+          },
+          {
+            "ttiMs": 749.12
+          },
+          {
+            "ttiMs": 763.9
+          },
+          {
+            "ttiMs": 772.52
+          },
+          {
+            "ttiMs": 753.46
+          },
+          {
+            "ttiMs": 747.8
+          },
+          {
+            "ttiMs": 780.25
+          },
+          {
+            "ttiMs": 757.04
+          },
+          {
+            "ttiMs": 783.53
+          },
+          {
+            "ttiMs": 782.77
+          },
+          {
+            "ttiMs": 784.16
+          },
+          {
+            "ttiMs": 781.93
+          },
+          {
+            "ttiMs": 758.81
+          },
+          {
+            "ttiMs": 785.16
+          },
+          {
+            "ttiMs": 771.06
+          },
+          {
+            "ttiMs": 784.65
+          },
+          {
+            "ttiMs": 781.3
+          },
+          {
+            "ttiMs": 780.28
+          },
+          {
+            "ttiMs": 778.82
+          },
+          {
+            "ttiMs": 755.08
+          },
+          {
+            "ttiMs": 769.74
+          },
+          {
+            "ttiMs": 772.9
+          },
+          {
+            "ttiMs": 778.04
+          },
+          {
+            "ttiMs": 798.32
+          },
+          {
+            "ttiMs": 798.87
+          },
+          {
+            "ttiMs": 804.09
+          },
+          {
+            "ttiMs": 799.41
+          },
+          {
+            "ttiMs": 846.55
+          },
+          {
+            "ttiMs": 847.31
+          },
+          {
+            "ttiMs": 819.79
+          },
+          {
+            "ttiMs": 808.59
+          },
+          {
+            "ttiMs": 817.54
+          },
+          {
+            "ttiMs": 806.88
+          },
+          {
+            "ttiMs": 819.17
+          },
+          {
+            "ttiMs": 841.59
+          },
+          {
+            "ttiMs": 817.93
+          },
+          {
+            "ttiMs": 808.94
+          },
+          {
+            "ttiMs": 841.93
+          },
+          {
+            "ttiMs": 842.72
+          },
+          {
+            "ttiMs": 840.94
+          },
+          {
+            "ttiMs": 809.73
+          },
+          {
+            "ttiMs": 843.18
+          },
+          {
+            "ttiMs": 839.69
+          },
+          {
+            "ttiMs": 807.03
+          },
+          {
+            "ttiMs": 807.52
+          },
+          {
+            "ttiMs": 820.27
+          },
+          {
+            "ttiMs": 839.02
+          },
+          {
+            "ttiMs": 845.02
+          },
+          {
+            "ttiMs": 840.1
+          },
+          {
+            "ttiMs": 862.47
+          },
+          {
+            "ttiMs": 860.4
+          },
+          {
+            "ttiMs": 877.49
+          },
+          {
+            "ttiMs": 875.57
+          },
+          {
+            "ttiMs": 862.83
+          },
+          {
+            "ttiMs": 876.92
+          },
+          {
+            "ttiMs": 859.7
+          },
+          {
+            "ttiMs": 860.91
+          },
+          {
+            "ttiMs": 877.67
+          },
+          {
+            "ttiMs": 861.46
+          },
+          {
+            "ttiMs": 863.2
+          },
+          {
+            "ttiMs": 878.02
+          },
+          {
+            "ttiMs": 873.53
+          },
+          {
+            "ttiMs": 874.71
+          },
+          {
+            "ttiMs": 874.17
+          },
+          {
+            "ttiMs": 889.2
+          },
+          {
+            "ttiMs": 878.24
+          },
+          {
+            "ttiMs": 900.53
+          },
+          {
+            "ttiMs": 901.29
+          },
+          {
+            "ttiMs": 899.18
+          },
+          {
+            "ttiMs": 879.68
+          },
+          {
+            "ttiMs": 891.1
+          },
+          {
+            "ttiMs": 899.63
+          },
+          {
+            "ttiMs": 863.14
+          },
+          {
+            "ttiMs": 898.02
+          }
+        ],
+        "summary": {
+          "ttiMs": {
+            "median": 798.59,
+            "p95": 878.02,
+            "p99": 891.1
+          }
+        },
+        "compositeScore": 91.68,
+        "successRate": 1
+      }
+    ]
+  },
+  "dax": {
+    "version": "1.0",
+    "timestamp": "2026-12-03T04:46:22.115Z",
+    "environment": {
+      "node": "v24.23.0",
+      "platform": "linux",
+      "arch": "x64"
+    },
+    "config": {
+      "mode": "sandbox-dax",
+      "timeoutMs": 600000,
+      "scriptSource": "local",
+      "scriptPath": "/home/ubuntu/benchmarks/benchmarks/scripts/dax-benchmark.sh"
+    },
+    "results": [
+      {
+        "provider": "paperplanes",
+        "mode": "sandbox-dax",
+        "iterations": [
+          {
+            "totalMs": 84243,
+            "phasesCompleted": 7,
+            "phasesTotal": 7,
+            "prepareMs": 2049,
+            "cacheClearMs": 34,
+            "bunDownloadMs": 448,
+            "bunUnpackMs": 623,
+            "cloneMs": 22473,
+            "installMs": 25716,
+            "typecheckMs": 26224,
+            "diskAfterClone": 352624640,
+            "diskAfterInstall": 3,
+            "diskAfterTypecheck": 3,
+            "commit": "08fb47373509ba64b13441061314eeacf4264f51",
+            "bunVersion": "1.3.14",
+            "nodeVersion": "v24.23.0",
+            "architecture": "x86_64",
+            "kernel": "Linux 6.1.155",
+            "logicalCpus": "8",
+            "cpuModel": "Intel(R) Xeon(R) Processor",
+            "memoryKib": "16401376"
+          }
+        ],
+        "summary": {
+          "totalMs": {
+            "median": 84243,
+            "p95": 84243,
+            "p99": 84243
+          },
+          "prepareMs": {
+            "median": 2049,
+            "p95": 2049,
+            "p99": 2049
+          },
+          "bunDownloadMs": {
+            "median": 448,
+            "p95": 448,
+            "p99": 448
+          },
+          "bunUnpackMs": {
+            "median": 623,
+            "p95": 623,
+            "p99": 623
+          },
+          "cloneMs": {
+            "median": 22473,
+            "p95": 22473,
+            "p99": 22473
+          },
+          "installMs": {
+            "median": 25716,
+            "p95": 25716,
+            "p99": 25716
+          },
+          "typecheckMs": {
+            "median": 26224,
+            "p95": 26224,
+            "p99": 26224
+          }
+        },
+        "successRate": 1
+      }
+    ]
+  },
+  "burst_summary": {
+    "admit": {
+      "samples": 100,
+      "p50_ms": 117.1985,
+      "p95_ms": 223.361
+    },
+    "admit_commit": {
+      "samples": 100,
+      "p50_ms": 3.084,
+      "p95_ms": 3.34
+    },
+    "admit_prepare": {
+      "samples": 100,
+      "p50_ms": 0.001,
+      "p95_ms": 0.001
+    },
+    "admit_reserve": {
+      "samples": 100,
+      "p50_ms": 3.123,
+      "p95_ms": 3.378
+    },
+    "admit_store_wait": {
+      "samples": 100,
+      "p50_ms": 114.1575,
+      "p95_ms": 220.348
+    },
+    "cgroup": {
+      "samples": 100,
+      "p50_ms": 0.017,
+      "p95_ms": 15.126
+    },
+    "critical_path": {
+      "samples": 100,
+      "p50_ms": 423.544,
+      "p95_ms": 516.993
+    },
+    "disk_stage": {
+      "samples": 100,
+      "p50_ms": 9.190999999999999,
+      "p95_ms": 10.255
+    },
+    "exec_admit": {
+      "samples": 100,
+      "p50_ms": 0.0625,
+      "p95_ms": 0.855
+    },
+    "exec_exited": {
+      "samples": 100,
+      "p50_ms": 8.3025,
+      "p95_ms": 10.382
+    },
+    "exec_guest_slot": {
+      "samples": 100,
+      "p50_ms": 0,
+      "p95_ms": 0.001
+    },
+    "exec_lookup": {
+      "samples": 100,
+      "p50_ms": 0.0315,
+      "p95_ms": 0.823
+    },
+    "exec_received": {
+      "samples": 100,
+      "p50_ms": 0.123,
+      "p95_ms": 6.874
+    },
+    "exec_spawned": {
+      "samples": 100,
+      "p50_ms": 1.3045,
+      "p95_ms": 1.555
+    },
+    "exec_worker_wait": {
+      "samples": 100,
+      "p50_ms": 0.008,
+      "p95_ms": 0.012
+    },
+    "guest_ready": {
+      "samples": 100,
+      "p50_ms": 29.2965,
+      "p95_ms": 116.111
+    },
+    "host_admit": {
+      "samples": 100,
+      "p50_ms": 46.912499999999994,
+      "p95_ms": 114.633
+    },
+    "jailer_spawn": {
+      "samples": 100,
+      "p50_ms": 21.808500000000002,
+      "p95_ms": 43.943
+    },
+    "mutate_wait": {
+      "samples": 100,
+      "p50_ms": 0.046,
+      "p95_ms": 0.131
+    },
+    "network_pool_claim": {
+      "samples": 100,
+      "p50_ms": 0,
+      "p95_ms": 0
+    },
+    "rpc_total": {
+      "samples": 100,
+      "p50_ms": 11.155000000000001,
+      "p95_ms": 31.294
+    },
+    "snapshot_load": {
+      "samples": 100,
+      "p50_ms": 3.715,
+      "p95_ms": 7.936
+    },
+    "vsock_connect": {
+      "samples": 100,
+      "p50_ms": 0.183,
+      "p95_ms": 15.158
+    },
+    "warm_lookup": {
+      "samples": 100,
+      "p50_ms": 0.025,
+      "p95_ms": 0.041
+    }
+  },
+  "dax_phases": [
+    {
+      "sample": 1,
+      "phase": "mutate_wait",
+      "elapsed_us": 111,
+      "end_relative_us": 0
+    },
+    {
+      "sample": 1,
+      "phase": "admit_prepare",
+      "elapsed_us": 2,
+      "end_relative_us": 32
+    },
+    {
+      "sample": 1,
+      "phase": "admit_store_wait",
+      "elapsed_us": 0,
+      "end_relative_us": 3944
+    },
+    {
+      "sample": 1,
+      "phase": "admit_reserve",
+      "elapsed_us": 3904,
+      "end_relative_us": 3953
+    },
+    {
+      "sample": 1,
+      "phase": "admit_commit",
+      "elapsed_us": 3633,
+      "end_relative_us": 3958
+    },
+    {
+      "sample": 1,
+      "phase": "admit",
+      "elapsed_us": 3934,
+      "end_relative_us": 3964
+    },
+    {
+      "sample": 1,
+      "phase": "host_admit",
+      "elapsed_us": 4337,
+      "end_relative_us": 8944
+    },
+    {
+      "sample": 1,
+      "phase": "disk_stage",
+      "elapsed_us": 10171,
+      "end_relative_us": 19138
+    },
+    {
+      "sample": 1,
+      "phase": "cgroup",
+      "elapsed_us": 10,
+      "end_relative_us": 19161
+    },
+    {
+      "sample": 1,
+      "phase": "network_pool_claim",
+      "elapsed_us": 5460,
+      "end_relative_us": 24626
+    },
+    {
+      "sample": 1,
+      "phase": "jailer_spawn",
+      "elapsed_us": 20926,
+      "end_relative_us": 45562
+    },
+    {
+      "sample": 1,
+      "phase": "firecracker_boot",
+      "elapsed_us": 13004,
+      "end_relative_us": 58575
+    },
+    {
+      "sample": 1,
+      "phase": "guest_ready",
+      "elapsed_us": 842935,
+      "end_relative_us": 901517
+    },
+    {
+      "sample": 1,
+      "phase": "critical_path",
+      "elapsed_us": 905220,
+      "end_relative_us": 905099
+    },
+    {
+      "sample": 1,
+      "phase": "exec_guest_slot",
+      "elapsed_us": 0,
+      "end_relative_us": 923823
+    },
+    {
+      "sample": 1,
+      "phase": "exec_worker_wait",
+      "elapsed_us": 84,
+      "end_relative_us": 923838
+    },
+    {
+      "sample": 1,
+      "phase": "exec_lookup",
+      "elapsed_us": 97,
+      "end_relative_us": 923941
+    },
+    {
+      "sample": 1,
+      "phase": "exec_admit",
+      "elapsed_us": 211,
+      "end_relative_us": 923947
+    },
+    {
+      "sample": 1,
+      "phase": "vsock_connect",
+      "elapsed_us": 168,
+      "end_relative_us": 924847
+    },
+    {
+      "sample": 1,
+      "phase": "rpc_total",
+      "elapsed_us": 84228573,
+      "end_relative_us": 85153252
+    },
+    {
+      "sample": 1,
+      "event": "host_cgroup",
+      "cpu_usage_us": 242876642,
+      "cpu_throttled_us": 556946,
+      "cpu_throttled_periods": 174,
+      "memory_high_events": 3091,
+      "io_stall_us": 997457
+    },
+    {
+      "sample": 1,
+      "phase": "exec_received",
+      "elapsed_us": 259,
+      "end_relative_us": 85153397
+    },
+    {
+      "sample": 1,
+      "phase": "exec_spawned",
+      "elapsed_us": 14004,
+      "end_relative_us": 85153404
+    },
+    {
+      "sample": 1,
+      "phase": "exec_exited",
+      "elapsed_us": 84213428,
+      "end_relative_us": 85153410
+    },
+    {
+      "sample": 1,
+      "source": "guest_reported",
+      "read_bytes": 219533312
+    },
+    {
+      "sample": 1,
+      "event": "guest_io",
+      "write_bytes": 4564066304,
+      "rx_bytes": 923410620,
+      "tx_bytes": 2272079
+    }
+  ],
+  "diagnostics": [
+    {
+      "phase": "guest_facts",
+      "exec_elapsed_s": 0.1254,
+      "cpu_usage_us": 27777,
+      "cpu_throttled_us": 0,
+      "cpu_throttled_periods": 0,
+      "memory_high_events": 0,
+      "io_stall_us": 86025,
+      "guest_read_bytes": 6852608,
+      "guest_child_us": 108931,
+      "guest_write_bytes": 0,
+      "guest_rx_bytes": 0,
+      "guest_tx_bytes": 0,
+      "guest_counter_deltas": {
+        "block_reads": 22,
+        "block_writes": 0,
+        "block_read_sectors": 696,
+        "block_write_sectors": 0,
+        "block_busy_ms": 0,
+        "block_weighted_ms": 22,
+        "pgmajfault": 2,
+        "pgsteal_kswapd": 0,
+        "pgsteal_direct": 0,
+        "pgscan_kswapd": 0,
+        "pgscan_direct": 0,
+        "oom_kill": 0,
+        "rx_bytes": 0
+      },
+      "stdout": "6.1.155\nmodel name\t: Intel(R) Xeon(R) Processor\nflags\t\t: fpu vme de pse tsc msr pae mce cx8 apic sep mtrr pge mca cmov pat pse36 clflush dts mmx fxsr sse sse2 ss ht syscall nx pdpe1gb rdtscp lm constant_tsc pebs bts rep_good nopl xtopology nonstop_tsc cpuid tsc_known_freq pni pclmulqdq dtes64 ssse3 fma cx16 pcid sse4_1 sse4_2 x2apic movbe popcnt tsc_deadline_timer aes xsave avx f16c rdrand hypervisor lahf_lm abm 3dnowprefetch cpuid_fault invpcid_single ssbd ibrs ibpb stibp ibrs_enhanced fsgsbase tsc_adjust bmi1 avx2 smep bmi2 erms invpcid avx512f avx512dq rdseed adx smap avx512ifma clflushopt clwb avx512cd sha_ni avx512bw avx512vl xsaveopt xsavec xgetbv1 xsaves avx_vnni avx512_bf16 wbnoinvd arat avx512vbmi umip pku ospke avx512_vbmi2 gfni vaes vpclmulqdq avx512_vnni avx512_bitalg avx512_vpopcntdq rdpid bus_lock_detect cldemote movdiri movdir64b fsrm md_clear serialize tsxldtrk ibt amx_bf16 avx512_fp16 amx_tile amx_int8 flush_l1d arch_capabilities\neth0 mtu=1500\nlo mtu=65536\nMemTotal:       16401376 kB\nMemFree:        16344292 kB\nMemAvailable:   16179500 kB\nBuffers:            1488 kB\nCached:             6312 kB\n",
+      "stderr": ""
+    },
+    {
+      "phase": "host_facts",
+      "stdout": "model name\t: Intel(R) Xeon(R) Gold 6455B\nflags\t\t: fpu vme de pse tsc msr pae mce cx8 apic sep mtrr pge mca cmov pat pse36 clflush dts acpi mmx fxsr sse sse2 ss ht tm pbe syscall nx pdpe1gb rdtscp lm constant_tsc art arch_perfmon pebs bts rep_good nopl xtopology nonstop_tsc cpuid aperfmperf tsc_known_freq pni pclmulqdq dtes64 monitor ds_cpl vmx smx est tm2 ssse3 sdbg fma cx16 xtpr pdcm pcid dca sse4_1 sse4_2 x2apic movbe popcnt tsc_deadline_timer aes xsave avx f16c rdrand lahf_lm abm 3dnowprefetch cpuid_fault epb cat_l3 cat_l2 cdp_l3 intel_ppin cdp_l2 ssbd mba ibrs ibpb stibp ibrs_enhanced tpr_shadow flexpriority ept vpid ept_ad fsgsbase tsc_adjust bmi1 avx2 smep bmi2 erms invpcid cqm rdt_a avx512f avx512dq rdseed adx smap avx512ifma clflushopt clwb intel_pt avx512cd sha_ni avx512bw avx512vl xsaveopt xsavec xgetbv1 xsaves cqm_llc cqm_occup_llc cqm_mbm_total cqm_mbm_local split_lock_detect user_shstk avx_vnni avx512_bf16 wbnoinvd dtherm ida arat pln pts hwp hwp_act_window hwp_epp hwp_pkg_req vnmi avx512vbmi umip pku ospke waitpkg avx512_vbmi2 gfni vaes vpclmulqdq avx512_vnni avx512_bitalg tme avx512_vpopcntdq la57 rdpid bus_lock_detect cldemote movdiri movdir64b enqcmd fsrm md_clear serialize tsxldtrk pconfig arch_lbr ibt amx_bf16 avx512_fp16 amx_tile amx_int8 flush_l1d arch_capabilities\nuplink 2: ens41: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 9001 qdisc mq state UP mode DEFAULT group default qlen 1000\\    <mac> brd <mac>\\    altname enp50s0\nFeatures for ens41:\nrx-checksumming: on\ntx-checksumming: on\n\ttx-checksum-ipv4: on\n\ttx-checksum-ip-generic: off [fixed]\n\ttx-checksum-ipv6: off [fixed]\n\ttx-checksum-fcoe-crc: off [fixed]\n\ttx-checksum-sctp: off [fixed]\nscatter-gather: on\n\ttx-scatter-gather: on\n\ttx-scatter-gather-fraglist: off [fixed]\ntcp-segmentation-offload: off\n\ttx-tcp-segmentation: off [fixed]\n\ttx-tcp-ecn-segmentation: off [fixed]\n\ttx-tcp-mangleid-segmentation: off [fixed]\n\ttx-tcp6-segmentation: off [fixed]\n\ttx-tcp-accecn-segmentation: off [fixed]\ngeneric-segmentation-offload: on\ngeneric-receive-offload: on\nlarge-receive-offload: off [fixed]\nrx-vlan-offload: off [fixed]\ntx-vlan-offload: off [fixed]\nntuple-filters: off [fixed]\nreceive-hashing: on\nhighdma: on\nrx-vlan-filter: off [fixed]\nvlan-challenged: off [fixed]\ntx-gso-robust: off [fixed]\ntx-fcoe-segmentation: off [fixed]\ntx-gre-segmentation: off [fixed]\ntx-gre-csum-segmentation: off [fixed]\ntx-ipxip4-segmentation: off [fixed]\ntx-ipxip6-segmentation: off [fixed]\ntx-udp_tnl-segmentation: off [fixed]\ntx-udp_tnl-csum-segmentation: off [fixed]\ntx-gso-partial: off [fixed]\ntx-tunnel-remcsum-segmentation: off [fixed]\ntx-sctp-segmentation: off [fixed]\ntx-esp-segmentation: off [fixed]\ntx-udp-segmentation: off [fixed]\ntx-gso-list: off [fixed]\ntx-nocache-copy: off\nloopback: off [fixed]\nrx-fcs: off [fixed]\nrx-all: off [fixed]\ntx-vlan-stag-hw-insert: off [fixed]\nrx-vlan-stag-hw-parse: off [fixed]\nrx-vlan-stag-filter: off [fixed]\nl2-fwd-offload: off [fixed]\nhw-tc-offload: off [fixed]\nesp-hw-offload: off [fixed]\nesp-tx-csum-hw-offload: off [fixed]\nrx-udp_tunnel-port-offload: off [fixed]\ntls-hw-tx-offload: off [fixed]\ntls-hw-rx-offload: off [fixed]\nrx-gro-hw: off [fixed]\ntls-hw-record: off [fixed]\nrx-gro-list: off\nmacsec-hw-offload: off [fixed]\nrx-udp-gro-forwarding: off\nhsr-tag-ins-offload: off [fixed]\nhsr-tag-rm-offload: off [fixed]\nhsr-fwd-offload: off [fixed]\nhsr-dup-offload: off [fixed]\n"
+    },
+    {
+      "phase": "host_vm",
+      "disk_rate_limit": {
+        "bandwidth": {
+          "size": 13107200,
+          "one_time_burst": 67108864,
+          "refill_time": 100
+        }
+      },
+      "stdout": "host veth 307: host_dev@if2: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc noqueue state UP mode DEFAULT group default qlen 1000\\    <mac> brd <mac> link-netnsid 100\nFeatures for host_dev:\nrx-checksumming: on\ntx-checksumming: on\n\ttx-checksum-ipv4: off [fixed]\n\ttx-checksum-ip-generic: on\n\ttx-checksum-ipv6: off [fixed]\n\ttx-checksum-fcoe-crc: off [fixed]\n\ttx-checksum-sctp: on\nscatter-gather: on\n\ttx-scatter-gather: on\n\ttx-scatter-gather-fraglist: on\ntcp-segmentation-offload: on\n\ttx-tcp-segmentation: on\n\ttx-tcp-ecn-segmentation: on\n\ttx-tcp-mangleid-segmentation: on\n\ttx-tcp6-segmentation: on\n\ttx-tcp-accecn-segmentation: on\ngeneric-segmentation-offload: on\ngeneric-receive-offload: off\nlarge-receive-offload: off [fixed]\nrx-vlan-offload: on\ntx-vlan-offload: on\nntuple-filters: off [fixed]\nreceive-hashing: off [fixed]\nhighdma: on\nrx-vlan-filter: off [fixed]\nvlan-challenged: off [fixed]\ntx-gso-robust: off [fixed]\ntx-fcoe-segmentation: off [fixed]\ntx-gre-segmentation: on\ntx-gre-csum-segmentation: on\ntx-ipxip4-segmentation: on\ntx-ipxip6-segmentation: on\ntx-udp_tnl-segmentation: on\ntx-udp_tnl-csum-segmentation: on\ntx-gso-partial: off [fixed]\ntx-tunnel-remcsum-segmentation: off [fixed]\ntx-sctp-segmentation: on\ntx-esp-segmentation: off [fixed]\ntx-udp-segmentation: on\ntx-gso-list: on\ntx-nocache-copy: off\nloopback: off [fixed]\nrx-fcs: off [fixed]\nrx-all: off [fixed]\ntx-vlan-stag-hw-insert: on\nrx-vlan-stag-hw-parse: on\nrx-vlan-stag-filter: off [fixed]\nl2-fwd-offload: off [fixed]\nhw-tc-offload: off [fixed]\nesp-hw-offload: off [fixed]\nesp-tx-csum-hw-offload: off [fixed]\nrx-udp_tunnel-port-offload: off [fixed]\ntls-hw-tx-offload: off [fixed]\ntls-hw-rx-offload: off [fixed]\nrx-gro-hw: off [fixed]\ntls-hw-record: off [fixed]\nrx-gro-list: off\nmacsec-hw-offload: off [fixed]\nrx-udp-gro-forwarding: off\nhsr-tag-ins-offload: off [fixed]\nhsr-tag-rm-offload: off [fixed]\nhsr-fwd-offload: off [fixed]\nhsr-dup-offload: off [fixed]\n"
+    },
+    {
+      "phase": "apt_update",
+      "exec_elapsed_s": 1.3559,
+      "cpu_usage_us": 1232075,
+      "cpu_throttled_us": 0,
+      "cpu_throttled_periods": 0,
+      "memory_high_events": 0,
+      "io_stall_us": 34527,
+      "guest_read_bytes": 13996032,
+      "guest_child_us": 1352316,
+      "guest_write_bytes": 9437184,
+      "guest_rx_bytes": 9474233,
+      "guest_tx_bytes": 20680,
+      "guest_counter_deltas": {
+        "block_reads": 643,
+        "block_writes": 145,
+        "block_read_sectors": 27336,
+        "block_write_sectors": 18432,
+        "block_busy_ms": 180,
+        "block_weighted_ms": 976,
+        "pgmajfault": 91,
+        "pgsteal_kswapd": 0,
+        "pgsteal_direct": 0,
+        "pgscan_kswapd": 0,
+        "pgscan_direct": 0,
+        "oom_kill": 0,
+        "rx_bytes": 9474233
+      }
+    },
+    {
+      "phase": "apt_install",
+      "exec_elapsed_s": 0.7075,
+      "cpu_usage_us": 510651,
+      "cpu_throttled_us": 0,
+      "cpu_throttled_periods": 0,
+      "memory_high_events": 0,
+      "io_stall_us": 40356,
+      "guest_read_bytes": 15863808,
+      "guest_child_us": 704623,
+      "guest_write_bytes": 12288,
+      "guest_rx_bytes": 0,
+      "guest_tx_bytes": 0,
+      "guest_counter_deltas": {
+        "block_reads": 1987,
+        "block_writes": 1,
+        "block_read_sectors": 30984,
+        "block_write_sectors": 24,
+        "block_busy_ms": 216,
+        "block_weighted_ms": 3762,
+        "pgmajfault": 135,
+        "pgsteal_kswapd": 0,
+        "pgsteal_direct": 0,
+        "pgscan_kswapd": 0,
+        "pgscan_direct": 0,
+        "oom_kill": 0,
+        "rx_bytes": 0
+      }
+    },
+    {
+      "phase": "cache_clear",
+      "exec_elapsed_s": 0.052,
+      "cpu_usage_us": 32711,
+      "cpu_throttled_us": 0,
+      "cpu_throttled_periods": 0,
+      "memory_high_events": 0,
+      "io_stall_us": 11841,
+      "guest_read_bytes": 2199552,
+      "guest_child_us": 49367,
+      "guest_write_bytes": 20275200,
+      "guest_rx_bytes": 0,
+      "guest_tx_bytes": 0,
+      "guest_counter_deltas": {
+        "block_reads": 405,
+        "block_writes": 352,
+        "block_read_sectors": 3672,
+        "block_write_sectors": 39600,
+        "block_busy_ms": 28,
+        "block_weighted_ms": 294,
+        "pgmajfault": 16,
+        "pgsteal_kswapd": 0,
+        "pgsteal_direct": 0,
+        "pgscan_kswapd": 0,
+        "pgscan_direct": 0,
+        "oom_kill": 0,
+        "rx_bytes": 0
+      }
+    },
+    {
+      "phase": "bun_download",
+      "exec_elapsed_s": 0.2907,
+      "cpu_usage_us": 247898,
+      "cpu_throttled_us": 0,
+      "cpu_throttled_periods": 0,
+      "memory_high_events": 0,
+      "io_stall_us": 33006,
+      "guest_read_bytes": 14839808,
+      "guest_child_us": 288024,
+      "guest_write_bytes": 0,
+      "guest_rx_bytes": 36006931,
+      "guest_tx_bytes": 102442,
+      "guest_counter_deltas": {
+        "block_reads": 1787,
+        "block_writes": 0,
+        "block_read_sectors": 28048,
+        "block_write_sectors": 0,
+        "block_busy_ms": 120,
+        "block_weighted_ms": 1637,
+        "pgmajfault": 95,
+        "pgsteal_kswapd": 0,
+        "pgsteal_direct": 0,
+        "pgscan_kswapd": 0,
+        "pgscan_direct": 0,
+        "oom_kill": 0,
+        "rx_bytes": 36006931
+      }
+    },
+    {
+      "phase": "bun_unpack",
+      "exec_elapsed_s": 0.6354,
+      "cpu_usage_us": 633619,
+      "cpu_throttled_us": 0,
+      "cpu_throttled_periods": 0,
+      "memory_high_events": 0,
+      "io_stall_us": 43,
+      "guest_read_bytes": 356352,
+      "guest_child_us": 632982,
+      "guest_write_bytes": 0,
+      "guest_rx_bytes": 156,
+      "guest_tx_bytes": 108,
+      "guest_counter_deltas": {
+        "block_reads": 85,
+        "block_writes": 0,
+        "block_read_sectors": 696,
+        "block_write_sectors": 0,
+        "block_busy_ms": 8,
+        "block_weighted_ms": 55,
+        "pgmajfault": 3,
+        "pgsteal_kswapd": 0,
+        "pgsteal_direct": 0,
+        "pgscan_kswapd": 0,
+        "pgscan_direct": 0,
+        "oom_kill": 0,
+        "rx_bytes": 0
+      }
+    },
+    {
+      "phase": "git_init",
+      "exec_elapsed_s": 0.0518,
+      "cpu_usage_us": 19607,
+      "cpu_throttled_us": 0,
+      "cpu_throttled_periods": 0,
+      "memory_high_events": 0,
+      "io_stall_us": 24203,
+      "guest_read_bytes": 2830336,
+      "guest_child_us": 49414,
+      "guest_write_bytes": 20480,
+      "guest_rx_bytes": 0,
+      "guest_tx_bytes": 0,
+      "guest_counter_deltas": {
+        "block_reads": 171,
+        "block_writes": 5,
+        "block_read_sectors": 5528,
+        "block_write_sectors": 40,
+        "block_busy_ms": 40,
+        "block_weighted_ms": 403,
+        "pgmajfault": 24,
+        "pgsteal_kswapd": 0,
+        "pgsteal_direct": 0,
+        "pgscan_kswapd": 0,
+        "pgscan_direct": 0,
+        "oom_kill": 0,
+        "rx_bytes": 0
+      }
+    },
+    {
+      "phase": "git_fetch",
+      "exec_elapsed_s": 2.063,
+      "cpu_usage_us": 2851139,
+      "cpu_throttled_us": 0,
+      "cpu_throttled_periods": 0,
+      "memory_high_events": 0,
+      "io_stall_us": 28627,
+      "guest_read_bytes": 8105984,
+      "guest_child_us": 2059861,
+      "guest_write_bytes": 88608768,
+      "guest_rx_bytes": 82943514,
+      "guest_tx_bytes": 113852,
+      "git_pack_bytes": 79674733,
+      "git_fetch_rx_mib_per_s": 38.401,
+      "guest_counter_deltas": {
+        "block_reads": 746,
+        "block_writes": 14670,
+        "block_read_sectors": 15832,
+        "block_write_sectors": 173064,
+        "block_busy_ms": 736,
+        "block_weighted_ms": 38860,
+        "pgmajfault": 58,
+        "pgsteal_kswapd": 0,
+        "pgsteal_direct": 0,
+        "pgscan_kswapd": 0,
+        "pgscan_direct": 0,
+        "oom_kill": 0,
+        "rx_bytes": 82943514
+      },
+      "stdout": "79674733 .git/objects/pack/pack-1c37490b8a6747080584a209add2e03586a8e871.pack\n",
+      "stderr": "04:46:35.295189 fetch-pack.c:1753            | d0 | main                     | data         | r1  |  0.403583 |  0.039319 | negotiation_ | ..total_rounds:1\n04:46:35.509524 run-command.c:722            | d0 | main                     | child_start  |     |  0.617914 |           |              | ..[ch1] class:? argv:[git --shallow-file /tmp/opencode-provider-benchmark/repo/.git/shallow.lock index-pack --stdin --fix-thin '--keep=fetch-pack 557 on paperplanes' --pack_header=2,6870]\n04:46:35.510561 common-main.c:51             | d1 | main                     | start        |     |  0.000133 |           |              | /usr/lib/git-core/git --shallow-file /tmp/opencode-provider-benchmark/repo/.git/shallow.lock index-pack --stdin --fix-thin '--keep=fetch-pack 557 on paperplanes' --pack_header=2,6870\n04:46:35.512118 git.c:461                    | d1 | main                     | cmd_name     |     |           |           |              | index-pack (fetch/index-pack)"
+    },
+    {
+      "phase": "git_checkout",
+      "exec_elapsed_s": 20.5208,
+      "cpu_usage_us": 877706,
+      "cpu_throttled_us": 0,
+      "cpu_throttled_periods": 0,
+      "memory_high_events": 0,
+      "io_stall_us": 177664,
+      "guest_read_bytes": 176128,
+      "guest_child_us": 20518130,
+      "guest_write_bytes": 254586880,
+      "guest_rx_bytes": 112,
+      "guest_tx_bytes": 680,
+      "guest_counter_deltas": {
+        "block_reads": 43,
+        "block_writes": 62155,
+        "block_read_sectors": 344,
+        "block_write_sectors": 497240,
+        "block_busy_ms": 252,
+        "block_weighted_ms": 14553,
+        "pgmajfault": 1,
+        "pgsteal_kswapd": 0,
+        "pgsteal_direct": 0,
+        "pgscan_kswapd": 0,
+        "pgscan_direct": 0,
+        "oom_kill": 0,
+        "rx_bytes": 112
+      }
+    },
+    {
+      "phase": "install",
+      "exec_elapsed_s": 26.0728,
+      "cpu_usage_us": 32082932,
+      "cpu_throttled_us": 62055,
+      "cpu_throttled_periods": 9,
+      "memory_high_events": 0,
+      "io_stall_us": 761848,
+      "guest_read_bytes": 149401600,
+      "guest_child_us": 26069850,
+      "guest_write_bytes": 2411151360,
+      "guest_rx_bytes": 798432420,
+      "guest_tx_bytes": 2118712,
+      "guest_counter_deltas": {
+        "block_reads": 11306,
+        "block_writes": 270299,
+        "block_read_sectors": 291800,
+        "block_write_sectors": 4709280,
+        "block_busy_ms": 19952,
+        "block_weighted_ms": 1375071,
+        "pgmajfault": 1093,
+        "pgsteal_kswapd": 0,
+        "pgsteal_direct": 0,
+        "pgscan_kswapd": 0,
+        "pgscan_direct": 0,
+        "oom_kill": 0,
+        "rx_bytes": 798432420
+      }
+    },
+    {
+      "phase": "typecheck",
+      "exec_elapsed_s": 25.5699,
+      "cpu_usage_us": 192366201,
+      "cpu_throttled_us": 518297,
+      "cpu_throttled_periods": 142,
+      "memory_high_events": 2878,
+      "io_stall_us": 12934,
+      "guest_read_bytes": 1159168,
+      "guest_child_us": 25566566,
+      "guest_write_bytes": 1323167744,
+      "guest_rx_bytes": 70,
+      "guest_tx_bytes": 70,
+      "guest_counter_deltas": {
+        "block_reads": 192,
+        "block_writes": 116484,
+        "block_read_sectors": 2256,
+        "block_write_sectors": 2584312,
+        "block_busy_ms": 9632,
+        "block_weighted_ms": 667399,
+        "pgmajfault": 14,
+        "pgsteal_kswapd": 237321,
+        "pgsteal_direct": 523,
+        "pgscan_kswapd": 240103,
+        "pgscan_direct": 544,
+        "oom_kill": 0,
+        "rx_bytes": 70
+      }
+    },
+    {
+      "phase": "guest_control_download",
+      "exec_elapsed_s": 0.4094,
+      "cpu_usage_us": 241928,
+      "cpu_throttled_us": 0,
+      "cpu_throttled_periods": 0,
+      "memory_high_events": 14,
+      "io_stall_us": 32832,
+      "guest_read_bytes": 4485120,
+      "guest_child_us": 406994,
+      "guest_write_bytes": 0,
+      "guest_rx_bytes": 35993079,
+      "guest_tx_bytes": 129232,
+      "guest_counter_deltas": {
+        "block_reads": 1038,
+        "block_writes": 0,
+        "block_read_sectors": 8536,
+        "block_write_sectors": 0,
+        "block_busy_ms": 96,
+        "block_weighted_ms": 1713,
+        "pgmajfault": 56,
+        "pgsteal_kswapd": 0,
+        "pgsteal_direct": 0,
+        "pgscan_kswapd": 0,
+        "pgscan_direct": 0,
+        "oom_kill": 0,
+        "rx_bytes": 35993079
+      },
+      "stdout": "http=200 remote_ip=185.199.108.133 bytes=35595658 total_s=0.307512 bytes_per_s=115753720\n",
+      "stderr": ""
+    },
+    {
+      "phase": "host_control_download",
+      "stdout": "http=200 remote_ip=185.199.110.133 bytes=35595658 total_s=0.404420 bytes_per_s=88016561\n"
+    }
+  ],
+  "host_facts": "runtime_commit=86a18c90ebc30972e4892824636f12d333e08d89\nguest_node=v24.23.0\nvisible_vcpus=64\nvisible_memory_kib=527946676\nkernel=7.0.0-1018-aws\nmodel name\t: Intel(R) Xeon(R) Gold 6455B\nxfs    639.7G rw,relatime,inode64,logbufs=8,logbsize=32k,noquota\nruntime_binary_digest=f3a9c1e601507b34b2fe94fc2d40823f051c53b20704d571179db04b418f0efb  /usr/local/bin/paperplanes\nfirecracker_version=Firecracker v1.14.1\n",
+  "bootstrap_s": [
+    17,
+    31,
+    1
+  ],
+  "metal_type": "r7iz.metal-16xl",
+  "availability_zone": "us-east-2c",
+  "market": "on-demand",
+  "metal_launch_utc": "2026-12-03T04:41:43+00:00",
+  "runner_launch_utc": "2026-12-03T04:41:48+00:00"
+}
