@@ -209,7 +209,7 @@ fn warm_pool_clone_isolation_refill_and_crash_recovery() {
     let (profile, config) = profile_and_config(&vmm);
     let cold = Uuid::new_v4();
     let mut cold_config = config.clone();
-    cold_config.image.rootfs_sha256 = None;
+    cold_config.image.agent_protocol = 0;
     vmm.create(cold, &cold_config).unwrap();
     vmm.start(cold).unwrap();
     let cold_hostname = exec(&vmm, cold, "hostname; getent ahostsv4 \"$(hostname)\"");
