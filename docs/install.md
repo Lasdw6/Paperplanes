@@ -154,10 +154,13 @@ commands. Images without guest protocol metadata use the health probe for
 compatibility.
 
 The bundled guest registers its current hostname at `127.0.1.1` in
-`/etc/hosts` before it accepts commands. Cold boots use the kernel hostname
+`/etc/hosts` before it accepts commands, unless the image already maps that
+name. It replaces the hosts file atomically and leaves any symlink target
+intact. Cold boots use the kernel hostname
 `paperplanes`. Protocol 4 warm clones replace the template entry with
-`pp-` followed by the sandbox UUID without hyphens. Image-provided hosts
-entries and resolver configuration are preserved. The bundled Debian root
+`pp-` followed by the sandbox UUID without hyphens. A clone whose hosts file
+cannot be updated fails initialization. Image-provided hosts entries and
+resolver configuration are preserved. The bundled Debian root
 filesystem ships an empty `/etc/resolv.conf`, and image builds use the host
 resolver only while installing packages. Custom images that use DNS should
 configure their own reachable nameservers and resolver options.
