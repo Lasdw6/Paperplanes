@@ -451,7 +451,7 @@ mod tests {
         // A broken host firewall leaves a partial setup. Its IP stays reserved
         // until an idempotent cleanup succeeds.
         host.nft(&format!(
-            "delete table inet {HOST_TABLE}\ntable inet {HOST_TABLE} {{ set sandbox_devices {{ type inet_service; }} }}\n"
+            "delete table inet {HOST_TABLE}\ntable inet {HOST_TABLE} {{\n    set sandbox_devices {{ type inet_service; }}\n}}\n"
         ))
         .unwrap();
         let pool = NetworkPool::new(Arc::clone(&host), 2, 200_000);
