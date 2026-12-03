@@ -1,6 +1,6 @@
 import { deepEqual, equal, throws } from 'node:assert/strict';
 import { test } from 'node:test';
-import { assess, quantiles, summarizeHost } from './results.mjs';
+import { assess, planCounts, quantiles, ratioCounts, summarizeHost } from './results.mjs';
 
 const id = '00000000-0000-4000-8000-000000000001';
 const baseline = { create: { p50: 100, p95: 100 } };
@@ -31,6 +31,13 @@ test('uses nearest ranks and needs both strict regression thresholds', () => {
   deepEqual(assess(step, baseline, ['create']), []);
   Object.assign(step.metrics.create, { p50: 111, p95: 121 });
   deepEqual(assess(step, baseline, ['create']), ['create p50/p95 regression']);
+});
+
+test('tests the actual admission boundary even beyond the vCPU ratio targets', () => {
+  deepEqual(ratioCounts(32, 2), [16, 32, 64]);
+  deepEqual(planCounts(32, 2, 16), [2, 4, 8, 16, 17]);
+  deepEqual(planCounts(4, 2, 12), [2, 4, 8, 10, 13]);
+  deepEqual(planCounts(32, 2, 128, '96,64,96'), [64, 96]);
 });
 
 test('counts sustained full PSI and OOM even when latency passes', () => {

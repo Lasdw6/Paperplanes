@@ -7,7 +7,7 @@ import { createInterface } from 'node:readline';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { parseArgs } from 'node:util';
 import { PaperplanesHttpClient } from '../../clients/node/index.js';
-import { summarizeHost, assess, quantiles } from './results.mjs';
+import { summarizeHost, assess, quantiles, ratioCounts, planCounts } from './results.mjs';
 import { workloads } from './workloads.mjs';
 
 const { positionals: [tier], values: options } = parseArgs({
@@ -229,19 +229,6 @@ async function runGuest(vm, isFailed) {
   }
 }
 
-const nearestSteps = (physical, vcpu) => [1, 2, 4].map((ratio) => Math.floor(physical / vcpu * ratio));
-function schedule(physical, vcpu, override) {
-  const ratios = nearestSteps(physical, vcpu);
-  const target = ratios[2];
-  const sequence = override ? override.split(',').map(Number)
-    : [2, 4, 8, 16, 32, 48, 64, 96, ...ratios, Math.ceil(target * 1.25)]
-      .filter((n) => n >= 2 && n <= Math.max(2, Math.ceil(target * 1.25)));
-  if (sequence.some((n) => !Number.isSafeInteger(n) || n < 2)) {
-    throw new Error('Step counts must be integers of at least 2');
-  }
-  return [...new Set(sequence)].sort((a, b) => a - b);
-}
-
 const settlingMs = 5000;
 async function trial(sampler, count, label, full, profile, holdMs) {
   const vms = Array.from({ length: count }, (_, slot) => ({ slot, metrics: {} }));
@@ -379,10 +366,17 @@ async function main() {
         || start.mode !== workout.mode || lifecycle.mode !== 'delete') {
       throw new Error('Installed profile does not match the tier allocation, start mode and delete lifecycle');
     }
-    // Includes the physical-core targets even when admission is expected to
-    // stop the sweep sooner. Repeat on a different host for a higher reachable ratio.
     const physical = report.host.cpu.physical;
-    report.counts = schedule(physical, workout.vcpu, options.counts);
+    report.admission_limit = Math.min(report.host.profile.admission.max_per_node,
+      Number(report.host.services['paperplanes-server'].flags['--max-sandboxes'] ?? 64));
+    report.counts = planCounts(physical, workout.vcpu, report.admission_limit, options.counts);
+    const demand = report.counts.at(-1);
+    if (demand > 256) {
+      // Keep the standard connection pool. Admit the full burst to its queue
+      // so a benchmark client limit cannot masquerade as a host knee.
+      await client.close();
+      client = new PaperplanesHttpClient(url, { maxRequests: demand });
+    }
 
     async function measure(count, label, full, target) {
       assertRunning();
@@ -424,7 +418,7 @@ async function main() {
     }
     assertRunning();
     report.knee = { last_pass: pass, first_fail: fail?.count ?? null, evidence: fail?.evidence ?? [] };
-    report.overcommit = nearestSteps(physical, workout.vcpu).map((target, i) => ({
+    report.overcommit = ratioCounts(physical, workout.vcpu).map((target, i) => ({
       cap: 2 ** i, target,
       status: target < 1 ? 'one VM exceeds cap'
         : target === 1 || report.steps.some((step) => step.count === target && !step.reasons.length) ? 'tested and passed'
