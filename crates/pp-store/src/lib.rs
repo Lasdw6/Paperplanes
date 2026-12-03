@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use thiserror::Error;
 use uuid::Uuid;
 
-const SCHEMA_VERSION: u32 = 3;
+const SCHEMA_VERSION: u32 = 4;
 const IDEMPOTENCY_TTL_MS: u64 = 24 * 60 * 60 * 1_000;
 const SANDBOX_COLUMNS: &str = "id, profile_id, template_id, node_id,     CASE WHEN dead = 1 THEN 'dead' ELSE state END, labels, created_at_ms";
 const BUSY_TIMEOUT: Duration = Duration::from_secs(3);
@@ -146,7 +146,7 @@ impl Store {
         db.pragma_update(None, "foreign_keys", true)?;
         let version = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
         match version {
-            0..=2 => {
+            0..=3 => {
                 let tx = db.transaction()?;
                 if version == 0 {
                     tx.execute_batch(include_str!("../migrations/0001_initial.sql"))?;
@@ -154,7 +154,10 @@ impl Store {
                 if version < 2 {
                     tx.execute_batch(include_str!("../migrations/0002_admission.sql"))?;
                 }
-                tx.execute_batch(include_str!("../migrations/0003_sandbox_death.sql"))?;
+                if version < 3 {
+                    tx.execute_batch(include_str!("../migrations/0003_sandbox_death.sql"))?;
+                }
+                tx.execute_batch(include_str!("../migrations/0004_create_publication.sql"))?;
                 tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
                 tx.commit()?;
             }
@@ -323,17 +326,36 @@ impl Store {
         let mut results = Vec::new();
         for write in writes {
             let result = match write {
-                ReservationWrite::Reserve { request, key, max_per_node, max_sandboxes } => {
-                    match reserve(&tx, &self.account_id, &mut counts, request, key, max_per_node, max_sandboxes) {
+                ReservationWrite::Reserve {
+                    request,
+                    key,
+                    max_per_node,
+                    max_sandboxes,
+                } => {
+                    match reserve(
+                        &tx,
+                        &self.account_id,
+                        &mut counts,
+                        request,
+                        key,
+                        max_per_node,
+                        max_sandboxes,
+                    ) {
                         Ok(reservation) => Ok(ReservationWriteResult::Reserve(reservation)),
                         Err(error @ StoreError::Capacity(_)) => Err(error),
                         Err(error) => return Err(error),
                     }
                 }
                 ReservationWrite::Ready(id) => {
-                    if tx.prepare_cached(
-                        "UPDATE sandboxes SET ready = 1 WHERE account_id = ?1 AND id = ?2 AND ready = 0",
-                    )?.execute(params![self.account_id, id])? == 0 {
+                    if tx
+                        .prepare_cached(
+                            "UPDATE sandboxes SET ready = 1,
+                         unpublished_since_ms = CAST(unixepoch('subsec') * 1000 AS INTEGER)
+                         WHERE account_id = ?1 AND id = ?2 AND ready = 0",
+                        )?
+                        .execute(params![self.account_id, id])?
+                        == 0
+                    {
                         Err(StoreError::SandboxMissing(id))
                     } else {
                         Ok(ReservationWriteResult::Ready)
@@ -369,6 +391,50 @@ impl Store {
         )
     }
 
+    pub fn publish_sandbox(&self, id: Uuid) -> Result<(), StoreError> {
+        self.update_sandbox(
+            id,
+            "UPDATE sandboxes SET unpublished_since_ms = NULL
+             WHERE account_id = ?1 AND id = ?2 AND ready = 1",
+            params![self.account_id, id],
+        )
+    }
+
+    pub fn unpublished_sandboxes(
+        &self,
+        node: &str,
+        cutoff_ms: i64,
+    ) -> Result<Vec<Sandbox>, StoreError> {
+        self.db
+            .prepare_cached(&format!(
+                "SELECT {SANDBOX_COLUMNS} FROM sandboxes WHERE account_id = ?1 AND node_id = ?2
+             AND unpublished_since_ms IS NOT NULL AND deleted = 0 AND dead = 0
+             AND (idempotency_key IS NULL OR unpublished_since_ms <= ?3)"
+            ))?
+            .query_map(params![self.account_id, node, cutoff_ms], sandbox_row)?
+            .collect::<Result<_, _>>()
+            .map_err(StoreError::from)
+    }
+
+    pub fn can_reclaim_unpublished(&self, id: Uuid) -> Result<bool, StoreError> {
+        Ok(self
+            .db
+            .prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM sandboxes WHERE account_id = ?1 AND id = ?2
+             AND unpublished_since_ms IS NOT NULL AND deleted = 0 AND dead = 0)",
+            )?
+            .query_row(params![self.account_id, id], |row| row.get(0))?)
+    }
+
+    pub fn cancel_unpublished(&self, id: Uuid) -> Result<(), StoreError> {
+        self.update_sandbox(
+            id,
+            "DELETE FROM sandboxes WHERE account_id = ?1 AND id = ?2
+             AND unpublished_since_ms IS NOT NULL AND deleted = 0 AND dead = 0",
+            params![self.account_id, id],
+        )
+    }
+
     pub fn pending_sandboxes(&self) -> Result<Vec<Sandbox>, StoreError> {
         self.list(
             &format!("SELECT {SANDBOX_COLUMNS} FROM sandboxes WHERE account_id = ?1 AND ready = 0"),
@@ -386,6 +452,17 @@ impl Store {
             &format!(
                 "SELECT {SANDBOX_COLUMNS} FROM sandboxes
                       WHERE account_id = ?1 AND deleted = 0 AND dead = 0 AND ready = 1 ORDER BY created_at_ms, id"
+            ),
+            sandbox_row,
+        )
+    }
+
+    pub fn published_sandboxes(&self) -> Result<Vec<Sandbox>, StoreError> {
+        self.list(
+            &format!(
+                "SELECT {SANDBOX_COLUMNS} FROM sandboxes
+                 WHERE account_id = ?1 AND deleted = 0 AND dead = 0 AND ready = 1
+                   AND unpublished_since_ms IS NULL ORDER BY created_at_ms, id"
             ),
             sandbox_row,
         )

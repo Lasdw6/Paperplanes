@@ -75,7 +75,7 @@ All scenarios require recovery round trips, SQLite `quick_check` and a resource 
 | Scenario | Pass check and recovery budget | Current runtime behavior |
 | --- | --- | --- |
 | `kill-node` | Former VMMs and reservations reclaimed, warm pool recovers ≤90 s | Systemd restarts the node. Startup removes old cgroups, jails and network state. Server maintenance retires missing VM rows. Live sandboxes are lost. |
-| `kill-server` | Existing VMs and data survive, fresh work ≤30 s | The separate node keeps VMs alive and the API opens the SQLite WAL. An acknowledged-by-SQLite create can retain a live VM and row after a lost HTTP response. [#29](https://github.com/Lasdw6/Paperplanes/issues/29) |
+| `kill-server` | Existing VMs and data survive, fresh work ≤30 s | The separate node keeps VMs alive and the API opens the SQLite WAL. Startup reconciliation reclaims unpublished creates. A keyed retry can recover the original ID during the 60-second publication grace. [#29](https://github.com/Lasdw6/Paperplanes/issues/29) |
 | `kill-vmm` | Random acknowledged victim dies and its resources clear, other VMs survive, fresh work ≤60 s | The node reaps the process and releases its resources. The API retires the reservation and reports the sandbox as dead. [#59](https://github.com/Lasdw6/Paperplanes/issues/59) |
 | `restart-node` | Former fleet reclaimed, warm pool and fresh work ≤90 s | Node restart discards live and paused VMs. Completed snapshots persist. |
 | `restart-server` | VMs and marker data survive, fresh work ≤30 s | API and node have separate systemd services. Existing VMMs keep running. |
@@ -95,6 +95,12 @@ Run the targeted VMM-exit regression on a dedicated, empty local runtime with th
 
 ~~~sh
 python3 -B bench/reliability/test-kill-vmm.py --approve-faults --approve-delete-created
+~~~
+
+To inject the API crash between readiness and publication, run:
+
+~~~sh
+python3 -B bench/reliability/test-unpublished-create.py --approve-faults --approve-delete-created
 ~~~
 
 ### Deployment adapters and clone initialization
