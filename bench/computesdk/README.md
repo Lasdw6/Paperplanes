@@ -90,3 +90,54 @@ pnpm exec tsx packages/benchsdk-runner/dist/bin.js run \
   benchmarks/sandbox/dax.bench.ts --provider paperplanes \
   --iterations 1 --concurrency 1 --no-ingest
 ```
+
+### Diagnosing DAX phase times
+
+Keep the upstream command and timers for the comparable run. Run diagnostics
+in a separate fresh sandbox so the benchmark's caches stay cold. The
+[pinned DAX script](https://github.com/computesdk/benchmarks/blob/5cf32d05b39e97a15072cf1b546dba7117d84a85/benchmarks/scripts/dax-benchmark.sh)
+always updates the APT indexes, then installs the declared packages. Use
+separate timed exec calls for the index update and install to see what
+remains after the bundled image supplies the tools.
+
+- Set `RUST_LOG=info,pp_exec_stats=debug` on the node for the diagnostic
+  run. Correlate `pp_create`, `pp_exec` and `pp_exec_stats` by sandbox ID.
+  The new exec events include guest block write and Ethernet byte deltas,
+  cgroup CPU use and throttling, memory.high events and I/O pressure time.
+  Guest counters describe the whole VM during the exec and are guest-reported.
+  The original DAX run executes all phases in a single call. For phase
+  attribution, run each upstream step as a separate diagnostic exec on the
+  same fresh sandbox, preserving the same workspace and environment.
+- Use `GIT_TRACE2_PERF=1` for the pinned shallow fetch and time checkout
+  separately. The reported 352,624,640 bytes came from `du` after checkout.
+  Compare the fetch's RX bytes and elapsed time with a controlled TCP
+  download to `/dev/null` from an allowed endpoint and the same download
+  directly on the host. Record link MTU and `ethtool -k` on the guest,
+  namespace TAP, both veth endpoints and the physical uplink.
+- Compare host and guest `/proc/cpuinfo` flags for AVX2, BMI2 and other
+  features used by the toolchain. The runtime supplies eight vCPUs for DAX
+  and leaves Firecracker's optional CPU template unset. The host quota is
+  eight CPU-seconds per second for the whole VM, including device emulation.
+  Look for cgroup throttling and memory.high events during install and
+  typecheck before attributing time to either limit.
+
+The network path uses a virtio-net TAP, a veth pair, stateful forwarding and
+masquerade in the namespace and host. The upstream 6.1 guest config builds
+virtio-net in. Firecracker negotiates checksum and TCP segmentation offloads
+with it and configures TAP offloads from the negotiated guest features. The
+runtime has no network rate limiter. NAT lookups track connections in both
+namespaces and the forward chains check packets, but the single-sandbox trace
+has no evidence that either layer is saturated. Use the counters and controlled
+download to localize the bottleneck before changing the MTU or firewall path.
+[Guest kernel config](https://github.com/firecracker-microvm/firecracker/blob/v1.14.1/resources/guest_configs/microvm-kernel-ci-x86_64-6.1.config) ·
+[Firecracker virtio-net device](https://github.com/firecracker-microvm/firecracker/blob/v1.14.1/src/vmm/src/devices/virtio/net/device.rs)
+
+Firecracker v1.14.1 supports the `Async` block engine on hosts with
+io_uring support, starting at Linux 5.10.51. Upstream measured higher
+parallel uncached I/O throughput on NVMe and documents additional CPU
+use and device setup latency. Paperplanes uses `Sync` while Async remains
+in developer preview. `Writeback` preserves guest flush semantics for
+snapshots and durable data. Quantify their cost on the target filesystem
+before changing either choice.
+[Firecracker block I/O engine](https://github.com/firecracker-microvm/firecracker/blob/v1.14.1/docs/api_requests/block-io-engine.md) ·
+[Firecracker block caching](https://github.com/firecracker-microvm/firecracker/blob/v1.14.1/docs/api_requests/block-caching.md)

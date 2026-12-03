@@ -208,6 +208,7 @@ mod tests {
             &MachineConfig {
                 image,
                 resources: profile.resources,
+                max_per_node: None,
                 egress: profile.egress,
                 readiness: profile.readiness,
             },

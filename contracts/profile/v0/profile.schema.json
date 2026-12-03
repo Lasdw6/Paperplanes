@@ -68,6 +68,46 @@
         "max_per_node"
       ]
     },
+    "DiskIo": {
+      "description": "Overrides for the node's default virtio block I/O budget per sandbox.",
+      "type": "object",
+      "properties": {
+        "bandwidth_mib_per_sec": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 1
+        },
+        "burst_mib": {
+          "description": "Additional one-time budget. Zero disables the extra burst.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0
+        },
+        "burst_ops": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0
+        },
+        "ops_per_sec": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 1
+        }
+      },
+      "additionalProperties": false
+    },
     "Egress": {
       "type": "object",
       "properties": {
@@ -259,6 +299,16 @@
     "Resources": {
       "type": "object",
       "properties": {
+        "disk_io": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DiskIo"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "disk_mb": {
           "type": "integer",
           "format": "uint32",

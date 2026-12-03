@@ -36,6 +36,19 @@ pub struct Resources {
     pub memory_mb: NonZeroU32,
     pub disk_mb: NonZeroU32,
     pub shm_mb: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_io: Option<DiskIo>,
+}
+
+/// Overrides for the node's default virtio block I/O budget per sandbox.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct DiskIo {
+    pub bandwidth_mib_per_sec: Option<NonZeroU32>,
+    pub ops_per_sec: Option<NonZeroU32>,
+    /// Additional one-time budget. Zero disables the extra burst.
+    pub burst_mib: Option<u32>,
+    pub burst_ops: Option<u32>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
@@ -272,6 +285,32 @@ mod tests {
                 serde_json::from_str(&format!(r#"{{"mode":"warm","warmup":{warmup}}}"#)).unwrap();
             assert!(profile.validate().is_err());
         }
+    }
+
+    #[test]
+    fn disk_io_overrides_are_optional_and_rates_must_be_nonzero() {
+        let agent = include_str!("../../../profiles/agent.json");
+        let mut profile: serde_json::Value = serde_json::from_str(agent).unwrap();
+        let original: Profile = serde_json::from_value(profile.clone()).unwrap();
+        assert!(original.resources.disk_io.is_none());
+        assert_eq!(serde_json::to_value(original).unwrap(), profile);
+
+        profile["resources"]["disk_io"] = serde_json::json!({
+            "bandwidth_mib_per_sec": 125,
+            "burst_mib": 0,
+            "ops_per_sec": 2400
+        });
+        let overrides = serde_json::from_value::<Profile>(profile.clone())
+            .unwrap()
+            .resources
+            .disk_io
+            .unwrap();
+        assert_eq!(overrides.bandwidth_mib_per_sec.unwrap().get(), 125);
+        assert_eq!(overrides.ops_per_sec.unwrap().get(), 2400);
+        assert_eq!(overrides.burst_mib, Some(0));
+        assert_eq!(overrides.burst_ops, None);
+        profile["resources"]["disk_io"]["ops_per_sec"] = 0.into();
+        assert!(serde_json::from_value::<Profile>(profile).is_err());
     }
 
     #[test]

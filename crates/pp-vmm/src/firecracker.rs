@@ -8,7 +8,7 @@ mod warm;
 
 use self::{
     host::{
-        CGROUP_PARENT, MIB, available_disk_mib, available_memory_mib, cgroup_limits,
+        CGROUP_PARENT, DiskRateLimit, MIB, available_disk_mib, available_memory_mib, cgroup_limits,
         check_capacity, memory_mib,
     },
     network::{Network, NetworkSetups, output},
@@ -47,6 +47,8 @@ use std::{
 };
 use uuid::Uuid;
 
+pub use host::DiskBudget;
+
 const MAX_SLOTS: u16 = 4096;
 const UID_BASE: u32 = 200_000;
 const FIRECRACKER_VERSION: &str = "v1.14.1";
@@ -73,6 +75,7 @@ pub struct Firecracker {
 pub struct HostLimits {
     pub memory_reserve_mib: u64,
     pub disk_reserve_mib: u64,
+    pub disk_budget: DiskBudget,
     pub network_setup_concurrency: NonZeroUsize,
 }
 
@@ -84,6 +87,8 @@ struct MachineRecord {
     root: PathBuf,
     network: Network,
     config: MachineConfig,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    disk_rate_limit: Option<DiskRateLimit>,
 }
 
 struct Machine {
@@ -114,18 +119,20 @@ struct SnapshotRecord {
     config: MachineConfig,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     rootfs_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    disk_rate_limit: Option<DiskRateLimit>,
 }
 
 #[derive(Clone, Copy)]
 enum SnapshotFiles<'a> {
-    Manual(&'a Path),
+    Manual(&'a Path, Option<DiskRateLimit>),
     Template(&'a Path),
 }
 
 impl<'a> SnapshotFiles<'a> {
     fn directory(self) -> &'a Path {
         match self {
-            Self::Manual(path) | Self::Template(path) => path,
+            Self::Manual(path, _) | Self::Template(path) => path,
         }
     }
 }
@@ -294,7 +301,7 @@ impl Firecracker {
             }
         }
         let mut requested_disk = disk_mib(config);
-        if let Some(SnapshotFiles::Manual(dir)) = snapshot {
+        if let Some(SnapshotFiles::Manual(dir, _)) = snapshot {
             for name in [MEMORY, VM_STATE] {
                 requested_disk += fs::metadata(dir.join(name))
                     .map_err(driver_error)?
@@ -334,6 +341,14 @@ impl Firecracker {
             root: directory.join("root"),
             network: Network::new(id, slot),
             config: config.clone(),
+            disk_rate_limit: match snapshot {
+                Some(SnapshotFiles::Manual(_, limit)) => limit,
+                _ => Some(self.limits.disk_budget.rate_limit(
+                    &config.resources,
+                    config.max_per_node,
+                    drive_count(config),
+                )),
+            },
         };
         fs::create_dir(&directory).map_err(driver_error)?;
         let machine = Arc::new(Machine {
@@ -695,7 +710,7 @@ impl Vmm for Firecracker {
         self.restore_at(
             id,
             &record.config,
-            SnapshotFiles::Manual(&dir),
+            SnapshotFiles::Manual(&dir, record.disk_rate_limit),
             false,
             CreateCheck::default(),
         )
@@ -753,14 +768,24 @@ impl Vmm for Firecracker {
             _ => Duration::from_secs(5),
         };
         let exec = matches!(&request, Request::Exec(_));
+        let counters = (exec && tracing::enabled!(target: "pp_exec_stats", tracing::Level::DEBUG))
+            .then(|| host::ExecCounters::sample(machine.record.id));
         let started = Instant::now();
-        let mut reply = machine
-            .guest(request, timeout, exec.then_some(id))
-            .map_err(driver_error)?;
+        let reply = machine.guest(request, timeout, exec.then_some(id));
         let elapsed = started.elapsed();
+        if let Some(counters) = counters {
+            counters.log_delta(host::ExecCounters::sample(machine.record.id), id);
+        }
+        let mut reply = reply.map_err(driver_error)?;
         if let Reply::Exec(response) = &mut reply
             && let Some(timings) = response.timings.take()
-            && let Some(timings) = bound_guest_exec(timings, elapsed)
+            && let Some(timings) = bound_guest_exec(
+                timings,
+                elapsed,
+                machine
+                    .disk_rate_limit()
+                    .plausible_bytes(elapsed, drive_count(&machine.record.config)),
+            )
         {
             for (phase, elapsed) in [
                 ("exec_received", timings.receive_us),
@@ -781,6 +806,12 @@ impl Vmm for Firecracker {
                     "sandbox exec guest disk"
                 );
             }
+            tracing::debug!(
+                target: "pp_exec_stats", sandbox = %id,
+                write_bytes = ?timings.write_bytes, rx_bytes = ?timings.rx_bytes,
+                tx_bytes = ?timings.tx_bytes, source = "guest_reported", trusted = false,
+                "sandbox exec guest I/O"
+            );
             response.timings = Some(timings);
         }
         Ok(reply)
@@ -790,6 +821,7 @@ impl Vmm for Firecracker {
 fn bound_guest_exec(
     mut timings: pp_guest::ExecTimings,
     host: Duration,
+    disk_byte_limit: u128,
 ) -> Option<pp_guest::ExecTimings> {
     let host_us = u64::try_from(host.as_micros()).ok()?;
     let reported = timings
@@ -809,13 +841,13 @@ fn bound_guest_exec(
         *phase = (*phase).min(remaining);
         remaining -= *phase;
     }
-    // At most two drives, with a full initial bucket and one refill of tolerance per drive.
-    let refill_us = u128::from(host::DISK_REFILL_MS) * 1_000;
-    let read_limit =
-        (host.as_micros().div_ceil(refill_us) + 2) * u128::from(host::DISK_BYTES_PER_REFILL) * 2;
     timings.read_bytes = timings
         .read_bytes
-        .filter(|bytes| u128::from(*bytes) <= read_limit);
+        .filter(|bytes| u128::from(*bytes) <= disk_byte_limit);
+    let remaining = disk_byte_limit - u128::from(timings.read_bytes.unwrap_or(0));
+    timings.write_bytes = timings
+        .write_bytes
+        .filter(|bytes| u128::from(*bytes) <= remaining);
     Some(timings)
 }
 
@@ -863,6 +895,7 @@ impl Firecracker {
                         snapshot: snapshot.clone(),
                         config: machine.record.config.clone(),
                         rootfs_sha256: machine.record.config.image.rootfs_sha256.clone(),
+                        disk_rate_limit: machine.record.disk_rate_limit,
                     },
                 )
             });
@@ -908,6 +941,10 @@ impl Firecracker {
 }
 
 impl Machine {
+    fn disk_rate_limit(&self) -> DiskRateLimit {
+        self.record.disk_rate_limit.unwrap_or(DiskRateLimit::LEGACY)
+    }
+
     fn uid(&self) -> u32 {
         self.record.uid
     }
@@ -971,7 +1008,7 @@ impl Machine {
                 let source = files.directory().join(name);
                 let destination = root.join(name);
                 match files {
-                    SnapshotFiles::Manual(_) => {
+                    SnapshotFiles::Manual(..) => {
                         clone_file(&source, &destination)?;
                         fs::set_permissions(&destination, fs::Permissions::from_mode(0o444))?;
                     }
@@ -1114,10 +1151,12 @@ impl Machine {
                 "drive_id": id, "path_on_host": format!("/{file}"),
                 "is_root_device": is_root_device, "is_read_only": is_read_only,
                 "cache_type": "Writeback",
-                "rate_limiter": {"bandwidth": {"size": host::DISK_BYTES_PER_REFILL, "refill_time": host::DISK_REFILL_MS}},
+                "io_engine": "Sync",
+                "rate_limiter": self.disk_rate_limit(),
             }),
             check,
-        ).map(drop)
+        )
+        .map(drop)
     }
 
     fn guest(&self, request: Request, timeout: Duration, exec: Option<Uuid>) -> io::Result<Reply> {
@@ -1421,6 +1460,14 @@ fn lock_error<T>(_: std::sync::PoisonError<T>) -> VmmError {
     VmmError::Driver("Firecracker lock was poisoned".into())
 }
 
+fn drive_count(config: &MachineConfig) -> u64 {
+    if config.image.rootfs_sha256.is_some() {
+        2
+    } else {
+        1
+    }
+}
+
 fn disk_mib(config: &MachineConfig) -> u64 {
     u64::from(config.resources.disk_mb.get())
         + fs::metadata(&config.image.kernel_ref).map_or(0, |file| file.len().div_ceil(MIB))
@@ -1512,9 +1559,11 @@ mod tests {
                         .prepare_image(&profile.guest)
                         .unwrap(),
                     resources: profile.resources,
+                    max_per_node: None,
                     egress: profile.egress,
                     readiness: profile.readiness,
                 },
+                disk_rate_limit: None,
             },
             process: Mutex::new(Some(process)),
             lifecycle: Mutex::new(()),
@@ -1547,16 +1596,20 @@ mod tests {
             spawn_us: 200,
             run_us,
             read_bytes: Some(read_bytes),
+            write_bytes: Some(512),
+            rx_bytes: None,
+            tx_bytes: None,
         };
-        let clamped = bound_guest_exec(plausible(1_900, 1_000), host).unwrap();
+        let limit = DiskRateLimit::LEGACY.plausible_bytes(host, 1);
+        let clamped = bound_guest_exec(plausible(1_900, 1_000), host, limit).unwrap();
         assert_eq!(
             (clamped.receive_us, clamped.spawn_us, clamped.run_us),
             (100, 200, 1_700)
         );
         assert_eq!(clamped.read_bytes, Some(1_000));
-        let over_limit = bound_guest_exec(plausible(1_000, u64::MAX), host).unwrap();
+        let over_limit = bound_guest_exec(plausible(1_000, u64::MAX), host, limit).unwrap();
         assert_eq!(over_limit.read_bytes, None);
-        assert!(bound_guest_exec(plausible(5_000, 0), host).is_none());
-        assert!(bound_guest_exec(plausible(u64::MAX, 0), host).is_none());
+        assert!(bound_guest_exec(plausible(5_000, 0), host, limit).is_none());
+        assert!(bound_guest_exec(plausible(u64::MAX, 0), host, limit).is_none());
     }
 }

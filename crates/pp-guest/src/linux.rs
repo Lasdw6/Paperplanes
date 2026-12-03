@@ -336,7 +336,7 @@ fn write(path: &str, bytes: &[u8]) -> io::Result<()> {
 
 fn exec(request: ExecRequest, accepted: Instant) -> io::Result<ExecReply> {
     let received = Instant::now();
-    let read_before = root_disk_read_bytes();
+    let io_before = GuestIo::sample();
     let (program, args) = request
         .argv
         .split_first()
@@ -409,9 +409,8 @@ fn exec(request: ExecRequest, accepted: Instant) -> io::Result<ExecReply> {
         let _ = child.wait();
     }
     let exited = Instant::now();
-    let read_bytes = read_before
-        .zip(root_disk_read_bytes())
-        .and_then(|(before, after)| after.checked_sub(before));
+    let io_after = GuestIo::sample();
+    let delta = |before: Option<u64>, after: Option<u64>| after?.checked_sub(before?);
     Ok(ExecReply {
         result: ExecResult {
             exit_code: result?.unwrap_or(124),
@@ -422,15 +421,66 @@ fn exec(request: ExecRequest, accepted: Instant) -> io::Result<ExecReply> {
             receive_us: received.duration_since(accepted).as_micros() as u64,
             spawn_us: spawned.duration_since(received).as_micros() as u64,
             run_us: exited.duration_since(spawned).as_micros() as u64,
-            read_bytes,
+            read_bytes: delta(io_before.read_bytes, io_after.read_bytes),
+            write_bytes: delta(io_before.write_bytes, io_after.write_bytes),
+            rx_bytes: delta(io_before.rx_bytes, io_after.rx_bytes),
+            tx_bytes: delta(io_before.tx_bytes, io_after.tx_bytes),
         }),
     })
 }
 
-fn root_disk_read_bytes() -> Option<u64> {
-    let stats = fs::read_to_string("/sys/block/vda/stat").ok()?;
-    let sectors: u64 = stats.split_whitespace().nth(2)?.parse().ok()?;
-    sectors.checked_mul(512)
+struct GuestIo {
+    read_bytes: Option<u64>,
+    write_bytes: Option<u64>,
+    rx_bytes: Option<u64>,
+    tx_bytes: Option<u64>,
+}
+
+impl GuestIo {
+    fn sample() -> Self {
+        let disk = fs::read_to_string("/proc/diskstats")
+            .ok()
+            .and_then(|stats| disk_bytes(&stats));
+        let net = fs::read_to_string("/proc/net/dev").ok();
+        let eth0 = net.as_deref().and_then(|stats| {
+            stats.lines().find_map(|line| {
+                let (device, counters) = line.split_once(':')?;
+                (device.trim() == "eth0").then_some(counters)
+            })
+        });
+        let net_bytes = |column| eth0?.split_whitespace().nth(column)?.parse().ok();
+        Self {
+            read_bytes: disk.map(|(read, _)| read),
+            write_bytes: disk.map(|(_, write)| write),
+            rx_bytes: net_bytes(0),
+            tx_bytes: net_bytes(8),
+        }
+    }
+}
+
+fn disk_bytes(stats: &str) -> Option<(u64, u64)> {
+    let (mut read, mut write) = (0_u64, 0_u64);
+    let mut found = false;
+    for line in stats.lines() {
+        let mut columns = line.split_whitespace().skip(2);
+        if matches!(columns.next(), Some("vda" | "vdb")) {
+            found = true;
+            read = read.checked_add(columns.nth(2)?.parse().ok()?)?;
+            write = write.checked_add(columns.nth(3)?.parse().ok()?)?;
+        }
+    }
+    found.then_some((read.checked_mul(512)?, write.checked_mul(512)?))
+}
+
+#[test]
+fn disk_counters_include_both_drives_without_counting_partitions() {
+    let stats = "\
+        254 0 vda 1 2 3 4 5 6 7 8\n\
+        254 1 vda1 10 20 30 40 50 60 70 80\n\
+        254 16 vdb 1 2 4 4 5 6 9 8\n";
+    assert_eq!(disk_bytes(stats), Some((7 * 512, 16 * 512)));
+    assert_eq!(disk_bytes(""), None);
+    assert_eq!(disk_bytes("254 0 vda 1 2 bad 4 5 6 7 8"), None);
 }
 
 struct Output<T> {

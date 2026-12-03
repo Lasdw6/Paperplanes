@@ -27,7 +27,7 @@ jobs:
       - name: Prepare musl toolchain
         run: |
           sudo apt-get update
-          sudo apt-get install -y musl-tools
+          sudo apt-get install -y musl-tools e2fsprogs jq skopeo umoci xz-utils
       - name: Build and check the static runtime and guest agent
         env:
           CC_x86_64_unknown_linux_musl: musl-gcc
@@ -37,3 +37,16 @@ jobs:
           file target/x86_64-unknown-linux-musl/release/pp-guest | grep -E 'statically linked|static-pie linked'
           bash -n install/install.sh
           bash -n images/build-rootfs.sh
+      - name: Build and inspect the bundled guest image
+        run: |
+          curl --fail --silent --show-error --location --proto '=https' \
+            "$(jq -er .nodejs.url images/manifest.json)" -o "$RUNNER_TEMP/node.tar.xz"
+          sudo bash images/build-rootfs.sh target/x86_64-unknown-linux-musl/release/pp-guest \
+            "$RUNNER_TEMP/rootfs.ext4" "$RUNNER_TEMP/node.tar.xz"
+          sudo chown "$(id -u):$(id -g)" "$RUNNER_TEMP/rootfs.ext4"
+          mkdir "$RUNNER_TEMP/guest-dpkg"
+          debugfs -R "dump /var/lib/dpkg/status $RUNNER_TEMP/guest-dpkg/status" "$RUNNER_TEMP/rootfs.ext4"
+          for package in build-essential ca-certificates curl git python3 python3-setuptools unzip; do
+            status="$(dpkg-query --admindir="$RUNNER_TEMP/guest-dpkg" -W -f='${Status}' "$package")"
+            test "$status" = 'install ok installed'
+          done
