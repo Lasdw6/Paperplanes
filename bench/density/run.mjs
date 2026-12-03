@@ -313,7 +313,8 @@ function summary() {
   }
   for (const row of report.steps) {
     rows.push('| ' + [row.label, row.count, row.ratio.toFixed(2), timing(row.metrics.create), timing(row.metrics.exec),
-      rss(row), row.reasons.length ? 'degraded (' + row.reasons.join(', ') + ')' : 'pass'].join(' | ') + ' |');
+      rss(row), !row.reasons ? 'invalid'
+        : row.reasons.length ? 'degraded (' + row.reasons.join(', ') + ')' : 'pass'].join(' | ') + ' |');
   }
   if (report.knee) {
     rows.push('', 'Highest passing count: ' + report.knee.last_pass
@@ -368,10 +369,13 @@ async function main() {
   try {
     if ((await request('GET')).items.length) throw new Error('Runtime API must start with an empty dedicated fleet');
     sampler = launchSampler(profile, join(out, 'host.jsonl'));
-    await sampler.nextSample();
+    const firstSample = await sampler.nextSample();
+    if (options.uplink && !Object.hasOwn(firstSample.network, options.uplink)) {
+      throw new Error('Uplink was not found in host telemetry: ' + options.uplink);
+    }
     report.host = sampler.meta();
     const { resources, start, lifecycle } = report.host.profile;
-    if (resources.vcpu !== workout.vcpu || resources.memory_mb !== workout.memory
+    if (resources.vcpu !== workout.vcpu || resources.memory_mb !== workout.memory || resources.disk_mb !== workout.disk
         || start.mode !== workout.mode || lifecycle.mode !== 'delete') {
       throw new Error('Installed profile does not match the tier allocation, start mode and delete lifecycle');
     }
@@ -387,7 +391,6 @@ async function main() {
       step.metrics = metricSummary([step]);
       step.ratio = count * workout.vcpu / physical;
       target.push(step);
-      step.reasons = [];
       step.reasons = assess(step, report.baseline, full ? workout.metrics : ['create']);
       save();
       const ambiguous = step.vms.some(({ failure }) => failure?.stage === 'create' && failure.status === undefined);
@@ -425,7 +428,7 @@ async function main() {
       cap: 2 ** i, target,
       status: target < 1 ? 'one VM exceeds cap'
         : target === 1 || report.steps.some((step) => step.count === target && !step.reasons.length) ? 'tested and passed'
-        : target === fail?.count ? 'tested and degraded'
+        : report.steps.some((step) => step.count === target && step.reasons.length) ? 'tested and degraded'
         : fail && target > fail.count ? 'above first degradation'
         : 'target untested',
       last_pass: Math.max(0, ...(target >= 1 ? [1] : []),

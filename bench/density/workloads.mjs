@@ -46,7 +46,8 @@ const daxInstall = shell(String.raw`
   cd /tmp/pp-density/repo
   git clean -qffdx
   rm -rf ../bun-cache
-  BUN_INSTALL_CACHE_DIR=/tmp/pp-density/bun-cache ../bin/bun install
+  export PATH=/tmp/pp-density/bin:$PATH
+  BUN_INSTALL_CACHE_DIR=/tmp/pp-density/bun-cache bun install
   git diff --exit-code -- bun.lock package.json
 `);
 const daxTypecheck = shell(String.raw`
@@ -57,16 +58,16 @@ const daxTypecheck = shell(String.raw`
 
 export const workloads = {
   idle: {
-    profile: 'agent-burst', vcpu: 2, memory: 2048, mode: 'warm',
+    profile: 'agent-burst', vcpu: 2, memory: 2048, disk: 4096, mode: 'warm',
     phases: [], metrics: ['create', 'exec'],
   },
   small: {
-    profile: 'agent-burst', vcpu: 2, memory: 2048, mode: 'warm',
+    profile: 'agent-burst', vcpu: 2, memory: 2048, disk: 4096, mode: 'warm',
     prepare: smallFixture, phases: [['cpu', cpuLoop], ['npm', smallInstall]],
     metrics: ['create', 'exec', 'fixture', 'cpu', 'npm'],
   },
   large: {
-    profile: 'agent-dax', vcpu: 8, memory: 16384, mode: 'cold',
+    profile: 'agent-dax', vcpu: 8, memory: 16384, disk: 20480, mode: 'cold',
     prepare: daxFixture, phases: [['install', daxInstall], ['typecheck', daxTypecheck]],
     metrics: ['create', 'exec', 'fixture', 'install', 'typecheck'],
   },
