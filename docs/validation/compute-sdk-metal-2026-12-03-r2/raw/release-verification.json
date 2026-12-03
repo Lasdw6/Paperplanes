@@ -1,0 +1,51 @@
+{
+  "v0.1.0-alpha.4": {
+    "release": "https://github.com/Lasdw6/Paperplanes/releases/tag/v0.1.0-alpha.4",
+    "source_commit": "6b92c2f5524afaffffc74509c2b78aa28bfc297e",
+    "workflow": "https://github.com/Lasdw6/Paperplanes/actions/runs/47034215359/attempts/1",
+    "assets": {
+      "SHA256SUMS": "2a79fc4d94fcc2f2d3d3ebc6efe346b3f3b8eb980eb380938b41b04ec3471f74",
+      "paperplanes": "e0334d7d0d23659d94ec6f0675c4b406360fec8573c19cde0f3edb9ef5f5c779",
+      "pp-guest": "61d684008b26a5342902ff6b20c112474c5ec44f7b43552465f188b706038c37",
+      "rootfs.ext4.zst": "68e3b0799e8e3b190702e135a5fdf149a7894547e5c44e52b903010da3d39c28",
+      "vmlinux": "e41c7048bd2475e7e788153823fcb9166a7e0b78c4c443bd6446d015fa735f53"
+    },
+    "predicate": "https://slsa.dev/provenance/v1"
+  },
+  "v0.1.0-alpha.5": {
+    "release": "https://github.com/Lasdw6/Paperplanes/releases/tag/v0.1.0-alpha.5",
+    "source_commit": "86a18c90ebc30972e4892824636f12d333e08d89",
+    "assets": {
+      "SHA256SUMS": {
+        "sha256": "24edf0960255a46be91639b1c0903d0eb8697bf1c9737270de4737b8c944a661",
+        "size": 309,
+        "predicate": "https://slsa.dev/provenance/v1",
+        "invocation": "https://github.com/Lasdw6/Paperplanes/actions/runs/47036877068/attempts/1"
+      },
+      "paperplanes": {
+        "sha256": "f3a9c1e601507b34b2fe94fc2d40823f051c53b20704d571179db04b418f0efb",
+        "size": 9445000,
+        "predicate": "https://slsa.dev/provenance/v1",
+        "invocation": "https://github.com/Lasdw6/Paperplanes/actions/runs/47036877068/attempts/1"
+      },
+      "pp-guest": {
+        "sha256": "61d684008b26a5342902ff6b20c112474c5ec44f7b43552465f188b706038c37",
+        "size": 891168,
+        "predicate": "https://slsa.dev/provenance/v1",
+        "invocation": "https://github.com/Lasdw6/Paperplanes/actions/runs/47036877068/attempts/1"
+      },
+      "vmlinux": {
+        "sha256": "e41c7048bd2475e7e788153823fcb9166a7e0b78c4c443bd6446d015fa735f53",
+        "size": 44278288,
+        "predicate": "https://slsa.dev/provenance/v1",
+        "invocation": "https://github.com/Lasdw6/Paperplanes/actions/runs/47036877068/attempts/1"
+      },
+      "rootfs.ext4.zst": {
+        "sha256": "5a1a784b44ba34536ddcccbac3f04a41bba56e5baf0da74ef4b2ac1b50638d3f",
+        "size": 191092203,
+        "predicate": "https://slsa.dev/provenance/v1",
+        "invocation": "https://github.com/Lasdw6/Paperplanes/actions/runs/47036877068/attempts/1"
+      }
+    }
+  }
+}
