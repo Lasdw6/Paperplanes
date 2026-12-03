@@ -69,7 +69,7 @@ The guest agent runs commands as root inside the VM.
 ## Network isolation
 
 Every VM has a dedicated network namespace, TAP, and a routed veth pair.
-Guest IPv4 identity stays fixed inside its namespace. Each veth pair has its
+The guest IPv4 address and MAC stay fixed on that VM's private link. Each veth pair has its
 own transit address in the reserved <code>198.18.0.0/15</code> range. Avoid an
 overlap with host routes. Namespace-local nftables chains and a shared host
 table implement two stages of NAT. The host table matches each veth name

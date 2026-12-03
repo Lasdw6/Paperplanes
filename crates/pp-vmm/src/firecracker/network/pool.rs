@@ -335,6 +335,10 @@ mod tests {
                 "4242",
                 "--dport",
                 "4343",
+                "--reply-port-src",
+                "4343",
+                "--reply-port-dst",
+                "4242",
                 "--timeout",
                 "60",
             ]))
