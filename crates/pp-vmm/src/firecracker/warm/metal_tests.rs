@@ -50,6 +50,8 @@ impl Fixture {
                         bandwidth_mib_per_sec: NonZeroU32::new(500).unwrap(),
                         read_mib_per_sec: None,
                         write_mib_per_sec: None,
+                        read_iops: 1_500,
+                        write_iops: 1_500,
                         burst_credit_mib: 3_072,
                         peak_mib_per_sec: None,
                         ops_per_sec: None,

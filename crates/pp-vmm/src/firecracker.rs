@@ -8,8 +8,8 @@ mod warm;
 
 use self::{
     host::{
-        CGROUP_PARENT, DiskRateLimit, MIB, VolumeIo, available_disk_mib, available_memory_mib,
-        cgroup_limits, check_capacity, memory_mib,
+        CGROUP_PARENT, DiskRateLimit, LaunchCredits, MIB, VolumeIo, available_disk_mib,
+        available_memory_mib, cgroup_limits, check_capacity, memory_mib,
     },
     network::{HostNetwork, Network, NetworkPool, NetworkSetups, output},
     socket::{
@@ -75,6 +75,7 @@ pub struct Firecracker {
     host_network: Arc<HostNetwork>,
     limits: HostLimits,
     volume_io: VolumeIo,
+    launch_credits: Mutex<LaunchCredits>,
     fd_capacity: usize,
     metadata: SnapshotMetadata,
     _lock: File,
@@ -113,6 +114,7 @@ struct Machine {
     clone_pending: AtomicBool,
     spawned: AtomicBool,
     warm_profile: Option<String>,
+    updated_disk_rate_limit: Mutex<Option<DiskRateLimit>>,
 }
 
 struct SnapshotSpace<'a> {
@@ -243,8 +245,18 @@ impl Firecracker {
         let jails = sandbox_dir.join("jails");
         let instances = jails.join(binary_name);
         let snapshots = sandbox_dir.join("snapshots");
+        let warm_snapshots = sandbox_dir.join("warm-snapshots");
         fs::create_dir_all(&instances)?;
         fs::create_dir_all(&snapshots)?;
+        fs::create_dir_all(&warm_snapshots)?;
+        for directory in [&instances, &snapshots, &warm_snapshots] {
+            if directory.metadata()?.dev() != disks.dev() {
+                return Err(io::Error::other(format!(
+                    "{} must be on the sandbox filesystem",
+                    directory.display()
+                )));
+            }
+        }
         if instances
             .join(Uuid::nil().to_string())
             .join("root/run/guest.sock")
@@ -261,7 +273,7 @@ impl Firecracker {
         let volume_io = VolumeIo::prepare(&sandbox_dir, &limits.disk_budget)?;
         reconcile(&host_network, &instances, &snapshots)?;
         host_network.install()?;
-        let warm = WarmStarts::open(sandbox_dir.join("warm-snapshots"))?;
+        let warm = WarmStarts::open(warm_snapshots)?;
         Ok(Self {
             assets,
             jailer,
@@ -275,6 +287,7 @@ impl Firecracker {
             network_setups: NetworkSetups::new(limits.network_setup_concurrency),
             network_pool: NetworkPool::new(Arc::clone(&host_network), MAX_SLOTS, UID_BASE),
             host_network,
+            launch_credits: Mutex::new(LaunchCredits::new(&limits.disk_budget, Instant::now())),
             limits,
             volume_io,
             fd_capacity: host::vm_fd_capacity()?,
@@ -331,11 +344,7 @@ impl Firecracker {
         }
         let disk_rate_limit = match snapshot {
             Some(SnapshotFiles::Manual(_, limit)) => limit,
-            _ => Some(self.limits.disk_budget.rate_limit(
-                &config.resources,
-                config.max_per_node,
-                drive_count(config),
-            )),
+            _ => Some(self.disk_rate_limit(config, u32::MAX)),
         };
         let directory = self.instances().join(id.to_string());
         let warm_profile = match snapshot {
@@ -403,6 +412,7 @@ impl Firecracker {
             spawned: AtomicBool::new(false),
             clone_pending: AtomicBool::new(warm_profile.is_some()),
             warm_profile,
+            updated_disk_rate_limit: Mutex::new(None),
         });
         let _lifecycle = machine.lifecycle.lock().map_err(lock_error)?;
         machines.insert(id, Arc::clone(&machine));
@@ -704,6 +714,14 @@ impl Firecracker {
             let _ready = CreatePhase::begin(machine.record.id, "jailer_api_ready");
             machine.wait_api(check)?;
         }
+        if let Err(error) = self.volume_io.set_peak(
+            machine.record.id,
+            &machine.record.config.resources,
+            &self.limits.disk_budget,
+        ) {
+            machine.terminate()?;
+            return Err(error);
+        }
         // The jailer initially gives Firecracker ownership to create its API socket.
         fchown(&root_dir, Some(0), Some(0))?;
         root_dir.set_permissions(fs::Permissions::from_mode(0o711))
@@ -865,15 +883,19 @@ impl Vmm for Firecracker {
         let ready = {
             let _lifecycle = machine.lifecycle.lock().map_err(lock_error)?;
             self.spawn(&machine, check).map_err(driver_error)?;
-            if let Err(error) = self.set_disk_peak(&machine) {
-                machine.terminate().map_err(driver_error)?;
-                return Err(driver_error(error));
-            }
             let ready = (machine.record.config.image.agent_protocol >= 1)
                 .then(|| GuestReady::bind(machine.root(), machine.uid()))
                 .transpose()
                 .map_err(driver_error)?;
             let _boot = CreatePhase::begin(id, "firecracker_boot");
+            if !machine.internal.load(Ordering::Acquire) {
+                let limit = self
+                    .launch_disk_rate_limit(&machine.record.config)
+                    .map_err(driver_error)?;
+                machine
+                    .record_disk_rate_limit(limit)
+                    .map_err(driver_error)?;
+            }
             machine
                 .cold_boot(ready.is_some(), check)
                 .map_err(driver_error)?;
@@ -1034,6 +1056,7 @@ impl Vmm for Firecracker {
                 elapsed,
                 machine
                     .disk_rate_limit()
+                    .map_err(driver_error)?
                     .plausible_bytes(elapsed, drive_count(&machine.record.config)),
                 exec_stats,
             )
@@ -1172,7 +1195,7 @@ impl Firecracker {
                         snapshot: snapshot.clone(),
                         config: machine.record.config.clone(),
                         rootfs_sha256: machine.record.config.image.rootfs_sha256.clone(),
-                        disk_rate_limit: machine.record.disk_rate_limit,
+                        disk_rate_limit: machine.saved_disk_rate_limit()?,
                     },
                 )
             });
@@ -1207,8 +1230,14 @@ impl Firecracker {
                 }),
                 check,
             )?;
-            if !machine.clone_pending.load(Ordering::Acquire) {
-                self.set_disk_peak(&machine)?;
+            if let SnapshotFiles::Manual(_, Some(captured)) = files {
+                let requested = captured.refillable_credit_mib;
+                if requested > 0 && self.grant_disk_credits(requested, true)? < requested {
+                    let limit = self
+                        .disk_rate_limit(config, 0)
+                        .for_snapshot_pacing(captured);
+                    machine.update_disk_rate_limit(limit, false, check)?;
+                }
             }
             Ok(())
         })();
@@ -1219,33 +1248,71 @@ impl Firecracker {
         Ok(machine)
     }
 
-    fn set_disk_peak(&self, machine: &Machine) -> io::Result<()> {
-        self.volume_io.set_peak(
-            machine.record.id,
-            &machine.record.config.resources,
-            &self.limits.disk_budget,
+    fn disk_rate_limit(&self, config: &MachineConfig, credits: u32) -> DiskRateLimit {
+        self.limits.disk_budget.rate_limit(
+            &config.resources,
+            config.max_per_node,
+            drive_count(config),
+            credits,
         )
+    }
+
+    fn grant_disk_credits(&self, requested: u32, exact: bool) -> io::Result<u32> {
+        let mut credits = self.launch_credits.lock().map_err(lock_io_error)?;
+        Ok(credits.grant(requested, exact, Instant::now()))
+    }
+
+    fn launch_disk_rate_limit(&self, config: &MachineConfig) -> io::Result<DiskRateLimit> {
+        let requested = self.limits.disk_budget.requested_credits(&config.resources);
+        let granted = self.grant_disk_credits(requested, false)?;
+        Ok(self.disk_rate_limit(config, granted))
     }
 }
 
 impl Machine {
-    fn disk_rate_limit(&self) -> DiskRateLimit {
-        self.record.disk_rate_limit.unwrap_or(DiskRateLimit::LEGACY)
+    fn disk_rate_limit(&self) -> io::Result<DiskRateLimit> {
+        Ok(self
+            .saved_disk_rate_limit()?
+            .unwrap_or(DiskRateLimit::LEGACY))
     }
 
-    fn reset_disk_credits(&self, check: CreateCheck<'_>) -> io::Result<()> {
-        let limit = self.disk_rate_limit();
+    fn saved_disk_rate_limit(&self) -> io::Result<Option<DiskRateLimit>> {
+        Ok(self
+            .updated_disk_rate_limit
+            .lock()
+            .map_err(lock_io_error)?
+            .or(self.record.disk_rate_limit))
+    }
+
+    fn record_disk_rate_limit(&self, limit: DiskRateLimit) -> io::Result<()> {
+        *self.updated_disk_rate_limit.lock().map_err(lock_io_error)? = Some(limit);
+        Ok(())
+    }
+
+    fn update_disk_rate_limit(
+        &self,
+        limit: DiskRateLimit,
+        reset_ops: bool,
+        check: CreateCheck<'_>,
+    ) -> io::Result<()> {
         let shared_root = self.record.config.image.rootfs_sha256.is_some();
         let drives = [("rootfs", shared_root), ("upper", false)];
         for (id, read_only) in drives.into_iter().take(if shared_root { 2 } else { 1 }) {
+            let mut limiter = serde_json::to_value(limit.for_device(read_only))?;
+            if !reset_ops {
+                limiter
+                    .as_object_mut()
+                    .expect("disk limiter is an object")
+                    .remove("ops");
+            }
             self.api_checked(
                 "PATCH",
                 &format!("/drives/{id}"),
-                json!({"drive_id": id, "rate_limiter": limit.for_device(read_only)}),
+                json!({"drive_id": id, "rate_limiter": limiter}),
                 check,
             )?;
         }
-        Ok(())
+        self.record_disk_rate_limit(limit)
     }
 
     fn uid(&self) -> u32 {
@@ -1470,7 +1537,7 @@ impl Machine {
             file,
             is_root_device,
             is_read_only,
-            self.disk_rate_limit(),
+            self.disk_rate_limit()?,
             prefer_async,
             |body| self.api_checked("PUT", &path, body, check).map(drop),
         )?;
@@ -1984,6 +2051,7 @@ mod tests {
             clone_pending: AtomicBool::new(false),
             spawned: AtomicBool::new(true),
             warm_profile: None,
+            updated_disk_rate_limit: Mutex::new(None),
         };
         let cancelled = AtomicBool::new(false);
         let deadline_us = crate::create_clock_us() + 200_000;

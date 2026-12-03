@@ -89,6 +89,14 @@ enum Command {
         /// Optional physical write ceiling for all sandboxes on the volume.
         #[arg(long, env = "PP_NODE_DISK_WRITE_MIB_PER_SEC")]
         disk_write_mib_per_sec: Option<NonZeroU32>,
+        /// Maximum physical reads per second across all sandboxes.
+        #[arg(long, env = "PP_NODE_DISK_READ_IOPS", default_value = "1500",
+            value_parser = clap::value_parser!(u32).range(2..i64::from(u32::MAX)))]
+        disk_read_iops: u32,
+        /// Maximum physical writes per second across all sandboxes.
+        #[arg(long, env = "PP_NODE_DISK_WRITE_IOPS", default_value = "1500",
+            value_parser = clap::value_parser!(u32).range(2..i64::from(u32::MAX)))]
+        disk_write_iops: u32,
         /// Refillable bandwidth credits per sandbox. Zero uses a small pacing bucket.
         #[arg(long, env = "PP_NODE_DISK_BURST_CREDIT_MIB", default_value = "3072")]
         disk_burst_credit_mib: u32,
@@ -179,6 +187,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
             disk_bandwidth_mib_per_sec,
             disk_read_mib_per_sec,
             disk_write_mib_per_sec,
+            disk_read_iops,
+            disk_write_iops,
             disk_burst_credit_mib,
             disk_peak_mib_per_sec,
             disk_ops_per_sec,
@@ -205,6 +215,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
                         bandwidth_mib_per_sec: disk_bandwidth_mib_per_sec,
                         read_mib_per_sec: disk_read_mib_per_sec,
                         write_mib_per_sec: disk_write_mib_per_sec,
+                        read_iops: disk_read_iops,
+                        write_iops: disk_write_iops,
                         burst_credit_mib: disk_burst_credit_mib,
                         peak_mib_per_sec: disk_peak_mib_per_sec,
                         ops_per_sec: disk_ops_per_sec,

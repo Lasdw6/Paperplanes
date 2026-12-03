@@ -31,6 +31,8 @@ pub struct DiskBudget {
     pub bandwidth_mib_per_sec: NonZeroU32,
     pub read_mib_per_sec: Option<NonZeroU32>,
     pub write_mib_per_sec: Option<NonZeroU32>,
+    pub read_iops: u32,
+    pub write_iops: u32,
     pub burst_credit_mib: u32,
     pub peak_mib_per_sec: Option<NonZeroU32>,
     pub ops_per_sec: Option<NonZeroU32>,
@@ -44,6 +46,7 @@ impl DiskBudget {
         resources: &Resources,
         max_per_node: Option<NonZeroU32>,
         drives: u64,
+        credit_ceiling_mib: u32,
     ) -> DiskRateLimit {
         let mut density = self.active_sandboxes.get().min(u32::from(MAX_SLOTS));
         if self.max_weight_vcpus == NonZeroU16::MIN
@@ -72,13 +75,7 @@ impl DiskBudget {
             .or_else(|| node_ops.map(|ops| sandbox_share(u64::from(ops))));
         // Existing profiles with an explicit one-time burst keep that policy
         // until they opt into refillable credits explicitly.
-        let credits = overrides.burst_credit_mib.unwrap_or_else(|| {
-            if overrides.burst_mib.is_some() {
-                0
-            } else {
-                self.burst_credit_mib
-            }
-        });
+        let credits = self.requested_credits(resources).min(credit_ceiling_mib);
         let burst_bytes = u64::from(overrides.burst_mib.unwrap_or_default()) * MIB;
         let bandwidth = |minimum| TokenBucket::for_drive(bytes, drives, minimum, 100, burst_bytes);
         DiskRateLimit {
@@ -86,6 +83,7 @@ impl DiskBudget {
             // The shared base is read-only. Keep its sustained share, and put
             // the sandbox's refillable allowance on the writable drive.
             read_only_bandwidth: (drives > 1 && credits > 0).then(|| bandwidth(MIN_DRIVE_BUCKET)),
+            refillable_credit_mib: credits,
             ops: ops.map(|ops| {
                 let burst = overrides
                     .burst_ops
@@ -93,6 +91,60 @@ impl DiskBudget {
                 TokenBucket::for_drive(ops, drives, 1, 1_000, burst)
             }),
         }
+    }
+
+    pub(super) fn requested_credits(&self, resources: &Resources) -> u32 {
+        let overrides = resources.disk_io.unwrap_or_default();
+        overrides
+            .burst_credit_mib
+            .unwrap_or(if overrides.burst_mib.is_some() {
+                0
+            } else {
+                self.burst_credit_mib
+            })
+    }
+}
+
+/// Initial credits are charged at launch. Deleting a VM never refunds them.
+pub(super) struct LaunchCredits {
+    available: u128,
+    capacity: u128,
+    bandwidth_mib_per_sec: u128,
+    slots: u128,
+    updated: Instant,
+}
+
+impl LaunchCredits {
+    // Keep fractional MiB so frequent launches cannot discard accrued credit.
+    const NANOS_PER_SEC: u128 = 1_000_000_000;
+
+    pub fn new(budget: &DiskBudget, now: Instant) -> Self {
+        let slots = u128::from(budget.active_sandboxes.get().min(u32::from(MAX_SLOTS)));
+        let capacity = u128::from(budget.burst_credit_mib) * slots * Self::NANOS_PER_SEC * slots;
+        Self {
+            available: capacity,
+            capacity,
+            bandwidth_mib_per_sec: u128::from(budget.bandwidth_mib_per_sec.get()),
+            slots,
+            updated: now,
+        }
+    }
+
+    pub fn grant(&mut self, requested_mib: u32, exact: bool, now: Instant) -> u32 {
+        let elapsed = now.duration_since(self.updated).as_nanos();
+        self.available = self
+            .available
+            .saturating_add(elapsed.saturating_mul(self.bandwidth_mib_per_sec))
+            .min(self.capacity);
+        self.updated = now;
+        let units_per_mib = Self::NANOS_PER_SEC * self.slots;
+        let requested = u128::from(requested_mib) * units_per_mib;
+        if exact && self.available < requested {
+            return 0;
+        }
+        let granted = (self.available.min(requested) / units_per_mib) as u32;
+        self.available -= u128::from(granted) * units_per_mib;
+        granted
     }
 }
 
@@ -103,6 +155,12 @@ pub(super) struct DiskRateLimit {
     ops: Option<TokenBucket>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     read_only_bandwidth: Option<TokenBucket>,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub refillable_credit_mib: u32,
+}
+
+fn is_zero(value: &u32) -> bool {
+    *value == 0
 }
 
 pub(super) fn configure_drive(
@@ -198,6 +256,7 @@ impl DiskRateLimit {
         },
         ops: None,
         read_only_bandwidth: None,
+        refillable_credit_mib: 0,
     };
 
     pub(super) fn for_device(mut self, read_only: bool) -> Self {
@@ -205,6 +264,13 @@ impl DiskRateLimit {
             self.bandwidth = self.read_only_bandwidth.unwrap_or(self.bandwidth);
         }
         self.read_only_bandwidth = None;
+        self.refillable_credit_mib = 0;
+        self
+    }
+
+    pub(super) fn for_snapshot_pacing(mut self, captured: Self) -> Self {
+        self.bandwidth.one_time_burst = 0;
+        self.ops = captured.ops;
         self
     }
 
@@ -360,10 +426,20 @@ pub(super) struct VolumeIo {
     device: String,
     read_mib_per_sec: NonZeroU32,
     write_mib_per_sec: NonZeroU32,
+    read_iops: u32,
+    write_iops: u32,
 }
 
 impl VolumeIo {
     pub fn prepare(sandbox_dir: &Path, budget: &DiskBudget) -> io::Result<Self> {
+        if ![budget.read_iops, budget.write_iops]
+            .into_iter()
+            .all(|iops| (2..u32::MAX).contains(&iops))
+        {
+            return Err(io::Error::other(
+                "physical IOPS ceilings must be between 2 and 4294967294",
+            ));
+        }
         let volume = Self {
             device: volume_device(sandbox_dir)?,
             read_mib_per_sec: budget
@@ -372,6 +448,8 @@ impl VolumeIo {
             write_mib_per_sec: budget
                 .write_mib_per_sec
                 .unwrap_or(budget.bandwidth_mib_per_sec),
+            read_iops: budget.read_iops,
+            write_iops: budget.write_iops,
         };
         let mount = Path::new(CGROUP_MOUNT);
         let controllers = fs::read_to_string(mount.join("cgroup.controllers"))?;
@@ -408,37 +486,77 @@ impl VolumeIo {
             |rate: NonZeroU32| u64::from(peak.map_or(rate, |limit| limit.min(rate)).get()) * MIB;
         let read = bytes(self.read_mib_per_sec);
         let write = bytes(self.write_mib_per_sec);
-        fs::write(
-            group.join("io.max"),
-            format!("{} rbps={read} wbps={write}", self.device),
-        )
-        .map_err(|error| {
+        let limits = format!(
+            "{} rbps={read} wbps={write} riops={} wiops={}",
+            self.device, self.read_iops, self.write_iops
+        );
+        // io.max updates one device entry at a time, including on restart.
+        fs::write(group.join("io.max"), &limits).map_err(|error| {
             io::Error::other(format!(
                 "could not set {}/io.max for sandbox device {}: {error}",
                 group.display(),
                 self.device,
             ))
-        })
+        })?;
+        let configured = fs::read_to_string(group.join("io.max"))?;
+        if !configured.lines().any(|line| {
+            let mut fields = line.split_ascii_whitespace();
+            fields.next() == Some(self.device.as_str())
+                && limits
+                    .split_ascii_whitespace()
+                    .skip(1)
+                    .all(|key| fields.clone().any(|field| field == key))
+        }) {
+            return Err(io::Error::other(format!(
+                "{}/io.max did not retain {limits}",
+                group.display()
+            )));
+        }
+        Ok(())
     }
 }
 
 fn volume_device(directory: &Path) -> io::Result<String> {
+    let path = CString::new(directory.as_os_str().as_bytes())?;
+    let mut info = MaybeUninit::<libc::statfs>::uninit();
+    if unsafe { libc::statfs(path.as_ptr(), info.as_mut_ptr()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let fs_type = unsafe { info.assume_init() }.f_type;
+    if !matches!(fs_type, libc::XFS_SUPER_MAGIC | libc::EXT4_SUPER_MAGIC) {
+        return Err(io::Error::other("sandbox I/O limits require XFS or ext4"));
+    }
     let dev = directory.metadata()?.dev();
     let number = format!("{}:{}", libc::major(dev), libc::minor(dev));
-    let path = Path::new("/sys/dev/block").join(&number).canonicalize().map_err(|error| {
+    resolve_volume_device(Path::new("/sys/dev/block"), &number).map_err(|error| {
         io::Error::other(format!(
-            "sandbox directory {} needs a block-backed filesystem for I/O limits ({number}: {error})",
+            "cannot enforce sandbox I/O limits for {} ({number}): {error}",
             directory.display(),
         ))
-    })?;
-    if path.join("partition").exists() {
-        // io.max is keyed to the whole disk, including for partition mounts.
-        let disk = path
-            .parent()
-            .ok_or_else(|| io::Error::other("missing parent block device"))?;
-        return Ok(fs::read_to_string(disk.join("dev"))?.trim().to_owned());
+    })
+}
+
+fn resolve_volume_device(sysfs: &Path, number: &str) -> io::Result<String> {
+    let path = sysfs.join(number).canonicalize()?;
+    // io.max is keyed to the whole disk, including for partition mounts.
+    let disk = if path.join("partition").try_exists()? {
+        path.parent()
+            .ok_or_else(|| io::Error::other("missing parent block device"))?
+    } else {
+        &path
+    };
+    // A cap on an upper device does not account for amplification or metadata
+    // I/O lower in the stack. Require direct storage until it can be bounded.
+    if fs::read_dir(disk.join("slaves"))?
+        .next()
+        .transpose()?
+        .is_some()
+        || disk.join("dm").try_exists()?
+        || disk.join("loop").try_exists()?
+    {
+        return Err(io::Error::other("stacked block devices are unsupported"));
     }
-    Ok(number)
+    Ok(fs::read_to_string(disk.join("dev"))?.trim().to_owned())
 }
 
 pub fn remove_cgroup(id: Uuid) -> io::Result<()> {
@@ -593,6 +711,8 @@ mod tests {
             bandwidth_mib_per_sec: NonZeroU32::new(500).unwrap(),
             read_mib_per_sec: None,
             write_mib_per_sec: None,
+            read_iops: 1_500,
+            write_iops: 1_500,
             burst_credit_mib: 3_072,
             peak_mib_per_sec: None,
             ops_per_sec: None,
@@ -602,11 +722,146 @@ mod tests {
     }
 
     #[test]
+    fn launch_credit_grants_share_a_single_budget_and_replenish_slowly() {
+        let budget = disk_budget();
+        let now = Instant::now();
+        let mut credits = LaunchCredits::new(&budget, now);
+        for _ in 0..4 {
+            assert_eq!(credits.grant(3_072, false, now), 3_072);
+        }
+        assert_eq!(credits.grant(3_072, false, now), 0);
+        let second = now + Duration::from_secs(1);
+        // Replaying a snapshot requires its entire possible credit balance.
+        assert_eq!(credits.grant(3_072, true, second), 0);
+        assert_eq!(credits.grant(3_072, false, second), 125);
+        assert_eq!(credits.grant(3_072, false, second), 0);
+        let later = second + Duration::from_millis(24_576);
+        assert_eq!(credits.grant(3_072, true, later), 3_072);
+    }
+
+    #[test]
+    fn volume_resolution_uses_the_disk_and_rejects_unknown_or_stacked_devices() {
+        use std::os::unix::fs::symlink;
+
+        let fixture = tempfile::tempdir().unwrap();
+        let sysfs = fixture.path();
+        let disk = sysfs.join("disk");
+        let partition = disk.join("partition1");
+        fs::create_dir_all(&partition).unwrap();
+        fs::create_dir(disk.join("slaves")).unwrap();
+        fs::write(disk.join("dev"), "8:0\n").unwrap();
+        fs::write(partition.join("partition"), "1\n").unwrap();
+        symlink(&disk, sysfs.join("8:0")).unwrap();
+        symlink(&partition, sysfs.join("8:1")).unwrap();
+        assert_eq!(resolve_volume_device(sysfs, "8:0").unwrap(), "8:0");
+        assert_eq!(resolve_volume_device(sysfs, "8:1").unwrap(), "8:0");
+        assert!(resolve_volume_device(sysfs, "0:0").is_err());
+        symlink(&partition, disk.join("slaves/member")).unwrap();
+        assert!(resolve_volume_device(sysfs, "8:1").is_err());
+    }
+
+    #[test]
+    #[ignore = "requires root and a writable cgroup v2 hierarchy"]
+    fn physical_iops_limit_is_shared_by_siblings_in_each_direction() {
+        use std::process::Command;
+
+        let data = tempfile::tempdir_in("/var/tmp").unwrap();
+        let cgroups = Path::new(CGROUP_MOUNT);
+        let parent = cgroups.join(format!("paperplanes-io-test-{}", Uuid::new_v4()));
+        let budget = disk_budget();
+        let volume = VolumeIo {
+            device: volume_device(data.path()).unwrap(),
+            read_mib_per_sec: budget.bandwidth_mib_per_sec,
+            write_mib_per_sec: budget.bandwidth_mib_per_sec,
+            read_iops: 200,
+            write_iops: 200,
+        };
+        fs::write(cgroups.join("cgroup.subtree_control"), "+io").unwrap();
+        fs::create_dir(&parent).unwrap();
+        let result = std::panic::catch_unwind(|| {
+            fs::write(parent.join("cgroup.subtree_control"), "+io").unwrap();
+            volume.set_bandwidth(&parent, None).unwrap();
+            // Reapplying the same policy on restart must preserve all four ceilings.
+            volume.set_bandwidth(&parent, None).unwrap();
+            volume.set_bandwidth(&parent, NonZeroU32::new(100)).unwrap();
+            let modes = ["read", "write", "read", "write"];
+            let fixtures: Vec<_> = modes
+                .into_iter()
+                .enumerate()
+                .map(|(index, mode)| {
+                    let group = parent.join(index.to_string());
+                    fs::create_dir(&group).unwrap();
+                    let file = data.path().join(index.to_string());
+                    // Write the extent in advance so a file made up of holes cannot bypass read I/O.
+                    fs::write(&file, vec![42; 400 * 4096]).unwrap();
+                    fs::File::open(&file).unwrap().sync_all().unwrap();
+                    (group, file, mode)
+                })
+                .collect();
+            let ready = Instant::now();
+            let durations: Vec<_> = thread::scope(|scope| {
+                let workers: Vec<_> = fixtures.into_iter().map(|(group, file, mode)| scope.spawn(move || {
+                let command = r#"
+                    echo "$$" > "$1/cgroup.procs"
+                    if [ "$3" = read ]; then
+                        exec dd if="$2" of=/dev/null iflag=direct,fullblock bs=4096 count=400 status=none
+                    fi
+                    exec dd if=/dev/zero of="$2" oflag=direct conv=notrunc bs=4096 count=400 status=none
+                "#;
+                let status = Command::new("sh")
+                    .args(["-ec", command, "sh"])
+                    .arg(&group)
+                    .arg(&file)
+                    .arg(mode)
+                    .status().unwrap();
+                (mode, status, ready.elapsed())
+                })).collect();
+                workers
+                    .into_iter()
+                    .map(|worker| worker.join().unwrap())
+                    .collect()
+            });
+            for (mode, status, _) in &durations {
+                assert!(status.success(), "{mode} failed");
+            }
+            for mode in modes {
+                let mut times = durations
+                    .iter()
+                    .filter(|(kind, _, _)| *kind == mode)
+                    .map(|(_, _, elapsed)| *elapsed);
+                let first = times.next().unwrap();
+                let second = times.next().unwrap();
+                assert!(
+                    first.max(second) >= Duration::from_millis(3_500),
+                    "{mode} IOPS cap did not apply: {first:?}, {second:?}"
+                );
+                assert!(
+                    first.min(second) >= Duration::from_secs(3),
+                    "{mode} IOPS cap was not shared: {first:?}, {second:?}"
+                );
+            }
+        });
+        for index in 0..4 {
+            let group = parent.join(index.to_string());
+            if group.exists() {
+                fs::write(group.join("cgroup.kill"), "1").unwrap();
+                fs::remove_dir(group).unwrap();
+            }
+        }
+        fs::remove_dir(parent).unwrap();
+        result.unwrap();
+    }
+
+    #[test]
     fn disk_buckets_use_the_node_budget_profile_density_and_drive_count() {
         let mut profile = pp_profile::built_in_profiles().unwrap().remove(0);
         let mut budget = disk_budget();
-        let limiter =
-            budget.rate_limit(&profile.resources, Some(profile.admission.max_per_node), 1);
+        let limiter = budget.rate_limit(
+            &profile.resources,
+            Some(profile.admission.max_per_node),
+            1,
+            u32::MAX,
+        );
         assert_eq!(limiter.bandwidth.size, 3_072 * MIB);
         assert_eq!(limiter.bandwidth.refill_time, 24_576);
         assert_eq!(limiter.bandwidth.one_time_burst, 0);
@@ -617,11 +872,15 @@ mod tests {
         );
 
         budget.ops_per_sec = NonZeroU32::new(6_000);
-        let limiter =
-            budget.rate_limit(&profile.resources, Some(profile.admission.max_per_node), 1);
+        let limiter = budget.rate_limit(
+            &profile.resources,
+            Some(profile.admission.max_per_node),
+            1,
+            u32::MAX,
+        );
         assert_eq!(limiter.ops.unwrap().size, 1_500);
 
-        let limiter = budget.rate_limit(&profile.resources, Some(NonZeroU32::MIN), 2);
+        let limiter = budget.rate_limit(&profile.resources, Some(NonZeroU32::MIN), 2, u32::MAX);
         assert_eq!(limiter.bandwidth.size, 3_072 * MIB);
         assert_eq!(limiter.bandwidth.refill_time, 12_288);
         assert_eq!(limiter.for_device(true).bandwidth.size, 25 * MIB);
@@ -632,7 +891,7 @@ mod tests {
             burst_ops: Some(10),
             ..pp_profile::DiskIo::default()
         });
-        let limiter = budget.rate_limit(&profile.resources, None, 1);
+        let limiter = budget.rate_limit(&profile.resources, None, 1, u32::MAX);
         let ops = limiter.ops.unwrap();
         assert_eq!(ops.size, 1_500);
         assert_eq!(ops.one_time_burst, 10);
@@ -644,7 +903,7 @@ mod tests {
             burst_ops: Some(10),
             ..pp_profile::DiskIo::default()
         });
-        let limiter = budget.rate_limit(&profile.resources, None, 2);
+        let limiter = budget.rate_limit(&profile.resources, None, 2, u32::MAX);
         assert_eq!(
             serde_json::to_value(limiter).unwrap(),
             serde_json::json!({
@@ -663,18 +922,18 @@ mod tests {
             ..disk_budget()
         };
         resources.vcpu = 2.try_into().unwrap();
-        let doubled = budget.rate_limit(&resources, None, 1);
+        let doubled = budget.rate_limit(&resources, None, 1, u32::MAX);
         assert_eq!(doubled.bandwidth.size, 3_072 * MIB);
         assert_eq!(doubled.bandwidth.refill_time, 98_304);
         assert_eq!(doubled.ops.unwrap().size, 375);
 
         resources.vcpu = 8.try_into().unwrap();
-        let large = budget.rate_limit(&resources, None, 1);
+        let large = budget.rate_limit(&resources, None, 1, u32::MAX);
         assert_eq!(large.bandwidth.size, 3_072 * MIB);
         assert_eq!(large.bandwidth.refill_time, 24_576);
         assert_eq!(large.ops.unwrap().size, 1_500);
 
-        let two_drives = budget.rate_limit(&resources, None, 2);
+        let two_drives = budget.rate_limit(&resources, None, 2, u32::MAX);
         assert_eq!(two_drives.bandwidth.size, large.bandwidth.size);
         assert_eq!(
             two_drives.bandwidth.refill_time,
@@ -685,7 +944,7 @@ mod tests {
         assert_eq!(two_drives.ops.unwrap().one_time_burst, 750);
 
         resources.vcpu = NonZeroU16::MAX;
-        let capped = budget.rate_limit(&resources, Some(NonZeroU32::MIN), 1);
+        let capped = budget.rate_limit(&resources, Some(NonZeroU32::MIN), 1, u32::MAX);
         assert_eq!(capped, large);
 
         resources.disk_io = Some(pp_profile::DiskIo {
@@ -694,7 +953,7 @@ mod tests {
             burst_credit_mib: Some(512),
             ..pp_profile::DiskIo::default()
         });
-        let overridden = budget.rate_limit(&resources, None, 1);
+        let overridden = budget.rate_limit(&resources, None, 1, u32::MAX);
         assert_eq!(overridden.bandwidth.size, 512 * MIB);
         assert_eq!(overridden.bandwidth.refill_time, 4_096);
         assert_eq!(overridden.ops.unwrap().size, 1_500);
@@ -714,7 +973,7 @@ mod tests {
             };
             let count = u128::from(density.min(u32::from(MAX_SLOTS)));
             for drives in [1, 2] {
-                let limit = budget.rate_limit(&resources, Some(NonZeroU32::MIN), drives);
+                let limit = budget.rate_limit(&resources, Some(NonZeroU32::MIN), drives, u32::MAX);
                 let aggregate_units = |bucket: TokenBucket| {
                     u128::from(bucket.size) * count * u128::from(drives) * 1_000
                 };
@@ -741,7 +1000,7 @@ mod tests {
             burst_credit_mib: u32::MAX,
             ..disk_budget()
         };
-        let limit = budget.rate_limit(&resources, None, 2);
+        let limit = budget.rate_limit(&resources, None, 2, u32::MAX);
         for bucket in [limit.bandwidth, limit.ops.unwrap()] {
             assert!(bucket.size > 0);
             assert!(bucket.refill_time.checked_mul(1_000_000).is_some());
