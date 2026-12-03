@@ -1,0 +1,59 @@
+{
+  "burst_utc": "2026-12-03T17:06:16.351681+00:00",
+  "metrics": {
+    "CPUCreditBalance": [
+      {
+        "Average": 0.0,
+        "Timestamp": "2026-12-03T12:01:00-05:00",
+        "Unit": "Count"
+      },
+      {
+        "Average": 0.0,
+        "Timestamp": "2026-12-03T12:06:00-05:00",
+        "Unit": "Count"
+      }
+    ],
+    "CPUCreditUsage": [
+      {
+        "Average": 2.103514166666667,
+        "Timestamp": "2026-12-03T12:01:00-05:00",
+        "Unit": "Count"
+      },
+      {
+        "Average": 1.56407215,
+        "Timestamp": "2026-12-03T12:06:00-05:00",
+        "Unit": "Count"
+      }
+    ],
+    "CPUSurplusCreditBalance": [
+      {
+        "Average": 0.6398475,
+        "Timestamp": "2026-12-03T12:01:00-05:00",
+        "Unit": "Count"
+      },
+      {
+        "Average": 0.20261965,
+        "Timestamp": "2026-12-03T12:06:00-05:00",
+        "Unit": "Count"
+      }
+    ],
+    "CPUUtilization": [
+      {
+        "Average": 24.34723257321361,
+        "Timestamp": "2026-12-03T11:56:00-05:00",
+        "Unit": "Percent"
+      },
+      {
+        "Average": 11.332483900762236,
+        "Timestamp": "2026-12-03T12:01:00-05:00",
+        "Unit": "Percent"
+      },
+      {
+        "Average": 7.652341855769652,
+        "Timestamp": "2026-12-03T12:06:00-05:00",
+        "Unit": "Percent"
+      }
+    ]
+  },
+  "period_s": 300
+}
