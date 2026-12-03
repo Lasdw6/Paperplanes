@@ -89,10 +89,66 @@ fn mount_filesystems() -> io::Result<()> {
             return Err(io::Error::last_os_error());
         }
     }
+    configure_guest_memory();
     if let Err(error) = enable_guest_gro() {
         eprintln!("could not enable software GRO on eth0: {error}");
     }
     Ok(())
+}
+
+fn configure_guest_memory() {
+    let settings = fs::read_to_string("/proc/meminfo")
+        .ok()
+        .and_then(|meminfo| dirty_limits(&meminfo));
+    let dirty_settings = settings.map(|(background, limit)| {
+        [
+            ("dirty_background_bytes", background),
+            ("dirty_bytes", limit),
+        ]
+    });
+    for (name, value) in [("watermark_scale_factor", 50)]
+        .into_iter()
+        .chain(dirty_settings.into_iter().flatten())
+    {
+        if let Err(error) = fs::write(format!("/proc/sys/vm/{name}"), value.to_string()) {
+            eprintln!("could not set vm.{name}: {error}");
+        }
+    }
+}
+
+fn dirty_limits(meminfo: &str) -> Option<(u64, u64)> {
+    const MIB: u64 = 1024 * 1024;
+    let memory = meminfo
+        .lines()
+        .find_map(|line| line.strip_prefix("MemTotal:"))?
+        .split_whitespace()
+        .next()?
+        .parse::<u64>()
+        .ok()?
+        .checked_mul(1024)?;
+    // Limit dirty cache during bursts without reserving the same amount of
+    // memory on small guests. Start background writeback before the writer limit.
+    let background = (memory / 32).min(64 * MIB);
+    let limit = (memory / 16).min(192 * MIB);
+    (background >= 8 * 1024).then_some((background, limit))
+}
+
+#[test]
+fn dirty_limits_scale_down_with_guest_memory_and_cap_large_guests() {
+    assert_eq!(
+        dirty_limits("MemTotal: 262144 kB"),
+        Some((8 << 20, 16 << 20))
+    );
+    assert_eq!(
+        dirty_limits("MemTotal: 1048576 kB"),
+        Some((32 << 20, 64 << 20))
+    );
+    assert_eq!(
+        dirty_limits("MemTotal: 16777216 kB"),
+        Some((64 << 20, 192 << 20))
+    );
+    assert_eq!(dirty_limits("MemTotal: invalid kB"), None);
+    assert_eq!(dirty_limits("MemFree: 4096 kB"), None);
 }
 
 fn supervise(ack: Option<UnixStream>) -> io::Result<()> {
