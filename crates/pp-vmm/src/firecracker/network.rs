@@ -5,9 +5,9 @@ pub(super) use pool::NetworkPool;
 use pp_profile::Egress;
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::VecDeque,
+    collections::{BTreeSet, VecDeque},
     fs::{self, DirBuilder, File, OpenOptions},
-    io::{self, Write},
+    io::{self, BufRead, BufReader, Write},
     net::Ipv4Addr,
     num::NonZeroUsize,
     os::{
@@ -28,7 +28,8 @@ pub const GUEST_IP: &str = "172.30.0.2";
 const GATEWAY: &str = "172.30.0.1";
 const UPLINK: &str = "uplink";
 const TRANSIT_RANGE: &str = "198.18.0.0/15";
-const SLOT_RANGE: &str = "198.18.0.0/18";
+const SLOT_NETWORK: Ipv4Addr = Ipv4Addr::new(198, 18, 0, 0);
+const SLOT_PREFIX: u8 = 18;
 const HOST_TABLE: &str = "paperplanes_host";
 const HOST_LOCK_DIR: &str = "/run/paperplanes-host";
 
@@ -86,6 +87,7 @@ impl HostNetwork {
     pub(super) fn install(&self) -> io::Result<()> {
         // External replies arrive addressed to the host's NAT IP. Reject
         // direct transit traffic before it can recreate a freed slot's tuples.
+        let slot_range = format!("{SLOT_NETWORK}/{SLOT_PREFIX}");
         self.nft(&format!(
             r#"
 table inet {HOST_TABLE} {{
@@ -97,14 +99,14 @@ table inet {HOST_TABLE} {{
     }}
     chain prerouting {{
         type filter hook prerouting priority raw; policy accept;
-        ip daddr {SLOT_RANGE} drop
+        ip daddr {slot_range} drop
         iifname . ip saddr @links accept
-        ip saddr {SLOT_RANGE} drop
+        ip saddr {slot_range} drop
     }}
     chain output {{
         type filter hook output priority raw; policy accept;
-        ip daddr {SLOT_RANGE} ip protocol != icmp drop
-        ip saddr {SLOT_RANGE} ip protocol != icmp drop
+        ip daddr {slot_range} ip protocol != icmp drop
+        ip saddr {slot_range} ip protocol != icmp drop
     }}
     chain input {{
         type filter hook input priority -10; policy accept;
@@ -126,7 +128,8 @@ table inet {HOST_TABLE} {{
     }}
 }}
 "#
-        ))
+        ))?;
+        self.clear_recovered_conntrack(&slot_range)
     }
 
     pub(super) fn remove_orphans(&self) -> io::Result<()> {
@@ -160,32 +163,85 @@ table inet {HOST_TABLE} {{
                 output(self.command("nft").args(["delete", "table", family, name]))?;
             }
         }
-        // A crash between removing the link and flushing conntrack leaves no
-        // interface to identify the old slot. Sweep the full allocation range.
-        self.clear_conntrack(SLOT_RANGE)
+        Ok(())
     }
 
-    fn clear_conntrack(&self, address: &str) -> io::Result<()> {
-        for field in ["--orig-src", "--orig-dst", "--reply-src", "--reply-dst"] {
-            let reply = self
-                .command("conntrack")
-                .env("LC_ALL", "C")
-                .args(["-D", "-f", "ipv4", field, address])
-                .output()?;
-            let stderr = String::from_utf8_lossy(&reply.stderr);
-            let no_entries = reply.status.code() == Some(1)
-                && stderr.lines().count() == 1
-                && stderr
-                    .trim_end()
-                    .ends_with(": 0 flow entries have been deleted.");
-            if !reply.status.success() && !no_entries {
-                return Err(io::Error::other(format!(
-                    "could not clear conntrack for {address}: {stderr}"
-                )));
-            }
+    fn clear_recovered_conntrack(&self, slot_range: &str) -> io::Result<()> {
+        // A crash can leave conntrack state with no interface to identify its
+        // slot. Only the original direction supports CIDR filters. Flush it
+        // first, then collect any remaining transit IPs from the table dump.
+        for field in ["--orig-src", "--orig-dst"] {
+            self.delete_conntrack(field, slot_range)?;
+        }
+        let mut child = self
+            .command("conntrack")
+            .env("LC_ALL", "C")
+            .args(["-L", "-f", "ipv4"])
+            .stdout(Stdio::piped())
+            .spawn()?;
+        let stdout = child.stdout.take().expect("conntrack stdout is piped");
+        let addresses = remaining_transit_addresses(BufReader::new(stdout));
+        if !child.wait()?.success() {
+            return Err(io::Error::other("could not list host conntrack entries"));
+        }
+        for address in addresses? {
+            self.clear_conntrack(address)?;
         }
         Ok(())
     }
+
+    fn clear_conntrack(&self, address: Ipv4Addr) -> io::Result<()> {
+        let address = address.to_string();
+        for field in ["--orig-src", "--orig-dst", "--reply-src", "--reply-dst"] {
+            self.delete_conntrack(field, &address)?;
+        }
+        Ok(())
+    }
+
+    fn delete_conntrack(&self, field: &str, address: &str) -> io::Result<()> {
+        let reply = self
+            .command("conntrack")
+            .env("LC_ALL", "C")
+            .args(["-D", "-f", "ipv4", field, address])
+            .output()?;
+        let stderr = String::from_utf8_lossy(&reply.stderr);
+        let no_entries = reply.status.code() == Some(1)
+            && stderr.lines().count() == 1
+            && stderr
+                .trim_end()
+                .ends_with(": 0 flow entries have been deleted.");
+        if !reply.status.success() && !no_entries {
+            return Err(io::Error::other(format!(
+                "could not clear conntrack for {address}: {stderr}"
+            )));
+        }
+        Ok(())
+    }
+}
+
+fn remaining_transit_addresses(reader: impl BufRead) -> io::Result<BTreeSet<Ipv4Addr>> {
+    let mut addresses = BTreeSet::new();
+    let mask = u32::MAX << (32 - SLOT_PREFIX);
+    for line in reader.lines() {
+        let line = line?;
+        let fields = line.split_whitespace().filter_map(|field| {
+            field
+                .strip_prefix("src=")
+                .or_else(|| field.strip_prefix("dst="))
+        });
+        let mut count = 0;
+        for field in fields {
+            let address = field.parse::<Ipv4Addr>().map_err(io::Error::other)?;
+            if u32::from(address) & mask == u32::from(SLOT_NETWORK) {
+                addresses.insert(address);
+            }
+            count += 1;
+        }
+        if count != 4 {
+            return Err(io::Error::other("incomplete host conntrack tuple"));
+        }
+    }
+    Ok(addresses)
 }
 
 /// Hands off namespace setup permits in arrival order without waking other waiters.
@@ -352,7 +408,7 @@ impl Network {
             host.ip(&["netns", "del", &self.namespace])?;
         }
         self.update_host_firewall(host, "destroy")?;
-        host.clear_conntrack(&self.namespace_ip.to_string())
+        host.clear_conntrack(self.namespace_ip)
     }
 
     fn update_host_firewall(&self, host: &HostNetwork, operation: &str) -> io::Result<()> {
@@ -497,6 +553,21 @@ mod tests {
         },
         thread,
     };
+
+    #[test]
+    fn finds_recovered_transit_addresses_in_both_directions() {
+        let entries = b"udp 17 10 src=192.0.2.1 dst=192.0.2.2 sport=42 dport=43 src=198.18.0.2 dst=192.0.2.1\n\
+                        tcp 6 10 src=198.18.63.254 dst=192.0.2.2 sport=42 dport=43 src=192.0.2.2 dst=198.18.64.2\n";
+        let actual = remaining_transit_addresses(&entries[..]).unwrap();
+        assert_eq!(
+            actual,
+            BTreeSet::from([
+                "198.18.0.2".parse().unwrap(),
+                "198.18.63.254".parse().unwrap()
+            ])
+        );
+        assert!(remaining_transit_addresses(&b"src=192.0.2.1\n"[..]).is_err());
+    }
 
     #[test]
     fn bounds_concurrent_network_setups_and_returns_all_permits() {

@@ -445,16 +445,22 @@ mod tests {
         host.ip(&["link", "del", &next.host_dev]).unwrap();
         assert!(!conntrack("--reply-src", &next).is_empty());
         host.remove_orphans().unwrap();
+        host.install().unwrap();
         assert_removed(&next);
 
         // A broken host firewall leaves a partial setup. Its IP stays reserved
         // until an idempotent cleanup succeeds.
+        host.nft(&format!(
+            "delete table inet {HOST_TABLE}\ntable inet {HOST_TABLE} {{ set devices {{ type inet_service; }} }}\n"
+        ))
+        .unwrap();
         let pool = NetworkPool::new(Arc::clone(&host), 2, 200_000);
         assert!(!pool.state.refill_one(1, false));
         assert_eq!(pool.state.slots().cleaning.len(), 1);
         let (other, _, _) = pool.claim(Uuid::new_v4()).unwrap();
         assert_eq!(other, 1);
         assert!(pool.claim(Uuid::new_v4()).is_none());
+        host.remove_orphans().unwrap();
         host.install().unwrap();
         assert!(pool.state.retry_cleanup());
         assert_eq!(pool.claim(Uuid::new_v4()).unwrap().0, 0);
