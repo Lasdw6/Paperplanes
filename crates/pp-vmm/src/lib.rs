@@ -9,6 +9,7 @@ pub use fake::FakeVmm;
 use pp_profile::{Guest, Resources};
 use serde::{Deserialize, Serialize};
 use std::{
+    num::NonZeroU32,
     sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
 };
@@ -105,6 +106,8 @@ pub struct PreparedImage {
 pub struct MachineConfig {
     pub image: PreparedImage,
     pub resources: Resources,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_per_node: Option<NonZeroU32>,
     pub egress: pp_profile::Egress,
     pub readiness: Vec<pp_profile::ReadinessCheck>,
 }

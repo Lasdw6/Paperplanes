@@ -371,6 +371,7 @@ pub(crate) fn apply(
             let config = MachineConfig {
                 image: vmm.prepare_image(&profile.guest)?,
                 resources: profile.resources,
+                max_per_node: Some(profile.admission.max_per_node),
                 egress: profile.egress,
                 readiness: profile.readiness,
             };

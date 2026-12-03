@@ -27,7 +27,7 @@ import uuid
 
 STATE = Path("/var/lib/paperplanes-sandboxes")
 NODE_SOCKET = "/run/paperplanes-node.sock"
-NODE_PROTOCOL_VERSION = "v1"
+NODE_PROTOCOL_VERSION = "v2"
 CGROUPS = Path("/sys/fs/cgroup/paperplanes-vms")
 DATABASE = "/var/lib/paperplanes/server/runtime.sqlite3"
 LIMIT = 10

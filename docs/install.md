@@ -81,7 +81,11 @@ toolchain in a temporary directory, and uses the checked-in
 Firecracker archive, including jailer, and the upstream CI guest kernel.
 It builds an ext4 root filesystem from the pinned Debian Bookworm Slim OCI
 image with <code>pp-guest</code> installed as PID 1 and the checksum-pinned
-Node.js runtime available as <code>node</code>. The upstream downloads
+Node.js runtime available as <code>node</code>. The bundled image installs
+<code>build-essential</code>, <code>ca-certificates</code>, <code>curl</code>,
+<code>git</code>, <code>python3</code>, <code>python3-setuptools</code> and
+<code>unzip</code> from the signed Debian repositories. Custom root
+filesystems supply their own packages. The upstream downloads
 and hashes are recorded in the [image manifest](../images/manifest.json).
 Downloads and compilation use the locked, unprivileged
 <code>paperplanes-build</code> account. The installer uses root to preserve
@@ -124,8 +128,8 @@ that would consume the headroom returns HTTP 409 <code>capacity_exceeded</code>
 with scope <code>host</code> and the limiting resource's counts in MiB.
 Each sandbox has a cgroup v2 CPU quota matching its vCPUs and a memory limit
 that includes monitor overhead and 512 MiB for host-side disk writeback.
-The block device limits bandwidth to 40 MiB/s so writes stay within that
-budget. Each VM accepts one in-flight guest request.
+Each VM accepts one in-flight guest request.
+
 The node prepares isolated namespace, TAP, and firewall stacks before it
 signals readiness. By default, the pool covers the largest burst that one
 installed workload profile can admit, bounded by its <code>max_per_node</code>,
@@ -146,6 +150,31 @@ configuration on a pool hit. <code>netns_wait</code> and
 The bundled guest signals readiness over vsock after it starts listening for
 commands. Images without guest protocol metadata use the health probe for
 compatibility.
+
+The node defaults to a sandbox-volume budget of 500 MiB/s and 6,000 IOPS
+across four concurrently disk-heavy sandboxes. Set
+<code>PP_NODE_DISK_BANDWIDTH_MIB_PER_SEC</code>,
+<code>PP_NODE_DISK_OPS_PER_SEC</code> and
+<code>PP_NODE_DISK_ACTIVE_SANDBOXES</code> in a
+<code>paperplanes-node.service</code> drop-in to match the volume's sustained
+capacity and expected contention. The equivalent flags are
+<code>--disk-bandwidth-mib-per-sec</code>, <code>--disk-ops-per-sec</code>
+and <code>--disk-active-sandboxes</code>. Linux reports volume capacity
+and activity, while provisioned bandwidth and IOPS come from the storage
+configuration or a representative host measurement.
+
+Each profile defaults to the host budget divided by the lesser of that
+density and its <code>admission.max_per_node</code>. A profile can set any
+of <code>resources.disk_io.bandwidth_mib_per_sec</code>,
+<code>ops_per_sec</code>, <code>burst_mib</code> and <code>burst_ops</code>
+to override its sandbox budget. Firecracker splits the budget across the
+sandbox's virtio block devices and applies it to reads and writes together.
+The default one-time burst is up to one second's byte budget, capped at
+64 MiB per sandbox, and one second's operation budget. Set a burst to zero
+to disable its extra allowance. Snapshot restores inherit the captured
+buckets, including any remaining burst. These per-sandbox limits size
+expected demand. Disk-heavy workloads exceeding the configured density
+can still contend on the volume.
 
 Profile definitions are immutable once registered. Before the first install,
 set any custom admission limits or start mode in a profile directory and pass
@@ -176,8 +205,8 @@ private upper drive. The host lower file is root-owned and mode
 <code>0444</code>, and Firecracker exposes it read-only to each guest. The
 init process mounts the guest root with OverlayFS. Each upper file lives
 inside its own jail, has the workload's disk size, and holds the full disk
-reservation until removal. The writable drive keeps the 40 MiB/s
-writeback limit. The node verifies the SHA-256 from the base file bytes on
+reservation until removal. Both drives receive a share of the workload's
+disk I/O budget. The node verifies the SHA-256 from the base file bytes on
 first use, opens the digest-named file without following symlinks, and pins
 the verified inode. The snapshot records the digest and keeps a read-only
 link to that inode. Restore requires the writable disk to match its recorded
@@ -214,7 +243,7 @@ before running this installer and retain any snapshots you want to migrate.
 
 For any upgrade or reinstall, drain the node using approved sandbox deletes
 and stop the API, node, and node socket before running the installer.
-Upgrade both services together for the private node protocol v1.
+Upgrade both services together so they use the same private node protocol version.
 
 ~~~bash
 sudo systemctl stop paperplanes-server paperplanes-node.socket paperplanes-node

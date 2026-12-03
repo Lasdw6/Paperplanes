@@ -77,10 +77,11 @@ async fn create(app: &Router, key: Option<&str>, body: Value) -> Response {
 
 #[tokio::test]
 async fn concurrent_creates_enforce_the_profile_and_server_caps() {
+    let dir = tempfile::tempdir().unwrap();
     let mut profiles = pp_profile::built_in_profiles().unwrap();
     profiles[0].admission.max_per_node = NonZeroU32::MIN;
     let app = server_router(
-        Store::in_memory("capacity").unwrap(),
+        Store::open(&dir.path().join("runtime.sqlite3"), "capacity").unwrap(),
         RuntimeToken::new(TOKEN).unwrap(),
         &profiles,
         None,
@@ -111,17 +112,17 @@ async fn concurrent_creates_enforce_the_profile_and_server_caps() {
         }
     }
     assert_eq!(admitted, 1);
-    assert_eq!(
-        create(&app, None, json!({"profile_id": "ci"}))
-            .await
-            .status(),
-        StatusCode::CREATED
+    let (ci, browser) = tokio::join!(
+        create(&app, None, json!({"profile_id": "ci"})),
+        create(&app, None, json!({"profile_id": "browser"})),
     );
-    let error: ErrorEnvelope = read(
-        create(&app, None, json!({"profile_id": "browser"})).await,
-        StatusCode::CONFLICT,
-    )
-    .await;
+    let rejected = if ci.status() == StatusCode::CREATED {
+        browser
+    } else {
+        assert_eq!(browser.status(), StatusCode::CREATED);
+        ci
+    };
+    let error: ErrorEnvelope = read(rejected, StatusCode::CONFLICT).await;
     assert_eq!(error.error.code, ErrorCode::CapacityExceeded);
     assert_eq!(
         error.error.details,
@@ -131,6 +132,52 @@ async fn concurrent_creates_enforce_the_profile_and_server_caps() {
             current: 2,
         })
     );
+}
+
+#[tokio::test]
+async fn parallel_creates_for_one_key_share_one_reservation_at_capacity() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = server_router(
+        Store::open(&dir.path().join("runtime.sqlite3"), "parallel-key").unwrap(),
+        RuntimeToken::new(TOKEN).unwrap(),
+        &pp_profile::built_in_profiles().unwrap(),
+        None,
+        NonZeroU32::MIN,
+    )
+    .unwrap();
+    let mut attempts = tokio::task::JoinSet::new();
+    let start = std::sync::Arc::new(tokio::sync::Barrier::new(32));
+    let body = json!({"profile_id": "agent", "labels": {"purpose": "parallel"}});
+    for _ in 0..32 {
+        let (app, start, body) = (app.clone(), start.clone(), body.clone());
+        attempts.spawn(async move {
+            start.wait().await;
+            read::<Sandbox>(
+                create(&app, Some("shared"), body).await,
+                StatusCode::CREATED,
+            )
+            .await
+        });
+    }
+    let original = attempts.join_next().await.unwrap().unwrap();
+    while let Some(replay) = attempts.join_next().await {
+        assert_eq!(replay.unwrap(), original);
+    }
+    let listed: List<Sandbox> =
+        read(call(&app, Method::GET, SANDBOXES).await, StatusCode::OK).await;
+    assert_eq!(listed.items, [original]);
+    assert_error(
+        create(&app, Some("shared"), json!({"profile_id": "agent"})).await,
+        StatusCode::CONFLICT,
+        ErrorCode::Conflict,
+    )
+    .await;
+    assert_error(
+        create(&app, Some("different"), body).await,
+        StatusCode::CONFLICT,
+        ErrorCode::CapacityExceeded,
+    )
+    .await;
 }
 
 #[tokio::test]
@@ -202,7 +249,7 @@ async fn scoped_token_hashes_and_node_protocol_version_are_enforced() {
         RuntimeToken::new(TOKEN).unwrap(),
     );
     for (version, status) in [
-        ("v0", StatusCode::CONFLICT),
+        ("v1", StatusCode::CONFLICT),
         (pp_api::NODE_PROTOCOL_VERSION, StatusCode::OK),
     ] {
         let response = send_json(

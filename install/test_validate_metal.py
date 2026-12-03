@@ -48,7 +48,7 @@ class SnapshotRecoveryTests(unittest.TestCase):
     @patch.object(validator, "call")
     def test_private_requests_default_to_the_validated_protocol(self, call):
         validator.node("describe", "test-token")
-        self.assertEqual(call.call_args.args[3]["node_protocol_version"], "v1")
+        self.assertEqual(call.call_args.args[3]["node_protocol_version"], "v2")
         self.assertEqual(call.call_args.args[3]["node_protocol_version"], validator.NODE_PROTOCOL_VERSION)
 
     @patch.object(validator, "node")

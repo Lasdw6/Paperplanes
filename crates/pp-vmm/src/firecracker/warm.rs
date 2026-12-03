@@ -182,6 +182,7 @@ impl WarmStarts {
         let config = vmm.configure_warm_root(MachineConfig {
             image: vmm.prepare_image(&profile.guest)?,
             resources: profile.resources.clone(),
+            max_per_node: Some(profile.admission.max_per_node),
             egress: profile.egress.clone(),
             readiness: profile.readiness.clone(),
         })?;
@@ -354,6 +355,7 @@ mod tests {
         let config = MachineConfig {
             image: FakeVmm::default().prepare_image(&profile.guest).unwrap(),
             resources: profile.resources,
+            max_per_node: None,
             egress: profile.egress,
             readiness: profile.readiness,
         };
@@ -369,6 +371,7 @@ mod tests {
                 root: directory.path().join("root"),
                 network: Network::new(pooled, 0),
                 config,
+                disk_rate_limit: None,
             },
             process: Mutex::new(None),
             lifecycle: Mutex::new(()),

@@ -12,22 +12,25 @@ node credential. The node validates that credential and
 
 Each installation has one local account scope and one server per SQLite
 state file. Queries and composite foreign keys enforce the account scope.
-A file lock guards exclusive server ownership. An immediate SQLite transaction
-checks both capacity limits and records a reservation before the node boots
-a microVM. A reservation counts toward both limits until cleanup succeeds or
-the sandbox is published as ready. A rejected create returns HTTP 409 and
-<code>capacity_exceeded</code> with <code>scope</code>, <code>limit</code>, and
-<code>current</code> in the error details. The fleet limit uses
+A file lock guards exclusive server ownership. The state file lives on a
+local filesystem. SQLite uses write-ahead logging so a read-only connection
+can serve sandbox lookups while the writer commits. `synchronous=FULL`
+flushes committed reservations and readiness updates to durable storage.
+An immediate transaction checks both capacity limits and records the
+reservation before the node boots a microVM. Pending and ready sandboxes
+both count against capacity until cleanup succeeds. A rejected create returns
+HTTP 409 and <code>capacity_exceeded</code> with <code>scope</code>,
+<code>limit</code>, and <code>current</code> in the error details. The fleet limit uses
 <code>server</code>. A workload's <code>admission.max_per_node</code> uses
 <code>profile</code> and counts that profile on the selected node. The node
 also reserves the profile's memory and disk against per-host headroom.
 A rejection at that layer has scope <code>host</code>.
 
 Idempotency keys replay committed create responses for 24 hours, including
-after deletion. The server purges expired keys during admission, on startup,
-and once a minute while running. A failed boot releases its reservation
-after the node confirms cleanup. On restart the server retries cleanup for
-incomplete reservations it owns.
+after deletion. Admission reclaims an expired key when reusing it. The
+server sweeps expired keys on startup and once a minute while running.
+A failed boot releases its reservation after the node confirms cleanup. On
+restart the server retries cleanup for incomplete reservations it owns.
 
 The runtime token configuration holds SHA-256 digests of randomly generated
 bearer tokens. Read scope serves inventory, operate scope allows sandbox
@@ -57,7 +60,9 @@ UID and GID from the range 200000–204095. Reserve that range for the node
 on the host. Each jailer creates a cgroup v2 memory and CPU limit for its VM.
 The guest agent uses a host-initiated vsock protocol with bounded messages.
 Each operation has one deadline across the handshake, request, and reply.
-One guest request may be active per VM. The public API carries UTF-8 exec output, replacing invalid bytes.
+The API and node each allow up to 128 active guest requests, with one per
+VM. Requests above either limit receive an immediate busy response. The
+public API carries UTF-8 exec output, replacing invalid bytes.
 Raw binary file transfers use <code>application/octet-stream</code>.
 The guest agent runs commands as root inside the VM.
 

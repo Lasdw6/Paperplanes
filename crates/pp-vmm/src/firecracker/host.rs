@@ -1,9 +1,11 @@
 use crate::VmmError;
 use pp_profile::Resources;
+use serde::{Deserialize, Serialize};
 use std::{
     ffi::CString,
     fs, io,
     mem::MaybeUninit,
+    num::NonZeroU32,
     os::{fd::AsRawFd, unix::ffi::OsStrExt},
     path::{Path, PathBuf},
     thread,
@@ -13,9 +15,89 @@ use uuid::Uuid;
 
 pub const MIB: u64 = 1024 * 1024;
 pub const CGROUP_PARENT: &str = "paperplanes-vms";
-pub const DISK_BYTES_PER_REFILL: u64 = 4 * MIB;
-pub const DISK_REFILL_MS: u64 = 100;
 const CGROUP_MOUNT: &str = "/sys/fs/cgroup";
+
+pub struct DiskBudget {
+    pub bandwidth_mib_per_sec: NonZeroU32,
+    pub ops_per_sec: NonZeroU32,
+    pub active_sandboxes: NonZeroU32,
+}
+
+impl DiskBudget {
+    pub(super) fn rate_limit(
+        &self,
+        resources: &Resources,
+        max_per_node: Option<NonZeroU32>,
+        drives: u64,
+    ) -> DiskRateLimit {
+        let density =
+            max_per_node.map_or(self.active_sandboxes, |max| max.min(self.active_sandboxes));
+        let density = u64::from(density.get());
+        let overrides = resources.disk_io.unwrap_or_default();
+        let bytes = overrides.bandwidth_mib_per_sec.map_or_else(
+            || u64::from(self.bandwidth_mib_per_sec.get()) * MIB / density,
+            |mib| u64::from(mib.get()) * MIB,
+        );
+        let ops = overrides.ops_per_sec.map_or_else(
+            || u64::from(self.ops_per_sec.get()) / density,
+            |ops| u64::from(ops.get()),
+        );
+        let burst_bytes = overrides
+            .burst_mib
+            .map_or(bytes.min(64 * MIB), |mib| u64::from(mib) * MIB);
+        let burst_ops = overrides.burst_ops.map_or(ops, u64::from);
+        let bytes_per_sec = (bytes / drives).max(1);
+        // Keep the previous 4 MiB capacity even for very low rates, so normal
+        // virtio requests fit in a bucket. Extend the interval to match.
+        let refill_time = (4 * MIB * 1_000).div_ceil(bytes_per_sec).max(100);
+        DiskRateLimit {
+            bandwidth: TokenBucket {
+                size: bytes_per_sec * refill_time / 1_000,
+                one_time_burst: burst_bytes / drives,
+                refill_time,
+            },
+            ops: Some(TokenBucket {
+                size: (ops / drives).max(1),
+                one_time_burst: burst_ops / drives,
+                refill_time: 1_000,
+            }),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub(super) struct DiskRateLimit {
+    bandwidth: TokenBucket,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ops: Option<TokenBucket>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+struct TokenBucket {
+    size: u64,
+    one_time_burst: u64,
+    refill_time: u64,
+}
+
+impl DiskRateLimit {
+    pub const LEGACY: Self = Self {
+        bandwidth: TokenBucket {
+            size: 4 * MIB,
+            one_time_burst: 0,
+            refill_time: 100,
+        },
+        ops: None,
+    };
+
+    pub fn plausible_bytes(self, elapsed: Duration, drives: u64) -> u128 {
+        let refill_us = u128::from(self.bandwidth.refill_time) * 1_000;
+        // Allow the starting bucket, one in-flight request/refill, and the initial burst.
+        let buckets = elapsed.as_micros().div_ceil(refill_us) + 2;
+        let bytes =
+            buckets * u128::from(self.bandwidth.size) + u128::from(self.bandwidth.one_time_burst);
+        bytes * u128::from(drives)
+    }
+}
 
 pub fn memory_mib(resources: &Resources) -> u64 {
     let guest = u64::from(resources.memory_mb.get());
@@ -37,6 +119,62 @@ pub fn cgroup_limits(resources: &Resources) -> [String; 4] {
 
 pub fn cgroup_root() -> PathBuf {
     Path::new(CGROUP_MOUNT).join(CGROUP_PARENT)
+}
+
+pub(super) struct ExecCounters {
+    cpu_usage_us: Option<u64>,
+    cpu_throttled_us: Option<u64>,
+    cpu_throttled_periods: Option<u64>,
+    memory_high_events: Option<u64>,
+    io_stall_us: Option<u64>,
+}
+
+impl ExecCounters {
+    pub fn sample(id: Uuid) -> Self {
+        let group = cgroup_root().join(id.to_string());
+        let cpu = fs::read_to_string(group.join("cpu.stat")).unwrap_or_default();
+        let memory = fs::read_to_string(group.join("memory.events")).unwrap_or_default();
+        let io = fs::read_to_string(group.join("io.pressure")).unwrap_or_default();
+        let io_stall_us = io
+            .lines()
+            .find_map(|line| line.strip_prefix("some "))
+            .and_then(|line| {
+                line.split_whitespace()
+                    .find_map(|field| field.strip_prefix("total="))
+            })
+            .and_then(|value| value.parse().ok());
+        Self {
+            cpu_usage_us: cgroup_counter(&cpu, "usage_usec"),
+            cpu_throttled_us: cgroup_counter(&cpu, "throttled_usec"),
+            cpu_throttled_periods: cgroup_counter(&cpu, "nr_throttled"),
+            memory_high_events: cgroup_counter(&memory, "high"),
+            io_stall_us,
+        }
+    }
+
+    pub fn log_delta(self, end: Self, id: Uuid) {
+        let delta = |before: Option<u64>, after: Option<u64>| after?.checked_sub(before?);
+        tracing::debug!(
+            target: "pp_exec_stats", sandbox = %id,
+            cpu_usage_us = ?delta(self.cpu_usage_us, end.cpu_usage_us),
+            cpu_throttled_us = ?delta(self.cpu_throttled_us, end.cpu_throttled_us),
+            cpu_throttled_periods = ?delta(self.cpu_throttled_periods, end.cpu_throttled_periods),
+            memory_high_events = ?delta(self.memory_high_events, end.memory_high_events),
+            io_stall_us = ?delta(self.io_stall_us, end.io_stall_us),
+            "sandbox exec cgroup counters"
+        );
+    }
+}
+
+fn cgroup_counter(contents: &str, key: &str) -> Option<u64> {
+    contents.lines().find_map(|line| {
+        let (name, value) = line.split_once(' ')?;
+        if key == name {
+            value.trim().parse().ok()
+        } else {
+            None
+        }
+    })
 }
 
 pub fn prepare_cgroups() -> io::Result<()> {
@@ -153,6 +291,55 @@ pub fn reflink(source: &fs::File, destination: &fs::File) -> io::Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn disk_buckets_use_the_node_budget_profile_density_and_drive_count() {
+        let mut profile = pp_profile::built_in_profiles().unwrap().remove(0);
+        let budget = DiskBudget {
+            bandwidth_mib_per_sec: NonZeroU32::new(500).unwrap(),
+            ops_per_sec: NonZeroU32::new(6_000).unwrap(),
+            active_sandboxes: NonZeroU32::new(4).unwrap(),
+        };
+        let limiter =
+            budget.rate_limit(&profile.resources, Some(profile.admission.max_per_node), 1);
+        assert_eq!(limiter.bandwidth.size, 125 * MIB / 10);
+        assert_eq!(limiter.bandwidth.refill_time, 100);
+        assert_eq!(limiter.bandwidth.one_time_burst, 64 * MIB);
+        assert_eq!(limiter.ops.unwrap().size, 1_500);
+        assert_eq!(
+            limiter.plausible_bytes(Duration::ZERO, 1),
+            89 * u128::from(MIB)
+        );
+
+        let limiter = budget.rate_limit(&profile.resources, Some(NonZeroU32::MIN), 2);
+        assert_eq!(limiter.bandwidth.size, 25 * MIB);
+        assert_eq!(limiter.bandwidth.one_time_burst, 32 * MIB);
+        assert_eq!(limiter.ops.unwrap().size, 3_000);
+
+        profile.resources.disk_io = Some(pp_profile::DiskIo {
+            bandwidth_mib_per_sec: Some(NonZeroU32::MIN),
+            ops_per_sec: NonZeroU32::new(700),
+            burst_mib: Some(0),
+            burst_ops: Some(10),
+        });
+        let limiter = budget.rate_limit(&profile.resources, None, 2);
+        assert_eq!(
+            serde_json::to_value(limiter).unwrap(),
+            serde_json::json!({
+                "bandwidth": {"size": 4 * MIB, "one_time_burst": 0, "refill_time": 8_000},
+                "ops": {"size": 350, "one_time_burst": 5, "refill_time": 1_000}
+            })
+        );
+    }
+
+    #[test]
+    fn cpu_and_memory_counters_allow_missing_fields() {
+        let stats = "usage_usec 567\nuser_usec 200\nnr_throttled 7\nthrottled_usec 70\n";
+        assert_eq!(cgroup_counter(stats, "usage_usec"), Some(567));
+        assert_eq!(cgroup_counter(stats, "nr_throttled"), Some(7));
+        assert_eq!(cgroup_counter(stats, "high"), None);
+        assert_eq!(cgroup_counter("low 0\nhigh 4\nmax 0\n", "high"), Some(4));
+    }
 
     #[test]
     fn jailer_has_hard_limits_and_admission_includes_overhead() {

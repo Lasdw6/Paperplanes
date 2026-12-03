@@ -36,6 +36,19 @@ pub struct Resources {
     pub memory_mb: NonZeroU32,
     pub disk_mb: NonZeroU32,
     pub shm_mb: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_io: Option<DiskIo>,
+}
+
+/// Overrides for the node's default virtio block I/O budget per sandbox.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct DiskIo {
+    pub bandwidth_mib_per_sec: Option<NonZeroU32>,
+    pub ops_per_sec: Option<NonZeroU32>,
+    /// Additional one-time budget. Zero disables the extra burst.
+    pub burst_mib: Option<u32>,
+    pub burst_ops: Option<u32>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
@@ -88,11 +101,29 @@ pub enum Lifecycle {
     },
 }
 
-#[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
+#[derive(Clone, Debug, Eq, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Admission {
-    pub launch_concurrency: NonZeroU32,
     pub max_per_node: NonZeroU32,
+}
+
+impl<'de> Deserialize<'de> for Admission {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct PersistedAdmission {
+            // Existing installed profiles and SQLite catalog definitions can
+            // still contain this formerly accepted field.
+            #[serde(rename = "launch_concurrency")]
+            _launch_concurrency: Option<NonZeroU32>,
+            max_per_node: NonZeroU32,
+        }
+
+        let parsed = PersistedAdmission::deserialize(deserializer)?;
+        Ok(Self {
+            max_per_node: parsed.max_per_node,
+        })
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
@@ -272,6 +303,32 @@ mod tests {
                 serde_json::from_str(&format!(r#"{{"mode":"warm","warmup":{warmup}}}"#)).unwrap();
             assert!(profile.validate().is_err());
         }
+    }
+
+    #[test]
+    fn disk_io_overrides_are_optional_and_rates_must_be_nonzero() {
+        let agent = include_str!("../../../profiles/agent.json");
+        let mut profile: serde_json::Value = serde_json::from_str(agent).unwrap();
+        let original: Profile = serde_json::from_value(profile.clone()).unwrap();
+        assert!(original.resources.disk_io.is_none());
+        assert_eq!(serde_json::to_value(original).unwrap(), profile);
+
+        profile["resources"]["disk_io"] = serde_json::json!({
+            "bandwidth_mib_per_sec": 125,
+            "burst_mib": 0,
+            "ops_per_sec": 2400
+        });
+        let overrides = serde_json::from_value::<Profile>(profile.clone())
+            .unwrap()
+            .resources
+            .disk_io
+            .unwrap();
+        assert_eq!(overrides.bandwidth_mib_per_sec.unwrap().get(), 125);
+        assert_eq!(overrides.ops_per_sec.unwrap().get(), 2400);
+        assert_eq!(overrides.burst_mib, Some(0));
+        assert_eq!(overrides.burst_ops, None);
+        profile["resources"]["disk_io"]["ops_per_sec"] = 0.into();
+        assert!(serde_json::from_value::<Profile>(profile).is_err());
     }
 
     #[test]
