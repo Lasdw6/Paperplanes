@@ -132,14 +132,6 @@ overhead and a host-side drive cache allowance of one-quarter of guest memory,
 bounded between 512 MiB and 4 GiB. Host admission reserves the full limit.
 Each VM accepts one in-flight guest request.
 
-The bundled guest sets its default memory knobs at boot. Background
-writeback starts at one thirty-second of usable guest RAM, capped at 64 MiB,
-and the dirty writeback threshold is one sixteenth, capped at 192 MiB.
-`vm.watermark_scale_factor=50` wakes background reclaim sooner. Warm
-clones inherit these settings from their template. Commands running as
-guest root can override them with `sysctl -w`. For warm profiles, a warmup
-command can set overrides for each clone before it is returned.
-
 The node prepares isolated namespace, TAP, and firewall stacks before it
 signals readiness. By default, the pool covers the largest burst that one
 installed workload profile can admit, bounded by its <code>max_per_node</code>,
