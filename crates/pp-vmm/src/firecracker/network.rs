@@ -371,7 +371,20 @@ impl Network {
             self.tap(), self.host_ip,
         ))?;
         self.ns(host, &["sysctl", "-qw", "net.ipv4.ip_forward=1"])?;
-        host.ip(&["link", "set", "dev", &self.host_dev, "up"])
+        host.ip(&["link", "set", "dev", &self.host_dev, "up"])?;
+        let host_gro = output(
+            host.command("ethtool")
+                .args(["-K", &self.host_dev, "gro", "on"]),
+        );
+        let namespace_gro = self.ns(host, &["ethtool", "-K", UPLINK, "gro", "on"]);
+        // Firecracker configures the TAP offloads when it activates virtio-net.
+        // Software GRO on the veth peer stays on the normal routed nftables path.
+        tracing::debug!(
+            target: "pp_exec_stats", namespace = %self.namespace, host_dev = %self.host_dev,
+            host_gro = ?host_gro.map(drop), namespace_gro = ?namespace_gro,
+            "sandbox veth GRO configuration"
+        );
+        Ok(())
     }
 
     pub fn apply_egress(&self, host: &HostNetwork, egress: &Egress) -> io::Result<()> {

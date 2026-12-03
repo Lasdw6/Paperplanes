@@ -66,6 +66,9 @@ fn init() -> io::Result<()> {
             return Err(io::Error::last_os_error());
         }
     }
+    if let Err(error) = enable_guest_gro() {
+        eprintln!("could not enable software GRO on eth0: {error}");
+    }
     loop {
         let agent = Command::new("/sbin/pp-guest").spawn()?;
         let agent_pid = agent.id() as i32;
@@ -99,7 +102,7 @@ fn mount_shared_root() -> io::Result<()> {
             c"/dev/vdb".as_ptr(),
             c"/mnt".as_ptr(),
             c"ext4".as_ptr(),
-            0,
+            libc::MS_NOATIME,
             ptr::null(),
         )
     })?;
@@ -111,7 +114,7 @@ fn mount_shared_root() -> io::Result<()> {
             c"overlay".as_ptr(),
             c"/mnt/root".as_ptr(),
             c"overlay".as_ptr(),
-            0,
+            libc::MS_NOATIME,
             c"lowerdir=/,upperdir=/mnt/upper,workdir=/mnt/work"
                 .as_ptr()
                 .cast(),
@@ -218,6 +221,26 @@ fn notify_ready() -> io::Result<()> {
         return Err(io::Error::last_os_error());
     }
     Ok(())
+}
+
+fn enable_guest_gro() -> io::Result<()> {
+    // Linux ethtool_value for ETHTOOL_SGRO. Virtio negotiates checksum and
+    // segmentation offloads independently of the guest's software GRO setting.
+    let mut gro = [0x2c_u32, 1];
+    let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: The socket is newly owned and ifreq is a zero-initializable C layout.
+    let socket = unsafe { OwnedFd::from_raw_fd(fd) };
+    let mut request: libc::ifreq = unsafe { mem::zeroed() };
+    for (slot, &byte) in request.ifr_name.iter_mut().zip(b"eth0") {
+        *slot = byte as libc::c_char;
+    }
+    request.ifr_ifru.ifru_data = gro.as_mut_ptr().cast();
+    // SAFETY: Both request and its data outlive the ioctl. The request fits in
+    // both libc ioctl command types (c_int on musl, c_ulong on glibc).
+    syscall_result(unsafe { libc::ioctl(socket.as_raw_fd(), libc::SIOCETHTOOL as _, &mut request) })
 }
 
 fn handle(request: Request, accepted: Instant) -> Reply {

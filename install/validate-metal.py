@@ -256,7 +256,7 @@ def check_disk_cap(disk):
 
 def resource_limits(vm, peer, read, operate):
     group = CGROUPS / str(uuid.UUID(vm))
-    assert (group / "cpu.max").read_text().split() == ["100000", "100000"]
+    assert (group / "cpu.max").read_text().split() == ["125000", "100000"]
     memory_limit = int((group / "memory.max").read_text())
     assert memory_limit == (1024 + 128 + 64 + 512) * 1024**2
     assert int((group / "memory.high").read_text()) == memory_limit - 128 * 1024**2

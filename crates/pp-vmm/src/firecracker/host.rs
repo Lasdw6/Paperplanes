@@ -16,6 +16,9 @@ use uuid::Uuid;
 pub const MIB: u64 = 1024 * 1024;
 pub const CGROUP_PARENT: &str = "paperplanes-vms";
 const CGROUP_MOUNT: &str = "/sys/fs/cgroup";
+const CPU_PERIOD_US: u64 = 100_000;
+const VMM_CPU_HEADROOM_US: u64 = CPU_PERIOD_US / 4;
+const MEMORY_HARD_HEADROOM_MIB: u64 = 128;
 
 pub struct DiskBudget {
     pub bandwidth_mib_per_sec: NonZeroU32,
@@ -76,6 +79,41 @@ pub(super) struct DiskRateLimit {
     ops: Option<TokenBucket>,
 }
 
+pub(super) fn configure_drive(
+    id: &str,
+    file: &str,
+    is_root_device: bool,
+    is_read_only: bool,
+    rate_limiter: DiskRateLimit,
+    prefer_async: bool,
+    mut put: impl FnMut(serde_json::Value) -> io::Result<()>,
+) -> io::Result<&'static str> {
+    let config = |engine| {
+        serde_json::json!({
+            "drive_id": id,
+            "path_on_host": format!("/{file}"),
+            "is_root_device": is_root_device,
+            "is_read_only": is_read_only,
+            "cache_type": "Writeback",
+            "io_engine": engine,
+            "rate_limiter": rate_limiter,
+        })
+    };
+    if prefer_async && !is_read_only {
+        match put(config("Async")) {
+            Ok(()) => return Ok("Async"),
+            // The pinned API reports kernel-version, policy, and ring setup errors
+            // in this chain. Other API errors may need to fail the create.
+            Err(error) if error.to_string().contains("Async error: IoUring:") => {
+                tracing::debug!(target: "pp_exec_stats", drive = id, %error, "using Sync block I/O");
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    put(config("Sync"))?;
+    Ok("Sync")
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
 struct TokenBucket {
     size: u64,
@@ -105,19 +143,23 @@ impl DiskRateLimit {
 
 pub fn memory_mib(resources: &Resources) -> u64 {
     let guest = u64::from(resources.memory_mb.get());
-    // Reserve separate room for dirty host pages from Firecracker's disk writes.
-    guest + 128 + guest.div_ceil(16) + 512
+    // Fixed monitor costs plus guest-size-dependent host page tables and metadata.
+    let monitor = 128 + guest.div_ceil(16);
+    // The cgroup also holds buffered drive pages. Allow larger guests to write
+    // back while their full RAM is resident, and bound this allowance per VM.
+    let drive_cache = guest.div_ceil(4).clamp(512, 4096);
+    guest + monitor + drive_cache
 }
 
 pub fn cgroup_limits(resources: &Resources) -> [String; 4] {
     let memory = memory_mib(resources) * MIB;
-    let period = 100_000_u64;
-    let quota = u64::from(resources.vcpu.get()) * period;
+    // cpu.max charges the device/API threads alongside every guest vCPU.
+    let quota = u64::from(resources.vcpu.get()) * CPU_PERIOD_US + VMM_CPU_HEADROOM_US;
     [
         format!("memory.max={memory}"),
-        format!("memory.high={}", memory - 128 * MIB),
+        format!("memory.high={}", memory - MEMORY_HARD_HEADROOM_MIB * MIB),
         "memory.swap.max=0".into(),
-        format!("cpu.max={quota} {period}"),
+        format!("cpu.max={quota} {CPU_PERIOD_US}"),
     ]
 }
 
@@ -127,9 +169,19 @@ pub fn cgroup_root() -> PathBuf {
 
 pub(super) struct ExecCounters {
     cpu_usage_us: Option<u64>,
+    vcpu_usage_us: Option<u64>,
     cpu_throttled_us: Option<u64>,
     cpu_throttled_periods: Option<u64>,
     memory_high_events: Option<u64>,
+    memory_max_events: Option<u64>,
+    memory_pgscan_direct: Option<u64>,
+    memory_current_bytes: Option<u64>,
+    memory_peak_bytes: Option<u64>,
+    memory_anon_bytes: Option<u64>,
+    memory_kernel_bytes: Option<u64>,
+    memory_file_bytes: Option<u64>,
+    memory_file_dirty_bytes: Option<u64>,
+    memory_file_writeback_bytes: Option<u64>,
     io_stall_us: Option<u64>,
 }
 
@@ -138,6 +190,14 @@ impl ExecCounters {
         let group = cgroup_root().join(id.to_string());
         let cpu = fs::read_to_string(group.join("cpu.stat")).unwrap_or_default();
         let memory = fs::read_to_string(group.join("memory.events")).unwrap_or_default();
+        let memory_stat = fs::read_to_string(group.join("memory.stat")).unwrap_or_default();
+        let memory_value = |name| {
+            fs::read_to_string(group.join(name))
+                .ok()?
+                .trim()
+                .parse()
+                .ok()
+        };
         let io = fs::read_to_string(group.join("io.pressure")).unwrap_or_default();
         let io_stall_us = io
             .lines()
@@ -149,9 +209,19 @@ impl ExecCounters {
             .and_then(|value| value.parse().ok());
         Self {
             cpu_usage_us: cgroup_counter(&cpu, "usage_usec"),
+            vcpu_usage_us: vcpu_usage_us(&group),
             cpu_throttled_us: cgroup_counter(&cpu, "throttled_usec"),
             cpu_throttled_periods: cgroup_counter(&cpu, "nr_throttled"),
             memory_high_events: cgroup_counter(&memory, "high"),
+            memory_max_events: cgroup_counter(&memory, "max"),
+            memory_pgscan_direct: cgroup_counter(&memory_stat, "pgscan_direct"),
+            memory_current_bytes: memory_value("memory.current"),
+            memory_peak_bytes: memory_value("memory.peak"),
+            memory_anon_bytes: cgroup_counter(&memory_stat, "anon"),
+            memory_kernel_bytes: cgroup_counter(&memory_stat, "kernel"),
+            memory_file_bytes: cgroup_counter(&memory_stat, "file"),
+            memory_file_dirty_bytes: cgroup_counter(&memory_stat, "file_dirty"),
+            memory_file_writeback_bytes: cgroup_counter(&memory_stat, "file_writeback"),
             io_stall_us,
         }
     }
@@ -161,13 +231,41 @@ impl ExecCounters {
         tracing::debug!(
             target: "pp_exec_stats", sandbox = %id,
             cpu_usage_us = ?delta(self.cpu_usage_us, end.cpu_usage_us),
+            vcpu_usage_us = ?delta(self.vcpu_usage_us, end.vcpu_usage_us),
             cpu_throttled_us = ?delta(self.cpu_throttled_us, end.cpu_throttled_us),
             cpu_throttled_periods = ?delta(self.cpu_throttled_periods, end.cpu_throttled_periods),
             memory_high_events = ?delta(self.memory_high_events, end.memory_high_events),
+            memory_max_events = ?delta(self.memory_max_events, end.memory_max_events),
+            memory_pgscan_direct = ?delta(self.memory_pgscan_direct, end.memory_pgscan_direct),
+            memory_current_bytes = ?end.memory_current_bytes,
+            memory_peak_bytes = ?end.memory_peak_bytes,
+            memory_anon_bytes = ?end.memory_anon_bytes,
+            memory_kernel_bytes = ?end.memory_kernel_bytes,
+            memory_file_bytes = ?end.memory_file_bytes,
+            memory_file_dirty_bytes = ?end.memory_file_dirty_bytes,
+            memory_file_writeback_bytes = ?end.memory_file_writeback_bytes,
             io_stall_us = ?delta(self.io_stall_us, end.io_stall_us),
             "sandbox exec cgroup counters"
         );
     }
+}
+
+fn vcpu_usage_us(group: &Path) -> Option<u64> {
+    let pids = fs::read_to_string(group.join("cgroup.procs")).ok()?;
+    let mut runtime_ns = None;
+    for pid in pids.split_whitespace() {
+        let pid = pid.parse::<u32>().ok()?;
+        for task in fs::read_dir(format!("/proc/{pid}/task")).ok()? {
+            let task = task.ok()?.path();
+            let name = fs::read_to_string(task.join("comm")).ok()?;
+            if name.starts_with("fc_vcpu ") {
+                let schedstat = fs::read_to_string(task.join("schedstat")).ok()?;
+                let ns = schedstat.split_whitespace().next()?.parse::<u64>().ok()?;
+                runtime_ns = Some(runtime_ns.unwrap_or(0) + ns);
+            }
+        }
+    }
+    Some(runtime_ns? / 1_000)
 }
 
 fn cgroup_counter(contents: &str, key: &str) -> Option<u64> {
@@ -361,21 +459,102 @@ mod tests {
     }
 
     #[test]
+    fn drive_config_keeps_writeback_and_limits_on_io_uring_fallback() {
+        let mut requests = Vec::new();
+        let selected = configure_drive(
+            "upper",
+            "upper.ext4",
+            false,
+            false,
+            DiskRateLimit::LEGACY,
+            true,
+            |config| {
+                let asynchronous = config["io_engine"] == "Async";
+                requests.push(config);
+                if asynchronous {
+                    return Err(io::Error::other(
+                        "File engine error: Async error: IoUring: Operation not permitted",
+                    ));
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(selected, "Sync");
+        assert_eq!(requests.len(), 2);
+        let mut expected = serde_json::json!({
+            "drive_id": "upper",
+            "path_on_host": "/upper.ext4",
+            "is_root_device": false,
+            "is_read_only": false,
+            "cache_type": "Writeback",
+            "io_engine": "Async",
+            "rate_limiter": DiskRateLimit::LEGACY,
+        });
+        assert_eq!(requests[0], expected);
+        expected["io_engine"] = serde_json::json!("Sync");
+        assert_eq!(requests[1], expected);
+    }
+
+    #[test]
+    fn drive_config_respects_mode_and_propagates_unrelated_errors() {
+        for (prefer_async, read_only, expected) in [
+            (false, false, "Sync"),
+            (true, true, "Sync"),
+            (true, false, "Async"),
+        ] {
+            let mut calls = 0;
+            let selected = configure_drive(
+                "rootfs",
+                "rootfs.ext4",
+                true,
+                read_only,
+                DiskRateLimit::LEGACY,
+                prefer_async,
+                |config| {
+                    calls += 1;
+                    assert_eq!(config["is_root_device"], true);
+                    assert_eq!(config["is_read_only"], read_only);
+                    assert_eq!(config["io_engine"], expected);
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert_eq!(selected, expected);
+            assert_eq!(calls, 1);
+        }
+
+        let mut calls = 0;
+        let error = configure_drive(
+            "rootfs",
+            "rootfs.ext4",
+            true,
+            false,
+            DiskRateLimit::LEGACY,
+            true,
+            |_| {
+                calls += 1;
+                Err(io::Error::other("Cannot open backing file"))
+            },
+        )
+        .unwrap_err();
+        assert_eq!(error.to_string(), "Cannot open backing file");
+        assert_eq!(calls, 1);
+    }
+
+    #[test]
     fn jailer_has_hard_limits_and_admission_includes_overhead() {
         let profile = pp_profile::built_in_profiles().unwrap().remove(0);
         let resources = profile.resources;
-        let memory = memory_mib(&resources);
-        assert!(memory > u64::from(resources.memory_mb.get()));
+        let memory = 1024 + 128 + 64 + 512;
+        assert_eq!(memory_mib(&resources), memory);
         assert_eq!(
             cgroup_limits(&resources),
             [
                 format!("memory.max={}", memory * MIB),
                 format!("memory.high={}", (memory - 128) * MIB),
                 "memory.swap.max=0".into(),
-                format!(
-                    "cpu.max={} 100000",
-                    u64::from(resources.vcpu.get()) * 100_000
-                )
+                "cpu.max=125000 100000".into()
             ]
         );
         assert!(check_capacity("memory", memory, 20, memory).is_ok());
@@ -387,6 +566,26 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn large_guests_have_writeback_headroom_with_their_full_ram_resident() {
+        let mut resources = pp_profile::built_in_profiles().unwrap().remove(0).resources;
+        resources.memory_mb = NonZeroU32::new(16_384).unwrap();
+        resources.vcpu = std::num::NonZeroU16::new(8).unwrap();
+
+        let high = 16_384 + 128 + 1_024 + 4_096 - 128;
+        let hard = high + 128;
+        assert_eq!(memory_mib(&resources), hard);
+        assert_eq!(
+            cgroup_limits(&resources),
+            [
+                format!("memory.max={}", hard * MIB),
+                format!("memory.high={}", high * MIB),
+                "memory.swap.max=0".into(),
+                "cpu.max=825000 100000".into(),
+            ]
+        );
     }
 
     #[test]
