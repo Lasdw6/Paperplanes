@@ -32,7 +32,7 @@ node bench/reliability/run.mjs --cleanup-run "$RUN_ID" --approve-delete-created
 
 ## SLIs and initial targets
 
-Use the all-run and steady-state windows. The steady-state calculation excludes scheduled fault, recovery and reconciliation windows. Classify each attempt by when it started. Fault behavior is evaluated separately. API counters count individual HTTP attempts.
+Use the all-run and steady-state windows. The steady-state calculation excludes scheduled fault, recovery and reconciliation windows. Attribute attempts that overlap a fault window to that fault, including requests already in flight when injection starts. Fault behavior is evaluated separately. API counters count individual HTTP attempts.
 
 | SLI | Formula and collection | Initial target |
 | --- | --- | --- |

@@ -6,7 +6,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { isDeepStrictEqual, parseArgs, promisify } from 'node:util';
 import { PaperplanesHttpClient } from '../../clients/node/index.js';
 import { workloads } from '../density/workloads.mjs';
-import { checkCredits, createOutcome, execOutcome, exposure, leftovers, recoveryAfter, releaseGate, scenarios, SliCounters, untrackedResources } from './results.mjs';
+import { attemptFault, checkCredits, createOutcome, execOutcome, exposure, leftovers, recoveryAfter, releaseGate, scenarios, SliCounters, untrackedResources } from './results.mjs';
 
 const { values: options } = parseArgs({ options: {
   density: { type: 'string' }, fraction: { type: 'string', default: '0.8' },
@@ -73,6 +73,7 @@ for (const sig of ['SIGINT', 'SIGTERM']) process.on(sig, () => { stopped = true;
 function record(event, at = performance.now()) {
   if (started === undefined) return;
   const row = { time_ms: Date.now(), elapsed_ms: at - started, fault: activeFault?.index, ...event };
+  row.fault = attemptFault(row, activeFault ? [...faults, activeFault] : faults);
   appendFileSync(join(options.out, 'events.jsonl'), JSON.stringify(row) + '\n');
   if (row.elapsed_ms >= 0 && row.elapsed_ms < deadline - started) {
     allCounters.add(row);

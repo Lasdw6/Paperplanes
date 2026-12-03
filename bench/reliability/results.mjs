@@ -29,6 +29,13 @@ export function execOutcome(status, data, expectedTimeout, customerDeadline = ex
 
 const rate = (n, d) => d ? n / d : null;
 
+export function attemptFault(event, windows) {
+  if (event.fault !== undefined || !['create', 'exec'].includes(event.operation)) return event.fault;
+  const end = event.elapsed_ms + event.duration_ms;
+  return windows.find((fault) =>
+    end >= fault.elapsed_start_ms && event.elapsed_ms < (fault.elapsed_end_ms ?? Infinity))?.index;
+}
+
 export function exposure(from, to, windows) {
   const all = Math.max(0, to - from);
   const injected = windows.reduce((sum, [a, b]) => sum + Math.max(0, Math.min(to, b) - Math.max(from, a)), 0);

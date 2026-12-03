@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { checkCredits, createOutcome, execOutcome, exposure, leftovers, recoveryAfter, releaseGate, SliCounters } from './results.mjs';
+import { attemptFault, checkCredits, createOutcome, execOutcome, exposure, leftovers, recoveryAfter, releaseGate, SliCounters } from './results.mjs';
 
 test('only typed capacity rejections leave the create denominator', () => {
   assert.equal(createOutcome(409, { error: { code: 'capacity_exceeded' } }), 'capacity');
@@ -89,4 +89,13 @@ test('a new in-flight reservation during post-fault churn is not a stranded row'
   };
   assert.deepEqual(leftovers(sample, [], {}, { runId: 'run', known: new Set(), minUnacknowledgedAgeMs: 30_000 }),
     ['pending reservation stale']);
+});
+
+test('an in-flight create or exec interrupted by a fault belongs to the fault window', () => {
+  const windows = [{ index: 1, elapsed_start_ms: 20_000, elapsed_end_ms: 50_000 }];
+  assert.equal(attemptFault({ operation: 'exec', elapsed_ms: 16_559, duration_ms: 3749 }, windows), 1);
+  assert.equal(attemptFault({ operation: 'create', elapsed_ms: 2900, duration_ms: 51_000 }, windows), 1);
+  assert.equal(attemptFault({ operation: 'exec', elapsed_ms: 16_000, duration_ms: 1000 }, windows), undefined);
+  assert.equal(attemptFault({ operation: 'exec', elapsed_ms: 50_000, duration_ms: 1000 }, windows), undefined);
+  assert.equal(attemptFault({ operation: 'survival', elapsed_ms: 16_559, duration_ms: 3749 }, windows), undefined);
 });
