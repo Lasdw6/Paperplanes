@@ -107,7 +107,11 @@ async function snapshot(check = false) {
   for (const vm of live.values()) {
     if (requested < vm.born || vm.end || vm.deleting) continue;
     vm.instance = instanceOf(result, vm);
-    if (vm.instance) networkHistory[vm.id] = { ...result.jails[vm.instance]?.network, instance_id: vm.instance };
+    if (vm.instance) {
+      networkHistory[vm.id] = {
+        ...networkHistory[vm.id], ...result.jails[vm.instance]?.network, instance_id: vm.instance,
+      };
+    }
     if (hasVmm(result, vm)) {
       vm.present = true;
       vm.missing = undefined;

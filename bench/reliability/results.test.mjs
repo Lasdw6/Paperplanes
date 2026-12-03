@@ -51,10 +51,10 @@ test('recovery needs three completed probes after restoration and after the last
 test('retired resources and unacknowledged creates remain visible beside warm pool resources', () => {
   const sample = {
     sqlite: { active: { stale: { ready: true, labels: { 'bench.reliability.run': 'run' } } }, tombstones: 25 },
-    jails: { warm: {}, old: {} }, cgroups: { old: [], warm: [{ pid: 1 }] },
+    jails: { warm: {}, physical: {} }, cgroups: { physical: [], warm: [{ pid: 1 }] },
     netns: ['pp-warm', 'pp-old'], host_veths: ['ppv1'], mounts: [],
   };
-  assert.deepEqual(leftovers(sample, ['old'], { old: { host_dev: 'ppv1', namespace: 'pp-old' } },
+  assert.deepEqual(leftovers(sample, ['old'], { old: { instance_id: 'physical', host_dev: 'ppv1', namespace: 'pp-old' } },
     { runId: 'run', known: new Set(['old']) }),
   ['jailer directory old', 'cgroup old', 'veth/slot old', 'TAP/network namespace old', 'unacknowledged create stale']);
 });
