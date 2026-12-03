@@ -12,7 +12,7 @@ use std::{
 use tracing_subscriber::{filter::Targets, layer::SubscriberExt};
 
 #[cfg(target_os = "linux")]
-use std::num::NonZeroUsize;
+use std::num::{NonZeroU16, NonZeroUsize};
 
 const INSTALLATION_ACCOUNT: &str = "local";
 
@@ -89,6 +89,9 @@ enum Command {
         /// Expected number of sandboxes using the disk heavily at once.
         #[arg(long, env = "PP_NODE_DISK_ACTIVE_SANDBOXES", default_value = "4")]
         disk_active_sandboxes: NonZeroU32,
+        /// Maximum weight per sandbox for vCPU-weighted disk budgets. One uses equal shares.
+        #[arg(long, env = "PP_NODE_DISK_MAX_WEIGHT_VCPUS", default_value = "1")]
+        disk_max_weight_vcpus: NonZeroU16,
         /// Maximum concurrent on-demand network setups.
         #[arg(long, default_value_t = network_setup_concurrency())]
         network_setup_concurrency: NonZeroUsize,
@@ -164,6 +167,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
             disk_bandwidth_mib_per_sec,
             disk_ops_per_sec,
             disk_active_sandboxes,
+            disk_max_weight_vcpus,
             network_setup_concurrency,
             network_pool_size,
             jailer,
@@ -185,6 +189,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
                         bandwidth_mib_per_sec: disk_bandwidth_mib_per_sec,
                         ops_per_sec: disk_ops_per_sec,
                         active_sandboxes: disk_active_sandboxes,
+                        max_weight_vcpus: disk_max_weight_vcpus,
                     },
                     network_setup_concurrency,
                 },

@@ -1,3 +1,4 @@
+use super::MAX_SLOTS;
 use crate::VmmError;
 use pp_profile::Resources;
 use serde::{Deserialize, Serialize};
@@ -5,7 +6,7 @@ use std::{
     ffi::CString,
     fs, io,
     mem::MaybeUninit,
-    num::NonZeroU32,
+    num::{NonZeroU16, NonZeroU32},
     os::{fd::AsRawFd, unix::ffi::OsStrExt},
     path::{Path, PathBuf},
     thread,
@@ -24,6 +25,7 @@ pub struct DiskBudget {
     pub bandwidth_mib_per_sec: NonZeroU32,
     pub ops_per_sec: Option<NonZeroU32>,
     pub active_sandboxes: NonZeroU32,
+    pub max_weight_vcpus: NonZeroU16,
 }
 
 impl DiskBudget {
@@ -33,13 +35,21 @@ impl DiskBudget {
         max_per_node: Option<NonZeroU32>,
         drives: u64,
     ) -> DiskRateLimit {
-        let density =
-            max_per_node.map_or(self.active_sandboxes, |max| max.min(self.active_sandboxes));
-        let density = u64::from(density.get());
+        let mut density = self.active_sandboxes.get().min(u32::from(MAX_SLOTS));
+        if self.max_weight_vcpus == NonZeroU16::MIN
+            && let Some(profile_limit) = max_per_node
+        {
+            density = density.min(profile_limit.get());
+        }
+        // Reserve the maximum weight for every expected active sandbox, even
+        // when their profiles have different individual admission limits.
+        let weight = u128::from(resources.vcpu.min(self.max_weight_vcpus).get());
+        let shares = u128::from(density) * u128::from(self.max_weight_vcpus.get());
+        let sandbox_share = |budget: u64| (u128::from(budget) * weight, shares);
         let overrides = resources.disk_io.unwrap_or_default();
         let bytes = overrides.bandwidth_mib_per_sec.map_or_else(
-            || u64::from(self.bandwidth_mib_per_sec.get()) * MIB / density,
-            |mib| u64::from(mib.get()) * MIB,
+            || sandbox_share(u64::from(self.bandwidth_mib_per_sec.get()) * MIB),
+            |mib| (u128::from(mib.get()) * u128::from(MIB), 1),
         );
         // A profile with an explicit burst keeps the previous fallback rate.
         let node_ops = self
@@ -48,25 +58,19 @@ impl DiskBudget {
             .or_else(|| overrides.burst_ops.map(|_| 6_000));
         let ops = overrides
             .ops_per_sec
-            .map(|ops| u64::from(ops.get()))
-            .or_else(|| node_ops.map(|ops| u64::from(ops) / density));
-        let burst_bytes = overrides
-            .burst_mib
-            .map_or(bytes.min(64 * MIB), |mib| u64::from(mib) * MIB);
-        let bytes_per_sec = (bytes / drives).max(1);
-        // Keep the previous 4 MiB capacity even for very low rates, so normal
-        // virtio requests fit in a bucket. Extend the interval to match.
-        let refill_time = (4 * MIB * 1_000).div_ceil(bytes_per_sec).max(100);
+            .map(|ops| (u128::from(ops.get()), 1))
+            .or_else(|| node_ops.map(|ops| sandbox_share(u64::from(ops))));
+        let burst_bytes = overrides.burst_mib.map_or(
+            (bytes.0 / bytes.1).min(u128::from(64 * MIB)) as u64,
+            |mib| u64::from(mib) * MIB,
+        );
         DiskRateLimit {
-            bandwidth: TokenBucket {
-                size: bytes_per_sec * refill_time / 1_000,
-                one_time_burst: burst_bytes / drives,
-                refill_time,
-            },
-            ops: ops.map(|ops| TokenBucket {
-                size: (ops / drives).max(1),
-                one_time_burst: overrides.burst_ops.map_or(ops, u64::from) / drives,
-                refill_time: 1_000,
+            bandwidth: TokenBucket::for_drive(bytes, drives, 4 * MIB, 100, burst_bytes),
+            ops: ops.map(|ops| {
+                let burst = overrides
+                    .burst_ops
+                    .map_or((ops.0 / ops.1) as u64, u64::from);
+                TokenBucket::for_drive(ops, drives, 1, 1_000, burst)
             }),
         }
     }
@@ -119,6 +123,28 @@ struct TokenBucket {
     size: u64,
     one_time_burst: u64,
     refill_time: u64,
+}
+
+impl TokenBucket {
+    fn for_drive(
+        (units, shares): (u128, u128),
+        drives: u64,
+        min_size: u64,
+        min_refill_ms: u64,
+        burst: u64,
+    ) -> Self {
+        // Preserve a fractional rate when one drive's share is below a token
+        // per second. A zero-sized Firecracker bucket would disable limiting.
+        let denominator = shares * u128::from(drives) * 1_000;
+        let refill_time = (u128::from(min_size) * denominator)
+            .div_ceil(units)
+            .max(u128::from(min_refill_ms));
+        Self {
+            size: (units * refill_time / denominator) as u64,
+            one_time_burst: burst / drives,
+            refill_time: refill_time as u64,
+        }
+    }
 }
 
 impl DiskRateLimit {
@@ -446,6 +472,7 @@ mod tests {
             bandwidth_mib_per_sec: NonZeroU32::new(500).unwrap(),
             ops_per_sec: None,
             active_sandboxes: NonZeroU32::new(4).unwrap(),
+            max_weight_vcpus: NonZeroU16::MIN,
         };
         let limiter =
             budget.rate_limit(&profile.resources, Some(profile.admission.max_per_node), 1);
@@ -491,6 +518,96 @@ mod tests {
                 "bandwidth": {"size": 4 * MIB, "one_time_burst": 0, "refill_time": 8_000},
                 "ops": {"size": 350, "one_time_burst": 5, "refill_time": 1_000}
             })
+        );
+    }
+
+    #[test]
+    fn larger_sandboxes_get_more_disk_bandwidth_and_configured_ops() {
+        let mut resources = pp_profile::built_in_profiles().unwrap().remove(0).resources;
+        let budget = DiskBudget {
+            bandwidth_mib_per_sec: NonZeroU32::new(500).unwrap(),
+            ops_per_sec: NonZeroU32::new(6_000),
+            active_sandboxes: NonZeroU32::new(4).unwrap(),
+            max_weight_vcpus: NonZeroU16::new(8).unwrap(),
+        };
+        resources.vcpu = 2.try_into().unwrap();
+        let doubled = budget.rate_limit(&resources, None, 1);
+        assert_eq!(doubled.bandwidth.size, 4 * MIB);
+        assert_eq!(doubled.bandwidth.refill_time, 128);
+        assert_eq!(doubled.ops.unwrap().size, 375);
+
+        resources.vcpu = 8.try_into().unwrap();
+        let large = budget.rate_limit(&resources, None, 1);
+        assert_eq!(large.bandwidth.size, 125 * MIB / 10);
+        assert_eq!(large.bandwidth.one_time_burst, 64 * MIB);
+        assert_eq!(large.ops.unwrap().size, 1_500);
+
+        let two_drives = budget.rate_limit(&resources, None, 2);
+        assert_eq!(two_drives.bandwidth.size, large.bandwidth.size / 2);
+        assert_eq!(two_drives.bandwidth.one_time_burst, 32 * MIB);
+        assert_eq!(two_drives.ops.unwrap().size, large.ops.unwrap().size / 2);
+        assert_eq!(two_drives.ops.unwrap().one_time_burst, 750);
+
+        resources.vcpu = NonZeroU16::MAX;
+        let capped = budget.rate_limit(&resources, Some(NonZeroU32::MIN), 1);
+        assert_eq!(capped, large);
+
+        resources.disk_io = Some(pp_profile::DiskIo {
+            bandwidth_mib_per_sec: NonZeroU32::new(125),
+            ops_per_sec: NonZeroU32::new(1_500),
+            ..pp_profile::DiskIo::default()
+        });
+        let overridden = budget.rate_limit(&resources, None, 1);
+        assert_eq!(overridden.bandwidth.size, 125 * MIB / 10);
+        assert_eq!(overridden.ops.unwrap().size, 1_500);
+    }
+
+    #[test]
+    fn maximally_weighted_sandboxes_fit_the_sustained_budget_at_full_density() {
+        let mut resources = pp_profile::built_in_profiles().unwrap().remove(0).resources;
+        resources.vcpu = NonZeroU16::MAX;
+        for density in [4, u32::from(MAX_SLOTS), u32::MAX] {
+            let budget = DiskBudget {
+                bandwidth_mib_per_sec: NonZeroU32::MAX,
+                ops_per_sec: Some(NonZeroU32::MAX),
+                active_sandboxes: NonZeroU32::new(density).unwrap(),
+                max_weight_vcpus: NonZeroU16::MAX,
+            };
+            let count = u128::from(density.min(u32::from(MAX_SLOTS)));
+            for drives in [1, 2] {
+                let limit = budget.rate_limit(&resources, Some(NonZeroU32::MIN), drives);
+                let aggregate_units = |bucket: TokenBucket| {
+                    u128::from(bucket.size) * count * u128::from(drives) * 1_000
+                };
+                assert!(
+                    aggregate_units(limit.bandwidth)
+                        <= u128::from(budget.bandwidth_mib_per_sec.get())
+                            * u128::from(MIB)
+                            * u128::from(limit.bandwidth.refill_time)
+                );
+                let ops = limit.ops.unwrap();
+                assert!(aggregate_units(ops) <= u128::from(u32::MAX) * u128::from(ops.refill_time));
+            }
+        }
+    }
+
+    #[test]
+    fn extreme_fractional_rates_keep_both_firecracker_buckets_enabled() {
+        let resources = pp_profile::built_in_profiles().unwrap().remove(0).resources;
+        let budget = DiskBudget {
+            bandwidth_mib_per_sec: NonZeroU32::MIN,
+            ops_per_sec: Some(NonZeroU32::MIN),
+            active_sandboxes: NonZeroU32::MAX,
+            max_weight_vcpus: NonZeroU16::MAX,
+        };
+        let limit = budget.rate_limit(&resources, None, 2);
+        for bucket in [limit.bandwidth, limit.ops.unwrap()] {
+            assert!(bucket.size > 0);
+            assert!(bucket.refill_time.checked_mul(1_000_000).is_some());
+        }
+        assert_eq!(
+            limit.ops.unwrap().refill_time,
+            u64::from(MAX_SLOTS) * u64::from(u16::MAX) * 2_000
         );
     }
 
