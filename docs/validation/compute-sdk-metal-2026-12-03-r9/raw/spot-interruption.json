@@ -1,0 +1,10 @@
+{
+  "remaining_metal_market": "spot-first",
+  "repeat_burst": false,
+  "zone": "us-east-2b",
+  "remaining_runner_market": "on-demand",
+  "burst_preserved": true,
+  "runner": "c7i.large",
+  "reason": "instance-terminated-no-capacity",
+  "interrupted_at_utc": "2026-12-04T20:12:32Z"
+}
