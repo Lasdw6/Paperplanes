@@ -1,5 +1,10 @@
 //! SQLite persistence for the self-hosted runtime.
 
+mod hosted;
+pub use hosted::{
+    HostedAdmission, HostedLeaseChange, HostedLimits, HostedMutation, HostedReceipt, HostedRecord,
+};
+
 use pp_api::{
     CapacityDetails, CapacityScope, Node, NodeState, ProfileInfo, Sandbox, SandboxState, Template,
 };
@@ -15,7 +20,7 @@ use std::time::{Duration, Instant};
 use thiserror::Error;
 use uuid::Uuid;
 
-const SCHEMA_VERSION: u32 = 5;
+const SCHEMA_VERSION: u32 = 7;
 const IDEMPOTENCY_TTL_MS: u64 = 24 * 60 * 60 * 1_000;
 const SANDBOX_COLUMNS: &str = "id, profile_id, template_id, node_id,     CASE WHEN dead = 1 THEN 'dead' ELSE state END, labels, created_at_ms";
 const BUSY_TIMEOUT: Duration = Duration::from_secs(3);
@@ -228,7 +233,7 @@ impl Store {
         db.pragma_update(None, "foreign_keys", true)?;
         let version = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
         match version {
-            0..=4 => {
+            0..=6 => {
                 let tx = db.transaction()?;
                 if version == 0 {
                     tx.execute_batch(include_str!("../migrations/0001_initial.sql"))?;
@@ -242,7 +247,13 @@ impl Store {
                 if version < 4 {
                     tx.execute_batch(include_str!("../migrations/0004_create_publication.sql"))?;
                 }
-                tx.execute_batch(include_str!("../migrations/0005_create_reclaim.sql"))?;
+                if version < 5 {
+                    tx.execute_batch(include_str!("../migrations/0005_create_reclaim.sql"))?;
+                }
+                if version < 6 {
+                    tx.execute_batch(include_str!("../migrations/0006_hosted.sql"))?;
+                }
+                tx.execute_batch(include_str!("../migrations/0007_hosted_leases.sql"))?;
                 tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
                 tx.commit()?;
             }
@@ -568,6 +579,19 @@ impl Store {
             id,
             |row| Ok((sandbox_row(row)?, row.get(7)?)),
         )
+    }
+
+    pub fn sandbox_is_hosted(&self, id: Uuid) -> Result<bool, StoreError> {
+        Ok(self.db.prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM hosted_sandboxes WHERE sandbox_id = ?2 AND runtime_account_id = ?1)",
+        )?.query_row(params![self.account_id, id], |row| row.get(0))?)
+    }
+
+    pub fn standalone_guest_sandbox(&self, id: Uuid) -> Result<Option<Sandbox>, StoreError> {
+        self.find(&format!("SELECT {SANDBOX_COLUMNS} FROM sandboxes
+            WHERE account_id = ?1 AND id = ?2 AND ready = 1 AND reclaiming = 0 AND deleted = 0
+              AND NOT EXISTS (SELECT 1 FROM hosted_sandboxes WHERE runtime_account_id = ?1 AND sandbox_id = ?2)"),
+            id, sandbox_row)
     }
 
     pub fn update_sandbox_state(&self, id: Uuid, state: SandboxState) -> Result<(), StoreError> {

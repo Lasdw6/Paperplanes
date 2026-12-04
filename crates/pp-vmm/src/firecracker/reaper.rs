@@ -166,11 +166,17 @@ impl Firecracker {
                 }
                 machine.exited.store(true, Ordering::Release);
                 machine.removing.store(true, Ordering::Release);
-                tracing::warn!(sandbox = %id, instance = %machine.record.id, "Firecracker exited unexpectedly");
+                if !machine.lease_expired.load(Ordering::Acquire) {
+                    tracing::warn!(sandbox = %id, instance = %machine.record.id, "Firecracker exited unexpectedly");
+                }
             }
             id
         };
-        self.remove_locked(id, machine, true)?;
+        if machine.retain_disk.load(Ordering::Acquire) {
+            self.retire_locked(id, machine)?;
+        } else {
+            self.remove_locked(id, machine, true)?;
+        }
         Ok(false)
     }
 }

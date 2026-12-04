@@ -7,7 +7,7 @@ use uuid::Uuid;
 
 pub const CONTRACT_VERSION: &str = "runtime-hosted-v1";
 
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 pub enum DataOperation {
     #[serde(rename = "exec")]
     Exec,

@@ -7,6 +7,8 @@ rust-version.workspace = true
 
 [dependencies]
 axum.workspace = true
+base64 = "0.22"
+time = { version = "0.3", features = ["formatting", "parsing"] }
 http-body = "1"
 pp-api.workspace = true
 pp-guest.workspace = true

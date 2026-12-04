@@ -1,0 +1,363 @@
+use super::*;
+use axum::routing::put;
+use pp_api::hosted as wire;
+use runtime::{hosted::identifier, now_ms};
+
+pub struct HostedManagementCredentials {
+    pub lifecycle: RuntimeToken,
+    pub customer_delete: RuntimeToken,
+}
+
+pub struct HostedLifecycle {
+    pub standalone: Router,
+    pub management: Router,
+}
+
+#[derive(Clone)]
+struct HostedState {
+    app: AppState,
+    enrollment: Arc<HostedEnrollment>,
+    lifecycle: RuntimeToken,
+    customer_delete: RuntimeToken,
+}
+
+pub fn hosted_lifecycle(
+    store: Store,
+    standalone: RuntimeToken,
+    profiles: &[Profile],
+    node: Option<NodeClient>,
+    max_sandboxes: NonZeroU32,
+    enrollment: HostedEnrollment,
+    credentials: HostedManagementCredentials,
+) -> Result<HostedLifecycle, RuntimeError> {
+    if standalone.overlaps(&credentials.lifecycle)
+        || standalone.overlaps(&credentials.customer_delete)
+        || credentials.lifecycle.overlaps(&credentials.customer_delete)
+    {
+        return Err(RuntimeError::BadRequest(
+            "hosted management credentials must be distinct",
+        ));
+    }
+    let app = runtime_state(store, profiles, node, max_sandboxes)?;
+    app.runtime.pin_hosted(&enrollment)?;
+    let state = HostedState {
+        app: app.clone(),
+        enrollment: Arc::new(enrollment),
+        lifecycle: credentials.lifecycle,
+        customer_delete: credentials.customer_delete,
+    };
+    Ok(HostedLifecycle {
+        standalone: v0_router(app, standalone),
+        management: Router::new()
+            .route("/hosted/v1/sandboxes", post(create).patch(patch))
+            .route("/hosted/v1/create-status", post(status))
+            .route("/hosted/v1/sandboxes/get", post(get_sandbox))
+            .route("/hosted/v1/sandboxes/list", post(list))
+            .route("/hosted/v1/sandboxes/delete", post(delete))
+            .route("/hosted/v1/drain", put(drain))
+            .layer(DefaultBodyLimit::max(64 * 1024))
+            .with_state(state),
+    })
+}
+
+struct HostedFailure(StatusCode, &'static str, &'static str);
+
+impl HostedFailure {
+    fn invalid() -> Self {
+        Self(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "invalid hosted request",
+        )
+    }
+
+    fn denied() -> Self {
+        Self(
+            StatusCode::FORBIDDEN,
+            "policy_denied",
+            "hosted credential denied",
+        )
+    }
+
+    fn hidden() -> Self {
+        Self(StatusCode::NOT_FOUND, "not_found", "sandbox not found")
+    }
+}
+
+impl IntoResponse for HostedFailure {
+    fn into_response(self) -> Response {
+        (
+            self.0,
+            Json(wire::HostedError {
+                code: self.1.into(),
+                message: self.2.into(),
+            }),
+        )
+            .into_response()
+    }
+}
+
+impl From<HttpError> for HostedFailure {
+    fn from(error: HttpError) -> Self {
+        match error.api_error().code {
+            ErrorCode::BadRequest => Self::invalid(),
+            ErrorCode::NotFound => Self::hidden(),
+            ErrorCode::Conflict => Self(
+                StatusCode::CONFLICT,
+                "conflict",
+                "hosted operation conflicts with local state",
+            ),
+            _ => Self(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "service_unavailable",
+                "hosted result unavailable",
+            ),
+        }
+    }
+}
+
+type Payload<T> = Result<Json<T>, JsonRejection>;
+type HostedResponse<T> = Result<Json<T>, HostedFailure>;
+
+fn payload<T>(
+    token: &RuntimeToken,
+    headers: &HeaderMap,
+    input: Payload<T>,
+) -> Result<T, HostedFailure> {
+    if !token.permits_admin(headers) {
+        return Err(HostedFailure::denied());
+    }
+    input
+        .map(|Json(input)| input)
+        .map_err(|_| HostedFailure::invalid())
+}
+
+fn cap_budget(budget: &mut wire::Budget) -> Result<Instant, HostedFailure> {
+    if budget.remaining_ms == 0 || !(1..=9_007_199_254_740_991).contains(&budget.deadline_ms) {
+        return Err(HostedFailure::invalid());
+    }
+    let now = now_ms().map_err(HttpError::from)?;
+    budget.deadline_ms = budget
+        .deadline_ms
+        .min(now.saturating_add(budget.remaining_ms.into()));
+    Ok(Instant::now() + Duration::from_millis(budget.deadline_ms.saturating_sub(now)))
+}
+
+fn valid_target(target: &wire::Target) -> bool {
+    identifier(&target.account_id) && identifier(&target.host_id) && target.generation != 0
+}
+
+fn valid_attempt(attempt: &wire::Attempt) -> bool {
+    identifier(&attempt.account_id)
+        && identifier(&attempt.host_id)
+        && identifier(&attempt.attempt_key)
+        && identifier(&attempt.operation_id)
+}
+
+async fn create(
+    State(state): State<HostedState>,
+    headers: HeaderMap,
+    input: Payload<wire::Create>,
+) -> HostedResponse<wire::CreateOutcome> {
+    let mut request = payload(&state.lifecycle, &headers, input)?;
+    if !valid_attempt(&request.attempt)
+        || !identifier(&request.profile_id)
+        || !identifier(&request.profile_revision)
+    {
+        return Err(HostedFailure::invalid());
+    }
+    if !state
+        .enrollment
+        .owns(&request.attempt.account_id, &request.attempt.host_id)
+    {
+        return Err(HostedFailure::denied());
+    }
+    let deadline = cap_budget(&mut request.budget)?;
+    // Unlike the standalone create handler, a disconnected caller does not cancel
+    // this blocking worker. The durable attempt remains available for lookup.
+    Ok(Json(
+        state
+            .app
+            .mutate(move |runtime| runtime.hosted_create(&state.enrollment, request, deadline))
+            .await?,
+    ))
+}
+
+async fn status(
+    State(state): State<HostedState>,
+    headers: HeaderMap,
+    input: Payload<wire::CreateStatus>,
+) -> HostedResponse<wire::CreateOutcome> {
+    let request = payload(&state.lifecycle, &headers, input)?;
+    if !valid_attempt(&request.attempt) {
+        return Err(HostedFailure::invalid());
+    }
+    if !state
+        .enrollment
+        .owns(&request.attempt.account_id, &request.attempt.host_id)
+    {
+        return Ok(Json(wire::CreateOutcome::Unknown {
+            attempt: request.attempt,
+        }));
+    }
+    Ok(Json(
+        state
+            .app
+            .run(move |runtime| Ok(runtime.read_store()?.hosted_attempt(&request.attempt)?))
+            .await?,
+    ))
+}
+
+async fn get_sandbox(
+    State(state): State<HostedState>,
+    headers: HeaderMap,
+    input: Payload<wire::Get>,
+) -> HostedResponse<wire::Sandbox> {
+    let request = payload(&state.lifecycle, &headers, input)?;
+    if !valid_target(&request.target) {
+        return Err(HostedFailure::invalid());
+    }
+    if !state
+        .enrollment
+        .owns(&request.target.account_id, &request.target.host_id)
+    {
+        return Err(HostedFailure::hidden());
+    }
+    Ok(Json(
+        state
+            .app
+            .run(move |runtime| runtime.hosted_get(&request.target))
+            .await?,
+    ))
+}
+
+async fn list(
+    State(state): State<HostedState>,
+    headers: HeaderMap,
+    input: Payload<wire::List>,
+) -> HostedResponse<wire::InventoryPage> {
+    let request = payload(&state.lifecycle, &headers, input)?;
+    let cursor = request
+        .cursor
+        .as_deref()
+        .map(Uuid::parse_str)
+        .transpose()
+        .map_err(|_| HostedFailure::invalid())?
+        .unwrap_or_default();
+    if !identifier(&request.account_id)
+        || !identifier(&request.host_id)
+        || !(1..=100).contains(&request.limit)
+    {
+        return Err(HostedFailure::invalid());
+    }
+    if !state.enrollment.owns(&request.account_id, &request.host_id) {
+        return Err(HostedFailure::hidden());
+    }
+    Ok(Json(
+        state
+            .app
+            .run(move |runtime| {
+                let ids = runtime.read_store()?.hosted_ids(
+                    &request.account_id,
+                    &request.host_id,
+                    cursor,
+                    request.limit + 1,
+                )?;
+                let mut items = Vec::new();
+                for id in ids.iter().take(request.limit as usize) {
+                    match runtime.hosted_get(&state.enrollment.target(*id)) {
+                        Ok(item) => items.push(item),
+                        Err(RuntimeError::NotFound(_)) => {}
+                        Err(error) => return Err(error),
+                    }
+                }
+                let next_cursor = ids
+                    .get(request.limit as usize)
+                    .map(|_| ids[request.limit as usize - 1].to_string());
+                Ok(wire::InventoryPage { items, next_cursor })
+            })
+            .await?,
+    ))
+}
+
+async fn patch(
+    State(state): State<HostedState>,
+    headers: HeaderMap,
+    input: Payload<wire::Patch>,
+) -> HostedResponse<wire::PatchOutcome> {
+    let mut request = payload(&state.lifecycle, &headers, input)?;
+    if !valid_target(&request.target)
+        || !identifier(&request.mutation_id)
+        || request.expected_revision == 0
+        || (request.metadata.is_none() && request.expires_at.is_none())
+    {
+        return Err(HostedFailure::invalid());
+    }
+    if !state
+        .enrollment
+        .owns(&request.target.account_id, &request.target.host_id)
+    {
+        return Ok(Json(wire::PatchOutcome::Rejected {
+            mutation_id: request.mutation_id,
+            reason: "not_found".into(),
+        }));
+    }
+    cap_budget(&mut request.budget)?;
+    Ok(Json(
+        state
+            .app
+            .run(move |runtime| runtime.hosted_patch(request))
+            .await?,
+    ))
+}
+
+async fn delete(
+    State(state): State<HostedState>,
+    headers: HeaderMap,
+    input: Payload<wire::Delete>,
+) -> HostedResponse<wire::DeleteOutcome> {
+    let mut request = payload(&state.customer_delete, &headers, input)?;
+    if !valid_target(&request.target)
+        || !identifier(&request.operation_id)
+        || !identifier(&request.originating_key_id)
+    {
+        return Err(HostedFailure::invalid());
+    }
+    if !state
+        .enrollment
+        .owns(&request.target.account_id, &request.target.host_id)
+    {
+        return Ok(Json(wire::DeleteOutcome::Rejected {
+            operation_id: request.operation_id,
+            reason: "not_found".into(),
+        }));
+    }
+    cap_budget(&mut request.budget)?;
+    Ok(Json(
+        state
+            .app
+            .run(move |runtime| runtime.hosted_delete(request))
+            .await?,
+    ))
+}
+
+async fn drain(
+    State(state): State<HostedState>,
+    headers: HeaderMap,
+    input: Payload<wire::SetDrain>,
+) -> HostedResponse<wire::DrainState> {
+    let mut request = payload(&state.lifecycle, &headers, input)?;
+    if !identifier(&request.mutation_id) {
+        return Err(HostedFailure::invalid());
+    }
+    if !state.enrollment.owns(&request.account_id, &request.host_id) {
+        return Err(HostedFailure::denied());
+    }
+    cap_budget(&mut request.budget)?;
+    Ok(Json(
+        state
+            .app
+            .run(move |runtime| runtime.hosted_drain(request))
+            .await?,
+    ))
+}
