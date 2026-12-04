@@ -79,6 +79,7 @@ pub struct Health {
 #[serde(rename_all = "snake_case")]
 pub enum HealthStatus {
     Ok,
+    StorageUnavailable,
 }
 
 #[derive(Debug, Deserialize, Serialize, ToSchema)]
@@ -177,6 +178,7 @@ pub enum CapacityScope {
 #[serde(rename_all = "snake_case")]
 pub enum ErrorCode {
     SandboxDead,
+    StorageUnavailable,
     BadRequest,
     Unauthorized,
     Forbidden,

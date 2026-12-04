@@ -44,6 +44,24 @@ pub enum StoreError {
     Capacity(CapacityDetails),
 }
 
+impl StoreError {
+    pub fn storage_unavailable(&self) -> bool {
+        use rusqlite::ErrorCode;
+
+        matches!(self, Self::Io(_))
+            || matches!(
+                self,
+                Self::Sqlite(rusqlite::Error::SqliteFailure(error, _))
+                    if matches!(
+                        error.code,
+                        ErrorCode::SystemIoFailure | ErrorCode::ReadOnly | ErrorCode::DiskFull
+                            | ErrorCode::CannotOpen | ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase
+                            | ErrorCode::FileLockingProtocolFailed | ErrorCode::PermissionDenied
+                    )
+            )
+    }
+}
+
 pub enum Reservation {
     New,
     Existing(ExistingReservation),
@@ -103,22 +121,64 @@ pub struct Store {
 
 struct DatabaseFile {
     path: PathBuf,
-    _lock: File,
+    lock: File,
+    lock_path: PathBuf,
+    db_metadata: std::fs::Metadata,
+}
+
+impl DatabaseFile {
+    fn verify_identity(&self) -> Result<(), StoreError> {
+        let current = std::fs::metadata(&self.lock_path)?;
+        let held = self.lock.metadata()?;
+        let current_db = std::fs::metadata(&self.path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if (current.dev(), current.ino()) != (held.dev(), held.ino()) {
+                return Err(std::io::Error::other("SQLite state lock has been replaced").into());
+            }
+            if (current_db.dev(), current_db.ino())
+                != (self.db_metadata.dev(), self.db_metadata.ino())
+            {
+                return Err(
+                    std::io::Error::other("SQLite state database has been replaced").into(),
+                );
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = (current, held, current_db, &self.db_metadata);
+        Ok(())
+    }
 }
 
 impl Store {
     pub fn open(path: &Path, account_id: &str) -> Result<Self, StoreError> {
+        let path = std::path::absolute(path)?;
         let mut lock_path = path.as_os_str().to_os_string();
         lock_path.push(".lock");
+        let lock_path = PathBuf::from(lock_path);
         let lock = OpenOptions::new()
             .create(true)
             .truncate(false)
             .read(true)
             .write(true)
-            .open(lock_path)?;
+            .open(&lock_path)?;
         lock.try_lock().map_err(StoreError::Locked)?;
-        let path = std::path::absolute(path)?;
         let db = Connection::open(&path)?;
+        Self::configure_writer(&db)?;
+        Self::initialize(
+            db,
+            account_id,
+            Some(Arc::new(DatabaseFile {
+                db_metadata: std::fs::metadata(&path)?,
+                path,
+                lock,
+                lock_path,
+            })),
+        )
+    }
+
+    fn configure_writer(db: &Connection) -> Result<(), StoreError> {
         db.busy_timeout(BUSY_TIMEOUT)?;
         let journal: String =
             db.pragma_update_and_check(None, "journal_mode", "WAL", |row| row.get(0))?;
@@ -127,11 +187,33 @@ impl Store {
         }
         // A committed claim or readiness update must survive a host crash.
         db.pragma_update(None, "synchronous", "FULL")?;
-        Self::initialize(
-            db,
-            account_id,
-            Some(Arc::new(DatabaseFile { path, _lock: lock })),
-        )
+        Ok(())
+    }
+
+    /// Force a FULL-synchronous WAL commit even when there are no rows to update.
+    pub fn probe_write(&self) -> Result<(), StoreError> {
+        self.db
+            .pragma_update(None, "user_version", SCHEMA_VERSION)?;
+        Ok(())
+    }
+
+    /// Reopen after an I/O error without releasing the exclusive server lock or
+    /// creating a database if the state volume is missing.
+    pub fn reopen_writer(&self) -> Result<Option<Self>, StoreError> {
+        let Some(file) = &self.file else {
+            return Ok(None);
+        };
+        file.verify_identity()?;
+        let db = Connection::open_with_flags(&file.path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        let version = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        if version != SCHEMA_VERSION {
+            return Err(StoreError::UnsupportedVersion(version));
+        }
+        Self::configure_writer(&db)?;
+        let reopened = Self::initialize(db, &self.account_id, Some(Arc::clone(file)))?;
+        file.verify_identity()?;
+        reopened.probe_write()?;
+        Ok(Some(reopened))
     }
 
     pub fn in_memory(account_id: &str) -> Result<Self, StoreError> {
@@ -179,7 +261,9 @@ impl Store {
         let Some(file) = &self.file else {
             return Ok(None);
         };
+        file.verify_identity()?;
         let db = Connection::open_with_flags(&file.path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        file.verify_identity()?;
         db.busy_timeout(BUSY_TIMEOUT)?;
         Ok(Some(Self {
             db,
@@ -735,6 +819,43 @@ fn node_row(row: &Row<'_>) -> rusqlite::Result<Node> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn write_probe_detects_a_read_only_connection_and_reopens_under_the_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.sqlite3");
+        let store = Store::open(&path, "write-probe").unwrap();
+        store.db.pragma_update(None, "query_only", true).unwrap();
+        assert!(store.probe_write().unwrap_err().storage_unavailable());
+        let reopened = store.reopen_writer().unwrap().unwrap();
+        reopened.probe_write().unwrap();
+        assert!(matches!(
+            Store::open(&path, "other"),
+            Err(StoreError::Locked(_))
+        ));
+        assert!(
+            !StoreError::from(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+                None
+            ))
+            .storage_unavailable()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn writer_recovery_rejects_a_replaced_database_even_when_the_lock_is_held() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.sqlite3");
+        let replacement = dir.path().join("replacement.sqlite3");
+        let store = Store::open(&path, "state").unwrap();
+        drop(Store::open(&replacement, "state").unwrap());
+        std::fs::rename(&replacement, &path).unwrap();
+        let Err(error) = store.reopen_writer() else {
+            panic!("recovery opened a database that replaced the locked state");
+        };
+        assert!(error.to_string().contains("database has been replaced"));
+    }
 
     #[test]
     fn catalog_accepts_profiles_registered_with_legacy_admission_fields() {
