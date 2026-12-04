@@ -18,7 +18,7 @@ counter sampling stayed off. An idle node is the best case for burst credits.
 
 The Burst pool contained 100 paused clones. Node logs matched 100 warm adoptions and 0 pool
 misses to 100 traced creates. The proxy negotiated HTTP/2 for 100 traced successful creates
-across 1 TLS connections. It observed 99 creates after the first request on those connections.
+on one TLS connection. It reused that connection for 99 creates.
 
 [Burst host setup](compute-sdk-metal-2026-12-03-r9/raw/burst-environment.json) · [Spot interruption record](compute-sdk-metal-2026-12-03-r9/raw/spot-interruption.json)
 
@@ -44,26 +44,26 @@ Each wave waited for enough paused clones before issuing requests.
 
 ## Published ComputeSDK reference
 
-The comparison rows use ComputeSDK’s November 27, 2026 published results. Providers used
-different images, hardware, networks, and runner paths. Daytona may run DAX at 4 CPU / 8 GiB due
-to plan limits. Modal’s 8 vCPU are 4 physical cores.
+The provider rows use the ComputeSDK dashboards as displayed at 20:41 UTC on December 4,
+2026. Providers used different images, hardware, networks, and runner paths. Daytona may run
+DAX at 4 CPU / 8 GiB due to plan limits. Modal’s 8 vCPU are 4 physical cores.
 
 | Runtime | Burst p50 | Burst p95 | Burst p99 | Burst success | DAX total |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | Paperplanes round 9 | 0.356 s | 0.482 s | 0.492 s | 100/100 | 58.392 s |
-| Blaxel | 0.36 s | 0.40 s | 0.41 s | 100% | 60.21 s |
-| Daytona | 0.56 s | 0.74 s | 0.77 s | 100% | 81.25 s |
-| Modal | 0.64 s | 0.81 s | 0.86 s | 100% | 47.40 s |
-| E2B | 1.11 s | 1.40 s | 1.53 s | 100% | 91.72 s |
+| Blaxel | 0.37 s | 0.41 s | 0.41 s | 100% | Failed (6/7 phases) |
+| Daytona | 1.35 s | 1.68 s | 1.68 s | 100% | 42.56 s |
+| Modal | 0.66 s | 0.97 s | 0.98 s | 100% | 48.22 s |
+| E2B | 1.17 s | 1.51 s | 1.72 s | 100% | 77.42 s |
 
 [Published Burst](https://www.computesdk.com/benchmarks/sandboxes/burst-tti) · [Published DAX](https://www.computesdk.com/benchmarks/sandboxes/dax) · [Round 7](compute-sdk-metal-2026-12-03-r7.md)
 
 ## Teardown and spend
 
 The final inventory at 2026-12-04T20:37:56Z found zero active instances, EBS volumes, ENIs, and
-benchmark network or launch resources in us-east-1, us-east-2, and us-west-2. The run used 0.09
-metal hours and 0.09 runner hours. The estimated spend was $0.55 for compute and gp3 before
-other billing components. The total includes 0.18 metal hours across provisioning attempts.
+benchmark network or launch resources in us-east-1, us-east-2, and us-west-2. Round 9 used
+0.18 metal hours and an estimated $0.55 for compute and gp3 across three allocations. The pair
+that completed DAX and stress used 0.09 metal hours and 0.09 runner hours.
 
 [Before inventory](compute-sdk-metal-2026-12-03-r9/raw/aws-before.json) · [Final inventory](compute-sdk-metal-2026-12-03-r9/raw/aws-after.json) · [Estimated spend inputs](compute-sdk-metal-2026-12-03-r9/raw/estimated-spend.json)
 
