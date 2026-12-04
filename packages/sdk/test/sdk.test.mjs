@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import test from 'node:test';
+import { inspect } from 'node:util';
 import Ajv from 'ajv/dist/2020.js';
 import addFormats from 'ajv-formats';
-import { DpopKey, PaperplanesClient, PaperplanesError } from '@paperplanes/sdk';
+import { CreateHandle, CreateRecoveryError, DpopKey, PaperplanesClient, PaperplanesError } from '@paperplanes/sdk';
 import { paperplanes } from '@paperplanes/sdk/computesdk';
 import { CONTROL_ERROR_CODES, DATA_ERROR_CODES } from '../dist/errors.js';
 import { bytes, credential, fixture, json, jsonBody, keyPair, listen, proof, tlsFixture } from './helpers.mjs';
@@ -73,7 +74,7 @@ test('create retains its body and key after a lost reply and polls before replay
     return json(res, 201, { ...sandbox, data }, { ETag: '"1"', Location: `/v1/sandboxes/${id}`, 'Cache-Control': 'no-store' });
   });
   const client = new PaperplanesClient({
-    baseUrl: control.url + '/v1', apiKey: 'customer-key', runtimeOrigins: { [sandbox.data_origin]: {} },
+    allowInsecureLoopback: true, baseUrl: control.url + '/v1', apiKey: 'customer-key', runtimeOrigins: { [sandbox.data_origin]: {} },
   });
   t.after(() => client.close());
   const result = await client.createSandbox({ profile_id: 'agent', access: { operations: ['exec'] } });
@@ -122,8 +123,8 @@ test('inventory, strong revisions, typed failures and customer-scoped delete', a
     return json(res, 200, updated, { ETag: '"2"' });
   });
   const baseUrl = control.url + '/v1';
-  const client = new PaperplanesClient({ baseUrl, apiKey: 'reader' });
-  const deleteClient = new PaperplanesClient({ baseUrl, apiKey: 'delete-key' });
+  const client = new PaperplanesClient({ baseUrl, allowInsecureLoopback: true, apiKey: 'reader' });
+  const deleteClient = new PaperplanesClient({ baseUrl, allowInsecureLoopback: true, apiKey: 'delete-key' });
   t.after(() => Promise.all([client.close(), deleteClient.close()]));
   const got = await client.getSandbox(id);
   assert.deepEqual(got, { sandbox, etag: '"1"' });
@@ -152,7 +153,7 @@ test('terminal operation failures preserve structured codes and foreign polls st
       'Retry-After': '1',
     });
   });
-  const client = new PaperplanesClient({ baseUrl: control.url + '/v1', apiKey: 'reader' });
+  const client = new PaperplanesClient({ allowInsecureLoopback: true, baseUrl: control.url + '/v1', apiKey: 'reader' });
   t.after(() => client.close());
   await assert.rejects(client.createSandbox({ profile_id: 'invalid-location' }), { code: 'unexpected_response' });
   await assert.rejects(client.createSandbox({ profile_id: 'agent' }), error =>
@@ -251,10 +252,11 @@ test('ComputeSDK maps lifecycle and guest operations, with local renewal and no 
     return json(res, 200, observed, { ETag: '"1"' });
   });
   const client = new PaperplanesClient({
-    baseUrl: control.url + '/v1', apiKey: 'account-key', runtimeOrigins: { [data.url]: { ca: tls.cert } },
+    allowInsecureLoopback: true, baseUrl: control.url + '/v1', apiKey: 'account-key', runtimeOrigins: { [data.url]: { ca: tls.cert } },
   });
   t.after(() => client.close());
   const compute = paperplanes({ client, profileId: 'agent', profiles: { 'e2b-template': 'agent' } });
+  await assert.rejects(compute.instances.create({ image: 'e2b-template' }), /Map the requested ComputeSDK image/);
   const created = await compute.instances.create({ templateId: 'e2b-template', timeout: 5500 });
   assert.equal((await compute.instances.list())[0].instanceId, id);
   assert.equal(listing, 2);
@@ -264,7 +266,7 @@ test('ComputeSDK maps lifecycle and guest operations, with local renewal and no 
   await created.filesystem.writeFile('/tmp/fixture &?.txt', 'contents');
   assert.equal(await created.filesystem.readFile('/tmp/fixture &?.txt'), 'contents');
   const binding = client.runtimeFor(id).getBinding();
-  const reopened = client.openRuntime({ ...binding, key: DpopKey.fromPkcs8(binding.key.exportPkcs8()) });
+  const reopened = client.openRuntime({ ...binding, key: binding.key });
   await Promise.all([reopened.uploadFile('/tmp/binary', raw), created.runCommand('printf hello').then(result => assert.equal(result.stdout, 'hello'))]);
   assert.deepEqual(await reopened.downloadFile('/tmp/binary'), raw);
   assert.equal(challengeCount, 2);
@@ -288,7 +290,7 @@ test('async lease confirmation needs update scope only', async t => {
     assert.equal(req.url, '/v1/operations/op-update');
     return json(res, 200, { id: 'op-update', state: 'succeeded', resource_id: id });
   });
-  const client = new PaperplanesClient({ baseUrl: control.url + '/v1', apiKey: 'update-only' });
+  const client = new PaperplanesClient({ allowInsecureLoopback: true, baseUrl: control.url + '/v1', apiKey: 'update-only' });
   t.after(() => client.close());
   assert.deepEqual(await client.patchSandbox(id, { expires_at: '2026-12-03T19:00:00Z' }, { etag: '"1"' }), {
     state: 'confirmed', id,
@@ -315,7 +317,7 @@ test('control redirects and unpinned runtime destinations are rejected', async t
     return json(res, 201, { ...sandbox, data_origin: origin, data }, { ETag: '"1"' });
   });
   const client = new PaperplanesClient({
-    baseUrl: control.url + '/v1', apiKey: 'customer-key', runtimeOrigins: { [sandbox.data_origin]: {} },
+    allowInsecureLoopback: true, baseUrl: control.url + '/v1', apiKey: 'customer-key', runtimeOrigins: { [sandbox.data_origin]: {} },
   });
   t.after(() => client.close());
   await assert.rejects(client.getSandbox(id), { code: 'unexpected_response' });
@@ -329,12 +331,196 @@ test('control redirects and unpinned runtime destinations are rejected', async t
 test('retains the enrolled authority for DPoP when TLS normalizes a default port', async t => {
   const pinned = sandbox.data_origin;
   const enrolled = pinned + ':443';
-  const key = DpopKey.generate();
+  const key = await DpopKey.generate();
   const client = new PaperplanesClient({ apiKey: 'fixture', runtimeOrigins: { [pinned]: {} } });
   t.after(() => client.close());
   const runtime = client.openRuntime({ id, origin: enrolled, grantId: 'grant-1', key });
   assert.equal(runtime.getBinding().origin, enrolled);
   const htu = enrolled + `/data/v1/sandboxes/${id}/files`;
-  assert.equal(proof({ method: 'GET', headers: { dpop: key.proof('GET', htu, 'fixture-token') } },
+  assert.equal(proof({ method: 'GET', headers: { dpop: await key.proof('GET', htu, 'fixture-token') } },
     htu, new Set(), 'fixture-token'), key.thumbprint);
+});
+
+test('a timed-out create exposes the autogenerated request and signer for an exact retry', async t => {
+  const cancellation = new AbortController();
+  const seen = new Set();
+  const signer = keyPair();
+  const attempts = [];
+  const control = await listen(t, async (req, res) => {
+    const body = await jsonBody(req);
+    const jkt = proof(req, control.url + req.url, seen);
+    assert.equal(body.access.key_thumbprint, jkt);
+    attempts.push({ body, idempotencyKey: req.headers['idempotency-key'] });
+    if (attempts.length === 1) {
+      cancellation.abort(new DOMException('test timeout', 'TimeoutError'));
+      return req.socket.destroy();
+    }
+    const data = {
+      origin: sandbox.data_origin,
+      ...credential(signer.privateKey, { typ: 'pp-bootstrap+jwt', alg: 'ES256', kid: 'fixture' }, {
+        sub: id, cnf: { jkt }, grant_id: 'grant-1',
+      }),
+    };
+    return json(res, 201, { ...sandbox, data }, { ETag: '"1"' });
+  });
+  const client = new PaperplanesClient({
+    allowInsecureLoopback: true, baseUrl: control.url + '/v1', apiKey: 'customer-key',
+    runtimeOrigins: { [sandbox.data_origin]: {} },
+  });
+  t.after(() => client.close());
+
+  const input = { profile_id: 'agent', metadata: { pipeline: 'tests' }, access: { operations: ['exec'] } };
+  let handle;
+  await assert.rejects(client.createSandbox(input, { signal: cancellation.signal }), error => {
+    assert(error instanceof CreateRecoveryError);
+    assert.equal(error.options.transport, 'timeout');
+    handle = error.handle;
+    assert.equal(handle.operationId, undefined);
+    assert.equal(handle.idempotencyKey, attempts[0].idempotencyKey);
+    assert.equal(handle.key.thumbprint, attempts[0].body.access.key_thumbprint);
+    assert(!inspect(error, { showHidden: true }).includes(handle.idempotencyKey));
+    return true;
+  });
+  await assert.rejects(handle.key.exportPkcs8(), /without export enabled/);
+  input.metadata.pipeline = 'changed';
+  handle.request.metadata.pipeline = 'also changed';
+  const result = await client.resumeCreate(handle);
+  assert.equal(result.sandbox.id, id);
+  assert.deepEqual(attempts, [attempts[0], attempts[0]]);
+});
+
+test('ComputeSDK resumes the original operation and create replay with the same binding', async t => {
+  const seen = new Set();
+  const signer = keyPair();
+  const posts = [];
+  let polls = 0;
+  const control = await listen(t, async (req, res) => {
+    if (req.method === 'GET') {
+      assert.equal(req.url, '/v1/operations/op-create');
+      ++polls;
+      if (polls === 1) {
+        return json(res, 503, { error: { code: 'service_unavailable', message: 'fixture', request_id: 'req-poll' } });
+      }
+      return json(res, 200, complete);
+    }
+    const jkt = proof(req, control.url + req.url, seen);
+    const body = await jsonBody(req);
+    assert.equal(jkt, body.access.key_thumbprint);
+    posts.push({ body, idempotencyKey: req.headers['idempotency-key'] });
+    if (posts.length === 1) return json(res, 202, pending, { Location: '/v1/operations/op-create', 'Retry-After': '1' });
+    if (posts.length === 2) {
+      return json(res, 503, { error: { code: 'service_unavailable', message: 'fixture', request_id: 'req-replay' } });
+    }
+    const data = {
+      origin: sandbox.data_origin,
+      ...credential(signer.privateKey, { typ: 'pp-bootstrap+jwt', alg: 'ES256', kid: 'fixture' }, {
+        sub: id, cnf: { jkt }, grant_id: 'grant-1',
+      }),
+    };
+    return json(res, 201, { ...sandbox, data }, { ETag: '"1"' });
+  });
+  const client = new PaperplanesClient({
+    allowInsecureLoopback: true, baseUrl: control.url + '/v1', apiKey: 'customer-key',
+    runtimeOrigins: { [sandbox.data_origin]: {} },
+  });
+  t.after(() => client.close());
+  const compute = paperplanes({ client, profileId: 'agent' });
+  let handle;
+  const expectedFailure = error => {
+    assert(error instanceof CreateRecoveryError);
+    assert.equal(error.code, 'service_unavailable');
+    handle = error.handle;
+    assert.equal(handle.operationId, 'op-create');
+    assert.equal(handle.key.thumbprint, posts[0].body.access.key_thumbprint);
+    return true;
+  };
+  await assert.rejects(compute.instances.create(), expectedFailure);
+  await assert.rejects(compute.instances.create({ paperplanesCreate: handle }), expectedFailure);
+  const created = await compute.instances.create({ paperplanesCreate: handle });
+  assert.equal(created.instanceId, id);
+  assert.deepEqual(posts, [posts[0], posts[0], posts[0]]);
+  assert.equal(polls, 3);
+});
+
+test('a prepared create can be restored with an explicitly persisted signer', async t => {
+  const key = await DpopKey.generate({ extractable: true });
+  const options = { apiKey: 'fixture', runtimeOrigins: { [sandbox.data_origin]: {} } };
+  const client = new PaperplanesClient(options);
+  t.after(() => client.close());
+  const handle = await client.prepareCreate({ profile_id: 'agent', access: { operations: ['exec'] } }, { key });
+  const { key: original, ...saved } = handle.snapshot();
+  const pem = await original.exportPkcs8();
+  const restored = new CreateHandle({ ...JSON.parse(JSON.stringify(saved)), key: await DpopKey.fromPkcs8(pem) });
+  assert.equal(restored.key.thumbprint, handle.key.thumbprint);
+  assert.equal(restored.idempotencyKey, handle.idempotencyKey);
+  assert.deepEqual(restored.request, handle.request);
+  await assert.rejects(restored.key.exportPkcs8(), /without export enabled/);
+});
+
+test('HTTP and failed-operation errors keep echoed credentials out of diagnostics', async t => {
+  const secret = 'req-account-key-canary';
+  const control = await listen(t, async (req, res) => {
+    assert.equal(req.headers.authorization, `Bearer ${secret}`);
+    const echoed = { message: secret, request_id: secret };
+    if (req.url === '/v1/operations/op-create') {
+      return json(res, 200, { id: 'op-create', state: 'failed', error: { code: secret, ...echoed, details: { secret } } });
+    }
+    if (req.method === 'GET') {
+      return json(res, 503, {
+        error: { code: 'no_eligible_host', ...echoed, details: { scope: 'fleet', region: secret, profile_id: secret } },
+      });
+    }
+    await jsonBody(req);
+    return json(res, 202, pending, { Location: '/v1/operations/op-create', 'Retry-After': '1' });
+  });
+  const client = new PaperplanesClient({
+    allowInsecureLoopback: true, baseUrl: control.url + '/v1', apiKey: secret,
+  });
+  t.after(() => client.close());
+  const safe = value => {
+    assert(!inspect(value, { showHidden: true }).includes(secret));
+    assert(!JSON.stringify(value).includes(secret));
+  };
+  await assert.rejects(client.getSandbox(id), error => {
+    safe(error);
+    assert.equal(error.code, 'no_eligible_host');
+    assert.deepEqual(error.options.details, { scope: 'fleet' });
+    assert.equal(error.options.requestId, undefined);
+    return true;
+  });
+  const failed = await client.getOperation('op-create');
+  safe(failed);
+  assert.equal(failed.error.code, 'unexpected_response');
+  await assert.rejects(client.createSandbox({ profile_id: 'agent' }), error => {
+    safe(error);
+    assert.equal(error.code, 'unexpected_response');
+    return true;
+  });
+});
+
+test('both HTTPS pools verify TLS even when Node disables verification by default', async t => {
+  const tls = await tlsFixture(t);
+  const previous = process.env.NODE_TLS_REJECT_UNAUTHORIZED;
+  process.env.NODE_TLS_REJECT_UNAUTHORIZED = '0';
+  t.after(() => {
+    if (previous === undefined) delete process.env.NODE_TLS_REJECT_UNAUTHORIZED;
+    else process.env.NODE_TLS_REJECT_UNAUTHORIZED = previous;
+  });
+  let reached = false;
+  const start = () => listen(t, (_, res) => { reached = true; res.writeHead(204).end(); }, tls);
+  const control = await start();
+  const data = await start();
+  const client = new PaperplanesClient({
+    baseUrl: control.url + '/v1', apiKey: 'control-key', runtimeOrigins: { [data.url]: {} },
+  });
+  t.after(() => client.close());
+  const refused = error => error.code === 'transport_error' && error.options.transport === 'tls' && !error.cause;
+  await assert.rejects(client.getSandbox(id), refused);
+  const runtime = client.openRuntime({ id, origin: data.url, grantId: 'grant-1', key: await DpopKey.generate() });
+  await assert.rejects(runtime.renew(), refused);
+  assert.equal(reached, false);
+  assert.throws(() => new PaperplanesClient({ baseUrl: 'http://127.0.0.1:8080/v1', apiKey: 'fixture' }), /Expected an HTTPS origin/);
+  assert.throws(() => new PaperplanesClient({
+    baseUrl: 'http://example.invalid/v1', apiKey: 'fixture', allowInsecureLoopback: true,
+  }), /Expected an HTTPS origin/);
 });

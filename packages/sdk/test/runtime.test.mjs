@@ -161,30 +161,30 @@ test('hosted SDK uses the real runtime verifier and renews with the control serv
     }, { ETag: '"1"', 'Cache-Control': 'no-store', Location: `/v1/sandboxes/${id}` });
   });
   const options = {
-    baseUrl: control.url + '/v1', apiKey: 'test-account-key', runtimeOrigins: { [data.url]: { ca: tls.cert } },
+    allowInsecureLoopback: true, baseUrl: control.url + '/v1', apiKey: 'test-account-key', runtimeOrigins: { [data.url]: { ca: tls.cert } },
   };
   const client = new PaperplanesClient(options);
   t.after(() => client.close());
   const handle = await client.createSandbox({
     profile_id: 'agent', access: { operations },
-  }, { idempotencyKey: 'logical-create' });
+  }, { idempotencyKey: 'logical-create', key: await DpopKey.generate({ extractable: true }) });
   assert.equal(handle.sandbox.id, created.target.sandbox_id);
   // The fake VMM has no guest. A 503 from dispatch proves a real request passed
   // the runtime's bootstrap, DPoP, resource and scope checks.
   await assert.rejects(handle.runtime.exec({ argv: ['/bin/true'] }), { code: 'result_unavailable' });
 
   const binding = handle.runtime.getBinding();
-  const exported = binding.key.exportPkcs8();
+  const exported = await binding.key.exportPkcs8();
   await control.close();
   const reopenedClient = new PaperplanesClient(options);
   t.after(() => reopenedClient.close());
-  const reopened = reopenedClient.openRuntime({ ...binding, key: DpopKey.fromPkcs8(exported) });
+  const reopened = reopenedClient.openRuntime({ ...binding, key: await DpopKey.fromPkcs8(exported) });
   await reopened.renew();
   await assert.rejects(reopened.exec({ argv: ['/bin/true'] }), { code: 'result_unavailable' });
   await assert.rejects(reopened.uploadFile('/tmp/file &?.txt', new Uint8Array([0, 255])), { code: 'result_unavailable' });
   await assert.rejects(reopened.downloadFile('/tmp/file &?.txt'), { code: 'result_unavailable' });
   const wrongClient = new PaperplanesClient(options);
   t.after(() => wrongClient.close());
-  const wrongKey = wrongClient.openRuntime({ ...binding, key: DpopKey.generate() });
+  const wrongKey = wrongClient.openRuntime({ ...binding, key: await DpopKey.generate() });
   await assert.rejects(wrongKey.renew(), { code: 'invalid_dpop_proof' });
 });

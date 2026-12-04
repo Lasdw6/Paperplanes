@@ -114,7 +114,7 @@ export class RuntimeSandbox {
     const url = this.#url('sessions');
     const response = await this.#transport.send(url, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', DPoP: this.#binding.key.proof('POST', this.origin + url.pathname, undefined, nonce) },
+      headers: { 'Content-Type': 'application/json', DPoP: await this.#binding.key.proof('POST', this.origin + url.pathname, undefined, nonce) },
       body,
       signal,
     });
@@ -144,12 +144,12 @@ export class RuntimeSandbox {
         method, body, signal,
         headers: {
           Authorization: `DPoP ${token.value}`,
-          DPoP: this.#binding.key.proof(method, this.origin + url.pathname, token.value, nonce),
+          DPoP: await this.#binding.key.proof(method, this.origin + url.pathname, token.value, nonce),
           ...(contentType ? { 'Content-Type': contentType } : {}),
         },
       });
       if (response.ok) return response;
-      const error = await this.#transport.error(response);
+      const error = await this.#transport.error(response, token.value);
       const challenge = response.headers.get('dpop-nonce');
       if (response.status !== 401 || error.code !== 'use_dpop_nonce' || !challenge || nonce !== undefined) throw error;
       nonce = challenge;

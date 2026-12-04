@@ -1,18 +1,22 @@
 import { Pool, fetch, type RequestInit, type Response } from 'undici';
 import type { ConnectionOptions } from 'node:tls';
-import { CONTROL_ERROR_CODES, DATA_ERROR_CODES, PaperplanesError, type ErrorCode, type ErrorDetail } from './errors.js';
+import { decodeError, diagnostic, PaperplanesError, type Plane } from './errors.js';
 
 export type CertificateAuthority = ConnectionOptions['ca'];
-type Plane = 'control' | 'data';
 
-export function canonicalOrigin(value: string, plane: Plane): string {
-  const url = new URL(value);
+export function canonicalOrigin(value: string, plane: Plane, allowInsecureLoopback = false): string {
+  let url: URL;
+  try {
+    url = new URL(value);
+  } catch {
+    throw new TypeError('Expected an HTTPS origin');
+  }
   const loopback = ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname);
-  const allowed = url.protocol === 'https:' || (plane === 'control' && url.protocol === 'http:' && loopback);
+  const allowed = url.protocol === 'https:' || (plane === 'control' && allowInsecureLoopback && url.protocol === 'http:' && loopback);
   const exactOrigin = value === url.origin || value === url.origin + '/';
   const enrolledOrigin = plane === 'data' && /^https:\/\/[a-z0-9.-]+(?::[0-9]{1,5})?\/?$/.test(value);
   if (!allowed || url.username || url.password || (!exactOrigin && !enrolledOrigin)) {
-    throw new TypeError('Expected an HTTPS origin or a loopback HTTP control endpoint');
+    throw new TypeError('Expected an HTTPS origin');
   }
   return url.origin;
 }
@@ -30,7 +34,7 @@ export class Transport {
       connections: 32,
       pipelining: 1,
       allowH2: true,
-      connect: { ca },
+      connect: { ca, rejectUnauthorized: true },
     });
   }
 
@@ -47,9 +51,9 @@ export class Transport {
       }
       return response;
     } catch (cause) {
-      init.signal?.throwIfAborted();
-      if (cause instanceof PaperplanesError) throw cause;
-      throw new PaperplanesError('transport_error', 'Paperplanes request failed', { plane: this.plane, cause });
+      if (!init.signal?.aborted && cause instanceof PaperplanesError) throw cause;
+      const transport = init.signal?.aborted ? diagnostic(init.signal.reason) : diagnostic(cause);
+      throw new PaperplanesError('transport_error', 'Paperplanes request failed', { plane: this.plane, transport });
     }
   }
 
@@ -65,22 +69,16 @@ export class Transport {
     }
   }
 
-  async error(response: Response): Promise<PaperplanesError> {
-    const body = await response.json().catch(() => null) as { error?: Partial<ErrorDetail> } | Partial<ErrorDetail> | null;
-    const detail = this.plane === 'control' ? (body as { error?: Partial<ErrorDetail> } | null)?.error : body as Partial<ErrorDetail> | null;
-    const codes: readonly string[] = this.plane === 'control' ? CONTROL_ERROR_CODES : DATA_ERROR_CODES;
-    const known = typeof detail?.code === 'string' && codes.includes(detail.code);
-    return new PaperplanesError(
-      known ? detail.code as ErrorCode : 'unexpected_response',
-      known && typeof detail.message === 'string' ? detail.message : `Unexpected HTTP response (${response.status})`,
-      {
-        plane: this.plane,
-        status: response.status,
-        requestId: detail?.request_id,
-        details: detail?.details,
-        retryAfterMs: retryAfterMs(response),
-      },
-    );
+  async error(response: Response, secret?: string): Promise<PaperplanesError> {
+    const body = await response.json().catch(() => null) as { error?: unknown } | null;
+    const detail = decodeError(this.plane, this.plane === 'control' ? body?.error : body, secret);
+    return new PaperplanesError(detail.code, detail.message, {
+      plane: this.plane,
+      status: response.status,
+      requestId: detail.request_id,
+      details: detail.details,
+      retryAfterMs: retryAfterMs(response),
+    });
   }
 
   close(): Promise<void> {

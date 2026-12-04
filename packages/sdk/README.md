@@ -32,33 +32,32 @@ const client = new PaperplanesClient({
   runtimeOrigins: { 'https://sandboxes.example.com': {} },
 });
 
+const cleanup = new PaperplanesClient({
+  baseUrl,
+  apiKey: process.env.PAPERPLANES_DELETE_KEY!,
+});
+
 try {
   const { sandbox, runtime, etag } = await client.createSandbox({
     profile_id: 'agent',
     access: { operations: ['exec', 'files:read', 'files:write'] },
   });
-  if (!runtime) throw new Error('Expected direct runtime access');
 
-  console.log(await runtime.exec({ argv: ['/bin/sh', '-c', 'printf hello'] }));
-  await runtime.uploadFile('/tmp/hello.txt', Buffer.from('hello'));
-  console.log((await runtime.downloadFile('/tmp/hello.txt')).toString('utf8'));
-
-  await client.patchSandbox(sandbox.id, {
-    expires_at: new Date(Date.parse(sandbox.expires_at) + 60_000).toISOString(),
-  }, { etag });
-
-  // Explicit customer cleanup with a delete-scoped account key.
-  const cleanup = new PaperplanesClient({
-    baseUrl,
-    apiKey: process.env.PAPERPLANES_DELETE_KEY!,
-  });
   try {
-    await cleanup.deleteSandbox(sandbox.id);
+    if (!runtime) throw new Error('Expected direct runtime access');
+    console.log(await runtime.exec({ argv: ['/bin/sh', '-c', 'printf hello'] }));
+    await runtime.uploadFile('/tmp/hello.txt', Buffer.from('hello'));
+    console.log((await runtime.downloadFile('/tmp/hello.txt')).toString('utf8'));
+
+    await client.patchSandbox(sandbox.id, {
+      expires_at: new Date(Date.parse(sandbox.expires_at) + 60_000).toISOString(),
+    }, { etag });
   } finally {
-    await cleanup.close();
+    // Explicit customer cleanup with a delete-scoped account key.
+    await cleanup.deleteSandbox(sandbox.id);
   }
 } finally {
-  await client.close();
+  await Promise.all([client.close(), cleanup.close()]);
 }
 ```
 
@@ -71,24 +70,35 @@ re-read and decide whether to submit the change against the new revision.
 
 ## Retries and access during an outage
 
-The SDK generates one idempotency key per create and reuses it across a lost
-reply and operation polling. For durable create recovery, supply your own
-`idempotencyKey` and, for a data-bound create, a `DpopKey.generate()` result in
-the second argument. Persist both securely before create. Reuse the original
-input, idempotency key, binding key, and account-key lineage when reconciling an
-ambiguous outcome. Use `DpopKey.fromPkcs8()` to load an exported key.
+The SDK generates one idempotency key per create and retains it with the original
+request and DPoP key. If a dispatched create throws a `CreateRecoveryError`, use
+`client.resumeCreate(error.handle)` to reconcile that logical create. Provide a
+fresh signal if the previous request timed out or was cancelled. Use the same
+account-key lineage and control endpoint. When the operation ID is known, the SDK
+checks that operation before replaying the create. The handle is available
+through the error's getter and should be treated as a credential.
+
+The default DPoP signer is non-extractable. For recovery across processes,
+generate a signer with `await DpopKey.generate({ extractable: true })` and pass
+it to `client.prepareCreate(input, { key })`. Save the handle's `snapshot()`
+fields and the key's `await key.exportPkcs8()` in a secret store before calling
+`client.resumeCreate(handle)`. If recovery returns a newer handle with an
+operation ID, save that snapshot. Restore the binding with
+`await DpopKey.fromPkcs8(pem)`, construct a new `CreateHandle` with the saved
+fields and key, and resume it from the new process.
 
 The SDK renews direct credentials with the customer runtime as needed. To
-reconnect after a process restart during a control API outage, save the
-runtime's `getBinding()` fields and the key's `exportPkcs8()` in your secret
-store. Restore the key with `DpopKey.fromPkcs8()` and pass the restored binding
-to `client.openRuntime()`. The customer runtime enforces the existing lease
-and local revocations throughout. `client.exchangeAccess()` is available when
-the hosted API is reachable and your key has `sandboxes:connect` and the
-requested data scopes.
+reconnect during a control API outage, save the runtime's `getBinding()` fields
+alongside the original persisted key. After restarting, load the key and use
+`client.openRuntime()` with the restored binding. The customer runtime enforces
+the existing lease and local revocations throughout. `client.exchangeAccess()`
+is available when the hosted API is reachable and your key has
+`sandboxes:connect` and the requested data scopes.
 
 API failures throw `PaperplanesError` with a stable `code` and available
 request ID, HTTP status, retry interval, or operation ID under `options`.
+The SDK uses its own messages and limits the fields it copies from API errors.
+Keep the create handle and its snapshot out of logs.
 Guest exit codes are returned in the exec result. The runtime supports bounded
 commands and files up to 1 MiB at absolute guest paths.
 
@@ -102,7 +112,8 @@ npm install @paperplanes/sdk @computesdk/provider computesdk
 
 Keep your ComputeSDK instance calls and change the configured provider,
 base URL, and account key. Map existing E2B or Daytona template selectors to
-the corresponding enrolled profile.
+the corresponding enrolled profile. Pass the template selector in
+`templateId`.
 
 ```ts
 import { PaperplanesClient } from '@paperplanes/sdk';
@@ -134,6 +145,11 @@ try {
   await Promise.all([client.close(), deleteClient.close()]);
 }
 ```
+
+If ComputeSDK create returns a `CreateRecoveryError`, resume the same create with
+`compute.instances.create({ paperplanesCreate: error.handle })`. The referenced
+handle supplies the original profile, metadata, lease, idempotency key, and DPoP
+binding.
 
 ComputeSDK get and list can inspect sandboxes visible to the account key.
 Commands and file access require the original runtime binding. It is

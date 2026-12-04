@@ -1,6 +1,6 @@
 import { defineProvider } from '@computesdk/provider';
 import type { RunCommandOptions } from 'computesdk';
-import { PaperplanesClient, PaperplanesError, type DataOperation, type RuntimeSandbox } from './index.js';
+import { CreateHandle, PaperplanesClient, PaperplanesError, type DataOperation, type RuntimeSandbox } from './index.js';
 
 export interface PaperplanesProviderConfig {
   client: PaperplanesClient;
@@ -34,7 +34,7 @@ function absolute(path: string): string {
 
 async function filesystemCommand(sandbox: Instance, argv: string[]): Promise<string> {
   const result = await runtime(sandbox).exec({ argv });
-  if (result.exit_code !== 0) throw new Error(`Paperplanes guest command failed: ${result.stderr}`);
+  if (result.exit_code !== 0) throw new Error('Paperplanes guest filesystem command failed');
   return result.stdout;
 }
 
@@ -43,6 +43,14 @@ export const paperplanes = defineProvider<Instance, PaperplanesProviderConfig>({
   methods: {
     instances: {
       create: async (config, options) => {
+        if (options?.image !== undefined) {
+          throw new Error('Map the requested ComputeSDK image to an enrolled Paperplanes profile using templateId');
+        }
+        if (options?.paperplanesCreate !== undefined) {
+          if (!(options.paperplanesCreate instanceof CreateHandle)) throw new TypeError('Expected a Paperplanes create handle');
+          const { sandbox } = await config.client.resumeCreate(options.paperplanesCreate, { signal: options.signal });
+          return instance(config.client, sandbox.id);
+        }
         if (options?.snapshotId !== undefined || options?.envs !== undefined ||
             options?.volumes?.length || options?.directory !== undefined) {
           throw new Error('Paperplanes create does not support snapshot restore, launch environment, directory, or volume options');
