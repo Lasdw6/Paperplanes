@@ -84,6 +84,8 @@ python3 bench/density/cost.py r7iz.metal-16xl \
 
 Use `--ratio 1`, `--ratio 2` or `--ratio 4` for a measured ratio cap. If a sweep passes its final count, rerun with a higher test count or explicitly price the lower bound with `--allow-lower-bound`. For local NVMe and a 12-month setup amortization, use `python3 bench/density/cost.py AX102-1 "$HETZNER_IDLE_REPORT" --setup-months 12`. The traffic values in the AWS example are inputs, independent of the benchmark workload.
 
+For a sandbox filesystem on EC2 instance store, supply `--instance-store` and the matching price snapshot. The instance rate includes the local device. Price external persistence separately. Stopping, hibernating, or terminating that EC2 instance erases its instance-store volumes. Copy any retained sandbox disks to durable storage before those events. [EC2 instance-store lifetime](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/instance-store-lifetime.html)
+
 ## Managed sandbox list prices
 
 The list rates below were checked 2026-12-03. Hourly CPU and memory costs use the published billing dimensions. VM-hour examples use the full 2 vCPU / 2 GiB and 8 vCPU / 16 GiB allocations for the hour. The examples exclude plan fees, disk, egress, credits and standby discounts. Check the vendor's tier and size availability.

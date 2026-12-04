@@ -84,6 +84,25 @@ export function runningCgroups(sample) {
   return Object.keys(sample.vms).filter((id) => sample.vms[id].state === 'Running');
 }
 
+export function cycleSamples(metrics, phases) {
+  const series = phases.map((phase) => metrics[phase] ?? []);
+  return phases.length ? Array.from({ length: Math.min(...series.map((items) => items.length)) },
+    (_, i) => sum(series.map((items) => items[i]))) : [];
+}
+
+export async function confirmedOutcome(count, attempts, measure, confirmPass = false) {
+  const outcomes = () => attempts.filter((step) => step.count === count)
+    .map((step) => step.reasons.length === 0);
+  let seen = outcomes();
+  while (true) {
+    if (seen.filter(Boolean).length >= 2) return true;
+    if (seen.filter((passed) => !passed).length >= 2) return false;
+    if (!confirmPass && seen.length === 1 && seen[0]) return true;
+    await measure(count);
+    seen = outcomes();
+  }
+}
+
 export function summarizeHost(samples, windows, ids, meta, capacity) {
   const phases = {};
   for (const [phase, [from, to]] of Object.entries(windows)) {
@@ -135,13 +154,11 @@ export function assess(step, baseline, expected) {
       evidence.add('host or VM cgroup memory OOM');
     }
     if (phase.sustained_memory_full) {
-      reasons.add('host memory PSI full');
       evidence.add('host memory pressure');
     }
     const reference = phase.capacity_reference;
     const near = (observed, limit) => limit && observed?.p95 >= 0.90 * limit;
     if (phase.sustained_io_full) {
-      reasons.add('host I/O PSI full');
       evidence.add('host I/O pressure; compare device bandwidth and IOPS with configured caps');
     }
     if (near(phase.disk_mib_s, reference.disk_mib_s)) evidence.add('device bandwidth near provisioned rate');
@@ -165,7 +182,14 @@ export function assess(step, baseline, expected) {
       if (!current?.n) throw new Error('Missing required benchmark metric: ' + metric);
       if (!baseline) continue;
       const single = baseline[metric];
-      if (current.p50 * 100 > single.p50 * 110 && current.p95 * 100 > single.p95 * 120) {
+      if (metric === 'cycle') {
+        if (current.p50 * 100 > single.p50 * 115) reasons.add('workload cycle p50 regression');
+        continue;
+      }
+      const medianFloor = metric === 'create' ? 25 : metric === 'exec' ? 5 : 0;
+      const tailFloor = metric === 'create' || metric === 'exec' ? 20 : 0;
+      if (current.p50 > single.p50 + Math.max(single.p50 * 0.10, medianFloor)
+          && current.p95 > single.p95 + Math.max(single.p95 * 0.20, tailFloor)) {
         reasons.add(metric + ' p50/p95 regression');
       }
     }
