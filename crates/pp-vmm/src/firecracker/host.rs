@@ -708,6 +708,7 @@ pub fn check_capacity(
     Ok(())
 }
 
+#[cfg(test)]
 pub fn allocate_disk(file: &fs::File, bytes: u64) -> io::Result<()> {
     let len = i64::try_from(bytes).map_err(io::Error::other)?;
     let result = unsafe { libc::posix_fallocate(file.as_raw_fd(), 0, len) };

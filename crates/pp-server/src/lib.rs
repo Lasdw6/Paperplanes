@@ -36,7 +36,7 @@ use pp_guest::{FileData, MAX_FILE_BYTES, Reply, Request as GuestRequest};
 use pp_profile::Profile;
 use pp_store::Store;
 use pp_vmm::record_exec_phase;
-use runtime::{CreateOutcome, Runtime};
+use runtime::{CreateCancellation, CreateOutcome, Runtime};
 use serde::{Deserialize, de::DeserializeOwned};
 use std::{
     num::NonZeroU32,
@@ -50,6 +50,20 @@ struct AppState {
     runtime: Arc<Runtime>,
     guests: Arc<GuestSlots>,
     mutations: Arc<tokio::sync::Semaphore>,
+}
+
+struct CancelCreateOnDrop {
+    runtime: Arc<Runtime>,
+    signal: Option<Arc<CreateCancellation>>,
+}
+
+impl Drop for CancelCreateOnDrop {
+    fn drop(&mut self) {
+        if let Some(id) = self.signal.as_ref().and_then(|signal| signal.cancel()) {
+            let runtime = Arc::clone(&self.runtime);
+            tokio::task::spawn_blocking(move || runtime.cancel_node_create(id));
+        }
+    }
 }
 
 impl AppState {
@@ -109,12 +123,25 @@ impl AppState {
             let attempt = Arc::clone(&request);
             let attempt_key = key.clone();
             let mutation_started = Instant::now();
+            let signal = Arc::new(CreateCancellation::default());
+            let mut cancel = CancelCreateOnDrop {
+                runtime: Arc::clone(&self.runtime),
+                signal: Some(Arc::clone(&signal)),
+            };
             let outcome = self
                 .clone()
                 .mutate(move |runtime| {
-                    runtime.create(&attempt, attempt_key.as_deref(), started, mutation_started)
+                    runtime.create_with_cancellation(
+                        &attempt,
+                        attempt_key.as_deref(),
+                        started,
+                        mutation_started,
+                        &signal,
+                    )
                 })
-                .await?;
+                .await;
+            cancel.signal = None;
+            let outcome = outcome?;
             match outcome {
                 CreateOutcome::Ready(..) | CreateOutcome::Replay(_) => return Ok(outcome),
                 CreateOutcome::Pending(id) => {

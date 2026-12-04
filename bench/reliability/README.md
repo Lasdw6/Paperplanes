@@ -109,6 +109,12 @@ On a dedicated local runtime with the SQLite mount on a linear device-mapper tar
 python3 -B bench/reliability/test-sqlite-fault.py --mapper STATE_MAPPER --approve-faults --approve-delete-created
 ~~~
 
+For cancellation during host-side staging, use an additional cold workload profile named `staging` on the dedicated fixture. Put a `cp` shim first on the node service's PATH. When the target is a cold jail's `root/rootfs.ext4`, the shim should write partial output, publish its PID and the target path as two lines in an atomic marker, then `exec sleep 120`. Forward all other invocations to the real `cp`. The test closes the create connection while the helper is blocked and verifies that the helper was reaped, the pending reservation and physical resources cleared, and fresh work recovered.
+
+~~~sh
+python3 -B bench/reliability/test-staging-cancellation.py --marker /path/to/fixture-marker --approve-faults --approve-delete-created
+~~~
+
 ### Deployment adapters and clone initialization
 
 A fault entry can supply a `hook` array containing the executable and its arguments. The runner provides `PP_RELIABILITY_CONTEXT` as JSON with the run, scenario, hold time, API URL, old boot ID, storage path and durable marker IDs, physical instance IDs and digests. Runner bearer variables are withheld. Return one JSON object on stdout and diagnostics on stderr. A timed adapter returns `applied:true` and `active_from_ms` / `active_to_ms` in Unix milliseconds.

@@ -1,6 +1,6 @@
 use super::{
     Firecracker, GuestTiming, MAX_SLOTS, MEMORY, Machine, SnapshotFiles, VM_STATE,
-    WARM_PROFILE_SLOTS, driver_error, lock_error, retry, unix_time_ns,
+    WARM_PROFILE_SLOTS, driver_error, lock_error, lock_for_create, retry, unix_time_ns,
 };
 use crate::{CreateCheck, CreatePhase, MachineConfig, Snapshot, Vmm, VmmError};
 use pp_guest::{Reply, Request};
@@ -37,7 +37,7 @@ impl ProfileSlot {
         base: &Arc<Base>,
         check: CreateCheck<'_>,
     ) -> Result<Option<Arc<Machine>>, VmmError> {
-        let mut cache = self.cache.lock().map_err(lock_error)?;
+        let mut cache = lock_for_create(&self.cache, check).map_err(driver_error)?;
         while cache
             .base
             .as_ref()
@@ -193,7 +193,7 @@ impl WarmStarts {
         let lookup = CreatePhase::begin(id, "warm_lookup");
         let config = vmm.configure_warm_root(config.clone())?;
         let slot = self.slot(profile)?;
-        let mut cache = slot.cache.lock().map_err(lock_error)?;
+        let mut cache = lock_for_create(&slot.cache, check).map_err(driver_error)?;
         check.check()?;
         cache.last_launch_or_eviction = Some(Instant::now());
         let base = self.base(vmm, id, &config, &mut cache, prefetch_node(warmup), check)?;
@@ -207,7 +207,7 @@ impl WarmStarts {
             machine
         } else {
             CreatePhase::record(id, "warm_pool_miss", Duration::ZERO);
-            vmm.verify_snapshot(&base.directory, &base.snapshot)?;
+            vmm.verify_snapshot(&base.directory, &base.snapshot, check)?;
             check.check()?;
             let files = SnapshotFiles::Template(&base.directory, profile);
             match vmm.restore_at(id, &config, files, false, check) {
@@ -237,7 +237,7 @@ impl WarmStarts {
         }
         check.check()?;
         let replacement = {
-            let mut cache = slot.cache.lock().map_err(lock_error)?;
+            let mut cache = lock_for_create(&slot.cache, check).map_err(driver_error)?;
             if cache
                 .base
                 .as_ref()
@@ -257,7 +257,7 @@ impl WarmStarts {
 
         check.check()?;
         let _cold = CreatePhase::begin(id, "warm_cold_fallback");
-        let machine = vmm.allocate(id, &config, None, false, Some(profile))?;
+        let machine = vmm.allocate(id, &config, None, false, Some(profile), check)?;
         if let Err(error) = vmm.start_checked(id, check) {
             let _lifecycle = machine.lifecycle.lock().map_err(lock_error)?;
             return Err(vmm.failed_create_locked(id, &machine, io::Error::other(error)));
@@ -445,6 +445,7 @@ impl WarmStarts {
             return Ok(Arc::clone(base));
         }
         while let Some(&id) = cache.pool.last() {
+            check.check()?;
             vmm.delete(id)?;
             cache.pool.pop();
         }
@@ -453,7 +454,7 @@ impl WarmStarts {
         template.egress.allowlist.clear();
         // A request builds its temporary VM under the same ID as its reservation.
         // The clone can use that ID only after the template jail has been removed.
-        vmm.allocate(id, &template, None, true, None)?;
+        vmm.allocate(id, &template, None, true, None, check)?;
         let result = capture(vmm, id, &self.directory, prefetch_node, check).and_then(
             |(snapshot, recoverable_init)| {
                 let base = Arc::new(Base {
@@ -469,7 +470,7 @@ impl WarmStarts {
                     fs::set_permissions(path, fs::Permissions::from_mode(0o444))
                         .map_err(driver_error)?;
                 }
-                vmm.verify_snapshot(&base.directory, &base.snapshot)?;
+                vmm.verify_snapshot(&base.directory, &base.snapshot, check)?;
                 Ok(base)
             },
         );

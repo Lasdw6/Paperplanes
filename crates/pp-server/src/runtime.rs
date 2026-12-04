@@ -102,6 +102,63 @@ pub(crate) struct Runtime {
     storage: Arc<StorageHealth>,
 }
 
+#[derive(Default)]
+pub(crate) struct CreateCancellation(Mutex<CreateProgress>);
+
+#[derive(Default)]
+enum CreateProgress {
+    #[default]
+    Waiting,
+    Staging(Uuid),
+    Staged,
+    Cancelled,
+}
+
+impl CreateCancellation {
+    fn register(&self, id: Uuid) -> Result<(), RuntimeError> {
+        let mut progress = self.0.lock().map_err(|_| RuntimeError::Poisoned)?;
+        if matches!(*progress, CreateProgress::Cancelled) {
+            return Err(RuntimeError::Conflict("sandbox create was cancelled"));
+        }
+        *progress = CreateProgress::Staging(id);
+        Ok(())
+    }
+
+    fn check(&self) -> Result<(), RuntimeError> {
+        let progress = self.0.lock().map_err(|_| RuntimeError::Poisoned)?;
+        if matches!(*progress, CreateProgress::Cancelled) {
+            return Err(RuntimeError::Conflict("sandbox create was cancelled"));
+        }
+        Ok(())
+    }
+
+    fn complete_staging(&self) -> Result<(), RuntimeError> {
+        let mut progress = self.0.lock().map_err(|_| RuntimeError::Poisoned)?;
+        if !matches!(*progress, CreateProgress::Staging(_)) {
+            return Err(RuntimeError::Conflict("sandbox create was cancelled"));
+        }
+        // A subsequent disconnect leaves publication to the handler or the
+        // reconciliation sweep. Once readiness is committed a retry can publish.
+        *progress = CreateProgress::Staged;
+        Ok(())
+    }
+
+    pub(crate) fn cancel(&self) -> Option<Uuid> {
+        let mut progress = self.0.lock().ok()?;
+        match *progress {
+            CreateProgress::Staging(id) => {
+                *progress = CreateProgress::Cancelled;
+                Some(id)
+            }
+            CreateProgress::Waiting => {
+                *progress = CreateProgress::Cancelled;
+                None
+            }
+            CreateProgress::Staged | CreateProgress::Cancelled => None,
+        }
+    }
+}
+
 pub(crate) enum CreateOutcome {
     Ready(Sandbox, Arc<Mutex<()>>),
     Replay(Sandbox),
@@ -486,6 +543,7 @@ impl Runtime {
         Ok(lock)
     }
 
+    #[cfg(test)]
     pub(crate) fn create(
         &self,
         request: &CreateSandbox,
@@ -493,7 +551,35 @@ impl Runtime {
         started: Instant,
         mutation_started: Instant,
     ) -> Result<CreateOutcome, RuntimeError> {
+        self.create_with_cancellation(
+            request,
+            key,
+            started,
+            mutation_started,
+            &CreateCancellation::default(),
+        )
+    }
+
+    pub(crate) fn cancel_node_create(&self, id: Uuid) {
+        // The node fences registration and waits for the launch worker to exit.
+        // The worker that owns the SQLite reservation releases it after cleanup.
+        if let Backend::Node(_) = &self.backend
+            && let Err(error) = self.backend.delete(id)
+        {
+            tracing::warn!(sandbox = %id, %error, "could not forward create cancellation to the node");
+        }
+    }
+
+    pub(crate) fn create_with_cancellation(
+        &self,
+        request: &CreateSandbox,
+        key: Option<&str>,
+        started: Instant,
+        mutation_started: Instant,
+        cancellation: &CreateCancellation,
+    ) -> Result<CreateOutcome, RuntimeError> {
         self.storage.require_available()?;
+        cancellation.check()?;
         let mutate_wait = mutation_started.elapsed();
         if request.labels.contains_key(PROTECTED_LABEL) {
             return Err(RuntimeError::BadRequest(
@@ -563,10 +649,11 @@ impl Runtime {
             ReservationWriteResult::Ready => unreachable!("expected a reservation"),
         }
         drop(admission);
-        if let Err(error) = self
-            .storage
-            .require_available()
+        if let Err(error) = cancellation
+            .register(sandbox.id)
+            .and_then(|()| self.storage.require_available())
             .and_then(|()| self.start_vm(sandbox.id, profile.clone()))
+            .and_then(|()| cancellation.complete_staging())
             .and_then(|()| self.finish_reservation(sandbox.id))
         {
             let error = self.observe_store_error(error);
@@ -861,6 +948,26 @@ fn ensure_unprotected(sandbox: &Sandbox) -> Result<(), RuntimeError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn staging_completion_and_disconnect_choose_one_owner_for_cleanup() {
+        let id = Uuid::new_v4();
+        let before = CreateCancellation::default();
+        assert_eq!(before.cancel(), None);
+        assert!(before.register(id).is_err());
+
+        let during = CreateCancellation::default();
+        during.register(id).unwrap();
+        assert_eq!(during.cancel(), Some(id));
+        assert!(during.complete_staging().is_err());
+        assert_eq!(during.cancel(), None);
+
+        let after = CreateCancellation::default();
+        after.register(id).unwrap();
+        after.complete_staging().unwrap();
+        assert_eq!(after.cancel(), None);
+        assert!(after.check().is_ok());
+    }
 
     #[test]
     fn recovery_cannot_clear_a_concurrent_storage_failure() {

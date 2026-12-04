@@ -438,7 +438,7 @@ pub(crate) fn apply(
             };
             let started = match profile.start {
                 StartMode::Cold => {
-                    vmm.create(id, &config)?;
+                    vmm.create_checked(id, &config, check)?;
                     vmm.start_checked(id, check)
                 }
                 StartMode::Warm { warmup, .. } => {
