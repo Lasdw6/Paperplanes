@@ -2,7 +2,11 @@ import type { DpopKey } from './dpop.js';
 import { PaperplanesError } from './errors.js';
 import type { CreateSandbox } from './types.js';
 
+export const CREATE_REPLAY_WINDOW_MS = 24 * 60 * 60 * 1000;
+
 export interface CreateHandleState {
+  accountLocator: string;
+  preparedAt: number;
   baseUrl: string;
   idempotencyKey: string;
   request: CreateSandbox;
@@ -15,12 +19,15 @@ export class CreateHandle {
   readonly #state: Omit<CreateHandleState, 'request'>;
   readonly #request: string;
 
-  constructor({ request, baseUrl, idempotencyKey, key, operationId }: CreateHandleState) {
-    this.#state = { baseUrl, idempotencyKey, key, operationId };
+  constructor({ request, baseUrl, accountLocator, preparedAt, idempotencyKey, key, operationId }: CreateHandleState) {
+    this.#state = { baseUrl, accountLocator, preparedAt, idempotencyKey, key, operationId };
     this.#request = JSON.stringify(request);
   }
 
   get baseUrl(): string { return this.#state.baseUrl; }
+  get accountLocator(): string { return this.#state.accountLocator; }
+  get preparedAt(): number { return this.#state.preparedAt; }
+  get replayDeadline(): number { return this.preparedAt + CREATE_REPLAY_WINDOW_MS; }
   get idempotencyKey(): string { return this.#state.idempotencyKey; }
   get request(): CreateSandbox { return JSON.parse(this.#request) as CreateSandbox; }
   get key(): DpopKey | undefined { return this.#state.key; }

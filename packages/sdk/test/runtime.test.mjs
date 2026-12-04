@@ -10,7 +10,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { DpopKey, PaperplanesClient } from '@paperplanes/sdk';
-import { credential, json, jsonBody, jwt, keyPair, listen, proof, tlsFixture } from './helpers.mjs';
+import { accountKey, credential, json, jsonBody, jwt, keyPair, listen, proof, tlsFixture } from './helpers.mjs';
 
 const binary = process.env.PP_SDK_RUNTIME;
 assert(binary, 'Set PP_SDK_RUNTIME to the local paperplanes executable');
@@ -114,7 +114,7 @@ test('hosted SDK uses the real runtime verifier and renews with the control serv
   assert.equal((await runtime('signer-set', 'PUT', 'trust-admin', { ...enrollment, signed_set: signedSet })).version, 1);
 
   const seen = new Set();
-  const operationId = 'op-runtime';
+  const operationId = 'op_10000000-0000-4000-8000-000000000004';
   const attempt = { ...enrollment, operation_id: operationId, attempt_key: 'runtime-attempt' };
   const grantId = 'runtime-grant';
   const operations = ['exec', 'files:read', 'files:write'];
@@ -122,7 +122,7 @@ test('hosted SDK uses the real runtime verifier and renews with the control serv
   let created;
   let originalBody;
   const control = await listen(t, async (req, res) => {
-    assert.equal(req.headers.authorization, 'Bearer test-account-key');
+    assert.equal(req.headers.authorization, `Bearer ${accountKey('test-account-key')}`);
     if (req.method === 'GET') {
       assert.equal(req.url, `/v1/operations/${operationId}`);
       const outcome = await runtime('create-status', 'POST', 'lifecycle', { attempt });
@@ -161,7 +161,7 @@ test('hosted SDK uses the real runtime verifier and renews with the control serv
     }, { ETag: '"1"', 'Cache-Control': 'no-store', Location: `/v1/sandboxes/${id}` });
   });
   const options = {
-    allowInsecureLoopback: true, baseUrl: control.url + '/v1', apiKey: 'test-account-key', runtimeOrigins: { [data.url]: { ca: tls.cert } },
+    allowInsecureLoopback: true, baseUrl: control.url + '/v1', apiKey: accountKey('test-account-key'), runtimeOrigins: { [data.url]: { ca: tls.cert } },
   };
   const client = new PaperplanesClient(options);
   t.after(() => client.close());

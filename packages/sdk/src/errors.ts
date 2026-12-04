@@ -13,7 +13,9 @@ export const DATA_ERROR_CODES = [
 
 export type ControlErrorCode = typeof CONTROL_ERROR_CODES[number];
 export type DataErrorCode = typeof DATA_ERROR_CODES[number];
-export type ErrorCode = ControlErrorCode | DataErrorCode | 'unexpected_response' | 'transport_error';
+export type ErrorCode = ControlErrorCode | DataErrorCode | 'unexpected_response' | 'transport_error'
+  | 'create_replay_expired' | 'create_account_mismatch';
+export type Redactions = readonly (string | undefined)[];
 export type Plane = 'control' | 'data';
 
 const messages: Record<ControlErrorCode | DataErrorCode | 'unexpected_response', string> = {
@@ -82,21 +84,20 @@ function record(value: unknown): Record<string, unknown> {
   return typeof value === 'object' && value !== null ? value as Record<string, unknown> : {};
 }
 
-export function safeIdentifier(value: unknown, secret?: string): value is string {
-  return typeof value === 'string' && /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/.test(value) &&
-    !(secret && value.includes(secret)) && !/^pp_(?:live|test)_|^eyJ[A-Za-z0-9_-]+\./.test(value);
+export function safeErrorId(value: unknown, prefix: 'op' | 'req', redactions: Redactions): value is string {
+  if (typeof value !== 'string' || /pp_(?:live|test)_|eyJ[A-Za-z0-9_-]+\./i.test(value)) return false;
+  const id = /^(op|req)_[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.exec(value);
+  return id?.[1] === prefix && !redactions.some(secret => secret && value.toLowerCase().includes(secret.toLowerCase()));
 }
 
-export function decodeError(plane: Plane, value: unknown, secret?: string): ErrorDetail {
+export function decodeError(plane: Plane, value: unknown, redactions: Redactions = []): ErrorDetail {
   const detail = record(value);
   const codes: readonly string[] = plane === 'control' ? CONTROL_ERROR_CODES : DATA_ERROR_CODES;
   const code = typeof detail.code === 'string' && codes.includes(detail.code)
     ? detail.code as ErrorDetail['code'] : 'unexpected_response';
   const { scope, quota } = record(detail.details);
   const result: ErrorDetail = { code, message: messages[code] };
-  // Request IDs are opaque server values. Retain only recognizable request ID formats.
-  if (plane === 'control' && code !== 'unexpected_response' && safeIdentifier(detail.request_id, secret) &&
-      /^(?:req[-_][A-Za-z0-9_-]+|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})$/i.test(detail.request_id)) {
+  if (plane === 'control' && code !== 'unexpected_response' && safeErrorId(detail.request_id, 'req', redactions)) {
     result.request_id = detail.request_id;
   }
   if (code === 'account_quota_exceeded' && scope === 'account' && quotas.includes(quota as Quota)) {

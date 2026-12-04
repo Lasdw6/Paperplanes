@@ -1,6 +1,6 @@
 import { Pool, fetch, type RequestInit, type Response } from 'undici';
 import type { ConnectionOptions } from 'node:tls';
-import { decodeError, diagnostic, PaperplanesError, type Plane } from './errors.js';
+import { decodeError, diagnostic, PaperplanesError, type Plane, type Redactions } from './errors.js';
 
 export type CertificateAuthority = ConnectionOptions['ca'];
 
@@ -12,9 +12,9 @@ export function canonicalOrigin(value: string, plane: Plane, allowInsecureLoopba
     throw new TypeError('Expected an HTTPS origin');
   }
   const loopback = ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname);
-  const allowed = url.protocol === 'https:' || (plane === 'control' && allowInsecureLoopback && url.protocol === 'http:' && loopback);
+  const allowed = url.protocol === 'https:' || (plane === 'control' && allowInsecureLoopback === true && url.protocol === 'http:' && loopback);
   const exactOrigin = value === url.origin || value === url.origin + '/';
-  const enrolledOrigin = plane === 'data' && /^https:\/\/[a-z0-9.-]+(?::[0-9]{1,5})?\/?$/.test(value);
+  const enrolledOrigin = plane === 'data' && /^https:\/\/(?:[a-z0-9.-]+|\[[0-9a-f:.]+\])(?::[0-9]{1,5})?\/?$/.test(value);
   if (!allowed || url.username || url.password || (!exactOrigin && !enrolledOrigin)) {
     throw new TypeError('Expected an HTTPS origin');
   }
@@ -69,9 +69,9 @@ export class Transport {
     }
   }
 
-  async error(response: Response, secret?: string): Promise<PaperplanesError> {
+  async error(response: Response, redactions?: Redactions): Promise<PaperplanesError> {
     const body = await response.json().catch(() => null) as { error?: unknown } | null;
-    const detail = decodeError(this.plane, this.plane === 'control' ? body?.error : body, secret);
+    const detail = decodeError(this.plane, this.plane === 'control' ? body?.error : body, redactions);
     return new PaperplanesError(detail.code, detail.message, {
       plane: this.plane,
       status: response.status,

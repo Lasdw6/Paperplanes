@@ -101,3 +101,5 @@ export async function tlsFixture(t) {
   const [key, cert] = await Promise.all([readFile(keyPath), readFile(certPath)]);
   return { key, cert };
 }
+
+export const accountKey = (label, account = 'account-123') => `pp_live_${account}.${label}.fixture-secret`;

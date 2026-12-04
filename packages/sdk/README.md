@@ -74,9 +74,16 @@ The SDK generates one idempotency key per create and retains it with the origina
 request and DPoP key. If a dispatched create throws a `CreateRecoveryError`, use
 `client.resumeCreate(error.handle)` to reconcile that logical create. Provide a
 fresh signal if the previous request timed out or was cancelled. Use the same
-account-key lineage and control endpoint. When the operation ID is known, the SDK
-checks that operation before replaying the create. The handle is available
-through the error's getter and should be treated as a credential.
+account-key lineage and control endpoint. The SDK records the account locator
+from the account key and allows replay for 24 hours from handle preparation.
+When the operation ID is known, the SDK checks that operation before replaying
+the create. Treat the handle and its snapshot as credentials.
+
+An expired handle or one from a different account fails before replay.
+Use the original account to look up the known operation with `getOperation()`
+or the sandbox with `getSandbox()`. The v1 contract offers lookup by operation
+or sandbox ID. It has no replay-only create or lookup by idempotency key, so
+the SDK refuses a create replay after the guaranteed window.
 
 The default DPoP signer is non-extractable. For recovery across processes,
 generate a signer with `await DpopKey.generate({ extractable: true })` and pass

@@ -1,3 +1,4 @@
+import { addAbortListener } from 'node:events';
 import type { Response } from 'undici';
 import { DpopKey } from './dpop.js';
 import { Transport } from './transport.js';
@@ -86,17 +87,27 @@ export class RuntimeSandbox {
     return Buffer.from(await response.arrayBuffer());
   }
 
-  async renew(): Promise<void> {
-    await this.#renew();
+  async renew(options?: RequestOptions): Promise<void> {
+    await this.#renew(options?.signal);
   }
 
   #url(route: string): URL {
     return new URL(`/data/v1/sandboxes/${this.id}/${route}`, this.origin);
   }
 
-  #renew(): Promise<Token> {
-    this.#renewing ??= this.#renewOnce().finally(() => { this.#renewing = undefined; });
-    return this.#renewing;
+  async #renew(signal?: AbortSignal): Promise<Token> {
+    signal?.throwIfAborted();
+    const renewal = this.#renewing ??= this.#renewOnce().finally(() => { this.#renewing = undefined; });
+    if (!signal) return renewal;
+    let listener: ReturnType<typeof addAbortListener> | undefined;
+    try {
+      const aborted = new Promise<never>((_, reject) => {
+        listener = addAbortListener(signal, () => reject(signal.reason));
+      });
+      return await Promise.race([renewal, aborted]);
+    } finally {
+      listener?.[Symbol.dispose]();
+    }
   }
 
   async #renewOnce(): Promise<Token> {
@@ -135,7 +146,7 @@ export class RuntimeSandbox {
   ): Promise<Response> {
     const signal = options?.signal ?? AbortSignal.timeout(60_000);
     signal.throwIfAborted();
-    const token = this.#token && Date.now() < this.#token.renewAt ? this.#token : await this.#renew();
+    const token = this.#token && Date.now() < this.#token.renewAt ? this.#token : await this.#renew(signal);
     const url = this.#url(route);
     if (path !== undefined) url.searchParams.set('path', path);
     let nonce: string | undefined;
@@ -149,7 +160,7 @@ export class RuntimeSandbox {
         },
       });
       if (response.ok) return response;
-      const error = await this.#transport.error(response, token.value);
+      const error = await this.#transport.error(response, [token.value]);
       const challenge = response.headers.get('dpop-nonce');
       if (response.status !== 401 || error.code !== 'use_dpop_nonce' || !challenge || nonce !== undefined) throw error;
       nonce = challenge;

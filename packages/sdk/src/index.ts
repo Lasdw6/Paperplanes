@@ -3,7 +3,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import type { Response } from 'undici';
 import { CreateHandle, CreateRecoveryError } from './create.js';
 import { DpopKey } from './dpop.js';
-import { decodeError, diagnostic, PaperplanesError, safeIdentifier, type ErrorDetail } from './errors.js';
+import { decodeError, diagnostic, PaperplanesError, safeErrorId, type ErrorDetail, type Redactions } from './errors.js';
 import {
   RuntimeSandbox, readCredential, validIdentifier, validSandboxId, type DataCredential, type RuntimeBinding,
 } from './runtime.js';
@@ -55,16 +55,18 @@ type ControlRequest = {
   headers?: Record<string, string>;
   key?: DpopKey;
   signal: AbortSignal;
+  beforeSend?: () => void;
 };
 
 export class PaperplanesClient {
   readonly #control: Transport;
   readonly #baseUrl: URL;
   readonly #apiKey: string;
+  readonly #accountLocator?: string;
   readonly #timeoutMs: number;
   readonly #allowedOrigins = new Map<string, { ca?: CertificateAuthority }>();
   readonly #data = new Map<string, Transport>();
-  readonly #createKeys = new Map<string, Promise<DpopKey>>();
+  readonly #createAttempts = new Map<string, { preparedAt: number; key?: Promise<DpopKey> }>();
   readonly #runtimes = new Map<string, RuntimeSandbox>();
   #closed = false;
 
@@ -84,6 +86,7 @@ export class PaperplanesClient {
       throw new RangeError('timeoutMs must be between 1 and 2147483647');
     }
     this.#apiKey = options.apiKey;
+    this.#accountLocator = /^pp_live_([A-Za-z0-9_-]+)\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/.exec(this.#apiKey)?.[1];
     this.#control = new Transport(origin, 'control', options.ca);
   }
 
@@ -95,10 +98,23 @@ export class PaperplanesClient {
   async prepareCreate(input: CreateSandbox, options: Omit<CreateOptions, 'signal'> = {}): Promise<CreateHandle> {
     const idempotencyKey = options.idempotencyKey ?? randomUUID();
     this.#validateCreate(idempotencyKey, input);
+    if (!this.#accountLocator) throw new TypeError('Create requires an account API key with an account locator');
     // Capture caller-owned metadata and operations before generating the signer.
     const request = JSON.parse(JSON.stringify(input)) as CreateSandbox;
-    const key = request.access ? await this.#createKey(options) : undefined;
-    return new CreateHandle({ baseUrl: this.#baseUrl.href, idempotencyKey, request, key });
+    const attempt = this.#createAttempts.get(idempotencyKey) ?? { preparedAt: Date.now() };
+    if (options.idempotencyKey !== undefined) this.#createAttempts.set(idempotencyKey, attempt);
+    let key: DpopKey | undefined;
+    if (request.access) {
+      attempt.key ??= options.key ? Promise.resolve(options.key) : DpopKey.generate();
+      key = await attempt.key;
+      if (options.key && key.thumbprint !== options.key.thumbprint) {
+        throw new TypeError('Create replay requires the original client key');
+      }
+    }
+    return new CreateHandle({
+      baseUrl: this.#baseUrl.href, accountLocator: this.#accountLocator, preparedAt: attempt.preparedAt,
+      idempotencyKey, request, key,
+    });
   }
 
   /** Retry an existing logical create with its original request and proof binding. */
@@ -107,27 +123,33 @@ export class PaperplanesClient {
       throw new TypeError('The create handle belongs to a different control endpoint');
     }
     const { request: input, idempotencyKey, key, operationId } = handle.snapshot();
-    this.#validateCreate(idempotencyKey, input);
-    if (input.access && !key) throw new TypeError('Create recovery requires the original DPoP key');
-    const body = JSON.stringify({ ...input, access: input.access && { ...input.access, key_thumbprint: key!.thumbprint } });
-    const request: ControlRequest = {
-      method: 'POST', body, headers: { 'Idempotency-Key': idempotencyKey }, key, signal: this.#signal(options),
-    };
+    const signal = this.#signal(options);
+    const redactions = [this.#apiKey, idempotencyKey];
     let recovery = handle;
     try {
+      this.#assertReplay(handle);
+      this.#validateCreate(idempotencyKey, input);
+      if (input.access && !key) throw this.#control.invalid('Create recovery requires the original DPoP key');
+      const body = JSON.stringify({ ...input, access: input.access && { ...input.access, key_thumbprint: key!.thumbprint } });
+      const request: ControlRequest = {
+        method: 'POST', body, headers: { 'Idempotency-Key': idempotencyKey }, key, signal,
+        beforeSend: () => this.#assertReplay(handle),
+      };
       let operation: SuccessfulOperation | undefined;
-      if (operationId) operation = await this.#pollOperation(operationId, request.signal);
-      let response = await this.#sendCreate(request);
+      if (operationId) operation = await this.#pollOperation(operationId, signal, 0, undefined, redactions);
+      let response = await this.#sendCreate(request, handle);
       if (response.status === 202) {
-        const pending = await this.#pending(response);
+        const pending = await this.#pending(response, redactions);
         if (operationId && operationId !== pending) {
           throw this.#control.invalid('Create replay changed the operation ID', 202);
         }
         recovery = new CreateHandle({ ...handle.snapshot(), operationId: pending });
-        operation = await this.#pollOperation(pending, request.signal, retryAfterMs(response) ?? 1000);
-        response = await this.#sendCreate(request);
+        operation = await this.#pollOperation(pending, signal, retryAfterMs(response) ?? 1000, undefined, redactions);
+        response = await this.#sendCreate(request, handle);
       }
-      const { sandbox: value, etag } = await this.#version<Sandbox & { data?: DataCredential & { origin: string } }>(response, 201);
+      const { sandbox: value, etag } = await this.#version<Sandbox & { data?: DataCredential & { origin: string } }>(
+        response, 201, redactions,
+      );
       const { data, ...sandbox } = value;
       if (!validSandboxId(sandbox.id) || (operation && operation.resource_id !== sandbox.id)) {
         throw this.#control.invalid('Create returned an unexpected resource ID');
@@ -138,7 +160,7 @@ export class PaperplanesClient {
     } catch (error) {
       const failure = error instanceof PaperplanesError ? error : new PaperplanesError(
         'transport_error', 'Paperplanes could not confirm the create outcome',
-        { plane: 'control', transport: diagnostic(request.signal.aborted ? request.signal.reason : error) },
+        { plane: 'control', transport: diagnostic(signal.aborted ? signal.reason : error) },
       );
       throw new CreateRecoveryError(recovery, failure);
     }
@@ -222,17 +244,18 @@ export class PaperplanesClient {
     if (input.access && !this.#allowedOrigins.size) throw new TypeError('Pin a runtime origin before requesting data access');
   }
 
-  async #createKey({ idempotencyKey, key }: Omit<CreateOptions, 'signal'>): Promise<DpopKey> {
-    if (idempotencyKey === undefined) return key ?? DpopKey.generate();
-    const previous = this.#createKeys.get(idempotencyKey);
-    if (previous) {
-      const original = await previous;
-      if (key && original.thumbprint !== key.thumbprint) throw new TypeError('Create replay requires the original client key');
-      return original;
+  #assertReplay(handle: CreateHandle): void {
+    if (!this.#accountLocator || this.#accountLocator !== handle.accountLocator) {
+      throw new PaperplanesError('create_account_mismatch',
+        'This create handle belongs to a different or unknown account. Look up the operation or sandbox with the original account',
+        { plane: 'control' });
     }
-    const selected = key ? Promise.resolve(key) : DpopKey.generate();
-    this.#createKeys.set(idempotencyKey, selected);
-    return selected;
+    const now = Date.now();
+    if (!Number.isSafeInteger(handle.preparedAt) || handle.preparedAt > now || now >= handle.replayDeadline) {
+      throw new PaperplanesError('create_replay_expired',
+        'The guaranteed create replay window is unavailable. Look up the operation or sandbox instead of creating again',
+        { plane: 'control' });
+    }
   }
 
   #signal(options?: RequestOptions): AbortSignal {
@@ -245,8 +268,8 @@ export class PaperplanesClient {
     return `sandboxes/${id}`;
   }
 
-  #operationPath(id: string): string {
-    if (!safeIdentifier(id, this.#apiKey)) throw this.#control.invalid('Invalid operation ID');
+  #operationPath(id: string, redactions: Redactions = [this.#apiKey]): string {
+    if (!safeErrorId(id, 'op', redactions)) throw this.#control.invalid('Invalid operation ID');
     return `operations/${id}`;
   }
 
@@ -260,8 +283,8 @@ export class PaperplanesClient {
     return this.#control.json<Page<T>>(response);
   }
 
-  async #version<T extends Sandbox>(response: Response, expected: number): Promise<{ sandbox: T; etag: string }> {
-    await this.#expect(response, expected);
+  async #version<T extends Sandbox>(response: Response, expected: number, redactions?: Redactions): Promise<{ sandbox: T; etag: string }> {
+    await this.#expect(response, expected, redactions);
     const etag = response.headers.get('etag');
     if (!etag || !/^"[1-9][0-9]*"$/.test(etag)) {
       await response.body?.cancel();
@@ -270,49 +293,59 @@ export class PaperplanesClient {
     return { sandbox: await this.#control.json<T>(response), etag };
   }
 
-  async #expect(response: Response, status: number): Promise<void> {
+  async #expect(response: Response, status: number, redactions: Redactions = [this.#apiKey]): Promise<void> {
     if (response.status === status) return;
-    if (!response.ok) throw await this.#control.error(response, this.#apiKey);
+    if (!response.ok) throw await this.#control.error(response, redactions);
     await response.body?.cancel();
     throw this.#control.invalid(`Expected HTTP ${status}`, response.status);
   }
 
-  async #sendCreate(request: ControlRequest): Promise<Response> {
+  async #sendCreate(request: ControlRequest, handle: CreateHandle): Promise<Response> {
+    const send = () => {
+      this.#assertReplay(handle);
+      const replaySignal = AbortSignal.timeout(Math.max(0, handle.replayDeadline - Date.now()));
+      return this.#send('sandboxes', { ...request, signal: AbortSignal.any([request.signal, replaySignal]) });
+    };
     try {
-      return await this.#send('sandboxes', request);
+      return await send();
     } catch (error) {
+      this.#assertReplay(handle);
       if (!(error instanceof PaperplanesError) || error.options.transport !== 'connection' || request.signal.aborted) throw error;
-      return this.#send('sandboxes', request);
+      return send();
     }
   }
 
-  async #send(path: string, { method = 'GET', body, headers, key, signal }: ControlRequest): Promise<Response> {
+  async #send(path: string, { method = 'GET', body, headers, key, signal, beforeSend }: ControlRequest): Promise<Response> {
     if (this.#closed) throw new Error('Paperplanes client is closed');
     const url = new URL(path, this.#baseUrl);
-    const send = async (nonce?: string) => this.#control.send(url, {
-      method, body, signal,
-      headers: {
-        ...headers,
-        Authorization: `Bearer ${this.#apiKey}`,
-        ...(body === undefined ? {} : { 'Content-Type': 'application/json' }),
-        ...(key ? { DPoP: await key.proof(method, url.origin + url.pathname, undefined, nonce) } : {}),
-      },
-    });
+    const send = async (nonce?: string) => {
+      const proof = key ? await key.proof(method, url.origin + url.pathname, undefined, nonce) : undefined;
+      beforeSend?.();
+      return this.#control.send(url, {
+        method, body, signal,
+        headers: {
+          ...headers,
+          Authorization: `Bearer ${this.#apiKey}`,
+          ...(body === undefined ? {} : { 'Content-Type': 'application/json' }),
+          ...(proof ? { DPoP: proof } : {}),
+        },
+      });
+    };
     const response = await send();
     const nonce = response.headers.get('dpop-nonce');
     if (response.status !== 401 || !key || !nonce) return response;
-    const error = await this.#control.error(response, this.#apiKey);
+    const error = await this.#control.error(response, [this.#apiKey, headers?.['Idempotency-Key']]);
     if (error.code !== 'use_dpop_nonce') throw error;
     return send(nonce);
   }
 
-  async #operation(response: Response, id: string): Promise<Operation> {
-    await this.#expect(response, 200);
+  async #operation(response: Response, id: string, redactions: Redactions = [this.#apiKey]): Promise<Operation> {
+    await this.#expect(response, 200, redactions);
     const operation = await this.#control.json<Operation>(response);
     if (operation?.id !== id) throw this.#control.invalid('Unexpected operation response');
     switch (operation.state) {
       case 'failed':
-        return { id, state: 'failed', error: decodeError('control', operation.error, this.#apiKey) };
+        return { id, state: 'failed', error: decodeError('control', operation.error, redactions) };
       case 'pending':
       case 'reconciling':
         return { id, state: operation.state };
@@ -322,9 +355,9 @@ export class PaperplanesClient {
     throw this.#control.invalid('Unexpected operation response');
   }
 
-  async #pending(response: Response): Promise<string> {
+  async #pending(response: Response, redactions?: Redactions): Promise<string> {
     const pending = await this.#control.json<PendingOperation>(response);
-    const path = this.#operationPath(pending?.id);
+    const path = this.#operationPath(pending?.id, redactions);
     if (response.headers.get('location') !== `/v1/${path}` ||
         (pending.state !== 'pending' && pending.state !== 'reconciling')) {
       throw this.#control.invalid('Unexpected pending operation response', 202);
@@ -336,12 +369,14 @@ export class PaperplanesClient {
     return this.#pollOperation(await this.#pending(response), signal, retryAfterMs(response) ?? 1000, target);
   }
 
-  async #pollOperation(id: string, signal: AbortSignal, wait = 0, target?: string): Promise<SuccessfulOperation> {
-    const path = this.#operationPath(id);
+  async #pollOperation(
+    id: string, signal: AbortSignal, wait = 0, target?: string, redactions: Redactions = [this.#apiKey],
+  ): Promise<SuccessfulOperation> {
+    const path = this.#operationPath(id, redactions);
     for (;;) {
       if (wait) await delay(wait, undefined, { signal });
       const response = await this.#send(path, { signal });
-      const operation = await this.#operation(response, id);
+      const operation = await this.#operation(response, id, redactions);
       if (operation.state === 'failed') {
         const { code, message, request_id, details } = operation.error;
         throw new PaperplanesError(code, message, { plane: 'control', requestId: request_id, details, operationId: id });
