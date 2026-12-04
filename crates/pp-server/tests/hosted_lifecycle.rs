@@ -454,6 +454,7 @@ async fn retired_disks_keep_their_quota_until_authorized_deletion() {
     foreign.attempt.account_id = "other-account".into();
     let lookup = wire::CreateStatus {
         attempt: foreign.attempt.clone(),
+        fence_if_missing: false,
     };
     assert!(matches!(
         posted(&app, STATUS_PATH, MANAGEMENT, lookup).await,
@@ -552,6 +553,7 @@ async fn recovery_fences_an_unfinished_hosted_reservation() {
     let app = open(&db, 1).await.management;
     let status = wire::CreateStatus {
         attempt: create.attempt,
+        fence_if_missing: false,
     };
     assert!(matches!(
         posted(&app, STATUS_PATH, MANAGEMENT, status).await,
