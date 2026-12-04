@@ -1,0 +1,48 @@
+{
+  "complete_typechecks": 105,
+  "failures": [
+    {
+      "cycle": 1,
+      "evidence": [
+        "@opencode-ai/cli:typecheck:   signal: 'SIGKILL',"
+      ],
+      "exit": "guest exec exit 1, OOM 0: ",
+      "probes": {
+        "disk_after": {
+          "blocks_pct": 19,
+          "inodes_pct": 16,
+          "oom_kill": 1
+        },
+        "disk_before": {
+          "blocks_pct": 5,
+          "inodes_pct": 2,
+          "oom_kill": 0
+        }
+      },
+      "signal": "SIGKILL",
+      "slot": 2,
+      "trial": "density-3-attempt-2"
+    }
+  ],
+  "last_cycle_by_trial": {
+    "baseline-1": 5,
+    "baseline-2": 5,
+    "baseline-3": 5,
+    "baseline-4": 5,
+    "baseline-5": 5,
+    "density-2-attempt-1": 5,
+    "density-2-attempt-2": 5,
+    "density-3-attempt-1": 5,
+    "density-3-attempt-2": 2,
+    "density-4-attempt-1": 5,
+    "density-4-attempt-2": 5
+  },
+  "oom_increments": 1,
+  "paired_oom_probes": 105,
+  "peak_usage": {
+    "blocks_pct": 19,
+    "inodes_pct": 16
+  },
+  "remote_guest_trace_sha256": "0aca1c9bf069a7e8e30a9e033daab91105bf2190ab8536d72e059933de77e429",
+  "remote_host_trace_sha256": "0e74cc9ff1be48894ceb619428d78abe3cabe21dfc4bc1d2e6399a3e2387a992"
+}
