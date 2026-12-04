@@ -1,7 +1,7 @@
 //! SQLite persistence for the self-hosted runtime.
 
 mod hosted;
-pub use hosted::{HostedAdmission, HostedMutation, HostedReceipt, HostedRecord};
+pub use hosted::{HostedAdmission, HostedLimits, HostedMutation, HostedReceipt, HostedRecord};
 
 use pp_api::{
     CapacityDetails, CapacityScope, Node, NodeState, ProfileInfo, Sandbox, SandboxState, Template,

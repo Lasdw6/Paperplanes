@@ -15,6 +15,7 @@ CREATE TABLE hosted_attempts (
     fingerprint BLOB NOT NULL,
     runtime_account_id TEXT NOT NULL,
     sandbox_id BLOB UNIQUE,
+    disk_mib INTEGER NOT NULL CHECK (disk_mib >= 0),
     outcome TEXT NOT NULL,
     PRIMARY KEY (account_id, host_id, attempt_key),
     FOREIGN KEY (account_id, host_id) REFERENCES hosted_enrollment (account_id, host_id),
