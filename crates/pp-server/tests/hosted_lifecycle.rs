@@ -5,7 +5,7 @@ use axum::{
 };
 use pp_api::hosted::{self as wire, CreateOutcome, DeleteOutcome, PatchOutcome, RejectionReason};
 use pp_server::{HostedLifecycle, HostedManagementCredentials, RuntimeToken, hosted_lifecycle};
-use pp_store::{HostedAdmission, PreparedReservation, Store};
+use pp_store::{HostedAdmission, PreparedReservation, Store, StoreError};
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::{
@@ -19,9 +19,23 @@ const MANAGEMENT: &str = "test-lifecycle";
 const DELETE: &str = "test-customer-delete";
 const STANDALONE: &str = "test-standalone";
 
-fn open(path: &Path, max: u32) -> HostedLifecycle {
+async fn open_store(path: &Path) -> Store {
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            match Store::open(path, "local") {
+                Ok(store) => break store,
+                Err(StoreError::Locked(_)) => tokio::time::sleep(Duration::from_millis(10)).await,
+                Err(error) => panic!("could not open test store: {error}"),
+            }
+        }
+    })
+    .await
+    .expect("the previous runtime releases its store lock")
+}
+
+async fn open(path: &Path, max: u32) -> HostedLifecycle {
     hosted_lifecycle(
-        Store::open(path, "local").unwrap(),
+        open_store(path).await,
         RuntimeToken::new(STANDALONE).unwrap(),
         &pp_profile::built_in_profiles().unwrap(),
         None,
@@ -111,7 +125,7 @@ fn ready(outcome: CreateOutcome) -> wire::Sandbox {
 async fn lost_reply_duplicate_and_restart_keep_one_identity_and_fence_rejections() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("runtime.sqlite");
-    let routers = open(&db, 1);
+    let routers = open(&db, 1).await;
     let app = &routers.management;
     let mut create = fixture();
     let replay = create.clone();
@@ -155,7 +169,7 @@ async fn lost_reply_duplicate_and_restart_keep_one_identity_and_fence_rejections
     ));
 
     drop(routers);
-    let app = open(&db, 1).management;
+    let app = open(&db, 1).await.management;
     assert_eq!(
         ready(posted(&app, STATUS_PATH, MANAGEMENT, &status).await).target,
         original.target
@@ -189,7 +203,7 @@ async fn lost_reply_duplicate_and_restart_keep_one_identity_and_fence_rejections
 async fn lease_changes_expiry_and_scoped_deletes_replay_once() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("runtime.sqlite");
-    let routers = open(&db, 1);
+    let routers = open(&db, 1).await;
     let app = &routers.management;
     let mut create = fixture();
     create.timeout_seconds = Some(1);
@@ -303,11 +317,18 @@ async fn customer_delete_hides_a_protected_hosted_record() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("runtime.sqlite");
     let create = fixture();
-    let mut sandbox =
-        ready(posted(&open(&db, 1).management, CREATE_PATH, MANAGEMENT, &create).await);
+    let mut sandbox = ready(
+        posted(
+            &open(&db, 1).await.management,
+            CREATE_PATH,
+            MANAGEMENT,
+            &create,
+        )
+        .await,
+    );
     // Simulate a protected sandbox discovered in the local store. The hosted
     // patch route itself will never accept this label.
-    let mut store = Store::open(&db, "local").unwrap();
+    let mut store = open_store(&db).await;
     let target = sandbox.target.clone();
     let mut record = store.hosted_record(&target).unwrap().unwrap();
     sandbox.metadata.insert("ppr.ignore".into(), "false".into());
@@ -327,7 +348,7 @@ async fn customer_delete_hides_a_protected_hosted_record() {
         )
         .unwrap();
     drop(store);
-    let routers = open(&db, 1);
+    let routers = open(&db, 1).await;
     let delete = wire::Delete {
         target: target.clone(),
         budget: budget(),
@@ -349,10 +370,10 @@ async fn customer_delete_hides_a_protected_hosted_record() {
 async fn recovery_fences_an_unfinished_hosted_reservation() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("runtime.sqlite");
-    drop(open(&db, 1));
+    drop(open(&db, 1).await);
     let create = fixture();
     // Simulate a crash after reserving the key and slot, before the readiness commit.
-    let mut store = Store::open(&db, "local").unwrap();
+    let mut store = open_store(&db).await;
     let pending = PreparedReservation::new(&pp_api::Sandbox {
         id: uuid::Uuid::new_v4(),
         profile_id: "agent".into(),
@@ -370,7 +391,7 @@ async fn recovery_fences_an_unfinished_hosted_reservation() {
         HostedAdmission::Launch
     ));
     drop(store);
-    let app = open(&db, 1).management;
+    let app = open(&db, 1).await.management;
     let status = wire::CreateStatus {
         attempt: create.attempt,
     };
