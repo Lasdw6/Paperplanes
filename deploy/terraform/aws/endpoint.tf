@@ -16,6 +16,13 @@ resource "aws_route53_zone" "private" {
   }
 }
 
+data "aws_route53_zone" "existing_private" {
+  count        = var.deployment.endpoint.private_zone_id == null ? 0 : 1
+  name         = local.hostname
+  private_zone = true
+  vpc_id       = local.vpc_id
+}
+
 resource "aws_route53_record" "private" {
   count   = local.public ? 0 : 1
   zone_id = coalesce(var.deployment.endpoint.private_zone_id, one(aws_route53_zone.private[*].zone_id))
@@ -23,6 +30,13 @@ resource "aws_route53_record" "private" {
   type    = "A"
   ttl     = 60
   records = [aws_instance.host.private_ip]
+
+  lifecycle {
+    precondition {
+      condition     = var.deployment.endpoint.private_zone_id == null ? true : data.aws_route53_zone.existing_private[0].zone_id == var.deployment.endpoint.private_zone_id
+      error_message = "The supplied private zone must match the endpoint hostname and be associated with the host VPC."
+    }
+  }
 }
 
 resource "aws_security_group" "public" {

@@ -7,6 +7,12 @@ mock_provider "aws" {
     }
   }
 
+  mock_data "aws_route53_zone" {
+    defaults = {
+      zone_id = "ZPRIVATE1"
+    }
+  }
+
   mock_data "aws_subnet" {
     defaults = {
       vpc_id            = "vpc-0123456789abcdef0"
@@ -22,7 +28,7 @@ variables {
     region         = "us-east-2"
     ami_id         = "ami-0123456789abcdef0"
     ssh_public_key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGbNm9sYk6spqwGe5/J0KLGK1QmRSOKJ7TEBC6P6SfoC"
-    endpoint       = { mode = "private", hostname = "runtime.example.com" }
+    endpoint       = { mode = "private", hostname = "runtime.example.com", private_zone_id = "ZPRIVATE1" }
     existing_network = {
       vpc_id         = "vpc-0123456789abcdef0"
       host_subnet_id = "subnet-0123456789abcdef0"
@@ -50,5 +56,9 @@ run "existing_private_network" {
   assert {
     condition     = aws_instance.host.subnet_id == "subnet-0123456789abcdef0" && one(aws_vpc_security_group_ingress_rule.host_private).cidr_ipv4 == "10.84.0.0/16"
     error_message = "Private mode must use the existing host subnet and VPC CIDR."
+  }
+  assert {
+    condition     = length(aws_route53_zone.private) == 0 && one(aws_route53_record.private).zone_id == "ZPRIVATE1"
+    error_message = "The host record must use the existing private zone associated with the host VPC."
   }
 }

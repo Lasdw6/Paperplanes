@@ -15,6 +15,8 @@ def policies(deployment):
     zone = endpoint.get("public_zone_id" if public else "private_zone_id")
     if not (isinstance(zone, str) and re.fullmatch(r"Z[A-Z0-9]+", zone)):
         raise ValueError("The scoped runner requires the DNS zone ID. Pre-create and associate the zone for private mode.")
+    if not public and not deployment.get("existing_network"):
+        raise ValueError("Use the VPC associated with the private zone as existing_network.")
     fields = (
         (name, r"[a-z][a-z0-9-]{1,21}[a-z0-9]"), (account, r"[0-9]{12}"),
         (region, r"[a-z0-9-]+"), (state["region"], r"[a-z0-9-]+"),
@@ -57,7 +59,7 @@ def policies(deployment):
     allow(runner, ["dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:DeleteItem"], table,
           {"ForAllValues:StringEquals": {"dynamodb:LeadingKeys": [lock, f"{lock}-md5"]},
            "Null": {"dynamodb:LeadingKeys": "false"}})
-    allow(runner, ["route53:GetHostedZone", "route53:ListResourceRecordSets"], zone_arn)
+    allow(runner, ["route53:GetHostedZone", "route53:ListResourceRecordSets", "route53:ListTagsForResource"], zone_arn)
     allow(runner, ["route53:GetChange", "route53:ListHostedZones"], "*")
     for record_type, name_pattern in (("A", endpoint["hostname"]), ("CNAME", f"_*.{endpoint['hostname']}")):
         if record_type == "CNAME" and not public:

@@ -21,6 +21,12 @@ else
     systemctl enable --now amazon-ssm-agent.service
 fi
 
+if jq -e '.spot_log_group != null' "$config" >/dev/null; then
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends awscli
+    systemctl daemon-reload
+    systemctl enable --now paperplanes-spot.timer
+fi
+
 if ! mountpoint -q "$mountpoint"; then
     disk=
     # Nitro enumerates disks in arbitrary order. Match the EBS mapping, not the Linux name.
@@ -99,9 +105,4 @@ paperplanes server --help | grep -F -- --hosted-config >/dev/null
 install -m 0755 "$stage/pilot-linux-x86_64/pilot" /usr/local/bin/pilot
 rm -f /etc/nginx/sites-enabled/default
 systemctl disable --now nginx
-if jq -e '.spot_log_group != null' "$config" >/dev/null; then
-    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends awscli
-    systemctl daemon-reload
-    systemctl enable --now paperplanes-spot.timer
-fi
 touch "$credentials/ready"

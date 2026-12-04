@@ -66,8 +66,8 @@ access covers the state lock and checksum keys. Route 53 writes cover the
 configured zone and hostname records. Account-wide service-linked roles for
 Spot or the ALB must already exist when using this scoped role.
 
-For private guided deployments, the foothold provisions the private DNS zone
-and associates it with the selected VPC. Pass its ID as
+For private guided deployments, the foothold provisions a private zone named
+for the exact data hostname and associates it with the selected VPC. Pass its ID as
 `endpoint.private_zone_id` and set `existing_network` to that VPC. The
 scoped runner manages the host record in that specific zone. In the manual
 fallback, Terraform can still create both the VPC and its private zone.

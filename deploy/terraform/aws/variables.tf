@@ -73,10 +73,12 @@ variable "deployment" {
       can(regex("^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\\.)+[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$", var.deployment.endpoint.hostname)) &&
       (var.deployment.endpoint.mode == "public" ?
         can(regex("^Z[A-Z0-9]+$", var.deployment.endpoint.public_zone_id)) && var.deployment.endpoint.private_zone_id == null :
-        var.deployment.endpoint.public_zone_id == null && (var.deployment.endpoint.private_zone_id == null || can(regex("^Z[A-Z0-9]+$", var.deployment.endpoint.private_zone_id)))
+        var.deployment.endpoint.public_zone_id == null && (var.deployment.endpoint.private_zone_id == null || (
+          var.deployment.existing_network != null && can(regex("^Z[A-Z0-9]+$", var.deployment.endpoint.private_zone_id))
+        ))
       )
     )
-    error_message = "Use a lowercase DNS hostname and supply a public Route 53 zone ID only in public mode."
+    error_message = "Use a lowercase DNS hostname, a public zone ID in public mode, or an optional private zone ID with an existing VPC in private mode."
   }
 
   validation {

@@ -22,6 +22,7 @@ def check_policy(deployment):
     deployment["state"]["dynamodb_table"] = "fixture-locks"
     name, account = deployment["name"], deployment["account_id"]
     deployment["endpoint"]["private_zone_id"] = "ZPRIVATE1"
+    deployment["existing_network"] = {"vpc_id": "vpc-01234", "host_subnet_id": "subnet-01234"}
     deployment["runtime_permissions_boundary_arn"] = f"arn:aws:iam::{account}:policy/{name}-runtime-boundary"
     rendered = policies(deployment)
     statement = rendered["provisioner"]["Statement"]
@@ -105,6 +106,7 @@ if __name__ == "__main__":
     public = deepcopy(case)
     public["endpoint"] = {"mode": "public", "hostname": "runtime.example.com", "public_zone_id": "ZPUBLIC1"}
     public["purchase"] = "spot"
+    del public["existing_network"]
     assert len(json.dumps(policies(public)["provisioner"], separators=(",", ":"))) <= 10240
     with tempfile.TemporaryDirectory() as temp:
         check_receipt(case, Path(temp))
