@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { execFileSync, spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { copyFileSync, createReadStream, mkdirSync, readFileSync, writeFileSync, openSync, closeSync, realpathSync } from 'node:fs';
+import { appendFileSync, copyFileSync, createReadStream, mkdirSync, readFileSync, writeFileSync, openSync, closeSync, realpathSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { setTimeout as sleep } from 'node:timers/promises';
@@ -17,6 +17,7 @@ const { positionals: [tier], values: options } = parseArgs({
     out: { type: 'string' }, profile: { type: 'string' },
     'baseline-trials': { type: 'string', default: '20' }, counts: { type: 'string' }, 'hold-seconds': { type: 'string', default: '300' },
     'disk-mib-s': { type: 'string' }, 'disk-iops': { type: 'string' },
+    'large-diagnostics': { type: 'boolean' },
     uplink: { type: 'string' }, 'uplink-mbit-s': { type: 'string' },
     'approve-delete-created': { type: 'boolean' },
     'cleanup-run': { type: 'string' }, resume: { type: 'string' }, help: { type: 'boolean', short: 'h' },
@@ -28,6 +29,8 @@ if (options.help) {
   process.exit(0);
 }
 const workout = workloads[tier];
+const largeDiagnostics = options['large-diagnostics'];
+if (largeDiagnostics && tier !== 'large') throw new Error('--large-diagnostics requires the large tier');
 const { PP_BENCH_URL: url, PP_BENCH_OPERATE_TOKEN: operate, PP_BENCH_ADMIN_TOKEN: admin } = process.env;
 if (!url || !operate || !admin || !options['approve-delete-created']) {
   throw new Error('Supply PP_BENCH_URL, the operate and admin bearers, and human approval via --approve-delete-created.');
@@ -51,7 +54,7 @@ const assertRunning = () => {
   if (interrupted) throw new Error('Interrupted by operator');
 };
 
-async function request(method, path = '', body, timeout = 60_000, key) {
+async function request(method, path = '', body, timeout = 60_000, key, format = 'json') {
   const binary = Buffer.isBuffer(body);
   const response = await client.request('/v0/sandboxes' + path, {
     method,
@@ -67,6 +70,7 @@ async function request(method, path = '', body, timeout = 60_000, key) {
     await response.body?.cancel();
     return null;
   }
+  if (response.ok && format === 'bytes') return Buffer.from(await response.arrayBuffer());
   const data = await response.json().catch((error) => {
     if (response.ok) throw error;
     return {};
@@ -190,6 +194,71 @@ async function exec(vm, stage, argv, timeout = 300_000) {
   return result.stdout.trim();
 }
 
+const diagnosticDir = '/dev/shm/pp-density-diagnostics';
+const diskProbe = ['/bin/bash', '-euc', String.raw`
+  cd /tmp/pp-density/repo
+  df -hP . /tmp
+  df -iP . /tmp
+  awk '$1 == "oom_kill" {print}' /proc/vmstat
+  for path in .git node_modules .turbo ../bun-cache "$HOME/.cache/turbo"; do
+    if test -e "$path"; then stat -c '%n %i %s' "$path"; fi
+  done
+`];
+
+function logGuestDiagnostic(vm, trial, cycle, event) {
+  appendFileSync(join(options.out, 'guest.jsonl'), JSON.stringify({
+    trial, slot: vm.slot, sandbox_id: vm.id, cycle, unix_ms: Date.now(), ...event,
+  }) + '\n');
+}
+
+async function readGuestFile(vm, path) {
+  return request('GET', '/' + vm.id + '/files?path=' + encodeURIComponent(path),
+    undefined, 60_000, undefined, 'bytes');
+}
+
+async function readTypecheckLog(vm, name) {
+  const path = `${diagnosticDir}/${name}`;
+  const length = Number(await exec(vm, null, ['/usr/bin/stat', '-c', '%s', path], 10_000));
+  if (!Number.isSafeInteger(length) || length < 0) throw new Error('Invalid typecheck log size');
+  const chunkSize = 512 * 1024;
+  const chunk = `${diagnosticDir}/chunk`;
+  const chunks = [];
+  for (let offset = 0; offset < length; offset += chunkSize) {
+    let readPath = path;
+    if (length > chunkSize) {
+      await exec(vm, null, ['/bin/dd', `if=${path}`, `of=${chunk}`, `bs=${chunkSize}`,
+        `skip=${offset / chunkSize}`, 'count=1', 'status=none'], 30_000);
+      readPath = chunk;
+    }
+    chunks.push(await readGuestFile(vm, readPath));
+  }
+  const output = Buffer.concat(chunks);
+  if (output.length !== length) throw new Error('Incomplete typecheck log');
+  return output.toString('utf8');
+}
+
+async function diagnosticTypecheck(vm, trial, cycle, argv) {
+  const run = ['/bin/bash', '-euc',
+    'directory=$1; shift; exec "$@" >"$directory/stdout" 2>"$directory/stderr"',
+    'density-typecheck', diagnosticDir, ...argv];
+  let failure;
+  try {
+    await exec(vm, 'typecheck', run);
+  } catch (error) {
+    failure = error;
+  }
+  try {
+    const stdout = await readTypecheckLog(vm, 'stdout');
+    const stderr = await readTypecheckLog(vm, 'stderr');
+    logGuestDiagnostic(vm, trial, cycle, { kind: 'typecheck', stdout, stderr,
+      ...(failure && { failure: String(failure.message) }) });
+  } catch (error) {
+    logGuestDiagnostic(vm, trial, cycle, { kind: 'typecheck_log_error', failure: String(error.message) });
+    throw failure ?? error;
+  }
+  if (failure) throw failure;
+}
+
 const oomCommand = ['awk', '$1 == "oom_kill" {print $2}', '/proc/vmstat'];
 const guestOom = async (vm) => {
   const count = await exec(vm, null, oomCommand, 10_000);
@@ -212,22 +281,39 @@ async function stageNpm(vm) {
   await exec(vm, null, ['/bin/bash', '-euc', 'set -o pipefail; cd /tmp/pp-density; cat npm-part-* | tar -xz; rm -f -- npm-part-*']);
 }
 
-async function runGuest(vm, isFailed) {
+async function runGuest(vm, isFailed, trialLabel) {
   let stage = 'oom-baseline';
   try {
     const oomBefore = await guestOom(vm);
     stage = 'fixture';
     if (tier === 'small') await stageNpm(vm);
     if (workout.prepare) await exec(vm, stage, workout.prepare);
+    if (largeDiagnostics) await exec(vm, stage, ['/bin/mkdir', '-p', diagnosticDir], 10_000);
     return async (endAt) => {
       try {
         let cycles = 0;
         let nextIdleProbe = performance.now();
         do {
           if (interrupted || isFailed()) break;
-          for (const [name, argv] of workout.phases) {
-            stage = name;
-            await exec(vm, name, argv);
+          const cycle = cycles + 1;
+          if (largeDiagnostics) {
+            stage = 'disk-probe';
+            logGuestDiagnostic(vm, trialLabel, cycle, { kind: 'disk_before', output: await exec(vm, null, diskProbe, 10_000) });
+          }
+          try {
+            for (const [name, argv] of workout.phases) {
+              stage = name;
+              if (largeDiagnostics && name === 'typecheck') await diagnosticTypecheck(vm, trialLabel, cycle, argv);
+              else await exec(vm, name, argv);
+            }
+          } finally {
+            if (largeDiagnostics) {
+              try {
+                logGuestDiagnostic(vm, trialLabel, cycle, { kind: 'disk_after', output: await exec(vm, null, diskProbe, 10_000) });
+              } catch (error) {
+                logGuestDiagnostic(vm, trialLabel, cycle, { kind: 'disk_probe_error', failure: String(error.message) });
+              }
+            }
           }
           stage = 'exec';
           const marker = await exec(vm, stage, ['/bin/echo', 'density-ready'], 10_000);
@@ -283,7 +369,7 @@ async function trial(sampler, count, label, full, profile, holdMs) {
   const isFailed = () => vms.some((vm) => vm.failure);
   if (full && !isFailed() && !interrupted) {
     active.windows.setup = [active.windows.create.at(-1)];
-    const guests = await Promise.all(vms.map((vm) => runGuest(vm, isFailed)));
+    const guests = await Promise.all(vms.map((vm) => runGuest(vm, isFailed, label)));
     active.windows.setup.push((await sampler.nextSample()).seq);
     if (!isFailed() && !interrupted) {
       active.windows.hold = [active.windows.setup.at(-1)];
@@ -321,6 +407,7 @@ async function loadResume(out, holdMs, profile, baselineTrials) {
   if (!options.resume) return {};
   const previous = JSON.parse(readFileSync(join(options.resume, 'report.json'), 'utf8'));
   if (previous.tier !== tier || previous.hold_ms !== holdMs || previous.host?.profile?.id !== profile
+      || Boolean(previous.large_diagnostics) !== Boolean(largeDiagnostics)
       || (!previous.completed_at && !previous.checkpoint_recovered_at) || previous.cleanup_error
       || previous.error || previous.baseline_trials?.length !== baselineTrials) {
     throw new Error('Resume requires a settled same-tier run, its complete baseline, and verified cleanup');
@@ -335,6 +422,7 @@ async function loadResume(out, holdMs, profile, baselineTrials) {
   }
   if (!startSeq) throw new Error('Resume requires the original host samples');
   copyFileSync(samplePath, join(out, 'host.jsonl'));
+  if (largeDiagnostics) copyFileSync(join(options.resume, 'guest.jsonl'), join(out, 'guest.jsonl'));
   return { previous, startSeq };
 }
 
@@ -397,6 +485,7 @@ async function main() {
   mkdirSync(out);
   const { previous, startSeq } = await loadResume(out, holdMs, profile, baselineTrials);
   report.hold_ms = holdMs;
+  report.large_diagnostics = Boolean(largeDiagnostics);
   report.cleanup = 'node bench/density/run.mjs --cleanup-run ' + runId + ' --approve-delete-created';
   const save = () => {
     writeFileSync(join(out, 'report.json'), JSON.stringify(report, null, 2) + '\n');
