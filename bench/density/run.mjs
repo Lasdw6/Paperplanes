@@ -369,7 +369,14 @@ async function trial(sampler, count, label, full, profile, holdMs) {
   const isFailed = () => vms.some((vm) => vm.failure);
   if (full && !isFailed() && !interrupted) {
     active.windows.setup = [active.windows.create.at(-1)];
-    const guests = await Promise.all(vms.map((vm) => runGuest(vm, isFailed, label)));
+    const guests = [];
+    // The small fixture uploads npm before the hold. Bound that traffic so
+    // the HTTP/2 proxy can drain upload frames from each setup batch.
+    const setupBatch = tier === 'small' ? 8 : vms.length;
+    for (let offset = 0; offset < vms.length && !isFailed(); offset += setupBatch) {
+      const batch = vms.slice(offset, offset + setupBatch);
+      guests.push(...await Promise.all(batch.map((vm) => runGuest(vm, isFailed, label))));
+    }
     active.windows.setup.push((await sampler.nextSample()).seq);
     if (!isFailed() && !interrupted) {
       active.windows.hold = [active.windows.setup.at(-1)];
