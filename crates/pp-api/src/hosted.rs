@@ -293,6 +293,8 @@ pub struct DeleteAuthorizationClaims {
     pub generation: u64,
     pub operation_id: String,
     pub key_id: String,
+    pub originating_key_id: String,
+    pub jti: Uuid,
     pub iat: u64,
     pub exp: u64,
 }

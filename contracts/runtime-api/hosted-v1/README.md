@@ -65,10 +65,12 @@ existing guests.
 
 For direct deletion Pilot verifies an exact-target ES256 JWS with type
 pp-customer-delete+jwt and DeleteAuthorizationClaims. Check the pinned ingress
-issuer and exact audience paperplanes.pilot.customer-delete.v1. Allow up to 30
-seconds of future iat skew, require iat < exp and exp - iat <= 60 seconds, and
-reject at exp. Forward Delete only via the scoped local credential. Authorize
-against the enrolled account, host and generation. Deduplicate by account, host
+issuer and exact audience paperplanes.pilot.customer-delete.v1. Allow up to five
+seconds of future iat skew, require iat < exp and exp - iat <= 30 seconds, and
+reject at exp. Pilot durably consumes the signed UUID jti before forwarding
+Delete via the scoped local credential. The proof identifies the authorizing key
+and the original operation key separately. Authorize against the enrolled
+account, host and generation. Deduplicate by account, host
 and operation ID and bind the receipt to the complete target and originating key
 ID. Reject conflicting replays. Unknown and protected targets return not_found.
 Delegated deletes use the existing human-approved path.

@@ -591,7 +591,11 @@ impl Runtime {
                     return Ok(reject("operation_conflict"));
                 }
             }
-            HostedReceipt::InProgress => {}
+            HostedReceipt::InProgress => {
+                if Instant::now() >= deadline {
+                    return Ok(reject("deadline_exceeded"));
+                }
+            }
         }
         drop(store);
         if record.sandbox.state != wire::SandboxState::Deleted {

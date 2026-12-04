@@ -8,6 +8,7 @@ use pp_server::{HostedLifecycle, HostedManagementCredentials, RuntimeToken, host
 use pp_store::{HostedAdmission, HostedLimits, PreparedReservation, Store, StoreError};
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::{
     num::NonZeroU32,
     path::Path,
@@ -373,6 +374,66 @@ async fn lease_changes_expiry_and_scoped_deletes_replay_once() {
     delete.target = replacement.target;
     assert!(matches!(posted(app, DELETE_PATH, DELETE, delete).await,
         DeleteOutcome::Rejected { reason, .. } if reason == "operation_conflict"));
+}
+
+#[tokio::test]
+async fn pending_delete_checks_the_retry_deadline_and_keeps_its_receipt() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("runtime.sqlite");
+    let sandbox = ready(
+        posted(
+            &open(&db, 1).await.management,
+            CREATE_PATH,
+            MANAGEMENT,
+            fixture(),
+        )
+        .await,
+    );
+    let mut delete = wire::Delete {
+        target: sandbox.target,
+        budget: wire::Budget {
+            deadline_ms: 0,
+            remaining_ms: 0,
+        },
+        operation_id: "pending-delete".into(),
+        originating_key_id: "key-1".into(),
+    };
+    let fingerprint = Sha256::digest(serde_json::to_vec(&delete).unwrap());
+    let store = open_store(&db).await;
+    assert!(
+        store
+            .begin_hosted_delete(pp_store::HostedMutation {
+                account_id: &delete.target.account_id,
+                host_id: &delete.target.host_id,
+                purpose: "delete",
+                resource: "",
+                id: &delete.operation_id,
+                fingerprint: &fingerprint,
+            })
+            .unwrap()
+    );
+    drop(store);
+
+    let app = open(&db, 1).await.management;
+    delete.budget = wire::Budget {
+        deadline_ms: 1,
+        remaining_ms: 1,
+    };
+    let outcome: DeleteOutcome = posted(&app, DELETE_PATH, DELETE, &delete).await;
+    assert!(
+        matches!(outcome, DeleteOutcome::Rejected { reason, .. } if reason == "deadline_exceeded")
+    );
+    delete.budget = budget();
+    let outcome: DeleteOutcome = posted(&app, DELETE_PATH, DELETE, &delete).await;
+    assert!(matches!(outcome, DeleteOutcome::Absent { .. }));
+    delete.budget = wire::Budget {
+        deadline_ms: 1,
+        remaining_ms: 1,
+    };
+    assert_eq!(
+        posted::<DeleteOutcome>(&app, DELETE_PATH, DELETE, delete).await,
+        outcome
+    );
 }
 
 #[tokio::test]
