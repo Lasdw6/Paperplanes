@@ -1,0 +1,18 @@
+{
+  "host": "m8i.2xlarge",
+  "runner": "m7i.large",
+  "zone": "us-east-2c",
+  "host_market": "spot",
+  "runner_market": "spot",
+  "volume": {
+    "VolumeType": "gp3",
+    "Size": 100,
+    "Iops": 6000,
+    "Throughput": 250,
+    "Encrypted": true
+  },
+  "host_facts": "dce06bd1e866bc7e64f4ceb889e857ba35cb2377\n22942256a849c14e1e531ed12bd578f516d7bf583f7e7991551f07df6b6d66a0  /usr/local/bin/paperplanes\nCPU(s):                                  8\nModel name:                              Intel(R) Xeon(R) 6975P-C\nSocket(s):                               1\nNUMA node(s):                            1\nNUMA node0 CPU(s):                       0-7\n7.0.0-1018-aws\nxfs    99.9G rw,relatime,inode64,logbufs=8,logbsize=32k,noquota\nExecStart={ path=/usr/local/bin/paperplanes ; argv[]=/usr/local/bin/paperplanes node --sandbox-dir ${SANDBOX_DIR} --memory-reserve-mib ${MEMORY_RESERVE_MIB} --disk-reserve-mib ${DISK_RESERVE_MIB} --profiles-dir /etc/paperplanes/profiles $NODE_NETWORK_ARGS ; ignore_errors=no ; start_time=[Fri 2026-12-04 20:56:49 UTC] ; stop_time=[n/a] ; pid=3052 ; code=(null) ; status=0/0 }\nEnvironment=RUST_LOG=info,pp_create=debug,pp_exec=debug,pp_http=debug,pp_exec_stats=off\n\nExecStart={ path=/usr/local/bin/paperplanes ; argv[]=/usr/local/bin/paperplanes server --database /var/lib/paperplanes/server/runtime.sqlite3 --token-file /etc/paperplanes/runtime-tokens.json --profiles-dir /etc/paperplanes/profiles --max-sandboxes ${MAX_SANDBOXES} ; ignore_errors=no ; start_time=[Fri 2026-12-04 20:57:07 UTC] ; stop_time=[n/a] ; pid=3743 ; code=(null) ; status=0/0 }\nEnvironment=RUST_LOG=info,pp_create=debug,pp_exec=debug,pp_http=debug,pp_exec_stats=off\n",
+  "runner_node": "v24.23.0",
+  "computesdk_commit": "5cf32d05b39e97a15072cf1b546dba7117d84a85",
+  "http_transport": "private HTTP/2 over TLS"
+}

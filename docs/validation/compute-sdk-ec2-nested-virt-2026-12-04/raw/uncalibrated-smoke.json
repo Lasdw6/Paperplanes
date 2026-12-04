@@ -1,0 +1,17 @@
+{
+  "kvm_api_version": 12,
+  "host_kernel": "7.0.0-1018-aws",
+  "guest_kernel": "Linux paperplanes-guest 6.1.155 #1 SMP PREEMPT_DYNAMIC Tue Nov 18 09:27:27 UTC 2025 x86_64 GNU/Linux",
+  "guest_exec_ms": 11.43,
+  "guest_clock_skew_s": 0.00108364,
+  "profile": "agent",
+  "checks": [
+    "public API health",
+    "stock sandbox create",
+    "Linux guest exec",
+    "binary file round trip",
+    "pause blocks exec",
+    "resume restores exec",
+    "admin delete and empty workload inventory"
+  ]
+}

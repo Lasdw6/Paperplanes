@@ -1,0 +1,22 @@
+{
+  "initial": {
+    "agent": {
+      "target": 16,
+      "ready": 16
+    },
+    "agent-burst": {
+      "target": 8,
+      "ready": 0
+    },
+    "host_mem_total_mib": 31552,
+    "gate_error": "Observed 0 paused 2-vCPU, 2-GiB VMMs; required 1",
+    "stock_profile_smoke_passed": true
+  },
+  "adjustment": {
+    "agent_pool_size": 2,
+    "agent_burst_pool_size": 8,
+    "applied_before_install": true,
+    "runtime_binary_changed": false
+  },
+  "replacement_shutdown_minutes": 95
+}
