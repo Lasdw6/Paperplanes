@@ -1,6 +1,7 @@
 {
   "fail": {
     "count": 2,
+    "create_proxy": {},
     "metrics": {
       "create": {
         "max": 933.5174320000224,
@@ -275,6 +276,7 @@
   },
   "pass": {
     "count": 1,
+    "create_proxy": {},
     "metrics": {
       "create": {
         "max": 918.1553010000002,
