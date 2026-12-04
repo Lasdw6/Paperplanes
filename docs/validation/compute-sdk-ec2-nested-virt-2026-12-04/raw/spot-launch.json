@@ -1,0 +1,49 @@
+{
+  "fleet_initial_errors": [
+    {
+      "code": "InsufficientInstanceCapacity",
+      "message": "There is no Spot capacity available that matches your request."
+    },
+    {
+      "code": "InsufficientInstanceCapacity",
+      "message": "We currently do not have sufficient m8i.2xlarge capacity in the Availability Zone you requested (us-east-2a). Our system will be working on provisioning additional capacity. You can currently get m8i.2xlarge capacity by not specifying an Availability Zone in your request or choosing us-east-2b, us-east-2c."
+    },
+    {
+      "code": "UnfulfillableCapacity",
+      "message": "Unable to fulfill capacity due to your request configuration. Please adjust your request and try again."
+    }
+  ],
+  "m8i_initial_requests": [
+    {
+      "type": "m8i.2xlarge",
+      "zone": "us-east-2c",
+      "result": "allocated"
+    }
+  ],
+  "m8i_retry_requests": [
+    {
+      "type": "m8i.2xlarge",
+      "zone": "us-east-2c",
+      "error": "us-east-2 ec2 run-instances: aws: [ERROR]: An error occurred (InsufficientInstanceCapacity) when calling the RunInstances operation (reached max retries: 2): There is no Spot capacity available that matches your request."
+    },
+    {
+      "type": "m8i.2xlarge",
+      "zone": "us-east-2b",
+      "error": "us-east-2 ec2 run-instances: aws: [ERROR]: An error occurred (InsufficientInstanceCapacity) when calling the RunInstances operation (reached max retries: 2): We currently do not have sufficient m8i.2xlarge capacity in the Availability Zone you requested (us-east-2b). Our system will be working on provisioning additional capacity. You can currently get m8i.2xlarge capacity by not specifying an Availability Zone in your request or choosing us-east-2a, us-east-2c."
+    },
+    {
+      "type": "m8i.2xlarge",
+      "zone": "us-east-2a",
+      "error": "us-east-2 ec2 run-instances: aws: [ERROR]: An error occurred (InsufficientInstanceCapacity) when calling the RunInstances operation (reached max retries: 2): There is no Spot capacity available that matches your request."
+    }
+  ],
+  "final_direct_requests": [
+    {
+      "type": "c8i.4xlarge",
+      "zone": "us-east-2c",
+      "result": "allocated"
+    }
+  ],
+  "cpu_option": "enabled",
+  "market": "spot"
+}

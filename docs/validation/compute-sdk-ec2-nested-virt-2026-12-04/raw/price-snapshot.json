@@ -1,0 +1,150 @@
+{
+  "region": "us-east-2",
+  "observed_utc": "2026-12-04T20:51:32+00:00",
+  "spot_window_start": "2026-11-04T20:51:32+00:00",
+  "instances": {
+    "m8i.2xlarge": {
+      "on_demand": 0.42336,
+      "sku": "7ZFV96S2ZMU2FKR3",
+      "spot_median": 0.1542,
+      "spot_max": 0.1968,
+      "spot_zone_hours": {
+        "us-east-2a": 720.0,
+        "us-east-2b": 720.0,
+        "us-east-2c": 720.0
+      },
+      "latest_by_zone": {
+        "us-east-2b": {
+          "timestamp_utc": "2026-12-04T20:00:00+00:00",
+          "usd_per_hour": 0.1968
+        },
+        "us-east-2c": {
+          "timestamp_utc": "2026-12-04T18:00:00+00:00",
+          "usd_per_hour": 0.189
+        },
+        "us-east-2a": {
+          "timestamp_utc": "2026-12-04T16:00:00+00:00",
+          "usd_per_hour": 0.1942
+        }
+      }
+    },
+    "c7i.large": {
+      "on_demand": 0.08925,
+      "sku": "9SMG4FW2BBFHRTVA",
+      "spot_median": 0.0271,
+      "spot_max": 0.0391,
+      "spot_zone_hours": {
+        "us-east-2a": 720.0,
+        "us-east-2b": 720.0,
+        "us-east-2c": 720.0
+      },
+      "latest_by_zone": {
+        "us-east-2b": {
+          "timestamp_utc": "2026-12-04T19:00:00+00:00",
+          "usd_per_hour": 0.0389
+        },
+        "us-east-2c": {
+          "timestamp_utc": "2026-12-04T17:00:00+00:00",
+          "usd_per_hour": 0.0375
+        },
+        "us-east-2a": {
+          "timestamp_utc": "2026-12-04T16:00:00+00:00",
+          "usd_per_hour": 0.0377
+        }
+      }
+    },
+    "m7i.large": {
+      "on_demand": 0.1008,
+      "sku": "WA4AUYC2JRQGFNQX",
+      "spot_median": 0.0361,
+      "spot_max": 0.0521,
+      "spot_zone_hours": {
+        "us-east-2a": 720.0,
+        "us-east-2b": 720.0,
+        "us-east-2c": 720.0
+      },
+      "latest_by_zone": {
+        "us-east-2c": {
+          "timestamp_utc": "2026-12-04T17:00:00+00:00",
+          "usd_per_hour": 0.0449
+        },
+        "us-east-2a": {
+          "timestamp_utc": "2026-12-04T15:00:00+00:00",
+          "usd_per_hour": 0.0406
+        },
+        "us-east-2b": {
+          "timestamp_utc": "2026-12-04T18:00:00+00:00",
+          "usd_per_hour": 0.0521
+        }
+      }
+    },
+    "c6i.large": {
+      "on_demand": 0.085,
+      "sku": "7QFCQ9FT3U8GW6HM",
+      "spot_median": 0.0323,
+      "spot_max": 0.0384,
+      "spot_zone_hours": {
+        "us-east-2a": 720.0,
+        "us-east-2b": 720.0,
+        "us-east-2c": 720.0
+      },
+      "latest_by_zone": {
+        "us-east-2a": {
+          "timestamp_utc": "2026-12-04T20:00:00+00:00",
+          "usd_per_hour": 0.0334
+        },
+        "us-east-2c": {
+          "timestamp_utc": "2026-12-04T19:00:00+00:00",
+          "usd_per_hour": 0.0325
+        },
+        "us-east-2b": {
+          "timestamp_utc": "2026-12-04T20:00:00+00:00",
+          "usd_per_hour": 0.0358
+        }
+      }
+    },
+    "c8i.4xlarge": {
+      "on_demand": 0.74968,
+      "sku": "DG7QTJBMK866VNGT",
+      "spot_median": 0.2184,
+      "spot_max": 0.3,
+      "spot_zone_hours": {
+        "us-east-2a": 720.0,
+        "us-east-2b": 720.0,
+        "us-east-2c": 720.0
+      },
+      "latest_by_zone": {
+        "us-east-2c": {
+          "timestamp_utc": "2026-12-04T17:00:00+00:00",
+          "usd_per_hour": 0.279
+        },
+        "us-east-2b": {
+          "timestamp_utc": "2026-12-04T20:00:00+00:00",
+          "usd_per_hour": 0.2448
+        },
+        "us-east-2a": {
+          "timestamp_utc": "2026-12-04T18:00:00+00:00",
+          "usd_per_hour": 0.2601
+        }
+      }
+    }
+  },
+  "gp3": {
+    "gib_month": {
+      "usd": 0.08,
+      "sku": "M6UGCCQ3CDJQAA37"
+    },
+    "iops_month": {
+      "usd": 0.005,
+      "sku": "M7SNV383JPWT8MVX"
+    },
+    "mibps_month": {
+      "usd": 0.04,
+      "sku": "KZJJ34U6VU5DJ9CM"
+    }
+  },
+  "host_spot_max_usd_per_hour": 1.5,
+  "runner_spot_max_usd_per_hour": 0.25,
+  "host_and_runner_shutdown_minutes": 105,
+  "standard_spot_vcpu_quota": 96.0
+}

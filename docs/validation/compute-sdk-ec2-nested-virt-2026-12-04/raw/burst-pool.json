@@ -1,0 +1,7 @@
+{
+  "profile": "agent-burst",
+  "paused": 8,
+  "required": 8,
+  "wait_s": 0.01,
+  "cohort": 8
+}

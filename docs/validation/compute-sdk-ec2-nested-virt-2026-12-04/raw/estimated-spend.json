@@ -1,0 +1,74 @@
+{
+  "metal_hours": 0,
+  "instance_hours": 1.1266666666666667,
+  "estimated_usd": 0.20410706126331812,
+  "dollar_cap": 15,
+  "instance_hour_cap": 4,
+  "instances": {
+    "host": {
+      "type": "c8i.4xlarge",
+      "az": "us-east-2c",
+      "market": "spot",
+      "launch_utc": "2026-12-04T21:07:03+00:00",
+      "billing_end_estimate_utc": "2026-12-04T21:36:26+00:00",
+      "instance_hours": 0.4897222222222222,
+      "storage_hours_upper_bound": 0.5091666666666667,
+      "compute_usd": 0.13663250000000002,
+      "gp3_usd": 0.020868858447488585,
+      "public_ipv4_usd": 0.0025458333333333335,
+      "price_source": "time-weighted AWS Spot price history",
+      "stop_source": "EC2 shutdown transition"
+    },
+    "runner": {
+      "type": "c7i.large",
+      "az": "us-east-2c",
+      "market": "spot",
+      "launch_utc": "2026-12-04T21:07:06+00:00",
+      "billing_end_estimate_utc": "2026-12-04T21:36:26+00:00",
+      "instance_hours": 0.4888888888888889,
+      "storage_hours_upper_bound": 0.5083333333333333,
+      "compute_usd": 0.018333333333333333,
+      "gp3_usd": 0.000891324200913242,
+      "public_ipv4_usd": 0.0025416666666666665,
+      "price_source": "time-weighted AWS Spot price history",
+      "stop_source": "EC2 shutdown transition"
+    }
+  },
+  "initial_pool_setup": {
+    "metal_hours": 0,
+    "instance_hours": 0.14805555555555555,
+    "estimated_usd": 0.022293545281582953,
+    "dollar_cap": 15,
+    "instance_hour_cap": 4,
+    "instances": {
+      "runner": {
+        "type": "m7i.large",
+        "az": "us-east-2c",
+        "market": "spot",
+        "launch_utc": "2026-12-04T20:55:44+00:00",
+        "billing_end_estimate_utc": "2026-12-04T21:00:05+00:00",
+        "instance_hours": 0.0725,
+        "storage_hours_upper_bound": 0.0875,
+        "compute_usd": 0.00325525,
+        "gp3_usd": 0.00015342465753424657,
+        "public_ipv4_usd": 0.00043749999999999995,
+        "price_source": "time-weighted AWS Spot price history",
+        "stop_source": "EC2 shutdown transition"
+      },
+      "host": {
+        "type": "m8i.2xlarge",
+        "az": "us-east-2c",
+        "market": "spot",
+        "launch_utc": "2026-12-04T20:55:33+00:00",
+        "billing_end_estimate_utc": "2026-12-04T21:00:05+00:00",
+        "instance_hours": 0.07555555555555556,
+        "storage_hours_upper_bound": 0.09055555555555556,
+        "compute_usd": 0.014283055555555556,
+        "gp3_usd": 0.003711537290715373,
+        "public_ipv4_usd": 0.0004527777777777778,
+        "price_source": "time-weighted AWS Spot price history",
+        "stop_source": "EC2 shutdown transition"
+      }
+    }
+  }
+}
