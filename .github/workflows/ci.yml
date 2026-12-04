@@ -21,6 +21,12 @@ jobs:
           node-version: 24.23.0
       - run: npm ci --ignore-scripts
       - run: npm test
+      - name: Test hosted Node SDK
+        working-directory: packages/sdk
+        run: |
+          npm ci --ignore-scripts
+          npm run check
+          npm test
       - name: Verify hosted auth fixtures
         working-directory: .
         run: node --test contracts/runtime-api/hosted-v1/auth.test.cjs
@@ -83,6 +89,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24.23.0
       - name: Prepare musl toolchain
         run: |
           sudo apt-get update
@@ -96,6 +105,14 @@ jobs:
           file target/x86_64-unknown-linux-musl/release/pp-guest | grep -E 'statically linked|static-pie linked'
           bash -n install/install.sh
           bash -n images/build-rootfs.sh
+      - name: Test hosted SDK against the runtime
+        working-directory: packages/sdk
+        env:
+          PP_SDK_RUNTIME: ${{ github.workspace }}/target/x86_64-unknown-linux-musl/release/paperplanes
+        run: |
+          npm ci --ignore-scripts
+          npm run build
+          npm run test:integration
       - name: Build and inspect the bundled guest image
         run: |
           curl --fail --silent --show-error --location --proto '=https' \
