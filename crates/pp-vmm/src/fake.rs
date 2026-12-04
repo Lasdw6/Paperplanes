@@ -1,6 +1,6 @@
 use crate::{
-    Capabilities, MachineConfig, PreparedImage, SNAPSHOT_FORMAT_VERSION, Snapshot,
-    SnapshotMetadata, Vmm, VmmError,
+    Capabilities, LeaseStatus, MachineConfig, PreparedImage, SNAPSHOT_FORMAT_VERSION, Snapshot,
+    SnapshotMetadata, VmLease, Vmm, VmmError, unix_millis,
 };
 use pp_profile::Guest;
 use std::{
@@ -27,6 +27,7 @@ pub struct FakeVmm {
 struct State {
     machines: HashMap<Uuid, VmState>,
     snapshots: HashSet<Uuid>,
+    leases: HashMap<Uuid, VmLease>,
 }
 
 impl State {
@@ -173,12 +174,31 @@ impl Vmm for FakeVmm {
         )
     }
 
-    fn retain_disk(&self, id: Uuid) -> Result<(), VmmError> {
-        self.state()?
-            .machines
-            .get(&id)
-            .map(|_| ())
-            .ok_or(VmmError::NotFound(id))
+    fn set_hosted_lease(&self, id: Uuid, lease: VmLease) -> Result<bool, VmmError> {
+        let mut state = self.state()?;
+        let now = unix_millis()?;
+        if state.leases.get(&id) == Some(&lease) {
+            return Ok(true);
+        }
+        if lease.expires_at_ms <= now
+            || !state.machines.contains_key(&id)
+            || state
+                .leases
+                .get(&id)
+                .is_some_and(|old| old.revision >= lease.revision || old.expires_at_ms <= now)
+        {
+            return Ok(false);
+        }
+        state.leases.insert(id, lease);
+        Ok(true)
+    }
+
+    fn hosted_lease_status(&self, id: Uuid) -> Result<LeaseStatus, VmmError> {
+        Ok(if self.state()?.machines.contains_key(&id) {
+            LeaseStatus::Live
+        } else {
+            LeaseStatus::Missing
+        })
     }
 
     fn retire(&self, id: Uuid) -> Result<(), VmmError> {
@@ -194,6 +214,7 @@ impl Vmm for FakeVmm {
         match state.machines.get(&id) {
             Some(VmState::Created | VmState::Stopped) => {
                 state.machines.remove(&id);
+                state.leases.remove(&id);
                 Ok(())
             }
             Some(_) => Err(VmmError::InvalidState {

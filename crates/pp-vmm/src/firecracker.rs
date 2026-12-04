@@ -1,6 +1,7 @@
 //! Single-host, jailed Firecracker driver for Linux.
 
 mod host;
+mod leases;
 mod network;
 mod reaper;
 mod retained;
@@ -21,8 +22,9 @@ use self::{
     warm::WarmStarts,
 };
 use crate::{
-    Capabilities, CreateCheck, CreatePhase, InstanceDiagnostics, MachineConfig, NodeDiagnostics,
-    PreparedImage, SNAPSHOT_FORMAT_VERSION, Snapshot, SnapshotMetadata, Vmm, VmmError,
+    Capabilities, CreateCheck, CreatePhase, InstanceDiagnostics, LeaseStatus, MachineConfig,
+    NodeDiagnostics, PreparedImage, SNAPSHOT_FORMAT_VERSION, Snapshot, SnapshotMetadata, VmLease,
+    Vmm, VmmError,
 };
 use pp_guest::{Reply, Request};
 use pp_profile::{Guest, Profile, ReadinessCheck, Resources};
@@ -75,6 +77,7 @@ pub struct Firecracker {
     verified_bases: rootfs::VerifiedBases,
     machines: Mutex<HashMap<Uuid, Arc<Machine>>>,
     exit_events: Arc<reaper::ExitEvents>,
+    leases: leases::LeaseMonitor,
     snapshot_disk_mib: AtomicU64,
     retained_dir: PathBuf,
     retained: Mutex<()>,
@@ -117,6 +120,7 @@ struct Machine {
     guest_operation: Mutex<()>,
     reserved_disk_mib: AtomicU64,
     retain_disk: AtomicBool,
+    lease_expired: AtomicBool,
     network_started: AtomicBool,
     network_prepared: AtomicBool,
     internal: AtomicBool,
@@ -297,6 +301,7 @@ impl Firecracker {
             verified_bases: rootfs::VerifiedBases::default(),
             machines: Mutex::new(HashMap::new()),
             exit_events: Arc::new(reaper::ExitEvents::new()?),
+            leases: leases::LeaseMonitor::start()?,
             snapshot_disk_mib: AtomicU64::new(0),
             retained_dir,
             retained: Mutex::new(()),
@@ -429,6 +434,7 @@ impl Firecracker {
             guest_operation: Mutex::new(()),
             reserved_disk_mib: AtomicU64::new(requested_disk),
             retain_disk: AtomicBool::new(false),
+            lease_expired: AtomicBool::new(false),
             network_started: AtomicBool::new(prepared),
             network_prepared: AtomicBool::new(prepared),
             internal: AtomicBool::new(internal),
@@ -634,6 +640,9 @@ impl Firecracker {
         let mut machines = self.machines()?;
         machines.remove(&id);
         self.network_pool.release(machine.record.slot);
+        if machine.retain_disk.load(Ordering::Acquire) {
+            self.leases.remove(id);
+        }
         Ok(())
     }
 
@@ -1015,8 +1024,12 @@ impl Vmm for Firecracker {
         self.remove_vm(id, false)
     }
 
-    fn retain_disk(&self, id: Uuid) -> Result<(), VmmError> {
-        self.mark_retained(id)
+    fn set_hosted_lease(&self, id: Uuid, lease: VmLease) -> Result<bool, VmmError> {
+        self.persist_lease(id, lease)
+    }
+
+    fn hosted_lease_status(&self, id: Uuid) -> Result<LeaseStatus, VmmError> {
+        self.retained_status(id)
     }
 
     fn retire(&self, id: Uuid) -> Result<(), VmmError> {
@@ -1089,7 +1102,8 @@ impl Vmm for Firecracker {
 
     fn guest(&self, id: Uuid, mut request: Request) -> Result<Reply, VmmError> {
         let machine = self.machine(id)?;
-        if machine.exited.load(Ordering::Acquire)
+        if machine.lease_expired.load(Ordering::Acquire)
+            || machine.exited.load(Ordering::Acquire)
             || machine.process_exited().map_err(driver_error)?
         {
             return Err(VmmError::NotFound(id));
@@ -2228,6 +2242,7 @@ mod tests {
             guest_operation: Mutex::new(()),
             reserved_disk_mib: AtomicU64::new(0),
             retain_disk: AtomicBool::new(false),
+            lease_expired: AtomicBool::new(false),
             network_started: AtomicBool::new(false),
             network_prepared: AtomicBool::new(false),
             internal: AtomicBool::new(false),

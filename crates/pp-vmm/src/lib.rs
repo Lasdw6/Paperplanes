@@ -174,6 +174,30 @@ pub enum VmmError {
     Driver(String),
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct VmLease {
+    pub revision: u64,
+    pub expires_at_ms: u64,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
+pub enum LeaseStatus {
+    Live,
+    Retired {
+        lease: Option<VmLease>,
+        expired: bool,
+    },
+    Missing,
+}
+
+pub fn unix_millis() -> Result<u64, VmmError> {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .and_then(|duration| duration.as_millis().try_into().ok())
+        .ok_or_else(|| VmmError::Driver("system time is outside the supported range".into()))
+}
+
 pub trait Vmm: Send + Sync {
     fn capabilities(&self) -> Capabilities;
     fn prepare_image(&self, guest: &Guest) -> Result<PreparedImage, VmmError>;
@@ -212,9 +236,14 @@ pub trait Vmm: Send + Sync {
     fn restore(&self, id: Uuid, snapshot: &Snapshot) -> Result<(), VmmError>;
     fn stop(&self, id: Uuid) -> Result<(), VmmError>;
     fn destroy(&self, id: Uuid) -> Result<(), VmmError>;
-    fn retain_disk(&self, _id: Uuid) -> Result<(), VmmError> {
+    fn set_hosted_lease(&self, _id: Uuid, _lease: VmLease) -> Result<bool, VmmError> {
         Err(VmmError::Driver(
-            "hosted disk retention is unavailable on this node".into(),
+            "hosted leases are unavailable on this node".into(),
+        ))
+    }
+    fn hosted_lease_status(&self, _id: Uuid) -> Result<LeaseStatus, VmmError> {
+        Err(VmmError::Driver(
+            "hosted leases are unavailable on this node".into(),
         ))
     }
     fn retire(&self, _id: Uuid) -> Result<(), VmmError> {

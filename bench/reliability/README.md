@@ -2,6 +2,20 @@
 
 Measure the self-hosted data plane for each release on a named host, storage configuration, runtime build, guest image and runner path. Record those details in the [release report](../../docs/validation/reliability-template.md). Repeat the measurements when those conditions change.
 
+## Check hosted lease recovery
+
+Run `test-hosted-leases.mjs` on a dedicated Linux KVM test host with a private
+mount and network namespace. Mount a clean tmpfs at `/run`, mount sysfs and
+cgroup v2 in the namespace, bring up loopback, and enable IPv4 forwarding.
+Pass paths to the built runtime, the `hosted_lease_kvm` integration test binary,
+an empty root-owned disk directory on a separate filesystem from `/run`, the
+installed guest assets, and the pinned Firecracker and jailer binaries.
+Build the API fixture with `cargo test -p pp-server --test hosted_lease_kvm
+--no-run`. The fixture supplies the same hosted management routes as the
+runtime and runs in a separate, killable process. The test injects a lost
+lease update acknowledgement on the private Unix socket after the node
+persists it.
+
 ## Run the soak
 
 Use the [stock installation](../../docs/install.md), its bundled `agent` profile and a dedicated empty fleet. Keep the stock admission limits, warm and network pools, disk settings, guest settings and restart policy. Use a separate Linux runner for host reboot, crash and network loss. Synchronize the runner and host clocks. Install the host scripts under a root-owned directory, retaining their `density/host.py` and `reliability/host.py` paths. The runner needs noninteractive SSH and `sudo -n` for those helpers. Use `--local` in place of `--host` when both endpoints are in WSL.
