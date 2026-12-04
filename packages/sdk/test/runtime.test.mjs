@@ -183,6 +183,8 @@ test('hosted SDK uses the real runtime verifier and renews with the control serv
   await assert.rejects(reopened.exec({ argv: ['/bin/true'] }), { code: 'result_unavailable' });
   await assert.rejects(reopened.uploadFile('/tmp/file &?.txt', new Uint8Array([0, 255])), { code: 'result_unavailable' });
   await assert.rejects(reopened.downloadFile('/tmp/file &?.txt'), { code: 'result_unavailable' });
-  const wrongKey = reopenedClient.openRuntime({ ...binding, key: DpopKey.generate() });
+  const wrongClient = new PaperplanesClient(options);
+  t.after(() => wrongClient.close());
+  const wrongKey = wrongClient.openRuntime({ ...binding, key: DpopKey.generate() });
   await assert.rejects(wrongKey.renew(), { code: 'invalid_dpop_proof' });
 });
