@@ -109,7 +109,7 @@ pub(crate) fn from_ms(ms: u64) -> Result<String, RuntimeError> {
 
 pub(crate) fn parse_ms(timestamp: &str) -> Option<u64> {
     let date = OffsetDateTime::parse(timestamp, &Rfc3339).ok()?;
-    if date.offset() != time::UtcOffset::UTC || date.unix_timestamp_nanos() % 1_000_000 != 0 {
+    if !timestamp.ends_with('Z') {
         return None;
     }
     (date.unix_timestamp_nanos() / 1_000_000).try_into().ok()
@@ -194,11 +194,19 @@ impl Runtime {
         };
         let mut store = self.store()?;
         self.storage.require_available()?;
+        let binding_revoked = match &request.binding {
+            Some(binding) => store.hosted_grant_revoked(
+                &continuation(enrollment, id, binding.clone(), String::new()),
+                None,
+            )?,
+            None => false,
+        };
         let admission = store.admit_hosted(attempt, &digest, &local, limits, || {
             use wire::RejectionReason::*;
             let reason = if Instant::now() >= deadline {
                 Some(DeadlineExceeded)
-            } else if !metadata_valid(&request.metadata)
+            } else if binding_revoked
+                || !metadata_valid(&request.metadata)
                 || request
                     .binding
                     .as_ref()
@@ -258,17 +266,23 @@ impl Runtime {
                 maximum_expires_at: from_ms(ready_ms + u64::from(max) * 1000)?,
             },
         };
-        let grant = request.binding.map(|binding| wire::ContinuationGrant {
-            target: sandbox.target.clone(),
-            grant_id: binding.grant_id,
-            originating_key_id: binding.originating_key_id,
-            client_key_thumbprint: binding.client_key_thumbprint,
-            operations: binding.operations,
-            lease_expires_at: sandbox.lease.expires_at.clone(),
-            tier: wire::BindingTier::Hosted,
-            trust_root_id: enrollment.trust_root_id.clone(),
-        });
-        Ok(self.store()?.publish_hosted(
+        let grant = request
+            .binding
+            .map(|binding| continuation(enrollment, id, binding, sandbox.lease.expires_at.clone()));
+        let mut store = self.store()?;
+        if let Some(grant) = &grant
+            && store.hosted_grant_revoked(grant, None)?
+        {
+            drop(store);
+            self.backend.delete(id)?;
+            return self
+                .store()?
+                .fail_hosted(id, "policy_denied")?
+                .ok_or(RuntimeError::Conflict(
+                    "hosted attempt is no longer pending",
+                ));
+        }
+        Ok(store.publish_hosted(
             attempt,
             &HostedRecord {
                 sandbox,
@@ -641,6 +655,24 @@ fn mutation<'a>(
         resource,
         id,
         fingerprint,
+    }
+}
+
+fn continuation(
+    enrollment: &HostedEnrollment,
+    id: Uuid,
+    binding: wire::BindingRequest,
+    lease_expires_at: String,
+) -> wire::ContinuationGrant {
+    wire::ContinuationGrant {
+        target: enrollment.target(id),
+        grant_id: binding.grant_id,
+        originating_key_id: binding.originating_key_id,
+        client_key_thumbprint: binding.client_key_thumbprint,
+        operations: binding.operations,
+        lease_expires_at,
+        tier: wire::BindingTier::Hosted,
+        trust_root_id: enrollment.trust_root_id.clone(),
     }
 }
 

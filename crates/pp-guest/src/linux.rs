@@ -505,6 +505,13 @@ fn handle(request: Request, accepted: Instant) -> Reply {
             .decode()
             .and_then(|bytes| write(&path, &bytes))
             .map(|()| Reply::Ok),
+        Request::ReadHostedFile { path } => {
+            hosted_read(&path).map(|bytes| Reply::File(FileData::encode(&bytes)))
+        }
+        Request::WriteHostedFile { path, data } => data
+            .decode()
+            .and_then(|bytes| hosted_write(&path, &bytes))
+            .map(|()| Reply::Ok),
         Request::SetClock { unix_ns } => set_clock(unix_ns).map(|()| Reply::Ok),
         Request::PrepareClone { .. } => flush_clone_root(),
         Request::InitializeClone { .. } | Request::ConfirmClone { .. } => Ok(Reply::Invalid),
@@ -836,6 +843,10 @@ fn read(path: &str) -> io::Result<Vec<u8>> {
         .read(true)
         .custom_flags(libc::O_NONBLOCK)
         .open(path)?;
+    read_regular(file)
+}
+
+fn read_regular(file: File) -> io::Result<Vec<u8>> {
     if !file.metadata()?.is_file() {
         return Err(io::ErrorKind::InvalidInput.into());
     }
@@ -863,6 +874,101 @@ fn write(path: &str, bytes: &[u8]) -> io::Result<()> {
     file.set_len(0)?;
     file.write_all(bytes)?;
     file.sync_all()
+}
+
+fn hosted_open(path: &Path, flags: libc::c_int) -> io::Result<File> {
+    let root = File::open("/")?;
+    let relative = path.strip_prefix("/").map_err(io::Error::other)?;
+    let relative = if relative.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        relative
+    };
+    let name = CString::new(relative.as_os_str().as_bytes())?;
+    // SAFETY: An open_how contains integer fields only.
+    let mut how: libc::open_how = unsafe { mem::zeroed() };
+    how.flags = (flags | libc::O_CLOEXEC) as u64;
+    how.resolve = libc::RESOLVE_BENEATH | libc::RESOLVE_NO_SYMLINKS;
+    // SAFETY: Both arguments live through the call, and a successful fd is owned.
+    let fd = unsafe {
+        libc::syscall(
+            libc::SYS_openat2,
+            root.as_raw_fd(),
+            name.as_ptr(),
+            &how,
+            mem::size_of_val(&how),
+        )
+    };
+    if fd < 0 {
+        let error = io::Error::last_os_error();
+        return Err(
+            if matches!(error.raw_os_error(), Some(libc::ELOOP | libc::EXDEV)) {
+                io::ErrorKind::InvalidInput.into()
+            } else {
+                error
+            },
+        );
+    }
+    Ok(unsafe { File::from_raw_fd(fd as RawFd) })
+}
+
+fn hosted_read(path: &str) -> io::Result<Vec<u8>> {
+    if !pp_guest::valid_hosted_file_path(path) {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    read_regular(hosted_open(
+        Path::new(path),
+        libc::O_RDONLY | libc::O_NONBLOCK,
+    )?)
+}
+
+fn hosted_write(path: &str, bytes: &[u8]) -> io::Result<()> {
+    if !pp_guest::valid_hosted_file_path(path) || bytes.len() > MAX_FILE_BYTES {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let path = Path::new(path);
+    let parent = hosted_open(
+        path.parent().ok_or(io::ErrorKind::InvalidInput)?,
+        libc::O_RDONLY | libc::O_DIRECTORY,
+    )?;
+    // Keep staging and publication in the directory we opened, even if its name
+    // changes. Rename atomically replaces a directory entry without following it.
+    let directory = Path::new("/proc/self/fd").join(parent.as_raw_fd().to_string());
+    let destination = directory.join(path.file_name().ok_or(io::ErrorKind::InvalidInput)?);
+    match fs::symlink_metadata(&destination) {
+        Ok(metadata) if !metadata.is_file() => return Err(io::ErrorKind::InvalidInput.into()),
+        Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+        _ => {}
+    }
+    let mut staging = tempfile::NamedTempFile::new_in(directory)?;
+    staging.write_all(bytes)?;
+    staging.as_file().sync_all()?;
+    staging.persist(destination)?;
+    parent.sync_all()
+}
+
+#[test]
+fn hosted_upload_replaces_a_file_atomically_and_rejects_symlinks() {
+    let directory = tempfile::tempdir().unwrap();
+    let file = directory.path().join("file");
+    fs::write(&file, b"original").unwrap();
+    let mut open_reader = File::open(&file).unwrap();
+    let path = file.to_str().unwrap();
+    hosted_write(path, b"new").unwrap();
+    assert_eq!(hosted_read(path).unwrap(), b"new");
+    let mut original = Vec::new();
+    open_reader.read_to_end(&mut original).unwrap();
+    assert_eq!(original, b"original");
+
+    let link = directory.path().join("link");
+    symlink(&file, &link).unwrap();
+    assert!(hosted_read(link.to_str().unwrap()).is_err());
+    assert!(hosted_write(link.to_str().unwrap(), b"denied").is_err());
+    let alias = directory.path().join("alias");
+    symlink(directory.path(), &alias).unwrap();
+    assert!(hosted_write(alias.join("file").to_str().unwrap(), b"denied").is_err());
+    assert!(hosted_write(path, &vec![0; MAX_FILE_BYTES + 1]).is_err());
+    assert_eq!(hosted_read(path).unwrap(), b"new");
 }
 
 fn exec(request: ExecRequest, accepted: Instant, vm_stats: bool) -> io::Result<ExecReply> {

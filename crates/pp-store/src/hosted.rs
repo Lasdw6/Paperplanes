@@ -291,18 +291,41 @@ impl Store {
     }
 
     pub fn hosted_record(&self, target: &Target) -> Result<Option<HostedRecord>, StoreError> {
+        self.hosted_record_with_cutoff(target, false)
+    }
+
+    /// Read the acknowledged and staged cutoffs in the same SQLite snapshot.
+    pub fn hosted_record_for_access(
+        &self,
+        target: &Target,
+    ) -> Result<Option<HostedRecord>, StoreError> {
+        self.hosted_record_with_cutoff(target, true)
+    }
+
+    fn hosted_record_with_cutoff(
+        &self,
+        target: &Target,
+        fence_pending: bool,
+    ) -> Result<Option<HostedRecord>, StoreError> {
         let record = self
             .db
             .query_row(
-                "SELECT summary, grant, expires_at_ms FROM hosted_sandboxes AS h
+                "SELECT h.summary, h.grant, COALESCE(
+                    MIN(h.expires_at_ms, json_extract(l.change, '$.expires_at_ms')),
+                    h.expires_at_ms
+                 ) FROM hosted_sandboxes AS h
              JOIN sandboxes AS s ON s.account_id = h.runtime_account_id AND s.id = h.sandbox_id
+             LEFT JOIN hosted_lease_changes AS l ON ?5
+               AND l.account_id = h.account_id AND l.host_id = h.host_id
+               AND l.runtime_account_id = h.runtime_account_id AND l.sandbox_id = h.sandbox_id
              WHERE h.account_id = ?1 AND h.host_id = ?2 AND h.sandbox_id = ?3
                AND h.runtime_account_id = ?4 AND json_type(s.labels, '$.\"ppr.ignore\"') IS NULL",
                 params![
                     target.account_id,
                     target.host_id,
                     target.sandbox_id,
-                    self.account_id
+                    self.account_id,
+                    fence_pending
                 ],
                 hosted_record_row,
             )

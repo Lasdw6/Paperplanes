@@ -317,6 +317,60 @@ async fn lease_changes_expiry_and_scoped_deletes_replay_once() {
 }
 
 #[tokio::test]
+async fn customer_delete_hides_a_protected_hosted_record() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("runtime.sqlite");
+    let create = fixture();
+    let mut sandbox = ready(
+        posted(
+            &open(&db, 1).await.management,
+            CREATE_PATH,
+            MANAGEMENT,
+            &create,
+        )
+        .await,
+    );
+    // Simulate a protected sandbox discovered in the local store. The hosted
+    // patch route itself will never accept this label.
+    let mut store = open_store(&db).await;
+    let target = sandbox.target.clone();
+    let mut record = store.hosted_record(&target).unwrap().unwrap();
+    sandbox.metadata.insert("ppr.ignore".into(), "false".into());
+    record.sandbox = sandbox;
+    store
+        .save_hosted_patch(
+            pp_store::HostedMutation {
+                account_id: &target.account_id,
+                host_id: &target.host_id,
+                purpose: "operator-test",
+                resource: "local",
+                id: "mark-protected",
+                fingerprint: b"protected",
+            },
+            &json!({}),
+            Some(&record),
+        )
+        .unwrap();
+    drop(store);
+    let routers = open(&db, 1).await;
+    let delete = wire::Delete {
+        target: target.clone(),
+        budget: budget(),
+        operation_id: "protected".into(),
+        originating_key_id: "key-1".into(),
+    };
+    let outcome: DeleteOutcome = posted(&routers.management, DELETE_PATH, DELETE, delete).await;
+    assert!(matches!(outcome, DeleteOutcome::Rejected { reason, .. } if reason == "not_found"));
+    let path = format!("/v0/sandboxes/{}", target.sandbox_id);
+    assert_eq!(
+        request(&routers.standalone, "GET", &path, STANDALONE, json!({}))
+            .await
+            .status(),
+        StatusCode::OK
+    );
+}
+
+#[tokio::test]
 async fn retired_disks_keep_their_quota_until_authorized_deletion() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("runtime.sqlite");

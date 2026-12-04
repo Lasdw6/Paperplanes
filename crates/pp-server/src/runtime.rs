@@ -305,10 +305,9 @@ impl Runtime {
                 }
             }
             let sandboxes = self.read_store()?.sandboxes()?;
-            for sandbox in sandboxes
-                .into_iter()
-                .filter(|sandbox| sandbox.node_id == FAKE_NODE)
-            {
+            for sandbox in sandboxes.into_iter().filter(|sandbox| {
+                sandbox.node_id == FAKE_NODE && !sandbox.labels.contains_key(PROTECTED_LABEL)
+            }) {
                 if self.read_store()?.sandbox_is_hosted(sandbox.id)? {
                     self.store()?.mark_sandbox_dead(sandbox.id)?;
                     continue;
@@ -329,6 +328,10 @@ impl Runtime {
 
     pub(crate) fn has_hosted(&self) -> bool {
         self.hosted_enabled.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn require_storage(&self) -> Result<(), RuntimeError> {
+        self.storage.require_available()
     }
 
     pub(crate) fn storage_unavailable(&self) -> bool {
@@ -883,6 +886,14 @@ impl Runtime {
         if let Some(started) = admission {
             record_exec_phase(id, "exec_admit", started.elapsed());
         }
+        self.authorized_guest(id, request)
+    }
+
+    pub(crate) fn authorized_guest(
+        &self,
+        id: Uuid,
+        request: Request,
+    ) -> Result<Reply, RuntimeError> {
         match self.call_live_vm(NodeRequest::Guest { id, request })? {
             NodeReply::Guest(Reply::NotFound) => {
                 Err(RuntimeError::NotFound("guest file not found"))

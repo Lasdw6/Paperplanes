@@ -1,0 +1,659 @@
+use super::*;
+use axum::body::Body;
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use pp_store::{HostedAdmission, HostedRecord, JournalUpdate, PreparedReservation, ProofUse};
+use ring::{rand::SystemRandom, signature};
+use serde_json::{Value, json};
+use tower::ServiceExt;
+
+const FIXTURES: &str =
+    include_str!("../../../../../contracts/runtime-api/hosted-v1/conformance.json");
+const ORIGIN: &str = "https://h1.sandboxes.example.net";
+const EPOCH: u64 = 1_796_320_800;
+
+fn sample<T: DeserializeOwned>(fixtures: &Value, kind: &str) -> T {
+    serde_json::from_value(
+        fixtures["samples"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|sample| sample["schema"] == kind)
+            .unwrap()["value"]
+            .clone(),
+    )
+    .unwrap()
+}
+
+fn new_key() -> (Vec<u8>, jws::SessionSigner, wire::PublicJwk) {
+    let pkcs8 = signature::EcdsaKeyPair::generate_pkcs8(
+        &signature::ECDSA_P256_SHA256_FIXED_SIGNING,
+        &SystemRandom::new(),
+    )
+    .unwrap();
+    let key = jws::SessionSigner::from_pkcs8(pkcs8.as_ref()).unwrap();
+    let point = key.public();
+    let jwk = wire::PublicJwk {
+        kty: "EC".into(),
+        crv: "P-256".into(),
+        x: URL_SAFE_NO_PAD.encode(&point[1..33]),
+        y: URL_SAFE_NO_PAD.encode(&point[33..]),
+    };
+    (pkcs8.as_ref().to_vec(), key, jwk)
+}
+
+fn trust(root: wire::PublicJwk) -> DataTrust {
+    DataTrust {
+        bootstrap_issuer: "https://paperplanes.sh".into(),
+        root,
+        session_issuer: ORIGIN.into(),
+        session_kid: "local-session".into(),
+        session_key_pkcs8: new_key().0,
+    }
+}
+
+#[test]
+fn pending_lease_shortening_fences_data_before_the_acknowledgement() {
+    let fixtures: Value = serde_json::from_str(FIXTURES).unwrap();
+    let grant: wire::ContinuationGrant = sample(&fixtures, "ContinuationGrant");
+    let now = EPOCH * 1000;
+    let mut store = Store::in_memory("local").unwrap();
+    seed(&mut store, &fixtures, &grant.target, None, now);
+    let mut sandbox = store.hosted_record(&grant.target).unwrap().unwrap().sandbox;
+    sandbox.revision += 1;
+    sandbox.lease.expires_at = from_ms(now + 1000).unwrap();
+    store
+        .stage_hosted_lease(&pp_store::HostedLeaseChange {
+            sandbox,
+            expires_at_ms: now + 1000,
+            mutation_id: "shorten".into(),
+            fingerprint: [1; 32],
+        })
+        .unwrap();
+    assert_eq!(
+        live_record(&store, &grant.target, now)
+            .unwrap()
+            .expires_at_ms,
+        now + 1000
+    );
+    assert_eq!(
+        live_record(&store, &grant.target, now + 1000)
+            .err()
+            .unwrap()
+            .1,
+        "lease_expired"
+    );
+    store
+        .revoke_hosted(
+            &grant.target.account_id,
+            &grant.target.host_id,
+            "grant",
+            &grant.grant_id,
+            &from_ms(now).unwrap(),
+            None,
+        )
+        .unwrap();
+    assert_eq!(
+        renewal_grant(&store, &grant.target, &grant.grant_id, now)
+            .unwrap_err()
+            .1,
+        "grant_revoked"
+    );
+}
+
+fn seed(store: &mut Store, fixture: &Value, target: &wire::Target, jkt: Option<String>, now: u64) {
+    store
+        .pin_hosted_enrollment(&target.account_id, &target.host_id, ORIGIN)
+        .unwrap();
+    store
+        .pin_hosted_data(&target.account_id, &target.host_id, b"fixture")
+        .unwrap();
+    store
+        .register_catalog(
+            &pp_profile::built_in_profiles().unwrap(),
+            &pp_api::Node {
+                id: "fixture".into(),
+                state: pp_api::NodeState::Ready,
+                protocol_version: pp_api::NODE_PROTOCOL_VERSION.into(),
+            },
+        )
+        .unwrap();
+    let attempt = wire::Attempt {
+        account_id: target.account_id.clone(),
+        host_id: target.host_id.clone(),
+        attempt_key: "fixture".into(),
+        operation_id: "fixture".into(),
+    };
+    let prepared = PreparedReservation::new(&pp_api::Sandbox {
+        id: target.sandbox_id,
+        profile_id: "agent".into(),
+        template_id: "agent".into(),
+        node_id: "fixture".into(),
+        state: pp_api::SandboxState::Running,
+        labels: Default::default(),
+        created_at_ms: now,
+    })
+    .unwrap();
+    assert!(matches!(
+        store
+            .admit_hosted(
+                &attempt,
+                b"fixture",
+                &prepared,
+                pp_store::HostedLimits {
+                    max_per_node: 10,
+                    max_sandboxes: 10,
+                    disk_mib: 1,
+                    max_disk_mib: 10,
+                },
+                || Ok(None)
+            )
+            .unwrap(),
+        HostedAdmission::Launch
+    ));
+    let mut sandbox: wire::Sandbox = serde_json::from_value(
+        fixture["cases"]["lost_reply"][2]["response"]["value"]["sandbox"].clone(),
+    )
+    .unwrap();
+    sandbox.target = target.clone();
+    let mut grant: wire::ContinuationGrant = sample(fixture, "ContinuationGrant");
+    grant.target = target.clone();
+    if let Some(jkt) = jkt {
+        grant.client_key_thumbprint = jkt;
+    }
+    let expires_at_ms = runtime::hosted::parse_ms(&sandbox.lease.expires_at).unwrap();
+    store
+        .publish_hosted(
+            &attempt,
+            &HostedRecord {
+                sandbox,
+                grant: Some(grant),
+                expires_at_ms,
+            },
+        )
+        .unwrap();
+}
+
+fn install(store: &mut Store, target: &wire::Target, jwk: wire::PublicJwk) {
+    let set = wire::SignerSetClaims {
+        account_id: target.account_id.clone(),
+        root_id: "root-1".into(),
+        version: 1,
+        signers: vec![wire::Signer {
+            kid: "signer-1".into(),
+            public_jwk: jwk,
+        }],
+    };
+    assert!(matches!(
+        store
+            .install_hosted_signers(&target.host_id, &set, b"fixture", "time")
+            .unwrap(),
+        JournalUpdate::Applied(_)
+    ));
+}
+
+#[test]
+fn phase_zero_access_fixtures_use_the_production_verifier_and_replay_store() {
+    let fixtures: Value = serde_json::from_str(FIXTURES).unwrap();
+    let signed = &fixtures["signed_examples"];
+    let root = serde_json::from_value(signed["public_keys"]["root-1"].clone()).unwrap();
+    let signer: wire::PublicJwk =
+        serde_json::from_value(signed["public_keys"]["signer-1"].clone()).unwrap();
+    let verifier = Verifier::new(trust(root)).unwrap();
+    for case in fixtures["access_cases"].as_array().unwrap() {
+        let input = &case["request"];
+        let target: wire::Target = serde_json::from_value(input["target"].clone()).unwrap();
+        let now = input["now"].as_u64().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("store.sqlite");
+        let mut store = Store::open(&path, "local").unwrap();
+        seed(&mut store, &fixtures, &target, None, now * 1000);
+        install(&mut store, &target, signer.clone());
+        if input["proof_seen"] == true {
+            let grant: wire::ContinuationGrant = sample(&fixtures, "ContinuationGrant");
+            let proof: wire::DpopClaims = sample(&fixtures, "DpopClaims");
+            assert!(
+                store
+                    .consume_hosted_proof(
+                        &target,
+                        ProofUse {
+                            jkt: &grant.client_key_thumbprint,
+                            jti: &proof.jti,
+                            now: now as i64,
+                            retain_through: (proof.iat + 60) as i64,
+                        },
+                        None
+                    )
+                    .unwrap()
+            );
+            drop(store);
+            store = Store::open(&path, "local").unwrap();
+        }
+        if input["revoked"] == true {
+            assert!(matches!(
+                store
+                    .revoke_hosted(
+                        &target.account_id,
+                        &target.host_id,
+                        "grant",
+                        "grant-1",
+                        "time",
+                        Some(1)
+                    )
+                    .unwrap(),
+                JournalUpdate::Applied(_)
+            ));
+        }
+        let outcome = verifier.authorize(
+            &mut store,
+            &target,
+            DataProof {
+                token: signed["bootstrap"].as_str().unwrap(),
+                proof: signed["exec_proof"].as_str().unwrap(),
+                destination: Destination {
+                    method: input["htm"].as_str().unwrap(),
+                    htu: input["htu"].as_str().unwrap(),
+                },
+                operation: serde_json::from_value(input["operation"].clone()).unwrap(),
+                nonce: input["required_nonce"].as_str().or(input["nonce"].as_str()),
+            },
+            now * 1000,
+        );
+        assert_eq!(
+            outcome.err().map(|failure| failure.1),
+            case["code"].as_str(),
+            "{}",
+            case["name"]
+        );
+    }
+}
+
+fn sign_proof(
+    client: &jws::SessionSigner,
+    jwk: &wire::PublicJwk,
+    method: &str,
+    htu: &str,
+    now: u64,
+    token: Option<&str>,
+    nonce: Option<&str>,
+) -> String {
+    client
+        .sign(
+            &wire::DpopHeader {
+                alg: "ES256".into(),
+                typ: "dpop+jwt".into(),
+                jwk: jwk.clone(),
+            },
+            &wire::DpopClaims {
+                jti: Uuid::new_v4().to_string(),
+                htm: method.into(),
+                htu: htu.into(),
+                iat: now,
+                ath: token.map(jws::digest),
+                nonce: nonce.map(str::to_owned),
+            },
+        )
+        .unwrap()
+}
+
+#[test]
+fn renewal_after_bootstrap_expiry_needs_no_hosted_signer_and_uses_a_single_nonce() {
+    let fixtures: Value = serde_json::from_str(FIXTURES).unwrap();
+    let grant: wire::ContinuationGrant = sample(&fixtures, "ContinuationGrant");
+    let (_, signer, jwk) = new_key();
+    let (_, client, client_jwk) = new_key();
+    let verifier = Verifier::new(trust(new_key().2)).unwrap();
+    let mut store = Store::in_memory("local").unwrap();
+    let now = EPOCH + 360;
+    let target = grant.target;
+    seed(
+        &mut store,
+        &fixtures,
+        &target,
+        Some(jws::thumbprint(&client_jwk)),
+        now * 1000,
+    );
+    install(&mut store, &target, jwk);
+    let (grant, _) = renewal_grant(&store, &target, "grant-1", now * 1000).unwrap();
+    let session_path = format!("{ORIGIN}{PREFIX}{}/sessions", target.sandbox_id);
+    let exec_path = format!("{ORIGIN}{PREFIX}{}/exec", target.sandbox_id);
+    let expired = signer
+        .sign(
+            &sample::<wire::BootstrapHeader>(&fixtures, "BootstrapHeader"),
+            &wire::TokenClaims {
+                iss: "https://paperplanes.sh".into(),
+                aud: jws::AUDIENCE.into(),
+                account_id: target.account_id.clone(),
+                sub: target.sandbox_id,
+                host_id: target.host_id.clone(),
+                generation: target.generation,
+                operations: grant.operations.clone(),
+                cnf: wire::Confirmation {
+                    jkt: grant.client_key_thumbprint.clone(),
+                },
+                grant_id: "grant-1".into(),
+                jti: "expired".into(),
+                iat: EPOCH,
+                nbf: EPOCH,
+                exp: EPOCH + 300,
+            },
+        )
+        .unwrap();
+    let proof = sign_proof(
+        &client,
+        &client_jwk,
+        "POST",
+        &exec_path,
+        now,
+        Some(&expired),
+        None,
+    );
+    assert_eq!(
+        verifier
+            .authorize(
+                &mut store,
+                &target,
+                DataProof {
+                    token: &expired,
+                    proof: &proof,
+                    destination: Destination {
+                        method: "POST",
+                        htu: &exec_path
+                    },
+                    operation: wire::DataOperation::Exec,
+                    nonce: None,
+                },
+                now * 1000
+            )
+            .err()
+            .unwrap()
+            .1,
+        "invalid_token"
+    );
+    store
+        .revoke_hosted(
+            &target.account_id,
+            &target.host_id,
+            "signer",
+            "signer-1",
+            "time",
+            Some(1),
+        )
+        .unwrap();
+    store
+        .hosted_challenge(&target, &grant, now as i64, "nonce", (now + 60) as i64)
+        .unwrap();
+    let proof = sign_proof(
+        &client,
+        &client_jwk,
+        "POST",
+        &session_path,
+        now,
+        None,
+        Some("nonce"),
+    );
+    let renew = |store: &mut Store| {
+        verifier.session(
+            store,
+            &target,
+            "grant-1",
+            &proof,
+            Destination {
+                method: "POST",
+                htu: &session_path,
+            },
+            now * 1000,
+        )
+    };
+    let token = renew(&mut store).unwrap().access_token;
+    assert_eq!(renew(&mut store).unwrap_err().1, "invalid_dpop_proof");
+    let proof = sign_proof(
+        &client,
+        &client_jwk,
+        "POST",
+        &exec_path,
+        now,
+        Some(&token),
+        None,
+    );
+    let exec = |store: &mut Store| {
+        verifier.authorize(
+            store,
+            &target,
+            DataProof {
+                token: &token,
+                proof: &proof,
+                destination: Destination {
+                    method: "POST",
+                    htu: &exec_path,
+                },
+                operation: wire::DataOperation::Exec,
+                nonce: None,
+            },
+            now * 1000,
+        )
+    };
+    assert!(exec(&mut store).is_ok());
+    store
+        .revoke_hosted(
+            &target.account_id,
+            &target.host_id,
+            "account_key",
+            "key-1",
+            "time",
+            None,
+        )
+        .unwrap();
+    assert_eq!(exec(&mut store).err().unwrap().1, "grant_revoked");
+    assert_eq!(renew(&mut store).unwrap_err().1, "grant_revoked");
+}
+
+#[test]
+fn signed_negative_payloads_reach_the_production_verifier() {
+    let fixtures: Value = serde_json::from_str(FIXTURES).unwrap();
+    let negatives = fixtures["invalid"].as_array().unwrap();
+    let invalid = |schema: &str| {
+        negatives
+            .iter()
+            .find(|sample| sample["schema"] == schema)
+            .unwrap()["value"]
+            .clone()
+    };
+    let grant: wire::ContinuationGrant = sample(&fixtures, "ContinuationGrant");
+    let (_, signer, jwk) = new_key();
+    let (_, client, client_jwk) = new_key();
+    let verifier = Verifier::new(trust(new_key().2)).unwrap();
+    let mut store = Store::in_memory("local").unwrap();
+    let target = grant.target;
+    let jkt = jws::thumbprint(&client_jwk);
+    seed(
+        &mut store,
+        &fixtures,
+        &target,
+        Some(jkt.clone()),
+        EPOCH * 1000,
+    );
+    install(&mut store, &target, jwk);
+    let header: wire::BootstrapHeader = sample(&fixtures, "BootstrapHeader");
+    let mut duplicate: wire::TokenClaims = serde_json::from_value(invalid("TokenClaims")).unwrap();
+    duplicate.cnf.jkt = jkt;
+    let file_path = format!("{ORIGIN}{PREFIX}{}/files", target.sandbox_id);
+    let invalid_token = signer.sign(&header, &duplicate).unwrap();
+    let proof = sign_proof(
+        &client,
+        &client_jwk,
+        "GET",
+        &file_path,
+        EPOCH,
+        Some(&invalid_token),
+        None,
+    );
+    let code = |store: &mut Store, token: &str, proof: &str| {
+        verifier
+            .authorize(
+                store,
+                &target,
+                DataProof {
+                    token,
+                    proof,
+                    destination: Destination {
+                        method: "GET",
+                        htu: &file_path,
+                    },
+                    operation: wire::DataOperation::FilesRead,
+                    nonce: None,
+                },
+                EPOCH * 1000,
+            )
+            .err()
+            .map(|error| error.1)
+    };
+    assert_eq!(
+        code(&mut store, &invalid_token, &proof),
+        Some("invalid_token")
+    );
+    duplicate.operations = vec![wire::DataOperation::FilesRead];
+    let valid_token = signer.sign(&header, &duplicate).unwrap();
+    let mut invalid_proof: wire::DpopClaims =
+        serde_json::from_value(invalid("DpopClaims")).unwrap();
+    invalid_proof.ath = Some(jws::digest(&valid_token));
+    let proof_header = wire::DpopHeader {
+        alg: "ES256".into(),
+        typ: "dpop+jwt".into(),
+        jwk: client_jwk,
+    };
+    let proof = client.sign(&proof_header, &invalid_proof).unwrap();
+    assert_eq!(
+        code(&mut store, &valid_token, &proof),
+        Some("invalid_dpop_proof")
+    );
+    invalid_proof.htu = file_path.clone();
+    let proof = client.sign(&proof_header, &invalid_proof).unwrap();
+    assert_eq!(code(&mut store, &valid_token, &proof), None);
+}
+
+fn test_routers() -> HostedRouters {
+    hosted_routers(Store::in_memory("local").unwrap(), RuntimeToken::new("standalone").unwrap(),
+        &pp_profile::built_in_profiles().unwrap(), None, NonZeroU32::MAX,
+        HostedOptions {
+            enrollment: serde_json::from_value(json!({
+                "account_id":"acme", "host_id":"host-1", "data_origin":ORIGIN, "trust_root_id":"root-1",
+                "profiles":{"agent":{"revision":"rev-1","lease":{"default_seconds":1800,"maximum_seconds":3600}}}
+            })).unwrap(),
+            management: HostedManagementCredentials {
+                lifecycle: RuntimeToken::new("lifecycle").unwrap(), customer_delete: RuntimeToken::new("delete").unwrap(),
+            },
+            data: HostedDataCredentials {
+                trust_admin: RuntimeToken::new("signers").unwrap(), local_operator: RuntimeToken::new("operator").unwrap(),
+            },
+            trust: trust(new_key().2),
+        }).unwrap()
+}
+
+#[tokio::test]
+async fn listener_credentials_are_purpose_scoped() {
+    let routers = test_routers();
+    for operation in ["exec", "files"] {
+        let reply = routers
+            .data
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(if operation == "exec" { "POST" } else { "GET" })
+                    .uri(format!("{PREFIX}{}/{operation}", Uuid::new_v4()))
+                    .header(header::AUTHORIZATION, "Bearer standalone")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(reply.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    for prefix in ["-", "_"] {
+        let thumbprint = format!("{prefix}{}", "A".repeat(42));
+        let revoke = |credential| {
+            Request::builder()
+                .method("POST")
+                .uri("/hosted/v1/local-revocations")
+                .header(header::AUTHORIZATION, format!("Bearer {credential}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({"kind":"binding", "subject_id":thumbprint}).to_string(),
+                ))
+                .unwrap()
+        };
+        let reply = routers
+            .data
+            .clone()
+            .oneshot(revoke("operator"))
+            .await
+            .unwrap();
+        assert_eq!(reply.status(), StatusCode::NOT_FOUND);
+        let reply = routers
+            .management
+            .clone()
+            .oneshot(revoke("lifecycle"))
+            .await
+            .unwrap();
+        assert_eq!(reply.status(), StatusCode::FORBIDDEN);
+        let reply = routers
+            .management
+            .clone()
+            .oneshot(revoke("operator"))
+            .await
+            .unwrap();
+        assert_eq!(reply.status(), StatusCode::NO_CONTENT);
+    }
+}
+
+#[tokio::test]
+async fn invalid_management_shapes_reach_the_real_router() {
+    let fixtures: Value = serde_json::from_str(FIXTURES).unwrap();
+    let routers = test_routers();
+    let mut invalid = fixtures["invalid"].as_array().unwrap().clone();
+    let mut invalid_scope = fixtures["cases"]["lost_reply"][0]["request"]["value"].clone();
+    invalid_scope["binding"]["operations"] = json!(["data:exec"]);
+    invalid.push(json!({"schema":"Create","value":invalid_scope}));
+    for (index, case) in invalid.iter().enumerate() {
+        let (method, path) = match case["schema"].as_str().unwrap() {
+            "Create" => ("POST", "/hosted/v1/sandboxes"),
+            "Patch" => ("PATCH", "/hosted/v1/sandboxes"),
+            "RevokeAccess" => ("POST", "/hosted/v1/revocations"),
+            _ => continue,
+        };
+        let mut body = case["value"].clone();
+        if body.get("budget").is_some() {
+            body["budget"]["deadline_ms"] = json!(now_ms().unwrap() + 30_000);
+        }
+        let response = routers
+            .management
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(method)
+                    .uri(path)
+                    .header("Authorization", "Bearer lifecycle")
+                    .header("Content-Type", "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        if index == 0 {
+            let body = axum::body::to_bytes(response.into_body(), 2048)
+                .await
+                .unwrap();
+            assert_eq!(
+                serde_json::from_slice::<Value>(&body).unwrap()["reason"],
+                "policy_denied"
+            );
+        } else {
+            assert_eq!(
+                response.status(),
+                StatusCode::BAD_REQUEST,
+                "{}",
+                case["schema"]
+            );
+        }
+    }
+}
