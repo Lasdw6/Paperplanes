@@ -16,7 +16,7 @@ use std::{
     num::NonZeroU32,
     sync::{
         Arc, Mutex, MutexGuard, Weak,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicU64, Ordering},
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -99,7 +99,7 @@ pub(crate) struct Runtime {
     sandbox_locks: Mutex<HashMap<Uuid, Weak<Mutex<()>>>>,
     reservations_changed: watch::Sender<()>,
     reconciliation_errors: Mutex<HashMap<Uuid, Instant>>,
-    storage_unavailable: AtomicBool,
+    storage: Arc<StorageHealth>,
 }
 
 #[derive(Default)]
@@ -110,6 +110,7 @@ enum CreateProgress {
     #[default]
     Waiting,
     Staging(Uuid),
+    Staged,
     Cancelled,
 }
 
@@ -131,11 +132,29 @@ impl CreateCancellation {
         Ok(())
     }
 
+    fn complete_staging(&self) -> Result<(), RuntimeError> {
+        let mut progress = self.0.lock().map_err(|_| RuntimeError::Poisoned)?;
+        if !matches!(*progress, CreateProgress::Staging(_)) {
+            return Err(RuntimeError::Conflict("sandbox create was cancelled"));
+        }
+        // A subsequent disconnect leaves publication to the handler or the
+        // reconciliation sweep. Once readiness is committed a retry can publish.
+        *progress = CreateProgress::Staged;
+        Ok(())
+    }
+
     pub(crate) fn cancel(&self) -> Option<Uuid> {
         let mut progress = self.0.lock().ok()?;
-        match std::mem::replace(&mut *progress, CreateProgress::Cancelled) {
-            CreateProgress::Staging(id) => Some(id),
-            _ => None,
+        match *progress {
+            CreateProgress::Staging(id) => {
+                *progress = CreateProgress::Cancelled;
+                Some(id)
+            }
+            CreateProgress::Waiting => {
+                *progress = CreateProgress::Cancelled;
+                None
+            }
+            CreateProgress::Staged | CreateProgress::Cancelled => None,
         }
     }
 }
@@ -146,11 +165,62 @@ pub(crate) enum CreateOutcome {
     Pending(Uuid),
 }
 
+#[derive(Default)]
+pub(crate) struct StorageHealth(AtomicU64);
+
+impl StorageHealth {
+    fn generation(&self) -> u64 {
+        self.0.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn require_available(&self) -> Result<(), RuntimeError> {
+        if self.generation() & 1 == 0 {
+            Ok(())
+        } else {
+            Err(RuntimeError::StorageUnavailable)
+        }
+    }
+
+    pub(crate) fn observe(&self, error: RuntimeError) -> RuntimeError {
+        if !error.is_store_failure() {
+            return error;
+        }
+        // The low bit indicates an outage. Every new failure changes the
+        // generation so an older recovery cannot clear it.
+        let previous = self
+            .0
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |state| {
+                Some(state.wrapping_add(2) | 1)
+            })
+            .expect("storage generation always advances");
+        if previous & 1 == 0 {
+            tracing::error!(%error, "runtime state storage is unavailable");
+        }
+        RuntimeError::StorageUnavailable
+    }
+
+    fn recover(&self, generation: u64) {
+        if self
+            .0
+            .compare_exchange(
+                generation,
+                generation & !1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+        {
+            tracing::info!("runtime state storage recovered");
+        }
+    }
+}
+
 impl RuntimeError {
     fn is_store_failure(&self) -> bool {
         match self {
             Self::Store(error) => error.storage_unavailable(),
             Self::ReservationCommit(error) => error.storage_unavailable(),
+            Self::ReservationWriterStopped => true,
             _ => false,
         }
     }
@@ -198,8 +268,9 @@ impl Runtime {
             .map(|profile| (profile.id.clone(), profile))
             .collect();
         let store = Arc::new(Mutex::new(store));
-        let reservation_writer =
-            ReservationWriter::start(Arc::clone(&store)).map_err(StoreError::from)?;
+        let storage = Arc::new(StorageHealth::default());
+        let reservation_writer = ReservationWriter::start(Arc::clone(&store), Arc::clone(&storage))
+            .map_err(StoreError::from)?;
         let runtime = Self {
             store,
             reservation_writer,
@@ -210,7 +281,7 @@ impl Runtime {
             sandbox_locks: Mutex::new(HashMap::new()),
             reservations_changed: watch::Sender::new(()),
             reconciliation_errors: Mutex::new(HashMap::new()),
-            storage_unavailable: AtomicBool::new(false),
+            storage,
         };
         runtime.recover()?;
         Ok(runtime)
@@ -247,29 +318,16 @@ impl Runtime {
     }
 
     pub(crate) fn storage_unavailable(&self) -> bool {
-        self.storage_unavailable.load(Ordering::Acquire)
-    }
-
-    fn require_storage(&self) -> Result<(), RuntimeError> {
-        if self.storage_unavailable() {
-            Err(RuntimeError::StorageUnavailable)
-        } else {
-            Ok(())
-        }
+        self.storage.require_available().is_err()
     }
 
     pub(crate) fn observe_store_error(&self, error: RuntimeError) -> RuntimeError {
-        if !error.is_store_failure() {
-            return error;
-        }
-        if !self.storage_unavailable.swap(true, Ordering::AcqRel) {
-            tracing::error!(%error, "runtime state storage is unavailable");
-        }
-        RuntimeError::StorageUnavailable
+        self.storage.observe(error)
     }
 
     pub(crate) fn maintain(&self, purge_keys: bool) -> Result<(), RuntimeError> {
-        let recovering = self.storage_unavailable();
+        let generation = self.storage.generation();
+        let recovering = generation & 1 != 0;
         if recovering {
             let mut store = self.store()?;
             if let Some(reopened) = store.reopen_writer()? {
@@ -285,18 +343,18 @@ impl Runtime {
         if purge_keys {
             self.purge_keys()?;
         }
-        self.reconcile_node()?;
-        if recovering {
-            self.storage_unavailable.store(false, Ordering::Release);
-            tracing::info!("runtime state storage recovered");
+        let reconciled = self.reconcile_node()?;
+        if recovering && reconciled {
+            self.storage.recover(generation);
         }
         Ok(())
     }
 
-    pub(crate) fn reconcile_node(&self) -> Result<(), RuntimeError> {
+    pub(crate) fn reconcile_node(&self) -> Result<bool, RuntimeError> {
         let Backend::Node(node) = &self.backend else {
-            return Ok(());
+            return Ok(true);
         };
+        let mut reconciled = true;
         if let Ok(mut errors) = self.reconciliation_errors.lock() {
             errors.retain(|_, logged| logged.elapsed() < RECONCILE_LOG_INTERVAL);
         }
@@ -328,6 +386,7 @@ impl Runtime {
             }
             if let Err(error) = self.reconcile_orphan(id) {
                 self.handle_reconciliation_error(id, error)?;
+                reconciled = false;
             }
         }
         let machines: HashSet<_> = machines.into_iter().collect();
@@ -338,17 +397,19 @@ impl Runtime {
         for (sandbox, pending) in missing.chain(pending.iter().map(|sandbox| (sandbox, true))) {
             if let Err(error) = self.reconcile_sandbox(sandbox, pending) {
                 self.handle_reconciliation_error(sandbox.id, error)?;
+                reconciled = false;
             }
         }
         for sandbox in unpublished {
-            if let Err(error) = self.reconcile_unpublished(&sandbox) {
+            if let Err(error) = self.reconcile_unpublished(&sandbox, cutoff) {
                 self.handle_reconciliation_error(sandbox.id, error)?;
+                reconciled = false;
             }
         }
-        Ok(())
+        Ok(reconciled)
     }
 
-    fn reconcile_unpublished(&self, sandbox: &Sandbox) -> Result<(), RuntimeError> {
+    fn reconcile_unpublished(&self, sandbox: &Sandbox, cutoff_ms: i64) -> Result<(), RuntimeError> {
         if sandbox.labels.contains_key(PROTECTED_LABEL) {
             return Ok(());
         }
@@ -358,7 +419,12 @@ impl Runtime {
             return Ok(());
         };
         // The create handler retains a reference across the optional initial exec.
-        if Arc::strong_count(&lock) > 1 || !self.read_store()?.can_reclaim_unpublished(id)? {
+        if Arc::strong_count(&lock) > 1 {
+            return Ok(());
+        }
+        // A timed-out node delete can continue in the background. Fence replay
+        // durably before sending it so a retry cannot publish a sandbox being removed.
+        if !self.store()?.begin_reclaim_unpublished(id, cutoff_ms)? {
             return Ok(());
         }
         self.backend.delete(id)?;
@@ -371,11 +437,13 @@ impl Runtime {
     pub(crate) fn publish_sandbox(&self, id: Uuid) -> Result<(), RuntimeError> {
         let lock = self.sandbox_lock(id)?;
         let _guard = lock.lock().map_err(|_| RuntimeError::Poisoned)?;
-        match self.store()?.publish_sandbox(id) {
+        let store = self.store()?;
+        self.storage.require_available()?;
+        match store.publish_sandbox(id) {
             Err(StoreError::SandboxMissing(_)) => Err(RuntimeError::Conflict(
                 "sandbox create expired before publication",
             )),
-            result => result.map_err(RuntimeError::from),
+            result => result.map_err(|error| self.observe_store_error(error.into())),
         }
     }
 
@@ -510,7 +578,7 @@ impl Runtime {
         mutation_started: Instant,
         cancellation: &CreateCancellation,
     ) -> Result<CreateOutcome, RuntimeError> {
-        self.require_storage()?;
+        self.storage.require_available()?;
         cancellation.check()?;
         let mutate_wait = mutation_started.elapsed();
         if request.labels.contains_key(PROTECTED_LABEL) {
@@ -583,14 +651,21 @@ impl Runtime {
         drop(admission);
         if let Err(error) = cancellation
             .register(sandbox.id)
+            .and_then(|()| self.storage.require_available())
             .and_then(|()| self.start_vm(sandbox.id, profile.clone()))
-            .and_then(|()| cancellation.check())
+            .and_then(|()| cancellation.complete_staging())
             .and_then(|()| self.finish_reservation(sandbox.id))
         {
-            match self.backend.delete(sandbox.id) {
-                Ok(()) => self.cancel_reservation(sandbox.id)?,
-                Err(cleanup) => {
-                    tracing::error!(sandbox = %sandbox.id, %cleanup, "sandbox reservation cleanup failed")
+            let error = self.observe_store_error(error);
+            let cleanup = self
+                .backend
+                .delete(sandbox.id)
+                .and_then(|()| self.cancel_reservation(sandbox.id));
+            if let Err(cleanup) = cleanup {
+                let cleanup = self.observe_store_error(cleanup);
+                tracing::error!(sandbox = %sandbox.id, %cleanup, "sandbox reservation cleanup failed");
+                if matches!(cleanup, RuntimeError::StorageUnavailable) {
+                    return Err(cleanup);
                 }
             }
             return Err(error);
@@ -681,7 +756,7 @@ impl Runtime {
     }
 
     pub(crate) fn set_state(&self, id: Uuid, state: SandboxState) -> Result<Sandbox, RuntimeError> {
-        self.require_storage()?;
+        self.storage.require_available()?;
         let lock = self.sandbox_lock(id)?;
         let _sandbox_lock = match lock.try_lock() {
             Ok(lock) => lock,
@@ -700,15 +775,22 @@ impl Runtime {
             return Ok(sandbox);
         }
 
+        self.storage.require_available()?;
         self.set_vm_state(id, state)?;
-        match self.store()?.update_sandbox_state(id, state) {
+        let updated = self
+            .store()?
+            .update_sandbox_state(id, state)
+            .map_err(|error| self.observe_store_error(error.into()));
+        match updated {
             Ok(()) => {}
-            Err(StoreError::SandboxMissing(_)) => {
+            Err(RuntimeError::Store(StoreError::SandboxMissing(_))) => {
                 return Err(RuntimeError::NotFound("sandbox not found"));
             }
             Err(error) => {
-                self.set_vm_state(id, sandbox.state)?;
-                return Err(error.into());
+                if let Err(rollback) = self.set_vm_state(id, sandbox.state) {
+                    tracing::error!(sandbox = %id, %rollback, "sandbox state rollback failed");
+                }
+                return Err(error);
             }
         }
         sandbox.state = state;
@@ -716,7 +798,7 @@ impl Runtime {
     }
 
     pub(crate) fn delete(&self, id: Uuid) -> Result<(), RuntimeError> {
-        self.require_storage()?;
+        self.storage.require_available()?;
         let lock = self.sandbox_lock(id)?;
         let _guard = lock.lock().map_err(|_| RuntimeError::Poisoned)?;
         let (sandbox, deleted) = self
@@ -728,10 +810,11 @@ impl Runtime {
             return Ok(());
         }
         self.ensure_current_node(&sandbox)?;
+        self.storage.require_available()?;
         self.backend.delete(id)?;
         match self.store()?.mark_sandbox_deleted(id) {
             Ok(()) | Err(StoreError::SandboxMissing(_)) => Ok(()),
-            Err(error) => Err(error.into()),
+            Err(error) => Err(self.observe_store_error(error.into())),
         }
     }
 
@@ -865,6 +948,39 @@ fn ensure_unprotected(sandbox: &Sandbox) -> Result<(), RuntimeError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn staging_completion_and_disconnect_choose_one_owner_for_cleanup() {
+        let id = Uuid::new_v4();
+        let before = CreateCancellation::default();
+        assert_eq!(before.cancel(), None);
+        assert!(before.register(id).is_err());
+
+        let during = CreateCancellation::default();
+        during.register(id).unwrap();
+        assert_eq!(during.cancel(), Some(id));
+        assert!(during.complete_staging().is_err());
+        assert_eq!(during.cancel(), None);
+
+        let after = CreateCancellation::default();
+        after.register(id).unwrap();
+        after.complete_staging().unwrap();
+        assert_eq!(after.cancel(), None);
+        assert!(after.check().is_ok());
+    }
+
+    #[test]
+    fn recovery_cannot_clear_a_concurrent_storage_failure() {
+        let storage = StorageHealth::default();
+        let fail = || storage.observe(StoreError::from(std::io::Error::other("I/O fault")).into());
+        assert!(matches!(fail(), RuntimeError::StorageUnavailable));
+        let earlier = storage.generation();
+        assert!(matches!(fail(), RuntimeError::StorageUnavailable));
+        storage.recover(earlier);
+        assert!(storage.require_available().is_err());
+        storage.recover(storage.generation());
+        assert!(storage.require_available().is_ok());
+    }
 
     #[test]
     fn reconciliation_throttles_repeated_errors_independently_per_id() {

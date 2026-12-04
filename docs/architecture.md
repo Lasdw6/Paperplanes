@@ -29,10 +29,13 @@ returns HTTP 201 only after a second batch commits readiness. The writer
 reports a failed transaction to each caller in the batch. A crash before
 reservation commit leaves no VM to recover. A crash after reservation
 commit leaves a pending row until reconciliation confirms node cleanup.
-A crash after readiness commit preserves the create response for a keyed
-retry, even if the original response never reached the client. A ready
-sandbox remains listed and counts against capacity in this case. Use an
-idempotency key to recover its ID after a lost response.
+The API records publication immediately before handing off the 201 response.
+Until then, the sandbox stays out of inventory and counts against capacity.
+After an interrupted request, maintenance reclaims unpublished creates.
+A keyed create gets 60 seconds from readiness for a retry to recover its ID
+and publish it. Once reclamation starts, the server retains the reservation
+until node cleanup succeeds. A retry after publication can recover the ID if
+the response was lost during delivery.
 
 A rejected create returns HTTP 409 and <code>capacity_exceeded</code> with <code>scope</code>,
 <code>limit</code>, and <code>current</code> in the error details. The fleet limit uses
@@ -41,7 +44,8 @@ A rejected create returns HTTP 409 and <code>capacity_exceeded</code> with <code
 also reserves the profile's memory and disk against per-host headroom.
 A rejection at that layer has scope <code>host</code>.
 
-Idempotency keys replay committed create responses for 24 hours, including
+Within the local account, idempotency keys replay published create responses
+for 24 hours, including
 after deletion. Admission reclaims an expired key when reusing it. The
 server sweeps expired keys on startup and once a minute while running.
 A failed boot releases its reservation after the node confirms cleanup. On

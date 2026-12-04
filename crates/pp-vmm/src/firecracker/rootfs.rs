@@ -1,4 +1,4 @@
-use super::{copy_file, host, run_storage_command};
+use super::{copy_file, host, lock_for_create, run_storage_command};
 use crate::{CreateCheck, MachineConfig};
 use sha2::{Digest, Sha256};
 use std::{
@@ -153,7 +153,7 @@ impl VerifiedBases {
 
     fn verify_open(&self, file: File, digest: &str, check: CreateCheck<'_>) -> io::Result<File> {
         let stamp = BaseStamp::from(file.metadata()?);
-        let mut bases = self.0.lock().map_err(super::lock_io_error)?;
+        let mut bases = lock_for_create(&self.0, check)?;
         if let Some(base) = bases.get(digest) {
             if base.stamp != stamp {
                 return Err(io::Error::other(
