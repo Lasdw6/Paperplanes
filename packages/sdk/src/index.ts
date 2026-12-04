@@ -3,7 +3,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import type { Response } from 'undici';
 import { CreateHandle, CreateRecoveryError } from './create.js';
 import { DpopKey } from './dpop.js';
-import { decodeError, diagnostic, PaperplanesError, safeErrorId, validWireId, type ErrorDetail, type Redactions } from './errors.js';
+import { decodeError, diagnostic, PaperplanesError, safeErrorId, type ErrorDetail, type Redactions } from './errors.js';
 import {
   MAX_RUNTIME_EXEC_BUDGET_MS, RuntimeSandbox, readCredential, validIdentifier, validSandboxId, type DataCredential, type RuntimeBinding,
 } from './runtime.js';
@@ -283,7 +283,7 @@ export class PaperplanesClient {
   }
 
   #operationPath(id: string): string {
-    if (!validWireId(id, 'op')) throw this.#control.invalid('Invalid operation ID');
+    if (!validIdentifier(id)) throw this.#control.invalid('Invalid operation ID');
     return `operations/${id}`;
   }
 

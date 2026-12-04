@@ -151,12 +151,15 @@ const definePaperplanes = defineProvider<Instance, PaperplanesProviderConfig>({
           return result.exit_code === 0;
         },
         readdir: async (sandbox, path) => {
+          // The trailing slash requires a directory and resolves a starting symlink.
+          const directory = absolute(path);
+          const target = directory.endsWith('/') ? directory : directory + '/';
           // Two NULs cannot appear in a sequence of non-empty name and type pairs.
           // A clipped response therefore cannot look like a complete listing.
           const output = await filesystemCommand(sandbox, [
             '/bin/sh', '-c',
             '/usr/bin/find "$1" -mindepth 1 -maxdepth 1 -printf \'%f\\0%y\\0\' && printf \'\\000\\000\'',
-            'paperplanes', absolute(path),
+            'paperplanes', target,
           ]);
           if (!output.endsWith('\0\0')) throw new Error('Paperplanes directory listing is incomplete');
           const records = output.slice(0, -2);

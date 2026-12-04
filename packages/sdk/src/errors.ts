@@ -84,12 +84,12 @@ function record(value: unknown): Record<string, unknown> {
   return typeof value === 'object' && value !== null ? value as Record<string, unknown> : {};
 }
 
-export function validWireId(value: unknown, prefix: 'op' | 'req'): value is string {
+function validDiagnosticId(value: unknown, prefix: 'op' | 'req'): value is string {
   return typeof value === 'string' && /^(op|req)_[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.exec(value)?.[1] === prefix;
 }
 
 export function safeErrorId(value: unknown, prefix: 'op' | 'req', redactions: Redactions): value is string {
-  return validWireId(value, prefix) && !/pp_(?:live|test)_|eyJ[A-Za-z0-9_-]+\./i.test(value) &&
+  return validDiagnosticId(value, prefix) && !/pp_(?:live|test)_|eyJ[A-Za-z0-9_-]+\./i.test(value) &&
     !redactions.some(secret => secret && value.toLowerCase().includes(secret.toLowerCase()));
 }
 

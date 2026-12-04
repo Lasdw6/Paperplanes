@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict';
-import { readFile } from 'node:fs/promises';
+import { spawnSync } from 'node:child_process';
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import test from 'node:test';
 import { inspect } from 'node:util';
 import Ajv from 'ajv/dist/2020.js';
@@ -647,8 +650,8 @@ test('only safe UUID IDs survive HTTP and operation errors', async t => {
       return json(res, 503, { error: { ...expected, request_id: 'req_canary' } });
     }
     if (profile_id === 'malformed-operation') {
-      return json(res, 202, { ...pending, id: 'op_canary' }, {
-        Location: '/v1/operations/op_canary', 'Retry-After': '1',
+      return json(res, 202, { ...pending, id: 'op/canary' }, {
+        Location: '/v1/operations/op/canary', 'Retry-After': '1',
       });
     }
     assert.equal(key, polledRequest);
@@ -676,7 +679,7 @@ test('only safe UUID IDs survive HTTP and operation errors', async t => {
   await assert.rejects(client.createSandbox({ profile_id: 'polling-error' }, { idempotencyKey: polledRequest }),
     safe('service_unavailable', polledRequest, pending.id));
   await assert.rejects(client.createSandbox({ profile_id: 'malformed-request' }), safe('service_unavailable', 'req_canary'));
-  await assert.rejects(client.createSandbox({ profile_id: 'malformed-operation' }), safe('unexpected_response', 'op_canary'));
+  await assert.rejects(client.createSandbox({ profile_id: 'malformed-operation' }), safe('unexpected_response', 'op/canary'));
   const readClient = new PaperplanesClient({
     apiKey: bearerShapedLikeRequestId, baseUrl: control.url + '/v1', allowInsecureLoopback: true,
   });
@@ -933,7 +936,7 @@ test('ComputeSDK readdir rejects a clipped listing and accepts complete listings
     exec: async ({ argv }) => {
       assert.deepEqual(argv.slice(0, 2), ['/bin/sh', '-c']);
       assert(argv[2].includes("&& printf '\\000\\000'"));
-      assert.equal(argv[4], '/tmp/fixture directory');
+      assert.equal(argv[4], '/tmp/fixture directory/');
       return { exit_code: 0, stdout: outputs.shift(), stderr: '' };
     },
   }));
@@ -943,4 +946,58 @@ test('ComputeSDK readdir rejects a clipped listing and accepts complete listings
     { name: 'file.txt', type: 'file' }, { name: 'folder', type: 'directory' },
   ]);
   await assert.rejects(instance.filesystem.readdir('/tmp/fixture directory'), /directory listing is incomplete/);
+});
+
+test('create polls non-UUID operation IDs allowed by OpenAPI', async t => {
+  const operationId = 'op_123';
+  assert(ajv.compile(spec.components.parameters.OperationId.schema)(operationId));
+  const location = `/v1/operations/${operationId}`;
+  let posts = 0;
+  let polls = 0;
+  const control = await listen(t, async (req, res) => {
+    if (req.method === 'GET') {
+      assert.equal(req.url, location);
+      ++polls;
+      return json(res, 200, { ...complete, id: operationId });
+    }
+    assert.equal(req.url, '/v1/sandboxes');
+    await jsonBody(req);
+    if (++posts === 1) return json(res, 202, { ...pending, id: operationId }, { Location: location, 'Retry-After': '1' });
+    return json(res, 201, sandbox, { ETag: '"1"' });
+  });
+  const client = new PaperplanesClient({
+    allowInsecureLoopback: true, baseUrl: control.url + '/v1', apiKey: accountKey('op-id'),
+  });
+  t.after(() => client.close());
+  assert.equal((await client.createSandbox({ profile_id: 'agent' })).sandbox.id, id);
+  assert.deepEqual([posts, polls], [2, 1]);
+});
+
+test('ComputeSDK readdir rejects regular files and follows links to directories', { skip: process.platform !== 'linux' }, async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'paperplanes-sdk-readdir-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const target = join(dir, 'target');
+  const link = join(dir, 'linked directory');
+  const regularFile = join(dir, 'file');
+  await mkdir(target);
+  await writeFile(join(target, 'entry.txt'), 'fixture');
+  await writeFile(regularFile, 'fixture');
+  await symlink(target, link, 'dir');
+
+  const client = new PaperplanesClient({ apiKey: accountKey('listing') });
+  t.after(() => client.close());
+  t.mock.method(client, 'getSandbox', async () => ({ sandbox, etag: '"1"' }));
+  t.mock.method(client, 'runtimeFor', () => ({
+    exec: async ({ argv }) => {
+      const result = spawnSync(argv[0], argv.slice(1), { encoding: 'utf8' });
+      assert.ifError(result.error);
+      return { exit_code: result.status, stdout: result.stdout, stderr: result.stderr };
+    },
+  }));
+
+  const instance = await paperplanes({ client, profileId: 'agent' }).instances.getById(id);
+  await assert.rejects(instance.filesystem.readdir(regularFile), /guest filesystem command failed/);
+  const expected = [{ name: 'entry.txt', type: 'file' }];
+  assert.deepEqual(await instance.filesystem.readdir(link), expected);
+  assert.deepEqual(await instance.filesystem.readdir(link + '/'), expected);
 });

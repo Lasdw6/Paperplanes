@@ -30,8 +30,8 @@ export function validSandboxId(id: string): boolean {
   return /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(id);
 }
 
-export function validIdentifier(id: string): boolean {
-  return /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/.test(id);
+export function validIdentifier(id: unknown): id is string {
+  return typeof id === 'string' && /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/.test(id);
 }
 
 export function readCredential(credential: DataCredential, id: string, key: DpopKey, transport: Transport) {
@@ -44,7 +44,7 @@ export function readCredential(credential: DataCredential, id: string, key: Dpop
     const claims = JSON.parse(Buffer.from(parts[1], 'base64url').toString());
     const expires = Date.parse(credential.expires_at);
     if (claims.cnf?.jkt !== key.thumbprint || claims.sub !== id ||
-        typeof claims.grant_id !== 'string' || !validIdentifier(claims.grant_id) ||
+        !validIdentifier(claims.grant_id) ||
         !Number.isSafeInteger(claims.exp) || claims.exp * 1000 !== expires) throw new Error();
     const renewAt = expires - Math.min(30_000, Math.max(0, (expires - Date.now()) / 10));
     return { grantId: claims.grant_id as string, token: { value: credential.access_token, expires, renewAt } };
