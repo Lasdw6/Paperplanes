@@ -9,7 +9,9 @@ export function canonicalOrigin(value: string, plane: Plane): string {
   const url = new URL(value);
   const loopback = ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname);
   const allowed = url.protocol === 'https:' || (plane === 'control' && url.protocol === 'http:' && loopback);
-  if (!allowed || url.username || url.password || (value !== url.origin && value !== url.origin + '/')) {
+  const exactOrigin = value === url.origin || value === url.origin + '/';
+  const enrolledOrigin = plane === 'data' && /^https:\/\/[a-z0-9.-]+(?::[0-9]{1,5})?\/?$/.test(value);
+  if (!allowed || url.username || url.password || (!exactOrigin && !enrolledOrigin)) {
     throw new TypeError('Expected an HTTPS origin or a loopback HTTP control endpoint');
   }
   return url.origin;

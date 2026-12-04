@@ -325,3 +325,16 @@ test('control redirects and unpinned runtime destinations are rejected', async t
   });
   assert.equal(forwarded, false);
 });
+
+test('retains the enrolled authority for DPoP when TLS normalizes a default port', async t => {
+  const pinned = sandbox.data_origin;
+  const enrolled = pinned + ':443';
+  const key = DpopKey.generate();
+  const client = new PaperplanesClient({ apiKey: 'fixture', runtimeOrigins: { [pinned]: {} } });
+  t.after(() => client.close());
+  const runtime = client.openRuntime({ id, origin: enrolled, grantId: 'grant-1', key });
+  assert.equal(runtime.getBinding().origin, enrolled);
+  const htu = enrolled + `/data/v1/sandboxes/${id}/files`;
+  assert.equal(proof({ method: 'GET', headers: { dpop: key.proof('GET', htu, 'fixture-token') } },
+    htu, new Set(), 'fixture-token'), key.thumbprint);
+});

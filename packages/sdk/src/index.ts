@@ -161,10 +161,11 @@ export class PaperplanesClient {
     this.#sandboxPath(binding.id);
     if (!validIdentifier(binding.grantId)) throw new TypeError('Invalid continuation grant ID');
     const transport = this.#runtimeTransport(binding.origin);
-    const runtime = new RuntimeSandbox({ ...binding, origin: transport.origin }, transport);
+    const origin = binding.origin.replace(/\/$/, '');
+    const runtime = new RuntimeSandbox({ ...binding, origin }, transport);
     const previous = this.#runtimes.get(binding.id)?.getBinding();
     if (previous && (previous.key.thumbprint !== binding.key.thumbprint ||
-        previous.origin !== transport.origin || previous.grantId !== binding.grantId)) {
+        previous.origin !== origin || previous.grantId !== binding.grantId)) {
       throw new TypeError('The sandbox already has a different runtime binding');
     }
     this.#runtimes.set(binding.id, runtime);
@@ -249,7 +250,7 @@ export class PaperplanesClient {
         ...headers,
         Authorization: `Bearer ${this.#apiKey}`,
         ...(body === undefined ? {} : { 'Content-Type': 'application/json' }),
-        ...(key ? { DPoP: key.proof(method, url, undefined, nonce) } : {}),
+        ...(key ? { DPoP: key.proof(method, url.origin + url.pathname, undefined, nonce) } : {}),
       },
     });
     const response = await send();
@@ -309,14 +310,17 @@ export class PaperplanesClient {
   #connect(id: string, credential: DataCredential & { origin: string }, key: DpopKey, expectedOrigin?: string): RuntimeSandbox {
     const transport = this.#runtimeTransport(credential.origin);
     const prior = this.#runtimes.get(id)?.getBinding();
-    if ((expectedOrigin && transport.origin !== expectedOrigin) || (prior && prior.origin !== transport.origin)) {
+    // The runtime compares htu with its enrolled origin verbatim, including an
+    // explicit default port. URL normalizes the authority for the TLS connection.
+    const origin = credential.origin;
+    if ((expectedOrigin && origin !== expectedOrigin) || (prior && prior.origin !== origin)) {
       throw this.#control.invalid('Credential changed the sandbox runtime origin');
     }
     const { grantId, token } = readCredential(credential, id, key, this.#control);
     if (prior && (prior.grantId !== grantId || prior.key.thumbprint !== key.thumbprint)) {
       throw this.#control.invalid('Credential changed the sandbox client binding');
     }
-    const runtime = new RuntimeSandbox({ id, origin: transport.origin, grantId, key }, transport, token);
+    const runtime = new RuntimeSandbox({ id, origin, grantId, key }, transport, token);
     this.#runtimes.set(id, runtime);
     return runtime;
   }

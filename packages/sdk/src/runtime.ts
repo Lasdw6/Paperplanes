@@ -114,7 +114,7 @@ export class RuntimeSandbox {
     const url = this.#url('sessions');
     const response = await this.#transport.send(url, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', DPoP: this.#binding.key.proof('POST', url, undefined, nonce) },
+      headers: { 'Content-Type': 'application/json', DPoP: this.#binding.key.proof('POST', this.origin + url.pathname, undefined, nonce) },
       body,
       signal,
     });
@@ -144,7 +144,7 @@ export class RuntimeSandbox {
         method, body, signal,
         headers: {
           Authorization: `DPoP ${token.value}`,
-          DPoP: this.#binding.key.proof(method, url, token.value, nonce),
+          DPoP: this.#binding.key.proof(method, this.origin + url.pathname, token.value, nonce),
           ...(contentType ? { 'Content-Type': contentType } : {}),
         },
       });

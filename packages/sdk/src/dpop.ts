@@ -40,12 +40,12 @@ export class DpopKey {
     return this.#key.export({ format: 'pem', type: 'pkcs8' }).toString();
   }
 
-  proof(method: string, url: URL, token?: string, nonce?: string): string {
+  proof(method: string, htu: string, token?: string, nonce?: string): string {
     const header = encode({ typ: 'dpop+jwt', alg: 'ES256', jwk: this.#jwk });
     const payload = encode({
       jti: randomUUID(),
       htm: method,
-      htu: url.origin + url.pathname,
+      htu,
       iat: Math.floor(Date.now() / 1000),
       ...(token !== undefined ? { ath: sha256(token) } : {}),
       ...(nonce !== undefined ? { nonce } : {}),
