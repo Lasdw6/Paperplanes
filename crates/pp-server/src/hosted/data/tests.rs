@@ -482,10 +482,8 @@ fn signed_negative_payloads_reach_the_production_verifier() {
     assert_eq!(code(&mut store, &valid_token, &proof), None);
 }
 
-#[tokio::test]
-async fn invalid_management_shapes_reach_the_real_router() {
-    let fixtures: Value = serde_json::from_str(FIXTURES).unwrap();
-    let routers = hosted_routers(Store::in_memory("local").unwrap(), RuntimeToken::new("standalone").unwrap(),
+fn test_routers() -> HostedRouters {
+    hosted_routers(Store::in_memory("local").unwrap(), RuntimeToken::new("standalone").unwrap(),
         &pp_profile::built_in_profiles().unwrap(), None, NonZeroU32::MAX,
         HostedOptions {
             enrollment: serde_json::from_value(json!({
@@ -499,7 +497,70 @@ async fn invalid_management_shapes_reach_the_real_router() {
                 trust_admin: RuntimeToken::new("signers").unwrap(), local_operator: RuntimeToken::new("operator").unwrap(),
             },
             trust: trust(new_key().2),
-        }).unwrap();
+        }).unwrap()
+}
+
+#[tokio::test]
+async fn listener_credentials_are_purpose_scoped() {
+    let routers = test_routers();
+    for operation in ["exec", "files"] {
+        let reply = routers
+            .data
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(if operation == "exec" { "POST" } else { "GET" })
+                    .uri(format!("{PREFIX}{}/{operation}", Uuid::new_v4()))
+                    .header(header::AUTHORIZATION, "Bearer standalone")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(reply.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    for prefix in ["-", "_"] {
+        let thumbprint = format!("{prefix}{}", "A".repeat(42));
+        let revoke = |credential| {
+            Request::builder()
+                .method("POST")
+                .uri("/hosted/v1/local-revocations")
+                .header(header::AUTHORIZATION, format!("Bearer {credential}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({"kind":"binding", "subject_id":thumbprint}).to_string(),
+                ))
+                .unwrap()
+        };
+        let reply = routers
+            .data
+            .clone()
+            .oneshot(revoke("operator"))
+            .await
+            .unwrap();
+        assert_eq!(reply.status(), StatusCode::NOT_FOUND);
+        let reply = routers
+            .management
+            .clone()
+            .oneshot(revoke("lifecycle"))
+            .await
+            .unwrap();
+        assert_eq!(reply.status(), StatusCode::FORBIDDEN);
+        let reply = routers
+            .management
+            .clone()
+            .oneshot(revoke("operator"))
+            .await
+            .unwrap();
+        assert_eq!(reply.status(), StatusCode::NO_CONTENT);
+    }
+}
+
+#[tokio::test]
+async fn invalid_management_shapes_reach_the_real_router() {
+    let fixtures: Value = serde_json::from_str(FIXTURES).unwrap();
+    let routers = test_routers();
     let mut invalid = fixtures["invalid"].as_array().unwrap().clone();
     let mut invalid_scope = fixtures["cases"]["lost_reply"][0]["request"]["value"].clone();
     invalid_scope["binding"]["operations"] = json!(["data:exec"]);

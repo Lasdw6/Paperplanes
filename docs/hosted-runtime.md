@@ -21,6 +21,7 @@ file. A database accepts one enrollment account, host, and data origin.
     "host_id": "host-123",
     "data_origin": "https://sandboxes.example.net",
     "trust_root_id": "root-1",
+    "retained_disk_limit_mib": 512000,
     "profiles": {
       "agent": {
         "revision": "rev-1",
@@ -63,14 +64,19 @@ To revoke access during a control-plane outage, send
 local-operator bearer and a JSON body such as
 `{"kind":"grant","subject_id":"grant-123"}`. The local journal is independent of
 Pilot's sequence and persists the cutoff across restarts. The host returns
-`204` after closing matching in-flight data requests. Use
+`204` after closing matching in-flight data requests and draining already
+dispatched guest work. Use
 `PUT /hosted/v1/drain` to stop new admissions while retaining existing leases
 and direct access.
 
-Phase 1 supports bounded exec and binary files up to 1 MiB. At lease expiry the
+Phase 1 supports bounded exec and binary files up to 1 MiB. Use absolute guest
+file paths without dot components or symlinks. An upload publishes its completed
+contents by atomic rename in the guest. At lease expiry the
 runtime rejects data requests and retires the VM. The node keeps its retained
 disk under the configured sandbox filesystem and counts it against available disk
-until an authorized delete. Existing hosted sandboxes keep their original
+until an authorized delete. The enrollment's `retained_disk_limit_mib` defaults
+to 500 GiB and charges the profile's disk size from admission through expiry and
+retention until cleanup. Existing hosted sandboxes keep their original
 generation and client binding. A server restart preserves direct access when the
 node and guest survive. A node restart stops its guests and carries forward the
 hosted disks and create outcomes.

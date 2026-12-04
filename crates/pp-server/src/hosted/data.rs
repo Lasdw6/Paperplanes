@@ -7,6 +7,7 @@ mod tests;
 pub use auth::DataTrust;
 
 use super::*;
+use crate::guest_slots::GuestPermit;
 use auth::{Access, DataProof, Destination, Verifier, live_record, renewal_grant};
 use axum::{extract::Request, http::HeaderValue, middleware::Next};
 use runtime::hosted::from_ms;
@@ -42,6 +43,13 @@ struct DataState {
 struct Active {
     access: Arc<Access>,
     cancel: watch::Sender<bool>,
+}
+
+#[derive(Clone)]
+struct RequestAccess {
+    access: Arc<Access>,
+    revoked: watch::Receiver<bool>,
+    permit: Arc<GuestPermit>,
 }
 
 const PREFIX: &str = "/data/v1/sandboxes/";
@@ -160,24 +168,25 @@ impl DataState {
 
     async fn guest(
         &self,
-        access: Arc<Access>,
+        request_access: RequestAccess,
         mut request: GuestRequest,
     ) -> Result<Reply, DataFailure> {
-        let id = access.grant.target.sandbox_id;
-        let permit = self
-            .host
-            .app
-            .guests
-            .acquire(id)
-            .map_err(|_| DataFailure::UNAVAILABLE)?;
         self.run(move |state| {
-            let _permit = permit;
+            let RequestAccess {
+                access,
+                revoked,
+                permit: _permit,
+            } = request_access;
+            let id = access.grant.target.sandbox_id;
             let runtime = &state.host.app.runtime;
             let now = now_ms()?;
             let deadline = {
                 let store = runtime.read_store()?;
                 check_live_access(&store, &access, now)?
             };
+            if *revoked.borrow() {
+                return Err(DataFailure::REVOKED);
+            }
             if let GuestRequest::Exec { timeout_ms, .. } = &mut request {
                 *timeout_ms =
                     Some(pp_guest::exec_timeout(*timeout_ms).min((deadline - now) as u32));
@@ -239,14 +248,11 @@ async fn require_data_proof(
         request.uri().path()
     );
     let method = request.method().clone();
-    let (access, mut revoked) = state
+    let request_access = state
         .run(move |state| {
             let target = state.host.enrollment.target(id);
             let mut active = state.active.lock().map_err(|_| DataFailure::UNAVAILABLE)?;
             active.retain(|request| !request.cancel.is_closed());
-            if active.len() >= 4096 {
-                return Err(DataFailure::UNAVAILABLE);
-            }
             let mut store = state.host.app.runtime.store()?;
             let access = Arc::new(state.verifier.authorize(
                 &mut store,
@@ -263,15 +269,29 @@ async fn require_data_proof(
                 },
                 now_ms()?,
             )?);
+            let permit = Arc::new(
+                state
+                    .host
+                    .app
+                    .guests
+                    .acquire(id)
+                    .map_err(|_| DataFailure::UNAVAILABLE)?,
+            );
             let (cancel, revoked) = watch::channel(false);
             active.push(Active {
                 access: access.clone(),
                 cancel,
             });
-            Ok((access, revoked))
+            Ok(RequestAccess {
+                access,
+                revoked,
+                permit,
+            })
         })
         .await?;
-    request.extensions_mut().insert(access.clone());
+    let access = request_access.access.clone();
+    let mut revoked = request_access.revoked.clone();
+    request.extensions_mut().insert(request_access);
     let response = tokio::select! {
         biased;
         _ = revoked.changed() => return Err(DataFailure::REVOKED),
@@ -379,7 +399,7 @@ async fn session(
 
 async fn exec(
     State(state): State<DataState>,
-    Extension(access): Extension<Arc<Access>>,
+    Extension(access): Extension<RequestAccess>,
     input: Payload<ExecRequest>,
 ) -> Result<Json<ExecResult>, DataFailure> {
     let Json(request) = input.map_err(|_| DataFailure::INVALID)?;
@@ -392,11 +412,14 @@ async fn exec(
 
 async fn read_file(
     State(state): State<DataState>,
-    Extension(access): Extension<Arc<Access>>,
+    Extension(access): Extension<RequestAccess>,
     query: Result<Query<FileQuery>, QueryRejection>,
 ) -> Result<([(axum::http::HeaderName, &'static str); 1], Vec<u8>), DataFailure> {
-    let path = check_file_path(query).map_err(|_| DataFailure::INVALID)?;
-    match state.guest(access, GuestRequest::Read { path }).await? {
+    let path = hosted_path(query)?;
+    match state
+        .guest(access, GuestRequest::ReadHostedFile { path })
+        .await?
+    {
         Reply::File(file) => Ok((
             [(header::CONTENT_TYPE, "application/octet-stream")],
             file.decode().map_err(|_| DataFailure::UNAVAILABLE)?,
@@ -407,12 +430,12 @@ async fn read_file(
 
 async fn write_file(
     State(state): State<DataState>,
-    Extension(access): Extension<Arc<Access>>,
+    Extension(access): Extension<RequestAccess>,
     query: Result<Query<FileQuery>, QueryRejection>,
     headers: HeaderMap,
     body: Result<Bytes, axum::extract::rejection::BytesRejection>,
 ) -> Result<StatusCode, DataFailure> {
-    let path = check_file_path(query).map_err(|_| DataFailure::INVALID)?;
+    let path = hosted_path(query)?;
     if !single_header(&headers, header::CONTENT_TYPE.as_str())
         .is_some_and(|value| value.eq_ignore_ascii_case("application/octet-stream"))
     {
@@ -422,7 +445,7 @@ async fn write_file(
     match state
         .guest(
             access,
-            GuestRequest::Write {
+            GuestRequest::WriteHostedFile {
                 path,
                 data: FileData::encode(&body),
             },
@@ -432,6 +455,13 @@ async fn write_file(
         Reply::Ok => Ok(StatusCode::NO_CONTENT),
         _ => Err(DataFailure::UNAVAILABLE),
     }
+}
+
+fn hosted_path(query: Result<Query<FileQuery>, QueryRejection>) -> Result<String, DataFailure> {
+    let Query(query) = query.map_err(|_| DataFailure::INVALID)?;
+    pp_guest::valid_hosted_file_path(&query.path)
+        .then_some(query.path)
+        .ok_or(DataFailure::INVALID)
 }
 
 fn canonical_id(value: &str) -> Result<Uuid, DataFailure> {
