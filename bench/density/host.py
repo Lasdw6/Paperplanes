@@ -11,6 +11,7 @@ import re
 import select
 import socket
 import sqlite3
+import struct
 import subprocess
 import sys
 import time
@@ -29,6 +30,34 @@ def read(path):
 
 def command(*args):
     return subprocess.check_output(args, text=True, timeout=10).strip()
+
+
+class NodeConnection(http.client.HTTPConnection):
+    def connect(self):
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.settimeout(self.timeout)
+        self.sock.connect("/run/paperplanes-node.sock")
+        peer = self.sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
+        if struct.unpack("3i", peer)[1] != 0:
+            raise OSError("Paperplanes node socket must be owned by root")
+
+
+def node_diagnostics():
+    connection = NodeConnection("localhost", timeout=1.5)
+    try:
+        token = Path("/etc/paperplanes/node.token").read_text().strip()
+        connection.request("POST", "/node", json.dumps({
+            "node_protocol_version": "v2", "message": {"operation": "diagnostics"},
+        }), {"Authorization": "Bearer " + token, "Content-Type": "application/json"})
+        reply = connection.getresponse()
+        if reply.status != 200:
+            return None
+        data = json.loads(reply.read())["message"]
+        return data["value"] if data["result"] == "diagnostics" else None
+    except (OSError, ValueError, http.client.HTTPException):
+        return None
+    finally:
+        connection.close()
 
 
 def values(path, keys):
@@ -86,8 +115,9 @@ def firecracker_state(storage, name):
     return None
 
 
-def sandboxes(storage):
+def sandboxes(storage, diagnostics):
     result = {}
+    aliases = {item["instance_id"]: item["sandbox_id"] for item in (diagnostics or {}).get("instances", [])}
     for group in sorted(CGROUP.iterdir()):
         if not UUID.fullmatch(group.name):
             continue
@@ -98,7 +128,7 @@ def sandboxes(storage):
             if record and "VmRSS" in record:
                 rss.append(record)
         if rss:
-            result[group.name] = {
+            result[aliases.get(group.name, group.name)] = {
                 **counters(group),
                 "state": firecracker_state(storage, group.name),
                 "rss_kib": {k: sum(p.get(k, 0) for p in rss)
@@ -164,7 +194,9 @@ def sample(config, storage, device):
     for row in Path("/proc/net/dev").read_text().splitlines()[2:]:
         name, data = row.split(":")
         net[name.strip()] = [int(field) for field in data.split()]
+    diagnostics = node_diagnostics()
     return {
+        "node_diagnostics": diagnostics,
         "monotonic_ms": time.monotonic_ns() // 1_000_000,
         "unix_ms": time.time_ns() // 1_000_000,
         "psi_us": {key: pressure(f"/proc/pressure/{key}") for key in ("cpu", "memory", "io")},
@@ -180,7 +212,7 @@ def sample(config, storage, device):
         "service_fds": fds,
         "netns": sorted(p.name for p in Path("/run/netns").glob("*")),
         "parent_cgroup": counters(CGROUP),
-        "vms": sandboxes(storage),
+        "vms": sandboxes(storage, diagnostics),
     }
 
 

@@ -34,11 +34,21 @@ pub enum Request {
     SetClock {
         unix_ns: u64,
     },
-    PrepareClone,
+    PrepareClone {
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        prefetch_node: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        recoverable_init: bool,
+    },
     InitializeClone {
         machine_id: String,
         seed: [u8; 32],
         unix_ns: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        nonce: Option<String>,
+    },
+    ConfirmClone {
+        machine_id: String,
     },
 }
 
@@ -57,12 +67,26 @@ impl Request {
 pub enum Reply {
     Ok,
     ClonePrepared,
+    ClonePreparedWithRecovery,
     CloneInitialized,
+    CloneInitConfirmed { machine_id: String, nonce: String },
+    CloneInitFailed(CloneInitStage),
     Exec(ExecReply),
     File(FileData),
     NotFound,
     Invalid,
     Failed,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CloneInitStage {
+    Reseed,
+    Clock,
+    Identity,
+    Reexec,
+    AgentSpawn,
+    AgentListen,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -187,6 +211,7 @@ mod tests {
             machine_id: machine_id.to_owned(),
             seed,
             unix_ns: 123,
+            nonce: None,
         })
         .unwrap();
         assert!(matches!(
@@ -201,6 +226,40 @@ mod tests {
             to_value(Reply::CloneInitialized).unwrap(),
             json!({"status":"clone_initialized"})
         );
+    }
+
+    #[test]
+    fn template_options_are_compatible_with_protocol_four() {
+        #[derive(Deserialize)]
+        #[serde(tag = "op", rename_all = "snake_case")]
+        enum LegacyRequest {
+            PrepareClone,
+        }
+
+        let legacy = json!({"op":"prepare_clone"});
+        let request: Request = from_value(legacy.clone()).unwrap();
+        assert!(matches!(
+            request,
+            Request::PrepareClone {
+                prefetch_node: false,
+                recoverable_init: false
+            }
+        ));
+        assert_eq!(to_value(request).unwrap(), legacy);
+
+        let request = Request::PrepareClone {
+            prefetch_node: true,
+            recoverable_init: true,
+        };
+        let prefetch = to_value(request).unwrap();
+        let LegacyRequest::PrepareClone = from_value(prefetch.clone()).unwrap();
+        assert!(matches!(
+            from_value(prefetch).unwrap(),
+            Request::PrepareClone {
+                prefetch_node: true,
+                recoverable_init: true
+            }
+        ));
     }
 
     #[test]

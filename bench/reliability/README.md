@@ -1,0 +1,109 @@
+# Paperplanes release reliability
+
+Measure the self-hosted data plane for each release on a named host, storage configuration, runtime build, guest image and runner path. Record those details in the [release report](../../docs/validation/reliability-template.md). Repeat the measurements when those conditions change.
+
+## Run the soak
+
+Use the [stock installation](../../docs/install.md), its bundled `agent` profile and a dedicated empty fleet. Keep the stock admission limits, warm and network pools, disk settings, guest settings and restart policy. Use a separate Linux runner for host reboot, crash and network loss. Synchronize the runner and host clocks. Install the host scripts under a root-owned directory, retaining their `density/host.py` and `reliability/host.py` paths. The runner needs noninteractive SSH and `sudo -n` for those helpers. Use `--local` in place of `--host` when both endpoints are in WSL.
+
+~~~sh
+npm ci --prefix clients/node --ignore-scripts
+
+node bench/density/run.mjs agent --host "$METAL_SSH" \
+  --host-script /usr/local/libexec/paperplanes-bench/density/host.py \
+  --out density-agent --approve-delete-created
+
+node bench/reliability/run.mjs --density density-agent/report.json \
+  --fraction 0.8 --seconds 86400 --host "$METAL_SSH" \
+  --host-script /usr/local/libexec/paperplanes-bench/reliability/host.py \
+  --out reliability-agent --fault-plan /path/to/faults.json \
+  --approve-faults --approve-delete-created --release
+~~~
+
+Supply `PP_BENCH_URL`, `PP_BENCH_OPERATE_TOKEN` and `PP_BENCH_ADMIN_TOKEN` through the runner's secret store. The soak checks the runtime hashes, stock profile, kernel and sandbox filesystem against the density report. It creates a canary to verify the sampled host and runtime API match. Target concurrency is `max(1, floor(knee.last_pass × fraction))`. Preserve whether the knee was bracketed or is a lower bound. Use 24–72 hours and the default density hold for release runs. Local runs can use `--hold-seconds 20 --baseline-trials 5` and a 30–60 minute soak.
+
+A lane holds at most one acknowledged sandbox. About 60% of lanes churn CI-style sandboxes that install and verify a fixed offline Debian package and run the density CPU test. Agent lanes run four to six hours with periodic execs and deliberate customer-deadline probes. Parked lanes hold 30 minutes, pausing via the API and occasionally resuming to verify a durable marker. Local runs compress dwell times. One or two lanes share roles in time. Use at least three lanes for simultaneous coverage of all roles.
+
+`events.jsonl` records each API attempt and fault event. `host.jsonl` records host samples. The runner checkpoints `report.json` and `summary.md` every 30 seconds and after faults. Store raw reports with the density evidence. The runner cleans up only its labeled sandboxes, including late create acknowledgements. If the runner is interrupted, use its run UUID and the same dedicated API.
+
+~~~sh
+node bench/reliability/run.mjs --cleanup-run "$RUN_ID" --approve-delete-created
+~~~
+
+## SLIs and initial targets
+
+Use the all-run and steady-state windows. The steady-state calculation excludes scheduled fault, recovery and reconciliation windows. Attribute attempts that overlap a fault window to that fault, including requests already in flight when injection starts. Fault behavior is evaluated separately. API counters count individual HTTP attempts.
+
+| SLI | Formula and collection | Initial target |
+| --- | --- | --- |
+| Create success | `successful creates / (attempts − capacity rejections)`. A success is HTTP 201 with a running sandbox ID and the expected run label. Capacity rejection is HTTP 409 with code `capacity_exceeded`. Other HTTP and transport errors consume budget. | ≥99.9% steady state |
+| Capacity rejection | `capacity rejections / create attempts`. Keep API scope and details for attribution. | ≤0.1% steady state at the declared load |
+| Create latency | Measure successful requests through response decoding with the runner's monotonic clock. Sort N observations and take the one-based rank `ceil(p × N)`. Report p50, p99 and p99.9 in milliseconds with N. | ≤300 / 1,000 / 2,500 ms steady state |
+| Exec success | `(verified zero exits + confirmed customer timeouts) / exec attempts`. Require HTTP 200 and expected exit/output. For fixture commands with a supplied `timeout_ms`, guest exit 124 is the deadline result and counts toward exec success. The workload records whether its requested output completed. Client aborts, network deadlines, unexpected exits and failed marker checks consume budget. | ≥99.95% steady state |
+| Sandbox survival | `1,000 × unexpected deaths / sandbox-hours`. Sum time from create acknowledgement through intended deletion, confirmed VM loss, or the end of the window. Include paused VMMs. Two consecutive host samples with a missing VMM confirm a loss and place it at the first absence. A VMM disappearance after an intended benchmark delete is a retirement even if the API could not acknowledge it. Separate planned fleet losses. | ≤1 unexpected death per 1,000 steady sandbox-hours |
+| Recovery | Elapsed wall time from injection, or from releasing an intentionally held impairment, through the third consecutive fresh create and fsynced exec after the last failed probe. A continuously serving fault can report zero outage if create and exec succeed during the impairment. Report unobserved recovery as missing. | Scenario-specific below |
+| Resource leaks | Count resources remaining after the 30-second post-fault reconciliation window and after final cleanup. Join logical sandbox IDs to physical instance IDs. Check VMMs, jail mounts and directories, cgroups, SQLite active/pending rows, TAP/netns slots, host veths and node disk credit grants. During churn, count unacknowledged rows once they have remained active at least 30 seconds. At the final idle checkpoint, count every active row with the run label and no acknowledged ID. Report tombstones separately from active reservations. | Zero residuals |
+| Crash disk integrity | `passing writable disks / disks with acknowledged marker fsync`. Sync a unique marker and its containing directory, then verify its digest. On the next boot, inspect offline copies before the node runs. Replay the guest journal, require a clean `e2fsck -fn` result and compare the hash. A missing disk fails. | 100% |
+
+A zero denominator is missing evidence. With zero observed deaths, report the one-sided 95% Poisson upper rate `−ln(0.05) × 1,000 / sandbox-hours` alongside the observed rate.
+
+The collector samples host CPU/memory/I/O PSI totals, RAM and OOM events, service and VMM RSS and FDs, system file count, conntrack where available, filesystem free blocks/inodes, block I/O and resource inventories every five seconds. Group trend checkpoints by service generation and VM count. A reboot resets cumulative counters. Score orphan resources by identity because the warm pool and prepared network slots are legitimate and can turn over between samples.
+
+The private node diagnostic maps API IDs to instance IDs and reports per-VM disk grants and the node's launch credit balance. Between checkpoints in one node generation, the balance must lie between `max(0, min(capacity, previous + refill) − grants)` and `min(capacity, previous + refill − grants)`, with 4 MiB tolerance for sampling and rounding. A changed boot ID or node PID starts a new accounting generation. Remaining bytes in Firecracker's per-drive bucket require a separate direct I/O test.
+
+### Error budget
+
+Steady-state budgets are `0.001 × eligible creates`, `0.0005 × exec attempts`, `sandbox-hours / 1,000` deaths and `0.001 × create attempts` capacity rejections. Compare exact rates without rounding failure allowance up. A budget overrun, latency miss, leak, failed scenario or integrity failure flags the release. A publishable pass also requires at least 24 hours, 1,000 successful creates, 2,000 execs, 100 steady sandbox-hours, final resource evidence and scenario coverage. A local run publishes its measurements as development evidence.
+
+Keep the first valid run alongside any repeat. A flagged release requires linked evidence and an explicit owner release decision. Report missing evidence as incomplete, with the shortfall and next measurement recorded.
+
+## Fault matrix
+
+The fault plan is a JSON array in elapsed-second order. Set `hold` to 5–120 seconds for held faults. Space entries by their recovery budget plus 30 seconds for cleanup observations. The operator authorizes fault injection with `--approve-faults`. Workloads continue during the fault.
+
+~~~json
+[
+  {"name":"kill-server","at":300},
+  {"name":"kill-vmm","at":600},
+  {"name":"restart-node","at":900},
+  {"name":"full-state","at":1200,"hold":30}
+]
+~~~
+
+All scenarios require recovery round trips, SQLite `quick_check` and a resource check. Where the scenario should preserve VMs, check the existing agent or parked sentinels. The summary distinguishes injector and evidence failures from observed runtime failures.
+
+| Scenario | Pass check and recovery budget | Current runtime behavior |
+| --- | --- | --- |
+| `kill-node` | Former VMMs and reservations reclaimed, warm pool recovers ≤90 s | Systemd restarts the node. Startup removes old cgroups, jails and network state. Server maintenance retires missing VM rows. Live sandboxes are lost. |
+| `kill-server` | Existing VMs and data survive, fresh work ≤30 s | The separate node keeps VMs alive and the API opens the SQLite WAL. An acknowledged-by-SQLite create can retain a live VM and row after a lost HTTP response. [#29](https://github.com/Lasdw6/Paperplanes/issues/29) |
+| `kill-vmm` | Random acknowledged victim dies and its resources clear, other VMs survive, fresh work ≤60 s | In the local soak the process exited while node inventory, the active row and the physical resources remained. Explicit deletion or a node restart reclaims them. [#59](https://github.com/Lasdw6/Paperplanes/issues/59) |
+| `restart-node` | Former fleet reclaimed, warm pool and fresh work ≤90 s | Node restart discards live and paused VMs. Completed snapshots persist. |
+| `restart-server` | VMs and marker data survive, fresh work ≤30 s | API and node have separate systemd services. Existing VMMs keep running. |
+| `reboot` | Boot ID changes, orphan resources are reclaimed, warm pool restored ≤180 s | Node startup rebuilds the warm pool and reclaims old jails. Running VMs are lost. |
+| `crash-host` | Reboot checks plus all offline disk checks pass, fresh work ≤180 s | Node startup reclaims the crashed jail disks. Inspect the writable disks before starting the node. |
+| `full-sandboxes` | Confirm ENOSPC, reject new creates, existing VMs survive, recover ≤60 s after freeing space | Admission checks disk reserve. External consumption can exhaust promised space and cause guest write failure. |
+| `full-state` | Confirm ENOSPC, observe valid commits or HTTP 500 when a create needs space, preserve guest exec and DB integrity, recover ≤60 s | Reservation commit precedes VM creation. SQLite can reuse existing WAL pages. Writes requiring new blocks can fail until space is restored. |
+| `sqlite-read-only` or `sqlite-fsync` | Confirm impairment and HTTP 500 on create, preserve existing VMs and recover ≤60 s | The store uses SQLite WAL. Linux can refuse a read-only remount while writable handles remain open. That result does not exercise a SQLite write failure. |
+| `pilot-loss` | Confirm Pilot path disconnected and local create and exec keep succeeding, recovery ≤10 s | Data-plane auth, SQLite and the private Unix node socket operate locally. Pilot is optional. |
+| `runner-loss` | Confirm runner transport errors and successful independent guest exec, recover ≤30 s after restoring transport | Loss of the runner leaves existing VMs running. Requests committed before a lost response can leave an unclaimed VM. [#29](https://github.com/Lasdw6/Paperplanes/issues/29) |
+| `spot-notice` | Mock notice is fetched by the installed consumer, drain signal observed, data plane checked ≤30 s | The shipped runtime has no IMDS polling or interruption drain. [EC2 interruption notices](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/spot-instance-termination-notices.html) |
+| `upgrade` | Stock next-release installer succeeds under load, catalog valid and work recovers ≤180 s | The installer requires the node lock and no remaining jails. The supported procedure drains and stops services first. Record the under-load refusal as a capability gap. [Installation](../../docs/install.md) |
+
+The destructive disk helpers require dedicated state and sandbox mountpoints separate from their parent filesystems. They remove the exclusive `.pp-reliability-fill` file or restore write mode on exit. If the injector itself is terminated, use the control channel for restoration. The stock runtime requires a direct ext4/XFS block device for sandbox I/O enforcement. Keep host reboot and power reset outside the runner's failure domain.
+
+### Deployment adapters and clone initialization
+
+A fault entry can supply a `hook` array containing the executable and its arguments. The runner provides `PP_RELIABILITY_CONTEXT` as JSON with the run, scenario, hold time, API URL, old boot ID, storage path and durable marker IDs, physical instance IDs and digests. Runner bearer variables are withheld. Return one JSON object on stdout and diagnostics on stderr. A timed adapter returns `applied:true` and `active_from_ms` / `active_to_ms` in Unix milliseconds.
+
+| Adapter | Procedure and evidence |
+| --- | --- |
+| Pilot partition | Use `hooks.py window CONFIG` with `apply`, `verify` and `restore` command arrays to block just the Pilot/controller route. Verification returns `{"control_plane_disconnected":true}` after the blocked connection is observed. |
+| Runner partition | Use the same window adapter to block the runner data path or stop its private relay while keeping SSH/host observation available. Return `{"independent_probe_ok":true}` from a successful authenticated guest exec on the independent route. |
+| SQLite fsync | Apply a state-volume-only device fault through the window adapter. Return `{"sqlite_io_error":true}` only when the SQLite or device error is observed. |
+| Spot notice | Run `hooks.py spot CONFIG`. The loopback IMDSv2 endpoint is passed to the verification command as `AWS_EC2_METADATA_SERVICE_ENDPOINT`. The helper counts notice polls and requires `drain_observed:true` in verification. An empty config exercises the mock against a stock setup with no consumer. |
+| Host crash | Preserve the context off-host, issue a hard reset through the bench host's control channel, mount storage and keep the node inactive. Run `sudo python3 disk-check.py CONTEXT.json` on the new boot, return its JSON, and start the stock services. |
+| Upgrade | Attempt the unmodified next-release installer with the workload active. Return `applied:true`, `stock_installer:true`, `before_version`, `after_version` and `installed:true` only when the installer succeeds. Capture refusal and service evidence otherwise. |
+
+For clone-init, pass `--clone-hook /absolute/path/to/executable --clone-at SECONDS`. The hook receives the same context and returns `{"passed":true,"evidence":{...}}` on success. The clone-init work supplies the isolated `firecracker::warm::metal_tests::concurrent_pool_adoption_stress` fixture. Use that entry point on a separate fixture host, or use a release adapter whose load stays within the calibrated cohort. [#55](https://github.com/Lasdw6/Paperplanes/pull/55) · [#38](https://github.com/Lasdw6/Paperplanes/issues/38) · [#53](https://github.com/Lasdw6/Paperplanes/issues/53)
+
+File issues for observed unsafe or leaky behavior with the revision and binary hashes, run ID, fault timing, shortest reproduction, and affected resources. Link an existing issue when it covers the same behavior.

@@ -29,6 +29,20 @@ const smallInstall = shell(String.raw`
   test -f node_modules/density-fixture/module-127.js
 `);
 
+// The stock guest has Node and dpkg, but does not bundle npm. Install a
+// deterministic local package with the OS package manager and check its bytes.
+const agentFixture = shell(String.raw`
+  mkdir -p /tmp/pp-density/deb/DEBIAN /tmp/pp-density/deb/opt/pp-density
+  printf 'Package: pp-density-fixture\nVersion: 1.0\nArchitecture: all\nMaintainer: Paperplanes\nDescription: Offline density fixture\n' \
+    > /tmp/pp-density/deb/DEBIAN/control
+  node -e 'require("node:fs").writeFileSync("/tmp/pp-density/deb/opt/pp-density/data", Buffer.alloc(1048576, 120))'
+  dpkg-deb --build --root-owner-group -Znone /tmp/pp-density/deb /tmp/pp-density/fixture.deb
+`);
+const agentInstall = shell(String.raw`
+  dpkg -i /tmp/pp-density/fixture.deb
+  cmp /tmp/pp-density/deb/opt/pp-density/data /opt/pp-density/data
+`);
+
 const daxFixture = shell(String.raw`
   mkdir -p /tmp/pp-density/bin /tmp/pp-density/repo
   cd /tmp/pp-density
@@ -57,6 +71,11 @@ const daxTypecheck = shell(String.raw`
 `);
 
 export const workloads = {
+  agent: {
+    profile: 'agent', vcpu: 1, memory: 1024, disk: 4096, mode: 'warm',
+    prepare: agentFixture, phases: [['install', agentInstall], ['test', cpuLoop]],
+    metrics: ['create', 'exec', 'fixture', 'install', 'test'],
+  },
   idle: {
     profile: 'agent-burst', vcpu: 2, memory: 2048, disk: 4096, mode: 'warm',
     phases: [], metrics: ['create', 'exec'],

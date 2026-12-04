@@ -9,8 +9,8 @@ use pp_api::NODE_PROTOCOL_VERSION;
 use pp_guest::{Reply as GuestReply, Request as GuestRequest};
 use pp_profile::{Profile, StartMode};
 use pp_vmm::{
-    Capabilities, CreateCheck, CreatePhase, MachineConfig, Snapshot, Vmm, VmmError,
-    create_clock_us, record_exec_phase,
+    Capabilities, CreateCheck, CreatePhase, MachineConfig, NodeDiagnostics, Snapshot, Vmm,
+    VmmError, create_clock_us, record_exec_phase,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -50,6 +50,7 @@ impl<T> Envelope<T> {
 pub(crate) enum NodeRequest {
     Describe,
     Inventory,
+    Diagnostics,
     Create {
         id: Uuid,
         profile: Box<Profile>,
@@ -96,6 +97,7 @@ pub(crate) enum NodeReply {
         machines: Vec<Uuid>,
         untracked_jails: Vec<Uuid>,
     },
+    Diagnostics(NodeDiagnostics),
     Guest(GuestReply),
     Snapshot(Snapshot),
     Error(String),
@@ -414,6 +416,7 @@ pub(crate) fn apply(
 ) -> Result<NodeReply, VmmError> {
     match request {
         NodeRequest::Describe => return Ok(NodeReply::Capabilities(vmm.capabilities())),
+        NodeRequest::Diagnostics => return Ok(NodeReply::Diagnostics(vmm.diagnostics()?)),
         NodeRequest::Inventory => {
             return Ok(NodeReply::Inventory {
                 machines: vmm.inventory()?,

@@ -186,9 +186,10 @@ export function assess(step, baseline, expected) {
         if (current.p50 * 100 > single.p50 * 115) reasons.add('workload cycle p50 regression');
         continue;
       }
-      const medianFloor = metric === 'create' ? 25 : 5;
+      const medianFloor = metric === 'create' ? 25 : metric === 'exec' ? 5 : 0;
+      const tailFloor = metric === 'create' || metric === 'exec' ? 20 : 0;
       if (current.p50 > single.p50 + Math.max(single.p50 * 0.10, medianFloor)
-          && current.p95 > single.p95 + Math.max(single.p95 * 0.20, 20)) {
+          && current.p95 > single.p95 + Math.max(single.p95 * 0.20, tailFloor)) {
         reasons.add(metric + ' p50/p95 regression');
       }
     }
