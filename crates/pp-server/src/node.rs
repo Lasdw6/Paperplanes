@@ -63,6 +63,12 @@ pub(crate) enum NodeRequest {
     Delete {
         id: Uuid,
     },
+    RetainDisk {
+        id: Uuid,
+    },
+    Retire {
+        id: Uuid,
+    },
     Guest {
         id: Uuid,
         request: GuestRequest,
@@ -156,6 +162,10 @@ impl NodeClient {
 
     pub(crate) fn create_deadline_us(&self) -> u64 {
         create_clock_us() + self.create_window.as_micros() as u64
+    }
+
+    pub(crate) fn bounded_create_deadline_us(&self, remaining: Duration) -> u64 {
+        create_clock_us() + remaining.min(self.create_window).as_micros() as u64
     }
 
     pub(crate) fn call(&self, request: NodeRequest) -> Result<NodeReply, VmmError> {
@@ -463,6 +473,8 @@ pub(crate) fn apply(
         NodeRequest::SetPaused { id, paused: true } => vmm.pause(id)?,
         NodeRequest::SetPaused { id, paused: false } => vmm.resume(id)?,
         NodeRequest::Delete { id } => vmm.delete(id)?,
+        NodeRequest::RetainDisk { id } => vmm.retain_disk(id)?,
+        NodeRequest::Retire { id } => vmm.retire(id)?,
         NodeRequest::Guest { id, request } => return Ok(NodeReply::Guest(vmm.guest(id, request)?)),
         NodeRequest::Snapshot { id } => return Ok(NodeReply::Snapshot(vmm.snapshot(id)?)),
         NodeRequest::Restore { id, snapshot } => vmm.restore(id, &snapshot)?,

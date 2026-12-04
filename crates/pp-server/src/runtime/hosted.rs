@@ -1,0 +1,534 @@
+use super::*;
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use pp_api::hosted as wire;
+use pp_store::{HostedAdmission, HostedMutation, HostedReceipt, HostedRecord};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
+use time::{OffsetDateTime, format_description::well_known::Rfc3339};
+
+const GENERATION: u64 = 1;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HostedEnrollment {
+    pub account_id: String,
+    pub host_id: String,
+    pub data_origin: String,
+    pub trust_root_id: String,
+    pub profiles: BTreeMap<String, HostedProfile>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HostedProfile {
+    pub revision: String,
+    pub lease: wire::LeasePolicy,
+}
+
+impl HostedEnrollment {
+    pub fn validate(&self) -> Result<(), RuntimeError> {
+        let origin = self.data_origin.parse::<axum::http::Uri>().ok();
+        if !identifier(&self.account_id)
+            || !identifier(&self.host_id)
+            || !identifier(&self.trust_root_id)
+            || !origin.is_some_and(|origin| {
+                origin.scheme_str() == Some("https")
+                    && origin.path() == "/"
+                    && origin.query().is_none()
+                    && origin.authority().is_some_and(|a| {
+                        !a.as_str().contains('@') && a.as_str() == a.as_str().to_ascii_lowercase()
+                    })
+                    && !self.data_origin.ends_with('/')
+            })
+            || self.profiles.is_empty()
+            || self.profiles.iter().any(|(id, profile)| {
+                !identifier(id)
+                    || !identifier(&profile.revision)
+                    || profile.lease.default_seconds == 0
+                    || profile.lease.default_seconds > profile.lease.maximum_seconds
+            })
+        {
+            return Err(RuntimeError::BadRequest("invalid hosted enrollment"));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn owns(&self, account: &str, host: &str) -> bool {
+        self.account_id == account && self.host_id == host
+    }
+
+    pub(crate) fn target(&self, id: Uuid) -> wire::Target {
+        wire::Target {
+            account_id: self.account_id.clone(),
+            host_id: self.host_id.clone(),
+            sandbox_id: id,
+            generation: GENERATION,
+        }
+    }
+}
+
+pub(crate) fn identifier(value: &str) -> bool {
+    (1..=128).contains(&value.len())
+        && value
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_alphanumeric)
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"-._".contains(&byte))
+}
+
+fn metadata_valid(metadata: &BTreeMap<String, String>) -> bool {
+    metadata.len() <= 32
+        && !metadata.contains_key(PROTECTED_LABEL)
+        && metadata.iter().all(|(key, value)| {
+            key.len() <= 64
+                && identifier(key)
+                && key
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || b"-._".contains(&byte))
+                && value.chars().count() <= 256
+        })
+}
+
+pub(crate) fn from_ms(ms: u64) -> Result<String, RuntimeError> {
+    OffsetDateTime::from_unix_timestamp_nanos(i128::from(ms) * 1_000_000)
+        .map_err(|_| RuntimeError::Clock)?
+        .format(&Rfc3339)
+        .map_err(|_| RuntimeError::Clock)
+}
+
+pub(crate) fn parse_ms(timestamp: &str) -> Option<u64> {
+    let date = OffsetDateTime::parse(timestamp, &Rfc3339).ok()?;
+    if date.offset() != time::UtcOffset::UTC || date.unix_timestamp_nanos() % 1_000_000 != 0 {
+        return None;
+    }
+    (date.unix_timestamp_nanos() / 1_000_000).try_into().ok()
+}
+
+fn deadline(budget: &wire::Budget, now: u64) -> Instant {
+    Instant::now()
+        + Duration::from_millis(
+            budget
+                .deadline_ms
+                .saturating_sub(now)
+                .min(budget.remaining_ms.into()),
+        )
+}
+
+pub(crate) fn fingerprint(value: &impl Serialize) -> Result<[u8; 32], RuntimeError> {
+    Ok(Sha256::digest(serde_json::to_vec(value).map_err(StoreError::from)?).into())
+}
+
+const EMPTY_BUDGET: wire::Budget = wire::Budget {
+    remaining_ms: 0,
+    deadline_ms: 0,
+};
+
+impl Runtime {
+    pub(crate) fn pin_hosted(&self, enrollment: &HostedEnrollment) -> Result<(), RuntimeError> {
+        enrollment.validate()?;
+        if !self.store()?.pin_hosted_enrollment(
+            &enrollment.account_id,
+            &enrollment.host_id,
+            &enrollment.data_origin,
+        )? {
+            return Err(RuntimeError::Conflict(
+                "runtime store already belongs to another hosted enrollment",
+            ));
+        }
+        self.hosted_enabled.store(true, Ordering::Release);
+        Ok(())
+    }
+
+    pub(crate) fn hosted_create(
+        &self,
+        enrollment: &HostedEnrollment,
+        mut request: wire::Create,
+    ) -> Result<wire::CreateOutcome, RuntimeError> {
+        self.storage.require_available()?;
+        let attempt = &request.attempt;
+        let now = now_ms()?;
+        let deadline = deadline(&request.budget, now);
+        request.budget = EMPTY_BUDGET;
+        if let Some(binding) = &mut request.binding {
+            binding.operations.sort();
+        }
+        let digest = fingerprint(&request)?;
+        let policy = enrollment
+            .profiles
+            .get(&request.profile_id)
+            .filter(|profile| profile.revision == request.profile_revision);
+        let profile = self.profiles.get(&request.profile_id);
+        let id = Uuid::new_v4();
+        let local = PreparedReservation::new(&Sandbox {
+            id,
+            template_id: request.profile_id.clone(),
+            profile_id: request.profile_id.clone(),
+            node_id: self.backend.id().into(),
+            state: SandboxState::Running,
+            labels: request.metadata.clone(),
+            created_at_ms: now,
+        })?;
+        let lease_seconds = policy.map_or(0, |profile| {
+            request
+                .timeout_seconds
+                .unwrap_or(profile.lease.default_seconds)
+        });
+        let lock = self.sandbox_lock(id)?;
+        let _guard = lock.lock().map_err(|_| RuntimeError::Poisoned)?;
+        let limits = (
+            profile.map_or(0, |profile| profile.admission.max_per_node.get()),
+            self.max_sandboxes.get(),
+        );
+        let mut store = self.store()?;
+        self.storage.require_available()?;
+        let admission = store.admit_hosted(attempt, &digest, &local, limits, || {
+            use wire::RejectionReason::*;
+            let reason = if Instant::now() >= deadline {
+                Some(DeadlineExceeded)
+            } else if !metadata_valid(&request.metadata)
+                || request
+                    .binding
+                    .as_ref()
+                    .is_some_and(|binding| !binding_valid(binding))
+            {
+                Some(PolicyDenied)
+            } else if policy.is_none() || profile.is_none() {
+                Some(ProfileUnavailable)
+            } else if policy.is_some_and(|policy| {
+                lease_seconds == 0 || lease_seconds > policy.lease.maximum_seconds
+            }) {
+                Some(InvalidLease)
+            } else {
+                None
+            };
+            Ok(reason)
+        })?;
+        drop(store);
+        if let HostedAdmission::Outcome(outcome) = admission {
+            return Ok(outcome);
+        }
+        let profile = profile.expect("admitted profile");
+        let expires_at_us = match &self.backend {
+            Backend::Node(node) => {
+                node.bounded_create_deadline_us(deadline.saturating_duration_since(Instant::now()))
+            }
+            Backend::Fake(_) => 0,
+        };
+        let launched = self
+            .start_vm_with_deadline(id, profile.clone(), expires_at_us)
+            .and_then(|()| {
+                if Instant::now() >= deadline {
+                    return Err(RuntimeError::Conflict("hosted readiness deadline exceeded"));
+                }
+                self.hosted_node(NodeRequest::RetainDisk { id })
+            });
+        if launched.is_err() {
+            self.backend.delete(id)?;
+            return self.store()?.fail_hosted(id, "readiness_failed")?.ok_or(
+                RuntimeError::Conflict("hosted attempt is no longer pending"),
+            );
+        }
+        let ready_ms = now_ms()?;
+        let max = policy.expect("admitted lease policy").lease.maximum_seconds;
+        let expires_at_ms = ready_ms + u64::from(lease_seconds) * 1000;
+        let sandbox = wire::Sandbox {
+            target: enrollment.target(id),
+            profile_id: request.profile_id,
+            profile_revision: request.profile_revision,
+            revision: 1,
+            state: wire::SandboxState::Running,
+            metadata: request.metadata,
+            data_origin: enrollment.data_origin.clone(),
+            observed_at: from_ms(ready_ms)?,
+            lease: wire::Lease {
+                ready_at: from_ms(ready_ms)?,
+                expires_at: from_ms(expires_at_ms)?,
+                maximum_expires_at: from_ms(ready_ms + u64::from(max) * 1000)?,
+            },
+        };
+        let grant = request.binding.map(|binding| wire::ContinuationGrant {
+            target: sandbox.target.clone(),
+            grant_id: binding.grant_id,
+            originating_key_id: binding.originating_key_id,
+            client_key_thumbprint: binding.client_key_thumbprint,
+            operations: binding.operations,
+            lease_expires_at: sandbox.lease.expires_at.clone(),
+            tier: wire::BindingTier::Hosted,
+            trust_root_id: enrollment.trust_root_id.clone(),
+        });
+        Ok(self.store()?.publish_hosted(
+            attempt,
+            &HostedRecord {
+                sandbox,
+                grant,
+                expires_at_ms,
+            },
+        )?)
+    }
+
+    fn hosted_node(&self, request: NodeRequest) -> Result<(), RuntimeError> {
+        match self.backend.call(request)? {
+            NodeReply::Ok => Ok(()),
+            _ => Err(VmmError::Driver("unexpected hosted node response".into()).into()),
+        }
+    }
+
+    pub(super) fn retire_hosted(&self, id: Uuid) -> Result<(), RuntimeError> {
+        self.hosted_node(NodeRequest::Retire { id })
+    }
+
+    pub(crate) fn expire_hosted(&self) -> Result<(), RuntimeError> {
+        if !self.has_hosted() {
+            return Ok(());
+        }
+        let due = self.read_store()?.due_hosted(now_ms()?)?;
+        for target in due {
+            if let Err(error) = self.expire_hosted_target(&target) {
+                self.handle_reconciliation_error(target.sandbox_id, error)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn expire_hosted_target(&self, target: &wire::Target) -> Result<(), RuntimeError> {
+        let id = target.sandbox_id;
+        let lock = self.sandbox_lock(id)?;
+        let Ok(_guard) = lock.try_lock() else {
+            return Ok(());
+        };
+        let store = self.store()?;
+        if store.hosted_record(target)?.is_none() || !store.begin_hosted_expiry(id, now_ms()?)? {
+            return Ok(());
+        }
+        drop(store);
+        self.retire_hosted(id)?;
+        self.store()?.finish_hosted_expiry(id)?;
+        Ok(())
+    }
+
+    pub(crate) fn hosted_get(&self, target: &wire::Target) -> Result<wire::Sandbox, RuntimeError> {
+        self.expire_hosted_target(target)?;
+        let mut record = self
+            .read_store()?
+            .hosted_record(target)?
+            .filter(|record| record.sandbox.state != wire::SandboxState::Deleted)
+            .ok_or(RuntimeError::NotFound("sandbox not found"))?;
+        record.sandbox.observed_at = from_ms(now_ms()?)?;
+        Ok(record.sandbox)
+    }
+
+    pub(crate) fn hosted_patch(
+        &self,
+        mut request: wire::Patch,
+    ) -> Result<wire::PatchOutcome, RuntimeError> {
+        let id = request.target.sandbox_id;
+        let deadline = deadline(&request.budget, now_ms()?);
+        request.budget = EMPTY_BUDGET;
+        let digest = fingerprint(&request)?;
+        let lock = self.sandbox_lock(id)?;
+        let _guard = lock.lock().map_err(|_| RuntimeError::Poisoned)?;
+        let mut store = self.store()?;
+        self.storage.require_available()?;
+        let reject = |reason: &str| wire::PatchOutcome::Rejected {
+            mutation_id: request.mutation_id.clone(),
+            reason: reason.into(),
+        };
+        let Some(mut record) = store
+            .hosted_record(&request.target)?
+            .filter(|record| record.sandbox.state != wire::SandboxState::Deleted)
+        else {
+            return Ok(reject("not_found"));
+        };
+        let resource = id.to_string();
+        let receipt = mutation(
+            &request.target,
+            "patch",
+            &resource,
+            &request.mutation_id,
+            &digest,
+        );
+        match store.hosted_receipt(receipt)? {
+            HostedReceipt::Complete(outcome) => return Ok(outcome),
+            HostedReceipt::Conflict | HostedReceipt::InProgress => {
+                return Ok(reject("mutation_conflict"));
+            }
+            HostedReceipt::Missing => {}
+        }
+        let now = now_ms()?;
+        let expires_at = request.expires_at.as_deref().and_then(parse_ms);
+        let reason = if Instant::now() >= deadline {
+            Some("deadline_exceeded")
+        } else if now >= record.expires_at_ms || record.sandbox.state != wire::SandboxState::Running
+        {
+            Some("invalid_state")
+        } else if request.expected_revision != record.sandbox.revision {
+            Some("revision_mismatch")
+        } else if request.expires_at.is_some()
+            && expires_at.is_none_or(|expires_at| {
+                expires_at <= now
+                    || parse_ms(&record.sandbox.lease.maximum_expires_at)
+                        .is_none_or(|maximum| expires_at > maximum)
+            })
+        {
+            Some("invalid_lease")
+        } else if request
+            .metadata
+            .as_ref()
+            .is_some_and(|metadata| !metadata_valid(metadata))
+        {
+            Some("policy_denied")
+        } else {
+            None
+        };
+        if let Some(reason) = reason {
+            let outcome = reject(reason);
+            store.save_hosted_patch(receipt, &outcome, None)?;
+            return Ok(outcome);
+        }
+        if let Some(metadata) = request.metadata {
+            record.sandbox.metadata = metadata;
+        }
+        if let Some(expires_at) = expires_at {
+            record.expires_at_ms = expires_at;
+            record.sandbox.lease.expires_at = from_ms(expires_at)?;
+            if let Some(grant) = &mut record.grant {
+                grant.lease_expires_at = record.sandbox.lease.expires_at.clone();
+            }
+        }
+        record.sandbox.revision += 1;
+        record.sandbox.observed_at = from_ms(now)?;
+        let outcome = wire::PatchOutcome::Applied {
+            mutation_id: request.mutation_id.clone(),
+            sandbox: Box::new(record.sandbox.clone()),
+        };
+        store.save_hosted_patch(receipt, &outcome, Some(&record))?;
+        Ok(outcome)
+    }
+
+    pub(crate) fn hosted_delete(
+        &self,
+        mut request: wire::Delete,
+    ) -> Result<wire::DeleteOutcome, RuntimeError> {
+        let id = request.target.sandbox_id;
+        let deadline = deadline(&request.budget, now_ms()?);
+        request.budget = EMPTY_BUDGET;
+        let digest = fingerprint(&request)?;
+        let lock = self.sandbox_lock(id)?;
+        let _guard = lock.lock().map_err(|_| RuntimeError::Poisoned)?;
+        let store = self.store()?;
+        self.storage.require_available()?;
+        let reject = |reason: &str| wire::DeleteOutcome::Rejected {
+            operation_id: request.operation_id.clone(),
+            reason: reason.into(),
+        };
+        let Some(record) = store.hosted_record(&request.target)? else {
+            return Ok(reject("not_found"));
+        };
+        let receipt = mutation(
+            &request.target,
+            "delete",
+            "",
+            &request.operation_id,
+            &digest,
+        );
+        match store.hosted_receipt(receipt)? {
+            HostedReceipt::Complete(outcome) => return Ok(outcome),
+            HostedReceipt::Conflict => return Ok(reject("operation_conflict")),
+            HostedReceipt::Missing => {
+                if Instant::now() >= deadline {
+                    return Ok(reject("deadline_exceeded"));
+                }
+                if !store.begin_hosted_delete(receipt)? {
+                    return Ok(reject("operation_conflict"));
+                }
+            }
+            HostedReceipt::InProgress => {}
+        }
+        drop(store);
+        if record.sandbox.state != wire::SandboxState::Deleted {
+            self.backend.delete(id)?;
+        }
+        let outcome = wire::DeleteOutcome::Absent {
+            target: request.target.clone(),
+            operation_id: request.operation_id.clone(),
+            observed_at: from_ms(now_ms()?)?,
+        };
+        self.store()?.finish_hosted_delete(id, receipt, &outcome)?;
+        Ok(outcome)
+    }
+
+    pub(crate) fn hosted_drain(
+        &self,
+        mut request: wire::SetDrain,
+    ) -> Result<wire::DrainState, RuntimeError> {
+        let deadline = deadline(&request.budget, now_ms()?);
+        request.budget = EMPTY_BUDGET;
+        let digest = fingerprint(&request)?;
+        let mut store = self.store()?;
+        self.storage.require_available()?;
+        let receipt = HostedMutation {
+            account_id: &request.account_id,
+            host_id: &request.host_id,
+            purpose: "drain",
+            resource: "",
+            id: &request.mutation_id,
+            fingerprint: &digest,
+        };
+        match store.hosted_receipt(receipt)? {
+            HostedReceipt::Complete(outcome) => return Ok(outcome),
+            HostedReceipt::Conflict | HostedReceipt::InProgress => {
+                return Err(RuntimeError::Conflict("drain mutation ID already used"));
+            }
+            HostedReceipt::Missing => {}
+        }
+        if Instant::now() >= deadline {
+            return Err(RuntimeError::Conflict("drain deadline exceeded"));
+        }
+        let outcome = wire::DrainState {
+            account_id: request.account_id.clone(),
+            host_id: request.host_id.clone(),
+            mutation_id: request.mutation_id.clone(),
+            draining: request.draining,
+        };
+        store.save_hosted_drain(receipt, &outcome, request.draining)?;
+        Ok(outcome)
+    }
+}
+
+fn mutation<'a>(
+    target: &'a wire::Target,
+    purpose: &'a str,
+    resource: &'a str,
+    id: &'a str,
+    fingerprint: &'a [u8],
+) -> HostedMutation<'a> {
+    HostedMutation {
+        account_id: &target.account_id,
+        host_id: &target.host_id,
+        purpose,
+        resource,
+        id,
+        fingerprint,
+    }
+}
+
+fn binding_valid(binding: &wire::BindingRequest) -> bool {
+    binding.customer_intent.is_none()
+        && identifier(&binding.grant_id)
+        && identifier(&binding.originating_key_id)
+        && URL_SAFE_NO_PAD
+            .decode(&binding.client_key_thumbprint)
+            .is_ok_and(|decoded| decoded.len() == 32)
+        && (1..=3).contains(&binding.operations.len())
+        && binding.operations.iter().enumerate().all(|(i, operation)| {
+            matches!(
+                operation,
+                wire::DataOperation::Exec
+                    | wire::DataOperation::FilesRead
+                    | wire::DataOperation::FilesWrite
+            ) && !binding.operations[..i].contains(operation)
+        })
+}

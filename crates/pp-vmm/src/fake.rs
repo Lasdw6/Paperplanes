@@ -173,6 +173,22 @@ impl Vmm for FakeVmm {
         )
     }
 
+    fn retain_disk(&self, id: Uuid) -> Result<(), VmmError> {
+        self.state()?
+            .machines
+            .get(&id)
+            .map(|_| ())
+            .ok_or(VmmError::NotFound(id))
+    }
+
+    fn retire(&self, id: Uuid) -> Result<(), VmmError> {
+        match self.stop(id) {
+            Ok(()) => self.destroy(id),
+            Err(VmmError::NotFound(_)) => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
+
     fn destroy(&self, id: Uuid) -> Result<(), VmmError> {
         let mut state = self.state()?;
         match state.machines.get(&id) {

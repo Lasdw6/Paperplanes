@@ -2,6 +2,9 @@
 
 mod auth;
 mod guest_slots;
+mod hosted;
+pub use hosted::{HostedLifecycle, HostedManagementCredentials, hosted_lifecycle};
+pub use runtime::hosted::{HostedEnrollment, HostedProfile};
 mod http_error;
 mod http_timing;
 mod node;
@@ -218,12 +221,41 @@ pub fn server_router(
     node: Option<NodeClient>,
     max_sandboxes: NonZeroU32,
 ) -> Result<Router, RuntimeError> {
+    let state = runtime_state(store, profiles, node, max_sandboxes)?;
+    Ok(v0_router(state, token))
+}
+
+fn runtime_state(
+    store: Store,
+    profiles: &[Profile],
+    node: Option<NodeClient>,
+    max_sandboxes: NonZeroU32,
+) -> Result<AppState, RuntimeError> {
     let state = AppState {
         runtime: Arc::new(Runtime::new(store, profiles, node, max_sandboxes)?),
         guests: Arc::new(GuestSlots::default()),
         mutations: Arc::new(tokio::sync::Semaphore::new(128)),
     };
     if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        let expiry_runtime = Arc::downgrade(&state.runtime);
+        handle.spawn(async move {
+            let mut ticks = tokio::time::interval(Duration::from_millis(250));
+            ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                ticks.tick().await;
+                let Some(runtime) = expiry_runtime.upgrade() else {
+                    break;
+                };
+                if runtime.has_hosted() {
+                    let _ = tokio::task::spawn_blocking(move || {
+                        runtime
+                            .expire_hosted()
+                            .map_err(|error| runtime.observe_store_error(error))
+                    })
+                    .await;
+                }
+            }
+        });
         let runtime = Arc::downgrade(&state.runtime);
         handle.spawn(async move {
             let mut sweeps = 0;
@@ -250,6 +282,10 @@ pub fn server_router(
             }
         });
     }
+    Ok(state)
+}
+
+fn v0_router(state: AppState, token: RuntimeToken) -> Router {
     let health = Router::new()
         .route("/healthz", get(runtime_health))
         .route("/v0/healthz", get(runtime_health))
@@ -281,9 +317,9 @@ pub fn server_router(
         .method_not_allowed_fallback(method_not_allowed)
         .route_layer(middleware::from_fn_with_state(token, auth::require_bearer))
         .with_state(state);
-    Ok(health
+    health
         .merge(api)
-        .layer(middleware::from_fn(http_timing::measure)))
+        .layer(middleware::from_fn(http_timing::measure))
 }
 
 async fn runtime_health(State(state): State<AppState>) -> (StatusCode, Json<Health>) {

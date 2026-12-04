@@ -1,0 +1,340 @@
+use axum::{
+    Router,
+    body::{Body, to_bytes},
+    http::{Request, StatusCode},
+};
+use pp_api::hosted::{self as wire, CreateOutcome, DeleteOutcome, PatchOutcome, RejectionReason};
+use pp_server::{HostedLifecycle, HostedManagementCredentials, RuntimeToken, hosted_lifecycle};
+use pp_store::{HostedAdmission, PreparedReservation, Store};
+use serde::{Serialize, de::DeserializeOwned};
+use serde_json::{Value, json};
+use std::{
+    num::NonZeroU32,
+    path::Path,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+use tower::ServiceExt;
+
+const MANAGEMENT: &str = "test-lifecycle";
+const DELETE: &str = "test-customer-delete";
+const STANDALONE: &str = "test-standalone";
+
+fn open(path: &Path, max: u32) -> HostedLifecycle {
+    hosted_lifecycle(
+        Store::open(path, "local").unwrap(),
+        RuntimeToken::new(STANDALONE).unwrap(),
+        &pp_profile::built_in_profiles().unwrap(),
+        None,
+        NonZeroU32::new(max).unwrap(),
+        serde_json::from_value(json!({
+            "account_id": "acme", "host_id": "host-1", "data_origin": "https://host.example",
+            "trust_root_id": "root-1",
+            "profiles": {"agent": {"revision": "rev-1", "lease": {"default_seconds": 60, "maximum_seconds": 120}}}
+        })).unwrap(),
+        HostedManagementCredentials {
+            lifecycle: RuntimeToken::new(MANAGEMENT).unwrap(),
+            customer_delete: RuntimeToken::new(DELETE).unwrap(),
+        },
+    ).unwrap()
+}
+
+fn fixture() -> wire::Create {
+    let samples: Value = serde_json::from_str(include_str!(
+        "../../../contracts/runtime-api/hosted-v1/conformance.json"
+    ))
+    .unwrap();
+    let mut input: wire::Create =
+        serde_json::from_value(samples["cases"]["lost_reply"][0]["request"]["value"].clone())
+            .unwrap();
+    input.timeout_seconds = None;
+    input.budget = budget();
+    input
+}
+
+fn budget() -> wire::Budget {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    wire::Budget {
+        deadline_ms: now + 30_000,
+        remaining_ms: 30_000,
+    }
+}
+
+async fn request(
+    app: &Router,
+    method: &str,
+    path: &str,
+    token: &str,
+    body: impl Serialize,
+) -> axum::response::Response {
+    let request = Request::builder()
+        .method(method)
+        .uri(path)
+        .header("Authorization", format!("Bearer {token}"))
+        .header("Content-Type", "application/json")
+        .body(Body::from(serde_json::to_vec(&body).unwrap()))
+        .unwrap();
+    app.clone().oneshot(request).await.unwrap()
+}
+
+async fn posted<T: DeserializeOwned>(
+    app: &Router,
+    path: &str,
+    token: &str,
+    body: impl Serialize,
+) -> T {
+    read(request(app, "POST", path, token, body).await).await
+}
+
+async fn read<T: DeserializeOwned>(reply: axum::response::Response) -> T {
+    let status = reply.status();
+    let body = to_bytes(reply.into_body(), 1024 * 1024).await.unwrap();
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    serde_json::from_slice(&body).unwrap()
+}
+
+const CREATE_PATH: &str = "/hosted/v1/sandboxes";
+const STATUS_PATH: &str = "/hosted/v1/create-status";
+const GET_PATH: &str = "/hosted/v1/sandboxes/get";
+const DELETE_PATH: &str = "/hosted/v1/sandboxes/delete";
+
+fn ready(outcome: CreateOutcome) -> wire::Sandbox {
+    match outcome {
+        CreateOutcome::Ready { sandbox, .. } => *sandbox,
+        other => panic!("expected ready, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn lost_reply_duplicate_and_restart_keep_one_identity_and_fence_rejections() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("runtime.sqlite");
+    let routers = open(&db, 1);
+    let app = &routers.management;
+    let mut create = fixture();
+    let replay = create.clone();
+    let (lost_reply, retry) = tokio::join!(
+        request(app, "POST", CREATE_PATH, MANAGEMENT, &create),
+        posted::<CreateOutcome>(app, CREATE_PATH, MANAGEMENT, &replay),
+    );
+    assert_eq!(lost_reply.status(), StatusCode::OK);
+    drop(lost_reply);
+    let status = wire::CreateStatus {
+        attempt: create.attempt.clone(),
+    };
+    let original = ready(posted(app, STATUS_PATH, MANAGEMENT, &status).await);
+    if let CreateOutcome::Ready { .. } = retry {
+        assert_eq!(ready(retry), original);
+    } else {
+        assert!(matches!(retry, CreateOutcome::Pending { .. }));
+    }
+    create.budget.remaining_ms = 1;
+    assert_eq!(
+        ready(posted(app, CREATE_PATH, MANAGEMENT, &create).await),
+        original
+    );
+    create.metadata.insert("pipeline".into(), "changed".into());
+    assert!(matches!(
+        posted(app, CREATE_PATH, MANAGEMENT, &create).await,
+        CreateOutcome::Rejected {
+            reason: RejectionReason::IdempotencyConflict,
+            ..
+        }
+    ));
+    create.attempt.attempt_key = "capacity".into();
+    create.attempt.operation_id = "capacity".into();
+    create.budget = budget();
+    assert!(matches!(
+        posted(app, CREATE_PATH, MANAGEMENT, &create).await,
+        CreateOutcome::Rejected {
+            reason: RejectionReason::Capacity,
+            ..
+        }
+    ));
+
+    drop(routers);
+    let app = open(&db, 1).management;
+    assert_eq!(
+        ready(posted(&app, STATUS_PATH, MANAGEMENT, &status).await).target,
+        original.target
+    );
+    let recovered: wire::Sandbox = posted(
+        &app,
+        GET_PATH,
+        MANAGEMENT,
+        wire::Get {
+            target: original.target,
+        },
+    )
+    .await;
+    assert_eq!(recovered.state, wire::SandboxState::Stopped);
+    assert_eq!(recovered.revision, 2);
+    assert!(matches!(
+        posted(&app, CREATE_PATH, MANAGEMENT, &create).await,
+        CreateOutcome::Rejected {
+            reason: RejectionReason::Capacity,
+            ..
+        }
+    ));
+    create.attempt.attempt_key = "replacement".into();
+    assert_ne!(
+        ready(posted(&app, CREATE_PATH, MANAGEMENT, create).await).target,
+        recovered.target
+    );
+}
+
+#[tokio::test]
+async fn lease_changes_expiry_and_scoped_deletes_replay_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("runtime.sqlite");
+    let routers = open(&db, 1);
+    let app = &routers.management;
+    let mut create = fixture();
+    create.timeout_seconds = Some(1);
+    let original = ready(posted(app, CREATE_PATH, MANAGEMENT, &create).await);
+    let target = original.target.clone();
+    let ready_at = time::OffsetDateTime::parse(
+        &original.lease.ready_at,
+        &time::format_description::well_known::Rfc3339,
+    )
+    .unwrap();
+    let expires = time::OffsetDateTime::parse(
+        &original.lease.expires_at,
+        &time::format_description::well_known::Rfc3339,
+    )
+    .unwrap();
+    assert_eq!(expires - ready_at, time::Duration::seconds(1));
+    let mut patch = wire::Patch {
+        target: target.clone(),
+        budget: budget(),
+        mutation_id: "edit".into(),
+        expected_revision: 1,
+        metadata: Some([("pipeline".into(), "updated".into())].into()),
+        expires_at: Some(original.lease.expires_at.clone()),
+    };
+    let apply = |patch: wire::Patch| async {
+        read::<PatchOutcome>(request(app, "PATCH", CREATE_PATH, MANAGEMENT, patch).await).await
+    };
+    let result = apply(patch.clone()).await;
+    assert!(matches!(&result, PatchOutcome::Applied { sandbox, .. } if sandbox.revision == 2));
+    assert_eq!(apply(patch.clone()).await, result);
+    patch.mutation_id = "new-edit".into();
+    assert!(
+        matches!(apply(patch.clone()).await, PatchOutcome::Rejected { reason, .. } if reason == "revision_mismatch")
+    );
+    let v0_exec = format!("/v0/sandboxes/{}/exec", target.sandbox_id);
+    assert_eq!(
+        request(
+            &routers.standalone,
+            "POST",
+            &v0_exec,
+            STANDALONE,
+            json!({"argv": ["true"]})
+        )
+        .await
+        .status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        request(
+            &routers.standalone,
+            "POST",
+            CREATE_PATH,
+            STANDALONE,
+            &create
+        )
+        .await
+        .status(),
+        StatusCode::NOT_FOUND
+    );
+
+    tokio::time::sleep(Duration::from_millis(1300)).await;
+    let expired: wire::Sandbox = posted(
+        app,
+        GET_PATH,
+        MANAGEMENT,
+        wire::Get {
+            target: target.clone(),
+        },
+    )
+    .await;
+    assert_eq!(expired.state, wire::SandboxState::Expired);
+    assert_eq!(expired.revision, 3);
+    patch.mutation_id = "late-edit".into();
+    patch.expected_revision = 3;
+    assert!(
+        matches!(apply(patch).await, PatchOutcome::Rejected { reason, .. } if reason == "invalid_state")
+    );
+    create.attempt.attempt_key = "after-expiry".into();
+    let replacement = ready(posted(app, CREATE_PATH, MANAGEMENT, create).await);
+
+    let mut delete = wire::Delete {
+        target,
+        budget: budget(),
+        operation_id: "delete".into(),
+        originating_key_id: "key-1".into(),
+    };
+    assert_eq!(
+        request(app, "POST", DELETE_PATH, MANAGEMENT, &delete)
+            .await
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    let mut foreign = delete.clone();
+    foreign.target.account_id = "other-account".into();
+    assert!(
+        matches!(posted(app, DELETE_PATH, DELETE, foreign).await, DeleteOutcome::Rejected { reason, .. } if reason == "not_found")
+    );
+    let result: DeleteOutcome = posted(app, DELETE_PATH, DELETE, &delete).await;
+    assert!(matches!(result, DeleteOutcome::Absent { .. }));
+    assert_eq!(
+        posted::<DeleteOutcome>(app, DELETE_PATH, DELETE, &delete).await,
+        result
+    );
+    delete.target = replacement.target;
+    assert!(matches!(posted(app, DELETE_PATH, DELETE, delete).await,
+        DeleteOutcome::Rejected { reason, .. } if reason == "operation_conflict"));
+}
+
+#[tokio::test]
+async fn recovery_fences_an_unfinished_hosted_reservation() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("runtime.sqlite");
+    drop(open(&db, 1));
+    let create = fixture();
+    // Simulate a crash after reserving the key and slot, before the readiness commit.
+    let mut store = Store::open(&db, "local").unwrap();
+    let pending = PreparedReservation::new(&pp_api::Sandbox {
+        id: uuid::Uuid::new_v4(),
+        profile_id: "agent".into(),
+        template_id: "agent".into(),
+        node_id: "local-fake".into(),
+        state: pp_api::SandboxState::Running,
+        labels: Default::default(),
+        created_at_ms: create.budget.deadline_ms - 30_000,
+    })
+    .unwrap();
+    assert!(matches!(
+        store
+            .admit_hosted(&create.attempt, &[1], &pending, (1, 1), || Ok(None))
+            .unwrap(),
+        HostedAdmission::Launch
+    ));
+    drop(store);
+    let app = open(&db, 1).management;
+    let status = wire::CreateStatus {
+        attempt: create.attempt,
+    };
+    assert!(matches!(
+        posted(&app, STATUS_PATH, MANAGEMENT, status).await,
+        CreateOutcome::Failed { .. }
+    ));
+    let mut fresh = fixture();
+    fresh.attempt.attempt_key = "fresh-after-crash".into();
+    assert!(matches!(
+        posted(&app, CREATE_PATH, MANAGEMENT, fresh).await,
+        CreateOutcome::Ready { .. }
+    ));
+}

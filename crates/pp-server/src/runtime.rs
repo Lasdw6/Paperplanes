@@ -1,3 +1,5 @@
+pub(crate) mod hosted;
+
 use crate::node::{NodeClient, NodeReply, NodeRequest, REMOTE_NODE, apply};
 use crate::reservation_writer::{ReservationWriter, Write};
 use pp_api::{
@@ -16,7 +18,7 @@ use std::{
     num::NonZeroU32,
     sync::{
         Arc, Mutex, MutexGuard, Weak,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -100,6 +102,7 @@ pub(crate) struct Runtime {
     reservations_changed: watch::Sender<()>,
     reconciliation_errors: Mutex<HashMap<Uuid, Instant>>,
     storage: Arc<StorageHealth>,
+    hosted_enabled: AtomicBool,
 }
 
 #[derive(Default)]
@@ -267,6 +270,7 @@ impl Runtime {
             .into_iter()
             .map(|profile| (profile.id.clone(), profile))
             .collect();
+        let hosted_enabled = AtomicBool::new(store.has_hosted_enrollment()?);
         let store = Arc::new(Mutex::new(store));
         let storage = Arc::new(StorageHealth::default());
         let reservation_writer = ReservationWriter::start(Arc::clone(&store), Arc::clone(&storage))
@@ -282,6 +286,7 @@ impl Runtime {
             reservations_changed: watch::Sender::new(()),
             reconciliation_errors: Mutex::new(HashMap::new()),
             storage,
+            hosted_enabled,
         };
         runtime.recover()?;
         Ok(runtime)
@@ -290,12 +295,13 @@ impl Runtime {
     fn recover(&self) -> Result<(), RuntimeError> {
         // Remote cleanup runs in maintenance. The API can start while the node
         // is finishing a timed-out launch, with its reservation still counted.
+        self.expire_hosted()?;
         if matches!(self.backend, Backend::Fake(_)) {
             let pending = self.read_store()?.pending_sandboxes()?;
             for sandbox in pending {
                 if sandbox.node_id == FAKE_NODE && !sandbox.labels.contains_key(PROTECTED_LABEL) {
                     self.backend.delete(sandbox.id)?;
-                    self.cancel_reservation(sandbox.id)?;
+                    self.cancel_pending_after_cleanup(sandbox.id)?;
                 }
             }
             let sandboxes = self.read_store()?.sandboxes()?;
@@ -303,6 +309,10 @@ impl Runtime {
                 .into_iter()
                 .filter(|sandbox| sandbox.node_id == FAKE_NODE)
             {
+                if self.read_store()?.sandbox_is_hosted(sandbox.id)? {
+                    self.store()?.mark_sandbox_dead(sandbox.id)?;
+                    continue;
+                }
                 let profile = self
                     .profiles
                     .get(&sandbox.profile_id)
@@ -315,6 +325,10 @@ impl Runtime {
             }
         }
         self.purge_keys()
+    }
+
+    pub(crate) fn has_hosted(&self) -> bool {
+        self.hosted_enabled.load(Ordering::Acquire)
     }
 
     pub(crate) fn storage_unavailable(&self) -> bool {
@@ -343,6 +357,7 @@ impl Runtime {
         if purge_keys {
             self.purge_keys()?;
         }
+        self.expire_hosted()?;
         let reconciled = self.reconcile_node()?;
         if recovering && reconciled {
             self.storage.recover(generation);
@@ -498,10 +513,15 @@ impl Runtime {
         if !current.is_some_and(|(_, ready)| ready != pending) {
             return Ok(());
         }
-        self.backend.delete(sandbox.id)?;
         let result = if pending {
-            self.cancel_reservation(sandbox.id)
+            self.backend.delete(sandbox.id)?;
+            self.cancel_pending_after_cleanup(sandbox.id)
         } else {
+            if self.read_store()?.sandbox_is_hosted(sandbox.id)? {
+                self.retire_hosted(sandbox.id)?;
+            } else {
+                self.backend.delete(sandbox.id)?;
+            }
             self.store()?
                 .mark_sandbox_dead(sandbox.id)
                 .map_err(RuntimeError::from)
@@ -708,6 +728,15 @@ impl Runtime {
         Ok(())
     }
 
+    fn cancel_pending_after_cleanup(&self, id: Uuid) -> Result<(), RuntimeError> {
+        let mut store = self.store()?;
+        if store.fail_hosted(id, "interrupted_create")?.is_none() {
+            store.cancel_reservation(id)?;
+        }
+        self.reservations_changed.send_replace(());
+        Ok(())
+    }
+
     fn cancel_reservation(&self, id: Uuid) -> Result<(), RuntimeError> {
         self.store()?.cancel_reservation(id)?;
         self.reservations_changed.send_replace(());
@@ -767,6 +796,9 @@ impl Runtime {
         };
         let mut sandbox = self.get(id)?;
         ensure_unprotected(&sandbox)?;
+        if self.read_store()?.sandbox_is_hosted(id)? {
+            return Err(RuntimeError::NotFound("sandbox not found"));
+        }
         self.ensure_current_node(&sandbox)?;
         if sandbox.state == SandboxState::Dead {
             return Err(RuntimeError::SandboxDead);
@@ -825,7 +857,13 @@ impl Runtime {
         admission: Option<Instant>,
     ) -> Result<Reply, RuntimeError> {
         let lookup = admission.map(|_| Instant::now());
-        let sandbox = self.stored_sandbox(id)?;
+        let sandbox = if self.has_hosted() {
+            self.read_store()?
+                .standalone_guest_sandbox(id)?
+                .ok_or(RuntimeError::NotFound("sandbox not found"))?
+        } else {
+            self.stored_sandbox(id)?
+        };
         let lookup = lookup.map(|started| started.elapsed());
         ensure_unprotected(&sandbox)?;
         self.ensure_current_node(&sandbox)?;
@@ -885,6 +923,15 @@ impl Runtime {
             Backend::Node(node) => node.create_deadline_us(),
             Backend::Fake(_) => 0,
         };
+        self.start_vm_with_deadline(id, profile, expires_at_us)
+    }
+
+    fn start_vm_with_deadline(
+        &self,
+        id: Uuid,
+        profile: Profile,
+        expires_at_us: u64,
+    ) -> Result<(), RuntimeError> {
         let reply = self.backend.call(NodeRequest::Create {
             id,
             profile: Box::new(profile),
@@ -929,7 +976,7 @@ fn should_log_reconciliation_error(
     true
 }
 
-fn now_ms() -> Result<u64, RuntimeError> {
+pub(crate) fn now_ms() -> Result<u64, RuntimeError> {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(|_| RuntimeError::Clock)?

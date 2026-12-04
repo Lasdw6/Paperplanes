@@ -3,6 +3,7 @@
 mod host;
 mod network;
 mod reaper;
+mod retained;
 mod rootfs;
 mod socket;
 mod storage_command;
@@ -75,6 +76,9 @@ pub struct Firecracker {
     machines: Mutex<HashMap<Uuid, Arc<Machine>>>,
     exit_events: Arc<reaper::ExitEvents>,
     snapshot_disk_mib: AtomicU64,
+    retained_dir: PathBuf,
+    retained: Mutex<()>,
+    retained_disk_mib: AtomicU64,
     network_setups: NetworkSetups,
     network_pool: NetworkPool,
     host_network: Arc<HostNetwork>,
@@ -112,6 +116,7 @@ struct Machine {
     lifecycle: Mutex<()>,
     guest_operation: Mutex<()>,
     reserved_disk_mib: AtomicU64,
+    retain_disk: AtomicBool,
     network_started: AtomicBool,
     network_prepared: AtomicBool,
     internal: AtomicBool,
@@ -255,7 +260,9 @@ impl Firecracker {
         fs::create_dir_all(&instances)?;
         fs::create_dir_all(&snapshots)?;
         fs::create_dir_all(&warm_snapshots)?;
-        for directory in [&instances, &snapshots, &warm_snapshots] {
+        let retained_dir = sandbox_dir.join("retained");
+        fs::create_dir_all(&retained_dir)?;
+        for directory in [&instances, &snapshots, &warm_snapshots, &retained_dir] {
             if directory.metadata()?.dev() != disks.dev() {
                 return Err(io::Error::other(format!(
                     "{} must be on the sandbox filesystem",
@@ -277,7 +284,7 @@ impl Firecracker {
         }
 
         let volume_io = VolumeIo::prepare(&sandbox_dir, &limits.disk_budget)?;
-        reconcile(&host_network, &instances, &snapshots)?;
+        let retained_disk_mib = reconcile(&host_network, &instances, &snapshots, &retained_dir)?;
         host_network.install()?;
         let warm = WarmStarts::open(warm_snapshots)?;
         Ok(Self {
@@ -291,6 +298,9 @@ impl Firecracker {
             machines: Mutex::new(HashMap::new()),
             exit_events: Arc::new(reaper::ExitEvents::new()?),
             snapshot_disk_mib: AtomicU64::new(0),
+            retained_dir,
+            retained: Mutex::new(()),
+            retained_disk_mib: AtomicU64::new(retained_disk_mib),
             network_setups: NetworkSetups::new(limits.network_setup_concurrency),
             network_pool: NetworkPool::new(Arc::clone(&host_network), MAX_SLOTS, UID_BASE),
             host_network,
@@ -418,6 +428,7 @@ impl Firecracker {
             lifecycle: Mutex::new(()),
             guest_operation: Mutex::new(()),
             reserved_disk_mib: AtomicU64::new(requested_disk),
+            retain_disk: AtomicBool::new(false),
             network_started: AtomicBool::new(prepared),
             network_prepared: AtomicBool::new(prepared),
             internal: AtomicBool::new(internal),
@@ -525,6 +536,7 @@ impl Firecracker {
         // Clones retain the full logical budget until deletion. statvfs also
         // sees any extents already written, so the admission bound is conservative.
         let reserved = self.snapshot_disk_mib.load(Ordering::Acquire)
+            + self.retained_disk_mib.load(Ordering::Acquire)
             + machines
                 .values()
                 .map(|machine| machine.reserved_disk_mib.load(Ordering::Acquire))
@@ -840,10 +852,11 @@ impl Firecracker {
                     .values()
                     .map(|machine| memory_mib(&machine.record.config.resources))
                     .sum();
-                let reserved_disk = machines
-                    .values()
-                    .map(|machine| machine.reserved_disk_mib.load(Ordering::Acquire))
-                    .sum();
+                let reserved_disk = self.retained_disk_mib.load(Ordering::Acquire)
+                    + machines
+                        .values()
+                        .map(|machine| machine.reserved_disk_mib.load(Ordering::Acquire))
+                        .sum::<u64>();
                 let memory = available_memory_mib(self.limits.memory_reserve_mib, reserved_memory)
                     .map_err(driver_error)?;
                 let disk =
@@ -1002,8 +1015,21 @@ impl Vmm for Firecracker {
         self.remove_vm(id, false)
     }
 
+    fn retain_disk(&self, id: Uuid) -> Result<(), VmmError> {
+        self.mark_retained(id)
+    }
+
+    fn retire(&self, id: Uuid) -> Result<(), VmmError> {
+        self.retire_retained(id)
+    }
+
     fn delete(&self, id: Uuid) -> Result<(), VmmError> {
-        self.remove_vm(id, true)
+        self.remove_vm(id, true)?;
+        let retained = self.retained_dir.join(id.to_string());
+        if retained.exists() || retained.with_extension("delete.json").exists() {
+            self.delete_retained(id)?;
+        }
+        Ok(())
     }
 
     fn inventory(&self) -> Result<Vec<Uuid>, VmmError> {
@@ -2043,7 +2069,12 @@ fn network_pool_target(
         .min(u64::from(MAX_NETWORK_POOL_SIZE)) as usize
 }
 
-fn reconcile(host_network: &HostNetwork, instances: &Path, snapshots: &Path) -> io::Result<()> {
+fn reconcile(
+    host_network: &HostNetwork,
+    instances: &Path,
+    snapshots: &Path,
+    retained: &Path,
+) -> io::Result<u64> {
     // Before the node starts accepting requests, kill any VM from the previous
     // daemon, even one whose jailer joined its cgroup before create returned.
     for entry in fs::read_dir(host::cgroup_root())? {
@@ -2053,6 +2084,7 @@ fn reconcile(host_network: &HostNetwork, instances: &Path, snapshots: &Path) -> 
         }
     }
     host_network.remove_orphans()?;
+    let retained_disk_mib = retained::recover_retained(instances, retained)?;
     for entry in fs::read_dir(instances)? {
         let entry = entry?;
         let Ok(id) = entry.file_name().to_string_lossy().parse::<Uuid>() else {
@@ -2068,7 +2100,7 @@ fn reconcile(host_network: &HostNetwork, instances: &Path, snapshots: &Path) -> 
             fs::remove_dir_all(entry.path())?;
         }
     }
-    Ok(())
+    Ok(retained_disk_mib)
 }
 
 fn remove_jail(dir: &Path, id: Uuid, host_network: Option<&HostNetwork>) -> io::Result<()> {
@@ -2195,6 +2227,7 @@ mod tests {
             lifecycle: Mutex::new(()),
             guest_operation: Mutex::new(()),
             reserved_disk_mib: AtomicU64::new(0),
+            retain_disk: AtomicBool::new(false),
             network_started: AtomicBool::new(false),
             network_prepared: AtomicBool::new(false),
             internal: AtomicBool::new(false),

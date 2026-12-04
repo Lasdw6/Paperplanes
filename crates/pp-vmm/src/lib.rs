@@ -212,6 +212,16 @@ pub trait Vmm: Send + Sync {
     fn restore(&self, id: Uuid, snapshot: &Snapshot) -> Result<(), VmmError>;
     fn stop(&self, id: Uuid) -> Result<(), VmmError>;
     fn destroy(&self, id: Uuid) -> Result<(), VmmError>;
+    fn retain_disk(&self, _id: Uuid) -> Result<(), VmmError> {
+        Err(VmmError::Driver(
+            "hosted disk retention is unavailable on this node".into(),
+        ))
+    }
+    fn retire(&self, _id: Uuid) -> Result<(), VmmError> {
+        Err(VmmError::Driver(
+            "hosted disk retirement is unavailable on this node".into(),
+        ))
+    }
     fn delete(&self, id: Uuid) -> Result<(), VmmError> {
         match self.stop(id) {
             Ok(()) | Err(VmmError::NotFound(_)) => {}

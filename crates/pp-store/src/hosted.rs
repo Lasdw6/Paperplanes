@@ -1,0 +1,519 @@
+use super::*;
+use pp_api::hosted::{
+    Attempt, ContinuationGrant, CreateOutcome, RejectionReason, Sandbox as HostedSandbox, Target,
+};
+use serde::{Serialize, de::DeserializeOwned};
+
+pub enum HostedAdmission {
+    Launch,
+    Outcome(CreateOutcome),
+}
+
+pub struct HostedRecord {
+    pub sandbox: HostedSandbox,
+    pub grant: Option<ContinuationGrant>,
+    pub expires_at_ms: u64,
+}
+
+pub enum HostedReceipt<T> {
+    Missing,
+    InProgress,
+    Complete(T),
+    Conflict,
+}
+
+#[derive(Clone, Copy)]
+pub struct HostedMutation<'a> {
+    pub account_id: &'a str,
+    pub host_id: &'a str,
+    pub purpose: &'a str,
+    pub resource: &'a str,
+    pub id: &'a str,
+    pub fingerprint: &'a [u8],
+}
+
+impl HostedMutation<'_> {
+    fn values(&self) -> [&str; 5] {
+        [
+            self.account_id,
+            self.host_id,
+            self.purpose,
+            self.resource,
+            self.id,
+        ]
+    }
+}
+
+impl Store {
+    pub fn has_hosted_enrollment(&self) -> Result<bool, StoreError> {
+        Ok(self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM hosted_enrollment)",
+            [],
+            |row| row.get(0),
+        )?)
+    }
+
+    pub fn pin_hosted_enrollment(
+        &self,
+        account: &str,
+        host: &str,
+        origin: &str,
+    ) -> Result<bool, StoreError> {
+        self.db.execute(
+            "INSERT INTO hosted_enrollment (account_id, host_id, origin)
+             VALUES (?1, ?2, ?3) ON CONFLICT DO NOTHING",
+            params![account, host, origin],
+        )?;
+        Ok(self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM hosted_enrollment
+             WHERE account_id = ?1 AND host_id = ?2 AND origin = ?3)",
+            params![account, host, origin],
+            |row| row.get(0),
+        )?)
+    }
+
+    pub fn hosted_attempt(&self, attempt: &Attempt) -> Result<CreateOutcome, StoreError> {
+        let existing = attempt_row(&self.db, attempt)?;
+        match existing {
+            Some((operation, _, outcome)) if operation == attempt.operation_id => {
+                let outcome = serde_json::from_str(&outcome)?;
+                if let CreateOutcome::Ready { sandbox, .. } = &outcome
+                    && self.hosted_record(&sandbox.target)?.is_none()
+                {
+                    return Ok(CreateOutcome::Unknown {
+                        attempt: attempt.clone(),
+                    });
+                }
+                Ok(outcome)
+            }
+            _ => Ok(CreateOutcome::Unknown {
+                attempt: attempt.clone(),
+            }),
+        }
+    }
+
+    pub fn admit_hosted(
+        &mut self,
+        attempt: &Attempt,
+        fingerprint: &[u8],
+        reservation: &PreparedReservation,
+        limits: (u32, u32),
+        rejection: impl FnOnce() -> Result<Option<RejectionReason>, StoreError>,
+    ) -> Result<HostedAdmission, StoreError> {
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some((operation, saved, outcome)) = attempt_row(&tx, attempt)? {
+            if operation != attempt.operation_id || saved != fingerprint {
+                return Ok(HostedAdmission::Outcome(rejected(
+                    attempt,
+                    RejectionReason::IdempotencyConflict,
+                )));
+            }
+            let outcome = serde_json::from_str(&outcome)?;
+            drop(tx);
+            if let CreateOutcome::Ready { sandbox, .. } = &outcome
+                && self.hosted_record(&sandbox.target)?.is_none()
+            {
+                return Ok(HostedAdmission::Outcome(CreateOutcome::Unknown {
+                    attempt: attempt.clone(),
+                }));
+            }
+            return Ok(HostedAdmission::Outcome(outcome));
+        }
+        let draining: bool = tx.query_row(
+            "SELECT draining FROM hosted_enrollment WHERE account_id = ?1 AND host_id = ?2",
+            params![attempt.account_id, attempt.host_id],
+            |row| row.get(0),
+        )?;
+        let reason = match rejection()? {
+            Some(reason) => Some(reason),
+            None if draining => Some(RejectionReason::Draining),
+            None => match reserve(
+                &tx,
+                &self.account_id,
+                &mut AdmissionCounts::default(),
+                reservation,
+                None,
+                limits.0,
+                limits.1,
+            ) {
+                Ok(Reservation::New) => None,
+                Err(StoreError::Capacity(_)) => Some(RejectionReason::Capacity),
+                Err(error) => return Err(error),
+                Ok(Reservation::Existing(_)) => {
+                    unreachable!("hosted attempts use a separate key space")
+                }
+            },
+        };
+        let launch = reason.is_none();
+        let outcome = match reason {
+            Some(reason) => rejected(attempt, reason),
+            None => CreateOutcome::Pending {
+                attempt: attempt.clone(),
+            },
+        };
+        tx.execute(
+            "INSERT INTO hosted_attempts
+             (account_id, host_id, attempt_key, operation_id, fingerprint, runtime_account_id, sandbox_id, outcome)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![attempt.account_id, attempt.host_id, attempt.attempt_key, attempt.operation_id,
+                fingerprint, self.account_id, launch.then_some(reservation.sandbox.id), serde_json::to_string(&outcome)?],
+        )?;
+        tx.commit()?;
+        Ok(if launch {
+            HostedAdmission::Launch
+        } else {
+            HostedAdmission::Outcome(outcome)
+        })
+    }
+
+    pub fn publish_hosted(
+        &mut self,
+        attempt: &Attempt,
+        record: &HostedRecord,
+    ) -> Result<CreateOutcome, StoreError> {
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let id = record.sandbox.target.sandbox_id;
+        if tx.execute(
+            "UPDATE sandboxes SET ready = 1 WHERE account_id = ?1 AND id = ?2 AND ready = 0",
+            params![self.account_id, id],
+        )? != 1
+        {
+            return Err(StoreError::SandboxMissing(id));
+        }
+        tx.execute(
+            "INSERT INTO hosted_sandboxes
+             (account_id, host_id, sandbox_id, runtime_account_id, expires_at_ms, summary, grant)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                attempt.account_id,
+                attempt.host_id,
+                id,
+                self.account_id,
+                i64::try_from(record.expires_at_ms).map_err(|_| StoreError::Timestamp)?,
+                serde_json::to_string(&record.sandbox)?,
+                record
+                    .grant
+                    .as_ref()
+                    .map(serde_json::to_string)
+                    .transpose()?
+            ],
+        )?;
+        let outcome = CreateOutcome::Ready {
+            attempt: attempt.clone(),
+            sandbox: Box::new(record.sandbox.clone()),
+        };
+        if tx.execute(
+            "UPDATE hosted_attempts SET outcome = ?3 WHERE runtime_account_id = ?1 AND sandbox_id = ?2",
+            params![self.account_id, id, serde_json::to_string(&outcome)?],
+        )? != 1 {
+            return Err(StoreError::SandboxMissing(id));
+        }
+        tx.commit()?;
+        Ok(outcome)
+    }
+
+    /// Complete a failed create only after the node has fenced and released it.
+    pub fn fail_hosted(
+        &mut self,
+        id: Uuid,
+        reason: &str,
+    ) -> Result<Option<CreateOutcome>, StoreError> {
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let attempt = tx
+            .query_row(
+                "SELECT account_id, host_id, operation_id, attempt_key FROM hosted_attempts
+             WHERE runtime_account_id = ?1 AND sandbox_id = ?2",
+                params![self.account_id, id],
+                |row| {
+                    Ok(Attempt {
+                        account_id: row.get(0)?,
+                        host_id: row.get(1)?,
+                        operation_id: row.get(2)?,
+                        attempt_key: row.get(3)?,
+                    })
+                },
+            )
+            .optional()?;
+        let Some(attempt) = attempt else {
+            return Ok(None);
+        };
+        if tx.execute(
+            "UPDATE hosted_attempts SET sandbox_id = NULL, outcome = ?3
+             WHERE runtime_account_id = ?1 AND sandbox_id = ?2
+               AND json_extract(outcome, '$.state') = 'pending'",
+            params![
+                self.account_id,
+                id,
+                serde_json::to_string(&CreateOutcome::Failed {
+                    attempt: attempt.clone(),
+                    reason: reason.into(),
+                })?
+            ],
+        )? != 1
+        {
+            return Ok(None);
+        }
+        if tx.execute(
+            "DELETE FROM sandboxes WHERE account_id = ?1 AND id = ?2 AND ready = 0",
+            params![self.account_id, id],
+        )? != 1
+        {
+            return Err(StoreError::SandboxMissing(id));
+        }
+        tx.commit()?;
+        Ok(Some(CreateOutcome::Failed {
+            attempt,
+            reason: reason.into(),
+        }))
+    }
+
+    pub fn hosted_record(&self, target: &Target) -> Result<Option<HostedRecord>, StoreError> {
+        let record = self
+            .db
+            .query_row(
+                "SELECT summary, grant, expires_at_ms FROM hosted_sandboxes AS h
+             JOIN sandboxes AS s ON s.account_id = h.runtime_account_id AND s.id = h.sandbox_id
+             WHERE h.account_id = ?1 AND h.host_id = ?2 AND h.sandbox_id = ?3
+               AND h.runtime_account_id = ?4 AND json_type(s.labels, '$.\"ppr.ignore\"') IS NULL",
+                params![
+                    target.account_id,
+                    target.host_id,
+                    target.sandbox_id,
+                    self.account_id
+                ],
+                hosted_record_row,
+            )
+            .optional()?;
+        Ok(record.filter(|record| record.sandbox.target == *target))
+    }
+
+    pub fn hosted_ids(
+        &self,
+        account: &str,
+        host: &str,
+        after: Uuid,
+        limit: u32,
+    ) -> Result<Vec<Uuid>, StoreError> {
+        Ok(self.db.prepare_cached(
+            "SELECT h.sandbox_id FROM hosted_sandboxes AS h
+             JOIN sandboxes AS s ON s.account_id = h.runtime_account_id AND s.id = h.sandbox_id
+             WHERE h.account_id = ?1 AND h.host_id = ?2 AND h.sandbox_id > ?3
+               AND h.runtime_account_id = ?4 AND s.deleted = 0 AND json_type(s.labels, '$.\"ppr.ignore\"') IS NULL
+             ORDER BY h.sandbox_id LIMIT ?5",
+        )?.query_map(params![account, host, after, self.account_id, limit], |row| row.get(0))?
+            .collect::<Result<_, _>>()?)
+    }
+
+    pub fn due_hosted(&self, now: u64) -> Result<Vec<Target>, StoreError> {
+        Ok(self.db.prepare_cached(
+            "SELECT h.account_id, h.host_id, h.sandbox_id, json_extract(h.summary, '$.target.generation')
+             FROM hosted_sandboxes AS h
+             JOIN sandboxes AS s ON s.account_id = h.runtime_account_id AND s.id = h.sandbox_id
+             WHERE h.runtime_account_id = ?1 AND s.deleted = 0 AND json_type(s.labels, '$.\"ppr.ignore\"') IS NULL
+               AND (json_extract(h.summary, '$.state') = 'running' OR expiry_pending = 1)
+               AND h.expires_at_ms <= ?2",
+        )?.query_map(params![self.account_id, i64::try_from(now).map_err(|_| StoreError::Timestamp)?], |row| Ok(Target {
+            account_id: row.get(0)?, host_id: row.get(1)?, sandbox_id: row.get(2)?, generation: u64::from(row.get::<_, u32>(3)?),
+        }))?.collect::<Result<_, _>>()?)
+    }
+
+    /// Fence access before stopping the VM. Capacity stays charged until the node confirms the stop.
+    pub fn begin_hosted_expiry(&self, id: Uuid, now: u64) -> Result<bool, StoreError> {
+        Ok(self.db.execute(
+            "UPDATE hosted_sandboxes SET expiry_pending = 1,
+             summary = CASE WHEN expiry_pending = 1 THEN summary ELSE json_set(summary,
+                '$.state', 'expired', '$.revision', json_extract(summary, '$.revision') + 1) END
+             WHERE runtime_account_id = ?1 AND sandbox_id = ?2 AND expires_at_ms <= ?3
+               AND (json_extract(summary, '$.state') = 'running' OR expiry_pending = 1)",
+            params![
+                self.account_id,
+                id,
+                i64::try_from(now).map_err(|_| StoreError::Timestamp)?
+            ],
+        )? != 0)
+    }
+
+    pub fn finish_hosted_expiry(&mut self, id: Uuid) -> Result<(), StoreError> {
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "UPDATE sandboxes SET dead = 1 WHERE account_id = ?1 AND id = ?2 AND deleted = 0",
+            params![self.account_id, id],
+        )?;
+        tx.execute(
+            "UPDATE hosted_sandboxes SET expiry_pending = 0 WHERE runtime_account_id = ?1 AND sandbox_id = ?2",
+            params![self.account_id, id],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn hosted_receipt<T: DeserializeOwned>(
+        &self,
+        mutation: HostedMutation<'_>,
+    ) -> Result<HostedReceipt<T>, StoreError> {
+        let row = self.db.query_row(
+            "SELECT fingerprint, outcome FROM hosted_mutations
+             WHERE account_id = ?1 AND host_id = ?2 AND purpose = ?3 AND resource_id = ?4 AND mutation_id = ?5",
+            mutation.values(), |row| Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Option<String>>(1)?)),
+        ).optional()?;
+        Ok(match row {
+            None => HostedReceipt::Missing,
+            Some((saved, _)) if saved != mutation.fingerprint => HostedReceipt::Conflict,
+            Some((_, None)) => HostedReceipt::InProgress,
+            Some((_, Some(outcome))) => HostedReceipt::Complete(serde_json::from_str(&outcome)?),
+        })
+    }
+
+    pub fn save_hosted_patch(
+        &mut self,
+        mutation: HostedMutation<'_>,
+        outcome: &impl Serialize,
+        record: Option<&HostedRecord>,
+    ) -> Result<(), StoreError> {
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some(record) = record {
+            let id = record.sandbox.target.sandbox_id;
+            tx.execute(
+                "UPDATE sandboxes SET labels = ?3 WHERE account_id = ?1 AND id = ?2",
+                params![
+                    self.account_id,
+                    id,
+                    serde_json::to_string(&record.sandbox.metadata)?
+                ],
+            )?;
+            tx.execute(
+                "UPDATE hosted_sandboxes SET summary = ?4, expires_at_ms = ?5, grant = ?6
+                 WHERE account_id = ?1 AND host_id = ?2 AND sandbox_id = ?3",
+                params![
+                    mutation.account_id,
+                    mutation.host_id,
+                    id,
+                    serde_json::to_string(&record.sandbox)?,
+                    i64::try_from(record.expires_at_ms).map_err(|_| StoreError::Timestamp)?,
+                    record
+                        .grant
+                        .as_ref()
+                        .map(serde_json::to_string)
+                        .transpose()?
+                ],
+            )?;
+        }
+        save_receipt(&tx, mutation, Some(serde_json::to_string(outcome)?))?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn begin_hosted_delete(&self, mutation: HostedMutation<'_>) -> Result<bool, StoreError> {
+        Ok(self.db.execute(
+            "INSERT INTO hosted_mutations (account_id, host_id, purpose, resource_id, mutation_id, fingerprint)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT DO NOTHING",
+            params![mutation.account_id, mutation.host_id, mutation.purpose, mutation.resource,
+                mutation.id, mutation.fingerprint],
+        )? == 1)
+    }
+
+    pub fn finish_hosted_delete(
+        &mut self,
+        id: Uuid,
+        mutation: HostedMutation<'_>,
+        outcome: &impl Serialize,
+    ) -> Result<(), StoreError> {
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "UPDATE sandboxes SET deleted = 1 WHERE account_id = ?1 AND id = ?2 AND ready = 1",
+            params![self.account_id, id],
+        )?;
+        save_receipt(&tx, mutation, Some(serde_json::to_string(outcome)?))?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn save_hosted_drain(
+        &mut self,
+        mutation: HostedMutation<'_>,
+        outcome: &impl Serialize,
+        draining: bool,
+    ) -> Result<(), StoreError> {
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "UPDATE hosted_enrollment SET draining = ?3 WHERE account_id = ?1 AND host_id = ?2",
+            params![mutation.account_id, mutation.host_id, draining],
+        )?;
+        save_receipt(&tx, mutation, Some(serde_json::to_string(outcome)?))?;
+        tx.commit()?;
+        Ok(())
+    }
+}
+
+fn attempt_row(
+    db: &Connection,
+    attempt: &Attempt,
+) -> Result<Option<(String, Vec<u8>, String)>, StoreError> {
+    Ok(db
+        .prepare_cached(
+            "SELECT operation_id, fingerprint, outcome FROM hosted_attempts
+         WHERE account_id = ?1 AND host_id = ?2 AND attempt_key = ?3",
+        )?
+        .query_row(
+            params![attempt.account_id, attempt.host_id, attempt.attempt_key],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?)
+}
+
+fn rejected(attempt: &Attempt, reason: RejectionReason) -> CreateOutcome {
+    CreateOutcome::Rejected {
+        attempt: attempt.clone(),
+        reason,
+    }
+}
+
+fn hosted_record_row(row: &Row<'_>) -> rusqlite::Result<HostedRecord> {
+    Ok(HostedRecord {
+        sandbox: deserialize_column(row, 0)?,
+        grant: row
+            .get::<_, Option<String>>(1)?
+            .map(|json| {
+                serde_json::from_str(&json).map_err(|error| {
+                    rusqlite::Error::FromSqlConversionFailure(1, Type::Text, Box::new(error))
+                })
+            })
+            .transpose()?,
+        expires_at_ms: row.get::<_, i64>(2)? as u64,
+    })
+}
+
+fn deserialize_column<T: DeserializeOwned>(row: &Row<'_>, index: usize) -> rusqlite::Result<T> {
+    serde_json::from_str(row.get_ref(index)?.as_str()?).map_err(|error| {
+        rusqlite::Error::FromSqlConversionFailure(index, Type::Text, Box::new(error))
+    })
+}
+
+fn save_receipt(
+    db: &Connection,
+    mutation: HostedMutation<'_>,
+    outcome: Option<String>,
+) -> Result<(), StoreError> {
+    db.execute(
+        "INSERT INTO hosted_mutations (account_id, host_id, purpose, resource_id, mutation_id, fingerprint, outcome)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+         ON CONFLICT DO UPDATE SET outcome = excluded.outcome",
+        params![mutation.account_id, mutation.host_id, mutation.purpose, mutation.resource, mutation.id,
+            mutation.fingerprint, outcome],
+    )?;
+    Ok(())
+}

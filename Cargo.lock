@@ -882,6 +882,7 @@ name = "pp-server"
 version = "0.0.0"
 dependencies = [
  "axum",
+ "base64 0.22.1",
  "http-body",
  "libc",
  "pp-api",
@@ -896,6 +897,7 @@ dependencies = [
  "subtle",
  "tempfile",
  "thiserror",
+ "time",
  "tokio",
  "tower",
  "tracing",
@@ -910,6 +912,7 @@ dependencies = [
  "pp-api",
  "pp-profile",
  "rusqlite",
+ "serde",
  "serde_json",
  "tempfile",
  "thiserror",

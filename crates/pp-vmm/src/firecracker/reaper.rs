@@ -170,7 +170,11 @@ impl Firecracker {
             }
             id
         };
-        self.remove_locked(id, machine, true)?;
+        if machine.retain_disk.load(Ordering::Acquire) {
+            self.retire_locked(id, machine)?;
+        } else {
+            self.remove_locked(id, machine, true)?;
+        }
         Ok(false)
     }
 }
