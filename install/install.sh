@@ -3,7 +3,7 @@ set -euo pipefail
 umask 077
 
 usage() {
-    echo "Usage: $0 [--token-config HASHES.json] [--max-sandboxes LIMIT] [--profiles-dir DIRECTORY] [--rootfs IMAGE] [--sandbox-dir DIRECTORY] [--memory-reserve-mib MIB] [--disk-reserve-mib MIB] [--network-pool-size COUNT] [--network-setup-concurrency COUNT] [--release vVERSION]"
+    echo "Usage: $0 [--token-config HASHES.json] [--max-sandboxes LIMIT] [--profiles-dir DIRECTORY] [--rootfs IMAGE] [--sandbox-dir DIRECTORY] [--memory-reserve-mib MIB] [--disk-reserve-mib MIB] [--network-pool-size COUNT] [--network-setup-concurrency COUNT] [--release vVERSION] [--release-checksums-sha256 SHA256]"
 }
 
 rootfs=
@@ -16,9 +16,10 @@ disk_reserve=
 network_pool_size=
 network_setup_concurrency=
 release=
+release_checksums_sha256=
 while (( $# )); do
     case "$1" in
-        --rootfs|--token-config|--max-sandboxes|--profiles-dir|--sandbox-dir|--memory-reserve-mib|--disk-reserve-mib|--network-pool-size|--network-setup-concurrency|--release)
+        --rootfs|--token-config|--max-sandboxes|--profiles-dir|--sandbox-dir|--memory-reserve-mib|--disk-reserve-mib|--network-pool-size|--network-setup-concurrency|--release|--release-checksums-sha256)
             if (( $# < 2 )); then usage >&2; exit 2; fi
             case "$1" in
                 --rootfs) rootfs="$2" ;;
@@ -31,12 +32,17 @@ while (( $# )); do
                 --network-pool-size) network_pool_size="$2" ;;
                 --network-setup-concurrency) network_setup_concurrency="$2" ;;
                 --release) release="$2" ;;
+                --release-checksums-sha256) release_checksums_sha256="$2" ;;
             esac
             shift 2 ;;
         --help) usage; exit 0 ;;
         *) usage >&2; exit 2 ;;
     esac
 done
+if [[ -n "$release_checksums_sha256" && ( -z "$release" || ! "$release_checksums_sha256" =~ ^[0-9a-f]{64}$ ) ]]; then
+    echo "Pass a lowercase SHA-256 digest with --release-checksums-sha256 and --release." >&2
+    exit 2
+fi
 managed_image=false
 if [[ -z "$rootfs" ]]; then managed_image=true; fi
 
@@ -179,7 +185,11 @@ if [[ -n "$release" ]]; then
     bin="$build"
     release_url="https://github.com/Lasdw6/Paperplanes/releases/download/$release"
     files=(paperplanes pp-guest vmlinux rootfs.ext4.zst)
-    for file in SHA256SUMS "${files[@]}"; do
+    as_builder curl -fsSL --retry 3 --proto '=https' "$release_url/SHA256SUMS" -o "$build/SHA256SUMS"
+    if [[ -n "$release_checksums_sha256" ]]; then
+        printf '%s  %s\n' "$release_checksums_sha256" SHA256SUMS | as_builder sha256sum --check --strict --status -
+    fi
+    for file in "${files[@]}"; do
         as_builder curl -fsSL --retry 3 --proto '=https' "$release_url/$file" -o "$build/$file"
     done
     for file in "${files[@]}"; do

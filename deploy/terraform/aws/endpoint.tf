@@ -1,0 +1,189 @@
+resource "aws_route53_zone" "private" {
+  count = local.public ? 0 : 1
+  name  = local.hostname
+  tags  = local.tags
+
+  vpc {
+    vpc_id     = local.vpc_id
+    vpc_region = var.deployment.region
+  }
+
+  lifecycle {
+    precondition {
+      condition     = local.create_vpc ? true : data.aws_vpc.existing[0].enable_dns_support && data.aws_vpc.existing[0].enable_dns_hostnames
+      error_message = "Private DNS requires DNS support and DNS hostnames on the existing VPC."
+    }
+  }
+}
+
+resource "aws_route53_record" "private" {
+  count   = local.public ? 0 : 1
+  zone_id = aws_route53_zone.private[0].zone_id
+  name    = local.hostname
+  type    = "A"
+  ttl     = 60
+  records = [aws_instance.host.private_ip]
+}
+
+resource "aws_security_group" "public" {
+  count       = local.public ? 1 : 0
+  name_prefix = "${local.name}-alb-"
+  description = "Public TLS listener for the runtime data endpoint"
+  vpc_id      = local.vpc_id
+  tags        = local.tags
+}
+
+resource "aws_vpc_security_group_ingress_rule" "public_https" {
+  count             = local.public ? 1 : 0
+  security_group_id = aws_security_group.public[0].id
+  ip_protocol       = "tcp"
+  from_port         = 443
+  to_port           = 443
+  cidr_ipv4         = "0.0.0.0/0"
+  tags              = local.tags
+}
+
+resource "aws_vpc_security_group_ingress_rule" "host_from_alb" {
+  count                        = local.public ? 1 : 0
+  security_group_id            = aws_security_group.host.id
+  referenced_security_group_id = aws_security_group.public[0].id
+  ip_protocol                  = "tcp"
+  from_port                    = 8083
+  to_port                      = 8083
+  tags                         = local.tags
+}
+
+resource "aws_vpc_security_group_egress_rule" "public_to_host" {
+  count                        = local.public ? 1 : 0
+  security_group_id            = aws_security_group.public[0].id
+  referenced_security_group_id = aws_security_group.host.id
+  ip_protocol                  = "tcp"
+  from_port                    = 8083
+  to_port                      = 8083
+  tags                         = local.tags
+}
+
+resource "aws_acm_certificate" "public" {
+  count             = local.public ? 1 : 0
+  domain_name       = local.hostname
+  validation_method = "DNS"
+  tags              = local.tags
+
+  lifecycle {
+    create_before_destroy = true
+  }
+}
+
+resource "aws_route53_record" "validation" {
+  count   = local.public ? 1 : 0
+  zone_id = var.deployment.endpoint.public_zone_id
+  name    = one(aws_acm_certificate.public[0].domain_validation_options).resource_record_name
+  type    = one(aws_acm_certificate.public[0].domain_validation_options).resource_record_type
+  records = [one(aws_acm_certificate.public[0].domain_validation_options).resource_record_value]
+  ttl     = 300
+}
+
+resource "aws_acm_certificate_validation" "public" {
+  count                   = local.public ? 1 : 0
+  certificate_arn         = aws_acm_certificate.public[0].arn
+  validation_record_fqdns = [aws_route53_record.validation[0].fqdn]
+}
+
+resource "aws_lb" "public" {
+  count                      = local.public ? 1 : 0
+  name                       = "${local.name}-data"
+  internal                   = false
+  load_balancer_type         = "application"
+  security_groups            = [aws_security_group.public[0].id]
+  subnets                    = local.public_subnets
+  drop_invalid_header_fields = true
+  preserve_host_header       = true
+  idle_timeout               = 120
+  tags                       = local.tags
+
+  lifecycle {
+    precondition {
+      condition = local.create_vpc ? true : (
+        alltrue([for subnet in data.aws_subnet.existing_public : subnet.vpc_id == local.vpc_id]) &&
+        length(toset([for subnet in data.aws_subnet.existing_public : subnet.availability_zone])) == 2 &&
+        contains([for subnet in data.aws_subnet.existing_public : subnet.availability_zone], data.aws_subnet.existing_host[0].availability_zone)
+      )
+      error_message = "Select two public subnets in different AZs in the same VPC, including one in the host AZ."
+    }
+  }
+}
+
+resource "aws_lb_target_group" "host" {
+  count    = local.public ? 1 : 0
+  name     = "${local.name}-data"
+  vpc_id   = local.vpc_id
+  port     = 8083
+  protocol = "HTTP"
+  tags     = local.tags
+
+  health_check {
+    path = "/healthz"
+  }
+}
+
+resource "aws_lb_target_group_attachment" "host" {
+  count            = local.public ? 1 : 0
+  target_group_arn = aws_lb_target_group.host[0].arn
+  target_id        = aws_instance.host.id
+}
+
+resource "aws_lb_listener" "https" {
+  count             = local.public ? 1 : 0
+  load_balancer_arn = aws_lb.public[0].arn
+  port              = 443
+  protocol          = "HTTPS"
+  ssl_policy        = "ELBSecurityPolicy-TLS13-1-2-2021-06"
+  certificate_arn   = aws_acm_certificate_validation.public[0].certificate_arn
+
+  default_action {
+    type = "fixed-response"
+
+    fixed_response {
+      content_type = "text/plain"
+      status_code  = "404"
+    }
+  }
+  tags = local.tags
+}
+
+resource "aws_lb_listener_rule" "data" {
+  count        = local.public ? 1 : 0
+  listener_arn = aws_lb_listener.https[0].arn
+  priority     = 10
+
+  action {
+    type             = "forward"
+    target_group_arn = aws_lb_target_group.host[0].arn
+  }
+
+  condition {
+    host_header {
+      values = [local.hostname]
+    }
+  }
+
+  condition {
+    path_pattern {
+      values = ["/data/v1/*"]
+    }
+  }
+  tags = local.tags
+}
+
+resource "aws_route53_record" "public" {
+  count   = local.public ? 1 : 0
+  zone_id = var.deployment.endpoint.public_zone_id
+  name    = local.hostname
+  type    = "A"
+
+  alias {
+    name                   = aws_lb.public[0].dns_name
+    zone_id                = aws_lb.public[0].zone_id
+    evaluate_target_health = true
+  }
+}

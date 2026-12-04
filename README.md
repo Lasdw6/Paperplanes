@@ -14,6 +14,9 @@ Follow the [Ubuntu 24.04 installation guide](docs/install.md) to build and
 install from the public checkout, configure token scopes, and verify a sandbox
 through the runtime API.
 
+For a hosted runtime in your own AWS account, follow the [Terraform and
+hosted enrollment guide](docs/aws-hosted.md).
+
 ## Run without KVM for API development
 
 Use the token hash file format in the install guide on Windows or Linux with

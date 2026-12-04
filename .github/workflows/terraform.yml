@@ -1,0 +1,34 @@
+name: Terraform
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'deploy/terraform/aws/**'
+      - 'install/install.sh'
+      - '.github/workflows/terraform.yml'
+  pull_request:
+    paths:
+      - 'deploy/terraform/aws/**'
+      - 'install/install.sh'
+      - '.github/workflows/terraform.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  aws-plan:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.14.3
+          terraform_wrapper: false
+      - name: Validate and plan both endpoint modes offline
+        run: |
+          terraform fmt -check -recursive deploy/terraform/aws
+          bash -n deploy/terraform/aws/host/bootstrap.sh
+          bash -n deploy/terraform/aws/host/enroll.sh
+          bash -n install/install.sh
+          python3 -B deploy/terraform/aws/tests/plan.py
