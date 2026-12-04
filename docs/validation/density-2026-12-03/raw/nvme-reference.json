@@ -1,0 +1,11 @@
+{
+  "devices": [
+    "/dev/nvme4n1 Amazon EC2 NVMe Instance Storage 838.2G",
+    "/dev/nvme1n1 Amazon EC2 NVMe Instance Storage 838.2G",
+    "/dev/nvme2n1 Amazon EC2 NVMe Instance Storage 838.2G",
+    "/dev/nvme0n1 Amazon EC2 NVMe Instance Storage 838.2G"
+  ],
+  "disk_iops": 203604,
+  "disk_mib_s": 898,
+  "source": "fio direct writes, queue depth 32"
+}

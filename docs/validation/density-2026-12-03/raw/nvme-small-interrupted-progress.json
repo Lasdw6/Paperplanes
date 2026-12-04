@@ -1,0 +1,212 @@
+{
+  "artifact_export": "SSH refused new sessions after scheduled shutdown. This transcript preserves reported outcomes.",
+  "availability_zone": "us-east-2c",
+  "knee_confirmed": false,
+  "runtime": "v0.1.0-alpha.10",
+  "scheduled_shutdown_utc": "2026-12-04T15:10:22Z",
+  "session_error": "Your session has expired. Please reauthenticate using aws login.",
+  "shape": "c5d.metal",
+  "status": "interrupted",
+  "stopped_at_utc": "2026-12-04T15:06:07.2892833Z",
+  "tier": "small",
+  "trials": [
+    {
+      "count": 1,
+      "interrupted": false,
+      "label": "baseline-1",
+      "outcome": "pass"
+    },
+    {
+      "count": 1,
+      "interrupted": false,
+      "label": "baseline-2",
+      "outcome": "pass"
+    },
+    {
+      "count": 1,
+      "interrupted": false,
+      "label": "baseline-3",
+      "outcome": "pass"
+    },
+    {
+      "count": 1,
+      "interrupted": false,
+      "label": "baseline-4",
+      "outcome": "pass"
+    },
+    {
+      "count": 1,
+      "interrupted": false,
+      "label": "baseline-5",
+      "outcome": "pass"
+    },
+    {
+      "count": 1,
+      "interrupted": false,
+      "label": "baseline-6",
+      "outcome": "pass"
+    },
+    {
+      "count": 1,
+      "interrupted": false,
+      "label": "baseline-7",
+      "outcome": "pass"
+    },
+    {
+      "count": 1,
+      "interrupted": false,
+      "label": "baseline-8",
+      "outcome": "pass"
+    },
+    {
+      "count": 1,
+      "interrupted": false,
+      "label": "baseline-9",
+      "outcome": "pass"
+    },
+    {
+      "count": 1,
+      "interrupted": false,
+      "label": "baseline-10",
+      "outcome": "pass"
+    },
+    {
+      "count": 1,
+      "interrupted": false,
+      "label": "baseline-11",
+      "outcome": "pass"
+    },
+    {
+      "count": 1,
+      "interrupted": false,
+      "label": "baseline-12",
+      "outcome": "pass"
+    },
+    {
+      "count": 1,
+      "interrupted": false,
+      "label": "baseline-13",
+      "outcome": "pass"
+    },
+    {
+      "count": 1,
+      "interrupted": false,
+      "label": "baseline-14",
+      "outcome": "pass"
+    },
+    {
+      "count": 1,
+      "interrupted": false,
+      "label": "baseline-15",
+      "outcome": "pass"
+    },
+    {
+      "count": 1,
+      "interrupted": false,
+      "label": "baseline-16",
+      "outcome": "pass"
+    },
+    {
+      "count": 1,
+      "interrupted": false,
+      "label": "baseline-17",
+      "outcome": "pass"
+    },
+    {
+      "count": 1,
+      "interrupted": false,
+      "label": "baseline-18",
+      "outcome": "pass"
+    },
+    {
+      "count": 1,
+      "interrupted": false,
+      "label": "baseline-19",
+      "outcome": "pass"
+    },
+    {
+      "count": 1,
+      "interrupted": false,
+      "label": "baseline-20",
+      "outcome": "pass"
+    },
+    {
+      "count": 2,
+      "interrupted": false,
+      "label": "density-2-attempt-1",
+      "outcome": "pass"
+    },
+    {
+      "count": 4,
+      "interrupted": false,
+      "label": "density-4-attempt-1",
+      "outcome": "pass"
+    },
+    {
+      "count": 8,
+      "interrupted": false,
+      "label": "density-8-attempt-1",
+      "outcome": "pass"
+    },
+    {
+      "count": 16,
+      "interrupted": false,
+      "label": "density-16-attempt-1",
+      "outcome": "pass"
+    },
+    {
+      "count": 24,
+      "interrupted": false,
+      "label": "density-24-attempt-1",
+      "outcome": "pass"
+    },
+    {
+      "count": 32,
+      "interrupted": false,
+      "label": "density-32-attempt-1",
+      "outcome": "pass"
+    },
+    {
+      "count": 48,
+      "interrupted": false,
+      "label": "density-48-attempt-1",
+      "outcome": "workload cycle p50 regression"
+    },
+    {
+      "count": 48,
+      "interrupted": false,
+      "label": "density-48-attempt-2",
+      "outcome": "pass"
+    },
+    {
+      "count": 48,
+      "interrupted": false,
+      "label": "density-48-attempt-3",
+      "outcome": "workload cycle p50 regression"
+    },
+    {
+      "count": 40,
+      "interrupted": false,
+      "label": "density-40-attempt-1",
+      "outcome": "pass"
+    },
+    {
+      "count": 44,
+      "interrupted": false,
+      "label": "density-44-attempt-1",
+      "outcome": "pass"
+    },
+    {
+      "count": 46,
+      "interrupted": false,
+      "label": "density-46-attempt-1",
+      "outcome": "pass"
+    },
+    {
+      "count": 47,
+      "interrupted": true,
+      "label": "density-47-attempt-1",
+      "outcome": "oom-baseline failure"
+    }
+  ]
+}

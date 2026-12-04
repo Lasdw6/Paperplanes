@@ -1,0 +1,10 @@
+{
+  "npm_upload_batch": 8,
+  "reset_controls": {
+    "density-23-attempt-1": 2,
+    "density-24-attempt-1": 1,
+    "density-24-attempt-2": 3
+  },
+  "runner_commit": "1536e214bcde34e26f9110a06fcfb80bfc82208e",
+  "timed_hold_concurrency": "full cohort"
+}

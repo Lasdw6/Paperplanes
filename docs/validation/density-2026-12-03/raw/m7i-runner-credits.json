@@ -1,0 +1,6 @@
+{
+  "maximum": 122.64168383333333,
+  "minimum": 5.158939133333333,
+  "points": 62,
+  "source": "AWS/EC2 CPUCreditBalance, 300-second observations after bootstrap"
+}

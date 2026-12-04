@@ -1,0 +1,16 @@
+{
+  "both_out_of_running_by_utc": "2026-12-04T19:31:21Z",
+  "instances": [
+    {
+      "reason": "Client.UserInitiatedShutdown",
+      "state": "terminated",
+      "type": "t3.medium"
+    },
+    {
+      "reason": "Client.UserInitiatedShutdown",
+      "state": "shutting-down",
+      "type": "c5d.metal"
+    }
+  ],
+  "observed_utc": "2026-12-04T19:40:55.8303865Z"
+}

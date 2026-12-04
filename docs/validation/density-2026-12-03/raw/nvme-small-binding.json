@@ -1,0 +1,636 @@
+{
+  "fail": {
+    "count": 48,
+    "create_proxy": {
+      "total": {
+        "n": 48,
+        "p50_ms": 241.0,
+        "p95_ms": 301.0
+      },
+      "upstream_connect": {
+        "n": 48,
+        "p50_ms": 0.0,
+        "p95_ms": 0.0
+      },
+      "upstream_headers": {
+        "n": 48,
+        "p50_ms": 241.0,
+        "p95_ms": 301.0
+      }
+    },
+    "metrics": {
+      "cpu": {
+        "max": 11814.981452000327,
+        "n": 192,
+        "p50": 10539.605115999933,
+        "p95": 11624.728798000142
+      },
+      "create": {
+        "max": 306.3283049999736,
+        "n": 48,
+        "p50": 245.07016699993983,
+        "p95": 306.0789470002055
+      },
+      "cycle": {
+        "max": 32374.06516400026,
+        "n": 192,
+        "p50": 30909.579028000124,
+        "p95": 32118.883586000185
+      },
+      "exec": {
+        "max": 7.691664999816567,
+        "n": 192,
+        "p50": 4.8650579997338355,
+        "p95": 6.129406000021845
+      },
+      "fixture": {
+        "max": 20926.646647999994,
+        "n": 48,
+        "p50": 20831.965396999847,
+        "p95": 20898.322864999995
+      },
+      "npm": {
+        "max": 20593.846034999937,
+        "n": 192,
+        "p50": 20368.009715000167,
+        "p95": 20529.17496600002
+      }
+    },
+    "reasons": [
+      "workload cycle p50 regression"
+    ],
+    "windows": {
+      "create": {
+        "api_ready_vms": 48,
+        "disk_and_cgroup_p95": {
+          "cgroup_read_mib_s": 0.187,
+          "cgroup_write_mib_s": 3.816,
+          "device_ops_s": 330.838,
+          "device_read_mib_s": 0.187,
+          "device_write_mib_s": 4.089
+        },
+        "host": {
+          "capacity_reference": {
+            "disk_iops": 203604,
+            "disk_mib_s": 898,
+            "uplink_mbit_s": 0
+          },
+          "cpu_some_pct": {
+            "max": 0.6983033932135728,
+            "n": 1,
+            "p50": 0.6983033932135728,
+            "p95": 0.6983033932135728
+          },
+          "cpu_steal_pct": {
+            "max": 0,
+            "n": 1,
+            "p50": 0,
+            "p95": 0
+          },
+          "cpu_work_pct": {
+            "max": 3.786889527291721,
+            "n": 1,
+            "p50": 3.786889527291721,
+            "p95": 3.786889527291721
+          },
+          "disk_iops": {
+            "max": 330.8383233532934,
+            "n": 1,
+            "p50": 330.8383233532934,
+            "p95": 330.8383233532934
+          },
+          "disk_mib_s": {
+            "max": 4.2761157372754495,
+            "n": 1,
+            "p50": 4.2761157372754495,
+            "p95": 4.2761157372754495
+          },
+          "host_oom_kills": 0,
+          "io_full_pct": {
+            "max": 0.4303393213572854,
+            "n": 1,
+            "p50": 0.4303393213572854,
+            "p95": 0.4303393213572854
+          },
+          "max_gap_ms": 2004,
+          "memory_full_pct": {
+            "max": 0,
+            "n": 1,
+            "p50": 0,
+            "p95": 0
+          },
+          "min_disk_available_mib": 834396.46484375,
+          "min_mem_available_mib": 187989.1875,
+          "near_fd_limit": false,
+          "samples": 2,
+          "sustained_io_full": false,
+          "sustained_memory_full": false,
+          "uplink_mbit_s": null,
+          "vm_cgroup_oom_kills": 0
+        },
+        "parent_cgroup_io": {
+          "full_psi_pct_p95": 0.401,
+          "limits": {
+            "rbps": "524288000",
+            "riops": "max",
+            "wbps": "524288000",
+            "wiops": "max"
+          }
+        },
+        "runner_p95": {},
+        "runtime_fd_peak": {
+          "paperplanes-node": 134,
+          "paperplanes-server": 112
+        }
+      },
+      "hold": {
+        "api_ready_vms": 48,
+        "disk_and_cgroup_p95": {
+          "cgroup_read_mib_s": 0.0,
+          "cgroup_write_mib_s": 6.423,
+          "device_ops_s": 164.336,
+          "device_read_mib_s": 0.0,
+          "device_write_mib_s": 6.423
+        },
+        "host": {
+          "capacity_reference": {
+            "disk_iops": 203604,
+            "disk_mib_s": 898,
+            "uplink_mbit_s": 0
+          },
+          "cpu_some_pct": {
+            "max": 1.0301745635910224,
+            "n": 163,
+            "p50": 0.26480279580629057,
+            "p95": 0.4256243756243756
+          },
+          "cpu_steal_pct": {
+            "max": 0,
+            "n": 163,
+            "p50": 0,
+            "p95": 0
+          },
+          "cpu_work_pct": {
+            "max": 100,
+            "n": 163,
+            "p50": 6.043037710226679,
+            "p95": 99.88025822573927
+          },
+          "disk_iops": {
+            "max": 604.5931103344983,
+            "n": 163,
+            "p50": 12.987012987012987,
+            "p95": 164.33566433566435
+          },
+          "disk_mib_s": {
+            "max": 67.26409409323514,
+            "n": 163,
+            "p50": 0.2598327727952167,
+            "p95": 6.4232264883924115
+          },
+          "host_oom_kills": 0,
+          "io_full_pct": {
+            "max": 0.03463268365817092,
+            "n": 163,
+            "p50": 9.985022466300549e-05,
+            "p95": 0.006040938592111832
+          },
+          "max_gap_ms": 2008,
+          "memory_full_pct": {
+            "max": 0,
+            "n": 163,
+            "p50": 0,
+            "p95": 0
+          },
+          "min_disk_available_mib": 832673.453125,
+          "min_mem_available_mib": 180704.98828125,
+          "near_fd_limit": false,
+          "samples": 164,
+          "sustained_io_full": false,
+          "sustained_memory_full": false,
+          "uplink_mbit_s": null,
+          "vm_cgroup_oom_kills": 0
+        },
+        "parent_cgroup_io": {
+          "full_psi_pct_p95": 0.005,
+          "limits": {
+            "rbps": "524288000",
+            "riops": "max",
+            "wbps": "524288000",
+            "wiops": "max"
+          }
+        },
+        "runner_p95": {
+          "busy_pct": 1.754,
+          "steal_pct": 0.0
+        },
+        "runtime_fd_peak": {
+          "paperplanes-node": 183,
+          "paperplanes-server": 113
+        }
+      },
+      "setup": {
+        "api_ready_vms": 48,
+        "disk_and_cgroup_p95": {
+          "cgroup_read_mib_s": 0.0,
+          "cgroup_write_mib_s": 48.643,
+          "device_ops_s": 586.207,
+          "device_read_mib_s": 0.0,
+          "device_write_mib_s": 67.136
+        },
+        "host": {
+          "capacity_reference": {
+            "disk_iops": 203604,
+            "disk_mib_s": 898,
+            "uplink_mbit_s": 0
+          },
+          "cpu_some_pct": {
+            "max": 0.4303696303696304,
+            "n": 64,
+            "p50": 0.37713429855217173,
+            "p95": 0.41435
+          },
+          "cpu_steal_pct": {
+            "max": 0,
+            "n": 64,
+            "p50": 0,
+            "p95": 0
+          },
+          "cpu_work_pct": {
+            "max": 5.514763318231527,
+            "n": 64,
+            "p50": 0.395936441781714,
+            "p95": 4.917605340008344
+          },
+          "disk_iops": {
+            "max": 6921.5392303848075,
+            "n": 64,
+            "p50": 38.46153846153846,
+            "p95": 586.2068965517242
+          },
+          "disk_mib_s": {
+            "max": 849.0408116254373,
+            "n": 64,
+            "p50": 2.9379799887612386,
+            "p95": 67.13610967953524
+          },
+          "host_oom_kills": 0,
+          "io_full_pct": {
+            "max": 2.4630184907546226,
+            "n": 64,
+            "p50": 0.002247752247752248,
+            "p95": 0.45064935064935063
+          },
+          "max_gap_ms": 2004,
+          "memory_full_pct": {
+            "max": 0,
+            "n": 64,
+            "p50": 0,
+            "p95": 0
+          },
+          "min_disk_available_mib": 833187.3203125,
+          "min_mem_available_mib": 181042.984375,
+          "near_fd_limit": false,
+          "samples": 65,
+          "sustained_io_full": false,
+          "sustained_memory_full": false,
+          "uplink_mbit_s": null,
+          "vm_cgroup_oom_kills": 0
+        },
+        "parent_cgroup_io": {
+          "full_psi_pct_p95": 0.072,
+          "limits": {
+            "rbps": "524288000",
+            "riops": "max",
+            "wbps": "524288000",
+            "wiops": "max"
+          }
+        },
+        "runner_p95": {
+          "busy_pct": 4.762,
+          "steal_pct": 0.0
+        },
+        "runtime_fd_peak": {
+          "paperplanes-node": 142,
+          "paperplanes-server": 112
+        }
+      }
+    }
+  },
+  "pass": {
+    "count": 47,
+    "create_proxy": {
+      "total": {
+        "n": 47,
+        "p50_ms": 270.0,
+        "p95_ms": 292.0
+      },
+      "upstream_connect": {
+        "n": 47,
+        "p50_ms": 0.0,
+        "p95_ms": 0.0
+      },
+      "upstream_headers": {
+        "n": 47,
+        "p50_ms": 270.0,
+        "p95_ms": 292.0
+      }
+    },
+    "metrics": {
+      "cpu": {
+        "max": 12151.746852000244,
+        "n": 188,
+        "p50": 8410.634628999978,
+        "p95": 11545.35541999992
+      },
+      "create": {
+        "max": 303.4140809997916,
+        "n": 47,
+        "p50": 277.9710670001805,
+        "p95": 300.9732429999858
+      },
+      "cycle": {
+        "max": 32490.83741000062,
+        "n": 188,
+        "p50": 28745.703056999482,
+        "p95": 31966.983572000172
+      },
+      "exec": {
+        "max": 6.4638289995491505,
+        "n": 188,
+        "p50": 4.611126999370754,
+        "p95": 5.979941999539733
+      },
+      "fixture": {
+        "max": 20879.06868799962,
+        "n": 47,
+        "p50": 20827.62527799979,
+        "p95": 20859.39690000005
+      },
+      "npm": {
+        "max": 20586.094591000117,
+        "n": 188,
+        "p50": 20328.26685500052,
+        "p95": 20475.987492999528
+      }
+    },
+    "reasons": [],
+    "windows": {
+      "create": {
+        "api_ready_vms": 47,
+        "disk_and_cgroup_p95": {
+          "cgroup_read_mib_s": 0.183,
+          "cgroup_write_mib_s": 3.686,
+          "device_ops_s": 318.023,
+          "device_read_mib_s": 0.183,
+          "device_write_mib_s": 3.904
+        },
+        "host": {
+          "capacity_reference": {
+            "disk_iops": 203604,
+            "disk_mib_s": 898,
+            "uplink_mbit_s": 0
+          },
+          "cpu_some_pct": {
+            "max": 0.3657014478282576,
+            "n": 1,
+            "p50": 0.3657014478282576,
+            "p95": 0.3657014478282576
+          },
+          "cpu_steal_pct": {
+            "max": 0,
+            "n": 1,
+            "p50": 0,
+            "p95": 0
+          },
+          "cpu_work_pct": {
+            "max": 3.464287577607346,
+            "n": 1,
+            "p50": 3.464287577607346,
+            "p95": 3.464287577607346
+          },
+          "disk_iops": {
+            "max": 318.0229655516725,
+            "n": 1,
+            "p50": 318.0229655516725,
+            "p95": 318.0229655516725
+          },
+          "disk_mib_s": {
+            "max": 4.087374797179232,
+            "n": 1,
+            "p50": 4.087374797179232,
+            "p95": 4.087374797179232
+          },
+          "host_oom_kills": 0,
+          "io_full_pct": {
+            "max": 0.3795307039440839,
+            "n": 1,
+            "p50": 0.3795307039440839,
+            "p95": 0.3795307039440839
+          },
+          "max_gap_ms": 2003,
+          "memory_full_pct": {
+            "max": 0,
+            "n": 1,
+            "p50": 0,
+            "p95": 0
+          },
+          "min_disk_available_mib": 834397.30859375,
+          "min_mem_available_mib": 187732.86328125,
+          "near_fd_limit": false,
+          "samples": 2,
+          "sustained_io_full": false,
+          "sustained_memory_full": false,
+          "uplink_mbit_s": null,
+          "vm_cgroup_oom_kills": 0
+        },
+        "parent_cgroup_io": {
+          "full_psi_pct_p95": 0.361,
+          "limits": {
+            "rbps": "524288000",
+            "riops": "max",
+            "wbps": "524288000",
+            "wiops": "max"
+          }
+        },
+        "runner_p95": {},
+        "runtime_fd_peak": {
+          "paperplanes-node": 133,
+          "paperplanes-server": 111
+        }
+      },
+      "hold": {
+        "api_ready_vms": 47,
+        "disk_and_cgroup_p95": {
+          "cgroup_read_mib_s": 0.0,
+          "cgroup_write_mib_s": 4.072,
+          "device_ops_s": 127.936,
+          "device_read_mib_s": 0.0,
+          "device_write_mib_s": 4.072
+        },
+        "host": {
+          "capacity_reference": {
+            "disk_iops": 203604,
+            "disk_mib_s": 898,
+            "uplink_mbit_s": 0
+          },
+          "cpu_some_pct": {
+            "max": 1.86395,
+            "n": 162,
+            "p50": 0.07202797202797202,
+            "p95": 0.41562656015976035
+          },
+          "cpu_steal_pct": {
+            "max": 0,
+            "n": 162,
+            "p50": 0,
+            "p95": 0
+          },
+          "cpu_work_pct": {
+            "max": 97.67792992138283,
+            "n": 162,
+            "p50": 8.452983866757165,
+            "p95": 94.64453003018632
+          },
+          "disk_iops": {
+            "max": 502.24887556221887,
+            "n": 162,
+            "p50": 16.983016983016984,
+            "p95": 127.936031984008
+          },
+          "disk_mib_s": {
+            "max": 57.05618870252374,
+            "n": 162,
+            "p50": 0.8436387830919081,
+            "p95": 4.071855878496503
+          },
+          "host_oom_kills": 0,
+          "io_full_pct": {
+            "max": 0.030104842735896156,
+            "n": 162,
+            "p50": 0.00014985014985014985,
+            "p95": 0.003851925962981491
+          },
+          "max_gap_ms": 2007,
+          "memory_full_pct": {
+            "max": 0,
+            "n": 162,
+            "p50": 0,
+            "p95": 0
+          },
+          "min_disk_available_mib": 832711.7734375,
+          "min_mem_available_mib": 180868.66015625,
+          "near_fd_limit": false,
+          "samples": 163,
+          "sustained_io_full": false,
+          "sustained_memory_full": false,
+          "uplink_mbit_s": null,
+          "vm_cgroup_oom_kills": 0
+        },
+        "parent_cgroup_io": {
+          "full_psi_pct_p95": 0.004,
+          "limits": {
+            "rbps": "524288000",
+            "riops": "max",
+            "wbps": "524288000",
+            "wiops": "max"
+          }
+        },
+        "runner_p95": {
+          "busy_pct": 1.5,
+          "steal_pct": 0.0
+        },
+        "runtime_fd_peak": {
+          "paperplanes-node": 181,
+          "paperplanes-server": 111
+        }
+      },
+      "setup": {
+        "api_ready_vms": 47,
+        "disk_and_cgroup_p95": {
+          "cgroup_read_mib_s": 0.0,
+          "cgroup_write_mib_s": 73.319,
+          "device_ops_s": 669.496,
+          "device_read_mib_s": 0.0,
+          "device_write_mib_s": 78.043
+        },
+        "host": {
+          "capacity_reference": {
+            "disk_iops": 203604,
+            "disk_mib_s": 898,
+            "uplink_mbit_s": 0
+          },
+          "cpu_some_pct": {
+            "max": 0.47343984023964053,
+            "n": 64,
+            "p50": 0.37631184407796103,
+            "p95": 0.42202797202797204
+          },
+          "cpu_steal_pct": {
+            "max": 0,
+            "n": 64,
+            "p50": 0,
+            "p95": 0
+          },
+          "cpu_work_pct": {
+            "max": 5.482376217004218,
+            "n": 64,
+            "p50": 0.3803668195081284,
+            "p95": 4.191647984985141
+          },
+          "disk_iops": {
+            "max": 4210.894552723638,
+            "n": 64,
+            "p50": 29.97002997002997,
+            "p95": 669.4957563654518
+          },
+          "disk_mib_s": {
+            "max": 510.937158373938,
+            "n": 64,
+            "p50": 1.8926386113886113,
+            "p95": 78.04309161258112
+          },
+          "host_oom_kills": 0,
+          "io_full_pct": {
+            "max": 6.235796305541688,
+            "n": 64,
+            "p50": 0.0017982017982017982,
+            "p95": 0.5204692960559161
+          },
+          "max_gap_ms": 2004,
+          "memory_full_pct": {
+            "max": 0,
+            "n": 64,
+            "p50": 0,
+            "p95": 0
+          },
+          "min_disk_available_mib": 833193.76171875,
+          "min_mem_available_mib": 181227.07421875,
+          "near_fd_limit": false,
+          "samples": 65,
+          "sustained_io_full": false,
+          "sustained_memory_full": false,
+          "uplink_mbit_s": null,
+          "vm_cgroup_oom_kills": 0
+        },
+        "parent_cgroup_io": {
+          "full_psi_pct_p95": 0.035,
+          "limits": {
+            "rbps": "524288000",
+            "riops": "max",
+            "wbps": "524288000",
+            "wiops": "max"
+          }
+        },
+        "runner_p95": {
+          "busy_pct": 4.523,
+          "steal_pct": 0.0
+        },
+        "runtime_fd_peak": {
+          "paperplanes-node": 141,
+          "paperplanes-server": 111
+        }
+      }
+    }
+  }
+}
