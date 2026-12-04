@@ -1,0 +1,10 @@
+{
+  "market": "on-demand",
+  "on_demand_vcpu_quota": 96.0,
+  "runner_market": "spot",
+  "spot_vcpu_quota": 96.0,
+  "types": [
+    "m5d.metal",
+    "c5d.metal"
+  ]
+}
