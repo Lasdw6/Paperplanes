@@ -239,14 +239,14 @@ impl Runtime {
             }
         }
         for sandbox in unpublished {
-            if let Err(error) = self.reconcile_unpublished(&sandbox) {
+            if let Err(error) = self.reconcile_unpublished(&sandbox, cutoff) {
                 self.log_reconciliation_error(sandbox.id, &error);
             }
         }
         Ok(())
     }
 
-    fn reconcile_unpublished(&self, sandbox: &Sandbox) -> Result<(), RuntimeError> {
+    fn reconcile_unpublished(&self, sandbox: &Sandbox, cutoff_ms: i64) -> Result<(), RuntimeError> {
         if sandbox.labels.contains_key(PROTECTED_LABEL) {
             return Ok(());
         }
@@ -256,7 +256,12 @@ impl Runtime {
             return Ok(());
         };
         // The create handler retains a reference across the optional initial exec.
-        if Arc::strong_count(&lock) > 1 || !self.read_store()?.can_reclaim_unpublished(id)? {
+        if Arc::strong_count(&lock) > 1 {
+            return Ok(());
+        }
+        // A timed-out node delete can continue in the background. Fence replay
+        // durably before sending it so a retry cannot publish a sandbox being removed.
+        if !self.store()?.begin_reclaim_unpublished(id, cutoff_ms)? {
             return Ok(());
         }
         self.backend.delete(id)?;
