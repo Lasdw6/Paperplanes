@@ -203,7 +203,12 @@ pub enum CreateOutcome {
         reason: RejectionReason,
     },
     #[serde(rename = "failed")]
-    Failed { attempt: Attempt, reason: String },
+    Failed {
+        attempt: Attempt,
+        reason: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        released_at: Option<String>,
+    },
     #[serde(rename = "unknown")]
     Unknown { attempt: Attempt },
     #[serde(rename = "fenced_no_effect")]

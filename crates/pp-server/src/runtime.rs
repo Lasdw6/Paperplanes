@@ -734,7 +734,10 @@ impl Runtime {
 
     fn cancel_pending_after_cleanup(&self, id: Uuid) -> Result<(), RuntimeError> {
         let mut store = self.store()?;
-        if store.fail_hosted(id, "interrupted_create")?.is_none() {
+        if store
+            .fail_hosted(id, "interrupted_create", hosted::from_ms(now_ms()?)?)?
+            .is_none()
+        {
             store.cancel_reservation(id)?;
         }
         self.reservations_changed.send_replace(());

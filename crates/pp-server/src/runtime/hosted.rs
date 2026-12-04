@@ -245,9 +245,12 @@ impl Runtime {
             Ok(NodeReply::HostedReady { ready_at_ms }) if Instant::now() < deadline => ready_at_ms,
             _ => {
                 self.backend.delete(id)?;
-                return self.store()?.fail_hosted(id, "readiness_failed")?.ok_or(
-                    RuntimeError::Conflict("hosted attempt is no longer pending"),
-                );
+                return self
+                    .store()?
+                    .fail_hosted(id, "readiness_failed", from_ms(now_ms()?)?)?
+                    .ok_or(RuntimeError::Conflict(
+                        "hosted attempt is no longer pending",
+                    ));
             }
         };
         let expires_at_ms = ready_ms + u64::from(lease_seconds) * 1000;
@@ -277,7 +280,7 @@ impl Runtime {
             self.backend.delete(id)?;
             return self
                 .store()?
-                .fail_hosted(id, "policy_denied")?
+                .fail_hosted(id, "policy_denied", from_ms(now_ms()?)?)?
                 .ok_or(RuntimeError::Conflict(
                     "hosted attempt is no longer pending",
                 ));

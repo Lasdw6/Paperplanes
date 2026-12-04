@@ -550,15 +550,21 @@ async fn recovery_fences_an_unfinished_hosted_reservation() {
         HostedAdmission::Launch
     ));
     drop(store);
-    let app = open(&db, 1).await.management;
     let status = wire::CreateStatus {
         attempt: create.attempt,
         fence_if_missing: false,
     };
+    let app = open(&db, 1).await.management;
+    let released: CreateOutcome = posted(&app, STATUS_PATH, MANAGEMENT, &status).await;
     assert!(matches!(
-        posted(&app, STATUS_PATH, MANAGEMENT, status).await,
-        CreateOutcome::Failed { .. }
+        &released,
+        CreateOutcome::Failed { attempt, reason, released_at: Some(timestamp) }
+            if attempt == &status.attempt && reason == "interrupted_create" && timestamp.ends_with('Z')
     ));
+    drop(app);
+    let app = open(&db, 1).await.management;
+    let after_restart: CreateOutcome = posted(&app, STATUS_PATH, MANAGEMENT, status).await;
+    assert_eq!(released, after_restart);
     let mut fresh = fixture();
     fresh.attempt.attempt_key = "fresh-after-crash".into();
     assert!(matches!(

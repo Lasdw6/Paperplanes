@@ -37,6 +37,7 @@ The account, host and attempt key identify one local create. Operation ID and th
 - **failed** is terminal and durable. Emit it only after ruling out a published or runnable sandbox for the attempt. Account quota continues to include any retained resources until verified release.
 - **unknown** cannot establish that there was no effect. Missing inventory, journal rotation and network failure can all leave an unknown outcome.
 - **fenced_no_effect** is a durable guarantee that the attempt cannot publish or run a sandbox, including after restart and after a late retry. Emit it only after coordinating with all in-flight admission and publication for that key. Status lookup is read-only by default. After the original dispatch budget expires, reconciliation may set `fence_if_missing: true` on the original host. This atomically stores a no-effect fence if the key is absent and preserves any existing outcome. Keep the fence while any retry of the original attempt is possible.
+- **failed** with `released_at` is a durable receipt for an admitted attempt whose backend cleanup completed. The runtime commits the terminal attempt and removes its resource reservation in the same transaction. Status and retries return the recorded receipt. A legacy failure without `released_at` carries no release evidence for the caller.
 
 The local keyed replay window applies within one runtime store. Past that window
 inspect or fence the attempt before redispatch. Hosted retries to the same host

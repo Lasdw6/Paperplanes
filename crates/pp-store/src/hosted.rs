@@ -266,6 +266,7 @@ impl Store {
         &mut self,
         id: Uuid,
         reason: &str,
+        released_at: String,
     ) -> Result<Option<CreateOutcome>, StoreError> {
         let tx = self
             .db
@@ -288,18 +289,16 @@ impl Store {
         let Some(attempt) = attempt else {
             return Ok(None);
         };
+        let outcome = CreateOutcome::Failed {
+            attempt,
+            reason: reason.into(),
+            released_at: Some(released_at),
+        };
         if tx.execute(
             "UPDATE hosted_attempts SET sandbox_id = NULL, outcome = ?3
              WHERE runtime_account_id = ?1 AND sandbox_id = ?2
                AND json_extract(outcome, '$.state') = 'pending'",
-            params![
-                self.account_id,
-                id,
-                serde_json::to_string(&CreateOutcome::Failed {
-                    attempt: attempt.clone(),
-                    reason: reason.into(),
-                })?
-            ],
+            params![self.account_id, id, serde_json::to_string(&outcome)?],
         )? != 1
         {
             return Ok(None);
@@ -312,10 +311,7 @@ impl Store {
             return Err(StoreError::SandboxMissing(id));
         }
         tx.commit()?;
-        Ok(Some(CreateOutcome::Failed {
-            attempt,
-            reason: reason.into(),
-        }))
+        Ok(Some(outcome))
     }
 
     pub fn hosted_record(&self, target: &Target) -> Result<Option<HostedRecord>, StoreError> {
