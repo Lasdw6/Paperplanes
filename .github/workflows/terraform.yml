@@ -34,8 +34,11 @@ jobs:
           bash -n deploy/terraform/aws/host/enroll.sh
           bash -n deploy/terraform/aws/host/spot.sh
           bash -n install/install.sh
-          printf fixture-key | node --import ./deploy/terraform/aws/tests/smoke-fixture.mjs \
-            deploy/terraform/aws/hosted-smoke.mjs https://runtime.example.com --delete-after-check
+          bash deploy/terraform/aws/tests/smoke.sh
           python3 -B deploy/terraform/aws/tests/host.py
           python3 -B deploy/terraform/aws/tests/deployment.py
           python3 -B deploy/terraform/aws/tests/plan.py
+      - name: Exercise Spot bootstrap on Ubuntu 24.04
+        run: |
+          docker run --rm --mount "type=bind,src=$GITHUB_WORKSPACE,target=/repo,readonly" \
+            ubuntu:24.04 bash /repo/deploy/terraform/aws/tests/ubuntu-bootstrap.sh /repo/deploy/terraform/aws/host

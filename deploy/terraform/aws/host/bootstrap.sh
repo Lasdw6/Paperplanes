@@ -22,7 +22,9 @@ else
 fi
 
 if jq -e '.spot_log_group != null' "$config" >/dev/null; then
-    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends awscli
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends unzip
+    source /usr/local/lib/paperplanes/aws-cli.sh
+    install_aws_cli_v2
     systemctl daemon-reload
     systemctl enable --now paperplanes-spot.timer
 fi

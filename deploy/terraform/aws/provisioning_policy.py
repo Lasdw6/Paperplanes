@@ -7,6 +7,10 @@ SESSION_CHANNELS = ["ssmmessages:" + action for action in (
 )]
 
 
+def workspace_key_prefix(state_key):
+    return f"{state_key}.workspaces"
+
+
 def policies(deployment):
     name, account, region = (deployment[key] for key in ("name", "account_id", "region"))
     state, endpoint = (deployment[key] for key in ("state", "endpoint"))
@@ -41,7 +45,7 @@ def policies(deployment):
     zone_arn = f"arn:{partition}:route53:::hostedzone/{zone}"
     new_tags = {"StringEquals": {f"aws:RequestTag/{TAG}": name}}
     existing_tags = {"StringEquals": {f"aws:ResourceTag/{TAG}": name}}
-    runner, runtime = [], []
+    runner, public_endpoint, runtime = [], [], []
 
     def allow(policy, actions, resources, condition=None):
         statement = {"Effect": "Allow", "Action": actions, "Resource": resources}
@@ -52,7 +56,10 @@ def policies(deployment):
     allow(runtime, SESSION_CHANNELS, "*")
     allow(runtime, "ssm:UpdateInstanceInformation", f"{ec2}:instance/*",
           {"StringEquals": {f"ssm:resourceTag/{TAG}": name}})
-    allow(runner, "s3:ListBucket", bucket, {"StringEqualsIfExists": {"s3:prefix": ["", "env:/", state["key"]]}})
+    allow(runner, "s3:ListBucket", bucket, {
+        "StringEquals": {"s3:prefix": [state["key"], workspace_key_prefix(state["key"]) + "/"]},
+        "Null": {"s3:prefix": "false"},
+    })
     allow(runner, "s3:GetBucketLocation", bucket)
     allow(runner, ["s3:GetObject", "s3:PutObject"], f"{bucket}/{state['key']}")
     allow(runner, "dynamodb:DescribeTable", table)
@@ -139,26 +146,34 @@ def policies(deployment):
     if public:
         elb = f"arn:{partition}:elasticloadbalancing:{region}:{account}"
         acm = f"arn:{partition}:acm:{region}:{account}:certificate/*"
-        load_balancer_resources = [f"{elb}:{kind}/{name}-data/*" for kind in ("loadbalancer/app", "targetgroup")]
-        load_balancer_resources += [f"{elb}:{kind}/{name}-data/*" for kind in ("listener/app", "listener-rule/app")]
-        allow(runner, ["elasticloadbalancing:Describe*", "acm:ListCertificates"], "*",
+        alb, group, listener, rule = [
+            f"{elb}:{kind}/{name}-data/*"
+            for kind in ("loadbalancer/app", "targetgroup", "listener/app", "listener-rule/app")
+        ]
+        child_tags = {"StringEquals": {**new_tags["StringEquals"], **existing_tags["StringEquals"]}}
+        allow(public_endpoint, ["elasticloadbalancing:Describe*", "acm:ListCertificates"], "*",
               {"StringEquals": {"aws:RequestedRegion": region}})
-        allow(runner, "acm:RequestCertificate", "*", {
+        allow(public_endpoint, "acm:RequestCertificate", "*", {
             "StringEquals": new_tags["StringEquals"],
             "ForAllValues:StringEquals": {"acm:DomainNames": [endpoint["hostname"]]},
         })
-        allow(runner, ["acm:DescribeCertificate", "acm:ListTagsForCertificate", "acm:DeleteCertificate"], acm, existing_tags)
-        allow(runner, ["elasticloadbalancing:CreateLoadBalancer", "elasticloadbalancing:CreateTargetGroup",
-                       "elasticloadbalancing:CreateListener", "elasticloadbalancing:CreateRule",
-                       "elasticloadbalancing:DeleteLoadBalancer", "elasticloadbalancing:DeleteTargetGroup",
-                       "elasticloadbalancing:DeleteListener", "elasticloadbalancing:DeleteRule",
-                       "elasticloadbalancing:ModifyLoadBalancerAttributes", "elasticloadbalancing:ModifyTargetGroupAttributes",
-                       "elasticloadbalancing:ModifyTargetGroup", "elasticloadbalancing:ModifyListener",
-                       "elasticloadbalancing:ModifyRule", "elasticloadbalancing:SetSecurityGroups",
-                       "elasticloadbalancing:SetSubnets", "elasticloadbalancing:RegisterTargets",
-                       "elasticloadbalancing:DeregisterTargets", "elasticloadbalancing:AddTags"],
-              load_balancer_resources)
+        allow(public_endpoint, ["acm:DescribeCertificate", "acm:ListTagsForCertificate", "acm:DeleteCertificate"], acm, existing_tags)
+        allow(public_endpoint, "elasticloadbalancing:CreateLoadBalancer", alb, new_tags)
+        allow(public_endpoint, "elasticloadbalancing:CreateTargetGroup", group, new_tags)
+        allow(public_endpoint, "elasticloadbalancing:CreateListener", alb, child_tags)
+        allow(public_endpoint, "elasticloadbalancing:CreateRule", listener, child_tags)
+        allow(public_endpoint, "elasticloadbalancing:AddTags", [alb, group, listener, rule], {
+            "StringEquals": {**new_tags["StringEquals"], "elasticloadbalancing:CreateAction": [
+                "CreateLoadBalancer", "CreateTargetGroup", "CreateListener", "CreateRule",
+            ]},
+        })
+        allow(public_endpoint, [f"elasticloadbalancing:{action}" for action in (
+            "DeleteLoadBalancer", "ModifyLoadBalancerAttributes", "SetSecurityGroups", "SetSubnets",
+            "DeleteTargetGroup", "ModifyTargetGroupAttributes", "ModifyTargetGroup", "RegisterTargets",
+            "DeregisterTargets", "DeleteListener", "ModifyListener", "DeleteRule", "ModifyRule",
+        )], [alb, group, listener, rule], existing_tags)
     return {
         "provisioner": {"Version": "2012-10-17", "Statement": runner},
+        "public_endpoint": {"Version": "2012-10-17", "Statement": public_endpoint},
         "runtime_boundary": {"Version": "2012-10-17", "Statement": runtime},
     }

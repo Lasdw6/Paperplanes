@@ -5,11 +5,13 @@ import hashlib
 import json
 import os
 import subprocess
+from datetime import datetime, timezone
 from decimal import Decimal, ROUND_HALF_UP
 from pathlib import Path
-from provisioning_policy import policies
+from provisioning_policy import policies, workspace_key_prefix
 
 TAG = "PaperplanesDeployment"
+TEST_EXPIRY_TAG = "PaperplanesTestExpiresAt"
 NO_BASE_CHARGE = {
     "aws_acm_certificate", "aws_acm_certificate_validation",
     "aws_cloudwatch_log_group", "aws_cloudwatch_log_stream",
@@ -39,19 +41,23 @@ def read_json(path):
     return json.loads(path.read_text(encoding="utf-8"))
 
 
-def backend(args):
-    deployment = read_json(args.manifest)["deployment"]
-    state = deployment["state"]
+def backend_config(state):
     fields = {name: state[name] for name in ("bucket", "key", "region", "dynamodb_table")}
     if not all(isinstance(value, str) and value.strip() for value in fields.values()):
         raise ValueError("The S3 backend requires bucket, key, region, and dynamodb_table.")
+    return {**fields, "workspace_key_prefix": workspace_key_prefix(fields["key"])}
+
+
+def backend(args):
+    deployment = read_json(args.manifest)["deployment"]
+    fields = backend_config(deployment["state"])
     account_id = deployment["account_id"]
     if not (isinstance(account_id, str) and account_id.isascii() and account_id.isdigit() and len(account_id) == 12):
         raise ValueError("The deployment must identify a 12-digit customer AWS account ID.")
     if args.verify_owner:
         region = fields["region"]
-        command("aws", "--no-cli-pager", "--region", region, "s3api", "head-bucket",
-                "--bucket", fields["bucket"], "--expected-bucket-owner", account_id)
+        aws(region, "s3api", "list-objects-v2", "--bucket", fields["bucket"], "--prefix", fields["key"],
+            "--max-keys", "1", "--no-paginate", "--expected-bucket-owner", account_id)
         table = aws(region, "dynamodb", "describe-table", "--table-name", fields["dynamodb_table"])
         if table["Table"]["TableArn"].split(":")[4] != account_id:
             raise ValueError("The DynamoDB lock table belongs to a different AWS account.")
@@ -191,7 +197,7 @@ def current_backend():
     backend = local["backend"]
     if backend["type"] != "s3" or not backend["config"]["encrypt"]:
         raise ValueError("Teardown verification requires the encrypted S3 backend.")
-    return {key: backend["config"][key] for key in ("bucket", "key", "region", "dynamodb_table")}
+    return {key: backend["config"][key] for key in ("bucket", "key", "region", "dynamodb_table", "workspace_key_prefix")}
 
 
 def deployed_state():
@@ -201,17 +207,41 @@ def deployed_state():
     return state
 
 
-def receipt(args):
-    deployment = read_json(args.manifest)["deployment"]
-    backend = current_backend()
-    if backend != deployment["state"]:
-        raise ValueError("The manifest does not match the initialized state backend.")
-    state = deployed_state()
-    resources = [
+def state_instances(state):
+    return [
         (resource["type"], instance["attributes"])
         for resource in state["resources"] if resource["mode"] == "managed"
         for instance in resource["instances"]
     ]
+
+
+def test_expiry(args):
+    deployment = read_json(args.manifest)["deployment"]
+    expires = deployment.get("test_expires_at")
+    if not expires:
+        print(json.dumps({"expired": False}))
+        return
+    expires_at = datetime.strptime(expires, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+    if current_backend() != backend_config(deployment["state"]):
+        raise ValueError("The test manifest does not match the initialized state backend.")
+    resources = state_instances(deployed_state())
+    if not resources:
+        print(json.dumps({"expired": False}))
+        return
+    tags = [values["tags"] for _, values in resources if values.get("tags")]
+    if not tags or any(tag.get(TAG) != deployment["name"] or tag.get(TEST_EXPIRY_TAG) != expires for tag in tags):
+        raise ValueError("The deployed resources do not have the manifest's test expiry.")
+    print(json.dumps({"deployment": deployment["name"], "expires_at": expires,
+                      "expired": expires_at <= datetime.now(timezone.utc)}))
+
+
+def receipt(args):
+    deployment = read_json(args.manifest)["deployment"]
+    backend = current_backend()
+    if backend != backend_config(deployment["state"]):
+        raise ValueError("The manifest does not match the initialized state backend.")
+    state = deployed_state()
+    resources = state_instances(state)
     hosts = [values for kind, values in resources if kind == "aws_instance"]
     if len(hosts) != 1 or hosts[0]["tags"][TAG] != deployment["name"]:
         raise ValueError("The Terraform state does not contain the host from this deployment.")
@@ -356,6 +386,11 @@ def verify_empty(args):
 
 def provisioning_policy(args):
     rendered = policies(read_json(args.manifest)["deployment"])[args.kind]
+    if not rendered["Statement"]:
+        raise ValueError("The selected policy does not apply to this endpoint mode.")
+    limit = 10240 if args.kind == "provisioner" else 6144
+    if len(json.dumps(rendered, separators=(",", ":"))) > limit:
+        raise ValueError(f"The generated policy exceeds the IAM {limit}-character limit.")
     print(json.dumps(rendered, indent=2))
 
 
@@ -363,7 +398,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     subcommands = parser.add_subparsers(required=True)
     for handler, argument in (
-        (backend, "manifest"), (summary, "plan"), (provisioning_policy, "manifest"), (receipt, "manifest"), (verify_empty, "receipt"),
+        (backend, "manifest"), (summary, "plan"), (provisioning_policy, "manifest"), (test_expiry, "manifest"), (receipt, "manifest"), (verify_empty, "receipt"),
     ):
         subparser = subcommands.add_parser(handler.__name__.replace("_", "-"))
         subparser.add_argument(argument, type=Path)
@@ -371,7 +406,7 @@ def main():
             subparser.add_argument("--verify-owner", action="store_true",
                                    help="Verify the state bucket and lock table belong to the selected account.")
         if handler is provisioning_policy:
-            subparser.add_argument("--kind", choices=("provisioner", "runtime_boundary"), default="provisioner")
+            subparser.add_argument("--kind", choices=("provisioner", "public_endpoint", "runtime_boundary"), default="provisioner")
         subparser.set_defaults(handler=handler)
     args = parser.parse_args()
     try:

@@ -13,6 +13,7 @@ variable "deployment" {
     max_sandboxes                    = optional(number, 16)
     availability_zones               = optional(list(string), [])
     vpc_cidr                         = optional(string, "10.74.0.0/16")
+    test_expires_at                  = optional(string)
     existing_network = optional(object({
       vpc_id            = string
       host_subnet_id    = string
@@ -72,13 +73,21 @@ variable "deployment" {
       length(var.deployment.endpoint.hostname) <= 253 &&
       can(regex("^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\\.)+[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$", var.deployment.endpoint.hostname)) &&
       (var.deployment.endpoint.mode == "public" ?
-        can(regex("^Z[A-Z0-9]+$", var.deployment.endpoint.public_zone_id)) && var.deployment.endpoint.private_zone_id == null :
+        length(var.deployment.endpoint.hostname) <= 64 && can(regex("^Z[A-Z0-9]+$", var.deployment.endpoint.public_zone_id)) && var.deployment.endpoint.private_zone_id == null :
         var.deployment.endpoint.public_zone_id == null && (var.deployment.endpoint.private_zone_id == null || (
           var.deployment.existing_network != null && can(regex("^Z[A-Z0-9]+$", var.deployment.endpoint.private_zone_id))
         ))
       )
     )
-    error_message = "Use a lowercase DNS hostname, a public zone ID in public mode, or an optional private zone ID with an existing VPC in private mode."
+    error_message = "Use a lowercase DNS hostname. Public mode requires a Route 53 zone ID and a hostname of at most 64 octets for ACM. Private mode can reuse a private zone ID with an existing VPC."
+  }
+
+  validation {
+    condition = var.deployment.test_expires_at == null ? true : (
+      can(regex("^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$", var.deployment.test_expires_at)) &&
+      can(formatdate("YYYY-MM-DD", var.deployment.test_expires_at))
+    )
+    error_message = "test_expires_at must be a UTC timestamp in YYYY-MM-DDTHH:MM:SSZ form."
   }
 
   validation {

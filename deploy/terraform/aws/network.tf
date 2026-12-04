@@ -1,10 +1,13 @@
 locals {
-  name           = var.deployment.name
-  create_vpc     = var.deployment.existing_network == null
-  public         = var.deployment.endpoint.mode == "public"
-  hostname       = var.deployment.endpoint.hostname
-  data_origin    = "https://${local.hostname}"
-  tags           = { PaperplanesDeployment = local.name }
+  name        = var.deployment.name
+  create_vpc  = var.deployment.existing_network == null
+  public      = var.deployment.endpoint.mode == "public"
+  hostname    = var.deployment.endpoint.hostname
+  data_origin = "https://${local.hostname}"
+  tags = merge(
+    { PaperplanesDeployment = local.name },
+    var.deployment.test_expires_at == null ? {} : { PaperplanesTestExpiresAt = var.deployment.test_expires_at }
+  )
   vpc_id         = local.create_vpc ? aws_vpc.host[0].id : var.deployment.existing_network.vpc_id
   host_subnet    = local.create_vpc ? aws_subnet.host[0].id : var.deployment.existing_network.host_subnet_id
   public_subnets = local.create_vpc ? toset(aws_subnet.public[*].id) : var.deployment.existing_network.public_subnet_ids

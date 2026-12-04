@@ -20,7 +20,8 @@ release pins with Paperplanes before provisioning.
 - Check that your selected metal instance is offered in the desired AZ and that
   your Standard vCPU quota covers it. The default `c5n.metal` uses 72 vCPUs.
   Spot has a separate quota. On notice, the host stops accepting new hosted
-  sandboxes and reports the interruption and cordon state to the
+  sandboxes and reports the interruption and cordon state using a pinned,
+  checksum-verified AWS CLI v2 build. The report is written to the
   `/paperplanes/<deployment>/spot` CloudWatch log group. EC2 terminates
   the host and deletes its volumes on interruption. Review and explicitly
   approve a new Terraform plan before creating a replacement, then enroll
@@ -30,14 +31,15 @@ release pins with Paperplanes before provisioning.
   VPC, and trust for the certificate you install. Step 4 includes a test
   certificate. Use your own PKI for a durable deployment.
 - For **public**, choose a hostname in a delegated, customer-owned public Route
-  53 zone. Terraform creates the ACM validation CNAME and the ALB alias. If
+  53 zone. Use a hostname of at most 64 ASCII characters for ACM. Terraform
+  creates the ACM validation CNAME and the ALB alias. If
   your DNS is hosted elsewhere, delegate a subdomain to Route 53. The ALB
   terminates TLS and forwards only data requests over HTTP inside the VPC.
 - When reusing a VPC, choose a private host subnet with outbound HTTPS via NAT
   or equivalent routing and access to the VPC DNS resolver. Allow HTTPS to
   Ubuntu mirrors, release artifact hosts, both regional Systems Manager
-  endpoints, and `pilot.paperplanes.sh`. In private mode, enable VPC DNS
-  support and hostnames. Data ingress is restricted to the primary VPC IPv4
+  endpoints, and `pilot.paperplanes.sh`. For Spot, also allow
+  `awscli.amazonaws.com`. In private mode, enable VPC DNS support and hostnames. Data ingress is restricted to the primary VPC IPv4
   CIDR. In public mode, choose two internet-routed public subnets in distinct
   AZs, including the host's AZ. ALB and Spot may create shared account-level
   service-linked roles on first use.
@@ -73,7 +75,10 @@ aws dynamodb wait table-exists --table-name "$table"
 Scope the runner's [backend permissions] to the bucket prefix, deployment
 state key, and lock table. Keep state, saved plans, and receipts in your AWS
 account. Paperplanes only needs the exported resource and cost summary.
-Use the pinned Terraform version for DynamoDB locking.
+Use the pinned Terraform version for DynamoDB locking. The generated backend
+uses a deployment-specific workspace listing prefix. If updating an existing
+root to use the scoped policy, rerun `terraform init -reconfigure` with the
+generated backend configuration and the same default-workspace state key.
 
 [backend permissions]: https://developer.hashicorp.com/terraform/language/backend/s3#permissions-required
 
@@ -299,3 +304,39 @@ empty Terraform state and checks AWS inventory by IDs and tags, including the
 disks and deployment DNS records. Repeat the read-only check if AWS is still
 finishing deletion. Shared backend resources, existing VPCs and DNS zones,
 and account-wide service-linked roles remain owned by the account.
+
+## Schedule a test deployment cleanup review
+
+For a disposable acceptance deployment, use a dedicated test state key and
+set `deployment.test_expires_at` to a UTC timestamp such as
+`2026-12-05T01:00:00Z` before the initial apply. Terraform tags deployable
+resources with `PaperplanesTestExpiresAt`. Customer manifests omit this
+field by default.
+
+After applying, capture `receipt.json` using the verification instructions
+above. Keep the receipt even if Spot later terminates the instance. Refresh
+the receipt after any new approved apply while the instance is in state.
+
+An operator can opt in by scheduling the commands below for this one test
+root directory. For example, configure a daily cron job or a customer-side
+Pilot job with the dedicated test runner identity. The job reads the same
+backend and checks the deployment tags in state before preparing a full destroy
+plan. This covers the host, its attached EBS volumes, the deployment ALB, NAT
+gateway, public IP and private DNS zone when present.
+
+~~~bash
+# In the initialized Terraform root for this disposable test deployment.
+set -euo pipefail
+umask 077
+status=$(python3 ../deployment.py test-expiry deployment.tfvars.json)
+if jq -e '.expired == true' <<< "$status" >/dev/null; then
+  test -s receipt.json
+  terraform plan -destroy -input=false -lock-timeout=5m \
+    -var-file=deployment.tfvars.json -out=expiry.tfplan
+  python3 ../deployment.py summary expiry.tfplan > expiry-review.json
+fi
+~~~
+
+The scheduled job prepares the review only. An operator drains the host and
+approves each destroy plan before running the apply and verification steps
+above. Disable the schedule after verification.

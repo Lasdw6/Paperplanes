@@ -16,11 +16,15 @@ resource "aws_route53_zone" "private" {
   }
 }
 
-data "aws_route53_zone" "existing_private" {
-  count        = var.deployment.endpoint.private_zone_id == null ? 0 : 1
-  name         = local.hostname
-  private_zone = true
-  vpc_id       = local.vpc_id
+data "external" "existing_private" {
+  count   = var.deployment.endpoint.private_zone_id == null ? 0 : 1
+  program = ["python3", "${path.module}/private_zone.py"]
+
+  query = {
+    zone_id = var.deployment.endpoint.private_zone_id
+    region  = var.deployment.region
+    vpc_id  = local.vpc_id
+  }
 }
 
 resource "aws_route53_record" "private" {
@@ -33,7 +37,11 @@ resource "aws_route53_record" "private" {
 
   lifecycle {
     precondition {
-      condition     = var.deployment.endpoint.private_zone_id == null ? true : data.aws_route53_zone.existing_private[0].zone_id == var.deployment.endpoint.private_zone_id
+      condition = var.deployment.endpoint.private_zone_id == null ? true : (
+        data.external.existing_private[0].result.name == local.hostname &&
+        data.external.existing_private[0].result.private == "true" &&
+        data.external.existing_private[0].result.associated == "true"
+      )
       error_message = "The supplied private zone must match the endpoint hostname and be associated with the host VPC."
     }
   }

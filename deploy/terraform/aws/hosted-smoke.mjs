@@ -4,6 +4,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 const api = new URL('https://api.paperplanes.sh/v1/');
 const hash = (value) => createHash('sha256').update(value).digest('base64url');
 const encode = (value) => Buffer.from(JSON.stringify(value)).toString('base64url');
+const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
 class HostedSandboxClient {
   #keys = generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
@@ -64,18 +65,20 @@ class HostedSandboxClient {
     }
   }
 
-  async #wait(response) {
+  async #wait(response, onOperation) {
     const location = response.headers.get('Location');
-    if (!location) throw new Error('The API omitted the operation location.');
     let retry = response.headers.get('Retry-After');
-    await response.body?.cancel();
+    if (onOperation) onOperation(await response.json());
+    else await response.body?.cancel();
+    if (!location) throw new Error('The API omitted the operation location.');
     const deadline = Date.now() + 180_000;
     while (Date.now() < deadline) {
       await sleep(Math.min(10, Math.max(1, Number(retry) || 1)) * 1000);
       const poll = await this.#control(location);
       retry = poll.headers.get('Retry-After');
       const operation = await poll.json();
-      if (operation.state === 'succeeded') return;
+      onOperation?.(operation);
+      if (operation.state === 'succeeded') return operation;
       if (operation.state === 'failed') throw new Error('Hosted sandbox operation failed.');
     }
     throw new Error('Operation still pending. Reconcile the original operation before retrying.');
@@ -94,17 +97,29 @@ class HostedSandboxClient {
       }),
     };
     console.log('Create idempotency key:', key);
+    let id;
+    const rememberId = (candidate) => {
+      if (typeof candidate !== 'string' || !uuid.test(candidate)) {
+        throw new Error('The API omitted a valid sandbox ID.');
+      }
+      if (id && candidate !== id) throw new Error('The create returned a different sandbox ID.');
+      if (!id) {
+        id = candidate;
+        onCreated(id);
+      }
+    };
     let response = await this.#control('sandboxes', options);
     if (response.status === 202) {
-      await this.#wait(response);
+      await this.#wait(response, (operation) => {
+        if ('resource_id' in operation || operation.state === 'succeeded') rememberId(operation.resource_id);
+      });
       response = await this.#control('sandboxes', options);
     }
     if (response.status !== 201 && response.status !== 200) {
       throw new Error('Expected a ready sandbox after create.');
     }
     const sandbox = await response.json();
-    if (!/^[0-9a-f-]{36}$/i.test(sandbox.id)) throw new Error('The API omitted a valid sandbox ID.');
-    onCreated(sandbox.id);
+    rememberId(sandbox.id);
     if (sandbox.state !== 'running' || sandbox.data?.origin !== this.#origin ||
         sandbox.data.token_type !== 'DPoP' || !sandbox.data.access_token) {
       throw new Error('The create response did not bind the sandbox to the approved data origin.');

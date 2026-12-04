@@ -36,6 +36,7 @@ locals {
       }
       ], var.deployment.purchase == "spot" ? [
       for target_path, name in {
+        "/usr/local/lib/paperplanes/aws-cli.sh"        = "aws-cli.sh"
         "/usr/local/sbin/paperplanes-spot"             = "spot.sh"
         "/etc/systemd/system/paperplanes-spot.service" = "paperplanes-spot.service"
         "/etc/systemd/system/paperplanes-spot.timer"   = "paperplanes-spot.timer"

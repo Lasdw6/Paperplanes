@@ -29,6 +29,14 @@ def check_plan(root, deployment, case):
     types = {r["type"] for r in changes}
     host = next(r["change"]["after"] for r in changes if r["type"] == "aws_instance")
     assert host["associate_public_ip_address"] is False
+    expiry = deployment.get("test_expires_at")
+    for item in (host["tags"], host["volume_tags"]):
+        assert item.get("PaperplanesTestExpiresAt") == expiry
+    if expiry:
+        for resource in changes:
+            after = resource["change"]["after"]
+            if "tags" in after:
+                assert after["tags"]["PaperplanesTestExpiresAt"] == expiry
     metadata = host["metadata_options"][0]
     assert metadata["http_tokens"] == "required" and metadata["http_put_response_hop_limit"] == 1
     assert metadata["http_protocol_ipv6"] == "disabled"
@@ -110,7 +118,19 @@ def main():
         deployment["endpoint"] = {
             "mode": "public", "hostname": "sandboxes.example.org", "public_zone_id": "Z0123456789",
         }
+        deployment["test_expires_at"] = "2026-12-05T01:00:00Z"
         check_plan(root, deployment, "public")
+
+        deployment["endpoint"]["hostname"] = "a" * 53 + ".example.org"
+        assert len(deployment["endpoint"]["hostname"]) == 65
+        manifest = root / "deployment.tfvars.json"
+        manifest.write_text(json.dumps({"deployment": deployment}), encoding="utf-8")
+        rejected = subprocess.run(
+            ["terraform", "plan", "-input=false", "-refresh=false", "-no-color", f"-var-file={manifest}"],
+            cwd=root, capture_output=True, text=True,
+        )
+        assert rejected.returncode == 1 and "at most 64 octets for ACM" in rejected.stderr, rejected.stderr
+        print("Rejected a 65-octet public certificate hostname.")
 
 
 if __name__ == "__main__":

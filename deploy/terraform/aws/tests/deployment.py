@@ -13,6 +13,7 @@ from unittest.mock import patch
 MODULE = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(MODULE))
 import deployment as commands
+from private_zone import lookup
 from provisioning_policy import policies
 
 
@@ -38,6 +39,11 @@ def check_policy(deployment):
         f"arn:aws:ec2:us-east-2:{account}:instance/*", "arn:aws:ssm:us-east-2::document/AWS-StartSSHSession"
     ]
     assert len(json.dumps(rendered["provisioner"], separators=(",", ":"))) <= 10240
+    s3_list = next(row for row in statement if row["Action"] == "s3:ListBucket")
+    assert s3_list["Condition"] == {
+        "StringEquals": {"s3:prefix": [deployment["state"]["key"], deployment["state"]["key"] + ".workspaces/"]},
+        "Null": {"s3:prefix": "false"},
+    }
 
 
 def check_receipt(deployment, files):
@@ -52,7 +58,7 @@ def check_receipt(deployment, files):
     }
     manifest = files / "manifest.json"
     manifest.write_text(json.dumps({"deployment": deployment}))
-    with patch.object(commands, "current_backend", return_value=deployment["state"]), \
+    with patch.object(commands, "current_backend", return_value=commands.backend_config(deployment["state"])), \
          patch.object(commands, "deployed_state", return_value=deployed), \
          contextlib.redirect_stdout(io.StringIO()) as output:
         commands.receipt(SimpleNamespace(manifest=manifest))
@@ -80,7 +86,7 @@ def check_receipt(deployment, files):
         raise AssertionError((service, operation, args))
 
     post = {"lineage": "test-lineage", "serial": 21, "resources": []}
-    with patch.object(commands, "current_backend", return_value=deployment["state"]), \
+    with patch.object(commands, "current_backend", return_value=commands.backend_config(deployment["state"])), \
          patch.object(commands, "deployed_state", return_value=post), \
          patch.object(commands, "aws", side_effect=fake_aws), \
          contextlib.redirect_stdout(io.StringIO()) as output:
@@ -100,6 +106,39 @@ def check_receipt(deployment, files):
             raise AssertionError("The verifier accepted a different state lineage.")
 
 
+def check_private_zone():
+    query = {"zone_id": "ZTEST01", "vpc_id": "vpc-1234", "region": "us-east-2"}
+    response = {"HostedZone": {"Id": "/hostedzone/ZTEST01", "Name": "runtime.example.com.",
+                              "Config": {"PrivateZone": True}},
+                "VPCs": [{"VPCId": "vpc-1234", "VPCRegion": "us-east-2"}]}
+    with patch("private_zone.subprocess.check_output", return_value=json.dumps(response)) as cli:
+        assert lookup(query) == {"name": "runtime.example.com", "private": "true", "associated": "true"}
+        assert cli.call_args.args[0][-4:] == ["route53", "get-hosted-zone", "--id", "ZTEST01"]
+    response["VPCs"][0]["VPCRegion"] = "us-west-2"
+    with patch("private_zone.subprocess.check_output", return_value=json.dumps(response)):
+        assert lookup(query)["associated"] == "false"
+
+
+def check_expiry(deployment, files):
+    manifest = files / "expiry.tfvars.json"
+    manifest.write_text(json.dumps({"deployment": deployment}))
+    with patch.object(commands, "deployed_state", side_effect=AssertionError("read production state")), \
+         contextlib.redirect_stdout(io.StringIO()) as output:
+        commands.test_expiry(SimpleNamespace(manifest=manifest))
+    assert not json.loads(output.getvalue())["expired"]
+    expiry = "2020-01-01T00:00:00Z"
+    deployment["test_expires_at"] = expiry
+    manifest.write_text(json.dumps({"deployment": deployment}))
+    test_state = {"resources": [{"type": "aws_nat_gateway", "mode": "managed", "instances": [
+        {"attributes": {"tags": {commands.TAG: deployment["name"], commands.TEST_EXPIRY_TAG: expiry}}},
+    ]}]}
+    with patch.object(commands, "current_backend", return_value=commands.backend_config(deployment["state"])), \
+         patch.object(commands, "deployed_state", return_value=test_state), \
+         contextlib.redirect_stdout(io.StringIO()) as output:
+        commands.test_expiry(SimpleNamespace(manifest=manifest))
+    assert json.loads(output.getvalue())["expired"]
+
+
 if __name__ == "__main__":
     case = json.loads((MODULE / "root/deployment.example.tfvars.json").read_text())["deployment"]
     check_policy(case)
@@ -107,7 +146,23 @@ if __name__ == "__main__":
     public["endpoint"] = {"mode": "public", "hostname": "runtime.example.com", "public_zone_id": "ZPUBLIC1"}
     public["purchase"] = "spot"
     del public["existing_network"]
-    assert len(json.dumps(policies(public)["provisioner"], separators=(",", ":"))) <= 10240
+    public_policies = policies(public)
+    assert len(json.dumps(public_policies["provisioner"], separators=(",", ":"))) <= 10240
+    public_policy = public_policies["public_endpoint"]
+    assert len(json.dumps(public_policy, separators=(",", ":"))) <= 6144
+    for statement in public_policy["Statement"]:
+        actions = statement["Action"]
+        actions = [actions] if isinstance(actions, str) else actions
+        for action in actions:
+            if action.startswith("elasticloadbalancing:") and action != "elasticloadbalancing:Describe*":
+                tags = statement["Condition"]["StringEquals"]
+                if action.rsplit(":", 1)[1].startswith(("Create", "AddTags")):
+                    assert tags["aws:RequestTag/PaperplanesDeployment"] == public["name"]
+                if action not in ("elasticloadbalancing:CreateLoadBalancer", "elasticloadbalancing:CreateTargetGroup",
+                                  "elasticloadbalancing:AddTags"):
+                    assert tags["aws:ResourceTag/PaperplanesDeployment"] == public["name"]
+    check_private_zone()
     with tempfile.TemporaryDirectory() as temp:
         check_receipt(case, Path(temp))
+        check_expiry(case, Path(temp))
     print("Provisioning policy and teardown receipt fixtures passed.")

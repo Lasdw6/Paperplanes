@@ -7,16 +7,18 @@ mock_provider "aws" {
     }
   }
 
-  mock_data "aws_route53_zone" {
-    defaults = {
-      zone_id = "ZPRIVATE1"
-    }
-  }
-
   mock_data "aws_subnet" {
     defaults = {
       vpc_id            = "vpc-0123456789abcdef0"
       availability_zone = "us-east-2a"
+    }
+  }
+}
+
+mock_provider "external" {
+  mock_data "external" {
+    defaults = {
+      result = { name = "runtime.example.com", private = "true", associated = "true" }
     }
   }
 }

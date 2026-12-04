@@ -54,11 +54,16 @@ zone ID and deployment name in the approved manifest.
 ~~~bash
 python3 ../deployment.py provisioning-policy deployment.tfvars.json --kind runtime_boundary > runtime-boundary.json
 python3 ../deployment.py provisioning-policy deployment.tfvars.json > pilot-provisioner.json
+# Public mode only
+python3 ../deployment.py provisioning-policy deployment.tfvars.json --kind public_endpoint > pilot-public-endpoint.json
 ~~~
 
 The customer-side foothold installs the boundary as a managed policy named
 `<deployment>-runtime-boundary` and attaches the runner policy as an inline
-policy to its dedicated Pilot execution role. Set
+policy to its dedicated Pilot execution role. For public mode, also attach
+the public endpoint policy as a customer-managed policy on that role. ALB
+creation requires the deployment request tag. Mutations require the existing
+resource tag, and listener and rule creation also check the parent tag. Set
 `deployment.runtime_permissions_boundary_arn` to the managed policy ARN.
 The runner can pass only the deployment runtime role to EC2. Session Manager
 access is restricted to instances carrying the deployment tag. DynamoDB
@@ -71,6 +76,8 @@ for the exact data hostname and associates it with the selected VPC. Pass its ID
 `endpoint.private_zone_id` and set `existing_network` to that VPC. The
 scoped runner manages the host record in that specific zone. In the manual
 fallback, Terraform can still create both the VPC and its private zone.
+The Terraform runner needs Python 3 and AWS CLI on its path to read a
+provided private zone by ID and verify the returned VPC associations.
 The scoped role is intended for commercial AWS accounts using the default
 Terraform workspace and SSE-S3 state encryption. Its live policy acceptance
 is part of the customer run.
