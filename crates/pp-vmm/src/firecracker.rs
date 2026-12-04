@@ -78,6 +78,7 @@ pub struct Firecracker {
     machines: Mutex<HashMap<Uuid, Arc<Machine>>>,
     exit_events: Arc<reaper::ExitEvents>,
     leases: leases::LeaseMonitor,
+    boot_id: Uuid,
     snapshot_disk_mib: AtomicU64,
     retained_dir: PathBuf,
     retained: Mutex<()>,
@@ -120,6 +121,7 @@ struct Machine {
     guest_operation: Mutex<()>,
     reserved_disk_mib: AtomicU64,
     retain_disk: AtomicBool,
+    hosted: AtomicBool,
     lease_expired: AtomicBool,
     network_started: AtomicBool,
     network_prepared: AtomicBool,
@@ -288,7 +290,17 @@ impl Firecracker {
         }
 
         let volume_io = VolumeIo::prepare(&sandbox_dir, &limits.disk_budget)?;
-        let retained_disk_mib = reconcile(&host_network, &instances, &snapshots, &retained_dir)?;
+        let boot_id = fs::read_to_string("/proc/sys/kernel/random/boot_id")?
+            .trim()
+            .parse()
+            .map_err(io::Error::other)?;
+        let retained_disk_mib = reconcile(
+            &host_network,
+            &instances,
+            &snapshots,
+            &retained_dir,
+            boot_id,
+        )?;
         host_network.install()?;
         let warm = WarmStarts::open(warm_snapshots)?;
         Ok(Self {
@@ -302,6 +314,7 @@ impl Firecracker {
             machines: Mutex::new(HashMap::new()),
             exit_events: Arc::new(reaper::ExitEvents::new()?),
             leases: leases::LeaseMonitor::start()?,
+            boot_id,
             snapshot_disk_mib: AtomicU64::new(0),
             retained_dir,
             retained: Mutex::new(()),
@@ -434,6 +447,7 @@ impl Firecracker {
             guest_operation: Mutex::new(()),
             reserved_disk_mib: AtomicU64::new(requested_disk),
             retain_disk: AtomicBool::new(false),
+            hosted: AtomicBool::new(false),
             lease_expired: AtomicBool::new(false),
             network_started: AtomicBool::new(prepared),
             network_prepared: AtomicBool::new(prepared),
@@ -640,7 +654,8 @@ impl Firecracker {
         let mut machines = self.machines()?;
         machines.remove(&id);
         self.network_pool.release(machine.record.slot);
-        if machine.retain_disk.load(Ordering::Acquire) {
+        drop(machines);
+        if machine.hosted.load(Ordering::Acquire) {
             self.leases.remove(id);
         }
         Ok(())
@@ -1022,6 +1037,15 @@ impl Vmm for Firecracker {
 
     fn destroy(&self, id: Uuid) -> Result<(), VmmError> {
         self.remove_vm(id, false)
+    }
+
+    fn install_hosted_lease(
+        &self,
+        id: Uuid,
+        seconds: u32,
+        maximum_seconds: u32,
+    ) -> Result<u64, VmmError> {
+        self.persist_initial_lease(id, seconds, maximum_seconds)
     }
 
     fn set_hosted_lease(&self, id: Uuid, lease: VmLease) -> Result<bool, VmmError> {
@@ -2088,6 +2112,7 @@ fn reconcile(
     instances: &Path,
     snapshots: &Path,
     retained: &Path,
+    boot_id: Uuid,
 ) -> io::Result<u64> {
     // Before the node starts accepting requests, kill any VM from the previous
     // daemon, even one whose jailer joined its cgroup before create returned.
@@ -2098,7 +2123,7 @@ fn reconcile(
         }
     }
     host_network.remove_orphans()?;
-    let retained_disk_mib = retained::recover_retained(instances, retained)?;
+    let retained_disk_mib = retained::recover_retained(instances, retained, boot_id)?;
     for entry in fs::read_dir(instances)? {
         let entry = entry?;
         let Ok(id) = entry.file_name().to_string_lossy().parse::<Uuid>() else {
@@ -2242,6 +2267,7 @@ mod tests {
             guest_operation: Mutex::new(()),
             reserved_disk_mib: AtomicU64::new(0),
             retain_disk: AtomicBool::new(false),
+            hosted: AtomicBool::new(false),
             lease_expired: AtomicBool::new(false),
             network_started: AtomicBool::new(false),
             network_prepared: AtomicBool::new(false),

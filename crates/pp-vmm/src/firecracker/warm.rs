@@ -979,6 +979,7 @@ mod tests {
             guest_operation: Mutex::new(()),
             reserved_disk_mib: AtomicU64::new(0),
             retain_disk: AtomicBool::new(false),
+            hosted: AtomicBool::new(false),
             lease_expired: AtomicBool::new(false),
             network_started: AtomicBool::new(false),
             network_prepared: AtomicBool::new(false),

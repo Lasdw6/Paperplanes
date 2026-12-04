@@ -236,6 +236,16 @@ pub trait Vmm: Send + Sync {
     fn restore(&self, id: Uuid, snapshot: &Snapshot) -> Result<(), VmmError>;
     fn stop(&self, id: Uuid) -> Result<(), VmmError>;
     fn destroy(&self, id: Uuid) -> Result<(), VmmError>;
+    fn install_hosted_lease(
+        &self,
+        _id: Uuid,
+        _seconds: u32,
+        _maximum_seconds: u32,
+    ) -> Result<u64, VmmError> {
+        Err(VmmError::Driver(
+            "hosted leases are unavailable on this node".into(),
+        ))
+    }
     fn set_hosted_lease(&self, _id: Uuid, _lease: VmLease) -> Result<bool, VmmError> {
         Err(VmmError::Driver(
             "hosted leases are unavailable on this node".into(),
