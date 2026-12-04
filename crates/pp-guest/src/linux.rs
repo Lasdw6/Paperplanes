@@ -1,10 +1,10 @@
 use pp_api::{ExecRequest, ExecResult};
 use pp_guest::{
-    ExecReply, ExecTimings, ExecVmCounters, FileData, MAX_EXEC_OUTPUT, MAX_FILE_BYTES, PORT,
-    READY_PORT, Reply, Request, exec_timeout,
+    CloneInitStage, ExecReply, ExecTimings, ExecVmCounters, FileData, MAX_EXEC_OUTPUT,
+    MAX_FILE_BYTES, PORT, READY_PORT, Reply, Request, exec_timeout,
 };
 use std::{
-    ffi::CString,
+    ffi::{CString, OsString},
     fs::{self, File, OpenOptions},
     io::{self, Read, Write},
     mem,
@@ -24,33 +24,130 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub fn run() -> io::Result<()> {
-    // The clone acknowledgement socket is inherited only across the explicit
-    // bootstrap exec and the first supervised agent spawn.
-    let mut args = std::env::args_os().skip(1);
-    let inherited = if args.next().as_deref() == Some(std::ffi::OsStr::new("--clone-ack-fd")) {
-        let fd = args
-            .next()
-            .and_then(|fd| fd.to_str()?.parse::<RawFd>().ok())
-            .filter(|&fd| fd > 2)
-            .ok_or(io::ErrorKind::InvalidInput)?;
-        syscall_result(unsafe { libc::fcntl(fd, libc::F_GETFD) })?;
-        // The controlled launcher reserved this descriptor for the acknowledgement.
-        Some(unsafe { UnixStream::from_raw_fd(fd) })
-    } else {
-        None
-    };
-    if std::process::id() != 1 {
-        return listen(false, inherited);
+struct CloneIdentity {
+    machine_id: String,
+    nonce: Option<String>,
+}
+
+impl CloneIdentity {
+    fn reply(&self) -> Reply {
+        match &self.nonce {
+            Some(nonce) => Reply::CloneInitConfirmed {
+                machine_id: self.machine_id.clone(),
+                nonce: nonce.clone(),
+            },
+            None => Reply::CloneInitialized,
+        }
     }
-    if inherited.is_none() {
+}
+
+struct CloneBootstrap {
+    machine_id: String,
+    listener: OwnedFd,
+    ack: UnixStream,
+    nonce: Option<UnixStream>,
+}
+
+impl CloneBootstrap {
+    fn from_args(mut args: impl Iterator<Item = OsString>) -> io::Result<Self> {
+        let machine_id = args
+            .next()
+            .and_then(|id| id.into_string().ok())
+            .filter(|id| valid_clone_id(id))
+            .ok_or(io::ErrorKind::InvalidInput)?;
+        let mut fds = args.map(|arg| {
+            arg.to_str()
+                .and_then(|fd| fd.parse::<RawFd>().ok())
+                .filter(|&fd| fd > 2)
+                .ok_or(io::ErrorKind::InvalidInput)
+        });
+        let listener = fds.next().ok_or(io::ErrorKind::InvalidInput)??;
+        let ack = fds.next().ok_or(io::ErrorKind::InvalidInput)??;
+        let nonce = fds.next().transpose()?;
+        if listener == ack || nonce == Some(listener) || nonce == Some(ack) || fds.next().is_some()
+        {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        for fd in [Some(listener), Some(ack), nonce].into_iter().flatten() {
+            syscall_result(unsafe { libc::fcntl(fd, libc::F_GETFD) })?;
+        }
+        // The launcher supplies three distinct owned descriptors.
+        Ok(unsafe {
+            Self {
+                machine_id,
+                listener: OwnedFd::from_raw_fd(listener),
+                ack: UnixStream::from_raw_fd(ack),
+                nonce: nonce.map(|fd| UnixStream::from_raw_fd(fd)),
+            }
+        })
+    }
+
+    fn command(&self) -> Command {
+        let mut command = Command::new("/sbin/pp-guest");
+        command
+            .arg("--clone-initialized")
+            .arg(&self.machine_id)
+            .arg(self.listener.as_raw_fd().to_string())
+            .arg(self.ack.as_raw_fd().to_string());
+        if let Some(nonce) = &self.nonce {
+            command.arg(nonce.as_raw_fd().to_string());
+        }
+        command
+    }
+
+    fn prepare(identity: &CloneIdentity, listener: &OwnedFd, ack: &UnixStream) -> io::Result<Self> {
+        // Keep the original port bound through both execs. Pass the nonce in
+        // a private socket, outside argv and the environment.
+        let nonce = identity
+            .nonce
+            .as_ref()
+            .map(|nonce| {
+                let (reader, mut writer) = UnixStream::pair()?;
+                writer.write_all(nonce.as_bytes())?;
+                Ok::<_, io::Error>(reader)
+            })
+            .transpose()?;
+        let bootstrap = Self {
+            machine_id: identity.machine_id.clone(),
+            listener: listener.try_clone()?,
+            ack: ack.try_clone()?,
+            nonce,
+        };
+        bootstrap.set_fd_flags(0)?;
+        Ok(bootstrap)
+    }
+
+    fn set_fd_flags(&self, flags: libc::c_int) -> io::Result<()> {
+        for fd in [
+            Some(self.listener.as_raw_fd()),
+            Some(self.ack.as_raw_fd()),
+            self.nonce.as_ref().map(AsRawFd::as_raw_fd),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            syscall_result(unsafe { libc::fcntl(fd, libc::F_SETFD, flags) })?;
+        }
+        Ok(())
+    }
+}
+
+pub fn run() -> io::Result<()> {
+    let mut args = std::env::args_os().skip(1);
+    let bootstrap = (args.next().as_deref() == Some(std::ffi::OsStr::new("--clone-initialized")))
+        .then(|| CloneBootstrap::from_args(args))
+        .transpose()?;
+    if std::process::id() != 1 {
+        return listen(false, bootstrap);
+    }
+    if bootstrap.is_none() {
         mount_filesystems()?;
         register_hostname(Path::new("/etc/hosts"), &kernel_hostname()?, None)?;
         if std::env::var("PP_CLONE_TEMPLATE").as_deref() == Ok("1") {
             return listen(true, None);
         }
     }
-    supervise(inherited)
+    supervise(bootstrap)
 }
 
 fn mount_filesystems() -> io::Result<()> {
@@ -95,13 +192,17 @@ fn mount_filesystems() -> io::Result<()> {
     Ok(())
 }
 
-fn supervise(ack: Option<UnixStream>) -> io::Result<()> {
-    let mut agent = Command::new("/sbin/pp-guest");
-    if let Some(ack) = &ack {
-        agent.arg("--clone-ack-fd").arg(ack.as_raw_fd().to_string());
-    }
-    let mut child = agent.spawn()?;
-    drop(ack);
+fn supervise(mut bootstrap: Option<CloneBootstrap>) -> io::Result<()> {
+    let mut agent = bootstrap
+        .as_ref()
+        .map_or_else(|| Command::new("/sbin/pp-guest"), CloneBootstrap::command);
+    let mut child = agent.spawn().inspect_err(|error| {
+        if let Some(bootstrap) = &mut bootstrap {
+            let reply = clone_failure(bootstrap.nonce.is_some(), CloneInitStage::AgentSpawn, error);
+            let _ = pp_guest::write_frame(&mut bootstrap.ack, &reply);
+        }
+    })?;
+    drop(bootstrap);
     loop {
         let agent_pid = child.id() as i32;
         loop {
@@ -172,29 +273,47 @@ fn mount_shared_root() -> io::Result<()> {
     })
 }
 
-fn listen(template: bool, ack: Option<UnixStream>) -> io::Result<()> {
-    // The listener owns the descriptor and accepts only the hypervisor's host CID.
-    let socket = vsock()?;
+fn listen(template: bool, bootstrap: Option<CloneBootstrap>) -> io::Result<()> {
+    let (socket, mut identity) = if let Some(mut bootstrap) = bootstrap {
+        let recoverable = bootstrap.nonce.is_some();
+        let nonce = (|| {
+            bootstrap.set_fd_flags(libc::FD_CLOEXEC)?;
+            bootstrap
+                .nonce
+                .take()
+                .map(|reader| {
+                    let mut nonce = String::new();
+                    reader.take(33).read_to_string(&mut nonce)?;
+                    if !valid_clone_id(&nonce) {
+                        return Err(io::ErrorKind::InvalidData.into());
+                    }
+                    Ok::<_, io::Error>(nonce)
+                })
+                .transpose()
+        })()
+        .inspect_err(|error| {
+            let reply = clone_failure(recoverable, CloneInitStage::AgentListen, error);
+            let _ = pp_guest::write_frame(&mut bootstrap.ack, &reply);
+        })?;
+        let identity = CloneIdentity {
+            machine_id: bootstrap.machine_id,
+            nonce,
+        };
+        if let Err(error) = pp_guest::write_frame(&mut bootstrap.ack, &identity.reply()) {
+            eprintln!("clone acknowledgement connection closed: {error}");
+        }
+        (bootstrap.listener, recoverable.then_some(identity))
+    } else {
+        let socket = listen_socket()?;
+        if std::env::var_os("PP_NOTIFY_READY").is_some() {
+            // A supervised restart can happen after the host listener has closed.
+            let _ = notify_ready();
+        }
+        (socket, None)
+    };
     let mut address = vsock_address(libc::VMADDR_CID_ANY, PORT);
     let address_len = mem::size_of_val(&address) as libc::socklen_t;
-    if unsafe {
-        libc::bind(
-            socket.as_raw_fd(),
-            ptr::from_ref(&address).cast(),
-            address_len,
-        )
-    } < 0
-        || unsafe { libc::listen(socket.as_raw_fd(), 32) } < 0
-    {
-        return Err(io::Error::last_os_error());
-    }
-    if let Some(mut ack) = ack {
-        // The fresh agent is accepting connections even if the host timed out.
-        pp_guest::write_frame(&mut ack, &Reply::CloneInitialized)?;
-    } else if std::env::var_os("PP_NOTIFY_READY").is_some() {
-        // A supervised restart can happen after the host listener has closed.
-        let _ = notify_ready();
-    }
+    let mut failed_clone = None;
     loop {
         let mut length = address_len;
         let fd = unsafe {
@@ -224,23 +343,80 @@ fn listen(template: bool, ack: Option<UnixStream>) -> io::Result<()> {
             let reply = if template {
                 match request {
                     Request::Health => Reply::Ok,
-                    Request::PrepareClone => flush_clone_root().unwrap_or(Reply::Failed),
+                    Request::PrepareClone {
+                        prefetch_node,
+                        recoverable_init,
+                    } if failed_clone.is_none() => {
+                        if prefetch_node {
+                            // The executable belongs to the image and may be a
+                            // custom program. Only warm its file cache.
+                            let _ = prefetch_node_binary(Path::new("/usr/local/bin/node"));
+                        }
+                        match flush_clone_root() {
+                            Ok(_) if recoverable_init => Reply::ClonePreparedWithRecovery,
+                            result => result.unwrap_or(Reply::Failed),
+                        }
+                    }
                     Request::InitializeClone {
                         machine_id,
                         seed,
                         unix_ns,
-                    } => match initialize_clone(&machine_id, seed, unix_ns, &stream) {
-                        Ok(()) => unreachable!("successful exec replaces the bootstrap"),
-                        Err(_) => Reply::Failed,
-                    },
+                        nonce,
+                    } => {
+                        let identity = CloneIdentity { machine_id, nonce };
+                        if let Some(stage) = failed_clone {
+                            failed_clone_reply(identity.nonce.is_some(), stage)
+                        } else {
+                            let (stage, error) =
+                                initialize_clone(&identity, seed, unix_ns, &socket, &stream);
+                            // A failed attempt may have partially changed clone state.
+                            failed_clone = Some(stage);
+                            clone_failure(identity.nonce.is_some(), stage, &error)
+                        }
+                    }
+                    Request::ConfirmClone { .. } => {
+                        failed_clone.map_or(Reply::Invalid, Reply::CloneInitFailed)
+                    }
                     _ => Reply::Invalid,
                 }
             } else {
-                handle(request, accepted)
+                match request {
+                    Request::ConfirmClone { machine_id } => identity
+                        .as_ref()
+                        .filter(|identity| identity.machine_id == machine_id)
+                        .map_or(Reply::Invalid, CloneIdentity::reply),
+                    _ => {
+                        // The host sends the next operation only after accepting a proof.
+                        // Recovery state never survives tenant code or a supervised restart.
+                        if matches!(request, Request::Exec { .. } | Request::PrepareClone { .. }) {
+                            identity = None;
+                        }
+                        handle(request, accepted)
+                    }
+                }
             };
             let _ = pp_guest::write_frame(&mut stream, &reply);
         }
     }
+}
+
+fn listen_socket() -> io::Result<OwnedFd> {
+    // The listener owns the descriptor and accepts only the hypervisor's host CID.
+    let socket = vsock()?;
+    let address = vsock_address(libc::VMADDR_CID_ANY, PORT);
+    let address_len = mem::size_of_val(&address) as libc::socklen_t;
+    if unsafe {
+        libc::bind(
+            socket.as_raw_fd(),
+            ptr::from_ref(&address).cast(),
+            address_len,
+        )
+    } < 0
+        || unsafe { libc::listen(socket.as_raw_fd(), 32) } < 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(socket)
 }
 
 fn vsock() -> io::Result<OwnedFd> {
@@ -301,6 +477,21 @@ fn flush_clone_root() -> io::Result<Reply> {
     Ok(Reply::ClonePrepared)
 }
 
+fn prefetch_node_binary(path: &Path) -> io::Result<()> {
+    if !path.symlink_metadata()?.is_file() {
+        return Ok(());
+    }
+    let mut file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOATIME | libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?
+        .take(128 * 1024 * 1024);
+    let deadline = Instant::now() + Duration::from_secs(1);
+    let mut buffer = [0; 64 * 1024];
+    while Instant::now() < deadline && file.read(&mut buffer)? != 0 {}
+    Ok(())
+}
+
 fn handle(request: Request, accepted: Instant) -> Reply {
     let result = match request {
         Request::Health => Ok(Reply::Ok),
@@ -315,8 +506,8 @@ fn handle(request: Request, accepted: Instant) -> Reply {
             .and_then(|bytes| write(&path, &bytes))
             .map(|()| Reply::Ok),
         Request::SetClock { unix_ns } => set_clock(unix_ns).map(|()| Reply::Ok),
-        Request::PrepareClone => flush_clone_root(),
-        Request::InitializeClone { .. } => Ok(Reply::Invalid),
+        Request::PrepareClone { .. } => flush_clone_root(),
+        Request::InitializeClone { .. } | Request::ConfirmClone { .. } => Ok(Reply::Invalid),
     };
     result.unwrap_or_else(|error| match error.kind() {
         io::ErrorKind::NotFound => Reply::NotFound,
@@ -326,27 +517,51 @@ fn handle(request: Request, accepted: Instant) -> Reply {
 }
 
 fn initialize_clone(
-    machine_id: &str,
+    identity: &CloneIdentity,
     seed: [u8; 32],
     unix_ns: u64,
+    listener: &OwnedFd,
     stream: &UnixStream,
-) -> io::Result<()> {
-    reseed(seed)?;
-    set_clock(unix_ns)?;
-    set_identity(machine_id)?;
+) -> (CloneInitStage, io::Error) {
+    let result = (|| {
+        if identity
+            .nonce
+            .as_deref()
+            .is_some_and(|nonce| !valid_clone_id(nonce))
+        {
+            return Err((CloneInitStage::Identity, io::ErrorKind::InvalidInput.into()));
+        }
+        reseed(seed).map_err(|error| (CloneInitStage::Reseed, error))?;
+        set_clock(unix_ns).map_err(|error| (CloneInitStage::Clock, error))?;
+        set_identity(&identity.machine_id).map_err(|error| (CloneInitStage::Identity, error))?;
 
-    // Re-exec PID 1 so its AT_RANDOM and any libc/Rust process state come
-    // from the reseeded kernel. The normal agent is first spawned after this.
-    let fd = stream.as_raw_fd();
-    syscall_result(unsafe { libc::fcntl(fd, libc::F_SETFD, 0) })?;
-    Err(Command::new("/sbin/pp-guest")
-        .arg("--clone-ack-fd")
-        .arg(fd.to_string())
-        .exec())
+        // Re-exec PID 1 so its AT_RANDOM and process state come from the reseeded kernel.
+        let bootstrap = CloneBootstrap::prepare(identity, listener, stream)
+            .map_err(|error| (CloneInitStage::Reexec, error))?;
+        Err::<std::convert::Infallible, _>((CloneInitStage::Reexec, bootstrap.command().exec()))
+    })();
+    result.unwrap_err()
+}
+
+fn clone_failure(recoverable: bool, stage: CloneInitStage, error: &io::Error) -> Reply {
+    eprintln!("clone initialization failed at {stage:?}: {error}");
+    failed_clone_reply(recoverable, stage)
+}
+
+fn failed_clone_reply(recoverable: bool, stage: CloneInitStage) -> Reply {
+    if recoverable {
+        Reply::CloneInitFailed(stage)
+    } else {
+        Reply::Failed
+    }
+}
+
+fn valid_clone_id(id: &str) -> bool {
+    id.len() == 32 && id.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
 fn set_identity(machine_id: &str) -> io::Result<()> {
-    if machine_id.len() != 32 || !machine_id.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+    if !valid_clone_id(machine_id) {
         return Err(io::ErrorKind::InvalidInput.into());
     }
     let previous_hostname = kernel_hostname()?;

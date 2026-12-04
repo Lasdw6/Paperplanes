@@ -13,16 +13,16 @@ import { workloads } from './workloads.mjs';
 const { positionals: [tier], values: options } = parseArgs({
   allowPositionals: true,
   options: {
-    host: { type: 'string' }, 'host-script': { type: 'string' },
+    local: { type: 'boolean' }, host: { type: 'string' }, 'host-script': { type: 'string' },
     out: { type: 'string' }, profile: { type: 'string' },
-    counts: { type: 'string' }, 'hold-seconds': { type: 'string', default: '300' },
+    'baseline-trials': { type: 'string', default: '20' }, counts: { type: 'string' }, 'hold-seconds': { type: 'string', default: '300' },
     'disk-mib-s': { type: 'string' }, 'disk-iops': { type: 'string' },
     uplink: { type: 'string' }, 'uplink-mbit-s': { type: 'string' },
     'approve-delete-created': { type: 'boolean' },
     'cleanup-run': { type: 'string' }, help: { type: 'boolean', short: 'h' },
   },
 });
-const usage = 'node bench/density/run.mjs idle|small|large --host USER@HOST --host-script /ABS/host.py --out NEW_DIR --approve-delete-created';
+const usage = 'node bench/density/run.mjs agent|idle|small|large (--host USER@HOST | --local) --host-script /ABS/host.py --out NEW_DIR --approve-delete-created';
 if (options.help) {
   console.log(usage);
   process.exit(0);
@@ -39,6 +39,7 @@ if (!isUuid(runId)) throw new Error('Invalid --cleanup-run UUID');
 const report = { run_id: runId, started_at: new Date().toISOString(), tier, baseline_trials: [], steps: [] };
 let client;
 let npmArchive;
+const completedIds = new Set();
 let interrupted = false;
 for (const signal of ['SIGINT', 'SIGTERM']) {
   process.on(signal, () => {
@@ -107,11 +108,14 @@ const failureOf = (error, stage) => ({
 });
 
 function launchSampler(profile, logPath) {
-  const ssh = spawn('ssh', [
-    '-T', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10',
+  const sampler = ['sudo', '-n', 'python3', '-u', options['host-script'], '--profile', profile];
+  const transport = options.local ? sampler : [
+    'ssh', '-T', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10',
     '-o', 'ServerAliveInterval=5', '-o', 'ServerAliveCountMax=2',
-    '--', options.host, 'sudo', '-n', 'python3', '-u', options['host-script'], '--profile', profile,
-  ], { stdio: ['pipe', 'pipe', 'inherit'] });
+    '--', options.host, ...sampler,
+  ];
+  const [command, ...args] = transport;
+  const ssh = spawn(command, args, { stdio: ['pipe', 'pipe', 'inherit'] });
   const fd = openSync(logPath, 'wx');
   let error;
   let ended = false;
@@ -254,7 +258,9 @@ async function trial(sampler, count, label, full, profile, holdMs) {
   const active = { label, count, vms, windows: {} };
   sampler.begin();
   const before = await sampler.nextSample();
-  if (runningCgroups(before).length) throw new Error('Firecracker guests are still running on the dedicated host');
+  if (runningCgroups(before).length || Object.keys(before.vms).some((id) => completedIds.has(id))) {
+    throw new Error('Firecracker guests from an active or previous cohort remain on the dedicated host');
+  }
   active.windows.create = [before.seq];
   await Promise.all(vms.map(async (vm) => {
     const started = performance.now();
@@ -315,10 +321,10 @@ function summary() {
     '| Trial | N | vCPU:pCPU | Create p50/p95 ms | Exec p50/p95 ms | RSS median MiB/VM | Result |',
     '| --- | ---: | ---: | ---: | ---: | ---: | --- |',
   ];
-  const timing = (p) => p ? p.p50.toFixed(2) + ' / ' + p.p95.toFixed(2) : '—';
-  const rss = (row) => row.host.memory_footprint?.per_vm_rss_mib?.p50.toFixed(1) ?? '—';
+  const timing = (p) => p ? p.p50.toFixed(2) + ' / ' + p.p95.toFixed(2) : 'â€”';
+  const rss = (row) => row.host.memory_footprint?.per_vm_rss_mib?.p50.toFixed(1) ?? 'â€”';
   if (report.baseline) {
-    rows.push('| Baseline | 1 | — | ' + timing(report.baseline.create) + ' | ' + timing(report.baseline.exec) + ' | — | single VM |');
+    rows.push('| Baseline | 1 | â€” | ' + timing(report.baseline.create) + ' | ' + timing(report.baseline.exec) + ' | â€” | single VM |');
   }
   for (const row of report.steps) {
     rows.push('| ' + [row.label, row.count, row.ratio.toFixed(2), timing(row.metrics.create), timing(row.metrics.exec),
@@ -331,7 +337,7 @@ function summary() {
     'Binding-resource evidence: ' + (report.knee.evidence.join('; ') || 'undetermined'));
     for (const cap of report.overcommit) {
       rows.push('- ' + cap.cap + ':1 target (' + cap.target + ' VMs): ' + cap.status
-        + ', highest measured passing N within cap ' + (cap.last_pass ?? '—'));
+        + ', highest measured passing N within cap ' + (cap.last_pass ?? 'â€”'));
     }
   }
   if (report.error) rows.push('', 'Incomplete: ' + report.error.message);
@@ -345,10 +351,13 @@ async function main() {
     console.log('Verified cleanup for run ' + runId);
     return;
   }
-  if (!workout || !options.out || !/^[\w.@:-]+$/.test(options.host ?? '')
+  if (!workout || !options.out || (options.local ? options.host : !/^[\w.@:-]+$/.test(options.host ?? ''))
       || !/^\/[\w./-]+$/.test(options['host-script'] ?? '')) throw new Error(usage);
   const profile = options.profile ?? workout.profile;
   const holdMs = Number(options['hold-seconds']) * 1000;
+  const baselineTrials = Number(options['baseline-trials']);
+  if (!Number.isInteger(baselineTrials) || baselineTrials < 5 || baselineTrials > 20 ||
+      (!options.local && baselineTrials !== 20)) throw new Error('Short baselines are for --local runs');
   if (!/^[a-z0-9][a-z0-9-]*$/.test(profile) || !Number.isSafeInteger(holdMs) || holdMs < 20_000) {
     throw new Error('Use a valid profile ID and at least 20 seconds of hold time');
   }
@@ -411,13 +420,14 @@ async function main() {
       save();
       const ambiguous = step.vms.some(({ failure }) => failure?.stage === 'create' && failure.status === undefined);
       await cleanup(ambiguous);
+      for (const vm of step.vms) if (vm.id) completedIds.add(vm.id);
       needsCleanup = false;
       console.error(label + ': N=' + count + ' ' + (step.reasons.join(', ') || 'pass'));
       await sleep(settlingMs);
       return step;
     }
 
-    for (let i = 1; i <= 20; i++) {
+    for (let i = 1; i <= baselineTrials; i++) {
       const baseline = await measure(1, 'baseline-' + i, i <= 5, report.baseline_trials);
       if (baseline.reasons.length) throw new Error('Single-VM baseline failed: ' + baseline.reasons.join(', '));
     }

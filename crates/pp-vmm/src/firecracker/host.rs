@@ -1,5 +1,5 @@
 use super::MAX_SLOTS;
-use crate::VmmError;
+use crate::{LaunchCreditDiagnostics, VmmError};
 use pp_profile::Resources;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -111,6 +111,7 @@ pub(super) struct LaunchCredits {
     capacity: u128,
     bandwidth_mib_per_sec: u128,
     slots: u128,
+    granted_mib: u64,
     updated: Instant,
 }
 
@@ -126,16 +127,30 @@ impl LaunchCredits {
             capacity,
             bandwidth_mib_per_sec: u128::from(budget.bandwidth_mib_per_sec.get()),
             slots,
+            granted_mib: 0,
             updated: now,
         }
     }
 
-    pub fn grant(&mut self, requested_mib: u32, exact: bool, now: Instant) -> u32 {
+    fn available_at(&self, now: Instant) -> u128 {
         let elapsed = now.duration_since(self.updated).as_nanos();
-        self.available = self
-            .available
+        self.available
             .saturating_add(elapsed.saturating_mul(self.bandwidth_mib_per_sec))
-            .min(self.capacity);
+            .min(self.capacity)
+    }
+
+    pub(super) fn diagnostics(&self, now: Instant) -> LaunchCreditDiagnostics {
+        let units_per_mib = Self::NANOS_PER_SEC * self.slots;
+        LaunchCreditDiagnostics {
+            available_mib: (self.available_at(now) / units_per_mib) as u64,
+            capacity_mib: (self.capacity / units_per_mib) as u64,
+            granted_mib: self.granted_mib,
+            refill_mib_per_second: self.bandwidth_mib_per_sec as f64 / self.slots as f64,
+        }
+    }
+
+    pub fn grant(&mut self, requested_mib: u32, exact: bool, now: Instant) -> u32 {
+        self.available = self.available_at(now);
         self.updated = now;
         let units_per_mib = Self::NANOS_PER_SEC * self.slots;
         let requested = u128::from(requested_mib) * units_per_mib;
@@ -144,6 +159,7 @@ impl LaunchCredits {
         }
         let granted = (self.available.min(requested) / units_per_mib) as u32;
         self.available -= u128::from(granted) * units_per_mib;
+        self.granted_mib = self.granted_mib.saturating_add(u64::from(granted));
         granted
     }
 }
@@ -257,6 +273,17 @@ impl DiskRateLimit {
         ops: None,
         read_only_bandwidth: None,
         refillable_credit_mib: 0,
+    };
+
+    // The private template may read the runtime executable before any sandbox
+    // exists. Restore the workload's limits before capturing the template.
+    pub const TEMPLATE: Self = Self {
+        bandwidth: TokenBucket {
+            size: 64 * MIB,
+            one_time_burst: 0,
+            refill_time: 100,
+        },
+        ..Self::LEGACY
     };
 
     pub(super) fn for_device(mut self, read_only: bool) -> Self {
@@ -746,6 +773,38 @@ mod tests {
         assert_eq!(credits.grant(3_072, false, second), 0);
         let later = second + Duration::from_millis(24_576);
         assert_eq!(credits.grant(3_072, true, later), 3_072);
+    }
+
+    #[test]
+    fn simultaneous_launches_charge_each_credit_once() {
+        use std::sync::{Barrier, Mutex};
+
+        let now = Instant::now();
+        let credits = Mutex::new(LaunchCredits::new(&disk_budget(), now));
+        let start = Barrier::new(100);
+        let grants = thread::scope(|scope| {
+            let launches: Vec<_> = (0..100)
+                .map(|index| {
+                    let start = &start;
+                    let credits = &credits;
+                    scope.spawn(move || {
+                        start.wait();
+                        credits.lock().unwrap().grant(128, index % 2 == 0, now)
+                    })
+                })
+                .collect();
+            launches
+                .into_iter()
+                .map(|launch| launch.join().unwrap())
+                .sum::<u32>()
+        });
+        assert_eq!(grants, 4 * 3_072);
+        let mut credits = credits.into_inner().unwrap();
+        assert_eq!(credits.grant(3_072, false, now), 0);
+        assert_eq!(
+            credits.grant(3_072, false, now + Duration::from_millis(100)),
+            12
+        );
     }
 
     #[test]

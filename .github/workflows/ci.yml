@@ -30,6 +30,15 @@ jobs:
           python3 -B -m unittest discover -s bench/density -p test_host.py
           python3 -B bench/density/cost.py r7iz.metal-16xl
 
+      - name: Check reliability harness
+        working-directory: .
+        run: |
+          node --test bench/reliability/results.test.mjs
+          node bench/reliability/run.mjs --help
+          python3 -B bench/reliability/host.py --help
+          python3 -B bench/reliability/hooks.py --help
+          python3 -B bench/reliability/disk-check.py --help
+
   rust:
     runs-on: ubuntu-latest
     steps:

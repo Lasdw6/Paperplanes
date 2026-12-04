@@ -224,9 +224,9 @@ fn write_api_request(
     written
 }
 
-pub(super) enum GuestTiming {
+pub(super) enum GuestTiming<'a> {
     Exec(Uuid),
-    CloneInit(Uuid),
+    CloneInit(Uuid, &'a mut bool),
 }
 
 pub fn guest(
@@ -234,11 +234,13 @@ pub fn guest(
     uid: u32,
     request: Request,
     timeout: Duration,
-    timing: Option<GuestTiming>,
+    mut timing: Option<GuestTiming<'_>>,
 ) -> io::Result<Reply> {
     let started = Instant::now();
+    let mut stage = "unix_connect";
     let reply = (|| {
         let mut stream = connect(socket, uid, timeout)?;
+        stage = "vsock_handshake";
         // Firecracker parses the CONNECT line from a nonblocking socket as soon as it is readable.
         stream.write_all(format!("CONNECT {}\n", pp_guest::PORT).as_bytes())?;
         let mut reader = BufReader::new(stream);
@@ -247,20 +249,34 @@ pub fn guest(
                 "Firecracker rejected the guest vsock connection",
             ));
         }
-        match timing {
+        match &mut timing {
             Some(GuestTiming::Exec(id)) => {
-                record_exec_phase(id, "vsock_connect", started.elapsed())
+                record_exec_phase(*id, "vsock_connect", started.elapsed())
             }
-            Some(GuestTiming::CloneInit(id)) => {
-                CreatePhase::record(id, "clone_vsock_connect", started.elapsed())
+            Some(GuestTiming::CloneInit(id, request_started)) => {
+                CreatePhase::record(*id, "clone_vsock_connect", started.elapsed());
+                **request_started = true;
             }
             None => {}
         }
+        stage = "request_write";
         pp_guest::write_frame(reader.get_mut(), &request)?;
+        stage = "reply_read";
         pp_guest::read_frame(&mut reader)
     })();
-    if let Some(GuestTiming::Exec(id)) = timing {
-        record_exec_phase(id, "rpc_total", started.elapsed());
+    match timing {
+        Some(GuestTiming::Exec(id)) => record_exec_phase(id, "rpc_total", started.elapsed()),
+        Some(GuestTiming::CloneInit(id, _)) if let Err(error) = &reply => {
+            tracing::debug!(
+                target: "pp_create", sandbox = %id, stage, %error,
+                elapsed_us = started.elapsed().as_micros(), "clone initialization transport failed"
+            );
+            return Err(io::Error::new(
+                error.kind(),
+                format!("clone vsock {stage}: {error}"),
+            ));
+        }
+        _ => {}
     }
     reply
 }
