@@ -1,4 +1,4 @@
-use super::{Firecracker, driver_error, lock_error};
+use super::{Firecracker, Machine, driver_error, lock_error};
 use crate::VmmError;
 use std::{
     io::{self, Write},
@@ -128,45 +128,50 @@ impl Firecracker {
         let machines: Vec<_> = self.machines()?.values().cloned().collect();
         let mut retry = false;
         for machine in machines {
-            if !machine.exited.load(Ordering::Acquire)
-                && !machine.process_exited().map_err(driver_error)?
-            {
-                continue;
-            }
-            let _lifecycle = match machine.lifecycle.try_lock() {
-                Ok(lock) => lock,
-                Err(TryLockError::WouldBlock) => {
+            match self.reap_exit(&machine) {
+                Ok(pending) => retry |= pending,
+                Err(error) => {
+                    tracing::warn!(instance = %machine.record.id, %error, "could not reclaim exited Firecracker");
                     retry = true;
-                    continue;
                 }
-                Err(TryLockError::Poisoned(error)) => return Err(lock_error(error)),
-            };
-            let id = {
-                let machines = self.machines()?;
-                let Some((&id, _)) = machines
-                    .iter()
-                    .find(|(_, current)| Arc::ptr_eq(current, &machine))
-                else {
-                    continue;
-                };
-                // Verify the exit after taking the lifecycle lock, and fence
-                // adoption while resolving the VM's current logical ID.
-                if !machine.exited.load(Ordering::Acquire) {
-                    if !machine.process_exited().map_err(driver_error)? {
-                        continue;
-                    }
-                    machine.exited.store(true, Ordering::Release);
-                    machine.removing.store(true, Ordering::Release);
-                    tracing::warn!(sandbox = %id, instance = %machine.record.id, "Firecracker exited unexpectedly");
-                }
-                id
-            };
-            if let Err(error) = self.remove_locked(id, &machine, true) {
-                tracing::warn!(sandbox = %id, %error, "could not reclaim exited Firecracker");
-                retry = true;
             }
         }
         Ok(retry)
+    }
+
+    fn reap_exit(&self, machine: &Arc<Machine>) -> Result<bool, VmmError> {
+        if !machine.exited.load(Ordering::Acquire)
+            && !machine.process_exited().map_err(driver_error)?
+        {
+            return Ok(false);
+        }
+        let _lifecycle = match machine.lifecycle.try_lock() {
+            Ok(lock) => lock,
+            Err(TryLockError::WouldBlock) => return Ok(true),
+            Err(TryLockError::Poisoned(error)) => return Err(lock_error(error)),
+        };
+        let id = {
+            let machines = self.machines()?;
+            let Some((&id, _)) = machines
+                .iter()
+                .find(|(_, current)| Arc::ptr_eq(current, machine))
+            else {
+                return Ok(false);
+            };
+            // Verify the exit after taking the lifecycle lock, and fence
+            // adoption while resolving the VM's current logical ID.
+            if !machine.exited.load(Ordering::Acquire) {
+                if !machine.process_exited().map_err(driver_error)? {
+                    return Ok(false);
+                }
+                machine.exited.store(true, Ordering::Release);
+                machine.removing.store(true, Ordering::Release);
+                tracing::warn!(sandbox = %id, instance = %machine.record.id, "Firecracker exited unexpectedly");
+            }
+            id
+        };
+        self.remove_locked(id, machine, true)?;
+        Ok(false)
     }
 }
 

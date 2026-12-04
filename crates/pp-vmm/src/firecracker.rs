@@ -1397,7 +1397,9 @@ impl Machine {
             .lock()
             .map_err(lock_io_error)?
             .as_ref()
-            .is_some_and(Process::alive))
+            .map(Process::wait_exit_now)
+            .transpose()?
+            .is_some_and(|exited| !exited))
     }
 
     fn process_exited(&self) -> io::Result<bool> {
@@ -1405,7 +1407,7 @@ impl Machine {
             .lock()
             .map_err(lock_io_error)?
             .as_ref()
-            .map_or(Ok(false), |process| process.wait_exit(0))
+            .map_or(Ok(false), Process::wait_exit_now)
     }
 
     fn terminate(&self) -> io::Result<()> {
@@ -1782,8 +1784,8 @@ impl Process {
         }
     }
 
-    fn alive(&self) -> bool {
-        matches!(self.wait_exit(0), Ok(false))
+    fn wait_exit_now(&self) -> io::Result<bool> {
+        self.wait_exit(0)
     }
 
     fn wait_exit(&self, milliseconds: i32) -> io::Result<bool> {
@@ -1795,7 +1797,12 @@ impl Process {
         loop {
             match unsafe { libc::poll(&mut descriptor, 1, milliseconds) } {
                 0 => return Ok(false),
-                result if result > 0 => return Ok(true),
+                result if result > 0 => {
+                    if descriptor.revents & (libc::POLLIN | libc::POLLHUP) != 0 {
+                        return Ok(true);
+                    }
+                    return Err(io::Error::other("unexpected pidfd poll event"));
+                }
                 _ => {
                     let error = io::Error::last_os_error();
                     if error.kind() != io::ErrorKind::Interrupted {
@@ -1819,8 +1826,7 @@ impl Process {
     }
 
     fn terminate(&mut self) -> io::Result<()> {
-        self.unwatch();
-        if !self.wait_exit(0)? {
+        if !self.wait_exit_now()? {
             let result = unsafe {
                 libc::syscall(
                     libc::SYS_pidfd_send_signal,
@@ -1846,6 +1852,7 @@ impl Process {
         if let Some(child) = &mut self.child {
             child.wait()?;
         }
+        self.unwatch();
         Ok(())
     }
 }
