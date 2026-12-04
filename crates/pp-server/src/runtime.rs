@@ -14,7 +14,10 @@ use pp_vmm::{CreateCheck, CreatePhase, FakeVmm, VmmError, record_exec_phase};
 use std::{
     collections::{HashMap, HashSet},
     num::NonZeroU32,
-    sync::{Arc, Mutex, MutexGuard, Weak},
+    sync::{
+        Arc, Mutex, MutexGuard, Weak,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use thiserror::Error;
@@ -32,6 +35,8 @@ pub enum RuntimeError {
     NotFound(&'static str),
     #[error("sandbox VM exited")]
     SandboxDead,
+    #[error("runtime state storage is unavailable")]
+    StorageUnavailable,
     #[error("{0}")]
     BadRequest(&'static str),
     #[error("{0}")]
@@ -94,12 +99,23 @@ pub(crate) struct Runtime {
     sandbox_locks: Mutex<HashMap<Uuid, Weak<Mutex<()>>>>,
     reservations_changed: watch::Sender<()>,
     reconciliation_errors: Mutex<HashMap<Uuid, Instant>>,
+    storage_unavailable: AtomicBool,
 }
 
 pub(crate) enum CreateOutcome {
     Ready(Sandbox, Arc<Mutex<()>>),
     Replay(Sandbox),
     Pending(Uuid),
+}
+
+impl RuntimeError {
+    fn is_store_failure(&self) -> bool {
+        match self {
+            Self::Store(error) => error.storage_unavailable(),
+            Self::ReservationCommit(error) => error.storage_unavailable(),
+            _ => false,
+        }
+    }
 }
 
 impl Runtime {
@@ -156,6 +172,7 @@ impl Runtime {
             sandbox_locks: Mutex::new(HashMap::new()),
             reservations_changed: watch::Sender::new(()),
             reconciliation_errors: Mutex::new(HashMap::new()),
+            storage_unavailable: AtomicBool::new(false),
         };
         runtime.recover()?;
         Ok(runtime)
@@ -189,6 +206,53 @@ impl Runtime {
             }
         }
         self.purge_keys()
+    }
+
+    pub(crate) fn storage_unavailable(&self) -> bool {
+        self.storage_unavailable.load(Ordering::Acquire)
+    }
+
+    fn require_storage(&self) -> Result<(), RuntimeError> {
+        if self.storage_unavailable() {
+            Err(RuntimeError::StorageUnavailable)
+        } else {
+            Ok(())
+        }
+    }
+
+    pub(crate) fn observe_store_error(&self, error: RuntimeError) -> RuntimeError {
+        if !error.is_store_failure() {
+            return error;
+        }
+        if !self.storage_unavailable.swap(true, Ordering::AcqRel) {
+            tracing::error!(%error, "runtime state storage is unavailable");
+        }
+        RuntimeError::StorageUnavailable
+    }
+
+    pub(crate) fn maintain(&self, purge_keys: bool) -> Result<(), RuntimeError> {
+        let recovering = self.storage_unavailable();
+        if recovering {
+            let mut store = self.store()?;
+            if let Some(reopened) = store.reopen_writer()? {
+                let reader = reopened.open_reader()?;
+                if let (Some(slot), Some(reader)) = (&self.reader, reader) {
+                    *slot.lock().map_err(|_| RuntimeError::Poisoned)? = reader;
+                }
+                *store = reopened;
+            } else {
+                store.probe_write()?;
+            }
+        }
+        if purge_keys {
+            self.purge_keys()?;
+        }
+        self.reconcile_node()?;
+        if recovering {
+            self.storage_unavailable.store(false, Ordering::Release);
+            tracing::info!("runtime state storage recovered");
+        }
+        Ok(())
     }
 
     pub(crate) fn reconcile_node(&self) -> Result<(), RuntimeError> {
@@ -225,7 +289,7 @@ impl Runtime {
                 continue;
             }
             if let Err(error) = self.reconcile_orphan(id) {
-                self.log_reconciliation_error(id, &error);
+                self.handle_reconciliation_error(id, error)?;
             }
         }
         let machines: HashSet<_> = machines.into_iter().collect();
@@ -235,12 +299,12 @@ impl Runtime {
             .map(|sandbox| (sandbox, false));
         for (sandbox, pending) in missing.chain(pending.iter().map(|sandbox| (sandbox, true))) {
             if let Err(error) = self.reconcile_sandbox(sandbox, pending) {
-                self.log_reconciliation_error(sandbox.id, &error);
+                self.handle_reconciliation_error(sandbox.id, error)?;
             }
         }
         for sandbox in unpublished {
             if let Err(error) = self.reconcile_unpublished(&sandbox) {
-                self.log_reconciliation_error(sandbox.id, &error);
+                self.handle_reconciliation_error(sandbox.id, error)?;
             }
         }
         Ok(())
@@ -277,12 +341,20 @@ impl Runtime {
         }
     }
 
-    fn log_reconciliation_error(&self, id: Uuid, error: &RuntimeError) {
+    fn handle_reconciliation_error(
+        &self,
+        id: Uuid,
+        error: RuntimeError,
+    ) -> Result<(), RuntimeError> {
+        if error.is_store_failure() {
+            return Err(error);
+        }
         if let Ok(mut errors) = self.reconciliation_errors.lock()
             && should_log_reconciliation_error(&mut errors, id, Instant::now())
         {
             tracing::error!(sandbox = %id, %error, "sandbox reconciliation failed");
         }
+        Ok(())
     }
 
     fn reconcile_orphan(&self, id: Uuid) -> Result<(), RuntimeError> {
@@ -372,6 +444,7 @@ impl Runtime {
         started: Instant,
         mutation_started: Instant,
     ) -> Result<CreateOutcome, RuntimeError> {
+        self.require_storage()?;
         let mutate_wait = mutation_started.elapsed();
         if request.labels.contains_key(PROTECTED_LABEL) {
             return Err(RuntimeError::BadRequest(
@@ -498,6 +571,39 @@ impl Runtime {
     }
 
     pub(crate) fn get(&self, id: Uuid) -> Result<Sandbox, RuntimeError> {
+        let mut sandbox = self.stored_sandbox(id)?;
+        if self.storage_unavailable()
+            && sandbox.state != SandboxState::Dead
+            && sandbox.node_id == self.backend.id()
+            && !sandbox.labels.contains_key(PROTECTED_LABEL)
+            && !self.live_inventory()?.contains(&id)
+        {
+            sandbox.state = SandboxState::Dead;
+        }
+        Ok(sandbox)
+    }
+
+    pub(crate) fn list(&self) -> Result<Vec<Sandbox>, RuntimeError> {
+        let mut sandboxes = self.read_store()?.published_sandboxes()?;
+        if self.storage_unavailable() {
+            let live: HashSet<_> = self.live_inventory()?.into_iter().collect();
+            sandboxes.retain(|sandbox| {
+                sandbox.node_id != self.backend.id()
+                    || sandbox.labels.contains_key(PROTECTED_LABEL)
+                    || live.contains(&sandbox.id)
+            });
+        }
+        Ok(sandboxes)
+    }
+
+    fn live_inventory(&self) -> Result<Vec<Uuid>, RuntimeError> {
+        match self.backend.call(NodeRequest::Inventory) {
+            Ok(NodeReply::Inventory { machines, .. }) => Ok(machines),
+            _ => Err(RuntimeError::StorageUnavailable),
+        }
+    }
+
+    fn stored_sandbox(&self, id: Uuid) -> Result<Sandbox, RuntimeError> {
         self.read_store()?
             .sandbox(id)?
             .filter(|(_, deleted)| !deleted)
@@ -506,6 +612,7 @@ impl Runtime {
     }
 
     pub(crate) fn set_state(&self, id: Uuid, state: SandboxState) -> Result<Sandbox, RuntimeError> {
+        self.require_storage()?;
         let lock = self.sandbox_lock(id)?;
         let _sandbox_lock = match lock.try_lock() {
             Ok(lock) => lock,
@@ -540,6 +647,7 @@ impl Runtime {
     }
 
     pub(crate) fn delete(&self, id: Uuid) -> Result<(), RuntimeError> {
+        self.require_storage()?;
         let lock = self.sandbox_lock(id)?;
         let _guard = lock.lock().map_err(|_| RuntimeError::Poisoned)?;
         let (sandbox, deleted) = self
@@ -565,7 +673,7 @@ impl Runtime {
         admission: Option<Instant>,
     ) -> Result<Reply, RuntimeError> {
         let lookup = admission.map(|_| Instant::now());
-        let sandbox = self.get(id)?;
+        let sandbox = self.stored_sandbox(id)?;
         let lookup = lookup.map(|started| started.elapsed());
         ensure_unprotected(&sandbox)?;
         self.ensure_current_node(&sandbox)?;

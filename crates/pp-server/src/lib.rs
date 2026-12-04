@@ -57,9 +57,11 @@ impl AppState {
         self,
         operation: impl FnOnce(&Runtime) -> Result<T, RuntimeError> + Send + 'static,
     ) -> Result<T, HttpError> {
-        let result = tokio::task::spawn_blocking(move || operation(&self.runtime))
-            .await
-            .map_err(HttpError::internal)?;
+        let result = tokio::task::spawn_blocking(move || {
+            operation(&self.runtime).map_err(|error| self.runtime.observe_store_error(error))
+        })
+        .await
+        .map_err(HttpError::internal)?;
         result.map_err(Into::into)
     }
 
@@ -207,22 +209,26 @@ pub fn server_router(
                 };
                 sweeps = (sweeps + 1) % 12;
                 match tokio::task::spawn_blocking(move || {
-                    if sweeps == 0 {
-                        runtime.purge_keys()?;
-                    }
-                    runtime.reconcile_node()
+                    runtime
+                        .maintain(sweeps == 0)
+                        .map_err(|error| runtime.observe_store_error(error))
                 })
                 .await
                 {
                     Ok(Ok(())) => {}
-                    Ok(Err(error)) => {
-                        tracing::error!(%error, "runtime maintenance failed")
-                    }
+                    Ok(Err(RuntimeError::StorageUnavailable)) => {}
+                    Ok(Err(error)) => tracing::error!(%error, "runtime maintenance failed"),
                     Err(error) => tracing::error!(%error, "runtime maintenance task failed"),
                 }
             }
         });
     }
+    let health = Router::new()
+        .route("/healthz", get(runtime_health))
+        .route("/v0/healthz", get(runtime_health))
+        .method_not_allowed_fallback(method_not_allowed)
+        .fallback(not_found)
+        .with_state(state.clone());
     let api = Router::new()
         .route("/v0/sandboxes", post(create_sandbox).get(list_sandboxes))
         .route("/v0/sandboxes/create-and-exec", post(create_and_exec))
@@ -248,9 +254,21 @@ pub fn server_router(
         .method_not_allowed_fallback(method_not_allowed)
         .route_layer(middleware::from_fn_with_state(token, auth::require_bearer))
         .with_state(state);
-    Ok(health_router()
+    Ok(health
         .merge(api)
         .layer(middleware::from_fn(http_timing::measure)))
+}
+
+async fn runtime_health(State(state): State<AppState>) -> (StatusCode, Json<Health>) {
+    if state.runtime.storage_unavailable() {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(Health {
+                status: HealthStatus::StorageUnavailable,
+            }),
+        );
+    }
+    (StatusCode::OK, health().await)
 }
 
 async fn health() -> Json<Health> {
@@ -350,9 +368,7 @@ fn idempotency_key(headers: &HeaderMap) -> Result<Option<String>, HttpError> {
 }
 
 async fn list_sandboxes(State(state): State<AppState>) -> Result<Json<List<Sandbox>>, HttpError> {
-    let items = state
-        .run(|runtime| Ok(runtime.read_store()?.published_sandboxes()?))
-        .await?;
+    let items = state.run(Runtime::list).await?;
     Ok(Json(List { items }))
 }
 

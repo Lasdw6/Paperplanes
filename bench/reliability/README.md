@@ -83,7 +83,7 @@ All scenarios require recovery round trips, SQLite `quick_check` and a resource 
 | `crash-host` | Reboot checks plus all offline disk checks pass, fresh work ≤180 s | Node startup reclaims the crashed jail disks. Inspect the writable disks before starting the node. |
 | `full-sandboxes` | Confirm ENOSPC, reject new creates, existing VMs survive, recover ≤60 s after freeing space | Admission checks disk reserve. External consumption can exhaust promised space and cause guest write failure. |
 | `full-state` | Confirm ENOSPC, observe valid commits or HTTP 500 when a create needs space, preserve guest exec and DB integrity, recover ≤60 s | Reservation commit precedes VM creation. SQLite can reuse existing WAL pages. Writes requiring new blocks can fail until space is restored. |
-| `sqlite-read-only` or `sqlite-fsync` | Confirm impairment and HTTP 500 on create, preserve existing VMs and recover ≤60 s | The store uses SQLite WAL. Linux can refuse a read-only remount while writable handles remain open. That result does not exercise a SQLite write failure. |
+| `sqlite-read-only` or `sqlite-fsync` | Confirm impairment and HTTP 503 with storage_unavailable on create, preserve existing VMs and recover ≤60 s | The store uses SQLite WAL. Linux can refuse a read-only remount while writable handles remain open. That result does not exercise a SQLite write failure. |
 | `pilot-loss` | Confirm Pilot path disconnected and local create and exec keep succeeding, recovery ≤10 s | Data-plane auth, SQLite and the private Unix node socket operate locally. Pilot is optional. |
 | `runner-loss` | Confirm runner transport errors and successful independent guest exec, recover ≤30 s after restoring transport | Loss of the runner leaves existing VMs running. Requests committed before a lost response can leave an unclaimed VM. [#29](https://github.com/Lasdw6/Paperplanes/issues/29) |
 | `spot-notice` | Mock notice is fetched by the installed consumer, drain signal observed, data plane checked ≤30 s | The shipped runtime has no IMDS polling or interruption drain. [EC2 interruption notices](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/spot-instance-termination-notices.html) |
@@ -101,6 +101,12 @@ To inject the API crash between readiness and publication, run:
 
 ~~~sh
 python3 -B bench/reliability/test-unpublished-create.py --approve-faults --approve-delete-created
+~~~
+
+On a dedicated local runtime with the SQLite mount on a linear device-mapper target, run:
+
+~~~sh
+python3 -B bench/reliability/test-sqlite-fault.py --mapper STATE_MAPPER --approve-faults --approve-delete-created
 ~~~
 
 ### Deployment adapters and clone initialization

@@ -910,6 +910,7 @@ dependencies = [
  "pp-profile",
  "rusqlite",
  "serde_json",
+ "tempfile",
  "thiserror",
  "uuid",
 ]

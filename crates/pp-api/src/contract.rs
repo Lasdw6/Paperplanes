@@ -43,7 +43,10 @@ pub fn openapi() -> utoipa::openapi::OpenApi {
 #[utoipa::path(
     get, path = "/v0/healthz", tag = "health",
     operation_id = "getHealth", security(()),
-    responses((status = 200, description = "Process is healthy", body = Health))
+    responses(
+        (status = 200, description = "Runtime is available", body = Health),
+        (status = 503, description = "Runtime state storage is unavailable", body = Health)
+    )
 )]
 fn health() {}
 
@@ -61,6 +64,7 @@ fn health() {}
         (status = 403, description = "Operate token scope required", body = ErrorEnvelope),
         (status = 404, description = "Profile not found", body = ErrorEnvelope),
         (status = 409, description = "Idempotency conflict or capacity exceeded", body = ErrorEnvelope),
+        (status = 503, description = "Runtime state storage is unavailable", body = ErrorEnvelope),
         (status = 500, description = "Internal error", body = ErrorEnvelope)
     )
 )]
@@ -80,6 +84,7 @@ fn create_sandbox() {}
         (status = 403, description = "Operate token scope required", body = ErrorEnvelope),
         (status = 404, description = "Profile not found", body = ErrorEnvelope),
         (status = 409, description = "Idempotency conflict or capacity exceeded", body = ErrorEnvelope),
+        (status = 503, description = "Runtime state storage is unavailable", body = ErrorEnvelope),
         (status = 500, description = "Internal error", body = ErrorEnvelope)
     )
 )]
@@ -91,6 +96,7 @@ fn create_and_exec() {}
     responses(
         (status = 200, description = "Active sandboxes", body = List<Sandbox>),
         (status = 401, description = "Bearer token required", body = ErrorEnvelope),
+        (status = 503, description = "Runtime state storage is unavailable", body = ErrorEnvelope),
         (status = 500, description = "Internal error", body = ErrorEnvelope)
     )
 )]
@@ -105,6 +111,7 @@ fn list_sandboxes() {}
         (status = 400, description = "Invalid sandbox ID", body = ErrorEnvelope),
         (status = 401, description = "Bearer token required", body = ErrorEnvelope),
         (status = 404, description = "Sandbox not found", body = ErrorEnvelope),
+        (status = 503, description = "Runtime state storage is unavailable", body = ErrorEnvelope),
         (status = 500, description = "Internal error", body = ErrorEnvelope)
     )
 )]
@@ -122,6 +129,7 @@ fn get_sandbox() {}
         (status = 403, description = "Admin token scope required", body = ErrorEnvelope),
         (status = 404, description = "Sandbox not found", body = ErrorEnvelope),
         (status = 409, description = "Sandbox is protected", body = ErrorEnvelope),
+        (status = 503, description = "Runtime state storage is unavailable", body = ErrorEnvelope),
         (status = 500, description = "Internal error", body = ErrorEnvelope)
     )
 )]
@@ -139,6 +147,7 @@ fn delete_sandbox() {}
         (status = 404, description = "Sandbox not found", body = ErrorEnvelope),
         (status = 409, description = "Sandbox is protected", body = ErrorEnvelope),
         (status = 410, description = "Sandbox VM exited", body = ErrorEnvelope),
+        (status = 503, description = "Runtime state storage is unavailable", body = ErrorEnvelope),
         (status = 500, description = "Internal error", body = ErrorEnvelope)
     )
 )]
@@ -156,6 +165,7 @@ fn pause_sandbox() {}
         (status = 404, description = "Sandbox not found", body = ErrorEnvelope),
         (status = 409, description = "Sandbox is protected", body = ErrorEnvelope),
         (status = 410, description = "Sandbox VM exited", body = ErrorEnvelope),
+        (status = 503, description = "Runtime state storage is unavailable", body = ErrorEnvelope),
         (status = 500, description = "Internal error", body = ErrorEnvelope)
     )
 )]
@@ -176,6 +186,7 @@ fn resume_sandbox() {}
         (status = 409, description = "Sandbox is protected or paused", body = ErrorEnvelope),
         (status = 501, description = "Guest commands unavailable on this driver", body = ErrorEnvelope),
         (status = 410, description = "Sandbox VM exited", body = ErrorEnvelope),
+        (status = 503, description = "Runtime state storage is unavailable", body = ErrorEnvelope),
         (status = 500, description = "Internal error", body = ErrorEnvelope)
     )
 )]
@@ -198,6 +209,7 @@ fn exec() {}
         (status = 409, description = "Sandbox is protected or paused", body = ErrorEnvelope),
         (status = 501, description = "Guest files unavailable on this driver", body = ErrorEnvelope),
         (status = 410, description = "Sandbox VM exited", body = ErrorEnvelope),
+        (status = 503, description = "Runtime state storage is unavailable", body = ErrorEnvelope),
         (status = 500, description = "Internal error", body = ErrorEnvelope)
     )
 )]
@@ -221,6 +233,7 @@ fn read_file() {}
         (status = 409, description = "Sandbox is protected or paused", body = ErrorEnvelope),
         (status = 501, description = "Guest files unavailable on this driver", body = ErrorEnvelope),
         (status = 410, description = "Sandbox VM exited", body = ErrorEnvelope),
+        (status = 503, description = "Runtime state storage is unavailable", body = ErrorEnvelope),
         (status = 500, description = "Internal error", body = ErrorEnvelope)
     )
 )]
