@@ -456,6 +456,9 @@
       "properties": {
         "attempt": {
           "$ref": "#/$defs/Attempt"
+        },
+        "fence_if_missing": {
+          "type": "boolean"
         }
       },
       "additionalProperties": false

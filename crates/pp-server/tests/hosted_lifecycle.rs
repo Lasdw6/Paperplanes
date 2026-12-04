@@ -141,6 +141,7 @@ async fn lost_reply_duplicate_and_restart_keep_one_identity_and_fence_rejections
     drop(lost_reply);
     let status = wire::CreateStatus {
         attempt: create.attempt.clone(),
+        fence_if_missing: false,
     };
     let original = ready(posted(app, STATUS_PATH, MANAGEMENT, &status).await);
     if let CreateOutcome::Ready { .. } = retry {
@@ -200,6 +201,64 @@ async fn lost_reply_duplicate_and_restart_keep_one_identity_and_fence_rejections
     assert_ne!(
         ready(posted(&app, CREATE_PATH, MANAGEMENT, create).await).target,
         recovered.target
+    );
+}
+
+#[tokio::test]
+async fn a_missing_attempt_can_be_fenced_and_late_create_cannot_admit_after_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("runtime.sqlite");
+    let app = open(&db, 1).await.management;
+    let mut create = fixture();
+    let mut status = wire::CreateStatus {
+        attempt: create.attempt.clone(),
+        fence_if_missing: false,
+    };
+    assert!(matches!(
+        posted(&app, STATUS_PATH, MANAGEMENT, &status).await,
+        CreateOutcome::Unknown { .. }
+    ));
+    status.fence_if_missing = true;
+    let fence = posted::<CreateOutcome>(&app, STATUS_PATH, MANAGEMENT, &status).await;
+    assert!(matches!(fence, CreateOutcome::FencedNoEffect { .. }));
+    drop(app);
+
+    let app = open(&db, 1).await.management;
+    status.fence_if_missing = false;
+    assert_eq!(
+        posted::<CreateOutcome>(&app, STATUS_PATH, MANAGEMENT, status).await,
+        fence
+    );
+    create.budget = budget();
+    assert_eq!(
+        posted::<CreateOutcome>(&app, CREATE_PATH, MANAGEMENT, &create).await,
+        fence
+    );
+    create.attempt.operation_id = "different-operation".into();
+    assert!(matches!(
+        posted(&app, CREATE_PATH, MANAGEMENT, &create).await,
+        CreateOutcome::Rejected {
+            reason: RejectionReason::IdempotencyConflict,
+            ..
+        }
+    ));
+    create.attempt.attempt_key = "different-attempt".into();
+    let original = ready(posted(&app, CREATE_PATH, MANAGEMENT, &create).await);
+    assert_eq!(
+        ready(
+            posted(
+                &app,
+                STATUS_PATH,
+                MANAGEMENT,
+                wire::CreateStatus {
+                    attempt: create.attempt,
+                    fence_if_missing: true,
+                }
+            )
+            .await
+        )
+        .target,
+        original.target,
     );
 }
 

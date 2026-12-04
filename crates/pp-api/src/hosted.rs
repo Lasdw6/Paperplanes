@@ -151,6 +151,8 @@ pub struct Create {
 #[serde(deny_unknown_fields)]
 pub struct CreateStatus {
     pub attempt: Attempt,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fence_if_missing: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]

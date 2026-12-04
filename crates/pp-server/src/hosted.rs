@@ -225,6 +225,19 @@ async fn status(
             attempt: request.attempt,
         }));
     }
+    if request.fence_if_missing {
+        return Ok(Json(
+            state
+                .app
+                .mutate(move |runtime| {
+                    Ok(runtime.store()?.fence_missing_hosted_attempt(
+                        &request.attempt,
+                        runtime::hosted::from_ms(now_ms()?)?,
+                    )?)
+                })
+                .await?,
+        ));
+    }
     Ok(Json(
         state
             .app
