@@ -107,6 +107,33 @@ impl Store {
         }
     }
 
+    /// Atomically reserve the attempt key against any late admission. An existing
+    /// record, including a pending create, retains its original outcome.
+    pub fn fence_missing_hosted_attempt(
+        &mut self,
+        attempt: &Attempt,
+        fenced_at: String,
+    ) -> Result<CreateOutcome, StoreError> {
+        let outcome = CreateOutcome::FencedNoEffect {
+            attempt: attempt.clone(),
+            fenced_at,
+        };
+        let inserted = self.db.execute(
+            "INSERT INTO hosted_attempts
+             (account_id, host_id, attempt_key, operation_id, fingerprint, runtime_account_id, disk_mib, outcome)
+             VALUES (?1, ?2, ?3, ?4, X'', ?5, 0, ?6)
+             ON CONFLICT (account_id, host_id, attempt_key) DO NOTHING",
+            params![
+                attempt.account_id, attempt.host_id, attempt.attempt_key, attempt.operation_id,
+                self.account_id, serde_json::to_string(&outcome)?,
+            ],
+        )?;
+        if inserted == 1 {
+            return Ok(outcome);
+        }
+        self.hosted_attempt(attempt)
+    }
+
     pub fn admit_hosted(
         &mut self,
         attempt: &Attempt,
@@ -119,7 +146,8 @@ impl Store {
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         if let Some((operation, saved, outcome)) = attempt_row(&tx, attempt)? {
-            if operation != attempt.operation_id || saved != fingerprint {
+            // A missing-attempt fence has no create payload to fingerprint.
+            if operation != attempt.operation_id || (!saved.is_empty() && saved != fingerprint) {
                 return Ok(HostedAdmission::Outcome(rejected(
                     attempt,
                     RejectionReason::IdempotencyConflict,
@@ -238,6 +266,7 @@ impl Store {
         &mut self,
         id: Uuid,
         reason: &str,
+        released_at: String,
     ) -> Result<Option<CreateOutcome>, StoreError> {
         let tx = self
             .db
@@ -260,18 +289,16 @@ impl Store {
         let Some(attempt) = attempt else {
             return Ok(None);
         };
+        let outcome = CreateOutcome::Failed {
+            attempt,
+            reason: reason.into(),
+            released_at: Some(released_at),
+        };
         if tx.execute(
             "UPDATE hosted_attempts SET sandbox_id = NULL, outcome = ?3
              WHERE runtime_account_id = ?1 AND sandbox_id = ?2
                AND json_extract(outcome, '$.state') = 'pending'",
-            params![
-                self.account_id,
-                id,
-                serde_json::to_string(&CreateOutcome::Failed {
-                    attempt: attempt.clone(),
-                    reason: reason.into(),
-                })?
-            ],
+            params![self.account_id, id, serde_json::to_string(&outcome)?],
         )? != 1
         {
             return Ok(None);
@@ -284,10 +311,7 @@ impl Store {
             return Err(StoreError::SandboxMissing(id));
         }
         tx.commit()?;
-        Ok(Some(CreateOutcome::Failed {
-            attempt,
-            reason: reason.into(),
-        }))
+        Ok(Some(outcome))
     }
 
     pub fn hosted_record(&self, target: &Target) -> Result<Option<HostedRecord>, StoreError> {

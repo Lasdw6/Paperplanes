@@ -85,12 +85,14 @@ test("customer intent, signer set and delete authorization use separate trust", 
     const claims = sample("DeleteAuthorizationClaims", index);
     check(token, "delete-1", deleteHeader, claims);
     const deletion = cases.lease_expiry[index === 0 ? 5 : 7].request.value;
-    const { iss, aud, iat, exp, key_id, operation_id, ...target } = claims;
+    const { iss, aud, iat, exp, key_id, originating_key_id, jti, operation_id, ...target } = claims;
+    assert.match(jti, /^[a-f0-9-]{36}$/);
     assert.equal(iss, "https://paperplanes.sh");
     assert.equal(aud, "paperplanes.pilot.customer-delete.v1");
     assert.deepEqual(target, deletion.target);
     assert.equal(deletion.operation_id, operation_id);
-    assert.equal(deletion.originating_key_id, key_id);
+    assert.equal(deletion.originating_key_id, originating_key_id);
+    assert.equal(key_id, index === 0 ? "key-1" : "key-2");
     assert(exp > iat && exp - iat <= 60);
   }
 });

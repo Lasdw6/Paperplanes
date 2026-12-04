@@ -36,7 +36,8 @@ The account, host and attempt key identify one local create. Operation ID and th
 - **rejected** is a refusal of this request before admission. Only a capacity refusal or other definitive no-admission outcome eligible under scheduler policy permits trying another host. Before returning any refusal usable for cross-host retry, durably record the terminal result under the original attempt and fence late dispatches of that attempt. An idempotency conflict says nothing about the original attempt.
 - **failed** is terminal and durable. Emit it only after ruling out a published or runnable sandbox for the attempt. Account quota continues to include any retained resources until verified release.
 - **unknown** cannot establish that there was no effect. Missing inventory, journal rotation and network failure can all leave an unknown outcome.
-- **fenced_no_effect** is a durable guarantee that the attempt cannot publish or run a sandbox, including after restart and after a late retry. Emit it only after coordinating with all in-flight admission and publication for that key. A status lookup is read-only and never creates a fence from a miss. Keep the fence while any retry of the original attempt is possible.
+- **fenced_no_effect** is a durable guarantee that the attempt cannot publish or run a sandbox, including after restart and after a late retry. Emit it only after coordinating with all in-flight admission and publication for that key. Status lookup is read-only by default. After the original dispatch budget expires, reconciliation may set `fence_if_missing: true` on the original host. This atomically stores a no-effect fence if the key is absent and preserves any existing outcome. Keep the fence while any retry of the original attempt is possible.
+- **failed** with `released_at` is a durable receipt for an admitted attempt whose backend cleanup completed. The runtime commits the terminal attempt and removes its resource reservation in the same transaction. Status and retries return the recorded receipt. A legacy failure without `released_at` carries no release evidence for the caller.
 
 The local keyed replay window applies within one runtime store. Past that window
 inspect or fence the attempt before redispatch. Hosted retries to the same host
@@ -64,10 +65,12 @@ existing guests.
 
 For direct deletion Pilot verifies an exact-target ES256 JWS with type
 pp-customer-delete+jwt and DeleteAuthorizationClaims. Check the pinned ingress
-issuer and exact audience paperplanes.pilot.customer-delete.v1. Allow up to 30
-seconds of future iat skew, require iat < exp and exp - iat <= 60 seconds, and
-reject at exp. Forward Delete only via the scoped local credential. Authorize
-against the enrolled account, host and generation. Deduplicate by account, host
+issuer and exact audience paperplanes.pilot.customer-delete.v1. Allow up to five
+seconds of future iat skew, require iat < exp and exp - iat <= 30 seconds, and
+reject at exp. Pilot durably consumes the signed UUID jti before forwarding
+Delete via the scoped local credential. The proof identifies the authorizing key
+and the original operation key separately. Authorize against the enrolled
+account, host and generation. Deduplicate by account, host
 and operation ID and bind the receipt to the complete target and originating key
 ID. Reject conflicting replays. Unknown and protected targets return not_found.
 Delegated deletes use the existing human-approved path.

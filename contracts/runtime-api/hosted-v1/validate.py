@@ -53,6 +53,7 @@ assert initial_lease["expires_at"] == initial_lease["ready_at"] + timedelta(seco
 assert initial_lease["maximum_expires_at"] == initial_lease["ready_at"] + timedelta(seconds=lease_policy["maximum_seconds"])
 full, failed, unknown, fenced, fence_replay = outcomes("outcome_branches")
 assert (full["state"], full["reason"], failed["state"]) == ("rejected", "capacity", "failed")
+assert datetime.fromisoformat(failed["released_at"]).tzinfo is not None
 assert unknown["state"] == "unknown" and fenced == fence_replay
 assert fenced["state"] == "fenced_no_effect"
 updated, stale, expired, late, renewal, absent, repeat, hidden = outcomes("lease_expiry")

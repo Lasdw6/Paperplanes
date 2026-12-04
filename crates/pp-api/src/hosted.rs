@@ -151,6 +151,8 @@ pub struct Create {
 #[serde(deny_unknown_fields)]
 pub struct CreateStatus {
     pub attempt: Attempt,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fence_if_missing: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -201,7 +203,12 @@ pub enum CreateOutcome {
         reason: RejectionReason,
     },
     #[serde(rename = "failed")]
-    Failed { attempt: Attempt, reason: String },
+    Failed {
+        attempt: Attempt,
+        reason: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        released_at: Option<String>,
+    },
     #[serde(rename = "unknown")]
     Unknown { attempt: Attempt },
     #[serde(rename = "fenced_no_effect")]
@@ -286,6 +293,8 @@ pub struct DeleteAuthorizationClaims {
     pub generation: u64,
     pub operation_id: String,
     pub key_id: String,
+    pub originating_key_id: String,
+    pub jti: Uuid,
     pub iat: u64,
     pub exp: u64,
 }

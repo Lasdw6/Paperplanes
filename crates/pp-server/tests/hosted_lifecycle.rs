@@ -8,6 +8,7 @@ use pp_server::{HostedLifecycle, HostedManagementCredentials, RuntimeToken, host
 use pp_store::{HostedAdmission, HostedLimits, PreparedReservation, Store, StoreError};
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::{
     num::NonZeroU32,
     path::Path,
@@ -141,6 +142,7 @@ async fn lost_reply_duplicate_and_restart_keep_one_identity_and_fence_rejections
     drop(lost_reply);
     let status = wire::CreateStatus {
         attempt: create.attempt.clone(),
+        fence_if_missing: false,
     };
     let original = ready(posted(app, STATUS_PATH, MANAGEMENT, &status).await);
     if let CreateOutcome::Ready { .. } = retry {
@@ -200,6 +202,64 @@ async fn lost_reply_duplicate_and_restart_keep_one_identity_and_fence_rejections
     assert_ne!(
         ready(posted(&app, CREATE_PATH, MANAGEMENT, create).await).target,
         recovered.target
+    );
+}
+
+#[tokio::test]
+async fn a_missing_attempt_can_be_fenced_and_late_create_cannot_admit_after_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("runtime.sqlite");
+    let app = open(&db, 1).await.management;
+    let mut create = fixture();
+    let mut status = wire::CreateStatus {
+        attempt: create.attempt.clone(),
+        fence_if_missing: false,
+    };
+    assert!(matches!(
+        posted(&app, STATUS_PATH, MANAGEMENT, &status).await,
+        CreateOutcome::Unknown { .. }
+    ));
+    status.fence_if_missing = true;
+    let fence = posted::<CreateOutcome>(&app, STATUS_PATH, MANAGEMENT, &status).await;
+    assert!(matches!(fence, CreateOutcome::FencedNoEffect { .. }));
+    drop(app);
+
+    let app = open(&db, 1).await.management;
+    status.fence_if_missing = false;
+    assert_eq!(
+        posted::<CreateOutcome>(&app, STATUS_PATH, MANAGEMENT, status).await,
+        fence
+    );
+    create.budget = budget();
+    assert_eq!(
+        posted::<CreateOutcome>(&app, CREATE_PATH, MANAGEMENT, &create).await,
+        fence
+    );
+    create.attempt.operation_id = "different-operation".into();
+    assert!(matches!(
+        posted(&app, CREATE_PATH, MANAGEMENT, &create).await,
+        CreateOutcome::Rejected {
+            reason: RejectionReason::IdempotencyConflict,
+            ..
+        }
+    ));
+    create.attempt.attempt_key = "different-attempt".into();
+    let original = ready(posted(&app, CREATE_PATH, MANAGEMENT, &create).await);
+    assert_eq!(
+        ready(
+            posted(
+                &app,
+                STATUS_PATH,
+                MANAGEMENT,
+                wire::CreateStatus {
+                    attempt: create.attempt,
+                    fence_if_missing: true,
+                }
+            )
+            .await
+        )
+        .target,
+        original.target,
     );
 }
 
@@ -317,6 +377,66 @@ async fn lease_changes_expiry_and_scoped_deletes_replay_once() {
 }
 
 #[tokio::test]
+async fn pending_delete_checks_the_retry_deadline_and_keeps_its_receipt() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("runtime.sqlite");
+    let sandbox = ready(
+        posted(
+            &open(&db, 1).await.management,
+            CREATE_PATH,
+            MANAGEMENT,
+            fixture(),
+        )
+        .await,
+    );
+    let mut delete = wire::Delete {
+        target: sandbox.target,
+        budget: wire::Budget {
+            deadline_ms: 0,
+            remaining_ms: 0,
+        },
+        operation_id: "pending-delete".into(),
+        originating_key_id: "key-1".into(),
+    };
+    let fingerprint = Sha256::digest(serde_json::to_vec(&delete).unwrap());
+    let store = open_store(&db).await;
+    assert!(
+        store
+            .begin_hosted_delete(pp_store::HostedMutation {
+                account_id: &delete.target.account_id,
+                host_id: &delete.target.host_id,
+                purpose: "delete",
+                resource: "",
+                id: &delete.operation_id,
+                fingerprint: &fingerprint,
+            })
+            .unwrap()
+    );
+    drop(store);
+
+    let app = open(&db, 1).await.management;
+    delete.budget = wire::Budget {
+        deadline_ms: 1,
+        remaining_ms: 1,
+    };
+    let outcome: DeleteOutcome = posted(&app, DELETE_PATH, DELETE, &delete).await;
+    assert!(
+        matches!(outcome, DeleteOutcome::Rejected { reason, .. } if reason == "deadline_exceeded")
+    );
+    delete.budget = budget();
+    let outcome: DeleteOutcome = posted(&app, DELETE_PATH, DELETE, &delete).await;
+    assert!(matches!(outcome, DeleteOutcome::Absent { .. }));
+    delete.budget = wire::Budget {
+        deadline_ms: 1,
+        remaining_ms: 1,
+    };
+    assert_eq!(
+        posted::<DeleteOutcome>(&app, DELETE_PATH, DELETE, delete).await,
+        outcome
+    );
+}
+
+#[tokio::test]
 async fn customer_delete_hides_a_protected_hosted_record() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("runtime.sqlite");
@@ -395,6 +515,7 @@ async fn retired_disks_keep_their_quota_until_authorized_deletion() {
     foreign.attempt.account_id = "other-account".into();
     let lookup = wire::CreateStatus {
         attempt: foreign.attempt.clone(),
+        fence_if_missing: false,
     };
     assert!(matches!(
         posted(&app, STATUS_PATH, MANAGEMENT, lookup).await,
@@ -490,14 +611,21 @@ async fn recovery_fences_an_unfinished_hosted_reservation() {
         HostedAdmission::Launch
     ));
     drop(store);
-    let app = open(&db, 1).await.management;
     let status = wire::CreateStatus {
         attempt: create.attempt,
+        fence_if_missing: false,
     };
+    let app = open(&db, 1).await.management;
+    let released: CreateOutcome = posted(&app, STATUS_PATH, MANAGEMENT, &status).await;
     assert!(matches!(
-        posted(&app, STATUS_PATH, MANAGEMENT, status).await,
-        CreateOutcome::Failed { .. }
+        &released,
+        CreateOutcome::Failed { attempt, reason, released_at: Some(timestamp) }
+            if attempt == &status.attempt && reason == "interrupted_create" && timestamp.ends_with('Z')
     ));
+    drop(app);
+    let app = open(&db, 1).await.management;
+    let after_restart: CreateOutcome = posted(&app, STATUS_PATH, MANAGEMENT, status).await;
+    assert_eq!(released, after_restart);
     let mut fresh = fixture();
     fresh.attempt.attempt_key = "fresh-after-crash".into();
     assert!(matches!(
