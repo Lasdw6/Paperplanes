@@ -71,10 +71,11 @@ and direct access.
 
 Phase 1 supports bounded exec and binary files up to 1 MiB. Use absolute guest
 file paths without dot components or symlinks. An upload publishes its completed
-contents by atomic rename in the guest. The Firecracker node enforces the lease even when the runtime API is down. It
-records the deadline durably before acknowledging a lease update. The runtime
-API rejects data requests at the lease cutoff and reconciles the node's
-retirement after an outage. The node keeps its retained
+contents by atomic rename in the guest. The Firecracker node enforces the lease
+while the runtime API is down. It anchors the maximum to the original readiness
+time and commits a new deadline before acknowledging an update. Hosted compute
+stops if the node exits. The runtime rejects data requests at the lease cutoff
+and reconciles retired sandboxes after an outage. The node keeps its retained
 disk under the configured sandbox filesystem and counts it against available disk
 until an authorized delete. The enrollment's `retained_disk_limit_mib` defaults
 to 500 GiB and charges the profile's disk size from admission through expiry and

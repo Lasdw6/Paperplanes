@@ -82,6 +82,22 @@ fn pending_lease_shortening_fences_data_before_the_acknowledgement() {
             .1,
         "lease_expired"
     );
+    store
+        .revoke_hosted(
+            &grant.target.account_id,
+            &grant.target.host_id,
+            "grant",
+            &grant.grant_id,
+            &from_ms(now).unwrap(),
+            None,
+        )
+        .unwrap();
+    assert_eq!(
+        renewal_grant(&store, &grant.target, &grant.grant_id, now)
+            .unwrap_err()
+            .1,
+        "grant_revoked"
+    );
 }
 
 fn seed(store: &mut Store, fixture: &Value, target: &wire::Target, jkt: Option<String>, now: u64) {

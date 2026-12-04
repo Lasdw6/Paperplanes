@@ -215,12 +215,11 @@ pub(super) fn live_record(
     target: &wire::Target,
     now: u64,
 ) -> Result<HostedRecord, DataFailure> {
-    let mut record = store.hosted_record(target)?.ok_or(DataFailure::HIDDEN)?;
-    // The node may already have applied a shorter lease before the runtime
-    // sees its acknowledgement. Use the earliest cutoff while it is pending.
-    if let Some(change) = store.pending_hosted_lease(target.sandbox_id)? {
-        record.expires_at_ms = record.expires_at_ms.min(change.expires_at_ms);
-    }
+    // A pending shortening may already be active on the node. A pending
+    // extension only expands access once its acknowledgement is committed.
+    let record = store
+        .hosted_record_for_access(target)?
+        .ok_or(DataFailure::HIDDEN)?;
     if record.sandbox.state == wire::SandboxState::Expired
         || (now >= record.expires_at_ms && record.sandbox.state == wire::SandboxState::Running)
     {
