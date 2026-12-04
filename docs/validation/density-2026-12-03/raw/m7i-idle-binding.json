@@ -105,6 +105,15 @@
           "uplink_mbit_s": null,
           "vm_cgroup_oom_kills": 0
         },
+        "parent_cgroup_io": {
+          "full_psi_pct_p95": 0.366,
+          "limits": {
+            "rbps": "524288000",
+            "riops": "max",
+            "wbps": "524288000",
+            "wiops": "max"
+          }
+        },
         "runner_p95": {},
         "runtime_fd_peak": {
           "paperplanes-node": 182,
@@ -178,6 +187,15 @@
           "sustained_memory_full": false,
           "uplink_mbit_s": null,
           "vm_cgroup_oom_kills": 0
+        },
+        "parent_cgroup_io": {
+          "full_psi_pct_p95": 0.0,
+          "limits": {
+            "rbps": "524288000",
+            "riops": "max",
+            "wbps": "524288000",
+            "wiops": "max"
+          }
         },
         "runner_p95": {
           "busy_pct": 3.008,
@@ -255,6 +273,15 @@
           "sustained_memory_full": false,
           "uplink_mbit_s": null,
           "vm_cgroup_oom_kills": 0
+        },
+        "parent_cgroup_io": {
+          "full_psi_pct_p95": 0.001,
+          "limits": {
+            "rbps": "524288000",
+            "riops": "max",
+            "wbps": "524288000",
+            "wiops": "max"
+          }
         },
         "runner_p95": {},
         "runtime_fd_peak": {
@@ -367,6 +394,15 @@
           "uplink_mbit_s": null,
           "vm_cgroup_oom_kills": 0
         },
+        "parent_cgroup_io": {
+          "full_psi_pct_p95": 0.466,
+          "limits": {
+            "rbps": "524288000",
+            "riops": "max",
+            "wbps": "524288000",
+            "wiops": "max"
+          }
+        },
         "runner_p95": {},
         "runtime_fd_peak": {
           "paperplanes-node": 195,
@@ -440,6 +476,15 @@
           "sustained_memory_full": false,
           "uplink_mbit_s": null,
           "vm_cgroup_oom_kills": 0
+        },
+        "parent_cgroup_io": {
+          "full_psi_pct_p95": 0.0,
+          "limits": {
+            "rbps": "524288000",
+            "riops": "max",
+            "wbps": "524288000",
+            "wiops": "max"
+          }
         },
         "runner_p95": {
           "busy_pct": 2.5,
@@ -517,6 +562,15 @@
           "sustained_memory_full": false,
           "uplink_mbit_s": null,
           "vm_cgroup_oom_kills": 0
+        },
+        "parent_cgroup_io": {
+          "full_psi_pct_p95": 0.015,
+          "limits": {
+            "rbps": "524288000",
+            "riops": "max",
+            "wbps": "524288000",
+            "wiops": "max"
+          }
         },
         "runner_p95": {},
         "runtime_fd_peak": {
