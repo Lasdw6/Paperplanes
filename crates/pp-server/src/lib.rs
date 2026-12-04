@@ -3,7 +3,10 @@
 mod auth;
 mod guest_slots;
 mod hosted;
-pub use hosted::{HostedLifecycle, HostedManagementCredentials, hosted_lifecycle};
+pub use hosted::{
+    DataTrust, HostedDataCredentials, HostedLifecycle, HostedManagementCredentials, HostedOptions,
+    HostedRouters, hosted_lifecycle, hosted_routers,
+};
 pub use runtime::hosted::{HostedEnrollment, HostedProfile};
 mod http_error;
 mod http_timing;

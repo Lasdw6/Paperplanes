@@ -1,3 +1,6 @@
+mod data;
+pub use data::{DataTrust, HostedDataCredentials, HostedOptions, HostedRouters, hosted_routers};
+
 use super::*;
 use axum::routing::put;
 use pp_api::hosted as wire;
@@ -38,26 +41,48 @@ pub fn hosted_lifecycle(
             "hosted management credentials must be distinct",
         ));
     }
+    let state = lifecycle_state(
+        store,
+        profiles,
+        node,
+        max_sandboxes,
+        enrollment,
+        credentials,
+    )?;
+    Ok(HostedLifecycle {
+        standalone: v0_router(state.app.clone(), standalone),
+        management: management_router(state),
+    })
+}
+
+fn lifecycle_state(
+    store: Store,
+    profiles: &[Profile],
+    node: Option<NodeClient>,
+    max_sandboxes: NonZeroU32,
+    enrollment: HostedEnrollment,
+    credentials: HostedManagementCredentials,
+) -> Result<HostedState, RuntimeError> {
     let app = runtime_state(store, profiles, node, max_sandboxes)?;
     app.runtime.pin_hosted(&enrollment)?;
-    let state = HostedState {
-        app: app.clone(),
+    Ok(HostedState {
+        app,
         enrollment: Arc::new(enrollment),
         lifecycle: credentials.lifecycle,
         customer_delete: credentials.customer_delete,
-    };
-    Ok(HostedLifecycle {
-        standalone: v0_router(app, standalone),
-        management: Router::new()
-            .route("/hosted/v1/sandboxes", post(create).patch(patch))
-            .route("/hosted/v1/create-status", post(status))
-            .route("/hosted/v1/sandboxes/get", post(get_sandbox))
-            .route("/hosted/v1/sandboxes/list", post(list))
-            .route("/hosted/v1/sandboxes/delete", post(delete))
-            .route("/hosted/v1/drain", put(drain))
-            .layer(DefaultBodyLimit::max(64 * 1024))
-            .with_state(state),
     })
+}
+
+fn management_router(state: HostedState) -> Router {
+    Router::new()
+        .route("/hosted/v1/sandboxes", post(create).patch(patch))
+        .route("/hosted/v1/create-status", post(status))
+        .route("/hosted/v1/sandboxes/get", post(get_sandbox))
+        .route("/hosted/v1/sandboxes/list", post(list))
+        .route("/hosted/v1/sandboxes/delete", post(delete))
+        .route("/hosted/v1/drain", put(drain))
+        .layer(DefaultBodyLimit::max(64 * 1024))
+        .with_state(state)
 }
 
 struct HostedFailure(StatusCode, &'static str, &'static str);
