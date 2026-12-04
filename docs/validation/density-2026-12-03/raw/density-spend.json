@@ -1,5 +1,5 @@
 {
-  "estimated_at_utc": "2026-12-04T19:41:17.725057+00:00",
+  "estimated_at_utc": "2026-12-04T19:49:04.201678+00:00",
   "excludes": "Public IPv4, surplus CPU credits, internet transfer, tax and account credits",
   "includes": "Metal and runner compute plus gp3 storage and provisioned gp3 performance",
   "pairs": [
