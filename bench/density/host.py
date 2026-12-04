@@ -19,6 +19,7 @@ import time
 CGROUP = Path("/sys/fs/cgroup/paperplanes-vms")
 SERVICES = ("paperplanes-node", "paperplanes-server")
 UUID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
+MIB = 1024 * 1024
 
 
 def read(path):
@@ -98,26 +99,57 @@ def counters(group):
     }
 
 
-def firecracker_state(storage, name):
+def firecracker_request(storage, name, path):
     for record in (storage / "jails").glob(f"*/{name}/vm.json"):
         try:
             jail = Path(json.loads(record.read_text())["root"])
             with socket.socket(socket.AF_UNIX) as handle:
                 handle.settimeout(0.25)
                 handle.connect(str(jail / "api.sock"))
-                handle.sendall(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+                handle.sendall(f"GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n".encode("ascii"))
                 response = http.client.HTTPResponse(handle)
                 response.begin()
                 if response.status == 200:
-                    return json.load(response)["state"]
+                    return json.load(response)
         except (OSError, ValueError, KeyError, http.client.HTTPException):
             continue
     return None
 
 
+def drive_launch_credit(config):
+    # Released runtimes without node diagnostics expose the configured drive
+    # bucket through Firecracker. The base bucket masks small or zero grants.
+    writes = [drive for drive in (config or {}).get("drives", [])
+              if drive.get("drive_id") in ("rootfs", "upper") and drive.get("is_read_only") is False]
+    if len(writes) != 1:
+        return None
+    drive = writes[0]
+    bandwidth = (drive.get("rate_limiter") or {}).get("bandwidth") or {}
+    size, refill = bandwidth.get("size"), bandwidth.get("refill_time")
+    if not isinstance(size, int) or not isinstance(refill, int) or size <= 0 or refill < 100:
+        return None
+    whole_mib = size // MIB
+    exact = refill > 100 and size > 4 * MIB and size % MIB == 0
+    return {"source": "firecracker_vm_config", "drive_id": drive["drive_id"],
+            "grant_mib": whole_mib if exact else None,
+            "grant_upper_bound_mib": whole_mib, "bucket_bytes": size, "refill_ms": refill}
+
+
+def configured_launch_budget(node):
+    def setting(name, value):
+        return int(node["flags"].get("--disk-" + name.lower().replace("_", "-"),
+                   node["disk_env"].get("PP_NODE_DISK_" + name, value)))
+
+    slots = min(setting("ACTIVE_SANDBOXES", 4), 4096)
+    per_sandbox = setting("BURST_CREDIT_MIB", 3072)
+    total_rate = setting("BANDWIDTH_MIB_PER_SEC", 500)
+    return {"capacity_mib": slots * per_sandbox, "refill_mib_per_second": total_rate / slots,
+            "default_sandbox_grant_mib": per_sandbox}
+
+
 def sandboxes(storage, diagnostics):
     result = {}
-    aliases = {item["instance_id"]: item["sandbox_id"] for item in (diagnostics or {}).get("instances", [])}
+    instances = {item["instance_id"]: item for item in (diagnostics or {}).get("instances", [])}
     for group in sorted(CGROUP.iterdir()):
         if not UUID.fullmatch(group.name):
             continue
@@ -128,12 +160,19 @@ def sandboxes(storage, diagnostics):
             if record and "VmRSS" in record:
                 rss.append(record)
         if rss:
-            result[aliases.get(group.name, group.name)] = {
+            state = (firecracker_request(storage, group.name, "/") or {}).get("state")
+            instance = instances.get(group.name, {})
+            result[instance.get("sandbox_id", group.name)] = {
                 **counters(group),
-                "state": firecracker_state(storage, group.name),
+                "state": state,
                 "rss_kib": {k: sum(p.get(k, 0) for p in rss)
                             for k in ("VmRSS", "RssAnon", "RssFile", "RssShmem")},
             }
+            if state == "Running" and not instance.get("internal"):
+                grant = instance.get("disk_credit_mib")
+                result[instance.get("sandbox_id", group.name)]["launch_credits"] = (
+                    {"source": "node_diagnostics", "grant_mib": grant} if grant is not None
+                    else drive_launch_credit(firecracker_request(storage, group.name, "/vm/config")))
     return result
 
 
@@ -148,7 +187,8 @@ def config_for(service):
         name, _, inline = arg.partition("=")
         if name in {"--max-sandboxes", "--sandbox-dir", "--memory-reserve-mib",
                     "--disk-reserve-mib", "--network-pool-size", "--network-setup-concurrency",
-                    "--profiles-dir", "--database"}:
+                    "--profiles-dir", "--database", "--disk-active-sandboxes",
+                    "--disk-burst-credit-mib", "--disk-bandwidth-mib-per-sec"}:
             flags[name] = inline or argv[i + 1]
     with Path(f"/proc/{pid}/exe").open("rb") as binary:
         digest = hashlib.file_digest(binary, "sha256").hexdigest()
@@ -197,6 +237,8 @@ def sample(config, storage, device):
     diagnostics = node_diagnostics()
     return {
         "node_diagnostics": diagnostics,
+        "launch_credits": {"configured": configured_launch_budget(config["paperplanes-node"]),
+                           "node": (diagnostics or {}).get("launch_credits")},
         "monotonic_ms": time.monotonic_ns() // 1_000_000,
         "unix_ms": time.time_ns() // 1_000_000,
         "psi_us": {key: pressure(f"/proc/pressure/{key}") for key in ("cpu", "memory", "io")},

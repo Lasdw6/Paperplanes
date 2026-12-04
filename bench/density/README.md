@@ -65,6 +65,10 @@ Each new cohort starts after the preceding run's owned guests are gone. Cleanup 
 node bench/density/run.mjs --cleanup-run "$RUN_ID" --approve-delete-created
 ```
 
+For a large-tier diagnostic run, add `--large-diagnostics`. `guest.jsonl` records filesystem space, inodes, guest OOM counters and cache directory identities before and after each cycle. It also records both complete typecheck output streams. The runner reads those streams from guest shared memory after measuring the command. The extra probes are outside the install and typecheck timings. Archive this sidecar separately and review it before publication.
+
+`host.jsonl` records the configured launch-credit capacity and refill rate. It includes live node allowance and exact per-instance grants when the installed runtime exposes them. On earlier releases it also reads the configured Firecracker writable-drive bucket. The minimum pacing bucket can mask small grants, so those observations carry an upper bound.
+
 ## Record measured results
 
 | Tier | 1:1 target / knee | 2:1 target / knee | 4:1 target / knee | Highest pass / first fail | Binding resource |
