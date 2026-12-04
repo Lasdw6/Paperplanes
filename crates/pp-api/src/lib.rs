@@ -1,6 +1,7 @@
 //! Paperplanes runtime API v0 wire types.
 
 mod contract;
+pub mod hosted;
 
 pub use contract::openapi;
 use serde::{Deserialize, Serialize};
