@@ -93,11 +93,19 @@ pub struct Lease {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct CustomerIntentClaims {
+    pub iss: String,
+    pub aud: String,
     pub account_id: String,
+    pub host_id: String,
     pub create_nonce: String,
     pub profile_id: String,
+    pub profile_revision: String,
+    pub metadata: BTreeMap<String, String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timeout_seconds: Option<u32>,
     pub operations: Vec<DataOperation>,
     pub client_key_thumbprint: String,
+    pub iat: u64,
     pub exp: u64,
 }
 
@@ -270,12 +278,15 @@ pub struct DrainState {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct DeleteAuthorizationClaims {
+    pub iss: String,
+    pub aud: String,
     pub account_id: String,
     pub host_id: String,
     pub sandbox_id: Uuid,
     pub generation: u64,
     pub operation_id: String,
     pub key_id: String,
+    pub iat: u64,
     pub exp: u64,
 }
 
