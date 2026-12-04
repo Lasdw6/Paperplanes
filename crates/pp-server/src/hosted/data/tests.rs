@@ -51,6 +51,39 @@ fn trust(root: wire::PublicJwk) -> DataTrust {
     }
 }
 
+#[test]
+fn pending_lease_shortening_fences_data_before_the_acknowledgement() {
+    let fixtures: Value = serde_json::from_str(FIXTURES).unwrap();
+    let grant: wire::ContinuationGrant = sample(&fixtures, "ContinuationGrant");
+    let now = EPOCH * 1000;
+    let mut store = Store::in_memory("local").unwrap();
+    seed(&mut store, &fixtures, &grant.target, None, now);
+    let mut sandbox = store.hosted_record(&grant.target).unwrap().unwrap().sandbox;
+    sandbox.revision += 1;
+    sandbox.lease.expires_at = from_ms(now + 1000).unwrap();
+    store
+        .stage_hosted_lease(&pp_store::HostedLeaseChange {
+            sandbox,
+            expires_at_ms: now + 1000,
+            mutation_id: "shorten".into(),
+            fingerprint: [1; 32],
+        })
+        .unwrap();
+    assert_eq!(
+        live_record(&store, &grant.target, now)
+            .unwrap()
+            .expires_at_ms,
+        now + 1000
+    );
+    assert_eq!(
+        live_record(&store, &grant.target, now + 1000)
+            .err()
+            .unwrap()
+            .1,
+        "lease_expired"
+    );
+}
+
 fn seed(store: &mut Store, fixture: &Value, target: &wire::Target, jkt: Option<String>, now: u64) {
     store
         .pin_hosted_enrollment(&target.account_id, &target.host_id, ORIGIN)

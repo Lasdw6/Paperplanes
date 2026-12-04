@@ -9,8 +9,8 @@ use pp_api::NODE_PROTOCOL_VERSION;
 use pp_guest::{Reply as GuestReply, Request as GuestRequest};
 use pp_profile::{Profile, StartMode};
 use pp_vmm::{
-    Capabilities, CreateCheck, CreatePhase, MachineConfig, NodeDiagnostics, Snapshot, Vmm,
-    VmmError, create_clock_us, record_exec_phase,
+    Capabilities, CreateCheck, CreatePhase, LeaseStatus, MachineConfig, NodeDiagnostics, Snapshot,
+    VmLease, Vmm, VmmError, create_clock_us, record_exec_phase, unix_millis,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -56,6 +56,12 @@ pub(crate) enum NodeRequest {
         profile: Box<Profile>,
         expires_at_us: u64,
     },
+    HostedCreate {
+        id: Uuid,
+        profile: Box<Profile>,
+        expires_at_us: u64,
+        lease_seconds: u32,
+    },
     SetPaused {
         id: Uuid,
         paused: bool,
@@ -63,7 +69,11 @@ pub(crate) enum NodeRequest {
     Delete {
         id: Uuid,
     },
-    RetainDisk {
+    SetHostedLease {
+        id: Uuid,
+        lease: VmLease,
+    },
+    HostedLeaseStatus {
         id: Uuid,
     },
     Retire {
@@ -98,6 +108,11 @@ impl NodeRequest {
 #[serde(tag = "result", content = "value", rename_all = "snake_case")]
 pub(crate) enum NodeReply {
     Ok,
+    HostedReady {
+        ready_at_ms: u64,
+    },
+    LeaseUpdated(bool),
+    LeaseStatus(LeaseStatus),
     Capabilities(Capabilities),
     Inventory {
         machines: Vec<Uuid>,
@@ -170,7 +185,9 @@ impl NodeClient {
 
     pub(crate) fn call(&self, request: NodeRequest) -> Result<NodeReply, VmmError> {
         let _rpc = match &request {
-            NodeRequest::Create { id, .. } => Some(CreatePhase::begin(*id, "node_create_rpc")),
+            NodeRequest::Create { id, .. } | NodeRequest::HostedCreate { id, .. } => {
+                Some(CreatePhase::begin(*id, "node_create_rpc"))
+            }
             _ => None,
         };
         let exec_id = request.exec_id();
@@ -360,6 +377,9 @@ async fn handle_node(
     }
     let claim = if let NodeRequest::Create {
         id, expires_at_us, ..
+    }
+    | NodeRequest::HostedCreate {
+        id, expires_at_us, ..
     } = &request.message
     {
         match ClaimGuard::register(&state.creates, *id, *expires_at_us) {
@@ -381,7 +401,7 @@ async fn handle_node(
     let queued = Instant::now();
     let exec_id = request.message.exec_id();
     let create = match &request.message {
-        NodeRequest::Create { id, .. } => Some(*id),
+        NodeRequest::Create { id, .. } | NodeRequest::HostedCreate { id, .. } => Some(*id),
         _ => None,
     };
     let reply = tokio::task::spawn_blocking(move || {
@@ -436,7 +456,17 @@ pub(crate) fn apply(
                 untracked_jails: vmm.untracked_jails()?,
             });
         }
-        NodeRequest::Create { id, profile, .. } => {
+        NodeRequest::Create { .. } | NodeRequest::HostedCreate { .. } => {
+            let (id, profile, lease_seconds) = match request {
+                NodeRequest::Create { id, profile, .. } => (id, profile, None),
+                NodeRequest::HostedCreate {
+                    id,
+                    profile,
+                    lease_seconds,
+                    ..
+                } => (id, profile, Some(lease_seconds)),
+                _ => unreachable!(),
+            };
             check.check()?;
             profile.validate().map_err(driver_error)?;
             let config = MachineConfig {
@@ -461,7 +491,26 @@ pub(crate) fn apply(
                     ));
                 }
             };
-            if let Err(error) = started.and_then(|()| check.check()) {
+            let ready = started.and_then(|()| {
+                check.check()?;
+                let Some(seconds) = lease_seconds else {
+                    return Ok(NodeReply::Ok);
+                };
+                let ready_at_ms = unix_millis()?;
+                let lease = VmLease {
+                    revision: 1,
+                    expires_at_ms: ready_at_ms + u64::from(seconds) * 1000,
+                };
+                if !vmm.set_hosted_lease(id, lease)? {
+                    return Err(VmmError::InvalidState {
+                        id,
+                        operation: "install initial lease",
+                    });
+                }
+                check.check()?;
+                Ok(NodeReply::HostedReady { ready_at_ms })
+            });
+            if let Err(error) = ready {
                 if let Err(cleanup) = vmm.delete(id) {
                     return Err(VmmError::Driver(format!(
                         "{error}; cleanup failed: {cleanup}"
@@ -469,11 +518,17 @@ pub(crate) fn apply(
                 }
                 return Err(error);
             }
+            return ready;
         }
         NodeRequest::SetPaused { id, paused: true } => vmm.pause(id)?,
         NodeRequest::SetPaused { id, paused: false } => vmm.resume(id)?,
         NodeRequest::Delete { id } => vmm.delete(id)?,
-        NodeRequest::RetainDisk { id } => vmm.retain_disk(id)?,
+        NodeRequest::SetHostedLease { id, lease } => {
+            return Ok(NodeReply::LeaseUpdated(vmm.set_hosted_lease(id, lease)?));
+        }
+        NodeRequest::HostedLeaseStatus { id } => {
+            return Ok(NodeReply::LeaseStatus(vmm.hosted_lease_status(id)?));
+        }
         NodeRequest::Retire { id } => vmm.retire(id)?,
         NodeRequest::Guest { id, request } => return Ok(NodeReply::Guest(vmm.guest(id, request)?)),
         NodeRequest::Snapshot { id } => return Ok(NodeReply::Snapshot(vmm.snapshot(id)?)),

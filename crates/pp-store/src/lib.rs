@@ -2,7 +2,9 @@
 
 mod hosted;
 mod hosted_data;
-pub use hosted::{HostedAdmission, HostedLimits, HostedMutation, HostedReceipt, HostedRecord};
+pub use hosted::{
+    HostedAdmission, HostedLeaseChange, HostedLimits, HostedMutation, HostedReceipt, HostedRecord,
+};
 pub use hosted_data::{JournalUpdate, NonceUse, ProofUse};
 
 use pp_api::{
@@ -20,7 +22,7 @@ use std::time::{Duration, Instant};
 use thiserror::Error;
 use uuid::Uuid;
 
-const SCHEMA_VERSION: u32 = 7;
+const SCHEMA_VERSION: u32 = 8;
 const IDEMPOTENCY_TTL_MS: u64 = 24 * 60 * 60 * 1_000;
 const SANDBOX_COLUMNS: &str = "id, profile_id, template_id, node_id,     CASE WHEN dead = 1 THEN 'dead' ELSE state END, labels, created_at_ms";
 const BUSY_TIMEOUT: Duration = Duration::from_secs(3);
@@ -233,7 +235,7 @@ impl Store {
         db.pragma_update(None, "foreign_keys", true)?;
         let version = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
         match version {
-            0..=6 => {
+            0..=7 => {
                 let tx = db.transaction()?;
                 if version == 0 {
                     tx.execute_batch(include_str!("../migrations/0001_initial.sql"))?;
@@ -253,7 +255,26 @@ impl Store {
                 if version < 6 {
                     tx.execute_batch(include_str!("../migrations/0006_hosted.sql"))?;
                 }
-                tx.execute_batch(include_str!("../migrations/0007_hosted_data.sql"))?;
+                // Version 7 can contain either the lifecycle lease journal or the
+                // earlier data journal. Install whichever component is missing.
+                for (table, migration) in [
+                    (
+                        "hosted_lease_changes",
+                        include_str!("../migrations/0007_hosted_leases.sql"),
+                    ),
+                    (
+                        "hosted_data_pins",
+                        include_str!("../migrations/0008_hosted_data.sql"),
+                    ),
+                ] {
+                    let installed: bool = tx.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?1)",
+                        [table], |row| row.get(0),
+                    )?;
+                    if !installed {
+                        tx.execute_batch(migration)?;
+                    }
+                }
                 tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
                 tx.commit()?;
             }

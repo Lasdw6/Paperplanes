@@ -360,6 +360,7 @@ impl Runtime {
         if purge_keys {
             self.purge_keys()?;
         }
+        self.reconcile_hosted_leases()?;
         self.expire_hosted()?;
         let reconciled = self.reconcile_node()?;
         if recovering && reconciled {
@@ -521,10 +522,10 @@ impl Runtime {
             self.cancel_pending_after_cleanup(sandbox.id)
         } else {
             if self.read_store()?.sandbox_is_hosted(sandbox.id)? {
-                self.retire_hosted(sandbox.id)?;
-            } else {
-                self.backend.delete(sandbox.id)?;
+                self.resolve_hosted_lease(sandbox.id)?;
+                return self.observe_hosted_stop(sandbox.id);
             }
+            self.backend.delete(sandbox.id)?;
             self.store()?
                 .mark_sandbox_dead(sandbox.id)
                 .map_err(RuntimeError::from)
@@ -846,6 +847,9 @@ impl Runtime {
         }
         self.ensure_current_node(&sandbox)?;
         self.storage.require_available()?;
+        if self.has_hosted() {
+            self.resolve_hosted_lease(id)?;
+        }
         self.backend.delete(id)?;
         match self.store()?.mark_sandbox_deleted(id) {
             Ok(()) | Err(StoreError::SandboxMissing(_)) => Ok(()),
@@ -934,7 +938,10 @@ impl Runtime {
             Backend::Node(node) => node.create_deadline_us(),
             Backend::Fake(_) => 0,
         };
-        self.start_vm_with_deadline(id, profile, expires_at_us)
+        match self.start_vm_with_deadline(id, profile, expires_at_us, None)? {
+            NodeReply::Ok => Ok(()),
+            _ => Err(VmmError::Driver("unexpected node create response".into()).into()),
+        }
     }
 
     fn start_vm_with_deadline(
@@ -942,14 +949,23 @@ impl Runtime {
         id: Uuid,
         profile: Profile,
         expires_at_us: u64,
-    ) -> Result<(), RuntimeError> {
-        let reply = self.backend.call(NodeRequest::Create {
-            id,
-            profile: Box::new(profile),
-            expires_at_us,
+        lease_seconds: Option<u32>,
+    ) -> Result<NodeReply, RuntimeError> {
+        let profile = Box::new(profile);
+        let reply = self.backend.call(match lease_seconds {
+            Some(lease_seconds) => NodeRequest::HostedCreate {
+                id,
+                profile,
+                expires_at_us,
+                lease_seconds,
+            },
+            None => NodeRequest::Create {
+                id,
+                profile,
+                expires_at_us,
+            },
         })?;
         match reply {
-            NodeReply::Ok => Ok(()),
             NodeReply::HostCapacity { limit, current } => {
                 Err(RuntimeError::Capacity(CapacityDetails {
                     scope: CapacityScope::Host,
@@ -957,7 +973,7 @@ impl Runtime {
                     current,
                 }))
             }
-            _ => Err(VmmError::Driver("unexpected node create response".into()).into()),
+            reply => Ok(reply),
         }
     }
 }

@@ -1,7 +1,9 @@
 use super::*;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use pp_api::hosted as wire;
-use pp_store::{HostedAdmission, HostedLimits, HostedMutation, HostedReceipt, HostedRecord};
+use pp_store::{
+    HostedAdmission, HostedLeaseChange, HostedLimits, HostedMutation, HostedReceipt, HostedRecord,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -233,21 +235,20 @@ impl Runtime {
             }
             Backend::Fake(_) => 0,
         };
-        let launched = self
-            .start_vm_with_deadline(id, profile.clone(), expires_at_us)
-            .and_then(|()| {
-                if Instant::now() >= deadline {
-                    return Err(RuntimeError::Conflict("hosted readiness deadline exceeded"));
-                }
-                self.hosted_node(NodeRequest::RetainDisk { id })
-            });
-        if launched.is_err() || Instant::now() >= deadline {
-            self.backend.delete(id)?;
-            return self.store()?.fail_hosted(id, "readiness_failed")?.ok_or(
-                RuntimeError::Conflict("hosted attempt is no longer pending"),
-            );
-        }
-        let ready_ms = now_ms()?;
+        let ready_ms = match self.start_vm_with_deadline(
+            id,
+            profile.clone(),
+            expires_at_us,
+            Some(lease_seconds),
+        ) {
+            Ok(NodeReply::HostedReady { ready_at_ms }) if Instant::now() < deadline => ready_at_ms,
+            _ => {
+                self.backend.delete(id)?;
+                return self.store()?.fail_hosted(id, "readiness_failed")?.ok_or(
+                    RuntimeError::Conflict("hosted attempt is no longer pending"),
+                );
+            }
+        };
         let max = policy.expect("admitted lease policy").lease.maximum_seconds;
         let expires_at_ms = ready_ms + u64::from(lease_seconds) * 1000;
         let sandbox = wire::Sandbox {
@@ -298,7 +299,7 @@ impl Runtime {
         }
     }
 
-    pub(super) fn retire_hosted(&self, id: Uuid) -> Result<(), RuntimeError> {
+    fn retire_hosted(&self, id: Uuid) -> Result<(), RuntimeError> {
         self.hosted_node(NodeRequest::Retire { id })
     }
 
@@ -321,13 +322,104 @@ impl Runtime {
         let Ok(_guard) = lock.try_lock() else {
             return Ok(());
         };
-        let store = self.store()?;
-        if store.hosted_record(target)?.is_none() || !store.begin_hosted_expiry(id, now_ms()?)? {
+        self.resolve_hosted_lease(id)?;
+        let record = self.read_store()?.hosted_record(target)?;
+        let now = now_ms()?;
+        if !record.is_some_and(|record| {
+            matches!(
+                record.sandbox.state,
+                wire::SandboxState::Running | wire::SandboxState::Expired
+            ) && now >= record.expires_at_ms
+        }) {
             return Ok(());
         }
-        drop(store);
-        self.retire_hosted(id)?;
-        self.store()?.finish_hosted_expiry(id)?;
+        if matches!(self.backend, Backend::Fake(_)) {
+            self.retire_hosted(id)?;
+            self.store()?.finish_hosted_expiry(id)?;
+            return Ok(());
+        }
+        self.observe_hosted_stop(id)
+    }
+
+    pub(super) fn observe_hosted_stop(&self, id: Uuid) -> Result<(), RuntimeError> {
+        use pp_vmm::LeaseStatus;
+        match self.backend.call(NodeRequest::HostedLeaseStatus { id })? {
+            NodeReply::LeaseStatus(LeaseStatus::Live) => Ok(()),
+            NodeReply::LeaseStatus(LeaseStatus::Retired { expired: true, .. }) => {
+                Ok(self.store()?.finish_hosted_expiry(id)?)
+            }
+            NodeReply::LeaseStatus(LeaseStatus::Retired { .. } | LeaseStatus::Missing) => {
+                match self.store()?.mark_sandbox_dead(id) {
+                    Ok(()) | Err(StoreError::SandboxMissing(_)) => Ok(()),
+                    Err(error) => Err(error.into()),
+                }
+            }
+            _ => Err(VmmError::Driver("unexpected hosted lease status".into()).into()),
+        }
+    }
+
+    pub(super) fn reconcile_hosted_leases(&self) -> Result<(), RuntimeError> {
+        if !self.has_hosted() {
+            return Ok(());
+        }
+        let pending = self.read_store()?.pending_hosted_leases()?;
+        for id in pending {
+            let lock = self.sandbox_lock(id)?;
+            let Ok(_guard) = lock.try_lock() else {
+                continue;
+            };
+            if let Err(error) = self.resolve_hosted_lease(id) {
+                self.handle_reconciliation_error(id, error)?;
+            }
+        }
+        Ok(())
+    }
+
+    // The sandbox lock stays held while the durable request crosses to the node.
+    // Leaving the intent on ambiguous failure lets the next API process finish it.
+    pub(super) fn resolve_hosted_lease(&self, id: Uuid) -> Result<(), RuntimeError> {
+        let Some(change) = self.read_store()?.pending_hosted_lease(id)? else {
+            return Ok(());
+        };
+        let Some(mut record) = self.read_store()?.hosted_record(&change.sandbox.target)? else {
+            return Ok(());
+        };
+        let lease = pp_vmm::VmLease {
+            revision: change.sandbox.revision,
+            expires_at_ms: change.expires_at_ms,
+        };
+        let NodeReply::LeaseUpdated(applied) = self
+            .backend
+            .call(NodeRequest::SetHostedLease { id, lease })?
+        else {
+            return Err(VmmError::Driver("unexpected hosted lease update response".into()).into());
+        };
+        let resource = id.to_string();
+        let receipt = mutation(
+            &change.sandbox.target,
+            "patch",
+            &resource,
+            &change.mutation_id,
+            &change.fingerprint,
+        );
+        let outcome = if applied {
+            record.sandbox = change.sandbox.clone();
+            record.expires_at_ms = change.expires_at_ms;
+            if let Some(grant) = &mut record.grant {
+                grant.lease_expires_at = record.sandbox.lease.expires_at.clone();
+            }
+            wire::PatchOutcome::Applied {
+                mutation_id: change.mutation_id.clone(),
+                sandbox: Box::new(change.sandbox.clone()),
+            }
+        } else {
+            wire::PatchOutcome::Rejected {
+                mutation_id: change.mutation_id.clone(),
+                reason: "invalid_state".into(),
+            }
+        };
+        self.store()?
+            .finish_hosted_lease(id, receipt, &outcome, applied.then_some(&record))?;
         Ok(())
     }
 
@@ -352,8 +444,9 @@ impl Runtime {
         let digest = fingerprint(&request)?;
         let lock = self.sandbox_lock(id)?;
         let _guard = lock.lock().map_err(|_| RuntimeError::Poisoned)?;
-        let mut store = self.store()?;
         self.storage.require_available()?;
+        self.resolve_hosted_lease(id)?;
+        let mut store = self.store()?;
         let reject = |reason: &str| wire::PatchOutcome::Rejected {
             mutation_id: request.mutation_id.clone(),
             reason: reason.into(),
@@ -422,6 +515,22 @@ impl Runtime {
         }
         record.sandbox.revision += 1;
         record.sandbox.observed_at = from_ms(now)?;
+        if let Some(expires_at_ms) = expires_at {
+            store.stage_hosted_lease(&HostedLeaseChange {
+                sandbox: record.sandbox,
+                expires_at_ms,
+                mutation_id: request.mutation_id.clone(),
+                fingerprint: digest,
+            })?;
+            drop(store);
+            self.resolve_hosted_lease(id)?;
+            return match self.read_store()?.hosted_receipt(receipt)? {
+                HostedReceipt::Complete(outcome) => Ok(outcome),
+                _ => Err(RuntimeError::Conflict(
+                    "hosted lease update is still pending",
+                )),
+            };
+        }
         let outcome = wire::PatchOutcome::Applied {
             mutation_id: request.mutation_id.clone(),
             sandbox: Box::new(record.sandbox.clone()),
@@ -440,8 +549,9 @@ impl Runtime {
         let digest = fingerprint(&request)?;
         let lock = self.sandbox_lock(id)?;
         let _guard = lock.lock().map_err(|_| RuntimeError::Poisoned)?;
-        let store = self.store()?;
         self.storage.require_available()?;
+        self.resolve_hosted_lease(id)?;
+        let store = self.store()?;
         let reject = |reason: &str| wire::DeleteOutcome::Rejected {
             operation_id: request.operation_id.clone(),
             reason: reason.into(),

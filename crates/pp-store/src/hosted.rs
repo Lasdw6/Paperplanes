@@ -2,7 +2,7 @@ use super::*;
 use pp_api::hosted::{
     Attempt, ContinuationGrant, CreateOutcome, RejectionReason, Sandbox as HostedSandbox, Target,
 };
-use serde::{Serialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 pub enum HostedAdmission {
     Launch,
@@ -14,6 +14,14 @@ pub struct HostedLimits {
     pub max_sandboxes: u32,
     pub disk_mib: u32,
     pub max_disk_mib: u32,
+}
+
+#[derive(Deserialize, Serialize)]
+pub struct HostedLeaseChange {
+    pub sandbox: HostedSandbox,
+    pub expires_at_ms: u64,
+    pub mutation_id: String,
+    pub fingerprint: [u8; 32],
 }
 
 pub struct HostedRecord {
@@ -332,36 +340,49 @@ impl Store {
         }))?.collect::<Result<_, _>>()?)
     }
 
-    /// Fence access before stopping the VM. Capacity stays charged until the node confirms the stop.
-    pub fn begin_hosted_expiry(&self, id: Uuid, now: u64) -> Result<bool, StoreError> {
-        Ok(self.db.execute(
-            "UPDATE hosted_sandboxes SET expiry_pending = 1,
-             summary = CASE WHEN expiry_pending = 1 THEN summary ELSE json_set(summary,
-                '$.state', 'expired', '$.revision', json_extract(summary, '$.revision') + 1) END
-             WHERE runtime_account_id = ?1 AND sandbox_id = ?2 AND expires_at_ms <= ?3
-               AND (json_extract(summary, '$.state') = 'running' OR expiry_pending = 1)",
-            params![
-                self.account_id,
-                id,
-                i64::try_from(now).map_err(|_| StoreError::Timestamp)?
-            ],
-        )? != 0)
-    }
-
     pub fn finish_hosted_expiry(&mut self, id: Uuid) -> Result<(), StoreError> {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute(
-            "UPDATE sandboxes SET dead = 1 WHERE account_id = ?1 AND id = ?2 AND deleted = 0",
+            "UPDATE hosted_sandboxes SET expiry_pending = 0,
+                 summary = CASE WHEN json_extract(summary, '$.state') = 'running' THEN json_set(summary,
+                     '$.state', 'expired', '$.revision', json_extract(summary, '$.revision') + 1) ELSE summary END
+             WHERE runtime_account_id = ?1 AND sandbox_id = ?2",
             params![self.account_id, id],
         )?;
         tx.execute(
-            "UPDATE hosted_sandboxes SET expiry_pending = 0 WHERE runtime_account_id = ?1 AND sandbox_id = ?2",
+            "UPDATE sandboxes SET dead = 1 WHERE account_id = ?1 AND id = ?2 AND deleted = 0",
             params![self.account_id, id],
         )?;
         tx.commit()?;
         Ok(())
+    }
+
+    pub fn stage_hosted_lease(&self, change: &HostedLeaseChange) -> Result<(), StoreError> {
+        let target = &change.sandbox.target;
+        self.db.execute(
+            "INSERT INTO hosted_lease_changes (account_id, host_id, sandbox_id, runtime_account_id, change)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![target.account_id, target.host_id, target.sandbox_id, self.account_id, serde_json::to_string(change)?],
+        )?;
+        Ok(())
+    }
+
+    pub fn pending_hosted_lease(&self, id: Uuid) -> Result<Option<HostedLeaseChange>, StoreError> {
+        Ok(self.db.prepare_cached(
+            "SELECT change FROM hosted_lease_changes WHERE runtime_account_id = ?1 AND sandbox_id = ?2",
+        )?.query_row(params![self.account_id, id], |row| deserialize_column(row, 0)).optional()?)
+    }
+
+    pub fn pending_hosted_leases(&self) -> Result<Vec<Uuid>, StoreError> {
+        Ok(self
+            .db
+            .prepare_cached(
+                "SELECT sandbox_id FROM hosted_lease_changes WHERE runtime_account_id = ?1",
+            )?
+            .query_map(params![self.account_id], |row| row.get(0))?
+            .collect::<Result<_, _>>()?)
     }
 
     pub fn hosted_receipt<T: DeserializeOwned>(
@@ -386,6 +407,26 @@ impl Store {
         mutation: HostedMutation<'_>,
         outcome: &impl Serialize,
         record: Option<&HostedRecord>,
+    ) -> Result<(), StoreError> {
+        self.save_hosted_patch_result(mutation, outcome, record, None)
+    }
+
+    pub fn finish_hosted_lease(
+        &mut self,
+        id: Uuid,
+        mutation: HostedMutation<'_>,
+        outcome: &impl Serialize,
+        record: Option<&HostedRecord>,
+    ) -> Result<(), StoreError> {
+        self.save_hosted_patch_result(mutation, outcome, record, Some(id))
+    }
+
+    fn save_hosted_patch_result(
+        &mut self,
+        mutation: HostedMutation<'_>,
+        outcome: &impl Serialize,
+        record: Option<&HostedRecord>,
+        lease: Option<Uuid>,
     ) -> Result<(), StoreError> {
         let tx = self
             .db
@@ -418,6 +459,10 @@ impl Store {
             )?;
         }
         save_receipt(&tx, mutation, Some(serde_json::to_string(outcome)?))?;
+        if let Some(id) = lease {
+            tx.execute("DELETE FROM hosted_lease_changes WHERE runtime_account_id = ?1 AND sandbox_id = ?2",
+                params![self.account_id, id])?;
+        }
         tx.commit()?;
         Ok(())
     }

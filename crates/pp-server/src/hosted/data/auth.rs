@@ -215,7 +215,12 @@ pub(super) fn live_record(
     target: &wire::Target,
     now: u64,
 ) -> Result<HostedRecord, DataFailure> {
-    let record = store.hosted_record(target)?.ok_or(DataFailure::HIDDEN)?;
+    let mut record = store.hosted_record(target)?.ok_or(DataFailure::HIDDEN)?;
+    // The node may already have applied a shorter lease before the runtime
+    // sees its acknowledgement. Use the earliest cutoff while it is pending.
+    if let Some(change) = store.pending_hosted_lease(target.sandbox_id)? {
+        record.expires_at_ms = record.expires_at_ms.min(change.expires_at_ms);
+    }
     if record.sandbox.state == wire::SandboxState::Expired
         || (now >= record.expires_at_ms && record.sandbox.state == wire::SandboxState::Running)
     {
