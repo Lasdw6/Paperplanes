@@ -72,10 +72,11 @@ counts concentrated near expected saturation. A boundary required two passing an
 outcomes. The candidate counts were 2, 4, 6, 8, 10 and 12, with adjacent counts checked as
 needed. This limited sweep measures an initial capacity boundary.
 
-[Density harness methodology](../../bench/density/README.md)
+[Pinned density methodology](https://github.com/Lasdw6/Paperplanes/blob/1536e214bcde34e26f9110a06fcfb80bfc82208e/bench/density/README.md)
 
 The single-VM workload cycle was 21.785 s at p50. The small-tier criterion allows up to 15%
-workload-cycle regression, alongside the latency and failure criteria. Host pressure counters
+workload-cycle regression. Create latency degrades when its p50 increase exceeds the larger of
+10% or 25 ms and its p95 increase exceeds the larger of 20% or 20 ms. Host pressure counters
 identify possible limiters.
 
 | Trial | VMs | Create p50 (ms) | Create p95 (ms) | Cycle p50 | Result |
