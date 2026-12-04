@@ -29,11 +29,12 @@ export function retryAfterMs(response: Response): number | undefined {
 export class Transport {
   readonly #pool: Pool;
 
-  constructor(readonly origin: string, readonly plane: Plane, ca?: CertificateAuthority) {
+  constructor(readonly origin: string, readonly plane: Plane, ca?: CertificateAuthority, headersTimeout?: number) {
     this.#pool = new Pool(origin, {
       connections: 32,
       pipelining: 1,
       allowH2: true,
+      headersTimeout,
       connect: { ca, rejectUnauthorized: true },
     });
   }

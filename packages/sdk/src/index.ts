@@ -3,9 +3,9 @@ import { setTimeout as delay } from 'node:timers/promises';
 import type { Response } from 'undici';
 import { CreateHandle, CreateRecoveryError } from './create.js';
 import { DpopKey } from './dpop.js';
-import { decodeError, diagnostic, PaperplanesError, safeErrorId, type ErrorDetail, type Redactions } from './errors.js';
+import { decodeError, diagnostic, PaperplanesError, safeErrorId, validWireId, type ErrorDetail, type Redactions } from './errors.js';
 import {
-  RuntimeSandbox, readCredential, validIdentifier, validSandboxId, type DataCredential, type RuntimeBinding,
+  MAX_RUNTIME_EXEC_BUDGET_MS, RuntimeSandbox, readCredential, validIdentifier, validSandboxId, type DataCredential, type RuntimeBinding,
 } from './runtime.js';
 import { Transport, canonicalOrigin, retryAfterMs, type CertificateAuthority } from './transport.js';
 import type {
@@ -48,6 +48,13 @@ export type PatchResult =
 type PendingOperation = { id: string; state: 'pending' | 'reconciling' };
 type SuccessfulOperation = { id: string; state: 'succeeded'; resource_id: string };
 export type Operation = PendingOperation | SuccessfulOperation | { id: string; state: 'failed'; error: ErrorDetail };
+
+interface PollOptions {
+  wait?: number;
+  target?: string;
+  redactions?: Redactions;
+  onCapacityReleased?: () => void;
+}
 
 type ControlRequest = {
   method?: string;
@@ -122,7 +129,8 @@ export class PaperplanesClient {
     if (!(handle instanceof CreateHandle) || handle.baseUrl !== this.#baseUrl.href) {
       throw new TypeError('The create handle belongs to a different control endpoint');
     }
-    const { request: input, idempotencyKey, key, operationId } = handle.snapshot();
+    const { request: input, idempotencyKey, key, operationId, capacityReleased } = handle.snapshot();
+    const knownOperation = capacityReleased === true ? undefined : operationId;
     const signal = this.#signal(options);
     const redactions = [this.#apiKey, idempotencyKey];
     let recovery = handle;
@@ -136,15 +144,21 @@ export class PaperplanesClient {
         beforeSend: () => this.#assertReplay(handle),
       };
       let operation: SuccessfulOperation | undefined;
-      if (operationId) operation = await this.#pollOperation(operationId, signal, 0, undefined, redactions);
+      const poll = (id: string, wait = 0) => this.#pollOperation(id, signal, {
+        wait, redactions,
+        onCapacityReleased: () => {
+          recovery = new CreateHandle({ ...recovery.snapshot(), capacityReleased: true });
+        },
+      });
+      if (knownOperation) operation = await poll(knownOperation);
       let response = await this.#sendCreate(request, handle);
       if (response.status === 202) {
-        const pending = await this.#pending(response, redactions);
-        if (operationId && operationId !== pending) {
+        const pending = await this.#pending(response);
+        if (knownOperation && knownOperation !== pending) {
           throw this.#control.invalid('Create replay changed the operation ID', 202);
         }
-        recovery = new CreateHandle({ ...handle.snapshot(), operationId: pending });
-        operation = await this.#pollOperation(pending, signal, retryAfterMs(response) ?? 1000, undefined, redactions);
+        recovery = new CreateHandle({ ...handle.snapshot(), operationId: pending, capacityReleased: undefined });
+        operation = await poll(pending, retryAfterMs(response) ?? 1000);
         response = await this.#sendCreate(request, handle);
       }
       const { sandbox: value, etag } = await this.#version<Sandbox & { data?: DataCredential & { origin: string } }>(
@@ -268,8 +282,8 @@ export class PaperplanesClient {
     return `sandboxes/${id}`;
   }
 
-  #operationPath(id: string, redactions: Redactions = [this.#apiKey]): string {
-    if (!safeErrorId(id, 'op', redactions)) throw this.#control.invalid('Invalid operation ID');
+  #operationPath(id: string): string {
+    if (!validWireId(id, 'op')) throw this.#control.invalid('Invalid operation ID');
     return `operations/${id}`;
   }
 
@@ -355,9 +369,9 @@ export class PaperplanesClient {
     throw this.#control.invalid('Unexpected operation response');
   }
 
-  async #pending(response: Response, redactions?: Redactions): Promise<string> {
+  async #pending(response: Response): Promise<string> {
     const pending = await this.#control.json<PendingOperation>(response);
-    const path = this.#operationPath(pending?.id, redactions);
+    const path = this.#operationPath(pending?.id);
     if (response.headers.get('location') !== `/v1/${path}` ||
         (pending.state !== 'pending' && pending.state !== 'reconciling')) {
       throw this.#control.invalid('Unexpected pending operation response', 202);
@@ -366,20 +380,24 @@ export class PaperplanesClient {
   }
 
   async #poll(response: Response, signal: AbortSignal, target: string): Promise<SuccessfulOperation> {
-    return this.#pollOperation(await this.#pending(response), signal, retryAfterMs(response) ?? 1000, target);
+    return this.#pollOperation(await this.#pending(response), signal, { wait: retryAfterMs(response) ?? 1000, target });
   }
 
   async #pollOperation(
-    id: string, signal: AbortSignal, wait = 0, target?: string, redactions: Redactions = [this.#apiKey],
+    id: string, signal: AbortSignal, { wait = 0, target, redactions = [this.#apiKey], onCapacityReleased }: PollOptions,
   ): Promise<SuccessfulOperation> {
-    const path = this.#operationPath(id, redactions);
+    const path = this.#operationPath(id);
     for (;;) {
       if (wait) await delay(wait, undefined, { signal });
       const response = await this.#send(path, { signal });
       const operation = await this.#operation(response, id, redactions);
       if (operation.state === 'failed') {
         const { code, message, request_id, details } = operation.error;
-        throw new PaperplanesError(code, message, { plane: 'control', requestId: request_id, details, operationId: id });
+        if (code === 'capacity_exhausted') onCapacityReleased?.();
+        throw new PaperplanesError(code, message, {
+          plane: 'control', requestId: request_id, details,
+          operationId: safeErrorId(id, 'op', redactions) ? id : undefined,
+        });
       }
       if (operation.state === 'succeeded') {
         if (target && operation.resource_id !== target) {
@@ -398,7 +416,7 @@ export class PaperplanesClient {
     if (!settings) throw this.#control.invalid('Runtime origin is outside the customer-pinned origins');
     let transport = this.#data.get(origin);
     if (!transport) {
-      transport = new Transport(origin, 'data', settings.ca);
+      transport = new Transport(origin, 'data', settings.ca, MAX_RUNTIME_EXEC_BUDGET_MS);
       this.#data.set(origin, transport);
     }
     return transport;

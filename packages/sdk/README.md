@@ -77,7 +77,9 @@ fresh signal if the previous request timed out or was cancelled. Use the same
 account-key lineage and control endpoint. The SDK records the account locator
 from the account key and allows replay for 24 hours from handle preparation.
 When the operation ID is known, the SDK checks that operation before replaying
-the create. Treat the handle and its snapshot as credentials.
+the create. If the operation reports that capacity was exhausted, an explicit
+resume can retry the same request within the original replay window. Treat the
+handle and its snapshot as credentials.
 
 An expired handle or one from a different account fails before replay.
 Use the original account to look up the known operation with `getOperation()`
@@ -106,8 +108,9 @@ API failures throw `PaperplanesError` with a stable `code` and available
 request ID, HTTP status, retry interval, or operation ID under `options`.
 The SDK uses its own messages and limits the fields it copies from API errors.
 Keep the create handle and its snapshot out of logs.
-Guest exit codes are returned in the exec result. The runtime supports bounded
-commands and files up to 1 MiB at absolute guest paths.
+Guest exit codes are returned in the exec result. The runtime supports command
+timeouts up to five minutes, subject to the lease and credential expiry. File
+transfers support up to 1 MiB at absolute guest paths.
 
 ## ComputeSDK
 
@@ -156,13 +159,15 @@ try {
 If ComputeSDK create returns a `CreateRecoveryError`, resume the same create with
 `compute.instances.create({ paperplanesCreate: error.handle })`. The referenced
 handle supplies the original profile, metadata, lease, idempotency key, and DPoP
-binding.
+binding. Cancellation after dispatch can return this recovery error because
+the control API may have accepted the request.
 
 ComputeSDK get and list can inspect sandboxes visible to the account key.
 Commands and file access require the original runtime binding. It is
 available automatically for sandboxes created with the same client and can
 be reopened with `openRuntime` after restart. Port URLs and previews are
-unsupported in this release.
+unsupported in this release. Directory listings that exceed the runtime's
+128 KiB output cap return an incomplete-listing error.
 
 ## Development
 

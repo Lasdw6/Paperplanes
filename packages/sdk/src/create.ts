@@ -12,6 +12,8 @@ export interface CreateHandleState {
   request: CreateSandbox;
   key?: DpopKey;
   operationId?: string;
+  /** The operation definitively released the reservation due to exhausted capacity. */
+  capacityReleased?: boolean;
 }
 
 /** The exact request and binding needed to resume a logical create. */
@@ -19,8 +21,10 @@ export class CreateHandle {
   readonly #state: Omit<CreateHandleState, 'request'>;
   readonly #request: string;
 
-  constructor({ request, baseUrl, accountLocator, preparedAt, idempotencyKey, key, operationId }: CreateHandleState) {
-    this.#state = { baseUrl, accountLocator, preparedAt, idempotencyKey, key, operationId };
+  constructor({
+    request, baseUrl, accountLocator, preparedAt, idempotencyKey, key, operationId, capacityReleased,
+  }: CreateHandleState) {
+    this.#state = { baseUrl, accountLocator, preparedAt, idempotencyKey, key, operationId, capacityReleased };
     this.#request = JSON.stringify(request);
   }
 

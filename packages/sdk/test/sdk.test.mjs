@@ -626,6 +626,9 @@ test('only safe UUID IDs survive HTTP and operation errors', async t => {
     if (req.url === createPath) {
       return json(res, 200, { ...pending, state: 'failed', error: { ...expected, request_id: polledRequest } });
     }
+    if (req.url === `/v1/operations/${echoedOp}`) {
+      return json(res, 200, { id: echoedOp, state: 'failed', error: expected });
+    }
     const { profile_id } = await jsonBody(req);
     const key = req.headers['idempotency-key'];
     if (profile_id === 'echo-request') {
@@ -655,11 +658,11 @@ test('only safe UUID IDs survive HTTP and operation errors', async t => {
     apiKey: bearer, baseUrl: control.url + '/v1', allowInsecureLoopback: true,
   });
   t.after(() => client.close());
-  const safe = (code, redacted, operationId) => error => {
+  const safe = (code, redacted, operationId, retainedOperation = operationId) => error => {
     assert.equal(error.code, code);
     assert.equal(error.options.requestId, undefined);
     assert.equal(error.options.operationId, operationId);
-    assert.equal(error.handle.operationId, operationId);
+    assert.equal(error.handle.operationId, retainedOperation);
     for (const secret of [bearer, redacted]) {
       assert(!inspect(error, { showHidden: true }).includes(secret));
       assert(!JSON.stringify(error).includes(secret));
@@ -669,7 +672,7 @@ test('only safe UUID IDs survive HTTP and operation errors', async t => {
   await assert.rejects(client.createSandbox({ profile_id: 'echo-request' }, { idempotencyKey: echoedRequest }),
     safe('service_unavailable', echoedRequest));
   await assert.rejects(client.createSandbox({ profile_id: 'echo-operation' }, { idempotencyKey: echoedOp }),
-    safe('unexpected_response', echoedOp));
+    safe('service_unavailable', echoedOp, undefined, echoedOp));
   await assert.rejects(client.createSandbox({ profile_id: 'polling-error' }, { idempotencyKey: polledRequest }),
     safe('service_unavailable', polledRequest, pending.id));
   await assert.rejects(client.createSandbox({ profile_id: 'malformed-request' }), safe('service_unavailable', 'req_canary'));
@@ -741,4 +744,203 @@ test('IPv6 runtime signs the enrolled authority while each caller can cancel its
   release.resolve();
   assert.equal((await remaining).stdout, 'ipv6');
   assert.deepEqual([challenges, sessions, commands], [1, 1, 1]);
+});
+
+test('ComputeSDK cancellation after dispatch returns the original create handle', async t => {
+  const cancelled = new AbortController();
+  const signer = keyPair();
+  const seen = new Set();
+  const posts = [];
+  const control = await listen(t, async (req, res) => {
+    assert.equal(req.method, 'POST');
+    const jkt = proof(req, control.url + req.url, seen);
+    const body = await jsonBody(req);
+    assert.equal(body.access.key_thumbprint, jkt);
+    posts.push({ body, idempotencyKey: req.headers['idempotency-key'] });
+    if (posts.length === 1) {
+      cancelled.abort();
+      return req.socket.destroy();
+    }
+    const data = {
+      origin: sandbox.data_origin,
+      ...credential(signer.privateKey, { typ: 'pp-bootstrap+jwt', alg: 'ES256', kid: 'fixture' }, {
+        sub: id, cnf: { jkt }, grant_id: 'grant-1',
+      }),
+    };
+    return json(res, 201, { ...sandbox, data }, { ETag: '"1"' });
+  });
+  const client = new PaperplanesClient({
+    allowInsecureLoopback: true, baseUrl: control.url + '/v1', apiKey: accountKey('cancel'),
+    runtimeOrigins: { [sandbox.data_origin]: {} },
+  });
+  t.after(() => client.close());
+  const compute = paperplanes({ client, profileId: 'agent' });
+  const early = new AbortController();
+  early.abort();
+  await assert.rejects(compute.instances.create({ signal: early.signal }), { name: 'AbortError' });
+  assert.equal(posts.length, 0);
+
+  let handle;
+  await assert.rejects(compute.instances.create({ signal: cancelled.signal }), error => {
+    assert(error instanceof CreateRecoveryError);
+    assert.equal(error.options.transport, 'aborted');
+    handle = error.handle;
+    assert.equal(handle.idempotencyKey, posts[0].idempotencyKey);
+    assert.equal(handle.key.thumbprint, posts[0].body.access.key_thumbprint);
+    return true;
+  });
+  const created = await compute.instances.create({ paperplanesCreate: handle });
+  assert.equal(created.instanceId, id);
+  assert.deepEqual(posts, [posts[0], posts[0]]);
+});
+
+test('a short idempotency key does not invalidate operation routing', async t => {
+  const operationId = 'op_a0000000-0000-4000-8000-000000000001';
+  const location = `/v1/operations/${operationId}`;
+  let posts = 0;
+  let polls = 0;
+  const control = await listen(t, async (req, res) => {
+    if (req.method === 'GET') {
+      assert.equal(req.url, location);
+      ++polls;
+      return json(res, 200, { ...complete, id: operationId });
+    }
+    assert.equal(req.headers['idempotency-key'], 'a');
+    await jsonBody(req);
+    if (++posts === 1) return json(res, 202, { ...pending, id: operationId }, { Location: location, 'Retry-After': '1' });
+    return json(res, 201, sandbox, { ETag: '"1"' });
+  });
+  const client = new PaperplanesClient({
+    allowInsecureLoopback: true, baseUrl: control.url + '/v1', apiKey: accountKey('routing'),
+  });
+  t.after(() => client.close());
+  assert.equal((await client.createSandbox({ profile_id: 'agent' }, { idempotencyKey: 'a' })).sandbox.id, id);
+  assert.deepEqual([posts, polls], [2, 1]);
+});
+
+test('resuming released capacity posts the original create and accepts its new operation', async t => {
+  const nextId = 'op_40000000-0000-4000-8000-000000000001';
+  const nextPath = `/v1/operations/${nextId}`;
+  const signer = keyPair();
+  const seen = new Set();
+  const posts = [];
+  const polls = [];
+  const control = await listen(t, async (req, res) => {
+    if (req.method === 'GET') {
+      polls.push(req.url);
+      if (req.url === createPath) {
+        return json(res, 200, {
+          id: pending.id, state: 'failed',
+          error: { code: 'capacity_exhausted', message: 'No capacity', request_id: fixture.revisionMismatch.error.request_id },
+        });
+      }
+      assert.equal(req.url, nextPath);
+      return json(res, 200, { ...complete, id: nextId });
+    }
+    const jkt = proof(req, control.url + req.url, seen);
+    const body = await jsonBody(req);
+    assert.equal(body.access.key_thumbprint, jkt);
+    posts.push({ body, idempotencyKey: req.headers['idempotency-key'] });
+    if (posts.length === 1) return json(res, 202, pending, { Location: createPath, 'Retry-After': '1' });
+    if (posts.length === 2) {
+      return json(res, 202, { ...pending, id: nextId }, { Location: nextPath, 'Retry-After': '1' });
+    }
+    const data = {
+      origin: sandbox.data_origin,
+      ...credential(signer.privateKey, { typ: 'pp-bootstrap+jwt', alg: 'ES256', kid: 'fixture' }, {
+        sub: id, cnf: { jkt }, grant_id: 'grant-1',
+      }),
+    };
+    return json(res, 201, { ...sandbox, data }, { ETag: '"1"' });
+  });
+  const client = new PaperplanesClient({
+    allowInsecureLoopback: true, baseUrl: control.url + '/v1', apiKey: accountKey('capacity'),
+    runtimeOrigins: { [sandbox.data_origin]: {} },
+  });
+  t.after(() => client.close());
+  const handle = await client.prepareCreate({ profile_id: 'agent', access: { operations: ['exec'] } });
+  let released;
+  await assert.rejects(client.resumeCreate(handle), error => {
+    assert(error instanceof CreateRecoveryError);
+    assert.equal(error.code, 'capacity_exhausted');
+    released = new CreateHandle(error.handle.snapshot());
+    assert.equal(released.operationId, pending.id);
+    assert.equal(released.replayDeadline, handle.replayDeadline);
+    return true;
+  });
+  const expired = new CreateHandle({ ...released.snapshot(), preparedAt: Date.now() - 24 * 60 * 60 * 1000 });
+  await assert.rejects(client.resumeCreate(expired), { code: 'create_replay_expired' });
+  assert.equal((await client.resumeCreate(released)).sandbox.id, id);
+  assert.deepEqual(posts, [posts[0], posts[0], posts[0]]);
+  assert.deepEqual(polls, [createPath, nextPath]);
+});
+
+test('long exec budgets include renewal and response time and remain cancellable', async t => {
+  const original = AbortSignal.timeout;
+  const budgets = [];
+  t.mock.method(AbortSignal, 'timeout', ms => {
+    budgets.push(ms);
+    return original(ms);
+  });
+  const key = await DpopKey.generate();
+  const signer = keyPair();
+  const client = new PaperplanesClient({
+    apiKey: accountKey('long-exec'), runtimeOrigins: { [sandbox.data_origin]: {} },
+  });
+  t.after(() => client.close());
+  const runtime = client.openRuntime({ id, origin: sandbox.data_origin, grantId: 'grant-1', key });
+  const dispatched = Promise.withResolvers();
+  t.mock.method(Transport.prototype, 'send', async (url, init) => {
+    if (url.pathname.endsWith('/session-challenges')) {
+      return new Response(JSON.stringify({ nonce: 'fixture-nonce', expires_at: new Date(Date.now() + 60_000).toISOString() }), {
+        headers: { 'DPoP-Nonce': 'fixture-nonce' },
+      });
+    }
+    if (url.pathname.endsWith('/sessions')) {
+      return new Response(JSON.stringify(credential(signer.privateKey, { alg: 'ES256' }, {
+        sub: id, cnf: { jkt: key.thumbprint }, grant_id: 'grant-1',
+      }, 300)));
+    }
+    const { timeout_ms } = JSON.parse(init.body);
+    if (timeout_ms === 120_000) return new Response(JSON.stringify({ exit_code: 0, stdout: 'done', stderr: '' }));
+    assert.equal(timeout_ms, 400_000);
+    return new Promise((_, reject) => {
+      init.signal.addEventListener('abort', () => reject(init.signal.reason), { once: true });
+      dispatched.resolve();
+    });
+  });
+  assert.equal((await runtime.exec({ argv: ['fixture'], timeout_ms: 120_000 })).stdout, 'done');
+  assert.deepEqual(budgets, [180_000, 30_000]);
+
+  const cancel = new AbortController();
+  const failure = assert.rejects(runtime.exec({ argv: ['cancel'], timeout_ms: 400_000 }, { signal: cancel.signal }), { name: 'AbortError' });
+  await dispatched.promise;
+  cancel.abort();
+  await failure;
+  assert.deepEqual(budgets, [180_000, 30_000, 360_000, 30_000]);
+});
+
+test('ComputeSDK readdir rejects a clipped listing and accepts complete listings', async t => {
+  const client = new PaperplanesClient({ apiKey: accountKey('listing') });
+  t.after(() => client.close());
+  t.mock.method(client, 'getSandbox', async () => ({ sandbox, etag: '"1"' }));
+  const marker = '\0\0';
+  const small = 'file.txt\0f\0folder\0d\0' + marker;
+  const full = Array.from({ length: 3000 }, (_, i) => `entry-${i}-${'x'.repeat(55)}\0f\0`).join('') + marker;
+  const clipped = Buffer.from(full).subarray(0, 128 * 1024).toString('utf8');
+  const outputs = [marker, small, clipped];
+  t.mock.method(client, 'runtimeFor', () => ({
+    exec: async ({ argv }) => {
+      assert.deepEqual(argv.slice(0, 2), ['/bin/sh', '-c']);
+      assert(argv[2].includes("&& printf '\\000\\000'"));
+      assert.equal(argv[4], '/tmp/fixture directory');
+      return { exit_code: 0, stdout: outputs.shift(), stderr: '' };
+    },
+  }));
+  const instance = await paperplanes({ client, profileId: 'agent' }).instances.getById(id);
+  assert.deepEqual(await instance.filesystem.readdir('/tmp/fixture directory'), []);
+  assert.deepEqual(await instance.filesystem.readdir('/tmp/fixture directory'), [
+    { name: 'file.txt', type: 'file' }, { name: 'folder', type: 'directory' },
+  ]);
+  await assert.rejects(instance.filesystem.readdir('/tmp/fixture directory'), /directory listing is incomplete/);
 });

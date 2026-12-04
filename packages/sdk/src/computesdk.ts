@@ -18,6 +18,7 @@ interface Instance {
   id: string;
 }
 
+const createSignal = Symbol('Paperplanes create signal');
 const defaultOperations = ['exec', 'files:read', 'files:write'] as const;
 const instance = (client: PaperplanesClient, id: string) => ({ instance: { client, id }, instanceId: id });
 
@@ -38,17 +39,19 @@ async function filesystemCommand(sandbox: Instance, argv: string[]): Promise<str
   return result.stdout;
 }
 
-export const paperplanes = defineProvider<Instance, PaperplanesProviderConfig>({
+const definePaperplanes = defineProvider<Instance, PaperplanesProviderConfig>({
   name: 'paperplanes',
   methods: {
     instances: {
       create: async (config, options) => {
+        const signal = (options as { [createSignal]?: AbortSignal } | undefined)?.[createSignal];
+        signal?.throwIfAborted();
         if (options?.image !== undefined) {
           throw new Error('Map the requested ComputeSDK image to an enrolled Paperplanes profile using templateId');
         }
         if (options?.paperplanesCreate !== undefined) {
           if (!(options.paperplanesCreate instanceof CreateHandle)) throw new TypeError('Expected a Paperplanes create handle');
-          const { sandbox } = await config.client.resumeCreate(options.paperplanesCreate, { signal: options.signal });
+          const { sandbox } = await config.client.resumeCreate(options.paperplanesCreate, { signal });
           return instance(config.client, sandbox.id);
         }
         if (options?.snapshotId !== undefined || options?.envs !== undefined ||
@@ -70,7 +73,7 @@ export const paperplanes = defineProvider<Instance, PaperplanesProviderConfig>({
           ...(options?.metadata !== undefined ? { metadata: options.metadata } : {}),
           ...(config.region ? { placement: { region: config.region } } : {}),
           access: { operations: config.dataOperations ?? defaultOperations },
-        }, { signal: options?.signal });
+        }, { signal });
         return instance(config.client, sandbox.id);
       },
       getById: async ({ client }, id) => {
@@ -148,12 +151,22 @@ export const paperplanes = defineProvider<Instance, PaperplanesProviderConfig>({
           return result.exit_code === 0;
         },
         readdir: async (sandbox, path) => {
+          // Two NULs cannot appear in a sequence of non-empty name and type pairs.
+          // A clipped response therefore cannot look like a complete listing.
           const output = await filesystemCommand(sandbox, [
-            '/usr/bin/find', absolute(path), '-mindepth', '1', '-maxdepth', '1', '-printf', '%f\\0%y\\0',
+            '/bin/sh', '-c',
+            '/usr/bin/find "$1" -mindepth 1 -maxdepth 1 -printf \'%f\\0%y\\0\' && printf \'\\000\\000\'',
+            'paperplanes', absolute(path),
           ]);
-          const entries = output.split('\0');
+          if (!output.endsWith('\0\0')) throw new Error('Paperplanes directory listing is incomplete');
+          const records = output.slice(0, -2);
+          if (!records) return [];
+          const entries = records.split('\0');
+          if (entries.pop() !== '' || entries.length % 2 !== 0) {
+            throw new Error('Paperplanes directory listing is incomplete');
+          }
           const files = [];
-          for (let i = 0; i + 1 < entries.length - 1; i += 2) {
+          for (let i = 0; i < entries.length; i += 2) {
             files.push({ name: entries[i], type: entries[i + 1] === 'd' ? 'directory' as const : 'file' as const });
           }
           return files;
@@ -162,3 +175,18 @@ export const paperplanes = defineProvider<Instance, PaperplanesProviderConfig>({
     },
   },
 });
+
+export function paperplanes(config: PaperplanesProviderConfig): ReturnType<typeof definePaperplanes> {
+  const provider = definePaperplanes(config);
+  const create = provider.instances.create.bind(provider.instances);
+  // ComputeSDK races its public signal against create and can discard the
+  // recovery handle. Let the SDK own cancellation while retaining provider wrapping.
+  provider.instances.create = async options => {
+    if (!options?.signal) return create(options);
+    const { signal, ...request } = options;
+    signal.throwIfAborted();
+    const forwarded = { ...request, [createSignal]: signal };
+    return create(forwarded);
+  };
+  return provider;
+}

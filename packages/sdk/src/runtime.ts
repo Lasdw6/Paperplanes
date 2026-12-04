@@ -17,6 +17,13 @@ export interface DataCredential {
   expires_at: string;
 }
 
+// Keep the guest timeouts in sync with pp-guest's exec_timeout.
+const DEFAULT_GUEST_EXEC_MS = 30_000;
+const MAX_GUEST_EXEC_MS = 300_000;
+const RENEWAL_BUDGET_MS = 30_000;
+const RESPONSE_BUDGET_MS = 30_000;
+export const MAX_RUNTIME_EXEC_BUDGET_MS = MAX_GUEST_EXEC_MS + RENEWAL_BUDGET_MS + RESPONSE_BUDGET_MS;
+
 type Token = { value: string; expires: number; renewAt: number };
 
 export function validSandboxId(id: string): boolean {
@@ -73,7 +80,10 @@ export class RuntimeSandbox {
   }
 
   exec(request: ExecRequest, options?: RequestOptions): Promise<ExecResult> {
-    return this.#request('POST', 'exec', undefined, JSON.stringify(request), 'application/json', options)
+    const requested = request.timeout_ms;
+    const guestTimeoutMs = requested !== undefined && Number.isInteger(requested) && requested > 0
+      ? Math.min(requested, MAX_GUEST_EXEC_MS) : DEFAULT_GUEST_EXEC_MS;
+    return this.#request('POST', 'exec', undefined, JSON.stringify(request), 'application/json', options, guestTimeoutMs)
       .then(response => this.#transport.json<ExecResult>(response));
   }
 
@@ -111,7 +121,7 @@ export class RuntimeSandbox {
   }
 
   async #renewOnce(): Promise<Token> {
-    const signal = AbortSignal.timeout(30_000);
+    const signal = AbortSignal.timeout(RENEWAL_BUDGET_MS);
     const body = JSON.stringify({ grant_id: this.#binding.grantId });
     const challenge = await this.#transport.send(this.#url('session-challenges'), {
       method: 'POST', headers: { 'Content-Type': 'application/json' }, body, signal,
@@ -142,11 +152,14 @@ export class RuntimeSandbox {
 
   async #request(
     method: string, route: string, path: string | undefined, body: string | Buffer | undefined,
-    contentType: string | undefined, options?: RequestOptions,
+    contentType: string | undefined, options?: RequestOptions, guestTimeoutMs = 0,
   ): Promise<Response> {
-    const signal = options?.signal ?? AbortSignal.timeout(60_000);
+    const deadline = AbortSignal.timeout(guestTimeoutMs + RENEWAL_BUDGET_MS + RESPONSE_BUDGET_MS);
+    const signal = options?.signal ? AbortSignal.any([deadline, options.signal]) : deadline;
     signal.throwIfAborted();
-    const token = this.#token && Date.now() < this.#token.renewAt ? this.#token : await this.#renew(signal);
+    const now = Date.now();
+    const token = this.#token && now < this.#token.renewAt && now + guestTimeoutMs <= this.#token.expires
+      ? this.#token : await this.#renew(signal);
     const url = this.#url(route);
     if (path !== undefined) url.searchParams.set('path', path);
     let nonce: string | undefined;
