@@ -5,6 +5,7 @@ mod network;
 mod reaper;
 mod rootfs;
 mod socket;
+mod storage_command;
 mod warm;
 
 use self::{
@@ -52,6 +53,7 @@ use uuid::Uuid;
 
 pub use host::DiskBudget;
 pub use reaper::ExitReaper;
+use storage_command::run as run_storage_command;
 
 const MAX_SLOTS: u16 = 4096;
 pub const MAX_NETWORK_POOL_SIZE: u16 = 256;
@@ -329,7 +331,9 @@ impl Firecracker {
         snapshot: Option<SnapshotFiles<'_>>,
         internal: bool,
         cold_warm_profile: Option<&str>,
+        check: CreateCheck<'_>,
     ) -> Result<Arc<Machine>, VmmError> {
+        check.check()?;
         let admission = CreatePhase::begin(id, "host_admit");
         for check in &config.readiness {
             if !matches!(check, ReadinessCheck::GuestAgent { .. }) {
@@ -463,7 +467,7 @@ impl Firecracker {
         }
         self.network_pool.commit(prepared);
         let staging = CreatePhase::begin(id, "disk_stage");
-        let result = machine.stage(snapshot, &self.verified_bases);
+        let result = machine.stage(snapshot, &self.verified_bases, check);
         drop(staging);
         if let Ok(copy_on_write) = result {
             let promised = if copy_on_write { disk_budget } else { 0 };
@@ -738,7 +742,13 @@ impl Firecracker {
         root_dir.set_permissions(fs::Permissions::from_mode(0o711))
     }
 
-    fn verify_snapshot(&self, dir: &Path, snapshot: &Snapshot) -> Result<SnapshotRecord, VmmError> {
+    fn verify_snapshot(
+        &self,
+        dir: &Path,
+        snapshot: &Snapshot,
+        check: CreateCheck<'_>,
+    ) -> Result<SnapshotRecord, VmmError> {
+        check.check()?;
         if snapshot.metadata != self.metadata {
             return Err(VmmError::IncompatibleSnapshot(snapshot.id));
         }
@@ -759,6 +769,7 @@ impl Firecracker {
                 .open(
                     &dir.join(rootfs::base_name(digest).map_err(driver_error)?),
                     digest,
+                    check,
                 )
                 .map_err(driver_error)?;
         }
@@ -882,7 +893,17 @@ impl Vmm for Firecracker {
     }
 
     fn create(&self, id: Uuid, config: &MachineConfig) -> Result<(), VmmError> {
-        self.allocate(id, config, None, false, None).map(drop)
+        self.create_checked(id, config, CreateCheck::default())
+    }
+
+    fn create_checked(
+        &self,
+        id: Uuid,
+        config: &MachineConfig,
+        check: CreateCheck<'_>,
+    ) -> Result<(), VmmError> {
+        self.allocate(id, config, None, false, None, check)
+            .map(drop)
     }
 
     fn start(&self, id: Uuid) -> Result<(), VmmError> {
@@ -960,7 +981,7 @@ impl Vmm for Firecracker {
 
     fn restore(&self, id: Uuid, snapshot: &Snapshot) -> Result<(), VmmError> {
         let dir = self.snapshots.join(snapshot.id.to_string());
-        let record = self.verify_snapshot(&dir, snapshot)?;
+        let record = self.verify_snapshot(&dir, snapshot, CreateCheck::default())?;
         self.restore_at(
             id,
             &record.config,
@@ -1243,6 +1264,7 @@ impl Firecracker {
         let result = machine
             .make_snapshot(&dir, &self.verified_bases, check)
             .and_then(|()| {
+                check.check().map_err(io::Error::other)?;
                 write_json(
                     &dir.join("snapshot.json"),
                     &SnapshotRecord {
@@ -1268,7 +1290,7 @@ impl Firecracker {
         internal: bool,
         check: CreateCheck<'_>,
     ) -> Result<Arc<Machine>, VmmError> {
-        let machine = self.allocate(id, config, Some(files), internal, None)?;
+        let machine = self.allocate(id, config, Some(files), internal, None, check)?;
         let lifecycle = machine.lifecycle.lock().map_err(lock_error)?;
         let result = (|| -> io::Result<()> {
             self.spawn(&machine, check)?;
@@ -1426,7 +1448,9 @@ impl Machine {
         &self,
         snapshot: Option<SnapshotFiles<'_>>,
         bases: &rootfs::VerifiedBases,
+        check: CreateCheck<'_>,
     ) -> io::Result<bool> {
+        check.check().map_err(io::Error::other)?;
         let root = self.root();
         fs::create_dir_all(root.join("run"))?;
         let run = File::open(root.join("run"))?;
@@ -1438,18 +1462,21 @@ impl Machine {
             snapshot.map(SnapshotFiles::directory),
             self.uid(),
             bases,
+            check,
         )?;
         stage_kernel(
             Path::new(&self.record.config.image.kernel_ref),
             &root.join(KERNEL),
+            check,
         )?;
         if let Some(files) = snapshot {
             for name in [MEMORY, VM_STATE] {
+                check.check().map_err(io::Error::other)?;
                 let source = files.directory().join(name);
                 let destination = root.join(name);
                 match files {
                     SnapshotFiles::Manual(..) => {
-                        clone_file(&source, &destination)?;
+                        copy_file(&source, &destination, "--reflink=auto", check)?;
                         fs::set_permissions(&destination, fs::Permissions::from_mode(0o444))?;
                     }
                     // Private mappings share clean pages from the root-owned inode.
@@ -1457,6 +1484,7 @@ impl Machine {
                 }
             }
         }
+        check.check().map_err(io::Error::other)?;
         Ok(cloned)
     }
 
@@ -1734,6 +1762,7 @@ impl Machine {
                 self.record.config.image.rootfs_sha256.as_deref(),
                 mode,
                 bases,
+                check,
             )
         })();
         if result.is_err() {
@@ -1900,7 +1929,8 @@ fn resolve_asset(directory: &Path, name: &str, extension: &str) -> io::Result<Pa
     Ok(path)
 }
 
-fn stage_kernel(from: &Path, to: &Path) -> io::Result<()> {
+fn stage_kernel(from: &Path, to: &Path, check: CreateCheck<'_>) -> io::Result<()> {
+    check.check().map_err(io::Error::other)?;
     let source = File::open(from)?;
     let target = OpenOptions::new()
         .write(true)
@@ -1908,25 +1938,19 @@ fn stage_kernel(from: &Path, to: &Path) -> io::Result<()> {
         .mode(0o600)
         .open(to)?;
     if !host::reflink(&source, &target)? {
-        // The kernel is a regular image, and copy can use copy_file_range
-        // where available. Keep separate inodes for each jail.
-        io::copy(&mut &source, &mut &target)?;
+        copy_file(from, to, "--reflink=never", check)?;
     }
     target.set_permissions(fs::Permissions::from_mode(0o444))
 }
 
-fn clone_file(from: &Path, to: &Path) -> io::Result<()> {
-    copy_file(from, to, "--reflink=auto")
-}
-
-fn copy_file(from: &Path, to: &Path, reflink: &str) -> io::Result<()> {
-    output(
+fn copy_file(from: &Path, to: &Path, reflink: &str, check: CreateCheck<'_>) -> io::Result<()> {
+    run_storage_command(
         Command::new("cp")
             .args([reflink, "--sparse=always", "--"])
             .arg(from)
             .arg(to),
+        check,
     )
-    .map(drop)
 }
 
 fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> io::Result<T> {

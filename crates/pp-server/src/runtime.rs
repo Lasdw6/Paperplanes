@@ -102,6 +102,44 @@ pub(crate) struct Runtime {
     storage_unavailable: AtomicBool,
 }
 
+#[derive(Default)]
+pub(crate) struct CreateCancellation(Mutex<CreateProgress>);
+
+#[derive(Default)]
+enum CreateProgress {
+    #[default]
+    Waiting,
+    Staging(Uuid),
+    Cancelled,
+}
+
+impl CreateCancellation {
+    fn register(&self, id: Uuid) -> Result<(), RuntimeError> {
+        let mut progress = self.0.lock().map_err(|_| RuntimeError::Poisoned)?;
+        if matches!(*progress, CreateProgress::Cancelled) {
+            return Err(RuntimeError::Conflict("sandbox create was cancelled"));
+        }
+        *progress = CreateProgress::Staging(id);
+        Ok(())
+    }
+
+    fn check(&self) -> Result<(), RuntimeError> {
+        let progress = self.0.lock().map_err(|_| RuntimeError::Poisoned)?;
+        if matches!(*progress, CreateProgress::Cancelled) {
+            return Err(RuntimeError::Conflict("sandbox create was cancelled"));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn cancel(&self) -> Option<Uuid> {
+        let mut progress = self.0.lock().ok()?;
+        match std::mem::replace(&mut *progress, CreateProgress::Cancelled) {
+            CreateProgress::Staging(id) => Some(id),
+            _ => None,
+        }
+    }
+}
+
 pub(crate) enum CreateOutcome {
     Ready(Sandbox, Arc<Mutex<()>>),
     Replay(Sandbox),
@@ -437,6 +475,7 @@ impl Runtime {
         Ok(lock)
     }
 
+    #[cfg(test)]
     pub(crate) fn create(
         &self,
         request: &CreateSandbox,
@@ -444,7 +483,35 @@ impl Runtime {
         started: Instant,
         mutation_started: Instant,
     ) -> Result<CreateOutcome, RuntimeError> {
+        self.create_with_cancellation(
+            request,
+            key,
+            started,
+            mutation_started,
+            &CreateCancellation::default(),
+        )
+    }
+
+    pub(crate) fn cancel_node_create(&self, id: Uuid) {
+        // The node fences registration and waits for the launch worker to exit.
+        // The worker that owns the SQLite reservation releases it after cleanup.
+        if let Backend::Node(_) = &self.backend
+            && let Err(error) = self.backend.delete(id)
+        {
+            tracing::warn!(sandbox = %id, %error, "could not forward create cancellation to the node");
+        }
+    }
+
+    pub(crate) fn create_with_cancellation(
+        &self,
+        request: &CreateSandbox,
+        key: Option<&str>,
+        started: Instant,
+        mutation_started: Instant,
+        cancellation: &CreateCancellation,
+    ) -> Result<CreateOutcome, RuntimeError> {
         self.require_storage()?;
+        cancellation.check()?;
         let mutate_wait = mutation_started.elapsed();
         if request.labels.contains_key(PROTECTED_LABEL) {
             return Err(RuntimeError::BadRequest(
@@ -514,8 +581,10 @@ impl Runtime {
             ReservationWriteResult::Ready => unreachable!("expected a reservation"),
         }
         drop(admission);
-        if let Err(error) = self
-            .start_vm(sandbox.id, profile.clone())
+        if let Err(error) = cancellation
+            .register(sandbox.id)
+            .and_then(|()| self.start_vm(sandbox.id, profile.clone()))
+            .and_then(|()| cancellation.check())
             .and_then(|()| self.finish_reservation(sandbox.id))
         {
             match self.backend.delete(sandbox.id) {

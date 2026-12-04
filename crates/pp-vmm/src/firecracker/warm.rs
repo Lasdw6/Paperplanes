@@ -207,7 +207,7 @@ impl WarmStarts {
             machine
         } else {
             CreatePhase::record(id, "warm_pool_miss", Duration::ZERO);
-            vmm.verify_snapshot(&base.directory, &base.snapshot)?;
+            vmm.verify_snapshot(&base.directory, &base.snapshot, check)?;
             check.check()?;
             let files = SnapshotFiles::Template(&base.directory, profile);
             match vmm.restore_at(id, &config, files, false, check) {
@@ -257,7 +257,7 @@ impl WarmStarts {
 
         check.check()?;
         let _cold = CreatePhase::begin(id, "warm_cold_fallback");
-        let machine = vmm.allocate(id, &config, None, false, Some(profile))?;
+        let machine = vmm.allocate(id, &config, None, false, Some(profile), check)?;
         if let Err(error) = vmm.start_checked(id, check) {
             let _lifecycle = machine.lifecycle.lock().map_err(lock_error)?;
             return Err(vmm.failed_create_locked(id, &machine, io::Error::other(error)));
@@ -453,7 +453,7 @@ impl WarmStarts {
         template.egress.allowlist.clear();
         // A request builds its temporary VM under the same ID as its reservation.
         // The clone can use that ID only after the template jail has been removed.
-        vmm.allocate(id, &template, None, true, None)?;
+        vmm.allocate(id, &template, None, true, None, check)?;
         let result = capture(vmm, id, &self.directory, prefetch_node, check).and_then(
             |(snapshot, recoverable_init)| {
                 let base = Arc::new(Base {
@@ -469,7 +469,7 @@ impl WarmStarts {
                     fs::set_permissions(path, fs::Permissions::from_mode(0o444))
                         .map_err(driver_error)?;
                 }
-                vmm.verify_snapshot(&base.directory, &base.snapshot)?;
+                vmm.verify_snapshot(&base.directory, &base.snapshot, check)?;
                 Ok(base)
             },
         );

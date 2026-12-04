@@ -1,5 +1,5 @@
-use super::{copy_file, host, network::output};
-use crate::MachineConfig;
+use super::{copy_file, host, run_storage_command};
+use crate::{CreateCheck, MachineConfig};
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
@@ -112,11 +112,17 @@ impl From<fs::Metadata> for BaseStamp {
 }
 
 impl PinnedBase {
-    fn verify(file: File, stamp: BaseStamp, digest: &str) -> io::Result<Self> {
+    fn verify(
+        file: File,
+        stamp: BaseStamp,
+        digest: &str,
+        check: CreateCheck<'_>,
+    ) -> io::Result<Self> {
         let mut stream = &file;
         let mut hash = Sha256::new();
         let mut buffer = [0; 128 * 1024];
         loop {
+            check.check().map_err(io::Error::other)?;
             let read = stream.read(&mut buffer)?;
             if read == 0 {
                 break;
@@ -134,12 +140,18 @@ impl PinnedBase {
 }
 
 impl VerifiedBases {
-    pub(super) fn open(&self, path: &Path, digest: &str) -> io::Result<File> {
+    pub(super) fn open(
+        &self,
+        path: &Path,
+        digest: &str,
+        check: CreateCheck<'_>,
+    ) -> io::Result<File> {
+        check.check().map_err(io::Error::other)?;
         let file = open_base(path, digest)?;
-        self.verify_open(file, digest)
+        self.verify_open(file, digest, check)
     }
 
-    fn verify_open(&self, file: File, digest: &str) -> io::Result<File> {
+    fn verify_open(&self, file: File, digest: &str, check: CreateCheck<'_>) -> io::Result<File> {
         let stamp = BaseStamp::from(file.metadata()?);
         let mut bases = self.0.lock().map_err(super::lock_io_error)?;
         if let Some(base) = bases.get(digest) {
@@ -150,7 +162,7 @@ impl VerifiedBases {
             }
             return base.file.try_clone();
         }
-        let base = PinnedBase::verify(file, stamp, digest)?;
+        let base = PinnedBase::verify(file, stamp, digest, check)?;
         let file = base.file.try_clone()?;
         bases.insert(digest.to_owned(), base);
         Ok(file)
@@ -181,7 +193,9 @@ pub(super) fn stage(
     snapshot: Option<&Path>,
     uid: u32,
     bases: &VerifiedBases,
+    check: CreateCheck<'_>,
 ) -> io::Result<bool> {
+    check.check().map_err(io::Error::other)?;
     let disk_bytes = u64::from(config.resources.disk_mb.get()) * host::MIB;
     let image = Path::new(&config.image.image_ref);
     let Some(digest) = config.image.rootfs_sha256.as_deref() else {
@@ -192,13 +206,14 @@ pub(super) fn stage(
             disk_bytes,
             uid,
             snapshot.is_some(),
+            check,
         );
     };
 
     let base_name = base_name(digest)?;
     let saved = snapshot.map(|directory| directory.join(&base_name));
     let source = saved.as_deref().unwrap_or(image);
-    let base = bases.open(source, digest)?;
+    let base = bases.open(source, digest, check)?;
     if base.metadata()?.len() > disk_bytes {
         return Err(io::Error::other(
             "profile disk is smaller than the base image",
@@ -207,12 +222,12 @@ pub(super) fn stage(
     link_base(&base, &root.join(&base_name))?;
     let upper = root.join(UPPER);
     if let Some(directory) = snapshot {
-        return stage_writable(&directory.join(UPPER), &upper, disk_bytes, uid, true);
+        return stage_writable(&directory.join(UPPER), &upper, disk_bytes, uid, true, check);
     }
 
     let file = private_disk(&upper)?;
     file.set_len(disk_bytes)?;
-    output(
+    run_storage_command(
         Command::new("mkfs.ext4")
             .args([
                 "-q",
@@ -223,6 +238,7 @@ pub(super) fn stage(
                 "lazy_itable_init=0,lazy_journal_init=0",
             ])
             .arg(&upper),
+        check,
     )?;
     fchown(&file, Some(uid), Some(uid))?;
     // The sparse writable layer retains its full promised capacity.
@@ -243,7 +259,9 @@ fn stage_writable(
     disk_bytes: u64,
     uid: u32,
     snapshot: bool,
+    check: CreateCheck<'_>,
 ) -> io::Result<bool> {
+    check.check().map_err(io::Error::other)?;
     let image = File::open(source)?;
     let source_bytes = image.metadata()?.len();
     if snapshot && disk_bytes != source_bytes {
@@ -261,11 +279,17 @@ fn stage_writable(
     if cloned {
         file.set_len(disk_bytes)?;
     } else {
-        copy_file(source, target, "--reflink=never")?;
-        host::allocate_disk(&file, disk_bytes)?;
+        copy_file(source, target, "--reflink=never", check)?;
+        // Preserve the physical reservation while making allocation cancellable.
+        run_storage_command(
+            Command::new("fallocate")
+                .args(["--length", &disk_bytes.to_string(), "--"])
+                .arg(target),
+            check,
+        )?;
     }
     if !snapshot && disk_bytes > source_bytes {
-        output(Command::new("resize2fs").arg(target))?;
+        run_storage_command(Command::new("resize2fs").arg(target), check)?;
     }
     fchown(&file, Some(uid), Some(uid))?;
     Ok(cloned)
@@ -277,18 +301,21 @@ pub(super) fn capture(
     digest: Option<&str>,
     reflink: &str,
     bases: &VerifiedBases,
+    check: CreateCheck<'_>,
 ) -> io::Result<()> {
+    check.check().map_err(io::Error::other)?;
     if let Some(digest) = digest {
         let name = base_name(digest)?;
         let source = root.join(&name);
-        let base = bases.open(&source, digest)?;
+        let base = bases.open(&source, digest, check)?;
         link_base(&base, &directory.join(name))?;
-        copy_file(&root.join(UPPER), &directory.join(UPPER), reflink)
+        copy_file(&root.join(UPPER), &directory.join(UPPER), reflink, check)
     } else {
         copy_file(
             &root.join(LEGACY_ROOT),
             &directory.join(LEGACY_ROOT),
             reflink,
+            check,
         )
     }
 }
@@ -307,13 +334,13 @@ mod tests {
         let bases = VerifiedBases::default();
         fs::write(&base, b"invalid base image").unwrap();
         let error = bases
-            .verify_open(File::open(&base).unwrap(), &digest)
+            .verify_open(File::open(&base).unwrap(), &digest, CreateCheck::default())
             .unwrap_err();
         assert!(error.to_string().contains("SHA-256"));
 
         fs::write(&base, original).unwrap();
         let pin = bases
-            .verify_open(File::open(&base).unwrap(), &digest)
+            .verify_open(File::open(&base).unwrap(), &digest, CreateCheck::default())
             .unwrap();
         let snapshot = directory.path().join("snapshot");
         fs::create_dir(&snapshot).unwrap();
@@ -321,13 +348,17 @@ mod tests {
         link_base(&pin, &snapshot_base).unwrap();
         assert!(
             bases
-                .verify_open(File::open(&snapshot_base).unwrap(), &digest)
+                .verify_open(
+                    File::open(&snapshot_base).unwrap(),
+                    &digest,
+                    CreateCheck::default()
+                )
                 .is_ok()
         );
         fs::remove_file(&base).unwrap();
         fs::write(&base, original).unwrap();
         let error = bases
-            .verify_open(File::open(&base).unwrap(), &digest)
+            .verify_open(File::open(&base).unwrap(), &digest, CreateCheck::default())
             .unwrap_err();
         assert!(error.to_string().contains("verified inode"));
 
@@ -351,7 +382,8 @@ mod tests {
             let target = directory.path().join("staged");
             fs::write(&source, b"guest bytes").unwrap();
             for size in [1, 1024 * 1024] {
-                let error = stage_writable(&source, &target, size, 0, true).unwrap_err();
+                let error = stage_writable(&source, &target, size, 0, true, CreateCheck::default())
+                    .unwrap_err();
                 assert!(error.to_string().contains("snapshot disk size"));
                 assert!(!target.exists());
             }

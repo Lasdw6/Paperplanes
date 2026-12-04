@@ -178,6 +178,15 @@ pub trait Vmm: Send + Sync {
     fn capabilities(&self) -> Capabilities;
     fn prepare_image(&self, guest: &Guest) -> Result<PreparedImage, VmmError>;
     fn create(&self, id: Uuid, config: &MachineConfig) -> Result<(), VmmError>;
+    fn create_checked(
+        &self,
+        id: Uuid,
+        config: &MachineConfig,
+        check: CreateCheck<'_>,
+    ) -> Result<(), VmmError> {
+        check.check()?;
+        self.create(id, config)
+    }
     fn start(&self, id: Uuid) -> Result<(), VmmError>;
     fn start_checked(&self, id: Uuid, check: CreateCheck<'_>) -> Result<(), VmmError> {
         check.check()?;
