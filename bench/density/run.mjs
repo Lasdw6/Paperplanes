@@ -1,13 +1,13 @@
 import { randomUUID } from 'node:crypto';
 import { execFileSync, spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdirSync, writeFileSync, openSync, closeSync, realpathSync } from 'node:fs';
+import { copyFileSync, createReadStream, mkdirSync, readFileSync, writeFileSync, openSync, closeSync, realpathSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { parseArgs } from 'node:util';
 import { PaperplanesHttpClient } from '../../clients/node/index.js';
-import { summarizeHost, assess, quantiles, ratioCounts, planCounts, runningCgroups } from './results.mjs';
+import { summarizeHost, assess, quantiles, ratioCounts, planCounts, runningCgroups, cycleSamples, confirmedOutcome } from './results.mjs';
 import { workloads } from './workloads.mjs';
 
 const { positionals: [tier], values: options } = parseArgs({
@@ -19,7 +19,7 @@ const { positionals: [tier], values: options } = parseArgs({
     'disk-mib-s': { type: 'string' }, 'disk-iops': { type: 'string' },
     uplink: { type: 'string' }, 'uplink-mbit-s': { type: 'string' },
     'approve-delete-created': { type: 'boolean' },
-    'cleanup-run': { type: 'string' }, help: { type: 'boolean', short: 'h' },
+    'cleanup-run': { type: 'string' }, resume: { type: 'string' }, help: { type: 'boolean', short: 'h' },
   },
 });
 const usage = 'node bench/density/run.mjs idle|small|large --host USER@HOST --host-script /ABS/host.py --out NEW_DIR --approve-delete-created';
@@ -106,17 +106,17 @@ const failureOf = (error, stage) => ({
   transport_cause: error.cause?.message,
 });
 
-function launchSampler(profile, logPath) {
+function launchSampler(profile, logPath, startSeq = 0) {
   const ssh = spawn('ssh', [
     '-T', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10',
     '-o', 'ServerAliveInterval=5', '-o', 'ServerAliveCountMax=2',
     '--', options.host, 'sudo', '-n', 'python3', '-u', options['host-script'], '--profile', profile,
   ], { stdio: ['pipe', 'pipe', 'inherit'] });
-  const fd = openSync(logPath, 'wx');
+  const fd = openSync(logPath, startSeq ? 'a' : 'wx');
   let error;
   let ended = false;
   let meta;
-  let seq = 0;
+  let seq = startSeq;
   let stageSamples = [];
   const notify = new EventTarget();
   ssh.on('error', (reason) => { error = reason; });
@@ -298,7 +298,8 @@ function metricSummary(trials) {
   const values = {};
   for (const { vms } of trials) {
     for (const { metrics } of vms) {
-      for (const [metric, observations] of Object.entries(metrics)) {
+      const series = workout.cycle ? { ...metrics, cycle: cycleSamples(metrics, workout.cycle) } : metrics;
+      for (const [metric, observations] of Object.entries(series)) {
         // Sample uniformly within the hold and give each VM equal weight even
         // when some finish more cycles. The unabridged data stays in report.json.
         const selected = observations.length <= 4 ? observations : Array.from({ length: 4 },
@@ -308,6 +309,27 @@ function metricSummary(trials) {
     }
   }
   return Object.fromEntries(Object.entries(values).map(([name, observations]) => [name, quantiles(observations)]));
+}
+
+async function loadResume(out, holdMs, profile) {
+  if (!options.resume) return {};
+  const previous = JSON.parse(readFileSync(join(options.resume, 'report.json'), 'utf8'));
+  if (previous.tier !== tier || previous.hold_ms !== holdMs || previous.host?.profile?.id !== profile
+      || (!previous.completed_at && !previous.checkpoint_recovered_at) || previous.cleanup_error
+      || previous.error || previous.baseline_trials?.length !== 20) {
+    throw new Error('Resume requires a settled same-tier run, its complete baseline, and verified cleanup');
+  }
+  if (JSON.stringify(previous.capacity_reference) !== JSON.stringify(report.capacity_reference)) {
+    throw new Error('Resume requires the same capacity references');
+  }
+  const samplePath = join(options.resume, 'host.jsonl');
+  let startSeq = 0;
+  for await (const line of createInterface({ input: createReadStream(samplePath) })) {
+    if (line) startSeq = Math.max(startSeq, JSON.parse(line).seq ?? 0);
+  }
+  if (!startSeq) throw new Error('Resume requires the original host samples');
+  copyFileSync(samplePath, join(out, 'host.jsonl'));
+  return { previous, startSeq };
 }
 
 function summary() {
@@ -364,6 +386,7 @@ async function main() {
     throw new Error('Use nonnegative capacity references and supply --uplink and --uplink-mbit-s together');
   }
   mkdirSync(out);
+  const { previous, startSeq } = await loadResume(out, holdMs, profile);
   report.hold_ms = holdMs;
   report.cleanup = 'node bench/density/run.mjs --cleanup-run ' + runId + ' --approve-delete-created';
   const save = () => {
@@ -377,12 +400,19 @@ async function main() {
   let needsCleanup = false;
   try {
     if ((await request('GET')).items.length) throw new Error('Runtime API must start with an empty dedicated fleet');
-    sampler = launchSampler(profile, join(out, 'host.jsonl'));
+    sampler = launchSampler(profile, join(out, 'host.jsonl'), startSeq);
     const firstSample = await sampler.nextSample();
     if (options.uplink && !Object.hasOwn(firstSample.network, options.uplink)) {
       throw new Error('Uplink was not found in host telemetry: ' + options.uplink);
     }
     report.host = sampler.meta();
+    if (previous && (report.host.host !== previous.host.host
+        || JSON.stringify(report.host.profile) !== JSON.stringify(previous.host.profile)
+        || report.host.cpu.physical !== previous.host.cpu.physical
+        || report.host.block_major_minor !== previous.host.block_major_minor
+        || Object.entries(report.host.services).some(([unit, service]) => service.sha256 !== previous.host.services[unit]?.sha256))) {
+      throw new Error('Resume requires the original host, runtime, profile and block device');
+    }
     const { resources, start, lifecycle } = report.host.profile;
     if (resources.vcpu !== workout.vcpu || resources.memory_mb !== workout.memory || resources.disk_mb !== workout.disk
         || start.mode !== workout.mode || lifecycle.mode !== 'delete') {
@@ -417,38 +447,64 @@ async function main() {
       return step;
     }
 
-    for (let i = 1; i <= 20; i++) {
-      const baseline = await measure(1, 'baseline-' + i, i <= 5, report.baseline_trials);
-      if (baseline.reasons.length) throw new Error('Single-VM baseline failed: ' + baseline.reasons.join(', '));
+    if (previous) {
+      report.resumed_from = previous.run_id;
+      report.baseline_trials = previous.baseline_trials;
+      report.steps = previous.steps;
+      for (const [i, baseline] of report.baseline_trials.entries()) {
+        baseline.metrics = metricSummary([baseline]);
+        baseline.reasons = assess(baseline, null, i < 5 ? workout.metrics : ['create']);
+        if (baseline.reasons.length) throw new Error('Resumed baseline failed: ' + baseline.reasons.join(', '));
+      }
+    } else {
+      for (let i = 1; i <= 20; i++) {
+        const baseline = await measure(1, 'baseline-' + i, i <= 5, report.baseline_trials);
+        if (baseline.reasons.length) throw new Error('Single-VM baseline failed: ' + baseline.reasons.join(', '));
+      }
     }
     report.baseline = metricSummary(report.baseline_trials);
+    for (const step of report.steps) {
+      step.metrics = metricSummary([step]);
+      step.reasons = assess(step, report.baseline, workout.metrics);
+    }
+    save();
+    const verdict = (count, confirmPass) => count === 1 ? true : confirmedOutcome(count, report.steps, async (n) => {
+      const attempt = report.steps.filter((step) => step.count === n).length + 1;
+      await measure(n, `density-${n}-attempt-${attempt}`, true, report.steps);
+    }, confirmPass);
     let pass = 1;
     let fail;
     for (const count of report.counts) {
-      const step = await measure(count, 'sweep-' + count, true, report.steps);
-      if (step.reasons.length) {
-        fail = step;
+      if (!await verdict(count, false)) {
+        fail = count;
         break;
       }
       pass = count;
     }
-    while (fail && fail.count - pass > 1) {
-      const count = Math.floor((fail.count + pass) / 2);
-      const step = await measure(count, 'refine-' + count, true, report.steps);
-      if (step.reasons.length) fail = step;
-      else pass = count;
+    while (true) {
+      while (fail && fail - pass > 1) {
+        const count = Math.floor((fail + pass) / 2);
+        if (await verdict(count, false)) pass = count;
+        else fail = count;
+      }
+      if (await verdict(pass, true)) break;
+      fail = pass;
+      pass = Math.max(1, ...report.steps.filter((step) => step.count < fail && !step.reasons.length).map((step) => step.count));
     }
     assertRunning();
-    report.knee = { last_pass: pass, first_fail: fail?.count ?? null, evidence: fail?.evidence ?? [] };
+    const failed = report.steps.filter((step) => step.count === fail && step.reasons.length);
+    report.knee = { last_pass: pass, first_fail: fail ?? null, evidence: [...new Set(failed.flatMap((step) => step.evidence))],
+      passing_attempts: pass === 1 ? report.baseline_trials.length : report.steps.filter((step) => step.count === pass && !step.reasons.length).length,
+      failing_attempts: failed.length };
+    const passing = report.steps.filter((step) => step.count <= pass && !step.reasons.length).map((step) => step.count);
     report.overcommit = ratioCounts(physical, workout.vcpu).map((target, i) => ({
       cap: 2 ** i, target,
       status: target < 1 ? 'one VM exceeds cap'
-        : target === 1 || report.steps.some((step) => step.count === target && !step.reasons.length) ? 'tested and passed'
-        : report.steps.some((step) => step.count === target && step.reasons.length) ? 'tested and degraded'
-        : fail && target > fail.count ? 'above first degradation'
+        : target === 1 || passing.includes(target) ? 'tested and passed'
+        : target === fail ? 'tested and degraded'
+        : fail && target > fail ? 'above first degradation'
         : 'target untested',
-      last_pass: Math.max(0, ...(target >= 1 ? [1] : []),
-        ...report.steps.filter((s) => s.count <= target && !s.reasons.length).map((s) => s.count)) || null,
+      last_pass: target < 1 ? null : Math.max(1, ...passing.filter((count) => count <= target)),
     }));
   } catch (error) {
     report.error = failureOf(error, 'controller');
