@@ -3,13 +3,16 @@
 import argparse
 import hashlib
 import json
+import os
 import subprocess
-from decimal import Decimal
+from decimal import Decimal, ROUND_HALF_UP
 from pathlib import Path
+from provisioning_policy import policies
 
 TAG = "PaperplanesDeployment"
 NO_BASE_CHARGE = {
     "aws_acm_certificate", "aws_acm_certificate_validation",
+    "aws_cloudwatch_log_group", "aws_cloudwatch_log_stream",
     "aws_iam_instance_profile", "aws_iam_role", "aws_iam_role_policy",
     "aws_internet_gateway", "aws_key_pair", "aws_lb_listener",
     "aws_lb_listener_rule", "aws_lb_target_group", "aws_lb_target_group_attachment",
@@ -58,7 +61,7 @@ def backend(args):
 
 
 def usd(value):
-    return None if value is None else float(value.quantize(Decimal("0.01")))
+    return None if value is None else float(value.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
 
 
 def costs(plan):
@@ -74,19 +77,17 @@ def costs(plan):
     unknown = set()
     resources = []
 
-    def add(address, kind, actions, demand, spot, components=None):
+    def add(address, kind, actions, demand, spot):
         row = {
             "address": address, "type": kind, "actions": actions,
             "monthly_usd": {"on_demand": usd(demand), "spot": usd(spot)},
         }
-        if components:
-            row["components"] = components
         resources.append(row)
-        for mode, price in (("on_demand", demand), ("spot", spot)):
+        for mode, price in row["monthly_usd"].items():
             if price is None:
                 unknown.add(mode)
             else:
-                total[mode] += price
+                total[mode] += Decimal(str(price))
 
     def rate(key, quantity):
         return rates[key] * quantity if key in rates else None
@@ -99,25 +100,20 @@ def costs(plan):
         actions = change["actions"]
         if change.get("after") is None:
             resources.append({"address": address, "type": kind, "actions": actions, "monthly_usd": None})
+            if kind == "aws_instance":
+                for device in ("root_block_device", "ebs_block_device"):
+                    resources.append({"address": f"{address}.{device}", "type": "ebs_gp3",
+                                      "actions": actions, "monthly_usd": None})
             continue
         if kind == "aws_instance":
             after = change["after"]
             instance = rates.get("instances", {}).get(after["instance_type"], {})
-            root_cost = rate("gp3_gib_month", after["root_block_device"][0]["volume_size"])
-            sandbox_cost = rate("gp3_gib_month", after["ebs_block_device"][0]["volume_size"])
             add(address, kind, actions,
                 hours * instance["on_demand"] if "on_demand" in instance else None,
-                hours * instance["spot"] if "spot" in instance else None,
-                [
-                    {"name": "EC2 root gp3", "monthly_usd": usd(root_cost)},
-                    {"name": "Sandbox gp3", "monthly_usd": usd(sandbox_cost)},
-                ])
-            for component in (root_cost, sandbox_cost):
-                if component is None:
-                    unknown.update(total)
-                else:
-                    for mode in total:
-                        total[mode] += component
+                hours * instance["spot"] if "spot" in instance else None)
+            for device in ("root_block_device", "ebs_block_device"):
+                price = rate("gp3_gib_month", after[device][0]["volume_size"])
+                add(f"{address}.{device}", "ebs_gp3", actions, price, price)
         elif kind == "aws_lb":
             hourly = rate("alb_hour", hours)
             # Two enabled AZs, one baseline public address per AZ.
@@ -151,7 +147,7 @@ def costs(plan):
         },
         "exclusions": [
             "Data transfer, NAT processing, ALB capacity units and addresses above the two-AZ baseline",
-            "DNS queries, retained shared state infrastructure, taxes, credits and discounts",
+            "DNS queries, log ingestion and storage, shared state infrastructure, taxes, credits and discounts",
             "Spot capacity and price vary by availability zone and time",
         ],
         "resources": sorted(resources, key=lambda row: row["address"]),
@@ -168,80 +164,179 @@ def summary(args):
     print(json.dumps({"plan_sha256": plan_hash, **costs(plan)}, indent=2))
 
 
-def managed_state(module):
-    for resource in module.get("resources", []):
-        if resource["mode"] == "managed":
-            yield resource
-    for child in module.get("child_modules", []):
-        yield from managed_state(child)
+
+EC2_INVENTORY = {
+    "aws_instance": ("describe-instances", "Instances", "InstanceId", "instance-id"),
+    "aws_ebs_volume": ("describe-volumes", "Volumes", "VolumeId", "volume-id"),
+    "aws_nat_gateway": ("describe-nat-gateways", "NatGateways", "NatGatewayId", "nat-gateway-id"),
+    "aws_eip": ("describe-addresses", "Addresses", "AllocationId", "allocation-id"),
+    "aws_network_interface": ("describe-network-interfaces", "NetworkInterfaces", "NetworkInterfaceId", "network-interface-id"),
+    "aws_security_group": ("describe-security-groups", "SecurityGroups", "GroupId", "group-id"),
+    "aws_route_table": ("describe-route-tables", "RouteTables", "RouteTableId", "route-table-id"),
+    "aws_internet_gateway": ("describe-internet-gateways", "InternetGateways", "InternetGatewayId", "internet-gateway-id"),
+    "aws_subnet": ("describe-subnets", "Subnets", "SubnetId", "subnet-id"),
+    "aws_vpc": ("describe-vpcs", "Vpcs", "VpcId", "vpc-id"),
+    "aws_key_pair": ("describe-key-pairs", "KeyPairs", "KeyPairId", "key-pair-id"),
+}
+NON_OBJECT_RESOURCES = {
+    "aws_acm_certificate_validation", "aws_iam_role_policy",
+    "aws_lb_target_group_attachment", "aws_route53_record",
+}
+
+
+def current_backend():
+    if terraform("workspace", "show").strip() != "default":
+        raise ValueError("Teardown verification requires the default Terraform workspace.")
+    local = read_json(Path(os.environ.get("TF_DATA_DIR", ".terraform")) / "terraform.tfstate")
+    backend = local["backend"]
+    if backend["type"] != "s3" or not backend["config"]["encrypt"]:
+        raise ValueError("Teardown verification requires the encrypted S3 backend.")
+    return {key: backend["config"][key] for key in ("bucket", "key", "region", "dynamodb_table")}
+
+
+def deployed_state():
+    state = json.loads(terraform("state", "pull"))
+    if state.get("version") != 4 or not state.get("lineage") or not isinstance(state.get("serial"), int):
+        raise ValueError("Expected an initialized Terraform state with lineage and serial.")
+    return state
 
 
 def receipt(args):
     deployment = read_json(args.manifest)["deployment"]
-    state = json.loads(terraform("show", "-json"))
-    root = state.get("values", {}).get("root_module", {})
-    resources = list(managed_state(root))
-    instances = [r["values"] for r in resources if r["type"] == "aws_instance"]
-    if len(instances) != 1 or instances[0]["tags"][TAG] != deployment["name"]:
-        raise ValueError("The Terraform state does not contain the host from this deployment.")
-    records = [
-        {key: r["values"][key] for key in ("zone_id", "fqdn", "type")}
-        for r in resources if r["type"] == "aws_route53_record"
+    backend = current_backend()
+    if backend != deployment["state"]:
+        raise ValueError("The manifest does not match the initialized state backend.")
+    state = deployed_state()
+    resources = [
+        (resource["type"], instance["attributes"])
+        for resource in state["resources"] if resource["mode"] == "managed"
+        for instance in resource["instances"]
     ]
-    zones = [r["values"]["zone_id"] for r in resources if r["type"] == "aws_route53_zone"]
+    hosts = [values for kind, values in resources if kind == "aws_instance"]
+    if len(hosts) != 1 or hosts[0]["tags"][TAG] != deployment["name"]:
+        raise ValueError("The Terraform state does not contain the host from this deployment.")
+    host = hosts[0]
+    _, partition, service, region, account, target = host["arn"].split(":", 5)
+    if (service, target, region, account) != (
+        "ec2", f"instance/{host['id']}", deployment["region"], deployment["account_id"]
+    ):
+        raise ValueError("The deployed instance ARN does not match the manifest.")
+    records = [
+        {key: values[key] for key in ("zone_id", "fqdn", "type")}
+        for kind, values in resources if kind == "aws_route53_record"
+    ]
+    ids = {}
+    for kind, values in resources:
+        if kind not in NON_OBJECT_RESOURCES:
+            ids.setdefault(kind, []).append(values["key_pair_id"] if kind == "aws_key_pair" else values["id"])
+    ids["aws_ebs_volume"] = [
+        block["volume_id"] for key in ("root_block_device", "ebs_block_device") for block in host[key]
+    ]
+    ids["aws_network_interface"] = [host["primary_network_interface_id"]]
     print(json.dumps({
-        "schema_version": 1, "name": deployment["name"], "region": deployment["region"],
-        "account_id": deployment["account_id"], "instance_id": instances[0]["id"],
-        "records": records, "private_zone_ids": zones,
+        "schema_version": 2, "name": deployment["name"], "region": region,
+        "account_id": account, "partition": partition, "instance_id": host["id"],
+        "backend": backend, "lineage": state["lineage"], "serial": state["serial"],
+        "records": records, "ids": ids,
     }, indent=2))
 
 
 def verify_empty(args):
     before = read_json(args.receipt)
+    if before.get("schema_version") != 2 or current_backend() != before["backend"]:
+        raise ValueError("The cleanup receipt does not match the current state backend.")
+    state = deployed_state()
+    if state["lineage"] != before["lineage"] or state["serial"] <= before["serial"]:
+        raise ValueError("Expected a post-destroy state with the same lineage and a newer serial.")
+    if any(resource["instances"] for resource in state["resources"] if resource["mode"] == "managed"):
+        raise ValueError("Terraform still tracks resources in this deployment.")
     name, region, account = (before[key] for key in ("name", "region", "account_id"))
     if aws(region, "sts", "get-caller-identity")["Account"] != account:
         raise ValueError("AWS credentials do not match the receipt account.")
-    if terraform("state", "list").strip():
-        raise ValueError("Terraform still tracks resources in this deployment.")
-    remaining = [
+    ids = dict(before["ids"])
+    remaining = {
         row["ResourceARN"]
         for row in aws(region, "resourcegroupstaggingapi", "get-resources",
                        "--tag-filters", f"Key={TAG},Values={name}")["ResourceTagMappingList"]
-        # EC2 retains terminated instance and deleted NAT records for a while.
-        # The service-specific queries below check their live states.
+        # EC2 retains terminated instance and deleted NAT records temporarily.
         if not row["ResourceARN"].split(":", 5)[-1].startswith(("instance/", "natgateway/"))
-    ]
-    tag_filter = f"Name=tag:{TAG},Values={name}"
-    instances = aws(region, "ec2", "describe-instances", "--filters", tag_filter,
-                    "Name=instance-state-name,Values=pending,running,shutting-down,stopping,stopped")
-    remaining.extend(i["InstanceId"] for r in instances["Reservations"] for i in r["Instances"])
-    for operation, items, id_key in (
-        ("describe-volumes", "Volumes", "VolumeId"),
-        ("describe-nat-gateways", "NatGateways", "NatGatewayId"),
-        ("describe-addresses", "Addresses", "AllocationId"),
-        ("describe-network-interfaces", "NetworkInterfaces", "NetworkInterfaceId"),
-        ("describe-security-groups", "SecurityGroups", "GroupId"),
-        ("describe-route-tables", "RouteTables", "RouteTableId"),
-        ("describe-internet-gateways", "InternetGateways", "InternetGatewayId"),
-        ("describe-subnets", "Subnets", "SubnetId"),
-        ("describe-vpcs", "Vpcs", "VpcId"),
-    ):
-        filter_option = "--filter" if operation == "describe-nat-gateways" else "--filters"
-        result = aws(region, "ec2", operation, filter_option, tag_filter)
-        remaining.extend(row[id_key] for row in result[items] if row.get("State") != "deleted")
+    }
+
+    def collect(kind, rows, key):
+        recorded = ids.pop(kind, [])
+        remaining.update(row[key] for row in rows if row[key] in recorded)
+
+    for kind, (operation, items, id_key, id_filter) in EC2_INVENTORY.items():
+        recorded = ids.pop(kind, [])
+        flag = "--filter" if kind == "aws_nat_gateway" else "--filters"
+        # Query the IDs separately so an untagged leak can't pass verification.
+        filters = [f"Name=tag:{TAG},Values={name}"]
+        if recorded:
+            filters.append(f"Name={id_filter},Values={','.join(recorded)}")
+        if kind == "aws_route_table":
+            recorded_associations = set(ids.pop("aws_route_table_association", []))
+        for query in filters:
+            result = aws(region, "ec2", operation, flag, query)
+            rows = result.get(items, [])
+            if kind == "aws_instance":
+                rows = [row for reservation in result["Reservations"] for row in reservation[items]
+                        if row["State"]["Name"] != "terminated"]
+            remaining.update(row[id_key] for row in rows if row.get("State") != "deleted")
+            if kind == "aws_route_table":
+                remaining.update(
+                    entry["RouteTableAssociationId"] for row in rows for entry in row["Associations"]
+                    if entry["RouteTableAssociationId"] in recorded_associations
+                )
+        if kind == "aws_route_table" and recorded_associations:
+            result = aws(region, "ec2", operation, flag,
+                         f"Name=association.route-table-association-id,Values={','.join(recorded_associations)}")
+            remaining.update(
+                entry["RouteTableAssociationId"] for row in result[items] for entry in row["Associations"]
+                if entry["RouteTableAssociationId"] in recorded_associations
+            )
+    for kind in ("aws_vpc_security_group_egress_rule", "aws_vpc_security_group_ingress_rule"):
+        keys = ids.pop(kind, [])
+        if keys:
+            rows = aws(region, "ec2", "describe-security-group-rules", "--filters",
+                       f"Name=security-group-rule-id,Values={','.join(keys)}")["SecurityGroupRules"]
+            remaining.update(row["SecurityGroupRuleId"] for row in rows)
     spot = aws(region, "ec2", "describe-spot-instance-requests", "--filters",
                f"Name=instance-id,Values={before['instance_id']}", "Name=state,Values=open,active")
-    remaining.extend(row["SpotInstanceRequestId"] for row in spot["SpotInstanceRequests"])
-    for operation, items, id_key in (
-        ("list-roles", "Roles", "RoleName"),
-        ("list-instance-profiles", "InstanceProfiles", "InstanceProfileName"),
+    remaining.update(row["SpotInstanceRequestId"] for row in spot["SpotInstanceRequests"])
+
+    for kind, operation, items, key in (
+        ("aws_iam_role", "list-roles", "Roles", "RoleName"),
+        ("aws_iam_instance_profile", "list-instance-profiles", "InstanceProfiles", "InstanceProfileName"),
     ):
-        for row in aws(region, "iam", operation)[items]:
-            if row[id_key] == f"{name}-runtime":
-                remaining.append(row["Arn"])
+        if kind in ids:
+            collect(kind, aws(region, "iam", operation)[items], key)
+    if "aws_acm_certificate" in ids:
+        collect("aws_acm_certificate", aws(region, "acm", "list-certificates")["CertificateSummaryList"], "CertificateArn")
+
+    if "aws_lb" in ids:
+        lbs = aws(region, "elbv2", "describe-load-balancers")["LoadBalancers"]
+        # Listeners and rules cannot survive their parent load balancer.
+        for lb in lbs:
+            if lb["LoadBalancerArn"] not in ids["aws_lb"]:
+                continue
+            listeners = aws(region, "elbv2", "describe-listeners",
+                            "--load-balancer-arn", lb["LoadBalancerArn"])["Listeners"]
+            listeners_by_id = {row["ListenerArn"] for row in listeners}
+            remaining.update(listeners_by_id.intersection(ids.get("aws_lb_listener", [])))
+            for listener in listeners_by_id:
+                rules = aws(region, "elbv2", "describe-rules", "--listener-arn", listener)["Rules"]
+                remaining.update(row["RuleArn"] for row in rules if row["RuleArn"] in ids.get("aws_lb_listener_rule", []))
+        ids.pop("aws_lb_listener", None)
+        ids.pop("aws_lb_listener_rule", None)
+        collect("aws_lb", lbs, "LoadBalancerArn")
+        collect("aws_lb_target_group", aws(region, "elbv2", "describe-target-groups")["TargetGroups"], "TargetGroupArn")
+    for group in ids.pop("aws_cloudwatch_log_group", []):
+        logs = aws(region, "logs", "describe-log-groups", "--log-group-name-prefix", group)["logGroups"]
+        remaining.update(row["logGroupName"] for row in logs if row["logGroupName"] == group)
+    ids.pop("aws_cloudwatch_log_stream", None)  # Streams are deleted with their group.
 
     zone_ids = {zone["Id"].split("/")[-1] for zone in aws(region, "route53", "list-hosted-zones")["HostedZones"]}
-    remaining.extend(f"route53:{zone}" for zone in before["private_zone_ids"] if zone in zone_ids)
+    remaining.update(f"route53:{zone}" for zone in ids.pop("aws_route53_zone", []) if zone in zone_ids)
     for record in before["records"]:
         zone, fqdn, kind = (record[key] for key in ("zone_id", "fqdn", "type"))
         if zone not in zone_ids:
@@ -250,24 +345,33 @@ def verify_empty(args):
                          "--start-record-name", fqdn, "--start-record-type", kind, "--max-items", "1")
         if any(row["Name"].rstrip(".") == fqdn.rstrip(".") and row["Type"] == kind
                for row in candidates["ResourceRecordSets"]):
-            remaining.append(f"route53:{zone}:{fqdn}:{kind}")
-    remaining = sorted(set(remaining))
-    print(json.dumps({"deployment": name, "empty": not remaining, "remaining": remaining}, indent=2))
+            remaining.add(f"route53:{zone}:{fqdn}:{kind}")
+    if ids:
+        raise ValueError(f"No exact inventory check for resource kinds: {', '.join(sorted(ids))}.")
+    print(json.dumps({"deployment": name, "empty": not remaining, "remaining": sorted(remaining)}, indent=2))
     if remaining:
         raise SystemExit(1)
+
+
+
+def provisioning_policy(args):
+    rendered = policies(read_json(args.manifest)["deployment"])[args.kind]
+    print(json.dumps(rendered, indent=2))
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     subcommands = parser.add_subparsers(required=True)
     for handler, argument in (
-        (backend, "manifest"), (summary, "plan"), (receipt, "manifest"), (verify_empty, "receipt"),
+        (backend, "manifest"), (summary, "plan"), (provisioning_policy, "manifest"), (receipt, "manifest"), (verify_empty, "receipt"),
     ):
         subparser = subcommands.add_parser(handler.__name__.replace("_", "-"))
         subparser.add_argument(argument, type=Path)
         if handler is backend:
             subparser.add_argument("--verify-owner", action="store_true",
                                    help="Verify the state bucket and lock table belong to the selected account.")
+        if handler is provisioning_policy:
+            subparser.add_argument("--kind", choices=("provisioner", "runtime_boundary"), default="provisioner")
         subparser.set_defaults(handler=handler)
     args = parser.parse_args()
     try:

@@ -19,8 +19,12 @@ release pins with Paperplanes before provisioning.
   Git, GitHub CLI, Python 3, jq, OpenSSL, and OpenSSH. Use Bash for this guide.
 - Check that your selected metal instance is offered in the desired AZ and that
   your Standard vCPU quota covers it. The default `c5n.metal` uses 72 vCPUs.
-  Spot has a separate quota. A Spot interruption terminates the host and
-  deletes both attached volumes.
+  Spot has a separate quota. On notice, the host stops accepting new hosted
+  sandboxes and reports the interruption and cordon state to the
+  `/paperplanes/<deployment>/spot` CloudWatch log group. EC2 terminates
+  the host and deletes its volumes on interruption. Review and explicitly
+  approve a new Terraform plan before creating a replacement, then enroll
+  the replacement as a new host.
 - For **private**, choose a dedicated hostname such as
   `sandbox.runtime.example.com`. Clients need private DNS, a route inside the
   VPC, and trust for the certificate you install. Step 4 includes a test
@@ -158,7 +162,7 @@ Use Session Manager as your SSH transport. There is no inbound SSH rule.
 proxy="aws ssm start-session --target %h --document-name AWS-StartSSHSession --parameters portNumber=%p"
 ssh_options=(-i ~/.ssh/paperplanes-runtime -o IdentitiesOnly=yes \
   -o HostKeyAlgorithms=ssh-ed25519 -o "ProxyCommand=$proxy")
-ssh "$${ssh_options[@]}" "ubuntu@$instance" 'install -d -m 0700 ~/paperplanes-enrollment'
+ssh "${ssh_options[@]}" "ubuntu@$instance" 'install -d -m 0700 ~/paperplanes-enrollment'
 ~~~
 
 If cloud-init fails, inspect `/var/log/cloud-init-output.log` in the session.
@@ -183,7 +187,7 @@ umask 077
 stage=$(mktemp -d)
 # Put the enrollment files in $stage before transferring them.
 # Private test deployments only:
-hostname=$${origin#https://}
+hostname=${origin#https://}
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 7 \
   -subj "/CN=$hostname" -addext "subjectAltName=DNS:$hostname" \
   -keyout "$stage/tls.key" -out "$stage/tls.pem"
@@ -197,9 +201,9 @@ if [[ $(terraform output -json host | jq -er .endpoint) == private ]]; then
   files+=(tls.pem tls.key)
 fi
 sources=()
-for file in "$${files[@]}"; do sources+=("$stage/$file"); done
-scp "$${ssh_options[@]}" "$${sources[@]}" "ubuntu@$instance:paperplanes-enrollment/"
-ssh "$${ssh_options[@]}" "ubuntu@$instance"
+for file in "${files[@]}"; do sources+=("$stage/$file"); done
+scp "${ssh_options[@]}" "${sources[@]}" "ubuntu@$instance:paperplanes-enrollment/"
+ssh "${ssh_options[@]}" "ubuntu@$instance"
 ~~~
 
 Run the corresponding command on the host. Replace `VERIFIED_SHA256` with
@@ -225,33 +229,36 @@ explicitly grant the operation and register an approval passkey.
 
 ## 5. Create your first sandbox
 
-Create an account key on [keys.paperplanes.sh] with `sandboxes:create` and
-`sandboxes:read`. This example creates an `agent` sandbox with a
-ten-minute lease and leaves direct-access credentials scoped to SDK sessions.
+Create an account key on [keys.paperplanes.sh] with scopes for sandbox
+create, read and delete, plus direct data exec, file read and file write.
+Use Linux or macOS with Node.js 22.19 or later. For private mode, run the
+client from within the VPC with working DNS and trust for the runtime's
+certificate. Set `NODE_EXTRA_CA_CERTS` to the certificate authority PEM
+(or the exact self-signed test certificate). For public mode, Node uses
+its regular trust store.
+
+The [sample Node client] binds create to a fresh P-256 DPoP key, checks the
+returned endpoint against the approved Terraform origin, runs one command
+and verifies a file round trip. The flag below approves cleanup of the
+sandbox this run creates.
 
 ~~~bash
+origin=$(terraform output -json host | jq -er .data_origin)
+# Private only. Use the certificate or CA trusted by your data client.
+# export NODE_EXTRA_CA_CERTS=/absolute/path/to/runtime-ca.pem
 read -rsp 'Paperplanes account API key: ' api_key
 printf '\n'
-api=https://api.paperplanes.sh/v1
-request_id=$(python3 -c 'import uuid; print(uuid.uuid4())')
-pp_curl() {
-  printf 'header = "Authorization: Bearer %s"\n' "$api_key" |
-    curl --config - --fail-with-body --silent --show-error "$@"
-}
-request='{"profile_id":"agent","timeout_seconds":600}'
-headers=$(mktemp)
-pp_curl -D "$headers" -H "Idempotency-Key: $request_id" \
-  -H 'Content-Type: application/json' -d "$request" "$api/sandboxes" | jq .
-cat "$headers"
+printf '%s' "$api_key" | node ../hosted-smoke.mjs "$origin" --delete-after-check
+unset api_key
 ~~~
 
-A `201` with `state: running` confirms the first sandbox. For `202`,
-poll the API's relative `Location` at the interval in `Retry-After`.
-Once the operation succeeds, replay the same request with its original
-idempotency key to retrieve the ready sandbox. Use a hosted SDK with v1 key
-binding to run commands or transfer files directly. Private SDK clients need
-the VPC route, private DNS, and TLS trust for the data endpoint.
+Wait for the output confirming both the file round trip and sandbox deletion.
+If you lose the create response before the script knows the sandbox ID, use
+the printed idempotency key to reconcile the original create in the hosted
+control plane. Review the account's sandbox inventory and explicitly approve
+a scoped delete for the smoke-test sandbox when identified.
 
+[sample Node client]: ../deploy/terraform/aws/hosted-smoke.mjs
 [keys.paperplanes.sh]: https://keys.paperplanes.sh/
 
 ## Timing
@@ -287,7 +294,8 @@ terraform apply -input=false -lock-timeout=5m destroy.tfplan
 python3 ../deployment.py verify-empty receipt.json
 ~~~
 
-The last command checks empty Terraform state and AWS inventory, including the
+The last command checks the same S3 backend and state lineage, then confirms
+empty Terraform state and checks AWS inventory by IDs and tags, including the
 disks and deployment DNS records. Repeat the read-only check if AWS is still
 finishing deletion. Shared backend resources, existing VPCs and DNS zones,
 and account-wide service-linked roles remain owned by the account.

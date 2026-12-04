@@ -1,5 +1,5 @@
 resource "aws_route53_zone" "private" {
-  count = local.public ? 0 : 1
+  count = !local.public && var.deployment.endpoint.private_zone_id == null ? 1 : 0
   name  = local.hostname
   tags  = local.tags
 
@@ -18,7 +18,7 @@ resource "aws_route53_zone" "private" {
 
 resource "aws_route53_record" "private" {
   count   = local.public ? 0 : 1
-  zone_id = aws_route53_zone.private[0].zone_id
+  zone_id = coalesce(var.deployment.endpoint.private_zone_id, one(aws_route53_zone.private[*].zone_id))
   name    = local.hostname
   type    = "A"
   ttl     = 60

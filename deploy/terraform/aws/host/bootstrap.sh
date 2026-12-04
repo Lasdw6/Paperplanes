@@ -5,6 +5,7 @@ umask 077
 config=/etc/paperplanes-bootstrap.json
 credentials=/var/lib/paperplanes-bootstrap
 mountpoint=/var/lib/paperplanes-sandboxes
+source /usr/local/lib/paperplanes/ebs-device.sh
 
 # The security group allows only outbound TLS. Use the signed Ubuntu archives over HTTPS.
 sed -i -E \
@@ -22,14 +23,14 @@ fi
 
 if ! mountpoint -q "$mountpoint"; then
     disk=
-    # Nitro enumerates disks in arbitrary order. Bytes 384–415 hold the EC2 mapping.
+    # Nitro enumerates disks in arbitrary order. Match the EBS mapping, not the Linux name.
     for attempt in $(seq 1 30); do
         for node in /dev/nvme*n1; do
             [[ -b "$node" && "$(lsblk -dn -o MODEL "$node")" == "Amazon Elastic Block Store"* ]] || continue
-            mapping="$(nvme id-ctrl --raw-binary "$node" | dd bs=1 skip=384 count=32 status=none | tr -d '\000 ')"
-            case "$mapping" in
-                /dev/sdf|sdf) disk="$node"; break ;;
-            esac
+            if nvme id-ctrl --raw-binary "$node" | is_sandbox_ebs; then
+                disk="$node"
+                break
+            fi
         done
         [[ -z "$disk" ]] || break
         sleep 2
@@ -98,4 +99,9 @@ paperplanes server --help | grep -F -- --hosted-config >/dev/null
 install -m 0755 "$stage/pilot-linux-x86_64/pilot" /usr/local/bin/pilot
 rm -f /etc/nginx/sites-enabled/default
 systemctl disable --now nginx
+if jq -e '.spot_log_group != null' "$config" >/dev/null; then
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends awscli
+    systemctl daemon-reload
+    systemctl enable --now paperplanes-spot.timer
+fi
 touch "$credentials/ready"

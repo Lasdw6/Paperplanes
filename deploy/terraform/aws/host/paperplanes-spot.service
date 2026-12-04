@@ -1,0 +1,7 @@
+[Unit]
+Description=Cordon the Paperplanes host on an EC2 Spot interruption
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/paperplanes-spot
+TimeoutStartSec=16

@@ -30,7 +30,8 @@ A customer-side runner drives the module with a manifest and saved plan.
 
 Run these commands from the root using `python3 ../deployment.py`. The runner
 role provisions infrastructure and reads or writes state. The runtime instance
-role only lets the SSM agent maintain its Session Manager connection. Sandbox
+role lets the SSM agent maintain its Session Manager connection for this deployment.
+A Spot runtime can also publish to its own interruption log stream. Sandbox
 network rules block instance metadata, and the host enforces IMDSv2 with an
 IPv4 hop limit of one.
 
@@ -43,3 +44,37 @@ resource preview, and approval bound to the saved plan. The runner needs
 an authenticated enrollment channel to fetch and stage the ZIP, independently
 pinned trust JSON, and any privately issued certificate. The workload
 runtime's instance profile is separate from the runner's provisioning role.
+
+## Customer-owned provisioning role
+
+From the Terraform root, generate the runner policy and a separate permissions
+boundary for the EC2 workload role. Use the exact account, region, state key,
+zone ID and deployment name in the approved manifest.
+
+~~~bash
+python3 ../deployment.py provisioning-policy deployment.tfvars.json --kind runtime_boundary > runtime-boundary.json
+python3 ../deployment.py provisioning-policy deployment.tfvars.json > pilot-provisioner.json
+~~~
+
+The customer-side foothold installs the boundary as a managed policy named
+`<deployment>-runtime-boundary` and attaches the runner policy as an inline
+policy to its dedicated Pilot execution role. Set
+`deployment.runtime_permissions_boundary_arn` to the managed policy ARN.
+The runner can pass only the deployment runtime role to EC2. Session Manager
+access is restricted to instances carrying the deployment tag. DynamoDB
+access covers the state lock and checksum keys. Route 53 writes cover the
+configured zone and hostname records. Account-wide service-linked roles for
+Spot or the ALB must already exist when using this scoped role.
+
+For private guided deployments, the foothold provisions the private DNS zone
+and associates it with the selected VPC. Pass its ID as
+`endpoint.private_zone_id` and set `existing_network` to that VPC. The
+scoped runner manages the host record in that specific zone. In the manual
+fallback, Terraform can still create both the VPC and its private zone.
+The scoped role is intended for commercial AWS accounts using the default
+Terraform workspace and SSE-S3 state encryption. Its live policy acceptance
+is part of the customer run.
+
+For Spot, the host cordons local admissions on the EC2 interruption notice
+and writes its status to CloudWatch. Create a replacement only from a newly
+reviewed and approved saved plan and enroll it as a new host.

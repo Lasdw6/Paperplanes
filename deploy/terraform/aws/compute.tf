@@ -1,18 +1,19 @@
 locals {
   cloud_init = base64gzip("#cloud-config\n${yamlencode({
-    write_files = [
+    write_files = concat([
       {
         path        = "/etc/paperplanes-bootstrap.json"
         permissions = "0600"
         content = jsonencode({
-          endpoint_mode = var.deployment.endpoint.mode
-          data_origin   = local.data_origin
-          hostname      = local.hostname
-          region        = var.deployment.region
-          max_sandboxes = var.deployment.max_sandboxes
-          sandbox_gib   = var.deployment.sandbox_volume_gib
-          runtime       = var.deployment.runtime
-          pilot         = var.deployment.pilot
+          endpoint_mode  = var.deployment.endpoint.mode
+          data_origin    = local.data_origin
+          hostname       = local.hostname
+          region         = var.deployment.region
+          max_sandboxes  = var.deployment.max_sandboxes
+          sandbox_gib    = var.deployment.sandbox_volume_gib
+          runtime        = var.deployment.runtime
+          pilot          = var.deployment.pilot
+          spot_log_group = one(aws_cloudwatch_log_group.spot[*].name)
         })
       },
       {
@@ -26,8 +27,25 @@ locals {
         permissions = "0750"
         encoding    = "b64"
         content     = filebase64("${path.module}/host/bootstrap.sh")
+      },
+      {
+        path        = "/usr/local/lib/paperplanes/ebs-device.sh"
+        permissions = "0644"
+        encoding    = "b64"
+        content     = filebase64("${path.module}/host/ebs-device.sh")
       }
-    ],
+      ], var.deployment.purchase == "spot" ? [
+      for target_path, name in {
+        "/usr/local/sbin/paperplanes-spot"             = "spot.sh"
+        "/etc/systemd/system/paperplanes-spot.service" = "paperplanes-spot.service"
+        "/etc/systemd/system/paperplanes-spot.timer"   = "paperplanes-spot.timer"
+        } : {
+        path        = target_path
+        permissions = name == "spot.sh" ? "0750" : "0644"
+        encoding    = "b64"
+        content     = filebase64("${path.module}/host/${name}")
+      }
+    ] : []),
     runcmd = [["/usr/local/sbin/paperplanes-bootstrap"]]
   })}")
 }
@@ -39,7 +57,8 @@ resource "aws_key_pair" "operator" {
 }
 
 resource "aws_iam_role" "host" {
-  name = "${local.name}-runtime"
+  name                 = "${local.name}-runtime"
+  permissions_boundary = var.deployment.runtime_permissions_boundary_arn
   assume_role_policy = jsonencode({
     Version = "2012-10-17"
     Statement = [{
@@ -53,20 +72,35 @@ resource "aws_iam_role" "host" {
 
 resource "aws_iam_role_policy" "session" {
   name = "session-manager-agent"
+
+  depends_on = [aws_cloudwatch_log_stream.spot]
+
   role = aws_iam_role.host.name
   policy = jsonencode({
     Version = "2012-10-17"
-    Statement = [{
+    Statement = concat([{
+      Effect   = "Allow"
+      Action   = "ssm:UpdateInstanceInformation"
+      Resource = local.instance_scope
+      Condition = {
+        StringEquals = {
+          "ssm:resourceTag/PaperplanesDeployment" = local.name
+        }
+      }
+      }, {
       Effect = "Allow"
       Action = [
-        "ssm:UpdateInstanceInformation",
         "ssmmessages:CreateControlChannel",
         "ssmmessages:CreateDataChannel",
         "ssmmessages:OpenControlChannel",
         "ssmmessages:OpenDataChannel"
       ]
       Resource = "*"
-    }]
+      }], var.deployment.purchase == "spot" ? [{
+      Effect   = "Allow"
+      Action   = "logs:PutLogEvents"
+      Resource = "arn:${local.partition}:logs:${var.deployment.region}:${var.deployment.account_id}:log-group:${local.spot_log_group}:log-stream:interruptions"
+    }] : [])
   })
 }
 

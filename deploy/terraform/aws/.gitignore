@@ -5,3 +5,4 @@
 *.auto.tfvars*
 *.tfplan.json
 backend.hcl
+__pycache__/

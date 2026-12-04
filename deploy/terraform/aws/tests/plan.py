@@ -15,7 +15,7 @@ CLI = MODULE / "deployment.py"
 
 
 def run(cwd, *args):
-    return subprocess.check_output(args, cwd=cwd, encoding="utf-8")
+    return subprocess.check_output(args, cwd=cwd, encoding="utf-8", env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"})
 
 
 def check_plan(root, deployment, case):
@@ -37,7 +37,17 @@ def check_plan(root, deployment, case):
     cloud_config = gzip.decompress(base64.b64decode(host["user_data_base64"])).decode()
     assert report["data_origin"] in cloud_config
     assert all(r["actions"] == ["create"] for r in report["resources"])
-    assert len(report["resources"]) == len(changes)
+    assert len(report["resources"]) == len(changes) + 2
+    disks = [row for row in report["resources"] if row["type"] == "ebs_gp3"]
+    assert sorted(row["monthly_usd"]["on_demand"] for row in disks) == [1.92, 10.24]
+    for purchase in ("on_demand", "spot"):
+        assert round(sum(row["monthly_usd"][purchase] for row in report["resources"]), 2) == (
+            report["monthly_base_estimate_usd"][purchase])
+    agent_policy = next(r["change"]["after"]["policy"] for r in changes if r["type"] == "aws_iam_role_policy")
+    heartbeat = next(s for s in json.loads(agent_policy)["Statement"] if s["Action"] == "ssm:UpdateInstanceInformation")
+    assert heartbeat["Resource"] == f"arn:aws:ec2:{deployment['region']}:{deployment['account_id']}:instance/*"
+    assert heartbeat["Condition"]["StringEquals"]["ssm:resourceTag/PaperplanesDeployment"] == deployment["name"]
+    assert ("aws_cloudwatch_log_stream" in types) == (case == "public")
     assert len(report["plan_sha256"]) == 64
     costs = report["monthly_base_estimate_usd"]
     assert costs["on_demand"] > costs["spot"] > 0
@@ -53,7 +63,7 @@ def check_plan(root, deployment, case):
         assert ingress[0]["cidr_ipv4"] == "10.74.0.0/16"
     backend = run(root, sys.executable, str(CLI), "backend", str(manifest))
     assert "dynamodb_table" in backend and deployment["account_id"] in backend
-    print(f"{case}: {len(changes)} create actions, cost {costs}")
+    print(f"{case}: {len(changes)} Terraform create actions, cost {costs}")
 
 
 def main():

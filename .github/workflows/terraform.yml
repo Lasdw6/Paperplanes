@@ -6,11 +6,13 @@ on:
     paths:
       - 'deploy/terraform/aws/**'
       - 'install/install.sh'
+      - 'docs/aws-hosted.md'
       - '.github/workflows/terraform.yml'
   pull_request:
     paths:
       - 'deploy/terraform/aws/**'
       - 'install/install.sh'
+      - 'docs/aws-hosted.md'
       - '.github/workflows/terraform.yml'
 
 permissions:
@@ -30,5 +32,10 @@ jobs:
           terraform fmt -check -recursive deploy/terraform/aws
           bash -n deploy/terraform/aws/host/bootstrap.sh
           bash -n deploy/terraform/aws/host/enroll.sh
+          bash -n deploy/terraform/aws/host/spot.sh
           bash -n install/install.sh
+          printf fixture-key | node --import ./deploy/terraform/aws/tests/smoke-fixture.mjs \
+            deploy/terraform/aws/hosted-smoke.mjs https://runtime.example.com --delete-after-check
+          python3 -B deploy/terraform/aws/tests/host.py
+          python3 -B deploy/terraform/aws/tests/deployment.py
           python3 -B deploy/terraform/aws/tests/plan.py
