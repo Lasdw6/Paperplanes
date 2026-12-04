@@ -949,15 +949,16 @@ impl Runtime {
         id: Uuid,
         profile: Profile,
         expires_at_us: u64,
-        lease_seconds: Option<u32>,
+        lease_seconds: Option<(u32, u32)>,
     ) -> Result<NodeReply, RuntimeError> {
         let profile = Box::new(profile);
         let reply = self.backend.call(match lease_seconds {
-            Some(lease_seconds) => NodeRequest::HostedCreate {
+            Some((lease_seconds, maximum_lease_seconds)) => NodeRequest::HostedCreate {
                 id,
                 profile,
                 expires_at_us,
                 lease_seconds,
+                maximum_lease_seconds,
             },
             None => NodeRequest::Create {
                 id,

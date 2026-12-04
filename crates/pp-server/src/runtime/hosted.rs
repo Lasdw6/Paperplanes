@@ -235,11 +235,12 @@ impl Runtime {
             }
             Backend::Fake(_) => 0,
         };
+        let max = policy.expect("admitted lease policy").lease.maximum_seconds;
         let ready_ms = match self.start_vm_with_deadline(
             id,
             profile.clone(),
             expires_at_us,
-            Some(lease_seconds),
+            Some((lease_seconds, max)),
         ) {
             Ok(NodeReply::HostedReady { ready_at_ms }) if Instant::now() < deadline => ready_at_ms,
             _ => {
@@ -249,7 +250,6 @@ impl Runtime {
                 );
             }
         };
-        let max = policy.expect("admitted lease policy").lease.maximum_seconds;
         let expires_at_ms = ready_ms + u64::from(lease_seconds) * 1000;
         let sandbox = wire::Sandbox {
             target: enrollment.target(id),
@@ -388,11 +388,22 @@ impl Runtime {
             revision: change.sandbox.revision,
             expires_at_ms: change.expires_at_ms,
         };
-        let NodeReply::LeaseUpdated(applied) = self
-            .backend
-            .call(NodeRequest::SetHostedLease { id, lease })?
-        else {
-            return Err(VmmError::Driver("unexpected hosted lease update response".into()).into());
+        let applied = if record.sandbox.state == wire::SandboxState::Running
+            && record.sandbox.revision.checked_add(1) == Some(lease.revision)
+            && parse_ms(&record.sandbox.lease.maximum_expires_at)
+                .is_some_and(|maximum| lease.expires_at_ms <= maximum)
+        {
+            let NodeReply::LeaseUpdated(applied) = self
+                .backend
+                .call(NodeRequest::SetHostedLease { id, lease })?
+            else {
+                return Err(
+                    VmmError::Driver("unexpected hosted lease update response".into()).into(),
+                );
+            };
+            applied
+        } else {
+            false
         };
         let resource = id.to_string();
         let receipt = mutation(

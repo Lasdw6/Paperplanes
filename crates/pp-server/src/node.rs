@@ -10,7 +10,7 @@ use pp_guest::{Reply as GuestReply, Request as GuestRequest};
 use pp_profile::{Profile, StartMode};
 use pp_vmm::{
     Capabilities, CreateCheck, CreatePhase, LeaseStatus, MachineConfig, NodeDiagnostics, Snapshot,
-    VmLease, Vmm, VmmError, create_clock_us, record_exec_phase, unix_millis,
+    VmLease, Vmm, VmmError, create_clock_us, record_exec_phase,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -61,6 +61,7 @@ pub(crate) enum NodeRequest {
         profile: Box<Profile>,
         expires_at_us: u64,
         lease_seconds: u32,
+        maximum_lease_seconds: u32,
     },
     SetPaused {
         id: Uuid,
@@ -463,11 +464,23 @@ pub(crate) fn apply(
                     id,
                     profile,
                     lease_seconds,
+                    maximum_lease_seconds,
                     ..
-                } => (id, profile, Some(lease_seconds)),
+                } => {
+                    if lease_seconds == 0 || lease_seconds > maximum_lease_seconds {
+                        return Err(VmmError::InvalidState {
+                            id,
+                            operation: "install invalid initial lease",
+                        });
+                    }
+                    (id, profile, Some((lease_seconds, maximum_lease_seconds)))
+                }
                 _ => unreachable!(),
             };
             check.check()?;
+            if lease_seconds.is_some() && vmm.hosted_lease_status(id)? != LeaseStatus::Missing {
+                return Err(VmmError::AlreadyExists(id));
+            }
             profile.validate().map_err(driver_error)?;
             let config = MachineConfig {
                 image: vmm.prepare_image(&profile.guest)?,
@@ -493,20 +506,10 @@ pub(crate) fn apply(
             };
             let ready = started.and_then(|()| {
                 check.check()?;
-                let Some(seconds) = lease_seconds else {
+                let Some((seconds, maximum_seconds)) = lease_seconds else {
                     return Ok(NodeReply::Ok);
                 };
-                let ready_at_ms = unix_millis()?;
-                let lease = VmLease {
-                    revision: 1,
-                    expires_at_ms: ready_at_ms + u64::from(seconds) * 1000,
-                };
-                if !vmm.set_hosted_lease(id, lease)? {
-                    return Err(VmmError::InvalidState {
-                        id,
-                        operation: "install initial lease",
-                    });
-                }
+                let ready_at_ms = vmm.install_hosted_lease(id, seconds, maximum_seconds)?;
                 check.check()?;
                 Ok(NodeReply::HostedReady { ready_at_ms })
             });

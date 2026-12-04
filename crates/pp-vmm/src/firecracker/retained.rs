@@ -11,43 +11,53 @@ struct RetainedDisk {
     lease: Option<VmLease>,
     #[serde(default)]
     expired: bool,
+    #[serde(default)]
+    expiry_observed: bool,
+    #[serde(default)]
+    boot_deadline: Option<BootDeadline>,
+}
+
+#[derive(Clone, Copy, Deserialize, Serialize)]
+struct BootDeadline {
+    boot_id: Uuid,
+    expires_at_ms: u64,
 }
 
 impl Firecracker {
-    pub(super) fn persist_lease(&self, id: Uuid, lease: VmLease) -> Result<bool, VmmError> {
-        let machine = match self.machine(id) {
-            Ok(machine) => machine,
-            Err(VmmError::NotFound(_)) => {
-                return Ok(matches!(self.retained_status(id)?,
-                LeaseStatus::Retired { lease: Some(current), .. } if current == lease));
-            }
-            Err(error) => return Err(error),
+    pub(super) fn persist_initial_lease(
+        &self,
+        id: Uuid,
+        seconds: u32,
+        maximum_seconds: u32,
+    ) -> Result<u64, VmmError> {
+        let rejected = VmmError::InvalidState {
+            id,
+            operation: "install initial lease",
         };
-        let _lifecycle = machine.lifecycle.lock().map_err(lock_error)?;
-        let path = machine.directory.join(MARKER);
-        let previous = match read_json::<RetainedDisk>(&path) {
-            Ok(record) => record.lease,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                let archived = self.archived_status(id)?;
-                if let LeaseStatus::Retired { lease: current, .. } = archived {
-                    return Ok(current == Some(lease));
-                }
-                None
-            }
-            Err(error) => return Err(driver_error(error)),
-        };
-        if previous == Some(lease) {
-            return Ok(true);
+        if seconds == 0 || seconds > maximum_seconds {
+            return Err(rejected);
         }
-        if previous.map_or(lease.revision != 1, |old| lease.revision <= old.revision)
+        let machine = self.machine(id)?;
+        let _lifecycle = machine.lifecycle.lock().map_err(lock_error)?;
+        if machine.internal.load(Ordering::Acquire)
             || machine.removing.load(Ordering::Acquire)
             || !machine.alive().map_err(driver_error)?
-            || !self
-                .leases
-                .set(id, &machine, previous, lease)
-                .map_err(driver_error)?
+            || machine.retain_disk.load(Ordering::Acquire)
         {
-            return Ok(false);
+            return Err(rejected);
+        }
+        machine.hosted.store(true, Ordering::Release);
+        let window = leases::LeaseWindow::new(maximum_seconds).map_err(driver_error)?;
+        let lease = VmLease {
+            revision: 1,
+            expires_at_ms: window.wall_ms + u64::from(seconds) * 1000,
+        };
+        if !self
+            .leases
+            .install(id, &machine, window, lease)
+            .map_err(driver_error)?
+        {
+            return Err(rejected);
         }
         let record = RetainedDisk {
             sandbox_id: id,
@@ -57,18 +67,81 @@ impl Firecracker {
             ),
             lease: Some(lease),
             expired: false,
+            expiry_observed: false,
+            boot_deadline: window.deadline(lease).map(|expires_at_ms| BootDeadline {
+                boot_id: self.boot_id,
+                expires_at_ms,
+            }),
         };
-        // The API has journaled the lease change before dispatch. Arm the new
-        // cutoff while the previous lease is live. If persistence fails, stop
-        // compute and leave the API to reconcile the durable outcome.
-        if let Err(error) = write_json(&path, &record) {
-            self.leases
-                .stop_after_write_error(id)
-                .map_err(driver_error)?;
-            return Err(driver_error(error));
-        }
+        write_json(&machine.directory.join(MARKER), &record).map_err(driver_error)?;
         machine.retain_disk.store(true, Ordering::Release);
-        Ok(true)
+        if !machine.alive().map_err(driver_error)? || machine.lease_expired.load(Ordering::Acquire)
+        {
+            return Err(rejected);
+        }
+        Ok(window.wall_ms)
+    }
+
+    pub(super) fn persist_lease(&self, id: Uuid, lease: VmLease) -> Result<bool, VmmError> {
+        let machine = match self.machine(id) {
+            Ok(machine) => machine,
+            Err(VmmError::NotFound(_)) => return self.acknowledge_expired_lease(id, lease),
+            Err(error) => return Err(error),
+        };
+        let _lifecycle = machine.lifecycle.lock().map_err(lock_error)?;
+        let Some((current, _)) = self.leases.current(id).map_err(driver_error)? else {
+            return self.acknowledge_expired_lease(id, lease);
+        };
+        if current == lease {
+            return Ok(machine.lease_expired.load(Ordering::Acquire)
+                || (!machine.removing.load(Ordering::Acquire)
+                    && machine.alive().map_err(driver_error)?));
+        }
+        if machine.removing.load(Ordering::Acquire)
+            || !machine.alive().map_err(driver_error)?
+            || current.revision >= lease.revision
+        {
+            return Ok(false);
+        }
+        let Some(expires_at_ms) = self
+            .leases
+            .proposed_deadline(id, lease)
+            .map_err(driver_error)?
+        else {
+            return Ok(false);
+        };
+        let path = machine.directory.join(MARKER);
+        let previous: RetainedDisk = read_json(&path).map_err(driver_error)?;
+        let record = RetainedDisk {
+            lease: Some(lease),
+            boot_deadline: Some(BootDeadline {
+                boot_id: self.boot_id,
+                expires_at_ms,
+            }),
+            ..previous
+        };
+        // Keep enforcing the old cutoff during disk I/O. A competing expiry
+        // wins unless the durable write completes and the VM is still live.
+        let commit = write_json(&path, &record).and_then(|()| self.leases.update(id, lease));
+        match commit {
+            Ok(true) => Ok(true),
+            Ok(false) => {
+                write_json(&path, &previous).map_err(driver_error)?;
+                Ok(false)
+            }
+            Err(error) => {
+                self.leases
+                    .stop_after_write_error(id)
+                    .map_err(driver_error)?;
+                Err(driver_error(error))
+            }
+        }
+    }
+
+    fn acknowledge_expired_lease(&self, id: Uuid, lease: VmLease) -> Result<bool, VmmError> {
+        Ok(self
+            .archived_disk(id)?
+            .is_some_and(|record| record.expiry_observed && record.lease == Some(lease)))
     }
 
     pub(super) fn retained_status(&self, id: Uuid) -> Result<LeaseStatus, VmmError> {
@@ -82,14 +155,21 @@ impl Firecracker {
     }
 
     fn archived_status(&self, id: Uuid) -> Result<LeaseStatus, VmmError> {
-        let _disks = self.retained.lock().map_err(lock_error)?;
-        let path = self.retained_dir.join(id.to_string()).join(MARKER);
-        match read_json::<RetainedDisk>(&path) {
-            Ok(record) => Ok(LeaseStatus::Retired {
+        Ok(match self.archived_disk(id)? {
+            Some(record) => LeaseStatus::Retired {
                 lease: record.lease,
                 expired: record.expired,
-            }),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(LeaseStatus::Missing),
+            },
+            None => LeaseStatus::Missing,
+        })
+    }
+
+    fn archived_disk(&self, id: Uuid) -> Result<Option<RetainedDisk>, VmmError> {
+        let _disks = self.retained.lock().map_err(lock_error)?;
+        let path = self.retained_dir.join(id.to_string()).join(MARKER);
+        match read_json(&path) {
+            Ok(record) => Ok(Some(record)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(error) => Err(driver_error(error)),
         }
     }
@@ -115,13 +195,20 @@ impl Firecracker {
         }
         machine.removing.store(true, Ordering::Release);
         machine.terminate().map_err(driver_error)?;
-        let record = marker(&machine.directory, &self.retained_dir, id).map_err(driver_error)?;
-        record
-            .mark_expired(
-                &machine.directory,
-                machine.lease_expired.load(Ordering::Acquire),
-            )
-            .map_err(driver_error)?;
+        let mut record =
+            marker(&machine.directory, &self.retained_dir, id).map_err(driver_error)?;
+        if let Some((lease, expires_at_ms)) = self.leases.current(id).map_err(driver_error)?
+            && machine.directory.exists()
+        {
+            record.lease = Some(lease);
+            record.boot_deadline = Some(BootDeadline {
+                boot_id: self.boot_id,
+                expires_at_ms,
+            });
+            record.expiry_observed = machine.lease_expired.load(Ordering::Acquire);
+            record.expired = record.expiry_observed;
+            write_json(&machine.directory.join(MARKER), &record).map_err(driver_error)?;
+        }
         if machine.network_started.load(Ordering::Relaxed) {
             machine
                 .record
@@ -135,6 +222,8 @@ impl Firecracker {
             .fetch_add(record.disk_mib, Ordering::AcqRel);
         machines.remove(&id);
         self.network_pool.release(machine.record.slot);
+        drop(machines);
+        drop(_disks);
         self.leases.remove(id);
         Ok(())
     }
@@ -176,21 +265,13 @@ impl Firecracker {
     }
 }
 
-impl RetainedDisk {
-    fn mark_expired(&self, directory: &Path, expired: bool) -> io::Result<()> {
-        if expired && !self.expired && directory.exists() {
-            let record = Self {
-                expired: true,
-                ..*self
-            };
-            write_json(&directory.join(MARKER), &record)?;
-        }
-        Ok(())
-    }
-}
-
-pub(super) fn recover_retained(instances: &Path, retained: &Path) -> io::Result<u64> {
+pub(super) fn recover_retained(
+    instances: &Path,
+    retained: &Path,
+    boot_id: Uuid,
+) -> io::Result<u64> {
     let now = unix_millis().map_err(io::Error::other)?;
+    let boot_ms = leases::boot_millis()?;
     for entry in fs::read_dir(instances)? {
         let path = entry?.path();
         if path
@@ -202,11 +283,16 @@ pub(super) fn recover_retained(instances: &Path, retained: &Path) -> io::Result<
             continue;
         }
         match read_json::<RetainedDisk>(&path.join(MARKER)) {
-            Ok(record) => {
-                record.mark_expired(
-                    &path,
-                    record.lease.is_some_and(|lease| lease.expires_at_ms <= now),
-                )?;
+            Ok(mut record) => {
+                if !record.expired
+                    && (record.lease.is_some_and(|lease| lease.expires_at_ms <= now)
+                        || record.boot_deadline.is_some_and(|deadline| {
+                            deadline.boot_id == boot_id && deadline.expires_at_ms <= boot_ms
+                        }))
+                {
+                    record.expired = true;
+                    write_json(&path.join(MARKER), &record)?;
+                }
                 archive(&path, retained, &record)?;
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
@@ -295,23 +381,38 @@ mod tests {
             disk_mib: 32,
             lease: Some(VmLease {
                 revision: 2,
-                expires_at_ms: 1,
+                expires_at_ms: u64::MAX,
             }),
             expired: false,
+            expiry_observed: false,
+            boot_deadline: Some(BootDeadline {
+                boot_id: Uuid::nil(),
+                expires_at_ms: 0,
+            }),
         };
         write_json(&physical.join(MARKER), &record).unwrap();
-        assert_eq!(recover_retained(&instances, &retained).unwrap(), 32);
+        assert_eq!(
+            recover_retained(&instances, &retained, Uuid::nil()).unwrap(),
+            32
+        );
         let destination = retained.join(sandbox_id.to_string());
         assert_eq!(
             fs::read(destination.join("disk")).unwrap(),
             b"customer data"
         );
-        assert_eq!(recover_retained(&instances, &retained).unwrap(), 32);
+        assert_eq!(
+            recover_retained(&instances, &retained, Uuid::nil()).unwrap(),
+            32
+        );
         let archived: RetainedDisk = read_json(&destination.join(MARKER)).unwrap();
         assert!(archived.expired);
+        assert!(!archived.expiry_observed);
         assert_eq!(archived.lease, record.lease);
         write_json(&destination.with_extension("delete.json"), &record).unwrap();
-        assert_eq!(recover_retained(&instances, &retained).unwrap(), 0);
+        assert_eq!(
+            recover_retained(&instances, &retained, Uuid::nil()).unwrap(),
+            0
+        );
         assert_eq!(fs::read_dir(&retained).unwrap().count(), 0);
     }
 }

@@ -22,7 +22,7 @@ const profiles = path.join(state, "profiles");
 const sandboxDir = path.join(work, "disks");
 let node;
 let api;
-let dropLeaseReply = false;
+let killBeforeLeaseReply;
 
 fs.mkdirSync(profiles);
 fs.mkdirSync(sandboxDir);
@@ -121,13 +121,12 @@ const proxy = http.createServer(async (incoming, outgoing) => {
     for await (const chunk of incoming) chunks.push(chunk);
     const body = JSON.parse(Buffer.concat(chunks));
     const reply = await request({ socketPath: nodeSocket }, "POST", "/node", body, nodeToken);
-    if (dropLeaseReply && body.message.operation === "set_hosted_lease") {
-      dropLeaseReply = false;
+    if (killBeforeLeaseReply && body.message.operation === "set_hosted_lease") {
+      const child = killBeforeLeaseReply;
+      killBeforeLeaseReply = undefined;
       assert.equal(reply.body?.message?.result, "lease_updated");
       assert.equal(reply.body.message.value, true, "lease update must be durable before fault injection");
-      // Restart the node after it persisted the lease, before the API can see
-      // the acknowledgement. The API can recover only from its staged intent.
-      node.kill("SIGKILL");
+      child.kill("SIGKILL");
       outgoing.destroy();
       return;
     }
@@ -219,6 +218,8 @@ try {
     Boolean, "expired guest disk was not retained", 2_000);
   assert.equal(networkCount(), 0);
   assert.ok(retained(firstTarget).expired);
+  const retired = await diagnostics();
+  assert.equal(retired.launch_credits.granted_mib, after.launch_credits.granted_mib);
   api = startApi();
   await waitForApi();
   assert.equal((await get(firstTarget)).body.state, "expired");
@@ -238,30 +239,58 @@ try {
   await remove(secondSandbox.target);
   console.log("Node restart after deadline: overdue guest was stopped and disk was retained until scoped deletion.");
 
-  const thirdSandbox = (await manage("POST", "/sandboxes", create("extension-restart", 25))).body.sandbox;
+  const liveSandbox = (await manage("POST", "/sandboxes", create("extension-api-restart", 6))).body.sandbox;
+  const livePatch = {
+    target: liveSandbox.target, budget: budget(), expected_revision: liveSandbox.revision,
+    mutation_id: "live-extension", expires_at: new Date(Date.now() + 25_000).toISOString(),
+    metadata: { renewed: "true" },
+  };
+  killBeforeLeaseReply = api;
+  const apiExit = once(api, "exit", { signal: AbortSignal.timeout(10_000) });
+  const lostAtApi = manage("PATCH", "/sandboxes", livePatch).catch(error => {
+    if (error.code !== "ECONNRESET") throw error;
+  });
+  await apiExit;
+  await lostAtApi;
+  await sleep(Math.max(0, Date.parse(liveSandbox.lease.expires_at) - Date.now() + 100));
+  assert.equal((await trackedInstances()).length, 1, "the durable extension kept compute past the original cutoff");
+  api = startApi();
+  await waitForApi();
+  const recoveredLive = await manage("PATCH", "/sandboxes", { ...livePatch, budget: budget() });
+  assert.equal(recoveredLive.body.state, "applied");
+  assert.equal(Date.parse(recoveredLive.body.sandbox.lease.expires_at), Date.parse(livePatch.expires_at));
+  assert.equal(recoveredLive.body.sandbox.revision, liveSandbox.revision + 1);
+  assert.deepEqual(recoveredLive.body.sandbox.metadata, livePatch.metadata);
+  await remove(liveSandbox.target);
+
+  const thirdSandbox = (await manage("POST", "/sandboxes", create("extension-node-restart", 25))).body.sandbox;
   const expires_at = new Date(Date.now() + 50_000).toISOString();
   const extend = {
     target: thirdSandbox.target, budget: budget(), expected_revision: thirdSandbox.revision,
     mutation_id: "extend-before-lost-reply", expires_at, metadata: { renewed: "true" },
   };
-  dropLeaseReply = true;
+  const [physical] = await trackedInstances();
+  const cgroup = path.join("/sys/fs/cgroup/paperplanes-vms", physical.instance_id, "cgroup.procs");
+  assert.ok(fs.readFileSync(cgroup, "utf8").trim(), "the original process is running");
+  killBeforeLeaseReply = node;
   const nodeExit = once(node, "exit", { signal: AbortSignal.timeout(10_000) });
   const lost = manage("PATCH", "/sandboxes", extend);
   await nodeExit;
+  await poll(() => fs.readFileSync(cgroup, "utf8").trim(), value => value === "",
+    "hosted VM survived loss of the node", 2_000);
   await restartedNode();
   await lost;
   await diagnostics();
   const recovered = await manage("PATCH", "/sandboxes", { ...extend, budget: budget() });
-  assert.equal(recovered.body.state, "applied");
-  assert.equal(Date.parse(recovered.body.sandbox.lease.expires_at), Date.parse(expires_at));
-  assert.equal(recovered.body.sandbox.revision, thirdSandbox.revision + 1);
-  assert.deepEqual(recovered.body.sandbox.metadata, { renewed: "true" });
-  await poll(() => get(thirdSandbox.target), reply => reply?.body?.state === "stopped", "node did not reconcile the stopped VM");
-  const journal = retained(thirdSandbox.target);
-  assert.equal(journal.lease.expires_at_ms, Date.parse(expires_at));
-  assert.equal(journal.expired, false);
+  assert.equal(recovered.body.state, "rejected");
+  assert.equal(recovered.body.reason, "invalid_state");
+  const stopped = (await poll(() => get(thirdSandbox.target), reply => reply?.body?.state === "stopped",
+    "node did not reconcile the stopped VM")).body;
+  assert.equal(stopped.lease.expires_at, thirdSandbox.lease.expires_at);
+  assert.deepEqual(stopped.metadata, thirdSandbox.metadata);
+  assert.equal(retained(thirdSandbox.target).expired, false);
   await remove(thirdSandbox.target);
-  console.log("Extension reply lost during node restart: exact deadline, revision, and metadata survived.");
+  console.log("Lost extension replies reconcile a live VM and reject an extension interrupted by early VM shutdown.");
 
   const v0 = await request(standalone, "POST", "/v0/sandboxes/create-and-exec",
     { sandbox: { profile_id: "agent" }, exec: { argv: ["/bin/true"] } }, "kvm-standalone");

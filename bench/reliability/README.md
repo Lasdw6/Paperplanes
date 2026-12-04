@@ -14,7 +14,9 @@ Build the API fixture with `cargo test -p pp-server --test hosted_lease_kvm
 --no-run`. The fixture supplies the same hosted management routes as the
 runtime and runs in a separate, killable process. The test injects a lost
 lease update acknowledgement on the private Unix socket after the node
-persists it.
+persists it. It checks that losing the API response preserves a live extension,
+and that losing the node stops compute and rejects an unacknowledged extension
+when the VM shut down early.
 
 ## Run the soak
 
