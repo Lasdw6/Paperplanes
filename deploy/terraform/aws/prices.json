@@ -1,0 +1,29 @@
+{
+  "as_of": "2026-12-04",
+  "currency": "USD",
+  "hours_per_month": 730,
+  "sources": {
+    "c5n.metal": "https://aws-pricing.com/c5n.metal.html",
+    "m5n.metal": "https://sparecores.com/server/aws/ec2/m5n.metal",
+    "r7iz.metal-16xl": "https://aws-pricing.com/r7iz.metal-16xl.html",
+    "gp3_gib_month": "https://aws.amazon.com/ebs/pricing/",
+    "nat_hour": "https://aws.amazon.com/vpc/pricing/",
+    "ipv4_hour": "https://aws.amazon.com/vpc/pricing/",
+    "alb_hour": "https://aws.amazon.com/elasticloadbalancing/pricing/",
+    "zone_month": "https://aws.amazon.com/route53/pricing/"
+  },
+  "regions": {
+    "us-east-2": {
+      "instances": {
+        "c5n.metal": {"on_demand": 3.888, "spot": 0.7013},
+        "m5n.metal": {"on_demand": 5.712, "spot": 0.8747},
+        "r7iz.metal-16xl": {"on_demand": 5.952, "spot": 1.2764}
+      },
+      "gp3_gib_month": 0.08,
+      "nat_hour": 0.045,
+      "ipv4_hour": 0.005,
+      "alb_hour": 0.0225,
+      "zone_month": 0.50
+    }
+  }
+}
