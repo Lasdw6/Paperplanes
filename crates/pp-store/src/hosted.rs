@@ -9,6 +9,13 @@ pub enum HostedAdmission {
     Outcome(CreateOutcome),
 }
 
+pub struct HostedLimits {
+    pub max_per_node: u32,
+    pub max_sandboxes: u32,
+    pub disk_mib: u32,
+    pub max_disk_mib: u32,
+}
+
 pub struct HostedRecord {
     pub sandbox: HostedSandbox,
     pub grant: Option<ContinuationGrant>,
@@ -97,7 +104,7 @@ impl Store {
         attempt: &Attempt,
         fingerprint: &[u8],
         reservation: &PreparedReservation,
-        limits: (u32, u32),
+        limits: HostedLimits,
         rejection: impl FnOnce() -> Result<Option<RejectionReason>, StoreError>,
     ) -> Result<HostedAdmission, StoreError> {
         let tx = self
@@ -129,14 +136,15 @@ impl Store {
         let reason = match rejection()? {
             Some(reason) => Some(reason),
             None if draining => Some(RejectionReason::Draining),
+            None if !hosted_disk_fits(&tx, attempt, &limits)? => Some(RejectionReason::Capacity),
             None => match reserve(
                 &tx,
                 &self.account_id,
                 &mut AdmissionCounts::default(),
                 reservation,
                 None,
-                limits.0,
-                limits.1,
+                limits.max_per_node,
+                limits.max_sandboxes,
             ) {
                 Ok(Reservation::New) => None,
                 Err(StoreError::Capacity(_)) => Some(RejectionReason::Capacity),
@@ -155,10 +163,11 @@ impl Store {
         };
         tx.execute(
             "INSERT INTO hosted_attempts
-             (account_id, host_id, attempt_key, operation_id, fingerprint, runtime_account_id, sandbox_id, outcome)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+             (account_id, host_id, attempt_key, operation_id, fingerprint, runtime_account_id, sandbox_id, disk_mib, outcome)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             params![attempt.account_id, attempt.host_id, attempt.attempt_key, attempt.operation_id,
-                fingerprint, self.account_id, launch.then_some(reservation.sandbox.id), serde_json::to_string(&outcome)?],
+                fingerprint, self.account_id, launch.then_some(reservation.sandbox.id),
+                if launch { limits.disk_mib } else { 0 }, serde_json::to_string(&outcome)?],
         )?;
         tx.commit()?;
         Ok(if launch {
@@ -457,6 +466,25 @@ impl Store {
         tx.commit()?;
         Ok(())
     }
+}
+
+// Each admitted disk can become retained. Reserve its full profile size through
+// retirement and release it only once cleanup has been committed.
+fn hosted_disk_fits(
+    db: &Connection,
+    attempt: &Attempt,
+    limits: &HostedLimits,
+) -> Result<bool, StoreError> {
+    let reserved: i64 = db
+        .prepare_cached(
+            "SELECT coalesce(sum(a.disk_mib), 0) FROM hosted_attempts AS a
+         JOIN sandboxes AS s ON s.account_id = a.runtime_account_id AND s.id = a.sandbox_id
+         WHERE a.account_id = ?1 AND a.host_id = ?2 AND s.deleted = 0",
+        )?
+        .query_row(params![attempt.account_id, attempt.host_id], |row| {
+            row.get(0)
+        })?;
+    Ok(reserved.saturating_add(i64::from(limits.disk_mib)) <= i64::from(limits.max_disk_mib))
 }
 
 fn attempt_row(

@@ -157,7 +157,7 @@ fn payload<T>(
         .map_err(|_| HostedFailure::invalid())
 }
 
-fn cap_budget(budget: &mut wire::Budget) -> Result<(), HostedFailure> {
+fn cap_budget(budget: &mut wire::Budget) -> Result<Instant, HostedFailure> {
     if budget.remaining_ms == 0 || !(1..=9_007_199_254_740_991).contains(&budget.deadline_ms) {
         return Err(HostedFailure::invalid());
     }
@@ -165,7 +165,7 @@ fn cap_budget(budget: &mut wire::Budget) -> Result<(), HostedFailure> {
     budget.deadline_ms = budget
         .deadline_ms
         .min(now.saturating_add(budget.remaining_ms.into()));
-    Ok(())
+    Ok(Instant::now() + Duration::from_millis(budget.deadline_ms.saturating_sub(now)))
 }
 
 fn valid_target(target: &wire::Target) -> bool {
@@ -197,13 +197,13 @@ async fn create(
     {
         return Err(HostedFailure::denied());
     }
-    cap_budget(&mut request.budget)?;
+    let deadline = cap_budget(&mut request.budget)?;
     // Unlike the standalone create handler, a disconnected caller does not cancel
     // this blocking worker. The durable attempt remains available for lookup.
     Ok(Json(
         state
             .app
-            .mutate(move |runtime| runtime.hosted_create(&state.enrollment, request))
+            .mutate(move |runtime| runtime.hosted_create(&state.enrollment, request, deadline))
             .await?,
     ))
 }

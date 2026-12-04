@@ -86,7 +86,18 @@ fn seed(store: &mut Store, fixture: &Value, target: &wire::Target, jkt: Option<S
     .unwrap();
     assert!(matches!(
         store
-            .admit_hosted(&attempt, b"fixture", &prepared, (10, 10), || Ok(None))
+            .admit_hosted(
+                &attempt,
+                b"fixture",
+                &prepared,
+                pp_store::HostedLimits {
+                    max_per_node: 10,
+                    max_sandboxes: 10,
+                    disk_mib: 1,
+                    max_disk_mib: 10,
+                },
+                || Ok(None)
+            )
             .unwrap(),
         HostedAdmission::Launch
     ));

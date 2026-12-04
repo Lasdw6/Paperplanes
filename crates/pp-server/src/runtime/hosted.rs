@@ -1,7 +1,7 @@
 use super::*;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use pp_api::hosted as wire;
-use pp_store::{HostedAdmission, HostedMutation, HostedReceipt, HostedRecord};
+use pp_store::{HostedAdmission, HostedLimits, HostedMutation, HostedReceipt, HostedRecord};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -17,6 +17,8 @@ pub struct HostedEnrollment {
     pub data_origin: String,
     pub trust_root_id: String,
     pub profiles: BTreeMap<String, HostedProfile>,
+    #[serde(default = "default_disk_limit_mib")]
+    pub retained_disk_limit_mib: NonZeroU32,
 }
 
 #[derive(Deserialize)]
@@ -24,6 +26,10 @@ pub struct HostedEnrollment {
 pub struct HostedProfile {
     pub revision: String,
     pub lease: wire::LeasePolicy,
+}
+
+fn default_disk_limit_mib() -> NonZeroU32 {
+    NonZeroU32::new(500 * 1024).expect("positive disk quota")
 }
 
 impl HostedEnrollment {
@@ -146,11 +152,11 @@ impl Runtime {
         &self,
         enrollment: &HostedEnrollment,
         mut request: wire::Create,
+        deadline: Instant,
     ) -> Result<wire::CreateOutcome, RuntimeError> {
         self.storage.require_available()?;
         let attempt = &request.attempt;
         let now = now_ms()?;
-        let deadline = deadline(&request.budget, now);
         request.budget = EMPTY_BUDGET;
         if let Some(binding) = &mut request.binding {
             binding.operations.sort();
@@ -178,10 +184,12 @@ impl Runtime {
         });
         let lock = self.sandbox_lock(id)?;
         let _guard = lock.lock().map_err(|_| RuntimeError::Poisoned)?;
-        let limits = (
-            profile.map_or(0, |profile| profile.admission.max_per_node.get()),
-            self.max_sandboxes.get(),
-        );
+        let limits = HostedLimits {
+            max_per_node: profile.map_or(0, |profile| profile.admission.max_per_node.get()),
+            max_sandboxes: self.max_sandboxes.get(),
+            disk_mib: profile.map_or(0, |profile| profile.resources.disk_mb.get()),
+            max_disk_mib: enrollment.retained_disk_limit_mib.get(),
+        };
         let mut store = self.store()?;
         self.storage.require_available()?;
         let binding_revoked = match &request.binding {
@@ -233,7 +241,7 @@ impl Runtime {
                 }
                 self.hosted_node(NodeRequest::RetainDisk { id })
             });
-        if launched.is_err() {
+        if launched.is_err() || Instant::now() >= deadline {
             self.backend.delete(id)?;
             return self.store()?.fail_hosted(id, "readiness_failed")?.ok_or(
                 RuntimeError::Conflict("hosted attempt is no longer pending"),

@@ -5,7 +5,7 @@ use axum::{
 };
 use pp_api::hosted::{self as wire, CreateOutcome, DeleteOutcome, PatchOutcome, RejectionReason};
 use pp_server::{HostedLifecycle, HostedManagementCredentials, RuntimeToken, hosted_lifecycle};
-use pp_store::{HostedAdmission, PreparedReservation, Store, StoreError};
+use pp_store::{HostedAdmission, HostedLimits, PreparedReservation, Store, StoreError};
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::{
@@ -34,6 +34,10 @@ async fn open_store(path: &Path) -> Store {
 }
 
 async fn open(path: &Path, max: u32) -> HostedLifecycle {
+    open_with_disk_limit(path, max, 500 * 1024).await
+}
+
+async fn open_with_disk_limit(path: &Path, max: u32, disk_limit_mib: u32) -> HostedLifecycle {
     hosted_lifecycle(
         open_store(path).await,
         RuntimeToken::new(STANDALONE).unwrap(),
@@ -42,7 +46,7 @@ async fn open(path: &Path, max: u32) -> HostedLifecycle {
         NonZeroU32::new(max).unwrap(),
         serde_json::from_value(json!({
             "account_id": "acme", "host_id": "host-1", "data_origin": "https://host.example",
-            "trust_root_id": "root-1",
+            "trust_root_id": "root-1", "retained_disk_limit_mib": disk_limit_mib,
             "profiles": {"agent": {"revision": "rev-1", "lease": {"default_seconds": 60, "maximum_seconds": 120}}}
         })).unwrap(),
         HostedManagementCredentials {
@@ -367,6 +371,90 @@ async fn customer_delete_hides_a_protected_hosted_record() {
 }
 
 #[tokio::test]
+async fn retired_disks_keep_their_quota_until_authorized_deletion() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("runtime.sqlite");
+    let disk_mib = pp_profile::built_in_profiles()
+        .unwrap()
+        .into_iter()
+        .find(|profile| profile.id == "agent")
+        .unwrap()
+        .resources
+        .disk_mb
+        .get();
+    let app = open_with_disk_limit(&db, 2, disk_mib).await.management;
+    let mut create = fixture();
+    create.timeout_seconds = Some(1);
+    let original = ready(posted(&app, CREATE_PATH, MANAGEMENT, &create).await);
+    assert_eq!(
+        ready(posted(&app, CREATE_PATH, MANAGEMENT, &create).await),
+        original
+    );
+
+    let mut foreign = create.clone();
+    foreign.attempt.account_id = "other-account".into();
+    let lookup = wire::CreateStatus {
+        attempt: foreign.attempt.clone(),
+    };
+    assert!(matches!(
+        posted(&app, STATUS_PATH, MANAGEMENT, lookup).await,
+        CreateOutcome::Unknown { .. }
+    ));
+    assert_eq!(
+        request(&app, "POST", CREATE_PATH, MANAGEMENT, foreign)
+            .await
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    let expired: wire::Sandbox = posted(
+        &app,
+        GET_PATH,
+        MANAGEMENT,
+        wire::Get {
+            target: original.target.clone(),
+        },
+    )
+    .await;
+    assert_eq!(expired.state, wire::SandboxState::Expired);
+    drop(app);
+    let app = open_with_disk_limit(&db, 2, disk_mib).await.management;
+    create.attempt.attempt_key = "quota-check".into();
+    create.attempt.operation_id = "quota-check".into();
+    create.budget = budget();
+    assert!(matches!(
+        posted(&app, CREATE_PATH, MANAGEMENT, &create).await,
+        CreateOutcome::Rejected {
+            reason: RejectionReason::Capacity,
+            ..
+        }
+    ));
+
+    assert!(matches!(
+        posted(
+            &app,
+            DELETE_PATH,
+            DELETE,
+            wire::Delete {
+                target: original.target,
+                budget: budget(),
+                operation_id: "delete-retained".into(),
+                originating_key_id: "key-1".into(),
+            }
+        )
+        .await,
+        DeleteOutcome::Absent { .. }
+    ));
+    create.attempt.attempt_key = "quota-released".into();
+    create.attempt.operation_id = "quota-released".into();
+    assert!(matches!(
+        posted(&app, CREATE_PATH, MANAGEMENT, create).await,
+        CreateOutcome::Ready { .. }
+    ));
+}
+
+#[tokio::test]
 async fn recovery_fences_an_unfinished_hosted_reservation() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("runtime.sqlite");
@@ -386,7 +474,18 @@ async fn recovery_fences_an_unfinished_hosted_reservation() {
     .unwrap();
     assert!(matches!(
         store
-            .admit_hosted(&create.attempt, &[1], &pending, (1, 1), || Ok(None))
+            .admit_hosted(
+                &create.attempt,
+                &[1],
+                &pending,
+                HostedLimits {
+                    max_per_node: 1,
+                    max_sandboxes: 1,
+                    disk_mib: 1,
+                    max_disk_mib: 1,
+                },
+                || Ok(None)
+            )
             .unwrap(),
         HostedAdmission::Launch
     ));

@@ -2,7 +2,7 @@
 
 mod hosted;
 mod hosted_data;
-pub use hosted::{HostedAdmission, HostedMutation, HostedReceipt, HostedRecord};
+pub use hosted::{HostedAdmission, HostedLimits, HostedMutation, HostedReceipt, HostedRecord};
 pub use hosted_data::{JournalUpdate, NonceUse, ProofUse};
 
 use pp_api::{
