@@ -1,10 +1,18 @@
 import { deepEqual, equal, throws } from 'node:assert/strict';
 import { test } from 'node:test';
-import { assess, planCounts, quantiles, ratioCounts, summarizeHost } from './results.mjs';
+import { assess, planCounts, quantiles, ratioCounts, runningCgroups, summarizeHost } from './results.mjs';
 
 const id = '00000000-0000-4000-8000-000000000001';
 const baseline = { create: { p50: 100, p95: 100 } };
 const meta = { profile: { resources: { memory_mb: 2048 } }, service_fd_limits: {} };
+
+test('identifies the running warm cohort by host ID and excludes parked or unknown VMs', () => {
+  deepEqual(runningCgroups({ vms: {
+    [id]: { state: 'Running' },
+    parked: { state: 'Paused' },
+    starting: { state: null },
+  } }), [id]);
+});
 
 function syntheticRun({ memoryStall = 0, ioStall = 0, oom = 0 } = {}) {
   const snapshots = [0, 1, 2, 3].map((n) => ({
