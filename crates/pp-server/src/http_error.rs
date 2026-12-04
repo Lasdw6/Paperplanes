@@ -55,6 +55,11 @@ impl From<RuntimeError> for HttpError {
     fn from(error: RuntimeError) -> Self {
         match error {
             RuntimeError::NotFound(message) => Self::not_found(message),
+            RuntimeError::SandboxDead => Self::new(
+                StatusCode::GONE,
+                ErrorCode::SandboxDead,
+                "sandbox VM exited",
+            ),
             RuntimeError::BadRequest(message) => Self::bad_request(message),
             RuntimeError::Conflict(message) => {
                 Self::new(StatusCode::CONFLICT, ErrorCode::Conflict, message)

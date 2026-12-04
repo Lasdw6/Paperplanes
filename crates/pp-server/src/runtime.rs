@@ -29,6 +29,8 @@ const RECONCILE_LOG_INTERVAL: Duration = Duration::from_secs(60);
 pub enum RuntimeError {
     #[error("{0}")]
     NotFound(&'static str),
+    #[error("sandbox VM exited")]
+    SandboxDead,
     #[error("{0}")]
     BadRequest(&'static str),
     #[error("{0}")]
@@ -280,7 +282,7 @@ impl Runtime {
             self.cancel_reservation(sandbox.id)
         } else {
             self.store()?
-                .mark_sandbox_deleted(sandbox.id)
+                .mark_sandbox_dead(sandbox.id)
                 .map_err(RuntimeError::from)
         };
         match result {
@@ -425,7 +427,9 @@ impl Runtime {
             .reservation_result(reservation)?
             .map(|(mut sandbox, ready)| {
                 if ready {
-                    sandbox.state = SandboxState::Running;
+                    if sandbox.state != SandboxState::Dead {
+                        sandbox.state = SandboxState::Running;
+                    }
                     CreateOutcome::Replay(sandbox)
                 } else {
                     CreateOutcome::Pending(reservation)
@@ -469,6 +473,9 @@ impl Runtime {
         let mut sandbox = self.get(id)?;
         ensure_unprotected(&sandbox)?;
         self.ensure_current_node(&sandbox)?;
+        if sandbox.state == SandboxState::Dead {
+            return Err(RuntimeError::SandboxDead);
+        }
         if sandbox.state == state {
             return Ok(sandbox);
         }
@@ -518,6 +525,9 @@ impl Runtime {
         let lookup = lookup.map(|started| started.elapsed());
         ensure_unprotected(&sandbox)?;
         self.ensure_current_node(&sandbox)?;
+        if sandbox.state == SandboxState::Dead {
+            return Err(RuntimeError::SandboxDead);
+        }
         if sandbox.state == SandboxState::Paused {
             return Err(RuntimeError::Conflict("sandbox is paused"));
         }
@@ -527,7 +537,7 @@ impl Runtime {
         if let Some(started) = admission {
             record_exec_phase(id, "exec_admit", started.elapsed());
         }
-        match self.backend.call(NodeRequest::Guest { id, request })? {
+        match self.call_live_vm(NodeRequest::Guest { id, request })? {
             NodeReply::Guest(Reply::NotFound) => {
                 Err(RuntimeError::NotFound("guest file not found"))
             }
@@ -552,11 +562,18 @@ impl Runtime {
     }
 
     fn set_vm_state(&self, id: Uuid, state: SandboxState) -> Result<(), RuntimeError> {
-        self.backend.call(NodeRequest::SetPaused {
+        self.call_live_vm(NodeRequest::SetPaused {
             id,
             paused: state == SandboxState::Paused,
         })?;
         Ok(())
+    }
+
+    fn call_live_vm(&self, request: NodeRequest) -> Result<NodeReply, RuntimeError> {
+        match self.backend.call(request) {
+            Err(RuntimeError::Driver(VmmError::NotFound(_))) => Err(RuntimeError::SandboxDead),
+            result => result,
+        }
     }
 
     fn start_vm(&self, id: Uuid, profile: Profile) -> Result<(), RuntimeError> {

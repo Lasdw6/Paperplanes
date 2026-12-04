@@ -232,6 +232,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
             };
             vmm.prepare_network_pool(&profiles, network_pool_size)?;
             let vmm = std::sync::Arc::new(vmm);
+            let _reaper = vmm.start_exit_reaper()?;
             vmm.prepare_warm_profiles(&profiles)?;
             let router = pp_server::node_router_shared(vmm.clone(), auth);
             let shutdown_vmm = vmm.clone();

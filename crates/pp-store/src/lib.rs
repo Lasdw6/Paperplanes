@@ -15,9 +15,9 @@ use std::time::{Duration, Instant};
 use thiserror::Error;
 use uuid::Uuid;
 
-const SCHEMA_VERSION: u32 = 2;
+const SCHEMA_VERSION: u32 = 3;
 const IDEMPOTENCY_TTL_MS: u64 = 24 * 60 * 60 * 1_000;
-const SANDBOX_COLUMNS: &str = "id, profile_id, template_id, node_id, state, labels, created_at_ms";
+const SANDBOX_COLUMNS: &str = "id, profile_id, template_id, node_id,     CASE WHEN dead = 1 THEN 'dead' ELSE state END, labels, created_at_ms";
 const BUSY_TIMEOUT: Duration = Duration::from_secs(3);
 
 #[derive(Debug, Error)]
@@ -146,12 +146,15 @@ impl Store {
         db.pragma_update(None, "foreign_keys", true)?;
         let version = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
         match version {
-            0 | 1 => {
+            0..=2 => {
                 let tx = db.transaction()?;
                 if version == 0 {
                     tx.execute_batch(include_str!("../migrations/0001_initial.sql"))?;
                 }
-                tx.execute_batch(include_str!("../migrations/0002_admission.sql"))?;
+                if version < 2 {
+                    tx.execute_batch(include_str!("../migrations/0002_admission.sql"))?;
+                }
+                tx.execute_batch(include_str!("../migrations/0003_sandbox_death.sql"))?;
                 tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
                 tx.commit()?;
             }
@@ -382,7 +385,7 @@ impl Store {
         self.list(
             &format!(
                 "SELECT {SANDBOX_COLUMNS} FROM sandboxes
-                      WHERE account_id = ?1 AND deleted = 0 AND ready = 1 ORDER BY created_at_ms, id"
+                      WHERE account_id = ?1 AND deleted = 0 AND dead = 0 AND ready = 1 ORDER BY created_at_ms, id"
             ),
             sandbox_row,
         )
@@ -403,8 +406,17 @@ impl Store {
     pub fn update_sandbox_state(&self, id: Uuid, state: SandboxState) -> Result<(), StoreError> {
         self.update_sandbox(
             id,
-            "UPDATE sandboxes SET state = ?3 WHERE account_id = ?1 AND id = ?2 AND deleted = 0",
+            "UPDATE sandboxes SET state = ?3 WHERE account_id = ?1 AND id = ?2 AND deleted = 0 AND dead = 0",
             params![self.account_id, id, sandbox_state_name(state)],
+        )
+    }
+
+    pub fn mark_sandbox_dead(&self, id: Uuid) -> Result<(), StoreError> {
+        self.update_sandbox(
+            id,
+            "UPDATE sandboxes SET dead = 1
+             WHERE account_id = ?1 AND id = ?2 AND deleted = 0 AND ready = 1",
+            params![self.account_id, id],
         )
     }
 
@@ -473,7 +485,7 @@ fn reserve<'a>(
     let total = match &mut counts.total {
         Some(total) => total,
         slot @ None => slot.insert(
-            db.prepare_cached("SELECT count(*) FROM sandboxes WHERE deleted = 0")?
+            db.prepare_cached("SELECT count(*) FROM sandboxes WHERE deleted = 0 AND dead = 0")?
                 .query_row([], |row| row.get(0))?,
         ),
     };
@@ -493,7 +505,7 @@ fn reserve<'a>(
         std::collections::hash_map::Entry::Vacant(entry) => entry.insert(
             db.prepare_cached(
                 "SELECT count(*) FROM sandboxes
-             WHERE deleted = 0 AND account_id = ?1 AND node_id = ?2 AND profile_id = ?3",
+             WHERE deleted = 0 AND dead = 0 AND account_id = ?1 AND node_id = ?2 AND profile_id = ?3",
             )?
             .query_row(
                 params![account_id, sandbox.node_id, sandbox.profile_id],
@@ -544,9 +556,9 @@ fn idempotent_reservation(
     key: &str,
 ) -> Result<Option<ExistingReservation>, StoreError> {
     let previous = db
-        .prepare_cached(concat!(
-            "SELECT id, profile_id, template_id, node_id, state, labels, created_at_ms, ready ",
-            "FROM sandboxes WHERE account_id = ?1 AND idempotency_key = ?2 AND created_at_ms > ?3"
+        .prepare_cached(&format!(
+            "SELECT {SANDBOX_COLUMNS}, ready FROM sandboxes
+             WHERE account_id = ?1 AND idempotency_key = ?2 AND created_at_ms > ?3"
         ))?
         .query_row(params![account_id, key, request.key_cutoff()], |row| {
             Ok((sandbox_row(row)?, row.get::<_, bool>(7)?))
@@ -558,7 +570,9 @@ fn idempotent_reservation(
         {
             return ExistingReservation::KeyConflict;
         }
-        original.state = SandboxState::Running;
+        if original.state != SandboxState::Dead {
+            original.state = SandboxState::Running;
+        }
         if ready {
             ExistingReservation::Replay(original)
         } else {
@@ -585,6 +599,7 @@ fn sandbox_state_name(state: SandboxState) -> &'static str {
     match state {
         SandboxState::Running => "running",
         SandboxState::Paused => "paused",
+        SandboxState::Dead => "dead",
     }
 }
 
@@ -592,6 +607,7 @@ fn sandbox_row(row: &Row<'_>) -> rusqlite::Result<Sandbox> {
     let state = match row.get_ref(4)?.as_str()? {
         "running" => SandboxState::Running,
         "paused" => SandboxState::Paused,
+        "dead" => SandboxState::Dead,
         _ => return Err(rusqlite::Error::InvalidQuery),
     };
     let timestamp: i64 = row.get(6)?;

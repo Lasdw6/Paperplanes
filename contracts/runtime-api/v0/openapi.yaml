@@ -321,7 +321,7 @@ paths:
           format: uuid
       responses:
         '200':
-          description: Sandbox
+          description: Sandbox, including terminal state after VM loss
           content:
             application/json:
               schema:
@@ -457,6 +457,12 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorEnvelope'
+        '410':
+          description: Sandbox VM exited
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
         '500':
           description: Internal error
           content:
@@ -522,6 +528,12 @@ paths:
                 $ref: '#/components/schemas/ErrorEnvelope'
         '409':
           description: Sandbox is protected or paused
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '410':
+          description: Sandbox VM exited
           content:
             application/json:
               schema:
@@ -596,6 +608,12 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorEnvelope'
+        '410':
+          description: Sandbox VM exited
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
         '500':
           description: Internal error
           content:
@@ -657,6 +675,12 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorEnvelope'
+        '410':
+          description: Sandbox VM exited
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
         '500':
           description: Internal error
           content:
@@ -708,6 +732,12 @@ paths:
                 $ref: '#/components/schemas/ErrorEnvelope'
         '409':
           description: Sandbox is protected
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '410':
+          description: Sandbox VM exited
           content:
             application/json:
               schema:
@@ -860,6 +890,7 @@ components:
     ErrorCode:
       type: string
       enum:
+      - sandbox_dead
       - bad_request
       - unauthorized
       - forbidden
@@ -1127,6 +1158,7 @@ components:
       enum:
       - running
       - paused
+      - dead
     Template:
       type: object
       required:
