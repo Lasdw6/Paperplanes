@@ -181,7 +181,10 @@ pub enum RejectionReason {
 #[serde(tag = "state", deny_unknown_fields)]
 pub enum CreateOutcome {
     #[serde(rename = "ready")]
-    Ready { attempt: Attempt, sandbox: Sandbox },
+    Ready {
+        attempt: Attempt,
+        sandbox: Box<Sandbox>,
+    },
     #[serde(rename = "pending")]
     Pending { attempt: Attempt },
     #[serde(rename = "rejected")]
@@ -216,7 +219,7 @@ pub enum PatchOutcome {
     #[serde(rename = "applied")]
     Applied {
         mutation_id: String,
-        sandbox: Sandbox,
+        sandbox: Box<Sandbox>,
     },
     #[serde(rename = "rejected")]
     Rejected { mutation_id: String, reason: String },
