@@ -1,0 +1,151 @@
+# Paperplanes Node SDK
+
+The hosted API manages sandboxes on your enrolled hosts. Guest commands and
+files go directly to your runtime over HTTPS.
+
+Install on Node.js 22.19 or newer.
+
+```sh
+npm install @paperplanes/sdk
+```
+
+## Quickstart for E2B and Daytona users
+
+In the SDK configuration, switch the base URL to
+`https://api.paperplanes.sh/v1` and use a Paperplanes account API key from
+[keys.paperplanes.sh](https://keys.paperplanes.sh). Use an enrolled Paperplanes
+profile in place of your E2B template or Daytona snapshot. Pin the runtime
+origin from your own enrollment configuration. For a private runtime, the
+caller also needs network access and can supply its CA via `{ ca: pem }`.
+
+Use a key with `sandboxes:create`, `sandboxes:read`, `sandboxes:update`, and
+the requested `data:*` scopes for this example. Use a customer-held key with
+`sandboxes:delete` for the explicit cleanup call.
+
+```ts
+import { PaperplanesClient } from '@paperplanes/sdk';
+
+const baseUrl = 'https://api.paperplanes.sh/v1';
+const client = new PaperplanesClient({
+  baseUrl,
+  apiKey: process.env.PAPERPLANES_API_KEY!,
+  runtimeOrigins: { 'https://sandboxes.example.com': {} },
+});
+
+try {
+  const { sandbox, runtime, etag } = await client.createSandbox({
+    profile_id: 'agent',
+    access: { operations: ['exec', 'files:read', 'files:write'] },
+  });
+  if (!runtime) throw new Error('Expected direct runtime access');
+
+  console.log(await runtime.exec({ argv: ['/bin/sh', '-c', 'printf hello'] }));
+  await runtime.uploadFile('/tmp/hello.txt', Buffer.from('hello'));
+  console.log((await runtime.downloadFile('/tmp/hello.txt')).toString('utf8'));
+
+  await client.patchSandbox(sandbox.id, {
+    expires_at: new Date(Date.parse(sandbox.expires_at) + 60_000).toISOString(),
+  }, { etag });
+
+  // Explicit customer cleanup with a delete-scoped account key.
+  const cleanup = new PaperplanesClient({
+    baseUrl,
+    apiKey: process.env.PAPERPLANES_DELETE_KEY!,
+  });
+  try {
+    await cleanup.deleteSandbox(sandbox.id);
+  } finally {
+    await cleanup.close();
+  }
+} finally {
+  await client.close();
+}
+```
+
+`listSandboxes` and `listProfiles` return cursor pages. Pass the returned
+`next_cursor` as `cursor` with the same filters until it is null.
+`getSandbox` returns the current observation and strong ETag. If the lease
+update is confirmed via polling, its result contains the sandbox ID. Read the
+sandbox again for the current ETag. If the API returns `revision_mismatch`,
+re-read and decide whether to submit the change against the new revision.
+
+## Retries and access during an outage
+
+The SDK generates one idempotency key per create and reuses it across a lost
+reply and operation polling. For durable create recovery, supply your own
+`idempotencyKey` and, for a data-bound create, a `DpopKey.generate()` result in
+the second argument. Persist both securely before create. Reuse the original
+input, idempotency key, binding key, and account-key lineage when reconciling an
+ambiguous outcome. Use `DpopKey.fromPkcs8()` to load an exported key.
+
+The SDK renews direct credentials with the customer runtime as needed. To
+reconnect after a process restart during a control API outage, save the
+runtime's `getBinding()` fields and the key's `exportPkcs8()` in your secret
+store. Restore the key with `DpopKey.fromPkcs8()` and pass the restored binding
+to `client.openRuntime()`. The customer runtime enforces the existing lease
+and local revocations throughout. `client.exchangeAccess()` is available when
+the hosted API is reachable and your key has `sandboxes:connect` and the
+requested data scopes.
+
+API failures throw `PaperplanesError` with a stable `code` and available
+request ID, HTTP status, retry interval, or operation ID under `options`.
+Guest exit codes are returned in the exec result. The runtime supports bounded
+commands and files up to 1 MiB at absolute guest paths.
+
+## ComputeSDK
+
+Install the adapter's peers on Linux or macOS.
+
+```sh
+npm install @paperplanes/sdk @computesdk/provider computesdk
+```
+
+Keep your ComputeSDK instance calls and change the configured provider,
+base URL, and account key. Map existing E2B or Daytona template selectors to
+the corresponding enrolled profile.
+
+```ts
+import { PaperplanesClient } from '@paperplanes/sdk';
+import { paperplanes } from '@paperplanes/sdk/computesdk';
+
+const client = new PaperplanesClient({
+  baseUrl: 'https://api.paperplanes.sh/v1',
+  apiKey: process.env.PAPERPLANES_API_KEY!,
+  runtimeOrigins: { 'https://sandboxes.example.com': {} },
+});
+const deleteClient = new PaperplanesClient({
+  apiKey: process.env.PAPERPLANES_DELETE_KEY!,
+});
+const compute = paperplanes({
+  client,
+  deleteClient,
+  profileId: 'agent',
+  profiles: { 'my-e2b-template': 'agent', 'my-daytona-template': 'agent' },
+});
+
+try {
+  const instance = await compute.instances.create({ timeout: 30_000 });
+  try {
+    console.log(await instance.runCommand('printf hello'));
+  } finally {
+    await instance.destroy();
+  }
+} finally {
+  await Promise.all([client.close(), deleteClient.close()]);
+}
+```
+
+ComputeSDK get and list can inspect sandboxes visible to the account key.
+Commands and file access require the original runtime binding. It is
+available automatically for sandboxes created with the same client and can
+be reopened with `openRuntime` after restart. Port URLs and previews are
+unsupported in this release.
+
+## Development
+
+Run `npm run check` and `npm test` with Node.js and OpenSSL available. The unit
+tests use the [public OpenAPI snapshot](test/fixtures/openapi.json) pinned to
+[pprplanes commit dc95f60](https://github.com/Lasdw6/pprplanes/blob/dc95f602486b13206e2861d560451eea1a93f22b/docs/hosted-api/v1/openapi.json)
+and the repository's [runtime conformance fixtures](../../contracts/runtime-api/hosted-v1/conformance.json).
+CI also runs `PP_SDK_RUNTIME=/path/to/paperplanes npm run test:integration`
+against the runtime's local development driver and a loopback control API.

@@ -32,6 +32,12 @@ ID for a changed definition. See [disk I/O settings](docs/install.md#disk-io)
 for profile bandwidth, burst credits, and peak overrides. The browser,
 desktop, and CI examples remain declarative in this release.
 
+## Use the hosted sandbox API
+
+For sandboxes on a Paperplanes-enrolled host, use the
+[TypeScript SDK quickstart](packages/sdk/README.md). It covers account keys,
+E2B and Daytona migration, direct runtime access, and the ComputeSDK provider.
+
 ## Architecture
 
 ~~~text

@@ -1,0 +1,76 @@
+export type DataOperation = 'exec' | 'files:read' | 'files:write' | 'ports' | 'pty';
+export type SandboxState = 'running' | 'stopped' | 'expired';
+export type Metadata = Record<string, string>;
+
+export interface CreateSandbox {
+  profile_id: string;
+  timeout_seconds?: number;
+  metadata?: Metadata;
+  placement?: { region?: string; zone?: string; host_labels?: Metadata };
+  access?: { operations: readonly DataOperation[]; customer_intent?: string };
+}
+
+export interface Sandbox {
+  id: string;
+  state: SandboxState;
+  profile_id: string;
+  workload_id: string | null;
+  region: string;
+  metadata: Metadata;
+  created_at: string;
+  observed_at: string;
+  stale: boolean;
+  expires_at: string;
+  data_origin: string;
+}
+
+export interface SandboxVersion {
+  sandbox: Sandbox;
+  etag: string;
+}
+
+export interface SandboxPatch {
+  expires_at?: string;
+  metadata?: Metadata;
+}
+
+export interface CursorQuery {
+  limit?: number;
+  cursor?: string;
+}
+
+export interface SandboxQuery extends CursorQuery {
+  workload?: string;
+  state?: SandboxState;
+  profile?: string;
+  region?: string;
+}
+
+export interface Page<T> {
+  items: T[];
+  next_cursor: string | null;
+}
+
+export interface Profile {
+  id: string;
+  resource_class: string;
+  data_operations: DataOperation[];
+  binding_tier: 'hosted' | 'customer_signed';
+  lease_policy: { default_seconds: number; maximum_seconds: number };
+}
+
+export interface ExecRequest {
+  argv: string[];
+  timeout_ms?: number;
+}
+
+export interface ExecResult {
+  exit_code: number;
+  stdout: string;
+  stderr: string;
+  guest_oom_kills?: number;
+}
+
+export interface RequestOptions {
+  signal?: AbortSignal;
+}
