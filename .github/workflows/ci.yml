@@ -36,6 +36,7 @@ jobs:
           node bench/reliability/run.mjs --help
           python3 -B bench/reliability/host.py --help
           python3 -B bench/reliability/test-kill-vmm.py --help
+          python3 -B bench/reliability/test-unpublished-create.py --help
           python3 -B bench/reliability/hooks.py --help
           python3 -B bench/reliability/disk-check.py --help
 

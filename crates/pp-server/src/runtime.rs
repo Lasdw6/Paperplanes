@@ -23,6 +23,7 @@ use uuid::Uuid;
 
 const FAKE_NODE: &str = "local-fake";
 const PROTECTED_LABEL: &str = "ppr.ignore";
+const KEYED_CREATE_GRACE_MS: u64 = 60_000;
 const RECONCILE_LOG_INTERVAL: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Error)]
@@ -96,7 +97,7 @@ pub(crate) struct Runtime {
 }
 
 pub(crate) enum CreateOutcome {
-    Ready(Sandbox),
+    Ready(Sandbox, Arc<Mutex<()>>),
     Replay(Sandbox),
     Pending(Uuid),
 }
@@ -197,9 +198,15 @@ impl Runtime {
         if let Ok(mut errors) = self.reconciliation_errors.lock() {
             errors.retain(|_, logged| logged.elapsed() < RECONCILE_LOG_INTERVAL);
         }
-        let (active, pending) = {
+        let cutoff = now_ms()?.saturating_sub(KEYED_CREATE_GRACE_MS);
+        let cutoff = i64::try_from(cutoff).map_err(|_| RuntimeError::Clock)?;
+        let (active, pending, unpublished) = {
             let store = self.read_store()?;
-            (store.sandboxes()?, store.pending_sandboxes()?)
+            (
+                store.sandboxes()?,
+                store.pending_sandboxes()?,
+                store.unpublished_sandboxes(self.backend.id(), cutoff)?,
+            )
         };
         let NodeReply::Inventory {
             machines,
@@ -231,7 +238,48 @@ impl Runtime {
                 self.log_reconciliation_error(sandbox.id, &error);
             }
         }
+        for sandbox in unpublished {
+            if let Err(error) = self.reconcile_unpublished(&sandbox, cutoff) {
+                self.log_reconciliation_error(sandbox.id, &error);
+            }
+        }
         Ok(())
+    }
+
+    fn reconcile_unpublished(&self, sandbox: &Sandbox, cutoff_ms: i64) -> Result<(), RuntimeError> {
+        if sandbox.labels.contains_key(PROTECTED_LABEL) {
+            return Ok(());
+        }
+        let id = sandbox.id;
+        let lock = self.sandbox_lock(id)?;
+        let Ok(_guard) = lock.try_lock() else {
+            return Ok(());
+        };
+        // The create handler retains a reference across the optional initial exec.
+        if Arc::strong_count(&lock) > 1 {
+            return Ok(());
+        }
+        // A timed-out node delete can continue in the background. Fence replay
+        // durably before sending it so a retry cannot publish a sandbox being removed.
+        if !self.store()?.begin_reclaim_unpublished(id, cutoff_ms)? {
+            return Ok(());
+        }
+        self.backend.delete(id)?;
+        self.store()?.cancel_unpublished(id)?;
+        self.reservations_changed.send_replace(());
+        tracing::warn!(sandbox = %id, "reclaimed unpublished sandbox");
+        Ok(())
+    }
+
+    pub(crate) fn publish_sandbox(&self, id: Uuid) -> Result<(), RuntimeError> {
+        let lock = self.sandbox_lock(id)?;
+        let _guard = lock.lock().map_err(|_| RuntimeError::Poisoned)?;
+        match self.store()?.publish_sandbox(id) {
+            Err(StoreError::SandboxMissing(_)) => Err(RuntimeError::Conflict(
+                "sandbox create expired before publication",
+            )),
+            result => result.map_err(RuntimeError::from),
+        }
     }
 
     fn log_reconciliation_error(&self, id: Uuid, error: &RuntimeError) {
@@ -411,7 +459,8 @@ impl Runtime {
             return Err(error);
         }
         CreatePhase::record(id, "critical_path", started.elapsed());
-        Ok(CreateOutcome::Ready(sandbox))
+        drop(_sandbox_lock);
+        Ok(CreateOutcome::Ready(sandbox, lock))
     }
 
     pub(crate) fn reservation_events(&self) -> watch::Receiver<()> {
@@ -690,7 +739,7 @@ mod tests {
         )
         .unwrap();
         let started = Instant::now();
-        let CreateOutcome::Ready(sandbox) = runtime
+        let CreateOutcome::Ready(sandbox, _) = runtime
             .create(
                 &CreateSandbox {
                     profile_id: "agent".into(),
@@ -741,7 +790,7 @@ mod tests {
                 runtime
                     .create(&request, Some("ready"), started, started)
                     .unwrap(),
-                CreateOutcome::Ready(_)
+                CreateOutcome::Ready(..)
             ));
             let pending = Sandbox {
                 id: Uuid::new_v4(),
@@ -801,7 +850,7 @@ mod tests {
         ));
         assert!(matches!(
             runtime.create(&request, Some("pending"), started, started).unwrap(),
-            CreateOutcome::Ready(sandbox) if sandbox.id != pending.id
+            CreateOutcome::Ready(sandbox, _) if sandbox.id != pending.id
         ));
     }
 
@@ -861,11 +910,14 @@ mod tests {
         let Ok(unrelated) = state.create(request, Some("different".into())).await else {
             panic!("the unrelated reservation failed");
         };
-        assert_ne!(unrelated.0.id, original.id);
+        let CreateOutcome::Ready(unrelated, _) = unrelated else {
+            panic!("the unrelated reservation did not launch");
+        };
+        assert_ne!(unrelated.id, original.id);
         runtime.finish_reservation(original.id).unwrap();
         let Ok(replayed) = duplicate.await else {
             panic!("the duplicate did not replay the completed reservation");
         };
-        assert_eq!(replayed, (original, false));
+        assert!(matches!(replayed, CreateOutcome::Replay(sandbox) if sandbox == original));
     }
 }

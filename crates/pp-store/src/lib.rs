@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use thiserror::Error;
 use uuid::Uuid;
 
-const SCHEMA_VERSION: u32 = 3;
+const SCHEMA_VERSION: u32 = 5;
 const IDEMPOTENCY_TTL_MS: u64 = 24 * 60 * 60 * 1_000;
 const SANDBOX_COLUMNS: &str = "id, profile_id, template_id, node_id,     CASE WHEN dead = 1 THEN 'dead' ELSE state END, labels, created_at_ms";
 const BUSY_TIMEOUT: Duration = Duration::from_secs(3);
@@ -146,7 +146,7 @@ impl Store {
         db.pragma_update(None, "foreign_keys", true)?;
         let version = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
         match version {
-            0..=2 => {
+            0..=4 => {
                 let tx = db.transaction()?;
                 if version == 0 {
                     tx.execute_batch(include_str!("../migrations/0001_initial.sql"))?;
@@ -154,7 +154,13 @@ impl Store {
                 if version < 2 {
                     tx.execute_batch(include_str!("../migrations/0002_admission.sql"))?;
                 }
-                tx.execute_batch(include_str!("../migrations/0003_sandbox_death.sql"))?;
+                if version < 3 {
+                    tx.execute_batch(include_str!("../migrations/0003_sandbox_death.sql"))?;
+                }
+                if version < 4 {
+                    tx.execute_batch(include_str!("../migrations/0004_create_publication.sql"))?;
+                }
+                tx.execute_batch(include_str!("../migrations/0005_create_reclaim.sql"))?;
                 tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
                 tx.commit()?;
             }
@@ -323,17 +329,36 @@ impl Store {
         let mut results = Vec::new();
         for write in writes {
             let result = match write {
-                ReservationWrite::Reserve { request, key, max_per_node, max_sandboxes } => {
-                    match reserve(&tx, &self.account_id, &mut counts, request, key, max_per_node, max_sandboxes) {
+                ReservationWrite::Reserve {
+                    request,
+                    key,
+                    max_per_node,
+                    max_sandboxes,
+                } => {
+                    match reserve(
+                        &tx,
+                        &self.account_id,
+                        &mut counts,
+                        request,
+                        key,
+                        max_per_node,
+                        max_sandboxes,
+                    ) {
                         Ok(reservation) => Ok(ReservationWriteResult::Reserve(reservation)),
                         Err(error @ StoreError::Capacity(_)) => Err(error),
                         Err(error) => return Err(error),
                     }
                 }
                 ReservationWrite::Ready(id) => {
-                    if tx.prepare_cached(
-                        "UPDATE sandboxes SET ready = 1 WHERE account_id = ?1 AND id = ?2 AND ready = 0",
-                    )?.execute(params![self.account_id, id])? == 0 {
+                    if tx
+                        .prepare_cached(
+                            "UPDATE sandboxes SET ready = 1,
+                         unpublished_since_ms = CAST(unixepoch('subsec') * 1000 AS INTEGER)
+                         WHERE account_id = ?1 AND id = ?2 AND ready = 0",
+                        )?
+                        .execute(params![self.account_id, id])?
+                        == 0
+                    {
                         Err(StoreError::SandboxMissing(id))
                     } else {
                         Ok(ReservationWriteResult::Ready)
@@ -350,11 +375,11 @@ impl Store {
         })
     }
 
-    /// Reads a claim and its readiness, including completed claims later deleted.
+    /// Reads a claim and whether it can be replayed, including completed claims later deleted.
     pub fn reservation_result(&self, id: Uuid) -> Result<Option<(Sandbox, bool)>, StoreError> {
         self.find(
             &format!(
-                "SELECT {SANDBOX_COLUMNS}, ready FROM sandboxes WHERE account_id = ?1 AND id = ?2"
+                "SELECT {SANDBOX_COLUMNS}, ready AND NOT reclaiming FROM sandboxes WHERE account_id = ?1 AND id = ?2"
             ),
             id,
             |row| Ok((sandbox_row(row)?, row.get(7)?)),
@@ -365,6 +390,53 @@ impl Store {
         self.update_sandbox(
             id,
             "DELETE FROM sandboxes WHERE account_id = ?1 AND id = ?2 AND ready = 0",
+            params![self.account_id, id],
+        )
+    }
+
+    pub fn publish_sandbox(&self, id: Uuid) -> Result<(), StoreError> {
+        self.update_sandbox(
+            id,
+            "UPDATE sandboxes SET unpublished_since_ms = NULL
+             WHERE account_id = ?1 AND id = ?2 AND ready = 1 AND reclaiming = 0",
+            params![self.account_id, id],
+        )
+    }
+
+    pub fn unpublished_sandboxes(
+        &self,
+        node: &str,
+        cutoff_ms: i64,
+    ) -> Result<Vec<Sandbox>, StoreError> {
+        self.db
+            .prepare_cached(&format!(
+                "SELECT {SANDBOX_COLUMNS} FROM sandboxes WHERE account_id = ?1 AND node_id = ?2
+             AND unpublished_since_ms IS NOT NULL AND deleted = 0 AND dead = 0
+             AND (reclaiming = 1 OR idempotency_key IS NULL OR unpublished_since_ms <= ?3)"
+            ))?
+            .query_map(params![self.account_id, node, cutoff_ms], sandbox_row)?
+            .collect::<Result<_, _>>()
+            .map_err(StoreError::from)
+    }
+
+    pub fn begin_reclaim_unpublished(&self, id: Uuid, cutoff_ms: i64) -> Result<bool, StoreError> {
+        Ok(self
+            .db
+            .prepare_cached(
+                "UPDATE sandboxes SET reclaiming = 1
+             WHERE account_id = ?1 AND id = ?2 AND unpublished_since_ms IS NOT NULL
+               AND deleted = 0 AND dead = 0
+               AND (reclaiming = 1 OR idempotency_key IS NULL OR unpublished_since_ms <= ?3)",
+            )?
+            .execute(params![self.account_id, id, cutoff_ms])?
+            != 0)
+    }
+
+    pub fn cancel_unpublished(&self, id: Uuid) -> Result<(), StoreError> {
+        self.update_sandbox(
+            id,
+            "DELETE FROM sandboxes WHERE account_id = ?1 AND id = ?2
+             AND reclaiming = 1 AND deleted = 0 AND dead = 0",
             params![self.account_id, id],
         )
     }
@@ -385,7 +457,18 @@ impl Store {
         self.list(
             &format!(
                 "SELECT {SANDBOX_COLUMNS} FROM sandboxes
-                      WHERE account_id = ?1 AND deleted = 0 AND dead = 0 AND ready = 1 ORDER BY created_at_ms, id"
+                      WHERE account_id = ?1 AND deleted = 0 AND dead = 0 AND ready = 1 AND reclaiming = 0 ORDER BY created_at_ms, id"
+            ),
+            sandbox_row,
+        )
+    }
+
+    pub fn published_sandboxes(&self) -> Result<Vec<Sandbox>, StoreError> {
+        self.list(
+            &format!(
+                "SELECT {SANDBOX_COLUMNS} FROM sandboxes
+                 WHERE account_id = ?1 AND deleted = 0 AND dead = 0 AND ready = 1
+                   AND unpublished_since_ms IS NULL ORDER BY created_at_ms, id"
             ),
             sandbox_row,
         )
@@ -396,7 +479,7 @@ impl Store {
         self.find(
             &format!(
                 "SELECT {SANDBOX_COLUMNS}, deleted FROM sandboxes
-                      WHERE account_id = ?1 AND id = ?2 AND ready = 1"
+                      WHERE account_id = ?1 AND id = ?2 AND ready = 1 AND reclaiming = 0"
             ),
             id,
             |row| Ok((sandbox_row(row)?, row.get(7)?)),
@@ -557,7 +640,7 @@ fn idempotent_reservation(
 ) -> Result<Option<ExistingReservation>, StoreError> {
     let previous = db
         .prepare_cached(&format!(
-            "SELECT {SANDBOX_COLUMNS}, ready FROM sandboxes
+            "SELECT {SANDBOX_COLUMNS}, ready AND NOT reclaiming FROM sandboxes
              WHERE account_id = ?1 AND idempotency_key = ?2 AND created_at_ms > ?3"
         ))?
         .query_row(params![account_id, key, request.key_cutoff()], |row| {
@@ -749,6 +832,97 @@ mod tests {
             Ok(ReservationWriteResult::Reserve(Reservation::New)),
             Ok(ReservationWriteResult::Reserve(Reservation::Existing(ExistingReservation::Pending(id)))),
         ] if *id == new.id));
+    }
+
+    #[test]
+    fn reclamation_fences_replay_across_restarts_and_keys_are_account_scoped() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.sqlite3");
+        let profiles = pp_profile::built_in_profiles().unwrap();
+        let node = Node {
+            id: "node".into(),
+            protocol_version: pp_api::NODE_PROTOCOL_VERSION.into(),
+            state: NodeState::Ready,
+        };
+        let sandbox = Sandbox {
+            id: Uuid::new_v4(),
+            profile_id: "agent".into(),
+            template_id: "agent".into(),
+            node_id: node.id.clone(),
+            state: SandboxState::Running,
+            labels: Default::default(),
+            created_at_ms: IDEMPOTENCY_TTL_MS,
+        };
+        let prepared = PreparedReservation::new(&sandbox).unwrap();
+        let mut original = Store::open(&path, "original").unwrap();
+        original.register_catalog(&profiles, &node).unwrap();
+        original
+            .reserve_sandbox(&prepared, Some("shared-key"), 1, 2)
+            .unwrap();
+        original
+            .write_reservations([ReservationWrite::Ready(sandbox.id)])
+            .unwrap();
+        assert!(!original.begin_reclaim_unpublished(sandbox.id, 0).unwrap());
+        assert!(
+            matches!(original.idempotent_reservation(&prepared, "shared-key").unwrap(),
+                Some(ExistingReservation::Replay(replay)) if replay.id == sandbox.id
+            )
+        );
+        assert!(
+            original
+                .begin_reclaim_unpublished(sandbox.id, i64::MAX)
+                .unwrap()
+        );
+        drop(original);
+
+        // The other account can use the same key without seeing this claim.
+        let mut other = Store::open(&path, "other").unwrap();
+        other.register_catalog(&profiles, &node).unwrap();
+        assert!(
+            other
+                .idempotent_reservation(&prepared, "shared-key")
+                .unwrap()
+                .is_none()
+        );
+        let retry = PreparedReservation::new(&Sandbox {
+            id: Uuid::new_v4(),
+            ..sandbox.clone()
+        })
+        .unwrap();
+        assert!(matches!(
+            other
+                .reserve_sandbox(&retry, Some("shared-key"), 1, 2)
+                .unwrap(),
+            Reservation::New
+        ));
+        drop(other);
+
+        let original = Store::open(&path, "original").unwrap();
+        assert!(original.sandbox(sandbox.id).unwrap().is_none());
+        assert!(matches!(
+            original.publish_sandbox(sandbox.id),
+            Err(StoreError::SandboxMissing(_))
+        ));
+        assert!(
+            matches!(original.idempotent_reservation(&prepared, "shared-key").unwrap(),
+                Some(ExistingReservation::Pending(id)) if id == sandbox.id
+            )
+        );
+        assert_eq!(
+            original.reservation_result(sandbox.id).unwrap(),
+            Some((sandbox.clone(), false))
+        );
+        assert_eq!(
+            original.unpublished_sandboxes(&node.id, 0).unwrap(),
+            vec![sandbox.clone()]
+        );
+        original.cancel_unpublished(sandbox.id).unwrap();
+        assert!(
+            original
+                .idempotent_reservation(&prepared, "shared-key")
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]
