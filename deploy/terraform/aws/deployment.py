@@ -4,7 +4,10 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import subprocess
+import tempfile
+import time
 from datetime import datetime, timezone
 from decimal import Decimal, ROUND_HALF_UP
 from pathlib import Path
@@ -16,7 +19,7 @@ NO_BASE_CHARGE = {
     "aws_acm_certificate", "aws_acm_certificate_validation",
     "aws_cloudwatch_log_group", "aws_cloudwatch_log_stream",
     "aws_iam_instance_profile", "aws_iam_role", "aws_iam_role_policy",
-    "aws_internet_gateway", "aws_key_pair", "aws_lb_listener",
+    "aws_internet_gateway", "aws_key_pair", "aws_launch_template", "aws_lb_listener",
     "aws_lb_listener_rule", "aws_lb_target_group", "aws_lb_target_group_attachment",
     "aws_route53_record", "aws_route_table", "aws_route_table_association",
     "aws_security_group", "aws_subnet", "aws_vpc",
@@ -48,12 +51,17 @@ def backend_config(state):
     return {**fields, "workspace_key_prefix": workspace_key_prefix(fields["key"])}
 
 
-def backend(args):
-    deployment = read_json(args.manifest)["deployment"]
-    fields = backend_config(deployment["state"])
+def backend_account(deployment):
     account_id = deployment["account_id"]
     if not (isinstance(account_id, str) and account_id.isascii() and account_id.isdigit() and len(account_id) == 12):
         raise ValueError("The deployment must identify a 12-digit customer AWS account ID.")
+    return account_id
+
+
+def backend(args):
+    deployment = read_json(args.manifest)["deployment"]
+    fields = backend_config(deployment["state"])
+    account_id = backend_account(deployment)
     if args.verify_owner:
         region = fields["region"]
         aws(region, "s3api", "list-objects-v2", "--bucket", fields["bucket"], "--prefix", fields["key"],
@@ -64,6 +72,36 @@ def backend(args):
     for name, value in fields.items():
         print(f"{name} = {json.dumps(value)}")
     print(f"allowed_account_ids = [{json.dumps(account_id)}]")
+
+
+def seed_state(args):
+    deployment = read_json(args.manifest)["deployment"]
+    state = backend_config(deployment["state"])
+    account = backend_account(deployment)
+    # Terraform 1.14 treats a zero-length object as empty state. In a bucket
+    # with prefix-scoped ListBucket, an absent object can return AccessDenied.
+    with tempfile.TemporaryDirectory(prefix="paperplanes-state-seed-") as scratch:
+        empty = Path(scratch) / "empty-state"
+        empty.touch()
+        command_line = [
+            "aws", "--no-cli-pager", "--region", state["region"], "s3api", "put-object",
+            "--bucket", state["bucket"], "--key", state["key"], "--body", str(empty),
+            "--expected-bucket-owner", account, "--if-none-match", "*",
+            "--server-side-encryption", "AES256",
+        ]
+        for attempt in range(3):
+            result = subprocess.run(command_line, capture_output=True, encoding="utf-8")
+            if result.returncode == 0:
+                print(json.dumps({"state_key": state["key"], "created": True}))
+                return
+            match = re.search(r"An error occurred \(([^)]+)\) when calling the PutObject operation", result.stderr)
+            error = match.group(1) if match else None
+            if error in {"PreconditionFailed", "412"}:
+                print(json.dumps({"state_key": state["key"], "created": False}))
+                return
+            if error not in {"ConditionalRequestConflict", "409"} or attempt == 2:
+                raise ValueError(result.stderr.strip() or "S3 rejected the conditional state write.")
+            time.sleep(0.25 * (attempt + 1))
 
 
 def usd(value):
@@ -340,6 +378,9 @@ def verify_empty(args):
     ):
         if kind in ids:
             collect(kind, aws(region, "iam", operation)[items], key)
+    if "aws_launch_template" in ids:
+        templates = aws(region, "ec2", "describe-launch-templates")["LaunchTemplates"]
+        collect("aws_launch_template", templates, "LaunchTemplateId")
     if "aws_acm_certificate" in ids:
         collect("aws_acm_certificate", aws(region, "acm", "list-certificates")["CertificateSummaryList"], "CertificateArn")
 
@@ -398,7 +439,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     subcommands = parser.add_subparsers(required=True)
     for handler, argument in (
-        (backend, "manifest"), (summary, "plan"), (provisioning_policy, "manifest"), (test_expiry, "manifest"), (receipt, "manifest"), (verify_empty, "receipt"),
+        (backend, "manifest"), (seed_state, "manifest"), (summary, "plan"), (provisioning_policy, "manifest"), (test_expiry, "manifest"), (receipt, "manifest"), (verify_empty, "receipt"),
     ):
         subparser = subcommands.add_parser(handler.__name__.replace("_", "-"))
         subparser.add_argument(argument, type=Path)

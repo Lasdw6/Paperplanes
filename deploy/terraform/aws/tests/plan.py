@@ -66,6 +66,12 @@ def check_plan(root, deployment, case):
     assert {rule["from_port"] for rule in ingress} == ({443, 8083} if case == "public" else {443})
     if case == "public":
         assert host["instance_market_options"][0]["market_type"] == "spot"
+        template = next(r["change"]["after"] for r in changes if r["type"] == "aws_launch_template")
+        assert template["tag_specifications"] == [{
+            "resource_type": "spot-instances-request",
+            "tags": {"PaperplanesDeployment": deployment["name"], "PaperplanesTestExpiresAt": expiry},
+        }]
+        assert host["launch_template"]
     else:
         assert not host.get("instance_market_options")
         assert ingress[0]["cidr_ipv4"] == "10.74.0.0/16"

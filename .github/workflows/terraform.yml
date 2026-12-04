@@ -37,6 +37,7 @@ jobs:
           bash deploy/terraform/aws/tests/smoke.sh
           python3 -B deploy/terraform/aws/tests/host.py
           python3 -B deploy/terraform/aws/tests/deployment.py
+          python3 -B deploy/terraform/aws/tests/required_actions.py
           python3 -B deploy/terraform/aws/tests/plan.py
       - name: Exercise Spot bootstrap on Ubuntu 24.04
         run: |

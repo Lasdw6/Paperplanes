@@ -125,12 +125,17 @@ git fetch origin tag "$runtime_tag"
 git rev-parse "$runtime_tag^{commit}"
 ~~~
 
+Seed the exact S3 state key with your customer setup identity before you
+switch to scoped Pilot credentials. The conditional write creates a zero-byte
+placeholder for a fresh key and preserves any existing state object.
+
 Review the resource actions and both monthly estimates before applying. The
 snapshot covers three benchmarked metal types in Ohio. Spot is an estimate.
 Missing rates appear as `null`. The base estimate uses 730 hours per month
 and shows which usage-based costs are excluded.
 
 ~~~bash
+python3 ../deployment.py seed-state deployment.tfvars.json
 python3 ../deployment.py backend deployment.tfvars.json --verify-owner > backend.hcl
 terraform init -input=false -backend-config=backend.hcl
 terraform plan -input=false -lock-timeout=5m -var-file=deployment.tfvars.json -out=host.tfplan

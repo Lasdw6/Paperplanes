@@ -5,6 +5,7 @@ from copy import deepcopy
 import io
 import json
 from pathlib import Path
+from subprocess import CompletedProcess
 import sys
 import tempfile
 from types import SimpleNamespace
@@ -106,6 +107,46 @@ def check_receipt(deployment, files):
             raise AssertionError("The verifier accepted a different state lineage.")
 
 
+def check_state_seed(deployment, files):
+    manifest = files / "state-seed.json"
+    manifest.write_text(json.dumps({"deployment": deployment}))
+
+    def cli_return(code, message=""):
+        return CompletedProcess([], code, "", message)
+
+    def check_command(command, **kwargs):
+        fields = deployment["state"]
+        assert command[:6] == ["aws", "--no-cli-pager", "--region", fields["region"], "s3api", "put-object"]
+        assert command[command.index("--bucket") + 1] == fields["bucket"]
+        assert command[command.index("--key") + 1] == fields["key"]
+        assert command[command.index("--if-none-match") + 1] == "*"
+        assert command[command.index("--expected-bucket-owner") + 1] == deployment["account_id"]
+        assert Path(command[command.index("--body") + 1]).read_bytes() == b""
+
+    for responses, expected in (
+        ([cli_return(0)], True),
+        ([cli_return(254, "An error occurred (PreconditionFailed) when calling the PutObject operation: exists")], False),
+        ([cli_return(254, "An error occurred (ConditionalRequestConflict) when calling the PutObject operation: conflict"),
+          cli_return(0)], True),
+        ([cli_return(254, "An error occurred (AccessDenied) when calling the PutObject operation: denied")], None),
+    ):
+        outcomes = iter(responses)
+
+        def stub(command, **kwargs):
+            check_command(command, **kwargs)
+            return next(outcomes)
+
+        with patch.object(commands.subprocess, "run", side_effect=stub) as call, \
+             patch.object(commands.time, "sleep"), contextlib.redirect_stdout(io.StringIO()) as output:
+            try:
+                commands.seed_state(SimpleNamespace(manifest=manifest))
+            except ValueError as error:
+                assert expected is None and "AccessDenied" in str(error)
+            else:
+                assert expected is not None and json.loads(output.getvalue())["created"] is expected
+            assert call.call_count == len(responses)
+
+
 def check_private_zone():
     query = {"zone_id": "ZTEST01", "vpc_id": "vpc-1234", "region": "us-east-2"}
     response = {"HostedZone": {"Id": "/hostedzone/ZTEST01", "Name": "runtime.example.com.",
@@ -165,4 +206,5 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as temp:
         check_receipt(case, Path(temp))
         check_expiry(case, Path(temp))
+        check_state_seed(case, Path(temp))
     print("Provisioning policy and teardown receipt fixtures passed.")

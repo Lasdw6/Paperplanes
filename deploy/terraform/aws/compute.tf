@@ -131,6 +131,14 @@ resource "aws_instance" "host" {
     instance_metadata_tags      = "disabled"
   }
 
+  dynamic "launch_template" {
+    for_each = aws_launch_template.spot_request
+    content {
+      id      = launch_template.value.id
+      version = tostring(launch_template.value.latest_version)
+    }
+  }
+
   dynamic "instance_market_options" {
     for_each = var.deployment.purchase == "spot" ? [true] : []
     content {

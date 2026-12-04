@@ -93,7 +93,6 @@ def policies(deployment):
     allow(runner, "ec2:RunInstances", [f"{ec2}:instance/*", f"{ec2}:volume/*"], new_tags)
     allow(runner, "ec2:RunInstances", [
         f"arn:{partition}:ec2:{region}::image/{deployment['ami_id']}", f"{ec2}:network-interface/*",
-        f"{ec2}:spot-instances-request/*",
     ])
     allow(runner, "ec2:RunInstances", [f"{ec2}:security-group/*", f"{ec2}:key-pair/{name}-operator"], existing_tags)
     existing = deployment.get("existing_network")
@@ -128,6 +127,9 @@ def policies(deployment):
                    "ec2:DeleteSecurityGroup", "ec2:DeleteKeyPair", "ec2:TerminateInstances",
                    "ec2:ModifyInstanceAttribute", "ec2:CancelSpotInstanceRequests"],
           [f"{ec2}:{kind}/*" for kind in ("security-group", "key-pair", "instance", "spot-instances-request")], existing_tags)
+    # EC2 authorizes tagged rule creation against both the parent and the new rule.
+    allow(runner, ["ec2:AuthorizeSecurityGroupIngress", "ec2:AuthorizeSecurityGroupEgress"],
+          f"{ec2}:security-group-rule/*", new_tags)
     # Only add the deployment tag as part of creation. It cannot adopt existing resources.
     allow(runner, "ec2:CreateTags", f"{ec2}:*", {
         "StringEquals": {**new_tags["StringEquals"], "ec2:CreateAction": [
@@ -137,6 +139,14 @@ def policies(deployment):
         ]},
     })
     if spot:
+        template = f"{ec2}:launch-template/*"
+        allow(runner, "ec2:CreateLaunchTemplate", template, new_tags)
+        allow(runner, ["ec2:RunInstances", "ec2:CreateLaunchTemplateVersion", "ec2:DeleteLaunchTemplate"],
+              template, existing_tags)
+        allow(runner, "ec2:RunInstances", f"{ec2}:spot-instances-request/*", new_tags)
+        allow(runner, "ec2:CreateTags", template, {
+            "StringEquals": {**new_tags["StringEquals"], "ec2:CreateAction": "CreateLaunchTemplate"},
+        })
         allow(runtime, "logs:PutLogEvents", f"{log_group}:log-stream:interruptions")
         allow(runner, "logs:DescribeLogGroups", "*", {"StringEquals": {"aws:RequestedRegion": region}})
         allow(runner, ["logs:CreateLogGroup", "logs:TagResource", "logs:ListTagsForResource", "logs:PutRetentionPolicy",
@@ -156,6 +166,10 @@ def policies(deployment):
         allow(public_endpoint, "acm:RequestCertificate", "*", {
             "StringEquals": new_tags["StringEquals"],
             "ForAllValues:StringEquals": {"acm:DomainNames": [endpoint["hostname"]]},
+        })
+        allow(public_endpoint, "acm:AddTagsToCertificate", acm, {
+            **new_tags,
+            "StringEqualsIfExists": existing_tags["StringEquals"],
         })
         allow(public_endpoint, ["acm:DescribeCertificate", "acm:ListTagsForCertificate", "acm:DeleteCertificate"], acm, existing_tags)
         allow(public_endpoint, "elasticloadbalancing:CreateLoadBalancer", alb, new_tags)

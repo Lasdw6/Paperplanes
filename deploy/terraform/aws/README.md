@@ -8,7 +8,10 @@ from another root, pass the `deployment` object shown in the
 
 A customer-side runner drives the module with a manifest and saved plan.
 
-1. Render the partial backend configuration with `deployment.py backend MANIFEST`.
+1. During customer-side setup, run `deployment.py seed-state MANIFEST`
+   with the customer setup identity before handing the deployment to Pilot.
+   It conditionally creates the empty state object at the exact key and
+   preserves an existing object. Render the partial backend configuration with `deployment.py backend MANIFEST`.
 2. Run `terraform init -input=false -backend-config=backend.hcl` and
    `terraform plan -input=false -lock-timeout=5m -var-file=MANIFEST -out=host.tfplan`.
 3. Run `deployment.py summary host.tfplan` and send the resulting JSON to the
@@ -65,6 +68,10 @@ the public endpoint policy as a customer-managed policy on that role. ALB
 creation requires the deployment request tag. Mutations require the existing
 resource tag, and listener and rule creation also check the parent tag. Set
 `deployment.runtime_permissions_boundary_arn` to the managed policy ARN.
+Tagged EC2 rules check both the parent group tag and the new rule request
+tag. ACM certificate issuance can attach the deployment tag, and access to
+issued certificates checks the resulting resource tag.
+
 The runner can pass only the deployment runtime role to EC2. Session Manager
 access is restricted to instances carrying the deployment tag. DynamoDB
 access covers the state lock and checksum keys. Route 53 writes cover the
@@ -80,8 +87,22 @@ The Terraform runner needs Python 3 and AWS CLI on its path to read a
 provided private zone by ID and verify the returned VPC associations.
 The scoped role is intended for commercial AWS accounts using the default
 Terraform workspace and SSE-S3 state encryption. Its live policy acceptance
-is part of the customer run.
+is part of the customer run. The [required-action fixture](tests/required-actions.json)
+covers the pinned provider's AWS actions for private and public plans and their
+teardown. CI checks the generated rules offline. To repeat the read-only IAM
+simulation with a customer profile that allows `iam:SimulateCustomPolicy`:
 
+~~~bash
+python3 ../tests/required_actions.py --profile CUSTOMER_PROFILE
+~~~
+
+The fixture uses synthetic resource ARNs and verifies allowed and denied
+requests. The simulator evaluates the submitted identity policies. Live
+acceptance also depends on the customer's IAM boundaries and resource
+policies, and on the provider's actual AWS requests.
+
+Spot launches also tag the separate request through a launch template. The
+runner can cancel only deployment-tagged requests after cleanup is approved.
 For Spot, the host cordons local admissions on the EC2 interruption notice
 and writes its status to CloudWatch. Create a replacement only from a newly
 reviewed and approved saved plan and enroll it as a new host.
