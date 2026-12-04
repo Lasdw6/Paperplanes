@@ -85,29 +85,29 @@ resource "aws_vpc_security_group_egress_rule" "public_to_host" {
   tags                         = local.tags
 }
 
-resource "aws_acm_certificate" "public" {
-  count             = local.public ? 1 : 0
-  domain_name       = local.hostname
-  validation_method = "DNS"
-  tags              = local.tags
+data "external" "public_certificate" {
+  count   = local.public ? 1 : 0
+  program = ["python3", "${path.module}/public_certificate.py"]
 
-  lifecycle {
-    create_before_destroy = true
+  query = {
+    certificate_arn = var.deployment.endpoint.public_certificate_arn
+    hostname        = local.hostname
+    region          = var.deployment.region
   }
 }
 
 resource "aws_route53_record" "validation" {
   count   = local.public ? 1 : 0
   zone_id = var.deployment.endpoint.public_zone_id
-  name    = one(aws_acm_certificate.public[0].domain_validation_options).resource_record_name
-  type    = one(aws_acm_certificate.public[0].domain_validation_options).resource_record_type
-  records = [one(aws_acm_certificate.public[0].domain_validation_options).resource_record_value]
+  name    = data.external.public_certificate[0].result.name
+  type    = data.external.public_certificate[0].result.type
+  records = [data.external.public_certificate[0].result.value]
   ttl     = 300
 }
 
 resource "aws_acm_certificate_validation" "public" {
   count                   = local.public ? 1 : 0
-  certificate_arn         = aws_acm_certificate.public[0].arn
+  certificate_arn         = var.deployment.endpoint.public_certificate_arn
   validation_record_fqdns = [aws_route53_record.validation[0].fqdn]
 }
 

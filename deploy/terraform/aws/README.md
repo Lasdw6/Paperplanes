@@ -69,8 +69,12 @@ creation requires the deployment request tag. Mutations require the existing
 resource tag, and listener and rule creation also check the parent tag. Set
 `deployment.runtime_permissions_boundary_arn` to the managed policy ARN.
 Tagged EC2 rules check both the parent group tag and the new rule request
-tag. ACM certificate issuance can attach the deployment tag, and access to
-issued certificates checks the resulting resource tag.
+tag. During public setup, the customer operator requests and tags the
+dedicated ACM certificate, supplies its ARN as `endpoint.public_certificate_arn`,
+and confirms the DNS validation record is available. Pilot can describe that
+one ARN. Terraform manages the CNAME, waits for issuance, and configures the
+listener. The customer operator separately approves and deletes the
+certificate after Terraform tears down the ALB.
 
 The runner can pass only the deployment runtime role to EC2. Session Manager
 access is restricted to instances carrying the deployment tag. DynamoDB
@@ -88,9 +92,24 @@ provided private zone by ID and verify the returned VPC associations.
 The scoped role is intended for commercial AWS accounts using the default
 Terraform workspace and SSE-S3 state encryption. Its live policy acceptance
 is part of the customer run. The [required-action fixture](tests/required-actions.json)
-covers the pinned provider's AWS actions for private and public plans and their
-teardown. CI checks the generated rules offline. To repeat the read-only IAM
-simulation with a customer profile that allows `iam:SimulateCustomPolicy`:
+covers AWS actions for private and public plans and their teardown. The
+offline plans check that every planned resource and declared data source has an action mapping for
+the pinned AWS provider version. For provider changes, review the provider's
+create, read, wait, and delete functions for every mapped resource. That
+review must include dependent service permissions and actions such as
+`DescribeCapacityReservation` that do not appear in Terraform's plan JSON.
+Keep the mapping and positive and negative action cases in sync.
+[AWS provider ALB implementation](https://github.com/hashicorp/terraform-provider-aws/blob/v6.25.0/internal/service/elbv2/load_balancer.go)
+
+The operator cases model a separate customer identity for creating a fresh
+private hosted zone and for ACM setup and cleanup. Guided private plans
+consume the existing zone ID, while the manual fallback can create the zone
+under the operator identity. Private zone creation requires `ec2:DescribeVpcs`.
+[Route 53 CreateHostedZone](https://docs.aws.amazon.com/Route53/latest/APIReference/API_CreateHostedZone.html)
+
+CI checks the generated rules offline. To repeat
+the read-only IAM simulation with a customer profile that allows
+`iam:SimulateCustomPolicy`:
 
 ~~~bash
 python3 ../tests/required_actions.py --profile CUSTOMER_PROFILE

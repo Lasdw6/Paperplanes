@@ -155,23 +155,19 @@ def policies(deployment):
         allow(runner, ["logs:CreateLogStream", "logs:DeleteLogStream"], f"{log_group}:log-stream:interruptions")
     if public:
         elb = f"arn:{partition}:elasticloadbalancing:{region}:{account}"
-        acm = f"arn:{partition}:acm:{region}:{account}:certificate/*"
+        acm = endpoint.get("public_certificate_arn")
+        acm_prefix = f"arn:{partition}:acm:{region}:{account}:certificate/"
+        uuid = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
+        if not isinstance(acm, str) or not re.fullmatch(re.escape(acm_prefix) + uuid, acm):
+            raise ValueError("Public mode requires a customer-provisioned ACM certificate ARN in this AWS account and region.")
         alb, group, listener, rule = [
             f"{elb}:{kind}/{name}-data/*"
             for kind in ("loadbalancer/app", "targetgroup", "listener/app", "listener-rule/app")
         ]
         child_tags = {"StringEquals": {**new_tags["StringEquals"], **existing_tags["StringEquals"]}}
-        allow(public_endpoint, ["elasticloadbalancing:Describe*", "acm:ListCertificates"], "*",
+        allow(public_endpoint, "elasticloadbalancing:Describe*", "*",
               {"StringEquals": {"aws:RequestedRegion": region}})
-        allow(public_endpoint, "acm:RequestCertificate", "*", {
-            "StringEquals": new_tags["StringEquals"],
-            "ForAllValues:StringEquals": {"acm:DomainNames": [endpoint["hostname"]]},
-        })
-        allow(public_endpoint, "acm:AddTagsToCertificate", acm, {
-            **new_tags,
-            "StringEqualsIfExists": existing_tags["StringEquals"],
-        })
-        allow(public_endpoint, ["acm:DescribeCertificate", "acm:ListTagsForCertificate", "acm:DeleteCertificate"], acm, existing_tags)
+        allow(public_endpoint, "acm:DescribeCertificate", acm)
         allow(public_endpoint, "elasticloadbalancing:CreateLoadBalancer", alb, new_tags)
         allow(public_endpoint, "elasticloadbalancing:CreateTargetGroup", group, new_tags)
         allow(public_endpoint, "elasticloadbalancing:CreateListener", alb, child_tags)

@@ -4,6 +4,7 @@ import argparse
 from concurrent.futures import ThreadPoolExecutor
 from fnmatch import fnmatchcase
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -54,7 +55,9 @@ def scenario_values(deployment):
         "ssm_document": f"arn:aws:ssm:{region}::document/AWS-StartSSHSession",
         "session": f"arn:aws:ssm:{region}:{account}:session/fixture-user-operation",
         "log_group": log_group, "stream": f"{log_group}:log-stream:interruptions",
-        "cert": f"arn:aws:acm:{region}:{account}:certificate/00000000-0000-0000-0000-000000000001",
+        "cert": dns.get("public_certificate_arn", ""),
+        "acm_scope": f"arn:aws:acm:{region}:{account}:certificate/*",
+        "unrelated_cert": f"arn:aws:acm:{region}:{account}:certificate/00000000-0000-0000-0000-000000000002",
         "alb": f"{elb}:loadbalancer/app/{name}-data/0123456789abcdef",
         "target_group": f"{elb}:targetgroup/{name}-data/0123456789abcdef",
         "listener": f"{elb}:listener/app/{name}-data/0123456789abcdef/0123456789abcdef",
@@ -66,29 +69,90 @@ def array(value):
     return value if isinstance(value, list) else [value]
 
 
-def cases():
+def load_fixture():
     fixture = json.loads((HERE / "required-actions.json").read_text())
+    lock = (HERE.parent / "root/.terraform.lock.hcl").read_text()
+    locked = re.search(r'provider "registry.terraform.io/hashicorp/aws" \{\s*version\s*= "([^"]+)"', lock)
+    if not locked or locked[1] != fixture["aws_provider_version"]:
+        raise ValueError("Review required-actions.json when updating the pinned Terraform AWS provider.")
+    return fixture
+
+
+def applies(case, mode, network, purchase):
+    return (
+        mode in case.get("modes", [mode])
+        and case.get("network", network) == network
+        and case.get("purchase", purchase) == purchase
+    )
+
+
+def check_plan_actions(resource_types, data_sources, deployment):
+    fixture = load_fixture()
+    mode = deployment["endpoint"]["mode"]
+    network = "existing" if deployment.get("existing_network") else "new"
+    purchase = deployment.get("purchase", "on-demand")
+    available = {"pilot": set(), "operator": set(), "runtime": set()}
+    for case in fixture["cases"]:
+        if case.get("allowed", True) and applies(case, mode, network, purchase):
+            available[case.get("role", "pilot")].update(case["actions"])
+    for kind in sorted(resource_types):
+        required = fixture["resource_actions"].get(kind)
+        assert required, f"Review the pinned provider calls and add a permission entry for {kind}."
+        role = "operator" if kind == "aws_route53_zone" else "pilot"
+        missing = set(required) - available[role]
+        assert not missing, f"Missing {role} permission cases for {kind}: {missing}"
+    # Terraform omits successful data source reads from resource_changes.
+    # Audit declarations, including reads on the existing-network paths.
+    pilot_reads = {action for case in fixture["cases"]
+                   if case.get("allowed", True) and case.get("role", "pilot") == "pilot"
+                   for action in case["actions"]}
+    for source in sorted(data_sources):
+        required = fixture["resource_actions"].get(source)
+        assert required, f"Review the AWS calls and add a permission entry for {source}."
+        assert set(required) <= pilot_reads, f"Missing Pilot permission cases for {source}: {set(required) - pilot_reads}"
+
+
+def render_operator_policy(fixture, mode, values):
+    def expand(node):
+        if isinstance(node, str):
+            return node.format_map(values)
+        if isinstance(node, list):
+            return [expand(item) for item in node]
+        if isinstance(node, dict):
+            return {key: expand(item) for key, item in node.items()}
+        return node
+
+    return {"Version": "2012-10-17", "Statement": [
+        {"Effect": "Allow", **expand({key: value for key, value in entry.items() if key != "modes"})}
+        for entry in fixture["operator_policy"] if mode in entry.get("modes", [mode])
+    ]}
+
+
+def cases():
+    fixture = load_fixture()
     for scenario, deployment in fixture["scenarios"].items():
         values = scenario_values(deployment)
         mode = deployment["endpoint"]["mode"]
         network = "existing" if deployment.get("existing_network") else "new"
         rendered = policies(deployment)
+        identities = {
+            "operator": [render_operator_policy(fixture, mode, values)],
+            "pilot": [policy for kind, policy in rendered.items()
+                      if kind != "runtime_boundary" and policy["Statement"]],
+            "runtime": [rendered["runtime_boundary"]],
+        }
         for case in fixture["cases"]:
-            if "modes" in case and mode not in case["modes"]:
+            if not applies(case, mode, network, deployment["purchase"]):
                 continue
-            if case.get("network", network) != network or case.get("purchase", deployment["purchase"]) != deployment["purchase"]:
-                continue
-            documents = [rendered["runtime_boundary"]] if case.get("role") == "runtime" else [
-                policy for kind, policy in rendered.items()
-                if kind != "runtime_boundary" and policy["Statement"]
-            ]
+            identity = case.get("role", "pilot")
+            documents = identities[identity]
             context = {"aws:RequestedRegion": [values["region"]]}
             for kind in ("request", "resource"):
                 if case.get("tags") in (kind, "both"):
                     context[f"aws:{kind.title()}Tag/{TAG}"] = [values["name"]]
             context.update({key: [part.format_map(values) for part in array(value)]
                             for key, value in case.get("context", {}).items()})
-            yield scenario, documents, case["actions"], case["resource"].format_map(values), context, case.get("allowed", True)
+            yield f"{scenario}/{identity}", documents, case["actions"], case["resource"].format_map(values), context, case.get("allowed", True)
 
 
 def local_decision(documents, action, resource, context):
@@ -124,7 +188,28 @@ def local_decision(documents, action, resource, context):
     return any(matches(statement) for document in documents for statement in document["Statement"])
 
 
-def simulate(case, profile, directory, index):
+def simulation_env(profile):
+    # Reuse one session so parallel invocations do not refresh the profile
+    # over and over. Exported credentials stay in subprocess memory.
+    output = subprocess.check_output([
+        "aws", "--profile", profile, "--no-cli-pager", "configure", "export-credentials", "--format", "process",
+    ], encoding="utf-8")
+    credentials = json.loads(output)
+    env = {
+        **os.environ,
+        "AWS_ACCESS_KEY_ID": credentials["AccessKeyId"],
+        "AWS_SECRET_ACCESS_KEY": credentials["SecretAccessKey"],
+        "AWS_MAX_ATTEMPTS": "8",
+        "AWS_RETRY_MODE": "adaptive",
+    }
+    env.pop("AWS_SECURITY_TOKEN", None)
+    env.pop("AWS_SESSION_TOKEN", None)
+    if credentials.get("SessionToken"):
+        env["AWS_SESSION_TOKEN"] = credentials["SessionToken"]
+    return env
+
+
+def simulate(case, env, directory, index):
     mode, documents, actions, resource, context, expected = case
     request = {
         "PolicyInputList": [json.dumps(document, separators=(",", ":")) for document in documents],
@@ -139,9 +224,9 @@ def simulate(case, profile, directory, index):
     path = directory / f"{index}.json"
     path.write_text(json.dumps(request), encoding="utf-8")
     output = subprocess.check_output([
-        "aws", "--profile", profile, "--no-cli-pager", "--output", "json",
+        "aws", "--region", context["aws:RequestedRegion"][0], "--no-cli-pager", "--output", "json",
         "iam", "simulate-custom-policy", "--cli-input-json", f"file://{path}",
-    ], encoding="utf-8")
+    ], encoding="utf-8", env=env)
     results = json.loads(output)["EvaluationResults"]
     decisions = {result["EvalActionName"]: result["EvalDecision"] for result in results}
     if decisions.keys() != set(actions) or any((value == "allowed") != expected for value in decisions.values()):
@@ -160,8 +245,9 @@ def main():
     total = sum(len(case[2]) for case in matrix)
     print(f"Offline AWS policy checks passed for {total} action/resource/context combinations.")
     if args.profile:
+        env = simulation_env(args.profile)
         with TemporaryDirectory(prefix="paperplanes-policy-simulation-") as stage, ThreadPoolExecutor(5) as pool:
-            jobs = [pool.submit(simulate, case, args.profile, Path(stage), index)
+            jobs = [pool.submit(simulate, case, env, Path(stage), index)
                     for index, case in enumerate(matrix)]
             for job in jobs:
                 job.result()

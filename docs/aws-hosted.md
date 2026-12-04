@@ -31,9 +31,10 @@ release pins with Paperplanes before provisioning.
   VPC, and trust for the certificate you install. Step 4 includes a test
   certificate. Use your own PKI for a durable deployment.
 - For **public**, choose a hostname in a delegated, customer-owned public Route
-  53 zone. Use a hostname of at most 64 ASCII characters for ACM. Terraform
-  creates the ACM validation CNAME and the ALB alias. If
-  your DNS is hosted elsewhere, delegate a subdomain to Route 53. The ALB
+  53 zone. Use a hostname of at most 64 ASCII characters for ACM. Request a
+  dedicated certificate with your AWS operator identity. Terraform creates the
+  ACM validation CNAME and the ALB alias. If your DNS is hosted elsewhere,
+  delegate a subdomain to Route 53. The ALB
   terminates TLS and forwards only data requests over HTTP inside the VPC.
 - When reusing a VPC, choose a private host subnet with outbound HTTPS via NAT
   or equivalent routing and access to the VPC DNS resolver. Allow HTTPS to
@@ -100,7 +101,28 @@ Edit the manifest with your account, backend, deployment name and unique state
 key, the Ubuntu AMI, and the contents of the SSH public key. Keep the private key
 on your workstation. For public mode, set two entries in `availability_zones`
 and add the Route 53 zone ID as `endpoint.public_zone_id`, without the
-`/hostedzone/` prefix. For an existing VPC, remove `availability_zones` and
+`/hostedzone/` prefix. Request the public certificate with your customer setup
+identity before planning. Keep this ARN for retries. Use a dedicated hostname
+with no existing ACM validation record in the selected zone.
+
+~~~bash
+hostname=$(jq -er .deployment.endpoint.hostname deployment.tfvars.json)
+name=$(jq -er .deployment.name deployment.tfvars.json)
+region=$(jq -er .deployment.region deployment.tfvars.json)
+token=$(printf '%s:%s' "$name" "$hostname" | sha256sum | cut -c1-32)
+certificate_arn=$(aws --region "$region" acm request-certificate \
+  --domain-name "$hostname" --validation-method DNS --idempotency-token "$token" \
+  --tags "Key=PaperplanesDeployment,Value=$name" --query CertificateArn --output text)
+printf '%s\n' "$certificate_arn"
+aws --region "$region" acm describe-certificate --certificate-arn "$certificate_arn" \
+  --query 'Certificate.DomainValidationOptions[0].ResourceRecord'
+~~~
+
+Set `endpoint.public_certificate_arn` to the ARN. Wait for the certificate
+description to show the validation CNAME before planning. The Terraform runner
+reads only the supplied certificate and writes the CNAME from ACM.
+
+For an existing VPC, remove `availability_zones` and
 supply `existing_network.vpc_id` and `existing_network.host_subnet_id`.
 Public mode also needs two `existing_network.public_subnet_ids`.
 
@@ -301,6 +323,19 @@ terraform plan -destroy -input=false -lock-timeout=5m \
   -var-file=deployment.tfvars.json -out=destroy.tfplan
 python3 ../deployment.py summary destroy.tfplan
 terraform apply -input=false -lock-timeout=5m destroy.tfplan
+~~~
+
+For public mode, separately approve deletion of the dedicated ACM certificate
+and use the customer operator identity to delete it after the ALB is gone.
+
+~~~bash
+aws --region "$(jq -er .deployment.region deployment.tfvars.json)" acm delete-certificate \
+  --certificate-arn "$(jq -er .deployment.endpoint.public_certificate_arn deployment.tfvars.json)"
+~~~
+
+In either mode, verify cleanup.
+
+~~~bash
 python3 ../deployment.py verify-empty receipt.json
 ~~~
 

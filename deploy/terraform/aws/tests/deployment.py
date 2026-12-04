@@ -15,6 +15,7 @@ MODULE = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(MODULE))
 import deployment as commands
 from private_zone import lookup
+from public_certificate import lookup as lookup_certificate
 from provisioning_policy import policies
 
 
@@ -160,6 +161,34 @@ def check_private_zone():
         assert lookup(query)["associated"] == "false"
 
 
+def check_public_certificate():
+    arn = "arn:aws:acm:us-east-2:123456789012:certificate/00000000-0000-0000-0000-000000000001"
+    hostname = "runtime.example.com"
+    query = {"certificate_arn": arn, "hostname": hostname, "region": "us-east-2"}
+    certificate = {
+        "CertificateArn": arn, "DomainName": hostname, "Type": "AMAZON_ISSUED",
+        "Status": "PENDING_VALIDATION",
+        "DomainValidationOptions": [{
+            "DomainName": hostname, "ValidationMethod": "DNS",
+            "ResourceRecord": {"Name": "_code.runtime.example.com.", "Type": "CNAME", "Value": "_code.acm-validations.aws."},
+        }],
+    }
+    with patch("public_certificate.subprocess.check_output", return_value=json.dumps({"Certificate": certificate})) as cli:
+        assert lookup_certificate(query) == {
+            "name": "_code.runtime.example.com.", "type": "CNAME", "value": "_code.acm-validations.aws.",
+        }
+        assert cli.call_args.args[0][-4:] == ["acm", "describe-certificate", "--certificate-arn", arn]
+        try:
+            lookup_certificate({**query, "hostname": "unrelated.example.com"})
+        except ValueError as error:
+            assert "must match the deployment" in str(error)
+        else:
+            raise AssertionError("An unrelated certificate was accepted.")
+    missing = "An error occurred (ResourceNotFoundException) when calling the DescribeCertificate operation: missing"
+    with patch.object(commands.subprocess, "run", return_value=CompletedProcess([], 254, "", missing)):
+        assert not commands.certificate_exists("us-east-2", arn)
+
+
 def check_expiry(deployment, files):
     manifest = files / "expiry.tfvars.json"
     manifest.write_text(json.dumps({"deployment": deployment}))
@@ -184,7 +213,10 @@ if __name__ == "__main__":
     case = json.loads((MODULE / "root/deployment.example.tfvars.json").read_text())["deployment"]
     check_policy(case)
     public = deepcopy(case)
-    public["endpoint"] = {"mode": "public", "hostname": "runtime.example.com", "public_zone_id": "ZPUBLIC1"}
+    public["endpoint"] = {
+        "mode": "public", "hostname": "runtime.example.com", "public_zone_id": "ZPUBLIC1",
+        "public_certificate_arn": "arn:aws:acm:us-east-2:123456789012:certificate/00000000-0000-0000-0000-000000000001",
+    }
     public["purchase"] = "spot"
     del public["existing_network"]
     public_policies = policies(public)
@@ -203,6 +235,7 @@ if __name__ == "__main__":
                                   "elasticloadbalancing:AddTags"):
                     assert tags["aws:ResourceTag/PaperplanesDeployment"] == public["name"]
     check_private_zone()
+    check_public_certificate()
     with tempfile.TemporaryDirectory() as temp:
         check_receipt(case, Path(temp))
         check_expiry(case, Path(temp))

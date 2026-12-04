@@ -74,6 +74,11 @@ def backend(args):
     print(f"allowed_account_ids = [{json.dumps(account_id)}]")
 
 
+def aws_error(stderr, operation):
+    match = re.search(r"An error occurred \(([^)]+)\) when calling the " + operation + " operation", stderr)
+    return match.group(1) if match else None
+
+
 def seed_state(args):
     deployment = read_json(args.manifest)["deployment"]
     state = backend_config(deployment["state"])
@@ -94,8 +99,7 @@ def seed_state(args):
             if result.returncode == 0:
                 print(json.dumps({"state_key": state["key"], "created": True}))
                 return
-            match = re.search(r"An error occurred \(([^)]+)\) when calling the PutObject operation", result.stderr)
-            error = match.group(1) if match else None
+            error = aws_error(result.stderr, "PutObject")
             if error in {"PreconditionFailed", "412"}:
                 print(json.dumps({"state_key": state["key"], "created": False}))
                 return
@@ -301,12 +305,31 @@ def receipt(args):
         block["volume_id"] for key in ("root_block_device", "ebs_block_device") for block in host[key]
     ]
     ids["aws_network_interface"] = [host["primary_network_interface_id"]]
+    certificate = deployment["endpoint"].get("public_certificate_arn")
+    if certificate:
+        attached = {values["certificate_arn"] for kind, values in resources if kind == "aws_lb_listener"}
+        if attached and attached != {certificate}:
+            raise ValueError("The deployed listener certificate does not match the manifest.")
+        certificates = ids.setdefault("aws_acm_certificate", [])
+        if certificate not in certificates:
+            certificates.append(certificate)
     print(json.dumps({
         "schema_version": 2, "name": deployment["name"], "region": region,
         "account_id": account, "partition": partition, "instance_id": host["id"],
         "backend": backend, "lineage": state["lineage"], "serial": state["serial"],
         "records": records, "ids": ids,
     }, indent=2))
+
+
+def certificate_exists(region, arn):
+    result = subprocess.run([
+        "aws", "--no-cli-pager", "--region", region, "acm", "describe-certificate", "--certificate-arn", arn,
+    ], capture_output=True, encoding="utf-8")
+    if result.returncode == 0:
+        return True
+    if aws_error(result.stderr, "DescribeCertificate") == "ResourceNotFoundException":
+        return False
+    raise ValueError(result.stderr.strip() or f"Could not verify ACM certificate {arn}.")
 
 
 def verify_empty(args):
@@ -381,8 +404,9 @@ def verify_empty(args):
     if "aws_launch_template" in ids:
         templates = aws(region, "ec2", "describe-launch-templates")["LaunchTemplates"]
         collect("aws_launch_template", templates, "LaunchTemplateId")
-    if "aws_acm_certificate" in ids:
-        collect("aws_acm_certificate", aws(region, "acm", "list-certificates")["CertificateSummaryList"], "CertificateArn")
+    for arn in ids.pop("aws_acm_certificate", []):
+        if certificate_exists(region, arn):
+            remaining.add(arn)
 
     if "aws_lb" in ids:
         lbs = aws(region, "elbv2", "describe-load-balancers")["LoadBalancers"]

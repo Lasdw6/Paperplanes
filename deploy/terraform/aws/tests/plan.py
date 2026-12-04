@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from required_actions import check_plan_actions
 
 MODULE = Path(__file__).resolve().parents[1]
 CLI = MODULE / "deployment.py"
@@ -18,6 +19,14 @@ def run(cwd, *args):
     return subprocess.check_output(args, cwd=cwd, encoding="utf-8", env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"})
 
 
+def configured_reads(module):
+    for resource in module.get("resources", []):
+        if resource["mode"] == "data":
+            yield f"data.{resource['type']}.{resource['name']}"
+    for call in module.get("module_calls", {}).values():
+        yield from configured_reads(call["module"])
+
+
 def check_plan(root, deployment, case):
     manifest = root / "deployment.tfvars.json"
     manifest.write_text(json.dumps({"deployment": deployment}), encoding="utf-8")
@@ -25,8 +34,11 @@ def check_plan(root, deployment, case):
     run(root, "terraform", "plan", "-input=false", "-refresh=false", "-no-color",
         f"-var-file={manifest}", f"-out={plan}")
     report = json.loads(run(root, sys.executable, str(CLI), "summary", str(plan)))
-    changes = json.loads(run(root, "terraform", "show", "-json", str(plan)))["resource_changes"]
+    shown = json.loads(run(root, "terraform", "show", "-json", str(plan)))
+    changes = [resource for resource in shown["resource_changes"] if resource["mode"] == "managed"]
     types = {r["type"] for r in changes}
+    reads = set(configured_reads(shown["configuration"]["root_module"]))
+    check_plan_actions(types, reads, deployment)
     host = next(r["change"]["after"] for r in changes if r["type"] == "aws_instance")
     assert host["associate_public_ip_address"] is False
     expiry = deployment.get("test_expires_at")
@@ -60,7 +72,14 @@ def check_plan(root, deployment, case):
     costs = report["monthly_base_estimate_usd"]
     assert costs["on_demand"] > costs["spot"] > 0
     assert "aws_nat_gateway" in types
-    assert "aws_route53_zone" in types if case == "private" else "aws_acm_certificate" in types
+    assert "aws_acm_certificate" not in types
+    if case == "private":
+        assert "aws_route53_zone" in types
+    else:
+        listener = next(r["change"]["after"] for r in changes if r["type"] == "aws_lb_listener")
+        assert listener["certificate_arn"] == deployment["endpoint"]["public_certificate_arn"]
+        validation = next(r["change"]["after"] for r in changes if r["address"].endswith("aws_route53_record.validation[0]"))
+        assert validation["records"] == ["_fixture.acm-validations.aws."]
     assert ("aws_lb" in types) == (case == "public")
     ingress = [r["change"]["after"] for r in changes if r["type"] == "aws_vpc_security_group_ingress_rule"]
     assert {rule["from_port"] for rule in ingress} == ({443, 8083} if case == "public" else {443})
@@ -106,6 +125,21 @@ def main():
   skip_region_validation      = true
 """)
         entry.write_text(source, encoding="utf-8")
+        # Override only the lookup executable. The test still plans a real
+        # external data source and the managed Route 53/ALB resources.
+        lookup = root / "acm_fixture.py"
+        lookup.write_text(
+            'import json, sys\n'
+            'query = json.load(sys.stdin)\n'
+            'assert query["certificate_arn"].endswith("000000000001")\n'
+            'print(json.dumps({"name": "_fixture." + query["hostname"], '
+            '"type": "CNAME", "value": "_fixture.acm-validations.aws."}))\n',
+            encoding="utf-8",
+        )
+        program = json.dumps([Path(sys.executable).as_posix(), lookup.as_posix()])
+        (module / "certificate_override.tf").write_text(
+            f'data "external" "public_certificate" {{\n  program = {program}\n}}\n', encoding="utf-8",
+        )
         run(root, "terraform", "init", "-input=false", "-lockfile=readonly", "-no-color")
         run(root, "terraform", "validate", "-no-color")
         shutil.copyfile(root / ".terraform.lock.hcl", module / ".terraform.lock.hcl")
@@ -123,6 +157,7 @@ def main():
         deployment["purchase"] = "spot"
         deployment["endpoint"] = {
             "mode": "public", "hostname": "sandboxes.example.org", "public_zone_id": "Z0123456789",
+            "public_certificate_arn": "arn:aws:acm:us-east-2:123456789012:certificate/00000000-0000-0000-0000-000000000001",
         }
         deployment["test_expires_at"] = "2026-12-05T01:00:00Z"
         check_plan(root, deployment, "public")

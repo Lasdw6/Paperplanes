@@ -20,10 +20,11 @@ variable "deployment" {
       public_subnet_ids = optional(set(string), [])
     }))
     endpoint = object({
-      mode            = string
-      hostname        = string
-      public_zone_id  = optional(string)
-      private_zone_id = optional(string)
+      mode                   = string
+      hostname               = string
+      public_zone_id         = optional(string)
+      private_zone_id        = optional(string)
+      public_certificate_arn = optional(string)
     })
     runtime = object({
       tag              = string
@@ -105,6 +106,15 @@ variable "deployment" {
       length(var.deployment.existing_network.public_subnet_ids) == (var.deployment.endpoint.mode == "public" ? 2 : 0)
     )
     error_message = "For a new IPv4 VPC, select one AZ for private or two distinct AZs for public. For an existing VPC, supply a private host subnet and two public subnets for public mode."
+  }
+
+  validation {
+    condition = var.deployment.endpoint.mode == "public" ? (
+      can(regex("^arn:aws(-cn|-us-gov)?:acm:[a-z0-9-]+:[0-9]{12}:certificate/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", var.deployment.endpoint.public_certificate_arn)) &&
+      try(split(":", var.deployment.endpoint.public_certificate_arn)[3] == var.deployment.region &&
+      split(":", var.deployment.endpoint.public_certificate_arn)[4] == var.deployment.account_id, false)
+    ) : var.deployment.endpoint.public_certificate_arn == null
+    error_message = "Public mode requires a customer-provisioned ACM certificate ARN in the deployment account and region. Private mode does not use an ACM certificate."
   }
 
   validation {

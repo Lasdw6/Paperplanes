@@ -25,7 +25,8 @@
       "endpoint": {
         "mode": "public",
         "hostname": "runtime.example.com",
-        "public_zone_id": "ZPUBLIC1"
+        "public_zone_id": "ZPUBLIC1",
+        "public_certificate_arn": "arn:aws:acm:us-east-2:123456789012:certificate/00000000-0000-0000-0000-000000000001"
       }
     },
     "public-existing-spot": {
@@ -37,7 +38,8 @@
       "endpoint": {
         "mode": "public",
         "hostname": "runtime.example.com",
-        "public_zone_id": "ZPUBLIC1"
+        "public_zone_id": "ZPUBLIC1",
+        "public_certificate_arn": "arn:aws:acm:us-east-2:123456789012:certificate/00000000-0000-0000-0000-000000000001"
       },
       "existing_network": {
         "vpc_id": "vpc-0123456789abcdef0",
@@ -125,13 +127,7 @@
     {"actions": ["logs:TagResource", "logs:ListTagsForResource"], "resource": "{log_group}", "tags": "request", "purchase": "spot"},
     {"actions": ["logs:DescribeLogGroups"], "resource": "*", "purchase": "spot"},
     {"actions": ["logs:CreateLogStream", "logs:DeleteLogStream"], "resource": "{stream}", "purchase": "spot"},
-    {"modes": ["public"], "actions": ["acm:RequestCertificate"], "resource": "*", "tags": "request", "context": {"acm:DomainNames": ["{hostname}"]}},
-    {"modes": ["public"], "actions": ["acm:AddTagsToCertificate"], "resource": "{cert}", "tags": "request"},
-    {"modes": ["public"], "actions": ["acm:AddTagsToCertificate"], "resource": "{cert}", "allowed": false},
-    {"modes": ["public"], "actions": ["acm:AddTagsToCertificate"], "resource": "{cert}", "tags": "request", "context": {"aws:ResourceTag/PaperplanesDeployment": "other-deployment"}, "allowed": false},
-    {"modes": ["public"], "actions": ["acm:DescribeCertificate", "acm:ListTagsForCertificate", "acm:DeleteCertificate"], "resource": "{cert}", "tags": "resource"},
-    {"modes": ["public"], "actions": ["acm:DescribeCertificate", "acm:DeleteCertificate"], "resource": "{cert}", "allowed": false},
-    {"modes": ["public"], "actions": ["elasticloadbalancing:DescribeLoadBalancers", "elasticloadbalancing:DescribeLoadBalancerAttributes", "elasticloadbalancing:DescribeTargetGroups", "elasticloadbalancing:DescribeTargetGroupAttributes", "elasticloadbalancing:DescribeTargetHealth", "elasticloadbalancing:DescribeListeners", "elasticloadbalancing:DescribeListenerAttributes", "elasticloadbalancing:DescribeRules", "elasticloadbalancing:DescribeTags"], "resource": "*"},
+    {"modes": ["public"], "actions": ["elasticloadbalancing:DescribeLoadBalancers", "elasticloadbalancing:DescribeLoadBalancerAttributes", "elasticloadbalancing:DescribeTargetGroups", "elasticloadbalancing:DescribeTargetGroupAttributes", "elasticloadbalancing:DescribeTargetHealth", "elasticloadbalancing:DescribeListeners", "elasticloadbalancing:DescribeListenerAttributes", "elasticloadbalancing:DescribeRules", "elasticloadbalancing:DescribeTags", "elasticloadbalancing:DescribeCapacityReservation"], "resource": "*"},
     {"modes": ["public"], "actions": ["elasticloadbalancing:CreateLoadBalancer"], "resource": "{alb}", "tags": "request"},
     {"modes": ["public"], "actions": ["elasticloadbalancing:CreateTargetGroup"], "resource": "{target_group}", "tags": "request"},
     {"modes": ["public"], "actions": ["elasticloadbalancing:CreateListener"], "resource": "{alb}", "tags": "both"},
@@ -153,6 +149,64 @@
     {"purchase": "spot", "actions": ["ec2:DescribeLaunchTemplates", "ec2:DescribeLaunchTemplateVersions"], "resource": "*"},
     {"purchase": "spot", "actions": ["ec2:CancelSpotInstanceRequests"], "resource": "{spot}", "allowed": false},
     {"actions": ["tag:GetResources", "iam:ListRoles", "iam:ListInstanceProfiles", "route53:ListHostedZones"], "resource": "*"},
-    {"modes": ["public"], "actions": ["acm:ListCertificates"], "resource": "*"}
+    {"role": "operator", "actions": ["s3:PutObject"], "resource": "{bucket}/{key}"},
+    {"role": "operator", "modes": ["private"], "actions": ["route53:CreateHostedZone", "ec2:DescribeVpcs"], "resource": "*"},
+    {"role": "operator", "modes": ["private"], "actions": ["route53:GetHostedZone", "route53:ChangeTagsForResource", "route53:ListTagsForResource", "route53:ListResourceRecordSets", "route53:DeleteHostedZone"], "resource": "{zone}"},
+    {"role": "operator", "modes": ["private"], "actions": ["route53:GetChange"], "resource": "arn:aws:route53:::change/CFIXTURE"},
+    {"modes": ["private"], "actions": ["route53:CreateHostedZone"], "resource": "*", "allowed": false},
+    {"modes": ["private"], "actions": ["route53:DeleteHostedZone"], "resource": "{zone}", "allowed": false},
+    {"role": "operator", "modes": ["public"], "actions": ["acm:RequestCertificate"], "resource": "*", "tags": "request", "context": {"acm:DomainNames": ["{hostname}"]}},
+    {"role": "operator", "modes": ["public"], "actions": ["acm:AddTagsToCertificate"], "resource": "{cert}", "tags": "request"},
+    {"role": "operator", "modes": ["public"], "actions": ["acm:DescribeCertificate", "acm:DeleteCertificate"], "resource": "{cert}"},
+    {"modes": ["public"], "actions": ["acm:DescribeCertificate"], "resource": "{cert}"},
+    {"modes": ["public"], "actions": ["acm:DescribeCertificate"], "resource": "{unrelated_cert}", "tags": "resource", "allowed": false},
+    {"modes": ["public"], "actions": ["acm:RequestCertificate"], "resource": "*", "tags": "request", "context": {"acm:DomainNames": ["{hostname}"]}, "allowed": false},
+    {"modes": ["public"], "actions": ["acm:AddTagsToCertificate"], "resource": "{unrelated_cert}", "tags": "request", "allowed": false},
+    {"modes": ["public"], "actions": ["acm:AddTagsToCertificate"], "resource": "{cert}", "tags": "both", "allowed": false},
+    {"modes": ["public"], "actions": ["acm:DeleteCertificate"], "resource": "{unrelated_cert}", "allowed": false},
+    {"modes": ["public"], "actions": ["acm:DeleteCertificate"], "resource": "{cert}", "tags": "resource", "allowed": false}
+  ],
+  "aws_provider_version": "6.25.0",
+  "resource_actions": {
+    "aws_vpc": ["ec2:CreateVpc", "ec2:DescribeVpcs", "ec2:DescribeVpcAttribute", "ec2:ModifyVpcAttribute", "ec2:DeleteVpc"],
+    "aws_subnet": ["ec2:CreateSubnet", "ec2:DescribeSubnets", "ec2:ModifySubnetAttribute", "ec2:DeleteSubnet"],
+    "aws_internet_gateway": ["ec2:CreateInternetGateway", "ec2:AttachInternetGateway", "ec2:DescribeInternetGateways", "ec2:DetachInternetGateway", "ec2:DeleteInternetGateway"],
+    "aws_eip": ["ec2:AllocateAddress", "ec2:DescribeAddresses", "ec2:ReleaseAddress"],
+    "aws_nat_gateway": ["ec2:CreateNatGateway", "ec2:DescribeNatGateways", "ec2:DeleteNatGateway"],
+    "aws_route_table": ["ec2:CreateRouteTable", "ec2:CreateRoute", "ec2:DescribeRouteTables", "ec2:DeleteRouteTable"],
+    "aws_route_table_association": ["ec2:AssociateRouteTable", "ec2:DescribeRouteTables", "ec2:DisassociateRouteTable"],
+    "aws_security_group": ["ec2:CreateSecurityGroup", "ec2:DescribeSecurityGroups", "ec2:RevokeSecurityGroupEgress", "ec2:DeleteSecurityGroup"],
+    "aws_vpc_security_group_ingress_rule": ["ec2:AuthorizeSecurityGroupIngress", "ec2:CreateTags", "ec2:DescribeSecurityGroupRules", "ec2:RevokeSecurityGroupIngress"],
+    "aws_vpc_security_group_egress_rule": ["ec2:AuthorizeSecurityGroupEgress", "ec2:CreateTags", "ec2:DescribeSecurityGroupRules", "ec2:RevokeSecurityGroupEgress"],
+    "aws_iam_role": ["iam:CreateRole", "iam:GetRole", "iam:TagRole", "iam:DeleteRole"],
+    "aws_iam_role_policy": ["iam:PutRolePolicy", "iam:GetRolePolicy", "iam:DeleteRolePolicy"],
+    "aws_iam_instance_profile": ["iam:CreateInstanceProfile", "iam:GetInstanceProfile", "iam:AddRoleToInstanceProfile", "iam:RemoveRoleFromInstanceProfile", "iam:DeleteInstanceProfile"],
+    "aws_key_pair": ["ec2:ImportKeyPair", "ec2:DescribeKeyPairs", "ec2:DeleteKeyPair"],
+    "aws_instance": ["ec2:RunInstances", "ec2:DescribeInstances", "ec2:DescribeVolumes", "iam:PassRole", "ec2:TerminateInstances"],
+    "aws_launch_template": ["ec2:CreateLaunchTemplate", "ec2:DescribeLaunchTemplates", "ec2:DescribeLaunchTemplateVersions", "ec2:DeleteLaunchTemplate", "ec2:CancelSpotInstanceRequests"],
+    "aws_cloudwatch_log_group": ["logs:CreateLogGroup", "logs:DescribeLogGroups", "logs:PutRetentionPolicy", "logs:TagResource", "logs:ListTagsForResource", "logs:DeleteLogGroup"],
+    "aws_cloudwatch_log_stream": ["logs:CreateLogStream", "logs:DescribeLogStreams", "logs:DeleteLogStream"],
+    "aws_route53_zone": ["route53:CreateHostedZone", "ec2:DescribeVpcs", "route53:GetHostedZone", "route53:GetChange", "route53:ChangeTagsForResource", "route53:ListTagsForResource", "route53:ListResourceRecordSets", "route53:DeleteHostedZone"],
+    "aws_route53_record": ["route53:ChangeResourceRecordSets", "route53:ListResourceRecordSets", "route53:GetChange"],
+    "aws_acm_certificate_validation": ["acm:DescribeCertificate"],
+    "aws_lb": ["elasticloadbalancing:CreateLoadBalancer", "elasticloadbalancing:DescribeLoadBalancers", "elasticloadbalancing:DescribeLoadBalancerAttributes", "elasticloadbalancing:DescribeCapacityReservation", "elasticloadbalancing:ModifyLoadBalancerAttributes", "elasticloadbalancing:DeleteLoadBalancer"],
+    "aws_lb_listener": ["elasticloadbalancing:CreateListener", "elasticloadbalancing:DescribeListeners", "elasticloadbalancing:DescribeListenerAttributes", "elasticloadbalancing:DeleteListener"],
+    "aws_lb_listener_rule": ["elasticloadbalancing:CreateRule", "elasticloadbalancing:DescribeRules", "elasticloadbalancing:DeleteRule"],
+    "aws_lb_target_group": ["elasticloadbalancing:CreateTargetGroup", "elasticloadbalancing:DescribeTargetGroups", "elasticloadbalancing:DescribeTargetGroupAttributes", "elasticloadbalancing:DeleteTargetGroup"],
+    "aws_lb_target_group_attachment": ["elasticloadbalancing:RegisterTargets", "elasticloadbalancing:DescribeTargetHealth", "elasticloadbalancing:DeregisterTargets"],
+    "data.aws_vpc.existing": ["ec2:DescribeVpcs", "ec2:DescribeVpcAttribute"],
+    "data.aws_subnet.existing_host": ["ec2:DescribeSubnets"],
+    "data.aws_subnet.existing_public": ["ec2:DescribeSubnets"],
+    "data.external.existing_private": ["route53:GetHostedZone"],
+    "data.external.public_certificate": ["acm:DescribeCertificate"]
+  },
+  "operator_policy": [
+    {"Action": ["s3:PutObject"], "Resource": "{bucket}/{key}"},
+    {"modes": ["private"], "Action": ["route53:CreateHostedZone", "ec2:DescribeVpcs"], "Resource": "*"},
+    {"modes": ["private"], "Action": ["route53:GetHostedZone", "route53:ChangeTagsForResource", "route53:ListTagsForResource", "route53:ListResourceRecordSets", "route53:DeleteHostedZone"], "Resource": "{zone}"},
+    {"modes": ["private"], "Action": ["route53:GetChange"], "Resource": "arn:aws:route53:::change/CFIXTURE"},
+    {"modes": ["public"], "Action": ["acm:RequestCertificate"], "Resource": "*", "Condition": {"StringEquals": {"aws:RequestTag/PaperplanesDeployment": "{name}"}, "ForAllValues:StringEquals": {"acm:DomainNames": ["{hostname}"]}}},
+    {"modes": ["public"], "Action": ["acm:AddTagsToCertificate"], "Resource": "{acm_scope}", "Condition": {"StringEquals": {"aws:RequestTag/PaperplanesDeployment": "{name}"}}},
+    {"modes": ["public"], "Action": ["acm:DescribeCertificate", "acm:DeleteCertificate"], "Resource": "{cert}"}
   ]
 }
