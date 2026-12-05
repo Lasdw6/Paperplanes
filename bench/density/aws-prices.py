@@ -108,8 +108,10 @@ def spot_stats(rows, start, end, instance):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--profile", default="baselayer")
+    parser.add_argument("--instance-type", action="append", help="metal type to price instead of the default set")
     args = parser.parse_args()
     profile = args.profile
+    metal = tuple(dict.fromkeys(args.instance_type or METAL))
     end = datetime.now(timezone.utc).replace(microsecond=0)
     start = end - timedelta(days=30)
     plans = savings_plans(profile)
@@ -122,9 +124,9 @@ def main():
         return {"on_demand": od, "sku": sku, "compute_sp_1y": one, "compute_sp_3y": three}
 
     with ThreadPoolExecutor(max_workers=8) as pool:
-        instances = {name: pool.submit(instance_rates, name) for name in (*METAL, "t3.medium")}
+        instances = {name: pool.submit(instance_rates, name) for name in (*metal, "t3.medium")}
         spot = pool.submit(aws, profile, "ec2", "describe-spot-price-history",
-                           "--instance-types", *METAL, "--product-descriptions", "Linux/UNIX",
+                           "--instance-types", *metal, "--product-descriptions", "Linux/UNIX",
                            "--start-time", start.isoformat(), "--end-time", end.isoformat())
         volumes = pool.submit(products, profile, regionCode=REGION, volumeApiName="gp3",
                               ebsAzConfiguration="single-az")
@@ -136,7 +138,7 @@ def main():
 
     ranges = {row["index"]: row["label"] for row in advisor["ranges"]}
     linux = advisor["spot_advisor"][REGION]["Linux"]
-    for name in METAL:
+    for name in metal:
         prices[name].update(spot_stats(rows, start, end, name))
         prices[name]["spot_advisor"] = ranges[linux[name]["r"]] if name in linux else None
 

@@ -83,11 +83,11 @@ export const workloads = {
   small: {
     profile: 'agent-burst', vcpu: 2, memory: 2048, disk: 4096, mode: 'warm',
     prepare: smallFixture, phases: [['cpu', cpuLoop], ['npm', smallInstall]],
-    metrics: ['create', 'exec', 'fixture', 'cpu', 'npm'],
+    cycle: ['cpu', 'npm', 'exec'], metrics: ['create', 'exec', 'cycle'],
   },
   large: {
     profile: 'agent-dax', vcpu: 8, memory: 16384, disk: 20480, mode: 'cold',
     prepare: daxFixture, phases: [['install', daxInstall], ['typecheck', daxTypecheck]],
-    metrics: ['create', 'exec', 'fixture', 'install', 'typecheck'],
+    cycle: ['install', 'typecheck'], metrics: ['create', 'exec', 'cycle'],
   },
 };

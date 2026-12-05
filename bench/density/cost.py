@@ -61,6 +61,7 @@ def main():
     parser.add_argument("instance", help="AWS instance type or Hetzner server model")
     parser.add_argument("report", type=Path, nargs="*", help="JSON files produced on this instance")
     parser.add_argument("--aws-prices", type=Path, default=HERE / "aws-us-east-2.json")
+    parser.add_argument("--instance-store", action="store_true", help="sandbox storage is included in the EC2 host rate")
     parser.add_argument("--ratio", type=int, choices=(1, 2, 4), help="use the corresponding vCPU:pCPU cap")
     parser.add_argument("--allow-lower-bound", action="store_true")
     parser.add_argument("--runner-hour", type=float, help="runner/API and its storage, USD/h before sharing")
@@ -85,6 +86,8 @@ def main():
     aws = json.loads(args.aws_prices.read_text(encoding="utf-8"))
     dedicated = args.instance in HETZNER
     if dedicated:
+        if args.instance_store:
+            parser.error("--instance-store applies to Amazon EC2")
         if args.nat_hosts:
             parser.error("the AWS NAT gateway rates apply to AWS hosts")
         monthly, setup = HETZNER[args.instance]
@@ -97,7 +100,7 @@ def main():
             parser.error("--setup-months applies to Hetzner")
         prices = aws_modes(aws["instances"][args.instance])
     runner = args.runner_hour if args.runner_hour is not None else aws["instances"]["t3.medium"]["on_demand"]
-    extras = (0 if dedicated else gp3_hourly(aws["gp3"])) + runner / args.runner_hosts
+    extras = (0 if dedicated or args.instance_store else gp3_hourly(aws["gp3"])) + runner / args.runner_hosts
     if args.nat_hosts:
         extras += NAT_PER_HOUR / args.nat_hosts
     egress = args.egress_rate if args.egress_rate is not None else (0 if dedicated else EGRESS_PER_GB)

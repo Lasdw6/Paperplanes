@@ -1,6 +1,6 @@
 import { deepEqual, equal, throws } from 'node:assert/strict';
 import { test } from 'node:test';
-import { assess, planCounts, quantiles, ratioCounts, runningCgroups, summarizeHost } from './results.mjs';
+import { assess, confirmedOutcome, cycleSamples, planCounts, quantiles, ratioCounts, runningCgroups, summarizeHost } from './results.mjs';
 
 const id = '00000000-0000-4000-8000-000000000001';
 const baseline = { create: { p50: 100, p95: 100 } };
@@ -30,15 +30,39 @@ function syntheticRun({ memoryStall = 0, ioStall = 0, oom = 0 } = {}) {
   return { vms: [{ metrics: { create: [100] } }], metrics: { create: { n: 10 } }, windows, host };
 }
 
-test('uses nearest ranks and needs both strict regression thresholds', () => {
+test('uses nearest ranks and needs both relative and absolute latency floors', () => {
   deepEqual(quantiles([100, 2, 1, 3]), { n: 4, p50: 2, p95: 100, max: 100 });
   const step = syntheticRun();
-  Object.assign(step.metrics.create, { p50: 111, p95: 120 });
+  Object.assign(step.metrics.create, { p50: 126, p95: 120 });
   deepEqual(assess(step, baseline, ['create']), []);
-  Object.assign(step.metrics.create, { p50: 110, p95: 121 });
+  Object.assign(step.metrics.create, { p50: 125, p95: 127 });
   deepEqual(assess(step, baseline, ['create']), []);
-  Object.assign(step.metrics.create, { p50: 111, p95: 121 });
+  Object.assign(step.metrics.create, { p50: 126, p95: 127 });
   deepEqual(assess(step, baseline, ['create']), ['create p50/p95 regression']);
+  step.metrics.exec = { n: 10, p50: 6, p95: 9 };
+  const execBaseline = { exec: { p50: 4, p95: 5 } };
+  deepEqual(assess(step, execBaseline, ['exec']), []);
+  Object.assign(step.metrics.exec, { p50: 9.1, p95: 25.1 });
+  deepEqual(assess(step, execBaseline, ['exec']), ['exec p50/p95 regression']);
+});
+
+test('compares completed workload cycles at a strict 15 percent median threshold', () => {
+  deepEqual(cycleSamples({ install: [4, 6, 8], typecheck: [10, 14] }, ['install', 'typecheck']), [14, 20]);
+  const step = syntheticRun();
+  step.metrics.cycle = { n: 10, p50: 115 };
+  deepEqual(assess(step, { cycle: { p50: 100 } }, ['cycle']), []);
+  step.metrics.cycle.p50 = 116;
+  deepEqual(assess(step, { cycle: { p50: 100 } }, ['cycle']), ['workload cycle p50 regression']);
+});
+
+test('continues after a single noisy failure and confirms both sides of a knee', async () => {
+  const attempts = [];
+  const observations = { 4: [false, true, true], 8: [false, false] };
+  const measure = async (count) => attempts.push({ count, reasons: observations[count].shift() ? [] : ['latency'] });
+  equal(await confirmedOutcome(4, attempts, measure), true);
+  equal(await confirmedOutcome(4, attempts, measure, true), true);
+  equal(await confirmedOutcome(8, attempts, measure), false);
+  deepEqual(attempts.map((step) => step.count), [4, 4, 4, 8, 8]);
 });
 
 test('tests the actual admission boundary even beyond the vCPU ratio targets', () => {
@@ -48,10 +72,12 @@ test('tests the actual admission boundary even beyond the vCPU ratio targets', (
   deepEqual(planCounts(32, 2, 128, '96,64,96'), [64, 96]);
 });
 
-test('counts sustained full PSI and OOM even when latency passes', () => {
+test('uses sustained full PSI as evidence and fails on OOM', () => {
   const step = syntheticRun({ memoryStall: 21_000, ioStall: 101_000, oom: 1 });
   Object.assign(step.metrics.create, { p50: 100, p95: 100 });
-  deepEqual(assess(step, baseline, ['create']), ['host OOM kill', 'host memory PSI full', 'host I/O PSI full']);
+  deepEqual(assess(step, baseline, ['create']), ['host OOM kill']);
+  deepEqual(step.evidence, ['host or VM cgroup memory OOM', 'host memory pressure',
+    'host I/O pressure; compare device bandwidth and IOPS with configured caps']);
   equal(step.host.memory_footprint.per_vm_rss_mib.p50, 100);
   equal(step.host.memory_footprint.nominal_guest_mib, 2048);
 });
