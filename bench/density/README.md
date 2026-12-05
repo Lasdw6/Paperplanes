@@ -67,7 +67,7 @@ Each new cohort starts after the preceding run's owned guests are gone. Cleanup 
 node bench/density/run.mjs --cleanup-run "$RUN_ID" --approve-delete-created
 ```
 
-Small-tier fixture setup stages npm in groups of up to eight VMs to limit simultaneous file uploads through the private proxy. All VMs still start the timed small workload together.
+Small-tier fixture setup stages npm in groups of up to eight VMs to limit simultaneous file uploads through the private proxy. Use `--setup-batch N` to change that limit, for example `--setup-batch 4` for a proxy with tighter upload capacity. Each new small trial records its effective batch size. All VMs still start the timed small workload together.
 
 For a large-tier diagnostic run, add `--large-diagnostics`. `guest.jsonl` records filesystem space, inodes, guest OOM counters and cache directory identities before and after each cycle. It also records both complete typecheck output streams. The runner reads those streams from guest shared memory after measuring the command. The extra probes are outside the install and typecheck timings. Archive this sidecar separately and review it before publication.
 
