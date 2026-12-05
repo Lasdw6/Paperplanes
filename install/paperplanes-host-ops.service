@@ -1,0 +1,10 @@
+[Unit]
+Description=Apply an approved Paperplanes host operation
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/paperplanes-host-ops
+TimeoutStartSec=30min
+UMask=0077

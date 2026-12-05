@@ -312,10 +312,13 @@ prearranged access. The Terraform path has only been planned offline.
 
 ## Tear down and verify
 
-Get human approval for teardown. Drain the host, explicitly delete test
-sandboxes through the authorized customer path, and revoke the Pilot
-enrollment in the console. Record the deployment before applying the reviewed
-destroy plan.
+Get human approval for teardown. Drain the host and explicitly delete test
+sandboxes through the authorized customer path. Revoke the Pilot enrollment
+and verify that Settings shows **Revoked**. Use Session Manager to run the
+[host uninstall and local verification](install.md#uninstall-a-host).
+Remove any operator-staged enrollment ZIP, trust bundle, and private TLS files
+from their staging locations. Record the deployment before applying the
+reviewed destroy plan.
 
 ~~~bash
 python3 ../deployment.py receipt deployment.tfvars.json > receipt.json
@@ -344,6 +347,9 @@ empty Terraform state and checks AWS inventory by IDs and tags, including the
 disks and deployment DNS records. Repeat the read-only check if AWS is still
 finishing deletion. Shared backend resources, existing VPCs and DNS zones,
 and account-wide service-linked roles remain owned by the account.
+Retire a dedicated backend or provisioning stack only after preserving the
+receipt and verifying the deployment is empty. Review and approve that
+teardown separately.
 
 ## Schedule a test deployment cleanup review
 

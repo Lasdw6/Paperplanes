@@ -1,0 +1,90 @@
+import hashlib
+import importlib.util
+import json
+from pathlib import Path
+import sqlite3
+import tempfile
+import unittest
+from contextlib import closing
+from unittest.mock import Mock, patch
+
+spec = importlib.util.spec_from_file_location("host_ops", Path(__file__).with_name("host-ops.py"))
+ops = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(ops)
+
+
+class HostOperationsTest(unittest.TestCase):
+    def test_runtime_waits_for_unpublished_retained_and_protected_sandboxes(self):
+        with tempfile.TemporaryDirectory() as folder:
+            db_path = Path(folder) / "runtime.sqlite3"
+            with closing(sqlite3.connect(db_path)) as db, patch.object(ops, "DATABASE", db_path):
+                db.executescript("""
+                    CREATE TABLE sandboxes (deleted INTEGER, dead INTEGER, labels TEXT);
+                    CREATE TABLE hosted_sandboxes (summary TEXT);
+                """)
+                self.assertTrue(ops.idle())
+                db.execute("INSERT INTO sandboxes VALUES (0,0,'{}')")
+                db.commit()
+                self.assertFalse(ops.idle())
+                db.execute("UPDATE sandboxes SET dead=1,labels=?", (json.dumps({"ppr.ignore": ""}),))
+                db.commit()
+                self.assertFalse(ops.idle())
+                db.execute("UPDATE sandboxes SET labels='{}'")
+                db.execute("INSERT INTO hosted_sandboxes VALUES (?)", (json.dumps({"state": "expired"}),))
+                db.commit()
+                self.assertFalse(ops.idle())
+
+    def test_pinned_release_and_download_are_checked_independently(self):
+        with tempfile.TemporaryDirectory() as folder:
+            artifact = Path(folder) / "artifact"
+            artifact.write_bytes(b"release")
+            sha = hashlib.sha256(b"release").hexdigest()
+            pin = {"pilot": {"tag": "v1.2.3", "sha256": sha}}
+            with patch.object(ops, "local_pins", return_value={"pilot": {"v1.2.3": sha}}):
+                ops.check_pins(pin)
+                self.assertEqual(ops.check_sha(artifact, sha), sha)
+                artifact.write_bytes(b"substituted")
+                with self.assertRaisesRegex(ValueError, "Checksum rejected"):
+                    ops.check_sha(artifact, sha)
+                pin["pilot"]["tag"] = "v1.2.4"
+                with self.assertRaisesRegex(ValueError, "missing an approved local pin"):
+                    ops.check_pins(pin)
+
+    def test_failed_apply_restores_previous_files_once_and_reopens_admission(self):
+        with tempfile.TemporaryDirectory() as folder:
+            state = Path(folder)
+            (state / "status").mkdir()
+            operation = "00000000-0000-4000-8000-000000000001"
+            request = {"id": operation, "kind": "upgrade", "releases": {"runtime": {}}}
+            cordon = Mock()
+            restore = Mock()
+            with patch.multiple(ops, STATE=state, cordon=cordon, restore=restore,
+                                check_pins=Mock(), stage=Mock(), backup=Mock(),
+                                idle=Mock(return_value=True),
+                                apply=Mock(side_effect=RuntimeError("health check failed"))):
+                ops.execute(request)
+                ops.execute(request)
+            self.assertEqual(json.loads((state / "status" / f"{operation}.json").read_text()), "rolled_back")
+            restore.assert_called_once()
+            self.assertEqual([call.args for call in cordon.call_args_list], [(operation, True), (operation, False)])
+
+    def test_uncertain_reopen_retries_without_restoring_database(self):
+        with tempfile.TemporaryDirectory() as folder:
+            state = Path(folder)
+            (state / "status").mkdir()
+            operation = "00000000-0000-4000-8000-000000000002"
+            request = {"id": operation, "kind": "upgrade", "releases": {"runtime": {}}}
+            work = state / "work" / operation
+            work.mkdir(parents=True)
+            ops.save(work / "committed", True)
+            ops.save(work / "cordon", 0)
+            status = state / "status" / f"{operation}.json"
+            ops.save(status, "verifying")
+            cordon = Mock(side_effect=[OSError("reply lost"), None])
+            restore = Mock()
+            with patch.multiple(ops, STATE=state, cordon=cordon, restore=restore):
+                ops.execute(request)
+                self.assertEqual(json.loads(status.read_text()), "verifying")
+                ops.execute(request)
+                self.assertEqual(json.loads(status.read_text()), "succeeded")
+            restore.assert_not_called()

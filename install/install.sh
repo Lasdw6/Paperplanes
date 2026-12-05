@@ -308,7 +308,18 @@ printf 'net.ipv4.ip_forward = 1\n' > /etc/sysctl.d/90-paperplanes-forwarding.con
 sysctl -q -p /etc/sysctl.d/90-paperplanes-forwarding.conf
 install -m 0644 "$source_dir"/install/*.service /etc/systemd/system/
 install -m 0644 "$source_dir/install/paperplanes-node.socket" /etc/systemd/system/
+install -m 0644 "$source_dir/install/paperplanes-host-ops.timer" /etc/systemd/system/
 install -m 0644 "$source_dir/install/paperplanes-tmpfiles.conf" /etc/tmpfiles.d/paperplanes.conf
+printf '%s\n' "$sandbox_dir" > "$work/sandbox-dir"
+install -m 0644 "$work/sandbox-dir" "$data/sandbox-dir"
+if [[ -n "$release" ]]; then
+    printf '%s\n' "$release" > "$work/release"
+    install -m 0644 "$work/release" "$data/release"
+else
+    rm -f -- "$data/release"
+fi
+install -m 0750 "$source_dir/install/uninstall.sh" /usr/local/sbin/paperplanes-uninstall
+install -m 0750 "$source_dir/install/host-ops.py" /usr/local/sbin/paperplanes-host-ops
 systemd-tmpfiles --create /etc/tmpfiles.d/paperplanes.conf
 systemctl daemon-reload
 exec {node_lock_fd}>&-

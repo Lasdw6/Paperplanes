@@ -1,0 +1,10 @@
+[Unit]
+Description=Check the local Paperplanes operation inbox
+
+[Timer]
+OnBootSec=10s
+OnUnitInactiveSec=10s
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target
