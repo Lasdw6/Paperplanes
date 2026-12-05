@@ -4,12 +4,16 @@ ComputeSDK published the managed-provider results below for its December 4, 2026
 
 | Runtime | Burst p50 | Burst p95 | Burst p99 | Burst success | DAX total | DAX success |
 | --- | ---: | ---: | ---: | ---: | ---: | --- |
-| Paperplanes r7iz.metal-16xl, alpha.11 | 0.356 s | 0.482 s | 0.492 s | 100/100 | 58.392 s | 7/7 phases |
-| Paperplanes m5n.metal, alpha.8 | 0.433 s | 0.488 s | 0.524 s | 100/100 | 96.364 s | 7/7 phases |
+| Paperplanes r7iz.metal-16xl, alpha.11 | 0.356 s | 0.482 s | 0.492 s | 100% | 58.392 s | 7/7 phases |
+| Paperplanes m5n.metal[^m5n] | 0.433 s | 0.488 s | 0.524 s | 100% | 96.364 s | 7/7 phases |
 | Daytona | 1.35 s | 1.68 s | 1.68 s | 100% | 42.56 s | 7/7 phases |
 | E2B | 1.17 s | 1.51 s | 1.72 s | 100% | 77.42 s | 7/7 phases |
 | Modal | 0.66 s | 0.97 s | 0.98 s | 100% | 48.22 s | 7/7 phases |
-| Blaxel | 0.37 s | 0.41 s | 0.41 s | 100% | — | 6/7 phases, typecheck failed |
+| Blaxel | 0.37 s | 0.41 s | 0.415 s | 100% | — | 6/7 phases, typecheck failed |
+
+[^m5n]: Historical alpha.8 result. The alpha.11 metal repeat is pending.
+
+Each Burst row represents 100 successful attempts out of 100. The Burst leaderboard rounds to two decimals. Blaxel's detailed December 4 result gives its p99 as 415 ms. [ComputeSDK Burst TTI](https://www.computesdk.com/benchmarks/sandboxes/burst-tti) · [Blaxel Burst detail](https://www.computesdk.com/benchmarks/sandboxes/burst-tti/blaxel)
 
 Round 9's Burst median was lower than all four published medians. Blaxel's p95 and p99 were lower than round 9's. Round 9 DAX finished faster than E2B and slower than Daytona and Modal in these runs. Blaxel's December 4 result has no successful DAX total. [Blaxel December 4 DAX result](https://www.computesdk.com/benchmarks/sandboxes/dax/blaxel)
 

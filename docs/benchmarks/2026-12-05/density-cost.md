@@ -2,6 +2,8 @@
 
 The measured density is the last passing concurrent VM count before the first failing count. The table uses the December 3–4, 2026 alpha.10 measurements from us-east-2. The idle and small tiers used 2 vCPU / 2 GiB VMs. The large tier used 8 vCPU / 16 GiB VMs and ran OpenCode dependency installation and typecheck. Each timed hold lasted at least 300 seconds and completed at least four workload cycles per VM. [Density method and raw results](../../validation/density-2026-12-03.md) · [Measurement PR #68](https://github.com/Lasdw6/Paperplanes/pull/68)
 
+The final harness revision includes the parked-clone handling, workload-based criteria, and batched small-fixture setup used to produce these boundaries. [Tested revision](https://github.com/Lasdw6/Paperplanes/tree/1536e214bcde34e26f9110a06fcfb80bfc82208e/bench/density) · [PR #51](https://github.com/Lasdw6/Paperplanes/pull/51) · [PR #65](https://github.com/Lasdw6/Paperplanes/pull/65) · [PR #78](https://github.com/Lasdw6/Paperplanes/pull/78)
+
 | EC2 host | Tier | VMs per host, pass / first fail | First failure | On-demand | 1-year Compute SP | 3-year Compute SP | Spot median |
 | --- | --- | ---: | --- | ---: | ---: | ---: | ---: |
 | r7iz.metal-16xl | Idle | 16 / 17 | Profile admission limit | $0.38155 | $0.28021 | $0.18630 | $0.11173 |
