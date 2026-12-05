@@ -1,13 +1,13 @@
 import { randomUUID } from 'node:crypto';
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdirSync, writeFileSync, openSync, closeSync } from 'node:fs';
-import { join } from 'node:path';
+import { mkdirSync, writeFileSync, openSync, closeSync, realpathSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { parseArgs } from 'node:util';
 import { PaperplanesHttpClient } from '../../clients/node/index.js';
-import { summarizeHost, assess, quantiles, ratioCounts, planCounts } from './results.mjs';
+import { summarizeHost, assess, quantiles, ratioCounts, planCounts, runningCgroups } from './results.mjs';
 import { workloads } from './workloads.mjs';
 
 const { positionals: [tier], values: options } = parseArgs({
@@ -38,6 +38,7 @@ const runId = options['cleanup-run'] ?? randomUUID();
 if (!isUuid(runId)) throw new Error('Invalid --cleanup-run UUID');
 const report = { run_id: runId, started_at: new Date().toISOString(), tier, baseline_trials: [], steps: [] };
 let client;
+let npmArchive;
 const completedIds = new Set();
 let interrupted = false;
 for (const signal of ['SIGINT', 'SIGTERM']) {
@@ -51,14 +52,15 @@ const assertRunning = () => {
 };
 
 async function request(method, path = '', body, timeout = 60_000, key) {
+  const binary = Buffer.isBuffer(body);
   const response = await client.request('/v0/sandboxes' + path, {
     method,
     headers: {
       Authorization: 'Bearer ' + (method === 'DELETE' ? admin : operate),
-      ...(body && { 'Content-Type': 'application/json' }),
+      ...(body && { 'Content-Type': binary ? 'application/octet-stream' : 'application/json' }),
       ...(key && { 'Idempotency-Key': key }),
     },
-    body: body && JSON.stringify(body),
+    body: binary ? body : body && JSON.stringify(body),
     signal: AbortSignal.timeout(timeout),
   });
   if (response.status === 204 || (method === 'DELETE' && response.status === 404)) {
@@ -195,11 +197,27 @@ const guestOom = async (vm) => {
   return Number(count);
 };
 
+async function stageNpm(vm) {
+  // The installed guest ships the Node executable, and the pinned runner ships npm too.
+  const runnerModules = resolve(dirname(realpathSync(process.execPath)), '../lib/node_modules');
+  npmArchive ??= execFileSync('tar', ['-czf', '-', '-C', runnerModules, 'npm'], { maxBuffer: 16 * 1024 * 1024 });
+  const partSize = 512 * 1024;
+  await exec(vm, null, ['/usr/bin/mkdir', '-p', '/tmp/pp-density']);
+  for (let at = 0; at < npmArchive.length; at += partSize) {
+    assertRunning();
+    const index = String(at / partSize).padStart(4, '0');
+    const path = '/tmp/pp-density/npm-part-' + index;
+    await request('PUT', '/' + vm.id + '/files?path=' + encodeURIComponent(path), npmArchive.subarray(at, at + partSize));
+  }
+  await exec(vm, null, ['/bin/bash', '-euc', 'set -o pipefail; cd /tmp/pp-density; cat npm-part-* | tar -xz; rm -f -- npm-part-*']);
+}
+
 async function runGuest(vm, isFailed) {
   let stage = 'oom-baseline';
   try {
     const oomBefore = await guestOom(vm);
     stage = 'fixture';
+    if (tier === 'small') await stageNpm(vm);
     if (workout.prepare) await exec(vm, stage, workout.prepare);
     return async (endAt) => {
       try {
@@ -235,14 +253,13 @@ async function runGuest(vm, isFailed) {
 
 const settlingMs = 5000;
 async function trial(sampler, count, label, full, profile, holdMs) {
+  if ((await request('GET')).items.length) throw new Error('Sandbox inventory must be empty before a trial');
   const vms = Array.from({ length: count }, (_, slot) => ({ slot, metrics: {} }));
   const active = { label, count, vms, windows: {} };
   sampler.begin();
   const before = await sampler.nextSample();
-  // Warm templates keep paused VMMs even on an empty fleet. Reject
-  // customer-visible inventory and any previous cohort VMM that survived cleanup.
-  if ((await request('GET')).items.length || Object.keys(before.vms).some((id) => completedIds.has(id))) {
-    throw new Error('Sandbox VMs remain on the dedicated host');
+  if (runningCgroups(before).length || Object.keys(before.vms).some((id) => completedIds.has(id))) {
+    throw new Error('Firecracker guests from an active or previous cohort remain on the dedicated host');
   }
   active.windows.create = [before.seq];
   await Promise.all(vms.map(async (vm) => {
@@ -260,7 +277,8 @@ async function trial(sampler, count, label, full, profile, holdMs) {
       vm.failure = failureOf(error, 'create');
     }
   }));
-  active.windows.create.push((await sampler.nextSample()).seq);
+  const afterCreate = await sampler.nextSample();
+  active.windows.create.push(afterCreate.seq);
 
   const isFailed = () => vms.some((vm) => vm.failure);
   if (full && !isFailed() && !interrupted) {
@@ -275,8 +293,10 @@ async function trial(sampler, count, label, full, profile, holdMs) {
     }
   }
   const samples = sampler.samples();
-  active.host = summarizeHost(samples, active.windows, vms.map((vm) => vm.id).filter(Boolean),
-    sampler.meta(), report.capacity_reference);
+  // Adopting a paused clone changes its API ID, while its kernel cgroup keeps the jail ID.
+  const hostIds = workout.mode === 'warm' ? runningCgroups(afterCreate) : vms.map((vm) => vm.id).filter(Boolean);
+  active.host_vmm_ids = hostIds;
+  active.host = summarizeHost(samples, active.windows, hostIds, sampler.meta(), report.capacity_reference);
   return active;
 }
 

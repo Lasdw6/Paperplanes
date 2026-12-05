@@ -36,6 +36,7 @@ jobs:
           node --test bench/density/results.test.mjs
           node bench/density/run.mjs --help
           bash -n bench/density/prepare-host.sh
+          python3 -B -m unittest discover -s bench/density -p test_host.py
           python3 -B bench/density/cost.py r7iz.metal-16xl
 
       - name: Check reliability harness

@@ -13,10 +13,8 @@ if [[ ! -c /dev/kvm || ! -d /sys/fs/cgroup/paperplanes-vms ]]; then
     echo "Install and start the Paperplanes runtime on a Linux KVM host first." >&2
     exit 1
 fi
-if compgen -G '/sys/fs/cgroup/paperplanes-vms/????????-????-????-????-????????????' >/dev/null; then
-    echo "Drain this dedicated runtime host before changing its benchmark profiles." >&2
-    exit 1
-fi
+# The production node can have paused, internal clones even with an empty API.
+python3 "$directory/host.py" --check-empty
 if [[ ! -e "$profile_dir/$id.json" ]]; then
     if [[ "$id" == agent-burst ]]; then
         scratch="$(mktemp)"

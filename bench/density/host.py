@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Stream Linux host samples over the runner's SSH session. Read-only."""
 import argparse
+from contextlib import closing
 import hashlib
 import http.client
 import json
@@ -9,6 +10,7 @@ from pathlib import Path
 import re
 import select
 import socket
+import sqlite3
 import struct
 import subprocess
 import sys
@@ -96,7 +98,24 @@ def counters(group):
     }
 
 
-def sandboxes(diagnostics):
+def firecracker_state(storage, name):
+    for record in (storage / "jails").glob(f"*/{name}/vm.json"):
+        try:
+            jail = Path(json.loads(record.read_text())["root"])
+            with socket.socket(socket.AF_UNIX) as handle:
+                handle.settimeout(0.25)
+                handle.connect(str(jail / "api.sock"))
+                handle.sendall(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+                response = http.client.HTTPResponse(handle)
+                response.begin()
+                if response.status == 200:
+                    return json.load(response)["state"]
+        except (OSError, ValueError, KeyError, http.client.HTTPException):
+            continue
+    return None
+
+
+def sandboxes(storage, diagnostics):
     result = {}
     aliases = {item["instance_id"]: item["sandbox_id"] for item in (diagnostics or {}).get("instances", [])}
     for group in sorted(CGROUP.iterdir()):
@@ -111,6 +130,7 @@ def sandboxes(diagnostics):
         if rss:
             result[aliases.get(group.name, group.name)] = {
                 **counters(group),
+                "state": firecracker_state(storage, group.name),
                 "rss_kib": {k: sum(p.get(k, 0) for p in rss)
                             for k in ("VmRSS", "RssAnon", "RssFile", "RssShmem")},
             }
@@ -128,7 +148,7 @@ def config_for(service):
         name, _, inline = arg.partition("=")
         if name in {"--max-sandboxes", "--sandbox-dir", "--memory-reserve-mib",
                     "--disk-reserve-mib", "--network-pool-size", "--network-setup-concurrency",
-                    "--profiles-dir"}:
+                    "--profiles-dir", "--database"}:
             flags[name] = inline or argv[i + 1]
     with Path(f"/proc/{pid}/exe").open("rb") as binary:
         digest = hashlib.file_digest(binary, "sha256").hexdigest()
@@ -192,7 +212,7 @@ def sample(config, storage, device):
         "service_fds": fds,
         "netns": sorted(p.name for p in Path("/run/netns").glob("*")),
         "parent_cgroup": counters(CGROUP),
-        "vms": sandboxes(diagnostics),
+        "vms": sandboxes(storage, diagnostics),
     }
 
 
@@ -214,11 +234,24 @@ def journal(since):
             raise RuntimeError("journalctl failed")
 
 
+def ensure_empty(database):
+    # Internal paused clones are not customer sandboxes and have no store row.
+    with closing(sqlite3.connect(Path(database).resolve().as_uri() + "?mode=ro", uri=True)) as conn:
+        if conn.execute("SELECT 1 FROM sandboxes WHERE deleted = 0 LIMIT 1").fetchone():
+            raise RuntimeError("Drain this dedicated runtime host before changing its benchmark profiles")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--profile", required=True)
+    operation = parser.add_mutually_exclusive_group(required=True)
+    operation.add_argument("--profile")
+    operation.add_argument("--check-empty", action="store_true")
     parser.add_argument("--interval", type=float, default=2)
     args = parser.parse_args()
+    if args.check_empty:
+        config = config_for("paperplanes-server")
+        ensure_empty(config["flags"]["--database"])
+        return
     if not re.fullmatch(r"[a-z0-9][a-z0-9-]*", args.profile) or args.interval <= 0:
         parser.error("invalid profile name or interval")
     if not Path("/dev/kvm").exists():
