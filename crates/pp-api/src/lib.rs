@@ -101,7 +101,7 @@ pub struct ExecResult {
     pub stdout: String,
     /// UTF-8 output, with invalid bytes replaced.
     pub stderr: String,
-    /// Guest-reported OOM kills during this command. Omitted when diagnostics are off or no valid count is available.
+    /// Guest-wide OOM kills observed during exec. Omitted if none were reported.
     #[schema(minimum = 1, maximum = 1_000_000)]
     #[serde(
         default,

@@ -83,15 +83,14 @@ The API and node each allow up to 128 active guest requests, with one per
 VM. Requests above either limit receive an immediate busy response. The
 public API carries UTF-8 exec output, replacing invalid bytes.
 Raw binary file transfers use <code>application/octet-stream</code>.
-The guest agent runs commands as root inside the VM. Enable
-`pp_exec_stats=debug` on the node to sample guest VM counters around exec.
-When the guest reports an increase in OOM kills, the API includes
-`guest_oom_kills` and the node logs the count with the exit code. The node
-also logs reclaim and major fault deltas, including for commands that
-exit nonzero. These counters are untrusted guest reports. The OOM count
-is guest-wide and can include background processes. The field is omitted
-when sampling is disabled, no increase was observed, or the guest count
-is unavailable or invalid.
+The guest agent runs commands as root inside the VM. When the guest reports
+an increase in OOM kills during exec, the API includes `guest_oom_kills`
+and the node logs the count with the command's exit code. A command wrapper
+can return an ordinary exit code even when an OOM kill ended one of its
+children. The count is an untrusted, guest-wide observation and can include
+background processes. The field is omitted when no increase was observed
+or the count is unavailable or invalid. Enable `pp_exec_stats=debug` on the
+node for detailed host counters and guest reclaim and major fault deltas.
 
 To run a first command without waiting for a create response, send
 `POST /v0/sandboxes/create-and-exec` with `sandbox` and `exec` request

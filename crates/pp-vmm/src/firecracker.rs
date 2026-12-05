@@ -1154,7 +1154,9 @@ impl Vmm for Firecracker {
                 vm_stats,
                 ..
             } => {
-                *vm_stats = exec_stats;
+                // The guest reports OOM kills through this flag, including
+                // with older rootfs images. Detailed logs remain opt-in.
+                *vm_stats = true;
                 Duration::from_millis(pp_guest::exec_timeout(*timeout_ms).into())
                     + Duration::from_secs(5)
             }
@@ -1179,9 +1181,6 @@ impl Vmm for Firecracker {
         let Reply::Exec(response) = &mut reply else {
             return Ok(reply);
         };
-        if !exec_stats {
-            response.result.guest_oom_kills = None;
-        }
         if let Some(guest_oom_kills) = response.result.guest_oom_kills {
             tracing::warn!(
                 target: "pp_exec_stats", sandbox = %id, guest_oom_kills,
