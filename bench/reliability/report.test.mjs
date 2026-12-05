@@ -1,0 +1,45 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+
+test('published report requires the measured tag, full suite evidence and a release decision', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'paperplanes-reliability-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const runtime = { version: 'v0.1.0-alpha.11', commit: 'a'.repeat(40), binary_sha256: 'b'.repeat(64),
+    artifact_sha256: 'b'.repeat(64), guest_image_sha256: 'c'.repeat(64) };
+  const pilot = { version: 'v0.1.0-alpha.3', commit: 'd'.repeat(40), binary_sha256: 'e'.repeat(64),
+    artifact_sha256: 'f'.repeat(64) };
+  const faults = ['kill-server', 'restart-server', 'restart-pilot', 'pilot-loss', 'near-full-sandboxes',
+    'host-memory-pressure', 'guest-oom', 'clock-skew', 'crash-host'];
+  const soak = { run_id: 'test-only', measured_ms: 21_600_000,
+    gate: { status: 'incomplete', insufficient: ['24 hours of soak'] },
+    host: { services: { 'paperplanes-server': { sha256: runtime.binary_sha256 } } },
+    final_leaks: [], faults: faults.map((name) => ({ name, status: 'pass', checks: [{ name: 'fault applied', passed: true }] })) };
+  const lease = { run_id: 'test-only-lease', trials: 1, attempts: 1, success: 1, success_rate: 1,
+    results: [{ outcome: 'ok' }] };
+  const metadata = { runtime, pilot, evidence: { soak: 'https://example.com/soak', lease: 'https://example.com/lease' } };
+  function render(folder, data, component = 'runtime', measurement = soak) {
+    for (const [file, value] of [['soak.json', measurement], ['lease.json', lease], ['meta.json', data]]) {
+      writeFileSync(join(dir, file), JSON.stringify(value));
+    }
+    const script = fileURLToPath(new URL('./report.mjs', import.meta.url));
+    const version = metadata[component].version;
+    const out = join(dir, folder);
+    execFileSync(process.execPath, [script, '--component', component, '--version', version,
+      '--soak', join(dir, 'soak.json'), '--lease', join(dir, 'lease.json'), '--metadata', join(dir, 'meta.json'),
+      '--output-dir', out]);
+    return readFileSync(join(out, version + '.md'), 'utf8');
+  }
+  assert.match(render('pending', metadata), /paperplanes-reliability runtime v0.1.0-alpha.11 pending/);
+  metadata.owner_decision = 'https://example.com/decision';
+  const accepted = render('accepted', metadata);
+  assert.match(accepted, /paperplanes-reliability runtime v0.1.0-alpha.11 accepted/);
+  assert.match(accepted, /Soak gate \*\*incomplete\*\*/);
+  assert.match(render('short', metadata, 'runtime', { ...soak, measured_ms: 21_599_999 }), /pending/);
+  assert.match(render('pilot', metadata, 'pilot'),
+    new RegExp('tested-artifact ' + pilot.commit + ' ' + pilot.artifact_sha256));
+});

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { attemptFault, checkCredits, createOutcome, execOutcome, exposure, leftovers, recoveryAfter, releaseGate, SliCounters, storageAdmissions } from './results.mjs';
+import { attemptFault, checkCredits, createOutcome, execOutcome, exposure, leftovers, offlineSli, recoveryAfter, releaseGate, SliCounters, storageAdmissions } from './results.mjs';
 
 test('only typed capacity rejections leave the create denominator', () => {
   assert.equal(createOutcome(409, { error: { code: 'capacity_exceeded' } }), 'capacity');
@@ -33,11 +33,41 @@ test('rates keep zero denominators missing and tails use nearest rank', () => {
   const stats = counters.summarize(7_200_000);
   assert.equal(stats.create.success_rate, 1000 / 1001);
   assert.equal(stats.create.capacity_rate, 1 / 1002);
-  assert.deepEqual(stats.create.latency_ms, { n: 1000, p50: 500, p99: 990, p999: 999 });
+  assert.deepEqual(stats.create.latency_ms, { n: 1000, p50: 500, p95: 950, p99: 990, p999: 999 });
   assert.equal(stats.exec.success_rate, 0.5);
   assert.equal(stats.survival.deaths_per_1000_hours, 1000);
   assert.equal(releaseGate(stats, [], [], 600_000, false).status, 'flagged');
   assert.equal(releaseGate(empty, [], [], 600_000, true).status, 'incomplete');
+});
+
+test('latency, transfer, delete, and planned loss keep their own denominators', () => {
+  const counters = new SliCounters();
+  for (const [operation, outcome, duration_ms] of [
+    ['exec', 'ok', 20], ['exec', 'timeout', 100], ['exec', 'failed', 200],
+    ['upload', 'ok'], ['download', 'failed'], ['delete', 'ok'], ['delete', 'absent'],
+    ['survival', 'planned-loss'],
+  ]) counters.add({ operation, outcome, duration_ms });
+  const result = counters.summarize(3_600_000);
+  assert.equal(result.exec.success_rate, 2 / 3);
+  assert.deepEqual(result.exec.latency_ms, { n: 2, p50: 20, p95: 100, p99: 100, p999: 100 });
+  assert.equal(result.file_transfer.success_rate, 0.5);
+  assert.equal(result.delete.success_rate, 0.5);
+  assert.equal(result.delete.already_absent, 1);
+  assert.equal(result.survival.planned_deaths, 1);
+  assert.equal(result.survival.deaths_per_1000_hours, 0);
+});
+
+test('offline continuity counts only pre-existing sentinels and verifies each heartbeat', () => {
+  const result = offlineSli([
+    { id: 'first', operation: 'exec', phase: 'heartbeat', outcome: 'ok' },
+    { id: 'first', operation: 'exec', phase: 'customer-timeout', outcome: 'timeout' },
+    { id: 'second', operation: 'download', outcome: 'failed' },
+    { id: 'new', operation: 'exec', phase: 'heartbeat', outcome: 'ok' },
+  ], new Set(['first', 'second']));
+  assert.deepEqual(result, { attempts: 3, success: 2, failed: 1, success_rate: 2 / 3,
+    sentinels: 2, verified_sentinels: 1 });
+  assert.equal(attemptFault({ operation: 'download', elapsed_ms: 5, duration_ms: 10 },
+    [{ index: 7, elapsed_start_ms: 10, elapsed_end_ms: 30 }]), 7);
 });
 
 test('recovery needs three completed probes after restoration and after the last failure', () => {

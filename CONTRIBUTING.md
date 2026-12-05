@@ -12,6 +12,8 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
 ~~~
 
+Follow the [release reliability checklist](docs/reliability/README.md) before publishing a tag's draft release.
+
 Use LF line endings. If you change a wire type, operation, or workload profile,
 regenerate the relevant checked-in file as described in
 [the contract versioning rules](contracts/README.md). Commits should describe a

@@ -97,6 +97,12 @@ verifies their SHA-256 checksums. The release workflow attests each artifact
 and the checksum file. You can verify a downloaded artifact with
 <code>gh attestation verify FILE --repo Lasdw6/Paperplanes</code>.
 
+For release validation with a GitHub draft, download its five staged files
+to a trusted local directory and verify the attestation on `SHA256SUMS` before
+calculating its digest. Pass `--release-artifacts-dir DIRECTORY` and
+`--release-checksums-sha256 DIGEST` with `--release vVERSION` to install those
+exact files. See the [release reliability checklist](reliability/README.md).
+
 The runtime API binds to loopback port 8080. Systemd listens for the node
 on <code>/run/paperplanes-node.sock</code> with mode <code>0660</code> and
 group <code>paperplanes-node</code>. The API checks the socket's root UID

@@ -1,12 +1,12 @@
 import { execFile } from 'node:child_process';
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { appendFileSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { isDeepStrictEqual, parseArgs, promisify } from 'node:util';
 import { PaperplanesHttpClient } from '../../clients/node/index.js';
 import { workloads } from '../density/workloads.mjs';
-import { attemptFault, checkCredits, createOutcome, execOutcome, exposure, leftovers, recoveryAfter, releaseGate, scenarios, SliCounters, storageAdmissions, untrackedResources } from './results.mjs';
+import { attemptFault, checkCredits, createOutcome, execOutcome, exposure, leftovers, offlineSli, recoveryAfter, releaseGate, scenarios, SliCounters, storageAdmissions, untrackedResources } from './results.mjs';
 
 const { values: options } = parseArgs({ options: {
   density: { type: 'string' }, fraction: { type: 'string', default: '0.8' },
@@ -117,14 +117,17 @@ async function snapshot(check = false) {
     if (hasVmm(result, vm)) {
       vm.present = true;
       vm.missing = undefined;
-    } else if (vm.present || result.sqlite.active?.[vm.id] || (vm.instance && result.jails[vm.instance])) {
-      vm.missing ??= { at: requested, fault: activeFault?.index };
+    } else if (vm.present || (result.node_diagnostics && result.sqlite.active) ||
+        result.sqlite.active?.[vm.id] || (vm.instance && result.jails[vm.instance])) {
+      vm.missing ??= { at: requested, fault: activeFault?.index,
+        planned: activeFault?.before.has(vm.id) &&
+          (activeFault.spec.losesFleet || activeFault.injection?.victim === vm.id) };
       if (received - vm.missing.at >= sampleMs) {
         vm.end = vm.missing.at;
         vm.death = true;
         vm.deathFault = vm.missing.fault;
         live.delete(vm.id);
-        const outcome = vm.deleteStarted <= vm.end ? 'retired' : 'death';
+        const outcome = vm.deleteStarted <= vm.end ? 'retired' : vm.missing.planned ? 'planned-loss' : 'death';
         record({ operation: 'survival', outcome, id: vm.id, role: vm.role, fault: vm.deathFault }, vm.end);
       }
     }
@@ -165,19 +168,20 @@ async function sampleContinuously() {
   }
 }
 
-async function request(method, path, data, key, timeout = probeTimeoutMs) {
+async function request(method, path, data, key, timeout = probeTimeoutMs, binary = false) {
   try {
     const response = await client.request('/v0/sandboxes' + path, {
       method,
       headers: {
         Authorization: 'Bearer ' + (method === 'DELETE' ? admin : operate),
-        ...(data && { 'Content-Type': 'application/json' }),
+        ...(data && { 'Content-Type': binary ? 'application/octet-stream' : 'application/json' }),
         ...(key && { 'Idempotency-Key': key }),
       },
-      body: data && JSON.stringify(data),
+      body: binary ? data : data && JSON.stringify(data),
       signal: AbortSignal.timeout(timeout),
     });
-    const body = response.status === 204 ? undefined : await response.json().catch(() => undefined);
+    const body = response.status === 204 ? undefined : binary && response.ok
+      ? Buffer.from(await response.arrayBuffer()) : await response.json().catch(() => undefined);
     return { status: response.status, body };
   } catch (error) {
     return { error: error.cause?.code ?? error.name };
@@ -222,7 +226,7 @@ async function guest(vm, phase, argv, { timeout = 15_000, expectedTimeout = fals
   const fault = activeFault?.index;
   const reply = await request('POST', '/' + vm.id + '/exec', { argv, timeout_ms: timeout },
     undefined, timeout + 5_000);
-  let outcome = execOutcome(reply.status, reply.body, expectedTimeout, timeout !== undefined);
+  let outcome = execOutcome(reply.status, reply.body, expectedTimeout);
   if (outcome === 'ok' && stdout !== undefined && reply.body?.stdout?.trim() !== stdout) outcome = 'failed';
   record({ operation: 'exec', phase, role: vm.role, id: vm.id, fault, started_ms: wall, outcome,
     status: reply.status, error: reply.error ?? reply.body?.error, exit_code: reply.body?.exit_code,
@@ -243,6 +247,21 @@ function heartbeat(vm) {
   return guest(vm, 'heartbeat', ['sha256sum', guestMarker], { stdout: vm.sha256 + '  ' + guestMarker });
 }
 
+async function transfer(vm) {
+  const bytes = randomBytes(64 * 1024);
+  const path = '/' + vm.id + '/files?path=/root/.paperplanes-reliability-transfer';
+  for (const [operation, method, data] of [['upload', 'PUT', bytes], ['download', 'GET', undefined]]) {
+    const at = performance.now();
+    const started_ms = Date.now();
+    const fault = activeFault?.index;
+    const reply = await request(method, path, data, undefined, probeTimeoutMs, true);
+    const ok = method === 'PUT' ? reply.status === 204 : reply.status === 200 && bytes.equals(reply.body);
+    record({ operation, id: vm.id, role: vm.role, started_ms, fault, status: reply.status,
+      duration_ms: performance.now() - at, outcome: ok ? 'ok' : 'failed', error: reply.error ?? reply.body?.error }, at);
+    if (!ok) return;
+  }
+}
+
 async function pause(vm, pauseVm) {
   const state = pauseVm ? 'paused' : 'running';
   const operation = pauseVm ? 'pause' : 'resume';
@@ -256,6 +275,8 @@ async function pause(vm, pauseVm) {
 async function destroy(vm) {
   vm.deleting = true;
   const at = performance.now();
+  const started_ms = Date.now();
+  const fault = activeFault?.index;
   vm.deleteStarted ??= at;
   const response = await request('DELETE', '/' + vm.id);
   const ok = [204, 404].includes(response.status);
@@ -264,8 +285,10 @@ async function destroy(vm) {
     vm.end ??= at;
     live.delete(vm.id);
   }
-  record({ operation: 'delete', id: vm.id, role: vm.role, outcome: ok ? 'ok' : 'failed',
-    status: response.status, error: response.error ?? response.body?.error });
+  record({ operation: 'delete', id: vm.id, role: vm.role, fault, started_ms,
+    outcome: response.status === 204 ? 'ok' : ok ? 'absent' : 'failed',
+    status: response.status, error: response.error ?? response.body?.error,
+    duration_ms: performance.now() - at }, at);
   return ok;
 }
 
@@ -302,6 +325,7 @@ async function until(at) {
 async function ci(vm, firstExec) {
   if (!firstExec || (activeFault && activeFault.spec.storage)) return;
   const fixture = workloads.agent;
+  await transfer(vm);
   if (!await guest(vm, 'fixture', fixture.prepare, { timeout: 30_000 })) return;
   for (const [phase, argv] of fixture.phases) {
     if (!await guest(vm, phase, argv, { timeout: 60_000 })) return;
@@ -318,6 +342,7 @@ async function session(vm, firstExec, lifetime, interval) {
     if (!active() || vm.death) break;
     if (vm.role === 'parked' && !await pause(vm, false)) continue;
     await heartbeat(vm);
+    if (vm.role === 'agent' && laps % 4 === 0) await transfer(vm);
     if (vm.role === 'agent' && ++laps % 8 === 0) {
       await guest(vm, 'customer-timeout', ['sleep', '60'], { timeout: 100, expectedTimeout: true });
     }
@@ -401,6 +426,30 @@ function context(scoped, marked = [...live.values()]) {
     api_url: url, storage_dir: report.host.services['paperplanes-node'].flags['--sandbox-dir'] };
 }
 
+async function guestOom(candidate) {
+  const vm = candidate.find((vm) => vm.role === 'agent');
+  if (!vm) throw new Error('Guest OOM requires a running agent sentinel');
+  const vmstat = async () => {
+    const reply = await request('POST', '/' + vm.id + '/exec', {
+      argv: ['awk', '$1 == "oom_kill" {print $2}', '/proc/vmstat'], timeout_ms: 5000,
+    });
+    const value = reply.body?.stdout?.trim();
+    if (reply.status !== 200 || reply.body?.exit_code !== 0 || !/^\d+$/.test(value)) {
+      throw new Error('Unable to read guest oom_kill counter');
+    }
+    return Number(value);
+  };
+  const before = await vmstat();
+  const reply = await request('POST', '/' + vm.id + '/exec', {
+    argv: ['node', '-e', 'const held=[]; for (let i=0; i<64; i++) held.push(Buffer.alloc(32*1024*1024, 1));'],
+    timeout_ms: 15_000,
+  }, undefined, 20_000);
+  const after = await vmstat();
+  return { applied: true, sandbox_id: vm.id, oom_kill_delta: after - before,
+    response_status: reply.status, exit_code: reply.body?.exit_code,
+    reported_oom_kills: reply.body?.guest_oom_kills, heartbeat_ok: await heartbeat(vm) };
+}
+
 async function faultRun(scheduled) {
   const { name, hold, hook, spec } = scheduled;
   const start = Date.now();
@@ -419,11 +468,12 @@ async function faultRun(scheduled) {
     }
     const args = ['fault', name, '--hold', String(hold),
       ...(name === 'kill-vmm' ? candidate.flatMap((vm) => ['--sandbox', vm.id]) : [])];
-    fault.injection = hook ? await runHook(hook, context(scheduled, candidate), (hold + 180) * 1000)
-      : await host(args, (hold + 60) * 1000);
+    if (hook) fault.injection = await runHook(hook, context(scheduled, candidate), (hold + 210) * 1000);
+    else if (name === 'guest-oom') fault.injection = await guestOom(candidate);
+    else fault.injection = await host(args, (hold + 60) * 1000);
     const injected = fault.injection;
     check('fault applied', hook ? injected.applied === true : true, injected);
-    if (spec.storage || spec.available || name === 'runner-loss') {
+    if (spec.storage || spec.available || spec.held || spec.pilot || name === 'runner-loss') {
       if (!Number.isFinite(injected.active_from_ms) || !Number.isFinite(injected.active_to_ms) ||
           injected.active_to_ms < injected.active_from_ms) throw new Error('Missing valid fault interval');
     }
@@ -457,16 +507,38 @@ async function faultRun(scheduled) {
       check('create behavior during confirmed storage fault', admissions.ok, admissions);
       check('existing guest exec during storage fault', during.some((e) =>
         e.operation === 'exec' && e.outcome === 'ok' && before.has(e.id)));
-      check('storage impairment confirmed', name.startsWith('full-') ? injected.enospc === true
-        : name === 'sqlite-read-only' ? injected.read_only === true : injected.sqlite_io_error === true);
+      check('storage impairment confirmed', name === 'near-full-sandboxes' ? injected.nearly_full === true
+        : name.startsWith('full-') ? injected.enospc === true
+          : name === 'sqlite-read-only' ? injected.read_only === true : injected.sqlite_io_error === true);
     }
-    if (name === 'pilot-loss') {
+    if (name === 'pilot-loss' || spec.pilot) {
       check('controller connection loss confirmed', injected.control_plane_disconnected === true);
+      check('controller connection restored', injected.control_plane_reconnected === true);
+      if (spec.pilot) check('Pilot service process replaced',
+        Number.isInteger(injected.new_pid) && injected.new_pid > 0 && injected.old_pid !== injected.new_pid, injected);
+      const sentinels = new Set(candidate.filter((vm) => vm.role === 'agent').map((vm) => vm.id));
+      fault.offline_sli = offlineSli(during, sentinels);
+      check('existing agent sandboxes served while controller was unreachable',
+        fault.offline_sli.success_rate === 1 && fault.offline_sli.verified_sentinels === sentinels.size,
+        fault.offline_sli);
     }
     if (spec.available) {
       check('local data plane available during injected interval', during.some((e) => e.operation === 'create' && e.outcome === 'ok') &&
         during.some((e) => e.operation === 'exec' && e.outcome === 'ok') &&
         !during.some((e) => ['create', 'exec'].includes(e.operation) && e.outcome === 'failed'));
+    }
+    if (name === 'guest-oom') check('guest OOM killed the workload and spared the sandbox',
+      injected.response_status === 200 && injected.exit_code === 137 && injected.oom_kill_delta > 0 &&
+      injected.heartbeat_ok === true, injected);
+    if (name === 'host-memory-pressure') check('host memory was pressured without an OOM kill',
+      injected.pressure_observed === true && injected.host_oom_kill_delta === 0, injected);
+    if (name === 'clock-skew') check('host skew was observed and the clock restored',
+      Math.abs(injected.observed_offset_ms) >= 100_000 && Math.abs(injected.restored_offset_ms) < 2_000, injected);
+    if (spec.held) {
+      const sentinels = new Set(candidate.filter((vm) => vm.role === 'agent').map((vm) => vm.id));
+      const continuity = offlineSli(during, sentinels);
+      check('existing guest work served throughout the held fault',
+        continuity.success_rate === 1 && continuity.verified_sentinels === sentinels.size, continuity);
     }
     if (name === 'runner-loss') {
       check('runner lost transport during partition', during.some((e) => ['create', 'exec'].includes(e.operation) && !e.status));
@@ -590,12 +662,15 @@ function save() {
   write('report.json', JSON.stringify(report, null, 2) + '\n');
   const pct = (n) => n === null || n === undefined ? 'n/a' : (n * 100).toFixed(3) + '%';
   const ms = (n) => typeof n === 'number' ? Math.round(n) : 'n/a';
-  const table = [['Window', 'Create', 'Capacity', 'p50 / p99 / p99.9 (ms)', 'Exec', 'Deaths / sandbox-hours']];
+  const table = [['Window', 'Create', 'Capacity', 'Create p50 / p95 / p99 (ms)', 'Exec',
+    'Exec p50 / p95 / p99 (ms)', 'File transfer', 'Delete', 'Deaths / sandbox-hours']];
   for (const [name, sli] of Object.entries(report.slis ?? {})) {
-    const { create, exec, survival } = sli;
+    const { create, exec, file_transfer, delete: deleted, survival } = sli;
     table.push([name, pct(create.success_rate), pct(create.capacity_rate),
-      [create.latency_ms.p50, create.latency_ms.p99, create.latency_ms.p999].map(ms).join(' / '),
-      pct(exec.success_rate), survival.unexpected_deaths + ' / ' + survival.sandbox_hours.toFixed(3)]);
+      [create.latency_ms.p50, create.latency_ms.p95, create.latency_ms.p99].map(ms).join(' / '),
+      pct(exec.success_rate), [exec.latency_ms.p50, exec.latency_ms.p95, exec.latency_ms.p99].map(ms).join(' / '),
+      pct(file_transfer.success_rate), pct(deleted.success_rate),
+      survival.unexpected_deaths + ' / ' + survival.sandbox_hours.toFixed(3)]);
   }
   table.splice(1, 0, table[0].map(() => '---'));
   const markdown = (rows) => rows.map((row) => '| ' + row.join(' | ') + ' |');
