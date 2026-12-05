@@ -472,6 +472,11 @@ def aws_exists(region, service, action, operation, missing, *arguments):
     raise ValueError(result.stderr.strip() or f"Could not verify {service} {action}.")
 
 
+def certificate_exists(region, arn):
+    return aws_exists(region, "acm", "describe-certificate", "DescribeCertificate",
+                      {"ResourceNotFoundException"}, "--certificate-arn", arn)
+
+
 def verify_empty(args, before=None):
     if before is None:
         before = read_json(args.receipt)
@@ -552,8 +557,7 @@ def verify_empty(args, before=None):
         templates = aws(region, "ec2", "describe-launch-templates")["LaunchTemplates"]
         collect("aws_launch_template", templates, "LaunchTemplateId")
     for arn in ids.pop("aws_acm_certificate", []):
-        if aws_exists(region, "acm", "describe-certificate", "DescribeCertificate",
-                      {"ResourceNotFoundException"}, "--certificate-arn", arn):
+        if certificate_exists(region, arn):
             remaining.add(arn)
 
     if "aws_lb" in ids:
