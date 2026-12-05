@@ -359,6 +359,13 @@ NON_OBJECT_RESOURCES = {
     "aws_acm_certificate_validation", "aws_iam_role_policy",
     "aws_lb_target_group_attachment", "aws_route53_record",
 }
+# EC2 Describe APIs below verify these resource kinds directly. Resource
+# Groups Tagging can retain deleted resource ARNs after EC2 reports absence.
+EC2_NATIVE_TAG_TYPES = {
+    "elastic-ip", "instance", "internet-gateway", "key-pair", "launch-template",
+    "natgateway", "network-interface", "route-table", "security-group",
+    "security-group-rule", "spot-instances-request", "subnet", "volume", "vpc",
+}
 
 
 def current_backend():
@@ -497,8 +504,8 @@ def verify_empty(args, before=None):
         row["ResourceARN"]
         for row in aws(region, "resourcegroupstaggingapi", "get-resources",
                        "--tag-filters", f"Key={TAG},Values={name}")["ResourceTagMappingList"]
-        # EC2 retains terminated instance and deleted NAT records temporarily.
-        if not row["ResourceARN"].split(":", 5)[-1].startswith(("instance/", "natgateway/"))
+        if not (row["ResourceARN"].split(":")[2] == "ec2" and
+                row["ResourceARN"].split(":", 5)[-1].split("/", 1)[0] in EC2_NATIVE_TAG_TYPES)
     }
 
     def collect(kind, rows, key):
@@ -533,15 +540,20 @@ def verify_empty(args, before=None):
                 entry["RouteTableAssociationId"] for row in result[items] for entry in row["Associations"]
                 if entry["RouteTableAssociationId"] in recorded_associations
             )
-    for kind in ("aws_vpc_security_group_egress_rule", "aws_vpc_security_group_ingress_rule"):
-        keys = ids.pop(kind, [])
-        if keys:
-            rows = aws(region, "ec2", "describe-security-group-rules", "--filters",
-                       f"Name=security-group-rule-id,Values={','.join(keys)}")["SecurityGroupRules"]
-            remaining.update(row["SecurityGroupRuleId"] for row in rows)
-    spot_filter = f"Name=instance-id,Values={before['instance_id']}" if before["instance_id"] else f"Name=tag:{TAG},Values={name}"
-    spot = aws(region, "ec2", "describe-spot-instance-requests", "--filters", spot_filter, "Name=state,Values=open,active")
-    remaining.update(row["SpotInstanceRequestId"] for row in spot["SpotInstanceRequests"])
+    rule_ids = ids.pop("aws_vpc_security_group_egress_rule", []) + ids.pop("aws_vpc_security_group_ingress_rule", [])
+    tag_filter = f"Name=tag:{TAG},Values={name}"
+    rule_filters = [tag_filter]
+    if rule_ids:
+        rule_filters.append(f"Name=security-group-rule-id,Values={','.join(rule_ids)}")
+    for query in rule_filters:
+        rows = aws(region, "ec2", "describe-security-group-rules", "--filters", query)["SecurityGroupRules"]
+        remaining.update(row["SecurityGroupRuleId"] for row in rows)
+    spot_filters = [tag_filter]
+    if before["instance_id"]:
+        spot_filters.append(f"Name=instance-id,Values={before['instance_id']}")
+    for query in spot_filters:
+        spot = aws(region, "ec2", "describe-spot-instance-requests", "--filters", query, "Name=state,Values=open,active")
+        remaining.update(row["SpotInstanceRequestId"] for row in spot["SpotInstanceRequests"])
     if vpc_ids:
         # Service-created NAT and load balancer ENIs do not inherit our tags.
         interfaces = aws(region, "ec2", "describe-network-interfaces", "--filters",
@@ -554,9 +566,13 @@ def verify_empty(args, before=None):
     ):
         if kind in ids:
             collect(kind, aws(region, "iam", operation)[items], key)
-    if "aws_launch_template" in ids:
-        templates = aws(region, "ec2", "describe-launch-templates")["LaunchTemplates"]
-        collect("aws_launch_template", templates, "LaunchTemplateId")
+    templates = aws(region, "ec2", "describe-launch-templates")["LaunchTemplates"]
+    tagged_templates = [
+        row["LaunchTemplateId"] for row in templates
+        if any(tag["Key"] == TAG and tag["Value"] == name for tag in row.get("Tags", []))
+    ]
+    remaining.update(tagged_templates)
+    collect("aws_launch_template", templates, "LaunchTemplateId")
     for arn in ids.pop("aws_acm_certificate", []):
         if certificate_exists(region, arn):
             remaining.add(arn)

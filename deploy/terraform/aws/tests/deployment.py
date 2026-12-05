@@ -139,11 +139,18 @@ def check_receipt(deployment, files):
         if service == "sts":
             return {"Account": account}
         if service == "resourcegroupstaggingapi":
-            return {"ResourceTagMappingList": []}
+            return {"ResourceTagMappingList": [
+                {"ResourceARN": f"arn:aws:ec2:{region}:{account}:volume/vol-stale"},
+                {"ResourceARN": f"arn:aws:ec2:{region}:{account}:spot-instances-request/sir-stale"},
+            ]}
         if service == "route53":
             return {"HostedZones": []}
         if operation == "describe-spot-instance-requests":
             return {"SpotInstanceRequests": []}
+        if operation == "describe-security-group-rules":
+            return {"SecurityGroupRules": []}
+        if operation == "describe-launch-templates":
+            return {"LaunchTemplates": []}
         if operation == "describe-instances":
             return {"Reservations": []}
         for operation_name, items, _, _ in commands.EC2_INVENTORY.values():
