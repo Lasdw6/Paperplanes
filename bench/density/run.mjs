@@ -16,6 +16,7 @@ const { positionals: [tier], values: options } = parseArgs({
     local: { type: 'boolean' }, host: { type: 'string' }, 'host-script': { type: 'string' },
     out: { type: 'string' }, profile: { type: 'string' },
     'baseline-trials': { type: 'string', default: '20' }, counts: { type: 'string' }, 'hold-seconds': { type: 'string', default: '300' },
+    'setup-batch': { type: 'string' },
     'disk-mib-s': { type: 'string' }, 'disk-iops': { type: 'string' },
     'large-diagnostics': { type: 'boolean' },
     uplink: { type: 'string' }, 'uplink-mbit-s': { type: 'string' },
@@ -26,9 +27,13 @@ const { positionals: [tier], values: options } = parseArgs({
 const usage = 'node bench/density/run.mjs agent|idle|small|large (--host USER@HOST | --local) --host-script /ABS/host.py --out NEW_DIR --approve-delete-created';
 if (options.help) {
   console.log(usage);
+  console.log('  --setup-batch N  Small-tier fixture uploads per batch (default 8)');
   process.exit(0);
 }
 const workout = workloads[tier];
+const smallSetupBatch = Number(options['setup-batch'] ?? 8);
+if (options['setup-batch'] !== undefined && tier !== 'small') throw new Error('--setup-batch requires the small tier');
+if (!Number.isSafeInteger(smallSetupBatch) || smallSetupBatch < 1) throw new Error('--setup-batch must be a positive integer');
 const largeDiagnostics = options['large-diagnostics'];
 if (largeDiagnostics && tier !== 'large') throw new Error('--large-diagnostics requires the large tier');
 const { PP_BENCH_URL: url, PP_BENCH_OPERATE_TOKEN: operate, PP_BENCH_ADMIN_TOKEN: admin } = process.env;
@@ -369,7 +374,15 @@ async function trial(sampler, count, label, full, profile, holdMs) {
   const isFailed = () => vms.some((vm) => vm.failure);
   if (full && !isFailed() && !interrupted) {
     active.windows.setup = [active.windows.create.at(-1)];
-    const guests = await Promise.all(vms.map((vm) => runGuest(vm, isFailed, label)));
+    const guests = [];
+    // The small fixture uploads npm before the hold. Bound that traffic so
+    // the HTTP/2 proxy can drain upload frames from each setup batch.
+    const setupBatch = tier === 'small' ? Math.min(smallSetupBatch, vms.length) : vms.length;
+    if (tier === 'small') active.setup_batch = setupBatch;
+    for (let offset = 0; offset < vms.length && !isFailed() && !interrupted; offset += setupBatch) {
+      const batch = vms.slice(offset, offset + setupBatch);
+      guests.push(...await Promise.all(batch.map((vm) => runGuest(vm, isFailed, label))));
+    }
     active.windows.setup.push((await sampler.nextSample()).seq);
     if (!isFailed() && !interrupted) {
       active.windows.hold = [active.windows.setup.at(-1)];
