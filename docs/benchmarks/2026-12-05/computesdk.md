@@ -1,0 +1,21 @@
+# ComputeSDK sandbox benchmark comparison
+
+ComputeSDK published the managed-provider results below for its December 4, 2026 runs. The Paperplanes rows come from public-release installs on dedicated AWS hosts. Round 9 on r7iz is the most recent Paperplanes result in this comparison. Round 4 on m5n provides a historical result using an older runtime and a burstable runner. [ComputeSDK Burst TTI](https://www.computesdk.com/benchmarks/sandboxes/burst-tti) · [ComputeSDK DAX](https://www.computesdk.com/benchmarks/sandboxes/dax) · [Paperplanes round 9](../../validation/compute-sdk-metal-2026-12-03-r9.md) · [Paperplanes round 4](../../validation/compute-sdk-metal-2026-12-03-r4.md)
+
+| Runtime | Burst p50 | Burst p95 | Burst p99 | Burst success | DAX total | DAX success |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| Paperplanes r7iz.metal-16xl, alpha.11 | 0.356 s | 0.482 s | 0.492 s | 100/100 | 58.392 s | 7/7 phases |
+| Paperplanes m5n.metal, alpha.8 | 0.433 s | 0.488 s | 0.524 s | 100/100 | 96.364 s | 7/7 phases |
+| Daytona | 1.35 s | 1.68 s | 1.68 s | 100% | 42.56 s | 7/7 phases |
+| E2B | 1.17 s | 1.51 s | 1.72 s | 100% | 77.42 s | 7/7 phases |
+| Modal | 0.66 s | 0.97 s | 0.98 s | 100% | 48.22 s | 7/7 phases |
+| Blaxel | 0.37 s | 0.41 s | 0.41 s | 100% | — | 6/7 phases, typecheck failed |
+
+Round 9's Burst median was lower than all four published medians. Blaxel's p95 and p99 were lower than round 9's. Round 9 DAX finished faster than E2B and slower than Daytona and Modal in these runs. Blaxel's December 4 result has no successful DAX total. [Blaxel December 4 DAX result](https://www.computesdk.com/benchmarks/sandboxes/dax/blaxel)
+
+## Method and comparability
+
+- **Burst TTI** measures elapsed time from starting a sandbox create to the first successful guest command. The ComputeSDK harness issues 100 attempts concurrently. Paperplanes round 9 used a 2 vCPU / 2 GiB / 4 GiB warm profile with 100 pre-existing paused clones. The dedicated Spot host was idle at the start. The Spot c7i.large runner reached it over private, same-zone HTTPS with HTTP/2. ComputeSDK runs its managed-provider benchmarks from GitHub Actions using each provider's adapter and its own path to that provider. [Burst methodology](https://www.computesdk.com/benchmarks/sandboxes/burst-tti#methodology) · [Round 9 environment](../../validation/compute-sdk-metal-2026-12-03-r9/raw/burst-environment.json)
+- **DAX** measures the seven-phase OpenCode workload in a fresh guest. Success requires all seven phases, including typecheck. ComputeSDK schedules one attempt per provider per run. Paperplanes round 9 ran one attempt in an 8 vCPU / 16 GiB / 20 GiB cold profile using a separate on-demand c7i.large runner and a Spot host in us-east-2b. The sandbox lived on encrypted gp3 configured for 500 MiB/s and 6,000 IOPS. The Paperplanes guest starts from a released image with system packages and includes a pinned network allowlist for the workload. Provider images, physical CPUs, storage, networking, and runner paths differ. Daytona may run at 4 vCPU / 8 GiB under its plan limits. Modal counts two vCPU per physical core. [DAX methodology](https://www.computesdk.com/benchmarks/sandboxes/dax#methodology) · [Paperplanes reproduction steps](../../../bench/computesdk/README.md) · [Round 9 environment](../../validation/compute-sdk-metal-2026-12-03-r9/raw/environment.json) · [Modal allocation](https://www.computesdk.com/benchmarks/sandboxes/dax/modal)
+
+For the measured concurrency limits and estimated AWS costs, see [density and cost per VM-hour](density-cost.md).
