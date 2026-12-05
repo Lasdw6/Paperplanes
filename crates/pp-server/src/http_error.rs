@@ -55,6 +55,16 @@ impl From<RuntimeError> for HttpError {
     fn from(error: RuntimeError) -> Self {
         match error {
             RuntimeError::NotFound(message) => Self::not_found(message),
+            RuntimeError::StorageUnavailable => Self::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                ErrorCode::StorageUnavailable,
+                "runtime state storage is unavailable",
+            ),
+            RuntimeError::SandboxDead => Self::new(
+                StatusCode::GONE,
+                ErrorCode::SandboxDead,
+                "sandbox VM exited",
+            ),
             RuntimeError::BadRequest(message) => Self::bad_request(message),
             RuntimeError::Conflict(message) => {
                 Self::new(StatusCode::CONFLICT, ErrorCode::Conflict, message)

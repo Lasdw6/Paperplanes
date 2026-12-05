@@ -1,0 +1,83 @@
+{
+  "attempts": 8,
+  "successes": 8,
+  "concurrency": 8,
+  "tti_ms": {
+    "median": 338.87,
+    "p95": 352.8,
+    "p99": 352.8
+  },
+  "timings": {
+    "create_pre_send_ms": {
+      "n": 8,
+      "p50": 71.541,
+      "p95": 94.441,
+      "p99": 94.441
+    },
+    "create_headers_ms": {
+      "n": 8,
+      "p50": 220.936,
+      "p95": 238.094,
+      "p99": 238.094
+    },
+    "create_response_ms": {
+      "n": 8,
+      "p50": 0.282,
+      "p95": 1.836,
+      "p99": 1.836
+    },
+    "exec_pre_send_ms": {
+      "n": 8,
+      "p50": 0.269,
+      "p95": 0.671,
+      "p99": 0.671
+    },
+    "exec_headers_ms": {
+      "n": 8,
+      "p50": 14.875,
+      "p95": 15.601,
+      "p99": 15.601
+    },
+    "exec_response_ms": {
+      "n": 8,
+      "p50": 0.2,
+      "p95": 0.307,
+      "p99": 0.307
+    }
+  },
+  "traced": 8,
+  "attempt_tti_ms": [
+    327.32,
+    352.8,
+    347.22,
+    340.93,
+    329.77,
+    344.25,
+    336.81,
+    333.58
+  ],
+  "node": {
+    "correlated_ids": 8,
+    "warm_adopted": 8,
+    "warm_miss": 0,
+    "paths": {
+      "clone_initialize": 8,
+      "clone_initialize_rpc": 8,
+      "clone_warmup": 8,
+      "warm_lookup": 8,
+      "warm_pool_adopt": 8,
+      "warm_resume": 8
+    },
+    "proxy": {
+      "successful_create_rows": 8,
+      "connections": 1,
+      "requests_on_reused_connections": 7,
+      "alpn": {
+        "h2": 8
+      },
+      "protocols": {
+        "HTTP/2.0": 8
+      }
+    }
+  }
+}

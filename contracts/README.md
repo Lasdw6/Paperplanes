@@ -1,6 +1,7 @@
 # Contracts
 
 - The [runtime HTTP API v0](runtime-api/v0/openapi.yaml) uses the /v0 path prefix.
+- The [hosted runtime extension](runtime-api/hosted-v1/README.md) defines the proposed private management and direct data authorization contracts.
 - The [workload profile v0 schema](profile/v0/profile.schema.json) uses schema_version v0.
 
 Changes within v0 must be additive and preserve existing semantics. Clients

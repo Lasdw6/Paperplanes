@@ -1,0 +1,142 @@
+{
+  "estimated_at_utc": "2026-12-04T19:49:04.201678+00:00",
+  "excludes": "Public IPv4, surplus CPU credits, internet transfer, tax and account credits",
+  "includes": "Metal and runner compute plus gp3 storage and provisioned gp3 performance",
+  "pairs": [
+    {
+      "details": {
+        "client": {
+          "az": "us-east-2c",
+          "compute_usd": 0.06009,
+          "estimated_stop": "2026-12-03T21:06:00-05:00",
+          "gp3_usd": 0.00841,
+          "hours": 4.79861,
+          "launch": "2026-12-03T21:18:05+00:00",
+          "market": "spot",
+          "shape": "t3.medium",
+          "stop_source": "Last 1-minute EC2 status datapoint plus one minute"
+        },
+        "host": {
+          "az": "us-east-2c",
+          "compute_usd": 28.6688,
+          "estimated_stop": "2026-12-03T21:07:00-05:00",
+          "gp3_usd": 0.54844,
+          "hours": 4.81667,
+          "launch": "2026-12-03T21:18:00+00:00",
+          "market": "on-demand",
+          "shape": "r7iz.metal-16xl",
+          "stop_source": "Last 1-minute EC2 status datapoint plus one minute"
+        }
+      },
+      "pair": "r7iz density"
+    },
+    {
+      "details": {
+        "client": {
+          "az": "us-east-2b",
+          "compute_usd": 0.00305,
+          "estimated_stop": "2026-12-04T03:30:21+00:00",
+          "gp3_usd": 0.00035,
+          "hours": 0.19778,
+          "launch": "2026-12-04T03:18:29+00:00",
+          "market": "spot",
+          "shape": "t3.medium",
+          "stop_source": "Teardown verification upper bound"
+        },
+        "host": {
+          "az": "us-east-2b",
+          "compute_usd": 0.96365,
+          "estimated_stop": "2026-12-04T03:30:21+00:00",
+          "gp3_usd": 0.02268,
+          "hours": 0.19917,
+          "launch": "2026-12-04T03:18:24+00:00",
+          "market": "on-demand",
+          "shape": "m7i.metal-24xl",
+          "stop_source": "Teardown verification upper bound"
+        }
+      },
+      "pair": "m7i bootstrap retry"
+    },
+    {
+      "details": {
+        "client": {
+          "az": "us-east-2a",
+          "compute_usd": 0.09519,
+          "estimated_stop": "2026-12-04T05:42:00-05:00",
+          "gp3_usd": 0.01246,
+          "hours": 7.10361,
+          "launch": "2026-12-04T03:35:47+00:00",
+          "market": "spot",
+          "shape": "t3.medium",
+          "stop_source": "Last 1-minute EC2 status datapoint plus one minute"
+        },
+        "host": {
+          "az": "us-east-2a",
+          "compute_usd": 34.37683,
+          "estimated_stop": "2026-12-04T05:42:00-05:00",
+          "gp3_usd": 0.809,
+          "hours": 7.105,
+          "launch": "2026-12-04T03:35:42+00:00",
+          "market": "on-demand",
+          "shape": "m7i.metal-24xl",
+          "stop_source": "Last 1-minute EC2 status datapoint plus one minute"
+        }
+      },
+      "pair": "m7i density"
+    },
+    {
+      "details": {
+        "client": {
+          "az": "us-east-2c",
+          "compute_usd": 0.05413,
+          "estimated_stop": "2026-12-04T10:11:00-05:00",
+          "gp3_usd": 0.00744,
+          "hours": 4.245,
+          "launch": "2026-12-04T10:56:18+00:00",
+          "market": "spot",
+          "shape": "t3.medium",
+          "stop_source": "Last 1-minute EC2 status datapoint plus one minute"
+        },
+        "host": {
+          "az": "us-east-2c",
+          "compute_usd": 19.5776,
+          "estimated_stop": "2026-12-04T10:11:00-05:00",
+          "gp3_usd": 0.01117,
+          "hours": 4.24861,
+          "launch": "2026-12-04T10:56:05+00:00",
+          "market": "on-demand",
+          "shape": "c5d.metal",
+          "stop_source": "Last 1-minute EC2 status datapoint plus one minute"
+        }
+      },
+      "pair": "c5d first density pair"
+    },
+    {
+      "details": {
+        "client": {
+          "az": "us-east-2c",
+          "compute_usd": 0.03532,
+          "estimated_stop": "2026-12-04T14:30:00-05:00",
+          "gp3_usd": 0.00484,
+          "hours": 2.75944,
+          "launch": "2026-12-04T16:44:26+00:00",
+          "market": "spot",
+          "shape": "t3.medium",
+          "stop_source": "Last 1-minute EC2 status datapoint plus one minute"
+        },
+        "host": {
+          "az": "us-east-2c",
+          "compute_usd": 12.72192,
+          "estimated_stop": "2026-12-04T14:30:00-05:00",
+          "gp3_usd": 0.00726,
+          "hours": 2.76083,
+          "launch": "2026-12-04T16:44:21+00:00",
+          "market": "on-demand",
+          "shape": "c5d.metal",
+          "stop_source": "Last 1-minute EC2 status datapoint plus one minute"
+        }
+      },
+      "pair": "c5d replacement density pair"
+    }
+  ]
+}

@@ -1,0 +1,82 @@
+{
+  "estimated_at_utc": "2026-12-04T20:37:57.537344+00:00",
+  "pairs": [
+    {
+      "pair": "Round 9 DAX and stress pair",
+      "details": {
+        "client": {
+          "shape": "c7i.large",
+          "az": "us-east-2b",
+          "market": "on-demand",
+          "launch": "2026-12-04T20:24:23+00:00",
+          "estimated_stop": "2026-12-04T20:29:32+00:00",
+          "stop_source": "Teardown verification upper bound",
+          "hours": 0.08583,
+          "compute_usd": 0.00766,
+          "gp3_hours": 0.22583,
+          "gp3_usd": 0.0004
+        },
+        "host": {
+          "shape": "r7iz.metal-16xl",
+          "az": "us-east-2b",
+          "market": "spot",
+          "launch": "2026-12-04T20:24:18+00:00",
+          "estimated_stop": "2026-12-04T20:29:32+00:00",
+          "stop_source": "Teardown verification upper bound",
+          "hours": 0.08722,
+          "compute_usd": 0.24362,
+          "gp3_hours": 0.22722,
+          "gp3_usd": 0.02587
+        }
+      }
+    },
+    {
+      "pair": "Round 9 Spot Burst pair",
+      "details": {
+        "client": {
+          "shape": "c7i.large",
+          "az": "us-east-2b",
+          "market": "spot",
+          "launch": "2026-12-04T15:08:46-05:00",
+          "estimated_stop": "2026-12-04T20:12:32+00:00",
+          "stop_source": "Teardown verification upper bound",
+          "hours": 0.06278,
+          "compute_usd": 0.00244,
+          "gp3_hours": 0.065,
+          "gp3_usd": 0.00011
+        },
+        "host": {
+          "shape": "r7iz.metal-16xl",
+          "az": "us-east-2b",
+          "market": "spot",
+          "launch": "2026-12-04T15:08:38-05:00",
+          "estimated_stop": "2026-12-04T20:12:40+00:00",
+          "stop_source": "Teardown verification upper bound",
+          "hours": 0.06722,
+          "compute_usd": 0.18776,
+          "gp3_hours": 0.06722,
+          "gp3_usd": 0.00765
+        }
+      }
+    },
+    {
+      "pair": "Round 9 first Spot allocation",
+      "details": {
+        "host": {
+          "shape": "r7iz.metal-16xl",
+          "az": "us-east-2b",
+          "market": "spot",
+          "launch": "2026-12-04T14:57:38-05:00",
+          "estimated_stop": "2026-12-04T19:59:08+00:00",
+          "stop_source": "Teardown verification upper bound",
+          "hours": 0.025,
+          "compute_usd": 0.06983,
+          "gp3_hours": 0.025,
+          "gp3_usd": 0.00285
+        }
+      }
+    }
+  ],
+  "includes": "Metal and runner compute plus gp3 storage and provisioned gp3 performance",
+  "excludes": "Public IPv4, surplus CPU credits, internet transfer, tax and account credits"
+}

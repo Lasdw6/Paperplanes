@@ -33,6 +33,7 @@ export function storageAdmissions(scenario, attempts) {
   // A full state volume can still reuse allocated SQLite/WAL pages.
   const committed = attempts.filter((event) => event.outcome === 'ok').length;
   const rejected = attempts.filter((event) => event.status === 500 ||
+    (event.status === 503 && event.error?.code === 'storage_unavailable') ||
     (scenario === 'full-sandboxes' && event.outcome === 'capacity')).length;
   const ok = scenario === 'full-state'
     ? attempts.length > 0 && committed + rejected === attempts.length

@@ -1,0 +1,574 @@
+mod auth;
+mod jws;
+mod management;
+#[cfg(test)]
+mod tests;
+
+pub use auth::DataTrust;
+
+use super::*;
+use crate::guest_slots::GuestPermit;
+use auth::{Access, DataProof, Destination, Verifier, live_record, renewal_grant};
+use axum::{extract::Request, http::HeaderValue, middleware::Next};
+use runtime::hosted::from_ms;
+use std::sync::Mutex;
+use tokio::sync::watch;
+
+pub struct HostedDataCredentials {
+    pub trust_admin: RuntimeToken,
+    pub local_operator: RuntimeToken,
+}
+
+pub struct HostedOptions {
+    pub enrollment: HostedEnrollment,
+    pub management: HostedManagementCredentials,
+    pub data: HostedDataCredentials,
+    pub trust: DataTrust,
+}
+
+pub struct HostedRouters {
+    pub standalone: Router,
+    pub management: Router,
+    pub data: Router,
+}
+
+#[derive(Clone)]
+struct DataState {
+    host: HostedState,
+    verifier: Arc<Verifier>,
+    active: Arc<Mutex<Vec<Active>>>,
+    credentials: Arc<HostedDataCredentials>,
+}
+
+struct Active {
+    access: Arc<Access>,
+    cancel: watch::Sender<bool>,
+}
+
+#[derive(Clone)]
+struct RequestAccess {
+    access: Arc<Access>,
+    revoked: watch::Receiver<bool>,
+    permit: Arc<GuestPermit>,
+}
+
+const PREFIX: &str = "/data/v1/sandboxes/";
+const DPOP: &str = "dpop";
+const DPOP_NONCE: &str = "dpop-nonce";
+
+pub fn hosted_routers(
+    store: Store,
+    standalone: RuntimeToken,
+    profiles: &[Profile],
+    node: Option<NodeClient>,
+    max_sandboxes: NonZeroU32,
+    config: HostedOptions,
+) -> Result<HostedRouters, RuntimeError> {
+    let credentials = [
+        &standalone,
+        &config.management.lifecycle,
+        &config.management.customer_delete,
+        &config.data.trust_admin,
+        &config.data.local_operator,
+    ];
+    if credentials
+        .iter()
+        .enumerate()
+        .any(|(i, token)| credentials[..i].iter().any(|other| token.overlaps(other)))
+    {
+        return Err(RuntimeError::BadRequest(
+            "hosted credentials must be purpose scoped and distinct",
+        ));
+    }
+    let verifier = Verifier::new(config.trust)?;
+    let state = lifecycle_state(
+        store,
+        profiles,
+        node,
+        max_sandboxes,
+        config.enrollment,
+        config.management,
+    )?;
+    let pin = runtime::hosted::fingerprint(&(
+        &state.enrollment.trust_root_id,
+        &verifier.bootstrap_issuer,
+        jws::digest(verifier.root),
+    ))?;
+    if !state.app.runtime.store()?.pin_hosted_data(
+        &state.enrollment.account_id,
+        &state.enrollment.host_id,
+        &pin,
+    )? {
+        return Err(RuntimeError::Conflict(
+            "hosted signing root differs from the pinned enrollment",
+        ));
+    }
+    let data = DataState {
+        host: state.clone(),
+        verifier: Arc::new(verifier),
+        active: Arc::new(Mutex::new(Vec::new())),
+        credentials: Arc::new(config.data),
+    };
+    Ok(HostedRouters {
+        standalone: v0_router(state.app.clone(), standalone),
+        management: management_router(state).merge(management::router(data.clone())),
+        data: data_router(data),
+    })
+}
+
+fn data_router(state: DataState) -> Router {
+    Router::new()
+        .route("/data/v1/sandboxes/{id}/exec", post(exec))
+        .route(
+            "/data/v1/sandboxes/{id}/files",
+            get(read_file)
+                .put(write_file)
+                .layer(DefaultBodyLimit::max(MAX_FILE_BYTES)),
+        )
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            require_data_proof,
+        ))
+        .route(
+            "/data/v1/sandboxes/{id}/session-challenges",
+            post(challenge),
+        )
+        .route("/data/v1/sandboxes/{id}/sessions", post(session))
+        .fallback(|| async { DataFailure::HIDDEN })
+        .layer(middleware::from_fn(
+            |request: Request, next: Next| async move {
+                let mut response = next.run(request).await;
+                response
+                    .headers_mut()
+                    .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+                response
+            },
+        ))
+        .with_state(state)
+}
+
+impl DataState {
+    async fn run<T: Send + 'static>(
+        &self,
+        operation: impl FnOnce(&Self) -> Result<T, DataFailure> + Send + 'static,
+    ) -> Result<T, DataFailure> {
+        let state = self.clone();
+        tokio::task::spawn_blocking(move || {
+            state
+                .host
+                .app
+                .runtime
+                .require_storage()
+                .map_err(DataFailure::from)?;
+            operation(&state)
+        })
+        .await
+        .map_err(|_| DataFailure::UNAVAILABLE)?
+    }
+
+    async fn guest(
+        &self,
+        request_access: RequestAccess,
+        mut request: GuestRequest,
+    ) -> Result<Reply, DataFailure> {
+        self.run(move |state| {
+            let RequestAccess {
+                access,
+                revoked,
+                permit: _permit,
+            } = request_access;
+            let id = access.grant.target.sandbox_id;
+            let runtime = &state.host.app.runtime;
+            let now = now_ms()?;
+            let deadline = {
+                let store = runtime.read_store()?;
+                check_live_access(&store, &access, now)?
+            };
+            if *revoked.borrow() {
+                return Err(DataFailure::REVOKED);
+            }
+            if let GuestRequest::Exec { timeout_ms, .. } = &mut request {
+                *timeout_ms =
+                    Some(pp_guest::exec_timeout(*timeout_ms).min((deadline - now) as u32));
+            }
+            runtime
+                .authorized_guest(id, request)
+                .map_err(|error| match error {
+                    RuntimeError::NotFound(_) => DataFailure::HIDDEN,
+                    RuntimeError::BadRequest(_) => DataFailure::INVALID,
+                    other => DataFailure::from(other),
+                })
+        })
+        .await
+    }
+}
+
+fn check_live_access(store: &Store, access: &Access, now: u64) -> Result<u64, DataFailure> {
+    if now >= access.expires_at_ms {
+        return Err(DataFailure::TOKEN);
+    }
+    let record = live_record(store, &access.grant.target, now)?;
+    if store.hosted_grant_revoked(&access.grant, access.signer.as_deref())? {
+        return Err(DataFailure::REVOKED);
+    }
+    Ok(record.expires_at_ms.min(access.expires_at_ms))
+}
+
+async fn require_data_proof(
+    State(state): State<DataState>,
+    mut request: Request,
+    next: Next,
+) -> Result<Response, DataFailure> {
+    let (id, route) = request
+        .uri()
+        .path()
+        .strip_prefix(PREFIX)
+        .and_then(|rest| rest.split_once('/'))
+        .ok_or(DataFailure::HIDDEN)?;
+    let id = canonical_id(id)?;
+    let operation = match (request.method().as_str(), route) {
+        ("POST", "exec") => wire::DataOperation::Exec,
+        ("GET", "files") => wire::DataOperation::FilesRead,
+        ("PUT", "files") => wire::DataOperation::FilesWrite,
+        _ => return Err(DataFailure::HIDDEN),
+    };
+    let auth = single_header(request.headers(), header::AUTHORIZATION.as_str())
+        .ok_or(DataFailure::TOKEN)?;
+    let (scheme, token) = auth.split_once(' ').ok_or(DataFailure::TOKEN)?;
+    if !scheme.eq_ignore_ascii_case("DPoP") {
+        return Err(DataFailure::TOKEN);
+    }
+    let token = token.to_owned();
+    let proof = single_header(request.headers(), DPOP)
+        .ok_or(DataFailure::PROOF)?
+        .to_owned();
+    let htu = format!(
+        "{}{}",
+        state.host.enrollment.data_origin,
+        request.uri().path()
+    );
+    let method = request.method().clone();
+    let request_access = state
+        .run(move |state| {
+            let target = state.host.enrollment.target(id);
+            let mut active = state.active.lock().map_err(|_| DataFailure::UNAVAILABLE)?;
+            active.retain(|request| !request.cancel.is_closed());
+            let mut store = state.host.app.runtime.store()?;
+            let access = Arc::new(state.verifier.authorize(
+                &mut store,
+                &target,
+                DataProof {
+                    token: &token,
+                    proof: &proof,
+                    destination: Destination {
+                        method: method.as_str(),
+                        htu: &htu,
+                    },
+                    operation,
+                    nonce: None,
+                },
+                now_ms()?,
+            )?);
+            let permit = Arc::new(
+                state
+                    .host
+                    .app
+                    .guests
+                    .acquire(id)
+                    .map_err(|_| DataFailure::UNAVAILABLE)?,
+            );
+            let (cancel, revoked) = watch::channel(false);
+            active.push(Active {
+                access: access.clone(),
+                cancel,
+            });
+            Ok(RequestAccess {
+                access,
+                revoked,
+                permit,
+            })
+        })
+        .await?;
+    let access = request_access.access.clone();
+    let mut revoked = request_access.revoked.clone();
+    request.extensions_mut().insert(request_access);
+    let response = tokio::select! {
+        biased;
+        _ = revoked.changed() => return Err(DataFailure::REVOKED),
+        _ = tokio::time::sleep(Duration::from_millis(access.expires_at_ms.saturating_sub(now_ms()?))) => {
+            return Err(DataFailure::TOKEN);
+        }
+        response = next.run(request) => response,
+    };
+    let check = state.run(move |state| {
+        let store = state.host.app.runtime.read_store()?;
+        check_live_access(&store, &access, now_ms()?).map(drop)
+    });
+    tokio::select! {
+        biased;
+        _ = revoked.changed() => Err(DataFailure::REVOKED),
+        result = check => result.map(|()| response),
+    }
+}
+
+async fn challenge(
+    State(state): State<DataState>,
+    Path(id): Path<String>,
+    uri: axum::http::Uri,
+    request: Payload<wire::SessionChallengeRequest>,
+) -> Result<
+    (
+        [(axum::http::HeaderName, HeaderValue); 1],
+        Json<wire::SessionChallenge>,
+    ),
+    DataFailure,
+> {
+    let id = canonical_id(&id)?;
+    let Json(request) = request.map_err(|_| DataFailure::INVALID)?;
+    if uri.path() != format!("{PREFIX}{id}/session-challenges") || !identifier(&request.grant_id) {
+        return Err(DataFailure::INVALID);
+    }
+    let challenge = state
+        .run(move |state| {
+            let target = state.host.enrollment.target(id);
+            let store = state.host.app.runtime.store()?;
+            let now = now_ms()?;
+            let (grant, expiry) = renewal_grant(&store, &target, &request.grant_id, now)?;
+            let seconds = now / 1000;
+            let expires_at = (seconds + 60).min(expiry);
+            if expires_at <= seconds {
+                return Err(DataFailure::EXPIRED);
+            }
+            let nonce = jws::opaque_nonce().ok_or(DataFailure::UNAVAILABLE)?;
+            let (nonce, expires) = store.hosted_challenge(
+                &target,
+                &grant,
+                seconds as i64,
+                &nonce,
+                expires_at as i64,
+            )?;
+            Ok(wire::SessionChallenge {
+                nonce,
+                expires_at: from_ms(expires as u64 * 1000)?,
+            })
+        })
+        .await?;
+    let nonce = HeaderValue::from_str(&challenge.nonce).map_err(|_| DataFailure::UNAVAILABLE)?;
+    Ok((
+        [(axum::http::HeaderName::from_static(DPOP_NONCE), nonce)],
+        Json(challenge),
+    ))
+}
+
+async fn session(
+    State(state): State<DataState>,
+    Path(id): Path<String>,
+    uri: axum::http::Uri,
+    headers: HeaderMap,
+    request: Payload<wire::SessionRequest>,
+) -> Result<Json<wire::Credential>, DataFailure> {
+    let id = canonical_id(&id)?;
+    let Json(request) = request.map_err(|_| DataFailure::INVALID)?;
+    if uri.path() != format!("{PREFIX}{id}/sessions") || !identifier(&request.grant_id) {
+        return Err(DataFailure::INVALID);
+    }
+    let htu = format!("{}{}", state.host.enrollment.data_origin, uri.path());
+    let proof = single_header(&headers, DPOP)
+        .ok_or(DataFailure::PROOF)?
+        .to_owned();
+    Ok(Json(
+        state
+            .run(move |state| {
+                let target = state.host.enrollment.target(id);
+                let mut store = state.host.app.runtime.store()?;
+                state.verifier.session(
+                    &mut store,
+                    &target,
+                    &request.grant_id,
+                    &proof,
+                    Destination {
+                        method: "POST",
+                        htu: &htu,
+                    },
+                    now_ms()?,
+                )
+            })
+            .await?,
+    ))
+}
+
+async fn exec(
+    State(state): State<DataState>,
+    Extension(access): Extension<RequestAccess>,
+    input: Payload<ExecRequest>,
+) -> Result<Json<ExecResult>, DataFailure> {
+    let Json(request) = input.map_err(|_| DataFailure::INVALID)?;
+    validate_exec(&request).map_err(|_| DataFailure::INVALID)?;
+    match state.guest(access, GuestRequest::exec(request)).await? {
+        Reply::Exec(reply) => Ok(Json(reply.result)),
+        _ => Err(DataFailure::UNAVAILABLE),
+    }
+}
+
+async fn read_file(
+    State(state): State<DataState>,
+    Extension(access): Extension<RequestAccess>,
+    query: Result<Query<FileQuery>, QueryRejection>,
+) -> Result<([(axum::http::HeaderName, &'static str); 1], Vec<u8>), DataFailure> {
+    let path = hosted_path(query)?;
+    match state
+        .guest(access, GuestRequest::ReadHostedFile { path })
+        .await?
+    {
+        Reply::File(file) => Ok((
+            [(header::CONTENT_TYPE, "application/octet-stream")],
+            file.decode().map_err(|_| DataFailure::UNAVAILABLE)?,
+        )),
+        _ => Err(DataFailure::UNAVAILABLE),
+    }
+}
+
+async fn write_file(
+    State(state): State<DataState>,
+    Extension(access): Extension<RequestAccess>,
+    query: Result<Query<FileQuery>, QueryRejection>,
+    headers: HeaderMap,
+    body: Result<Bytes, axum::extract::rejection::BytesRejection>,
+) -> Result<StatusCode, DataFailure> {
+    let path = hosted_path(query)?;
+    if !single_header(&headers, header::CONTENT_TYPE.as_str())
+        .is_some_and(|value| value.eq_ignore_ascii_case("application/octet-stream"))
+    {
+        return Err(DataFailure::INVALID);
+    }
+    let body = body.map_err(|_| DataFailure::INVALID)?;
+    match state
+        .guest(
+            access,
+            GuestRequest::WriteHostedFile {
+                path,
+                data: FileData::encode(&body),
+            },
+        )
+        .await?
+    {
+        Reply::Ok => Ok(StatusCode::NO_CONTENT),
+        _ => Err(DataFailure::UNAVAILABLE),
+    }
+}
+
+fn hosted_path(query: Result<Query<FileQuery>, QueryRejection>) -> Result<String, DataFailure> {
+    let Query(query) = query.map_err(|_| DataFailure::INVALID)?;
+    pp_guest::valid_hosted_file_path(&query.path)
+        .then_some(query.path)
+        .ok_or(DataFailure::INVALID)
+}
+
+fn canonical_id(value: &str) -> Result<Uuid, DataFailure> {
+    Uuid::parse_str(value)
+        .ok()
+        .filter(|id| id.to_string() == value)
+        .ok_or(DataFailure::HIDDEN)
+}
+
+fn single_header<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    let mut values = headers.get_all(name).iter();
+    let value = values.next()?.to_str().ok()?;
+    (values.next().is_none()).then_some(value)
+}
+
+#[derive(Debug)]
+struct DataFailure(StatusCode, &'static str, &'static str, Option<String>);
+
+impl DataFailure {
+    const TOKEN: Self = Self(
+        StatusCode::UNAUTHORIZED,
+        "invalid_token",
+        "Invalid data credential",
+        None,
+    );
+    const PROOF: Self = Self(
+        StatusCode::UNAUTHORIZED,
+        "invalid_dpop_proof",
+        "Invalid DPoP proof",
+        None,
+    );
+    const SCOPE: Self = Self(
+        StatusCode::FORBIDDEN,
+        "insufficient_scope",
+        "Operation is outside the grant",
+        None,
+    );
+    const REVOKED: Self = Self(
+        StatusCode::FORBIDDEN,
+        "grant_revoked",
+        "Grant revoked",
+        None,
+    );
+    const HIDDEN: Self = Self(
+        StatusCode::NOT_FOUND,
+        "not_found",
+        "Resource not found",
+        None,
+    );
+    const EXPIRED: Self = Self(StatusCode::GONE, "lease_expired", "Lease expired", None);
+    const INVALID: Self = Self(
+        StatusCode::BAD_REQUEST,
+        "invalid_request",
+        "Invalid data request",
+        None,
+    );
+    const UNAVAILABLE: Self = Self(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "result_unavailable",
+        "Result unavailable",
+        None,
+    );
+
+    fn nonce(value: &str) -> Self {
+        Self(
+            StatusCode::UNAUTHORIZED,
+            "use_dpop_nonce",
+            "Use the runtime nonce",
+            Some(value.to_owned()),
+        )
+    }
+}
+
+impl From<RuntimeError> for DataFailure {
+    fn from(_: RuntimeError) -> Self {
+        Self::UNAVAILABLE
+    }
+}
+
+impl From<pp_store::StoreError> for DataFailure {
+    fn from(_: pp_store::StoreError) -> Self {
+        Self::UNAVAILABLE
+    }
+}
+
+impl IntoResponse for DataFailure {
+    fn into_response(self) -> Response {
+        let mut response = (
+            self.0,
+            Json(wire::DataError {
+                code: self.1.into(),
+                message: self.2.into(),
+            }),
+        )
+            .into_response();
+        if self.0 == StatusCode::UNAUTHORIZED {
+            if let Ok(header) = HeaderValue::from_str(&format!("DPoP error=\"{}\"", self.1)) {
+                response
+                    .headers_mut()
+                    .insert(header::WWW_AUTHENTICATE, header);
+            }
+            if let Some(value) = self.3
+                && let Ok(header) = HeaderValue::from_str(&value)
+            {
+                response.headers_mut().insert(DPOP_NONCE, header);
+            }
+        }
+        response
+    }
+}

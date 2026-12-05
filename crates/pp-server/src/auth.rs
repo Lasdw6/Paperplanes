@@ -82,6 +82,12 @@ impl RuntimeToken {
         scope
     }
 
+    pub(crate) fn overlaps(&self, other: &Self) -> bool {
+        self.0
+            .iter()
+            .any(|token| other.0.iter().any(|entry| token.digest == entry.digest))
+    }
+
     pub(crate) fn permits_admin(&self, headers: &HeaderMap) -> bool {
         self.scope(headers) == Some(Scope::Admin)
     }

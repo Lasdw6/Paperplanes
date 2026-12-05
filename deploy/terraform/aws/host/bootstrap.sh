@@ -1,0 +1,110 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+
+config=/etc/paperplanes-bootstrap.json
+credentials=/var/lib/paperplanes-bootstrap
+mountpoint=/var/lib/paperplanes-sandboxes
+source /usr/local/lib/paperplanes/ebs-device.sh
+
+# The security group allows only outbound TLS. Use the signed Ubuntu archives over HTTPS.
+sed -i -E \
+    -e 's#http://([a-z0-9-]+\.)?ec2\.archive\.ubuntu\.com/#https://archive.ubuntu.com/#g' \
+    -e 's#http://(archive|security)\.ubuntu\.com/#https://\1.ubuntu.com/#g' \
+    /etc/apt/sources.list.d/ubuntu.sources
+apt-get update -qq -o Acquire::Retries=3
+DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+    ca-certificates curl git jq nginx nvme-cli openssl xfsprogs
+if systemctl cat snap.amazon-ssm-agent.amazon-ssm-agent.service >/dev/null 2>&1; then
+    systemctl enable --now snap.amazon-ssm-agent.amazon-ssm-agent.service
+else
+    systemctl enable --now amazon-ssm-agent.service
+fi
+
+if jq -e '.spot_log_group != null' "$config" >/dev/null; then
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends unzip
+    source /usr/local/lib/paperplanes/aws-cli.sh
+    install_aws_cli_v2
+    systemctl daemon-reload
+    systemctl enable --now paperplanes-spot.timer
+fi
+
+if ! mountpoint -q "$mountpoint"; then
+    disk=
+    # Nitro enumerates disks in arbitrary order. Match the EBS mapping, not the Linux name.
+    for attempt in $(seq 1 30); do
+        for node in /dev/nvme*n1; do
+            [[ -b "$node" && "$(lsblk -dn -o MODEL "$node")" == "Amazon Elastic Block Store"* ]] || continue
+            if nvme id-ctrl --raw-binary "$node" | is_sandbox_ebs; then
+                disk="$node"
+                break
+            fi
+        done
+        [[ -z "$disk" ]] || break
+        sleep 2
+    done
+    [[ -b "$disk" && "$(lsblk -nr -o TYPE "$disk")" == disk ]]
+    expected_bytes=$(( $(jq -er .sandbox_gib "$config") * 1024 * 1024 * 1024 ))
+    [[ "$(blockdev --getsize64 "$disk")" == "$expected_bytes" ]]
+    signature="$(wipefs --noheadings --output TYPE "$disk")"
+    if [[ -z "$signature" ]]; then
+        mkfs.xfs -m reflink=1 "$disk"
+    elif [[ "$signature" != xfs ]]; then
+        echo "The EC2 sandbox volume has an unexpected filesystem signature." >&2
+        exit 1
+    fi
+    install -d -m 0755 "$mountpoint"
+    uuid="$(blkid -s UUID -o value "$disk")"
+    entry="UUID=$uuid $mountpoint xfs defaults 0 0"
+    if grep -qF " $mountpoint " /etc/fstab; then
+        grep -qxF "$entry" /etc/fstab
+    else
+        printf '%s\n' "$entry" >> /etc/fstab
+    fi
+    mount "$mountpoint"
+fi
+
+stage="$(mktemp -d)"
+trap 'rm -rf -- "$stage"' EXIT
+pilot_tag="$(jq -er .pilot.tag "$config")"
+pilot_sha="$(jq -er .pilot.archive_sha256 "$config")"
+runtime_tag="$(jq -er .runtime.tag "$config")"
+runtime_commit="$(jq -er .runtime.commit "$config")"
+runtime_sha="$(jq -er .runtime.checksums_sha256 "$config")"
+archive="$stage/pilot-linux-x86_64.tar.gz"
+curl -fsSL --retry 3 --proto '=https' \
+    "https://github.com/Lasdw6/paperplanes-pilot/releases/download/$pilot_tag/pilot-linux-x86_64.tar.gz" -o "$archive"
+printf '%s  %s\n' "$pilot_sha" "$archive" | sha256sum --check --status
+tar -xzf "$archive" -C "$stage"
+"$stage/pilot-linux-x86_64/pilot" setup --help | grep -F -- --hosted-enrollment-sha256 >/dev/null
+
+git -c advice.detachedHead=false clone --depth 1 --branch "$runtime_tag" \
+    https://github.com/Lasdw6/Paperplanes.git "$stage/runtime"
+test "$(git -C "$stage/runtime" rev-parse HEAD)" = "$runtime_commit"
+
+install -d -m 0700 "$credentials"
+for scope in operate admin; do
+    if [[ ! -s "$credentials/$scope" ]]; then
+        openssl rand -hex 32 > "$credentials/$scope.tmp"
+        mv "$credentials/$scope.tmp" "$credentials/$scope"
+    fi
+done
+token_digest() {
+    tr -d '\n' < "$1" | sha256sum | cut -d ' ' -f 1
+}
+jq -n --arg operate "$(token_digest "$credentials/operate")" \
+    --arg admin "$(token_digest "$credentials/admin")" \
+    '[{scope:"operate",sha256:$operate},{scope:"admin",sha256:$admin}]' > "$stage/tokens.json"
+
+# Also make systemd refuse to start the node if the separate mount is unavailable.
+install -d -m 0755 /etc/systemd/system/paperplanes-node.service.d
+printf '[Unit]\nRequiresMountsFor=%s\n' "$mountpoint" \
+    > /etc/systemd/system/paperplanes-node.service.d/10-sandbox-mount.conf
+bash "$stage/runtime/install/install.sh" --release "$runtime_tag" \
+    --release-checksums-sha256 "$runtime_sha" --token-config "$stage/tokens.json" \
+    --max-sandboxes "$(jq -er .max_sandboxes "$config")"
+paperplanes server --help | grep -F -- --hosted-config >/dev/null
+install -m 0755 "$stage/pilot-linux-x86_64/pilot" /usr/local/bin/pilot
+rm -f /etc/nginx/sites-enabled/default
+systemctl disable --now nginx
+touch "$credentials/ready"

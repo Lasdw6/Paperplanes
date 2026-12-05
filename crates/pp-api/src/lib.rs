@@ -1,6 +1,7 @@
 //! Paperplanes runtime API v0 wire types.
 
 mod contract;
+pub mod hosted;
 
 pub use contract::openapi;
 use serde::{Deserialize, Serialize};
@@ -35,6 +36,7 @@ pub struct Sandbox {
 pub enum SandboxState {
     Running,
     Paused,
+    Dead,
 }
 
 #[derive(Debug, Deserialize, Serialize, ToSchema)]
@@ -78,6 +80,7 @@ pub struct Health {
 #[serde(rename_all = "snake_case")]
 pub enum HealthStatus {
     Ok,
+    StorageUnavailable,
 }
 
 #[derive(Debug, Deserialize, Serialize, ToSchema)]
@@ -175,6 +178,8 @@ pub enum CapacityScope {
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ErrorCode {
+    SandboxDead,
+    StorageUnavailable,
     BadRequest,
     Unauthorized,
     Forbidden,

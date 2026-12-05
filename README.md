@@ -14,6 +14,9 @@ Follow the [Ubuntu 24.04 installation guide](docs/install.md) to build and
 install from the public checkout, configure token scopes, and verify a sandbox
 through the runtime API.
 
+For a hosted runtime in your own AWS account, follow the [Terraform and
+hosted enrollment guide](docs/aws-hosted.md).
+
 ## Run without KVM for API development
 
 Use the token hash file format in the install guide on Windows or Linux with
@@ -31,6 +34,12 @@ workload profiles from <code>/etc/paperplanes/profiles</code>. Use a new profile
 ID for a changed definition. See [disk I/O settings](docs/install.md#disk-io)
 for profile bandwidth, burst credits, and peak overrides. The browser,
 desktop, and CI examples remain declarative in this release.
+
+## Use the hosted sandbox API
+
+For sandboxes on a Paperplanes-enrolled host, use the
+[TypeScript SDK quickstart](packages/sdk/README.md). It covers account keys,
+E2B and Daytona migration, direct runtime access, and the ComputeSDK provider.
 
 ## Architecture
 

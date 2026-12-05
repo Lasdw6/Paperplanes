@@ -1,0 +1,24 @@
+{
+  "trials": [
+    {
+      "connection_elapsed_seconds": 3600.98,
+      "nginx_keepalive_requests": 100000,
+      "original_nginx_keepalive_time_seconds": 3600,
+      "protocol": "HTTP/2.0",
+      "reported_exec_failures": 47,
+      "requests_on_expired_connection": 6607,
+      "tier": "idle",
+      "trial": "density-48-attempt-1"
+    },
+    {
+      "connection_elapsed_seconds": 3603.27,
+      "nginx_keepalive_requests": 100000,
+      "original_nginx_keepalive_time_seconds": 3600,
+      "protocol": "HTTP/2.0",
+      "reported_exec_failures": 22,
+      "requests_on_expired_connection": 40042,
+      "tier": "idle",
+      "trial": "density-51-attempt-1"
+    }
+  ]
+}

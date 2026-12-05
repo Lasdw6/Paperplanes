@@ -2,6 +2,22 @@
 
 Measure the self-hosted data plane for each release on a named host, storage configuration, runtime build, guest image and runner path. Record those details in the [release report](../../docs/validation/reliability-template.md). Repeat the measurements when those conditions change.
 
+## Check hosted lease recovery
+
+Run `test-hosted-leases.mjs` on a dedicated Linux KVM test host with a private
+mount and network namespace. Mount a clean tmpfs at `/run`, mount sysfs and
+cgroup v2 in the namespace, bring up loopback, and enable IPv4 forwarding.
+Pass paths to the built runtime, the `hosted_lease_kvm` integration test binary,
+an empty root-owned disk directory on a separate filesystem from `/run`, the
+installed guest assets, and the pinned Firecracker and jailer binaries.
+Build the API fixture with `cargo test -p pp-server --test hosted_lease_kvm
+--no-run`. The fixture supplies the same hosted management routes as the
+runtime and runs in a separate, killable process. The test injects a lost
+lease update acknowledgement on the private Unix socket after the node
+persists it. It checks that losing the API response preserves a live extension,
+and that losing the node stops compute and rejects an unacknowledged extension
+when the VM shut down early.
+
 ## Run the soak
 
 Use the [stock installation](../../docs/install.md), its bundled `agent` profile and a dedicated empty fleet. Keep the stock admission limits, warm and network pools, disk settings, guest settings and restart policy. Use a separate Linux runner for host reboot, crash and network loss. Synchronize the runner and host clocks. Install the host scripts under a root-owned directory, retaining their `density/host.py` and `reliability/host.py` paths. The runner needs noninteractive SSH and `sudo -n` for those helpers. Use `--local` in place of `--host` when both endpoints are in WSL.
@@ -75,21 +91,45 @@ All scenarios require recovery round trips, SQLite `quick_check` and a resource 
 | Scenario | Pass check and recovery budget | Current runtime behavior |
 | --- | --- | --- |
 | `kill-node` | Former VMMs and reservations reclaimed, warm pool recovers ≤90 s | Systemd restarts the node. Startup removes old cgroups, jails and network state. Server maintenance retires missing VM rows. Live sandboxes are lost. |
-| `kill-server` | Existing VMs and data survive, fresh work ≤30 s | The separate node keeps VMs alive and the API opens the SQLite WAL. An acknowledged-by-SQLite create can retain a live VM and row after a lost HTTP response. [#29](https://github.com/Lasdw6/Paperplanes/issues/29) |
-| `kill-vmm` | Random acknowledged victim dies and its resources clear, other VMs survive, fresh work ≤60 s | In the local soak the process exited while node inventory, the active row and the physical resources remained. Explicit deletion or a node restart reclaims them. [#59](https://github.com/Lasdw6/Paperplanes/issues/59) |
+| `kill-server` | Existing VMs and data survive, fresh work ≤30 s | The separate node keeps VMs alive and the API opens the SQLite WAL. Startup reconciliation reclaims unpublished creates. A keyed retry can recover the original ID during the 60-second publication grace. [#29](https://github.com/Lasdw6/Paperplanes/issues/29) |
+| `kill-vmm` | Random acknowledged victim dies and its resources clear, other VMs survive, fresh work ≤60 s | The node reaps the process and releases its resources. The API retires the reservation and reports the sandbox as dead. [#59](https://github.com/Lasdw6/Paperplanes/issues/59) |
 | `restart-node` | Former fleet reclaimed, warm pool and fresh work ≤90 s | Node restart discards live and paused VMs. Completed snapshots persist. |
 | `restart-server` | VMs and marker data survive, fresh work ≤30 s | API and node have separate systemd services. Existing VMMs keep running. |
 | `reboot` | Boot ID changes, orphan resources are reclaimed, warm pool restored ≤180 s | Node startup rebuilds the warm pool and reclaims old jails. Running VMs are lost. |
 | `crash-host` | Reboot checks plus all offline disk checks pass, fresh work ≤180 s | Node startup reclaims the crashed jail disks. Inspect the writable disks before starting the node. |
 | `full-sandboxes` | Confirm ENOSPC, reject new creates, existing VMs survive, recover ≤60 s after freeing space | Admission checks disk reserve. External consumption can exhaust promised space and cause guest write failure. |
 | `full-state` | Confirm ENOSPC, observe valid commits or HTTP 500 when a create needs space, preserve guest exec and DB integrity, recover ≤60 s | Reservation commit precedes VM creation. SQLite can reuse existing WAL pages. Writes requiring new blocks can fail until space is restored. |
-| `sqlite-read-only` or `sqlite-fsync` | Confirm impairment and HTTP 500 on create, preserve existing VMs and recover ≤60 s | The store uses SQLite WAL. Linux can refuse a read-only remount while writable handles remain open. That result does not exercise a SQLite write failure. |
+| `sqlite-read-only` or `sqlite-fsync` | Confirm impairment and HTTP 503 with storage_unavailable on create, preserve existing VMs and recover ≤60 s | The store uses SQLite WAL. Linux can refuse a read-only remount while writable handles remain open. That result does not exercise a SQLite write failure. |
 | `pilot-loss` | Confirm Pilot path disconnected and local create and exec keep succeeding, recovery ≤10 s | Data-plane auth, SQLite and the private Unix node socket operate locally. Pilot is optional. |
 | `runner-loss` | Confirm runner transport errors and successful independent guest exec, recover ≤30 s after restoring transport | Loss of the runner leaves existing VMs running. Requests committed before a lost response can leave an unclaimed VM. [#29](https://github.com/Lasdw6/Paperplanes/issues/29) |
 | `spot-notice` | Mock notice is fetched by the installed consumer, drain signal observed, data plane checked ≤30 s | The shipped runtime has no IMDS polling or interruption drain. [EC2 interruption notices](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/spot-instance-termination-notices.html) |
 | `upgrade` | Stock next-release installer succeeds under load, catalog valid and work recovers ≤180 s | The installer requires the node lock and no remaining jails. The supported procedure drains and stops services first. Record the under-load refusal as a capability gap. [Installation](../../docs/install.md) |
 
 The destructive disk helpers require dedicated state and sandbox mountpoints separate from their parent filesystems. They remove the exclusive `.pp-reliability-fill` file or restore write mode on exit. If the injector itself is terminated, use the control channel for restoration. The stock runtime requires a direct ext4/XFS block device for sandbox I/O enforcement. Keep host reboot and power reset outside the runner's failure domain.
+
+Run the targeted VMM-exit regression on a dedicated, empty local runtime with the usual bench URL and admin token. It uses the same host collector and injector as the soak and verifies the response to an in-flight exec.
+
+~~~sh
+python3 -B bench/reliability/test-kill-vmm.py --approve-faults --approve-delete-created
+~~~
+
+To inject the API crash between readiness and publication, run:
+
+~~~sh
+python3 -B bench/reliability/test-unpublished-create.py --approve-faults --approve-delete-created
+~~~
+
+On a dedicated local runtime with the SQLite mount on a linear device-mapper target, run:
+
+~~~sh
+python3 -B bench/reliability/test-sqlite-fault.py --mapper STATE_MAPPER --approve-faults --approve-delete-created
+~~~
+
+For cancellation during host-side staging, use an additional cold workload profile named `staging` on the dedicated fixture. Put a `cp` shim first on the node service's PATH. When the target is a cold jail's `root/rootfs.ext4`, the shim should write partial output, publish its PID and the target path as two lines in an atomic marker, then `exec sleep 120`. Forward all other invocations to the real `cp`. The test closes the create connection while the helper is blocked and verifies that the helper was reaped, the pending reservation and physical resources cleared, and fresh work recovered.
+
+~~~sh
+python3 -B bench/reliability/test-staging-cancellation.py --marker /path/to/fixture-marker --approve-faults --approve-delete-created
+~~~
 
 ### Deployment adapters and clone initialization
 

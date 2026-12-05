@@ -1,3 +1,5 @@
+mod hosted_cli;
+
 use clap::{Parser, Subcommand};
 use pp_profile::Profile;
 use pp_server::{NodeClient, RuntimeToken, server_router};
@@ -34,6 +36,9 @@ enum Command {
         /// Path to the JSON file of bearer-token hashes and scopes.
         #[arg(long)]
         token_file: PathBuf,
+        /// Enable the hosted management and data listeners using local enrollment configuration.
+        #[arg(long)]
+        hosted_config: Option<PathBuf>,
         /// Directory of JSON workload profiles to register in place of the defaults.
         #[arg(long)]
         profiles_dir: Option<PathBuf>,
@@ -142,6 +147,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
             bind,
             database,
             token_file,
+            hosted_config,
             profiles_dir,
             #[cfg(target_os = "linux")]
             node_socket,
@@ -169,10 +175,23 @@ async fn main() -> Result<(), Box<dyn Error>> {
                 let node = NodeClient::new_dev(dev_node.expect("required by clap"), token)?;
                 Some(node)
             };
-            let router = server_router(store, token, &profiles, node, max_sandboxes)?;
             let listener = tokio::net::TcpListener::bind(bind).await?;
             tracing::info!(address = %listener.local_addr()?, "Paperplanes listening");
-            pp_server::serve_api(listener, router, shutdown()).await?;
+            if let Some(config) = hosted_config {
+                hosted_cli::serve(
+                    &config,
+                    listener,
+                    store,
+                    token,
+                    &profiles,
+                    node,
+                    max_sandboxes,
+                )
+                .await?;
+            } else {
+                let router = server_router(store, token, &profiles, node, max_sandboxes)?;
+                pp_server::serve_api(listener, router, shutdown()).await?;
+            }
         }
         #[cfg(target_os = "linux")]
         Command::Node {
@@ -232,6 +251,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
             };
             vmm.prepare_network_pool(&profiles, network_pool_size)?;
             let vmm = std::sync::Arc::new(vmm);
+            let _reaper = vmm.start_exit_reaper()?;
             vmm.prepare_warm_profiles(&profiles)?;
             let router = pp_server::node_router_shared(vmm.clone(), auth);
             let shutdown_vmm = vmm.clone();

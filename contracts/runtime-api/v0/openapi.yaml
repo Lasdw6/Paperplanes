@@ -13,7 +13,13 @@ paths:
       operationId: getHealth
       responses:
         '200':
-          description: Process is healthy
+          description: Runtime is available
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Health'
+        '503':
+          description: Runtime state storage is unavailable
           content:
             application/json:
               schema:
@@ -176,6 +182,12 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorEnvelope'
+        '503':
+          description: Runtime state storage is unavailable
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
     post:
       tags:
       - sandboxes
@@ -237,6 +249,12 @@ paths:
                 $ref: '#/components/schemas/ErrorEnvelope'
         '500':
           description: Internal error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '503':
+          description: Runtime state storage is unavailable
           content:
             application/json:
               schema:
@@ -307,6 +325,12 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorEnvelope'
+        '503':
+          description: Runtime state storage is unavailable
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
   /v0/sandboxes/{sandbox_id}:
     get:
       tags:
@@ -321,7 +345,7 @@ paths:
           format: uuid
       responses:
         '200':
-          description: Sandbox
+          description: Sandbox, including terminal state after VM loss
           content:
             application/json:
               schema:
@@ -346,6 +370,12 @@ paths:
                 $ref: '#/components/schemas/ErrorEnvelope'
         '500':
           description: Internal error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '503':
+          description: Runtime state storage is unavailable
           content:
             application/json:
               schema:
@@ -397,6 +427,12 @@ paths:
                 $ref: '#/components/schemas/ErrorEnvelope'
         '500':
           description: Internal error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '503':
+          description: Runtime state storage is unavailable
           content:
             application/json:
               schema:
@@ -457,6 +493,12 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorEnvelope'
+        '410':
+          description: Sandbox VM exited
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
         '500':
           description: Internal error
           content:
@@ -465,6 +507,12 @@ paths:
                 $ref: '#/components/schemas/ErrorEnvelope'
         '501':
           description: Guest commands unavailable on this driver
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '503':
+          description: Runtime state storage is unavailable
           content:
             application/json:
               schema:
@@ -526,6 +574,12 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorEnvelope'
+        '410':
+          description: Sandbox VM exited
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
         '500':
           description: Internal error
           content:
@@ -534,6 +588,12 @@ paths:
                 $ref: '#/components/schemas/ErrorEnvelope'
         '501':
           description: Guest files unavailable on this driver
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '503':
+          description: Runtime state storage is unavailable
           content:
             application/json:
               schema:
@@ -596,6 +656,12 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorEnvelope'
+        '410':
+          description: Sandbox VM exited
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
         '500':
           description: Internal error
           content:
@@ -604,6 +670,12 @@ paths:
                 $ref: '#/components/schemas/ErrorEnvelope'
         '501':
           description: Guest files unavailable on this driver
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '503':
+          description: Runtime state storage is unavailable
           content:
             application/json:
               schema:
@@ -657,8 +729,20 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorEnvelope'
+        '410':
+          description: Sandbox VM exited
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
         '500':
           description: Internal error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '503':
+          description: Runtime state storage is unavailable
           content:
             application/json:
               schema:
@@ -712,8 +796,20 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorEnvelope'
+        '410':
+          description: Sandbox VM exited
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
         '500':
           description: Internal error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '503':
+          description: Runtime state storage is unavailable
           content:
             application/json:
               schema:
@@ -860,6 +956,8 @@ components:
     ErrorCode:
       type: string
       enum:
+      - sandbox_dead
+      - storage_unavailable
       - bad_request
       - unauthorized
       - forbidden
@@ -927,6 +1025,7 @@ components:
       type: string
       enum:
       - ok
+      - storage_unavailable
     InitialExec:
       oneOf:
       - type: object
@@ -1127,6 +1226,7 @@ components:
       enum:
       - running
       - paused
+      - dead
     Template:
       type: object
       required:

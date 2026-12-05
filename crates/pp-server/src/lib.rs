@@ -2,6 +2,12 @@
 
 mod auth;
 mod guest_slots;
+mod hosted;
+pub use hosted::{
+    DataTrust, HostedDataCredentials, HostedLifecycle, HostedManagementCredentials, HostedOptions,
+    HostedRouters, hosted_lifecycle, hosted_routers,
+};
+pub use runtime::hosted::{HostedEnrollment, HostedProfile};
 mod http_error;
 mod http_timing;
 mod node;
@@ -36,7 +42,7 @@ use pp_guest::{FileData, MAX_FILE_BYTES, Reply, Request as GuestRequest};
 use pp_profile::Profile;
 use pp_store::Store;
 use pp_vmm::record_exec_phase;
-use runtime::{CreateOutcome, Runtime};
+use runtime::{CreateCancellation, CreateOutcome, Runtime};
 use serde::{Deserialize, de::DeserializeOwned};
 use std::{
     num::NonZeroU32,
@@ -52,14 +58,30 @@ struct AppState {
     mutations: Arc<tokio::sync::Semaphore>,
 }
 
+struct CancelCreateOnDrop {
+    runtime: Arc<Runtime>,
+    signal: Option<Arc<CreateCancellation>>,
+}
+
+impl Drop for CancelCreateOnDrop {
+    fn drop(&mut self) {
+        if let Some(id) = self.signal.as_ref().and_then(|signal| signal.cancel()) {
+            let runtime = Arc::clone(&self.runtime);
+            tokio::task::spawn_blocking(move || runtime.cancel_node_create(id));
+        }
+    }
+}
+
 impl AppState {
     async fn run<T: Send + 'static>(
         self,
         operation: impl FnOnce(&Runtime) -> Result<T, RuntimeError> + Send + 'static,
     ) -> Result<T, HttpError> {
-        let result = tokio::task::spawn_blocking(move || operation(&self.runtime))
-            .await
-            .map_err(HttpError::internal)?;
+        let result = tokio::task::spawn_blocking(move || {
+            operation(&self.runtime).map_err(|error| self.runtime.observe_store_error(error))
+        })
+        .await
+        .map_err(HttpError::internal)?;
         result.map_err(Into::into)
     }
 
@@ -98,7 +120,7 @@ impl AppState {
         self,
         request: CreateSandbox,
         key: Option<String>,
-    ) -> Result<(Sandbox, bool), HttpError> {
+    ) -> Result<CreateOutcome, HttpError> {
         let started = Instant::now();
         let request = Arc::new(request);
         // Subscribe before claiming so a fast completion cannot be missed.
@@ -107,18 +129,30 @@ impl AppState {
             let attempt = Arc::clone(&request);
             let attempt_key = key.clone();
             let mutation_started = Instant::now();
+            let signal = Arc::new(CreateCancellation::default());
+            let mut cancel = CancelCreateOnDrop {
+                runtime: Arc::clone(&self.runtime),
+                signal: Some(Arc::clone(&signal)),
+            };
             let outcome = self
                 .clone()
                 .mutate(move |runtime| {
-                    runtime.create(&attempt, attempt_key.as_deref(), started, mutation_started)
+                    runtime.create_with_cancellation(
+                        &attempt,
+                        attempt_key.as_deref(),
+                        started,
+                        mutation_started,
+                        &signal,
+                    )
                 })
-                .await?;
+                .await;
+            cancel.signal = None;
+            let outcome = outcome?;
             match outcome {
-                CreateOutcome::Ready(sandbox) => return Ok((sandbox, true)),
-                CreateOutcome::Replay(sandbox) => return Ok((sandbox, false)),
+                CreateOutcome::Ready(..) | CreateOutcome::Replay(_) => return Ok(outcome),
                 CreateOutcome::Pending(id) => {
                     if let Some(sandbox) = self.wait_for_reservation(id, &mut events).await? {
-                        return Ok((sandbox, false));
+                        return Ok(CreateOutcome::Replay(sandbox));
                     }
                     // A failed create released its claim. Reserve again atomically.
                 }
@@ -139,7 +173,7 @@ impl AppState {
                     .run(move |runtime| runtime.reservation_result(id))
                     .await?
                 {
-                    Some(CreateOutcome::Ready(sandbox) | CreateOutcome::Replay(sandbox)) => {
+                    Some(CreateOutcome::Ready(sandbox, _) | CreateOutcome::Replay(sandbox)) => {
                         return Ok(Some(sandbox));
                     }
                     None => return Ok(None),
@@ -190,38 +224,77 @@ pub fn server_router(
     node: Option<NodeClient>,
     max_sandboxes: NonZeroU32,
 ) -> Result<Router, RuntimeError> {
+    let state = runtime_state(store, profiles, node, max_sandboxes)?;
+    Ok(v0_router(state, token))
+}
+
+fn runtime_state(
+    store: Store,
+    profiles: &[Profile],
+    node: Option<NodeClient>,
+    max_sandboxes: NonZeroU32,
+) -> Result<AppState, RuntimeError> {
     let state = AppState {
         runtime: Arc::new(Runtime::new(store, profiles, node, max_sandboxes)?),
         guests: Arc::new(GuestSlots::default()),
         mutations: Arc::new(tokio::sync::Semaphore::new(128)),
     };
     if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        let expiry_runtime = Arc::downgrade(&state.runtime);
+        handle.spawn(async move {
+            let mut ticks = tokio::time::interval(Duration::from_millis(250));
+            ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                ticks.tick().await;
+                let Some(runtime) = expiry_runtime.upgrade() else {
+                    break;
+                };
+                if runtime.has_hosted() {
+                    let _ = tokio::task::spawn_blocking(move || {
+                        runtime
+                            .expire_hosted()
+                            .map_err(|error| runtime.observe_store_error(error))
+                    })
+                    .await;
+                }
+            }
+        });
         let runtime = Arc::downgrade(&state.runtime);
         handle.spawn(async move {
             let mut sweeps = 0;
+            let mut ticks = tokio::time::interval(Duration::from_secs(5));
+            ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
-                tokio::time::sleep(Duration::from_secs(5)).await;
+                ticks.tick().await;
                 let Some(runtime) = runtime.upgrade() else {
                     break;
                 };
                 sweeps = (sweeps + 1) % 12;
                 match tokio::task::spawn_blocking(move || {
-                    if sweeps == 0 {
-                        runtime.purge_keys()?;
-                    }
-                    runtime.reconcile_node()
+                    runtime
+                        .maintain(sweeps == 0)
+                        .map_err(|error| runtime.observe_store_error(error))
                 })
                 .await
                 {
                     Ok(Ok(())) => {}
-                    Ok(Err(error)) => {
-                        tracing::error!(%error, "runtime maintenance failed")
-                    }
+                    Ok(Err(RuntimeError::StorageUnavailable)) => {}
+                    Ok(Err(error)) => tracing::error!(%error, "runtime maintenance failed"),
                     Err(error) => tracing::error!(%error, "runtime maintenance task failed"),
                 }
             }
         });
     }
+    Ok(state)
+}
+
+fn v0_router(state: AppState, token: RuntimeToken) -> Router {
+    let health = Router::new()
+        .route("/healthz", get(runtime_health))
+        .route("/v0/healthz", get(runtime_health))
+        .method_not_allowed_fallback(method_not_allowed)
+        .fallback(not_found)
+        .with_state(state.clone());
     let api = Router::new()
         .route("/v0/sandboxes", post(create_sandbox).get(list_sandboxes))
         .route("/v0/sandboxes/create-and-exec", post(create_and_exec))
@@ -247,9 +320,21 @@ pub fn server_router(
         .method_not_allowed_fallback(method_not_allowed)
         .route_layer(middleware::from_fn_with_state(token, auth::require_bearer))
         .with_state(state);
-    Ok(health_router()
+    health
         .merge(api)
-        .layer(middleware::from_fn(http_timing::measure)))
+        .layer(middleware::from_fn(http_timing::measure))
+}
+
+async fn runtime_health(State(state): State<AppState>) -> (StatusCode, Json<Health>) {
+    if state.runtime.storage_unavailable() {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(Health {
+                status: HealthStatus::StorageUnavailable,
+            }),
+        );
+    }
+    (StatusCode::OK, health().await)
 }
 
 async fn health() -> Json<Health> {
@@ -279,10 +364,13 @@ async fn create_sandbox(
     let handler = Instant::now();
     let Json(request) = request.map_err(|_| HttpError::bad_request("invalid create payload"))?;
     let key = idempotency_key(&headers)?;
-    let (sandbox, _) = state.create(request, key).await?;
+    let (sandbox, _publication) = publication(state.clone().create(request, key).await?);
     let id = sandbox.id;
     let serialize = Instant::now();
     let response = (StatusCode::CREATED, Json(sandbox)).into_response();
+    state
+        .run(move |runtime| runtime.publish_sandbox(id))
+        .await?;
     Ok(timing.response(id, "create", handler, serialize, response))
 }
 
@@ -297,10 +385,10 @@ async fn create_and_exec(
         request.map_err(|_| HttpError::bad_request("invalid create-and-exec payload"))?;
     let key = idempotency_key(&headers)?;
     validate_exec(&request.exec)?;
-    let (sandbox, fresh) = state.clone().create(request.sandbox, key).await?;
+    let (sandbox, publication) = publication(state.clone().create(request.sandbox, key).await?);
     let id = sandbox.id;
-    let exec = if fresh {
-        match run_exec(state, id, request.exec).await {
+    let exec = if publication.is_some() {
+        match run_exec(state.clone(), id, request.exec).await {
             Ok(result) => InitialExec::Completed { result },
             Err(error) => InitialExec::Failed {
                 error: error.api_error(),
@@ -315,7 +403,18 @@ async fn create_and_exec(
         Json(CreateAndExecResult { sandbox, exec }),
     )
         .into_response();
+    state
+        .run(move |runtime| runtime.publish_sandbox(id))
+        .await?;
     Ok(timing.response(id, "create_and_exec", handler, serialize, response))
+}
+
+fn publication(outcome: CreateOutcome) -> (Sandbox, Option<Arc<std::sync::Mutex<()>>>) {
+    match outcome {
+        CreateOutcome::Ready(sandbox, lease) => (sandbox, Some(lease)),
+        CreateOutcome::Replay(sandbox) => (sandbox, None),
+        CreateOutcome::Pending(_) => unreachable!("create resolves pending reservations"),
+    }
 }
 
 fn idempotency_key(headers: &HeaderMap) -> Result<Option<String>, HttpError> {
@@ -335,9 +434,7 @@ fn idempotency_key(headers: &HeaderMap) -> Result<Option<String>, HttpError> {
 }
 
 async fn list_sandboxes(State(state): State<AppState>) -> Result<Json<List<Sandbox>>, HttpError> {
-    let items = state
-        .run(|runtime| Ok(runtime.read_store()?.sandboxes()?))
-        .await?;
+    let items = state.run(Runtime::list).await?;
     Ok(Json(List { items }))
 }
 

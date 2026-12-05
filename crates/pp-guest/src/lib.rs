@@ -31,6 +31,13 @@ pub enum Request {
         path: String,
         data: FileData,
     },
+    ReadHostedFile {
+        path: String,
+    },
+    WriteHostedFile {
+        path: String,
+        data: FileData,
+    },
     SetClock {
         unix_ns: u64,
     },
@@ -50,6 +57,14 @@ pub enum Request {
     ConfirmClone {
         machine_id: String,
     },
+}
+
+pub fn valid_hosted_file_path(path: &str) -> bool {
+    path.starts_with('/')
+        && !path.ends_with('/')
+        && path.len() < 4096
+        && !path.contains('\0')
+        && !path.split('/').any(|part| matches!(part, "." | ".."))
 }
 
 impl Request {

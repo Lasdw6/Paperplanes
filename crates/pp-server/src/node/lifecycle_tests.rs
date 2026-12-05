@@ -393,7 +393,7 @@ async fn timed_out_warm_create_is_joined_before_capacity_is_released() {
                 if machines.is_empty() && untracked_jails.is_empty()
         ));
         assert!(fs::read_dir(artifacts.path()).unwrap().next().is_none());
-        let Ok(CreateOutcome::Ready(replacement)) =
+        let Ok(CreateOutcome::Ready(replacement, _)) =
             runtime.create(&request, None, Instant::now(), Instant::now())
         else {
             panic!("capacity was not returned");
@@ -464,7 +464,7 @@ async fn check_expired_create(started_before_cleanup: bool) {
                 .is_empty()
         );
         assert!(fs::read_dir(artifacts.path()).unwrap().next().is_none());
-        let Ok(CreateOutcome::Ready(replacement)) =
+        let Ok(CreateOutcome::Ready(replacement, _)) =
             runtime.create(&request, None, Instant::now(), Instant::now())
         else {
             panic!("expired launch did not return capacity");
@@ -517,7 +517,7 @@ async fn failed_warm_template_cleanup_keeps_the_public_reservation_until_it_is_r
         runtime.reconcile_node().unwrap();
         assert!(!template.exists());
         assert!(runtime.store().unwrap().pending_sandboxes().unwrap().is_empty());
-        let Ok(CreateOutcome::Ready(replacement)) =
+        let Ok(CreateOutcome::Ready(replacement, _)) =
             runtime.create(&request, None, Instant::now(), Instant::now()) else {
                 panic!("reaping the template did not return capacity");
         };
@@ -582,6 +582,50 @@ async fn persistent_cleanup_failure_keeps_its_reservation_and_other_recovery_con
         );
         assert!(artifacts.path().join(failed.to_string()).exists());
         assert!(!artifacts.path().join(healthy.to_string()).exists());
+    })
+    .await
+    .unwrap();
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reconciliation_preserves_owned_creates_and_keyed_replays() {
+    let artifacts = tempfile::tempdir().unwrap();
+    let (address, server) = serve_fixture(TestVmm::new(artifacts.path().to_owned())).await;
+    spawn_blocking(move || {
+        let profile = pp_profile::built_in_profiles().unwrap().remove(0);
+        let request = CreateSandbox {
+            profile_id: profile.id.clone(),
+            labels: Default::default(),
+        };
+        let runtime = Runtime::new(
+            Store::in_memory("unpublished").unwrap(),
+            &[profile],
+            Some(client(address)),
+            NonZeroU32::MIN,
+        )
+        .unwrap();
+        let create = |key| runtime.create(&request, key, Instant::now(), Instant::now()).unwrap();
+
+        let CreateOutcome::Ready(first, lease) = create(None) else {
+            panic!("expected a fresh create");
+        };
+        runtime.reconcile_node().unwrap();
+        assert!(artifacts.path().join(first.id.to_string()).is_dir());
+        drop(lease);
+        runtime.reconcile_node().unwrap();
+        assert!(!artifacts.path().join(first.id.to_string()).exists());
+        assert!(runtime.reservation_result(first.id).unwrap().is_none());
+
+        let CreateOutcome::Ready(keyed, lease) = create(Some("retry")) else {
+            panic!("expected a fresh keyed create");
+        };
+        drop(lease);
+        runtime.reconcile_node().unwrap();
+        assert!(matches!(create(Some("retry")), CreateOutcome::Replay(sandbox) if sandbox.id == keyed.id));
+        runtime.publish_sandbox(keyed.id).unwrap();
+        runtime.reconcile_node().unwrap();
+        assert_eq!(runtime.read_store().unwrap().published_sandboxes().unwrap(), [keyed]);
     })
     .await
     .unwrap();

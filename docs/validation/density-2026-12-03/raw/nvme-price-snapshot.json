@@ -1,0 +1,60 @@
+{
+  "compute_sp_no_upfront_offerings": {
+    "1": "e9f4da60-99bf-4336-8a6f-bf5cb5b520e6",
+    "3": "943c087b-5a13-457c-bf73-f794e776ed3f"
+  },
+  "date": "2026-12-04",
+  "gp3": {
+    "gib_month": {
+      "sku": "M6UGCCQ3CDJQAA37",
+      "usd": 0.08
+    },
+    "iops_month": {
+      "sku": "M7SNV383JPWT8MVX",
+      "usd": 0.005
+    },
+    "mibps_month": {
+      "sku": "KZJJ34U6VU5DJ9CM",
+      "usd": 0.04
+    }
+  },
+  "instances": {
+    "c5d.metal": {
+      "compute_sp_1y": 3.342,
+      "compute_sp_3y": 2.225,
+      "on_demand": 4.608,
+      "sku": "RMEXS26VXNREG46P",
+      "spot_advisor": "15-20%",
+      "spot_max": 1.1484,
+      "spot_median": 0.9085,
+      "spot_zone_hours": {
+        "us-east-2a": 720.0,
+        "us-east-2b": 720.0,
+        "us-east-2c": 720.0
+      }
+    },
+    "m5d.metal": {
+      "compute_sp_1y": 3.972,
+      "compute_sp_3y": 2.73,
+      "on_demand": 5.424,
+      "sku": "DU4PGFNABH466WST",
+      "spot_advisor": "10-15%",
+      "spot_max": 1.2987,
+      "spot_median": 1.0041,
+      "spot_zone_hours": {
+        "us-east-2a": 720.0,
+        "us-east-2b": 720.0,
+        "us-east-2c": 720.0
+      }
+    },
+    "t3.medium": {
+      "compute_sp_1y": 0.03,
+      "compute_sp_3y": 0.0206,
+      "on_demand": 0.0416,
+      "sku": "YR3MEJZD3USM8NC3"
+    }
+  },
+  "region": "us-east-2",
+  "spot_end": "2026-12-04T10:53:06+00:00",
+  "spot_start": "2026-11-04T10:53:06+00:00"
+}

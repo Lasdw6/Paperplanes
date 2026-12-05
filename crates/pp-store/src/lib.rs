@@ -1,5 +1,12 @@
 //! SQLite persistence for the self-hosted runtime.
 
+mod hosted;
+mod hosted_data;
+pub use hosted::{
+    HostedAdmission, HostedLeaseChange, HostedLimits, HostedMutation, HostedReceipt, HostedRecord,
+};
+pub use hosted_data::{JournalUpdate, NonceUse, ProofUse};
+
 use pp_api::{
     CapacityDetails, CapacityScope, Node, NodeState, ProfileInfo, Sandbox, SandboxState, Template,
 };
@@ -15,9 +22,9 @@ use std::time::{Duration, Instant};
 use thiserror::Error;
 use uuid::Uuid;
 
-const SCHEMA_VERSION: u32 = 2;
+const SCHEMA_VERSION: u32 = 8;
 const IDEMPOTENCY_TTL_MS: u64 = 24 * 60 * 60 * 1_000;
-const SANDBOX_COLUMNS: &str = "id, profile_id, template_id, node_id, state, labels, created_at_ms";
+const SANDBOX_COLUMNS: &str = "id, profile_id, template_id, node_id,     CASE WHEN dead = 1 THEN 'dead' ELSE state END, labels, created_at_ms";
 const BUSY_TIMEOUT: Duration = Duration::from_secs(3);
 
 #[derive(Debug, Error)]
@@ -42,6 +49,24 @@ pub enum StoreError {
     SandboxMissing(Uuid),
     #[error("sandbox capacity reached")]
     Capacity(CapacityDetails),
+}
+
+impl StoreError {
+    pub fn storage_unavailable(&self) -> bool {
+        use rusqlite::ErrorCode;
+
+        matches!(self, Self::Io(_))
+            || matches!(
+                self,
+                Self::Sqlite(rusqlite::Error::SqliteFailure(error, _))
+                    if matches!(
+                        error.code,
+                        ErrorCode::SystemIoFailure | ErrorCode::ReadOnly | ErrorCode::DiskFull
+                            | ErrorCode::CannotOpen | ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase
+                            | ErrorCode::FileLockingProtocolFailed | ErrorCode::PermissionDenied
+                    )
+            )
+    }
 }
 
 pub enum Reservation {
@@ -103,22 +128,64 @@ pub struct Store {
 
 struct DatabaseFile {
     path: PathBuf,
-    _lock: File,
+    lock: File,
+    lock_path: PathBuf,
+    db_metadata: std::fs::Metadata,
+}
+
+impl DatabaseFile {
+    fn verify_identity(&self) -> Result<(), StoreError> {
+        let current = std::fs::metadata(&self.lock_path)?;
+        let held = self.lock.metadata()?;
+        let current_db = std::fs::metadata(&self.path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if (current.dev(), current.ino()) != (held.dev(), held.ino()) {
+                return Err(std::io::Error::other("SQLite state lock has been replaced").into());
+            }
+            if (current_db.dev(), current_db.ino())
+                != (self.db_metadata.dev(), self.db_metadata.ino())
+            {
+                return Err(
+                    std::io::Error::other("SQLite state database has been replaced").into(),
+                );
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = (current, held, current_db, &self.db_metadata);
+        Ok(())
+    }
 }
 
 impl Store {
     pub fn open(path: &Path, account_id: &str) -> Result<Self, StoreError> {
+        let path = std::path::absolute(path)?;
         let mut lock_path = path.as_os_str().to_os_string();
         lock_path.push(".lock");
+        let lock_path = PathBuf::from(lock_path);
         let lock = OpenOptions::new()
             .create(true)
             .truncate(false)
             .read(true)
             .write(true)
-            .open(lock_path)?;
+            .open(&lock_path)?;
         lock.try_lock().map_err(StoreError::Locked)?;
-        let path = std::path::absolute(path)?;
         let db = Connection::open(&path)?;
+        Self::configure_writer(&db)?;
+        Self::initialize(
+            db,
+            account_id,
+            Some(Arc::new(DatabaseFile {
+                db_metadata: std::fs::metadata(&path)?,
+                path,
+                lock,
+                lock_path,
+            })),
+        )
+    }
+
+    fn configure_writer(db: &Connection) -> Result<(), StoreError> {
         db.busy_timeout(BUSY_TIMEOUT)?;
         let journal: String =
             db.pragma_update_and_check(None, "journal_mode", "WAL", |row| row.get(0))?;
@@ -127,11 +194,33 @@ impl Store {
         }
         // A committed claim or readiness update must survive a host crash.
         db.pragma_update(None, "synchronous", "FULL")?;
-        Self::initialize(
-            db,
-            account_id,
-            Some(Arc::new(DatabaseFile { path, _lock: lock })),
-        )
+        Ok(())
+    }
+
+    /// Force a FULL-synchronous WAL commit even when there are no rows to update.
+    pub fn probe_write(&self) -> Result<(), StoreError> {
+        self.db
+            .pragma_update(None, "user_version", SCHEMA_VERSION)?;
+        Ok(())
+    }
+
+    /// Reopen after an I/O error without releasing the exclusive server lock or
+    /// creating a database if the state volume is missing.
+    pub fn reopen_writer(&self) -> Result<Option<Self>, StoreError> {
+        let Some(file) = &self.file else {
+            return Ok(None);
+        };
+        file.verify_identity()?;
+        let db = Connection::open_with_flags(&file.path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        let version = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        if version != SCHEMA_VERSION {
+            return Err(StoreError::UnsupportedVersion(version));
+        }
+        Self::configure_writer(&db)?;
+        let reopened = Self::initialize(db, &self.account_id, Some(Arc::clone(file)))?;
+        file.verify_identity()?;
+        reopened.probe_write()?;
+        Ok(Some(reopened))
     }
 
     pub fn in_memory(account_id: &str) -> Result<Self, StoreError> {
@@ -146,12 +235,46 @@ impl Store {
         db.pragma_update(None, "foreign_keys", true)?;
         let version = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
         match version {
-            0 | 1 => {
+            0..=7 => {
                 let tx = db.transaction()?;
                 if version == 0 {
                     tx.execute_batch(include_str!("../migrations/0001_initial.sql"))?;
                 }
-                tx.execute_batch(include_str!("../migrations/0002_admission.sql"))?;
+                if version < 2 {
+                    tx.execute_batch(include_str!("../migrations/0002_admission.sql"))?;
+                }
+                if version < 3 {
+                    tx.execute_batch(include_str!("../migrations/0003_sandbox_death.sql"))?;
+                }
+                if version < 4 {
+                    tx.execute_batch(include_str!("../migrations/0004_create_publication.sql"))?;
+                }
+                if version < 5 {
+                    tx.execute_batch(include_str!("../migrations/0005_create_reclaim.sql"))?;
+                }
+                if version < 6 {
+                    tx.execute_batch(include_str!("../migrations/0006_hosted.sql"))?;
+                }
+                // Version 7 can contain either the lifecycle lease journal or the
+                // earlier data journal. Install whichever component is missing.
+                for (table, migration) in [
+                    (
+                        "hosted_lease_changes",
+                        include_str!("../migrations/0007_hosted_leases.sql"),
+                    ),
+                    (
+                        "hosted_data_pins",
+                        include_str!("../migrations/0008_hosted_data.sql"),
+                    ),
+                ] {
+                    let installed: bool = tx.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?1)",
+                        [table], |row| row.get(0),
+                    )?;
+                    if !installed {
+                        tx.execute_batch(migration)?;
+                    }
+                }
                 tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
                 tx.commit()?;
             }
@@ -170,7 +293,9 @@ impl Store {
         let Some(file) = &self.file else {
             return Ok(None);
         };
+        file.verify_identity()?;
         let db = Connection::open_with_flags(&file.path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        file.verify_identity()?;
         db.busy_timeout(BUSY_TIMEOUT)?;
         Ok(Some(Self {
             db,
@@ -320,17 +445,36 @@ impl Store {
         let mut results = Vec::new();
         for write in writes {
             let result = match write {
-                ReservationWrite::Reserve { request, key, max_per_node, max_sandboxes } => {
-                    match reserve(&tx, &self.account_id, &mut counts, request, key, max_per_node, max_sandboxes) {
+                ReservationWrite::Reserve {
+                    request,
+                    key,
+                    max_per_node,
+                    max_sandboxes,
+                } => {
+                    match reserve(
+                        &tx,
+                        &self.account_id,
+                        &mut counts,
+                        request,
+                        key,
+                        max_per_node,
+                        max_sandboxes,
+                    ) {
                         Ok(reservation) => Ok(ReservationWriteResult::Reserve(reservation)),
                         Err(error @ StoreError::Capacity(_)) => Err(error),
                         Err(error) => return Err(error),
                     }
                 }
                 ReservationWrite::Ready(id) => {
-                    if tx.prepare_cached(
-                        "UPDATE sandboxes SET ready = 1 WHERE account_id = ?1 AND id = ?2 AND ready = 0",
-                    )?.execute(params![self.account_id, id])? == 0 {
+                    if tx
+                        .prepare_cached(
+                            "UPDATE sandboxes SET ready = 1,
+                         unpublished_since_ms = CAST(unixepoch('subsec') * 1000 AS INTEGER)
+                         WHERE account_id = ?1 AND id = ?2 AND ready = 0",
+                        )?
+                        .execute(params![self.account_id, id])?
+                        == 0
+                    {
                         Err(StoreError::SandboxMissing(id))
                     } else {
                         Ok(ReservationWriteResult::Ready)
@@ -347,11 +491,11 @@ impl Store {
         })
     }
 
-    /// Reads a claim and its readiness, including completed claims later deleted.
+    /// Reads a claim and whether it can be replayed, including completed claims later deleted.
     pub fn reservation_result(&self, id: Uuid) -> Result<Option<(Sandbox, bool)>, StoreError> {
         self.find(
             &format!(
-                "SELECT {SANDBOX_COLUMNS}, ready FROM sandboxes WHERE account_id = ?1 AND id = ?2"
+                "SELECT {SANDBOX_COLUMNS}, ready AND NOT reclaiming FROM sandboxes WHERE account_id = ?1 AND id = ?2"
             ),
             id,
             |row| Ok((sandbox_row(row)?, row.get(7)?)),
@@ -362,6 +506,53 @@ impl Store {
         self.update_sandbox(
             id,
             "DELETE FROM sandboxes WHERE account_id = ?1 AND id = ?2 AND ready = 0",
+            params![self.account_id, id],
+        )
+    }
+
+    pub fn publish_sandbox(&self, id: Uuid) -> Result<(), StoreError> {
+        self.update_sandbox(
+            id,
+            "UPDATE sandboxes SET unpublished_since_ms = NULL
+             WHERE account_id = ?1 AND id = ?2 AND ready = 1 AND reclaiming = 0",
+            params![self.account_id, id],
+        )
+    }
+
+    pub fn unpublished_sandboxes(
+        &self,
+        node: &str,
+        cutoff_ms: i64,
+    ) -> Result<Vec<Sandbox>, StoreError> {
+        self.db
+            .prepare_cached(&format!(
+                "SELECT {SANDBOX_COLUMNS} FROM sandboxes WHERE account_id = ?1 AND node_id = ?2
+             AND unpublished_since_ms IS NOT NULL AND deleted = 0 AND dead = 0
+             AND (reclaiming = 1 OR idempotency_key IS NULL OR unpublished_since_ms <= ?3)"
+            ))?
+            .query_map(params![self.account_id, node, cutoff_ms], sandbox_row)?
+            .collect::<Result<_, _>>()
+            .map_err(StoreError::from)
+    }
+
+    pub fn begin_reclaim_unpublished(&self, id: Uuid, cutoff_ms: i64) -> Result<bool, StoreError> {
+        Ok(self
+            .db
+            .prepare_cached(
+                "UPDATE sandboxes SET reclaiming = 1
+             WHERE account_id = ?1 AND id = ?2 AND unpublished_since_ms IS NOT NULL
+               AND deleted = 0 AND dead = 0
+               AND (reclaiming = 1 OR idempotency_key IS NULL OR unpublished_since_ms <= ?3)",
+            )?
+            .execute(params![self.account_id, id, cutoff_ms])?
+            != 0)
+    }
+
+    pub fn cancel_unpublished(&self, id: Uuid) -> Result<(), StoreError> {
+        self.update_sandbox(
+            id,
+            "DELETE FROM sandboxes WHERE account_id = ?1 AND id = ?2
+             AND reclaiming = 1 AND deleted = 0 AND dead = 0",
             params![self.account_id, id],
         )
     }
@@ -382,7 +573,18 @@ impl Store {
         self.list(
             &format!(
                 "SELECT {SANDBOX_COLUMNS} FROM sandboxes
-                      WHERE account_id = ?1 AND deleted = 0 AND ready = 1 ORDER BY created_at_ms, id"
+                      WHERE account_id = ?1 AND deleted = 0 AND dead = 0 AND ready = 1 AND reclaiming = 0 ORDER BY created_at_ms, id"
+            ),
+            sandbox_row,
+        )
+    }
+
+    pub fn published_sandboxes(&self) -> Result<Vec<Sandbox>, StoreError> {
+        self.list(
+            &format!(
+                "SELECT {SANDBOX_COLUMNS} FROM sandboxes
+                 WHERE account_id = ?1 AND deleted = 0 AND dead = 0 AND ready = 1
+                   AND unpublished_since_ms IS NULL ORDER BY created_at_ms, id"
             ),
             sandbox_row,
         )
@@ -393,18 +595,40 @@ impl Store {
         self.find(
             &format!(
                 "SELECT {SANDBOX_COLUMNS}, deleted FROM sandboxes
-                      WHERE account_id = ?1 AND id = ?2 AND ready = 1"
+                      WHERE account_id = ?1 AND id = ?2 AND ready = 1 AND reclaiming = 0"
             ),
             id,
             |row| Ok((sandbox_row(row)?, row.get(7)?)),
         )
     }
 
+    pub fn sandbox_is_hosted(&self, id: Uuid) -> Result<bool, StoreError> {
+        Ok(self.db.prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM hosted_sandboxes WHERE sandbox_id = ?2 AND runtime_account_id = ?1)",
+        )?.query_row(params![self.account_id, id], |row| row.get(0))?)
+    }
+
+    pub fn standalone_guest_sandbox(&self, id: Uuid) -> Result<Option<Sandbox>, StoreError> {
+        self.find(&format!("SELECT {SANDBOX_COLUMNS} FROM sandboxes
+            WHERE account_id = ?1 AND id = ?2 AND ready = 1 AND reclaiming = 0 AND deleted = 0
+              AND NOT EXISTS (SELECT 1 FROM hosted_sandboxes WHERE runtime_account_id = ?1 AND sandbox_id = ?2)"),
+            id, sandbox_row)
+    }
+
     pub fn update_sandbox_state(&self, id: Uuid, state: SandboxState) -> Result<(), StoreError> {
         self.update_sandbox(
             id,
-            "UPDATE sandboxes SET state = ?3 WHERE account_id = ?1 AND id = ?2 AND deleted = 0",
+            "UPDATE sandboxes SET state = ?3 WHERE account_id = ?1 AND id = ?2 AND deleted = 0 AND dead = 0",
             params![self.account_id, id, sandbox_state_name(state)],
+        )
+    }
+
+    pub fn mark_sandbox_dead(&self, id: Uuid) -> Result<(), StoreError> {
+        self.update_sandbox(
+            id,
+            "UPDATE sandboxes SET dead = 1
+             WHERE account_id = ?1 AND id = ?2 AND deleted = 0 AND ready = 1",
+            params![self.account_id, id],
         )
     }
 
@@ -473,7 +697,7 @@ fn reserve<'a>(
     let total = match &mut counts.total {
         Some(total) => total,
         slot @ None => slot.insert(
-            db.prepare_cached("SELECT count(*) FROM sandboxes WHERE deleted = 0")?
+            db.prepare_cached("SELECT count(*) FROM sandboxes WHERE deleted = 0 AND dead = 0")?
                 .query_row([], |row| row.get(0))?,
         ),
     };
@@ -493,7 +717,7 @@ fn reserve<'a>(
         std::collections::hash_map::Entry::Vacant(entry) => entry.insert(
             db.prepare_cached(
                 "SELECT count(*) FROM sandboxes
-             WHERE deleted = 0 AND account_id = ?1 AND node_id = ?2 AND profile_id = ?3",
+             WHERE deleted = 0 AND dead = 0 AND account_id = ?1 AND node_id = ?2 AND profile_id = ?3",
             )?
             .query_row(
                 params![account_id, sandbox.node_id, sandbox.profile_id],
@@ -544,9 +768,9 @@ fn idempotent_reservation(
     key: &str,
 ) -> Result<Option<ExistingReservation>, StoreError> {
     let previous = db
-        .prepare_cached(concat!(
-            "SELECT id, profile_id, template_id, node_id, state, labels, created_at_ms, ready ",
-            "FROM sandboxes WHERE account_id = ?1 AND idempotency_key = ?2 AND created_at_ms > ?3"
+        .prepare_cached(&format!(
+            "SELECT {SANDBOX_COLUMNS}, ready AND NOT reclaiming FROM sandboxes
+             WHERE account_id = ?1 AND idempotency_key = ?2 AND created_at_ms > ?3"
         ))?
         .query_row(params![account_id, key, request.key_cutoff()], |row| {
             Ok((sandbox_row(row)?, row.get::<_, bool>(7)?))
@@ -558,7 +782,9 @@ fn idempotent_reservation(
         {
             return ExistingReservation::KeyConflict;
         }
-        original.state = SandboxState::Running;
+        if original.state != SandboxState::Dead {
+            original.state = SandboxState::Running;
+        }
         if ready {
             ExistingReservation::Replay(original)
         } else {
@@ -585,6 +811,7 @@ fn sandbox_state_name(state: SandboxState) -> &'static str {
     match state {
         SandboxState::Running => "running",
         SandboxState::Paused => "paused",
+        SandboxState::Dead => "dead",
     }
 }
 
@@ -592,6 +819,7 @@ fn sandbox_row(row: &Row<'_>) -> rusqlite::Result<Sandbox> {
     let state = match row.get_ref(4)?.as_str()? {
         "running" => SandboxState::Running,
         "paused" => SandboxState::Paused,
+        "dead" => SandboxState::Dead,
         _ => return Err(rusqlite::Error::InvalidQuery),
     };
     let timestamp: i64 = row.get(6)?;
@@ -636,6 +864,43 @@ fn node_row(row: &Row<'_>) -> rusqlite::Result<Node> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn write_probe_detects_a_read_only_connection_and_reopens_under_the_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.sqlite3");
+        let store = Store::open(&path, "write-probe").unwrap();
+        store.db.pragma_update(None, "query_only", true).unwrap();
+        assert!(store.probe_write().unwrap_err().storage_unavailable());
+        let reopened = store.reopen_writer().unwrap().unwrap();
+        reopened.probe_write().unwrap();
+        assert!(matches!(
+            Store::open(&path, "other"),
+            Err(StoreError::Locked(_))
+        ));
+        assert!(
+            !StoreError::from(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+                None
+            ))
+            .storage_unavailable()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn writer_recovery_rejects_a_replaced_database_even_when_the_lock_is_held() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.sqlite3");
+        let replacement = dir.path().join("replacement.sqlite3");
+        let store = Store::open(&path, "state").unwrap();
+        drop(Store::open(&replacement, "state").unwrap());
+        std::fs::rename(&replacement, &path).unwrap();
+        let Err(error) = store.reopen_writer() else {
+            panic!("recovery opened a database that replaced the locked state");
+        };
+        assert!(error.to_string().contains("database has been replaced"));
+    }
 
     #[test]
     fn catalog_accepts_profiles_registered_with_legacy_admission_fields() {
@@ -733,6 +998,97 @@ mod tests {
             Ok(ReservationWriteResult::Reserve(Reservation::New)),
             Ok(ReservationWriteResult::Reserve(Reservation::Existing(ExistingReservation::Pending(id)))),
         ] if *id == new.id));
+    }
+
+    #[test]
+    fn reclamation_fences_replay_across_restarts_and_keys_are_account_scoped() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.sqlite3");
+        let profiles = pp_profile::built_in_profiles().unwrap();
+        let node = Node {
+            id: "node".into(),
+            protocol_version: pp_api::NODE_PROTOCOL_VERSION.into(),
+            state: NodeState::Ready,
+        };
+        let sandbox = Sandbox {
+            id: Uuid::new_v4(),
+            profile_id: "agent".into(),
+            template_id: "agent".into(),
+            node_id: node.id.clone(),
+            state: SandboxState::Running,
+            labels: Default::default(),
+            created_at_ms: IDEMPOTENCY_TTL_MS,
+        };
+        let prepared = PreparedReservation::new(&sandbox).unwrap();
+        let mut original = Store::open(&path, "original").unwrap();
+        original.register_catalog(&profiles, &node).unwrap();
+        original
+            .reserve_sandbox(&prepared, Some("shared-key"), 1, 2)
+            .unwrap();
+        original
+            .write_reservations([ReservationWrite::Ready(sandbox.id)])
+            .unwrap();
+        assert!(!original.begin_reclaim_unpublished(sandbox.id, 0).unwrap());
+        assert!(
+            matches!(original.idempotent_reservation(&prepared, "shared-key").unwrap(),
+                Some(ExistingReservation::Replay(replay)) if replay.id == sandbox.id
+            )
+        );
+        assert!(
+            original
+                .begin_reclaim_unpublished(sandbox.id, i64::MAX)
+                .unwrap()
+        );
+        drop(original);
+
+        // The other account can use the same key without seeing this claim.
+        let mut other = Store::open(&path, "other").unwrap();
+        other.register_catalog(&profiles, &node).unwrap();
+        assert!(
+            other
+                .idempotent_reservation(&prepared, "shared-key")
+                .unwrap()
+                .is_none()
+        );
+        let retry = PreparedReservation::new(&Sandbox {
+            id: Uuid::new_v4(),
+            ..sandbox.clone()
+        })
+        .unwrap();
+        assert!(matches!(
+            other
+                .reserve_sandbox(&retry, Some("shared-key"), 1, 2)
+                .unwrap(),
+            Reservation::New
+        ));
+        drop(other);
+
+        let original = Store::open(&path, "original").unwrap();
+        assert!(original.sandbox(sandbox.id).unwrap().is_none());
+        assert!(matches!(
+            original.publish_sandbox(sandbox.id),
+            Err(StoreError::SandboxMissing(_))
+        ));
+        assert!(
+            matches!(original.idempotent_reservation(&prepared, "shared-key").unwrap(),
+                Some(ExistingReservation::Pending(id)) if id == sandbox.id
+            )
+        );
+        assert_eq!(
+            original.reservation_result(sandbox.id).unwrap(),
+            Some((sandbox.clone(), false))
+        );
+        assert_eq!(
+            original.unpublished_sandboxes(&node.id, 0).unwrap(),
+            vec![sandbox.clone()]
+        );
+        original.cancel_unpublished(sandbox.id).unwrap();
+        assert!(
+            original
+                .idempotent_reservation(&prepared, "shared-key")
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]

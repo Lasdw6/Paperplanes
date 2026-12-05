@@ -1,6 +1,6 @@
 use crate::{
-    Capabilities, MachineConfig, PreparedImage, SNAPSHOT_FORMAT_VERSION, Snapshot,
-    SnapshotMetadata, Vmm, VmmError,
+    Capabilities, LeaseStatus, MachineConfig, PreparedImage, SNAPSHOT_FORMAT_VERSION, Snapshot,
+    SnapshotMetadata, VmLease, Vmm, VmmError, unix_millis,
 };
 use pp_profile::Guest;
 use std::{
@@ -27,6 +27,7 @@ pub struct FakeVmm {
 struct State {
     machines: HashMap<Uuid, VmState>,
     snapshots: HashSet<Uuid>,
+    leases: HashMap<Uuid, (VmLease, u64)>,
 }
 
 impl State {
@@ -173,11 +174,76 @@ impl Vmm for FakeVmm {
         )
     }
 
+    fn install_hosted_lease(
+        &self,
+        id: Uuid,
+        seconds: u32,
+        maximum_seconds: u32,
+    ) -> Result<u64, VmmError> {
+        let mut state = self.state()?;
+        let ready_at_ms = unix_millis()?;
+        if seconds == 0
+            || seconds > maximum_seconds
+            || state.machines.get(&id) != Some(&VmState::Running)
+            || state.leases.contains_key(&id)
+        {
+            return Err(VmmError::InvalidState {
+                id,
+                operation: "install initial lease",
+            });
+        }
+        let lease = VmLease {
+            revision: 1,
+            expires_at_ms: ready_at_ms + u64::from(seconds) * 1000,
+        };
+        state
+            .leases
+            .insert(id, (lease, ready_at_ms + u64::from(maximum_seconds) * 1000));
+        Ok(ready_at_ms)
+    }
+
+    fn set_hosted_lease(&self, id: Uuid, lease: VmLease) -> Result<bool, VmmError> {
+        let mut state = self.state()?;
+        let now = unix_millis()?;
+        let Some((current, maximum)) = state.leases.get_mut(&id) else {
+            return Ok(false);
+        };
+        if lease == *current {
+            return Ok(true);
+        }
+        if lease.expires_at_ms <= now
+            || lease.expires_at_ms > *maximum
+            || current.revision >= lease.revision
+            || current.expires_at_ms <= now
+        {
+            return Ok(false);
+        }
+        *current = lease;
+        Ok(true)
+    }
+
+    fn hosted_lease_status(&self, id: Uuid) -> Result<LeaseStatus, VmmError> {
+        Ok(if self.state()?.machines.contains_key(&id) {
+            LeaseStatus::Live
+        } else {
+            LeaseStatus::Missing
+        })
+    }
+
+    fn retire(&self, id: Uuid) -> Result<(), VmmError> {
+        match self.stop(id) {
+            Ok(()) => self.destroy(id),
+            Err(VmmError::NotFound(_)) => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
+
     fn destroy(&self, id: Uuid) -> Result<(), VmmError> {
         let mut state = self.state()?;
         match state.machines.get(&id) {
             Some(VmState::Created | VmState::Stopped) => {
                 state.machines.remove(&id);
+                state.leases.remove(&id);
                 Ok(())
             }
             Some(_) => Err(VmmError::InvalidState {

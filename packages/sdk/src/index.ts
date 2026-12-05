@@ -1,0 +1,442 @@
+import { randomUUID } from 'node:crypto';
+import { setTimeout as delay } from 'node:timers/promises';
+import type { Response } from 'undici';
+import { CreateHandle, CreateRecoveryError } from './create.js';
+import { DpopKey } from './dpop.js';
+import { decodeError, diagnostic, PaperplanesError, safeErrorId, type ErrorDetail, type Redactions } from './errors.js';
+import {
+  MAX_RUNTIME_EXEC_BUDGET_MS, RuntimeSandbox, readCredential, validIdentifier, validSandboxId, type DataCredential, type RuntimeBinding,
+} from './runtime.js';
+import { Transport, canonicalOrigin, retryAfterMs, type CertificateAuthority } from './transport.js';
+import type {
+  CreateSandbox, CursorQuery, DataOperation, Page, Profile, RequestOptions,
+  Sandbox, SandboxPatch, SandboxQuery, SandboxVersion,
+} from './types.js';
+
+export { CreateHandle, CreateRecoveryError, DpopKey, PaperplanesError, RuntimeSandbox };
+export type { CreateHandleState } from './create.js';
+export type { RuntimeBinding, CertificateAuthority };
+export type { ControlErrorCode, DataErrorCode, ErrorCode, ErrorDetail, ErrorDetails, TransportDiagnostic } from './errors.js';
+export type * from './types.js';
+
+export interface PaperplanesClientOptions {
+  apiKey: string;
+  baseUrl?: string;
+  /** Allow a loopback HTTP control endpoint in local tests. */
+  allowInsecureLoopback?: boolean;
+  ca?: CertificateAuthority;
+  /** Exact customer-verified HTTPS origins. Required for direct data access. */
+  runtimeOrigins?: Readonly<Record<string, { ca?: CertificateAuthority }>>;
+  /** Total lifecycle request and polling budget in milliseconds. Defaults to five minutes. */
+  timeoutMs?: number;
+}
+
+export interface CreateOptions extends RequestOptions {
+  idempotencyKey?: string;
+  /** Supply the same key when replaying a data-bound create from another process. */
+  key?: DpopKey;
+}
+
+export interface CreatedSandbox extends SandboxVersion {
+  runtime?: RuntimeSandbox;
+}
+
+export type PatchResult =
+  | ({ state: 'applied' } & SandboxVersion)
+  | { state: 'confirmed'; id: string };
+
+type PendingOperation = { id: string; state: 'pending' | 'reconciling' };
+type SuccessfulOperation = { id: string; state: 'succeeded'; resource_id: string };
+export type Operation = PendingOperation | SuccessfulOperation | { id: string; state: 'failed'; error: ErrorDetail };
+
+interface PollOptions {
+  wait?: number;
+  target?: string;
+  redactions?: Redactions;
+  onCapacityReleased?: () => void;
+}
+
+type ControlRequest = {
+  method?: string;
+  body?: string;
+  headers?: Record<string, string>;
+  key?: DpopKey;
+  signal: AbortSignal;
+  beforeSend?: () => void;
+};
+
+export class PaperplanesClient {
+  readonly #control: Transport;
+  readonly #baseUrl: URL;
+  readonly #apiKey: string;
+  readonly #accountLocator?: string;
+  readonly #timeoutMs: number;
+  readonly #allowedOrigins = new Map<string, { ca?: CertificateAuthority }>();
+  readonly #data = new Map<string, Transport>();
+  readonly #createAttempts = new Map<string, { preparedAt: number; key?: Promise<DpopKey> }>();
+  readonly #runtimes = new Map<string, RuntimeSandbox>();
+  #closed = false;
+
+  constructor(options: PaperplanesClientOptions) {
+    if (!options.apiKey || !/^[!-~]+$/.test(options.apiKey)) throw new TypeError('An account API key is required');
+    const base = (options.baseUrl ?? 'https://api.paperplanes.sh/v1').replace(/\/$/, '');
+    if (!base.endsWith('/v1')) throw new TypeError('The hosted API base URL must end in /v1');
+    const origin = canonicalOrigin(base.slice(0, -3), 'control', options.allowInsecureLoopback);
+    this.#baseUrl = new URL('/v1/', origin);
+    for (const [value, settings] of Object.entries(options.runtimeOrigins ?? {})) {
+      const runtimeOrigin = canonicalOrigin(value, 'data');
+      if (runtimeOrigin === origin) throw new TypeError('The runtime and control API require separate origins');
+      this.#allowedOrigins.set(runtimeOrigin, { ...settings });
+    }
+    this.#timeoutMs = options.timeoutMs ?? 300_000;
+    if (!Number.isSafeInteger(this.#timeoutMs) || this.#timeoutMs < 1 || this.#timeoutMs > 2_147_483_647) {
+      throw new RangeError('timeoutMs must be between 1 and 2147483647');
+    }
+    this.#apiKey = options.apiKey;
+    this.#accountLocator = /^pp_live_([A-Za-z0-9_-]+)\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/.exec(this.#apiKey)?.[1];
+    this.#control = new Transport(origin, 'control', options.ca);
+  }
+
+  async createSandbox(input: CreateSandbox, options: CreateOptions = {}): Promise<CreatedSandbox> {
+    return this.resumeCreate(await this.prepareCreate(input, options), options);
+  }
+
+  /** Prepare an immutable request and client binding before any network traffic. */
+  async prepareCreate(input: CreateSandbox, options: Omit<CreateOptions, 'signal'> = {}): Promise<CreateHandle> {
+    const idempotencyKey = options.idempotencyKey ?? randomUUID();
+    this.#validateCreate(idempotencyKey, input);
+    if (!this.#accountLocator) throw new TypeError('Create requires an account API key with an account locator');
+    // Capture caller-owned metadata and operations before generating the signer.
+    const request = JSON.parse(JSON.stringify(input)) as CreateSandbox;
+    const attempt = this.#createAttempts.get(idempotencyKey) ?? { preparedAt: Date.now() };
+    if (options.idempotencyKey !== undefined) this.#createAttempts.set(idempotencyKey, attempt);
+    let key: DpopKey | undefined;
+    if (request.access) {
+      attempt.key ??= options.key ? Promise.resolve(options.key) : DpopKey.generate();
+      key = await attempt.key;
+      if (options.key && key.thumbprint !== options.key.thumbprint) {
+        throw new TypeError('Create replay requires the original client key');
+      }
+    }
+    return new CreateHandle({
+      baseUrl: this.#baseUrl.href, accountLocator: this.#accountLocator, preparedAt: attempt.preparedAt,
+      idempotencyKey, request, key,
+    });
+  }
+
+  /** Retry an existing logical create with its original request and proof binding. */
+  async resumeCreate(handle: CreateHandle, options?: RequestOptions): Promise<CreatedSandbox> {
+    if (!(handle instanceof CreateHandle) || handle.baseUrl !== this.#baseUrl.href) {
+      throw new TypeError('The create handle belongs to a different control endpoint');
+    }
+    const { request: input, idempotencyKey, key, operationId, capacityReleased } = handle.snapshot();
+    const knownOperation = capacityReleased === true ? undefined : operationId;
+    const signal = this.#signal(options);
+    const redactions = [this.#apiKey, idempotencyKey];
+    let recovery = handle;
+    try {
+      this.#assertReplay(handle);
+      this.#validateCreate(idempotencyKey, input);
+      if (input.access && !key) throw this.#control.invalid('Create recovery requires the original DPoP key');
+      const body = JSON.stringify({ ...input, access: input.access && { ...input.access, key_thumbprint: key!.thumbprint } });
+      const request: ControlRequest = {
+        method: 'POST', body, headers: { 'Idempotency-Key': idempotencyKey }, key, signal,
+        beforeSend: () => this.#assertReplay(handle),
+      };
+      let operation: SuccessfulOperation | undefined;
+      const poll = (id: string, wait = 0) => this.#pollOperation(id, signal, {
+        wait, redactions,
+        onCapacityReleased: () => {
+          recovery = new CreateHandle({ ...recovery.snapshot(), capacityReleased: true });
+        },
+      });
+      if (knownOperation) operation = await poll(knownOperation);
+      let response = await this.#sendCreate(request, handle);
+      if (response.status === 202) {
+        const pending = await this.#pending(response);
+        if (knownOperation && knownOperation !== pending) {
+          throw this.#control.invalid('Create replay changed the operation ID', 202);
+        }
+        recovery = new CreateHandle({ ...handle.snapshot(), operationId: pending, capacityReleased: undefined });
+        operation = await poll(pending, retryAfterMs(response) ?? 1000);
+        response = await this.#sendCreate(request, handle);
+      }
+      const { sandbox: value, etag } = await this.#version<Sandbox & { data?: DataCredential & { origin: string } }>(
+        response, 201, redactions,
+      );
+      const { data, ...sandbox } = value;
+      if (!validSandboxId(sandbox.id) || (operation && operation.resource_id !== sandbox.id)) {
+        throw this.#control.invalid('Create returned an unexpected resource ID');
+      }
+      const runtime = key && data ? this.#connect(sandbox.id, data, key, sandbox.data_origin) : undefined;
+      if (key && !runtime) throw this.#control.invalid('Create omitted the requested runtime credential');
+      return { sandbox, etag, ...(runtime ? { runtime } : {}) };
+    } catch (error) {
+      const failure = error instanceof PaperplanesError ? error : new PaperplanesError(
+        'transport_error', 'Paperplanes could not confirm the create outcome',
+        { plane: 'control', transport: diagnostic(signal.aborted ? signal.reason : error) },
+      );
+      throw new CreateRecoveryError(recovery, failure);
+    }
+  }
+
+  async getSandbox(id: string, options?: RequestOptions): Promise<SandboxVersion> {
+    return this.#version(await this.#send(this.#sandboxPath(id), { signal: this.#signal(options) }), 200);
+  }
+
+  listSandboxes(query: SandboxQuery = {}, options?: RequestOptions): Promise<Page<Sandbox>> {
+    return this.#list('sandboxes', query, options);
+  }
+
+  listProfiles(query: CursorQuery = {}, options?: RequestOptions): Promise<Page<Profile>> {
+    return this.#list('profiles', query, options);
+  }
+
+  async getOperation(id: string, options?: RequestOptions): Promise<Operation> {
+    return this.#operation(await this.#send(this.#operationPath(id), { signal: this.#signal(options) }), id);
+  }
+
+  async patchSandbox(id: string, patch: SandboxPatch, options: RequestOptions & { etag: string }): Promise<PatchResult> {
+    if (!/^"[1-9][0-9]*"$/.test(options.etag)) throw new TypeError('A strong sandbox ETag is required');
+    const signal = this.#signal(options);
+    const response = await this.#send(this.#sandboxPath(id), {
+      method: 'PATCH', body: JSON.stringify(patch), headers: { 'If-Match': options.etag }, signal,
+    });
+    if (response.status === 202) {
+      await this.#poll(response, signal, id);
+      return { state: 'confirmed', id };
+    }
+    return { state: 'applied', ...await this.#version(response, 200) };
+  }
+
+  async deleteSandbox(id: string, options?: RequestOptions): Promise<void> {
+    const signal = this.#signal(options);
+    const response = await this.#send(this.#sandboxPath(id), { method: 'DELETE', signal });
+    if (response.status === 202) await this.#poll(response, signal, id);
+    else await this.#expect(response, 204);
+    this.#runtimes.delete(id);
+  }
+
+  async exchangeAccess(
+    id: string, key: DpopKey, operations: readonly DataOperation[], options?: RequestOptions,
+  ): Promise<RuntimeSandbox> {
+    if (!this.#allowedOrigins.size) throw new TypeError('Pin a runtime origin before requesting data access');
+    const response = await this.#send(`${this.#sandboxPath(id)}/access-tokens`, {
+      method: 'POST', key, body: JSON.stringify({ operations }), signal: this.#signal(options),
+    });
+    await this.#expect(response, 200);
+    return this.#connect(id, await this.#control.json<DataCredential & { origin: string }>(response), key);
+  }
+
+  /** Reopen an existing binding without sending a control-plane request. */
+  openRuntime(binding: RuntimeBinding): RuntimeSandbox {
+    this.#sandboxPath(binding.id);
+    if (!validIdentifier(binding.grantId)) throw new TypeError('Invalid continuation grant ID');
+    const transport = this.#runtimeTransport(binding.origin);
+    const origin = binding.origin.replace(/\/$/, '');
+    const runtime = new RuntimeSandbox({ ...binding, origin }, transport);
+    const previous = this.#runtimes.get(binding.id)?.getBinding();
+    if (previous && (previous.key.thumbprint !== binding.key.thumbprint ||
+        previous.origin !== origin || previous.grantId !== binding.grantId)) {
+      throw new TypeError('The sandbox already has a different runtime binding');
+    }
+    this.#runtimes.set(binding.id, runtime);
+    return runtime;
+  }
+
+  runtimeFor(id: string): RuntimeSandbox | undefined {
+    return this.#runtimes.get(id);
+  }
+
+  async close(): Promise<void> {
+    this.#closed = true;
+    await Promise.all([this.#control.close(), ...[...this.#data.values()].map(transport => transport.close())]);
+  }
+
+  #validateCreate(idempotencyKey: string, input: CreateSandbox): void {
+    if (!/^[!-~]{1,128}$/.test(idempotencyKey)) throw new TypeError('Invalid idempotency key');
+    if (input.access && !this.#allowedOrigins.size) throw new TypeError('Pin a runtime origin before requesting data access');
+  }
+
+  #assertReplay(handle: CreateHandle): void {
+    if (!this.#accountLocator || this.#accountLocator !== handle.accountLocator) {
+      throw new PaperplanesError('create_account_mismatch',
+        'This create handle belongs to a different or unknown account. Look up the operation or sandbox with the original account',
+        { plane: 'control' });
+    }
+    const now = Date.now();
+    if (!Number.isSafeInteger(handle.preparedAt) || handle.preparedAt > now || now >= handle.replayDeadline) {
+      throw new PaperplanesError('create_replay_expired',
+        'The guaranteed create replay window is unavailable. Look up the operation or sandbox instead of creating again',
+        { plane: 'control' });
+    }
+  }
+
+  #signal(options?: RequestOptions): AbortSignal {
+    const timeout = AbortSignal.timeout(this.#timeoutMs);
+    return options?.signal ? AbortSignal.any([timeout, options.signal]) : timeout;
+  }
+
+  #sandboxPath(id: string): string {
+    if (!validSandboxId(id)) throw new TypeError('Invalid sandbox ID');
+    return `sandboxes/${id}`;
+  }
+
+  #operationPath(id: string): string {
+    if (!validIdentifier(id)) throw this.#control.invalid('Invalid operation ID');
+    return `operations/${id}`;
+  }
+
+  async #list<T>(route: string, query: CursorQuery, options?: RequestOptions): Promise<Page<T>> {
+    const params = new URLSearchParams();
+    for (const [key, value] of Object.entries(query)) {
+      if (value !== undefined) params.set(key, String(value));
+    }
+    const response = await this.#send(`${route}?${params}`, { signal: this.#signal(options) });
+    await this.#expect(response, 200);
+    return this.#control.json<Page<T>>(response);
+  }
+
+  async #version<T extends Sandbox>(response: Response, expected: number, redactions?: Redactions): Promise<{ sandbox: T; etag: string }> {
+    await this.#expect(response, expected, redactions);
+    const etag = response.headers.get('etag');
+    if (!etag || !/^"[1-9][0-9]*"$/.test(etag)) {
+      await response.body?.cancel();
+      throw this.#control.invalid('Response is missing a strong sandbox ETag', response.status);
+    }
+    return { sandbox: await this.#control.json<T>(response), etag };
+  }
+
+  async #expect(response: Response, status: number, redactions: Redactions = [this.#apiKey]): Promise<void> {
+    if (response.status === status) return;
+    if (!response.ok) throw await this.#control.error(response, redactions);
+    await response.body?.cancel();
+    throw this.#control.invalid(`Expected HTTP ${status}`, response.status);
+  }
+
+  async #sendCreate(request: ControlRequest, handle: CreateHandle): Promise<Response> {
+    const send = () => {
+      this.#assertReplay(handle);
+      const replaySignal = AbortSignal.timeout(Math.max(0, handle.replayDeadline - Date.now()));
+      return this.#send('sandboxes', { ...request, signal: AbortSignal.any([request.signal, replaySignal]) });
+    };
+    try {
+      return await send();
+    } catch (error) {
+      this.#assertReplay(handle);
+      if (!(error instanceof PaperplanesError) || error.options.transport !== 'connection' || request.signal.aborted) throw error;
+      return send();
+    }
+  }
+
+  async #send(path: string, { method = 'GET', body, headers, key, signal, beforeSend }: ControlRequest): Promise<Response> {
+    if (this.#closed) throw new Error('Paperplanes client is closed');
+    const url = new URL(path, this.#baseUrl);
+    const send = async (nonce?: string) => {
+      const proof = key ? await key.proof(method, url.origin + url.pathname, undefined, nonce) : undefined;
+      beforeSend?.();
+      return this.#control.send(url, {
+        method, body, signal,
+        headers: {
+          ...headers,
+          Authorization: `Bearer ${this.#apiKey}`,
+          ...(body === undefined ? {} : { 'Content-Type': 'application/json' }),
+          ...(proof ? { DPoP: proof } : {}),
+        },
+      });
+    };
+    const response = await send();
+    const nonce = response.headers.get('dpop-nonce');
+    if (response.status !== 401 || !key || !nonce) return response;
+    const error = await this.#control.error(response, [this.#apiKey, headers?.['Idempotency-Key']]);
+    if (error.code !== 'use_dpop_nonce') throw error;
+    return send(nonce);
+  }
+
+  async #operation(response: Response, id: string, redactions: Redactions = [this.#apiKey]): Promise<Operation> {
+    await this.#expect(response, 200, redactions);
+    const operation = await this.#control.json<Operation>(response);
+    if (operation?.id !== id) throw this.#control.invalid('Unexpected operation response');
+    switch (operation.state) {
+      case 'failed':
+        return { id, state: 'failed', error: decodeError('control', operation.error, redactions) };
+      case 'pending':
+      case 'reconciling':
+        return { id, state: operation.state };
+      case 'succeeded':
+        if (validSandboxId(operation.resource_id)) return { id, state: 'succeeded', resource_id: operation.resource_id };
+    }
+    throw this.#control.invalid('Unexpected operation response');
+  }
+
+  async #pending(response: Response): Promise<string> {
+    const pending = await this.#control.json<PendingOperation>(response);
+    const path = this.#operationPath(pending?.id);
+    if (response.headers.get('location') !== `/v1/${path}` ||
+        (pending.state !== 'pending' && pending.state !== 'reconciling')) {
+      throw this.#control.invalid('Unexpected pending operation response', 202);
+    }
+    return pending.id;
+  }
+
+  async #poll(response: Response, signal: AbortSignal, target: string): Promise<SuccessfulOperation> {
+    return this.#pollOperation(await this.#pending(response), signal, { wait: retryAfterMs(response) ?? 1000, target });
+  }
+
+  async #pollOperation(
+    id: string, signal: AbortSignal, { wait = 0, target, redactions = [this.#apiKey], onCapacityReleased }: PollOptions,
+  ): Promise<SuccessfulOperation> {
+    const path = this.#operationPath(id);
+    for (;;) {
+      if (wait) await delay(wait, undefined, { signal });
+      const response = await this.#send(path, { signal });
+      const operation = await this.#operation(response, id, redactions);
+      if (operation.state === 'failed') {
+        const { code, message, request_id, details } = operation.error;
+        if (code === 'capacity_exhausted') onCapacityReleased?.();
+        throw new PaperplanesError(code, message, {
+          plane: 'control', requestId: request_id, details,
+          operationId: safeErrorId(id, 'op', redactions) ? id : undefined,
+        });
+      }
+      if (operation.state === 'succeeded') {
+        if (target && operation.resource_id !== target) {
+          throw this.#control.invalid('Operation succeeded for an unexpected sandbox');
+        }
+        return operation;
+      }
+      wait = retryAfterMs(response) ?? 1000;
+    }
+  }
+
+  #runtimeTransport(value: string): Transport {
+    if (this.#closed) throw new Error('Paperplanes client is closed');
+    const origin = canonicalOrigin(value, 'data');
+    const settings = this.#allowedOrigins.get(origin);
+    if (!settings) throw this.#control.invalid('Runtime origin is outside the customer-pinned origins');
+    let transport = this.#data.get(origin);
+    if (!transport) {
+      transport = new Transport(origin, 'data', settings.ca, MAX_RUNTIME_EXEC_BUDGET_MS);
+      this.#data.set(origin, transport);
+    }
+    return transport;
+  }
+
+  #connect(id: string, credential: DataCredential & { origin: string }, key: DpopKey, expectedOrigin?: string): RuntimeSandbox {
+    const transport = this.#runtimeTransport(credential.origin);
+    const prior = this.#runtimes.get(id)?.getBinding();
+    // The runtime compares htu with its enrolled origin verbatim, including an
+    // explicit default port. URL normalizes the authority for the TLS connection.
+    const origin = credential.origin;
+    if ((expectedOrigin && origin !== expectedOrigin) || (prior && prior.origin !== origin)) {
+      throw this.#control.invalid('Credential changed the sandbox runtime origin');
+    }
+    const { grantId, token } = readCredential(credential, id, key, this.#control);
+    if (prior && (prior.grantId !== grantId || prior.key.thumbprint !== key.thumbprint)) {
+      throw this.#control.invalid('Credential changed the sandbox client binding');
+    }
+    const runtime = new RuntimeSandbox({ id, origin, grantId, key }, transport, token);
+    this.#runtimes.set(id, runtime);
+    return runtime;
+  }
+}

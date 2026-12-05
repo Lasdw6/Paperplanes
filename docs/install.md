@@ -412,3 +412,11 @@ curl -fsS -X DELETE -H "Authorization: Bearer $admin_token" "$sandbox"
 
 If startup fails, inspect both service logs with <code>sudo journalctl -u
 paperplanes-node -u paperplanes-server</code>.
+
+## Recovering SQLite state storage
+
+The API reports HTTP 503 with code `storage_unavailable` after a fatal SQLite read or write error. Both health endpoints report `{"status":"storage_unavailable"}`. Creates and lifecycle mutations are suspended. Exec and file operations continue for sandboxes whose metadata the runtime can still read and authorize. During the outage, the runtime checks node inventory before advertising local sandboxes as live.
+
+The server retries every five seconds. It reopens SQLite under the existing state lock, verifies a synchronous WAL commit, and reconciles missing VMs before admitting creates again. A writable filesystem and a readable database are required. Normal lock contention is handled by SQLite's busy timeout.
+
+If Linux aborts the filesystem journal or remounts it read-only, repair the state volume using the filesystem's recovery procedure. Stop the API service first if the volume must be unmounted. Keep the node running so existing VMs can survive. After repairing or restoring the state volume, check SQLite integrity and start the API service if it was stopped. The server log records when storage becomes available. If a repair replaces SQLite or its lock file, restart the API to acquire the state lock on the repaired volume.
