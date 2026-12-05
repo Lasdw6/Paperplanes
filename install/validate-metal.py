@@ -263,10 +263,15 @@ def resource_limits(vm, peer, read, operate):
     assert (group / "memory.swap.max").read_text().strip() == "0"
     meminfo, elapsed = execute(vm, operate, ["sh", "-c", "head -1 /proc/meminfo"])
     assert 800 * 1024 < int(meminfo["stdout"].split()[1]) <= 1024 * 1024
-    pressure, pressure_ms = execute(vm, operate,
-                                    ["awk", 'BEGIN { for (i=0;i<1500000;i++) a[i]=sprintf("%1024s","x") }'],
-                                    timeout=35_000)
-    assert pressure["exit_code"] == 137, pressure
+    pressure, pressure_ms = execute(
+        vm, operate,
+        ["sh", "-c", """awk 'BEGIN { for (i=0;i<1500000;i++) a[i]=sprintf("%1024s","x") }' || exit 1"""],
+        timeout=35_000,
+    )
+    assert pressure["exit_code"] == 1, pressure
+    assert "guest_oom_kills" in pressure and pressure["guest_oom_kills"] >= 1, pressure
+    killed, _ = execute(vm, operate, ["sh", "-c", "kill -KILL $$"])
+    assert killed["exit_code"] == 137 and "guest_oom_kills" not in killed, killed
     before = cpu_usage(group)
     started = time.monotonic_ns()
     execute(vm, operate, ["sh", "-c", "timeout 4 yes >/dev/null"], timeout=6500)

@@ -1148,18 +1148,7 @@ impl Vmm for Firecracker {
         };
         let exec = matches!(&request, Request::Exec { .. });
         let exec_stats = exec && tracing::enabled!(target: "pp_exec_stats", tracing::Level::DEBUG);
-        let timeout = match &mut request {
-            Request::Exec {
-                timeout_ms,
-                vm_stats,
-                ..
-            } => {
-                *vm_stats = exec_stats;
-                Duration::from_millis(pp_guest::exec_timeout(*timeout_ms).into())
-                    + Duration::from_secs(5)
-            }
-            _ => Duration::from_secs(5),
-        };
+        let timeout = guest_request_timeout(&mut request);
         let counters = exec_stats.then(|| host::ExecCounters::sample(machine.record.id));
         let started = Instant::now();
         let reply = machine.guest(request, timeout, exec.then_some(GuestTiming::Exec(id)));
@@ -1179,9 +1168,6 @@ impl Vmm for Firecracker {
         let Reply::Exec(response) = &mut reply else {
             return Ok(reply);
         };
-        if !exec_stats {
-            response.result.guest_oom_kills = None;
-        }
         if let Some(guest_oom_kills) = response.result.guest_oom_kills {
             tracing::warn!(
                 target: "pp_exec_stats", sandbox = %id, guest_oom_kills,
@@ -1189,9 +1175,9 @@ impl Vmm for Firecracker {
                 "guest OOM kills observed during sandbox exec"
             );
         }
-        if let Some(timings) = response.timings.take()
+        if response.timings.is_some()
             && let Some(timings) = bound_guest_exec(
-                timings,
+                response,
                 elapsed,
                 machine
                     .disk_rate_limit()
@@ -1241,12 +1227,30 @@ impl Vmm for Firecracker {
     }
 }
 
+fn guest_request_timeout(request: &mut Request) -> Duration {
+    match request {
+        Request::Exec {
+            timeout_ms,
+            vm_stats,
+            ..
+        } => {
+            // Guest agents that support vm_stats and expose oom_kill use
+            // this flag to report OOM kills. Detailed logs remain opt-in.
+            *vm_stats = true;
+            Duration::from_millis(pp_guest::exec_timeout(*timeout_ms).into())
+                + Duration::from_secs(5)
+        }
+        _ => Duration::from_secs(5),
+    }
+}
+
 fn bound_guest_exec(
-    mut timings: pp_guest::ExecTimings,
+    response: &mut pp_guest::ExecReply,
     host: Duration,
     disk_byte_limit: u128,
     exec_stats: bool,
 ) -> Option<pp_guest::ExecTimings> {
+    let mut timings = response.timings.take()?;
     let host_us = u64::try_from(host.as_micros()).ok()?;
     let reported = timings
         .receive_us
@@ -2296,24 +2300,66 @@ mod tests {
     }
 
     #[test]
+    fn guest_oom_is_requested_and_reported_without_debug_diagnostics() {
+        let mut request = Request::Exec {
+            argv: vec!["sh".into()],
+            timeout_ms: Some(10_000),
+            vm_stats: false,
+        };
+        assert_eq!(guest_request_timeout(&mut request), Duration::from_secs(15));
+        assert!(matches!(request, Request::Exec { vm_stats: true, .. }));
+
+        let mut reply = pp_guest::ExecReply {
+            result: pp_api::ExecResult {
+                exit_code: 1,
+                stdout: String::new(),
+                stderr: "Killed".into(),
+                guest_oom_kills: Some(1),
+            },
+            timings: Some(ExecTimings {
+                receive_us: 100,
+                spawn_us: 200,
+                run_us: 1_000,
+                read_bytes: None,
+                write_bytes: None,
+                rx_bytes: None,
+                tx_bytes: None,
+                vm: Some(Box::new(pp_guest::ExecVmCounters::default())),
+            }),
+        };
+        let bounded = bound_guest_exec(&mut reply, Duration::from_millis(2), 0, false).unwrap();
+        assert!(bounded.vm.is_none());
+        assert_eq!(reply.result.guest_oom_kills, Some(1));
+        assert_eq!(reply.result.exit_code, 1);
+    }
+
+    #[test]
     fn untrusted_exec_telemetry_stays_inside_the_host_measurement() {
         let host = Duration::from_micros(2_000);
-        let plausible = |run_us, read_bytes| ExecTimings {
-            receive_us: 100,
-            spawn_us: 200,
-            run_us,
-            read_bytes: Some(read_bytes),
-            write_bytes: Some(512),
-            rx_bytes: None,
-            tx_bytes: None,
-            vm: Some(Box::new(pp_guest::ExecVmCounters {
-                major_faults: Some(u64::MAX),
-                scanned_direct: Some(20),
-                ..pp_guest::ExecVmCounters::default()
-            })),
+        let plausible = |run_us, read_bytes| pp_guest::ExecReply {
+            result: pp_api::ExecResult {
+                exit_code: 0,
+                stdout: String::new(),
+                stderr: String::new(),
+                guest_oom_kills: None,
+            },
+            timings: Some(ExecTimings {
+                receive_us: 100,
+                spawn_us: 200,
+                run_us,
+                read_bytes: Some(read_bytes),
+                write_bytes: Some(512),
+                rx_bytes: None,
+                tx_bytes: None,
+                vm: Some(Box::new(pp_guest::ExecVmCounters {
+                    major_faults: Some(u64::MAX),
+                    scanned_direct: Some(20),
+                    ..pp_guest::ExecVmCounters::default()
+                })),
+            }),
         };
         let limit = DiskRateLimit::LEGACY.plausible_bytes(host, 1);
-        let clamped = bound_guest_exec(plausible(1_900, 1_000), host, limit, true).unwrap();
+        let clamped = bound_guest_exec(&mut plausible(1_900, 1_000), host, limit, true).unwrap();
         assert_eq!(
             (clamped.receive_us, clamped.spawn_us, clamped.run_us),
             (100, 200, 1_700)
@@ -2322,10 +2368,11 @@ mod tests {
         let vm = clamped.vm.unwrap();
         assert_eq!(vm.major_faults, None);
         assert_eq!(vm.scanned_direct, Some(20));
-        let over_limit = bound_guest_exec(plausible(1_000, u64::MAX), host, limit, false).unwrap();
+        let over_limit =
+            bound_guest_exec(&mut plausible(1_000, u64::MAX), host, limit, false).unwrap();
         assert_eq!(over_limit.read_bytes, None);
         assert!(over_limit.vm.is_none());
-        assert!(bound_guest_exec(plausible(5_000, 0), host, limit, true).is_none());
-        assert!(bound_guest_exec(plausible(u64::MAX, 0), host, limit, true).is_none());
+        assert!(bound_guest_exec(&mut plausible(5_000, 0), host, limit, true).is_none());
+        assert!(bound_guest_exec(&mut plausible(u64::MAX, 0), host, limit, true).is_none());
     }
 }

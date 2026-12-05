@@ -68,6 +68,7 @@ export interface ExecResult {
   exit_code: number;
   stdout: string;
   stderr: string;
+  /** Guest-wide OOM kills observed during exec, when reported by the sandbox. */
   guest_oom_kills?: number;
 }
 
