@@ -2,6 +2,13 @@
 set -euo pipefail
 
 die() { echo "$*" >&2; exit 1; }
+installed_base_matches() {
+    local image
+    [[ -L "$1" ]] || return 1
+    image="$(readlink -e -- "$1")" || return 1
+    [[ "${image%/*}" == "$2/base-images" && "${image##*/}" =~ ^agent-rootfs-[a-f0-9]{64}\.ext4$ ]]
+}
+[[ "${BASH_SOURCE[0]}" == "$0" ]] || return 0
 [[ "${1:-}" == --help ]] && {
     echo 'Usage: sudo paperplanes-uninstall --approved --enrollment-revoked'
     exit
@@ -20,10 +27,10 @@ sandbox_dir="${configured:-$default_sandboxes}"
 if [[ "$sandbox_dir" != "$default_sandboxes" && -e "$sandbox_dir" ]]; then
     [[ -d "$sandbox_dir" && "$(stat -c %u "$sandbox_dir")" == 0 ]] ||
         die 'The configured sandbox path must be a root-owned directory.'
-    [[ -f "$data/sandbox-dir" && "$(cat "$data/sandbox-dir")" == "$sandbox_dir" ||
-        -L "$data/assets/agent-rootfs.ext4" &&
-        "$(readlink "$data/assets/agent-rootfs.ext4")" == "$sandbox_dir"/base-images/agent-rootfs-*.ext4 ]] ||
+    if ! { [[ -f "$data/sandbox-dir" && "$(cat "$data/sandbox-dir")" == "$sandbox_dir" ]] ||
+           installed_base_matches "$data/assets/agent-rootfs.ext4" "$sandbox_dir"; }; then
         die 'The configured sandbox path is missing its installer record.'
+    fi
 fi
 
 check_jails() {

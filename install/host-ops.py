@@ -159,16 +159,19 @@ def stage(work, releases):
         fetch(f"{repo}/SHA256SUMS", work / "SHA256SUMS")
         check_sha(work / "SHA256SUMS", pin["sha256"])
         lines = (work / "SHA256SUMS").read_text().splitlines()
-        for name in ("paperplanes", "vmlinux", "rootfs.ext4.zst"):
+        for name in ("guest-protocol", "paperplanes", "vmlinux", "rootfs.ext4.zst"):
             matches = [line.split()[0] for line in lines if line.split()[1:] == [name]]
             if len(matches) != 1 or not DIGEST.fullmatch(matches[0]):
                 raise ValueError(f"Missing release checksum for {name}")
             fetch(f"{repo}/{name}", work / name)
             check_sha(work / name, matches[0])
+            if name == "guest-protocol":
+                expected = (work / name).read_text().strip()
+                installed = (ASSETS / "agent-rootfs.pp-guest").read_text().strip()
+                if not re.fullmatch(r"[1-9][0-9]*", expected) or installed != expected:
+                    raise ValueError(f"Guest protocol mismatch: release {expected!r}, installed {installed!r}")
         (work / "paperplanes").chmod(0o700)
         run(work / "paperplanes", "version", stdout=subprocess.DEVNULL)
-        if (ASSETS / "agent-rootfs.pp-guest").read_text().strip() != "4":
-            raise ValueError("Runtime upgrade requires a standard release guest image")
         base_images = sandbox_path() / "base-images"
         with tempfile.TemporaryDirectory(dir=base_images) as build:
             rootfs = Path(build) / "rootfs.ext4"

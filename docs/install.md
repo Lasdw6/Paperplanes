@@ -456,7 +456,8 @@ fails or rolls back, the rollout stops. Fleet shows progress and
 
 Runtime upgrades are for the managed hosted layout, with the bundled guest
 image and the existing Firecracker, jailer, profiles and systemd units. Choose
-releases compatible with that layout. The console requires a ready spare in
+releases that publish a checksummed `guest-protocol` matching the installed
+guest generation. The console requires a ready spare in
 the same placement with matching profiles. Route hosted admissions through
 the console and suspend any direct local admissions while upgrading. Pilot
 restarts leave the runtime and its sandboxes running. Runtime upgrades drain

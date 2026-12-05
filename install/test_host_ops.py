@@ -3,6 +3,7 @@ import importlib.util
 import json
 from pathlib import Path
 import sqlite3
+import subprocess
 import tempfile
 import unittest
 from contextlib import closing
@@ -14,6 +15,20 @@ spec.loader.exec_module(ops)
 
 
 class HostOperationsTest(unittest.TestCase):
+    def test_uninstall_recognizes_only_the_legacy_base_image_in_the_configured_mount(self):
+        with tempfile.TemporaryDirectory() as folder:
+            sandbox_dir = Path(folder) / "sandboxes"
+            base = sandbox_dir / "base-images" / f"agent-rootfs-{'a' * 64}.ext4"
+            base.parent.mkdir(parents=True)
+            base.touch()
+            link = Path(folder) / "agent-rootfs.ext4"
+            link.symlink_to(base)
+            source = Path(__file__).with_name("uninstall.sh").resolve()
+            command = ["bash", "-c", 'source "$1"; installed_base_matches "$2" "$3"',
+                       "bash", source, link]
+            self.assertEqual(subprocess.run([*command, sandbox_dir]).returncode, 0)
+            self.assertNotEqual(subprocess.run([*command, sandbox_dir.parent]).returncode, 0)
+
     def test_runtime_waits_for_unpublished_retained_and_protected_sandboxes(self):
         with tempfile.TemporaryDirectory() as folder:
             db_path = Path(folder) / "runtime.sqlite3"
@@ -49,6 +64,22 @@ class HostOperationsTest(unittest.TestCase):
                 pin["pilot"]["tag"] = "v1.2.4"
                 with self.assertRaisesRegex(ValueError, "missing an approved local pin"):
                     ops.check_pins(pin)
+
+    def test_runtime_rejects_a_different_guest_protocol_before_staging_the_binary(self):
+        with tempfile.TemporaryDirectory() as folder:
+            work = Path(folder)
+            generation = b"5\n"
+            manifest = f"{hashlib.sha256(generation).hexdigest()}  guest-protocol\n".encode()
+            (work / "agent-rootfs.pp-guest").write_text("4\n")
+
+            def fetch(url, destination):
+                name = url.rsplit("/", 1)[1]
+                destination.write_bytes({"SHA256SUMS": manifest, "guest-protocol": generation}[name])
+
+            releases = {"runtime": {"tag": "v1.2.3", "sha256": hashlib.sha256(manifest).hexdigest()}}
+            with patch.multiple(ops, ASSETS=work, fetch=fetch):
+                with self.assertRaisesRegex(ValueError, "Guest protocol mismatch"):
+                    ops.stage(work, releases)
 
     def test_failed_apply_restores_previous_files_once_and_reopens_admission(self):
         with tempfile.TemporaryDirectory() as folder:
