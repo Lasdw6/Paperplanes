@@ -125,7 +125,7 @@ def check_pilot_plan(root, manifest, case):
         assert host["cpu_options"][0]["nested_virtualization"] == "enabled"
         assert "aws_route53_zone" in resources and "aws_lb" not in resources
     else:
-        assert not host["cpu_options"]
+        assert not host.get("cpu_options")
         assert resources["aws_acm_certificate"]["domain_name"] == deployment["endpoint"]["hostname"]
         assert "aws_acm_certificate_validation" in resources and "aws_lb_listener" in resources
     handoff = plan["output_changes"]["handoff"]["after"]
