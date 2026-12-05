@@ -11,7 +11,7 @@ locals {
           region         = var.deployment.region
           max_sandboxes  = var.deployment.max_sandboxes
           sandbox_gib    = var.deployment.sandbox_volume_gib
-          runtime        = var.deployment.runtime
+          runtime        = { for key, value in var.deployment.runtime : key => value if value != null }
           pilot          = var.deployment.pilot
           spot_log_group = one(aws_cloudwatch_log_group.spot[*].name)
         })
@@ -122,6 +122,13 @@ resource "aws_instance" "host" {
   disable_api_termination     = false
   ebs_optimized               = true
   user_data_replace_on_change = true
+
+  dynamic "cpu_options" {
+    for_each = var.deployment.virtualization == "nested" ? [true] : []
+    content {
+      nested_virtualization = "enabled"
+    }
+  }
 
   metadata_options {
     http_endpoint               = "enabled"

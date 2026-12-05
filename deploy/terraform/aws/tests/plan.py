@@ -99,6 +99,42 @@ def check_plan(root, deployment, case):
     print(f"{case}: {len(changes)} Terraform create actions, cost {costs}")
 
 
+def check_pilot_plan(root, manifest, case):
+    manifest_path = root / "pilot-input.json"
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    tfvars = root / "pilot.tfvars.json"
+    tfvars.write_text(run(root, sys.executable, str(CLI), "compile-manifest", str(manifest_path)),
+                     encoding="utf-8")
+    plan_path = root / f"pilot-{case}.tfplan"
+    run(root, "terraform", "plan", "-input=false", "-refresh=false", "-no-color",
+        f"-var-file={tfvars}", f"-out={plan_path}")
+    plan = json.loads(run(root, "terraform", "show", "-json", str(plan_path)))
+    resources = {row["type"]: row["change"]["after"] for row in plan["resource_changes"]
+                 if row["mode"] == "managed"}
+    deployment = manifest["deployment"]
+    for resource in resources.values():
+        if "tags" in resource:
+            for key, value in (("Name", deployment["name"]), ("ppr.owner", deployment["owner"])):
+                assert resource["tags"][key] == value
+    host = resources["aws_instance"]
+    assert host["volume_tags"]["ppr.owner"] == deployment["owner"]
+    template = resources["aws_launch_template"]
+    assert template["tag_specifications"][0]["resource_type"] == "network-interface"
+    assert template["tag_specifications"][0]["tags"]["ppr.owner"] == deployment["owner"]
+    if case == "private":
+        assert host["cpu_options"][0]["nested_virtualization"] == "enabled"
+        assert "aws_route53_zone" in resources and "aws_lb" not in resources
+    else:
+        assert not host["cpu_options"]
+        assert resources["aws_acm_certificate"]["domain_name"] == deployment["endpoint"]["hostname"]
+        assert "aws_acm_certificate_validation" in resources and "aws_lb_listener" in resources
+    handoff = plan["output_changes"]["handoff"]["after"]
+    assert handoff["schema_version"] == 1
+    assert handoff["endpoint"]["mode"] == case
+    assert handoff["enrollment"]["profile_revision"] == deployment["profile_revision"]
+    print(f"Pilot {case}: {len(resources)} Terraform resource types, tagged host and v1 handoff")
+
+
 def main():
     # Deliberately isolate this process from any AWS account or configured endpoint.
     for name in list(os.environ):
@@ -161,6 +197,17 @@ def main():
         }
         deployment["test_expires_at"] = "2026-12-05T01:00:00Z"
         check_plan(root, deployment, "public")
+
+        pilot = json.loads((module / "deployment-v1.example.json").read_text())
+        check_pilot_plan(root, pilot, "private")
+        pilot["deployment"].update(
+            instance_type="c5n.metal",
+            virtualization="metal",
+            availability_zones=["us-east-2a", "us-east-2b"],
+            endpoint={"mode": "public", "hostname": "sandbox.example.org",
+                      "certificate_mode": "acm-dns", "public_zone_id": "ZPUBLIC1"},
+        )
+        check_pilot_plan(root, pilot, "public")
 
         deployment["endpoint"]["hostname"] = "a" * 53 + ".example.org"
         assert len(deployment["endpoint"]["hostname"]) == 65

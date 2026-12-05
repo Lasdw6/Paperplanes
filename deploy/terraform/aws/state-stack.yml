@@ -1,0 +1,88 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Customer-owned state and locking for one Paperplanes installation.
+Parameters:
+  Installation:
+    Type: String
+    AllowedPattern: '^[a-z][a-z0-9-]{1,21}[a-z0-9]$'
+  Owner:
+    Type: String
+    AllowedPattern: '^[a-zA-Z0-9._-]{1,64}$'
+  StateKmsKeyArn:
+    Type: String
+    Default: ''
+    AllowedPattern: '^(|arn:aws(-cn|-us-gov)?:kms:[a-z0-9-]+:[0-9]{12}:key/[0-9a-f-]+)$'
+Conditions:
+  UseKms: !Not [!Equals [!Ref StateKmsKeyArn, '']]
+Resources:
+  StateBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: !If [UseKms, 'aws:kms', AES256]
+              KMSMasterKeyID: !If [UseKms, !Ref StateKmsKeyArn, !Ref 'AWS::NoValue']
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      VersioningConfiguration:
+        Status: Enabled
+      Tags:
+        - Key: Name
+          Value: !Ref Installation
+        - Key: PaperplanesInstallation
+          Value: !Ref Installation
+        - Key: ppr.owner
+          Value: !Ref Owner
+  StateBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref StateBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Deny
+            Principal: '*'
+            Action: 's3:*'
+            Resource:
+              - !GetAtt StateBucket.Arn
+              - !Sub '${StateBucket.Arn}/*'
+            Condition:
+              Bool:
+                aws:SecureTransport: 'false'
+  LockTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: LockID
+          AttributeType: S
+      KeySchema:
+        - AttributeName: LockID
+          KeyType: HASH
+      Tags:
+        - Key: Name
+          Value: !Ref Installation
+        - Key: PaperplanesInstallation
+          Value: !Ref Installation
+        - Key: ppr.owner
+          Value: !Ref Owner
+Outputs:
+  Account:
+    Value: !Ref 'AWS::AccountId'
+  Region:
+    Value: !Ref 'AWS::Region'
+  Bucket:
+    Value: !Ref StateBucket
+  Key:
+    Value: !Sub 'installations/${Installation}/terraform.tfstate'
+  DynamoDBTable:
+    Value: !Ref LockTable
+  KmsKeyId:
+    Condition: UseKms
+    Value: !Ref StateKmsKeyArn

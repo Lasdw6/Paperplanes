@@ -1,9 +1,11 @@
 # Run a hosted Paperplanes runtime in your AWS account
 
-The Terraform module provisions an Ubuntu 24.04 metal host, encrypted sandbox
+The Terraform module provisions an Ubuntu 24.04 host, encrypted sandbox
 storage, outbound Pilot connectivity, and a private or public HTTPS data
 endpoint. After enrollment, your clients use the Paperplanes API for sandbox
 lifecycle requests and connect directly to your endpoint for commands and files.
+Use this guide for the manual deployment path. For customer-side automation,
+see the [Terraform contract for Pilot](../deploy/terraform/aws/PILOT.md).
 
 This path requires hosted API access and compatible published releases. Use
 a runtime release with hosted v1 and `--release-checksums-sha256`, and a
@@ -17,8 +19,10 @@ release pins with Paperplanes before provisioning.
   the plan, pass the deployment's runtime role, and open Session Manager
   sessions. Install AWS CLI v2, the [Session Manager plugin], Terraform 1.14.3,
   Git, GitHub CLI, Python 3, jq, OpenSSL, and OpenSSH. Use Bash for this guide.
-- Check that your selected metal instance is offered in the desired AZ and that
+- Check that your selected instance is offered in the desired AZ and that
   your Standard vCPU quota covers it. The default `c5n.metal` uses 72 vCPUs.
+  For nested virtualization on a supported C8i, M8i or R8i instance, set
+  `deployment.virtualization` to `nested` and pin the instance type.
   Spot has a separate quota. On notice, the host stops accepting new hosted
   sandboxes and reports the interruption and cordon state using a pinned,
   checksum-verified AWS CLI v2 build. The report is written to the

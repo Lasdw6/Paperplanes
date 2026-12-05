@@ -1,5 +1,7 @@
 # AWS hosted runtime Terraform module
 
+For automated deployments, use the [versioned Terraform contract for Pilot](PILOT.md).
+
 Follow the [AWS hosted runtime guide](../../../docs/aws-hosted.md) from account
 setup through enrollment and sandbox creation. The [root configuration](root)
 uses a customer-owned S3 backend with DynamoDB locking. To call the module
@@ -93,13 +95,13 @@ The scoped role is intended for commercial AWS accounts using the default
 Terraform workspace and SSE-S3 state encryption. Its live policy acceptance
 is part of the customer run. The [required-action fixture](tests/required-actions.json)
 covers AWS actions for private and public plans and their teardown. The
-offline plans check that every planned resource and declared data source has an action mapping for
+offline plans check that every planned resource and declared data source in the scoped runner paths has an action mapping for
 the pinned AWS provider version. For provider changes, review the provider's
 create, read, wait, and delete functions for every mapped resource. That
 review must include dependent service permissions and actions such as
 `DescribeCapacityReservation` that do not appear in Terraform's plan JSON.
 Keep the mapping and positive and negative action cases in sync.
-[AWS provider ALB implementation](https://github.com/hashicorp/terraform-provider-aws/blob/v6.25.0/internal/service/elbv2/load_balancer.go)
+[AWS provider ALB implementation](https://github.com/hashicorp/terraform-provider-aws/blob/v6.33.0/internal/service/elbv2/load_balancer.go)
 
 The operator cases model a separate customer identity for creating a fresh
 private hosted zone and for ACM setup and cleanup. Guided private plans

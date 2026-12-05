@@ -8,6 +8,7 @@ def lookup(query):
     arn, hostname = query["certificate_arn"], query["hostname"]
     result = subprocess.check_output([
         "aws", "--no-cli-pager", "--output", "json", "--region", query["region"],
+        *(("--profile", query["profile"]) if query.get("profile") else ()),
         "acm", "describe-certificate", "--certificate-arn", arn,
     ], encoding="utf-8")
     cert = json.loads(result)["Certificate"]

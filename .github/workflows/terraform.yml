@@ -29,6 +29,7 @@ jobs:
           terraform_wrapper: false
       - name: Validate and plan both endpoint modes offline
         run: |
+          python3 -m pip install jsonschema==4.25.1
           terraform fmt -check -recursive deploy/terraform/aws
           bash -n deploy/terraform/aws/host/bootstrap.sh
           bash -n deploy/terraform/aws/host/enroll.sh

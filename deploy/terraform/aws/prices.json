@@ -4,6 +4,7 @@
   "hours_per_month": 730,
   "sources": {
     "c5n.metal": "https://aws-pricing.com/c5n.metal.html",
+    "c8i.4xlarge": "docs/validation/compute-sdk-ec2-nested-virt-2026-12-04/raw/price-snapshot.json",
     "m5n.metal": "https://sparecores.com/server/aws/ec2/m5n.metal",
     "r7iz.metal-16xl": "https://aws-pricing.com/r7iz.metal-16xl.html",
     "gp3_gib_month": "https://aws.amazon.com/ebs/pricing/",
@@ -16,6 +17,7 @@
     "us-east-2": {
       "instances": {
         "c5n.metal": {"on_demand": 3.888, "spot": 0.7013},
+        "c8i.4xlarge": {"on_demand": 0.74968, "spot": 0.2184},
         "m5n.metal": {"on_demand": 5.712, "spot": 0.8747},
         "r7iz.metal-16xl": {"on_demand": 5.952, "spot": 1.2764}
       },

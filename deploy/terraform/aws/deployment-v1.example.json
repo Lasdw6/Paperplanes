@@ -1,0 +1,44 @@
+{
+  "deployment": {
+    "contract_version": 1,
+    "name": "paperplanes-host",
+    "owner": "platform",
+    "account_id": "123456789012",
+    "region": "us-east-2",
+    "ami_id": "ami-0123456789abcdef0",
+    "ssh_public_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGbNm9sYk6spqwGe5/J0KLGK1QmRSOKJ7TEBC6P6SfoC",
+    "host_count": 1,
+    "instance_type": "c8i.4xlarge",
+    "virtualization": "nested",
+    "purchase": "on-demand",
+    "sandbox_volume_gib": 128,
+    "max_sandboxes": 16,
+    "management_egress": "outbound-https",
+    "guest_egress": "runtime-profile",
+    "availability_zones": ["us-east-2a"],
+    "vpc_cidr": "10.74.0.0/16",
+    "endpoint": {
+      "mode": "private",
+      "hostname": "sandbox.runtime.example.com",
+      "certificate_mode": "customer-tls"
+    },
+    "runtime": {
+      "tag": "v1.0.0",
+      "commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "checksums_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    "pilot": {
+      "tag": "v1.0.0",
+      "archive_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    },
+    "profile_revision": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+    "build_digest": "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+    "state": {
+      "bucket": "customer-state-bucket",
+      "key": "installations/paperplanes-host/terraform.tfstate",
+      "region": "us-east-2",
+      "dynamodb_table": "customer-lock-table",
+      "use_lockfile": true
+    }
+  }
+}

@@ -3,7 +3,7 @@ terraform {
   required_providers {
     aws = {
       source  = "hashicorp/aws"
-      version = "~> 6.25.0"
+      version = "= 6.33.0"
     }
   }
 
@@ -20,14 +20,27 @@ variable "deployment" {
 provider "aws" {
   region              = var.deployment.region
   allowed_account_ids = [var.deployment.account_id]
+  profile             = var.aws_profile
+}
+
+variable "aws_profile" {
+  description = "Optional local AWS CLI profile. Supply separately from the deployment manifest."
+  type        = string
+  default     = null
 }
 
 module "host" {
-  source     = "./.."
-  deployment = var.deployment
+  source      = "./.."
+  deployment  = var.deployment
+  aws_profile = var.aws_profile
 }
 
 output "host" {
   value       = module.host.host
   description = "Runtime identifiers and the data origin to register."
+}
+
+output "handoff" {
+  value       = module.host.handoff
+  description = "Versioned infrastructure handoff for the customer-side runner."
 }

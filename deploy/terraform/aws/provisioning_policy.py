@@ -62,6 +62,21 @@ def policies(deployment):
     })
     allow(runner, "s3:GetBucketLocation", bucket)
     allow(runner, ["s3:GetObject", "s3:PutObject"], f"{bucket}/{state['key']}")
+    if state.get("use_lockfile"):
+        allow(runner, ["s3:GetObject", "s3:PutObject", "s3:DeleteObject"], f"{bucket}/{state['key']}.tflock")
+    if state.get("kms_key_id"):
+        key = state["kms_key_id"]
+        prefix = f"arn:{partition}:kms:{state['region']}:{account}:key/"
+        if not re.fullmatch(re.escape(prefix) + r"[0-9a-f-]+", key):
+            raise ValueError("The state KMS key must be in the backend region and customer account.")
+        objects = [f"{bucket}/{state['key']}"]
+        if state.get("use_lockfile"):
+            objects.append(f"{objects[0]}.tflock")
+        dns_suffix = "amazonaws.com.cn" if partition == "aws-cn" else "amazonaws.com"
+        allow(runner, ["kms:Encrypt", "kms:Decrypt", "kms:GenerateDataKey"], key, {
+            "StringEquals": {"kms:ViaService": f"s3.{state['region']}.{dns_suffix}",
+                             "kms:EncryptionContext:aws:s3:arn": objects},
+        })
     allow(runner, "dynamodb:DescribeTable", table)
     allow(runner, ["dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:DeleteItem"], table,
           {"ForAllValues:StringEquals": {"dynamodb:LeadingKeys": [lock, f"{lock}-md5"]},
@@ -138,15 +153,16 @@ def policies(deployment):
             "AuthorizeSecurityGroupIngress", "AuthorizeSecurityGroupEgress",
         ]},
     })
-    if spot:
+    if spot or deployment.get("contract_version") == 1:
         template = f"{ec2}:launch-template/*"
         allow(runner, "ec2:CreateLaunchTemplate", template, new_tags)
         allow(runner, ["ec2:RunInstances", "ec2:CreateLaunchTemplateVersion", "ec2:DeleteLaunchTemplate"],
               template, existing_tags)
-        allow(runner, "ec2:RunInstances", f"{ec2}:spot-instances-request/*", new_tags)
         allow(runner, "ec2:CreateTags", template, {
             "StringEquals": {**new_tags["StringEquals"], "ec2:CreateAction": "CreateLaunchTemplate"},
         })
+    if spot:
+        allow(runner, "ec2:RunInstances", f"{ec2}:spot-instances-request/*", new_tags)
         allow(runtime, "logs:PutLogEvents", f"{log_group}:log-stream:interruptions")
         allow(runner, "logs:DescribeLogGroups", "*", {"StringEquals": {"aws:RequestedRegion": region}})
         allow(runner, ["logs:CreateLogGroup", "logs:TagResource", "logs:ListTagsForResource", "logs:PutRetentionPolicy",
@@ -159,7 +175,7 @@ def policies(deployment):
         acm_prefix = f"arn:{partition}:acm:{region}:{account}:certificate/"
         uuid = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
         if not isinstance(acm, str) or not re.fullmatch(re.escape(acm_prefix) + uuid, acm):
-            raise ValueError("Public mode requires a customer-provisioned ACM certificate ARN in this AWS account and region.")
+            raise ValueError("The scoped public policy requires a pre-provisioned ACM certificate ARN in this AWS account and region.")
         alb, group, listener, rule = [
             f"{elb}:{kind}/{name}-data/*"
             for kind in ("loadbalancer/app", "targetgroup", "listener/app", "listener-rule/app")

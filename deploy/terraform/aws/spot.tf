@@ -17,15 +17,20 @@ resource "aws_cloudwatch_log_stream" "spot" {
   log_group_name = aws_cloudwatch_log_group.spot[0].name
 }
 
-# aws_instance tags the instance and its disks directly. The Spot request
-# also needs its own deployment tag so the runner can cancel it on teardown.
+# Tag the primary ENI and Spot request at launch for independent inventory.
 resource "aws_launch_template" "spot_request" {
-  count = var.deployment.purchase == "spot" ? 1 : 0
-  name  = "${local.name}-spot"
+  count = var.deployment.purchase == "spot" || var.deployment.contract_version != null ? 1 : 0
+  name  = var.deployment.purchase == "spot" ? "${local.name}-spot" : "${local.name}-network"
   tags  = local.tags
 
-  tag_specifications {
-    resource_type = "spot-instances-request"
-    tags          = local.tags
+  dynamic "tag_specifications" {
+    for_each = concat(
+      var.deployment.purchase == "spot" ? ["spot-instances-request"] : [],
+      var.deployment.contract_version != null ? ["network-interface"] : []
+    )
+    content {
+      resource_type = tag_specifications.value
+      tags          = local.tags
+    }
   }
 }
