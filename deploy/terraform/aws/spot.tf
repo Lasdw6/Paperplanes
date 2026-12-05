@@ -20,7 +20,7 @@ resource "aws_cloudwatch_log_stream" "spot" {
 # Tag the primary ENI and Spot request at launch for independent inventory.
 resource "aws_launch_template" "spot_request" {
   count = var.deployment.purchase == "spot" || var.deployment.contract_version != null ? 1 : 0
-  name  = var.deployment.purchase == "spot" ? "${local.name}-spot" : "${local.name}-network"
+  name  = var.deployment.contract_version == null ? "${local.name}-spot" : "${local.name}-network"
   tags  = local.tags
 
   dynamic "tag_specifications" {
