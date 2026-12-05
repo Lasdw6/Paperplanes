@@ -413,6 +413,18 @@ curl -fsS -X DELETE -H "Authorization: Bearer $admin_token" "$sandbox"
 If startup fails, inspect both service logs with <code>sudo journalctl -u
 paperplanes-node -u paperplanes-server</code>.
 
+## Troubleshoot guest out-of-memory kills
+
+A guest out-of-memory (OOM) kill occurs when a workload exhausts usable memory inside the VM. The runtime exec response includes `guest_oom_kills` when the guest reports an increase during the command. Check that count alongside `exit_code` and output. A shell or task runner can return an ordinary nonzero exit after one of its child processes is killed. The count covers the whole guest during exec. Use the guest kernel log (`dmesg`) to identify the victim when available.
+
+For large repositories running native TypeScript checks through Turbo, start with two concurrent tasks in a 16 GiB sandbox. For the pinned OpenCode workload, run this from the repository root.
+
+~~~bash
+bun turbo typecheck --concurrency=2
+~~~
+
+On c5d.metal, the default parallelism ran nine `tsgo` processes and reached 15.23 GiB of anonymous memory with zero swap before the guest killed one. At concurrency two, the same 16 GiB allocation completed four fresh-install cycles with zero guest OOM kills and typechecked in 44.9–45.6 seconds per cycle. If a workload needs higher parallelism, create it using a profile with more guest RAM (`resources.memory_mb`) and repeat the workload to validate its headroom. [Measured failure and workaround](https://github.com/Lasdw6/Paperplanes/issues/79#issuecomment-7447386330)
+
 ## Recovering SQLite state storage
 
 The API reports HTTP 503 with code `storage_unavailable` after a fatal SQLite read or write error. Both health endpoints report `{"status":"storage_unavailable"}`. Creates and lifecycle mutations are suspended. Exec and file operations continue for sandboxes whose metadata the runtime can still read and authorize. During the outage, the runtime checks node inventory before advertising local sandboxes as live.

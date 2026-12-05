@@ -44,7 +44,10 @@ if (!url || !operate || !admin || !options['approve-delete-created']) {
 const isUuid = (id) => /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(id);
 const runId = options['cleanup-run'] ?? randomUUID();
 if (!isUuid(runId)) throw new Error('Invalid --cleanup-run UUID');
-const report = { run_id: runId, started_at: new Date().toISOString(), tier, baseline_trials: [], steps: [] };
+const report = {
+  run_id: runId, started_at: new Date().toISOString(), tier,
+  typecheck_concurrency: workout?.typecheckConcurrency, baseline_trials: [], steps: [],
+};
 let client;
 let npmArchive;
 const completedIds = new Set();
@@ -427,6 +430,9 @@ async function loadResume(out, holdMs, profile, baselineTrials) {
   }
   if (JSON.stringify(previous.capacity_reference) !== JSON.stringify(report.capacity_reference)) {
     throw new Error('Resume requires the same capacity references');
+  }
+  if (previous.typecheck_concurrency !== report.typecheck_concurrency) {
+    throw new Error('Resume requires the same typecheck concurrency. Start a fresh large-tier baseline.');
   }
   const samplePath = join(options.resume, 'host.jsonl');
   let startSeq = 0;

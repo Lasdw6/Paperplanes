@@ -64,10 +64,11 @@ const daxInstall = shell(String.raw`
   BUN_INSTALL_CACHE_DIR=/tmp/pp-density/bun-cache bun install
   git diff --exit-code -- bun.lock package.json
 `);
+const daxTypecheckConcurrency = 2;
 const daxTypecheck = shell(String.raw`
   cd /tmp/pp-density/repo
   export PATH=/tmp/pp-density/bin:$PATH
-  bun typecheck
+  bun turbo typecheck --concurrency=${daxTypecheckConcurrency}
 `);
 
 export const workloads = {
@@ -87,6 +88,7 @@ export const workloads = {
   },
   large: {
     profile: 'agent-dax', vcpu: 8, memory: 16384, disk: 20480, mode: 'cold',
+    typecheckConcurrency: daxTypecheckConcurrency,
     prepare: daxFixture, phases: [['install', daxInstall], ['typecheck', daxTypecheck]],
     cycle: ['install', 'typecheck'], metrics: ['create', 'exec', 'cycle'],
   },
