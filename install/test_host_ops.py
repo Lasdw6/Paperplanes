@@ -60,7 +60,7 @@ class HostOperationsTest(unittest.TestCase):
             restore = Mock()
             with patch.multiple(ops, STATE=state, cordon=cordon, restore=restore,
                                 check_pins=Mock(), stage=Mock(), backup=Mock(),
-                                idle=Mock(return_value=True),
+                                idle=Mock(return_value=True), already_draining=Mock(return_value=False),
                                 apply=Mock(side_effect=RuntimeError("health check failed"))):
                 ops.execute(request)
                 ops.execute(request)

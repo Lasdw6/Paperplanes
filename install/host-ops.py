@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Execute a pinned host operation received by the local Pilot."""
 
+import fcntl
 import hashlib
 import json
 import os
@@ -41,6 +42,14 @@ def run(*args, **kwargs):
     return subprocess.run(args, check=True, timeout=kwargs.pop("timeout", 90), **kwargs)
 
 
+def sync_directory(path):
+    fd = os.open(path, os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
 def atomic(path, write, mode):
     with tempfile.TemporaryDirectory(dir=path.parent) as stage:
         temp = Path(stage) / path.name
@@ -50,11 +59,7 @@ def atomic(path, write, mode):
             with temp.open("rb") as handle:
                 os.fsync(handle.fileno())
         temp.replace(path)
-        fd = os.open(path.parent, os.O_DIRECTORY)
-        try:
-            os.fsync(fd)
-        finally:
-            os.close(fd)
+        sync_directory(path.parent)
 
 
 def save(path, value, mode=0o600):
@@ -179,6 +184,7 @@ def stage(work, releases):
                 check_sha(target, digest)
             else:
                 os.link(rootfs, target)
+                sync_directory(base_images)
             save(work / "rootfs.json", str(target))
         (work / "rootfs.ext4.zst").unlink()
 
@@ -226,6 +232,12 @@ def idle():
                 SELECT 1 FROM hosted_sandboxes WHERE json_extract(summary, '$.state') <> 'deleted'
             )
         """).fetchone()[0]
+
+
+def already_draining():
+    with closing(sqlite3.connect(f"{DATABASE.as_uri()}?mode=ro", uri=True, timeout=5)) as db:
+        row = db.execute("SELECT draining FROM hosted_enrollment").fetchone()
+        return row is None or bool(row[0])
 
 
 def managed_files(releases):
@@ -374,6 +386,8 @@ def execute(request):
                 progress("draining")
                 marker = work / "cordon"
                 if not marker.exists():
+                    if already_draining():
+                        raise RuntimeError("The runtime is already drained or has no hosted enrollment")
                     save(marker, time.time())
                 cordon(operation, True)
                 if time.time() - json.loads(marker.read_text()) > MAX_DRAIN_SECONDS:
@@ -430,7 +444,12 @@ if __name__ == "__main__":
         sys.exit("Usage: sudo paperplanes-host-ops [--enable]")
     if sys.argv[1:]:
         enable()
-    else:
-        operation = read_request()
-        if operation:
-            execute(operation)
+    elif STATE.is_dir():
+        with (STATE / "executor.lock").open("a") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                sys.exit(0)
+            operation = read_request()
+            if operation:
+                execute(operation)
