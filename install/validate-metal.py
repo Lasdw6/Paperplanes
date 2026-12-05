@@ -269,7 +269,7 @@ def resource_limits(vm, peer, read, operate):
         timeout=35_000,
     )
     assert pressure["exit_code"] == 1, pressure
-    assert pressure.get("guest_oom_kills", 0) >= 1, pressure
+    assert "guest_oom_kills" in pressure and pressure["guest_oom_kills"] >= 1, pressure
     killed, _ = execute(vm, operate, ["sh", "-c", "kill -KILL $$"])
     assert killed["exit_code"] == 137 and "guest_oom_kills" not in killed, killed
     before = cpu_usage(group)

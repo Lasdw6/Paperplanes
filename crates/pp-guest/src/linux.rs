@@ -979,7 +979,7 @@ fn exec(request: ExecRequest, accepted: Instant, vm_stats: bool) -> io::Result<E
         .split_first()
         .ok_or(io::ErrorKind::InvalidInput)?;
     let timeout = Duration::from_millis(exec_timeout(request.timeout_ms).into());
-    let vm_before = if vm_stats { GuestVm::sample() } else { None };
+    let vm_before = vm_stats.then(GuestVm::sample).and_then(Result::ok);
     let mut child = match Command::new(program)
         .args(args)
         .env_clear()
@@ -1049,7 +1049,15 @@ fn exec(request: ExecRequest, accepted: Instant, vm_stats: bool) -> io::Result<E
     }
     let exited = Instant::now();
     let io_after = GuestIo::sample();
-    let vm = vm_before.and_then(|before| Some((before, GuestVm::sample()?)));
+    let vm = vm_before.and_then(|before| {
+        let after = GuestVm::sample()
+            .or_else(|_| GuestVm::sample())
+            .inspect_err(|error| {
+                eprintln!("pp-guest: could not read /proc/vmstat after exec: {error}")
+            })
+            .ok()?;
+        Some((before, after))
+    });
     let guest_oom_kills = vm
         .as_ref()
         .and_then(|(before, after)| delta(before.oom_kill, after.oom_kill))
@@ -1085,9 +1093,9 @@ struct GuestVm {
 }
 
 impl GuestVm {
-    fn sample() -> Option<Self> {
-        let contents = fs::read_to_string("/proc/vmstat").ok()?;
-        Some(Self::parse(&contents))
+    fn sample() -> io::Result<Self> {
+        let contents = fs::read_to_string("/proc/vmstat")?;
+        Ok(Self::parse(&contents))
     }
 
     fn parse(contents: &str) -> Self {
