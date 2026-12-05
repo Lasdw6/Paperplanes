@@ -291,6 +291,12 @@ def apply_approved(args):
     data = args.plan.read_bytes()
     if hashlib.sha256(data).hexdigest() != args.sha256:
         raise ValueError("The saved plan does not match the approved SHA-256.")
+    before = None
+    if args.receipt:
+        receipt_data = args.receipt.read_bytes()
+        if hashlib.sha256(receipt_data).hexdigest() != args.receipt_sha256:
+            raise ValueError("The teardown receipt does not match the approved SHA-256.")
+        before = json.loads(receipt_data)
     # Allow Terraform to execute only the bytes that were verified above.
     with tempfile.TemporaryDirectory(prefix="paperplanes-approved-plan-") as scratch:
         plan_path = Path(scratch) / "approved.tfplan"
@@ -308,8 +314,7 @@ def apply_approved(args):
             row["change"]["actions"] for row in plan.get("resource_changes", [])
             if row["mode"] == "managed" and row["change"]["actions"] != ["no-op"]
         ]
-        if args.receipt:
-            before = read_json(args.receipt)
+        if before is not None:
             state = deployed_state()
             if (before["name"], before["account_id"], before["region"], before["backend"]) != (
                 deployment["name"], deployment["account_id"], deployment["region"], expected_backend
@@ -319,7 +324,7 @@ def apply_approved(args):
                     has_managed_resources(plan.get("planned_values", {}).get("root_module", {}))):
                 raise ValueError("The teardown requires a full saved destroy plan.")
             if state["serial"] > before["serial"] and not state_instances(state):
-                verify_empty(args)
+                verify_empty(args, before)
                 return
             if state["serial"] != before["serial"]:
                 raise ValueError("State changed since receipt capture. Reconcile before approving another delete.")
@@ -329,8 +334,8 @@ def apply_approved(args):
         # Stdout is reserved for the bounded result.
         subprocess.run(["terraform", "apply", "-input=false", "-lock-timeout=5m", "-no-color",
                         str(plan_path)], stdout=sys.stderr, check=True)
-    if args.receipt:
-        verify_empty(args)
+    if before is not None:
+        verify_empty(args, before)
     else:
         print(json.dumps({"schema_version": 1, "plan_sha256": args.sha256, "applied": True}))
 
@@ -467,8 +472,9 @@ def aws_exists(region, service, action, operation, missing, *arguments):
     raise ValueError(result.stderr.strip() or f"Could not verify {service} {action}.")
 
 
-def verify_empty(args):
-    before = read_json(args.receipt)
+def verify_empty(args, before=None):
+    if before is None:
+        before = read_json(args.receipt)
     if before.get("schema_version") != 2 or current_backend() != before["backend"]:
         raise ValueError("The cleanup receipt does not match the current state backend.")
     state = deployed_state()
@@ -647,6 +653,7 @@ def main():
         subparser.set_defaults(handler=apply_approved, receipt=None)
         if action == "destroy":
             subparser.add_argument("--receipt", type=Path, required=True)
+            subparser.add_argument("--receipt-sha256", required=True, help="SHA-256 of the approved teardown receipt.")
     args = parser.parse_args()
     AWS_PROFILE = args.profile
     try:

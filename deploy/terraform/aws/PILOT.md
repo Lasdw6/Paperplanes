@@ -99,7 +99,8 @@ scoped to the resources and actions approved for deletion.
 python3 ../deployment.py receipt deployment.tfvars.json > receipt.json
 terraform plan -destroy -input=false -lock-timeout=5m -var-file=deployment.tfvars.json -out=destroy.tfplan
 python3 ../deployment.py summary destroy.tfplan > destroy-summary.json
-python3 ../deployment.py destroy destroy.tfplan --sha256 "$approved_destroy_sha256" --receipt receipt.json
+python3 ../deployment.py destroy destroy.tfplan --sha256 "$approved_destroy_sha256" \
+  --receipt receipt.json --receipt-sha256 "$approved_receipt_sha256"
 ~~~
 
 The helper verifies AWS inventory after Terraform applies the approved plan.
