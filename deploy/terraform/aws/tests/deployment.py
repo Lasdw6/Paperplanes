@@ -74,6 +74,16 @@ def check_contract(files):
             raise AssertionError("A provisioning approval accepted a replacement.")
         apply_call.assert_not_called()
 
+    terraform_plan["resource_changes"][0]["change"]["actions"] = ["create"]
+    with patch.object(commands, "terraform", return_value=json.dumps(terraform_plan)), \
+         patch.object(commands, "current_backend", return_value=commands.backend_config(deployment["state"])), \
+         patch.object(commands, "aws", return_value={"Account": deployment["account_id"]}), \
+         patch.object(commands.subprocess, "run") as apply_call, \
+         contextlib.redirect_stdout(io.StringIO()) as output:
+        commands.apply_approved(SimpleNamespace(plan=plan, sha256=approved, receipt=None))
+        assert apply_call.call_args.args[0][:2] == ["terraform", "apply"]
+        assert json.loads(output.getvalue())["applied"] is True
+
 
 def check_policy(deployment):
     deployment["ami_id"] = "ami-0123456789abcdef0"
