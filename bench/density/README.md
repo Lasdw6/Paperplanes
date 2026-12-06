@@ -94,8 +94,9 @@ To measure standing density at the smallest passing size, run `min-idle` and
 `min-light` with `--health-only --create-batch 64` and enough sandbox storage
 for the full cohort. Health-only runs retain latency and workload timings and
 grade the cohort on successful operations, guest and host health, and VM
-survival. Report them alongside the separate burst results and keep the
-network, disk, and warm-pool settings in the evidence.
+survival. The runner batches post-hold guest OOM probes separately from
+timed workload cycles. Report these holds alongside the separate burst
+results and keep the network, disk, and warm-pool settings in the evidence.
 
 For a large-tier diagnostic run, add `--large-diagnostics`. `guest.jsonl` records filesystem space, inodes, guest OOM counters and cache directory identities before and after each cycle. It also records both complete typecheck output streams. The runner reads those streams from guest shared memory after measuring the command. The extra probes are outside the install and typecheck timings. Archive this sidecar separately and review it before publication.
 

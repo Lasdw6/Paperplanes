@@ -1,0 +1,4 @@
+UTC window 2026-12-06 03:40:45 through 2026-12-06 03:47:45
+Kernel ring buffer OOM or segfault entries: 0
+Kernel journal OOM or segfault entries: 0
+Runtime unexpected exit or OOM entries: 0

@@ -322,7 +322,7 @@ async function runGuest(vm, isFailed, trialLabel, count) {
     }
     if (workout.prepare) await exec(vm, stage, workout.prepare);
     if (largeDiagnostics) await exec(vm, stage, ['/bin/mkdir', '-p', diagnosticDir], 10_000);
-    return async (endAt) => {
+    const hold = async (endAt) => {
       try {
         let cycles = 0;
         if (minimum && count > 1) await sleep(Math.floor(5000 * vm.slot / count));
@@ -358,13 +358,20 @@ async function runGuest(vm, isFailed, trialLabel, count) {
             await sleep(Math.max(0, Math.min(endAt, nextIdleProbe) - performance.now()));
           }
         } while (performance.now() < endAt || cycles < 4);
-        stage = 'oom-check';
-        const oomAfter = await guestOom(vm);
-        if (oomAfter > oomBefore) throw new Error('Guest OOM kill counter increased by ' + (oomAfter - oomBefore));
       } catch (error) {
         vm.failure = failureOf(error, stage);
       }
     };
+    const checkOom = async () => {
+      if (vm.failure) return;
+      try {
+        const oomAfter = await guestOom(vm);
+        if (oomAfter > oomBefore) throw new Error('Guest OOM kill counter increased by ' + (oomAfter - oomBefore));
+      } catch (error) {
+        vm.failure = failureOf(error, 'oom-check');
+      }
+    };
+    return { hold, checkOom };
   } catch (error) {
     vm.failure = failureOf(error, stage);
     return null;
@@ -372,6 +379,7 @@ async function runGuest(vm, isFailed, trialLabel, count) {
 }
 
 const settlingMs = 5000;
+const guestProbeBatch = 64;
 async function trial(sampler, count, label, full, profile, holdMs) {
   if ((await request('GET')).items.length) throw new Error('Sandbox inventory must be empty before a trial');
   const vms = Array.from({ length: count }, (_, slot) => ({ slot, metrics: {} }));
@@ -402,8 +410,20 @@ async function trial(sampler, count, label, full, profile, holdMs) {
     await Promise.all(vms.slice(offset, offset + createWidth).map(create));
     if (vms.slice(offset, offset + createWidth).some((vm) => vm.failure)) break;
   }
-  const afterCreate = await sampler.nextSample();
+  const created = vms.filter((vm) => vm.metrics.create);
+  const warm = workout.mode === 'warm';
+  let afterCreate = await sampler.nextSample();
+  // A sample can start gathering node diagnostics before the last create
+  // reply arrives and reach the controller afterward. Verify the next one
+  // before treating a partial inventory as a missing VM.
+  const complete = warm ? runningCgroups(afterCreate).length === created.length
+    : created.every((vm) => afterCreate.vms[vm.id]);
+  if (!complete) {
+    afterCreate = await sampler.nextSample();
+  }
   active.windows.create.push(afterCreate.seq);
+  // Adopting a paused clone changes its API ID, while its kernel cgroup keeps the jail ID.
+  const hostIds = warm ? runningCgroups(afterCreate) : vms.map((vm) => vm.id).filter(Boolean);
 
   const isFailed = () => vms.some((vm) => vm.failure);
   if (full && !isFailed() && !interrupted) {
@@ -411,8 +431,7 @@ async function trial(sampler, count, label, full, profile, holdMs) {
     const guests = [];
     // The small fixture uploads npm before the hold. Bound that traffic so
     // the HTTP/2 proxy can drain upload frames from each setup batch.
-    const setupBatch = tier === 'small' ? Math.min(smallSetupBatch, vms.length)
-      : minimum ? Math.min(64, vms.length) : vms.length;
+    const setupBatch = Math.min(tier === 'small' ? smallSetupBatch : guestProbeBatch, vms.length);
     if (tier === 'small') active.setup_batch = setupBatch;
     for (let offset = 0; offset < vms.length && !isFailed() && !interrupted; offset += setupBatch) {
       const batch = vms.slice(offset, offset + setupBatch);
@@ -422,13 +441,18 @@ async function trial(sampler, count, label, full, profile, holdMs) {
     if (!isFailed() && !interrupted) {
       active.windows.hold = [active.windows.setup.at(-1)];
       const endAt = performance.now() + holdMs;
-      await Promise.all(guests.map((guest) => guest(endAt)));
+      await Promise.all(guests.map((guest) => guest.hold(endAt)));
       active.windows.hold.push((await sampler.nextSample()).seq);
+      active.windows.oom_check = [active.windows.hold.at(-1)];
+      // OOM probes are auxiliary work. Keep them out of the timed hold and
+      // below the shared guest worker ceiling as the cohort exits together.
+      for (let offset = 0; offset < guests.length && !interrupted; offset += guestProbeBatch) {
+        await Promise.all(guests.slice(offset, offset + guestProbeBatch).map((guest) => guest.checkOom()));
+      }
+      active.windows.oom_check.push((await sampler.nextSample()).seq);
     }
   }
   const samples = sampler.samples();
-  // Adopting a paused clone changes its API ID, while its kernel cgroup keeps the jail ID.
-  const hostIds = workout.mode === 'warm' ? runningCgroups(afterCreate) : vms.map((vm) => vm.id).filter(Boolean);
   active.host_vmm_ids = hostIds;
   active.host = summarizeHost(samples, active.windows, hostIds, sampler.meta(), report.capacity_reference);
   return active;

@@ -92,6 +92,26 @@ in capacity errors was added after this candidate build.
 [Descriptor provisioning](https://github.com/Lasdw6/Paperplanes/pull/105)
 · [Capacity error detail](https://github.com/Lasdw6/Paperplanes/pull/106)
 
+At 512 idle guests, every create succeeded and all guests remained running
+in all 151 hold samples. The first sample after create contained 508 running
+records. The four missing IDs were in node diagnostics and appeared as
+running in the next inventory, 1.942 seconds later. The VM histories and
+kernel and runtime logs showed zero OOM kills or unexpected Firecracker or
+jailer exits. The original harness invalidated the attempt on its initial
+inventory check, and the retry preserves the first verified 384-guest hold
+and samples the inventory again when needed.
+[Original 512-guest attempt](raw/min-idle-128-raised-fd/report.json.gz)
+· [VM state histories](raw/min-idle-128-raised-fd/vm-history.json)
+· [Kernel and runtime log checks](raw/min-idle-128-raised-fd/exit-evidence.txt)
+
+The simultaneous end-of-hold OOM reads returned 118 HTTP 409 responses.
+They used the regular `/exec` route against separate sandboxes. Customers
+can hit the same app and node worker ceiling of 128 concurrent guest
+operations when bursts overlap. The harness now batches auxiliary OOM
+probes in groups of 64 outside the timed hold. The runtime fix queues guest
+operations in a bounded backlog with one pending or active operation per
+sandbox, and gives clients retryable errors for shared saturation.
+
 ## Admission ceilings on the measured host
 
 The node has 384,487 MiB after its 2,048 MiB reserve. At 8×, the reported
@@ -114,6 +134,21 @@ pressure checks can lower the count available for running guests. The
 health and light probes do little sustained writing, and shrinking that
 allowance would require validation with a write-heavy cohort.
 [Nominal m7i and i7i admission ceilings](../2026-12-05/oversubscription.md#minimum-size-admission-ceilings)
+
+## Hourly compute cost
+
+Paperplanes BYOC prices use the Ohio m7i On-Demand compute rate of $4.8384
+per host-hour divided by the number of occupied, passing slots. They
+exclude Paperplanes fees, storage, networking and the benchmark runner.
+[December 3 AWS price snapshot](../../../bench/density/aws-us-east-2.json)
+
+Public rates checked December 5, 2026 give E2B and Daytona $0.13320 per
+running hour for 2 vCPU and 2 GiB. Modal's price is $0.18990 for one physical
+core, equivalent to 2 vCPU, and 2 GiB. Modal charges the greater of reserved
+and used resources, so default idle usage can cost less than this allocation.
+These figures exclude plan charges, discounts and credits.
+[E2B pricing](https://e2b.dev/pricing) · [Daytona pricing](https://www.daytona.io/pricing)
+· [Modal Sandbox pricing](https://modal.com/products/sandboxes)
 
 ## Tensorlake comparison
 
