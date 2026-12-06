@@ -1,5 +1,6 @@
 //! Single-host, jailed Firecracker driver for Linux.
 
+mod capacity;
 mod host;
 mod leases;
 mod network;
@@ -11,6 +12,7 @@ mod storage_command;
 mod warm;
 
 use self::{
+    capacity::{Commitment, Memory},
     host::{
         CGROUP_PARENT, DiskRateLimit, LaunchCredits, MIB, VolumeIo, available_disk_mib,
         available_memory_mib, cgroup_limits, check_capacity, memory_mib,
@@ -54,6 +56,7 @@ use std::{
 };
 use uuid::Uuid;
 
+pub use capacity::Oversubscription;
 pub use host::DiskBudget;
 pub use reaper::ExitReaper;
 use storage_command::run as run_storage_command;
@@ -87,6 +90,7 @@ pub struct Firecracker {
     network_pool: NetworkPool,
     host_network: Arc<HostNetwork>,
     limits: HostLimits,
+    logical_cpus: u64,
     volume_io: VolumeIo,
     launch_credits: Mutex<LaunchCredits>,
     fd_capacity: usize,
@@ -95,6 +99,7 @@ pub struct Firecracker {
 }
 
 pub struct HostLimits {
+    pub oversubscription: Oversubscription,
     pub memory_reserve_mib: u64,
     pub disk_reserve_mib: u64,
     pub disk_budget: DiskBudget,
@@ -304,6 +309,7 @@ impl Firecracker {
         host_network.install()?;
         let warm = WarmStarts::open(warm_snapshots)?;
         Ok(Self {
+            logical_cpus: thread::available_parallelism()?.get() as u64,
             assets,
             jailer,
             binary,
@@ -415,7 +421,7 @@ impl Firecracker {
                     });
                 }
             }
-            let claimed = self.claim_slot(&machines, id, &config.resources, requested_disk);
+            let claimed = self.claim_slot(&machines, id, config, requested_disk);
             match claimed {
                 Ok(slot) => break (machines, slot, waited),
                 Err(error) => {
@@ -524,16 +530,32 @@ impl Firecracker {
         &self,
         machines: &HashMap<Uuid, Arc<Machine>>,
         id: Uuid,
-        resources: &Resources,
+        config: &MachineConfig,
         requested_disk: u64,
     ) -> Result<(u16, Network, bool), VmmError> {
-        let reserved_memory = machines
-            .values()
-            .map(|machine| memory_mib(&machine.record.config.resources))
-            .sum();
-        let memory = available_memory_mib(self.limits.memory_reserve_mib, reserved_memory)
-            .map_err(driver_error)?;
-        check_capacity("memory", memory, reserved_memory, memory_mib(resources))?;
+        let policy = self.limits.oversubscription;
+        let mut total = Commitment::default();
+        let mut profile = Commitment::default();
+        for machine in machines.values() {
+            let existing = &machine.record.config;
+            total.add(existing, policy);
+            if config.placement.as_ref().is_some_and(|requested| {
+                existing
+                    .placement
+                    .as_ref()
+                    .is_some_and(|current| current.profile_id == requested.profile_id)
+            }) {
+                profile.add(existing, policy);
+            }
+        }
+        Memory::read(policy).map_err(driver_error)?.check(
+            self.logical_cpus,
+            self.limits.memory_reserve_mib,
+            policy,
+            &total,
+            &profile,
+            config,
+        )?;
         check_capacity(
             "file descriptors",
             self.fd_capacity.saturating_sub(machines.len()) as u64,
@@ -564,6 +586,19 @@ impl Firecracker {
         let disk = available_disk_mib(&self.jails, self.limits.disk_reserve_mib, reserved)
             .map_err(driver_error)?;
         check_capacity("disk", disk, reserved, requested)
+    }
+
+    fn check_warm_headroom(&self, config: &MachineConfig) -> Result<(), VmmError> {
+        let policy = self.limits.oversubscription;
+        if policy.memory == 1 {
+            return Ok(());
+        }
+        let memory = Memory::read(policy).map_err(driver_error)?;
+        memory.check_pressure(
+            self.limits.memory_reserve_mib,
+            memory_mib(&config.resources),
+            self.limits.oversubscription.swap_mib(config) > 0 && memory.swap > 0,
+        )
     }
 
     fn reserve_snapshot(&self, config: &MachineConfig) -> Result<SnapshotSpace<'_>, VmmError> {
@@ -677,7 +712,11 @@ impl Firecracker {
             }
             machine.terminate()?;
         }
-        let limits = cgroup_limits(&machine.record.config.resources);
+        let config = &machine.record.config;
+        let limits = cgroup_limits(
+            &config.resources,
+            self.limits.oversubscription.swap_mib(config),
+        );
         drop(cgroup);
         let network = &machine.record.network;
         let denied = pp_profile::Egress {
@@ -1081,10 +1120,13 @@ impl Vmm for Firecracker {
     }
 
     fn diagnostics(&self) -> Result<NodeDiagnostics, VmmError> {
-        let instances = self
-            .machines()?
+        let machines = self.machines()?;
+        let policy = self.limits.oversubscription;
+        let mut commitment = Commitment::default();
+        let instances = machines
             .iter()
             .map(|(&sandbox_id, machine)| {
+                commitment.add(&machine.record.config, policy);
                 Ok(InstanceDiagnostics {
                     sandbox_id,
                     instance_id: machine.record.id,
@@ -1096,6 +1138,13 @@ impl Vmm for Firecracker {
                 })
             })
             .collect::<Result<_, VmmError>>()?;
+        drop(machines);
+        let capacity = Memory::read(policy).map_err(driver_error)?.diagnostics(
+            self.logical_cpus,
+            self.limits.memory_reserve_mib,
+            policy,
+            commitment,
+        );
         let launch_credits = self
             .launch_credits
             .lock()
@@ -1104,6 +1153,7 @@ impl Vmm for Firecracker {
         Ok(NodeDiagnostics {
             instances,
             launch_credits: Some(launch_credits),
+            capacity: Some(capacity),
         })
     }
 
@@ -2256,6 +2306,7 @@ mod tests {
                 root,
                 network: Network::new(id, 0),
                 config: MachineConfig {
+                    placement: None,
                     image: crate::FakeVmm::default()
                         .prepare_image(&profile.guest)
                         .unwrap(),

@@ -51,6 +51,7 @@ impl Fixture {
                 &self.jailer,
                 &self.firecracker,
                 HostLimits {
+                    oversubscription: Default::default(),
                     memory_reserve_mib: 0,
                     disk_reserve_mib: 0,
                     disk_budget: DiskBudget {
@@ -136,6 +137,7 @@ fn profile_and_config(vmm: &Firecracker) -> (Profile, MachineConfig) {
         ]],
     };
     let config = MachineConfig {
+        placement: None,
         image,
         resources: profile.resources.clone(),
         max_per_node: Some(profile.admission.max_per_node),

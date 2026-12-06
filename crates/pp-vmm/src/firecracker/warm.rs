@@ -191,6 +191,7 @@ impl WarmStarts {
         check: CreateCheck<'_>,
     ) -> Result<(), VmmError> {
         let lookup = CreatePhase::begin(id, "warm_lookup");
+        vmm.check_warm_headroom(config)?;
         let config = vmm.configure_warm_root(config.clone())?;
         let slot = self.slot(profile)?;
         let mut cache = lock_for_create(&slot.cache, check).map_err(driver_error)?;
@@ -373,6 +374,7 @@ impl WarmStarts {
             .validate()
             .map_err(|error| VmmError::Driver(error.to_string()))?;
         let config = vmm.configure_warm_root(MachineConfig {
+            placement: Some(profile.into()),
             image: vmm.prepare_image(&profile.guest)?,
             resources: profile.resources.clone(),
             max_per_node: Some(profile.admission.max_per_node),
@@ -957,6 +959,7 @@ mod tests {
         let mut profile = pp_profile::built_in_profiles().unwrap().remove(0);
         profile.egress.allowlist.clear();
         let config = MachineConfig {
+            placement: None,
             image: FakeVmm::default().prepare_image(&profile.guest).unwrap(),
             resources: profile.resources,
             max_per_node: None,

@@ -272,6 +272,7 @@ mod tests {
         vmm.create(
             id,
             &MachineConfig {
+                placement: None,
                 image,
                 resources: profile.resources,
                 max_per_node: None,

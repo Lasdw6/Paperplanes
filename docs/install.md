@@ -368,6 +368,54 @@ Its capability bounding set is limited to these operations.
 | <code>CAP_SETGID</code>, <code>CAP_SETUID</code> | Switch jailer to the sandbox's UID and GID |
 | <code>CAP_SYS_ADMIN</code>, <code>CAP_SYS_CHROOT</code> | Create and enter network and mount namespaces and pivot into the jail |
 
+## Configure host and workload capacity
+
+By default the node admits up to one committed guest vCPU per host logical CPU
+and one MiB of commitment per usable host MiB. CPU uses the node's startup CPU
+affinity and counts SMT threads. Memory counts guest RAM plus Firecracker and
+drive-cache headroom for each VM, including prepared and parked VMs.
+
+Set the host's integer ratios from 1 through 8 in a systemd drop-in. For example,
+`sudo systemctl edit paperplanes-node` can install:
+
+```ini
+[Service]
+Environment=PP_NODE_CPU_OVERSUBSCRIPTION=4
+Environment=PP_NODE_MEMORY_OVERSUBSCRIPTION=2
+```
+
+The equivalent node flags are `--cpu-oversubscription` and
+`--memory-oversubscription`. In a workload profile's `admission` object,
+`cpu_oversubscription` and `memory_oversubscription` can set lower aggregate
+ceilings for that profile on each host. Missing fields inherit the host
+settings. The server's `MAX_SANDBOXES` in `/etc/paperplanes/server.env` and
+the profile's `max_per_node` remain independent count limits. Drain the node
+before restarting the node and server to apply policy changes.
+
+To admit memory commitments above usable RAM, provision encrypted disk swap
+on a dedicated host. The effective commitment limit is the smaller of the ratio
+times usable RAM and usable RAM plus 90% of disk swap. Keep system services
+within the configured memory reserve and leave swap enabled while VMs run.
+Firecracker cgroups can swap up to their guest RAM allocation when the
+effective profile ratio exceeds 1. The node budgets all non-swappable
+commitment against RAM. It rejects launches that lack available RAM or swap
+headroom, or when 10-second full memory PSI reaches 1%. These controls cover
+new admissions. Guest working sets can still grow concurrently, and heavy swap
+can raise latency. Size the workload from measured sustained usage.
+
+Warm clones share an immutable snapshot memory file. Firecracker maps the file
+privately and allocates private pages on guest writes. The node still charges
+the full commitment. Firecracker also supports guest-cooperative ballooning.
+Free page reporting depends on guest support, and hinting is a developer-preview
+feature. The capacity budget uses host-observed memory and disk swap.
+[Firecracker v1.14.1 snapshot design](https://github.com/firecracker-microvm/firecracker/blob/v1.14.1/docs/snapshotting/snapshot-support.md)
+· [Firecracker v1.14.1 balloon device](https://github.com/firecracker-microvm/firecracker/blob/v1.14.1/docs/ballooning.md)
+
+The authenticated node diagnostics response includes logical CPUs, physical
+RAM, committed vCPU and memory, effective host limits, remaining RAM and swap,
+and memory pressure. The [density collector](../bench/density/README.md)
+records these fields under `node_diagnostics.capacity`.
+
 ## Verify the installation
 
 Check both services and the authenticated inventory.

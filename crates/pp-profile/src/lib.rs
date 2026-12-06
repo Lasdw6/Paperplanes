@@ -111,6 +111,14 @@ pub enum Lifecycle {
 #[serde(deny_unknown_fields)]
 pub struct Admission {
     pub max_per_node: NonZeroU32,
+    /// Optional ceiling on this profile's aggregate vCPU commitment.
+    #[schemars(range(min = 1, max = 8))]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cpu_oversubscription: Option<u8>,
+    /// Optional ceiling on this profile's aggregate memory commitment.
+    #[schemars(range(min = 1, max = 8))]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub memory_oversubscription: Option<u8>,
 }
 
 impl<'de> Deserialize<'de> for Admission {
@@ -123,11 +131,15 @@ impl<'de> Deserialize<'de> for Admission {
             #[serde(rename = "launch_concurrency")]
             _launch_concurrency: Option<NonZeroU32>,
             max_per_node: NonZeroU32,
+            cpu_oversubscription: Option<u8>,
+            memory_oversubscription: Option<u8>,
         }
 
         let parsed = PersistedAdmission::deserialize(deserializer)?;
         Ok(Self {
             max_per_node: parsed.max_per_node,
+            cpu_oversubscription: parsed.cpu_oversubscription,
+            memory_oversubscription: parsed.memory_oversubscription,
         })
     }
 }
@@ -187,6 +199,18 @@ impl Profile {
         }
         if self.resources.shm_mb > self.resources.memory_mb.get() {
             return Err(ValidationError("shm_mb cannot exceed memory_mb"));
+        }
+        if [
+            self.admission.cpu_oversubscription,
+            self.admission.memory_oversubscription,
+        ]
+        .into_iter()
+        .flatten()
+        .any(|ratio| !(1..=8).contains(&ratio))
+        {
+            return Err(ValidationError(
+                "oversubscription ratios must be between 1 and 8",
+            ));
         }
         if let StartMode::Warm {
             pool_size: Some(size),

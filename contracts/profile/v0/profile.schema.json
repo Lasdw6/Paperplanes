@@ -51,9 +51,29 @@
     "Admission": {
       "type": "object",
       "properties": {
+        "cpu_oversubscription": {
+          "description": "Optional ceiling on this profile's aggregate vCPU commitment.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint8",
+          "maximum": 8,
+          "minimum": 1
+        },
         "max_per_node": {
           "type": "integer",
           "format": "uint32",
+          "minimum": 1
+        },
+        "memory_oversubscription": {
+          "description": "Optional ceiling on this profile's aggregate memory commitment.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint8",
+          "maximum": 8,
           "minimum": 1
         }
       },
