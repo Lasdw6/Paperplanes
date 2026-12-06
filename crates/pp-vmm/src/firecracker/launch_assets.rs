@@ -48,14 +48,9 @@ impl From<fs::Metadata> for Stamp {
 
 impl LaunchAssets {
     pub(super) fn open(sandbox_directory: &Path) -> io::Result<Self> {
-        Self::open_owned(
-            sandbox_directory.join("launch-assets"),
-            0,
-            sandbox_directory.metadata()?.dev(),
-        )
-    }
-
-    fn open_owned(directory: PathBuf, owner: u32, device: u64) -> io::Result<Self> {
+        let directory = sandbox_directory.join("launch-assets");
+        let owner = unsafe { libc::geteuid() };
+        let device = sandbox_directory.metadata()?.dev();
         match DirBuilder::new().mode(0o700).create(&directory) {
             Ok(()) => {}
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
@@ -129,6 +124,14 @@ impl LaunchAssets {
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {
                     self.install(&source_file, &path, &digest, check)?
                 }
+                Err(error)
+                    if error.kind() == io::ErrorKind::InvalidData
+                        || error.raw_os_error() == Some(libc::ELOOP) =>
+                {
+                    tracing::warn!(target: "pp_create", %digest, %error, "replacing invalid cached launch asset");
+                    delete_cache_entry(&path)?;
+                    self.install(&source_file, &path, &digest, check)?
+                }
                 Err(error) => return Err(error),
             };
             entries.assets.insert(digest.clone(), asset);
@@ -159,12 +162,14 @@ impl LaunchAssets {
         let metadata = file.metadata()?;
         if !metadata.is_file() || metadata.uid() != self.owner || metadata.mode() & 0o7777 != 0o444
         {
-            return Err(io::Error::other(
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
                 "cached launch asset must be a read-only regular file",
             ));
         }
         if digest_file(&file, check)? != digest {
-            return Err(io::Error::other(
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
                 "cached launch asset failed its SHA-256 verification",
             ));
         }
@@ -264,25 +269,16 @@ fn digest_file(file: &File, check: CreateCheck<'_>) -> io::Result<String> {
 mod tests {
     use super::*;
     use crate::firecracker::stage_kernel;
-
-    fn open_cache(state: &Path) -> LaunchAssets {
-        LaunchAssets::open_owned(
-            state.join("cache"),
-            unsafe { libc::geteuid() },
-            state.metadata().unwrap().dev(),
-        )
-        .unwrap()
-    }
+    use std::{sync::Barrier, thread};
 
     #[test]
     fn stages_kernel_by_link_and_collects_replaced_cache_entry() {
         let state = tempfile::tempdir().unwrap();
-        let cache_path = state.path().join("cache");
-        let cache = open_cache(state.path());
+        let cache = LaunchAssets::open(state.path()).unwrap();
         let source = state.path().join("source");
         fs::write(&source, b"first kernel").unwrap();
         let digest = format!("{:x}", Sha256::digest(b"first kernel"));
-        let cached = cache_path.join(digest);
+        let cached = cache.directory.join(digest);
         let first_jail = state.path().join("first");
         let second_jail = state.path().join("second");
         stage_kernel(&source, &first_jail, &cache, CreateCheck::default()).unwrap();
@@ -294,7 +290,7 @@ mod tests {
         assert_eq!(first.ino(), fs::metadata(&cached).unwrap().ino());
 
         drop(cache);
-        let cache = open_cache(state.path());
+        let cache = LaunchAssets::open(state.path()).unwrap();
         assert!(cached.exists());
         fs::write(&source, b"replacement kernel").unwrap();
         let replacement = state.path().join("replacement");
@@ -313,7 +309,7 @@ mod tests {
         if source_dir.path().metadata().unwrap().dev() == state.path().metadata().unwrap().dev() {
             return;
         }
-        let cache = open_cache(state.path());
+        let cache = LaunchAssets::open(state.path()).unwrap();
         let source = source_dir.path().join("vmlinux");
         let kernel = b"kernel on a separate mount";
         fs::write(&source, kernel).unwrap();
@@ -333,19 +329,83 @@ mod tests {
     }
 
     #[test]
-    fn refuses_a_corrupt_cached_inode() {
+    fn replaces_a_corrupt_cached_inode_from_the_verified_source() {
         let state = tempfile::tempdir().unwrap();
-        let cache_path = state.path().join("cache");
-        let cache = open_cache(state.path());
+        let cache = LaunchAssets::open(state.path()).unwrap();
         let source = state.path().join("source");
         fs::write(&source, b"valid kernel").unwrap();
         let digest = format!("{:x}", Sha256::digest(b"valid kernel"));
-        let cached = cache_path.join(digest);
+        let cached = cache.directory.join(digest);
         fs::write(&cached, b"corrupt kernel").unwrap();
         fs::set_permissions(&cached, Permissions::from_mode(0o444)).unwrap();
+        let old = File::open(&cached).unwrap();
         let jail = state.path().join("jail");
-        let error = stage_kernel(&source, &jail, &cache, CreateCheck::default()).unwrap_err();
+        stage_kernel(&source, &jail, &cache, CreateCheck::default()).unwrap();
+
+        let replacement = cached.metadata().unwrap();
+        assert_eq!(fs::read(&jail).unwrap(), b"valid kernel");
+        assert_eq!(replacement.ino(), jail.metadata().unwrap().ino());
+        assert_ne!(replacement.ino(), old.metadata().unwrap().ino());
+        assert_eq!(replacement.mode() & 0o7777, 0o444);
+    }
+
+    #[test]
+    fn refuses_to_publish_staged_bytes_that_do_not_match_the_source_digest() {
+        let state = tempfile::tempdir().unwrap();
+        let cache = LaunchAssets::open(state.path()).unwrap();
+        let source = state.path().join("source");
+        fs::write(&source, b"changed since hashing").unwrap();
+        let digest = format!("{:x}", Sha256::digest(b"expected kernel"));
+        let cached = cache.directory.join(&digest);
+        let error = cache
+            .install(
+                &File::open(&source).unwrap(),
+                &cached,
+                &digest,
+                CreateCheck::default(),
+            )
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
         assert!(error.to_string().contains("SHA-256"));
-        assert!(!jail.exists());
+        assert!(cache.directory.read_dir().unwrap().next().is_none());
+    }
+
+    #[test]
+    fn concurrent_lookups_reuse_one_inode_for_the_same_digest() {
+        let state = tempfile::tempdir().unwrap();
+        let cache = LaunchAssets::open(state.path()).unwrap();
+        let sources = [state.path().join("first"), state.path().join("second")];
+        let kernel = b"shared by every worker";
+        for source in &sources {
+            fs::write(source, kernel).unwrap();
+        }
+        let digest = format!("{:x}", Sha256::digest(kernel));
+        let workers = 8;
+        let barrier = Barrier::new(workers);
+        thread::scope(|scope| {
+            let lookups: Vec<_> = (0..workers)
+                .map(|index| {
+                    let (source, cache, barrier) =
+                        (&sources[index % sources.len()], &cache, &barrier);
+                    scope.spawn(move || {
+                        barrier.wait();
+                        let first = cache.asset(source, CreateCheck::default()).unwrap();
+                        let inode = first.metadata().unwrap().ino();
+                        for _ in 0..32 {
+                            let hit = cache.asset(source, CreateCheck::default()).unwrap();
+                            assert_eq!(hit.metadata().unwrap().ino(), inode);
+                        }
+                        inode
+                    })
+                })
+                .collect();
+            let expected = lookups
+                .into_iter()
+                .map(|worker| worker.join().unwrap())
+                .collect::<Vec<_>>();
+            let installed = cache.directory.join(digest).metadata().unwrap();
+            assert!(expected.iter().all(|inode| *inode == installed.ino()));
+        });
+        assert_eq!(cache.directory.read_dir().unwrap().count(), 2);
     }
 }

@@ -132,6 +132,13 @@ To use reflinks for custom images, place their root filesystems in
 directory. A create
 that would consume the headroom returns HTTP 409 <code>capacity_exceeded</code>
 with scope <code>host</code> and the limiting resource's counts in MiB.
+
+The node shares verified guest kernels from a cache on the sandbox volume.
+Firecracker's jailer gives each process its own executable inode by copying
+the Firecracker binary into each jail. With the default binary on the system
+volume and jails on the sandbox volume, each executable copy crosses
+filesystems. [Firecracker jailer staging](https://github.com/firecracker-microvm/firecracker/blob/v1.14.1/src/jailer/src/env.rs#L430-L474)
+
 Each sandbox has a cgroup v2 CPU quota for its vCPUs plus a quarter of one
 host core for the monitor and I/O work. Its memory limit includes monitor
 overhead and a host-side drive cache allowance of one-quarter of guest memory,
