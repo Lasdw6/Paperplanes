@@ -205,6 +205,7 @@ def check_guided_policies(files):
     assert local_decision(initial, "acm:RequestCertificate", "*", request)
     assert not local_decision(initial, "acm:RequestCertificate", "*", {**request, "acm:DomainNames": [hostname, "unrelated.example.net"]})
     assert not local_decision(initial, "acm:RequestCertificate", "*", {**request, "acm:CertificateAuthority": ["arn:example"]})
+    assert not local_decision(initial, "acm:RequestCertificate", "*", {**request, "acm:Export": ["ENABLED"]})
     assert local_decision(initial, "acm:AddTagsToCertificate", cert, cert_tags)
     assert not local_decision(initial, "acm:AddTagsToCertificate", cert, {**cert_tags, "aws:RequestTag/ppr.owner": ["somebody"]})
     assert local_decision(initial, "acm:DescribeCertificate", cert, ownership)

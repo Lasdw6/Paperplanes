@@ -165,6 +165,8 @@ def local_decision(documents, action, resource, context):
             return True
         if operator in ("StringEquals", "StringEqualsIfExists"):
             return bool(set(actual).intersection(expected))
+        if operator == "StringLike":
+            return any(fnmatchcase(item, pattern) for item in actual for pattern in expected)
         if operator == "ForAllValues:StringEquals":
             return all(item in expected for item in actual)
         if operator == "ForAllValues:StringLike":

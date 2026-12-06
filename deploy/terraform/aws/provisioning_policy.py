@@ -106,8 +106,7 @@ def policies(deployment, *, managed_resources=None):
                 vpc_id = existing["vpc_id"] if existing else "vpc-*"
                 # CreateHostedZone exposes the VPC, while the new zone ID is assigned by AWS.
                 allow(runner, "route53:CreateHostedZone", "*", {
-                    "ForAllValues:StringLike": {"route53:VPCs": [f"VPCId={vpc_id},VPCRegion={region}"]},
-                    "Null": {"route53:VPCs": "false"},
+                    "StringLike": {"route53:VPCs": f"VPCId={vpc_id},VPCRegion={region}"},
                 })
                 # Hosted zones support no tag IAM condition for this separate API.
                 allow(runner, "route53:ChangeTagsForResource", zone_arn)
@@ -220,6 +219,7 @@ def policies(deployment, *, managed_resources=None):
                 tag_keys = [TAG, "Name", "ppr.owner", "PaperplanesTestExpiresAt"]
                 allow(public_endpoint, "acm:RequestCertificate", "*", {
                     "StringEquals": {**tags, "aws:RequestedRegion": region, "acm:ValidationMethod": "DNS"},
+                    "StringEqualsIfExists": {"acm:Export": "DISABLED"},
                     "ForAllValues:StringEquals": {"acm:DomainNames": [endpoint["hostname"]], "aws:TagKeys": tag_keys},
                     "Null": {"acm:DomainNames": "false", "acm:CertificateAuthority": "true"},
                 })
