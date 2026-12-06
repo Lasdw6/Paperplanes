@@ -432,3 +432,79 @@ The API reports HTTP 503 with code `storage_unavailable` after a fatal SQLite re
 The server retries every five seconds. It reopens SQLite under the existing state lock, verifies a synchronous WAL commit, and reconciles missing VMs before admitting creates again. A writable filesystem and a readable database are required. Normal lock contention is handled by SQLite's busy timeout.
 
 If Linux aborts the filesystem journal or remounts it read-only, repair the state volume using the filesystem's recovery procedure. Stop the API service first if the volume must be unmounted. Keep the node running so existing VMs can survive. After repairing or restoring the state volume, check SQLite integrity and start the API service if it was stopped. The server log records when storage becomes available. If a repair replaces SQLite or its lock file, restart the API to acquire the state lock on the repaired volume.
+## Upgrade an enrolled host
+
+Use Fleet's **Upgrade hosts** action for hosts with the current Pilot and
+the host operation service enabled. Install both components from reviewed,
+verified releases before enabling upgrades on an existing host. The installer
+provides the host operation service, timer and executable. For an existing
+managed runtime, an operator can install those files directly from the reviewed
+checkout without restarting the runtime:
+
+~~~bash
+sudo install -m 0750 install/host-ops.py /usr/local/sbin/paperplanes-host-ops
+sudo install -m 0644 install/paperplanes-host-ops.{service,timer} /etc/systemd/system/
+sudo systemctl daemon-reload
+~~~
+
+Create `/etc/paperplanes-host-ops/releases.json` as root with mode `0600`.
+Use the release tags and independently verified SHA-256 digests. For Pilot
+pin the Linux archive. For the runtime pin the release's `SHA256SUMS` file.
+The file is a map from component to tag to digest:
+
+~~~json
+{
+  "pilot": { "v0.1.0-alpha.4": "<64 lowercase hex characters>" },
+  "runtime": { "v0.1.0-alpha.12": "<64 lowercase hex characters>" }
+}
+~~~
+
+Run `sudo paperplanes-host-ops --enable`. The timer checks the local inbox and
+Pilot reconnects with the operations capability. In **Fleet**, select the hosts,
+enter the same release tags and digests, and approve the rollout. The console
+waits for each host to finish before sending the command to the next. If a host
+fails or rolls back, the rollout stops. Fleet shows progress and
+`sudo journalctl -u paperplanes-host-ops.service` shows host-side details.
+
+Runtime upgrades are for the managed hosted layout, with the bundled guest
+image and the existing Firecracker, jailer, profiles and systemd units. Choose
+releases that publish a checksummed `guest-protocol` matching the installed
+guest generation. The console requires a ready spare in
+the same placement with matching profiles. Route hosted admissions through
+the console and suspend any direct local admissions while upgrading. Pilot
+restarts leave the runtime and its sandboxes running. Runtime upgrades drain
+hosted admissions, wait for active and retained sandboxes to clear, and restart
+the runtime only after the database is idle. Drain times out after 24 hours.
+If the runtime or Pilot health check fails, the host restores the previous
+binaries and runtime database before reopening admissions.
+
+If Fleet reports **Needs operator recovery**, keep the host drained. The
+operation journal and any backups are under `/var/lib/paperplanes-host-ops`.
+Use the journal to recover the services and confirm admissions before
+starting another rollout. Keep an operator Session Manager or SSH path
+available during the rollout.
+
+## Uninstall a host
+
+Have a customer operator approve teardown. Stop sending new work to the host and
+let running work finish. Delete retained sandboxes through their normal
+approval flow. Move any protected sandboxes to safety before retiring the host.
+Export any data and logs you need to retain.
+
+In the console, open **Settings**, find the enrollment under **Pilot**, and
+choose **Revoke**. Verify the enrollment shows **Revoked**. Do this before
+removing certificates so the console can invalidate the active and staged
+renewal certificates and disconnect the host.
+
+On the runtime host, run `sudo paperplanes-uninstall --approved --enrollment-revoked`.
+If the installed release predates that command, run `sudo bash install/uninstall.sh
+--approved --enrollment-revoked` from a trusted checkout of this repository.
+The command refuses to proceed while sandbox jails exist.
+
+Verify that `command -v pilot` and `command -v paperplanes` find no binary, that
+`systemctl list-unit-files 'paperplanes-*' 'pilot.service'` shows no installed
+units, and that `/etc/pilot`, `/var/lib/pilot`, `/etc/paperplanes` and
+`/var/lib/paperplanes` are gone. The uninstaller removes managed data from the
+sandbox filesystem. Independently managed mounts, shared packages and the
+host's journal are owned by the operator. For a Terraform-managed AWS host,
+complete the [AWS teardown and verification](aws-hosted.md#tear-down-and-verify).

@@ -66,7 +66,7 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
-      - run: python3 -B -m unittest discover -s install -p test_validate_metal.py
+      - run: python3 -B -m unittest discover -s install
       - name: Test physical IOPS limits
         run: |
           test_bin="$(cargo test -p pp-vmm --locked --no-run --message-format=json |
@@ -104,7 +104,9 @@ jobs:
           cargo build --locked --release -p paperplanes -p pp-guest --target x86_64-unknown-linux-musl
           file target/x86_64-unknown-linux-musl/release/paperplanes | grep -E 'statically linked|static-pie linked'
           file target/x86_64-unknown-linux-musl/release/pp-guest | grep -E 'statically linked|static-pie linked'
+          target/x86_64-unknown-linux-musl/release/pp-guest --protocol-version | grep -Ex '[1-9][0-9]*'
           bash -n install/install.sh
+          bash -n install/uninstall.sh
           bash -n images/build-rootfs.sh
       - name: Test hosted SDK against the runtime
         working-directory: packages/sdk

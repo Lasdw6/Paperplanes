@@ -28,8 +28,10 @@ A customer-side runner drives the module with a manifest and saved plan.
    connection. Run `paperplanes-enroll` on the host and wait for console
    readiness.
 6. Before decommissioning, record the deployed resources with
-   `deployment.py receipt MANIFEST`. Review and approve a saved destroy plan.
-   After applying it, run `deployment.py verify-empty RECEIPT`.
+   `deployment.py receipt MANIFEST`. Revoke the Pilot, run the
+   [host uninstall](../../../docs/install.md#uninstall-a-host) over Session
+   Manager, and review and approve a saved destroy plan. After applying it,
+   run `deployment.py verify-empty RECEIPT`.
 
 Run these commands from the root using `python3 ../deployment.py`. The runner
 role provisions infrastructure and reads or writes state. The runtime instance

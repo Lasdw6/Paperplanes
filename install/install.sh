@@ -189,6 +189,7 @@ if [[ -n "$release" ]]; then
     if [[ -n "$release_checksums_sha256" ]]; then
         printf '%s  %s\n' "$release_checksums_sha256" SHA256SUMS | as_builder sha256sum --check --strict --status -
     fi
+    if grep -q '  guest-protocol$' "$build/SHA256SUMS"; then files+=(guest-protocol); fi
     for file in "${files[@]}"; do
         as_builder curl -fsSL --retry 3 --proto '=https' "$release_url/$file" -o "$build/$file"
     done
@@ -230,6 +231,21 @@ else
     fi
 fi
 
+if "$managed_image"; then
+    if [[ -f "$build/guest-protocol" ]]; then
+        guest_protocol="$(cat "$build/guest-protocol")"
+    elif [[ -z "$release" ]]; then
+        guest_protocol="$(as_builder "$bin/pp-guest" --protocol-version)"
+    else
+        # Legacy releases bundled generation 4 before publishing the marker.
+        guest_protocol=4
+    fi
+    if [[ ! "$guest_protocol" =~ ^[1-9][0-9]*$ ]]; then
+        echo "The bundled guest image needs a valid protocol generation." >&2
+        exit 2
+    fi
+fi
+
 if ! id paperplanes >/dev/null 2>&1; then
     useradd --system --user-group --no-create-home --shell /usr/sbin/nologin paperplanes
 fi
@@ -267,7 +283,7 @@ rm -f -- "$staged_rootfs"
 staged_rootfs=
 ln -sfn -- "$base_image" "$data/assets/agent-rootfs.ext4"
 if "$managed_image"; then
-    printf '4\n' > "$data/assets/agent-rootfs.pp-guest"
+    printf '%s\n' "$guest_protocol" > "$data/assets/agent-rootfs.pp-guest"
 else
     rm -f -- "$data/assets/agent-rootfs.pp-guest"
 fi
@@ -308,7 +324,18 @@ printf 'net.ipv4.ip_forward = 1\n' > /etc/sysctl.d/90-paperplanes-forwarding.con
 sysctl -q -p /etc/sysctl.d/90-paperplanes-forwarding.conf
 install -m 0644 "$source_dir"/install/*.service /etc/systemd/system/
 install -m 0644 "$source_dir/install/paperplanes-node.socket" /etc/systemd/system/
+install -m 0644 "$source_dir/install/paperplanes-host-ops.timer" /etc/systemd/system/
 install -m 0644 "$source_dir/install/paperplanes-tmpfiles.conf" /etc/tmpfiles.d/paperplanes.conf
+printf '%s\n' "$sandbox_dir" > "$work/sandbox-dir"
+install -m 0644 "$work/sandbox-dir" "$data/sandbox-dir"
+if [[ -n "$release" ]]; then
+    printf '%s\n' "$release" > "$work/release"
+    install -m 0644 "$work/release" "$data/release"
+else
+    rm -f -- "$data/release"
+fi
+install -m 0750 "$source_dir/install/uninstall.sh" /usr/local/sbin/paperplanes-uninstall
+install -m 0750 "$source_dir/install/host-ops.py" /usr/local/sbin/paperplanes-host-ops
 systemd-tmpfiles --create /etc/tmpfiles.d/paperplanes.conf
 systemctl daemon-reload
 exec {node_lock_fd}>&-
