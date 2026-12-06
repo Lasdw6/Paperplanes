@@ -25,11 +25,12 @@ Use `--resume OLD_DIR --out NEW_DIR` to reassess a completed run and continue th
 
 The latency knee includes the concurrent create burst. A create-bound knee can precede any steady-state CPU or disk limit. The phase windows show where that happened. Use the same runner, its transport, image, stock profiles and capacity limits in every paired run. The fleet starts with an empty customer sandbox inventory and can retain the runtime's internal paused clones. The collector includes those clones in host resource totals. Warm adoption keeps the original jail and cgroup IDs, so the harness checks the observed running cohort size against successful creates and retains those host IDs through the hold.
 
-Use `--capacity-only --counts N,M` with `idle` or `small` to measure fixed
-cohorts near an admission ceiling. The harness runs the typed workload and
+Use `--capacity-only --counts N,M` with `idle`, `small`, `min-idle`, or
+`min-light` to measure fixed cohorts near an admission ceiling. The harness runs the typed workload and
 checks create success, survival, OOM counters and full host pressure. It
 records latency and I/O PSI for each cohort. This mode evaluates each count
-once without a single-guest baseline or a latency knee.
+once without a single-guest baseline or a latency knee, and continues to
+the next requested count after a cohort fails its health grade.
 
 ### Attribute the limit
 
