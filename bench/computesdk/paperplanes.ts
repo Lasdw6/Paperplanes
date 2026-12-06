@@ -1,12 +1,12 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { execFile } from 'node:child_process';
 import { channel } from 'node:diagnostics_channel';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { promisify } from 'node:util';
+import { setTimeout as delay } from 'node:timers/promises';
 import { defineProvider } from '@computesdk/provider';
 import { PaperplanesHttpClient } from '@paperplanes/http-client';
 import type { InstanceInfo, RunCommandOptions } from 'computesdk';
+import { collectHost, evidenceDirectory, incompleteDax, taskEvidence } from './evidence.ts';
 
 interface Config {
   client: PaperplanesHttpClient;
@@ -38,14 +38,13 @@ interface ExecReply {
 interface Attempt {
   activeExecs: number;
   failed: boolean;
+  guestExitCode?: number;
   guestOomKills?: number;
   capture?: Promise<void>;
 }
 
 const attempts = new Map<string, Attempt>();
-const runHostCollector = promisify(execFile);
 const sandboxIdPattern = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
-const daxPhases = ['prepare', 'cache_clear', 'bun_download', 'bun_unpack', 'clone', 'install', 'typecheck'];
 const traceHttp = process.env.PP_BENCH_TRACE_HTTP === '1';
 const httpTrace = new AsyncLocalStorage<HttpTrace>();
 if (traceHttp) {
@@ -88,15 +87,6 @@ async function requireSuccess(response: Response, operation: string) {
   }
 }
 
-function incompleteDax(command: string, reply: ExecReply) {
-  if (!command.includes('BENCH_DONE')) return false;
-  const lines = reply.stdout.split('\n');
-  return !lines.some((line) => line.startsWith('BENCH_DONE\t'))
-    || lines.some((line) => line.startsWith('BENCH_FAIL\t'))
-    || reply.stderr.split('\n').some((line) => line.startsWith('BENCH_ERROR\t'))
-    || !daxPhases.every((phase) => lines.some((line) => line.startsWith(`BENCH_PHASE\t${phase}\t`)));
-}
-
 async function captureEvidence(config: Config, id: string, attempt: Attempt) {
   if (!sandboxIdPattern.test(id)) throw new Error('Invalid sandbox ID for evidence capture');
   const collectGuest = async () => {
@@ -108,28 +98,40 @@ async function captureEvidence(config: Config, id: string, attempt: Attempt) {
     const reply = await response.json() as ExecReply;
     return { exit_code: reply.exit_code, stdout: reply.stdout.slice(-32_768), stderr: reply.stderr.slice(-4_096) };
   };
-  const collectHost = async () => {
-    const { stdout } = await runHostCollector(process.env.PP_BENCH_HOST_COLLECTOR!, [id], {
-      timeout: 4_000,
-      killSignal: 'SIGKILL',
-      maxBuffer: 64 * 1024,
-    });
-    return JSON.parse(stdout) as object;
-  };
-  const [guest, host] = await Promise.allSettled([collectGuest(), collectHost()]);
+  const [guest, host] = await Promise.allSettled([collectGuest(), collectHost(id)]);
   const result = (capture: PromiseSettledResult<unknown>) => capture.status === 'fulfilled'
     ? capture.value
     : { error: capture.reason instanceof Error ? capture.reason.message : String(capture.reason) };
-  const directory = process.env.PP_BENCH_EVIDENCE_DIR ?? 'results/paperplanes-evidence';
+  const directory = evidenceDirectory();
   await mkdir(directory, { recursive: true, mode: 0o700 });
   await writeFile(join(directory, `${id}.json`), JSON.stringify({
     captured_at: new Date().toISOString(),
     failed_exec: attempt.failed,
     unfinished_exec: attempt.activeExecs > 0,
+    guest_exit_code: attempt.guestExitCode ?? null,
     guest_oom_kills: attempt.guestOomKills ?? null,
     guest_dmesg: result(guest),
     host_cgroup: result(host),
   }, null, 2) + '\n', { mode: 0o600 });
+}
+
+async function deleteSandbox(config: Config, id: string) {
+  let failure: unknown;
+  for (const backoff of [0, 100, 250]) {
+    if (backoff) await delay(backoff);
+    try {
+      const response = await request(
+        config, 'DELETE', `/${encodeURIComponent(id)}`, undefined, undefined, AbortSignal.timeout(2_500),
+      );
+      if (response.status !== 404) await requireSuccess(response, 'destroy');
+      await response.body?.cancel();
+      return;
+    } catch (error) {
+      failure = error;
+    }
+  }
+  console.error(`Paperplanes could not delete sandbox ${id} after three attempts:`, failure);
+  throw failure;
 }
 
 const provider = defineProvider<Sandbox, Config>({
@@ -187,9 +189,7 @@ const provider = defineProvider<Sandbox, Config>({
           await attempt.capture;
         }
         attempts.delete(id);
-        const response = await request(config, 'DELETE', `/${encodeURIComponent(id)}`);
-        if (response.status !== 404) await requireSuccess(response, 'destroy');
-        await response.body?.cancel();
+        await deleteSandbox(config, id);
       },
       runCommand: async (sandbox, command, options?: RunCommandOptions) => {
         const started = performance.now();
@@ -211,20 +211,26 @@ const provider = defineProvider<Sandbox, Config>({
           await requireSuccess(response, 'exec');
           const reply = await response.json() as ExecReply;
           const completed = performance.now();
-          attempt.failed ||= reply.exit_code !== 0 || incompleteDax(command, reply);
+          const evidence = taskEvidence.getStore();
+          const oom = (reply.guest_oom_kills ?? 0) > 0;
+          const incomplete = evidence?.mode === 'dax' && incompleteDax(reply.stdout, reply.stderr);
+          attempt.guestExitCode = reply.exit_code;
+          attempt.failed ||= reply.exit_code !== 0 || oom || incomplete;
           if (reply.guest_oom_kills !== undefined) {
             attempt.guestOomKills = (attempt.guestOomKills ?? 0) + reply.guest_oom_kills;
+            if (evidence) evidence.guestOomKills = (evidence.guestOomKills ?? 0) + reply.guest_oom_kills;
           }
           if (execTrace) {
             execTrace.bodyMs = completed;
             console.error(JSON.stringify({ event: 'paperplanes_burst_http', id, create: createTrace, exec: execTrace }));
           }
+          const failure = oom ? `Paperplanes guest reported ${reply.guest_oom_kills} OOM kills`
+            : incomplete ? 'Paperplanes DAX output is missing a complete phase trace' : '';
           return {
-            exitCode: reply.exit_code,
+            exitCode: reply.exit_code || (failure ? 1 : 0),
             stdout: reply.stdout,
-            stderr: reply.stderr,
+            stderr: failure ? `${reply.stderr}\n${failure}` : reply.stderr,
             durationMs: completed - started,
-            guestOomKills: reply.guest_oom_kills,
           };
         } catch (error) {
           attempt.failed = true;

@@ -41,6 +41,16 @@ jobs:
       - name: Verify hosted auth fixtures
         working-directory: .
         run: node --test contracts/runtime-api/hosted-v1/auth.test.cjs
+      - name: Check ComputeSDK failure evidence
+        working-directory: .
+        run: |
+          scratch="$(mktemp -d)"
+          cp bench/computesdk/{evidence.ts,paperplanes.ts,evidence.test.mts} "$scratch"
+          mkdir -p "$scratch/node_modules/@paperplanes"
+          ln -s "$PWD/clients/node" "$scratch/node_modules/@paperplanes/http-client"
+          ln -s "$PWD/packages/sdk/node_modules/@computesdk" "$scratch/node_modules/@computesdk"
+          node --test "$scratch/evidence.test.mts"
+          python3 -B -m unittest discover -s bench/computesdk
       - name: Check density harness
         working-directory: .
         run: |
