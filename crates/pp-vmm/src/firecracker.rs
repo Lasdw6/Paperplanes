@@ -79,14 +79,14 @@ pub struct Firecracker {
     snapshots: PathBuf,
     warm: WarmStarts,
     verified_bases: rootfs::VerifiedBases,
-    machines: Mutex<HashMap<Uuid, Arc<Machine>>>,
+    machines: Arc<Mutex<HashMap<Uuid, Arc<Machine>>>>,
     exit_events: Arc<reaper::ExitEvents>,
     leases: leases::LeaseMonitor,
     boot_id: Uuid,
-    snapshot_disk_mib: AtomicU64,
+    snapshot_disk_mib: Arc<AtomicU64>,
     retained_dir: PathBuf,
     retained: Mutex<()>,
-    retained_disk_mib: AtomicU64,
+    retained_disk_mib: Arc<AtomicU64>,
     network_setups: NetworkSetups,
     network_pool: NetworkPool,
     host_network: Arc<HostNetwork>,
@@ -323,14 +323,14 @@ impl Firecracker {
             snapshots,
             warm,
             verified_bases: rootfs::VerifiedBases::default(),
-            machines: Mutex::new(HashMap::new()),
+            machines: Arc::new(Mutex::new(HashMap::new())),
             exit_events: Arc::new(reaper::ExitEvents::new()?),
             leases: leases::LeaseMonitor::start()?,
             boot_id,
-            snapshot_disk_mib: AtomicU64::new(0),
+            snapshot_disk_mib: Arc::new(AtomicU64::new(0)),
             retained_dir,
             retained: Mutex::new(()),
-            retained_disk_mib: AtomicU64::new(retained_disk_mib),
+            retained_disk_mib: Arc::new(AtomicU64::new(retained_disk_mib)),
             network_setups: NetworkSetups::new(limits.network_setup_concurrency),
             network_pool: NetworkPool::new(Arc::clone(&host_network), MAX_SLOTS, UID_BASE),
             host_network,
@@ -587,12 +587,8 @@ impl Firecracker {
     ) -> Result<(), VmmError> {
         // Clones retain the full logical budget until deletion. statvfs also
         // sees any extents already written, so the admission bound is conservative.
-        let reserved = self.snapshot_disk_mib.load(Ordering::Acquire)
-            + self.retained_disk_mib.load(Ordering::Acquire)
-            + machines
-                .values()
-                .map(|machine| machine.reserved_disk_mib.load(Ordering::Acquire))
-                .sum::<u64>();
+        let reserved =
+            disk_commitment_mib(machines, &self.snapshot_disk_mib, &self.retained_disk_mib);
         let disk = available_disk_mib(&self.jails, self.limits.disk_reserve_mib, reserved)
             .map_err(driver_error)?;
         check_capacity("disk", disk, reserved, requested)
@@ -922,12 +918,12 @@ impl Firecracker {
         let reserve = self.limits.memory_reserve_mib;
         let memory = Memory::read(policy).map_err(driver_error)?;
         let disk_reserve = self.limits.disk_reserve_mib;
-        let disk = available_disk_mib(
-            &self.jails,
-            disk_reserve,
-            self.retained_disk_mib.load(Ordering::Acquire),
-        )
-        .map_err(driver_error)?;
+        let disk_committed = {
+            let machines = self.machines()?;
+            disk_commitment_mib(&machines, &self.snapshot_disk_mib, &self.retained_disk_mib)
+        };
+        let disk =
+            available_disk_mib(&self.jails, disk_reserve, disk_committed).map_err(driver_error)?;
         let demands: Vec<_> = profiles
             .iter()
             .map(|profile| {
@@ -960,12 +956,24 @@ impl Firecracker {
             .unwrap_or(0);
         let smallest_disk = demands.iter().map(|(_, disk)| *disk).min().unwrap_or(0);
         let storage = self.jails.clone();
+        let machines = Arc::clone(&self.machines);
+        let snapshot_disk = Arc::clone(&self.snapshot_disk_mib);
+        let retained_disk = Arc::clone(&self.retained_disk_mib);
         let host_has_headroom = move || {
+            let Ok(disk_committed) = machines
+                .lock()
+                .map(|machines| disk_commitment_mib(&machines, &snapshot_disk, &retained_disk))
+            else {
+                return false;
+            };
+            // A prewarmed stack uses a namespace mountpoint under /run. It
+            // allocates no sandbox-volume bytes. Only prepare another stack
+            // when it could be used by at least the least disk-intensive VM.
             Memory::read(policy).is_ok_and(|memory| {
                 memory
                     .check_pressure(reserve, smallest_guest, false)
                     .is_ok()
-            }) && available_disk_mib(&storage, disk_reserve, 0)
+            }) && available_disk_mib(&storage, disk_reserve, disk_committed)
                 .is_ok_and(|disk| disk >= smallest_disk)
                 && host::host_fd_headroom(1).unwrap_or(false)
         };
@@ -2177,6 +2185,19 @@ fn drive_count(config: &MachineConfig) -> u64 {
     } else {
         1
     }
+}
+
+fn disk_commitment_mib(
+    machines: &HashMap<Uuid, Arc<Machine>>,
+    snapshots: &AtomicU64,
+    retained: &AtomicU64,
+) -> u64 {
+    snapshots.load(Ordering::Acquire)
+        + retained.load(Ordering::Acquire)
+        + machines
+            .values()
+            .map(|machine| machine.reserved_disk_mib.load(Ordering::Acquire))
+            .sum::<u64>()
 }
 
 fn matches_profile(requested: &MachineConfig, existing: &MachineConfig) -> bool {

@@ -476,7 +476,16 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorEnvelope'
         '503':
-          description: Runtime state storage is unavailable
+          description: Runtime state storage is unavailable or delete workers are busy
+          headers:
+            Retry-After:
+              schema:
+                type:
+                - integer
+                - 'null'
+                format: int32
+                minimum: 0
+              description: Retry delay in seconds when workers are busy
           content:
             application/json:
               schema:
@@ -786,7 +795,16 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorEnvelope'
         '503':
-          description: Runtime state storage is unavailable
+          description: Runtime state storage is unavailable or lifecycle workers are busy
+          headers:
+            Retry-After:
+              schema:
+                type:
+                - integer
+                - 'null'
+                format: int32
+                minimum: 0
+              description: Retry delay in seconds when workers are busy
           content:
             application/json:
               schema:
@@ -853,7 +871,16 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorEnvelope'
         '503':
-          description: Runtime state storage is unavailable
+          description: Runtime state storage is unavailable or lifecycle workers are busy
+          headers:
+            Retry-After:
+              schema:
+                type:
+                - integer
+                - 'null'
+                format: int32
+                minimum: 0
+              description: Retry delay in seconds when workers are busy
           content:
             application/json:
               schema:
@@ -1009,6 +1036,7 @@ components:
       - method_not_allowed
       - conflict
       - capacity_exceeded
+      - lifecycle_busy
       - create_queue_full
       - create_queue_timeout
       - not_implemented

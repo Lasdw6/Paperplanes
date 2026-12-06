@@ -119,10 +119,11 @@ impl IntoResponse for HostedFailure {
             }),
         )
             .into_response();
-        if matches!(self.1, "create_queue_full" | "create_queue_timeout") {
-            response
-                .headers_mut()
-                .insert(axum::http::header::RETRY_AFTER, "1".parse().unwrap());
+        if matches!(
+            self.1,
+            "lifecycle_busy" | "create_queue_full" | "create_queue_timeout"
+        ) {
+            http_error::set_lifecycle_retry_after(&mut response);
         }
         response
     }
@@ -137,6 +138,11 @@ impl From<HttpError> for HostedFailure {
                 StatusCode::CONFLICT,
                 "conflict",
                 "hosted operation conflicts with local state",
+            ),
+            ErrorCode::LifecycleBusy => Self(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "lifecycle_busy",
+                "sandbox lifecycle workers are busy",
             ),
             ErrorCode::CreateQueueFull => Self(
                 StatusCode::TOO_MANY_REQUESTS,
@@ -214,6 +220,8 @@ async fn create(
         return Err(HostedFailure::denied());
     }
     let deadline = cap_budget(&mut request.budget)?;
+    // The short guard caps local queuing. The caller's bounded operation deadline
+    // includes that time and remains authoritative for actual provisioning.
     let permit = state
         .app
         .create_worker(deadline.min(std::time::Instant::now() + crate::CREATE_QUEUE_WAIT))
@@ -397,7 +405,7 @@ async fn delete(
     Ok(Json(
         state
             .app
-            .run(move |runtime| runtime.hosted_delete(request))
+            .delete(move |runtime| runtime.hosted_delete(request))
             .await?,
     ))
 }

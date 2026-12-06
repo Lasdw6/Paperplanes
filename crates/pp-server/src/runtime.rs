@@ -1221,7 +1221,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn saturated_creates_queue_without_taking_another_worker() {
+    async fn burst_waiters_keep_order_and_leave_a_worker_for_delete() {
         use axum::{
             body::Body,
             http::{Request, StatusCode, header},
@@ -1235,35 +1235,67 @@ mod tests {
                     Store::in_memory("test").unwrap(),
                     &pp_profile::built_in_profiles().unwrap(),
                     None,
-                    NonZeroU32::new(2).unwrap(),
+                    NonZeroU32::new(4).unwrap(),
                 )
                 .unwrap(),
             ),
             guests: Arc::new(GuestSlots::default()),
             mutations: Arc::new(Semaphore::new(1)),
-            create_queue: Arc::new(Semaphore::new(1)),
+            deletes: Arc::new(Semaphore::new(1)),
+            create_queue: Arc::new(Semaphore::new(2)),
+            create_queue_limit: 2,
         };
+        let started = Instant::now();
+        let existing = state
+            .runtime
+            .create(
+                &CreateSandbox {
+                    profile_id: "agent".into(),
+                    labels: Default::default(),
+                },
+                None,
+                started,
+                started,
+            )
+            .unwrap();
+        let CreateOutcome::Ready(existing, lease) = existing else {
+            panic!("expected an existing sandbox")
+        };
+        drop(lease);
+        state.runtime.publish_sandbox(existing.id).unwrap();
         let worker = state.mutations.acquire().await.unwrap();
-        let deadline = Instant::now() + Duration::from_secs(2);
-        let waiting = state.create_worker(deadline);
-        tokio::pin!(waiting);
-        assert!(
-            std::future::poll_fn(|cx| std::task::Poll::Ready(waiting.as_mut().poll(cx)))
-                .await
-                .is_pending()
-        );
         let app = crate::v0_router(
             state.clone(),
             crate::RuntimeToken::new("test-token").unwrap(),
         );
-        let request = Request::post("/v0/sandboxes")
-            .header(header::CONTENT_TYPE, "application/json")
-            .header(header::AUTHORIZATION, "Bearer test-token")
-            .body(Body::from(r#"{"profile_id":"agent"}"#))
-            .unwrap();
-        let response = app.oneshot(request).await.unwrap();
+        let create = || {
+            Request::post("/v0/sandboxes")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, "Bearer test-token")
+                .body(Body::from(r#"{"profile_id":"agent"}"#))
+                .unwrap()
+        };
+        let first = app.clone().oneshot(create());
+        let second = app.clone().oneshot(create());
+        tokio::pin!(first, second);
+        std::future::poll_fn(|cx| {
+            assert!(first.as_mut().poll(cx).is_pending());
+            assert!(second.as_mut().poll(cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        let response = app.clone().oneshot(create()).await.unwrap();
         assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
-        assert_eq!(response.headers()[header::RETRY_AFTER], "1");
+        assert_eq!(response.headers()[header::RETRY_AFTER], "2");
+        let delete = Request::delete(format!("/v0/sandboxes/{}", existing.id))
+            .header(header::AUTHORIZATION, "Bearer test-token")
+            .body(Body::empty())
+            .unwrap();
+        let response = tokio::time::timeout(Duration::from_secs(2), app.oneshot(delete))
+            .await
+            .expect("delete waited behind a create burst")
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
         let expiry = state
             .create_worker(Instant::now())
             .await
@@ -1271,10 +1303,18 @@ mod tests {
             .unwrap()
             .into_response();
         assert_eq!(expiry.status(), StatusCode::SERVICE_UNAVAILABLE);
-        assert_eq!(expiry.headers()[header::RETRY_AFTER], "1");
+        assert_eq!(expiry.headers()[header::RETRY_AFTER], "2");
         drop(worker);
-        assert!(waiting.await.is_ok());
-        assert_eq!(state.create_queue.available_permits(), 1);
+        // Leave the first HTTP future unpolled while the released worker is
+        // assigned. The second client must still wait for the earlier claim.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), &mut second)
+                .await
+                .is_err()
+        );
+        assert_eq!(first.await.unwrap().status(), StatusCode::CREATED);
+        assert_eq!(second.await.unwrap().status(), StatusCode::CREATED);
+        assert_eq!(state.create_queue.available_permits(), 2);
     }
 
     #[tokio::test]
@@ -1314,7 +1354,9 @@ mod tests {
             runtime: Arc::clone(&runtime),
             guests: Arc::new(GuestSlots::default()),
             mutations: Arc::new(Semaphore::new(1)),
+            deletes: Arc::new(Semaphore::new(1)),
             create_queue: Arc::new(Semaphore::new(2)),
+            create_queue_limit: 2,
         };
         let request = CreateSandbox {
             profile_id: original.profile_id.clone(),

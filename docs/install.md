@@ -149,8 +149,12 @@ The API runs up to 128 lifecycle workers at once. A create can wait for a
 worker for up to 15 seconds across all reservation retries. The shared
 per-server backlog is bounded by the configured sandbox cap and sorted
 by arrival. A full queue returns 429 and an expired wait returns 503.
-Both include a `Retry-After` header in seconds. The queue shares capacity
-across callers. Deletion has separate worker headroom.
+Both ask clients to wait at least two seconds through `Retry-After: 2`.
+The queue shares capacity across callers. Delete requests use a separate
+16-worker lane. Pause, resume and delete return 503 with the same backoff
+when their workers are busy. For hosted creates, the caller's remaining
+operation budget includes worker wait time and governs provisioning after
+the local queue accepts the request.
 
 When the pool is empty, the node builds stacks on demand. The default setup
 concurrency follows the CPUs available to the node, with a minimum of 8 and

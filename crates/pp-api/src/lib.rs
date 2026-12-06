@@ -187,6 +187,7 @@ pub enum ErrorCode {
     MethodNotAllowed,
     Conflict,
     CapacityExceeded,
+    LifecycleBusy,
     CreateQueueFull,
     CreateQueueTimeout,
     NotImplemented,
