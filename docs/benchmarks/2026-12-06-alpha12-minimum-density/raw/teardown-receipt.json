@@ -1,0 +1,51 @@
+{
+  "region": "us-east-2",
+  "metal_launched_at": "2026-12-06T15:46:25-05:00",
+  "runner_launched_at": "2026-12-06T15:46:29-05:00",
+  "termination_requested_at": "2026-12-06T22:06:34.951916+00:00",
+  "teardown_verified_at": "2026-12-06T22:19:03.553510+00:00",
+  "aws_inventory_after": {
+    "instances": [],
+    "spot_requests": [],
+    "subnets": [],
+    "volumes": [],
+    "network_interfaces": [],
+    "elastic_ips": [],
+    "security_groups": [],
+    "route_tables": [],
+    "gateways": [],
+    "vpcs": []
+  },
+  "terminal_checks": {
+    "instances": [
+      {
+        "type": "m7i.metal-24xl",
+        "state": "terminated"
+      },
+      {
+        "type": "t3.medium",
+        "state": "terminated"
+      }
+    ],
+    "active_metal": [],
+    "direct_volume_inventory": [],
+    "direct_eni_inventory": [],
+    "spot": {
+      "State": "cancelled",
+      "Status": "instance-terminated-by-user"
+    },
+    "historical_tag_metadata_counts": {
+      "instance": 2,
+      "volume": 4,
+      "network-interface": 2,
+      "spot-instances-request": 1
+    }
+  },
+  "estimated_usd": {
+    "metal_compute": 6.4646,
+    "runner_compute": 0.0163,
+    "gp3": 0.8966,
+    "public_ipv4": 0.0134,
+    "total": 7.39
+  }
+}

@@ -1,0 +1,186 @@
+{
+  "sandbox_device": "259:0",
+  "holds": {
+    "capacity-432:hold": {
+      "first_seq": 6,
+      "last_seq": 156,
+      "duration_seconds": 300.248,
+      "counts": {
+        "stable_running_vms": 432,
+        "vms_with_reads": 95,
+        "vms_with_writes": 432
+      },
+      "sandbox_device_total_read_write_mib": [
+        0.836,
+        1445.762
+      ],
+      "sandbox_device_p95_read_write_mib_s": [
+        0.0,
+        1.048
+      ],
+      "sandbox_device_write_p95_by_30_s_mib_s": [
+        330.767,
+        138.321,
+        2.089,
+        1.048,
+        0.004,
+        0.004,
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "full_io_stalls_above_5pct": [
+        {
+          "end_seq": 18,
+          "elapsed_seconds": 24.021,
+          "full_io_pct": 26.941,
+          "device_write_mib_s": 330.767
+        },
+        {
+          "end_seq": 21,
+          "elapsed_seconds": 30.026,
+          "full_io_pct": 9.847,
+          "device_write_mib_s": 148.039
+        },
+        {
+          "end_seq": 22,
+          "elapsed_seconds": 32.027,
+          "full_io_pct": 5.874,
+          "device_write_mib_s": 138.321
+        },
+        {
+          "end_seq": 49,
+          "elapsed_seconds": 86.071,
+          "full_io_pct": 5.913,
+          "device_write_mib_s": 1.998
+        }
+      ],
+      "device_average_write_request_kib": 90.07972546394889,
+      "vmm_parent_read_write_mib": [
+        0.836,
+        16.875
+      ],
+      "stable_vmm_leaves_read_write_mib": [
+        0.742,
+        16.75
+      ],
+      "per_vmm_median_read_write_mib": [
+        0.0,
+        0.039
+      ],
+      "per_vmm_max_read_write_mib": [
+        0.008,
+        0.039
+      ],
+      "host_vmstat_delta": {
+        "pswpin": 0,
+        "pswpout": 0,
+        "pgscan_direct": 0,
+        "oom_kill": 0
+      },
+      "vmm_cgroup_memory_stat_delta": {
+        "file": 2646016,
+        "file_dirty": -1769472,
+        "file_writeback": 0,
+        "pgmajfault": 0,
+        "pgscan_direct": 0
+      },
+      "host_swap_free_kib": [
+        805306364,
+        805306364
+      ]
+    },
+    "capacity-432:create-through-hold": {
+      "first_seq": 2,
+      "last_seq": 156,
+      "duration_seconds": 308.256,
+      "counts": {
+        "stable_running_vms": 0,
+        "vms_with_reads": 0,
+        "vms_with_writes": 0
+      },
+      "sandbox_device_total_read_write_mib": [
+        5.062,
+        1626.57
+      ],
+      "sandbox_device_p95_read_write_mib_s": [
+        0.0,
+        10.04
+      ],
+      "sandbox_device_write_p95_by_30_s_mib_s": [
+        34.939,
+        330.767,
+        2.089,
+        1.998,
+        0.004,
+        0.004,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "full_io_stalls_above_5pct": [
+        {
+          "end_seq": 18,
+          "elapsed_seconds": 32.029,
+          "full_io_pct": 26.941,
+          "device_write_mib_s": 330.767
+        },
+        {
+          "end_seq": 21,
+          "elapsed_seconds": 38.034,
+          "full_io_pct": 9.847,
+          "device_write_mib_s": 148.039
+        },
+        {
+          "end_seq": 22,
+          "elapsed_seconds": 40.035,
+          "full_io_pct": 5.874,
+          "device_write_mib_s": 138.321
+        },
+        {
+          "end_seq": 49,
+          "elapsed_seconds": 94.079,
+          "full_io_pct": 5.913,
+          "device_write_mib_s": 1.998
+        }
+      ],
+      "device_average_write_request_kib": 59.810675093363976,
+      "vmm_parent_read_write_mib": [
+        5.062,
+        125.824
+      ],
+      "stable_vmm_leaves_read_write_mib": [
+        0.0,
+        0.0
+      ],
+      "per_vmm_median_read_write_mib": [
+        null,
+        null
+      ],
+      "per_vmm_max_read_write_mib": [
+        null,
+        null
+      ],
+      "host_vmstat_delta": {
+        "pswpin": 0,
+        "pswpout": 0,
+        "pgscan_direct": 0,
+        "oom_kill": 0
+      },
+      "vmm_cgroup_memory_stat_delta": {
+        "file": 106156032,
+        "file_dirty": 0,
+        "file_writeback": 0,
+        "pgmajfault": 0,
+        "pgscan_direct": 0
+      },
+      "host_swap_free_kib": [
+        805306364,
+        805306364
+      ]
+    }
+  }
+}
