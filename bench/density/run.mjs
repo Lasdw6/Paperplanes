@@ -33,7 +33,7 @@ if (options.help) {
   console.log('  --setup-batch N  Small-tier fixture uploads per batch (default 8)');
   console.log('  --guest-memory-mib 128|256|512  Required for the minimum-size tiers');
   console.log('  --health-only  Use completion and health criteria for the minimum-size tiers');
-  console.log('  --capacity-only  Test the specified idle or small counts without baseline latency thresholds');
+  console.log('  --capacity-only  Test explicit idle, small or minimum-size counts without a latency baseline');
   console.log('  --create-batch N  Build a standing cohort in groups of N (default: one burst)');
   process.exit(0);
 }
@@ -47,8 +47,8 @@ const healthOnly = Boolean(options['health-only']);
 const capacityOnly = Boolean(options['capacity-only']);
 const holdMetrics = healthOnly ? ['create', 'exec'] : workout?.metrics;
 if (healthOnly && !minimum) throw new Error('--health-only requires a minimum-size tier');
-if (capacityOnly && (!['idle', 'small'].includes(tier) || !options.counts || options.resume)) {
-  throw new Error('--capacity-only requires idle or small with explicit --counts and a fresh report');
+if (capacityOnly && ((!minimum && !['idle', 'small'].includes(tier)) || !options.counts || options.resume)) {
+  throw new Error('--capacity-only requires idle, small or a minimum-size tier with explicit --counts and a fresh report');
 }
 const createBatch = options['create-batch'] === undefined ? null : Number(options['create-batch']);
 if (createBatch !== null && (!Number.isSafeInteger(createBatch) || createBatch < 1)) {

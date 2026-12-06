@@ -1,0 +1,5 @@
+2026-12-06T21:12:40Z
+/usr/local/bin/firecracker size_bytes=3432416 device=66307 links=1
+/var/lib/paperplanes/assets/linux-x86_64.vmlinux size_bytes=44278288 device=66307 links=1
+/var/lib/paperplanes-sandboxes/launch-assets/e41c7048bd2475e7e788153823fcb9166a7e0b78c4c443bd6446d015fa735f53 size_bytes=44278288 device=66304 links=594
+jail executable size_bytes=3432416 device=66304 links=1

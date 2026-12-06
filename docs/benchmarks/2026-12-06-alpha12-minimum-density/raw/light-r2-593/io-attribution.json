@@ -1,0 +1,150 @@
+{
+  "sandbox_device": "259:0",
+  "holds": {
+    "capacity-593:hold": {
+      "first_seq": 8,
+      "last_seq": 158,
+      "duration_seconds": 300.203,
+      "counts": {
+        "stable_running_vms": 593,
+        "vms_with_reads": 76,
+        "vms_with_writes": 593
+      },
+      "sandbox_device_total_read_write_mib": [
+        0.723,
+        1870.371
+      ],
+      "sandbox_device_p95_read_write_mib_s": [
+        0.0,
+        1.503
+      ],
+      "sandbox_device_write_p95_by_30_s_mib_s": [
+        503.799,
+        183.289,
+        3.202,
+        0.244,
+        0.004,
+        0.004,
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "full_io_stalls_above_5pct": [
+        {
+          "end_seq": 20,
+          "elapsed_seconds": 24.019,
+          "full_io_pct": 10.685,
+          "device_write_mib_s": 503.799
+        }
+      ],
+      "device_average_write_request_kib": 91.64361471840759,
+      "vmm_parent_read_write_mib": [
+        0.609,
+        23.039
+      ],
+      "stable_vmm_leaves_read_write_mib": [
+        0.594,
+        23.039
+      ],
+      "per_vmm_median_read_write_mib": [
+        0.0,
+        0.039
+      ],
+      "per_vmm_max_read_write_mib": [
+        0.008,
+        0.039
+      ],
+      "host_vmstat_delta": {
+        "pswpin": 0,
+        "pswpout": 0,
+        "pgscan_direct": 0,
+        "oom_kill": 0
+      },
+      "vmm_cgroup_memory_stat_delta": {
+        "file": 3067904,
+        "file_dirty": -2297856,
+        "file_writeback": 0,
+        "pgmajfault": 0,
+        "pgscan_direct": 0
+      },
+      "host_swap_free_kib": [
+        805306364,
+        805306364
+      ]
+    },
+    "capacity-593:create-through-hold": {
+      "first_seq": 2,
+      "last_seq": 158,
+      "duration_seconds": 312.214,
+      "counts": {
+        "stable_running_vms": 0,
+        "vms_with_reads": 0,
+        "vms_with_writes": 0
+      },
+      "sandbox_device_total_read_write_mib": [
+        7.062,
+        2229.348
+      ],
+      "sandbox_device_p95_read_write_mib_s": [
+        0.057,
+        22.343
+      ],
+      "sandbox_device_write_p95_by_30_s_mib_s": [
+        56.171,
+        503.799,
+        3.436,
+        3.202,
+        0.244,
+        0.004,
+        0.004,
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "full_io_stalls_above_5pct": [
+        {
+          "end_seq": 20,
+          "elapsed_seconds": 36.03,
+          "full_io_pct": 10.685,
+          "device_write_mib_s": 503.799
+        }
+      ],
+      "device_average_write_request_kib": 59.96145072494221,
+      "vmm_parent_read_write_mib": [
+        6.949,
+        178.414
+      ],
+      "stable_vmm_leaves_read_write_mib": [
+        0.0,
+        0.0
+      ],
+      "per_vmm_median_read_write_mib": [
+        null,
+        null
+      ],
+      "per_vmm_max_read_write_mib": [
+        null,
+        null
+      ],
+      "host_vmstat_delta": {
+        "pswpin": 0,
+        "pswpout": 0,
+        "pgscan_direct": 0,
+        "oom_kill": 0
+      },
+      "vmm_cgroup_memory_stat_delta": {
+        "file": 145412096,
+        "file_dirty": -126976,
+        "file_writeback": 0,
+        "pgmajfault": 0,
+        "pgscan_direct": 0
+      },
+      "host_swap_free_kib": [
+        805306364,
+        805306364
+      ]
+    }
+  }
+}

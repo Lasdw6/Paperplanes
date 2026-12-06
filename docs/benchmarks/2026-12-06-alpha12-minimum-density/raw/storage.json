@@ -1,0 +1,34 @@
+[
+    {
+        "size_gib": 768,
+        "type": "gp3",
+        "iops": 3000,
+        "throughput_mib_s": 125,
+        "encrypted": true,
+        "state": "in-use"
+    },
+    {
+        "size_gib": 30,
+        "type": "gp3",
+        "iops": 3000,
+        "throughput_mib_s": 125,
+        "encrypted": true,
+        "state": "in-use"
+    },
+    {
+        "size_gib": 4096,
+        "type": "gp3",
+        "iops": 6000,
+        "throughput_mib_s": 500,
+        "encrypted": true,
+        "state": "in-use"
+    },
+    {
+        "size_gib": 30,
+        "type": "gp3",
+        "iops": 3000,
+        "throughput_mib_s": 125,
+        "encrypted": true,
+        "state": "in-use"
+    }
+]
