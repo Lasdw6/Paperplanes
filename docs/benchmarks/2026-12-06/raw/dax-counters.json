@@ -1,0 +1,31 @@
+{
+  "sandbox exec cgroup counters": {
+    "cpu_usage_us": 462929133,
+    "vcpu_usage_us": 456490904,
+    "cpu_throttled_us": 1151,
+    "cpu_throttled_periods": 1,
+    "memory_high_events": 0,
+    "memory_max_events": 0,
+    "memory_pgscan_direct": 0,
+    "memory_current_bytes": 20993159168,
+    "memory_peak_bytes": 20994392064,
+    "memory_anon_bytes": 17080180736,
+    "memory_kernel_bytes": 78794752,
+    "memory_file_bytes": 3830231040,
+    "memory_file_dirty_bytes": 0,
+    "memory_file_writeback_bytes": 0,
+    "io_stall_us": 1954859
+  },
+  "sandbox exec guest I/O": {
+    "write_bytes": 4568436736,
+    "rx_bytes": 922685559,
+    "tx_bytes": 1903935
+  },
+  "sandbox exec guest VM counters": {
+    "major_faults": 1545,
+    "scanned_direct": 38727,
+    "scanned_kswapd": 251293,
+    "reclaimed_direct": 38080,
+    "reclaimed_kswapd": 246716
+  }
+}

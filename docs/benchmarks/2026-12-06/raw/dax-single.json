@@ -1,0 +1,27 @@
+{
+  "success": true,
+  "run": {
+    "totalMs": 90271,
+    "phasesCompleted": 7,
+    "phasesTotal": 7,
+    "prepareMs": 2984,
+    "cacheClearMs": 54,
+    "bunDownloadMs": 652,
+    "bunUnpackMs": 760,
+    "cloneMs": 2855,
+    "installMs": 23190,
+    "typecheckMs": 50629,
+    "diskAfterClone": 352624640,
+    "diskAfterInstall": 3,
+    "diskAfterTypecheck": 3,
+    "commit": "08fb47373509ba64b13441061314eeacf4264f51",
+    "bunVersion": "1.3.14",
+    "nodeVersion": "v24.23.0",
+    "architecture": "x86_64",
+    "kernel": "Linux 6.1.155",
+    "logicalCpus": "8",
+    "cpuModel": "Intel(R) Xeon(R) Processor @ 2.50GHz",
+    "memoryKib": "16401376"
+  },
+  "failure_evidence": []
+}
