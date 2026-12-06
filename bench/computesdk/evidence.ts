@@ -10,6 +10,13 @@ export const taskEvidence = new AsyncLocalStorage<{ mode: Mode; guestOomKills?: 
 export const evidenceDirectory = () => process.env.PP_BENCH_EVIDENCE_DIR ?? 'results/paperplanes-evidence';
 const runCollector = promisify(execFile);
 const phases = ['prepare', 'cache_clear', 'bun_download', 'bun_unpack', 'clone', 'install', 'typecheck'];
+let loggingPreflight: { key: string; result: Promise<void> } | undefined;
+
+export function requireTaskEvidence() {
+  const evidence = taskEvidence.getStore();
+  if (!evidence) throw new Error('Use a paperplanes-dax or paperplanes-tti benchmark entrypoint for Paperplanes evidence');
+  return evidence;
+}
 
 export function incompleteDax(stdout: string, stderr: string) {
   const lines = stdout.split('\n');
@@ -32,13 +39,31 @@ export async function collectHost(argument: string) {
 
 export async function checkNodeLogging() {
   const environment = await collectHost('--check-log');
+  if (typeof environment.rust_log !== 'string') throw new Error('The live node RUST_LOG was unavailable');
+  const levels = environment.rust_log.split(',')
+    .flatMap((directive) => {
+      const match = /^\s*pp_exec_stats\s*=(.*)$/.exec(directive);
+      return match ? [match[1].trim().toLowerCase()] : [];
+    });
+  const effective = levels.at(-1);
   const enabled = ['warn', 'info', 'debug', 'trace'];
-  if (typeof environment.rust_log !== 'string' || !enabled.includes(String(environment.pp_exec_stats))) {
+  if (!effective || levels.includes('off') || !enabled.includes(effective)) {
     throw new Error('The live node must enable pp_exec_stats at warn or a more verbose level');
+  }
+  if (effective !== environment.pp_exec_stats) {
+    throw new Error('The reported pp_exec_stats level does not match the live node RUST_LOG');
   }
   const directory = evidenceDirectory();
   await mkdir(directory, { recursive: true, mode: 0o700 });
   await writeFile(join(directory, 'environment.json'), JSON.stringify(environment, null, 2) + '\n', { mode: 0o600 });
+}
+
+export function preflightNodeLogging() {
+  const key = JSON.stringify([process.env.PP_BENCH_URL, process.env.PP_BENCH_HOST_COLLECTOR, evidenceDirectory()]);
+  if (loggingPreflight?.key === key) return loggingPreflight.result;
+  const result = checkNodeLogging();
+  loggingPreflight = { key, result };
+  return result;
 }
 
 export function evidenceTask<T extends BaseParticipant>(mode: Mode, task: BenchmarkTask<T>): BenchmarkTask<T> {

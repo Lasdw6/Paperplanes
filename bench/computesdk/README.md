@@ -82,6 +82,8 @@ keeps guest OOM warnings available while detailed exec sampling stays off.
 Before the first timed attempt, both Paperplanes entrypoints check the live
 systemd node process and write its effective logging configuration to the
 evidence directory. They fail before running if the target cannot emit warnings.
+The Paperplanes participant requires this wrapped task context and verifies
+the preflight on its first create.
 
 Every Paperplanes result in `latest.json` includes `guest_oom_kills`.
 The field is null when the runtime supplied no count. A positive count

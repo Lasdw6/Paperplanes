@@ -7,7 +7,20 @@ import subprocess
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "density"))
-from host import CGROUP, UUID, node_diagnostics, read
+from host import CGROUP, UUID, node_diagnostics
+
+MAX_CGROUP_BYTES = 4096
+
+
+def read_cgroup(path):
+    try:
+        with path.open("rb") as file:
+            data = file.read(MAX_CGROUP_BYTES + 1)
+    except (FileNotFoundError, PermissionError, ProcessLookupError):
+        return None
+    if len(data) > MAX_CGROUP_BYTES:
+        raise ValueError(f"{path.name} exceeds the cgroup evidence size limit")
+    return data.decode()
 
 
 def check_log_value(rust_log):
@@ -50,7 +63,7 @@ def capture(sandbox_id):
     return {
         "numa_node": instance.get("numa_node"),
         **{
-            name: read(group / name)
+            name: read_cgroup(group / name)
             for name in ("memory.events", "memory.peak", "memory.current", "memory.max", "cpuset.mems.effective")
         },
     }

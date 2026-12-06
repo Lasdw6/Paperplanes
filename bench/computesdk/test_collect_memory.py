@@ -17,8 +17,8 @@ class CollectMemoryTests(unittest.TestCase):
         with TemporaryDirectory() as scratch:
             group = Path(scratch) / vm
             group.mkdir()
-            (group / "memory.events").write_text("oom 1\noom_kill 1\n")
-            (group / "memory.peak").write_text("512\n")
+            (group / "memory.events").write_bytes(b"oom 1\noom_kill 1\n")
+            (group / "memory.peak").write_bytes(b"512\n")
             with patch.object(memory, "CGROUP", Path(scratch)), patch.object(memory, "node_diagnostics", return_value=diagnostics):
                 captured = memory.capture(sandbox)
         self.assertEqual(captured["numa_node"], 1)
@@ -33,3 +33,11 @@ class CollectMemoryTests(unittest.TestCase):
         for rust_log in ("", "info", "pp_exec_stats=error", "pp_exec_stats=off,pp_exec_stats=warn"):
             with self.subTest(rust_log=rust_log), self.assertRaisesRegex(ValueError, "live"):
                 memory.check_log_value(rust_log)
+
+    def test_bounds_cgroup_reads(self):
+        with TemporaryDirectory() as scratch:
+            path = Path(scratch) / "memory.events"
+            self.assertIsNone(memory.read_cgroup(path))
+            path.write_bytes(b"x" * (memory.MAX_CGROUP_BYTES + 1))
+            with self.assertRaisesRegex(ValueError, "size limit"):
+                memory.read_cgroup(path)

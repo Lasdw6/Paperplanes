@@ -6,7 +6,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { defineProvider } from '@computesdk/provider';
 import { PaperplanesHttpClient } from '@paperplanes/http-client';
 import type { InstanceInfo, RunCommandOptions } from 'computesdk';
-import { collectHost, evidenceDirectory, incompleteDax, taskEvidence } from './evidence.ts';
+import { collectHost, evidenceDirectory, incompleteDax, preflightNodeLogging, requireTaskEvidence } from './evidence.ts';
 
 interface Config {
   client: PaperplanesHttpClient;
@@ -139,6 +139,8 @@ const provider = defineProvider<Sandbox, Config>({
   methods: {
     instances: {
       create: async (config) => {
+        requireTaskEvidence();
+        await preflightNodeLogging();
         const createTrace: HttpTrace | undefined = traceHttp ? { startMs: performance.now() } : undefined;
         const response = await request(config, 'POST', '', { profile_id: config.profileId }, createTrace);
         await requireSuccess(response, 'create');
@@ -192,6 +194,7 @@ const provider = defineProvider<Sandbox, Config>({
         await deleteSandbox(config, id);
       },
       runCommand: async (sandbox, command, options?: RunCommandOptions) => {
+        const evidence = requireTaskEvidence();
         const started = performance.now();
         const { config, id, createTrace } = sandbox;
         delete sandbox.createTrace;
@@ -211,14 +214,13 @@ const provider = defineProvider<Sandbox, Config>({
           await requireSuccess(response, 'exec');
           const reply = await response.json() as ExecReply;
           const completed = performance.now();
-          const evidence = taskEvidence.getStore();
           const oom = (reply.guest_oom_kills ?? 0) > 0;
-          const incomplete = evidence?.mode === 'dax' && incompleteDax(reply.stdout, reply.stderr);
+          const incomplete = evidence.mode === 'dax' && incompleteDax(reply.stdout, reply.stderr);
           attempt.guestExitCode = reply.exit_code;
           attempt.failed ||= reply.exit_code !== 0 || oom || incomplete;
           if (reply.guest_oom_kills !== undefined) {
             attempt.guestOomKills = (attempt.guestOomKills ?? 0) + reply.guest_oom_kills;
-            if (evidence) evidence.guestOomKills = (evidence.guestOomKills ?? 0) + reply.guest_oom_kills;
+            evidence.guestOomKills = (evidence.guestOomKills ?? 0) + reply.guest_oom_kills;
           }
           if (execTrace) {
             execTrace.bodyMs = completed;
@@ -250,6 +252,7 @@ export const paperplanesParticipant = {
   name: 'paperplanes',
   requiredEnvVars: ['PP_BENCH_URL', 'PP_BENCH_OPERATE_TOKEN', 'PP_BENCH_ADMIN_TOKEN', 'PP_BENCH_HOST_COLLECTOR'],
   createCompute: () => {
+    requireTaskEvidence();
     const url = process.env.PP_BENCH_URL!;
     if (httpClient?.url !== url) {
       httpClient = { url, client: new PaperplanesHttpClient(url) };

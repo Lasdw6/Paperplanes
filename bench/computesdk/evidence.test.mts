@@ -34,6 +34,7 @@ ${options.hang ? 'exec sleep 60' : `printf '%s\\n' '{"memory.events":"oom_kill 1
 `, { mode: 0o700 });
   const id = randomUUID();
   let dmesgCalls = 0;
+  let creates = 0;
   let deletes = 0;
   let serverError;
   const evidenceFile = join(evidenceDir, id + '.json');
@@ -42,7 +43,11 @@ ${options.hang ? 'exec sleep 60' : `printf '%s\\n' '{"memory.events":"oom_kill 1
     try {
       const chunks = [];
       for await (const chunk of req) chunks.push(chunk);
-      if (req.method === 'POST' && req.url === '/v0/sandboxes') return respond({ id });
+      if (req.method === 'POST' && req.url === '/v0/sandboxes') {
+        creates++;
+        await readFile(join(evidenceDir, 'environment.json'), 'utf8');
+        return respond({ id });
+      }
       if (req.method === 'POST' && req.url.endsWith('/exec')) {
         const body = JSON.parse(Buffer.concat(chunks).toString());
         if (body.argv[0] === 'dmesg') {
@@ -68,7 +73,7 @@ ${options.hang ? 'exec sleep 60' : `printf '%s\\n' '{"memory.events":"oom_kill 1
             assert.equal(payload.guest_exit_code, 0);
           }
         }
-        return res.writeHead(options.retry && deletes === 1 ? 503 : 204).end();
+        return res.writeHead(options.deleteAlwaysFails || (options.retry && deletes === 1) ? 503 : 204).end();
       }
       res.writeHead(404).end();
     } catch (error) {
@@ -88,7 +93,7 @@ ${options.hang ? 'exec sleep 60' : `printf '%s\\n' '{"memory.events":"oom_kill 1
     await rm(directory, { recursive: true, force: true });
   });
 
-  return { directory, evidenceDir, async run() {
+  return { id, directory, evidenceDir, counts: () => ({ creates, deletes }), async run() {
     const data = {};
     const workload = evidenceTask('dax', async () => {
       const sandbox = await paperplanesParticipant.createCompute().sandbox.create();
@@ -117,8 +122,25 @@ test('live logging preflight records the accepted snapshot and rejects off', asy
   await checkNodeLogging();
   const snapshot = JSON.parse(await readFile(join(rig.evidenceDir, 'environment.json'), 'utf8'));
   assert.equal(snapshot.pp_exec_stats, 'warn');
-  await writeFile(process.env.PP_BENCH_HOST_COLLECTOR, '#!/bin/sh\nprintf \'%s\\n\' \'{"rust_log":"pp_exec_stats=off","pp_exec_stats":"off"}\'\n', { mode: 0o700 });
+  await setLiveLogging({ rust_log: 'pp_exec_stats=off', pp_exec_stats: 'warn' });
   await assert.rejects(checkNodeLogging(), /live node/);
+  await setLiveLogging({ rust_log: 'pp_exec_stats=warn,pp_exec_stats=debug', pp_exec_stats: 'warn' });
+  await assert.rejects(checkNodeLogging(), /does not match/);
+  await setLiveLogging({ rust_log: 'pp_exec_stats=warn,pp_exec_stats=debug', pp_exec_stats: 'debug' });
+  await checkNodeLogging();
+  assert.equal(JSON.parse(await readFile(join(rig.evidenceDir, 'environment.json'), 'utf8')).pp_exec_stats, 'debug');
+});
+
+function setLiveLogging(values) {
+  return writeFile(process.env.PP_BENCH_HOST_COLLECTOR, `#!/bin/sh\nprintf '%s\\n' '${JSON.stringify(values)}'\n`, { mode: 0o700 });
+}
+
+test('the participant rejects unwrapped tasks and denies a bad live setup before create', async (t) => {
+  const rig = await fixture(t);
+  assert.throws(() => paperplanesParticipant.createCompute(), /benchmark entrypoint/);
+  await setLiveLogging({ rust_log: 'pp_exec_stats=off', pp_exec_stats: 'warn' });
+  await assert.rejects(rig.run(), /live node/);
+  assert.deepEqual(rig.counts(), { creates: 0, deletes: 0 });
 });
 
 test('OOM with exit zero fails, captures before retrying deletion, and reaches latest.json', async (t) => {
@@ -138,4 +160,13 @@ test('OOM with exit zero fails, captures before retrying deletion, and reaches l
 test('failed output still deletes the sandbox after bounded guest and host capture timeouts', { timeout: 8_000 }, async (t) => {
   const rig = await fixture(t, { capture: true, stdout: 'incomplete', hang: true });
   assert.deepEqual(await rig.run(), { guest_oom_kills: null });
+});
+
+test('the final DELETE failure reports the sandbox ID after three attempts', async (t) => {
+  const rig = await fixture(t, { deleteAlwaysFails: true });
+  const log = t.mock.method(console, 'error', () => {});
+  await assert.rejects(rig.run(), /HTTP 503/);
+  assert.deepEqual(rig.counts(), { creates: 1, deletes: 3 });
+  assert.equal(log.mock.calls.length, 1);
+  assert.equal(log.mock.calls[0].arguments[0], `Paperplanes could not delete sandbox ${rig.id} after three attempts:`);
 });
