@@ -70,6 +70,14 @@ Node with a 16 MiB heap limit to verify the file in each cycle. Passing
 requires successful operations and guest survival. The report retains the
 latencies without applying the standard-tier latency thresholds.
 
+| 128 MiB workload, 8× CPU and memory | Passing guests | First failed count | Guest vCPU / host CPU | Create p50 / p95 | Health exec p50 / p95 | Compute per sandbox-hour |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| [Idle, default descriptor limit](raw/min-idle-128/report.json.gz) | 118 | 119 | 1.23× | 356.58 / 741.56 ms | 5.64 / 6.10 ms | $0.04100 |
+| [Idle, raised descriptor limit](raw/min-idle-128-retry/report.json.gz) | 592 | 593 | 6.17× | 924.77 / 1,581.76 ms | 4.50 / 4.94 ms | $0.00817 |
+| [Light, raised descriptor limit](raw/min-light-128/report.json.gz) | 592 | 593 | 6.17× | 925.99 / 1,572.67 ms | 4.20 / 4.80 ms | $0.00817 |
+
+The latency values come from the second passing hold at each reported count.
+
 The inherited-limit idle control sustained **118 sandboxes** in both
 five-minute holds. Both 119-guest attempts admitted 118 and returned HTTP 409
 for the last create. The node inherited a soft `RLIMIT_NOFILE` of 1,024. Its
@@ -141,6 +149,15 @@ probes in groups of 64 outside the timed hold. The runtime fix queues guest
 operations in a bounded backlog with one pending or active operation per
 sandbox, and gives clients retryable errors for shared saturation.
 [Guest-operation queue](https://github.com/Lasdw6/Paperplanes/pull/107)
+
+The light workload held **592 sandboxes** in both runs with zero host and
+VM cgroup OOM kills and zero memory full PSI. In the second passing hold,
+the Node file check and health exec together took 28.63 ms p50 and 166.60 ms
+p95. Host CPU utilization was 3.86% p95. At 593, one create attempt ended
+after an HTTP/2 `GOAWAY` with code 0. The other reached 592 running guests
+and one paused warm clone, then received the same host reservation error
+as the idle attempts.
+[Light phase and inventory evidence](raw/min-light-128/phase-timing.json.gz)
 
 ## Admission ceilings on the measured host
 
