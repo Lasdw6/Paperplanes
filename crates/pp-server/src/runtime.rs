@@ -1221,6 +1221,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn saturated_creates_queue_without_taking_another_worker() {
+        let state = AppState {
+            runtime: Arc::new(
+                Runtime::new(
+                    Store::in_memory("test").unwrap(),
+                    &pp_profile::built_in_profiles().unwrap(),
+                    None,
+                    NonZeroU32::new(2).unwrap(),
+                )
+                .unwrap(),
+            ),
+            guests: Arc::new(GuestSlots::default()),
+            mutations: Arc::new(Semaphore::new(1)),
+            create_queue: Arc::new(Semaphore::new(1)),
+        };
+        let worker = state.mutations.acquire().await.unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let waiting = state.create_worker(deadline);
+        tokio::pin!(waiting);
+        assert!(
+            std::future::poll_fn(|cx| std::task::Poll::Ready(waiting.as_mut().poll(cx)))
+                .await
+                .is_pending()
+        );
+        assert!(state.create_worker(deadline).await.is_err());
+        drop(worker);
+        assert!(waiting.await.is_ok());
+        assert_eq!(state.create_queue.available_permits(), 1);
+    }
+
+    #[tokio::test]
     async fn pending_duplicate_replays_the_result_without_holding_a_lifecycle_worker() {
         let runtime = Arc::new(
             Runtime::new(
@@ -1257,6 +1288,7 @@ mod tests {
             runtime: Arc::clone(&runtime),
             guests: Arc::new(GuestSlots::default()),
             mutations: Arc::new(Semaphore::new(1)),
+            create_queue: Arc::new(Semaphore::new(2)),
         };
         let request = CreateSandbox {
             profile_id: original.profile_id.clone(),

@@ -198,12 +198,19 @@ async fn create(
         return Err(HostedFailure::denied());
     }
     let deadline = cap_budget(&mut request.budget)?;
+    let permit = state
+        .app
+        .create_worker(deadline.min(std::time::Instant::now() + crate::CREATE_QUEUE_WAIT))
+        .await?;
     // Unlike the standalone create handler, a disconnected caller does not cancel
     // this blocking worker. The durable attempt remains available for lookup.
     Ok(Json(
         state
             .app
-            .mutate(move |runtime| runtime.hosted_create(&state.enrollment, request, deadline))
+            .run(move |runtime| {
+                let _permit = permit;
+                runtime.hosted_create(&state.enrollment, request, deadline)
+            })
             .await?,
     ))
 }

@@ -62,7 +62,8 @@ pub use reaper::ExitReaper;
 use storage_command::run as run_storage_command;
 
 const MAX_SLOTS: u16 = 4096;
-pub const MAX_NETWORK_POOL_SIZE: u16 = 256;
+const DEFAULT_MAX_NETWORK_POOL_SIZE: u16 = 256;
+pub const MAX_NETWORK_POOL_SIZE: u16 = 1024;
 const UID_BASE: u32 = 200_000;
 const WARM_PROFILE_SLOTS: &str = "warm profile slots";
 const FIRECRACKER_VERSION: &str = "v1.14.1";
@@ -2175,7 +2176,7 @@ fn network_pool_target(
         })
         .max()
         .unwrap_or(0)
-        .min(u64::from(MAX_NETWORK_POOL_SIZE)) as usize
+        .min(u64::from(DEFAULT_MAX_NETWORK_POOL_SIZE)) as usize
 }
 
 fn reconcile(

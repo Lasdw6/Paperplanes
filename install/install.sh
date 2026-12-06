@@ -85,8 +85,8 @@ disk_reserve="${disk_reserve:-1024}"
 network_pool_size="${network_pool_size:-$(previous NETWORK_POOL_SIZE)}"
 network_setup_concurrency="${network_setup_concurrency:-$(previous NETWORK_SETUP_CONCURRENCY)}"
 if [[ -n "$network_pool_size" ]] &&
-   { [[ ! "$network_pool_size" =~ ^(0|[1-9][0-9]{0,2})$ ]] || (( network_pool_size > 256 )); }; then
-    echo "Set the network pool size to an integer from 0 to 256." >&2
+   { [[ ! "$network_pool_size" =~ ^(0|[1-9][0-9]{0,3})$ ]] || (( network_pool_size > 1024 )); }; then
+    echo "Set the network pool size to an integer from 0 to 1024." >&2
     exit 2
 fi
 if [[ -n "$network_setup_concurrency" && ! "$network_setup_concurrency" =~ ^[1-9][0-9]{0,8}$ ]]; then

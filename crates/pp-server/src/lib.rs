@@ -49,13 +49,18 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use uuid::Uuid;
+
+const CREATE_QUEUE_WAIT: Duration = Duration::from_secs(15);
+const MAX_QUEUED_CREATES: u32 = 4096;
 
 #[derive(Clone)]
 struct AppState {
     runtime: Arc<Runtime>,
     guests: Arc<GuestSlots>,
-    mutations: Arc<tokio::sync::Semaphore>,
+    mutations: Arc<Semaphore>,
+    create_queue: Arc<Semaphore>,
 }
 
 struct CancelCreateOnDrop {
@@ -129,6 +134,9 @@ impl AppState {
             let attempt = Arc::clone(&request);
             let attempt_key = key.clone();
             let mutation_started = Instant::now();
+            let permit = self
+                .create_worker(mutation_started + CREATE_QUEUE_WAIT)
+                .await?;
             let signal = Arc::new(CreateCancellation::default());
             let mut cancel = CancelCreateOnDrop {
                 runtime: Arc::clone(&self.runtime),
@@ -136,7 +144,8 @@ impl AppState {
             };
             let outcome = self
                 .clone()
-                .mutate(move |runtime| {
+                .run(move |runtime| {
+                    let _permit = permit;
                     runtime.create_with_cancellation(
                         &attempt,
                         attempt_key.as_deref(),
@@ -158,6 +167,18 @@ impl AppState {
                 }
             }
         }
+    }
+
+    async fn create_worker(&self, deadline: Instant) -> Result<OwnedSemaphorePermit, HttpError> {
+        if let Ok(permit) = Arc::clone(&self.mutations).try_acquire_owned() {
+            return Ok(permit);
+        }
+        let busy = || RuntimeError::Conflict("sandbox lifecycle workers are busy");
+        let _queued = self.create_queue.try_acquire().map_err(|_| busy())?;
+        tokio::time::timeout_at(deadline.into(), Arc::clone(&self.mutations).acquire_owned())
+            .await
+            .map_err(|_| busy())?
+            .map_err(|_| busy().into())
     }
 
     async fn wait_for_reservation(
@@ -237,7 +258,10 @@ fn runtime_state(
     let state = AppState {
         runtime: Arc::new(Runtime::new(store, profiles, node, max_sandboxes)?),
         guests: Arc::new(GuestSlots::default()),
-        mutations: Arc::new(tokio::sync::Semaphore::new(128)),
+        mutations: Arc::new(Semaphore::new(128)),
+        create_queue: Arc::new(Semaphore::new(
+            max_sandboxes.get().min(MAX_QUEUED_CREATES) as usize
+        )),
     };
     if let Ok(handle) = tokio::runtime::Handle::try_current() {
         let expiry_runtime = Arc::downgrade(&state.runtime);

@@ -138,9 +138,13 @@ installed workload profile can admit, bounded by its <code>max_per_node</code>,
 available host memory and disk, and 256 stacks. The node gives each sandbox a
 stack with its own egress rules, destroys that stack on deletion, and refills
 the pool in the background. Pass <code>--network-pool-size</code> to the
-installer or node to set the number of idle stacks explicitly. A value
-of 0 disables prebuilding. Use 0 for an existing installation when
+installer or node to set the number of idle stacks explicitly, up to 1,024.
+A value of 0 disables prebuilding. Use 0 for an existing installation when
 running the metal validation script's zero-network-resources check.
+
+The API runs up to 128 lifecycle workers at once. A create can wait for a
+worker for up to 15 seconds, bounded by the server's sandbox cap and the
+request's deadline where supplied. Deletion has separate worker headroom.
 
 When the pool is empty, the node builds stacks on demand. The default setup
 concurrency follows the CPUs available to the node, with a minimum of 8 and
