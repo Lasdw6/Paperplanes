@@ -62,7 +62,7 @@ def main():
     parser.add_argument("report", type=Path, nargs="*", help="JSON files produced on this instance")
     parser.add_argument("--aws-prices", type=Path, default=HERE / "aws-us-east-2.json")
     parser.add_argument("--instance-store", action="store_true", help="sandbox storage is included in the EC2 host rate")
-    parser.add_argument("--ratio", type=int, choices=(1, 2, 4), help="use the corresponding vCPU:pCPU cap")
+    parser.add_argument("--ratio", type=int, choices=(1, 2, 4, 8), help="use the corresponding vCPU cap in the report")
     parser.add_argument("--allow-lower-bound", action="store_true")
     parser.add_argument("--runner-hour", type=float, help="runner/API and its storage, USD/h before sharing")
     parser.add_argument("--runner-hosts", type=int, default=1, help="hosts sharing the runner/API")

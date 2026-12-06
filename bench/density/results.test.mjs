@@ -66,7 +66,7 @@ test('continues after a single noisy failure and confirms both sides of a knee',
 });
 
 test('tests the actual admission boundary even beyond the vCPU ratio targets', () => {
-  deepEqual(ratioCounts(32, 2), [16, 32, 64]);
+  deepEqual(ratioCounts(32, 2), [16, 32, 64, 128]);
   deepEqual(planCounts(32, 2, 16), [2, 4, 8, 16, 17]);
   deepEqual(planCounts(4, 2, 12), [2, 4, 8, 10, 13]);
   deepEqual(planCounts(32, 2, 128, '96,64,96'), [64, 96]);

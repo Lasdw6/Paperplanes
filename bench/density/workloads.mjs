@@ -71,7 +71,19 @@ const daxTypecheck = shell(String.raw`
   bun turbo typecheck --concurrency=${daxTypecheckConcurrency}
 `);
 
+const tiny = {
+  vcpu: 1, disk: 4096, mode: 'warm', fileRoundTrip: true,
+  metrics: ['create', 'exec'],
+};
+const lightProbe = ['node', '--max-old-space-size=32', '-e',
+  'if (require("node:fs").readFileSync("/tmp/pp-density-probe", "utf8") !== "density-ready") process.exit(1)'];
+
 export const workloads = {
+  'min-idle': { ...tiny, phases: [], paced: true },
+  'min-light': {
+    ...tiny, phases: [['read', lightProbe]], cycle: ['read', 'exec'],
+    metrics: [...tiny.metrics, 'cycle'], paced: true,
+  },
   agent: {
     profile: 'agent', vcpu: 1, memory: 1024, disk: 4096, mode: 'warm',
     prepare: agentFixture, phases: [['install', agentInstall], ['test', cpuLoop]],

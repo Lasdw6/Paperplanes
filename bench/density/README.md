@@ -7,6 +7,8 @@ A density knee is the highest measured concurrent VM count that passes before th
 | `agent` | Stock 1 vCPU / 1 GiB / 4 GiB warm agent | Install and verify a fixed 1 MiB local Debian package, run two PBKDF2 workers, and probe exec. Use this tier for the [reliability soak](../reliability/README.md). |
 | `idle` | 2 vCPU / 2 GiB / 4 GiB, warm Burst | Create a burst and keep every VM running. Probe with a short exec every 5 seconds. Measure create, exec, per-VM Firecracker RSS, VM cgroup charges and host memory headroom. |
 | `small` | Same warm Burst profile | Run two fixed PBKDF2 workers, then install a fixed 1 MiB local npm package with an empty npm cache and issue a short exec. Repeat throughout the hold. Setup copies npm from the pinned runner using the sandbox file API, keeping the released guest image and the stock deny-by-default policy. The local package keeps workload bytes constant. This tier exercises CPU and disk. |
+| `min-idle` | 1 vCPU / 128, 256 or 512 MiB / 4 GiB, stock warm guest image | Verify a binary file write/read after create and run a health exec every five seconds. |
+| `min-light` | Same minimum-size profile | Read and validate the file in a fresh memory-capped Node process before each health exec. |
 | `large` | 8 vCPU / 16 GiB / 20 GiB, cold DAX | Install Bun 1.3.14 and shallow-fetch the pinned OpenCode revision once per VM. Repeat `bun install` and `bun turbo typecheck --concurrency=2` with fresh dependencies and a fresh Bun package cache each cycle. Issue a short exec between cycles. The fixture comes from the [pinned ComputeSDK workload](https://github.com/computesdk/benchmarks/blob/5cf32d05b39e97a15072cf1b546dba7117d84a85/benchmarks/scripts/dax-benchmark.sh) and uses the bundled image's system packages. |
 
 The large tier limits Turbo task concurrency to two after the default workload exhausted a single 16 GiB guest on c5d.metal. The report records `typecheck_concurrency`. Start with a fresh baseline when changing concurrency so the baseline and density steps measure the same workload. [c5d.metal evidence](https://github.com/Lasdw6/Paperplanes/issues/79#issuecomment-7447386330)
@@ -14,7 +16,7 @@ The large tier limits Turbo task concurrency to two after the default workload e
 ## How the harness finds the knee
 
 1. Establish the same-host single-VM baseline from 20 sequential creates with fresh guests. Five of those trials run the full workload. Every density step creates a fresh cohort concurrently, waits for every VM to be ready, runs the same setup, then starts the hold together. The hold is at least 300 seconds and four completed cycles per VM by default. Active guests run continuously and issue the short exec between cycles because the runtime allows one guest operation per VM.
-2. Step through 2, 4, 8, 16, 32, 48, 64 and 96 where applicable, the integer capacities at 1:1, 2:1 and 4:1, and a count 25% beyond 4:1 if admission permits. The default sweep includes one VM above the smaller of the installed server and profile caps so an otherwise passing sweep verifies the production admission boundary. The count at each ratio is `floor(physical_cores × ratio / vCPU_per_VM)`. Physical cores are unique online socket/core pairs from `lscpu`. SMT threads are counted separately. Pinning, disabling SMT or changing the CPU quota would change the production configuration.
+2. Step through 2, 4, 8, 16, 32, 48, 64 and 96 where applicable, plus counts at 1×, 2×, 4× and 8×. The default sweep includes one VM above the smaller of the installed server and profile caps. On an operator-configured runtime, the targets use the logical CPU count reported by node admission. Older releases use unique online socket/core pairs from `lscpu`. The report records the denominator and any observed runtime policy. Set each policy on the node before starting its run.
 3. Compare nearest-rank p50 and p95 for runner-observed create and exec latency. A latency metric degrades when its p50 increase exceeds the larger of 10% or 5 ms (25 ms for create) and its p95 increase exceeds the larger of 20% or 20 ms. For the small tier, the median sum of CPU, install and probe time degrades strictly above 115% of its baseline. For the large tier, apply the same rule to the sum of install and typecheck time. Use only complete cycles and up to four evenly distributed observations per VM. Preserve the original phase, fixture and sample timings.
 4. Any sandbox/API error, failed command, VM loss, OOM kill or timeout also fails a step. Use sustained full memory and I/O PSI and CPU PSI to attribute the binding resource. PSI alone does not degrade a cohort or invalidate a single-VM baseline. Missing host telemetry, an unverified host/API pairing or a failed workload baseline invalidates the run.
 5. Continue past an isolated failing trial. Require two failed attempts at a count before ending the ascending sweep, then bisect its interval with the preceding pass. Require two passing attempts at the reported lower boundary as well. A third attempt resolves a split result. A fully passing custom sweep reports a confirmed lower bound. Each ratio row gives the target and the highest measured passing count within the cap. A stock admission limit can censor the higher ratios.
@@ -71,16 +73,30 @@ node bench/density/run.mjs --cleanup-run "$RUN_ID" --approve-delete-created
 
 Small-tier fixture setup stages npm in groups of up to eight VMs to limit simultaneous file uploads through the private proxy. Use `--setup-batch N` to change that limit, for example `--setup-batch 4` for a proxy with tighter upload capacity. Each new small trial records its effective batch size. All VMs still start the timed small workload together.
 
+For the minimum guest check, prepare and test 128, 256 and 512 MiB profiles.
+Pass the memory in MiB as the second argument to `prepare-host.sh`, and pass
+the same size to the runner with `--guest-memory-mib`. Use `--counts 2` for
+the initial viability runs. Each trial checks file integrity, guest OOM
+counters, and at least four health cycles per VM. Minimum-size holds spread
+their probes across the five-second interval.
+
+To measure standing density at the smallest passing size, run `min-idle` and
+`min-light` with `--health-only --create-batch 64` and enough sandbox storage
+for the full cohort. Health-only runs retain latency and workload timings and
+grade the cohort on successful operations, guest and host health, and VM
+survival. Report them alongside the separate burst results and keep the
+network, disk, and warm-pool settings in the evidence.
+
 For a large-tier diagnostic run, add `--large-diagnostics`. `guest.jsonl` records filesystem space, inodes, guest OOM counters and cache directory identities before and after each cycle. It also records both complete typecheck output streams. The runner reads those streams from guest shared memory after measuring the command. The extra probes are outside the install and typecheck timings. Archive this sidecar separately and review it before publication.
 
 `host.jsonl` records the configured launch-credit capacity and refill rate. It includes live node allowance and exact per-instance grants when the installed runtime exposes them. On earlier releases it also reads the configured Firecracker writable-drive bucket. The minimum pacing bucket can mask small grants, so those observations carry an upper bound.
 
 ## Record measured results
 
-| Tier | 1:1 target / knee | 2:1 target / knee | 4:1 target / knee | Highest pass / first fail | Binding resource |
-| --- | --- | --- | --- | --- | --- |
-| Idle / parked | pending | pending | pending | pending | pending |
-| Active, small | pending | pending | pending | pending | pending |
-| Active, large | pending | pending | pending | pending | pending |
+| Tier | 1× target / knee | 2× target / knee | 4× target / knee | 8× target / knee | Highest pass / first fail | Binding resource |
+| --- | --- | --- | --- | --- | --- | --- |
+| Idle / parked | pending | pending | pending | pending | pending | pending |
+| Active, small | pending | pending | pending | pending | pending | pending |
+| Active, large | pending | pending | pending | pending | pending | pending |
 
 Record instance model and AZ, physical cores and logical CPUs, RAM, kernel, runtime revision and hashes, filesystem and storage provisioned rates, runner shape and transport, and the test date. Keep a production policy variant per report. Price the measured results with the [cost model](cost.md).
