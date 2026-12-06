@@ -205,8 +205,7 @@ impl AppState {
     }
 
     async fn create_worker(&self, deadline: Instant) -> Result<OwnedSemaphorePermit, HttpError> {
-        let started = Instant::now();
-        if started >= deadline {
+        if Instant::now() >= deadline {
             tracing::info!(target: "pp_create", create_queue_rejected = true, reason = "timeout");
             return Err(HttpError::create_queue_timeout());
         }
@@ -216,29 +215,34 @@ impl AppState {
         })?;
         // Even when a worker is free, take the same FIFO acquisition path as
         // existing waiters. A late request cannot skip the backlog limit.
-        let mut wait = CreateQueueWait(Some(started));
+        let backlog_admitted = Instant::now();
+        let mut wait = CreateQueueWait(Some(backlog_admitted));
+        let worker_requested = Instant::now();
         let result =
             tokio::time::timeout_at(deadline.into(), Arc::clone(&self.mutations).acquire_owned())
                 .await;
+        let worker_wait = worker_requested.elapsed();
         wait.0 = None;
         drop(queued);
+        let backlog_hold = backlog_admitted.elapsed();
         match result {
             Ok(Ok(permit)) if Instant::now() < deadline => {
-                self.record_create_worker(started, started.elapsed().as_millis() as u64);
+                self.record_create_worker(backlog_hold, worker_wait);
                 Ok(permit)
             }
             _ => {
                 tracing::info!(target: "pp_create", create_queue_rejected = true, reason = "timeout",
-                    create_queue_wait_ms = started.elapsed().as_millis() as u64);
+                    create_queue_wait_ms = backlog_hold.as_millis() as u64,
+                    create_worker_acquire_ms = worker_wait.as_millis() as u64);
                 Err(HttpError::create_queue_timeout())
             }
         }
     }
 
-    fn record_create_worker(&self, started: Instant, wait_ms: u64) {
+    fn record_create_worker(&self, backlog_hold: Duration, worker_wait: Duration) {
         tracing::info!(target: "pp_create",
-            create_queue_wait_ms = wait_ms,
-            create_worker_acquire_ms = started.elapsed().as_millis() as u64,
+            create_queue_wait_ms = backlog_hold.as_millis() as u64,
+            create_worker_acquire_ms = worker_wait.as_millis() as u64,
             create_workers_in_use = (CREATE_WORKERS as usize).saturating_sub(self.mutations.available_permits()),
             create_queue_permits_in_use = self.create_queue_limit.saturating_sub(self.create_queue.available_permits()));
     }

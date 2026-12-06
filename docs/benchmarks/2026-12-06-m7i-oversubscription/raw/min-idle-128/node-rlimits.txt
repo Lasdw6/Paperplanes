@@ -1,0 +1,4 @@
+2026-12-06T02:40:14Z
+LimitNOFILE=524288
+LimitNOFILESoft=1024
+Max open files            1024                 524288               files

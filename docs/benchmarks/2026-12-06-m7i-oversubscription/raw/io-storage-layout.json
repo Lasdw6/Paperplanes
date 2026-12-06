@@ -1,0 +1,6 @@
+{
+  "sandbox_filesystem": {"mount": "/var/lib/paperplanes-sandboxes", "filesystem": "xfs", "major_minor": "259:0", "configured_mib_per_second": 500},
+  "runtime_logs_and_sqlite": {"mount": "/", "filesystem": "ext4", "major_minor": "259:3"},
+  "swap": {"major_minor": "259:1", "size_gib": 768, "in_use_bytes_at_inspection": 0},
+  "sample_sink": "host.jsonl written on the separate benchmark runner"
+}

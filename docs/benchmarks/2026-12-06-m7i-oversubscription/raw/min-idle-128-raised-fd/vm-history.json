@@ -1,0 +1,200 @@
+{
+  "trial": "density-512-attempt-1",
+  "successful_create_responses": 512,
+  "after_create": {
+    "seq": 1161,
+    "utc": "2026-12-06T03:41:16.401+00:00",
+    "observed_running": 508
+  },
+  "hold_sample_count": 151,
+  "hold_samples_with_all_expected_running": 151,
+  "hold_end": {
+    "seq": 1312,
+    "utc": "2026-12-06T03:46:18.563+00:00",
+    "observed_running": 512
+  },
+  "host_oom_kill_delta": 0,
+  "parent_vm_cgroup_oom_kill_delta": 0,
+  "missing_at_after_create": [
+    {
+      "sandbox": "vm-5773cc360a3bb75c",
+      "instance": "vm-5773cc360a3bb75c",
+      "matched_initial_cgroup": false,
+      "present_in_initial_node_diagnostics": true,
+      "state_transitions": [
+        {
+          "seq": 1161,
+          "utc": "2026-12-06T03:41:16.401+00:00",
+          "state": "missing"
+        },
+        {
+          "seq": 1162,
+          "utc": "2026-12-06T03:41:18.343+00:00",
+          "state": "Running"
+        }
+      ],
+      "vm_cgroup_oom_kill_max": 0,
+      "id_linked_journal_lines": 543,
+      "id_linked_exit_or_oom_lines": 0,
+      "id_linked_create_or_exec_phases": {
+        "mutate_wait": 1,
+        "admit": 6,
+        "node_create_worker_wait": 1,
+        "node_create_worker": 26,
+        "node_create_rpc": 1,
+        "ready_store_wait": 1,
+        "ready_commit": 1,
+        "ready_write": 1,
+        "critical_path": 1,
+        "exec_guest_slot": 40,
+        "exec_worker_wait": 40,
+        "exec_lookup": 40,
+        "exec_admit": 40,
+        "exec_node_headers": 40,
+        "exec_node_body": 40,
+        "exec_node_worker_wait": 24,
+        "vsock_connect": 24,
+        "rpc_total": 24,
+        "exec_received": 24,
+        "exec_spawned": 24,
+        "exec_exited": 24,
+        "exec_node_guest": 24
+      }
+    },
+    {
+      "sandbox": "vm-f8d107a62603ae67",
+      "instance": "vm-f8d107a62603ae67",
+      "matched_initial_cgroup": false,
+      "present_in_initial_node_diagnostics": true,
+      "state_transitions": [
+        {
+          "seq": 1161,
+          "utc": "2026-12-06T03:41:16.401+00:00",
+          "state": "missing"
+        },
+        {
+          "seq": 1162,
+          "utc": "2026-12-06T03:41:18.343+00:00",
+          "state": "Running"
+        }
+      ],
+      "vm_cgroup_oom_kill_max": 0,
+      "id_linked_journal_lines": 543,
+      "id_linked_exit_or_oom_lines": 0,
+      "id_linked_create_or_exec_phases": {
+        "mutate_wait": 1,
+        "admit": 6,
+        "node_create_worker_wait": 1,
+        "node_create_worker": 26,
+        "node_create_rpc": 1,
+        "ready_store_wait": 1,
+        "ready_commit": 1,
+        "ready_write": 1,
+        "critical_path": 1,
+        "exec_guest_slot": 40,
+        "exec_worker_wait": 40,
+        "exec_lookup": 40,
+        "exec_admit": 40,
+        "exec_node_headers": 40,
+        "exec_node_body": 40,
+        "exec_node_worker_wait": 24,
+        "vsock_connect": 24,
+        "rpc_total": 24,
+        "exec_received": 24,
+        "exec_spawned": 24,
+        "exec_exited": 24,
+        "exec_node_guest": 24
+      }
+    },
+    {
+      "sandbox": "vm-8adb812f633144ba",
+      "instance": "vm-8adb812f633144ba",
+      "matched_initial_cgroup": false,
+      "present_in_initial_node_diagnostics": true,
+      "state_transitions": [
+        {
+          "seq": 1161,
+          "utc": "2026-12-06T03:41:16.401+00:00",
+          "state": "missing"
+        },
+        {
+          "seq": 1162,
+          "utc": "2026-12-06T03:41:18.343+00:00",
+          "state": "Running"
+        }
+      ],
+      "vm_cgroup_oom_kill_max": 0,
+      "id_linked_journal_lines": 543,
+      "id_linked_exit_or_oom_lines": 0,
+      "id_linked_create_or_exec_phases": {
+        "mutate_wait": 1,
+        "admit": 6,
+        "node_create_worker_wait": 1,
+        "node_create_worker": 26,
+        "node_create_rpc": 1,
+        "ready_store_wait": 1,
+        "ready_commit": 1,
+        "ready_write": 1,
+        "critical_path": 1,
+        "exec_guest_slot": 40,
+        "exec_worker_wait": 40,
+        "exec_lookup": 40,
+        "exec_admit": 40,
+        "exec_node_headers": 40,
+        "exec_node_body": 40,
+        "exec_node_worker_wait": 24,
+        "vsock_connect": 24,
+        "rpc_total": 24,
+        "exec_received": 24,
+        "exec_spawned": 24,
+        "exec_exited": 24,
+        "exec_node_guest": 24
+      }
+    },
+    {
+      "sandbox": "vm-aa30356b9bb043fb",
+      "instance": "vm-aa30356b9bb043fb",
+      "matched_initial_cgroup": false,
+      "present_in_initial_node_diagnostics": true,
+      "state_transitions": [
+        {
+          "seq": 1161,
+          "utc": "2026-12-06T03:41:16.401+00:00",
+          "state": "missing"
+        },
+        {
+          "seq": 1162,
+          "utc": "2026-12-06T03:41:18.343+00:00",
+          "state": "Running"
+        }
+      ],
+      "vm_cgroup_oom_kill_max": 0,
+      "id_linked_journal_lines": 543,
+      "id_linked_exit_or_oom_lines": 0,
+      "id_linked_create_or_exec_phases": {
+        "mutate_wait": 1,
+        "admit": 6,
+        "node_create_worker_wait": 1,
+        "node_create_worker": 26,
+        "node_create_rpc": 1,
+        "ready_store_wait": 1,
+        "ready_commit": 1,
+        "ready_write": 1,
+        "critical_path": 1,
+        "exec_guest_slot": 40,
+        "exec_worker_wait": 40,
+        "exec_lookup": 40,
+        "exec_admit": 40,
+        "exec_node_headers": 40,
+        "exec_node_body": 40,
+        "exec_node_worker_wait": 24,
+        "vsock_connect": 24,
+        "rpc_total": 24,
+        "exec_received": 24,
+        "exec_spawned": 24,
+        "exec_exited": 24,
+        "exec_node_guest": 24
+      }
+    }
+  ]
+}

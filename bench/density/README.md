@@ -18,16 +18,22 @@ The large tier limits Turbo task concurrency to two after the default workload e
 1. Establish the same-host single-VM baseline from 20 sequential creates with fresh guests. Five of those trials run the full workload. Every density step creates a fresh cohort concurrently, waits for every VM to be ready, runs the same setup, then starts the hold together. The hold is at least 300 seconds and four completed cycles per VM by default. Active guests run continuously and issue the short exec between cycles because the runtime allows one guest operation per VM.
 2. Step through 2, 4, 8, 16, 32, 48, 64 and 96 where applicable, plus counts at 1×, 2×, 4× and 8×. The default sweep includes one VM above the smaller of the installed server and profile caps. On an operator-configured runtime, the targets use the logical CPU count reported by node admission. Older releases use unique online socket/core pairs from `lscpu`. The report records that choice in `cpu_ratio_denominator` and includes any observed runtime policy. Set each policy on the node before starting its run.
 3. Compare nearest-rank p50 and p95 for runner-observed create and exec latency. A latency metric degrades when its p50 increase exceeds the larger of 10% or 5 ms (25 ms for create) and its p95 increase exceeds the larger of 20% or 20 ms. For the small tier, the median sum of CPU, install and probe time degrades strictly above 115% of its baseline. For the large tier, apply the same rule to the sum of install and typecheck time. Use only complete cycles and up to four evenly distributed observations per VM. Preserve the original phase, fixture and sample timings.
-4. Any sandbox/API error, failed command, VM loss, OOM kill or timeout also fails a step. Use sustained full memory and I/O PSI and CPU PSI to attribute the binding resource. PSI alone does not degrade a cohort or invalidate a single-VM baseline. Missing host telemetry, an unverified host/API pairing or a failed workload baseline invalidates the run.
+4. Sandbox/API errors, failed commands, VM loss, OOM kills and timeouts fail the health grade. A sampled hold also fails health on any full memory PSI or when two consecutive intervals each exceed 5% full I/O PSI. This rule applies to every tier, including `--health-only` and `--capacity-only`. The `held` grade tracks whether the entire cohort was present throughout a recorded hold. The `healthy` grade adds operation success, OOM and pressure checks. Latency thresholds affect the sweep result separately. Missing host telemetry, an unverified host/API pairing or a failed workload baseline invalidates the run.
 5. Continue past an isolated failing trial. Require two failed attempts at a count before ending the ascending sweep, then bisect its interval with the preceding pass. Require two passing attempts at the reported lower boundary as well. A third attempt resolves a split result. A fully passing custom sweep reports a confirmed lower bound. Each ratio row gives the target and the highest measured passing count within the cap. A stock admission limit can censor the higher ratios.
 
 Use `--resume OLD_DIR --out NEW_DIR` to reassess a completed run and continue the sweep using its original trials and host samples. For a lost controller, retain only saved trials and set `checkpoint_recovered_at` after verifying that the old controller has exited and the sandbox inventory is empty. The harness checks the host, profile, runtime binaries and capacity references before reusing those measurements.
 
-The headline includes the cost of a concurrent create burst. A create-bound knee can precede any steady-state CPU or disk limit. The phase windows show where that happened. Use the same runner, its transport, image, stock profiles and capacity limits in every paired run. The fleet starts with an empty customer sandbox inventory and can retain the runtime's internal paused clones. The collector includes those clones in host resource totals. Warm adoption keeps the original jail and cgroup IDs, so the harness checks the observed running cohort size against successful creates and retains those host IDs through the hold.
+The latency knee includes the concurrent create burst. A create-bound knee can precede any steady-state CPU or disk limit. The phase windows show where that happened. Use the same runner, its transport, image, stock profiles and capacity limits in every paired run. The fleet starts with an empty customer sandbox inventory and can retain the runtime's internal paused clones. The collector includes those clones in host resource totals. Warm adoption keeps the original jail and cgroup IDs, so the harness checks the observed running cohort size against successful creates and retains those host IDs through the hold.
+
+Use `--capacity-only --counts N,M` with `idle` or `small` to measure fixed
+cohorts near an admission ceiling. The harness runs the typed workload and
+checks create success, survival, OOM counters and full host pressure. It
+records latency and I/O PSI for each cohort. This mode evaluates each count
+once without a single-guest baseline or a latency knee.
 
 ### Attribute the limit
 
-`report.json` stores the installed profile, runtime binary SHA-256, service arguments, workload/hold metrics, phase-level counters and binding-resource evidence at the first failed count. `host.jsonl` records timestamped PSI totals, CPU ticks including steal, host and per-VM cgroups, memory events and RSS, filesystem free space, device I/O, per-interface counters and TCP stats, open files, netns inventory and available runtime journal events. The two files join on sampler sequence and sandbox ID. `summary.md` gives the staircase at a glance. Treat IDs and journal text as internal data.
+`report.json` stores the installed profile, runtime binary SHA-256, service arguments, workload/hold metrics, phase-level counters and binding-resource evidence at the first failed count. Each assessed step includes `grades.held` and `grades.healthy`. A null `held` means there was no recorded hold. `host.jsonl` records timestamped PSI totals, CPU ticks including steal, host and per-VM cgroups, memory events and RSS, filesystem free space, device I/O, per-interface counters and TCP stats, open files, netns inventory and available runtime journal events. The two files join on sampler sequence and sandbox ID. `summary.md` gives the staircase at a glance. Treat IDs and journal text as internal data.
 
 | Suspect | Check against the previous passing step |
 | --- | --- |
@@ -93,22 +99,22 @@ fleet (server) and profile count limits separately under `admission_limit`.
 To measure standing density at the smallest passing size, run `min-idle` and
 `min-light` with `--health-only --create-batch 64` and enough sandbox storage
 for the full cohort. Health-only runs retain latency and workload timings and
-grade the cohort on successful operations, guest and host health, and VM
-survival. Report them alongside the separate burst results and keep the
-network, disk, and warm-pool settings in the evidence.
+use the same operation, OOM and full PSI checks described above. The runner
+batches post-hold guest OOM probes separately from
+timed workload cycles. Report these holds alongside the separate burst
+results and keep the network, disk, and warm-pool settings in the evidence.
 
 For a large-tier diagnostic run, add `--large-diagnostics`. `guest.jsonl` records filesystem space, inodes, guest OOM counters and cache directory identities before and after each cycle. It also records both complete typecheck output streams. The runner reads those streams from guest shared memory after measuring the command. The extra probes are outside the install and typecheck timings. Archive this sidecar separately and review it before publication.
 
 `host.jsonl` records the configured launch-credit capacity and refill rate. It includes live node allowance and exact per-instance grants when the installed runtime exposes them. On earlier releases it also reads the configured Firecracker writable-drive bucket. The minimum pacing bucket can mask small grants, so those observations carry an upper bound.
 
-## Record measured results
+## Measured results
 
-| Tier | 1× target / knee | 2× target / knee | 4× target / knee | 8× target / knee | Highest pass / first fail | Binding resource |
-| --- | --- | --- | --- | --- | --- | --- |
-| Idle / parked | pending | pending | pending | pending | pending | pending |
-| Active, small | pending | pending | pending | pending | pending | pending |
-| Active, large | pending | pending | pending | pending | pending | pending |
-| Minimum-size idle | pending | pending | pending | pending | pending | pending |
-| Minimum-size light | pending | pending | pending | pending | pending | pending |
+The December 6 m7i report contains the 1×, 2×, 4× and 8× idle and small
+trials, minimum-size idle and light holds, and compute costs.
+[December 6 capacity and latency measurements](../../docs/benchmarks/2026-12-06-m7i-oversubscription/README.md)
+
+The December 3 report includes large-tier and additional instance results.
+[December 3 benchmark archive](../../docs/validation/density-2026-12-03.md)
 
 Record instance model and AZ, physical cores and logical CPUs, RAM, kernel, runtime revision and hashes, filesystem and storage provisioned rates, runner shape and transport, and the test date. Keep a production policy variant per report. Price the measured results with the [cost model](cost.md).

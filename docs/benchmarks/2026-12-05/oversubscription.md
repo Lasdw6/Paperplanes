@@ -1,5 +1,9 @@
 # AWS oversubscription benchmark
 
+The December 6 m7i run includes measured minimum-size standing density and an
+idle and small trial matrix at 1×, 2×, 4× and 8× CPU and memory.
+[Measured capacity, launch latency and compute costs](../2026-12-06-m7i-oversubscription/README.md)
+
 ## Historical comparison
 
 The December 3–4, 2026 m7i.metal-24xl trial used 2 vCPU, 2 GiB sandboxes

@@ -1052,7 +1052,9 @@ components:
           type:
           - string
           - 'null'
-          description: Binding host resource when reported by the node.
+          description: |-
+            Binding host resource, omitted when unknown. Common values are memory,
+            disk, file descriptors, network slots and warm profile slots.
         scope:
           $ref: '#/components/schemas/CapacityScope'
     CapacityScope:

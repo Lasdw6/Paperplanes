@@ -1,0 +1,10 @@
+{
+  "node": {
+    "journal_events": 371,
+    "wait_p95_ms": 0,
+    "wait_max_ms": 0,
+    "rejected": 0,
+    "max_sampled_queued": 1,
+    "max_sampled_workers": 86
+  }
+}

@@ -159,10 +159,13 @@ running the metal validation script's zero-network-resources check.
 
 The API runs up to 128 lifecycle workers at once. A create can wait for a
 worker for up to 15 seconds across all reservation retries. The shared
-per-server backlog is bounded by the configured sandbox cap. All creates
-acquire workers in the order they enter the worker queue. Several workers
-can run concurrently. A full queue returns 429 and an expired wait returns 503.
-Both ask clients to wait at least two seconds through `Retry-After: 2`.
+per-server backlog is bounded by the configured sandbox cap. Each create
+first takes a backlog slot, then joins the FIFO queue for a lifecycle worker.
+Several workers can run concurrently. A full backlog returns 429 and an
+expired worker wait returns 503. Both responses ask clients to wait at least
+two seconds through `Retry-After: 2`. The runtime logs time holding the backlog
+slot as `create_queue_wait_ms` and time awaiting a worker as
+`create_worker_acquire_ms`.
 The queue shares capacity across callers. Delete requests use a separate
 16-worker lane. Pause, resume and delete return 503 with the same backoff
 when their workers are busy. For hosted creates, the caller's remaining
@@ -348,8 +351,10 @@ It rebuilds templates when the node restarts or the image, kernel, or
 workload definition changes. [Firecracker snapshot security](https://github.com/firecracker-microvm/firecracker/blob/v1.14.1/docs/snapshotting/snapshot-support.md#snapshot-security-and-uniqueness)
 
 A warm profile prepares paused clones up to its <code>max_per_node</code>,
-subject to available host memory, disk, file descriptors and network slots. Set
-<code>"pool_size": 2</code> to cap the idle pool at two clones or
+subject to available host memory, disk, file descriptors and network slots.
+Host capacity errors report the profile's clone count limit as
+<code>warm profile slots</code>. Set <code>"pool_size": 2</code> to cap the
+idle pool at two clones or
 <code>"pool_size": 0</code> to use the template without a pool. Startup begins
 prefilling for up to 20 seconds. The node continues filling in the background
 as capacity frees up. A create can restore from the template
