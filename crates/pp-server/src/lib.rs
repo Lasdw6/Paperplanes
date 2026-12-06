@@ -125,7 +125,7 @@ impl AppState {
         self,
         operation: impl FnOnce(&Runtime) -> Result<T, RuntimeError> + Send + 'static,
     ) -> Result<T, HttpError> {
-        // Reserve blocking workers for deletes even during a burst of creates or resumes.
+        // Pause and resume share the lifecycle workers used by creates.
         let permit = Arc::clone(&self.mutations)
             .try_acquire_owned()
             .map_err(|_| HttpError::lifecycle_busy())?;
@@ -205,14 +205,12 @@ impl AppState {
             tracing::info!(target: "pp_create", create_queue_rejected = true, reason = "timeout");
             return Err(HttpError::create_queue_timeout());
         }
-        if let Ok(permit) = Arc::clone(&self.mutations).try_acquire_owned() {
-            self.record_create_worker(started, 0);
-            return Ok(permit);
-        }
         let queued = self.create_queue.try_acquire().map_err(|_| {
             tracing::info!(target: "pp_create", create_queue_rejected = true, reason = "full");
             HttpError::create_queue_full()
         })?;
+        // Even when a worker is free, take the same FIFO acquisition path as
+        // existing waiters. A late request cannot skip the backlog limit.
         let mut wait = CreateQueueWait(Some(started));
         let result =
             tokio::time::timeout_at(deadline.into(), Arc::clone(&self.mutations).acquire_owned())

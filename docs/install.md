@@ -147,8 +147,9 @@ running the metal validation script's zero-network-resources check.
 
 The API runs up to 128 lifecycle workers at once. A create can wait for a
 worker for up to 15 seconds across all reservation retries. The shared
-per-server backlog is bounded by the configured sandbox cap and sorted
-by arrival. A full queue returns 429 and an expired wait returns 503.
+per-server backlog is bounded by the configured sandbox cap. All creates
+acquire workers in the order they enter the worker queue. Several workers
+can run concurrently. A full queue returns 429 and an expired wait returns 503.
 Both ask clients to wait at least two seconds through `Retry-After: 2`.
 The queue shares capacity across callers. Delete requests use a separate
 16-worker lane. Pause, resume and delete return 503 with the same backoff

@@ -1318,6 +1318,46 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn late_create_cannot_skip_the_backlog_with_a_free_worker() {
+        use axum::{http::StatusCode, response::IntoResponse};
+
+        let state = crate::runtime_state(
+            Store::in_memory("test").unwrap(),
+            &pp_profile::built_in_profiles().unwrap(),
+            None,
+            NonZeroU32::MIN,
+        )
+        .unwrap();
+        let running = state
+            .mutations
+            .acquire_many(crate::CREATE_WORKERS)
+            .await
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let waiting = state.create_worker(deadline);
+        tokio::pin!(waiting);
+        assert!(
+            std::future::poll_fn(|cx| std::task::Poll::Ready(waiting.as_mut().poll(cx)))
+                .await
+                .is_pending()
+        );
+        state.mutations.add_permits(2);
+        // One permit has been assigned to the waiter, which still holds the
+        // backlog ticket until it observes the assignment. A second is free.
+        assert_eq!(state.mutations.available_permits(), 1);
+        let late = state
+            .create_worker(deadline)
+            .await
+            .err()
+            .unwrap()
+            .into_response();
+        assert_eq!(late.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert!(waiting.await.is_ok());
+        assert!(state.create_worker(deadline).await.is_ok());
+        drop(running);
+    }
+
+    #[tokio::test]
     async fn pending_duplicate_replays_the_result_without_holding_a_lifecycle_worker() {
         let runtime = Arc::new(
             Runtime::new(
