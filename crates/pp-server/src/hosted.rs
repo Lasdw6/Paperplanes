@@ -111,14 +111,20 @@ impl HostedFailure {
 
 impl IntoResponse for HostedFailure {
     fn into_response(self) -> Response {
-        (
+        let mut response = (
             self.0,
             Json(wire::HostedError {
                 code: self.1.into(),
                 message: self.2.into(),
             }),
         )
-            .into_response()
+            .into_response();
+        if matches!(self.1, "create_queue_full" | "create_queue_timeout") {
+            response
+                .headers_mut()
+                .insert(axum::http::header::RETRY_AFTER, "1".parse().unwrap());
+        }
+        response
     }
 }
 
@@ -131,6 +137,16 @@ impl From<HttpError> for HostedFailure {
                 StatusCode::CONFLICT,
                 "conflict",
                 "hosted operation conflicts with local state",
+            ),
+            ErrorCode::CreateQueueFull => Self(
+                StatusCode::TOO_MANY_REQUESTS,
+                "create_queue_full",
+                "sandbox create queue is full",
+            ),
+            ErrorCode::CreateQueueTimeout => Self(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "create_queue_timeout",
+                "sandbox create worker wait expired",
             ),
             _ => Self(
                 StatusCode::SERVICE_UNAVAILABLE,

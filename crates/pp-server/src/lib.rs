@@ -53,6 +53,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use uuid::Uuid;
 
 const CREATE_QUEUE_WAIT: Duration = Duration::from_secs(15);
+const CREATE_WORKERS: u32 = 128;
 const MAX_QUEUED_CREATES: u32 = 4096;
 
 #[derive(Clone)]
@@ -66,6 +67,17 @@ struct AppState {
 struct CancelCreateOnDrop {
     runtime: Arc<Runtime>,
     signal: Option<Arc<CreateCancellation>>,
+}
+
+struct CreateQueueWait(Option<Instant>);
+
+impl Drop for CreateQueueWait {
+    fn drop(&mut self) {
+        if let Some(started) = self.0 {
+            tracing::info!(target: "pp_create", create_queue_cancelled = true,
+                create_queue_wait_ms = started.elapsed().as_millis() as u64);
+        }
+    }
 }
 
 impl Drop for CancelCreateOnDrop {
@@ -127,6 +139,7 @@ impl AppState {
         key: Option<String>,
     ) -> Result<CreateOutcome, HttpError> {
         let started = Instant::now();
+        let deadline = started + CREATE_QUEUE_WAIT;
         let request = Arc::new(request);
         // Subscribe before claiming so a fast completion cannot be missed.
         let mut events = self.runtime.reservation_events();
@@ -134,9 +147,7 @@ impl AppState {
             let attempt = Arc::clone(&request);
             let attempt_key = key.clone();
             let mutation_started = Instant::now();
-            let permit = self
-                .create_worker(mutation_started + CREATE_QUEUE_WAIT)
-                .await?;
+            let permit = self.create_worker(deadline).await?;
             let signal = Arc::new(CreateCancellation::default());
             let mut cancel = CancelCreateOnDrop {
                 runtime: Arc::clone(&self.runtime),
@@ -160,7 +171,9 @@ impl AppState {
             match outcome {
                 CreateOutcome::Ready(..) | CreateOutcome::Replay(_) => return Ok(outcome),
                 CreateOutcome::Pending(id) => {
-                    if let Some(sandbox) = self.wait_for_reservation(id, &mut events).await? {
+                    if let Some(sandbox) =
+                        self.wait_for_reservation(id, &mut events, deadline).await?
+                    {
                         return Ok(CreateOutcome::Replay(sandbox));
                     }
                     // A failed create released its claim. Reserve again atomically.
@@ -170,24 +183,52 @@ impl AppState {
     }
 
     async fn create_worker(&self, deadline: Instant) -> Result<OwnedSemaphorePermit, HttpError> {
+        let started = Instant::now();
+        if started >= deadline {
+            tracing::info!(target: "pp_create", create_queue_rejected = "timeout");
+            return Err(HttpError::create_queue_timeout());
+        }
         if let Ok(permit) = Arc::clone(&self.mutations).try_acquire_owned() {
+            self.record_create_worker(started, 0);
             return Ok(permit);
         }
-        let busy = || RuntimeError::Conflict("sandbox lifecycle workers are busy");
-        let _queued = self.create_queue.try_acquire().map_err(|_| busy())?;
-        tokio::time::timeout_at(deadline.into(), Arc::clone(&self.mutations).acquire_owned())
-            .await
-            .map_err(|_| busy())?
-            .map_err(|_| busy().into())
+        let queued = self.create_queue.try_acquire().map_err(|_| {
+            tracing::info!(target: "pp_create", create_queue_rejected = "full");
+            HttpError::create_queue_full()
+        })?;
+        let mut wait = CreateQueueWait(Some(started));
+        let result =
+            tokio::time::timeout_at(deadline.into(), Arc::clone(&self.mutations).acquire_owned())
+                .await;
+        wait.0 = None;
+        drop(queued);
+        match result {
+            Ok(Ok(permit)) => {
+                self.record_create_worker(started, started.elapsed().as_millis() as u64);
+                Ok(permit)
+            }
+            _ => {
+                tracing::info!(target: "pp_create", create_queue_rejected = "timeout",
+                    create_queue_wait_ms = started.elapsed().as_millis() as u64);
+                Err(HttpError::create_queue_timeout())
+            }
+        }
+    }
+
+    fn record_create_worker(&self, started: Instant, wait_ms: u64) {
+        tracing::info!(target: "pp_create",
+            create_queue_wait_ms = wait_ms,
+            create_worker_acquire_ms = started.elapsed().as_millis() as u64,
+            create_workers_in_use = (CREATE_WORKERS as usize).saturating_sub(self.mutations.available_permits()));
     }
 
     async fn wait_for_reservation(
         &self,
         id: Uuid,
         events: &mut tokio::sync::watch::Receiver<()>,
+        deadline: Instant,
     ) -> Result<Option<Sandbox>, HttpError> {
-        // Allow the owner to finish both its node request and any cleanup request.
-        tokio::time::timeout(node::NODE_REQUEST_TIMEOUT * 2, async {
+        tokio::time::timeout_at(deadline.into(), async {
             loop {
                 match self
                     .clone()
@@ -205,7 +246,7 @@ impl AppState {
             }
         })
         .await
-        .map_err(|_| RuntimeError::Conflict("sandbox is being created"))?
+        .map_err(|_| HttpError::create_queue_timeout())?
     }
 }
 
@@ -258,7 +299,7 @@ fn runtime_state(
     let state = AppState {
         runtime: Arc::new(Runtime::new(store, profiles, node, max_sandboxes)?),
         guests: Arc::new(GuestSlots::default()),
-        mutations: Arc::new(Semaphore::new(128)),
+        mutations: Arc::new(Semaphore::new(CREATE_WORKERS as usize)),
         create_queue: Arc::new(Semaphore::new(
             max_sandboxes.get().min(MAX_QUEUED_CREATES) as usize
         )),

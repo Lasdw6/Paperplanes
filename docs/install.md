@@ -143,8 +143,11 @@ A value of 0 disables prebuilding. Use 0 for an existing installation when
 running the metal validation script's zero-network-resources check.
 
 The API runs up to 128 lifecycle workers at once. A create can wait for a
-worker for up to 15 seconds, bounded by the server's sandbox cap and the
-request's deadline where supplied. Deletion has separate worker headroom.
+worker for up to 15 seconds across all reservation retries. The shared
+per-server backlog is bounded by the configured sandbox cap and sorted
+by arrival. A full queue returns 429 and an expired wait returns 503.
+Both include a `Retry-After` header in seconds. The queue shares capacity
+across callers. Deletion has separate worker headroom.
 
 When the pool is empty, the node builds stacks on demand. The default setup
 concurrency follows the CPUs available to the node, with a minimum of 8 and

@@ -33,6 +33,22 @@ impl HttpError {
         Self::new(StatusCode::NOT_FOUND, ErrorCode::NotFound, message)
     }
 
+    pub(crate) fn create_queue_full() -> Self {
+        Self::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            ErrorCode::CreateQueueFull,
+            "sandbox create queue is full",
+        )
+    }
+
+    pub(crate) fn create_queue_timeout() -> Self {
+        Self::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            ErrorCode::CreateQueueTimeout,
+            "sandbox create worker wait expired",
+        )
+    }
+
     pub(crate) fn internal(error: impl Display) -> Self {
         tracing::error!(%error, "runtime request failed");
         Self::new(
@@ -93,6 +109,10 @@ impl From<RuntimeError> for HttpError {
 impl IntoResponse for HttpError {
     fn into_response(self) -> Response {
         let status = self.status;
+        let retry = matches!(
+            self.code,
+            ErrorCode::CreateQueueFull | ErrorCode::CreateQueueTimeout
+        );
         let body = ErrorEnvelope {
             error: self.api_error(),
         };
@@ -101,6 +121,11 @@ impl IntoResponse for HttpError {
             response
                 .headers_mut()
                 .insert(header::WWW_AUTHENTICATE, "Bearer".parse().unwrap());
+        }
+        if retry {
+            response
+                .headers_mut()
+                .insert(header::RETRY_AFTER, "1".parse().unwrap());
         }
         response
     }

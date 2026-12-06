@@ -1222,6 +1222,13 @@ mod tests {
 
     #[tokio::test]
     async fn saturated_creates_queue_without_taking_another_worker() {
+        use axum::{
+            body::Body,
+            http::{Request, StatusCode, header},
+            response::IntoResponse,
+        };
+        use tower::ServiceExt;
+
         let state = AppState {
             runtime: Arc::new(
                 Runtime::new(
@@ -1245,7 +1252,26 @@ mod tests {
                 .await
                 .is_pending()
         );
-        assert!(state.create_worker(deadline).await.is_err());
+        let app = crate::v0_router(
+            state.clone(),
+            crate::RuntimeToken::new("test-token").unwrap(),
+        );
+        let request = Request::post("/v0/sandboxes")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::AUTHORIZATION, "Bearer test-token")
+            .body(Body::from(r#"{"profile_id":"agent"}"#))
+            .unwrap();
+        let response = app.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(response.headers()[header::RETRY_AFTER], "1");
+        let expiry = state
+            .create_worker(Instant::now())
+            .await
+            .err()
+            .unwrap()
+            .into_response();
+        assert_eq!(expiry.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(expiry.headers()[header::RETRY_AFTER], "1");
         drop(worker);
         assert!(waiting.await.is_ok());
         assert_eq!(state.create_queue.available_permits(), 1);
