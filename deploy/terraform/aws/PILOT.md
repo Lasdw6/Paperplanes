@@ -1,6 +1,6 @@
 # Terraform contract v1 for Pilot
 
-Pin a reviewed commit of this repository, Terraform 1.14.3, and the
+Pin a reviewed commit of this repository, Terraform 1.14.3 or a later 1.14 patch, and the
 [provider lockfile](root/.terraform.lock.hcl). Run the fixed [Terraform root](root)
 in an isolated customer runner. The console supplies typed values. The runner
 gets short-lived AWS authority from the customer's approval gate. The
@@ -56,11 +56,24 @@ the customer TLS chain and key during enrollment. Public mode exposes HTTPS
 data routes through an ALB in the customer's delegated Route 53 zone.
 `acm-dns` requests and validates a dedicated certificate from that hostname,
 and `acm-customer` validates a supplied dedicated ACM certificate. Reserve a
-fresh hostname and its validation record for either mode. The scoped policy
-generator uses `acm-customer`; the customer setup identity authorizes and
-requests that certificate separately. `acm-dns` requires a customer operator
-or isolated AWS gate with authority for the full saved plan, since ACM
-tag-on-create requires tag permissions on a certificate whose ARN is unknown.
+fresh hostname and its validation record for either mode. For `acm-customer`,
+the customer setup identity supplies the certificate ARN. For `acm-dns`, the
+generated endpoint policy limits issuance to the approved hostname and DNS
+validation, with installation tags.
+
+For a scoped runner, create the runtime boundary named in the example and set
+`runtime_permissions_boundary_arn` to its ARN. Generate the runner policy with
+`deployment.py provisioning-policy deployment.tfvars.json` and its state
+policy with `--kind backend`. Attach both for the approved operation. The state
+policy is separate so a greenfield Spot runner with KMS fits AWS policy size
+limits. A managed private
+zone gets its ID from AWS at creation. The bootstrap policy limits zone creation
+to the approved region and VPC when known, and limits record writes to creating
+the approved A record. Route 53's separate hosted-zone tagging API requires a
+hosted-zone wildcard at bootstrap. ACM also needs a certificate wildcard for
+tag-on-create in the chosen account and region. Give those grants only to the
+fixed, isolated runner during the approved operation. The gate verifies the
+new AWS IDs and their association with the installation before reusing them.
 
 Keep the actual plan, state and receipt local. Review the summary and bind
 approval to the installation, operation, pinned revision, current state,
@@ -94,6 +107,11 @@ Drain the deployment, preserve any approved retained data, and capture a
 receipt from the exact state before reviewing the full destroy plan. Obtain
 fresh human approval for the plan and receipt. Use a teardown identity
 scoped to the resources and actions approved for deletion.
+Render the runner policy with `provisioning-policy deployment.tfvars.json
+--receipt receipt.json` for a managed private zone. For a managed certificate,
+render the public endpoint policy with `--kind public_endpoint --receipt
+receipt.json` as well. These policies use the exact managed IDs from the
+approved receipt.
 
 ~~~bash
 python3 ../deployment.py receipt deployment.tfvars.json > receipt.json
@@ -117,7 +135,10 @@ After fleet verification, revoke the host enrollment and approve the setup
 stack's cleanup separately. Under the setup identity, empty the dedicated
 bucket of object versions, delete markers and incomplete multipart uploads,
 then delete the stack. Verify the bucket and table are gone. Any shared or
-retained resources must be recorded explicitly.
+retained resources must be recorded explicitly. A supplied
+`state.kms_key_id` stays under the customer's lifecycle. The backend check
+reports it as `customer_managed_kms_key_arn`, while `empty` describes the S3
+bucket and DynamoDB table.
 
 ~~~bash
 python3 ../deployment.py verify-backend-removed receipt.json

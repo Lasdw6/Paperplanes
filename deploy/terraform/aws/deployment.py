@@ -633,15 +633,28 @@ def verify_backend_removed(args):
     if aws_exists(region, "dynamodb", "describe-table", "DescribeTable", {"ResourceNotFoundException"},
                   "--table-name", table):
         remaining.append(table)
-    print(json.dumps({"deployment": before["name"], "empty": not remaining, "remaining": remaining}, indent=2))
+    report = {"deployment": before["name"], "empty": not remaining, "remaining": remaining}
+    if backend.get("kms_key_id"):
+        report["customer_managed_kms_key_arn"] = backend["kms_key_id"]
+    print(json.dumps(report, indent=2))
     if remaining:
         raise SystemExit(1)
 
 
 
 def provisioning_policy(args):
-    rendered = policies(read_json(args.manifest)["deployment"])[args.kind]
-    if not rendered["Statement"]:
+    deployment = read_json(args.manifest)["deployment"]
+    managed_resources = None
+    if args.receipt:
+        before = read_json(args.receipt)
+        if (before.get("schema_version") != 2 or
+                any(before[key] != deployment[key] for key in ("name", "account_id", "region")) or
+                before["backend"] != backend_config(deployment["state"]) or
+                not isinstance(before.get("ids"), dict)):
+            raise ValueError("The ownership receipt must match the deployment and state backend.")
+        managed_resources = before["ids"]
+    rendered = policies(deployment, managed_resources=managed_resources).get(args.kind)
+    if not rendered or not rendered["Statement"]:
         raise ValueError("The selected policy does not apply to this endpoint mode.")
     limit = 10240 if args.kind == "provisioner" else 6144
     if len(json.dumps(rendered, separators=(",", ":"))) > limit:
@@ -665,7 +678,10 @@ def main():
             subparser.add_argument("--verify-owner", action="store_true",
                                    help="Verify the state bucket and lock table belong to the selected account.")
         if handler is provisioning_policy:
-            subparser.add_argument("--kind", choices=("provisioner", "public_endpoint", "runtime_boundary"), default="provisioner")
+            subparser.add_argument("--kind", choices=("provisioner", "backend", "public_endpoint", "runtime_boundary"),
+                                   default="provisioner")
+            subparser.add_argument("--receipt", type=Path,
+                                   help="Scope managed endpoint deletion to the approved ownership receipt.")
         subparser.set_defaults(handler=handler)
     for action in ("apply-approved", "destroy"):
         subparser = subcommands.add_parser(action)

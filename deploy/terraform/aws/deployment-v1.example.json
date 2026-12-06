@@ -5,6 +5,7 @@
     "owner": "platform",
     "account_id": "123456789012",
     "region": "us-east-2",
+    "runtime_permissions_boundary_arn": "arn:aws:iam::123456789012:policy/paperplanes-host-runtime-boundary",
     "ami_id": "ami-0123456789abcdef0",
     "ssh_public_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGbNm9sYk6spqwGe5/J0KLGK1QmRSOKJ7TEBC6P6SfoC",
     "host_count": 1,
