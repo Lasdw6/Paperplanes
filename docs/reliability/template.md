@@ -28,6 +28,8 @@ The single-host fault matrix below measures local recovery and sandbox continuit
 
 ## Service-level indicators
 
+Steady state excludes injection, recovery, and reconciliation windows. The all-windows column includes the planned outages.
+
 - Create success requires a running sandbox and a valid test ID. The report gives success over all attempts and success after removing typed capacity rejections.
 - Exec success requires the expected exit and output. An explicitly requested deadline counts as success when the guest returns the expected timeout. Create and exec latency use the runner's monotonic clock and nearest-rank percentiles of successful attempts.
 - Upload success requires acknowledgement. Download success also requires byte equality. Delete success requires acknowledgement and separately counts requests that found the sandbox already absent.

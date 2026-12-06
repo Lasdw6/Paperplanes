@@ -1,0 +1,17 @@
+{
+  "region": "us-east-2",
+  "availability_zone": "us-east-2c",
+  "instance_type": "c8i.4xlarge",
+  "launch_utc": "2026-12-06T02:23:32Z",
+  "end_utc": "2026-12-06T08:41:20Z",
+  "instance_hours": 9.653611111111111,
+  "spot_compute_usd": 2.7317554444444445,
+  "gp3_gib": 152,
+  "gp3_usd": 0.1577794504181601,
+  "public_ipv4_usd": 0.04826805555555556,
+  "estimated_usd": 2.93780295041816,
+  "network_out_bytes": 432783651.0,
+  "interrupted_instance_hours": 3.3569444444444443,
+  "interrupted_compute_usd": 0.8488998888888889,
+  "notes": "Estimate from observed Spot price history, gp3 capacity and public IPv4. Excludes taxes, credits and any shared-account internet transfer charges."
+}

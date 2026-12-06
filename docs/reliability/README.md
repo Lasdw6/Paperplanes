@@ -15,7 +15,7 @@ Pass `--availability fleet.json` with the full month's probe record when availab
 
 ## Six-hour validation
 
-Use at least three calibrated lanes so the run includes CI churn, long-lived agents, and parked sandboxes. The runner and host clocks should agree before starting. The dedicated sandbox mount must survive reboot and be mounted before offline disk inspection. Keep the runner off the fault host. Check that Pilot is connected before testing its restart and partition.
+Use at least three calibrated lanes for simultaneous CI churn, long-lived agents, and parked sandboxes. When the host calibrates at two lanes, report that the long-lived lane alternates between agent and parked work. The runner and host clocks should agree before starting. The dedicated sandbox mount must survive reboot and be mounted before offline disk inspection. Keep the runner off the fault host. Check that Pilot is connected before testing its restart and partition.
 
 Save the following as a fault plan. For the last entry, install `hooks.py` on the runner. Its crash configuration names the same SSH endpoint as the soak and the absolute installed paths to host-side `host.py` and `disk-check.py`. For a 24-hour release run, add the remaining scenarios from the fault matrix with their respective adapters and time budgets.
 

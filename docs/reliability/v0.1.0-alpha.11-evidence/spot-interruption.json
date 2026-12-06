@@ -1,0 +1,10 @@
+[
+    {
+        "State": "closed",
+        "Status": {
+            "Code": "instance-terminated-no-capacity",
+            "Message": "Your Spot instance was terminated because there is no Spot capacity available that matches your request.",
+            "UpdateTime": "2026-12-06T02:16:38+00:00"
+        }
+    }
+]

@@ -202,7 +202,7 @@ const fields = {
     '- Evidence ' + Object.entries(metadata.evidence ?? {}).map(([label, url]) => link(label, url)).join(' · '),
     '- Final resource findings ' + text(soak.final_leaks?.join(', ') || (soak.final_leaks ? 'none' : 'unmeasured')),
     '- Failed checks ' + text(soak.gate?.failed?.join(', ') || 'none recorded'),
-    '- Missing evidence ' + text(soak.gate?.insufficient?.join(', ') || 'none recorded'),
+    '- Missing evidence ' + text(soak.gate?.insufficient?.filter((item) => !soak.gate.failed?.includes(item)).join(', ') || 'none recorded'),
     '- Run and cleanup errors ' + text([soak.error, soak.cleanup_error, lease?.error].filter(Boolean).join(', ') || 'none recorded'),
     '- Spend ' + (Number.isFinite(metadata.spend_usd) ? '$' + number(metadata.spend_usd) + ' ' + text(metadata.spend_basis) : 'unmeasured'),
     '- Owner decision ' + link('Approval and rationale', metadata.owner_decision),

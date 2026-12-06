@@ -1,0 +1,15 @@
+{
+  "run": "rel-cb38ea6e73ff43ec9cfa9b6dbf407399",
+  "verified_utc": "2026-12-06T08:43:05.8697540Z",
+  "region": "us-east-2",
+  "instance_termination_requested_utc": "2026-12-06T08:41:20Z",
+  "live_instances": [],
+  "volumes": [],
+  "interfaces": [],
+  "vpcs": [],
+  "subnets": [],
+  "gateways": [],
+  "route_tables": [],
+  "security_groups": [],
+  "open_spot": []
+}
