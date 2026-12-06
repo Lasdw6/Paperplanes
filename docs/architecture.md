@@ -146,7 +146,23 @@ try {
 ```
 
 Reuse the client across requests and consume or cancel each response body.
+Clients should expect occasional graceful HTTP/2 rotation when a proxy
+reaches its request or connection age limit.
+On HTTP/2 GOAWAY the Node client and hosted Node SDK let accepted streams
+drain and use a fresh connection for requests the peer refused. A request
+with a replayable body can be sent again when its stream ID is above the
+peer's last-stream ID. A lost response at or below that ID leaves the
+operation outcome unknown. Use the create API's documented idempotency
+semantics to recover a create. Treat a lost exec result as ambiguous.
+[RFC 9113 §6.8](https://www.rfc-editor.org/rfc/rfc9113.html#section-6.8)
+
 For NGINX 1.25.1 and later, use `http2 on` on the TLS virtual host.
+For a production starting point on recent NGINX, keep bounded frontend
+limits such as `keepalive_requests 1000`, `keepalive_time 1h`, and
+`keepalive_timeout 75s`. Tune against per-connection memory and TLS
+handshake rates. NGINX releases per-connection allocations when it
+closes the connection, so very high request limits belong on the
+[dedicated density proxy](../bench/density/README.md#proxy-transport).
 Keep session resumption enabled for new connections and leave the proxy's
 idle timeout long enough for reuse. The NGINX defaults enable TLS session
 tickets and keep idle HTTP connections open for 75 seconds. Its Linux
@@ -158,6 +174,7 @@ Use a dedicated shared session cache for each TLS trust boundary so NGINX can
 rotate ticket keys automatically. Keep TLS early data disabled because the
 runtime serves requests that change state.
 [NGINX HTTP/2](https://nginx.org/en/docs/http/ngx_http_v2_module.html#http2) ·
+[NGINX request and age limits](https://nginx.org/en/docs/http/ngx_http_core_module.html#keepalive_requests) ·
 [NGINX keep-alive and listen options](https://nginx.org/en/docs/http/ngx_http_core_module.html#keepalive_timeout) ·
 [NGINX TLS sessions](https://nginx.org/en/docs/http/ngx_http_ssl_module.html#ssl_session_cache) ·
 [Mio TCP backlog](https://github.com/tokio-rs/mio/blob/v1.2.5/src/net/tcp/listener.rs#L85-L94)

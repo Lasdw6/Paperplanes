@@ -23,7 +23,7 @@
     "test": "npm run build && node --test test/sdk.test.mjs test/migration.test.mjs",
     "test:integration": "node --test test/runtime.test.mjs"
   },
-  "dependencies": { "undici": "8.14.0" },
+  "dependencies": { "undici": "8.14.1" },
   "peerDependencies": {
     "@computesdk/provider": "^2.1.34",
     "computesdk": "^4.1.28"

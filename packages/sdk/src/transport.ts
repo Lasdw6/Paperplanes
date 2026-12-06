@@ -1,4 +1,4 @@
-import { Pool, fetch, type RequestInit, type Response } from 'undici';
+import { Pool, fetch, type Dispatcher, type RequestInit, type Response } from 'undici';
 import type { ConnectionOptions } from 'node:tls';
 import { decodeError, diagnostic, PaperplanesError, type Plane, type Redactions } from './errors.js';
 
@@ -26,6 +26,15 @@ export function retryAfterMs(response: Response): number | undefined {
   return value && /^\d+$/.test(value) ? Math.min(Number(value) * 1000, 2_147_483_647) : undefined;
 }
 
+function replayableBody(body: RequestInit['body']): Buffer | Blob | undefined {
+  if (typeof body === 'string' || body instanceof URLSearchParams) return Buffer.from(String(body));
+  if (body instanceof Blob) return body;
+  if (ArrayBuffer.isView(body)) {
+    return Buffer.from(new Uint8Array(body.buffer, body.byteOffset, body.byteLength));
+  }
+  if (body instanceof ArrayBuffer) return Buffer.from(new Uint8Array(body));
+}
+
 export class Transport {
   readonly #pool: Pool;
 
@@ -44,8 +53,15 @@ export class Transport {
       throw new TypeError('Request URL is outside the configured origin');
     }
     try {
+      const body = replayableBody(init.body);
+      // Send replayable bodies through Undici's stream-aware retry path.
+      // Undici 8.14.1 bounds retries for queued requests when GOAWAY repeats.
+      const dispatcher = body === undefined ? this.#pool : this.#pool.compose(
+        // The dispatcher accepts Blob at runtime. Its options type omits Blob.
+        dispatch => (request, handler) => dispatch({ ...request, body } as Dispatcher.DispatchOptions, handler),
+      );
       // Manual mode lets callers distinguish redirects from ambiguous transport failures.
-      const response = await fetch(url, { ...init, dispatcher: this.#pool, redirect: 'manual' });
+      const response = await fetch(url, { ...init, dispatcher, redirect: 'manual' });
       if (response.status >= 300 && response.status < 400) {
         await response.body?.cancel();
         throw this.invalid('Unexpected redirect', response.status);

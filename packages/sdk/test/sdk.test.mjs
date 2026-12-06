@@ -13,6 +13,41 @@ import { Transport } from '../dist/transport.js';
 import { Response } from 'undici';
 import { CONTROL_ERROR_CODES, DATA_ERROR_CODES } from '../dist/errors.js';
 import { accountKey, bytes, credential, fixture, json, jsonBody, keyPair, listen, proof, tlsFixture } from './helpers.mjs';
+import { goawayFixture } from '../../../clients/node/test-fixtures/goaway.mjs';
+
+test('the hosted Node transport replays refused POSTs and leaves ambiguous mutations failed', { timeout: 10_000 }, async (t) => {
+  const tls = await tlsFixture(t);
+  const { origin, accepted, frames } = await goawayFixture(t, tls);
+  const transport = new Transport(origin, 'data', tls.cert);
+  t.after(() => transport.close());
+  await (await transport.send(new URL('/warm', origin), {})).text();
+
+  const send = (path, body) => transport.send(new URL(path, origin), {
+    method: 'POST', body, signal: AbortSignal.timeout(5000),
+  });
+  const post = (path, body) => send(path, body).then(response => response.text());
+  const view = Uint8Array.of(1, 0, 255, 2).subarray(1, 3);
+  const [drain, ambiguous, json, upload, typed, arrayBuffer, blob, params] = await Promise.allSettled([
+    post('/drain', ''), post('/ambiguous', '{}'),
+    post('/exec', '{"argv":["example"]}'), post('/upload', Buffer.from('binary')),
+    send('/view', view).then(async response => Buffer.from(await response.arrayBuffer())),
+    post('/array-buffer', Uint8Array.of(65, 66).buffer),
+    post('/blob', new Blob(['immutable'])),
+    post('/params', new URLSearchParams({ value: 'a b' })),
+  ]);
+  assert.deepEqual(drain, { status: 'fulfilled', value: 'drained' });
+  assert.equal(ambiguous.status, 'rejected');
+  assert(ambiguous.reason instanceof PaperplanesError);
+  assert.equal(ambiguous.reason.code, 'transport_error');
+  assert.deepEqual(json, { status: 'fulfilled', value: '{"argv":["example"]}' });
+  assert.deepEqual(upload, { status: 'fulfilled', value: 'binary' });
+  assert.deepEqual(typed, { status: 'fulfilled', value: Buffer.from([0, 255]) });
+  assert.deepEqual(arrayBuffer, { status: 'fulfilled', value: 'AB' });
+  assert.deepEqual(blob, { status: 'fulfilled', value: 'immutable' });
+  assert.deepEqual(params, { status: 'fulfilled', value: 'value=a+b' });
+  assert.deepEqual(accepted.slice().sort(), ['/ambiguous', '/array-buffer', '/blob', '/drain', '/exec', '/params', '/upload', '/view', '/warm']);
+  assert.deepEqual(frames, [{ code: 0, lastStreamId: 5 }]);
+});
 
 const spec = JSON.parse(await readFile(new URL('./fixtures/openapi.json', import.meta.url), 'utf8'));
 const runtimeSchema = JSON.parse(await readFile(new URL('../../../contracts/runtime-api/hosted-v1/schema.json', import.meta.url), 'utf8'));

@@ -137,8 +137,19 @@ export function assess(step, baseline, expected) {
   const reasons = new Set();
   const evidence = new Set();
   const failures = step.vms.map((vm) => vm.failure).filter(Boolean);
+  const rotated = Boolean(step.transport?.goaway?.length);
+  if (rotated) {
+    reasons.add('HTTP/2 proxy connection rotation');
+    evidence.add('HTTP/2 transport GOAWAY');
+  }
+  step.transport_interrupted = rotated || failures.some(failure => failure.transport);
   step.evidence = [];
   for (const failure of failures) {
+    if (failure.transport) {
+      reasons.add(failure.stage + ' transport failure');
+      evidence.add('runtime API transport interruption');
+      continue;
+    }
     reasons.add(failure.stage + ' failure' + (failure.status ? ' (HTTP ' + failure.status + ')' : ''));
     if (failure.details?.scope) {
       evidence.add('admission scope ' + failure.details.scope + ' (limit ' + failure.details.limit + ')');
@@ -171,7 +182,7 @@ export function assess(step, baseline, expected) {
     }
   }
   const successfulCreates = step.vms.filter((vm) => vm.metrics.create).length;
-  if (step.host.vms_seen_at_create !== successfulCreates) {
+  if (!step.transport_interrupted && step.host.vms_seen_at_create !== successfulCreates) {
     throw new Error('The sampler did not observe every successfully created VM on this host');
   }
   const hold = step.host.phases.hold;
@@ -182,7 +193,7 @@ export function assess(step, baseline, expected) {
     if (hold.sustained_io_full) reasons.add('sustained full I/O pressure during hold');
   }
   step.grades = { held, healthy: reasons.size === 0 };
-  if (failures.length === 0) {
+  if (failures.length === 0 && !step.transport_interrupted) {
     for (const metric of expected) {
       const current = step.metrics[metric];
       if (!current?.n) throw new Error('Missing required benchmark metric: ' + metric);

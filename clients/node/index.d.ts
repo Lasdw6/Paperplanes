@@ -13,7 +13,12 @@ export interface CapacityErrorEnvelope {
 }
 
 export declare class PaperplanesHttpClient {
-  constructor(baseUrl: string | URL, options?: { connections?: number; maxRequests?: number });
+  constructor(baseUrl: string | URL, options?: {
+    connections?: number;
+    maxRequests?: number;
+    /** Observes the HTTP/2 error code when a pooled connection receives GOAWAY. */
+    onGoaway?: (errorCode: number) => void;
+  });
   request(path: string, options?: Omit<RequestInit, 'dispatcher' | 'redirect'>): Promise<Response>;
   close(): Promise<void>;
 }

@@ -108,6 +108,16 @@ test('fails admission and distinguishes missing telemetry', () => {
     details: { scope: 'profile', limit: 16 } } });
   deepEqual(assess(step, baseline, ['create']), ['create failure (HTTP 429)']);
   deepEqual(step.evidence, ['admission scope profile (limit 16)']);
+  equal(step.transport_interrupted, false);
   step.host.phases.hold.max_gap_ms = 9000;
   throws(() => assess(step, baseline, ['create']), /telemetry gap/);
+});
+
+test('invalidates a cohort with an observed GOAWAY even when its requests recovered', () => {
+  const step = syntheticRun();
+  step.transport = { connections: { 1: 3, 2: 1 }, goaway: [{ code: 0 }] };
+  deepEqual(assess(step, baseline, ['create']), ['HTTP/2 proxy connection rotation']);
+  deepEqual(step.evidence, ['HTTP/2 transport GOAWAY']);
+  deepEqual(step.grades, { held: true, healthy: false });
+  equal(step.transport_interrupted, true);
 });
