@@ -171,8 +171,10 @@ unsupported in this release. Directory listings that exceed the runtime's
 
 ## Development
 
-Run `npm run check` and `npm test` with Node.js and OpenSSL available. The unit
-tests use the [public OpenAPI snapshot](test/fixtures/openapi.json) pinned to
+Run `npm run check` and `npm test` with Node.js, OpenSSL, and the
+[Python SDK](../sdk-python/README.md) installed in the Python 3 environment.
+The tests exercise the [managed migration fixtures](../../contracts/sdk-migration/v1/README.md).
+The unit tests use the [public OpenAPI snapshot](test/fixtures/openapi.json) pinned to
 [pprplanes commit dc95f60](https://github.com/Lasdw6/pprplanes/blob/dc95f602486b13206e2861d560451eea1a93f22b/docs/hosted-api/v1/openapi.json)
 and the repository's [runtime conformance fixtures](../../contracts/runtime-api/hosted-v1/conformance.json).
 CI also runs `PP_SDK_RUNTIME=/path/to/paperplanes npm run test:integration`

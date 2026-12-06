@@ -20,7 +20,7 @@
     "build": "tsc",
     "check": "tsc --noEmit",
     "prepack": "npm run build && node -e \"require('node:fs').copyFileSync('../../LICENSE', 'LICENSE')\"",
-    "test": "npm run build && node --test test/sdk.test.mjs",
+    "test": "npm run build && node --test test/sdk.test.mjs test/migration.test.mjs",
     "test:integration": "node --test test/runtime.test.mjs"
   },
   "dependencies": { "undici": "8.14.0" },

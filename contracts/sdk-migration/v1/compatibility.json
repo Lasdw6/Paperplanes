@@ -1,0 +1,389 @@
+{
+  "schema_version": 1,
+  "default_status": "report-only",
+  "operations": {
+    "create": {
+      "target": {
+        "typescript": "PaperplanesClient.createSandbox",
+        "python": "PaperplanesClient.create_sandbox"
+      },
+      "requires": [
+        "approved-profile-mapping",
+        "explicit-runtime-origin"
+      ],
+      "result": "sandbox-and-runtime"
+    },
+    "exec": {
+      "target": {
+        "typescript": "RuntimeSandbox.exec",
+        "python": "RuntimeSandbox.exec"
+      },
+      "requires": [
+        "shell-compatible",
+        "bounded-buffered-command",
+        "review-nonzero-handling"
+      ],
+      "fixed_argv_prefix": [
+        "/bin/sh",
+        "-c"
+      ],
+      "max_timeout_ms": 300000,
+      "result": "exit-code-stdout-stderr"
+    },
+    "write_file": {
+      "target": {
+        "typescript": "RuntimeSandbox.uploadFile",
+        "python": "RuntimeSandbox.upload_file"
+      },
+      "requires": [
+        "absolute-guest-path",
+        "in-memory-bytes"
+      ],
+      "max_bytes": 1048576,
+      "result": "void"
+    },
+    "read_file": {
+      "target": {
+        "typescript": "RuntimeSandbox.downloadFile",
+        "python": "RuntimeSandbox.download_file"
+      },
+      "requires": [
+        "absolute-guest-path",
+        "in-memory-bytes"
+      ],
+      "max_bytes": 1048576,
+      "result": "bytes"
+    },
+    "port": {
+      "status": "report-only",
+      "reason": "runtime-port-preview-unavailable"
+    },
+    "lease": {
+      "target": {
+        "typescript": "PaperplanesClient.patchSandbox",
+        "python": "PaperplanesClient.patch_sandbox"
+      },
+      "requires": [
+        "approved-profile-lease",
+        "strong-etag"
+      ],
+      "wire_field": "expires_at",
+      "clock": "absolute-utc"
+    },
+    "delete": {
+      "target": {
+        "typescript": "PaperplanesClient.deleteSandbox",
+        "python": "PaperplanesClient.delete_sandbox"
+      },
+      "requires": [
+        "explicit-customer-delete",
+        "unused-source-return-value",
+        "not-protected"
+      ],
+      "result": "void"
+    }
+  },
+  "mappings": [
+    {
+      "provider": "e2b",
+      "language": "typescript",
+      "package": "e2b",
+      "operations": {
+        "create": {
+          "symbol": "Sandbox.create",
+          "status": "conditional",
+          "selector": "template",
+          "lease_input": "timeoutMs",
+          "unit": "milliseconds",
+          "destination_unit": "seconds"
+        },
+        "exec": {
+          "symbol": "Sandbox.commands.run",
+          "status": "conditional",
+          "timeout": "timeoutMs",
+          "unit": "milliseconds",
+          "destination_unit": "milliseconds",
+          "source_nonzero": "throws",
+          "reject_options": [
+            "background",
+            "cwd",
+            "envs",
+            "onStdout",
+            "onStderr"
+          ]
+        },
+        "write_file": {
+          "symbol": "Sandbox.files.write",
+          "status": "conditional",
+          "argument_order": [
+            "path",
+            "contents"
+          ],
+          "encoding": "bytes"
+        },
+        "read_file": {
+          "symbol": "Sandbox.files.read",
+          "status": "conditional",
+          "argument_order": [
+            "path"
+          ],
+          "format": "bytes"
+        },
+        "port": {
+          "symbol": "Sandbox.getHost",
+          "status": "report-only",
+          "reason": "runtime-port-preview-unavailable"
+        },
+        "lease": {
+          "symbol": "Sandbox.setTimeout",
+          "status": "conditional",
+          "unit": "milliseconds",
+          "source_clock": "duration-from-now"
+        },
+        "delete": {
+          "symbol": "Sandbox.kill",
+          "status": "conditional"
+        }
+      },
+      "source_sdk_version": "2.67.1",
+      "example": {
+        "command_timeout": 5000,
+        "create_lease": 60000
+      }
+    },
+    {
+      "provider": "e2b",
+      "language": "python",
+      "package": "e2b",
+      "operations": {
+        "create": {
+          "symbol": "Sandbox.create",
+          "status": "conditional",
+          "selector": "template",
+          "lease_input": "timeout",
+          "unit": "seconds",
+          "destination_unit": "seconds"
+        },
+        "exec": {
+          "symbol": "Sandbox.commands.run",
+          "status": "conditional",
+          "timeout": "timeout",
+          "unit": "seconds",
+          "destination_unit": "milliseconds",
+          "source_nonzero": "throws",
+          "reject_options": [
+            "background",
+            "cwd",
+            "envs",
+            "on_stdout",
+            "on_stderr"
+          ]
+        },
+        "write_file": {
+          "symbol": "Sandbox.files.write",
+          "status": "conditional",
+          "argument_order": [
+            "path",
+            "contents"
+          ],
+          "encoding": "bytes"
+        },
+        "read_file": {
+          "symbol": "Sandbox.files.read",
+          "status": "conditional",
+          "argument_order": [
+            "path"
+          ],
+          "format": "bytes"
+        },
+        "port": {
+          "symbol": "Sandbox.get_host",
+          "status": "report-only",
+          "reason": "runtime-port-preview-unavailable"
+        },
+        "lease": {
+          "symbol": "Sandbox.set_timeout",
+          "status": "conditional",
+          "unit": "seconds",
+          "source_clock": "duration-from-now"
+        },
+        "delete": {
+          "symbol": "Sandbox.kill",
+          "status": "conditional"
+        }
+      },
+      "source_sdk_version": "2.67.1",
+      "example": {
+        "command_timeout": 5,
+        "create_lease": 60
+      }
+    },
+    {
+      "provider": "daytona",
+      "language": "typescript",
+      "package": "@daytona/sdk",
+      "api": "v0",
+      "operations": {
+        "create": {
+          "symbol": "Daytona.v0.create",
+          "status": "conditional",
+          "selector": "snapshot",
+          "reject_options": [
+            "autoStopInterval",
+            "autoArchiveInterval",
+            "autoDeleteInterval"
+          ]
+        },
+        "exec": {
+          "symbol": "Sandbox.process.executeCommand",
+          "status": "conditional",
+          "timeout": "timeout",
+          "unit": "seconds",
+          "destination_unit": "milliseconds",
+          "source_nonzero": "returns",
+          "reject_options": [
+            "cwd",
+            "env"
+          ]
+        },
+        "write_file": {
+          "symbol": "Sandbox.fs.uploadFile",
+          "status": "conditional",
+          "argument_order": [
+            "contents",
+            "path"
+          ],
+          "encoding": "bytes"
+        },
+        "read_file": {
+          "symbol": "Sandbox.fs.downloadFile",
+          "status": "conditional",
+          "argument_order": [
+            "path"
+          ]
+        },
+        "port": {
+          "symbol": "Sandbox.getPreviewLink",
+          "status": "report-only",
+          "reason": "runtime-port-preview-unavailable",
+          "additional_symbols": [
+            "Sandbox.getSignedPreviewUrl"
+          ]
+        },
+        "lease": {
+          "symbol": "Sandbox.setAutostopInterval",
+          "status": "report-only",
+          "reason": "inactivity-timer-is-not-absolute-lease",
+          "additional_symbols": [
+            "Sandbox.setAutoDeleteInterval",
+            "Sandbox.setAutoArchiveInterval"
+          ]
+        },
+        "delete": {
+          "symbol": "Daytona.v0.delete",
+          "status": "conditional"
+        }
+      },
+      "source_sdk_version": "2.8.0",
+      "example": {
+        "command_timeout": 5
+      }
+    },
+    {
+      "provider": "daytona",
+      "language": "python",
+      "package": "daytona",
+      "api": "v0",
+      "operations": {
+        "create": {
+          "symbol": "Daytona.v0.create",
+          "status": "conditional",
+          "selector": "snapshot",
+          "reject_options": [
+            "auto_stop_interval",
+            "auto_archive_interval",
+            "auto_delete_interval"
+          ]
+        },
+        "exec": {
+          "symbol": "Sandbox.process.exec",
+          "status": "conditional",
+          "timeout": "timeout",
+          "unit": "seconds",
+          "destination_unit": "milliseconds",
+          "source_nonzero": "returns",
+          "reject_options": [
+            "cwd",
+            "env"
+          ]
+        },
+        "write_file": {
+          "symbol": "Sandbox.fs.upload_file",
+          "status": "conditional",
+          "argument_order": [
+            "contents",
+            "path"
+          ],
+          "encoding": "bytes"
+        },
+        "read_file": {
+          "symbol": "Sandbox.fs.download_file",
+          "status": "conditional",
+          "argument_order": [
+            "path"
+          ]
+        },
+        "port": {
+          "symbol": "Sandbox.get_preview_link",
+          "status": "report-only",
+          "reason": "runtime-port-preview-unavailable",
+          "additional_symbols": [
+            "Sandbox.get_signed_preview_url"
+          ]
+        },
+        "lease": {
+          "symbol": "Sandbox.set_autostop_interval",
+          "status": "report-only",
+          "reason": "inactivity-timer-is-not-absolute-lease",
+          "additional_symbols": [
+            "Sandbox.set_auto_delete_interval",
+            "Sandbox.set_auto_archive_interval"
+          ]
+        },
+        "delete": {
+          "symbol": "Daytona.v0.delete",
+          "status": "conditional"
+        }
+      },
+      "source_sdk_version": "2.8.0",
+      "source_sdk_extra": "v0-sdk",
+      "example": {
+        "command_timeout": 5
+      }
+    }
+  ],
+  "smoke": {
+    "profile_id": "agent",
+    "create_timeout_seconds": 60,
+    "argv": [
+      "/bin/sh",
+      "-c",
+      "printf pp-r2; printf managed >&2; exit 7"
+    ],
+    "command_timeout_ms": 5000,
+    "exit_code": 7,
+    "stdout": "pp-r2",
+    "stderr": "managed",
+    "guest_path": "/tmp/pp r2 & bytes.bin",
+    "bytes_hex": "000aff80",
+    "lease_extension_seconds": 30,
+    "unsupported_operations": [
+      "port"
+    ],
+    "data_operations": [
+      "exec",
+      "files:read",
+      "files:write"
+    ]
+  }
+}
