@@ -674,7 +674,11 @@ async fn authenticated_guest_queue_errors_release_the_active_registration() {
         .host
         .app
         .guests
-        .acquire(target.sandbox_id, None)
+        .acquire(
+            target.sandbox_id,
+            crate::guest_slots::GuestClass::Exec,
+            None,
+        )
         .await
         .unwrap();
     check(StatusCode::CONFLICT, "guest_busy", None).await;
@@ -684,10 +688,14 @@ async fn authenticated_guest_queue_errors_release_the_active_registration() {
         .host
         .app
         .guests
-        .acquire(Uuid::new_v4(), None)
+        .acquire(Uuid::new_v4(), crate::guest_slots::GuestClass::Exec, None)
         .await
         .unwrap();
-    let mut queued = Box::pin(state.host.app.guests.acquire(Uuid::new_v4(), None));
+    let mut queued = Box::pin(state.host.app.guests.acquire(
+        Uuid::new_v4(),
+        crate::guest_slots::GuestClass::Exec,
+        None,
+    ));
     std::future::poll_fn(|cx| {
         assert!(queued.as_mut().poll(cx).is_pending());
         std::task::Poll::Ready(())

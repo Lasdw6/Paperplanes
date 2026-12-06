@@ -63,6 +63,24 @@ impl Connector for UnixConnector {
     }
 }
 
+pub(super) async fn connect_async(path: &Path, uid: u32) -> io::Result<tokio::net::UnixStream> {
+    let identity = socket_identity(path)?;
+    let stream = tokio::net::UnixStream::connect(path).await?;
+    if stream.peer_cred()?.uid() != uid {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "unexpected node socket UID",
+        ));
+    }
+    if socket_identity(path)? != identity {
+        return Err(io::Error::new(
+            io::ErrorKind::ConnectionAborted,
+            "node socket changed during connect",
+        ));
+    }
+    Ok(stream)
+}
+
 fn socket_identity(path: &Path) -> io::Result<(u64, u64)> {
     let metadata = fs::metadata(path)?;
     Ok((metadata.dev(), metadata.ino()))

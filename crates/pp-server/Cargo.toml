@@ -11,6 +11,8 @@ base64 = "0.22"
 ring = "0.17"
 time = { version = "0.3", features = ["formatting", "parsing"] }
 http-body = "1"
+hyper = { version = "1", features = ["client", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
 pp-api.workspace = true
 pp-guest.workspace = true
 pp-profile.workspace = true

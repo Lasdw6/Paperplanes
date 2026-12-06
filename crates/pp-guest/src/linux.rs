@@ -391,7 +391,7 @@ fn listen(template: bool, bootstrap: Option<CloneBootstrap>) -> io::Result<()> {
                         if matches!(request, Request::Exec { .. } | Request::PrepareClone { .. }) {
                             identity = None;
                         }
-                        handle(request, accepted)
+                        handle(request, accepted, &stream)
                     }
                 }
             };
@@ -492,14 +492,14 @@ fn prefetch_node_binary(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn handle(request: Request, accepted: Instant) -> Reply {
+fn handle(request: Request, accepted: Instant, stream: &UnixStream) -> Reply {
     let result = match request {
         Request::Health => Ok(Reply::Ok),
         Request::Exec {
             argv,
             timeout_ms,
             vm_stats,
-        } => exec(ExecRequest { argv, timeout_ms }, accepted, vm_stats).map(Reply::Exec),
+        } => exec(ExecRequest { argv, timeout_ms }, accepted, vm_stats, stream).map(Reply::Exec),
         Request::Read { path } => read(&path).map(|bytes| Reply::File(FileData::encode(&bytes))),
         Request::Write { path, data } => data
             .decode()
@@ -971,7 +971,35 @@ fn hosted_upload_replaces_a_file_atomically_and_rejects_symlinks() {
     assert_eq!(hosted_read(path).unwrap(), b"new");
 }
 
-fn exec(request: ExecRequest, accepted: Instant, vm_stats: bool) -> io::Result<ExecReply> {
+fn disconnected(stream: &UnixStream) -> io::Result<bool> {
+    // The host sends one request and then reads the reply. Readability here
+    // means EOF or unexpected input. POLLHUP also covers a failed transport.
+    let mut fd = libc::pollfd {
+        fd: stream.as_raw_fd(),
+        events: libc::POLLIN | libc::POLLRDHUP,
+        revents: 0,
+    };
+    let ready = unsafe { libc::poll(&mut fd, 1, 0) };
+    if ready < 0 {
+        let error = io::Error::last_os_error();
+        return if error.kind() == io::ErrorKind::Interrupted {
+            Ok(false)
+        } else {
+            Err(error)
+        };
+    }
+    Ok(ready > 0)
+}
+
+fn exec(
+    request: ExecRequest,
+    accepted: Instant,
+    vm_stats: bool,
+    stream: &UnixStream,
+) -> io::Result<ExecReply> {
+    if disconnected(stream)? {
+        return Err(io::ErrorKind::BrokenPipe.into());
+    }
     let received = Instant::now();
     let io_before = GuestIo::sample();
     let (program, args) = request
@@ -1025,6 +1053,9 @@ fn exec(request: ExecRequest, accepted: Instant, vm_stats: bool) -> io::Result<E
         stdout.nonblocking()?;
         stderr.nonblocking()?;
         loop {
+            if disconnected(stream)? {
+                return Err(io::ErrorKind::BrokenPipe.into());
+            }
             stdout.drain()?;
             stderr.drain()?;
             if let Some(status) = child.try_wait()? {

@@ -21,14 +21,15 @@ use self::{
     },
     network::{HostNetwork, Network, NetworkPool, NetworkSetups, output},
     socket::{
-        GuestReady, GuestTiming, api, guest, open_child_directory, open_directory, unlink_at,
+        GuestReady, GuestTiming, api, guest, guest_async, open_child_directory, open_directory,
+        unlink_at,
     },
     warm::WarmStarts,
 };
 use crate::{
-    Capabilities, CreateCheck, CreatePhase, InstanceDiagnostics, LeaseStatus, MachineConfig,
-    NodeDiagnostics, PreparedImage, SNAPSHOT_FORMAT_VERSION, Snapshot, SnapshotMetadata, VmLease,
-    Vmm, VmmError,
+    Capabilities, CreateCheck, CreatePhase, GuestFuture, InstanceDiagnostics, LeaseStatus,
+    MachineConfig, NodeDiagnostics, PreparedImage, SNAPSHOT_FORMAT_VERSION, Snapshot,
+    SnapshotMetadata, VmLease, Vmm, VmmError,
 };
 use pp_guest::{Reply, Request};
 use pp_profile::{Guest, Profile, ReadinessCheck, Resources};
@@ -132,7 +133,7 @@ struct Machine {
     record: MachineRecord,
     process: Mutex<Option<Process>>,
     lifecycle: Mutex<()>,
-    guest_operation: Mutex<()>,
+    guest_operation: AtomicBool,
     reserved_disk_mib: AtomicU64,
     retain_disk: AtomicBool,
     hosted: AtomicBool,
@@ -474,7 +475,7 @@ impl Firecracker {
             record,
             process: Mutex::new(None),
             lifecycle: Mutex::new(()),
-            guest_operation: Mutex::new(()),
+            guest_operation: AtomicBool::new(false),
             reserved_disk_mib: AtomicU64::new(requested_disk),
             retain_disk: AtomicBool::new(false),
             hosted: AtomicBool::new(false),
@@ -1281,40 +1282,89 @@ impl Vmm for Firecracker {
 
     fn guest(&self, id: Uuid, mut request: Request) -> Result<Reply, VmmError> {
         let machine = self.machine(id)?;
-        if machine.lease_expired.load(Ordering::Acquire)
-            || machine.exited.load(Ordering::Acquire)
-            || machine.process_exited().map_err(driver_error)?
+        let _active = machine.claim_guest()?;
+        let exec = matches!(&request, Request::Exec { .. });
+        let timeout = guest_request_timeout(&mut request);
+        let counters = machine.exec_counters(exec);
+        let started = Instant::now();
+        let reply = machine.guest(request, timeout, exec.then_some(GuestTiming::Exec(id)));
+        machine.finish_guest(reply, started.elapsed(), counters)
+    }
+
+    fn guest_async(&self, id: Uuid, mut request: Request, deadline_us: u64) -> GuestFuture<'_> {
+        Box::pin(async move {
+            let machine = self.machine(id)?;
+            let _active = machine.claim_guest()?;
+            let exec = matches!(&request, Request::Exec { .. });
+            let timeout = guest_request_timeout(&mut request);
+            let counters = machine.exec_counters(exec);
+            let started = Instant::now();
+            let reply = guest_async(
+                &machine.root().join("run/guest.sock"),
+                machine.uid(),
+                request,
+                timeout,
+                deadline_us,
+                exec.then_some(id),
+            )
+            .await?;
+            machine.finish_guest(reply, started.elapsed(), counters)
+        })
+    }
+}
+
+struct GuestActivity<'a>(&'a AtomicBool);
+
+impl Drop for GuestActivity<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+impl Machine {
+    fn claim_guest(&self) -> Result<GuestActivity<'_>, VmmError> {
+        let id = self.record.id;
+        if self.lease_expired.load(Ordering::Acquire)
+            || self.exited.load(Ordering::Acquire)
+            || self.process_exited().map_err(driver_error)?
         {
             return Err(VmmError::NotFound(id));
         }
-        if machine.internal.load(Ordering::Acquire)
-            || machine.clone_pending.load(Ordering::Acquire)
-            || machine.removing.load(Ordering::Acquire)
+        if self.internal.load(Ordering::Acquire)
+            || self.clone_pending.load(Ordering::Acquire)
+            || self.removing.load(Ordering::Acquire)
         {
             return Err(VmmError::InvalidState {
                 id,
                 operation: "guest access during initialization",
             });
         }
-        let _active = match machine.guest_operation.try_lock() {
-            Ok(active) => active,
-            Err(TryLockError::WouldBlock) => return Err(VmmError::GuestBusy),
-            Err(TryLockError::Poisoned(error)) => return Err(lock_error(error)),
-        };
-        let exec = matches!(&request, Request::Exec { .. });
-        let exec_stats = exec && tracing::enabled!(target: "pp_exec_stats", tracing::Level::DEBUG);
-        let timeout = guest_request_timeout(&mut request);
-        let counters = exec_stats.then(|| host::ExecCounters::sample(machine.record.id));
-        let started = Instant::now();
-        let reply = machine.guest(request, timeout, exec.then_some(GuestTiming::Exec(id)));
-        let elapsed = started.elapsed();
+        self.guest_operation
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .map_err(|_| VmmError::GuestBusy)?;
+        Ok(GuestActivity(&self.guest_operation))
+    }
+
+    fn exec_counters(&self, exec: bool) -> Option<host::ExecCounters> {
+        (exec && tracing::enabled!(target: "pp_exec_stats", tracing::Level::DEBUG))
+            .then(|| host::ExecCounters::sample(self.record.id))
+    }
+
+    fn finish_guest(
+        &self,
+        reply: io::Result<Reply>,
+        elapsed: Duration,
+        counters: Option<host::ExecCounters>,
+    ) -> Result<Reply, VmmError> {
+        let exec_stats = counters.is_some();
         if let Some(counters) = counters {
-            counters.log_delta(host::ExecCounters::sample(machine.record.id), id);
+            counters.log_delta(host::ExecCounters::sample(self.record.id), self.record.id);
         }
+        let id = self.record.id;
         let mut reply = match reply {
             Err(_)
-                if machine.exited.load(Ordering::Acquire)
-                    || machine.process_exited().map_err(driver_error)? =>
+                if self.exited.load(Ordering::Acquire)
+                    || self.process_exited().map_err(driver_error)? =>
             {
                 return Err(VmmError::NotFound(id));
             }
@@ -1334,10 +1384,9 @@ impl Vmm for Firecracker {
             && let Some(timings) = bound_guest_exec(
                 response,
                 elapsed,
-                machine
-                    .disk_rate_limit()
+                self.disk_rate_limit()
                     .map_err(driver_error)?
-                    .plausible_bytes(elapsed, drive_count(&machine.record.config)),
+                    .plausible_bytes(elapsed, drive_count(&self.record.config)),
                 exec_stats,
             )
         {
@@ -2588,7 +2637,7 @@ mod tests {
             },
             process: Mutex::new(Some(process)),
             lifecycle: Mutex::new(()),
-            guest_operation: Mutex::new(()),
+            guest_operation: AtomicBool::new(false),
             reserved_disk_mib: AtomicU64::new(0),
             retain_disk: AtomicBool::new(false),
             hosted: AtomicBool::new(false),

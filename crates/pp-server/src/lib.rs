@@ -31,7 +31,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
-use guest_slots::GuestSlots;
+use guest_slots::{GuestClass, GuestSlots};
 use http_error::HttpError;
 use http_timing::RequestTiming;
 use pp_api::{
@@ -107,23 +107,26 @@ impl AppState {
 
     async fn guest(self, id: Uuid, request: GuestRequest) -> Result<Reply, HttpError> {
         let admission = matches!(&request, GuestRequest::Exec { .. }).then(Instant::now);
-        let permit = self
+        let mut permit = self
             .guests
-            .acquire(id, None)
+            .acquire(id, GuestClass::for_request(&request), None)
             .await
             .map_err(RuntimeError::from)?;
-        let deadline_us = permit.deadline_us;
         let queued = admission.map(|_| Instant::now());
-        self.run(move |runtime| {
-            let _permit = permit;
-            if let Some((started, queued)) = admission.zip(queued) {
-                let worker_wait = queued.elapsed();
-                record_exec_phase(id, "exec_guest_slot", queued.duration_since(started));
-                record_exec_phase(id, "exec_worker_wait", worker_wait);
-            }
-            runtime.guest(id, request, admission, Some(deadline_us))
-        })
-        .await
+        self.clone()
+            .run(move |runtime| {
+                if let Some((started, queued)) = admission.zip(queued) {
+                    record_exec_phase(id, "exec_guest_slot", queued.duration_since(started));
+                    record_exec_phase(id, "exec_worker_wait", queued.elapsed());
+                }
+                runtime.authorize_guest(id, admission)
+            })
+            .await?;
+        permit.dispatch().map_err(RuntimeError::from)?;
+        self.runtime
+            .authorized_guest(id, request, permit.deadline_us)
+            .await
+            .map_err(Into::into)
     }
 
     async fn mutate<T: Send + 'static>(

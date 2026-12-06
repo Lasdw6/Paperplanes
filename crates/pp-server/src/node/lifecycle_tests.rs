@@ -27,6 +27,8 @@ struct TestVmm {
     delay_after_launch_once: AtomicBool,
     starts: Arc<AtomicUsize>,
     execs: Option<Arc<AtomicUsize>>,
+    guest_entered: Option<Arc<tokio::sync::Notify>>,
+    guest_finished: Option<Arc<tokio::sync::Notify>>,
     capacity_resource: Option<&'static str>,
     fail_delete: Option<Uuid>,
     fail_template_cleanup: Option<Arc<AtomicBool>>,
@@ -43,6 +45,8 @@ impl TestVmm {
             delay_after_launch_once: AtomicBool::new(false),
             starts: Arc::new(AtomicUsize::new(0)),
             execs: None,
+            guest_entered: None,
+            guest_finished: None,
             capacity_resource: None,
             fail_delete: None,
             fail_template_cleanup: None,
@@ -193,6 +197,28 @@ impl Vmm for TestVmm {
         }
     }
 
+    fn guest_async(&self, id: Uuid, request: GuestRequest, _: u64) -> pp_vmm::GuestFuture<'_> {
+        Box::pin(async move {
+            match &request {
+                GuestRequest::Exec { argv, .. } if argv == &["wait"] => {
+                    struct Closed<'a>(&'a tokio::sync::Notify);
+                    impl Drop for Closed<'_> {
+                        fn drop(&mut self) {
+                            self.0.notify_one();
+                        }
+                    }
+                    let _closed = Closed(self.guest_finished.as_ref().unwrap());
+                    self.guest_entered.as_ref().unwrap().notify_one();
+                    std::future::pending().await
+                }
+                GuestRequest::Read { .. } => {
+                    Ok(GuestReply::File(pp_guest::FileData::encode(b"short")))
+                }
+                _ => self.guest(id, request),
+            }
+        })
+    }
+
     fn inventory(&self) -> Result<Vec<Uuid>, VmmError> {
         self.driver.inventory()
     }
@@ -340,7 +366,11 @@ async fn http_guest_burst_preserves_fifo_and_rejects_only_before_dispatch() {
         ids.push(serde_json::from_slice::<Sandbox>(&body).unwrap().id);
     }
 
-    let worker = state.guests.acquire(ids[0], None).await.unwrap();
+    let worker = state
+        .guests
+        .acquire(ids[0], crate::guest_slots::GuestClass::Exec, None)
+        .await
+        .unwrap();
     let first = app.clone().oneshot(exec(ids[1]));
     let second = app.clone().oneshot(exec(ids[2]));
     tokio::pin!(first, second);
@@ -369,7 +399,11 @@ async fn http_guest_burst_preserves_fifo_and_rejects_only_before_dispatch() {
     assert_eq!(first.await.unwrap().status(), StatusCode::OK);
     assert_eq!(second.await.unwrap().status(), StatusCode::OK);
 
-    let worker = state.guests.acquire(ids[0], None).await.unwrap();
+    let worker = state
+        .guests
+        .acquire(ids[0], crate::guest_slots::GuestClass::Exec, None)
+        .await
+        .unwrap();
     let expired = app.clone().oneshot(exec(ids[3])).await.unwrap();
     assert_eq!(expired.status(), StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(expired.headers()[header::RETRY_AFTER], "2");
@@ -381,6 +415,118 @@ async fn http_guest_burst_preserves_fifo_and_rejects_only_before_dispatch() {
         StatusCode::OK
     );
     assert_eq!(execs.load(Ordering::Relaxed), 3);
+    node.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn open_guest_connection_leaves_short_admission_available_and_cancels_on_disconnect() {
+    use crate::guest_slots::{GuestClass, GuestSlots};
+    use axum::{body::Body, http::Request};
+    use tower::ServiceExt;
+
+    let artifacts = tempfile::tempdir().unwrap();
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let finished = Arc::new(tokio::sync::Notify::new());
+    let mut fixture = TestVmm::new(artifacts.path().to_owned());
+    fixture.execs = Some(Arc::default());
+    fixture.guest_entered = Some(entered.clone());
+    fixture.guest_finished = Some(finished.clone());
+    let (address, node) = serve_fixture(fixture).await;
+    let mut state = spawn_blocking(move || {
+        crate::runtime_state(
+            Store::in_memory("guest-disconnect").unwrap(),
+            &pp_profile::built_in_profiles().unwrap(),
+            Some(client(address)),
+            NonZeroU32::new(2).unwrap(),
+        )
+        .unwrap()
+    })
+    .await
+    .unwrap();
+    // Just one admission slot across both work classes.
+    state.guests = Arc::new(GuestSlots::with_limits(
+        "test",
+        1,
+        1,
+        Duration::from_secs(2),
+    ));
+    let app = crate::v0_router(state.clone(), RuntimeToken::new(TOKEN).unwrap());
+    let request = |method, route: String, body: &'static str| {
+        Request::builder()
+            .method(method)
+            .uri(route)
+            .header("authorization", format!("Bearer {TOKEN}"))
+            .header("content-type", "application/json")
+            .body(Body::from(body))
+            .unwrap()
+    };
+    let mut ids = Vec::new();
+    for _ in 0..2 {
+        let created = app
+            .clone()
+            .oneshot(request(
+                "POST",
+                "/v0/sandboxes".into(),
+                r#"{"profile_id":"agent"}"#,
+            ))
+            .await
+            .unwrap();
+        let body = axum::body::to_bytes(created.into_body(), 4096)
+            .await
+            .unwrap();
+        ids.push(serde_json::from_slice::<Sandbox>(&body).unwrap().id);
+    }
+    let command = request(
+        "POST",
+        format!("/v0/sandboxes/{}/exec", ids[0]),
+        r#"{"argv":["wait"]}"#,
+    );
+    let exec = tokio::spawn(app.clone().oneshot(command));
+    let within = Duration::from_secs(1);
+    tokio::time::timeout(within, entered.notified())
+        .await
+        .unwrap();
+
+    let file = request(
+        "GET",
+        format!("/v0/sandboxes/{}/files?path=/test", ids[1]),
+        "",
+    );
+    assert_eq!(
+        tokio::time::timeout(within, app.clone().oneshot(file))
+            .await
+            .unwrap()
+            .unwrap()
+            .status(),
+        StatusCode::OK,
+    );
+    let short_exec = request(
+        "POST",
+        format!("/v0/sandboxes/{}/exec", ids[1]),
+        r#"{"argv":["true"],"timeout_ms":3000}"#,
+    );
+    assert_eq!(
+        tokio::time::timeout(within, app.oneshot(short_exec))
+            .await
+            .unwrap()
+            .unwrap()
+            .status(),
+        StatusCode::OK,
+    );
+    assert!(!exec.is_finished());
+
+    exec.abort();
+    assert!(exec.await.unwrap_err().is_cancelled());
+    tokio::time::timeout(within, finished.notified())
+        .await
+        .unwrap();
+    assert!(
+        state
+            .guests
+            .acquire(ids[0], GuestClass::Exec, None)
+            .await
+            .is_ok()
+    );
     node.abort();
 }
 
