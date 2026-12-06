@@ -6,10 +6,11 @@ import { scenarios } from './results.mjs';
 const { values: options } = parseArgs({ options: {
   version: { type: 'string' }, component: { type: 'string', default: 'runtime' },
   soak: { type: 'string' }, lease: { type: 'string' }, metadata: { type: 'string' },
+  'fault-retry': { type: 'string', multiple: true },
   'output-dir': { type: 'string', default: 'docs/reliability' }, help: { type: 'boolean' },
 } });
 const usage = 'node bench/reliability/report.mjs --version vX.Y.Z [--component runtime|pilot] ' +
-  '--soak report.json --lease lease.json --metadata release.json [--output-dir docs/reliability]';
+  '--soak report.json --lease lease.json --metadata release.json [--fault-retry report.json] [--output-dir docs/reliability]';
 if (options.help) {
   console.log(usage);
   process.exit(0);
@@ -21,6 +22,7 @@ const read = (file) => JSON.parse(readFileSync(file, 'utf8'));
 const soak = read(options.soak);
 const lease = options.lease ? read(options.lease) : undefined;
 const metadata = read(options.metadata);
+const repeats = (options['fault-retry'] ?? []).map(read);
 const subject = metadata[options.component];
 if (subject?.version !== options.version) throw new Error('Tested component version must match the report filename');
 if (!soak.run_id || !Array.isArray(soak.faults) || !Number.isFinite(soak.measured_ms)) {
@@ -52,12 +54,22 @@ const faultExpectations = {
 };
 const requiredFaults = ['kill-server', 'restart-server', 'restart-pilot', 'pilot-loss', 'near-full-sandboxes',
   'host-memory-pressure', 'guest-oom', 'clock-skew', 'crash-host'];
+const runtimeHash = soak.host?.services?.['paperplanes-server']?.sha256;
 const byFault = new Map();
-for (const fault of soak.faults) {
-  if (!Object.hasOwn(scenarios, fault.name)) throw new Error('Unknown scenario: ' + fault.name);
-  const runs = byFault.get(fault.name) ?? [];
-  runs.push(fault);
-  byFault.set(fault.name, runs);
+const runIds = new Set();
+for (const report of [soak, ...repeats]) {
+  if (!report.run_id || runIds.has(report.run_id) || !Array.isArray(report.faults) ||
+      (report !== soak && (!runtimeHash || report.host?.services?.['paperplanes-server']?.sha256 !== runtimeHash ||
+        report.host?.host !== soak.host?.host || report.host?.kernel !== soak.host?.kernel))) {
+    throw new Error('Fault repeats must be distinct runs on the same host and runtime build');
+  }
+  runIds.add(report.run_id);
+  for (const fault of report.faults) {
+    if (!Object.hasOwn(scenarios, fault.name)) throw new Error('Unknown scenario: ' + fault.name);
+    const runs = byFault.get(fault.name) ?? [];
+    runs.push({ ...fault, retry_run_id: report === soak ? undefined : report.run_id });
+    byFault.set(fault.name, runs);
+  }
 }
 
 const text = (value) => value == null ? '—' : String(value).replace(/[\r\n]+/g, ' ')
@@ -81,7 +93,6 @@ const link = (label, value) => {
   return '[' + text(label) + '](' + url.href + ')';
 };
 const hex = (value, length) => typeof value === 'string' && value.length === length && /^[0-9a-f]+$/.test(value);
-const runtimeHash = soak.host?.services?.['paperplanes-server']?.sha256;
 const matchingRelease = [metadata.runtime, metadata.pilot].every((item) =>
   item?.version && hex(item.commit, 40) && hex(item.binary_sha256, 64) && hex(item.artifact_sha256, 64)) &&
   hex(runtimeHash, 64) && metadata.runtime.binary_sha256 === runtimeHash &&
@@ -150,7 +161,8 @@ const fields = {
   faults: table(['Fault', 'Expected behavior', 'Outcome', 'Recovery / budget', 'Failed checks', 'Issue'],
     [...new Set([...requiredFaults, ...byFault.keys()])].flatMap((name) => {
       const runs = byFault.get(name) ?? [{}];
-      return runs.map((fault) => [text(name), faultExpectations[name], text(fault.status ?? 'unmeasured'),
+      return runs.map((fault) => [text(name), faultExpectations[name], text(fault.status ?? 'unmeasured') +
+        (fault.retry_run_id ? ' · repeat ' + text(fault.retry_run_id) : ''),
         ms(fault.recovery_ms) + ' / ' + scenarios[name].max_ms / 1000 + ' s',
         text(fault.checks?.filter((check) => !check.passed).map((check) => check.name).join(', ') || null),
         link('Issue', metadata.issues?.[name])]);

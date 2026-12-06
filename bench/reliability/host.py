@@ -33,7 +33,8 @@ CRASH_MARKER = Path("/etc/paperplanes/bench-reliability-crash")
 
 
 def crash_dropin(unit):
-    return Path("/etc/systemd/system") / (unit if unit.endswith(".socket") else unit + ".service") / "90-bench-reliability-crash.conf"
+    unit_name = unit if unit.endswith(".socket") else unit + ".service"
+    return Path("/etc/systemd/system") / f"{unit_name}.d" / "90-bench-reliability-crash.conf"
 
 
 def restore_crash(run_id):

@@ -106,8 +106,12 @@ def crash(config, context):
     run_id = context["run_id"]
     try:
         boot = call(host_script, "crash-arm", run_id)["old_boot_id"]
-    except (subprocess.SubprocessError, ValueError, KeyError):
+    except subprocess.TimeoutExpired:
         # SSH may lose the acknowledgement when the host resets.
+        boot = context["boot_id"]
+    except subprocess.CalledProcessError as error:
+        if error.returncode != 255:
+            raise RuntimeError(f"Crash guard or injection failed: {error.stderr.strip()}") from error
         boot = context["boot_id"]
     try:
         end = time.monotonic() + 145

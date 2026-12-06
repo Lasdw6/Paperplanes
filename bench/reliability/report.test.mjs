@@ -22,16 +22,22 @@ test('published report requires the measured tag, full suite evidence and a rele
   const lease = { run_id: 'test-only-lease', trials: 1, attempts: 1, success: 1, success_rate: 1,
     results: [{ outcome: 'ok' }] };
   const metadata = { runtime, pilot, evidence: { soak: 'https://example.com/soak', lease: 'https://example.com/lease' } };
-  function render(folder, data, component = 'runtime', measurement = soak) {
+  function render(folder, data, component = 'runtime', measurement = soak, repeat) {
     for (const [file, value] of [['soak.json', measurement], ['lease.json', lease], ['meta.json', data]]) {
       writeFileSync(join(dir, file), JSON.stringify(value));
     }
     const script = fileURLToPath(new URL('./report.mjs', import.meta.url));
     const version = metadata[component].version;
     const out = join(dir, folder);
+    const retry = [];
+    if (repeat) {
+      const file = join(dir, 'retry.json');
+      writeFileSync(file, JSON.stringify(repeat));
+      retry.push('--fault-retry', file);
+    }
     execFileSync(process.execPath, [script, '--component', component, '--version', version,
       '--soak', join(dir, 'soak.json'), '--lease', join(dir, 'lease.json'), '--metadata', join(dir, 'meta.json'),
-      '--output-dir', out]);
+      '--output-dir', out, ...retry]);
     return readFileSync(join(out, version + '.md'), 'utf8');
   }
   assert.match(render('pending', metadata), /paperplanes-reliability runtime v0.1.0-alpha.11 pending/);
@@ -42,4 +48,12 @@ test('published report requires the measured tag, full suite evidence and a rele
   assert.match(render('short', metadata, 'runtime', { ...soak, measured_ms: 21_599_999 }), /pending/);
   assert.match(render('pilot', metadata, 'pilot'),
     new RegExp('tested-artifact ' + pilot.commit + ' ' + pilot.artifact_sha256));
+  const firstCrash = { name: 'crash-host', status: 'fail', checks: [{ name: 'fault applied', passed: false }] };
+  const initial = { ...soak, faults: [...soak.faults.slice(0, -1), firstCrash] };
+  assert.match(render('unapplied', metadata, 'runtime', initial), /paperplanes-reliability runtime v0.1.0-alpha.11 pending/);
+  const retry = { ...soak, run_id: 'test-repeat', faults: soak.faults.slice(-1) };
+  const retried = render('retried', metadata, 'runtime', initial, retry);
+  assert.match(retried, /paperplanes-reliability runtime v0.1.0-alpha.11 accepted/);
+  assert.match(retried, /crash-host.*fail/);
+  assert.match(retried, /crash-host.*pass · repeat test-repeat/);
 });

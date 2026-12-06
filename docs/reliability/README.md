@@ -57,6 +57,8 @@ node bench/reliability/report.mjs --version "$VERSION" --soak soak/report.json \
 
 The generator uses [the report template](template.md). The metadata object describes the measured release pair. Use these keys.
 
+Pass `--fault-retry report.json` for each repeat on the same host and runtime build. The report displays both observations and keeps the steady-state SLIs from the original soak.
+
 | Key | Value |
 | --- | --- |
 | `runtime` | `version`, source `commit`, `binary_sha256` of the installed runtime, `artifact_sha256` of the release `paperplanes` asset, and `guest_image_sha256` of the installed image |
