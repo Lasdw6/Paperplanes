@@ -5,10 +5,11 @@ and a separate same-zone Spot t3.medium runner through private HTTPS. The
 96-vCPU Standard Spot quota had 16 vCPUs in use by another run. The
 96-vCPU i7i.metal-24xl could not fit in the remaining quota.
 
-The node reports 96 logical CPUs and 386,535 MiB of physical memory.
-The test host uses encrypted 4 TiB gp3 sandbox storage at 6,000 IOPS and
-500 MiB/s, a separate encrypted 768 GiB gp3 swap device, and a 2 GiB host
-memory reserve. The server and each benchmark profile admit up to 1,024
+The node reports 96 logical CPUs across 48 physical cores and 386,535 MiB
+of physical memory. It runs Linux `7.0.0-1021-aws` with XFS on encrypted 4 TiB
+gp3 sandbox storage at 6,000 IOPS and 500 MiB/s, a separate encrypted 768 GiB
+gp3 swap device, and a 2 GiB host memory reserve. The server and each
+benchmark profile admit up to 1,024
 sandboxes, subject to the resource budgets. The trials use a 256-stack
 configured network prewarm limit and 32 parked warm clones for the
 selected profile. Each policy uses a fresh benchmark SQLite database on
@@ -92,6 +93,33 @@ bootstrap now set that value. The field that identifies the binding resource
 in capacity errors was added after this candidate build.
 [Descriptor provisioning](https://github.com/Lasdw6/Paperplanes/pull/105)
 · [Capacity error detail](https://github.com/Lasdw6/Paperplanes/pull/106)
+
+With the raised descriptor limit, **592 idle sandboxes per host** passed
+both five-minute holds at **$0.00817 per sandbox-hour** in compute. All
+592 guests answered health execs in both runs. The running guests requested
+6.17 vCPUs per host logical CPU under the configured 8× policies.
+The cgroup charge rose by 16.5 GiB at the end of each hold. Host available
+memory stayed above 354 GiB, memory full PSI remained zero, and no host or
+VM cgroup OOM counters increased.
+
+One 593-guest hold passed all health and survival checks. Two repeats
+returned an HTTP 409 for the last create. The host error reported 384,264
+MiB of non-swappable commitment against a 384,487 MiB limit, leaving less
+than the next guest's 648 MiB reservation. The two 594-guest attempts also
+reached this reservation limit. After each failed create phase, inventory
+showed 592 running guests and one paused warm clone. The 593-guest passing
+hold used every reserved slot for a running guest.
+[Raised-limit reports](raw/min-idle-128-retry/report.json.gz)
+· [Phase and inventory evidence](raw/min-idle-128-retry/phase-timing.json.gz)
+
+In the second 592-guest hold, client create p95 was 1,581.76 ms and node
+create RPC p95 was 1,539.71 ms across 592 calls. On-demand network namespace,
+TAP and nftables setup reached 658.72 ms p95 across 145 recorded calls. The
+node's create worker wait was 0.57 ms p95 across 448 recorded calls. The
+configured 256-stack prewarm pool can replenish up to its budget while
+additional network slots are allocated on demand. These timing spans and
+sample populations overlap.
+[Raised-limit phase timings](raw/min-idle-128-retry/phase-timing.json.gz)
 
 At 512 idle guests, every create succeeded and all guests remained running
 in all 151 hold samples. The first sample after create contained 508 running
