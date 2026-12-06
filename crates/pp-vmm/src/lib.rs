@@ -97,6 +97,8 @@ pub struct NodeDiagnostics {
     pub launch_credits: Option<LaunchCreditDiagnostics>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capacity: Option<CapacityDiagnostics>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub numa_nodes: Vec<NumaNodeDiagnostics>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -122,6 +124,21 @@ pub struct InstanceDiagnostics {
     pub instance_id: Uuid,
     pub internal: bool,
     pub disk_credit_mib: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub numa_node: Option<u32>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct NumaNodeDiagnostics {
+    pub node: u32,
+    pub logical_cpus: u64,
+    pub committed_vcpus: u64,
+    pub vcpu_limit: u64,
+    pub memory_mib: u64,
+    pub available_memory_mib: u64,
+    pub memory_reserve_mib: u64,
+    pub committed_memory_mib: u64,
+    pub memory_limit_mib: u64,
 }
 
 #[derive(Debug, Deserialize, Serialize)]

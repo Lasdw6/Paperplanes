@@ -45,6 +45,7 @@ impl Commitment {
     }
 }
 
+#[derive(Clone, Copy)]
 pub(super) struct Memory {
     pub total: u64,
     pub available: u64,
@@ -100,7 +101,7 @@ impl Memory {
         }
     }
 
-    fn memory_limit(&self, reserve: u64, ratio: u8) -> u64 {
+    pub fn memory_limit(&self, reserve: u64, ratio: u8) -> u64 {
         let usable = self.total.saturating_sub(reserve);
         usable
             .saturating_mul(u64::from(ratio))

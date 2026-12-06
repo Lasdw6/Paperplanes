@@ -4,6 +4,7 @@ mod capacity;
 mod host;
 mod leases;
 mod network;
+mod numa;
 mod reaper;
 mod retained;
 mod rootfs;
@@ -91,6 +92,7 @@ pub struct Firecracker {
     host_network: Arc<HostNetwork>,
     limits: HostLimits,
     logical_cpus: u64,
+    numa: numa::Topology,
     volume_io: VolumeIo,
     launch_credits: Mutex<LaunchCredits>,
     fd_capacity: usize,
@@ -116,6 +118,8 @@ struct MachineRecord {
     config: MachineConfig,
     #[serde(default)]
     swap_mib: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    numa_node: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     disk_rate_limit: Option<DiskRateLimit>,
 }
@@ -300,6 +304,7 @@ impl Firecracker {
         }
 
         let volume_io = VolumeIo::prepare(&sandbox_dir, &limits.disk_budget)?;
+        let numa = numa::Topology::open(&host::cgroup_root(), limits.memory_reserve_mib)?;
         let boot_id = fs::read_to_string("/proc/sys/kernel/random/boot_id")?
             .trim()
             .parse()
@@ -315,6 +320,7 @@ impl Firecracker {
         let warm = WarmStarts::open(warm_snapshots)?;
         Ok(Self {
             logical_cpus: thread::available_parallelism()?.get() as u64,
+            numa,
             assets,
             jailer,
             binary,
@@ -405,10 +411,11 @@ impl Firecracker {
         };
 
         let policy = self.limits.oversubscription;
-        let (mut machines, (slot, network, prepared), swap_mib, waited) = loop {
+        let (mut machines, (slot, network, prepared, numa_node), swap_mib, waited) = loop {
             // Sample the kernel outside the shared lock. Take all outstanding
             // commitments into account again under the lock before claiming.
             let mut memory = Memory::read(policy).map_err(driver_error)?;
+            let numa = self.numa.sample(&memory).map_err(driver_error)?;
             let admission_wait = Instant::now();
             let machines = self.machines()?;
             let waited = admission_wait.elapsed();
@@ -433,7 +440,7 @@ impl Firecracker {
             if policy.memory > 1 {
                 memory.refresh_swap().map_err(driver_error)?;
             }
-            let claimed = self.claim_slot(&machines, id, config, &memory, requested_disk);
+            let claimed = self.claim_slot(&machines, id, config, &memory, &numa, requested_disk);
             match claimed {
                 Ok(slot) => break (machines, slot, memory.swap_mib(policy, config), waited),
                 Err(error) => {
@@ -456,6 +463,7 @@ impl Firecracker {
             network,
             config: config.clone(),
             swap_mib,
+            numa_node,
             disk_rate_limit,
         };
         let machine = Arc::new(Machine {
@@ -545,16 +553,27 @@ impl Firecracker {
         id: Uuid,
         config: &MachineConfig,
         memory: &Memory,
+        numa: &[numa::Sample<'_>],
         requested_disk: u64,
-    ) -> Result<(u16, Network, bool), VmmError> {
+    ) -> Result<(u16, Network, bool, Option<u32>), VmmError> {
         let policy = self.limits.oversubscription;
         let mut total = Commitment::default();
         let mut profile = Commitment::default();
+        let mut numa_usage = HashMap::<_, numa::Usage>::new();
         for machine in machines.values() {
-            let existing = &machine.record.config;
-            total.add(existing, machine.record.swap_mib);
-            if matches_profile(config, existing) {
-                profile.add(existing, machine.record.swap_mib);
+            let record = &machine.record;
+            let existing = &record.config;
+            let same_profile = matches_profile(config, existing);
+            total.add(existing, record.swap_mib);
+            if same_profile {
+                profile.add(existing, record.swap_mib);
+            }
+            if let Some(node) = record.numa_node {
+                let usage = numa_usage.entry(node).or_default();
+                usage.total.add(existing, record.swap_mib);
+                if same_profile {
+                    usage.profile.add(existing, record.swap_mib);
+                }
             }
         }
         memory.check(
@@ -565,6 +584,7 @@ impl Firecracker {
             &profile,
             config,
         )?;
+        let numa_node = numa::choose(numa, &numa_usage, policy, config)?;
         check_capacity(
             "file descriptors",
             self.fd_capacity.saturating_sub(machines.len()) as u64,
@@ -572,11 +592,14 @@ impl Firecracker {
             1,
         )?;
         self.check_disk(machines, requested_disk)?;
-        self.network_pool.claim(id).ok_or(VmmError::HostCapacity {
-            resource: "network slots",
-            limit: u32::from(MAX_SLOTS),
-            current: u32::from(MAX_SLOTS),
-        })
+        self.network_pool
+            .claim(id)
+            .map(|(slot, network, prepared)| (slot, network, prepared, numa_node))
+            .ok_or(VmmError::HostCapacity {
+                resource: "network slots",
+                limit: u32::from(MAX_SLOTS),
+                current: u32::from(MAX_SLOTS),
+            })
     }
 
     fn check_disk(
@@ -723,6 +746,11 @@ impl Firecracker {
         }
         let config = &machine.record.config;
         let limits = cgroup_limits(&config.resources, machine.record.swap_mib);
+        let numa_limits = machine
+            .record
+            .numa_node
+            .map(|node| self.numa.jailer_limits(node))
+            .transpose()?;
         drop(cgroup);
         let network = &machine.record.network;
         let denied = pp_profile::Egress {
@@ -772,7 +800,7 @@ impl Firecracker {
                 "--parent-cgroup",
                 CGROUP_PARENT,
             ]);
-        for limit in limits {
+        for limit in limits.into_iter().chain(numa_limits.into_iter().flatten()) {
             command.arg("--cgroup").arg(limit);
         }
         command
@@ -809,6 +837,13 @@ impl Firecracker {
         {
             let _ready = CreatePhase::begin(machine.record.id, "jailer_api_ready");
             machine.wait_api(check)?;
+            if let Some(node) = machine.record.numa_node {
+                self.numa.verify(
+                    node,
+                    &host::cgroup_root().join(machine.record.id.to_string()),
+                )?;
+                tracing::debug!(sandbox = %machine.record.id, numa_node = node, "VM NUMA placement applied");
+            }
         }
         if let Err(error) = self.volume_io.set_peak(
             machine.record.id,
@@ -1129,14 +1164,23 @@ impl Vmm for Firecracker {
         let machines = self.machines()?;
         let policy = self.limits.oversubscription;
         let mut commitment = Commitment::default();
+        let mut numa_usage = HashMap::<_, numa::Usage>::new();
         let instances = machines
             .iter()
             .map(|(&sandbox_id, machine)| {
                 commitment.add(&machine.record.config, machine.record.swap_mib);
+                if let Some(node) = machine.record.numa_node {
+                    numa_usage
+                        .entry(node)
+                        .or_default()
+                        .total
+                        .add(&machine.record.config, machine.record.swap_mib);
+                }
                 Ok(InstanceDiagnostics {
                     sandbox_id,
                     instance_id: machine.record.id,
                     internal: machine.internal.load(Ordering::Acquire),
+                    numa_node: machine.record.numa_node,
                     disk_credit_mib: machine
                         .saved_disk_rate_limit()
                         .map_err(driver_error)?
@@ -1145,12 +1189,20 @@ impl Vmm for Firecracker {
             })
             .collect::<Result<_, VmmError>>()?;
         drop(machines);
-        let capacity = Memory::read(policy).map_err(driver_error)?.diagnostics(
+        let memory = Memory::read(policy).map_err(driver_error)?;
+        let capacity = memory.diagnostics(
             self.logical_cpus,
             self.limits.memory_reserve_mib,
             policy,
             commitment,
         );
+        let numa_nodes = self
+            .numa
+            .sample(&memory)
+            .map_err(driver_error)?
+            .iter()
+            .map(|sample| sample.diagnostics(policy, &numa_usage))
+            .collect();
         let launch_credits = self
             .launch_credits
             .lock()
@@ -1160,6 +1212,7 @@ impl Vmm for Firecracker {
             instances,
             launch_credits: Some(launch_credits),
             capacity: Some(capacity),
+            numa_nodes,
         })
     }
 
@@ -2297,6 +2350,7 @@ mod tests {
         let id = Uuid::new_v4();
         let mut record = MachineRecord {
             swap_mib: 0,
+            numa_node: None,
             id,
             slot: 0,
             uid: UID_BASE,
@@ -2320,7 +2374,14 @@ mod tests {
         write_json(&path, &serialized).unwrap();
         let legacy: MachineRecord = read_json(&path).unwrap();
         assert_eq!(legacy.swap_mib, 0);
+        assert_eq!(legacy.numa_node, None);
         assert!(legacy.config.placement.is_none());
+        record.numa_node = Some(3);
+        write_json(&path, &record).unwrap();
+        assert_eq!(
+            read_json::<MachineRecord>(&path).unwrap().numa_node,
+            Some(3)
+        );
         let mut placement = crate::Placement::from(&profile);
         placement.cpu_oversubscription = Some(1);
         record.config.placement = Some(placement);
@@ -2379,6 +2440,7 @@ mod tests {
             directory: directory.path().to_owned(),
             record: MachineRecord {
                 swap_mib: 0,
+                numa_node: None,
                 id,
                 slot: 0,
                 uid,

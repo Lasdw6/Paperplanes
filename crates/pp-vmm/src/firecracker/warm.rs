@@ -970,6 +970,7 @@ mod tests {
             directory: directory.to_owned(),
             record: MachineRecord {
                 swap_mib: 0,
+                numa_node: Some(3),
                 id: pooled,
                 slot: 0,
                 uid: 1,
@@ -1062,5 +1063,6 @@ mod tests {
         let machines = machines.lock().unwrap();
         assert!(!machines.contains_key(&pooled));
         assert!(Arc::ptr_eq(&machines[&requested], &machine));
+        assert_eq!(machines[&requested].record.numa_node, Some(3));
     }
 }

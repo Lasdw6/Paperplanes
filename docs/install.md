@@ -375,6 +375,21 @@ and one MiB of commitment per usable host MiB. CPU uses the node's startup CPU
 affinity and counts SMT threads. Memory counts guest RAM plus Firecracker and
 drive-cache headroom for each VM, including prepared and parked VMs.
 
+On a multi-node NUMA host, each new Firecracker VM is placed on one NUMA
+node with enough CPU and memory headroom. Its jail cgroup confines the VMM
+and vCPU threads to that node's CPUs and private guest memory allocations
+to that node. The host and workload ratio ceilings also apply to each NUMA
+node. The host memory reserve is divided in proportion to each eligible
+node's RAM. Disk swap remains a shared host budget. A launch requires one
+node that fits the full allocation. Single-node hosts use the host-wide
+admission path. Multi-node placement requires cgroup v2 `cpuset`.
+The node estimates local memory headroom from free pages and clean inactive
+file cache and still checks host-wide memory and swap pressure.
+
+Parked clones reserve capacity on their chosen node and retain it when
+adopted. Shared pages in the immutable snapshot memory file may be cached
+on a different node.
+
 Set the host's integer ratios from 1 through 8 in a systemd drop-in. For example,
 `sudo systemctl edit paperplanes-node` can install:
 
@@ -419,6 +434,8 @@ The authenticated node diagnostics response includes logical CPUs, physical
 RAM, committed vCPU and memory, effective host limits, remaining RAM and swap,
 and memory pressure. The [density collector](../bench/density/README.md)
 records these fields under `node_diagnostics.capacity`.
+Multi-node hosts also report per-node limits and commitments in `numa_nodes`
+and the placement of each VM, including parked clones, as `numa_node`.
 
 ## Verify the installation
 
