@@ -16,7 +16,7 @@ use self::{
     capacity::{Commitment, Memory},
     host::{
         CGROUP_PARENT, DiskRateLimit, LaunchCredits, MIB, VolumeIo, available_disk_mib,
-        available_memory_mib, cgroup_limits, check_capacity, memory_mib,
+        cgroup_limits, check_capacity, memory_mib,
     },
     network::{HostNetwork, Network, NetworkPool, NetworkSetups, output},
     socket::{
@@ -63,7 +63,8 @@ pub use reaper::ExitReaper;
 use storage_command::run as run_storage_command;
 
 const MAX_SLOTS: u16 = 4096;
-pub const MAX_NETWORK_POOL_SIZE: u16 = 256;
+const DEFAULT_MAX_NETWORK_POOL_SIZE: u16 = 256;
+pub const MAX_NETWORK_POOL_SIZE: u16 = 1024;
 const UID_BASE: u32 = 200_000;
 const WARM_PROFILE_SLOTS: &str = "warm profile slots";
 const FIRECRACKER_VERSION: &str = "v1.14.1";
@@ -79,14 +80,14 @@ pub struct Firecracker {
     snapshots: PathBuf,
     warm: WarmStarts,
     verified_bases: rootfs::VerifiedBases,
-    machines: Mutex<HashMap<Uuid, Arc<Machine>>>,
+    machines: Arc<Mutex<HashMap<Uuid, Arc<Machine>>>>,
     exit_events: Arc<reaper::ExitEvents>,
     leases: leases::LeaseMonitor,
     boot_id: Uuid,
-    snapshot_disk_mib: AtomicU64,
+    snapshot_disk_mib: Arc<AtomicU64>,
     retained_dir: PathBuf,
     retained: Mutex<()>,
-    retained_disk_mib: AtomicU64,
+    retained_disk_mib: Arc<AtomicU64>,
     network_setups: NetworkSetups,
     network_pool: NetworkPool,
     host_network: Arc<HostNetwork>,
@@ -328,14 +329,14 @@ impl Firecracker {
             snapshots,
             warm,
             verified_bases: rootfs::VerifiedBases::default(),
-            machines: Mutex::new(HashMap::new()),
+            machines: Arc::new(Mutex::new(HashMap::new())),
             exit_events: Arc::new(reaper::ExitEvents::new()?),
             leases: leases::LeaseMonitor::start()?,
             boot_id,
-            snapshot_disk_mib: AtomicU64::new(0),
+            snapshot_disk_mib: Arc::new(AtomicU64::new(0)),
             retained_dir,
             retained: Mutex::new(()),
-            retained_disk_mib: AtomicU64::new(retained_disk_mib),
+            retained_disk_mib: Arc::new(AtomicU64::new(retained_disk_mib)),
             network_setups: NetworkSetups::new(limits.network_setup_concurrency),
             network_pool: NetworkPool::new(Arc::clone(&host_network), MAX_SLOTS, UID_BASE),
             host_network,
@@ -608,12 +609,8 @@ impl Firecracker {
     ) -> Result<(), VmmError> {
         // Clones retain the full logical budget until deletion. statvfs also
         // sees any extents already written, so the admission bound is conservative.
-        let reserved = self.snapshot_disk_mib.load(Ordering::Acquire)
-            + self.retained_disk_mib.load(Ordering::Acquire)
-            + machines
-                .values()
-                .map(|machine| machine.reserved_disk_mib.load(Ordering::Acquire))
-                .sum::<u64>();
+        let reserved =
+            disk_commitment_mib(machines, &self.snapshot_disk_mib, &self.retained_disk_mib);
         let disk = available_disk_mib(&self.jails, self.limits.disk_reserve_mib, reserved)
             .map_err(driver_error)?;
         check_capacity("disk", disk, reserved, requested)
@@ -942,38 +939,85 @@ impl Firecracker {
         profiles: &[Profile],
         size: Option<u16>,
     ) -> Result<(), VmmError> {
-        let target = match size {
-            Some(size) if size <= MAX_NETWORK_POOL_SIZE => usize::from(size),
-            Some(_) => {
-                return Err(VmmError::Driver(format!(
-                    "network pool cannot exceed {MAX_NETWORK_POOL_SIZE} stacks"
-                )));
-            }
-            None => {
-                let machines = self.machines()?;
-                let reserved_memory = machines
-                    .values()
-                    .map(|machine| memory_mib(&machine.record.config.resources))
-                    .sum();
-                let reserved_disk = self.retained_disk_mib.load(Ordering::Acquire)
-                    + machines
-                        .values()
-                        .map(|machine| machine.reserved_disk_mib.load(Ordering::Acquire))
-                        .sum::<u64>();
-                let memory = available_memory_mib(self.limits.memory_reserve_mib, reserved_memory)
-                    .map_err(driver_error)?;
-                let disk =
-                    available_disk_mib(&self.jails, self.limits.disk_reserve_mib, reserved_disk)
-                        .map_err(driver_error)?;
-                network_pool_target(profiles, memory, disk, |profile| {
-                    let kernel = resolve_asset(&self.assets, &profile.guest.kernel_ref, "vmlinux")
-                        .unwrap_or_default();
-                    disk_mib(&profile.resources, &kernel)
-                })
-            }
+        let configured = size.unwrap_or(DEFAULT_MAX_NETWORK_POOL_SIZE);
+        if configured > MAX_NETWORK_POOL_SIZE {
+            return Err(VmmError::Driver(format!(
+                "network pool cannot exceed {MAX_NETWORK_POOL_SIZE} stacks"
+            )));
+        }
+        if configured == 0 {
+            return Ok(());
+        }
+        let policy = self.limits.oversubscription;
+        let reserve = self.limits.memory_reserve_mib;
+        let memory = Memory::read(policy).map_err(driver_error)?;
+        let disk_reserve = self.limits.disk_reserve_mib;
+        let disk_committed = {
+            let machines = self.machines()?;
+            disk_commitment_mib(&machines, &self.snapshot_disk_mib, &self.retained_disk_mib)
+        };
+        let disk =
+            available_disk_mib(&self.jails, disk_reserve, disk_committed).map_err(driver_error)?;
+        let demands: Vec<_> = profiles
+            .iter()
+            .map(|profile| {
+                let kernel = resolve_asset(&self.assets, &profile.guest.kernel_ref, "vmlinux")
+                    .unwrap_or_default();
+                (profile, disk_mib(&profile.resources, &kernel))
+            })
+            .collect();
+        let ceiling = demands
+            .iter()
+            .map(|&(profile, disk_per_vm)| {
+                network_profile_limit(
+                    profile,
+                    &memory,
+                    reserve,
+                    policy,
+                    self.logical_cpus,
+                    disk / disk_per_vm,
+                )
+            })
+            .max()
+            .unwrap_or(0)
+            .min(self.fd_capacity as u64)
+            .min(u64::from(MAX_SLOTS)) as usize;
+        let target = usize::from(configured).min(ceiling);
+        let smallest_guest = profiles
+            .iter()
+            .map(|profile| memory_mib(&profile.resources))
+            .min()
+            .unwrap_or(0);
+        let smallest_disk = demands.iter().map(|(_, disk)| *disk).min().unwrap_or(0);
+        let storage = self.jails.clone();
+        let machines = Arc::clone(&self.machines);
+        let snapshot_disk = Arc::clone(&self.snapshot_disk_mib);
+        let retained_disk = Arc::clone(&self.retained_disk_mib);
+        let host_has_headroom = move || {
+            let Ok(disk_committed) = machines
+                .lock()
+                .map(|machines| disk_commitment_mib(&machines, &snapshot_disk, &retained_disk))
+            else {
+                return false;
+            };
+            // A prewarmed stack uses a namespace mountpoint under /run. It
+            // allocates no sandbox-volume bytes. Only prepare another stack
+            // when it could be used by at least the least disk-intensive VM.
+            Memory::read(policy).is_ok_and(|memory| {
+                memory
+                    .check_pressure(reserve, smallest_guest, false)
+                    .is_ok()
+            }) && available_disk_mib(&storage, disk_reserve, disk_committed)
+                .is_ok_and(|disk| disk >= smallest_disk)
+                && host::host_fd_headroom(1).unwrap_or(false)
         };
         self.network_pool
-            .start(target, self.limits.network_setup_concurrency.get().min(32))
+            .start(
+                target,
+                self.limits.network_setup_concurrency.get().min(32),
+                ceiling,
+                host_has_headroom,
+            )
             .map_err(driver_error)
     }
 }
@@ -2195,6 +2239,19 @@ fn drive_count(config: &MachineConfig) -> u64 {
     }
 }
 
+fn disk_commitment_mib(
+    machines: &HashMap<Uuid, Arc<Machine>>,
+    snapshots: &AtomicU64,
+    retained: &AtomicU64,
+) -> u64 {
+    snapshots.load(Ordering::Acquire)
+        + retained.load(Ordering::Acquire)
+        + machines
+            .values()
+            .map(|machine| machine.reserved_disk_mib.load(Ordering::Acquire))
+            .sum::<u64>()
+}
+
 fn matches_profile(requested: &MachineConfig, existing: &MachineConfig) -> bool {
     requested.placement.as_ref().is_some_and(|requested| {
         // Records from earlier runtimes can leave the profile unidentified.
@@ -2212,22 +2269,33 @@ fn disk_mib(resources: &Resources, kernel: &Path) -> u64 {
         + 16
 }
 
-fn network_pool_target(
-    profiles: &[Profile],
-    memory: u64,
-    disk: u64,
-    disk_budget: impl Fn(&Profile) -> u64,
-) -> usize {
-    profiles
-        .iter()
-        .map(|profile| {
-            u64::from(profile.admission.max_per_node.get())
-                .min(memory / memory_mib(&profile.resources))
-                .min(disk / disk_budget(profile))
-        })
-        .max()
-        .unwrap_or(0)
-        .min(u64::from(MAX_NETWORK_POOL_SIZE)) as usize
+fn network_profile_limit(
+    profile: &Profile,
+    memory: &Memory,
+    reserve: u64,
+    policy: Oversubscription,
+    cpus: u64,
+    disk_slots: u64,
+) -> u64 {
+    let admission = &profile.admission;
+    let policy = policy.with_ceilings(
+        admission.cpu_oversubscription,
+        admission.memory_oversubscription,
+    );
+    let charge = memory_mib(&profile.resources);
+    let swappable =
+        memory.backed_guest_mib(policy.memory, u64::from(profile.resources.memory_mb.get()));
+    let usable = memory.total.saturating_sub(reserve);
+    let memory_limit = if swappable > 0 {
+        memory.memory_limit(reserve, policy.memory)
+    } else {
+        usable.min(memory.available.saturating_sub(reserve))
+    };
+    u64::from(admission.max_per_node.get())
+        .min((cpus * u64::from(policy.cpu)) / u64::from(profile.resources.vcpu.get()))
+        .min(memory_limit / charge)
+        .min(usable / (charge - swappable))
+        .min(disk_slots)
 }
 
 fn reconcile(
@@ -2414,14 +2482,35 @@ mod tests {
     #[test]
     fn network_pool_size_covers_a_hundred_creates_when_host_capacity_allows() {
         let mut profile = pp_profile::built_in_profiles().unwrap().remove(0);
+        profile.resources.vcpu = 2_u16.try_into().unwrap();
         profile.resources.memory_mb = 2048_u32.try_into().unwrap();
         profile.resources.disk_mb = 4096_u32.try_into().unwrap();
         profile.admission.max_per_node = 100_u32.try_into().unwrap();
-        let profile = [profile];
-        let disk = |profile: &Profile| disk_mib(&profile.resources, Path::new(""));
-        assert_eq!(network_pool_target(&profile, 380_000, 640_000, disk), 100);
-        assert_eq!(network_pool_target(&profile, 67 * 2816, 640_000, disk), 67);
-        assert_eq!(network_pool_target(&profile, 380_000, 31 * 4112, disk), 31);
+        let mut memory = Memory {
+            total: 380_000,
+            available: 380_000,
+            swap: 0,
+            swap_free: 0,
+            pressure: false,
+        };
+        let policy = Oversubscription { cpu: 4, memory: 1 };
+        assert_eq!(
+            network_profile_limit(&profile, &memory, 0, policy, 96, 155),
+            100
+        );
+        assert_eq!(
+            network_profile_limit(&profile, &memory, 0, Oversubscription::default(), 96, 155),
+            48
+        );
+        assert_eq!(
+            network_profile_limit(&profile, &memory, 0, policy, 96, 31),
+            31
+        );
+        memory.available = 67 * 2816;
+        assert_eq!(
+            network_profile_limit(&profile, &memory, 0, policy, 96, 155),
+            67
+        );
     }
 
     #[test]

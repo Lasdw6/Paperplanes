@@ -8,6 +8,15 @@ use pp_api::{ApiError, CapacityDetails, ErrorCode, ErrorEnvelope};
 use pp_vmm::VmmError;
 use std::fmt::Display;
 
+const LIFECYCLE_RETRY_AFTER_SECONDS: &str = "2";
+
+pub(crate) fn set_lifecycle_retry_after(response: &mut Response) {
+    response.headers_mut().insert(
+        header::RETRY_AFTER,
+        header::HeaderValue::from_static(LIFECYCLE_RETRY_AFTER_SECONDS),
+    );
+}
+
 pub(crate) struct HttpError {
     status: StatusCode,
     code: ErrorCode,
@@ -31,6 +40,30 @@ impl HttpError {
 
     pub(crate) fn not_found(message: &'static str) -> Self {
         Self::new(StatusCode::NOT_FOUND, ErrorCode::NotFound, message)
+    }
+
+    pub(crate) fn create_queue_full() -> Self {
+        Self::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            ErrorCode::CreateQueueFull,
+            "sandbox create queue is full",
+        )
+    }
+
+    pub(crate) fn create_queue_timeout() -> Self {
+        Self::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            ErrorCode::CreateQueueTimeout,
+            "sandbox create worker wait expired",
+        )
+    }
+
+    pub(crate) fn lifecycle_busy() -> Self {
+        Self::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            ErrorCode::LifecycleBusy,
+            "sandbox lifecycle workers are busy",
+        )
     }
 
     pub(crate) fn internal(error: impl Display) -> Self {
@@ -93,6 +126,10 @@ impl From<RuntimeError> for HttpError {
 impl IntoResponse for HttpError {
     fn into_response(self) -> Response {
         let status = self.status;
+        let retry = matches!(
+            self.code,
+            ErrorCode::LifecycleBusy | ErrorCode::CreateQueueFull | ErrorCode::CreateQueueTimeout
+        );
         let body = ErrorEnvelope {
             error: self.api_error(),
         };
@@ -101,6 +138,9 @@ impl IntoResponse for HttpError {
             response
                 .headers_mut()
                 .insert(header::WWW_AUTHENTICATE, "Bearer".parse().unwrap());
+        }
+        if retry {
+            set_lifecycle_retry_after(&mut response);
         }
         response
     }

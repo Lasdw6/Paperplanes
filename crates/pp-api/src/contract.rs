@@ -64,7 +64,8 @@ fn health() {}
         (status = 403, description = "Operate token scope required", body = ErrorEnvelope),
         (status = 404, description = "Profile not found", body = ErrorEnvelope),
         (status = 409, description = "Idempotency conflict or capacity exceeded", body = ErrorEnvelope),
-        (status = 503, description = "Runtime state storage is unavailable", body = ErrorEnvelope),
+        (status = 429, description = "Sandbox create queue is full", body = ErrorEnvelope, headers(("Retry-After" = u32, description = "Retry delay in seconds"))),
+        (status = 503, description = "Runtime state storage is unavailable or the create worker wait expired", body = ErrorEnvelope, headers(("Retry-After" = Option<u32>, description = "Retry delay in seconds after an expired create wait"))),
         (status = 500, description = "Internal error", body = ErrorEnvelope)
     )
 )]
@@ -84,7 +85,8 @@ fn create_sandbox() {}
         (status = 403, description = "Operate token scope required", body = ErrorEnvelope),
         (status = 404, description = "Profile not found", body = ErrorEnvelope),
         (status = 409, description = "Idempotency conflict or capacity exceeded", body = ErrorEnvelope),
-        (status = 503, description = "Runtime state storage is unavailable", body = ErrorEnvelope),
+        (status = 429, description = "Sandbox create queue is full", body = ErrorEnvelope, headers(("Retry-After" = u32, description = "Retry delay in seconds"))),
+        (status = 503, description = "Runtime state storage is unavailable or the create worker wait expired", body = ErrorEnvelope, headers(("Retry-After" = Option<u32>, description = "Retry delay in seconds after an expired create wait"))),
         (status = 500, description = "Internal error", body = ErrorEnvelope)
     )
 )]
@@ -129,7 +131,7 @@ fn get_sandbox() {}
         (status = 403, description = "Admin token scope required", body = ErrorEnvelope),
         (status = 404, description = "Sandbox not found", body = ErrorEnvelope),
         (status = 409, description = "Sandbox is protected", body = ErrorEnvelope),
-        (status = 503, description = "Runtime state storage is unavailable", body = ErrorEnvelope),
+        (status = 503, description = "Runtime state storage is unavailable or delete workers are busy", body = ErrorEnvelope, headers(("Retry-After" = Option<u32>, description = "Retry delay in seconds when workers are busy"))),
         (status = 500, description = "Internal error", body = ErrorEnvelope)
     )
 )]
@@ -147,7 +149,7 @@ fn delete_sandbox() {}
         (status = 404, description = "Sandbox not found", body = ErrorEnvelope),
         (status = 409, description = "Sandbox is protected", body = ErrorEnvelope),
         (status = 410, description = "Sandbox VM exited", body = ErrorEnvelope),
-        (status = 503, description = "Runtime state storage is unavailable", body = ErrorEnvelope),
+        (status = 503, description = "Runtime state storage is unavailable or lifecycle workers are busy", body = ErrorEnvelope, headers(("Retry-After" = Option<u32>, description = "Retry delay in seconds when workers are busy"))),
         (status = 500, description = "Internal error", body = ErrorEnvelope)
     )
 )]
@@ -165,7 +167,7 @@ fn pause_sandbox() {}
         (status = 404, description = "Sandbox not found", body = ErrorEnvelope),
         (status = 409, description = "Sandbox is protected", body = ErrorEnvelope),
         (status = 410, description = "Sandbox VM exited", body = ErrorEnvelope),
-        (status = 503, description = "Runtime state storage is unavailable", body = ErrorEnvelope),
+        (status = 503, description = "Runtime state storage is unavailable or lifecycle workers are busy", body = ErrorEnvelope, headers(("Retry-After" = Option<u32>, description = "Retry delay in seconds when workers are busy"))),
         (status = 500, description = "Internal error", body = ErrorEnvelope)
     )
 )]

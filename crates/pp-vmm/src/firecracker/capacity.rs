@@ -19,13 +19,16 @@ impl Oversubscription {
         let Some(profile) = &config.placement else {
             return self;
         };
+        self.with_ceilings(
+            profile.cpu_oversubscription,
+            profile.memory_oversubscription,
+        )
+    }
+
+    pub fn with_ceilings(self, cpu: Option<u8>, memory: Option<u8>) -> Self {
         Self {
-            cpu: self
-                .cpu
-                .min(profile.cpu_oversubscription.unwrap_or(self.cpu)),
-            memory: self
-                .memory
-                .min(profile.memory_oversubscription.unwrap_or(self.memory)),
+            cpu: self.cpu.min(cpu.unwrap_or(self.cpu)),
+            memory: self.memory.min(memory.unwrap_or(self.memory)),
         }
     }
 }
@@ -91,10 +94,14 @@ impl Memory {
     }
 
     pub fn swap_mib(&self, policy: Oversubscription, config: &MachineConfig) -> u64 {
-        let guest = u64::from(config.resources.memory_mb.get());
-        if policy.effective(config).memory > 1
-            && self.swap_free.saturating_sub(self.swap_reserve()) >= guest
-        {
+        self.backed_guest_mib(
+            policy.effective(config).memory,
+            u64::from(config.resources.memory_mb.get()),
+        )
+    }
+
+    pub fn backed_guest_mib(&self, ratio: u8, guest: u64) -> u64 {
+        if ratio > 1 && self.swap_free.saturating_sub(self.swap_reserve()) >= guest {
             guest
         } else {
             0

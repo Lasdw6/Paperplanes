@@ -49,18 +49,38 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use uuid::Uuid;
+
+const CREATE_QUEUE_WAIT: Duration = Duration::from_secs(15);
+const CREATE_WORKERS: u32 = 128;
+const DELETE_WORKERS: usize = 16;
+const MAX_QUEUED_CREATES: u32 = 4096;
 
 #[derive(Clone)]
 struct AppState {
     runtime: Arc<Runtime>,
     guests: Arc<GuestSlots>,
-    mutations: Arc<tokio::sync::Semaphore>,
+    mutations: Arc<Semaphore>,
+    deletes: Arc<Semaphore>,
+    create_queue: Arc<Semaphore>,
+    create_queue_limit: usize,
 }
 
 struct CancelCreateOnDrop {
     runtime: Arc<Runtime>,
     signal: Option<Arc<CreateCancellation>>,
+}
+
+struct CreateQueueWait(Option<Instant>);
+
+impl Drop for CreateQueueWait {
+    fn drop(&mut self) {
+        if let Some(started) = self.0 {
+            tracing::info!(target: "pp_create", create_queue_cancelled = true,
+                create_queue_wait_ms = started.elapsed().as_millis() as u64);
+        }
+    }
 }
 
 impl Drop for CancelCreateOnDrop {
@@ -105,10 +125,24 @@ impl AppState {
         self,
         operation: impl FnOnce(&Runtime) -> Result<T, RuntimeError> + Send + 'static,
     ) -> Result<T, HttpError> {
-        // Reserve blocking workers for deletes even during a burst of creates or resumes.
+        // Pause and resume share the lifecycle workers used by creates.
         let permit = Arc::clone(&self.mutations)
             .try_acquire_owned()
-            .map_err(|_| RuntimeError::Conflict("sandbox lifecycle workers are busy"))?;
+            .map_err(|_| HttpError::lifecycle_busy())?;
+        self.run(move |runtime| {
+            let _permit = permit;
+            operation(runtime)
+        })
+        .await
+    }
+
+    async fn delete<T: Send + 'static>(
+        self,
+        operation: impl FnOnce(&Runtime) -> Result<T, RuntimeError> + Send + 'static,
+    ) -> Result<T, HttpError> {
+        let permit = Arc::clone(&self.deletes)
+            .try_acquire_owned()
+            .map_err(|_| HttpError::lifecycle_busy())?;
         self.run(move |runtime| {
             let _permit = permit;
             operation(runtime)
@@ -122,6 +156,7 @@ impl AppState {
         key: Option<String>,
     ) -> Result<CreateOutcome, HttpError> {
         let started = Instant::now();
+        let deadline = started + CREATE_QUEUE_WAIT;
         let request = Arc::new(request);
         // Subscribe before claiming so a fast completion cannot be missed.
         let mut events = self.runtime.reservation_events();
@@ -129,6 +164,7 @@ impl AppState {
             let attempt = Arc::clone(&request);
             let attempt_key = key.clone();
             let mutation_started = Instant::now();
+            let permit = self.create_worker(deadline).await?;
             let signal = Arc::new(CreateCancellation::default());
             let mut cancel = CancelCreateOnDrop {
                 runtime: Arc::clone(&self.runtime),
@@ -136,7 +172,8 @@ impl AppState {
             };
             let outcome = self
                 .clone()
-                .mutate(move |runtime| {
+                .run(move |runtime| {
+                    let _permit = permit;
                     runtime.create_with_cancellation(
                         &attempt,
                         attempt_key.as_deref(),
@@ -151,7 +188,9 @@ impl AppState {
             match outcome {
                 CreateOutcome::Ready(..) | CreateOutcome::Replay(_) => return Ok(outcome),
                 CreateOutcome::Pending(id) => {
-                    if let Some(sandbox) = self.wait_for_reservation(id, &mut events).await? {
+                    if let Some(sandbox) =
+                        self.wait_for_reservation(id, &mut events, deadline).await?
+                    {
                         return Ok(CreateOutcome::Replay(sandbox));
                     }
                     // A failed create released its claim. Reserve again atomically.
@@ -160,13 +199,52 @@ impl AppState {
         }
     }
 
+    async fn create_worker(&self, deadline: Instant) -> Result<OwnedSemaphorePermit, HttpError> {
+        let started = Instant::now();
+        if started >= deadline {
+            tracing::info!(target: "pp_create", create_queue_rejected = true, reason = "timeout");
+            return Err(HttpError::create_queue_timeout());
+        }
+        let queued = self.create_queue.try_acquire().map_err(|_| {
+            tracing::info!(target: "pp_create", create_queue_rejected = true, reason = "full");
+            HttpError::create_queue_full()
+        })?;
+        // Even when a worker is free, take the same FIFO acquisition path as
+        // existing waiters. A late request cannot skip the backlog limit.
+        let mut wait = CreateQueueWait(Some(started));
+        let result =
+            tokio::time::timeout_at(deadline.into(), Arc::clone(&self.mutations).acquire_owned())
+                .await;
+        wait.0 = None;
+        drop(queued);
+        match result {
+            Ok(Ok(permit)) if Instant::now() < deadline => {
+                self.record_create_worker(started, started.elapsed().as_millis() as u64);
+                Ok(permit)
+            }
+            _ => {
+                tracing::info!(target: "pp_create", create_queue_rejected = true, reason = "timeout",
+                    create_queue_wait_ms = started.elapsed().as_millis() as u64);
+                Err(HttpError::create_queue_timeout())
+            }
+        }
+    }
+
+    fn record_create_worker(&self, started: Instant, wait_ms: u64) {
+        tracing::info!(target: "pp_create",
+            create_queue_wait_ms = wait_ms,
+            create_worker_acquire_ms = started.elapsed().as_millis() as u64,
+            create_workers_in_use = (CREATE_WORKERS as usize).saturating_sub(self.mutations.available_permits()),
+            create_queue_permits_in_use = self.create_queue_limit.saturating_sub(self.create_queue.available_permits()));
+    }
+
     async fn wait_for_reservation(
         &self,
         id: Uuid,
         events: &mut tokio::sync::watch::Receiver<()>,
+        deadline: Instant,
     ) -> Result<Option<Sandbox>, HttpError> {
-        // Allow the owner to finish both its node request and any cleanup request.
-        tokio::time::timeout(node::NODE_REQUEST_TIMEOUT * 2, async {
+        tokio::time::timeout_at(deadline.into(), async {
             loop {
                 match self
                     .clone()
@@ -184,7 +262,7 @@ impl AppState {
             }
         })
         .await
-        .map_err(|_| RuntimeError::Conflict("sandbox is being created"))?
+        .map_err(|_| HttpError::create_queue_timeout())?
     }
 }
 
@@ -234,10 +312,14 @@ fn runtime_state(
     node: Option<NodeClient>,
     max_sandboxes: NonZeroU32,
 ) -> Result<AppState, RuntimeError> {
+    let create_queue_limit = max_sandboxes.get().min(MAX_QUEUED_CREATES) as usize;
     let state = AppState {
         runtime: Arc::new(Runtime::new(store, profiles, node, max_sandboxes)?),
         guests: Arc::new(GuestSlots::default()),
-        mutations: Arc::new(tokio::sync::Semaphore::new(128)),
+        mutations: Arc::new(Semaphore::new(CREATE_WORKERS as usize)),
+        deletes: Arc::new(Semaphore::new(DELETE_WORKERS)),
+        create_queue: Arc::new(Semaphore::new(create_queue_limit)),
+        create_queue_limit,
     };
     if let Ok(handle) = tokio::runtime::Handle::try_current() {
         let expiry_runtime = Arc::downgrade(&state.runtime);
@@ -469,7 +551,7 @@ async fn delete_sandbox(
     State(state): State<AppState>,
     ApiPath(id): ApiPath<Uuid>,
 ) -> Result<StatusCode, HttpError> {
-    state.run(move |runtime| runtime.delete(id)).await?;
+    state.delete(move |runtime| runtime.delete(id)).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
