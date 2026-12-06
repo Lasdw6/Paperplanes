@@ -70,13 +70,18 @@ Node with a 16 MiB heap limit to verify the file in each cycle. Passing
 requires successful operations and guest survival. The report retains the
 latencies without applying the standard-tier latency thresholds.
 
-| 128 MiB workload, 8× CPU and memory | Passing guests | First failed count | Guest vCPU / host CPU | Create p50 / p95 | Health exec p50 / p95 | Compute per sandbox-hour |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| [Idle, default descriptor limit](raw/min-idle-128/report.json.gz) | 118 | 119 | 1.23× | 356.58 / 741.56 ms | 5.64 / 6.10 ms | $0.04100 |
-| [Idle, raised descriptor limit](raw/min-idle-128-retry/report.json.gz) | 592 | 593 | 6.17× | 924.77 / 1,581.76 ms | 4.50 / 4.94 ms | $0.00817 |
-| [Light, raised descriptor limit](raw/min-light-128/report.json.gz) | 592 | 593, one admission rejection | 6.17× | 925.99 / 1,572.67 ms | 4.20 / 4.80 ms | $0.00817 |
+| 128 MiB workload, 8× CPU and memory | Hold result | First failed count | Create p50 / p95 | Health exec p50 / p95 | Compute per sandbox-hour |
+| --- | --- | ---: | ---: | ---: | ---: |
+| [Idle, raised descriptor limit](raw/min-idle-128-retry/report.json.gz) | **592 held**, zero OOM or full memory PSI, gp3 saturated with 38.9% full I/O PSI p95 | 593 | 924.77 / 1,581.76 ms | 4.50 / 4.94 ms | $0.00817 |
+| [Light, raised descriptor limit](raw/min-light-128/report.json.gz) | **592 held**, zero OOM or full memory PSI, gp3 saturated with 13.0% full I/O PSI p95 | 593, one admission rejection | 925.99 / 1,572.67 ms | 4.20 / 4.80 ms | $0.00817 |
+| [Idle, default descriptor limit](raw/min-idle-128/report.json.gz) | **32 held**, highest observed minimum-size count with zero sustained full I/O PSI | — | 235.56 / 280.25 ms | 6.09 / 6.98 ms | $0.15120 |
+| [Idle, default descriptor limit](raw/min-idle-128/report.json.gz) | 118 held with sustained full I/O PSI | 119 | 356.58 / 741.56 ms | 5.64 / 6.10 ms | $0.04100 |
 
-The latency values come from the second passing hold at each reported count.
+The latency values come from the second passing hold at each reported count,
+with a single observed hold at 32. The maximum with zero sustained full I/O
+PSI is unmeasured for the raised descriptor limit and the light workload.
+Those sweeps started at 192 guests, where they already recorded sustained
+full I/O PSI.
 
 The inherited-limit idle control sustained **118 sandboxes** in both
 five-minute holds. Both 119-guest attempts admitted 118 and returned HTTP 409
@@ -160,6 +165,28 @@ same host reservation error as the idle attempts. The host-capacity
 observation comes from that rejection.
 [Light phase and inventory evidence](raw/min-light-128/phase-timing.json.gz)
 
+### Disk activity after launch
+
+The second 592-guest idle hold recorded 17,669.89 MiB of writes on the
+sandbox device, of which 23.08 MiB were charged to the VMM parent cgroup.
+The light hold recorded 21,375.07 MiB of device writes and 23.08 MiB charged
+to the same cgroup. All 592 guest cgroups wrote a median of 0.039 MiB. The
+sandbox device recorded zero reads across both holds. `pswpin`, `pswpout`
+and `pgscan_direct` stayed flat, with unchanged free swap and zero additional
+major faults in the VMM parent cgroup. This places the I/O burst on the
+host write side of provisioning.
+[Idle I/O counters](raw/min-idle-128-retry/io-attribution.json)
+· [Light I/O counters](raw/min-light-128/io-attribution.json)
+
+The 500 MiB/s gp3 limit bound the post-create flush in the first minute.
+Idle write p95 fell to 2.53 MiB/s in the third 30-second interval and was
+near zero after two minutes. Runtime logs and the server database were on
+the separate root volume, and the sampler streamed its read-only host
+observations to the runner. More storage throughput, such as the local NVMe
+available on i7i.metal-24xl, would change this storage boundary.
+[Device layout](raw/io-storage-layout.json)
+· [AWS storage-optimized instance specifications](https://docs.aws.amazon.com/ec2/latest/instancetypes/so.html)
+
 NGINX served HTTP/2 to the runner and used HTTP/1.1 upstream to Paperplanes.
 The access log counted 99,540 HTTP/2 requests before the failed create window
 and 462 during it, at the configured 100,000-request keepalive limit.
@@ -228,8 +255,8 @@ configured 1×, 2×, 4× and 8× policies have CPU ceilings of 48, 96, 192 and
 
 Both 24-guest attempts at 8× idle completed all operations and retained the
 cohort. They recorded sustained full I/O PSI, with p95 of 5.59% and 5.60%.
-The largest idle hold at that policy with zero sustained full I/O PSI and
-zero full memory PSI had 16 guests.
+The largest idle hold in that latency sweep with zero sustained full I/O
+PSI and zero full memory PSI had 16 guests.
 [8× idle health and pressure measurements](raw/idle-8x/report.json.gz)
 
 ## 2 vCPU and 2 GiB launch-latency knees

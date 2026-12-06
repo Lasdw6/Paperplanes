@@ -1,0 +1,69 @@
+{
+  "sandbox_device": "259:0",
+  "holds": {
+    "density-592-attempt-2": {
+      "first_seq": 2765,
+      "last_seq": 2915,
+      "duration_seconds": 300.215,
+      "counts": {
+        "stable_running_vms": 592,
+        "vms_with_reads": 0,
+        "vms_with_writes": 592
+      },
+      "sandbox_device_total_read_write_mib": [
+        0.0,
+        17669.891
+      ],
+      "sandbox_device_p95_read_write_mib_s": [
+        0.0,
+        500.34
+      ],
+      "sandbox_device_write_p95_by_30_s_mib_s": [
+        596.983,
+        500.496,
+        2.526,
+        0.504,
+        0.004,
+        0.004,
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "device_average_write_request_kib": 114.39642650582604,
+      "vmm_parent_read_write_mib": [
+        0.0,
+        23.082
+      ],
+      "stable_vmm_leaves_read_write_mib": [
+        0.0,
+        23.074
+      ],
+      "per_vmm_median_read_write_mib": [
+        0.0,
+        0.039
+      ],
+      "per_vmm_max_read_write_mib": [
+        0.0,
+        0.039
+      ],
+      "host_vmstat_delta": {
+        "pswpin": 0,
+        "pswpout": 0,
+        "pgscan_direct": 0,
+        "oom_kill": 0
+      },
+      "vmm_cgroup_memory_stat_delta": {
+        "file": 2424832,
+        "file_dirty": -2379776,
+        "file_writeback": 0,
+        "pgmajfault": 0,
+        "pgscan_direct": 0
+      },
+      "host_swap_free_kib": [
+        805306364,
+        805306364
+      ]
+    }
+  }
+}
