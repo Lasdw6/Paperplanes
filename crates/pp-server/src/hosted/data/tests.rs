@@ -586,12 +586,10 @@ async fn authenticated_guest_queue_errors_release_the_active_registration() {
             customer_delete: RuntimeToken::new("delete").unwrap(),
         },
     ).unwrap();
-    host.app.guests = Arc::new(crate::guest_slots::GuestSlots::with_limits(
-        "test",
-        1,
-        1,
-        Duration::from_millis(500),
-    ));
+    host.app.guests = Arc::new(
+        crate::guest_slots::GuestSlots::with_limits("test", 1, 1, Duration::from_millis(500))
+            .with_sandbox_limits(4, 4),
+    );
     let token = verifier
         .session
         .sign(
@@ -609,7 +607,7 @@ async fn authenticated_guest_queue_errors_release_the_active_registration() {
                 generation: target.generation,
                 operations: vec![wire::DataOperation::Exec],
                 cnf: wire::Confirmation { jkt: thumbprint },
-                grant_id: grant.grant_id,
+                grant_id: grant.grant_id.clone(),
                 jti: Uuid::new_v4().to_string(),
                 iat: now / 1000,
                 nbf: now / 1000,
@@ -670,24 +668,36 @@ async fn authenticated_guest_queue_errors_release_the_active_registration() {
         }
     };
 
-    let busy = state
+    // The fake image has legacy concurrency. Even with an API configured
+    // for four slots and four waiters, a second hosted request cannot queue.
+    let first = GuestRequest::Exec {
+        argv: vec!["true".into()],
+        timeout_ms: None,
+        vm_stats: false,
+    };
+    let mut busy = state
         .host
         .app
-        .guests
-        .acquire(target.sandbox_id, None)
+        .admit_guest(target.sandbox_id, &first, std::future::ready(Ok(())))
         .await
         .unwrap();
+    busy.dispatch().unwrap();
     check(StatusCode::CONFLICT, "guest_busy", None).await;
     drop(busy);
 
-    let running = state
+    let mut running = state
         .host
         .app
         .guests
-        .acquire(Uuid::new_v4(), None)
+        .acquire(Uuid::new_v4(), crate::guest_slots::GuestClass::Exec, None)
         .await
         .unwrap();
-    let mut queued = Box::pin(state.host.app.guests.acquire(Uuid::new_v4(), None));
+    running.dispatch().unwrap();
+    let mut queued = Box::pin(state.host.app.guests.acquire(
+        Uuid::new_v4(),
+        crate::guest_slots::GuestClass::Exec,
+        None,
+    ));
     std::future::poll_fn(|cx| {
         assert!(queued.as_mut().poll(cx).is_pending());
         std::task::Poll::Ready(())
@@ -703,6 +713,47 @@ async fn authenticated_guest_queue_errors_release_the_active_registration() {
     .await;
     drop(running);
     check(StatusCode::SERVICE_UNAVAILABLE, "result_unavailable", None).await;
+
+    // Hold a handler open after the real proof middleware has registered it.
+    // Revocation must cancel that handler and wait for its receiver to close.
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let open = Router::new()
+        .route(
+            &format!("{PREFIX}{{id}}/exec"),
+            post({
+                let entered = entered.clone();
+                move |Extension(_access): Extension<RequestAccess>| async move {
+                    entered.notify_one();
+                    std::future::pending::<StatusCode>().await
+                }
+            }),
+        )
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            require_data_proof,
+        ));
+    let result = tokio::spawn(open.oneshot(request()));
+    tokio::time::timeout(Duration::from_secs(2), entered.notified())
+        .await
+        .unwrap();
+    let revoke = Request::post("/hosted/v1/local-revocations")
+        .header(header::AUTHORIZATION, "Bearer operator")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            json!({"kind":"grant", "subject_id":grant.grant_id}).to_string(),
+        ))
+        .unwrap();
+    let revoked = tokio::time::timeout(
+        Duration::from_secs(2),
+        management::router(state.clone()).oneshot(revoke),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(revoked.status(), StatusCode::NO_CONTENT);
+    let response = result.await.unwrap().unwrap();
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    assert!(state.active.lock().unwrap().is_empty());
 }
 
 #[tokio::test]

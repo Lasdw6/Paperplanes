@@ -30,8 +30,12 @@ against its schema with `python contracts/sdk-migration/v1/validate.py`.
   evidence for argument types, units, return-value usage and the approved
   profile mapping. If evidence is missing, report the call for review.
 - Check `runtime_constraints` before translating overlapping guest work.
-  The current per-sandbox limit is one queued or active exec or file operation.
-  Report concurrent use of the same sandbox for review.
+  The shipped runtime allows four active guest operations per sandbox by
+  default with guest protocol 5 or later. Older guest images or images without
+  protocol metadata run one operation at a time. Check for host configuration
+  overrides. Overlapping requests are unordered when clients submit them without
+  awaiting completion. Await a successful write before starting any exec that
+  uses the file.
 - `selector`, argument order, timeout units and rejected options describe the
   supported shapes. Use a lossless integer unit conversion within destination
   limits. Keep command execution and lease clocks separate. The E2B lease setter

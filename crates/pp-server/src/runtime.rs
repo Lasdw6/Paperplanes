@@ -12,10 +12,10 @@ use pp_store::{
     ExistingReservation, PreparedReservation, Reservation, ReservationWriteResult, Store,
     StoreError,
 };
-use pp_vmm::{CreateCheck, CreatePhase, FakeVmm, VmmError, record_exec_phase};
+use pp_vmm::{CreateCheck, CreatePhase, FakeVmm, Vmm, VmmError, record_exec_phase};
 use std::{
     collections::{HashMap, HashSet},
-    num::NonZeroU32,
+    num::{NonZeroU32, NonZeroUsize},
     sync::{
         Arc, Mutex, MutexGuard, Weak,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -860,13 +860,11 @@ impl Runtime {
         }
     }
 
-    pub(crate) fn guest(
+    pub(crate) fn authorize_guest(
         &self,
         id: Uuid,
-        request: Request,
         admission: Option<Instant>,
-        queue_deadline_us: Option<u64>,
-    ) -> Result<Reply, RuntimeError> {
+    ) -> Result<(), RuntimeError> {
         let lookup = admission.map(|_| Instant::now());
         let sandbox = if self.has_hosted() {
             self.read_store()?
@@ -890,19 +888,32 @@ impl Runtime {
         if let Some(started) = admission {
             record_exec_phase(id, "exec_admit", started.elapsed());
         }
-        self.authorized_guest(id, request, queue_deadline_us)
+        Ok(())
     }
 
-    pub(crate) fn authorized_guest(
+    pub(crate) async fn guest_concurrency_limit(&self, id: Uuid) -> Result<NonZeroUsize, VmmError> {
+        match &self.backend {
+            Backend::Fake(vmm) => vmm.guest_concurrency_limit(id),
+            Backend::Node(node) => node.guest_concurrency_limit(id).await,
+        }
+    }
+
+    pub(crate) async fn authorized_guest(
         &self,
         id: Uuid,
         request: Request,
-        queue_deadline_us: Option<u64>,
+        queue_deadline_us: u64,
     ) -> Result<Reply, RuntimeError> {
-        match self.call_live_vm(NodeRequest::Guest {
-            id,
-            request,
-            queue_deadline_us,
+        let result = match &self.backend {
+            Backend::Fake(vmm) => vmm
+                .guest_async(id, request, queue_deadline_us)
+                .await
+                .map(NodeReply::Guest),
+            Backend::Node(node) => node.call_guest(id, request, queue_deadline_us).await,
+        };
+        match result.map_err(|error| match error {
+            VmmError::NotFound(_) => RuntimeError::SandboxDead,
+            other => other.into(),
         })? {
             NodeReply::Guest(Reply::NotFound) => {
                 Err(RuntimeError::NotFound("guest file not found"))
@@ -1134,16 +1145,12 @@ mod tests {
             let (finished, result) = std::sync::mpsc::channel();
             let runtime = &runtime;
             scope.spawn(move || {
-                let reply = runtime.guest(sandbox.id, Request::Health, None, None);
+                let reply = runtime.authorize_guest(sandbox.id, None);
                 let _ = finished.send(reply);
             });
             let reply = result.recv_timeout(Duration::from_secs(2));
             drop(writer);
-            // The fake backend returns this only after the sandbox lookup.
-            assert!(matches!(
-                reply.unwrap(),
-                Err(RuntimeError::Driver(VmmError::GuestUnavailable))
-            ));
+            reply.unwrap().unwrap();
         });
     }
 

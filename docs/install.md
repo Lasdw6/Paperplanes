@@ -143,13 +143,27 @@ Each sandbox has a cgroup v2 CPU quota for its vCPUs plus a quarter of one
 host core for the monitor and I/O work. Its memory limit includes monitor
 overhead and a host-side drive cache allowance of one-quarter of guest memory,
 bounded between 512 MiB and 4 GiB. Host admission reserves the full limit.
-Exec and file operations share up to 128 guest workers and a FIFO backlog of
-1,024 requests. Each sandbox can hold one queued or active request. A second
-operation for the same sandbox returns HTTP 409. A full backlog returns HTTP
-429 `guest_queue_full`, and a worker wait that reaches 15 seconds returns HTTP
-503 `guest_queue_timeout`. Both responses include `Retry-After: 2` and apply
-before dispatch. The `pp_guest_queue` logs record wait time, rejections, queued
-requests and workers in use.
+Each API and node process has 128 admission slots. Dispatch releases its
+admission slot as soon as the request is handed to the guest transport. The
+process has separate FIFO queues for buffered execs, buffered execs with an
+explicit timeout of at most 5 seconds, and file operations. Their active limits
+are 128, 32 and 128, with backlogs of 512, 256 and 256 respectively. A full queue returns HTTP 429
+`guest_queue_full`. An admission wait of 15 seconds returns HTTP 503
+`guest_queue_timeout`. Both responses include `Retry-After: 2` and apply
+before dispatch. The `pp_guest_queue` logs record queue wait time, rejections,
+backlog occupancy and active operations.
+
+A sandbox can run four guest operations concurrently by default. Set
+`PP_GUEST_MAX_CONCURRENT_OPERATIONS` to a value from 1 to 16 on both API and
+node processes to override the default. Guest images that advertise protocol 5
+or later have a combined active and pending limit of the effective concurrency
+plus four. Older images and images without protocol metadata allow only one
+active or pending operation per sandbox. Requests above the applicable limit
+return HTTP 409 immediately.
+
+Overlapping requests are unordered when clients submit them without awaiting
+completion. Await a successful file write before starting an exec that uses
+the file.
 
 The node prepares isolated namespace, TAP, and firewall stacks before it
 signals readiness. By default, the pool covers the largest burst that one

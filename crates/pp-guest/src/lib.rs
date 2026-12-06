@@ -8,10 +8,13 @@ use std::io::{self, Read, Write};
 pub const PORT: u32 = 4010;
 pub const READY_PORT: u32 = 4011;
 pub const CLONE_PROTOCOL: u32 = 4;
+pub const CONCURRENT_GUEST_PROTOCOL: u32 = 5;
+pub const GUEST_PROTOCOL: u32 = CONCURRENT_GUEST_PROTOCOL;
 pub const MAX_FILE_BYTES: usize = 1024 * 1024;
 pub const MAX_EXEC_OUTPUT: usize = 128 * 1024;
 pub const DEFAULT_EXEC_TIMEOUT_MS: u32 = 30_000;
 pub const MAX_EXEC_TIMEOUT_MS: u32 = 300_000;
+pub const MAX_CONCURRENT_GUEST_OPERATIONS: usize = 16;
 pub const MAX_FRAME: usize = 2 * 1024 * 1024;
 
 #[derive(Debug, Deserialize, Serialize)]

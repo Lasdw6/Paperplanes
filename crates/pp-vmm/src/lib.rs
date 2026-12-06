@@ -9,7 +9,7 @@ pub use fake::FakeVmm;
 use pp_profile::{Guest, Resources};
 use serde::{Deserialize, Serialize};
 use std::{
-    num::NonZeroU32,
+    num::{NonZeroU32, NonZeroUsize},
     sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
 };
@@ -257,6 +257,10 @@ pub fn unix_millis() -> Result<u64, VmmError> {
         .ok_or_else(|| VmmError::Driver("system time is outside the supported range".into()))
 }
 
+pub type GuestFuture<'a> = std::pin::Pin<
+    Box<dyn std::future::Future<Output = Result<pp_guest::Reply, VmmError>> + Send + 'a>,
+>;
+
 pub trait Vmm: Send + Sync {
     fn capabilities(&self) -> Capabilities;
     fn prepare_image(&self, guest: &Guest) -> Result<PreparedImage, VmmError>;
@@ -337,6 +341,25 @@ pub trait Vmm: Send + Sync {
     fn untracked_jails(&self) -> Result<Vec<Uuid>, VmmError> {
         Ok(Vec::new())
     }
+    /// Maximum active operations supported by this sandbox's guest image.
+    fn guest_concurrency_limit(&self, _id: Uuid) -> Result<NonZeroUsize, VmmError> {
+        Ok(NonZeroUsize::MIN)
+    }
+
+    fn guest_async(
+        &self,
+        id: Uuid,
+        request: pp_guest::Request,
+        deadline_us: u64,
+    ) -> GuestFuture<'_> {
+        Box::pin(async move {
+            if create_clock_us() >= deadline_us {
+                return Err(VmmError::GuestQueueTimeout);
+            }
+            self.guest(id, request)
+        })
+    }
+
     fn guest(&self, _id: Uuid, _request: pp_guest::Request) -> Result<pp_guest::Reply, VmmError> {
         Err(VmmError::GuestUnavailable)
     }

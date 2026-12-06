@@ -20,7 +20,12 @@ use std::{
     },
     path::Path,
     process::{Command, Stdio},
-    ptr, thread,
+    ptr,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    thread,
     time::{Duration, Instant},
 };
 
@@ -314,6 +319,7 @@ fn listen(template: bool, bootstrap: Option<CloneBootstrap>) -> io::Result<()> {
     let mut address = vsock_address(libc::VMADDR_CID_ANY, PORT);
     let address_len = mem::size_of_val(&address) as libc::socklen_t;
     let mut failed_clone = None;
+    let guest_workers = Arc::new(AtomicUsize::new(0));
     loop {
         let mut length = address_len;
         let fd = unsafe {
@@ -391,12 +397,90 @@ fn listen(template: bool, bootstrap: Option<CloneBootstrap>) -> io::Result<()> {
                         if matches!(request, Request::Exec { .. } | Request::PrepareClone { .. }) {
                             identity = None;
                         }
-                        handle(request, accepted)
+                        match request {
+                            Request::Exec { .. }
+                            | Request::Read { .. }
+                            | Request::Write { .. }
+                            | Request::ReadHostedFile { .. }
+                            | Request::WriteHostedFile { .. } => {
+                                let Some(worker) = GuestWorker::claim(&guest_workers) else {
+                                    let _ = pp_guest::write_frame(&mut stream, &Reply::Failed);
+                                    continue;
+                                };
+                                serve_guest_work(stream, worker, request, accepted, |work| {
+                                    thread::Builder::new().spawn(work).map(drop)
+                                });
+                                continue;
+                            }
+                            _ => handle(request, accepted, &stream),
+                        }
                     }
                 }
             };
             let _ = pp_guest::write_frame(&mut stream, &reply);
         }
+    }
+}
+
+fn serve_guest_work(
+    stream: UnixStream,
+    worker: GuestWorker,
+    request: Request,
+    accepted: Instant,
+    spawn: impl FnOnce(Box<dyn FnOnce() + Send>) -> io::Result<()>,
+) {
+    // Retain ownership of the connection until the worker has started or
+    // we have written a definite failure reply.
+    let stream = Arc::new(stream);
+    let worker_stream = Arc::clone(&stream);
+    if let Err(error) = spawn(Box::new(move || {
+        let _worker = worker;
+        if disconnected(&worker_stream).unwrap_or(true) {
+            return;
+        }
+        let reply = handle(request, accepted, &worker_stream);
+        let _ = pp_guest::write_frame(&mut &*worker_stream, &reply);
+    })) {
+        eprintln!("pp-guest: could not start guest worker: {error}");
+        let _ = pp_guest::write_frame(&mut &*stream, &Reply::Failed);
+    }
+}
+
+#[test]
+fn worker_spawn_failure_sends_a_reply_and_releases_the_slot() {
+    let active = Arc::new(AtomicUsize::new(0));
+    let (mut host, guest) = UnixStream::pair().unwrap();
+    host.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+    serve_guest_work(
+        guest,
+        GuestWorker::claim(&active).unwrap(),
+        Request::Health,
+        Instant::now(),
+        |_| Err(io::ErrorKind::WouldBlock.into()),
+    );
+    assert!(matches!(
+        pp_guest::read_frame(&mut host).unwrap(),
+        Reply::Failed
+    ));
+    assert_eq!(active.load(Ordering::Acquire), 0);
+    assert_eq!(host.read(&mut [0]).unwrap(), 0);
+}
+
+struct GuestWorker(Arc<AtomicUsize>);
+
+impl GuestWorker {
+    fn claim(active: &Arc<AtomicUsize>) -> Option<Self> {
+        if active.fetch_add(1, Ordering::AcqRel) >= pp_guest::MAX_CONCURRENT_GUEST_OPERATIONS {
+            active.fetch_sub(1, Ordering::AcqRel);
+            return None;
+        }
+        Some(Self(Arc::clone(active)))
+    }
+}
+
+impl Drop for GuestWorker {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -492,14 +576,21 @@ fn prefetch_node_binary(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn handle(request: Request, accepted: Instant) -> Reply {
+fn handle(request: Request, accepted: Instant, stream: &UnixStream) -> Reply {
     let result = match request {
         Request::Health => Ok(Reply::Ok),
         Request::Exec {
             argv,
             timeout_ms,
             vm_stats,
-        } => exec(ExecRequest { argv, timeout_ms }, accepted, vm_stats).map(Reply::Exec),
+        } => exec(
+            ExecRequest { argv, timeout_ms },
+            accepted,
+            vm_stats,
+            stream,
+            Path::new("/root"),
+        )
+        .map(Reply::Exec),
         Request::Read { path } => read(&path).map(|bytes| Reply::File(FileData::encode(&bytes))),
         Request::Write { path, data } => data
             .decode()
@@ -971,7 +1062,36 @@ fn hosted_upload_replaces_a_file_atomically_and_rejects_symlinks() {
     assert_eq!(hosted_read(path).unwrap(), b"new");
 }
 
-fn exec(request: ExecRequest, accepted: Instant, vm_stats: bool) -> io::Result<ExecReply> {
+fn disconnected(stream: &UnixStream) -> io::Result<bool> {
+    // The host sends one request and then reads the reply. Readability here
+    // means EOF or unexpected input. POLLHUP also covers a failed transport.
+    let mut fd = libc::pollfd {
+        fd: stream.as_raw_fd(),
+        events: libc::POLLIN | libc::POLLRDHUP,
+        revents: 0,
+    };
+    let ready = unsafe { libc::poll(&mut fd, 1, 0) };
+    if ready < 0 {
+        let error = io::Error::last_os_error();
+        return if error.kind() == io::ErrorKind::Interrupted {
+            Ok(false)
+        } else {
+            Err(error)
+        };
+    }
+    Ok(ready > 0)
+}
+
+fn exec(
+    request: ExecRequest,
+    accepted: Instant,
+    vm_stats: bool,
+    stream: &UnixStream,
+    directory: &Path,
+) -> io::Result<ExecReply> {
+    if disconnected(stream)? {
+        return Err(io::ErrorKind::BrokenPipe.into());
+    }
     let received = Instant::now();
     let io_before = GuestIo::sample();
     let (program, args) = request
@@ -989,7 +1109,7 @@ fn exec(request: ExecRequest, accepted: Instant, vm_stats: bool) -> io::Result<E
         )
         .env("HOME", "/root")
         .env("LANG", "C.UTF-8")
-        .current_dir("/root")
+        .current_dir(directory)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -1025,6 +1145,9 @@ fn exec(request: ExecRequest, accepted: Instant, vm_stats: bool) -> io::Result<E
         stdout.nonblocking()?;
         stderr.nonblocking()?;
         loop {
+            if disconnected(stream)? {
+                return Err(io::ErrorKind::BrokenPipe.into());
+            }
             stdout.drain()?;
             stderr.drain()?;
             if let Some(status) = child.try_wait()? {
@@ -1222,6 +1345,53 @@ fn disk_counters_include_both_drives_without_counting_partitions() {
     assert_eq!(disk_bytes(stats), Some((7 * 512, 16 * 512)));
     assert_eq!(disk_bytes(""), None);
     assert_eq!(disk_bytes("254 0 vda 1 2 bad 4 5 6 7 8"), None);
+}
+
+#[test]
+fn exec_disconnect_kills_the_command_while_another_exec_can_complete() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().to_owned();
+    let (host, guest) = UnixStream::pair().unwrap();
+    let long = thread::spawn(move || {
+        exec(
+            ExecRequest {
+                argv: vec![
+                    "/bin/sh".into(),
+                    "-c".into(),
+                    "printf ready > ready; exec sleep 30".into(),
+                ],
+                timeout_ms: Some(30_000),
+            },
+            Instant::now(),
+            false,
+            &guest,
+            &path,
+        )
+    });
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !directory.path().join("ready").exists() {
+        assert!(Instant::now() < deadline, "long exec did not start");
+        thread::sleep(Duration::from_millis(5));
+    }
+    let (_short_host, short_guest) = UnixStream::pair().unwrap();
+    let output = exec(
+        ExecRequest {
+            argv: vec!["/bin/cat".into(), "ready".into()],
+            timeout_ms: Some(1_000),
+        },
+        Instant::now(),
+        false,
+        &short_guest,
+        directory.path(),
+    )
+    .unwrap();
+    assert_eq!(output.result.stdout, "ready");
+    assert!(!long.is_finished());
+    drop(host);
+    assert_eq!(
+        long.join().unwrap().unwrap_err().kind(),
+        io::ErrorKind::BrokenPipe
+    );
 }
 
 struct Output<T> {

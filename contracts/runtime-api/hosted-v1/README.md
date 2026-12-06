@@ -162,8 +162,11 @@ new host request.
 
 Auth failures use DataError. Use 400 for invalid_request, 401 for invalid token/proof or nonce challenge, 403 for insufficient scope or revoked grant, 404 for hidden targets, 410 for lease_expired and 503 for result_unavailable. These wire definitions do not promise replay of guest mutations after a lost reply.
 
-Guest work allows one queued or active operation per sandbox. A second
-request for that sandbox returns 409 `guest_busy`. Shared backpressure returns
+Guest work allows up to four active operations per sandbox by default with guest
+protocol 5 or later. Older guests and guests without protocol metadata allow
+one active or pending operation per sandbox. When a sandbox reaches its combined
+active and pending limit, additional requests return 409 `guest_busy`. Await a file write before starting a command
+that depends on it. Shared backpressure returns
 429 `guest_queue_full` or 503 `guest_queue_timeout` with `Retry-After` in seconds.
 These two errors occur before dispatch, and a client can retry with a fresh
 DPoP proof. The TypeScript and Python SDKs honor `Retry-After` for up to three

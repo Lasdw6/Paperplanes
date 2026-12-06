@@ -7,7 +7,6 @@ mod tests;
 pub use auth::DataTrust;
 
 use super::*;
-use crate::guest_slots::GuestPermit;
 use auth::{Access, DataProof, Destination, Verifier, live_record, renewal_grant};
 use axum::{extract::Request, http::HeaderValue, middleware::Next};
 use pp_vmm::{VmmError, create_clock_us};
@@ -63,8 +62,6 @@ impl Drop for ActiveRegistration {
 struct RequestAccess {
     access: Arc<Access>,
     revoked: watch::Receiver<bool>,
-    permit: Arc<GuestPermit>,
-    registration: Arc<ActiveRegistration>,
 }
 
 const PREFIX: &str = "/data/v1/sandboxes/";
@@ -186,42 +183,57 @@ impl DataState {
         request_access: RequestAccess,
         mut request: GuestRequest,
     ) -> Result<Reply, DataFailure> {
-        self.run(move |state| {
-            let RequestAccess {
-                access,
-                revoked,
-                permit,
-                registration: _registration,
-            } = request_access;
-            let id = access.grant.target.sandbox_id;
-            let runtime = &state.host.app.runtime;
-            let now = now_ms()?;
-            let deadline = {
-                let store = runtime.read_store()?;
-                check_live_access(&store, &access, now)?
-            };
-            if *revoked.borrow() {
-                return Err(DataFailure::REVOKED);
+        let RequestAccess { access, revoked } = request_access;
+        let id = access.grant.target.sandbox_id;
+        let token_deadline = access.expires_at_ms;
+        let permit = self
+            .host
+            .app
+            .admit_guest(id, &request, std::future::ready(Ok(())))
+            .await
+            .map_err(DataFailure::from)?;
+        let (mut permit, deadline) = self
+            .run(move |state| {
+                let now = now_ms()?;
+                let store = state.host.app.runtime.read_store()?;
+                let deadline = check_live_access(&store, &access, now)?;
+                Ok((permit, deadline))
+            })
+            .await?;
+        if *revoked.borrow() {
+            return Err(DataFailure::REVOKED);
+        }
+        let expired = || {
+            if deadline == token_deadline {
+                DataFailure::TOKEN
+            } else {
+                DataFailure::EXPIRED
             }
-            if let GuestRequest::Exec { timeout_ms, .. } = &mut request {
-                *timeout_ms =
-                    Some(pp_guest::exec_timeout(*timeout_ms).min((deadline - now) as u32));
-            }
-            let access_deadline_us =
-                create_clock_us().saturating_add((deadline - now).saturating_mul(1000));
-            runtime
-                .authorized_guest(
-                    id,
-                    request,
-                    Some(permit.deadline_us.min(access_deadline_us)),
-                )
-                .map_err(|error| match error {
-                    RuntimeError::NotFound(_) => DataFailure::HIDDEN,
-                    RuntimeError::BadRequest(_) => DataFailure::INVALID,
-                    other => DataFailure::from(other),
-                })
-        })
+        };
+        let remaining = deadline.saturating_sub(now_ms()?);
+        if remaining == 0 {
+            return Err(expired());
+        }
+        if let GuestRequest::Exec { timeout_ms, .. } = &mut request {
+            *timeout_ms = Some(pp_guest::exec_timeout(*timeout_ms).min(remaining as u32));
+        }
+        let access_deadline_us = create_clock_us().saturating_add(remaining.saturating_mul(1000));
+        permit.dispatch().map_err(DataFailure::from)?;
+        tokio::time::timeout(
+            Duration::from_millis(remaining),
+            self.host.app.runtime.authorized_guest(
+                id,
+                request,
+                permit.deadline_us.min(access_deadline_us),
+            ),
+        )
         .await
+        .map_err(|_| expired())?
+        .map_err(|error| match error {
+            RuntimeError::NotFound(_) => DataFailure::HIDDEN,
+            RuntimeError::BadRequest(_) => DataFailure::INVALID,
+            other => DataFailure::from(other),
+        })
     }
 }
 
@@ -302,21 +314,11 @@ async fn require_data_proof(
             Ok((access, revoked, registration))
         })
         .await?;
-    let permit = tokio::select! {
-        biased;
-        _ = revoked.changed() => return Err(DataFailure::REVOKED),
-        _ = tokio::time::sleep(Duration::from_millis(access.expires_at_ms.saturating_sub(now_ms()?))) => {
-            return Err(DataFailure::TOKEN);
-        }
-        result = state.host.app.guests.acquire(id, None) => result.map_err(DataFailure::from)?,
-    };
+    // Keep the cancellation sender registered until the final access check.
+    let _registration = registration;
     request.extensions_mut().insert(RequestAccess {
         access: access.clone(),
         revoked: revoked.clone(),
-        permit: Arc::new(permit),
-        // Keep the sender registered through the middleware's final access
-        // check, even after the handler releases its copy of the request.
-        registration: Arc::clone(&registration),
     });
     let response = tokio::select! {
         biased;
@@ -576,7 +578,7 @@ impl From<VmmError> for DataFailure {
             VmmError::GuestBusy => Self(
                 StatusCode::CONFLICT,
                 "guest_busy",
-                "Sandbox already has a guest operation",
+                "Sandbox guest operation limit reached",
                 None,
             ),
             VmmError::GuestQueueFull => Self(

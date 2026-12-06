@@ -5,7 +5,7 @@ use pp_store::{PreparedReservation, Reservation, Store};
 use pp_vmm::{FakeVmm, PreparedImage};
 use std::{
     fs, io,
-    num::NonZeroU32,
+    num::{NonZeroU32, NonZeroUsize},
     path::PathBuf,
     sync::{atomic::AtomicUsize, mpsc},
     thread,
@@ -27,6 +27,9 @@ struct TestVmm {
     delay_after_launch_once: AtomicBool,
     starts: Arc<AtomicUsize>,
     execs: Option<Arc<AtomicUsize>>,
+    guest_limit: NonZeroUsize,
+    guest_entered: Option<Arc<tokio::sync::Notify>>,
+    guest_finished: Option<Arc<tokio::sync::Notify>>,
     capacity_resource: Option<&'static str>,
     fail_delete: Option<Uuid>,
     fail_template_cleanup: Option<Arc<AtomicBool>>,
@@ -43,6 +46,9 @@ impl TestVmm {
             delay_after_launch_once: AtomicBool::new(false),
             starts: Arc::new(AtomicUsize::new(0)),
             execs: None,
+            guest_limit: NonZeroUsize::MIN,
+            guest_entered: None,
+            guest_finished: None,
             capacity_resource: None,
             fail_delete: None,
             fail_template_cleanup: None,
@@ -175,14 +181,21 @@ impl Vmm for TestVmm {
         }
     }
 
-    fn guest(&self, _id: Uuid, request: GuestRequest) -> Result<GuestReply, VmmError> {
+    fn guest(&self, id: Uuid, request: GuestRequest) -> Result<GuestReply, VmmError> {
         match (&self.execs, request) {
             (Some(execs), GuestRequest::Exec { argv, .. }) => {
                 execs.fetch_add(1, Ordering::Relaxed);
                 Ok(GuestReply::Exec(pp_guest::ExecReply {
                     result: pp_api::ExecResult {
                         exit_code: 0,
-                        stdout: argv.join(" "),
+                        stdout: if argv == ["read-file"] {
+                            fs::read_to_string(
+                                self.artifacts.join(id.to_string()).join("test-file"),
+                            )
+                            .map_err(driver_error)?
+                        } else {
+                            argv.join(" ")
+                        },
                         stderr: String::new(),
                         guest_oom_kills: None,
                     },
@@ -191,6 +204,46 @@ impl Vmm for TestVmm {
             }
             _ => Err(VmmError::GuestUnavailable),
         }
+    }
+
+    fn guest_concurrency_limit(&self, _: Uuid) -> Result<NonZeroUsize, VmmError> {
+        Ok(self.guest_limit)
+    }
+
+    fn guest_async(&self, id: Uuid, request: GuestRequest, _: u64) -> pp_vmm::GuestFuture<'_> {
+        Box::pin(async move {
+            match &request {
+                GuestRequest::Exec { argv, .. } if argv == &["wait"] => {
+                    struct Closed<'a>(&'a tokio::sync::Notify);
+                    impl Drop for Closed<'_> {
+                        fn drop(&mut self) {
+                            self.0.notify_one();
+                        }
+                    }
+                    let _closed = Closed(self.guest_finished.as_ref().unwrap());
+                    self.guest_entered.as_ref().unwrap().notify_one();
+                    std::future::pending().await
+                }
+                GuestRequest::Read { path } => {
+                    let bytes = if path == "/test-file" {
+                        fs::read(self.artifacts.join(id.to_string()).join("test-file"))
+                            .map_err(driver_error)?
+                    } else {
+                        b"short".to_vec()
+                    };
+                    Ok(GuestReply::File(pp_guest::FileData::encode(&bytes)))
+                }
+                GuestRequest::Write { data, .. } => {
+                    fs::write(
+                        self.artifacts.join(id.to_string()).join("test-file"),
+                        data.decode().map_err(driver_error)?,
+                    )
+                    .map_err(driver_error)?;
+                    Ok(GuestReply::Ok)
+                }
+                _ => self.guest(id, request),
+            }
+        })
     }
 
     fn inventory(&self) -> Result<Vec<Uuid>, VmmError> {
@@ -340,16 +393,32 @@ async fn http_guest_burst_preserves_fifo_and_rejects_only_before_dispatch() {
         ids.push(serde_json::from_slice::<Sandbox>(&body).unwrap().id);
     }
 
-    let worker = state.guests.acquire(ids[0], None).await.unwrap();
+    let mut worker = state
+        .guests
+        .acquire(ids[0], crate::guest_slots::GuestClass::Exec, None)
+        .await
+        .unwrap();
+    worker.dispatch().unwrap();
     let first = app.clone().oneshot(exec(ids[1]));
     let second = app.clone().oneshot(exec(ids[2]));
     tokio::pin!(first, second);
-    std::future::poll_fn(|cx| {
-        assert!(first.as_mut().poll(cx).is_pending());
-        assert!(second.as_mut().poll(cx).is_pending());
-        std::task::Poll::Ready(())
-    })
-    .await;
+    // Wait for each authenticated request to finish the node metadata lookup
+    // and join the FIFO queue before submitting the next one.
+    for (mut request, count) in [(first.as_mut(), 1), (second.as_mut(), 2)] {
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            std::future::poll_fn(|cx| {
+                assert!(request.as_mut().poll(cx).is_pending());
+                if state.guests.queued() == count {
+                    std::task::Poll::Ready(())
+                } else {
+                    std::task::Poll::Pending
+                }
+            }),
+        )
+        .await
+        .unwrap();
+    }
     assert_eq!(state.guests.queued(), 2);
 
     let same = app.clone().oneshot(exec(ids[2])).await.unwrap();
@@ -369,7 +438,12 @@ async fn http_guest_burst_preserves_fifo_and_rejects_only_before_dispatch() {
     assert_eq!(first.await.unwrap().status(), StatusCode::OK);
     assert_eq!(second.await.unwrap().status(), StatusCode::OK);
 
-    let worker = state.guests.acquire(ids[0], None).await.unwrap();
+    let mut worker = state
+        .guests
+        .acquire(ids[0], crate::guest_slots::GuestClass::Exec, None)
+        .await
+        .unwrap();
+    worker.dispatch().unwrap();
     let expired = app.clone().oneshot(exec(ids[3])).await.unwrap();
     assert_eq!(expired.status(), StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(expired.headers()[header::RETRY_AFTER], "2");
@@ -382,6 +456,306 @@ async fn http_guest_burst_preserves_fifo_and_rejects_only_before_dispatch() {
     );
     assert_eq!(execs.load(Ordering::Relaxed), 3);
     node.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn open_guest_connection_leaves_short_admission_available_and_cancels_on_disconnect() {
+    use crate::guest_slots::{GuestClass, GuestSlots};
+    use axum::{body::Body, http::Request};
+    use tower::ServiceExt;
+
+    let artifacts = tempfile::tempdir().unwrap();
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let finished = Arc::new(tokio::sync::Notify::new());
+    let mut fixture = TestVmm::new(artifacts.path().to_owned());
+    fixture.execs = Some(Arc::default());
+    fixture.guest_limit = NonZeroUsize::new(4).unwrap();
+    fixture.guest_entered = Some(entered.clone());
+    fixture.guest_finished = Some(finished.clone());
+    let (address, node) = serve_fixture(fixture).await;
+    let mut state = spawn_blocking(move || {
+        crate::runtime_state(
+            Store::in_memory("guest-disconnect").unwrap(),
+            &pp_profile::built_in_profiles().unwrap(),
+            Some(client(address)),
+            NonZeroU32::new(2).unwrap(),
+        )
+        .unwrap()
+    })
+    .await
+    .unwrap();
+    // Just one admission slot across both work classes.
+    state.guests = Arc::new(
+        GuestSlots::with_limits("test", 1, 1, Duration::from_secs(2)).with_sandbox_limits(2, 1),
+    );
+    let app = crate::v0_router(state.clone(), RuntimeToken::new(TOKEN).unwrap());
+    let request = |method, route: String, body: &'static str| {
+        Request::builder()
+            .method(method)
+            .uri(route)
+            .header("authorization", format!("Bearer {TOKEN}"))
+            .header("content-type", "application/json")
+            .body(Body::from(body))
+            .unwrap()
+    };
+    let mut ids = Vec::new();
+    for _ in 0..2 {
+        let created = app
+            .clone()
+            .oneshot(request(
+                "POST",
+                "/v0/sandboxes".into(),
+                r#"{"profile_id":"agent"}"#,
+            ))
+            .await
+            .unwrap();
+        let body = axum::body::to_bytes(created.into_body(), 4096)
+            .await
+            .unwrap();
+        ids.push(serde_json::from_slice::<Sandbox>(&body).unwrap().id);
+    }
+    let command = request(
+        "POST",
+        format!("/v0/sandboxes/{}/exec", ids[0]),
+        r#"{"argv":["wait"]}"#,
+    );
+    let exec = tokio::spawn(app.clone().oneshot(command));
+    let within = Duration::from_secs(1);
+    tokio::time::timeout(within, entered.notified())
+        .await
+        .unwrap();
+
+    let file = request(
+        "GET",
+        format!("/v0/sandboxes/{}/files?path=/test", ids[1]),
+        "",
+    );
+    assert_eq!(
+        tokio::time::timeout(within, app.clone().oneshot(file))
+            .await
+            .unwrap()
+            .unwrap()
+            .status(),
+        StatusCode::OK,
+    );
+    let short_exec = request(
+        "POST",
+        format!("/v0/sandboxes/{}/exec", ids[1]),
+        r#"{"argv":["true"],"timeout_ms":3000}"#,
+    );
+    assert_eq!(
+        tokio::time::timeout(within, app.clone().oneshot(short_exec))
+            .await
+            .unwrap()
+            .unwrap()
+            .status(),
+        StatusCode::OK,
+    );
+    let route = format!("/v0/sandboxes/{}/files?path=/test-file", ids[0]);
+    let mut write = request("PUT", route.clone(), "written during exec");
+    write
+        .headers_mut()
+        .insert("content-type", "application/octet-stream".parse().unwrap());
+    assert_eq!(
+        tokio::time::timeout(within, app.clone().oneshot(write))
+            .await
+            .unwrap()
+            .unwrap()
+            .status(),
+        StatusCode::NO_CONTENT,
+    );
+    let read = request("GET", route, "");
+    let read = tokio::time::timeout(within, app.clone().oneshot(read))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(read.status(), StatusCode::OK);
+    assert_eq!(
+        axum::body::to_bytes(read.into_body(), 4096).await.unwrap(),
+        "written during exec"
+    );
+
+    let same_sandbox = request(
+        "POST",
+        format!("/v0/sandboxes/{}/exec", ids[0]),
+        r#"{"argv":["read-file"],"timeout_ms":3000}"#,
+    );
+    let same_sandbox = tokio::time::timeout(within, app.oneshot(same_sandbox))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(same_sandbox.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(same_sandbox.into_body(), 4096)
+        .await
+        .unwrap();
+    let result = serde_json::from_slice::<pp_api::ExecResult>(&body).unwrap();
+    assert_eq!(result.stdout, "written during exec");
+    assert!(!exec.is_finished());
+
+    exec.abort();
+    assert!(exec.await.unwrap_err().is_cancelled());
+    tokio::time::timeout(within, finished.notified())
+        .await
+        .unwrap();
+    assert!(
+        state
+            .guests
+            .acquire(ids[0], GuestClass::Exec, None)
+            .await
+            .is_ok()
+    );
+    node.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn node_admission_respects_the_guest_image_concurrency_limit() {
+    for limit in [NonZeroUsize::MIN, NonZeroUsize::new(4).unwrap()] {
+        let artifacts = tempfile::tempdir().unwrap();
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let finished = Arc::new(tokio::sync::Notify::new());
+        let mut fixture = TestVmm::new(artifacts.path().to_owned());
+        fixture.guest_limit = limit;
+        fixture.guest_entered = Some(entered.clone());
+        fixture.guest_finished = Some(finished.clone());
+        let (address, node) = serve_fixture(fixture).await;
+        let client = Arc::new(client(address));
+        let id = Uuid::new_v4();
+        let open = tokio::spawn({
+            let client = client.clone();
+            async move {
+                client
+                    .call_guest(
+                        id,
+                        GuestRequest::Exec {
+                            argv: vec!["wait".into()],
+                            timeout_ms: None,
+                            vm_stats: false,
+                        },
+                        create_clock_us() + 2_000_000,
+                    )
+                    .await
+            }
+        });
+        let within = Duration::from_secs(2);
+        tokio::time::timeout(within, entered.notified())
+            .await
+            .unwrap();
+        let file = || GuestRequest::Read {
+            path: "/short".into(),
+        };
+        let reply = tokio::time::timeout(
+            within,
+            client.call_guest(id, file(), create_clock_us() + 500_000),
+        )
+        .await
+        .unwrap();
+        if limit == NonZeroUsize::MIN {
+            assert!(matches!(reply, Err(VmmError::GuestBusy)));
+        } else {
+            assert!(matches!(reply, Ok(NodeReply::Guest(GuestReply::File(_)))));
+        }
+        assert!(!open.is_finished());
+        open.abort();
+        assert!(matches!(open.await, Err(error) if error.is_cancelled()));
+        tokio::time::timeout(within, finished.notified())
+            .await
+            .unwrap();
+        assert!(matches!(
+            client
+                .call_guest(id, file(), create_clock_us() + 500_000)
+                .await,
+            Ok(NodeReply::Guest(GuestReply::File(_))),
+        ));
+        node.abort();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn http_admission_rejects_legacy_double_submit_and_allows_four_modern_execs() {
+    use axum::{
+        body::{Body, to_bytes},
+        http::{Request, header},
+    };
+    use tower::ServiceExt;
+
+    for limit in [NonZeroUsize::MIN, NonZeroUsize::new(4).unwrap()] {
+        let artifacts = tempfile::tempdir().unwrap();
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let finished = Arc::new(tokio::sync::Notify::new());
+        let mut fixture = TestVmm::new(artifacts.path().to_owned());
+        fixture.guest_limit = limit;
+        fixture.guest_entered = Some(entered.clone());
+        fixture.guest_finished = Some(finished);
+        fixture.execs = Some(Arc::default());
+        let (address, node) = serve_fixture(fixture).await;
+        let state = spawn_blocking(move || {
+            crate::runtime_state(
+                Store::in_memory("guest-image-http-admission").unwrap(),
+                &pp_profile::built_in_profiles().unwrap(),
+                Some(client(address)),
+                NonZeroU32::MIN,
+            )
+            .unwrap()
+        })
+        .await
+        .unwrap();
+        let app = crate::v0_router(state.clone(), RuntimeToken::new(TOKEN).unwrap());
+        let post = |route: &str, body: &'static str| {
+            Request::post(route)
+                .header(header::AUTHORIZATION, format!("Bearer {TOKEN}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body))
+                .unwrap()
+        };
+        let created = app
+            .clone()
+            .oneshot(post("/v0/sandboxes", r#"{"profile_id":"agent"}"#))
+            .await
+            .unwrap();
+        assert_eq!(created.status(), StatusCode::CREATED);
+        let body = to_bytes(created.into_body(), 4096).await.unwrap();
+        let id = serde_json::from_slice::<Sandbox>(&body).unwrap().id;
+        let route = format!("/v0/sandboxes/{id}/exec");
+        let within = Duration::from_secs(2);
+
+        if limit == NonZeroUsize::MIN {
+            // Occupy the API claim without sending work to the node. A request
+            // that bypassed API admission could execute successfully there.
+            let first = GuestRequest::Exec {
+                argv: vec!["wait".into()],
+                timeout_ms: None,
+                vm_stats: false,
+            };
+            let mut permit = state
+                .admit_guest(id, &first, std::future::ready(Ok(())))
+                .await
+                .unwrap();
+            permit.dispatch().unwrap();
+            let response =
+                tokio::time::timeout(within, app.oneshot(post(&route, r#"{"argv":["true"]}"#)))
+                    .await
+                    .unwrap()
+                    .unwrap();
+            assert_eq!(response.status(), StatusCode::CONFLICT);
+            assert!(!response.headers().contains_key(header::RETRY_AFTER));
+        } else {
+            let mut execs = Vec::new();
+            for _ in 0..4 {
+                execs.push(tokio::spawn(
+                    app.clone().oneshot(post(&route, r#"{"argv":["wait"]}"#)),
+                ));
+                tokio::time::timeout(within, entered.notified())
+                    .await
+                    .unwrap();
+            }
+            assert!(execs.iter().all(|exec| !exec.is_finished()));
+            for exec in execs {
+                exec.abort();
+                assert!(matches!(exec.await, Err(error) if error.is_cancelled()));
+            }
+        }
+        node.abort();
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

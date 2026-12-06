@@ -19,6 +19,7 @@ libc = "0.2"
 socket2 = "0.6"
 serde_json.workspace = true
 sha2.workspace = true
+tokio = { workspace = true, features = ["io-util"] }
 
 [dev-dependencies]
 tempfile = "3"

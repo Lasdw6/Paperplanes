@@ -1,4 +1,4 @@
-use crate::{CreateCheck, CreatePhase, record_exec_phase};
+use crate::{CreateCheck, CreatePhase, VmmError, create_clock_us, record_exec_phase};
 use pp_guest::{Reply, Request};
 use serde_json::Value;
 use std::{
@@ -281,6 +281,86 @@ pub fn guest(
     reply
 }
 
+pub(super) async fn guest_async(
+    socket: &Path,
+    uid: u32,
+    request: Request,
+    timeout: Duration,
+    deadline_us: u64,
+    exec: Option<Uuid>,
+) -> Result<io::Result<Reply>, VmmError> {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+    let started = Instant::now();
+    let remaining = Duration::from_micros(deadline_us.saturating_sub(create_clock_us()));
+    if remaining.is_zero() {
+        return Err(VmmError::GuestQueueTimeout);
+    }
+    let mut frame = Vec::new();
+    if let Err(error) = pp_guest::write_frame(&mut frame, &request) {
+        return Ok(Err(error));
+    }
+    let connection = tokio::time::timeout(remaining.min(Duration::from_secs(5)), async {
+        let mut stream = tokio::net::UnixStream::connect(socket).await?;
+        if stream.peer_cred()?.uid() != uid {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "unexpected Firecracker socket owner",
+            ));
+        }
+        stream
+            .write_all(format!("CONNECT {}\n", pp_guest::PORT).as_bytes())
+            .await?;
+        let mut reader = BufReader::new(stream);
+        let mut answer = Vec::new();
+        (&mut reader)
+            .take(8192)
+            .read_until(b'\n', &mut answer)
+            .await?;
+        if !answer.starts_with(b"OK ") || !answer.ends_with(b"\n") {
+            return Err(io::Error::other(
+                "Firecracker rejected the guest vsock connection",
+            ));
+        }
+        Ok(reader)
+    })
+    .await;
+    if create_clock_us() >= deadline_us {
+        return Err(VmmError::GuestQueueTimeout);
+    }
+    let mut reader = match connection {
+        Ok(Ok(reader)) => reader,
+        Ok(Err(error)) => return Ok(Err(error)),
+        Err(_) => return Ok(Err(io::ErrorKind::TimedOut.into())),
+    };
+    if let Some(id) = exec {
+        record_exec_phase(id, "vsock_connect", started.elapsed());
+    }
+
+    // After starting the frame write the result may be ambiguous. Every
+    // transport failure from this point on is terminal to the SDK.
+    let reply = tokio::time::timeout(timeout.saturating_sub(started.elapsed()), async {
+        reader.get_mut().write_all(&frame).await?;
+        drop(frame);
+        let length = reader.read_u32().await? as usize;
+        if length > pp_guest::MAX_FRAME {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "guest frame exceeds limit",
+            ));
+        }
+        let mut response = vec![0; length];
+        reader.read_exact(&mut response).await?;
+        Ok(serde_json::from_slice(&response)?)
+    })
+    .await
+    .unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()));
+    if let Some(id) = exec {
+        record_exec_phase(id, "rpc_total", started.elapsed());
+    }
+    Ok(reply)
+}
+
 fn connect(path: &Path, uid: u32, timeout: Duration) -> io::Result<DeadlineStream> {
     let deadline = Instant::now() + timeout;
     let socket = socket2::Socket::new(socket2::Domain::UNIX, socket2::Type::STREAM, None)?;
@@ -537,6 +617,41 @@ mod tests {
         .unwrap_err();
         assert_eq!(socket.bytes, request);
         assert!(error.to_string().contains("deadline expired"));
+    }
+
+    #[tokio::test]
+    async fn guest_transport_timeout_after_dispatch_closes_the_socket() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("guest.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let fixture = thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            assert!(
+                line(&mut BufReader::new(&mut socket))
+                    .unwrap()
+                    .starts_with("CONNECT ")
+            );
+            socket.write_all(b"OK 123\n").unwrap();
+            let _: Request = pp_guest::read_frame(&mut socket).unwrap();
+            assert_eq!(socket.read(&mut [0]).unwrap(), 0);
+        });
+
+        let result = guest_async(
+            &path,
+            unsafe { libc::geteuid() },
+            Request::Health,
+            Duration::from_millis(500),
+            create_clock_us() + 2_000_000,
+            None,
+        )
+        .await
+        .unwrap();
+        // Timeout after dispatch is an I/O error, with no retryable queue code.
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        fixture.join().unwrap();
     }
 
     #[test]

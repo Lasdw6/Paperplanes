@@ -541,7 +541,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorEnvelope'
         '409':
-          description: Sandbox is protected, paused, or already has a guest operation
+          description: Sandbox is protected, paused, or has reached its guest operation limit
           content:
             application/json:
               schema:
@@ -644,7 +644,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorEnvelope'
         '409':
-          description: Sandbox is protected, paused, or already has a guest operation
+          description: Sandbox is protected, paused, or has reached its guest operation limit
           content:
             application/json:
               schema:
@@ -748,7 +748,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorEnvelope'
         '409':
-          description: Sandbox is protected, paused, or already has a guest operation
+          description: Sandbox is protected, paused, or has reached its guest operation limit
           content:
             application/json:
               schema:
