@@ -71,6 +71,20 @@ const daxTypecheck = shell(String.raw`
   bun turbo typecheck --concurrency=${daxTypecheckConcurrency}
 `);
 
+export function minimumWorkload(memory, light) {
+  const heapMib = memory / 8;
+  const probe = ['node', '--max-old-space-size=' + heapMib, '-e',
+    'if (require("node:fs").readFileSync("/tmp/pp-density-probe", "utf8") !== "density-ready") process.exit(1)'];
+  return {
+    profile: 'agent-min-' + memory, memory, vcpu: 1, disk: 4096, mode: 'warm',
+    fileRoundTrip: true, paced: true,
+    phases: light ? [['read', probe]] : [],
+    cycle: light ? ['read', 'exec'] : undefined,
+    metrics: light ? ['create', 'exec', 'cycle'] : ['create', 'exec'],
+    lightHeapMib: light ? heapMib : undefined,
+  };
+}
+
 export const workloads = {
   agent: {
     profile: 'agent', vcpu: 1, memory: 1024, disk: 4096, mode: 'warm',

@@ -6,16 +6,17 @@ export function quantiles(values) {
   return { n: sorted.length, p50: at(0.5), p95: at(0.95), max: sorted.at(-1) };
 }
 
-export const ratioCounts = (physical, vcpu) => [1, 2, 4].map((ratio) => Math.floor(physical / vcpu * ratio));
+export const ratioCounts = (cpus, vcpu) => [1, 2, 4, 8].map((ratio) => Math.floor(cpus / vcpu * ratio));
 
-export function planCounts(physical, vcpu, admission, override) {
+export function planCounts(cpus, vcpu, admission, override) {
   if (!Number.isSafeInteger(admission) || admission < 1) {
     throw new Error('Cannot determine the installed server and profile admission limits');
   }
-  const ratios = ratioCounts(physical, vcpu);
+  const ratios = ratioCounts(cpus, vcpu);
   const ceiling = admission + 1;
   const sequence = override ? override.split(',').map(Number)
-    : [2, 4, 8, 16, 32, 48, 64, 96, ...ratios, Math.ceil(ratios[2] * 1.25), ceiling]
+    : [2, 4, 8, 16, 32, 48, 64, 96, ...ratios, Math.ceil(ratios[2] * 1.25),
+      Math.ceil(ratios[3] * 1.25), ceiling]
       .filter((n) => n >= 2 && n <= ceiling);
   if (sequence.some((n) => !Number.isSafeInteger(n) || n < 2)) {
     throw new Error('Step counts must be integers of at least 2');
