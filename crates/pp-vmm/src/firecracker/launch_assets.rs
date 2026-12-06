@@ -1,10 +1,11 @@
-use super::{copy_file, lock_for_create};
+use super::{copy_file, lock_for_create, write_json};
 use crate::CreateCheck;
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
     fs::{self, File, OpenOptions, Permissions},
     io::{self, Read},
+    os::fd::AsRawFd,
     os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     sync::Mutex,
@@ -21,6 +22,7 @@ pub(super) struct LaunchAssets {
 struct Entries {
     sources: HashMap<PathBuf, (Stamp, String)>,
     assets: HashMap<String, File>,
+    references: HashMap<PathBuf, String>,
 }
 
 #[derive(PartialEq, Eq)]
@@ -61,10 +63,33 @@ impl LaunchAssets {
                 "launch asset cache must be a private directory",
             ));
         }
+        let reference_file = directory.join("sources.json");
+        let mut references = load_references(&reference_file)?;
+        let previous_count = references.len();
+        references.retain(|path, _| path.try_exists().unwrap_or(true));
+        if references.len() != previous_count {
+            write_json(&reference_file, &references)?;
+        }
+        for entry in fs::read_dir(&directory)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            let unreferenced =
+                is_digest(&name) && !references.values().any(|digest| digest == &name);
+            let interrupted = name
+                .strip_prefix(".stage-")
+                .is_some_and(|suffix| Uuid::parse_str(suffix).is_ok());
+            if unreferenced || interrupted {
+                delete_cache_entry(&entry.path())?;
+            }
+        }
         Ok(Self {
             directory,
             owner,
-            entries: Mutex::default(),
+            entries: Mutex::new(Entries {
+                references,
+                ..Entries::default()
+            }),
         })
     }
 
@@ -75,7 +100,10 @@ impl LaunchAssets {
         stage: impl FnOnce(&File, &Path) -> io::Result<T>,
     ) -> io::Result<T> {
         let mut entries = lock_for_create(&self.entries, check)?;
-        let source_file = File::open(source)?;
+        let source_file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(source)?;
         let metadata = source_file.metadata()?;
         if !metadata.is_file() {
             return Err(io::Error::other("launch asset must be a regular file"));
@@ -96,22 +124,27 @@ impl LaunchAssets {
             let asset = match self.open_verified(&path, &digest, check) {
                 Ok(asset) => asset,
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                    self.install(source, &path, &digest, check)?
+                    self.install(&source_file, &path, &digest, check)?
                 }
                 Err(error) => return Err(error),
             };
             entries.assets.insert(digest.clone(), asset);
         }
-        let previous = entries
+        if entries.references.get(source) != Some(&digest) {
+            let mut references = entries.references.clone();
+            let previous = references.insert(source.to_owned(), digest.clone());
+            write_json(&self.directory.join("sources.json"), &references)?;
+            entries.references = references;
+            if let Some(old) = previous
+                && entries.references.values().all(|known| known != &old)
+            {
+                delete_cache_entry(&self.directory.join(&old))?;
+                entries.assets.remove(&old);
+            }
+        }
+        entries
             .sources
             .insert(source.to_owned(), (stamp, digest.clone()));
-        if let Some((_, old)) = previous
-            && old != digest
-            && entries.sources.values().all(|(_, known)| known != &old)
-        {
-            delete_cache_entry(&self.directory.join(&old))?;
-            entries.assets.remove(&old);
-        }
         stage(&entries.assets[&digest], &path)
     }
 
@@ -137,7 +170,7 @@ impl LaunchAssets {
 
     fn install(
         &self,
-        source: &Path,
+        source: &File,
         path: &Path,
         digest: &str,
         check: CreateCheck<'_>,
@@ -149,7 +182,12 @@ impl LaunchAssets {
                 .create_new(true)
                 .mode(0o600)
                 .open(&temporary)?;
-            copy_file(source, &temporary, "--reflink=auto", check)?;
+            let source = PathBuf::from(format!(
+                "/proc/{}/fd/{}",
+                std::process::id(),
+                source.as_raw_fd()
+            ));
+            copy_file(&source, &temporary, "--reflink=auto", check)?;
             fs::set_permissions(&temporary, Permissions::from_mode(0o444))?;
             let file = self.open_verified(&temporary, digest, check)?;
             file.sync_all()?;
@@ -168,6 +206,30 @@ impl LaunchAssets {
         let cleanup = delete_cache_entry(&temporary);
         result.and_then(|file| cleanup.map(|()| file))
     }
+}
+
+fn is_digest(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn load_references(path: &Path) -> io::Result<HashMap<PathBuf, String>> {
+    let file = match OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(HashMap::new()),
+        Err(error) => return Err(error),
+    };
+    let references: HashMap<PathBuf, String> = serde_json::from_reader(file)?;
+    if references.values().any(|digest| !is_digest(digest)) {
+        return Err(io::Error::other("invalid launch asset reference"));
+    }
+    Ok(references)
 }
 
 fn delete_cache_entry(path: &Path) -> io::Result<()> {
@@ -217,6 +279,9 @@ mod tests {
         assert_eq!(first.ino(), fs::metadata(&second_jail).unwrap().ino());
         assert_eq!(first.ino(), fs::metadata(&cached).unwrap().ino());
 
+        drop(cache);
+        let cache = LaunchAssets::open_owned(cache_path, unsafe { libc::geteuid() }).unwrap();
+        assert!(cached.exists());
         fs::write(&source, b"replacement kernel").unwrap();
         let replacement = state.path().join("replacement");
         stage_kernel(&source, &replacement, &cache, CreateCheck::default()).unwrap();
