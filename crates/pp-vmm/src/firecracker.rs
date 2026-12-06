@@ -1,5 +1,6 @@
 //! Single-host, jailed Firecracker driver for Linux.
 
+mod capacity;
 mod host;
 mod leases;
 mod network;
@@ -11,6 +12,7 @@ mod storage_command;
 mod warm;
 
 use self::{
+    capacity::{Commitment, Memory},
     host::{
         CGROUP_PARENT, DiskRateLimit, LaunchCredits, MIB, VolumeIo, available_disk_mib,
         available_memory_mib, cgroup_limits, check_capacity, memory_mib,
@@ -54,6 +56,7 @@ use std::{
 };
 use uuid::Uuid;
 
+pub use capacity::Oversubscription;
 pub use host::DiskBudget;
 pub use reaper::ExitReaper;
 use storage_command::run as run_storage_command;
@@ -87,6 +90,7 @@ pub struct Firecracker {
     network_pool: NetworkPool,
     host_network: Arc<HostNetwork>,
     limits: HostLimits,
+    logical_cpus: u64,
     volume_io: VolumeIo,
     launch_credits: Mutex<LaunchCredits>,
     fd_capacity: usize,
@@ -95,6 +99,7 @@ pub struct Firecracker {
 }
 
 pub struct HostLimits {
+    pub oversubscription: Oversubscription,
     pub memory_reserve_mib: u64,
     pub disk_reserve_mib: u64,
     pub disk_budget: DiskBudget,
@@ -109,6 +114,8 @@ struct MachineRecord {
     root: PathBuf,
     network: Network,
     config: MachineConfig,
+    #[serde(default)]
+    swap_mib: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     disk_rate_limit: Option<DiskRateLimit>,
 }
@@ -204,6 +211,9 @@ impl Firecracker {
             return Err(io::Error::other(
                 "/dev/kvm is required. Use an x86-64 Linux KVM host such as AWS metal or Hetzner dedicated.",
             ));
+        }
+        if limits.oversubscription.memory > 1 {
+            Memory::read(limits.oversubscription)?.require_swap()?;
         }
         Network::host_forwarding()?;
         let assets = assets.canonicalize()?;
@@ -304,6 +314,7 @@ impl Firecracker {
         host_network.install()?;
         let warm = WarmStarts::open(warm_snapshots)?;
         Ok(Self {
+            logical_cpus: thread::available_parallelism()?.get() as u64,
             assets,
             jailer,
             binary,
@@ -393,7 +404,11 @@ impl Firecracker {
             _ => cold_warm_profile.map(str::to_owned),
         };
 
-        let (mut machines, (slot, network, prepared), waited) = loop {
+        let policy = self.limits.oversubscription;
+        let (mut machines, (slot, network, prepared), swap_mib, waited) = loop {
+            // Sample the kernel outside the shared lock. Take all outstanding
+            // commitments into account again under the lock before claiming.
+            let memory = Memory::read(policy).map_err(driver_error)?;
             let admission_wait = Instant::now();
             let machines = self.machines()?;
             let waited = admission_wait.elapsed();
@@ -415,9 +430,9 @@ impl Firecracker {
                     });
                 }
             }
-            let claimed = self.claim_slot(&machines, id, &config.resources, requested_disk);
+            let claimed = self.claim_slot(&machines, id, config, &memory, requested_disk);
             match claimed {
-                Ok(slot) => break (machines, slot, waited),
+                Ok(slot) => break (machines, slot, memory.swap_mib(policy, config), waited),
                 Err(error) => {
                     drop(machines);
                     CreatePhase::record(id, "host_admit_wait", waited);
@@ -437,6 +452,7 @@ impl Firecracker {
             root: directory.join("root"),
             network,
             config: config.clone(),
+            swap_mib,
             disk_rate_limit,
         };
         let machine = Arc::new(Machine {
@@ -524,16 +540,28 @@ impl Firecracker {
         &self,
         machines: &HashMap<Uuid, Arc<Machine>>,
         id: Uuid,
-        resources: &Resources,
+        config: &MachineConfig,
+        memory: &Memory,
         requested_disk: u64,
     ) -> Result<(u16, Network, bool), VmmError> {
-        let reserved_memory = machines
-            .values()
-            .map(|machine| memory_mib(&machine.record.config.resources))
-            .sum();
-        let memory = available_memory_mib(self.limits.memory_reserve_mib, reserved_memory)
-            .map_err(driver_error)?;
-        check_capacity("memory", memory, reserved_memory, memory_mib(resources))?;
+        let policy = self.limits.oversubscription;
+        let mut total = Commitment::default();
+        let mut profile = Commitment::default();
+        for machine in machines.values() {
+            let existing = &machine.record.config;
+            total.add(existing, machine.record.swap_mib);
+            if matches_profile(config, existing) {
+                profile.add(existing, machine.record.swap_mib);
+            }
+        }
+        memory.check(
+            self.logical_cpus,
+            self.limits.memory_reserve_mib,
+            policy,
+            &total,
+            &profile,
+            config,
+        )?;
         check_capacity(
             "file descriptors",
             self.fd_capacity.saturating_sub(machines.len()) as u64,
@@ -564,6 +592,19 @@ impl Firecracker {
         let disk = available_disk_mib(&self.jails, self.limits.disk_reserve_mib, reserved)
             .map_err(driver_error)?;
         check_capacity("disk", disk, reserved, requested)
+    }
+
+    fn check_warm_headroom(&self, config: &MachineConfig) -> Result<(), VmmError> {
+        let policy = self.limits.oversubscription;
+        if policy.memory == 1 {
+            return Ok(());
+        }
+        let memory = Memory::read(policy).map_err(driver_error)?;
+        memory.check_pressure(
+            self.limits.memory_reserve_mib,
+            memory_mib(&config.resources),
+            policy.effective(config).memory > 1,
+        )
     }
 
     fn reserve_snapshot(&self, config: &MachineConfig) -> Result<SnapshotSpace<'_>, VmmError> {
@@ -677,7 +718,8 @@ impl Firecracker {
             }
             machine.terminate()?;
         }
-        let limits = cgroup_limits(&machine.record.config.resources);
+        let config = &machine.record.config;
+        let limits = cgroup_limits(&config.resources, machine.record.swap_mib);
         drop(cgroup);
         let network = &machine.record.network;
         let denied = pp_profile::Egress {
@@ -1081,10 +1123,13 @@ impl Vmm for Firecracker {
     }
 
     fn diagnostics(&self) -> Result<NodeDiagnostics, VmmError> {
-        let instances = self
-            .machines()?
+        let machines = self.machines()?;
+        let policy = self.limits.oversubscription;
+        let mut commitment = Commitment::default();
+        let instances = machines
             .iter()
             .map(|(&sandbox_id, machine)| {
+                commitment.add(&machine.record.config, machine.record.swap_mib);
                 Ok(InstanceDiagnostics {
                     sandbox_id,
                     instance_id: machine.record.id,
@@ -1096,6 +1141,13 @@ impl Vmm for Firecracker {
                 })
             })
             .collect::<Result<_, VmmError>>()?;
+        drop(machines);
+        let capacity = Memory::read(policy).map_err(driver_error)?.diagnostics(
+            self.logical_cpus,
+            self.limits.memory_reserve_mib,
+            policy,
+            commitment,
+        );
         let launch_credits = self
             .launch_credits
             .lock()
@@ -1104,6 +1156,7 @@ impl Vmm for Firecracker {
         Ok(NodeDiagnostics {
             instances,
             launch_credits: Some(launch_credits),
+            capacity: Some(capacity),
         })
     }
 
@@ -2087,6 +2140,17 @@ fn drive_count(config: &MachineConfig) -> u64 {
     }
 }
 
+fn matches_profile(requested: &MachineConfig, existing: &MachineConfig) -> bool {
+    requested.placement.as_ref().is_some_and(|requested| {
+        // Records from earlier runtimes can leave the profile unidentified.
+        // Until those VMs leave the node, charge them to every profile ceiling.
+        existing
+            .placement
+            .as_ref()
+            .is_none_or(|current| current.profile_id == requested.profile_id)
+    })
+}
+
 fn disk_mib(resources: &Resources, kernel: &Path) -> u64 {
     u64::from(resources.disk_mb.get())
         + fs::metadata(kernel).map_or(0, |file| file.len().div_ceil(MIB))
@@ -2224,6 +2288,67 @@ mod tests {
     }
 
     #[test]
+    fn on_disk_records_without_placement_count_against_a_profile_ceiling() {
+        let directory = tempfile::tempdir().unwrap();
+        let profile = pp_profile::built_in_profiles().unwrap().remove(0);
+        let id = Uuid::new_v4();
+        let mut record = MachineRecord {
+            swap_mib: 0,
+            id,
+            slot: 0,
+            uid: UID_BASE,
+            root: directory.path().to_owned(),
+            network: Network::new(id, 0),
+            config: MachineConfig {
+                placement: None,
+                image: crate::FakeVmm::default()
+                    .prepare_image(&profile.guest)
+                    .unwrap(),
+                resources: profile.resources.clone(),
+                max_per_node: None,
+                egress: profile.egress.clone(),
+                readiness: profile.readiness.clone(),
+            },
+            disk_rate_limit: None,
+        };
+        let mut serialized = serde_json::to_value(&record).unwrap();
+        serialized.as_object_mut().unwrap().remove("swap_mib");
+        let path = directory.path().join("vm.json");
+        write_json(&path, &serialized).unwrap();
+        let legacy: MachineRecord = read_json(&path).unwrap();
+        assert_eq!(legacy.swap_mib, 0);
+        assert!(legacy.config.placement.is_none());
+        let mut placement = crate::Placement::from(&profile);
+        placement.cpu_oversubscription = Some(1);
+        record.config.placement = Some(placement);
+        assert!(matches_profile(&record.config, &legacy.config));
+        let mut commitment = Commitment::default();
+        commitment.add(&legacy.config, legacy.swap_mib);
+        let memory = Memory {
+            total: 16_384,
+            available: 16_384,
+            swap: 0,
+            swap_free: 0,
+            pressure: false,
+        };
+        assert!(matches!(
+            memory.check(
+                1,
+                0,
+                Oversubscription { cpu: 2, memory: 1 },
+                &commitment,
+                &commitment,
+                &record.config
+            ),
+            Err(VmmError::HostCapacity {
+                resource: "profile vCPU",
+                limit: 1,
+                current: 1
+            })
+        ));
+    }
+
+    #[test]
     fn network_pool_size_covers_a_hundred_creates_when_host_capacity_allows() {
         let mut profile = pp_profile::built_in_profiles().unwrap().remove(0);
         profile.resources.memory_mb = 2048_u32.try_into().unwrap();
@@ -2250,12 +2375,14 @@ mod tests {
         let machine = Machine {
             directory: directory.path().to_owned(),
             record: MachineRecord {
+                swap_mib: 0,
                 id,
                 slot: 0,
                 uid,
                 root,
                 network: Network::new(id, 0),
                 config: MachineConfig {
+                    placement: None,
                     image: crate::FakeVmm::default()
                         .prepare_image(&profile.guest)
                         .unwrap(),

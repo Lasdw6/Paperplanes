@@ -95,6 +95,25 @@ pub struct Capabilities {
 pub struct NodeDiagnostics {
     pub instances: Vec<InstanceDiagnostics>,
     pub launch_credits: Option<LaunchCreditDiagnostics>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capacity: Option<CapacityDiagnostics>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct CapacityDiagnostics {
+    pub host_logical_cpus: u64,
+    pub cpu_oversubscription: u8,
+    pub committed_vcpus: u64,
+    pub vcpu_limit: u64,
+    pub host_memory_mib: u64,
+    pub available_memory_mib: u64,
+    pub memory_reserve_mib: u64,
+    pub memory_oversubscription: u8,
+    pub committed_memory_mib: u64,
+    pub memory_limit_mib: u64,
+    pub disk_swap_mib: u64,
+    pub free_disk_swap_mib: u64,
+    pub memory_full_pressure: bool,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -130,8 +149,27 @@ pub struct MachineConfig {
     pub resources: Resources,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_per_node: Option<NonZeroU32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placement: Option<Placement>,
     pub egress: pp_profile::Egress,
     pub readiness: Vec<pp_profile::ReadinessCheck>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct Placement {
+    pub profile_id: String,
+    pub cpu_oversubscription: Option<u8>,
+    pub memory_oversubscription: Option<u8>,
+}
+
+impl From<&pp_profile::Profile> for Placement {
+    fn from(profile: &pp_profile::Profile) -> Self {
+        Self {
+            profile_id: profile.id.clone(),
+            cpu_oversubscription: profile.admission.cpu_oversubscription,
+            memory_oversubscription: profile.admission.memory_oversubscription,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]

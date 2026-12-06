@@ -483,6 +483,7 @@ pub(crate) fn apply(
             }
             profile.validate().map_err(driver_error)?;
             let config = MachineConfig {
+                placement: Some(profile.as_ref().into()),
                 image: vmm.prepare_image(&profile.guest)?,
                 resources: profile.resources,
                 max_per_node: Some(profile.admission.max_per_node),

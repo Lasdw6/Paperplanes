@@ -79,6 +79,14 @@ enum Command {
         profiles_dir: Option<PathBuf>,
         #[arg(long, default_value = "2048")]
         memory_reserve_mib: u64,
+        /// Committed vCPU limit as a multiple of the host's logical CPUs.
+        #[arg(long, env = "PP_NODE_CPU_OVERSUBSCRIPTION", default_value_t = 1,
+            value_parser = clap::value_parser!(u8).range(1..=8))]
+        cpu_oversubscription: u8,
+        /// Committed memory limit as a multiple of usable RAM, backed by disk swap above 1x.
+        #[arg(long, env = "PP_NODE_MEMORY_OVERSUBSCRIPTION", default_value_t = 1,
+            value_parser = clap::value_parser!(u8).range(1..=8))]
+        memory_oversubscription: u8,
         #[arg(long, default_value = "1024")]
         disk_reserve_mib: u64,
         /// Sustained MiB/s available on the sandbox volume.
@@ -202,6 +210,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
             database_dir,
             profiles_dir,
             memory_reserve_mib,
+            cpu_oversubscription,
+            memory_oversubscription,
             disk_reserve_mib,
             disk_bandwidth_mib_per_sec,
             disk_read_mib_per_sec,
@@ -228,6 +238,10 @@ async fn main() -> Result<(), Box<dyn Error>> {
                 &jailer,
                 &firecracker,
                 pp_vmm::firecracker::HostLimits {
+                    oversubscription: pp_vmm::firecracker::Oversubscription {
+                        cpu: cpu_oversubscription,
+                        memory: memory_oversubscription,
+                    },
                     memory_reserve_mib,
                     disk_reserve_mib,
                     disk_budget: pp_vmm::firecracker::DiskBudget {

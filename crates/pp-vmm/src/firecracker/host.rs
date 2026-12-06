@@ -321,14 +321,14 @@ pub fn memory_mib(resources: &Resources) -> u64 {
     guest + monitor + drive_cache
 }
 
-pub fn cgroup_limits(resources: &Resources) -> [String; 4] {
+pub fn cgroup_limits(resources: &Resources, swap_mib: u64) -> [String; 4] {
     let memory = memory_mib(resources) * MIB;
     // cpu.max charges the device/API threads alongside every guest vCPU.
     let quota = u64::from(resources.vcpu.get()) * CPU_PERIOD_US + VMM_CPU_HEADROOM_US;
     [
         format!("memory.max={memory}"),
         format!("memory.high={}", memory - MEMORY_HARD_HEADROOM_MIB * MIB),
-        "memory.swap.max=0".into(),
+        format!("memory.swap.max={}", swap_mib * MIB),
         format!("cpu.max={quota} {CPU_PERIOD_US}"),
     ]
 }
@@ -1219,7 +1219,7 @@ mod tests {
         let memory = 1024 + 128 + 64 + 512;
         assert_eq!(memory_mib(&resources), memory);
         assert_eq!(
-            cgroup_limits(&resources),
+            cgroup_limits(&resources, 0),
             [
                 format!("memory.max={}", memory * MIB),
                 format!("memory.high={}", (memory - 128) * MIB),
@@ -1248,7 +1248,7 @@ mod tests {
         let hard = high + 128;
         assert_eq!(memory_mib(&resources), hard);
         assert_eq!(
-            cgroup_limits(&resources),
+            cgroup_limits(&resources, 0),
             [
                 format!("memory.max={}", hard * MIB),
                 format!("memory.high={}", high * MIB),
