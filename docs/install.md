@@ -394,7 +394,7 @@ before restarting the node and server to apply policy changes.
 
 Memory ratios above 1 require encrypted disk swap on a dedicated host and a
 Linux kernel with cgroup v2 swap accounting and memory PSI enabled
-(`CONFIG_PSI`, Linux 4.20 or later. The supported Ubuntu 24.04 host has both).
+(`CONFIG_PSI`, available since Linux 4.20). Ubuntu 24.04 provides both.
 The node requires at least 256 MiB and 10% of disk swap free at startup. The
 effective commitment limit is the smaller of the ratio times usable RAM and
 usable RAM plus disk swap after that reserve. Keep system services
