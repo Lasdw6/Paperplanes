@@ -108,14 +108,13 @@ For a large-tier diagnostic run, add `--large-diagnostics`. `guest.jsonl` record
 
 `host.jsonl` records the configured launch-credit capacity and refill rate. It includes live node allowance and exact per-instance grants when the installed runtime exposes them. On earlier releases it also reads the configured Firecracker writable-drive bucket. The minimum pacing bucket can mask small grants, so those observations carry an upper bound.
 
-## Record measured results
+## Measured results
 
-| Tier | 1× target / knee | 2× target / knee | 4× target / knee | 8× target / knee | Highest pass / first fail | Binding resource |
-| --- | --- | --- | --- | --- | --- | --- |
-| Idle / parked | pending | pending | pending | pending | pending | pending |
-| Active, small | pending | pending | pending | pending | pending | pending |
-| Active, large | pending | pending | pending | pending | pending | pending |
-| Minimum-size idle | pending | pending | pending | pending | pending | pending |
-| Minimum-size light | pending | pending | pending | pending | pending | pending |
+The December 6 m7i report contains the 1×, 2×, 4× and 8× idle and small
+trials, minimum-size idle and light holds, and compute costs.
+[December 6 capacity and latency measurements](../../docs/benchmarks/2026-12-06-m7i-oversubscription/README.md)
+
+The December 3 report includes large-tier and additional instance results.
+[December 3 benchmark archive](../../docs/validation/density-2026-12-03.md)
 
 Record instance model and AZ, physical cores and logical CPUs, RAM, kernel, runtime revision and hashes, filesystem and storage provisioned rates, runner shape and transport, and the test date. Keep a production policy variant per report. Price the measured results with the [cost model](cost.md).
