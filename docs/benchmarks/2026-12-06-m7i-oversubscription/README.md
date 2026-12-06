@@ -174,13 +174,27 @@ Long-lived customer proxy connections can reach the same request limit.
 · [Follow-up on rotation and safe recovery](https://github.com/Lasdw6/Paperplanes/issues/110)
 · [NGINX 1.24.0 keepalive handling](https://github.com/nginx/nginx/blob/release-1.24.0/src/http/v2/ngx_http_v2.c#L1277-L1289)
 
+The two larger guest sizes each passed two 192-guest idle holds of 90 seconds
+under the same 8× CPU and memory configuration. All guests passed file and
+health checks, with zero host and VM cgroup OOM kills. These runs establish
+lower bounds. Latencies are from the second hold.
+
+| Guest RAM | Passing guests | Create p50 / p95 | Health exec p50 / p95 | Compute per sandbox-hour |
+| --- | ---: | ---: | ---: | ---: |
+| [256 MiB](raw/min-idle-256/report.json.gz) | ≥192 | 279.43 / 406.54 ms | 5.54 / 8.76 ms | $0.02520 |
+| [512 MiB](raw/min-idle-512/report.json.gz) | ≥192 | 284.23 / 409.88 ms | 5.63 / 8.85 ms | $0.02520 |
+
 ## Admission ceilings on the measured host
 
 The node has 384,487 MiB after its 2,048 MiB reserve. At 8×, the reported
 total commitment limit is 1,092,274 MiB, including disk swap minus its
 reserve. Each guest can back only its own RAM with swap. The monitor and
-drive-cache allowances still consume the physical budget.
+drive-cache allowances still consume the physical budget. The idle and
+light runs sampled 786,431 MiB of free disk swap before their first creates
+and at the end of their second 592-guest holds.
 [First host sample](raw/viability-128/report.json)
+· [Idle samples](raw/min-idle-128-retry/phase-timing.json.gz)
+· [Light samples](raw/min-light-128/phase-timing.json.gz)
 
 | Guest RAM | Total commitment per VM | Non-swappable commitment per VM | Guest ceiling at 1× / 2× / 4× | 8× upper bound on m7i |
 | --- | ---: | ---: | ---: | ---: |
