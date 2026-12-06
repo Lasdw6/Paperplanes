@@ -592,6 +592,23 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn node_capacity_reply_decodes_the_reported_resource() {
+        let reply = serde_json::from_value::<NodeReply>(serde_json::json!({
+            "result": "host_capacity",
+            "value": {"limit": 118, "current": 118, "resource": "file descriptors"}
+        }))
+        .unwrap();
+        assert!(matches!(
+            reply,
+            NodeReply::HostCapacity {
+                limit: 118,
+                current: 118,
+                resource: Some(resource),
+            } if resource == "file descriptors"
+        ));
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn node_client_reuses_a_verified_socket_and_reconnects_when_it_closes() {
         use axum::serve::ListenerExt;

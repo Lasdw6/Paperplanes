@@ -164,7 +164,8 @@ pub struct CapacityDetails {
     pub scope: CapacityScope,
     pub limit: u32,
     pub current: u32,
-    /// Binding host resource when reported by the node.
+    /// Binding host resource, omitted when unknown. Common values are memory,
+    /// disk, file descriptors, network slots and warm profile slots.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resource: Option<String>,
 }
