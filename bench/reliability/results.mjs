@@ -1,3 +1,5 @@
+import { hostInterruptionFor } from './interruptions.mjs';
+
 export const scenarios = {
   'kill-node': { max_ms: 90_000, losesFleet: true },
   'kill-server': { max_ms: 30_000, preserve: true },
@@ -153,6 +155,32 @@ export class SliCounters {
         deaths_per_1000_hours: rate(this.deaths * 1000, hours),
         zero_death_95pct_upper_per_1000_hours: this.deaths === 0 ? rate(-Math.log(0.05) * 1000, hours) : null },
     };
+  }
+}
+
+export class SoakCounters {
+  all = new SliCounters();
+  steady = new SliCounters();
+  interruptions = new Map();
+  telemetryErrors = 0;
+  steadyTelemetryFailure = false;
+
+  add(event, durationMs, interruptions) {
+    const telemetry = event.operation === 'host-sample' && event.outcome === 'failed';
+    if (!telemetry && (!measuredOperations.has(event.operation) ||
+        event.elapsed_ms < 0 || event.elapsed_ms >= durationMs)) return;
+    const interruption = hostInterruptionFor(event, interruptions);
+    if (interruption) {
+      const counts = this.interruptions.get(interruption) ?? {};
+      counts[event.operation] = (counts[event.operation] ?? 0) + 1;
+      this.interruptions.set(interruption, counts);
+    } else if (telemetry) {
+      this.telemetryErrors++;
+      if (event.fault === undefined) this.steadyTelemetryFailure = true;
+    } else {
+      this.all.add(event);
+      if (event.fault === undefined) this.steady.add(event);
+    }
   }
 }
 

@@ -1,12 +1,14 @@
 import { execFile } from 'node:child_process';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
-import { appendFileSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { appendFileSync, createReadStream, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { join, relative, sep } from 'node:path';
+import { createInterface } from 'node:readline';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { isDeepStrictEqual, parseArgs, promisify } from 'node:util';
 import { PaperplanesHttpClient } from '../../clients/node/index.js';
 import { workloads } from '../density/workloads.mjs';
-import { attemptFault, checkCredits, createOutcome, execOutcome, exposure, leftovers, offlineSli, recoveryAfter, releaseGate, scenarios, SliCounters, storageAdmissions, untrackedResources } from './results.mjs';
+import { readHostState, rebootInterruption } from './interruptions.mjs';
+import { attemptFault, checkCredits, createOutcome, execOutcome, exposure, leftovers, offlineSli, recoveryAfter, releaseGate, scenarios, SoakCounters, storageAdmissions, untrackedResources } from './results.mjs';
 
 const { values: options } = parseArgs({ options: {
   density: { type: 'string' }, fraction: { type: 'string', default: '0.8' },
@@ -15,11 +17,12 @@ const { values: options } = parseArgs({ options: {
   'fault-plan': { type: 'string' }, 'approve-faults': { type: 'boolean' },
   'approve-delete-created': { type: 'boolean' }, 'cleanup-run': { type: 'string' },
   'clone-hook': { type: 'string' }, 'clone-at': { type: 'string' },
+  'host-state': { type: 'string' },
   release: { type: 'boolean' }, help: { type: 'boolean' },
 } });
 const usage = 'node bench/reliability/run.mjs --density REPORT --fraction 0.8 --seconds 86400 ' +
   '(--host USER@HOST | --local) --host-script /ABS/host.py --out NEW_DIR --approve-delete-created ' +
-  '[--fault-plan FILE --approve-faults] [--clone-hook /ABS/PROGRAM --clone-at SECONDS] [--release]';
+  '[--fault-plan FILE --approve-faults] [--clone-hook /ABS/PROGRAM --clone-at SECONDS] [--host-state FILE] [--release]';
 if (options.help) {
   console.log(usage);
   process.exit(0);
@@ -51,19 +54,22 @@ const live = new Map();
 const history = [];
 const networkHistory = {};
 const hostTrends = new Map();
-const allCounters = new SliCounters();
-const steadyCounters = new SliCounters();
+const interruptions = [];
+const hostLost = new AbortController();
+let counters = new SoakCounters();
+let counterRefresh = Promise.resolve();
+let eventsDuringRefresh;
+let terminalInterruption;
 let ambiguousCreate = false;
-let steadyTelemetryFailure = false;
 const faults = [];
 let stopped = false;
 let activeFault;
 let started;
 let deadline;
 let lastHost;
+let lastHostReceived;
 let baseline;
 let warmed;
-let telemetryErrors = 0;
 let measuredMs = 0;
 let sampling;
 let report;
@@ -75,15 +81,59 @@ function record(event, at = performance.now()) {
   const row = { time_ms: Date.now(), elapsed_ms: at - started, fault: activeFault?.index, ...event };
   row.fault = attemptFault(row, activeFault ? [...faults, activeFault] : faults);
   appendFileSync(join(options.out, 'events.jsonl'), JSON.stringify(row) + '\n');
-  if (row.elapsed_ms >= 0 && row.elapsed_ms < deadline - started) {
-    allCounters.add(row);
-    if (row.fault === undefined) steadyCounters.add(row);
-  }
+  counters.add(row, deadline - started, interruptions);
+  eventsDuringRefresh?.push(row);
   if (activeFault && row.fault === activeFault.index) activeFault.events.push(row);
   if (row.operation === 'create' && row.outcome === 'failed' && !row.status) ambiguousCreate = true;
-  if (row.operation === 'host-sample' && row.outcome === 'failed' && row.fault === undefined) {
-    steadyTelemetryFailure = true;
+}
+
+function refreshCounters() {
+  counterRefresh = counterRefresh.then(async () => {
+    // Independent host evidence can arrive after affected requests were logged.
+    const file = join(options.out, 'events.jsonl');
+    const input = createReadStream(file, { end: statSync(file).size - 1 });
+    const updated = new SoakCounters();
+    const windows = [...interruptions];
+    eventsDuringRefresh = [];
+    try {
+      for await (const line of createInterface({ input, crlfDelay: Infinity })) {
+        updated.add(JSON.parse(line), deadline - started, windows);
+      }
+      for (const row of eventsDuringRefresh) updated.add(row, deadline - started, windows);
+      counters = updated;
+    } finally {
+      eventsDuringRefresh = undefined;
+    }
+    save();
+  }).catch((error) => {
+    stopped = true;
+    report.error ??= error.message;
+  });
+  return counterRefresh;
+}
+
+function observeHostState() {
+  if (!options['host-state'] || terminalInterruption || report.host_state_error) return;
+  try {
+    terminalInterruption = readHostState(options['host-state'], {
+      runId, startedUnixMs: report.started_unix_ms, now: Date.now(),
+    });
+  } catch (error) {
+    report.host_state_error = error.message;
+    report.error ??= error.message;
+    stopped = true;
+    return;
   }
+  if (!terminalInterruption) return;
+  if (lastHostReceived < terminalInterruption.started_unix_ms) {
+    terminalInterruption.last_host_sample_unix_ms = lastHostReceived;
+  }
+  interruptions.push(terminalInterruption);
+  record({ operation: 'host-interruption', outcome: terminalInterruption.cause, ...terminalInterruption });
+  measuredMs = Math.min(deadline - started, performance.now() - started);
+  stopped = true;
+  hostLost.abort();
+  void refreshCounters();
 }
 
 async function host(args, timeout = 15_000) {
@@ -92,7 +142,7 @@ async function host(args, timeout = 15_000) {
     '-o', 'ConnectTimeout=5', '-o', 'ServerAliveInterval=5', '-o', 'ServerAliveCountMax=2',
     '--', options.host, ...command];
   const [bin, ...argv] = transport;
-  const result = await execute(bin, argv, { timeout, maxBuffer: 16 * 1024 * 1024, env: safeEnv });
+  const result = await execute(bin, argv, { timeout, maxBuffer: 16 * 1024 * 1024, env: safeEnv, signal: hostLost.signal });
   return JSON.parse(result.stdout);
 }
 
@@ -100,11 +150,17 @@ async function snapshot(check = false) {
   const requested = performance.now();
   const result = await host(check ? ['sample', '--check'] : ['sample']);
   const received = performance.now();
+  const receivedUnix = Date.now();
   appendFileSync(join(options.out, 'host.jsonl'), JSON.stringify({
-    runner_unix_ms: Date.now(), elapsed_ms: started === undefined ? null : requested - started,
+    runner_unix_ms: receivedUnix, elapsed_ms: started === undefined ? null : requested - started,
     fault: activeFault?.index, ...result,
   }) + '\n');
   lastHost = result;
+  lastHostReceived = receivedUnix;
+  if (activeFault?.oldBoot && result.boot_id) {
+    if (result.boot_id === activeFault.oldBoot) activeFault.lastOldBootUnixMs = receivedUnix;
+    else activeFault.firstNewBoot ??= { boot_id: result.boot_id, received_unix_ms: receivedUnix };
+  }
   if (started !== undefined && !activeFault) updateHostTrends(result);
   for (const vm of live.values()) {
     if (requested < vm.born || vm.end || vm.deleting) continue;
@@ -116,12 +172,14 @@ async function snapshot(check = false) {
     }
     if (hasVmm(result, vm)) {
       vm.present = true;
+      vm.boot = result.boot_id;
       vm.missing = undefined;
     } else if (vm.present || (result.node_diagnostics && result.sqlite.active) ||
         result.sqlite.active?.[vm.id] || (vm.instance && result.jails[vm.instance])) {
       vm.missing ??= { at: requested, fault: activeFault?.index,
-        planned: activeFault?.before.has(vm.id) &&
-          (activeFault.spec.losesFleet || activeFault.injection?.victim === vm.id) };
+        planned: ((activeFault?.name === 'reboot' || activeFault?.name === 'crash-host') &&
+          activeFault.firstNewBoot && vm.boot === activeFault.oldBoot) ||
+          (activeFault?.before.has(vm.id) && (activeFault.spec.losesFleet || activeFault.injection?.victim === vm.id)) };
       if (received - vm.missing.at >= sampleMs) {
         vm.end = vm.missing.at;
         vm.death = true;
@@ -158,17 +216,19 @@ function updateHostTrends(sample) {
 
 async function sampleContinuously() {
   while (!stopped && performance.now() < deadline) {
+    const at = performance.now();
     try {
       await snapshot();
     } catch (error) {
-      telemetryErrors++;
-      record({ operation: 'host-sample', outcome: 'failed', error: error.message.split('\n')[0] });
+      record({ operation: 'host-sample', outcome: 'failed', duration_ms: performance.now() - at,
+        error: error.message.split('\n')[0] }, at);
     }
-    await sleep(sampleMs);
+    if (!stopped) await sleep(sampleMs);
   }
 }
 
 async function request(method, path, data, key, timeout = probeTimeoutMs, binary = false) {
+  hostLost.signal.throwIfAborted();
   try {
     const response = await client.request('/v0/sandboxes' + path, {
       method,
@@ -178,7 +238,7 @@ async function request(method, path, data, key, timeout = probeTimeoutMs, binary
         ...(key && { 'Idempotency-Key': key }),
       },
       body: binary ? data : data && JSON.stringify(data),
-      signal: AbortSignal.timeout(timeout),
+      signal: AbortSignal.any([hostLost.signal, AbortSignal.timeout(timeout)]),
     });
     const body = response.status === 204 ? undefined : binary && response.ok
       ? Buffer.from(await response.arrayBuffer()) : await response.json().catch(() => undefined);
@@ -295,7 +355,7 @@ async function destroy(vm) {
 async function cleanup() {
   const until = performance.now() + cleanupGraceMs;
   let error;
-  do {
+  while (!terminalInterruption && performance.now() < until) {
     try {
       const owned = (await inventory()).filter((vm) => vm.labels?.[runLabel] === runId);
       for (const vm of owned) {
@@ -307,9 +367,9 @@ async function cleanup() {
     } catch (cause) {
       error = cause.message;
     }
-    await sleep(sampleMs);
-  } while (performance.now() < until);
-  if (error) throw new Error('Cleanup incomplete: ' + error);
+    if (!terminalInterruption) await sleep(sampleMs);
+  }
+  if (error && !terminalInterruption) throw new Error('Cleanup incomplete: ' + error);
 }
 
 const active = () => !stopped && performance.now() < deadline;
@@ -382,7 +442,7 @@ async function lane(roles, duration, index) {
           : role === 'agent' ? (4 + (index % 3)) * 3_600_000 : 30 * 60_000;
         await session(vm, hasSeed, lifetime, duration < 3_600_000 ? 10_000 : 30_000);
       }
-      if (!vm.death && !preserveForFault(vm) && !await destroy(vm)) retiring = vm;
+      if (!terminalInterruption && !vm.death && !preserveForFault(vm) && !await destroy(vm)) retiring = vm;
       // Wait for host evidence instead of hiding a fault victim with an API DELETE.
       while (active() && !vm.death && preserveForFault(vm)) await until(performance.now() + sampleMs);
       if (!vm.death && live.has(vm.id) && !retiring && active() && !await destroy(vm)) retiring = vm;
@@ -413,7 +473,8 @@ function setupPlan(duration) {
 
 async function runHook(argv, context, timeout) {
   const result = await execute(argv[0], argv.slice(1), {
-    timeout, maxBuffer: 2 * 1024 * 1024, env: { ...safeEnv, PP_RELIABILITY_CONTEXT: JSON.stringify(context) },
+    timeout, maxBuffer: 2 * 1024 * 1024, signal: hostLost.signal,
+    env: { ...safeEnv, PP_RELIABILITY_CONTEXT: JSON.stringify(context) },
   });
   return JSON.parse(result.stdout);
 }
@@ -458,7 +519,8 @@ async function faultRun(scheduled) {
   const before = new Set(candidate.map((vm) => vm.id));
   const beforeHost = lastHost;
   const oldBoot = beforeHost?.boot_id;
-  const fault = { ...scheduled, start, elapsed_start_ms: performance.now() - started, before, status: 'fail', checks: [], events: [] };
+  const fault = { ...scheduled, start, elapsed_start_ms: performance.now() - started, before, oldBoot,
+    status: 'fail', checks: [], events: [] };
   activeFault = fault;
   record({ operation: 'fault', outcome: 'start', name });
   const check = (name, passed, evidence) => fault.checks.push({ name, passed: Boolean(passed), evidence });
@@ -494,6 +556,7 @@ async function faultRun(scheduled) {
       return recoveryAfter(probes, recoveryOrigin);
     };
     while (active() && Date.now() < stopBy && recovery() === null) await sleep(1000);
+    if (terminalInterruption) return;
     const recovered = recovery();
     if (service) check('service process replaced', newGeneration(), lastHost?.services[service]);
     const during = fault.events.filter((e) => e.started_ms >= (injected.active_from_ms ?? start) &&
@@ -560,6 +623,7 @@ async function faultRun(scheduled) {
     // Let the standard five-second reconciler run several times before reading
     // its state. The victims remain untouched by the runner through this point.
     await until(performance.now() + reconciliationGraceMs);
+    if (terminalInterruption) return;
     const prior = lastHost;
     const after = await snapshot(true);
     if (spec.losesFleet) {
@@ -588,14 +652,23 @@ async function faultRun(scheduled) {
     check('SQLite quick_check', isDeepStrictEqual(after.sqlite.quick_check, ['ok']), after.sqlite.quick_check);
     fault.status = fault.checks.every((item) => item.passed) ? 'pass' : 'fail';
   } catch (error) {
-    check('fault execution and observation', false, error.message);
+    if (!terminalInterruption) check('fault execution and observation', false, error.message);
   } finally {
+    if (terminalInterruption) fault.status = 'interrupted';
     record({ operation: 'fault', outcome: fault.status, name });
+    const interruption = rebootInterruption(fault, report.started_unix_ms);
+    if (interruption) {
+      interruptions.push(interruption);
+      record({ operation: 'host-interruption', outcome: interruption.cause, ...interruption });
+    }
     activeFault = undefined;
     fault.end = Date.now();
     fault.elapsed_end_ms = performance.now() - started;
-    faults.push({ ...fault, before: [...before], spec: undefined, hook: undefined, events: undefined });
-    save();
+    const { spec: _spec, hook: _hook, events: _events, oldBoot: _boot, firstNewBoot: _newBoot,
+      lastOldBootUnixMs: _lastOldBoot, ...result } = fault;
+    faults.push({ ...result, before: [...before] });
+    if (interruption) await refreshCounters();
+    else save();
   }
 }
 
@@ -615,36 +688,39 @@ async function cloneStress() {
     const result = await runHook([options['clone-hook']], context({ name: 'clone-init' }), 300_000);
     report.clone_init = { status: result.passed === true ? 'pass' : 'fail', evidence: result };
   } catch (error) {
-    report.clone_init = { status: 'fail', evidence: error.message };
+    if (!terminalInterruption) report.clone_init = { status: 'fail', evidence: error.message };
   }
   save();
 }
 
-function slis() {
+function slis(limit) {
   const windows = faults.map((f) => [f.elapsed_start_ms, f.elapsed_end_ms]);
-  if (activeFault) windows.push([activeFault.elapsed_start_ms, measuredMs]);
+  if (activeFault) windows.push([activeFault.elapsed_start_ms, limit]);
+  const rebootWindows = interruptions.filter((item) => !item.terminal)
+    .map((item) => [item.elapsed_start_ms, item.elapsed_end_ms]);
   let total = 0;
   let steady = 0;
   for (const vm of history) {
     const from = Math.max(0, vm.born - started);
-    const to = Math.min(measuredMs, (vm.end ?? deadline) - started);
-    const lifetime = exposure(from, to, windows);
-    total += lifetime.all;
-    steady += lifetime.steady;
+    const to = Math.min(limit, (vm.end ?? deadline) - started);
+    total += exposure(from, to, rebootWindows).steady;
+    steady += exposure(from, to, windows).steady;
   }
-  return { all: allCounters.summarize(total), steady: steadyCounters.summarize(steady) };
+  return { all: counters.all.summarize(total), steady: counters.steady.summarize(steady) };
 }
 
 function save() {
   report.faults = faults;
-  report.telemetry_errors = telemetryErrors;
+  report.telemetry_errors = counters.telemetryErrors;
+  report.host_interruptions = interruptions.map((item) => ({ ...item,
+    affected_operations: counters.interruptions.get(item) ?? {} }));
   report.host_trends = [...hostTrends.values()];
   report.disk_credits = 'node launch-bucket balance and per-VM grants; remaining Firecracker byte buckets unavailable';
-  report.measured_ms = measuredMs;
-  if (started !== undefined) report.slis = slis();
+  report.measured_ms = Math.min(measuredMs, terminalInterruption?.elapsed_start_ms ?? Infinity);
+  if (started !== undefined) report.slis = slis(report.measured_ms);
   if (report.slis) {
-    report.gate = releaseGate(report.slis.steady, faults, report.final_leaks, measuredMs, options.release);
-    if (report.error || report.cleanup_error || steadyTelemetryFailure || report.clone_init?.status === 'fail') {
+    report.gate = releaseGate(report.slis.steady, faults, report.final_leaks, report.measured_ms, options.release);
+    if (report.error || report.cleanup_error || counters.steadyTelemetryFailure || report.clone_init?.status === 'fail') {
       report.gate.failed.push('run, cleanup, telemetry or clone-init validation');
       report.gate.status = 'flagged';
     }
@@ -652,6 +728,10 @@ function save() {
       if (report.clone_init?.status !== 'pass') report.gate.insufficient.push('clone-init validation');
       if (report.target < 3) report.gate.insufficient.push('three simultaneous workload roles');
       if (report.gate.insufficient.length && report.gate.status === 'pass') report.gate.status = 'incomplete';
+    }
+    if (terminalInterruption) {
+      report.gate.insufficient.push('uninterrupted soak');
+      report.gate.status = 'interrupted';
     }
   }
   const write = (name, data) => {
@@ -677,6 +757,11 @@ function save() {
   write('summary.md', ['# Reliability soak ' + report.run_id, '',
     'Gate **' + (report.gate?.status ?? 'pending') + '** · target ' + report.target + ' sandboxes · ' +
       (report.measured_ms / 60_000).toFixed(1) + ' minutes', '', ...markdown(table), '',
+    '## Host interruptions (' + interruptions.length + ')', '',
+    ...report.host_interruptions.map((item) => '- ' + item.cause + ' at ' + new Date(item.started_unix_ms).toISOString() +
+      ' · ' + (item.terminal ? 'run ended · notice ' + item.notice_status
+        : 'host returned ' + new Date(item.recovered_unix_ms).toISOString()) + ' · ' +
+      Object.values(item.affected_operations).reduce((total, count) => total + count, 0) + ' affected observations'), '',
     ...markdown([['Fault', 'Result', 'Recovery (ms)', 'Failed checks'], ['---', '---', '---', '---'],
       ...faults.map((fault) => [fault.name, fault.status, ms(fault.recovery_ms),
         fault.checks.filter((check) => !check.passed).map((check) => check.name).join(', ')])]), '',
@@ -704,8 +789,28 @@ function verifyDensity(density, actual) {
   if (!isDeepStrictEqual(stock, actual.profile)) throw new Error('Expected the stock agent profile');
 }
 
+async function finalCheckpoint() {
+  if (terminalInterruption) return;
+  await cleanup();
+  if (terminalInterruption) return;
+  const prior = await snapshot();
+  await sleep(sampleMs);
+  if (terminalInterruption) return;
+  const final = await snapshot(true);
+  report.final_checkpoint = final;
+  report.final_leaks = [...leftovers(final, known, networkHistory, { runId, known }),
+    ...untrackedResources(prior, final)];
+  if (!isDeepStrictEqual(final.sqlite.quick_check, ['ok'])) report.final_leaks.push('SQLite quick_check');
+  report.final_credits = checkCredits(warmed, final);
+  if (!report.final_credits.ok) report.final_leaks.push('launch disk credit balance');
+  if (warmed && final.boot_id === warmed.boot_id) {
+    report.free_sandbox_bytes_delta = final.sandbox_fs.available_bytes - warmed.sandbox_fs.available_bytes;
+  }
+}
+
 async function main() {
   if (options['cleanup-run']) {
+    if (options['host-state']) throw new Error('--host-state requires a soak');
     await cleanup();
     return;
   }
@@ -727,6 +832,7 @@ async function main() {
     fraction_requested: fraction, fraction_actual: target / density.knee.last_pass, target, duration_ms: duration,
     clone_init: { status: 'not-run' } };
   console.log('Reliability run ' + runId + ' writing to ' + options.out);
+  let hostObserver;
   try {
     baseline = await snapshot(true);
     const canary = await create('pairing');
@@ -747,6 +853,10 @@ async function main() {
     started = performance.now();
     deadline = started + duration;
     save();
+    if (options['host-state']) {
+      observeHostState();
+      hostObserver = setInterval(observeHostState, sampleMs);
+    }
     sampling = sampleContinuously();
     const checkpoint = setInterval(() => {
       measuredMs = Math.min(duration, performance.now() - started);
@@ -756,7 +866,7 @@ async function main() {
       const tasks = [...roles.map((role, index) => lane(role, duration, index)), injectPlan(plan), cloneStress()];
       await Promise.all(tasks.map((task) => task.catch((error) => {
         stopped = true;
-        report.error ??= error.message;
+        if (!terminalInterruption) report.error ??= error.message;
       })));
     } finally {
       clearInterval(checkpoint);
@@ -768,26 +878,21 @@ async function main() {
     stopped = true;
     await sampling;
     try {
-      await cleanup();
-      const prior = await snapshot();
-      await sleep(sampleMs);
-      const final = await snapshot(true);
-      report.final_checkpoint = final;
-      report.final_leaks = [...leftovers(final, known, networkHistory, { runId, known }),
-        ...untrackedResources(prior, final)];
-      if (!isDeepStrictEqual(final.sqlite.quick_check, ['ok'])) report.final_leaks.push('SQLite quick_check');
-      report.final_credits = checkCredits(warmed, final);
-      if (!report.final_credits.ok) report.final_leaks.push('launch disk credit balance');
-      if (warmed && final.boot_id === warmed.boot_id) {
-        report.free_sandbox_bytes_delta = final.sandbox_fs.available_bytes - warmed.sandbox_fs.available_bytes;
-      }
+      if (started !== undefined) observeHostState();
+      await finalCheckpoint();
     } catch (error) {
-      report.cleanup_error = error.message;
+      if (started !== undefined) observeHostState();
+      if (!terminalInterruption) report.cleanup_error = error.message;
+    } finally {
+      clearInterval(hostObserver);
     }
+    if (started !== undefined) observeHostState();
+    await counterRefresh;
     save();
   }
   console.log(readFileSync(join(options.out, 'summary.md'), 'utf8'));
-  if (report.error || report.cleanup_error || (options.release && report.gate?.status !== 'pass')) process.exitCode = 1;
+  if (terminalInterruption || report.error || report.cleanup_error ||
+      (options.release && report.gate?.status !== 'pass')) process.exitCode = 1;
 }
 
 try {

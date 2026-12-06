@@ -43,7 +43,7 @@ Steady state excludes injection, recovery, and reconciliation windows. The all-w
 
 {{exec_tail}}
 
-## Fault matrix
+{{host_interruptions}}## Fault matrix
 
 {{faults}}
 

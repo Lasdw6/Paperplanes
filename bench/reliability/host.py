@@ -28,23 +28,28 @@ BOOT_ID = Path("/proc/sys/kernel/random/boot_id")
 FAULTS = ("kill-node", "kill-server", "kill-vmm", "restart-node", "restart-server",
           "reboot", "full-sandboxes", "near-full-sandboxes", "full-state", "sqlite-read-only",
           "host-memory-pressure", "clock-skew", "restart-pilot", "pilot-loss")
-CRASH_UNITS = ("paperplanes-node.socket", "paperplanes-node", "paperplanes-server")
+SYSTEMD_UNITS = Path("/etc/systemd/system")
+CRASH_UNITS = ("paperplanes-node.socket", "paperplanes-node.service", "paperplanes-server.service")
 CRASH_MARKER = Path("/etc/paperplanes/bench-reliability-crash")
 
 
 def crash_dropin(unit):
-    unit_name = unit if unit.endswith(".socket") else unit + ".service"
-    return Path("/etc/systemd/system") / f"{unit_name}.d" / "90-bench-reliability-crash.conf"
+    return SYSTEMD_UNITS / f"{unit}.d" / "90-bench-reliability-crash.conf"
+
+
+def clear_crash_guard(paths):
+    for path in paths:
+        path.unlink(missing_ok=True)
+    if paths:
+        command("systemctl", "daemon-reload")
+        command("systemctl", "--no-block", "start", *CRASH_UNITS)
+    CRASH_MARKER.unlink()
 
 
 def restore_crash(run_id):
     if not CRASH_MARKER.exists() or CRASH_MARKER.read_text() != run_id:
         raise RuntimeError("No crash guard belongs to this run")
-    for unit in CRASH_UNITS:
-        crash_dropin(unit).unlink(missing_ok=True)
-    CRASH_MARKER.unlink()
-    command("systemctl", "daemon-reload")
-    command("systemctl", "--no-block", "start", *CRASH_UNITS)
+    clear_crash_guard([crash_dropin(unit) for unit in CRASH_UNITS])
     return {"restored": True}
 
 
@@ -56,16 +61,20 @@ def arm_crash(run_id):
     paths = [crash_dropin(unit) for unit in CRASH_UNITS]
     if any(path.exists() for path in paths):
         raise RuntimeError("Crash drop-ins already exist")
-    with CRASH_MARKER.open("x") as marker:
-        marker.write(run_id)
+    boot = BOOT_ID.read_text().strip()
+    marker = CRASH_MARKER.open("x")
+    created = []
     try:
+        with marker:
+            marker.write(run_id)
         for path in paths:
             path.parent.mkdir(exist_ok=True)
             with path.open("x") as dropin:
+                created.append(path)
                 dropin.write(f"[Unit]\nConditionPathExists=!{CRASH_MARKER}\n")
         command("systemctl", "daemon-reload")
         for path in [CRASH_MARKER, CRASH_MARKER.parent, *paths,
-                     *(path.parent for path in paths), Path("/etc/systemd/system")]:
+                     *(path.parent for path in paths), SYSTEMD_UNITS]:
             fd = os.open(path, os.O_RDONLY)
             try:
                 os.fsync(fd)
@@ -73,10 +82,14 @@ def arm_crash(run_id):
                 os.close(fd)
         # The delay lets SSH return the old boot ID before the reset. Existing
         # runtime units stay active and only the crash guard is flushed to disk.
+        reset_at = time.time_ns() // 1_000_000 + 3000
         command("systemd-run", "--on-active=3s", "/bin/sh", "-c", "echo b > /proc/sysrq-trigger")
-        return {"old_boot_id": BOOT_ID.read_text().strip()}
-    except BaseException:
-        restore_crash(run_id)
+        return {"old_boot_id": boot, "reset_scheduled_unix_ms": reset_at}
+    except BaseException as error:
+        try:
+            clear_crash_guard(created)
+        except (OSError, RuntimeError, subprocess.SubprocessError) as cleanup:
+            raise RuntimeError(f"{error}; crash guard rollback failed: {cleanup}") from error
         raise
 
 
@@ -434,8 +447,10 @@ def inject(args, storage):
             os.close(fd)
         return {"victim": id, "instance_id": instance, "pid": pid}
     if name == "reboot":
+        boot = BOOT_ID.read_text().strip()
+        reset_at = time.time_ns() // 1_000_000 + 2000
         command("systemd-run", "--on-active=2s", "systemctl", "reboot")
-        return {"old_boot_id": BOOT_ID.read_text().strip()}
+        return {"old_boot_id": boot, "reset_scheduled_unix_ms": reset_at}
     if name in ("full-sandboxes", "full-state"):
         return fill_disk(storage if name == "full-sandboxes" else STATE, args.hold)
     if name == "near-full-sandboxes":

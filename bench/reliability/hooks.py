@@ -11,6 +11,7 @@ import secrets
 import shlex
 import signal
 import subprocess
+import sys
 import threading
 import time
 
@@ -104,15 +105,16 @@ def crash(config, context):
     if not context["markers"] or call(host_script, "boot-id")["boot_id"] != context["boot_id"]:
         raise RuntimeError("Crash needs local durable markers and a matching host boot ID")
     run_id = context["run_id"]
+    armed = {}
     try:
-        boot = call(host_script, "crash-arm", run_id)["old_boot_id"]
+        armed = call(host_script, "crash-arm", run_id)
     except subprocess.TimeoutExpired:
         # SSH may lose the acknowledgement when the host resets.
-        boot = context["boot_id"]
+        pass
     except subprocess.CalledProcessError as error:
         if error.returncode != 255:
             raise RuntimeError(f"Crash guard or injection failed: {error.stderr.strip()}") from error
-        boot = context["boot_id"]
+    boot = armed.get("old_boot_id", context["boot_id"])
     try:
         end = time.monotonic() + 145
         while time.monotonic() < end:
@@ -125,9 +127,16 @@ def crash(config, context):
             time.sleep(2)
         else:
             raise RuntimeError("Host did not return with a different boot ID after crash injection")
-        return call(disk_check, "/dev/stdin", input_text=json.dumps(context), timeout=90)
+        result = call(disk_check, "/dev/stdin", input_text=json.dumps(context), timeout=90)
     finally:
-        call(host_script, "crash-restore", run_id)
+        original = sys.exception()
+        try:
+            call(host_script, "crash-restore", run_id)
+        except Exception as cleanup:
+            if original is None:
+                raise
+            original.add_note(f"Crash guard restore failed: {cleanup}")
+    return {**result, **armed, "host_ready_unix_ms": now()}
 
 
 def interrupted(signum, _frame):

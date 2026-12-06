@@ -22,7 +22,7 @@ test('published report requires the measured tag, full suite evidence and a rele
   const lease = { run_id: 'test-only-lease', trials: 1, attempts: 1, success: 1, success_rate: 1,
     results: [{ outcome: 'ok' }] };
   const metadata = { runtime, pilot, evidence: { soak: 'https://example.com/soak', lease: 'https://example.com/lease' } };
-  function render(folder, data, component = 'runtime', measurement = soak, repeat, availability) {
+  function render(folder, data, component = 'runtime', measurement = soak, repeat, availability, interrupted) {
     for (const [file, value] of [['soak.json', measurement], ['lease.json', lease], ['meta.json', data]]) {
       writeFileSync(join(dir, file), JSON.stringify(value));
     }
@@ -39,6 +39,11 @@ test('published report requires the measured tag, full suite evidence and a rele
       const file = join(dir, 'availability.json');
       writeFileSync(file, JSON.stringify(availability));
       extra.push('--availability', file);
+    }
+    if (interrupted) {
+      const file = join(dir, 'interrupted.json');
+      writeFileSync(file, JSON.stringify(interrupted));
+      extra.push('--interrupted-soak', file);
     }
     execFileSync(process.execPath, [script, '--component', component, '--version', version,
       '--soak', join(dir, 'soak.json'), '--lease', join(dir, 'lease.json'), '--metadata', join(dir, 'meta.json'),
@@ -63,6 +68,20 @@ test('published report requires the measured tag, full suite evidence and a rele
   assert.match(retried, /paperplanes-reliability runtime v0.1.0-alpha.11 accepted/);
   assert.match(retried, /crash-host.*fail/);
   assert.match(retried, /crash-host.*pass · repeat test-repeat/);
+
+  const interrupted = { ...soak, run_id: 'test-interrupted', gate: { status: 'interrupted' },
+    host_interruptions: [{ cause: 'spot-reclaim', terminal: true, started_unix_ms: 1_000,
+      last_host_sample_unix_ms: 900, notice_status: 'observed', affected_operations: { delete: 2, 'host-sample': 1 } }] };
+  const partial = render('interrupted', metadata, 'runtime', interrupted);
+  assert.match(partial, /paperplanes-reliability runtime v0.1.0-alpha.11 pending/);
+  assert.match(partial, /## Host interruptions \(1\)/);
+  assert.match(partial, /test-interrupted \| spot-reclaim \| 1970-01-01T00:00:01\.000Z .*observed \| delete 2, host-sample 1/);
+  const withPrior = render('with-prior', metadata, 'runtime', { ...soak, host_interruptions: [
+    { cause: 'crash-host', started_unix_ms: 2_000, recovered_unix_ms: 3_000 },
+  ] }, undefined, undefined, interrupted);
+  assert.match(withPrior, /paperplanes-reliability runtime v0.1.0-alpha.11 accepted/);
+  assert.match(withPrior, /## Host interruptions \(2\)/);
+  assert.match(withPrior, /test-only \| crash-host .*1970-01-01T00:00:03\.000Z/);
 
   const availability = { month: '2026-11', good_minutes: 43157, failed_minutes: 40, unobserved_minutes: 3,
     evidence_url: 'https://example.com/fleet', hosts: [

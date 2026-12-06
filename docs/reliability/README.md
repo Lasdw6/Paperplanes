@@ -66,6 +66,8 @@ The generator uses [the report template](template.md) and reads the Pilot report
 
 Pass `--fault-retry report.json` for each repeat on the same host and runtime build. The report displays both observations and keeps the steady-state SLIs from the original soak.
 
+Pass `--interrupted-soak report.json` for each prior soak ended by verified host loss on the same runtime build. Link its raw evidence in the release metadata. The report includes those host interruptions alongside any reboot in the primary soak. A terminally interrupted primary soak leaves release evidence pending.
+
 | Key | Value |
 | --- | --- |
 | `runtime` | `version`, source `commit`, `binary_sha256` of the installed runtime, `artifact_sha256` of the release `paperplanes` asset, and `guest_image_sha256` of the installed image |

@@ -46,9 +46,26 @@ A lane holds at most one acknowledged sandbox. About 60% of lanes churn CI-style
 node bench/reliability/run.mjs --cleanup-run "$RUN_ID" --approve-delete-created
 ~~~
 
+### Record verified host loss
+
+Pass `--host-state FILE` to accept a terminal host-state update from an independent observer on the runner. Start with a fresh path. Once the provider or the host control channel verifies the instance was lost, atomically rename a JSON file into place using the run UUID printed by the harness.
+
+~~~json
+{
+  "run_id": "<soak run UUID>",
+  "cause": "spot-reclaim",
+  "interrupted_unix_ms": 1780000000000,
+  "notice_status": "observed"
+}
+~~~
+
+Use the effective interruption time in Unix milliseconds, with synchronized clocks. The supported causes are `spot-reclaim`, `backstop-termination`, `host-terminated`, and `host-stopped`. The optional notice status is `observed`, `not-observed`, or `unknown` (the default). A notice by itself leaves the run active. So do SSH failures and runtime API errors while the observer has supplied no terminal state. An invalid update stops the run with a host-state error.
+
+On verified terminal loss, the runner checkpoints the measured window through the interruption, stops sampling and issuing requests, and marks final cleanup evidence unavailable. The report records the cause, time, last live host sample when available, notice status, and affected operations. Raw events retain the observed request outcomes. Preserve the interrupted attempt and use On-Demand capacity for the replacement release run when quota permits.
+
 ## SLIs and initial targets
 
-Use the all-run and steady-state windows. The steady-state calculation excludes scheduled fault, recovery and reconciliation windows. Attribute attempts that overlap a fault window to that fault, including requests already in flight when injection starts. Fault behavior is evaluated separately. API counters count individual HTTP attempts.
+Use the all-run and steady-state windows. The steady-state calculation excludes scheduled fault, recovery and reconciliation windows. Attribute attempts that overlap a fault window to that fault, including requests already in flight when injection starts. Both SLI windows exclude failed attempts that overlap a verified host reboot or terminal interruption, and observations after terminal loss. The host interruption counts retain those observations, while the reboot fault still measures recovery and integrity. API counters count individual HTTP attempts.
 
 | SLI | Formula and collection | Initial target |
 | --- | --- | --- |
