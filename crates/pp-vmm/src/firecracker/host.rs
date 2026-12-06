@@ -873,7 +873,7 @@ mod tests {
         let data = tempfile::tempdir_in("/var/tmp").unwrap();
         let device = match volume_device(data.path()) {
             Ok(device) => device,
-            Err(error) if error.to_string().ends_with(STACKED_BLOCK_DEVICE) => {
+            Err(error) if error.to_string().contains(STACKED_BLOCK_DEVICE) => {
                 eprintln!("skipping physical IOPS test: {error}");
                 return;
             }

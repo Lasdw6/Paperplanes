@@ -201,6 +201,7 @@
     {"managed_endpoint": "zone", "actions": ["route53:CreateHostedZone"], "resource": "*", "context": {"route53:VPCs": "VPCId={vpc_id},VPCRegion=us-west-1"}, "allowed": false},
     {"managed_endpoint": "zone", "actions": ["route53:CreateHostedZone"], "resource": "*", "allowed": false},
     {"managed_endpoint": "zone", "actions": ["route53:ChangeTagsForResource"], "resource": "{zone}"},
+    {"managed_endpoint": "zone", "phase": "bootstrap", "actions": ["route53:ChangeTagsForResource"], "resource": "arn:aws:route53:::hostedzone/ZUNRELATED", "allowed": true, "description": "Bootstrap tagging permits hostedzone/* until AWS assigns the zone ID."},
     {"managed_endpoint": "zone", "phase": "provision", "actions": ["route53:CreateHostedZone"], "resource": "*", "context": {"route53:VPCs": "VPCId={vpc_id},VPCRegion={region}"}},
     {"managed_endpoint": "zone", "phase": "provision", "actions": ["route53:CreateHostedZone"], "resource": "*", "context": {"route53:VPCs": "VPCId=vpc-0fedcba9876543210,VPCRegion={region}"}, "allowed": false},
     {"managed_endpoint": "zone", "phase": "provision", "actions": ["route53:ChangeTagsForResource"], "resource": "{zone}"},
