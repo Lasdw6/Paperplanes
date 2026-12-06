@@ -107,7 +107,12 @@ impl AppState {
 
     async fn guest(self, id: Uuid, request: GuestRequest) -> Result<Reply, HttpError> {
         let admission = matches!(&request, GuestRequest::Exec { .. }).then(Instant::now);
-        let permit = self.guests.acquire(id).map_err(RuntimeError::from)?;
+        let permit = self
+            .guests
+            .acquire(id, None)
+            .await
+            .map_err(RuntimeError::from)?;
+        let deadline_us = permit.deadline_us;
         let queued = admission.map(|_| Instant::now());
         self.run(move |runtime| {
             let _permit = permit;
@@ -116,7 +121,7 @@ impl AppState {
                 record_exec_phase(id, "exec_guest_slot", queued.duration_since(started));
                 record_exec_phase(id, "exec_worker_wait", worker_wait);
             }
-            runtime.guest(id, request, admission)
+            runtime.guest(id, request, admission, Some(deadline_us))
         })
         .await
     }
@@ -315,7 +320,7 @@ fn runtime_state(
     let create_queue_limit = max_sandboxes.get().min(MAX_QUEUED_CREATES) as usize;
     let state = AppState {
         runtime: Arc::new(Runtime::new(store, profiles, node, max_sandboxes)?),
-        guests: Arc::new(GuestSlots::default()),
+        guests: Arc::new(GuestSlots::new("api")),
         mutations: Arc::new(Semaphore::new(CREATE_WORKERS as usize)),
         deletes: Arc::new(Semaphore::new(DELETE_WORKERS)),
         create_queue: Arc::new(Semaphore::new(create_queue_limit)),

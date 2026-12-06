@@ -185,10 +185,11 @@ fn resume_sandbox() {}
         (status = 401, description = "Bearer token required", body = ErrorEnvelope),
         (status = 403, description = "Operate token scope required", body = ErrorEnvelope),
         (status = 404, description = "Sandbox not found", body = ErrorEnvelope),
-        (status = 409, description = "Sandbox is protected or paused", body = ErrorEnvelope),
+        (status = 409, description = "Sandbox is protected, paused, or already has a guest operation", body = ErrorEnvelope),
         (status = 501, description = "Guest commands unavailable on this driver", body = ErrorEnvelope),
         (status = 410, description = "Sandbox VM exited", body = ErrorEnvelope),
-        (status = 503, description = "Runtime state storage is unavailable", body = ErrorEnvelope),
+        (status = 429, description = "Guest operation queue is full", body = ErrorEnvelope, headers(("Retry-After" = u32, description = "Retry delay in seconds"))),
+        (status = 503, description = "Runtime state storage is unavailable or the guest worker wait expired", body = ErrorEnvelope, headers(("Retry-After" = Option<u32>, description = "Retry delay in seconds after an expired guest wait"))),
         (status = 500, description = "Internal error", body = ErrorEnvelope)
     )
 )]
@@ -208,10 +209,11 @@ fn exec() {}
         (status = 401, description = "Bearer token required", body = ErrorEnvelope),
         (status = 403, description = "Operate token scope required", body = ErrorEnvelope),
         (status = 404, description = "Sandbox or guest file not found", body = ErrorEnvelope),
-        (status = 409, description = "Sandbox is protected or paused", body = ErrorEnvelope),
+        (status = 409, description = "Sandbox is protected, paused, or already has a guest operation", body = ErrorEnvelope),
         (status = 501, description = "Guest files unavailable on this driver", body = ErrorEnvelope),
         (status = 410, description = "Sandbox VM exited", body = ErrorEnvelope),
-        (status = 503, description = "Runtime state storage is unavailable", body = ErrorEnvelope),
+        (status = 429, description = "Guest operation queue is full", body = ErrorEnvelope, headers(("Retry-After" = u32, description = "Retry delay in seconds"))),
+        (status = 503, description = "Runtime state storage is unavailable or the guest worker wait expired", body = ErrorEnvelope, headers(("Retry-After" = Option<u32>, description = "Retry delay in seconds after an expired guest wait"))),
         (status = 500, description = "Internal error", body = ErrorEnvelope)
     )
 )]
@@ -232,10 +234,11 @@ fn read_file() {}
         (status = 401, description = "Bearer token required", body = ErrorEnvelope),
         (status = 403, description = "Operate token scope required", body = ErrorEnvelope),
         (status = 404, description = "Sandbox not found", body = ErrorEnvelope),
-        (status = 409, description = "Sandbox is protected or paused", body = ErrorEnvelope),
+        (status = 409, description = "Sandbox is protected, paused, or already has a guest operation", body = ErrorEnvelope),
         (status = 501, description = "Guest files unavailable on this driver", body = ErrorEnvelope),
         (status = 410, description = "Sandbox VM exited", body = ErrorEnvelope),
-        (status = 503, description = "Runtime state storage is unavailable", body = ErrorEnvelope),
+        (status = 429, description = "Guest operation queue is full", body = ErrorEnvelope, headers(("Retry-After" = u32, description = "Retry delay in seconds"))),
+        (status = 503, description = "Runtime state storage is unavailable or the guest worker wait expired", body = ErrorEnvelope, headers(("Retry-After" = Option<u32>, description = "Retry delay in seconds after an expired guest wait"))),
         (status = 500, description = "Internal error", body = ErrorEnvelope)
     )
 )]

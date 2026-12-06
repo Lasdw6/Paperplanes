@@ -865,6 +865,7 @@ impl Runtime {
         id: Uuid,
         request: Request,
         admission: Option<Instant>,
+        queue_deadline_us: Option<u64>,
     ) -> Result<Reply, RuntimeError> {
         let lookup = admission.map(|_| Instant::now());
         let sandbox = if self.has_hosted() {
@@ -889,15 +890,20 @@ impl Runtime {
         if let Some(started) = admission {
             record_exec_phase(id, "exec_admit", started.elapsed());
         }
-        self.authorized_guest(id, request)
+        self.authorized_guest(id, request, queue_deadline_us)
     }
 
     pub(crate) fn authorized_guest(
         &self,
         id: Uuid,
         request: Request,
+        queue_deadline_us: Option<u64>,
     ) -> Result<Reply, RuntimeError> {
-        match self.call_live_vm(NodeRequest::Guest { id, request })? {
+        match self.call_live_vm(NodeRequest::Guest {
+            id,
+            request,
+            queue_deadline_us,
+        })? {
             NodeReply::Guest(Reply::NotFound) => {
                 Err(RuntimeError::NotFound("guest file not found"))
             }
@@ -1128,7 +1134,7 @@ mod tests {
             let (finished, result) = std::sync::mpsc::channel();
             let runtime = &runtime;
             scope.spawn(move || {
-                let reply = runtime.guest(sandbox.id, Request::Health, None);
+                let reply = runtime.guest(sandbox.id, Request::Health, None, None);
                 let _ = finished.send(reply);
             });
             let reply = result.recv_timeout(Duration::from_secs(2));
@@ -1242,7 +1248,7 @@ mod tests {
                 )
                 .unwrap(),
             ),
-            guests: Arc::new(GuestSlots::default()),
+            guests: Arc::new(GuestSlots::new("api")),
             mutations: Arc::new(Semaphore::new(1)),
             deletes: Arc::new(Semaphore::new(1)),
             create_queue: Arc::new(Semaphore::new(2)),
@@ -1395,7 +1401,7 @@ mod tests {
         ));
         let state = AppState {
             runtime: Arc::clone(&runtime),
-            guests: Arc::new(GuestSlots::default()),
+            guests: Arc::new(GuestSlots::new("api")),
             mutations: Arc::new(Semaphore::new(1)),
             deletes: Arc::new(Semaphore::new(1)),
             create_queue: Arc::new(Semaphore::new(2)),

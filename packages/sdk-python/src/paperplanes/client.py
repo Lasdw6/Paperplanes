@@ -293,7 +293,9 @@ class RuntimeSandbox:
         return f"/data/v1/sandboxes/{self.binding.sandbox_id}/{route}"
 
     def renew(self) -> None:
-        deadline = time.monotonic() + 30
+        self._renew(time.monotonic() + 30)
+
+    def _renew(self, deadline: float) -> None:
         body = json_bytes({"grant_id": self.binding.grant_id})
         headers = {"Content-Type": "application/json"}
         response = self._transport.request("POST", self._path("session-challenges"), deadline, headers, body)
@@ -318,22 +320,34 @@ class RuntimeSandbox:
     def _request(self, method: str, route: str, expected: int, *, path: str | None = None,
                  body: bytes | None = None, content_type: str | None = None, guest_seconds: float = 0) -> Response:
         deadline = time.monotonic() + guest_seconds + 60
-        if not self._token or self._token.expires <= time.time() + max(5, guest_seconds):
-            self.renew()
-        token = self._token.token
         endpoint = self._path(route)
         target = endpoint if path is None else endpoint + "?" + urlencode({"path": path})
-        headers = {"Authorization": f"DPoP {token}"}
-        if content_type is not None:
-            headers["Content-Type"] = content_type
+        retries = 0
+        while True:
+            if not self._token or self._token.expires <= time.time() + max(5, guest_seconds):
+                self._renew(min(deadline, time.monotonic() + 30))
+            token = self._token.token
+            headers = {"Authorization": f"DPoP {token}"}
+            if content_type is not None:
+                headers["Content-Type"] = content_type
 
-        def send(nonce):
-            headers["DPoP"] = self.binding.key.proof(method, self.binding.origin + endpoint, token=token, nonce=nonce)
-            return self._transport.request(method, target, deadline, headers, body)
+            def send(nonce):
+                headers["DPoP"] = self.binding.key.proof(method, self.binding.origin + endpoint, token=token, nonce=nonce)
+                return self._transport.request(method, target, deadline, headers, body)
 
-        response = with_nonce(send)
-        response.expect(expected)
-        return response
+            response = with_nonce(send)
+            if response.status == expected:
+                return response
+            error = response.error()
+            retry_after = response.headers.get("retry-after")
+            if ((response.status, error.code) not in {(429, "guest_queue_full"), (503, "guest_queue_timeout")}
+                    or retries >= 3 or not matches(r"[0-9]+", retry_after)):
+                raise error
+            wait = float(retry_after)
+            if time.monotonic() + wait >= deadline:
+                raise error
+            retries += 1
+            time.sleep(wait)
 
     def exec(self, argv: list[str], *, timeout_ms: int = 30_000) -> dict:
         if not isinstance(argv, list) or not argv or not all(isinstance(arg, str) for arg in argv):

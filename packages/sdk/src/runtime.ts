@@ -1,4 +1,5 @@
 import { addAbortListener } from 'node:events';
+import { setTimeout as delay } from 'node:timers/promises';
 import type { Response } from 'undici';
 import { DpopKey } from './dpop.js';
 import { Transport } from './transport.js';
@@ -22,6 +23,7 @@ const DEFAULT_GUEST_EXEC_MS = 30_000;
 const MAX_GUEST_EXEC_MS = 300_000;
 const RENEWAL_BUDGET_MS = 30_000;
 const RESPONSE_BUDGET_MS = 30_000;
+const GUEST_QUEUE_RETRIES = 3;
 export const MAX_RUNTIME_EXEC_BUDGET_MS = MAX_GUEST_EXEC_MS + RENEWAL_BUDGET_MS + RESPONSE_BUDGET_MS;
 
 type Token = { value: string; expires: number; renewAt: number };
@@ -154,16 +156,19 @@ export class RuntimeSandbox {
     method: string, route: string, path: string | undefined, body: string | Buffer | undefined,
     contentType: string | undefined, options?: RequestOptions, guestTimeoutMs = 0,
   ): Promise<Response> {
-    const deadline = AbortSignal.timeout(guestTimeoutMs + RENEWAL_BUDGET_MS + RESPONSE_BUDGET_MS);
+    const budget = guestTimeoutMs + RENEWAL_BUDGET_MS + RESPONSE_BUDGET_MS;
+    const expires = performance.now() + budget;
+    const deadline = AbortSignal.timeout(budget);
     const signal = options?.signal ? AbortSignal.any([deadline, options.signal]) : deadline;
     signal.throwIfAborted();
-    const now = Date.now();
-    const token = this.#token && now < this.#token.renewAt && now + guestTimeoutMs <= this.#token.expires
-      ? this.#token : await this.#renew(signal);
     const url = this.#url(route);
     if (path !== undefined) url.searchParams.set('path', path);
     let nonce: string | undefined;
+    let retries = 0;
     for (;;) {
+      const now = Date.now();
+      const token = this.#token && now < this.#token.renewAt && now + guestTimeoutMs <= this.#token.expires
+        ? this.#token : await this.#renew(signal);
       const response = await this.#transport.send(url, {
         method, body, signal,
         headers: {
@@ -174,6 +179,15 @@ export class RuntimeSandbox {
       });
       if (response.ok) return response;
       const error = await this.#transport.error(response, [token.value]);
+      const wait = error.options.retryAfterMs;
+      const queueRejection = (response.status === 429 && error.code === 'guest_queue_full')
+        || (response.status === 503 && error.code === 'guest_queue_timeout');
+      if (queueRejection && wait !== undefined && retries < GUEST_QUEUE_RETRIES && performance.now() + wait < expires) {
+        retries++;
+        await delay(wait, undefined, { signal });
+        nonce = undefined;
+        continue;
+      }
       const challenge = response.headers.get('dpop-nonce');
       if (response.status !== 401 || error.code !== 'use_dpop_nonce' || !challenge || nonce !== undefined) throw error;
       nonce = challenge;

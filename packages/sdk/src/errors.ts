@@ -9,6 +9,7 @@ export const CONTROL_ERROR_CODES = [
 export const DATA_ERROR_CODES = [
   'invalid_request', 'invalid_token', 'invalid_dpop_proof', 'use_dpop_nonce',
   'insufficient_scope', 'grant_revoked', 'not_found', 'lease_expired', 'result_unavailable',
+  'guest_busy', 'guest_queue_full', 'guest_queue_timeout',
 ] as const;
 
 export type ControlErrorCode = typeof CONTROL_ERROR_CODES[number];
@@ -45,6 +46,9 @@ const messages: Record<ControlErrorCode | DataErrorCode | 'unexpected_response',
   grant_revoked: 'The runtime revoked the continuation grant',
   lease_expired: 'The sandbox lease has expired',
   result_unavailable: 'The runtime could not return a guest result',
+  guest_busy: 'The sandbox already has a guest operation',
+  guest_queue_full: 'The guest operation queue is full',
+  guest_queue_timeout: 'The guest operation worker wait expired',
   unexpected_response: 'Paperplanes returned an unexpected error response',
 };
 

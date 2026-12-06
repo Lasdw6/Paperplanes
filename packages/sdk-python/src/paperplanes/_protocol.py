@@ -26,7 +26,7 @@ _ERROR_CODES = {
     "internal_error", "service_unavailable", "deadline_exceeded", "invalid_dpop_proof",
     "use_dpop_nonce", "create_no_effect", "capacity_exhausted", "no_eligible_host", "host_unreachable",
     "account_quota_exceeded", "invalid_token", "insufficient_scope", "grant_revoked", "lease_expired",
-    "result_unavailable",
+    "result_unavailable", "guest_busy", "guest_queue_full", "guest_queue_timeout",
 }
 
 

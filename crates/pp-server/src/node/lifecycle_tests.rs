@@ -288,6 +288,103 @@ async fn host_capacity_resource_reaches_the_create_response() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn http_guest_burst_preserves_fifo_and_rejects_only_before_dispatch() {
+    use crate::guest_slots::GuestSlots;
+    use axum::{
+        body::{Body, to_bytes},
+        http::{Request, header},
+    };
+    use tower::ServiceExt;
+
+    let artifacts = tempfile::tempdir().unwrap();
+    let execs = Arc::new(AtomicUsize::new(0));
+    let mut fixture = TestVmm::new(artifacts.path().to_owned());
+    fixture.execs = Some(execs.clone());
+    let (address, node) = serve_fixture(fixture).await;
+    let mut state = spawn_blocking(move || {
+        crate::runtime_state(
+            Store::in_memory("guest-burst").unwrap(),
+            &pp_profile::built_in_profiles().unwrap(),
+            Some(client(address)),
+            NonZeroU32::new(4).unwrap(),
+        )
+        .unwrap()
+    })
+    .await
+    .unwrap();
+    state.guests = Arc::new(GuestSlots::with_limits(
+        "test",
+        1,
+        2,
+        Duration::from_millis(500),
+    ));
+    let app = crate::v0_router(state.clone(), RuntimeToken::new(TOKEN).unwrap());
+    let request = |route: &str, body: &'static str| {
+        Request::post(route)
+            .header(header::AUTHORIZATION, format!("Bearer {TOKEN}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body))
+            .unwrap()
+    };
+    let exec = |id| request(&format!("/v0/sandboxes/{id}/exec"), r#"{"argv":["true"]}"#);
+
+    let mut ids = Vec::new();
+    for _ in 0..4 {
+        let response = app
+            .clone()
+            .oneshot(request("/v0/sandboxes", r#"{"profile_id":"agent"}"#))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let body = to_bytes(response.into_body(), 4096).await.unwrap();
+        ids.push(serde_json::from_slice::<Sandbox>(&body).unwrap().id);
+    }
+
+    let worker = state.guests.acquire(ids[0], None).await.unwrap();
+    let first = app.clone().oneshot(exec(ids[1]));
+    let second = app.clone().oneshot(exec(ids[2]));
+    tokio::pin!(first, second);
+    std::future::poll_fn(|cx| {
+        assert!(first.as_mut().poll(cx).is_pending());
+        assert!(second.as_mut().poll(cx).is_pending());
+        std::task::Poll::Ready(())
+    })
+    .await;
+    assert_eq!(state.guests.queued(), 2);
+
+    let same = app.clone().oneshot(exec(ids[2])).await.unwrap();
+    assert_eq!(same.status(), StatusCode::CONFLICT);
+    assert!(!same.headers().contains_key(header::RETRY_AFTER));
+    let full = app.clone().oneshot(exec(ids[3])).await.unwrap();
+    assert_eq!(full.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(full.headers()[header::RETRY_AFTER], "2");
+    assert_eq!(execs.load(Ordering::Relaxed), 0);
+
+    drop(worker);
+    std::future::poll_fn(|cx| {
+        assert!(second.as_mut().poll(cx).is_pending());
+        std::task::Poll::Ready(())
+    })
+    .await;
+    assert_eq!(first.await.unwrap().status(), StatusCode::OK);
+    assert_eq!(second.await.unwrap().status(), StatusCode::OK);
+
+    let worker = state.guests.acquire(ids[0], None).await.unwrap();
+    let expired = app.clone().oneshot(exec(ids[3])).await.unwrap();
+    assert_eq!(expired.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(expired.headers()[header::RETRY_AFTER], "2");
+    assert_eq!(execs.load(Ordering::Relaxed), 2);
+    assert_eq!(state.guests.queued(), 0);
+    drop(worker);
+    assert_eq!(
+        app.oneshot(exec(ids[3])).await.unwrap().status(),
+        StatusCode::OK
+    );
+    assert_eq!(execs.load(Ordering::Relaxed), 3);
+    node.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn concurrent_create_and_exec_retries_execute_one_command() {
     use axum::{
         body::{Body, to_bytes},

@@ -123,7 +123,7 @@ impl IntoResponse for HostedFailure {
             self.1,
             "lifecycle_busy" | "create_queue_full" | "create_queue_timeout"
         ) {
-            http_error::set_lifecycle_retry_after(&mut response);
+            http_error::set_retry_after(&mut response);
         }
         response
     }

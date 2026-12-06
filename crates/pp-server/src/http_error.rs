@@ -8,12 +8,12 @@ use pp_api::{ApiError, CapacityDetails, ErrorCode, ErrorEnvelope};
 use pp_vmm::VmmError;
 use std::fmt::Display;
 
-const LIFECYCLE_RETRY_AFTER_SECONDS: &str = "2";
+const RETRY_AFTER_SECONDS: &str = "2";
 
-pub(crate) fn set_lifecycle_retry_after(response: &mut Response) {
+pub(crate) fn set_retry_after(response: &mut Response) {
     response.headers_mut().insert(
         header::RETRY_AFTER,
-        header::HeaderValue::from_static(LIFECYCLE_RETRY_AFTER_SECONDS),
+        header::HeaderValue::from_static(RETRY_AFTER_SECONDS),
     );
 }
 
@@ -116,7 +116,17 @@ impl From<RuntimeError> for HttpError {
             RuntimeError::Driver(VmmError::GuestBusy) => Self::new(
                 StatusCode::CONFLICT,
                 ErrorCode::Conflict,
-                "sandbox already has an active guest operation or guest workers are busy",
+                "sandbox already has a guest operation",
+            ),
+            RuntimeError::Driver(VmmError::GuestQueueFull) => Self::new(
+                StatusCode::TOO_MANY_REQUESTS,
+                ErrorCode::GuestQueueFull,
+                "guest operation queue is full",
+            ),
+            RuntimeError::Driver(VmmError::GuestQueueTimeout) => Self::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                ErrorCode::GuestQueueTimeout,
+                "guest operation worker wait expired",
             ),
             error => Self::internal(error),
         }
@@ -128,7 +138,11 @@ impl IntoResponse for HttpError {
         let status = self.status;
         let retry = matches!(
             self.code,
-            ErrorCode::LifecycleBusy | ErrorCode::CreateQueueFull | ErrorCode::CreateQueueTimeout
+            ErrorCode::LifecycleBusy
+                | ErrorCode::CreateQueueFull
+                | ErrorCode::CreateQueueTimeout
+                | ErrorCode::GuestQueueFull
+                | ErrorCode::GuestQueueTimeout
         );
         let body = ErrorEnvelope {
             error: self.api_error(),
@@ -140,7 +154,7 @@ impl IntoResponse for HttpError {
                 .insert(header::WWW_AUTHENTICATE, "Bearer".parse().unwrap());
         }
         if retry {
-            set_lifecycle_retry_after(&mut response);
+            set_retry_after(&mut response);
         }
         response
     }
