@@ -3,6 +3,23 @@
 [compatibility.json](compatibility.json) is the runtime-owned input for a
 deterministic migration generator. Pin it to a reviewed runtime revision.
 
+## Version compatibility
+
+The [JSON Schema](schema.json) defines the v1 fixture. Changes within v1 are
+additive only. Producers may add optional fields, operation IDs, and mapping
+rows whose identifiers do not collide with published rows. Consumers should
+ignore unknown optional fields and report unknown operations or mapping rows for
+review. Existing fields, IDs, accepted values, units, and translation semantics
+remain stable within v1.
+
+Removing or renaming a published field or identifier, changing its type, making
+an optional field required, or changing the meaning of an existing mapping,
+status or unit requires v2. Publish breaking changes in a new version directory
+with `schema_version: 2` so v1 consumers can stay pinned. CI validates the fixture
+against its schema with `python contracts/sdk-migration/v1/validate.py`.
+
+## Consume the fixture
+
 - Select a row by `provider`, `language`, imported `package` and, for Daytona,
   `api`. `source_sdk_version` pins the reference SDK release. Symbols describe
   resolved APIs, so an import alias is eligible only when its binding is known.

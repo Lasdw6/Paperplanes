@@ -58,6 +58,12 @@ new logical create. `PaperplanesError.code` and `.status` provide bounded
 diagnostics. On `revision_mismatch`, read the current lease and strong ETag
 before deciding whether to retry the change.
 
+The SDK retries a create POST once after a connection failure, reusing its
+idempotency key, body and signer. Operation polling honors numeric `Retry-After`
+seconds with the TypeScript SDK's 2,147,483,647 ms timer cap. A missing or
+invalid value waits one second. If the wait would reach the operation deadline,
+the client raises `deadline_exceeded` without polling early.
+
 The client refreshes direct credentials against the runtime. To continue after
 a restart, restore the original `RuntimeBinding` and P-256 key from a credential
 store and pass the binding to `client.open_runtime(binding)`. This renews

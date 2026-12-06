@@ -12,6 +12,10 @@ from ._protocol import (
 )
 
 
+_IDEMPOTENCY_KEY = r"[!-~]{1,128}"
+_MAX_RETRY_DELAY_SECONDS = 2_147_483_647 / 1000
+
+
 @dataclass(frozen=True, repr=False)
 class RuntimeBinding:
     sandbox_id: str
@@ -34,7 +38,7 @@ class CreateHandle:
 class CreateRecoveryError(PaperplanesError):
     def __init__(self, handle: CreateHandle, error: PaperplanesError):
         self.handle = handle
-        super().__init__(error.code, status=error.status)
+        super().__init__(error.code, status=error.status, transport=error.transport)
 
 
 @dataclass(frozen=True)
@@ -80,10 +84,11 @@ def _pending(response: Response) -> str:
 
 def _wait(response: Response, deadline: float) -> None:
     retry = response.headers.get("retry-after", "1")
-    seconds = min(10, int(retry)) if matches(r"[0-9]{1,5}", retry) else 1
+    seconds = min(float(retry), _MAX_RETRY_DELAY_SECONDS) if matches(r"[0-9]+", retry) else 1
     if time.monotonic() + seconds >= deadline:
         raise PaperplanesError("deadline_exceeded")
-    time.sleep(max(0.05, seconds))
+    if seconds:
+        time.sleep(seconds)
 
 
 class PaperplanesClient:
@@ -146,7 +151,7 @@ class PaperplanesClient:
                        key: DpopKey | None = None) -> CreateHandle:
         if not self._account:
             raise ValueError("Create requires an account API key with an account locator")
-        if not matches(IDENTIFIER, idempotency_key) and idempotency_key is not None:
+        if idempotency_key is not None and not matches(_IDEMPOTENCY_KEY, idempotency_key):
             raise ValueError("Invalid idempotency key")
         body = json.loads(json_bytes(input))
         if not matches(IDENTIFIER, body.get("profile_id")):
@@ -178,6 +183,8 @@ class PaperplanesClient:
     def resume_create(self, handle: CreateHandle) -> CreatedSandbox:
         if handle.base_url != self._base_url or handle.account != self._account:
             raise ValueError("The create handle belongs to a different account or control endpoint")
+        if not matches(_IDEMPOTENCY_KEY, handle.idempotency_key):
+            raise ValueError("Invalid idempotency key")
         request = json.loads(handle.body)
         if "access" in request and (not self._data or not handle.key
                                     or request["access"]["key_thumbprint"] != handle.key.thumbprint):
@@ -189,11 +196,19 @@ class PaperplanesClient:
         deadline = time.monotonic() + min(self._timeout, expires - now)
         recovery = handle
 
-        def send():
+        def post():
             if time.time() >= expires:
                 raise PaperplanesError("create_replay_expired")
             return self._send("POST", "sandboxes", deadline, body=handle.body, key=handle.key,
                               headers={"Idempotency-Key": handle.idempotency_key})
+
+        def send() -> Response:
+            try:
+                return post()
+            except PaperplanesError as error:
+                if error.transport != "connection" or time.monotonic() >= deadline:
+                    raise
+                return post()
 
         try:
             target = self._poll(handle.operation_id, deadline) if handle.operation_id else None

@@ -5,6 +5,7 @@ import hashlib
 import http.client
 import json
 import re
+import socket
 import ssl
 import time
 from dataclasses import dataclass
@@ -20,7 +21,7 @@ SANDBOX_ID = r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"
 IDENTIFIER = r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}"
 ETAG = r'"[1-9][0-9]*"'
 _ERROR_CODES = {
-    "invalid_request", "invalid_api_key", "scope_required", "policy_denied", "not_found",
+    "invalid_request", "invalid_cursor", "invalid_api_key", "scope_required", "policy_denied", "not_found",
     "idempotency_conflict", "invalid_state", "sandbox_gone", "revision_mismatch", "rate_limited",
     "internal_error", "service_unavailable", "deadline_exceeded", "invalid_dpop_proof",
     "use_dpop_nonce", "create_no_effect", "capacity_exhausted", "no_eligible_host", "host_unreachable",
@@ -30,9 +31,10 @@ _ERROR_CODES = {
 
 
 class PaperplanesError(Exception):
-    def __init__(self, code: str, *, status: int | None = None):
+    def __init__(self, code: str, *, status: int | None = None, transport: str | None = None):
         self.code = code
         self.status = status
+        self.transport = transport
         super().__init__(f"Paperplanes request failed ({code})")
 
 
@@ -96,7 +98,7 @@ class DpopKey:
 class Credential:
     token: str
     grant_id: str
-    expires: float
+    expires: int
 
     @classmethod
     def parse(cls, value: dict, sandbox_id: str, key: DpopKey) -> "Credential":
@@ -106,7 +108,7 @@ class Credential:
                 raise ValueError()
             payload = token.split(".")[1]
             claims = json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
-            expires = epoch(value["expires_at"])
+            expires = int(epoch(value["expires_at"]))
             grant_id = claims["grant_id"]
             if (claims["cnf"]["jkt"] != key.thumbprint or claims["sub"] != sandbox_id
                     or not matches(IDENTIFIER, grant_id) or type(claims["exp"]) is not int
@@ -185,6 +187,8 @@ class Transport:
             if len(payload) > 2 * 1024 * 1024:
                 raise PaperplanesError("unexpected_response", status=response.status)
             return Response(response.status, {k.lower(): v for k, v in response.getheaders()}, payload, self._control)
+        except (ConnectionError, socket.gaierror, http.client.IncompleteRead):
+            raise PaperplanesError("transport_error", transport="connection") from None
         except (OSError, http.client.HTTPException, ValueError):
             raise PaperplanesError("transport_error") from None
         finally:

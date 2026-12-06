@@ -1,0 +1,144 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Paperplanes SDK migration compatibility v1",
+  "type": "object",
+  "required": ["schema_version", "default_status", "operations", "mappings", "smoke"],
+  "properties": {
+    "schema_version": { "const": 1 },
+    "default_status": { "const": "report-only" },
+    "operations": {
+      "type": "object",
+      "required": ["create", "exec", "write_file", "read_file", "port", "lease", "delete"],
+      "properties": {
+        "create": { "$ref": "#/$defs/targetOperation" },
+        "exec": { "$ref": "#/$defs/targetOperation" },
+        "write_file": { "$ref": "#/$defs/targetOperation" },
+        "read_file": { "$ref": "#/$defs/targetOperation" },
+        "port": { "$ref": "#/$defs/reportOnly" },
+        "lease": { "$ref": "#/$defs/targetOperation" },
+        "delete": { "$ref": "#/$defs/targetOperation" }
+      },
+      "additionalProperties": {
+        "anyOf": [{ "$ref": "#/$defs/targetOperation" }, { "$ref": "#/$defs/reportOnly" }]
+      }
+    },
+    "mappings": {
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": { "$ref": "#/$defs/mapping" }
+    },
+    "smoke": { "$ref": "#/$defs/smoke" }
+  },
+  "$defs": {
+    "text": { "type": "string", "minLength": 1 },
+    "positiveInteger": { "type": "integer", "minimum": 1 },
+    "uniqueStrings": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": { "$ref": "#/$defs/text" }
+    },
+    "unit": { "enum": ["seconds", "milliseconds"] },
+    "reportOnly": {
+      "type": "object",
+      "required": ["status", "reason"],
+      "properties": {
+        "status": { "const": "report-only" },
+        "reason": { "$ref": "#/$defs/text" }
+      }
+    },
+    "targetOperation": {
+      "type": "object",
+      "required": ["target", "requires"],
+      "properties": {
+        "target": {
+          "type": "object",
+          "required": ["typescript", "python"],
+          "additionalProperties": { "$ref": "#/$defs/text" }
+        },
+        "requires": { "$ref": "#/$defs/uniqueStrings" },
+        "result": { "$ref": "#/$defs/text" },
+        "fixed_argv_prefix": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "$ref": "#/$defs/text" }
+        },
+        "max_timeout_ms": { "$ref": "#/$defs/positiveInteger" },
+        "max_bytes": { "$ref": "#/$defs/positiveInteger" },
+        "wire_field": { "$ref": "#/$defs/text" },
+        "clock": { "const": "absolute-utc" }
+      }
+    },
+    "sourceOperation": {
+      "type": "object",
+      "required": ["symbol", "status"],
+      "properties": {
+        "symbol": { "$ref": "#/$defs/text" },
+        "status": { "enum": ["conditional", "report-only"] },
+        "reason": { "$ref": "#/$defs/text" },
+        "additional_symbols": { "$ref": "#/$defs/uniqueStrings" },
+        "selector": { "$ref": "#/$defs/text" },
+        "lease_input": { "$ref": "#/$defs/text" },
+        "timeout": { "$ref": "#/$defs/text" },
+        "unit": { "$ref": "#/$defs/unit" },
+        "destination_unit": { "$ref": "#/$defs/unit" },
+        "source_clock": { "const": "duration-from-now" },
+        "source_nonzero": { "enum": ["throws", "returns"] },
+        "reject_options": { "$ref": "#/$defs/uniqueStrings" },
+        "argument_order": { "$ref": "#/$defs/uniqueStrings" },
+        "encoding": { "const": "bytes" },
+        "format": { "const": "bytes" }
+      },
+      "if": { "properties": { "status": { "const": "report-only" } } },
+      "then": { "required": ["reason"] }
+    },
+    "mapping": {
+      "type": "object",
+      "required": ["provider", "language", "package", "source_sdk_version", "operations", "example"],
+      "properties": {
+        "provider": { "$ref": "#/$defs/text" },
+        "language": { "$ref": "#/$defs/text" },
+        "package": { "$ref": "#/$defs/text" },
+        "api": { "$ref": "#/$defs/text" },
+        "source_sdk_version": { "$ref": "#/$defs/text" },
+        "source_sdk_extra": { "$ref": "#/$defs/text" },
+        "operations": {
+          "type": "object",
+          "required": ["create", "exec", "write_file", "read_file", "port", "lease", "delete"],
+          "additionalProperties": { "$ref": "#/$defs/sourceOperation" }
+        },
+        "example": {
+          "type": "object",
+          "required": ["command_timeout"],
+          "properties": {
+            "command_timeout": { "$ref": "#/$defs/positiveInteger" },
+            "create_lease": { "$ref": "#/$defs/positiveInteger" }
+          }
+        }
+      },
+      "if": { "properties": { "provider": { "const": "daytona" } } },
+      "then": { "required": ["api"] }
+    },
+    "smoke": {
+      "type": "object",
+      "required": [
+        "profile_id", "create_timeout_seconds", "argv", "command_timeout_ms", "exit_code", "stdout", "stderr",
+        "guest_path", "bytes_hex", "lease_extension_seconds", "unsupported_operations", "data_operations"
+      ],
+      "properties": {
+        "profile_id": { "$ref": "#/$defs/text" },
+        "create_timeout_seconds": { "$ref": "#/$defs/positiveInteger" },
+        "argv": { "type": "array", "minItems": 1, "items": { "type": "string" } },
+        "command_timeout_ms": { "$ref": "#/$defs/positiveInteger" },
+        "exit_code": { "type": "integer" },
+        "stdout": { "type": "string" },
+        "stderr": { "type": "string" },
+        "guest_path": { "type": "string", "pattern": "^/" },
+        "bytes_hex": { "type": "string", "pattern": "^(?:[0-9a-f]{2})*$" },
+        "lease_extension_seconds": { "$ref": "#/$defs/positiveInteger" },
+        "unsupported_operations": { "$ref": "#/$defs/uniqueStrings" },
+        "data_operations": { "$ref": "#/$defs/uniqueStrings" }
+      }
+    }
+  }
+}
