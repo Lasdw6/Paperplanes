@@ -124,11 +124,14 @@ def fetch(url, path):
 
 
 def sandbox_path():
-    managed = (RUNTIME / "sandbox-dir")
-    path = (managed.read_text().strip() if managed.exists() else next(
-        line.removeprefix("SANDBOX_DIR=") for line in (CONFIG / "node.env").read_text().splitlines()
-        if line.startswith("SANDBOX_DIR=")
-    ))
+    managed = RUNTIME / "sandbox-dir"
+    path = managed.read_text().strip() if managed.exists() else None
+    node_config = CONFIG / "node.env"
+    if not path and node_config.exists():
+        path = next((line.removeprefix("SANDBOX_DIR=") for line in node_config.read_text().splitlines()
+                     if line.startswith("SANDBOX_DIR=")), None)
+    if not path:
+        raise ValueError("The sandbox directory is missing from the runtime install metadata and node.env")
     directory = Path(path)
     info = directory.stat()
     if (not directory.is_absolute() or directory != directory.resolve() or info.st_uid != 0

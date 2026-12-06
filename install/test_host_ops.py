@@ -15,6 +15,16 @@ spec.loader.exec_module(ops)
 
 
 class HostOperationsTest(unittest.TestCase):
+    def test_sandbox_path_explains_missing_install_metadata(self):
+        with tempfile.TemporaryDirectory() as folder:
+            directory = Path(folder)
+            with patch.multiple(ops, RUNTIME=directory, CONFIG=directory):
+                with self.assertRaisesRegex(ValueError, "sandbox directory is missing"):
+                    ops.sandbox_path()
+                (directory / "node.env").write_text("MEMORY_RESERVE_MIB=2048\n")
+                with self.assertRaisesRegex(ValueError, "sandbox directory is missing"):
+                    ops.sandbox_path()
+
     def test_uninstall_recognizes_only_the_legacy_base_image_in_the_configured_mount(self):
         with tempfile.TemporaryDirectory() as folder:
             sandbox_dir = Path(folder) / "sandboxes"
