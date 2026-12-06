@@ -1,0 +1,99 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+
+test('published report requires the measured tag, full suite evidence and a release decision', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'paperplanes-reliability-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const runtime = { version: 'v0.1.0-alpha.11', commit: 'a'.repeat(40), binary_sha256: 'b'.repeat(64),
+    artifact_sha256: 'b'.repeat(64), guest_image_sha256: 'c'.repeat(64) };
+  const pilot = { version: 'v0.1.0-alpha.3', commit: 'd'.repeat(40), binary_sha256: 'e'.repeat(64),
+    artifact_sha256: 'f'.repeat(64) };
+  const faults = ['kill-server', 'restart-server', 'restart-pilot', 'pilot-loss', 'near-full-sandboxes',
+    'host-memory-pressure', 'guest-oom', 'clock-skew', 'crash-host'];
+  const soak = { run_id: 'test-only', measured_ms: 21_600_000,
+    gate: { status: 'incomplete', insufficient: ['24 hours of soak'] },
+    host: { services: { 'paperplanes-server': { sha256: runtime.binary_sha256 } } },
+    final_leaks: [], faults: faults.map((name) => ({ name, status: 'pass', checks: [{ name: 'fault applied', passed: true }] })) };
+  const lease = { run_id: 'test-only-lease', trials: 1, attempts: 1, success: 1, success_rate: 1,
+    results: [{ outcome: 'ok' }] };
+  const metadata = { runtime, pilot, evidence: { soak: 'https://example.com/soak', lease: 'https://example.com/lease' } };
+  function render(folder, data, component = 'runtime', measurement = soak, repeat, availability) {
+    for (const [file, value] of [['soak.json', measurement], ['lease.json', lease], ['meta.json', data]]) {
+      writeFileSync(join(dir, file), JSON.stringify(value));
+    }
+    const script = fileURLToPath(new URL('./report.mjs', import.meta.url));
+    const version = metadata[component].version;
+    const out = join(dir, folder);
+    const extra = [];
+    if (repeat) {
+      const file = join(dir, 'retry.json');
+      writeFileSync(file, JSON.stringify(repeat));
+      extra.push('--fault-retry', file);
+    }
+    if (availability) {
+      const file = join(dir, 'availability.json');
+      writeFileSync(file, JSON.stringify(availability));
+      extra.push('--availability', file);
+    }
+    execFileSync(process.execPath, [script, '--component', component, '--version', version,
+      '--soak', join(dir, 'soak.json'), '--lease', join(dir, 'lease.json'), '--metadata', join(dir, 'meta.json'),
+      '--output-dir', out, ...extra]);
+    return readFileSync(join(out, version + '.md'), 'utf8');
+  }
+  assert.match(render('pending', metadata), /paperplanes-reliability runtime v0.1.0-alpha.11 pending/);
+  metadata.owner_decision = 'https://example.com/decision';
+  const accepted = render('accepted', metadata);
+  assert.match(accepted, /paperplanes-reliability runtime v0.1.0-alpha.11 accepted/);
+  assert.match(accepted, /Soak gate \*\*incomplete\*\*/);
+  assert.match(accepted, /Monthly fleet SLI unmeasured/);
+  assert.match(accepted, /43 minutes 12 seconds/);
+  assert.match(render('short', metadata, 'runtime', { ...soak, measured_ms: 21_599_999 }), /pending/);
+  assert.match(render('pilot', metadata, 'pilot'),
+    new RegExp('tested-artifact ' + pilot.commit + ' ' + pilot.artifact_sha256));
+  const firstCrash = { name: 'crash-host', status: 'fail', checks: [{ name: 'fault applied', passed: false }] };
+  const initial = { ...soak, faults: [...soak.faults.slice(0, -1), firstCrash] };
+  assert.match(render('unapplied', metadata, 'runtime', initial), /paperplanes-reliability runtime v0.1.0-alpha.11 pending/);
+  const retry = { ...soak, run_id: 'test-repeat', faults: soak.faults.slice(-1) };
+  const retried = render('retried', metadata, 'runtime', initial, retry);
+  assert.match(retried, /paperplanes-reliability runtime v0.1.0-alpha.11 accepted/);
+  assert.match(retried, /crash-host.*fail/);
+  assert.match(retried, /crash-host.*pass · repeat test-repeat/);
+
+  const availability = { month: '2026-11', good_minutes: 43157, failed_minutes: 40, unobserved_minutes: 3,
+    evidence_url: 'https://example.com/fleet', hosts: [
+      { id: 'first', zone: 'us-east-2a', purchase_option: 'on-demand' },
+      { id: 'second', zone: 'us-east-2b', purchase_option: 'on-demand' },
+    ] };
+  const passes = render('monthly-pass', metadata, 'runtime', soak, undefined, availability);
+  assert.match(passes, /43157\/43200 \| 40 \| 3 \| 43\.20 \| met/);
+  const misses = render('monthly-miss', metadata, 'runtime', soak, undefined,
+    { ...availability, good_minutes: 43156, unobserved_minutes: 4 });
+  assert.match(misses, /43156\/43200 \| 40 \| 4 \| 43\.20 \| missed/);
+});
+
+test('generates the paired reports from the archived soak, with identical SLI and exec-tail tables', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'paperplanes-reliability-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const script = fileURLToPath(new URL('./report.mjs', import.meta.url));
+  const evidence = fileURLToPath(new URL('../../docs/reliability/v0.1.0-alpha.11-evidence/', import.meta.url));
+  const runtimeDir = join(dir, 'runtime');
+  const pilotDir = join(dir, 'pilot');
+  execFileSync(process.execPath, [script, '--version', 'v0.1.0-alpha.11',
+    '--soak', join(evidence, 'soak/report.json'), '--exec-events', join(evidence, 'soak/events.jsonl.gz'),
+    '--lease', join(evidence, 'lease.json'), '--metadata', join(evidence, 'release-metadata.json'),
+    '--output-dir', runtimeDir, '--pilot-output-dir', pilotDir]);
+
+  const runtime = readFileSync(join(runtimeDir, 'v0.1.0-alpha.11.md'), 'utf8');
+  const pilot = readFileSync(join(pilotDir, 'v0.1.0-alpha.3.md'), 'utf8');
+  assert.equal(runtime, readFileSync(join(evidence, '../v0.1.0-alpha.11.md'), 'utf8'));
+  const slis = /## Service-level indicators\n[\s\S]+?(?=## Fault matrix)/;
+  assert.equal(runtime.match(slis)[0], pilot.match(slis)[0]);
+  assert.match(pilot, /paperplanes-reliability pilot v0.1.0-alpha.3 pending/);
+  assert.match(pilot, /Steady state \| p95 \| 3293\.4 ms \| 881 \| test 881/);
+  assert.match(pilot, /Steady state \| p99 \| 3454\.4 ms \| 177 \| test 177/);
+});

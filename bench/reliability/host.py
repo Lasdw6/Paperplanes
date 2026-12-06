@@ -3,15 +3,19 @@
 import argparse
 import errno
 import json
+import mmap
 import os
 from pathlib import Path
 import random
 import re
 import signal
+import socket
 import sqlite3
 import subprocess
 import sys
 import time
+import tomllib
+from urllib.parse import urlparse
 from uuid import UUID
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "density"))
@@ -22,7 +26,58 @@ DATABASE = STATE / "runtime.sqlite3"
 PROFILE = Path("/etc/paperplanes/profiles/agent.json")
 BOOT_ID = Path("/proc/sys/kernel/random/boot_id")
 FAULTS = ("kill-node", "kill-server", "kill-vmm", "restart-node", "restart-server",
-          "reboot", "full-sandboxes", "full-state", "sqlite-read-only")
+          "reboot", "full-sandboxes", "near-full-sandboxes", "full-state", "sqlite-read-only",
+          "host-memory-pressure", "clock-skew", "restart-pilot", "pilot-loss")
+CRASH_UNITS = ("paperplanes-node.socket", "paperplanes-node", "paperplanes-server")
+CRASH_MARKER = Path("/etc/paperplanes/bench-reliability-crash")
+
+
+def crash_dropin(unit):
+    unit_name = unit if unit.endswith(".socket") else unit + ".service"
+    return Path("/etc/systemd/system") / f"{unit_name}.d" / "90-bench-reliability-crash.conf"
+
+
+def restore_crash(run_id):
+    if not CRASH_MARKER.exists() or CRASH_MARKER.read_text() != run_id:
+        raise RuntimeError("No crash guard belongs to this run")
+    for unit in CRASH_UNITS:
+        crash_dropin(unit).unlink(missing_ok=True)
+    CRASH_MARKER.unlink()
+    command("systemctl", "daemon-reload")
+    command("systemctl", "--no-block", "start", *CRASH_UNITS)
+    return {"restored": True}
+
+
+def arm_crash(run_id):
+    rows = sql_inventory().get("active")
+    if not rows or any(row["labels"].get("bench.reliability.run") != run_id or
+                       "ppr.ignore" in row["labels"] for row in rows.values()):
+        raise RuntimeError("Crash requires a fleet owned entirely by this reliability run")
+    paths = [crash_dropin(unit) for unit in CRASH_UNITS]
+    if any(path.exists() for path in paths):
+        raise RuntimeError("Crash drop-ins already exist")
+    with CRASH_MARKER.open("x") as marker:
+        marker.write(run_id)
+    try:
+        for path in paths:
+            path.parent.mkdir(exist_ok=True)
+            with path.open("x") as dropin:
+                dropin.write(f"[Unit]\nConditionPathExists=!{CRASH_MARKER}\n")
+        command("systemctl", "daemon-reload")
+        for path in [CRASH_MARKER, CRASH_MARKER.parent, *paths,
+                     *(path.parent for path in paths), Path("/etc/systemd/system")]:
+            fd = os.open(path, os.O_RDONLY)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+        # The delay lets SSH return the old boot ID before the reset. Existing
+        # runtime units stay active and only the crash guard is flushed to disk.
+        command("systemd-run", "--on-active=3s", "/bin/sh", "-c", "echo b > /proc/sysrq-trigger")
+        return {"old_boot_id": BOOT_ID.read_text().strip()}
+    except BaseException:
+        restore_crash(run_id)
+        raise
 
 
 def service_pid(service):
@@ -148,11 +203,27 @@ def separate_mount(path):
         raise ValueError(f"{path} shares its parent filesystem")
 
 
-def fill_disk(path, seconds):
+def unix_ms():
+    return time.time_ns() // 1_000_000
+
+
+def fill_disk(path, seconds, leave_bytes=0):
     separate_mount(path)
     filler = path / ".pp-reliability-fill"
     fd = os.open(filler, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
     try:
+        if leave_bytes:
+            stat = os.statvfs(path)
+            free = stat.f_bavail * stat.f_frsize
+            if free <= leave_bytes:
+                raise RuntimeError("The sandbox volume was already nearly full")
+            os.posix_fallocate(fd, 0, free - leave_bytes)
+            stat = os.statvfs(path)
+            free = stat.f_bavail * stat.f_frsize
+            started = unix_ms()
+            time.sleep(seconds)
+            return {"active_from_ms": started, "active_to_ms": unix_ms(),
+                    "available_bytes": free, "nearly_full": 0 < free <= leave_bytes}
         try:
             stat = os.statvfs(path)
             os.posix_fallocate(fd, 0, max(stat.f_bavail * stat.f_frsize, 1))
@@ -186,6 +257,142 @@ def fill_disk(path, seconds):
     finally:
         os.close(fd)
         filler.unlink()
+
+
+def host_memory_pressure(seconds):
+    mib = 1024 * 1024
+    chunk = 32 * mib
+    available = lambda: values("/proc/meminfo", {"MemAvailable"})["MemAvailable"] * 1024
+    oom = lambda: values("/proc/vmstat", {"oom_kill"})["oom_kill"]
+    reserve = int(config_for("paperplanes-node")["flags"]["--memory-reserve-mib"]) * mib
+    target = min(4 * 1024 * mib, reserve - 128 * mib)
+    before = available()
+    if target < 1536 * mib or before < target + 512 * mib or before > 64 * 1024 * mib:
+        raise RuntimeError("Host cannot be pressured inside the benchmark memory bounds")
+    oom_before = oom()
+    allocations = []
+    try:
+        while available() > target and len(allocations) * chunk < before - target + 128 * mib:
+            pages = mmap.mmap(-1, chunk)
+            allocations.append(pages)
+            pages[::4096] = b"\x01" * (chunk // 4096)
+        started = unix_ms()
+        highest_available = 0
+        lowest_available = before
+        end = time.monotonic() + seconds
+        memory_psi_before = pressure("/proc/pressure/memory")
+        while time.monotonic() < end:
+            current = available()
+            if current < 768 * mib:
+                raise RuntimeError("Host memory crossed the benchmark safety floor")
+            highest_available = max(highest_available, current)
+            lowest_available = min(lowest_available, current)
+            time.sleep(0.25)
+        return {"active_from_ms": started, "active_to_ms": unix_ms(), "allocated_bytes": len(allocations) * chunk,
+                "before_available_bytes": before, "min_available_bytes": lowest_available,
+                "max_available_bytes": highest_available, "reserve_bytes": reserve,
+                "pressure_observed": 0 < highest_available < reserve, "host_oom_kill_delta": oom() - oom_before,
+                "memory_psi_before": memory_psi_before, "memory_psi_after": pressure("/proc/pressure/memory")}
+    finally:
+        for pages in allocations:
+            pages.close()
+
+
+def clock_skew(seconds):
+    sync_services = [unit for unit in ("systemd-timesyncd", "chrony", "chronyd")
+                     if subprocess.run(["systemctl", "is-active", "--quiet", unit]).returncode == 0]
+    active = []
+    observed = None
+    try:
+        for unit in sync_services:
+            command("systemctl", "stop", unit)
+            active.append(unit)
+        baseline = time.time()
+        reference = time.monotonic()
+        reference_time = lambda: baseline + time.monotonic() - reference
+        time.clock_settime(time.CLOCK_REALTIME, baseline + 120)
+        started = round(reference_time() * 1000)
+        time.sleep(seconds)
+        observed = round((time.time() - reference_time()) * 1000)
+    finally:
+        try:
+            if "reference" in locals():
+                time.clock_settime(time.CLOCK_REALTIME, reference_time())
+        finally:
+            for unit in active:
+                command("systemctl", "start", unit)
+    return {"active_from_ms": started, "active_to_ms": unix_ms(), "observed_offset_ms": observed,
+            "restored_offset_ms": round((time.time() - reference_time()) * 1000)}
+
+
+def pilot_connected():
+    try:
+        with socket.socket(socket.AF_UNIX) as connection:
+            connection.settimeout(2)
+            connection.connect("/run/pilot/admin.sock")
+            connection.sendall(b"status\n")
+            connection.shutdown(socket.SHUT_WR)
+            with connection.makefile("rb") as status:
+                return status.read(1024).splitlines()[2] == b"true"
+    except (OSError, IndexError):
+        return False
+
+
+def wait_pilot(connected, seconds):
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        if pilot_connected() is connected:
+            return True
+        time.sleep(0.25)
+    return False
+
+
+def pilot_fault(name, seconds):
+    if not pilot_connected():
+        raise RuntimeError("Pilot must be connected before fault injection")
+    old_pid = service_pid("pilot.service")
+    if name == "restart-pilot":
+        try:
+            command("systemctl", "stop", "pilot.service")
+            disconnected = not pilot_connected()
+            start = unix_ms()
+            time.sleep(seconds)
+            end = unix_ms()
+        finally:
+            command("systemctl", "start", "pilot.service")
+    else:
+        # Scope this to the installed Pilot's UID and its configured gateway IPs.
+        config = tomllib.loads(Path("/etc/pilot/pilot.toml").read_text())
+        gateway = urlparse(config["console"]["url"])
+        if gateway.scheme != "wss" or gateway.hostname != "pilot.paperplanes.sh":
+            raise RuntimeError("Expected a TLS connection to the Pilot gateway hostname")
+        port = gateway.port or 443
+        uid = int(command("id", "-u", "pilot"))
+        addresses = {("ip6" if family == socket.AF_INET6 else "ip", address[0])
+                     for family, _, _, _, address in socket.getaddrinfo(gateway.hostname, port, type=socket.SOCK_STREAM)}
+        if not addresses:
+            raise RuntimeError("No gateway IPs resolved")
+        table = f"pp_rel_{os.getpid()}"
+        rules = [f"create table inet {table}",
+                 f"add chain inet {table} output {{ type filter hook output priority -10; policy accept; }}"]
+        rules += [f"add rule inet {table} output meta skuid {uid} {family} daddr {address} tcp dport {port} reject with tcp reset"
+                  for family, address in sorted(addresses)]
+        subprocess.run(["nft", "-f", "-"], input="\n".join(rules) + "\n", text=True, timeout=10, check=True)
+        try:
+            disconnected = wait_pilot(False, 35)
+            start = unix_ms()
+            deadline = time.monotonic() + seconds
+            while time.monotonic() < deadline:
+                if pilot_connected():
+                    disconnected = False
+                time.sleep(0.25)
+            end = unix_ms()
+            disconnected = disconnected and not pilot_connected()
+        finally:
+            command("nft", "delete", "table", "inet", table)
+    return {"active_from_ms": start, "active_to_ms": end, "control_plane_disconnected": disconnected,
+            "control_plane_reconnected": wait_pilot(True, 30), "old_pid": old_pid,
+            "new_pid": service_pid("pilot.service")}
 
 
 def inject(args, storage):
@@ -231,6 +438,14 @@ def inject(args, storage):
         return {"old_boot_id": BOOT_ID.read_text().strip()}
     if name in ("full-sandboxes", "full-state"):
         return fill_disk(storage if name == "full-sandboxes" else STATE, args.hold)
+    if name == "near-full-sandboxes":
+        return fill_disk(storage, args.hold, leave_bytes=64 * 1024 * 1024)
+    if name == "host-memory-pressure":
+        return host_memory_pressure(args.hold)
+    if name == "clock-skew":
+        return clock_skew(args.hold)
+    if name in ("restart-pilot", "pilot-loss"):
+        return pilot_fault(name, args.hold)
     separate_mount(STATE)
     command("mount", "-o", "remount,ro", str(STATE))
     try:
@@ -257,6 +472,9 @@ def main():
     sub = parser.add_subparsers(dest="action", required=True)
     sub.add_parser("metadata")
     sub.add_parser("sample").add_argument("--check", action="store_true")
+    for action in ("crash-arm", "crash-restore"):
+        sub.add_parser(action).add_argument("run_id", type=lambda value: str(UUID(value)))
+    sub.add_parser("boot-id")
     fault = sub.add_parser("fault")
     fault.add_argument("name", choices=FAULTS)
     fault.add_argument("--hold", type=int, default=20, choices=range(5, 121), metavar="5..120")
@@ -264,16 +482,21 @@ def main():
     args = parser.parse_args()
     if os.geteuid() != 0:
         parser.error("Run the collector as root on the dedicated benchmark host")
-    storage = storage_path()
-    if args.action == "metadata":
+    if args.action in ("crash-arm", "crash-restore", "boot-id"):
+        if args.action == "boot-id":
+            result = {"boot_id": BOOT_ID.read_text().strip()}
+        else:
+            result = arm_crash(args.run_id) if args.action == "crash-arm" else restore_crash(args.run_id)
+    elif args.action == "metadata":
+        storage = storage_path()
         result = {"host": command("hostname"), "kernel": command("uname", "-r"),
                   "services": {name: config_for(name) for name in SERVICES},
                   "profile": json.loads(PROFILE.read_text()),
                   "mount": command("findmnt", "-n", "-o", "SOURCE,FSTYPE,OPTIONS", "-T", str(storage))}
     elif args.action == "sample":
-        result = sample(storage, args.check)
+        result = sample(storage_path(), args.check)
     else:
-        result = inject(args, storage)
+        result = inject(args, storage_path())
     print(json.dumps(result, separators=(",", ":")))
 
 

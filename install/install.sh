@@ -3,10 +3,11 @@ set -euo pipefail
 umask 077
 
 usage() {
-    echo "Usage: $0 [--token-config HASHES.json] [--max-sandboxes LIMIT] [--profiles-dir DIRECTORY] [--rootfs IMAGE] [--sandbox-dir DIRECTORY] [--memory-reserve-mib MIB] [--disk-reserve-mib MIB] [--network-pool-size COUNT] [--network-setup-concurrency COUNT] [--release vVERSION] [--release-checksums-sha256 SHA256]"
+    echo "Usage: $0 [--token-config HASHES.json] [--max-sandboxes LIMIT] [--profiles-dir DIRECTORY] [--rootfs IMAGE] [--sandbox-dir DIRECTORY] [--memory-reserve-mib MIB] [--disk-reserve-mib MIB] [--network-pool-size COUNT] [--network-setup-concurrency COUNT] [--release vVERSION] [--release-checksums-sha256 SHA256] [--release-artifacts-dir DIRECTORY]"
 }
 
 rootfs=
+release_artifacts_dir=
 token_config=
 profiles_dir=
 max_sandboxes=64
@@ -19,10 +20,11 @@ release=
 release_checksums_sha256=
 while (( $# )); do
     case "$1" in
-        --rootfs|--token-config|--max-sandboxes|--profiles-dir|--sandbox-dir|--memory-reserve-mib|--disk-reserve-mib|--network-pool-size|--network-setup-concurrency|--release|--release-checksums-sha256)
+        --rootfs|--token-config|--max-sandboxes|--profiles-dir|--sandbox-dir|--memory-reserve-mib|--disk-reserve-mib|--network-pool-size|--network-setup-concurrency|--release|--release-checksums-sha256|--release-artifacts-dir)
             if (( $# < 2 )); then usage >&2; exit 2; fi
             case "$1" in
                 --rootfs) rootfs="$2" ;;
+                --release-artifacts-dir) release_artifacts_dir="$2" ;;
                 --token-config) token_config="$2" ;;
                 --max-sandboxes) max_sandboxes="$2" ;;
                 --profiles-dir) profiles_dir="$2" ;;
@@ -42,6 +44,13 @@ done
 if [[ -n "$release_checksums_sha256" && ( -z "$release" || ! "$release_checksums_sha256" =~ ^[0-9a-f]{64}$ ) ]]; then
     echo "Pass a lowercase SHA-256 digest with --release-checksums-sha256 and --release." >&2
     exit 2
+fi
+if [[ -n "$release_artifacts_dir" ]]; then
+    if [[ -z "$release" || -z "$release_checksums_sha256" || ! -d "$release_artifacts_dir" || -n "$rootfs" ]]; then
+        echo "Use a verified checksum digest, --release, and the bundled root filesystem with --release-artifacts-dir." >&2
+        exit 2
+    fi
+    release_artifacts_dir="$(realpath -- "$release_artifacts_dir")"
 fi
 managed_image=false
 if [[ -z "$rootfs" ]]; then managed_image=true; fi
@@ -185,13 +194,21 @@ if [[ -n "$release" ]]; then
     bin="$build"
     release_url="https://github.com/Lasdw6/Paperplanes/releases/download/$release"
     files=(paperplanes pp-guest vmlinux rootfs.ext4.zst)
-    as_builder curl -fsSL --retry 3 --proto '=https' "$release_url/SHA256SUMS" -o "$build/SHA256SUMS"
+    release_file() {
+        local file="$1"
+        if [[ -n "$release_artifacts_dir" ]]; then
+            install -o paperplanes-build -g paperplanes-build -m 0600 -- "$release_artifacts_dir/$file" "$build/$file"
+        else
+            as_builder curl -fsSL --retry 3 --proto '=https' "$release_url/$file" -o "$build/$file"
+        fi
+    }
+    release_file SHA256SUMS
     if [[ -n "$release_checksums_sha256" ]]; then
         printf '%s  %s\n' "$release_checksums_sha256" SHA256SUMS | as_builder sha256sum --check --strict --status -
     fi
     if grep -q '  guest-protocol$' "$build/SHA256SUMS"; then files+=(guest-protocol); fi
     for file in "${files[@]}"; do
-        as_builder curl -fsSL --retry 3 --proto '=https' "$release_url/$file" -o "$build/$file"
+        release_file "$file"
     done
     for file in "${files[@]}"; do
         awk -v file="$file" '$2 == file {print; n++} END {if (n != 1) exit 1}' "$build/SHA256SUMS" |

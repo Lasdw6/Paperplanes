@@ -1,0 +1,26 @@
+[
+    {
+        "AvailabilityZone": "us-east-2c",
+        "AvailabilityZoneId": "use2-az3",
+        "InstanceType": "c8i.4xlarge",
+        "ProductDescription": "Linux/UNIX",
+        "SpotPrice": "0.301700",
+        "Timestamp": "2026-12-06T08:00:00+00:00"
+    },
+    {
+        "AvailabilityZone": "us-east-2c",
+        "AvailabilityZoneId": "use2-az3",
+        "InstanceType": "c8i.4xlarge",
+        "ProductDescription": "Linux/UNIX",
+        "SpotPrice": "0.299300",
+        "Timestamp": "2026-12-06T05:00:00+00:00"
+    },
+    {
+        "AvailabilityZone": "us-east-2c",
+        "AvailabilityZoneId": "use2-az3",
+        "InstanceType": "c8i.4xlarge",
+        "ProductDescription": "Linux/UNIX",
+        "SpotPrice": "0.298000",
+        "Timestamp": "2026-12-05T20:00:00+00:00"
+    }
+]

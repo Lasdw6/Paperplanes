@@ -1,0 +1,81 @@
+# Release reliability checklist
+
+1. Tag the exact runtime or Pilot candidate. The tag workflow builds and attests the release assets and stages them in a GitHub draft. Download the draft assets with `gh release download VERSION` and verify `SHA256SUMS` with `gh attestation verify`. Keep the tag and draft assets fixed while collecting evidence.
+2. Install those assets on an empty, dedicated KVM host. For the runtime, check out the candidate tag and use the [runtime installer](../install.md) with the locally verified assets. Install Pilot using its release archive, and enroll it as a dedicated test host through the [Pilot install guide](https://github.com/Lasdw6/paperplanes-pilot/blob/main/docs/install.md). Record the exact versions and hashes of both installed binaries.
+3. Calibrate density and run the [soak harness](../../bench/reliability/README.md) from an external Linux runner. Use the established 24-hour release run and cover the full fault matrix. The six-hour plan below is also suitable for a first validation run. The release report records a shorter run as incomplete unless the existing gate independently passes.
+4. On an empty, dedicated hosted fixture, configure the [hosted management listener](../hosted-runtime.md) with the agent profile and a lease maximum of at least 24 seconds. Run the lease probe below using separate lifecycle and customer-delete token files. Use test credentials for the dedicated account and fixture.
+5. Store the soak, lease, fault, and host evidence where reviewers can access it. Link failures to issues with the relevant run ID, expected and observed behavior, and a reproduction. Keep the first run alongside any repeats. Any release with a flagged or incomplete gate needs an explicit owner decision in the report.
+6. Generate the runtime and Pilot reports in one `report.mjs` invocation with the same evidence and metadata. Use `--pilot-output-dir` for the Pilot checkout's `docs/reliability` directory. Submit each report at `docs/reliability/VERSION.md` in a PR. Once the applicable report is on `main`, dispatch the Release workflow with that version. It verifies the report against the tag and staged checksum, attaches it to the draft, and publishes the release.
+
+## Monthly availability evidence
+
+The target is 99.9% per UTC calendar month for a self-hosted deployment with at least two On-Demand hosts across availability zones. A single host or Spot host carries no availability SLO. Measure from an external runner through the deployment's normal routing. Schedule one fresh create and verified exec probe each minute. Count failed and unobserved minutes against the budget. For a 30-day month, 0.1% is 43 minutes 12 seconds.
+
+Pass `--availability fleet.json` with the full month's probe record when available. Supply `month` in `YYYY-MM` format, `hosts` with distinct `id`, `zone`, and `purchase_option: "on-demand"` fields, and `good_minutes`, `failed_minutes`, and `unobserved_minutes`. The three counts must cover the full month. Link the raw evidence with `evidence_url`. Keep this fleet result alongside the separate request SLIs, survival exposure, and fault measurements from the single-host soak.
+
+## Six-hour validation
+
+Use at least three calibrated lanes for simultaneous CI churn, long-lived agents, and parked sandboxes. When the host calibrates at two lanes, report that the long-lived lane alternates between agent and parked work. The runner and host clocks should agree before starting. The dedicated sandbox mount must survive reboot and be mounted before offline disk inspection. Keep the runner off the fault host. Check that Pilot is connected before testing its restart and partition.
+
+Save the following as a fault plan. For the last entry, install `hooks.py` on the runner. Its crash configuration names the same SSH endpoint as the soak and the absolute installed paths to host-side `host.py` and `disk-check.py`. For a 24-hour release run, add the remaining scenarios from the fault matrix with their respective adapters and time budgets.
+
+~~~json
+[
+  {"name":"kill-server","at":900},
+  {"name":"restart-server","at":2700},
+  {"name":"restart-pilot","at":4500,"hold":75},
+  {"name":"pilot-loss","at":6300,"hold":75},
+  {"name":"near-full-sandboxes","at":8100,"hold":75},
+  {"name":"host-memory-pressure","at":9900,"hold":75},
+  {"name":"guest-oom","at":11700},
+  {"name":"clock-skew","at":13500,"hold":75},
+  {"name":"crash-host","at":15300,"hook":["/usr/bin/python3","/path/on/runner/hooks.py","crash","/path/on/runner/crash.json"]}
+]
+~~~
+
+~~~sh
+node bench/reliability/run.mjs --density density-agent/report.json --seconds 21600 \
+  --host "$BENCH_SSH" --host-script /usr/local/libexec/paperplanes-bench/reliability/host.py \
+  --fault-plan six-hour.json --out soak --approve-faults --approve-delete-created
+~~~
+
+## Lease probe and report
+
+The lease probe configuration contains the fields below. Use the private loopback address or an SSH tunnel to it. Check that the hosted inventory is empty. The probe creates and deletes only its own labeled test sandboxes. It measures the management API on the installed runtime.
+
+~~~json
+{
+  "management_url": "http://127.0.0.1:8081",
+  "account_id": "reliability-account",
+  "host_id": "release-test-host",
+  "profile_revision": "rev-1",
+  "lifecycle_token_file": "/private/lifecycle.token",
+  "customer_delete_token_file": "/private/customer-delete.token"
+}
+~~~
+
+~~~sh
+node bench/reliability/lease.mjs --config hosted.json --trials 10 \
+  --out lease.json --approve-delete-created
+node bench/reliability/report.mjs --version "$RUNTIME_VERSION" --soak soak/report.json \
+  --exec-events soak/events.jsonl --lease lease.json --metadata release-metadata.json \
+  --pilot-output-dir "$PILOT_CHECKOUT/docs/reliability"
+~~~
+
+The generator uses [the report template](template.md) and reads the Pilot report version from `pilot.version` in the shared metadata. Commit the metadata to the evidence bundle and link it from both reports. The generator inputs contain measurements and release provenance. Keep private probe configuration and credential files outside the committed evidence. The event input can be JSONL or gzip-compressed JSONL.
+
+Pass `--fault-retry report.json` for each repeat on the same host and runtime build. The report displays both observations and keeps the steady-state SLIs from the original soak.
+
+| Key | Value |
+| --- | --- |
+| `runtime` | `version`, source `commit`, `binary_sha256` of the installed runtime, `artifact_sha256` of the release `paperplanes` asset, and `guest_image_sha256` of the installed image |
+| `pilot` | `version`, source `commit`, `binary_sha256` of the installed Pilot, and `artifact_sha256` of its release archive |
+| `host`, `runner`, `firecracker` | Instance types and storage/network characteristics, runner location, and Firecracker version |
+| `evidence` | HTTPS links for `soak`, `lease`, and related artifacts such as density, events, host snapshots, and cleanup audit |
+| `issues` | Object from failed fault name to issue URL |
+| `follow_ups` | Object from follow-up label to issue URL, including diagnostics associated with passed faults |
+| `exec_workload` | Observed commands behind the phases that make up the exec tail when raw events are provided |
+| `owner_decision` | HTTPS link to the owner's explicit acceptance and rationale for a flagged or incomplete gate |
+| `spend_usd`, `spend_basis`, `notes` | Cost, how it was measured or estimated, and observation limits |
+
+The publish workflow requires at least six measured soak hours, executed required faults, lease attempts, final resource evidence, and matching build provenance. The report includes the harness gate and missing evidence so reviewers can distinguish a full gate pass from an owner-approved exception.

@@ -6,7 +6,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
+import re
 import secrets
+import shlex
 import signal
 import subprocess
 import threading
@@ -85,6 +87,49 @@ def spot(config, hold):
             "active_from_ms": start, "active_to_ms": now()}
 
 
+def crash(config, context):
+    host = config["host"]
+    scripts = [config["host_script"], config["disk_check"]]
+    if not re.fullmatch(r"[a-zA-Z0-9_.@:-]+", host) or any(not Path(path).is_absolute() for path in scripts):
+        raise ValueError("Provide the dedicated SSH host and absolute installed script paths")
+    ssh = ["ssh", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "--", host]
+
+    def call(script, *args, input_text=None, timeout=15):
+        remote = shlex.join(["sudo", "-n", "python3", "-B", script, *args])
+        result = subprocess.run([*ssh, remote], input=input_text, capture_output=True,
+                                text=True, timeout=timeout, check=True)
+        return json.loads(result.stdout)
+
+    host_script, disk_check = scripts
+    if not context["markers"] or call(host_script, "boot-id")["boot_id"] != context["boot_id"]:
+        raise RuntimeError("Crash needs local durable markers and a matching host boot ID")
+    run_id = context["run_id"]
+    try:
+        boot = call(host_script, "crash-arm", run_id)["old_boot_id"]
+    except subprocess.TimeoutExpired:
+        # SSH may lose the acknowledgement when the host resets.
+        boot = context["boot_id"]
+    except subprocess.CalledProcessError as error:
+        if error.returncode != 255:
+            raise RuntimeError(f"Crash guard or injection failed: {error.stderr.strip()}") from error
+        boot = context["boot_id"]
+    try:
+        end = time.monotonic() + 145
+        while time.monotonic() < end:
+            try:
+                new_boot = call(host_script, "boot-id", timeout=8)["boot_id"]
+                if new_boot != boot:
+                    break
+            except (subprocess.SubprocessError, ValueError, KeyError):
+                pass
+            time.sleep(2)
+        else:
+            raise RuntimeError("Host did not return with a different boot ID after crash injection")
+        return call(disk_check, "/dev/stdin", input_text=json.dumps(context), timeout=90)
+    finally:
+        call(host_script, "crash-restore", run_id)
+
+
 def interrupted(signum, _frame):
     raise SystemExit(128 + signum)
 
@@ -95,12 +140,15 @@ def main():
         signal.signal(signal.SIGHUP, interrupted)
 
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=("window", "spot"))
+    parser.add_argument("mode", choices=("window", "spot", "crash"))
     parser.add_argument("config", type=Path)
     args = parser.parse_args()
     config = json.loads(args.config.read_text())
     context = json.loads(os.environ["PP_RELIABILITY_CONTEXT"])
-    result = window(config, context["hold_seconds"]) if args.mode == "window" else spot(config, context["hold_seconds"])
+    if args.mode == "crash":
+        result = crash(config, context)
+    else:
+        result = window(config, context["hold_seconds"]) if args.mode == "window" else spot(config, context["hold_seconds"])
     print(json.dumps(result))
 
 

@@ -10,7 +10,12 @@ export const scenarios = {
   'full-state': { max_ms: 60_000, preserve: true, storage: true },
   'sqlite-read-only': { max_ms: 60_000, preserve: true, storage: true },
   'sqlite-fsync': { max_ms: 60_000, preserve: true, storage: true, hook: true },
-  'pilot-loss': { max_ms: 10_000, preserve: true, available: true, hook: true },
+  'pilot-loss': { max_ms: 10_000, preserve: true, available: true },
+  'restart-pilot': { max_ms: 30_000, preserve: true, pilot: true },
+  'near-full-sandboxes': { max_ms: 60_000, preserve: true, storage: true },
+  'host-memory-pressure': { max_ms: 60_000, preserve: true, held: true },
+  'guest-oom': { max_ms: 30_000, preserve: true },
+  'clock-skew': { max_ms: 30_000, preserve: true, held: true },
   'runner-loss': { max_ms: 30_000, preserve: true, hook: true },
   'spot-notice': { max_ms: 30_000, preserve: true, available: true, hook: true },
   upgrade: { max_ms: 180_000, hook: true },
@@ -28,22 +33,44 @@ export function execOutcome(status, data, expectedTimeout, customerDeadline = ex
 }
 
 const rate = (n, d) => d ? n / d : null;
+const measuredOperations = new Set(['create', 'exec', 'upload', 'download', 'delete', 'survival']);
+
+export function latency(samples) {
+  const times = [...samples].sort((a, b) => a - b);
+  const percentile = (p) => times[Math.ceil(p * times.length) - 1] ?? null;
+  return { n: times.length, p50: percentile(0.5), p95: percentile(0.95),
+    p99: percentile(0.99), p999: percentile(0.999) };
+}
+
+function outcomes(attempts, success) {
+  return { attempts, success, failed: attempts - success, success_rate: rate(success, attempts) };
+}
+
+export function offlineSli(events, sentinels) {
+  const attempts = events.filter((event) => sentinels.has(event.id) &&
+    ['exec', 'upload', 'download'].includes(event.operation));
+  const passing = new Set(attempts.filter((e) => e.phase === 'heartbeat' && e.outcome === 'ok').map((e) => e.id));
+  return { ...outcomes(attempts.length, attempts.filter((e) => ['ok', 'timeout'].includes(e.outcome)).length),
+    sentinels: sentinels.size, verified_sentinels: passing.size };
+}
 
 export function storageAdmissions(scenario, attempts) {
   // A full state volume can still reuse allocated SQLite/WAL pages.
   const committed = attempts.filter((event) => event.outcome === 'ok').length;
   const rejected = attempts.filter((event) => event.status === 500 ||
     (event.status === 503 && event.error?.code === 'storage_unavailable') ||
-    (scenario === 'full-sandboxes' && event.outcome === 'capacity')).length;
-  const ok = scenario === 'full-state'
+    (['full-sandboxes', 'near-full-sandboxes'].includes(scenario) && event.outcome === 'capacity')).length;
+  const ok = scenario === 'near-full-sandboxes'
+    ? attempts.length > 0 && attempts.every((event) => event.outcome === 'capacity')
+    : scenario === 'full-state'
     ? attempts.length > 0 && committed + rejected === attempts.length
     : rejected > 0;
   return { ok, attempts: attempts.length, committed, rejected };
 }
 
 export function attemptFault(event, windows) {
-  if (event.fault !== undefined || !['create', 'exec'].includes(event.operation)) return event.fault;
-  const end = event.elapsed_ms + event.duration_ms;
+  if (event.fault !== undefined || !measuredOperations.has(event.operation)) return event.fault;
+  const end = event.elapsed_ms + (event.operation === 'survival' ? 0 : event.duration_ms ?? 0);
   return windows.find((fault) =>
     end >= fault.elapsed_start_ms && event.elapsed_ms < (fault.elapsed_end_ms ?? Infinity))?.index;
 }
@@ -61,10 +88,21 @@ export class SliCounters {
   latencies = [];
   execAttempts = 0;
   execGood = 0;
+  execLatencies = [];
   timeouts = 0;
   deaths = 0;
+  plannedDeaths = 0;
+  calls = new Map();
 
   add(event) {
+    if (['upload', 'download', 'delete'].includes(event.operation)) {
+      const counts = this.calls.get(event.operation) ?? { attempts: 0, success: 0, already_absent: 0 };
+      counts.attempts++;
+      if (event.outcome === 'ok') counts.success++;
+      if (event.outcome === 'absent') counts.already_absent++;
+      this.calls.set(event.operation, counts);
+      return;
+    }
     switch (event.operation) {
       case 'create':
         this.createAttempts++;
@@ -77,19 +115,24 @@ export class SliCounters {
         break;
       case 'exec':
         this.execAttempts++;
-        if (event.outcome === 'ok' || event.outcome === 'timeout') this.execGood++;
+        if (event.outcome === 'ok' || event.outcome === 'timeout') {
+          this.execGood++;
+          if (Number.isFinite(event.duration_ms)) this.execLatencies.push(event.duration_ms);
+        }
         if (event.outcome === 'timeout') this.timeouts++;
         break;
       case 'survival':
         if (event.outcome === 'death') this.deaths++;
+        if (event.outcome === 'planned-loss') this.plannedDeaths++;
         break;
     }
   }
 
   summarize(sandboxMs) {
-    const times = [...this.latencies].sort((a, b) => a - b);
-    const success = times.length;
-    const percentile = (p) => times[Math.ceil(p * times.length) - 1] ?? null;
+    const success = this.latencies.length;
+    const upload = this.calls.get('upload') ?? { attempts: 0, success: 0 };
+    const download = this.calls.get('download') ?? { attempts: 0, success: 0 };
+    const deleted = this.calls.get('delete') ?? { attempts: 0, success: 0, already_absent: 0 };
     const hours = sandboxMs / 3_600_000;
     return {
       create: {
@@ -97,12 +140,16 @@ export class SliCounters {
         capacity_by_scope: Object.fromEntries(this.capacityByScope),
         failed: this.createAttempts - success - this.createCapacity,
         success_rate: rate(success, this.createAttempts - this.createCapacity),
+        gross_success_rate: rate(success, this.createAttempts),
         capacity_rate: rate(this.createCapacity, this.createAttempts),
-        latency_ms: { n: success, p50: percentile(0.5), p99: percentile(0.99), p999: percentile(0.999) },
+        latency_ms: latency(this.latencies),
       },
-      exec: { attempts: this.execAttempts, success: this.execGood, failed: this.execAttempts - this.execGood,
-        customer_timeouts: this.timeouts, success_rate: rate(this.execGood, this.execAttempts) },
-      survival: { unexpected_deaths: this.deaths, sandbox_hours: hours,
+      exec: { ...outcomes(this.execAttempts, this.execGood),
+        customer_timeouts: this.timeouts, latency_ms: latency(this.execLatencies) },
+      file_transfer: { ...outcomes(upload.attempts + download.attempts, upload.success + download.success),
+        upload: outcomes(upload.attempts, upload.success), download: outcomes(download.attempts, download.success) },
+      delete: { ...outcomes(deleted.attempts, deleted.success), already_absent: deleted.already_absent },
+      survival: { unexpected_deaths: this.deaths, planned_deaths: this.plannedDeaths, sandbox_hours: hours,
         deaths_per_1000_hours: rate(this.deaths * 1000, hours),
         zero_death_95pct_upper_per_1000_hours: this.deaths === 0 ? rate(-Math.log(0.05) * 1000, hours) : null },
     };
@@ -128,6 +175,10 @@ export function releaseGate(sli, faults, leaks, durationMs, release) {
   if (survival.sandbox_hours < 100) insufficient.push('100 sandbox-hours');
   if (create.latency_ms.n < 1000) insufficient.push('1000 successful creates');
   if (exec.attempts < 2000) insufficient.push('2000 execs');
+  for (const [name, result] of [['upload', sli.file_transfer.upload], ['download', sli.file_transfer.download], ['delete', sli.delete]]) {
+    if (!result.attempts) insufficient.push(name);
+    else if (result.failed > (result.already_absent ?? 0)) failed.push(name);
+  }
   if (durationMs < 24 * 3_600_000) insufficient.push('24 hours of soak');
   if (!leaks) insufficient.push('final resource checkpoint');
   else if (leaks.length) failed.push('final resource leaks');

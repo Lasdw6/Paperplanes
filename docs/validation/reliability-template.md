@@ -1,5 +1,7 @@
 # Release reliability report
 
+Use the [release checklist and report generator](../reliability/README.md) for new versioned release reports.
+
 ## Build and test environment
 
 - Release tag, runtime Git SHA, binary and guest image SHA-256, kernel and Firecracker versions
