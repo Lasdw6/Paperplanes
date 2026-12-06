@@ -68,6 +68,7 @@ let started;
 let deadline;
 let lastHost;
 let lastHostReceived;
+let pendingHostSamples = 0;
 let baseline;
 let warmed;
 let measuredMs = 0;
@@ -113,21 +114,20 @@ function refreshCounters() {
 }
 
 function observeHostState() {
-  if (!options['host-state'] || terminalInterruption || report.host_state_error) return;
+  // Let outstanding samples settle so a successful reply can contradict the claim.
+  if (!options['host-state'] || pendingHostSamples || terminalInterruption || report.host_state_error) return;
   try {
     terminalInterruption = readHostState(options['host-state'], {
-      runId, startedUnixMs: report.started_unix_ms, now: Date.now(),
+      runId, startedUnixMs: report.started_unix_ms, lastHostReceived, now: Date.now(),
     });
   } catch (error) {
     report.host_state_error = error.message;
-    report.error ??= error.message;
     stopped = true;
+    measuredMs = Math.min(deadline - started, performance.now() - started);
+    save();
     return;
   }
   if (!terminalInterruption) return;
-  if (lastHostReceived < terminalInterruption.started_unix_ms) {
-    terminalInterruption.last_host_sample_unix_ms = lastHostReceived;
-  }
   interruptions.push(terminalInterruption);
   record({ operation: 'host-interruption', outcome: terminalInterruption.cause, ...terminalInterruption });
   measuredMs = Math.min(deadline - started, performance.now() - started);
@@ -137,6 +137,7 @@ function observeHostState() {
 }
 
 async function host(args, timeout = 15_000) {
+  hostLost.signal.throwIfAborted();
   const command = ['sudo', '-n', 'python3', '-B', options['host-script'], ...args];
   const transport = options.local ? command : ['ssh', '-T', '-o', 'BatchMode=yes',
     '-o', 'ConnectTimeout=5', '-o', 'ServerAliveInterval=5', '-o', 'ServerAliveCountMax=2',
@@ -148,15 +149,24 @@ async function host(args, timeout = 15_000) {
 
 async function snapshot(check = false) {
   const requested = performance.now();
-  const result = await host(check ? ['sample', '--check'] : ['sample']);
-  const received = performance.now();
-  const receivedUnix = Date.now();
-  appendFileSync(join(options.out, 'host.jsonl'), JSON.stringify({
-    runner_unix_ms: receivedUnix, elapsed_ms: started === undefined ? null : requested - started,
-    fault: activeFault?.index, ...result,
-  }) + '\n');
-  lastHost = result;
-  lastHostReceived = receivedUnix;
+  let result;
+  let received;
+  let receivedUnix;
+  pendingHostSamples++;
+  try {
+    result = await host(check ? ['sample', '--check'] : ['sample']);
+    received = performance.now();
+    receivedUnix = Date.now();
+    appendFileSync(join(options.out, 'host.jsonl'), JSON.stringify({
+      runner_unix_ms: receivedUnix, elapsed_ms: started === undefined ? null : requested - started,
+      fault: activeFault?.index, ...result,
+    }) + '\n');
+    lastHost = result;
+    lastHostReceived = receivedUnix;
+  } finally {
+    pendingHostSamples--;
+    if (started !== undefined) observeHostState();
+  }
   if (activeFault?.oldBoot && result.boot_id) {
     if (result.boot_id === activeFault.oldBoot) activeFault.lastOldBootUnixMs = receivedUnix;
     else activeFault.firstNewBoot ??= { boot_id: result.boot_id, received_unix_ms: receivedUnix };
@@ -520,7 +530,7 @@ async function faultRun(scheduled) {
   const beforeHost = lastHost;
   const oldBoot = beforeHost?.boot_id;
   const fault = { ...scheduled, start, elapsed_start_ms: performance.now() - started, before, oldBoot,
-    status: 'fail', checks: [], events: [] };
+    lastOldBootUnixMs: lastHostReceived, status: 'fail', checks: [], events: [] };
   activeFault = fault;
   record({ operation: 'fault', outcome: 'start', name });
   const check = (name, passed, evidence) => fault.checks.push({ name, passed: Boolean(passed), evidence });
@@ -712,6 +722,7 @@ function slis(limit) {
 function save() {
   report.faults = faults;
   report.telemetry_errors = counters.telemetryErrors;
+  report.last_host_sample_unix_ms = lastHostReceived ?? null;
   report.host_interruptions = interruptions.map((item) => ({ ...item,
     affected_operations: counters.interruptions.get(item) ?? {} }));
   report.host_trends = [...hostTrends.values()];
@@ -720,7 +731,8 @@ function save() {
   if (started !== undefined) report.slis = slis(report.measured_ms);
   if (report.slis) {
     report.gate = releaseGate(report.slis.steady, faults, report.final_leaks, report.measured_ms, options.release);
-    if (report.error || report.cleanup_error || counters.steadyTelemetryFailure || report.clone_init?.status === 'fail') {
+    if (report.error || report.cleanup_error || report.host_state_error || counters.steadyTelemetryFailure ||
+        report.clone_init?.status === 'fail') {
       report.gate.failed.push('run, cleanup, telemetry or clone-init validation');
       report.gate.status = 'flagged';
     }
@@ -766,6 +778,7 @@ function save() {
       ...faults.map((fault) => [fault.name, fault.status, ms(fault.recovery_ms),
         fault.checks.filter((check) => !check.passed).map((check) => check.name).join(', ')])]), '',
     'Final resource findings ' + (report.final_leaks?.join(', ') || (report.final_leaks ? 'none' : 'pending')), '',
+    ...(report.host_state_error ? ['Host state error ' + report.host_state_error, ''] : []),
     ...(report.error ? ['Run error ' + report.error, ''] : []),
     ...(report.cleanup_error ? ['Cleanup error ' + report.cleanup_error, ''] : []),
   ].join('\n'));
@@ -891,7 +904,7 @@ async function main() {
     save();
   }
   console.log(readFileSync(join(options.out, 'summary.md'), 'utf8'));
-  if (terminalInterruption || report.error || report.cleanup_error ||
+  if (terminalInterruption || report.error || report.cleanup_error || report.host_state_error ||
       (options.release && report.gate?.status !== 'pass')) process.exitCode = 1;
 }
 

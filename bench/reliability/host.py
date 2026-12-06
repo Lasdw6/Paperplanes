@@ -43,7 +43,7 @@ def clear_crash_guard(paths):
     if paths:
         command("systemctl", "daemon-reload")
         command("systemctl", "--no-block", "start", *CRASH_UNITS)
-    CRASH_MARKER.unlink()
+    CRASH_MARKER.unlink(missing_ok=True)
 
 
 def restore_crash(run_id):

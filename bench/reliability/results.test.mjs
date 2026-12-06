@@ -8,7 +8,8 @@ test('host interruption accounting retains normal outages and post-reboot data-p
   assert.equal(rebootInterruption(fault, 1000), undefined);
   fault.firstNewBoot = { boot_id: 'new', received_unix_ms: 1040 };
   const reboot = rebootInterruption(fault, 1000);
-  const terminal = { cause: 'backstop-termination', terminal: true, elapsed_start_ms: 60 };
+  const terminal = { cause: 'backstop-termination', terminal: true, elapsed_start_ms: 60,
+    started_unix_ms: 1060, last_host_sample_unix_ms: 1048 };
   const counters = new SoakCounters();
   for (const event of [
     { operation: 'create', outcome: 'ok', elapsed_ms: 4, duration_ms: 6 },
@@ -17,15 +18,19 @@ test('host interruption accounting retains normal outages and post-reboot data-p
     { operation: 'exec', outcome: 'failed', elapsed_ms: 38, duration_ms: 5, fault: 1 },
     { operation: 'exec', outcome: 'failed', elapsed_ms: 41, duration_ms: 5, fault: 1 },
     { operation: 'survival', outcome: 'planned-loss', elapsed_ms: 42, fault: 1 },
+    { operation: 'delete', outcome: 'failed', elapsed_ms: 45, duration_ms: 3 },
+    { operation: 'delete', outcome: 'failed', elapsed_ms: 48, duration_ms: 3 },
+    { operation: 'create', outcome: 'failed', status: 500, elapsed_ms: 52, duration_ms: 5 },
     { operation: 'delete', outcome: 'failed', elapsed_ms: 57, duration_ms: 5 },
     { operation: 'create', outcome: 'ok', elapsed_ms: 61, duration_ms: 5 },
     { operation: 'host-sample', outcome: 'failed', elapsed_ms: 61, duration_ms: 5 },
   ]) counters.add(event, 100, [reboot, terminal]);
   assert.deepEqual(counters.interruptions.get(reboot), { create: 1, exec: 1 });
-  assert.deepEqual(counters.interruptions.get(terminal), { delete: 1, create: 1, 'host-sample': 1 });
+  assert.deepEqual(counters.interruptions.get(terminal), { delete: 2, create: 1, 'host-sample': 1 });
   assert.equal(counters.telemetryErrors, 0);
-  assert.equal(counters.all.summarize(0).create.attempts, 2);
-  assert.equal(counters.steady.summarize(0).create.failed, 1);
+  assert.equal(counters.all.summarize(0).create.attempts, 3);
+  assert.equal(counters.steady.summarize(0).create.failed, 2);
+  assert.equal(counters.steady.summarize(0).delete.failed, 1);
   assert.equal(counters.all.summarize(0).exec.failed, 1);
   assert.equal(counters.all.summarize(0).survival.planned_deaths, 1);
 });

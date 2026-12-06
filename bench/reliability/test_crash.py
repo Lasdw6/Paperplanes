@@ -88,6 +88,21 @@ class CrashHookTest(unittest.TestCase):
             self.assertTrue(hooks.crash(self.config, self.context)["applied"])
         self.assertTrue(remote.call_args.args[0][-1].endswith("crash-restore test-run"))
 
+    def test_disk_check_failure_restores_guard_and_preserves_original_error(self):
+        disk_error = subprocess.CalledProcessError(1, "disk-check", stderr="disk check failed")
+        restore_error = subprocess.CalledProcessError(1, "crash-restore")
+        for restore in (self.reply(restored=True), restore_error):
+            with self.subTest(restore=restore):
+                answers = [self.reply(boot_id="old-boot"), self.reply(old_boot_id="old-boot"),
+                           self.reply(boot_id="new-boot"), disk_error, restore]
+                with patch.object(hooks.subprocess, "run", side_effect=answers) as remote:
+                    with self.assertRaises(subprocess.CalledProcessError) as original:
+                        hooks.crash(self.config, self.context)
+                self.assertIs(original.exception, disk_error)
+                self.assertTrue(remote.call_args.args[0][-1].endswith("crash-restore test-run"))
+                if restore is restore_error:
+                    self.assertIn("Crash guard restore failed", disk_error.__notes__[0])
+
     @staticmethod
     def reply(**result):
         return subprocess.CompletedProcess("ssh", 0, stdout=json.dumps(result))

@@ -202,7 +202,7 @@ const matchingRelease = [metadata.runtime, metadata.pilot].every((item) =>
 const allFaultsObserved = requiredFaults.every((name) => byFault.get(name)?.some((fault) =>
   ['pass', 'fail'].includes(fault.status) && fault.checks?.some((check) => check.name === 'fault applied' && check.passed)));
 const fullCoverage = soak.measured_ms >= 21_600_000 && allFaultsObserved && lease?.attempts > 0 &&
-  !lease.results.some((trial) => trial.cleanup_error) && !soak.error && !soak.cleanup_error &&
+  !lease.results.some((trial) => trial.cleanup_error) && !soak.error && !soak.cleanup_error && !soak.host_state_error &&
   !soak.host_interruptions?.some((item) => item.terminal) &&
   Array.isArray(soak.final_leaks) && matchingRelease && metadata.evidence?.soak && metadata.evidence?.lease;
 const failedLease = !lease || lease.success !== lease.trials;
@@ -268,9 +268,9 @@ const fields = {
   exec_tail: await execTail(options['exec-events']),
   host_interruptions: interruptionReports.length ? '## Host interruptions (' + interruptionRows.length + ')\n\n' +
     'The single-host soak reports these observations separately from its data-plane SLIs. ' +
-    'A terminal interruption ends the measured window. Reboot recovery is tracked in the fault matrix.\n\n' +
-    (interruptionRows.length ? table(['Run', 'Cause', 'Started (UTC)', 'Returned (UTC) or run disposition',
-      'Last live host sample (UTC)', 'Notice', 'Affected observations'], interruptionRows) + '\n\n' : '') : '',
+    'A terminal interruption ends the measured window. Reboot recovery is tracked in the fault matrix.\n' +
+    (interruptionRows.length ? '\n' + table(['Run', 'Cause', 'Started (UTC)', 'Returned (UTC) or run disposition',
+      'Last live host sample (UTC)', 'Notice', 'Affected observations'], interruptionRows) + '\n' : '') : '',
   faults: table(['Fault', 'Expected behavior', 'Outcome', 'Recovery / budget', 'Failed checks', 'Failure issue'],
     [...new Set([...requiredFaults, ...byFault.keys()])].flatMap((name) => {
       const runs = byFault.get(name) ?? [{}];
@@ -287,12 +287,14 @@ const fields = {
     '- Failed checks ' + text(soak.gate?.failed?.join(', ') || 'none recorded'),
     '- Missing evidence ' + text(soak.gate?.insufficient?.filter((item) => !soak.gate.failed?.includes(item)).join(', ') || 'none recorded'),
     '- Run and cleanup errors ' + text([soak.error, soak.cleanup_error, lease?.error].filter(Boolean).join(', ') || 'none recorded'),
+    ...(soak.host_state_error ? ['- Host state error ' + text(soak.host_state_error)] : []),
     '- Spend ' + (Number.isFinite(metadata.spend_usd) ? '$' + number(metadata.spend_usd) + ' ' + text(metadata.spend_basis) : 'unmeasured'),
     '- Owner decision ' + link('Approval and rationale', metadata.owner_decision),
     ...(metadata.notes ?? []).map((note) => '- ' + text(note)),
   ].join('\n'),
 };
 const template = readFileSync(new URL('../../docs/reliability/template.md', import.meta.url), 'utf8');
+const reportTemplate = fields.host_interruptions ? template : template.replace('{{host_interruptions}}\n', '');
 
 function render(component, version, directory) {
   const subject = metadata[component];
@@ -306,7 +308,7 @@ function render(component, version, directory) {
       (matchingRelease ? `<!-- tested-artifact ${subject.commit} ${subject.artifact_sha256} -->\n\n` : '') +
       'Soak gate **' + text(soak.gate?.status ?? 'incomplete') + '**. Release evidence **' + (accepted ? 'accepted' : 'pending') + '**.',
   };
-  return { path: join(directory, version + '.md'), body: template.replace(/\{\{(\w+)\}\}/g, (_, key) => reportFields[key]) };
+  return { path: join(directory, version + '.md'), body: reportTemplate.replace(/\{\{(\w+)\}\}/g, (_, key) => reportFields[key]) };
 }
 
 const outputs = [render(options.component, options.version, options['output-dir'])];

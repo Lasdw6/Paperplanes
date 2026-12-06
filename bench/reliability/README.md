@@ -59,13 +59,13 @@ Pass `--host-state FILE` to accept a terminal host-state update from an independ
 }
 ~~~
 
-Use the effective interruption time in Unix milliseconds, with synchronized clocks. The supported causes are `spot-reclaim`, `backstop-termination`, `host-terminated`, and `host-stopped`. The optional notice status is `observed`, `not-observed`, or `unknown` (the default). A notice by itself leaves the run active. So do SSH failures and runtime API errors while the observer has supplied no terminal state. An invalid update stops the run with a host-state error.
+Use the effective interruption time in Unix milliseconds, with synchronized clocks. The supported causes are `spot-reclaim`, `backstop-termination`, `host-terminated`, and `host-stopped`. The optional notice status is `observed`, `not-observed`, or `unknown` (the default). A notice by itself leaves the run active. So do SSH failures and runtime API errors while the observer has supplied no terminal state. An invalid update, including a loss time at or before the latest successful host sample, stops the run with a host-state error.
 
 On verified terminal loss, the runner checkpoints the measured window through the interruption, stops sampling and issuing requests, and marks final cleanup evidence unavailable. The report records the cause, time, last live host sample when available, notice status, and affected operations. Raw events retain the observed request outcomes. Preserve the interrupted attempt and use On-Demand capacity for the replacement release run when quota permits.
 
 ## SLIs and initial targets
 
-Use the all-run and steady-state windows. The steady-state calculation excludes scheduled fault, recovery and reconciliation windows. Attribute attempts that overlap a fault window to that fault, including requests already in flight when injection starts. Both SLI windows exclude failed attempts that overlap a verified host reboot or terminal interruption, and observations after terminal loss. The host interruption counts retain those observations, while the reboot fault still measures recovery and integrity. API counters count individual HTTP attempts.
+Use the all-run and steady-state windows. The steady-state calculation excludes scheduled fault, recovery and reconciliation windows. Attribute attempts that overlap a fault window to that fault, including requests already in flight when injection starts. Both SLI windows exclude failed attempts that overlap a verified host reboot. On terminal loss, both windows end at the interruption time. Transport failures after the last successful host sample and observations after the interruption are counted under host loss. Earlier failures and HTTP error responses received before terminal loss stay in the SLIs. The reboot fault still measures recovery and integrity. API counters count individual HTTP attempts.
 
 | SLI | Formula and collection | Initial target |
 | --- | --- | --- |
@@ -169,6 +169,8 @@ A fault entry can supply a `hook` array containing the executable and its argume
 | Spot notice | Run `hooks.py spot CONFIG`. The loopback IMDSv2 endpoint is passed to the verification command as `AWS_EC2_METADATA_SERVICE_ENDPOINT`. The helper counts notice polls and requires `drain_observed:true` in verification. An empty config exercises the mock against a stock setup with no consumer. |
 | Host crash | Use `hooks.py crash CONFIG` on the external runner with `host`, `host_script`, and `disk_check` fields. Use the same SSH endpoint as the soak. The adapter guards runtime startup, hard reboots the dedicated Linux host, checks offline disks, and re-enables startup. If SSH stays unavailable, restore service startup with `sudo python3 host.py crash-restore RUN_ID` once the host returns. |
 | Upgrade | Attempt the unmodified next-release installer with the workload active. Return `applied:true`, `stock_installer:true`, `before_version`, `after_version` and `installed:true` only when the installer succeeds. Capture refusal and service evidence otherwise. |
+
+If the runner dies mid-injection, restore the run's guard on the dedicated host after it returns with `sudo python3 /path/to/host.py crash-restore RUN_ID`.
 
 For clone-init, pass `--clone-hook /absolute/path/to/executable --clone-at SECONDS`. The hook receives the same context and returns `{"passed":true,"evidence":{...}}` on success. The clone-init work supplies the isolated `firecracker::warm::metal_tests::concurrent_pool_adoption_stress` fixture. Use that entry point on a separate fixture host, or use a release adapter whose load stays within the calibrated cohort. [#55](https://github.com/Lasdw6/Paperplanes/pull/55) · [#38](https://github.com/Lasdw6/Paperplanes/issues/38) · [#53](https://github.com/Lasdw6/Paperplanes/issues/53)
 
