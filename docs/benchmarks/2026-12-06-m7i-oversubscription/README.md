@@ -178,6 +178,17 @@ host write side of provisioning.
 [Idle I/O counters](raw/min-idle-128-retry/io-attribution.json)
 · [Light I/O counters](raw/min-light-128/io-attribution.json)
 
+The guest `vmlinux` asset is 42.23 MiB and lives on the ext4 root volume.
+Each freshly staged jail receives a separate `vmlinux` inode on the XFS
+sandbox volume. `stage_kernel` attempts a reflink and falls back to a
+sparse full copy across these mounts. From the start of create through the
+second 592-guest idle hold, the sandbox device wrote 21,860.18 MiB. Kernel
+staging produces host writes that can flush after the guests are ready.
+The proposed fix caches one verified, immutable kernel per digest on the
+sandbox volume and shares it across newly staged jails.
+[Kernel staging code](https://github.com/Lasdw6/Paperplanes/blob/2fe9c2e18c528d3285cb7747b042fb118e94b66b/crates/pp-vmm/src/firecracker.rs#L2176-L2187)
+· [Kernel reuse follow-up](https://github.com/Lasdw6/Paperplanes/issues/111)
+
 The 500 MiB/s gp3 limit bound the post-create flush in the first minute.
 Idle write p95 fell to 2.53 MiB/s in the third 30-second interval and was
 near zero after two minutes. Runtime logs and the server database were on
