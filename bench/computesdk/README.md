@@ -37,7 +37,8 @@ git checkout --detach FETCH_HEAD
 pnpm install --frozen-lockfile --ignore-scripts
 pnpm -r --filter './packages/**' run build
 pnpm add -Dw "file:$PP_RUNTIME_CHECKOUT/clients/node" --ignore-scripts
-cp "$PP_RUNTIME_CHECKOUT/bench/computesdk/paperplanes.ts" benchmarks/sandbox/
+cp "$PP_RUNTIME_CHECKOUT"/bench/computesdk/{paperplanes.ts,evidence.ts,paperplanes-dax.bench.ts,paperplanes-tti.bench.ts} \
+  benchmarks/sandbox/
 cat >> benchmarks/sandbox/providers.ts <<'TS'
 
 import { paperplanesParticipant } from './paperplanes.js';
@@ -48,10 +49,11 @@ ln -s ../.pnpm/@computesdk+provider@2.1.31/node_modules/@computesdk/provider \
   node_modules/@computesdk/provider
 
 export PP_BENCH_URL PP_BENCH_OPERATE_TOKEN PP_BENCH_ADMIN_TOKEN
+export PP_BENCH_HOST_COLLECTOR=/path/to/runner-collect-memory
 export PP_BENCH_PROFILE=agent-burst
 # Set NODE_EXTRA_CA_CERTS to your CA file if the endpoint uses a private CA.
 pnpm exec tsx packages/benchsdk-runner/dist/bin.js run \
-  benchmarks/sandbox/tti.bench.ts --provider paperplanes \
+  benchmarks/sandbox/paperplanes-tti.bench.ts --provider paperplanes \
   --iterations 100 --concurrency 100 --no-ingest
 ```
 
@@ -59,6 +61,43 @@ Supply the URL and bearer values through your runner's secret store. The
 public harness writes `results/burst_tti/latest.json`. The task emits a
 sandbox ID in its logs for correlation. Replace those IDs with sample
 numbers before publishing traces.
+
+### Failure evidence
+
+Set `PP_BENCH_HOST_COLLECTOR` to an executable on the runner that passes
+one argument, a sandbox UUID or `--check-log`, to `collect-memory.py`
+running as root on the runtime host. Use the private SSH path and restrict
+the benchmark credential to this read-only helper when possible. For
+example, with a configured SSH host alias and permission to run the helper:
+
+```sh
+#!/bin/sh
+exec ssh -o BatchMode=yes -o ConnectTimeout=2 bench-host \
+  sudo -n python3 -B /checkout/bench/computesdk/collect-memory.py "$1"
+```
+
+Keep `pp_exec_stats` at warning level on the node for timed runs. For a
+systemd override, use `Environment=RUST_LOG=info,pp_exec_stats=warn`. This
+keeps guest OOM warnings available while detailed exec sampling stays off.
+Before the first timed attempt, both Paperplanes entrypoints check the live
+systemd node process and write its effective logging configuration to the
+evidence directory. They fail before running if the target cannot emit warnings.
+The Paperplanes participant requires this wrapped task context and verifies
+the preflight on its first create.
+
+Every Paperplanes result in `latest.json` includes `guest_oom_kills`.
+The field is null when the runtime supplied no count. A positive count
+fails the attempt even when the command exits zero. Before destroying a
+sandbox with a failed or unfinished exec or an incomplete DAX result,
+the adapter captures guest `dmesg` and the host cgroup's
+`memory.events` and `memory.peak`. The two collectors run independently
+with bounded timeouts. The adapter records collection errors and retries
+cleanup with a bounded backoff. Capture happens after workload timing ends.
+Launch failures without a sandbox have no guest or cgroup to inspect.
+
+Evidence is written to `results/paperplanes-evidence` on the runner,
+or to the directory named by `PP_BENCH_EVIDENCE_DIR`. Use a private
+directory and review the guest output before publishing it.
 
 The adapter shares the runtime's Node HTTP client across ComputeSDK
 iterations. It negotiates HTTP/2 when the TLS proxy offers it and falls
@@ -100,7 +139,7 @@ the DAX profile and set `PP_BENCH_PROFILE` to the resulting ID.
 ```sh
 export PP_BENCH_PROFILE=agent-dax
 pnpm exec tsx packages/benchsdk-runner/dist/bin.js run \
-  benchmarks/sandbox/dax.bench.ts --provider paperplanes \
+  benchmarks/sandbox/paperplanes-dax.bench.ts --provider paperplanes \
   --iterations 1 --concurrency 1 --no-ingest
 ```
 
