@@ -1,0 +1,68 @@
+{
+  "failed_attempts": [
+    {
+      "attempt": 7,
+      "total_ms": 108159,
+      "phases_completed": 6,
+      "guest_memtotal_kib": 16401376,
+      "failed_phase": "typecheck",
+      "package": "opencode",
+      "child_process": "tsgo --noEmit",
+      "source_excerpt": "opencode:typecheck:   signal: 'SIGKILL',",
+      "exec_exit_code": 1,
+      "kill_source": "unresolved"
+    },
+    {
+      "attempt": 45,
+      "total_ms": 199564,
+      "phases_completed": 6,
+      "guest_memtotal_kib": 16401376,
+      "failed_phase": "typecheck",
+      "package": "opencode",
+      "child_process": "tsgo --noEmit",
+      "source_excerpt": "opencode:typecheck:   signal: 'SIGKILL',",
+      "exec_exit_code": 1,
+      "kill_source": "unresolved"
+    },
+    {
+      "attempt": 72,
+      "total_ms": 71928,
+      "phases_completed": 6,
+      "guest_memtotal_kib": 16401376,
+      "failed_phase": "typecheck",
+      "package": "opencode",
+      "child_process": "tsgo --noEmit",
+      "source_excerpt": "opencode:typecheck:   signal: 'SIGKILL',",
+      "exec_exit_code": 1,
+      "kill_source": "unresolved"
+    },
+    {
+      "attempt": 100,
+      "total_ms": 136019,
+      "phases_completed": 6,
+      "guest_memtotal_kib": 16401376,
+      "failed_phase": "typecheck",
+      "package": "opencode",
+      "child_process": "tsgo --noEmit",
+      "source_excerpt": "opencode:typecheck:   signal: 'SIGKILL',",
+      "exec_exit_code": 1,
+      "kill_source": "unresolved"
+    }
+  ],
+  "diagnostic_coverage": {
+    "runtime_oom_log_target": "pp_exec_stats",
+    "m5n_log_filter": "pp_exec_stats=off",
+    "guest_oom_kills_retained_by_adapter": false,
+    "failed_attempt_guest_dmesg_retained": false,
+    "failed_attempt_host_cgroup_memory_events_retained": false,
+    "active_dax_cpuset_samples": 26
+  },
+  "alpha11_m5n_observations": {
+    "official_successes": 1,
+    "official_attempts": 1,
+    "other_successful_observations": 5,
+    "guest_memory_mib": 16384,
+    "shared_typecheck_command": "bun typecheck (repository script runs bun turbo typecheck)",
+    "density_only_typecheck_concurrency_cap": 2
+  }
+}

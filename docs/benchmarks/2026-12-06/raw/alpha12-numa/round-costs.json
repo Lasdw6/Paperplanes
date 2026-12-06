@@ -1,0 +1,98 @@
+[
+  {
+    "round": "pp-numa-a12-m5n-1206",
+    "termination_requested_utc": "2026-12-06T19:52:35+00:00",
+    "verified_utc": "2026-12-06T20:14:59.589289+00:00",
+    "dax_window_seconds": 8214.0,
+    "dax_window_usd": 13.402295090182648,
+    "dax_cost_per_requested_attempt_usd": 0.13402295090182648,
+    "total_usd": 14.245410543683903,
+    "round_cost_per_requested_attempt_usd": 0.14245410543683903,
+    "resources": {
+      "host": {
+        "instance_type": "m5n.metal",
+        "market": "on-demand",
+        "zone": "us-east-2a",
+        "launch_utc": "2026-12-06T17:27:33+00:00",
+        "prices": [
+          {
+            "utc": "2026-12-06T17:27:33+00:00",
+            "usd_per_hour": 5.712
+          }
+        ],
+        "gp3_gib": 672,
+        "fixed_hourly_usd": 0.11973972602739726,
+        "compute_usd": 13.807173333333333,
+        "gp3_and_ipv4_upper_bound_usd": 0.3341599580485121,
+        "dax_compute_and_fixed_usd": 13.30608614155251
+      },
+      "runner": {
+        "instance_type": "c7i.large",
+        "market": "spot",
+        "zone": "us-east-2a",
+        "launch_utc": "2026-12-06T17:27:37+00:00",
+        "prices": [
+          {
+            "utc": "2026-12-06T12:00:00+00:00",
+            "usd_per_hour": 0.0364
+          },
+          {
+            "utc": "2026-12-06T19:00:00+00:00",
+            "usd_per_hour": 0.0361
+          }
+        ],
+        "gp3_gib": 8,
+        "fixed_hourly_usd": 0.005876712328767124,
+        "compute_usd": 0.08768352777777778,
+        "gp3_and_ipv4_upper_bound_usd": 0.016393724524280822,
+        "dax_compute_and_fixed_usd": 0.09620894863013699
+      }
+    }
+  },
+  {
+    "round": "pp-numa-a12-r7iz-1206-od",
+    "termination_requested_utc": "2026-12-06T20:35:07.046280+00:00",
+    "verified_utc": "2026-12-06T20:44:50.456209+00:00",
+    "dax_window_seconds": 59.0,
+    "dax_window_usd": 0.10108964136225267,
+    "dax_cost_per_requested_attempt_usd": 0.10108964136225267,
+    "total_usd": 0.7572706677444597,
+    "round_cost_per_requested_attempt_usd": 0.7572706677444597,
+    "resources": {
+      "host": {
+        "instance_type": "r7iz.metal-16xl",
+        "market": "on-demand",
+        "zone": "us-east-2b",
+        "launch_utc": "2026-12-06T20:27:57+00:00",
+        "prices": [
+          {
+            "utc": "2026-12-06T20:27:57+00:00",
+            "usd_per_hour": 5.952
+          }
+        ],
+        "gp3_gib": 672,
+        "fixed_hourly_usd": 0.11973972602739726,
+        "compute_usd": 0.7110098496,
+        "gp3_and_ipv4_upper_bound_usd": 0.03370860244622907,
+        "dax_compute_and_fixed_usd": 0.09950906773211568
+      },
+      "runner": {
+        "instance_type": "c7i.large",
+        "market": "on-demand",
+        "zone": "us-east-2b",
+        "launch_utc": "2026-12-06T20:28:02+00:00",
+        "prices": [
+          {
+            "utc": "2026-12-06T20:28:02+00:00",
+            "usd_per_hour": 0.08925
+          }
+        ],
+        "gp3_gib": 20,
+        "fixed_hourly_usd": 0.007191780821917808,
+        "compute_usd": 0.010537605691666667,
+        "gp3_and_ipv4_upper_bound_usd": 0.002014610006563927,
+        "dax_compute_and_fixed_usd": 0.0015805736301369863
+      }
+    }
+  }
+]

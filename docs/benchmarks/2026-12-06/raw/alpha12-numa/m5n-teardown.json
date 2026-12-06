@@ -1,0 +1,21 @@
+{
+  "round": "pp-numa-a12-m5n-1206",
+  "termination_requested_utc": "2026-12-06T19:52:35+00:00",
+  "verified_utc": "2026-12-06T20:14:59.589289+00:00",
+  "remaining": {
+    "volumes": 0,
+    "enis": 0,
+    "spots": 0,
+    "subnets": 0,
+    "gateways": 0,
+    "security_groups": 0,
+    "route_tables": 0,
+    "network_acls": 0,
+    "vpcs": 0,
+    "key_pairs": 0,
+    "instances": 0,
+    "active_metal_account_wide": 0
+  },
+  "teardown_continued_utc": "2026-12-06T20:02:21.936006+00:00",
+  "termination_requested_source": "EC2 StateTransitionReason before the second scoped inventory loop"
+}

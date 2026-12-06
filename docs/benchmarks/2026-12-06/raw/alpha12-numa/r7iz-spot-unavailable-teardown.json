@@ -1,0 +1,19 @@
+{
+  "round": "pp-numa-a12-r7iz-1206",
+  "termination_requested_utc": "2026-12-06T20:23:12.911705+00:00",
+  "verified_utc": "2026-12-06T20:25:31.638926+00:00",
+  "remaining": {
+    "volumes": 0,
+    "enis": 0,
+    "spots": 0,
+    "subnets": 0,
+    "gateways": 0,
+    "security_groups": 0,
+    "route_tables": 0,
+    "network_acls": 0,
+    "vpcs": 0,
+    "key_pairs": 0,
+    "instances": 0,
+    "active_metal_account_wide": 0
+  }
+}

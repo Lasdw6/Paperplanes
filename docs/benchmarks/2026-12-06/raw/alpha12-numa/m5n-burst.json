@@ -1,0 +1,421 @@
+{
+  "timing": {
+    "start_utc": "2026-12-06T19:51:37Z",
+    "end_utc": "2026-12-06T19:51:41Z",
+    "harness_exit": 0,
+    "requested_attempts": 100,
+    "concurrency": 100
+  },
+  "requested_attempts": 100,
+  "recorded": 100,
+  "successes": 100,
+  "failed_destroy_log_entries": 0,
+  "summary_tti_ms": {
+    "median": 447.93,
+    "p95": 580.55,
+    "p99": 583.36
+  },
+  "untrimmed_max_ms": 608.44,
+  "attempts": [
+    {
+      "attempt": 1,
+      "tti_ms": 210.38
+    },
+    {
+      "attempt": 2,
+      "tti_ms": 221.31
+    },
+    {
+      "attempt": 3,
+      "tti_ms": 258.2
+    },
+    {
+      "attempt": 4,
+      "tti_ms": 265.19
+    },
+    {
+      "attempt": 5,
+      "tti_ms": 244.52
+    },
+    {
+      "attempt": 6,
+      "tti_ms": 418.4
+    },
+    {
+      "attempt": 7,
+      "tti_ms": 249.41
+    },
+    {
+      "attempt": 8,
+      "tti_ms": 431.79
+    },
+    {
+      "attempt": 9,
+      "tti_ms": 318.01
+    },
+    {
+      "attempt": 10,
+      "tti_ms": 321.19
+    },
+    {
+      "attempt": 11,
+      "tti_ms": 407.3
+    },
+    {
+      "attempt": 12,
+      "tti_ms": 239.99
+    },
+    {
+      "attempt": 13,
+      "tti_ms": 265.76
+    },
+    {
+      "attempt": 14,
+      "tti_ms": 242.84
+    },
+    {
+      "attempt": 15,
+      "tti_ms": 464.01
+    },
+    {
+      "attempt": 16,
+      "tti_ms": 421.21
+    },
+    {
+      "attempt": 17,
+      "tti_ms": 538.3
+    },
+    {
+      "attempt": 18,
+      "tti_ms": 423.24
+    },
+    {
+      "attempt": 19,
+      "tti_ms": 382.03
+    },
+    {
+      "attempt": 20,
+      "tti_ms": 266.3
+    },
+    {
+      "attempt": 21,
+      "tti_ms": 281.07
+    },
+    {
+      "attempt": 22,
+      "tti_ms": 280.25
+    },
+    {
+      "attempt": 23,
+      "tti_ms": 232.4
+    },
+    {
+      "attempt": 24,
+      "tti_ms": 540.28
+    },
+    {
+      "attempt": 25,
+      "tti_ms": 318.36
+    },
+    {
+      "attempt": 26,
+      "tti_ms": 321.49
+    },
+    {
+      "attempt": 27,
+      "tti_ms": 584.59
+    },
+    {
+      "attempt": 28,
+      "tti_ms": 553.47
+    },
+    {
+      "attempt": 29,
+      "tti_ms": 579.26
+    },
+    {
+      "attempt": 30,
+      "tti_ms": 561.37
+    },
+    {
+      "attempt": 31,
+      "tti_ms": 580.55
+    },
+    {
+      "attempt": 32,
+      "tti_ms": 370.94
+    },
+    {
+      "attempt": 33,
+      "tti_ms": 490.42
+    },
+    {
+      "attempt": 34,
+      "tti_ms": 419.75
+    },
+    {
+      "attempt": 35,
+      "tti_ms": 296.79
+    },
+    {
+      "attempt": 36,
+      "tti_ms": 557.03
+    },
+    {
+      "attempt": 37,
+      "tti_ms": 583.36
+    },
+    {
+      "attempt": 38,
+      "tti_ms": 466.89
+    },
+    {
+      "attempt": 39,
+      "tti_ms": 368.55
+    },
+    {
+      "attempt": 40,
+      "tti_ms": 415.22
+    },
+    {
+      "attempt": 41,
+      "tti_ms": 479.95
+    },
+    {
+      "attempt": 42,
+      "tti_ms": 412.83
+    },
+    {
+      "attempt": 43,
+      "tti_ms": 385.5
+    },
+    {
+      "attempt": 44,
+      "tti_ms": 583.02
+    },
+    {
+      "attempt": 45,
+      "tti_ms": 410.13
+    },
+    {
+      "attempt": 46,
+      "tti_ms": 465.3
+    },
+    {
+      "attempt": 47,
+      "tti_ms": 410.79
+    },
+    {
+      "attempt": 48,
+      "tti_ms": 557.96
+    },
+    {
+      "attempt": 49,
+      "tti_ms": 479.25
+    },
+    {
+      "attempt": 50,
+      "tti_ms": 506.38
+    },
+    {
+      "attempt": 51,
+      "tti_ms": 500.12
+    },
+    {
+      "attempt": 52,
+      "tti_ms": 409.28
+    },
+    {
+      "attempt": 53,
+      "tti_ms": 571.14
+    },
+    {
+      "attempt": 54,
+      "tti_ms": 568.21
+    },
+    {
+      "attempt": 55,
+      "tti_ms": 502.44
+    },
+    {
+      "attempt": 56,
+      "tti_ms": 275.04
+    },
+    {
+      "attempt": 57,
+      "tti_ms": 427.41
+    },
+    {
+      "attempt": 58,
+      "tti_ms": 407.41
+    },
+    {
+      "attempt": 59,
+      "tti_ms": 467.84
+    },
+    {
+      "attempt": 60,
+      "tti_ms": 558.32
+    },
+    {
+      "attempt": 61,
+      "tti_ms": 413.81
+    },
+    {
+      "attempt": 62,
+      "tti_ms": 529.9
+    },
+    {
+      "attempt": 63,
+      "tti_ms": 483.1
+    },
+    {
+      "attempt": 64,
+      "tti_ms": 308.99
+    },
+    {
+      "attempt": 65,
+      "tti_ms": 419.88
+    },
+    {
+      "attempt": 66,
+      "tti_ms": 555.39
+    },
+    {
+      "attempt": 67,
+      "tti_ms": 531.89
+    },
+    {
+      "attempt": 68,
+      "tti_ms": 608.44
+    },
+    {
+      "attempt": 69,
+      "tti_ms": 561.22
+    },
+    {
+      "attempt": 70,
+      "tti_ms": 286.1
+    },
+    {
+      "attempt": 71,
+      "tti_ms": 543.84
+    },
+    {
+      "attempt": 72,
+      "tti_ms": 364.84
+    },
+    {
+      "attempt": 73,
+      "tti_ms": 580.79
+    },
+    {
+      "attempt": 74,
+      "tti_ms": 456.23
+    },
+    {
+      "attempt": 75,
+      "tti_ms": 532.54
+    },
+    {
+      "attempt": 76,
+      "tti_ms": 399.45
+    },
+    {
+      "attempt": 77,
+      "tti_ms": 459.56
+    },
+    {
+      "attempt": 78,
+      "tti_ms": 572.99
+    },
+    {
+      "attempt": 79,
+      "tti_ms": 462.44
+    },
+    {
+      "attempt": 80,
+      "tti_ms": 578.56
+    },
+    {
+      "attempt": 81,
+      "tti_ms": 431.3
+    },
+    {
+      "attempt": 82,
+      "tti_ms": 448.3
+    },
+    {
+      "attempt": 83,
+      "tti_ms": 398.51
+    },
+    {
+      "attempt": 84,
+      "tti_ms": 583.99
+    },
+    {
+      "attempt": 85,
+      "tti_ms": 567.18
+    },
+    {
+      "attempt": 86,
+      "tti_ms": 447.57
+    },
+    {
+      "attempt": 87,
+      "tti_ms": 530.29
+    },
+    {
+      "attempt": 88,
+      "tti_ms": 586.3
+    },
+    {
+      "attempt": 89,
+      "tti_ms": 501.21
+    },
+    {
+      "attempt": 90,
+      "tti_ms": 500.06
+    },
+    {
+      "attempt": 91,
+      "tti_ms": 414.95
+    },
+    {
+      "attempt": 92,
+      "tti_ms": 500.55
+    },
+    {
+      "attempt": 93,
+      "tti_ms": 366.97
+    },
+    {
+      "attempt": 94,
+      "tti_ms": 287.52
+    },
+    {
+      "attempt": 95,
+      "tti_ms": 433.48
+    },
+    {
+      "attempt": 96,
+      "tti_ms": 458.41
+    },
+    {
+      "attempt": 97,
+      "tti_ms": 580.98
+    },
+    {
+      "attempt": 98,
+      "tti_ms": 429.23
+    },
+    {
+      "attempt": 99,
+      "tti_ms": 588.89
+    },
+    {
+      "attempt": 100,
+      "tti_ms": 569.79
+    }
+  ]
+}

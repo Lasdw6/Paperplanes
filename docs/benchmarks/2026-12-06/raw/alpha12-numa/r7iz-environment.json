@@ -1,0 +1,75 @@
+{
+  "runtime": "v0.1.0-alpha.12",
+  "runtime_sha256": "ce830cc6ed24abcec511815df56fc7c5d19c4084f715ddc620c9006955109a03",
+  "release_commit": "f3eca4e9b96bc891e76f8ec2780eec2e48d3e1f9",
+  "host": "r7iz.metal-16xl",
+  "runner": "c7i.large",
+  "zone": "us-east-2b",
+  "host_market": "on-demand",
+  "runner_market": "on-demand",
+  "ami": "ami-05ae021d2a6f8d5a2",
+  "ubuntu": "24.04",
+  "kernel": "7.0.0-1021-aws",
+  "firecracker": "Firecracker v1.14.1",
+  "topology": [
+    "CPU(s):                                  64",
+    "Model name:                              Intel(R) Xeon(R) Gold 6455B",
+    "Socket(s):                               1",
+    "NUMA node(s):                            1",
+    "NUMA node0 CPU(s):                       0-63"
+  ],
+  "baseline_node_diagnostics": {
+    "numa_nodes": [],
+    "instances_per_node": {
+      "None": 16
+    },
+    "host_limits": {
+      "host_logical_cpus": 64,
+      "cpu_oversubscription": 1,
+      "committed_vcpus": 16,
+      "vcpu_limit": 64,
+      "host_memory_mib": 515572,
+      "available_memory_mib": 510375,
+      "memory_reserve_mib": 2048,
+      "memory_oversubscription": 1,
+      "committed_memory_mib": 27648,
+      "memory_limit_mib": 513524,
+      "disk_swap_mib": 0,
+      "free_disk_swap_mib": 0,
+      "memory_full_pressure": false
+    },
+    "parked_profile_counts": {},
+    "active_dax_placement": []
+  },
+  "storage": {
+    "type": "gp3",
+    "gib": 640,
+    "iops": 6000,
+    "mib_per_second": 500,
+    "encrypted": true,
+    "fs": "XFS reflink",
+    "disk_engine": "Sync"
+  },
+  "transport": "private TLS, HTTP/2",
+  "runner_node": "v24.23.0",
+  "runner_pnpm": "10.33.0",
+  "computesdk_commit": "5cf32d05b39e97a15072cf1b546dba7117d84a85",
+  "failure_evidence": {
+    "adapter_commit": "cce6bac2a8099d481321693030a61d8dc35a783f",
+    "guest_oom_log_level": "warn",
+    "host_cgroup_preflight": true,
+    "host_transport": "restricted private SSH",
+    "initial_preflight_failure": "SSH parsed --check-log as a client option before a timed task started",
+    "ssh_argument_separator_verified_utc": "2026-12-06T20:32:38Z",
+    "timed_node_logging": {
+      "dax": {
+        "rust_log": "info,pp_vmm::firecracker=debug,pp_create=debug,pp_exec=debug,pp_http=debug,pp_exec_stats=warn",
+        "pp_exec_stats": "warn"
+      },
+      "burst": {
+        "rust_log": "info,pp_vmm::firecracker=debug,pp_create=debug,pp_exec=debug,pp_http=debug,pp_exec_stats=warn",
+        "pp_exec_stats": "warn"
+      }
+    }
+  }
+}

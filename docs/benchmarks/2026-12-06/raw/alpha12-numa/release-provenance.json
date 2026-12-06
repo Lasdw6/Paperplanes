@@ -1,0 +1,22 @@
+{
+  "version": "v0.1.0-alpha.12",
+  "draft": true,
+  "source_commit": "f3eca4e9b96bc891e76f8ec2780eec2e48d3e1f9",
+  "workflow_run": "https://github.com/Lasdw6/Paperplanes/actions/runs/47678632317",
+  "manifest_sha256": "4baab5ba681f3a6ffacca5f982e944ad0bf27d19cc6e22cc4f5db02cc4797048",
+  "verified_assets": [
+    "paperplanes",
+    "pp-guest",
+    "vmlinux",
+    "rootfs.ext4.zst",
+    "guest-protocol"
+  ],
+  "runtime_sha256": "ce830cc6ed24abcec511815df56fc7c5d19c4084f715ddc620c9006955109a03",
+  "asset_sha256": {
+    "paperplanes": "ce830cc6ed24abcec511815df56fc7c5d19c4084f715ddc620c9006955109a03",
+    "pp-guest": "4e78ff92adafcf7fcfb4ada9fc4db4b9db11b9cb81285eb5af373656d7a47742",
+    "vmlinux": "e41c7048bd2475e7e788153823fcb9166a7e0b78c4c443bd6446d015fa735f53",
+    "rootfs.ext4.zst": "ea9562ba688399801cfaf5b270e7d7b083374fe9e3dad33db8e03a57b5f33cab",
+    "guest-protocol": "7de1555df0c2700329e815b93b32c571c3ea54dc967b89e81ab73b9972b72d1d"
+  }
+}

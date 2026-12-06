@@ -1,0 +1,521 @@
+{
+  "timing": {
+    "start_utc": "2026-12-06T20:34:24Z",
+    "end_utc": "2026-12-06T20:34:29Z",
+    "harness_exit": 0,
+    "requested_attempts": 100,
+    "concurrency": 100
+  },
+  "requested_attempts": 100,
+  "recorded": 100,
+  "successes": 100,
+  "failed_destroy_log_entries": 0,
+  "summary_tti_ms": {
+    "median": 301.43,
+    "p95": 425.42,
+    "p99": 436.89
+  },
+  "untrimmed_max_ms": 452.58,
+  "attempts": [
+    {
+      "attempt": 1,
+      "tti_ms": 99.52,
+      "guest_oom_kills": null
+    },
+    {
+      "attempt": 2,
+      "tti_ms": 423.34,
+      "guest_oom_kills": null
+    },
+    {
+      "attempt": 3,
+      "tti_ms": 123.94,
+      "guest_oom_kills": null
+    },
+    {
+      "attempt": 4,
+      "tti_ms": 273.23,
+      "guest_oom_kills": null
+    },
+    {
+      "attempt": 5,
+      "tti_ms": 416.7,
+      "guest_oom_kills": null
+    },
+    {
+      "attempt": 6,
+      "tti_ms": 337.09,
+      "guest_oom_kills": null
+    },
+    {
+      "attempt": 7,
+      "tti_ms": 139.44,
+      "guest_oom_kills": null
+    },
+    {
+      "attempt": 8,
+      "tti_ms": 149.24,
+      "guest_oom_kills": null
+    },
+    {
+      "attempt": 9,
+      "tti_ms": 242.29,
+      "guest_oom_kills": null
+    },
+    {
+      "attempt": 10,
+      "tti_ms": 285.01,
+      "guest_oom_kills": null
+    },
+    {
+      "attempt": 11,
+      "tti_ms": 237.44,
+      "guest_oom_kills": null
+    },
+    {
+      "attempt": 12,
+      "tti_ms": 162.64,
+      "guest_oom_kills": null
+    },
+    {
+      "attempt": 13,
+      "tti_ms": 290.54,
+      "guest_oom_kills": null
+    },
+    {
+      "attempt": 14,
+      "tti_ms": 124.87,
+      "guest_oom_kills": null
+    },
+    {
+      "attempt": 15,
+      "tti_ms": 212.3,
+      "guest_oom_kills": null
+    },
+    {
+      "attempt": 16,
+      "tti_ms": 297.6,
+      "guest_oom_kills": null
+    },
+    {
+      "attempt": 17,
+      "tti_ms": 429.09,
+      "guest_oom_kills": null
+    },
+    {
+      "attempt": 18,
+      "tti_ms": 152.12,
+      "guest_oom_kills": null
+    },
+    {
+      "attempt": 19,
+      "tti_ms": 137.13,
+      "guest_oom_kills": null
+    },
+    {
+      "attempt": 20,
+      "tti_ms": 198.95,
+      "guest_oom_kills": null
+    },
+    {
+      "attempt": 21,
+      "tti_ms": 219.81,
+      "guest_oom_kills": null
+    },
+    {
+      "attempt": 22,
+      "tti_ms": 211.44,
+      "guest_oom_kills": null
+    },
+    {
+      "attempt": 23,
+      "tti_ms": 281.94,
+      "guest_oom_kills": null
+    },
+    {
+      "attempt": 24,
+      "tti_ms": 142.65,
+      "guest_oom_kills": null
+    },
+    {
+      "attempt": 25,
+      "tti_ms": 359.73,
+      "guest_oom_kills": null
+    },
+    {
+      "attempt": 26,
+      "tti_ms": 444.2,
+      "guest_oom_kills": null
+    },
+    {
+      "attempt": 27,
+      "tti_ms": 168.14,
+      "guest_oom_kills": null
+    },
+    {
+      "attempt": 28,
+      "tti_ms": 146.18,
+      "guest_oom_kills": null
+    },
+    {
+      "attempt": 29,
+      "tti_ms": 197.93,
+      "guest_oom_kills": null
+    },
+    {
+      "attempt": 30,
+      "tti_ms": 373.83,
+      "guest_oom_kills": null
+    },
+    {
+      "attempt": 31,
+      "tti_ms": 234.49,
+      "guest_oom_kills": null
+    },
+    {
+      "attempt": 32,
+      "tti_ms": 207.58,
+      "guest_oom_kills": null
+    },
+    {
+      "attempt": 33,
+      "tti_ms": 135.54,
+      "guest_oom_kills": null
+    },
+    {
+      "attempt": 34,
+      "tti_ms": 266.35,
+      "guest_oom_kills": null
+    },
+    {
+      "attempt": 35,
+      "tti_ms": 325.48,
+      "guest_oom_kills": null
+    },
+    {
+      "attempt": 36,
+      "tti_ms": 199.56,
+      "guest_oom_kills": null
+    },
+    {
+      "attempt": 37,
+      "tti_ms": 172.69,
+      "guest_oom_kills": null
+    },
+    {
+      "attempt": 38,
+      "tti_ms": 229.46,
+      "guest_oom_kills": null
+    },
+    {
+      "attempt": 39,
+      "tti_ms": 352.98,
+      "guest_oom_kills": null
+    },
+    {
+      "attempt": 40,
+      "tti_ms": 255.24,
+      "guest_oom_kills": null
+    },
+    {
+      "attempt": 41,
+      "tti_ms": 310.04,
+      "guest_oom_kills": null
+    },
+    {
+      "attempt": 42,
+      "tti_ms": 225.94,
+      "guest_oom_kills": null
+    },
+    {
+      "attempt": 43,
+      "tti_ms": 178.09,
+      "guest_oom_kills": null
+    },
+    {
+      "attempt": 44,
+      "tti_ms": 358.17,
+      "guest_oom_kills": null
+    },
+    {
+      "attempt": 45,
+      "tti_ms": 216.81,
+      "guest_oom_kills": null
+    },
+    {
+      "attempt": 46,
+      "tti_ms": 205.84,
+      "guest_oom_kills": null
+    },
+    {
+      "attempt": 47,
+      "tti_ms": 299.98,
+      "guest_oom_kills": null
+    },
+    {
+      "attempt": 48,
+      "tti_ms": 320.57,
+      "guest_oom_kills": null
+    },
+    {
+      "attempt": 49,
+      "tti_ms": 425.42,
+      "guest_oom_kills": null
+    },
+    {
+      "attempt": 50,
+      "tti_ms": 371.72,
+      "guest_oom_kills": null
+    },
+    {
+      "attempt": 51,
+      "tti_ms": 178.83,
+      "guest_oom_kills": null
+    },
+    {
+      "attempt": 52,
+      "tti_ms": 293.83,
+      "guest_oom_kills": null
+    },
+    {
+      "attempt": 53,
+      "tti_ms": 446.36,
+      "guest_oom_kills": null
+    },
+    {
+      "attempt": 54,
+      "tti_ms": 312.18,
+      "guest_oom_kills": null
+    },
+    {
+      "attempt": 55,
+      "tti_ms": 278.7,
+      "guest_oom_kills": null
+    },
+    {
+      "attempt": 56,
+      "tti_ms": 402.36,
+      "guest_oom_kills": null
+    },
+    {
+      "attempt": 57,
+      "tti_ms": 247.62,
+      "guest_oom_kills": null
+    },
+    {
+      "attempt": 58,
+      "tti_ms": 376.57,
+      "guest_oom_kills": null
+    },
+    {
+      "attempt": 59,
+      "tti_ms": 214.64,
+      "guest_oom_kills": null
+    },
+    {
+      "attempt": 60,
+      "tti_ms": 236.19,
+      "guest_oom_kills": null
+    },
+    {
+      "attempt": 61,
+      "tti_ms": 250.7,
+      "guest_oom_kills": null
+    },
+    {
+      "attempt": 62,
+      "tti_ms": 333.14,
+      "guest_oom_kills": null
+    },
+    {
+      "attempt": 63,
+      "tti_ms": 367.79,
+      "guest_oom_kills": null
+    },
+    {
+      "attempt": 64,
+      "tti_ms": 262.99,
+      "guest_oom_kills": null
+    },
+    {
+      "attempt": 65,
+      "tti_ms": 440.25,
+      "guest_oom_kills": null
+    },
+    {
+      "attempt": 66,
+      "tti_ms": 324.43,
+      "guest_oom_kills": null
+    },
+    {
+      "attempt": 67,
+      "tti_ms": 449.56,
+      "guest_oom_kills": null
+    },
+    {
+      "attempt": 68,
+      "tti_ms": 436.89,
+      "guest_oom_kills": null
+    },
+    {
+      "attempt": 69,
+      "tti_ms": 333.73,
+      "guest_oom_kills": null
+    },
+    {
+      "attempt": 70,
+      "tti_ms": 409.99,
+      "guest_oom_kills": null
+    },
+    {
+      "attempt": 71,
+      "tti_ms": 269.29,
+      "guest_oom_kills": null
+    },
+    {
+      "attempt": 72,
+      "tti_ms": 337.17,
+      "guest_oom_kills": null
+    },
+    {
+      "attempt": 73,
+      "tti_ms": 361.75,
+      "guest_oom_kills": null
+    },
+    {
+      "attempt": 74,
+      "tti_ms": 358.61,
+      "guest_oom_kills": null
+    },
+    {
+      "attempt": 75,
+      "tti_ms": 182.14,
+      "guest_oom_kills": null
+    },
+    {
+      "attempt": 76,
+      "tti_ms": 434.08,
+      "guest_oom_kills": null
+    },
+    {
+      "attempt": 77,
+      "tti_ms": 452.58,
+      "guest_oom_kills": null
+    },
+    {
+      "attempt": 78,
+      "tti_ms": 389.29,
+      "guest_oom_kills": null
+    },
+    {
+      "attempt": 79,
+      "tti_ms": 395.22,
+      "guest_oom_kills": null
+    },
+    {
+      "attempt": 80,
+      "tti_ms": 364.68,
+      "guest_oom_kills": null
+    },
+    {
+      "attempt": 81,
+      "tti_ms": 165.4,
+      "guest_oom_kills": null
+    },
+    {
+      "attempt": 82,
+      "tti_ms": 386.22,
+      "guest_oom_kills": null
+    },
+    {
+      "attempt": 83,
+      "tti_ms": 396.61,
+      "guest_oom_kills": null
+    },
+    {
+      "attempt": 84,
+      "tti_ms": 320.98,
+      "guest_oom_kills": null
+    },
+    {
+      "attempt": 85,
+      "tti_ms": 420.28,
+      "guest_oom_kills": null
+    },
+    {
+      "attempt": 86,
+      "tti_ms": 408.04,
+      "guest_oom_kills": null
+    },
+    {
+      "attempt": 87,
+      "tti_ms": 431.69,
+      "guest_oom_kills": null
+    },
+    {
+      "attempt": 88,
+      "tti_ms": 407.21,
+      "guest_oom_kills": null
+    },
+    {
+      "attempt": 89,
+      "tti_ms": 353.31,
+      "guest_oom_kills": null
+    },
+    {
+      "attempt": 90,
+      "tti_ms": 338.19,
+      "guest_oom_kills": null
+    },
+    {
+      "attempt": 91,
+      "tti_ms": 345.04,
+      "guest_oom_kills": null
+    },
+    {
+      "attempt": 92,
+      "tti_ms": 399.31,
+      "guest_oom_kills": null
+    },
+    {
+      "attempt": 93,
+      "tti_ms": 395.77,
+      "guest_oom_kills": null
+    },
+    {
+      "attempt": 94,
+      "tti_ms": 288.1,
+      "guest_oom_kills": null
+    },
+    {
+      "attempt": 95,
+      "tti_ms": 274.38,
+      "guest_oom_kills": null
+    },
+    {
+      "attempt": 96,
+      "tti_ms": 341.25,
+      "guest_oom_kills": null
+    },
+    {
+      "attempt": 97,
+      "tti_ms": 379.22,
+      "guest_oom_kills": null
+    },
+    {
+      "attempt": 98,
+      "tti_ms": 414.9,
+      "guest_oom_kills": null
+    },
+    {
+      "attempt": 99,
+      "tti_ms": 302.89,
+      "guest_oom_kills": null
+    },
+    {
+      "attempt": 100,
+      "tti_ms": 237.65,
+      "guest_oom_kills": null
+    }
+  ]
+}

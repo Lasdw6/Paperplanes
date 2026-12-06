@@ -1,0 +1,20 @@
+{
+  "metal_launch_utc": "2026-12-06T17:27:33+00:00",
+  "runner_launch_utc": "2026-12-06T17:27:37+00:00",
+  "backstop_utc": "2026-12-06T21:26:29.152373+00:00",
+  "host": {
+    "dependencies_ready": "2026-12-06T17:32:10Z",
+    "xfs_mounted": "2026-12-06T17:32:11Z",
+    "install_start": "2026-12-06T17:32:12Z",
+    "install_end": "2026-12-06T17:32:57Z",
+    "private_tls_ready": "2026-12-06T17:32:57Z",
+    "dax_profile_registered": "2026-12-06T17:33:26Z",
+    "ssh_setup_resume_utc": "2026-12-06T17:32:00Z"
+  },
+  "runner": {
+    "runner_ready": "2026-12-06T17:29:59Z"
+  },
+  "first_guest_exec_utc": "2026-12-06T17:33:30Z",
+  "smoke_wall_ms": 216,
+  "http_version": "2"
+}

@@ -1,0 +1,56 @@
+{
+  "initial_paused": 100,
+  "cpu_ratio": 3,
+  "memory_ratio": 1,
+  "restart_requested_utc": "2026-12-06T19:50:51Z",
+  "confirmed_utc": "2026-12-06T19:51:35Z",
+  "node_diagnostics": {
+    "numa_nodes": [
+      {
+        "node": 0,
+        "logical_cpus": 48,
+        "committed_vcpus": 108,
+        "vcpu_limit": 144,
+        "memory_mib": 193044,
+        "available_memory_mib": 190985,
+        "memory_reserve_mib": 1023,
+        "committed_memory_mib": 154624,
+        "memory_limit_mib": 192021
+      },
+      {
+        "node": 1,
+        "logical_cpus": 48,
+        "committed_vcpus": 108,
+        "vcpu_limit": 144,
+        "memory_mib": 193512,
+        "available_memory_mib": 191869,
+        "memory_reserve_mib": 1026,
+        "committed_memory_mib": 154624,
+        "memory_limit_mib": 192486
+      }
+    ],
+    "instances_per_node": {
+      "0": 58,
+      "1": 58
+    },
+    "host_limits": {
+      "host_logical_cpus": 96,
+      "cpu_oversubscription": 3,
+      "committed_vcpus": 216,
+      "vcpu_limit": 288,
+      "host_memory_mib": 386557,
+      "available_memory_mib": 381496,
+      "memory_reserve_mib": 2048,
+      "memory_oversubscription": 1,
+      "committed_memory_mib": 309248,
+      "memory_limit_mib": 384509,
+      "disk_swap_mib": 0,
+      "free_disk_swap_mib": 0,
+      "memory_full_pressure": false
+    },
+    "parked_profile_counts": {
+      "agent-burst": 100
+    },
+    "active_dax_placement": []
+  }
+}

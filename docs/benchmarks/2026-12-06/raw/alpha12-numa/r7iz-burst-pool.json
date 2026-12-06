@@ -1,0 +1,32 @@
+{
+  "initial_paused": 100,
+  "cpu_ratio": 4,
+  "memory_ratio": 1,
+  "restart_requested_utc": "2026-12-06T20:33:59Z",
+  "confirmed_utc": "2026-12-06T20:34:23Z",
+  "node_diagnostics": {
+    "numa_nodes": [],
+    "instances_per_node": {
+      "None": 116
+    },
+    "host_limits": {
+      "host_logical_cpus": 64,
+      "cpu_oversubscription": 4,
+      "committed_vcpus": 216,
+      "vcpu_limit": 256,
+      "host_memory_mib": 515572,
+      "available_memory_mib": 509875,
+      "memory_reserve_mib": 2048,
+      "memory_oversubscription": 1,
+      "committed_memory_mib": 309248,
+      "memory_limit_mib": 513524,
+      "disk_swap_mib": 0,
+      "free_disk_swap_mib": 0,
+      "memory_full_pressure": false
+    },
+    "parked_profile_counts": {
+      "agent-burst": 100
+    },
+    "active_dax_placement": []
+  }
+}
