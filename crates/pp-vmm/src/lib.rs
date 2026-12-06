@@ -9,7 +9,7 @@ pub use fake::FakeVmm;
 use pp_profile::{Guest, Resources};
 use serde::{Deserialize, Serialize};
 use std::{
-    num::NonZeroU32,
+    num::{NonZeroU32, NonZeroUsize},
     sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
 };
@@ -341,6 +341,11 @@ pub trait Vmm: Send + Sync {
     fn untracked_jails(&self) -> Result<Vec<Uuid>, VmmError> {
         Ok(Vec::new())
     }
+    /// Maximum active operations supported by this sandbox's guest image.
+    fn guest_concurrency_limit(&self, _id: Uuid) -> Result<NonZeroUsize, VmmError> {
+        Ok(NonZeroUsize::MIN)
+    }
+
     fn guest_async(
         &self,
         id: Uuid,

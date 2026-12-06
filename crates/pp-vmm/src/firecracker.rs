@@ -1280,6 +1280,10 @@ impl Vmm for Firecracker {
         Ok(jails)
     }
 
+    fn guest_concurrency_limit(&self, id: Uuid) -> Result<NonZeroUsize, VmmError> {
+        Ok(self.machine(id)?.guest_concurrency_limit())
+    }
+
     fn guest(&self, id: Uuid, mut request: Request) -> Result<Reply, VmmError> {
         let machine = self.machine(id)?;
         let _active = machine.claim_guest()?;
@@ -1322,6 +1326,10 @@ impl Drop for GuestActivity<'_> {
 }
 
 impl Machine {
+    fn guest_concurrency_limit(&self) -> NonZeroUsize {
+        guest_concurrency_limit(self.record.config.image.agent_protocol)
+    }
+
     fn claim_guest(&self) -> Result<GuestActivity<'_>, VmmError> {
         let id = self.record.id;
         if self.lease_expired.load(Ordering::Acquire)
@@ -1341,7 +1349,7 @@ impl Machine {
         }
         let previous = self.guest_operations.fetch_add(1, Ordering::AcqRel);
         let activity = GuestActivity(&self.guest_operations);
-        if previous >= pp_guest::MAX_CONCURRENT_GUEST_OPERATIONS {
+        if previous >= self.guest_concurrency_limit().get() {
             return Err(VmmError::GuestBusy);
         }
         Ok(activity)
@@ -1430,6 +1438,14 @@ impl Machine {
             response.timings = Some(timings);
         }
         Ok(reply)
+    }
+}
+
+fn guest_concurrency_limit(agent_protocol: u32) -> NonZeroUsize {
+    if agent_protocol >= pp_guest::CONCURRENT_GUEST_PROTOCOL {
+        NonZeroUsize::new(pp_guest::MAX_CONCURRENT_GUEST_OPERATIONS).unwrap()
+    } else {
+        NonZeroUsize::MIN
     }
 }
 
@@ -2668,6 +2684,16 @@ mod tests {
         };
         assert_eq!(unsafe { libc::poll(&mut child, 1, 0) }, 1);
         assert!(!machine.alive().unwrap());
+    }
+
+    #[test]
+    fn only_concurrency_aware_images_get_multiple_guest_operations() {
+        assert_eq!(guest_concurrency_limit(0).get(), 1);
+        assert_eq!(guest_concurrency_limit(pp_guest::CLONE_PROTOCOL).get(), 1);
+        assert_eq!(
+            guest_concurrency_limit(pp_guest::CONCURRENT_GUEST_PROTOCOL).get(),
+            pp_guest::MAX_CONCURRENT_GUEST_OPERATIONS,
+        );
     }
 
     #[test]

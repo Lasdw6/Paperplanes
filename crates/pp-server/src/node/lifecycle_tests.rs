@@ -5,7 +5,7 @@ use pp_store::{PreparedReservation, Reservation, Store};
 use pp_vmm::{FakeVmm, PreparedImage};
 use std::{
     fs, io,
-    num::NonZeroU32,
+    num::{NonZeroU32, NonZeroUsize},
     path::PathBuf,
     sync::{atomic::AtomicUsize, mpsc},
     thread,
@@ -27,6 +27,7 @@ struct TestVmm {
     delay_after_launch_once: AtomicBool,
     starts: Arc<AtomicUsize>,
     execs: Option<Arc<AtomicUsize>>,
+    guest_limit: NonZeroUsize,
     guest_entered: Option<Arc<tokio::sync::Notify>>,
     guest_finished: Option<Arc<tokio::sync::Notify>>,
     capacity_resource: Option<&'static str>,
@@ -45,6 +46,7 @@ impl TestVmm {
             delay_after_launch_once: AtomicBool::new(false),
             starts: Arc::new(AtomicUsize::new(0)),
             execs: None,
+            guest_limit: NonZeroUsize::MIN,
             guest_entered: None,
             guest_finished: None,
             capacity_resource: None,
@@ -202,6 +204,10 @@ impl Vmm for TestVmm {
             }
             _ => Err(VmmError::GuestUnavailable),
         }
+    }
+
+    fn guest_concurrency_limit(&self, _: Uuid) -> Result<NonZeroUsize, VmmError> {
+        Ok(self.guest_limit)
     }
 
     fn guest_async(&self, id: Uuid, request: GuestRequest, _: u64) -> pp_vmm::GuestFuture<'_> {
@@ -450,6 +456,7 @@ async fn open_guest_connection_leaves_short_admission_available_and_cancels_on_d
     let finished = Arc::new(tokio::sync::Notify::new());
     let mut fixture = TestVmm::new(artifacts.path().to_owned());
     fixture.execs = Some(Arc::default());
+    fixture.guest_limit = NonZeroUsize::new(4).unwrap();
     fixture.guest_entered = Some(entered.clone());
     fixture.guest_finished = Some(finished.clone());
     let (address, node) = serve_fixture(fixture).await;
@@ -585,6 +592,69 @@ async fn open_guest_connection_leaves_short_admission_available_and_cancels_on_d
             .is_ok()
     );
     node.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn node_admission_respects_the_guest_image_concurrency_limit() {
+    for limit in [NonZeroUsize::MIN, NonZeroUsize::new(4).unwrap()] {
+        let artifacts = tempfile::tempdir().unwrap();
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let finished = Arc::new(tokio::sync::Notify::new());
+        let mut fixture = TestVmm::new(artifacts.path().to_owned());
+        fixture.guest_limit = limit;
+        fixture.guest_entered = Some(entered.clone());
+        fixture.guest_finished = Some(finished.clone());
+        let (address, node) = serve_fixture(fixture).await;
+        let client = Arc::new(client(address));
+        let id = Uuid::new_v4();
+        let open = tokio::spawn({
+            let client = client.clone();
+            async move {
+                client
+                    .call_guest(
+                        id,
+                        GuestRequest::Exec {
+                            argv: vec!["wait".into()],
+                            timeout_ms: None,
+                            vm_stats: false,
+                        },
+                        create_clock_us() + 2_000_000,
+                    )
+                    .await
+            }
+        });
+        let within = Duration::from_secs(2);
+        tokio::time::timeout(within, entered.notified())
+            .await
+            .unwrap();
+        let file = || GuestRequest::Read {
+            path: "/short".into(),
+        };
+        let reply = tokio::time::timeout(
+            within,
+            client.call_guest(id, file(), create_clock_us() + 500_000),
+        )
+        .await
+        .unwrap();
+        if limit == NonZeroUsize::MIN {
+            assert!(matches!(reply, Err(VmmError::GuestQueueTimeout)));
+        } else {
+            assert!(matches!(reply, Ok(NodeReply::Guest(GuestReply::File(_)))));
+        }
+        assert!(!open.is_finished());
+        open.abort();
+        assert!(matches!(open.await, Err(error) if error.is_cancelled()));
+        tokio::time::timeout(within, finished.notified())
+            .await
+            .unwrap();
+        assert!(matches!(
+            client
+                .call_guest(id, file(), create_clock_us() + 500_000)
+                .await,
+            Ok(NodeReply::Guest(GuestReply::File(_))),
+        ));
+        node.abort();
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

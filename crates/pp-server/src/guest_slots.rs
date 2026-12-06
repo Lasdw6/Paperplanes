@@ -1,6 +1,7 @@
 use pp_vmm::{VmmError, create_clock_us};
 use std::{
     collections::{HashMap, hash_map::Entry},
+    num::NonZeroUsize,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -76,6 +77,7 @@ pub(crate) struct GuestSlots {
 
 struct SandboxQueue {
     requests: usize,
+    active_limit: usize,
     slots: Arc<Semaphore>,
     file_order: Arc<RwLock<()>>,
 }
@@ -154,17 +156,18 @@ impl GuestSlots {
         self
     }
 
-    fn claim(self: &Arc<Self>, id: Uuid) -> Result<GuestClaim, VmmError> {
+    fn claim(self: &Arc<Self>, id: Uuid, active_limit: usize) -> Result<GuestClaim, VmmError> {
         let mut claims = self
             .claims
             .lock()
             .map_err(|_| VmmError::Driver("guest slot lock was poisoned".into()))?;
         let queue = claims.entry(id).or_insert_with(|| SandboxQueue {
             requests: 0,
-            slots: Arc::new(Semaphore::new(self.sandbox_active_limit)),
+            active_limit,
+            slots: Arc::new(Semaphore::new(active_limit)),
             file_order: Arc::new(RwLock::new(())),
         });
-        if queue.requests >= self.sandbox_active_limit + self.sandbox_pending_limit {
+        if queue.requests >= queue.active_limit + self.sandbox_pending_limit {
             return Err(VmmError::GuestBusy);
         }
         queue.requests += 1;
@@ -182,13 +185,40 @@ impl GuestSlots {
         class: GuestClass,
         expires_at_us: Option<u64>,
     ) -> Result<GuestPermit, VmmError> {
+        self.acquire_bounded(id, class, expires_at_us, self.sandbox_active_limit)
+            .await
+    }
+
+    pub(crate) async fn acquire_with_limit(
+        self: &Arc<Self>,
+        id: Uuid,
+        class: GuestClass,
+        expires_at_us: Option<u64>,
+        guest_limit: NonZeroUsize,
+    ) -> Result<GuestPermit, VmmError> {
+        self.acquire_bounded(
+            id,
+            class,
+            expires_at_us,
+            self.sandbox_active_limit.min(guest_limit.get()),
+        )
+        .await
+    }
+
+    async fn acquire_bounded(
+        self: &Arc<Self>,
+        id: Uuid,
+        class: GuestClass,
+        expires_at_us: Option<u64>,
+        active_limit: usize,
+    ) -> Result<GuestPermit, VmmError> {
         let started = Instant::now();
         let lane = match class {
             GuestClass::Exec => &self.exec,
             GuestClass::ShortExec => &self.short_exec,
             GuestClass::File => &self.file,
         };
-        let claim = self.claim(id).inspect_err(|_| {
+        let claim = self.claim(id, active_limit).inspect_err(|_| {
             self.record(lane, started, Some("sandbox_busy"));
         })?;
         let now_us = create_clock_us();

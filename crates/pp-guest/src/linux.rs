@@ -407,13 +407,8 @@ fn listen(template: bool, bootstrap: Option<CloneBootstrap>) -> io::Result<()> {
                                     let _ = pp_guest::write_frame(&mut stream, &Reply::Failed);
                                     continue;
                                 };
-                                let _ = thread::Builder::new().spawn(move || {
-                                    let _worker = worker;
-                                    if disconnected(&stream).unwrap_or(true) {
-                                        return;
-                                    }
-                                    let reply = handle(request, accepted, &stream);
-                                    let _ = pp_guest::write_frame(&mut stream, &reply);
+                                serve_guest_work(stream, worker, request, accepted, |work| {
+                                    thread::Builder::new().spawn(work).map(drop)
                                 });
                                 continue;
                             }
@@ -425,6 +420,50 @@ fn listen(template: bool, bootstrap: Option<CloneBootstrap>) -> io::Result<()> {
             let _ = pp_guest::write_frame(&mut stream, &reply);
         }
     }
+}
+
+fn serve_guest_work(
+    stream: UnixStream,
+    worker: GuestWorker,
+    request: Request,
+    accepted: Instant,
+    spawn: impl FnOnce(Box<dyn FnOnce() + Send>) -> io::Result<()>,
+) {
+    // Retain ownership of the connection until the worker has started or
+    // we have written a definite failure reply.
+    let stream = Arc::new(stream);
+    let worker_stream = Arc::clone(&stream);
+    if let Err(error) = spawn(Box::new(move || {
+        let _worker = worker;
+        if disconnected(&worker_stream).unwrap_or(true) {
+            return;
+        }
+        let reply = handle(request, accepted, &worker_stream);
+        let _ = pp_guest::write_frame(&mut &*worker_stream, &reply);
+    })) {
+        eprintln!("pp-guest: could not start guest worker: {error}");
+        let _ = pp_guest::write_frame(&mut &*stream, &Reply::Failed);
+    }
+}
+
+#[test]
+fn worker_spawn_failure_sends_a_reply_and_releases_the_slot() {
+    let active = Arc::new(AtomicUsize::new(0));
+    let (mut host, guest) = UnixStream::pair().unwrap();
+    host.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+    serve_guest_work(
+        guest,
+        GuestWorker::claim(&active).unwrap(),
+        Request::Health,
+        Instant::now(),
+        |_| Err(io::ErrorKind::WouldBlock.into()),
+    );
+    assert!(matches!(
+        pp_guest::read_frame(&mut host).unwrap(),
+        Reply::Failed
+    ));
+    assert_eq!(active.load(Ordering::Acquire), 0);
+    assert_eq!(host.read(&mut [0]).unwrap(), 0);
 }
 
 struct GuestWorker(Arc<AtomicUsize>);

@@ -83,12 +83,6 @@ pub(crate) enum NodeRequest {
     Retire {
         id: Uuid,
     },
-    Guest {
-        id: Uuid,
-        request: GuestRequest,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        queue_deadline_us: Option<u64>,
-    },
     Snapshot {
         id: Uuid,
     },
@@ -98,17 +92,22 @@ pub(crate) enum NodeRequest {
     },
 }
 
-impl NodeRequest {
-    fn exec_id(&self) -> Option<Uuid> {
-        match self {
-            Self::Guest {
-                id,
-                request: GuestRequest::Exec { .. },
-                ..
-            } => Some(*id),
-            _ => None,
-        }
-    }
+#[derive(Deserialize, Serialize)]
+#[serde(tag = "operation", rename_all = "snake_case")]
+enum GuestNodeRequest {
+    Guest {
+        id: Uuid,
+        request: GuestRequest,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        queue_deadline_us: Option<u64>,
+    },
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum NodeMessage {
+    Guest(GuestNodeRequest),
+    Lifecycle(NodeRequest),
 }
 
 #[derive(Deserialize, Serialize)]
@@ -210,27 +209,18 @@ impl NodeClient {
             }
             _ => None,
         };
-        let exec_id = request.exec_id();
-        let start = Instant::now();
         let response = self
             .agent
             .post(&self.endpoint)
             .header("authorization", format!("Bearer {}", self.token))
             .send_json(Envelope::new(request))
             .map_err(driver_error);
-        if let Some(id) = exec_id {
-            record_exec_phase(id, "exec_node_headers", start.elapsed());
-        }
-        let body = Instant::now();
         let reply: Envelope<NodeReply> = response?
             .body_mut()
             .with_config()
             .limit(pp_guest::MAX_FRAME as u64 + 4096)
             .read_json()
             .map_err(driver_error)?;
-        if let Some(id) = exec_id {
-            record_exec_phase(id, "exec_node_body", body.elapsed());
-        }
         Self::decode_reply(reply)
     }
 
@@ -241,7 +231,7 @@ impl NodeClient {
         queue_deadline_us: u64,
     ) -> Result<NodeReply, VmmError> {
         let exec = matches!(request, GuestRequest::Exec { .. });
-        let request = NodeRequest::Guest {
+        let request = GuestNodeRequest::Guest {
             id,
             request,
             queue_deadline_us: Some(queue_deadline_us),
@@ -281,7 +271,7 @@ impl NodeClient {
     async fn exchange_guest(
         &self,
         stream: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
-        request: NodeRequest,
+        request: GuestNodeRequest,
         exec_id: Option<Uuid>,
     ) -> Result<NodeReply, VmmError> {
         use axum::body::{Body, to_bytes};
@@ -456,7 +446,7 @@ pub fn node_router_shared(vmm: Arc<dyn Vmm>, auth: RuntimeToken) -> Router {
 async fn handle_node(
     State(state): State<NodeState>,
     headers: HeaderMap,
-    request: Result<Json<Envelope<NodeRequest>>, axum::extract::rejection::JsonRejection>,
+    request: Result<Json<Envelope<NodeMessage>>, axum::extract::rejection::JsonRejection>,
 ) -> Result<Json<Envelope<NodeReply>>, StatusCode> {
     if !state.auth.permits_admin(&headers) {
         return Err(StatusCode::UNAUTHORIZED);
@@ -465,7 +455,38 @@ async fn handle_node(
     if request.node_protocol_version != NODE_PROTOCOL_VERSION {
         return Err(StatusCode::CONFLICT);
     }
-    if let NodeRequest::Delete { id } = request.message {
+    let request = match request.message {
+        NodeMessage::Lifecycle(request) => request,
+        NodeMessage::Guest(GuestNodeRequest::Guest {
+            id,
+            request,
+            queue_deadline_us,
+        }) => {
+            let reply = async {
+                let guest_limit = state.vmm.guest_concurrency_limit(id)?;
+                let mut permit = state
+                    .guest_workers
+                    .acquire_with_limit(
+                        id,
+                        GuestClass::for_request(&request),
+                        queue_deadline_us,
+                        guest_limit,
+                    )
+                    .await?;
+                permit.dispatch()?;
+                let start = Instant::now();
+                let exec = matches!(request, GuestRequest::Exec { .. });
+                let reply = state.vmm.guest_async(id, request, permit.deadline_us).await;
+                if exec {
+                    record_exec_phase(id, "exec_node_guest", start.elapsed());
+                }
+                reply.map(NodeReply::Guest)
+            }
+            .await;
+            return Ok(Json(Envelope::new(reply_for(reply))));
+        }
+    };
+    if let NodeRequest::Delete { id } = request {
         // Fence a Create that has been sent but has not reached this handler.
         let pending = {
             let now = create_clock_us();
@@ -500,7 +521,7 @@ async fn handle_node(
     }
     | NodeRequest::HostedCreate {
         id, expires_at_us, ..
-    } = &request.message
+    } = &request
     {
         match ClaimGuard::register(&state.creates, *id, *expires_at_us) {
             Ok(claim) => Some((claim, *expires_at_us)),
@@ -509,31 +530,8 @@ async fn handle_node(
     } else {
         None
     };
-    if let NodeRequest::Guest {
-        id,
-        request,
-        queue_deadline_us,
-    } = request.message
-    {
-        let reply = async {
-            let mut permit = state
-                .guest_workers
-                .acquire(id, GuestClass::for_request(&request), queue_deadline_us)
-                .await?;
-            permit.dispatch()?;
-            let start = Instant::now();
-            let exec = matches!(request, GuestRequest::Exec { .. });
-            let reply = state.vmm.guest_async(id, request, permit.deadline_us).await;
-            if exec {
-                record_exec_phase(id, "exec_node_guest", start.elapsed());
-            }
-            reply.map(NodeReply::Guest)
-        }
-        .await;
-        return Ok(Json(Envelope::new(reply_for(reply))));
-    }
     let queued = Instant::now();
-    let create = match &request.message {
+    let create = match &request {
         NodeRequest::Create { id, .. } | NodeRequest::HostedCreate { id, .. } => Some(*id),
         _ => None,
     };
@@ -547,7 +545,7 @@ async fn handle_node(
             .map_or_else(CreateCheck::default, |(guard, deadline)| {
                 CreateCheck::new(&guard.claim.cancelled, *deadline)
             });
-        reply_for(apply(state.vmm.as_ref(), request.message, check))
+        reply_for(apply(state.vmm.as_ref(), request, check))
     })
     .await
     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
@@ -665,9 +663,6 @@ pub(crate) fn apply(
             return Ok(NodeReply::LeaseStatus(vmm.hosted_lease_status(id)?));
         }
         NodeRequest::Retire { id } => vmm.retire(id)?,
-        NodeRequest::Guest { id, request, .. } => {
-            return Ok(NodeReply::Guest(vmm.guest(id, request)?));
-        }
         NodeRequest::Snapshot { id } => return Ok(NodeReply::Snapshot(vmm.snapshot(id)?)),
         NodeRequest::Restore { id, snapshot } => vmm.restore(id, &snapshot)?,
     }
