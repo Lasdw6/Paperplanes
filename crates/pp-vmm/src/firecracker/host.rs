@@ -619,14 +619,38 @@ pub fn remove_cgroup(id: Uuid) -> io::Result<()> {
     }
 }
 
-pub(super) fn vm_fd_capacity() -> io::Result<usize> {
+fn nofile_limit() -> io::Result<libc::rlimit> {
     let mut limit = MaybeUninit::<libc::rlimit>::uninit();
     if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, limit.as_mut_ptr()) } != 0 {
         return Err(io::Error::last_os_error());
     }
-    let soft = unsafe { limit.assume_init() }.rlim_cur;
+    Ok(unsafe { limit.assume_init() })
+}
+
+pub(super) fn vm_fd_capacity() -> io::Result<usize> {
+    let inherited = nofile_limit()?;
+    if inherited.rlim_cur < inherited.rlim_max {
+        let raised = libc::rlimit {
+            rlim_cur: inherited.rlim_max,
+            rlim_max: inherited.rlim_max,
+        };
+        if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &raised) } != 0 {
+            tracing::warn!(error = %io::Error::last_os_error(), "could not raise node file descriptor soft limit");
+        }
+    }
+    let limit = nofile_limit()?;
     let open = fs::read_dir("/proc/self/fd")?.count() as u64;
-    Ok(fd_capacity(soft, open))
+    let ceiling = fd_capacity(limit.rlim_cur, open);
+    tracing::info!(
+        nofile_soft = limit.rlim_cur,
+        nofile_hard = limit.rlim_max,
+        startup_open_fds = open,
+        reserved_fds = FD_RESERVE,
+        fds_per_vm = FD_PER_VM,
+        vm_ceiling = ceiling,
+        "node file descriptor budget"
+    );
+    Ok(ceiling)
 }
 
 pub(super) fn host_fd_headroom(vcpus: u16) -> io::Result<bool> {
@@ -647,11 +671,12 @@ pub(super) fn host_fd_headroom(vcpus: u16) -> io::Result<bool> {
     Ok(available >= 1_024 + 64 + 8 * u64::from(vcpus))
 }
 
+// Account for a persistent pidfd per VM, parallel staging, socket calls and
+// child processes. Keep a separate reserve for cleanup.
+const FD_PER_VM: u64 = 8;
+const FD_RESERVE: u64 = 64;
+
 fn fd_capacity(soft: u64, open: u64) -> usize {
-    // In addition to one persistent pidfd per VM, leave room for parallel
-    // staging, socket calls and child processes, and keep a cleanup reserve.
-    const FD_PER_VM: u64 = 8;
-    const FD_RESERVE: u64 = 64;
     (soft.saturating_sub(open).saturating_sub(FD_RESERVE) / FD_PER_VM)
         .try_into()
         .unwrap_or(usize::MAX)
@@ -716,14 +741,65 @@ pub fn reflink(source: &fs::File, destination: &fs::File) -> io::Result<bool> {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     #[test]
     fn fd_budget_preserves_cleanup_and_parallel_work_headroom() {
-        assert_eq!(super::fd_capacity(64, 4), 0);
-        assert_eq!(super::fd_capacity(128, 8), 7);
-        assert_eq!(super::fd_capacity(1024, 8), 119);
+        assert_eq!(fd_capacity(64, 4), 0);
+        assert_eq!(fd_capacity(128, 8), 7);
+        assert_eq!(fd_capacity(1024, 8), 119);
     }
 
-    use super::*;
+    #[test]
+    fn installed_fd_budget_covers_node_slots() {
+        let unit = include_str!("../../../../install/paperplanes-node.service");
+        let limit = unit
+            .lines()
+            .find_map(|line| line.strip_prefix("LimitNOFILE="))
+            .expect("the installed unit sets the node descriptor limit")
+            .parse()
+            .unwrap();
+        // Of the resource ceilings, there can never be more guests than
+        // network slots. Cover all of them even when CPU and memory allow it.
+        assert!(fd_capacity(limit, 16) >= usize::from(super::super::MAX_SLOTS));
+    }
+
+    #[test]
+    fn node_fd_startup_uses_inherited_hard_limit() {
+        const CHILD: &str = "PAPERPLANES_TEST_NODE_FD_LIMIT_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            let hard = nofile_limit().unwrap().rlim_max;
+            let inherited = libc::rlimit {
+                rlim_cur: 1024.min(hard.saturating_sub(1)),
+                rlim_max: hard,
+            };
+            assert_eq!(
+                unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &inherited) },
+                0
+            );
+            let open = fs::read_dir("/proc/self/fd").unwrap().count() as u64;
+            let capacity = vm_fd_capacity().unwrap();
+            assert_eq!(nofile_limit().unwrap().rlim_cur, hard);
+            assert_eq!(capacity, fd_capacity(hard, open));
+            return;
+        }
+
+        // Keep the test runner's process-wide descriptor limits intact.
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "firecracker::host::tests::node_fd_startup_uses_inherited_hard_limit",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout}{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
 
     fn disk_budget() -> DiskBudget {
         DiskBudget {
