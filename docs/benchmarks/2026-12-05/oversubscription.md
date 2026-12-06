@@ -32,6 +32,16 @@ its fee. Its claim omits the benchmark guest size and workload mix. The
 historical Paperplanes measurements above used 2 vCPU and 2 GiB per guest.
 [Tensorlake BYOC announcement](https://www.tensorlake.ai/blog/introducing-tensorlake-byoc)
 
+At 48 sandboxes, each sized at 2 vCPU and 2 GiB, total requested allocation
+is 96 vCPU and 96 GiB. All historical m7i trials passed at that count.
+
+| Service | Compute and memory for 48 concurrent sandboxes per hour |
+| --- | ---: |
+| Paperplanes BYOC, one m7i On-Demand host | $4.84 |
+| E2B public usage rate | $6.39 |
+| Daytona public usage rate | $6.39 |
+| Modal at full stated CPU and memory use | $9.12 |
+
 ## Minimum-size admission ceilings
 
 These are theoretical upper bounds for the proposed admission policy on a
@@ -42,13 +52,16 @@ Runtime-reported usable RAM is lower. Warm inventory and other workloads
 consume their own share of capacity.
 [AWS instance types](https://docs.aws.amazon.com/ec2/latest/instancetypes/ec2-instance-type-specifications.html)
 
-| Guest RAM | Runtime commitment per VM | m7i RAM-only bound | i7i RAM-only bound |
-| --- | ---: | ---: | ---: |
-| 128 MiB | 776 MiB | 504 | 1,010 |
-| 256 MiB | 912 MiB | 428 | 860 |
-| 512 MiB | 1,184 MiB | 330 | 662 |
+| Guest RAM | Runtime commitment per VM | m7i RAM-only bound | i7i RAM-only bound | m7i with swap, 8× CPU | i7i with swap, 8× CPU |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 128 MiB | 776 MiB | 504 | 1,010 | 603 | 768 |
+| 256 MiB | 912 MiB | 428 | 860 | 596 | 768 |
+| 512 MiB | 1,184 MiB | 330 | 662 | 582 | 768 |
 
 The CPU bounds at 1×, 2×, 4× and 8× are 96, 192, 384 and 768 one-vCPU VMs.
+Only the guest RAM portion can count against disk swap. The m7i 8× bound
+therefore follows its 648–672 MiB per-VM physical reservation. The i7i 8×
+bound follows the CPU limit when swap covers the required guest pages.
 The 512 MiB drive-cache allowance covers buffered writes and writeback near
 full guest memory. Reducing it changes cgroup behavior under write load.
 The 4 GiB logical writable disk per minimum-size guest adds a separate
