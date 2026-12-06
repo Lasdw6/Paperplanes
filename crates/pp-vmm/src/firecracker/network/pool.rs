@@ -5,7 +5,7 @@ use std::{
     io,
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
@@ -23,6 +23,8 @@ struct PoolState {
     host: Arc<HostNetwork>,
     slots: Mutex<Slots>,
     uid_base: u32,
+    slot_limit: usize,
+    admission_ceiling: AtomicUsize,
     stopping: AtomicBool,
 }
 
@@ -53,6 +55,8 @@ impl NetworkPool {
                     last_claim: None,
                 }),
                 uid_base,
+                slot_limit: usize::from(max_slots),
+                admission_ceiling: AtomicUsize::new(usize::from(max_slots)),
                 stopping: AtomicBool::new(false),
             }),
             worker: None,
@@ -63,6 +67,8 @@ impl NetworkPool {
         &mut self,
         target: usize,
         concurrency: usize,
+        admission_ceiling: usize,
+        host_has_headroom: impl Fn() -> bool + Send + Sync + 'static,
     ) -> io::Result<()> {
         if self.worker.is_some() {
             return Err(io::Error::other("network pool is already running"));
@@ -70,11 +76,16 @@ impl NetworkPool {
         if target == 0 {
             return Ok(());
         }
+        self.state
+            .admission_ceiling
+            .store(admission_ceiling, Ordering::Release);
         // Let iproute2 set up the namespace mount before creating stacks in parallel.
-        if self.state.refill_one(target, false) {
+        if host_has_headroom() && self.state.refill_one(target, false) {
             thread::scope(|scope| {
                 for _ in 0..concurrency.min(target - 1) {
-                    scope.spawn(|| while self.state.refill_one(target, false) {});
+                    scope.spawn(|| {
+                        while host_has_headroom() && self.state.refill_one(target, false) {}
+                    });
                 }
             });
         }
@@ -89,7 +100,10 @@ impl NetworkPool {
                 .name("paperplanes-network-pool".into())
                 .spawn(move || {
                     while !state.stopping.load(Ordering::Acquire) {
-                        if !state.retry_cleanup() || !state.refill_one(target, true) {
+                        if !state.retry_cleanup()
+                            || !host_has_headroom()
+                            || !state.refill_one(target, true)
+                        {
                             thread::park_timeout(REFILL_INTERVAL);
                         }
                     }
@@ -160,6 +174,7 @@ impl PoolState {
     fn reserve_build(&self, target: usize, background: bool) -> Option<u16> {
         let mut slots = self.slots();
         if slots.ready.len() + slots.building + slots.uncommitted >= target
+            || self.slot_limit - slots.free.len() >= self.admission_ceiling.load(Ordering::Acquire)
             || !slots.cleaning.is_empty()
         {
             return None;
@@ -276,6 +291,18 @@ mod tests {
     }
 
     #[test]
+    fn occupied_slots_reduce_the_admission_budget_for_prewarm() {
+        let host = Arc::new(HostNetwork(tempfile::tempfile().unwrap()));
+        let pool = NetworkPool::new(host, 4, 200_000);
+        pool.state.admission_ceiling.store(1, Ordering::Release);
+        let (slot, _, _) = pool.claim(Uuid::new_v4()).unwrap();
+        assert!(pool.state.reserve_build(4, false).is_none());
+        pool.release(slot);
+        assert!(pool.state.reserve_build(4, false).is_some());
+        assert!(pool.state.reserve_build(4, false).is_none());
+    }
+
+    #[test]
     #[ignore = "requires root in a dedicated Linux mount and network namespace"]
     fn isolates_egress_between_claims_and_cleans_up_networks() {
         assert_eq!(std::env::var("PP_NETWORK_POOL_TEST").as_deref(), Ok("1"));
@@ -284,7 +311,7 @@ mod tests {
         host.remove_orphans().unwrap();
         host.install().unwrap();
         let mut pool = NetworkPool::new(Arc::clone(&host), 2, 200_000);
-        pool.start(1, 1).unwrap();
+        pool.start(1, 1, 2, || true).unwrap();
         let (slot, first, prepared) = pool.claim(Uuid::new_v4()).unwrap();
         assert!(prepared && first.matches_slot(slot));
         pool.commit(prepared);
@@ -467,7 +494,7 @@ mod tests {
         drop(pool);
 
         let mut pool = NetworkPool::new(Arc::clone(&host), 128, 200_000);
-        pool.start(100, 32).unwrap();
+        pool.start(100, 32, 128, || true).unwrap();
         let slots = pool.state.slots();
         assert_eq!(slots.ready.len(), 100);
         let addresses: HashSet<_> = slots

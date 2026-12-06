@@ -185,7 +185,7 @@ impl AppState {
     async fn create_worker(&self, deadline: Instant) -> Result<OwnedSemaphorePermit, HttpError> {
         let started = Instant::now();
         if started >= deadline {
-            tracing::info!(target: "pp_create", create_queue_rejected = "timeout");
+            tracing::info!(target: "pp_create", create_queue_rejected = true, reason = "timeout");
             return Err(HttpError::create_queue_timeout());
         }
         if let Ok(permit) = Arc::clone(&self.mutations).try_acquire_owned() {
@@ -193,7 +193,7 @@ impl AppState {
             return Ok(permit);
         }
         let queued = self.create_queue.try_acquire().map_err(|_| {
-            tracing::info!(target: "pp_create", create_queue_rejected = "full");
+            tracing::info!(target: "pp_create", create_queue_rejected = true, reason = "full");
             HttpError::create_queue_full()
         })?;
         let mut wait = CreateQueueWait(Some(started));
@@ -203,12 +203,12 @@ impl AppState {
         wait.0 = None;
         drop(queued);
         match result {
-            Ok(Ok(permit)) => {
+            Ok(Ok(permit)) if Instant::now() < deadline => {
                 self.record_create_worker(started, started.elapsed().as_millis() as u64);
                 Ok(permit)
             }
             _ => {
-                tracing::info!(target: "pp_create", create_queue_rejected = "timeout",
+                tracing::info!(target: "pp_create", create_queue_rejected = true, reason = "timeout",
                     create_queue_wait_ms = started.elapsed().as_millis() as u64);
                 Err(HttpError::create_queue_timeout())
             }

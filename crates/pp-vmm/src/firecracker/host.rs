@@ -657,26 +657,6 @@ fn fd_capacity(soft: u64, open: u64) -> usize {
         .unwrap_or(usize::MAX)
 }
 
-pub fn available_memory_mib(reserve: u64, reserved: u64) -> io::Result<u64> {
-    let contents = fs::read_to_string("/proc/meminfo")?;
-    let value = |name: &str| -> io::Result<u64> {
-        contents
-            .lines()
-            .find_map(|line| {
-                let (key, value) = line.split_once(':')?;
-                (key == name)
-                    .then(|| value.split_whitespace().next()?.parse::<u64>().ok())
-                    .flatten()
-            })
-            .map(|kib| kib / 1024)
-            .ok_or_else(|| io::Error::other(format!("missing {name} in /proc/meminfo")))
-    };
-    let available = value("MemTotal")?
-        .saturating_sub(reserved)
-        .min(value("MemAvailable")?);
-    Ok(available.saturating_sub(reserve))
-}
-
 pub fn available_disk_mib(path: &Path, reserve: u64, staging: u64) -> io::Result<u64> {
     let path = CString::new(path.as_os_str().as_bytes())?;
     let mut info = MaybeUninit::<libc::statvfs>::uninit();

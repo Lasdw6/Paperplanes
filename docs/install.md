@@ -138,7 +138,10 @@ installed workload profile can admit, bounded by its <code>max_per_node</code>,
 available host memory and disk, and 256 stacks. The node gives each sandbox a
 stack with its own egress rules, destroys that stack on deletion, and refills
 the pool in the background. Pass <code>--network-pool-size</code> to the
-installer or node to set the number of idle stacks explicitly, up to 1,024.
+installer or node to request up to 1,024 idle stacks. The node clamps the
+request to the host's CPU, memory, disk, file descriptor and network slot
+budgets and to the largest eligible workload profile. Refills count slots
+already in use and stop when live host headroom falls.
 A value of 0 disables prebuilding. Use 0 for an existing installation when
 running the metal validation script's zero-network-resources check.
 
