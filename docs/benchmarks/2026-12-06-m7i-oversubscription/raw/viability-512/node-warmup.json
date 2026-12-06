@@ -1,0 +1,90 @@
+{
+  "source": "paperplanes-node journal",
+  "event_target": "pp_create",
+  "phase": "clone_warmup",
+  "unit": "microseconds",
+  "aggregation": "Median of one node-side elapsed_us event per successful single-guest baseline create",
+  "median_elapsed_us": 12392.0,
+  "samples": [
+    {
+      "trial": "baseline-1",
+      "elapsed_us": 12385
+    },
+    {
+      "trial": "baseline-2",
+      "elapsed_us": 12384
+    },
+    {
+      "trial": "baseline-3",
+      "elapsed_us": 12398
+    },
+    {
+      "trial": "baseline-4",
+      "elapsed_us": 12388
+    },
+    {
+      "trial": "baseline-5",
+      "elapsed_us": 12437
+    },
+    {
+      "trial": "baseline-6",
+      "elapsed_us": 12372
+    },
+    {
+      "trial": "baseline-7",
+      "elapsed_us": 12396
+    },
+    {
+      "trial": "baseline-8",
+      "elapsed_us": 12400
+    },
+    {
+      "trial": "baseline-9",
+      "elapsed_us": 12433
+    },
+    {
+      "trial": "baseline-10",
+      "elapsed_us": 12357
+    },
+    {
+      "trial": "baseline-11",
+      "elapsed_us": 12376
+    },
+    {
+      "trial": "baseline-12",
+      "elapsed_us": 12403
+    },
+    {
+      "trial": "baseline-13",
+      "elapsed_us": 12382
+    },
+    {
+      "trial": "baseline-14",
+      "elapsed_us": 12398
+    },
+    {
+      "trial": "baseline-15",
+      "elapsed_us": 12408
+    },
+    {
+      "trial": "baseline-16",
+      "elapsed_us": 12477
+    },
+    {
+      "trial": "baseline-17",
+      "elapsed_us": 12410
+    },
+    {
+      "trial": "baseline-18",
+      "elapsed_us": 12361
+    },
+    {
+      "trial": "baseline-19",
+      "elapsed_us": 12375
+    },
+    {
+      "trial": "baseline-20",
+      "elapsed_us": 12381
+    }
+  ]
+}

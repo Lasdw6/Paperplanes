@@ -39,9 +39,33 @@ these trials. The two-guest counts measure viability.
 | [512 MiB](raw/viability-512/report.json) | 20/20 | 2/2 | 53.41 / 58.01 ms | 6.56 / 7.63 ms |
 
 128 MiB is the smallest tested guest size that passed. At that allocation,
-the median stock `node -v` warmup took 127.8 ms, compared with 12.4 ms at
-256 MiB. The node recorded 776 MiB of commitment per 128 MiB guest.
-Sandbox and host identifiers in the published reports are replaced with
-stable labels.
+the median stock `node -v` warmup took 127.8 ms. The medians for the other
+sizes were 12.4 ms each. Each median uses the 20 node-side
+`pp_create.clone_warmup` events, one per single-guest create.
+[128 MiB samples](raw/viability-128/node-warmup.json)
+· [256 MiB samples](raw/viability-256/node-warmup.json)
+· [512 MiB samples](raw/viability-512/node-warmup.json)
+
+The first 128 MiB host sample reports `operator_capacity.committed_memory_mib`
+of 24,832 MiB across 32 parked clones. Admission charges 776 MiB per clone
+by formula, comprising 128 MiB of guest RAM, 128 MiB plus 8 MiB for
+monitor overhead, and 512 MiB for the drive cache allowance. In the second
+two-guest hold, measured `memory_footprint.cgroup_increment_mib` was 64.16 MiB
+for the cohort, with median VM RSS of 85.51 MiB.
+[128 MiB report](raw/viability-128/report.json)
+
+Sandbox UUIDs in the published reports are replaced by truncated SHA-256
+labels with a `vm-` prefix. The reports use the host model and availability
+zone as the host label.
 
 The standing and 2 vCPU / 2 GiB sweeps are in progress.
+
+## Tensorlake comparison
+
+Tensorlake's BYOC announcement gives up to 1,000 sandboxes on i7i.metal-24xl
+and describes the ceiling as workload-dependent. The published example
+leaves guest sizing, activity and CPU and memory oversubscription ratios
+unspecified. A matched density comparison requires those parameters on
+the same host type. The [pricing comparison](../2026-12-05/oversubscription.md)
+uses explicit compute and memory allocations.
+[Tensorlake BYOC announcement](https://www.tensorlake.ai/blog/introducing-tensorlake-byoc)
