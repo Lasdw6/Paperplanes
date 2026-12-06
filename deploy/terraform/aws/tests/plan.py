@@ -112,6 +112,7 @@ def check_pilot_plan(root, manifest, case):
     resources = {row["type"]: row["change"]["after"] for row in plan["resource_changes"]
                  if row["mode"] == "managed"}
     deployment = manifest["deployment"]
+    check_plan_actions(set(resources), set(configured_reads(plan["configuration"]["root_module"])), deployment)
     for resource in resources.values():
         if "tags" in resource:
             for key, value in (("Name", deployment["name"]), ("ppr.owner", deployment["owner"])):

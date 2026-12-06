@@ -572,6 +572,8 @@ fn volume_device(directory: &Path) -> io::Result<String> {
     })
 }
 
+const STACKED_BLOCK_DEVICE: &str = "stacked block devices are unsupported";
+
 fn resolve_volume_device(sysfs: &Path, number: &str) -> io::Result<String> {
     let path = sysfs.join(number).canonicalize()?;
     // io.max is keyed to the whole disk, including for partition mounts.
@@ -590,7 +592,7 @@ fn resolve_volume_device(sysfs: &Path, number: &str) -> io::Result<String> {
         || disk.join("dm").try_exists()?
         || disk.join("loop").try_exists()?
     {
-        return Err(io::Error::other("stacked block devices are unsupported"));
+        return Err(io::Error::other(STACKED_BLOCK_DEVICE));
     }
     Ok(fs::read_to_string(disk.join("dev"))?.trim().to_owned())
 }
@@ -826,7 +828,10 @@ mod tests {
         assert_eq!(resolve_volume_device(sysfs, "8:1").unwrap(), "8:0");
         assert!(resolve_volume_device(sysfs, "0:0").is_err());
         symlink(&partition, disk.join("slaves/member")).unwrap();
-        assert!(resolve_volume_device(sysfs, "8:1").is_err());
+        assert_eq!(
+            resolve_volume_device(sysfs, "8:1").unwrap_err().to_string(),
+            STACKED_BLOCK_DEVICE
+        );
     }
 
     #[test]
@@ -866,6 +871,14 @@ mod tests {
         use std::process::Command;
 
         let data = tempfile::tempdir_in("/var/tmp").unwrap();
+        let device = match volume_device(data.path()) {
+            Ok(device) => device,
+            Err(error) if error.to_string().ends_with(STACKED_BLOCK_DEVICE) => {
+                eprintln!("skipping physical IOPS test: {error}");
+                return;
+            }
+            Err(error) => panic!("{error}"),
+        };
         let cgroups = Path::new(CGROUP_MOUNT);
         let parent = cgroups.join(format!("paperplanes-io-test-{}", Uuid::new_v4()));
         let budget = disk_budget();
@@ -873,7 +886,7 @@ mod tests {
         fs::create_dir(&parent).unwrap();
         let result = std::panic::catch_unwind(|| {
             let mut volume = VolumeIo {
-                device: volume_device(data.path()).unwrap(),
+                device,
                 read_mib_per_sec: budget.bandwidth_mib_per_sec,
                 write_mib_per_sec: budget.bandwidth_mib_per_sec,
                 read_iops: Some(200),

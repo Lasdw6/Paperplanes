@@ -71,7 +71,7 @@ jobs:
         run: |
           test_bin="$(cargo test -p pp-vmm --locked --no-run --message-format=json |
             jq -r 'select(.reason == "compiler-artifact" and .profile.test and .target.name == "pp_vmm") | .executable')"
-          sudo "$test_bin" --ignored --exact firecracker::host::tests::physical_iops_limit_is_shared_by_siblings_in_each_direction
+          sudo "$test_bin" --nocapture --ignored --exact firecracker::host::tests::physical_iops_limit_is_shared_by_siblings_in_each_direction
       - name: Test network pool isolation and cleanup
         run: |
           sudo apt-get update

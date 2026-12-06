@@ -23,22 +23,32 @@ def scenario_values(deployment):
     elb = f"arn:aws:elasticloadbalancing:{region}:{account}"
     state = {"bucket": "fixture-customer-state", "key": f"paperplanes/{name}.tfstate",
              "region": region, "dynamodb_table": "fixture-lock-table"}
+    if deployment.get("contract_version") == 1:
+        state.update(key=f"installations/{name}/terraform.tfstate", use_lockfile=True)
     boundary = f"{iam}:policy/{name}-runtime-boundary"
     deployment.update(state=state, runtime_permissions_boundary_arn=boundary)
     dns = deployment["endpoint"]
     log_group = f"arn:aws:logs:{region}:{account}:log-group:/paperplanes/{name}/spot"
     existing = deployment.get("existing_network", {})
+    vpc_id = existing.get("vpc_id", "vpc-0123456789abcdef0")
+    zone_id = dns.get("public_zone_id") or dns.get("private_zone_id", "ZPRIVATE1")
+    certificate_arn = dns.get(
+        "public_certificate_arn",
+        f"arn:aws:acm:{region}:{account}:certificate/00000000-0000-0000-0000-000000000001",
+    )
     return {
         "name": name, "region": region, "ec2": ec2, "iam": iam, "boundary": boundary,
+        "owner": deployment.get("owner", ""),
         "role": f"{iam}:role/{name}-runtime", "profile": f"{iam}:instance-profile/{name}-runtime",
         "bucket": f"arn:aws:s3:::{state['bucket']}", "key": state["key"],
         "workspace": workspace_key_prefix(state["key"]),
         "lock": f"{state['bucket']}/{state['key']}",
         "table": f"arn:aws:dynamodb:{region}:{account}:table/{state['dynamodb_table']}",
         "hostname": dns["hostname"],
-        "zone": f"arn:aws:route53:::hostedzone/{dns.get('public_zone_id') or dns['private_zone_id']}",
+        "zone": f"arn:aws:route53:::hostedzone/{zone_id}", "zone_id": zone_id,
+        "vpc_id": vpc_id,
         "image": f"arn:aws:ec2:{region}::image/{deployment['ami_id']}",
-        "vpc": f"{ec2}:vpc/{existing.get('vpc_id', 'vpc-0123456789abcdef0')}",
+        "vpc": f"{ec2}:vpc/{vpc_id}",
         "subnet": f"{ec2}:subnet/{existing.get('host_subnet_id', 'subnet-0123456789abcdef0')}",
         "route_table": f"{ec2}:route-table/rtb-0123456789abcdef0",
         "igw": f"{ec2}:internet-gateway/igw-0123456789abcdef0",
@@ -55,7 +65,7 @@ def scenario_values(deployment):
         "ssm_document": f"arn:aws:ssm:{region}::document/AWS-StartSSHSession",
         "session": f"arn:aws:ssm:{region}:{account}:session/fixture-user-operation",
         "log_group": log_group, "stream": f"{log_group}:log-stream:interruptions",
-        "cert": dns.get("public_certificate_arn", ""),
+        "cert": certificate_arn,
         "acm_scope": f"arn:aws:acm:{region}:{account}:certificate/*",
         "unrelated_cert": f"arn:aws:acm:{region}:{account}:certificate/00000000-0000-0000-0000-000000000002",
         "alb": f"{elb}:loadbalancer/app/{name}-data/0123456789abcdef",
@@ -78,27 +88,43 @@ def load_fixture():
     return fixture
 
 
-def applies(case, mode, network, purchase):
+def managed_endpoint(deployment):
+    if deployment.get("contract_version") == 1:
+        endpoint = deployment["endpoint"]
+        if endpoint["mode"] == "private" and not endpoint.get("private_zone_id"):
+            return "zone"
+        if endpoint.get("certificate_mode") == "acm-dns":
+            return "certificate"
+    return None
+
+
+def applies(case, deployment):
+    mode = deployment["endpoint"]["mode"]
+    network = "existing" if deployment.get("existing_network") else "new"
+    purchase = deployment.get("purchase", "on-demand")
+    managed = managed_endpoint(deployment)
+    version = deployment.get("contract_version")
     return (
         mode in case.get("modes", [mode])
         and case.get("network", network) == network
         and case.get("purchase", purchase) == purchase
+        and case.get("managed_endpoint", managed) == managed
+        and case.get("contract_version", version) == version
     )
 
 
 def check_plan_actions(resource_types, data_sources, deployment):
     fixture = load_fixture()
-    mode = deployment["endpoint"]["mode"]
-    network = "existing" if deployment.get("existing_network") else "new"
-    purchase = deployment.get("purchase", "on-demand")
     available = {"pilot": set(), "operator": set(), "runtime": set()}
     for case in fixture["cases"]:
-        if case.get("allowed", True) and applies(case, mode, network, purchase):
+        if case.get("allowed", True) and applies(case, deployment):
             available[case.get("role", "pilot")].update(case["actions"])
     for kind in sorted(resource_types):
         required = fixture["resource_actions"].get(kind)
         assert required, f"Review the pinned provider calls and add a permission entry for {kind}."
-        role = "operator" if kind == "aws_route53_zone" else "pilot"
+        if kind == "aws_instance" and deployment.get("purchase") == "spot":
+            required = [*required, "ec2:CancelSpotInstanceRequests"]
+        role = "operator" if kind == "aws_route53_zone" and managed_endpoint(deployment) != "zone" else "pilot"
         missing = set(required) - available[role]
         assert not missing, f"Missing {role} permission cases for {kind}: {missing}"
     # Terraform omits successful data source reads from resource_changes.
@@ -133,17 +159,28 @@ def cases():
     for scenario, deployment in fixture["scenarios"].items():
         values = scenario_values(deployment)
         mode = deployment["endpoint"]["mode"]
-        network = "existing" if deployment.get("existing_network") else "new"
-        rendered = policies(deployment)
-        identities = {
-            "operator": [render_operator_policy(fixture, mode, values)],
-            "pilot": [policy for kind, policy in rendered.items()
-                      if kind != "runtime_boundary" and policy["Statement"]],
-            "runtime": [rendered["runtime_boundary"]],
-        }
+        rendered = {"bootstrap": policies(deployment)}
+        managed = managed_endpoint(deployment)
+        if managed:
+            ids = {"aws_vpc": [values["vpc_id"]]}
+            if managed == "zone":
+                ids["aws_route53_zone"] = [values["zone_id"]]
+            else:
+                ids["aws_acm_certificate"] = [values["cert"]]
+            for phase in ("provision", "teardown"):
+                rendered[phase] = policies(deployment, managed_resources=ids, phase=phase)
+        operator_policy = render_operator_policy(fixture, mode, values)
         for case in fixture["cases"]:
-            if not applies(case, mode, network, deployment["purchase"]):
+            if not applies(case, deployment):
                 continue
+            phase = case.get("phase", "bootstrap")
+            policies_for_phase = rendered[phase]
+            identities = {
+                "operator": [operator_policy],
+                "pilot": [policy for kind, policy in policies_for_phase.items()
+                          if kind != "runtime_boundary" and policy["Statement"]],
+                "runtime": [policies_for_phase["runtime_boundary"]],
+            }
             identity = case.get("role", "pilot")
             documents = identities[identity]
             context = {"aws:RequestedRegion": [values["region"]]}
@@ -152,7 +189,7 @@ def cases():
                     context[f"aws:{kind.title()}Tag/{TAG}"] = [values["name"]]
             context.update({key: [part.format_map(values) for part in array(value)]
                             for key, value in case.get("context", {}).items()})
-            yield f"{scenario}/{identity}", documents, case["actions"], case["resource"].format_map(values), context, case.get("allowed", True)
+            yield f"{scenario}/{phase}/{identity}", documents, case["actions"], case["resource"].format_map(values), context, case.get("allowed", True)
 
 
 def local_decision(documents, action, resource, context):
@@ -219,7 +256,8 @@ def simulate(case, env, directory, index):
         "ResourceArns": [resource],
         "ContextEntries": [
             {"ContextKeyName": key, "ContextKeyValues": values,
-             "ContextKeyType": "stringList" if key == "dynamodb:LeadingKeys" or key.startswith("route53:") else "string"}
+             "ContextKeyType": "stringList" if key in ("dynamodb:LeadingKeys", "aws:TagKeys", "acm:DomainNames")
+             or key.startswith("route53:ChangeResourceRecordSets") else "string"}
             for key, values in context.items()
         ],
     }
