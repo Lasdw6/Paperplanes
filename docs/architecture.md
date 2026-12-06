@@ -146,6 +146,8 @@ try {
 ```
 
 Reuse the client across requests and consume or cancel each response body.
+Clients should expect occasional graceful HTTP/2 rotation when a proxy
+reaches its request or connection age limit.
 On HTTP/2 GOAWAY the Node client and hosted Node SDK let accepted streams
 drain and use a fresh connection for requests the peer refused. A request
 with a replayable body can be sent again when its stream ID is above the

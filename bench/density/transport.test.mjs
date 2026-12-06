@@ -5,6 +5,34 @@ import { trustedTls } from '../../clients/node/test-fixtures/tls.mjs';
 import { assess } from './results.mjs';
 import { openTrialTransport, recordProxyConnection, transportAttempt } from './transport.mjs';
 
+test('classifies only known network failures as transport interruptions', async () => {
+  for (const [code, message] of [
+    ['UND_ERR_INFO', 'HTTP/2: "GOAWAY" frame received with code 0'],
+    ['ERR_HTTP2_STREAM_ERROR', 'Stream closed with error code NGHTTP2_REFUSED_STREAM'],
+    ['UND_ERR_SOCKET', 'other side closed'],
+    ['UND_ERR_HEADERS_TIMEOUT', 'Headers Timeout Error'],
+    ['ECONNRESET', 'connection reset'],
+  ]) {
+    const cause = Object.assign(new Error(message), { code });
+    for (const error of [cause, new TypeError('fetch failed', { cause })]) {
+      await assert.rejects(transportAttempt(() => Promise.reject(error)), {
+        message: 'Runtime API transport interrupted', transport: code,
+      });
+    }
+  }
+});
+
+test('preserves client and application failures', async () => {
+  for (const error of [
+    new TypeError('fetch failed', { cause: new Error('Paperplanes HTTP request limit reached') }),
+    Object.assign(new TypeError('Invalid request arguments'), { code: 'UND_ERR_INVALID_ARG' }),
+    Object.assign(new Error('Connection information'), { code: 'UND_ERR_INFO' }),
+    new TypeError('Unexpected response shape'),
+  ]) {
+    await assert.rejects(transportAttempt(() => Promise.reject(error)), actual => actual === error);
+  }
+});
+
 test('a request-budget GOAWAY invalidates the cohort independently of admission', { timeout: 10_000 }, async t => {
   const { origin, frames } = await goawayFixture(t, trustedTls(t), 4);
   const { client, evidence } = openTrialTransport(origin, 256);

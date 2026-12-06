@@ -64,6 +64,7 @@ export class PaperplanesHttpClient {
       }
       // Fetch serializes bodies as async iterables. Give Undici the same bytes
       // so its HTTP/2 dispatcher can replay only streams the peer refused.
+      // Undici 8.14.1 bounds retries for queued requests when GOAWAY repeats.
       return dispatch(body === undefined ? request : { ...request, body }, handler);
     });
     return fetch(url, { ...init, dispatcher, redirect: 'error' });
