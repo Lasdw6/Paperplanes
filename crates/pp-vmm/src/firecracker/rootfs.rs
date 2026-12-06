@@ -1,4 +1,4 @@
-use super::{copy_file, host, lock_for_create, run_storage_command};
+use super::{copy_file, host, launch_assets::LaunchAssets, lock_for_create, run_storage_command};
 use crate::{CreateCheck, MachineConfig};
 use sha2::{Digest, Sha256};
 use std::{
@@ -169,7 +169,7 @@ impl VerifiedBases {
     }
 }
 
-fn link_base(file: &File, destination: &Path) -> io::Result<()> {
+pub(super) fn link_base(file: &File, destination: &Path) -> io::Result<()> {
     let source = CString::new(format!("/proc/self/fd/{}", file.as_raw_fd()))?;
     let destination = CString::new(destination.as_os_str().as_bytes())?;
     if unsafe {
@@ -193,6 +193,7 @@ pub(super) fn stage(
     snapshot: Option<&Path>,
     uid: u32,
     bases: &VerifiedBases,
+    launch_assets: &LaunchAssets,
     check: CreateCheck<'_>,
 ) -> io::Result<bool> {
     check.check().map_err(io::Error::other)?;
@@ -200,14 +201,16 @@ pub(super) fn stage(
     let image = Path::new(&config.image.image_ref);
     let Some(digest) = config.image.rootfs_sha256.as_deref() else {
         let saved = snapshot.map(|directory| directory.join(LEGACY_ROOT));
-        return stage_writable(
-            saved.as_deref().unwrap_or(image),
-            &root.join(LEGACY_ROOT),
-            disk_bytes,
-            uid,
-            snapshot.is_some(),
-            check,
-        );
+        let source = saved.as_deref().unwrap_or(image);
+        let target = root.join(LEGACY_ROOT);
+        let stage = |source: &Path| {
+            stage_writable(source, &target, disk_bytes, uid, snapshot.is_some(), check)
+        };
+        return if snapshot.is_none() && fs::metadata(source)?.dev() != root.metadata()?.dev() {
+            launch_assets.with_asset(source, check, |_, cached| stage(cached))
+        } else {
+            stage(source)
+        };
     };
 
     let base_name = base_name(digest)?;
@@ -277,8 +280,10 @@ fn stage_writable(
     let file = private_disk(target)?;
     let cloned = host::reflink(&image, &file)?;
     if cloned {
+        tracing::debug!(target: "pp_create", asset = "writable rootfs", staging = "reflink");
         file.set_len(disk_bytes)?;
     } else {
+        tracing::debug!(target: "pp_create", asset = "writable rootfs", staging = "copy");
         copy_file(source, target, "--reflink=never", check)?;
         // Preserve the physical reservation while making allocation cancellable.
         run_storage_command(

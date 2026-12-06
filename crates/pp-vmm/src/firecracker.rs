@@ -2,6 +2,7 @@
 
 mod capacity;
 mod host;
+mod launch_assets;
 mod leases;
 mod network;
 mod numa;
@@ -80,6 +81,7 @@ pub struct Firecracker {
     snapshots: PathBuf,
     warm: WarmStarts,
     verified_bases: rootfs::VerifiedBases,
+    launch_assets: launch_assets::LaunchAssets,
     machines: Arc<Mutex<HashMap<Uuid, Arc<Machine>>>>,
     exit_events: Arc<reaper::ExitEvents>,
     leases: leases::LeaseMonitor,
@@ -329,6 +331,7 @@ impl Firecracker {
             snapshots,
             warm,
             verified_bases: rootfs::VerifiedBases::default(),
+            launch_assets: launch_assets::LaunchAssets::open(sandbox_dir.join("launch-assets"))?,
             machines: Arc::new(Mutex::new(HashMap::new())),
             exit_events: Arc::new(reaper::ExitEvents::new()?),
             leases: leases::LeaseMonitor::start()?,
@@ -525,7 +528,7 @@ impl Firecracker {
         }
         self.network_pool.commit(prepared);
         let staging = CreatePhase::begin(id, "disk_stage");
-        let result = machine.stage(snapshot, &self.verified_bases, check);
+        let result = machine.stage(snapshot, &self.verified_bases, &self.launch_assets, check);
         drop(staging);
         if let Ok(copy_on_write) = result {
             let promised = if copy_on_write { disk_budget } else { 0 };
@@ -1670,6 +1673,7 @@ impl Machine {
         &self,
         snapshot: Option<SnapshotFiles<'_>>,
         bases: &rootfs::VerifiedBases,
+        launch_assets: &launch_assets::LaunchAssets,
         check: CreateCheck<'_>,
     ) -> io::Result<bool> {
         check.check().map_err(io::Error::other)?;
@@ -1684,11 +1688,13 @@ impl Machine {
             snapshot.map(SnapshotFiles::directory),
             self.uid(),
             bases,
+            launch_assets,
             check,
         )?;
         stage_kernel(
             Path::new(&self.record.config.image.kernel_ref),
             &root.join(KERNEL),
+            launch_assets,
             check,
         )?;
         if let Some(files) = snapshot {
@@ -2173,18 +2179,42 @@ fn resolve_asset(directory: &Path, name: &str, extension: &str) -> io::Result<Pa
     Ok(path)
 }
 
-fn stage_kernel(from: &Path, to: &Path, check: CreateCheck<'_>) -> io::Result<()> {
-    check.check().map_err(io::Error::other)?;
-    let source = File::open(from)?;
-    let target = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(to)?;
-    if !host::reflink(&source, &target)? {
-        copy_file(from, to, "--reflink=never", check)?;
-    }
-    target.set_permissions(fs::Permissions::from_mode(0o444))
+fn stage_kernel(
+    from: &Path,
+    to: &Path,
+    assets: &launch_assets::LaunchAssets,
+    check: CreateCheck<'_>,
+) -> io::Result<()> {
+    assets.with_asset(from, check, |source, cached| {
+        match rootfs::link_base(source, to) {
+            Ok(()) => {
+                tracing::debug!(target: "pp_create", asset = "kernel", staging = "hardlink");
+                return Ok(());
+            }
+            Err(error)
+                if matches!(
+                    error.raw_os_error(),
+                    Some(
+                        libc::EXDEV | libc::EMLINK | libc::EOPNOTSUPP | libc::EPERM | libc::ENOSYS
+                    )
+                ) => {}
+            Err(error) => return Err(error),
+        }
+        let target = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(to)?;
+        let staging = if host::reflink(source, &target)? {
+            "reflink"
+        } else {
+            copy_file(cached, to, "--reflink=never", check)?;
+            "copy"
+        };
+        target.set_permissions(fs::Permissions::from_mode(0o444))?;
+        tracing::debug!(target: "pp_create", asset = "kernel", staging);
+        Ok(())
+    })
 }
 
 fn copy_file(from: &Path, to: &Path, reflink: &str, check: CreateCheck<'_>) -> io::Result<()> {
