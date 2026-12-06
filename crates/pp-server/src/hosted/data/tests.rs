@@ -609,7 +609,7 @@ async fn authenticated_guest_queue_errors_release_the_active_registration() {
                 generation: target.generation,
                 operations: vec![wire::DataOperation::Exec],
                 cnf: wire::Confirmation { jkt: thumbprint },
-                grant_id: grant.grant_id,
+                grant_id: grant.grant_id.clone(),
                 jti: Uuid::new_v4().to_string(),
                 iat: now / 1000,
                 nbf: now / 1000,
@@ -711,6 +711,47 @@ async fn authenticated_guest_queue_errors_release_the_active_registration() {
     .await;
     drop(running);
     check(StatusCode::SERVICE_UNAVAILABLE, "result_unavailable", None).await;
+
+    // Hold a handler open after the real proof middleware has registered it.
+    // Revocation must cancel that handler and wait for its receiver to close.
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let open = Router::new()
+        .route(
+            &format!("{PREFIX}{{id}}/exec"),
+            post({
+                let entered = entered.clone();
+                move |Extension(_access): Extension<RequestAccess>| async move {
+                    entered.notify_one();
+                    std::future::pending::<StatusCode>().await
+                }
+            }),
+        )
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            require_data_proof,
+        ));
+    let result = tokio::spawn(open.oneshot(request()));
+    tokio::time::timeout(Duration::from_secs(2), entered.notified())
+        .await
+        .unwrap();
+    let revoke = Request::post("/hosted/v1/local-revocations")
+        .header(header::AUTHORIZATION, "Bearer operator")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            json!({"kind":"grant", "subject_id":grant.grant_id}).to_string(),
+        ))
+        .unwrap();
+    let revoked = tokio::time::timeout(
+        Duration::from_secs(2),
+        management::router(state.clone()).oneshot(revoke),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(revoked.status(), StatusCode::NO_CONTENT);
+    let response = result.await.unwrap().unwrap();
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    assert!(state.active.lock().unwrap().is_empty());
 }
 
 #[tokio::test]

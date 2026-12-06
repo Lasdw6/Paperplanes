@@ -30,8 +30,9 @@ against its schema with `python contracts/sdk-migration/v1/validate.py`.
   evidence for argument types, units, return-value usage and the approved
   profile mapping. If evidence is missing, report the call for review.
 - Check `runtime_constraints` before translating overlapping guest work.
-  The current per-sandbox limit is one queued or active exec or file operation.
-  Report concurrent use of the same sandbox for review.
+  The shipped runtime allows four active guest operations per sandbox by
+  default. Check the host's configuration when it overrides this limit.
+  Preserve awaited writes and other dependencies when translating operations.
 - `selector`, argument order, timeout units and rejected options describe the
   supported shapes. Use a lossless integer unit conversion within destination
   limits. Keep command execution and lease clocks separate. The E2B lease setter

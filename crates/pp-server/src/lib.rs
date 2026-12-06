@@ -107,19 +107,21 @@ impl AppState {
 
     async fn guest(self, id: Uuid, request: GuestRequest) -> Result<Reply, HttpError> {
         let admission = matches!(&request, GuestRequest::Exec { .. }).then(Instant::now);
-        let mut permit = self
+        let permit = self
             .guests
             .acquire(id, GuestClass::for_request(&request), None)
             .await
             .map_err(RuntimeError::from)?;
         let queued = admission.map(|_| Instant::now());
-        self.clone()
+        let mut permit = self
+            .clone()
             .run(move |runtime| {
                 if let Some((started, queued)) = admission.zip(queued) {
                     record_exec_phase(id, "exec_guest_slot", queued.duration_since(started));
                     record_exec_phase(id, "exec_worker_wait", queued.elapsed());
                 }
-                runtime.authorize_guest(id, admission)
+                runtime.authorize_guest(id, admission)?;
+                Ok(permit)
             })
             .await?;
         permit.dispatch().map_err(RuntimeError::from)?;

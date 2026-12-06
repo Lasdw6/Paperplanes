@@ -185,26 +185,35 @@ impl DataState {
     ) -> Result<Reply, DataFailure> {
         let RequestAccess { access, revoked } = request_access;
         let id = access.grant.target.sandbox_id;
-        let mut permit = self
+        let token_deadline = access.expires_at_ms;
+        let permit = self
             .host
             .app
             .guests
             .acquire(id, GuestClass::for_request(&request), None)
             .await
             .map_err(DataFailure::from)?;
-        let deadline = self
+        let (mut permit, deadline) = self
             .run(move |state| {
                 let now = now_ms()?;
                 let store = state.host.app.runtime.read_store()?;
-                check_live_access(&store, &access, now)
+                let deadline = check_live_access(&store, &access, now)?;
+                Ok((permit, deadline))
             })
             .await?;
         if *revoked.borrow() {
             return Err(DataFailure::REVOKED);
         }
+        let expired = || {
+            if deadline == token_deadline {
+                DataFailure::TOKEN
+            } else {
+                DataFailure::EXPIRED
+            }
+        };
         let remaining = deadline.saturating_sub(now_ms()?);
         if remaining == 0 {
-            return Err(DataFailure::TOKEN);
+            return Err(expired());
         }
         if let GuestRequest::Exec { timeout_ms, .. } = &mut request {
             *timeout_ms = Some(pp_guest::exec_timeout(*timeout_ms).min(remaining as u32));
@@ -220,7 +229,7 @@ impl DataState {
             ),
         )
         .await
-        .map_err(|_| DataFailure::TOKEN)?
+        .map_err(|_| expired())?
         .map_err(|error| match error {
             RuntimeError::NotFound(_) => DataFailure::HIDDEN,
             RuntimeError::BadRequest(_) => DataFailure::INVALID,
@@ -570,7 +579,7 @@ impl From<VmmError> for DataFailure {
             VmmError::GuestBusy => Self(
                 StatusCode::CONFLICT,
                 "guest_busy",
-                "Sandbox already has a guest operation",
+                "Sandbox guest operation limit reached",
                 None,
             ),
             VmmError::GuestQueueFull => Self(

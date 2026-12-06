@@ -116,7 +116,7 @@ impl From<RuntimeError> for HttpError {
             RuntimeError::Driver(VmmError::GuestBusy) => Self::new(
                 StatusCode::CONFLICT,
                 ErrorCode::Conflict,
-                "sandbox already has a guest operation",
+                "sandbox guest operation limit reached",
             ),
             RuntimeError::Driver(VmmError::GuestQueueFull) => Self::new(
                 StatusCode::TOO_MANY_REQUESTS,

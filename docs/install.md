@@ -151,8 +151,16 @@ are 128, 32 and 128, with backlogs of 512, 256 and 256 respectively. A full queu
 `guest_queue_full`. An admission wait of 15 seconds returns HTTP 503
 `guest_queue_timeout`. Both responses include `Retry-After: 2` and apply
 before dispatch. The `pp_guest_queue` logs record queue wait time, rejections,
-backlog occupancy and active operations. A sandbox can have one active or
-pending guest operation. Additional operations receive HTTP 409.
+backlog occupancy and active operations.
+
+A sandbox can run four guest operations concurrently by default. Set
+`PP_GUEST_MAX_CONCURRENT_OPERATIONS` to a value from 1 to 16 on both API and
+node processes to override the default. The combined active and pending limit
+per sandbox is the configured concurrency plus four. Additional requests receive
+HTTP 409. File operations run in order within a sandbox. An exec waits for
+earlier file operations and can run alongside later file operations. Await a
+successful write before starting a command that depends on its contents.
+Use the guest image built with this release for concurrent guest operations.
 
 The node prepares isolated namespace, TAP, and firewall stacks before it
 signals readiness. By default, the pool covers the largest burst that one

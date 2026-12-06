@@ -179,14 +179,21 @@ impl Vmm for TestVmm {
         }
     }
 
-    fn guest(&self, _id: Uuid, request: GuestRequest) -> Result<GuestReply, VmmError> {
+    fn guest(&self, id: Uuid, request: GuestRequest) -> Result<GuestReply, VmmError> {
         match (&self.execs, request) {
             (Some(execs), GuestRequest::Exec { argv, .. }) => {
                 execs.fetch_add(1, Ordering::Relaxed);
                 Ok(GuestReply::Exec(pp_guest::ExecReply {
                     result: pp_api::ExecResult {
                         exit_code: 0,
-                        stdout: argv.join(" "),
+                        stdout: if argv == ["read-file"] {
+                            fs::read_to_string(
+                                self.artifacts.join(id.to_string()).join("test-file"),
+                            )
+                            .map_err(driver_error)?
+                        } else {
+                            argv.join(" ")
+                        },
                         stderr: String::new(),
                         guest_oom_kills: None,
                     },
@@ -211,8 +218,22 @@ impl Vmm for TestVmm {
                     self.guest_entered.as_ref().unwrap().notify_one();
                     std::future::pending().await
                 }
-                GuestRequest::Read { .. } => {
-                    Ok(GuestReply::File(pp_guest::FileData::encode(b"short")))
+                GuestRequest::Read { path } => {
+                    let bytes = if path == "/test-file" {
+                        fs::read(self.artifacts.join(id.to_string()).join("test-file"))
+                            .map_err(driver_error)?
+                    } else {
+                        b"short".to_vec()
+                    };
+                    Ok(GuestReply::File(pp_guest::FileData::encode(&bytes)))
+                }
+                GuestRequest::Write { data, .. } => {
+                    fs::write(
+                        self.artifacts.join(id.to_string()).join("test-file"),
+                        data.decode().map_err(driver_error)?,
+                    )
+                    .map_err(driver_error)?;
+                    Ok(GuestReply::Ok)
                 }
                 _ => self.guest(id, request),
             }
@@ -444,12 +465,9 @@ async fn open_guest_connection_leaves_short_admission_available_and_cancels_on_d
     .await
     .unwrap();
     // Just one admission slot across both work classes.
-    state.guests = Arc::new(GuestSlots::with_limits(
-        "test",
-        1,
-        1,
-        Duration::from_secs(2),
-    ));
+    state.guests = Arc::new(
+        GuestSlots::with_limits("test", 1, 1, Duration::from_secs(2)).with_sandbox_limits(2, 1),
+    );
     let app = crate::v0_router(state.clone(), RuntimeToken::new(TOKEN).unwrap());
     let request = |method, route: String, body: &'static str| {
         Request::builder()
@@ -506,13 +524,52 @@ async fn open_guest_connection_leaves_short_admission_available_and_cancels_on_d
         r#"{"argv":["true"],"timeout_ms":3000}"#,
     );
     assert_eq!(
-        tokio::time::timeout(within, app.oneshot(short_exec))
+        tokio::time::timeout(within, app.clone().oneshot(short_exec))
             .await
             .unwrap()
             .unwrap()
             .status(),
         StatusCode::OK,
     );
+    let route = format!("/v0/sandboxes/{}/files?path=/test-file", ids[0]);
+    let mut write = request("PUT", route.clone(), "written during exec");
+    write
+        .headers_mut()
+        .insert("content-type", "application/octet-stream".parse().unwrap());
+    assert_eq!(
+        tokio::time::timeout(within, app.clone().oneshot(write))
+            .await
+            .unwrap()
+            .unwrap()
+            .status(),
+        StatusCode::NO_CONTENT,
+    );
+    let read = request("GET", route, "");
+    let read = tokio::time::timeout(within, app.clone().oneshot(read))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(read.status(), StatusCode::OK);
+    assert_eq!(
+        axum::body::to_bytes(read.into_body(), 4096).await.unwrap(),
+        "written during exec"
+    );
+
+    let same_sandbox = request(
+        "POST",
+        format!("/v0/sandboxes/{}/exec", ids[0]),
+        r#"{"argv":["read-file"],"timeout_ms":3000}"#,
+    );
+    let same_sandbox = tokio::time::timeout(within, app.oneshot(same_sandbox))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(same_sandbox.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(same_sandbox.into_body(), 4096)
+        .await
+        .unwrap();
+    let result = serde_json::from_slice::<pp_api::ExecResult>(&body).unwrap();
+    assert_eq!(result.stdout, "written during exec");
     assert!(!exec.is_finished());
 
     exec.abort();

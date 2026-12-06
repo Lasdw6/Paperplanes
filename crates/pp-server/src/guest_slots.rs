@@ -1,10 +1,10 @@
 use pp_vmm::{VmmError, create_clock_us};
 use std::{
-    collections::HashSet,
+    collections::{HashMap, hash_map::Entry},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{OwnedRwLockWriteGuard, OwnedSemaphorePermit, RwLock, Semaphore};
 use uuid::Uuid;
 
 const MAX_GUEST_ADMISSIONS: usize = 128;
@@ -14,6 +14,8 @@ const MAX_ACTIVE_FILE_OPERATIONS: usize = 128;
 const MAX_EXEC_BACKLOG: usize = 512;
 const MAX_SHORT_BACKLOG_PER_CLASS: usize = 256;
 const SHORT_EXEC_TIMEOUT_MS: u32 = 5_000;
+const DEFAULT_SANDBOX_OPERATIONS: usize = 4;
+const MAX_PENDING_PER_SANDBOX: usize = 4;
 const GUEST_QUEUE_WAIT: Duration = Duration::from_secs(15);
 
 #[derive(Clone, Copy)]
@@ -62,12 +64,37 @@ impl Lane {
 /// file operations. Reserve execution capacity before taking an admission slot.
 pub(crate) struct GuestSlots {
     layer: &'static str,
-    claims: Mutex<HashSet<Uuid>>,
+    claims: Mutex<HashMap<Uuid, SandboxQueue>>,
+    sandbox_active_limit: usize,
+    sandbox_pending_limit: usize,
     admission: Arc<Semaphore>,
     exec: Lane,
     short_exec: Lane,
     file: Lane,
     wait: Duration,
+}
+
+struct SandboxQueue {
+    requests: usize,
+    slots: Arc<Semaphore>,
+    file_order: Arc<RwLock<()>>,
+}
+
+fn sandbox_limit() -> usize {
+    match std::env::var("PP_GUEST_MAX_CONCURRENT_OPERATIONS") {
+        Ok(value) => match value.parse::<usize>() {
+            Ok(value) if (1..=pp_guest::MAX_CONCURRENT_GUEST_OPERATIONS).contains(&value) => value,
+            _ => {
+                tracing::warn!(
+                    default = DEFAULT_SANDBOX_OPERATIONS,
+                    maximum = pp_guest::MAX_CONCURRENT_GUEST_OPERATIONS,
+                    "invalid PP_GUEST_MAX_CONCURRENT_OPERATIONS"
+                );
+                DEFAULT_SANDBOX_OPERATIONS
+            }
+        },
+        Err(_) => DEFAULT_SANDBOX_OPERATIONS,
+    }
 }
 
 impl GuestSlots {
@@ -80,6 +107,7 @@ impl GuestSlots {
             Lane::new(MAX_ACTIVE_FILE_OPERATIONS, MAX_SHORT_BACKLOG_PER_CLASS),
             GUEST_QUEUE_WAIT,
         )
+        .with_sandbox_limits(sandbox_limit(), MAX_PENDING_PER_SANDBOX)
     }
 
     #[cfg(test)]
@@ -109,13 +137,43 @@ impl GuestSlots {
     ) -> Self {
         Self {
             layer,
-            claims: Mutex::new(HashSet::new()),
+            claims: Mutex::new(HashMap::new()),
+            sandbox_active_limit: 1,
+            sandbox_pending_limit: 0,
             admission: Arc::new(Semaphore::new(admission)),
             exec,
             short_exec,
             file,
             wait,
         }
+    }
+
+    pub(crate) fn with_sandbox_limits(mut self, active: usize, pending: usize) -> Self {
+        self.sandbox_active_limit = active;
+        self.sandbox_pending_limit = pending;
+        self
+    }
+
+    fn claim(self: &Arc<Self>, id: Uuid) -> Result<GuestClaim, VmmError> {
+        let mut claims = self
+            .claims
+            .lock()
+            .map_err(|_| VmmError::Driver("guest slot lock was poisoned".into()))?;
+        let queue = claims.entry(id).or_insert_with(|| SandboxQueue {
+            requests: 0,
+            slots: Arc::new(Semaphore::new(self.sandbox_active_limit)),
+            file_order: Arc::new(RwLock::new(())),
+        });
+        if queue.requests >= self.sandbox_active_limit + self.sandbox_pending_limit {
+            return Err(VmmError::GuestBusy);
+        }
+        queue.requests += 1;
+        Ok(GuestClaim {
+            owner: Arc::clone(self),
+            id,
+            slots: Arc::clone(&queue.slots),
+            file_order: Arc::clone(&queue.file_order),
+        })
     }
 
     pub(crate) async fn acquire(
@@ -130,16 +188,9 @@ impl GuestSlots {
             GuestClass::ShortExec => &self.short_exec,
             GuestClass::File => &self.file,
         };
-        let claimed = self
-            .claims
-            .lock()
-            .map_err(|_| VmmError::Driver("guest slot lock was poisoned".into()))?
-            .insert(id);
-        if !claimed {
+        let claim = self.claim(id).inspect_err(|_| {
             self.record(lane, started, Some("sandbox_busy"));
-            return Err(VmmError::GuestBusy);
-        }
-        let claim = GuestClaim(Arc::clone(self), id);
+        })?;
         let now_us = create_clock_us();
         let deadline_us = expires_at_us
             .unwrap_or(u64::MAX)
@@ -154,20 +205,44 @@ impl GuestSlots {
             VmmError::GuestQueueFull
         })?;
         let deadline = started + remaining;
-        // Tokio's semaphores grant permits in arrival order inside each lane.
         let permits = tokio::time::timeout_at(deadline.into(), async {
-            let active = Arc::clone(&lane.active).acquire_owned().await?;
+            // File operations serialize. An exec waits for earlier file
+            // operations to finish and then releases the ordering lock so
+            // later file operations can proceed during execution.
+            let file = if matches!(class, GuestClass::File) {
+                Some(Arc::clone(&claim.file_order).write_owned().await)
+            } else {
+                drop(claim.file_order.read().await);
+                None
+            };
+            let (sandbox, active) = loop {
+                let sandbox = Arc::clone(&claim.slots).acquire_owned().await?;
+                if let Ok(active) = Arc::clone(&lane.active).try_acquire_owned() {
+                    break (sandbox, active);
+                }
+                // A queued request must not reserve capacity in one pool
+                // while waiting for the other. The semaphores wake their
+                // respective waiters in FIFO order.
+                drop(sandbox);
+                let active = Arc::clone(&lane.active).acquire_owned().await?;
+                if let Ok(sandbox) = Arc::clone(&claim.slots).try_acquire_owned() {
+                    break (sandbox, active);
+                }
+                drop(active);
+            };
             let admission = Arc::clone(&self.admission).acquire_owned().await?;
-            Ok::<_, tokio::sync::AcquireError>((active, admission))
+            Ok::<_, tokio::sync::AcquireError>((file, sandbox, active, admission))
         })
         .await;
         drop(queued);
         match permits {
-            Ok(Ok((active, admission))) if Instant::now() < deadline => {
+            Ok(Ok((file, sandbox, active, admission))) if Instant::now() < deadline => {
                 self.record(lane, started, None);
                 Ok(GuestPermit {
                     admission: Some(admission),
                     _active: active,
+                    _sandbox: sandbox,
+                    _file: file,
                     _claim: claim,
                     deadline_us,
                 })
@@ -193,12 +268,22 @@ impl GuestSlots {
     }
 }
 
-struct GuestClaim(Arc<GuestSlots>, Uuid);
+struct GuestClaim {
+    owner: Arc<GuestSlots>,
+    id: Uuid,
+    slots: Arc<Semaphore>,
+    file_order: Arc<RwLock<()>>,
+}
 
 impl Drop for GuestClaim {
     fn drop(&mut self) {
-        if let Ok(mut claims) = self.0.claims.lock() {
-            claims.remove(&self.1);
+        if let Ok(mut claims) = self.owner.claims.lock()
+            && let Entry::Occupied(mut entry) = claims.entry(self.id)
+        {
+            entry.get_mut().requests -= 1;
+            if entry.get().requests == 0 {
+                entry.remove();
+            }
         }
     }
 }
@@ -206,6 +291,8 @@ impl Drop for GuestClaim {
 pub(crate) struct GuestPermit {
     admission: Option<OwnedSemaphorePermit>,
     _active: OwnedSemaphorePermit,
+    _sandbox: OwnedSemaphorePermit,
+    _file: Option<OwnedRwLockWriteGuard<()>>,
     _claim: GuestClaim,
     pub(crate) deadline_us: u64,
 }
@@ -217,5 +304,96 @@ impl GuestPermit {
         }
         drop(self.admission.take());
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        future::{Future, poll_fn},
+        task::Poll,
+    };
+
+    #[test]
+    fn migration_fixture_matches_runtime_concurrency() {
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../contracts/sdk-migration/v1/compatibility.json"
+        ))
+        .unwrap();
+        assert_eq!(
+            fixture["runtime_constraints"]["max_concurrent_guest_operations_per_sandbox"],
+            DEFAULT_SANDBOX_OPERATIONS,
+        );
+    }
+
+    #[tokio::test]
+    async fn busy_sandbox_cannot_fill_the_host_backlog() {
+        let slots = Arc::new(
+            GuestSlots::with_limits("test", 3, 4, Duration::from_secs(2)).with_sandbox_limits(2, 1),
+        );
+        let busy = Uuid::new_v4();
+        let idle = Uuid::new_v4();
+        let mut first = slots.acquire(busy, GuestClass::Exec, None).await.unwrap();
+        first.dispatch().unwrap();
+        let mut second = slots.acquire(busy, GuestClass::Exec, None).await.unwrap();
+        second.dispatch().unwrap();
+        let queued = slots.acquire(busy, GuestClass::Exec, None);
+        tokio::pin!(queued);
+        poll_fn(|cx| {
+            assert!(queued.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        assert!(matches!(
+            slots.acquire(busy, GuestClass::Exec, None).await,
+            Err(VmmError::GuestBusy)
+        ));
+        let mut unrelated = slots.acquire(idle, GuestClass::Exec, None).await.unwrap();
+        unrelated.dispatch().unwrap();
+        drop(first);
+        assert!(queued.await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn queued_exec_does_not_reserve_a_sandbox_execution_slot() {
+        let slots = Arc::new(
+            GuestSlots::with_limits("test", 1, 2, Duration::from_secs(2)).with_sandbox_limits(1, 2),
+        );
+        let mut running = slots
+            .acquire(Uuid::new_v4(), GuestClass::Exec, None)
+            .await
+            .unwrap();
+        running.dispatch().unwrap();
+        let id = Uuid::new_v4();
+        let waiting = slots.acquire(id, GuestClass::Exec, None);
+        tokio::pin!(waiting);
+        poll_fn(|cx| {
+            assert!(waiting.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        assert!(slots.acquire(id, GuestClass::File, None).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn exec_waits_for_an_earlier_file_operation() {
+        let slots = Arc::new(
+            GuestSlots::with_limits("test", 2, 2, Duration::from_secs(2)).with_sandbox_limits(2, 1),
+        );
+        let id = Uuid::new_v4();
+        let mut file = slots.acquire(id, GuestClass::File, None).await.unwrap();
+        file.dispatch().unwrap();
+        let exec = slots.acquire(id, GuestClass::Exec, None);
+        tokio::pin!(exec);
+        poll_fn(|cx| {
+            assert!(exec.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        drop(file);
+        let mut exec = exec.await.unwrap();
+        exec.dispatch().unwrap();
+        assert!(slots.acquire(id, GuestClass::File, None).await.is_ok());
     }
 }

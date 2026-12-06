@@ -52,7 +52,7 @@ use std::{
     process::{Child, Command, Stdio},
     sync::{
         Arc, Mutex, MutexGuard, TryLockError,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -133,7 +133,7 @@ struct Machine {
     record: MachineRecord,
     process: Mutex<Option<Process>>,
     lifecycle: Mutex<()>,
-    guest_operation: AtomicBool,
+    guest_operations: AtomicUsize,
     reserved_disk_mib: AtomicU64,
     retain_disk: AtomicBool,
     hosted: AtomicBool,
@@ -475,7 +475,7 @@ impl Firecracker {
             record,
             process: Mutex::new(None),
             lifecycle: Mutex::new(()),
-            guest_operation: AtomicBool::new(false),
+            guest_operations: AtomicUsize::new(0),
             reserved_disk_mib: AtomicU64::new(requested_disk),
             retain_disk: AtomicBool::new(false),
             hosted: AtomicBool::new(false),
@@ -1313,11 +1313,11 @@ impl Vmm for Firecracker {
     }
 }
 
-struct GuestActivity<'a>(&'a AtomicBool);
+struct GuestActivity<'a>(&'a AtomicUsize);
 
 impl Drop for GuestActivity<'_> {
     fn drop(&mut self) {
-        self.0.store(false, Ordering::Release);
+        self.0.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -1339,10 +1339,12 @@ impl Machine {
                 operation: "guest access during initialization",
             });
         }
-        self.guest_operation
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .map_err(|_| VmmError::GuestBusy)?;
-        Ok(GuestActivity(&self.guest_operation))
+        let previous = self.guest_operations.fetch_add(1, Ordering::AcqRel);
+        let activity = GuestActivity(&self.guest_operations);
+        if previous >= pp_guest::MAX_CONCURRENT_GUEST_OPERATIONS {
+            return Err(VmmError::GuestBusy);
+        }
+        Ok(activity)
     }
 
     fn exec_counters(&self, exec: bool) -> Option<host::ExecCounters> {
@@ -2637,7 +2639,7 @@ mod tests {
             },
             process: Mutex::new(Some(process)),
             lifecycle: Mutex::new(()),
-            guest_operation: AtomicBool::new(false),
+            guest_operations: AtomicUsize::new(0),
             reserved_disk_mib: AtomicU64::new(0),
             retain_disk: AtomicBool::new(false),
             hosted: AtomicBool::new(false),

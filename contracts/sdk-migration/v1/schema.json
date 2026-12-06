@@ -9,7 +9,10 @@
     "runtime_constraints": {
       "type": "object",
       "properties": {
-        "max_concurrent_guest_operations_per_sandbox": { "$ref": "#/$defs/positiveInteger" }
+        "max_concurrent_guest_operations_per_sandbox": {
+          "$ref": "#/$defs/positiveInteger",
+          "description": "Maximum active guest operations per sandbox under the runtime's default configuration. Hosts may configure a different limit."
+        }
       }
     },
     "operations": {

@@ -981,7 +981,7 @@ mod tests {
             },
             process: Mutex::new(None),
             lifecycle: Mutex::new(()),
-            guest_operation: false.into(),
+            guest_operations: 0.into(),
             reserved_disk_mib: AtomicU64::new(0),
             retain_disk: AtomicBool::new(false),
             hosted: AtomicBool::new(false),

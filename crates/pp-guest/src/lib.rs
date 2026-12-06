@@ -12,6 +12,7 @@ pub const MAX_FILE_BYTES: usize = 1024 * 1024;
 pub const MAX_EXEC_OUTPUT: usize = 128 * 1024;
 pub const DEFAULT_EXEC_TIMEOUT_MS: u32 = 30_000;
 pub const MAX_EXEC_TIMEOUT_MS: u32 = 300_000;
+pub const MAX_CONCURRENT_GUEST_OPERATIONS: usize = 16;
 pub const MAX_FRAME: usize = 2 * 1024 * 1024;
 
 #[derive(Debug, Deserialize, Serialize)]

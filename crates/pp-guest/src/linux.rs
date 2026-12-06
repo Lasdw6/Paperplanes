@@ -20,7 +20,12 @@ use std::{
     },
     path::Path,
     process::{Command, Stdio},
-    ptr, thread,
+    ptr,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    thread,
     time::{Duration, Instant},
 };
 
@@ -314,6 +319,7 @@ fn listen(template: bool, bootstrap: Option<CloneBootstrap>) -> io::Result<()> {
     let mut address = vsock_address(libc::VMADDR_CID_ANY, PORT);
     let address_len = mem::size_of_val(&address) as libc::socklen_t;
     let mut failed_clone = None;
+    let guest_workers = Arc::new(AtomicUsize::new(0));
     loop {
         let mut length = address_len;
         let fd = unsafe {
@@ -391,12 +397,51 @@ fn listen(template: bool, bootstrap: Option<CloneBootstrap>) -> io::Result<()> {
                         if matches!(request, Request::Exec { .. } | Request::PrepareClone { .. }) {
                             identity = None;
                         }
-                        handle(request, accepted, &stream)
+                        match request {
+                            Request::Exec { .. }
+                            | Request::Read { .. }
+                            | Request::Write { .. }
+                            | Request::ReadHostedFile { .. }
+                            | Request::WriteHostedFile { .. } => {
+                                let Some(worker) = GuestWorker::claim(&guest_workers) else {
+                                    let _ = pp_guest::write_frame(&mut stream, &Reply::Failed);
+                                    continue;
+                                };
+                                let _ = thread::Builder::new().spawn(move || {
+                                    let _worker = worker;
+                                    if disconnected(&stream).unwrap_or(true) {
+                                        return;
+                                    }
+                                    let reply = handle(request, accepted, &stream);
+                                    let _ = pp_guest::write_frame(&mut stream, &reply);
+                                });
+                                continue;
+                            }
+                            _ => handle(request, accepted, &stream),
+                        }
                     }
                 }
             };
             let _ = pp_guest::write_frame(&mut stream, &reply);
         }
+    }
+}
+
+struct GuestWorker(Arc<AtomicUsize>);
+
+impl GuestWorker {
+    fn claim(active: &Arc<AtomicUsize>) -> Option<Self> {
+        if active.fetch_add(1, Ordering::AcqRel) >= pp_guest::MAX_CONCURRENT_GUEST_OPERATIONS {
+            active.fetch_sub(1, Ordering::AcqRel);
+            return None;
+        }
+        Some(Self(Arc::clone(active)))
+    }
+}
+
+impl Drop for GuestWorker {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -499,7 +544,14 @@ fn handle(request: Request, accepted: Instant, stream: &UnixStream) -> Reply {
             argv,
             timeout_ms,
             vm_stats,
-        } => exec(ExecRequest { argv, timeout_ms }, accepted, vm_stats, stream).map(Reply::Exec),
+        } => exec(
+            ExecRequest { argv, timeout_ms },
+            accepted,
+            vm_stats,
+            stream,
+            Path::new("/root"),
+        )
+        .map(Reply::Exec),
         Request::Read { path } => read(&path).map(|bytes| Reply::File(FileData::encode(&bytes))),
         Request::Write { path, data } => data
             .decode()
@@ -996,6 +1048,7 @@ fn exec(
     accepted: Instant,
     vm_stats: bool,
     stream: &UnixStream,
+    directory: &Path,
 ) -> io::Result<ExecReply> {
     if disconnected(stream)? {
         return Err(io::ErrorKind::BrokenPipe.into());
@@ -1017,7 +1070,7 @@ fn exec(
         )
         .env("HOME", "/root")
         .env("LANG", "C.UTF-8")
-        .current_dir("/root")
+        .current_dir(directory)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -1253,6 +1306,53 @@ fn disk_counters_include_both_drives_without_counting_partitions() {
     assert_eq!(disk_bytes(stats), Some((7 * 512, 16 * 512)));
     assert_eq!(disk_bytes(""), None);
     assert_eq!(disk_bytes("254 0 vda 1 2 bad 4 5 6 7 8"), None);
+}
+
+#[test]
+fn exec_disconnect_kills_the_command_while_another_exec_can_complete() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().to_owned();
+    let (host, guest) = UnixStream::pair().unwrap();
+    let long = thread::spawn(move || {
+        exec(
+            ExecRequest {
+                argv: vec![
+                    "/bin/sh".into(),
+                    "-c".into(),
+                    "printf ready > ready; exec sleep 30".into(),
+                ],
+                timeout_ms: Some(30_000),
+            },
+            Instant::now(),
+            false,
+            &guest,
+            &path,
+        )
+    });
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !directory.path().join("ready").exists() {
+        assert!(Instant::now() < deadline, "long exec did not start");
+        thread::sleep(Duration::from_millis(5));
+    }
+    let (_short_host, short_guest) = UnixStream::pair().unwrap();
+    let output = exec(
+        ExecRequest {
+            argv: vec!["/bin/cat".into(), "ready".into()],
+            timeout_ms: Some(1_000),
+        },
+        Instant::now(),
+        false,
+        &short_guest,
+        directory.path(),
+    )
+    .unwrap();
+    assert_eq!(output.result.stdout, "ready");
+    assert!(!long.is_finished());
+    drop(host);
+    assert_eq!(
+        long.join().unwrap().unwrap_err().kind(),
+        io::ErrorKind::BrokenPipe
+    );
 }
 
 struct Output<T> {
