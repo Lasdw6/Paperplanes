@@ -6,6 +6,12 @@
   "properties": {
     "schema_version": { "const": 1 },
     "default_status": { "const": "report-only" },
+    "runtime_constraints": {
+      "type": "object",
+      "properties": {
+        "max_concurrent_guest_operations_per_sandbox": { "$ref": "#/$defs/positiveInteger" }
+      }
+    },
     "operations": {
       "type": "object",
       "required": ["create", "exec", "write_file", "read_file", "port", "lease", "delete"],

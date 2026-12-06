@@ -46,11 +46,25 @@ struct Active {
     cancel: watch::Sender<bool>,
 }
 
+struct ActiveRegistration {
+    active: Arc<Mutex<Vec<Active>>>,
+    access: Arc<Access>,
+}
+
+impl Drop for ActiveRegistration {
+    fn drop(&mut self) {
+        if let Ok(mut active) = self.active.lock() {
+            active.retain(|request| !Arc::ptr_eq(&request.access, &self.access));
+        }
+    }
+}
+
 #[derive(Clone)]
 struct RequestAccess {
     access: Arc<Access>,
     revoked: watch::Receiver<bool>,
     permit: Arc<GuestPermit>,
+    registration: Arc<ActiveRegistration>,
 }
 
 const PREFIX: &str = "/data/v1/sandboxes/";
@@ -177,6 +191,7 @@ impl DataState {
                 access,
                 revoked,
                 permit,
+                registration: _registration,
             } = request_access;
             let id = access.grant.target.sandbox_id;
             let runtime = &state.host.app.runtime;
@@ -255,11 +270,10 @@ async fn require_data_proof(
         request.uri().path()
     );
     let method = request.method().clone();
-    let (access, mut revoked) = state
+    let (access, mut revoked, registration) = state
         .run(move |state| {
             let target = state.host.enrollment.target(id);
             let mut active = state.active.lock().map_err(|_| DataFailure::UNAVAILABLE)?;
-            active.retain(|request| !request.cancel.is_closed());
             let mut store = state.host.app.runtime.store()?;
             let access = Arc::new(state.verifier.authorize(
                 &mut store,
@@ -281,7 +295,11 @@ async fn require_data_proof(
                 access: access.clone(),
                 cancel,
             });
-            Ok((access, revoked))
+            let registration = Arc::new(ActiveRegistration {
+                active: Arc::clone(&state.active),
+                access: Arc::clone(&access),
+            });
+            Ok((access, revoked, registration))
         })
         .await?;
     let permit = tokio::select! {
@@ -296,6 +314,7 @@ async fn require_data_proof(
         access: access.clone(),
         revoked: revoked.clone(),
         permit: Arc::new(permit),
+        registration,
     });
     let response = tokio::select! {
         biased;
