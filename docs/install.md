@@ -351,8 +351,10 @@ It rebuilds templates when the node restarts or the image, kernel, or
 workload definition changes. [Firecracker snapshot security](https://github.com/firecracker-microvm/firecracker/blob/v1.14.1/docs/snapshotting/snapshot-support.md#snapshot-security-and-uniqueness)
 
 A warm profile prepares paused clones up to its <code>max_per_node</code>,
-subject to available host memory, disk, file descriptors and network slots. Set
-<code>"pool_size": 2</code> to cap the idle pool at two clones or
+subject to available host memory, disk, file descriptors and network slots.
+Host capacity errors report the profile's clone count limit as
+<code>warm profile slots</code>. Set <code>"pool_size": 2</code> to cap the
+idle pool at two clones or
 <code>"pool_size": 0</code> to use the template without a pool. Startup begins
 prefilling for up to 20 seconds. The node continues filling in the background
 as capacity frees up. A create can restore from the template

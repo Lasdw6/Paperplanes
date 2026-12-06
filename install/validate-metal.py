@@ -92,7 +92,10 @@ def expect(status, result):
 def capacity(result, scope, limit, current):
     body, _ = expect(409, result)
     assert body["error"]["code"] == "capacity_exceeded", body
-    assert body["error"]["details"] == {
+    details = body["error"]["details"].copy()
+    if scope == "host" and "resource" in details:
+        assert isinstance(details.pop("resource"), str), body
+    assert details == {
         "scope": scope, "limit": limit, "current": current,
     }, body
 
