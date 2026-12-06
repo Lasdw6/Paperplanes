@@ -16,7 +16,7 @@ const { positionals: [tier], values: options } = parseArgs({
     local: { type: 'boolean' }, host: { type: 'string' }, 'host-script': { type: 'string' },
     out: { type: 'string' }, profile: { type: 'string' },
     'guest-memory-mib': { type: 'string' },
-    'health-only': { type: 'boolean' }, 'create-batch': { type: 'string' },
+    'health-only': { type: 'boolean' }, 'capacity-only': { type: 'boolean' }, 'create-batch': { type: 'string' },
     'baseline-trials': { type: 'string', default: '20' }, counts: { type: 'string' }, 'hold-seconds': { type: 'string', default: '300' },
     'setup-batch': { type: 'string' },
     'disk-mib-s': { type: 'string' }, 'disk-iops': { type: 'string' },
@@ -32,6 +32,7 @@ if (options.help) {
   console.log('  --setup-batch N  Small-tier fixture uploads per batch (default 8)');
   console.log('  --guest-memory-mib 128|256|512  Required for the minimum-size tiers');
   console.log('  --health-only  Use completion and health criteria for the minimum-size tiers');
+  console.log('  --capacity-only  Test the specified idle or small counts without baseline latency thresholds');
   console.log('  --create-batch N  Build a standing cohort in groups of N (default: one burst)');
   process.exit(0);
 }
@@ -42,8 +43,12 @@ if (minimum ? ![128, 256, 512].includes(minimumMemory) : options['guest-memory-m
 }
 const workout = minimum ? minimumWorkload(minimumMemory, tier === 'min-light') : workloads[tier];
 const healthOnly = Boolean(options['health-only']);
+const capacityOnly = Boolean(options['capacity-only']);
 const holdMetrics = healthOnly ? ['create', 'exec'] : workout?.metrics;
 if (healthOnly && !minimum) throw new Error('--health-only requires a minimum-size tier');
+if (capacityOnly && (!['idle', 'small'].includes(tier) || !options.counts || options.resume)) {
+  throw new Error('--capacity-only requires idle or small with explicit --counts and a fresh report');
+}
 const createBatch = options['create-batch'] === undefined ? null : Number(options['create-batch']);
 if (createBatch !== null && (!Number.isSafeInteger(createBatch) || createBatch < 1)) {
   throw new Error('--create-batch must be a positive integer');
@@ -65,6 +70,7 @@ const report = {
   run_id: runId, started_at: new Date().toISOString(), tier,
   typecheck_concurrency: workout?.typecheckConcurrency, light_heap_mib: workout?.lightHeapMib,
   health_only: healthOnly,
+  capacity_only: capacityOnly || undefined,
   create_batch: createBatch, baseline_trials: [], steps: [],
 };
 let client;
@@ -625,7 +631,11 @@ async function main() {
       step.metrics = metricSummary([step]);
       step.ratio = count * workout.vcpu / cpuBase;
       target.push(step);
-      step.reasons = assess(step, healthOnly ? null : report.baseline, full ? holdMetrics : ['create']);
+      step.reasons = assess(step, healthOnly || capacityOnly ? null : report.baseline, full ? holdMetrics : ['create']);
+      const hold = step.host.phases.hold;
+      if (capacityOnly && hold && (hold.memory_full_pct.max > 0 || hold.sustained_io_full)) {
+        step.reasons.push('full memory or sustained full I/O pressure during hold');
+      }
       save();
       const ambiguous = step.vms.some(({ failure }) => failure?.stage === 'create' && failure.status === undefined);
       await cleanup(ambiguous);
@@ -634,6 +644,13 @@ async function main() {
       console.error(label + ': N=' + count + ' ' + (step.reasons.join(', ') || 'pass'));
       await sleep(settlingMs);
       return step;
+    }
+
+    if (capacityOnly) {
+      for (const count of report.counts) {
+        await measure(count, `capacity-${count}`, true, report.steps);
+      }
+      return;
     }
 
     if (previous) {

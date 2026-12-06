@@ -211,22 +211,55 @@ health and light probes do little sustained writing, and shrinking that
 allowance would require validation with a write-heavy cohort.
 [Nominal m7i and i7i admission ceilings](../2026-12-05/oversubscription.md#minimum-size-admission-ceilings)
 
-## 2 vCPU and 2 GiB density by operator ratio
+## 2 vCPU and 2 GiB capacity by operator ratio
 
 Each row uses the stock warm Burst profile with a 4 GiB disk and the indicated
-CPU and memory ratios. It starts from 20 sequential single-guest creates,
-with full workload cycles in the first five trials. Each density step
-submits the cohort's creates together and holds the assembled cohort for at
-least 90 seconds and four cycles per guest. The idle workload probes exec.
+CPU and memory ratios. Each cohort submits its creates together and runs
+for at least 90 seconds and four cycles per guest. The idle workload probes exec.
 The small workload runs two PBKDF2 workers and installs a local 1 MiB npm
 package with an empty cache before each exec probe.
 
-A pass requires successful workload and health checks, VM survival, and
-latency within the harness thresholds relative to the single-guest baseline.
-The standard-tier knee can occur during create before the host reaches its
-steady-state resource ceiling. The configured 1×, 2×, 4× and 8× policies give
-nominal CPU targets of 48, 96, 192 and 384 two-vCPU guests on this host.
+Healthy cohorts completed all creates and workload checks, retained every
+VM through the hold, and showed zero OOM kills, zero full memory PSI and
+zero sustained full I/O PSI. The timings retain isolated I/O stalls. Counts
+below a tested admission boundary give measured lower bounds. The
+configured 1×, 2×, 4× and 8× policies have CPU ceilings of 48, 96, 192 and
+384 two-vCPU guests. Parked clones also consume that budget.
+
+## 2 vCPU and 2 GiB launch-latency knees
+
+Each policy and tier starts with 20 sequential creates, including full
+workload cycles in the first five single-guest trials. A create regression
+requires p50 to exceed its baseline by the larger of 10% or 25 ms and p95
+to exceed its baseline by the larger of 20% or 20 ms. The harness also has
+exec and workload latency gates. It repeats trials to confirm the highest
+passing and first failing counts.
 [Harness method and thresholds](../../../bench/density/README.md#how-the-harness-finds-the-knee)
+
+The 1× idle run resumed from an earlier controller disconnect using the
+same host, build, profile and recorded baseline. At that policy, the
+single-guest create p50 and p95 were 55.91 and 57.51 ms. The corresponding
+thresholds were 80.91 and 77.51 ms. Both 11-guest attempts exceeded both
+thresholds. All 24 guests in the two 24-guest attempts also stayed healthy
+through their holds. Their create p95 was 144.96 and 154.11 ms. The
+December 3 idle run had a 268.40 ms single-guest create p95 and a different
+runtime configuration. The relative knees reflect their different baselines.
+[1× idle report](raw/idle-1x/report.json.gz)
+· [December 3 idle measurements](../../validation/density-2026-12-03.md#measured-knees)
+
+In the 1× small workload, single-guest create p95 was 57.18 ms. The two
+24-guest cohorts completed their workloads. They reached create p95 of
+151.42 and 163.91 ms, with median workload cycles of 22.15 and 22.10 seconds
+against a baseline of 21.77 seconds.
+[1× small report](raw/small-1x/report.json.gz)
+
+Across the first 11-guest attempt, server create critical-path p95 was
+74.94 ms and node RPC p95 was 54.52 ms. The node's guest-ready path included
+clone warmup at 21.79 ms p95 and clone flush at 17.57 ms p95. Server ready
+write p95 was 14.83 ms, which included 11.88 ms p95 waiting for the writer.
+The spans overlap. The node reported about 371 GiB available during the
+hold, zero memory full PSI and zero host or VM cgroup OOM kills.
+[1× idle phase timings](raw/idle-1x/phase-timing.json.gz)
 
 ## Hourly compute cost
 

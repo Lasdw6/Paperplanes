@@ -25,6 +25,12 @@ Use `--resume OLD_DIR --out NEW_DIR` to reassess a completed run and continue th
 
 The headline includes the cost of a concurrent create burst. A create-bound knee can precede any steady-state CPU or disk limit. The phase windows show where that happened. Use the same runner, its transport, image, stock profiles and capacity limits in every paired run. The fleet starts with an empty customer sandbox inventory and can retain the runtime's internal paused clones. The collector includes those clones in host resource totals. Warm adoption keeps the original jail and cgroup IDs, so the harness checks the observed running cohort size against successful creates and retains those host IDs through the hold.
 
+Use `--capacity-only --counts N,M` with `idle` or `small` to measure fixed
+cohorts near an admission ceiling. The harness runs the typed workload and
+checks create success, survival, OOM counters and full host pressure. It
+records latency and I/O PSI for each cohort. This mode evaluates each count
+once without a single-guest baseline or a latency knee.
+
 ### Attribute the limit
 
 `report.json` stores the installed profile, runtime binary SHA-256, service arguments, workload/hold metrics, phase-level counters and binding-resource evidence at the first failed count. `host.jsonl` records timestamped PSI totals, CPU ticks including steal, host and per-VM cgroups, memory events and RSS, filesystem free space, device I/O, per-interface counters and TCP stats, open files, netns inventory and available runtime journal events. The two files join on sampler sequence and sandbox ID. `summary.md` gives the staircase at a glance. Treat IDs and journal text as internal data.
