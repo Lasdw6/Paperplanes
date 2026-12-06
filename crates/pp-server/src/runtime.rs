@@ -15,7 +15,7 @@ use pp_store::{
 use pp_vmm::{CreateCheck, CreatePhase, FakeVmm, Vmm, VmmError, record_exec_phase};
 use std::{
     collections::{HashMap, HashSet},
-    num::NonZeroU32,
+    num::{NonZeroU32, NonZeroUsize},
     sync::{
         Arc, Mutex, MutexGuard, Weak,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -889,6 +889,13 @@ impl Runtime {
             record_exec_phase(id, "exec_admit", started.elapsed());
         }
         Ok(())
+    }
+
+    pub(crate) async fn guest_concurrency_limit(&self, id: Uuid) -> Result<NonZeroUsize, VmmError> {
+        match &self.backend {
+            Backend::Fake(vmm) => vmm.guest_concurrency_limit(id),
+            Backend::Node(node) => node.guest_concurrency_limit(id).await,
+        }
     }
 
     pub(crate) async fn authorized_guest(

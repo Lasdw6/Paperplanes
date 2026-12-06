@@ -18,6 +18,7 @@ use pp_vmm::{
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
+    num::NonZeroUsize,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -95,6 +96,9 @@ pub(crate) enum NodeRequest {
 #[derive(Deserialize, Serialize)]
 #[serde(tag = "operation", rename_all = "snake_case")]
 enum GuestNodeRequest {
+    GuestLimit {
+        id: Uuid,
+    },
     Guest {
         id: Uuid,
         request: GuestRequest,
@@ -126,6 +130,7 @@ pub(crate) enum NodeReply {
     },
     Diagnostics(NodeDiagnostics),
     Guest(GuestReply),
+    GuestLimit(NonZeroUsize),
     Snapshot(Snapshot),
     Error(String),
     GuestBusy,
@@ -224,6 +229,20 @@ impl NodeClient {
         Self::decode_reply(reply)
     }
 
+    pub(crate) async fn guest_concurrency_limit(&self, id: Uuid) -> Result<NonZeroUsize, VmmError> {
+        match self
+            .call_guest_rpc(
+                GuestNodeRequest::GuestLimit { id },
+                None,
+                Duration::from_secs(3),
+            )
+            .await?
+        {
+            NodeReply::GuestLimit(limit) => Ok(limit),
+            _ => Err(driver_error("unexpected node guest limit response")),
+        }
+    }
+
     pub(crate) async fn call_guest(
         &self,
         id: Uuid,
@@ -236,7 +255,17 @@ impl NodeClient {
             request,
             queue_deadline_us: Some(queue_deadline_us),
         };
-        tokio::time::timeout(NODE_REQUEST_TIMEOUT, async {
+        self.call_guest_rpc(request, exec.then_some(id), NODE_REQUEST_TIMEOUT)
+            .await
+    }
+
+    async fn call_guest_rpc(
+        &self,
+        request: GuestNodeRequest,
+        exec_id: Option<Uuid>,
+        timeout: Duration,
+    ) -> Result<NodeReply, VmmError> {
+        tokio::time::timeout(timeout, async {
             #[cfg(target_os = "linux")]
             if let Some((path, uid)) = &self.guest_socket {
                 let stream = tokio::time::timeout(
@@ -246,9 +275,7 @@ impl NodeClient {
                 .await
                 .map_err(driver_error)?
                 .map_err(driver_error)?;
-                return self
-                    .exchange_guest(stream, request, exec.then_some(id))
-                    .await;
+                return self.exchange_guest(stream, request, exec_id).await;
             }
             let uri: axum::http::Uri = self.endpoint.parse().map_err(driver_error)?;
             let address = uri
@@ -261,8 +288,7 @@ impl NodeClient {
             .await
             .map_err(driver_error)?
             .map_err(driver_error)?;
-            self.exchange_guest(stream, request, exec.then_some(id))
-                .await
+            self.exchange_guest(stream, request, exec_id).await
         })
         .await
         .map_err(driver_error)?
@@ -457,6 +483,13 @@ async fn handle_node(
     }
     let request = match request.message {
         NodeMessage::Lifecycle(request) => request,
+        NodeMessage::Guest(GuestNodeRequest::GuestLimit { id }) => {
+            let limit = state
+                .vmm
+                .guest_concurrency_limit(id)
+                .map(NodeReply::GuestLimit);
+            return Ok(Json(Envelope::new(reply_for(limit))));
+        }
         NodeMessage::Guest(GuestNodeRequest::Guest {
             id,
             request,

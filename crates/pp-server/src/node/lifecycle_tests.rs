@@ -393,20 +393,32 @@ async fn http_guest_burst_preserves_fifo_and_rejects_only_before_dispatch() {
         ids.push(serde_json::from_slice::<Sandbox>(&body).unwrap().id);
     }
 
-    let worker = state
+    let mut worker = state
         .guests
         .acquire(ids[0], crate::guest_slots::GuestClass::Exec, None)
         .await
         .unwrap();
+    worker.dispatch().unwrap();
     let first = app.clone().oneshot(exec(ids[1]));
     let second = app.clone().oneshot(exec(ids[2]));
     tokio::pin!(first, second);
-    std::future::poll_fn(|cx| {
-        assert!(first.as_mut().poll(cx).is_pending());
-        assert!(second.as_mut().poll(cx).is_pending());
-        std::task::Poll::Ready(())
-    })
-    .await;
+    // Wait for each authenticated request to finish the node metadata lookup
+    // and join the FIFO queue before submitting the next one.
+    for (mut request, count) in [(first.as_mut(), 1), (second.as_mut(), 2)] {
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            std::future::poll_fn(|cx| {
+                assert!(request.as_mut().poll(cx).is_pending());
+                if state.guests.queued() == count {
+                    std::task::Poll::Ready(())
+                } else {
+                    std::task::Poll::Pending
+                }
+            }),
+        )
+        .await
+        .unwrap();
+    }
     assert_eq!(state.guests.queued(), 2);
 
     let same = app.clone().oneshot(exec(ids[2])).await.unwrap();
@@ -426,11 +438,12 @@ async fn http_guest_burst_preserves_fifo_and_rejects_only_before_dispatch() {
     assert_eq!(first.await.unwrap().status(), StatusCode::OK);
     assert_eq!(second.await.unwrap().status(), StatusCode::OK);
 
-    let worker = state
+    let mut worker = state
         .guests
         .acquire(ids[0], crate::guest_slots::GuestClass::Exec, None)
         .await
         .unwrap();
+    worker.dispatch().unwrap();
     let expired = app.clone().oneshot(exec(ids[3])).await.unwrap();
     assert_eq!(expired.status(), StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(expired.headers()[header::RETRY_AFTER], "2");
@@ -637,7 +650,7 @@ async fn node_admission_respects_the_guest_image_concurrency_limit() {
         .await
         .unwrap();
         if limit == NonZeroUsize::MIN {
-            assert!(matches!(reply, Err(VmmError::GuestQueueTimeout)));
+            assert!(matches!(reply, Err(VmmError::GuestBusy)));
         } else {
             assert!(matches!(reply, Ok(NodeReply::Guest(GuestReply::File(_)))));
         }
@@ -653,6 +666,94 @@ async fn node_admission_respects_the_guest_image_concurrency_limit() {
                 .await,
             Ok(NodeReply::Guest(GuestReply::File(_))),
         ));
+        node.abort();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn http_admission_rejects_legacy_double_submit_and_allows_four_modern_execs() {
+    use axum::{
+        body::{Body, to_bytes},
+        http::{Request, header},
+    };
+    use tower::ServiceExt;
+
+    for limit in [NonZeroUsize::MIN, NonZeroUsize::new(4).unwrap()] {
+        let artifacts = tempfile::tempdir().unwrap();
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let finished = Arc::new(tokio::sync::Notify::new());
+        let mut fixture = TestVmm::new(artifacts.path().to_owned());
+        fixture.guest_limit = limit;
+        fixture.guest_entered = Some(entered.clone());
+        fixture.guest_finished = Some(finished);
+        fixture.execs = Some(Arc::default());
+        let (address, node) = serve_fixture(fixture).await;
+        let state = spawn_blocking(move || {
+            crate::runtime_state(
+                Store::in_memory("guest-image-http-admission").unwrap(),
+                &pp_profile::built_in_profiles().unwrap(),
+                Some(client(address)),
+                NonZeroU32::MIN,
+            )
+            .unwrap()
+        })
+        .await
+        .unwrap();
+        let app = crate::v0_router(state.clone(), RuntimeToken::new(TOKEN).unwrap());
+        let post = |route: &str, body: &'static str| {
+            Request::post(route)
+                .header(header::AUTHORIZATION, format!("Bearer {TOKEN}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body))
+                .unwrap()
+        };
+        let created = app
+            .clone()
+            .oneshot(post("/v0/sandboxes", r#"{"profile_id":"agent"}"#))
+            .await
+            .unwrap();
+        assert_eq!(created.status(), StatusCode::CREATED);
+        let body = to_bytes(created.into_body(), 4096).await.unwrap();
+        let id = serde_json::from_slice::<Sandbox>(&body).unwrap().id;
+        let route = format!("/v0/sandboxes/{id}/exec");
+        let within = Duration::from_secs(2);
+
+        if limit == NonZeroUsize::MIN {
+            // Occupy the API claim without sending work to the node. A request
+            // that bypassed API admission could execute successfully there.
+            let first = GuestRequest::Exec {
+                argv: vec!["wait".into()],
+                timeout_ms: None,
+                vm_stats: false,
+            };
+            let mut permit = state
+                .admit_guest(id, &first, std::future::ready(Ok(())))
+                .await
+                .unwrap();
+            permit.dispatch().unwrap();
+            let response =
+                tokio::time::timeout(within, app.oneshot(post(&route, r#"{"argv":["true"]}"#)))
+                    .await
+                    .unwrap()
+                    .unwrap();
+            assert_eq!(response.status(), StatusCode::CONFLICT);
+            assert!(!response.headers().contains_key(header::RETRY_AFTER));
+        } else {
+            let mut execs = Vec::new();
+            for _ in 0..4 {
+                execs.push(tokio::spawn(
+                    app.clone().oneshot(post(&route, r#"{"argv":["wait"]}"#)),
+                ));
+                tokio::time::timeout(within, entered.notified())
+                    .await
+                    .unwrap();
+            }
+            assert!(execs.iter().all(|exec| !exec.is_finished()));
+            for exec in execs {
+                exec.abort();
+                assert!(matches!(exec.await, Err(error) if error.is_cancelled()));
+            }
+        }
         node.abort();
     }
 }

@@ -155,11 +155,11 @@ backlog occupancy and active operations.
 
 A sandbox can run four guest operations concurrently by default. Set
 `PP_GUEST_MAX_CONCURRENT_OPERATIONS` to a value from 1 to 16 on both API and
-node processes to override the default. The combined active and pending limit
-per sandbox is the effective concurrency plus four. Additional requests receive
-HTTP 409. Concurrent operations require a guest image that advertises guest
-protocol 5 or later. For older images or images without protocol metadata, the
-node runs one operation per sandbox at a time.
+node processes to override the default. Guest images that advertise protocol 5
+or later have a combined active and pending limit of the effective concurrency
+plus four. Older images and images without protocol metadata allow only one
+active or pending operation per sandbox. Requests above the applicable limit
+return HTTP 409 immediately.
 
 Overlapping requests are unordered when clients submit them without awaiting
 completion. Await a successful file write before starting an exec that uses

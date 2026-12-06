@@ -189,8 +189,7 @@ impl DataState {
         let permit = self
             .host
             .app
-            .guests
-            .acquire(id, GuestClass::for_request(&request), None)
+            .admit_guest(id, &request, std::future::ready(Ok(())))
             .await
             .map_err(DataFailure::from)?;
         let (mut permit, deadline) = self

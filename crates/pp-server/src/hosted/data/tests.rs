@@ -586,12 +586,10 @@ async fn authenticated_guest_queue_errors_release_the_active_registration() {
             customer_delete: RuntimeToken::new("delete").unwrap(),
         },
     ).unwrap();
-    host.app.guests = Arc::new(crate::guest_slots::GuestSlots::with_limits(
-        "test",
-        1,
-        1,
-        Duration::from_millis(500),
-    ));
+    host.app.guests = Arc::new(
+        crate::guest_slots::GuestSlots::with_limits("test", 1, 1, Duration::from_millis(500))
+            .with_sandbox_limits(4, 4),
+    );
     let token = verifier
         .session
         .sign(
@@ -670,27 +668,31 @@ async fn authenticated_guest_queue_errors_release_the_active_registration() {
         }
     };
 
-    let busy = state
+    // The fake image has legacy concurrency. Even with an API configured
+    // for four slots and four waiters, a second hosted request cannot queue.
+    let first = GuestRequest::Exec {
+        argv: vec!["true".into()],
+        timeout_ms: None,
+        vm_stats: false,
+    };
+    let mut busy = state
         .host
         .app
-        .guests
-        .acquire(
-            target.sandbox_id,
-            crate::guest_slots::GuestClass::Exec,
-            None,
-        )
+        .admit_guest(target.sandbox_id, &first, std::future::ready(Ok(())))
         .await
         .unwrap();
+    busy.dispatch().unwrap();
     check(StatusCode::CONFLICT, "guest_busy", None).await;
     drop(busy);
 
-    let running = state
+    let mut running = state
         .host
         .app
         .guests
         .acquire(Uuid::new_v4(), crate::guest_slots::GuestClass::Exec, None)
         .await
         .unwrap();
+    running.dispatch().unwrap();
     let mut queued = Box::pin(state.host.app.guests.acquire(
         Uuid::new_v4(),
         crate::guest_slots::GuestClass::Exec,

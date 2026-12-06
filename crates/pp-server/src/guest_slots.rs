@@ -14,6 +14,7 @@ const MAX_ACTIVE_SHORT_EXECS: usize = 32;
 const MAX_ACTIVE_FILE_OPERATIONS: usize = 128;
 const MAX_EXEC_BACKLOG: usize = 512;
 const MAX_SHORT_BACKLOG_PER_CLASS: usize = 256;
+const MAX_GUEST_METADATA_WAITERS: usize = MAX_EXEC_BACKLOG + 2 * MAX_SHORT_BACKLOG_PER_CLASS;
 const SHORT_EXEC_TIMEOUT_MS: u32 = 5_000;
 const DEFAULT_SANDBOX_OPERATIONS: usize = 4;
 const MAX_PENDING_PER_SANDBOX: usize = 4;
@@ -69,6 +70,7 @@ pub(crate) struct GuestSlots {
     sandbox_active_limit: usize,
     sandbox_pending_limit: usize,
     admission: Arc<Semaphore>,
+    metadata_backlog: Semaphore,
     exec: Lane,
     short_exec: Lane,
     file: Lane,
@@ -77,7 +79,7 @@ pub(crate) struct GuestSlots {
 
 struct SandboxQueue {
     requests: usize,
-    active_limit: usize,
+    request_limit: usize,
     slots: Arc<Semaphore>,
     file_order: Arc<RwLock<()>>,
 }
@@ -143,6 +145,7 @@ impl GuestSlots {
             sandbox_active_limit: 1,
             sandbox_pending_limit: 0,
             admission: Arc::new(Semaphore::new(admission)),
+            metadata_backlog: Semaphore::new(MAX_GUEST_METADATA_WAITERS),
             exec,
             short_exec,
             file,
@@ -156,18 +159,24 @@ impl GuestSlots {
         self
     }
 
-    fn claim(self: &Arc<Self>, id: Uuid, active_limit: usize) -> Result<GuestClaim, VmmError> {
+    fn claim(
+        self: &Arc<Self>,
+        id: Uuid,
+        active_limit: usize,
+        pending_limit: usize,
+    ) -> Result<GuestClaim, VmmError> {
         let mut claims = self
             .claims
             .lock()
             .map_err(|_| VmmError::Driver("guest slot lock was poisoned".into()))?;
+        // The first claim fixes capacity until this sandbox's queue drains.
         let queue = claims.entry(id).or_insert_with(|| SandboxQueue {
             requests: 0,
-            active_limit,
+            request_limit: active_limit + pending_limit,
             slots: Arc::new(Semaphore::new(active_limit)),
             file_order: Arc::new(RwLock::new(())),
         });
-        if queue.requests >= queue.active_limit + self.sandbox_pending_limit {
+        if queue.requests >= queue.request_limit {
             return Err(VmmError::GuestBusy);
         }
         queue.requests += 1;
@@ -179,14 +188,70 @@ impl GuestSlots {
         })
     }
 
+    #[cfg(test)]
     pub(crate) async fn acquire(
         self: &Arc<Self>,
         id: Uuid,
         class: GuestClass,
         expires_at_us: Option<u64>,
     ) -> Result<GuestPermit, VmmError> {
-        self.acquire_bounded(id, class, expires_at_us, self.sandbox_active_limit)
+        self.acquire_bounded(
+            id,
+            class,
+            expires_at_us,
+            self.sandbox_active_limit,
+            self.sandbox_pending_limit,
+        )
+        .await
+    }
+
+    fn lane(&self, class: GuestClass) -> &Lane {
+        match class {
+            GuestClass::Exec => &self.exec,
+            GuestClass::ShortExec => &self.short_exec,
+            GuestClass::File => &self.file,
+        }
+    }
+
+    pub(crate) async fn acquire_from_metadata<E: From<VmmError>>(
+        self: &Arc<Self>,
+        id: Uuid,
+        class: GuestClass,
+        authorize: impl Future<Output = Result<(), E>>,
+        lookup: impl Future<Output = Result<NonZeroUsize, VmmError>>,
+    ) -> Result<GuestPermit, E> {
+        let started = Instant::now();
+        let deadline_us = create_clock_us().saturating_add(self.wait.as_micros() as u64);
+        let limit = {
+            let _queued = self
+                .metadata_backlog
+                .try_acquire()
+                .map_err(|_| VmmError::GuestQueueFull)?;
+            tokio::time::timeout(self.wait, async {
+                let _admission = self
+                    .admission
+                    .acquire()
+                    .await
+                    .map_err(|_| VmmError::GuestQueueFull)?;
+                authorize.await?;
+                let full = self
+                    .claims
+                    .lock()
+                    .map_err(|_| VmmError::Driver("guest slot lock was poisoned".into()))?
+                    .get(&id)
+                    .is_some_and(|queue| queue.requests >= queue.request_limit);
+                if full {
+                    self.record(self.lane(class), started, Some("sandbox_busy"));
+                    return Err(VmmError::GuestBusy.into());
+                }
+                lookup.await.map_err(E::from)
+            })
             .await
+            .map_err(|_| VmmError::GuestQueueTimeout)??
+        };
+        self.acquire_with_limit(id, class, Some(deadline_us), limit)
+            .await
+            .map_err(Into::into)
     }
 
     pub(crate) async fn acquire_with_limit(
@@ -196,11 +261,18 @@ impl GuestSlots {
         expires_at_us: Option<u64>,
         guest_limit: NonZeroUsize,
     ) -> Result<GuestPermit, VmmError> {
+        // Preserve single-claim semantics for images that serialize guest work.
+        let pending_limit = if guest_limit == NonZeroUsize::MIN {
+            0
+        } else {
+            self.sandbox_pending_limit
+        };
         self.acquire_bounded(
             id,
             class,
             expires_at_us,
             self.sandbox_active_limit.min(guest_limit.get()),
+            pending_limit,
         )
         .await
     }
@@ -211,16 +283,15 @@ impl GuestSlots {
         class: GuestClass,
         expires_at_us: Option<u64>,
         active_limit: usize,
+        pending_limit: usize,
     ) -> Result<GuestPermit, VmmError> {
         let started = Instant::now();
-        let lane = match class {
-            GuestClass::Exec => &self.exec,
-            GuestClass::ShortExec => &self.short_exec,
-            GuestClass::File => &self.file,
-        };
-        let claim = self.claim(id, active_limit).inspect_err(|_| {
-            self.record(lane, started, Some("sandbox_busy"));
-        })?;
+        let lane = self.lane(class);
+        let claim = self
+            .claim(id, active_limit, pending_limit)
+            .inspect_err(|_| {
+                self.record(lane, started, Some("sandbox_busy"));
+            })?;
         let now_us = create_clock_us();
         let deadline_us = expires_at_us
             .unwrap_or(u64::MAX)

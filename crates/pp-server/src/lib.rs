@@ -31,7 +31,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
-use guest_slots::{GuestClass, GuestSlots};
+use guest_slots::{GuestClass, GuestPermit, GuestSlots};
 use http_error::HttpError;
 use http_timing::RequestTiming;
 use pp_api::{
@@ -97,21 +97,46 @@ impl AppState {
         self,
         operation: impl FnOnce(&Runtime) -> Result<T, RuntimeError> + Send + 'static,
     ) -> Result<T, HttpError> {
-        let result = tokio::task::spawn_blocking(move || {
+        self.run_runtime(operation).await.map_err(Into::into)
+    }
+
+    async fn run_runtime<T: Send + 'static>(
+        self,
+        operation: impl FnOnce(&Runtime) -> Result<T, RuntimeError> + Send + 'static,
+    ) -> Result<T, RuntimeError> {
+        tokio::task::spawn_blocking(move || {
             operation(&self.runtime).map_err(|error| self.runtime.observe_store_error(error))
         })
         .await
-        .map_err(HttpError::internal)?;
-        result.map_err(Into::into)
+        .map_err(|error| pp_vmm::VmmError::Driver(error.to_string()))?
+    }
+
+    async fn admit_guest(
+        &self,
+        id: Uuid,
+        request: &GuestRequest,
+        authorize: impl Future<Output = Result<(), RuntimeError>>,
+    ) -> Result<GuestPermit, RuntimeError> {
+        self.guests
+            .acquire_from_metadata(
+                id,
+                GuestClass::for_request(request),
+                authorize,
+                self.runtime.guest_concurrency_limit(id),
+            )
+            .await
+            .map_err(|error| match error {
+                RuntimeError::Driver(pp_vmm::VmmError::NotFound(_)) => RuntimeError::SandboxDead,
+                other => other,
+            })
     }
 
     async fn guest(self, id: Uuid, request: GuestRequest) -> Result<Reply, HttpError> {
         let admission = matches!(&request, GuestRequest::Exec { .. }).then(Instant::now);
-        let permit = self
-            .guests
-            .acquire(id, GuestClass::for_request(&request), None)
-            .await
-            .map_err(RuntimeError::from)?;
+        let authorize = self
+            .clone()
+            .run_runtime(move |runtime| runtime.authorize_guest(id, None));
+        let permit = self.admit_guest(id, &request, authorize).await?;
         let queued = admission.map(|_| Instant::now());
         let mut permit = self
             .clone()
