@@ -74,7 +74,7 @@ latencies without applying the standard-tier latency thresholds.
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | [Idle, default descriptor limit](raw/min-idle-128/report.json.gz) | 118 | 119 | 1.23× | 356.58 / 741.56 ms | 5.64 / 6.10 ms | $0.04100 |
 | [Idle, raised descriptor limit](raw/min-idle-128-retry/report.json.gz) | 592 | 593 | 6.17× | 924.77 / 1,581.76 ms | 4.50 / 4.94 ms | $0.00817 |
-| [Light, raised descriptor limit](raw/min-light-128/report.json.gz) | 592 | 593 | 6.17× | 925.99 / 1,572.67 ms | 4.20 / 4.80 ms | $0.00817 |
+| [Light, raised descriptor limit](raw/min-light-128/report.json.gz) | 592 | 593, one admission rejection | 6.17× | 925.99 / 1,572.67 ms | 4.20 / 4.80 ms | $0.00817 |
 
 The latency values come from the second passing hold at each reported count.
 
@@ -154,10 +154,25 @@ The light workload held **592 sandboxes** in both runs with zero host and
 VM cgroup OOM kills and zero memory full PSI. In the second passing hold,
 the Node file check and health exec together took 28.63 ms p50 and 166.60 ms
 p95. Host CPU utilization was 3.86% p95. At 593, one create attempt ended
-after an HTTP/2 `GOAWAY` with code 0. The other reached 592 running guests
-and one paused warm clone, then received the same host reservation error
-as the idle attempts.
+after an HTTP/2 `GOAWAY` with code 0 from the private NGINX proxy. The other
+reached 592 running guests and one paused warm clone, then received the
+same host reservation error as the idle attempts. The host-capacity
+observation comes from that rejection.
 [Light phase and inventory evidence](raw/min-light-128/phase-timing.json.gz)
+
+NGINX served HTTP/2 to the runner and used HTTP/1.1 upstream to Paperplanes.
+The access log counted 99,540 HTTP/2 requests before the failed create window
+and 462 during it, at the configured 100,000-request keepalive limit.
+The connection lifetime was eight hours and create batches contained 64
+requests, with up to 1,024 streams allowed by the proxy. A loopback control
+with NGINX 1.24.0 reproduced `NO_ERROR` (0) and recorded last-stream ID 199,999
+at the same request limit. Raising only the limit to 200,000 let all 100,032
+control requests complete. The metal logs retained the error code and
+request counts. The last-stream ID comes from the loopback control.
+Long-lived customer proxy connections can reach the same request limit.
+[Proxy evidence](raw/min-light-128/goaway.json)
+· [Follow-up on rotation and safe recovery](https://github.com/Lasdw6/Paperplanes/issues/110)
+· [NGINX 1.24.0 keepalive handling](https://github.com/nginx/nginx/blob/release-1.24.0/src/http/v2/ngx_http_v2.c#L1277-L1289)
 
 ## Admission ceilings on the measured host
 

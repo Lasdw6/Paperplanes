@@ -1,0 +1,46 @@
+{
+  "metal_attempt": {
+    "trial": "density-593-attempt-1",
+    "nginx_version": "1.24.0 (Ubuntu)",
+    "client_undici_version": "8.14.0",
+    "frontend_protocol": "HTTP/2",
+    "upstream_protocol": "HTTP/1.1",
+    "keepalive_requests": 100000,
+    "keepalive_time_hours": 8,
+    "max_concurrent_streams": 1024,
+    "create_batch": 64,
+    "received_goaway_code": 0,
+    "received_goaway_last_stream_id": null,
+    "run_start_unix_s": 1796533511,
+    "failed_create_window_unix_s": [1796535850, 1796535858],
+    "http2_requests_before_window": 99540,
+    "http2_requests_during_window": 462,
+    "http2_requests_during_window_by_second": [64, 128, 67, 64, 18, 49, 58, 13, 1],
+    "http2_responses_during_window": {"POST 201": 461, "GET 200": 1}
+  },
+  "loopback_probe": {
+    "nginx_version": "1.24.0 (upstream Windows build)",
+    "client": "Node v22.14.0 node:http2",
+    "keepalive_time_hours": 8,
+    "max_concurrent_streams": 1024,
+    "request_batch": 64,
+    "controls": [
+      {
+        "keepalive_requests": 100000,
+        "requests_opened": 100032,
+        "http_204_responses": 100000,
+        "highest_opened_stream_id": 200063,
+        "goaway": [{"error_code": 0, "last_stream_id": 199999}],
+        "stream_errors": 32
+      },
+      {
+        "keepalive_requests": 200000,
+        "requests_opened": 100032,
+        "http_204_responses": 100032,
+        "highest_opened_stream_id": 200063,
+        "goaway": [],
+        "stream_errors": 0
+      }
+    ]
+  }
+}
