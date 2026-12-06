@@ -1,0 +1,3503 @@
+{
+  "run_id": "vm-cac74318bae09c60",
+  "started_at": "2026-12-06T01:43:40.373Z",
+  "tier": "min-idle",
+  "health_only": true,
+  "create_batch": 64,
+  "baseline_trials": [
+    {
+      "label": "baseline-1",
+      "count": 1,
+      "vms": [
+        {
+          "slot": 0,
+          "metrics": {
+            "create": [
+              57.21573699999999
+            ],
+            "exec": [
+              7.110267000000022,
+              8.169685999999274,
+              7.288053000000218,
+              8.11416200000167
+            ]
+          },
+          "id": "vm-66eb45b7f1918ffb"
+        }
+      ],
+      "windows": {
+        "create": [
+          2,
+          3
+        ],
+        "setup": [
+          3,
+          4
+        ],
+        "hold": [
+          4,
+          14
+        ]
+      },
+      "host_vmm_ids": [
+        "vm-66eb45b7f1918ffb"
+      ],
+      "host": {
+        "phases": {
+          "create": {
+            "samples": 2,
+            "max_gap_ms": 2002,
+            "memory_full_pct": {
+              "n": 1,
+              "p50": 0,
+              "p95": 0,
+              "max": 0
+            },
+            "io_full_pct": {
+              "n": 1,
+              "p50": 0.27692307692307694,
+              "p95": 0.27692307692307694,
+              "max": 0.27692307692307694
+            },
+            "cpu_some_pct": {
+              "n": 1,
+              "p50": 0.6874625374625375,
+              "p95": 0.6874625374625375,
+              "max": 0.6874625374625375
+            },
+            "cpu_work_pct": {
+              "n": 1,
+              "p50": 0.9994794377928162,
+              "p95": 0.9994794377928162,
+              "max": 0.9994794377928162
+            },
+            "cpu_steal_pct": {
+              "n": 1,
+              "p50": 0,
+              "p95": 0,
+              "max": 0
+            },
+            "disk_mib_s": {
+              "n": 1,
+              "p50": 0.11902160339660339,
+              "p95": 0.11902160339660339,
+              "max": 0.11902160339660339
+            },
+            "disk_iops": {
+              "n": 1,
+              "p50": 9.99000999000999,
+              "p95": 9.99000999000999,
+              "max": 9.99000999000999
+            },
+            "uplink_mbit_s": null,
+            "near_fd_limit": false,
+            "capacity_reference": {
+              "disk_mib_s": 500,
+              "disk_iops": 6000,
+              "uplink_mbit_s": 0
+            },
+            "host_oom_kills": 0,
+            "vm_cgroup_oom_kills": 0,
+            "min_mem_available_mib": 380113.44921875,
+            "min_disk_available_mib": 4102077.44921875,
+            "sustained_memory_full": false,
+            "sustained_io_full": false
+          },
+          "setup": {
+            "samples": 2,
+            "max_gap_ms": 2002,
+            "memory_full_pct": {
+              "n": 1,
+              "p50": 0,
+              "p95": 0,
+              "max": 0
+            },
+            "io_full_pct": {
+              "n": 1,
+              "p50": 1.5574925074925074,
+              "p95": 1.5574925074925074,
+              "max": 1.5574925074925074
+            },
+            "cpu_some_pct": {
+              "n": 1,
+              "p50": 0.005194805194805195,
+              "p95": 0.005194805194805195,
+              "max": 0.005194805194805195
+            },
+            "cpu_work_pct": {
+              "n": 1,
+              "p50": 0.020812737395285916,
+              "p95": 0.020812737395285916,
+              "max": 0.020812737395285916
+            },
+            "cpu_steal_pct": {
+              "n": 1,
+              "p50": 0,
+              "p95": 0,
+              "max": 0
+            },
+            "disk_mib_s": {
+              "n": 1,
+              "p50": 0.07219343156843157,
+              "p95": 0.07219343156843157,
+              "max": 0.07219343156843157
+            },
+            "disk_iops": {
+              "n": 1,
+              "p50": 5.994005994005994,
+              "p95": 5.994005994005994,
+              "max": 5.994005994005994
+            },
+            "uplink_mbit_s": null,
+            "near_fd_limit": false,
+            "capacity_reference": {
+              "disk_mib_s": 500,
+              "disk_iops": 6000,
+              "uplink_mbit_s": 0
+            },
+            "host_oom_kills": 0,
+            "vm_cgroup_oom_kills": 0,
+            "min_mem_available_mib": 380442.8359375,
+            "min_disk_available_mib": 4102077.44921875,
+            "sustained_memory_full": false,
+            "sustained_io_full": false
+          },
+          "hold": {
+            "samples": 11,
+            "max_gap_ms": 2002,
+            "memory_full_pct": {
+              "n": 10,
+              "p50": 0,
+              "p95": 0,
+              "max": 0
+            },
+            "io_full_pct": {
+              "n": 10,
+              "p50": 0,
+              "p95": 0.10724275724275724,
+              "max": 0.10724275724275724
+            },
+            "cpu_some_pct": {
+              "n": 10,
+              "p50": 0.0024475524475524478,
+              "p95": 0.056693306693306696,
+              "max": 0.056693306693306696
+            },
+            "cpu_work_pct": {
+              "n": 10,
+              "p50": 0.010406910188365074,
+              "p95": 0.015610365282547611,
+              "max": 0.015610365282547611
+            },
+            "cpu_steal_pct": {
+              "n": 10,
+              "p50": 0,
+              "p95": 0,
+              "max": 0
+            },
+            "disk_mib_s": {
+              "n": 10,
+              "p50": 0,
+              "p95": 0.4116976773226773,
+              "max": 0.4116976773226773
+            },
+            "disk_iops": {
+              "n": 10,
+              "p50": 0,
+              "p95": 13.986013986013987,
+              "max": 13.986013986013987
+            },
+            "uplink_mbit_s": null,
+            "near_fd_limit": false,
+            "capacity_reference": {
+              "disk_mib_s": 500,
+              "disk_iops": 6000,
+              "uplink_mbit_s": 0
+            },
+            "host_oom_kills": 0,
+            "vm_cgroup_oom_kills": 0,
+            "min_mem_available_mib": 380455.33984375,
+            "min_disk_available_mib": 4102077.4609375,
+            "sustained_memory_full": false,
+            "sustained_io_full": false
+          }
+        },
+        "vms_seen_at_create": 1,
+        "live_hold_samples": 11,
+        "host_memory_mib": 386535.53515625,
+        "memory_footprint": {
+          "per_vm_rss_mib": {
+            "n": 1,
+            "p50": 97.4375,
+            "p95": 97.4375,
+            "max": 97.4375
+          },
+          "total_rss_mib": 97.4375,
+          "total_anon_rss_mib": 10.21875,
+          "cgroup_increment_mib": 13.9765625,
+          "host_mem_available_drop_mib": -569.890625,
+          "nominal_guest_mib": 256
+        }
+      },
+      "metrics": {
+        "create": {
+          "n": 1,
+          "p50": 57.21573699999999,
+          "p95": 57.21573699999999,
+          "max": 57.21573699999999
+        },
+        "exec": {
+          "n": 4,
+          "p50": 7.288053000000218,
+          "p95": 8.169685999999274,
+          "max": 8.169685999999274
+        }
+      },
+      "ratio": 0.010416666666666666,
+      "evidence": [],
+      "reasons": []
+    },
+    {
+      "label": "baseline-2",
+      "count": 1,
+      "vms": [
+        {
+          "slot": 0,
+          "metrics": {
+            "create": [
+              58.37728000000061
+            ],
+            "exec": [
+              6.298077999999805,
+              6.373924999999872,
+              5.914085999997042,
+              6.8857240000070306
+            ]
+          },
+          "id": "vm-80f5ec069b6febb2"
+        }
+      ],
+      "windows": {
+        "create": [
+          17,
+          18
+        ],
+        "setup": [
+          18,
+          19
+        ],
+        "hold": [
+          19,
+          29
+        ]
+      },
+      "host_vmm_ids": [
+        "vm-80f5ec069b6febb2"
+      ],
+      "host": {
+        "phases": {
+          "create": {
+            "samples": 2,
+            "max_gap_ms": 2002,
+            "memory_full_pct": {
+              "n": 1,
+              "p50": 0,
+              "p95": 0,
+              "max": 0
+            },
+            "io_full_pct": {
+              "n": 1,
+              "p50": 0.2124875124875125,
+              "p95": 0.2124875124875125,
+              "max": 0.2124875124875125
+            },
+            "cpu_some_pct": {
+              "n": 1,
+              "p50": 0.013236763236763236,
+              "p95": 0.013236763236763236,
+              "max": 0.013236763236763236
+            },
+            "cpu_work_pct": {
+              "n": 1,
+              "p50": 0.046831095847642834,
+              "p95": 0.046831095847642834,
+              "max": 0.046831095847642834
+            },
+            "cpu_steal_pct": {
+              "n": 1,
+              "p50": 0,
+              "p95": 0,
+              "max": 0
+            },
+            "disk_mib_s": {
+              "n": 1,
+              "p50": 0.14828921078921078,
+              "p95": 0.14828921078921078,
+              "max": 0.14828921078921078
+            },
+            "disk_iops": {
+              "n": 1,
+              "p50": 11.488511488511488,
+              "p95": 11.488511488511488,
+              "max": 11.488511488511488
+            },
+            "uplink_mbit_s": null,
+            "near_fd_limit": false,
+            "capacity_reference": {
+              "disk_mib_s": 500,
+              "disk_iops": 6000,
+              "uplink_mbit_s": 0
+            },
+            "host_oom_kills": 0,
+            "vm_cgroup_oom_kills": 0,
+            "min_mem_available_mib": 380641.3515625,
+            "min_disk_available_mib": 4102095.99609375,
+            "sustained_memory_full": false,
+            "sustained_io_full": false
+          },
+          "setup": {
+            "samples": 2,
+            "max_gap_ms": 2002,
+            "memory_full_pct": {
+              "n": 1,
+              "p50": 0,
+              "p95": 0,
+              "max": 0
+            },
+            "io_full_pct": {
+              "n": 1,
+              "p50": 0.016583416583416583,
+              "p95": 0.016583416583416583,
+              "max": 0.016583416583416583
+            },
+            "cpu_some_pct": {
+              "n": 1,
+              "p50": 0.0028471528471528474,
+              "p95": 0.0028471528471528474,
+              "max": 0.0028471528471528474
+            },
+            "cpu_work_pct": {
+              "n": 1,
+              "p50": 0.010407451735442576,
+              "p95": 0.010407451735442576,
+              "max": 0.010407451735442576
+            },
+            "cpu_steal_pct": {
+              "n": 1,
+              "p50": 0,
+              "p95": 0,
+              "max": 0
+            },
+            "disk_mib_s": {
+              "n": 1,
+              "p50": 0.07999812687312688,
+              "p95": 0.07999812687312688,
+              "max": 0.07999812687312688
+            },
+            "disk_iops": {
+              "n": 1,
+              "p50": 5.994005994005994,
+              "p95": 5.994005994005994,
+              "max": 5.994005994005994
+            },
+            "uplink_mbit_s": null,
+            "near_fd_limit": false,
+            "capacity_reference": {
+              "disk_mib_s": 500,
+              "disk_iops": 6000,
+              "uplink_mbit_s": 0
+            },
+            "host_oom_kills": 0,
+            "vm_cgroup_oom_kills": 0,
+            "min_mem_available_mib": 380648.34765625,
+            "min_disk_available_mib": 4102095.99609375,
+            "sustained_memory_full": false,
+            "sustained_io_full": false
+          },
+          "hold": {
+            "samples": 11,
+            "max_gap_ms": 2002,
+            "memory_full_pct": {
+              "n": 10,
+              "p50": 0,
+              "p95": 0,
+              "max": 0
+            },
+            "io_full_pct": {
+              "n": 10,
+              "p50": 0,
+              "p95": 6.109090909090909,
+              "max": 6.109090909090909
+            },
+            "cpu_some_pct": {
+              "n": 10,
+              "p50": 0.002897102897102897,
+              "p95": 0.016633366633366634,
+              "max": 0.016633366633366634
+            },
+            "cpu_work_pct": {
+              "n": 10,
+              "p50": 0.010406910188365074,
+              "p95": 0.015610365282547611,
+              "max": 0.015610365282547611
+            },
+            "cpu_steal_pct": {
+              "n": 10,
+              "p50": 0,
+              "p95": 0,
+              "max": 0
+            },
+            "disk_mib_s": {
+              "n": 10,
+              "p50": 0,
+              "p95": 18.173233016983016,
+              "max": 18.173233016983016
+            },
+            "disk_iops": {
+              "n": 10,
+              "p50": 0,
+              "p95": 157.34265734265733,
+              "max": 157.34265734265733
+            },
+            "uplink_mbit_s": null,
+            "near_fd_limit": false,
+            "capacity_reference": {
+              "disk_mib_s": 500,
+              "disk_iops": 6000,
+              "uplink_mbit_s": 0
+            },
+            "host_oom_kills": 0,
+            "vm_cgroup_oom_kills": 0,
+            "min_mem_available_mib": 380677.31640625,
+            "min_disk_available_mib": 4102096.0078125,
+            "sustained_memory_full": false,
+            "sustained_io_full": false
+          }
+        },
+        "vms_seen_at_create": 1,
+        "live_hold_samples": 11,
+        "host_memory_mib": 386535.53515625,
+        "memory_footprint": {
+          "per_vm_rss_mib": {
+            "n": 1,
+            "p50": 97.41015625,
+            "p95": 97.41015625,
+            "max": 97.41015625
+          },
+          "total_rss_mib": 97.41015625,
+          "total_anon_rss_mib": 10.19140625,
+          "cgroup_increment_mib": 12.15234375,
+          "host_mem_available_drop_mib": -165.7421875,
+          "nominal_guest_mib": 256
+        }
+      },
+      "metrics": {
+        "create": {
+          "n": 1,
+          "p50": 58.37728000000061,
+          "p95": 58.37728000000061,
+          "max": 58.37728000000061
+        },
+        "exec": {
+          "n": 4,
+          "p50": 6.298077999999805,
+          "p95": 6.8857240000070306,
+          "max": 6.8857240000070306
+        }
+      },
+      "ratio": 0.010416666666666666,
+      "evidence": [],
+      "reasons": []
+    },
+    {
+      "label": "baseline-3",
+      "count": 1,
+      "vms": [
+        {
+          "slot": 0,
+          "metrics": {
+            "create": [
+              53.74231399999553
+            ],
+            "exec": [
+              6.143568999992567,
+              6.497712999989744,
+              6.405872000003001,
+              7.1854049999965355,
+              6.133650999996462
+            ]
+          },
+          "id": "vm-7610792c81aeb95f"
+        }
+      ],
+      "windows": {
+        "create": [
+          32,
+          33
+        ],
+        "setup": [
+          33,
+          34
+        ],
+        "hold": [
+          34,
+          44
+        ]
+      },
+      "host_vmm_ids": [
+        "vm-7610792c81aeb95f"
+      ],
+      "host": {
+        "phases": {
+          "create": {
+            "samples": 2,
+            "max_gap_ms": 2002,
+            "memory_full_pct": {
+              "n": 1,
+              "p50": 0,
+              "p95": 0,
+              "max": 0
+            },
+            "io_full_pct": {
+              "n": 1,
+              "p50": 0.197002997002997,
+              "p95": 0.197002997002997,
+              "max": 0.197002997002997
+            },
+            "cpu_some_pct": {
+              "n": 1,
+              "p50": 0.013036963036963037,
+              "p95": 0.013036963036963037,
+              "max": 0.013036963036963037
+            },
+            "cpu_work_pct": {
+              "n": 1,
+              "p50": 0.046831095847642834,
+              "p95": 0.046831095847642834,
+              "max": 0.046831095847642834
+            },
+            "cpu_steal_pct": {
+              "n": 1,
+              "p50": 0,
+              "p95": 0,
+              "max": 0
+            },
+            "disk_mib_s": {
+              "n": 1,
+              "p50": 0.1112169080919081,
+              "p95": 0.1112169080919081,
+              "max": 0.1112169080919081
+            },
+            "disk_iops": {
+              "n": 1,
+              "p50": 10.48951048951049,
+              "p95": 10.48951048951049,
+              "max": 10.48951048951049
+            },
+            "uplink_mbit_s": null,
+            "near_fd_limit": false,
+            "capacity_reference": {
+              "disk_mib_s": 500,
+              "disk_iops": 6000,
+              "uplink_mbit_s": 0
+            },
+            "host_oom_kills": 0,
+            "vm_cgroup_oom_kills": 0,
+            "min_mem_available_mib": 380686.36328125,
+            "min_disk_available_mib": 4102095.99609375,
+            "sustained_memory_full": false,
+            "sustained_io_full": false
+          },
+          "setup": {
+            "samples": 2,
+            "max_gap_ms": 2002,
+            "memory_full_pct": {
+              "n": 1,
+              "p50": 0,
+              "p95": 0,
+              "max": 0
+            },
+            "io_full_pct": {
+              "n": 1,
+              "p50": 0.015034965034965035,
+              "p95": 0.015034965034965035,
+              "max": 0.015034965034965035
+            },
+            "cpu_some_pct": {
+              "n": 1,
+              "p50": 0.0024475524475524478,
+              "p95": 0.0024475524475524478,
+              "max": 0.0024475524475524478
+            },
+            "cpu_work_pct": {
+              "n": 1,
+              "p50": 0.015609553046464436,
+              "p95": 0.015609553046464436,
+              "max": 0.015609553046464436
+            },
+            "cpu_steal_pct": {
+              "n": 1,
+              "p50": 0,
+              "p95": 0,
+              "max": 0
+            },
+            "disk_mib_s": {
+              "n": 1,
+              "p50": 0.07414460539460539,
+              "p95": 0.07414460539460539,
+              "max": 0.07414460539460539
+            },
+            "disk_iops": {
+              "n": 1,
+              "p50": 5.994005994005994,
+              "p95": 5.994005994005994,
+              "max": 5.994005994005994
+            },
+            "uplink_mbit_s": null,
+            "near_fd_limit": false,
+            "capacity_reference": {
+              "disk_mib_s": 500,
+              "disk_iops": 6000,
+              "uplink_mbit_s": 0
+            },
+            "host_oom_kills": 0,
+            "vm_cgroup_oom_kills": 0,
+            "min_mem_available_mib": 380719.3046875,
+            "min_disk_available_mib": 4102095.99609375,
+            "sustained_memory_full": false,
+            "sustained_io_full": false
+          },
+          "hold": {
+            "samples": 11,
+            "max_gap_ms": 2003,
+            "memory_full_pct": {
+              "n": 10,
+              "p50": 0,
+              "p95": 0,
+              "max": 0
+            },
+            "io_full_pct": {
+              "n": 10,
+              "p50": 0,
+              "p95": 6.086963036963037,
+              "max": 6.086963036963037
+            },
+            "cpu_some_pct": {
+              "n": 10,
+              "p50": 0.0032967032967032967,
+              "p95": 0.021878121878121878,
+              "max": 0.021878121878121878
+            },
+            "cpu_work_pct": {
+              "n": 10,
+              "p50": 0.010406910188365074,
+              "p95": 0.020813820376730147,
+              "max": 0.020813820376730147
+            },
+            "cpu_steal_pct": {
+              "n": 10,
+              "p50": 0,
+              "p95": 0,
+              "max": 0
+            },
+            "disk_mib_s": {
+              "n": 10,
+              "p50": 0,
+              "p95": 18.173233016983016,
+              "max": 18.173233016983016
+            },
+            "disk_iops": {
+              "n": 10,
+              "p50": 0,
+              "p95": 156.84315684315683,
+              "max": 156.84315684315683
+            },
+            "uplink_mbit_s": null,
+            "near_fd_limit": false,
+            "capacity_reference": {
+              "disk_mib_s": 500,
+              "disk_iops": 6000,
+              "uplink_mbit_s": 0
+            },
+            "host_oom_kills": 0,
+            "vm_cgroup_oom_kills": 0,
+            "min_mem_available_mib": 380732.8203125,
+            "min_disk_available_mib": 4102096.0078125,
+            "sustained_memory_full": false,
+            "sustained_io_full": false
+          }
+        },
+        "vms_seen_at_create": 1,
+        "live_hold_samples": 11,
+        "host_memory_mib": 386535.53515625,
+        "memory_footprint": {
+          "per_vm_rss_mib": {
+            "n": 1,
+            "p50": 97.40234375,
+            "p95": 97.40234375,
+            "max": 97.40234375
+          },
+          "total_rss_mib": 97.40234375,
+          "total_anon_rss_mib": 10.2109375,
+          "cgroup_increment_mib": 13.859375,
+          "host_mem_available_drop_mib": -139.8046875,
+          "nominal_guest_mib": 256
+        }
+      },
+      "metrics": {
+        "create": {
+          "n": 1,
+          "p50": 53.74231399999553,
+          "p95": 53.74231399999553,
+          "max": 53.74231399999553
+        },
+        "exec": {
+          "n": 4,
+          "p50": 6.143568999992567,
+          "p95": 7.1854049999965355,
+          "max": 7.1854049999965355
+        }
+      },
+      "ratio": 0.010416666666666666,
+      "evidence": [],
+      "reasons": []
+    },
+    {
+      "label": "baseline-4",
+      "count": 1,
+      "vms": [
+        {
+          "slot": 0,
+          "metrics": {
+            "create": [
+              55.05739000000176
+            ],
+            "exec": [
+              6.207254000008106,
+              6.989216999994824,
+              5.869457000007969,
+              6.644657000011648,
+              6.1147559999953955
+            ]
+          },
+          "id": "vm-ae4ae37ea79b1bc7"
+        }
+      ],
+      "windows": {
+        "create": [
+          47,
+          48
+        ],
+        "setup": [
+          48,
+          49
+        ],
+        "hold": [
+          49,
+          59
+        ]
+      },
+      "host_vmm_ids": [
+        "vm-ae4ae37ea79b1bc7"
+      ],
+      "host": {
+        "phases": {
+          "create": {
+            "samples": 2,
+            "max_gap_ms": 2002,
+            "memory_full_pct": {
+              "n": 1,
+              "p50": 0,
+              "p95": 0,
+              "max": 0
+            },
+            "io_full_pct": {
+              "n": 1,
+              "p50": 3.4595904095904095,
+              "p95": 3.4595904095904095,
+              "max": 3.4595904095904095
+            },
+            "cpu_some_pct": {
+              "n": 1,
+              "p50": 0.06783216783216783,
+              "p95": 0.06783216783216783,
+              "max": 0.06783216783216783
+            },
+            "cpu_work_pct": {
+              "n": 1,
+              "p50": 0.046833532809491596,
+              "p95": 0.046833532809491596,
+              "max": 0.046833532809491596
+            },
+            "cpu_steal_pct": {
+              "n": 1,
+              "p50": 0,
+              "p95": 0,
+              "max": 0
+            },
+            "disk_mib_s": {
+              "n": 1,
+              "p50": 18.278596403596403,
+              "p95": 18.278596403596403,
+              "max": 18.278596403596403
+            },
+            "disk_iops": {
+              "n": 1,
+              "p50": 167.83216783216784,
+              "p95": 167.83216783216784,
+              "max": 167.83216783216784
+            },
+            "uplink_mbit_s": null,
+            "near_fd_limit": false,
+            "capacity_reference": {
+              "disk_mib_s": 500,
+              "disk_iops": 6000,
+              "uplink_mbit_s": 0
+            },
+            "host_oom_kills": 0,
+            "vm_cgroup_oom_kills": 0,
+            "min_mem_available_mib": 380740.01171875,
+            "min_disk_available_mib": 4102096.57421875,
+            "sustained_memory_full": false,
+            "sustained_io_full": false
+          },
+          "setup": {
+            "samples": 2,
+            "max_gap_ms": 2002,
+            "memory_full_pct": {
+              "n": 1,
+              "p50": 0,
+              "p95": 0,
+              "max": 0
+            },
+            "io_full_pct": {
+              "n": 1,
+              "p50": 0.017582417582417582,
+              "p95": 0.017582417582417582,
+              "max": 0.017582417582417582
+            },
+            "cpu_some_pct": {
+              "n": 1,
+              "p50": 0.001998001998001998,
+              "p95": 0.001998001998001998,
+              "max": 0.001998001998001998
+            },
+            "cpu_work_pct": {
+              "n": 1,
+              "p50": 0.015610365282547611,
+              "p95": 0.015610365282547611,
+              "max": 0.015610365282547611
+            },
+            "cpu_steal_pct": {
+              "n": 1,
+              "p50": 0,
+              "p95": 0,
+              "max": 0
+            },
+            "disk_mib_s": {
+              "n": 1,
+              "p50": 0.07609577922077922,
+              "p95": 0.07609577922077922,
+              "max": 0.07609577922077922
+            },
+            "disk_iops": {
+              "n": 1,
+              "p50": 5.994005994005994,
+              "p95": 5.994005994005994,
+              "max": 5.994005994005994
+            },
+            "uplink_mbit_s": null,
+            "near_fd_limit": false,
+            "capacity_reference": {
+              "disk_mib_s": 500,
+              "disk_iops": 6000,
+              "uplink_mbit_s": 0
+            },
+            "host_oom_kills": 0,
+            "vm_cgroup_oom_kills": 0,
+            "min_mem_available_mib": 380748.703125,
+            "min_disk_available_mib": 4102096.57421875,
+            "sustained_memory_full": false,
+            "sustained_io_full": false
+          },
+          "hold": {
+            "samples": 11,
+            "max_gap_ms": 2003,
+            "memory_full_pct": {
+              "n": 10,
+              "p50": 0,
+              "p95": 0,
+              "max": 0
+            },
+            "io_full_pct": {
+              "n": 10,
+              "p50": 0,
+              "p95": 0.9605894105894106,
+              "max": 0.9605894105894106
+            },
+            "cpu_some_pct": {
+              "n": 10,
+              "p50": 0.002197802197802198,
+              "p95": 0.010689310689310689,
+              "max": 0.010689310689310689
+            },
+            "cpu_work_pct": {
+              "n": 10,
+              "p50": 0.010406910188365074,
+              "p95": 0.015609553046464436,
+              "max": 0.015609553046464436
+            },
+            "cpu_steal_pct": {
+              "n": 10,
+              "p50": 0,
+              "p95": 0,
+              "max": 0
+            },
+            "disk_mib_s": {
+              "n": 10,
+              "p50": 0,
+              "p95": 0.1424356893106893,
+              "max": 0.1424356893106893
+            },
+            "disk_iops": {
+              "n": 10,
+              "p50": 0,
+              "p95": 13.486513486513486,
+              "max": 13.486513486513486
+            },
+            "uplink_mbit_s": null,
+            "near_fd_limit": false,
+            "capacity_reference": {
+              "disk_mib_s": 500,
+              "disk_iops": 6000,
+              "uplink_mbit_s": 0
+            },
+            "host_oom_kills": 0,
+            "vm_cgroup_oom_kills": 0,
+            "min_mem_available_mib": 380767.51953125,
+            "min_disk_available_mib": 4102096.5859375,
+            "sustained_memory_full": false,
+            "sustained_io_full": false
+          }
+        },
+        "vms_seen_at_create": 1,
+        "live_hold_samples": 11,
+        "host_memory_mib": 386535.53515625,
+        "memory_footprint": {
+          "per_vm_rss_mib": {
+            "n": 1,
+            "p50": 97.4453125,
+            "p95": 97.4453125,
+            "max": 97.4453125
+          },
+          "total_rss_mib": 97.4453125,
+          "total_anon_rss_mib": 10.26953125,
+          "cgroup_increment_mib": 11.39453125,
+          "host_mem_available_drop_mib": -122.33984375,
+          "nominal_guest_mib": 256
+        }
+      },
+      "metrics": {
+        "create": {
+          "n": 1,
+          "p50": 55.05739000000176,
+          "p95": 55.05739000000176,
+          "max": 55.05739000000176
+        },
+        "exec": {
+          "n": 4,
+          "p50": 6.207254000008106,
+          "p95": 6.989216999994824,
+          "max": 6.989216999994824
+        }
+      },
+      "ratio": 0.010416666666666666,
+      "evidence": [],
+      "reasons": []
+    },
+    {
+      "label": "baseline-5",
+      "count": 1,
+      "vms": [
+        {
+          "slot": 0,
+          "metrics": {
+            "create": [
+              54.918571000001975
+            ],
+            "exec": [
+              6.130265999992844,
+              6.731940999976359,
+              6.053713999979664,
+              6.553692000015872,
+              5.731590999988839
+            ]
+          },
+          "id": "vm-8fe2b268dc936247"
+        }
+      ],
+      "windows": {
+        "create": [
+          62,
+          63
+        ],
+        "setup": [
+          63,
+          64
+        ],
+        "hold": [
+          64,
+          74
+        ]
+      },
+      "host_vmm_ids": [
+        "vm-8fe2b268dc936247"
+      ],
+      "host": {
+        "phases": {
+          "create": {
+            "samples": 2,
+            "max_gap_ms": 2002,
+            "memory_full_pct": {
+              "n": 1,
+              "p50": 0,
+              "p95": 0,
+              "max": 0
+            },
+            "io_full_pct": {
+              "n": 1,
+              "p50": 0.20669330669330668,
+              "p95": 0.20669330669330668,
+              "max": 0.20669330669330668
+            },
+            "cpu_some_pct": {
+              "n": 1,
+              "p50": 0.057642357642357644,
+              "p95": 0.057642357642357644,
+              "max": 0.057642357642357644
+            },
+            "cpu_work_pct": {
+              "n": 1,
+              "p50": 0.046831095847642834,
+              "p95": 0.046831095847642834,
+              "max": 0.046831095847642834
+            },
+            "cpu_steal_pct": {
+              "n": 1,
+              "p50": 0,
+              "p95": 0,
+              "max": 0
+            },
+            "disk_mib_s": {
+              "n": 1,
+              "p50": 0.10926573426573427,
+              "p95": 0.10926573426573427,
+              "max": 0.10926573426573427
+            },
+            "disk_iops": {
+              "n": 1,
+              "p50": 10.48951048951049,
+              "p95": 10.48951048951049,
+              "max": 10.48951048951049
+            },
+            "uplink_mbit_s": null,
+            "near_fd_limit": false,
+            "capacity_reference": {
+              "disk_mib_s": 500,
+              "disk_iops": 6000,
+              "uplink_mbit_s": 0
+            },
+            "host_oom_kills": 0,
+            "vm_cgroup_oom_kills": 0,
+            "min_mem_available_mib": 380862.8046875,
+            "min_disk_available_mib": 4102095.99609375,
+            "sustained_memory_full": false,
+            "sustained_io_full": false
+          },
+          "setup": {
+            "samples": 2,
+            "max_gap_ms": 2002,
+            "memory_full_pct": {
+              "n": 1,
+              "p50": 0,
+              "p95": 0,
+              "max": 0
+            },
+            "io_full_pct": {
+              "n": 1,
+              "p50": 2.3023976023976025,
+              "p95": 2.3023976023976025,
+              "max": 2.3023976023976025
+            },
+            "cpu_some_pct": {
+              "n": 1,
+              "p50": 0.006943056943056943,
+              "p95": 0.006943056943056943,
+              "max": 0.006943056943056943
+            },
+            "cpu_work_pct": {
+              "n": 1,
+              "p50": 0.015610365282547611,
+              "p95": 0.015610365282547611,
+              "max": 0.015610365282547611
+            },
+            "cpu_steal_pct": {
+              "n": 1,
+              "p50": 0,
+              "p95": 0,
+              "max": 0
+            },
+            "disk_mib_s": {
+              "n": 1,
+              "p50": 18.247377622377623,
+              "p95": 18.247377622377623,
+              "max": 18.247377622377623
+            },
+            "disk_iops": {
+              "n": 1,
+              "p50": 161.83816183816185,
+              "p95": 161.83816183816185,
+              "max": 161.83816183816185
+            },
+            "uplink_mbit_s": null,
+            "near_fd_limit": false,
+            "capacity_reference": {
+              "disk_mib_s": 500,
+              "disk_iops": 6000,
+              "uplink_mbit_s": 0
+            },
+            "host_oom_kills": 0,
+            "vm_cgroup_oom_kills": 0,
+            "min_mem_available_mib": 380862.8046875,
+            "min_disk_available_mib": 4102095.99609375,
+            "sustained_memory_full": false,
+            "sustained_io_full": false
+          },
+          "hold": {
+            "samples": 11,
+            "max_gap_ms": 2002,
+            "memory_full_pct": {
+              "n": 10,
+              "p50": 0,
+              "p95": 0,
+              "max": 0
+            },
+            "io_full_pct": {
+              "n": 10,
+              "p50": 0,
+              "p95": 0.9595404595404595,
+              "max": 0.9595404595404595
+            },
+            "cpu_some_pct": {
+              "n": 10,
+              "p50": 0.0024975024975024975,
+              "p95": 0.05174825174825175,
+              "max": 0.05174825174825175
+            },
+            "cpu_work_pct": {
+              "n": 10,
+              "p50": 0.010406910188365074,
+              "p95": 0.020812737395285916,
+              "max": 0.020812737395285916
+            },
+            "cpu_steal_pct": {
+              "n": 10,
+              "p50": 0,
+              "p95": 0,
+              "max": 0
+            },
+            "disk_mib_s": {
+              "n": 10,
+              "p50": 0,
+              "p95": 0.1326798201798202,
+              "max": 0.1326798201798202
+            },
+            "disk_iops": {
+              "n": 10,
+              "p50": 0,
+              "p95": 12.987012987012987,
+              "max": 12.987012987012987
+            },
+            "uplink_mbit_s": null,
+            "near_fd_limit": false,
+            "capacity_reference": {
+              "disk_mib_s": 500,
+              "disk_iops": 6000,
+              "uplink_mbit_s": 0
+            },
+            "host_oom_kills": 0,
+            "vm_cgroup_oom_kills": 0,
+            "min_mem_available_mib": 380863.6328125,
+            "min_disk_available_mib": 4102096.5859375,
+            "sustained_memory_full": false,
+            "sustained_io_full": false
+          }
+        },
+        "vms_seen_at_create": 1,
+        "live_hold_samples": 11,
+        "host_memory_mib": 386535.53515625,
+        "memory_footprint": {
+          "per_vm_rss_mib": {
+            "n": 1,
+            "p50": 97.4140625,
+            "p95": 97.4140625,
+            "max": 97.4140625
+          },
+          "total_rss_mib": 97.4140625,
+          "total_anon_rss_mib": 10.17578125,
+          "cgroup_increment_mib": 11.9921875,
+          "host_mem_available_drop_mib": -13.03125,
+          "nominal_guest_mib": 256
+        }
+      },
+      "metrics": {
+        "create": {
+          "n": 1,
+          "p50": 54.918571000001975,
+          "p95": 54.918571000001975,
+          "max": 54.918571000001975
+        },
+        "exec": {
+          "n": 4,
+          "p50": 6.130265999992844,
+          "p95": 6.731940999976359,
+          "max": 6.731940999976359
+        }
+      },
+      "ratio": 0.010416666666666666,
+      "evidence": [],
+      "reasons": []
+    },
+    {
+      "label": "baseline-6",
+      "count": 1,
+      "vms": [
+        {
+          "slot": 0,
+          "metrics": {
+            "create": [
+              53.43528899998637
+            ]
+          },
+          "id": "vm-d888920310981f55"
+        }
+      ],
+      "windows": {
+        "create": [
+          77,
+          78
+        ]
+      },
+      "host_vmm_ids": [
+        "vm-d888920310981f55"
+      ],
+      "host": {
+        "phases": {
+          "create": {
+            "samples": 2,
+            "max_gap_ms": 2003,
+            "memory_full_pct": {
+              "n": 1,
+              "p50": 0,
+              "p95": 0,
+              "max": 0
+            },
+            "io_full_pct": {
+              "n": 1,
+              "p50": 0.3042436345481777,
+              "p95": 0.3042436345481777,
+              "max": 0.3042436345481777
+            },
+            "cpu_some_pct": {
+              "n": 1,
+              "p50": 0.19016475287069395,
+              "p95": 0.19016475287069395,
+              "max": 0.19016475287069395
+            },
+            "cpu_work_pct": {
+              "n": 1,
+              "p50": 0.046833532809491596,
+              "p95": 0.046833532809491596,
+              "max": 0.046833532809491596
+            },
+            "cpu_steal_pct": {
+              "n": 1,
+              "p50": 0,
+              "p95": 0,
+              "max": 0
+            },
+            "disk_mib_s": {
+              "n": 1,
+              "p50": 0.1053107838242636,
+              "p95": 0.1053107838242636,
+              "max": 0.1053107838242636
+            },
+            "disk_iops": {
+              "n": 1,
+              "p50": 10.484273589615576,
+              "p95": 10.484273589615576,
+              "max": 10.484273589615576
+            },
+            "uplink_mbit_s": null,
+            "near_fd_limit": false,
+            "capacity_reference": {
+              "disk_mib_s": 500,
+              "disk_iops": 6000,
+              "uplink_mbit_s": 0
+            },
+            "host_oom_kills": 0,
+            "vm_cgroup_oom_kills": 0,
+            "min_mem_available_mib": 380745.640625,
+            "min_disk_available_mib": 4102095.99609375,
+            "sustained_memory_full": false,
+            "sustained_io_full": false
+          }
+        },
+        "vms_seen_at_create": 1,
+        "live_hold_samples": 0,
+        "host_memory_mib": 386535.53515625,
+        "memory_footprint": null
+      },
+      "metrics": {
+        "create": {
+          "n": 1,
+          "p50": 53.43528899998637,
+          "p95": 53.43528899998637,
+          "max": 53.43528899998637
+        }
+      },
+      "ratio": 0.010416666666666666,
+      "evidence": [],
+      "reasons": []
+    },
+    {
+      "label": "baseline-7",
+      "count": 1,
+      "vms": [
+        {
+          "slot": 0,
+          "metrics": {
+            "create": [
+              51.594106999982614
+            ]
+          },
+          "id": "vm-9a1335df7b8d250d"
+        }
+      ],
+      "windows": {
+        "create": [
+          81,
+          82
+        ]
+      },
+      "host_vmm_ids": [
+        "vm-9a1335df7b8d250d"
+      ],
+      "host": {
+        "phases": {
+          "create": {
+            "samples": 2,
+            "max_gap_ms": 2002,
+            "memory_full_pct": {
+              "n": 1,
+              "p50": 0,
+              "p95": 0,
+              "max": 0
+            },
+            "io_full_pct": {
+              "n": 1,
+              "p50": 0.23621378621378622,
+              "p95": 0.23621378621378622,
+              "max": 0.23621378621378622
+            },
+            "cpu_some_pct": {
+              "n": 1,
+              "p50": 0.07177822177822178,
+              "p95": 0.07177822177822178,
+              "max": 0.07177822177822178
+            },
+            "cpu_work_pct": {
+              "n": 1,
+              "p50": 0.041627640753460295,
+              "p95": 0.041627640753460295,
+              "max": 0.041627640753460295
+            },
+            "cpu_steal_pct": {
+              "n": 1,
+              "p50": 0,
+              "p95": 0,
+              "max": 0
+            },
+            "disk_mib_s": {
+              "n": 1,
+              "p50": 0.09365634365634366,
+              "p95": 0.09365634365634366,
+              "max": 0.09365634365634366
+            },
+            "disk_iops": {
+              "n": 1,
+              "p50": 9.49050949050949,
+              "p95": 9.49050949050949,
+              "max": 9.49050949050949
+            },
+            "uplink_mbit_s": null,
+            "near_fd_limit": false,
+            "capacity_reference": {
+              "disk_mib_s": 500,
+              "disk_iops": 6000,
+              "uplink_mbit_s": 0
+            },
+            "host_oom_kills": 0,
+            "vm_cgroup_oom_kills": 0,
+            "min_mem_available_mib": 380756.01171875,
+            "min_disk_available_mib": 4102095.9765625,
+            "sustained_memory_full": false,
+            "sustained_io_full": false
+          }
+        },
+        "vms_seen_at_create": 1,
+        "live_hold_samples": 0,
+        "host_memory_mib": 386535.53515625,
+        "memory_footprint": null
+      },
+      "metrics": {
+        "create": {
+          "n": 1,
+          "p50": 51.594106999982614,
+          "p95": 51.594106999982614,
+          "max": 51.594106999982614
+        }
+      },
+      "ratio": 0.010416666666666666,
+      "evidence": [],
+      "reasons": []
+    },
+    {
+      "label": "baseline-8",
+      "count": 1,
+      "vms": [
+        {
+          "slot": 0,
+          "metrics": {
+            "create": [
+              52.83941899999627
+            ]
+          },
+          "id": "vm-d5f7beceedc39e8f"
+        }
+      ],
+      "windows": {
+        "create": [
+          85,
+          86
+        ]
+      },
+      "host_vmm_ids": [
+        "vm-d5f7beceedc39e8f"
+      ],
+      "host": {
+        "phases": {
+          "create": {
+            "samples": 2,
+            "max_gap_ms": 2002,
+            "memory_full_pct": {
+              "n": 1,
+              "p50": 0,
+              "p95": 0,
+              "max": 0
+            },
+            "io_full_pct": {
+              "n": 1,
+              "p50": 0.21218781218781219,
+              "p95": 0.21218781218781219,
+              "max": 0.21218781218781219
+            },
+            "cpu_some_pct": {
+              "n": 1,
+              "p50": 0.08901098901098901,
+              "p95": 0.08901098901098901,
+              "max": 0.08901098901098901
+            },
+            "cpu_work_pct": {
+              "n": 1,
+              "p50": 0.046831095847642834,
+              "p95": 0.046831095847642834,
+              "max": 0.046831095847642834
+            },
+            "cpu_steal_pct": {
+              "n": 1,
+              "p50": 0,
+              "p95": 0,
+              "max": 0
+            },
+            "disk_mib_s": {
+              "n": 1,
+              "p50": 0.10536338661338661,
+              "p95": 0.10536338661338661,
+              "max": 0.10536338661338661
+            },
+            "disk_iops": {
+              "n": 1,
+              "p50": 9.99000999000999,
+              "p95": 9.99000999000999,
+              "max": 9.99000999000999
+            },
+            "uplink_mbit_s": null,
+            "near_fd_limit": false,
+            "capacity_reference": {
+              "disk_mib_s": 500,
+              "disk_iops": 6000,
+              "uplink_mbit_s": 0
+            },
+            "host_oom_kills": 0,
+            "vm_cgroup_oom_kills": 0,
+            "min_mem_available_mib": 380724.5859375,
+            "min_disk_available_mib": 4102095.9765625,
+            "sustained_memory_full": false,
+            "sustained_io_full": false
+          }
+        },
+        "vms_seen_at_create": 1,
+        "live_hold_samples": 0,
+        "host_memory_mib": 386535.53515625,
+        "memory_footprint": null
+      },
+      "metrics": {
+        "create": {
+          "n": 1,
+          "p50": 52.83941899999627,
+          "p95": 52.83941899999627,
+          "max": 52.83941899999627
+        }
+      },
+      "ratio": 0.010416666666666666,
+      "evidence": [],
+      "reasons": []
+    },
+    {
+      "label": "baseline-9",
+      "count": 1,
+      "vms": [
+        {
+          "slot": 0,
+          "metrics": {
+            "create": [
+              53.3619840000174
+            ]
+          },
+          "id": "vm-2ac2302e9cadc160"
+        }
+      ],
+      "windows": {
+        "create": [
+          89,
+          90
+        ]
+      },
+      "host_vmm_ids": [
+        "vm-2ac2302e9cadc160"
+      ],
+      "host": {
+        "phases": {
+          "create": {
+            "samples": 2,
+            "max_gap_ms": 2002,
+            "memory_full_pct": {
+              "n": 1,
+              "p50": 0,
+              "p95": 0,
+              "max": 0
+            },
+            "io_full_pct": {
+              "n": 1,
+              "p50": 1.2406093906093907,
+              "p95": 1.2406093906093907,
+              "max": 1.2406093906093907
+            },
+            "cpu_some_pct": {
+              "n": 1,
+              "p50": 0.025324675324675326,
+              "p95": 0.025324675324675326,
+              "max": 0.025324675324675326
+            },
+            "cpu_work_pct": {
+              "n": 1,
+              "p50": 0.046831095847642834,
+              "p95": 0.046831095847642834,
+              "max": 0.046831095847642834
+            },
+            "cpu_steal_pct": {
+              "n": 1,
+              "p50": 0,
+              "p95": 0,
+              "max": 0
+            },
+            "disk_mib_s": {
+              "n": 1,
+              "p50": 0.10536338661338661,
+              "p95": 0.10536338661338661,
+              "max": 0.10536338661338661
+            },
+            "disk_iops": {
+              "n": 1,
+              "p50": 9.99000999000999,
+              "p95": 9.99000999000999,
+              "max": 9.99000999000999
+            },
+            "uplink_mbit_s": null,
+            "near_fd_limit": false,
+            "capacity_reference": {
+              "disk_mib_s": 500,
+              "disk_iops": 6000,
+              "uplink_mbit_s": 0
+            },
+            "host_oom_kills": 0,
+            "vm_cgroup_oom_kills": 0,
+            "min_mem_available_mib": 380771.26953125,
+            "min_disk_available_mib": 4102095.9765625,
+            "sustained_memory_full": false,
+            "sustained_io_full": false
+          }
+        },
+        "vms_seen_at_create": 1,
+        "live_hold_samples": 0,
+        "host_memory_mib": 386535.53515625,
+        "memory_footprint": null
+      },
+      "metrics": {
+        "create": {
+          "n": 1,
+          "p50": 53.3619840000174,
+          "p95": 53.3619840000174,
+          "max": 53.3619840000174
+        }
+      },
+      "ratio": 0.010416666666666666,
+      "evidence": [],
+      "reasons": []
+    },
+    {
+      "label": "baseline-10",
+      "count": 1,
+      "vms": [
+        {
+          "slot": 0,
+          "metrics": {
+            "create": [
+              53.585427999991225
+            ]
+          },
+          "id": "vm-5d035ce059117854"
+        }
+      ],
+      "windows": {
+        "create": [
+          93,
+          94
+        ]
+      },
+      "host_vmm_ids": [
+        "vm-5d035ce059117854"
+      ],
+      "host": {
+        "phases": {
+          "create": {
+            "samples": 2,
+            "max_gap_ms": 2002,
+            "memory_full_pct": {
+              "n": 1,
+              "p50": 0,
+              "p95": 0,
+              "max": 0
+            },
+            "io_full_pct": {
+              "n": 1,
+              "p50": 0.17202797202797201,
+              "p95": 0.17202797202797201,
+              "max": 0.17202797202797201
+            },
+            "cpu_some_pct": {
+              "n": 1,
+              "p50": 0.045454545454545456,
+              "p95": 0.045454545454545456,
+              "max": 0.045454545454545456
+            },
+            "cpu_work_pct": {
+              "n": 1,
+              "p50": 0.036426081074049016,
+              "p95": 0.036426081074049016,
+              "max": 0.036426081074049016
+            },
+            "cpu_steal_pct": {
+              "n": 1,
+              "p50": 0,
+              "p95": 0,
+              "max": 0
+            },
+            "disk_mib_s": {
+              "n": 1,
+              "p50": 0.10536338661338661,
+              "p95": 0.10536338661338661,
+              "max": 0.10536338661338661
+            },
+            "disk_iops": {
+              "n": 1,
+              "p50": 9.99000999000999,
+              "p95": 9.99000999000999,
+              "max": 9.99000999000999
+            },
+            "uplink_mbit_s": null,
+            "near_fd_limit": false,
+            "capacity_reference": {
+              "disk_mib_s": 500,
+              "disk_iops": 6000,
+              "uplink_mbit_s": 0
+            },
+            "host_oom_kills": 0,
+            "vm_cgroup_oom_kills": 0,
+            "min_mem_available_mib": 380745.31640625,
+            "min_disk_available_mib": 4102095.9765625,
+            "sustained_memory_full": false,
+            "sustained_io_full": false
+          }
+        },
+        "vms_seen_at_create": 1,
+        "live_hold_samples": 0,
+        "host_memory_mib": 386535.53515625,
+        "memory_footprint": null
+      },
+      "metrics": {
+        "create": {
+          "n": 1,
+          "p50": 53.585427999991225,
+          "p95": 53.585427999991225,
+          "max": 53.585427999991225
+        }
+      },
+      "ratio": 0.010416666666666666,
+      "evidence": [],
+      "reasons": []
+    },
+    {
+      "label": "baseline-11",
+      "count": 1,
+      "vms": [
+        {
+          "slot": 0,
+          "metrics": {
+            "create": [
+              52.068080000026384
+            ]
+          },
+          "id": "vm-2c279e462ceb595e"
+        }
+      ],
+      "windows": {
+        "create": [
+          97,
+          98
+        ]
+      },
+      "host_vmm_ids": [
+        "vm-2c279e462ceb595e"
+      ],
+      "host": {
+        "phases": {
+          "create": {
+            "samples": 2,
+            "max_gap_ms": 2002,
+            "memory_full_pct": {
+              "n": 1,
+              "p50": 0,
+              "p95": 0,
+              "max": 0
+            },
+            "io_full_pct": {
+              "n": 1,
+              "p50": 0.23731268731268731,
+              "p95": 0.23731268731268731,
+              "max": 0.23731268731268731
+            },
+            "cpu_some_pct": {
+              "n": 1,
+              "p50": 0.016833166833166834,
+              "p95": 0.016833166833166834,
+              "max": 0.016833166833166834
+            },
+            "cpu_work_pct": {
+              "n": 1,
+              "p50": 0.04682865913939331,
+              "p95": 0.04682865913939331,
+              "max": 0.04682865913939331
+            },
+            "cpu_steal_pct": {
+              "n": 1,
+              "p50": 0,
+              "p95": 0,
+              "max": 0
+            },
+            "disk_mib_s": {
+              "n": 1,
+              "p50": 0.09365634365634366,
+              "p95": 0.09365634365634366,
+              "max": 0.09365634365634366
+            },
+            "disk_iops": {
+              "n": 1,
+              "p50": 9.49050949050949,
+              "p95": 9.49050949050949,
+              "max": 9.49050949050949
+            },
+            "uplink_mbit_s": null,
+            "near_fd_limit": false,
+            "capacity_reference": {
+              "disk_mib_s": 500,
+              "disk_iops": 6000,
+              "uplink_mbit_s": 0
+            },
+            "host_oom_kills": 0,
+            "vm_cgroup_oom_kills": 0,
+            "min_mem_available_mib": 380726.9921875,
+            "min_disk_available_mib": 4102095.9765625,
+            "sustained_memory_full": false,
+            "sustained_io_full": false
+          }
+        },
+        "vms_seen_at_create": 1,
+        "live_hold_samples": 0,
+        "host_memory_mib": 386535.53515625,
+        "memory_footprint": null
+      },
+      "metrics": {
+        "create": {
+          "n": 1,
+          "p50": 52.068080000026384,
+          "p95": 52.068080000026384,
+          "max": 52.068080000026384
+        }
+      },
+      "ratio": 0.010416666666666666,
+      "evidence": [],
+      "reasons": []
+    },
+    {
+      "label": "baseline-12",
+      "count": 1,
+      "vms": [
+        {
+          "slot": 0,
+          "metrics": {
+            "create": [
+              53.322815999999875
+            ]
+          },
+          "id": "vm-dbbfcadac7b3e399"
+        }
+      ],
+      "windows": {
+        "create": [
+          101,
+          102
+        ]
+      },
+      "host_vmm_ids": [
+        "vm-dbbfcadac7b3e399"
+      ],
+      "host": {
+        "phases": {
+          "create": {
+            "samples": 2,
+            "max_gap_ms": 2001,
+            "memory_full_pct": {
+              "n": 1,
+              "p50": 0,
+              "p95": 0,
+              "max": 0
+            },
+            "io_full_pct": {
+              "n": 1,
+              "p50": 0.2611694152923538,
+              "p95": 0.2611694152923538,
+              "max": 0.2611694152923538
+            },
+            "cpu_some_pct": {
+              "n": 1,
+              "p50": 0.11084457771114443,
+              "p95": 0.11084457771114443,
+              "max": 0.11084457771114443
+            },
+            "cpu_work_pct": {
+              "n": 1,
+              "p50": 0.041629806941770306,
+              "p95": 0.041629806941770306,
+              "max": 0.041629806941770306
+            },
+            "cpu_steal_pct": {
+              "n": 1,
+              "p50": 0,
+              "p95": 0,
+              "max": 0
+            },
+            "disk_mib_s": {
+              "n": 1,
+              "p50": 0.1054160419790105,
+              "p95": 0.1054160419790105,
+              "max": 0.1054160419790105
+            },
+            "disk_iops": {
+              "n": 1,
+              "p50": 9.995002498750624,
+              "p95": 9.995002498750624,
+              "max": 9.995002498750624
+            },
+            "uplink_mbit_s": null,
+            "near_fd_limit": false,
+            "capacity_reference": {
+              "disk_mib_s": 500,
+              "disk_iops": 6000,
+              "uplink_mbit_s": 0
+            },
+            "host_oom_kills": 0,
+            "vm_cgroup_oom_kills": 0,
+            "min_mem_available_mib": 380733.65625,
+            "min_disk_available_mib": 4102095.9765625,
+            "sustained_memory_full": false,
+            "sustained_io_full": false
+          }
+        },
+        "vms_seen_at_create": 1,
+        "live_hold_samples": 0,
+        "host_memory_mib": 386535.53515625,
+        "memory_footprint": null
+      },
+      "metrics": {
+        "create": {
+          "n": 1,
+          "p50": 53.322815999999875,
+          "p95": 53.322815999999875,
+          "max": 53.322815999999875
+        }
+      },
+      "ratio": 0.010416666666666666,
+      "evidence": [],
+      "reasons": []
+    },
+    {
+      "label": "baseline-13",
+      "count": 1,
+      "vms": [
+        {
+          "slot": 0,
+          "metrics": {
+            "create": [
+              53.87640700000338
+            ]
+          },
+          "id": "vm-c863c50599024257"
+        }
+      ],
+      "windows": {
+        "create": [
+          105,
+          106
+        ]
+      },
+      "host_vmm_ids": [
+        "vm-c863c50599024257"
+      ],
+      "host": {
+        "phases": {
+          "create": {
+            "samples": 2,
+            "max_gap_ms": 2001,
+            "memory_full_pct": {
+              "n": 1,
+              "p50": 0,
+              "p95": 0,
+              "max": 0
+            },
+            "io_full_pct": {
+              "n": 1,
+              "p50": 1.0552223888055972,
+              "p95": 1.0552223888055972,
+              "max": 1.0552223888055972
+            },
+            "cpu_some_pct": {
+              "n": 1,
+              "p50": 0.016691654172913545,
+              "p95": 0.016691654172913545,
+              "max": 0.016691654172913545
+            },
+            "cpu_work_pct": {
+              "n": 1,
+              "p50": 0.041627640753460295,
+              "p95": 0.041627640753460295,
+              "max": 0.041627640753460295
+            },
+            "cpu_steal_pct": {
+              "n": 1,
+              "p50": 0,
+              "p95": 0,
+              "max": 0
+            },
+            "disk_mib_s": {
+              "n": 1,
+              "p50": 0.1054160419790105,
+              "p95": 0.1054160419790105,
+              "max": 0.1054160419790105
+            },
+            "disk_iops": {
+              "n": 1,
+              "p50": 9.995002498750624,
+              "p95": 9.995002498750624,
+              "max": 9.995002498750624
+            },
+            "uplink_mbit_s": null,
+            "near_fd_limit": false,
+            "capacity_reference": {
+              "disk_mib_s": 500,
+              "disk_iops": 6000,
+              "uplink_mbit_s": 0
+            },
+            "host_oom_kills": 0,
+            "vm_cgroup_oom_kills": 0,
+            "min_mem_available_mib": 380751.3125,
+            "min_disk_available_mib": 4102095.9765625,
+            "sustained_memory_full": false,
+            "sustained_io_full": false
+          }
+        },
+        "vms_seen_at_create": 1,
+        "live_hold_samples": 0,
+        "host_memory_mib": 386535.53515625,
+        "memory_footprint": null
+      },
+      "metrics": {
+        "create": {
+          "n": 1,
+          "p50": 53.87640700000338,
+          "p95": 53.87640700000338,
+          "max": 53.87640700000338
+        }
+      },
+      "ratio": 0.010416666666666666,
+      "evidence": [],
+      "reasons": []
+    },
+    {
+      "label": "baseline-14",
+      "count": 1,
+      "vms": [
+        {
+          "slot": 0,
+          "metrics": {
+            "create": [
+              53.165053000004264
+            ]
+          },
+          "id": "vm-84f78ac2ed35b0ac"
+        }
+      ],
+      "windows": {
+        "create": [
+          109,
+          110
+        ]
+      },
+      "host_vmm_ids": [
+        "vm-84f78ac2ed35b0ac"
+      ],
+      "host": {
+        "phases": {
+          "create": {
+            "samples": 2,
+            "max_gap_ms": 2002,
+            "memory_full_pct": {
+              "n": 1,
+              "p50": 0,
+              "p95": 0,
+              "max": 0
+            },
+            "io_full_pct": {
+              "n": 1,
+              "p50": 0.16408591408591408,
+              "p95": 0.16408591408591408,
+              "max": 0.16408591408591408
+            },
+            "cpu_some_pct": {
+              "n": 1,
+              "p50": 0.06308691308691308,
+              "p95": 0.06308691308691308,
+              "max": 0.06308691308691308
+            },
+            "cpu_work_pct": {
+              "n": 1,
+              "p50": 0.041627640753460295,
+              "p95": 0.041627640753460295,
+              "max": 0.041627640753460295
+            },
+            "cpu_steal_pct": {
+              "n": 1,
+              "p50": 0,
+              "p95": 0,
+              "max": 0
+            },
+            "disk_mib_s": {
+              "n": 1,
+              "p50": 0.10536338661338661,
+              "p95": 0.10536338661338661,
+              "max": 0.10536338661338661
+            },
+            "disk_iops": {
+              "n": 1,
+              "p50": 9.99000999000999,
+              "p95": 9.99000999000999,
+              "max": 9.99000999000999
+            },
+            "uplink_mbit_s": null,
+            "near_fd_limit": false,
+            "capacity_reference": {
+              "disk_mib_s": 500,
+              "disk_iops": 6000,
+              "uplink_mbit_s": 0
+            },
+            "host_oom_kills": 0,
+            "vm_cgroup_oom_kills": 0,
+            "min_mem_available_mib": 380689.1484375,
+            "min_disk_available_mib": 4102095.9765625,
+            "sustained_memory_full": false,
+            "sustained_io_full": false
+          }
+        },
+        "vms_seen_at_create": 1,
+        "live_hold_samples": 0,
+        "host_memory_mib": 386535.53515625,
+        "memory_footprint": null
+      },
+      "metrics": {
+        "create": {
+          "n": 1,
+          "p50": 53.165053000004264,
+          "p95": 53.165053000004264,
+          "max": 53.165053000004264
+        }
+      },
+      "ratio": 0.010416666666666666,
+      "evidence": [],
+      "reasons": []
+    },
+    {
+      "label": "baseline-15",
+      "count": 1,
+      "vms": [
+        {
+          "slot": 0,
+          "metrics": {
+            "create": [
+              51.93958100001328
+            ]
+          },
+          "id": "vm-d79fae8177077528"
+        }
+      ],
+      "windows": {
+        "create": [
+          113,
+          114
+        ]
+      },
+      "host_vmm_ids": [
+        "vm-d79fae8177077528"
+      ],
+      "host": {
+        "phases": {
+          "create": {
+            "samples": 2,
+            "max_gap_ms": 2002,
+            "memory_full_pct": {
+              "n": 1,
+              "p50": 0,
+              "p95": 0,
+              "max": 0
+            },
+            "io_full_pct": {
+              "n": 1,
+              "p50": 0.2002997002997003,
+              "p95": 0.2002997002997003,
+              "max": 0.2002997002997003
+            },
+            "cpu_some_pct": {
+              "n": 1,
+              "p50": 0.12727272727272726,
+              "p95": 0.12727272727272726,
+              "max": 0.12727272727272726
+            },
+            "cpu_work_pct": {
+              "n": 1,
+              "p50": 0.03642797668609492,
+              "p95": 0.03642797668609492,
+              "max": 0.03642797668609492
+            },
+            "cpu_steal_pct": {
+              "n": 1,
+              "p50": 0,
+              "p95": 0,
+              "max": 0
+            },
+            "disk_mib_s": {
+              "n": 1,
+              "p50": 0.09365634365634366,
+              "p95": 0.09365634365634366,
+              "max": 0.09365634365634366
+            },
+            "disk_iops": {
+              "n": 1,
+              "p50": 9.49050949050949,
+              "p95": 9.49050949050949,
+              "max": 9.49050949050949
+            },
+            "uplink_mbit_s": null,
+            "near_fd_limit": false,
+            "capacity_reference": {
+              "disk_mib_s": 500,
+              "disk_iops": 6000,
+              "uplink_mbit_s": 0
+            },
+            "host_oom_kills": 0,
+            "vm_cgroup_oom_kills": 0,
+            "min_mem_available_mib": 380762.515625,
+            "min_disk_available_mib": 4102095.9765625,
+            "sustained_memory_full": false,
+            "sustained_io_full": false
+          }
+        },
+        "vms_seen_at_create": 1,
+        "live_hold_samples": 0,
+        "host_memory_mib": 386535.53515625,
+        "memory_footprint": null
+      },
+      "metrics": {
+        "create": {
+          "n": 1,
+          "p50": 51.93958100001328,
+          "p95": 51.93958100001328,
+          "max": 51.93958100001328
+        }
+      },
+      "ratio": 0.010416666666666666,
+      "evidence": [],
+      "reasons": []
+    },
+    {
+      "label": "baseline-16",
+      "count": 1,
+      "vms": [
+        {
+          "slot": 0,
+          "metrics": {
+            "create": [
+              52.13929299998563
+            ]
+          },
+          "id": "vm-4c75a0533c1cc3ed"
+        }
+      ],
+      "windows": {
+        "create": [
+          117,
+          118
+        ]
+      },
+      "host_vmm_ids": [
+        "vm-4c75a0533c1cc3ed"
+      ],
+      "host": {
+        "phases": {
+          "create": {
+            "samples": 2,
+            "max_gap_ms": 2002,
+            "memory_full_pct": {
+              "n": 1,
+              "p50": 0,
+              "p95": 0,
+              "max": 0
+            },
+            "io_full_pct": {
+              "n": 1,
+              "p50": 0.18431568431568432,
+              "p95": 0.18431568431568432,
+              "max": 0.18431568431568432
+            },
+            "cpu_some_pct": {
+              "n": 1,
+              "p50": 0.04225774225774226,
+              "p95": 0.04225774225774226,
+              "max": 0.04225774225774226
+            },
+            "cpu_work_pct": {
+              "n": 1,
+              "p50": 0.046831095847642834,
+              "p95": 0.046831095847642834,
+              "max": 0.046831095847642834
+            },
+            "cpu_steal_pct": {
+              "n": 1,
+              "p50": 0,
+              "p95": 0,
+              "max": 0
+            },
+            "disk_mib_s": {
+              "n": 1,
+              "p50": 0.10536338661338661,
+              "p95": 0.10536338661338661,
+              "max": 0.10536338661338661
+            },
+            "disk_iops": {
+              "n": 1,
+              "p50": 9.99000999000999,
+              "p95": 9.99000999000999,
+              "max": 9.99000999000999
+            },
+            "uplink_mbit_s": null,
+            "near_fd_limit": false,
+            "capacity_reference": {
+              "disk_mib_s": 500,
+              "disk_iops": 6000,
+              "uplink_mbit_s": 0
+            },
+            "host_oom_kills": 0,
+            "vm_cgroup_oom_kills": 0,
+            "min_mem_available_mib": 380730.29296875,
+            "min_disk_available_mib": 4102095.9765625,
+            "sustained_memory_full": false,
+            "sustained_io_full": false
+          }
+        },
+        "vms_seen_at_create": 1,
+        "live_hold_samples": 0,
+        "host_memory_mib": 386535.53515625,
+        "memory_footprint": null
+      },
+      "metrics": {
+        "create": {
+          "n": 1,
+          "p50": 52.13929299998563,
+          "p95": 52.13929299998563,
+          "max": 52.13929299998563
+        }
+      },
+      "ratio": 0.010416666666666666,
+      "evidence": [],
+      "reasons": []
+    },
+    {
+      "label": "baseline-17",
+      "count": 1,
+      "vms": [
+        {
+          "slot": 0,
+          "metrics": {
+            "create": [
+              52.903011999995215
+            ]
+          },
+          "id": "vm-d136c72b308b4dd1"
+        }
+      ],
+      "windows": {
+        "create": [
+          121,
+          122
+        ]
+      },
+      "host_vmm_ids": [
+        "vm-d136c72b308b4dd1"
+      ],
+      "host": {
+        "phases": {
+          "create": {
+            "samples": 2,
+            "max_gap_ms": 2002,
+            "memory_full_pct": {
+              "n": 1,
+              "p50": 0,
+              "p95": 0,
+              "max": 0
+            },
+            "io_full_pct": {
+              "n": 1,
+              "p50": 0.17282717282717283,
+              "p95": 0.17282717282717283,
+              "max": 0.17282717282717283
+            },
+            "cpu_some_pct": {
+              "n": 1,
+              "p50": 0.0899100899100899,
+              "p95": 0.0899100899100899,
+              "max": 0.0899100899100899
+            },
+            "cpu_work_pct": {
+              "n": 1,
+              "p50": 0.041627640753460295,
+              "p95": 0.041627640753460295,
+              "max": 0.041627640753460295
+            },
+            "cpu_steal_pct": {
+              "n": 1,
+              "p50": 0,
+              "p95": 0,
+              "max": 0
+            },
+            "disk_mib_s": {
+              "n": 1,
+              "p50": 0.10536338661338661,
+              "p95": 0.10536338661338661,
+              "max": 0.10536338661338661
+            },
+            "disk_iops": {
+              "n": 1,
+              "p50": 9.99000999000999,
+              "p95": 9.99000999000999,
+              "max": 9.99000999000999
+            },
+            "uplink_mbit_s": null,
+            "near_fd_limit": false,
+            "capacity_reference": {
+              "disk_mib_s": 500,
+              "disk_iops": 6000,
+              "uplink_mbit_s": 0
+            },
+            "host_oom_kills": 0,
+            "vm_cgroup_oom_kills": 0,
+            "min_mem_available_mib": 380767.62890625,
+            "min_disk_available_mib": 4102095.9765625,
+            "sustained_memory_full": false,
+            "sustained_io_full": false
+          }
+        },
+        "vms_seen_at_create": 1,
+        "live_hold_samples": 0,
+        "host_memory_mib": 386535.53515625,
+        "memory_footprint": null
+      },
+      "metrics": {
+        "create": {
+          "n": 1,
+          "p50": 52.903011999995215,
+          "p95": 52.903011999995215,
+          "max": 52.903011999995215
+        }
+      },
+      "ratio": 0.010416666666666666,
+      "evidence": [],
+      "reasons": []
+    },
+    {
+      "label": "baseline-18",
+      "count": 1,
+      "vms": [
+        {
+          "slot": 0,
+          "metrics": {
+            "create": [
+              53.59256699998514
+            ]
+          },
+          "id": "vm-993a8456d698978d"
+        }
+      ],
+      "windows": {
+        "create": [
+          125,
+          126
+        ]
+      },
+      "host_vmm_ids": [
+        "vm-993a8456d698978d"
+      ],
+      "host": {
+        "phases": {
+          "create": {
+            "samples": 2,
+            "max_gap_ms": 2002,
+            "memory_full_pct": {
+              "n": 1,
+              "p50": 0,
+              "p95": 0,
+              "max": 0
+            },
+            "io_full_pct": {
+              "n": 1,
+              "p50": 0.11093906093906093,
+              "p95": 0.11093906093906093,
+              "max": 0.11093906093906093
+            },
+            "cpu_some_pct": {
+              "n": 1,
+              "p50": 0.1467032967032967,
+              "p95": 0.1467032967032967,
+              "max": 0.1467032967032967
+            },
+            "cpu_work_pct": {
+              "n": 1,
+              "p50": 0.041629806941770306,
+              "p95": 0.041629806941770306,
+              "max": 0.041629806941770306
+            },
+            "cpu_steal_pct": {
+              "n": 1,
+              "p50": 0,
+              "p95": 0,
+              "max": 0
+            },
+            "disk_mib_s": {
+              "n": 1,
+              "p50": 0.10536338661338661,
+              "p95": 0.10536338661338661,
+              "max": 0.10536338661338661
+            },
+            "disk_iops": {
+              "n": 1,
+              "p50": 9.99000999000999,
+              "p95": 9.99000999000999,
+              "max": 9.99000999000999
+            },
+            "uplink_mbit_s": null,
+            "near_fd_limit": false,
+            "capacity_reference": {
+              "disk_mib_s": 500,
+              "disk_iops": 6000,
+              "uplink_mbit_s": 0
+            },
+            "host_oom_kills": 0,
+            "vm_cgroup_oom_kills": 0,
+            "min_mem_available_mib": 380814.62109375,
+            "min_disk_available_mib": 4102095.9765625,
+            "sustained_memory_full": false,
+            "sustained_io_full": false
+          }
+        },
+        "vms_seen_at_create": 1,
+        "live_hold_samples": 0,
+        "host_memory_mib": 386535.53515625,
+        "memory_footprint": null
+      },
+      "metrics": {
+        "create": {
+          "n": 1,
+          "p50": 53.59256699998514,
+          "p95": 53.59256699998514,
+          "max": 53.59256699998514
+        }
+      },
+      "ratio": 0.010416666666666666,
+      "evidence": [],
+      "reasons": []
+    },
+    {
+      "label": "baseline-19",
+      "count": 1,
+      "vms": [
+        {
+          "slot": 0,
+          "metrics": {
+            "create": [
+              51.855022999981884
+            ]
+          },
+          "id": "vm-3059019063a874f1"
+        }
+      ],
+      "windows": {
+        "create": [
+          129,
+          130
+        ]
+      },
+      "host_vmm_ids": [
+        "vm-3059019063a874f1"
+      ],
+      "host": {
+        "phases": {
+          "create": {
+            "samples": 2,
+            "max_gap_ms": 2002,
+            "memory_full_pct": {
+              "n": 1,
+              "p50": 0,
+              "p95": 0,
+              "max": 0
+            },
+            "io_full_pct": {
+              "n": 1,
+              "p50": 0.16623376623376623,
+              "p95": 0.16623376623376623,
+              "max": 0.16623376623376623
+            },
+            "cpu_some_pct": {
+              "n": 1,
+              "p50": 0.051698301698301696,
+              "p95": 0.051698301698301696,
+              "max": 0.051698301698301696
+            },
+            "cpu_work_pct": {
+              "n": 1,
+              "p50": 0.041629806941770306,
+              "p95": 0.041629806941770306,
+              "max": 0.041629806941770306
+            },
+            "cpu_steal_pct": {
+              "n": 1,
+              "p50": 0,
+              "p95": 0,
+              "max": 0
+            },
+            "disk_mib_s": {
+              "n": 1,
+              "p50": 0.09365634365634366,
+              "p95": 0.09365634365634366,
+              "max": 0.09365634365634366
+            },
+            "disk_iops": {
+              "n": 1,
+              "p50": 9.49050949050949,
+              "p95": 9.49050949050949,
+              "max": 9.49050949050949
+            },
+            "uplink_mbit_s": null,
+            "near_fd_limit": false,
+            "capacity_reference": {
+              "disk_mib_s": 500,
+              "disk_iops": 6000,
+              "uplink_mbit_s": 0
+            },
+            "host_oom_kills": 0,
+            "vm_cgroup_oom_kills": 0,
+            "min_mem_available_mib": 380797.1171875,
+            "min_disk_available_mib": 4102095.9765625,
+            "sustained_memory_full": false,
+            "sustained_io_full": false
+          }
+        },
+        "vms_seen_at_create": 1,
+        "live_hold_samples": 0,
+        "host_memory_mib": 386535.53515625,
+        "memory_footprint": null
+      },
+      "metrics": {
+        "create": {
+          "n": 1,
+          "p50": 51.855022999981884,
+          "p95": 51.855022999981884,
+          "max": 51.855022999981884
+        }
+      },
+      "ratio": 0.010416666666666666,
+      "evidence": [],
+      "reasons": []
+    },
+    {
+      "label": "baseline-20",
+      "count": 1,
+      "vms": [
+        {
+          "slot": 0,
+          "metrics": {
+            "create": [
+              53.69859500002349
+            ]
+          },
+          "id": "vm-d1df5bc0b958ef61"
+        }
+      ],
+      "windows": {
+        "create": [
+          133,
+          134
+        ]
+      },
+      "host_vmm_ids": [
+        "vm-d1df5bc0b958ef61"
+      ],
+      "host": {
+        "phases": {
+          "create": {
+            "samples": 2,
+            "max_gap_ms": 2002,
+            "memory_full_pct": {
+              "n": 1,
+              "p50": 0,
+              "p95": 0,
+              "max": 0
+            },
+            "io_full_pct": {
+              "n": 1,
+              "p50": 0.18986013986013986,
+              "p95": 0.18986013986013986,
+              "max": 0.18986013986013986
+            },
+            "cpu_some_pct": {
+              "n": 1,
+              "p50": 0.07677322677322677,
+              "p95": 0.07677322677322677,
+              "max": 0.07677322677322677
+            },
+            "cpu_work_pct": {
+              "n": 1,
+              "p50": 0.041627640753460295,
+              "p95": 0.041627640753460295,
+              "max": 0.041627640753460295
+            },
+            "cpu_steal_pct": {
+              "n": 1,
+              "p50": 0,
+              "p95": 0,
+              "max": 0
+            },
+            "disk_mib_s": {
+              "n": 1,
+              "p50": 0.10536338661338661,
+              "p95": 0.10536338661338661,
+              "max": 0.10536338661338661
+            },
+            "disk_iops": {
+              "n": 1,
+              "p50": 9.99000999000999,
+              "p95": 9.99000999000999,
+              "max": 9.99000999000999
+            },
+            "uplink_mbit_s": null,
+            "near_fd_limit": false,
+            "capacity_reference": {
+              "disk_mib_s": 500,
+              "disk_iops": 6000,
+              "uplink_mbit_s": 0
+            },
+            "host_oom_kills": 0,
+            "vm_cgroup_oom_kills": 0,
+            "min_mem_available_mib": 380760.2109375,
+            "min_disk_available_mib": 4102095.9765625,
+            "sustained_memory_full": false,
+            "sustained_io_full": false
+          }
+        },
+        "vms_seen_at_create": 1,
+        "live_hold_samples": 0,
+        "host_memory_mib": 386535.53515625,
+        "memory_footprint": null
+      },
+      "metrics": {
+        "create": {
+          "n": 1,
+          "p50": 53.69859500002349,
+          "p95": 53.69859500002349,
+          "max": 53.69859500002349
+        }
+      },
+      "ratio": 0.010416666666666666,
+      "evidence": [],
+      "reasons": []
+    }
+  ],
+  "steps": [
+    {
+      "label": "density-2-attempt-1",
+      "count": 2,
+      "vms": [
+        {
+          "slot": 0,
+          "metrics": {
+            "create": [
+              56.08054599998286
+            ],
+            "exec": [
+              5.614411999995355,
+              6.4110770000261255,
+              5.871746000018902,
+              6.911102999991272
+            ]
+          },
+          "id": "vm-47e8665ee94510f5"
+        },
+        {
+          "slot": 1,
+          "metrics": {
+            "create": [
+              53.1307299999753
+            ],
+            "exec": [
+              6.869737999979407,
+              6.333501999964938,
+              7.4343579999986105,
+              6.462643999955617
+            ]
+          },
+          "id": "vm-28367006a79e0742"
+        }
+      ],
+      "windows": {
+        "create": [
+          137,
+          138
+        ],
+        "setup": [
+          138,
+          139
+        ],
+        "hold": [
+          139,
+          149
+        ]
+      },
+      "host_vmm_ids": [
+        "vm-28367006a79e0742",
+        "vm-47e8665ee94510f5"
+      ],
+      "host": {
+        "phases": {
+          "create": {
+            "samples": 2,
+            "max_gap_ms": 2003,
+            "memory_full_pct": {
+              "n": 1,
+              "p50": 0,
+              "p95": 0,
+              "max": 0
+            },
+            "io_full_pct": {
+              "n": 1,
+              "p50": 0.18941587618572142,
+              "p95": 0.18941587618572142,
+              "max": 0.18941587618572142
+            },
+            "cpu_some_pct": {
+              "n": 1,
+              "p50": 0.04613080379430854,
+              "p95": 0.04613080379430854,
+              "max": 0.04613080379430854
+            },
+            "cpu_work_pct": {
+              "n": 1,
+              "p50": 0.06244796003330558,
+              "p95": 0.06244796003330558,
+              "max": 0.06244796003330558
+            },
+            "cpu_steal_pct": {
+              "n": 1,
+              "p50": 0,
+              "p95": 0,
+              "max": 0
+            },
+            "disk_mib_s": {
+              "n": 1,
+              "p50": 0.2184223664503245,
+              "p95": 0.2184223664503245,
+              "max": 0.2184223664503245
+            },
+            "disk_iops": {
+              "n": 1,
+              "p50": 18.472291562656014,
+              "p95": 18.472291562656014,
+              "max": 18.472291562656014
+            },
+            "uplink_mbit_s": null,
+            "near_fd_limit": false,
+            "capacity_reference": {
+              "disk_mib_s": 500,
+              "disk_iops": 6000,
+              "uplink_mbit_s": 0
+            },
+            "host_oom_kills": 0,
+            "vm_cgroup_oom_kills": 0,
+            "min_mem_available_mib": 380819.58984375,
+            "min_disk_available_mib": 4102058.30859375,
+            "sustained_memory_full": false,
+            "sustained_io_full": false
+          },
+          "setup": {
+            "samples": 2,
+            "max_gap_ms": 2002,
+            "memory_full_pct": {
+              "n": 1,
+              "p50": 0,
+              "p95": 0,
+              "max": 0
+            },
+            "io_full_pct": {
+              "n": 1,
+              "p50": 0.01933066933066933,
+              "p95": 0.01933066933066933,
+              "max": 0.01933066933066933
+            },
+            "cpu_some_pct": {
+              "n": 1,
+              "p50": 0.06168831168831169,
+              "p95": 0.06168831168831169,
+              "max": 0.06168831168831169
+            },
+            "cpu_work_pct": {
+              "n": 1,
+              "p50": 0.020814903470885153,
+              "p95": 0.020814903470885153,
+              "max": 0.020814903470885153
+            },
+            "cpu_steal_pct": {
+              "n": 1,
+              "p50": 0,
+              "p95": 0,
+              "max": 0
+            },
+            "disk_mib_s": {
+              "n": 1,
+              "p50": 0.14438686313686314,
+              "p95": 0.14438686313686314,
+              "max": 0.14438686313686314
+            },
+            "disk_iops": {
+              "n": 1,
+              "p50": 11.488511488511488,
+              "p95": 11.488511488511488,
+              "max": 11.488511488511488
+            },
+            "uplink_mbit_s": null,
+            "near_fd_limit": false,
+            "capacity_reference": {
+              "disk_mib_s": 500,
+              "disk_iops": 6000,
+              "uplink_mbit_s": 0
+            },
+            "host_oom_kills": 0,
+            "vm_cgroup_oom_kills": 0,
+            "min_mem_available_mib": 380819.58984375,
+            "min_disk_available_mib": 4102058.30859375,
+            "sustained_memory_full": false,
+            "sustained_io_full": false
+          },
+          "hold": {
+            "samples": 11,
+            "max_gap_ms": 2003,
+            "memory_full_pct": {
+              "n": 10,
+              "p50": 0,
+              "p95": 0,
+              "max": 0
+            },
+            "io_full_pct": {
+              "n": 10,
+              "p50": 0,
+              "p95": 1.0711788211788211,
+              "max": 1.0711788211788211
+            },
+            "cpu_some_pct": {
+              "n": 10,
+              "p50": 0.0034965034965034965,
+              "p95": 0.024575424575424575,
+              "max": 0.024575424575424575
+            },
+            "cpu_work_pct": {
+              "n": 10,
+              "p50": 0.015609553046464436,
+              "p95": 0.015610365282547611,
+              "max": 0.015610365282547611
+            },
+            "cpu_steal_pct": {
+              "n": 10,
+              "p50": 0,
+              "p95": 0,
+              "max": 0
+            },
+            "disk_mib_s": {
+              "n": 10,
+              "p50": 0,
+              "p95": 0.14836331834082958,
+              "max": 0.14836331834082958
+            },
+            "disk_iops": {
+              "n": 10,
+              "p50": 0,
+              "p95": 11.994002998500749,
+              "max": 11.994002998500749
+            },
+            "uplink_mbit_s": null,
+            "near_fd_limit": false,
+            "capacity_reference": {
+              "disk_mib_s": 500,
+              "disk_iops": 6000,
+              "uplink_mbit_s": 0
+            },
+            "host_oom_kills": 0,
+            "vm_cgroup_oom_kills": 0,
+            "min_mem_available_mib": 380832.796875,
+            "min_disk_available_mib": 4102058.33203125,
+            "sustained_memory_full": false,
+            "sustained_io_full": false
+          }
+        },
+        "vms_seen_at_create": 2,
+        "live_hold_samples": 11,
+        "host_memory_mib": 386535.53515625,
+        "memory_footprint": {
+          "per_vm_rss_mib": {
+            "n": 2,
+            "p50": 97.3984375,
+            "p95": 97.44140625,
+            "max": 97.44140625
+          },
+          "total_rss_mib": 194.83984375,
+          "total_anon_rss_mib": 20.42578125,
+          "cgroup_increment_mib": 25.2578125,
+          "host_mem_available_drop_mib": -49.9765625,
+          "nominal_guest_mib": 512
+        }
+      },
+      "metrics": {
+        "create": {
+          "n": 2,
+          "p50": 53.1307299999753,
+          "p95": 56.08054599998286,
+          "max": 56.08054599998286
+        },
+        "exec": {
+          "n": 8,
+          "p50": 6.4110770000261255,
+          "p95": 7.4343579999986105,
+          "max": 7.4343579999986105
+        }
+      },
+      "ratio": 0.020833333333333332,
+      "evidence": [],
+      "reasons": []
+    },
+    {
+      "label": "density-2-attempt-2",
+      "count": 2,
+      "vms": [
+        {
+          "slot": 0,
+          "metrics": {
+            "create": [
+              56.958462000009604
+            ],
+            "exec": [
+              6.200660999980755,
+              6.51569999998901,
+              5.65360600000713,
+              6.822955000039656,
+              6.513202999951318
+            ]
+          },
+          "id": "vm-bf2ee415c89472ac"
+        },
+        {
+          "slot": 1,
+          "metrics": {
+            "create": [
+              53.48581700003706
+            ],
+            "exec": [
+              6.185742000001483,
+              6.57653299998492,
+              6.323005999962334,
+              6.195693999994546,
+              5.3662359999725595
+            ]
+          },
+          "id": "vm-873e2cbee9518559"
+        }
+      ],
+      "windows": {
+        "create": [
+          152,
+          153
+        ],
+        "setup": [
+          153,
+          154
+        ],
+        "hold": [
+          154,
+          164
+        ]
+      },
+      "host_vmm_ids": [
+        "vm-873e2cbee9518559",
+        "vm-bf2ee415c89472ac"
+      ],
+      "host": {
+        "phases": {
+          "create": {
+            "samples": 2,
+            "max_gap_ms": 2002,
+            "memory_full_pct": {
+              "n": 1,
+              "p50": 0,
+              "p95": 0,
+              "max": 0
+            },
+            "io_full_pct": {
+              "n": 1,
+              "p50": 5.331968031968032,
+              "p95": 5.331968031968032,
+              "max": 5.331968031968032
+            },
+            "cpu_some_pct": {
+              "n": 1,
+              "p50": 0.031518481518481516,
+              "p95": 0.031518481518481516,
+              "max": 0.031518481518481516
+            },
+            "cpu_work_pct": {
+              "n": 1,
+              "p50": 0.05724396336386345,
+              "p95": 0.05724396336386345,
+              "max": 0.05724396336386345
+            },
+            "cpu_steal_pct": {
+              "n": 1,
+              "p50": 0,
+              "p95": 0,
+              "max": 0
+            },
+            "disk_mib_s": {
+              "n": 1,
+              "p50": 36.57475337162837,
+              "p95": 36.57475337162837,
+              "max": 36.57475337162837
+            },
+            "disk_iops": {
+              "n": 1,
+              "p50": 334.6653346653347,
+              "p95": 334.6653346653347,
+              "max": 334.6653346653347
+            },
+            "uplink_mbit_s": null,
+            "near_fd_limit": false,
+            "capacity_reference": {
+              "disk_mib_s": 500,
+              "disk_iops": 6000,
+              "uplink_mbit_s": 0
+            },
+            "host_oom_kills": 0,
+            "vm_cgroup_oom_kills": 0,
+            "min_mem_available_mib": 380788.71484375,
+            "min_disk_available_mib": 4102058.90625,
+            "sustained_memory_full": false,
+            "sustained_io_full": false
+          },
+          "setup": {
+            "samples": 2,
+            "max_gap_ms": 2002,
+            "memory_full_pct": {
+              "n": 1,
+              "p50": 0,
+              "p95": 0,
+              "max": 0
+            },
+            "io_full_pct": {
+              "n": 1,
+              "p50": 0.04250749250749251,
+              "p95": 0.04250749250749251,
+              "max": 0.04250749250749251
+            },
+            "cpu_some_pct": {
+              "n": 1,
+              "p50": 0.04170829170829171,
+              "p95": 0.04170829170829171,
+              "max": 0.04170829170829171
+            },
+            "cpu_work_pct": {
+              "n": 1,
+              "p50": 0.020814903470885153,
+              "p95": 0.020814903470885153,
+              "max": 0.020814903470885153
+            },
+            "cpu_steal_pct": {
+              "n": 1,
+              "p50": 0,
+              "p95": 0,
+              "max": 0
+            },
+            "disk_mib_s": {
+              "n": 1,
+              "p50": 0.15414273226773226,
+              "p95": 0.15414273226773226,
+              "max": 0.15414273226773226
+            },
+            "disk_iops": {
+              "n": 1,
+              "p50": 11.488511488511488,
+              "p95": 11.488511488511488,
+              "max": 11.488511488511488
+            },
+            "uplink_mbit_s": null,
+            "near_fd_limit": false,
+            "capacity_reference": {
+              "disk_mib_s": 500,
+              "disk_iops": 6000,
+              "uplink_mbit_s": 0
+            },
+            "host_oom_kills": 0,
+            "vm_cgroup_oom_kills": 0,
+            "min_mem_available_mib": 380798.78515625,
+            "min_disk_available_mib": 4102058.90625,
+            "sustained_memory_full": false,
+            "sustained_io_full": false
+          },
+          "hold": {
+            "samples": 11,
+            "max_gap_ms": 2002,
+            "memory_full_pct": {
+              "n": 10,
+              "p50": 0,
+              "p95": 0,
+              "max": 0
+            },
+            "io_full_pct": {
+              "n": 10,
+              "p50": 0,
+              "p95": 1.1191308691308692,
+              "max": 1.1191308691308692
+            },
+            "cpu_some_pct": {
+              "n": 10,
+              "p50": 0.0032967032967032967,
+              "p95": 0.039460539460539464,
+              "max": 0.039460539460539464
+            },
+            "cpu_work_pct": {
+              "n": 10,
+              "p50": 0.015609553046464436,
+              "p95": 0.015611177603163865,
+              "max": 0.015611177603163865
+            },
+            "cpu_steal_pct": {
+              "n": 10,
+              "p50": 0,
+              "p95": 0,
+              "max": 0
+            },
+            "disk_mib_s": {
+              "n": 10,
+              "p50": 0,
+              "p95": 0.1638986013986014,
+              "max": 0.1638986013986014
+            },
+            "disk_iops": {
+              "n": 10,
+              "p50": 0,
+              "p95": 13.986013986013987,
+              "max": 13.986013986013987
+            },
+            "uplink_mbit_s": null,
+            "near_fd_limit": false,
+            "capacity_reference": {
+              "disk_mib_s": 500,
+              "disk_iops": 6000,
+              "uplink_mbit_s": 0
+            },
+            "host_oom_kills": 0,
+            "vm_cgroup_oom_kills": 0,
+            "min_mem_available_mib": 380811.28125,
+            "min_disk_available_mib": 4102058.9296875,
+            "sustained_memory_full": false,
+            "sustained_io_full": false
+          }
+        },
+        "vms_seen_at_create": 2,
+        "live_hold_samples": 11,
+        "host_memory_mib": 386535.53515625,
+        "memory_footprint": {
+          "per_vm_rss_mib": {
+            "n": 2,
+            "p50": 97.3984375,
+            "p95": 97.40234375,
+            "max": 97.40234375
+          },
+          "total_rss_mib": 194.80078125,
+          "total_anon_rss_mib": 20.3359375,
+          "cgroup_increment_mib": 24.1328125,
+          "host_mem_available_drop_mib": -104.125,
+          "nominal_guest_mib": 512
+        }
+      },
+      "metrics": {
+        "create": {
+          "n": 2,
+          "p50": 53.48581700003706,
+          "p95": 56.958462000009604,
+          "max": 56.958462000009604
+        },
+        "exec": {
+          "n": 8,
+          "p50": 6.200660999980755,
+          "p95": 6.822955000039656,
+          "max": 6.822955000039656
+        }
+      },
+      "ratio": 0.020833333333333332,
+      "evidence": [],
+      "reasons": []
+    }
+  ],
+  "capacity_reference": {
+    "disk_mib_s": 500,
+    "disk_iops": 6000,
+    "uplink_mbit_s": 0
+  },
+  "hold_ms": 20000,
+  "large_diagnostics": false,
+  "host": {
+    "host": "m7i.metal-24xl-us-east-2c",
+    "kernel": "7.0.0-1021-aws",
+    "cpu": {
+      "logical": 96,
+      "physical": 48,
+      "lscpu": "Architecture:                            x86_64\nCPU op-mode(s):                          32-bit, 64-bit\nAddress sizes:                           46 bits physical, 57 bits virtual\nByte Order:                              Little Endian\nCPU(s):                                  96\nOn-line CPU(s) list:                     0-95\nVendor ID:                               GenuineIntel\nModel name:                              Intel(R) Xeon(R) Platinum 8488C\nBIOS Model name:                           CPU @ 0.0GHz\nBIOS CPU family:                         0\nCPU family:                              6\nModel:                                   143\nThread(s) per core:                      2\nCore(s) per socket:                      48\nSocket(s):                               1\nStepping:                                8\nCPU(s) scaling MHz:                      27%\nCPU max MHz:                             3800.0000\nCPU min MHz:                             800.0000\nBogoMIPS:                                4800.00\nFlags:                                   fpu vme de pse tsc msr pae mce cx8 apic sep mtrr pge mca cmov pat pse36 clflush dts acpi mmx fxsr sse sse2 ss ht tm pbe syscall nx pdpe1gb rdtscp lm constant_tsc art arch_perfmon pebs bts rep_good nopl xtopology nonstop_tsc cpuid aperfmperf tsc_known_freq pni pclmulqdq dtes64 monitor ds_cpl vmx smx est tm2 ssse3 sdbg fma cx16 xtpr pdcm pcid dca sse4_1 sse4_2 x2apic movbe popcnt tsc_deadline_timer aes xsave avx f16c rdrand lahf_lm abm 3dnowprefetch cpuid_fault epb cat_l3 cat_l2 cdp_l3 intel_ppin cdp_l2 ssbd mba ibrs ibpb stibp ibrs_enhanced tpr_shadow flexpriority ept vpid ept_ad fsgsbase tsc_adjust bmi1 avx2 smep bmi2 erms invpcid cqm rdt_a avx512f avx512dq rdseed adx smap avx512ifma clflushopt clwb intel_pt avx512cd sha_ni avx512bw avx512vl xsaveopt xsavec xgetbv1 xsaves cqm_llc cqm_occup_llc cqm_mbm_total cqm_mbm_local split_lock_detect user_shstk avx_vnni avx512_bf16 wbnoinvd dtherm ida arat pln pts hwp hwp_act_window hwp_epp hwp_pkg_req hfi vnmi avx512vbmi umip pku ospke waitpkg avx512_vbmi2 gfni vaes vpclmulqdq avx512_vnni avx512_bitalg tme avx512_vpopcntdq la57 rdpid bus_lock_detect cldemote movdiri movdir64b enqcmd fsrm md_clear serialize tsxldtrk pconfig arch_lbr ibt amx_bf16 avx512_fp16 amx_tile amx_int8 flush_l1d arch_capabilities\nVirtualization:                          VT-x\nL1d cache:                               2.3 MiB (48 instances)\nL1i cache:                               1.5 MiB (48 instances)\nL2 cache:                                96 MiB (48 instances)\nL3 cache:                                105 MiB (1 instance)\nNUMA node(s):                            1\nNUMA node0 CPU(s):                       0-95\nVulnerability Gather data sampling:      Not affected\nVulnerability Ghostwrite:                Not affected\nVulnerability Indirect target selection: Not affected\nVulnerability Itlb multihit:             Not affected\nVulnerability L1tf:                      Not affected\nVulnerability Mds:                       Not affected\nVulnerability Meltdown:                  Not affected\nVulnerability Mmio stale data:           Not affected\nVulnerability Old microcode:             Not affected\nVulnerability Reg file data sampling:    Not affected\nVulnerability Retbleed:                  Not affected\nVulnerability Spec rstack overflow:      Not affected\nVulnerability Spec store bypass:         Mitigation; Speculative Store Bypass disabled via prctl\nVulnerability Spectre v1:                Mitigation; usercopy/swapgs barriers and __user pointer sanitization\nVulnerability Spectre v2:                Mitigation; Enhanced / Automatic IBRS; IBPB conditional; PBRSB-eIBRS SW sequence; BHI BHI_DIS_S\nVulnerability Srbds:                     Not affected\nVulnerability Tsa:                       Not affected\nVulnerability Tsx async abort:           Not affected\nVulnerability Vmscape:                   Mitigation; IBPB before exit to userspace"
+    },
+    "services": {
+      "paperplanes-node": {
+        "pid": 53141,
+        "flags": {
+          "--sandbox-dir": "/var/lib/paperplanes-sandboxes",
+          "--memory-reserve-mib": "2048",
+          "--disk-reserve-mib": "1024",
+          "--profiles-dir": "/etc/paperplanes/profiles",
+          "--network-pool-size": "256"
+        },
+        "sha256": "f6b3e151966e0832681770f73912d4b529f9cb5a89d4e431493f4b1c991b90e7",
+        "disk_env": {}
+      },
+      "paperplanes-server": {
+        "pid": 56515,
+        "flags": {
+          "--database": "/var/lib/paperplanes/server/density-1796521388143827693.sqlite3",
+          "--profiles-dir": "/etc/paperplanes/profiles",
+          "--max-sandboxes": "1024"
+        },
+        "sha256": "f6b3e151966e0832681770f73912d4b529f9cb5a89d4e431493f4b1c991b90e7",
+        "disk_env": {}
+      }
+    },
+    "profile": {
+      "schema_version": "v0",
+      "id": "agent-min-256",
+      "resources": {
+        "vcpu": 1,
+        "memory_mb": 256,
+        "disk_mb": 4096,
+        "shm_mb": 16
+      },
+      "guest": {
+        "image_ref": "agent-rootfs",
+        "kernel_ref": "linux-x86_64",
+        "kernel_args": []
+      },
+      "start": {
+        "mode": "warm",
+        "warmup": [
+          [
+            "node",
+            "-v"
+          ]
+        ],
+        "pool_size": 32
+      },
+      "lifecycle": {
+        "mode": "delete"
+      },
+      "admission": {
+        "max_per_node": 1024
+      },
+      "readiness": [
+        {
+          "kind": "guest_agent",
+          "timeout_ms": 15000
+        }
+      ],
+      "egress": {
+        "mode": "deny_by_default",
+        "allowlist": []
+      }
+    },
+    "mount": "/dev/nvme0n1 xfs    rw,relatime,inode64,logbufs=8,logbsize=32k,noquota",
+    "block_major_minor": "259:0",
+    "interval_s": 2,
+    "service_fd_limits": {
+      "paperplanes-node": "524288",
+      "paperplanes-server": "524288"
+    }
+  },
+  "operator_capacity": {
+    "host_logical_cpus": 96,
+    "cpu_oversubscription": 8,
+    "committed_vcpus": 32,
+    "vcpu_limit": 768,
+    "host_memory_mib": 386535,
+    "available_memory_mib": 380110,
+    "memory_reserve_mib": 2048,
+    "memory_oversubscription": 8,
+    "committed_memory_mib": 29184,
+    "memory_limit_mib": 1092274,
+    "disk_swap_mib": 786431,
+    "free_disk_swap_mib": 786431,
+    "memory_full_pressure": false
+  },
+  "admission_limit": {
+    "server": 1024,
+    "profile": 1024,
+    "effective": 1024
+  },
+  "cpu_ratio_denominator": "logical",
+  "counts": [
+    2
+  ],
+  "baseline": {
+    "create": {
+      "n": 20,
+      "p50": 53.3619840000174,
+      "p95": 57.21573699999999,
+      "max": 58.37728000000061
+    },
+    "exec": {
+      "n": 20,
+      "p50": 6.497712999989744,
+      "p95": 8.11416200000167,
+      "max": 8.169685999999274
+    }
+  },
+  "knee": {
+    "last_pass": 2,
+    "first_fail": null,
+    "evidence": [],
+    "passing_attempts": 2,
+    "failing_attempts": 0
+  },
+  "overcommit": [
+    {
+      "cap": 1,
+      "target": 96,
+      "status": "target untested",
+      "last_pass": 2
+    },
+    {
+      "cap": 2,
+      "target": 192,
+      "status": "target untested",
+      "last_pass": 2
+    },
+    {
+      "cap": 4,
+      "target": 384,
+      "status": "target untested",
+      "last_pass": 2
+    },
+    {
+      "cap": 8,
+      "target": 768,
+      "status": "target untested",
+      "last_pass": 2
+    }
+  ],
+  "completed_at": "2026-12-06T01:49:12.558Z",
+  "source_report_sha256": "e569448ea47db54b9c4172ada72c121deef297e4ff02cfcdaa4b22c6fa403880"
+}
