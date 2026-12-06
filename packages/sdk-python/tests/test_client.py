@@ -1,0 +1,213 @@
+import base64
+import json
+import unittest
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from queue import Queue
+from threading import Thread
+from time import time
+from unittest.mock import call, patch
+
+from paperplanes import CreateRecoveryError, DpopKey, PaperplanesClient, PaperplanesError
+from paperplanes._protocol import Credential
+
+
+SANDBOX_ID = "8ae687e8-8c99-4df7-8a50-0ec5a5362dc0"
+SANDBOX_PATH = f"/v1/sandboxes/{SANDBOX_ID}"
+OPERATION_ID = "op_migration-test"
+OPERATION_PATH = f"/v1/operations/{OPERATION_ID}"
+CREATE_PATH = "/v1/sandboxes"
+ORIGIN = "https://runtime.example.invalid"
+
+
+@dataclass
+class Reply:
+    status: int | None
+    body: dict = field(default_factory=dict)
+    headers: dict = field(default_factory=dict)
+
+
+class StubHandler(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def handle_request(self):
+        body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+        self.server.received.append((self.command, self.path, self.headers, body))
+        if self.server.replies.empty():
+            self.send_error(500, "Unexpected request")
+            return
+        reply = self.server.replies.get_nowait()
+        if reply.status is None:
+            self.close_connection = True
+            return
+        content = json.dumps(reply.body).encode()
+        self.send_response(reply.status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(content)))
+        for name, value in reply.headers.items():
+            self.send_header(name, value)
+        self.end_headers()
+        self.wfile.write(content)
+
+    do_GET = do_PATCH = do_POST = handle_request
+
+
+def error_reply(status, code):
+    return Reply(status, {"error": {"code": code, "message": "Untrusted server diagnostics"}})
+
+
+def pending(retry_after):
+    return Reply(202, {"id": OPERATION_ID, "state": "pending"},
+                 {"Location": OPERATION_PATH, "Retry-After": retry_after})
+
+
+def succeeded():
+    return Reply(200, {"id": OPERATION_ID, "state": "succeeded", "resource_id": SANDBOX_ID})
+
+
+def jwt_payload(token):
+    payload = token.split(".")[1]
+    return json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
+
+
+def credential(thumbprint, expires, fractional=0):
+    claims = {"sub": SANDBOX_ID, "exp": expires, "cnf": {"jkt": thumbprint}, "grant_id": "stub-grant"}
+    payload = base64.urlsafe_b64encode(json.dumps(claims).encode()).rstrip(b"=").decode()
+    return {
+        "token_type": "DPoP", "access_token": f"stub.{payload}.stub", "origin": ORIGIN,
+        "expires_at": datetime.fromtimestamp(expires + fractional, timezone.utc).isoformat(),
+    }
+
+
+class ClientTest(unittest.TestCase):
+    def setUp(self):
+        server = ThreadingHTTPServer(("127.0.0.1", 0), StubHandler)
+        server.replies = Queue()
+        server.received = []
+        thread = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
+        thread.start()
+        self.addCleanup(thread.join)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        self.server = server
+        self.client = self.new_client()
+
+    def new_client(self, **settings):
+        return PaperplanesClient(api_key="pp_live_fixture.key.secret", allow_insecure_loopback=True,
+                                 base_url=f"http://127.0.0.1:{self.server.server_port}/v1", **settings)
+
+    def queue(self, *replies):
+        for reply in replies:
+            self.server.replies.put(reply)
+
+    def requests(self):
+        return [(method, path) for method, path, _, _ in self.server.received]
+
+    def test_revision_mismatch_surfaces_stale_etag_without_retry(self):
+        self.queue(error_reply(409, "revision_mismatch"))
+        with self.assertRaises(PaperplanesError) as raised:
+            self.client.patch_sandbox(SANDBOX_ID, {"expires_at": "2029-01-01T00:00:00Z"}, etag='"8"')
+        self.assertEqual((raised.exception.code, raised.exception.status), ("revision_mismatch", 409))
+        self.assertEqual(self.requests(), [("PATCH", SANDBOX_PATH)])
+        self.assertEqual(self.server.received[0][2]["If-Match"], '"8"')
+
+    def test_typed_http_errors_do_not_retry(self):
+        for status, code in ((400, "invalid_cursor"), (429, "rate_limited"), (503, "service_unavailable")):
+            with self.subTest(code=code):
+                self.server.received.clear()
+                self.queue(error_reply(status, code))
+                with self.assertRaises(PaperplanesError) as raised:
+                    self.client.get_sandbox(SANDBOX_ID)
+                self.assertEqual((raised.exception.code, raised.exception.status), (code, status))
+                self.assertNotIn("Untrusted server diagnostics", str(raised.exception))
+                self.assertEqual(self.requests(), [("GET", SANDBOX_PATH)])
+
+    def test_capacity_exhausted_create_can_be_explicitly_replayed(self):
+        self.queue(error_reply(503, "capacity_exhausted"), Reply(201, {"id": SANDBOX_ID}, {"ETag": '"1"'}))
+        with self.assertRaises(CreateRecoveryError) as raised:
+            self.client.create_sandbox({"profile_id": "agent"}, idempotency_key="replay/capacity+1")
+        failure = raised.exception
+        self.assertEqual((failure.code, failure.status), ("capacity_exhausted", 503))
+        self.assertIsNone(failure.handle.operation_id)
+        self.assertEqual(self.requests(), [("POST", CREATE_PATH)])
+        self.assertEqual(self.client.resume_create(failure.handle).sandbox["id"], SANDBOX_ID)
+        self.assertEqual(self.requests(), [("POST", CREATE_PATH), ("POST", CREATE_PATH)])
+        for _, _, headers, body in self.server.received:
+            self.assertEqual(headers["Idempotency-Key"], "replay/capacity+1")
+            self.assertEqual(body, failure.handle.body)
+
+    def test_polling_honors_retry_after_on_each_pending_response(self):
+        self.queue(pending("12"), Reply(200, {"id": OPERATION_ID, "state": "pending"}, {"Retry-After": "23"}),
+                   Reply(200, {"id": OPERATION_ID, "state": "reconciling"}, {"Retry-After": "0"}),
+                   Reply(200, {"id": OPERATION_ID, "state": "pending"}, {"Retry-After": "invalid"}),
+                   succeeded(), Reply(200, {"id": SANDBOX_ID}, {"ETag": '"2"'}))
+        with patch("paperplanes.client.time.sleep") as sleep:
+            updated = self.client.patch_sandbox(SANDBOX_ID, {"metadata": {}}, etag='"1"')
+        self.assertEqual(updated.etag, '"2"')
+        self.assertEqual(sleep.call_args_list, [call(12), call(23), call(1)])
+        self.assertEqual(self.requests(), [("PATCH", SANDBOX_PATH), *[("GET", OPERATION_PATH)] * 4,
+                                           ("GET", SANDBOX_PATH)])
+
+    def test_retry_after_beyond_deadline_fails_without_early_poll(self):
+        self.queue(pending("9" * 5000))
+        with patch("paperplanes.client.time.sleep") as sleep, self.assertRaises(PaperplanesError) as raised:
+            self.new_client(timeout_seconds=3).patch_sandbox(SANDBOX_ID, {"metadata": {}}, etag='"1"')
+        self.assertEqual(raised.exception.code, "deadline_exceeded")
+        sleep.assert_not_called()
+        self.assertEqual(self.requests(), [("PATCH", SANDBOX_PATH)])
+
+    def test_create_retries_once_with_same_body_and_idempotency_key(self):
+        self.queue(Reply(None), Reply(201, {"id": SANDBOX_ID}, {"ETag": '"1"'}))
+        key = "!" + "/+?~" * 31 + "@@@"
+        self.assertEqual(len(key), 128)
+        result = self.client.create_sandbox({"profile_id": "agent"}, idempotency_key=key)
+        self.assertEqual(result.sandbox["id"], SANDBOX_ID)
+        self.assertEqual(self.requests(), [("POST", CREATE_PATH), ("POST", CREATE_PATH)])
+        for _, _, headers, body in self.server.received:
+            self.assertEqual(headers["Idempotency-Key"], key)
+            self.assertEqual(body, b'{"profile_id":"agent"}')
+
+    def test_second_connection_failure_returns_recovery_handle(self):
+        self.queue(Reply(None), Reply(None))
+        with self.assertRaises(CreateRecoveryError) as raised:
+            self.client.create_sandbox({"profile_id": "agent"})
+        self.assertEqual(raised.exception.transport, "connection")
+        self.assertEqual(self.requests(), [("POST", CREATE_PATH), ("POST", CREATE_PATH)])
+        self.assertEqual(raised.exception.handle.idempotency_key, self.server.received[0][2]["Idempotency-Key"])
+
+    def test_pending_create_replay_polls_first_and_keeps_original_signer(self):
+        self.queue(pending("0"), error_reply(503, "service_unavailable"))
+        client = self.new_client(runtime_origins={ORIGIN: None})
+        with self.assertRaises(CreateRecoveryError) as raised:
+            client.create_sandbox({"profile_id": "agent", "access": {"operations": ["exec"]}})
+        handle = raised.exception.handle
+        self.assertEqual(raised.exception.code, "service_unavailable")
+        self.assertEqual(handle.operation_id, OPERATION_ID)
+
+        token = credential(handle.key.thumbprint, int(time()) + 120)
+        self.queue(succeeded(), Reply(201, {"id": SANDBOX_ID, "data_origin": ORIGIN, "data": token}, {"ETag": '"1"'}))
+        result = client.resume_create(handle)
+        self.assertEqual(result.runtime.binding.key.thumbprint, handle.key.thumbprint)
+        self.assertEqual(self.requests(), [("POST", CREATE_PATH), ("GET", OPERATION_PATH), ("GET", OPERATION_PATH),
+                                           ("POST", CREATE_PATH)])
+        first, replay = self.server.received[0], self.server.received[-1]
+        self.assertEqual(first[3], replay[3])
+        self.assertEqual(first[2]["Idempotency-Key"], replay[2]["Idempotency-Key"])
+        first_proof, replay_proof = first[2]["DPoP"], replay[2]["DPoP"]
+        self.assertEqual(first_proof.split(".")[0], replay_proof.split(".")[0])
+        self.assertNotEqual(jwt_payload(first_proof)["jti"], jwt_payload(replay_proof)["jti"])
+
+    def test_idempotency_key_rejects_non_printable_and_oversized_values(self):
+        for key in ("", "bad key", "value\n", "é", "x" * 129):
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, "Invalid idempotency key"):
+                self.client.prepare_create({"profile_id": "agent"}, idempotency_key=key)
+        self.assertEqual(self.requests(), [])
+
+    def test_credential_compares_expiration_in_integer_seconds(self):
+        key = DpopKey.generate()
+        expires = int(time()) + 120
+        self.assertEqual(Credential.parse(credential(key.thumbprint, expires, 0.25), SANDBOX_ID, key).expires, expires)
+        with self.assertRaises(PaperplanesError):
+            Credential.parse(credential(key.thumbprint, expires, 1.25), SANDBOX_ID, key)

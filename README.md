@@ -40,6 +40,9 @@ desktop, and CI examples remain declarative in this release.
 For sandboxes on a Paperplanes-enrolled host, use the
 [TypeScript SDK quickstart](packages/sdk/README.md). It covers account keys,
 E2B and Daytona migration, direct runtime access, and the ComputeSDK provider.
+The [Python SDK quickstart](packages/sdk-python/README.md) covers the same
+hosted migration operations. See the [migration guide](docs/migration.md)
+for workload validation, cutover and rollback.
 
 ## Architecture
 

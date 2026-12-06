@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "paperplanes-sdk"
+version = "0.1.0"
+description = "Python client for the Paperplanes hosted sandbox API"
+readme = "README.md"
+requires-python = ">=3.10"
+license = "Apache-2.0"
+dependencies = ["cryptography>=44,<48"]
+
+[project.urls]
+Repository = "https://github.com/Lasdw6/Paperplanes"
+
+[tool.setuptools.packages.find]
+where = ["src"]

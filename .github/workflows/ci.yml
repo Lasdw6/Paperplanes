@@ -21,6 +21,17 @@ jobs:
           node-version: 24.23.0
       - run: npm ci --ignore-scripts
       - run: npm test
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install hosted Python SDK
+        working-directory: .
+        run: python -m pip install ./packages/sdk-python jsonschema==4.26.0
+      - name: Test hosted Python SDK and migration schema
+        working-directory: .
+        run: |
+          python -B -m unittest discover -s packages/sdk-python/tests
+          python -B contracts/sdk-migration/v1/validate.py
       - name: Test hosted Node SDK
         working-directory: packages/sdk
         run: |

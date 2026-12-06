@@ -1,0 +1,74 @@
+# Paperplanes Python SDK
+
+Install the Python 3.10+ package from this checkout.
+
+```sh
+python -m pip install ./packages/sdk-python
+```
+
+Use a Paperplanes account key with create, read, update, and the requested
+data scopes. Pin the HTTPS origin from your enrollment. For a private runtime,
+run the client from a network that reaches it and pass the customer CA bundle
+as the origin's value. Use `None` for the operating system's trust store.
+
+```python
+import os
+from datetime import datetime, timedelta
+
+from paperplanes import PaperplanesClient
+
+client = PaperplanesClient(
+    api_key=os.environ["PAPERPLANES_API_KEY"],
+    runtime_origins={"https://sandboxes.example.com": None},
+)
+cleanup = PaperplanesClient(api_key=os.environ["PAPERPLANES_DELETE_KEY"])
+created = client.create_sandbox({
+    "profile_id": "agent",
+    "timeout_seconds": 60,
+    "access": {"operations": ["exec", "files:read", "files:write"]},
+})
+
+try:
+    runtime = created.runtime
+    assert runtime is not None
+    result = runtime.exec(["/bin/sh", "-c", "printf hello"], timeout_ms=5000)
+    assert result["exit_code"] == 0
+    runtime.upload_file("/tmp/hello.txt", b"hello")
+    assert runtime.download_file("/tmp/hello.txt") == b"hello"
+
+    expiry = datetime.fromisoformat(created.sandbox["expires_at"].replace("Z", "+00:00"))
+    later = (expiry + timedelta(seconds=30)).isoformat().replace("+00:00", "Z")
+    created_version = client.patch_sandbox(created.sandbox["id"], {"expires_at": later}, etag=created.etag)
+finally:
+    # Explicit customer cleanup with a delete-scoped account key.
+    cleanup.delete_sandbox(created.sandbox["id"])
+```
+
+Commands return buffered standard output, standard error and the guest exit
+code. The guest command timeout is in milliseconds and is capped at five
+minutes. File transfers take absolute guest paths and bytes up to 1 MiB. Hosted
+port previews are report-only in the migration contract.
+
+If `create_sandbox` raises `CreateRecoveryError`, keep its `handle` and use
+`resume_create(handle)` on the same account and control endpoint within the
+24-hour replay window. Keep the handle and DPoP key in a credential store if
+you need recovery across processes. An ambiguous outcome may already have
+created a sandbox. Check the existing operation or sandbox before starting a
+new logical create. `PaperplanesError.code` and `.status` provide bounded
+diagnostics. On `revision_mismatch`, read the current lease and strong ETag
+before deciding whether to retry the change.
+
+The SDK retries a create POST once after a connection failure, reusing its
+idempotency key, body and signer. Operation polling honors numeric `Retry-After`
+seconds with the TypeScript SDK's 2,147,483,647 ms timer cap. A missing or
+invalid value waits one second. If the wait would reach the operation deadline,
+the client raises `deadline_exceeded` without polling early.
+
+The client refreshes direct credentials against the runtime. To continue after
+a restart, restore the original `RuntimeBinding` and P-256 key from a credential
+store and pass the binding to `client.open_runtime(binding)`. This renews
+against the pinned runtime without a control-plane request. Both the original
+lease and local revocations apply.
+
+See the [migration guide](../../docs/migration.md) and
+[migration fixture contract](../../contracts/sdk-migration/v1/README.md).
