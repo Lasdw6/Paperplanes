@@ -58,7 +58,39 @@ Sandbox UUIDs in the published reports are replaced by truncated SHA-256
 labels with a `vm-` prefix. The reports use the host model and availability
 zone as the host label.
 
-The standing and 2 vCPU / 2 GiB sweeps are in progress.
+## Standing density at minimum size
+
+Both 128 MiB tiers use 1 vCPU, a 4 GiB writable disk and 8× CPU and memory
+policies. The runner creates in batches of 64 and holds each assembled cohort
+for five minutes. Every guest completes a file round trip, then answers a
+health exec on a staggered five-second schedule. The light tier also launches
+Node with a 16 MiB heap limit to verify the file in each cycle. Passing
+requires successful operations and guest survival. The report retains the
+latencies without applying the standard-tier latency thresholds.
+
+The inherited-limit idle control sustained **118 sandboxes** in both
+five-minute holds. Both 119-guest attempts admitted 118 and returned HTTP 409
+for the last create. The node inherited a soft `RLIMIT_NOFILE` of 1,024. Its
+admission budget subtracts startup descriptors and a 64-descriptor cleanup
+reserve, then budgets eight descriptors per VM. The descriptor budget
+accounted for the admission boundary while the holds recorded zero host and
+VM cgroup OOM kills and zero memory full PSI at p95. Compute cost at this
+occupancy was **$0.04100 per sandbox-hour**.
+[Control report](raw/min-idle-128/report.json.gz)
+· [Process limits](raw/min-idle-128/node-rlimits.txt)
+
+In the second 118-guest hold, create p50/p95 were 356.58/741.56 ms and health
+exec p50/p95 were 5.64/6.10 ms. Node create RPC p95 was 704.90 ms, including
+clone warmup at 226.71 ms p95. The node create worker wait was 0.05 ms p95.
+These phase distributions overlap and use separate percentiles.
+[Control phase timings](raw/min-idle-128/phase-timing.json.gz)
+
+The raised-limit rerun uses the same candidate binary and a systemd drop-in
+setting both descriptor limits to 65,536. The standalone installer and R1
+bootstrap now set that value. The field that identifies the binding resource
+in capacity errors was added after this candidate build.
+[Descriptor provisioning](https://github.com/Lasdw6/Paperplanes/pull/105)
+· [Capacity error detail](https://github.com/Lasdw6/Paperplanes/pull/106)
 
 ## Admission ceilings on the measured host
 
@@ -68,7 +100,7 @@ reserve. Each guest can back only its own RAM with swap. The monitor and
 drive-cache allowances still consume the physical budget.
 [First host sample](raw/viability-128/report.json)
 
-| Guest RAM | Total commitment per VM | Non-swappable commitment per VM | One-guest-per-vCPU bounds at 1× / 2× / 4× | 8× upper bound on m7i |
+| Guest RAM | Total commitment per VM | Non-swappable commitment per VM | Guest ceiling at 1× / 2× / 4× | 8× upper bound on m7i |
 | --- | ---: | ---: | ---: | ---: |
 | 128 MiB | 776 MiB | 648 MiB | 96 / 192 / 384 | 593 |
 | 256 MiB | 912 MiB | 656 MiB | 96 / 192 / 384 | 586 |
