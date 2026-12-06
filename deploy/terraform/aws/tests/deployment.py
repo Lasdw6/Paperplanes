@@ -2,6 +2,7 @@
 """Exercise scoped policy rendering and teardown guards without AWS."""
 import contextlib
 from copy import deepcopy
+import hashlib
 import io
 import json
 from pathlib import Path
@@ -17,6 +18,72 @@ import deployment as commands
 from private_zone import lookup
 from public_certificate import lookup as lookup_certificate
 from provisioning_policy import policies
+from required_actions import local_decision
+
+
+def check_contract(files):
+    example = json.loads((MODULE / "deployment-v1.example.json").read_text())
+    manifest = files / "guided.json"
+    manifest.write_text(json.dumps(example), encoding="utf-8")
+    with contextlib.redirect_stdout(io.StringIO()) as output:
+        commands.compile_manifest(SimpleNamespace(manifest=manifest))
+    assert json.loads(output.getvalue()) == example
+
+    for field, value in (
+        ("contract_version", 2),
+        ("host_count", 2),
+        ("aws_secret_access_key", "fixture-secret"),
+        ("state", {**example["deployment"]["state"], "key": "installations/other/terraform.tfstate"}),
+    ):
+        invalid = deepcopy(example)
+        invalid["deployment"][field] = value
+        manifest.write_text(json.dumps(invalid), encoding="utf-8")
+        try:
+            commands.compile_manifest(SimpleNamespace(manifest=manifest))
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"The compiler accepted invalid {field}.")
+
+    plan = files / "host.tfplan"
+    plan.write_bytes(b"fixture")
+    approved = hashlib.sha256(plan.read_bytes()).hexdigest()
+    with patch.object(commands, "terraform") as terraform_call:
+        try:
+            commands.apply_approved(SimpleNamespace(plan=plan, sha256="0" * 64, receipt=None))
+        except ValueError as error:
+            assert "approved SHA-256" in str(error)
+        else:
+            raise AssertionError("Invalid approval digest was accepted.")
+        terraform_call.assert_not_called()
+
+    deployment = example["deployment"]
+    terraform_plan = {
+        "complete": True,
+        "variables": {"deployment": {"value": deployment}},
+        "resource_changes": [{"mode": "managed", "change": {"actions": ["delete", "create"]}}],
+    }
+    with patch.object(commands, "terraform", return_value=json.dumps(terraform_plan)), \
+         patch.object(commands, "current_backend", return_value=commands.backend_config(deployment["state"])), \
+         patch.object(commands, "aws", return_value={"Account": deployment["account_id"]}), \
+         patch.object(commands.subprocess, "run") as apply_call:
+        try:
+            commands.apply_approved(SimpleNamespace(plan=plan, sha256=approved, receipt=None))
+        except ValueError as error:
+            assert "deletion or replacement" in str(error)
+        else:
+            raise AssertionError("A provisioning approval accepted a replacement.")
+        apply_call.assert_not_called()
+
+    terraform_plan["resource_changes"][0]["change"]["actions"] = ["create"]
+    with patch.object(commands, "terraform", return_value=json.dumps(terraform_plan)), \
+         patch.object(commands, "current_backend", return_value=commands.backend_config(deployment["state"])), \
+         patch.object(commands, "aws", return_value={"Account": deployment["account_id"]}), \
+         patch.object(commands.subprocess, "run") as apply_call, \
+         contextlib.redirect_stdout(io.StringIO()) as output:
+        commands.apply_approved(SimpleNamespace(plan=plan, sha256=approved, receipt=None))
+        assert apply_call.call_args.args[0][:2] == ["terraform", "apply"]
+        assert json.loads(output.getvalue())["applied"] is True
 
 
 def check_policy(deployment):
@@ -48,6 +115,137 @@ def check_policy(deployment):
     }
 
 
+def check_guided_policies(files):
+    example = json.loads((MODULE / "deployment-v1.example.json").read_text(encoding="utf-8"))
+    base = example["deployment"]
+    manifest = files / "guided-policy.json"
+    receipt = files / "guided-receipt.json"
+    hostname, region, account = base["endpoint"]["hostname"], base["region"], base["account_id"]
+    cert = f"arn:aws:acm:{region}:{account}:certificate/00000000-0000-0000-0000-000000000001"
+    owned_zone = "arn:aws:route53:::hostedzone/ZOWNED"
+    other_zone = "arn:aws:route53:::hostedzone/ZOTHER"
+    kms = f"arn:aws:kms:{region}:{account}:key/00000000-0000-0000-0000-000000000001"
+    vpc, subnet = "vpc-01234", "subnet-01234"
+    private = base["endpoint"]
+    public = {"mode": "public", "hostname": hostname, "public_zone_id": "ZPUBLIC"}
+    managed_acm = {**public, "certificate_mode": "acm-dns"}
+    supplied_acm = {**public, "certificate_mode": "acm-customer", "public_certificate_arn": cert}
+
+    def render(kind, ownership=None):
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            commands.provisioning_policy(SimpleNamespace(manifest=manifest, kind=kind, receipt=ownership))
+        return json.loads(output.getvalue())
+
+    configurations = [(private, False), (private, True), ({**private, "private_zone_id": "ZSHARED"}, True)]
+    configurations.extend((endpoint, existing) for endpoint in (managed_acm, supplied_acm) for existing in (False, True))
+    for endpoint, existing in configurations:
+        for purchase in ("on-demand", "spot"):
+            document = deepcopy(example)
+            deployment = document["deployment"]
+            deployment.update(endpoint=endpoint, purchase=purchase)
+            if purchase == "spot":
+                deployment["state"]["kms_key_id"] = kms
+            if endpoint["mode"] == "public":
+                deployment["availability_zones"].append(f"{region}b")
+            if existing:
+                del deployment["availability_zones"], deployment["vpc_cidr"]
+                deployment["existing_network"] = {"vpc_id": vpc, "host_subnet_id": subnet}
+                if endpoint["mode"] == "public":
+                    deployment["existing_network"]["public_subnet_ids"] = ["subnet-01235", "subnet-01236"]
+            manifest.write_text(json.dumps(document), encoding="utf-8")
+            with contextlib.redirect_stdout(io.StringIO()):
+                commands.compile_manifest(SimpleNamespace(manifest=manifest))
+            for kind in ("provisioner", "backend", "runtime_boundary"):
+                assert render(kind)["Statement"]
+            if endpoint["mode"] == "public":
+                assert render("public_endpoint")["Statement"]
+
+    def write_receipt(deployment, ids):
+        receipt.write_text(json.dumps({
+            "schema_version": 2, "name": deployment["name"], "region": region, "account_id": account,
+            "backend": commands.backend_config(deployment["state"]), "ids": ids,
+        }), encoding="utf-8")
+
+    manifest.write_text(json.dumps(example), encoding="utf-8")
+    initial = [render("provisioner")]
+    assert local_decision(initial, "route53:CreateHostedZone", "*", {"route53:VPCs": [f"VPCId={vpc},VPCRegion={region}"]})
+    assert not local_decision(initial, "route53:CreateHostedZone", "*", {})
+    assert not local_decision(initial, "route53:CreateHostedZone", "*", {"route53:VPCs": [f"VPCId={vpc},VPCRegion=us-west-1"]})
+    assert local_decision(initial, "ec2:CreateVpc", f"arn:aws:ec2:{region}:{account}:vpc/{vpc}",
+                          {f"aws:RequestTag/{commands.TAG}": [base["name"]]})
+    dns_context = {
+        "route53:ChangeResourceRecordSetsNormalizedRecordNames": [hostname],
+        "route53:ChangeResourceRecordSetsRecordTypes": ["A"],
+        "route53:ChangeResourceRecordSetsActions": ["CREATE"],
+    }
+    assert local_decision(initial, "route53:ChangeResourceRecordSets", owned_zone, dns_context)
+    dns_context["route53:ChangeResourceRecordSetsActions"] = ["DELETE"]
+    assert not local_decision(initial, "route53:ChangeResourceRecordSets", owned_zone, dns_context)
+    assert not local_decision(initial, "route53:DeleteHostedZone", owned_zone, {})
+    write_receipt(base, {"aws_route53_zone": ["ZOWNED"]})
+    teardown = [render("provisioner", receipt)]
+    assert local_decision(teardown, "route53:DeleteHostedZone", owned_zone, {})
+    assert not local_decision(teardown, "route53:DeleteHostedZone", other_zone, {})
+    assert local_decision(teardown, "route53:ChangeResourceRecordSets", owned_zone, dns_context)
+    assert not local_decision(teardown, "route53:ChangeResourceRecordSets", other_zone, dns_context)
+    dns_context["route53:ChangeResourceRecordSetsActions"] = ["UPSERT"]
+    assert not local_decision(teardown, "route53:ChangeResourceRecordSets", owned_zone, dns_context)
+    write_receipt(base, {})
+    assert not local_decision([render("provisioner", receipt)], "route53:DeleteHostedZone", owned_zone, {})
+
+    deployment = {**base, "endpoint": managed_acm, "availability_zones": [f"{region}a", f"{region}b"]}
+    manifest.write_text(json.dumps({"deployment": deployment}), encoding="utf-8")
+    initial = [render("public_endpoint")]
+    cert_tags = {
+        f"aws:RequestTag/{commands.TAG}": [base["name"]], "aws:RequestTag/Name": [base["name"]],
+        "aws:RequestTag/ppr.owner": [base["owner"]], "aws:TagKeys": [commands.TAG, "Name", "ppr.owner"],
+    }
+    request = {**cert_tags, "aws:RequestedRegion": [region], "acm:DomainNames": [hostname], "acm:ValidationMethod": ["DNS"]}
+    ownership = {f"aws:ResourceTag/{commands.TAG}": [base["name"]]}
+    assert local_decision(initial, "acm:RequestCertificate", "*", request)
+    assert not local_decision(initial, "acm:RequestCertificate", "*", {**request, "acm:DomainNames": [hostname, "unrelated.example.net"]})
+    assert not local_decision(initial, "acm:RequestCertificate", "*", {**request, "acm:CertificateAuthority": ["arn:example"]})
+    assert not local_decision(initial, "acm:RequestCertificate", "*", {**request, "acm:Export": ["ENABLED"]})
+    assert local_decision(initial, "acm:AddTagsToCertificate", cert, cert_tags)
+    assert not local_decision(initial, "acm:AddTagsToCertificate", cert, {**cert_tags, "aws:RequestTag/ppr.owner": ["somebody"]})
+    assert local_decision(initial, "acm:DescribeCertificate", cert, ownership)
+    assert not local_decision(initial, "acm:DeleteCertificate", cert, ownership)
+    write_receipt(deployment, {"aws_acm_certificate": [cert]})
+    teardown = [render("public_endpoint", receipt)]
+    assert local_decision(teardown, "acm:DeleteCertificate", cert, ownership)
+    assert not local_decision(teardown, "acm:DeleteCertificate", cert[:-1] + "2", ownership)
+    assert not local_decision(teardown, "acm:DeleteCertificate", cert, {})
+    assert local_decision(teardown, "acm:DescribeCertificate", cert, {})
+
+    bad_receipt = json.loads(receipt.read_text(encoding="utf-8"))
+    bad_receipt["account_id"] = "999999999999"
+    receipt.write_text(json.dumps(bad_receipt), encoding="utf-8")
+    try:
+        render("public_endpoint", receipt)
+    except ValueError as error:
+        assert "must match" in str(error)
+    else:
+        raise AssertionError("The renderer accepted a receipt from another AWS account.")
+
+    deployment["endpoint"] = supplied_acm
+    manifest.write_text(json.dumps({"deployment": deployment}), encoding="utf-8")
+    supplied = [render("public_endpoint")]
+    assert local_decision(supplied, "acm:DescribeCertificate", cert, {})
+    assert not local_decision(supplied, "acm:RequestCertificate", "*", request)
+    assert not local_decision(supplied, "acm:DeleteCertificate", cert, ownership)
+
+    write_receipt({**deployment, "state": {**deployment["state"], "kms_key_id": kms}}, {})
+    with patch.object(commands, "aws", return_value={"Account": account}), \
+         patch.object(commands, "aws_exists", return_value=False) as exists, \
+         contextlib.redirect_stdout(io.StringIO()) as output:
+        commands.verify_backend_removed(SimpleNamespace(receipt=receipt))
+        assert json.loads(output.getvalue()) == {
+            "deployment": base["name"], "empty": True, "remaining": [],
+            "customer_managed_kms_key_arn": kms,
+        }
+        assert [call.args[1] for call in exists.call_args_list] == ["s3api", "dynamodb"]
+
+
 def check_receipt(deployment, files):
     account, region, name = (deployment[key] for key in ("account_id", "region", "name"))
     deployed = {
@@ -73,11 +271,18 @@ def check_receipt(deployment, files):
         if service == "sts":
             return {"Account": account}
         if service == "resourcegroupstaggingapi":
-            return {"ResourceTagMappingList": []}
+            return {"ResourceTagMappingList": [
+                {"ResourceARN": f"arn:aws:ec2:{region}:{account}:volume/vol-stale"},
+                {"ResourceARN": f"arn:aws:ec2:{region}:{account}:spot-instances-request/sir-stale"},
+            ]}
         if service == "route53":
             return {"HostedZones": []}
         if operation == "describe-spot-instance-requests":
             return {"SpotInstanceRequests": []}
+        if operation == "describe-security-group-rules":
+            return {"SecurityGroupRules": []}
+        if operation == "describe-launch-templates":
+            return {"LaunchTemplates": []}
         if operation == "describe-instances":
             return {"Reservations": []}
         for operation_name, items, _, _ in commands.EC2_INVENTORY.values():
@@ -238,6 +443,8 @@ if __name__ == "__main__":
     check_public_certificate()
     with tempfile.TemporaryDirectory() as temp:
         check_receipt(case, Path(temp))
+        check_contract(Path(temp))
+        check_guided_policies(Path(temp))
         check_expiry(case, Path(temp))
         check_state_seed(case, Path(temp))
     print("Provisioning policy and teardown receipt fixtures passed.")

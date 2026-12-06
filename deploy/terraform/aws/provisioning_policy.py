@@ -2,6 +2,8 @@
 import re
 
 TAG = "PaperplanesDeployment"
+ZONE_ID = r"Z[A-Z0-9]+"
+CERTIFICATE_ID = r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"
 SESSION_CHANNELS = ["ssmmessages:" + action for action in (
     "CreateControlChannel", "CreateDataChannel", "OpenControlChannel", "OpenDataChannel",
 )]
@@ -11,16 +13,30 @@ def workspace_key_prefix(state_key):
     return f"{state_key}.workspaces"
 
 
-def policies(deployment):
+def managed_id(resources, resource_type, pattern):
+    if resource_type not in resources:
+        return None
+    ids = resources[resource_type]
+    if not isinstance(ids, list) or len(ids) != 1 or not isinstance(ids[0], str) or not re.fullmatch(pattern, ids[0]):
+        raise ValueError(f"The teardown receipt must identify exactly one owned {resource_type}.")
+    return ids[0]
+
+
+def policies(deployment, *, managed_resources=None):
     name, account, region = (deployment[key] for key in ("name", "account_id", "region"))
     state, endpoint = (deployment[key] for key in ("state", "endpoint"))
     public = endpoint["mode"] == "public"
     spot = deployment.get("purchase") == "spot"
+    guided = deployment.get("contract_version") == 1
+    existing = deployment.get("existing_network")
     zone = endpoint.get("public_zone_id" if public else "private_zone_id")
-    if not (isinstance(zone, str) and re.fullmatch(r"Z[A-Z0-9]+", zone)):
-        raise ValueError("The scoped runner requires the DNS zone ID. Pre-create and associate the zone for private mode.")
-    if not public and not deployment.get("existing_network"):
+    managed_zone = guided and not public and zone is None
+    if not managed_zone and not (isinstance(zone, str) and re.fullmatch(ZONE_ID, zone)):
+        raise ValueError("Supply the approved hosted zone ID.")
+    if not public and not managed_zone and not existing:
         raise ValueError("Use the VPC associated with the private zone as existing_network.")
+    if managed_zone:
+        zone = "*" if managed_resources is None else managed_id(managed_resources, "aws_route53_zone", ZONE_ID)
     fields = (
         (name, r"[a-z][a-z0-9-]{1,21}[a-z0-9]"), (account, r"[0-9]{12}"),
         (region, r"[a-z0-9-]+"), (state["region"], r"[a-z0-9-]+"),
@@ -42,10 +58,11 @@ def policies(deployment):
     bucket = f"arn:{partition}:s3:::{state['bucket']}"
     lock = f"{state['bucket']}/{state['key']}"
     table = f"arn:{partition}:dynamodb:{state['region']}:{account}:table/{state['dynamodb_table']}"
-    zone_arn = f"arn:{partition}:route53:::hostedzone/{zone}"
+    zone_arn = f"arn:{partition}:route53:::hostedzone/{zone}" if zone else None
     new_tags = {"StringEquals": {f"aws:RequestTag/{TAG}": name}}
     existing_tags = {"StringEquals": {f"aws:ResourceTag/{TAG}": name}}
     runner, public_endpoint, runtime = [], [], []
+    backend = [] if guided else runner
 
     def allow(policy, actions, resources, condition=None):
         statement = {"Effect": "Allow", "Action": actions, "Resource": resources}
@@ -56,25 +73,58 @@ def policies(deployment):
     allow(runtime, SESSION_CHANNELS, "*")
     allow(runtime, "ssm:UpdateInstanceInformation", f"{ec2}:instance/*",
           {"StringEquals": {f"ssm:resourceTag/{TAG}": name}})
-    allow(runner, "s3:ListBucket", bucket, {
+    allow(backend, "s3:ListBucket", bucket, {
         "StringEquals": {"s3:prefix": [state["key"], workspace_key_prefix(state["key"]) + "/"]},
         "Null": {"s3:prefix": "false"},
     })
-    allow(runner, "s3:GetBucketLocation", bucket)
-    allow(runner, ["s3:GetObject", "s3:PutObject"], f"{bucket}/{state['key']}")
-    allow(runner, "dynamodb:DescribeTable", table)
-    allow(runner, ["dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:DeleteItem"], table,
+    allow(backend, "s3:GetBucketLocation", bucket)
+    allow(backend, ["s3:GetObject", "s3:PutObject"], f"{bucket}/{state['key']}")
+    if state.get("use_lockfile"):
+        allow(backend, ["s3:GetObject", "s3:PutObject", "s3:DeleteObject"], f"{bucket}/{state['key']}.tflock")
+    if state.get("kms_key_id"):
+        key = state["kms_key_id"]
+        prefix = f"arn:{partition}:kms:{state['region']}:{account}:key/"
+        if not re.fullmatch(re.escape(prefix) + r"[0-9a-f-]+", key):
+            raise ValueError("The state KMS key must be in the backend region and customer account.")
+        objects = [f"{bucket}/{state['key']}"]
+        if state.get("use_lockfile"):
+            objects.append(f"{objects[0]}.tflock")
+        dns_suffix = "amazonaws.com.cn" if partition == "aws-cn" else "amazonaws.com"
+        allow(backend, ["kms:Encrypt", "kms:Decrypt", "kms:GenerateDataKey"], key, {
+            "StringEquals": {"kms:ViaService": f"s3.{state['region']}.{dns_suffix}",
+                             "kms:EncryptionContext:aws:s3:arn": objects},
+        })
+    allow(backend, "dynamodb:DescribeTable", table)
+    allow(backend, ["dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:DeleteItem"], table,
           {"ForAllValues:StringEquals": {"dynamodb:LeadingKeys": [lock, f"{lock}-md5"]},
            "Null": {"dynamodb:LeadingKeys": "false"}})
-    allow(runner, ["route53:GetHostedZone", "route53:ListResourceRecordSets", "route53:ListTagsForResource"], zone_arn)
     allow(runner, ["route53:GetChange", "route53:ListHostedZones"], "*")
-    for record_type, name_pattern in (("A", endpoint["hostname"]), ("CNAME", f"_*.{endpoint['hostname']}")):
-        if record_type == "CNAME" and not public:
-            continue
-        allow(runner, "route53:ChangeResourceRecordSets", zone_arn, {
-            "ForAllValues:StringLike": {"route53:ChangeResourceRecordSetsNormalizedRecordNames": [name_pattern]},
-            "ForAllValues:StringEquals": {"route53:ChangeResourceRecordSetsRecordTypes": [record_type]},
-        })
+    if zone_arn:
+        allow(runner, ["route53:GetHostedZone", "route53:ListResourceRecordSets", "route53:ListTagsForResource"], zone_arn)
+        if managed_zone:
+            if managed_resources is None:
+                vpc_id = existing["vpc_id"] if existing else "vpc-*"
+                # CreateHostedZone exposes the VPC, while the new zone ID is assigned by AWS.
+                allow(runner, "route53:CreateHostedZone", "*", {
+                    "StringLike": {"route53:VPCs": f"VPCId={vpc_id},VPCRegion={region}"},
+                })
+                # Hosted zones support no tag IAM condition for this separate API.
+                allow(runner, "route53:ChangeTagsForResource", zone_arn)
+            else:
+                allow(runner, "route53:DeleteHostedZone", zone_arn)
+        records = [("A", endpoint["hostname"])]
+        if public:
+            records.append(("CNAME", f"_*.{endpoint['hostname']}"))
+        for record_type, name_pattern in records:
+            condition = {
+                "ForAllValues:StringLike": {"route53:ChangeResourceRecordSetsNormalizedRecordNames": [name_pattern]},
+                "ForAllValues:StringEquals": {"route53:ChangeResourceRecordSetsRecordTypes": [record_type]},
+            }
+            if managed_zone:
+                record_action = "CREATE" if managed_resources is None else "DELETE"
+                condition["ForAllValues:StringEquals"]["route53:ChangeResourceRecordSetsActions"] = [record_action]
+                condition["Null"] = {key: "false" for operator in condition.values() for key in operator}
+            allow(runner, "route53:ChangeResourceRecordSets", zone_arn, condition)
     allow(runner, "ssm:StartSession", f"{ec2}:instance/*",
           {"StringEquals": {f"ssm:resourceTag/{TAG}": name}})
     allow(runner, "ssm:StartSession", f"{ssm}::document/AWS-StartSSHSession")
@@ -95,7 +145,6 @@ def policies(deployment):
         f"arn:{partition}:ec2:{region}::image/{deployment['ami_id']}", f"{ec2}:network-interface/*",
     ])
     allow(runner, "ec2:RunInstances", [f"{ec2}:security-group/*", f"{ec2}:key-pair/{name}-operator"], existing_tags)
-    existing = deployment.get("existing_network")
     if existing:
         subnet = existing["host_subnet_id"]
         if not re.fullmatch(r"subnet-[a-f0-9]+", subnet):
@@ -138,15 +187,16 @@ def policies(deployment):
             "AuthorizeSecurityGroupIngress", "AuthorizeSecurityGroupEgress",
         ]},
     })
-    if spot:
+    if spot or guided:
         template = f"{ec2}:launch-template/*"
         allow(runner, "ec2:CreateLaunchTemplate", template, new_tags)
         allow(runner, ["ec2:RunInstances", "ec2:CreateLaunchTemplateVersion", "ec2:DeleteLaunchTemplate"],
               template, existing_tags)
-        allow(runner, "ec2:RunInstances", f"{ec2}:spot-instances-request/*", new_tags)
         allow(runner, "ec2:CreateTags", template, {
             "StringEquals": {**new_tags["StringEquals"], "ec2:CreateAction": "CreateLaunchTemplate"},
         })
+    if spot:
+        allow(runner, "ec2:RunInstances", f"{ec2}:spot-instances-request/*", new_tags)
         allow(runtime, "logs:PutLogEvents", f"{log_group}:log-stream:interruptions")
         allow(runner, "logs:DescribeLogGroups", "*", {"StringEquals": {"aws:RequestedRegion": region}})
         allow(runner, ["logs:CreateLogGroup", "logs:TagResource", "logs:ListTagsForResource", "logs:PutRetentionPolicy",
@@ -157,9 +207,38 @@ def policies(deployment):
         elb = f"arn:{partition}:elasticloadbalancing:{region}:{account}"
         acm = endpoint.get("public_certificate_arn")
         acm_prefix = f"arn:{partition}:acm:{region}:{account}:certificate/"
-        uuid = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
-        if not isinstance(acm, str) or not re.fullmatch(re.escape(acm_prefix) + uuid, acm):
-            raise ValueError("Public mode requires a customer-provisioned ACM certificate ARN in this AWS account and region.")
+        acm_pattern = re.escape(acm_prefix) + CERTIFICATE_ID
+        if guided and endpoint.get("certificate_mode") == "acm-dns":
+            if acm is not None:
+                raise ValueError("Managed ACM mode takes its certificate ARN from Terraform.")
+            if managed_resources is None:
+                owner = deployment.get("owner")
+                if not isinstance(owner, str) or not re.fullmatch(r"[a-zA-Z0-9._-]{1,64}", owner):
+                    raise ValueError("Supply the approved deployment owner for the managed certificate.")
+                tags = {**new_tags["StringEquals"], "aws:RequestTag/Name": name, "aws:RequestTag/ppr.owner": owner}
+                tag_keys = [TAG, "Name", "ppr.owner", "PaperplanesTestExpiresAt"]
+                allow(public_endpoint, "acm:RequestCertificate", "*", {
+                    "StringEquals": {**tags, "aws:RequestedRegion": region, "acm:ValidationMethod": "DNS"},
+                    "StringEqualsIfExists": {"acm:Export": "DISABLED"},
+                    "ForAllValues:StringEquals": {"acm:DomainNames": [endpoint["hostname"]], "aws:TagKeys": tag_keys},
+                    "Null": {"acm:DomainNames": "false", "acm:CertificateAuthority": "true"},
+                })
+                # ACM uses this dependent action to tag a certificate whose
+                # ARN is assigned by AWS. A tag never grants delete authority.
+                allow(public_endpoint, "acm:AddTagsToCertificate", acm_prefix + "*", {
+                    "StringEquals": tags, "ForAllValues:StringEquals": {"aws:TagKeys": tag_keys},
+                })
+                allow(public_endpoint, ["acm:DescribeCertificate", "acm:ListTagsForCertificate"],
+                      acm_prefix + "*", existing_tags)
+            else:
+                acm = managed_id(managed_resources, "aws_acm_certificate", acm_pattern)
+                if acm:
+                    allow(public_endpoint, ["acm:DescribeCertificate", "acm:ListTagsForCertificate"], acm)
+                    allow(public_endpoint, "acm:DeleteCertificate", acm, existing_tags)
+        else:
+            if not isinstance(acm, str) or not re.fullmatch(acm_pattern, acm):
+                raise ValueError("Supply the approved ACM certificate ARN in this AWS account and region.")
+            allow(public_endpoint, "acm:DescribeCertificate", acm)
         alb, group, listener, rule = [
             f"{elb}:{kind}/{name}-data/*"
             for kind in ("loadbalancer/app", "targetgroup", "listener/app", "listener-rule/app")
@@ -167,7 +246,6 @@ def policies(deployment):
         child_tags = {"StringEquals": {**new_tags["StringEquals"], **existing_tags["StringEquals"]}}
         allow(public_endpoint, "elasticloadbalancing:Describe*", "*",
               {"StringEquals": {"aws:RequestedRegion": region}})
-        allow(public_endpoint, "acm:DescribeCertificate", acm)
         allow(public_endpoint, "elasticloadbalancing:CreateLoadBalancer", alb, new_tags)
         allow(public_endpoint, "elasticloadbalancing:CreateTargetGroup", group, new_tags)
         allow(public_endpoint, "elasticloadbalancing:CreateListener", alb, child_tags)
@@ -182,8 +260,11 @@ def policies(deployment):
             "DeleteTargetGroup", "ModifyTargetGroupAttributes", "ModifyTargetGroup", "RegisterTargets",
             "DeregisterTargets", "DeleteListener", "ModifyListener", "DeleteRule", "ModifyRule",
         )], [alb, group, listener, rule], existing_tags)
-    return {
+    rendered = {
         "provisioner": {"Version": "2012-10-17", "Statement": runner},
         "public_endpoint": {"Version": "2012-10-17", "Statement": public_endpoint},
         "runtime_boundary": {"Version": "2012-10-17", "Statement": runtime},
     }
+    if guided:
+        rendered["backend"] = {"Version": "2012-10-17", "Statement": backend}
+    return rendered

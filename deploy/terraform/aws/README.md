@@ -1,5 +1,7 @@
 # AWS hosted runtime Terraform module
 
+For automated deployments, use the [versioned Terraform contract for Pilot](PILOT.md).
+
 Follow the [AWS hosted runtime guide](../../../docs/aws-hosted.md) from account
 setup through enrollment and sandbox creation. The [root configuration](root)
 uses a customer-owned S3 backend with DynamoDB locking. To call the module
@@ -54,29 +56,32 @@ runtime's instance profile is separate from the runner's provisioning role.
 
 From the Terraform root, generate the runner policy and a separate permissions
 boundary for the EC2 workload role. Use the exact account, region, state key,
-zone ID and deployment name in the approved manifest.
+deployment name, and any supplied zone ID in the approved manifest.
 
 ~~~bash
 python3 ../deployment.py provisioning-policy deployment.tfvars.json --kind runtime_boundary > runtime-boundary.json
 python3 ../deployment.py provisioning-policy deployment.tfvars.json > pilot-provisioner.json
+# Pilot contract v1 only
+python3 ../deployment.py provisioning-policy deployment.tfvars.json --kind backend > pilot-backend.json
 # Public mode only
 python3 ../deployment.py provisioning-policy deployment.tfvars.json --kind public_endpoint > pilot-public-endpoint.json
 ~~~
 
 The customer-side foothold installs the boundary as a managed policy named
-`<deployment>-runtime-boundary` and attaches the runner policy as an inline
-policy to its dedicated Pilot execution role. For public mode, also attach
-the public endpoint policy as a customer-managed policy on that role. ALB
+`<deployment>-runtime-boundary`. The approval gate supplies the generated
+policies to the isolated runner for the approved operation. The runner
+policy fits an inline role policy. The v1 backend and public endpoint
+policies each fit a customer-managed policy. ALB
 creation requires the deployment request tag. Mutations require the existing
 resource tag, and listener and rule creation also check the parent tag. Set
 `deployment.runtime_permissions_boundary_arn` to the managed policy ARN.
 Tagged EC2 rules check both the parent group tag and the new rule request
-tag. During public setup, the customer operator requests and tags the
-dedicated ACM certificate, supplies its ARN as `endpoint.public_certificate_arn`,
-and confirms the DNS validation record is available. Pilot can describe that
-one ARN. Terraform manages the CNAME, waits for issuance, and configures the
-listener. The customer operator separately approves and deletes the
-certificate after Terraform tears down the ALB.
+tag. For `acm-customer`, the customer operator supplies a dedicated ACM
+certificate ARN. Terraform manages the validation CNAME, waits for issuance,
+and configures the listener. The customer operator separately approves and
+deletes that certificate after teardown. For `acm-dns`, the guided manifest
+lets Terraform request the dedicated certificate. The approved teardown
+receipt supplies the exact ARN for deletion.
 
 The runner can pass only the deployment runtime role to EC2. Session Manager
 access is restricted to instances carrying the deployment tag. DynamoDB
@@ -84,29 +89,28 @@ access covers the state lock and checksum keys. Route 53 writes cover the
 configured zone and hostname records. Account-wide service-linked roles for
 Spot or the ALB must already exist when using this scoped role.
 
-For private guided deployments, the foothold provisions a private zone named
-for the exact data hostname and associates it with the selected VPC. Pass its ID as
-`endpoint.private_zone_id` and set `existing_network` to that VPC. The
-scoped runner manages the host record in that specific zone. In the manual
-fallback, Terraform can still create both the VPC and its private zone.
+Private guided deployments can create a private zone in the selected VPC.
+The [Pilot contract](PILOT.md) describes the bootstrap grant and the
+receipt-scoped teardown grant. To reuse an associated zone, set
+`endpoint.private_zone_id` and `existing_network`. The scoped runner
+manages the host record in that specific zone.
 The Terraform runner needs Python 3 and AWS CLI on its path to read a
 provided private zone by ID and verify the returned VPC associations.
 The scoped role is intended for commercial AWS accounts using the default
-Terraform workspace and SSE-S3 state encryption. Its live policy acceptance
+Terraform workspace. Its live policy acceptance
 is part of the customer run. The [required-action fixture](tests/required-actions.json)
 covers AWS actions for private and public plans and their teardown. The
-offline plans check that every planned resource and declared data source has an action mapping for
+offline plans check that every planned resource and declared data source in the scoped runner paths has an action mapping for
 the pinned AWS provider version. For provider changes, review the provider's
 create, read, wait, and delete functions for every mapped resource. That
 review must include dependent service permissions and actions such as
 `DescribeCapacityReservation` that do not appear in Terraform's plan JSON.
 Keep the mapping and positive and negative action cases in sync.
-[AWS provider ALB implementation](https://github.com/hashicorp/terraform-provider-aws/blob/v6.25.0/internal/service/elbv2/load_balancer.go)
+[AWS provider ALB implementation](https://github.com/hashicorp/terraform-provider-aws/blob/v6.33.0/internal/service/elbv2/load_balancer.go)
 
-The operator cases model a separate customer identity for creating a fresh
-private hosted zone and for ACM setup and cleanup. Guided private plans
-consume the existing zone ID, while the manual fallback can create the zone
-under the operator identity. Private zone creation requires `ec2:DescribeVpcs`.
+The operator cases cover the manual path for private zones and
+customer-provisioned certificates. Private zone creation requires
+`ec2:DescribeVpcs`.
 [Route 53 CreateHostedZone](https://docs.aws.amazon.com/Route53/latest/APIReference/API_CreateHostedZone.html)
 
 CI checks the generated rules offline. To repeat

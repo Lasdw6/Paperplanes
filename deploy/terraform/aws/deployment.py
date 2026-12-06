@@ -2,10 +2,12 @@
 """Render the customer-side backend, review a saved plan, or verify teardown."""
 import argparse
 import hashlib
+import ipaddress
 import json
 import os
 import re
 import subprocess
+import sys
 import tempfile
 import time
 from datetime import datetime, timezone
@@ -14,6 +16,7 @@ from pathlib import Path
 from provisioning_policy import policies, workspace_key_prefix
 
 TAG = "PaperplanesDeployment"
+AWS_PROFILE = None
 TEST_EXPIRY_TAG = "PaperplanesTestExpiresAt"
 NO_BASE_CHARGE = {
     "aws_acm_certificate", "aws_acm_certificate_validation",
@@ -36,8 +39,13 @@ def terraform(*argv):
     return command("terraform", *argv)
 
 
+def aws_cli(region):
+    profile = ("--profile", AWS_PROFILE) if AWS_PROFILE else ()
+    return ("aws", "--no-cli-pager", "--region", region, *profile)
+
+
 def aws(region, *argv):
-    return json.loads(command("aws", "--no-cli-pager", "--output", "json", "--region", region, *argv))
+    return json.loads(command(*aws_cli(region), "--output", "json", *argv))
 
 
 def read_json(path):
@@ -48,7 +56,52 @@ def backend_config(state):
     fields = {name: state[name] for name in ("bucket", "key", "region", "dynamodb_table")}
     if not all(isinstance(value, str) and value.strip() for value in fields.values()):
         raise ValueError("The S3 backend requires bucket, key, region, and dynamodb_table.")
+    for name in ("kms_key_id", "use_lockfile"):
+        if state.get(name):
+            fields[name] = state[name]
     return {**fields, "workspace_key_prefix": workspace_key_prefix(fields["key"])}
+
+
+def strict_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"Duplicate JSON field: {key}")
+        result[key] = value
+    return result
+
+
+def compile_manifest(args):
+    from jsonschema import Draft202012Validator, FormatChecker, ValidationError
+
+    manifest = json.loads(args.manifest.read_text(encoding="utf-8"), object_pairs_hook=strict_object)
+    schema = read_json(Path(__file__).with_name("deployment-v1.schema.json"))
+    try:
+        Draft202012Validator(schema, format_checker=FormatChecker()).validate(manifest)
+    except ValidationError as error:
+        field = ".".join(map(str, error.absolute_path)) or "manifest"
+        raise ValueError(f"Invalid v1 manifest field {field} ({error.validator}).") from None
+    deployment = manifest["deployment"]
+    state = deployment["state"]
+    if state["key"] != f"installations/{deployment['name']}/terraform.tfstate":
+        raise ValueError("The state key must match the installation name.")
+    for zone in deployment.get("availability_zones", []):
+        if zone[:-1] != deployment["region"]:
+            raise ValueError("Every availability zone must be in the deployment region.")
+    if "vpc_cidr" in deployment:
+        ipaddress.IPv4Network(deployment["vpc_cidr"], strict=True)
+    if "existing_network" in deployment:
+        network = deployment["existing_network"]
+        if network["host_subnet_id"] in network.get("public_subnet_ids", []):
+            raise ValueError("The host subnet must be separate from the public subnets.")
+    for arn, region in (
+        (state.get("kms_key_id"), state["region"]),
+        (deployment["endpoint"].get("public_certificate_arn"), deployment["region"]),
+        (deployment.get("runtime_permissions_boundary_arn"), ""),
+    ):
+        if arn and arn.split(":")[3:5] != [region, deployment["account_id"]]:
+            raise ValueError("The certificate, KMS key and runtime boundary must match the approved AWS scope.")
+    print(json.dumps(manifest, indent=2, sort_keys=True))
 
 
 def backend_account(deployment):
@@ -72,6 +125,8 @@ def backend(args):
     for name, value in fields.items():
         print(f"{name} = {json.dumps(value)}")
     print(f"allowed_account_ids = [{json.dumps(account_id)}]")
+    if AWS_PROFILE:
+        print(f"profile = {json.dumps(AWS_PROFILE)}")
 
 
 def aws_error(stderr, operation):
@@ -89,11 +144,14 @@ def seed_state(args):
         empty = Path(scratch) / "empty-state"
         empty.touch()
         command_line = [
-            "aws", "--no-cli-pager", "--region", state["region"], "s3api", "put-object",
+            *aws_cli(state["region"]), "s3api", "put-object",
             "--bucket", state["bucket"], "--key", state["key"], "--body", str(empty),
             "--expected-bucket-owner", account, "--if-none-match", "*",
-            "--server-side-encryption", "AES256",
         ]
+        if state.get("kms_key_id"):
+            command_line.extend(("--server-side-encryption", "aws:kms", "--ssekms-key-id", state["kms_key_id"]))
+        else:
+            command_line.extend(("--server-side-encryption", "AES256"))
         for attempt in range(3):
             result = subprocess.run(command_line, capture_output=True, encoding="utf-8")
             if result.returncode == 0:
@@ -209,7 +267,78 @@ def summary(args):
         raise ValueError("Review a complete, successful saved plan.")
     if hashlib.sha256(args.plan.read_bytes()).hexdigest() != plan_hash:
         raise ValueError("The saved plan changed during review.")
-    print(json.dumps({"plan_sha256": plan_hash, **costs(plan)}, indent=2))
+    report = {"plan_sha256": plan_hash, **costs(plan)}
+    deployment = plan["variables"]["deployment"]["value"]
+    if deployment.get("contract_version") == 1:
+        report["contract_version"] = 1
+        report["deployment_sha256"] = hashlib.sha256(json.dumps(
+            deployment, sort_keys=True, separators=(",", ":"), ensure_ascii=True
+        ).encode()).hexdigest()
+        report["delete_targets"] = [
+            {"address": row["address"], "id": row["change"]["before"]["id"]}
+            for row in plan.get("resource_changes", [])
+            if row["mode"] == "managed" and "delete" in row["change"]["actions"]
+        ]
+    print(json.dumps(report, indent=2))
+
+
+def has_managed_resources(module):
+    return any(resource["mode"] == "managed" for resource in module.get("resources", [])) or any(
+        has_managed_resources(child) for child in module.get("child_modules", [])
+    )
+
+
+def apply_approved(args):
+    data = args.plan.read_bytes()
+    if hashlib.sha256(data).hexdigest() != args.sha256:
+        raise ValueError("The saved plan does not match the approved SHA-256.")
+    before = None
+    if args.receipt:
+        receipt_data = args.receipt.read_bytes()
+        if hashlib.sha256(receipt_data).hexdigest() != args.receipt_sha256:
+            raise ValueError("The teardown receipt does not match the approved SHA-256.")
+        before = json.loads(receipt_data)
+    # Allow Terraform to execute only the bytes that were verified above.
+    with tempfile.TemporaryDirectory(prefix="paperplanes-approved-plan-") as scratch:
+        plan_path = Path(scratch) / "approved.tfplan"
+        plan_path.write_bytes(data)
+        plan = json.loads(terraform("show", "-json", str(plan_path)))
+        deployment = plan["variables"]["deployment"]["value"]
+        if deployment.get("contract_version") != 1 or plan.get("errored") or not plan.get("complete"):
+            raise ValueError("Expected a complete, successful contract v1 plan.")
+        expected_backend = backend_config(deployment["state"])
+        if current_backend() != expected_backend:
+            raise ValueError("The saved plan and initialized state backend differ.")
+        if aws(deployment["region"], "sts", "get-caller-identity")["Account"] != deployment["account_id"]:
+            raise ValueError("AWS credentials do not match the saved plan account.")
+        changes = [
+            row["change"]["actions"] for row in plan.get("resource_changes", [])
+            if row["mode"] == "managed" and row["change"]["actions"] != ["no-op"]
+        ]
+        if before is not None:
+            state = deployed_state()
+            if (before["name"], before["account_id"], before["region"], before["backend"]) != (
+                deployment["name"], deployment["account_id"], deployment["region"], expected_backend
+            ) or state["lineage"] != before["lineage"]:
+                raise ValueError("Capture a receipt for the exact installation and state before destroying.")
+            if (not changes or any(actions != ["delete"] for actions in changes) or
+                    has_managed_resources(plan.get("planned_values", {}).get("root_module", {}))):
+                raise ValueError("The teardown requires a full saved destroy plan.")
+            if state["serial"] > before["serial"] and not state_instances(state):
+                verify_empty(args, before)
+                return
+            if state["serial"] != before["serial"]:
+                raise ValueError("State changed since receipt capture. Reconcile before approving another delete.")
+            # Terraform itself rejects stale plans under the backend lock.
+        elif any("delete" in actions for actions in changes):
+            raise ValueError("Any deletion or replacement requires the separate destructive approval path.")
+        # Stdout is reserved for the bounded result.
+        subprocess.run(["terraform", "apply", "-input=false", "-lock-timeout=5m", "-no-color",
+                        str(plan_path)], stdout=sys.stderr, check=True)
+    if before is not None:
+        verify_empty(args, before)
+    else:
+        print(json.dumps({"schema_version": 1, "plan_sha256": args.sha256, "applied": True}))
 
 
 
@@ -230,6 +359,13 @@ NON_OBJECT_RESOURCES = {
     "aws_acm_certificate_validation", "aws_iam_role_policy",
     "aws_lb_target_group_attachment", "aws_route53_record",
 }
+# EC2 Describe APIs below verify these resource kinds directly. Resource
+# Groups Tagging can retain deleted resource ARNs after EC2 reports absence.
+EC2_NATIVE_TAG_TYPES = {
+    "elastic-ip", "instance", "internet-gateway", "key-pair", "launch-template",
+    "natgateway", "network-interface", "route-table", "security-group",
+    "security-group-rule", "spot-instances-request", "subnet", "volume", "vpc",
+}
 
 
 def current_backend():
@@ -239,7 +375,8 @@ def current_backend():
     backend = local["backend"]
     if backend["type"] != "s3" or not backend["config"]["encrypt"]:
         raise ValueError("Teardown verification requires the encrypted S3 backend.")
-    return {key: backend["config"][key] for key in ("bucket", "key", "region", "dynamodb_table", "workspace_key_prefix")}
+    config = backend["config"]
+    return backend_config(config) | {"workspace_key_prefix": config["workspace_key_prefix"]}
 
 
 def deployed_state():
@@ -285,14 +422,24 @@ def receipt(args):
     state = deployed_state()
     resources = state_instances(state)
     hosts = [values for kind, values in resources if kind == "aws_instance"]
-    if len(hosts) != 1 or hosts[0]["tags"][TAG] != deployment["name"]:
-        raise ValueError("The Terraform state does not contain the host from this deployment.")
-    host = hosts[0]
-    _, partition, service, region, account, target = host["arn"].split(":", 5)
-    if (service, target, region, account) != (
-        "ec2", f"instance/{host['id']}", deployment["region"], deployment["account_id"]
-    ):
-        raise ValueError("The deployed instance ARN does not match the manifest.")
+    region, account, name = (deployment[key] for key in ("region", "account_id", "name"))
+    guided = deployment.get("contract_version") == 1
+    if guided:
+        identity = aws(region, "sts", "get-caller-identity")
+        if identity["Account"] != account:
+            raise ValueError("AWS credentials do not match the manifest account.")
+        partition = identity["Arn"].split(":")[1]
+        tagged = [values["tags"] for _, values in resources if "tags" in values]
+        if not tagged or any(tags.get(TAG) != name or tags.get("ppr.owner") != deployment["owner"] for tags in tagged):
+            raise ValueError("The Terraform state does not have this installation's ownership tags.")
+    if len(hosts) > 1 or (not hosts and not guided):
+        raise ValueError("Expected at most one host owned by this installation.")
+    host = next(iter(hosts), None)
+    if host:
+        arn = host["arn"].split(":", 5)
+        partition = arn[1]
+        if host["tags"][TAG] != name or arn[2:] != ["ec2", region, account, f"instance/{host['id']}"]:
+            raise ValueError("The deployed instance does not match the manifest.")
     records = [
         {key: values[key] for key in ("zone_id", "fqdn", "type")}
         for kind, values in resources if kind == "aws_route53_record"
@@ -301,10 +448,11 @@ def receipt(args):
     for kind, values in resources:
         if kind not in NON_OBJECT_RESOURCES:
             ids.setdefault(kind, []).append(values["key_pair_id"] if kind == "aws_key_pair" else values["id"])
-    ids["aws_ebs_volume"] = [
-        block["volume_id"] for key in ("root_block_device", "ebs_block_device") for block in host[key]
-    ]
-    ids["aws_network_interface"] = [host["primary_network_interface_id"]]
+    if host:
+        ids["aws_ebs_volume"] = [
+            block["volume_id"] for key in ("root_block_device", "ebs_block_device") for block in host[key]
+        ]
+        ids["aws_network_interface"] = [host["primary_network_interface_id"]]
     certificate = deployment["endpoint"].get("public_certificate_arn")
     if certificate:
         attached = {values["certificate_arn"] for kind, values in resources if kind == "aws_lb_listener"}
@@ -315,25 +463,31 @@ def receipt(args):
             certificates.append(certificate)
     print(json.dumps({
         "schema_version": 2, "name": deployment["name"], "region": region,
-        "account_id": account, "partition": partition, "instance_id": host["id"],
+        "account_id": account, "partition": partition, "instance_id": host["id"] if host else None,
         "backend": backend, "lineage": state["lineage"], "serial": state["serial"],
         "records": records, "ids": ids,
     }, indent=2))
 
 
-def certificate_exists(region, arn):
+def aws_exists(region, service, action, operation, missing, *arguments):
     result = subprocess.run([
-        "aws", "--no-cli-pager", "--region", region, "acm", "describe-certificate", "--certificate-arn", arn,
+        *aws_cli(region), service, action, *arguments,
     ], capture_output=True, encoding="utf-8")
     if result.returncode == 0:
         return True
-    if aws_error(result.stderr, "DescribeCertificate") == "ResourceNotFoundException":
+    if aws_error(result.stderr, operation) in missing:
         return False
-    raise ValueError(result.stderr.strip() or f"Could not verify ACM certificate {arn}.")
+    raise ValueError(result.stderr.strip() or f"Could not verify {service} {action}.")
 
 
-def verify_empty(args):
-    before = read_json(args.receipt)
+def certificate_exists(region, arn):
+    return aws_exists(region, "acm", "describe-certificate", "DescribeCertificate",
+                      {"ResourceNotFoundException"}, "--certificate-arn", arn)
+
+
+def verify_empty(args, before=None):
+    if before is None:
+        before = read_json(args.receipt)
     if before.get("schema_version") != 2 or current_backend() != before["backend"]:
         raise ValueError("The cleanup receipt does not match the current state backend.")
     state = deployed_state()
@@ -345,12 +499,13 @@ def verify_empty(args):
     if aws(region, "sts", "get-caller-identity")["Account"] != account:
         raise ValueError("AWS credentials do not match the receipt account.")
     ids = dict(before["ids"])
+    vpc_ids = ids.get("aws_vpc", [])
     remaining = {
         row["ResourceARN"]
         for row in aws(region, "resourcegroupstaggingapi", "get-resources",
                        "--tag-filters", f"Key={TAG},Values={name}")["ResourceTagMappingList"]
-        # EC2 retains terminated instance and deleted NAT records temporarily.
-        if not row["ResourceARN"].split(":", 5)[-1].startswith(("instance/", "natgateway/"))
+        if not (row["ResourceARN"].split(":")[2] == "ec2" and
+                row["ResourceARN"].split(":", 5)[-1].split("/", 1)[0] in EC2_NATIVE_TAG_TYPES)
     }
 
     def collect(kind, rows, key):
@@ -385,15 +540,25 @@ def verify_empty(args):
                 entry["RouteTableAssociationId"] for row in result[items] for entry in row["Associations"]
                 if entry["RouteTableAssociationId"] in recorded_associations
             )
-    for kind in ("aws_vpc_security_group_egress_rule", "aws_vpc_security_group_ingress_rule"):
-        keys = ids.pop(kind, [])
-        if keys:
-            rows = aws(region, "ec2", "describe-security-group-rules", "--filters",
-                       f"Name=security-group-rule-id,Values={','.join(keys)}")["SecurityGroupRules"]
-            remaining.update(row["SecurityGroupRuleId"] for row in rows)
-    spot = aws(region, "ec2", "describe-spot-instance-requests", "--filters",
-               f"Name=instance-id,Values={before['instance_id']}", "Name=state,Values=open,active")
-    remaining.update(row["SpotInstanceRequestId"] for row in spot["SpotInstanceRequests"])
+    rule_ids = ids.pop("aws_vpc_security_group_egress_rule", []) + ids.pop("aws_vpc_security_group_ingress_rule", [])
+    tag_filter = f"Name=tag:{TAG},Values={name}"
+    rule_filters = [tag_filter]
+    if rule_ids:
+        rule_filters.append(f"Name=security-group-rule-id,Values={','.join(rule_ids)}")
+    for query in rule_filters:
+        rows = aws(region, "ec2", "describe-security-group-rules", "--filters", query)["SecurityGroupRules"]
+        remaining.update(row["SecurityGroupRuleId"] for row in rows)
+    spot_filters = [tag_filter]
+    if before["instance_id"]:
+        spot_filters.append(f"Name=instance-id,Values={before['instance_id']}")
+    for query in spot_filters:
+        spot = aws(region, "ec2", "describe-spot-instance-requests", "--filters", query, "Name=state,Values=open,active")
+        remaining.update(row["SpotInstanceRequestId"] for row in spot["SpotInstanceRequests"])
+    if vpc_ids:
+        # Service-created NAT and load balancer ENIs do not inherit our tags.
+        interfaces = aws(region, "ec2", "describe-network-interfaces", "--filters",
+                         f"Name=vpc-id,Values={','.join(vpc_ids)}")["NetworkInterfaces"]
+        remaining.update(row["NetworkInterfaceId"] for row in interfaces)
 
     for kind, operation, items, key in (
         ("aws_iam_role", "list-roles", "Roles", "RoleName"),
@@ -401,9 +566,13 @@ def verify_empty(args):
     ):
         if kind in ids:
             collect(kind, aws(region, "iam", operation)[items], key)
-    if "aws_launch_template" in ids:
-        templates = aws(region, "ec2", "describe-launch-templates")["LaunchTemplates"]
-        collect("aws_launch_template", templates, "LaunchTemplateId")
+    templates = aws(region, "ec2", "describe-launch-templates")["LaunchTemplates"]
+    tagged_templates = [
+        row["LaunchTemplateId"] for row in templates
+        if any(tag["Key"] == TAG and tag["Value"] == name for tag in row.get("Tags", []))
+    ]
+    remaining.update(tagged_templates)
+    collect("aws_launch_template", templates, "LaunchTemplateId")
     for arn in ids.pop("aws_acm_certificate", []):
         if certificate_exists(region, arn):
             remaining.add(arn)
@@ -448,10 +617,44 @@ def verify_empty(args):
         raise SystemExit(1)
 
 
+def verify_backend_removed(args):
+    before = read_json(args.receipt)
+    if before.get("schema_version") != 2:
+        raise ValueError("Expected a teardown receipt with a recorded backend.")
+    backend = before["backend"]
+    region, bucket, table = (backend[key] for key in ("region", "bucket", "dynamodb_table"))
+    account = before["account_id"]
+    if aws(region, "sts", "get-caller-identity")["Account"] != account:
+        raise ValueError("AWS credentials do not match the receipt account.")
+    remaining = []
+    if aws_exists(region, "s3api", "head-bucket", "HeadBucket", {"404", "NotFound", "NoSuchBucket"},
+                  "--bucket", bucket, "--expected-bucket-owner", account):
+        remaining.append(bucket)
+    if aws_exists(region, "dynamodb", "describe-table", "DescribeTable", {"ResourceNotFoundException"},
+                  "--table-name", table):
+        remaining.append(table)
+    report = {"deployment": before["name"], "empty": not remaining, "remaining": remaining}
+    if backend.get("kms_key_id"):
+        report["customer_managed_kms_key_arn"] = backend["kms_key_id"]
+    print(json.dumps(report, indent=2))
+    if remaining:
+        raise SystemExit(1)
+
+
 
 def provisioning_policy(args):
-    rendered = policies(read_json(args.manifest)["deployment"])[args.kind]
-    if not rendered["Statement"]:
+    deployment = read_json(args.manifest)["deployment"]
+    managed_resources = None
+    if args.receipt:
+        before = read_json(args.receipt)
+        if (before.get("schema_version") != 2 or
+                any(before[key] != deployment[key] for key in ("name", "account_id", "region")) or
+                before["backend"] != backend_config(deployment["state"]) or
+                not isinstance(before.get("ids"), dict)):
+            raise ValueError("The ownership receipt must match the deployment and state backend.")
+        managed_resources = before["ids"]
+    rendered = policies(deployment, managed_resources=managed_resources).get(args.kind)
+    if not rendered or not rendered["Statement"]:
         raise ValueError("The selected policy does not apply to this endpoint mode.")
     limit = 10240 if args.kind == "provisioner" else 6144
     if len(json.dumps(rendered, separators=(",", ":"))) > limit:
@@ -460,10 +663,14 @@ def provisioning_policy(args):
 
 
 def main():
+    global AWS_PROFILE
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--profile", help="AWS CLI profile for customer-side operations.")
     subcommands = parser.add_subparsers(required=True)
     for handler, argument in (
-        (backend, "manifest"), (seed_state, "manifest"), (summary, "plan"), (provisioning_policy, "manifest"), (test_expiry, "manifest"), (receipt, "manifest"), (verify_empty, "receipt"),
+        (compile_manifest, "manifest"), (backend, "manifest"), (seed_state, "manifest"),
+        (summary, "plan"), (provisioning_policy, "manifest"), (test_expiry, "manifest"),
+        (receipt, "manifest"), (verify_empty, "receipt"), (verify_backend_removed, "receipt"),
     ):
         subparser = subcommands.add_parser(handler.__name__.replace("_", "-"))
         subparser.add_argument(argument, type=Path)
@@ -471,9 +678,21 @@ def main():
             subparser.add_argument("--verify-owner", action="store_true",
                                    help="Verify the state bucket and lock table belong to the selected account.")
         if handler is provisioning_policy:
-            subparser.add_argument("--kind", choices=("provisioner", "public_endpoint", "runtime_boundary"), default="provisioner")
+            subparser.add_argument("--kind", choices=("provisioner", "backend", "public_endpoint", "runtime_boundary"),
+                                   default="provisioner")
+            subparser.add_argument("--receipt", type=Path,
+                                   help="Scope managed endpoint deletion to the approved ownership receipt.")
         subparser.set_defaults(handler=handler)
+    for action in ("apply-approved", "destroy"):
+        subparser = subcommands.add_parser(action)
+        subparser.add_argument("plan", type=Path)
+        subparser.add_argument("--sha256", required=True, help="SHA-256 from the approved saved plan summary.")
+        subparser.set_defaults(handler=apply_approved, receipt=None)
+        if action == "destroy":
+            subparser.add_argument("--receipt", type=Path, required=True)
+            subparser.add_argument("--receipt-sha256", required=True, help="SHA-256 of the approved teardown receipt.")
     args = parser.parse_args()
+    AWS_PROFILE = args.profile
     try:
         args.handler(args)
     except (KeyError, OSError, ValueError, subprocess.CalledProcessError) as error:

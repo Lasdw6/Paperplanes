@@ -70,6 +70,7 @@ pilot_tag="$(jq -er .pilot.tag "$config")"
 pilot_sha="$(jq -er .pilot.archive_sha256 "$config")"
 runtime_tag="$(jq -er .runtime.tag "$config")"
 runtime_commit="$(jq -er .runtime.commit "$config")"
+installer_commit="$(jq -er '.runtime.installer_commit // .runtime.commit' "$config")"
 runtime_sha="$(jq -er .runtime.checksums_sha256 "$config")"
 archive="$stage/pilot-linux-x86_64.tar.gz"
 curl -fsSL --retry 3 --proto '=https' \
@@ -81,6 +82,11 @@ tar -xzf "$archive" -C "$stage"
 git -c advice.detachedHead=false clone --depth 1 --branch "$runtime_tag" \
     https://github.com/Lasdw6/Paperplanes.git "$stage/runtime"
 test "$(git -C "$stage/runtime" rev-parse HEAD)" = "$runtime_commit"
+if [[ "$installer_commit" != "$runtime_commit" ]]; then
+    git -C "$stage/runtime" fetch --depth 1 origin "$installer_commit"
+    git -C "$stage/runtime" checkout --detach FETCH_HEAD
+    test "$(git -C "$stage/runtime" rev-parse HEAD)" = "$installer_commit"
+fi
 
 install -d -m 0700 "$credentials"
 for scope in operate admin; do

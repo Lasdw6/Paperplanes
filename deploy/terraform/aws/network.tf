@@ -6,6 +6,10 @@ locals {
   data_origin = "https://${local.hostname}"
   tags = merge(
     { PaperplanesDeployment = local.name },
+    var.deployment.contract_version == null ? {} : {
+      Name        = local.name
+      "ppr.owner" = var.deployment.owner
+    },
     var.deployment.test_expires_at == null ? {} : { PaperplanesTestExpiresAt = var.deployment.test_expires_at }
   )
   vpc_id         = local.create_vpc ? aws_vpc.host[0].id : var.deployment.existing_network.vpc_id

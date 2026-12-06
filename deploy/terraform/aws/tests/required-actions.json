@@ -166,7 +166,7 @@
     {"modes": ["public"], "actions": ["acm:DeleteCertificate"], "resource": "{unrelated_cert}", "allowed": false},
     {"modes": ["public"], "actions": ["acm:DeleteCertificate"], "resource": "{cert}", "tags": "resource", "allowed": false}
   ],
-  "aws_provider_version": "6.25.0",
+  "aws_provider_version": "6.33.0",
   "resource_actions": {
     "aws_vpc": ["ec2:CreateVpc", "ec2:DescribeVpcs", "ec2:DescribeVpcAttribute", "ec2:ModifyVpcAttribute", "ec2:DeleteVpc"],
     "aws_subnet": ["ec2:CreateSubnet", "ec2:DescribeSubnets", "ec2:ModifySubnetAttribute", "ec2:DeleteSubnet"],

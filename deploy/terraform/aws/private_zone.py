@@ -8,6 +8,7 @@ def lookup(query):
     zone_id, region = query["zone_id"], query["region"]
     result = subprocess.check_output([
         "aws", "--no-cli-pager", "--output", "json", "--region", region,
+        *(("--profile", query["profile"]) if query.get("profile") else ()),
         "route53", "get-hosted-zone", "--id", zone_id,
     ], encoding="utf-8")
     zone = json.loads(result)

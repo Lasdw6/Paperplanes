@@ -1,3 +1,9 @@
+variable "aws_profile" {
+  description = "Optional local AWS CLI profile for the customer DNS and certificate lookups."
+  type        = string
+  default     = null
+}
+
 variable "deployment" {
   description = "Non-secret deployment choices. Pin the runtime and Pilot to releases that support hosted v1."
   type = object({
@@ -8,6 +14,14 @@ variable "deployment" {
     ssh_public_key                   = string
     runtime_permissions_boundary_arn = optional(string)
     instance_type                    = optional(string, "c5n.metal")
+    virtualization                   = optional(string, "metal")
+    contract_version                 = optional(number)
+    owner                            = optional(string)
+    host_count                       = optional(number, 1)
+    management_egress                = optional(string, "outbound-https")
+    guest_egress                     = optional(string, "runtime-profile")
+    profile_revision                 = optional(string)
+    build_digest                     = optional(string)
     purchase                         = optional(string, "on-demand")
     sandbox_volume_gib               = optional(number, 128)
     max_sandboxes                    = optional(number, 16)
@@ -25,11 +39,13 @@ variable "deployment" {
       public_zone_id         = optional(string)
       private_zone_id        = optional(string)
       public_certificate_arn = optional(string)
+      certificate_mode       = optional(string)
     })
     runtime = object({
       tag              = string
       commit           = string
       checksums_sha256 = string
+      installer_commit = optional(string)
     })
     pilot = object({
       tag            = string
@@ -40,6 +56,8 @@ variable "deployment" {
       key            = string
       region         = string
       dynamodb_table = string
+      kms_key_id     = optional(string)
+      use_lockfile   = optional(bool)
     }))
   })
 
@@ -49,10 +67,36 @@ variable "deployment" {
   }
 
   validation {
-    condition = contains(["on-demand", "spot"], var.deployment.purchase) && can(regex(
-      "^[a-z0-9]+\\.metal(-[0-9]+x?l)?$", var.deployment.instance_type
-    )) && !can(regex("^[a-z][0-9]+g", var.deployment.instance_type))
-    error_message = "Choose on-demand or spot and an x86-64 EC2 bare-metal instance type. Verify KVM support in the selected region."
+    condition = contains(["on-demand", "spot"], var.deployment.purchase) && (
+      var.deployment.virtualization == "metal" ?
+      can(regex("^[a-z0-9]+\\.metal(-[0-9]+x?l)?$", var.deployment.instance_type)) &&
+      !can(regex("^[a-z][0-9]+g", var.deployment.instance_type)) :
+      var.deployment.virtualization == "nested" &&
+      can(regex("^[cmr]8i(-flex)?\\.([0-9]*xlarge|large)$", var.deployment.instance_type))
+    )
+    error_message = "Choose on-demand or spot and an x86-64 metal or supported C8i, M8i or R8i nested virtualization type."
+  }
+
+  validation {
+    condition = (
+      var.deployment.host_count == 1 &&
+      var.deployment.management_egress == "outbound-https" &&
+      var.deployment.guest_egress == "runtime-profile" && (
+        var.deployment.contract_version == null || (
+          var.deployment.contract_version == 1 &&
+          can(regex("^[a-zA-Z0-9._-]{1,64}$", var.deployment.owner)) &&
+          can(regex("^sha256:[0-9a-f]{64}$", var.deployment.profile_revision)) &&
+          can(regex("^sha256:[0-9a-f]{64}$", var.deployment.build_digest)) &&
+          try(var.deployment.state.key == "installations/${var.deployment.name}/terraform.tfstate" &&
+          var.deployment.state.use_lockfile == true, false) &&
+          var.deployment.endpoint.certificate_mode == (
+            var.deployment.endpoint.mode == "private" ? "customer-tls" :
+            var.deployment.endpoint.public_certificate_arn == null ? "acm-dns" : "acm-customer"
+          )
+        )
+      )
+    )
+    error_message = "Contract v1 requires a state backend, owner and immutable profile/build digests. Use one host, outbound HTTPS management and runtime profile guest egress."
   }
 
   validation {
@@ -109,12 +153,15 @@ variable "deployment" {
   }
 
   validation {
-    condition = var.deployment.endpoint.mode == "public" ? (
+    condition = var.deployment.endpoint.mode == "public" && var.deployment.endpoint.public_certificate_arn != null ? (
       can(regex("^arn:aws(-cn|-us-gov)?:acm:[a-z0-9-]+:[0-9]{12}:certificate/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", var.deployment.endpoint.public_certificate_arn)) &&
       try(split(":", var.deployment.endpoint.public_certificate_arn)[3] == var.deployment.region &&
       split(":", var.deployment.endpoint.public_certificate_arn)[4] == var.deployment.account_id, false)
-    ) : var.deployment.endpoint.public_certificate_arn == null
-    error_message = "Public mode requires a customer-provisioned ACM certificate ARN in the deployment account and region. Private mode does not use an ACM certificate."
+      ) : (
+      var.deployment.endpoint.public_certificate_arn == null &&
+      (var.deployment.endpoint.mode == "private" || var.deployment.contract_version == 1)
+    )
+    error_message = "A supplied ACM certificate must be in the public deployment's account and region. Contract v1 can request an ACM certificate for public mode."
   }
 
   validation {
@@ -122,6 +169,7 @@ variable "deployment" {
       can(regex("^v[0-9]+\\.[0-9]+\\.[0-9]+(-[0-9A-Za-z.-]+)?$", var.deployment.runtime.tag)) &&
       can(regex("^v[0-9]+\\.[0-9]+\\.[0-9]+(-[0-9A-Za-z.-]+)?$", var.deployment.pilot.tag)) &&
       can(regex("^[0-9a-f]{40}$", var.deployment.runtime.commit)) &&
+      (var.deployment.runtime.installer_commit == null || can(regex("^[0-9a-f]{40}$", var.deployment.runtime.installer_commit))) &&
       can(regex("^[0-9a-f]{64}$", var.deployment.runtime.checksums_sha256)) &&
       can(regex("^[0-9a-f]{64}$", var.deployment.pilot.archive_sha256))
     )

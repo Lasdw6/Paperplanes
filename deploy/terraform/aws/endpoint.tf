@@ -20,11 +20,11 @@ data "external" "existing_private" {
   count   = var.deployment.endpoint.private_zone_id == null ? 0 : 1
   program = ["python3", "${path.module}/private_zone.py"]
 
-  query = {
+  query = merge({
     zone_id = var.deployment.endpoint.private_zone_id
     region  = var.deployment.region
     vpc_id  = local.vpc_id
-  }
+  }, var.aws_profile == null ? {} : { profile = var.aws_profile })
 }
 
 resource "aws_route53_record" "private" {
@@ -85,29 +85,46 @@ resource "aws_vpc_security_group_egress_rule" "public_to_host" {
   tags                         = local.tags
 }
 
+locals {
+  create_certificate = local.public && var.deployment.endpoint.public_certificate_arn == null
+  certificate_arn    = local.create_certificate ? aws_acm_certificate.public[0].arn : var.deployment.endpoint.public_certificate_arn
+  validation_record = !local.public ? null : local.create_certificate ? {
+    name  = one(aws_acm_certificate.public[0].domain_validation_options).resource_record_name
+    type  = one(aws_acm_certificate.public[0].domain_validation_options).resource_record_type
+    value = one(aws_acm_certificate.public[0].domain_validation_options).resource_record_value
+  } : data.external.public_certificate[0].result
+}
+
+resource "aws_acm_certificate" "public" {
+  count             = local.create_certificate ? 1 : 0
+  domain_name       = local.hostname
+  validation_method = "DNS"
+  tags              = local.tags
+}
+
 data "external" "public_certificate" {
-  count   = local.public ? 1 : 0
+  count   = local.public && !local.create_certificate ? 1 : 0
   program = ["python3", "${path.module}/public_certificate.py"]
 
-  query = {
+  query = merge({
     certificate_arn = var.deployment.endpoint.public_certificate_arn
     hostname        = local.hostname
     region          = var.deployment.region
-  }
+  }, var.aws_profile == null ? {} : { profile = var.aws_profile })
 }
 
 resource "aws_route53_record" "validation" {
   count   = local.public ? 1 : 0
   zone_id = var.deployment.endpoint.public_zone_id
-  name    = data.external.public_certificate[0].result.name
-  type    = data.external.public_certificate[0].result.type
-  records = [data.external.public_certificate[0].result.value]
+  name    = local.validation_record.name
+  type    = local.validation_record.type
+  records = [local.validation_record.value]
   ttl     = 300
 }
 
 resource "aws_acm_certificate_validation" "public" {
   count                   = local.public ? 1 : 0
-  certificate_arn         = var.deployment.endpoint.public_certificate_arn
+  certificate_arn         = local.certificate_arn
   validation_record_fqdns = [aws_route53_record.validation[0].fqdn]
 }
 
