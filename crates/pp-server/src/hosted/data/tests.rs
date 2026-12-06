@@ -680,7 +680,7 @@ async fn authenticated_guest_queue_errors_release_the_active_registration() {
     check(StatusCode::CONFLICT, "guest_busy", None).await;
     drop(busy);
 
-    let _running = state
+    let running = state
         .host
         .app
         .guests
@@ -701,6 +701,8 @@ async fn authenticated_guest_queue_errors_release_the_active_registration() {
         Some("2"),
     )
     .await;
+    drop(running);
+    check(StatusCode::SERVICE_UNAVAILABLE, "result_unavailable", None).await;
 }
 
 #[tokio::test]

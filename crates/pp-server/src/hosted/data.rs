@@ -314,7 +314,9 @@ async fn require_data_proof(
         access: access.clone(),
         revoked: revoked.clone(),
         permit: Arc::new(permit),
-        registration,
+        // Keep the sender registered through the middleware's final access
+        // check, even after the handler releases its copy of the request.
+        registration: Arc::clone(&registration),
     });
     let response = tokio::select! {
         biased;
