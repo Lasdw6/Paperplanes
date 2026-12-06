@@ -78,7 +78,17 @@ Pass the memory in MiB as the second argument to `prepare-host.sh`, and pass
 the same size to the runner with `--guest-memory-mib`. Use `--counts 2` for
 the initial viability runs. Each trial checks file integrity, guest OOM
 counters, and at least four health cycles per VM. Minimum-size holds spread
-their probes across the five-second interval.
+their probes across the five-second interval. The light workload uses a Node
+heap ceiling equal to one eighth of the guest RAM and records that ceiling in
+the report.
+
+Minimum-size tiers require a runtime that exposes `node_diagnostics.capacity`.
+Set `PP_NODE_CPU_OVERSUBSCRIPTION` and `PP_NODE_MEMORY_OVERSUBSCRIPTION` in the
+`paperplanes-node` systemd service environment for each trial, even for the
+1× control. Verify the ratios in the report. Ratios above 1× for memory
+require enabled disk swap and memory PSI. The runner records the standalone
+fleet (server) and profile count limits separately under `admission_limit`.
+[Runtime configuration](../../docs/install.md#configure-host-and-workload-capacity)
 
 To measure standing density at the smallest passing size, run `min-idle` and
 `min-light` with `--health-only --create-batch 64` and enough sandbox storage

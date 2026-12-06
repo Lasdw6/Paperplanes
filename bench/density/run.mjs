@@ -8,7 +8,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { parseArgs } from 'node:util';
 import { PaperplanesHttpClient } from '../../clients/node/index.js';
 import { summarizeHost, assess, quantiles, ratioCounts, planCounts, runningCgroups, cycleSamples, confirmedOutcome } from './results.mjs';
-import { workloads } from './workloads.mjs';
+import { minimumWorkload, workloads } from './workloads.mjs';
 
 const { positionals: [tier], values: options } = parseArgs({
   allowPositionals: true,
@@ -40,9 +40,9 @@ const minimumMemory = Number(options['guest-memory-mib']);
 if (minimum ? ![128, 256, 512].includes(minimumMemory) : options['guest-memory-mib'] !== undefined) {
   throw new Error('Use --guest-memory-mib 128, 256 or 512 with min-idle or min-light');
 }
-const workout = minimum ? { ...workloads[tier], memory: minimumMemory, profile: 'agent-min-' + minimumMemory }
-  : workloads[tier];
+const workout = minimum ? minimumWorkload(minimumMemory, tier === 'min-light') : workloads[tier];
 const healthOnly = Boolean(options['health-only']);
+const holdMetrics = healthOnly ? ['create', 'exec'] : workout?.metrics;
 if (healthOnly && !minimum) throw new Error('--health-only requires a minimum-size tier');
 const createBatch = options['create-batch'] === undefined ? null : Number(options['create-batch']);
 if (createBatch !== null && (!Number.isSafeInteger(createBatch) || createBatch < 1)) {
@@ -63,7 +63,8 @@ const runId = options['cleanup-run'] ?? randomUUID();
 if (!isUuid(runId)) throw new Error('Invalid --cleanup-run UUID');
 const report = {
   run_id: runId, started_at: new Date().toISOString(), tier,
-  typecheck_concurrency: workout?.typecheckConcurrency, health_only: healthOnly,
+  typecheck_concurrency: workout?.typecheckConcurrency, light_heap_mib: workout?.lightHeapMib,
+  health_only: healthOnly,
   create_batch: createBatch, baseline_trials: [], steps: [],
 };
 let client;
@@ -556,6 +557,9 @@ async function main() {
     }
     report.host = sampler.meta();
     report.operator_capacity = firstSample.node_diagnostics?.capacity;
+    if (minimum && !report.operator_capacity) {
+      throw new Error('Minimum-size trials require node_diagnostics.capacity from the oversubscription-capable runtime');
+    }
     if (previous && (report.host.host !== previous.host.host
         || JSON.stringify(report.host.profile) !== JSON.stringify(previous.host.profile)
         || report.host.cpu.physical !== previous.host.cpu.physical
@@ -572,13 +576,16 @@ async function main() {
       throw new Error('Installed profile does not match the tier allocation, start mode and delete lifecycle');
     }
     const physical = report.host.cpu.physical;
-    report.admission_limit = Math.min(report.host.profile.admission.max_per_node,
-      Number(report.host.services['paperplanes-server'].flags['--max-sandboxes'] ?? 64));
+    const serverLimit = Number(report.host.services['paperplanes-server'].flags['--max-sandboxes'] ?? 64);
+    const profileLimit = report.host.profile.admission.max_per_node;
+    report.admission_limit = {
+      server: serverLimit, profile: profileLimit, effective: Math.min(serverLimit, profileLimit),
+    };
     // Use the node's logical-CPU denominator when operator policy is active. Old
     // reports used physical cores; preserve that convention for older releases.
     const cpuBase = report.operator_capacity?.host_logical_cpus ?? physical;
     report.cpu_ratio_denominator = report.operator_capacity ? 'logical' : 'physical';
-    report.counts = planCounts(cpuBase, workout.vcpu, report.admission_limit, options.counts);
+    report.counts = planCounts(cpuBase, workout.vcpu, report.admission_limit.effective, options.counts);
     const demand = report.counts.at(-1);
     if (demand > 256) {
       // Keep the standard connection pool. Admit the full burst to its queue
@@ -594,7 +601,7 @@ async function main() {
       step.metrics = metricSummary([step]);
       step.ratio = count * workout.vcpu / cpuBase;
       target.push(step);
-      step.reasons = assess(step, healthOnly ? null : report.baseline, full ? workout.metrics : ['create']);
+      step.reasons = assess(step, healthOnly ? null : report.baseline, full ? holdMetrics : ['create']);
       save();
       const ambiguous = step.vms.some(({ failure }) => failure?.stage === 'create' && failure.status === undefined);
       await cleanup(ambiguous);
@@ -614,7 +621,7 @@ async function main() {
       }
       for (const [i, baseline] of report.baseline_trials.entries()) {
         baseline.metrics = metricSummary([baseline]);
-        baseline.reasons = assess(baseline, null, i < 5 ? workout.metrics : ['create']);
+        baseline.reasons = assess(baseline, null, i < 5 ? holdMetrics : ['create']);
         if (baseline.reasons.length) throw new Error('Resumed baseline failed: ' + baseline.reasons.join(', '));
       }
     } else {
@@ -626,7 +633,7 @@ async function main() {
     report.baseline = metricSummary(report.baseline_trials);
     for (const step of report.steps) {
       step.metrics = metricSummary([step]);
-      step.reasons = assess(step, healthOnly ? null : report.baseline, workout.metrics);
+      step.reasons = assess(step, healthOnly ? null : report.baseline, holdMetrics);
     }
     save();
     const verdict = (count, confirmPass) => count === 1 ? true : confirmedOutcome(count, report.steps, async (n) => {
