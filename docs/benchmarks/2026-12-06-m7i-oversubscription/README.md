@@ -226,6 +226,12 @@ below a tested admission boundary give measured lower bounds. The
 configured 1×, 2×, 4× and 8× policies have CPU ceilings of 48, 96, 192 and
 384 two-vCPU guests. Parked clones also consume that budget.
 
+Both 24-guest attempts at 8× idle completed all operations and retained the
+cohort. They recorded sustained full I/O PSI, with p95 of 5.59% and 5.60%.
+The largest idle hold at that policy with zero sustained full I/O PSI and
+zero full memory PSI had 16 guests.
+[8× idle health and pressure measurements](raw/idle-8x/report.json.gz)
+
 ## 2 vCPU and 2 GiB launch-latency knees
 
 Each policy and tier starts with 20 sequential creates, including full
@@ -233,7 +239,8 @@ workload cycles in the first five single-guest trials. A create regression
 requires p50 to exceed its baseline by the larger of 10% or 25 ms and p95
 to exceed its baseline by the larger of 20% or 20 ms. The harness also has
 exec and workload latency gates. It repeats trials to confirm the highest
-passing and first failing counts.
+passing and first failing counts. The 8× small search reused the earlier
+boundary counts as starting points.
 [Harness method and thresholds](../../../bench/density/README.md#how-the-harness-finds-the-knee)
 
 The 1× idle run resumed from an earlier controller disconnect using the
