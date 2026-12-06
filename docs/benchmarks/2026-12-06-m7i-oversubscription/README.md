@@ -67,8 +67,11 @@ policies. The runner creates in batches of 64 and holds each assembled cohort
 for five minutes. Every guest completes a file round trip, then answers a
 health exec on a staggered five-second schedule. The light tier also launches
 Node with a 16 MiB heap limit to verify the file in each cycle. Passing
-requires successful operations and guest survival. The report retains the
-latencies without applying the standard-tier latency thresholds.
+the workload checks requires successful operations and guest survival. The
+table also reports pressure using the same health criterion as the
+2 vCPU runs. Full I/O pressure is sustained when two consecutive sampling
+intervals each exceed 5% full I/O PSI. The five-minute holds do not apply
+the standard-tier latency thresholds.
 
 | 128 MiB workload, 8× CPU and memory | Hold result | First failed count | Create p50 / p95 | Health exec p50 / p95 | Compute per sandbox-hour |
 | --- | --- | ---: | ---: | ---: | ---: |
@@ -107,9 +110,10 @@ in capacity errors was added after this candidate build.
 [Descriptor provisioning](https://github.com/Lasdw6/Paperplanes/pull/105)
 · [Capacity error detail](https://github.com/Lasdw6/Paperplanes/pull/106)
 
-With the raised descriptor limit, **592 idle sandboxes per host** passed
-both five-minute holds at **$0.00817 per sandbox-hour** in compute. All
-592 guests answered health execs in both runs. The running guests requested
+With the raised descriptor limit, **592 idle sandboxes per host** completed
+both five-minute holds at **$0.00817 per sandbox-hour** in compute while
+the disk was saturated early in each hold. All 592 guests answered health
+execs in both runs. The running guests requested
 6.17 vCPUs per host logical CPU under the configured 8× policies.
 The cgroup charge rose by 16.5 GiB at the end of each hold. Host available
 memory stayed above 354 GiB, memory full PSI remained zero, and no host or
@@ -155,6 +159,16 @@ operations in a bounded backlog with one pending or active operation per
 sandbox, and gives clients retryable errors for shared saturation.
 [Guest-operation queue](https://github.com/Lasdw6/Paperplanes/pull/107)
 
+On merged main at `2fe9c2e18c528d3285cb7747b042fb118e94b66b`, a fresh
+512-guest cohort ran the same OOM-counter exec concurrently across all
+512 sandboxes. Every request returned HTTP 200 on its first attempt. The
+burst completed in 343.19 ms with 260.36 ms response p95. No guest OOM
+counter increased. Node queue logs recorded zero rejections, with up to
+86 workers in use in the recorded events. The runtime binary SHA-256 was
+`2c3941a75faba60a1c8dfd8df730181872e3a6c000e83d23bd31df6cca5408cb`.
+[Merged-main burst report](raw/guest-burst-512/report.json.gz)
+· [Queue observations](raw/guest-burst-512/queue.json)
+
 The light workload held **592 sandboxes** in both runs with zero host and
 VM cgroup OOM kills and zero memory full PSI. In the second passing hold,
 the Node file check and health exec together took 28.63 ms p50 and 166.60 ms
@@ -187,7 +201,8 @@ staging produces host writes that can flush after the guests are ready.
 The proposed fix caches one verified, immutable kernel per digest on the
 sandbox volume and shares it across newly staged jails.
 [Kernel staging code](https://github.com/Lasdw6/Paperplanes/blob/2fe9c2e18c528d3285cb7747b042fb118e94b66b/crates/pp-vmm/src/firecracker.rs#L2176-L2187)
-· [Kernel reuse follow-up](https://github.com/Lasdw6/Paperplanes/issues/111)
+· [Kernel reuse issue](https://github.com/Lasdw6/Paperplanes/issues/111)
+· [Kernel cache PR](https://github.com/Lasdw6/Paperplanes/pull/112)
 
 The 500 MiB/s gp3 limit bound the post-create flush in the first minute.
 Idle write p95 fell to 2.53 MiB/s in the third 30-second interval and was
@@ -197,6 +212,14 @@ observations to the runner. More storage throughput, such as the local NVMe
 available on i7i.metal-24xl, would change this storage boundary.
 [Device layout](raw/io-storage-layout.json)
 · [AWS storage-optimized instance specifications](https://docs.aws.amazon.com/ec2/latest/instancetypes/so.html)
+
+During the separate 512-guest merged-main replay, an XFS write trace
+attributed 16.55 GiB of requested file writes to `cp` targeting `vmlinux`
+and 1.64 GiB to the jailer targeting its Firecracker executable. Firecracker
+requested about 82 MiB of writes to writable rootfs layers. The trace
+records file-write requests, and the earlier throughput figures use
+block-device counters.
+[Replay trace](raw/guest-burst-512/io-trace.txt)
 
 NGINX served HTTP/2 to the runner and used HTTP/1.1 upstream to Paperplanes.
 The access log counted 99,540 HTTP/2 requests before the failed create window
@@ -214,13 +237,14 @@ Long-lived customer proxy connections can reach the same request limit.
 
 The two larger guest sizes each passed two 192-guest idle holds of 90 seconds
 under the same 8× CPU and memory configuration. All guests passed file and
-health checks, with zero host and VM cgroup OOM kills. These runs establish
-lower bounds. Latencies are from the second hold.
+health checks, with zero host and VM cgroup OOM kills and zero full memory
+PSI. All four holds recorded sustained full I/O pressure. The statistics
+below come from the second hold at each size.
 
-| Guest RAM | Passing guests | Create p50 / p95 | Health exec p50 / p95 | Compute per sandbox-hour |
-| --- | ---: | ---: | ---: | ---: |
-| [256 MiB](raw/min-idle-256/report.json.gz) | ≥192 | 279.43 / 406.54 ms | 5.54 / 8.76 ms | $0.02520 |
-| [512 MiB](raw/min-idle-512/report.json.gz) | ≥192 | 284.23 / 409.88 ms | 5.63 / 8.85 ms | $0.02520 |
+| Guest RAM | Guests held | Full I/O PSI p95 | Create p50 / p95 | Health exec p50 / p95 | Compute per sandbox-hour |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| [256 MiB](raw/min-idle-256/report.json.gz) | 192 | 53.22% | 279.43 / 406.54 ms | 5.54 / 8.76 ms | $0.02520 |
+| [512 MiB](raw/min-idle-512/report.json.gz) | 192 | 46.60% | 284.23 / 409.88 ms | 5.63 / 8.85 ms | $0.02520 |
 
 ## Admission ceilings on the measured host
 
@@ -264,6 +288,22 @@ below a tested admission boundary give measured lower bounds. The
 configured 1×, 2×, 4× and 8× policies have CPU ceilings of 48, 96, 192 and
 384 two-vCPU guests. Parked clones also consume that budget.
 
+| CPU and memory policy | Healthy idle guests | Healthy small guests | CPU admission ceiling | Compute per observed idle guest-hour | Compute per observed small guest-hour |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1× | [≥24](raw/idle-1x/report.json.gz) | [48](raw/capacity-small-1x/report.json.gz) | 48 | $0.20160 | $0.10080 |
+| 2× | [≥10](raw/idle-2x/report.json.gz) | [≥9](raw/small-2x/report.json.gz) | 96 | $0.48384 | $0.53760 |
+| 4× | [≥9](raw/idle-4x/report.json.gz) | [≥24](raw/small-4x/report.json.gz) | 192 | $0.53760 | $0.20160 |
+| 8× | [≥16](raw/idle-8x/report.json.gz) | [≥10](raw/small-8x/report.json.gz) | 384 | $0.30240 | $0.48384 |
+
+Fixed-count 1× trials reached 48 running guests in both tiers. The
+small-workload cohort passed the health checks, with 0.19% full I/O PSI p95
+and zero sustained full I/O PSI. The idle cohort retained every guest and
+completed its probes, with 5.51% full I/O PSI p95 and sustained full I/O
+pressure during the hold. Both 49-guest trials returned HTTP 409 when CPU
+commitment reached 96 vCPUs.
+[1× fixed idle cohort](raw/capacity-idle-1x/report.json.gz)
+· [1× fixed small cohort](raw/capacity-small-1x/report.json.gz)
+
 Both 24-guest attempts at 8× idle completed all operations and retained the
 cohort. They recorded sustained full I/O PSI, with p95 of 5.59% and 5.60%.
 The largest idle hold in that latency sweep with zero sustained full I/O
@@ -280,6 +320,17 @@ exec and workload latency gates. It repeats trials to confirm the highest
 passing and first failing counts. The 8× small search reused the earlier
 boundary counts as starting points.
 [Harness method and thresholds](../../../bench/density/README.md#how-the-harness-finds-the-knee)
+
+| Policy | Tier | Single-guest create p95 | Create p95 gate | Last latency pass / first fail | Create p95 at failing count | Trigger |
+| ---: | --- | ---: | ---: | ---: | ---: | --- |
+| 1× | [Idle](raw/idle-1x/report.json.gz) | 57.51 ms | 77.51 ms (1.35×) | 10 / 11 | 102.36–103.40 ms | create p50/p95 regression |
+| 1× | [Small](raw/small-1x/report.json.gz) | 57.18 ms | 77.18 ms (1.35×) | 8 / 9 | 92.86–95.08 ms | create p50/p95 regression |
+| 2× | [Idle](raw/idle-2x/report.json.gz) | 56.27 ms | 76.27 ms (1.36×) | 8 / 9 | 96.84–97.84 ms | create p50/p95 regression |
+| 2× | [Small](raw/small-2x/report.json.gz) | 57.71 ms | 77.71 ms (1.35×) | 8 / 9 | 93.60–96.17 ms | create p50/p95 regression |
+| 4× | [Idle](raw/idle-4x/report.json.gz) | 56.13 ms | 76.13 ms (1.36×) | 8 / 9 | 92.95–93.77 ms | create p50/p95 regression |
+| 4× | [Small](raw/small-4x/report.json.gz) | 56.09 ms | 76.09 ms (1.36×) | 10 / 11 | 95.60–96.67 ms | create p50/p95 regression |
+| 8× | [Idle](raw/idle-8x/report.json.gz) | 55.66 ms | 75.66 ms (1.36×) | 8 / 9 | 92.05–93.71 ms | create p50/p95 regression |
+| 8× | [Small](raw/small-8x/report.json.gz) | 56.48 ms | 76.48 ms (1.35×) | 9 / 10 | 98.77–99.05 ms | create p50/p95 regression |
 
 The 1× idle run resumed from an earlier controller disconnect using the
 same host, build, profile and recorded baseline. At that policy, the
@@ -320,6 +371,13 @@ and used resources, so default idle usage can cost less than this allocation.
 These figures exclude plan charges, discounts and credits.
 [E2B pricing](https://e2b.dev/pricing) · [Daytona pricing](https://www.daytona.io/pricing)
 · [Modal Sandbox pricing](https://modal.com/products/sandboxes)
+
+| Matched passing workload | Cohort | Paperplanes BYOC | E2B | Daytona | Modal |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| [Idle, 1×](raw/idle-1x/report.json.gz) | 24 | $4.84 | $3.20 | $3.20 | $4.56 |
+| [Small, 1×](raw/capacity-small-1x/report.json.gz) | 48 | $4.84 | $6.39 | $6.39 | $9.12 |
+
+These are estimated hourly totals for the largest healthy measured cohort in each workload.
 
 ## Tensorlake comparison
 

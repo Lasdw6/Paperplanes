@@ -1,0 +1,124 @@
+2026-12-06T10:33:47Z
+@file_write_requests[jailer, firecracker.pid]: 3458
+@file_write_requests[paperplanes-war, vm.tmp]: 34431
+@file_write_requests[tokio-rt-worker, vm.tmp]: 514812
+@file_write_requests[firecracker, rootfs-upper.ext4]: 85946368
+@file_write_requests[jailer, firecracker]: 1695613504
+@file_write_requests[cp, vmlinux]: 17148779232
+@device_request_bytes[kworker/u384:10, W]: 10485760
+@device_request_bytes[kworker/94:1H, W]: 10608640
+@device_request_bytes[kworker/u384:27, WSM]: 11108352
+@device_request_bytes[kworker/u384:11, W]: 12713984
+@device_request_bytes[kworker/41:1H, W]: 12902400
+@device_request_bytes[kworker/u384:10, W]: 14417920
+@device_request_bytes[firecracker, WS]: 16408576
+@device_request_bytes[kworker/u384:10, W]: 19267584
+@device_request_bytes[firecracker, WSM]: 24453120
+@device_request_bytes[firecracker, WS]: 35864576
+@device_request_bytes[kworker/u384:10, W]: 36175872
+@device_request_bytes[kworker/u384:10, W]: 262144000
+
+
+2026-12-06T10:33:57Z
+@file_write_requests[jailer, firecracker.pid]: 126
+@file_write_requests[paperplanes-war, vm.tmp]: 20012
+@file_write_requests[jailer, firecracker]: 61783488
+@file_write_requests[cp, vmlinux]: 624854304
+@device_request_bytes[kworker/31:1H, W]: 46276608
+@device_request_bytes[kworker/86:1H, W]: 47259648
+@device_request_bytes[kworker/40:1H, W]: 48590848
+@device_request_bytes[kworker/80:1H, W]: 51425280
+@device_request_bytes[kworker/82:1H, W]: 51683328
+@device_request_bytes[kworker/75:1H, W]: 52109312
+@device_request_bytes[kworker/84:1H, W]: 53219328
+@device_request_bytes[kworker/74:1H, W]: 55652352
+@device_request_bytes[kworker/43:1H, W]: 55967744
+@device_request_bytes[kworker/45:1H, W]: 57241600
+@device_request_bytes[kworker/u384:10, W]: 61079552
+@device_request_bytes[kworker/u384:10, W]: 177340416
+
+
+2026-12-06T10:34:07Z
+
+@device_request_bytes[kworker/55:1H, W]: 22188032
+@device_request_bytes[kworker/69:1H, W]: 22474752
+@device_request_bytes[kworker/57:1H, W]: 22560768
+@device_request_bytes[kworker/17:1H, W]: 22568960
+@device_request_bytes[kworker/68:1H, W]: 23019520
+@device_request_bytes[kworker/53:1H, W]: 23085056
+@device_request_bytes[kworker/61:1H, W]: 23191552
+@device_request_bytes[kworker/5:1H, W]: 23478272
+@device_request_bytes[kworker/62:1H, W]: 23490560
+@device_request_bytes[kworker/23:1H, W]: 23560192
+@device_request_bytes[kworker/59:1H, W]: 23605248
+@device_request_bytes[kworker/u384:10, W]: 35913728
+
+
+2026-12-06T10:34:17Z
+
+@device_request_bytes[kworker/38:1H, W]: 3497984
+@device_request_bytes[tokio-rt-worker, WSM]: 3911680
+@device_request_bytes[kworker/u384:3, W]: 4718592
+@device_request_bytes[kworker/u384:5, WSM]: 5013504
+@device_request_bytes[kworker/u384:3, WSM]: 5799936
+@device_request_bytes[kworker/u384:3, W]: 6815744
+@device_request_bytes[kworker/u384:3, W]: 9437184
+@device_request_bytes[kworker/u384:3, W]: 14286848
+@device_request_bytes[kworker/u384:3, W]: 14417920
+@device_request_bytes[kworker/u384:3, W]: 14942208
+@device_request_bytes[kworker/u384:3, W]: 19005440
+@device_request_bytes[kworker/u384:3, W]: 19529728
+
+
+2026-12-06T10:34:27Z
+
+@device_request_bytes[kworker/83:1H, W]: 11571200
+@device_request_bytes[kworker/38:1H, W]: 11595776
+@device_request_bytes[kworker/91:1H, W]: 11825152
+@device_request_bytes[kworker/80:1H, W]: 12541952
+@device_request_bytes[kworker/u384:3, W]: 12582912
+@device_request_bytes[kworker/u384:3, W]: 14417920
+@device_request_bytes[kworker/u384:27, W]: 15204352
+@device_request_bytes[kworker/u384:3, W]: 18743296
+@device_request_bytes[kworker/u384:27, W]: 19529728
+@device_request_bytes[kworker/u384:27, W]: 20709376
+@device_request_bytes[kworker/u384:3, W]: 29229056
+@device_request_bytes[kworker/u384:27, W]: 32243712
+
+
+2026-12-06T10:34:37Z
+
+@device_request_bytes[kworker/24:4, WSM]: 16384
+@device_request_bytes[kworker/u384:27, WSM]: 163840
+@device_request_bytes[xfsaild/nvme0n1, WM]: 204800
+@device_request_bytes[kworker/92:1H, WM]: 348160
+
+
+2026-12-06T10:34:47Z
+
+
+
+
+2026-12-06T10:34:57Z
+
+
+
+
+2026-12-06T10:35:07Z
+
+@device_request_bytes[xfsaild/nvme0n1, WM]: 94208
+@device_request_bytes[kworker/92:1H, WM]: 528384
+
+
+2026-12-06T10:35:17Z
+
+
+
+
+2026-12-06T10:35:27Z
+
+
+
+
+@device_request_bytes[kworker/25:3, WSM]: 4096
+@device_request_bytes[xfsaild/nvme0n1, WM]: 4096
