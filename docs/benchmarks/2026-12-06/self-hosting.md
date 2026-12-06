@@ -20,3 +20,17 @@ The operator needed an authenticated AWS benchmark profile and a dedicated host 
 
 - The first allocation hit both the Spot and on-demand vCPU quotas. Other workloads were using Spot capacity, so a 96-vCPU Spot metal host could not start. An on-demand metal host consumed the full 96-vCPU on-demand limit, which left no room for the runner. Using on-demand metal with a Spot runner fit both buckets.
 - The second allocation verified the private CA from the runner, then the separate `curl` smoke command failed because it did not load that CA. The final setup passed the same CA to `curl` and Node. The self-hosted benchmark instructions specify `NODE_EXTRA_CA_CERTS` for Node. A shell smoke check through the private proxy also needs equivalent trust configuration such as `CURL_CA_BUNDLE`.
+
+## Teardown and estimated spend
+
+The benchmark instances had four-hour automatic termination configured. Scoped EC2 describe calls found zero active instances, EBS volumes, ENIs, key pairs, launch templates, live Spot requests, and benchmark network resources for each allocation after teardown. The bare-metal instances remained in the shutting-down state before EC2 released their volumes and networking. [Verified run-owned inventory](raw/aws-teardown.json)
+
+| Allocation | Verified empty (UTC) | Estimated spend |
+| --- | --- | ---: |
+| Initial quota failure | 2026-12-06T00:01:55Z | $0.13 |
+| Private CA smoke failure | 2026-12-06T00:25:47Z | $0.34 |
+| Stock results plus counter control | 2026-12-06T00:54:28Z | $0.92 |
+| Single-socket controls | 2026-12-06T01:27:01Z | $1.42 |
+| **Total** | | **$2.81** |
+
+The estimate uses shared-tenancy Linux on-demand pricing for the metal and actual-zone Spot price history for the runner. It meters compute through the termination request and estimates gp3 and public IPv4 through the empty-inventory check. The values include the two failed allocations and the placement controls. [Spend inputs](raw/estimated-spend.json)

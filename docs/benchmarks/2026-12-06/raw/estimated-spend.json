@@ -1,0 +1,127 @@
+{
+  "Initial quota failure": {
+    "host": {
+      "type": "m5n.metal",
+      "state": "shutting-down",
+      "launch": "2026-12-05T23:42:11+00:00",
+      "zone": "us-east-2a",
+      "market": null
+    },
+    "termination_requested_utc": "2026-12-05T23:42:36Z",
+    "estimated_compute_seconds": 60,
+    "spot_errors": [
+      {
+        "ErrorCode": "MaxSpotInstanceCountExceeded",
+        "ErrorMessage": "Max spot instance count exceeded"
+      },
+      {
+        "ErrorCode": "UnfulfillableCapacity",
+        "ErrorMessage": "Unable to fulfill capacity due to your request configuration. Please adjust your request and try again."
+      },
+      {
+        "ErrorCode": "UnfulfillableCapacity",
+        "ErrorMessage": "Unable to fulfill capacity due to your request configuration. Please adjust your request and try again."
+      }
+    ],
+    "runner_error": "VcpuLimitExceeded for the 96-vCPU on-demand limit",
+    "estimated_usd": 0.0972,
+    "verified_empty_utc": "2026-12-06T00:01:55Z",
+    "compute_usd": 0.0952,
+    "gp3_upper_bound_usd": 0.0374,
+    "public_ipv4_upper_bound_usd": 0.0016,
+    "estimate_with_storage_and_ipv4_upper_bounds_usd": 0.1343
+  },
+  "Private CA smoke failure": {
+    "client": {
+      "type": "c7i.large",
+      "market": "spot",
+      "zone": "us-east-2b",
+      "start": "2026-12-06T00:03:41+00:00",
+      "estimated_hours": 0.04888888888888889,
+      "compute_rate_usd_per_hour": 0.0379,
+      "compute_rate_source": "Time-weighted AWS Linux Spot price history in the actual AZ",
+      "gp3_rate_usd_per_hour": 0.0017534246575342466,
+      "public_ipv4_rate_usd_per_hour": 0.005,
+      "gp3_and_ip_upper_bound_hours": 0.36833333333333335,
+      "estimated_usd": 0.0043
+    },
+    "host": {
+      "type": "m5n.metal",
+      "market": "on-demand",
+      "zone": "us-east-2b",
+      "start": "2026-12-06T00:03:32+00:00",
+      "estimated_hours": 0.05138888888888889,
+      "compute_rate_usd_per_hour": 5.712,
+      "compute_rate_source": "EC2 Linux shared-tenancy on-demand price",
+      "gp3_rate_usd_per_hour": 0.11386301369863014,
+      "public_ipv4_rate_usd_per_hour": 0.005,
+      "gp3_and_ip_upper_bound_hours": 0.37083333333333335,
+      "estimated_usd": 0.3376
+    },
+    "as_of_utc": "2026-12-06T00:25:52.367716+00:00",
+    "termination_requested_utc": "2026-12-06T00:06:37+00:00",
+    "estimated_usd": 0.3419
+  },
+  "Stock results plus counter control": {
+    "host": {
+      "type": "m5n.metal",
+      "market": "on-demand",
+      "zone": "us-east-2a",
+      "start": "2026-12-06T00:26:38+00:00",
+      "estimated_hours": 0.14916666666666667,
+      "compute_rate_usd_per_hour": 5.712,
+      "compute_rate_source": "EC2 Linux shared-tenancy on-demand price",
+      "gp3_rate_usd_per_hour": 0.11386301369863014,
+      "public_ipv4_rate_usd_per_hour": 0.005,
+      "gp3_and_ip_upper_bound_hours": 0.4638888888888889,
+      "estimated_usd": 0.9072
+    },
+    "client": {
+      "type": "c7i.large",
+      "market": "spot",
+      "zone": "us-east-2a",
+      "start": "2026-12-06T00:26:47+00:00",
+      "estimated_hours": 0.14666666666666667,
+      "compute_rate_usd_per_hour": 0.0368,
+      "compute_rate_source": "Time-weighted AWS Linux Spot price history in the actual AZ",
+      "gp3_rate_usd_per_hour": 0.0017534246575342466,
+      "public_ipv4_rate_usd_per_hour": 0.005,
+      "gp3_and_ip_upper_bound_hours": 0.4613888888888889,
+      "estimated_usd": 0.0085
+    },
+    "as_of_utc": "2026-12-06T00:54:31.424116+00:00",
+    "termination_requested_utc": "2026-12-06T00:35:35+00:00",
+    "estimated_usd": 0.9157
+  },
+  "Single-socket controls": {
+    "host": {
+      "type": "m5n.metal",
+      "market": "on-demand",
+      "zone": "us-east-2c",
+      "start": "2026-12-06T00:54:58+00:00",
+      "estimated_hours": 0.23527777777777778,
+      "compute_rate_usd_per_hour": 5.712,
+      "compute_rate_source": "EC2 Linux shared-tenancy on-demand price",
+      "gp3_rate_usd_per_hour": 0.11386301369863014,
+      "public_ipv4_rate_usd_per_hour": 0.005,
+      "gp3_and_ip_upper_bound_hours": 0.5341666666666667,
+      "estimated_usd": 1.4074
+    },
+    "client": {
+      "type": "c7i.large",
+      "market": "spot",
+      "zone": "us-east-2c",
+      "start": "2026-12-06T00:55:04+00:00",
+      "estimated_hours": 0.2336111111111111,
+      "compute_rate_usd_per_hour": 0.0363,
+      "compute_rate_source": "Time-weighted AWS Linux Spot price history in the actual AZ",
+      "gp3_rate_usd_per_hour": 0.0017534246575342466,
+      "public_ipv4_rate_usd_per_hour": 0.005,
+      "gp3_and_ip_upper_bound_hours": 0.5325,
+      "estimated_usd": 0.0121
+    },
+    "as_of_utc": "2026-12-06T01:27:03.677414+00:00",
+    "termination_requested_utc": "2026-12-06T01:09:05+00:00",
+    "estimated_usd": 1.4195
+  }
+}
