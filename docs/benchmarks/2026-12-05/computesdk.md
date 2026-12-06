@@ -16,6 +16,8 @@ Each Burst row represents 100 successful attempts out of 100. The Burst leaderbo
 
 Round 9's Burst median was lower than all four published medians. Blaxel's p95 and p99 were lower than round 9's. Round 9 DAX finished faster than E2B and slower than Daytona and Modal in these runs. Blaxel's December 4 result has no successful DAX total. [Blaxel December 4 DAX result](https://www.computesdk.com/benchmarks/sandboxes/dax/blaxel)
 
+The stock alpha.11 m5n repeat took 90.271 s, compared with 58.392 s on r7iz in round 9 and 42.56–77.42 s for Daytona, Modal, and E2B in ComputeSDK's December 4 runs. [Paperplanes m5n repeat](../2026-12-06/computesdk-m5n.md) · [Paperplanes round 9](../../validation/compute-sdk-metal-2026-12-03-r9.md) · [ComputeSDK DAX](https://www.computesdk.com/benchmarks/sandboxes/dax)
+
 ## Method and comparability
 
 - **Burst TTI** measures elapsed time from starting a sandbox create to the first successful guest command. The ComputeSDK harness issues 100 attempts concurrently. Paperplanes round 9 used a 2 vCPU / 2 GiB / 4 GiB warm profile with 100 pre-existing paused clones. The dedicated Spot host was idle at the start. The Spot c7i.large runner reached it over private, same-zone HTTPS with HTTP/2. ComputeSDK runs its managed-provider benchmarks from GitHub Actions using each provider's adapter and its own path to that provider. [Burst methodology](https://www.computesdk.com/benchmarks/sandboxes/burst-tti#methodology) · [Round 9 environment](../../validation/compute-sdk-metal-2026-12-03-r9/raw/burst-environment.json)

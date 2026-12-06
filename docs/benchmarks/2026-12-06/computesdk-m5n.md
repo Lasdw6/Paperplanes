@@ -21,16 +21,18 @@ Burst used 100 concurrent creates with a 2 vCPU / 2 GiB / 4 GiB warm profile. Th
 
 Typecheck accounted for 23.045 s of the 31.879 s gap between the two stock results. The m5n diagnostic repeated the same job and finished within 0.327 s of the original total. It recorded about 456.5 vCPU-seconds, 1.15 ms of host CPU throttling, 1.95 s of cgroup I/O stall, and zero host memory limit events or direct-reclaim scans across the sandbox command. The guest recorded 38,727 directly scanned pages. These are whole-command counters. They leave the effects of processor generation and cross-socket placement on the typecheck phase unresolved. The m5n had two NUMA nodes and Intel Xeon Platinum 8259CL CPUs. [Counter-enabled DAX](raw/dax-counter-control.json) · [Counter values](raw/dax-counters.json) · [AWS instance specifications](https://docs.aws.amazon.com/ec2/latest/instancetypes/gp.html)
 
-## Single-socket placement control
+## Manual single-socket placement control
 
 On a separate m5n.metal and c7i.large pair in `us-east-2c`, four cold DAX attempts alternated stock and pinned placement. Each used a fresh 8 vCPU / 16 GiB / 20 GiB guest, the public alpha.11 release, the same ComputeSDK pin, and the same Sync engine and gp3 settings. All four completed seven phases. [Control environment](raw/numa-environment.json) · [Four individual trials](raw/numa-controls.json)
 
-| Trial | Placement | Install | Typecheck | DAX total |
-| --- | --- | ---: | ---: | ---: |
-| 1 | Stock | 19.877 s | 49.857 s | 88.400 s |
-| 2 | One socket, one thread per physical core | 23.227 s | 42.548 s | 80.791 s |
-| 3 | Stock | 22.918 s | 51.288 s | 92.567 s |
-| 4 | One socket, one thread per physical core | 22.642 s | 42.060 s | 79.941 s |
+| Trial | Placement | Clone | Install | Typecheck | DAX total |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 1 | Stock | 2.969 s | 19.877 s | 49.857 s | 88.400 s |
+| 2 | One socket, one thread per physical core | 2.803 s | 23.227 s | 42.548 s | 80.791 s |
+| 3 | Stock | 3.036 s | 22.918 s | 51.288 s | 92.567 s |
+| 4 | One socket, one thread per physical core | 2.868 s | 22.642 s | 42.060 s | 79.941 s |
+
+Each total is the harness's elapsed time across all seven phases.
 
 The two-run mean fell from 90.484 s to 80.366 s, an 11.2% improvement. Mean typecheck fell by 8.269 s. One pinned run cleared 80 s by 0.059 s. The range of the two runs straddles the target, and the stock alpha.11 result remains 90.271 s. The control changes both socket locality and which SMT threads the node can use, so it measures their combined effect.
 
