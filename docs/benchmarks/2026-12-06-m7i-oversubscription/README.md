@@ -21,7 +21,8 @@ the [earlier launch-path head](https://github.com/Lasdw6/Paperplanes/commit/058f
 and the [swap recheck](https://github.com/Lasdw6/Paperplanes/pull/99).
 The measured binary SHA-256 is
 `f6b3e151966e0832681770f73912d4b529f9cb5a89d4e431493f4b1c991b90e7`.
-The harness uses the source merged in [PR #96](https://github.com/Lasdw6/Paperplanes/pull/96).
+The runner uses the harness merged in [PR #96](https://github.com/Lasdw6/Paperplanes/pull/96),
+with the inventory sampling and auxiliary probe changes in this report's PR.
 
 ## Minimum guest viability
 
@@ -111,6 +112,7 @@ operations when bursts overlap. The harness now batches auxiliary OOM
 probes in groups of 64 outside the timed hold. The runtime fix queues guest
 operations in a bounded backlog with one pending or active operation per
 sandbox, and gives clients retryable errors for shared saturation.
+[Guest-operation queue](https://github.com/Lasdw6/Paperplanes/pull/107)
 
 ## Admission ceilings on the measured host
 
@@ -134,6 +136,23 @@ pressure checks can lower the count available for running guests. The
 health and light probes do little sustained writing, and shrinking that
 allowance would require validation with a write-heavy cohort.
 [Nominal m7i and i7i admission ceilings](../2026-12-05/oversubscription.md#minimum-size-admission-ceilings)
+
+## 2 vCPU and 2 GiB density by operator ratio
+
+Each row uses the stock warm Burst profile with a 4 GiB disk and the indicated
+CPU and memory ratios. It starts from 20 sequential single-guest creates,
+with full workload cycles in the first five trials. Each density step
+submits the cohort's creates together and holds the assembled cohort for at
+least 90 seconds and four cycles per guest. The idle workload probes exec.
+The small workload runs two PBKDF2 workers and installs a local 1 MiB npm
+package with an empty cache before each exec probe.
+
+A pass requires successful workload and health checks, VM survival, and
+latency within the harness thresholds relative to the single-guest baseline.
+The standard-tier knee can occur during create before the host reaches its
+steady-state resource ceiling. The configured 1×, 2×, 4× and 8× policies give
+nominal CPU targets of 48, 96, 192 and 384 two-vCPU guests on this host.
+[Harness method and thresholds](../../../bench/density/README.md#how-the-harness-finds-the-knee)
 
 ## Hourly compute cost
 
