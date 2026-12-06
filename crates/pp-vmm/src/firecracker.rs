@@ -415,7 +415,6 @@ impl Firecracker {
             // Sample the kernel outside the shared lock. Take all outstanding
             // commitments into account again under the lock before claiming.
             let mut memory = Memory::read(policy).map_err(driver_error)?;
-            let numa = self.numa.sample(&memory).map_err(driver_error)?;
             let admission_wait = Instant::now();
             let machines = self.machines()?;
             let waited = admission_wait.elapsed();
@@ -440,7 +439,7 @@ impl Firecracker {
             if policy.memory > 1 {
                 memory.refresh_swap().map_err(driver_error)?;
             }
-            let claimed = self.claim_slot(&machines, id, config, &memory, &numa, requested_disk);
+            let claimed = self.claim_slot(&machines, id, config, &memory, requested_disk);
             match claimed {
                 Ok(slot) => break (machines, slot, memory.swap_mib(policy, config), waited),
                 Err(error) => {
@@ -553,7 +552,6 @@ impl Firecracker {
         id: Uuid,
         config: &MachineConfig,
         memory: &Memory,
-        numa: &[numa::Sample<'_>],
         requested_disk: u64,
     ) -> Result<(u16, Network, bool, Option<u32>), VmmError> {
         let policy = self.limits.oversubscription;
@@ -568,13 +566,13 @@ impl Firecracker {
             if same_profile {
                 profile.add(existing, record.swap_mib);
             }
-            if let Some(node) = record.numa_node {
-                let usage = numa_usage.entry(node).or_default();
-                usage.total.add(existing, record.swap_mib);
-                if same_profile {
-                    usage.profile.add(existing, record.swap_mib);
-                }
-            }
+            self.numa.charge(
+                &mut numa_usage,
+                record.numa_node,
+                existing,
+                record.swap_mib,
+                same_profile,
+            );
         }
         memory.check(
             self.logical_cpus,
@@ -584,7 +582,8 @@ impl Firecracker {
             &profile,
             config,
         )?;
-        let numa_node = numa::choose(numa, &numa_usage, policy, config)?;
+        let numa = self.numa.sample(memory).map_err(driver_error)?;
+        let numa_node = numa::choose(&numa, &numa_usage, policy, config)?;
         check_capacity(
             "file descriptors",
             self.fd_capacity.saturating_sub(machines.len()) as u64,
@@ -1169,13 +1168,13 @@ impl Vmm for Firecracker {
             .iter()
             .map(|(&sandbox_id, machine)| {
                 commitment.add(&machine.record.config, machine.record.swap_mib);
-                if let Some(node) = machine.record.numa_node {
-                    numa_usage
-                        .entry(node)
-                        .or_default()
-                        .total
-                        .add(&machine.record.config, machine.record.swap_mib);
-                }
+                self.numa.charge(
+                    &mut numa_usage,
+                    machine.record.numa_node,
+                    &machine.record.config,
+                    machine.record.swap_mib,
+                    false,
+                );
                 Ok(InstanceDiagnostics {
                     sandbox_id,
                     instance_id: machine.record.id,

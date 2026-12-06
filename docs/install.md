@@ -383,12 +383,14 @@ node. The host memory reserve is divided in proportion to each eligible
 node's RAM. Disk swap remains a shared host budget. A launch requires one
 node that fits the full allocation. Single-node hosts use the host-wide
 admission path. Multi-node placement requires cgroup v2 `cpuset`.
-The node estimates local memory headroom from free pages and clean inactive
-file cache and still checks host-wide memory and swap pressure.
+Admission samples local free pages and clean inactive file cache while
+holding the admission lock and still checks host-wide memory and swap pressure.
 
 Parked clones reserve capacity on their chosen node and retain it when
-adopted. Shared pages in the immutable snapshot memory file may be cached
-on a different node.
+adopted. Any legacy VM still tracked without recorded placement has its
+full commitment charged to every eligible NUMA node until it exits.
+Shared pages in the immutable snapshot memory file may be cached on a
+different node.
 
 Set the host's integer ratios from 1 through 8 in a systemd drop-in. For example,
 `sudo systemctl edit paperplanes-node` can install:

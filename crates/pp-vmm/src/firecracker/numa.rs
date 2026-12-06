@@ -36,7 +36,16 @@ pub(super) struct Sample<'a> {
 
 impl Topology {
     pub fn open(cgroup: &Path, reserve_mib: u64) -> io::Result<Self> {
-        let sysfs = Path::new("/sys/devices/system/node");
+        Self::open_at(
+            Path::new("/sys/devices/system"),
+            Path::new("/proc/self/status"),
+            cgroup,
+            reserve_mib,
+        )
+    }
+
+    fn open_at(system: &Path, status: &Path, cgroup: &Path, reserve_mib: u64) -> io::Result<Self> {
+        let sysfs = system.join("node");
         let online = match fs::read_to_string(sysfs.join("online")) {
             Ok(list) => parse_list(&list)?,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
@@ -57,7 +66,7 @@ impl Topology {
                 ))
             })?;
         }
-        let status = fs::read_to_string("/proc/self/status")?;
+        let status = fs::read_to_string(status)?;
         let cpus = allowed(
             &status,
             "Cpus_allowed_list",
@@ -70,11 +79,11 @@ impl Topology {
             cgroup,
             "cpuset.mems.effective",
         )?;
-        Self::discover(sysfs, &online, &cpus, &mems, reserve_mib)
+        Self::discover(system, &online, &cpus, &mems, reserve_mib)
     }
 
     fn discover(
-        sysfs: &Path,
+        system: &Path,
         online: &BTreeSet<u32>,
         cpus: &BTreeSet<u32>,
         mems: &BTreeSet<u32>,
@@ -82,12 +91,25 @@ impl Topology {
     ) -> io::Result<Self> {
         let mut nodes = Vec::new();
         for &id in online.intersection(mems) {
-            let path = sysfs.join(format!("node{id}"));
-            let cpus: BTreeSet<_> = parse_list(&fs::read_to_string(path.join("cpulist"))?)?
-                .intersection(cpus)
-                .copied()
-                .collect();
-            if cpus.is_empty() {
+            let path = system.join("node").join(format!("node{id}"));
+            let node_cpus = parse_list(&fs::read_to_string(path.join("cpulist"))?)?;
+            let mut online_cpus = BTreeSet::new();
+            for &cpu in node_cpus.intersection(cpus) {
+                let online = system.join("cpu").join(format!("cpu{cpu}/online"));
+                match fs::read_to_string(online) {
+                    Ok(value) if value.trim() == "0" => continue,
+                    Ok(value) if value.trim() == "1" => {}
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(error),
+                    Ok(_) => {
+                        return Err(io::Error::other(format!(
+                            "invalid online state for CPU {cpu}"
+                        )));
+                    }
+                }
+                online_cpus.insert(cpu);
+            }
+            if online_cpus.is_empty() {
                 continue;
             }
             let meminfo = path.join("meminfo");
@@ -95,14 +117,14 @@ impl Topology {
             if memory_mib == 0 {
                 continue;
             }
-            let cpu_list = cpus
+            let cpu_list = online_cpus
                 .iter()
                 .map(u32::to_string)
                 .collect::<Vec<_>>()
                 .join(",");
             nodes.push(Node {
                 id,
-                cpus,
+                cpus: online_cpus,
                 cpu_list,
                 meminfo,
                 memory_mib,
@@ -121,6 +143,29 @@ impl Topology {
                 .div_ceil(memory_mib);
         }
         Ok(Self { nodes })
+    }
+
+    pub fn charge(
+        &self,
+        usage: &mut HashMap<u32, Usage>,
+        id: Option<u32>,
+        config: &MachineConfig,
+        swap_mib: u64,
+        same_profile: bool,
+    ) {
+        // Legacy VMs can use any node. Until they leave, reserve the full
+        // commitment on every eligible node without changing their affinity.
+        let known = id.filter(|id| self.nodes.iter().any(|node| node.id == *id));
+        for node in &self.nodes {
+            if known.is_some_and(|id| id != node.id) {
+                continue;
+            }
+            let used = usage.entry(node.id).or_default();
+            used.total.add(config, swap_mib);
+            if same_profile {
+                used.profile.add(config, swap_mib);
+            }
+        }
     }
 
     pub fn sample(&self, host: &Memory) -> io::Result<Vec<Sample<'_>>> {
@@ -194,6 +239,21 @@ pub(super) fn choose(
         let node = sample.node;
         let used = usage.get(&node.id).unwrap_or(&idle);
         let cpu_count = node.cpus.len() as u64;
+        let cpu_limit = cpu_count * u64::from(policy.cpu);
+        let memory_limit = sample.memory.memory_limit(node.reserve_mib, policy.memory);
+        if cpu_limit == 0 || memory_limit == 0 {
+            let (resource, current) = if cpu_limit == 0 {
+                ("vCPU", used.total.vcpus)
+            } else {
+                ("memory", used.total.memory)
+            };
+            rejected = Some(VmmError::HostCapacity {
+                resource,
+                limit: 0,
+                current: current.try_into().unwrap_or(u32::MAX),
+            });
+            continue;
+        }
         if let Err(error) = sample.memory.check(
             cpu_count,
             node.reserve_mib,
@@ -205,8 +265,6 @@ pub(super) fn choose(
             rejected = Some(error);
             continue;
         }
-        let cpu_limit = cpu_count * u64::from(policy.cpu);
-        let memory_limit = sample.memory.memory_limit(node.reserve_mib, policy.memory);
         let cpu_left = cpu_limit - used.total.vcpus - requested_vcpus;
         let memory_left = memory_limit - used.total.memory - requested_memory;
         let live_memory = sample
@@ -349,8 +407,10 @@ mod tests {
     }
 
     fn topology(directory: &Path, memory_kib: u64, reserve: u64) -> Topology {
+        let sysfs = directory.join("node");
+        fs::create_dir(&sysfs).unwrap();
         for (id, cpus) in [(0, "0-1,4"), (3, "2-3,5")] {
-            let node = directory.join(format!("node{id}"));
+            let node = sysfs.join(format!("node{id}"));
             fs::create_dir(&node).unwrap();
             fs::write(node.join("cpulist"), cpus).unwrap();
             fs::write(
@@ -386,7 +446,7 @@ mod tests {
             allowed(
                 "Cpus_allowed_list:\t0-2,5\n",
                 "Cpus_allowed_list",
-                fixtures.path().join("node3").as_path(),
+                fixtures.path().join("node/node3").as_path(),
                 "cpulist"
             )
             .unwrap(),
@@ -397,6 +457,80 @@ mod tests {
         topology.verify(3, fixtures.path()).unwrap();
         fs::write(fixtures.path().join("cpuset.mems.effective"), "0,3\n").unwrap();
         assert!(topology.verify(3, fixtures.path()).is_err());
+    }
+
+    #[test]
+    fn excludes_offline_cpus_and_accepts_missing_online_file() {
+        let fixtures = tempfile::tempdir().unwrap();
+        let system = fixtures.path();
+        fs::create_dir_all(system.join("cpu/cpu2")).unwrap();
+        fs::create_dir_all(system.join("cpu/cpu3")).unwrap();
+        fs::write(system.join("cpu/cpu2/online"), "0\n").unwrap();
+        fs::write(system.join("cpu/cpu3/online"), "1\n").unwrap();
+
+        let topology = topology(system, 8388608, 0);
+        assert_eq!(
+            topology.jailer_limits(0).unwrap(),
+            ["cpuset.mems=0", "cpuset.cpus=0,1"]
+        );
+        assert_eq!(
+            topology.jailer_limits(3).unwrap(),
+            ["cpuset.mems=3", "cpuset.cpus=3"]
+        );
+    }
+
+    #[test]
+    fn open_skips_cpuset_when_numa_sysfs_is_missing() {
+        let fixtures = tempfile::tempdir().unwrap();
+        let directory = fixtures.path();
+        let topology = Topology::open_at(
+            &directory.join("sysfs"),
+            &directory.join("status"),
+            &directory.join("cgroup"),
+            0,
+        )
+        .unwrap();
+        assert!(topology.nodes.is_empty());
+        assert!(!directory.join("cgroup.subtree_control").exists());
+    }
+
+    #[test]
+    fn open_skips_cpuset_when_fewer_than_two_nodes_are_online() {
+        let fixtures = tempfile::tempdir().unwrap();
+        let directory = fixtures.path();
+        fs::create_dir(directory.join("node")).unwrap();
+        for online in ["\n", "3\n"] {
+            fs::write(directory.join("node/online"), online).unwrap();
+            let topology = Topology::open_at(
+                directory,
+                &directory.join("status"),
+                &directory.join("cgroup"),
+                0,
+            )
+            .unwrap();
+            assert!(topology.nodes.is_empty());
+            assert!(!directory.join("cgroup.subtree_control").exists());
+        }
+    }
+
+    #[test]
+    fn open_reports_cpuset_enablement_failure() {
+        let fixtures = tempfile::tempdir().unwrap();
+        let directory = fixtures.path();
+        let cgroup = directory.join("cgroup");
+        fs::create_dir(directory.join("node")).unwrap();
+        fs::write(directory.join("node/online"), "0,3\n").unwrap();
+        fs::create_dir_all(cgroup.join("cgroup.subtree_control")).unwrap();
+
+        let error = Topology::open_at(directory, &directory.join("status"), &cgroup, 0)
+            .err()
+            .unwrap();
+        assert!(
+            error
+                .to_string()
+                .contains("requires the cgroup v2 cpuset controller")
+        );
+        assert!(error.to_string().contains(&cgroup.display().to_string()));
     }
 
     #[test]
@@ -427,6 +561,74 @@ mod tests {
         assert_eq!(diagnostic.node, 0);
         assert_eq!(diagnostic.committed_vcpus, 1);
         assert_eq!(diagnostic.memory_limit_mib, 7680);
+    }
+
+    #[test]
+    fn legacy_commitment_counts_on_every_eligible_node() {
+        let fixtures = tempfile::tempdir().unwrap();
+        let topology = topology(fixtures.path(), 8388608, 0);
+        let host = mem(16384, 14000);
+        let samples = topology.sample(&host).unwrap();
+        let existing = config(1);
+        let mut request = config(2);
+        let mut usage = HashMap::new();
+        let policy = Oversubscription { cpu: 2, memory: 1 };
+        request.placement.as_mut().unwrap().cpu_oversubscription = Some(1);
+
+        topology.charge(&mut usage, None, &existing, 0, true);
+        for id in [0, 3] {
+            assert_eq!(usage[&id].total.vcpus, 1);
+            assert_eq!(usage[&id].total.memory, memory_mib(&existing.resources));
+            assert_eq!(usage[&id].profile.vcpus, 1);
+        }
+        assert!(matches!(
+            choose(&samples, &usage, policy, &request),
+            Err(VmmError::HostCapacity {
+                resource: "NUMA node profile vCPU",
+                limit: 2,
+                current: 1,
+            })
+        ));
+
+        usage.clear();
+        topology.charge(&mut usage, Some(0), &existing, 0, true);
+        assert_eq!(choose(&samples, &usage, policy, &request).unwrap(), Some(3));
+    }
+
+    #[test]
+    fn skips_zero_limit_nodes_and_reports_capacity_when_none_fit() {
+        let fixtures = tempfile::tempdir().unwrap();
+        let mut topology = topology(fixtures.path(), 8388608, 0);
+        topology.nodes[0].reserve_mib = topology.nodes[0].memory_mib;
+        let host = mem(16384, 14000);
+        let samples = topology.sample(&host).unwrap();
+        let request = config(1);
+        let usage = HashMap::new();
+        assert_eq!(
+            choose(&samples, &usage, Oversubscription::default(), &request).unwrap(),
+            Some(3)
+        );
+        assert!(matches!(
+            choose(&samples[..1], &usage, Oversubscription::default(), &request),
+            Err(VmmError::HostCapacity {
+                resource: "NUMA node memory",
+                limit: 0,
+                current: 0,
+            })
+        ));
+        assert!(matches!(
+            choose(
+                &samples,
+                &usage,
+                Oversubscription { cpu: 0, memory: 1 },
+                &request
+            ),
+            Err(VmmError::HostCapacity {
+                resource: "NUMA node vCPU",
+                limit: 0,
+                current: 0,
+            })
+        ));
     }
 
     #[test]
