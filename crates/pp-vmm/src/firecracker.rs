@@ -408,7 +408,7 @@ impl Firecracker {
         let (mut machines, (slot, network, prepared), swap_mib, waited) = loop {
             // Sample the kernel outside the shared lock. Take all outstanding
             // commitments into account again under the lock before claiming.
-            let memory = Memory::read(policy).map_err(driver_error)?;
+            let mut memory = Memory::read(policy).map_err(driver_error)?;
             let admission_wait = Instant::now();
             let machines = self.machines()?;
             let waited = admission_wait.elapsed();
@@ -429,6 +429,9 @@ impl Firecracker {
                         current,
                     });
                 }
+            }
+            if policy.memory > 1 {
+                memory.refresh_swap().map_err(driver_error)?;
             }
             let claimed = self.claim_slot(&machines, id, config, &memory, requested_disk);
             match claimed {

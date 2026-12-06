@@ -80,6 +80,11 @@ impl Memory {
         Ok(())
     }
 
+    pub fn refresh_swap(&mut self) -> io::Result<()> {
+        (self.swap, self.swap_free) = disk_swap(&fs::read_to_string("/proc/swaps")?)?;
+        Ok(())
+    }
+
     fn swap_reserve(&self) -> u64 {
         self.swap.div_ceil(10).max(256)
     }
