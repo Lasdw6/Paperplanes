@@ -57,6 +57,7 @@ jobs:
           node bench/reliability/run.mjs --help
           node bench/reliability/lease.mjs --help
           node bench/reliability/report.mjs --help
+          python3 -B -m unittest discover -s bench/reliability -p test_crash.py
           python3 -B bench/reliability/host.py --help
           python3 -B bench/reliability/test-kill-vmm.py --help
           python3 -B bench/reliability/test-unpublished-create.py --help

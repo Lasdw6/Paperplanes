@@ -22,7 +22,7 @@ test('published report requires the measured tag, full suite evidence and a rele
   const lease = { run_id: 'test-only-lease', trials: 1, attempts: 1, success: 1, success_rate: 1,
     results: [{ outcome: 'ok' }] };
   const metadata = { runtime, pilot, evidence: { soak: 'https://example.com/soak', lease: 'https://example.com/lease' } };
-  function render(folder, data, component = 'runtime', measurement = soak, repeat, availability) {
+  function render(folder, data, component = 'runtime', measurement = soak, repeat, availability, interrupted) {
     for (const [file, value] of [['soak.json', measurement], ['lease.json', lease], ['meta.json', data]]) {
       writeFileSync(join(dir, file), JSON.stringify(value));
     }
@@ -39,6 +39,11 @@ test('published report requires the measured tag, full suite evidence and a rele
       const file = join(dir, 'availability.json');
       writeFileSync(file, JSON.stringify(availability));
       extra.push('--availability', file);
+    }
+    if (interrupted) {
+      const file = join(dir, 'interrupted.json');
+      writeFileSync(file, JSON.stringify(interrupted));
+      extra.push('--interrupted-soak', file);
     }
     execFileSync(process.execPath, [script, '--component', component, '--version', version,
       '--soak', join(dir, 'soak.json'), '--lease', join(dir, 'lease.json'), '--metadata', join(dir, 'meta.json'),
@@ -64,6 +69,24 @@ test('published report requires the measured tag, full suite evidence and a rele
   assert.match(retried, /crash-host.*fail/);
   assert.match(retried, /crash-host.*pass · repeat test-repeat/);
 
+  const interrupted = { ...soak, run_id: 'test-interrupted', gate: { status: 'interrupted' },
+    host_interruptions: [{ cause: 'spot-reclaim', terminal: true, started_unix_ms: 1_000,
+      last_host_sample_unix_ms: 900, notice_status: 'observed', affected_operations: { delete: 2, 'host-sample': 1 } }] };
+  const partial = render('interrupted', metadata, 'runtime', interrupted);
+  assert.match(partial, /paperplanes-reliability runtime v0.1.0-alpha.11 pending/);
+  assert.match(partial, /## Host interruptions \(1\)/);
+  assert.match(partial, /test-interrupted \| spot-reclaim \| 1970-01-01T00:00:01\.000Z .*observed \| delete 2, host-sample 1/);
+  const inconsistent = render('inconsistent', metadata, 'runtime', { ...soak, host_interruptions: [],
+    host_state_error: 'Host state is inconsistent' });
+  assert.match(inconsistent, /paperplanes-reliability runtime v0.1.0-alpha.11 pending/);
+  assert.match(inconsistent, /Host state error Host state is inconsistent/);
+  const withPrior = render('with-prior', metadata, 'runtime', { ...soak, host_interruptions: [
+    { cause: 'crash-host', started_unix_ms: 2_000, recovered_unix_ms: 3_000 },
+  ] }, undefined, undefined, interrupted);
+  assert.match(withPrior, /paperplanes-reliability runtime v0.1.0-alpha.11 accepted/);
+  assert.match(withPrior, /## Host interruptions \(2\)/);
+  assert.match(withPrior, /test-only \| crash-host .*1970-01-01T00:00:03\.000Z/);
+
   const availability = { month: '2026-11', good_minutes: 43157, failed_minutes: 40, unobserved_minutes: 3,
     evidence_url: 'https://example.com/fleet', hosts: [
       { id: 'first', zone: 'us-east-2a', purchase_option: 'on-demand' },
@@ -74,6 +97,38 @@ test('published report requires the measured tag, full suite evidence and a rele
   const misses = render('monthly-miss', metadata, 'runtime', soak, undefined,
     { ...availability, good_minutes: 43156, unobserved_minutes: 4 });
   assert.match(misses, /43156\/43200 \| 40 \| 4 \| 43\.20 \| missed/);
+});
+
+test('exec tail analysis agrees with the soak SLIs after terminal host loss', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'paperplanes-reliability-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const version = 'v0.1.0-alpha.11';
+  const events = [
+    { outcome: 'ok', elapsed_ms: 100, duration_ms: 11, phase: 'test' },
+    { outcome: 'timeout', elapsed_ms: 500, duration_ms: 22, phase: 'customer-timeout', fault: 1 },
+    { outcome: 'failed', elapsed_ms: 595, duration_ms: 24, phase: 'lost-transport' },
+    { outcome: 'ok', elapsed_ms: 700, duration_ms: 75, phase: 'after-loss' },
+  ];
+  const soak = { run_id: 'exec-tail-test', duration_ms: 1_000, measured_ms: 650, faults: [],
+    host_interruptions: [{ cause: 'host-stopped', terminal: true, started_unix_ms: 1_650,
+      elapsed_start_ms: 650, last_host_sample_unix_ms: 1_600 }],
+    slis: {
+      steady: { exec: { latency_ms: { n: 1, p50: 11, p95: 11, p99: 11 } } },
+      all: { exec: { latency_ms: { n: 2, p50: 11, p95: 22, p99: 22 } } },
+    } };
+  const soakFile = join(dir, 'soak.json');
+  const metadata = join(dir, 'metadata.json');
+  const execEvents = join(dir, 'events.jsonl');
+  writeFileSync(soakFile, JSON.stringify(soak));
+  writeFileSync(metadata, JSON.stringify({ runtime: { version } }));
+  writeFileSync(execEvents, events.map((event) => JSON.stringify({ operation: 'exec', ...event })).join('\n') + '\n');
+  execFileSync(process.execPath, [fileURLToPath(new URL('./report.mjs', import.meta.url)), '--version', version,
+    '--soak', soakFile, '--metadata', metadata, '--exec-events', execEvents, '--output-dir', dir]);
+  const report = readFileSync(join(dir, version + '.md'), 'utf8');
+  assert.match(report, /Steady state \| p99 \| 11\.0 ms \| 1 \| test 1/);
+  assert.match(report, /All windows \| p99 \| 22\.0 ms \| 1 \| customer-timeout 1/);
+  assert.doesNotMatch(report, /after-loss|lost-transport/);
+  assert.match(report, /## Host interruptions \(1\)/);
 });
 
 test('generates the paired reports from the archived soak, with identical SLI and exec-tail tables', (t) => {

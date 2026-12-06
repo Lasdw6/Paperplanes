@@ -3,6 +3,7 @@ import { dirname, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { parseArgs } from 'node:util';
 import { createGunzip } from 'node:zlib';
+import { hostInterruptionFor } from './interruptions.mjs';
 import { latency as percentiles, scenarios } from './results.mjs';
 
 const { values: options } = parseArgs({ options: {
@@ -10,12 +11,13 @@ const { values: options } = parseArgs({ options: {
   soak: { type: 'string' }, lease: { type: 'string' }, metadata: { type: 'string' },
   availability: { type: 'string' }, 'exec-events': { type: 'string' },
   'fault-retry': { type: 'string', multiple: true },
+  'interrupted-soak': { type: 'string', multiple: true },
   'output-dir': { type: 'string', default: 'docs/reliability' },
   'pilot-output-dir': { type: 'string' }, help: { type: 'boolean' },
 } });
 const usage = 'node bench/reliability/report.mjs --version vX.Y.Z [--component runtime|pilot] ' +
   '--soak report.json --lease lease.json --metadata release.json [--availability fleet.json] ' +
-  '[--exec-events events.jsonl[.gz]] [--fault-retry report.json] ' +
+  '[--exec-events events.jsonl[.gz]] [--fault-retry report.json] [--interrupted-soak report.json] ' +
   '[--output-dir docs/reliability] [--pilot-output-dir pilot/docs/reliability]';
 if (options.help) {
   console.log(usage);
@@ -33,6 +35,7 @@ const lease = options.lease ? read(options.lease) : undefined;
 const metadata = read(options.metadata);
 const availability = options.availability ? read(options.availability) : undefined;
 const repeats = (options['fault-retry'] ?? []).map(read);
+const interruptedSoaks = (options['interrupted-soak'] ?? []).map(read);
 if (!soak.run_id || !Array.isArray(soak.faults) || !Number.isFinite(soak.measured_ms)) {
   throw new Error('Expected a reliability harness report.json');
 }
@@ -79,6 +82,14 @@ for (const report of [soak, ...repeats]) {
     byFault.set(fault.name, runs);
   }
 }
+for (const report of interruptedSoaks) {
+  if (!report.run_id || runIds.has(report.run_id) || !Number.isFinite(report.measured_ms) ||
+      !report.host_interruptions?.some((item) => item.terminal) || !runtimeHash ||
+      report.host?.services?.['paperplanes-server']?.sha256 !== runtimeHash) {
+    throw new Error('Interrupted soaks must be distinct runs with verified host loss on the same runtime build');
+  }
+  runIds.add(report.run_id);
+}
 
 const text = (value) => value == null ? '—' : String(value).replace(/[\r\n]+/g, ' ')
   .replace(/[&<>]/g, (char) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' })[char])
@@ -117,7 +128,8 @@ async function execTail(file) {
     const event = JSON.parse(line);
     if (event.operation !== 'exec' || !['ok', 'timeout'].includes(event.outcome) ||
         !Number.isFinite(event.duration_ms) || !Number.isFinite(event.elapsed_ms) ||
-        event.elapsed_ms < 0 || event.elapsed_ms >= soak.duration_ms) continue;
+        event.elapsed_ms < 0 || event.elapsed_ms >= soak.duration_ms ||
+        hostInterruptionFor(event, soak.host_interruptions ?? [])) continue;
     const sample = { duration_ms: event.duration_ms, phase: event.phase };
     all.push(sample);
     if (event.fault === undefined) steady.push(sample);
@@ -190,7 +202,8 @@ const matchingRelease = [metadata.runtime, metadata.pilot].every((item) =>
 const allFaultsObserved = requiredFaults.every((name) => byFault.get(name)?.some((fault) =>
   ['pass', 'fail'].includes(fault.status) && fault.checks?.some((check) => check.name === 'fault applied' && check.passed)));
 const fullCoverage = soak.measured_ms >= 21_600_000 && allFaultsObserved && lease?.attempts > 0 &&
-  !lease.results.some((trial) => trial.cleanup_error) && !soak.error && !soak.cleanup_error &&
+  !lease.results.some((trial) => trial.cleanup_error) && !soak.error && !soak.cleanup_error && !soak.host_state_error &&
+  !soak.host_interruptions?.some((item) => item.terminal) &&
   Array.isArray(soak.final_leaks) && matchingRelease && metadata.evidence?.soak && metadata.evidence?.lease;
 const failedLease = !lease || lease.success !== lease.trials;
 const accepted = fullCoverage && ((soak.gate?.status === 'pass' && !failedLease) || Boolean(metadata.owner_decision));
@@ -225,6 +238,14 @@ const slis = table(['SLI', 'Steady state', 'All windows'], [
       ? metric(sli) + ', ' + sli.verified_sentinels + '/' + sli.sentinels + ' sentinels verified' : '—').join(' · ') || '—') + '.',
 ].join('\n');
 
+const interruptionReports = [soak, ...repeats, ...interruptedSoaks].filter((report) => report.host_interruptions);
+const interruptionRows = interruptionReports.flatMap((report) => (report.host_interruptions ?? []).map((item) => [
+  text(report.run_id), text(item.cause), when(item.started_unix_ms),
+  item.terminal ? 'Run ended at ' + hours(report.measured_ms) : when(item.recovered_unix_ms),
+  when(item.last_host_sample_unix_ms), text(item.notice_status),
+  text(Object.entries(item.affected_operations ?? {}).map(([op, count]) => op + ' ' + count).join(', ') || '0'),
+]));
+
 const fields = {
   availability: monthlyAvailability(availability),
   environment: table(['Field', 'Observed'], [
@@ -245,6 +266,11 @@ const fields = {
   ]),
   slis,
   exec_tail: await execTail(options['exec-events']),
+  host_interruptions: interruptionReports.length ? '## Host interruptions (' + interruptionRows.length + ')\n\n' +
+    'The single-host soak reports these observations separately from its data-plane SLIs. ' +
+    'A terminal interruption ends the measured window. Reboot recovery is tracked in the fault matrix.\n' +
+    (interruptionRows.length ? '\n' + table(['Run', 'Cause', 'Started (UTC)', 'Returned (UTC) or run disposition',
+      'Last live host sample (UTC)', 'Notice', 'Affected observations'], interruptionRows) + '\n' : '') : '',
   faults: table(['Fault', 'Expected behavior', 'Outcome', 'Recovery / budget', 'Failed checks', 'Failure issue'],
     [...new Set([...requiredFaults, ...byFault.keys()])].flatMap((name) => {
       const runs = byFault.get(name) ?? [{}];
@@ -261,12 +287,14 @@ const fields = {
     '- Failed checks ' + text(soak.gate?.failed?.join(', ') || 'none recorded'),
     '- Missing evidence ' + text(soak.gate?.insufficient?.filter((item) => !soak.gate.failed?.includes(item)).join(', ') || 'none recorded'),
     '- Run and cleanup errors ' + text([soak.error, soak.cleanup_error, lease?.error].filter(Boolean).join(', ') || 'none recorded'),
+    ...(soak.host_state_error ? ['- Host state error ' + text(soak.host_state_error)] : []),
     '- Spend ' + (Number.isFinite(metadata.spend_usd) ? '$' + number(metadata.spend_usd) + ' ' + text(metadata.spend_basis) : 'unmeasured'),
     '- Owner decision ' + link('Approval and rationale', metadata.owner_decision),
     ...(metadata.notes ?? []).map((note) => '- ' + text(note)),
   ].join('\n'),
 };
 const template = readFileSync(new URL('../../docs/reliability/template.md', import.meta.url), 'utf8');
+const reportTemplate = fields.host_interruptions ? template : template.replace('{{host_interruptions}}\n', '');
 
 function render(component, version, directory) {
   const subject = metadata[component];
@@ -280,7 +308,7 @@ function render(component, version, directory) {
       (matchingRelease ? `<!-- tested-artifact ${subject.commit} ${subject.artifact_sha256} -->\n\n` : '') +
       'Soak gate **' + text(soak.gate?.status ?? 'incomplete') + '**. Release evidence **' + (accepted ? 'accepted' : 'pending') + '**.',
   };
-  return { path: join(directory, version + '.md'), body: template.replace(/\{\{(\w+)\}\}/g, (_, key) => reportFields[key]) };
+  return { path: join(directory, version + '.md'), body: reportTemplate.replace(/\{\{(\w+)\}\}/g, (_, key) => reportFields[key]) };
 }
 
 const outputs = [render(options.component, options.version, options['output-dir'])];
