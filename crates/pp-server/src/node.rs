@@ -128,6 +128,8 @@ pub(crate) enum NodeReply {
     HostCapacity {
         limit: u32,
         current: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        resource: Option<String>,
     },
 }
 
@@ -436,9 +438,15 @@ fn reply_for(result: Result<NodeReply, VmmError>) -> NodeReply {
         Ok(reply) => reply,
         Err(VmmError::GuestBusy) => NodeReply::GuestBusy,
         Err(VmmError::NotFound(id)) => NodeReply::VmMissing(id),
-        Err(VmmError::HostCapacity { limit, current, .. }) => {
-            NodeReply::HostCapacity { limit, current }
-        }
+        Err(VmmError::HostCapacity {
+            resource,
+            limit,
+            current,
+        }) => NodeReply::HostCapacity {
+            limit,
+            current,
+            resource: Some(resource.into()),
+        },
         Err(error) => NodeReply::Error(error.to_string()),
     }
 }
@@ -552,6 +560,22 @@ mod lifecycle_tests;
 mod tests {
     use super::*;
     use std::{io::Read, os::unix::net::UnixListener, thread};
+
+    #[test]
+    fn older_node_capacity_reply_has_no_resource() {
+        let reply = serde_json::from_str::<NodeReply>(
+            r#"{"result":"host_capacity","value":{"limit":118,"current":118}}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            reply,
+            NodeReply::HostCapacity {
+                limit: 118,
+                current: 118,
+                resource: None,
+            }
+        ));
+    }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn node_client_reuses_a_verified_socket_and_reconnects_when_it_closes() {

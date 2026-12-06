@@ -60,7 +60,7 @@ else
     cat > "${!#}/install/install.sh" <<'SCRIPT'
 set -e
 grep -qx 'enable --now paperplanes-spot.timer' "$FIXTURE_LOG"
-grep -qx 'LimitNOFILE=65536' /etc/systemd/system/paperplanes-node.service.d/20-fd-budget.conf
+test -s /etc/systemd/system/paperplanes-node.service.d/20-fd-budget.conf
 printf 'runtime installer ran\n' >> "$FIXTURE_LOG"
 cat > /fixture/bin/paperplanes <<'BINARY'
 #!/bin/bash
@@ -80,6 +80,9 @@ bash "$host_dir/bootstrap.sh"
 test -f /var/lib/paperplanes-bootstrap/ready
 test -x /usr/local/bin/pilot
 grep -qx 'runtime installer ran' "$FIXTURE_LOG"
+unit_limit=$(grep '^LimitNOFILE=' "$host_dir/../../../../install/paperplanes-node.service")
+bootstrap_limit=$(grep '^LimitNOFILE=' /etc/systemd/system/paperplanes-node.service.d/20-fd-budget.conf)
+[[ "$bootstrap_limit" == "$unit_limit" ]]
 # Check that an altered archive is rejected before unzip or installation.
 mkdir -p /fixture/bad-download
 cat > /fixture/bad-download/curl <<'EOF'

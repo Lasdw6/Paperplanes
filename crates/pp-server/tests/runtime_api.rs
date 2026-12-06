@@ -124,6 +124,7 @@ async fn concurrent_creates_enforce_the_profile_and_server_caps() {
                     scope: CapacityScope::Profile,
                     limit: 1,
                     current: 1,
+                    resource: None,
                 })
             );
         }
@@ -147,6 +148,7 @@ async fn concurrent_creates_enforce_the_profile_and_server_caps() {
             scope: CapacityScope::Server,
             limit: 2,
             current: 2,
+            resource: None,
         })
     );
     let listed: List<Sandbox> =

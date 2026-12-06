@@ -191,7 +191,7 @@ paths:
     post:
       tags:
       - sandboxes
-      description: Requires operate scope. Capacity conflicts use capacity_exceeded and include the scope, limit and current reservation count.
+      description: Requires operate scope. Capacity conflicts use capacity_exceeded and include the scope, limit and current usage. A host rejection can also identify the binding resource.
       operationId: createSandbox
       parameters:
       - name: Idempotency-Key
@@ -982,6 +982,11 @@ components:
           type: integer
           format: int32
           minimum: 0
+        resource:
+          type:
+          - string
+          - 'null'
+          description: Binding host resource when reported by the node.
         scope:
           $ref: '#/components/schemas/CapacityScope'
     CapacityScope:

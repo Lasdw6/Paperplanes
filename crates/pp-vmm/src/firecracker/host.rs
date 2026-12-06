@@ -650,6 +650,15 @@ pub(super) fn vm_fd_capacity() -> io::Result<usize> {
         vm_ceiling = ceiling,
         "node file descriptor budget"
     );
+    if ceiling < usize::from(super::MAX_SLOTS) {
+        tracing::warn!(
+            nofile_hard = limit.rlim_max,
+            startup_open_fds = open,
+            vm_ceiling = ceiling,
+            network_slots = super::MAX_SLOTS,
+            "node file descriptor budget is below the network slot ceiling"
+        );
+    }
     Ok(ceiling)
 }
 
@@ -671,9 +680,10 @@ pub(super) fn host_fd_headroom(vcpus: u16) -> io::Result<bool> {
     Ok(available >= 1_024 + 64 + 8 * u64::from(vcpus))
 }
 
-// Account for a persistent pidfd per VM, parallel staging, socket calls and
-// child processes. Keep a separate reserve for cleanup.
+// Each VM keeps a pidfd for exit monitoring. Concurrent boots also hold staging
+// file descriptors, child-process descriptors and Firecracker API and vsock sockets.
 const FD_PER_VM: u64 = 8;
+// Keep cleanup headroom outside the per-VM budget.
 const FD_RESERVE: u64 = 64;
 
 fn fd_capacity(soft: u64, open: u64) -> usize {

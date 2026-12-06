@@ -159,11 +159,14 @@ pub struct ApiError {
     pub details: Option<CapacityDetails>,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize, ToSchema)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize, ToSchema)]
 pub struct CapacityDetails {
     pub scope: CapacityScope,
     pub limit: u32,
     pub current: u32,
+    /// Binding host resource when reported by the node.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize, ToSchema)]

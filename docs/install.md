@@ -429,7 +429,11 @@ The installed standalone node unit and the R1 host bootstrap set
 the inherited hard limit and logs the effective limits, startup open count,
 cleanup reserve, per-VM allowance and resulting `vm_ceiling` in the
 `node file descriptor budget` event. Set the same systemd limit on older
-drained nodes to increase the descriptor budget before their next restart.
+drained nodes to increase the descriptor budget, then apply the service change.
+
+```sh
+sudo systemctl daemon-reload && sudo systemctl restart paperplanes-node
+```
 
 Memory ratios above 1 require encrypted disk swap on a dedicated host and a
 Linux kernel with cgroup v2 swap accounting and memory PSI enabled
