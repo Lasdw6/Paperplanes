@@ -39,6 +39,10 @@ Steady state excludes injection, recovery, and reconciliation windows. The all-w
 
 {{slis}}
 
+### What drives exec tail latency
+
+{{exec_tail}}
+
 ## Fault matrix
 
 {{faults}}

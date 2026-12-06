@@ -5,7 +5,7 @@
 3. Calibrate density and run the [soak harness](../../bench/reliability/README.md) from an external Linux runner. Use the established 24-hour release run and cover the full fault matrix. The six-hour plan below is also suitable for a first validation run. The release report records a shorter run as incomplete unless the existing gate independently passes.
 4. On an empty, dedicated hosted fixture, configure the [hosted management listener](../hosted-runtime.md) with the agent profile and a lease maximum of at least 24 seconds. Run the lease probe below using separate lifecycle and customer-delete token files. Use test credentials for the dedicated account and fixture.
 5. Store the soak, lease, fault, and host evidence where reviewers can access it. Link failures to issues with the relevant run ID, expected and observed behavior, and a reproduction. Keep the first run alongside any repeats. Any release with a flagged or incomplete gate needs an explicit owner decision in the report.
-6. Generate `docs/reliability/VERSION.md` from the actual evidence. For a Pilot release, generate the report with `--component pilot` and put it in the Pilot repo. Submit the report in a PR. Once it is on `main`, dispatch the Release workflow with that version. It verifies the report against the tag and staged checksum, attaches it to the draft, and publishes the release.
+6. Generate the runtime and Pilot reports in one `report.mjs` invocation with the same evidence and metadata. Use `--pilot-output-dir` for the Pilot checkout's `docs/reliability` directory. Submit each report at `docs/reliability/VERSION.md` in a PR. Once the applicable report is on `main`, dispatch the Release workflow with that version. It verifies the report against the tag and staged checksum, attaches it to the draft, and publishes the release.
 
 ## Monthly availability evidence
 
@@ -57,11 +57,12 @@ The lease probe configuration contains the fields below. Use the private loopbac
 ~~~sh
 node bench/reliability/lease.mjs --config hosted.json --trials 10 \
   --out lease.json --approve-delete-created
-node bench/reliability/report.mjs --version "$VERSION" --soak soak/report.json \
-  --lease lease.json --metadata release-metadata.json
+node bench/reliability/report.mjs --version "$RUNTIME_VERSION" --soak soak/report.json \
+  --exec-events soak/events.jsonl --lease lease.json --metadata release-metadata.json \
+  --pilot-output-dir "$PILOT_CHECKOUT/docs/reliability"
 ~~~
 
-The generator uses [the report template](template.md). The metadata object describes the measured release pair. Use these keys.
+The generator uses [the report template](template.md) and reads the Pilot report version from `pilot.version` in the shared metadata. Commit the metadata to the evidence bundle and link it from both reports. The generator inputs contain measurements and release provenance. Keep private probe configuration and credential files outside the committed evidence. The event input can be JSONL or gzip-compressed JSONL.
 
 Pass `--fault-retry report.json` for each repeat on the same host and runtime build. The report displays both observations and keeps the steady-state SLIs from the original soak.
 
@@ -71,7 +72,9 @@ Pass `--fault-retry report.json` for each repeat on the same host and runtime bu
 | `pilot` | `version`, source `commit`, `binary_sha256` of the installed Pilot, and `artifact_sha256` of its release archive |
 | `host`, `runner`, `firecracker` | Instance types and storage/network characteristics, runner location, and Firecracker version |
 | `evidence` | HTTPS links for `soak`, `lease`, and related artifacts such as density, events, host snapshots, and cleanup audit |
-| `issues` | Object from fault name to issue URL |
+| `issues` | Object from failed fault name to issue URL |
+| `follow_ups` | Object from follow-up label to issue URL, including diagnostics associated with passed faults |
+| `exec_workload` | Observed commands behind the phases that make up the exec tail when raw events are provided |
 | `owner_decision` | HTTPS link to the owner's explicit acceptance and rationale for a flagged or incomplete gate |
 | `spend_usd`, `spend_basis`, `notes` | Cost, how it was measured or estimated, and observation limits |
 

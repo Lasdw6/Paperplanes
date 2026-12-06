@@ -1,0 +1,54 @@
+{
+  "runtime": {
+    "version": "v0.1.0-alpha.11",
+    "commit": "dce06bd1e866bc7e64f4ceb889e857ba35cb2377",
+    "binary_sha256": "22942256a849c14e1e531ed12bd578f516d7bf583f7e7991551f07df6b6d66a0",
+    "artifact_sha256": "22942256a849c14e1e531ed12bd578f516d7bf583f7e7991551f07df6b6d66a0",
+    "guest_image_sha256": "d068db5caa31f4106f5ae45b2aac6a055f6bc52cae370ab8b5cd0778d93b0730"
+  },
+  "pilot": {
+    "version": "v0.1.0-alpha.3",
+    "commit": "4b48d94ee7e961f0008eea5992cdad801d22f078",
+    "binary_sha256": "19738cafc3109bc7c49a40c55faa24a8507733dde848847ce2578c4383bfaaad",
+    "artifact_sha256": "e59b45cd3b69cb02b4f9b927ece6bcbd2e0bb4aa30b67588dbe52d4b2d7b378c"
+  },
+  "host": "EC2 c8i.4xlarge Spot, nested KVM, us-east-2c, Ubuntu 24.04, 128 GiB gp3 XFS sandbox volume",
+  "runner": "External Linux runner on WSL, SSH data and observation tunnels",
+  "firecracker": "v1.14.1",
+  "exec_workload": "Every request at or above p95 or p99 on this run was the CPU-bound test phase. This phase ran node -e with two worker threads, each doing 12 million PBKDF2-SHA256 iterations in a one-vCPU guest. The heartbeat phase ran sha256sum on a marker file.",
+  "evidence": {
+    "Canonical runtime evidence bundle": "https://github.com/Lasdw6/Paperplanes/pull/88/files",
+    "soak": "https://github.com/Lasdw6/Paperplanes/pull/88/files#diff-82d0d5787419091a25f03322e63e5c7995626feb19b48b13b524a26ddab6e4c3",
+    "Raw soak events": "https://github.com/Lasdw6/Paperplanes/pull/88/files#diff-c42515b2ed15d70f33856d9874a47134976844865b3d1253639a032b5249d1f4",
+    "lease": "https://github.com/Lasdw6/Paperplanes/pull/88/files#diff-9f287d0f5ea95a769c98e2f4474d3de7ab69c9cf0ca369f6256a501d6331913c",
+    "Density calibration": "https://github.com/Lasdw6/Paperplanes/pull/88/files#diff-4fc6b1aeb16b9aa56c78ed7bed1948fc7ff6e4b167f8cb1797d1defe3747ede9",
+    "release-metadata.json": "https://github.com/Lasdw6/Paperplanes/pull/88/files#diff-7c20f9cb9f7107c2c76c44ad50ea51ca15217ce306a4b1109eb116ef1ce4511c",
+    "AWS teardown": "https://github.com/Lasdw6/Paperplanes/pull/88/files#diff-19b2876e9c6779b1d8943d1ecf67eb6ea657ef482c5edbcc618019db5060a893",
+    "cost-estimate.json": "https://github.com/Lasdw6/Paperplanes/blob/f1061b75e75b0f23b28b28f1beae6fd7ac5d441b/docs/reliability/v0.1.0-alpha.11-evidence/cost-estimate.json",
+    "Runtime release": "https://github.com/Lasdw6/Paperplanes/releases/tag/v0.1.0-alpha.11",
+    "Pilot release": "https://github.com/Lasdw6/paperplanes-pilot/releases/tag/v0.1.0-alpha.3",
+    "AWS gp3 rates": "https://aws.amazon.com/ebs/pricing/",
+    "AWS IPv4 rates": "https://aws.amazon.com/vpc/pricing/",
+    "Interrupted Spot attempt": "https://github.com/Lasdw6/Paperplanes/pull/88/files#diff-489ca83867a19015ee530ac39f8a7502e277377afe0336c7d47d0e5d8a0297fc",
+    "Spot interruption issue": "https://github.com/Lasdw6/Paperplanes/issues/104"
+  },
+  "issues": {
+    "near-full-sandboxes": "https://github.com/Lasdw6/Paperplanes/issues/91"
+  },
+  "follow_ups": {
+    "#79 Guest OOM response diagnostic": "https://github.com/Lasdw6/Paperplanes/issues/79",
+    "#94 Abrupt reboot injector fix": "https://github.com/Lasdw6/Paperplanes/issues/94"
+  },
+  "spend_usd": 2.93780295041816,
+  "spend_basis": "estimated from regional Spot price, gp3 and public IPv4 rates through termination request",
+  "notes": [
+    "The public release binaries and runtime image were installed from verified release assets. Pilot was enrolled through the isolated local console UI. The gateway test used the pilot.paperplanes.sh hostname mapped to that console by a private SSH reverse tunnel.",
+    "The density calibration passed through 2 concurrent sandboxes. The soak held 2 lanes and mixed CI churn with long-lived agent work and parked sandboxes.",
+    "The first abrupt reboot attempt failed in the injector before the reset. The systemd drop-in path was corrected before the replacement run.",
+    "Alpha.11 returned guest exit 137 and incremented the in-guest OOM counter while the sandbox stayed responsive. The exec response omitted the OOM counter.",
+    "This was a six-hour, single-host validation. The published report includes the survival exposure and the 95% upper bound, plus evidence the 24-hour release gate still requires.",
+    "Evidence files and generator metadata are in docs/reliability/v0.1.0-alpha.11-evidence in the runtime pull request.",
+    "The regional Standard On-Demand vCPU quota was full, so both validation hosts used Spot.",
+    "EC2 reclaimed the original host after 3h01m of the first soak. That interrupted run is archived separately with its embedded density knee. Its calibration file is unavailable. SLIs above cover the full replacement run. The cost estimate includes both hosts."
+  ]
+}

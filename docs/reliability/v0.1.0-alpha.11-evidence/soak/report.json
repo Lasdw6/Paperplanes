@@ -75,7 +75,7 @@
     "passing_attempts": 2,
     "failing_attempts": 2
   },
-  "density_report": "/home/ps/pp-rel-tools/evidence/density/report.json",
+  "density_report": "../density/report.json",
   "fraction_requested": 1,
   "fraction_actual": 1,
   "target": 2,

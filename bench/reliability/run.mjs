@@ -1,7 +1,7 @@
 import { execFile } from 'node:child_process';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { appendFileSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { join, relative, sep } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { isDeepStrictEqual, parseArgs, promisify } from 'node:util';
 import { PaperplanesHttpClient } from '../../clients/node/index.js';
@@ -722,7 +722,8 @@ async function main() {
   const target = Math.max(1, Math.floor(density.knee.last_pass * fraction));
   if ((await inventory()).length) throw new Error('Runtime must start with an empty dedicated fleet');
   mkdirSync(options.out);
-  report = { run_id: runId, host: meta, knee: density.knee, density_report: options.density,
+  report = { run_id: runId, host: meta, knee: density.knee,
+    density_report: relative(options.out, options.density).split(sep).join('/'),
     fraction_requested: fraction, fraction_actual: target / density.knee.last_pass, target, duration_ms: duration,
     clone_init: { status: 'not-run' } };
   console.log('Reliability run ' + runId + ' writing to ' + options.out);

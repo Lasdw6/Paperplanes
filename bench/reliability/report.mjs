@@ -1,24 +1,31 @@
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { createReadStream, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
+import { createInterface } from 'node:readline';
 import { parseArgs } from 'node:util';
-import { scenarios } from './results.mjs';
+import { createGunzip } from 'node:zlib';
+import { latency as percentiles, scenarios } from './results.mjs';
 
 const { values: options } = parseArgs({ options: {
   version: { type: 'string' }, component: { type: 'string', default: 'runtime' },
   soak: { type: 'string' }, lease: { type: 'string' }, metadata: { type: 'string' },
-  availability: { type: 'string' },
+  availability: { type: 'string' }, 'exec-events': { type: 'string' },
   'fault-retry': { type: 'string', multiple: true },
-  'output-dir': { type: 'string', default: 'docs/reliability' }, help: { type: 'boolean' },
+  'output-dir': { type: 'string', default: 'docs/reliability' },
+  'pilot-output-dir': { type: 'string' }, help: { type: 'boolean' },
 } });
 const usage = 'node bench/reliability/report.mjs --version vX.Y.Z [--component runtime|pilot] ' +
   '--soak report.json --lease lease.json --metadata release.json [--availability fleet.json] ' +
-  '[--fault-retry report.json] [--output-dir docs/reliability]';
+  '[--exec-events events.jsonl[.gz]] [--fault-retry report.json] ' +
+  '[--output-dir docs/reliability] [--pilot-output-dir pilot/docs/reliability]';
 if (options.help) {
   console.log(usage);
   process.exit(0);
 }
-if (!/^v\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(options.version) ||
-    !['runtime', 'pilot'].includes(options.component) || !options.soak || !options.metadata) throw new Error(usage);
+const versionPattern = /^v\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
+if (!versionPattern.test(options.version) || !['runtime', 'pilot'].includes(options.component) ||
+    !options.soak || !options.metadata || (options['pilot-output-dir'] && options.component !== 'runtime')) {
+  throw new Error(usage);
+}
 
 const read = (file) => JSON.parse(readFileSync(file, 'utf8'));
 const soak = read(options.soak);
@@ -26,8 +33,6 @@ const lease = options.lease ? read(options.lease) : undefined;
 const metadata = read(options.metadata);
 const availability = options.availability ? read(options.availability) : undefined;
 const repeats = (options['fault-retry'] ?? []).map(read);
-const subject = metadata[options.component];
-if (subject?.version !== options.version) throw new Error('Tested component version must match the report filename');
 if (!soak.run_id || !Array.isArray(soak.faults) || !Number.isFinite(soak.measured_ms)) {
   throw new Error('Expected a reliability harness report.json');
 }
@@ -97,6 +102,60 @@ const link = (label, value) => {
 };
 const hex = (value, length) => typeof value === 'string' && value.length === length && /^[0-9a-f]+$/.test(value);
 
+async function execTail(file) {
+  const limit = 'Exec timing covers the full request, including guest command wall time. ' +
+    'These measurements cannot separate command wall time from runner, runtime, transport, or guest-agent overhead.';
+  if (!file) return limit;
+  if (!Number.isFinite(soak.duration_ms)) throw new Error('Exec event analysis requires the soak duration');
+  const source = createReadStream(file);
+  const input = file.endsWith('.gz') ? source.pipe(createGunzip()) : source;
+  if (input !== source) source.on('error', (error) => input.destroy(error));
+  const all = [];
+  const steady = [];
+  for await (const line of createInterface({ input, crlfDelay: Infinity })) {
+    if (!line) continue;
+    const event = JSON.parse(line);
+    if (event.operation !== 'exec' || !['ok', 'timeout'].includes(event.outcome) ||
+        !Number.isFinite(event.duration_ms) || !Number.isFinite(event.elapsed_ms) ||
+        event.elapsed_ms < 0 || event.elapsed_ms >= soak.duration_ms) continue;
+    const sample = { duration_ms: event.duration_ms, phase: event.phase };
+    all.push(sample);
+    if (event.fault === undefined) steady.push(sample);
+  }
+  const rows = [];
+  for (const [window, events] of [['steady', steady], ['all', all]]) {
+    const actual = percentiles(events.map((event) => event.duration_ms));
+    const expected = soak.slis?.[window]?.exec?.latency_ms;
+    if (!expected || ['n', 'p50', 'p95', 'p99'].some((key) => actual[key] !== expected[key])) {
+      throw new Error('Exec events do not match the ' + window + ' soak latency summary');
+    }
+    for (const rank of ['p95', 'p99']) {
+      const threshold = actual[rank];
+      if (threshold === null) continue;
+      const phases = new Map();
+      let count = 0;
+      for (const event of events) {
+        if (event.duration_ms < threshold) continue;
+        const phase = event.phase ?? 'unknown';
+        phases.set(phase, (phases.get(phase) ?? 0) + 1);
+        count++;
+      }
+      const counts = [...phases].sort((a, b) => b[1] - a[1]);
+      rows.push([window === 'steady' ? 'Steady state' : 'All windows', rank, ms(threshold), count,
+        counts.map(([phase, n]) => text(phase) + ' ' + n).join(', ')]);
+    }
+  }
+  if (!rows.length) return limit;
+  const phaseLatency = (select) => latency(percentiles(steady.filter(select).map((event) => event.duration_ms)));
+  return [limit, table(['Window', 'Rank', 'Request latency', 'At or above rank', 'Workload phases'], rows),
+    metadata.exec_workload ? text(metadata.exec_workload) : null,
+    'Steady-state request p50 / p95 / p99 for the `test` phase were ' +
+    phaseLatency((event) => event.phase === 'test') + '. Across all other phases they were ' +
+    phaseLatency((event) => event.phase !== 'test') + '. The `heartbeat` probe measured ' +
+    phaseLatency((event) => event.phase === 'heartbeat') + '.',
+  ].filter(Boolean).join('\n\n');
+}
+
 function monthlyAvailability(evidence) {
   if (!evidence) {
     return '**Monthly fleet SLI unmeasured.** The soak harness exercises one host. Its request SLIs and fault results below are single-host evidence.';
@@ -147,7 +206,7 @@ const slis = table(['SLI', 'Steady state', 'All windows'], [
   row('Create latency p50 / p95 / p99', ({ create }) => latency(create?.latency_ms)),
   row('Create latency p99.9', ({ create }) => ms(create?.latency_ms?.p999)),
   row('Exec success', ({ exec }) => metric(exec)),
-  row('Exec latency p50 / p95 / p99', ({ exec }) => latency(exec?.latency_ms)),
+  row('Exec request latency p50 / p95 / p99', ({ exec }) => latency(exec?.latency_ms)),
   row('Expected customer deadlines', ({ exec }) => text(exec?.customer_timeouts)),
   row('Upload acknowledgement', ({ file_transfer }) => metric(file_transfer?.upload)),
   row('Download and byte validation', ({ file_transfer }) => metric(file_transfer?.download)),
@@ -167,10 +226,6 @@ const slis = table(['SLI', 'Steady state', 'All windows'], [
 ].join('\n');
 
 const fields = {
-  title: (options.component === 'pilot' ? 'Pilot' : 'Runtime') + ' ' + options.version + ' reliability report',
-  eligibility: `<!-- paperplanes-reliability ${options.component} ${options.version} ${accepted ? 'accepted' : 'pending'} -->\n\n` +
-    (matchingRelease ? `<!-- tested-artifact ${subject.commit} ${subject.artifact_sha256} -->\n\n` : '') +
-    'Soak gate **' + text(soak.gate?.status ?? 'incomplete') + '**. Release evidence **' + (accepted ? 'accepted' : 'pending') + '**.',
   availability: monthlyAvailability(availability),
   environment: table(['Field', 'Observed'], [
     ['Runtime version and commit', text(metadata.runtime?.version) + ' · ' + text(metadata.runtime?.commit)],
@@ -189,17 +244,19 @@ const fields = {
     ['Requested and measured duration', hours(soak.duration_ms) + ' / ' + hours(soak.measured_ms)],
   ]),
   slis,
-  faults: table(['Fault', 'Expected behavior', 'Outcome', 'Recovery / budget', 'Failed checks', 'Issue'],
+  exec_tail: await execTail(options['exec-events']),
+  faults: table(['Fault', 'Expected behavior', 'Outcome', 'Recovery / budget', 'Failed checks', 'Failure issue'],
     [...new Set([...requiredFaults, ...byFault.keys()])].flatMap((name) => {
       const runs = byFault.get(name) ?? [{}];
       return runs.map((fault) => [text(name), faultExpectations[name], text(fault.status ?? 'unmeasured') +
         (fault.retry_run_id ? ' · repeat ' + text(fault.retry_run_id) : ''),
         ms(fault.recovery_ms) + ' / ' + scenarios[name].max_ms / 1000 + ' s',
         text(fault.checks?.filter((check) => !check.passed).map((check) => check.name).join(', ') || null),
-        link('Issue', metadata.issues?.[name])]);
+        link('Issue', fault.status === 'fail' ? metadata.issues?.[name] : undefined)]);
     })),
   disposition: [
     '- Evidence ' + Object.entries(metadata.evidence ?? {}).map(([label, url]) => link(label, url)).join(' · '),
+    ...Object.entries(metadata.follow_ups ?? {}).map(([label, url]) => '- Follow-up ' + link(label, url)),
     '- Final resource findings ' + text(soak.final_leaks?.join(', ') || (soak.final_leaks ? 'none' : 'unmeasured')),
     '- Failed checks ' + text(soak.gate?.failed?.join(', ') || 'none recorded'),
     '- Missing evidence ' + text(soak.gate?.insufficient?.filter((item) => !soak.gate.failed?.includes(item)).join(', ') || 'none recorded'),
@@ -210,7 +267,30 @@ const fields = {
   ].join('\n'),
 };
 const template = readFileSync(new URL('../../docs/reliability/template.md', import.meta.url), 'utf8');
-mkdirSync(options['output-dir'], { recursive: true });
-const output = join(options['output-dir'], options.version + '.md');
-writeFileSync(output, template.replace(/\{\{(\w+)\}\}/g, (_, key) => fields[key]), { flag: 'wx' });
-console.log(output);
+
+function render(component, version, directory) {
+  const subject = metadata[component];
+  if (!versionPattern.test(version) || subject?.version !== version) {
+    throw new Error('Tested component version must match the report filename');
+  }
+  const reportFields = {
+    ...fields,
+    title: (component === 'pilot' ? 'Pilot' : 'Runtime') + ' ' + version + ' reliability report',
+    eligibility: `<!-- paperplanes-reliability ${component} ${version} ${accepted ? 'accepted' : 'pending'} -->\n\n` +
+      (matchingRelease ? `<!-- tested-artifact ${subject.commit} ${subject.artifact_sha256} -->\n\n` : '') +
+      'Soak gate **' + text(soak.gate?.status ?? 'incomplete') + '**. Release evidence **' + (accepted ? 'accepted' : 'pending') + '**.',
+  };
+  return { path: join(directory, version + '.md'), body: template.replace(/\{\{(\w+)\}\}/g, (_, key) => reportFields[key]) };
+}
+
+const outputs = [render(options.component, options.version, options['output-dir'])];
+if (options['pilot-output-dir']) outputs.push(render('pilot', metadata.pilot?.version, options['pilot-output-dir']));
+if (new Set(outputs.map((output) => resolve(output.path))).size !== outputs.length ||
+    outputs.some((output) => existsSync(output.path))) {
+  throw new Error('Report output filenames must be distinct and must not already exist');
+}
+for (const output of outputs) mkdirSync(dirname(output.path), { recursive: true });
+for (const output of outputs) {
+  writeFileSync(output.path, output.body, { flag: 'wx' });
+  console.log(output.path);
+}

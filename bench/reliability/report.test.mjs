@@ -75,3 +75,25 @@ test('published report requires the measured tag, full suite evidence and a rele
     { ...availability, good_minutes: 43156, unobserved_minutes: 4 });
   assert.match(misses, /43156\/43200 \| 40 \| 4 \| 43\.20 \| missed/);
 });
+
+test('generates the paired reports from the archived soak, with identical SLI and exec-tail tables', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'paperplanes-reliability-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const script = fileURLToPath(new URL('./report.mjs', import.meta.url));
+  const evidence = fileURLToPath(new URL('../../docs/reliability/v0.1.0-alpha.11-evidence/', import.meta.url));
+  const runtimeDir = join(dir, 'runtime');
+  const pilotDir = join(dir, 'pilot');
+  execFileSync(process.execPath, [script, '--version', 'v0.1.0-alpha.11',
+    '--soak', join(evidence, 'soak/report.json'), '--exec-events', join(evidence, 'soak/events.jsonl.gz'),
+    '--lease', join(evidence, 'lease.json'), '--metadata', join(evidence, 'release-metadata.json'),
+    '--output-dir', runtimeDir, '--pilot-output-dir', pilotDir]);
+
+  const runtime = readFileSync(join(runtimeDir, 'v0.1.0-alpha.11.md'), 'utf8');
+  const pilot = readFileSync(join(pilotDir, 'v0.1.0-alpha.3.md'), 'utf8');
+  assert.equal(runtime, readFileSync(join(evidence, '../v0.1.0-alpha.11.md'), 'utf8'));
+  const slis = /## Service-level indicators\n[\s\S]+?(?=## Fault matrix)/;
+  assert.equal(runtime.match(slis)[0], pilot.match(slis)[0]);
+  assert.match(pilot, /paperplanes-reliability pilot v0.1.0-alpha.3 pending/);
+  assert.match(pilot, /Steady state \| p95 \| 3293\.4 ms \| 881 \| test 881/);
+  assert.match(pilot, /Steady state \| p99 \| 3454\.4 ms \| 177 \| test 177/);
+});

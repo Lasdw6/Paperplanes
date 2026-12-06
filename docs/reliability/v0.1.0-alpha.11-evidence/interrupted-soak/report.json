@@ -73,7 +73,7 @@
     "first_fail": 3,
     "evidence": []
   },
-  "density_report": "/home/ps/pp-rel-tools/evidence/density/report.json",
+  "density_report": null,
   "fraction_requested": 1,
   "fraction_actual": 1,
   "target": 2,

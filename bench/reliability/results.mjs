@@ -35,7 +35,7 @@ export function execOutcome(status, data, expectedTimeout, customerDeadline = ex
 const rate = (n, d) => d ? n / d : null;
 const measuredOperations = new Set(['create', 'exec', 'upload', 'download', 'delete', 'survival']);
 
-function latency(samples) {
+export function latency(samples) {
   const times = [...samples].sort((a, b) => a - b);
   const percentile = (p) => times[Math.ceil(p * times.length) - 1] ?? null;
   return { n: times.length, p50: percentile(0.5), p95: percentile(0.95),
