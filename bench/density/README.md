@@ -18,7 +18,7 @@ The large tier limits Turbo task concurrency to two after the default workload e
 1. Establish the same-host single-VM baseline from 20 sequential creates with fresh guests. Five of those trials run the full workload. Every density step creates a fresh cohort concurrently, waits for every VM to be ready, runs the same setup, then starts the hold together. The hold is at least 300 seconds and four completed cycles per VM by default. Active guests run continuously and issue the short exec between cycles because the runtime allows one guest operation per VM.
 2. Step through 2, 4, 8, 16, 32, 48, 64 and 96 where applicable, plus counts at 1×, 2×, 4× and 8×. The default sweep includes one VM above the smaller of the installed server and profile caps. On an operator-configured runtime, the targets use the logical CPU count reported by node admission. Older releases use unique online socket/core pairs from `lscpu`. The report records that choice in `cpu_ratio_denominator` and includes any observed runtime policy. Set each policy on the node before starting its run.
 3. Compare nearest-rank p50 and p95 for runner-observed create and exec latency. A latency metric degrades when its p50 increase exceeds the larger of 10% or 5 ms (25 ms for create) and its p95 increase exceeds the larger of 20% or 20 ms. For the small tier, the median sum of CPU, install and probe time degrades strictly above 115% of its baseline. For the large tier, apply the same rule to the sum of install and typecheck time. Use only complete cycles and up to four evenly distributed observations per VM. Preserve the original phase, fixture and sample timings.
-4. Any sandbox/API error, failed command, VM loss, OOM kill or timeout also fails a step. Use sustained full memory and I/O PSI and CPU PSI to attribute the binding resource. PSI alone does not degrade a cohort or invalidate a single-VM baseline. Missing host telemetry, an unverified host/API pairing or a failed workload baseline invalidates the run.
+4. Sandbox/API errors, failed commands, VM loss, OOM kills and timeouts fail the health grade. A sampled hold also fails health on any full memory PSI or when two consecutive intervals each exceed 5% full I/O PSI. This rule applies to every tier, including `--health-only` and `--capacity-only`. The `held` grade tracks whether the entire cohort was present throughout a recorded hold. The `healthy` grade adds operation success, OOM and pressure checks. Latency thresholds affect the sweep result separately. Missing host telemetry, an unverified host/API pairing or a failed workload baseline invalidates the run.
 5. Continue past an isolated failing trial. Require two failed attempts at a count before ending the ascending sweep, then bisect its interval with the preceding pass. Require two passing attempts at the reported lower boundary as well. A third attempt resolves a split result. A fully passing custom sweep reports a confirmed lower bound. Each ratio row gives the target and the highest measured passing count within the cap. A stock admission limit can censor the higher ratios.
 
 Use `--resume OLD_DIR --out NEW_DIR` to reassess a completed run and continue the sweep using its original trials and host samples. For a lost controller, retain only saved trials and set `checkpoint_recovered_at` after verifying that the old controller has exited and the sandbox inventory is empty. The harness checks the host, profile, runtime binaries and capacity references before reusing those measurements.
@@ -33,7 +33,7 @@ once without a single-guest baseline or a latency knee.
 
 ### Attribute the limit
 
-`report.json` stores the installed profile, runtime binary SHA-256, service arguments, workload/hold metrics, phase-level counters and binding-resource evidence at the first failed count. `host.jsonl` records timestamped PSI totals, CPU ticks including steal, host and per-VM cgroups, memory events and RSS, filesystem free space, device I/O, per-interface counters and TCP stats, open files, netns inventory and available runtime journal events. The two files join on sampler sequence and sandbox ID. `summary.md` gives the staircase at a glance. Treat IDs and journal text as internal data.
+`report.json` stores the installed profile, runtime binary SHA-256, service arguments, workload/hold metrics, phase-level counters and binding-resource evidence at the first failed count. Each assessed step includes `grades.held` and `grades.healthy`. A null `held` means there was no recorded hold. `host.jsonl` records timestamped PSI totals, CPU ticks including steal, host and per-VM cgroups, memory events and RSS, filesystem free space, device I/O, per-interface counters and TCP stats, open files, netns inventory and available runtime journal events. The two files join on sampler sequence and sandbox ID. `summary.md` gives the staircase at a glance. Treat IDs and journal text as internal data.
 
 | Suspect | Check against the previous passing step |
 | --- | --- |
@@ -99,8 +99,8 @@ fleet (server) and profile count limits separately under `admission_limit`.
 To measure standing density at the smallest passing size, run `min-idle` and
 `min-light` with `--health-only --create-batch 64` and enough sandbox storage
 for the full cohort. Health-only runs retain latency and workload timings and
-grade the cohort on successful operations, guest and host health, and VM
-survival. The runner batches post-hold guest OOM probes separately from
+use the same operation, OOM and full PSI checks described above. The runner
+batches post-hold guest OOM probes separately from
 timed workload cycles. Report these holds alongside the separate burst
 results and keep the network, disk, and warm-pool settings in the evidence.
 

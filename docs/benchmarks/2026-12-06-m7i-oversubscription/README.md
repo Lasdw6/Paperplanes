@@ -66,21 +66,29 @@ Both 128 MiB tiers use 1 vCPU, a 4 GiB writable disk and 8× CPU and memory
 policies. The runner creates in batches of 64 and holds each assembled cohort
 for five minutes. Every guest completes a file round trip, then answers a
 health exec on a staggered five-second schedule. The light tier also launches
-Node with a 16 MiB heap limit to verify the file in each cycle. Passing
-the workload checks requires successful operations and guest survival. The
-table also reports pressure using the same health criterion as the
-2 vCPU runs. Full I/O pressure is sustained when two consecutive sampling
-intervals each exceed 5% full I/O PSI. The five-minute holds do not apply
-the standard-tier latency thresholds.
+Node with a 16 MiB heap limit to verify the file in each cycle. A cohort
+**held** when every requested guest was present throughout the recorded
+hold. **Healthy** also requires successful operations, zero OOM kills,
+zero full memory PSI and zero sustained full I/O PSI. The minimum-size
+and 2 vCPU cohorts use that same rule. Full I/O pressure is sustained when
+two consecutive sampling intervals each exceed 5% full I/O PSI. The
+five-minute holds skip the standard-tier latency thresholds.
 
-| 128 MiB workload, 8× CPU and memory | Hold result | First failed count | Create p50 / p95 | Health exec p50 / p95 | Compute per sandbox-hour |
+The [cohort grades](raw/cohort-grades.json) apply the current harness rule
+to each archived step. The original reports retain the harness verdicts
+and search boundaries recorded during the run. For example, the 592-guest
+holds cleared the original workload checks and fail the current health
+grade on sustained full I/O PSI. Reproduce the grades with
+`node bench/density/regrade.mjs docs/benchmarks/2026-12-06-m7i-oversubscription/raw`.
+
+| 128 MiB workload, 8× CPU and memory | Hold result | First create or workload failure | Create p50 / p95 | Health exec p50 / p95 | Compute per sandbox-hour |
 | --- | --- | ---: | ---: | ---: | ---: |
 | [Idle, raised descriptor limit](raw/min-idle-128-retry/report.json.gz) | **592 held**, zero OOM or full memory PSI, gp3 saturated with 38.9% full I/O PSI p95 | 593 | 924.77 / 1,581.76 ms | 4.50 / 4.94 ms | $0.00817 |
 | [Light, raised descriptor limit](raw/min-light-128/report.json.gz) | **592 held**, zero OOM or full memory PSI, gp3 saturated with 13.0% full I/O PSI p95 | 593, one admission rejection | 925.99 / 1,572.67 ms | 4.20 / 4.80 ms | $0.00817 |
-| [Idle, default descriptor limit](raw/min-idle-128/report.json.gz) | **32 held**, highest observed minimum-size count with zero sustained full I/O PSI | — | 235.56 / 280.25 ms | 6.09 / 6.98 ms | $0.15120 |
+| [Idle, default descriptor limit](raw/min-idle-128/report.json.gz) | **32 healthy**, highest observed minimum-size count with zero sustained full I/O PSI | — | 235.56 / 280.25 ms | 6.09 / 6.98 ms | $0.15120 |
 | [Idle, default descriptor limit](raw/min-idle-128/report.json.gz) | 118 held with sustained full I/O PSI | 119 | 356.58 / 741.56 ms | 5.64 / 6.10 ms | $0.04100 |
 
-The latency values come from the second passing hold at each reported count,
+The latency values come from the second completed hold at each reported count,
 with a single observed hold at 32. The maximum with zero sustained full I/O
 PSI is unmeasured for the raised descriptor limit and the light workload.
 Those sweeps started at 192 guests, where they already recorded sustained
@@ -111,20 +119,21 @@ in capacity errors was added after this candidate build.
 · [Capacity error detail](https://github.com/Lasdw6/Paperplanes/pull/106)
 
 With the raised descriptor limit, **592 idle sandboxes per host** completed
-both five-minute holds at **$0.00817 per sandbox-hour** in compute while
-the disk was saturated early in each hold. All 592 guests answered health
-execs in both runs. The running guests requested
+both five-minute holds at **$0.00817 per sandbox-hour** in compute. All 592
+guests answered health execs in both runs while the disk saturated early
+in each hold. The running guests requested
 6.17 vCPUs per host logical CPU under the configured 8× policies.
 The cgroup charge rose by 16.5 GiB at the end of each hold. Host available
 memory stayed above 354 GiB, memory full PSI remained zero, and no host or
 VM cgroup OOM counters increased.
 
-One 593-guest hold passed all health and survival checks. Two repeats
+One 593-guest hold passed the workload and survival checks while the disk
+saturated, so it failed the cohort health grade. Two repeats
 returned an HTTP 409 for the last create. The host error reported 384,264
 MiB of non-swappable commitment against a 384,487 MiB limit, leaving less
 than the next guest's 648 MiB reservation. The two 594-guest attempts also
 reached this reservation limit. After each failed create phase, inventory
-showed 592 running guests and one paused warm clone. The 593-guest passing
+showed 592 running guests and one paused warm clone. The completed 593-guest
 hold used every reserved slot for a running guest.
 [Raised-limit reports](raw/min-idle-128-retry/report.json.gz)
 · [Phase and inventory evidence](raw/min-idle-128-retry/phase-timing.json.gz)
@@ -169,10 +178,11 @@ counter increased. Node queue logs recorded zero rejections, with up to
 [Merged-main burst report](raw/guest-burst-512/report.json.gz)
 · [Queue observations](raw/guest-burst-512/queue.json)
 
-The light workload held **592 sandboxes** in both runs with zero host and
-VM cgroup OOM kills and zero memory full PSI. In the second passing hold,
-the Node file check and health exec together took 28.63 ms p50 and 166.60 ms
-p95. Host CPU utilization was 3.86% p95. At 593, one create attempt ended
+The light workload held **592 sandboxes** in both runs with sustained disk
+saturation, zero host and VM cgroup OOM kills and zero memory full PSI.
+In the second disk-saturated hold, the Node file check and health exec
+together took 28.63 ms p50 and 166.60 ms p95. Host CPU utilization was
+3.86% p95. At 593, one create attempt ended
 after an HTTP/2 `GOAWAY` with code 0 from the private NGINX proxy. The other
 reached 592 running guests and one paused warm clone, then received the
 same host reservation error as the idle attempts. The host-capacity

@@ -1,0 +1,1010 @@
+{
+  "reports": {
+    "capacity-idle-1x/report.json.gz": [
+      {
+        "label": "capacity-48",
+        "count": 48,
+        "held": true,
+        "healthy": false,
+        "health_reasons": [
+          "sustained full I/O pressure during hold"
+        ]
+      },
+      {
+        "label": "capacity-49",
+        "count": 49,
+        "held": null,
+        "healthy": false,
+        "health_reasons": [
+          "create failure (HTTP 409)"
+        ]
+      }
+    ],
+    "capacity-small-1x/report.json.gz": [
+      {
+        "label": "capacity-48",
+        "count": 48,
+        "held": true,
+        "healthy": true,
+        "health_reasons": []
+      },
+      {
+        "label": "capacity-49",
+        "count": 49,
+        "held": null,
+        "healthy": false,
+        "health_reasons": [
+          "create failure (HTTP 409)"
+        ]
+      }
+    ],
+    "idle-1x/report.json.gz": [
+      {
+        "label": "density-24-attempt-1",
+        "count": 24,
+        "held": true,
+        "healthy": true,
+        "health_reasons": []
+      },
+      {
+        "label": "density-24-attempt-2",
+        "count": 24,
+        "held": true,
+        "healthy": true,
+        "health_reasons": []
+      },
+      {
+        "label": "density-12-attempt-1",
+        "count": 12,
+        "held": true,
+        "healthy": true,
+        "health_reasons": []
+      },
+      {
+        "label": "density-12-attempt-2",
+        "count": 12,
+        "held": true,
+        "healthy": true,
+        "health_reasons": []
+      },
+      {
+        "label": "density-6-attempt-1",
+        "count": 6,
+        "held": true,
+        "healthy": true,
+        "health_reasons": []
+      },
+      {
+        "label": "density-9-attempt-1",
+        "count": 9,
+        "held": true,
+        "healthy": false,
+        "health_reasons": [
+          "sustained full I/O pressure during hold"
+        ]
+      },
+      {
+        "label": "density-9-attempt-2",
+        "count": 9,
+        "held": true,
+        "healthy": true,
+        "health_reasons": []
+      },
+      {
+        "label": "density-9-attempt-3",
+        "count": 9,
+        "held": true,
+        "healthy": true,
+        "health_reasons": []
+      },
+      {
+        "label": "density-10-attempt-1",
+        "count": 10,
+        "held": true,
+        "healthy": true,
+        "health_reasons": []
+      },
+      {
+        "label": "density-10-attempt-2",
+        "count": 10,
+        "held": true,
+        "healthy": true,
+        "health_reasons": []
+      },
+      {
+        "label": "density-10-attempt-3",
+        "count": 10,
+        "held": true,
+        "healthy": true,
+        "health_reasons": []
+      },
+      {
+        "label": "density-11-attempt-1",
+        "count": 11,
+        "held": true,
+        "healthy": true,
+        "health_reasons": []
+      },
+      {
+        "label": "density-11-attempt-2",
+        "count": 11,
+        "held": true,
+        "healthy": true,
+        "health_reasons": []
+      }
+    ],
+    "idle-2x/report.json.gz": [
+      {
+        "label": "density-10-attempt-1",
+        "count": 10,
+        "held": true,
+        "healthy": false,
+        "health_reasons": [
+          "sustained full I/O pressure during hold"
+        ]
+      },
+      {
+        "label": "density-10-attempt-2",
+        "count": 10,
+        "held": true,
+        "healthy": true,
+        "health_reasons": []
+      },
+      {
+        "label": "density-5-attempt-1",
+        "count": 5,
+        "held": true,
+        "healthy": true,
+        "health_reasons": []
+      },
+      {
+        "label": "density-7-attempt-1",
+        "count": 7,
+        "held": true,
+        "healthy": true,
+        "health_reasons": []
+      },
+      {
+        "label": "density-8-attempt-1",
+        "count": 8,
+        "held": true,
+        "healthy": true,
+        "health_reasons": []
+      },
+      {
+        "label": "density-9-attempt-1",
+        "count": 9,
+        "held": true,
+        "healthy": true,
+        "health_reasons": []
+      },
+      {
+        "label": "density-9-attempt-2",
+        "count": 9,
+        "held": true,
+        "healthy": true,
+        "health_reasons": []
+      },
+      {
+        "label": "density-8-attempt-2",
+        "count": 8,
+        "held": true,
+        "healthy": true,
+        "health_reasons": []
+      }
+    ],
+    "idle-4x/report.json.gz": [
+      {
+        "label": "density-8-attempt-1",
+        "count": 8,
+        "held": true,
+        "healthy": true,
+        "health_reasons": []
+      },
+      {
+        "label": "density-9-attempt-1",
+        "count": 9,
+        "held": true,
+        "healthy": true,
+        "health_reasons": []
+      },
+      {
+        "label": "density-9-attempt-2",
+        "count": 9,
+        "held": true,
+        "healthy": true,
+        "health_reasons": []
+      },
+      {
+        "label": "density-8-attempt-2",
+        "count": 8,
+        "held": true,
+        "healthy": true,
+        "health_reasons": []
+      }
+    ],
+    "idle-8x/report.json.gz": [
+      {
+        "label": "density-8-attempt-1",
+        "count": 8,
+        "held": true,
+        "healthy": true,
+        "health_reasons": []
+      },
+      {
+        "label": "density-9-attempt-1",
+        "count": 9,
+        "held": true,
+        "healthy": true,
+        "health_reasons": []
+      },
+      {
+        "label": "density-24-attempt-1",
+        "count": 24,
+        "held": true,
+        "healthy": false,
+        "health_reasons": [
+          "sustained full I/O pressure during hold"
+        ]
+      },
+      {
+        "label": "density-24-attempt-2",
+        "count": 24,
+        "held": true,
+        "healthy": false,
+        "health_reasons": [
+          "sustained full I/O pressure during hold"
+        ]
+      },
+      {
+        "label": "density-16-attempt-1",
+        "count": 16,
+        "held": true,
+        "healthy": false,
+        "health_reasons": [
+          "sustained full I/O pressure during hold"
+        ]
+      },
+      {
+        "label": "density-16-attempt-2",
+        "count": 16,
+        "held": true,
+        "healthy": true,
+        "health_reasons": []
+      },
+      {
+        "label": "density-12-attempt-1",
+        "count": 12,
+        "held": true,
+        "healthy": false,
+        "health_reasons": [
+          "sustained full I/O pressure during hold"
+        ]
+      },
+      {
+        "label": "density-12-attempt-2",
+        "count": 12,
+        "held": true,
+        "healthy": true,
+        "health_reasons": []
+      },
+      {
+        "label": "density-10-attempt-1",
+        "count": 10,
+        "held": true,
+        "healthy": true,
+        "health_reasons": []
+      },
+      {
+        "label": "density-10-attempt-2",
+        "count": 10,
+        "held": true,
+        "healthy": true,
+        "health_reasons": []
+      },
+      {
+        "label": "density-10-attempt-3",
+        "count": 10,
+        "held": true,
+        "healthy": true,
+        "health_reasons": []
+      },
+      {
+        "label": "density-9-attempt-2",
+        "count": 9,
+        "held": true,
+        "healthy": true,
+        "health_reasons": []
+      },
+      {
+        "label": "density-9-attempt-3",
+        "count": 9,
+        "held": true,
+        "healthy": true,
+        "health_reasons": []
+      },
+      {
+        "label": "density-8-attempt-2",
+        "count": 8,
+        "held": true,
+        "healthy": true,
+        "health_reasons": []
+      }
+    ],
+    "min-idle-128/report.json.gz": [
+      {
+        "label": "density-32-attempt-1",
+        "count": 32,
+        "held": true,
+        "healthy": true,
+        "health_reasons": []
+      },
+      {
+        "label": "density-96-attempt-1",
+        "count": 96,
+        "held": true,
+        "healthy": false,
+        "health_reasons": [
+          "sustained full I/O pressure during hold"
+        ]
+      },
+      {
+        "label": "density-192-attempt-1",
+        "count": 192,
+        "held": null,
+        "healthy": false,
+        "health_reasons": [
+          "create failure (HTTP 409)"
+        ]
+      },
+      {
+        "label": "density-192-attempt-2",
+        "count": 192,
+        "held": null,
+        "healthy": false,
+        "health_reasons": [
+          "create failure (HTTP 409)"
+        ]
+      },
+      {
+        "label": "density-144-attempt-1",
+        "count": 144,
+        "held": null,
+        "healthy": false,
+        "health_reasons": [
+          "create failure (HTTP 409)"
+        ]
+      },
+      {
+        "label": "density-144-attempt-2",
+        "count": 144,
+        "held": null,
+        "healthy": false,
+        "health_reasons": [
+          "create failure (HTTP 409)"
+        ]
+      },
+      {
+        "label": "density-120-attempt-1",
+        "count": 120,
+        "held": null,
+        "healthy": false,
+        "health_reasons": [
+          "create failure (HTTP 409)"
+        ]
+      },
+      {
+        "label": "density-120-attempt-2",
+        "count": 120,
+        "held": null,
+        "healthy": false,
+        "health_reasons": [
+          "create failure (HTTP 409)"
+        ]
+      },
+      {
+        "label": "density-108-attempt-1",
+        "count": 108,
+        "held": true,
+        "healthy": false,
+        "health_reasons": [
+          "sustained full I/O pressure during hold"
+        ]
+      },
+      {
+        "label": "density-114-attempt-1",
+        "count": 114,
+        "held": true,
+        "healthy": false,
+        "health_reasons": [
+          "sustained full I/O pressure during hold"
+        ]
+      },
+      {
+        "label": "density-117-attempt-1",
+        "count": 117,
+        "held": true,
+        "healthy": false,
+        "health_reasons": [
+          "sustained full I/O pressure during hold"
+        ]
+      },
+      {
+        "label": "density-118-attempt-1",
+        "count": 118,
+        "held": true,
+        "healthy": false,
+        "health_reasons": [
+          "sustained full I/O pressure during hold"
+        ]
+      },
+      {
+        "label": "density-119-attempt-1",
+        "count": 119,
+        "held": null,
+        "healthy": false,
+        "health_reasons": [
+          "create failure (HTTP 409)"
+        ]
+      },
+      {
+        "label": "density-119-attempt-2",
+        "count": 119,
+        "held": null,
+        "healthy": false,
+        "health_reasons": [
+          "create failure (HTTP 409)"
+        ]
+      },
+      {
+        "label": "density-118-attempt-2",
+        "count": 118,
+        "held": true,
+        "healthy": false,
+        "health_reasons": [
+          "sustained full I/O pressure during hold"
+        ]
+      }
+    ],
+    "min-idle-128-raised-fd/report.json.gz": [
+      {
+        "label": "density-192-attempt-1",
+        "count": 192,
+        "held": true,
+        "healthy": false,
+        "health_reasons": [
+          "sustained full I/O pressure during hold"
+        ]
+      },
+      {
+        "label": "density-384-attempt-1",
+        "count": 384,
+        "held": true,
+        "healthy": false,
+        "health_reasons": [
+          "sustained full I/O pressure during hold"
+        ]
+      },
+      {
+        "label": "density-512-attempt-1",
+        "count": 512,
+        "held": null,
+        "healthy": null,
+        "health_reasons": null
+      }
+    ],
+    "min-idle-128-retry/report.json.gz": [
+      {
+        "label": "density-192-attempt-1",
+        "count": 192,
+        "held": true,
+        "healthy": false,
+        "health_reasons": [
+          "sustained full I/O pressure during hold"
+        ]
+      },
+      {
+        "label": "density-384-attempt-1",
+        "count": 384,
+        "held": true,
+        "healthy": false,
+        "health_reasons": [
+          "sustained full I/O pressure during hold"
+        ]
+      },
+      {
+        "label": "density-512-attempt-1",
+        "count": 512,
+        "held": true,
+        "healthy": false,
+        "health_reasons": [
+          "sustained full I/O pressure during hold"
+        ]
+      },
+      {
+        "label": "density-576-attempt-1",
+        "count": 576,
+        "held": true,
+        "healthy": false,
+        "health_reasons": [
+          "sustained full I/O pressure during hold"
+        ]
+      },
+      {
+        "label": "density-593-attempt-1",
+        "count": 593,
+        "held": true,
+        "healthy": false,
+        "health_reasons": [
+          "sustained full I/O pressure during hold"
+        ]
+      },
+      {
+        "label": "density-594-attempt-1",
+        "count": 594,
+        "held": null,
+        "healthy": false,
+        "health_reasons": [
+          "create failure (HTTP 409)"
+        ]
+      },
+      {
+        "label": "density-594-attempt-2",
+        "count": 594,
+        "held": null,
+        "healthy": false,
+        "health_reasons": [
+          "create failure (HTTP 409)"
+        ]
+      },
+      {
+        "label": "density-593-attempt-2",
+        "count": 593,
+        "held": null,
+        "healthy": false,
+        "health_reasons": [
+          "create failure (HTTP 409)"
+        ]
+      },
+      {
+        "label": "density-593-attempt-3",
+        "count": 593,
+        "held": null,
+        "healthy": false,
+        "health_reasons": [
+          "create failure (HTTP 409)"
+        ]
+      },
+      {
+        "label": "density-584-attempt-1",
+        "count": 584,
+        "held": true,
+        "healthy": false,
+        "health_reasons": [
+          "sustained full I/O pressure during hold"
+        ]
+      },
+      {
+        "label": "density-588-attempt-1",
+        "count": 588,
+        "held": true,
+        "healthy": false,
+        "health_reasons": [
+          "sustained full I/O pressure during hold"
+        ]
+      },
+      {
+        "label": "density-590-attempt-1",
+        "count": 590,
+        "held": true,
+        "healthy": false,
+        "health_reasons": [
+          "sustained full I/O pressure during hold"
+        ]
+      },
+      {
+        "label": "density-591-attempt-1",
+        "count": 591,
+        "held": true,
+        "healthy": false,
+        "health_reasons": [
+          "sustained full I/O pressure during hold"
+        ]
+      },
+      {
+        "label": "density-592-attempt-1",
+        "count": 592,
+        "held": true,
+        "healthy": false,
+        "health_reasons": [
+          "sustained full I/O pressure during hold"
+        ]
+      },
+      {
+        "label": "density-592-attempt-2",
+        "count": 592,
+        "held": true,
+        "healthy": false,
+        "health_reasons": [
+          "sustained full I/O pressure during hold"
+        ]
+      }
+    ],
+    "min-idle-256/report.json.gz": [
+      {
+        "label": "density-192-attempt-1",
+        "count": 192,
+        "held": true,
+        "healthy": false,
+        "health_reasons": [
+          "sustained full I/O pressure during hold"
+        ]
+      },
+      {
+        "label": "density-192-attempt-2",
+        "count": 192,
+        "held": true,
+        "healthy": false,
+        "health_reasons": [
+          "sustained full I/O pressure during hold"
+        ]
+      }
+    ],
+    "min-idle-512/report.json.gz": [
+      {
+        "label": "density-192-attempt-1",
+        "count": 192,
+        "held": true,
+        "healthy": false,
+        "health_reasons": [
+          "sustained full I/O pressure during hold"
+        ]
+      },
+      {
+        "label": "density-192-attempt-2",
+        "count": 192,
+        "held": true,
+        "healthy": false,
+        "health_reasons": [
+          "sustained full I/O pressure during hold"
+        ]
+      }
+    ],
+    "min-light-128/report.json.gz": [
+      {
+        "label": "density-192-attempt-1",
+        "count": 192,
+        "held": true,
+        "healthy": false,
+        "health_reasons": [
+          "sustained full I/O pressure during hold"
+        ]
+      },
+      {
+        "label": "density-592-attempt-1",
+        "count": 592,
+        "held": true,
+        "healthy": false,
+        "health_reasons": [
+          "sustained full I/O pressure during hold"
+        ]
+      },
+      {
+        "label": "density-593-attempt-1",
+        "count": 593,
+        "held": null,
+        "healthy": false,
+        "health_reasons": [
+          "create failure"
+        ]
+      },
+      {
+        "label": "density-593-attempt-2",
+        "count": 593,
+        "held": null,
+        "healthy": false,
+        "health_reasons": [
+          "create failure (HTTP 409)"
+        ]
+      },
+      {
+        "label": "density-592-attempt-2",
+        "count": 592,
+        "held": true,
+        "healthy": false,
+        "health_reasons": [
+          "sustained full I/O pressure during hold"
+        ]
+      }
+    ],
+    "small-1x/report.json.gz": [
+      {
+        "label": "density-24-attempt-1",
+        "count": 24,
+        "held": true,
+        "healthy": true,
+        "health_reasons": []
+      },
+      {
+        "label": "density-24-attempt-2",
+        "count": 24,
+        "held": true,
+        "healthy": true,
+        "health_reasons": []
+      },
+      {
+        "label": "density-12-attempt-1",
+        "count": 12,
+        "held": true,
+        "healthy": true,
+        "health_reasons": []
+      },
+      {
+        "label": "density-12-attempt-2",
+        "count": 12,
+        "held": true,
+        "healthy": true,
+        "health_reasons": []
+      },
+      {
+        "label": "density-6-attempt-1",
+        "count": 6,
+        "held": true,
+        "healthy": false,
+        "health_reasons": [
+          "full memory pressure during hold"
+        ]
+      },
+      {
+        "label": "density-9-attempt-1",
+        "count": 9,
+        "held": true,
+        "healthy": true,
+        "health_reasons": []
+      },
+      {
+        "label": "density-9-attempt-2",
+        "count": 9,
+        "held": true,
+        "healthy": true,
+        "health_reasons": []
+      },
+      {
+        "label": "density-7-attempt-1",
+        "count": 7,
+        "held": true,
+        "healthy": true,
+        "health_reasons": []
+      },
+      {
+        "label": "density-8-attempt-1",
+        "count": 8,
+        "held": true,
+        "healthy": true,
+        "health_reasons": []
+      },
+      {
+        "label": "density-8-attempt-2",
+        "count": 8,
+        "held": true,
+        "healthy": true,
+        "health_reasons": []
+      },
+      {
+        "label": "density-8-attempt-3",
+        "count": 8,
+        "held": true,
+        "healthy": true,
+        "health_reasons": []
+      }
+    ],
+    "small-2x/report.json.gz": [
+      {
+        "label": "density-8-attempt-1",
+        "count": 8,
+        "held": true,
+        "healthy": true,
+        "health_reasons": []
+      },
+      {
+        "label": "density-9-attempt-1",
+        "count": 9,
+        "held": true,
+        "healthy": true,
+        "health_reasons": []
+      },
+      {
+        "label": "density-9-attempt-2",
+        "count": 9,
+        "held": true,
+        "healthy": true,
+        "health_reasons": []
+      },
+      {
+        "label": "density-8-attempt-2",
+        "count": 8,
+        "held": true,
+        "healthy": true,
+        "health_reasons": []
+      }
+    ],
+    "small-4x/report.json.gz": [
+      {
+        "label": "density-8-attempt-1",
+        "count": 8,
+        "held": true,
+        "healthy": true,
+        "health_reasons": []
+      },
+      {
+        "label": "density-9-attempt-1",
+        "count": 9,
+        "held": true,
+        "healthy": true,
+        "health_reasons": []
+      },
+      {
+        "label": "density-24-attempt-1",
+        "count": 24,
+        "held": true,
+        "healthy": true,
+        "health_reasons": []
+      },
+      {
+        "label": "density-24-attempt-2",
+        "count": 24,
+        "held": true,
+        "healthy": true,
+        "health_reasons": []
+      },
+      {
+        "label": "density-16-attempt-1",
+        "count": 16,
+        "held": true,
+        "healthy": true,
+        "health_reasons": []
+      },
+      {
+        "label": "density-16-attempt-2",
+        "count": 16,
+        "held": true,
+        "healthy": true,
+        "health_reasons": []
+      },
+      {
+        "label": "density-12-attempt-1",
+        "count": 12,
+        "held": true,
+        "healthy": true,
+        "health_reasons": []
+      },
+      {
+        "label": "density-12-attempt-2",
+        "count": 12,
+        "held": true,
+        "healthy": true,
+        "health_reasons": []
+      },
+      {
+        "label": "density-10-attempt-1",
+        "count": 10,
+        "held": true,
+        "healthy": true,
+        "health_reasons": []
+      },
+      {
+        "label": "density-11-attempt-1",
+        "count": 11,
+        "held": true,
+        "healthy": true,
+        "health_reasons": []
+      },
+      {
+        "label": "density-11-attempt-2",
+        "count": 11,
+        "held": true,
+        "healthy": true,
+        "health_reasons": []
+      },
+      {
+        "label": "density-10-attempt-2",
+        "count": 10,
+        "held": true,
+        "healthy": true,
+        "health_reasons": []
+      }
+    ],
+    "small-8x/report.json.gz": [
+      {
+        "label": "density-8-attempt-1",
+        "count": 8,
+        "held": true,
+        "healthy": true,
+        "health_reasons": []
+      },
+      {
+        "label": "density-9-attempt-1",
+        "count": 9,
+        "held": true,
+        "healthy": true,
+        "health_reasons": []
+      },
+      {
+        "label": "density-9-attempt-2",
+        "count": 9,
+        "held": true,
+        "healthy": true,
+        "health_reasons": []
+      },
+      {
+        "label": "density-9-attempt-3",
+        "count": 9,
+        "held": true,
+        "healthy": true,
+        "health_reasons": []
+      },
+      {
+        "label": "density-10-attempt-1",
+        "count": 10,
+        "held": true,
+        "healthy": true,
+        "health_reasons": []
+      },
+      {
+        "label": "density-10-attempt-2",
+        "count": 10,
+        "held": true,
+        "healthy": true,
+        "health_reasons": []
+      }
+    ],
+    "viability-128/report.json": [
+      {
+        "label": "density-2-attempt-1",
+        "count": 2,
+        "held": true,
+        "healthy": true,
+        "health_reasons": []
+      },
+      {
+        "label": "density-2-attempt-2",
+        "count": 2,
+        "held": true,
+        "healthy": true,
+        "health_reasons": []
+      }
+    ],
+    "viability-256/report.json": [
+      {
+        "label": "density-2-attempt-1",
+        "count": 2,
+        "held": true,
+        "healthy": true,
+        "health_reasons": []
+      },
+      {
+        "label": "density-2-attempt-2",
+        "count": 2,
+        "held": true,
+        "healthy": true,
+        "health_reasons": []
+      }
+    ],
+    "viability-512/report.json": [
+      {
+        "label": "density-2-attempt-1",
+        "count": 2,
+        "held": true,
+        "healthy": true,
+        "health_reasons": []
+      },
+      {
+        "label": "density-2-attempt-2",
+        "count": 2,
+        "held": true,
+        "healthy": true,
+        "health_reasons": []
+      }
+    ]
+  }
+}

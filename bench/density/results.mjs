@@ -174,9 +174,14 @@ export function assess(step, baseline, expected) {
   if (step.host.vms_seen_at_create !== successfulCreates) {
     throw new Error('The sampler did not observe every successfully created VM on this host');
   }
-  if (step.windows.hold && step.host.live_hold_samples !== step.host.phases.hold.samples) {
-    reasons.add('VM disappeared during hold');
+  const hold = step.host.phases.hold;
+  const held = hold ? successfulCreates === step.count && step.host.live_hold_samples === hold.samples : null;
+  if (hold) {
+    if (!held) reasons.add('VM disappeared during hold');
+    if (hold.memory_full_pct.max > 0) reasons.add('full memory pressure during hold');
+    if (hold.sustained_io_full) reasons.add('sustained full I/O pressure during hold');
   }
+  step.grades = { held, healthy: reasons.size === 0 };
   if (failures.length === 0) {
     for (const metric of expected) {
       const current = step.metrics[metric];

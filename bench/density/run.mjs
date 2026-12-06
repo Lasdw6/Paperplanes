@@ -510,17 +510,18 @@ async function loadResume(out, holdMs, profile, baselineTrials) {
 
 function summary() {
   const rows = [
-    '| Trial | N | vCPU / host CPU | Create p50/p95 ms | Exec p50/p95 ms | RSS median MiB/VM | Result |',
-    '| --- | ---: | ---: | ---: | ---: | ---: | --- |',
+    '| Trial | N | vCPU / host CPU | Create p50/p95 ms | Exec p50/p95 ms | RSS median MiB/VM | Held | Healthy | Result |',
+    '| --- | ---: | ---: | ---: | ---: | ---: | --- | --- | --- |',
   ];
-  const timing = (p) => p ? p.p50.toFixed(2) + ' / ' + p.p95.toFixed(2) : 'â€”';
-  const rss = (row) => row.host.memory_footprint?.per_vm_rss_mib?.p50.toFixed(1) ?? 'â€”';
+  const timing = (p) => p ? p.p50.toFixed(2) + ' / ' + p.p95.toFixed(2) : '—';
+  const rss = (row) => row.host.memory_footprint?.per_vm_rss_mib?.p50.toFixed(1) ?? '—';
+  const grade = (value) => value == null ? '—' : value ? 'yes' : 'no';
   if (report.baseline) {
-    rows.push('| Baseline | 1 | â€” | ' + timing(report.baseline.create) + ' | ' + timing(report.baseline.exec) + ' | â€” | single VM |');
+    rows.push('| Baseline | 1 | — | ' + timing(report.baseline.create) + ' | ' + timing(report.baseline.exec) + ' | — | — | yes | single VM |');
   }
   for (const row of report.steps) {
     rows.push('| ' + [row.label, row.count, row.ratio.toFixed(2), timing(row.metrics.create), timing(row.metrics.exec),
-      rss(row), !row.reasons ? 'invalid'
+      rss(row), grade(row.grades?.held), grade(row.grades?.healthy), !row.reasons ? 'invalid'
         : row.reasons.length ? 'degraded (' + row.reasons.join(', ') + ')' : 'pass'].join(' | ') + ' |');
   }
   if (report.knee) {
@@ -632,10 +633,6 @@ async function main() {
       step.ratio = count * workout.vcpu / cpuBase;
       target.push(step);
       step.reasons = assess(step, healthOnly || capacityOnly ? null : report.baseline, full ? holdMetrics : ['create']);
-      const hold = step.host.phases.hold;
-      if (capacityOnly && hold && (hold.memory_full_pct.max > 0 || hold.sustained_io_full)) {
-        step.reasons.push('full memory or sustained full I/O pressure during hold');
-      }
       save();
       const ambiguous = step.vms.some(({ failure }) => failure?.stage === 'create' && failure.status === undefined);
       await cleanup(ambiguous);

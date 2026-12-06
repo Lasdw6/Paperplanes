@@ -27,7 +27,7 @@ function syntheticRun({ memoryStall = 0, ioStall = 0, oom = 0 } = {}) {
   }));
   const windows = { create: [0, 1], hold: [1, 3] };
   const host = summarizeHost(snapshots, windows, [id], meta, {});
-  return { vms: [{ metrics: { create: [100] } }], metrics: { create: { n: 10 } }, windows, host };
+  return { count: 1, vms: [{ metrics: { create: [100] } }], metrics: { create: { n: 10 } }, windows, host };
 }
 
 test('uses nearest ranks and needs both relative and absolute latency floors', () => {
@@ -39,6 +39,7 @@ test('uses nearest ranks and needs both relative and absolute latency floors', (
   deepEqual(assess(step, baseline, ['create']), []);
   Object.assign(step.metrics.create, { p50: 126, p95: 127 });
   deepEqual(assess(step, baseline, ['create']), ['create p50/p95 regression']);
+  deepEqual(step.grades, { held: true, healthy: true });
   step.metrics.exec = { n: 10, p50: 6, p95: 9 };
   const execBaseline = { exec: { p50: 4, p95: 5 } };
   deepEqual(assess(step, execBaseline, ['exec']), []);
@@ -75,11 +76,30 @@ test('tests the actual admission boundary even beyond the vCPU ratio targets', (
 test('uses sustained full PSI as evidence and fails on OOM', () => {
   const step = syntheticRun({ memoryStall: 21_000, ioStall: 101_000, oom: 1 });
   Object.assign(step.metrics.create, { p50: 100, p95: 100 });
-  deepEqual(assess(step, baseline, ['create']), ['host OOM kill']);
+  deepEqual(assess(step, baseline, ['create']), ['host OOM kill', 'full memory pressure during hold',
+    'sustained full I/O pressure during hold']);
   deepEqual(step.evidence, ['host or VM cgroup memory OOM', 'host memory pressure',
     'host I/O pressure; compare device bandwidth and IOPS with configured caps']);
   equal(step.host.memory_footprint.per_vm_rss_mib.p50, 100);
   equal(step.host.memory_footprint.nominal_guest_mib, 2048);
+});
+
+test('grades a live cohort as unhealthy under hold pressure without a latency baseline', () => {
+  const io = syntheticRun({ ioStall: 101_000 });
+  deepEqual(assess(io, null, ['create']), ['sustained full I/O pressure during hold']);
+  deepEqual(io.grades, { held: true, healthy: false });
+
+  const memory = syntheticRun({ memoryStall: 1 });
+  deepEqual(assess(memory, null, ['create']), ['full memory pressure during hold']);
+  deepEqual(memory.grades, { held: true, healthy: false });
+
+  const lightIo = syntheticRun({ ioStall: 100_000 });
+  deepEqual(assess(lightIo, null, ['create']), []);
+  deepEqual(lightIo.grades, { held: true, healthy: true });
+
+  lightIo.host.live_hold_samples = 1;
+  deepEqual(assess(lightIo, null, ['create']), ['VM disappeared during hold']);
+  deepEqual(lightIo.grades, { held: false, healthy: false });
 });
 
 test('fails admission and distinguishes missing telemetry', () => {
