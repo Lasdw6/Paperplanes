@@ -1,0 +1,11 @@
+{
+  "verified_cgroup_placements": {},
+  "warm_adoptions": 100,
+  "warm_misses": 0,
+  "guest_reported_oom_kills": [],
+  "runner_failure_capture_artifacts": 0,
+  "effective_logging": {
+    "rust_log": "info,pp_vmm::firecracker=debug,pp_create=debug,pp_exec=debug,pp_http=debug,pp_exec_stats=warn",
+    "pp_exec_stats": "warn"
+  }
+}

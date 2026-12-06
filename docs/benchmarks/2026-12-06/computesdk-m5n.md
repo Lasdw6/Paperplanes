@@ -7,6 +7,9 @@ The public alpha.11 release completed **100/100 Burst attempts** and all seven p
 | m5n.metal, released alpha.11 | 100/100 Burst, one 7/7 DAX | 0.490 s | 0.615 s | 0.627 s | 90.271 s |
 | r7iz.metal-16xl, round 9 alpha.11 | 100/100 Burst, one 7/7 DAX | 0.356 s | 0.482 s | 0.492 s | 58.392 s |
 
+The later 100-attempt m5n series and r7iz regression check are documented in
+the [alpha.12 draft NUMA rerun](computesdk-numa-alpha12.md).
+
 The same on-demand m5n host ran both workloads in `us-east-2a`, with a separate non-burstable Spot c7i.large runner and private HTTP/2 over TLS. Round 9 used the same runner type, with on-demand pricing for DAX. Both used the same public alpha.11 release, ComputeSDK harness revision, Sync disk engine and 640 GiB encrypted gp3 volume provisioned for 6,000 IOPS and 500 MiB/s. Exec counter sampling stayed off for the tabled runs. [Round 9](../../validation/compute-sdk-metal-2026-12-03-r9.md) · [Harness reproduction](../../../bench/computesdk/README.md) · [m5n environment](raw/environment.json) · [Release provenance](raw/release-verification.json)
 
 Burst used 100 concurrent creates with a 2 vCPU / 2 GiB / 4 GiB warm profile. The host began with 100 paused clones. All 100 creates adopted a paused clone and all first commands succeeded. One HTTP/2 TLS connection carried the 100 creates. DAX used a fresh 8 vCPU / 16 GiB / 20 GiB cold guest for the pinned OpenCode clone, install and typecheck workload. The harness reported seven completed phases. [Burst results](raw/burst.json) · [Warm pool at start](raw/burst-pool.json) · [Official DAX run](raw/dax-single.json)

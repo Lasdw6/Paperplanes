@@ -1,0 +1,34 @@
+{
+  "queried_utc": "2026-12-06T17:35:35Z",
+  "region": "us-east-2",
+  "on_demand": {
+    "m5n.metal": {
+      "usd_per_hour": 5.712,
+      "sku": "JCJT9ETR764XHRVY"
+    },
+    "c7i.large": {
+      "usd_per_hour": 0.08925,
+      "sku": "9SMG4FW2BBFHRTVA"
+    },
+    "r7iz.metal-16xl": {
+      "usd_per_hour": 5.952,
+      "sku": "53MJDW7C24CEJF98"
+    }
+  },
+  "gp3": {
+    "gib_month": {
+      "usd": 0.08,
+      "sku": "M6UGCCQ3CDJQAA37"
+    },
+    "iops_month": {
+      "usd": 0.005,
+      "sku": "M7SNV383JPWT8MVX"
+    },
+    "mibps_month": {
+      "usd": 0.04,
+      "sku": "KZJJ34U6VU5DJ9CM"
+    }
+  },
+  "ipv4_usd_per_hour": 0.005,
+  "hours_per_month_for_proration": 730
+}

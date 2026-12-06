@@ -1,0 +1,11 @@
+{
+  "status": {
+    "start_utc": "2026-12-06T20:30:13Z",
+    "end_utc": "2026-12-06T20:30:17Z",
+    "harness_exit": 1,
+    "requested_attempts": 1,
+    "concurrency": 1
+  },
+  "reason": "OpenSSH parsed the collector's --check-log argument as an SSH option",
+  "timed_attempts_started": 0
+}

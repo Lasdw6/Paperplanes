@@ -1,0 +1,59 @@
+{
+  "timing": {
+    "start_utc": "2026-12-06T20:32:40Z",
+    "end_utc": "2026-12-06T20:33:39Z",
+    "harness_exit": 0,
+    "requested_attempts": 1,
+    "concurrency": 1
+  },
+  "upstream_success_rate": 1,
+  "summary": {
+    "attempted": 1,
+    "recorded": 1,
+    "successful": 1,
+    "success_rate": 1.0,
+    "under_100s": 1,
+    "under_80s": 1,
+    "p50_ms": 54293,
+    "p90_ms": 54293,
+    "p99_ms": 54293,
+    "max_ms": 54293,
+    "mean_ms": 54293,
+    "phase_medians_ms": {
+      "prepareMs": 2051,
+      "cacheClearMs": 53,
+      "bunDownloadMs": 535,
+      "bunUnpackMs": 628,
+      "cloneMs": 2156,
+      "installMs": 16380,
+      "typecheckMs": 26198
+    }
+  },
+  "attempts": [
+    {
+      "attempt": 1,
+      "totalMs": 54293,
+      "phasesCompleted": 7,
+      "phasesTotal": 7,
+      "prepareMs": 2051,
+      "cacheClearMs": 53,
+      "bunDownloadMs": 535,
+      "bunUnpackMs": 628,
+      "cloneMs": 2156,
+      "installMs": 16380,
+      "typecheckMs": 26198,
+      "diskAfterClone": 352624640,
+      "diskAfterInstall": 3,
+      "diskAfterTypecheck": 3,
+      "guest_oom_kills": null,
+      "commit": "08fb47373509ba64b13441061314eeacf4264f51",
+      "bunVersion": "1.3.14",
+      "nodeVersion": "v24.23.0",
+      "architecture": "x86_64",
+      "kernel": "Linux 6.1.155",
+      "logicalCpus": "8",
+      "cpuModel": "Intel(R) Xeon(R) Processor",
+      "memoryKib": "16401376"
+    }
+  ]
+}

@@ -1,0 +1,82 @@
+{
+  "runtime": "v0.1.0-alpha.12",
+  "runtime_sha256": "ce830cc6ed24abcec511815df56fc7c5d19c4084f715ddc620c9006955109a03",
+  "release_commit": "f3eca4e9b96bc891e76f8ec2780eec2e48d3e1f9",
+  "host": "m5n.metal",
+  "runner": "c7i.large",
+  "zone": "us-east-2a",
+  "host_market": "on-demand",
+  "runner_market": "spot",
+  "ami": "ami-05ae021d2a6f8d5a2",
+  "ubuntu": "24.04",
+  "kernel": "7.0.0-1021-aws",
+  "firecracker": "Firecracker v1.14.1",
+  "topology": [
+    "CPU(s):                                  96",
+    "Model name:                              Intel(R) Xeon(R) Platinum 8259CL CPU @ 2.50GHz",
+    "Socket(s):                               2",
+    "NUMA node(s):                            2",
+    "NUMA node0 CPU(s):                       0-23,48-71",
+    "NUMA node1 CPU(s):                       24-47,72-95"
+  ],
+  "baseline_node_diagnostics": {
+    "numa_nodes": [
+      {
+        "node": 0,
+        "logical_cpus": 48,
+        "committed_vcpus": 8,
+        "vcpu_limit": 48,
+        "memory_mib": 193044,
+        "available_memory_mib": 191553,
+        "memory_reserve_mib": 1023,
+        "committed_memory_mib": 13824,
+        "memory_limit_mib": 192021
+      },
+      {
+        "node": 1,
+        "logical_cpus": 48,
+        "committed_vcpus": 8,
+        "vcpu_limit": 48,
+        "memory_mib": 193512,
+        "available_memory_mib": 192162,
+        "memory_reserve_mib": 1026,
+        "committed_memory_mib": 13824,
+        "memory_limit_mib": 192486
+      }
+    ],
+    "instances_per_node": {
+      "0": 8,
+      "1": 8
+    },
+    "host_limits": {
+      "host_logical_cpus": 96,
+      "cpu_oversubscription": 1,
+      "committed_vcpus": 16,
+      "vcpu_limit": 96,
+      "host_memory_mib": 386557,
+      "available_memory_mib": 381995,
+      "memory_reserve_mib": 2048,
+      "memory_oversubscription": 1,
+      "committed_memory_mib": 27648,
+      "memory_limit_mib": 384509,
+      "disk_swap_mib": 0,
+      "free_disk_swap_mib": 0,
+      "memory_full_pressure": false
+    },
+    "parked_profile_counts": {},
+    "active_dax_placement": []
+  },
+  "storage": {
+    "type": "gp3",
+    "gib": 640,
+    "iops": 6000,
+    "mib_per_second": 500,
+    "encrypted": true,
+    "fs": "XFS reflink",
+    "disk_engine": "Sync"
+  },
+  "transport": "private TLS, HTTP/2",
+  "runner_node": "v24.23.0",
+  "runner_pnpm": "10.33.0",
+  "computesdk_commit": "5cf32d05b39e97a15072cf1b546dba7117d84a85"
+}

@@ -32,3 +32,14 @@ The benchmark instances had four-hour automatic termination configured. Scoped E
 | **Total** | | **$2.81** |
 
 The estimate uses shared-tenancy Linux on-demand pricing for the metal and actual-zone Spot price history for the runner. It meters compute through the termination request and estimates gp3 and public IPv4 through the empty-inventory check. The values include the two failed allocations and the placement controls. [Spend inputs](raw/estimated-spend.json)
+
+## Alpha.12 draft rerun
+
+Each fresh host used the documented draft release installer, a separate same-zone c7i.large runner, and a private TLS proxy. The operator verified the six attested release files, used a dedicated encrypted gp3 sandbox volume, and passed the manifest digest to the installer.
+
+| Host | Installer wall time | First sandbox smoke check | Metal launch to first successful guest exec |
+| --- | ---: | ---: | ---: |
+| m5n.metal | 45 s | 0.216 s | 357 s |
+| r7iz.metal-16xl | 16 s | 0.161 s | 121 s |
+
+The m5n launch request initially omitted the sandbox disk. The operator attached the specified 640 GiB volume to the same tagged host and enlarged its root volume before running the installer. That recovery is included in launch-to-exec, and all measured DAX and Burst attempts used the intended XFS sandbox volume. On r7iz, the SSH wrapper initially interpreted `--check-log` as a client option. The operator corrected the argument handling and verified the live logging check before any timed attempt. Both allocations verified their EC2 shutdown timers and were torn down after the benchmark. [m5n timestamps](raw/alpha12-numa/m5n-self-hosting-timings.json) · [r7iz timestamps](raw/alpha12-numa/r7iz-self-hosting-timings.json) · [r7iz preflight record](raw/alpha12-numa/r7iz-dax-preflight-abort.json) · [Alpha.12 DAX and Burst](computesdk-numa-alpha12.md)
