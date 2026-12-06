@@ -60,6 +60,7 @@ else
     cat > "${!#}/install/install.sh" <<'SCRIPT'
 set -e
 grep -qx 'enable --now paperplanes-spot.timer' "$FIXTURE_LOG"
+grep -qx 'LimitNOFILE=65536' /etc/systemd/system/paperplanes-node.service.d/20-fd-budget.conf
 printf 'runtime installer ran\n' >> "$FIXTURE_LOG"
 cat > /fixture/bin/paperplanes <<'BINARY'
 #!/bin/bash

@@ -106,6 +106,9 @@ jq -n --arg operate "$(token_digest "$credentials/operate")" \
 install -d -m 0755 /etc/systemd/system/paperplanes-node.service.d
 printf '[Unit]\nRequiresMountsFor=%s\n' "$mountpoint" \
     > /etc/systemd/system/paperplanes-node.service.d/10-sandbox-mount.conf
+# Apply the node FD budget even when the runtime release predates the unit setting.
+printf '[Service]\nLimitNOFILE=65536\n' \
+    > /etc/systemd/system/paperplanes-node.service.d/20-fd-budget.conf
 bash "$stage/runtime/install/install.sh" --release "$runtime_tag" \
     --release-checksums-sha256 "$runtime_sha" --token-config "$stage/tokens.json" \
     --max-sandboxes "$(jq -er .max_sandboxes "$config")"

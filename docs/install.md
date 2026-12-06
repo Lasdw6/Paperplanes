@@ -424,6 +424,13 @@ settings. The server's `MAX_SANDBOXES` in `/etc/paperplanes/server.env` and
 the profile's `max_per_node` remain independent count limits. Drain the node
 before restarting the node and server to apply policy changes.
 
+The installed standalone node unit and the R1 host bootstrap set
+`LimitNOFILE=65536`. At startup the node raises its soft descriptor limit to
+the inherited hard limit and logs the effective limits, startup open count,
+cleanup reserve, per-VM allowance and resulting `vm_ceiling` in the
+`node file descriptor budget` event. Set the same systemd limit on older
+drained nodes to increase the descriptor budget before their next restart.
+
 Memory ratios above 1 require encrypted disk swap on a dedicated host and a
 Linux kernel with cgroup v2 swap accounting and memory PSI enabled
 (`CONFIG_PSI`, available since Linux 4.20). Ubuntu 24.04 provides both.
