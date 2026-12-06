@@ -970,13 +970,16 @@ impl Runtime {
             },
         })?;
         match reply {
-            NodeReply::HostCapacity { limit, current } => {
-                Err(RuntimeError::Capacity(CapacityDetails {
-                    scope: CapacityScope::Host,
-                    limit,
-                    current,
-                }))
-            }
+            NodeReply::HostCapacity {
+                limit,
+                current,
+                resource,
+            } => Err(RuntimeError::Capacity(CapacityDetails {
+                scope: CapacityScope::Host,
+                limit,
+                current,
+                resource,
+            })),
             reply => Ok(reply),
         }
     }

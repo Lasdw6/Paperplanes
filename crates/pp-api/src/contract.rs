@@ -53,7 +53,7 @@ fn health() {}
 #[utoipa::path(
     post, path = "/v0/sandboxes", tag = "sandboxes",
     operation_id = "createSandbox",
-    description = "Requires operate scope. Capacity conflicts use capacity_exceeded and include the scope, limit and current reservation count.",
+    description = "Requires operate scope. Capacity conflicts use capacity_exceeded and include the scope, limit and current usage. A host rejection can also identify the binding resource.",
     request_body = CreateSandbox,
     params(("Idempotency-Key" = Option<String>, Header, min_length = 1, max_length = 128,
         description = "1–128 visible ASCII characters. For 24 hours, replay the original 201 for the same request, including after deletion.")),

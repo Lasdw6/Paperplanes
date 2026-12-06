@@ -27,6 +27,7 @@ struct TestVmm {
     delay_after_launch_once: AtomicBool,
     starts: Arc<AtomicUsize>,
     execs: Option<Arc<AtomicUsize>>,
+    capacity_resource: Option<&'static str>,
     fail_delete: Option<Uuid>,
     fail_template_cleanup: Option<Arc<AtomicBool>>,
     template: Mutex<Option<Uuid>>,
@@ -42,6 +43,7 @@ impl TestVmm {
             delay_after_launch_once: AtomicBool::new(false),
             starts: Arc::new(AtomicUsize::new(0)),
             execs: None,
+            capacity_resource: None,
             fail_delete: None,
             fail_template_cleanup: None,
             template: Mutex::new(None),
@@ -59,6 +61,13 @@ impl Vmm for TestVmm {
     }
 
     fn create(&self, id: Uuid, config: &MachineConfig) -> Result<(), VmmError> {
+        if let Some(resource) = self.capacity_resource {
+            return Err(VmmError::HostCapacity {
+                resource,
+                limit: 118,
+                current: 118,
+            });
+        }
         let dir = self.artifacts.join(id.to_string());
         fs::create_dir(&dir).map_err(driver_error)?;
         for name in ["jail", "netns", "tap"] {
@@ -229,6 +238,53 @@ async fn serve_fixture(fixture: TestVmm) -> (std::net::SocketAddr, tokio::task::
         .unwrap();
     });
     (address, server)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn host_capacity_resource_reaches_the_create_response() {
+    use axum::{
+        body::{Body, to_bytes},
+        http::Request,
+    };
+    use tower::ServiceExt;
+
+    let artifacts = tempfile::tempdir().unwrap();
+    let mut fixture = TestVmm::new(artifacts.path().to_owned());
+    fixture.capacity_resource = Some("file descriptors");
+    let (address, node) = serve_fixture(fixture).await;
+    let app = spawn_blocking(move || {
+        crate::server_router(
+            Store::in_memory("host-capacity").unwrap(),
+            RuntimeToken::new(TOKEN).unwrap(),
+            &pp_profile::built_in_profiles().unwrap(),
+            Some(client(address)),
+            NonZeroU32::MIN,
+        )
+        .unwrap()
+    })
+    .await
+    .unwrap();
+    let response = app
+        .oneshot(
+            Request::post("/v0/sandboxes")
+                .header("authorization", format!("Bearer {TOKEN}"))
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"profile_id":"agent"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    let body = to_bytes(response.into_body(), 4096).await.unwrap();
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+        serde_json::json!({"error": {
+            "code": "capacity_exceeded",
+            "message": "sandbox capacity reached",
+            "details": {"scope": "host", "limit": 118, "current": 118, "resource": "file descriptors"}
+        }})
+    );
+    node.abort();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

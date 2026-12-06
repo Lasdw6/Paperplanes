@@ -706,6 +706,7 @@ fn reserve<'a>(
             scope: CapacityScope::Server,
             limit: max_sandboxes,
             current: *total,
+            resource: None,
         }));
     }
     let sandbox = &request.sandbox;
@@ -730,6 +731,7 @@ fn reserve<'a>(
             scope: CapacityScope::Profile,
             limit: max_per_node,
             current: *on_node,
+            resource: None,
         }));
     }
     if let Some(key) = key {

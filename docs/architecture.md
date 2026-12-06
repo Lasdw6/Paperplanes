@@ -42,7 +42,8 @@ A rejected create returns HTTP 409 and <code>capacity_exceeded</code> with <code
 <code>server</code>. A workload's <code>admission.max_per_node</code> uses
 <code>profile</code> and counts that profile on the selected node. The node
 also reserves the profile's memory and disk against per-host headroom.
-A rejection at that layer has scope <code>host</code>.
+A rejection at that layer has scope <code>host</code> and includes
+<code>resource</code> when the node identifies the binding limit.
 
 Within the local account, idempotency keys replay published create responses
 for 24 hours, including
