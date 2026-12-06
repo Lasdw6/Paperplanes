@@ -22,22 +22,27 @@ test('published report requires the measured tag, full suite evidence and a rele
   const lease = { run_id: 'test-only-lease', trials: 1, attempts: 1, success: 1, success_rate: 1,
     results: [{ outcome: 'ok' }] };
   const metadata = { runtime, pilot, evidence: { soak: 'https://example.com/soak', lease: 'https://example.com/lease' } };
-  function render(folder, data, component = 'runtime', measurement = soak, repeat) {
+  function render(folder, data, component = 'runtime', measurement = soak, repeat, availability) {
     for (const [file, value] of [['soak.json', measurement], ['lease.json', lease], ['meta.json', data]]) {
       writeFileSync(join(dir, file), JSON.stringify(value));
     }
     const script = fileURLToPath(new URL('./report.mjs', import.meta.url));
     const version = metadata[component].version;
     const out = join(dir, folder);
-    const retry = [];
+    const extra = [];
     if (repeat) {
       const file = join(dir, 'retry.json');
       writeFileSync(file, JSON.stringify(repeat));
-      retry.push('--fault-retry', file);
+      extra.push('--fault-retry', file);
+    }
+    if (availability) {
+      const file = join(dir, 'availability.json');
+      writeFileSync(file, JSON.stringify(availability));
+      extra.push('--availability', file);
     }
     execFileSync(process.execPath, [script, '--component', component, '--version', version,
       '--soak', join(dir, 'soak.json'), '--lease', join(dir, 'lease.json'), '--metadata', join(dir, 'meta.json'),
-      '--output-dir', out, ...retry]);
+      '--output-dir', out, ...extra]);
     return readFileSync(join(out, version + '.md'), 'utf8');
   }
   assert.match(render('pending', metadata), /paperplanes-reliability runtime v0.1.0-alpha.11 pending/);
@@ -45,6 +50,8 @@ test('published report requires the measured tag, full suite evidence and a rele
   const accepted = render('accepted', metadata);
   assert.match(accepted, /paperplanes-reliability runtime v0.1.0-alpha.11 accepted/);
   assert.match(accepted, /Soak gate \*\*incomplete\*\*/);
+  assert.match(accepted, /Monthly fleet SLI unmeasured/);
+  assert.match(accepted, /43 minutes 12 seconds/);
   assert.match(render('short', metadata, 'runtime', { ...soak, measured_ms: 21_599_999 }), /pending/);
   assert.match(render('pilot', metadata, 'pilot'),
     new RegExp('tested-artifact ' + pilot.commit + ' ' + pilot.artifact_sha256));
@@ -56,4 +63,15 @@ test('published report requires the measured tag, full suite evidence and a rele
   assert.match(retried, /paperplanes-reliability runtime v0.1.0-alpha.11 accepted/);
   assert.match(retried, /crash-host.*fail/);
   assert.match(retried, /crash-host.*pass · repeat test-repeat/);
+
+  const availability = { month: '2026-11', good_minutes: 43157, failed_minutes: 40, unobserved_minutes: 3,
+    evidence_url: 'https://example.com/fleet', hosts: [
+      { id: 'first', zone: 'us-east-2a', purchase_option: 'on-demand' },
+      { id: 'second', zone: 'us-east-2b', purchase_option: 'on-demand' },
+    ] };
+  const passes = render('monthly-pass', metadata, 'runtime', soak, undefined, availability);
+  assert.match(passes, /43157\/43200 \| 40 \| 3 \| 43\.20 \| met/);
+  const misses = render('monthly-miss', metadata, 'runtime', soak, undefined,
+    { ...availability, good_minutes: 43156, unobserved_minutes: 4 });
+  assert.match(misses, /43156\/43200 \| 40 \| 4 \| 43\.20 \| missed/);
 });

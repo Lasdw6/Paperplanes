@@ -7,6 +7,12 @@
 5. Store the soak, lease, fault, and host evidence where reviewers can access it. Link failures to issues with the relevant run ID, expected and observed behavior, and a reproduction. Keep the first run alongside any repeats. Any release with a flagged or incomplete gate needs an explicit owner decision in the report.
 6. Generate `docs/reliability/VERSION.md` from the actual evidence. For a Pilot release, generate the report with `--component pilot` and put it in the Pilot repo. Submit the report in a PR. Once it is on `main`, dispatch the Release workflow with that version. It verifies the report against the tag and staged checksum, attaches it to the draft, and publishes the release.
 
+## Monthly availability evidence
+
+The target is 99.9% per UTC calendar month for a self-hosted deployment with at least two On-Demand hosts across availability zones. A single host or Spot host carries no availability SLO. Measure from an external runner through the deployment's normal routing. Schedule one fresh create and verified exec probe each minute. Count failed and unobserved minutes against the budget. For a 30-day month, 0.1% is 43 minutes 12 seconds.
+
+Pass `--availability fleet.json` with the full month's probe record when available. Supply `month` in `YYYY-MM` format, `hosts` with distinct `id`, `zone`, and `purchase_option: "on-demand"` fields, and `good_minutes`, `failed_minutes`, and `unobserved_minutes`. The three counts must cover the full month. Link the raw evidence with `evidence_url`. Keep this fleet result alongside the separate request SLIs, survival exposure, and fault measurements from the single-host soak.
+
 ## Six-hour validation
 
 Use at least three calibrated lanes so the run includes CI churn, long-lived agents, and parked sandboxes. The runner and host clocks should agree before starting. The dedicated sandbox mount must survive reboot and be mounted before offline disk inspection. Keep the runner off the fault host. Check that Pilot is connected before testing its restart and partition.

@@ -6,11 +6,13 @@ import { scenarios } from './results.mjs';
 const { values: options } = parseArgs({ options: {
   version: { type: 'string' }, component: { type: 'string', default: 'runtime' },
   soak: { type: 'string' }, lease: { type: 'string' }, metadata: { type: 'string' },
+  availability: { type: 'string' },
   'fault-retry': { type: 'string', multiple: true },
   'output-dir': { type: 'string', default: 'docs/reliability' }, help: { type: 'boolean' },
 } });
 const usage = 'node bench/reliability/report.mjs --version vX.Y.Z [--component runtime|pilot] ' +
-  '--soak report.json --lease lease.json --metadata release.json [--fault-retry report.json] [--output-dir docs/reliability]';
+  '--soak report.json --lease lease.json --metadata release.json [--availability fleet.json] ' +
+  '[--fault-retry report.json] [--output-dir docs/reliability]';
 if (options.help) {
   console.log(usage);
   process.exit(0);
@@ -22,6 +24,7 @@ const read = (file) => JSON.parse(readFileSync(file, 'utf8'));
 const soak = read(options.soak);
 const lease = options.lease ? read(options.lease) : undefined;
 const metadata = read(options.metadata);
+const availability = options.availability ? read(options.availability) : undefined;
 const repeats = (options['fault-retry'] ?? []).map(read);
 const subject = metadata[options.component];
 if (subject?.version !== options.version) throw new Error('Tested component version must match the report filename');
@@ -93,6 +96,33 @@ const link = (label, value) => {
   return '[' + text(label) + '](' + url.href + ')';
 };
 const hex = (value, length) => typeof value === 'string' && value.length === length && /^[0-9a-f]+$/.test(value);
+
+function monthlyAvailability(evidence) {
+  if (!evidence) {
+    return '**Monthly fleet SLI unmeasured.** The soak harness exercises one host. Its request SLIs and fault results below are single-host evidence.';
+  }
+  const period = /^(20\d{2})-(0[1-9]|1[0-2])$/.exec(evidence.month);
+  const { hosts, good_minutes: good, failed_minutes: failed, unobserved_minutes: unobserved } = evidence;
+  if (!period || !Array.isArray(hosts) || hosts.length < 2 ||
+      hosts.some((host) => typeof host?.id !== 'string' || !host.id || typeof host.zone !== 'string' || !host.zone ||
+        host.purchase_option !== 'on-demand') ||
+      new Set(hosts.map((host) => host.id)).size !== hosts.length ||
+      new Set(hosts.map((host) => host.zone)).size < 2) {
+    throw new Error('Monthly availability evidence requires distinct On-Demand hosts in at least two zones');
+  }
+  const minutes = new Date(Date.UTC(Number(period[1]), Number(period[2]), 0)).getUTCDate() * 1440;
+  if (![good, failed, unobserved].every((value) => Number.isSafeInteger(value) && value >= 0) ||
+      good + failed + unobserved !== minutes) {
+    throw new Error('Monthly availability counts must account for every scheduled minute');
+  }
+  if (!evidence.evidence_url) throw new Error('Monthly availability evidence requires a link to the probe record');
+  const budget = minutes / 1000;
+  const outcome = failed + unobserved <= budget ? 'met' : 'missed';
+  return table(['UTC month', 'Availability', 'Good / scheduled', 'Failed', 'Unobserved', 'Budget (min)', 'Target'], [[
+    period[0], pct(good / minutes), good + '/' + minutes, failed, unobserved, number(budget), outcome,
+  ]]) + '\n\n' + link('Monthly fleet probe evidence', evidence.evidence_url);
+}
+
 const matchingRelease = [metadata.runtime, metadata.pilot].every((item) =>
   item?.version && hex(item.commit, 40) && hex(item.binary_sha256, 64) && hex(item.artifact_sha256, 64)) &&
   hex(runtimeHash, 64) && metadata.runtime.binary_sha256 === runtimeHash &&
@@ -141,6 +171,7 @@ const fields = {
   eligibility: `<!-- paperplanes-reliability ${options.component} ${options.version} ${accepted ? 'accepted' : 'pending'} -->\n\n` +
     (matchingRelease ? `<!-- tested-artifact ${subject.commit} ${subject.artifact_sha256} -->\n\n` : '') +
     'Soak gate **' + text(soak.gate?.status ?? 'incomplete') + '**. Release evidence **' + (accepted ? 'accepted' : 'pending') + '**.',
+  availability: monthlyAvailability(availability),
   environment: table(['Field', 'Observed'], [
     ['Runtime version and commit', text(metadata.runtime?.version) + ' · ' + text(metadata.runtime?.commit)],
     ['Installed runtime SHA-256', text(runtimeHash)],
