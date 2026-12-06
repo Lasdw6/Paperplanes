@@ -44,7 +44,7 @@ jobs:
       - name: Check density harness
         working-directory: .
         run: |
-          node --test bench/density/results.test.mjs
+          node --test bench/density/*.test.mjs
           node bench/density/run.mjs --help
           bash -n bench/density/prepare-host.sh
           python3 -B -m unittest discover -s bench/density -p test_host.py

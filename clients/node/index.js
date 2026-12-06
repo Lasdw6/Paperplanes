@@ -1,11 +1,20 @@
 import { Headers, Pool, fetch } from 'undici';
 
+function replayableBody(body) {
+  if (typeof body === 'string' || body instanceof URLSearchParams) return Buffer.from(String(body));
+  if (body instanceof Blob) return body;
+  if (ArrayBuffer.isView(body)) {
+    return Buffer.from(new Uint8Array(body.buffer, body.byteOffset, body.byteLength));
+  }
+  if (body instanceof ArrayBuffer) return Buffer.from(new Uint8Array(body));
+}
+
 export class PaperplanesHttpClient {
   #origin;
   #pool;
-  #dispatcher;
+  #maxRequests;
 
-  constructor(baseUrl, { connections = 128, maxRequests = 256 } = {}) {
+  constructor(baseUrl, { connections = 128, maxRequests = 256, onGoaway } = {}) {
     const url = new URL(baseUrl);
     const loopback = ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname);
     if (url.protocol !== 'https:' && !(url.protocol === 'http:' && loopback)) {
@@ -21,6 +30,7 @@ export class PaperplanesHttpClient {
       throw new RangeError('maxRequests must be a positive integer');
     }
     this.#origin = url.origin;
+    this.#maxRequests = maxRequests;
     this.#pool = new Pool(this.#origin, {
       connections,
       pipelining: 1,
@@ -29,12 +39,12 @@ export class PaperplanesHttpClient {
       allowH2: true,
       connect: { preferH2: true },
     });
-    this.#dispatcher = this.#pool.compose((dispatch) => (request, handler) => {
-      if (this.#pool.stats.size >= maxRequests) {
-        throw new Error('Paperplanes HTTP request limit reached');
-      }
-      return dispatch(request, handler);
-    });
+    if (onGoaway) {
+      this.#pool.on('disconnect', (_origin, _targets, error) => {
+        const code = /^HTTP\/2: "GOAWAY" frame received with code (\d+)$/.exec(error?.message)?.[1];
+        if (code !== undefined) onGoaway(Number(code));
+      });
+    }
   }
 
   async request(path, options) {
@@ -46,7 +56,17 @@ export class PaperplanesHttpClient {
     if (headers.has('host')) {
       throw new TypeError('The runtime API origin determines the Host header');
     }
-    return fetch(url, { ...options, headers, dispatcher: this.#dispatcher, redirect: 'error' });
+    const init = { ...options, headers };
+    const body = replayableBody(init.body);
+    const dispatcher = this.#pool.compose((dispatch) => (request, handler) => {
+      if (this.#pool.stats.size >= this.#maxRequests) {
+        throw new Error('Paperplanes HTTP request limit reached');
+      }
+      // Fetch serializes bodies as async iterables. Give Undici the same bytes
+      // so its HTTP/2 dispatcher can replay only streams the peer refused.
+      return dispatch(body === undefined ? request : { ...request, body }, handler);
+    });
+    return fetch(url, { ...init, dispatcher, redirect: 'error' });
   }
 
   close() {

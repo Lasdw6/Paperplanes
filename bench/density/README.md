@@ -108,6 +108,46 @@ For a large-tier diagnostic run, add `--large-diagnostics`. `guest.jsonl` record
 
 `host.jsonl` records the configured launch-credit capacity and refill rate. It includes live node allowance and exact per-instance grants when the installed runtime exposes them. On earlier releases it also reads the configured Firecracker writable-drive bucket. The minimum pacing bucket can mask small grants, so those observations carry an upper bound.
 
+## Proxy transport
+
+Each baseline and density cohort starts with a fresh HTTP pool. Size the
+dedicated proxy's request limit above the requests sent by the busiest
+connection in one cohort, including inventory, creates, setup, the hold
+and final probes. Size the age limit above the full elapsed cohort. Apply
+the same settings in paired runs. The [NGINX server include](nginx-keepalive.conf)
+starts at 200,000 requests, one hour of connection age and 75 seconds
+idle. Keep those limits finite and use the
+[production defaults](../../docs/architecture.md#http-latency-diagnostics)
+for customer traffic.
+
+Define this format inside NGINX's `http` block before including the fragment
+in the private TLS `server` block. Validate the configuration with
+`nginx -t`. Archive the corresponding access log with the report.
+
+```nginx
+log_format paperplanes_density '$msec connection=$connection request=$connection_requests status=$status';
+```
+
+`report.json` retains each cohort's highest observed response ordinal per
+proxy connection and the HTTP/2 GOAWAY codes with timestamps. A GOAWAY
+during a measured cohort invalidates it even if all refused requests
+recover. The runner saves the transport evidence, cleans up the owned
+VMs, and stops the sweep before recording a capacity knee. For a diagnostic
+run, use Node's HTTP/2 trace to capture the peer's exact last stream ID
+alongside its GOAWAY code. In Bash, attach this redirection to the density
+command and keep the filtered trace with the report.
+
+```bash
+NODE_DEBUG=http2 node bench/density/run.mjs ... \
+  2> >(awk '/^HTTP2 [0-9]+: .*goaway [0-9]+ received \[last stream id: [0-9]+\]/ { print; fflush(); next }
+            !/^HTTP2 [0-9]+:/ { print > "/dev/stderr" }' > density-goaway.log)
+```
+
+Run the loopback transport control with
+`node --test bench/density/transport.test.mjs`. It sends a code-0 GOAWAY
+at a fixed request budget during an active wave and verifies the transport
+classification without needing a metal host.
+
 ## Measured results
 
 The December 6 m7i report contains the 1×, 2×, 4× and 8× idle and small

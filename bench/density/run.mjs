@@ -8,6 +8,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { parseArgs } from 'node:util';
 import { PaperplanesHttpClient } from '../../clients/node/index.js';
 import { summarizeHost, assess, quantiles, ratioCounts, planCounts, runningCgroups, cycleSamples, confirmedOutcome } from './results.mjs';
+import { openTrialTransport, recordProxyConnection, transportAttempt } from './transport.mjs';
 import { minimumWorkload, workloads } from './workloads.mjs';
 
 const { positionals: [tier], values: options } = parseArgs({
@@ -74,6 +75,7 @@ const report = {
   create_batch: createBatch, baseline_trials: [], steps: [],
 };
 let client;
+let trialTransport;
 let npmArchive;
 const completedIds = new Set();
 let interrupted = false;
@@ -89,7 +91,7 @@ const assertRunning = () => {
 
 async function request(method, path = '', body, timeout = 60_000, key, format = 'json') {
   const binary = Buffer.isBuffer(body);
-  const response = await client.request('/v0/sandboxes' + path, {
+  const response = await transportAttempt(() => client.request('/v0/sandboxes' + path, {
     method,
     headers: {
       Authorization: 'Bearer ' + (method === 'DELETE' ? admin : operate),
@@ -98,16 +100,21 @@ async function request(method, path = '', body, timeout = 60_000, key, format = 
     },
     body: binary ? body : body && JSON.stringify(body),
     signal: AbortSignal.timeout(timeout),
-  });
+  }));
+  if (trialTransport) recordProxyConnection(trialTransport, response);
   if (response.status === 204 || (method === 'DELETE' && response.status === 404)) {
     await response.body?.cancel();
     return null;
   }
-  if (response.ok && format === 'bytes') return Buffer.from(await response.arrayBuffer());
-  const data = await response.json().catch((error) => {
+  if (response.ok && format === 'bytes') return Buffer.from(await transportAttempt(() => response.arrayBuffer()));
+  const text = await transportAttempt(() => response.text());
+  let data;
+  try {
+    data = JSON.parse(text);
+  } catch (error) {
     if (response.ok) throw error;
-    return {};
-  });
+    data = {};
+  }
   if (!response.ok) {
     const failure = new Error(data.error?.message ?? 'HTTP ' + response.status);
     failure.status = response.status;
@@ -141,7 +148,7 @@ async function cleanup(ambiguous = false) {
 
 const failureOf = (error, stage) => ({
   stage, message: error.message, status: error.status, details: error.details,
-  transport_cause: error.cause?.message,
+  transport: error.transport,
 });
 
 function launchSampler(profile, logPath, startSeq = 0) {
@@ -522,6 +529,7 @@ function summary() {
   for (const row of report.steps) {
     rows.push('| ' + [row.label, row.count, row.ratio.toFixed(2), timing(row.metrics.create), timing(row.metrics.exec),
       rss(row), grade(row.grades?.held), grade(row.grades?.healthy), !row.reasons ? 'invalid'
+        : row.transport_interrupted ? 'invalid (transport interruption)'
         : row.reasons.length ? 'degraded (' + row.reasons.join(', ') + ')' : 'pass'].join(' | ') + ' |');
   }
   if (report.knee) {
@@ -617,18 +625,19 @@ async function main() {
     const cpuBase = report.operator_capacity?.host_logical_cpus ?? physical;
     report.cpu_ratio_denominator = report.operator_capacity ? 'logical' : 'physical';
     report.counts = planCounts(cpuBase, workout.vcpu, report.admission_limit.effective, options.counts);
-    const demand = report.counts.at(-1);
-    if (demand > 256) {
-      // Keep the standard connection pool. Admit the full burst to its queue
-      // so a benchmark client limit cannot masquerade as a host knee.
-      await client.close();
-      client = new PaperplanesHttpClient(url, { maxRequests: demand });
-    }
+    const maxRequests = Math.max(256, report.counts.at(-1));
 
     async function measure(count, label, full, target) {
       assertRunning();
+      // A fresh pool gives every cohort the proxy's full request and age budgets.
+      await client.close();
+      const next = openTrialTransport(url, maxRequests);
+      client = next.client;
+      trialTransport = next.evidence;
       needsCleanup = true;
       const step = await trial(sampler, count, label, full, profile, holdMs);
+      step.transport = structuredClone(trialTransport);
+      trialTransport = undefined;
       step.metrics = metricSummary([step]);
       step.ratio = count * workout.vcpu / cpuBase;
       target.push(step);
@@ -638,6 +647,7 @@ async function main() {
       await cleanup(ambiguous);
       for (const vm of step.vms) if (vm.id) completedIds.add(vm.id);
       needsCleanup = false;
+      if (step.transport_interrupted) throw new Error(label + ': transport interruption invalidated the cohort');
       console.error(label + ': N=' + count + ' ' + (step.reasons.join(', ') || 'pass'));
       await sleep(settlingMs);
       return step;
@@ -714,6 +724,7 @@ async function main() {
     }));
   } catch (error) {
     report.error = failureOf(error, 'controller');
+    if (trialTransport) report.error.transport_evidence = structuredClone(trialTransport);
     throw error;
   } finally {
     try {

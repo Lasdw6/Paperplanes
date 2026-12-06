@@ -44,8 +44,14 @@ export class Transport {
       throw new TypeError('Request URL is outside the configured origin');
     }
     try {
+      const body = typeof init.body === 'string' || Buffer.isBuffer(init.body) ? Buffer.from(init.body) : undefined;
+      // Preserve the SDK's serialized bytes at dispatch so Undici can retry
+      // streams known to be unprocessed without retrying a failed fetch.
+      const dispatcher = body === undefined ? this.#pool : this.#pool.compose(
+        dispatch => (request, handler) => dispatch({ ...request, body }, handler),
+      );
       // Manual mode lets callers distinguish redirects from ambiguous transport failures.
-      const response = await fetch(url, { ...init, dispatcher: this.#pool, redirect: 'manual' });
+      const response = await fetch(url, { ...init, dispatcher, redirect: 'manual' });
       if (response.status >= 300 && response.status < 400) {
         await response.body?.cancel();
         throw this.invalid('Unexpected redirect', response.status);

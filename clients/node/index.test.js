@@ -1,14 +1,11 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { createSecureServer } from 'node:http2';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
 import test from 'node:test';
-import { getCACertificates, setDefaultCACertificates } from 'node:tls';
 import { PaperplanesHttpClient } from './index.js';
+import { goawayFixture } from './test-fixtures/goaway.mjs';
+import { trustedTls } from './test-fixtures/tls.mjs';
 
 async function listen(server, protocol) {
   server.listen(0, '127.0.0.1');
@@ -89,20 +86,7 @@ test('bounds active and queued requests and recovers when a request completes', 
 });
 
 test('negotiates TLS HTTP/2 and multiplexes both request waves', async (t) => {
-  const directory = mkdtempSync(join(tmpdir(), 'paperplanes-http-test-'));
-  t.after(() => rmSync(directory, { recursive: true, force: true }));
-  const key = join(directory, 'key.pem');
-  const cert = join(directory, 'cert.pem');
-  execFileSync('openssl', [
-    'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1',
-    '-subj', '/CN=localhost', '-addext', 'subjectAltName=IP:127.0.0.1',
-    '-keyout', key, '-out', cert,
-  ], { stdio: 'ignore' });
-  const defaultCas = getCACertificates('default');
-  setDefaultCACertificates([...defaultCas, readFileSync(cert, 'utf8')]);
-  t.after(() => setDefaultCACertificates(defaultCas));
-
-  const server = createSecureServer({ key: readFileSync(key), cert: readFileSync(cert), allowHTTP1: true });
+  const server = createSecureServer({ ...trustedTls(t), allowHTTP1: true });
   let sessions = 0;
   let concurrent = 0;
   let peakConcurrent = 0;
@@ -124,4 +108,41 @@ test('negotiates TLS HTTP/2 and multiplexes both request waves', async (t) => {
   await assert.rejects(client.request('/', { headers: { host: 'another.example' } }), /origin determines the Host/);
   assert.equal(sessions, 1);
   assert.ok(peakConcurrent > 1);
+});
+
+test('drains accepted requests and retries only refused replayable bodies in an active wave', { timeout: 10_000 }, async (t) => {
+  const { origin, accepted, frames } = await goawayFixture(t, trustedTls(t));
+  const codes = [];
+  const client = new PaperplanesHttpClient(origin, { connections: 1, onGoaway: code => codes.push(code) });
+  t.after(() => client.close());
+  await (await client.request('/warm')).text();
+
+  const post = (path, body) => client.request(path, {
+    method: 'POST', body, signal: AbortSignal.timeout(5000),
+  }).then(response => response.text());
+  const bodies = [
+    ['string', '{"value":"π"}'],
+    ['buffer', Buffer.from([0, 42, 255])],
+    ['view', Uint8Array.of(36, 20, 21, 37).subarray(1, 3)],
+    ['blob', new Blob(['immutable'])],
+  ];
+  const [drain, ambiguous, streaming, ...retried] = await Promise.allSettled([
+    post('/drain', ''), post('/ambiguous', '{}'),
+    client.request('/streaming', {
+      method: 'POST', duplex: 'half', signal: AbortSignal.timeout(5000),
+      body: new ReadableStream({ start(controller) { controller.enqueue(Uint8Array.of(42)); controller.close(); } }),
+    }),
+    ...bodies.map(([path, body]) => client.request('/' + path, {
+      method: 'POST', body, signal: AbortSignal.timeout(5000),
+    }).then(async response => Buffer.from(await response.arrayBuffer()))),
+  ]);
+  assert.deepEqual(drain, { status: 'fulfilled', value: 'drained' });
+  assert.equal(ambiguous.status, 'rejected');
+  assert.equal(streaming.status, 'rejected');
+  assert.deepEqual(retried, [
+    Buffer.from('{"value":"π"}'), Buffer.from([0, 42, 255]), Buffer.from([20, 21]), Buffer.from('immutable'),
+  ].map(value => ({ status: 'fulfilled', value })));
+  assert.deepEqual(accepted.slice().sort(), ['/ambiguous', '/blob', '/buffer', '/drain', '/string', '/view', '/warm']);
+  assert.deepEqual(frames, [{ code: 0, lastStreamId: 5 }]);
+  assert.deepEqual(codes, [0]);
 });

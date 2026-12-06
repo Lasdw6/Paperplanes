@@ -112,6 +112,8 @@ server {
     server_name $hostname;
     server_tokens off;
     access_log off;
+    keepalive_requests 1000;
+    keepalive_time 1h;
     client_max_body_size 1m;
     location /data/v1/ {
         proxy_http_version 1.1;

@@ -13,6 +13,31 @@ import { Transport } from '../dist/transport.js';
 import { Response } from 'undici';
 import { CONTROL_ERROR_CODES, DATA_ERROR_CODES } from '../dist/errors.js';
 import { accountKey, bytes, credential, fixture, json, jsonBody, keyPair, listen, proof, tlsFixture } from './helpers.mjs';
+import { goawayFixture } from '../../../clients/node/test-fixtures/goaway.mjs';
+
+test('the hosted Node transport replays refused POSTs and leaves ambiguous mutations failed', { timeout: 10_000 }, async (t) => {
+  const tls = await tlsFixture(t);
+  const { origin, accepted, frames } = await goawayFixture(t, tls);
+  const transport = new Transport(origin, 'data', tls.cert);
+  t.after(() => transport.close());
+  await (await transport.send(new URL('/warm', origin), {})).text();
+
+  const post = (path, body) => transport.send(new URL(path, origin), {
+    method: 'POST', body, signal: AbortSignal.timeout(5000),
+  }).then(response => response.text());
+  const [drain, ambiguous, json, upload] = await Promise.allSettled([
+    post('/drain', ''), post('/ambiguous', '{}'),
+    post('/exec', '{"argv":["example"]}'), post('/upload', Buffer.from('binary')),
+  ]);
+  assert.deepEqual(drain, { status: 'fulfilled', value: 'drained' });
+  assert.equal(ambiguous.status, 'rejected');
+  assert(ambiguous.reason instanceof PaperplanesError);
+  assert.equal(ambiguous.reason.code, 'transport_error');
+  assert.deepEqual(json, { status: 'fulfilled', value: '{"argv":["example"]}' });
+  assert.deepEqual(upload, { status: 'fulfilled', value: 'binary' });
+  assert.deepEqual(accepted.slice().sort(), ['/ambiguous', '/drain', '/exec', '/upload', '/warm']);
+  assert.deepEqual(frames, [{ code: 0, lastStreamId: 5 }]);
+});
 
 const spec = JSON.parse(await readFile(new URL('./fixtures/openapi.json', import.meta.url), 'utf8'));
 const runtimeSchema = JSON.parse(await readFile(new URL('../../../contracts/runtime-api/hosted-v1/schema.json', import.meta.url), 'utf8'));
