@@ -969,6 +969,7 @@ mod tests {
         Arc::new(Machine {
             directory: directory.to_owned(),
             record: MachineRecord {
+                swap_mib: 0,
                 id: pooled,
                 slot: 0,
                 uid: 1,

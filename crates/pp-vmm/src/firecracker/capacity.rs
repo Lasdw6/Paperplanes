@@ -28,14 +28,6 @@ impl Oversubscription {
                 .min(profile.memory_oversubscription.unwrap_or(self.memory)),
         }
     }
-
-    pub(super) fn swap_mib(self, config: &MachineConfig) -> u64 {
-        if self.effective(config).memory > 1 {
-            u64::from(config.resources.memory_mb.get())
-        } else {
-            0
-        }
-    }
 }
 
 #[derive(Default)]
@@ -46,10 +38,10 @@ pub(super) struct Commitment {
 }
 
 impl Commitment {
-    pub fn add(&mut self, config: &MachineConfig, policy: Oversubscription) {
+    pub fn add(&mut self, config: &MachineConfig, swap_mib: u64) {
         self.vcpus += u64::from(config.resources.vcpu.get());
         self.memory += memory_mib(&config.resources);
-        self.swappable += policy.swap_mib(config);
+        self.swappable += swap_mib;
     }
 }
 
@@ -66,14 +58,7 @@ impl Memory {
         let meminfo = fs::read_to_string("/proc/meminfo")?;
         let (swap, swap_free, pressure) = if policy.memory > 1 {
             let (swap, swap_free) = disk_swap(&fs::read_to_string("/proc/swaps")?)?;
-            let psi = fs::read_to_string("/proc/pressure/memory")?;
-            let full = psi
-                .lines()
-                .find_map(|line| line.strip_prefix("full avg10="))
-                .and_then(|value| value.split_ascii_whitespace().next())
-                .and_then(|value| value.parse::<f64>().ok())
-                .ok_or_else(|| io::Error::other("missing memory full PSI avg10"))?;
-            (swap, swap_free, full >= 1.0)
+            (swap, swap_free, swap > 0 && full_memory_pressure()?)
         } else {
             (0, 0, false)
         };
@@ -86,11 +71,35 @@ impl Memory {
         })
     }
 
+    pub fn require_swap(&self) -> io::Result<()> {
+        if self.swap == 0 || self.swap_free < self.swap_reserve() {
+            return Err(io::Error::other(
+                "memory oversubscription above 1 requires enabled disk swap with at least 256 MiB and 10% free",
+            ));
+        }
+        Ok(())
+    }
+
+    fn swap_reserve(&self) -> u64 {
+        self.swap.div_ceil(10).max(256)
+    }
+
+    pub fn swap_mib(&self, policy: Oversubscription, config: &MachineConfig) -> u64 {
+        let guest = u64::from(config.resources.memory_mb.get());
+        if policy.effective(config).memory > 1
+            && self.swap_free.saturating_sub(self.swap_reserve()) >= guest
+        {
+            guest
+        } else {
+            0
+        }
+    }
+
     fn memory_limit(&self, reserve: u64, ratio: u8) -> u64 {
         let usable = self.total.saturating_sub(reserve);
         usable
             .saturating_mul(u64::from(ratio))
-            .min(usable.saturating_add(self.swap - self.swap.div_ceil(10)))
+            .min(usable.saturating_add(self.swap.saturating_sub(self.swap_reserve())))
     }
 
     pub fn check_pressure(
@@ -99,7 +108,7 @@ impl Memory {
         requested: u64,
         using_swap: bool,
     ) -> Result<(), VmmError> {
-        if self.pressure || using_swap && self.swap_free < self.swap.div_ceil(10).max(256) {
+        if self.pressure || using_swap && self.require_swap().is_err() {
             return check_capacity("memory pressure", 0, 0, 1);
         }
         check_capacity(
@@ -120,7 +129,7 @@ impl Memory {
         config: &MachineConfig,
     ) -> Result<(), VmmError> {
         let mut requested = Commitment::default();
-        requested.add(config, policy);
+        requested.add(config, self.swap_mib(policy, config));
         let effective = policy.effective(config);
         let check = |resource, limit: u64, committed: u64, needed: u64| {
             if committed.saturating_add(needed) > limit {
@@ -195,6 +204,20 @@ impl Memory {
     }
 }
 
+fn full_memory_pressure() -> io::Result<bool> {
+    let psi = fs::read_to_string("/proc/pressure/memory").map_err(|error| {
+        io::Error::other(format!(
+            "disk-backed memory oversubscription requires Linux memory PSI: {error}"
+        ))
+    })?;
+    psi.lines()
+        .find_map(|line| line.strip_prefix("full avg10="))
+        .and_then(|value| value.split_ascii_whitespace().next())
+        .and_then(|value| value.parse::<f64>().ok())
+        .map(|full| full >= 1.0)
+        .ok_or_else(|| io::Error::other("missing memory full PSI avg10"))
+}
+
 fn meminfo_mib(contents: &str, name: &str) -> io::Result<u64> {
     contents
         .lines()
@@ -255,7 +278,7 @@ mod tests {
         };
         let mut same_profile = Commitment::default();
         for _ in 0..5 {
-            same_profile.add(&config, policy);
+            same_profile.add(&config, memory.swap_mib(policy, &config));
         }
         assert_eq!(memory_mib(&config.resources), 1728);
         assert!(matches!(
@@ -279,6 +302,8 @@ mod tests {
             })
         ));
         memory.swap = 0;
+        assert!(memory.require_swap().is_err());
+        assert_eq!(memory.swap_mib(policy, &config), 0);
         assert!(matches!(
             memory.check(5, 1024, policy, &same_profile, &same_profile, &config),
             Err(VmmError::HostCapacity {

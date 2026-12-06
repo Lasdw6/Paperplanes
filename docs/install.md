@@ -392,12 +392,16 @@ settings. The server's `MAX_SANDBOXES` in `/etc/paperplanes/server.env` and
 the profile's `max_per_node` remain independent count limits. Drain the node
 before restarting the node and server to apply policy changes.
 
-To admit memory commitments above usable RAM, provision encrypted disk swap
-on a dedicated host. The effective commitment limit is the smaller of the ratio
-times usable RAM and usable RAM plus 90% of disk swap. Keep system services
+Memory ratios above 1 require encrypted disk swap on a dedicated host and a
+Linux kernel with cgroup v2 swap accounting and memory PSI enabled
+(`CONFIG_PSI`, Linux 4.20 or later. The supported Ubuntu 24.04 host has both).
+The node requires at least 256 MiB and 10% of disk swap free at startup. The
+effective commitment limit is the smaller of the ratio times usable RAM and
+usable RAM plus disk swap after that reserve. Keep system services
 within the configured memory reserve and leave swap enabled while VMs run.
 Firecracker cgroups can swap up to their guest RAM allocation when the
-effective profile ratio exceeds 1. The node budgets all non-swappable
+effective profile ratio exceeds 1 and disk swap has that headroom at admission.
+The node budgets all non-swappable
 commitment against RAM. It rejects launches that lack available RAM or swap
 headroom, or when 10-second full memory PSI reaches 1%. These controls cover
 new admissions. Guest working sets can still grow concurrently, and heavy swap
