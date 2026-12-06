@@ -1,5 +1,9 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { execFile } from 'node:child_process';
 import { channel } from 'node:diagnostics_channel';
+import { mkdir, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import { promisify } from 'node:util';
 import { defineProvider } from '@computesdk/provider';
 import { PaperplanesHttpClient } from '@paperplanes/http-client';
 import type { InstanceInfo, RunCommandOptions } from 'computesdk';
@@ -24,6 +28,24 @@ interface HttpTrace {
   bodyMs?: number;
 }
 
+interface ExecReply {
+  exit_code: number;
+  stdout: string;
+  stderr: string;
+  guest_oom_kills?: number;
+}
+
+interface Attempt {
+  activeExecs: number;
+  failed: boolean;
+  guestOomKills?: number;
+  capture?: Promise<void>;
+}
+
+const attempts = new Map<string, Attempt>();
+const runHostCollector = promisify(execFile);
+const sandboxIdPattern = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
+const daxPhases = ['prepare', 'cache_clear', 'bun_download', 'bun_unpack', 'clone', 'install', 'typecheck'];
 const traceHttp = process.env.PP_BENCH_TRACE_HTTP === '1';
 const httpTrace = new AsyncLocalStorage<HttpTrace>();
 if (traceHttp) {
@@ -38,7 +60,9 @@ if (traceHttp) {
   });
 }
 
-async function request(config: Config, method: string, path: string, body?: object, trace?: HttpTrace) {
+async function request(
+  config: Config, method: string, path: string, body?: object, trace?: HttpTrace, signal?: AbortSignal,
+) {
   const token = method === 'DELETE' ? config.adminToken : config.operateToken;
   const send = () => config.client.request(`/v0/sandboxes${path}`, {
     method,
@@ -47,6 +71,7 @@ async function request(config: Config, method: string, path: string, body?: obje
       ...(body ? { 'Content-Type': 'application/json' } : {}),
     },
     body: body ? JSON.stringify(body) : undefined,
+    signal,
   });
   if (!trace) return send();
   const response = await httpTrace.run(trace, send);
@@ -61,6 +86,50 @@ async function requireSuccess(response: Response, operation: string) {
     await response.body?.cancel();
     throw new Error(`Paperplanes ${operation} returned HTTP ${response.status}`);
   }
+}
+
+function incompleteDax(command: string, reply: ExecReply) {
+  if (!command.includes('BENCH_DONE')) return false;
+  const lines = reply.stdout.split('\n');
+  return !lines.some((line) => line.startsWith('BENCH_DONE\t'))
+    || lines.some((line) => line.startsWith('BENCH_FAIL\t'))
+    || reply.stderr.split('\n').some((line) => line.startsWith('BENCH_ERROR\t'))
+    || !daxPhases.every((phase) => lines.some((line) => line.startsWith(`BENCH_PHASE\t${phase}\t`)));
+}
+
+async function captureEvidence(config: Config, id: string, attempt: Attempt) {
+  if (!sandboxIdPattern.test(id)) throw new Error('Invalid sandbox ID for evidence capture');
+  const collectGuest = async () => {
+    const response = await request(config, 'POST', `/${id}/exec`, {
+      argv: ['dmesg'],
+      timeout_ms: 2_000,
+    }, undefined, AbortSignal.timeout(4_000));
+    await requireSuccess(response, 'failure dmesg');
+    const reply = await response.json() as ExecReply;
+    return { exit_code: reply.exit_code, stdout: reply.stdout.slice(-32_768), stderr: reply.stderr.slice(-4_096) };
+  };
+  const collectHost = async () => {
+    const { stdout } = await runHostCollector(process.env.PP_BENCH_HOST_COLLECTOR!, [id], {
+      timeout: 4_000,
+      killSignal: 'SIGKILL',
+      maxBuffer: 64 * 1024,
+    });
+    return JSON.parse(stdout) as object;
+  };
+  const [guest, host] = await Promise.allSettled([collectGuest(), collectHost()]);
+  const result = (capture: PromiseSettledResult<unknown>) => capture.status === 'fulfilled'
+    ? capture.value
+    : { error: capture.reason instanceof Error ? capture.reason.message : String(capture.reason) };
+  const directory = process.env.PP_BENCH_EVIDENCE_DIR ?? 'results/paperplanes-evidence';
+  await mkdir(directory, { recursive: true, mode: 0o700 });
+  await writeFile(join(directory, `${id}.json`), JSON.stringify({
+    captured_at: new Date().toISOString(),
+    failed_exec: attempt.failed,
+    unfinished_exec: attempt.activeExecs > 0,
+    guest_oom_kills: attempt.guestOomKills ?? null,
+    guest_dmesg: result(guest),
+    host_cgroup: result(host),
+  }, null, 2) + '\n', { mode: 0o600 });
 }
 
 const provider = defineProvider<Sandbox, Config>({
@@ -110,6 +179,14 @@ const provider = defineProvider<Sandbox, Config>({
         throw new Error('Paperplanes does not expose sandbox port URLs');
       },
       destroy: async (config, id) => {
+        const attempt = attempts.get(id);
+        if (attempt && (attempt.activeExecs || attempt.failed || attempt.guestOomKills)) {
+          attempt.capture ??= captureEvidence(config, id, attempt).catch((error: unknown) => {
+            console.error(`Paperplanes evidence capture failed for ${id}:`, error);
+          });
+          await attempt.capture;
+        }
+        attempts.delete(id);
         const response = await request(config, 'DELETE', `/${encodeURIComponent(id)}`);
         if (response.status !== 404) await requireSuccess(response, 'destroy');
         await response.body?.cancel();
@@ -124,22 +201,37 @@ const provider = defineProvider<Sandbox, Config>({
           ? ['/bin/sh', '-c', 'cd -- "$1" && exec /bin/sh -c "$2"', 'paperplanes', cwd, command]
           : ['/bin/sh', '-c', command];
         if (env) argv.unshift('/usr/bin/env', '--', ...Object.entries(env).map(([key, value]) => `${key}=${value}`));
-        const response = await request(config, 'POST', `/${encodeURIComponent(id)}/exec`, {
-          argv,
-          timeout_ms: timeout,
-        }, execTrace);
-        await requireSuccess(response, 'exec');
-        const { exit_code, stdout, stderr } = await response.json() as {
-          exit_code: number;
-          stdout: string;
-          stderr: string;
-        };
-        const completed = performance.now();
-        if (execTrace) {
-          execTrace.bodyMs = completed;
-          console.error(JSON.stringify({ event: 'paperplanes_burst_http', id, create: createTrace, exec: execTrace }));
+        const attempt: Attempt = attempts.get(id) ?? { activeExecs: 0, failed: false };
+        attempts.set(id, attempt);
+        attempt.activeExecs++;
+        try {
+          const response = await request(config, 'POST', `/${encodeURIComponent(id)}/exec`, {
+            argv, timeout_ms: timeout,
+          }, execTrace);
+          await requireSuccess(response, 'exec');
+          const reply = await response.json() as ExecReply;
+          const completed = performance.now();
+          attempt.failed ||= reply.exit_code !== 0 || incompleteDax(command, reply);
+          if (reply.guest_oom_kills !== undefined) {
+            attempt.guestOomKills = (attempt.guestOomKills ?? 0) + reply.guest_oom_kills;
+          }
+          if (execTrace) {
+            execTrace.bodyMs = completed;
+            console.error(JSON.stringify({ event: 'paperplanes_burst_http', id, create: createTrace, exec: execTrace }));
+          }
+          return {
+            exitCode: reply.exit_code,
+            stdout: reply.stdout,
+            stderr: reply.stderr,
+            durationMs: completed - started,
+            guestOomKills: reply.guest_oom_kills,
+          };
+        } catch (error) {
+          attempt.failed = true;
+          throw error;
+        } finally {
+          attempt.activeExecs--;
         }
-        return { exitCode: exit_code, stdout, stderr, durationMs: completed - started };
       },
     },
   },
@@ -150,7 +242,7 @@ let httpClient: { url: string; client: PaperplanesHttpClient } | undefined;
 
 export const paperplanesParticipant = {
   name: 'paperplanes',
-  requiredEnvVars: ['PP_BENCH_URL', 'PP_BENCH_OPERATE_TOKEN', 'PP_BENCH_ADMIN_TOKEN'],
+  requiredEnvVars: ['PP_BENCH_URL', 'PP_BENCH_OPERATE_TOKEN', 'PP_BENCH_ADMIN_TOKEN', 'PP_BENCH_HOST_COLLECTOR'],
   createCompute: () => {
     const url = process.env.PP_BENCH_URL!;
     if (httpClient?.url !== url) {

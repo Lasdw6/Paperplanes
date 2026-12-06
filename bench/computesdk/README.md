@@ -48,6 +48,7 @@ ln -s ../.pnpm/@computesdk+provider@2.1.31/node_modules/@computesdk/provider \
   node_modules/@computesdk/provider
 
 export PP_BENCH_URL PP_BENCH_OPERATE_TOKEN PP_BENCH_ADMIN_TOKEN
+export PP_BENCH_HOST_COLLECTOR=/path/to/runner-collect-memory
 export PP_BENCH_PROFILE=agent-burst
 # Set NODE_EXTRA_CA_CERTS to your CA file if the endpoint uses a private CA.
 pnpm exec tsx packages/benchsdk-runner/dist/bin.js run \
@@ -59,6 +60,35 @@ Supply the URL and bearer values through your runner's secret store. The
 public harness writes `results/burst_tti/latest.json`. The task emits a
 sandbox ID in its logs for correlation. Replace those IDs with sample
 numbers before publishing traces.
+
+### Failure evidence
+
+Set `PP_BENCH_HOST_COLLECTOR` to an executable on the runner that takes
+the sandbox UUID and prints JSON from `collect-memory.py` running as root
+on the runtime host. Use the private SSH path and restrict the benchmark
+credential to this read-only helper when possible. For example, with a
+configured SSH host alias and permission to run the helper:
+
+```sh
+#!/bin/sh
+exec ssh -o BatchMode=yes -o ConnectTimeout=2 bench-host \
+  sudo -n python3 -B /checkout/bench/computesdk/collect-memory.py "$1"
+```
+
+Keep `pp_exec_stats` at warning level on the node for timed runs. For a
+systemd override, use `Environment=RUST_LOG=info,pp_exec_stats=warn`. This
+keeps guest OOM warnings available while detailed exec sampling stays off.
+The adapter keeps the exec reply's guest OOM count. Before destroying a
+sandbox with a failed or unfinished exec, an incomplete DAX result, or a
+guest OOM report, it captures guest `dmesg` and the host cgroup's
+`memory.events` and `memory.peak`. The two collectors run independently
+with bounded timeouts. Collection errors are recorded and sandbox cleanup
+continues. The extra requests occur after workload timing has ended.
+Launch failures without a sandbox have no guest or cgroup to inspect.
+
+Evidence is written to `results/paperplanes-evidence` on the runner,
+or to the directory named by `PP_BENCH_EVIDENCE_DIR`. Use a private
+directory and review the guest output before publishing it.
 
 The adapter shares the runtime's Node HTTP client across ComputeSDK
 iterations. It negotiates HTTP/2 when the TLS proxy offers it and falls
