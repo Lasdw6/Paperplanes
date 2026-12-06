@@ -331,7 +331,7 @@ impl Firecracker {
             snapshots,
             warm,
             verified_bases: rootfs::VerifiedBases::default(),
-            launch_assets: launch_assets::LaunchAssets::open(sandbox_dir.join("launch-assets"))?,
+            launch_assets: launch_assets::LaunchAssets::open(&sandbox_dir)?,
             machines: Arc::new(Mutex::new(HashMap::new())),
             exit_events: Arc::new(reaper::ExitEvents::new()?),
             leases: leases::LeaseMonitor::start()?,
@@ -2185,36 +2185,46 @@ fn stage_kernel(
     assets: &launch_assets::LaunchAssets,
     check: CreateCheck<'_>,
 ) -> io::Result<()> {
-    assets.with_asset(from, check, |source, cached| {
-        match rootfs::link_base(source, to) {
-            Ok(()) => {
-                tracing::debug!(target: "pp_create", asset = "kernel", staging = "hardlink");
-                return Ok(());
-            }
-            Err(error)
-                if matches!(
-                    error.raw_os_error(),
-                    Some(
-                        libc::EXDEV | libc::EMLINK | libc::EOPNOTSUPP | libc::EPERM | libc::ENOSYS
-                    )
-                ) => {}
-            Err(error) => return Err(error),
+    let source = assets.asset(from, check)?;
+    match rootfs::link_base(&source, to) {
+        Ok(()) => {
+            tracing::debug!(target: "pp_create", asset = "kernel", staging = "hardlink");
+            return Ok(());
         }
-        let target = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(to)?;
-        let staging = if host::reflink(source, &target)? {
-            "reflink"
-        } else {
-            copy_file(cached, to, "--reflink=never", check)?;
-            "copy"
-        };
-        target.set_permissions(fs::Permissions::from_mode(0o444))?;
-        tracing::debug!(target: "pp_create", asset = "kernel", staging);
-        Ok(())
-    })
+        // An upgrade can unlink a cached inode while an in-flight create still has it open.
+        Err(error)
+            if matches!(
+                error.raw_os_error(),
+                Some(
+                    libc::EXDEV
+                        | libc::EMLINK
+                        | libc::EOPNOTSUPP
+                        | libc::EPERM
+                        | libc::ENOSYS
+                        | libc::ENOENT
+                )
+            ) => {}
+        Err(error) => return Err(error),
+    }
+    let target = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(to)?;
+    let staging = if host::reflink(&source, &target)? {
+        "reflink"
+    } else {
+        copy_file(
+            &launch_assets::file_path(&source),
+            to,
+            "--reflink=never",
+            check,
+        )?;
+        "copy"
+    };
+    target.set_permissions(fs::Permissions::from_mode(0o444))?;
+    tracing::debug!(target: "pp_create", asset = "kernel", staging);
+    Ok(())
 }
 
 fn copy_file(from: &Path, to: &Path, reflink: &str, check: CreateCheck<'_>) -> io::Result<()> {

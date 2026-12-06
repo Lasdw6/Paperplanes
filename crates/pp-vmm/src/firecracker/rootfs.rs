@@ -1,4 +1,4 @@
-use super::{copy_file, host, launch_assets::LaunchAssets, lock_for_create, run_storage_command};
+use super::{copy_file, host, launch_assets, lock_for_create, run_storage_command};
 use crate::{CreateCheck, MachineConfig};
 use sha2::{Digest, Sha256};
 use std::{
@@ -193,7 +193,7 @@ pub(super) fn stage(
     snapshot: Option<&Path>,
     uid: u32,
     bases: &VerifiedBases,
-    launch_assets: &LaunchAssets,
+    assets: &launch_assets::LaunchAssets,
     check: CreateCheck<'_>,
 ) -> io::Result<bool> {
     check.check().map_err(io::Error::other)?;
@@ -207,7 +207,11 @@ pub(super) fn stage(
             stage_writable(source, &target, disk_bytes, uid, snapshot.is_some(), check)
         };
         return if snapshot.is_none() && fs::metadata(source)?.dev() != root.metadata()?.dev() {
-            launch_assets.with_asset(source, check, |_, cached| stage(cached))
+            let cached = assets.asset(source, check)?;
+            let cloned = stage(&launch_assets::file_path(&cached))?;
+            let staging = if cloned { "reflink" } else { "copy" };
+            tracing::debug!(target: "pp_create", asset = "legacy rootfs", staging);
+            Ok(cloned)
         } else {
             stage(source)
         };
