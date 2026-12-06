@@ -219,6 +219,10 @@ pub enum VmmError {
     GuestUnavailable,
     #[error("sandbox already has an active guest operation")]
     GuestBusy,
+    #[error("guest operation queue is full")]
+    GuestQueueFull,
+    #[error("guest operation worker wait expired")]
+    GuestQueueTimeout,
     #[error("host {resource} capacity reached")]
     HostCapacity {
         resource: &'static str,

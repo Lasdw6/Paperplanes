@@ -550,6 +550,162 @@ fn test_routers() -> HostedRouters {
 }
 
 #[tokio::test]
+async fn authenticated_guest_queue_errors_release_the_active_registration() {
+    let mut fixtures: Value = serde_json::from_str(FIXTURES).unwrap();
+    let now = now_ms().unwrap();
+    let lease_expires_at = from_ms(now + 120_000).unwrap();
+    let lease = &mut fixtures["cases"]["lost_reply"][2]["response"]["value"]["sandbox"]["lease"];
+    lease["ready_at"] = json!(from_ms(now).unwrap());
+    lease["expires_at"] = json!(lease_expires_at);
+    lease["maximum_expires_at"] = json!(lease_expires_at);
+    let grant = fixtures["samples"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|sample| sample["schema"] == "ContinuationGrant")
+        .unwrap();
+    grant["value"]["lease_expires_at"] = json!(lease_expires_at);
+    let grant: wire::ContinuationGrant = sample(&fixtures, "ContinuationGrant");
+    let target = &grant.target;
+    let (_, client, jwk) = new_key();
+    let thumbprint = jws::thumbprint(&jwk);
+    let verifier = Verifier::new(trust(new_key().2)).unwrap();
+    let mut store = Store::in_memory("hosted-guest-queue").unwrap();
+    seed(&mut store, &fixtures, target, Some(thumbprint.clone()), now);
+    let mut host = lifecycle_state(
+        store,
+        &pp_profile::built_in_profiles().unwrap(),
+        None,
+        NonZeroU32::MAX,
+        serde_json::from_value(json!({
+            "account_id":"acme", "host_id":"host-1", "data_origin":ORIGIN, "trust_root_id":"root-1",
+            "profiles":{"agent":{"revision":"rev-1","lease":{"default_seconds":1800,"maximum_seconds":3600}}}
+        })).unwrap(),
+        HostedManagementCredentials {
+            lifecycle: RuntimeToken::new("lifecycle").unwrap(),
+            customer_delete: RuntimeToken::new("delete").unwrap(),
+        },
+    ).unwrap();
+    host.app.guests = Arc::new(crate::guest_slots::GuestSlots::with_limits(
+        "test",
+        1,
+        1,
+        Duration::from_millis(500),
+    ));
+    let token = verifier
+        .session
+        .sign(
+            &wire::SessionHeader {
+                alg: "ES256".into(),
+                typ: jws::SESSION.into(),
+                kid: verifier.session_kid.clone(),
+            },
+            &wire::TokenClaims {
+                iss: ORIGIN.into(),
+                aud: jws::AUDIENCE.into(),
+                account_id: target.account_id.clone(),
+                host_id: target.host_id.clone(),
+                sub: target.sandbox_id,
+                generation: target.generation,
+                operations: vec![wire::DataOperation::Exec],
+                cnf: wire::Confirmation { jkt: thumbprint },
+                grant_id: grant.grant_id,
+                jti: Uuid::new_v4().to_string(),
+                iat: now / 1000,
+                nbf: now / 1000,
+                exp: now / 1000 + 60,
+            },
+        )
+        .unwrap();
+    let state = DataState {
+        host,
+        verifier: Arc::new(verifier),
+        active: Arc::new(Mutex::new(Vec::new())),
+        credentials: Arc::new(HostedDataCredentials {
+            trust_admin: RuntimeToken::new("signers").unwrap(),
+            local_operator: RuntimeToken::new("operator").unwrap(),
+        }),
+    };
+    let app = data_router(state.clone());
+    let route = format!("{PREFIX}{}/exec", target.sandbox_id);
+    let request = || {
+        Request::post(&route)
+            .header(header::AUTHORIZATION, format!("DPoP {token}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(
+                DPOP,
+                sign_proof(
+                    &client,
+                    &jwk,
+                    "POST",
+                    &format!("{ORIGIN}{route}"),
+                    now / 1000,
+                    Some(&token),
+                    None,
+                ),
+            )
+            .body(Body::from(r#"{"argv":["true"]}"#))
+            .unwrap()
+    };
+    let check = |status, code, retry| {
+        let app = app.clone();
+        let request = request();
+        let active = Arc::clone(&state.active);
+        async move {
+            let response = app.oneshot(request).await.unwrap();
+            assert_eq!(response.status(), status);
+            assert_eq!(
+                response
+                    .headers()
+                    .get(header::RETRY_AFTER)
+                    .map(|v| v.to_str().unwrap()),
+                retry
+            );
+            let body = axum::body::to_bytes(response.into_body(), 4096)
+                .await
+                .unwrap();
+            let error = serde_json::from_slice::<wire::DataError>(&body).unwrap();
+            assert_eq!(error.code, code);
+            assert!(active.lock().unwrap().is_empty());
+        }
+    };
+
+    let busy = state
+        .host
+        .app
+        .guests
+        .acquire(target.sandbox_id, None)
+        .await
+        .unwrap();
+    check(StatusCode::CONFLICT, "guest_busy", None).await;
+    drop(busy);
+
+    let running = state
+        .host
+        .app
+        .guests
+        .acquire(Uuid::new_v4(), None)
+        .await
+        .unwrap();
+    let mut queued = Box::pin(state.host.app.guests.acquire(Uuid::new_v4(), None));
+    std::future::poll_fn(|cx| {
+        assert!(queued.as_mut().poll(cx).is_pending());
+        std::task::Poll::Ready(())
+    })
+    .await;
+    check(StatusCode::TOO_MANY_REQUESTS, "guest_queue_full", Some("2")).await;
+    drop(queued);
+    check(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "guest_queue_timeout",
+        Some("2"),
+    )
+    .await;
+    drop(running);
+    check(StatusCode::SERVICE_UNAVAILABLE, "result_unavailable", None).await;
+}
+
+#[tokio::test]
 async fn listener_credentials_are_purpose_scoped() {
     let routers = test_routers();
     for operation in ["exec", "files"] {

@@ -83,6 +83,8 @@ pub(crate) enum NodeRequest {
     Guest {
         id: Uuid,
         request: GuestRequest,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        queue_deadline_us: Option<u64>,
     },
     Snapshot {
         id: Uuid,
@@ -99,6 +101,7 @@ impl NodeRequest {
             Self::Guest {
                 id,
                 request: GuestRequest::Exec { .. },
+                ..
             } => Some(*id),
             _ => None,
         }
@@ -124,6 +127,8 @@ pub(crate) enum NodeReply {
     Snapshot(Snapshot),
     Error(String),
     GuestBusy,
+    GuestQueueFull,
+    GuestQueueTimeout,
     VmMissing(Uuid),
     HostCapacity {
         limit: u32,
@@ -220,6 +225,8 @@ impl NodeClient {
         match reply.message {
             NodeReply::Error(message) => Err(VmmError::Driver(message)),
             NodeReply::GuestBusy => Err(VmmError::GuestBusy),
+            NodeReply::GuestQueueFull => Err(VmmError::GuestQueueFull),
+            NodeReply::GuestQueueTimeout => Err(VmmError::GuestQueueTimeout),
             NodeReply::VmMissing(id) => Err(VmmError::NotFound(id)),
             reply => Ok(reply),
         }
@@ -329,7 +336,7 @@ pub fn node_router_shared(vmm: Arc<dyn Vmm>, auth: RuntimeToken) -> Router {
             .layer(DefaultBodyLimit::max(pp_guest::MAX_FRAME + 4096))
             .with_state(NodeState {
                 vmm,
-                guest_workers: Arc::new(GuestSlots::default()),
+                guest_workers: Arc::new(GuestSlots::new("node")),
                 creates: Arc::new(Mutex::new(CreateClaims::default())),
                 auth,
             }),
@@ -392,11 +399,15 @@ async fn handle_node(
     } else {
         None
     };
-    let permit = if let NodeRequest::Guest { id, .. } = &request.message {
-        match state.guest_workers.acquire(*id) {
+    let permit = if let NodeRequest::Guest {
+        id,
+        queue_deadline_us,
+        ..
+    } = &request.message
+    {
+        match state.guest_workers.acquire(*id, *queue_deadline_us).await {
             Ok(permit) => Some(permit),
-            Err(VmmError::GuestBusy) => return Ok(Json(Envelope::new(NodeReply::GuestBusy))),
-            Err(_) => return Err(StatusCode::INTERNAL_SERVER_ERROR),
+            Err(error) => return Ok(Json(Envelope::new(reply_for(Err(error))))),
         }
     } else {
         None
@@ -437,6 +448,8 @@ fn reply_for(result: Result<NodeReply, VmmError>) -> NodeReply {
     match result {
         Ok(reply) => reply,
         Err(VmmError::GuestBusy) => NodeReply::GuestBusy,
+        Err(VmmError::GuestQueueFull) => NodeReply::GuestQueueFull,
+        Err(VmmError::GuestQueueTimeout) => NodeReply::GuestQueueTimeout,
         Err(VmmError::NotFound(id)) => NodeReply::VmMissing(id),
         Err(VmmError::HostCapacity {
             resource,
@@ -542,7 +555,9 @@ pub(crate) fn apply(
             return Ok(NodeReply::LeaseStatus(vmm.hosted_lease_status(id)?));
         }
         NodeRequest::Retire { id } => vmm.retire(id)?,
-        NodeRequest::Guest { id, request } => return Ok(NodeReply::Guest(vmm.guest(id, request)?)),
+        NodeRequest::Guest { id, request, .. } => {
+            return Ok(NodeReply::Guest(vmm.guest(id, request)?));
+        }
         NodeRequest::Snapshot { id } => return Ok(NodeReply::Snapshot(vmm.snapshot(id)?)),
         NodeRequest::Restore { id, snapshot } => vmm.restore(id, &snapshot)?,
     }

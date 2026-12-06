@@ -541,13 +541,26 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorEnvelope'
         '409':
-          description: Sandbox is protected or paused
+          description: Sandbox is protected, paused, or already has a guest operation
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorEnvelope'
         '410':
           description: Sandbox VM exited
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '429':
+          description: Guest operation queue is full
+          headers:
+            Retry-After:
+              schema:
+                type: integer
+                format: int32
+                minimum: 0
+              description: Retry delay in seconds
           content:
             application/json:
               schema:
@@ -565,7 +578,16 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorEnvelope'
         '503':
-          description: Runtime state storage is unavailable
+          description: Runtime state storage is unavailable or the guest worker wait expired
+          headers:
+            Retry-After:
+              schema:
+                type:
+                - integer
+                - 'null'
+                format: int32
+                minimum: 0
+              description: Retry delay in seconds after an expired guest wait
           content:
             application/json:
               schema:
@@ -622,13 +644,26 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorEnvelope'
         '409':
-          description: Sandbox is protected or paused
+          description: Sandbox is protected, paused, or already has a guest operation
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorEnvelope'
         '410':
           description: Sandbox VM exited
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '429':
+          description: Guest operation queue is full
+          headers:
+            Retry-After:
+              schema:
+                type: integer
+                format: int32
+                minimum: 0
+              description: Retry delay in seconds
           content:
             application/json:
               schema:
@@ -646,7 +681,16 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorEnvelope'
         '503':
-          description: Runtime state storage is unavailable
+          description: Runtime state storage is unavailable or the guest worker wait expired
+          headers:
+            Retry-After:
+              schema:
+                type:
+                - integer
+                - 'null'
+                format: int32
+                minimum: 0
+              description: Retry delay in seconds after an expired guest wait
           content:
             application/json:
               schema:
@@ -704,13 +748,26 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorEnvelope'
         '409':
-          description: Sandbox is protected or paused
+          description: Sandbox is protected, paused, or already has a guest operation
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorEnvelope'
         '410':
           description: Sandbox VM exited
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '429':
+          description: Guest operation queue is full
+          headers:
+            Retry-After:
+              schema:
+                type: integer
+                format: int32
+                minimum: 0
+              description: Retry delay in seconds
           content:
             application/json:
               schema:
@@ -728,7 +785,16 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorEnvelope'
         '503':
-          description: Runtime state storage is unavailable
+          description: Runtime state storage is unavailable or the guest worker wait expired
+          headers:
+            Retry-After:
+              schema:
+                type:
+                - integer
+                - 'null'
+                format: int32
+                minimum: 0
+              description: Retry delay in seconds after an expired guest wait
           content:
             application/json:
               schema:
@@ -1044,6 +1110,8 @@ components:
       - lifecycle_busy
       - create_queue_full
       - create_queue_timeout
+      - guest_queue_full
+      - guest_queue_timeout
       - not_implemented
       - internal
     ErrorEnvelope:

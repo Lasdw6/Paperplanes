@@ -7,10 +7,10 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from queue import Queue
 from threading import Thread
 from time import time
-from unittest.mock import call, patch
+from unittest.mock import Mock, call, patch
 
-from paperplanes import CreateRecoveryError, DpopKey, PaperplanesClient, PaperplanesError
-from paperplanes._protocol import Credential
+from paperplanes import CreateRecoveryError, DpopKey, PaperplanesClient, PaperplanesError, RuntimeBinding, RuntimeSandbox
+from paperplanes._protocol import Credential, Response
 
 
 SANDBOX_ID = "8ae687e8-8c99-4df7-8a50-0ec5a5362dc0"
@@ -211,3 +211,25 @@ class ClientTest(unittest.TestCase):
         self.assertEqual(Credential.parse(credential(key.thumbprint, expires, 0.25), SANDBOX_ID, key).expires, expires)
         with self.assertRaises(PaperplanesError):
             Credential.parse(credential(key.thumbprint, expires, 1.25), SANDBOX_ID, key)
+
+    def test_guest_backpressure_retries_with_fresh_proofs(self):
+        key = DpopKey.generate()
+        binding = RuntimeBinding(SANDBOX_ID, ORIGIN, "stub-grant", key)
+        token = Credential.parse(credential(key.thumbprint, int(time()) + 120), SANDBOX_ID, key)
+        transport = Mock()
+        transport.request.side_effect = [
+            Response(429, {"retry-after": "2"}, b'{"code":"guest_queue_full"}', False),
+            Response(503, {"retry-after": "3"}, b'{"code":"guest_queue_timeout"}', False),
+            Response(200, {}, b'{"exit_code":0}', False),
+            Response(503, {"retry-after": "0"}, b'{"code":"result_unavailable"}', False),
+        ]
+        runtime = RuntimeSandbox(binding, transport, token)
+        with patch("paperplanes.client.time.sleep") as sleep:
+            self.assertEqual(runtime.exec(["true"]), {"exit_code": 0})
+            self.assertEqual(sleep.call_args_list, [call(2), call(3)])
+            with self.assertRaises(PaperplanesError) as raised:
+                runtime.exec(["true"])
+            self.assertEqual(raised.exception.code, "result_unavailable")
+            self.assertEqual(sleep.call_count, 2)
+        self.assertEqual(transport.request.call_count, 4)
+        self.assertEqual(len({jwt_payload(item.args[3]["DPoP"])["jti"] for item in transport.request.call_args_list}), 4)

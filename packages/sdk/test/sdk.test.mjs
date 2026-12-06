@@ -7,7 +7,7 @@ import test from 'node:test';
 import { inspect } from 'node:util';
 import Ajv from 'ajv/dist/2020.js';
 import addFormats from 'ajv-formats';
-import { CreateHandle, CreateRecoveryError, DpopKey, PaperplanesClient, PaperplanesError } from '@paperplanes/sdk';
+import { CreateHandle, CreateRecoveryError, DpopKey, PaperplanesClient, PaperplanesError, RuntimeSandbox } from '@paperplanes/sdk';
 import { paperplanes } from '@paperplanes/sdk/computesdk';
 import { Transport } from '../dist/transport.js';
 import { Response } from 'undici';
@@ -169,6 +169,35 @@ test('terminal operation failures preserve structured codes and foreign polls st
   await assert.rejects(client.createSandbox({ profile_id: 'agent' }), error =>
     error.code === 'account_quota_exceeded' && error.options.operationId === pending.id &&
     error.options.details.quota === 'active_slots');
+});
+
+test('guest backpressure retries with a fresh proof and leaves ambiguous failures alone', async t => {
+  const origin = 'https://runtime.example.invalid';
+  const key = await DpopKey.generate();
+  const transport = new Transport(origin, 'data');
+  t.after(() => transport.close());
+  const token = { value: 'signed-access-fixture', expires: Date.now() + 120_000, renewAt: Date.now() + 110_000 };
+  const runtime = new RuntimeSandbox({ id, origin, key, grantId: 'queue-test' }, transport, token);
+  const seen = new Set();
+  const replies = [
+    [429, { code: 'guest_queue_full', message: 'Backlog is full' }, '1'],
+    [503, { code: 'guest_queue_timeout', message: 'Wait expired' }, '0'],
+    [200, { exit_code: 0, stdout: 'complete', stderr: '' }],
+    [503, { code: 'result_unavailable', message: 'Unknown result' }, '0'],
+  ];
+  const calls = [];
+  t.mock.method(transport, 'send', async (url, init) => {
+    calls.push(performance.now());
+    assert.equal(proof({ method: init.method, headers: { dpop: init.headers.DPoP } }, url.href, seen, token.value), key.thumbprint);
+    assert.deepEqual(JSON.parse(init.body), { argv: ['true'] });
+    const [status, body, retry] = replies.shift();
+    return new Response(JSON.stringify(body), { status, headers: retry === undefined ? {} : { 'Retry-After': retry } });
+  });
+  assert.equal((await runtime.exec({ argv: ['true'] })).stdout, 'complete');
+  assert(calls[1] - calls[0] >= 990);
+  await assert.rejects(runtime.exec({ argv: ['true'] }), { code: 'result_unavailable' });
+  assert.equal(calls.length, 4);
+  assert.equal(seen.size, 4);
 });
 
 test('ComputeSDK maps lifecycle and guest operations, with local renewal and no preview', async t => {

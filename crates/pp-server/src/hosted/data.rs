@@ -10,6 +10,7 @@ use super::*;
 use crate::guest_slots::GuestPermit;
 use auth::{Access, DataProof, Destination, Verifier, live_record, renewal_grant};
 use axum::{extract::Request, http::HeaderValue, middleware::Next};
+use pp_vmm::{VmmError, create_clock_us};
 use runtime::hosted::from_ms;
 use std::sync::Mutex;
 use tokio::sync::watch;
@@ -45,11 +46,25 @@ struct Active {
     cancel: watch::Sender<bool>,
 }
 
+struct ActiveRegistration {
+    active: Arc<Mutex<Vec<Active>>>,
+    access: Arc<Access>,
+}
+
+impl Drop for ActiveRegistration {
+    fn drop(&mut self) {
+        if let Ok(mut active) = self.active.lock() {
+            active.retain(|request| !Arc::ptr_eq(&request.access, &self.access));
+        }
+    }
+}
+
 #[derive(Clone)]
 struct RequestAccess {
     access: Arc<Access>,
     revoked: watch::Receiver<bool>,
     permit: Arc<GuestPermit>,
+    registration: Arc<ActiveRegistration>,
 }
 
 const PREFIX: &str = "/data/v1/sandboxes/";
@@ -175,7 +190,8 @@ impl DataState {
             let RequestAccess {
                 access,
                 revoked,
-                permit: _permit,
+                permit,
+                registration: _registration,
             } = request_access;
             let id = access.grant.target.sandbox_id;
             let runtime = &state.host.app.runtime;
@@ -191,8 +207,14 @@ impl DataState {
                 *timeout_ms =
                     Some(pp_guest::exec_timeout(*timeout_ms).min((deadline - now) as u32));
             }
+            let access_deadline_us =
+                create_clock_us().saturating_add((deadline - now).saturating_mul(1000));
             runtime
-                .authorized_guest(id, request)
+                .authorized_guest(
+                    id,
+                    request,
+                    Some(permit.deadline_us.min(access_deadline_us)),
+                )
                 .map_err(|error| match error {
                     RuntimeError::NotFound(_) => DataFailure::HIDDEN,
                     RuntimeError::BadRequest(_) => DataFailure::INVALID,
@@ -248,11 +270,10 @@ async fn require_data_proof(
         request.uri().path()
     );
     let method = request.method().clone();
-    let request_access = state
+    let (access, mut revoked, registration) = state
         .run(move |state| {
             let target = state.host.enrollment.target(id);
             let mut active = state.active.lock().map_err(|_| DataFailure::UNAVAILABLE)?;
-            active.retain(|request| !request.cancel.is_closed());
             let mut store = state.host.app.runtime.store()?;
             let access = Arc::new(state.verifier.authorize(
                 &mut store,
@@ -269,29 +290,34 @@ async fn require_data_proof(
                 },
                 now_ms()?,
             )?);
-            let permit = Arc::new(
-                state
-                    .host
-                    .app
-                    .guests
-                    .acquire(id)
-                    .map_err(|_| DataFailure::UNAVAILABLE)?,
-            );
             let (cancel, revoked) = watch::channel(false);
             active.push(Active {
                 access: access.clone(),
                 cancel,
             });
-            Ok(RequestAccess {
-                access,
-                revoked,
-                permit,
-            })
+            let registration = Arc::new(ActiveRegistration {
+                active: Arc::clone(&state.active),
+                access: Arc::clone(&access),
+            });
+            Ok((access, revoked, registration))
         })
         .await?;
-    let access = request_access.access.clone();
-    let mut revoked = request_access.revoked.clone();
-    request.extensions_mut().insert(request_access);
+    let permit = tokio::select! {
+        biased;
+        _ = revoked.changed() => return Err(DataFailure::REVOKED),
+        _ = tokio::time::sleep(Duration::from_millis(access.expires_at_ms.saturating_sub(now_ms()?))) => {
+            return Err(DataFailure::TOKEN);
+        }
+        result = state.host.app.guests.acquire(id, None) => result.map_err(DataFailure::from)?,
+    };
+    request.extensions_mut().insert(RequestAccess {
+        access: access.clone(),
+        revoked: revoked.clone(),
+        permit: Arc::new(permit),
+        // Keep the sender registered through the middleware's final access
+        // check, even after the handler releases its copy of the request.
+        registration: Arc::clone(&registration),
+    });
     let response = tokio::select! {
         biased;
         _ = revoked.changed() => return Err(DataFailure::REVOKED),
@@ -536,8 +562,37 @@ impl DataFailure {
 }
 
 impl From<RuntimeError> for DataFailure {
-    fn from(_: RuntimeError) -> Self {
-        Self::UNAVAILABLE
+    fn from(error: RuntimeError) -> Self {
+        match error {
+            RuntimeError::Driver(error) => Self::from(error),
+            _ => Self::UNAVAILABLE,
+        }
+    }
+}
+
+impl From<VmmError> for DataFailure {
+    fn from(error: VmmError) -> Self {
+        match error {
+            VmmError::GuestBusy => Self(
+                StatusCode::CONFLICT,
+                "guest_busy",
+                "Sandbox already has a guest operation",
+                None,
+            ),
+            VmmError::GuestQueueFull => Self(
+                StatusCode::TOO_MANY_REQUESTS,
+                "guest_queue_full",
+                "Guest operation queue is full",
+                None,
+            ),
+            VmmError::GuestQueueTimeout => Self(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "guest_queue_timeout",
+                "Guest operation worker wait expired",
+                None,
+            ),
+            _ => Self::UNAVAILABLE,
+        }
     }
 }
 
@@ -568,6 +623,9 @@ impl IntoResponse for DataFailure {
             {
                 response.headers_mut().insert(DPOP_NONCE, header);
             }
+        }
+        if matches!(self.1, "guest_queue_full" | "guest_queue_timeout") {
+            http_error::set_retry_after(&mut response);
         }
         response
     }

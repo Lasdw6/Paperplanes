@@ -193,6 +193,8 @@ pub enum ErrorCode {
     LifecycleBusy,
     CreateQueueFull,
     CreateQueueTimeout,
+    GuestQueueFull,
+    GuestQueueTimeout,
     NotImplemented,
     Internal,
 }

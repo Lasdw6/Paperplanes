@@ -130,7 +130,13 @@ Each sandbox has a cgroup v2 CPU quota for its vCPUs plus a quarter of one
 host core for the monitor and I/O work. Its memory limit includes monitor
 overhead and a host-side drive cache allowance of one-quarter of guest memory,
 bounded between 512 MiB and 4 GiB. Host admission reserves the full limit.
-Each VM accepts one in-flight guest request.
+Exec and file operations share up to 128 guest workers and a FIFO backlog of
+1,024 requests. Each sandbox can hold one queued or active request. A second
+operation for the same sandbox returns HTTP 409. A full backlog returns HTTP
+429 `guest_queue_full`, and a worker wait that reaches 15 seconds returns HTTP
+503 `guest_queue_timeout`. Both responses include `Retry-After: 2` and apply
+before dispatch. The `pp_guest_queue` logs record wait time, rejections, queued
+requests and workers in use.
 
 The node prepares isolated namespace, TAP, and firewall stacks before it
 signals readiness. By default, the pool covers the largest burst that one

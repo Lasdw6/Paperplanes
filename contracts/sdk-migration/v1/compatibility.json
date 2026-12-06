@@ -1,6 +1,9 @@
 {
   "schema_version": 1,
   "default_status": "report-only",
+  "runtime_constraints": {
+    "max_concurrent_guest_operations_per_sandbox": 1
+  },
   "operations": {
     "create": {
       "target": {
