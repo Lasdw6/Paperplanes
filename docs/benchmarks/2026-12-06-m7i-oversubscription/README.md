@@ -46,9 +46,9 @@ sizes were 12.4 ms each. Each median uses the 20 node-side
 · [256 MiB samples](raw/viability-256/node-warmup.json)
 · [512 MiB samples](raw/viability-512/node-warmup.json)
 
-The first 128 MiB host sample reports `operator_capacity.committed_memory_mib`
-of 24,832 MiB across 32 parked clones. Admission charges 776 MiB per clone
-by formula, comprising 128 MiB of guest RAM, 128 MiB plus 8 MiB for
+At the report root, `operator_capacity.committed_memory_mib` records 24,832 MiB
+across 32 parked clones in the first 128 MiB host sample. Admission charges
+776 MiB per clone, comprising 128 MiB of guest RAM, 128 MiB plus 8 MiB for
 monitor overhead, and 512 MiB for the drive cache allowance. In the second
 two-guest hold, measured `memory_footprint.cgroup_increment_mib` was 64.16 MiB
 for the cohort, with median VM RSS of 85.51 MiB.
@@ -59,6 +59,29 @@ labels with a `vm-` prefix. The reports use the host model and availability
 zone as the host label.
 
 The standing and 2 vCPU / 2 GiB sweeps are in progress.
+
+## Admission ceilings on the measured host
+
+The node has 384,487 MiB after its 2,048 MiB reserve. At 8×, the reported
+total commitment limit is 1,092,274 MiB, including disk swap minus its
+reserve. Each guest can back only its own RAM with swap. The monitor and
+drive-cache allowances still consume the physical budget.
+[First host sample](raw/viability-128/report.json)
+
+| Guest RAM | Total commitment per VM | Non-swappable commitment per VM | One-guest-per-vCPU bounds at 1× / 2× / 4× | 8× upper bound on m7i |
+| --- | ---: | ---: | ---: | ---: |
+| 128 MiB | 776 MiB | 648 MiB | 96 / 192 / 384 | 593 |
+| 256 MiB | 912 MiB | 656 MiB | 96 / 192 / 384 | 586 |
+| 512 MiB | 1,184 MiB | 672 MiB | 96 / 192 / 384 | 572 |
+
+The last column divides usable physical memory by the non-swappable
+commitment because each result lies below the 768-vCPU bound at 8×. These
+budgets include parked clones, and disk, network, descriptor and live
+pressure checks can lower the count available for running guests. The
+512 MiB cache floor leaves room for buffered writes and writeback. These
+health and light probes do little sustained writing, and shrinking that
+allowance would require validation with a write-heavy cohort.
+[Nominal m7i and i7i admission ceilings](../2026-12-05/oversubscription.md#minimum-size-admission-ceilings)
 
 ## Tensorlake comparison
 
