@@ -131,9 +131,9 @@ def check_guided_policies(files):
     managed_acm = {**public, "certificate_mode": "acm-dns"}
     supplied_acm = {**public, "certificate_mode": "acm-customer", "public_certificate_arn": cert}
 
-    def render(kind, ownership=None):
+    def render(kind, ownership=None, phase=None):
         with contextlib.redirect_stdout(io.StringIO()) as output:
-            commands.provisioning_policy(SimpleNamespace(manifest=manifest, kind=kind, receipt=ownership))
+            commands.provisioning_policy(SimpleNamespace(manifest=manifest, kind=kind, receipt=ownership, phase=phase))
         return json.loads(output.getvalue())
 
     configurations = [(private, False), (private, True), ({**private, "private_zone_id": "ZSHARED"}, True)]
@@ -182,12 +182,25 @@ def check_guided_policies(files):
     dns_context["route53:ChangeResourceRecordSetsActions"] = ["DELETE"]
     assert not local_decision(initial, "route53:ChangeResourceRecordSets", owned_zone, dns_context)
     assert not local_decision(initial, "route53:DeleteHostedZone", owned_zone, {})
-    write_receipt(base, {"aws_route53_zone": ["ZOWNED"]})
+    write_receipt(base, {"aws_route53_zone": ["ZOWNED"], "aws_vpc": [vpc]})
+    provision = [render("provisioner", receipt, phase="provision")]
+    vpc_context = {"route53:VPCs": [f"VPCId={vpc},VPCRegion={region}"]}
+    assert local_decision(provision, "route53:CreateHostedZone", "*", vpc_context)
+    assert not local_decision(provision, "route53:CreateHostedZone", "*",
+                              {"route53:VPCs": [f"VPCId=vpc-98765,VPCRegion={region}"]})
+    assert not local_decision(provision, "route53:DeleteHostedZone", owned_zone, {})
     teardown = [render("provisioner", receipt)]
     assert local_decision(teardown, "route53:DeleteHostedZone", owned_zone, {})
     assert not local_decision(teardown, "route53:DeleteHostedZone", other_zone, {})
     assert local_decision(teardown, "route53:ChangeResourceRecordSets", owned_zone, dns_context)
     assert not local_decision(teardown, "route53:ChangeResourceRecordSets", other_zone, dns_context)
+    write_receipt(base, {"aws_route53_zone": ["ZOWNED"]})
+    try:
+        render("provisioner", receipt, phase="provision")
+    except ValueError as error:
+        assert "must identify the managed VPC" in str(error)
+    else:
+        raise AssertionError("A provisioner refresh accepted a receipt with no managed VPC ID.")
     dns_context["route53:ChangeResourceRecordSetsActions"] = ["UPSERT"]
     assert not local_decision(teardown, "route53:ChangeResourceRecordSets", owned_zone, dns_context)
     write_receipt(base, {})

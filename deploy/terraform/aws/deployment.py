@@ -653,7 +653,7 @@ def provisioning_policy(args):
                 not isinstance(before.get("ids"), dict)):
             raise ValueError("The ownership receipt must match the deployment and state backend.")
         managed_resources = before["ids"]
-    rendered = policies(deployment, managed_resources=managed_resources).get(args.kind)
+    rendered = policies(deployment, managed_resources=managed_resources, phase=args.phase).get(args.kind)
     if not rendered or not rendered["Statement"]:
         raise ValueError("The selected policy does not apply to this endpoint mode.")
     limit = 10240 if args.kind == "provisioner" else 6144
@@ -681,7 +681,9 @@ def main():
             subparser.add_argument("--kind", choices=("provisioner", "backend", "public_endpoint", "runtime_boundary"),
                                    default="provisioner")
             subparser.add_argument("--receipt", type=Path,
-                                   help="Scope managed endpoint deletion to the approved ownership receipt.")
+                                   help="Scope endpoint permissions to the IDs in the ownership receipt.")
+            subparser.add_argument("--phase", choices=("provision", "teardown"),
+                                   help="With a receipt, defaults to teardown. Use provision to refresh the apply policy.")
         subparser.set_defaults(handler=handler)
     for action in ("apply-approved", "destroy"):
         subparser = subcommands.add_parser(action)

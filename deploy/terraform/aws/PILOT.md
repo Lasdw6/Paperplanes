@@ -69,11 +69,14 @@ policy is separate so a greenfield Spot runner with KMS fits AWS policy size
 limits. A managed private
 zone gets its ID from AWS at creation. The bootstrap policy limits zone creation
 to the approved region and VPC when known, and limits record writes to creating
-the approved A record. Route 53's separate hosted-zone tagging API requires a
-hosted-zone wildcard at bootstrap. ACM also needs a certificate wildcard for
-tag-on-create in the chosen account and region. Give those grants only to the
-fixed, isolated runner during the approved operation. The gate verifies the
-new AWS IDs and their association with the installation before reusing them.
+the approved A record. Route 53 exposes no IAM tag conditions for
+`route53:ChangeTagsForResource` on hosted zones. The bootstrap grant uses
+`hostedzone/*` because AWS assigns the zone ID during creation. ACM also needs
+a certificate wildcard for tag-on-create in the chosen account and region.
+Give those grants only to the fixed, isolated runner during the approved
+operation.
+
+[Route 53 IAM actions and conditions](https://docs.aws.amazon.com/service-authorization/latest/reference/list_route53.html)
 
 Keep the actual plan, state and receipt local. Review the summary and bind
 approval to the installation, operation, pinned revision, current state,
@@ -85,6 +88,17 @@ deletes or replacements, and passes the saved bytes to Terraform.
 python3 ../deployment.py apply-approved host.tfplan --sha256 "$approved_plan_sha256"
 terraform output -json handoff
 python3 ../deployment.py receipt deployment.tfvars.json > receipt.json
+~~~
+
+After the first apply, the gate verifies the receipt's AWS IDs and their
+association with the installation. For a managed private zone, replace the
+bootstrap provisioner policy with the regenerated policy below. It binds
+`route53:CreateHostedZone` to the literal VPC from the receipt and limits
+tagging and record creation to the recorded zone.
+
+~~~bash
+python3 ../deployment.py provisioning-policy deployment.tfvars.json \
+  --receipt receipt.json --phase provision > pilot-provisioner.json
 ~~~
 
 Reconcile state and AWS inventory after an uncertain result. A fresh plan

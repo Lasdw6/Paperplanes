@@ -3,6 +3,7 @@ import re
 
 TAG = "PaperplanesDeployment"
 ZONE_ID = r"Z[A-Z0-9]+"
+VPC_ID = r"vpc-[a-f0-9]+"
 CERTIFICATE_ID = r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"
 SESSION_CHANNELS = ["ssmmessages:" + action for action in (
     "CreateControlChannel", "CreateDataChannel", "OpenControlChannel", "OpenDataChannel",
@@ -22,7 +23,12 @@ def managed_id(resources, resource_type, pattern):
     return ids[0]
 
 
-def policies(deployment, *, managed_resources=None):
+def policies(deployment, *, managed_resources=None, phase=None):
+    phase = phase or ("teardown" if managed_resources is not None else "provision")
+    if phase not in ("provision", "teardown"):
+        raise ValueError("Select provision or teardown for the policy phase.")
+    if phase == "teardown" and managed_resources is None:
+        raise ValueError("Teardown policies require an approved ownership receipt.")
     name, account, region = (deployment[key] for key in ("name", "account_id", "region"))
     state, endpoint = (deployment[key] for key in ("state", "endpoint"))
     public = endpoint["mode"] == "public"
@@ -36,7 +42,9 @@ def policies(deployment, *, managed_resources=None):
     if not public and not managed_zone and not existing:
         raise ValueError("Use the VPC associated with the private zone as existing_network.")
     if managed_zone:
-        zone = "*" if managed_resources is None else managed_id(managed_resources, "aws_route53_zone", ZONE_ID)
+        zone = managed_id(managed_resources, "aws_route53_zone", ZONE_ID) if managed_resources is not None else None
+        if not zone and phase == "provision":
+            zone = "*"
     fields = (
         (name, r"[a-z][a-z0-9-]{1,21}[a-z0-9]"), (account, r"[0-9]{12}"),
         (region, r"[a-z0-9-]+"), (state["region"], r"[a-z0-9-]+"),
@@ -102,8 +110,12 @@ def policies(deployment, *, managed_resources=None):
     if zone_arn:
         allow(runner, ["route53:GetHostedZone", "route53:ListResourceRecordSets", "route53:ListTagsForResource"], zone_arn)
         if managed_zone:
-            if managed_resources is None:
+            if phase == "provision":
                 vpc_id = existing["vpc_id"] if existing else "vpc-*"
+                if not existing and managed_resources is not None:
+                    vpc_id = managed_id(managed_resources, "aws_vpc", VPC_ID)
+                    if vpc_id is None:
+                        raise ValueError("The ownership receipt must identify the managed VPC before scoping provisioning.")
                 # CreateHostedZone exposes the VPC, while the new zone ID is assigned by AWS.
                 allow(runner, "route53:CreateHostedZone", "*", {
                     "StringLike": {"route53:VPCs": f"VPCId={vpc_id},VPCRegion={region}"},
@@ -121,7 +133,7 @@ def policies(deployment, *, managed_resources=None):
                 "ForAllValues:StringEquals": {"route53:ChangeResourceRecordSetsRecordTypes": [record_type]},
             }
             if managed_zone:
-                record_action = "CREATE" if managed_resources is None else "DELETE"
+                record_action = "CREATE" if phase == "provision" else "DELETE"
                 condition["ForAllValues:StringEquals"]["route53:ChangeResourceRecordSetsActions"] = [record_action]
                 condition["Null"] = {key: "false" for operator in condition.values() for key in operator}
             allow(runner, "route53:ChangeResourceRecordSets", zone_arn, condition)
@@ -151,7 +163,7 @@ def policies(deployment, *, managed_resources=None):
             raise ValueError("Use a literal existing host subnet ID.")
         allow(runner, "ec2:RunInstances", f"{ec2}:subnet/{subnet}")
         vpc = existing["vpc_id"]
-        if not re.fullmatch(r"vpc-[a-f0-9]+", vpc):
+        if not re.fullmatch(VPC_ID, vpc):
             raise ValueError("Use a literal existing VPC ID.")
         allow(runner, "ec2:CreateSecurityGroup", f"{ec2}:vpc/{vpc}")
     else:
@@ -211,7 +223,9 @@ def policies(deployment, *, managed_resources=None):
         if guided and endpoint.get("certificate_mode") == "acm-dns":
             if acm is not None:
                 raise ValueError("Managed ACM mode takes its certificate ARN from Terraform.")
-            if managed_resources is None:
+            if managed_resources is not None:
+                acm = managed_id(managed_resources, "aws_acm_certificate", acm_pattern)
+            if phase == "provision" and acm is None:
                 owner = deployment.get("owner")
                 if not isinstance(owner, str) or not re.fullmatch(r"[a-zA-Z0-9._-]{1,64}", owner):
                     raise ValueError("Supply the approved deployment owner for the managed certificate.")
@@ -230,10 +244,9 @@ def policies(deployment, *, managed_resources=None):
                 })
                 allow(public_endpoint, ["acm:DescribeCertificate", "acm:ListTagsForCertificate"],
                       acm_prefix + "*", existing_tags)
-            else:
-                acm = managed_id(managed_resources, "aws_acm_certificate", acm_pattern)
-                if acm:
-                    allow(public_endpoint, ["acm:DescribeCertificate", "acm:ListTagsForCertificate"], acm)
+            elif acm:
+                allow(public_endpoint, ["acm:DescribeCertificate", "acm:ListTagsForCertificate"], acm)
+                if phase == "teardown":
                     allow(public_endpoint, "acm:DeleteCertificate", acm, existing_tags)
         else:
             if not isinstance(acm, str) or not re.fullmatch(acm_pattern, acm):
