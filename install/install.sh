@@ -6,6 +6,18 @@ usage() {
     echo "Usage: $0 [--token-config HASHES.json] [--max-sandboxes LIMIT] [--profiles-dir DIRECTORY] [--rootfs IMAGE] [--sandbox-dir DIRECTORY] [--memory-reserve-mib MIB] [--disk-reserve-mib MIB] [--network-pool-size COUNT] [--network-setup-concurrency COUNT] [--release vVERSION] [--release-checksums-sha256 SHA256] [--release-artifacts-dir DIRECTORY]"
 }
 
+install_storage_dropins() {
+    local unit_dir="$1" sandbox_dir="$2" state_dir="$3"
+    local node_dropin="$unit_dir/paperplanes-node.service.d"
+    local server_dropin="$unit_dir/paperplanes-server.service.d"
+    install -d -m 0755 "$node_dropin" "$server_dropin"
+    printf '[Unit]\nRequiresMountsFor=%s\n\n[Service]\nReadWritePaths=%s\n' "$sandbox_dir" "$sandbox_dir" \
+        > "$node_dropin/storage.conf"
+    printf '[Unit]\nRequiresMountsFor=%s\n' "$state_dir" > "$server_dropin/storage.conf"
+}
+
+if [[ "${BASH_SOURCE[0]}" != "$0" ]]; then return 0; fi
+
 rootfs=
 release_artifacts_dir=
 token_config=
@@ -82,6 +94,7 @@ manifest="$source_dir/images/manifest.json"
 profiles_dir="${profiles_dir:-$source_dir/profiles}"
 config=/etc/paperplanes
 data=/var/lib/paperplanes
+state_dir="$data/server"
 previous() {
     if [[ -f "$config/node.env" ]]; then sed -n "s/^$1=//p" "$config/node.env"; fi
 }
@@ -110,7 +123,7 @@ if [[ ! "$sandbox_dir" =~ ^/[a-zA-Z0-9_./-]+$ || ! -d "$sandbox_dir" ||
 fi
 sandbox_dir="$(realpath -- "$sandbox_dir")"
 if [[ ! "$sandbox_dir" =~ ^/[a-zA-Z0-9_./-]+$ || "$(stat -c %u "$sandbox_dir")" != 0 ||
-      "$(stat -c %d "$sandbox_dir")" == "$(stat -c %d "$data/server" 2>/dev/null || stat -c %d /var/lib)" ]]; then
+      "$(stat -c %d "$sandbox_dir")" == "$(stat -c %d "$state_dir" 2>/dev/null || stat -c %d /var/lib)" ]]; then
     echo "Mount a root-owned sandbox directory on a filesystem separate from SQLite." >&2
     exit 2
 fi
@@ -271,7 +284,7 @@ if ! getent group paperplanes-node >/dev/null; then
 fi
 install -d -m 0755 "$data" "$data/assets" "$sandbox_dir/base-images"
 install -d -m 0700 "$data/node"
-install -d -m 0750 -o paperplanes -g paperplanes "$data/server"
+install -d -m 0750 -o paperplanes -g paperplanes "$state_dir"
 install -d -m 0750 -g paperplanes "$config" "$config/profiles"
 install -m 0755 "$bin/paperplanes" /usr/local/bin/paperplanes
 install -m 0755 "$build/release-$version-x86_64/firecracker-$version-x86_64" /usr/local/bin/firecracker
@@ -329,9 +342,7 @@ if [[ -n "$network_setup_concurrency" ]]; then
     node_network_args+=("--network-setup-concurrency=$network_setup_concurrency")
 fi
 printf 'NODE_NETWORK_ARGS="%s"\n' "${node_network_args[*]}" >> "$config/node.env"
-install -d -m 0755 /etc/systemd/system/paperplanes-node.service.d
-printf '[Unit]\nRequiresMountsFor=%s\n\n[Service]\nReadWritePaths=%s\n' "$sandbox_dir" "$sandbox_dir" \
-    > /etc/systemd/system/paperplanes-node.service.d/storage.conf
+install_storage_dropins /etc/systemd/system "$sandbox_dir" "$state_dir"
 for profile in "$profiles_dir"/*.json; do
     target="$config/profiles/$(basename -- "$profile")"
     if [[ ! -e "$target" ]]; then install -m 0640 -g paperplanes "$profile" "$target"; fi
