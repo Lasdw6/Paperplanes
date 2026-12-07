@@ -677,7 +677,10 @@ async fn write_file(
     }
     let body = body.map_err(|_| HttpError::bad_request("file body must be at most 1 MiB"))?;
     let data = FileData::encode(&body);
-    match state.guest(id, GuestRequest::Write { path, data }).await? {
+    match state
+        .guest(id, GuestRequest::WriteAtomic { path, data })
+        .await?
+    {
         Reply::Ok => Ok(StatusCode::NO_CONTENT),
         _ => Err(HttpError::internal("unexpected guest file response")),
     }

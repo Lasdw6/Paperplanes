@@ -9,7 +9,8 @@ pub const PORT: u32 = 4010;
 pub const READY_PORT: u32 = 4011;
 pub const CLONE_PROTOCOL: u32 = 4;
 pub const CONCURRENT_GUEST_PROTOCOL: u32 = 5;
-pub const GUEST_PROTOCOL: u32 = CONCURRENT_GUEST_PROTOCOL;
+pub const ATOMIC_UPLOAD_PROTOCOL: u32 = 6;
+pub const GUEST_PROTOCOL: u32 = ATOMIC_UPLOAD_PROTOCOL;
 pub const MAX_FILE_BYTES: usize = 1024 * 1024;
 pub const MAX_EXEC_OUTPUT: usize = 128 * 1024;
 pub const DEFAULT_EXEC_TIMEOUT_MS: u32 = 30_000;
@@ -31,6 +32,12 @@ pub enum Request {
         path: String,
     },
     Write {
+        path: String,
+        data: FileData,
+    },
+    // A distinct operation prevents older nodes and guests from interpreting
+    // an atomic upload as the legacy in-place write.
+    WriteAtomic {
         path: String,
         data: FileData,
     },

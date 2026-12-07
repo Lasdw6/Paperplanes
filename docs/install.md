@@ -225,6 +225,15 @@ The bundled guest signals readiness over vsock after it starts listening for
 commands. Images without guest protocol metadata use the health probe for
 compatibility.
 
+Standalone v0 file uploads require a guest image that advertises protocol 6
+or later. Uploads to older images return 501. The guest follows symlinks and
+stages the replacement in the resolved file's directory, which must allow file
+creation and replacement. It preserves an existing file's owner, group and
+mode and creates new files with mode `0600` subject to the guest's umask.
+Publication replaces the resolved directory entry. Other hard links and open
+descriptors still point to the previous inode. If the connection drops after
+publication, the caller may lose the response to a committed upload.
+
 The bundled guest registers its current hostname at `127.0.1.1` in
 `/etc/hosts` before it accepts commands, unless the image already maps that
 name. It replaces the hosts file atomically and leaves any symlink target

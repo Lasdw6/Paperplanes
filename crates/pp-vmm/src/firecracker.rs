@@ -1293,6 +1293,7 @@ impl Vmm for Firecracker {
 
     fn guest(&self, id: Uuid, mut request: Request) -> Result<Reply, VmmError> {
         let machine = self.machine(id)?;
+        check_guest_protocol(machine.record.config.image.agent_protocol, &request)?;
         let _active = machine.claim_guest()?;
         let exec = matches!(&request, Request::Exec { .. });
         let timeout = guest_request_timeout(&mut request);
@@ -1305,6 +1306,7 @@ impl Vmm for Firecracker {
     fn guest_async(&self, id: Uuid, mut request: Request, deadline_us: u64) -> GuestFuture<'_> {
         Box::pin(async move {
             let machine = self.machine(id)?;
+            check_guest_protocol(machine.record.config.image.agent_protocol, &request)?;
             let _active = machine.claim_guest()?;
             let exec = matches!(&request, Request::Exec { .. });
             let timeout = guest_request_timeout(&mut request);
@@ -1446,6 +1448,15 @@ impl Machine {
         }
         Ok(reply)
     }
+}
+
+fn check_guest_protocol(agent_protocol: u32, request: &Request) -> Result<(), VmmError> {
+    if matches!(request, Request::Write { .. } | Request::WriteAtomic { .. })
+        && agent_protocol < pp_guest::ATOMIC_UPLOAD_PROTOCOL
+    {
+        return Err(VmmError::GuestUnavailable);
+    }
+    Ok(())
 }
 
 fn guest_concurrency_limit(agent_protocol: u32) -> NonZeroUsize {
@@ -2701,6 +2712,30 @@ mod tests {
             guest_concurrency_limit(pp_guest::CONCURRENT_GUEST_PROTOCOL).get(),
             pp_guest::MAX_CONCURRENT_GUEST_OPERATIONS,
         );
+    }
+
+    #[test]
+    fn older_images_cannot_receive_v0_uploads() {
+        let older = pp_guest::CONCURRENT_GUEST_PROTOCOL;
+        let path = "/tmp/file".to_owned();
+        let requests = [
+            Request::WriteAtomic {
+                path: path.clone(),
+                data: pp_guest::FileData::encode(b"upload"),
+            },
+            Request::Write {
+                path: path.clone(),
+                data: pp_guest::FileData::encode(b"upload"),
+            },
+        ];
+        for request in requests {
+            assert!(matches!(
+                check_guest_protocol(older, &request),
+                Err(VmmError::GuestUnavailable),
+            ));
+            assert!(check_guest_protocol(pp_guest::ATOMIC_UPLOAD_PROTOCOL, &request).is_ok());
+        }
+        assert!(check_guest_protocol(older, &Request::Read { path }).is_ok());
     }
 
     #[test]
