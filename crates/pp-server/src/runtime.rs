@@ -637,6 +637,10 @@ impl Runtime {
             }
         }
         let profile = profile.ok_or(RuntimeError::NotFound("profile not found"))?;
+        profile
+            .resources
+            .validate_vcpu()
+            .map_err(StoreError::from)?;
 
         // Hold the sandbox lock from reservation through launch so reconciliation
         // cannot cancel a create that is still owned by this request.

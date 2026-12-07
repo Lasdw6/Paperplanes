@@ -42,6 +42,10 @@ impl HttpError {
         Self::new(StatusCode::NOT_FOUND, ErrorCode::NotFound, message)
     }
 
+    pub(crate) fn message(&self) -> &'static str {
+        self.message
+    }
+
     pub(crate) fn create_queue_full() -> Self {
         Self::new(
             StatusCode::TOO_MANY_REQUESTS,
@@ -99,6 +103,9 @@ impl From<RuntimeError> for HttpError {
                 "sandbox VM exited",
             ),
             RuntimeError::BadRequest(message) => Self::bad_request(message),
+            RuntimeError::Store(pp_store::StoreError::InvalidVcpu(_)) => {
+                Self::bad_request(pp_profile::INVALID_VCPU_MESSAGE)
+            }
             RuntimeError::Conflict(message) => {
                 Self::new(StatusCode::CONFLICT, ErrorCode::Conflict, message)
             }

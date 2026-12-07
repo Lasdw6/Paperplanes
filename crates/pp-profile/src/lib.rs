@@ -7,6 +7,10 @@ use std::num::{NonZeroU16, NonZeroU32};
 use thiserror::Error;
 
 pub const SCHEMA_VERSION: &str = "v0";
+// Matches MAX_SUPPORTED_VCPUS in the pinned Firecracker v1.14.1.
+const MAX_VCPUS: u16 = 32;
+pub const INVALID_VCPU_MESSAGE: &str =
+    "profile resources.vcpu must be 1 or an even integer from 2 through 32";
 
 #[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -32,12 +36,37 @@ pub enum ProfileVersion {
 #[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Resources {
+    #[schemars(schema_with = "vcpu_schema")]
     pub vcpu: NonZeroU16,
     pub memory_mb: NonZeroU32,
     pub disk_mb: NonZeroU32,
     pub shm_mb: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disk_io: Option<DiskIo>,
+}
+
+#[derive(Debug, Error)]
+#[error("{INVALID_VCPU_MESSAGE}")]
+pub struct InvalidVcpu;
+
+impl Resources {
+    pub fn validate_vcpu(&self) -> Result<(), InvalidVcpu> {
+        let count = self.vcpu.get();
+        if count > MAX_VCPUS || (count != 1 && !count.is_multiple_of(2)) {
+            return Err(InvalidVcpu);
+        }
+        Ok(())
+    }
+}
+
+fn vcpu_schema(_: &mut schemars::SchemaGenerator) -> Schema {
+    schemars::json_schema!({
+        "type": "integer",
+        "anyOf": [
+            { "const": 1 },
+            { "minimum": 2, "maximum": MAX_VCPUS, "multipleOf": 2 }
+        ]
+    })
 }
 
 /// Overrides for the node's default virtio block I/O budget per sandbox.
@@ -197,6 +226,9 @@ impl Profile {
         {
             return Err(ValidationError("id must match ^[a-z][a-z0-9-]{0,62}$"));
         }
+        self.resources
+            .validate_vcpu()
+            .map_err(|_| ValidationError(INVALID_VCPU_MESSAGE))?;
         if self.resources.shm_mb > self.resources.memory_mb.get() {
             return Err(ValidationError("shm_mb cannot exceed memory_mb"));
         }
@@ -318,6 +350,29 @@ mod tests {
             format!("{schema_json}\n"),
             "regenerate with cargo run --quiet -p pp-profile --example export_schema"
         );
+    }
+
+    #[test]
+    fn validates_vcpu_counts() {
+        let mut value: serde_json::Value =
+            serde_json::from_str(include_str!("../../../profiles/agent.json")).unwrap();
+        for count in [1, 2, 32] {
+            value["resources"]["vcpu"] = count.into();
+            let profile: Profile = serde_json::from_value(value.clone()).unwrap();
+            profile.validate().unwrap();
+        }
+        for count in [3, 33, 34] {
+            value["resources"]["vcpu"] = count.into();
+            let profile: Profile = serde_json::from_value(value.clone()).unwrap();
+            assert_eq!(
+                profile.validate().unwrap_err().to_string(),
+                format!("invalid workload profile: {INVALID_VCPU_MESSAGE}")
+            );
+        }
+        for count in [serde_json::json!(0), serde_json::json!(1.5)] {
+            value["resources"]["vcpu"] = count;
+            assert!(serde_json::from_value::<Profile>(value.clone()).is_err());
+        }
     }
 
     #[test]

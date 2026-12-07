@@ -131,8 +131,9 @@ impl IntoResponse for HostedFailure {
 
 impl From<HttpError> for HostedFailure {
     fn from(error: HttpError) -> Self {
+        let message = error.message();
         match error.api_error().code {
-            ErrorCode::BadRequest => Self::invalid(),
+            ErrorCode::BadRequest => Self(StatusCode::BAD_REQUEST, "invalid_request", message),
             ErrorCode::NotFound => Self::hidden(),
             ErrorCode::Conflict => Self(
                 StatusCode::CONFLICT,

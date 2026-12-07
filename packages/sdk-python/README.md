@@ -49,6 +49,10 @@ code. The guest command timeout is in milliseconds and is capped at five
 minutes. File transfers take absolute guest paths and bytes up to 1 MiB. Hosted
 port previews are report-only in the migration contract.
 
+Choose the sandbox's vCPU count by passing `profile_id` to create. The SDK
+rejects per-request CPU or resource overrides. The installed profile supplies
+1 vCPU or an even count from 2 through 32, subject to the host's capacity.
+
 If `create_sandbox` raises `CreateRecoveryError`, keep its `handle` and use
 `resume_create(handle)` on the same account and control endpoint within the
 24-hour replay window. Keep the handle and DPoP key in a credential store if

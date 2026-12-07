@@ -29,6 +29,13 @@ within an enrollment, including after deletion or restart.
 
 ### Create and retries
 
+The installed profile selected by `profile_id` and `profile_revision` supplies
+the vCPU count. Set `resources.vcpu` to 1 or an even integer from 2 through 32
+when installing a profile. A create payload containing a vCPU override or a
+request to create from a previously registered profile with an invalid count
+returns HTTP 400 `invalid_request` before reserving resources. A valid count
+is still subject to the profile and host capacity limits.
+
 The account, host and attempt key identify one local create. Operation ID and the normalized create content are immutable for that key. Exclude the dispatch budget from the request fingerprint. Serialize admission against the local runtime's durable store. Apply the selected immutable profile revision, metadata, lease and optional continuation grant in the same durable lifecycle. Return ready only when the guest and enrolled data listener are ready. Convert the remaining dispatch budget to a local monotonic deadline bounded by deadline_ms. Once dispatch has happened, losing the caller or crossing its deadline does not establish the outcome.
 
 - **pending** means the runtime has a live attempt. Hold the account reservation.

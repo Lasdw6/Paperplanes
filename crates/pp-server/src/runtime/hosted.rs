@@ -213,14 +213,13 @@ impl Runtime {
                     .is_some_and(|binding| !binding_valid(binding))
             {
                 Some(PolicyDenied)
-            } else if policy.is_none() || profile.is_none() {
-                Some(ProfileUnavailable)
-            } else if policy.is_some_and(|policy| {
-                lease_seconds == 0 || lease_seconds > policy.lease.maximum_seconds
-            }) {
-                Some(InvalidLease)
             } else {
-                None
+                let (Some(policy), Some(profile)) = (policy, profile) else {
+                    return Ok(Some(ProfileUnavailable));
+                };
+                profile.resources.validate_vcpu()?;
+                (lease_seconds == 0 || lease_seconds > policy.lease.maximum_seconds)
+                    .then_some(InvalidLease)
             };
             Ok(reason)
         })?;

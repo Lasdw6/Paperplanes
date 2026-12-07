@@ -483,7 +483,9 @@ async fn create_sandbox(
     request: Result<Json<CreateSandbox>, JsonRejection>,
 ) -> Result<Response, HttpError> {
     let handler = Instant::now();
-    let Json(request) = request.map_err(|_| HttpError::bad_request("invalid create payload"))?;
+    let Json(request) = request.map_err(|_| {
+        HttpError::bad_request("invalid create payload; vCPUs are set by profile_id")
+    })?;
     let key = idempotency_key(&headers)?;
     let (sandbox, _publication) = publication(state.clone().create(request, key).await?);
     let id = sandbox.id;
@@ -502,8 +504,11 @@ async fn create_and_exec(
     request: Result<Json<CreateAndExecRequest>, JsonRejection>,
 ) -> Result<Response, HttpError> {
     let handler = Instant::now();
-    let Json(request) =
-        request.map_err(|_| HttpError::bad_request("invalid create-and-exec payload"))?;
+    let Json(request) = request.map_err(|_| {
+        HttpError::bad_request(
+            "invalid create-and-exec payload; vCPUs are set by sandbox.profile_id",
+        )
+    })?;
     let key = idempotency_key(&headers)?;
     validate_exec(&request.exec)?;
     let (sandbox, publication) = publication(state.clone().create(request.sandbox, key).await?);

@@ -12,11 +12,39 @@ use uuid::Uuid;
 pub const API_VERSION: &str = "v0";
 pub const NODE_PROTOCOL_VERSION: &str = "v2";
 
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize, ToSchema)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, ToSchema)]
 pub struct CreateSandbox {
+    /// Selects the installed profile that determines the sandbox's vCPU count.
     pub profile_id: String,
     #[serde(default)]
     pub labels: BTreeMap<String, String>,
+}
+
+impl<'de> Deserialize<'de> for CreateSandbox {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        fn reject_override<'de, D: serde::Deserializer<'de>>(_: D) -> Result<(), D::Error> {
+            Err(serde::de::Error::custom("vCPUs are set by profile_id"))
+        }
+
+        #[derive(Deserialize)]
+        struct Request {
+            profile_id: String,
+            #[serde(default)]
+            labels: BTreeMap<String, String>,
+            // Preserve v0's handling of other unrecognized request fields.
+            #[serde(default, rename = "vcpu", deserialize_with = "reject_override")]
+            _vcpu: (),
+            #[serde(default, rename = "vcpu_count", deserialize_with = "reject_override")]
+            _vcpu_count: (),
+            #[serde(default, rename = "resources", deserialize_with = "reject_override")]
+            _resources: (),
+        }
+
+        let Request {
+            profile_id, labels, ..
+        } = Request::deserialize(deserializer)?;
+        Ok(Self { profile_id, labels })
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize, ToSchema)]

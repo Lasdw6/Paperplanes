@@ -43,6 +43,8 @@ pub enum StoreError {
     JournalMode(String),
     #[error("workload profile {0} has changed; use a new profile ID for a new definition")]
     ProfileChanged(String),
+    #[error(transparent)]
+    InvalidVcpu(#[from] pp_profile::InvalidVcpu),
     #[error("sandbox timestamp exceeds SQLite integer range")]
     Timestamp,
     #[error("sandbox {0} is missing or already deleted")]

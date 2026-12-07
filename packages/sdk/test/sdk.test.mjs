@@ -15,6 +15,16 @@ import { CONTROL_ERROR_CODES, DATA_ERROR_CODES } from '../dist/errors.js';
 import { accountKey, bytes, credential, fixture, json, jsonBody, keyPair, listen, proof, tlsFixture } from './helpers.mjs';
 import { goawayFixture } from '../../../clients/node/test-fixtures/goaway.mjs';
 
+test('selects vCPUs by profile and rejects per-create resource overrides', async (t) => {
+  const client = new PaperplanesClient({ apiKey: accountKey('fixture') });
+  t.after(() => client.close());
+  for (const override of [{ vcpu: 0 }, { vcpu_count: 1.5 }, { resources: { vcpu: 2 } }]) {
+    await assert.rejects(client.prepareCreate({ profile_id: 'agent', ...override }), /Select vCPUs with profile_id/);
+  }
+  const handle = await client.prepareCreate({ profile_id: 'agent' });
+  assert.deepEqual(handle.request, { profile_id: 'agent' });
+});
+
 test('the hosted Node transport replays refused POSTs and leaves ambiguous mutations failed', { timeout: 10_000 }, async (t) => {
   const tls = await tlsFixture(t);
   const { origin, accepted, frames } = await goawayFixture(t, tls);

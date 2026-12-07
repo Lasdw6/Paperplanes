@@ -59,7 +59,7 @@ fn health() {}
         description = "1–128 visible ASCII characters. For 24 hours, replay the original 201 for the same request, including after deletion.")),
     responses(
         (status = 201, description = "Sandbox created or original creation replayed", body = Sandbox),
-        (status = 400, description = "Invalid request or idempotency key", body = ErrorEnvelope),
+        (status = 400, description = "Invalid request, idempotency key, or profile vCPU count", body = ErrorEnvelope),
         (status = 401, description = "Bearer token required", body = ErrorEnvelope),
         (status = 403, description = "Operate token scope required", body = ErrorEnvelope),
         (status = 404, description = "Profile not found", body = ErrorEnvelope),
@@ -80,7 +80,7 @@ fn create_sandbox() {}
         description = "1-128 visible ASCII characters. Replays the sandbox create for the same profile and labels for 24 hours, including after deletion.")),
     responses(
         (status = 201, description = "Sandbox created or original creation replayed", body = CreateAndExecResult),
-        (status = 400, description = "Invalid request or idempotency key", body = ErrorEnvelope),
+        (status = 400, description = "Invalid request, idempotency key, or profile vCPU count", body = ErrorEnvelope),
         (status = 401, description = "Bearer token required", body = ErrorEnvelope),
         (status = 403, description = "Operate token scope required", body = ErrorEnvelope),
         (status = 404, description = "Profile not found", body = ErrorEnvelope),

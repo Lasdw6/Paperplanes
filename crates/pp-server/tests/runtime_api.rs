@@ -6,7 +6,7 @@ use axum::{
 };
 use pp_api::{
     CapacityDetails, CapacityScope, CreateAndExecResult, ErrorCode, ErrorEnvelope, Health,
-    HealthStatus, InitialExec, List, Node, ProfileInfo, Sandbox, SandboxState, Template,
+    HealthStatus, InitialExec, List, Node, NodeState, ProfileInfo, Sandbox, SandboxState, Template,
 };
 use pp_server::{RuntimeToken, health_router, node_router, runtime_router, server_router};
 use pp_store::{Store, StoreError};
@@ -73,6 +73,68 @@ async fn create(app: &Router, key: Option<&str>, body: Value) -> Response {
         req = req.header("Idempotency-Key", key);
     }
     send_json(app, req, body).await
+}
+
+#[tokio::test]
+async fn create_rejects_invalid_catalog_vcpus_and_request_overrides_before_reserving() {
+    let mut store = Store::in_memory("test").unwrap();
+    let mut legacy = pp_profile::built_in_profiles().unwrap().remove(0);
+    legacy.id = "legacy-odd".into();
+    legacy.resources.vcpu = 3.try_into().unwrap();
+    let mut oversized = legacy.clone();
+    oversized.id = "legacy-oversized".into();
+    oversized.start = pp_profile::StartMode::Cold;
+    oversized.resources.vcpu = 33.try_into().unwrap();
+    store
+        .register_catalog(
+            &[legacy, oversized],
+            &Node {
+                id: "local-fake".into(),
+                state: NodeState::Ready,
+                protocol_version: pp_api::NODE_PROTOCOL_VERSION.into(),
+            },
+        )
+        .unwrap();
+    let app = server_router(
+        store,
+        RuntimeToken::new(TOKEN).unwrap(),
+        &pp_profile::built_in_profiles().unwrap(),
+        None,
+        NonZeroU32::MIN,
+    )
+    .unwrap();
+
+    for profile in ["legacy-odd", "legacy-oversized"] {
+        let response = create(&app, Some("retry"), json!({"profile_id": profile})).await;
+        let body: ErrorEnvelope = read(response, StatusCode::BAD_REQUEST).await;
+        assert_eq!(body.error.code, ErrorCode::BadRequest);
+        assert_eq!(body.error.message, pp_profile::INVALID_VCPU_MESSAGE);
+    }
+    for count in [json!(0), json!(1), json!(1.5)] {
+        let response = create(
+            &app,
+            Some("retry"),
+            json!({"profile_id": "agent", "vcpu": count}),
+        )
+        .await;
+        assert_error(response, StatusCode::BAD_REQUEST, ErrorCode::BadRequest).await;
+    }
+    let response = send_json(
+        &app,
+        request(Method::POST, "/v0/sandboxes/create-and-exec"),
+        json!({"sandbox": {"profile_id": "agent", "vcpu": 3}, "exec": {"argv": ["true"]}}),
+    )
+    .await;
+    assert_error(response, StatusCode::BAD_REQUEST, ErrorCode::BadRequest).await;
+    let list: List<Sandbox> = read(call(&app, Method::GET, SANDBOXES).await, StatusCode::OK).await;
+    assert!(list.items.is_empty());
+    let response = create(
+        &app,
+        Some("retry"),
+        json!({"profile_id": "agent", "future_field": true}),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CREATED);
 }
 
 #[tokio::test]

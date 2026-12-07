@@ -383,6 +383,7 @@ impl Firecracker {
         cold_warm_profile: Option<&str>,
         check: CreateCheck<'_>,
     ) -> Result<Arc<Machine>, VmmError> {
+        config.resources.validate_vcpu()?;
         check.check()?;
         let admission = CreatePhase::begin(id, "host_admit");
         for check in &config.readiness {
@@ -893,6 +894,11 @@ impl Firecracker {
     }
 
     fn configure_warm_root(&self, mut config: MachineConfig) -> Result<MachineConfig, VmmError> {
+        // A warm launch can stage the root image before allocating a VM. Check
+        // whether this profile can fit even on an empty host before staging.
+        self.limits
+            .oversubscription
+            .check_cpu(self.logical_cpus, &config, 0, 0)?;
         if config.image.agent_protocol >= 3 {
             let directory = self
                 .jails
@@ -1109,6 +1115,7 @@ impl Vmm for Firecracker {
         config: &MachineConfig,
         check: CreateCheck<'_>,
     ) -> Result<(), VmmError> {
+        config.resources.validate_vcpu()?;
         self.warm.launch(self, id, profile, warmup, config, check)
     }
 
