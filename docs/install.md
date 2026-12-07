@@ -48,26 +48,46 @@ printf '[{"scope":"read","sha256":"%s"},{"scope":"operate","sha256":"%s"},{"scop
 ## Install and start the services
 
 Mount a separate XFS filesystem with reflink enabled at <code>/var/lib/paperplanes-sandboxes</code>
-and add its UUID to <code>/etc/fstab</code> so it mounts at boot. Use a
-root-owned mount directory that only root can write. The filesystem must
+and add its UUID to <code>/etc/fstab</code> so it mounts at boot. Use a root-owned
+mount directory that only root can write. The filesystem must
 allow device nodes inside Firecracker jails. Choose capacity for the sum
 of the profiles' maximum disks, plus snapshots and the free-space reserve.
 For ten default <code>agent</code> sandboxes, a 64 GiB volume leaves space
-for the ten 4 GiB disks and snapshot tests. SQLite stays under
-<code>/var/lib/paperplanes/server</code> on a separate filesystem.
+for the ten 4 GiB disks and snapshot tests. SQLite uses
+<code>/var/lib/paperplanes/server</code> on a filesystem separate from the
+sandbox mount. For a dedicated SQLite volume, mount ext4 at that path.
 
-For a new, blank volume, identify its device with <code>lsblk -f</code>,
-then substitute its actual device path for <code>/dev/DEVICE</code> below.
+For new, blank volumes, identify the devices with <code>lsblk -f</code>, then
+substitute their actual device paths below. Use the state-volume commands and
+entry when provisioning a dedicated SQLite volume.
 Existing ext4 filesystems use a copy and preallocation for each sandbox disk.
 
 ~~~bash
 sudo apt-get install -y xfsprogs
-sudo mkfs.xfs -m reflink=1 /dev/DEVICE
-sudo mkdir -p /var/lib/paperplanes-sandboxes
-disk_uuid=$(sudo blkid -s UUID -o value /dev/DEVICE)
-printf 'UUID=%s /var/lib/paperplanes-sandboxes xfs defaults 0 0\n' "$disk_uuid" | sudo tee -a /etc/fstab
-sudo mount /var/lib/paperplanes-sandboxes
+sudo mkfs.xfs -m reflink=1 /dev/SANDBOX_DEVICE
+sudo mkfs.ext4 /dev/STATE_DEVICE
+sudo mkdir -p /var/lib/paperplanes-sandboxes /var/lib/paperplanes/server
+lsblk -f
 ~~~
+
+Add the entries to <code>/etc/fstab</code> using the filesystem UUIDs from
+<code>lsblk -f</code>. With <code>nofail</code>, the host can boot and accept
+SSH if a data volume is missing. The installer adds systemd mount dependencies
+so the node and API each require their configured mounts before starting.
+
+~~~fstab
+UUID=<sandbox-uuid> /var/lib/paperplanes-sandboxes xfs  defaults,nofail 0 0
+UUID=<state-uuid>   /var/lib/paperplanes/server    ext4 defaults,nofail 0 2
+~~~
+
+~~~bash
+sudo systemctl daemon-reload
+sudo mount /var/lib/paperplanes-sandboxes
+sudo mount /var/lib/paperplanes/server
+~~~
+
+Use the [reboot preflight](reliability/README.md#reboot-preflight) to verify
+the mounts and services after reboot.
 
 ~~~bash
 sudo bash install/install.sh --token-config "$token_dir/runtime-tokens.json"

@@ -27,9 +27,9 @@ For the installed preflight, use dedicated block devices for the reflink-enabled
 XFS sandbox mount at `/var/lib/paperplanes-sandboxes` and the ext4 SQLite state
 mount at `/var/lib/paperplanes/server`. Add both filesystem UUIDs to
 `/etc/fstab` with `nofail` so a missing data volume does not block the OS
-from reaching SSH. The node installer adds a mount dependency for the sandbox
-path. Use `sudo systemctl edit paperplanes-server.service` to give the API
-the same protection for its dedicated state mount:
+from reaching SSH. The installer adds systemd mount dependencies for both
+services. When validating an older release whose installer lacks the server
+dependency, add it with `sudo systemctl edit paperplanes-server.service`:
 
 ~~~ini
 [Unit]
@@ -53,7 +53,7 @@ Pass `--availability fleet.json` with the full month's probe record when availab
 
 ## Six-hour validation
 
-Use at least three calibrated lanes for simultaneous CI churn, long-lived agents, and parked sandboxes. When the host calibrates at two lanes, report that the long-lived lane alternates between agent and parked work. The runner and host clocks should agree before starting. The dedicated sandbox mount must survive reboot and be mounted before offline disk inspection. Keep the runner off the fault host. Check that Pilot is connected before testing its restart and partition.
+Use at least three calibrated lanes for simultaneous CI churn, long-lived agents, and parked sandboxes. When the host calibrates at two lanes, report that the long-lived lane alternates between agent and parked work. The runner and host clocks should agree before starting. Verify that both the dedicated sandbox mount and the SQLite state mount return after reboot using the [reboot preflight](#reboot-preflight). Confirm the sandbox mount before offline disk inspection. Keep the runner off the fault host. Check that Pilot is connected before testing its restart and partition.
 
 Save the following as a fault plan. For the last entry, install `hooks.py` on the runner. Its crash configuration names the same SSH endpoint as the soak and the absolute installed paths to host-side `host.py` and `disk-check.py`. For a 24-hour release run, add the remaining scenarios from the fault matrix with their respective adapters and time budgets.
 
