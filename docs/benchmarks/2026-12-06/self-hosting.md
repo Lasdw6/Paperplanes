@@ -1,5 +1,7 @@
 # Self-hosting time on AWS m5n.metal
 
+See the [December 7 ComputeSDK comparison](../2026-12-07/comparison.md) for the alpha.12 Burst, DAX, and density results.
+
 The successful installation used Ubuntu 24.04 and Paperplanes `v0.1.0-alpha.11` from the public release. An on-demand `m5n.metal` hosted the runtime and a separate Spot `c7i.large` ran the benchmarks in `us-east-2a`. The installer verified the release asset checksums. The installed runtime executable matched the digest in the attested release manifest. [Public installation instructions](../../install.md) · [Public release](https://github.com/Lasdw6/Paperplanes/releases/tag/v0.1.0-alpha.11)
 
 | Recorded milestone | UTC on December 6 | Elapsed since metal launch |

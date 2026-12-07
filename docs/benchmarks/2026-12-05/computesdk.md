@@ -1,5 +1,7 @@
 # ComputeSDK sandbox benchmark comparison
 
+For the December 7 update with alpha.12 results, see the [current ComputeSDK comparison](../2026-12-07/comparison.md).
+
 ComputeSDK published the managed-provider results below for its December 4, 2026 runs. The Paperplanes rows come from public-release installs on dedicated AWS hosts. They include r7iz round 9 and the December 6 m5n repeat. The older m5n round 4 run used alpha.8 and a burstable runner. [ComputeSDK Burst TTI](https://www.computesdk.com/benchmarks/sandboxes/burst-tti) · [ComputeSDK DAX](https://www.computesdk.com/benchmarks/sandboxes/dax) · [Paperplanes round 9](../../validation/compute-sdk-metal-2026-12-03-r9.md) · [Paperplanes m5n repeat](../2026-12-06/computesdk-m5n.md) · [Paperplanes round 4](../../validation/compute-sdk-metal-2026-12-03-r4.md)
 
 | Runtime | Burst p50 | Burst p95 | Burst p99 | Burst success | DAX total | DAX success |
