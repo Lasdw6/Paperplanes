@@ -255,6 +255,9 @@ export class PaperplanesClient {
 
   #validateCreate(idempotencyKey: string, input: CreateSandbox): void {
     if (!/^[!-~]{1,128}$/.test(idempotencyKey)) throw new TypeError('Invalid idempotency key');
+    if ('vcpu' in input || 'vcpu_count' in input || 'resources' in input) {
+      throw new TypeError('Select vCPUs with profile_id');
+    }
     if (input.access && !this.#allowedOrigins.size) throw new TypeError('Pin a runtime origin before requesting data access');
   }
 

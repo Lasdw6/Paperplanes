@@ -205,6 +205,8 @@ pub struct SnapshotMetadata {
 
 #[derive(Debug, Error)]
 pub enum VmmError {
+    #[error(transparent)]
+    InvalidVcpu(#[from] pp_profile::InvalidVcpu),
     #[error("VM {0} not found")]
     NotFound(Uuid),
     #[error("VM {0} already exists")]

@@ -3,7 +3,11 @@ export type SandboxState = 'running' | 'stopped' | 'expired';
 export type Metadata = Record<string, string>;
 
 export interface CreateSandbox {
+  /** Selects an installed profile, which supplies the sandbox's vCPU count. */
   profile_id: string;
+  vcpu?: never;
+  vcpu_count?: never;
+  resources?: never;
   timeout_seconds?: number;
   metadata?: Metadata;
   placement?: { region?: string; zone?: string; host_labels?: Metadata };

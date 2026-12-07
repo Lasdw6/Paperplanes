@@ -31,6 +31,44 @@ impl Oversubscription {
             memory: self.memory.min(memory.unwrap_or(self.memory)),
         }
     }
+
+    pub(super) fn check_cpu(
+        self,
+        cpus: u64,
+        config: &MachineConfig,
+        host_committed: u64,
+        profile_committed: u64,
+    ) -> Result<(), VmmError> {
+        let requested = u64::from(config.resources.vcpu.get());
+        check_commitment(
+            "vCPU",
+            cpus * u64::from(self.cpu),
+            host_committed,
+            requested,
+        )?;
+        check_commitment(
+            "profile vCPU",
+            cpus * u64::from(self.effective(config).cpu),
+            profile_committed,
+            requested,
+        )
+    }
+}
+
+fn check_commitment(
+    resource: &'static str,
+    limit: u64,
+    committed: u64,
+    needed: u64,
+) -> Result<(), VmmError> {
+    if committed.saturating_add(needed) > limit {
+        return Err(VmmError::HostCapacity {
+            resource,
+            limit: limit.try_into().unwrap_or(u32::MAX),
+            current: committed.try_into().unwrap_or(u32::MAX),
+        });
+    }
+    Ok(())
 }
 
 #[derive(Default)]
@@ -144,42 +182,21 @@ impl Memory {
         let mut requested = Commitment::default();
         requested.add(config, self.swap_mib(policy, config));
         let effective = policy.effective(config);
-        let check = |resource, limit: u64, committed: u64, needed: u64| {
-            if committed.saturating_add(needed) > limit {
-                return Err(VmmError::HostCapacity {
-                    resource,
-                    limit: limit.try_into().unwrap_or(u32::MAX),
-                    current: committed.try_into().unwrap_or(u32::MAX),
-                });
-            }
-            Ok(())
-        };
-        check(
-            "vCPU",
-            cpus * u64::from(policy.cpu),
-            current.vcpus,
-            requested.vcpus,
-        )?;
-        check(
-            "profile vCPU",
-            cpus * u64::from(effective.cpu),
-            profile.vcpus,
-            requested.vcpus,
-        )?;
-        check(
+        policy.check_cpu(cpus, config, current.vcpus, profile.vcpus)?;
+        check_commitment(
             "memory",
             self.memory_limit(reserve, policy.memory),
             current.memory,
             requested.memory,
         )?;
-        check(
+        check_commitment(
             "profile memory",
             self.memory_limit(reserve, effective.memory),
             profile.memory,
             requested.memory,
         )?;
         let usable = self.total.saturating_sub(reserve);
-        check(
+        check_commitment(
             "non-swappable memory",
             usable,
             current.memory - current.swappable,
@@ -282,6 +299,25 @@ mod tests {
             readiness: profile.readiness,
         };
         let policy = Oversubscription { cpu: 4, memory: 4 };
+        config.resources.vcpu = 32.try_into().unwrap();
+        assert!(matches!(
+            policy.check_cpu(7, &config, 0, 0),
+            Err(VmmError::HostCapacity {
+                resource: "vCPU",
+                limit: 28,
+                current: 0
+            })
+        ));
+        assert!(matches!(
+            policy.check_cpu(8, &config, 0, 0),
+            Err(VmmError::HostCapacity {
+                resource: "profile vCPU",
+                limit: 8,
+                current: 0
+            })
+        ));
+        policy.check_cpu(32, &config, 0, 0).unwrap();
+        config.resources.vcpu = std::num::NonZeroU16::MIN;
         let mut memory = Memory {
             total: 8192,
             available: 4096,

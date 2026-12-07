@@ -70,6 +70,10 @@ re-read and decide whether to submit the change against the new revision.
 
 ## Retries and access during an outage
 
+Choose the sandbox's vCPU count by passing `profile_id` to create. The SDK
+rejects per-request CPU or resource overrides. The installed profile supplies
+1 vCPU or an even count from 2 through 32, subject to the host's capacity.
+
 The SDK generates one idempotency key per create and retains it with the original
 request and DPoP key. If a dispatched create throws a `CreateRecoveryError`, use
 `client.resumeCreate(error.handle)` to reconcile that logical create. Provide a

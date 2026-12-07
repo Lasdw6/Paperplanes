@@ -212,6 +212,12 @@ class ClientTest(unittest.TestCase):
         with self.assertRaises(PaperplanesError):
             Credential.parse(credential(key.thumbprint, expires, 1.25), SANDBOX_ID, key)
 
+    def test_create_rejects_vcpu_overrides(self):
+        for override in ({"vcpu": 0}, {"vcpu_count": 1.5}, {"resources": {"vcpu": 2}}):
+            with self.subTest(override=override), self.assertRaisesRegex(ValueError, "Select vCPUs with profile_id"):
+                self.client.prepare_create({"profile_id": "agent", **override})
+        self.assertEqual(self.requests(), [])
+
     def test_guest_backpressure_retries_with_fresh_proofs(self):
         key = DpopKey.generate()
         binding = RuntimeBinding(SANDBOX_ID, ORIGIN, "stub-grant", key)

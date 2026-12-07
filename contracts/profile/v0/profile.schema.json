@@ -358,9 +358,16 @@
         },
         "vcpu": {
           "type": "integer",
-          "format": "uint16",
-          "maximum": 65535,
-          "minimum": 1
+          "anyOf": [
+            {
+              "const": 1
+            },
+            {
+              "maximum": 32,
+              "minimum": 2,
+              "multipleOf": 2
+            }
+          ]
         }
       },
       "additionalProperties": false,

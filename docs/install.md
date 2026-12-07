@@ -349,6 +349,19 @@ Plan a maintenance window and drain sandboxes using approved deletes before
 restarting the node. Editing a registered definition under its old ID prevents
 the API service from starting.
 
+Set `resources.vcpu` to 1 or an even integer from 2 through 32. Firecracker
+v1.14.1 caps a VM at 32 vCPUs and applies the parity rule when SMT is enabled.
+Paperplanes applies the rule to every profile. A valid count must still fit
+the host and profile [capacity limits](#configure-host-and-workload-capacity).
+Create requests use the count from the installed profile selected by `profile_id`.
+
+The server rejects invalid profile files at startup. For a previously
+registered profile with an invalid vCPU count, new create requests return
+HTTP 400 before reserving resources. Standalone v0 uses `bad_request`, and
+the hosted management listener uses `invalid_request`. Move an invalid
+profile file out of the configured directory before restarting. Install and
+select a new profile ID with a valid count.
+
 The bundled <code>agent</code> profile uses snapshot-backed warm starts
 on fresh installs. On startup the node boots a private template for each
 warm profile with egress blocked. The guest bootstrap flushes the disk

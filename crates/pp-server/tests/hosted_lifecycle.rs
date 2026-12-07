@@ -39,8 +39,12 @@ async fn open(path: &Path, max: u32) -> HostedLifecycle {
 }
 
 async fn open_with_disk_limit(path: &Path, max: u32, disk_limit_mib: u32) -> HostedLifecycle {
+    hosted_router(open_store(path).await, max, disk_limit_mib)
+}
+
+fn hosted_router(store: Store, max: u32, disk_limit_mib: u32) -> HostedLifecycle {
     hosted_lifecycle(
-        open_store(path).await,
+        store,
         RuntimeToken::new(STANDALONE).unwrap(),
         &pp_profile::built_in_profiles().unwrap(),
         None,
@@ -48,7 +52,10 @@ async fn open_with_disk_limit(path: &Path, max: u32, disk_limit_mib: u32) -> Hos
         serde_json::from_value(json!({
             "account_id": "acme", "host_id": "host-1", "data_origin": "https://host.example",
             "trust_root_id": "root-1", "retained_disk_limit_mib": disk_limit_mib,
-            "profiles": {"agent": {"revision": "rev-1", "lease": {"default_seconds": 60, "maximum_seconds": 120}}}
+            "profiles": {
+                "agent": {"revision": "rev-1", "lease": {"default_seconds": 60, "maximum_seconds": 120}},
+                "legacy-cpu": {"revision": "rev-1", "lease": {"default_seconds": 60, "maximum_seconds": 120}}
+            }
         })).unwrap(),
         HostedManagementCredentials {
             lifecycle: RuntimeToken::new(MANAGEMENT).unwrap(),
@@ -124,6 +131,56 @@ fn ready(outcome: CreateOutcome) -> wire::Sandbox {
         CreateOutcome::Ready { sandbox, .. } => *sandbox,
         other => panic!("expected ready, got {other:?}"),
     }
+}
+
+#[tokio::test]
+async fn invalid_vcpus_do_not_create_a_hosted_attempt_or_claim_capacity() {
+    let mut store = Store::in_memory("local").unwrap();
+    let mut legacy = pp_profile::built_in_profiles().unwrap().remove(0);
+    legacy.id = "legacy-cpu".into();
+    legacy.resources.vcpu = 33.try_into().unwrap();
+    let disk_limit = legacy.resources.disk_mb.get();
+    store
+        .register_catalog(
+            &[legacy],
+            &pp_api::Node {
+                id: "local-fake".into(),
+                state: pp_api::NodeState::Ready,
+                protocol_version: pp_api::NODE_PROTOCOL_VERSION.into(),
+            },
+        )
+        .unwrap();
+    let routers = hosted_router(store, 1, disk_limit);
+    let app = &routers.management;
+    let mut create = fixture();
+    let mut override_body = serde_json::to_value(&create).unwrap();
+    override_body["vcpu"] = json!(1.5);
+    let response = request(app, "POST", CREATE_PATH, MANAGEMENT, override_body).await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+    create.profile_id = "legacy-cpu".into();
+    let response = request(app, "POST", CREATE_PATH, MANAGEMENT, &create).await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let body = to_bytes(response.into_body(), 1024).await.unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body).unwrap(),
+        json!({"code": "invalid_request", "message": pp_profile::INVALID_VCPU_MESSAGE})
+    );
+    let outcome: CreateOutcome = posted(
+        app,
+        STATUS_PATH,
+        MANAGEMENT,
+        wire::CreateStatus {
+            attempt: create.attempt.clone(),
+            fence_if_missing: false,
+        },
+    )
+    .await;
+    assert!(matches!(outcome, CreateOutcome::Unknown { .. }));
+
+    create.profile_id = "agent".into();
+    let sandbox = ready(posted(app, CREATE_PATH, MANAGEMENT, create).await);
+    assert_eq!(sandbox.profile_id, "agent");
 }
 
 #[tokio::test]

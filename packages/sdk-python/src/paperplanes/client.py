@@ -156,6 +156,8 @@ class PaperplanesClient:
         body = json.loads(json_bytes(input))
         if not matches(IDENTIFIER, body.get("profile_id")):
             raise ValueError("A profile ID is required")
+        if any(field in body for field in ("vcpu", "vcpu_count", "resources")):
+            raise ValueError("Select vCPUs with profile_id")
         previous = self._attempts.get(idempotency_key)
         if "access" in body:
             if not self._data:
