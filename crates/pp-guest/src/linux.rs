@@ -960,7 +960,7 @@ fn write(
     let (parent, name, existing) = write_destination(PathBuf::from(path))?;
     let directory = fd_path(&parent);
     let destination = directory.join(name);
-    let mut staging = tempfile::NamedTempFile::new_in(directory)?;
+    let mut staging = tempfile::NamedTempFile::new_in(&directory)?;
     write_bytes(staging.as_file_mut())?;
     if let Some(existing) = &existing {
         let file = staging.as_file();
@@ -974,13 +974,16 @@ fn write(
     if disconnected(stream)? {
         return Err(io::ErrorKind::BrokenPipe.into());
     }
-    // The rename is the commit point. No fallible work follows publication.
+    // The rename is the commit point. A later directory fsync error is reported
+    // to the caller even though the new contents are already visible.
     if existing.is_some() {
         staging.persist(destination)?;
     } else {
         staging.persist_noclobber(destination)?;
     }
-    Ok(())
+    // Make the new directory entry durable. `parent` is an O_PATH handle, so
+    // reopen the directory through it to get a descriptor that supports fsync.
+    File::open(&directory)?.sync_all()
 }
 
 fn fd_path(file: &File) -> PathBuf {
@@ -1147,6 +1150,7 @@ mod upload_tests {
         assert_eq!(after.uid(), before.uid());
         assert_eq!(after.gid(), before.gid());
         let mut bytes = Vec::new();
+        // The reader opened before the upload keeps the replaced inode, so it still sees the old bytes.
         reader.read_to_end(&mut bytes).unwrap();
         assert_eq!(bytes, ORIGINAL);
 
