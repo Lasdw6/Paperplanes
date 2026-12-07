@@ -1,0 +1,23 @@
+{
+  "host": {
+    "dependencies_ready": "2026-12-06T22:27:57Z",
+    "xfs_mounted": "2026-12-06T22:27:58Z",
+    "install_start": "2026-12-06T22:27:59Z",
+    "install_end": "2026-12-06T22:28:44Z",
+    "profile_ready": "2026-12-06T22:29:13Z",
+    "ssh_ready_utc": "2026-12-06T22:26:50.850686+00:00",
+    "ec2_launch_utc": "2026-12-06T22:24:57+00:00"
+  },
+  "runner": {
+    "node": "v24.23.0",
+    "pnpm": "10.33.0",
+    "runner_ready": "2026-12-06T22:27:37Z",
+    "ssh_ready_utc": "2026-12-06T22:26:50.719734+00:00",
+    "ec2_launch_utc": "2026-12-06T22:25:02+00:00"
+  },
+  "https_and_sampler_ready_utc": "2026-12-06T22:29:33.119393+00:00",
+  "allocation_start_utc": "2026-12-06T22:23:40.311303+00:00",
+  "backstop_utc": "2026-12-07T04:53:40.311303+00:00",
+  "first_16g_sandbox_created_utc": "2026-12-06T22:29:50.660000+00:00",
+  "first_16g_build_response_utc": "2026-12-06T22:31:09.493000+00:00"
+}

@@ -1,0 +1,4 @@
+{
+  "rust_log": "info,pp_vmm::firecracker=debug,pp_create=debug,pp_exec=debug,pp_http=debug,pp_exec_stats=warn",
+  "pp_exec_stats": "warn"
+}
