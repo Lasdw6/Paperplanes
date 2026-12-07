@@ -1,0 +1,106 @@
+{
+  "host": "m5n.metal",
+  "runner": "c7i.large",
+  "zone": "us-east-2a",
+  "host_market": "on-demand",
+  "runner_market": "spot",
+  "runtime_commit": "f3eca4e9b96bc891e76f8ec2780eec2e48d3e1f9",
+  "runtime_sha256": "ce830cc6ed24abcec511815df56fc7c5d19c4084f715ddc620c9006955109a03",
+  "harness_main_commit": "fe2d6eab9693b2674428415aee2899fac1c777c5",
+  "upstream_commit": "5cf32d05b39e97a15072cf1b546dba7117d84a85",
+  "http_transport": "private HTTP/2 over TLS",
+  "kernel": "7.0.0-1021-aws",
+  "topology": [
+    "CPU(s):                                  96",
+    "Model name:                              Intel(R) Xeon(R) Platinum 8259CL CPU @ 2.50GHz",
+    "Socket(s):                               2",
+    "NUMA node(s):                            2",
+    "NUMA node0 CPU(s):                       0-23,48-71",
+    "NUMA node1 CPU(s):                       24-47,72-95"
+  ],
+  "volume": {
+    "type": "gp3",
+    "size_gib": 640,
+    "iops": 6000,
+    "throughput_mibps": 500,
+    "encrypted": true,
+    "filesystem": "XFS reflink",
+    "engine": "Sync"
+  },
+  "sample_interval_seconds": 1,
+  "preflight_sample": {
+    "epoch_ms": 1796596167492,
+    "host_memory_pressure": {
+      "some": [
+        0.0,
+        29
+      ],
+      "full": [
+        0.0,
+        26
+      ]
+    },
+    "nodes": [
+      {
+        "node": 0,
+        "mem_kib": {
+          "MemTotal": 197677488,
+          "MemFree": 194686264,
+          "Inactive(file)": 1413112,
+          "Dirty": 33388,
+          "Writeback": 0
+        },
+        "estimated_available_kib": 196065988,
+        "vmstat": {
+          "nr_free_pages": 48671566,
+          "numa_miss": 0,
+          "numa_foreign": 0,
+          "pgdemote_kswapd": 0,
+          "pgdemote_direct": 0
+        },
+        "numastat": {
+          "numa_miss": 0,
+          "numa_foreign": 0,
+          "local_node": 1122467,
+          "other_node": 2155
+        }
+      },
+      {
+        "node": 1,
+        "mem_kib": {
+          "MemTotal": 198157252,
+          "MemFree": 192301564,
+          "Inactive(file)": 4761320,
+          "Dirty": 27892,
+          "Writeback": 0
+        },
+        "estimated_available_kib": 197034992,
+        "vmstat": {
+          "nr_free_pages": 48075391,
+          "numa_miss": 0,
+          "numa_foreign": 0,
+          "pgdemote_kswapd": 0,
+          "pgdemote_direct": 0
+        },
+        "numastat": {
+          "numa_miss": 0,
+          "numa_foreign": 0,
+          "local_node": 1153508,
+          "other_node": 36544
+        }
+      }
+    ],
+    "vms": []
+  },
+  "host_os": "Ubuntu 24.04.5 LTS",
+  "firecracker": "Firecracker v1.14.1",
+  "dax_resources": {
+    "vcpus": 8,
+    "disk_gib": 20,
+    "memory_gib": [
+      16,
+      24
+    ],
+    "mode": "cold"
+  }
+}

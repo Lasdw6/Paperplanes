@@ -1,0 +1,99 @@
+[
+  {
+    "attempt": 78,
+    "classification": "guest_oom_killed_tsgo",
+    "workload_signature": "tsgo_sigkill",
+    "captured_at": "2026-12-07T00:14:54.964Z",
+    "guest_exit_code": 1,
+    "guest_oom_kills": 1,
+    "guest_dmesg_exit_code": 0,
+    "guest_dmesg_error": null,
+    "guest_dmesg_memory_lines": [
+      "[  142.307567] tsgo invoked oom-killer: gfp_mask=0x140cca(GFP_HIGHUSER_MOVABLE|__GFP_COMP), order=0, oom_score_adj=0",
+      "                free:34728 free_pcp:165 free_cma:0",
+      "[  142.325396] Node 0 DMA free:15360kB boost:0kB min:60kB low:72kB high:84kB reserved_highatomic:0KB active_anon:0kB inactive_anon:0kB active_file:0kB inactive_file:0kB unevictable:0kB writepending:0kB present:15992kB managed:15360kB mlocked:0kB bounce:0kB free_pcp:0kB local_pcp:0kB free_cma:0kB",
+      "[  142.327610] Node 0 DMA32 free:64720kB boost:0kB min:12520kB low:15648kB high:18776kB reserved_highatomic:0KB active_anon:4kB inactive_anon:2972616kB active_file:56kB inactive_file:0kB unevictable:0kB writepending:0kB present:3129344kB managed:3043656kB mlocked:0kB bounce:0kB free_pcp:0kB local_pcp:0kB free_cma:0kB",
+      "[  142.329961] Node 0 Normal free:58632kB boost:0kB min:55000kB low:68748kB high:82496kB reserved_highatomic:0KB active_anon:132kB inactive_anon:12986668kB active_file:592kB inactive_file:716kB unevictable:4kB writepending:0kB present:13631488kB managed:13342360kB mlocked:0kB bounce:0kB free_pcp:1556kB local_pcp:0kB free_cma:0kB",
+      "[  142.337240] Free swap  = 0kB",
+      "[  142.337472] Total swap = 0kB",
+      "[  142.358093] oom-kill:constraint=CONSTRAINT_NONE,nodemask=(null),cpuset=/,mems_allowed=0,global_oom,task_memcg=/,task=tsgo,pid=[redacted],uid=[redacted]",
+      "[  142.358948] Out of memory: Killed process [redacted] (tsgo) total-vm:4059004kB, anon-rss:2799708kB, file-rss:0kB, shmem-rss:0kB, UID:[redacted] pgtables:5664kB oom_score_adj:0"
+    ],
+    "guest_oom_victims": [
+      "tsgo"
+    ],
+    "workload_stderr_excerpts": [
+      "[paperplanes] Dax build failed in typecheck (6/7 phases, exit 1): typecheck phase failed (exit code 1, 6/7 phases completed):  ERROR  opencode#typecheck: command (/tmp/opencode-provider-benchmark/repo/packages/opencode) /tmp/opencode-provider-benchmark/bun/bin/bun run typecheck exited (1) |  ERROR  run failed: command  exited (1) | error: \"turbo\" exited with code 1 | error: script \"typecheck\" exited with code 1 | Paperplanes guest reported 1 OOM kills |   Time:    1m54.087s | Failed:    opencode#typecheck | | Provider | CPU / RAM | Region / CPU | Clone | Install | Typecheck | Workload total | Result | | |---|---|---|---:|---:|---:|---:|---| | | **paperplanes** | 8 CPU / 15.64 GiB | unknown, Intel(R) Xeon(R) Processor @ 2.50GHz | 2.727s | 19.757s | 114.173s (failed) | \u2014 | \u274c typecheck |",
+      "Paperplanes guest reported 1 OOM kills",
+      "@opencode-ai/sdk:typecheck: $ tsgo --noEmit",
+      "@opencode-ai/llm:typecheck: $ tsgo --noEmit",
+      "@opencode-ai/client:typecheck: $ tsgo --noEmit",
+      "@opencode-ai/console-function:typecheck: $ tsgo --noEmit",
+      "opencode:typecheck: Error: Command failed: /tmp/opencode-provider-benchmark/repo/node_modules/.bun/@typescript+native-preview-linux-x64@7.0.0-dev.20251207.1/node_modules/@typescript/native-preview-linux-x64/lib/tsgo --noEmit",
+      "opencode:typecheck:   signal: 'SIGKILL',"
+    ],
+    "host_capture_error": null,
+    "vmm_memory_events": {
+      "max": 0,
+      "oom": 0,
+      "oom_kill": 0,
+      "oom_group_kill": 0
+    },
+    "vmm_memory_max": "22682796032",
+    "vmm_memory_peak": 21004767232,
+    "vmm_effective_memory_mask": "0",
+    "vmm_selected_node": 0,
+    "samples": {
+      "host_samples": 150,
+      "active_vm_samples": 150,
+      "vm_association": "matching_vm_id",
+      "selected_nodes": [
+        0
+      ],
+      "effective_memory_masks": [
+        "0"
+      ],
+      "nodes": {
+        "0": {
+          "minimum_memfree_kib": 173037716,
+          "minimum_estimated_available_kib": 178178160,
+          "counter_deltas": {
+            "numa_miss": 0,
+            "numa_foreign": 0
+          }
+        },
+        "1": {
+          "minimum_memfree_kib": 192397540,
+          "minimum_estimated_available_kib": 197169284,
+          "counter_deltas": {
+            "numa_miss": 0,
+            "numa_foreign": 0
+          }
+        }
+      },
+      "host_memory_stall_delta_us": {
+        "some": 0,
+        "full": 0
+      },
+      "vmm_memory_stall_delta_us": {
+        "some": 0,
+        "full": 0
+      },
+      "vmm_peak_bytes": 21004767232,
+      "vmm_peak_anonymous_bytes_by_node": {
+        "N0": 17102147584,
+        "N1": 0
+      },
+      "vmm_memory_event_maxima": {
+        "max": 0,
+        "oom": 0,
+        "oom_kill": 0,
+        "oom_group_kill": 0
+      },
+      "sample_window": "build_exec"
+    },
+    "capture_exec_status": 200,
+    "delete_status": 204,
+    "capture_record_available": true
+  }
+]

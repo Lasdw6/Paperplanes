@@ -1,0 +1,89 @@
+{
+  "pricing": {
+    "queried_utc": "2026-12-06T22:34:26.258794+00:00",
+    "region": "us-east-2",
+    "zone": "us-east-2a",
+    "linux_on_demand_host": {
+      "instance_type": "m5n.metal",
+      "hourly_usd": 5.712,
+      "public_sku": "JCJT9ETR764XHRVY"
+    },
+    "gp3": {
+      "gib_month": {
+        "usd": 0.08,
+        "public_sku": "M6UGCCQ3CDJQAA37"
+      },
+      "iops_month": {
+        "usd": 0.005,
+        "public_sku": "M7SNV383JPWT8MVX"
+      },
+      "mibps_month": {
+        "usd": 0.04,
+        "public_sku": "KZJJ34U6VU5DJ9CM"
+      }
+    },
+    "public_ipv4_hourly_usd": 0.005,
+    "hours_per_month": 730
+  },
+  "termination_requested_utc": "2026-12-07T02:57:42+00:00",
+  "verified_empty_utc": "2026-12-07T03:20:08.712749+00:00",
+  "resources": {
+    "host": {
+      "instance_type": "m5n.metal",
+      "market": "on-demand",
+      "launch_utc": "2026-12-06T22:24:57+00:00",
+      "usd_per_hour_changes": [
+        {
+          "utc": "2026-12-06T22:24:57+00:00",
+          "usd": 5.712
+        }
+      ],
+      "gp3_gib": 672,
+      "gp3_iops_above_base": 3000,
+      "gp3_mibps_above_base": 375,
+      "gp3_and_ipv4_hourly_usd": 0.11973972602739726,
+      "compute_usd": 25.965799999999998,
+      "gp3_and_ipv4_upper_bound_usd": 0.5891098977892275,
+      "total_usd": 26.554909897789226,
+      "dax_windows_usd": {
+        "16": 13.064716914003043,
+        "24": 12.799048770928461
+      }
+    },
+    "runner": {
+      "instance_type": "c7i.large",
+      "market": "spot",
+      "launch_utc": "2026-12-06T22:25:02+00:00",
+      "usd_per_hour_changes": [
+        {
+          "utc": "2026-12-06T22:00:00+00:00",
+          "usd": 0.0357
+        }
+      ],
+      "gp3_gib": 20,
+      "gp3_iops_above_base": 0,
+      "gp3_mibps_above_base": 0,
+      "gp3_and_ipv4_hourly_usd": 0.007191780821917808,
+      "compute_usd": 0.16223666666666667,
+      "gp3_and_ipv4_upper_bound_usd": 0.03537299921318493,
+      "total_usd": 0.1976096658798516,
+      "dax_windows_usd": {
+        "16": 0.09608950342465752,
+        "24": 0.09413554452054795
+      }
+    }
+  },
+  "dax_windows": {
+    "16": {
+      "total_usd": 13.1608064174277,
+      "per_requested_attempt_usd": 0.131608064174277,
+      "per_success_usd": 0.13293743855987575
+    },
+    "24": {
+      "total_usd": 12.893184315449009,
+      "per_requested_attempt_usd": 0.12893184315449008,
+      "per_success_usd": 0.12893184315449008
+    }
+  },
+  "total_usd": 26.75251956366908
+}

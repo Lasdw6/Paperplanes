@@ -1,0 +1,9 @@
+{
+  "at_utc": "2026-12-07T02:57:23.799847+00:00",
+  "counter_scope": "host cumulative since boot",
+  "proc_vmstat": {
+    "pgsteal_direct": 0,
+    "pgscan_direct": 0,
+    "oom_kill": 0
+  }
+}

@@ -43,3 +43,21 @@ Each fresh host used the documented draft release installer, a separate same-zon
 | r7iz.metal-16xl | 16 s | 0.161 s | 121 s |
 
 The m5n launch request initially omitted the sandbox disk. The operator attached the specified 640 GiB volume to the same tagged host and enlarged its root volume before running the installer. That recovery is included in launch-to-exec, and all measured DAX and Burst attempts used the intended XFS sandbox volume. On r7iz, the SSH wrapper initially interpreted `--check-log` as a client option. The operator corrected the argument handling and verified the live logging check before any timed attempt. Both allocations verified their EC2 shutdown timers and were torn down after the benchmark. [m5n timestamps](raw/alpha12-numa/m5n-self-hosting-timings.json) · [r7iz timestamps](raw/alpha12-numa/r7iz-self-hosting-timings.json) · [r7iz preflight record](raw/alpha12-numa/r7iz-dax-preflight-abort.json) · [Alpha.12 DAX and Burst](computesdk-numa-alpha12.md)
+
+## m5n memory evidence rerun
+
+The December 6–7 UTC follow-up reused the attested alpha.12 draft with the current evidence harness. It used one m5n metal host and one Spot c7i.large runner. The operator authenticated AWS and GitHub and verified the staged assets. Provisioning, installation, XFS setup, private TLS, and evidence collection then ran through scripts. The candidate runtime and HTTP client came from the release checkout. The participant and collector came from the separately pinned harness checkout. [Harness and installer pins](computesdk-m5n-memory-evidence.md#method)
+
+| Recorded milestone | UTC on December 6 | Elapsed since metal launch |
+| --- | ---: | ---: |
+| EC2 metal launch | 22:24:57 | 0 s |
+| Host SSH ready | 22:26:51 | 114 s |
+| XFS sandbox volume mounted | 22:27:58 | 181 s |
+| Draft installer started | 22:27:59 | 182 s |
+| Draft installer finished | 22:28:44 | 227 s |
+| DAX profile ready | 22:29:13 | 256 s |
+| Private HTTP/2 and logging/sampler preflight verified | 22:29:33 | 276 s |
+| First DAX sandbox create returned | 22:29:50.660 | 293.660 s |
+| First DAX guest build returned | 22:31:09.493 | 372.493 s |
+
+The first measured DAX build served as the guest verification. The setup harness used a runner SSH credential restricted to the root collector through the private link. EC2 describe calls verified the instance, storage, and tagged network teardown. [Setup timing evidence](raw/m5n-memory-evidence/bootstrap.json) · [Teardown inventory](raw/m5n-memory-evidence/teardown.json)
