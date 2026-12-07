@@ -65,7 +65,7 @@ Existing ext4 filesystems use a copy and preallocation for each sandbox disk.
 ~~~bash
 sudo apt-get install -y xfsprogs
 sudo mkfs.xfs -m reflink=1 /dev/SANDBOX_DEVICE
-sudo mkfs.ext4 /dev/STATE_DEVICE
+sudo mkfs.ext4 /dev/STATE_DEVICE  # only for a dedicated state volume
 sudo mkdir -p /var/lib/paperplanes-sandboxes /var/lib/paperplanes/server
 lsblk -f
 ~~~
@@ -77,13 +77,14 @@ so the node and API each require their configured mounts before starting.
 
 ~~~fstab
 UUID=<sandbox-uuid> /var/lib/paperplanes-sandboxes xfs  defaults,nofail 0 0
+# Only with a dedicated state volume:
 UUID=<state-uuid>   /var/lib/paperplanes/server    ext4 defaults,nofail 0 2
 ~~~
 
 ~~~bash
 sudo systemctl daemon-reload
 sudo mount /var/lib/paperplanes-sandboxes
-sudo mount /var/lib/paperplanes/server
+sudo mount /var/lib/paperplanes/server  # only for a dedicated state volume
 ~~~
 
 Use the [reboot preflight](reliability/README.md#reboot-preflight) to verify
