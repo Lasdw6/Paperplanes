@@ -2,10 +2,48 @@
 
 1. Tag the exact runtime or Pilot candidate. The tag workflow builds and attests the release assets and stages them in a GitHub draft. Download the draft assets with `gh release download VERSION` and verify `SHA256SUMS` with `gh attestation verify`. Keep the tag and draft assets fixed while collecting evidence.
 2. Install those assets on an empty, dedicated KVM host. For the runtime, check out the candidate tag and use the [runtime installer](../install.md) with the locally verified assets. Install Pilot using its release archive, and enroll it as a dedicated test host through the [Pilot install guide](https://github.com/Lasdw6/paperplanes-pilot/blob/main/docs/install.md). Record the exact versions and hashes of both installed binaries.
-3. Calibrate density and run the [soak harness](../../bench/reliability/README.md) from an external Linux runner. Use the established 24-hour release run and cover the full fault matrix. The six-hour plan below is also suitable for a first validation run. The release report records a shorter run as incomplete unless the existing gate independently passes.
+3. Complete the [reboot preflight](#reboot-preflight), then calibrate density and run the [soak harness](../../bench/reliability/README.md) from an external Linux runner. Use the established 24-hour release run and cover the full fault matrix. The six-hour plan below is also suitable for a first validation run. The release report records a shorter run as incomplete unless the existing gate independently passes.
 4. On an empty, dedicated hosted fixture, configure the [hosted management listener](../hosted-runtime.md) with the agent profile and a lease maximum of at least 24 seconds. Run the lease probe below using separate lifecycle and customer-delete token files. Use test credentials for the dedicated account and fixture.
 5. Store the soak, lease, fault, and host evidence where reviewers can access it. Link failures to issues with the relevant run ID, expected and observed behavior, and a reproduction. Keep the first run alongside any repeats. Any release with a flagged or incomplete gate needs an explicit owner decision in the report.
 6. Generate the runtime and Pilot reports in one `report.mjs` invocation with the same evidence and metadata. Use `--pilot-output-dir` for the Pilot checkout's `docs/reliability` directory. Submit each report at `docs/reliability/VERSION.md` in a PR. Once the applicable report is on `main`, dispatch the Release workflow with that version. It verifies the report against the tag and staged checksum, attaches it to the draft, and publishes the release.
+
+## Reboot preflight
+
+Before installing on a new EC2 bare-metal fixture, record its AMI, kernel,
+kernel command line, and boot ID. Reboot from the external runner with
+`aws ec2 reboot-instances`. Allow at least 30 minutes for SSH to return with
+a different `/proc/sys/kernel/random/boot_id`. Record elapsed time and poll
+the system, instance, and attached EBS status checks. AWS documents that the
+[system check can fail temporarily during a bare-metal restart](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/monitoring-system-instance-status-check.html#system-status-checks).
+Keep the observation window open even if the system check reports impairment.
+If a new boot ID never appears, record the last checks and console output
+and investigate before starting density calibration.
+Save `aws ec2 get-console-output --instance-id "$INSTANCE_ID" --latest --output json`
+before the reboot, during an extended outage, and when the host returns or
+the observation window ends. Record when each capture was taken and check
+its contents for evidence of the current boot.
+
+For the installed preflight, use dedicated block devices for the reflink-enabled
+XFS sandbox mount at `/var/lib/paperplanes-sandboxes` and the ext4 SQLite state
+mount at `/var/lib/paperplanes/server`. Add both filesystem UUIDs to
+`/etc/fstab` with `nofail` so a missing data volume does not block the OS
+from reaching SSH. The node installer adds a mount dependency for the sandbox
+path. Use `sudo systemctl edit paperplanes-server.service` to give the API
+the same protection for its dedicated state mount:
+
+~~~ini
+[Unit]
+RequiresMountsFor=/var/lib/paperplanes/server
+~~~
+
+Run `sudo findmnt --verify` before rebooting. After SSH returns with a new
+boot ID, use `findmnt --mountpoint` for each path and compare the mounted
+filesystem type and UUID with `/etc/fstab`. Verify the [installed runtime services
+and authenticated inventory](../install.md#verify-the-installation) before
+density calibration. If the fixture uses a boot memory cap, repeat the check
+after applying it and record the effective kernel command line and memory.
+The preflight observation window is separate from the soak fault matrix's
+recovery thresholds.
 
 ## Monthly availability evidence
 
