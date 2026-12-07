@@ -233,7 +233,7 @@ impl Vmm for TestVmm {
                     };
                     Ok(GuestReply::File(pp_guest::FileData::encode(&bytes)))
                 }
-                GuestRequest::Write { data, .. } => {
+                GuestRequest::WriteAtomic { data, .. } => {
                     fs::write(
                         self.artifacts.join(id.to_string()).join("test-file"),
                         data.decode().map_err(driver_error)?,
@@ -455,6 +455,97 @@ async fn http_guest_burst_preserves_fifo_and_rejects_only_before_dispatch() {
         StatusCode::OK
     );
     assert_eq!(execs.load(Ordering::Relaxed), 3);
+    node.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rejected_v0_upload_bodies_never_reach_the_guest() {
+    use axum::{
+        body::{Body, Bytes},
+        http::Request,
+    };
+    use http_body::Frame;
+    use std::{
+        pin::Pin,
+        task::{Context, Poll},
+    };
+    use tower::ServiceExt;
+
+    struct UploadBody(std::vec::IntoIter<io::Result<Bytes>>);
+
+    impl http_body::Body for UploadBody {
+        type Data = Bytes;
+        type Error = io::Error;
+
+        fn poll_frame(
+            mut self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+        ) -> Poll<Option<io::Result<Frame<Bytes>>>> {
+            Poll::Ready(self.0.next().map(|chunk| chunk.map(Frame::data)))
+        }
+    }
+
+    let artifacts = tempfile::tempdir().unwrap();
+    let (address, node) = serve_fixture(TestVmm::new(artifacts.path().to_owned())).await;
+    let state = spawn_blocking(move || {
+        crate::runtime_state(
+            Store::in_memory("failed-uploads").unwrap(),
+            &pp_profile::built_in_profiles().unwrap(),
+            Some(client(address)),
+            NonZeroU32::new(2).unwrap(),
+        )
+        .unwrap()
+    })
+    .await
+    .unwrap();
+    let app = crate::v0_router(state, RuntimeToken::new(TOKEN).unwrap());
+    let auth = format!("Bearer {TOKEN}");
+    let created = app
+        .clone()
+        .oneshot(
+            Request::post("/v0/sandboxes")
+                .header("authorization", &auth)
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"profile_id":"agent"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let body = axum::body::to_bytes(created.into_body(), 4096)
+        .await
+        .unwrap();
+    let sandbox: Sandbox = serde_json::from_slice(&body).unwrap();
+    let directory = artifacts.path().join(sandbox.id.to_string());
+    let destination = directory.join("test-file");
+    fs::write(&destination, b"original").unwrap();
+    let before = destination.metadata().unwrap();
+    let entries = directory.read_dir().unwrap().count();
+    let route = format!("/v0/sandboxes/{}/files?path=/test-file", sandbox.id);
+
+    for final_chunk in [
+        Err(io::ErrorKind::UnexpectedEof.into()),
+        Ok(Bytes::from(vec![0; pp_guest::MAX_FILE_BYTES])),
+    ] {
+        let chunks = vec![Ok(Bytes::from_static(b"partial")), final_chunk];
+        let response = app
+            .clone()
+            .oneshot(
+                Request::put(&route)
+                    .header("authorization", &auth)
+                    .header("content-type", "application/octet-stream")
+                    .body(Body::new(UploadBody(chunks.into_iter())))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let after = destination.metadata().unwrap();
+        assert_eq!(after.modified().unwrap(), before.modified().unwrap());
+        assert_eq!(after.permissions(), before.permissions());
+        assert_eq!(fs::read(&destination).unwrap(), b"original");
+        assert_eq!(directory.read_dir().unwrap().count(), entries);
+    }
     node.abort();
 }
 

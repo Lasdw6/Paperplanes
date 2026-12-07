@@ -133,6 +133,7 @@ pub(crate) enum NodeReply {
     GuestLimit(NonZeroUsize),
     Snapshot(Snapshot),
     Error(String),
+    GuestUnavailable,
     GuestBusy,
     GuestQueueFull,
     GuestQueueTimeout,
@@ -353,6 +354,7 @@ impl NodeClient {
         }
         match reply.message {
             NodeReply::Error(message) => Err(VmmError::Driver(message)),
+            NodeReply::GuestUnavailable => Err(VmmError::GuestUnavailable),
             NodeReply::GuestBusy => Err(VmmError::GuestBusy),
             NodeReply::GuestQueueFull => Err(VmmError::GuestQueueFull),
             NodeReply::GuestQueueTimeout => Err(VmmError::GuestQueueTimeout),
@@ -588,6 +590,7 @@ async fn handle_node(
 fn reply_for(result: Result<NodeReply, VmmError>) -> NodeReply {
     match result {
         Ok(reply) => reply,
+        Err(VmmError::GuestUnavailable) => NodeReply::GuestUnavailable,
         Err(VmmError::GuestBusy) => NodeReply::GuestBusy,
         Err(VmmError::GuestQueueFull) => NodeReply::GuestQueueFull,
         Err(VmmError::GuestQueueTimeout) => NodeReply::GuestQueueTimeout,

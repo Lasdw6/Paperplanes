@@ -4,8 +4,8 @@ use pp_guest::{
     MAX_FILE_BYTES, PORT, READY_PORT, Reply, Request, exec_timeout,
 };
 use std::{
-    ffi::{CString, OsString},
-    fs::{self, File, OpenOptions},
+    ffi::{CString, OsStr, OsString},
+    fs::{self, File, Metadata, OpenOptions},
     io::{self, Read, Write},
     mem,
     net::IpAddr,
@@ -18,7 +18,7 @@ use std::{
             process::{CommandExt, ExitStatusExt},
         },
     },
-    path::Path,
+    path::{Path, PathBuf},
     process::{Command, Stdio},
     ptr,
     sync::{
@@ -401,6 +401,7 @@ fn listen(template: bool, bootstrap: Option<CloneBootstrap>) -> io::Result<()> {
                             Request::Exec { .. }
                             | Request::Read { .. }
                             | Request::Write { .. }
+                            | Request::WriteAtomic { .. }
                             | Request::ReadHostedFile { .. }
                             | Request::WriteHostedFile { .. } => {
                                 let Some(worker) = GuestWorker::claim(&guest_workers) else {
@@ -592,9 +593,9 @@ fn handle(request: Request, accepted: Instant, stream: &UnixStream) -> Reply {
         )
         .map(Reply::Exec),
         Request::Read { path } => read(&path).map(|bytes| Reply::File(FileData::encode(&bytes))),
-        Request::Write { path, data } => data
+        Request::Write { path, data } | Request::WriteAtomic { path, data } => data
             .decode()
-            .and_then(|bytes| write(&path, &bytes))
+            .and_then(|bytes| write(&path, stream, |file| file.write_all(&bytes)))
             .map(|()| Reply::Ok),
         Request::ReadHostedFile { path } => {
             hosted_read(&path).map(|bytes| Reply::File(FileData::encode(&bytes)))
@@ -950,21 +951,219 @@ fn read_regular(file: File) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn write(path: &str, bytes: &[u8]) -> io::Result<()> {
+fn write(
+    path: &str,
+    stream: &UnixStream,
+    write_bytes: impl FnOnce(&mut File) -> io::Result<()>,
+) -> io::Result<()> {
     check_path(path)?;
-    let mut file: File = OpenOptions::new()
+    let (parent, name, existing) = write_destination(PathBuf::from(path))?;
+    let directory = fd_path(&parent);
+    let destination = directory.join(name);
+    let mut staging = tempfile::NamedTempFile::new_in(directory)?;
+    write_bytes(staging.as_file_mut())?;
+    if let Some(existing) = &existing {
+        let file = staging.as_file();
+        let metadata = file.metadata()?;
+        if (metadata.uid(), metadata.gid()) != (existing.uid(), existing.gid()) {
+            fchown(file, Some(existing.uid()), Some(existing.gid()))?;
+        }
+        file.set_permissions(fs::Permissions::from_mode(existing.mode() & 0o7777))?;
+    }
+    staging.as_file().sync_all()?;
+    if disconnected(stream)? {
+        return Err(io::ErrorKind::BrokenPipe.into());
+    }
+    // The rename is the commit point. No fallible work follows publication.
+    if existing.is_some() {
+        staging.persist(destination)?;
+    } else {
+        staging.persist_noclobber(destination)?;
+    }
+    Ok(())
+}
+
+fn fd_path(file: &File) -> PathBuf {
+    Path::new("/proc/self/fd").join(file.as_raw_fd().to_string())
+}
+
+fn write_destination(mut path: PathBuf) -> io::Result<(File, OsString, Option<Metadata>)> {
+    let open_directory = |path: &Path| {
+        OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_PATH | libc::O_DIRECTORY)
+            .open(path)
+    };
+    let mut parent = open_directory(Path::new("/"))?;
+    // Follow final symlinks (including dangling ones), keeping each relative
+    // target anchored to the directory that contains the link.
+    for _ in 0..=40 {
+        let name = path
+            .as_os_str()
+            .as_bytes()
+            .rsplit(|&byte| byte == b'/')
+            .next();
+        if matches!(name, Some(b"" | b"." | b"..")) {
+            return Err(io::ErrorKind::IsADirectory.into());
+        }
+        let resolved = fd_path(&parent).join(&path);
+        parent = open_directory(resolved.parent().ok_or(io::ErrorKind::InvalidInput)?)?;
+        let name = OsStr::from_bytes(name.ok_or(io::ErrorKind::InvalidInput)?);
+        let destination = fd_path(&parent).join(name);
+        let existing = match destination.symlink_metadata() {
+            Ok(metadata) if metadata.is_symlink() => {
+                path = destination.read_link()?;
+                continue;
+            }
+            Ok(metadata) if metadata.is_dir() => return Err(io::ErrorKind::IsADirectory.into()),
+            Ok(metadata) if !metadata.is_file() => return Err(io::ErrorKind::InvalidInput.into()),
+            Ok(_) => Some(open_writable_regular(&destination)?),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error),
+        };
+        return Ok((parent, name.to_owned(), existing));
+    }
+    Err(io::Error::from_raw_os_error(libc::ELOOP))
+}
+
+fn open_writable_regular(path: &Path) -> io::Result<Metadata> {
+    // Check the same write permissions as the in-place writer without changing
+    // the file or following a symlink swapped in since the metadata lookup.
+    let file = OpenOptions::new()
         .write(true)
-        .create(true)
-        .truncate(false)
-        .custom_flags(libc::O_NONBLOCK)
-        .mode(0o600)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
         .open(path)?;
-    if !file.metadata()?.is_file() {
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
         return Err(io::ErrorKind::InvalidInput.into());
     }
-    file.set_len(0)?;
-    file.write_all(bytes)?;
-    file.sync_all()
+    Ok(metadata)
+}
+
+#[cfg(test)]
+mod upload_tests {
+    use super::*;
+
+    const ORIGINAL: &[u8] = b"original\0contents";
+
+    fn assert_unchanged(path: &Path, before: &Metadata) {
+        let after = path.metadata().unwrap();
+        assert_eq!(after.ino(), before.ino());
+        assert_eq!(after.len(), before.len());
+        assert_eq!(after.mode(), before.mode());
+        assert_eq!(after.uid(), before.uid());
+        assert_eq!(after.gid(), before.gid());
+        assert_eq!(after.accessed().unwrap(), before.accessed().unwrap());
+        assert_eq!(after.modified().unwrap(), before.modified().unwrap());
+        assert_eq!(after.ctime(), before.ctime());
+        assert_eq!(after.ctime_nsec(), before.ctime_nsec());
+        assert_eq!(fs::read(path).unwrap(), ORIGINAL);
+        assert_eq!(path.parent().unwrap().read_dir().unwrap().count(), 1);
+    }
+
+    #[test]
+    fn disk_write_failure_and_disconnect_discard_the_staged_upload() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("existing");
+        fs::write(&path, ORIGINAL).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
+
+        for failure in [libc::ENOSPC, libc::EPIPE] {
+            let before = path.metadata().unwrap();
+            let (host, guest) = UnixStream::pair().unwrap();
+            let result = write(path.to_str().unwrap(), &guest, |staging| {
+                staging.write_all(b"partial replacement")?;
+                if failure == libc::ENOSPC {
+                    return Err(io::Error::from_raw_os_error(failure));
+                }
+                host.shutdown(std::net::Shutdown::Both)?;
+                Ok(())
+            });
+            let error = result.unwrap_err();
+            if failure == libc::ENOSPC {
+                assert_eq!(error.raw_os_error(), Some(libc::ENOSPC));
+            } else {
+                assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+            }
+            assert_unchanged(&path, &before);
+        }
+    }
+
+    #[test]
+    fn oversized_and_truncated_guest_requests_leave_the_file_alone() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("existing");
+        fs::write(&path, ORIGINAL).unwrap();
+        let before = path.metadata().unwrap();
+        let request = Request::WriteAtomic {
+            path: path.to_str().unwrap().to_owned(),
+            data: FileData::encode(&vec![0; MAX_FILE_BYTES + 1]),
+        };
+        let (mut host, mut guest) = UnixStream::pair().unwrap();
+        let mut frame = Vec::new();
+        pp_guest::write_frame(&mut frame, &request).unwrap();
+        host.write_all(&frame[..128]).unwrap();
+        drop(host);
+        assert_eq!(
+            pp_guest::read_frame::<Request>(&mut guest)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::UnexpectedEof,
+        );
+        assert!(matches!(
+            handle(request, Instant::now(), &guest),
+            Reply::Invalid
+        ));
+        assert_unchanged(&path, &before);
+    }
+
+    #[test]
+    fn successful_upload_follows_links_and_preserves_existing_permissions() {
+        let directory = tempfile::tempdir().unwrap();
+        let nested = directory.path().join("nested");
+        fs::create_dir(&nested).unwrap();
+        let path = directory.path().join("existing");
+        fs::write(&path, ORIGINAL).unwrap();
+        if unsafe { libc::geteuid() } == 0 {
+            fchown(File::open(&path).unwrap(), Some(65534), Some(65534)).unwrap();
+        }
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
+        let before = path.metadata().unwrap();
+        let mut reader = File::open(&path).unwrap();
+        let link = nested.join("link");
+        symlink("../existing", &link).unwrap();
+        let alias = directory.path().join("alias");
+        symlink(&nested, &alias).unwrap();
+        let (_host, guest) = UnixStream::pair().unwrap();
+        let request = Request::WriteAtomic {
+            path: alias.join("link").to_str().unwrap().to_owned(),
+            data: FileData::encode(b"replacement"),
+        };
+        assert!(matches!(handle(request, Instant::now(), &guest), Reply::Ok));
+        assert_eq!(fs::read(&link).unwrap(), b"replacement");
+        assert_eq!(fs::read_link(&link).unwrap(), Path::new("../existing"));
+        let after = path.metadata().unwrap();
+        assert_eq!(after.mode(), before.mode());
+        assert_eq!(after.uid(), before.uid());
+        assert_eq!(after.gid(), before.gid());
+        let mut bytes = Vec::new();
+        reader.read_to_end(&mut bytes).unwrap();
+        assert_eq!(bytes, ORIGINAL);
+
+        let new_file = directory.path().join("new");
+        let dangling = nested.join("dangling");
+        symlink(&new_file, &dangling).unwrap();
+        let request = Request::Write {
+            path: dangling.to_str().unwrap().to_owned(),
+            data: FileData::encode(b"new contents"),
+        };
+        assert!(matches!(handle(request, Instant::now(), &guest), Reply::Ok));
+        assert_eq!(fs::read_link(&dangling).unwrap(), new_file);
+        assert_eq!(fs::read(&new_file).unwrap(), b"new contents");
+        assert_eq!(new_file.metadata().unwrap().mode() & 0o777, 0o600);
+        assert_eq!(directory.path().read_dir().unwrap().count(), 4);
+        assert_eq!(nested.read_dir().unwrap().count(), 2);
+    }
 }
 
 fn hosted_open(path: &Path, flags: libc::c_int) -> io::Result<File> {
@@ -1024,7 +1223,7 @@ fn hosted_write(path: &str, bytes: &[u8]) -> io::Result<()> {
     )?;
     // Keep staging and publication in the directory we opened, even if its name
     // changes. Rename atomically replaces a directory entry without following it.
-    let directory = Path::new("/proc/self/fd").join(parent.as_raw_fd().to_string());
+    let directory = fd_path(&parent);
     let destination = directory.join(path.file_name().ok_or(io::ErrorKind::InvalidInput)?);
     match fs::symlink_metadata(&destination) {
         Ok(metadata) if !metadata.is_file() => return Err(io::ErrorKind::InvalidInput.into()),
