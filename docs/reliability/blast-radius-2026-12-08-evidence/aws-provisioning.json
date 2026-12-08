@@ -1,0 +1,48 @@
+{
+  "run": "pp-blast-radius-20261208075412",
+  "region": "us-east-2",
+  "attempted_revision": "7924f18ecaa70dc5ad6ff7c1b171d4fdcc62716b",
+  "standard_spot_quota": {
+    "code": "L-34B43A08",
+    "vcpus": 32
+  },
+  "smallest_x86_64_metal_spot_offering_vcpus": 48,
+  "launched": false,
+  "attempts": [
+    {
+      "instance_type": "c5.metal",
+      "availability_zone": "us-east-2b",
+      "error_code": "InsufficientInstanceCapacity"
+    },
+    {
+      "instance_type": "c5d.metal",
+      "availability_zone": "us-east-2a",
+      "error_code": "MaxSpotInstanceCountExceeded"
+    },
+    {
+      "instance_type": "c7i.metal-24xl",
+      "availability_zone": "us-east-2b",
+      "error_code": "InsufficientInstanceCapacity"
+    },
+    {
+      "instance_type": "m6i.metal",
+      "availability_zone": "us-east-2a",
+      "error_code": "InsufficientInstanceCapacity"
+    },
+    {
+      "instance_type": "c5d.metal",
+      "availability_zone": "us-east-2b",
+      "error_code": "InsufficientInstanceCapacity"
+    },
+    {
+      "instance_type": "c5.metal",
+      "availability_zone": "us-east-2c",
+      "error_code": "InsufficientInstanceCapacity"
+    },
+    {
+      "instance_type": "c7i.metal-24xl",
+      "availability_zone": "us-east-2c",
+      "error_code": "MaxSpotInstanceCountExceeded"
+    }
+  ]
+}

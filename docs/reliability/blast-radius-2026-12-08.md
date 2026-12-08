@@ -15,10 +15,14 @@
 
 ## Run status
 
-The AWS CLI reported that the `pprplanes` session had expired during the
-preflight for EC2 metal Spot in `us-east-2`. The hardware baseline and
-isolation probes remain unmeasured. This report contains no hardware
-evidence for customer-facing isolation or availability claims.
+The first preflight stopped when the `pprplanes` AWS session expired. On the
+retry, AWS verified the refreshed session and rejected seven EC2 metal Spot
+launches across all three `us-east-2` Availability Zones. Five returned
+`InsufficientInstanceCapacity` and two returned `MaxSpotInstanceCountExceeded`.
+The regional Standard Spot quota was 32 vCPUs. The smallest x86-64 metal Spot
+instance type listed in the region required 48 vCPUs. The baseline,
+all ten scenarios, and the isolation probes remain unmeasured.
+[AWS provisioning evidence](blast-radius-2026-12-08-evidence/aws-provisioning.json)
 
 The default suite uses 20 neighbours with fsynced marker files and
 continuous exec checks. It scores zero exec and API create failures and a
@@ -39,5 +43,8 @@ listeners, UDP delivery accounting, and fixture namespace teardown.
 
 ## Teardown and issues
 
-No EC2 resources were allocated for this attempt. There were no sandbox
-observations to file as GitHub issues.
+The retry created a dedicated SSH security group and key pair and deleted
+both. A run-tagged AWS audit found zero remaining instances, EBS volumes,
+network interfaces, Spot requests, security groups, key pairs, or Elastic IPs.
+No runtime was started, so there were no runtime failures to file as issues.
+[AWS teardown audit](blast-radius-2026-12-08-evidence/aws-cleanup-audit.json)
