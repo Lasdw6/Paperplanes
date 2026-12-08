@@ -407,7 +407,7 @@ async function inject(name, id, instance, controls, marker, atEvent) {
     'disk-full': 'fill', 'disk-io': 'io', 'network-pressure': 'network' }[name];
   const hold = name === 'disk-full' ? config.disk_seconds : seconds;
   const isNetwork = name === 'network-pressure';
-  const sinkBefore = isNetwork ? await host('sink-counters') : null;
+  const sinkBefore = isNetwork ? await host('sink-counters', String(controls.sink_pid)) : null;
   const limitsBefore = await host('victim', instance);
   const running = guest(id, [command, hold], (hold + 8) * 1000);
   // The blocked endpoint must still be serving when probed, or a denial proves nothing.
@@ -415,7 +415,7 @@ async function inject(name, id, instance, controls, marker, atEvent) {
     await reachable(controls.blocked_ip, controls.blocked_port)) : null;
   const reply = await running;
   const limitsAfter = await host('victim', instance);
-  const udpDelivered = sinkBefore ? (await host('sink-counters')).udp_delivered - sinkBefore.udp_delivered : 0;
+  const udpDelivered = sinkBefore ? (await host('sink-counters', String(controls.sink_pid))).udp_delivered - sinkBefore.udp_delivered : 0;
   const data = guestData(reply);
   const successes = {
     processes: data.process_limit === 'EAGAIN' && data.children > 0 && reply.body?.exit_code === 75,
@@ -496,7 +496,7 @@ async function isolation(controls) {
     const checks = [
       ['Host IP with live TCP listener', controls.host_ip, controls.host_port, true],
       ['EC2 metadata TCP', '169.254.169.254', 80, controls.metadata_tcp_control === true],
-      ['Neighbour unique transit IP', peer.details.ip, peer.details.port, true],
+      ['Neighbour unique transit IP', peer.details.ip, peer.details.port, peer.details.listening === true],
       ['Non-allowlisted egress to a live endpoint', controls.blocked_ip, controls.blocked_port, true],
     ];
     for (const [name, address, port, live] of checks) rows.push({ name, ...await tcp(id, address, port, live) });

@@ -32,6 +32,12 @@ def json_command(*args):
     return json.loads(command(*args))
 
 
+def runtime_netns(name, node_pid):
+    # The systemd node mounts its namespace handles privately. The host's
+    # /run/netns can contain only empty files at the same paths.
+    return Path(f"/proc/{node_pid}/root/run/netns", name)
+
+
 def metrics(storage):
     read = HOST["read"]
     return {
@@ -55,10 +61,12 @@ def snapshot(storage):
         if "table" in entry
     ]
     sample["namespace_firewalls"] = {}
+    node_pid = sample["services"]["paperplanes-node"]["pid"]
     for name in sample["netns"]:
+        handle = runtime_netns(name, node_pid)
         # The warm pool can retire an internal namespace during this sample.
         result = subprocess.run(
-            ["ip", "netns", "exec", name, "nft", "-j", "list", "tables"],
+            ["nsenter", f"--net={handle}", "--", "nft", "-j", "list", "tables"],
             capture_output=True, text=True, timeout=3, check=False,
         )
         if result.returncode == 0:
@@ -66,7 +74,7 @@ def snapshot(storage):
                 f"{entry['table']['family']} {entry['table']['name']}"
                 for entry in json.loads(result.stdout)["nftables"] if "table" in entry
             ]
-        elif Path("/run/netns", name).exists():
+        elif handle.is_mount():
             raise RuntimeError(f"Could not verify nftables for namespace {name}: {result.stderr.strip()}")
     sample["vm_processes"] = {}
     sample["retained_paths"] = [
@@ -90,9 +98,10 @@ def victim_metrics(storage, instance):
     text = read(record)
     network = json.loads(text).get("network") if text else None
     tap = None
-    if network and Path("/run/netns", network["namespace"]).exists():
+    if network:
+        handle = runtime_netns(network["namespace"], HOST["service_pid"]("paperplanes-node"))
         result = subprocess.run(
-            ["ip", "-n", network["namespace"], "-s", "-j", "link", "show", "dev", "tap0"],
+            ["nsenter", f"--net={handle}", "--", "ip", "-s", "-j", "link", "show", "dev", "tap0"],
             capture_output=True, text=True, timeout=3, check=False,
         )
         if result.returncode == 0:
@@ -160,30 +169,42 @@ def host_ipv4():
     return json_command("ip", "-j", "-4", "route", "get", "169.254.169.254")[0]["prefsrc"]
 
 
-def sink_counters():
-    udp = [line.split()[1:] for line in command("ip", "netns", "exec", "ppbr-peer",
-                                                "cat", "/proc/net/snmp").splitlines()
+def fixture_net(pid):
+    return ["nsenter", f"--net=/proc/{pid}/ns/net", "--"]
+
+
+def sink_counters(pid):
+    udp = [line.split()[1:] for line in command(*fixture_net(pid), "cat", "/proc/net/snmp").splitlines()
            if line.startswith("Udp:")]
     counters = dict(zip(udp[0], map(int, udp[1]), strict=True))
     return {"udp_delivered": counters["InDatagrams"] + counters["NoPorts"]}
 
 
 def fixture():
-    # TEST-NET traffic stays on this local veth. The name must not match a runtime namespace.
-    namespace, link = "ppbr-peer", "ppbr-egress"
+    # A process keeps the fixture namespace alive without a named bind mount.
+    # Mounting /run/netns on the host can propagate into the runtime node.
+    link = "ppbr-egress"
     ip = host_ipv4()
     with contextlib.ExitStack() as stack:
-        command("ip", "netns", "add", namespace)
-        stack.callback(command, "ip", "netns", "del", namespace)
-        command("ip", "link", "add", link, "type", "veth", "peer", "name", "eth0", "netns", namespace)
+        keeper = subprocess.Popen(
+            ["unshare", "--net", "--", sys.executable, "-c",
+             "import signal; print('ready', flush=True); signal.pause()"],
+            stdout=subprocess.PIPE, text=True,
+        )
+        stack.callback(terminate, keeper)
+        stack.enter_context(keeper.stdout)
+        if keeper.stdout.readline().strip() != "ready":
+            raise RuntimeError("Could not start the network fixture namespace")
+        prefix = fixture_net(keeper.pid)
+        command("ip", "link", "add", link, "type", "veth", "peer", "name", "eth0", "netns", str(keeper.pid))
         stack.callback(command, "ip", "link", "del", link)
         command("ip", "addr", "add", "192.0.2.249/29", "dev", link)
         command("ip", "link", "set", link, "up")
-        command("ip", "-n", namespace, "addr", "add", SINK_IP + "/29", "dev", "eth0")
-        command("ip", "-n", namespace, "addr", "add", BLOCKED_IP + "/29", "dev", "eth0")
-        command("ip", "-n", namespace, "link", "set", "eth0", "up")
-        allowed = start_listener(stack, "ip", "netns", "exec", namespace, ip=SINK_IP, ports=(SINK_PORTS[0],))
-        blocked = start_listener(stack, "ip", "netns", "exec", namespace, ip=BLOCKED_IP, ports=(SINK_PORTS[1],))
+        command(*prefix, "ip", "addr", "add", SINK_IP + "/29", "dev", "eth0")
+        command(*prefix, "ip", "addr", "add", BLOCKED_IP + "/29", "dev", "eth0")
+        command(*prefix, "ip", "link", "set", "eth0", "up")
+        allowed = start_listener(stack, *prefix, ip=SINK_IP, ports=(SINK_PORTS[0],))
+        blocked = start_listener(stack, *prefix, ip=BLOCKED_IP, ports=(SINK_PORTS[1],))
         listener = start_listener(stack, ip=ip, ports=(HOST_PORT,))
         for address, port in [(SINK_IP, SINK_PORTS[0]), (BLOCKED_IP, SINK_PORTS[1]), (ip, HOST_PORT)]:
             with socket.create_connection((address, port), timeout=2) as control:
@@ -193,9 +214,9 @@ def fixture():
             pass
         print(json.dumps({"host_ip": ip, "host_port": HOST_PORT, "sink_ip": SINK_IP, "blocked_ip": BLOCKED_IP,
                           "allowed_port": SINK_PORTS[0], "blocked_port": SINK_PORTS[1],
-                          "metadata_tcp_control": True,
+                          "sink_pid": keeper.pid, "metadata_tcp_control": True,
                           "node_socket_present": stat.S_ISSOCK(os.stat(NODE_SOCKET).st_mode)}), flush=True)
-        while all(child.poll() is None for child in (allowed, blocked, listener)):
+        while all(child.poll() is None for child in (keeper, allowed, blocked, listener)):
             time.sleep(0.2)
         raise RuntimeError("Controlled TCP listener exited early")
 
@@ -203,13 +224,15 @@ def fixture():
 def peer(storage, instance):
     network = json.loads((storage / "jails/firecracker" / instance / "vm.json").read_text())["network"]
     namespace, ip = network["namespace"], network["namespace_ip"]
+    handle = runtime_netns(namespace, HOST["service_pid"]("paperplanes-node"))
     with contextlib.ExitStack() as stack:
-        prefix = ["ip", "netns", "exec", namespace]
+        prefix = ["nsenter", f"--net={handle}", "--"]
         listener = start_listener(stack, *prefix, ip=ip, ports=(PEER_PORT,))
-        command(*prefix, sys.executable, "-c",
-                "import socket,sys; s=socket.create_connection((sys.argv[1], int(sys.argv[2])), 2); "
-                "assert s.recv(64).startswith(b'paperplanes-blast-radius')", ip, str(PEER_PORT))
-        print(json.dumps({"ip": ip, "port": PEER_PORT}), flush=True)
+        # The stock namespace firewall drops local input too. The kernel's
+        # LISTEN state verifies the endpoint while preserving that policy.
+        if not command(*prefix, "ss", "-Hln4t", "src", f"{ip}:{PEER_PORT}"):
+            raise RuntimeError("Neighbour TCP socket is not listening on its transit address")
+        print(json.dumps({"ip": ip, "port": PEER_PORT, "listening": True}), flush=True)
         listener.wait()
         raise RuntimeError("Neighbour namespace listener exited early")
 
@@ -232,7 +255,7 @@ def main():
         serve(options.args[0], list(map(int, options.args[1:])))
         return
     if options.action == "sink-counters":
-        print(json.dumps(sink_counters(), separators=(",", ":")))
+        print(json.dumps(sink_counters(int(options.args[0])), separators=(",", ":")))
         return
     storage = HOST["storage_path"]()
     if options.action == "fixture":

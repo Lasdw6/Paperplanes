@@ -1,8 +1,9 @@
 # Sandbox blast radius
 
-Run the suite on an empty, disposable Ubuntu 24.04 EC2 metal Spot host in
+Run the suite on an empty, disposable Ubuntu 24.04 EC2 Spot host in
 `us-east-2` with working KVM, cgroup v2, nftables, and a dedicated XFS
-sandbox volume. The [reliability host collector](../reliability/host.py)
+sandbox volume. Use bare metal or enable nested virtualization on a supported
+EC2 instance type. Record which was used. The [reliability host collector](../reliability/host.py)
 provides the physical inventories, SQLite checks, and scoped VMM fault.
 Use the [stock installer](../../docs/install.md) and record the installed
 revision, release provenance, instance type, and volume configuration.
@@ -37,7 +38,13 @@ output directory and an empty API, node inventory and SQLite inventory.
 At the start, verify the host can reach EC2 metadata over TCP. The probe
 attempts a connection without requesting a token or metadata.
 
-Defaults are 20 neighbours, a 45-second baseline, zero neighbour exec and
+The default is 20 neighbours. Budget for one additional victim and one
+create canary at the same time. With stock CPU admission, a 16-vCPU host
+can admit at most eight of these two-vCPU profiles. Leave room for internal
+warm-pool commitments. Five neighbours, one victim and one canary reserve
+14 vCPUs on a 16-vCPU host. Verify memory and disk headroom too.
+
+Other defaults are a 45-second baseline, zero neighbour exec and
 API create failures, and a p99 ceiling of 2× baseline for both operations.
 Adjust these with `--neighbours`, `--baseline-seconds`, `--failures`, and
 `--p99-ratio`. Set `--hold-seconds` for the ordinary pressure windows and
@@ -63,9 +70,10 @@ comma-separated subset of scenario names for a targeted rerun.
 The network fixture uses two IPv4 TEST-NET addresses on a local veth peer.
 The host connects to both TCP listeners and the victim must reach the
 allowlisted address. A separate listener in the first neighbour's namespace
-provides a live target at its unique transit address. Guests use the same
-guest-facing IPv4 address in their respective namespaces. A file probe checks
-for the first neighbour's fsynced marker at the same path in the victim.
+provides a live target at its unique transit address. The collector verifies
+the listening socket in that namespace with the firewall in place. Guests use
+the same guest-facing IPv4 address in their respective namespaces. A file probe
+checks for the first neighbour's fsynced marker at the same path in the victim.
 Each neighbour also has its own marker throughout the latency measurements.
 
 The reported window includes the pressure and, for short faults, an
