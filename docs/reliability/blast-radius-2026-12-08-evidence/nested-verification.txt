@@ -1,0 +1,49 @@
+
+added 1 package in 323ms
+npm notice
+npm notice New major version of npm available! 11.21.3 -> 12.2.3
+npm notice Changelog: https://github.com/npm/cli/releases/tag/v12.2.3
+npm notice To update run: npm install -g npm@12.2.3
+npm notice
+✔ failed requests stay in the failure budget and leave the latency percentiles (1.458977ms)
+✔ insufficient observations or a failed canary delete prevent a pass (0.204874ms)
+✔ only documented overload and VM-death responses count as clear (0.160563ms)
+✔ maps the API victim to its physical instance and detects residuals by identity (0.865302ms)
+✔ report keeps an unmeasured scenario and a failed isolation check visible (0.436682ms)
+✔ host state requires a valid loss claim newer than the latest successful sample (17.043065ms)
+✔ published report requires the measured tag, full suite evidence and a release decision (307.679503ms)
+✔ exec tail analysis agrees with the soak SLIs after terminal host loss (28.792833ms)
+✔ generates the paired reports from the archived soak, with identical SLI and exec-tail tables (116.730562ms)
+✔ host interruption accounting retains normal outages and post-reboot data-plane failures (1.436826ms)
+✔ only typed capacity rejections leave the create denominator (0.135447ms)
+✔ customer deadline response is successful and a transport timeout fails (0.10843ms)
+✔ rates keep zero denominators missing and tails use nearest rank (0.685752ms)
+✔ latency, transfer, delete, and planned loss keep their own denominators (0.246885ms)
+✔ offline continuity counts only pre-existing sentinels and verifies each heartbeat (0.230896ms)
+✔ recovery needs three completed probes after restoration and after the last failure (0.121145ms)
+✔ retired resources and unacknowledged creates remain visible beside warm pool resources (0.871911ms)
+✔ credit accounting tolerates grant timing and detects a lost launch balance (0.264938ms)
+✔ steady sandbox time subtracts the birth time and only overlapping fault windows (0.255449ms)
+✔ a new in-flight reservation during post-fault churn is not a stranded row (0.105472ms)
+✔ an in-flight create or exec interrupted by a fault belongs to the fault window (0.058148ms)
+✔ full state can commit from allocated WAL pages or fail safely (0.109792ms)
+✔ a terminal state checkpoints the live window and stops retrying the lost host (5202.782717ms)
+✔ a backdated claim fails the soak and preserves data-plane failures (10258.022691ms)
+✔ an in-flight host sample received after the loss time rejects the claim (12250.05658ms)
+ℹ tests 25
+ℹ suites 0
+ℹ pass 25
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 27773.840482
+.....
+----------------------------------------------------------------------
+Ran 5 tests in 0.005s
+
+OK
+e41c7048bd2475e7e788153823fcb9166a7e0b78c4c443bd6446d015fa735f53  /var/lib/paperplanes/assets/linux-x86_64.vmlinux
+924a6b25efeb2db1793e2d9c935e829ec304ef7d64241239db2c94bbb4c21a62  /var/lib/paperplanes/assets/agent-rootfs.ext4
+Guest protocol: 6
+Fixture veth and namespace keeper are both gone

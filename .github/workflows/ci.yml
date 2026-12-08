@@ -75,6 +75,10 @@ jobs:
           python3 -B bench/reliability/test-staging-cancellation.py --help
           python3 -B bench/reliability/hooks.py --help
           python3 -B bench/reliability/disk-check.py --help
+          node --test bench/blast-radius/*.test.mjs
+          node bench/blast-radius/run.mjs --help
+          python3 -B bench/blast-radius/host.py --help
+          bash -n bench/blast-radius/prepare-host.sh
 
   rust:
     runs-on: ubuntu-latest

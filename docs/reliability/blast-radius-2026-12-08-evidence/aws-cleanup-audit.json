@@ -1,0 +1,15 @@
+{
+  "run": "pp-blast-radius-20261208075412",
+  "region": "us-east-2",
+  "verified_utc": "2026-12-08T07:56:51.784640+00:00",
+  "deleted_security_group": "sg-028a36f5bf8794320",
+  "deleted_key_pair": "key-0b7f2eb476af806e5",
+  "instances": [],
+  "volumes": [],
+  "interfaces": [],
+  "spot_requests": [],
+  "security_groups": [],
+  "key_pairs": [],
+  "elastic_ips": [],
+  "remaining_run_tags": []
+}

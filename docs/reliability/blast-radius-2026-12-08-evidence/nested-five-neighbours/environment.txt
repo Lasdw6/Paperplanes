@@ -1,0 +1,37 @@
+2026-12-08T08:16:47Z
+61750d40025391739fb38da7e228c8628c94a415
+Ubuntu 24.04.5 LTS
+7.0.0-1021-aws
+v24.23.0
+Firecracker v1.14.1
+
+2026-12-08T08:16:47.957629075 [anonymous-instance:main] Firecracker exiting successfully. exit_code=0
+paperplanes 0.0.0
+af92f3678e14c33b9bc4e06a8e1fc0f4bad780cfbdcd5cd2bb123c0c0fbc97bc  /usr/local/bin/paperplanes
+ef68f03e2dcaa4c07347a4b11989bedb350c982e62da7a3f74bc40f4f840e0ce  /usr/local/bin/firecracker
+2e37038cf762730da76e1565592b0adbfe1df152f327c397be906f0eddecd28c  /usr/local/bin/jailer
+NAME                 SIZE TYPE FSTYPE   MOUNTPOINTS
+loop0            29777920 loop squashfs /snap/amazon-ssm-agent/13349
+loop1            77639680 loop squashfs /snap/core22/3177
+loop2            34091008 loop squashfs /snap/snapd/28332
+nvme0n1       51539607552 disk
+├─nvme0n1p1   50464800256 part ext4     /
+├─nvme0n1p14      4194304 part
+├─nvme0n1p15    111149056 part vfat     /boot/efi
+└─nvme0n1p16    957350400 part ext4     /boot
+nvme1n1      171798691840 disk xfs      /var/lib/paperplanes-sandboxes
+meta-data=/dev/nvme1n1           isize=512    agcount=4, agsize=10485760 blks
+         =                       sectsz=4096  attr=2, projid32bit=1
+         =                       crc=1        finobt=1, sparse=1, rmapbt=1
+         =                       reflink=1    bigtime=1 inobtcount=1 nrext64=0
+data     =                       bsize=4096   blocks=41943040, imaxpct=25
+         =                       sunit=0      swidth=0 blks
+naming   =version 2              bsize=4096   ascii-ci=0, ftype=1
+log      =internal log           bsize=4096   blocks=20480, version=2
+         =                       sectsz=4096  sunit=1 blks, lazy-count=1
+realtime =none                   extsz=4096   blocks=0, rtextents=0
+FragmentPath=/etc/systemd/system/paperplanes-node.service
+DropInPaths=/etc/systemd/system/paperplanes-node.service.d/storage.conf
+cgroup2fs
+active
+active
