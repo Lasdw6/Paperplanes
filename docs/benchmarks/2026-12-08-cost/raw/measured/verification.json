@@ -1,0 +1,255 @@
+{
+  "runDateUtc": "2026-12-08",
+  "canonicalMain": "309f6548a6c12162fdef87903c15d78fb3d73cd7",
+  "runner": {
+    "region": "us-east-2",
+    "availabilityZone": "us-east-2a",
+    "instanceType": "c7i.large",
+    "launchedAt": "2026-12-08T08:12:27Z",
+    "node": "24.23.0"
+  },
+  "officialSdk": {
+    "e2b": "2.55.0",
+    "@daytonaio/sdk": "0.240.0"
+  },
+  "runnerScripts": {
+    "firstRunsSha256": "8119a90e8352ac8640e718c0db90eea89f2457cfb064f7c32b1025758c102866",
+    "retryScriptSha256": "5e30d747929349a71ad950bd3fc8c96d49e52c74cf15fc8022ac46f66a447b2e",
+    "densityWorkloadSha256": "14c8e42b7f5872b8bf4244da7e55e325538c382d865064909d436d1168b0d9a9"
+  },
+  "e2bPlacement": {
+    "restDetailStatus": 200,
+    "regionFields": [],
+    "regionHeaders": [],
+    "sdkReportedRegion": null
+  },
+  "e2bLeasePreflight": {
+    "defaultLeaseMs": 300000,
+    "requestedTimeoutMs": 86400001,
+    "sdkAcceptedRequest": true,
+    "observedLeaseMs": 3600000
+  },
+  "daytonaPlacement": {
+    "sdkTarget": "us",
+    "sharedRegionsStatus": 200,
+    "regionType": "shared",
+    "specificRegionQueryStatus": 404
+  },
+  "daytonaQuota": {
+    "organizationUsageStatus": 200,
+    "totalCpuQuota": 10,
+    "totalMemoryQuotaGiB": 10,
+    "totalDiskQuotaGiB": 30,
+    "usageAfterPrimaryDrain": {
+      "checkedAt": "2026-12-08T08:27:45.504Z",
+      "vcpu": 0,
+      "memoryGiB": 0,
+      "diskGiB": 0
+    },
+    "initialRunAbsentDuringCleanHold": {
+      "checkedAt": "2026-12-08T08:40:58.480Z",
+      "initialRunSandboxes": 0,
+      "holdQuotaInUse": {
+        "vcpu": 10,
+        "memoryGiB": 10,
+        "diskGiB": 30
+      }
+    }
+  },
+  "billing": {
+    "e2b": {
+      "legacyTeamApiStatus": 410,
+      "console": "interactive sign-in required",
+      "actualUsd": null,
+      "vcpuHourUsd": 0.0504,
+      "memoryGiBHourUsd": 0.0162
+    },
+    "daytona": {
+      "organizationUsageApiStatus": 200,
+      "organizationUsageApiFields": [
+        "regionUsage",
+        "totalSnapshotQuota",
+        "totalVolumeQuota",
+        "currentSnapshotUsage",
+        "currentVolumeUsage"
+      ],
+      "console": "interactive sign-in required",
+      "actualUsd": null,
+      "vcpuHourUsd": 0.0504,
+      "memoryGiBHourUsd": 0.0162,
+      "diskGiBHourUsdAfterFreeAllowance": 0.000108
+    }
+  },
+  "daytonaIdleRecovery": {
+    "attempts": [
+      {
+        "at": "2026-12-08T09:18:16.513Z",
+        "state": "stopping",
+        "deletion": {
+          "ok": false,
+          "name": "DaytonaConflictError",
+          "status": 409
+        },
+        "ttl": {
+          "ok": true
+        }
+      },
+      {
+        "at": "2026-12-08T09:20:47.237Z",
+        "state": "stopping",
+        "stopped": {
+          "ok": false,
+          "name": "DaytonaConflictError",
+          "status": 409
+        },
+        "deletion": {
+          "ok": false,
+          "name": "DaytonaConflictError",
+          "status": 409
+        }
+      }
+    ],
+    "destroyingObservedAt": "2026-12-08T09:22:35.887Z",
+    "regionalQuotaReleasedAt": "2026-12-08T09:22:39.154Z"
+  },
+  "providerCleanup": {
+    "verified": true,
+    "checks": [
+      {
+        "at": "2026-12-08T09:24:42.035Z",
+        "e2b": {
+          "ownedCount": 0,
+          "ownedStates": {},
+          "otherCount": 2,
+          "otherStates": {
+            "paused": 2
+          }
+        },
+        "daytona": {
+          "ownedCount": 0,
+          "ownedStates": {},
+          "otherCount": 1,
+          "otherStates": {
+            "archived": 1
+          },
+          "snapshots": {
+            "ppbench-fbc09d22-daytona": "active",
+            "ppbench-fbc09d22-daytona-lifecycle": "absent"
+          }
+        }
+      },
+      {
+        "at": "2026-12-08T09:24:50.698Z",
+        "e2b": {
+          "ownedCount": 0,
+          "ownedStates": {},
+          "otherCount": 2,
+          "otherStates": {
+            "paused": 2
+          }
+        },
+        "daytona": {
+          "ownedCount": 0,
+          "ownedStates": {},
+          "otherCount": 1,
+          "otherStates": {
+            "archived": 1
+          },
+          "snapshots": {
+            "ppbench-fbc09d22-daytona": "absent",
+            "ppbench-fbc09d22-daytona-lifecycle": "absent"
+          }
+        }
+      },
+      {
+        "at": "2026-12-08T09:24:58.520Z",
+        "e2b": {
+          "ownedCount": 0,
+          "ownedStates": {},
+          "otherCount": 2,
+          "otherStates": {
+            "paused": 2
+          }
+        },
+        "daytona": {
+          "ownedCount": 0,
+          "ownedStates": {},
+          "otherCount": 1,
+          "otherStates": {
+            "archived": 1
+          },
+          "snapshots": {
+            "ppbench-fbc09d22-daytona": "absent",
+            "ppbench-fbc09d22-daytona-lifecycle": "absent"
+          }
+        }
+      }
+    ],
+    "errors": []
+  },
+  "ec2Cleanup": {
+    "checkedAt": "2026-12-08T09:25:55.1797385Z",
+    "region": "us-east-2",
+    "availabilityZone": "us-east-2a",
+    "instanceType": "c7i.large",
+    "instanceState": "terminated",
+    "rootVolumesRemaining": 0,
+    "networkInterfacesRemaining": 0,
+    "securityGroupsRemaining": 0,
+    "elasticIpAllocated": false
+  },
+  "datasetSha256": {
+    "e2b.json": "8d4774fc211a0657963fa3a5d55664a23f2f1b304541ac3e15c15802b2ebdc06",
+    "daytona.json": "dfd94e3d7cd0d464a15591f638892e978fbe8264d461f359955920048222aa0b",
+    "daytona-burst.json": "85cf305ca4342c1b17139df2e5574dd8a4a75060fa71280183dfc7d8dd9bc255",
+    "daytona-hold.json": "841b842d1a762bf731023b2df0645a4e20b1e61479ef056f887a20219406121a",
+    "daytona-lifecycle.json": "1f0102f1b59d0a1bbbc99f0de21ae702f619c67f2fa2c087a59126bf7e30145a"
+  },
+  "publishedRateModel": {
+    "e2b": {
+      "usd": 0.739432,
+      "secondsByHourlyRate": {
+        "0.1332": 19984.658
+      },
+      "spansWithoutSdkDeleteTimestamp": []
+    },
+    "daytonaPerRun": {
+      "daytona": {
+        "usd": 0.004975,
+        "secondsByHourlyRate": {
+          "0.165924": 2.935,
+          "0.0666": 261.626
+        },
+        "spansWithoutSdkDeleteTimestamp": [
+          "serial-2",
+          "warm",
+          "failure-victim",
+          "failure-neighbor"
+        ]
+      },
+      "daytona-burst": {
+        "usd": 0.001971,
+        "secondsByHourlyRate": {
+          "0.165924": 42.771
+        },
+        "spansWithoutSdkDeleteTimestamp": []
+      },
+      "daytona-hold": {
+        "usd": 0.381791,
+        "secondsByHourlyRate": {
+          "0.0666": 18096.255,
+          "0.165924": 1019.966
+        },
+        "spansWithoutSdkDeleteTimestamp": []
+      },
+      "daytona-lifecycle": {
+        "usd": 0.005714,
+        "secondsByHourlyRate": {
+          "0.165924": 123.964
+        },
+        "spansWithoutSdkDeleteTimestamp": []
+      }
+    },
+    "daytonaUsd": 0.394451
+  }
+}

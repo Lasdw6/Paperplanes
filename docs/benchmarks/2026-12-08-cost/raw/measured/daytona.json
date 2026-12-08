@@ -1,0 +1,4896 @@
+{
+  "provider": "daytona",
+  "run": "ppbench-fbc09d22-daytona",
+  "startedAt": "2026-12-08T08:19:12.259Z",
+  "runner": {
+    "instance": "c7i.large",
+    "region": "us-east-2",
+    "availabilityZone": "us-east-2a",
+    "node": "v24.23.0",
+    "logicalCpus": 2,
+    "cpuModel": "Intel(R) Xeon(R) Platinum 8488C",
+    "platform": "linux",
+    "kernel": "6.18.65-130.183.amzn2023.x86_64"
+  },
+  "configuration": {
+    "burstSize": 2,
+    "holdSize": 10,
+    "durationMs": 1800000,
+    "burstCommand": "node -v",
+    "execCommand": "true",
+    "warmExecCount": 200,
+    "template": "daytona-medium",
+    "holdTemplate": "daytona-small"
+  },
+  "errors": [
+    {
+      "phase": "wall TTL, default idle and billing scope",
+      "name": "Error",
+      "status": null,
+      "exitCode": null,
+      "message": "Run interrupted"
+    }
+  ],
+  "cleanup": {
+    "deletions": [
+      {
+        "sample": "burst-1",
+        "ok": true,
+        "ms": 1049.690173
+      },
+      {
+        "sample": "serial-1",
+        "ok": true,
+        "ms": 750.12374
+      },
+      {
+        "sample": "serial-2",
+        "ok": false,
+        "ms": 60028.534476999994,
+        "error": {
+          "name": "DaytonaTimeoutError",
+          "status": null,
+          "exitCode": null,
+          "message": "Sandbox failed to be destroyed within the timeout period"
+        }
+      },
+      {
+        "sample": "serial-3",
+        "ok": true,
+        "ms": 841.7119280000043
+      },
+      {
+        "sample": "warm",
+        "ok": false,
+        "ms": 34.37303800001973,
+        "error": {
+          "name": "DaytonaConflictError",
+          "status": 409,
+          "exitCode": null,
+          "message": "Sandbox state change in progress"
+        }
+      },
+      {
+        "sample": "failure-neighbor",
+        "ok": false,
+        "ms": 60029.96635,
+        "error": {
+          "name": "DaytonaTimeoutError",
+          "status": null,
+          "exitCode": null,
+          "message": "Sandbox failed to be destroyed within the timeout period"
+        }
+      },
+      {
+        "sample": "failure-victim",
+        "ok": false,
+        "ms": 60036.80329100002,
+        "error": {
+          "name": "DaytonaTimeoutError",
+          "status": null,
+          "exitCode": null,
+          "message": "Sandbox failed to be destroyed within the timeout period"
+        }
+      },
+      {
+        "sample": "hold-10",
+        "ok": true,
+        "ms": 876.2116489999462
+      },
+      {
+        "sample": "hold-5",
+        "ok": true,
+        "ms": 877.5816540000378
+      },
+      {
+        "sample": "hold-8",
+        "ok": true,
+        "ms": 890.3569200000493
+      },
+      {
+        "sample": "hold-7",
+        "ok": true,
+        "ms": 961.5505600000033
+      },
+      {
+        "sample": "hold-2",
+        "ok": true,
+        "ms": 1379.0062649999745
+      },
+      {
+        "sample": "hold-4",
+        "ok": true,
+        "ms": 1455.937865999993
+      },
+      {
+        "sample": "hold-6",
+        "ok": true,
+        "ms": 1456.4854139999952
+      },
+      {
+        "sample": "failure-neighbor",
+        "ok": false,
+        "ms": 43.74319900001865,
+        "error": {
+          "name": "DaytonaConflictError",
+          "status": 409,
+          "exitCode": null,
+          "message": "Sandbox state change in progress"
+        }
+      },
+      {
+        "sample": "failure-victim",
+        "ok": false,
+        "ms": 44.33594399999129,
+        "error": {
+          "name": "DaytonaConflictError",
+          "status": 409,
+          "exitCode": null,
+          "message": "Sandbox state change in progress"
+        }
+      },
+      {
+        "sample": "warm",
+        "ok": false,
+        "ms": 44.84626100002788,
+        "error": {
+          "name": "DaytonaConflictError",
+          "status": 409,
+          "exitCode": null,
+          "message": "Sandbox state change in progress"
+        }
+      },
+      {
+        "sample": "serial-2",
+        "ok": false,
+        "ms": 46.43636799999513,
+        "error": {
+          "name": "DaytonaConflictError",
+          "status": 409,
+          "exitCode": null,
+          "message": "Sandbox state change in progress"
+        }
+      },
+      {
+        "sample": "hold-10",
+        "ok": false,
+        "ms": 39.73595900001237,
+        "error": {
+          "name": "DaytonaNotFoundError",
+          "status": 404,
+          "exitCode": null,
+          "message": "Sandbox with ID or name hold-10 not found"
+        }
+      },
+      {
+        "sample": "hold-5",
+        "ok": false,
+        "ms": 44.61595100001432,
+        "error": {
+          "name": "DaytonaNotFoundError",
+          "status": 404,
+          "exitCode": null,
+          "message": "Sandbox with ID or name hold-5 not found"
+        }
+      },
+      {
+        "sample": "hold-6",
+        "ok": false,
+        "ms": 45.4642950000125,
+        "error": {
+          "name": "DaytonaNotFoundError",
+          "status": 404,
+          "exitCode": null,
+          "message": "Sandbox with ID or name hold-6 not found"
+        }
+      },
+      {
+        "sample": "hold-2",
+        "ok": false,
+        "ms": 40.77893100003712,
+        "error": {
+          "name": "DaytonaNotFoundError",
+          "status": 404,
+          "exitCode": null,
+          "message": "Sandbox with ID or name hold-2 not found"
+        }
+      },
+      {
+        "sample": "hold-4",
+        "ok": false,
+        "ms": 42.69283799995901,
+        "error": {
+          "name": "DaytonaNotFoundError",
+          "status": 404,
+          "exitCode": null,
+          "message": "Sandbox with ID or name hold-4 not found"
+        }
+      },
+      {
+        "sample": "hold-8",
+        "ok": false,
+        "ms": 37.743696000019554,
+        "error": {
+          "name": "DaytonaNotFoundError",
+          "status": 404,
+          "exitCode": null,
+          "message": "Sandbox with ID or name hold-8 not found"
+        }
+      },
+      {
+        "sample": "hold-7",
+        "ok": false,
+        "ms": 42.22715099999914,
+        "error": {
+          "name": "DaytonaNotFoundError",
+          "status": 404,
+          "exitCode": null,
+          "message": "Sandbox with ID or name hold-7 not found"
+        }
+      },
+      {
+        "sample": "failure-victim",
+        "ok": false,
+        "ms": 37.67875500000082,
+        "error": {
+          "name": "DaytonaConflictError",
+          "status": 409,
+          "exitCode": null,
+          "message": "Sandbox state change in progress"
+        }
+      },
+      {
+        "sample": "failure-neighbor",
+        "ok": false,
+        "ms": 38.75991199997952,
+        "error": {
+          "name": "DaytonaConflictError",
+          "status": 409,
+          "exitCode": null,
+          "message": "Sandbox state change in progress"
+        }
+      },
+      {
+        "sample": "warm",
+        "ok": false,
+        "ms": 38.14639100001659,
+        "error": {
+          "name": "DaytonaConflictError",
+          "status": 409,
+          "exitCode": null,
+          "message": "Sandbox state change in progress"
+        }
+      },
+      {
+        "sample": "serial-2",
+        "ok": false,
+        "ms": 34.7380809999886,
+        "error": {
+          "name": "DaytonaConflictError",
+          "status": 409,
+          "exitCode": null,
+          "message": "Sandbox state change in progress"
+        }
+      },
+      {
+        "sample": "failure-victim",
+        "ok": false,
+        "ms": 34.39917700004298,
+        "error": {
+          "name": "DaytonaConflictError",
+          "status": 409,
+          "exitCode": null,
+          "message": "Sandbox state change in progress"
+        }
+      },
+      {
+        "sample": "failure-neighbor",
+        "ok": false,
+        "ms": 32.06376699998509,
+        "error": {
+          "name": "DaytonaConflictError",
+          "status": 409,
+          "exitCode": null,
+          "message": "Sandbox state change in progress"
+        }
+      },
+      {
+        "sample": "warm",
+        "ok": false,
+        "ms": 39.18802499998128,
+        "error": {
+          "name": "DaytonaConflictError",
+          "status": 409,
+          "exitCode": null,
+          "message": "Sandbox state change in progress"
+        }
+      },
+      {
+        "sample": "serial-2",
+        "ok": false,
+        "ms": 37.41521200002171,
+        "error": {
+          "name": "DaytonaConflictError",
+          "status": 409,
+          "exitCode": null,
+          "message": "Sandbox state change in progress"
+        }
+      },
+      {
+        "sample": "failure-victim",
+        "ok": false,
+        "ms": 40.08187699998962,
+        "error": {
+          "name": "DaytonaConflictError",
+          "status": 409,
+          "exitCode": null,
+          "message": "Sandbox state change in progress"
+        }
+      },
+      {
+        "sample": "failure-neighbor",
+        "ok": false,
+        "ms": 40.20460400002776,
+        "error": {
+          "name": "DaytonaConflictError",
+          "status": 409,
+          "exitCode": null,
+          "message": "Sandbox state change in progress"
+        }
+      },
+      {
+        "sample": "warm",
+        "ok": false,
+        "ms": 41.11985000001732,
+        "error": {
+          "name": "DaytonaConflictError",
+          "status": 409,
+          "exitCode": null,
+          "message": "Sandbox state change in progress"
+        }
+      },
+      {
+        "sample": "serial-2",
+        "ok": false,
+        "ms": 17.785129999974743,
+        "error": {
+          "name": "DaytonaBadGatewayError",
+          "status": 502,
+          "exitCode": null,
+          "message": "<html>\r"
+        }
+      },
+      {
+        "sample": "failure-victim",
+        "ok": false,
+        "ms": 63.16894300002605,
+        "error": {
+          "name": "DaytonaConflictError",
+          "status": 409,
+          "exitCode": null,
+          "message": "Sandbox state change in progress"
+        }
+      },
+      {
+        "sample": "failure-neighbor",
+        "ok": false,
+        "ms": 34.47997300000861,
+        "error": {
+          "name": "DaytonaConflictError",
+          "status": 409,
+          "exitCode": null,
+          "message": "Sandbox state change in progress"
+        }
+      },
+      {
+        "sample": "warm",
+        "ok": false,
+        "ms": 37.93469600001117,
+        "error": {
+          "name": "DaytonaConflictError",
+          "status": 409,
+          "exitCode": null,
+          "message": "Sandbox state change in progress"
+        }
+      },
+      {
+        "sample": "serial-2",
+        "ok": false,
+        "ms": 40.29639799997676,
+        "error": {
+          "name": "DaytonaConflictError",
+          "status": 409,
+          "exitCode": null,
+          "message": "Sandbox state change in progress"
+        }
+      },
+      {
+        "sample": "failure-victim",
+        "ok": false,
+        "ms": 40.26332799997181,
+        "error": {
+          "name": "DaytonaConflictError",
+          "status": 409,
+          "exitCode": null,
+          "message": "Sandbox state change in progress"
+        }
+      },
+      {
+        "sample": "failure-neighbor",
+        "ok": false,
+        "ms": 45.182709000015166,
+        "error": {
+          "name": "DaytonaConflictError",
+          "status": 409,
+          "exitCode": null,
+          "message": "Sandbox state change in progress"
+        }
+      },
+      {
+        "sample": "warm",
+        "ok": false,
+        "ms": 38.059441999997944,
+        "error": {
+          "name": "DaytonaConflictError",
+          "status": 409,
+          "exitCode": null,
+          "message": "Sandbox state change in progress"
+        }
+      },
+      {
+        "sample": "serial-2",
+        "ok": false,
+        "ms": 38.889958999992814,
+        "error": {
+          "name": "DaytonaConflictError",
+          "status": 409,
+          "exitCode": null,
+          "message": "Sandbox state change in progress"
+        }
+      },
+      {
+        "sample": "failure-victim",
+        "ok": false,
+        "ms": 58.14922999998089,
+        "error": {
+          "name": "DaytonaConflictError",
+          "status": 409,
+          "exitCode": null,
+          "message": "Sandbox state change in progress"
+        }
+      },
+      {
+        "sample": "failure-neighbor",
+        "ok": false,
+        "ms": 35.707162000006065,
+        "error": {
+          "name": "DaytonaConflictError",
+          "status": 409,
+          "exitCode": null,
+          "message": "Sandbox state change in progress"
+        }
+      },
+      {
+        "sample": "warm",
+        "ok": false,
+        "ms": 34.92632800003048,
+        "error": {
+          "name": "DaytonaConflictError",
+          "status": 409,
+          "exitCode": null,
+          "message": "Sandbox state change in progress"
+        }
+      },
+      {
+        "sample": "serial-2",
+        "ok": false,
+        "ms": 43.9838410000084,
+        "error": {
+          "name": "DaytonaConflictError",
+          "status": 409,
+          "exitCode": null,
+          "message": "Sandbox state change in progress"
+        }
+      },
+      {
+        "sample": "failure-victim",
+        "ok": false,
+        "ms": 305.39701900002547,
+        "error": {
+          "name": "DaytonaConflictError",
+          "status": 409,
+          "exitCode": null,
+          "message": "Sandbox state change in progress"
+        }
+      },
+      {
+        "sample": "failure-neighbor",
+        "ok": false,
+        "ms": 91.36456499999622,
+        "error": {
+          "name": "DaytonaConflictError",
+          "status": 409,
+          "exitCode": null,
+          "message": "Sandbox state change in progress"
+        }
+      },
+      {
+        "sample": "warm",
+        "ok": false,
+        "ms": 93.90983999997843,
+        "error": {
+          "name": "DaytonaConflictError",
+          "status": 409,
+          "exitCode": null,
+          "message": "Sandbox state change in progress"
+        }
+      },
+      {
+        "sample": "serial-2",
+        "ok": false,
+        "ms": 95.90652699995553,
+        "error": {
+          "name": "DaytonaConflictError",
+          "status": 409,
+          "exitCode": null,
+          "message": "Sandbox state change in progress"
+        }
+      },
+      {
+        "sample": "failure-victim",
+        "ok": false,
+        "ms": 36.301141000003554,
+        "error": {
+          "name": "DaytonaConflictError",
+          "status": 409,
+          "exitCode": null,
+          "message": "Sandbox state change in progress"
+        }
+      },
+      {
+        "sample": "failure-neighbor",
+        "ok": false,
+        "ms": 48.30150299996603,
+        "error": {
+          "name": "DaytonaConflictError",
+          "status": 409,
+          "exitCode": null,
+          "message": "Sandbox state change in progress"
+        }
+      },
+      {
+        "sample": "warm",
+        "ok": false,
+        "ms": 40.935518000042066,
+        "error": {
+          "name": "DaytonaConflictError",
+          "status": 409,
+          "exitCode": null,
+          "message": "Sandbox state change in progress"
+        }
+      },
+      {
+        "sample": "serial-2",
+        "ok": false,
+        "ms": 49.54539000004297,
+        "error": {
+          "name": "DaytonaConflictError",
+          "status": 409,
+          "exitCode": null,
+          "message": "Sandbox state change in progress"
+        }
+      },
+      {
+        "sample": "failure-victim",
+        "ok": false,
+        "ms": 42.615107999998145,
+        "error": {
+          "name": "DaytonaConflictError",
+          "status": 409,
+          "exitCode": null,
+          "message": "Sandbox state change in progress"
+        }
+      },
+      {
+        "sample": "failure-neighbor",
+        "ok": false,
+        "ms": 55.035782999999356,
+        "error": {
+          "name": "DaytonaConflictError",
+          "status": 409,
+          "exitCode": null,
+          "message": "Sandbox state change in progress"
+        }
+      },
+      {
+        "sample": "warm",
+        "ok": false,
+        "ms": 44.44554699998116,
+        "error": {
+          "name": "DaytonaConflictError",
+          "status": 409,
+          "exitCode": null,
+          "message": "Sandbox state change in progress"
+        }
+      },
+      {
+        "sample": "serial-2",
+        "ok": false,
+        "ms": 36.18753599998308,
+        "error": {
+          "name": "DaytonaConflictError",
+          "status": 409,
+          "exitCode": null,
+          "message": "Sandbox state change in progress"
+        }
+      },
+      {
+        "sample": "failure-victim",
+        "ok": false,
+        "ms": 45.201058999984525,
+        "error": {
+          "name": "DaytonaConflictError",
+          "status": 409,
+          "exitCode": null,
+          "message": "Sandbox state change in progress"
+        }
+      },
+      {
+        "sample": "failure-neighbor",
+        "ok": false,
+        "ms": 36.323426999966614,
+        "error": {
+          "name": "DaytonaConflictError",
+          "status": 409,
+          "exitCode": null,
+          "message": "Sandbox state change in progress"
+        }
+      },
+      {
+        "sample": "warm",
+        "ok": false,
+        "ms": 46.83734900003765,
+        "error": {
+          "name": "DaytonaConflictError",
+          "status": 409,
+          "exitCode": null,
+          "message": "Sandbox state change in progress"
+        }
+      },
+      {
+        "sample": "serial-2",
+        "ok": false,
+        "ms": 42.72527599998284,
+        "error": {
+          "name": "DaytonaConflictError",
+          "status": 409,
+          "exitCode": null,
+          "message": "Sandbox state change in progress"
+        }
+      },
+      {
+        "sample": "failure-victim",
+        "ok": false,
+        "ms": 64.41734099999303,
+        "error": {
+          "name": "DaytonaConflictError",
+          "status": 409,
+          "exitCode": null,
+          "message": "Sandbox state change in progress"
+        }
+      },
+      {
+        "sample": "failure-neighbor",
+        "ok": false,
+        "ms": 58.62748600001214,
+        "error": {
+          "name": "DaytonaConflictError",
+          "status": 409,
+          "exitCode": null,
+          "message": "Sandbox state change in progress"
+        }
+      },
+      {
+        "sample": "warm",
+        "ok": false,
+        "ms": 52.6439459999674,
+        "error": {
+          "name": "DaytonaConflictError",
+          "status": 409,
+          "exitCode": null,
+          "message": "Sandbox state change in progress"
+        }
+      },
+      {
+        "sample": "serial-2",
+        "ok": false,
+        "ms": 42.96309500001371,
+        "error": {
+          "name": "DaytonaConflictError",
+          "status": 409,
+          "exitCode": null,
+          "message": "Sandbox state change in progress"
+        }
+      },
+      {
+        "sample": "failure-victim",
+        "ok": false,
+        "ms": 42.39634199999273,
+        "error": {
+          "name": "DaytonaConflictError",
+          "status": 409,
+          "exitCode": null,
+          "message": "Sandbox state change in progress"
+        }
+      },
+      {
+        "sample": "failure-neighbor",
+        "ok": false,
+        "ms": 35.27721199998632,
+        "error": {
+          "name": "DaytonaConflictError",
+          "status": 409,
+          "exitCode": null,
+          "message": "Sandbox state change in progress"
+        }
+      },
+      {
+        "sample": "warm",
+        "ok": false,
+        "ms": 41.36622999998508,
+        "error": {
+          "name": "DaytonaConflictError",
+          "status": 409,
+          "exitCode": null,
+          "message": "Sandbox state change in progress"
+        }
+      },
+      {
+        "sample": "serial-2",
+        "ok": false,
+        "ms": 43.469204999972135,
+        "error": {
+          "name": "DaytonaConflictError",
+          "status": 409,
+          "exitCode": null,
+          "message": "Sandbox state change in progress"
+        }
+      }
+    ],
+    "sweeps": [
+      {
+        "at": "2026-12-08T08:24:52.131Z",
+        "count": 11
+      },
+      {
+        "at": "2026-12-08T08:24:57.637Z",
+        "count": 4
+      },
+      {
+        "at": "2026-12-08T08:25:02.980Z",
+        "count": 4
+      },
+      {
+        "at": "2026-12-08T08:25:08.220Z",
+        "count": 4
+      },
+      {
+        "at": "2026-12-08T08:25:13.450Z",
+        "count": 4
+      },
+      {
+        "at": "2026-12-08T08:25:18.659Z",
+        "count": 4
+      },
+      {
+        "at": "2026-12-08T08:25:24.069Z",
+        "count": 4
+      },
+      {
+        "at": "2026-12-08T08:25:29.744Z",
+        "count": 4
+      },
+      {
+        "at": "2026-12-08T08:25:34.988Z",
+        "count": 4
+      },
+      {
+        "at": "2026-12-08T08:25:40.235Z",
+        "count": 4
+      },
+      {
+        "at": "2026-12-08T08:25:45.482Z",
+        "count": 4
+      },
+      {
+        "at": "2026-12-08T08:25:50.776Z",
+        "count": 4
+      }
+    ],
+    "snapshot": {
+      "ok": true,
+      "ms": 79.15731099998811
+    },
+    "verified": false,
+    "accountList": {
+      "count": 5,
+      "states": {
+        "destroying": 3,
+        "snapshotting": 1,
+        "archived": 1
+      }
+    }
+  },
+  "lifetimes": [
+    {
+      "sample": "burst-1",
+      "createdAt": "2026-12-08T08:19:12.474Z",
+      "hold": false,
+      "deletedAt": "2026-12-08T08:19:13.633Z"
+    },
+    {
+      "sample": "serial-1",
+      "createdAt": "2026-12-08T08:19:13.715Z",
+      "hold": false,
+      "deletedAt": "2026-12-08T08:19:14.536Z"
+    },
+    {
+      "sample": "serial-2",
+      "createdAt": "2026-12-08T08:19:14.610Z",
+      "hold": false,
+      "deletedAt": null
+    },
+    {
+      "sample": "serial-3",
+      "createdAt": "2026-12-08T08:20:14.849Z",
+      "hold": false,
+      "deletedAt": "2026-12-08T08:20:15.804Z"
+    },
+    {
+      "sample": "warm",
+      "createdAt": "2026-12-08T08:20:15.870Z",
+      "hold": false,
+      "deletedAt": null
+    },
+    {
+      "sample": "failure-victim",
+      "createdAt": "2026-12-08T08:22:04.437Z",
+      "hold": false,
+      "deletedAt": null
+    },
+    {
+      "sample": "failure-neighbor",
+      "createdAt": "2026-12-08T08:22:04.513Z",
+      "hold": false,
+      "deletedAt": null
+    },
+    {
+      "sample": "hold-6",
+      "createdAt": "2026-12-08T08:24:14.035Z",
+      "hold": true,
+      "deletedAt": "2026-12-08T08:24:51.959Z"
+    },
+    {
+      "sample": "hold-4",
+      "createdAt": "2026-12-08T08:24:14.043Z",
+      "hold": true,
+      "deletedAt": "2026-12-08T08:24:51.958Z"
+    },
+    {
+      "sample": "hold-2",
+      "createdAt": "2026-12-08T08:24:14.195Z",
+      "hold": true,
+      "deletedAt": "2026-12-08T08:24:51.877Z"
+    },
+    {
+      "sample": "hold-8",
+      "createdAt": "2026-12-08T08:24:14.224Z",
+      "hold": true,
+      "deletedAt": "2026-12-08T08:24:51.393Z"
+    },
+    {
+      "sample": "hold-10",
+      "createdAt": "2026-12-08T08:24:14.286Z",
+      "hold": true,
+      "deletedAt": "2026-12-08T08:24:51.379Z"
+    },
+    {
+      "sample": "hold-5",
+      "createdAt": "2026-12-08T08:24:14.295Z",
+      "hold": true,
+      "deletedAt": "2026-12-08T08:24:51.380Z"
+    },
+    {
+      "sample": "hold-7",
+      "createdAt": "2026-12-08T08:24:14.706Z",
+      "hold": true,
+      "deletedAt": "2026-12-08T08:24:51.464Z"
+    }
+  ],
+  "beforeAccountList": {
+    "count": 2,
+    "states": {
+      "started": 1,
+      "archived": 1
+    }
+  },
+  "burst": [
+    {
+      "sample": "burst-1",
+      "ok": true,
+      "createMs": 77.40762199999995,
+      "ttiMs": 186.47075500000005,
+      "node": "v24.22.1"
+    },
+    {
+      "sample": "burst-2",
+      "ok": false,
+      "elapsedMs": 60.30570799999998,
+      "error": {
+        "name": "DaytonaValidationError",
+        "status": 400,
+        "exitCode": null,
+        "message": "Total memory limit exceeded. Maximum allowed: 10GiB."
+      }
+    }
+  ],
+  "serial": [
+    {
+      "sample": "serial-1",
+      "ok": true,
+      "createMs": 81.42039999999997,
+      "ttiMs": 152.7550000000001,
+      "node": "v24.22.1"
+    },
+    {
+      "sample": "serial-2",
+      "ok": true,
+      "createMs": 73.96365699999978,
+      "ttiMs": 195.38956999999982,
+      "node": "v24.22.1"
+    },
+    {
+      "sample": "serial-3",
+      "ok": true,
+      "createMs": 88.48700699999608,
+      "ttiMs": 201.97630899999785,
+      "node": "v24.22.1"
+    }
+  ],
+  "sizing": {
+    "vcpu": 2,
+    "memoryMiB": 4096,
+    "diskGiB": 8,
+    "sandboxClass": "container",
+    "region": "us",
+    "idleMinutes": 15,
+    "idlePauseMinutes": 0,
+    "autoDeleteMinutes": 10,
+    "state": "started"
+  },
+  "warmup": {
+    "output": "v24.22.1",
+    "exitCode": 0
+  },
+  "exec": [
+    {
+      "ok": true,
+      "ms": 31.72490800000378,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 25.46276599999692,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 34.99166100000002,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 27.819609999998647,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 29.56114499999967,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 31.97410800000216,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 23.608573999998043,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 31.33777099999861,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 33.365029000000504,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 25.704612999994424,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 33.75508400000399,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 34.723152999999,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 30.294365000001562,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 31.68108000000211,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 30.245676999998977,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 31.79779299999791,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 30.475021000005654,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 26.254026999995403,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 25.867253000003984,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 29.898020000000542,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 28.739281000001938,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 30.333975000001374,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 25.226792000001296,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 33.943587999994634,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 29.903489999996964,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 31.834342000001925,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 37.38066499999695,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 31.1836270000058,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 29.45485500000359,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 27.479363999998895,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 24.254675999996834,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 32.982324000004155,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 29.698428000003332,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 28.08972100000392,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 27.233749999999418,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 32.24380999999994,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 33.95514700000058,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 35.20049499999732,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 34.93946699999651,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 30.065348000003723,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 25.305396000003384,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 30.185017000003427,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 34.139210000001185,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 29.70103399999789,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 32.73957700000028,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 29.326606000002357,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 29.20111899999756,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 32.76022199999716,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 31.608870999996725,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 30.206309000001056,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 30.3127039999963,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 33.610123999998905,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 32.81180400001176,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 30.090471999996225,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 31.295227000009618,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 35.12043700000504,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 35.76694899999711,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 33.14973399999144,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 33.37654300000577,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 32.995077999992645,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 33.80499200000486,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 31.473425000003772,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 31.7064420000097,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 28.568295000004582,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 29.582049999997253,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 29.975187999996706,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 30.293099000002258,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 31.542284000010113,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 31.252167999991798,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 29.518777999997837,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 31.173586999997497,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 31.647629999992205,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 28.42241899999499,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 28.81540999999561,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 29.45207900000969,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 30.28386799999862,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 32.00259400000505,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 29.989397999990615,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 30.63307799999893,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 29.09995099999651,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 29.065990999995847,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 27.520252000002074,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 27.654439000005368,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 26.768712000004598,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 28.611170000003767,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 32.80192199999874,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 30.81384600000456,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 29.735423999998602,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 31.809164999998757,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 31.55886200000532,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 29.10204500000691,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 28.149821999992128,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 30.157472000006237,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 30.08489300000656,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 28.23649799999839,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 30.794032999998308,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 30.09923200000776,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 29.006872999991174,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 31.54804699998931,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 32.87863199999265,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 29.64331200000015,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 32.21698800000013,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 31.090460999999777,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 29.414319999996223,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 32.037049000005936,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 30.763083999991068,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 31.01124500000151,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 32.51407800000743,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 30.76315600000089,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 33.16645000000426,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 34.082173999995575,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 30.438552000006894,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 31.387526999998954,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 33.30238500000269,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 30.08058300000266,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 30.14012900000671,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 28.62754899999709,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 36.33390199999849,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 28.748466000004555,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 30.197309000010137,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 35.23086999999941,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 28.504463000004762,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 31.481719000003068,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 34.19834200000332,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 27.93597900000168,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 28.981045000007725,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 30.644982999991043,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 30.597211000000243,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 27.12343900000269,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 30.007987000004505,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 34.1880300000048,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 30.116993000003276,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 28.97665500000585,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 30.951324000008754,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 27.611730000004172,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 31.20467500000086,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 27.875668000007863,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 31.923296000008122,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 27.41429299999436,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 31.08628000000317,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 29.309184999990975,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 27.431834999995772,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 29.382878999997047,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 26.8337509999983,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 28.47219600000244,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 31.995662000001175,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 30.214090000008582,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 29.036495000007562,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 29.167261000009603,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 30.041185999987647,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 27.066791999997804,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 34.20467099999951,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 31.557367999994312,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 30.352843000000576,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 30.605435000004945,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 31.30425099999411,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 30.34549700000207,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 31.793392999999924,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 31.29410199999984,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 30.710076000003028,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 31.29672099999152,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 30.211263000004692,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 31.598809000002802,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 31.673230999993393,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 32.4293650000036,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 30.087308999995003,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 28.81780200000503,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 31.75120899999456,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 31.368195999995805,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 34.46006899999338,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 32.28489100000297,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 33.06483700001263,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 32.23876399999426,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 32.74162700001034,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 30.533358999993652,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 31.839317000005394,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 31.9435039999953,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 32.51521300000604,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 33.883729999986826,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 34.66218200000003,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 29.844264999992447,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 27.862275000006775,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 33.046475000010105,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 35.522074000007706,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 32.66168999999354,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 32.10347999999067,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 30.579830999995465,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 30.827464999994845,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 32.72551200000453,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 32.45004799999879,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 31.87455599999521,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 32.02572099999816,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 30.40179000000353,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 30.314341000004788,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 29.018249999993714,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 31.81015099999786,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 31.01172399999632,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 32.65691099999822,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 32.940337000007275,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    {
+      "ok": true,
+      "ms": 24.958805999995093,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    }
+  ],
+  "files": [
+    {
+      "mib": 1,
+      "sha256": "153c41d501b48bdfbd4e1ed2da3045b07c22fb4062be700919a05ef8fb8622d9",
+      "bytesRead": 1048576,
+      "writeMs": 101.56665399999474,
+      "readMs": 115.03134300000966,
+      "ms": 216.5979970000044,
+      "ok": true
+    },
+    {
+      "mib": 50,
+      "sha256": "8ca1a2ccd85b5613f02bacaa1340c6add409252bca204e9e55fc8f56e142c9a9",
+      "bytesRead": 52428800,
+      "writeMs": 437.66326699999627,
+      "readMs": 333.2985889999982,
+      "ms": 770.9618559999944,
+      "ok": true
+    }
+  ],
+  "lifecycle": {
+    "pause": {
+      "ok": false,
+      "ms": 54.95801199998823,
+      "error": {
+        "name": "DaytonaUnprocessableEntityError",
+        "status": 422,
+        "exitCode": null,
+        "message": "Pausing is not supported for this sandbox"
+      }
+    },
+    "stop": {
+      "ok": true,
+      "ms": 10954.146080999999
+    },
+    "snapshot": {
+      "ok": false,
+      "ms": 90030.585454,
+      "error": {
+        "name": "DaytonaTimeoutError",
+        "status": null,
+        "exitCode": null,
+        "message": "Sandbox snapshot did not complete within the timeout period"
+      }
+    },
+    "restart": {
+      "ok": false,
+      "ms": 38.55474900000263,
+      "error": {
+        "name": "DaytonaConflictError",
+        "status": 409,
+        "exitCode": null,
+        "message": "Sandbox state change in progress"
+      }
+    }
+  },
+  "failureProbe": {
+    "baseline": [
+      {
+        "ok": true,
+        "ms": 139.15603300000657,
+        "value": {
+          "output": "",
+          "exitCode": 0
+        }
+      },
+      {
+        "ok": true,
+        "ms": 89.22783200000413,
+        "value": {
+          "output": "",
+          "exitCode": 0
+        }
+      },
+      {
+        "ok": true,
+        "ms": 94.42880999998306,
+        "value": {
+          "output": "",
+          "exitCode": 0
+        }
+      },
+      {
+        "ok": true,
+        "ms": 100.40042800002266,
+        "value": {
+          "output": "",
+          "exitCode": 0
+        }
+      },
+      {
+        "ok": true,
+        "ms": 81.61217599999509,
+        "value": {
+          "output": "",
+          "exitCode": 0
+        }
+      },
+      {
+        "ok": true,
+        "ms": 87.88283000001684,
+        "value": {
+          "output": "",
+          "exitCode": 0
+        }
+      },
+      {
+        "ok": true,
+        "ms": 80.52458900000784,
+        "value": {
+          "output": "",
+          "exitCode": 0
+        }
+      },
+      {
+        "ok": true,
+        "ms": 83.28852500001085,
+        "value": {
+          "output": "",
+          "exitCode": 0
+        }
+      },
+      {
+        "ok": true,
+        "ms": 95.44330100002117,
+        "value": {
+          "output": "",
+          "exitCode": 0
+        }
+      },
+      {
+        "ok": true,
+        "ms": 90.85508700000355,
+        "value": {
+          "output": "",
+          "exitCode": 0
+        }
+      },
+      {
+        "ok": true,
+        "ms": 91.20850000000792,
+        "value": {
+          "output": "",
+          "exitCode": 0
+        }
+      },
+      {
+        "ok": true,
+        "ms": 91.59700799998245,
+        "value": {
+          "output": "",
+          "exitCode": 0
+        }
+      },
+      {
+        "ok": true,
+        "ms": 96.78712500000256,
+        "value": {
+          "output": "",
+          "exitCode": 0
+        }
+      },
+      {
+        "ok": true,
+        "ms": 82.72799800001667,
+        "value": {
+          "output": "",
+          "exitCode": 0
+        }
+      },
+      {
+        "ok": true,
+        "ms": 88.02999400001136,
+        "value": {
+          "output": "",
+          "exitCode": 0
+        }
+      }
+    ],
+    "tests": [
+      {
+        "name": "memory-limit",
+        "victim": {
+          "ok": false,
+          "ms": 2115.3841759999923,
+          "error": {
+            "name": "Error",
+            "status": null,
+            "exitCode": 1,
+            "message": "Command exited with status 1",
+            "stderr": "Traceback (most recent call last):\n  File \"<string>\", line 1, in <module>\n    bytearray(256 * 1024 * 1024)\n    ~~~~~~~~~^^^^^^^^^^^^^^^^^^^\nMemoryError\n"
+          }
+        },
+        "neighbor": [
+          {
+            "ok": true,
+            "ms": 116.91704699999536,
+            "value": {
+              "output": "",
+              "exitCode": 0
+            }
+          },
+          {
+            "ok": true,
+            "ms": 80.90048599999864,
+            "value": {
+              "output": "",
+              "exitCode": 0
+            }
+          },
+          {
+            "ok": true,
+            "ms": 85.33169499997166,
+            "value": {
+              "output": "",
+              "exitCode": 0
+            }
+          },
+          {
+            "ok": true,
+            "ms": 99.83385399999679,
+            "value": {
+              "output": "",
+              "exitCode": 0
+            }
+          },
+          {
+            "ok": true,
+            "ms": 81.50282900000457,
+            "value": {
+              "output": "",
+              "exitCode": 0
+            }
+          },
+          {
+            "ok": true,
+            "ms": 81.1972020000103,
+            "value": {
+              "output": "",
+              "exitCode": 0
+            }
+          },
+          {
+            "ok": true,
+            "ms": 81.47973799999454,
+            "value": {
+              "output": "",
+              "exitCode": 0
+            }
+          },
+          {
+            "ok": true,
+            "ms": 87.83746700000484,
+            "value": {
+              "output": "",
+              "exitCode": 0
+            }
+          },
+          {
+            "ok": true,
+            "ms": 84.90247099997941,
+            "value": {
+              "output": "",
+              "exitCode": 0
+            }
+          },
+          {
+            "ok": true,
+            "ms": 78.73058500001207,
+            "value": {
+              "output": "",
+              "exitCode": 0
+            }
+          },
+          {
+            "ok": true,
+            "ms": 84.95653799999855,
+            "value": {
+              "output": "",
+              "exitCode": 0
+            }
+          },
+          {
+            "ok": true,
+            "ms": 96.46396699998877,
+            "value": {
+              "output": "",
+              "exitCode": 0
+            }
+          },
+          {
+            "ok": true,
+            "ms": 94.55360300000757,
+            "value": {
+              "output": "",
+              "exitCode": 0
+            }
+          },
+          {
+            "ok": true,
+            "ms": 91.18164700001944,
+            "value": {
+              "output": "",
+              "exitCode": 0
+            }
+          },
+          {
+            "ok": true,
+            "ms": 92.2101370000164,
+            "value": {
+              "output": "",
+              "exitCode": 0
+            }
+          }
+        ],
+        "victimAfter": {
+          "ok": true,
+          "ms": 29.783976000006078,
+          "value": {
+            "output": "",
+            "exitCode": 0
+          }
+        }
+      },
+      {
+        "name": "process-batch",
+        "victim": {
+          "ok": true,
+          "ms": 2069.873657999997,
+          "value": {
+            "output": "",
+            "exitCode": 0
+          }
+        },
+        "neighbor": [
+          {
+            "ok": true,
+            "ms": 85.66467100000591,
+            "value": {
+              "output": "",
+              "exitCode": 0
+            }
+          },
+          {
+            "ok": true,
+            "ms": 84.85679399999208,
+            "value": {
+              "output": "",
+              "exitCode": 0
+            }
+          },
+          {
+            "ok": true,
+            "ms": 83.6050090000208,
+            "value": {
+              "output": "",
+              "exitCode": 0
+            }
+          },
+          {
+            "ok": true,
+            "ms": 81.15781900001457,
+            "value": {
+              "output": "",
+              "exitCode": 0
+            }
+          },
+          {
+            "ok": true,
+            "ms": 79.29250499999034,
+            "value": {
+              "output": "",
+              "exitCode": 0
+            }
+          },
+          {
+            "ok": true,
+            "ms": 84.26396700000623,
+            "value": {
+              "output": "",
+              "exitCode": 0
+            }
+          },
+          {
+            "ok": true,
+            "ms": 84.16477800000575,
+            "value": {
+              "output": "",
+              "exitCode": 0
+            }
+          },
+          {
+            "ok": true,
+            "ms": 92.915456000017,
+            "value": {
+              "output": "",
+              "exitCode": 0
+            }
+          },
+          {
+            "ok": true,
+            "ms": 87.86123700000462,
+            "value": {
+              "output": "",
+              "exitCode": 0
+            }
+          },
+          {
+            "ok": true,
+            "ms": 88.11993300000904,
+            "value": {
+              "output": "",
+              "exitCode": 0
+            }
+          },
+          {
+            "ok": true,
+            "ms": 80.1651370000036,
+            "value": {
+              "output": "",
+              "exitCode": 0
+            }
+          },
+          {
+            "ok": true,
+            "ms": 90.46487100000377,
+            "value": {
+              "output": "",
+              "exitCode": 0
+            }
+          },
+          {
+            "ok": true,
+            "ms": 81.65959699999075,
+            "value": {
+              "output": "",
+              "exitCode": 0
+            }
+          },
+          {
+            "ok": true,
+            "ms": 89.11345600002096,
+            "value": {
+              "output": "",
+              "exitCode": 0
+            }
+          },
+          {
+            "ok": true,
+            "ms": 80.60543999998481,
+            "value": {
+              "output": "",
+              "exitCode": 0
+            }
+          }
+        ],
+        "victimAfter": {
+          "ok": true,
+          "ms": 33.85801200001151,
+          "value": {
+            "output": "",
+            "exitCode": 0
+          }
+        }
+      }
+    ]
+  },
+  "sustained": {
+    "admissions": [
+      {
+        "sample": "hold-1",
+        "ok": false,
+        "elapsedMs": 69.80643900000723,
+        "error": {
+          "name": "DaytonaValidationError",
+          "status": 400,
+          "exitCode": null,
+          "message": "Total disk limit exceeded. Maximum allowed: 30GiB."
+        }
+      },
+      {
+        "sample": "hold-2",
+        "ok": true,
+        "createMs": 1034.160511999973,
+        "ttiMs": 1097.9182719999808,
+        "node": "v24.22.1"
+      },
+      {
+        "sample": "hold-3",
+        "ok": false,
+        "elapsedMs": 70.0708979999763,
+        "error": {
+          "name": "DaytonaValidationError",
+          "status": 400,
+          "exitCode": null,
+          "message": "Total disk limit exceeded. Maximum allowed: 30GiB."
+        }
+      },
+      {
+        "sample": "hold-4",
+        "ok": true,
+        "createMs": 881.4636910000117,
+        "ttiMs": 990.4436459999997,
+        "node": "v24.22.1"
+      },
+      {
+        "sample": "hold-5",
+        "ok": true,
+        "createMs": 1134.175430000003,
+        "ttiMs": 1237.7543219999643,
+        "node": "v24.22.1"
+      },
+      {
+        "sample": "hold-6",
+        "ok": true,
+        "createMs": 873.6712129999651,
+        "ttiMs": 985.8066539999563,
+        "node": "v24.22.1"
+      },
+      {
+        "sample": "hold-7",
+        "ok": true,
+        "createMs": 1545.3351970000076,
+        "ttiMs": 1601.930119000026,
+        "node": "v24.22.1"
+      },
+      {
+        "sample": "hold-8",
+        "ok": true,
+        "createMs": 1063.2579159999732,
+        "ttiMs": 1136.152745999978,
+        "node": "v24.22.1"
+      },
+      {
+        "sample": "hold-9",
+        "ok": false,
+        "elapsedMs": 67.90535100002307,
+        "error": {
+          "name": "DaytonaValidationError",
+          "status": 400,
+          "exitCode": null,
+          "message": "Total disk limit exceeded. Maximum allowed: 30GiB."
+        }
+      },
+      {
+        "sample": "hold-10",
+        "ok": true,
+        "createMs": 1125.1523779999698,
+        "ttiMs": 1208.1088630000013,
+        "node": "v24.22.1"
+      }
+    ],
+    "workers": [
+      {
+        "sample": "hold-2",
+        "setup": {
+          "npm": {
+            "ok": true,
+            "ms": 43.86638500000117,
+            "value": {
+              "output": "",
+              "exitCode": 0
+            }
+          },
+          "fixture": {
+            "ok": true,
+            "ms": 561.1477330000489,
+            "value": {
+              "output": "density-fixture-1.0.0.tgz",
+              "exitCode": 0
+            }
+          }
+        },
+        "cycles": [
+          {
+            "atMs": 1,
+            "phases": [
+              {
+                "phase": "cpu",
+                "ok": true,
+                "ms": 3419.799014999997,
+                "value": {
+                  "output": "",
+                  "exitCode": 0
+                }
+              },
+              {
+                "phase": "npm",
+                "ok": true,
+                "ms": 680.7364439999801,
+                "value": {
+                  "output": "",
+                  "exitCode": 0
+                }
+              },
+              {
+                "phase": "exec",
+                "ok": true,
+                "ms": 30.98427499999525,
+                "value": {
+                  "output": "",
+                  "exitCode": 0
+                }
+              }
+            ]
+          },
+          {
+            "atMs": 5004,
+            "phases": [
+              {
+                "phase": "cpu",
+                "ok": true,
+                "ms": 3303.553194999986,
+                "value": {
+                  "output": "",
+                  "exitCode": 0
+                }
+              },
+              {
+                "phase": "npm",
+                "ok": true,
+                "ms": 752.7413109999616,
+                "value": {
+                  "output": "",
+                  "exitCode": 0
+                }
+              },
+              {
+                "phase": "exec",
+                "ok": true,
+                "ms": 32.532464000047185,
+                "value": {
+                  "output": "",
+                  "exitCode": 0
+                }
+              }
+            ]
+          },
+          {
+            "atMs": 10004,
+            "phases": [
+              {
+                "phase": "cpu",
+                "ok": true,
+                "ms": 3320.899918000039,
+                "value": {
+                  "output": "",
+                  "exitCode": 0
+                }
+              },
+              {
+                "phase": "npm",
+                "ok": true,
+                "ms": 736.4425269999774,
+                "value": {
+                  "output": "",
+                  "exitCode": 0
+                }
+              },
+              {
+                "phase": "exec",
+                "ok": true,
+                "ms": 33.80956700001843,
+                "value": {
+                  "output": "",
+                  "exitCode": 0
+                }
+              }
+            ]
+          },
+          {
+            "atMs": 15005,
+            "phases": [
+              {
+                "phase": "cpu",
+                "ok": true,
+                "ms": 3519.106216000044,
+                "value": {
+                  "output": "",
+                  "exitCode": 0
+                }
+              },
+              {
+                "phase": "npm",
+                "ok": true,
+                "ms": 633.8363410000456,
+                "value": {
+                  "output": "",
+                  "exitCode": 0
+                }
+              },
+              {
+                "phase": "exec",
+                "ok": true,
+                "ms": 28.47655100002885,
+                "value": {
+                  "output": "",
+                  "exitCode": 0
+                }
+              }
+            ]
+          },
+          {
+            "atMs": 20006,
+            "phases": [
+              {
+                "phase": "cpu",
+                "ok": true,
+                "ms": 3535.851339999994,
+                "value": {
+                  "output": "",
+                  "exitCode": 0
+                }
+              },
+              {
+                "phase": "npm",
+                "ok": true,
+                "ms": 644.506183999998,
+                "value": {
+                  "output": "",
+                  "exitCode": 0
+                }
+              },
+              {
+                "phase": "exec",
+                "ok": true,
+                "ms": 31.85146099998383,
+                "value": {
+                  "output": "",
+                  "exitCode": 0
+                }
+              }
+            ]
+          },
+          {
+            "atMs": 25007,
+            "phases": [
+              {
+                "phase": "cpu",
+                "ok": true,
+                "ms": 3687.0220189999673,
+                "value": {
+                  "output": "",
+                  "exitCode": 0
+                }
+              },
+              {
+                "phase": "npm",
+                "ok": true,
+                "ms": 696.791670000006,
+                "value": {
+                  "output": "",
+                  "exitCode": 0
+                }
+              },
+              {
+                "phase": "exec",
+                "ok": true,
+                "ms": 31.480531999957748,
+                "value": {
+                  "output": "",
+                  "exitCode": 0
+                }
+              }
+            ]
+          },
+          {
+            "atMs": 30007,
+            "phases": [
+              {
+                "phase": "cpu",
+                "ok": true,
+                "ms": 3989.5485610000324,
+                "value": {
+                  "output": "",
+                  "exitCode": 0
+                }
+              },
+              {
+                "phase": "npm",
+                "ok": true,
+                "ms": 690.4658659999841,
+                "value": {
+                  "output": "",
+                  "exitCode": 0
+                }
+              },
+              {
+                "phase": "exec",
+                "ok": true,
+                "ms": 32.23557700001402,
+                "value": {
+                  "output": "",
+                  "exitCode": 0
+                }
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "sample": "hold-4",
+        "setup": {
+          "npm": {
+            "ok": true,
+            "ms": 57.954547000001185,
+            "value": {
+              "output": "",
+              "exitCode": 0
+            }
+          },
+          "fixture": {
+            "ok": true,
+            "ms": 523.3361070000101,
+            "value": {
+              "output": "density-fixture-1.0.0.tgz",
+              "exitCode": 0
+            }
+          }
+        },
+        "cycles": [
+          {
+            "atMs": 1,
+            "phases": [
+              {
+                "phase": "cpu",
+                "ok": true,
+                "ms": 3130.633990000002,
+                "value": {
+                  "output": "",
+                  "exitCode": 0
+                }
+              },
+              {
+                "phase": "npm",
+                "ok": true,
+                "ms": 663.131728999957,
+                "value": {
+                  "output": "",
+                  "exitCode": 0
+                }
+              },
+              {
+                "phase": "exec",
+                "ok": true,
+                "ms": 42.44444900000235,
+                "value": {
+                  "output": "",
+                  "exitCode": 0
+                }
+              }
+            ]
+          },
+          {
+            "atMs": 5003,
+            "phases": [
+              {
+                "phase": "cpu",
+                "ok": true,
+                "ms": 3095.618426000001,
+                "value": {
+                  "output": "",
+                  "exitCode": 0
+                }
+              },
+              {
+                "phase": "npm",
+                "ok": true,
+                "ms": 678.857296000002,
+                "value": {
+                  "output": "",
+                  "exitCode": 0
+                }
+              },
+              {
+                "phase": "exec",
+                "ok": true,
+                "ms": 74.63907299999846,
+                "value": {
+                  "output": "",
+                  "exitCode": 0
+                }
+              }
+            ]
+          },
+          {
+            "atMs": 10003,
+            "phases": [
+              {
+                "phase": "cpu",
+                "ok": true,
+                "ms": 3097.3035229999805,
+                "value": {
+                  "output": "",
+                  "exitCode": 0
+                }
+              },
+              {
+                "phase": "npm",
+                "ok": true,
+                "ms": 618.637275999994,
+                "value": {
+                  "output": "",
+                  "exitCode": 0
+                }
+              },
+              {
+                "phase": "exec",
+                "ok": true,
+                "ms": 42.26770600001328,
+                "value": {
+                  "output": "",
+                  "exitCode": 0
+                }
+              }
+            ]
+          },
+          {
+            "atMs": 15004,
+            "phases": [
+              {
+                "phase": "cpu",
+                "ok": true,
+                "ms": 3124.537567000021,
+                "value": {
+                  "output": "",
+                  "exitCode": 0
+                }
+              },
+              {
+                "phase": "npm",
+                "ok": true,
+                "ms": 583.1969009999884,
+                "value": {
+                  "output": "",
+                  "exitCode": 0
+                }
+              },
+              {
+                "phase": "exec",
+                "ok": true,
+                "ms": 44.188444999977946,
+                "value": {
+                  "output": "",
+                  "exitCode": 0
+                }
+              }
+            ]
+          },
+          {
+            "atMs": 20005,
+            "phases": [
+              {
+                "phase": "cpu",
+                "ok": true,
+                "ms": 3136.4192550000153,
+                "value": {
+                  "output": "",
+                  "exitCode": 0
+                }
+              },
+              {
+                "phase": "npm",
+                "ok": true,
+                "ms": 569.3041070000036,
+                "value": {
+                  "output": "",
+                  "exitCode": 0
+                }
+              },
+              {
+                "phase": "exec",
+                "ok": true,
+                "ms": 42.07208900002297,
+                "value": {
+                  "output": "",
+                  "exitCode": 0
+                }
+              }
+            ]
+          },
+          {
+            "atMs": 25005,
+            "phases": [
+              {
+                "phase": "cpu",
+                "ok": true,
+                "ms": 3092.952718000044,
+                "value": {
+                  "output": "",
+                  "exitCode": 0
+                }
+              },
+              {
+                "phase": "npm",
+                "ok": true,
+                "ms": 606.7078529999708,
+                "value": {
+                  "output": "",
+                  "exitCode": 0
+                }
+              },
+              {
+                "phase": "exec",
+                "ok": true,
+                "ms": 47.50698400003603,
+                "value": {
+                  "output": "",
+                  "exitCode": 0
+                }
+              }
+            ]
+          },
+          {
+            "atMs": 30004,
+            "phases": [
+              {
+                "phase": "cpu",
+                "ok": true,
+                "ms": 3086.750217999972,
+                "value": {
+                  "output": "",
+                  "exitCode": 0
+                }
+              },
+              {
+                "phase": "npm",
+                "ok": true,
+                "ms": 596.9377629999653,
+                "value": {
+                  "output": "",
+                  "exitCode": 0
+                }
+              },
+              {
+                "phase": "exec",
+                "ok": true,
+                "ms": 46.84194800001569,
+                "value": {
+                  "output": "",
+                  "exitCode": 0
+                }
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "sample": "hold-5",
+        "setup": {
+          "npm": {
+            "ok": true,
+            "ms": 57.24878999998327,
+            "value": {
+              "output": "",
+              "exitCode": 0
+            }
+          },
+          "fixture": {
+            "ok": true,
+            "ms": 509.42886000004364,
+            "value": {
+              "output": "density-fixture-1.0.0.tgz",
+              "exitCode": 0
+            }
+          }
+        },
+        "cycles": [
+          {
+            "atMs": 1,
+            "phases": [
+              {
+                "phase": "cpu",
+                "ok": true,
+                "ms": 3037.5230359999696,
+                "value": {
+                  "output": "",
+                  "exitCode": 0
+                }
+              },
+              {
+                "phase": "npm",
+                "ok": true,
+                "ms": 715.5826990000205,
+                "value": {
+                  "output": "",
+                  "exitCode": 0
+                }
+              },
+              {
+                "phase": "exec",
+                "ok": true,
+                "ms": 45.33266300003743,
+                "value": {
+                  "output": "",
+                  "exitCode": 0
+                }
+              }
+            ]
+          },
+          {
+            "atMs": 5003,
+            "phases": [
+              {
+                "phase": "cpu",
+                "ok": true,
+                "ms": 3019.665772999986,
+                "value": {
+                  "output": "",
+                  "exitCode": 0
+                }
+              },
+              {
+                "phase": "npm",
+                "ok": true,
+                "ms": 692.9775299999746,
+                "value": {
+                  "output": "",
+                  "exitCode": 0
+                }
+              },
+              {
+                "phase": "exec",
+                "ok": true,
+                "ms": 45.06290600000648,
+                "value": {
+                  "output": "",
+                  "exitCode": 0
+                }
+              }
+            ]
+          },
+          {
+            "atMs": 10002,
+            "phases": [
+              {
+                "phase": "cpu",
+                "ok": true,
+                "ms": 3049.021401999984,
+                "value": {
+                  "output": "",
+                  "exitCode": 0
+                }
+              },
+              {
+                "phase": "npm",
+                "ok": true,
+                "ms": 601.5045690000406,
+                "value": {
+                  "output": "",
+                  "exitCode": 0
+                }
+              },
+              {
+                "phase": "exec",
+                "ok": true,
+                "ms": 42.536048000038136,
+                "value": {
+                  "output": "",
+                  "exitCode": 0
+                }
+              }
+            ]
+          },
+          {
+            "atMs": 15002,
+            "phases": [
+              {
+                "phase": "cpu",
+                "ok": true,
+                "ms": 3142.644035000005,
+                "value": {
+                  "output": "",
+                  "exitCode": 0
+                }
+              },
+              {
+                "phase": "npm",
+                "ok": true,
+                "ms": 597.3110250000027,
+                "value": {
+                  "output": "",
+                  "exitCode": 0
+                }
+              },
+              {
+                "phase": "exec",
+                "ok": true,
+                "ms": 43.676877000019886,
+                "value": {
+                  "output": "",
+                  "exitCode": 0
+                }
+              }
+            ]
+          },
+          {
+            "atMs": 20003,
+            "phases": [
+              {
+                "phase": "cpu",
+                "ok": true,
+                "ms": 3066.773988000001,
+                "value": {
+                  "output": "",
+                  "exitCode": 0
+                }
+              },
+              {
+                "phase": "npm",
+                "ok": true,
+                "ms": 565.827575000003,
+                "value": {
+                  "output": "",
+                  "exitCode": 0
+                }
+              },
+              {
+                "phase": "exec",
+                "ok": true,
+                "ms": 41.662002000026405,
+                "value": {
+                  "output": "",
+                  "exitCode": 0
+                }
+              }
+            ]
+          },
+          {
+            "atMs": 25003,
+            "phases": [
+              {
+                "phase": "cpu",
+                "ok": true,
+                "ms": 3235.6484370000544,
+                "value": {
+                  "output": "",
+                  "exitCode": 0
+                }
+              },
+              {
+                "phase": "npm",
+                "ok": true,
+                "ms": 755.0210979999974,
+                "value": {
+                  "output": "",
+                  "exitCode": 0
+                }
+              },
+              {
+                "phase": "exec",
+                "ok": true,
+                "ms": 43.31016599998111,
+                "value": {
+                  "output": "",
+                  "exitCode": 0
+                }
+              }
+            ]
+          },
+          {
+            "atMs": 30004,
+            "phases": [
+              {
+                "phase": "cpu",
+                "ok": true,
+                "ms": 3164.8707489999942,
+                "value": {
+                  "output": "",
+                  "exitCode": 0
+                }
+              },
+              {
+                "phase": "npm",
+                "ok": true,
+                "ms": 1068.185894000053,
+                "value": {
+                  "output": "",
+                  "exitCode": 0
+                }
+              },
+              {
+                "phase": "exec",
+                "ok": true,
+                "ms": 43.24050099996384,
+                "value": {
+                  "output": "",
+                  "exitCode": 0
+                }
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "sample": "hold-6",
+        "setup": {
+          "npm": {
+            "ok": true,
+            "ms": 85.5676289999974,
+            "value": {
+              "output": "",
+              "exitCode": 0
+            }
+          },
+          "fixture": {
+            "ok": true,
+            "ms": 526.8187739999848,
+            "value": {
+              "output": "density-fixture-1.0.0.tgz",
+              "exitCode": 0
+            }
+          }
+        },
+        "cycles": [
+          {
+            "atMs": 1,
+            "phases": [
+              {
+                "phase": "cpu",
+                "ok": true,
+                "ms": 3081.610400000005,
+                "value": {
+                  "output": "",
+                  "exitCode": 0
+                }
+              },
+              {
+                "phase": "npm",
+                "ok": true,
+                "ms": 632.0072320000036,
+                "value": {
+                  "output": "",
+                  "exitCode": 0
+                }
+              },
+              {
+                "phase": "exec",
+                "ok": true,
+                "ms": 44.31804700003704,
+                "value": {
+                  "output": "",
+                  "exitCode": 0
+                }
+              }
+            ]
+          },
+          {
+            "atMs": 5004,
+            "phases": [
+              {
+                "phase": "cpu",
+                "ok": true,
+                "ms": 3101.8234609999927,
+                "value": {
+                  "output": "",
+                  "exitCode": 0
+                }
+              },
+              {
+                "phase": "npm",
+                "ok": true,
+                "ms": 699.3515330000082,
+                "value": {
+                  "output": "",
+                  "exitCode": 0
+                }
+              },
+              {
+                "phase": "exec",
+                "ok": true,
+                "ms": 45.12515500001609,
+                "value": {
+                  "output": "",
+                  "exitCode": 0
+                }
+              }
+            ]
+          },
+          {
+            "atMs": 10003,
+            "phases": [
+              {
+                "phase": "cpu",
+                "ok": true,
+                "ms": 3020.353847999999,
+                "value": {
+                  "output": "",
+                  "exitCode": 0
+                }
+              },
+              {
+                "phase": "npm",
+                "ok": true,
+                "ms": 655.0476110000163,
+                "value": {
+                  "output": "",
+                  "exitCode": 0
+                }
+              },
+              {
+                "phase": "exec",
+                "ok": true,
+                "ms": 44.904959000006784,
+                "value": {
+                  "output": "",
+                  "exitCode": 0
+                }
+              }
+            ]
+          },
+          {
+            "atMs": 15004,
+            "phases": [
+              {
+                "phase": "cpu",
+                "ok": true,
+                "ms": 3219.4686370000127,
+                "value": {
+                  "output": "",
+                  "exitCode": 0
+                }
+              },
+              {
+                "phase": "npm",
+                "ok": true,
+                "ms": 678.9513460000162,
+                "value": {
+                  "output": "",
+                  "exitCode": 0
+                }
+              },
+              {
+                "phase": "exec",
+                "ok": true,
+                "ms": 50.77293599996483,
+                "value": {
+                  "output": "",
+                  "exitCode": 0
+                }
+              }
+            ]
+          },
+          {
+            "atMs": 20006,
+            "phases": [
+              {
+                "phase": "cpu",
+                "ok": true,
+                "ms": 3114.619865000015,
+                "value": {
+                  "output": "",
+                  "exitCode": 0
+                }
+              },
+              {
+                "phase": "npm",
+                "ok": true,
+                "ms": 646.9829610000015,
+                "value": {
+                  "output": "",
+                  "exitCode": 0
+                }
+              },
+              {
+                "phase": "exec",
+                "ok": true,
+                "ms": 48.22667299996829,
+                "value": {
+                  "output": "",
+                  "exitCode": 0
+                }
+              }
+            ]
+          },
+          {
+            "atMs": 25006,
+            "phases": [
+              {
+                "phase": "cpu",
+                "ok": true,
+                "ms": 3078.5963440000196,
+                "value": {
+                  "output": "",
+                  "exitCode": 0
+                }
+              },
+              {
+                "phase": "npm",
+                "ok": true,
+                "ms": 610.3414770000381,
+                "value": {
+                  "output": "",
+                  "exitCode": 0
+                }
+              },
+              {
+                "phase": "exec",
+                "ok": true,
+                "ms": 45.52872100000968,
+                "value": {
+                  "output": "",
+                  "exitCode": 0
+                }
+              }
+            ]
+          },
+          {
+            "atMs": 30006,
+            "phases": [
+              {
+                "phase": "cpu",
+                "ok": true,
+                "ms": 3104.994035999989,
+                "value": {
+                  "output": "",
+                  "exitCode": 0
+                }
+              },
+              {
+                "phase": "npm",
+                "ok": true,
+                "ms": 596.7269380000071,
+                "value": {
+                  "output": "",
+                  "exitCode": 0
+                }
+              },
+              {
+                "phase": "exec",
+                "ok": true,
+                "ms": 46.71658700000262,
+                "value": {
+                  "output": "",
+                  "exitCode": 0
+                }
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "sample": "hold-7",
+        "setup": {
+          "npm": {
+            "ok": true,
+            "ms": 93.41275200003292,
+            "value": {
+              "output": "",
+              "exitCode": 0
+            }
+          },
+          "fixture": {
+            "ok": true,
+            "ms": 601.4930409999797,
+            "value": {
+              "output": "density-fixture-1.0.0.tgz",
+              "exitCode": 0
+            }
+          }
+        },
+        "cycles": [
+          {
+            "atMs": 1,
+            "phases": [
+              {
+                "phase": "cpu",
+                "ok": true,
+                "ms": 3543.721428000019,
+                "value": {
+                  "output": "",
+                  "exitCode": 0
+                }
+              },
+              {
+                "phase": "npm",
+                "ok": true,
+                "ms": 645.4893489999813,
+                "value": {
+                  "output": "",
+                  "exitCode": 0
+                }
+              },
+              {
+                "phase": "exec",
+                "ok": true,
+                "ms": 40.933099999965634,
+                "value": {
+                  "output": "",
+                  "exitCode": 0
+                }
+              }
+            ]
+          },
+          {
+            "atMs": 5004,
+            "phases": [
+              {
+                "phase": "cpu",
+                "ok": true,
+                "ms": 3890.44959699997,
+                "value": {
+                  "output": "",
+                  "exitCode": 0
+                }
+              },
+              {
+                "phase": "npm",
+                "ok": true,
+                "ms": 722.7734120000387,
+                "value": {
+                  "output": "",
+                  "exitCode": 0
+                }
+              },
+              {
+                "phase": "exec",
+                "ok": true,
+                "ms": 29.870257000031415,
+                "value": {
+                  "output": "",
+                  "exitCode": 0
+                }
+              }
+            ]
+          },
+          {
+            "atMs": 10004,
+            "phases": [
+              {
+                "phase": "cpu",
+                "ok": true,
+                "ms": 4066.4413449999993,
+                "value": {
+                  "output": "",
+                  "exitCode": 0
+                }
+              },
+              {
+                "phase": "npm",
+                "ok": true,
+                "ms": 721.6515050000162,
+                "value": {
+                  "output": "",
+                  "exitCode": 0
+                }
+              },
+              {
+                "phase": "exec",
+                "ok": true,
+                "ms": 42.90646899997955,
+                "value": {
+                  "output": "",
+                  "exitCode": 0
+                }
+              }
+            ]
+          },
+          {
+            "atMs": 15004,
+            "phases": [
+              {
+                "phase": "cpu",
+                "ok": true,
+                "ms": 3534.5860289999982,
+                "value": {
+                  "output": "",
+                  "exitCode": 0
+                }
+              },
+              {
+                "phase": "npm",
+                "ok": true,
+                "ms": 634.301024000044,
+                "value": {
+                  "output": "",
+                  "exitCode": 0
+                }
+              },
+              {
+                "phase": "exec",
+                "ok": true,
+                "ms": 45.1883520000265,
+                "value": {
+                  "output": "",
+                  "exitCode": 0
+                }
+              }
+            ]
+          },
+          {
+            "atMs": 20005,
+            "phases": [
+              {
+                "phase": "cpu",
+                "ok": true,
+                "ms": 3450.2056950000115,
+                "value": {
+                  "output": "",
+                  "exitCode": 0
+                }
+              },
+              {
+                "phase": "npm",
+                "ok": true,
+                "ms": 638.4443629999878,
+                "value": {
+                  "output": "",
+                  "exitCode": 0
+                }
+              },
+              {
+                "phase": "exec",
+                "ok": true,
+                "ms": 43.963465000037104,
+                "value": {
+                  "output": "",
+                  "exitCode": 0
+                }
+              }
+            ]
+          },
+          {
+            "atMs": 25006,
+            "phases": [
+              {
+                "phase": "cpu",
+                "ok": true,
+                "ms": 3414.5979309999966,
+                "value": {
+                  "output": "",
+                  "exitCode": 0
+                }
+              },
+              {
+                "phase": "npm",
+                "ok": true,
+                "ms": 672.4582030000165,
+                "value": {
+                  "output": "",
+                  "exitCode": 0
+                }
+              },
+              {
+                "phase": "exec",
+                "ok": true,
+                "ms": 47.71222200000193,
+                "value": {
+                  "output": "",
+                  "exitCode": 0
+                }
+              }
+            ]
+          },
+          {
+            "atMs": 30006,
+            "phases": [
+              {
+                "phase": "cpu",
+                "ok": true,
+                "ms": 3388.3719339999952,
+                "value": {
+                  "output": "",
+                  "exitCode": 0
+                }
+              },
+              {
+                "phase": "npm",
+                "ok": true,
+                "ms": 632.2355530000059,
+                "value": {
+                  "output": "",
+                  "exitCode": 0
+                }
+              },
+              {
+                "phase": "exec",
+                "ok": true,
+                "ms": 52.36420700000599,
+                "value": {
+                  "output": "",
+                  "exitCode": 0
+                }
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "sample": "hold-8",
+        "setup": {
+          "npm": {
+            "ok": true,
+            "ms": 82.20219499996165,
+            "value": {
+              "output": "",
+              "exitCode": 0
+            }
+          },
+          "fixture": {
+            "ok": true,
+            "ms": 540.0331989999977,
+            "value": {
+              "output": "density-fixture-1.0.0.tgz",
+              "exitCode": 0
+            }
+          }
+        },
+        "cycles": [
+          {
+            "atMs": 1,
+            "phases": [
+              {
+                "phase": "cpu",
+                "ok": true,
+                "ms": 3036.788274999999,
+                "value": {
+                  "output": "",
+                  "exitCode": 0
+                }
+              },
+              {
+                "phase": "npm",
+                "ok": true,
+                "ms": 704.8096350000123,
+                "value": {
+                  "output": "",
+                  "exitCode": 0
+                }
+              },
+              {
+                "phase": "exec",
+                "ok": true,
+                "ms": 52.776688000012655,
+                "value": {
+                  "output": "",
+                  "exitCode": 0
+                }
+              }
+            ]
+          },
+          {
+            "atMs": 5002,
+            "phases": [
+              {
+                "phase": "cpu",
+                "ok": true,
+                "ms": 3039.108958000026,
+                "value": {
+                  "output": "",
+                  "exitCode": 0
+                }
+              },
+              {
+                "phase": "npm",
+                "ok": true,
+                "ms": 628.4096020000288,
+                "value": {
+                  "output": "",
+                  "exitCode": 0
+                }
+              },
+              {
+                "phase": "exec",
+                "ok": true,
+                "ms": 49.00526800000807,
+                "value": {
+                  "output": "",
+                  "exitCode": 0
+                }
+              }
+            ]
+          },
+          {
+            "atMs": 10002,
+            "phases": [
+              {
+                "phase": "cpu",
+                "ok": true,
+                "ms": 3071.31867399998,
+                "value": {
+                  "output": "",
+                  "exitCode": 0
+                }
+              },
+              {
+                "phase": "npm",
+                "ok": true,
+                "ms": 609.1617719999631,
+                "value": {
+                  "output": "",
+                  "exitCode": 0
+                }
+              },
+              {
+                "phase": "exec",
+                "ok": true,
+                "ms": 50.427381000015885,
+                "value": {
+                  "output": "",
+                  "exitCode": 0
+                }
+              }
+            ]
+          },
+          {
+            "atMs": 15002,
+            "phases": [
+              {
+                "phase": "cpu",
+                "ok": true,
+                "ms": 3118.6862609999953,
+                "value": {
+                  "output": "",
+                  "exitCode": 0
+                }
+              },
+              {
+                "phase": "npm",
+                "ok": true,
+                "ms": 608.5603099999717,
+                "value": {
+                  "output": "",
+                  "exitCode": 0
+                }
+              },
+              {
+                "phase": "exec",
+                "ok": true,
+                "ms": 44.839863000030164,
+                "value": {
+                  "output": "",
+                  "exitCode": 0
+                }
+              }
+            ]
+          },
+          {
+            "atMs": 20003,
+            "phases": [
+              {
+                "phase": "cpu",
+                "ok": true,
+                "ms": 3051.2330850000144,
+                "value": {
+                  "output": "",
+                  "exitCode": 0
+                }
+              },
+              {
+                "phase": "npm",
+                "ok": true,
+                "ms": 590.0565199999837,
+                "value": {
+                  "output": "",
+                  "exitCode": 0
+                }
+              },
+              {
+                "phase": "exec",
+                "ok": true,
+                "ms": 43.30748899996979,
+                "value": {
+                  "output": "",
+                  "exitCode": 0
+                }
+              }
+            ]
+          },
+          {
+            "atMs": 25004,
+            "phases": [
+              {
+                "phase": "cpu",
+                "ok": true,
+                "ms": 3236.813873999985,
+                "value": {
+                  "output": "",
+                  "exitCode": 0
+                }
+              },
+              {
+                "phase": "npm",
+                "ok": true,
+                "ms": 808.435072000022,
+                "value": {
+                  "output": "",
+                  "exitCode": 0
+                }
+              },
+              {
+                "phase": "exec",
+                "ok": true,
+                "ms": 45.29394599999068,
+                "value": {
+                  "output": "",
+                  "exitCode": 0
+                }
+              }
+            ]
+          },
+          {
+            "atMs": 30005,
+            "phases": [
+              {
+                "phase": "cpu",
+                "ok": true,
+                "ms": 3142.9667379999883,
+                "value": {
+                  "output": "",
+                  "exitCode": 0
+                }
+              },
+              {
+                "phase": "npm",
+                "ok": true,
+                "ms": 1107.8158960000146,
+                "value": {
+                  "output": "",
+                  "exitCode": 0
+                }
+              },
+              {
+                "phase": "exec",
+                "ok": true,
+                "ms": 50.01310399995418,
+                "value": {
+                  "output": "",
+                  "exitCode": 0
+                }
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "sample": "hold-10",
+        "setup": {
+          "npm": {
+            "ok": true,
+            "ms": 86.16527299996233,
+            "value": {
+              "output": "",
+              "exitCode": 0
+            }
+          },
+          "fixture": {
+            "ok": true,
+            "ms": 523.3990489999996,
+            "value": {
+              "output": "density-fixture-1.0.0.tgz",
+              "exitCode": 0
+            }
+          }
+        },
+        "cycles": [
+          {
+            "atMs": 1,
+            "phases": [
+              {
+                "phase": "cpu",
+                "ok": true,
+                "ms": 3030.1172520000255,
+                "value": {
+                  "output": "",
+                  "exitCode": 0
+                }
+              },
+              {
+                "phase": "npm",
+                "ok": true,
+                "ms": 565.1917510000058,
+                "value": {
+                  "output": "",
+                  "exitCode": 0
+                }
+              },
+              {
+                "phase": "exec",
+                "ok": true,
+                "ms": 48.08105099998647,
+                "value": {
+                  "output": "",
+                  "exitCode": 0
+                }
+              }
+            ]
+          },
+          {
+            "atMs": 5001,
+            "phases": [
+              {
+                "phase": "cpu",
+                "ok": true,
+                "ms": 2994.2928969999775,
+                "value": {
+                  "output": "",
+                  "exitCode": 0
+                }
+              },
+              {
+                "phase": "npm",
+                "ok": true,
+                "ms": 597.6216499999864,
+                "value": {
+                  "output": "",
+                  "exitCode": 0
+                }
+              },
+              {
+                "phase": "exec",
+                "ok": true,
+                "ms": 45.31821699999273,
+                "value": {
+                  "output": "",
+                  "exitCode": 0
+                }
+              }
+            ]
+          },
+          {
+            "atMs": 10001,
+            "phases": [
+              {
+                "phase": "cpu",
+                "ok": true,
+                "ms": 3118.273333000019,
+                "value": {
+                  "output": "",
+                  "exitCode": 0
+                }
+              },
+              {
+                "phase": "npm",
+                "ok": true,
+                "ms": 608.3918669999694,
+                "value": {
+                  "output": "",
+                  "exitCode": 0
+                }
+              },
+              {
+                "phase": "exec",
+                "ok": true,
+                "ms": 49.6561909999582,
+                "value": {
+                  "output": "",
+                  "exitCode": 0
+                }
+              }
+            ]
+          },
+          {
+            "atMs": 15001,
+            "phases": [
+              {
+                "phase": "cpu",
+                "ok": true,
+                "ms": 3371.554418999993,
+                "value": {
+                  "output": "",
+                  "exitCode": 0
+                }
+              },
+              {
+                "phase": "npm",
+                "ok": true,
+                "ms": 613.8554020000156,
+                "value": {
+                  "output": "",
+                  "exitCode": 0
+                }
+              },
+              {
+                "phase": "exec",
+                "ok": true,
+                "ms": 45.168665000004694,
+                "value": {
+                  "output": "",
+                  "exitCode": 0
+                }
+              }
+            ]
+          },
+          {
+            "atMs": 20002,
+            "phases": [
+              {
+                "phase": "cpu",
+                "ok": true,
+                "ms": 3488.85514400003,
+                "value": {
+                  "output": "",
+                  "exitCode": 0
+                }
+              },
+              {
+                "phase": "npm",
+                "ok": true,
+                "ms": 624.3861310000066,
+                "value": {
+                  "output": "",
+                  "exitCode": 0
+                }
+              },
+              {
+                "phase": "exec",
+                "ok": true,
+                "ms": 43.374302999989595,
+                "value": {
+                  "output": "",
+                  "exitCode": 0
+                }
+              }
+            ]
+          },
+          {
+            "atMs": 25002,
+            "phases": [
+              {
+                "phase": "cpu",
+                "ok": true,
+                "ms": 3184.278277000005,
+                "value": {
+                  "output": "",
+                  "exitCode": 0
+                }
+              },
+              {
+                "phase": "npm",
+                "ok": true,
+                "ms": 615.1616219999851,
+                "value": {
+                  "output": "",
+                  "exitCode": 0
+                }
+              },
+              {
+                "phase": "exec",
+                "ok": true,
+                "ms": 43.977445999975316,
+                "value": {
+                  "output": "",
+                  "exitCode": 0
+                }
+              }
+            ]
+          },
+          {
+            "atMs": 30003,
+            "phases": [
+              {
+                "phase": "cpu",
+                "ok": true,
+                "ms": 3612.9282149999635,
+                "value": {
+                  "output": "",
+                  "exitCode": 0
+                }
+              },
+              {
+                "phase": "npm",
+                "ok": true,
+                "ms": 602.3820399999968,
+                "value": {
+                  "output": "",
+                  "exitCode": 0
+                }
+              },
+              {
+                "phase": "exec",
+                "ok": true,
+                "ms": 45.00944900000468,
+                "value": {
+                  "output": "",
+                  "exitCode": 0
+                }
+              }
+            ]
+          }
+        ]
+      }
+    ],
+    "sizing": {
+      "vcpu": 1,
+      "memoryMiB": 1024,
+      "diskGiB": 3,
+      "sandboxClass": "container",
+      "region": "us",
+      "idleMinutes": 15,
+      "idlePauseMinutes": 0,
+      "autoDeleteMinutes": 10,
+      "state": "started"
+    },
+    "startedAt": "2026-12-08T08:24:15.492Z",
+    "elapsedMs": 35005.871245999995,
+    "endedAt": "2026-12-08T08:24:50.498Z"
+  },
+  "finishedAt": "2026-12-08T08:25:56.001Z"
+}
