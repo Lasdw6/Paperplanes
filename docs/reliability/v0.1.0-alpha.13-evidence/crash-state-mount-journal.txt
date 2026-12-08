@@ -1,0 +1,9 @@
+Starting pp-rel13-state-map.service - Prepare dedicated Paperplanes test state device...
+Finished pp-rel13-state-map.service - Prepare dedicated Paperplanes test state device.
+Dependency failed for var-lib-paperplanes-server.mount - /var/lib/paperplanes/server.
+Dependency failed for paperplanes-server.service - Paperplanes runtime API.
+paperplanes-server.service: Job paperplanes-server.service/start failed with result 'dependency'.
+var-lib-paperplanes-server.mount: Job var-lib-paperplanes-server.mount/start failed with result 'dependency'.
+Mounting var-lib-paperplanes-server.mount - /var/lib/paperplanes/server...
+Mounted var-lib-paperplanes-server.mount - /var/lib/paperplanes/server.
+Started paperplanes-server.service - Paperplanes runtime API.

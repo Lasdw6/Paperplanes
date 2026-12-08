@@ -1,0 +1,15 @@
+# v0.1.0-alpha.13 reliability evidence
+
+The measured runtime binaries and guest image come from the GitHub draft at commit `c710f8f76a42649c23c41ea6a54887093686ef70`. The runtime installer used the locally staged assets and the attested checksum-manifest digest. The installed runtime reports `paperplanes 0.0.0`. The release tag, source commit, attestation, and installed hash identify the tested build.
+
+The test uses one dedicated On-Demand m5zn.metal fixture and one independent On-Demand c7i.large runner in us-east-2b. The stock boot ran before installation. The installed preflight checked both filesystem UUIDs, service mount dependencies, authenticated empty inventory, and Pilot connectivity after an uncapped boot and after applying the 60 GiB boot cap. The stock memory-pressure injector requires initial available memory at or below 64 GiB.
+
+The soak uses the bundled agent profile, the default density hold, the measured knee, and the load fraction recorded in the soak report. The normal fraction is 0.8. For a confirmed knee of two or three, the runner uses the full measured knee to keep the available workload lanes. The runner reaches the host over SSH for telemetry and the runtime through a loopback SSH tunnel. The isolated Pilot console uses the v0 mutual TLS protocol and verifies a read-only `runtime.health` round trip. The Pilot loss adapter stops that console for the hold. The runner-loss adapter stops only the data tunnel and verifies a marker over the separate host path.
+
+The [fault plan](fault-plan.json) records the scenario sequence. The [observation adjustment](fixture/adjust-observation.py) extends reboot and crash observation to 30 minutes and leaves the 180-second recovery thresholds in force. Offline crash validation uses the candidate's unmodified disk check. The SQLite fault adapter targets only the dedicated ext4 state device. The mock Spot endpoint and the upgrade candidate check record capability or evidence gaps under their respective scenarios.
+
+After the abrupt host crash, the operator refreshed udev, mounted the configured SQLite state UUID, and started the API. The [crash recovery log](crash-operator-recovery.txt) records the manual steps. The separate SQLite I/O fault unmounted the state volume and stopped the API. The [SQLite recovery log](sqlite-operator-recovery.txt) records the journal replay, manual remount and API restart, and the post-recovery SQLite check.
+
+The [earlier preflight archive](prior-preflight/README.md) preserves the first attempt as captured. The subsequent [metal diagnosis and runbook](https://github.com/Lasdw6/Paperplanes/pull/123) explain why a transient impaired status needs a longer observation window. The [hosted lease evidence](lease.json) is the original result from that earlier attempt on the nested-KVM fixture.
+
+Compressed host samples and request events retain their recorded timing and measurements. Fixture network identifiers and credential-like values are redacted. The cleanup audit confirms the final state of the resources created for this run.

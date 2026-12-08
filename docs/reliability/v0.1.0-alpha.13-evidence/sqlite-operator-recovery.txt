@@ -1,0 +1,48 @@
+
+### Read-only diagnostic before operator recovery
+Tue Dec  8 08:36:03 UTC 2026
+0 8386560 linear 259:2 2048
+NAME           TYPE FSTYPE MOUNTPOINTS
+pp-rel13-state dm   ext4
+/dev/mapper/pp-rel13-state: UUID="e38ccdc8-28c6-419e-b407-cae85514544c" BLOCK_SIZE="4096" TYPE="ext4"
+Where=/var/lib/paperplanes/server
+What=/dev/disk/by-uuid/e38ccdc8-28c6-419e-b407-cae85514544c
+Result=success
+ActiveState=inactive
+SubState=dead
+ExecMainStatus=0
+ActiveState=inactive
+SubState=dead
+curl: (7) Failed to connect to 127.0.0.1 port 8080 after 0 ms: Couldn't connect to server
+Dec 08 08:20:14 [fixture network] kernel: Buffer I/O error on dev dm-0, logical block 128, async page read
+Dec 08 08:20:14 [fixture network] kernel: Buffer I/O error on dev dm-0, logical block 128, async page read
+Dec 08 08:20:18 [fixture network] kernel: Aborting journal on device dm-0-8.
+Dec 08 08:20:18 [fixture network] kernel: Buffer I/O error on dev dm-0, logical block 458752, lost sync page write
+Dec 08 08:20:18 [fixture network] kernel: JBD2: I/O error when updating journal superblock for dm-0-8.
+Dec 08 08:20:19 [fixture network] kernel: EXT4-fs error (device dm-0): ext4_journal_check_start:86: comm python3: Detected aborted journal
+Dec 08 08:20:19 [fixture network] kernel: Buffer I/O error on dev dm-0, logical block 0, lost sync page write
+Dec 08 08:20:19 [fixture network] kernel: EXT4-fs (dm-0): I/O error while writing superblock
+Dec 08 08:20:19 [fixture network] kernel: EXT4-fs (dm-0): Remounting filesystem read-only
+Dec 08 08:20:20 [fixture network] kernel: EXT4-fs (dm-0): unmounting filesystem e38ccdc8-28c6-419e-b407-cae85514544c.
+Dec 08 08:20:14 [fixture network] systemd[1]: Stopping paperplanes-server.service - Paperplanes runtime API...
+Dec 08 08:20:20 [fixture network] systemd[1]: paperplanes-server.service: Deactivated successfully.
+Dec 08 08:20:20 [fixture network] systemd[1]: Stopped paperplanes-server.service - Paperplanes runtime API.
+Dec 08 08:20:20 [fixture network] systemd[1]: paperplanes-server.service: Consumed 1min 10.146s CPU time, 19.0M memory peak, 0B memory swap peak.
+Dec 08 08:20:20 [fixture network] systemd[1]: Unmounting var-lib-paperplanes-server.mount - /var/lib/paperplanes/server...
+Dec 08 08:20:20 [fixture network] systemd[1]: var-lib-paperplanes-server.mount: Deactivated successfully.
+Dec 08 08:20:20 [fixture network] systemd[1]: Unmounted var-lib-paperplanes-server.mount - /var/lib/paperplanes/server.
+
+### Operator recovery after the failed observation window
+Tue Dec  8 08:36:27 UTC 2026
+/dev/mapper/pp-rel13-state: recovering journal
+/dev/mapper/pp-rel13-state: clean, 15/262144 files, 38812/1048320 blocks
+e2fsck preen exit status: 0
+curl: (7) Failed to connect to 127.0.0.1 port 8080 after 0 ms: Couldn't connect to server
+/dev/mapper/pp-rel13-state e38ccdc8-28c6-419e-b407-cae85514544c ext4   rw,relatime
+active
+{"status":"ok"}
+Tue Dec  8 08:36:28 UTC 2026
+
+### Post-recovery SQLite read-only quick check
+Tue Dec  8 08:36:51 UTC 2026
+[('ok',)]

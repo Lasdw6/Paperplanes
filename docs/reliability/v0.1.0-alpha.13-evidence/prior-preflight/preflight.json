@@ -1,0 +1,76 @@
+{
+  "release_gate": "pending",
+  "soak_measured_hours": 0,
+  "density_started": false,
+  "post_reboot_mount_verified": false,
+  "faults_executed": [],
+  "runtime": {
+    "version": "v0.1.0-alpha.13",
+    "commit": "c710f8f76a42649c23c41ea6a54887093686ef70",
+    "binary_version_output": "paperplanes 0.0.0",
+    "binary_sha256": "5c3dac371c847d2d27644f6946f28190d9e7094421d504c7cc52ce3130f02cbe",
+    "artifact_sha256": "5c3dac371c847d2d27644f6946f28190d9e7094421d504c7cc52ce3130f02cbe",
+    "manifest_sha256": "f55d266902e35fbe6cc484ba24a04cdb785954cefc8e41e806885f9be82f35a5",
+    "guest_image_sha256": "9ff04496f28c103e86d88f37e4aa9077dd8ffba53925e5920a276ef12aadee67",
+    "manifest_attestation": "verified for the release workflow, tag ref, and exact source commit",
+    "workflow": "https://github.com/Lasdw6/Paperplanes/actions/runs/47742263744",
+    "workflow_conclusion": "success",
+    "publish_job": "skipped",
+    "draft_verified": true
+  },
+  "pilot": {
+    "version": "v0.1.0-alpha.3",
+    "commit": "4b48d94ee7e961f0008eea5992cdad801d22f078",
+    "binary_sha256": "19738cafc3109bc7c49a40c55faa24a8507733dde848847ce2578c4383bfaaad",
+    "artifact_sha256": "e59b45cd3b69cb02b4f9b927ece6bcbd2e0bb4aa30b67588dbe52d4b2d7b378c",
+    "archive_attestation": "verified for the release workflow, tag ref, and exact source commit",
+    "release": "https://github.com/Lasdw6/paperplanes-pilot/releases/tag/v0.1.0-alpha.3",
+    "connection_verified": false
+  },
+  "hosts": [
+    {
+      "instance_type": "c5n.metal",
+      "zone": "us-east-2c",
+      "purchase": "on-demand",
+      "preflight_reboot": "guest-initiated with 60 GiB boot memory cap configured",
+      "outcome": "EC2 system reachability impaired, reboot and stop recovery unsuccessful",
+      "system_impaired_since_utc": "2026-12-07T03:39:00Z"
+    },
+    {
+      "instance_type": "m5zn.metal",
+      "zone": "us-east-2c",
+      "purchase": "on-demand",
+      "preflight_reboot": "guest-initiated with 60 GiB boot memory cap configured",
+      "outcome": "EC2 system reachability impaired before mount verification, forced stop recovery unsuccessful",
+      "system_impaired_since_utc": "2026-12-07T04:12:00Z"
+    },
+    {
+      "instance_type": "m5zn.metal",
+      "zone": "us-east-2b",
+      "purchase": "on-demand",
+      "preflight_reboot": "AWS EC2 API reboot with stock kernel settings",
+      "outcome": "EC2 system and EBS reachability impaired before mount verification",
+      "system_impaired_since_utc": "2026-12-07T04:45:00Z"
+    }
+  ],
+  "runner": {
+    "instance_type": "t3.medium",
+    "zone": "us-east-2c",
+    "purchase": "on-demand",
+    "status": "Linux runner and isolated console prepared"
+  },
+  "lease": {
+    "run_id": "d8f61328-390c-4fdd-9ec0-897ba2fd219a",
+    "instance_type": "c8i.2xlarge",
+    "zone": "us-east-2c",
+    "purchase": "on-demand with nested KVM",
+    "maximum_lease_seconds": 60,
+    "trials": 10,
+    "patch_attempts": 10,
+    "successful_trials": 10,
+    "inventory_before": 0,
+    "inventory_after": 0,
+    "patch_latency_nearest_rank_ms": {"p50": 12.362, "p95": 12.682, "p99": 12.682}
+  },
+  "upgrade_preflight": "No newer runtime release candidate was staged during the validation."
+}

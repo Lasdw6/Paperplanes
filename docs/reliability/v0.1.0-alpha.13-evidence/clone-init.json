@@ -1,0 +1,39 @@
+{
+  "passed": true,
+  "evidence": {
+    "method": "same installed fixture and runner, after density and before the soak",
+    "rounds": [
+      {
+        "requested": 2,
+        "created": 2,
+        "warm_adoptions": 2,
+        "distinct_machine_ids": 2
+      },
+      {
+        "requested": 2,
+        "created": 2,
+        "warm_adoptions": 2,
+        "distinct_machine_ids": 2
+      },
+      {
+        "requested": 2,
+        "created": 2,
+        "warm_adoptions": 2,
+        "distinct_machine_ids": 2
+      },
+      {
+        "requested": 2,
+        "created": 2,
+        "warm_adoptions": 2,
+        "distinct_machine_ids": 2
+      },
+      {
+        "requested": 2,
+        "created": 2,
+        "warm_adoptions": 2,
+        "distinct_machine_ids": 2
+      }
+    ],
+    "density_knee": 2
+  }
+}

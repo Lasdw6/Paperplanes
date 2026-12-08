@@ -1,0 +1,129 @@
+[
+  {
+    "name": "kill-server",
+    "at": 900,
+    "hold": 20
+  },
+  {
+    "name": "restart-server",
+    "at": 1800,
+    "hold": 20
+  },
+  {
+    "name": "restart-pilot",
+    "at": 2700,
+    "hold": 75
+  },
+  {
+    "name": "pilot-loss",
+    "at": 3600,
+    "hold": 75,
+    "hook": [
+      "/usr/bin/python3",
+      "/home/ubuntu/pp-test/fault-adapter.py",
+      "pilot-loss"
+    ]
+  },
+  {
+    "name": "kill-vmm",
+    "at": 5400,
+    "hold": 20
+  },
+  {
+    "name": "kill-node",
+    "at": 7200,
+    "hold": 20
+  },
+  {
+    "name": "restart-node",
+    "at": 9000,
+    "hold": 20
+  },
+  {
+    "name": "reboot",
+    "at": 10800,
+    "hold": 20
+  },
+  {
+    "name": "near-full-sandboxes",
+    "at": 14400,
+    "hold": 75
+  },
+  {
+    "name": "full-sandboxes",
+    "at": 16200,
+    "hold": 75
+  },
+  {
+    "name": "full-state",
+    "at": 18000,
+    "hold": 75
+  },
+  {
+    "name": "host-memory-pressure",
+    "at": 21600,
+    "hold": 60
+  },
+  {
+    "name": "guest-oom",
+    "at": 25200,
+    "hold": 20
+  },
+  {
+    "name": "clock-skew",
+    "at": 28800,
+    "hold": 75
+  },
+  {
+    "name": "runner-loss",
+    "at": 30000,
+    "hold": 75,
+    "hook": [
+      "/usr/bin/python3",
+      "/home/ubuntu/pp-test/fault-adapter.py",
+      "runner-loss"
+    ]
+  },
+  {
+    "name": "spot-notice",
+    "at": 36000,
+    "hold": 75,
+    "hook": [
+      "/usr/bin/python3",
+      "/home/ubuntu/pp-test/source/bench/reliability/hooks.py",
+      "spot",
+      "/home/ubuntu/pp-test/spot-config.json"
+    ]
+  },
+  {
+    "name": "crash-host",
+    "at": 43200,
+    "hold": 20,
+    "hook": [
+      "/usr/bin/python3",
+      "/home/ubuntu/pp-test/source/bench/reliability/hooks.py",
+      "crash",
+      "/home/ubuntu/pp-test/crash-config.json"
+    ]
+  },
+  {
+    "name": "upgrade",
+    "at": 46800,
+    "hold": 20,
+    "hook": [
+      "/usr/bin/python3",
+      "/home/ubuntu/pp-test/fault-adapter.py",
+      "upgrade"
+    ]
+  },
+  {
+    "name": "sqlite-fsync",
+    "at": 81000,
+    "hold": 25,
+    "hook": [
+      "/usr/bin/python3",
+      "/home/ubuntu/pp-test/fault-adapter.py",
+      "sqlite-fsync"
+    ]
+  }
+]
