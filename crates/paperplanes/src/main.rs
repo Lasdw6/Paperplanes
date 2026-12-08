@@ -12,6 +12,7 @@ use std::{
     net::SocketAddr,
     num::NonZeroU32,
     path::{Path, PathBuf},
+    time::Instant,
 };
 use tracing_subscriber::{filter::Targets, layer::SubscriberExt};
 
@@ -180,11 +181,13 @@ async fn main() -> Result<(), Box<dyn Error>> {
             let managed_mount = state_mount.is_some();
             #[cfg(not(target_os = "linux"))]
             let managed_mount = false;
+            let storage_started = Instant::now();
             let store = if managed_mount {
                 Store::open_checked(&database, INSTALLATION_ACCOUNT)?
             } else {
                 Store::open(&database, INSTALLATION_ACCOUNT)?
             };
+            tracing::info!(target: "pp_startup", elapsed_ms = storage_started.elapsed().as_millis() as u64, "API state opened");
             let node = if fake {
                 None
             } else {
@@ -196,7 +199,6 @@ async fn main() -> Result<(), Box<dyn Error>> {
                 Some(node)
             };
             let listener = tokio::net::TcpListener::bind(bind).await?;
-            tracing::info!(address = %listener.local_addr()?, "Paperplanes listening");
             let serve = async {
                 if let Some(config) = hosted_config {
                     hosted_cli::serve(
@@ -210,7 +212,9 @@ async fn main() -> Result<(), Box<dyn Error>> {
                     )
                     .await?;
                 } else {
+                    let router_started = Instant::now();
                     let router = server_router(store, token, &profiles, node, max_sandboxes)?;
+                    tracing::info!(target: "pp_startup", address = %listener.local_addr()?, elapsed_ms = router_started.elapsed().as_millis() as u64, "Paperplanes API ready");
                     pp_server::serve_api(listener, router, shutdown()).await?;
                 }
                 Ok::<_, Box<dyn Error>>(())
@@ -254,6 +258,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
             jailer,
             firecracker,
         } => {
+            let startup = Instant::now();
             let listener = activated_listener()?;
             let auth = RuntimeToken::new(&fs::read_to_string(token_file)?)?;
             let mut vmm = pp_vmm::firecracker::Firecracker::open(
@@ -297,6 +302,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
             let shutdown_vmm = vmm.clone();
             let result = async {
                 notify_node_ready()?;
+                tracing::info!(target: "pp_startup", elapsed_ms = startup.elapsed().as_millis() as u64, "Paperplanes node ready");
                 axum::serve(listener, router)
                     .with_graceful_shutdown(async move {
                         shutdown().await;

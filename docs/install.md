@@ -188,8 +188,9 @@ Overlapping requests are unordered when clients submit them without awaiting
 completion. Await a successful file write before starting an exec that uses
 the file.
 
-The node prepares isolated namespace, TAP, and firewall stacks before it
-signals readiness. By default, the pool covers the largest burst that one
+The node installs the host firewall before it signals readiness and prepares
+isolated namespace, TAP, and firewall stacks in the background. By default,
+the pool covers the largest burst that one
 installed workload profile can admit, bounded by its <code>max_per_node</code>,
 available host memory and disk, and 256 stacks. The node gives each sandbox a
 stack with its own egress rules, destroys that stack on deletion, and refills
@@ -421,11 +422,12 @@ subject to available host memory, disk, file descriptors and network slots.
 Host capacity errors report the profile's clone count limit as
 <code>warm profile slots</code>. Set <code>"pool_size": 2</code> to cap the
 idle pool at two clones or
-<code>"pool_size": 0</code> to use the template without a pool. Startup begins
-prefilling for up to 20 seconds. The node continues filling in the background
-as capacity frees up. A create can restore from the template
-when its pool is empty, and foreground operations can reclaim idle clones
-under host capacity pressure.
+<code>"pool_size": 0</code> to use the template without a pool. The node builds
+templates and refills pools in the background. While the first template is
+being prepared, creates boot from the verified base image and run the same
+identity initialization and warmup checks. Once the template is available,
+creates can restore it when the pool is empty. Foreground operations can
+reclaim idle clones under host capacity pressure.
 
 If the node restarts, it discards running and starting VMs, cleans up their
 resources and releases the slots. Completed snapshots persist.

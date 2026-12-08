@@ -382,6 +382,14 @@ impl<'a> CreateCheck<'a> {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    fn cancellable(cancelled: &'a AtomicBool) -> Self {
+        Self {
+            cancelled: Some(cancelled),
+            expires_at_us: None,
+        }
+    }
+
     pub fn is_cancelled(self) -> bool {
         self.cancelled
             .is_some_and(|flag| flag.load(Ordering::Acquire))

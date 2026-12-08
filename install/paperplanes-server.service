@@ -13,6 +13,7 @@ EnvironmentFile=/etc/paperplanes/server.env
 ExecStart=/usr/local/bin/paperplanes server --database /var/lib/paperplanes/server/runtime.sqlite3 --token-file /etc/paperplanes/runtime-tokens.json --profiles-dir /etc/paperplanes/profiles --max-sandboxes ${MAX_SANDBOXES}
 Restart=on-failure
 RestartSec=2
+TimeoutStopSec=15s
 UMask=0077
 NoNewPrivileges=true
 ProtectSystem=strict

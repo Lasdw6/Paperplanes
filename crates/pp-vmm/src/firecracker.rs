@@ -75,6 +75,7 @@ const KERNEL: &str = "vmlinux";
 const MEMORY: &str = "memory";
 const VM_STATE: &str = "vmstate";
 const GUEST_DISCONNECT_EXIT_GRACE: Duration = Duration::from_millis(100);
+const STARTUP_CLEANUP_WORKERS: usize = 8;
 
 pub struct Firecracker {
     assets: PathBuf,
@@ -315,6 +316,7 @@ impl Firecracker {
             .trim()
             .parse()
             .map_err(io::Error::other)?;
+        let recovery_started = Instant::now();
         let retained_disk_mib = reconcile(
             &host_network,
             &instances,
@@ -324,6 +326,11 @@ impl Firecracker {
         )?;
         host_network.install()?;
         let warm = WarmStarts::open(warm_snapshots)?;
+        tracing::info!(
+            target: "pp_startup",
+            elapsed_ms = recovery_started.elapsed().as_millis() as u64,
+            "node resource recovery completed"
+        );
         Ok(Self {
             logical_cpus: thread::available_parallelism()?.get() as u64,
             numa,
@@ -1024,12 +1031,7 @@ impl Firecracker {
                 && host::host_fd_headroom(1).unwrap_or(false)
         };
         self.network_pool
-            .start(
-                target,
-                self.limits.network_setup_concurrency.get().min(32),
-                ceiling,
-                host_has_headroom,
-            )
+            .start(target, ceiling, host_has_headroom)
             .map_err(driver_error)
     }
 }
@@ -2481,21 +2483,18 @@ fn reconcile(
 ) -> io::Result<u64> {
     // Before the node starts accepting requests, kill any VM from the previous
     // daemon, even one whose jailer joined its cgroup before create returned.
-    for entry in fs::read_dir(host::cgroup_root())? {
-        let entry = entry?;
-        if let Ok(id) = entry.file_name().to_string_lossy().parse::<Uuid>() {
-            host::remove_cgroup(id)?;
-        }
-    }
+    let started = Instant::now();
+    let groups = vm_entries(&host::cgroup_root())?;
+    cleanup_parallel(&groups, |(id, _)| host::remove_cgroup(*id))?;
+    tracing::info!(target: "pp_startup", count = groups.len(), elapsed_ms = started.elapsed().as_millis() as u64, "stale VM cgroups removed");
+    let started = Instant::now();
     host_network.remove_orphans()?;
+    tracing::info!(target: "pp_startup", elapsed_ms = started.elapsed().as_millis() as u64, "stale VM networks removed");
+    let started = Instant::now();
     let retained_disk_mib = retained::recover_retained(instances, retained, boot_id)?;
-    for entry in fs::read_dir(instances)? {
-        let entry = entry?;
-        let Ok(id) = entry.file_name().to_string_lossy().parse::<Uuid>() else {
-            continue;
-        };
-        remove_jail(&entry.path(), id, None)?;
-    }
+    let jails = vm_entries(instances)?;
+    cleanup_parallel(&jails, |(id, path)| remove_jail(path, *id, None))?;
+    tracing::info!(target: "pp_startup", count = jails.len(), elapsed_ms = started.elapsed().as_millis() as u64, "stale VM jails removed");
     for entry in fs::read_dir(snapshots)? {
         let entry = entry?;
         if entry.file_name().to_string_lossy().parse::<Uuid>().is_ok()
@@ -2505,6 +2504,50 @@ fn reconcile(
         }
     }
     Ok(retained_disk_mib)
+}
+
+fn vm_entries(directory: &Path) -> io::Result<Vec<(Uuid, PathBuf)>> {
+    let mut entries = Vec::new();
+    for entry in fs::read_dir(directory)? {
+        let entry = entry?;
+        if let Ok(id) = entry.file_name().to_string_lossy().parse::<Uuid>() {
+            entries.push((id, entry.path()));
+        }
+    }
+    Ok(entries)
+}
+
+fn cleanup_parallel<T: Sync>(
+    entries: &[T],
+    remove: impl Fn(&T) -> io::Result<()> + Sync,
+) -> io::Result<()> {
+    if entries.len() <= 1 {
+        return entries.iter().try_for_each(remove);
+    }
+    thread::scope(|scope| {
+        let chunk = entries.len().div_ceil(STARTUP_CLEANUP_WORKERS);
+        let workers: Vec<_> = entries
+            .chunks(chunk)
+            .map(|batch| {
+                let remove = &remove;
+                scope.spawn(move || {
+                    let mut result = Ok(());
+                    for entry in batch {
+                        result = remove(entry).and(result);
+                    }
+                    result
+                })
+            })
+            .collect();
+        let mut result = Ok(());
+        for worker in workers {
+            result = worker
+                .join()
+                .unwrap_or_else(|_| Err(io::Error::other("node cleanup worker panicked")))
+                .and(result);
+        }
+        result
+    })
 }
 
 fn remove_jail(dir: &Path, id: Uuid, host_network: Option<&HostNetwork>) -> io::Result<()> {
@@ -2541,6 +2584,27 @@ fn driver_error(error: io::Error) -> VmmError {
 mod tests {
     use super::*;
     use pp_guest::ExecTimings;
+
+    #[test]
+    fn stale_cleanup_overlaps_and_joins_all_workers_before_returning_an_error() {
+        let entered = AtomicUsize::new(0);
+        let finished = AtomicUsize::new(0);
+        let result = cleanup_parallel(&[0, 1], |entry| {
+            entered.fetch_add(1, Ordering::AcqRel);
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while entered.load(Ordering::Acquire) < 2 {
+                assert!(Instant::now() < deadline, "cleanup was serialized");
+                thread::sleep(Duration::from_millis(5));
+            }
+            finished.fetch_add(1, Ordering::AcqRel);
+            if *entry == 0 {
+                return Err(io::Error::other("stale resource still busy"));
+            }
+            Ok(())
+        });
+        assert_eq!(result.unwrap_err().to_string(), "stale resource still busy");
+        assert_eq!(finished.load(Ordering::Acquire), 2);
+    }
 
     #[test]
     fn staging_deadline_expires_while_another_create_owns_the_cache() {

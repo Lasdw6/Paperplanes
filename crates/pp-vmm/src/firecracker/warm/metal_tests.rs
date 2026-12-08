@@ -107,6 +107,51 @@ fn wait_for(mut condition: impl FnMut() -> bool) {
     }
 }
 
+#[test]
+#[ignore = "requires Firecracker, KVM and an isolated root-owned test fixture"]
+fn warm_create_cold_boots_while_template_preparation_is_blocked() {
+    let fixture = Fixture::from_env();
+    let vmm = fixture.open();
+    let (profile, config) = profile_and_config(&vmm);
+    // Keep hashing time out of the deadline used to detect a template wait.
+    let configured = vmm.configure_warm_root(config.clone()).unwrap();
+    vmm.verified_bases
+        .open(
+            Path::new(&configured.image.image_ref),
+            configured.image.rootfs_sha256.as_deref().unwrap(),
+            CreateCheck::default(),
+        )
+        .unwrap();
+    let slot = vmm.warm.slot(&profile.id).unwrap();
+    let held = slot.cache.lock().unwrap();
+    vmm.prepare_warm_profiles(std::slice::from_ref(&profile))
+        .unwrap();
+    let id = Uuid::new_v4();
+    let deadline = crate::create_clock_us() + 15_000_000;
+    let cancelled = AtomicBool::new(false);
+    let StartMode::Warm { warmup, .. } = &profile.start else {
+        unreachable!()
+    };
+    vmm.start_warm(
+        id,
+        &profile.id,
+        warmup,
+        &config,
+        CreateCheck::new(&cancelled, deadline),
+    )
+    .unwrap();
+    assert_eq!(vmm.machine(id).unwrap().record.id, id);
+    assert_eq!(
+        exec(&vmm, id, "cat /root/warmup-id").trim(),
+        id.simple().to_string()
+    );
+    assert!(held.base.is_none());
+    drop(held);
+    vmm.delete(id).unwrap();
+    wait_for(|| !slot.cache.lock().unwrap().pool.is_empty());
+    vmm.shutdown_warm_pool().unwrap();
+}
+
 fn profile_and_config(vmm: &Firecracker) -> (Profile, MachineConfig) {
     let mut profile = pp_profile::built_in_profiles().unwrap().remove(0);
     profile.resources.memory_mb = 256_u32.try_into().unwrap();
@@ -408,6 +453,7 @@ fn adopted_clone_uses_customer_disk_budget_after_template_prefetch() {
     vmm.prepare_warm_profiles(std::slice::from_ref(&profile))
         .unwrap();
     let slot = vmm.warm.slot(&profile.id).unwrap();
+    wait_for(|| !slot.cache.lock().unwrap().pool.is_empty());
     let pooled = slot.cache.lock().unwrap().pool[0];
     assert_eq!(
         vmm.machine(pooled)
@@ -549,6 +595,8 @@ fn warm_pool_clone_isolation_refill_and_crash_recovery() {
         let (profile, config) = profile_and_config(&vmm);
         vmm.prepare_warm_profiles(std::slice::from_ref(&profile))
             .unwrap();
+        let slot = vmm.warm.slot(&profile.id).unwrap();
+        wait_for(|| slot.cache.lock().unwrap().pool.len() == 2);
         start(&vmm, &profile, &config);
         fs::write(ready, b"ready").unwrap();
         loop {
@@ -620,6 +668,7 @@ fn warm_pool_clone_isolation_refill_and_crash_recovery() {
     vmm.prepare_warm_profiles(std::slice::from_ref(&profile))
         .unwrap();
     let slot = vmm.warm.slot(&profile.id).unwrap();
+    wait_for(|| slot.cache.lock().unwrap().pool.len() == 2);
     let initial: HashSet<_> = slot.cache.lock().unwrap().pool.iter().copied().collect();
     assert_eq!(initial.len(), 2);
     for &idle in &initial {

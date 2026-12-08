@@ -66,7 +66,6 @@ impl NetworkPool {
     pub(in crate::firecracker) fn start(
         &mut self,
         target: usize,
-        concurrency: usize,
         admission_ceiling: usize,
         host_has_headroom: impl Fn() -> bool + Send + Sync + 'static,
     ) -> io::Result<()> {
@@ -79,21 +78,7 @@ impl NetworkPool {
         self.state
             .admission_ceiling
             .store(admission_ceiling, Ordering::Release);
-        // Let iproute2 set up the namespace mount before creating stacks in parallel.
-        if host_has_headroom() && self.state.refill_one(target, false) {
-            thread::scope(|scope| {
-                for _ in 0..concurrency.min(target - 1) {
-                    scope.spawn(|| {
-                        while host_has_headroom() && self.state.refill_one(target, false) {}
-                    });
-                }
-            });
-        }
-        tracing::info!(
-            target,
-            ready = self.state.slots().ready.len(),
-            "network pool prepared"
-        );
+        tracing::info!(target, "network pool refill scheduled");
         let state = Arc::clone(&self.state);
         self.worker = Some(
             thread::Builder::new()
@@ -102,7 +87,7 @@ impl NetworkPool {
                     while !state.stopping.load(Ordering::Acquire) {
                         if !state.retry_cleanup()
                             || !host_has_headroom()
-                            || !state.refill_one(target, true)
+                            || !state.refill_one(target)
                         {
                             thread::park_timeout(REFILL_INTERVAL);
                         }
@@ -194,8 +179,8 @@ impl PoolState {
         Some(slot)
     }
 
-    fn refill_one(&self, target: usize, background: bool) -> bool {
-        let Some(slot) = self.reserve_build(target, background) else {
+    fn refill_one(&self, target: usize) -> bool {
+        let Some(slot) = self.reserve_build(target, true) else {
             return false;
         };
         let network = Network::new(Uuid::new_v4(), slot);
@@ -249,9 +234,49 @@ mod tests {
         process::{Command, Stdio},
     };
 
+    fn wait_ready(pool: &NetworkPool, expected: usize) {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while pool.state.slots().ready.len() != expected {
+            assert!(Instant::now() < deadline, "network pool did not refill");
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn start_returns_before_background_refill_and_allows_a_cold_claim() {
+        use std::sync::mpsc;
+
+        let host = Arc::new(HostNetwork(
+            tempfile::tempfile().unwrap(),
+            Mutex::new(false),
+        ));
+        let mut pool = NetworkPool::new(host, 2, 200_000);
+        let (started, worker_entered) = mpsc::channel();
+        let (release, wait) = mpsc::channel();
+        let wait = Mutex::new(Some(wait));
+        let finished = Arc::new(AtomicBool::new(false));
+        let worker_finished = Arc::clone(&finished);
+        pool.start(1, 2, move || {
+            if let Some(wait) = wait.lock().unwrap().take() {
+                let _ = started.send(());
+                let _ = wait.recv_timeout(Duration::from_secs(5));
+                worker_finished.store(true, Ordering::Release);
+            }
+            false
+        })
+        .unwrap();
+        worker_entered.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(!finished.load(Ordering::Acquire));
+        assert!(!pool.claim(Uuid::new_v4()).unwrap().2);
+        release.send(()).unwrap();
+    }
+
     #[test]
     fn ready_building_and_claimed_stacks_share_one_slot_budget() {
-        let host = Arc::new(HostNetwork(tempfile::tempfile().unwrap()));
+        let host = Arc::new(HostNetwork(
+            tempfile::tempfile().unwrap(),
+            Mutex::new(false),
+        ));
         let pool = NetworkPool::new(host, 3, 200_000);
         let ready = pool.state.reserve_build(1, false).unwrap();
         assert!(pool.state.reserve_build(1, false).is_none());
@@ -283,7 +308,10 @@ mod tests {
 
     #[test]
     fn background_refill_leaves_capacity_for_cold_claims() {
-        let host = Arc::new(HostNetwork(tempfile::tempfile().unwrap()));
+        let host = Arc::new(HostNetwork(
+            tempfile::tempfile().unwrap(),
+            Mutex::new(false),
+        ));
         let pool = NetworkPool::new(host, 2, 200_000);
         assert!(pool.state.reserve_build(2, true).is_some());
         assert!(pool.state.reserve_build(2, true).is_none());
@@ -292,7 +320,10 @@ mod tests {
 
     #[test]
     fn occupied_slots_reduce_the_admission_budget_for_prewarm() {
-        let host = Arc::new(HostNetwork(tempfile::tempfile().unwrap()));
+        let host = Arc::new(HostNetwork(
+            tempfile::tempfile().unwrap(),
+            Mutex::new(false),
+        ));
         let pool = NetworkPool::new(host, 4, 200_000);
         pool.state.admission_ceiling.store(1, Ordering::Release);
         let (slot, _, _) = pool.claim(Uuid::new_v4()).unwrap();
@@ -311,7 +342,8 @@ mod tests {
         host.remove_orphans().unwrap();
         host.install().unwrap();
         let mut pool = NetworkPool::new(Arc::clone(&host), 2, 200_000);
-        pool.start(1, 1, 2, || true).unwrap();
+        pool.start(1, 2, || true).unwrap();
+        wait_ready(&pool, 1);
         let (slot, first, prepared) = pool.claim(Uuid::new_v4()).unwrap();
         assert!(prepared && first.matches_slot(slot));
         pool.commit(prepared);
@@ -482,7 +514,7 @@ mod tests {
         ))
         .unwrap();
         let pool = NetworkPool::new(Arc::clone(&host), 2, 200_000);
-        assert!(!pool.state.refill_one(1, false));
+        assert!(!pool.state.refill_one(1));
         assert_eq!(pool.state.slots().cleaning.len(), 1);
         let (other, _, _) = pool.claim(Uuid::new_v4()).unwrap();
         assert_eq!(other, 1);
@@ -494,7 +526,8 @@ mod tests {
         drop(pool);
 
         let mut pool = NetworkPool::new(Arc::clone(&host), 128, 200_000);
-        pool.start(100, 32, 128, || true).unwrap();
+        pool.start(100, 128, || true).unwrap();
+        wait_ready(&pool, 100);
         let slots = pool.state.slots();
         assert_eq!(slots.ready.len(), 100);
         let addresses: HashSet<_> = slots

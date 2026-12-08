@@ -26,6 +26,11 @@ struct GuestDisconnect {
     vm_exits: AtomicBool,
 }
 
+struct DeleteGate {
+    entered: mpsc::Sender<Uuid>,
+    released: AtomicBool,
+}
+
 struct TestVmm {
     driver: FakeVmm,
     artifacts: PathBuf,
@@ -40,6 +45,7 @@ struct TestVmm {
     guest_disconnect: Option<Arc<GuestDisconnect>>,
     capacity_resource: Option<&'static str>,
     fail_delete: Option<Uuid>,
+    delete_gate: Option<Arc<DeleteGate>>,
     fail_template_cleanup: Option<Arc<AtomicBool>>,
     template: Mutex<Option<Uuid>>,
 }
@@ -60,6 +66,7 @@ impl TestVmm {
             guest_disconnect: None,
             capacity_resource: None,
             fail_delete: None,
+            delete_gate: None,
             fail_template_cleanup: None,
             template: Mutex::new(None),
         }
@@ -167,6 +174,20 @@ impl Vmm for TestVmm {
     }
 
     fn delete(&self, id: Uuid) -> Result<(), VmmError> {
+        if let Some(gate) = &self.delete_gate
+            && !gate.released.load(Ordering::Acquire)
+        {
+            gate.entered.send(id).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !gate.released.load(Ordering::Acquire) {
+                if Instant::now() >= deadline {
+                    return Err(VmmError::Driver(
+                        "test did not release blocked cleanup".into(),
+                    ));
+                }
+                thread::sleep(Duration::from_millis(2));
+            }
+        }
         if self.fail_delete == Some(id) {
             return Err(VmmError::Driver(
                 "injected persistent cleanup failure".into(),
@@ -1326,15 +1347,25 @@ async fn failed_warm_template_cleanup_keeps_the_public_reservation_until_it_is_r
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn persistent_cleanup_failure_keeps_its_reservation_and_other_recovery_continues() {
+async fn reconciliation_overlaps_deletes_and_preserves_capacity_until_cleanup() {
     let artifacts = tempfile::tempdir().unwrap();
     let failed = Uuid::from_u128(1);
     let healthy = Uuid::from_u128(2);
     let mut fixture = TestVmm::new(artifacts.path().to_owned());
     fixture.fail_delete = Some(failed);
+    let (entered, cleanup_started) = mpsc::channel();
+    let gate = Arc::new(DeleteGate {
+        entered,
+        released: AtomicBool::new(false),
+    });
+    fixture.delete_gate = Some(Arc::clone(&gate));
     let (address, server) = serve_fixture(fixture).await;
     spawn_blocking(move || {
         let profile = pp_profile::built_in_profiles().unwrap().remove(0);
+        let request = CreateSandbox {
+            profile_id: profile.id.clone(),
+            labels: Default::default(),
+        };
         let mut store = Store::in_memory("continue-reconciliation").unwrap();
         store
             .register_catalog(
@@ -1366,14 +1397,36 @@ async fn persistent_cleanup_failure_keeps_its_reservation_and_other_recovery_con
             store,
             &[profile],
             Some(client(address)),
-            NonZeroU32::new(2).unwrap(),
+            NonZeroU32::new(3).unwrap(),
         )
         .unwrap();
         assert_eq!(
             runtime.store().unwrap().pending_sandboxes().unwrap().len(),
             2
         );
-        runtime.reconcile_node().unwrap();
+        thread::scope(|scope| {
+            let recovery = scope.spawn(|| runtime.reconcile_node());
+            let first = cleanup_started
+                .recv_timeout(Duration::from_secs(2))
+                .unwrap();
+            let second = cleanup_started
+                .recv_timeout(Duration::from_secs(2))
+                .unwrap();
+            assert_eq!(
+                std::collections::HashSet::from([first, second]),
+                std::collections::HashSet::from([failed, healthy])
+            );
+            let create = || runtime.create(&request, None, Instant::now(), Instant::now());
+            let CreateOutcome::Ready(fresh, lease) = create().unwrap() else {
+                panic!("expected fresh work during cleanup")
+            };
+            assert!(matches!(create(), Err(RuntimeError::Capacity(_))));
+            runtime.publish_sandbox(fresh.id).unwrap();
+            drop(lease);
+            gate.released.store(true, Ordering::Release);
+            assert!(!recovery.join().unwrap().unwrap());
+            runtime.delete(fresh.id).unwrap();
+        });
         let pending = runtime.store().unwrap().pending_sandboxes().unwrap();
         assert_eq!(
             pending.iter().map(|sandbox| sandbox.id).collect::<Vec<_>>(),
