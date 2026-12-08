@@ -1,0 +1,8 @@
+paperplanes 0.0.0
+pilot 0.1.0-alpha.3
+Firecracker v1.14.1
+5c3dac371c847d2d27644f6946f28190d9e7094421d504c7cc52ce3130f02cbe  /usr/local/bin/paperplanes
+19738cafc3109bc7c49a40c55faa24a8507733dde848847ce2578c4383bfaaad  /usr/local/bin/pilot
+9ff04496f28c103e86d88f37e4aa9077dd8ffba53925e5920a276ef12aadee67  /var/lib/paperplanes/assets/agent-rootfs.ext4
+7.0.0-1021-aws
+MemTotal:       197673824 kB

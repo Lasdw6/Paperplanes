@@ -1,0 +1,66 @@
+{
+  "runtime": {
+    "version": "v0.1.0-alpha.13",
+    "commit": "c710f8f76a42649c23c41ea6a54887093686ef70",
+    "artifact_sha256": "5c3dac371c847d2d27644f6946f28190d9e7094421d504c7cc52ce3130f02cbe",
+    "binary_sha256": "5c3dac371c847d2d27644f6946f28190d9e7094421d504c7cc52ce3130f02cbe",
+    "guest_image_sha256": "9ff04496f28c103e86d88f37e4aa9077dd8ffba53925e5920a276ef12aadee67"
+  },
+  "pilot": {
+    "version": "v0.1.0-alpha.3",
+    "commit": "4b48d94ee7e961f0008eea5992cdad801d22f078",
+    "binary_sha256": "19738cafc3109bc7c49a40c55faa24a8507733dde848847ce2578c4383bfaaad",
+    "artifact_sha256": "e59b45cd3b69cb02b4f9b927ece6bcbd2e0bb4aa30b67588dbe52d4b2d7b378c"
+  },
+  "host": "EC2 m5zn.metal On-Demand in us-east-2b, Ubuntu 24.04, 60 GiB boot memory cap, 400 GiB gp3 reflink-enabled XFS sandbox volume (3,000 IOPS and 125 MiB/s), 4 GiB gp3 ext4 SQLite state volume",
+  "runner": "Separate EC2 c7i.large On-Demand in us-east-2b, Ubuntu 24.04, Node 24.23.0, private SSH API tunnel and separate SSH telemetry",
+  "firecracker": "v1.14.1",
+  "evidence": {
+    "soak": "https://github.com/Lasdw6/Paperplanes/blob/main/docs/reliability/v0.1.0-alpha.13-evidence/soak/report.json",
+    "Soak summary": "https://github.com/Lasdw6/Paperplanes/blob/main/docs/reliability/v0.1.0-alpha.13-evidence/soak/summary.md",
+    "Evidence index": "https://github.com/Lasdw6/Paperplanes/blob/main/docs/reliability/v0.1.0-alpha.13-evidence/README.md",
+    "Soak events": "https://github.com/Lasdw6/Paperplanes/blob/main/docs/reliability/v0.1.0-alpha.13-evidence/soak/events.jsonl.gz",
+    "Host samples": "https://github.com/Lasdw6/Paperplanes/blob/main/docs/reliability/v0.1.0-alpha.13-evidence/soak/host.jsonl.gz",
+    "Density calibration": "https://github.com/Lasdw6/Paperplanes/blob/main/docs/reliability/v0.1.0-alpha.13-evidence/density/report.json",
+    "Crash operator recovery": "https://github.com/Lasdw6/Paperplanes/blob/main/docs/reliability/v0.1.0-alpha.13-evidence/crash-operator-recovery.txt",
+    "Crash mount journal": "https://github.com/Lasdw6/Paperplanes/blob/main/docs/reliability/v0.1.0-alpha.13-evidence/crash-state-mount-journal.txt",
+    "SQLite operator recovery": "https://github.com/Lasdw6/Paperplanes/blob/main/docs/reliability/v0.1.0-alpha.13-evidence/sqlite-operator-recovery.txt",
+    "lease": "https://github.com/Lasdw6/Paperplanes/blob/main/docs/reliability/v0.1.0-alpha.13-evidence/lease.json",
+    "Release metadata": "https://github.com/Lasdw6/Paperplanes/blob/main/docs/reliability/v0.1.0-alpha.13-evidence/release-metadata.json",
+    "Metal preflight": "https://github.com/Lasdw6/Paperplanes/blob/main/docs/reliability/v0.1.0-alpha.13-evidence/preflight.json",
+    "Earlier preflight and lease provenance": "https://github.com/Lasdw6/Paperplanes/blob/main/docs/reliability/v0.1.0-alpha.13-evidence/prior-preflight/README.md",
+    "Installed hashes": "https://github.com/Lasdw6/Paperplanes/blob/main/docs/reliability/v0.1.0-alpha.13-evidence/installed-provenance.txt",
+    "Clone initiation": "https://github.com/Lasdw6/Paperplanes/blob/main/docs/reliability/v0.1.0-alpha.13-evidence/clone-init.json",
+    "AWS teardown": "https://github.com/Lasdw6/Paperplanes/blob/main/docs/reliability/v0.1.0-alpha.13-evidence/aws-cleanup-audit.json",
+    "Estimated spend": "https://github.com/Lasdw6/Paperplanes/blob/main/docs/reliability/v0.1.0-alpha.13-evidence/cost-estimate.json",
+    "Staged build and attestation": "https://github.com/Lasdw6/Paperplanes/actions/runs/47742263744"
+  },
+  "notes": [
+    "The stock and installed reboots use the merged metal preflight guide. The final preflight applies a 60 GiB boot cap so the stock memory pressure injector can stay within its 64 GiB safety bound.",
+    "The Pilot is enrolled read-only against an isolated, protocol-compatible mutual TLS console on the runner. The fixture verified its connection and a runtime.health request. The hosted console path and passkey approvals were outside this Pilot connection test.",
+    "The runner allowed up to 30 minutes to observe reboot recovery and retained the 180-second reboot and crash-host gate thresholds.",
+    "The hosted lease fixture is the earlier attested alpha.13 nested-KVM run, with 10 of 10 trials and empty authenticated inventory before and after the probe.",
+    "The soak uses the full measured knee when a 0.8 load fraction would leave fewer than the calibrated two or three lanes. With two lanes, the agent and parked roles share one lane.",
+    "After the abrupt crash the state mapper was present without a UUID device link. The operator refreshed udev metadata, mounted the configured UUID, and started the API. Crash recovery timing includes that intervention. The offline check ran before runtime startup. The one sampled disk passed the filesystem check and its marker hash matched.",
+    "At 08:20:14 UTC the SQLite state-device fault caused ext4 journal errors. The state filesystem remounted read-only and then unmounted, and systemd stopped the API. The adapter restored the linear mapping but exited with status 1. The harness recorded a failed observation with no recovery time. At 08:36 UTC the operator replayed the journal with e2fsck, refreshed udev, mounted the configured UUID, and started the API. Health returned at 08:36:28 UTC and a separate read-only SQLite quick_check returned ok. The gap after the fault window stays in the steady-state SLIs as classified by the harness.",
+    "The recorder reported 10 telemetry errors. Steady-state telemetry failures triggered the combined run, cleanup, telemetry or clone-init gate check. Clone initiation passed, the soak reached its planned duration, and the final resource checkpoint completed.",
+    "Single-host measurements leave the monthly fleet availability SLI unmeasured."
+  ],
+  "issues": {
+    "kill-server": "https://github.com/Lasdw6/Paperplanes/issues/131",
+    "restart-server": "https://github.com/Lasdw6/Paperplanes/issues/131",
+    "host-memory-pressure": "https://github.com/Lasdw6/Paperplanes/issues/130",
+    "near-full-sandboxes": "https://github.com/Lasdw6/Paperplanes/issues/91",
+    "spot-notice": "https://github.com/Lasdw6/Paperplanes/issues/60",
+    "reboot": "https://github.com/Lasdw6/Paperplanes/issues/132",
+    "crash-host": "https://github.com/Lasdw6/Paperplanes/issues/133",
+    "upgrade": "https://github.com/Lasdw6/Paperplanes/issues/134",
+    "sqlite-fsync": "https://github.com/Lasdw6/Paperplanes/issues/138"
+  },
+  "follow_ups": {
+    "Spot interruption notice and drain signal": "https://github.com/Lasdw6/Paperplanes/issues/60",
+    "In-place upgrade evidence gap": "https://github.com/Lasdw6/Paperplanes/issues/134"
+  },
+  "spend_usd": 106.45061115566347,
+  "spend_basis": "estimated Ohio On-Demand EC2, gp3 and IPv4 for the retry fixture"
+}

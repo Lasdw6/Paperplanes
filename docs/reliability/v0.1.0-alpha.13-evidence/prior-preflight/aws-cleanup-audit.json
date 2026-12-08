@@ -1,0 +1,19 @@
+{
+  "run": "pp-rel13-df0a7c093f7846caa8d1d98e5d6e281c",
+  "region": "us-east-2",
+  "termination_requested_utc": "2026-12-07T04:48:07.8183284Z",
+  "live_instances": [],
+  "volumes": [],
+  "interfaces": [],
+  "vpcs": [],
+  "subnets": [],
+  "gateways": [],
+  "route_tables": [],
+  "security_groups": [],
+  "security_group_rules": [],
+  "network_acls": [],
+  "elastic_ips": [],
+  "open_spot": [],
+  "live_region_metal_count": 0,
+  "verified_utc": "2026-12-07T05:12:13.4637774Z"
+}

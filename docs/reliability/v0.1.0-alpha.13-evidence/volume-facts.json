@@ -1,0 +1,30 @@
+[
+  {
+    "GiB": 400,
+    "Type": "gp3",
+    "IOPS": 3000,
+    "Throughput": 125,
+    "Encrypted": true
+  },
+  {
+    "GiB": 4,
+    "Type": "gp3",
+    "IOPS": 3000,
+    "Throughput": 125,
+    "Encrypted": true
+  },
+  {
+    "GiB": 32,
+    "Type": "gp3",
+    "IOPS": 3000,
+    "Throughput": 125,
+    "Encrypted": true
+  },
+  {
+    "GiB": 40,
+    "Type": "gp3",
+    "IOPS": 3000,
+    "Throughput": 125,
+    "Encrypted": true
+  }
+]

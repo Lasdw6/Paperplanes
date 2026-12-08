@@ -1,0 +1,69 @@
+{
+  "run_id": "d8f61328-390c-4fdd-9ec0-897ba2fd219a",
+  "trials": 10,
+  "attempts": 10,
+  "success": 10,
+  "success_rate": 1,
+  "results": [
+    {
+      "attempt_key": "bb7613ed-eef2-4816-85d5-a0837fe97395",
+      "outcome": "ok",
+      "sandbox_id": "314c7d72-bd59-4683-89d2-0dd18ac9714c",
+      "latency_ms": 12.381022000000002
+    },
+    {
+      "attempt_key": "7770bd21-b020-40e9-b23e-badfe9342ca1",
+      "outcome": "ok",
+      "sandbox_id": "c09862a8-b535-49ef-9984-b8d7668a6585",
+      "latency_ms": 12.679894000000786
+    },
+    {
+      "attempt_key": "d8465223-4b4d-4913-ad0f-075632254cf3",
+      "outcome": "ok",
+      "sandbox_id": "4923c3ad-6a35-492d-8228-5bdc3ff3b886",
+      "latency_ms": 12.331490999997186
+    },
+    {
+      "attempt_key": "f57c3bc7-8af6-43a2-aa43-ef06b9eb6d76",
+      "outcome": "ok",
+      "sandbox_id": "3cdc087f-0329-404b-b5ad-0867b67ae857",
+      "latency_ms": 12.361936000001151
+    },
+    {
+      "attempt_key": "ed6fbc59-9978-4d85-a57f-cfd318edcaf0",
+      "outcome": "ok",
+      "sandbox_id": "ed86246a-69ee-450c-a4a6-2678b7a16fec",
+      "latency_ms": 12.022186999995029
+    },
+    {
+      "attempt_key": "edb92317-e13f-428d-bd3e-2265a87c2eb7",
+      "outcome": "ok",
+      "sandbox_id": "b3e8d21c-e514-45f8-a8fb-6e9a25cddbc3",
+      "latency_ms": 11.772173999997904
+    },
+    {
+      "attempt_key": "e7879ca6-1415-45bb-8274-b4699c90b533",
+      "outcome": "ok",
+      "sandbox_id": "8fdbe15c-8c04-4233-a5fc-188d2210fcb0",
+      "latency_ms": 12.55741899998975
+    },
+    {
+      "attempt_key": "a31a1b78-10c9-43c0-a374-ffba48818738",
+      "outcome": "ok",
+      "sandbox_id": "917e7650-e32d-47c1-88d1-29626c33ad23",
+      "latency_ms": 12.682139999989886
+    },
+    {
+      "attempt_key": "80fa3b02-6987-42ff-a10a-d240f1a8c7fa",
+      "outcome": "ok",
+      "sandbox_id": "706bf38b-65c4-4925-8c4c-9130c56158e7",
+      "latency_ms": 12.55719599997974
+    },
+    {
+      "attempt_key": "24c9314c-9352-4f15-9f68-07eaef74ea3e",
+      "outcome": "ok",
+      "sandbox_id": "9c76d1bc-d15c-41aa-bfb0-73fad3d96a08",
+      "latency_ms": 11.051276999991387
+    }
+  ]
+}

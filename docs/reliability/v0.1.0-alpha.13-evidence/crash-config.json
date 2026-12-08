@@ -1,0 +1,5 @@
+{
+  "host": "rel13-metal",
+  "host_script": "/usr/local/libexec/paperplanes-bench/reliability/host.py",
+  "disk_check": "/usr/local/libexec/paperplanes-bench/reliability/disk-check.py"
+}

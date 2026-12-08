@@ -1,0 +1,8 @@
+2026-12-07T22:12:22Z
+Before recovery, mapper dm-0 is present and state UUID link is absent
+/var/lib/paperplanes/server e38ccdc8-28c6-419e-b407-cae85514544c ext4   rw,relatime
+active
+curl: (7) Failed to connect to 127.0.0.1 port 8080 after 0 ms: Couldn't connect to server
+2026-12-07T22:12:36Z
+active
+{"status":"ok"}
