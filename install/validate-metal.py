@@ -130,7 +130,7 @@ def await_health():
     for _ in range(30):
         try:
             body, _ = expect(200, call("GET", "/v0/healthz"))
-            assert body == {"status": "ok"}
+            assert body["status"] == "ok"
             return
         except ConnectionError:
             time.sleep(1)

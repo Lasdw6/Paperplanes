@@ -10,6 +10,7 @@ paths:
     get:
       tags:
       - health
+      description: The HTTP status and status field report runtime availability. The optional recovery object reports the state of background recovery.
       operationId: getHealth
       responses:
         '200':
@@ -1169,6 +1170,10 @@ components:
       required:
       - status
       properties:
+        recovery:
+          oneOf:
+          - type: 'null'
+          - $ref: '#/components/schemas/RecoveryHealth'
         status:
           $ref: '#/components/schemas/HealthStatus'
     HealthStatus:
@@ -1338,6 +1343,96 @@ components:
           type: string
         template_id:
           type: string
+    RecoveryCheck_ReconciliationStatus:
+      type: object
+      required:
+      - status
+      - degraded
+      - consecutive_failures
+      properties:
+        consecutive_failures:
+          type: integer
+          format: int32
+          minimum: 0
+        degraded:
+          type: boolean
+        last_error_class:
+          oneOf:
+          - type: 'null'
+          - $ref: '#/components/schemas/RecoveryErrorClass'
+            description: Class of the most recent failure in the current streak.
+        last_success_at_ms:
+          type:
+          - integer
+          - 'null'
+          format: int64
+          description: Unix time in milliseconds of the most recent successful check.
+          minimum: 0
+        status:
+          type: string
+          enum:
+          - pending
+          - ok
+          - failing
+    RecoveryCheck_WarmPoolStatus:
+      type: object
+      required:
+      - status
+      - degraded
+      - consecutive_failures
+      properties:
+        consecutive_failures:
+          type: integer
+          format: int32
+          minimum: 0
+        degraded:
+          type: boolean
+        last_error_class:
+          oneOf:
+          - type: 'null'
+          - $ref: '#/components/schemas/RecoveryErrorClass'
+            description: Class of the most recent failure in the current streak.
+        last_success_at_ms:
+          type:
+          - integer
+          - 'null'
+          format: int64
+          description: Unix time in milliseconds of the most recent successful check.
+          minimum: 0
+        status:
+          type: string
+          enum:
+          - preparing
+          - ready
+          - failing
+    RecoveryErrorClass:
+      type: string
+      enum:
+      - storage
+      - node
+      - capacity
+      - configuration
+      - internal
+      - warm_template
+      - warm_refill
+    RecoveryHealth:
+      type: object
+      required:
+      - degraded
+      - reconciliation
+      properties:
+        degraded:
+          type: boolean
+          description: A reconciliation or warm-pool failure streak crossed its alert threshold.
+        reconciliation:
+          $ref: '#/components/schemas/RecoveryCheck_ReconciliationStatus'
+        warm_pools:
+          type: object
+          description: Most recent warm-pool health reported by the node, keyed by profile ID.
+          additionalProperties:
+            $ref: '#/components/schemas/RecoveryCheck_WarmPoolStatus'
+          propertyNames:
+            type: string
     Sandbox:
       type: object
       required:

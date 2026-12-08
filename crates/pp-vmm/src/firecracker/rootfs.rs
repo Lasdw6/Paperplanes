@@ -16,6 +16,7 @@ use std::{
     path::{Path, PathBuf},
     process::Command,
     sync::Mutex,
+    time::Instant,
 };
 
 pub(super) const LEGACY_ROOT: &str = "rootfs.ext4";
@@ -162,7 +163,10 @@ impl VerifiedBases {
             }
             return base.file.try_clone();
         }
+        let started = Instant::now();
+        let bytes = stamp.size;
         let base = PinnedBase::verify(file, stamp, digest, check)?;
+        tracing::info!(target: "pp_startup", %digest, bytes, elapsed_ms = started.elapsed().as_millis() as u64, "base image verified");
         let file = base.file.try_clone()?;
         bases.insert(digest.to_owned(), base);
         Ok(file)

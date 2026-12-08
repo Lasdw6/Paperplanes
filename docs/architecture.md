@@ -50,7 +50,7 @@ include <code>memory</code>, <code>disk</code>, <code>file descriptors</code>,
 Within the local account, idempotency keys replay published create responses
 for 24 hours, including
 after deletion. Admission reclaims an expired key when reusing it. The
-server sweeps expired keys on startup and once a minute while running.
+server sweeps expired keys once a minute while running.
 A failed boot releases its reservation after the node confirms cleanup. On
 restart the server retries cleanup for incomplete reservations it owns.
 
@@ -242,12 +242,20 @@ agent steps <code>CLOCK_REALTIME</code>. Paused VM clock synchronization uses
 the same path. Snapshot and restore are node operations in this phase.
 The public runtime API exposes cold create, pause, and resume.
 
-The node syncs each VM record before starting the jailer. On restart the node
-terminates stale VM cgroups and removes their jail directories, network
-namespaces, TAPs, veth links, and nftables tables. The server reconciles its
-inventory and releases reservations after the node reports clean state.
-Reconciliation runs in the background and continues past individual cleanup
-failures. Completed snapshots remain in the sandbox filesystem. Before
+The node syncs each VM record before starting the jailer. On restart it
+cleans up stale cgroups, network namespaces, TAPs, veth links, nftables tables,
+and jail directories before serving creates. It removes independent cgroups
+and jails with up to eight workers. Once the host firewall is installed, it
+can build a network stack and boot a verified image on demand while the pools
+refill in the background. A base image is hashed on its first use in each node
+process. Subsequent launches reuse the verified inode while its identity and
+contents metadata match.
+
+The API opens its state database and checks the node protocol before serving.
+The background reconciler runs up to eight cleanup requests at a time and keeps
+each reservation charged until the node confirms cleanup. The installed API
+service allows up to 15 seconds for in-flight requests to drain on stop.
+Completed snapshots remain in the sandbox filesystem. Before
 isolating its raw restore, the metal validator delegates the API stop and
 bounded restart to a systemd watchdog. Installer assets and SQLite
 live under <code>/var/lib/paperplanes</code>.

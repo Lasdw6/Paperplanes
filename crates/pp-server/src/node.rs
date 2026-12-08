@@ -8,7 +8,7 @@ use axum::{
     http::{HeaderMap, StatusCode},
     routing::post,
 };
-use pp_api::NODE_PROTOCOL_VERSION;
+use pp_api::{NODE_PROTOCOL_VERSION, RecoveryCheck, WarmPoolStatus};
 use pp_guest::{Reply as GuestReply, Request as GuestRequest};
 use pp_profile::{Profile, StartMode};
 use pp_vmm::{
@@ -17,7 +17,7 @@ use pp_vmm::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     num::NonZeroUsize,
     sync::{
         Arc, Mutex,
@@ -127,6 +127,8 @@ pub(crate) enum NodeReply {
     Inventory {
         machines: Vec<Uuid>,
         untracked_jails: Vec<Uuid>,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        warm_pools: BTreeMap<String, RecoveryCheck<WarmPoolStatus>>,
     },
     Diagnostics(NodeDiagnostics),
     Guest(GuestReply),
@@ -620,6 +622,7 @@ pub(crate) fn apply(
             return Ok(NodeReply::Inventory {
                 machines: vmm.inventory()?,
                 untracked_jails: vmm.untracked_jails()?,
+                warm_pools: vmm.warm_pool_health(),
             });
         }
         NodeRequest::Create { .. } | NodeRequest::HostedCreate { .. } => {

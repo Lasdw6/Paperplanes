@@ -1,0 +1,455 @@
+{
+  "control": {
+    "revision": "5ebca64adfbc47037e1c17dc826fb0fe7e93e579",
+    "binary_sha256": "cf401fbb36ccbf9b9e11a11b2887dfe923b71900b01667e2231fa5c7850134f2",
+    "run_id": "86d807da-9365-4367-99d4-b67385371d61",
+    "started_unix_ms": 1796729313766,
+    "measured_ms": 370000,
+    "workload_lanes": 1,
+    "density": {
+      "last_pass": 1,
+      "first_fail": 2,
+      "evidence": [],
+      "passing_attempts": 20,
+      "failing_attempts": 2
+    },
+    "recovery_probe_interval_ms": 1000,
+    "first_post_reboot_cold_launch_s": null,
+    "faults": [
+      {
+        "name": "kill-server",
+        "scheduled_seconds": 20,
+        "fault_started_unix_ms": 1796729333768,
+        "scheduled_reset_unix_ms": null,
+        "recovery_ms": 16398,
+        "status": "pass",
+        "failure_reason": null,
+        "probes": {
+          "create_attempts": 17,
+          "capacity_rejections": 0,
+          "capacity_by_scope": {},
+          "verified_round_trips": 11
+        },
+        "checks": {
+          "fault applied": true,
+          "service process replaced": true,
+          "three fresh create and exec round trips": true,
+          "surviving sentinels preserved": true,
+          "no fault resource leaks": true,
+          "launch disk credit balance": true,
+          "SQLite quick_check": true
+        },
+        "residual_resources": []
+      },
+      {
+        "name": "restart-server",
+        "scheduled_seconds": 85,
+        "fault_started_unix_ms": 1796729398767,
+        "scheduled_reset_unix_ms": null,
+        "recovery_ms": 10400,
+        "status": "pass",
+        "failure_reason": null,
+        "probes": {
+          "create_attempts": 11,
+          "capacity_rejections": 0,
+          "capacity_by_scope": {},
+          "verified_round_trips": 9
+        },
+        "checks": {
+          "fault applied": true,
+          "service process replaced": true,
+          "three fresh create and exec round trips": true,
+          "surviving sentinels preserved": true,
+          "no fault resource leaks": true,
+          "launch disk credit balance": true,
+          "SQLite quick_check": true
+        },
+        "residual_resources": []
+      },
+      {
+        "name": "reboot",
+        "scheduled_seconds": 150,
+        "fault_started_unix_ms": 1796729463766,
+        "scheduled_reset_unix_ms": 1796729469518,
+        "recovery_ms": 35586,
+        "status": "pass",
+        "failure_reason": null,
+        "probes": {
+          "create_attempts": 7,
+          "capacity_rejections": 0,
+          "capacity_by_scope": {},
+          "verified_round_trips": 7
+        },
+        "checks": {
+          "fault applied": true,
+          "three fresh create and exec round trips": true,
+          "host boot ID changed": true,
+          "pre-fault sandbox VMMs gone": true,
+          "warm pool repopulated": true,
+          "no fault resource leaks": true,
+          "launch disk credit balance": true,
+          "SQLite quick_check": true
+        },
+        "residual_resources": []
+      }
+    ],
+    "reboot_probes": [
+      {
+        "started_after_reset_ms": 33323,
+        "completed_after_reset_ms": 33829,
+        "outcome": "ok"
+      },
+      {
+        "started_after_reset_ms": 34324,
+        "completed_after_reset_ms": 34728,
+        "outcome": "ok"
+      },
+      {
+        "started_after_reset_ms": 35323,
+        "completed_after_reset_ms": 35586,
+        "outcome": "ok"
+      }
+    ],
+    "reboot_first_host_observation_ms": 20634,
+    "reboot_journal_monotonic_seconds": [
+      "5.261344 2026-12-08T11:31:25.296476Z  INFO pp_vmm::firecracker::network::pool: network pool prepared target=16 ready=16",
+      "23.499982 2026-12-08T11:31:43.535139Z  INFO pp_vmm::firecracker::warm: warm pool prepared profile=agent target=16 ready=16",
+      "23.616585 2026-12-08T11:31:43.651719Z  INFO paperplanes: Paperplanes listening address=127.0.0.1:8080"
+    ],
+    "final_active_sqlite_rows": 0,
+    "final_sqlite_quick_check": [
+      "ok"
+    ],
+    "final_residual_resources": []
+  },
+  "first_candidate": {
+    "revision": "2c93665fd4ae8e5638f65ab4ecd56a81189f0571",
+    "binary_sha256": "14e2bc12075fd09e1da8aa478b9241fd97ca87466b0f108a8ce3c0471b066d57",
+    "run_id": "3959c1fe-4067-495a-aef5-cac50bccb23a",
+    "started_unix_ms": 1796730192782,
+    "measured_ms": 370000,
+    "workload_lanes": 1,
+    "density": {
+      "last_pass": 1,
+      "first_fail": 2,
+      "evidence": [],
+      "passing_attempts": 20,
+      "failing_attempts": 2
+    },
+    "recovery_probe_interval_ms": 1000,
+    "first_post_reboot_cold_launch_s": 13.193092,
+    "faults": [
+      {
+        "name": "kill-server",
+        "scheduled_seconds": 20,
+        "fault_started_unix_ms": 1796730212784,
+        "scheduled_reset_unix_ms": null,
+        "recovery_ms": 14284,
+        "status": "pass",
+        "failure_reason": null,
+        "probes": {
+          "create_attempts": 15,
+          "capacity_rejections": 0,
+          "capacity_by_scope": {},
+          "verified_round_trips": 9
+        },
+        "checks": {
+          "fault applied": true,
+          "service process replaced": true,
+          "three fresh create and exec round trips": true,
+          "surviving sentinels preserved": true,
+          "no fault resource leaks": true,
+          "launch disk credit balance": true,
+          "SQLite quick_check": true
+        },
+        "residual_resources": []
+      },
+      {
+        "name": "restart-server",
+        "scheduled_seconds": 85,
+        "fault_started_unix_ms": 1796730277782,
+        "scheduled_reset_unix_ms": null,
+        "recovery_ms": 9489,
+        "status": "pass",
+        "failure_reason": null,
+        "probes": {
+          "create_attempts": 10,
+          "capacity_rejections": 0,
+          "capacity_by_scope": {},
+          "verified_round_trips": 10
+        },
+        "checks": {
+          "fault applied": true,
+          "service process replaced": true,
+          "three fresh create and exec round trips": true,
+          "surviving sentinels preserved": true,
+          "no fault resource leaks": true,
+          "launch disk credit balance": true,
+          "SQLite quick_check": true
+        },
+        "residual_resources": []
+      },
+      {
+        "name": "reboot",
+        "scheduled_seconds": 150,
+        "fault_started_unix_ms": 1796730342782,
+        "scheduled_reset_unix_ms": 1796730349209,
+        "recovery_ms": 33524,
+        "status": "pass",
+        "failure_reason": null,
+        "probes": {
+          "create_attempts": 12,
+          "capacity_rejections": 0,
+          "capacity_by_scope": {},
+          "verified_round_trips": 10
+        },
+        "checks": {
+          "fault applied": true,
+          "three fresh create and exec round trips": true,
+          "host boot ID changed": true,
+          "pre-fault sandbox VMMs gone": true,
+          "warm pool repopulated": true,
+          "no fault resource leaks": true,
+          "launch disk credit balance": true,
+          "SQLite quick_check": true
+        },
+        "residual_resources": []
+      }
+    ],
+    "reboot_probes": [
+      {
+        "started_after_reset_ms": 15623,
+        "completed_after_reset_ms": 21150,
+        "outcome": "ok"
+      },
+      {
+        "started_after_reset_ms": 21287,
+        "completed_after_reset_ms": 23098,
+        "outcome": "ok"
+      },
+      {
+        "started_after_reset_ms": 23263,
+        "completed_after_reset_ms": 26764,
+        "outcome": "ok"
+      },
+      {
+        "started_after_reset_ms": 27032,
+        "completed_after_reset_ms": 30281,
+        "outcome": "failed"
+      },
+      {
+        "started_after_reset_ms": 30282,
+        "completed_after_reset_ms": 32201,
+        "outcome": "ok"
+      },
+      {
+        "started_after_reset_ms": 32311,
+        "completed_after_reset_ms": 32621,
+        "outcome": "ok"
+      },
+      {
+        "started_after_reset_ms": 33312,
+        "completed_after_reset_ms": 33524,
+        "outcome": "ok"
+      }
+    ],
+    "reboot_first_host_observation_ms": 14210,
+    "reboot_journal_monotonic_seconds": [
+      "4.830092 2026-12-08T11:46:03.840093Z  INFO pp_startup: stale VM cgroups removed count=0 elapsed_ms=0",
+      "4.859350 2026-12-08T11:46:03.870083Z  INFO pp_startup: stale VM networks removed elapsed_ms=29",
+      "4.866806 2026-12-08T11:46:03.877335Z  INFO pp_startup: stale VM jails removed count=2 elapsed_ms=7",
+      "4.990310 2026-12-08T11:46:04.001055Z  INFO pp_vmm::firecracker::network::pool: network pool refill scheduled target=16",
+      "5.005567 2026-12-08T11:46:04.016313Z  INFO pp_startup: Paperplanes node ready elapsed_ms=224",
+      "5.143260 2026-12-08T11:46:04.153850Z  INFO pp_startup: API state opened elapsed_ms=64",
+      "5.169389 2026-12-08T11:46:04.180131Z  INFO pp_startup: Paperplanes API ready address=127.0.0.1:8080 elapsed_ms=24",
+      "11.177578 2026-12-08T11:46:10.188192Z  INFO create_phase{sandbox=6e1435f5-81dc-40bf-a575-7f35ca4a908c phase=\"disk_stage\"}: pp_startup: base image verified digest=9ff04496f28c103e86d88f37e4aa9077dd8ffba53925e5920a276ef12aadee67 bytes=4294967296 elapsed_ms=6179",
+      "23.434106 2026-12-08T11:46:22.444838Z  INFO pp_vmm::firecracker::warm: warm template prepared profile=agent target=16"
+    ],
+    "final_active_sqlite_rows": 0,
+    "final_sqlite_quick_check": [
+      "ok"
+    ],
+    "final_residual_resources": []
+  },
+  "candidate": {
+    "revision": "3d9d9b1a369b34d872e614fed9fc7f4ac9fffa15",
+    "binary_sha256": "9d628874c21b3f1af20debfc14b45558a04e01c0ee3ba1075dd4ca8e7bbbc7c6",
+    "run_id": "7576a9e7-f9ae-4b26-ae24-25dc82f2f7d0",
+    "started_unix_ms": 1796731093050,
+    "measured_ms": 249619.4989,
+    "workload_lanes": 1,
+    "density": {
+      "last_pass": 2,
+      "first_fail": null,
+      "evidence": [],
+      "passing_attempts": 2,
+      "failing_attempts": 0
+    },
+    "recovery_probe_interval_ms": 1000,
+    "first_post_reboot_cold_launch_s": 14.466843,
+    "faults": [
+      {
+        "name": "kill-server",
+        "scheduled_seconds": 20,
+        "fault_started_unix_ms": 1796731113052,
+        "scheduled_reset_unix_ms": null,
+        "recovery_ms": 15285,
+        "status": "pass",
+        "failure_reason": null,
+        "probes": {
+          "create_attempts": 16,
+          "capacity_rejections": 0,
+          "capacity_by_scope": {},
+          "verified_round_trips": 9
+        },
+        "checks": {
+          "fault applied": true,
+          "service process replaced": true,
+          "three fresh create and exec round trips": true,
+          "surviving sentinels preserved": true,
+          "no fault resource leaks": true,
+          "launch disk credit balance": true,
+          "SQLite quick_check": true
+        },
+        "residual_resources": []
+      },
+      {
+        "name": "restart-server",
+        "scheduled_seconds": 85,
+        "fault_started_unix_ms": 1796731178051,
+        "scheduled_reset_unix_ms": null,
+        "recovery_ms": 8233,
+        "status": "pass",
+        "failure_reason": null,
+        "probes": {
+          "create_attempts": 9,
+          "capacity_rejections": 0,
+          "capacity_by_scope": {},
+          "verified_round_trips": 8
+        },
+        "checks": {
+          "fault applied": true,
+          "service process replaced": true,
+          "three fresh create and exec round trips": true,
+          "surviving sentinels preserved": true,
+          "no fault resource leaks": true,
+          "launch disk credit balance": true,
+          "SQLite quick_check": true
+        },
+        "residual_resources": []
+      },
+      {
+        "name": "reboot",
+        "scheduled_seconds": 150,
+        "fault_started_unix_ms": 1796731243051,
+        "scheduled_reset_unix_ms": 1796731248334,
+        "recovery_ms": 33890,
+        "status": "pass",
+        "failure_reason": null,
+        "probes": {
+          "create_attempts": 9,
+          "capacity_rejections": 0,
+          "capacity_by_scope": {},
+          "verified_round_trips": 8
+        },
+        "checks": {
+          "fault applied": true,
+          "three fresh create and exec round trips": true,
+          "host boot ID changed": true,
+          "pre-fault sandbox VMMs gone": true,
+          "warm pool repopulated": true,
+          "no fault resource leaks": true,
+          "launch disk credit balance": true,
+          "SQLite quick_check": true
+        },
+        "residual_resources": []
+      }
+    ],
+    "reboot_probes": [
+      {
+        "started_after_reset_ms": 17751,
+        "completed_after_reset_ms": 22648,
+        "outcome": "ok"
+      },
+      {
+        "started_after_reset_ms": 22760,
+        "completed_after_reset_ms": 24398,
+        "outcome": "ok"
+      },
+      {
+        "started_after_reset_ms": 24542,
+        "completed_after_reset_ms": 27879,
+        "outcome": "ok"
+      },
+      {
+        "started_after_reset_ms": 28023,
+        "completed_after_reset_ms": 31793,
+        "outcome": "ok"
+      },
+      {
+        "started_after_reset_ms": 32015,
+        "completed_after_reset_ms": 33890,
+        "outcome": "ok"
+      }
+    ],
+    "reboot_first_host_observation_ms": 20437,
+    "reboot_journal_monotonic_seconds": [
+      "6.261463 2026-12-08T12:01:05.276801Z  INFO pp_startup: stale VM cgroups removed count=0 elapsed_ms=0",
+      "6.291286 2026-12-08T12:01:05.309683Z  INFO pp_startup: stale VM networks removed elapsed_ms=32",
+      "6.302388 2026-12-08T12:01:05.321018Z  INFO pp_startup: stale VM jails removed count=2 elapsed_ms=11",
+      "6.394801 2026-12-08T12:01:05.413433Z  INFO pp_vmm::firecracker::network::pool: network pool refill scheduled target=16",
+      "6.413482 2026-12-08T12:01:05.432099Z  INFO pp_startup: Paperplanes node ready elapsed_ms=209",
+      "6.527755 2026-12-08T12:01:05.546378Z  INFO pp_startup: API state opened elapsed_ms=57",
+      "6.554339 2026-12-08T12:01:05.572956Z  INFO pp_startup: Paperplanes API ready address=127.0.0.1:8080 elapsed_ms=24",
+      "12.580598 2026-12-08T12:01:11.599068Z  INFO create_phase{sandbox=240218b2-272e-4fb0-82f1-f7e4ac6c7bed phase=\"disk_stage\"}: pp_startup: base image verified digest=9ff04496f28c103e86d88f37e4aa9077dd8ffba53925e5920a276ef12aadee67 bytes=4294967296 elapsed_ms=6179",
+      "24.238564 2026-12-08T12:01:23.257183Z  INFO pp_vmm::firecracker::warm: warm template prepared profile=agent target=16"
+    ],
+    "final_active_sqlite_rows": 0,
+    "final_sqlite_quick_check": [
+      "ok"
+    ],
+    "final_residual_resources": []
+  },
+  "long_exec_restart": {
+    "control": {
+      "existing_guest_exec": "exit 0",
+      "api_reachable_s": 33.087,
+      "same_guest_running": true,
+      "marker_present": true
+    },
+    "candidate": {
+      "existing_guest_exec": "RemoteDisconnected",
+      "api_reachable_s": 15.3,
+      "same_guest_running": true,
+      "marker_present": true
+    }
+  },
+  "aws_cleanup": {
+    "time_utc": "2026-12-08T12:06:22.4696798Z",
+    "instances": [
+      [
+        "i-0fab060cb9de7c76f",
+        "terminated"
+      ],
+      [
+        "i-0429da1b95ab6c100",
+        "terminated"
+      ]
+    ],
+    "spot_requests": [
+      [
+        "sir-5mng1dwh",
+        "closed",
+        "instance-terminated-by-user"
+      ],
+      [
+        "sir-cxvrighh",
+        "cancelled",
+        "instance-terminated-by-user"
+      ]
+    ],
+    "volumes": [],
+    "interfaces": [],
+    "security_groups": []
+  }
+}

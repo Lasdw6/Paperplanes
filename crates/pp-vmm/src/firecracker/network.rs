@@ -34,7 +34,7 @@ const HOST_TABLE: &str = "paperplanes_host";
 const HOST_LOCK_DIR: &str = "/run/paperplanes-host";
 
 /// Owns the host network and cgroups even when nodes use different state paths.
-pub(super) struct HostNetwork(File);
+pub(super) struct HostNetwork(File, Mutex<bool>);
 
 impl HostNetwork {
     pub(super) fn lock() -> io::Result<Self> {
@@ -56,7 +56,7 @@ impl HostNetwork {
             io::Error::other(format!("could not lock {HOST_LOCK_DIR}: {error}"))
         })?;
         fs::create_dir_all("/run/netns")?;
-        Ok(Self(directory))
+        Ok(Self(directory, Mutex::new(false)))
     }
 
     fn command(&self, program: &str) -> Command {
@@ -78,6 +78,21 @@ impl HostNetwork {
 
     fn ip(&self, args: &[&str]) -> io::Result<()> {
         output(self.command("ip").args(args)).map(drop)
+    }
+
+    fn add_namespace(&self, name: &str) -> io::Result<()> {
+        let mut initialized = self
+            .1
+            .lock()
+            .map_err(|_| io::Error::other("network namespace initialization lock poisoned"))?;
+        if !*initialized {
+            // The first ip netns add initializes the shared mount in /run/netns.
+            self.ip(&["netns", "add", name])?;
+            *initialized = true;
+            return Ok(());
+        }
+        drop(initialized);
+        self.ip(&["netns", "add", name])
     }
 
     fn nft(&self, rules: &str) -> io::Result<()> {
@@ -340,7 +355,7 @@ impl Network {
 
     pub fn create(&self, host: &HostNetwork, uid: u32, egress: &Egress) -> io::Result<()> {
         let policy = namespace_policy(egress)?;
-        host.ip(&["netns", "add", &self.namespace])?;
+        host.add_namespace(&self.namespace)?;
         host.ip(&[
             "link",
             "add",

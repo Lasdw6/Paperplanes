@@ -2,14 +2,19 @@ use super::{
     Firecracker, GuestTiming, MAX_SLOTS, MEMORY, Machine, SnapshotFiles, VM_STATE,
     WARM_PROFILE_SLOTS, driver_error, lock_error, lock_for_create, retry, unix_time_ns,
 };
-use crate::{CreateCheck, CreatePhase, MachineConfig, Snapshot, Vmm, VmmError};
+use crate::{
+    CreateCheck, CreatePhase, MachineConfig, Snapshot, Vmm, VmmError, recovery_failure_threshold,
+    unix_millis,
+};
+use pp_api::{RecoveryCheck, RecoveryErrorClass, WarmPoolStatus};
 use pp_guest::{Reply, Request};
 use pp_profile::{Profile, StartMode};
 use serde_json::json;
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     fs::{self, File},
     io::{self, Read},
+    num::NonZeroU32,
     os::unix::fs::{MetadataExt, PermissionsExt, chown},
     path::{Path, PathBuf},
     sync::{
@@ -25,9 +30,10 @@ use uuid::Uuid;
 struct ProfileSlot {
     cache: Mutex<ProfileCache>,
     refill_done: Condvar,
+    preparing: AtomicBool,
 }
 const REFILL_INTERVAL: Duration = Duration::from_millis(250);
-const STARTUP_REFILL_BUDGET: Duration = Duration::from_secs(20);
+const PREPARE_RETRY: Duration = Duration::from_secs(5);
 
 impl ProfileSlot {
     fn adopt_after_refill(
@@ -70,6 +76,8 @@ struct PoolProfile {
 pub struct WarmStarts {
     directory: PathBuf,
     profiles: Mutex<HashMap<String, Arc<ProfileSlot>>>,
+    health: Mutex<BTreeMap<String, RecoveryCheck<WarmPoolStatus>>>,
+    failure_threshold: NonZeroU32,
     eviction: Mutex<()>,
     worker: Mutex<Option<JoinHandle<()>>>,
     stopping: AtomicBool,
@@ -175,6 +183,8 @@ impl WarmStarts {
         Ok(Self {
             directory,
             profiles: Mutex::new(HashMap::new()),
+            health: Mutex::new(BTreeMap::new()),
+            failure_threshold: recovery_failure_threshold("PP_NODE_WARM_POOL_FAILURE_THRESHOLD"),
             eviction: Mutex::new(()),
             worker: Mutex::new(None),
             stopping: AtomicBool::new(false),
@@ -192,8 +202,23 @@ impl WarmStarts {
     ) -> Result<(), VmmError> {
         let lookup = CreatePhase::begin(id, "warm_lookup");
         vmm.check_warm_headroom(config)?;
+        require_clone_support(config)?;
         let config = vmm.configure_warm_root(config.clone())?;
         let slot = self.slot(profile)?;
+        if slot.preparing.load(Ordering::Acquire) {
+            drop(lookup);
+            return CloneLaunch {
+                id,
+                warmup,
+                config: &config,
+                check,
+                // Generation 5 includes acknowledgement recovery. Generation 4
+                // has builds with and without it, and no template to negotiate here.
+                recoverable_init: config.image.agent_protocol
+                    >= pp_guest::CONCURRENT_GUEST_PROTOCOL,
+            }
+            .cold(vmm, profile);
+        }
         let mut cache = lock_for_create(&slot.cache, check).map_err(driver_error)?;
         check.check()?;
         cache.last_launch_or_eviction = Some(Instant::now());
@@ -256,16 +281,7 @@ impl WarmStarts {
             }
         }
 
-        check.check()?;
-        let _cold = CreatePhase::begin(id, "warm_cold_fallback");
-        let machine = vmm.allocate(id, &config, None, false, Some(profile), check)?;
-        if let Err(error) = vmm.start_checked(id, check) {
-            let _lifecycle = machine.lifecycle.lock().map_err(lock_error)?;
-            return Err(vmm.failed_create_locked(id, &machine, io::Error::other(error)));
-        }
-        launch
-            .complete(vmm, &machine, false)?
-            .map_or(Ok(()), |error| Err(driver_error(error)))
+        launch.cold(vmm, profile)
     }
 
     pub fn prepare_profiles(
@@ -278,43 +294,31 @@ impl WarmStarts {
             return Err(VmmError::Driver("warm pool cannot be started twice".into()));
         }
         let mut pools = Vec::new();
-        // Capture the bases first so a large pool cannot prevent another
-        // profile's template from being built during startup.
         for profile in profiles {
-            let StartMode::Warm { pool_size, warmup } = &profile.start else {
+            let StartMode::Warm { pool_size, .. } = &profile.start else {
                 continue;
             };
             let target = pool_size
                 .map_or(profile.admission.max_per_node.get(), u32::from)
                 .min(u32::from(MAX_SLOTS)) as usize;
-            match self.prepare_profile(vmm, profile, prefetch_node(warmup)) {
-                Ok(slot) if target > 0 => pools.push(PoolProfile {
+            let slot = self.slot(&profile.id)?;
+            slot.preparing.store(true, Ordering::Release);
+            self.health
+                .lock()
+                .map_err(lock_error)?
+                .entry(profile.id.clone())
+                .or_default();
+            pools.push((
+                profile.clone(),
+                PoolProfile {
                     id: profile.id.clone(),
                     slot,
                     target,
-                }),
-                Ok(_) => {}
-                Err(error) => {
-                    tracing::warn!(profile = %profile.id, %error, "could not prepare warm template")
-                }
-            }
+                },
+                Instant::now(),
+            ));
         }
-        pools.sort_by_key(|pool| std::cmp::Reverse(pool.target));
-        let deadline = Instant::now() + STARTUP_REFILL_BUDGET;
-        for pool in &pools {
-            while Instant::now() < deadline {
-                match refill_one(vmm, pool, false) {
-                    Ok(true) => {}
-                    Ok(false) => break,
-                    Err(error) => {
-                        tracing::warn!(profile = %pool.id, %error, "warm pool preparation stopped");
-                        break;
-                    }
-                }
-            }
-            let ready = pool.slot.cache.lock().map_err(lock_error)?.pool.len();
-            tracing::info!(profile = %pool.id, target = pool.target, ready, "warm pool prepared");
-        }
+        pools.sort_by_key(|(_, pool, _)| std::cmp::Reverse(pool.target));
         if !pools.is_empty() {
             let vmm = Arc::downgrade(vmm);
             *worker = Some(thread::Builder::new()
@@ -325,14 +329,30 @@ impl WarmStarts {
                         break;
                     }
                     let mut filled = false;
-                    for pool in &pools {
+                    for (profile, pool, retry_at) in &mut pools {
                         if vmm.warm.stopping.load(Ordering::Acquire) {
                             return;
                         }
-                        match refill_one(&vmm, pool, true) {
-                            Ok(result) => filled |= result,
-                            Err(error) => tracing::warn!(profile = %pool.id, %error, "warm pool refill failed"),
+                        if pool.slot.preparing.load(Ordering::Acquire) {
+                            if Instant::now() < *retry_at {
+                                continue;
+                            }
+                            let prefetch = matches!(&profile.start, StartMode::Warm { warmup, .. } if prefetch_node(warmup));
+                            match vmm.warm.prepare_profile(&vmm, profile, prefetch) {
+                                Ok(_) => {
+                                    vmm.warm.record_health(&pool.id, Ok(()));
+                                    pool.slot.preparing.store(false, Ordering::Release);
+                                    tracing::info!(profile = %pool.id, target = pool.target, "warm template prepared");
+                                }
+                                Err(error) => {
+                                    vmm.warm.record_health(&pool.id, Err(RecoveryErrorClass::WarmTemplate));
+                                    tracing::warn!(profile = %pool.id, %error, "could not prepare warm template");
+                                    *retry_at = Instant::now() + PREPARE_RETRY;
+                                    continue;
+                                }
+                            }
                         }
+                        filled |= vmm.warm.record_refill(&pool.id, refill_one(&vmm, pool, true));
                     }
                     drop(vmm);
                     if !filled {
@@ -342,6 +362,57 @@ impl WarmStarts {
                 .map_err(driver_error)?);
         }
         Ok(())
+    }
+
+    pub(super) fn health(&self) -> BTreeMap<String, RecoveryCheck<WarmPoolStatus>> {
+        self.health
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
+    }
+
+    fn record_health(&self, profile: &str, result: Result<(), RecoveryErrorClass>) {
+        let mut health = self
+            .health
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let check = health
+            .get_mut(profile)
+            .expect("warm profile registered before recovery");
+        match result {
+            Ok(()) => check.record_success(WarmPoolStatus::Ready, unix_millis().ok()),
+            Err(error) => {
+                check.record_failure(WarmPoolStatus::Failing, error, self.failure_threshold)
+            }
+        }
+    }
+
+    fn record_refill(&self, profile: &str, result: Result<Refill, VmmError>) -> bool {
+        match result {
+            Ok(Refill::Added) => {
+                self.record_health(profile, Ok(()));
+                true
+            }
+            Ok(Refill::Satisfied) => {
+                let mut health = self
+                    .health
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                let check = health
+                    .get_mut(profile)
+                    .expect("warm profile registered before refill");
+                if check.status == WarmPoolStatus::Failing {
+                    check.record_success(WarmPoolStatus::Ready, unix_millis().ok());
+                }
+                false
+            }
+            Ok(Refill::Deferred) => false,
+            Err(error) => {
+                self.record_health(profile, Err(RecoveryErrorClass::WarmRefill));
+                tracing::warn!(%profile, %error, "warm pool refill failed");
+                false
+            }
+        }
     }
 
     pub(super) fn stop_refill(&self) {
@@ -368,7 +439,7 @@ impl WarmStarts {
         &self,
         vmm: &Firecracker,
         profile: &Profile,
-        prefetch_node: bool,
+        prefetch: bool,
     ) -> Result<Arc<ProfileSlot>, VmmError> {
         profile
             .validate()
@@ -381,17 +452,11 @@ impl WarmStarts {
             egress: profile.egress.clone(),
             readiness: profile.readiness.clone(),
         })?;
+        let check = CreateCheck::cancellable(&self.stopping);
         let slot = self.slot(&profile.id)?;
         {
             let mut cache = slot.cache.lock().map_err(lock_error)?;
-            self.base(
-                vmm,
-                Uuid::new_v4(),
-                &config,
-                &mut cache,
-                prefetch_node,
-                CreateCheck::default(),
-            )?;
+            self.base(vmm, Uuid::new_v4(), &config, &mut cache, prefetch, check)?;
         }
         Ok(slot)
     }
@@ -435,11 +500,7 @@ impl WarmStarts {
         prefetch_node: bool,
         check: CreateCheck<'_>,
     ) -> Result<Arc<Base>, VmmError> {
-        if config.image.agent_protocol < pp_guest::CLONE_PROTOCOL {
-            return Err(VmmError::Driver(
-                "warm starts require a guest image with clone initialization support".into(),
-            ));
-        }
+        require_clone_support(config)?;
         let signature = Signature::new(config).map_err(driver_error)?;
         if let Some(base) = &cache.base
             && base.signature == signature
@@ -500,6 +561,21 @@ struct CloneLaunch<'a> {
 }
 
 impl CloneLaunch<'_> {
+    fn cold(&self, vmm: &Firecracker, profile: &str) -> Result<(), VmmError> {
+        let Self {
+            id, config, check, ..
+        } = *self;
+        check.check()?;
+        let _cold = CreatePhase::begin(id, "warm_cold_fallback");
+        let machine = vmm.allocate(id, config, None, false, Some(profile), check)?;
+        if let Err(error) = vmm.start_checked(id, check) {
+            let _lifecycle = machine.lifecycle.lock().map_err(lock_error)?;
+            return Err(vmm.failed_create_locked(id, &machine, io::Error::other(error)));
+        }
+        self.complete(vmm, &machine, false)?
+            .map_or(Ok(()), |error| Err(driver_error(error)))
+    }
+
     fn complete(
         &self,
         vmm: &Firecracker,
@@ -571,7 +647,22 @@ impl CloneLaunch<'_> {
     }
 }
 
-fn refill_one(vmm: &Firecracker, pool: &PoolProfile, background: bool) -> Result<bool, VmmError> {
+fn require_clone_support(config: &MachineConfig) -> Result<(), VmmError> {
+    if config.image.agent_protocol < pp_guest::CLONE_PROTOCOL {
+        return Err(VmmError::Driver(
+            "warm starts require a guest image with clone initialization support".into(),
+        ));
+    }
+    Ok(())
+}
+
+enum Refill {
+    Added,
+    Satisfied,
+    Deferred,
+}
+
+fn refill_one(vmm: &Firecracker, pool: &PoolProfile, background: bool) -> Result<Refill, VmmError> {
     let base = {
         let mut cache = pool.slot.cache.lock().map_err(lock_error)?;
         let machines = vmm.machines()?;
@@ -582,14 +673,14 @@ fn refill_one(vmm: &Firecracker, pool: &PoolProfile, background: bool) -> Result
             })
         });
         let Some(base) = &cache.base else {
-            return Ok(false);
+            return Ok(Refill::Deferred);
         };
         if background
             && cache
                 .last_launch_or_eviction
                 .is_some_and(|start| start.elapsed() < REFILL_INTERVAL)
         {
-            return Ok(false);
+            return Ok(Refill::Deferred);
         }
         let active = machines
             .values()
@@ -603,11 +694,14 @@ fn refill_one(vmm: &Firecracker, pool: &PoolProfile, background: bool) -> Result
             .config
             .max_per_node
             .map_or(usize::from(MAX_SLOTS), |max| max.get() as usize);
-        if cache.refilling || !cache.can_refill(pool.target, active, max_per_node) {
-            return Ok(false);
+        if cache.refilling {
+            return Ok(Refill::Deferred);
+        }
+        if !cache.can_refill(pool.target, active, max_per_node) {
+            return Ok(Refill::Satisfied);
         }
         if !super::host::host_fd_headroom(base.config.resources.vcpu.get()).map_err(driver_error)? {
-            return Ok(false);
+            return Ok(Refill::Deferred);
         }
         let base = Arc::clone(base);
         cache.refilling = true;
@@ -615,19 +709,24 @@ fn refill_one(vmm: &Firecracker, pool: &PoolProfile, background: bool) -> Result
     };
 
     let id = Uuid::new_v4();
+    let check = if background {
+        CreateCheck::cancellable(&vmm.warm.stopping)
+    } else {
+        CreateCheck::default()
+    };
     let restored = vmm.restore_at(
         id,
         &base.config,
         SnapshotFiles::Template(&base.directory, &pool.id),
         true,
-        CreateCheck::default(),
+        check,
     );
     let mut cache = pool.slot.cache.lock().map_err(lock_error)?;
     cache.refilling = false;
     pool.slot.refill_done.notify_all();
     match restored {
         Ok(_) => {}
-        Err(VmmError::HostCapacity { .. }) => return Ok(false),
+        Err(VmmError::HostCapacity { .. }) => return Ok(Refill::Deferred),
         Err(error) => return Err(error),
     }
     if !vmm.warm.stopping.load(Ordering::Acquire)
@@ -637,12 +736,12 @@ fn refill_one(vmm: &Firecracker, pool: &PoolProfile, background: bool) -> Result
             .is_some_and(|current| Arc::ptr_eq(current, &base))
     {
         cache.pool.push(id);
-        return Ok(true);
+        return Ok(Refill::Added);
     }
     // The profile changed during restore. The old VM must never be adopted.
     drop(cache);
     vmm.delete(id)?;
-    Ok(false)
+    Ok(Refill::Deferred)
 }
 
 fn capture(
@@ -837,6 +936,54 @@ mod tests {
         thread,
         time::Duration,
     };
+
+    #[test]
+    fn warm_failures_degrade_only_the_affected_profile() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut warm = WarmStarts::open(directory.path().to_owned()).unwrap();
+        warm.failure_threshold = NonZeroU32::new(2).unwrap();
+        warm.health.lock().unwrap().extend([
+            ("agent".into(), RecoveryCheck::default()),
+            ("other".into(), RecoveryCheck::default()),
+        ]);
+
+        warm.record_health("agent", Err(RecoveryErrorClass::WarmTemplate));
+        let health = warm.health();
+        assert_eq!(health["agent"].status, WarmPoolStatus::Failing);
+        assert_eq!(health["agent"].consecutive_failures, 1);
+        assert!(!health["agent"].degraded);
+
+        warm.record_health("agent", Err(RecoveryErrorClass::WarmTemplate));
+        let health = warm.health();
+        assert!(health["agent"].degraded);
+        assert_eq!(
+            health["agent"].last_error_class,
+            Some(RecoveryErrorClass::WarmTemplate)
+        );
+        assert_eq!(health["other"].status, WarmPoolStatus::Preparing);
+        assert!(!health["other"].degraded);
+
+        warm.record_health("agent", Ok(()));
+        let health = warm.health();
+        assert_eq!(health["agent"].status, WarmPoolStatus::Ready);
+        assert_eq!(health["agent"].consecutive_failures, 0);
+        assert!(health["agent"].last_success_at_ms.is_some());
+        assert!(!health["agent"].degraded);
+
+        for _ in 0..2 {
+            warm.record_refill("agent", Err(VmmError::Driver("restore failed".into())));
+        }
+        warm.record_refill("agent", Ok(Refill::Deferred));
+        let health = warm.health();
+        assert!(health["agent"].degraded);
+        assert_eq!(
+            health["agent"].last_error_class,
+            Some(RecoveryErrorClass::WarmRefill)
+        );
+
+        assert!(warm.record_refill("agent", Ok(Refill::Added)));
+        assert!(!warm.health()["agent"].degraded);
+    }
 
     #[test]
     fn standalone_node_version_probe_requests_a_template_prefetch() {

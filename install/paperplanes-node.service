@@ -1,7 +1,6 @@
 [Unit]
 Description=Paperplanes sandbox node
-After=network-online.target systemd-sysctl.service paperplanes-node.socket systemd-tmpfiles-setup.service
-Wants=network-online.target
+After=systemd-sysctl.service paperplanes-node.socket systemd-tmpfiles-setup.service
 Requires=paperplanes-node.socket
 
 [Service]

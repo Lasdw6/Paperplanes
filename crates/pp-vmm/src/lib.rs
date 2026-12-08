@@ -6,9 +6,11 @@ pub mod firecracker;
 
 pub use fake::FakeVmm;
 
+use pp_api::{RecoveryCheck, WarmPoolStatus};
 use pp_profile::{Guest, Resources};
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::BTreeMap,
     num::{NonZeroU32, NonZeroUsize},
     sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
@@ -259,6 +261,24 @@ pub fn unix_millis() -> Result<u64, VmmError> {
         .ok_or_else(|| VmmError::Driver("system time is outside the supported range".into()))
 }
 
+pub fn recovery_failure_threshold(variable: &str) -> NonZeroU32 {
+    const DEFAULT: NonZeroU32 = NonZeroU32::new(3).unwrap();
+    match std::env::var(variable) {
+        Err(std::env::VarError::NotPresent) => DEFAULT,
+        value => value
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or_else(|| {
+                tracing::warn!(
+                    variable,
+                    default = DEFAULT.get(),
+                    "invalid recovery failure threshold"
+                );
+                DEFAULT
+            }),
+    }
+}
+
 pub type GuestFuture<'a> = std::pin::Pin<
     Box<dyn std::future::Future<Output = Result<pp_guest::Reply, VmmError>> + Send + 'a>,
 >;
@@ -337,6 +357,9 @@ pub trait Vmm: Send + Sync {
         }
     }
     fn inventory(&self) -> Result<Vec<Uuid>, VmmError>;
+    fn warm_pool_health(&self) -> BTreeMap<String, RecoveryCheck<WarmPoolStatus>> {
+        BTreeMap::new()
+    }
     fn diagnostics(&self) -> Result<NodeDiagnostics, VmmError> {
         Ok(NodeDiagnostics::default())
     }
@@ -379,6 +402,14 @@ impl<'a> CreateCheck<'a> {
         Self {
             cancelled: Some(cancelled),
             expires_at_us: Some(expires_at_us),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn cancellable(cancelled: &'a AtomicBool) -> Self {
+        Self {
+            cancelled: Some(cancelled),
+            expires_at_us: None,
         }
     }
 

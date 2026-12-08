@@ -188,8 +188,9 @@ Overlapping requests are unordered when clients submit them without awaiting
 completion. Await a successful file write before starting an exec that uses
 the file.
 
-The node prepares isolated namespace, TAP, and firewall stacks before it
-signals readiness. By default, the pool covers the largest burst that one
+The node installs the host firewall before it signals readiness and prepares
+isolated namespace, TAP, and firewall stacks in the background. By default,
+the pool covers the largest burst that one
 installed workload profile can admit, bounded by its <code>max_per_node</code>,
 available host memory and disk, and 256 stacks. The node gives each sandbox a
 stack with its own egress rules, destroys that stack on deletion, and refills
@@ -421,11 +422,12 @@ subject to available host memory, disk, file descriptors and network slots.
 Host capacity errors report the profile's clone count limit as
 <code>warm profile slots</code>. Set <code>"pool_size": 2</code> to cap the
 idle pool at two clones or
-<code>"pool_size": 0</code> to use the template without a pool. Startup begins
-prefilling for up to 20 seconds. The node continues filling in the background
-as capacity frees up. A create can restore from the template
-when its pool is empty, and foreground operations can reclaim idle clones
-under host capacity pressure.
+<code>"pool_size": 0</code> to use the template without a pool. The node builds
+templates and refills pools in the background. While the first template is
+being prepared, creates boot from the verified base image and run the same
+identity initialization and warmup checks. Once the template is available,
+creates can restore it when the pool is empty. Foreground operations can
+reclaim idle clones under host capacity pressure.
 
 If the node restarts, it discards running and starting VMs, cleans up their
 resources and releases the slots. Completed snapshots persist.
@@ -559,6 +561,37 @@ curl -fsS --retry 10 --retry-connrefused "$api/healthz"
 curl -fsS -H "Authorization: Bearer $read_token" "$api/nodes"
 ~~~
 
+Use `recovery.degraded` in the API's health response for background recovery
+alerts. HTTP 200 and `status: "ok"` still indicate the API is available during
+retries. Runtime state storage failures still return HTTP 503. Both `/healthz`
+and `/v0/healthz` on the API service report the same recovery details.
+
+- `recovery.reconciliation` starts as `pending` and becomes `ok` after a
+  successful sweep. A failed sweep reports `failing` with its consecutive
+  failure count, error class and timestamp of the last successful sweep if
+  available. The default alert threshold is three failed sweeps. Sweeps run
+  about five seconds apart when no sweep is in progress.
+- `recovery.warm_pools` reports the latest node inventory for each warm
+  profile, keyed by profile ID. A profile starts as `preparing`, reports
+  `ready` once the template is usable, and reports `failing` when template
+  preparation or clone refill fails. Each profile has its own failure streak
+  and defaults to three failures before degrading. The streak pauses during
+  capacity-related refill deferrals. A successful check clears its streak and
+  degradation.
+
+Set `PP_API_RECONCILIATION_FAILURE_THRESHOLD` on `paperplanes-server` or
+`PP_NODE_WARM_POOL_FAILURE_THRESHOLD` on `paperplanes-node` through a systemd
+service drop-in to adjust the corresponding threshold. Each takes a positive
+integer and is read at service start.
+
+When reconciliation degrades, check
+`journalctl -u paperplanes-server -u paperplanes-node` for inventory, cleanup,
+or storage errors. A failed cleanup can keep sandbox capacity reserved until
+the retry succeeds. For `warm_template` or `warm_refill`, check the node
+journal for the affected profile and verify its guest assets and the node's
+resource headroom. Recheck the API response after correcting the underlying
+error to confirm the streak cleared.
+
 Create an <code>agent</code> sandbox, run a command, and retrieve a file.
 
 ~~~bash
@@ -607,7 +640,7 @@ On c5d.metal, the default parallelism ran nine `tsgo` processes and reached 15.2
 
 ## Recovering SQLite state storage
 
-The API reports HTTP 503 with code `storage_unavailable` after a fatal SQLite read or write error. Both health endpoints report `{"status":"storage_unavailable"}`. Creates and lifecycle mutations are suspended. Exec and file operations continue for sandboxes whose metadata the runtime can still read and authorize. During the outage, the runtime checks node inventory before advertising local sandboxes as live.
+The API reports HTTP 503 with code `storage_unavailable` after a fatal SQLite read or write error. Both health endpoints set `status` to `storage_unavailable`. Creates and lifecycle mutations are suspended. Exec and file operations continue for sandboxes whose metadata the runtime can still read and authorize. During the outage, the runtime checks node inventory before advertising local sandboxes as live.
 
 The server retries SQLite every five seconds while the filesystem stays
 writable. It reopens the database under the existing state lock, runs

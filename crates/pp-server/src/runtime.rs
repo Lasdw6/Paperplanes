@@ -3,8 +3,8 @@ pub(crate) mod hosted;
 use crate::node::{NodeClient, NodeReply, NodeRequest, REMOTE_NODE, apply};
 use crate::reservation_writer::{ReservationWriter, Write};
 use pp_api::{
-    CapacityDetails, CapacityScope, CreateSandbox, NODE_PROTOCOL_VERSION, Node, NodeState, Sandbox,
-    SandboxState,
+    CapacityDetails, CapacityScope, CreateSandbox, NODE_PROTOCOL_VERSION, Node, NodeState,
+    ReconciliationStatus, RecoveryErrorClass, RecoveryHealth, Sandbox, SandboxState,
 };
 use pp_guest::{Reply, Request};
 use pp_profile::{Profile, ValidationError};
@@ -20,6 +20,7 @@ use std::{
         Arc, Mutex, MutexGuard, Weak,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
+    thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use thiserror::Error;
@@ -30,6 +31,7 @@ const FAKE_NODE: &str = "local-fake";
 const PROTECTED_LABEL: &str = "ppr.ignore";
 const KEYED_CREATE_GRACE_MS: u64 = 60_000;
 const RECONCILE_LOG_INTERVAL: Duration = Duration::from_secs(60);
+const RECONCILE_WORKERS: usize = 8;
 
 #[derive(Debug, Error)]
 pub enum RuntimeError {
@@ -101,6 +103,8 @@ pub(crate) struct Runtime {
     sandbox_locks: Mutex<HashMap<Uuid, Weak<Mutex<()>>>>,
     reservations_changed: watch::Sender<()>,
     reconciliation_errors: Mutex<HashMap<Uuid, Instant>>,
+    recovery: Mutex<RecoveryHealth>,
+    reconciliation_failure_threshold: NonZeroU32,
     storage: Arc<StorageHealth>,
     hosted_enabled: AtomicBool,
 }
@@ -227,6 +231,23 @@ impl RuntimeError {
             _ => false,
         }
     }
+
+    fn reconciliation_error_class(&self) -> RecoveryErrorClass {
+        match self {
+            Self::StorageUnavailable
+            | Self::Store(_)
+            | Self::ReservationCommit(_)
+            | Self::ReservationWriterStopped => RecoveryErrorClass::Storage,
+            Self::Driver(VmmError::HostCapacity { .. }) | Self::Capacity(_) => {
+                RecoveryErrorClass::Capacity
+            }
+            Self::Driver(_) => RecoveryErrorClass::Node,
+            Self::InvalidProfile { .. } | Self::MissingProfile(_) => {
+                RecoveryErrorClass::Configuration
+            }
+            _ => RecoveryErrorClass::Internal,
+        }
+    }
 }
 
 impl Runtime {
@@ -285,42 +306,47 @@ impl Runtime {
             sandbox_locks: Mutex::new(HashMap::new()),
             reservations_changed: watch::Sender::new(()),
             reconciliation_errors: Mutex::new(HashMap::new()),
+            recovery: Mutex::new(RecoveryHealth::default()),
+            reconciliation_failure_threshold: pp_vmm::recovery_failure_threshold(
+                "PP_API_RECONCILIATION_FAILURE_THRESHOLD",
+            ),
             storage,
             hosted_enabled,
         };
-        runtime.recover()?;
+        if matches!(runtime.backend, Backend::Fake(_)) {
+            runtime.recover_fake()?;
+            runtime.record_reconciliation(None);
+        }
+        // Remote VMs and interrupted creates reconcile in maintenance. Their
+        // existing SQLite reservations still count against new admission.
         Ok(runtime)
     }
 
-    fn recover(&self) -> Result<(), RuntimeError> {
-        // Remote cleanup runs in maintenance. The API can start while the node
-        // is finishing a timed-out launch, with its reservation still counted.
+    fn recover_fake(&self) -> Result<(), RuntimeError> {
         self.expire_hosted()?;
-        if matches!(self.backend, Backend::Fake(_)) {
-            let pending = self.read_store()?.pending_sandboxes()?;
-            for sandbox in pending {
-                if sandbox.node_id == FAKE_NODE && !sandbox.labels.contains_key(PROTECTED_LABEL) {
-                    self.backend.delete(sandbox.id)?;
-                    self.cancel_pending_after_cleanup(sandbox.id)?;
-                }
+        let pending = self.read_store()?.pending_sandboxes()?;
+        for sandbox in pending {
+            if sandbox.node_id == FAKE_NODE && !sandbox.labels.contains_key(PROTECTED_LABEL) {
+                self.backend.delete(sandbox.id)?;
+                self.cancel_pending_after_cleanup(sandbox.id)?;
             }
-            let sandboxes = self.read_store()?.sandboxes()?;
-            for sandbox in sandboxes.into_iter().filter(|sandbox| {
-                sandbox.node_id == FAKE_NODE && !sandbox.labels.contains_key(PROTECTED_LABEL)
-            }) {
-                if self.read_store()?.sandbox_is_hosted(sandbox.id)? {
-                    self.store()?.mark_sandbox_dead(sandbox.id)?;
-                    continue;
-                }
-                let profile = self
-                    .profiles
-                    .get(&sandbox.profile_id)
-                    .cloned()
-                    .ok_or_else(|| RuntimeError::MissingProfile(sandbox.profile_id.clone()))?;
-                self.start_vm(sandbox.id, profile)?;
-                if sandbox.state == SandboxState::Paused {
-                    self.set_vm_state(sandbox.id, SandboxState::Paused)?;
-                }
+        }
+        let sandboxes = self.read_store()?.sandboxes()?;
+        for sandbox in sandboxes.into_iter().filter(|sandbox| {
+            sandbox.node_id == FAKE_NODE && !sandbox.labels.contains_key(PROTECTED_LABEL)
+        }) {
+            if self.read_store()?.sandbox_is_hosted(sandbox.id)? {
+                self.store()?.mark_sandbox_dead(sandbox.id)?;
+                continue;
+            }
+            let profile = self
+                .profiles
+                .get(&sandbox.profile_id)
+                .cloned()
+                .ok_or_else(|| RuntimeError::MissingProfile(sandbox.profile_id.clone()))?;
+            self.start_vm(sandbox.id, profile)?;
+            if sandbox.state == SandboxState::Paused {
+                self.set_vm_state(sandbox.id, SandboxState::Paused)?;
             }
         }
         self.purge_keys()
@@ -343,6 +369,45 @@ impl Runtime {
     }
 
     pub(crate) fn maintain(&self, purge_keys: bool) -> Result<(), RuntimeError> {
+        let result = self.maintain_once(purge_keys);
+        let failure = match &result {
+            Ok(failure) => *failure,
+            Err(error) => Some(error.reconciliation_error_class()),
+        };
+        self.record_reconciliation(failure);
+        result.map(|_| ())
+    }
+
+    pub(crate) fn recovery_health(&self) -> RecoveryHealth {
+        let mut health = self
+            .recovery
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone();
+        health.degraded =
+            health.reconciliation.degraded || health.warm_pools.values().any(|pool| pool.degraded);
+        health
+    }
+
+    pub(crate) fn record_reconciliation(&self, failure: Option<RecoveryErrorClass>) {
+        let mut health = self
+            .recovery
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if let Some(error) = failure {
+            health.reconciliation.record_failure(
+                ReconciliationStatus::Failing,
+                error,
+                self.reconciliation_failure_threshold,
+            );
+        } else {
+            health
+                .reconciliation
+                .record_success(ReconciliationStatus::Ok, now_ms().ok());
+        }
+    }
+
+    fn maintain_once(&self, purge_keys: bool) -> Result<Option<RecoveryErrorClass>, RuntimeError> {
         let generation = self.storage.generation();
         let recovering = generation & 1 != 0;
         if recovering {
@@ -362,18 +427,18 @@ impl Runtime {
         }
         self.reconcile_hosted_leases()?;
         self.expire_hosted()?;
-        let reconciled = self.reconcile_node()?;
-        if recovering && reconciled {
+        let failure = self.reconcile_node()?;
+        if recovering && failure.is_none() {
             self.storage.recover(generation);
         }
-        Ok(())
+        Ok(failure)
     }
 
-    pub(crate) fn reconcile_node(&self) -> Result<bool, RuntimeError> {
+    pub(crate) fn reconcile_node(&self) -> Result<Option<RecoveryErrorClass>, RuntimeError> {
         let Backend::Node(node) = &self.backend else {
-            return Ok(true);
+            return Ok(None);
         };
-        let mut reconciled = true;
+        let started = Instant::now();
         if let Ok(mut errors) = self.reconciliation_errors.lock() {
             errors.retain(|_, logged| logged.elapsed() < RECONCILE_LOG_INTERVAL);
         }
@@ -390,42 +455,86 @@ impl Runtime {
         let NodeReply::Inventory {
             machines,
             untracked_jails,
+            warm_pools,
         } = node.call(NodeRequest::Inventory)?
         else {
             return Err(VmmError::Driver("invalid node inventory response".into()).into());
         };
+        self.recovery
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .warm_pools = warm_pools;
         let known: HashSet<_> = active
             .iter()
             .chain(&pending)
             .map(|sandbox| sandbox.id)
             .collect();
-        for &id in machines.iter().chain(&untracked_jails) {
-            if known.contains(&id) {
-                continue;
-            }
-            if let Err(error) = self.reconcile_orphan(id) {
-                self.handle_reconciliation_error(id, error)?;
-                reconciled = false;
-            }
-        }
+        let orphan_ids: HashSet<_> = machines
+            .iter()
+            .chain(&untracked_jails)
+            .copied()
+            .filter(|id| !known.contains(id))
+            .collect();
+        let orphans: Vec<_> = orphan_ids.iter().map(|&id| (id, ())).collect();
+        let orphan_error = self.reconcile_batch(&orphans, |id, ()| self.reconcile_orphan(id))?;
         let machines: HashSet<_> = machines.into_iter().collect();
         let missing = active
             .iter()
             .filter(|sandbox| !machines.contains(&sandbox.id))
             .map(|sandbox| (sandbox, false));
-        for (sandbox, pending) in missing.chain(pending.iter().map(|sandbox| (sandbox, true))) {
-            if let Err(error) = self.reconcile_sandbox(sandbox, pending) {
-                self.handle_reconciliation_error(sandbox.id, error)?;
-                reconciled = false;
+        let stale: Vec<_> = missing
+            .chain(pending.iter().map(|sandbox| (sandbox, true)))
+            .map(|(sandbox, pending)| (sandbox.id, (sandbox, pending)))
+            .collect();
+        let stale_error = self.reconcile_batch(&stale, |_, &(sandbox, pending)| {
+            self.reconcile_sandbox(sandbox, pending)
+        })?;
+        let unpublished: Vec<_> = unpublished
+            .iter()
+            .map(|sandbox| (sandbox.id, sandbox))
+            .collect();
+        let unpublished_error = self.reconcile_batch(&unpublished, |_, sandbox| {
+            self.reconcile_unpublished(sandbox, cutoff)
+        })?;
+        let failure = unpublished_error.or(stale_error).or(orphan_error);
+        tracing::debug!(target: "pp_startup", orphans = orphans.len(), stale = stale.len(), unpublished = unpublished.len(), elapsed_ms = started.elapsed().as_millis() as u64, reconciled = failure.is_none(), "API reconciliation completed");
+        Ok(failure)
+    }
+
+    fn reconcile_batch<T: Sync>(
+        &self,
+        entries: &[(Uuid, T)],
+        reconcile: impl Fn(Uuid, &T) -> Result<(), RuntimeError> + Sync,
+    ) -> Result<Option<RecoveryErrorClass>, RuntimeError> {
+        let run = |batch: &[(Uuid, T)]| {
+            let mut failure = None;
+            for (id, entry) in batch {
+                if let Err(error) = reconcile(*id, entry) {
+                    failure = Some(error.reconciliation_error_class());
+                    self.handle_reconciliation_error(*id, error)?;
+                }
             }
+            Ok::<_, RuntimeError>(failure)
+        };
+        if entries.len() <= 1 {
+            return run(entries);
         }
-        for sandbox in unpublished {
-            if let Err(error) = self.reconcile_unpublished(&sandbox, cutoff) {
-                self.handle_reconciliation_error(sandbox.id, error)?;
-                reconciled = false;
+        thread::scope(|scope| {
+            let chunk = entries.len().div_ceil(RECONCILE_WORKERS);
+            let run = &run;
+            let workers: Vec<_> = entries
+                .chunks(chunk)
+                .map(|batch| scope.spawn(move || run(batch)))
+                .collect();
+            let mut failure = None;
+            for worker in workers {
+                failure = worker
+                    .join()
+                    .map_err(|_| RuntimeError::Poisoned)??
+                    .or(failure);
             }
-        }
-        Ok(reconciled)
+            Ok(failure)
+        })
     }
 
     fn reconcile_unpublished(&self, sandbox: &Sandbox, cutoff_ms: i64) -> Result<(), RuntimeError> {
