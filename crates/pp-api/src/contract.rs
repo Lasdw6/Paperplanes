@@ -74,7 +74,7 @@ fn create_sandbox() {}
 #[utoipa::path(
     post, path = "/v0/sandboxes/create-and-exec", tag = "sandboxes",
     operation_id = "createAndExec",
-    description = "Requires operate scope. Attempts the command after a new sandbox is ready. Idempotency covers the sandbox request. Replays return the original sandbox and an exec status of replay. The 201 includes the sandbox when exec returns an error. An exec transport error can leave the command outcome unknown. A completed command can have a nonzero exit code.",
+    description = "Requires operate scope. Attempts the command after a new sandbox is ready. Idempotency covers the sandbox request. Replays return the original sandbox and an exec status of replay. The 201 includes the sandbox when exec returns an error. If the VM exit is confirmed during exec, the sandbox state is dead and the exec error code is sandbox_dead. An exec transport error can leave the command outcome unknown. A completed command can have a nonzero exit code.",
     request_body = CreateAndExecRequest,
     params(("Idempotency-Key" = Option<String>, Header, min_length = 1, max_length = 128,
         description = "1-128 visible ASCII characters. Replays the sandbox create for the same profile and labels for 24 hours, including after deletion.")),
@@ -176,7 +176,7 @@ fn resume_sandbox() {}
 #[utoipa::path(
     post, path = "/v0/sandboxes/{sandbox_id}/exec", tag = "sandboxes",
     operation_id = "execSandbox",
-    description = "Runs a command inside the guest. Defaults to 30 seconds, up to 300 seconds. Each output stream is retained up to 128 KiB. A timed-out command returns exit code 124.",
+    description = "Runs a command inside the guest. Defaults to 30 seconds, up to 300 seconds. Each output stream is retained up to 128 KiB. A timed-out command returns exit code 124. A lost reply can leave the command outcome unknown.",
     params(("sandbox_id" = Uuid, Path)),
     request_body = ExecRequest,
     responses(
@@ -187,7 +187,7 @@ fn resume_sandbox() {}
         (status = 404, description = "Sandbox not found", body = ErrorEnvelope),
         (status = 409, description = "Sandbox is protected, paused, or has reached its guest operation limit", body = ErrorEnvelope),
         (status = 501, description = "Guest commands unavailable on this driver", body = ErrorEnvelope),
-        (status = 410, description = "Sandbox VM exited", body = ErrorEnvelope),
+        (status = 410, description = "Sandbox VM exit confirmed before or during exec (sandbox_dead)", body = ErrorEnvelope),
         (status = 429, description = "Guest operation queue is full", body = ErrorEnvelope, headers(("Retry-After" = u32, description = "Retry delay in seconds"))),
         (status = 503, description = "Runtime state storage is unavailable or the guest worker wait expired", body = ErrorEnvelope, headers(("Retry-After" = Option<u32>, description = "Retry delay in seconds after an expired guest wait"))),
         (status = 500, description = "Internal error", body = ErrorEnvelope)
@@ -211,7 +211,7 @@ fn exec() {}
         (status = 404, description = "Sandbox or guest file not found", body = ErrorEnvelope),
         (status = 409, description = "Sandbox is protected, paused, or has reached its guest operation limit", body = ErrorEnvelope),
         (status = 501, description = "Guest files unavailable on this driver", body = ErrorEnvelope),
-        (status = 410, description = "Sandbox VM exited", body = ErrorEnvelope),
+        (status = 410, description = "Sandbox VM exit confirmed before or during the file read (sandbox_dead)", body = ErrorEnvelope),
         (status = 429, description = "Guest operation queue is full", body = ErrorEnvelope, headers(("Retry-After" = u32, description = "Retry delay in seconds"))),
         (status = 503, description = "Runtime state storage is unavailable or the guest worker wait expired", body = ErrorEnvelope, headers(("Retry-After" = Option<u32>, description = "Retry delay in seconds after an expired guest wait"))),
         (status = 500, description = "Internal error", body = ErrorEnvelope)
@@ -236,7 +236,7 @@ fn read_file() {}
         (status = 404, description = "Sandbox not found", body = ErrorEnvelope),
         (status = 409, description = "Sandbox is protected, paused, or has reached its guest operation limit", body = ErrorEnvelope),
         (status = 501, description = "Guest files unavailable on this driver", body = ErrorEnvelope),
-        (status = 410, description = "Sandbox VM exited", body = ErrorEnvelope),
+        (status = 410, description = "Sandbox VM exit confirmed before or during the file write (sandbox_dead)", body = ErrorEnvelope),
         (status = 429, description = "Guest operation queue is full", body = ErrorEnvelope, headers(("Retry-After" = u32, description = "Retry delay in seconds"))),
         (status = 503, description = "Runtime state storage is unavailable or the guest worker wait expired", body = ErrorEnvelope, headers(("Retry-After" = Option<u32>, description = "Retry delay in seconds after an expired guest wait"))),
         (status = 500, description = "Internal error", body = ErrorEnvelope)

@@ -57,6 +57,7 @@ use std::{
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
+use tokio::io::{Interest, unix::AsyncFd};
 use uuid::Uuid;
 
 pub use capacity::Oversubscription;
@@ -73,6 +74,7 @@ const FIRECRACKER_VERSION: &str = "v1.14.1";
 const KERNEL: &str = "vmlinux";
 const MEMORY: &str = "memory";
 const VM_STATE: &str = "vmstate";
+const GUEST_DISCONNECT_EXIT_GRACE: Duration = Duration::from_millis(100);
 
 pub struct Firecracker {
     assets: PathBuf,
@@ -1303,25 +1305,11 @@ impl Vmm for Firecracker {
         machine.finish_guest(reply, started.elapsed(), counters)
     }
 
-    fn guest_async(&self, id: Uuid, mut request: Request, deadline_us: u64) -> GuestFuture<'_> {
+    fn guest_async(&self, id: Uuid, request: Request, deadline_us: u64) -> GuestFuture<'_> {
         Box::pin(async move {
-            let machine = self.machine(id)?;
-            check_guest_protocol(machine.record.config.image.agent_protocol, &request)?;
-            let _active = machine.claim_guest()?;
-            let exec = matches!(&request, Request::Exec { .. });
-            let timeout = guest_request_timeout(&mut request);
-            let counters = machine.exec_counters(exec);
-            let started = Instant::now();
-            let reply = guest_async(
-                &machine.root().join("run/guest.sock"),
-                machine.uid(),
-                request,
-                timeout,
-                deadline_us,
-                exec.then_some(id),
-            )
-            .await?;
-            machine.finish_guest(reply, started.elapsed(), counters)
+            self.machine(id)?
+                .guest_async(id, request, deadline_us)
+                .await
         })
     }
 }
@@ -1335,6 +1323,67 @@ impl Drop for GuestActivity<'_> {
 }
 
 impl Machine {
+    async fn guest_async(
+        &self,
+        id: Uuid,
+        mut request: Request,
+        deadline_us: u64,
+    ) -> Result<Reply, VmmError> {
+        check_guest_protocol(self.record.config.image.agent_protocol, &request)?;
+        let _active = self.claim_guest()?;
+        let exec = matches!(&request, Request::Exec { .. });
+        let timeout = guest_request_timeout(&mut request);
+        let counters = self.exec_counters(exec);
+        let started = Instant::now();
+        let reply = guest_async(
+            &self.root().join("run/guest.sock"),
+            self.uid(),
+            request,
+            timeout,
+            deadline_us,
+            exec.then_some(id),
+        )
+        .await?;
+        let disconnected = reply.as_ref().is_err_and(|error| {
+            matches!(
+                error.kind(),
+                io::ErrorKind::UnexpectedEof
+                    | io::ErrorKind::ConnectionReset
+                    | io::ErrorKind::ConnectionAborted
+                    | io::ErrorKind::BrokenPipe
+            )
+        });
+        let result = self.finish_guest(reply, started.elapsed(), counters);
+        // Firecracker can close the vsock before its pidfd becomes readable.
+        if disconnected
+            && matches!(result, Err(VmmError::Driver(_)))
+            && self.wait_for_guest_exit().await.map_err(driver_error)?
+        {
+            return Err(VmmError::NotFound(id));
+        }
+        result
+    }
+
+    async fn wait_for_guest_exit(&self) -> io::Result<bool> {
+        let pidfd = self
+            .process
+            .lock()
+            .map_err(lock_io_error)?
+            .as_ref()
+            .map(|process| process.pidfd.try_clone())
+            .transpose()?;
+        let Some(pidfd) = pidfd else {
+            return Ok(self.exited.load(Ordering::Acquire));
+        };
+        // SAFETY: The cloned OwnedFd remains open and stable for the registration's lifetime,
+        // even if the reaper drops the original pidfd.
+        let pidfd = unsafe { AsyncFd::register_with_interest(pidfd, Interest::READABLE)? };
+        match tokio::time::timeout(GUEST_DISCONNECT_EXIT_GRACE, pidfd.readable()).await {
+            Ok(ready) => ready.map(|_| true),
+            Err(_) => Ok(false),
+        }
+    }
+
     fn guest_concurrency_limit(&self) -> NonZeroUsize {
         guest_concurrency_limit(self.record.config.image.agent_protocol)
     }
@@ -2638,26 +2687,18 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_guest_blocked_in_readiness_is_killed_within_the_deadline_grace() {
-        let directory = tempfile::tempdir().unwrap();
-        let root = directory.path().join("root");
-        fs::create_dir_all(root.join("run")).unwrap();
-        let uid = unsafe { libc::geteuid() };
-        let ready = GuestReady::bind(&root, uid).unwrap();
-        let process = Process::new(Command::new("sleep").arg("10").spawn().unwrap()).unwrap();
-        let pidfd = process.pidfd.try_clone().unwrap();
+    fn test_machine_with_process(directory: &Path, process: Process) -> Machine {
         let profile = pp_profile::built_in_profiles().unwrap().remove(0);
         let id = Uuid::new_v4();
-        let machine = Machine {
-            directory: directory.path().to_owned(),
+        Machine {
+            directory: directory.to_owned(),
             record: MachineRecord {
                 swap_mib: 0,
                 numa_node: None,
                 id,
                 slot: 0,
-                uid,
-                root,
+                uid: unsafe { libc::geteuid() },
+                root: directory.join("root"),
                 network: Network::new(id, 0),
                 config: MachineConfig {
                     placement: None,
@@ -2687,7 +2728,18 @@ mod tests {
             spawned: AtomicBool::new(true),
             warm_profile: None,
             updated_disk_rate_limit: Mutex::new(None),
-        };
+        }
+    }
+
+    #[test]
+    fn a_guest_blocked_in_readiness_is_killed_within_the_deadline_grace() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().join("root");
+        fs::create_dir_all(root.join("run")).unwrap();
+        let ready = GuestReady::bind(&root, unsafe { libc::geteuid() }).unwrap();
+        let process = Process::new(Command::new("sleep").arg("10").spawn().unwrap()).unwrap();
+        let pidfd = process.pidfd.try_clone().unwrap();
+        let machine = test_machine_with_process(directory.path(), process);
         let cancelled = AtomicBool::new(false);
         let deadline_us = crate::create_clock_us() + 200_000;
         let error = machine
@@ -2702,6 +2754,73 @@ mod tests {
         };
         assert_eq!(unsafe { libc::poll(&mut child, 1, 0) }, 1);
         assert!(!machine.alive().unwrap());
+    }
+
+    #[tokio::test]
+    async fn exec_disconnect_is_classified_by_the_process_exit() {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+        for vm_exits in [true, false] {
+            let directory = tempfile::tempdir().unwrap();
+            let run = directory.path().join("root/run");
+            fs::create_dir_all(&run).unwrap();
+            let listener = tokio::net::UnixListener::bind(run.join("guest.sock")).unwrap();
+            let process = Process::new(Command::new("sleep").arg("10").spawn().unwrap()).unwrap();
+            let machine = test_machine_with_process(directory.path(), process);
+            let id = machine.record.id;
+            let exec = machine.guest_async(
+                id,
+                Request::exec(pp_api::ExecRequest {
+                    argv: vec!["true".into()],
+                    timeout_ms: None,
+                }),
+                crate::create_clock_us() + 2_000_000,
+            );
+            let guest = async {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut socket = BufReader::new(socket);
+                let mut connect = String::new();
+                socket.read_line(&mut connect).await.unwrap();
+                assert!(connect.starts_with("CONNECT "));
+                socket.get_mut().write_all(b"OK 123\n").await.unwrap();
+                let length = socket.read_u32().await.unwrap() as usize;
+                let mut frame = vec![0; length];
+                socket.read_exact(&mut frame).await.unwrap();
+                assert!(matches!(
+                    serde_json::from_slice::<Request>(&frame),
+                    Ok(Request::Exec { .. })
+                ));
+                drop(socket);
+                if vm_exits {
+                    // The socket closes first, as it can during Firecracker shutdown.
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    machine
+                        .process
+                        .lock()
+                        .unwrap()
+                        .as_mut()
+                        .unwrap()
+                        .child
+                        .as_mut()
+                        .unwrap()
+                        .kill()
+                        .unwrap();
+                }
+            };
+
+            let (result, ()) =
+                tokio::time::timeout(Duration::from_secs(3), async { tokio::join!(exec, guest) })
+                    .await
+                    .unwrap();
+            machine.terminate_process().unwrap();
+            if vm_exits {
+                assert!(matches!(result, Err(VmmError::NotFound(missing)) if missing == id));
+            } else {
+                assert!(
+                    matches!(result, Err(VmmError::Driver(error)) if error == "unexpected end of file")
+                );
+            }
+        }
     }
 
     #[test]
