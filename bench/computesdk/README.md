@@ -62,6 +62,38 @@ public harness writes `results/burst_tti/latest.json`. The task emits a
 sandbox ID in its logs for correlation. Replace those IDs with sample
 numbers before publishing traces.
 
+### Managed E2B and Daytona runs
+
+The managed harness uses the official SDKs, the same Burst `node -v` check,
+and the [small density workload](../density/workloads.mjs) for the 30-minute
+hold. Use a dedicated Linux runner. Keep the SDK installation and output in
+scratch space, and supply `E2B_API_KEY` or `DAYTONA_API_KEY` through the
+runner's process environment.
+
+```sh
+BENCH_DIR=$(mktemp -d)
+mkdir -p "$BENCH_DIR/computesdk" "$BENCH_DIR/density"
+cp bench/computesdk/managed.mjs "$BENCH_DIR/computesdk/"
+cp bench/density/workloads.mjs "$BENCH_DIR/density/"
+cd "$BENCH_DIR"
+npm install --no-audit --no-fund --save-exact e2b@2.55.0 @daytonaio/sdk@0.240.0
+
+node computesdk/managed.mjs e2b ppbench-e2b-example 10 10 e2b.json
+PP_DAYTONA_SMALL_HOLD=1 node computesdk/managed.mjs daytona ppbench-daytona-example 2 10 daytona.json
+```
+
+Use a fresh run label and set the burst and hold counts to fit available
+quota. `PP_E2B_TEMPLATE` selects an existing E2B template with Node and npm.
+Daytona uses `daytona-medium` in the shared US region. Setting
+`PP_DAYTONA_SMALL_HOLD=1` uses `daytona-small` for hold workers. A hold
+count of zero runs Burst and the three serial creates. Set
+`PP_MEASURE_MODE=hold` to run the hold and expiry checks or
+`PP_MEASURE_MODE=lifecycle` to retry lifecycle on a fresh sandbox.
+
+On teardown the harness deletes its resources and checks its run label via
+the provider list API. If a provider leaves a transition pending, repeat
+the list and delete calls for that run label until the transition clears.
+
 ### Failure evidence
 
 Set `PP_BENCH_HOST_COLLECTOR` to an executable on the runner that passes

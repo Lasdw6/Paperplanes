@@ -1,0 +1,171 @@
+{
+  "provider": "daytona",
+  "run": "ppbench-fbc09d22-daytona-burst",
+  "startedAt": "2026-12-08T09:22:51.892Z",
+  "runner": {
+    "instance": "c7i.large",
+    "region": "us-east-2",
+    "availabilityZone": "us-east-2a",
+    "node": "v24.23.0",
+    "logicalCpus": 2,
+    "cpuModel": "Intel(R) Xeon(R) Platinum 8488C",
+    "platform": "linux",
+    "kernel": "6.18.65-130.183.amzn2023.x86_64"
+  },
+  "configuration": {
+    "mode": "all",
+    "burstSize": 2,
+    "holdSize": 0,
+    "durationMs": 1800000,
+    "burstCommand": "node -v",
+    "execCommand": "true",
+    "warmExecCount": 200,
+    "template": "daytona-medium",
+    "holdTemplate": null
+  },
+  "errors": [],
+  "cleanup": {
+    "deletions": [
+      {
+        "sample": "burst-2",
+        "ok": true,
+        "ms": 703.084403
+      },
+      {
+        "sample": "burst-1",
+        "ok": true,
+        "ms": 14552.443250999999
+      },
+      {
+        "sample": "serial-1",
+        "ok": true,
+        "ms": 8973.262603000001
+      },
+      {
+        "sample": "serial-2",
+        "ok": true,
+        "ms": 8514.755345999998
+      },
+      {
+        "sample": "serial-3",
+        "ok": true,
+        "ms": 9453.170864
+      },
+      {
+        "sample": "serial-3",
+        "ok": false,
+        "ms": 41.942973999997776,
+        "error": {
+          "name": "DaytonaNotFoundError",
+          "status": 404,
+          "exitCode": null,
+          "message": "Sandbox with ID or name serial-3 not found"
+        }
+      }
+    ],
+    "sweeps": [
+      {
+        "at": "2026-12-08T09:23:34.362Z",
+        "count": 1
+      },
+      {
+        "at": "2026-12-08T09:23:39.442Z",
+        "count": 0
+      },
+      {
+        "at": "2026-12-08T09:23:44.497Z",
+        "count": 0
+      }
+    ],
+    "verified": true,
+    "accountList": {
+      "count": 1,
+      "states": {
+        "archived": 1
+      }
+    }
+  },
+  "lifetimes": [
+    {
+      "sample": "burst-1",
+      "requestedAt": "2026-12-08T09:22:52.013Z",
+      "createdAt": "2026-12-08T09:22:52.093Z",
+      "hold": false,
+      "deletedAt": "2026-12-08T09:23:06.748Z"
+    },
+    {
+      "sample": "burst-2",
+      "requestedAt": "2026-12-08T09:22:52.014Z",
+      "createdAt": "2026-12-08T09:22:52.107Z",
+      "hold": false,
+      "deletedAt": "2026-12-08T09:22:52.966Z"
+    },
+    {
+      "sample": "serial-1",
+      "requestedAt": "2026-12-08T09:23:06.748Z",
+      "createdAt": "2026-12-08T09:23:06.885Z",
+      "hold": false,
+      "deletedAt": "2026-12-08T09:23:15.947Z"
+    },
+    {
+      "sample": "serial-2",
+      "requestedAt": "2026-12-08T09:23:15.947Z",
+      "createdAt": "2026-12-08T09:23:16.036Z",
+      "hold": false,
+      "deletedAt": "2026-12-08T09:23:24.662Z"
+    },
+    {
+      "sample": "serial-3",
+      "requestedAt": "2026-12-08T09:23:24.662Z",
+      "createdAt": "2026-12-08T09:23:24.744Z",
+      "hold": false,
+      "deletedAt": "2026-12-08T09:23:34.313Z"
+    }
+  ],
+  "beforeAccountList": {
+    "count": 1,
+    "states": {
+      "archived": 1
+    }
+  },
+  "burst": [
+    {
+      "sample": "burst-1",
+      "ok": true,
+      "createMs": 79.85076699999996,
+      "ttiMs": 182.312722,
+      "node": "v24.22.1"
+    },
+    {
+      "sample": "burst-2",
+      "ok": true,
+      "createMs": 93.30418400000002,
+      "ttiMs": 248.95224500000006,
+      "node": "v24.22.1"
+    }
+  ],
+  "serial": [
+    {
+      "sample": "serial-1",
+      "ok": true,
+      "createMs": 136.95178099999976,
+      "ttiMs": 225.4070729999985,
+      "node": "v24.22.1"
+    },
+    {
+      "sample": "serial-2",
+      "ok": true,
+      "createMs": 89.53155900000274,
+      "ttiMs": 200.09070700000302,
+      "node": "v24.22.1"
+    },
+    {
+      "sample": "serial-3",
+      "ok": true,
+      "createMs": 82.40419400000246,
+      "ttiMs": 198.4735770000043,
+      "node": "v24.22.1"
+    }
+  ],
+  "finishedAt": "2026-12-08T09:23:44.541Z"
+}

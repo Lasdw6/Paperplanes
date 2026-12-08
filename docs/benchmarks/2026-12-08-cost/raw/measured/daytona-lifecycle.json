@@ -1,0 +1,167 @@
+{
+  "provider": "daytona",
+  "run": "ppbench-fbc09d22-daytona-lifecycle",
+  "startedAt": "2026-12-08T09:01:03.370Z",
+  "runner": {
+    "instance": "c7i.large",
+    "region": "us-east-2",
+    "availabilityZone": "us-east-2a",
+    "node": "v24.23.0",
+    "logicalCpus": 2,
+    "cpuModel": "Intel(R) Xeon(R) Platinum 8488C",
+    "platform": "linux",
+    "kernel": "6.18.65-130.183.amzn2023.x86_64"
+  },
+  "configuration": {
+    "mode": "lifecycle",
+    "burstSize": 2,
+    "holdSize": 0,
+    "durationMs": 1800000,
+    "burstCommand": "node -v",
+    "execCommand": "true",
+    "warmExecCount": 200,
+    "template": "daytona-medium",
+    "holdTemplate": null
+  },
+  "errors": [],
+  "cleanup": {
+    "deletions": [
+      {
+        "sample": "restore",
+        "ok": true,
+        "ms": 2312.1422389999934
+      },
+      {
+        "sample": "lifecycle-retry",
+        "ok": true,
+        "ms": 436.89009400000214
+      },
+      {
+        "sample": "restore",
+        "ok": false,
+        "ms": 42.01970699999947,
+        "error": {
+          "name": "DaytonaNotFoundError",
+          "status": 404,
+          "exitCode": null,
+          "message": "Sandbox with ID or name restore not found"
+        }
+      },
+      {
+        "sample": "lifecycle-retry",
+        "ok": false,
+        "ms": 42.63594199999352,
+        "error": {
+          "name": "DaytonaNotFoundError",
+          "status": 404,
+          "exitCode": null,
+          "message": "Sandbox with ID or name lifecycle-retry not found"
+        }
+      }
+    ],
+    "sweeps": [
+      {
+        "at": "2026-12-08T09:03:04.864Z",
+        "count": 2
+      },
+      {
+        "at": "2026-12-08T09:03:10.022Z",
+        "count": 0
+      },
+      {
+        "at": "2026-12-08T09:03:15.098Z",
+        "count": 0
+      }
+    ],
+    "snapshot": {
+      "ok": true,
+      "ms": 88.00280099999509
+    },
+    "verified": true,
+    "accountList": {
+      "count": 2,
+      "states": {
+        "started": 1,
+        "archived": 1
+      }
+    }
+  },
+  "lifetimes": [
+    {
+      "sample": "lifecycle-retry",
+      "requestedAt": "2026-12-08T09:01:03.503Z",
+      "createdAt": "2026-12-08T09:01:03.601Z",
+      "hold": false,
+      "deletedAt": "2026-12-08T09:03:04.714Z"
+    },
+    {
+      "sample": "restore",
+      "createdAt": "2026-12-08T09:03:01.426Z",
+      "hold": false,
+      "deletedAt": "2026-12-08T09:03:04.277Z"
+    }
+  ],
+  "beforeAccountList": {
+    "count": 2,
+    "states": {
+      "started": 1,
+      "archived": 1
+    }
+  },
+  "sizing": {
+    "vcpu": 2,
+    "memoryMiB": 4096,
+    "diskGiB": 8,
+    "sandboxClass": "container",
+    "region": "us",
+    "idleMinutes": 15,
+    "idlePauseMinutes": 0,
+    "providerStartedAt": "2026-12-08T09:01:03.557Z",
+    "providerEndAt": "2026-12-08T09:16:03.559Z",
+    "autoDeleteMinutes": 10,
+    "state": "started"
+  },
+  "lifecycle": {
+    "pause": {
+      "ok": false,
+      "ms": 49.811725000000024,
+      "error": {
+        "name": "DaytonaUnprocessableEntityError",
+        "status": 422,
+        "exitCode": null,
+        "message": "Pausing is not supported for this sandbox"
+      }
+    },
+    "stop": {
+      "ok": true,
+      "ms": 11173.796996
+    },
+    "restart": {
+      "ok": true,
+      "ms": 29176.412860999997,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    },
+    "restartFilesystemSurvived": true,
+    "stopForSnapshot": {
+      "ok": true,
+      "ms": 2505.1215260000026
+    },
+    "snapshot": {
+      "ok": true,
+      "ms": 26958.626101
+    },
+    "filesystemSurvived": true,
+    "restore": {
+      "ok": true,
+      "ms": 48087.30351,
+      "value": {
+        "output": "",
+        "exitCode": 0
+      }
+    }
+  },
+  "finishedAt": "2026-12-08T09:03:15.156Z"
+}
