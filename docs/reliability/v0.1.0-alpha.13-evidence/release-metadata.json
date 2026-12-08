@@ -31,6 +31,8 @@
     "Earlier preflight and lease provenance": "https://github.com/Lasdw6/Paperplanes/blob/main/docs/reliability/v0.1.0-alpha.13-evidence/prior-preflight/README.md",
     "Installed hashes": "https://github.com/Lasdw6/Paperplanes/blob/main/docs/reliability/v0.1.0-alpha.13-evidence/installed-provenance.txt",
     "Clone initiation": "https://github.com/Lasdw6/Paperplanes/blob/main/docs/reliability/v0.1.0-alpha.13-evidence/clone-init.json",
+    "AWS teardown": "https://github.com/Lasdw6/Paperplanes/blob/main/docs/reliability/v0.1.0-alpha.13-evidence/aws-cleanup-audit.json",
+    "Estimated spend": "https://github.com/Lasdw6/Paperplanes/blob/main/docs/reliability/v0.1.0-alpha.13-evidence/cost-estimate.json",
     "Staged build and attestation": "https://github.com/Lasdw6/Paperplanes/actions/runs/47742263744"
   },
   "notes": [
@@ -42,8 +44,7 @@
     "After the abrupt crash the state mapper was present without a UUID device link. The operator refreshed udev metadata, mounted the configured UUID, and started the API. Crash recovery timing includes that intervention. The offline check ran before runtime startup. The one sampled disk passed the filesystem check and its marker hash matched.",
     "At 08:20:14 UTC the SQLite state-device fault caused ext4 journal errors. The state filesystem remounted read-only and then unmounted, and systemd stopped the API. The adapter restored the linear mapping but exited with status 1. The harness recorded a failed observation with no recovery time. At 08:36 UTC the operator replayed the journal with e2fsck, refreshed udev, mounted the configured UUID, and started the API. Health returned at 08:36:28 UTC and a separate read-only SQLite quick_check returned ok. The gap after the fault window stays in the steady-state SLIs as classified by the harness.",
     "The recorder reported 10 telemetry errors. Steady-state telemetry failures triggered the combined run, cleanup, telemetry or clone-init gate check. Clone initiation passed, the soak reached its planned duration, and the final resource checkpoint completed.",
-    "Single-host measurements leave the monthly fleet availability SLI unmeasured.",
-    "AWS fixture teardown verification is pending."
+    "Single-host measurements leave the monthly fleet availability SLI unmeasured."
   ],
   "issues": {
     "kill-server": "https://github.com/Lasdw6/Paperplanes/issues/131",
@@ -60,6 +61,6 @@
     "Spot interruption notice and drain signal": "https://github.com/Lasdw6/Paperplanes/issues/60",
     "In-place upgrade evidence gap": "https://github.com/Lasdw6/Paperplanes/issues/134"
   },
-  "spend_usd": null,
+  "spend_usd": 106.45061115566347,
   "spend_basis": "estimated Ohio On-Demand EC2, gp3 and IPv4 for the retry fixture"
 }

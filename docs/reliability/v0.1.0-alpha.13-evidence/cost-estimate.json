@@ -1,0 +1,36 @@
+{
+  "currency": "USD",
+  "roles": {
+    "runner": {
+      "instance_type": "c7i.large",
+      "launch_utc": "2026-12-07T03:01:34-05:00",
+      "compute_rate_usd_hour": 0.08925,
+      "compute_hours": 25.862365908055555,
+      "gp3_gib": 40,
+      "compute_usd": 2.308216157293958,
+      "storage_usd": 0.114726790895586,
+      "ipv4_usd": 0.13086024586527778,
+      "total_usd": 2.553803194054822
+    },
+    "metal": {
+      "instance_type": "m5zn.metal",
+      "launch_utc": "2026-12-07T03:01:39-05:00",
+      "compute_rate_usd_hour": 3.9641,
+      "compute_hours": 25.86097701916667,
+      "gp3_gib": 436,
+      "compute_usd": 102.51549900167859,
+      "storage_usd": 1.2504556585092237,
+      "ipv4_usd": 0.13085330142083332,
+      "total_usd": 103.89680796160864
+    }
+  },
+  "prior_partial_run_usd": 4.13,
+  "basis": "Linux Ohio On-Demand compute, gp3 at $0.08 per GiB-month, and public IPv4 at $0.005/hr. Compute usage is prorated through termination request. EBS and IPv4 are conservatively prorated through cleanup verification. Rate estimate excludes tax, credits and data transfer.",
+  "sources": {
+    "metal": "https://aws-pricing.com/m5zn.metal.html",
+    "runner": "https://www.doit.com/compute/compute/aws/us-east-2/c7i.large",
+    "gp3": "https://aws.amazon.com/ebs/pricing/",
+    "ipv4": "https://aws.amazon.com/vpc/pricing/"
+  },
+  "total_usd": 106.45061115566347
+}
