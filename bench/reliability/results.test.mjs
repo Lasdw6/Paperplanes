@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { attemptFault, checkCredits, createOutcome, execOutcome, exposure, leftovers, offlineSli, recoveryAfter, releaseGate, SliCounters, SoakCounters, storageAdmissions } from './results.mjs';
+import { attemptFault, checkCredits, createOutcome, execOutcome, exposure, freshContinuity, leftovers, offlineSli, recoveryAfter, recoveryProbeRole, releaseGate, SliCounters, SoakCounters, storageAdmissions } from './results.mjs';
 import { rebootInterruption } from './interruptions.mjs';
 
 test('host interruption accounting retains normal outages and post-reboot data-plane failures', () => {
@@ -108,8 +108,43 @@ test('recovery needs three completed probes after restoration and after the last
     operation: 'recovery-probe', started_ms: start, time_ms: start + 1, outcome,
   });
   const initial = [probe(1, 'ok'), probe(2, 'ok'), probe(3, 'ok'), probe(4, 'failed'), probe(5, 'ok'), probe(6, 'ok')];
-  assert.equal(recoveryAfter(initial, 3), null);
-  assert.equal(recoveryAfter([...initial, probe(7, 'ok')], 3), 5);
+  assert.deepEqual(recoveryAfter(initial, 3), { status: 'did-not-recover', round_trip_ms: null });
+  const recovered = [...initial, probe(7, 'ok')];
+  assert.deepEqual(recoveryAfter(recovered, 3), { status: 'recovered', round_trip_ms: 5 });
+  assert.equal(recoveryAfter(recovered, 3, { eligibleFrom: 6 }).status, 'unobserved');
+  assert.equal(recoveryAfter(recovered, 3, { until: 7 }).status, 'did-not-recover');
+  assert.equal(recoveryAfter(initial, 3, { budgetObserved: false }).status, 'unobserved');
+});
+
+test('missing attempts, capacity rejection and an incomplete successful streak are unobserved', () => {
+  const result = (outcome, value) => ({ operation: 'recovery-probe', started_ms: value, time_ms: value + 1, outcome });
+  assert.deepEqual(recoveryAfter([], 1), { status: 'unobserved', round_trip_ms: null, reason: 'no eligible probes' });
+  assert.deepEqual(recoveryAfter([result('capacity', 1), result('capacity', 2)], 1),
+    { status: 'unobserved', round_trip_ms: null, reason: 'capacity rejected every eligible probe' });
+  assert.equal(recoveryAfter([result('ok', 1), result('ok', 2)], 1).status, 'unobserved');
+});
+
+test('partition continuity needs its own completed round trip and records zero create attempts', () => {
+  const heartbeat = { operation: 'exec', outcome: 'ok', role: 'agent' };
+  const create = { operation: 'create', outcome: 'ok', role: recoveryProbeRole };
+  const roundTrip = { operation: 'recovery-probe', outcome: 'ok', role: recoveryProbeRole };
+  const capacity = { ...create, outcome: 'capacity', error: { details: { scope: 'host' } } };
+  assert.deepEqual(freshContinuity([heartbeat]), { ok: false, create_attempts: 0, capacity_rejections: 0,
+    capacity_by_scope: {}, verified_round_trips: 0 });
+  assert.equal(freshContinuity([heartbeat, create]).ok, false);
+  assert.equal(freshContinuity([heartbeat, create, roundTrip]).ok, true);
+  assert.equal(freshContinuity([heartbeat, create, roundTrip, capacity]).ok, false);
+});
+
+test('dedicated probe creates, execs and deletes leave workload SLIs unchanged', () => {
+  const counters = new SoakCounters();
+  const workload = { operation: 'create', outcome: 'ok', role: 'agent', elapsed_ms: 2, duration_ms: 1 };
+  counters.add(workload, 100, []);
+  for (const [operation, outcome] of [['create', 'capacity'], ['create', 'ok'], ['exec', 'ok'], ['delete', 'failed']]) {
+    counters.add({ ...workload, operation, outcome, role: recoveryProbeRole, fault: 1 }, 100, []);
+  }
+  assert.deepEqual(counters.all.summarize(1), counters.steady.summarize(1));
+  assert.equal(counters.all.summarize(1).create.attempts, 1);
 });
 
 test('retired resources and unacknowledged creates remain visible beside warm pool resources', () => {

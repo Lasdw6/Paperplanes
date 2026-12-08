@@ -68,6 +68,15 @@ test('published report requires the measured tag, full suite evidence and a rele
   assert.match(retried, /paperplanes-reliability runtime v0.1.0-alpha.11 accepted/);
   assert.match(retried, /crash-host.*fail/);
   assert.match(retried, /crash-host.*pass · repeat test-repeat/);
+  const recoveryStates = { ...soak, faults: [
+    { name: 'pilot-loss', status: 'fail', recovery: { status: 'unobserved' } },
+    { name: 'kill-server', status: 'fail', recovery: { status: 'did-not-recover' } },
+    { name: 'restart-server', status: 'pass', recovery: { status: 'recovered' }, recovery_ms: 1200 },
+  ] };
+  const recoverySummary = render('recovery-states', metadata, 'runtime', recoveryStates);
+  assert.match(recoverySummary, /pilot-loss.*unobserved \/ 10 s/);
+  assert.match(recoverySummary, /kill-server.*did not recover \/ 30 s/);
+  assert.match(recoverySummary, /restart-server.*1200\.0 ms \/ 30 s/);
 
   const interrupted = { ...soak, run_id: 'test-interrupted', gate: { status: 'interrupted' },
     host_interruptions: [{ cause: 'spot-reclaim', terminal: true, started_unix_ms: 1_000,
@@ -105,6 +114,7 @@ test('exec tail analysis agrees with the soak SLIs after terminal host loss', (t
   const version = 'v0.1.0-alpha.11';
   const events = [
     { outcome: 'ok', elapsed_ms: 100, duration_ms: 11, phase: 'test' },
+    { outcome: 'ok', elapsed_ms: 105, duration_ms: 20, phase: 'fsync-marker', role: 'recovery-probe' },
     { outcome: 'timeout', elapsed_ms: 500, duration_ms: 22, phase: 'customer-timeout', fault: 1 },
     { outcome: 'failed', elapsed_ms: 595, duration_ms: 24, phase: 'lost-transport' },
     { outcome: 'ok', elapsed_ms: 700, duration_ms: 75, phase: 'after-loss' },

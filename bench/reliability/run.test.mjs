@@ -6,6 +6,7 @@ import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import test from 'node:test';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { createHash, randomUUID } from 'node:crypto';
 
@@ -132,3 +133,184 @@ for (const scenario of ['backdated', 'sample-race']) {
     assert.ok(Number(rejected[2]) > lossAt);
   });
 }
+
+async function runProbeScenario(t, name, admissionLimit) {
+  const dir = mkdtempSync(join(tmpdir(), 'paperplanes-probes-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const out = join(dir, 'soak');
+  const liveFile = join(dir, 'live.json');
+  const windowFile = join(dir, 'window.json');
+  const density = join(dir, 'density.json');
+  const profile = JSON.parse(readFileSync(new URL('../../profiles/agent.json', import.meta.url), 'utf8'));
+  const metadata = { host: 'fake-host', profile, services: {
+    'paperplanes-server': { flags: { '--max-sandboxes': String(admissionLimit) } },
+  } };
+  writeFileSync(density, JSON.stringify({ tier: 'agent', completed_at: true, knee: { last_pass: 1 }, host: metadata }));
+  const plan = join(dir, 'plan.json');
+  writeFileSync(plan, JSON.stringify([{ name, at: 15, hold: 8 }]));
+  const saveLive = () => {
+    writeFileSync(liveFile + '.tmp', JSON.stringify(Object.fromEntries(live)));
+    renameSync(liveFile + '.tmp', liveFile);
+  };
+  const live = new Map();
+  saveLive();
+  writeFileSync(join(dir, 'sudo'), `#!/usr/bin/env node
+const fs = require('node:fs');
+const [, , , , , , action, name, , hold] = process.argv;
+if (action === 'metadata') console.log(${JSON.stringify(JSON.stringify(metadata))});
+else if (action === 'fault') {
+  const active_from_ms = Date.now() + 100;
+  const active_to_ms = active_from_ms + Number(hold) * 1000;
+  const evidence = { active_from_ms, active_to_ms, nearly_full: name === 'near-full-sandboxes',
+    control_plane_disconnected: true, control_plane_reconnected: true };
+  const file = ${JSON.stringify(windowFile)};
+  fs.writeFileSync(file + '.tmp', JSON.stringify(evidence));
+  fs.renameSync(file + '.tmp', file);
+  setTimeout(() => console.log(JSON.stringify(evidence)), Math.max(0, active_to_ms - Date.now()));
+} else {
+  const active = JSON.parse(fs.readFileSync(${JSON.stringify(liveFile)}, 'utf8'));
+  const ids = Object.keys(active);
+  console.log(JSON.stringify({ boot_id: 'fake-boot', unix_ms: Date.now(), diagnostic_monotonic_ms: Date.now(),
+    services: { 'paperplanes-server': null }, jails: {}, cgroups: Object.fromEntries(ids.map(id => [id, [{}]])),
+    mounts: [], netns: [], host_veths: [], sandbox_fs: { available_bytes: 100 },
+    node_diagnostics: { instances: ids.map(id => ({ sandbox_id: id, instance_id: id })),
+      launch_credits: { available_mib: 100, capacity_mib: 100, refill_mib_per_second: 0, granted_mib: 0 } },
+    sqlite: { active, quick_check: ['ok'] } }));
+}
+`, { mode: 0o755 });
+
+  let probePeak = 0;
+  const isProbe = (vm) => vm.labels['bench.reliability.role'] === 'recovery-probe';
+  const api = createServer(async (request, response) => {
+    const reply = (status, data) => response.writeHead(status, { 'Content-Type': 'application/json' }).end(JSON.stringify(data));
+    const path = new URL(request.url, 'http://localhost');
+    const [, , , id, command] = path.pathname.split('/');
+    const body = [];
+    for await (const chunk of request) body.push(chunk);
+    if (request.method === 'DELETE') {
+      const existed = live.delete(id);
+      saveLive();
+      return reply(existed ? 204 : 404);
+    }
+    const vm = live.get(id);
+    if (request.method === 'GET') {
+      return id ? response.end(vm.bytes) : reply(200, { items: [...live.values()] });
+    }
+    if (request.method === 'PUT') {
+      vm.bytes = Buffer.concat(body);
+      return reply(204);
+    }
+    const data = JSON.parse(Buffer.concat(body));
+    if (command === 'exec') {
+      const argv = data.argv;
+      if (argv[3] === 'reliability') vm.marker = createHash('sha256').update(argv[4]).digest('hex') + '  ' + argv[5];
+      if (isProbe(vm)) await sleep(75);
+      return reply(200, { exit_code: 0, stdout: vm.marker });
+    }
+    const next = { id: randomUUID(), state: 'running', labels: data.labels, created_at_ms: Date.now(), ready: true };
+    if (isProbe(next) && name === 'near-full-sandboxes') {
+      const window = JSON.parse(readOptional(windowFile) ?? '{}');
+      if (Date.now() >= window.active_from_ms && Date.now() < window.active_to_ms) {
+        return reply(409, { error: { code: 'capacity_exceeded', details: { scope: 'host', resource: 'disk' } } });
+      }
+    }
+    live.set(next.id, next);
+    probePeak = Math.max(probePeak, [...live.values()].filter(isProbe).length);
+    saveLive();
+    return reply(201, next);
+  });
+  api.listen(0, '127.0.0.1');
+  t.after(() => { api.closeAllConnections(); api.close(); });
+  await once(api, 'listening');
+  const run = spawn(process.execPath, [fileURLToPath(new URL('./run.mjs', import.meta.url)), '--local',
+    '--host-script', '/fake/host.py', '--density', density, '--seconds', '1800', '--out', out, '--fraction', '1',
+    '--fault-plan', plan, '--approve-faults', '--approve-delete-created', '--probe-interval-ms', '250'], {
+    env: { ...process.env, PATH: [dir, process.env.PATH].join(delimiter), PP_BENCH_URL: `http://127.0.0.1:${api.address().port}`,
+      PP_BENCH_OPERATE_TOKEN: 'unused-fixture', PP_BENCH_ADMIN_TOKEN: 'unused-fixture' },
+  });
+  t.after(() => run.kill());
+  let stderr = '';
+  run.stderr.setEncoding('utf8').on('data', (chunk) => { stderr += chunk; });
+  run.stdout.resume();
+  const closed = once(run, 'close');
+  const reportFile = join(out, 'report.json');
+  const until = Date.now() + 65_000;
+  while (run.exitCode === null && Date.now() < until && !JSON.parse(readOptional(reportFile) ?? '{}').faults?.length) {
+    await sleep(100);
+  }
+  run.kill('SIGTERM');
+  const [code] = await closed;
+  assert.equal(code, 0, stderr);
+  assert.equal(live.size, 0);
+  const report = JSON.parse(readFileSync(reportFile, 'utf8'));
+  const events = readFileSync(join(out, 'events.jsonl'), 'utf8').trimEnd().split('\n').map(JSON.parse);
+  const summary = readFileSync(join(out, 'summary.md'), 'utf8');
+  return { report, events, summary, probePeak };
+}
+
+function readOptional(file) {
+  try {
+    return readFileSync(file, 'utf8');
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error;
+  }
+}
+
+test('fault probes exercise a single occupied workload lane, Pilot and storage admission',
+  { ...fixtureOptions, concurrency: 3, timeout: 85_000 }, async (t) => {
+    await Promise.all([
+      ['pilot-loss', 2], ['near-full-sandboxes', 2], ['pilot-loss', 1],
+    ].map(([name, admissionLimit]) => t.test(`${name} with admission limit ${admissionLimit}`, async (t) => {
+      const { report, events, summary, probePeak } = await runProbeScenario(t, name, admissionLimit);
+      const [fault] = report.faults;
+      assert.equal(report.error, undefined);
+      assert.equal(report.cleanup_error, undefined);
+      assert.equal(report.target, 1);
+      assert.equal(report.fraction_actual, 1);
+      assert.equal(report.recovery_probes.slot_reserved, admissionLimit > 1);
+      const agent = events.find((e) => e.operation === 'create' && e.role === 'agent');
+      assert.deepEqual(fault.before, [agent.id]);
+      assert.ok(events.find((e) => e.operation === 'delete' && e.id === agent.id).time_ms >= fault.end);
+      const workload = events.filter((e) => e.role !== 'recovery-probe');
+      assert.equal(report.slis.all.create.attempts, workload.filter((e) => e.operation === 'create').length);
+      assert.equal(report.slis.all.exec.attempts, workload.filter((e) => e.operation === 'exec').length);
+      assert.equal(report.slis.all.delete.attempts, workload.filter((e) => e.operation === 'delete').length);
+      let lower = 0;
+      let upper = 0;
+      for (const create of workload.filter((e) => e.operation === 'create')) {
+        const deleted = workload.find((e) => e.operation === 'delete' && e.id === create.id);
+        const seeded = workload.find((e) => e.phase === 'fsync-marker' && e.id === create.id);
+        const end = Math.min(deleted.elapsed_ms, report.measured_ms);
+        lower += end - seeded.elapsed_ms;
+        upper += end - create.elapsed_ms - create.duration_ms;
+      }
+      const sandboxMs = report.slis.all.survival.sandbox_hours * 3_600_000;
+      assert.ok(sandboxMs >= lower && sandboxMs <= upper, JSON.stringify({ lower, sandboxMs, upper }));
+      if (admissionLimit === 1) {
+        assert.equal(fault.recovery.status, 'unobserved');
+        assert.equal(fault.recovery_ms, null);
+        assert.equal(fault.probes_during.create_attempts, 0);
+        assert.equal(fault.checks.find((c) => c.name === 'local data plane available during injected interval').passed, false);
+        assert.match(summary, /unobserved \(no configured admission slot.*\| 0 \/ 0 \|/);
+        assert.equal(probePeak, 0);
+        return;
+      }
+      assert.equal(probePeak, 1);
+      assert.equal(fault.status, 'pass', JSON.stringify(fault.checks.filter((c) => !c.passed)));
+      assert.equal(fault.recovery.status, 'recovered');
+      assert.ok(fault.recovery.round_trip_ms > 0);
+      const recovered = events.filter((e) => e.operation === 'recovery-probe' && e.outcome === 'ok' &&
+        e.started_ms >= fault.injection.active_to_ms);
+      assert.equal(recovered.length, 3);
+      assert.equal(new Set(recovered.map((e) => e.id)).size, 3);
+      if (name === 'pilot-loss') {
+        assert.ok(fault.probes_during.verified_round_trips > 0);
+        assert.equal(fault.recovery_ms, 0);
+      } else {
+        assert.ok(fault.probes_during.capacity_rejections > 0);
+        assert.equal(fault.probes_during.capacity_by_scope.host, fault.probes_during.capacity_rejections);
+        assert.equal(fault.probes_during.verified_round_trips, 0);
+        assert.equal(report.slis.all.create.capacity, 0);
+      }
+    })));
+  });
