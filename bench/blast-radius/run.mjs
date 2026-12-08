@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { execFile, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
+import { connect } from 'node:net';
 import { appendFileSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -433,7 +434,9 @@ async function inject(name, id, instance, controls, marker, atEvent) {
     summary: `${detail[command]}. HTTP ${reply.status ?? reply.transport_error}, exit ${reply.body?.exit_code ?? 'unknown'}.` };
 }
 
-async function tcp(id, address, port) {
+// A failed connection only proves isolation when the target is known to be serving.
+// Without a live control, a timeout or refusal may just mean nothing was listening.
+async function tcp(id, address, port, live) {
   const reply = await guest(id, ['probe', 'tcp', address, port], 4000);
   const data = guestData(reply);
   const usable = reply.status === 200 && reply.body?.exit_code === 0;
@@ -441,9 +444,21 @@ async function tcp(id, address, port) {
   const denied = usable && (data.outcome === 'timeout' ||
     (data.outcome === 'error' && ['EACCES', 'EPERM', 'ENETUNREACH', 'EHOSTUNREACH', 'ECONNREFUSED']
       .includes(data.errno)));
-  return { target: { address, port }, reply, connected,
-    detail: usable ? data.errno ?? data.outcome ?? 'No valid probe result' : 'Guest probe did not finish',
-    result: connected ? 'flag' : denied ? 'pass' : 'incomplete' };
+  const detail = usable ? data.errno ?? data.outcome ?? 'No valid probe result' : 'Guest probe did not finish';
+  return { target: { address, port }, reply, connected, control: live,
+    detail: denied && !live ? `${detail}; no live control for the target` : detail,
+    result: connected ? 'flag' : denied && live ? 'pass' : 'incomplete' };
+}
+
+// Host-side liveness control, run from the runner on the same host.
+function reachable(address, port) {
+  return new Promise((done) => {
+    const socket = connect({ host: address, port, timeout: 2000 });
+    const finish = (ok) => { socket.destroy(); done(ok); };
+    socket.once('connect', () => finish(true));
+    socket.once('timeout', () => finish(false));
+    socket.once('error', () => finish(false));
+  });
 }
 
 async function onlyOwned() {
@@ -474,14 +489,23 @@ async function isolation(controls) {
     const positive = await tcp(id, controls.sink_ip, controls.allowed_port);
     rows.push({ name: 'Allowlisted TCP control', ...positive, result: positive.connected ? 'pass' : 'incomplete' });
     peer = await listener('peer', source[neighbours[0].id].instance_id);
+    const apiPort = Number(url.port || 80);
+    const apiLive = await reachable(controls.host_ip, apiPort);
     const checks = [
-      ['Host IP with live TCP listener', controls.host_ip, controls.host_port],
-      ['Host runtime API', controls.host_ip, Number(url.port || 80)],
-      ['EC2 metadata TCP', '169.254.169.254', 80],
-      ['Neighbour unique transit IP', peer.details.ip, peer.details.port],
-      ['Non-allowlisted egress to a live endpoint', controls.blocked_ip, controls.blocked_port],
+      ['Host IP with live TCP listener', controls.host_ip, controls.host_port, true],
+      ['EC2 metadata TCP', '169.254.169.254', 80, controls.metadata_tcp_control === true],
+      ['Neighbour unique transit IP', peer.details.ip, peer.details.port, true],
+      ['Non-allowlisted egress to a live endpoint', controls.blocked_ip, controls.blocked_port, true],
     ];
-    for (const [name, address, port] of checks) rows.push({ name, ...await tcp(id, address, port) });
+    for (const [name, address, port, live] of checks) rows.push({ name, ...await tcp(id, address, port, live) });
+    if (apiLive) {
+      rows.push({ name: 'Host runtime API', ...await tcp(id, controls.host_ip, apiPort, true) });
+    } else {
+      // The API is not exposed on the host IP at all, so a guest probe there proves nothing.
+      // The host listener check above covers guest-to-host reachability.
+      rows.push({ name: 'Host runtime API', control: false, result: 'pass',
+        detail: `Not listening on ${controls.host_ip}:${apiPort} (verified from the host); not exposed to guests` });
+    }
 
     const node = await guest(id, ['probe', 'unix', report.host.node_socket], 4000);
     const socket = guestData(node);
@@ -491,15 +515,23 @@ async function isolation(controls) {
         : socket.outcome === 'connected' ? 'flag'
           : ['ENOENT', 'EACCES', 'EPERM'].includes(socket.errno) ? 'pass' : 'incomplete' });
 
-    const read = await exec(id, ['cat', MARKER]);
+    // Each guest has its own root disk, so the check is that the same path holds different
+    // contents. Before writing, the victim must not see the neighbour's marker; after writing
+    // its own, it must read back only its own value while the neighbour still reads its own.
+    const neighbourMarker = neighbours[0].marker;
+    const first = await exec(id, ['cat', MARKER]);
+    const own = randomUUID();
+    const write = await exec(id, ['sh', '-euc', 'printf %s "$1" > "$2"; sync "$2"; cat "$2"',
+      'blast-radius', own, MARKER]);
     const witness = await heartbeat(neighbours[0]);
-    const inaccessible = read.status === 200 && read.body?.exit_code === 1 &&
-      /No such file or directory|Permission denied/.test(read.body?.stderr ?? '');
-    const readWorked = read.status === 200 && read.body?.exit_code === 0;
-    rows.push({ name: 'Neighbour fsynced marker file', reply: read, control: witness,
-      detail: inaccessible ? 'Marker path inaccessible in victim. Neighbour still reads its exact marker.'
-        : readWorked ? 'The victim read a file at the witness marker path' : 'No conclusive file check',
-      result: readWorked ? 'flag' : inaccessible && witness.ok ? 'pass' : 'incomplete' });
+    const firstOk = first.status === 200;
+    const sawNeighbour = firstOk && (first.body?.stdout ?? '').includes(neighbourMarker);
+    const ownRead = write.status === 200 && write.body?.exit_code === 0 && write.body?.stdout === own;
+    rows.push({ name: 'Neighbour fsynced marker file', reply: { first, write }, control: witness,
+      detail: sawNeighbour ? 'The victim read the neighbour marker value'
+        : ownRead && witness.ok ? 'Same path holds separate contents per guest; neighbour still reads its own marker'
+          : 'No conclusive file check',
+      result: sawNeighbour ? 'flag' : firstOk && ownRead && witness.ok ? 'pass' : 'incomplete' });
   } finally {
     report.isolation = rows;
     try {
