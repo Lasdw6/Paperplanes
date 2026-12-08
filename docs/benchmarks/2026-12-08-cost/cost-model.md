@@ -169,8 +169,8 @@ python -B -m unittest discover -s bench/cost -v
 [daytona-legacy]: https://github.com/Lasdw6/pprplanes/blob/9f0b10371648ddf1f77d22b57c9dbb7734ca035e/docs/benchmarks/2026-12-08-cost/competitor-pricing.md#legacy-v0-cloud-and-self-hosting
 [e2b-license]: https://github.com/Lasdw6/pprplanes/blob/9f0b10371648ddf1f77d22b57c9dbb7734ca035e/docs/benchmarks/2026-12-08-cost/competitor-pricing.md#isolation-licensing-and-compliance
 [e2b-pricing-raw]: https://github.com/Lasdw6/pprplanes/blob/9f0b10371648ddf1f77d22b57c9dbb7734ca035e/docs/benchmarks/2026-12-08-cost/raw/e1-e2b-price.txt#L8-L100
-[e2b-billing-raw]: https://github.com/Lasdw6/pprplanes/blob/9f0b10371648ddf1f77d22b57c9dbb7734ca035e/docs/benchmarks/2026-12-08-cost/raw/e2-e2b-billing.txt#L9-L25
-[e2b-byoc-raw]: https://github.com/Lasdw6/pprplanes/blob/9f0b10371648ddf1f77d22b57c9dbb7734ca035e/docs/benchmarks/2026-12-08-cost/raw/e5-e2b-byoc-docs.txt#L9-L26
+[e2b-billing-raw]: https://github.com/Lasdw6/pprplanes/blob/9f0b10371648ddf1f77d22b57c9dbb7734ca035e/docs/benchmarks/2026-12-08-cost/raw/e2-e2b-billing.txt#L9-L24
+[e2b-byoc-raw]: https://github.com/Lasdw6/pprplanes/blob/9f0b10371648ddf1f77d22b57c9dbb7734ca035e/docs/benchmarks/2026-12-08-cost/raw/e5-e2b-byoc-docs.txt#L9-L25
 [e2b-embed]: https://github.com/Lasdw6/pprplanes/blob/9f0b10371648ddf1f77d22b57c9dbb7734ca035e/docs/benchmarks/2026-12-08-cost/competitor-pricing.md#L40
 [daytona-pricing-raw]: https://github.com/Lasdw6/pprplanes/blob/9f0b10371648ddf1f77d22b57c9dbb7734ca035e/docs/benchmarks/2026-12-08-cost/raw/d1-daytona-price-md.txt#L10-L92
 [daytona-billing-raw]: https://github.com/Lasdw6/pprplanes/blob/9f0b10371648ddf1f77d22b57c9dbb7734ca035e/docs/benchmarks/2026-12-08-cost/raw/d3-daytona-billing.txt#L9-L32
