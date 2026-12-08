@@ -19,6 +19,13 @@ struct Gate {
     release: mpsc::Receiver<()>,
 }
 
+#[derive(Default)]
+struct GuestDisconnect {
+    entered: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+    vm_exits: AtomicBool,
+}
+
 struct TestVmm {
     driver: FakeVmm,
     artifacts: PathBuf,
@@ -30,6 +37,7 @@ struct TestVmm {
     guest_limit: NonZeroUsize,
     guest_entered: Option<Arc<tokio::sync::Notify>>,
     guest_finished: Option<Arc<tokio::sync::Notify>>,
+    guest_disconnect: Option<Arc<GuestDisconnect>>,
     capacity_resource: Option<&'static str>,
     fail_delete: Option<Uuid>,
     fail_template_cleanup: Option<Arc<AtomicBool>>,
@@ -49,6 +57,7 @@ impl TestVmm {
             guest_limit: NonZeroUsize::MIN,
             guest_entered: None,
             guest_finished: None,
+            guest_disconnect: None,
             capacity_resource: None,
             fail_delete: None,
             fail_template_cleanup: None,
@@ -212,6 +221,15 @@ impl Vmm for TestVmm {
 
     fn guest_async(&self, id: Uuid, request: GuestRequest, _: u64) -> pp_vmm::GuestFuture<'_> {
         Box::pin(async move {
+            if let Some(disconnect) = &self.guest_disconnect {
+                disconnect.entered.notify_one();
+                disconnect.release.notified().await;
+                if disconnect.vm_exits.load(Ordering::Acquire) {
+                    self.driver.delete(id)?;
+                    return Err(VmmError::NotFound(id));
+                }
+                return Err(driver_error(io::Error::from(io::ErrorKind::UnexpectedEof)));
+            }
             match &request {
                 GuestRequest::Exec { argv, .. } if argv == &["wait"] => {
                     struct Closed<'a>(&'a tokio::sync::Notify);
@@ -291,6 +309,169 @@ async fn serve_fixture(fixture: TestVmm) -> (std::net::SocketAddr, tokio::task::
         .unwrap();
     });
     (address, server)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn disconnected_guest_operations_return_gone_only_after_vm_exit() {
+    use axum::{
+        body::{Body, to_bytes},
+        http::Request,
+    };
+    use pp_api::{CreateAndExecResult, ErrorCode, ErrorEnvelope, InitialExec};
+    use tower::ServiceExt;
+
+    let artifacts = tempfile::tempdir().unwrap();
+    let disconnect = Arc::new(GuestDisconnect::default());
+    let mut fixture = TestVmm::new(artifacts.path().to_owned());
+    fixture.guest_disconnect = Some(disconnect.clone());
+    let (address, node) = serve_fixture(fixture).await;
+    // Build outside a Tokio context so maintenance cannot update sandbox state.
+    let state = thread::spawn(move || {
+        crate::runtime_state(
+            Store::in_memory("guest-exit").unwrap(),
+            &pp_profile::built_in_profiles().unwrap(),
+            Some(client(address)),
+            NonZeroU32::MIN,
+        )
+        .unwrap()
+    })
+    .join()
+    .unwrap();
+    let app = crate::v0_router(state.clone(), RuntimeToken::new(TOKEN).unwrap());
+    let request = |method, path: &str, content_type, body| {
+        Request::builder()
+            .method(method)
+            .uri(path)
+            .header("authorization", format!("Bearer {TOKEN}"))
+            .header("content-type", content_type)
+            .body(Body::from(body))
+            .unwrap()
+    };
+    let json = "application/json";
+    let command = r#"{"argv":["true"]}"#;
+    let within = Duration::from_secs(2);
+    for (method, route, content_type, body) in [
+        ("POST", "exec", json, command),
+        ("GET", "files?path=/test", json, ""),
+        (
+            "PUT",
+            "files?path=/test",
+            "application/octet-stream",
+            "data",
+        ),
+    ] {
+        for vm_exits in [false, true] {
+            let created = app
+                .clone()
+                .oneshot(request(
+                    "POST",
+                    "/v0/sandboxes",
+                    json,
+                    r#"{"profile_id":"agent"}"#,
+                ))
+                .await
+                .unwrap();
+            assert_eq!(created.status(), StatusCode::CREATED);
+            let bytes = to_bytes(created.into_body(), 4096).await.unwrap();
+            let sandbox: Sandbox = serde_json::from_slice(&bytes).unwrap();
+            let path = format!("/v0/sandboxes/{}", sandbox.id);
+            let operation = request(method, &format!("{path}/{route}"), content_type, body);
+            let pending = tokio::spawn(app.clone().oneshot(operation));
+            tokio::time::timeout(within, disconnect.entered.notified())
+                .await
+                .unwrap();
+            disconnect.vm_exits.store(vm_exits, Ordering::Release);
+            disconnect.release.notify_one();
+            let response = tokio::time::timeout(within, pending)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            let (status, code, expected_state) = if vm_exits {
+                (StatusCode::GONE, ErrorCode::SandboxDead, SandboxState::Dead)
+            } else {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    ErrorCode::Internal,
+                    SandboxState::Running,
+                )
+            };
+            assert_eq!(response.status(), status, "{method} {route}");
+            let bytes = to_bytes(response.into_body(), 4096).await.unwrap();
+            let error = serde_json::from_slice::<ErrorEnvelope>(&bytes)
+                .unwrap()
+                .error;
+            assert_eq!(error.code, code);
+            if vm_exits {
+                assert_eq!(error.message, "sandbox VM exited");
+            }
+
+            // Observe the state immediately, without running reconciliation.
+            let response = app
+                .clone()
+                .oneshot(request("GET", &path, json, ""))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let bytes = to_bytes(response.into_body(), 4096).await.unwrap();
+            assert_eq!(
+                serde_json::from_slice::<Sandbox>(&bytes).unwrap().state,
+                expected_state
+            );
+            if vm_exits {
+                let exec = request("POST", &format!("{path}/exec"), json, command);
+                let retry = tokio::time::timeout(within, app.clone().oneshot(exec))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(retry.status(), StatusCode::GONE);
+                if route == "exec" {
+                    let jail = artifacts.path().join(sandbox.id.to_string());
+                    assert!(jail.exists());
+                    let runtime = state.runtime.clone();
+                    assert!(
+                        spawn_blocking(move || runtime.reconcile_node())
+                            .await
+                            .unwrap()
+                            .unwrap()
+                    );
+                    assert!(!jail.exists());
+                }
+            }
+            let deleted = app
+                .clone()
+                .oneshot(request("DELETE", &path, json, ""))
+                .await
+                .unwrap();
+            assert_eq!(deleted.status(), StatusCode::NO_CONTENT);
+        }
+    }
+
+    let create_and_exec = request(
+        "POST",
+        "/v0/sandboxes/create-and-exec",
+        json,
+        r#"{"sandbox":{"profile_id":"agent"},"exec":{"argv":["true"]}}"#,
+    );
+    let pending = tokio::spawn(app.oneshot(create_and_exec));
+    tokio::time::timeout(within, disconnect.entered.notified())
+        .await
+        .unwrap();
+    disconnect.vm_exits.store(true, Ordering::Release);
+    disconnect.release.notify_one();
+    let response = tokio::time::timeout(within, pending)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let bytes = to_bytes(response.into_body(), 4096).await.unwrap();
+    let result: CreateAndExecResult = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(result.sandbox.state, SandboxState::Dead);
+    assert!(
+        matches!(result.exec, InitialExec::Failed { error } if error.code == ErrorCode::SandboxDead)
+    );
+    node.abort();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

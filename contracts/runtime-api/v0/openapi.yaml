@@ -285,7 +285,7 @@ paths:
     post:
       tags:
       - sandboxes
-      description: Requires operate scope. Attempts the command after a new sandbox is ready. Idempotency covers the sandbox request. Replays return the original sandbox and an exec status of replay. The 201 includes the sandbox when exec returns an error. An exec transport error can leave the command outcome unknown. A completed command can have a nonzero exit code.
+      description: Requires operate scope. Attempts the command after a new sandbox is ready. Idempotency covers the sandbox request. Replays return the original sandbox and an exec status of replay. The 201 includes the sandbox when exec returns an error. If the VM exit is confirmed during exec, the sandbox state is dead and the exec error code is sandbox_dead. An exec transport error can leave the command outcome unknown. A completed command can have a nonzero exit code.
       operationId: createAndExec
       parameters:
       - name: Idempotency-Key
@@ -494,7 +494,7 @@ paths:
     post:
       tags:
       - sandboxes
-      description: Runs a command inside the guest. Defaults to 30 seconds, up to 300 seconds. Each output stream is retained up to 128 KiB. A timed-out command returns exit code 124.
+      description: Runs a command inside the guest. Defaults to 30 seconds, up to 300 seconds. Each output stream is retained up to 128 KiB. A timed-out command returns exit code 124. A lost reply can leave the command outcome unknown.
       operationId: execSandbox
       parameters:
       - name: sandbox_id
@@ -547,7 +547,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorEnvelope'
         '410':
-          description: Sandbox VM exited
+          description: Sandbox VM exit confirmed before or during exec (sandbox_dead)
           content:
             application/json:
               schema:
@@ -650,7 +650,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorEnvelope'
         '410':
-          description: Sandbox VM exited
+          description: Sandbox VM exit confirmed before or during the file read (sandbox_dead)
           content:
             application/json:
               schema:
@@ -754,7 +754,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorEnvelope'
         '410':
-          description: Sandbox VM exited
+          description: Sandbox VM exit confirmed before or during the file write (sandbox_dead)
           content:
             application/json:
               schema:

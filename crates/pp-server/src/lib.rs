@@ -125,35 +125,41 @@ impl AppState {
                 self.runtime.guest_concurrency_limit(id),
             )
             .await
-            .map_err(|error| match error {
-                RuntimeError::Driver(pp_vmm::VmmError::NotFound(_)) => RuntimeError::SandboxDead,
-                other => other,
-            })
     }
 
     async fn guest(self, id: Uuid, request: GuestRequest) -> Result<Reply, HttpError> {
-        let admission = matches!(&request, GuestRequest::Exec { .. }).then(Instant::now);
-        let authorize = self
-            .clone()
-            .run_runtime(move |runtime| runtime.authorize_guest(id, None));
-        let permit = self.admit_guest(id, &request, authorize).await?;
-        let queued = admission.map(|_| Instant::now());
-        let mut permit = self
-            .clone()
-            .run(move |runtime| {
-                if let Some((started, queued)) = admission.zip(queued) {
-                    record_exec_phase(id, "exec_guest_slot", queued.duration_since(started));
-                    record_exec_phase(id, "exec_worker_wait", queued.elapsed());
-                }
-                runtime.authorize_guest(id, admission)?;
-                Ok(permit)
-            })
-            .await?;
-        permit.dispatch().map_err(RuntimeError::from)?;
-        self.runtime
-            .authorized_guest(id, request, permit.deadline_us)
-            .await
-            .map_err(Into::into)
+        let result = async {
+            let admission = matches!(&request, GuestRequest::Exec { .. }).then(Instant::now);
+            let authorize = self
+                .clone()
+                .run_runtime(move |runtime| runtime.authorize_guest(id, None));
+            let permit = self.admit_guest(id, &request, authorize).await?;
+            let queued = admission.map(|_| Instant::now());
+            let mut permit = self
+                .clone()
+                .run_runtime(move |runtime| {
+                    if let Some((started, queued)) = admission.zip(queued) {
+                        record_exec_phase(id, "exec_guest_slot", queued.duration_since(started));
+                        record_exec_phase(id, "exec_worker_wait", queued.elapsed());
+                    }
+                    runtime.authorize_guest(id, admission)?;
+                    Ok(permit)
+                })
+                .await?;
+            permit.dispatch()?;
+            self.runtime
+                .authorized_guest(id, request, permit.deadline_us)
+                .await
+        }
+        .await;
+        match result {
+            Err(RuntimeError::Driver(pp_vmm::VmmError::NotFound(_))) => {
+                self.run(move |runtime| runtime.mark_sandbox_dead(id))
+                    .await?;
+                Err(RuntimeError::SandboxDead.into())
+            }
+            result => result.map_err(Into::into),
+        }
     }
 
     async fn mutate<T: Send + 'static>(
@@ -511,14 +517,18 @@ async fn create_and_exec(
     })?;
     let key = idempotency_key(&headers)?;
     validate_exec(&request.exec)?;
-    let (sandbox, publication) = publication(state.clone().create(request.sandbox, key).await?);
+    let (mut sandbox, publication) = publication(state.clone().create(request.sandbox, key).await?);
     let id = sandbox.id;
     let exec = if publication.is_some() {
         match run_exec(state.clone(), id, request.exec).await {
             Ok(result) => InitialExec::Completed { result },
-            Err(error) => InitialExec::Failed {
-                error: error.api_error(),
-            },
+            Err(error) => {
+                let error = error.api_error();
+                if error.code == ErrorCode::SandboxDead {
+                    sandbox.state = SandboxState::Dead;
+                }
+                InitialExec::Failed { error }
+            }
         }
     } else {
         InitialExec::Replay

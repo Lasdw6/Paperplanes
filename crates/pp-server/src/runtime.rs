@@ -492,9 +492,13 @@ impl Runtime {
             match store.reservation_result(id)? {
                 None => true,
                 Some((sandbox, ready)) => {
+                    // A guest request can record a VM exit before the reaper removes its jail.
                     ready
                         && !sandbox.labels.contains_key(PROTECTED_LABEL)
-                        && store.sandbox(id)?.is_some_and(|(_, deleted)| deleted)
+                        && (store.sandbox(id)?.is_some_and(|(_, deleted)| deleted)
+                            || (sandbox.state == SandboxState::Dead
+                                && sandbox.node_id == self.backend.id()
+                                && !store.sandbox_is_hosted(id)?))
                 }
             }
         };
@@ -526,9 +530,7 @@ impl Runtime {
                 return self.observe_hosted_stop(sandbox.id);
             }
             self.backend.delete(sandbox.id)?;
-            self.store()?
-                .mark_sandbox_dead(sandbox.id)
-                .map_err(RuntimeError::from)
+            self.mark_sandbox_dead(sandbox.id)
         };
         match result {
             Ok(()) | Err(RuntimeError::Store(StoreError::SandboxMissing(_))) => Ok(()),
@@ -795,6 +797,13 @@ impl Runtime {
             .ok_or(RuntimeError::NotFound("sandbox not found"))
     }
 
+    pub(crate) fn mark_sandbox_dead(&self, id: Uuid) -> Result<(), RuntimeError> {
+        match self.store()?.mark_sandbox_dead(id) {
+            Ok(()) | Err(StoreError::SandboxMissing(_)) => Ok(()),
+            Err(error) => Err(error.into()),
+        }
+    }
+
     pub(crate) fn set_state(&self, id: Uuid, state: SandboxState) -> Result<Sandbox, RuntimeError> {
         self.storage.require_available()?;
         let lock = self.sandbox_lock(id)?;
@@ -915,10 +924,7 @@ impl Runtime {
                 .map(NodeReply::Guest),
             Backend::Node(node) => node.call_guest(id, request, queue_deadline_us).await,
         };
-        match result.map_err(|error| match error {
-            VmmError::NotFound(_) => RuntimeError::SandboxDead,
-            other => other.into(),
-        })? {
+        match result? {
             NodeReply::Guest(Reply::NotFound) => {
                 Err(RuntimeError::NotFound("guest file not found"))
             }
