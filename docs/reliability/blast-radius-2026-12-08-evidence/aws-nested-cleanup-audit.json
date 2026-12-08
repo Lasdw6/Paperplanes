@@ -1,0 +1,59 @@
+{
+  "run": "pp-blast-radius-nested-20261208080128",
+  "region": "us-east-2",
+  "started_utc": "2026-12-08T08:26:46.580Z",
+  "cleanup_actions": {
+    "terminated_instance": "i-07cb1aa26d01d8d48",
+    "cancelled_spot_request": "sir-rx1r1crj",
+    "deleted_security_group": "sg-0d96f211e16f82c13",
+    "deleted_key_pair": "key-0cbcf2da34e86f142",
+    "first_audit_utc": "2026-12-08T08:24:54.0618904Z",
+    "first_observed_spot_state": "active"
+  },
+  "errors": [],
+  "instance_records": [
+    {
+      "id": "i-07cb1aa26d01d8d48",
+      "state": "terminated"
+    }
+  ],
+  "spot_request_records": [
+    {
+      "id": "sir-rx1r1crj",
+      "state": "cancelled",
+      "status_code": "instance-terminated-by-user"
+    }
+  ],
+  "volumes": [],
+  "interfaces": [],
+  "security_groups": [],
+  "key_pairs": [],
+  "elastic_ips": [],
+  "volume_id_cross_check": [],
+  "interface_id_cross_check": [],
+  "run_tag_index": [
+    {
+      "id": "sir-rx1r1crj",
+      "type": "spot-instances-request"
+    },
+    {
+      "id": "vol-03f51574ad2ff711c",
+      "type": "volume"
+    },
+    {
+      "id": "vol-068717436a099d920",
+      "type": "volume"
+    },
+    {
+      "id": "eni-0ba8acaad27dd18e1",
+      "type": "network-interface"
+    },
+    {
+      "id": "i-07cb1aa26d01d8d48",
+      "type": "instance"
+    }
+  ],
+  "tag_index_note": "DescribeTags can retain terminal and deleted-resource entries. Resource-specific checks show the instance and Spot request are terminal and the EBS volumes and network interface are gone.",
+  "verified_utc": "2026-12-08T08:27:13.201Z",
+  "verified_clean": true
+}

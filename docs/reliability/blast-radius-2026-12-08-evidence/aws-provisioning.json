@@ -1,48 +1,125 @@
 {
-  "run": "pp-blast-radius-20261208075412",
-  "region": "us-east-2",
-  "attempted_revision": "7924f18ecaa70dc5ad6ff7c1b171d4fdcc62716b",
-  "standard_spot_quota": {
-    "code": "L-34B43A08",
-    "vcpus": 32
+  "prior_metal_spot_attempt": {
+    "run": "pp-blast-radius-20261208075412",
+    "region": "us-east-2",
+    "attempted_revision": "7924f18ecaa70dc5ad6ff7c1b171d4fdcc62716b",
+    "standard_spot_quota": {
+      "code": "L-34B43A08",
+      "vcpus": 32
+    },
+    "smallest_x86_64_metal_spot_offering_vcpus": 48,
+    "launched": false,
+    "attempts": [
+      {
+        "instance_type": "c5.metal",
+        "availability_zone": "us-east-2b",
+        "error_code": "InsufficientInstanceCapacity"
+      },
+      {
+        "instance_type": "c5d.metal",
+        "availability_zone": "us-east-2a",
+        "error_code": "MaxSpotInstanceCountExceeded"
+      },
+      {
+        "instance_type": "c7i.metal-24xl",
+        "availability_zone": "us-east-2b",
+        "error_code": "InsufficientInstanceCapacity"
+      },
+      {
+        "instance_type": "m6i.metal",
+        "availability_zone": "us-east-2a",
+        "error_code": "InsufficientInstanceCapacity"
+      },
+      {
+        "instance_type": "c5d.metal",
+        "availability_zone": "us-east-2b",
+        "error_code": "InsufficientInstanceCapacity"
+      },
+      {
+        "instance_type": "c5.metal",
+        "availability_zone": "us-east-2c",
+        "error_code": "InsufficientInstanceCapacity"
+      },
+      {
+        "instance_type": "c7i.metal-24xl",
+        "availability_zone": "us-east-2c",
+        "error_code": "MaxSpotInstanceCountExceeded"
+      }
+    ]
   },
-  "smallest_x86_64_metal_spot_offering_vcpus": 48,
-  "launched": false,
-  "attempts": [
-    {
-      "instance_type": "c5.metal",
-      "availability_zone": "us-east-2b",
-      "error_code": "InsufficientInstanceCapacity"
+  "nested_spot_run": {
+    "run": "pp-blast-radius-nested-20261208080128",
+    "region": "us-east-2",
+    "instance_type": "c8i.4xlarge",
+    "market": "spot",
+    "nested_virtualization": "enabled",
+    "image_id": "ami-05ae021d2a6f8d5a2",
+    "ami_name": "ubuntu/images/hvm-ssd-gp3/ubuntu-noble-24.04-amd64-server-20261205",
+    "attempted_revision": "61750d40025391739fb38da7e228c8628c94a415",
+    "attempts": [
+      {
+        "started_utc": "2026-12-08T08:01:54.2062232Z",
+        "availability_zone": "us-east-2c",
+        "result": "allocated"
+      }
+    ],
+    "launched": true,
+    "resources": {
+      "security_group": "sg-0d96f211e16f82c13",
+      "instance": "i-07cb1aa26d01d8d48",
+      "key_pair": "key-0cbcf2da34e86f142",
+      "spot_request": "sir-rx1r1crj"
     },
-    {
-      "instance_type": "c5d.metal",
-      "availability_zone": "us-east-2a",
-      "error_code": "MaxSpotInstanceCountExceeded"
+    "availability_zone": "us-east-2c",
+    "shutdown_backstop_minutes": 180,
+    "volumes": [
+      {
+        "type": "gp3",
+        "gib": 48,
+        "purpose": "root"
+      },
+      {
+        "type": "gp3",
+        "gib": 160,
+        "purpose": "sandbox"
+      }
+    ],
+    "instance_configuration": {
+      "Type": "c8i.4xlarge",
+      "Zone": "us-east-2c",
+      "State": "running",
+      "Cpu": {
+        "CoreCount": 8,
+        "ThreadsPerCore": 2,
+        "NestedVirtualization": "enabled"
+      },
+      "Metadata": {
+        "State": "applied",
+        "HttpTokens": "required",
+        "HttpPutResponseHopLimit": 1,
+        "HttpEndpoint": "enabled",
+        "HttpProtocolIpv6": "disabled",
+        "InstanceMetadataTags": "disabled"
+      },
+      "Volumes": [
+        {
+          "Name": "/dev/sda1",
+          "Id": "vol-03f51574ad2ff711c",
+          "DeleteOnTermination": true
+        },
+        {
+          "Name": "/dev/sdf",
+          "Id": "vol-068717436a099d920",
+          "DeleteOnTermination": true
+        }
+      ],
+      "Enis": [
+        "eni-0ba8acaad27dd18e1"
+      ],
+      "Lifecycle": "spot",
+      "Spot": "sir-rx1r1crj",
+      "Launch": "2026-12-08T08:02:01+00:00"
     },
-    {
-      "instance_type": "c7i.metal-24xl",
-      "availability_zone": "us-east-2b",
-      "error_code": "InsufficientInstanceCapacity"
-    },
-    {
-      "instance_type": "m6i.metal",
-      "availability_zone": "us-east-2a",
-      "error_code": "InsufficientInstanceCapacity"
-    },
-    {
-      "instance_type": "c5d.metal",
-      "availability_zone": "us-east-2b",
-      "error_code": "InsufficientInstanceCapacity"
-    },
-    {
-      "instance_type": "c5.metal",
-      "availability_zone": "us-east-2c",
-      "error_code": "InsufficientInstanceCapacity"
-    },
-    {
-      "instance_type": "c7i.metal-24xl",
-      "availability_zone": "us-east-2c",
-      "error_code": "MaxSpotInstanceCountExceeded"
-    }
-  ]
+    "standard_spot_quota_vcpus": 32
+  }
 }
