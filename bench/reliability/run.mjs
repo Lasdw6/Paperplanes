@@ -8,13 +8,14 @@ import { isDeepStrictEqual, parseArgs, promisify } from 'node:util';
 import { PaperplanesHttpClient } from '../../clients/node/index.js';
 import { workloads } from '../density/workloads.mjs';
 import { readHostState, rebootInterruption } from './interruptions.mjs';
-import { attemptFault, checkCredits, createOutcome, execOutcome, exposure, leftovers, offlineSli, recoveryAfter, releaseGate, scenarios, SoakCounters, storageAdmissions, untrackedResources } from './results.mjs';
+import { attemptFault, checkCredits, createOutcome, execOutcome, exposure, freshContinuity, leftovers, offlineSli, recoveryAfter, recoveryProbeRole, releaseGate, scenarios, SoakCounters, storageAdmissions, summarizeProbes, untrackedResources } from './results.mjs';
 
 const { values: options } = parseArgs({ options: {
   density: { type: 'string' }, fraction: { type: 'string', default: '0.8' },
   seconds: { type: 'string', default: '86400' }, out: { type: 'string' },
   host: { type: 'string' }, local: { type: 'boolean' }, 'host-script': { type: 'string' },
   'fault-plan': { type: 'string' }, 'approve-faults': { type: 'boolean' },
+  'probe-interval-ms': { type: 'string', default: '1000' },
   'approve-delete-created': { type: 'boolean' }, 'cleanup-run': { type: 'string' },
   'clone-hook': { type: 'string' }, 'clone-at': { type: 'string' },
   'host-state': { type: 'string' },
@@ -22,7 +23,8 @@ const { values: options } = parseArgs({ options: {
 } });
 const usage = 'node bench/reliability/run.mjs --density REPORT --fraction 0.8 --seconds 86400 ' +
   '(--host USER@HOST | --local) --host-script /ABS/host.py --out NEW_DIR --approve-delete-created ' +
-  '[--fault-plan FILE --approve-faults] [--clone-hook /ABS/PROGRAM --clone-at SECONDS] [--host-state FILE] [--release]';
+  '[--fault-plan FILE --approve-faults] [--probe-interval-ms 1000] ' +
+  '[--clone-hook /ABS/PROGRAM --clone-at SECONDS] [--host-state FILE] [--release]';
 if (options.help) {
   console.log(usage);
   process.exit(0);
@@ -49,6 +51,7 @@ const sampleMs = 5000;
 const cleanupGraceMs = 60_000;
 const reconciliationGraceMs = 30_000;
 const probeTimeoutMs = 25_000;
+const probeIntervalMs = Number(options['probe-interval-ms']);
 const known = new Set();
 const live = new Map();
 const history = [];
@@ -64,6 +67,8 @@ let ambiguousCreate = false;
 const faults = [];
 let stopped = false;
 let activeFault;
+let retiringProbe;
+let pendingProbeKey;
 let started;
 let deadline;
 let lastHost;
@@ -85,7 +90,9 @@ function record(event, at = performance.now()) {
   counters.add(row, deadline - started, interruptions);
   eventsDuringRefresh?.push(row);
   if (activeFault && row.fault === activeFault.index) activeFault.events.push(row);
-  if (row.operation === 'create' && row.outcome === 'failed' && !row.status) ambiguousCreate = true;
+  if (row.operation === 'create' && row.role !== recoveryProbeRole && row.outcome === 'failed' && !row.status) {
+    ambiguousCreate = true;
+  }
 }
 
 function refreshCounters() {
@@ -171,7 +178,10 @@ async function snapshot(check = false) {
     if (result.boot_id === activeFault.oldBoot) activeFault.lastOldBootUnixMs = receivedUnix;
     else activeFault.firstNewBoot ??= { boot_id: result.boot_id, received_unix_ms: receivedUnix };
   }
-  if (started !== undefined && !activeFault) updateHostTrends(result);
+  if (activeFault) {
+    activeFault.generations.push({ unix_ms: result.unix_ms, boot_id: result.boot_id,
+      pids: Object.fromEntries(Object.entries(result.services).map(([name, service]) => [name, service?.pid])) });
+  } else if (started !== undefined && !retiringProbe && !pendingProbeKey) updateHostTrends(result);
   for (const vm of live.values()) {
     if (requested < vm.born || vm.end || vm.deleting) continue;
     vm.instance = instanceOf(result, vm);
@@ -266,28 +276,29 @@ async function inventory() {
   return reply.body.items;
 }
 
-async function create(role) {
+async function create(role, key = randomUUID(), retry = false) {
   const at = performance.now();
   const wall = Date.now();
   const fault = activeFault?.index;
-  const key = randomUUID();
   const reply = await request('POST', '', {
     profile_id: 'agent', labels: { [runLabel]: runId, [roleLabel]: role },
   }, key);
   const data = reply.body;
+  const owned = isUuid(data?.id) && data.labels?.[runLabel] === runId && !Object.hasOwn(data.labels, 'ppr.ignore');
   let outcome = createOutcome(reply.status, data);
-  if (outcome === 'ok' && (!isUuid(data.id) || data.labels?.[runLabel] !== runId ||
-      Object.hasOwn(data.labels, 'ppr.ignore'))) outcome = 'failed';
+  if (outcome === 'ok' && !owned) outcome = 'failed';
   const id = outcome === 'ok' ? data.id : undefined;
   record({ operation: 'create', role, id, key, fault, started_ms: wall, outcome, status: reply.status,
+    phase: retry ? 'probe-reconcile' : undefined,
     error: reply.error ?? data?.error, duration_ms: performance.now() - at }, at);
-  if (!id) return;
+  if (!id) return { outcome, ambiguous: reply.status === undefined ||
+    (reply.status === 201 && !(owned && data.state === 'dead')) };
   const vm = { id, role, born: performance.now(), seed: randomUUID() };
   vm.sha256 = createHash('sha256').update(vm.seed).digest('hex');
   known.add(id);
   history.push(vm);
   live.set(id, vm);
-  return vm;
+  return { vm, outcome };
 }
 
 async function guest(vm, phase, argv, { timeout = 15_000, expectedTimeout = false, stdout } = {}) {
@@ -371,9 +382,9 @@ async function cleanup() {
       for (const vm of owned) {
         if (!isUuid(vm.id) || Object.hasOwn(vm.labels, 'ppr.ignore')) throw new Error('Protected or invalid sandbox');
       }
-      await Promise.all(owned.map((vm) => destroy(live.get(vm.id) ?? vm)));
+      await Promise.all(owned.map((vm) => destroy(live.get(vm.id) ?? { ...vm, role: vm.labels[roleLabel] })));
       error = owned.length ? 'owned sandboxes still present' : undefined;
-      if (!error && !options['cleanup-run'] && !ambiguousCreate) return;
+      if (!error && !options['cleanup-run'] && !ambiguousCreate && !pendingProbeKey) return;
     } catch (cause) {
       error = cause.message;
     }
@@ -438,12 +449,8 @@ async function lane(roles, duration, index) {
       retiring = undefined;
     }
     const role = roles[turn++ % roles.length];
-    const fault = activeFault?.index;
-    const at = performance.now();
-    const vm = await create(role);
+    const { vm } = await create(role);
     const hasSeed = vm ? await seed(vm) : false;
-    record({ operation: 'recovery-probe', id: vm?.id, fault, started_ms: Date.now() - (performance.now() - at),
-      outcome: hasSeed ? 'ok' : 'failed' });
     if (vm) {
       if (role === 'ci') await ci(vm, hasSeed);
       else {
@@ -458,6 +465,39 @@ async function lane(roles, duration, index) {
       if (!vm.death && live.has(vm.id) && !retiring && active() && !await destroy(vm)) retiring = vm;
     }
     await until(performance.now() + (vm ? 500 : 2000));
+  }
+}
+
+async function recoveryProbe() {
+  if (retiringProbe) {
+    if (await destroy(retiringProbe)) retiringProbe = undefined;
+    return;
+  }
+  const at = performance.now();
+  const started_ms = Date.now();
+  const retry = pendingProbeKey !== undefined;
+  const key = pendingProbeKey ?? randomUUID();
+  const { vm, outcome, ambiguous } = await create(recoveryProbeRole, key, retry);
+  // Resolve a potentially committed create with its original key before using the slot again.
+  pendingProbeKey = ambiguous ? key : undefined;
+  if (vm) retiringProbe = vm;
+  if (!retry) {
+    const result = vm ? (await seed(vm) ? 'ok' : 'failed') : outcome;
+    record({ operation: 'recovery-probe', role: recoveryProbeRole, id: vm?.id, started_ms, outcome: result,
+      duration_ms: performance.now() - at }, at);
+  }
+  if (vm && !terminalInterruption && await destroy(vm)) retiringProbe = undefined;
+}
+
+async function runFaultProbes(signal, shouldProbe) {
+  while (active() && !signal.aborted && shouldProbe()) {
+    const at = performance.now();
+    await recoveryProbe();
+    try {
+      await sleep(Math.max(0, probeIntervalMs - (performance.now() - at)), undefined, { signal });
+    } catch (error) {
+      if (!signal.aborted) throw error;
+    }
   }
 }
 
@@ -492,7 +532,7 @@ async function runHook(argv, context, timeout) {
 function context(scoped, marked = [...live.values()]) {
   return { run_id: runId, scenario: scoped.name, hold_seconds: scoped.hold,
     boot_id: lastHost?.boot_id,
-    markers: marked.filter((vm) => vm.durable && vm.instance)
+    markers: marked.filter((vm) => vm.role !== recoveryProbeRole && vm.durable && vm.instance)
       .map((vm) => ({ id: vm.id, instance_id: vm.instance, seed_sha256: vm.sha256, guest_path: guestMarker, role: vm.role })),
     api_url: url, storage_dir: report.host.services['paperplanes-node'].flags['--sandbox-dir'] };
 }
@@ -524,57 +564,75 @@ async function guestOom(candidate) {
 async function faultRun(scheduled) {
   const { name, hold, hook, spec } = scheduled;
   const start = Date.now();
-  const candidate = [...live.values()].filter((vm) => vm.durable &&
+  const candidate = [...live.values()].filter((vm) => vm.role !== recoveryProbeRole && vm.durable &&
     (name !== 'crash-host' || (vm.role !== 'ci' && vm.instance)));
   const before = new Set(candidate.map((vm) => vm.id));
   const beforeHost = lastHost;
   const oldBoot = beforeHost?.boot_id;
   const fault = { ...scheduled, start, elapsed_start_ms: performance.now() - started, before, oldBoot,
-    lastOldBootUnixMs: lastHostReceived, status: 'fail', checks: [], events: [] };
+    lastOldBootUnixMs: lastHostReceived, status: 'fail', checks: [], events: [], generations: [] };
   activeFault = fault;
   record({ operation: 'fault', outcome: 'start', name });
   const check = (name, passed, evidence) => fault.checks.push({ name, passed: Boolean(passed), evidence });
+  const probeStop = new AbortController();
+  let probeTask;
+  let shouldProbe = () => true;
   try {
     if ((await inventory()).some((vm) => vm.labels?.[runLabel] !== runId || Object.hasOwn(vm.labels, 'ppr.ignore'))) {
       throw new Error('Fault injection requires a dedicated fleet containing only this run');
     }
     const args = ['fault', name, '--hold', String(hold),
       ...(name === 'kill-vmm' ? candidate.flatMap((vm) => ['--sandbox', vm.id]) : [])];
-    if (hook) fault.injection = await runHook(hook, context(scheduled, candidate), (hold + 210) * 1000);
-    else if (name === 'guest-oom') fault.injection = await guestOom(candidate);
-    else fault.injection = await host(args, (hold + 60) * 1000);
-    const injected = fault.injection;
+    const injectingAt = Date.now();
+    const injecting = hook ? runHook(hook, context(scheduled, candidate), (hold + 210) * 1000)
+      : name === 'guest-oom' ? guestOom(candidate) : host(args, (hold + 60) * 1000);
+    if (report.recovery_probes.slot_reserved) {
+      probeTask = runFaultProbes(probeStop.signal, () => shouldProbe()).catch((error) => {
+        if (!terminalInterruption) check('recovery probe execution', false, error.message);
+      });
+    }
+    const injected = fault.injection = await injecting;
     check('fault applied', hook ? injected.applied === true : true, injected);
     if (spec.storage || spec.available || spec.held || spec.pilot || name === 'runner-loss') {
       if (!Number.isFinite(injected.active_from_ms) || !Number.isFinite(injected.active_to_ms) ||
           injected.active_to_ms < injected.active_from_ms) throw new Error('Missing valid fault interval');
     }
-    const recoveryOrigin = injected.active_to_ms ?? start;
+    const recoveryOrigin = injected.active_to_ms ?? injected.reset_scheduled_unix_ms ?? injected.active_from_ms ?? injectingAt;
     const stopBy = recoveryOrigin + spec.max_ms;
     const rebooted = name === 'reboot' || name === 'crash-host';
     const service = injected.service;
-    const newGeneration = () => {
-      if (rebooted) return Boolean(lastHost?.boot_id && lastHost.boot_id !== oldBoot);
-      if (service) return Boolean(lastHost?.services[service]?.pid && lastHost.services[service].pid !== injected.old_pid);
-      return true;
+    const postInjectionAt = injected.active_to_ms ?? injected.reset_scheduled_unix_ms ?? Date.now();
+    const generationAt = () => {
+      if (!rebooted && !service) return postInjectionAt;
+      const generation = (sample) => rebooted ? sample.boot_id : sample.pids[service];
+      const current = fault.generations.at(-1);
+      const value = current && generation(current);
+      if (!value || value === (rebooted ? oldBoot : injected.old_pid)) return Infinity;
+      const previous = fault.generations.findLastIndex((sample) => generation(sample) !== value);
+      return fault.generations[previous + 1].unix_ms;
     };
-    let generationAt;
-    const recovery = () => {
-      if (!newGeneration()) return null;
-      if (rebooted || service) generationAt ??= lastHost.unix_ms;
-      const probes = generationAt ? fault.events.filter((e) => e.started_ms >= generationAt) : fault.events;
-      return recoveryAfter(probes, recoveryOrigin);
-    };
-    while (active() && Date.now() < stopBy && recovery() === null) await sleep(1000);
+    let cutoff = Math.min(stopBy, report.started_unix_ms + report.duration_ms);
+    const recovery = (budgetObserved) => recoveryAfter(fault.events, recoveryOrigin,
+      { eligibleFrom: Math.max(recoveryOrigin, generationAt()), until: cutoff, budgetObserved });
+    shouldProbe = () => Date.now() < stopBy && recovery(false).status !== 'recovered';
+    while (active() && report.recovery_probes.slot_reserved && shouldProbe()) await sleep(Math.min(250, probeIntervalMs));
+    if (stopped) cutoff = Math.min(cutoff, Date.now());
+    const budgetObserved = cutoff === stopBy && Date.now() >= stopBy;
+    probeStop.abort();
+    await probeTask;
     if (terminalInterruption) return;
-    const recovered = recovery();
-    if (service) check('service process replaced', newGeneration(), lastHost?.services[service]);
-    const during = fault.events.filter((e) => e.started_ms >= (injected.active_from_ms ?? start) &&
+    fault.recovery = recovery(budgetObserved);
+    if (!report.recovery_probes.slot_reserved) fault.recovery.reason = 'no configured admission slot beyond the workload target';
+    else if (generationAt() === Infinity) fault.recovery.reason = 'new service or boot generation unobserved';
+    if (service) check('service process replaced', generationAt() !== Infinity, lastHost?.services[service]);
+    const during = fault.events.filter((e) => e.started_ms >= (injected.active_from_ms ?? injectingAt) &&
       (injected.active_to_ms === undefined || e.time_ms <= injected.active_to_ms));
-    fault.recovery_ms = spec.available && during.some((e) => e.operation === 'exec' && e.outcome === 'ok') &&
-      !during.some((e) => ['create', 'exec'].includes(e.operation) && e.outcome === 'failed') ? 0 : recovered;
-    check('three fresh create and exec round trips', fault.recovery_ms !== null && fault.recovery_ms <= spec.max_ms,
-      fault.recovery_ms);
+    const fresh = freshContinuity(during);
+    const confirmedContinuity = spec.available && fresh.ok && (name !== 'pilot-loss' ||
+      injected.control_plane_disconnected === true);
+    fault.recovery_ms = confirmedContinuity && fault.recovery.status === 'recovered' ? 0 : fault.recovery.round_trip_ms;
+    fault.probes_during = summarizeProbes(during);
+    check('three fresh create and exec round trips', fault.recovery.status === 'recovered', fault.recovery);
     if (spec.storage) {
       const admissions = storageAdmissions(name, during.filter((e) => e.operation === 'create'));
       check('create behavior during confirmed storage fault', admissions.ok, admissions);
@@ -596,9 +654,7 @@ async function faultRun(scheduled) {
         fault.offline_sli);
     }
     if (spec.available) {
-      check('local data plane available during injected interval', during.some((e) => e.operation === 'create' && e.outcome === 'ok') &&
-        during.some((e) => e.operation === 'exec' && e.outcome === 'ok') &&
-        !during.some((e) => ['create', 'exec'].includes(e.operation) && e.outcome === 'failed'));
+      check('local data plane available during injected interval', confirmedContinuity, fresh);
     }
     if (name === 'guest-oom') check('guest OOM killed the workload and spared the sandbox',
       injected.response_status === 200 && injected.exit_code === 137 && injected.oom_kill_delta > 0 &&
@@ -654,7 +710,9 @@ async function faultRun(scheduled) {
     }
     const retired = spec.losesFleet ? [...before] : name === 'kill-vmm' ? [injected.victim] : [];
     const owned = { runId, known, minUnacknowledgedAgeMs: reconciliationGraceMs };
-    fault.leaks = [...leftovers(after, retired.filter(Boolean), networkHistory, owned),
+    const probeIds = fault.events.filter((event) => event.operation === 'create' &&
+      event.role === recoveryProbeRole && event.id).map((event) => event.id);
+    fault.leaks = [...leftovers(after, [...new Set([...retired.filter(Boolean), ...probeIds])], networkHistory, owned),
       ...untrackedResources(prior, after)];
     check('no fault resource leaks', fault.leaks.length === 0, fault.leaks);
     const credits = checkCredits(beforeHost, after);
@@ -664,7 +722,13 @@ async function faultRun(scheduled) {
   } catch (error) {
     if (!terminalInterruption) check('fault execution and observation', false, error.message);
   } finally {
+    probeStop.abort();
+    await probeTask;
     if (terminalInterruption) fault.status = 'interrupted';
+    fault.recovery ??= { status: 'unobserved', round_trip_ms: null,
+      reason: terminalInterruption ? 'host lost' : 'fault execution or observation incomplete' };
+    fault.recovery_ms ??= fault.recovery.round_trip_ms;
+    fault.probes = summarizeProbes(fault.events);
     record({ operation: 'fault', outcome: fault.status, name });
     const interruption = rebootInterruption(fault, report.started_unix_ms);
     if (interruption) {
@@ -674,7 +738,7 @@ async function faultRun(scheduled) {
     activeFault = undefined;
     fault.end = Date.now();
     fault.elapsed_end_ms = performance.now() - started;
-    const { spec: _spec, hook: _hook, events: _events, oldBoot: _boot, firstNewBoot: _newBoot,
+    const { spec: _spec, hook: _hook, events: _events, generations: _generations, oldBoot: _boot, firstNewBoot: _newBoot,
       lastOldBootUnixMs: _lastOldBoot, ...result } = fault;
     faults.push({ ...result, before: [...before] });
     if (interruption) await refreshCounters();
@@ -711,6 +775,7 @@ function slis(limit) {
   let total = 0;
   let steady = 0;
   for (const vm of history) {
+    if (vm.role === recoveryProbeRole) continue;
     const from = Math.max(0, vm.born - started);
     const to = Math.min(limit, (vm.end ?? deadline) - started);
     total += exposure(from, to, rebootWindows).steady;
@@ -774,8 +839,12 @@ function save() {
       ' · ' + (item.terminal ? 'run ended · notice ' + item.notice_status
         : 'host returned ' + new Date(item.recovered_unix_ms).toISOString()) + ' · ' +
       Object.values(item.affected_operations).reduce((total, count) => total + count, 0) + ' affected observations'), '',
-    ...markdown([['Fault', 'Result', 'Recovery (ms)', 'Failed checks'], ['---', '---', '---', '---'],
-      ...faults.map((fault) => [fault.name, fault.status, ms(fault.recovery_ms),
+    ...markdown([['Fault', 'Result', 'Recovery', 'Recovery (ms)', 'Probe creates (during / total)', 'Probe capacity rejections', 'Failed checks'],
+      ['---', '---', '---', '---', '---', '---', '---'],
+      ...faults.map((fault) => [fault.name, fault.status,
+        fault.recovery.status.replaceAll('-', ' ') + (fault.recovery.reason ? ' (' + fault.recovery.reason + ')' : ''),
+        ms(fault.recovery_ms), (fault.probes_during?.create_attempts ?? 'n/a') + ' / ' + fault.probes.create_attempts,
+        fault.probes.capacity_rejections,
         fault.checks.filter((check) => !check.passed).map((check) => check.name).join(', ')])]), '',
     'Final resource findings ' + (report.final_leaks?.join(', ') || (report.final_leaks ? 'none' : 'pending')), '',
     ...(report.host_state_error ? ['Host state error ' + report.host_state_error, ''] : []),
@@ -830,7 +899,7 @@ async function main() {
   const seconds = Number(options.seconds);
   const duration = seconds * 1000;
   const fraction = Number(options.fraction);
-  if (!options.density || !options.out || !calculate(60, 72 * 3600, seconds) ||
+  if (!options.density || !options.out || !calculate(60, 72 * 3600, seconds) || !calculate(250, 10_000, probeIntervalMs) ||
       !(fraction > 0 && fraction <= 1) || (options.local ? options.host : !/^[a-zA-Z0-9_.@:-]+$/.test(options.host ?? '')) ||
       !/^\/[\w./-]+$/.test(options['host-script'] ?? '')) throw new Error(usage);
   const plan = setupPlan(duration);
@@ -838,17 +907,20 @@ async function main() {
   const meta = await host(['metadata']);
   verifyDensity(density, meta);
   const target = Math.max(1, Math.floor(density.knee.last_pass * fraction));
+  const admissionLimit = Math.min(meta.profile.admission.max_per_node,
+    Number(meta.services['paperplanes-server']?.flags?.['--max-sandboxes'] ?? 64));
   if ((await inventory()).length) throw new Error('Runtime must start with an empty dedicated fleet');
   mkdirSync(options.out);
   report = { run_id: runId, host: meta, knee: density.knee,
     density_report: relative(options.out, options.density).split(sep).join('/'),
     fraction_requested: fraction, fraction_actual: target / density.knee.last_pass, target, duration_ms: duration,
+    recovery_probes: { interval_ms: probeIntervalMs, admission_limit: admissionLimit, slot_reserved: admissionLimit > target },
     clone_init: { status: 'not-run' } };
   console.log('Reliability run ' + runId + ' writing to ' + options.out);
   let hostObserver;
   try {
     baseline = await snapshot(true);
-    const canary = await create('pairing');
+    const { vm: canary } = await create('pairing');
     if (!canary) throw new Error('API canary create failed');
     const paired = await snapshot();
     if (!hasVmm(paired, canary) || !await seed(canary) || !await destroy(canary)) {

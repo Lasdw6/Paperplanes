@@ -1,5 +1,7 @@
 import { hostInterruptionFor } from './interruptions.mjs';
 
+export const recoveryProbeRole = 'recovery-probe';
+
 export const scenarios = {
   'kill-node': { max_ms: 90_000, losesFleet: true },
   'kill-server': { max_ms: 30_000, preserve: true },
@@ -177,7 +179,7 @@ export class SoakCounters {
     } else if (telemetry) {
       this.telemetryErrors++;
       if (event.fault === undefined) this.steadyTelemetryFailure = true;
-    } else {
+    } else if (event.role !== recoveryProbeRole) {
       this.all.add(event);
       if (event.fault === undefined) this.steady.add(event);
     }
@@ -223,12 +225,35 @@ export function releaseGate(sli, faults, leaks, durationMs, release) {
     failed, insufficient, mode: release ? 'release' : 'local' };
 }
 
-export function recoveryAfter(events, origin) {
-  // Timed faults start recovery when the impairment is removed.
-  const probes = events.filter((event) => event.operation === 'recovery-probe' && event.started_ms >= origin);
+export function recoveryAfter(events, origin, { eligibleFrom = origin, until = Infinity, budgetObserved = true } = {}) {
+  const probes = events.filter((event) => event.operation === 'recovery-probe' &&
+    event.started_ms >= eligibleFrom && event.time_ms <= until);
   const lastFailure = probes.findLastIndex((event) => event.outcome !== 'ok');
   const good = probes.slice(lastFailure + 1);
-  return good.length >= 3 ? Math.max(0, good[2].time_ms - origin) : null;
+  if (good.length >= 3) return { status: 'recovered', round_trip_ms: good[2].time_ms - origin };
+  if (budgetObserved && probes.some((event) => event.outcome === 'failed')) {
+    return { status: 'did-not-recover', round_trip_ms: null };
+  }
+  const reason = !probes.length ? 'no eligible probes'
+    : probes.every((event) => event.outcome === 'capacity') ? 'capacity rejected every eligible probe'
+    : 'fewer than three consecutive successful probes';
+  return { status: 'unobserved', round_trip_ms: null, reason };
+}
+
+export function summarizeProbes(events) {
+  const counters = new SliCounters();
+  const creates = events.filter((event) => event.role === recoveryProbeRole && event.operation === 'create');
+  for (const event of creates) counters.add(event);
+  const { attempts, capacity, capacity_by_scope } = counters.summarize(0).create;
+  return { create_attempts: attempts, capacity_rejections: capacity, capacity_by_scope,
+    verified_round_trips: events.filter((event) => event.operation === 'recovery-probe' && event.outcome === 'ok').length };
+}
+
+export function freshContinuity(events) {
+  const evidence = summarizeProbes(events);
+  const failed = events.some((event) =>
+    (event.operation === 'create' || event.operation === 'exec') && event.outcome === 'failed');
+  return { ...evidence, ok: evidence.verified_round_trips > 0 && evidence.capacity_rejections === 0 && !failed };
 }
 
 export function checkCredits(before, after) {

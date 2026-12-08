@@ -4,7 +4,7 @@ import { createInterface } from 'node:readline';
 import { parseArgs } from 'node:util';
 import { createGunzip } from 'node:zlib';
 import { hostInterruptionFor } from './interruptions.mjs';
-import { latency as percentiles, scenarios } from './results.mjs';
+import { latency as percentiles, recoveryProbeRole, scenarios } from './results.mjs';
 
 const { values: options } = parseArgs({ options: {
   version: { type: 'string' }, component: { type: 'string', default: 'runtime' },
@@ -126,7 +126,7 @@ async function execTail(file) {
   for await (const line of createInterface({ input, crlfDelay: Infinity })) {
     if (!line) continue;
     const event = JSON.parse(line);
-    if (event.operation !== 'exec' || !['ok', 'timeout'].includes(event.outcome) ||
+    if (event.operation !== 'exec' || event.role === recoveryProbeRole || !['ok', 'timeout'].includes(event.outcome) ||
         !Number.isFinite(event.duration_ms) || !Number.isFinite(event.elapsed_ms) ||
         event.elapsed_ms < 0 || event.elapsed_ms >= soak.duration_ms ||
         hostInterruptionFor(event, soak.host_interruptions ?? [])) continue;
@@ -276,7 +276,8 @@ const fields = {
       const runs = byFault.get(name) ?? [{}];
       return runs.map((fault) => [text(name), faultExpectations[name], text(fault.status ?? 'unmeasured') +
         (fault.retry_run_id ? ' · repeat ' + text(fault.retry_run_id) : ''),
-        ms(fault.recovery_ms) + ' / ' + scenarios[name].max_ms / 1000 + ' s',
+        (fault.recovery && fault.recovery.status !== 'recovered' ? text(fault.recovery.status.replaceAll('-', ' '))
+          : ms(fault.recovery_ms)) + ' / ' + scenarios[name].max_ms / 1000 + ' s',
         text(fault.checks?.filter((check) => !check.passed).map((check) => check.name).join(', ') || null),
         link('Issue', fault.status === 'fail' ? metadata.issues?.[name] : undefined)]);
     })),
