@@ -72,13 +72,15 @@ lsblk -f
 
 Add the entries to <code>/etc/fstab</code> using the filesystem UUIDs from
 <code>lsblk -f</code>. With <code>nofail</code>, the host can boot and accept
-SSH if a data volume is missing. The installer adds systemd mount dependencies
-so the node and API each require their configured mounts before starting.
+SSH if a data volume is missing. The installer adds a systemd mount dependency
+for the node's sandbox storage. With the dedicated ext4 entry below, the API
+requires the configured filesystem UUID and verifies the mount before opening
+SQLite.
 
 ~~~fstab
 UUID=<sandbox-uuid> /var/lib/paperplanes-sandboxes xfs  defaults,nofail 0 0
 # Only with a dedicated state volume:
-UUID=<state-uuid>   /var/lib/paperplanes/server    ext4 defaults,nofail 0 2
+UUID=<state-uuid>   /var/lib/paperplanes/server    ext4 defaults,nofail,errors=remount-ro 0 2
 ~~~
 
 ~~~bash
@@ -607,9 +609,34 @@ On c5d.metal, the default parallelism ran nine `tsgo` processes and reached 15.2
 
 The API reports HTTP 503 with code `storage_unavailable` after a fatal SQLite read or write error. Both health endpoints report `{"status":"storage_unavailable"}`. Creates and lifecycle mutations are suspended. Exec and file operations continue for sandboxes whose metadata the runtime can still read and authorize. During the outage, the runtime checks node inventory before advertising local sandboxes as live.
 
-The server retries every five seconds. It reopens SQLite under the existing state lock, verifies a synchronous WAL commit, and reconciles missing VMs before admitting creates again. A writable filesystem and a readable database are required. Normal lock contention is handled by SQLite's busy timeout.
+The server retries SQLite every five seconds while the filesystem stays
+writable. It reopens the database under the existing state lock, runs
+`PRAGMA quick_check`, verifies a synchronous WAL commit, and reconciles missing
+VMs before admitting creates again.
 
-If Linux aborts the filesystem journal or remounts it read-only, repair the state volume using the filesystem's recovery procedure. Stop the API service first if the volume must be unmounted. Keep the node running so existing VMs can survive. After repairing or restoring the state volume, check SQLite integrity and start the API service if it was stopped. The server log records when storage becomes available. If a repair replaces SQLite or its lock file, restart the API to acquire the state lock on the repaired volume.
+For a dedicated ext4 state volume configured by UUID in `/etc/fstab`, install
+the current runtime and systemd configuration together. The API exits if it
+loses the verified writable mount. The node keeps running. Systemd retries the
+API with a five-second delay between failed starts. It can refresh udev for a
+mapper that already reports the configured ext4 UUID. If ext4 has become
+read-only, startup waits for the device to return, unmounts it normally, and
+uses systemd's offline filesystem check before mounting it again. The API
+runs `quick_check` and verifies a synchronous WAL commit before serving.
+
+Check the mount, API logs, and kernel reports if retries continue.
+
+~~~bash
+sudo findmnt --mountpoint /var/lib/paperplanes/server -o SOURCE,UUID,FSTYPE,OPTIONS
+sudo journalctl -b -u paperplanes-server -u var-lib-paperplanes-server.mount -u 'paperplanes-state-fsck@*'
+sudo journalctl -k -b
+~~~
+
+A filesystem check that needs manual repair, a mismatched UUID, or a failed
+SQLite integrity check keeps the API down. Stop `paperplanes-server` before
+manual storage repair. Keep `paperplanes-node` running to preserve existing
+VMs. Check the configured volume and SQLite integrity after repair, then start
+`paperplanes-server`. For state placed on the host filesystem or a custom mount,
+use the filesystem owner's recovery procedure if it needs an unmount or repair.
 ## Upgrade an enrolled host
 
 Use Fleet's **Upgrade hosts** action for hosts with the current Pilot and

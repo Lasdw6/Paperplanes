@@ -53,7 +53,8 @@ class CrashGuardTest(unittest.TestCase):
             self.assertEqual((self.units / name).read_text(), "original unit")
             self.assertFalse(dropin.exists())
         self.assertEqual(self.other.read_text(), "existing drop-in")
-        self.assertIn(call("systemctl", "--no-block", "start", *self.names), self.command.call_args_list)
+        self.assertEqual(self.command.call_args_list[-2:], [call("systemctl", "daemon-reload"),
+                         call("systemctl", "--no-block", "start", *self.names)])
 
     def test_partial_arm_rolls_back_its_own_files(self):
         self.dropins[-1].parent.write_text("occupied")
@@ -106,3 +107,14 @@ class CrashHookTest(unittest.TestCase):
     @staticmethod
     def reply(**result):
         return subprocess.CompletedProcess("ssh", 0, stdout=json.dumps(result))
+
+
+class WindowHookTest(unittest.TestCase):
+    def test_observation_error_still_records_injector_restoration(self):
+        with patch.object(hooks, "run", side_effect=["", RuntimeError("mount absent"), ""]) as run:
+            result = hooks.window({"apply": ["apply"], "verify": ["verify"], "restore": ["restore"]}, 0)
+        self.assertEqual(run.call_args_list, [call(["apply"]), call(["verify"]), call(["restore"])])
+        self.assertTrue(result["applied"])
+        self.assertTrue(result["restored"])
+        self.assertEqual(result["observation_error"], "mount absent")
+        self.assertGreaterEqual(result["active_to_ms"], result["active_from_ms"])

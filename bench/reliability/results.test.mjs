@@ -206,6 +206,14 @@ test('full state can commit from allocated WAL pages or fail safely', () => {
     { ok: true, attempts: 2, committed: 1, rejected: 1 });
   assert.equal(storageAdmissions('full-state', []).ok, false);
   assert.equal(storageAdmissions('full-state', [{ outcome: 'failed' }]).ok, false);
-  assert.equal(storageAdmissions('sqlite-fsync', [commit]).ok, false);
+});
+
+test('SQLite admission fails closed during a verified mount outage', () => {
+  const rejected = { outcome: 'failed', status: 503, error: { code: 'storage_unavailable' } };
+  const disconnected = { outcome: 'failed' };
   assert.equal(storageAdmissions('sqlite-fsync', [rejected]).ok, true);
+  assert.equal(storageAdmissions('sqlite-fsync', [disconnected]).ok, false);
+  assert.equal(storageAdmissions('sqlite-fsync', [disconnected, rejected], true).ok, true);
+  assert.equal(storageAdmissions('sqlite-fsync', [rejected, { outcome: 'ok', status: 201 }], true).ok, false);
+  assert.equal(storageAdmissions('sqlite-fsync', [{ outcome: 'failed', status: 500 }], true).ok, false);
 });

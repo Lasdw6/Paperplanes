@@ -27,9 +27,11 @@ For the installed preflight, use dedicated block devices for the reflink-enabled
 XFS sandbox mount at `/var/lib/paperplanes-sandboxes` and the ext4 SQLite state
 mount at `/var/lib/paperplanes/server`. Add both filesystem UUIDs to
 `/etc/fstab` with `nofail` so a missing data volume does not block the OS
-from reaching SSH. The installer adds systemd mount dependencies for both
-services. When validating an older release whose installer lacks the server
-dependency, add it with `sudo systemctl edit paperplanes-server.service`:
+from reaching SSH. Use `errors=remount-ro` for the dedicated ext4 state
+volume. The installer gates the API on the configured writable UUID and runs
+an offline filesystem check before remounting it after a fault. When validating
+an older release whose installer lacks a server mount dependency, add one with
+`sudo systemctl edit paperplanes-server.service`:
 
 ~~~ini
 [Unit]
@@ -44,6 +46,14 @@ density calibration. If the fixture uses a boot memory cap, repeat the check
 after applying it and record the effective kernel command line and memory.
 The preflight observation window is separate from the soak fault matrix's
 recovery thresholds.
+
+For a device-mapper state fixture, run `crash-host` from the external runner
+and let the crash hook release its offline-disk guard. Verify that the same
+UUID returns writable and fresh create and exec round trips finish within 180
+seconds of the reset. Run the [dedicated SQLite I/O fault test](../../bench/reliability/README.md#fault-matrix)
+and record mapper restoration, the writable mount, fresh writes within 60
+seconds of mapper restoration, and `PRAGMA quick_check`. During measurement,
+leave the mount, udev, and API service recovery to the installed units.
 
 ## Monthly availability evidence
 

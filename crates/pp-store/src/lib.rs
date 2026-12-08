@@ -41,6 +41,8 @@ pub enum StoreError {
     UnsupportedVersion(u32),
     #[error("SQLite did not enable WAL mode (journal mode is {0})")]
     JournalMode(String),
+    #[error("SQLite quick_check failed: {0}")]
+    Integrity(String),
     #[error("workload profile {0} has changed; use a new profile ID for a new definition")]
     ProfileChanged(String),
     #[error(transparent)]
@@ -57,7 +59,7 @@ impl StoreError {
     pub fn storage_unavailable(&self) -> bool {
         use rusqlite::ErrorCode;
 
-        matches!(self, Self::Io(_))
+        matches!(self, Self::Io(_) | Self::Integrity(_))
             || matches!(
                 self,
                 Self::Sqlite(rusqlite::Error::SqliteFailure(error, _))
@@ -162,6 +164,15 @@ impl DatabaseFile {
 
 impl Store {
     pub fn open(path: &Path, account_id: &str) -> Result<Self, StoreError> {
+        Self::open_inner(path, account_id, false)
+    }
+
+    /// Validate the database under the exclusive state lock before initializing the writer.
+    pub fn open_checked(path: &Path, account_id: &str) -> Result<Self, StoreError> {
+        Self::open_inner(path, account_id, true)
+    }
+
+    fn open_inner(path: &Path, account_id: &str, check: bool) -> Result<Self, StoreError> {
         let path = std::path::absolute(path)?;
         let mut lock_path = path.as_os_str().to_os_string();
         lock_path.push(".lock");
@@ -174,8 +185,11 @@ impl Store {
             .open(&lock_path)?;
         lock.try_lock().map_err(StoreError::Locked)?;
         let db = Connection::open(&path)?;
+        if check {
+            Self::quick_check(&db)?;
+        }
         Self::configure_writer(&db)?;
-        Self::initialize(
+        let store = Self::initialize(
             db,
             account_id,
             Some(Arc::new(DatabaseFile {
@@ -184,7 +198,20 @@ impl Store {
                 lock,
                 lock_path,
             })),
-        )
+        )?;
+        if check {
+            store.probe_write()?;
+        }
+        Ok(store)
+    }
+
+    fn quick_check(db: &Connection) -> Result<(), StoreError> {
+        db.busy_timeout(BUSY_TIMEOUT)?;
+        let result: String = db.pragma_query_value(None, "quick_check", |row| row.get(0))?;
+        if result != "ok" {
+            return Err(StoreError::Integrity(result));
+        }
+        Ok(())
     }
 
     fn configure_writer(db: &Connection) -> Result<(), StoreError> {
@@ -214,6 +241,7 @@ impl Store {
         };
         file.verify_identity()?;
         let db = Connection::open_with_flags(&file.path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        Self::quick_check(&db)?;
         let version = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
         if version != SCHEMA_VERSION {
             return Err(StoreError::UnsupportedVersion(version));
@@ -868,6 +896,30 @@ fn node_row(row: &Row<'_>) -> rusqlite::Result<Node> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn integrity_failure_blocks_startup_and_writer_recovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.sqlite3");
+        let store = Store::open_checked(&path, "state").unwrap();
+        store
+            .db
+            .execute_batch(
+                "CREATE TABLE check_fixture (value INTEGER CHECK (value > 0));
+                 PRAGMA ignore_check_constraints = ON;
+                 INSERT INTO check_fixture VALUES (0);",
+            )
+            .unwrap();
+        assert!(matches!(
+            store.reopen_writer(),
+            Err(StoreError::Integrity(_))
+        ));
+        drop(store);
+        assert!(matches!(
+            Store::open_checked(&path, "state"),
+            Err(StoreError::Integrity(_))
+        ));
+    }
 
     #[test]
     fn write_probe_detects_a_read_only_connection_and_reopens_under_the_lock() {

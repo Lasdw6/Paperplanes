@@ -181,6 +181,11 @@ async function snapshot(check = false) {
   if (activeFault) {
     activeFault.generations.push({ unix_ms: result.unix_ms, boot_id: result.boot_id,
       pids: Object.fromEntries(Object.entries(result.services).map(([name, service]) => [name, service?.pid])) });
+    if (activeFault.name === 'sqlite-fsync' && result.state_mount?.writable !== true &&
+        !result.services['paperplanes-server']) {
+      activeFault.state_mount_outages ??= [];
+      activeFault.state_mount_outages.push({ unix_ms: result.unix_ms, mount: result.state_mount ?? null });
+    }
   } else if (started !== undefined && !retiringProbe && !pendingProbeKey) updateHostTrends(result);
   for (const vm of live.values()) {
     if (requested < vm.born || vm.end || vm.deleting) continue;
@@ -593,6 +598,10 @@ async function faultRun(scheduled) {
     }
     const injected = fault.injection = await injecting;
     check('fault applied', hook ? injected.applied === true : true, injected);
+    if (Object.hasOwn(injected, 'restored')) {
+      check('injector restored the faulted path', injected.restored === true, injected.restore_error);
+    }
+    if (injected.observation_error) check('adapter observed the fault window', false, injected.observation_error);
     if (spec.storage || spec.available || spec.held || spec.pilot || name === 'runner-loss') {
       if (!Number.isFinite(injected.active_from_ms) || !Number.isFinite(injected.active_to_ms) ||
           injected.active_to_ms < injected.active_from_ms) throw new Error('Missing valid fault interval');
@@ -634,9 +643,11 @@ async function faultRun(scheduled) {
     fault.probes_during = summarizeProbes(during);
     check('three fresh create and exec round trips', fault.recovery.status === 'recovered', fault.recovery);
     if (spec.storage) {
-      const admissions = storageAdmissions(name, during.filter((e) => e.operation === 'create'));
+      const apiOffline = fault.state_mount_outages?.some(({ unix_ms }) =>
+        unix_ms >= injected.active_from_ms && unix_ms <= injected.active_to_ms) ?? false;
+      const admissions = storageAdmissions(name, during.filter((e) => e.operation === 'create'), apiOffline);
       check('create behavior during confirmed storage fault', admissions.ok, admissions);
-      check('existing guest exec during storage fault', during.some((e) =>
+      if (!apiOffline) check('existing guest exec during storage fault', during.some((e) =>
         e.operation === 'exec' && e.outcome === 'ok' && before.has(e.id)));
       check('storage impairment confirmed', name === 'near-full-sandboxes' ? injected.nearly_full === true
         : name.startsWith('full-') ? injected.enospc === true
@@ -692,6 +703,11 @@ async function faultRun(scheduled) {
     if (terminalInterruption) return;
     const prior = lastHost;
     const after = await snapshot(true);
+    if ((name === 'crash-host' || name === 'sqlite-fsync') && beforeHost?.state_mount?.uuid) {
+      check('same writable state filesystem recovered', after.state_mount?.writable === true &&
+        after.state_mount.uuid === beforeHost.state_mount.uuid &&
+        after.state_mount.fstype === beforeHost.state_mount.fstype, after.state_mount);
+    }
     if (spec.losesFleet) {
       check('pre-fault sandbox VMMs gone', before.size > 0 && candidate.every((vm) => !hasVmm(after, vm)));
       check('warm pool repopulated', after.node_diagnostics?.instances
@@ -721,6 +737,20 @@ async function faultRun(scheduled) {
     fault.status = fault.checks.every((item) => item.passed) ? 'pass' : 'fail';
   } catch (error) {
     if (!terminalInterruption) check('fault execution and observation', false, error.message);
+    if (name === 'sqlite-fsync' && !terminalInterruption) {
+      // A hook may fail after restoring the mapper. Observe the host and API
+      // independently, even if the injection interval cannot be scored.
+      const after = await snapshot(true).catch(() => null);
+      const health = await client.request('/healthz', { signal: AbortSignal.timeout(3000) }).catch(() => null);
+      if (!Object.hasOwn(fault.injection ?? {}, 'restored')) {
+        check('injector restoration reported', false, 'The adapter did not report restoration');
+      }
+      check('post-hook writable state mount', after?.state_mount?.writable === true &&
+        after.state_mount.uuid === beforeHost?.state_mount?.uuid, after?.state_mount ?? null);
+      check('post-hook SQLite quick_check', isDeepStrictEqual(after?.sqlite?.quick_check, ['ok']),
+        after?.sqlite?.quick_check ?? null);
+      check('post-hook API health', health?.status === 200, health?.status ?? null);
+    }
   } finally {
     probeStop.abort();
     await probeTask;
