@@ -410,7 +410,9 @@ async function inject(name, id, instance, controls, marker, atEvent) {
   const sinkBefore = isNetwork ? await host('sink-counters') : null;
   const limitsBefore = await host('victim', instance);
   const running = guest(id, [command, hold], (hold + 8) * 1000);
-  const denied = isNetwork ? await tcp(id, controls.blocked_ip, controls.blocked_port) : null;
+  // The blocked endpoint must still be serving when probed, or a denial proves nothing.
+  const denied = isNetwork ? await tcp(id, controls.blocked_ip, controls.blocked_port,
+    await reachable(controls.blocked_ip, controls.blocked_port)) : null;
   const reply = await running;
   const limitsAfter = await host('victim', instance);
   const udpDelivered = sinkBefore ? (await host('sink-counters')).udp_delivered - sinkBefore.udp_delivered : 0;
@@ -486,7 +488,7 @@ async function isolation(controls) {
     if (!source[id]?.namespace || !source[neighbours[0].id]?.namespace) {
       throw new Error('Could not map the isolation guests to their physical namespaces');
     }
-    const positive = await tcp(id, controls.sink_ip, controls.allowed_port);
+    const positive = await tcp(id, controls.sink_ip, controls.allowed_port, true);
     rows.push({ name: 'Allowlisted TCP control', ...positive, result: positive.connected ? 'pass' : 'incomplete' });
     peer = await listener('peer', source[neighbours[0].id].instance_id);
     const apiPort = Number(url.port || 80);
