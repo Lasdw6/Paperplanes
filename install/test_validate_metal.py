@@ -14,6 +14,16 @@ validator = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(validator)
 
 
+class HealthTests(unittest.TestCase):
+    @patch.object(
+        validator, "call",
+        return_value=(200, {"status": "ok", "recovery": {"degraded": True}}, 1),
+    )
+    def test_health_accepts_recovery_details(self, call):
+        validator.await_health()
+        call.assert_called_once_with("GET", "/v0/healthz")
+
+
 class SnapshotRecoveryTests(unittest.TestCase):
     @patch.object(validator.subprocess, "check_output", return_value="inactive\n")
     @patch.object(validator, "await_health")

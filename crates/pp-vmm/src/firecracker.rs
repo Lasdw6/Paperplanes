@@ -31,12 +31,13 @@ use crate::{
     MachineConfig, NodeDiagnostics, PreparedImage, SNAPSHOT_FORMAT_VERSION, Snapshot,
     SnapshotMetadata, VmLease, Vmm, VmmError,
 };
+use pp_api::{RecoveryCheck, WarmPoolStatus};
 use pp_guest::{Reply, Request};
 use pp_profile::{Guest, Profile, ReadinessCheck, Resources};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     fs::{self, File, OpenOptions},
     io,
     num::NonZeroUsize,
@@ -1216,6 +1217,10 @@ impl Vmm for Firecracker {
                     .then_some(*id)
             })
             .collect())
+    }
+
+    fn warm_pool_health(&self) -> BTreeMap<String, RecoveryCheck<WarmPoolStatus>> {
+        self.warm.health()
     }
 
     fn diagnostics(&self) -> Result<NodeDiagnostics, VmmError> {

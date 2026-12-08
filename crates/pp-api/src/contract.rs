@@ -43,6 +43,7 @@ pub fn openapi() -> utoipa::openapi::OpenApi {
 #[utoipa::path(
     get, path = "/v0/healthz", tag = "health",
     operation_id = "getHealth", security(()),
+    description = "The HTTP status and status field report runtime availability. The optional recovery object reports the state of background recovery.",
     responses(
         (status = 200, description = "Runtime is available", body = Health),
         (status = 503, description = "Runtime state storage is unavailable", body = Health)

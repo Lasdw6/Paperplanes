@@ -36,7 +36,8 @@ use http_error::HttpError;
 use http_timing::RequestTiming;
 use pp_api::{
     CreateAndExecRequest, CreateAndExecResult, CreateSandbox, ErrorCode, ExecRequest, ExecResult,
-    Health, HealthStatus, InitialExec, List, Node, ProfileInfo, Sandbox, SandboxState, Template,
+    Health, HealthStatus, InitialExec, List, Node, ProfileInfo, RecoveryErrorClass, Sandbox,
+    SandboxState, Template,
 };
 use pp_guest::{FileData, MAX_FILE_BYTES, Reply, Request as GuestRequest};
 use pp_profile::Profile;
@@ -397,17 +398,21 @@ fn runtime_state(
                     break;
                 };
                 sweeps = (sweeps + 1) % 12;
+                let maintenance = Arc::clone(&runtime);
                 match tokio::task::spawn_blocking(move || {
-                    runtime
+                    maintenance
                         .maintain(sweeps == 0)
-                        .map_err(|error| runtime.observe_store_error(error))
+                        .map_err(|error| maintenance.observe_store_error(error))
                 })
                 .await
                 {
                     Ok(Ok(())) => {}
                     Ok(Err(RuntimeError::StorageUnavailable)) => {}
                     Ok(Err(error)) => tracing::error!(%error, "runtime maintenance failed"),
-                    Err(error) => tracing::error!(%error, "runtime maintenance task failed"),
+                    Err(error) => {
+                        runtime.record_reconciliation(Some(RecoveryErrorClass::Internal));
+                        tracing::error!(%error, "runtime maintenance task failed");
+                    }
                 }
             }
         });
@@ -453,20 +458,27 @@ fn v0_router(state: AppState, token: RuntimeToken) -> Router {
 }
 
 async fn runtime_health(State(state): State<AppState>) -> (StatusCode, Json<Health>) {
-    if state.runtime.storage_unavailable() {
-        return (
+    let (code, status) = if state.runtime.storage_unavailable() {
+        (
             StatusCode::SERVICE_UNAVAILABLE,
-            Json(Health {
-                status: HealthStatus::StorageUnavailable,
-            }),
-        );
-    }
-    (StatusCode::OK, health().await)
+            HealthStatus::StorageUnavailable,
+        )
+    } else {
+        (StatusCode::OK, HealthStatus::Ok)
+    };
+    (
+        code,
+        Json(Health {
+            status,
+            recovery: Some(state.runtime.recovery_health()),
+        }),
+    )
 }
 
 async fn health() -> Json<Health> {
     Json(Health {
         status: HealthStatus::Ok,
+        recovery: None,
     })
 }
 

@@ -1,6 +1,9 @@
 use super::*;
 use crate::runtime::{CreateOutcome, Runtime, RuntimeError};
-use pp_api::{CreateSandbox, Node, NodeState as ApiNodeState, Sandbox, SandboxState};
+use pp_api::{
+    CreateSandbox, Health, HealthStatus, Node, NodeState as ApiNodeState, ReconciliationStatus,
+    RecoveryErrorClass, Sandbox, SandboxState,
+};
 use pp_store::{PreparedReservation, Reservation, Store};
 use pp_vmm::{FakeVmm, PreparedImage};
 use std::{
@@ -48,6 +51,7 @@ struct TestVmm {
     delete_gate: Option<Arc<DeleteGate>>,
     fail_template_cleanup: Option<Arc<AtomicBool>>,
     template: Mutex<Option<Uuid>>,
+    warm_pools: Arc<Mutex<BTreeMap<String, RecoveryCheck<WarmPoolStatus>>>>,
 }
 
 impl TestVmm {
@@ -69,6 +73,7 @@ impl TestVmm {
             delete_gate: None,
             fail_template_cleanup: None,
             template: Mutex::new(None),
+            warm_pools: Arc::default(),
         }
     }
 }
@@ -289,6 +294,10 @@ impl Vmm for TestVmm {
         self.driver.inventory()
     }
 
+    fn warm_pool_health(&self) -> BTreeMap<String, RecoveryCheck<WarmPoolStatus>> {
+        self.warm_pools.lock().unwrap().clone()
+    }
+
     fn untracked_jails(&self) -> Result<Vec<Uuid>, VmmError> {
         let live = self.inventory()?;
         Ok(fs::read_dir(&self.artifacts)
@@ -330,6 +339,119 @@ async fn serve_fixture(fixture: TestVmm) -> (std::net::SocketAddr, tokio::task::
         .unwrap();
     });
     (address, server)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recovery_health_reports_failure_streaks_without_changing_liveness() {
+    use axum::{
+        body::{Body, to_bytes},
+        http::Request,
+    };
+    use tower::ServiceExt;
+
+    let artifacts = tempfile::tempdir().unwrap();
+    let orphan = Uuid::new_v4();
+    let jail = artifacts.path().join(orphan.to_string());
+    let mut fixture = TestVmm::new(artifacts.path().to_owned());
+    fixture.fail_delete = Some(orphan);
+    let warm_pools = Arc::clone(&fixture.warm_pools);
+    let (address, server) = serve_fixture(fixture).await;
+    // Run the usual maintenance entry point explicitly to control when each
+    // health snapshot is taken.
+    let state = thread::spawn(move || {
+        crate::runtime_state(
+            Store::in_memory("recovery-health").unwrap(),
+            &[],
+            Some(client(address)),
+            NonZeroU32::MIN,
+        )
+        .unwrap()
+    })
+    .join()
+    .unwrap();
+    let app = crate::v0_router(state.clone(), RuntimeToken::new(TOKEN).unwrap());
+    let maintain = || {
+        let runtime = Arc::clone(&state.runtime);
+        spawn_blocking(move || runtime.maintain(false).unwrap())
+    };
+    let health = || async {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/v0/healthz")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = to_bytes(response.into_body(), 4096).await.unwrap();
+        let health: Health = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(health.status, HealthStatus::Ok);
+        health.recovery.unwrap()
+    };
+
+    let pending = health().await;
+    assert_eq!(pending.reconciliation.status, ReconciliationStatus::Pending);
+    assert!(!pending.degraded);
+    maintain().await.unwrap();
+    let last_success = health().await.reconciliation.last_success_at_ms;
+    assert!(last_success.is_some());
+
+    fs::create_dir(&jail).unwrap();
+    let threshold = pp_vmm::recovery_failure_threshold("PP_API_RECONCILIATION_FAILURE_THRESHOLD");
+    for failures in 1..=threshold.get() {
+        maintain().await.unwrap();
+        let current = health().await;
+        assert_eq!(current.reconciliation.status, ReconciliationStatus::Failing);
+        assert_eq!(current.reconciliation.consecutive_failures, failures);
+        assert_eq!(
+            current.reconciliation.last_error_class,
+            Some(RecoveryErrorClass::Node)
+        );
+        assert_eq!(current.reconciliation.last_success_at_ms, last_success);
+        assert_eq!(current.reconciliation.degraded, failures == threshold.get());
+        assert_eq!(current.degraded, current.reconciliation.degraded);
+    }
+
+    fs::remove_dir(&jail).unwrap();
+    maintain().await.unwrap();
+    let recovered = health().await;
+    assert_eq!(recovered.reconciliation.status, ReconciliationStatus::Ok);
+    assert_eq!(recovered.reconciliation.consecutive_failures, 0);
+    assert_eq!(recovered.reconciliation.last_error_class, None);
+    assert!(recovered.reconciliation.last_success_at_ms >= last_success);
+    assert!(!recovered.degraded);
+
+    warm_pools.lock().unwrap().extend([
+        (
+            "agent".into(),
+            RecoveryCheck {
+                status: WarmPoolStatus::Failing,
+                consecutive_failures: 3,
+                last_error_class: Some(RecoveryErrorClass::WarmTemplate),
+                degraded: true,
+                ..RecoveryCheck::default()
+            },
+        ),
+        ("other".into(), RecoveryCheck::default()),
+    ]);
+    maintain().await.unwrap();
+    let warm_failure = health().await;
+    assert_eq!(warm_failure.reconciliation.status, ReconciliationStatus::Ok);
+    assert!(warm_failure.degraded);
+    assert_eq!(
+        warm_failure.warm_pools["agent"].status,
+        WarmPoolStatus::Failing
+    );
+    assert!(warm_failure.warm_pools["agent"].degraded);
+    assert_eq!(
+        warm_failure.warm_pools["other"].status,
+        WarmPoolStatus::Preparing
+    );
+    assert!(!warm_failure.warm_pools["other"].degraded);
+    server.abort();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -455,6 +577,7 @@ async fn disconnected_guest_operations_return_gone_only_after_vm_exit() {
                             .await
                             .unwrap()
                             .unwrap()
+                            .is_none()
                     );
                     assert!(!jail.exists());
                 }
@@ -1209,7 +1332,7 @@ async fn timed_out_warm_create_is_joined_before_capacity_is_released() {
         runtime.reconcile_node().unwrap();
         assert!(matches!(
             client.call(NodeRequest::Inventory).unwrap(),
-            NodeReply::Inventory { machines, untracked_jails }
+            NodeReply::Inventory { machines, untracked_jails, .. }
                 if machines.is_empty() && untracked_jails.is_empty()
         ));
         assert!(fs::read_dir(artifacts.path()).unwrap().next().is_none());
@@ -1424,7 +1547,10 @@ async fn reconciliation_overlaps_deletes_and_preserves_capacity_until_cleanup() 
             runtime.publish_sandbox(fresh.id).unwrap();
             drop(lease);
             gate.released.store(true, Ordering::Release);
-            assert!(!recovery.join().unwrap().unwrap());
+            assert_eq!(
+                recovery.join().unwrap().unwrap(),
+                Some(RecoveryErrorClass::Node)
+            );
             runtime.delete(fresh.id).unwrap();
         });
         let pending = runtime.store().unwrap().pending_sandboxes().unwrap();

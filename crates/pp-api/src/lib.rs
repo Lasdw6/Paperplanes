@@ -6,6 +6,7 @@ pub mod hosted;
 pub use contract::openapi;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::num::NonZeroU32;
 use utoipa::ToSchema;
 use uuid::Uuid;
 
@@ -102,6 +103,8 @@ pub enum NodeState {
 #[derive(Debug, Deserialize, Eq, PartialEq, Serialize, ToSchema)]
 pub struct Health {
     pub status: HealthStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery: Option<RecoveryHealth>,
 }
 
 #[derive(Debug, Deserialize, Eq, PartialEq, Serialize, ToSchema)]
@@ -109,6 +112,78 @@ pub struct Health {
 pub enum HealthStatus {
     Ok,
     StorageUnavailable,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize, ToSchema)]
+pub struct RecoveryHealth {
+    /// A reconciliation or warm-pool failure streak crossed its alert threshold.
+    pub degraded: bool,
+    pub reconciliation: RecoveryCheck<ReconciliationStatus>,
+    /// Most recent warm-pool health reported by the node, keyed by profile ID.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub warm_pools: BTreeMap<String, RecoveryCheck<WarmPoolStatus>>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize, ToSchema)]
+pub struct RecoveryCheck<S> {
+    pub status: S,
+    pub degraded: bool,
+    pub consecutive_failures: u32,
+    /// Class of the most recent failure in the current streak.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_error_class: Option<RecoveryErrorClass>,
+    /// Unix time in milliseconds of the most recent successful check.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_success_at_ms: Option<u64>,
+}
+
+impl<S> RecoveryCheck<S> {
+    pub fn record_failure(&mut self, status: S, error: RecoveryErrorClass, threshold: NonZeroU32) {
+        self.status = status;
+        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+        self.last_error_class = Some(error);
+        self.degraded = self.consecutive_failures >= threshold.get();
+    }
+
+    pub fn record_success(&mut self, status: S, now_ms: Option<u64>) {
+        self.status = status;
+        self.consecutive_failures = 0;
+        self.last_error_class = None;
+        self.degraded = false;
+        if now_ms.is_some() {
+            self.last_success_at_ms = now_ms;
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ReconciliationStatus {
+    #[default]
+    Pending,
+    Ok,
+    Failing,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum WarmPoolStatus {
+    #[default]
+    Preparing,
+    Ready,
+    Failing,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum RecoveryErrorClass {
+    Storage,
+    Node,
+    Capacity,
+    Configuration,
+    Internal,
+    WarmTemplate,
+    WarmRefill,
 }
 
 #[derive(Debug, Deserialize, Serialize, ToSchema)]

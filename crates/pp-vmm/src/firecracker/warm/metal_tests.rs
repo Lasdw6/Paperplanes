@@ -229,7 +229,10 @@ fn concurrent_pool_adoption_stress() {
     let mut latencies = Vec::with_capacity(rounds * width);
     for round in 1..=rounds {
         for _ in 0..width {
-            assert!(refill_one(&vmm, &pool, false).unwrap(), "round {round}");
+            assert!(
+                matches!(refill_one(&vmm, &pool, false).unwrap(), Refill::Added),
+                "round {round}"
+            );
         }
         let pooled: HashSet<_> = pool
             .slot
@@ -323,10 +326,16 @@ fn failed_guest_initialization_discards_clone_and_serves_create() {
         };
         *vmm.launch_credits.lock().unwrap() = LaunchCredits::new(&budget, Instant::now());
         if replace_from_pool {
-            assert!(refill_one(&vmm, &pool, false).unwrap());
+            assert!(matches!(
+                refill_one(&vmm, &pool, false).unwrap(),
+                Refill::Added
+            ));
         }
         let replacement = pool.slot.cache.lock().unwrap().pool.last().copied();
-        assert!(refill_one(&vmm, &pool, false).unwrap());
+        assert!(matches!(
+            refill_one(&vmm, &pool, false).unwrap(),
+            Refill::Added
+        ));
         let poisoned = *pool.slot.cache.lock().unwrap().pool.last().unwrap();
         let machine = vmm.machine(poisoned).unwrap();
         machine
