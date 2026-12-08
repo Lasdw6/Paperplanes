@@ -1,4 +1,6 @@
 mod hosted_cli;
+#[cfg(target_os = "linux")]
+mod state_mount;
 
 use clap::{Parser, Subcommand};
 use pp_profile::Profile;
@@ -172,7 +174,17 @@ async fn main() -> Result<(), Box<dyn Error>> {
                 Some(dir) => load_profiles(&dir)?,
                 None => pp_profile::built_in_profiles()?,
             };
-            let store = Store::open(&database, INSTALLATION_ACCOUNT)?;
+            #[cfg(target_os = "linux")]
+            let state_mount = state_mount::StateMount::configured(&database)?;
+            #[cfg(target_os = "linux")]
+            let managed_mount = state_mount.is_some();
+            #[cfg(not(target_os = "linux"))]
+            let managed_mount = false;
+            let store = if managed_mount {
+                Store::open_checked(&database, INSTALLATION_ACCOUNT)?
+            } else {
+                Store::open(&database, INSTALLATION_ACCOUNT)?
+            };
             let node = if fake {
                 None
             } else {
@@ -185,20 +197,34 @@ async fn main() -> Result<(), Box<dyn Error>> {
             };
             let listener = tokio::net::TcpListener::bind(bind).await?;
             tracing::info!(address = %listener.local_addr()?, "Paperplanes listening");
-            if let Some(config) = hosted_config {
-                hosted_cli::serve(
-                    &config,
-                    listener,
-                    store,
-                    token,
-                    &profiles,
-                    node,
-                    max_sandboxes,
-                )
-                .await?;
-            } else {
-                let router = server_router(store, token, &profiles, node, max_sandboxes)?;
-                pp_server::serve_api(listener, router, shutdown()).await?;
+            let serve = async {
+                if let Some(config) = hosted_config {
+                    hosted_cli::serve(
+                        &config,
+                        listener,
+                        store,
+                        token,
+                        &profiles,
+                        node,
+                        max_sandboxes,
+                    )
+                    .await?;
+                } else {
+                    let router = server_router(store, token, &profiles, node, max_sandboxes)?;
+                    pp_server::serve_api(listener, router, shutdown()).await?;
+                }
+                Ok::<_, Box<dyn Error>>(())
+            };
+            let monitor = async {
+                #[cfg(target_os = "linux")]
+                if let Some(mount) = state_mount {
+                    return mount.wait_for_failure().await;
+                }
+                std::future::pending::<io::Result<()>>().await
+            };
+            tokio::select! {
+                result = serve => result?,
+                result = monitor => result?,
             }
         }
         #[cfg(target_os = "linux")]

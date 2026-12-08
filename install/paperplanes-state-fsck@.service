@@ -1,0 +1,11 @@
+[Unit]
+Description=Verify Paperplanes ext4 state filesystem on %f
+DefaultDependencies=no
+Requires=%i.device
+After=%i.device systemd-fsck@%i.service
+Conflicts=shutdown.target
+Before=shutdown.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/paperplanes-state-mount check %f

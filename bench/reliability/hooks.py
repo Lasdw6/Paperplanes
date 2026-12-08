@@ -28,16 +28,30 @@ def run(argv, env=None):
 
 
 def window(config, hold):
+    errors = (OSError, RuntimeError, subprocess.SubprocessError, ValueError)
+    evidence = {}
+    start = None
     try:
         run(config["apply"])
         start = now()
         # Evidence should come from inside the impaired path, while the runner
         # concurrently probes its usual data-plane endpoint.
-        evidence = json.loads(run(config["verify"])) if "verify" in config else {}
+        if "verify" in config:
+            try:
+                evidence.update(json.loads(run(config["verify"])))
+            except errors as error:
+                evidence["observation_error"] = str(error)
         time.sleep(max(0, hold - (now() - start) / 1000))
+    except errors as error:
+        evidence["apply_error"] = str(error)
     finally:
-        run(config["restore"])
-    return {**evidence, "applied": True, "active_from_ms": start, "active_to_ms": now()}
+        try:
+            run(config["restore"])
+        except errors as error:
+            evidence["restore_error"] = str(error)
+    restored = "restore_error" not in evidence
+    return {**evidence, "applied": start is not None, "restored": restored,
+            "active_from_ms": start, "active_to_ms": now() if restored else None}
 
 
 def spot(config, hold):

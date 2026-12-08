@@ -15,7 +15,7 @@ HOST = runpy.run_path(str(Path(__file__).with_name("host.py")))
 ROOT = "/v0/sandboxes"
 
 
-def request(method, path, data=None):
+def request(method, path, data=None, *, timeout=40):
     headers = {"Authorization": "Bearer " + os.environ["PP_BENCH_ADMIN_TOKEN"]}
     if data is not None:
         headers["Content-Type"] = "application/json"
@@ -23,7 +23,7 @@ def request(method, path, data=None):
                   data=json.dumps(data).encode() if data is not None else None,
                   headers=headers, method=method)
     try:
-        response = urlopen(req, timeout=40)
+        response = urlopen(req, timeout=timeout)
     except HTTPError as error:
         response = error
     with response:

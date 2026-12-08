@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import runpy
 from time import monotonic, sleep
+from http.client import HTTPException
 
 TOOLS = runpy.run_path(str(Path(__file__).with_name("test-kill-vmm.py")))
 HOST = TOOLS["HOST"]
@@ -24,6 +25,13 @@ def switch(name, table):
         command("dmsetup", "resume", name)
 
 
+def probe(method, path, data=None, timeout=2):
+    try:
+        return request(method, path, data, timeout=timeout)
+    except (OSError, HTTPException):
+        return None, None
+
+
 def run(name, hold):
     state = HOST["STATE"]
     HOST["separate_mount"](state)
@@ -34,45 +42,54 @@ def run(name, hold):
     table = command("dmsetup", "table", name)
     start, sectors, target, *_ = table.split()
     assert start == "0" and target == "linear" and "\n" not in table
+    original_mount = HOST["state_mount"]()
+    assert original_mount and original_mount["fstype"] == "ext4" and original_mount["uuid"]
+    assert original_mount["writable"], original_mount
     assert require("GET", ROOT, 200)["items"] == [], "run on a dedicated empty fleet"
     survivor = require("POST", ROOT, 201, {"profile_id": "agent"})["id"]
     victim = require("POST", ROOT, 201, {"profile_id": "agent"})["id"]
     paths = [ROOT + "/" + id for id in (survivor, victim)]
     survivor_path = paths[0]
-    health = "/healthz"
+    marker = "echo survived > /tmp/pp-sqlite-survivor; sync /tmp/pp-sqlite-survivor"
+    assert execute(survivor_path, marker)[1]["exit_code"] == 0
+    result = {"fault": "sqlite-fsync", "result": "fail", "mapper_restored": False,
+              "first_writable_mount_seconds": None, "api_recovery_seconds": None}
     try:
-        switched = False
+        fault_error = None
         try:
             started = monotonic()
             switch(name, f"0 {sectors} error")
-            switched = True
-            result = request("POST", ROOT, {"profile_id": "agent"})
-            if result[0] == 201:
-                paths.append(ROOT + "/" + result[1]["id"])
-            assert result[0] == 503 and result[1]["error"]["code"] == "storage_unavailable", result
-            gated = monotonic()
-            assert require("GET", health, 503)["status"] == "storage_unavailable"
-            status, body = execute(survivor_path, "echo survived")
-            assert status == 200 and body["stdout"] == "survived\n", (status, body)
+            status, body = probe("POST", ROOT, {"profile_id": "agent"})
+            if status == 201:
+                paths.append(ROOT + "/" + body["id"])
+            assert status is None or (status == 503 and body["error"]["code"] == "storage_unavailable"), (status, body)
+            result["admission_response"] = status
+            result["admission_closed_seconds"] = round(monotonic() - started, 3)
             HOST["inject"](argparse.Namespace(name="kill-vmm", sandbox=[victim]), HOST["storage_path"]())
             sleep(max(0, hold - (monotonic() - started)))
+        except Exception as error:
+            fault_error = error
+            result["fault_observation_error"] = str(error)
         finally:
-            if switched:
-                switch(name, table)
+            switch(name, table)
         restored = monotonic()
-        options = command("findmnt", "-n", "-o", "OPTIONS", "-T", str(state)).split(",")
-        read_only = HOST["filesystem"](state)["read_only"] or "emergency_ro" in options
-        if read_only:
-            print(json.dumps({"fault": "sqlite-fsync", "result": "needs_operator",
-                              "admission_closed_seconds": round(gated - started, 3),
-                              "filesystem": "read-only after block device restoration"}))
-            return False
+        result["mapper_restored"] = command("dmsetup", "table", name) == table
+        assert result["mapper_restored"], "original device-mapper table was not restored"
+        result["mount_after_mapper_restore"] = HOST["state_mount"]()
         successes = 0
         while monotonic() - restored < 60:
-            if request("GET", health)[0] != 200:
+            mount = HOST["state_mount"]()
+            if mount and mount["writable"]:
+                assert mount["uuid"] == original_mount["uuid"] and mount["fstype"] == "ext4", mount
+                if result["first_writable_mount_seconds"] is None:
+                    result["first_writable_mount_seconds"] = round(monotonic() - restored, 3)
+            health, _ = probe("GET", "/healthz")
+            if health != 200:
+                successes = 0
                 sleep(0.25)
                 continue
-            status, body = request("POST", ROOT, {"profile_id": "agent"})
+            assert mount and mount["writable"], "healthy API without its writable SQLite mount"
+            status, body = probe("POST", ROOT, {"profile_id": "agent"}, timeout=5)
             if status != 201:
                 successes = 0
                 sleep(0.25)
@@ -87,17 +104,23 @@ def run(name, hold):
             require("DELETE", path, 204)
             paths.remove(path)
             if successes == 3:
+                result["api_recovery_seconds"] = round(monotonic() - restored, 3)
+                assert result["api_recovery_seconds"] <= 60
+                if fault_error:
+                    raise fault_error
                 assert require("GET", paths[1], 200)["state"] == "dead"
-                assert HOST["sql_inventory"](True)["quick_check"] == ["ok"]
-                print(json.dumps({"fault": "sqlite-fsync", "result": "pass",
-                                  "admission_closed_seconds": round(gated - started, 3),
-                                  "recovery_seconds": round(monotonic() - restored, 3)}))
+                status, body = execute(survivor_path, "cat /tmp/pp-sqlite-survivor")
+                assert status == 200 and body["stdout"] == "survived\n", (status, body)
+                result["quick_check"] = HOST["sql_inventory"](True)["quick_check"]
+                assert result["quick_check"] == ["ok"]
+                result["result"] = "pass"
                 return True
         raise AssertionError("SQLite admission did not recover within 60 seconds")
     finally:
+        print(json.dumps(result), flush=True)
         for path in reversed(paths):
-            status, body = request("DELETE", path)
-            assert status in (204, 503), (status, body)
+            status, body = probe("DELETE", path)
+            assert status in (None, 204, 503), (status, body)
 
 
 if __name__ == "__main__":

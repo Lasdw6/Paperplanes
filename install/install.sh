@@ -13,7 +13,48 @@ install_storage_dropins() {
     install -d -m 0755 "$node_dropin" "$server_dropin"
     printf '[Unit]\nRequiresMountsFor=%s\n\n[Service]\nReadWritePaths=%s\n' "$sandbox_dir" "$sandbox_dir" \
         > "$node_dropin/storage.conf"
-    printf '[Unit]\nRequiresMountsFor=%s\n' "$state_dir" > "$server_dropin/storage.conf"
+    local state_uuid="${4:-}"
+    if [[ -z "$state_uuid" ]]; then
+        printf '[Unit]\nRequiresMountsFor=%s\n' "$state_dir" > "$server_dropin/storage.conf"
+        return
+    fi
+    # The state mount itself is started inside ExecStartPre so mount failures
+    # count as service failures and use systemd's restart policy.
+    cat > "$server_dropin/storage.conf" <<EOF
+[Unit]
+RequiresMountsFor=${state_dir%/*}
+StartLimitIntervalSec=0
+
+[Service]
+Environment=PP_STATE_MOUNT_UUID=$state_uuid
+ExecStartPre=+/usr/local/sbin/paperplanes-state-mount $state_dir $state_uuid
+RestartSec=5s
+TimeoutStartSec=35s
+EOF
+}
+
+configured_state_uuid() {
+    local entry
+    entry="$(findmnt --fstab --raw --noheadings --mountpoint "$1" --output SOURCE,FSTYPE)" || return 0
+    if [[ "$entry" =~ ^UUID=([[:xdigit:]]{8}(-[[:xdigit:]]{4}){3}-[[:xdigit:]]{12})[[:blank:]]ext4$ ]]; then
+        printf '%s\n' "${BASH_REMATCH[1],,}"
+    fi
+}
+
+install_state_mount_check() {
+    local unit_dir="$1" state_dir="$2" state_uuid="$3" mount_unit device dropin
+    mount_unit="$(systemd-escape --path --suffix=mount "$state_dir")"
+    dropin="$unit_dir/$mount_unit.d"
+    if [[ -z "$state_uuid" ]]; then
+        rm -f -- "$dropin/paperplanes-state-fsck.conf"
+        return
+    fi
+    device="$(systemd-escape --path "/dev/disk/by-uuid/$state_uuid")"
+    install -d -m 0755 "$dropin"
+    # The stock fsck service can ignore an I/O error. Gate this mount on a
+    # successful, noninteractive ext4 check, ordered after any fstab check.
+    printf '[Unit]\nRequires=paperplanes-state-fsck@%s.service\nAfter=paperplanes-state-fsck@%s.service\n' \
+        "$device" "$device" > "$dropin/paperplanes-state-fsck.conf"
 }
 
 if [[ "${BASH_SOURCE[0]}" != "$0" ]]; then return 0; fi
@@ -284,6 +325,15 @@ if ! getent group paperplanes-node >/dev/null; then
 fi
 install -d -m 0755 "$data" "$data/assets" "$sandbox_dir/base-images"
 install -d -m 0700 "$data/node"
+state_uuid="$(configured_state_uuid "$state_dir")"
+install -m 0750 "$source_dir/install/state-mount.sh" /usr/local/sbin/paperplanes-state-mount
+install_state_mount_check /etc/systemd/system "$state_dir" "$state_uuid"
+if [[ -n "$state_uuid" ]]; then
+    # Prepare and verify the dedicated filesystem before changing ownership.
+    install -m 0644 "$source_dir/install/paperplanes-state-fsck@.service" /etc/systemd/system/
+    systemctl daemon-reload
+    bash "$source_dir/install/state-mount.sh" "$state_dir" "$state_uuid"
+fi
 install -d -m 0750 -o paperplanes -g paperplanes "$state_dir"
 install -d -m 0750 -g paperplanes "$config" "$config/profiles"
 install -m 0755 "$bin/paperplanes" /usr/local/bin/paperplanes
@@ -342,7 +392,7 @@ if [[ -n "$network_setup_concurrency" ]]; then
     node_network_args+=("--network-setup-concurrency=$network_setup_concurrency")
 fi
 printf 'NODE_NETWORK_ARGS="%s"\n' "${node_network_args[*]}" >> "$config/node.env"
-install_storage_dropins /etc/systemd/system "$sandbox_dir" "$state_dir"
+install_storage_dropins /etc/systemd/system "$sandbox_dir" "$state_dir" "$state_uuid"
 for profile in "$profiles_dir"/*.json; do
     target="$config/profiles/$(basename -- "$profile")"
     if [[ ! -e "$target" ]]; then install -m 0640 -g paperplanes "$profile" "$target"; fi

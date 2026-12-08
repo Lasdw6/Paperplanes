@@ -58,14 +58,20 @@ export function offlineSli(events, sentinels) {
     sentinels: sentinels.size, verified_sentinels: passing.size };
 }
 
-export function storageAdmissions(scenario, attempts) {
+export function storageAdmissions(scenario, attempts, apiOffline = false) {
   // A full state volume can still reuse allocated SQLite/WAL pages.
   const committed = attempts.filter((event) => event.outcome === 'ok').length;
-  const rejected = attempts.filter((event) => event.status === 500 ||
-    (event.status === 503 && event.error?.code === 'storage_unavailable') ||
-    (['full-sandboxes', 'near-full-sandboxes'].includes(scenario) && event.outcome === 'capacity')).length;
+  const sqliteFault = scenario === 'sqlite-fsync' || scenario === 'sqlite-read-only';
+  const rejected = attempts.filter((event) => {
+    const gated = event.status === 503 && event.error?.code === 'storage_unavailable';
+    if (sqliteFault) return gated || (apiOffline && !event.status && event.outcome === 'failed');
+    return gated || event.status === 500 ||
+      (['full-sandboxes', 'near-full-sandboxes'].includes(scenario) && event.outcome === 'capacity');
+  }).length;
   const ok = scenario === 'near-full-sandboxes'
     ? attempts.length > 0 && attempts.every((event) => event.outcome === 'capacity')
+    : sqliteFault
+    ? attempts.length > 0 && rejected === attempts.length
     : scenario === 'full-state'
     ? attempts.length > 0 && committed + rejected === attempts.length
     : rejected > 0;

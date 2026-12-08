@@ -120,14 +120,14 @@ The fault matrix reports **recovered** for three in-budget round trips after the
 | `restart-server` | VMs and marker data survive, fresh work ≤30 s | API and node have separate systemd services. Existing VMMs keep running. |
 | `restart-pilot` | Pilot leaves and rejoins the console with a new PID, existing local guest work continues, fresh work ≤30 s | The installed Pilot service stops during the hold, then starts and reconnects. |
 | `reboot` | Boot ID changes, orphan resources are reclaimed, warm pool restored ≤180 s | Node startup rebuilds the warm pool and reclaims old jails. Running VMs are lost. |
-| `crash-host` | Reboot checks plus all offline disk checks pass, fresh work ≤180 s | Node startup reclaims the crashed jail disks. Inspect the writable disks before starting the node. |
+| `crash-host` | Reboot checks plus all offline disk checks pass, same state UUID comes back writable, fresh work ≤180 s | The guard releases normal systemd startup after the offline disk checks. Let the installed service recover the state mount. |
 | `full-sandboxes` | Confirm ENOSPC, reject new creates, existing VMs survive, recover ≤60 s after freeing space | Admission checks disk reserve. External consumption can exhaust promised space and cause guest write failure. |
 | `near-full-sandboxes` | Confirm at most 64 MiB free, observe typed create rejection and successful existing guest exec during that interval, fresh work ≤60 s after freeing space | The filler uses only the dedicated sandbox mount. |
 | `host-memory-pressure` | Confirm available RAM under the configured reserve, no host OOM kill, existing guest work continues, fresh work ≤60 s | The injector holds touched anonymous pages and aborts if headroom drops past its safety floor. |
 | `guest-oom` | Kernel kills the guest payload, guest OOM count rises, the same guest serves its marker, fresh work ≤30 s | A bounded allocator runs inside an owned agent sandbox. |
 | `clock-skew` | Observe at least 100 seconds of host wall-clock offset, keep existing guest work serving, restore within two seconds and recover ≤30 s | The clock moves forward 120 seconds while time synchronizers are stopped. The injector restores wall time using monotonic elapsed time. |
 | `full-state` | Confirm ENOSPC, observe valid commits or HTTP 500 when a create needs space, preserve guest exec and DB integrity, recover ≤60 s | Reservation commit precedes VM creation. SQLite can reuse existing WAL pages. Writes requiring new blocks can fail until space is restored. |
-| `sqlite-read-only` or `sqlite-fsync` | Confirm impairment and HTTP 503 with storage_unavailable on create, preserve existing VMs and recover ≤60 s | The store uses SQLite WAL. Linux can refuse a read-only remount while writable handles remain open. That result does not exercise a SQLite write failure. |
+| `sqlite-read-only` or `sqlite-fsync` | Confirm impairment and safe admission failures, preserve existing VMs and recover ≤60 s after the fault ends | Expect HTTP 503 `storage_unavailable` while the API can respond and loss of API connectivity while the service recovers a failed mount. Linux can refuse an injected read-only remount while writable handles remain open. |
 | `pilot-loss` | Confirm Pilot disconnects and reconnects, verify a fresh create and fsynced exec round trip and existing guest work during the partition, recovery ≤10 s | The injector blocks the configured Pilot gateway addresses and port for the installed Pilot service UID. |
 | `runner-loss` | Confirm runner transport errors and successful independent guest exec, recover ≤30 s after restoring transport | Loss of the runner leaves existing VMs running. Requests committed before a lost response can leave an unclaimed VM. [#29](https://github.com/Lasdw6/Paperplanes/issues/29) |
 | `spot-notice` | Mock notice is fetched by the installed consumer, drain signal observed, data plane checked ≤30 s | The shipped runtime has no IMDS polling or interruption drain. [EC2 interruption notices](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/spot-instance-termination-notices.html) |
@@ -147,11 +147,16 @@ To inject the API crash between readiness and publication, run:
 python3 -B bench/reliability/test-unpublished-create.py --approve-faults --approve-delete-created
 ~~~
 
-On a dedicated local runtime with the SQLite mount on a linear device-mapper target, run:
+On a dedicated local runtime with an ext4 UUID entry in `/etc/fstab` and a
+linear device-mapper target for SQLite, run:
 
 ~~~sh
 python3 -B bench/reliability/test-sqlite-fault.py --mapper STATE_MAPPER --approve-faults --approve-delete-created
 ~~~
+
+The fixture restores the linear table and observes the writable mount, three
+fresh create and exec round trips, the surviving guest marker, and SQLite
+`quick_check`. The installed service handles filesystem and API recovery.
 
 For cancellation during host-side staging, use an additional cold workload profile named `staging` on the dedicated fixture. Put a `cp` shim first on the node service's PATH. When the target is a cold jail's `root/rootfs.ext4`, the shim should write partial output, publish its PID and the target path as two lines in an atomic marker, then `exec sleep 120`. Forward all other invocations to the real `cp`. The test closes the create connection while the helper is blocked and verifies that the helper was reaped, the pending reservation and physical resources cleared, and fresh work recovered.
 

@@ -170,6 +170,22 @@ def filesystem(path):
             "diskstats": disk_stats(device)}
 
 
+def state_mount():
+    result = subprocess.run([
+        "findmnt", "--kernel", "--json", "--mountpoint", str(STATE),
+        "--output", "SOURCE,UUID,FSTYPE,OPTIONS",
+    ], capture_output=True, text=True, timeout=3)
+    if result.returncode == 1:
+        return None
+    result.check_returncode()
+    mounts = json.loads(result.stdout)["filesystems"]
+    if len(mounts) != 1:
+        return None
+    mount = mounts[0]
+    options = set(mount["options"].split(","))
+    return {**mount, "writable": "rw" in options and not {"ro", "emergency_ro"} & options}
+
+
 def tap_inventory(names, node_pid):
     result = {}
     for name in names:
@@ -201,6 +217,7 @@ def sample(storage, check=False):
         "conntrack": {name: read(f"/proc/sys/net/netfilter/nf_conntrack_{name}") for name in ("count", "max")},
         "sandbox_fs": filesystem(storage),
         "state_fs": filesystem(STATE),
+        "state_mount": state_mount(),
         "sqlite": sql_inventory(check),
         "node_diagnostics": diagnostics,
         "diagnostic_monotonic_ms": diagnostic_time,
