@@ -74,6 +74,7 @@ jobs:
           python3 -B bench/reliability/test-sqlite-fault.py --help
           python3 -B bench/reliability/test-staging-cancellation.py --help
           python3 -B bench/reliability/node-loss.py --help
+          python3 -B -m unittest discover -s bench/reliability -p test_node_loss.py
           python3 -B bench/reliability/hooks.py --help
           python3 -B bench/reliability/disk-check.py --help
           node --test bench/blast-radius/*.test.mjs
