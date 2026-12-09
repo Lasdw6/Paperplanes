@@ -283,14 +283,19 @@ impl BackupService {
         self.stopping.store(true, Ordering::Release);
     }
 
-    pub(crate) fn status(&self) -> (Policy, RecoveryCheck<BackupStatus>) {
-        (
-            self.policy,
-            self.recovery
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .clone(),
-        )
+    pub(crate) fn status(&self, resume_failed: bool) -> (Policy, RecoveryCheck<BackupStatus>) {
+        let mut health = self
+            .recovery
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone();
+        if resume_failed {
+            health.status = BackupStatus::Failed;
+            health.degraded = true;
+            health.consecutive_failures = health.consecutive_failures.max(1);
+            health.last_error_class = Some(RecoveryErrorClass::Node);
+        }
+        (self.policy, health)
     }
 
     fn record(&self, result: Result<(), BackupError>, class: RecoveryErrorClass) {
@@ -390,8 +395,6 @@ impl BackupService {
             } else {
                 jobs.retain(|job| job.id != id);
             }
-            drop(jobs);
-            service.record(result, RecoveryErrorClass::Backup);
         });
         Ok(summary)
     }
@@ -429,9 +432,31 @@ impl BackupService {
     }
 
     fn upload(&self, file: &mut File, manifest: &mut Manifest) -> Result<(), BackupError> {
+        let handle = Handle::current();
+        let mut guard = match handle.block_on(self.store()?.transfer()) {
+            Ok(guard) => guard,
+            Err(error) => {
+                self.record(Err(error), RecoveryErrorClass::Backup);
+                return Err(error);
+            }
+        };
+        let result = self
+            .upload_chunks(&guard, file, manifest)
+            .and_then(|()| handle.block_on(guard.commit(manifest)));
+        let release = handle.block_on(guard.release());
+        self.record(result.and(release), RecoveryErrorClass::Backup);
+        // The manifest is already discoverable if publication succeeded.
+        result
+    }
+
+    fn upload_chunks(
+        &self,
+        transfer: &s3::Guard<'_>,
+        file: &mut File,
+        manifest: &mut Manifest,
+    ) -> Result<(), BackupError> {
         let _priority = DiskPriority::idle();
         advise_read(file);
-        let store = self.store()?;
         let handle = Handle::current();
         let check = CreateCheck::new(
             &self.stopping,
@@ -461,7 +486,7 @@ impl BackupService {
             if chunk.iter().any(|&byte| byte != 0) {
                 let sha256 = checksum(&chunk);
                 network.charge(len)?;
-                if handle.block_on(store.put_chunk(&sha256, chunk))? {
+                if handle.block_on(transfer.put_chunk(&sha256, chunk))? {
                     manifest.uploaded_bytes += len as u64;
                 }
                 manifest.chunks.push(Chunk {
@@ -472,8 +497,7 @@ impl BackupService {
             offset += len as u64;
         }
         io.check()?;
-        manifest.validate(manifest.id)?;
-        handle.block_on(store.commit(manifest))
+        manifest.validate(manifest.id)
     }
 
     pub(crate) fn restore(
@@ -509,19 +533,26 @@ impl BackupService {
     ) -> Result<(), RestoreError> {
         let store = self.store()?;
         let handle = Handle::current();
-        let manifest = handle.block_on(store.manifest(snapshot))?;
-        if manifest.source.profile_id != profile.id
-            || manifest.guest != profile.guest
-            || manifest.disk.bytes != u64::from(profile.resources.disk_mb.get()) * MIB
-        {
-            return Err(BackupError::Incompatible.into());
-        }
-        let config = crate::node::machine_config(vmm, &profile)?;
+        let guard = handle.block_on(store.transfer())?;
+        let staged = (|| -> Result<_, RestoreError> {
+            let manifest = handle.block_on(store.manifest(snapshot))?;
+            if manifest.source.profile_id != profile.id
+                || manifest.guest != profile.guest
+                || manifest.disk.bytes != u64::from(profile.resources.disk_mb.get()) * MIB
+            {
+                return Err(BackupError::Incompatible.into());
+            }
+            let config = crate::node::machine_config(vmm, &profile)?;
+            check.check()?;
+            let mut disk = vmm.stage_backup_disk(manifest.disk.bytes)?;
+            self.download(&guard, disk.file.as_file_mut(), &manifest, check)?;
+            Ok((config, disk, manifest.disk))
+        })();
+        let release = handle.block_on(guard.release());
+        let (config, disk, layout) = staged?;
+        release?;
         check.check()?;
-        let mut disk = vmm.stage_backup_disk(manifest.disk.bytes)?;
-        self.download(disk.file.as_file_mut(), &manifest, check)?;
-        check.check()?;
-        vmm.create_from_disk(id, &config, disk, &manifest.disk, check)
+        vmm.create_from_disk(id, &config, disk, &layout, check)
             .map_err(|error| match error {
                 VmmError::IncompatibleSnapshot(_) => {
                     RestoreError::Backup(BackupError::Incompatible)
@@ -532,12 +563,12 @@ impl BackupService {
 
     fn download(
         &self,
+        transfer: &s3::Guard<'_>,
         file: &mut File,
         manifest: &Manifest,
         check: CreateCheck<'_>,
     ) -> Result<(), BackupError> {
         let _priority = DiskPriority::idle();
-        let store = self.store()?;
         let handle = Handle::current();
         let mut io = Pacer::new(self.rate, check);
         let mut network = Pacer::new(self.rate, check);
@@ -550,7 +581,7 @@ impl BackupService {
             let offset = chunk.index * CHUNK;
             let len = (manifest.disk.bytes - offset).min(CHUNK) as usize;
             network.charge(len)?;
-            let data = handle.block_on(store.get_chunk(&chunk.sha256, len))?;
+            let data = handle.block_on(transfer.get_chunk(&chunk.sha256, len))?;
             if data.len() != len || checksum(&data) != chunk.sha256 {
                 return Err(BackupError::Corrupt);
             }
@@ -719,6 +750,19 @@ pub async fn collect_backup_garbage(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_resume_keeps_recovery_degraded_after_other_backups_succeed() {
+        let service = BackupService::new(None, Policy::default(), MIB);
+        service.record(Ok(()), RecoveryErrorClass::Backup);
+        let (_, health) = service.status(true);
+        assert_eq!(health.status, BackupStatus::Failed);
+        assert!(health.degraded);
+        assert_eq!(health.last_error_class, Some(RecoveryErrorClass::Node));
+        let (_, recovered) = service.status(false);
+        assert_eq!(recovered.status, BackupStatus::Complete);
+        assert!(!recovered.degraded);
+    }
 
     pub(super) fn manifest() -> Manifest {
         let profile = pp_profile::built_in_profiles().unwrap().remove(0);

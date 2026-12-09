@@ -69,8 +69,12 @@ through completion and check the sandbox inventory if a response is lost.
 
 - Export uses a reflink on the sandbox volume, such as on the recommended
   XFS configuration. The node briefly pauses a running VM for the
-  reflink and resumes it before contacting S3. A filesystem without
-  working reflinks returns a capture failure. Snapshot capture is crash
+  reflink and verifies that it resumed before contacting S3. If bounded
+  resume retries cannot confirm a running VM, capture fails and
+  <code>/v0/healthz</code> reports degraded backup recovery while that VM
+  remains affected. Retrying capture attempts to resume the affected VM
+  before taking a new snapshot. A filesystem without working reflinks
+  returns a capture failure. Snapshot capture is crash
   consistent. Flush guest writes and quiesce databases where application
   consistency is required. Guest processes, RAM, and network connections
   are recreated on boot.
@@ -110,17 +114,34 @@ through completion and check the sandbox inventory if a response is lost.
 
 Run garbage collection from a maintenance machine with the same bucket
 configuration. The default command previews the work and uses a 30-day
-retention period. Before applying, stop exports and restores on **every**
-node using the prefix and wait for transfers to finish. Retention validates
-all manifests, deletes expired manifests, and deletes unreferenced chunks
-older than 24 hours. Leave the provider's object lifecycle rules for these
-keys disabled so they cannot remove live chunks independently.
+retention period. Retention validates all manifests, deletes expired
+manifests, and deletes unreferenced chunks older than 24 hours. The preview
+can run during transfers and reports what its scan observed.
+
+Exports and restores register in <code>&lt;prefix&gt;/v1/coordination.json</code>.
+Applying GC requires exclusive access to that record from the first manifest
+scan through the last delete. Applying GC returns busy while a transfer is
+registered. Transfers return busy while applying GC holds the record. The
+record uses strongly consistent reads and ETag-conditional PUTs, including
+<code>If-None-Match</code> for creation and <code>If-Match</code> for updates.
+Use an S3-compatible endpoint that implements both conditions atomically.
+Upgrade all nodes and maintenance clients sharing the prefix before using
+GC, and leave object lifecycle rules for current backup keys disabled.
 
 ~~~sh
 paperplanes backup-gc --retain-days 30
 paperplanes backup-gc --retain-days 30 --apply
 ~~~
 
+Registrations have no automatic expiry. A crashed transfer or an
+unacknowledged manifest write can leave a registration that blocks GC.
+Other exports and restores can still run. If GC itself loses its delete
+acknowledgement or crashes, its registration blocks transfers as well.
+To recover, stop every node and maintenance process using that prefix,
+confirm that outstanding S3 requests have settled, then remove the current
+<code>coordination.json</code> object with the maintenance credential.
+Restart the nodes after clearing the record.
+
 GC removes current objects. If bucket versioning is enabled, use the
 provider's noncurrent-version retention policy to reclaim historical
-versions. An offline prefix is required for safe mark-and-sweep.
+versions.

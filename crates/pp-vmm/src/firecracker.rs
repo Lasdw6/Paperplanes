@@ -148,6 +148,7 @@ struct Machine {
     internal: AtomicBool,
     removing: AtomicBool,
     exited: AtomicBool,
+    backup_resume_failed: AtomicBool,
     clone_pending: AtomicBool,
     spawned: AtomicBool,
     warm_profile: Option<String>,
@@ -499,6 +500,7 @@ impl Firecracker {
             internal: AtomicBool::new(internal),
             removing: AtomicBool::new(false),
             exited: AtomicBool::new(false),
+            backup_resume_failed: AtomicBool::new(false),
             spawned: AtomicBool::new(false),
             clone_pending: AtomicBool::new(warm_profile.is_some()),
             warm_profile,
@@ -1173,6 +1175,17 @@ impl Vmm for Firecracker {
 
     fn capture_disk(&self, id: Uuid) -> Result<(BackupDisk, DiskLayout, u64), VmmError> {
         self.capture_backup_disk(id)
+    }
+
+    fn has_failed_backup_resume(&self) -> bool {
+        self.machines
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .values()
+            .any(|vm| {
+                vm.backup_resume_failed.load(Ordering::Acquire)
+                    && !vm.exited.load(Ordering::Acquire)
+            })
     }
 
     fn stage_backup_disk(&self, bytes: u64) -> Result<BackupDisk, VmmError> {
@@ -2829,6 +2842,7 @@ mod tests {
             internal: AtomicBool::new(false),
             removing: AtomicBool::new(false),
             exited: AtomicBool::new(false),
+            backup_resume_failed: AtomicBool::new(false),
             clone_pending: AtomicBool::new(false),
             spawned: AtomicBool::new(true),
             warm_profile: None,

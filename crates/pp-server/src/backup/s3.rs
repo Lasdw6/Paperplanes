@@ -7,6 +7,7 @@ use aws_sdk_s3::{
     types::ServerSideEncryption,
 };
 use pp_api::{BackupError, StateSnapshots};
+use serde::{Deserialize, Serialize};
 use std::{collections::HashSet, time::Duration};
 use tokio::io::AsyncReadExt;
 use uuid::Uuid;
@@ -14,6 +15,9 @@ use uuid::Uuid;
 const OP_TIMEOUT: Duration = Duration::from_secs(15);
 const MANIFESTS: &str = "manifests/";
 const CHUNKS: &str = "chunks/";
+const COORDINATION: &str = "coordination.json";
+const COORDINATION_LIMIT: usize = 64 * 1024;
+const COORDINATION_ATTEMPTS: usize = 8;
 const ORPHAN_GRACE_MS: i64 = 86_400_000;
 
 pub(super) struct S3 {
@@ -21,6 +25,22 @@ pub(super) struct S3 {
     bucket: String,
     prefix: String,
     encryption: Encryption,
+}
+
+#[derive(Default, Deserialize, Serialize)]
+struct Coordination {
+    // Every write changes the body, including transitions back to idle.
+    revision: Uuid,
+    gc: Option<Uuid>,
+    transfers: HashSet<Uuid>,
+}
+
+pub(super) struct Guard<'a> {
+    store: &'a S3,
+    id: Uuid,
+    gc: bool,
+    // An unacknowledged manifest PUT or GC DELETE may still take effect.
+    unresolved_write: bool,
 }
 
 pub(super) enum Encryption {
@@ -71,14 +91,27 @@ impl S3 {
         data: Vec<u8>,
         content_type: &'static str,
     ) -> Result<bool, BackupError> {
+        self.conditional_put(key, data, content_type, None).await
+    }
+
+    async fn conditional_put(
+        &self,
+        key: &str,
+        data: Vec<u8>,
+        content_type: &'static str,
+        etag: Option<&str>,
+    ) -> Result<bool, BackupError> {
         let put = self
             .client
             .put_object()
             .bucket(&self.bucket)
             .key(key)
-            .if_none_match("*")
             .content_type(content_type)
             .body(ByteStream::from(data));
+        let put = match etag {
+            Some(etag) => put.if_match(etag),
+            None => put.if_none_match("*"),
+        };
         let put = match &self.encryption {
             Encryption::Bucket => put,
             Encryption::Aes256 => put.server_side_encryption(ServerSideEncryption::Aes256),
@@ -86,12 +119,17 @@ impl S3 {
                 .server_side_encryption(ServerSideEncryption::AwsKms)
                 .ssekms_key_id(key),
         };
-        match put.send().await {
+        match put
+            .customize()
+            .config_override(single_attempt())
+            .send()
+            .await
+        {
             Ok(_) => Ok(true),
             Err(error)
                 if error
                     .raw_response()
-                    .is_some_and(|r| r.status().as_u16() == 412) =>
+                    .is_some_and(|r| matches!(r.status().as_u16(), 409 | 412)) =>
             {
                 Ok(false)
             }
@@ -100,6 +138,14 @@ impl S3 {
     }
 
     async fn get(&self, key: &str, limit: usize) -> Result<Vec<u8>, BackupError> {
+        self.get_with_etag(key, limit).await.map(|(data, _)| data)
+    }
+
+    async fn get_with_etag(
+        &self,
+        key: &str,
+        limit: usize,
+    ) -> Result<(Vec<u8>, Option<String>), BackupError> {
         tokio::time::timeout(OP_TIMEOUT, async {
             let object = self
                 .client
@@ -121,6 +167,7 @@ impl S3 {
             {
                 return Err(BackupError::Corrupt);
             }
+            let etag = object.e_tag().map(str::to_owned);
             let mut data = Vec::new();
             object
                 .body
@@ -132,13 +179,80 @@ impl S3 {
             if data.len() > limit {
                 return Err(BackupError::Corrupt);
             }
-            Ok(data)
+            Ok((data, etag))
         })
         .await
         .map_err(|_| BackupError::Unavailable)?
     }
 
-    pub(super) async fn put_chunk(&self, digest: &str, data: Vec<u8>) -> Result<bool, BackupError> {
+    async fn update_coordination(
+        &self,
+        update: impl Fn(&mut Coordination) -> Result<(), BackupError>,
+    ) -> Result<(), BackupError> {
+        let key = format!("{}{COORDINATION}", self.prefix);
+        for _ in 0..COORDINATION_ATTEMPTS {
+            let (mut state, etag) = match self.get_with_etag(&key, COORDINATION_LIMIT).await {
+                Ok((data, Some(etag))) => (
+                    serde_json::from_slice(&data).map_err(|_| BackupError::Corrupt)?,
+                    Some(etag),
+                ),
+                Ok((_, None)) => return Err(BackupError::Corrupt),
+                Err(BackupError::Missing) => (Coordination::default(), None),
+                Err(error) => return Err(error),
+            };
+            if state.gc.is_some() && !state.transfers.is_empty() {
+                return Err(BackupError::Corrupt);
+            }
+            update(&mut state)?;
+            state.revision = Uuid::new_v4();
+            let body = serde_json::to_vec(&state).map_err(|_| BackupError::Corrupt)?;
+            if body.len() > COORDINATION_LIMIT {
+                return Err(BackupError::Limit);
+            }
+            if self
+                .conditional_put(&key, body, "application/json", etag.as_deref())
+                .await?
+            {
+                return Ok(());
+            }
+        }
+        Err(BackupError::Busy)
+    }
+
+    pub(super) async fn transfer(&self) -> Result<Guard<'_>, BackupError> {
+        self.acquire(false).await
+    }
+
+    async fn acquire(&self, gc: bool) -> Result<Guard<'_>, BackupError> {
+        let id = Uuid::new_v4();
+        // All transfers register before accessing chunks. Apply GC takes the
+        // same record exclusively before scanning and through its final delete.
+        let result = self
+            .update_coordination(|state| {
+                if state.gc.is_some() || (gc && !state.transfers.is_empty()) {
+                    return Err(BackupError::Busy);
+                }
+                if gc {
+                    state.gc = Some(id);
+                } else {
+                    state.transfers.insert(id);
+                }
+                Ok(())
+            })
+            .await;
+        if result == Err(BackupError::Unavailable) {
+            tracing::error!(operation = %id, gc, "could not confirm state backup coordination");
+        }
+        result?;
+        Ok(Guard {
+            store: self,
+            id,
+            gc,
+            unresolved_write: false,
+        })
+    }
+
+    async fn put_chunk(&self, digest: &str, data: Vec<u8>) -> Result<bool, BackupError> {
         let key = self.chunk_key(digest);
         let head = self
             .client
@@ -151,35 +265,36 @@ impl S3 {
             Ok(head) if head.content_length() == Some(data.len() as i64) => Ok(false),
             Ok(_) => Err(BackupError::Corrupt),
             Err(error) if error.as_service_error().is_some_and(|e| e.is_not_found()) => {
-                self.put(&key, data, "application/octet-stream").await
+                let len = data.len() as i64;
+                if self.put(&key, data, "application/octet-stream").await? {
+                    return Ok(true);
+                }
+                // A concurrent transfer may have won the conditional PUT.
+                let head = self
+                    .client
+                    .head_object()
+                    .bucket(&self.bucket)
+                    .key(&key)
+                    .send()
+                    .await
+                    .map_err(|_| BackupError::Unavailable)?;
+                if head.content_length() == Some(len) {
+                    Ok(false)
+                } else {
+                    Err(BackupError::Corrupt)
+                }
             }
             Err(_) => Err(BackupError::Unavailable),
         }
     }
 
-    pub(super) async fn get_chunk(&self, digest: &str, len: usize) -> Result<Vec<u8>, BackupError> {
+    async fn get_chunk(&self, digest: &str, len: usize) -> Result<Vec<u8>, BackupError> {
         self.get(&self.chunk_key(digest), len)
             .await
             .map_err(|error| match error {
                 BackupError::Missing => BackupError::Corrupt,
                 error => error,
             })
-    }
-
-    pub(super) async fn commit(&self, manifest: &Manifest) -> Result<(), BackupError> {
-        let key = self.manifest_key(manifest.id);
-        let json = serde_json::to_vec(manifest).map_err(|_| BackupError::Corrupt)?;
-        if json.len() > MANIFEST_LIMIT {
-            return Err(BackupError::Limit);
-        }
-        if self.put(&key, json, "application/json").await == Ok(true) {
-            return Ok(());
-        }
-        // A dropped response may follow a committed write.
-        if self.manifest(manifest.id).await.as_ref() == Ok(manifest) {
-            return Ok(());
-        }
-        Err(BackupError::Unavailable)
     }
 
     pub(super) async fn manifest(&self, id: Uuid) -> Result<Manifest, BackupError> {
@@ -226,8 +341,25 @@ impl S3 {
         retention_days: u16,
         apply: bool,
     ) -> Result<super::GarbageCollection, BackupError> {
-        // Read and validate every manifest before any deletions. Operators
-        // must exclude writers and restores while this scans the prefix.
+        if apply {
+            let mut guard = self.acquire(true).await?;
+            let result = self
+                .scan_garbage(now_ms, retention_days, Some(&mut guard))
+                .await;
+            let release = guard.release().await;
+            result.and_then(|report| release.map(|()| report))
+        } else {
+            self.scan_garbage(now_ms, retention_days, None).await
+        }
+    }
+
+    async fn scan_garbage(
+        &self,
+        now_ms: i64,
+        retention_days: u16,
+        mut guard: Option<&mut Guard<'_>>,
+    ) -> Result<super::GarbageCollection, BackupError> {
+        // Read and validate every manifest before any deletions.
         let cutoff = now_ms.saturating_sub(i64::from(retention_days) * ORPHAN_GRACE_MS);
         let mut reachable = HashSet::new();
         let mut expired = Vec::new();
@@ -255,9 +387,9 @@ impl S3 {
                 }
             }
         }
-        if apply {
+        if let Some(guard) = guard.as_deref_mut() {
             for key in &expired {
-                self.delete(key).await?;
+                guard.delete(key).await?;
             }
         }
         let mut garbage = 0;
@@ -283,8 +415,8 @@ impl S3 {
                         .and_then(|at| at.to_millis().ok())
                         .is_some_and(|at| at < now_ms.saturating_sub(ORPHAN_GRACE_MS))
                 {
-                    if apply {
-                        self.delete(key).await?;
+                    if let Some(guard) = guard.as_deref_mut() {
+                        guard.delete(key).await?;
                     }
                     garbage += 1;
                 }
@@ -293,7 +425,7 @@ impl S3 {
         Ok(super::GarbageCollection {
             expired_manifests: expired.len(),
             unreferenced_chunks: garbage,
-            applied: apply,
+            applied: guard.is_some(),
         })
     }
 
@@ -302,11 +434,74 @@ impl S3 {
             .delete_object()
             .bucket(&self.bucket)
             .key(key)
+            .customize()
+            .config_override(single_attempt())
             .send()
             .await
             .map(drop)
             .map_err(|_| BackupError::Unavailable)
     }
+}
+
+impl Guard<'_> {
+    pub(super) async fn put_chunk(&self, digest: &str, data: Vec<u8>) -> Result<bool, BackupError> {
+        self.store.put_chunk(digest, data).await
+    }
+
+    pub(super) async fn get_chunk(&self, digest: &str, len: usize) -> Result<Vec<u8>, BackupError> {
+        self.store.get_chunk(digest, len).await
+    }
+
+    pub(super) async fn commit(&mut self, manifest: &Manifest) -> Result<(), BackupError> {
+        let key = self.store.manifest_key(manifest.id);
+        let json = serde_json::to_vec(manifest).map_err(|_| BackupError::Corrupt)?;
+        if json.len() > MANIFEST_LIMIT {
+            return Err(BackupError::Limit);
+        }
+        let put = self.store.put(&key, json, "application/json").await;
+        // A dropped response may follow a committed write.
+        if put == Ok(true) || self.store.manifest(manifest.id).await.as_ref() == Ok(manifest) {
+            return Ok(());
+        }
+        self.unresolved_write = put.is_err();
+        Err(BackupError::Unavailable)
+    }
+
+    async fn delete(&mut self, key: &str) -> Result<(), BackupError> {
+        let result = self.store.delete(key).await;
+        self.unresolved_write = result.is_err();
+        result
+    }
+
+    pub(super) async fn release(self) -> Result<(), BackupError> {
+        if self.unresolved_write {
+            tracing::error!(operation = %self.id, gc = self.gc, "state backup coordination retained after an unacknowledged S3 write");
+            return Err(BackupError::Unavailable);
+        }
+        let result = self
+            .store
+            .update_coordination(|state| {
+                if self.gc {
+                    if state.gc != Some(self.id) {
+                        return Err(BackupError::Corrupt);
+                    }
+                    state.gc = None;
+                } else if !state.transfers.remove(&self.id) {
+                    return Err(BackupError::Corrupt);
+                }
+                Ok(())
+            })
+            .await;
+        if let Err(error) = result {
+            tracing::error!(operation = %self.id, gc = self.gc, ?error, "could not release state backup coordination");
+        }
+        result
+    }
+}
+
+fn single_attempt() -> aws_sdk_s3::config::Builder {
+    // A successful retry could hide an earlier, still pending mutation.
+    aws_sdk_s3::config::Builder::new().retry_config(RetryConfig::standard().with_max_attempts(1))
 }
 
 #[cfg(test)]
@@ -324,6 +519,7 @@ mod tests {
             .unwrap()
             .expect("configure the test bucket");
         let store = S3::new(config).await;
+        let maintenance = S3::new(Config::from_env().unwrap().unwrap()).await;
         store
             .client
             .create_bucket()
@@ -352,7 +548,43 @@ mod tests {
             assert!(service.list(None).unwrap().items.is_empty());
             assert_eq!(service.lookup(first.id), Err(BackupError::Missing));
 
-            service.upload(&mut disk, &mut first).unwrap();
+            // Seed an old, unreferenced chunk, then interleave GC between
+            // the export's deduplication check and manifest publication.
+            let later = pp_vmm::unix_millis().unwrap() as i64 + 2 * ORPHAN_GRACE_MS;
+            let mut reused_chunk = vec![0; CHUNK as usize];
+            disk.rewind().unwrap();
+            disk.read_exact(&mut reused_chunk).unwrap();
+            let reused = checksum(&reused_chunk);
+            let mut export = handle.block_on(store.transfer()).unwrap();
+            assert_eq!(
+                handle.block_on(store.put_chunk(&reused, reused_chunk)),
+                Ok(true)
+            );
+            service
+                .upload_chunks(&export, &mut disk, &mut first)
+                .unwrap();
+            assert_eq!(first.chunks[0].sha256, reused);
+            assert_eq!(first.uploaded_bytes, MIB);
+            assert!(matches!(
+                handle.block_on(maintenance.gc(later, 30, true)),
+                Err(BackupError::Busy)
+            ));
+            handle.block_on(export.commit(&first)).unwrap();
+            // A replacement host can register a restore as soon as it sees a
+            // committed manifest, even if the exporter exits before release.
+            let restore = handle.block_on(maintenance.transfer()).unwrap();
+            handle.block_on(export.release()).unwrap();
+            assert!(matches!(
+                handle.block_on(store.gc(later, 30, true)),
+                Err(BackupError::Busy)
+            ));
+            handle.block_on(restore.release()).unwrap();
+            let gc = handle.block_on(maintenance.acquire(true)).unwrap();
+            assert!(matches!(
+                handle.block_on(store.transfer()),
+                Err(BackupError::Busy)
+            ));
+            handle.block_on(gc.release()).unwrap();
             assert_eq!(
                 first
                     .chunks
@@ -361,7 +593,6 @@ mod tests {
                     .collect::<Vec<_>>(),
                 [0, 3]
             );
-            assert_eq!(first.uploaded_bytes, CHUNK + MIB);
             let summary = service.lookup(first.id).unwrap();
             assert_eq!(summary.status, BackupStatus::Complete);
             assert_eq!(summary.source.labels["project"], "build-cache");
@@ -387,9 +618,11 @@ mod tests {
             );
 
             let mut recovered = tempfile::tempfile().unwrap();
+            let restore = handle.block_on(maintenance.transfer()).unwrap();
             service
-                .download(&mut recovered, &first, CreateCheck::default())
+                .download(&restore, &mut recovered, &first, CreateCheck::default())
                 .unwrap();
+            handle.block_on(restore.release()).unwrap();
             let read = |file: &mut std::fs::File| {
                 file.rewind().unwrap();
                 let mut bytes = Vec::new();
@@ -398,7 +631,6 @@ mod tests {
             };
             assert_eq!(read(&mut recovered), read(&mut disk));
 
-            let later = pp_vmm::unix_millis().unwrap() as i64 + 2 * ORPHAN_GRACE_MS;
             let dry_run = handle.block_on(store.gc(later, 30, false)).unwrap();
             assert_eq!(dry_run.unreferenced_chunks, 1);
             assert_eq!(
@@ -422,10 +654,12 @@ mod tests {
                 Ok(true)
             );
             let mut rejected = tempfile::tempfile().unwrap();
-            let failed = service.download(&mut rejected, &first, CreateCheck::default());
+            let restore = handle.block_on(maintenance.transfer()).unwrap();
+            let failed = service.download(&restore, &mut rejected, &first, CreateCheck::default());
+            handle.block_on(restore.release()).unwrap();
             assert_eq!(failed, Err(BackupError::Corrupt));
             service.record(failed, RecoveryErrorClass::Backup);
-            assert!(service.status().1.degraded);
+            assert!(service.status(false).1.degraded);
             let expire = handle.block_on(store.gc(later, 1, true)).unwrap();
             assert_eq!(expire.expired_manifests, 2);
             assert_eq!(expire.unreferenced_chunks, 2);

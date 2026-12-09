@@ -653,7 +653,10 @@ async fn handle_node(
             request => {
                 let mut reply = reply_for(apply(vmm, request, check));
                 if let NodeReply::Inventory { backup, .. } = &mut reply {
-                    *backup = state.backup.as_ref().map(|service| service.status());
+                    *backup = state
+                        .backup
+                        .as_ref()
+                        .map(|service| service.status(vmm.has_failed_backup_resume()));
                 }
                 reply
             }

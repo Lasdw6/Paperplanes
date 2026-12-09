@@ -337,6 +337,9 @@ pub trait Vmm: Send + Sync {
             "portable disk capture is unavailable".into(),
         ))
     }
+    fn has_failed_backup_resume(&self) -> bool {
+        false
+    }
     fn stage_backup_disk(&self, _bytes: u64) -> Result<BackupDisk, VmmError> {
         Err(VmmError::Driver(
             "portable disk restore is unavailable".into(),
