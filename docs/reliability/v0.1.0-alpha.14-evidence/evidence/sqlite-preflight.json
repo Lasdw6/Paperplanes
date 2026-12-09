@@ -1,0 +1,1 @@
+{"fault": "sqlite-fsync", "result": "pass", "mapper_restored": true, "first_writable_mount_seconds": 0.257, "api_recovery_seconds": 0.693, "admission_response": 503, "admission_closed_seconds": 0.02, "mount_after_mapper_restore": null, "quick_check": ["ok"]}

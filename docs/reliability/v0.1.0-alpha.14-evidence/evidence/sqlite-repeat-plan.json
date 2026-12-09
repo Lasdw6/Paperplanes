@@ -1,0 +1,12 @@
+[
+  {
+    "name": "sqlite-fsync",
+    "at": 60,
+    "hold": 25,
+    "hook": [
+      "/usr/bin/python3",
+      "/home/ubuntu/pp-test/fault-adapter.py",
+      "sqlite-fsync"
+    ]
+  }
+]

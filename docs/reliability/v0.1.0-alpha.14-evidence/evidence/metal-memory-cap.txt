@@ -1,0 +1,2 @@
+mem=60G
+MemTotal:       60294100 kB

@@ -1,0 +1,19 @@
+{
+  "gate": "runtime",
+  "region": "us-east-2",
+  "state": "provider-verification-pending",
+  "reason": "AWS CLI baselayer session expired",
+  "guest_shutdown_requests": [
+    {
+      "role": "runtime",
+      "instance_shutdown_behavior": "terminate",
+      "requested_utc": "2026-12-09T13:10:29.6664066+00:00"
+    },
+    {
+      "role": "runner",
+      "instance_shutdown_behavior": "terminate",
+      "requested_utc": "2026-12-09T13:10:30.7549855+00:00"
+    }
+  ],
+  "remaining": null
+}

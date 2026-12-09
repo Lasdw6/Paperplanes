@@ -1,0 +1,4999 @@
+{
+  "run_id": "f91ec81c-77a1-43e0-b658-12df93a357df",
+  "host": {
+    "host": "ip-10-255-241-62",
+    "kernel": "7.0.0-1021-aws",
+    "services": {
+      "paperplanes-node": {
+        "pid": 1172,
+        "flags": {
+          "--sandbox-dir": "/var/lib/paperplanes-sandboxes",
+          "--memory-reserve-mib": "2048",
+          "--disk-reserve-mib": "1024",
+          "--profiles-dir": "/etc/paperplanes/profiles"
+        },
+        "sha256": "bc118a9e91f8dfa39f398988ecc9d4459fb80da7de67ca3ffe460a50f562f635",
+        "disk_env": {}
+      },
+      "paperplanes-server": {
+        "pid": 3089,
+        "flags": {
+          "--database": "/var/lib/paperplanes/server/runtime.sqlite3",
+          "--profiles-dir": "/etc/paperplanes/profiles",
+          "--max-sandboxes": "64"
+        },
+        "sha256": "bc118a9e91f8dfa39f398988ecc9d4459fb80da7de67ca3ffe460a50f562f635",
+        "disk_env": {}
+      }
+    },
+    "profile": {
+      "schema_version": "v0",
+      "id": "agent",
+      "resources": {
+        "vcpu": 1,
+        "memory_mb": 1024,
+        "disk_mb": 4096,
+        "shm_mb": 64
+      },
+      "guest": {
+        "image_ref": "agent-rootfs",
+        "kernel_ref": "linux-x86_64",
+        "kernel_args": []
+      },
+      "start": {
+        "mode": "warm",
+        "warmup": [
+          [
+            "node",
+            "-v"
+          ]
+        ]
+      },
+      "lifecycle": {
+        "mode": "delete"
+      },
+      "admission": {
+        "max_per_node": 16
+      },
+      "readiness": [
+        {
+          "kind": "guest_agent",
+          "timeout_ms": 15000
+        }
+      ],
+      "egress": {
+        "mode": "deny_by_default",
+        "allowlist": []
+      }
+    },
+    "mount": "/dev/nvme1n1 xfs    rw,relatime,inode64,logbufs=8,logbsize=32k,sunit=8,swidth=8,noquota"
+  },
+  "knee": {
+    "last_pass": 2,
+    "first_fail": 3,
+    "evidence": [],
+    "passing_attempts": 2,
+    "failing_attempts": 2
+  },
+  "density_report": "../density/report.json",
+  "fraction_requested": 1,
+  "fraction_actual": 1,
+  "target": 2,
+  "duration_ms": 86400000,
+  "recovery_probes": {
+    "interval_ms": 1000,
+    "admission_limit": 16,
+    "slot_reserved": true
+  },
+  "clone_init": {
+    "status": "pass",
+    "evidence": {
+      "passed": true,
+      "evidence": {
+        "method": "same installed fixture and runner, after density and before the soak",
+        "rounds": [
+          {
+            "requested": 2,
+            "created": 2,
+            "warm_adoptions": 2,
+            "distinct_machine_ids": 2
+          },
+          {
+            "requested": 2,
+            "created": 2,
+            "warm_adoptions": 2,
+            "distinct_machine_ids": 2
+          },
+          {
+            "requested": 2,
+            "created": 2,
+            "warm_adoptions": 2,
+            "distinct_machine_ids": 2
+          },
+          {
+            "requested": 2,
+            "created": 2,
+            "warm_adoptions": 2,
+            "distinct_machine_ids": 2
+          },
+          {
+            "requested": 2,
+            "created": 2,
+            "warm_adoptions": 2,
+            "distinct_machine_ids": 2
+          }
+        ],
+        "density_knee": 2
+      }
+    }
+  },
+  "baseline": {
+    "unix_ms": 1796740147107,
+    "boot_id": "d3407428-6ffa-4662-85d7-2b8fa9e14414",
+    "services": {
+      "paperplanes-node": {
+        "pid": 1172,
+        "fds": 36,
+        "rss_kib": {
+          "VmRSS": 7688,
+          "RssAnon": 1468,
+          "RssFile": 6220
+        }
+      },
+      "paperplanes-server": {
+        "pid": 3089,
+        "fds": 19,
+        "rss_kib": {
+          "VmRSS": 10740,
+          "RssAnon": 2656,
+          "RssFile": 8084
+        }
+      }
+    },
+    "psi_us": {
+      "cpu": {
+        "some": 1322760,
+        "full": 0
+      },
+      "memory": {
+        "some": 4,
+        "full": 3
+      },
+      "io": {
+        "some": 10825156,
+        "full": 10786058
+      }
+    },
+    "memory_kib": {
+      "MemTotal": 60294100,
+      "MemAvailable": 58393648,
+      "SwapFree": 0
+    },
+    "oom_kills": {
+      "oom_kill": 0
+    },
+    "file_nr": [
+      "2562",
+      "0",
+      "9223372036854775807"
+    ],
+    "conntrack": {
+      "count": "154\n",
+      "max": "1048576\n"
+    },
+    "sandbox_fs": {
+      "available_bytes": 419249688576,
+      "free_inodes": 209714942,
+      "read_only": false,
+      "device": "259:0",
+      "diskstats": [
+        5533,
+        0,
+        1286177,
+        5305,
+        125173,
+        1490,
+        6748782,
+        351769,
+        0,
+        94002,
+        357075,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ]
+    },
+    "state_fs": {
+      "available_bytes": 3909922816,
+      "free_inodes": 262129,
+      "read_only": false,
+      "device": "252:0",
+      "diskstats": [
+        630,
+        0,
+        25420,
+        388,
+        1502,
+        0,
+        14504,
+        1477,
+        0,
+        906,
+        1865,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ]
+    },
+    "state_mount": {
+      "source": "/dev/mapper/pp-rel13-state",
+      "uuid": "da136155-e452-4056-b1a7-6d60bbdd929a",
+      "fstype": "ext4",
+      "options": "rw,relatime,errors=remount-ro",
+      "writable": true
+    },
+    "sqlite": {
+      "active": {},
+      "tombstones": 53,
+      "quick_check": [
+        "ok"
+      ]
+    },
+    "node_diagnostics": {
+      "instances": [
+        {
+          "sandbox_id": "adb55849-0d9b-4b13-929a-0af2efec31cc",
+          "instance_id": "adb55849-0d9b-4b13-929a-0af2efec31cc",
+          "internal": true,
+          "disk_credit_mib": 0,
+          "numa_node": 0
+        },
+        {
+          "sandbox_id": "9ac1f1ba-c035-49b0-a722-5aac77f2fee3",
+          "instance_id": "9ac1f1ba-c035-49b0-a722-5aac77f2fee3",
+          "internal": true,
+          "disk_credit_mib": 0,
+          "numa_node": 0
+        },
+        {
+          "sandbox_id": "71f4049f-d8ed-4d36-87fa-c7288914aa32",
+          "instance_id": "71f4049f-d8ed-4d36-87fa-c7288914aa32",
+          "internal": true,
+          "disk_credit_mib": 0,
+          "numa_node": 0
+        },
+        {
+          "sandbox_id": "664976e4-439c-4d66-b774-925acd74c4cf",
+          "instance_id": "664976e4-439c-4d66-b774-925acd74c4cf",
+          "internal": true,
+          "disk_credit_mib": 0,
+          "numa_node": 0
+        },
+        {
+          "sandbox_id": "59635e36-dd54-4e5b-9030-e1b40db2d2af",
+          "instance_id": "59635e36-dd54-4e5b-9030-e1b40db2d2af",
+          "internal": true,
+          "disk_credit_mib": 0,
+          "numa_node": 0
+        },
+        {
+          "sandbox_id": "91b3cccc-39f6-48bb-a718-0f31fa893c46",
+          "instance_id": "91b3cccc-39f6-48bb-a718-0f31fa893c46",
+          "internal": true,
+          "disk_credit_mib": 0,
+          "numa_node": 0
+        },
+        {
+          "sandbox_id": "3336b5cb-5f21-403b-84e4-54f0d3955522",
+          "instance_id": "3336b5cb-5f21-403b-84e4-54f0d3955522",
+          "internal": true,
+          "disk_credit_mib": 0,
+          "numa_node": 0
+        },
+        {
+          "sandbox_id": "fc6f8475-d694-45e0-9cca-2297428fc107",
+          "instance_id": "fc6f8475-d694-45e0-9cca-2297428fc107",
+          "internal": true,
+          "disk_credit_mib": 0,
+          "numa_node": 0
+        },
+        {
+          "sandbox_id": "4b665e16-56bb-4cce-a989-b2532f9353d1",
+          "instance_id": "4b665e16-56bb-4cce-a989-b2532f9353d1",
+          "internal": true,
+          "disk_credit_mib": 0,
+          "numa_node": 0
+        },
+        {
+          "sandbox_id": "94cd137c-0e16-402e-980d-9fadbf3b8dd9",
+          "instance_id": "94cd137c-0e16-402e-980d-9fadbf3b8dd9",
+          "internal": true,
+          "disk_credit_mib": 0,
+          "numa_node": 0
+        },
+        {
+          "sandbox_id": "c9b47aca-47d5-49a6-b2ad-c8edc9164901",
+          "instance_id": "c9b47aca-47d5-49a6-b2ad-c8edc9164901",
+          "internal": true,
+          "disk_credit_mib": 0,
+          "numa_node": 0
+        },
+        {
+          "sandbox_id": "83839ccc-98e4-443e-a12f-aabec58a63d5",
+          "instance_id": "83839ccc-98e4-443e-a12f-aabec58a63d5",
+          "internal": true,
+          "disk_credit_mib": 0,
+          "numa_node": 0
+        },
+        {
+          "sandbox_id": "9a2d8bac-4bc0-4a31-bbbd-de7acd2931e1",
+          "instance_id": "9a2d8bac-4bc0-4a31-bbbd-de7acd2931e1",
+          "internal": true,
+          "disk_credit_mib": 0,
+          "numa_node": 0
+        },
+        {
+          "sandbox_id": "f25537e2-762c-46ed-94c2-2133f02d8ade",
+          "instance_id": "f25537e2-762c-46ed-94c2-2133f02d8ade",
+          "internal": true,
+          "disk_credit_mib": 0,
+          "numa_node": 0
+        },
+        {
+          "sandbox_id": "e3e981ad-87c7-42da-ba70-32c413dcbb92",
+          "instance_id": "e3e981ad-87c7-42da-ba70-32c413dcbb92",
+          "internal": true,
+          "disk_credit_mib": 0,
+          "numa_node": 0
+        },
+        {
+          "sandbox_id": "4482c875-1612-4d86-bfdf-be68e8e36e9c",
+          "instance_id": "4482c875-1612-4d86-bfdf-be68e8e36e9c",
+          "internal": true,
+          "disk_credit_mib": 0,
+          "numa_node": 0
+        }
+      ],
+      "launch_credits": {
+        "available_mib": 186,
+        "capacity_mib": 12288,
+        "granted_mib": 117753,
+        "refill_mib_per_second": 125
+      },
+      "capacity": {
+        "host_logical_cpus": 48,
+        "cpu_oversubscription": 1,
+        "committed_vcpus": 16,
+        "vcpu_limit": 48,
+        "host_memory_mib": 58880,
+        "available_memory_mib": 57025,
+        "memory_reserve_mib": 2048,
+        "memory_oversubscription": 1,
+        "committed_memory_mib": 27648,
+        "memory_limit_mib": 56832,
+        "disk_swap_mib": 0,
+        "free_disk_swap_mib": 0,
+        "memory_full_pressure": false
+      },
+      "numa_nodes": [
+        {
+          "node": 0,
+          "logical_cpus": 24,
+          "committed_vcpus": 16,
+          "vcpu_limit": 24,
+          "memory_mib": 58880,
+          "available_memory_mib": 57313,
+          "memory_reserve_mib": 2048,
+          "committed_memory_mib": 27648,
+          "memory_limit_mib": 56832
+        }
+      ]
+    },
+    "diagnostic_monotonic_ms": 3990221,
+    "taps": {
+      "pp-1000b124c8724cd78ec3e2d6f31fbd9b": true,
+      "pp-1036fe3e93564a049948c968e088cca3": true,
+      "pp-128e894cd15945f49c9b527db95b7094": true,
+      "pp-1bf9aff32b7e41c8ad0601a4f77f55d4": true,
+      "pp-2636ad192a2f4e4faee54b9a5c9ed133": true,
+      "pp-38ad9c67c4b64f0dae7b226bbdfa9809": true,
+      "pp-441f9c78200e419abeae3b619968b3c9": true,
+      "pp-4f2611f4fc6b418da220d30d6e4f525a": true,
+      "pp-62da1b446e95475688cfe37fe62276bc": true,
+      "pp-63c8436779334b6494e6a2ae92b0ffad": true,
+      "pp-94cd137c0e16402e980d9fadbf3b8dd9": true,
+      "pp-97fb38f8b7cb480b9f4dfd1b8d823ae3": true,
+      "pp-9f1594f86e984be4be58f68ce08f97fa": true,
+      "pp-c248b0cc4ccf45ef9ca3c584464b75c9": true,
+      "pp-ebed8a67817e4f94afdd4cbbbdef9d18": true,
+      "pp-fc6f8475d69445e09cca2297428fc107": true
+    },
+    "jails": {
+      "f25537e2-762c-46ed-94c2-2133f02d8ade": {
+        "network": {
+          "namespace": "pp-1000b124c8724cd78ec3e2d6f31fbd9b",
+          "host_dev": "ppv00e1000b124",
+          "tap": "tap0",
+          "table": "pp_1000b124c8724cd78ec3e2d6f31fbd9b",
+          "host_ip": "198.18.0.57",
+          "namespace_ip": "198.18.0.58"
+        },
+        "slot": 14,
+        "recorded_disk_limit": {
+          "bandwidth": {
+            "size": 6553600,
+            "one_time_burst": 0,
+            "refill_time": 100
+          }
+        }
+      },
+      "e3e981ad-87c7-42da-ba70-32c413dcbb92": {
+        "network": {
+          "namespace": "pp-97fb38f8b7cb480b9f4dfd1b8d823ae3",
+          "host_dev": "ppv00d97fb38f8",
+          "tap": "tap0",
+          "table": "pp_97fb38f8b7cb480b9f4dfd1b8d823ae3",
+          "host_ip": "198.18.0.53",
+          "namespace_ip": "198.18.0.54"
+        },
+        "slot": 13,
+        "recorded_disk_limit": {
+          "bandwidth": {
+            "size": 6553600,
+            "one_time_burst": 0,
+            "refill_time": 100
+          }
+        }
+      },
+      "9ac1f1ba-c035-49b0-a722-5aac77f2fee3": {
+        "network": {
+          "namespace": "pp-128e894cd15945f49c9b527db95b7094",
+          "host_dev": "ppv00c128e894c",
+          "tap": "tap0",
+          "table": "pp_128e894cd15945f49c9b527db95b7094",
+          "host_ip": "198.18.0.49",
+          "namespace_ip": "198.18.0.50"
+        },
+        "slot": 12,
+        "recorded_disk_limit": {
+          "bandwidth": {
+            "size": 6553600,
+            "one_time_burst": 0,
+            "refill_time": 100
+          }
+        }
+      },
+      "c9b47aca-47d5-49a6-b2ad-c8edc9164901": {
+        "network": {
+          "namespace": "pp-63c8436779334b6494e6a2ae92b0ffad",
+          "host_dev": "ppv00b63c84367",
+          "tap": "tap0",
+          "table": "pp_63c8436779334b6494e6a2ae92b0ffad",
+          "host_ip": "198.18.0.45",
+          "namespace_ip": "198.18.0.46"
+        },
+        "slot": 11,
+        "recorded_disk_limit": {
+          "bandwidth": {
+            "size": 6553600,
+            "one_time_burst": 0,
+            "refill_time": 100
+          }
+        }
+      },
+      "3336b5cb-5f21-403b-84e4-54f0d3955522": {
+        "network": {
+          "namespace": "pp-1036fe3e93564a049948c968e088cca3",
+          "host_dev": "ppv00a1036fe3e",
+          "tap": "tap0",
+          "table": "pp_1036fe3e93564a049948c968e088cca3",
+          "host_ip": "198.18.0.41",
+          "namespace_ip": "198.18.0.42"
+        },
+        "slot": 10,
+        "recorded_disk_limit": {
+          "bandwidth": {
+            "size": 6553600,
+            "one_time_burst": 0,
+            "refill_time": 100
+          }
+        }
+      },
+      "664976e4-439c-4d66-b774-925acd74c4cf": {
+        "network": {
+          "namespace": "pp-9f1594f86e984be4be58f68ce08f97fa",
+          "host_dev": "ppv0099f1594f8",
+          "tap": "tap0",
+          "table": "pp_9f1594f86e984be4be58f68ce08f97fa",
+          "host_ip": "198.18.0.37",
+          "namespace_ip": "198.18.0.38"
+        },
+        "slot": 9,
+        "recorded_disk_limit": {
+          "bandwidth": {
+            "size": 6553600,
+            "one_time_burst": 0,
+            "refill_time": 100
+          }
+        }
+      },
+      "71f4049f-d8ed-4d36-87fa-c7288914aa32": {
+        "network": {
+          "namespace": "pp-38ad9c67c4b64f0dae7b226bbdfa9809",
+          "host_dev": "ppv00838ad9c67",
+          "tap": "tap0",
+          "table": "pp_38ad9c67c4b64f0dae7b226bbdfa9809",
+          "host_ip": "198.18.0.33",
+          "namespace_ip": "198.18.0.34"
+        },
+        "slot": 8,
+        "recorded_disk_limit": {
+          "bandwidth": {
+            "size": 6553600,
+            "one_time_burst": 0,
+            "refill_time": 100
+          }
+        }
+      },
+      "adb55849-0d9b-4b13-929a-0af2efec31cc": {
+        "network": {
+          "namespace": "pp-4f2611f4fc6b418da220d30d6e4f525a",
+          "host_dev": "ppv0074f2611f4",
+          "tap": "tap0",
+          "table": "pp_4f2611f4fc6b418da220d30d6e4f525a",
+          "host_ip": "198.18.0.29",
+          "namespace_ip": "198.18.0.30"
+        },
+        "slot": 7,
+        "recorded_disk_limit": {
+          "bandwidth": {
+            "size": 6553600,
+            "one_time_burst": 0,
+            "refill_time": 100
+          }
+        }
+      },
+      "59635e36-dd54-4e5b-9030-e1b40db2d2af": {
+        "network": {
+          "namespace": "pp-2636ad192a2f4e4faee54b9a5c9ed133",
+          "host_dev": "ppv0062636ad19",
+          "tap": "tap0",
+          "table": "pp_2636ad192a2f4e4faee54b9a5c9ed133",
+          "host_ip": "198.18.0.25",
+          "namespace_ip": "198.18.0.26"
+        },
+        "slot": 6,
+        "recorded_disk_limit": {
+          "bandwidth": {
+            "size": 6553600,
+            "one_time_burst": 0,
+            "refill_time": 100
+          }
+        }
+      },
+      "4482c875-1612-4d86-bfdf-be68e8e36e9c": {
+        "network": {
+          "namespace": "pp-ebed8a67817e4f94afdd4cbbbdef9d18",
+          "host_dev": "ppv005ebed8a67",
+          "tap": "tap0",
+          "table": "pp_ebed8a67817e4f94afdd4cbbbdef9d18",
+          "host_ip": "198.18.0.21",
+          "namespace_ip": "198.18.0.22"
+        },
+        "slot": 5,
+        "recorded_disk_limit": {
+          "bandwidth": {
+            "size": 6553600,
+            "one_time_burst": 0,
+            "refill_time": 100
+          }
+        }
+      },
+      "83839ccc-98e4-443e-a12f-aabec58a63d5": {
+        "network": {
+          "namespace": "pp-441f9c78200e419abeae3b619968b3c9",
+          "host_dev": "ppv004441f9c78",
+          "tap": "tap0",
+          "table": "pp_441f9c78200e419abeae3b619968b3c9",
+          "host_ip": "198.18.0.17",
+          "namespace_ip": "198.18.0.18"
+        },
+        "slot": 4,
+        "recorded_disk_limit": {
+          "bandwidth": {
+            "size": 6553600,
+            "one_time_burst": 0,
+            "refill_time": 100
+          }
+        }
+      },
+      "91b3cccc-39f6-48bb-a718-0f31fa893c46": {
+        "network": {
+          "namespace": "pp-1bf9aff32b7e41c8ad0601a4f77f55d4",
+          "host_dev": "ppv0031bf9aff3",
+          "tap": "tap0",
+          "table": "pp_1bf9aff32b7e41c8ad0601a4f77f55d4",
+          "host_ip": "198.18.0.13",
+          "namespace_ip": "198.18.0.14"
+        },
+        "slot": 3,
+        "recorded_disk_limit": {
+          "bandwidth": {
+            "size": 6553600,
+            "one_time_burst": 0,
+            "refill_time": 100
+          }
+        }
+      },
+      "4b665e16-56bb-4cce-a989-b2532f9353d1": {
+        "network": {
+          "namespace": "pp-c248b0cc4ccf45ef9ca3c584464b75c9",
+          "host_dev": "ppv002c248b0cc",
+          "tap": "tap0",
+          "table": "pp_c248b0cc4ccf45ef9ca3c584464b75c9",
+          "host_ip": "198.18.0.9",
+          "namespace_ip": "198.18.0.10"
+        },
+        "slot": 2,
+        "recorded_disk_limit": {
+          "bandwidth": {
+            "size": 6553600,
+            "one_time_burst": 0,
+            "refill_time": 100
+          }
+        }
+      },
+      "fc6f8475-d694-45e0-9cca-2297428fc107": {
+        "network": {
+          "namespace": "pp-fc6f8475d69445e09cca2297428fc107",
+          "host_dev": "ppv000fc6f8475",
+          "tap": "tap0",
+          "table": "pp_fc6f8475d69445e09cca2297428fc107",
+          "host_ip": "198.18.0.1",
+          "namespace_ip": "198.18.0.2"
+        },
+        "slot": 0,
+        "recorded_disk_limit": {
+          "bandwidth": {
+            "size": 6553600,
+            "one_time_burst": 0,
+            "refill_time": 100
+          }
+        }
+      },
+      "94cd137c-0e16-402e-980d-9fadbf3b8dd9": {
+        "network": {
+          "namespace": "pp-94cd137c0e16402e980d9fadbf3b8dd9",
+          "host_dev": "ppv00f94cd137c",
+          "tap": "tap0",
+          "table": "pp_94cd137c0e16402e980d9fadbf3b8dd9",
+          "host_ip": "198.18.0.61",
+          "namespace_ip": "198.18.0.62"
+        },
+        "slot": 15,
+        "recorded_disk_limit": {
+          "bandwidth": {
+            "size": 6553600,
+            "one_time_burst": 0,
+            "refill_time": 100
+          }
+        }
+      },
+      "9a2d8bac-4bc0-4a31-bbbd-de7acd2931e1": {
+        "network": {
+          "namespace": "pp-62da1b446e95475688cfe37fe62276bc",
+          "host_dev": "ppv00162da1b44",
+          "tap": "tap0",
+          "table": "pp_62da1b446e95475688cfe37fe62276bc",
+          "host_ip": "198.18.0.5",
+          "namespace_ip": "198.18.0.6"
+        },
+        "slot": 1,
+        "recorded_disk_limit": {
+          "bandwidth": {
+            "size": 6553600,
+            "one_time_burst": 0,
+            "refill_time": 100
+          }
+        }
+      }
+    },
+    "cgroups": {
+      "c9b47aca-47d5-49a6-b2ad-c8edc9164901": [
+        {
+          "pid": 2852,
+          "fds": 50,
+          "rss_kib": {
+            "VmRSS": 7528,
+            "RssAnon": 804,
+            "RssFile": 6720
+          }
+        }
+      ],
+      "59635e36-dd54-4e5b-9030-e1b40db2d2af": [
+        {
+          "pid": 2872,
+          "fds": 50,
+          "rss_kib": {
+            "VmRSS": 7528,
+            "RssAnon": 804,
+            "RssFile": 6720
+          }
+        }
+      ],
+      "83839ccc-98e4-443e-a12f-aabec58a63d5": [
+        {
+          "pid": 2880,
+          "fds": 50,
+          "rss_kib": {
+            "VmRSS": 7528,
+            "RssAnon": 804,
+            "RssFile": 6720
+          }
+        }
+      ],
+      "e3e981ad-87c7-42da-ba70-32c413dcbb92": [
+        {
+          "pid": 2844,
+          "fds": 50,
+          "rss_kib": {
+            "VmRSS": 7520,
+            "RssAnon": 796,
+            "RssFile": 6720
+          }
+        }
+      ],
+      "9a2d8bac-4bc0-4a31-bbbd-de7acd2931e1": [
+        {
+          "pid": 10567,
+          "fds": 50,
+          "rss_kib": {
+            "VmRSS": 7512,
+            "RssAnon": 788,
+            "RssFile": 6720
+          }
+        }
+      ],
+      "f25537e2-762c-46ed-94c2-2133f02d8ade": [
+        {
+          "pid": 2840,
+          "fds": 50,
+          "rss_kib": {
+            "VmRSS": 7520,
+            "RssAnon": 796,
+            "RssFile": 6720
+          }
+        }
+      ],
+      "4482c875-1612-4d86-bfdf-be68e8e36e9c": [
+        {
+          "pid": 2876,
+          "fds": 50,
+          "rss_kib": {
+            "VmRSS": 7524,
+            "RssAnon": 800,
+            "RssFile": 6720
+          }
+        }
+      ],
+      "94cd137c-0e16-402e-980d-9fadbf3b8dd9": [
+        {
+          "pid": 10559,
+          "fds": 50,
+          "rss_kib": {
+            "VmRSS": 7508,
+            "RssAnon": 784,
+            "RssFile": 6720
+          }
+        }
+      ],
+      "adb55849-0d9b-4b13-929a-0af2efec31cc": [
+        {
+          "pid": 2868,
+          "fds": 50,
+          "rss_kib": {
+            "VmRSS": 7524,
+            "RssAnon": 800,
+            "RssFile": 6720
+          }
+        }
+      ],
+      "9ac1f1ba-c035-49b0-a722-5aac77f2fee3": [
+        {
+          "pid": 2848,
+          "fds": 50,
+          "rss_kib": {
+            "VmRSS": 7512,
+            "RssAnon": 788,
+            "RssFile": 6720
+          }
+        }
+      ],
+      "91b3cccc-39f6-48bb-a718-0f31fa893c46": [
+        {
+          "pid": 2884,
+          "fds": 50,
+          "rss_kib": {
+            "VmRSS": 7520,
+            "RssAnon": 796,
+            "RssFile": 6720
+          }
+        }
+      ],
+      "4b665e16-56bb-4cce-a989-b2532f9353d1": [
+        {
+          "pid": 8269,
+          "fds": 50,
+          "rss_kib": {
+            "VmRSS": 7524,
+            "RssAnon": 800,
+            "RssFile": 6720
+          }
+        }
+      ],
+      "664976e4-439c-4d66-b774-925acd74c4cf": [
+        {
+          "pid": 2860,
+          "fds": 50,
+          "rss_kib": {
+            "VmRSS": 7528,
+            "RssAnon": 804,
+            "RssFile": 6720
+          }
+        }
+      ],
+      "71f4049f-d8ed-4d36-87fa-c7288914aa32": [
+        {
+          "pid": 2864,
+          "fds": 50,
+          "rss_kib": {
+            "VmRSS": 7524,
+            "RssAnon": 800,
+            "RssFile": 6720
+          }
+        }
+      ],
+      "3336b5cb-5f21-403b-84e4-54f0d3955522": [
+        {
+          "pid": 2856,
+          "fds": 50,
+          "rss_kib": {
+            "VmRSS": 7520,
+            "RssAnon": 796,
+            "RssFile": 6720
+          }
+        }
+      ],
+      "fc6f8475-d694-45e0-9cca-2297428fc107": [
+        {
+          "pid": 8858,
+          "fds": 50,
+          "rss_kib": {
+            "VmRSS": 7520,
+            "RssAnon": 796,
+            "RssFile": 6720
+          }
+        }
+      ]
+    },
+    "netns": [
+      "pp-1000b124c8724cd78ec3e2d6f31fbd9b",
+      "pp-1036fe3e93564a049948c968e088cca3",
+      "pp-128e894cd15945f49c9b527db95b7094",
+      "pp-1bf9aff32b7e41c8ad0601a4f77f55d4",
+      "pp-2636ad192a2f4e4faee54b9a5c9ed133",
+      "pp-38ad9c67c4b64f0dae7b226bbdfa9809",
+      "pp-441f9c78200e419abeae3b619968b3c9",
+      "pp-4f2611f4fc6b418da220d30d6e4f525a",
+      "pp-62da1b446e95475688cfe37fe62276bc",
+      "pp-63c8436779334b6494e6a2ae92b0ffad",
+      "pp-94cd137c0e16402e980d9fadbf3b8dd9",
+      "pp-97fb38f8b7cb480b9f4dfd1b8d823ae3",
+      "pp-9f1594f86e984be4be58f68ce08f97fa",
+      "pp-c248b0cc4ccf45ef9ca3c584464b75c9",
+      "pp-ebed8a67817e4f94afdd4cbbbdef9d18",
+      "pp-fc6f8475d69445e09cca2297428fc107"
+    ],
+    "host_veths": [
+      "ppv000fc6f8475",
+      "ppv00162da1b44",
+      "ppv002c248b0cc",
+      "ppv0031bf9aff3",
+      "ppv004441f9c78",
+      "ppv005ebed8a67",
+      "ppv0062636ad19",
+      "ppv0074f2611f4",
+      "ppv00838ad9c67",
+      "ppv0099f1594f8",
+      "ppv00a1036fe3e",
+      "ppv00b63c84367",
+      "ppv00c128e894c",
+      "ppv00d97fb38f8",
+      "ppv00e1000b124",
+      "ppv00f94cd137c"
+    ],
+    "mounts": [
+      [
+        2840,
+        "/jails/firecracker/f25537e2-762c-46ed-94c2-2133f02d8ade/root",
+        "/"
+      ],
+      [
+        2844,
+        "/jails/firecracker/e3e981ad-87c7-42da-ba70-32c413dcbb92/root",
+        "/"
+      ],
+      [
+        2848,
+        "/jails/firecracker/9ac1f1ba-c035-49b0-a722-5aac77f2fee3/root",
+        "/"
+      ],
+      [
+        2852,
+        "/jails/firecracker/c9b47aca-47d5-49a6-b2ad-c8edc9164901/root",
+        "/"
+      ],
+      [
+        2856,
+        "/jails/firecracker/3336b5cb-5f21-403b-84e4-54f0d3955522/root",
+        "/"
+      ],
+      [
+        2860,
+        "/jails/firecracker/664976e4-439c-4d66-b774-925acd74c4cf/root",
+        "/"
+      ],
+      [
+        2864,
+        "/jails/firecracker/71f4049f-d8ed-4d36-87fa-c7288914aa32/root",
+        "/"
+      ],
+      [
+        2868,
+        "/jails/firecracker/adb55849-0d9b-4b13-929a-0af2efec31cc/root",
+        "/"
+      ],
+      [
+        2872,
+        "/jails/firecracker/59635e36-dd54-4e5b-9030-e1b40db2d2af/root",
+        "/"
+      ],
+      [
+        2876,
+        "/jails/firecracker/4482c875-1612-4d86-bfdf-be68e8e36e9c/root",
+        "/"
+      ],
+      [
+        2880,
+        "/jails/firecracker/83839ccc-98e4-443e-a12f-aabec58a63d5/root",
+        "/"
+      ],
+      [
+        2884,
+        "/jails/firecracker/91b3cccc-39f6-48bb-a718-0f31fa893c46/root",
+        "/"
+      ],
+      [
+        8269,
+        "/jails/firecracker/4b665e16-56bb-4cce-a989-b2532f9353d1/root",
+        "/"
+      ],
+      [
+        8858,
+        "/jails/firecracker/fc6f8475-d694-45e0-9cca-2297428fc107/root",
+        "/"
+      ],
+      [
+        10559,
+        "/jails/firecracker/94cd137c-0e16-402e-980d-9fadbf3b8dd9/root",
+        "/"
+      ],
+      [
+        10567,
+        "/jails/firecracker/9a2d8bac-4bc0-4a31-bbbd-de7acd2931e1/root",
+        "/"
+      ]
+    ]
+  },
+  "pairing": "e06f1289-523e-4616-a911-48cc60a12c7d",
+  "roles": [
+    [
+      "ci"
+    ],
+    [
+      "agent",
+      "parked"
+    ]
+  ],
+  "started_unix_ms": 1796740147959,
+  "faults": [
+    {
+      "index": 1,
+      "name": "kill-server",
+      "at": 900,
+      "hold": 20,
+      "start": 1796741047960,
+      "elapsed_start_ms": 900001.334483,
+      "before": [
+        "bd8949c7-5e40-4057-8615-41f8e9f7b2e3",
+        "521de62f-60c9-4b5b-a548-701bd6dbb7af"
+      ],
+      "status": "pass",
+      "checks": [
+        {
+          "name": "fault applied",
+          "passed": true,
+          "evidence": {
+            "service": "paperplanes-server",
+            "old_pid": 3089
+          }
+        },
+        {
+          "name": "service process replaced",
+          "passed": true,
+          "evidence": {
+            "pid": 33589,
+            "fds": 19,
+            "rss_kib": {
+              "VmRSS": 10248,
+              "RssAnon": 2016,
+              "RssFile": 8232
+            }
+          }
+        },
+        {
+          "name": "three fresh create and exec round trips",
+          "passed": true,
+          "evidence": {
+            "status": "recovered",
+            "round_trip_ms": 9063
+          }
+        },
+        {
+          "name": "surviving sentinels preserved",
+          "passed": true,
+          "evidence": [
+            "bd8949c7-5e40-4057-8615-41f8e9f7b2e3"
+          ]
+        },
+        {
+          "name": "no fault resource leaks",
+          "passed": true,
+          "evidence": []
+        },
+        {
+          "name": "launch disk credit balance",
+          "passed": true,
+          "evidence": {
+            "ok": true,
+            "current": {
+              "available_mib": 631,
+              "capacity_mib": 12288,
+              "granted_mib": 234847,
+              "refill_mib_per_second": 125
+            },
+            "lower_mib": 630.875,
+            "upper_mib": 630.875,
+            "granted_mib": 4899
+          }
+        },
+        {
+          "name": "SQLite quick_check",
+          "passed": true,
+          "evidence": [
+            "ok"
+          ]
+        }
+      ],
+      "injection": {
+        "service": "paperplanes-server",
+        "old_pid": 3089
+      },
+      "recovery": {
+        "status": "recovered",
+        "round_trip_ms": 9063
+      },
+      "recovery_ms": 9063,
+      "probes_during": {
+        "create_attempts": 10,
+        "capacity_rejections": 0,
+        "capacity_by_scope": {},
+        "verified_round_trips": 4
+      },
+      "leaks": [],
+      "probes": {
+        "create_attempts": 10,
+        "capacity_rejections": 0,
+        "capacity_by_scope": {},
+        "verified_round_trips": 4
+      },
+      "end": 1796741087474,
+      "elapsed_end_ms": 939515.137428
+    },
+    {
+      "index": 2,
+      "name": "restart-server",
+      "at": 1800,
+      "hold": 20,
+      "start": 1796741947959,
+      "elapsed_start_ms": 1800000.43821,
+      "before": [
+        "bd8949c7-5e40-4057-8615-41f8e9f7b2e3",
+        "f1a24c2e-8371-421c-baa1-e04b2765b877"
+      ],
+      "status": "pass",
+      "checks": [
+        {
+          "name": "fault applied",
+          "passed": true,
+          "evidence": {
+            "service": "paperplanes-server",
+            "old_pid": 33589
+          }
+        },
+        {
+          "name": "service process replaced",
+          "passed": true,
+          "evidence": {
+            "pid": 56527,
+            "fds": 21,
+            "rss_kib": {
+              "VmRSS": 10692,
+              "RssAnon": 2396,
+              "RssFile": 8296
+            }
+          }
+        },
+        {
+          "name": "three fresh create and exec round trips",
+          "passed": true,
+          "evidence": {
+            "status": "recovered",
+            "round_trip_ms": 9068
+          }
+        },
+        {
+          "name": "surviving sentinels preserved",
+          "passed": true,
+          "evidence": [
+            "bd8949c7-5e40-4057-8615-41f8e9f7b2e3"
+          ]
+        },
+        {
+          "name": "no fault resource leaks",
+          "passed": true,
+          "evidence": []
+        },
+        {
+          "name": "launch disk credit balance",
+          "passed": true,
+          "evidence": {
+            "ok": true,
+            "current": {
+              "available_mib": 144,
+              "capacity_mib": 12288,
+              "granted_mib": 347836,
+              "refill_mib_per_second": 125
+            },
+            "lower_mib": 144.25,
+            "upper_mib": 144.25,
+            "granted_mib": 5698
+          }
+        },
+        {
+          "name": "SQLite quick_check",
+          "passed": true,
+          "evidence": [
+            "ok"
+          ]
+        }
+      ],
+      "injection": {
+        "service": "paperplanes-server",
+        "old_pid": 33589
+      },
+      "recovery": {
+        "status": "recovered",
+        "round_trip_ms": 9068
+      },
+      "recovery_ms": 9068,
+      "probes_during": {
+        "create_attempts": 10,
+        "capacity_rejections": 0,
+        "capacity_by_scope": {},
+        "verified_round_trips": 8
+      },
+      "leaks": [],
+      "probes": {
+        "create_attempts": 10,
+        "capacity_rejections": 0,
+        "capacity_by_scope": {},
+        "verified_round_trips": 8
+      },
+      "end": 1796741987483,
+      "elapsed_end_ms": 1839524.20725
+    },
+    {
+      "index": 3,
+      "name": "restart-pilot",
+      "at": 2700,
+      "hold": 75,
+      "start": 1796742847959,
+      "elapsed_start_ms": 2700000.194195,
+      "before": [
+        "bd8949c7-5e40-4057-8615-41f8e9f7b2e3",
+        "ac20c84f-32c7-4487-910a-b99fe0e58935"
+      ],
+      "status": "pass",
+      "checks": [
+        {
+          "name": "fault applied",
+          "passed": true,
+          "evidence": {
+            "active_from_ms": 1796742848282,
+            "active_to_ms": 1796742923282,
+            "control_plane_disconnected": true,
+            "control_plane_reconnected": true,
+            "old_pid": 1173,
+            "new_pid": 86070
+          }
+        },
+        {
+          "name": "three fresh create and exec round trips",
+          "passed": true,
+          "evidence": {
+            "status": "recovered",
+            "round_trip_ms": 2718
+          }
+        },
+        {
+          "name": "controller connection loss confirmed",
+          "passed": true
+        },
+        {
+          "name": "controller connection restored",
+          "passed": true
+        },
+        {
+          "name": "Pilot service process replaced",
+          "passed": true,
+          "evidence": {
+            "active_from_ms": 1796742848282,
+            "active_to_ms": 1796742923282,
+            "control_plane_disconnected": true,
+            "control_plane_reconnected": true,
+            "old_pid": 1173,
+            "new_pid": 86070
+          }
+        },
+        {
+          "name": "existing agent sandboxes served while controller was unreachable",
+          "passed": true,
+          "evidence": {
+            "attempts": 3,
+            "success": 3,
+            "failed": 0,
+            "success_rate": 1,
+            "sentinels": 1,
+            "verified_sentinels": 1
+          }
+        },
+        {
+          "name": "surviving sentinels preserved",
+          "passed": true,
+          "evidence": [
+            "bd8949c7-5e40-4057-8615-41f8e9f7b2e3"
+          ]
+        },
+        {
+          "name": "no fault resource leaks",
+          "passed": true,
+          "evidence": []
+        },
+        {
+          "name": "launch disk credit balance",
+          "passed": true,
+          "evidence": {
+            "ok": true,
+            "current": {
+              "available_mib": 248,
+              "capacity_mib": 12288,
+              "granted_mib": 468852,
+              "refill_mib_per_second": 125
+            },
+            "lower_mib": 0,
+            "upper_mib": 248,
+            "granted_mib": 14885
+          }
+        },
+        {
+          "name": "SQLite quick_check",
+          "passed": true,
+          "evidence": [
+            "ok"
+          ]
+        }
+      ],
+      "injection": {
+        "active_from_ms": 1796742848282,
+        "active_to_ms": 1796742923282,
+        "control_plane_disconnected": true,
+        "control_plane_reconnected": true,
+        "old_pid": 1173,
+        "new_pid": 86070
+      },
+      "recovery": {
+        "status": "recovered",
+        "round_trip_ms": 2718
+      },
+      "recovery_ms": 2718,
+      "probes_during": {
+        "create_attempts": 75,
+        "capacity_rejections": 0,
+        "capacity_by_scope": {},
+        "verified_round_trips": 75
+      },
+      "offline_sli": {
+        "attempts": 3,
+        "success": 3,
+        "failed": 0,
+        "success_rate": 1,
+        "sentinels": 1,
+        "verified_sentinels": 1
+      },
+      "leaks": [],
+      "probes": {
+        "create_attempts": 79,
+        "capacity_rejections": 0,
+        "capacity_by_scope": {},
+        "verified_round_trips": 79
+      },
+      "end": 1796742956446,
+      "elapsed_end_ms": 2808486.7377890004
+    },
+    {
+      "index": 4,
+      "name": "pilot-loss",
+      "at": 3600,
+      "hold": 75,
+      "start": 1796743747960,
+      "elapsed_start_ms": 3600001.542806,
+      "before": [
+        "bd8949c7-5e40-4057-8615-41f8e9f7b2e3",
+        "578b55c8-63af-4f69-83b4-973c28e3971b"
+      ],
+      "status": "pass",
+      "checks": [
+        {
+          "name": "fault applied",
+          "passed": true,
+          "evidence": {
+            "applied": true,
+            "active_from_ms": 1796743748330,
+            "active_to_ms": 1796743825003,
+            "control_plane_disconnected": true,
+            "control_plane_reconnected": true,
+            "method": "paused the isolated mTLS v0 gateway on the runner"
+          }
+        },
+        {
+          "name": "three fresh create and exec round trips",
+          "passed": true,
+          "evidence": {
+            "status": "recovered",
+            "round_trip_ms": 2989
+          }
+        },
+        {
+          "name": "controller connection loss confirmed",
+          "passed": true
+        },
+        {
+          "name": "controller connection restored",
+          "passed": true
+        },
+        {
+          "name": "existing agent sandboxes served while controller was unreachable",
+          "passed": true,
+          "evidence": {
+            "attempts": 6,
+            "success": 6,
+            "failed": 0,
+            "success_rate": 1,
+            "sentinels": 1,
+            "verified_sentinels": 1
+          }
+        },
+        {
+          "name": "local data plane available during injected interval",
+          "passed": true,
+          "evidence": {
+            "create_attempts": 77,
+            "capacity_rejections": 0,
+            "capacity_by_scope": {},
+            "verified_round_trips": 77,
+            "ok": true
+          }
+        },
+        {
+          "name": "surviving sentinels preserved",
+          "passed": true,
+          "evidence": [
+            "bd8949c7-5e40-4057-8615-41f8e9f7b2e3"
+          ]
+        },
+        {
+          "name": "no fault resource leaks",
+          "passed": true,
+          "evidence": []
+        },
+        {
+          "name": "launch disk credit balance",
+          "passed": true,
+          "evidence": {
+            "ok": true,
+            "current": {
+              "available_mib": 472,
+              "capacity_mib": 12288,
+              "granted_mib": 581853,
+              "refill_mib_per_second": 125
+            },
+            "lower_mib": 0,
+            "upper_mib": 472.375,
+            "granted_mib": 14877
+          }
+        },
+        {
+          "name": "SQLite quick_check",
+          "passed": true,
+          "evidence": [
+            "ok"
+          ]
+        }
+      ],
+      "injection": {
+        "applied": true,
+        "active_from_ms": 1796743748330,
+        "active_to_ms": 1796743825003,
+        "control_plane_disconnected": true,
+        "control_plane_reconnected": true,
+        "method": "paused the isolated mTLS v0 gateway on the runner"
+      },
+      "recovery": {
+        "status": "recovered",
+        "round_trip_ms": 2989
+      },
+      "recovery_ms": 0,
+      "probes_during": {
+        "create_attempts": 77,
+        "capacity_rejections": 0,
+        "capacity_by_scope": {},
+        "verified_round_trips": 77
+      },
+      "offline_sli": {
+        "attempts": 6,
+        "success": 6,
+        "failed": 0,
+        "success_rate": 1,
+        "sentinels": 1,
+        "verified_sentinels": 1
+      },
+      "leaks": [],
+      "probes": {
+        "create_attempts": 84,
+        "capacity_rejections": 0,
+        "capacity_by_scope": {},
+        "verified_round_trips": 84
+      },
+      "end": 1796743862247,
+      "elapsed_end_ms": 3714288.1930670002
+    },
+    {
+      "index": 5,
+      "name": "kill-vmm",
+      "at": 5400,
+      "hold": 20,
+      "start": 1796745547960,
+      "elapsed_start_ms": 5400000.942629,
+      "before": [
+        "bd8949c7-5e40-4057-8615-41f8e9f7b2e3"
+      ],
+      "status": "pass",
+      "checks": [
+        {
+          "name": "fault applied",
+          "passed": true,
+          "evidence": {
+            "victim": "bd8949c7-5e40-4057-8615-41f8e9f7b2e3",
+            "instance_id": "73c7965e-8ecd-48c0-b062-557068c87879",
+            "pid": 10791
+          }
+        },
+        {
+          "name": "three fresh create and exec round trips",
+          "passed": true,
+          "evidence": {
+            "status": "recovered",
+            "round_trip_ms": 3068
+          }
+        },
+        {
+          "name": "selected VMM gone",
+          "passed": true,
+          "evidence": "bd8949c7-5e40-4057-8615-41f8e9f7b2e3"
+        },
+        {
+          "name": "surviving sentinels preserved",
+          "passed": true,
+          "evidence": []
+        },
+        {
+          "name": "no fault resource leaks",
+          "passed": true,
+          "evidence": []
+        },
+        {
+          "name": "launch disk credit balance",
+          "passed": true,
+          "evidence": {
+            "ok": true,
+            "current": {
+              "available_mib": 738,
+              "capacity_mib": 12288,
+              "granted_mib": 796491,
+              "refill_mib_per_second": 125
+            },
+            "lower_mib": 738.25,
+            "upper_mib": 738.25,
+            "granted_mib": 4564
+          }
+        },
+        {
+          "name": "SQLite quick_check",
+          "passed": true,
+          "evidence": [
+            "ok"
+          ]
+        }
+      ],
+      "injection": {
+        "victim": "bd8949c7-5e40-4057-8615-41f8e9f7b2e3",
+        "instance_id": "73c7965e-8ecd-48c0-b062-557068c87879",
+        "pid": 10791
+      },
+      "recovery": {
+        "status": "recovered",
+        "round_trip_ms": 3068
+      },
+      "recovery_ms": 3068,
+      "probes_during": {
+        "create_attempts": 4,
+        "capacity_rejections": 0,
+        "capacity_by_scope": {},
+        "verified_round_trips": 4
+      },
+      "leaks": [],
+      "probes": {
+        "create_attempts": 4,
+        "capacity_rejections": 0,
+        "capacity_by_scope": {},
+        "verified_round_trips": 4
+      },
+      "end": 1796745581476,
+      "elapsed_end_ms": 5433517.511735
+    },
+    {
+      "index": 6,
+      "name": "kill-node",
+      "at": 7200,
+      "hold": 20,
+      "start": 1796747347960,
+      "elapsed_start_ms": 7200001.370203,
+      "before": [
+        "a791c9df-aea7-4793-b511-7b264d5bb432"
+      ],
+      "status": "pass",
+      "checks": [
+        {
+          "name": "fault applied",
+          "passed": true,
+          "evidence": {
+            "service": "paperplanes-node",
+            "old_pid": 1172
+          }
+        },
+        {
+          "name": "service process replaced",
+          "passed": true,
+          "evidence": {
+            "pid": 205350,
+            "fds": 28,
+            "rss_kib": {
+              "VmRSS": 8324,
+              "RssAnon": 1788,
+              "RssFile": 6536
+            }
+          }
+        },
+        {
+          "name": "three fresh create and exec round trips",
+          "passed": true,
+          "evidence": {
+            "status": "recovered",
+            "round_trip_ms": 27832
+          }
+        },
+        {
+          "name": "pre-fault sandbox VMMs gone",
+          "passed": true
+        },
+        {
+          "name": "warm pool repopulated",
+          "passed": true
+        },
+        {
+          "name": "no fault resource leaks",
+          "passed": true,
+          "evidence": []
+        },
+        {
+          "name": "launch disk credit balance",
+          "passed": true,
+          "evidence": {
+            "ok": true,
+            "restarted": true,
+            "current": {
+              "available_mib": 1123,
+              "capacity_mib": 12288,
+              "granted_mib": 15687,
+              "refill_mib_per_second": 125
+            }
+          }
+        },
+        {
+          "name": "SQLite quick_check",
+          "passed": true,
+          "evidence": [
+            "ok"
+          ]
+        }
+      ],
+      "injection": {
+        "service": "paperplanes-node",
+        "old_pid": 1172
+      },
+      "recovery": {
+        "status": "recovered",
+        "round_trip_ms": 27832
+      },
+      "recovery_ms": 27832,
+      "probes_during": {
+        "create_attempts": 5,
+        "capacity_rejections": 0,
+        "capacity_by_scope": {},
+        "verified_round_trips": 5
+      },
+      "leaks": [],
+      "probes": {
+        "create_attempts": 5,
+        "capacity_rejections": 0,
+        "capacity_by_scope": {},
+        "verified_round_trips": 5
+      },
+      "end": 1796747406265,
+      "elapsed_end_ms": 7258306.150448999
+    },
+    {
+      "index": 7,
+      "name": "restart-node",
+      "at": 9000,
+      "hold": 20,
+      "start": 1796749147959,
+      "elapsed_start_ms": 9000000.441746,
+      "before": [
+        "dcea38a2-c7b0-402e-b003-4ab46d3c1f47",
+        "96a6109d-aca7-445d-b8ae-fb8c9a2c6d6b"
+      ],
+      "status": "pass",
+      "checks": [
+        {
+          "name": "fault applied",
+          "passed": true,
+          "evidence": {
+            "service": "paperplanes-node",
+            "old_pid": 205350
+          }
+        },
+        {
+          "name": "service process replaced",
+          "passed": true,
+          "evidence": {
+            "pid": 251970,
+            "fds": 30,
+            "rss_kib": {
+              "VmRSS": 8176,
+              "RssAnon": 1640,
+              "RssFile": 6536
+            }
+          }
+        },
+        {
+          "name": "three fresh create and exec round trips",
+          "passed": true,
+          "evidence": {
+            "status": "recovered",
+            "round_trip_ms": 26685
+          }
+        },
+        {
+          "name": "pre-fault sandbox VMMs gone",
+          "passed": true
+        },
+        {
+          "name": "warm pool repopulated",
+          "passed": true
+        },
+        {
+          "name": "no fault resource leaks",
+          "passed": true,
+          "evidence": []
+        },
+        {
+          "name": "launch disk credit balance",
+          "passed": true,
+          "evidence": {
+            "ok": true,
+            "restarted": true,
+            "current": {
+              "available_mib": 1019,
+              "capacity_mib": 12288,
+              "granted_mib": 15738,
+              "refill_mib_per_second": 125
+            }
+          }
+        },
+        {
+          "name": "SQLite quick_check",
+          "passed": true,
+          "evidence": [
+            "ok"
+          ]
+        }
+      ],
+      "injection": {
+        "service": "paperplanes-node",
+        "old_pid": 205350
+      },
+      "recovery": {
+        "status": "recovered",
+        "round_trip_ms": 26685
+      },
+      "recovery_ms": 26685,
+      "probes_during": {
+        "create_attempts": 5,
+        "capacity_rejections": 0,
+        "capacity_by_scope": {},
+        "verified_round_trips": 5
+      },
+      "leaks": [],
+      "probes": {
+        "create_attempts": 5,
+        "capacity_rejections": 0,
+        "capacity_by_scope": {},
+        "verified_round_trips": 5
+      },
+      "end": 1796749205183,
+      "elapsed_end_ms": 9057223.995283
+    },
+    {
+      "index": 8,
+      "name": "reboot",
+      "at": 10800,
+      "hold": 20,
+      "start": 1796750947959,
+      "elapsed_start_ms": 10800000.484559001,
+      "before": [
+        "3a9be7a9-4c9c-474c-b4c6-c68e69f2f8b4",
+        "fbb351b8-d48c-407a-9e2d-a5954b608dab"
+      ],
+      "status": "fail",
+      "checks": [
+        {
+          "name": "fault applied",
+          "passed": true,
+          "evidence": {
+            "old_boot_id": "d3407428-6ffa-4662-85d7-2b8fa9e14414",
+            "reset_scheduled_unix_ms": 1796750950264
+          }
+        },
+        {
+          "name": "three fresh create and exec round trips",
+          "passed": false,
+          "evidence": {
+            "status": "unobserved",
+            "round_trip_ms": null,
+            "reason": "no eligible probes"
+          }
+        },
+        {
+          "name": "host boot ID changed",
+          "passed": true
+        },
+        {
+          "name": "pre-fault sandbox VMMs gone",
+          "passed": true
+        },
+        {
+          "name": "warm pool repopulated",
+          "passed": true
+        },
+        {
+          "name": "no fault resource leaks",
+          "passed": true,
+          "evidence": []
+        },
+        {
+          "name": "launch disk credit balance",
+          "passed": true,
+          "evidence": {
+            "ok": true,
+            "restarted": true,
+            "current": {
+              "available_mib": 815,
+              "capacity_mib": 12288,
+              "granted_mib": 15960,
+              "refill_mib_per_second": 125
+            }
+          }
+        },
+        {
+          "name": "SQLite quick_check",
+          "passed": true,
+          "evidence": [
+            "ok"
+          ]
+        }
+      ],
+      "injection": {
+        "old_boot_id": "d3407428-6ffa-4662-85d7-2b8fa9e14414",
+        "reset_scheduled_unix_ms": 1796750950264
+      },
+      "recovery": {
+        "status": "unobserved",
+        "round_trip_ms": null,
+        "reason": "no eligible probes"
+      },
+      "extended_observation": {
+        "status": "recovered",
+        "round_trip_ms": 851050
+      },
+      "recovery_ms": null,
+      "probes_during": {
+        "create_attempts": 834,
+        "capacity_rejections": 0,
+        "capacity_by_scope": {},
+        "verified_round_trips": 6
+      },
+      "leaks": [],
+      "probes": {
+        "create_attempts": 834,
+        "capacity_rejections": 0,
+        "capacity_by_scope": {},
+        "verified_round_trips": 6
+      },
+      "end": 1796751831885,
+      "elapsed_end_ms": 11683925.647917
+    },
+    {
+      "index": 9,
+      "name": "near-full-sandboxes",
+      "at": 14400,
+      "hold": 75,
+      "start": 1796754547960,
+      "elapsed_start_ms": 14400001.137571001,
+      "before": [
+        "d120b83a-1cc9-41ff-94bf-469c0b76c340"
+      ],
+      "status": "fail",
+      "checks": [
+        {
+          "name": "fault applied",
+          "passed": true,
+          "evidence": {
+            "active_from_ms": 1796754548271,
+            "active_to_ms": 1796754623271,
+            "available_bytes": 67104768,
+            "nearly_full": true
+          }
+        },
+        {
+          "name": "three fresh create and exec round trips",
+          "passed": true,
+          "evidence": {
+            "status": "recovered",
+            "round_trip_ms": 2748
+          }
+        },
+        {
+          "name": "create behavior during confirmed storage fault",
+          "passed": false,
+          "evidence": {
+            "ok": false,
+            "attempts": 118,
+            "committed": 13,
+            "rejected": 105
+          }
+        },
+        {
+          "name": "existing guest exec during storage fault",
+          "passed": true
+        },
+        {
+          "name": "storage impairment confirmed",
+          "passed": true
+        },
+        {
+          "name": "surviving sentinels preserved",
+          "passed": true,
+          "evidence": [
+            "d120b83a-1cc9-41ff-94bf-469c0b76c340"
+          ]
+        },
+        {
+          "name": "no fault resource leaks",
+          "passed": true,
+          "evidence": []
+        },
+        {
+          "name": "launch disk credit balance",
+          "passed": true,
+          "evidence": {
+            "ok": true,
+            "current": {
+              "available_mib": 11,
+              "capacity_mib": 12288,
+              "granted_mib": 369836,
+              "refill_mib_per_second": 125
+            },
+            "lower_mib": 0,
+            "upper_mib": 11.375,
+            "granted_mib": 14681
+          }
+        },
+        {
+          "name": "SQLite quick_check",
+          "passed": true,
+          "evidence": [
+            "ok"
+          ]
+        }
+      ],
+      "injection": {
+        "active_from_ms": 1796754548271,
+        "active_to_ms": 1796754623271,
+        "available_bytes": 67104768,
+        "nearly_full": true
+      },
+      "recovery": {
+        "status": "recovered",
+        "round_trip_ms": 2748
+      },
+      "recovery_ms": 2748,
+      "probes_during": {
+        "create_attempts": 75,
+        "capacity_rejections": 70,
+        "capacity_by_scope": {
+          "host": 70
+        },
+        "verified_round_trips": 5
+      },
+      "leaks": [],
+      "probes": {
+        "create_attempts": 79,
+        "capacity_rejections": 70,
+        "capacity_by_scope": {
+          "host": 70
+        },
+        "verified_round_trips": 9
+      },
+      "end": 1796754656460,
+      "elapsed_end_ms": 14508500.676227001
+    },
+    {
+      "index": 10,
+      "name": "full-sandboxes",
+      "at": 16200,
+      "hold": 75,
+      "start": 1796756347960,
+      "elapsed_start_ms": 16200001.114521,
+      "before": [
+        "d120b83a-1cc9-41ff-94bf-469c0b76c340",
+        "19246e85-a1b3-4606-a06a-fb4ff25a1a18"
+      ],
+      "status": "pass",
+      "checks": [
+        {
+          "name": "fault applied",
+          "passed": true,
+          "evidence": {
+            "active_from_ms": 1796756348268,
+            "active_to_ms": 1796756423268,
+            "available_bytes": 16384,
+            "enospc": true
+          }
+        },
+        {
+          "name": "three fresh create and exec round trips",
+          "passed": true,
+          "evidence": {
+            "status": "recovered",
+            "round_trip_ms": 2734
+          }
+        },
+        {
+          "name": "create behavior during confirmed storage fault",
+          "passed": true,
+          "evidence": {
+            "ok": true,
+            "attempts": 112,
+            "committed": 13,
+            "rejected": 99
+          }
+        },
+        {
+          "name": "existing guest exec during storage fault",
+          "passed": true
+        },
+        {
+          "name": "storage impairment confirmed",
+          "passed": true
+        },
+        {
+          "name": "surviving sentinels preserved",
+          "passed": true,
+          "evidence": [
+            "d120b83a-1cc9-41ff-94bf-469c0b76c340"
+          ]
+        },
+        {
+          "name": "no fault resource leaks",
+          "passed": true,
+          "evidence": []
+        },
+        {
+          "name": "launch disk credit balance",
+          "passed": true,
+          "evidence": {
+            "ok": true,
+            "current": {
+              "available_mib": 53,
+              "capacity_mib": 12288,
+              "granted_mib": 594792,
+              "refill_mib_per_second": 125
+            },
+            "lower_mib": 0,
+            "upper_mib": 53.375,
+            "granted_mib": 14827
+          }
+        },
+        {
+          "name": "SQLite quick_check",
+          "passed": true,
+          "evidence": [
+            "ok"
+          ]
+        }
+      ],
+      "injection": {
+        "active_from_ms": 1796756348268,
+        "active_to_ms": 1796756423268,
+        "available_bytes": 16384,
+        "enospc": true
+      },
+      "recovery": {
+        "status": "recovered",
+        "round_trip_ms": 2734
+      },
+      "recovery_ms": 2734,
+      "probes_during": {
+        "create_attempts": 75,
+        "capacity_rejections": 66,
+        "capacity_by_scope": {
+          "host": 66
+        },
+        "verified_round_trips": 9
+      },
+      "leaks": [],
+      "probes": {
+        "create_attempts": 79,
+        "capacity_rejections": 66,
+        "capacity_by_scope": {
+          "host": 66
+        },
+        "verified_round_trips": 13
+      },
+      "end": 1796756456455,
+      "elapsed_end_ms": 16308495.600860002
+    },
+    {
+      "index": 11,
+      "name": "full-state",
+      "at": 18000,
+      "hold": 75,
+      "start": 1796758147960,
+      "elapsed_start_ms": 18000000.902252,
+      "before": [
+        "d120b83a-1cc9-41ff-94bf-469c0b76c340",
+        "6da67064-db03-459d-89c9-61bac711c053"
+      ],
+      "status": "fail",
+      "checks": [
+        {
+          "name": "fault execution and observation",
+          "passed": false,
+          "evidence": "Command failed: ssh -T -o BatchMode=yes -o ConnectTimeout=5 -o ServerAliveInterval=5 -o ServerAliveCountMax=2 -- rel13-metal sudo -n python3 -B /usr/local/libexec/paperplanes-bench/reliability/host.py fault full-state --hold 75\nProbe allocation succeeded after disk fill\n"
+        }
+      ],
+      "recovery": {
+        "status": "unobserved",
+        "round_trip_ms": null,
+        "reason": "fault execution or observation incomplete"
+      },
+      "recovery_ms": null,
+      "probes": {
+        "create_attempts": 1,
+        "capacity_rejections": 0,
+        "capacity_by_scope": {},
+        "verified_round_trips": 1
+      },
+      "end": 1796758148281,
+      "elapsed_end_ms": 18000321.743302997
+    },
+    {
+      "index": 12,
+      "name": "host-memory-pressure",
+      "at": 21600,
+      "hold": 60,
+      "start": 1796761747959,
+      "elapsed_start_ms": 21600000.664499,
+      "before": [
+        "d120b83a-1cc9-41ff-94bf-469c0b76c340",
+        "7c74ffb9-949c-4fee-932e-22e024e048cb"
+      ],
+      "status": "pass",
+      "checks": [
+        {
+          "name": "fault applied",
+          "passed": true,
+          "evidence": {
+            "active_from_ms": 1796761781108,
+            "active_to_ms": 1796761841211,
+            "allocated_bytes": 57478742016,
+            "before_available_bytes": 59428646912,
+            "min_available_bytes": 2001702912,
+            "max_available_bytes": 2081882112,
+            "reserve_bytes": 2147483648,
+            "pressure_observed": true,
+            "host_oom_kill_delta": 0,
+            "memory_psi_before": {
+              "some": 4401,
+              "full": 4373
+            },
+            "memory_psi_after": {
+              "some": 4645,
+              "full": 4617
+            }
+          }
+        },
+        {
+          "name": "three fresh create and exec round trips",
+          "passed": true,
+          "evidence": {
+            "status": "recovered",
+            "round_trip_ms": 2778
+          }
+        },
+        {
+          "name": "host memory was pressured without an OOM kill",
+          "passed": true,
+          "evidence": {
+            "active_from_ms": 1796761781108,
+            "active_to_ms": 1796761841211,
+            "allocated_bytes": 57478742016,
+            "before_available_bytes": 59428646912,
+            "min_available_bytes": 2001702912,
+            "max_available_bytes": 2081882112,
+            "reserve_bytes": 2147483648,
+            "pressure_observed": true,
+            "host_oom_kill_delta": 0,
+            "memory_psi_before": {
+              "some": 4401,
+              "full": 4373
+            },
+            "memory_psi_after": {
+              "some": 4645,
+              "full": 4617
+            }
+          }
+        },
+        {
+          "name": "existing guest work served throughout the held fault",
+          "passed": true,
+          "evidence": {
+            "attempts": 4,
+            "success": 4,
+            "failed": 0,
+            "success_rate": 1,
+            "sentinels": 1,
+            "verified_sentinels": 1
+          }
+        },
+        {
+          "name": "surviving sentinels preserved",
+          "passed": true,
+          "evidence": [
+            "d120b83a-1cc9-41ff-94bf-469c0b76c340"
+          ]
+        },
+        {
+          "name": "no fault resource leaks",
+          "passed": true,
+          "evidence": []
+        },
+        {
+          "name": "launch disk credit balance",
+          "passed": true,
+          "evidence": {
+            "ok": true,
+            "current": {
+              "available_mib": 708,
+              "capacity_mib": 12288,
+              "granted_mib": 1271601,
+              "refill_mib_per_second": 125
+            },
+            "lower_mib": 0,
+            "upper_mib": 707.5000000000018,
+            "granted_mib": 15621
+          }
+        },
+        {
+          "name": "SQLite quick_check",
+          "passed": true,
+          "evidence": [
+            "ok"
+          ]
+        }
+      ],
+      "injection": {
+        "active_from_ms": 1796761781108,
+        "active_to_ms": 1796761841211,
+        "allocated_bytes": 57478742016,
+        "before_available_bytes": 59428646912,
+        "min_available_bytes": 2001702912,
+        "max_available_bytes": 2081882112,
+        "reserve_bytes": 2147483648,
+        "pressure_observed": true,
+        "host_oom_kill_delta": 0,
+        "memory_psi_before": {
+          "some": 4401,
+          "full": 4373
+        },
+        "memory_psi_after": {
+          "some": 4645,
+          "full": 4617
+        }
+      },
+      "recovery": {
+        "status": "recovered",
+        "round_trip_ms": 2778
+      },
+      "recovery_ms": 2778,
+      "probes_during": {
+        "create_attempts": 60,
+        "capacity_rejections": 50,
+        "capacity_by_scope": {
+          "host": 50
+        },
+        "verified_round_trips": 10
+      },
+      "leaks": [],
+      "probes": {
+        "create_attempts": 98,
+        "capacity_rejections": 50,
+        "capacity_by_scope": {
+          "host": 50
+        },
+        "verified_round_trips": 48
+      },
+      "end": 1796761876181,
+      "elapsed_end_ms": 21728221.773925997
+    },
+    {
+      "index": 13,
+      "name": "guest-oom",
+      "at": 25200,
+      "hold": 20,
+      "start": 1796765347960,
+      "elapsed_start_ms": 25200000.854284998,
+      "before": [
+        "d120b83a-1cc9-41ff-94bf-469c0b76c340",
+        "813c72ce-50d1-4448-bea1-e9c393d0a651"
+      ],
+      "status": "pass",
+      "checks": [
+        {
+          "name": "fault applied",
+          "passed": true,
+          "evidence": {
+            "applied": true,
+            "sandbox_id": "d120b83a-1cc9-41ff-94bf-469c0b76c340",
+            "oom_kill_delta": 1,
+            "response_status": 200,
+            "exit_code": 137,
+            "reported_oom_kills": 1,
+            "heartbeat_ok": true
+          }
+        },
+        {
+          "name": "three fresh create and exec round trips",
+          "passed": true,
+          "evidence": {
+            "status": "recovered",
+            "round_trip_ms": 4063
+          }
+        },
+        {
+          "name": "guest OOM killed the workload and spared the sandbox",
+          "passed": true,
+          "evidence": {
+            "applied": true,
+            "sandbox_id": "d120b83a-1cc9-41ff-94bf-469c0b76c340",
+            "oom_kill_delta": 1,
+            "response_status": 200,
+            "exit_code": 137,
+            "reported_oom_kills": 1,
+            "heartbeat_ok": true
+          }
+        },
+        {
+          "name": "surviving sentinels preserved",
+          "passed": true,
+          "evidence": [
+            "d120b83a-1cc9-41ff-94bf-469c0b76c340"
+          ]
+        },
+        {
+          "name": "no fault resource leaks",
+          "passed": true,
+          "evidence": []
+        },
+        {
+          "name": "launch disk credit balance",
+          "passed": true,
+          "evidence": {
+            "ok": true,
+            "current": {
+              "available_mib": 591,
+              "capacity_mib": 12288,
+              "granted_mib": 1710024,
+              "refill_mib_per_second": 125
+            },
+            "lower_mib": 591.625,
+            "upper_mib": 591.625,
+            "granted_mib": 4583
+          }
+        },
+        {
+          "name": "SQLite quick_check",
+          "passed": true,
+          "evidence": [
+            "ok"
+          ]
+        }
+      ],
+      "injection": {
+        "applied": true,
+        "sandbox_id": "d120b83a-1cc9-41ff-94bf-469c0b76c340",
+        "oom_kill_delta": 1,
+        "response_status": 200,
+        "exit_code": 137,
+        "reported_oom_kills": 1,
+        "heartbeat_ok": true
+      },
+      "recovery": {
+        "status": "recovered",
+        "round_trip_ms": 4063
+      },
+      "recovery_ms": 4063,
+      "probes_during": {
+        "create_attempts": 5,
+        "capacity_rejections": 0,
+        "capacity_by_scope": {},
+        "verified_round_trips": 5
+      },
+      "leaks": [],
+      "probes": {
+        "create_attempts": 5,
+        "capacity_rejections": 0,
+        "capacity_by_scope": {},
+        "verified_round_trips": 5
+      },
+      "end": 1796765382613,
+      "elapsed_end_ms": 25234653.718615998
+    },
+    {
+      "index": 14,
+      "name": "clock-skew",
+      "at": 28800,
+      "hold": 75,
+      "start": 1796768947960,
+      "elapsed_start_ms": 28800001.072281998,
+      "before": [
+        "d120b83a-1cc9-41ff-94bf-469c0b76c340",
+        "8f9980af-c0c5-4d75-8b77-7185d95c9650"
+      ],
+      "status": "pass",
+      "checks": [
+        {
+          "name": "fault applied",
+          "passed": true,
+          "evidence": {
+            "active_from_ms": 1796768948290,
+            "active_to_ms": 1796769023333,
+            "observed_offset_ms": 120000,
+            "restored_offset_ms": 0
+          }
+        },
+        {
+          "name": "three fresh create and exec round trips",
+          "passed": true,
+          "evidence": {
+            "status": "recovered",
+            "round_trip_ms": 2662
+          }
+        },
+        {
+          "name": "host skew was observed and the clock restored",
+          "passed": true,
+          "evidence": {
+            "active_from_ms": 1796768948290,
+            "active_to_ms": 1796769023333,
+            "observed_offset_ms": 120000,
+            "restored_offset_ms": 0
+          }
+        },
+        {
+          "name": "existing guest work served throughout the held fault",
+          "passed": true,
+          "evidence": {
+            "attempts": 4,
+            "success": 4,
+            "failed": 0,
+            "success_rate": 1,
+            "sentinels": 1,
+            "verified_sentinels": 1
+          }
+        },
+        {
+          "name": "surviving sentinels preserved",
+          "passed": true,
+          "evidence": [
+            "d120b83a-1cc9-41ff-94bf-469c0b76c340"
+          ]
+        },
+        {
+          "name": "no fault resource leaks",
+          "passed": true,
+          "evidence": []
+        },
+        {
+          "name": "launch disk credit balance",
+          "passed": true,
+          "evidence": {
+            "ok": true,
+            "current": {
+              "available_mib": 747,
+              "capacity_mib": 12288,
+              "granted_mib": 2169101,
+              "refill_mib_per_second": 125
+            },
+            "lower_mib": 0,
+            "upper_mib": 747.375,
+            "granted_mib": 13740
+          }
+        },
+        {
+          "name": "SQLite quick_check",
+          "passed": true,
+          "evidence": [
+            "ok"
+          ]
+        }
+      ],
+      "injection": {
+        "active_from_ms": 1796768948290,
+        "active_to_ms": 1796769023333,
+        "observed_offset_ms": 120000,
+        "restored_offset_ms": 0
+      },
+      "recovery": {
+        "status": "recovered",
+        "round_trip_ms": 2662
+      },
+      "recovery_ms": 2662,
+      "probes_during": {
+        "create_attempts": 75,
+        "capacity_rejections": 0,
+        "capacity_by_scope": {},
+        "verified_round_trips": 75
+      },
+      "leaks": [],
+      "probes": {
+        "create_attempts": 79,
+        "capacity_rejections": 0,
+        "capacity_by_scope": {},
+        "verified_round_trips": 79
+      },
+      "end": 1796769056476,
+      "elapsed_end_ms": 28908517.160834
+    },
+    {
+      "index": 15,
+      "name": "runner-loss",
+      "at": 30000,
+      "hold": 75,
+      "start": 1796770147959,
+      "elapsed_start_ms": 30000000.321999,
+      "before": [
+        "a063f629-d1b3-485d-891e-1a49d19c6602",
+        "b32fc060-1105-419f-9463-5b6fa11fa8b7"
+      ],
+      "status": "fail",
+      "checks": [
+        {
+          "name": "fault applied",
+          "passed": true,
+          "evidence": {
+            "applied": true,
+            "active_from_ms": 1796770148040,
+            "active_to_ms": 1796770223040,
+            "independent_probe_ok": false,
+            "method": "stopped only the runner API tunnel and authenticated a host-loopback marker read"
+          }
+        },
+        {
+          "name": "three fresh create and exec round trips",
+          "passed": true,
+          "evidence": {
+            "status": "recovered",
+            "round_trip_ms": 3974
+          }
+        },
+        {
+          "name": "runner lost transport during partition",
+          "passed": false
+        },
+        {
+          "name": "independent data-plane probe remained available",
+          "passed": false
+        },
+        {
+          "name": "surviving sentinels preserved",
+          "passed": true,
+          "evidence": [
+            "a063f629-d1b3-485d-891e-1a49d19c6602"
+          ]
+        },
+        {
+          "name": "no fault resource leaks",
+          "passed": true,
+          "evidence": []
+        },
+        {
+          "name": "launch disk credit balance",
+          "passed": true,
+          "evidence": {
+            "ok": true,
+            "current": {
+              "available_mib": 669,
+              "capacity_mib": 12288,
+              "granted_mib": 2319304,
+              "refill_mib_per_second": 125
+            },
+            "lower_mib": 0,
+            "upper_mib": 669.375,
+            "granted_mib": 14276
+          }
+        },
+        {
+          "name": "SQLite quick_check",
+          "passed": true,
+          "evidence": [
+            "ok"
+          ]
+        }
+      ],
+      "injection": {
+        "applied": true,
+        "active_from_ms": 1796770148040,
+        "active_to_ms": 1796770223040,
+        "independent_probe_ok": false,
+        "method": "stopped only the runner API tunnel and authenticated a host-loopback marker read"
+      },
+      "recovery": {
+        "status": "recovered",
+        "round_trip_ms": 3974
+      },
+      "recovery_ms": 3974,
+      "probes_during": {
+        "create_attempts": 0,
+        "capacity_rejections": 0,
+        "capacity_by_scope": {},
+        "verified_round_trips": 0
+      },
+      "leaks": [],
+      "probes": {
+        "create_attempts": 4,
+        "capacity_rejections": 0,
+        "capacity_by_scope": {},
+        "verified_round_trips": 3
+      },
+      "end": 1796770257472,
+      "elapsed_end_ms": 30109513.35957
+    },
+    {
+      "index": 16,
+      "name": "spot-notice",
+      "at": 36000,
+      "hold": 75,
+      "start": 1796776147961,
+      "elapsed_start_ms": 36000002.181325,
+      "before": [
+        "4bfa779b-aacf-416e-a73c-068dfdff7719",
+        "021ac188-fd88-4fd6-8026-44030c180f2a"
+      ],
+      "status": "fail",
+      "checks": [
+        {
+          "name": "fault applied",
+          "passed": true,
+          "evidence": {
+            "notice": {
+              "action": "terminate",
+              "time": "2026-12-09T00:31:08Z"
+            },
+            "polls": 0,
+            "applied": true,
+            "notice_observed": false,
+            "active_from_ms": 1796776148016,
+            "active_to_ms": 1796776223105
+          }
+        },
+        {
+          "name": "three fresh create and exec round trips",
+          "passed": true,
+          "evidence": {
+            "status": "recovered",
+            "round_trip_ms": 2893
+          }
+        },
+        {
+          "name": "local data plane available during injected interval",
+          "passed": true,
+          "evidence": {
+            "create_attempts": 75,
+            "capacity_rejections": 0,
+            "capacity_by_scope": {},
+            "verified_round_trips": 75,
+            "ok": true
+          }
+        },
+        {
+          "name": "consumer observed the interruption notice",
+          "passed": false
+        },
+        {
+          "name": "surviving sentinels preserved",
+          "passed": true,
+          "evidence": [
+            "4bfa779b-aacf-416e-a73c-068dfdff7719"
+          ]
+        },
+        {
+          "name": "no fault resource leaks",
+          "passed": true,
+          "evidence": []
+        },
+        {
+          "name": "launch disk credit balance",
+          "passed": true,
+          "evidence": {
+            "ok": true,
+            "current": {
+              "available_mib": 359,
+              "capacity_mib": 12288,
+              "granted_mib": 3069492,
+              "refill_mib_per_second": 125
+            },
+            "lower_mib": 0,
+            "upper_mib": 358.375,
+            "granted_mib": 13717
+          }
+        },
+        {
+          "name": "SQLite quick_check",
+          "passed": true,
+          "evidence": [
+            "ok"
+          ]
+        }
+      ],
+      "injection": {
+        "notice": {
+          "action": "terminate",
+          "time": "2026-12-09T00:31:08Z"
+        },
+        "polls": 0,
+        "applied": true,
+        "notice_observed": false,
+        "active_from_ms": 1796776148016,
+        "active_to_ms": 1796776223105
+      },
+      "recovery": {
+        "status": "recovered",
+        "round_trip_ms": 2893
+      },
+      "recovery_ms": 0,
+      "probes_during": {
+        "create_attempts": 75,
+        "capacity_rejections": 0,
+        "capacity_by_scope": {},
+        "verified_round_trips": 75
+      },
+      "leaks": [],
+      "probes": {
+        "create_attempts": 79,
+        "capacity_rejections": 0,
+        "capacity_by_scope": {},
+        "verified_round_trips": 79
+      },
+      "end": 1796776256501,
+      "elapsed_end_ms": 36108542.082004
+    },
+    {
+      "index": 17,
+      "name": "crash-host",
+      "at": 43200,
+      "hold": 20,
+      "start": 1796783347959,
+      "elapsed_start_ms": 43200000.57935,
+      "before": [
+        "4bfa779b-aacf-416e-a73c-068dfdff7719"
+      ],
+      "status": "fail",
+      "checks": [
+        {
+          "name": "fault applied",
+          "passed": true,
+          "evidence": {
+            "applied": true,
+            "disks": [
+              {
+                "id": "4bfa779b-aacf-416e-a73c-068dfdff7719",
+                "before_runtime_start": true,
+                "fsck_ok": true,
+                "journal_replay_exit": 0,
+                "fsck_exit": 0,
+                "sha256": "d0897771554c5fdbde2f6cc6dc6b7aa3f33fa17437a53aa63c41b57e5698e77d"
+              }
+            ],
+            "old_boot_id": "92ca3a50-82cc-4c7d-bad4-ab7fb0aefecf",
+            "reset_scheduled_unix_ms": 1796783351982,
+            "host_ready_unix_ms": 1796784169181
+          }
+        },
+        {
+          "name": "three fresh create and exec round trips",
+          "passed": false,
+          "evidence": {
+            "status": "unobserved",
+            "round_trip_ms": null,
+            "reason": "no eligible probes"
+          }
+        },
+        {
+          "name": "host boot ID changed",
+          "passed": true
+        },
+        {
+          "name": "offline disk integrity before node cleanup",
+          "passed": true,
+          "evidence": [
+            {
+              "id": "4bfa779b-aacf-416e-a73c-068dfdff7719",
+              "before_runtime_start": true,
+              "fsck_ok": true,
+              "journal_replay_exit": 0,
+              "fsck_exit": 0,
+              "sha256": "d0897771554c5fdbde2f6cc6dc6b7aa3f33fa17437a53aa63c41b57e5698e77d"
+            }
+          ]
+        },
+        {
+          "name": "same writable state filesystem recovered",
+          "passed": true,
+          "evidence": {
+            "source": "/dev/mapper/pp-rel13-state",
+            "uuid": "da136155-e452-4056-b1a7-6d60bbdd929a",
+            "fstype": "ext4",
+            "options": "rw,relatime,errors=remount-ro",
+            "writable": true
+          }
+        },
+        {
+          "name": "pre-fault sandbox VMMs gone",
+          "passed": true
+        },
+        {
+          "name": "warm pool repopulated",
+          "passed": true
+        },
+        {
+          "name": "no fault resource leaks",
+          "passed": true,
+          "evidence": []
+        },
+        {
+          "name": "launch disk credit balance",
+          "passed": true,
+          "evidence": {
+            "ok": true,
+            "restarted": true,
+            "current": {
+              "available_mib": 720,
+              "capacity_mib": 12288,
+              "granted_mib": 15721,
+              "refill_mib_per_second": 125
+            }
+          }
+        },
+        {
+          "name": "SQLite quick_check",
+          "passed": true,
+          "evidence": [
+            "ok"
+          ]
+        }
+      ],
+      "injection": {
+        "applied": true,
+        "disks": [
+          {
+            "id": "4bfa779b-aacf-416e-a73c-068dfdff7719",
+            "before_runtime_start": true,
+            "fsck_ok": true,
+            "journal_replay_exit": 0,
+            "fsck_exit": 0,
+            "sha256": "d0897771554c5fdbde2f6cc6dc6b7aa3f33fa17437a53aa63c41b57e5698e77d"
+          }
+        ],
+        "old_boot_id": "92ca3a50-82cc-4c7d-bad4-ab7fb0aefecf",
+        "reset_scheduled_unix_ms": 1796783351982,
+        "host_ready_unix_ms": 1796784169181
+      },
+      "recovery": {
+        "status": "unobserved",
+        "round_trip_ms": null,
+        "reason": "no eligible probes"
+      },
+      "extended_observation": {
+        "status": "recovered",
+        "round_trip_ms": 840693
+      },
+      "recovery_ms": null,
+      "probes_during": {
+        "create_attempts": 8,
+        "capacity_rejections": 0,
+        "capacity_by_scope": {},
+        "verified_round_trips": 8
+      },
+      "leaks": [],
+      "probes": {
+        "create_attempts": 8,
+        "capacity_rejections": 0,
+        "capacity_by_scope": {},
+        "verified_round_trips": 8
+      },
+      "end": 1796784223163,
+      "elapsed_end_ms": 44075204.172847
+    },
+    {
+      "index": 18,
+      "name": "upgrade",
+      "at": 46800,
+      "hold": 20,
+      "start": 1796786947959,
+      "elapsed_start_ms": 46800000.366095,
+      "before": [
+        "ed808130-95dc-4686-b86c-c9cd39024217",
+        "966254a0-28d2-4b7a-bcbf-dbd6488071a6"
+      ],
+      "status": "fail",
+      "checks": [
+        {
+          "name": "fault applied",
+          "passed": false,
+          "evidence": {
+            "applied": false,
+            "installed": false,
+            "stock_installer": false,
+            "reason": "No newer release candidate staged at run start.",
+            "before_version": "v0.1.0-alpha.14"
+          }
+        },
+        {
+          "name": "three fresh create and exec round trips",
+          "passed": true,
+          "evidence": {
+            "status": "recovered",
+            "round_trip_ms": 3068
+          }
+        },
+        {
+          "name": "next version installed under load",
+          "passed": false
+        },
+        {
+          "name": "no fault resource leaks",
+          "passed": true,
+          "evidence": []
+        },
+        {
+          "name": "launch disk credit balance",
+          "passed": true,
+          "evidence": {
+            "ok": true,
+            "current": {
+              "available_mib": 878,
+              "capacity_mib": 12288,
+              "granted_mib": 360373,
+              "refill_mib_per_second": 125
+            },
+            "lower_mib": 878.25,
+            "upper_mib": 878.25,
+            "granted_mib": 4561
+          }
+        },
+        {
+          "name": "SQLite quick_check",
+          "passed": true,
+          "evidence": [
+            "ok"
+          ]
+        }
+      ],
+      "injection": {
+        "applied": false,
+        "installed": false,
+        "stock_installer": false,
+        "reason": "No newer release candidate staged at run start.",
+        "before_version": "v0.1.0-alpha.14"
+      },
+      "recovery": {
+        "status": "recovered",
+        "round_trip_ms": 3068
+      },
+      "recovery_ms": 3068,
+      "probes_during": {
+        "create_attempts": 4,
+        "capacity_rejections": 0,
+        "capacity_by_scope": {},
+        "verified_round_trips": 4
+      },
+      "leaks": [],
+      "probes": {
+        "create_attempts": 4,
+        "capacity_rejections": 0,
+        "capacity_by_scope": {},
+        "verified_round_trips": 4
+      },
+      "end": 1796786981641,
+      "elapsed_end_ms": 46833682.476508
+    }
+  ],
+  "telemetry_errors": 1,
+  "last_host_sample_unix_ms": 1796797963666,
+  "host_interruptions": [
+    {
+      "cause": "reboot",
+      "terminal": false,
+      "started_unix_ms": 1796750950264,
+      "recovered_unix_ms": 1796751780630,
+      "elapsed_start_ms": 10802305,
+      "elapsed_end_ms": 11632671,
+      "last_host_sample_unix_ms": 1796750947244,
+      "fault": 8,
+      "old_boot_id": "d3407428-6ffa-4662-85d7-2b8fa9e14414",
+      "new_boot_id": "92ca3a50-82cc-4c7d-bad4-ab7fb0aefecf",
+      "affected_operations": {
+        "create": 827,
+        "host-sample": 84
+      }
+    },
+    {
+      "cause": "crash-host",
+      "terminal": false,
+      "started_unix_ms": 1796783351982,
+      "recovered_unix_ms": 1796784171339,
+      "elapsed_start_ms": 43204023,
+      "elapsed_end_ms": 44023380,
+      "last_host_sample_unix_ms": 1796783350038,
+      "fault": 17,
+      "old_boot_id": "92ca3a50-82cc-4c7d-bad4-ab7fb0aefecf",
+      "new_boot_id": "426db409-39a4-4a6a-ad69-1efbffd7408d",
+      "affected_operations": {
+        "host-sample": 82,
+        "exec": 32,
+        "delete": 1216,
+        "upload": 7
+      }
+    }
+  ],
+  "host_trends": [
+    {
+      "customers": 2,
+      "vms": 16,
+      "first": {
+        "unix_ms": 1796740148292,
+        "node_rss_kib": 7704,
+        "node_fds": 38,
+        "server_rss_kib": 10800,
+        "server_fds": 22,
+        "vmm_fds": 801,
+        "vmm_rss_kib": 352060,
+        "netns": 16,
+        "conntrack": "182",
+        "sandbox_free_bytes": 419245928448,
+        "state_free_bytes": 3909832704
+      },
+      "samples": 156,
+      "last": {
+        "unix_ms": 1796741043344,
+        "node_rss_kib": 7724,
+        "node_fds": 38,
+        "server_rss_kib": 10964,
+        "server_fds": 22,
+        "vmm_fds": 801,
+        "vmm_rss_kib": 352412,
+        "netns": 16,
+        "conntrack": "88",
+        "sandbox_free_bytes": 419245727744,
+        "state_free_bytes": 3907735552
+      }
+    },
+    {
+      "customers": 1,
+      "vms": 16,
+      "first": {
+        "unix_ms": 1796740175225,
+        "node_rss_kib": 7688,
+        "node_fds": 36,
+        "server_rss_kib": 10804,
+        "server_fds": 21,
+        "vmm_fds": 800,
+        "vmm_rss_kib": 215620,
+        "netns": 16,
+        "conntrack": "169",
+        "sandbox_free_bytes": 419249004544,
+        "state_free_bytes": 3909726208
+      },
+      "samples": 7,
+      "last": {
+        "unix_ms": 1796740979022,
+        "node_rss_kib": 7732,
+        "node_fds": 36,
+        "server_rss_kib": 10932,
+        "server_fds": 20,
+        "vmm_fds": 800,
+        "vmm_rss_kib": 216156,
+        "netns": 16,
+        "conntrack": "80",
+        "sandbox_free_bytes": 419248148480,
+        "state_free_bytes": 3907735552
+      }
+    },
+    {
+      "customers": 1,
+      "vms": 15,
+      "first": {
+        "unix_ms": 1796740266251,
+        "node_rss_kib": 7728,
+        "node_fds": 35,
+        "server_rss_kib": 10796,
+        "server_fds": 20,
+        "vmm_fds": 750,
+        "vmm_rss_kib": 208336,
+        "netns": 15,
+        "conntrack": "89",
+        "sandbox_free_bytes": 419252449280,
+        "state_free_bytes": 3909271552
+      },
+      "samples": 2,
+      "last": {
+        "unix_ms": 1796740512784,
+        "node_rss_kib": 7732,
+        "node_fds": 35,
+        "server_rss_kib": 10848,
+        "server_fds": 20,
+        "vmm_fds": 750,
+        "vmm_rss_kib": 208528,
+        "netns": 15,
+        "conntrack": "83",
+        "sandbox_free_bytes": 419252183040,
+        "state_free_bytes": 3908022272
+      }
+    },
+    {
+      "customers": 2,
+      "vms": 15,
+      "first": {
+        "unix_ms": 1796740357498,
+        "node_rss_kib": 7728,
+        "node_fds": 37,
+        "server_rss_kib": 10852,
+        "server_fds": 20,
+        "vmm_fds": 750,
+        "vmm_rss_kib": 208372,
+        "netns": 16,
+        "conntrack": "96",
+        "sandbox_free_bytes": 419245703168,
+        "state_free_bytes": 3908808704
+      },
+      "samples": 3,
+      "last": {
+        "unix_ms": 1796740914723,
+        "node_rss_kib": 7732,
+        "node_fds": 36,
+        "server_rss_kib": 10944,
+        "server_fds": 21,
+        "vmm_fds": 750,
+        "vmm_rss_kib": 208648,
+        "netns": 15,
+        "conntrack": "101",
+        "sandbox_free_bytes": 419245039616,
+        "state_free_bytes": 3907735552
+      }
+    },
+    {
+      "customers": 2,
+      "vms": 16,
+      "first": {
+        "unix_ms": 1796741091672,
+        "node_rss_kib": 7684,
+        "node_fds": 37,
+        "server_rss_kib": 10608,
+        "server_fds": 20,
+        "vmm_fds": 801,
+        "vmm_rss_kib": 351292,
+        "netns": 16,
+        "conntrack": "95",
+        "sandbox_free_bytes": 419245858816,
+        "state_free_bytes": 3907735552
+      },
+      "samples": 148,
+      "last": {
+        "unix_ms": 1796741943565,
+        "node_rss_kib": 7704,
+        "node_fds": 38,
+        "server_rss_kib": 11008,
+        "server_fds": 21,
+        "vmm_fds": 801,
+        "vmm_rss_kib": 381168,
+        "netns": 16,
+        "conntrack": "91",
+        "sandbox_free_bytes": 419244007424,
+        "state_free_bytes": 3907698688
+      }
+    },
+    {
+      "customers": 1,
+      "vms": 15,
+      "first": {
+        "unix_ms": 1796741118373,
+        "node_rss_kib": 7648,
+        "node_fds": 34,
+        "server_rss_kib": 10632,
+        "server_fds": 20,
+        "vmm_fds": 750,
+        "vmm_rss_kib": 208668,
+        "netns": 15,
+        "conntrack": "87",
+        "sandbox_free_bytes": 419251515392,
+        "state_free_bytes": 3907735552
+      },
+      "samples": 2,
+      "last": {
+        "unix_ms": 1796741364941,
+        "node_rss_kib": 7660,
+        "node_fds": 39,
+        "server_rss_kib": 10660,
+        "server_fds": 20,
+        "vmm_fds": 750,
+        "vmm_rss_kib": 208712,
+        "netns": 16,
+        "conntrack": "82",
+        "sandbox_free_bytes": 419251240960,
+        "state_free_bytes": 3907698688
+      }
+    },
+    {
+      "customers": 1,
+      "vms": 16,
+      "first": {
+        "unix_ms": 1796741182686,
+        "node_rss_kib": 7652,
+        "node_fds": 35,
+        "server_rss_kib": 10632,
+        "server_fds": 19,
+        "vmm_fds": 800,
+        "vmm_rss_kib": 216184,
+        "netns": 16,
+        "conntrack": "83",
+        "sandbox_free_bytes": 419247882240,
+        "state_free_bytes": 3907735552
+      },
+      "samples": 8,
+      "last": {
+        "unix_ms": 1796741922208,
+        "node_rss_kib": 7680,
+        "node_fds": 36,
+        "server_rss_kib": 10988,
+        "server_fds": 20,
+        "vmm_fds": 800,
+        "vmm_rss_kib": 216348,
+        "netns": 16,
+        "conntrack": "80",
+        "sandbox_free_bytes": 419247083520,
+        "state_free_bytes": 3907698688
+      }
+    },
+    {
+      "customers": 2,
+      "vms": 15,
+      "first": {
+        "unix_ms": 1796741209614,
+        "node_rss_kib": 7672,
+        "node_fds": 35,
+        "server_rss_kib": 10632,
+        "server_fds": 19,
+        "vmm_fds": 750,
+        "vmm_rss_kib": 208684,
+        "netns": 16,
+        "conntrack": "101",
+        "sandbox_free_bytes": 419244773376,
+        "state_free_bytes": 3907735552
+      },
+      "samples": 2,
+      "last": {
+        "unix_ms": 1796741456068,
+        "node_rss_kib": 7668,
+        "node_fds": 35,
+        "server_rss_kib": 10648,
+        "server_fds": 19,
+        "vmm_fds": 750,
+        "vmm_rss_kib": 208740,
+        "netns": 15,
+        "conntrack": "99",
+        "sandbox_free_bytes": 419244507136,
+        "state_free_bytes": 3907698688
+      }
+    },
+    {
+      "customers": 2,
+      "vms": 16,
+      "first": {
+        "unix_ms": 1796741991865,
+        "node_rss_kib": 7700,
+        "node_fds": 37,
+        "server_rss_kib": 10712,
+        "server_fds": 21,
+        "vmm_fds": 801,
+        "vmm_rss_kib": 381100,
+        "netns": 16,
+        "conntrack": "103",
+        "sandbox_free_bytes": 419243872256,
+        "state_free_bytes": 3907665920
+      },
+      "samples": 886,
+      "last": {
+        "unix_ms": 1796747343129,
+        "node_rss_kib": 7708,
+        "node_fds": 38,
+        "server_rss_kib": 11684,
+        "server_fds": 22,
+        "vmm_fds": 801,
+        "vmm_rss_kib": 380656,
+        "netns": 16,
+        "conntrack": "91",
+        "sandbox_free_bytes": 419245981696,
+        "state_free_bytes": 3907399680
+      }
+    },
+    {
+      "customers": 1,
+      "vms": 15,
+      "first": {
+        "unix_ms": 1796742013210,
+        "node_rss_kib": 7696,
+        "node_fds": 34,
+        "server_rss_kib": 10676,
+        "server_fds": 19,
+        "vmm_fds": 750,
+        "vmm_rss_kib": 208848,
+        "netns": 15,
+        "conntrack": "93",
+        "sandbox_free_bytes": 419250450432,
+        "state_free_bytes": 3907665920
+      },
+      "samples": 19,
+      "last": {
+        "unix_ms": 1796747311104,
+        "node_rss_kib": 7692,
+        "node_fds": 36,
+        "server_rss_kib": 11640,
+        "server_fds": 21,
+        "vmm_fds": 750,
+        "vmm_rss_kib": 208324,
+        "netns": 16,
+        "conntrack": "84",
+        "sandbox_free_bytes": 419252559872,
+        "state_free_bytes": 3907399680
+      }
+    },
+    {
+      "customers": 1,
+      "vms": 16,
+      "first": {
+        "unix_ms": 1796742077520,
+        "node_rss_kib": 7652,
+        "node_fds": 35,
+        "server_rss_kib": 10780,
+        "server_fds": 20,
+        "vmm_fds": 800,
+        "vmm_rss_kib": 216360,
+        "netns": 16,
+        "conntrack": "83",
+        "sandbox_free_bytes": 419246948352,
+        "state_free_bytes": 3907665920
+      },
+      "samples": 39,
+      "last": {
+        "unix_ms": 1796747219893,
+        "node_rss_kib": 7692,
+        "node_fds": 36,
+        "server_rss_kib": 11636,
+        "server_fds": 21,
+        "vmm_fds": 800,
+        "vmm_rss_kib": 215824,
+        "netns": 16,
+        "conntrack": "83",
+        "sandbox_free_bytes": 419249057792,
+        "state_free_bytes": 3907399680
+      }
+    },
+    {
+      "customers": 2,
+      "vms": 15,
+      "first": {
+        "unix_ms": 1796742597407,
+        "node_rss_kib": 7708,
+        "node_fds": 36,
+        "server_rss_kib": 11056,
+        "server_fds": 21,
+        "vmm_fds": 750,
+        "vmm_rss_kib": 208952,
+        "netns": 16,
+        "conntrack": "102",
+        "sandbox_free_bytes": 419243175936,
+        "state_free_bytes": 3907665920
+      },
+      "samples": 7,
+      "last": {
+        "unix_ms": 1796746780792,
+        "node_rss_kib": 7716,
+        "node_fds": 36,
+        "server_rss_kib": 11572,
+        "server_fds": 21,
+        "vmm_fds": 750,
+        "vmm_rss_kib": 208304,
+        "netns": 16,
+        "conntrack": "102",
+        "sandbox_free_bytes": 419245948928,
+        "state_free_bytes": 3907399680
+      }
+    },
+    {
+      "customers": 2,
+      "vms": 16,
+      "first": {
+        "unix_ms": 1796747407382,
+        "node_rss_kib": 8316,
+        "node_fds": 39,
+        "server_rss_kib": 12104,
+        "server_fds": 23,
+        "vmm_fds": 801,
+        "vmm_rss_kib": 380212,
+        "netns": 16,
+        "conntrack": "92",
+        "sandbox_free_bytes": 419245182976,
+        "state_free_bytes": 3907375104
+      },
+      "samples": 307,
+      "last": {
+        "unix_ms": 1796749142668,
+        "node_rss_kib": 8340,
+        "node_fds": 39,
+        "server_rss_kib": 12208,
+        "server_fds": 22,
+        "vmm_fds": 801,
+        "vmm_rss_kib": 381084,
+        "netns": 16,
+        "conntrack": "78",
+        "sandbox_free_bytes": 419244007424,
+        "state_free_bytes": 3907317760
+      }
+    },
+    {
+      "customers": 1,
+      "vms": 16,
+      "first": {
+        "unix_ms": 1796747461013,
+        "node_rss_kib": 8320,
+        "node_fds": 37,
+        "server_rss_kib": 12072,
+        "server_fds": 21,
+        "vmm_fds": 800,
+        "vmm_rss_kib": 213624,
+        "netns": 16,
+        "conntrack": "83",
+        "sandbox_free_bytes": 419248947200,
+        "state_free_bytes": 3907375104
+      },
+      "samples": 11,
+      "last": {
+        "unix_ms": 1796749014143,
+        "node_rss_kib": 8336,
+        "node_fds": 37,
+        "server_rss_kib": 12168,
+        "server_fds": 21,
+        "vmm_fds": 800,
+        "vmm_rss_kib": 216288,
+        "netns": 16,
+        "conntrack": "78",
+        "sandbox_free_bytes": 419247214592,
+        "state_free_bytes": 3907317760
+      }
+    },
+    {
+      "customers": 1,
+      "vms": 15,
+      "first": {
+        "unix_ms": 1796747707482,
+        "node_rss_kib": 8324,
+        "node_fds": 36,
+        "server_rss_kib": 12084,
+        "server_fds": 21,
+        "vmm_fds": 750,
+        "vmm_rss_kib": 208428,
+        "netns": 15,
+        "conntrack": "84",
+        "sandbox_free_bytes": 419252183040,
+        "state_free_bytes": 3907375104
+      },
+      "samples": 6,
+      "last": {
+        "unix_ms": 1796749041078,
+        "node_rss_kib": 8316,
+        "node_fds": 38,
+        "server_rss_kib": 12152,
+        "server_fds": 21,
+        "vmm_fds": 750,
+        "vmm_rss_kib": 208776,
+        "netns": 16,
+        "conntrack": "78",
+        "sandbox_free_bytes": 419247214592,
+        "state_free_bytes": 3907317760
+      }
+    },
+    {
+      "customers": 2,
+      "vms": 15,
+      "first": {
+        "unix_ms": 1796748018110,
+        "node_rss_kib": 8316,
+        "node_fds": 37,
+        "server_rss_kib": 12088,
+        "server_fds": 22,
+        "vmm_fds": 750,
+        "vmm_rss_kib": 208512,
+        "netns": 15,
+        "conntrack": "100",
+        "sandbox_free_bytes": 419245170688,
+        "state_free_bytes": 3907375104
+      },
+      "samples": 1,
+      "last": {
+        "unix_ms": 1796748018110,
+        "node_rss_kib": 8316,
+        "node_fds": 37,
+        "server_rss_kib": 12088,
+        "server_fds": 22,
+        "vmm_fds": 750,
+        "vmm_rss_kib": 208512,
+        "netns": 15,
+        "conntrack": "100",
+        "sandbox_free_bytes": 419245170688,
+        "state_free_bytes": 3907375104
+      }
+    },
+    {
+      "customers": 2,
+      "vms": 16,
+      "first": {
+        "unix_ms": 1796749206875,
+        "node_rss_kib": 8300,
+        "node_fds": 39,
+        "server_rss_kib": 12228,
+        "server_fds": 23,
+        "vmm_fds": 801,
+        "vmm_rss_kib": 380288,
+        "netns": 16,
+        "conntrack": "89",
+        "sandbox_free_bytes": 419245182976,
+        "state_free_bytes": 3907317760
+      },
+      "samples": 305,
+      "last": {
+        "unix_ms": 1796750947227,
+        "node_rss_kib": 8336,
+        "node_fds": 39,
+        "server_rss_kib": 12344,
+        "server_fds": 23,
+        "vmm_fds": 801,
+        "vmm_rss_kib": 380568,
+        "netns": 16,
+        "conntrack": "94",
+        "sandbox_free_bytes": 419245981696,
+        "state_free_bytes": 3907231744
+      }
+    },
+    {
+      "customers": 2,
+      "vms": 15,
+      "first": {
+        "unix_ms": 1796749260426,
+        "node_rss_kib": 8300,
+        "node_fds": 38,
+        "server_rss_kib": 12216,
+        "server_fds": 22,
+        "vmm_fds": 750,
+        "vmm_rss_kib": 208032,
+        "netns": 15,
+        "conntrack": "89",
+        "sandbox_free_bytes": 419245948928,
+        "state_free_bytes": 3907317760
+      },
+      "samples": 3,
+      "last": {
+        "unix_ms": 1796750813360,
+        "node_rss_kib": 8324,
+        "node_fds": 38,
+        "server_rss_kib": 12340,
+        "server_fds": 22,
+        "vmm_fds": 750,
+        "vmm_rss_kib": 208260,
+        "netns": 15,
+        "conntrack": "83",
+        "sandbox_free_bytes": 419245948928,
+        "state_free_bytes": 3907231744
+      }
+    },
+    {
+      "customers": 1,
+      "vms": 16,
+      "first": {
+        "unix_ms": 1796749324679,
+        "node_rss_kib": 8284,
+        "node_fds": 37,
+        "server_rss_kib": 12188,
+        "server_fds": 21,
+        "vmm_fds": 800,
+        "vmm_rss_kib": 215548,
+        "netns": 16,
+        "conntrack": "85",
+        "sandbox_free_bytes": 419249057792,
+        "state_free_bytes": 3907317760
+      },
+      "samples": 11,
+      "last": {
+        "unix_ms": 1796750877610,
+        "node_rss_kib": 8260,
+        "node_fds": 37,
+        "server_rss_kib": 12316,
+        "server_fds": 22,
+        "vmm_fds": 800,
+        "vmm_rss_kib": 215764,
+        "netns": 16,
+        "conntrack": "81",
+        "sandbox_free_bytes": 419249057792,
+        "state_free_bytes": 3907231744
+      }
+    },
+    {
+      "customers": 1,
+      "vms": 15,
+      "first": {
+        "unix_ms": 1796749415869,
+        "node_rss_kib": 8288,
+        "node_fds": 42,
+        "server_rss_kib": 12200,
+        "server_fds": 22,
+        "vmm_fds": 750,
+        "vmm_rss_kib": 208068,
+        "netns": 17,
+        "conntrack": "82",
+        "sandbox_free_bytes": 419252551680,
+        "state_free_bytes": 3907284992
+      },
+      "samples": 7,
+      "last": {
+        "unix_ms": 1796750658121,
+        "node_rss_kib": 8308,
+        "node_fds": 36,
+        "server_rss_kib": 12312,
+        "server_fds": 22,
+        "vmm_fds": 750,
+        "vmm_rss_kib": 208248,
+        "netns": 15,
+        "conntrack": "80",
+        "sandbox_free_bytes": 419252559872,
+        "state_free_bytes": 3907260416
+      }
+    },
+    {
+      "customers": 1,
+      "vms": 16,
+      "first": {
+        "unix_ms": 1796751834003,
+        "node_rss_kib": 7932,
+        "node_fds": 37,
+        "server_rss_kib": 11940,
+        "server_fds": 23,
+        "vmm_fds": 800,
+        "vmm_rss_kib": 194120,
+        "netns": 16,
+        "conntrack": "91",
+        "sandbox_free_bytes": 419179474944,
+        "state_free_bytes": 3907231744
+      },
+      "samples": 213,
+      "last": {
+        "unix_ms": 1796783216092,
+        "node_rss_kib": 7928,
+        "node_fds": 36,
+        "server_rss_kib": 14252,
+        "server_fds": 20,
+        "vmm_fds": 800,
+        "vmm_rss_kib": 217752,
+        "netns": 16,
+        "conntrack": "79",
+        "sandbox_free_bytes": 419236298752,
+        "state_free_bytes": 3905822720
+      }
+    },
+    {
+      "customers": 2,
+      "vms": 16,
+      "first": {
+        "unix_ms": 1796751839567,
+        "node_rss_kib": 7960,
+        "node_fds": 39,
+        "server_rss_kib": 11928,
+        "server_fds": 23,
+        "vmm_fds": 801,
+        "vmm_rss_kib": 358900,
+        "netns": 16,
+        "conntrack": "100",
+        "sandbox_free_bytes": 419177144320,
+        "state_free_bytes": 3907231744
+      },
+      "samples": 5383,
+      "last": {
+        "unix_ms": 1796783344681,
+        "node_rss_kib": 7960,
+        "node_fds": 38,
+        "server_rss_kib": 14164,
+        "server_fds": 21,
+        "vmm_fds": 801,
+        "vmm_rss_kib": 355268,
+        "netns": 17,
+        "conntrack": "79",
+        "sandbox_free_bytes": 419233153024,
+        "state_free_bytes": 3905822720
+      }
+    },
+    {
+      "customers": 2,
+      "vms": 15,
+      "first": {
+        "unix_ms": 1796751925195,
+        "node_rss_kib": 7960,
+        "node_fds": 38,
+        "server_rss_kib": 11892,
+        "server_fds": 21,
+        "vmm_fds": 750,
+        "vmm_rss_kib": 186648,
+        "netns": 15,
+        "conntrack": "90",
+        "sandbox_free_bytes": 419177111552,
+        "state_free_bytes": 3907231744
+      },
+      "samples": 41,
+      "last": {
+        "unix_ms": 1796781882114,
+        "node_rss_kib": 7944,
+        "node_fds": 37,
+        "server_rss_kib": 14188,
+        "server_fds": 20,
+        "vmm_fds": 750,
+        "vmm_rss_kib": 210072,
+        "netns": 16,
+        "conntrack": "96",
+        "sandbox_free_bytes": 419234521088,
+        "state_free_bytes": 3905892352
+      }
+    },
+    {
+      "customers": 1,
+      "vms": 15,
+      "first": {
+        "unix_ms": 1796752144746,
+        "node_rss_kib": 7972,
+        "node_fds": 38,
+        "server_rss_kib": 11920,
+        "server_fds": 21,
+        "vmm_fds": 750,
+        "vmm_rss_kib": 186904,
+        "netns": 16,
+        "conntrack": "80",
+        "sandbox_free_bytes": 419180085248,
+        "state_free_bytes": 3907231744
+      },
+      "samples": 113,
+      "last": {
+        "unix_ms": 1796783060609,
+        "node_rss_kib": 7936,
+        "node_fds": 35,
+        "server_rss_kib": 14260,
+        "server_fds": 21,
+        "vmm_fds": 750,
+        "vmm_rss_kib": 210232,
+        "netns": 15,
+        "conntrack": "79",
+        "sandbox_free_bytes": 419239866368,
+        "state_free_bytes": 3905822720
+      }
+    },
+    {
+      "customers": 2,
+      "vms": 16,
+      "first": {
+        "unix_ms": 1796784224639,
+        "node_rss_kib": 8128,
+        "node_fds": 39,
+        "server_rss_kib": 14460,
+        "server_fds": 23,
+        "vmm_fds": 801,
+        "vmm_rss_kib": 358656,
+        "netns": 16,
+        "conntrack": "94",
+        "sandbox_free_bytes": 419176431616,
+        "state_free_bytes": 3905798144
+      },
+      "samples": 2392,
+      "last": {
+        "unix_ms": 1796797947745,
+        "node_rss_kib": 8172,
+        "node_fds": 39,
+        "server_rss_kib": 14988,
+        "server_fds": 22,
+        "vmm_fds": 801,
+        "vmm_rss_kib": 382512,
+        "netns": 16,
+        "conntrack": "89",
+        "sandbox_free_bytes": 419233013760,
+        "state_free_bytes": 3905249280
+      }
+    },
+    {
+      "customers": 1,
+      "vms": 16,
+      "first": {
+        "unix_ms": 1796784235554,
+        "node_rss_kib": 8100,
+        "node_fds": 37,
+        "server_rss_kib": 14484,
+        "server_fds": 22,
+        "vmm_fds": 800,
+        "vmm_rss_kib": 193920,
+        "netns": 16,
+        "conntrack": "79",
+        "sandbox_free_bytes": 419180285952,
+        "state_free_bytes": 3905798144
+      },
+      "samples": 93,
+      "last": {
+        "unix_ms": 1796797915475,
+        "node_rss_kib": 8100,
+        "node_fds": 37,
+        "server_rss_kib": 15012,
+        "server_fds": 22,
+        "vmm_fds": 800,
+        "vmm_rss_kib": 217800,
+        "netns": 17,
+        "conntrack": "80",
+        "sandbox_free_bytes": 419236089856,
+        "state_free_bytes": 3905249280
+      }
+    },
+    {
+      "customers": 1,
+      "vms": 15,
+      "first": {
+        "unix_ms": 1796784481731,
+        "node_rss_kib": 8124,
+        "node_fds": 36,
+        "server_rss_kib": 14480,
+        "server_fds": 22,
+        "vmm_fds": 750,
+        "vmm_rss_kib": 186536,
+        "netns": 16,
+        "conntrack": "81",
+        "sandbox_free_bytes": 419183788032,
+        "state_free_bytes": 3905798144
+      },
+      "samples": 51,
+      "last": {
+        "unix_ms": 1796797449601,
+        "node_rss_kib": 8172,
+        "node_fds": 39,
+        "server_rss_kib": 14988,
+        "server_fds": 22,
+        "vmm_fds": 750,
+        "vmm_rss_kib": 210228,
+        "netns": 16,
+        "conntrack": "81",
+        "sandbox_free_bytes": 419236360192,
+        "state_free_bytes": 3905249280
+      }
+    },
+    {
+      "customers": 2,
+      "vms": 15,
+      "first": {
+        "unix_ms": 1796784663967,
+        "node_rss_kib": 8152,
+        "node_fds": 37,
+        "server_rss_kib": 14504,
+        "server_fds": 22,
+        "vmm_fds": 750,
+        "vmm_rss_kib": 186580,
+        "netns": 16,
+        "conntrack": "109",
+        "sandbox_free_bytes": 419177177088,
+        "state_free_bytes": 3905798144
+      },
+      "samples": 21,
+      "last": {
+        "unix_ms": 1796797851193,
+        "node_rss_kib": 8156,
+        "node_fds": 37,
+        "server_rss_kib": 14948,
+        "server_fds": 21,
+        "vmm_fds": 750,
+        "vmm_rss_kib": 210276,
+        "netns": 16,
+        "conntrack": "97",
+        "sandbox_free_bytes": 419233050624,
+        "state_free_bytes": 3905249280
+      }
+    },
+    {
+      "customers": 0,
+      "vms": 16,
+      "first": {
+        "unix_ms": 1796797958257,
+        "node_rss_kib": 8140,
+        "node_fds": 37,
+        "server_rss_kib": 15004,
+        "server_fds": 23,
+        "vmm_fds": 800,
+        "vmm_rss_kib": 120408,
+        "netns": 16,
+        "conntrack": "86",
+        "sandbox_free_bytes": 419249688576,
+        "state_free_bytes": 3905249280
+      },
+      "samples": 2,
+      "last": {
+        "unix_ms": 1796797963610,
+        "node_rss_kib": 8140,
+        "node_fds": 37,
+        "server_rss_kib": 15004,
+        "server_fds": 23,
+        "vmm_fds": 800,
+        "vmm_rss_kib": 120408,
+        "netns": 16,
+        "conntrack": "86",
+        "sandbox_free_bytes": 419249688576,
+        "state_free_bytes": 3905249280
+      }
+    }
+  ],
+  "disk_credits": "node launch-bucket balance and per-VM grants; remaining Firecracker byte buckets unavailable",
+  "measured_ms": 57803013.995532006,
+  "slis": {
+    "all": {
+      "create": {
+        "attempts": 6312,
+        "success": 6223,
+        "capacity": 89,
+        "capacity_by_scope": {
+          "host": 89
+        },
+        "failed": 0,
+        "success_rate": 1,
+        "gross_success_rate": 0.9858998732572877,
+        "capacity_rate": 0.014100126742712294,
+        "latency_ms": {
+          "n": 6223,
+          "p50": 59.58525600284338,
+          "p95": 61.5404319986701,
+          "p99": 66.87751699984074,
+          "p999": 82.5287950001657
+        }
+      },
+      "exec": {
+        "attempts": 26590,
+        "success": 26583,
+        "failed": 7,
+        "success_rate": 0.9997367431365175,
+        "customer_timeouts": 201,
+        "latency_ms": {
+          "n": 26583,
+          "p50": 65.22794800065458,
+          "p95": 8238.016483999789,
+          "p99": 8269.227784000337,
+          "p999": 8385.914604999125
+        }
+      },
+      "file_transfer": {
+        "attempts": 13020,
+        "success": 13020,
+        "failed": 0,
+        "success_rate": 1,
+        "upload": {
+          "attempts": 6510,
+          "success": 6510,
+          "failed": 0,
+          "success_rate": 1
+        },
+        "download": {
+          "attempts": 6510,
+          "success": 6510,
+          "failed": 0,
+          "success_rate": 1
+        }
+      },
+      "delete": {
+        "attempts": 6262,
+        "success": 6216,
+        "failed": 46,
+        "success_rate": 0.9926541041200895,
+        "already_absent": 0
+      },
+      "survival": {
+        "unexpected_deaths": 0,
+        "planned_deaths": 7,
+        "sandbox_hours": 29.982581816065178,
+        "deaths_per_1000_hours": 0,
+        "zero_death_95pct_upper_per_1000_hours": 99.91575415125948
+      }
+    },
+    "steady": {
+      "create": {
+        "attempts": 6011,
+        "success": 6011,
+        "capacity": 0,
+        "capacity_by_scope": {},
+        "failed": 0,
+        "success_rate": 1,
+        "gross_success_rate": 1,
+        "capacity_rate": 0,
+        "latency_ms": {
+          "n": 6011,
+          "p50": 59.596178002655506,
+          "p95": 61.53761399537325,
+          "p99": 66.352684000507,
+          "p999": 70.40275800228119
+        }
+      },
+      "exec": {
+        "attempts": 26034,
+        "success": 26033,
+        "failed": 1,
+        "success_rate": 0.9999615886917108,
+        "customer_timeouts": 197,
+        "latency_ms": {
+          "n": 26033,
+          "p50": 65.38394100032747,
+          "p95": 8237.834008999169,
+          "p99": 8268.702469997108,
+          "p999": 8314.880765005946
+        }
+      },
+      "file_transfer": {
+        "attempts": 12808,
+        "success": 12808,
+        "failed": 0,
+        "success_rate": 1,
+        "upload": {
+          "attempts": 6404,
+          "success": 6404,
+          "failed": 0,
+          "success_rate": 1
+        },
+        "download": {
+          "attempts": 6404,
+          "success": 6404,
+          "failed": 0,
+          "success_rate": 1
+        }
+      },
+      "delete": {
+        "attempts": 6012,
+        "success": 6010,
+        "failed": 2,
+        "success_rate": 0.9996673320026613,
+        "already_absent": 0
+      },
+      "survival": {
+        "unexpected_deaths": 0,
+        "planned_deaths": 0,
+        "sandbox_hours": 29.402860823439624,
+        "deaths_per_1000_hours": 0,
+        "zero_death_95pct_upper_per_1000_hours": 101.88574137540479
+      }
+    }
+  },
+  "gate": {
+    "status": "flagged",
+    "failed": [
+      "delete",
+      "reboot",
+      "crash-host",
+      "full-state",
+      "near-full-sandboxes",
+      "runner-loss",
+      "spot-notice",
+      "upgrade",
+      "run, cleanup, telemetry or clone-init validation"
+    ],
+    "insufficient": [
+      "100 sandbox-hours",
+      "24 hours of soak",
+      "reboot",
+      "crash-host",
+      "full-state",
+      "sqlite-read-only",
+      "sqlite-fsync",
+      "near-full-sandboxes",
+      "runner-loss",
+      "spot-notice",
+      "upgrade",
+      "three simultaneous workload roles"
+    ],
+    "mode": "release"
+  },
+  "final_checkpoint": {
+    "unix_ms": 1796797963610,
+    "boot_id": "426db409-39a4-4a6a-ad69-1efbffd7408d",
+    "services": {
+      "paperplanes-node": {
+        "pid": 1928,
+        "fds": 37,
+        "rss_kib": {
+          "VmRSS": 8140,
+          "RssAnon": 1976,
+          "RssFile": 6164
+        }
+      },
+      "paperplanes-server": {
+        "pid": 2140,
+        "fds": 23,
+        "rss_kib": {
+          "VmRSS": 15004,
+          "RssAnon": 6944,
+          "RssFile": 8060
+        }
+      }
+    },
+    "psi_us": {
+      "cpu": {
+        "some": 10039945,
+        "full": 0
+      },
+      "memory": {
+        "some": 233,
+        "full": 232
+      },
+      "io": {
+        "some": 17980452,
+        "full": 17900301
+      }
+    },
+    "memory_kib": {
+      "MemTotal": 60294096,
+      "MemAvailable": 58377472,
+      "SwapFree": 0
+    },
+    "oom_kills": {
+      "oom_kill": 0
+    },
+    "file_nr": [
+      "2084",
+      "0",
+      "9223372036854775807"
+    ],
+    "conntrack": {
+      "count": "86\n",
+      "max": "1048576\n"
+    },
+    "sandbox_fs": {
+      "available_bytes": 419249688576,
+      "free_inodes": 209714942,
+      "read_only": false,
+      "device": "259:2",
+      "diskstats": [
+        10224,
+        2,
+        1336020,
+        8151,
+        278693,
+        23407,
+        12282679,
+        516303,
+        0,
+        205630,
+        524455,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ]
+    },
+    "state_fs": {
+      "available_bytes": 3905249280,
+      "free_inodes": 262129,
+      "read_only": false,
+      "device": "252:0",
+      "diskstats": [
+        954,
+        0,
+        52330,
+        635,
+        32672,
+        0,
+        432056,
+        31582,
+        0,
+        21918,
+        32217,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ]
+    },
+    "state_mount": {
+      "source": "/dev/mapper/pp-rel13-state",
+      "uuid": "da136155-e452-4056-b1a7-6d60bbdd929a",
+      "fstype": "ext4",
+      "options": "rw,relatime,errors=remount-ro",
+      "writable": true
+    },
+    "sqlite": {
+      "active": {},
+      "tombstones": 6725,
+      "quick_check": [
+        "ok"
+      ]
+    },
+    "node_diagnostics": {
+      "instances": [
+        {
+          "sandbox_id": "133e3605-4195-4fca-bdc1-9418870774ec",
+          "instance_id": "133e3605-4195-4fca-bdc1-9418870774ec",
+          "internal": true,
+          "disk_credit_mib": 0,
+          "numa_node": 0
+        },
+        {
+          "sandbox_id": "112d0a14-5fe3-4186-9b13-c387b7a60f3d",
+          "instance_id": "112d0a14-5fe3-4186-9b13-c387b7a60f3d",
+          "internal": true,
+          "disk_credit_mib": 0,
+          "numa_node": 0
+        },
+        {
+          "sandbox_id": "66f1ed14-7664-4e6f-9695-349c3b7359e3",
+          "instance_id": "66f1ed14-7664-4e6f-9695-349c3b7359e3",
+          "internal": true,
+          "disk_credit_mib": 0,
+          "numa_node": 0
+        },
+        {
+          "sandbox_id": "66012d98-ac05-42cb-bf46-af285ca48b3d",
+          "instance_id": "66012d98-ac05-42cb-bf46-af285ca48b3d",
+          "internal": true,
+          "disk_credit_mib": 0,
+          "numa_node": 0
+        },
+        {
+          "sandbox_id": "bc336412-2753-4c0b-90f0-deaaea0cb1e6",
+          "instance_id": "bc336412-2753-4c0b-90f0-deaaea0cb1e6",
+          "internal": true,
+          "disk_credit_mib": 0,
+          "numa_node": 0
+        },
+        {
+          "sandbox_id": "a6e3ec69-19da-4c3f-8baa-e0c3c99d5b1c",
+          "instance_id": "a6e3ec69-19da-4c3f-8baa-e0c3c99d5b1c",
+          "internal": true,
+          "disk_credit_mib": 0,
+          "numa_node": 0
+        },
+        {
+          "sandbox_id": "fafd2701-c17a-4cdf-afb9-47fecb45aca4",
+          "instance_id": "fafd2701-c17a-4cdf-afb9-47fecb45aca4",
+          "internal": true,
+          "disk_credit_mib": 0,
+          "numa_node": 0
+        },
+        {
+          "sandbox_id": "bf931116-1c9e-4c7f-8497-fa3f753281b2",
+          "instance_id": "bf931116-1c9e-4c7f-8497-fa3f753281b2",
+          "internal": true,
+          "disk_credit_mib": 0,
+          "numa_node": 0
+        },
+        {
+          "sandbox_id": "1326a51c-f8a0-466f-b8c2-2ce9e9cbbe0f",
+          "instance_id": "1326a51c-f8a0-466f-b8c2-2ce9e9cbbe0f",
+          "internal": true,
+          "disk_credit_mib": 0,
+          "numa_node": 0
+        },
+        {
+          "sandbox_id": "8b7dc5f3-b82d-4b8a-8f11-d3e6ab22de50",
+          "instance_id": "8b7dc5f3-b82d-4b8a-8f11-d3e6ab22de50",
+          "internal": true,
+          "disk_credit_mib": 0,
+          "numa_node": 0
+        },
+        {
+          "sandbox_id": "f0af9ec0-4e27-4a3b-acc2-047ddee3b378",
+          "instance_id": "f0af9ec0-4e27-4a3b-acc2-047ddee3b378",
+          "internal": true,
+          "disk_credit_mib": 0,
+          "numa_node": 0
+        },
+        {
+          "sandbox_id": "aaf2c74d-6332-467b-b481-ddb8db49323d",
+          "instance_id": "aaf2c74d-6332-467b-b481-ddb8db49323d",
+          "internal": true,
+          "disk_credit_mib": 0,
+          "numa_node": 0
+        },
+        {
+          "sandbox_id": "8f948609-edc9-47b5-ab44-ea1f1463311c",
+          "instance_id": "8f948609-edc9-47b5-ab44-ea1f1463311c",
+          "internal": true,
+          "disk_credit_mib": 0,
+          "numa_node": 0
+        },
+        {
+          "sandbox_id": "393a82a4-e9c6-426c-8f73-1cf9539b8665",
+          "instance_id": "393a82a4-e9c6-426c-8f73-1cf9539b8665",
+          "internal": true,
+          "disk_credit_mib": 0,
+          "numa_node": 0
+        },
+        {
+          "sandbox_id": "e13ca9ff-7402-4049-9803-b1886b71d639",
+          "instance_id": "e13ca9ff-7402-4049-9803-b1886b71d639",
+          "internal": true,
+          "disk_credit_mib": 0,
+          "numa_node": 0
+        },
+        {
+          "sandbox_id": "3a2fe297-00aa-4557-bd8a-222a2949d700",
+          "instance_id": "3a2fe297-00aa-4557-bd8a-222a2949d700",
+          "internal": true,
+          "disk_credit_mib": 0,
+          "numa_node": 0
+        }
+      ],
+      "launch_credits": {
+        "available_mib": 2561,
+        "capacity_mib": 12288,
+        "granted_mib": 1731442,
+        "refill_mib_per_second": 125
+      },
+      "capacity": {
+        "host_logical_cpus": 48,
+        "cpu_oversubscription": 1,
+        "committed_vcpus": 16,
+        "vcpu_limit": 48,
+        "host_memory_mib": 58880,
+        "available_memory_mib": 57009,
+        "memory_reserve_mib": 2048,
+        "memory_oversubscription": 1,
+        "committed_memory_mib": 27648,
+        "memory_limit_mib": 56832,
+        "disk_swap_mib": 0,
+        "free_disk_swap_mib": 0,
+        "memory_full_pressure": false
+      },
+      "numa_nodes": [
+        {
+          "node": 0,
+          "logical_cpus": 24,
+          "committed_vcpus": 16,
+          "vcpu_limit": 24,
+          "memory_mib": 58880,
+          "available_memory_mib": 57197,
+          "memory_reserve_mib": 2048,
+          "committed_memory_mib": 27648,
+          "memory_limit_mib": 56832
+        }
+      ]
+    },
+    "diagnostic_monotonic_ms": 13805721,
+    "taps": {
+      "pp-0104cd675b5849329c87f7116e48f8b1": true,
+      "pp-0a3e116fa8e84729b77f13b42f7cc32e": true,
+      "pp-1698b90fa75e4975afe7a461c9ca72a9": true,
+      "pp-2c34754159c94fd8a42c8ac9955f826d": true,
+      "pp-3b4f447a30a943d7bfd038b5a4b45728": true,
+      "pp-4d536ca5cfdb4ecd97feaed72e56f8ba": true,
+      "pp-52ac1929429645eebf787a96bb6fc73d": true,
+      "pp-6678e63bf0d14e05b5da082f375bea1c": true,
+      "pp-66fb0f376f3e450b8eacd1f25354825a": true,
+      "pp-679d7e683cb745e48846e891f97b1001": true,
+      "pp-6b88b9cad14d4f87ba2ad2efaf1990e8": true,
+      "pp-934098b7efc94fd2a4119b46d1bde443": true,
+      "pp-a02c83dc41e346bbb012b4668477bf8f": true,
+      "pp-f6bb184617f34d70bcacbdc5671a8628": true,
+      "pp-fe2b76947d4b45b8ab48b7ef7ece1c6f": true,
+      "pp-ff2a5ea1252c4f4ebc7449b2b7e38ec0": true
+    },
+    "jails": {
+      "133e3605-4195-4fca-bdc1-9418870774ec": {
+        "network": {
+          "namespace": "pp-1698b90fa75e4975afe7a461c9ca72a9",
+          "host_dev": "ppv00f1698b90f",
+          "tap": "tap0",
+          "table": "pp_1698b90fa75e4975afe7a461c9ca72a9",
+          "host_ip": "198.18.0.61",
+          "namespace_ip": "198.18.0.62"
+        },
+        "slot": 15,
+        "recorded_disk_limit": {
+          "bandwidth": {
+            "size": 6553600,
+            "one_time_burst": 0,
+            "refill_time": 100
+          }
+        }
+      },
+      "1326a51c-f8a0-466f-b8c2-2ce9e9cbbe0f": {
+        "network": {
+          "namespace": "pp-66fb0f376f3e450b8eacd1f25354825a",
+          "host_dev": "ppv00c66fb0f37",
+          "tap": "tap0",
+          "table": "pp_66fb0f376f3e450b8eacd1f25354825a",
+          "host_ip": "198.18.0.49",
+          "namespace_ip": "198.18.0.50"
+        },
+        "slot": 12,
+        "recorded_disk_limit": {
+          "bandwidth": {
+            "size": 6553600,
+            "one_time_burst": 0,
+            "refill_time": 100
+          }
+        }
+      },
+      "66f1ed14-7664-4e6f-9695-349c3b7359e3": {
+        "network": {
+          "namespace": "pp-0104cd675b5849329c87f7116e48f8b1",
+          "host_dev": "ppv00b0104cd67",
+          "tap": "tap0",
+          "table": "pp_0104cd675b5849329c87f7116e48f8b1",
+          "host_ip": "198.18.0.45",
+          "namespace_ip": "198.18.0.46"
+        },
+        "slot": 11,
+        "recorded_disk_limit": {
+          "bandwidth": {
+            "size": 6553600,
+            "one_time_burst": 0,
+            "refill_time": 100
+          }
+        }
+      },
+      "393a82a4-e9c6-426c-8f73-1cf9539b8665": {
+        "network": {
+          "namespace": "pp-6b88b9cad14d4f87ba2ad2efaf1990e8",
+          "host_dev": "ppv00a6b88b9ca",
+          "tap": "tap0",
+          "table": "pp_6b88b9cad14d4f87ba2ad2efaf1990e8",
+          "host_ip": "198.18.0.41",
+          "namespace_ip": "198.18.0.42"
+        },
+        "slot": 10,
+        "recorded_disk_limit": {
+          "bandwidth": {
+            "size": 6553600,
+            "one_time_burst": 0,
+            "refill_time": 100
+          }
+        }
+      },
+      "f0af9ec0-4e27-4a3b-acc2-047ddee3b378": {
+        "network": {
+          "namespace": "pp-4d536ca5cfdb4ecd97feaed72e56f8ba",
+          "host_dev": "ppv0094d536ca5",
+          "tap": "tap0",
+          "table": "pp_4d536ca5cfdb4ecd97feaed72e56f8ba",
+          "host_ip": "198.18.0.37",
+          "namespace_ip": "198.18.0.38"
+        },
+        "slot": 9,
+        "recorded_disk_limit": {
+          "bandwidth": {
+            "size": 6553600,
+            "one_time_burst": 0,
+            "refill_time": 100
+          }
+        }
+      },
+      "112d0a14-5fe3-4186-9b13-c387b7a60f3d": {
+        "network": {
+          "namespace": "pp-ff2a5ea1252c4f4ebc7449b2b7e38ec0",
+          "host_dev": "ppv008ff2a5ea1",
+          "tap": "tap0",
+          "table": "pp_ff2a5ea1252c4f4ebc7449b2b7e38ec0",
+          "host_ip": "198.18.0.33",
+          "namespace_ip": "198.18.0.34"
+        },
+        "slot": 8,
+        "recorded_disk_limit": {
+          "bandwidth": {
+            "size": 6553600,
+            "one_time_burst": 0,
+            "refill_time": 100
+          }
+        }
+      },
+      "fafd2701-c17a-4cdf-afb9-47fecb45aca4": {
+        "network": {
+          "namespace": "pp-3b4f447a30a943d7bfd038b5a4b45728",
+          "host_dev": "ppv0073b4f447a",
+          "tap": "tap0",
+          "table": "pp_3b4f447a30a943d7bfd038b5a4b45728",
+          "host_ip": "198.18.0.29",
+          "namespace_ip": "198.18.0.30"
+        },
+        "slot": 7,
+        "recorded_disk_limit": {
+          "bandwidth": {
+            "size": 6553600,
+            "one_time_burst": 0,
+            "refill_time": 100
+          }
+        }
+      },
+      "66012d98-ac05-42cb-bf46-af285ca48b3d": {
+        "network": {
+          "namespace": "pp-6678e63bf0d14e05b5da082f375bea1c",
+          "host_dev": "ppv0066678e63b",
+          "tap": "tap0",
+          "table": "pp_6678e63bf0d14e05b5da082f375bea1c",
+          "host_ip": "198.18.0.25",
+          "namespace_ip": "198.18.0.26"
+        },
+        "slot": 6,
+        "recorded_disk_limit": {
+          "bandwidth": {
+            "size": 6553600,
+            "one_time_burst": 0,
+            "refill_time": 100
+          }
+        }
+      },
+      "e13ca9ff-7402-4049-9803-b1886b71d639": {
+        "network": {
+          "namespace": "pp-52ac1929429645eebf787a96bb6fc73d",
+          "host_dev": "ppv00552ac1929",
+          "tap": "tap0",
+          "table": "pp_52ac1929429645eebf787a96bb6fc73d",
+          "host_ip": "198.18.0.21",
+          "namespace_ip": "198.18.0.22"
+        },
+        "slot": 5,
+        "recorded_disk_limit": {
+          "bandwidth": {
+            "size": 6553600,
+            "one_time_burst": 0,
+            "refill_time": 100
+          }
+        }
+      },
+      "bc336412-2753-4c0b-90f0-deaaea0cb1e6": {
+        "network": {
+          "namespace": "pp-fe2b76947d4b45b8ab48b7ef7ece1c6f",
+          "host_dev": "ppv004fe2b7694",
+          "tap": "tap0",
+          "table": "pp_fe2b76947d4b45b8ab48b7ef7ece1c6f",
+          "host_ip": "198.18.0.17",
+          "namespace_ip": "198.18.0.18"
+        },
+        "slot": 4,
+        "recorded_disk_limit": {
+          "bandwidth": {
+            "size": 6553600,
+            "one_time_burst": 0,
+            "refill_time": 100
+          }
+        }
+      },
+      "8f948609-edc9-47b5-ab44-ea1f1463311c": {
+        "network": {
+          "namespace": "pp-934098b7efc94fd2a4119b46d1bde443",
+          "host_dev": "ppv003934098b7",
+          "tap": "tap0",
+          "table": "pp_934098b7efc94fd2a4119b46d1bde443",
+          "host_ip": "198.18.0.13",
+          "namespace_ip": "198.18.0.14"
+        },
+        "slot": 3,
+        "recorded_disk_limit": {
+          "bandwidth": {
+            "size": 6553600,
+            "one_time_burst": 0,
+            "refill_time": 100
+          }
+        }
+      },
+      "8b7dc5f3-b82d-4b8a-8f11-d3e6ab22de50": {
+        "network": {
+          "namespace": "pp-0a3e116fa8e84729b77f13b42f7cc32e",
+          "host_dev": "ppv0020a3e116f",
+          "tap": "tap0",
+          "table": "pp_0a3e116fa8e84729b77f13b42f7cc32e",
+          "host_ip": "198.18.0.9",
+          "namespace_ip": "198.18.0.10"
+        },
+        "slot": 2,
+        "recorded_disk_limit": {
+          "bandwidth": {
+            "size": 6553600,
+            "one_time_burst": 0,
+            "refill_time": 100
+          }
+        }
+      },
+      "a6e3ec69-19da-4c3f-8baa-e0c3c99d5b1c": {
+        "network": {
+          "namespace": "pp-2c34754159c94fd8a42c8ac9955f826d",
+          "host_dev": "ppv0002c347541",
+          "tap": "tap0",
+          "table": "pp_2c34754159c94fd8a42c8ac9955f826d",
+          "host_ip": "198.18.0.1",
+          "namespace_ip": "198.18.0.2"
+        },
+        "slot": 0,
+        "recorded_disk_limit": {
+          "bandwidth": {
+            "size": 6553600,
+            "one_time_burst": 0,
+            "refill_time": 100
+          }
+        }
+      },
+      "aaf2c74d-6332-467b-b481-ddb8db49323d": {
+        "network": {
+          "namespace": "pp-a02c83dc41e346bbb012b4668477bf8f",
+          "host_dev": "ppv001a02c83dc",
+          "tap": "tap0",
+          "table": "pp_a02c83dc41e346bbb012b4668477bf8f",
+          "host_ip": "198.18.0.5",
+          "namespace_ip": "198.18.0.6"
+        },
+        "slot": 1,
+        "recorded_disk_limit": {
+          "bandwidth": {
+            "size": 6553600,
+            "one_time_burst": 0,
+            "refill_time": 100
+          }
+        }
+      },
+      "bf931116-1c9e-4c7f-8497-fa3f753281b2": {
+        "network": {
+          "namespace": "pp-f6bb184617f34d70bcacbdc5671a8628",
+          "host_dev": "ppv00ef6bb1846",
+          "tap": "tap0",
+          "table": "pp_f6bb184617f34d70bcacbdc5671a8628",
+          "host_ip": "198.18.0.57",
+          "namespace_ip": "198.18.0.58"
+        },
+        "slot": 14,
+        "recorded_disk_limit": {
+          "bandwidth": {
+            "size": 6553600,
+            "one_time_burst": 0,
+            "refill_time": 100
+          }
+        }
+      },
+      "3a2fe297-00aa-4557-bd8a-222a2949d700": {
+        "network": {
+          "namespace": "pp-679d7e683cb745e48846e891f97b1001",
+          "host_dev": "ppv00d679d7e68",
+          "tap": "tap0",
+          "table": "pp_679d7e683cb745e48846e891f97b1001",
+          "host_ip": "198.18.0.53",
+          "namespace_ip": "198.18.0.54"
+        },
+        "slot": 13,
+        "recorded_disk_limit": {
+          "bandwidth": {
+            "size": 6553600,
+            "one_time_burst": 0,
+            "refill_time": 100
+          }
+        }
+      }
+    },
+    "cgroups": {
+      "66012d98-ac05-42cb-bf46-af285ca48b3d": [
+        {
+          "pid": 3496,
+          "fds": 50,
+          "rss_kib": {
+            "VmRSS": 7528,
+            "RssAnon": 804,
+            "RssFile": 6720
+          }
+        }
+      ],
+      "8b7dc5f3-b82d-4b8a-8f11-d3e6ab22de50": [
+        {
+          "pid": 3513,
+          "fds": 50,
+          "rss_kib": {
+            "VmRSS": 7528,
+            "RssAnon": 804,
+            "RssFile": 6720
+          }
+        }
+      ],
+      "1326a51c-f8a0-466f-b8c2-2ce9e9cbbe0f": [
+        {
+          "pid": 3472,
+          "fds": 50,
+          "rss_kib": {
+            "VmRSS": 7524,
+            "RssAnon": 800,
+            "RssFile": 6720
+          }
+        }
+      ],
+      "fafd2701-c17a-4cdf-afb9-47fecb45aca4": [
+        {
+          "pid": 3492,
+          "fds": 50,
+          "rss_kib": {
+            "VmRSS": 7528,
+            "RssAnon": 804,
+            "RssFile": 6720
+          }
+        }
+      ],
+      "66f1ed14-7664-4e6f-9695-349c3b7359e3": [
+        {
+          "pid": 3476,
+          "fds": 50,
+          "rss_kib": {
+            "VmRSS": 7528,
+            "RssAnon": 804,
+            "RssFile": 6720
+          }
+        }
+      ],
+      "a6e3ec69-19da-4c3f-8baa-e0c3c99d5b1c": [
+        {
+          "pid": 3517,
+          "fds": 50,
+          "rss_kib": {
+            "VmRSS": 7528,
+            "RssAnon": 804,
+            "RssFile": 6720
+          }
+        }
+      ],
+      "3a2fe297-00aa-4557-bd8a-222a2949d700": [
+        {
+          "pid": 348560,
+          "fds": 50,
+          "rss_kib": {
+            "VmRSS": 7516,
+            "RssAnon": 792,
+            "RssFile": 6720
+          }
+        }
+      ],
+      "bc336412-2753-4c0b-90f0-deaaea0cb1e6": [
+        {
+          "pid": 3504,
+          "fds": 50,
+          "rss_kib": {
+            "VmRSS": 7532,
+            "RssAnon": 808,
+            "RssFile": 6720
+          }
+        }
+      ],
+      "bf931116-1c9e-4c7f-8497-fa3f753281b2": [
+        {
+          "pid": 348547,
+          "fds": 50,
+          "rss_kib": {
+            "VmRSS": 7516,
+            "RssAnon": 792,
+            "RssFile": 6720
+          }
+        }
+      ],
+      "133e3605-4195-4fca-bdc1-9418870774ec": [
+        {
+          "pid": 3468,
+          "fds": 50,
+          "rss_kib": {
+            "VmRSS": 7524,
+            "RssAnon": 800,
+            "RssFile": 6720
+          }
+        }
+      ],
+      "112d0a14-5fe3-4186-9b13-c387b7a60f3d": [
+        {
+          "pid": 3488,
+          "fds": 50,
+          "rss_kib": {
+            "VmRSS": 7528,
+            "RssAnon": 804,
+            "RssFile": 6720
+          }
+        }
+      ],
+      "e13ca9ff-7402-4049-9803-b1886b71d639": [
+        {
+          "pid": 3500,
+          "fds": 50,
+          "rss_kib": {
+            "VmRSS": 7528,
+            "RssAnon": 804,
+            "RssFile": 6720
+          }
+        }
+      ],
+      "f0af9ec0-4e27-4a3b-acc2-047ddee3b378": [
+        {
+          "pid": 3484,
+          "fds": 50,
+          "rss_kib": {
+            "VmRSS": 7528,
+            "RssAnon": 804,
+            "RssFile": 6720
+          }
+        }
+      ],
+      "aaf2c74d-6332-467b-b481-ddb8db49323d": [
+        {
+          "pid": 72699,
+          "fds": 50,
+          "rss_kib": {
+            "VmRSS": 7532,
+            "RssAnon": 808,
+            "RssFile": 6720
+          }
+        }
+      ],
+      "393a82a4-e9c6-426c-8f73-1cf9539b8665": [
+        {
+          "pid": 3480,
+          "fds": 50,
+          "rss_kib": {
+            "VmRSS": 7524,
+            "RssAnon": 800,
+            "RssFile": 6720
+          }
+        }
+      ],
+      "8f948609-edc9-47b5-ab44-ea1f1463311c": [
+        {
+          "pid": 3508,
+          "fds": 50,
+          "rss_kib": {
+            "VmRSS": 7516,
+            "RssAnon": 792,
+            "RssFile": 6720
+          }
+        }
+      ]
+    },
+    "netns": [
+      "pp-0104cd675b5849329c87f7116e48f8b1",
+      "pp-0a3e116fa8e84729b77f13b42f7cc32e",
+      "pp-1698b90fa75e4975afe7a461c9ca72a9",
+      "pp-2c34754159c94fd8a42c8ac9955f826d",
+      "pp-3b4f447a30a943d7bfd038b5a4b45728",
+      "pp-4d536ca5cfdb4ecd97feaed72e56f8ba",
+      "pp-52ac1929429645eebf787a96bb6fc73d",
+      "pp-6678e63bf0d14e05b5da082f375bea1c",
+      "pp-66fb0f376f3e450b8eacd1f25354825a",
+      "pp-679d7e683cb745e48846e891f97b1001",
+      "pp-6b88b9cad14d4f87ba2ad2efaf1990e8",
+      "pp-934098b7efc94fd2a4119b46d1bde443",
+      "pp-a02c83dc41e346bbb012b4668477bf8f",
+      "pp-f6bb184617f34d70bcacbdc5671a8628",
+      "pp-fe2b76947d4b45b8ab48b7ef7ece1c6f",
+      "pp-ff2a5ea1252c4f4ebc7449b2b7e38ec0"
+    ],
+    "host_veths": [
+      "ppv0002c347541",
+      "ppv001a02c83dc",
+      "ppv0020a3e116f",
+      "ppv003934098b7",
+      "ppv004fe2b7694",
+      "ppv00552ac1929",
+      "ppv0066678e63b",
+      "ppv0073b4f447a",
+      "ppv008ff2a5ea1",
+      "ppv0094d536ca5",
+      "ppv00a6b88b9ca",
+      "ppv00b0104cd67",
+      "ppv00c66fb0f37",
+      "ppv00d679d7e68",
+      "ppv00ef6bb1846",
+      "ppv00f1698b90f"
+    ],
+    "mounts": [
+      [
+        3468,
+        "/jails/firecracker/133e3605-4195-4fca-bdc1-9418870774ec/root",
+        "/"
+      ],
+      [
+        3472,
+        "/jails/firecracker/1326a51c-f8a0-466f-b8c2-2ce9e9cbbe0f/root",
+        "/"
+      ],
+      [
+        3476,
+        "/jails/firecracker/66f1ed14-7664-4e6f-9695-349c3b7359e3/root",
+        "/"
+      ],
+      [
+        3480,
+        "/jails/firecracker/393a82a4-e9c6-426c-8f73-1cf9539b8665/root",
+        "/"
+      ],
+      [
+        3484,
+        "/jails/firecracker/f0af9ec0-4e27-4a3b-acc2-047ddee3b378/root",
+        "/"
+      ],
+      [
+        3488,
+        "/jails/firecracker/112d0a14-5fe3-4186-9b13-c387b7a60f3d/root",
+        "/"
+      ],
+      [
+        3492,
+        "/jails/firecracker/fafd2701-c17a-4cdf-afb9-47fecb45aca4/root",
+        "/"
+      ],
+      [
+        3496,
+        "/jails/firecracker/66012d98-ac05-42cb-bf46-af285ca48b3d/root",
+        "/"
+      ],
+      [
+        3500,
+        "/jails/firecracker/e13ca9ff-7402-4049-9803-b1886b71d639/root",
+        "/"
+      ],
+      [
+        3504,
+        "/jails/firecracker/bc336412-2753-4c0b-90f0-deaaea0cb1e6/root",
+        "/"
+      ],
+      [
+        3508,
+        "/jails/firecracker/8f948609-edc9-47b5-ab44-ea1f1463311c/root",
+        "/"
+      ],
+      [
+        3513,
+        "/jails/firecracker/8b7dc5f3-b82d-4b8a-8f11-d3e6ab22de50/root",
+        "/"
+      ],
+      [
+        3517,
+        "/jails/firecracker/a6e3ec69-19da-4c3f-8baa-e0c3c99d5b1c/root",
+        "/"
+      ],
+      [
+        72699,
+        "/jails/firecracker/aaf2c74d-6332-467b-b481-ddb8db49323d/root",
+        "/"
+      ],
+      [
+        348547,
+        "/jails/firecracker/bf931116-1c9e-4c7f-8497-fa3f753281b2/root",
+        "/"
+      ],
+      [
+        348560,
+        "/jails/firecracker/3a2fe297-00aa-4557-bd8a-222a2949d700/root",
+        "/"
+      ]
+    ]
+  },
+  "final_leaks": [],
+  "final_credits": {
+    "ok": true,
+    "restarted": true,
+    "current": {
+      "available_mib": 2561,
+      "capacity_mib": 12288,
+      "granted_mib": 1731442,
+      "refill_mib_per_second": 125
+    }
+  }
+}

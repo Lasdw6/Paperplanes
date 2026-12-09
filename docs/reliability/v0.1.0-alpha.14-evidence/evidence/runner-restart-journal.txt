@@ -1,0 +1,61 @@
+Dec 09 06:32:22 ip-10-255-241-39 systemd[1]: Starting apt-daily-upgrade.service - Daily apt upgrade and clean activities...
+Dec 09 06:32:26 ip-10-255-241-39 apt.systemd.daily[107343]: /usr/bin/unattended-upgrade:567: DeprecationWarning: This process (pid=107343) is multi-threaded, use of fork() may lead to deadlocks in the child.
+Dec 09 06:32:26 ip-10-255-241-39 apt.systemd.daily[107343]:   pid = os.fork()
+Dec 09 06:32:30 ip-10-255-241-39 systemd[1]: Stopping pp-gate-runtime.service - /bin/bash /home/ubuntu/pp-test/resume-runtime.sh runtime...
+Dec 09 06:32:43 ip-10-255-241-39 bash[7830]: # Reliability soak f91ec81c-77a1-43e0-b658-12df93a357df
+Dec 09 06:32:43 ip-10-255-241-39 bash[7830]: Gate **flagged** · target 2 sandboxes · 963.4 minutes
+Dec 09 06:32:43 ip-10-255-241-39 bash[7830]: | Window | Create | Capacity | Create p50 / p95 / p99 (ms) | Exec | Exec p50 / p95 / p99 (ms) | File transfer | Delete | Deaths / sandbox-hours |
+Dec 09 06:32:43 ip-10-255-241-39 bash[7830]: | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+Dec 09 06:32:43 ip-10-255-241-39 bash[7830]: | all | 100.000% | 1.410% | 60 / 62 / 67 | 99.974% | 65 / 8238 / 8269 | 100.000% | 99.265% | 0 / 29.983 |
+Dec 09 06:32:43 ip-10-255-241-39 bash[7830]: | steady | 100.000% | 0.000% | 60 / 62 / 66 | 99.996% | 65 / 8238 / 8269 | 100.000% | 99.967% | 0 / 29.403 |
+Dec 09 06:32:43 ip-10-255-241-39 bash[7830]: ## Host interruptions (2)
+Dec 09 06:32:43 ip-10-255-241-39 bash[7830]: - reboot at 2026-12-08T17:29:10.264Z · host returned 2026-12-08T17:43:00.630Z · 911 affected observations
+Dec 09 06:32:43 ip-10-255-241-39 bash[7830]: - crash-host at 2026-12-09T02:29:11.982Z · host returned 2026-12-09T02:42:51.339Z · 1337 affected observations
+Dec 09 06:32:43 ip-10-255-241-39 bash[7830]: | Fault | Result | Recovery | Recovery (ms) | Probe creates (during / total) | Probe capacity rejections | Failed checks |
+Dec 09 06:32:43 ip-10-255-241-39 bash[7830]: | --- | --- | --- | --- | --- | --- | --- |
+Dec 09 06:32:43 ip-10-255-241-39 bash[7830]: | kill-server | pass | recovered | 9063 | 10 / 10 | 0 |  |
+Dec 09 06:32:43 ip-10-255-241-39 bash[7830]: | restart-server | pass | recovered | 9068 | 10 / 10 | 0 |  |
+Dec 09 06:32:43 ip-10-255-241-39 bash[7830]: | restart-pilot | pass | recovered | 2718 | 75 / 79 | 0 |  |
+Dec 09 06:32:43 ip-10-255-241-39 bash[7830]: | pilot-loss | pass | recovered | 0 | 77 / 84 | 0 |  |
+Dec 09 06:32:43 ip-10-255-241-39 bash[7830]: | kill-vmm | pass | recovered | 3068 | 4 / 4 | 0 |  |
+Dec 09 06:32:43 ip-10-255-241-39 bash[7830]: | kill-node | pass | recovered | 27832 | 5 / 5 | 0 |  |
+Dec 09 06:32:43 ip-10-255-241-39 bash[7830]: | restart-node | pass | recovered | 26685 | 5 / 5 | 0 |  |
+Dec 09 06:32:43 ip-10-255-241-39 bash[7830]: | reboot | fail | unobserved (no eligible probes) | n/a | 834 / 834 | 0 | three fresh create and exec round trips |
+Dec 09 06:32:43 ip-10-255-241-39 bash[7830]: | near-full-sandboxes | fail | recovered | 2748 | 75 / 79 | 70 | create behavior during confirmed storage fault |
+Dec 09 06:32:43 ip-10-255-241-39 bash[7830]: | full-sandboxes | pass | recovered | 2734 | 75 / 79 | 66 |  |
+Dec 09 06:32:43 ip-10-255-241-39 bash[7830]: | full-state | fail | unobserved (fault execution or observation incomplete) | n/a | n/a / 1 | 0 | fault execution and observation |
+Dec 09 06:32:43 ip-10-255-241-39 bash[7830]: | host-memory-pressure | pass | recovered | 2778 | 60 / 98 | 50 |  |
+Dec 09 06:32:43 ip-10-255-241-39 bash[7830]: | guest-oom | pass | recovered | 4063 | 5 / 5 | 0 |  |
+Dec 09 06:32:43 ip-10-255-241-39 bash[7830]: | clock-skew | pass | recovered | 2662 | 75 / 79 | 0 |  |
+Dec 09 06:32:43 ip-10-255-241-39 bash[7830]: | runner-loss | fail | recovered | 3974 | 0 / 4 | 0 | runner lost transport during partition, independent data-plane probe remained available |
+Dec 09 06:32:43 ip-10-255-241-39 bash[7830]: | spot-notice | fail | recovered | 0 | 75 / 79 | 0 | consumer observed the interruption notice |
+Dec 09 06:32:43 ip-10-255-241-39 bash[7830]: | crash-host | fail | unobserved (no eligible probes) | n/a | 8 / 8 | 0 | three fresh create and exec round trips |
+Dec 09 06:32:43 ip-10-255-241-39 bash[7830]: | upgrade | fail | recovered | 3068 | 4 / 4 | 0 | fault applied, next version installed under load |
+Dec 09 06:32:43 ip-10-255-241-39 bash[7830]: Final resource findings none
+Dec 09 06:32:43 ip-10-255-241-39 systemd[1]: pp-gate-runtime.service: Deactivated successfully.
+Dec 09 06:32:43 ip-10-255-241-39 systemd[1]: Stopped pp-gate-runtime.service - /bin/bash /home/ubuntu/pp-test/resume-runtime.sh runtime.
+Dec 09 06:32:43 ip-10-255-241-39 systemd[1]: pp-gate-runtime.service: Consumed 16min 27.004s CPU time, 235.4M memory peak, 0B memory swap peak.
+Dec 09 06:32:43 ip-10-255-241-39 systemd[1]: Started pp-gate-runtime.service - /bin/bash /home/ubuntu/pp-test/resume-runtime.sh runtime.
+Dec 09 06:32:45 ip-10-255-241-39 apt.systemd.daily[107343]: /usr/bin/unattended-upgrade:567: DeprecationWarning: This process (pid=107343) is multi-threaded, use of fork() may lead to deadlocks in the child.
+Dec 09 06:32:45 ip-10-255-241-39 apt.systemd.daily[107343]:   pid = os.fork()
+Dec 09 06:32:45 ip-10-255-241-39 adduser[108678]: The home dir /nonexistent you specified can't be accessed: No such file or directory
+Dec 09 06:32:45 ip-10-255-241-39 adduser[108678]: The system user `messagebus' already exists. Exiting.
+Dec 09 06:32:48 ip-10-255-241-39 apt.systemd.daily[107343]: /usr/bin/unattended-upgrade:567: DeprecationWarning: This process (pid=107343) is multi-threaded, use of fork() may lead to deadlocks in the child.
+Dec 09 06:32:48 ip-10-255-241-39 apt.systemd.daily[107343]:   pid = os.fork()
+Dec 09 06:32:49 ip-10-255-241-39 bash[108910]: node:fs:1414
+Dec 09 06:32:49 ip-10-255-241-39 bash[108910]:   const result = binding.mkdir(
+Dec 09 06:32:49 ip-10-255-241-39 bash[108910]:                          ^
+Dec 09 06:32:49 ip-10-255-241-39 bash[108910]: Error: EEXIST: file already exists, mkdir '/home/ubuntu/pp-test/soak'
+Dec 09 06:32:49 ip-10-255-241-39 bash[108910]:     at mkdirSync (node:fs:1414:26)
+Dec 09 06:32:49 ip-10-255-241-39 bash[108910]:     at main (file:///home/ubuntu/pp-test/source/bench/reliability/run.mjs:952:3)
+Dec 09 06:32:49 ip-10-255-241-39 bash[108910]:     at process.processTicksAndRejections (node:internal/process/task_queues:104:5)
+Dec 09 06:32:49 ip-10-255-241-39 bash[108910]:     at async file:///home/ubuntu/pp-test/source/bench/reliability/run.mjs:1023:3 {
+Dec 09 06:32:49 ip-10-255-241-39 bash[108910]:   errno: -17,
+Dec 09 06:32:49 ip-10-255-241-39 bash[108910]:   code: 'EEXIST',
+Dec 09 06:32:49 ip-10-255-241-39 bash[108910]:   syscall: 'mkdir',
+Dec 09 06:32:49 ip-10-255-241-39 bash[108910]:   path: '/home/ubuntu/pp-test/soak'
+Dec 09 06:32:49 ip-10-255-241-39 bash[108910]: }
+Dec 09 06:32:49 ip-10-255-241-39 bash[108910]: Node.js v24.23.0
+Dec 09 06:32:49 ip-10-255-241-39 systemd[1]: pp-gate-runtime.service: Main process exited, code=exited, status=1/FAILURE
+Dec 09 06:32:49 ip-10-255-241-39 systemd[1]: pp-gate-runtime.service: Failed with result 'exit-code'.
+Dec 09 06:32:49 ip-10-255-241-39 systemd[1]: pp-gate-runtime.service: Consumed 1.398s CPU time, 24.9M memory peak, 0B memory swap peak.
