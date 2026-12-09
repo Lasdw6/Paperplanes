@@ -25,9 +25,11 @@ python3 -B bench/reliability/node-loss.py \
   --out node-loss-run --approve-node-loss
 ~~~
 
-The hook receives the run UUID. It must abruptly stop the dedicated source,
-destroy its sandbox and SQLite volumes, and start a replacement with fresh
-storage. Verify those effects in the hook before returning JSON on stdout
+The hook receives the run UUID and inherits only <code>PATH</code> and the
+standard locale settings. Configure provider access in the hook, for example
+with an instance role or an explicitly selected local AWS profile.
+The hook must abruptly stop the dedicated source, destroy its sandbox and
+SQLite volumes, and start a replacement with fresh storage. Verify those effects in the hook before returning JSON on stdout
 with <code>source_identity</code>, <code>replacement_identity</code>, and
 <code>source_storage_destroyed</code> set to <code>true</code>. Record
 resource IDs and the kind of isolation used. The harness verifies that the
