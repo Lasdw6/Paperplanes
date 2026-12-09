@@ -1,4 +1,4 @@
-use crate::Sandbox;
+use crate::{RecoveryCheck, Sandbox};
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 use uuid::Uuid;
@@ -23,6 +23,34 @@ pub enum BackupError {
     Incompatible,
     Corrupt,
     Limit,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize, ToSchema)]
+pub struct BackupHealth {
+    #[serde(flatten)]
+    pub check: RecoveryCheck<BackupStatus>,
+    /// Coordination state from the latest probe, when the read succeeded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coordination: Option<BackupCoordination>,
+    /// Error from the most recent probe, if it failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coordination_error: Option<BackupError>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize, ToSchema)]
+pub struct BackupCoordination {
+    /// Oldest registration at probe time. Registrations of unknown age sort first.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub oldest_registration: Option<BackupRegistration>,
+    pub gc_blocks_transfers: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize, ToSchema)]
+pub struct BackupRegistration {
+    /// Unique ID of the registered operation.
+    pub holder: Uuid,
+    /// Age when observed. Null for registrations created without a timestamp.
+    pub age_seconds: Option<u64>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize, ToSchema)]

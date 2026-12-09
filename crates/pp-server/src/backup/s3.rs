@@ -6,7 +6,7 @@ use aws_sdk_s3::{
     primitives::ByteStream,
     types::ServerSideEncryption,
 };
-use pp_api::{BackupError, StateSnapshots};
+use pp_api::{BackupError, BackupRegistration, StateSnapshots};
 use serde::{Deserialize, Serialize};
 use std::{collections::HashSet, time::Duration};
 use tokio::io::AsyncReadExt;
@@ -31,8 +31,46 @@ pub(super) struct S3 {
 struct Coordination {
     // Every write changes the body, including transitions back to idle.
     revision: Uuid,
-    gc: Option<Uuid>,
-    transfers: HashSet<Uuid>,
+    gc: Option<Registration>,
+    transfers: Vec<Registration>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[serde(untagged)]
+enum Registration {
+    Timed { holder: Uuid, started_at_ms: u64 },
+    // Preserve existing locks even when their age cannot be established.
+    Legacy(Uuid),
+}
+
+impl Registration {
+    fn holder(self) -> Uuid {
+        match self {
+            Self::Timed { holder, .. } | Self::Legacy(holder) => holder,
+        }
+    }
+
+    fn started_at_ms(self) -> Option<u64> {
+        match self {
+            Self::Timed { started_at_ms, .. } => Some(started_at_ms),
+            Self::Legacy(_) => None,
+        }
+    }
+
+    fn observed(self, now_ms: u64) -> BackupRegistration {
+        BackupRegistration {
+            holder: self.holder(),
+            age_seconds: self
+                .started_at_ms()
+                .map(|start| now_ms.saturating_sub(start) / 1_000),
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub(super) struct Registrations {
+    pub(super) gc: Option<BackupRegistration>,
+    pub(super) transfers: Vec<BackupRegistration>,
 }
 
 pub(super) struct Guard<'a> {
@@ -185,24 +223,48 @@ impl S3 {
         .map_err(|_| BackupError::Unavailable)?
     }
 
+    async fn read_coordination(
+        &self,
+        key: &str,
+    ) -> Result<(Coordination, Option<String>), BackupError> {
+        let (data, etag) = match self.get_with_etag(key, COORDINATION_LIMIT).await {
+            Ok((data, Some(etag))) => (data, etag),
+            Ok((_, None)) => return Err(BackupError::Corrupt),
+            Err(BackupError::Missing) => return Ok((Coordination::default(), None)),
+            Err(error) => return Err(error),
+        };
+        let state: Coordination =
+            serde_json::from_slice(&data).map_err(|_| BackupError::Corrupt)?;
+        if state.gc.is_some() && !state.transfers.is_empty() {
+            return Err(BackupError::Corrupt);
+        }
+        Ok((state, Some(etag)))
+    }
+
+    pub(super) async fn registrations(&self) -> Result<Registrations, BackupError> {
+        let key = format!("{}{COORDINATION}", self.prefix);
+        let (mut state, _) = self.read_coordination(&key).await?;
+        let now_ms = pp_vmm::unix_millis().map_err(|_| BackupError::Unavailable)?;
+        state
+            .transfers
+            .sort_unstable_by_key(|entry| (entry.started_at_ms(), entry.holder()));
+        Ok(Registrations {
+            gc: state.gc.map(|entry| entry.observed(now_ms)),
+            transfers: state
+                .transfers
+                .into_iter()
+                .map(|entry| entry.observed(now_ms))
+                .collect(),
+        })
+    }
+
     async fn update_coordination(
         &self,
         update: impl Fn(&mut Coordination) -> Result<(), BackupError>,
     ) -> Result<(), BackupError> {
         let key = format!("{}{COORDINATION}", self.prefix);
         for _ in 0..COORDINATION_ATTEMPTS {
-            let (mut state, etag) = match self.get_with_etag(&key, COORDINATION_LIMIT).await {
-                Ok((data, Some(etag))) => (
-                    serde_json::from_slice(&data).map_err(|_| BackupError::Corrupt)?,
-                    Some(etag),
-                ),
-                Ok((_, None)) => return Err(BackupError::Corrupt),
-                Err(BackupError::Missing) => (Coordination::default(), None),
-                Err(error) => return Err(error),
-            };
-            if state.gc.is_some() && !state.transfers.is_empty() {
-                return Err(BackupError::Corrupt);
-            }
+            let (mut state, etag) = self.read_coordination(&key).await?;
             update(&mut state)?;
             state.revision = Uuid::new_v4();
             let body = serde_json::to_vec(&state).map_err(|_| BackupError::Corrupt)?;
@@ -225,6 +287,10 @@ impl S3 {
 
     async fn acquire(&self, gc: bool) -> Result<Guard<'_>, BackupError> {
         let id = Uuid::new_v4();
+        let entry = Registration::Timed {
+            holder: id,
+            started_at_ms: pp_vmm::unix_millis().map_err(|_| BackupError::Unavailable)?,
+        };
         // All transfers register before accessing chunks. Apply GC takes the
         // same record exclusively before scanning and through its final delete.
         let result = self
@@ -233,9 +299,9 @@ impl S3 {
                     return Err(BackupError::Busy);
                 }
                 if gc {
-                    state.gc = Some(id);
+                    state.gc = Some(entry);
                 } else {
-                    state.transfers.insert(id);
+                    state.transfers.push(entry);
                 }
                 Ok(())
             })
@@ -349,7 +415,10 @@ impl S3 {
             let release = guard.release().await;
             result.and_then(|report| release.map(|()| report))
         } else {
-            self.scan_garbage(now_ms, retention_days, None).await
+            let registrations = self.registrations().await?;
+            let mut report = self.scan_garbage(now_ms, retention_days, None).await?;
+            report.registrations = Some(registrations);
+            Ok(report)
         }
     }
 
@@ -426,6 +495,7 @@ impl S3 {
             expired_manifests: expired.len(),
             unreferenced_chunks: garbage,
             applied: guard.is_some(),
+            registrations: None,
         })
     }
 
@@ -482,12 +552,17 @@ impl Guard<'_> {
             .store
             .update_coordination(|state| {
                 if self.gc {
-                    if state.gc != Some(self.id) {
+                    if state.gc.map(Registration::holder) != Some(self.id) {
                         return Err(BackupError::Corrupt);
                     }
                     state.gc = None;
-                } else if !state.transfers.remove(&self.id) {
-                    return Err(BackupError::Corrupt);
+                } else {
+                    let index = state
+                        .transfers
+                        .iter()
+                        .position(|entry| entry.holder() == self.id)
+                        .ok_or(BackupError::Corrupt)?;
+                    state.transfers.swap_remove(index);
                 }
                 Ok(())
             })
@@ -507,10 +582,149 @@ fn single_attempt() -> aws_sdk_s3::config::Builder {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::backup::{BackupService, CHUNK, MIB, Policy, checksum, tests::manifest};
+    use crate::backup::{
+        BackupService, CHUNK, DEFAULT_COORDINATION_STALE_SECONDS, MIB, Policy, checksum,
+        tests::manifest,
+    };
+    use axum::{
+        Router,
+        http::{StatusCode, header::ETAG},
+        routing::get,
+    };
     use pp_api::{BackupStatus, RecoveryErrorClass};
     use pp_vmm::CreateCheck;
-    use std::io::{Read, Seek, SeekFrom, Write};
+    use serde_json::json;
+    use std::{
+        io::{Read, Seek, SeekFrom, Write},
+        sync::{Arc, Mutex},
+    };
+
+    #[tokio::test]
+    async fn coordination_probe_reports_stale_registrations_and_recovers() {
+        let response = Arc::new(Mutex::new((StatusCode::OK, String::new())));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let router = Router::new().route(
+            "/backups/test/v1/coordination.json",
+            get({
+                let response = Arc::clone(&response);
+                move || async move {
+                    let (status, body) = response.lock().unwrap().clone();
+                    (status, [(ETAG, "\"revision\"")], body)
+                }
+            }),
+        );
+        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let config = aws_sdk_s3::Config::builder()
+            .behavior_version(BehaviorVersion::latest())
+            .region(Region::new("us-east-1"))
+            .credentials_provider(aws_sdk_s3::config::Credentials::new(
+                "test", "test", None, None, "test",
+            ))
+            .endpoint_url(format!("http://{address}"))
+            .force_path_style(true)
+            .build();
+        let store = S3 {
+            client: Client::from_conf(config),
+            bucket: "backups".into(),
+            prefix: "test/v1/".into(),
+            encryption: Encryption::Bucket,
+        };
+        let service = BackupService::new(
+            Some(store),
+            Policy::default(),
+            MIB,
+            std::num::NonZeroU32::new(60).unwrap(),
+        );
+        let reply = |status, body| *response.lock().unwrap() = (status, body);
+        let now = pp_vmm::unix_millis().unwrap();
+        let fresh = Uuid::new_v4();
+        let stale = Uuid::new_v4();
+        let revision = Uuid::new_v4();
+        let fresh_entry = json!({"holder": fresh, "started_at_ms": now});
+        let stale_entry = json!({"holder": stale, "started_at_ms": now - 120_000});
+        reply(
+            StatusCode::OK,
+            json!({"revision": revision, "gc": null, "transfers": [fresh_entry]}).to_string(),
+        );
+        service.poll_coordination().await;
+        let (_, health) = service.status(false);
+        assert!(!health.check.degraded);
+        assert_eq!(
+            health
+                .coordination
+                .unwrap()
+                .oldest_registration
+                .unwrap()
+                .holder,
+            fresh
+        );
+
+        reply(
+            StatusCode::OK,
+            json!({"revision": revision, "gc": null, "transfers": [fresh_entry, stale_entry]})
+                .to_string(),
+        );
+        service.poll_coordination().await;
+        service.record(Ok(()), RecoveryErrorClass::Backup);
+        let (_, health) = service.status(false);
+        assert!(health.check.degraded);
+        let wire = serde_json::to_value(health).unwrap();
+        assert_eq!(wire["degraded"], true);
+        assert_eq!(wire["coordination"]["gc_blocks_transfers"], false);
+        let oldest = &wire["coordination"]["oldest_registration"];
+        assert_eq!(oldest["holder"], json!(stale));
+        assert!(oldest["age_seconds"].as_u64().unwrap() >= 120);
+
+        reply(
+            StatusCode::OK,
+            json!({"revision": revision, "gc": stale_entry, "transfers": []}).to_string(),
+        );
+        service.poll_coordination().await;
+        let (_, health) = service.status(false);
+        assert!(health.check.degraded);
+        assert!(health.coordination.unwrap().gc_blocks_transfers);
+
+        reply(
+            StatusCode::OK,
+            json!({"revision": revision, "gc": stale, "transfers": []}).to_string(),
+        );
+        service.poll_coordination().await;
+        let (_, health) = service.status(false);
+        assert!(health.check.degraded);
+        assert_eq!(
+            health.coordination.unwrap().oldest_registration,
+            Some(BackupRegistration {
+                holder: stale,
+                age_seconds: None
+            })
+        );
+
+        let missing = "<Error><Code>NoSuchKey</Code></Error>";
+        reply(StatusCode::NOT_FOUND, missing.into());
+        service.poll_coordination().await;
+        let (_, health) = service.status(false);
+        assert!(!health.check.degraded);
+        let coordination = health.coordination.unwrap();
+        assert!(coordination.oldest_registration.is_none());
+        assert!(!coordination.gc_blocks_transfers);
+
+        reply(
+            StatusCode::FORBIDDEN,
+            "<Error><Code>AccessDenied</Code></Error>".into(),
+        );
+        service.poll_coordination().await;
+        let (_, health) = service.status(false);
+        assert!(health.check.degraded);
+        assert_eq!(health.coordination_error, Some(BackupError::Unavailable));
+        assert!(health.coordination.is_none());
+
+        reply(StatusCode::NOT_FOUND, missing.into());
+        service.poll_coordination().await;
+        let (_, health) = service.status(false);
+        assert!(!health.check.degraded);
+        assert!(health.coordination_error.is_none());
+    }
 
     #[tokio::test]
     #[ignore = "requires the MinIO service and PP_BACKUP_* settings"]
@@ -528,7 +742,12 @@ mod tests {
             .await
             .unwrap();
         tokio::task::spawn_blocking(move || {
-            let service = BackupService::new(Some(store), Policy::default(), 1024 * MIB);
+            let service = BackupService::new(
+                Some(store),
+                Policy::default(),
+                1024 * MIB,
+                DEFAULT_COORDINATION_STALE_SECONDS,
+            );
             let handle = tokio::runtime::Handle::current();
             let store = service.store().unwrap();
             let mut disk = tempfile::tempfile().unwrap();
@@ -569,6 +788,12 @@ mod tests {
                 handle.block_on(maintenance.gc(later, 30, true)),
                 Err(BackupError::Busy)
             ));
+            let preview = handle.block_on(maintenance.gc(later, 30, false)).unwrap();
+            let registrations = preview.registrations.unwrap();
+            assert!(registrations.gc.is_none());
+            assert_eq!(registrations.transfers.len(), 1);
+            assert_eq!(registrations.transfers[0].holder, export.id);
+            assert!(registrations.transfers[0].age_seconds.is_some());
             handle.block_on(export.commit(&first)).unwrap();
             // A replacement host can register a restore as soon as it sees a
             // committed manifest, even if the exporter exits before release.
@@ -584,6 +809,10 @@ mod tests {
                 handle.block_on(store.transfer()),
                 Err(BackupError::Busy)
             ));
+            let preview = handle.block_on(store.gc(later, 30, false)).unwrap();
+            let registrations = preview.registrations.unwrap();
+            assert!(registrations.transfers.is_empty());
+            assert_eq!(registrations.gc.unwrap().holder, gc.id);
             handle.block_on(gc.release()).unwrap();
             assert_eq!(
                 first
@@ -659,7 +888,7 @@ mod tests {
             handle.block_on(restore.release()).unwrap();
             assert_eq!(failed, Err(BackupError::Corrupt));
             service.record(failed, RecoveryErrorClass::Backup);
-            assert!(service.status(false).1.degraded);
+            assert!(service.status(false).1.check.degraded);
             let expire = handle.block_on(store.gc(later, 1, true)).unwrap();
             assert_eq!(expire.expired_manifests, 2);
             assert_eq!(expire.unreferenced_chunks, 2);

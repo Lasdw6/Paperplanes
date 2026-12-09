@@ -9,7 +9,7 @@ use axum::{
     http::{HeaderMap, StatusCode},
     routing::post,
 };
-use pp_api::{BackupError, BackupStatus, NODE_PROTOCOL_VERSION, RecoveryCheck, WarmPoolStatus};
+use pp_api::{BackupError, BackupHealth, NODE_PROTOCOL_VERSION, RecoveryCheck, WarmPoolStatus};
 use pp_guest::{Reply as GuestReply, Request as GuestRequest};
 use pp_profile::{Profile, StartMode};
 use pp_vmm::{
@@ -141,7 +141,7 @@ pub(crate) enum NodeReply {
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
         warm_pools: BTreeMap<String, RecoveryCheck<WarmPoolStatus>>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        backup: Option<(backup::Policy, RecoveryCheck<BackupStatus>)>,
+        backup: Option<(backup::Policy, BackupHealth)>,
     },
     Diagnostics(NodeDiagnostics),
     Guest(GuestReply),

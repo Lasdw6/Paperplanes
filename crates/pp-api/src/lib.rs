@@ -118,15 +118,15 @@ pub enum HealthStatus {
 
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize, ToSchema)]
 pub struct RecoveryHealth {
-    /// A reconciliation or warm-pool failure streak crossed its alert threshold.
+    /// A reconciliation, warm-pool, or backup check is degraded.
     pub degraded: bool,
     pub reconciliation: RecoveryCheck<ReconciliationStatus>,
     /// Most recent warm-pool health reported by the node, keyed by profile ID.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub warm_pools: BTreeMap<String, RecoveryCheck<WarmPoolStatus>>,
-    /// Most recent state backup operation on the local node.
+    /// State backup operations on the local node and shared S3 coordination.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub backup: Option<RecoveryCheck<BackupStatus>>,
+    pub backup: Option<BackupHealth>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize, ToSchema)]

@@ -391,7 +391,10 @@ impl Runtime {
             .clone();
         health.degraded = health.reconciliation.degraded
             || health.warm_pools.values().any(|pool| pool.degraded)
-            || health.backup.as_ref().is_some_and(|check| check.degraded);
+            || health
+                .backup
+                .as_ref()
+                .is_some_and(|backup| backup.check.degraded);
         health
     }
 

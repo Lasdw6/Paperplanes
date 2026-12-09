@@ -3,8 +3,8 @@
 mod s3;
 
 use pp_api::{
-    BackupError, BackupStatus, RecoveryCheck, RecoveryErrorClass, Sandbox, StateSnapshot,
-    StateSnapshots,
+    BackupCoordination, BackupError, BackupHealth, BackupStatus, RecoveryCheck, RecoveryErrorClass,
+    Sandbox, StateSnapshot, StateSnapshots,
 };
 use pp_profile::Guest;
 use pp_vmm::{CreateCheck, DiskLayout, Vmm, VmmError};
@@ -33,6 +33,8 @@ const IO_BLOCK: usize = 256 * 1024;
 const MAX_DISK_BYTES: u64 = 64 * 1024 * MIB;
 const MANIFEST_LIMIT: usize = 4 * MIB as usize;
 const MAX_TRANSFER: Duration = Duration::from_secs(7200);
+const COORDINATION_POLL_INTERVAL: Duration = Duration::from_secs(60);
+const DEFAULT_COORDINATION_STALE_SECONDS: NonZeroU32 = NonZeroU32::new(6 * 60 * 60).unwrap();
 pub(crate) const RESTORE_WINDOW: Duration = Duration::from_secs(1800);
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize)]
@@ -50,6 +52,7 @@ struct Config {
     encryption: Encryption,
     policy: Policy,
     rate: NonZeroU32,
+    coordination_stale_seconds: NonZeroU32,
 }
 
 impl Config {
@@ -135,6 +138,11 @@ impl Config {
                 on_stop: boolean("PP_BACKUP_ON_STOP")?,
             },
             rate: NonZeroU32::new(number("PP_BACKUP_MIB_PER_SECOND", 16)?).ok_or(invalid)?,
+            coordination_stale_seconds: NonZeroU32::new(number(
+                "PP_BACKUP_COORDINATION_STALE_SECONDS",
+                DEFAULT_COORDINATION_STALE_SECONDS.get(),
+            )?)
+            .ok_or(invalid)?,
         }))
     }
 }
@@ -231,6 +239,13 @@ fn checksum(data: &[u8]) -> String {
     format!("{:x}", Sha256::digest(data))
 }
 
+#[derive(Default)]
+struct Recovery {
+    operations: RecoveryCheck<BackupStatus>,
+    coordination: Option<Result<BackupCoordination, BackupError>>,
+    coordination_failures: u32,
+}
+
 pub struct BackupService {
     store: Option<S3>,
     policy: Policy,
@@ -238,35 +253,63 @@ pub struct BackupService {
     transfer: Arc<Semaphore>,
     reads: Semaphore,
     jobs: Mutex<VecDeque<StateSnapshot>>,
-    recovery: Mutex<RecoveryCheck<BackupStatus>>,
+    recovery: Mutex<Recovery>,
+    coordination_stale_seconds: NonZeroU32,
     stopping: AtomicBool,
 }
 
 impl BackupService {
     pub async fn load(host_rate: u64) -> Option<Arc<Self>> {
-        let (store, policy, rate) = match Config::from_env() {
+        let (store, policy, rate, stale_seconds) = match Config::from_env() {
             Ok(None) => return None,
             Err(_) => {
                 tracing::warn!("invalid state backup configuration");
-                (None, Policy::default(), 0)
+                (
+                    None,
+                    Policy::default(),
+                    0,
+                    DEFAULT_COORDINATION_STALE_SECONDS,
+                )
             }
             Ok(Some(config)) => {
                 let rate = (u64::from(config.rate.get()) * MIB).min(host_rate);
                 let policy = config.policy;
-                (Some(S3::new(config).await), policy, rate)
+                let stale_seconds = config.coordination_stale_seconds;
+                (Some(S3::new(config).await), policy, rate, stale_seconds)
             }
         };
-        let service = Self::new(store, policy, rate);
+        let service = Arc::new(Self::new(store, policy, rate, stale_seconds));
         if service.store.is_none() {
             service.record(
                 Err(BackupError::Unavailable),
                 RecoveryErrorClass::Configuration,
             );
+        } else {
+            let service = Arc::downgrade(&service);
+            tokio::spawn(async move {
+                let mut ticks = tokio::time::interval(COORDINATION_POLL_INTERVAL);
+                ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                loop {
+                    ticks.tick().await;
+                    let Some(service) = service.upgrade() else {
+                        break;
+                    };
+                    if service.stopping.load(Ordering::Acquire) {
+                        break;
+                    }
+                    service.poll_coordination().await;
+                }
+            });
         }
-        Some(Arc::new(service))
+        Some(service)
     }
 
-    fn new(store: Option<S3>, policy: Policy, rate: u64) -> Self {
+    fn new(
+        store: Option<S3>,
+        policy: Policy,
+        rate: u64,
+        coordination_stale_seconds: NonZeroU32,
+    ) -> Self {
         Self {
             store,
             policy,
@@ -274,7 +317,8 @@ impl BackupService {
             transfer: Arc::new(Semaphore::new(1)),
             reads: Semaphore::new(4),
             jobs: Mutex::new(VecDeque::new()),
-            recovery: Mutex::new(RecoveryCheck::default()),
+            recovery: Mutex::new(Recovery::default()),
+            coordination_stale_seconds,
             stopping: AtomicBool::new(false),
         }
     }
@@ -283,26 +327,80 @@ impl BackupService {
         self.stopping.store(true, Ordering::Release);
     }
 
-    pub(crate) fn status(&self, resume_failed: bool) -> (Policy, RecoveryCheck<BackupStatus>) {
-        let mut health = self
-            .recovery
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .clone();
-        if resume_failed {
-            health.status = BackupStatus::Failed;
-            health.degraded = true;
-            health.consecutive_failures = health.consecutive_failures.max(1);
-            health.last_error_class = Some(RecoveryErrorClass::Node);
+    async fn poll_coordination(&self) {
+        let result = async {
+            let registrations = self.store()?.registrations().await?;
+            Ok(BackupCoordination {
+                gc_blocks_transfers: registrations.gc.is_some(),
+                oldest_registration: registrations
+                    .gc
+                    .or_else(|| registrations.transfers.into_iter().next()),
+            })
         }
-        (self.policy, health)
-    }
-
-    fn record(&self, result: Result<(), BackupError>, class: RecoveryErrorClass) {
-        let mut health = self
+        .await;
+        let failed = match &result {
+            Ok(coordination) => coordination
+                .oldest_registration
+                .as_ref()
+                .is_some_and(|entry| {
+                    entry
+                        .age_seconds
+                        .is_none_or(|age| age >= u64::from(self.coordination_stale_seconds.get()))
+                }),
+            Err(_) => true,
+        };
+        let mut recovery = self
             .recovery
             .lock()
             .unwrap_or_else(|error| error.into_inner());
+        recovery.coordination_failures = if failed {
+            recovery.coordination_failures.saturating_add(1)
+        } else {
+            0
+        };
+        recovery.coordination = Some(result);
+    }
+
+    pub(crate) fn status(&self, resume_failed: bool) -> (Policy, BackupHealth) {
+        let recovery = self
+            .recovery
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let mut check = recovery.operations.clone();
+        if resume_failed || recovery.coordination_failures > 0 {
+            check.status = BackupStatus::Failed;
+            check.degraded = true;
+            check.consecutive_failures = check
+                .consecutive_failures
+                .max(recovery.coordination_failures)
+                .max(1);
+            check.last_error_class = Some(if resume_failed {
+                RecoveryErrorClass::Node
+            } else {
+                RecoveryErrorClass::Backup
+            });
+        }
+        let (coordination, coordination_error) = match &recovery.coordination {
+            Some(Ok(coordination)) => (Some(coordination.clone()), None),
+            Some(Err(error)) => (None, Some(*error)),
+            None => (None, None),
+        };
+        (
+            self.policy,
+            BackupHealth {
+                check,
+                coordination,
+                coordination_error,
+            },
+        )
+    }
+
+    fn record(&self, result: Result<(), BackupError>, class: RecoveryErrorClass) {
+        let mut recovery = self
+            .recovery
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let health = &mut recovery.operations;
         match result {
             Ok(()) => health.record_success(BackupStatus::Complete, pp_vmm::unix_millis().ok()),
             Err(error) => {
@@ -435,6 +533,7 @@ impl BackupService {
         let handle = Handle::current();
         let mut guard = match handle.block_on(self.store()?.transfer()) {
             Ok(guard) => guard,
+            Err(BackupError::Busy) => return Err(BackupError::Busy),
             Err(error) => {
                 self.record(Err(error), RecoveryErrorClass::Backup);
                 return Err(error);
@@ -733,6 +832,8 @@ pub struct GarbageCollection {
     expired_manifests: usize,
     unreferenced_chunks: usize,
     applied: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    registrations: Option<s3::Registrations>,
 }
 
 pub async fn collect_backup_garbage(
@@ -753,15 +854,23 @@ mod tests {
 
     #[test]
     fn failed_resume_keeps_recovery_degraded_after_other_backups_succeed() {
-        let service = BackupService::new(None, Policy::default(), MIB);
+        let service = BackupService::new(
+            None,
+            Policy::default(),
+            MIB,
+            DEFAULT_COORDINATION_STALE_SECONDS,
+        );
         service.record(Ok(()), RecoveryErrorClass::Backup);
         let (_, health) = service.status(true);
-        assert_eq!(health.status, BackupStatus::Failed);
-        assert!(health.degraded);
-        assert_eq!(health.last_error_class, Some(RecoveryErrorClass::Node));
+        assert_eq!(health.check.status, BackupStatus::Failed);
+        assert!(health.check.degraded);
+        assert_eq!(
+            health.check.last_error_class,
+            Some(RecoveryErrorClass::Node)
+        );
         let (_, recovered) = service.status(false);
-        assert_eq!(recovered.status, BackupStatus::Complete);
-        assert!(!recovered.degraded);
+        assert_eq!(recovered.check.status, BackupStatus::Complete);
+        assert!(!recovered.check.degraded);
     }
 
     pub(super) fn manifest() -> Manifest {

@@ -1228,6 +1228,18 @@ components:
           - $ref: '#/components/schemas/CapacityDetails'
         message:
           type: string
+    BackupCoordination:
+      type: object
+      required:
+      - gc_blocks_transfers
+      properties:
+        gc_blocks_transfers:
+          type: boolean
+        oldest_registration:
+          oneOf:
+          - type: 'null'
+          - $ref: '#/components/schemas/BackupRegistration'
+            description: Oldest registration at probe time. Registrations of unknown age sort first.
     BackupError:
       type: string
       enum:
@@ -1239,6 +1251,37 @@ components:
       - incompatible
       - corrupt
       - limit
+    BackupHealth:
+      allOf:
+      - $ref: '#/components/schemas/RecoveryCheck_BackupStatus'
+      - type: object
+        properties:
+          coordination:
+            oneOf:
+            - type: 'null'
+            - $ref: '#/components/schemas/BackupCoordination'
+              description: Coordination state from the latest probe, when the read succeeded.
+          coordination_error:
+            oneOf:
+            - type: 'null'
+            - $ref: '#/components/schemas/BackupError'
+              description: Error from the most recent probe, if it failed.
+    BackupRegistration:
+      type: object
+      required:
+      - holder
+      properties:
+        age_seconds:
+          type:
+          - integer
+          - 'null'
+          format: int64
+          description: Age when observed. Null for registrations created without a timestamp.
+          minimum: 0
+        holder:
+          type: string
+          format: uuid
+          description: Unique ID of the registered operation.
     BackupStatus:
       type: string
       enum:
@@ -1670,11 +1713,11 @@ components:
         backup:
           oneOf:
           - type: 'null'
-          - $ref: '#/components/schemas/RecoveryCheck_BackupStatus'
-            description: Most recent state backup operation on the local node.
+          - $ref: '#/components/schemas/BackupHealth'
+            description: State backup operations on the local node and shared S3 coordination.
         degraded:
           type: boolean
-          description: A reconciliation or warm-pool failure streak crossed its alert threshold.
+          description: A reconciliation, warm-pool, or backup check is degraded.
         reconciliation:
           $ref: '#/components/schemas/RecoveryCheck_ReconciliationStatus'
         warm_pools:

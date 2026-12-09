@@ -23,6 +23,7 @@ source host to make inventory and retention easier to manage.
 | <code>PP_BACKUP_KMS_KEY</code> | Optional KMS key ID or ARN. Writes request SSE-KMS and specify this key. Requires a provider that supports SSE-KMS. |
 | <code>PP_BACKUP_MIB_PER_SECOND</code> | Transfer target in MiB/s. Defaults to 16. The node applies a lower ceiling when the disk budget requires it. |
 | <code>PP_BACKUP_INTERVAL_SECONDS</code> | Minimum interval between scheduled attempts for each sandbox. Zero disables scheduling. The scheduler checks every five seconds and services one eligible sandbox per check. |
+| <code>PP_BACKUP_COORDINATION_STALE_SECONDS</code> | Positive age in seconds at which a transfer or GC registration degrades backup health. Defaults to 21600 (six hours), three times the two-hour export I/O deadline, allowing headroom for slow storage and maintenance. |
 | <code>PP_BACKUP_ON_PAUSE</code> | Set to <code>true</code> to start an export after a standalone sandbox pauses. Defaults to false. |
 | <code>PP_BACKUP_ON_STOP</code> | Set to <code>true</code> to capture immediately before standalone sandbox deletion. Defaults to false. |
 
@@ -116,7 +117,9 @@ Run garbage collection from a maintenance machine with the same bucket
 configuration. The default command previews the work and uses a 30-day
 retention period. Retention validates all manifests, deletes expired
 manifests, and deletes unreferenced chunks older than 24 hours. The preview
-can run during transfers and reports what its scan observed.
+can run during transfers. It reports what its scan observed and includes
+the current GC and transfer registrations with each holder's operation ID
+and age in seconds.
 
 Exports and restores register in <code>&lt;prefix&gt;/v1/coordination.json</code>.
 Applying GC requires exclusive access to that record from the first manifest
@@ -137,6 +140,17 @@ Registrations have no automatic expiry. A crashed transfer or an
 unacknowledged manifest write can leave a registration that blocks GC.
 Other exports and restores can still run. If GC itself loses its delete
 acknowledgement or crashes, its registration blocks transfers as well.
+Each backup-enabled node reads the coordination record at startup and
+once a minute, even with scheduled exports disabled. In
+<code>/v0/healthz</code>, <code>recovery.backup.coordination</code> shows
+the oldest registration's holder and age at the last probe, and whether
+GC is blocking transfers. A registration at or above the configured age
+threshold degrades backup health. Older records that contain only a
+holder ID display a null age and degrade health immediately. A failed
+read reports <code>recovery.backup.coordination_error</code> and also
+degrades backup health. A successful probe clears this coordination
+failure once the record is healthy again.
+
 To recover, stop every node and maintenance process using that prefix,
 confirm that outstanding S3 requests have settled, then remove the current
 <code>coordination.json</code> object with the maintenance credential.
