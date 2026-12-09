@@ -2,6 +2,59 @@
 
 Measure the self-hosted data plane for each release on a named host, storage configuration, runtime build, guest image and runner path. The [release checklist](../../docs/reliability/README.md) turns the measurements into the versioned report. Repeat the measurements when those conditions change.
 
+## Check permanent node loss
+
+Prepare a dedicated standalone source node and a separate replacement
+endpoint. Both need the same [S3 backup](../../docs/state-backup.md)
+configuration, compatible Firecracker guest assets, and the same workload
+profile. Use a dedicated bucket prefix and disable scheduled and lifecycle
+exports for the measurement. Reserve room for the victim, its neighbour,
+and one create probe. Choose a payload size and export rate that produce
+enough successful observations in both windows.
+
+Run from a machine that survives the fault. Set
+<code>PP_BACKUP_BENCH_SOURCE_TOKEN</code> and
+<code>PP_BACKUP_BENCH_REPLACEMENT_TOKEN</code> to the two standalone admin
+tokens through the runner's secret store.
+
+~~~sh
+python3 -B bench/reliability/node-loss.py \
+  --source-url "$SOURCE_URL" --replacement-url "$REPLACEMENT_URL" \
+  --profile agent --payload-mib 128 --baseline-seconds 30 \
+  --replace-hook /absolute/path/to/dedicated-replacement-hook \
+  --out node-loss-run --approve-node-loss
+~~~
+
+The hook receives the run UUID. It must abruptly stop the dedicated source,
+destroy its sandbox and SQLite volumes, and start a replacement with fresh
+storage. Verify those effects in the hook before returning JSON on stdout
+with <code>source_identity</code>, <code>replacement_identity</code>, and
+<code>source_storage_destroyed</code> set to <code>true</code>. Record
+resource IDs and the kind of isolation used. The harness verifies that the
+source API is unreachable, the replacement inventory is empty, the
+replacement can discover the manifest, and the restored sandbox has a new
+ID with the source labels. It reads back the pre-capture marker and checks
+the SHA-256 of the workload's payload after boot. A second, acknowledged
+write after the snapshot demonstrates the potential data loss.
+
+The report includes two controller-clock bounds for RPO at the time the
+fault was requested, using the start and end of the capture request.
+RTO runs from the replacement-hook invocation through a successful file
+read and payload checksum. The report also gives the restore and
+verification time separately. Compare baseline create and neighbour exec
+p50 and p99 with the corresponding export window. Record successful
+sample counts, errors, payload size, and upload bytes with the latencies.
+Use the minimum sample count to reject short windows.
+
+When running on AWS, verify <code>aws sts get-caller-identity --profile
+pprplanes</code> shows account <code>604609572336</code>. Use
+<code>us-east-2</code> and tag all temporary resources with the run UUID.
+Set volumes to delete on termination and use an independent shutdown
+backstop. Use standalone tokens with no production-console enrollment.
+Tear down the source and replacement instances, their EBS volumes,
+interfaces and any dedicated network, access, or S3 resources. Verify
+deletion and save the result in a separate teardown audit file.
+
 ## Check hosted lease recovery
 
 Run `test-hosted-leases.mjs` on a dedicated Linux KVM test host with a private
