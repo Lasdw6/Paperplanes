@@ -620,6 +620,20 @@ impl Store {
         )
     }
 
+    pub fn backup_candidates(&self) -> Result<std::collections::HashSet<Uuid>, StoreError> {
+        let mut statement = self.db.prepare_cached(
+            "SELECT id FROM sandboxes
+             WHERE account_id = ?1 AND deleted = 0 AND dead = 0 AND ready = 1
+               AND reclaiming = 0 AND unpublished_since_ms IS NULL
+               AND NOT EXISTS (SELECT 1 FROM hosted_sandboxes
+                 WHERE runtime_account_id = ?1 AND sandbox_id = sandboxes.id)",
+        )?;
+        statement
+            .query_map([&self.account_id], |row| row.get(0))?
+            .collect::<Result<_, _>>()
+            .map_err(Into::into)
+    }
+
     /// Returns the last sandbox representation and whether it was deleted.
     pub fn sandbox(&self, id: Uuid) -> Result<Option<(Sandbox, bool)>, StoreError> {
         self.find(

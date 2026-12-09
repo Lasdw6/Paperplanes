@@ -11,6 +11,7 @@ pp-api.workspace = true
 pp-guest.workspace = true
 serde.workspace = true
 thiserror.workspace = true
+tempfile = "3"
 tracing.workspace = true
 uuid.workspace = true
 
@@ -20,6 +21,3 @@ socket2 = "0.6"
 serde_json.workspace = true
 sha2.workspace = true
 tokio = { workspace = true, features = ["io-util"] }
-
-[dev-dependencies]
-tempfile = "3"

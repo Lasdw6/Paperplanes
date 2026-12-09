@@ -128,13 +128,6 @@ pub(crate) async fn require_bearer(
     request: Request,
     next: Next,
 ) -> Result<Response, HttpError> {
-    let scope = expected.scope(request.headers()).ok_or_else(|| {
-        HttpError::new(
-            StatusCode::UNAUTHORIZED,
-            ErrorCode::Unauthorized,
-            "valid bearer token required",
-        )
-    })?;
     let required = match *request.method() {
         Method::DELETE => Scope::Admin,
         Method::GET | Method::HEAD
@@ -148,6 +141,30 @@ pub(crate) async fn require_bearer(
         }
         _ => Scope::Operate,
     };
+    require_scope(expected, request, next, required).await
+}
+
+pub(crate) async fn require_admin(
+    State(expected): State<RuntimeToken>,
+    request: Request,
+    next: Next,
+) -> Result<Response, HttpError> {
+    require_scope(expected, request, next, Scope::Admin).await
+}
+
+async fn require_scope(
+    expected: RuntimeToken,
+    request: Request,
+    next: Next,
+    required: Scope,
+) -> Result<Response, HttpError> {
+    let scope = expected.scope(request.headers()).ok_or_else(|| {
+        HttpError::new(
+            StatusCode::UNAUTHORIZED,
+            ErrorCode::Unauthorized,
+            "valid bearer token required",
+        )
+    })?;
     if scope < required {
         return Err(HttpError::new(
             StatusCode::FORBIDDEN,

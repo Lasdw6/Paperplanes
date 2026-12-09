@@ -1,0 +1,76 @@
+use crate::{RecoveryCheck, Sandbox};
+use serde::{Deserialize, Serialize};
+use utoipa::ToSchema;
+use uuid::Uuid;
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum BackupStatus {
+    #[default]
+    Pending,
+    Complete,
+    Failed,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum BackupError {
+    Disabled,
+    Busy,
+    Missing,
+    Unavailable,
+    Capture,
+    Incompatible,
+    Corrupt,
+    Limit,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize, ToSchema)]
+pub struct BackupHealth {
+    #[serde(flatten)]
+    pub check: RecoveryCheck<BackupStatus>,
+    /// Coordination state from the latest probe, when the read succeeded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coordination: Option<BackupCoordination>,
+    /// Error from the most recent probe, if it failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coordination_error: Option<BackupError>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize, ToSchema)]
+pub struct BackupCoordination {
+    /// Oldest registration at probe time. Registrations of unknown age sort first.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub oldest_registration: Option<BackupRegistration>,
+    pub gc_blocks_transfers: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize, ToSchema)]
+pub struct BackupRegistration {
+    /// Unique ID of the registered operation.
+    pub holder: Uuid,
+    /// Age when observed. Null for registrations created without a timestamp.
+    pub age_seconds: Option<u64>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize, ToSchema)]
+pub struct StateSnapshot {
+    pub id: Uuid,
+    pub status: BackupStatus,
+    pub source: Sandbox,
+    /// Unix milliseconds at which the disk was captured.
+    pub captured_at_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uploaded_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<BackupError>,
+}
+
+#[derive(Debug, Deserialize, Serialize, ToSchema)]
+pub struct StateSnapshots {
+    /// Committed snapshot IDs in object-key order.
+    pub items: Vec<Uuid>,
+    /// Opaque continuation cursor for the current prefix.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<String>,
+}

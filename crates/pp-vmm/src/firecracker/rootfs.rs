@@ -22,6 +22,10 @@ use std::{
 pub(super) const LEGACY_ROOT: &str = "rootfs.ext4";
 pub(super) const UPPER: &str = "rootfs-upper.ext4";
 
+pub(super) fn writable_drive(shared: bool) -> &'static str {
+    if shared { UPPER } else { LEGACY_ROOT }
+}
+
 pub(super) fn base_name(digest: &str) -> io::Result<String> {
     if digest.len() != 64
         || !digest
@@ -254,6 +258,30 @@ pub(super) fn stage(
     fchown(&file, Some(uid), Some(uid))?;
     // The sparse writable layer retains its full promised capacity.
     Ok(true)
+}
+
+pub(super) fn stage_portable(
+    root: &Path,
+    config: &MachineConfig,
+    source: &Path,
+    uid: u32,
+    bases: &VerifiedBases,
+    check: CreateCheck<'_>,
+) -> io::Result<()> {
+    let digest = config.image.rootfs_sha256.as_deref();
+    if let Some(digest) = digest {
+        let base = bases.open(Path::new(&config.image.image_ref), digest, check)?;
+        link_base(&base, &root.join(base_name(digest)?))?;
+    }
+    check.check().map_err(io::Error::other)?;
+    let disk = File::open(source)?;
+    if disk.metadata()?.len() != u64::from(config.resources.disk_mb.get()) * host::MIB {
+        return Err(io::Error::other(
+            "backup disk size does not match the profile disk",
+        ));
+    }
+    fchown(&disk, Some(uid), Some(uid))?;
+    fs::rename(source, root.join(writable_drive(digest.is_some())))
 }
 
 fn private_disk(path: &Path) -> io::Result<File> {

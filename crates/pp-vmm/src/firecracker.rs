@@ -1,5 +1,6 @@
 //! Single-host, jailed Firecracker driver for Linux.
 
+mod backup;
 mod capacity;
 mod host;
 mod launch_assets;
@@ -27,9 +28,9 @@ use self::{
     warm::WarmStarts,
 };
 use crate::{
-    Capabilities, CreateCheck, CreatePhase, GuestFuture, InstanceDiagnostics, LeaseStatus,
-    MachineConfig, NodeDiagnostics, PreparedImage, SNAPSHOT_FORMAT_VERSION, Snapshot,
-    SnapshotMetadata, VmLease, Vmm, VmmError,
+    BackupDisk, Capabilities, CreateCheck, CreatePhase, DiskLayout, GuestFuture,
+    InstanceDiagnostics, LeaseStatus, MachineConfig, NodeDiagnostics, PreparedImage,
+    SNAPSHOT_FORMAT_VERSION, Snapshot, SnapshotMetadata, VmLease, Vmm, VmmError,
 };
 use pp_api::{RecoveryCheck, WarmPoolStatus};
 use pp_guest::{Reply, Request};
@@ -147,18 +148,19 @@ struct Machine {
     internal: AtomicBool,
     removing: AtomicBool,
     exited: AtomicBool,
+    backup_resume_failed: AtomicBool,
     clone_pending: AtomicBool,
     spawned: AtomicBool,
     warm_profile: Option<String>,
     updated_disk_rate_limit: Mutex<Option<DiskRateLimit>>,
 }
 
-struct SnapshotSpace<'a> {
-    reserved: &'a AtomicU64,
+pub(crate) struct SnapshotSpace {
+    reserved: Arc<AtomicU64>,
     mib: u64,
 }
 
-impl Drop for SnapshotSpace<'_> {
+impl Drop for SnapshotSpace {
     fn drop(&mut self) {
         self.reserved.fetch_sub(self.mib, Ordering::AcqRel);
     }
@@ -178,12 +180,13 @@ struct SnapshotRecord {
 enum SnapshotFiles<'a> {
     Manual(&'a Path, Option<DiskRateLimit>),
     Template(&'a Path, &'a str),
+    PortableDisk(&'a Path),
 }
 
 impl<'a> SnapshotFiles<'a> {
     fn directory(self) -> &'a Path {
         match self {
-            Self::Manual(path, _) | Self::Template(path, _) => path,
+            Self::Manual(path, _) | Self::Template(path, _) | Self::PortableDisk(path) => path,
         }
     }
 }
@@ -416,6 +419,7 @@ impl Firecracker {
         let disk_rate_limit = match snapshot {
             Some(SnapshotFiles::Manual(_, limit)) => limit,
             Some(SnapshotFiles::Template(..)) => Some(self.disk_rate_limit(config, 0)),
+            Some(SnapshotFiles::PortableDisk(..)) => Some(self.disk_rate_limit(config, 0)),
             None if internal => Some(DiskRateLimit::TEMPLATE),
             None if cold_warm_profile.is_some() => Some(self.disk_rate_limit(config, 0)),
             _ => Some(self.disk_rate_limit(config, u32::MAX)),
@@ -496,6 +500,7 @@ impl Firecracker {
             internal: AtomicBool::new(internal),
             removing: AtomicBool::new(false),
             exited: AtomicBool::new(false),
+            backup_resume_failed: AtomicBool::new(false),
             spawned: AtomicBool::new(false),
             clone_pending: AtomicBool::new(warm_profile.is_some()),
             warm_profile,
@@ -644,7 +649,7 @@ impl Firecracker {
         )
     }
 
-    fn reserve_snapshot(&self, config: &MachineConfig) -> Result<SnapshotSpace<'_>, VmmError> {
+    fn reserve_snapshot(&self, config: &MachineConfig) -> Result<SnapshotSpace, VmmError> {
         let mib = disk_mib(&config.resources, Path::new(&config.image.kernel_ref))
             + u64::from(config.resources.memory_mb.get());
         loop {
@@ -653,7 +658,7 @@ impl Firecracker {
                 Ok(()) => {
                     self.snapshot_disk_mib.fetch_add(mib, Ordering::AcqRel);
                     return Ok(SnapshotSpace {
-                        reserved: &self.snapshot_disk_mib,
+                        reserved: Arc::clone(&self.snapshot_disk_mib),
                         mib,
                     });
                 }
@@ -1166,6 +1171,36 @@ impl Vmm for Firecracker {
             CreateCheck::default(),
         )
         .map(drop)
+    }
+
+    fn capture_disk(&self, id: Uuid) -> Result<(BackupDisk, DiskLayout, u64), VmmError> {
+        self.capture_backup_disk(id)
+    }
+
+    fn has_failed_backup_resume(&self) -> bool {
+        self.machines
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .values()
+            .any(|vm| {
+                vm.backup_resume_failed.load(Ordering::Acquire)
+                    && !vm.exited.load(Ordering::Acquire)
+            })
+    }
+
+    fn stage_backup_disk(&self, bytes: u64) -> Result<BackupDisk, VmmError> {
+        self.backup_disk(bytes)
+    }
+
+    fn create_from_disk(
+        &self,
+        id: Uuid,
+        config: &MachineConfig,
+        disk: BackupDisk,
+        layout: &DiskLayout,
+        check: CreateCheck<'_>,
+    ) -> Result<(), VmmError> {
+        self.allocate_backup_disk(id, config, disk, layout, check)
     }
 
     fn stop(&self, id: Uuid) -> Result<(), VmmError> {
@@ -1823,22 +1858,27 @@ impl Machine {
         let run = File::open(root.join("run"))?;
         run.set_permissions(fs::Permissions::from_mode(0o700))?;
         fchown(&run, Some(self.uid()), Some(self.uid()))?;
-        let cloned = rootfs::stage(
-            root,
-            &self.record.config,
-            snapshot.map(SnapshotFiles::directory),
-            self.uid(),
-            bases,
-            launch_assets,
-            check,
-        )?;
+        let cloned = if let Some(SnapshotFiles::PortableDisk(path)) = snapshot {
+            rootfs::stage_portable(root, &self.record.config, path, self.uid(), bases, check)?;
+            true
+        } else {
+            rootfs::stage(
+                root,
+                &self.record.config,
+                snapshot.map(SnapshotFiles::directory),
+                self.uid(),
+                bases,
+                launch_assets,
+                check,
+            )?
+        };
         stage_kernel(
             Path::new(&self.record.config.image.kernel_ref),
             &root.join(KERNEL),
             launch_assets,
             check,
         )?;
-        if let Some(files) = snapshot {
+        if let Some(files @ (SnapshotFiles::Manual(..) | SnapshotFiles::Template(..))) = snapshot {
             for name in [MEMORY, VM_STATE] {
                 check.check().map_err(io::Error::other)?;
                 let source = files.directory().join(name);
@@ -1850,6 +1890,7 @@ impl Machine {
                     }
                     // Private mappings share clean pages from the root-owned inode.
                     SnapshotFiles::Template(..) => fs::hard_link(source, destination)?,
+                    SnapshotFiles::PortableDisk(..) => unreachable!("portable disks cold boot"),
                 }
             }
         }
@@ -2502,6 +2543,14 @@ fn reconcile(
     tracing::info!(target: "pp_startup", count = jails.len(), elapsed_ms = started.elapsed().as_millis() as u64, "stale VM jails removed");
     for entry in fs::read_dir(snapshots)? {
         let entry = entry?;
+        if entry
+            .file_name()
+            .to_string_lossy()
+            .starts_with(backup::STAGING_PREFIX)
+            && let Err(error) = fs::remove_file(entry.path())
+        {
+            tracing::warn!(%error, "could not clean up stale backup staging file");
+        }
         if entry.file_name().to_string_lossy().parse::<Uuid>().is_ok()
             && !entry.path().join("snapshot.json").exists()
         {
@@ -2793,6 +2842,7 @@ mod tests {
             internal: AtomicBool::new(false),
             removing: AtomicBool::new(false),
             exited: AtomicBool::new(false),
+            backup_resume_failed: AtomicBool::new(false),
             clone_pending: AtomicBool::new(false),
             spawned: AtomicBool::new(true),
             warm_profile: None,

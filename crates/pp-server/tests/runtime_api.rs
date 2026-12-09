@@ -76,6 +76,40 @@ async fn create(app: &Router, key: Option<&str>, body: Value) -> Response {
 }
 
 #[tokio::test]
+async fn backup_routes_require_admin_scope_and_report_when_disabled() {
+    let digest = format!("{:x}", Sha256::digest(TOKEN.as_bytes()));
+    let token =
+        RuntimeToken::from_hash_file(&json!([{"sha256": digest, "scope": "operate"}]).to_string())
+            .unwrap();
+    let operate_app = runtime_router(
+        Store::in_memory("scope-test").unwrap(),
+        token,
+        &pp_profile::built_in_profiles().unwrap(),
+    )
+    .unwrap();
+    let snapshot = uuid::Uuid::new_v4();
+    for (method, path) in [
+        (Method::POST, format!("/v0/sandboxes/{snapshot}/snapshots")),
+        (Method::GET, "/v0/snapshots".into()),
+        (Method::GET, format!("/v0/snapshots/{snapshot}")),
+        (Method::POST, format!("/v0/snapshots/{snapshot}/restore")),
+    ] {
+        assert_error(
+            call(&operate_app, method, &path).await,
+            StatusCode::FORBIDDEN,
+            ErrorCode::Forbidden,
+        )
+        .await;
+    }
+    assert_error(
+        call(&in_memory(), Method::GET, "/v0/snapshots").await,
+        StatusCode::NOT_IMPLEMENTED,
+        ErrorCode::NotImplemented,
+    )
+    .await;
+}
+
+#[tokio::test]
 async fn create_rejects_invalid_catalog_vcpus_and_request_overrides_before_reserving() {
     let mut store = Store::in_memory("test").unwrap();
     let mut legacy = pp_profile::built_in_profiles().unwrap().remove(0);

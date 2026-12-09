@@ -12,6 +12,7 @@ use utoipa::{Modify, OpenApi};
         health,
         create_sandbox, create_and_exec, list_sandboxes, get_sandbox, delete_sandbox,
         pause_sandbox, resume_sandbox, exec, read_file, write_file,
+        capture_state_snapshot, list_state_snapshots, get_state_snapshot, restore_state_snapshot,
         list_templates, get_template, list_profiles, get_profile, list_nodes, get_node,
     ),
     modifiers(&BearerAuth),
@@ -50,6 +51,69 @@ pub fn openapi() -> utoipa::openapi::OpenApi {
     )
 )]
 fn health() {}
+
+#[utoipa::path(
+    post, path = "/v0/sandboxes/{sandbox_id}/snapshots", tag = "snapshots",
+    operation_id = "captureStateSnapshot",
+    description = "Requires admin scope. Captures a crash-consistent disk, then uploads asynchronously. Poll the snapshot ID until complete.",
+    params(("sandbox_id" = Uuid, Path)),
+    responses(
+        (status = 202, description = "Disk captured and export started", body = StateSnapshot),
+        (status = 403, description = "Admin token scope required", body = ErrorEnvelope),
+        (status = 404, description = "Standalone sandbox not found", body = ErrorEnvelope),
+        (status = 410, description = "Sandbox VM exited", body = ErrorEnvelope),
+        (status = 501, description = "State backup is disabled", body = ErrorEnvelope),
+        (status = 503, description = "Backup is busy or unavailable", body = ErrorEnvelope)
+    )
+)]
+fn capture_state_snapshot() {}
+
+#[utoipa::path(
+    get, path = "/v0/snapshots", tag = "snapshots",
+    operation_id = "listStateSnapshots",
+    description = "Requires admin scope. Lists committed IDs in the configured backup prefix, including snapshots from lost nodes.",
+    params(("cursor" = Option<String>, Query, description = "Opaque cursor from the previous page")),
+    responses(
+        (status = 200, description = "Committed snapshot IDs", body = StateSnapshots),
+        (status = 400, description = "Invalid cursor", body = ErrorEnvelope),
+        (status = 403, description = "Admin token scope required", body = ErrorEnvelope),
+        (status = 501, description = "State backup is disabled", body = ErrorEnvelope),
+        (status = 503, description = "Backup is busy or unavailable", body = ErrorEnvelope)
+    )
+)]
+fn list_state_snapshots() {}
+
+#[utoipa::path(
+    get, path = "/v0/snapshots/{snapshot_id}", tag = "snapshots",
+    operation_id = "getStateSnapshot",
+    description = "Requires admin scope. A complete snapshot is readable from any node using the same backup prefix. Pending and failed statuses are temporary and local to the exporting node.",
+    params(("snapshot_id" = Uuid, Path)),
+    responses(
+        (status = 200, description = "Snapshot metadata and export status", body = StateSnapshot),
+        (status = 403, description = "Admin token scope required", body = ErrorEnvelope),
+        (status = 404, description = "Snapshot not found", body = ErrorEnvelope),
+        (status = 501, description = "State backup is disabled", body = ErrorEnvelope),
+        (status = 503, description = "Backup is busy or unavailable", body = ErrorEnvelope)
+    )
+)]
+fn get_state_snapshot() {}
+
+#[utoipa::path(
+    post, path = "/v0/snapshots/{snapshot_id}/restore", tag = "snapshots",
+    operation_id = "restoreStateSnapshot",
+    description = "Requires admin scope. Verifies all disk bytes and starts a new sandbox under the installed source profile. The source labels are preserved and the new sandbox has its own ID. This operation does not accept Idempotency-Key.",
+    params(("snapshot_id" = Uuid, Path)),
+    responses(
+        (status = 201, description = "Restored sandbox is ready", body = Sandbox),
+        (status = 400, description = "Invalid snapshot ID or unsupported idempotency key", body = ErrorEnvelope),
+        (status = 403, description = "Admin token scope required", body = ErrorEnvelope),
+        (status = 404, description = "Snapshot or required profile not found", body = ErrorEnvelope),
+        (status = 409, description = "Snapshot is incomplete, incompatible or corrupt, or capacity is exhausted", body = ErrorEnvelope),
+        (status = 501, description = "State backup is disabled", body = ErrorEnvelope),
+        (status = 503, description = "Backup is busy or unavailable", body = ErrorEnvelope)
+    )
+)]
+fn restore_state_snapshot() {}
 
 #[utoipa::path(
     post, path = "/v0/sandboxes", tag = "sandboxes",

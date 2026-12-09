@@ -4,7 +4,7 @@ use axum::{
     http::{StatusCode, header},
     response::{IntoResponse, Response},
 };
-use pp_api::{ApiError, CapacityDetails, ErrorCode, ErrorEnvelope};
+use pp_api::{ApiError, BackupError, CapacityDetails, ErrorCode, ErrorEnvelope};
 use pp_vmm::VmmError;
 use std::fmt::Display;
 
@@ -135,6 +135,29 @@ impl From<RuntimeError> for HttpError {
                 ErrorCode::GuestQueueTimeout,
                 "guest operation worker wait expired",
             ),
+            RuntimeError::Backup(error) => match error {
+                BackupError::Disabled => Self::new(
+                    StatusCode::NOT_IMPLEMENTED,
+                    ErrorCode::NotImplemented,
+                    "state backup is disabled",
+                ),
+                BackupError::Busy => Self::new(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    ErrorCode::BackupBusy,
+                    "state backup worker is busy",
+                ),
+                BackupError::Missing => Self::not_found("snapshot not found"),
+                BackupError::Incompatible | BackupError::Corrupt | BackupError::Limit => Self::new(
+                    StatusCode::CONFLICT,
+                    ErrorCode::SnapshotInvalid,
+                    "snapshot or sandbox disk is incompatible, corrupt, or outside the supported limits",
+                ),
+                BackupError::Unavailable | BackupError::Capture => Self::new(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    ErrorCode::BackupUnavailable,
+                    "state backup operation failed",
+                ),
+            },
             error => Self::internal(error),
         }
     }
@@ -150,6 +173,7 @@ impl IntoResponse for HttpError {
                 | ErrorCode::CreateQueueTimeout
                 | ErrorCode::GuestQueueFull
                 | ErrorCode::GuestQueueTimeout
+                | ErrorCode::BackupBusy
         );
         let body = ErrorEnvelope {
             error: self.api_error(),

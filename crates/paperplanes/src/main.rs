@@ -10,14 +10,14 @@ use std::{
     error::Error,
     fs, io,
     net::SocketAddr,
-    num::NonZeroU32,
+    num::{NonZeroU16, NonZeroU32},
     path::{Path, PathBuf},
     time::Instant,
 };
-use tracing_subscriber::{filter::Targets, layer::SubscriberExt};
+use tracing_subscriber::{Layer, filter::Targets, layer::SubscriberExt};
 
 #[cfg(target_os = "linux")]
-use std::num::{NonZeroU16, NonZeroUsize};
+use std::num::NonZeroUsize;
 
 const INSTALLATION_ACCOUNT: &str = "local";
 
@@ -63,6 +63,14 @@ enum Command {
         /// Use the embedded driver for local API development.
         #[arg(long)]
         fake: bool,
+    },
+    /// Preview or apply retention and garbage collection for an offline backup prefix.
+    BackupGc {
+        #[arg(long, env = "PP_BACKUP_RETENTION_DAYS", default_value = "30")]
+        retain_days: NonZeroU16,
+        /// Apply deletions after stopping exports and restores on every node using the prefix.
+        #[arg(long)]
+        apply: bool,
     },
     /// Start the Linux Firecracker node with a systemd-activated Unix socket.
     #[cfg(target_os = "linux")]
@@ -150,7 +158,11 @@ async fn main() -> Result<(), Box<dyn Error>> {
     // Install tracing directly. The log bridge would forward raw node HTTP trace dumps.
     tracing::subscriber::set_global_default(
         tracing_subscriber::registry()
-            .with(tracing_subscriber::fmt::layer())
+            .with(tracing_subscriber::fmt::layer().with_filter(
+                tracing_subscriber::filter::filter_fn(|metadata| {
+                    !metadata.target().starts_with("aws_")
+                }),
+            ))
             .with(targets),
     )?;
     match cli.command {
@@ -298,7 +310,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
             let vmm = std::sync::Arc::new(vmm);
             let _reaper = vmm.start_exit_reaper()?;
             vmm.prepare_warm_profiles(&profiles)?;
-            let router = pp_server::node_router_shared(vmm.clone(), auth);
+            let backup = pp_server::BackupService::load(vmm.backup_bytes_per_second()).await;
+            let router = pp_server::node_router_with_backup(vmm.clone(), auth, backup.clone());
             let shutdown_vmm = vmm.clone();
             let result = async {
                 notify_node_ready()?;
@@ -306,6 +319,9 @@ async fn main() -> Result<(), Box<dyn Error>> {
                 axum::serve(listener, router)
                     .with_graceful_shutdown(async move {
                         shutdown().await;
+                        if let Some(backup) = backup {
+                            backup.stop();
+                        }
                         shutdown_vmm.stop_warm_refill();
                     })
                     .await
@@ -314,6 +330,12 @@ async fn main() -> Result<(), Box<dyn Error>> {
             let cleanup = vmm.shutdown_warm_pool();
             result?;
             cleanup?;
+        }
+        Command::BackupGc { retain_days, apply } => {
+            let result = pp_server::collect_backup_garbage(retain_days, apply)
+                .await
+                .map_err(|error| io::Error::other(format!("backup GC failed: {error:?}")))?;
+            println!("{}", serde_json::to_string_pretty(&result)?);
         }
         Command::Version => {
             println!(

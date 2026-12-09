@@ -1,5 +1,6 @@
 use crate::{
     RuntimeToken,
+    backup::{self, BackupService, RESTORE_WINDOW},
     guest_slots::{GuestClass, GuestSlots},
 };
 use axum::{
@@ -8,7 +9,7 @@ use axum::{
     http::{HeaderMap, StatusCode},
     routing::post,
 };
-use pp_api::{NODE_PROTOCOL_VERSION, RecoveryCheck, WarmPoolStatus};
+use pp_api::{BackupError, BackupHealth, NODE_PROTOCOL_VERSION, RecoveryCheck, WarmPoolStatus};
 use pp_guest::{Reply as GuestReply, Request as GuestRequest};
 use pp_profile::{Profile, StartMode};
 use pp_vmm::{
@@ -66,6 +67,16 @@ pub(crate) enum NodeRequest {
         expires_at_us: u64,
         lease_seconds: u32,
         maximum_lease_seconds: u32,
+    },
+    RestoreDisk {
+        id: Uuid,
+        snapshot: Uuid,
+        profile: Box<Profile>,
+        register_by_us: u64,
+        expires_at_us: u64,
+    },
+    Backup {
+        request: backup::Request,
     },
     SetPaused {
         id: Uuid,
@@ -129,11 +140,14 @@ pub(crate) enum NodeReply {
         untracked_jails: Vec<Uuid>,
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
         warm_pools: BTreeMap<String, RecoveryCheck<WarmPoolStatus>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        backup: Option<(backup::Policy, BackupHealth)>,
     },
     Diagnostics(NodeDiagnostics),
     Guest(GuestReply),
     GuestLimit(NonZeroUsize),
     Snapshot(Snapshot),
+    Backup(backup::Reply),
     Error(String),
     GuestUnavailable,
     GuestBusy,
@@ -206,6 +220,10 @@ impl NodeClient {
         create_clock_us() + self.create_window.as_micros() as u64
     }
 
+    pub(crate) fn restore_deadline_us(&self) -> u64 {
+        create_clock_us() + RESTORE_WINDOW.as_micros() as u64
+    }
+
     pub(crate) fn bounded_create_deadline_us(&self, remaining: Duration) -> u64 {
         create_clock_us() + remaining.min(self.create_window).as_micros() as u64
     }
@@ -217,12 +235,14 @@ impl NodeClient {
             }
             _ => None,
         };
-        let response = self
+        let mut http = self
             .agent
             .post(&self.endpoint)
-            .header("authorization", format!("Bearer {}", self.token))
-            .send_json(Envelope::new(request))
-            .map_err(driver_error);
+            .header("authorization", format!("Bearer {}", self.token));
+        if matches!(request, NodeRequest::RestoreDisk { .. }) {
+            http = http.config().timeout_global(Some(RESTORE_WINDOW)).build();
+        }
+        let response = http.send_json(Envelope::new(request)).map_err(driver_error);
         let reply: Envelope<NodeReply> = response?
             .body_mut()
             .with_config()
@@ -410,12 +430,13 @@ impl ClaimGuard {
         state: &Arc<Mutex<CreateClaims>>,
         id: Uuid,
         expires_at_us: u64,
+        window_us: u64,
     ) -> Result<Self, VmmError> {
         let now = create_clock_us();
         let mut claims = state.lock().map_err(driver_error)?;
         claims.prune(now);
         if expires_at_us <= now
-            || expires_at_us > now + REQUEST_WINDOW_US
+            || expires_at_us > now + window_us
             || claims
                 .cancelled
                 .get(&id)
@@ -453,6 +474,7 @@ struct NodeState {
     guest_workers: Arc<GuestSlots>,
     creates: Arc<Mutex<CreateClaims>>,
     auth: RuntimeToken,
+    backup: Option<Arc<BackupService>>,
 }
 
 pub fn node_router(vmm: impl Vmm + 'static, auth: RuntimeToken) -> Router {
@@ -460,6 +482,14 @@ pub fn node_router(vmm: impl Vmm + 'static, auth: RuntimeToken) -> Router {
 }
 
 pub fn node_router_shared(vmm: Arc<dyn Vmm>, auth: RuntimeToken) -> Router {
+    node_router_with_backup(vmm, auth, None)
+}
+
+pub fn node_router_with_backup(
+    vmm: Arc<dyn Vmm>,
+    auth: RuntimeToken,
+    backup: Option<Arc<BackupService>>,
+) -> Router {
     crate::health_router().merge(
         Router::new()
             .route("/node", post(handle_node))
@@ -469,6 +499,7 @@ pub fn node_router_shared(vmm: Arc<dyn Vmm>, auth: RuntimeToken) -> Router {
                 guest_workers: Arc::new(GuestSlots::new("node")),
                 creates: Arc::new(Mutex::new(CreateClaims::default())),
                 auth,
+                backup,
             }),
     )
 }
@@ -558,9 +589,25 @@ async fn handle_node(
     }
     | NodeRequest::HostedCreate {
         id, expires_at_us, ..
+    }
+    | NodeRequest::RestoreDisk {
+        id, expires_at_us, ..
     } = &request
     {
-        match ClaimGuard::register(&state.creates, *id, *expires_at_us) {
+        let window = if matches!(request, NodeRequest::RestoreDisk { .. }) {
+            RESTORE_WINDOW.as_micros() as u64
+        } else {
+            REQUEST_WINDOW_US
+        };
+        if let NodeRequest::RestoreDisk { register_by_us, .. } = &request {
+            let now = create_clock_us();
+            if *register_by_us <= now || *register_by_us > now + REQUEST_WINDOW_US {
+                return Ok(Json(Envelope::new(NodeReply::Backup(
+                    backup::Reply::Error(BackupError::Unavailable),
+                ))));
+            }
+        }
+        match ClaimGuard::register(&state.creates, *id, *expires_at_us, window) {
             Ok(claim) => Some((claim, *expires_at_us)),
             Err(error) => return Ok(Json(Envelope::new(reply_for(Err(error))))),
         }
@@ -582,7 +629,38 @@ async fn handle_node(
             .map_or_else(CreateCheck::default, |(guard, deadline)| {
                 CreateCheck::new(&guard.claim.cancelled, *deadline)
             });
-        reply_for(apply(state.vmm.as_ref(), request, check))
+        let vmm = state.vmm.as_ref();
+        match request {
+            NodeRequest::Backup { request } => NodeReply::Backup(match state.backup {
+                Some(backup) => backup.call(vmm, request),
+                None => backup::Reply::Error(BackupError::Disabled),
+            }),
+            NodeRequest::RestoreDisk {
+                id,
+                snapshot,
+                profile,
+                ..
+            } => match state.backup {
+                Some(backup) => match backup.restore(vmm, id, snapshot, *profile, check) {
+                    Ok(()) => NodeReply::Ok,
+                    Err(backup::RestoreError::Driver(error)) => reply_for(Err(error)),
+                    Err(backup::RestoreError::Backup(error)) => {
+                        NodeReply::Backup(backup::Reply::Error(error))
+                    }
+                },
+                None => NodeReply::Backup(backup::Reply::Error(BackupError::Disabled)),
+            },
+            request => {
+                let mut reply = reply_for(apply(vmm, request, check));
+                if let NodeReply::Inventory { backup, .. } = &mut reply {
+                    *backup = state
+                        .backup
+                        .as_ref()
+                        .map(|service| service.status(vmm.has_failed_backup_resume()));
+                }
+                reply
+            }
+        }
     })
     .await
     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
@@ -623,6 +701,7 @@ pub(crate) fn apply(
                 machines: vmm.inventory()?,
                 untracked_jails: vmm.untracked_jails()?,
                 warm_pools: vmm.warm_pool_health(),
+                backup: None,
             });
         }
         NodeRequest::Create { .. } | NodeRequest::HostedCreate { .. } => {
@@ -649,15 +728,7 @@ pub(crate) fn apply(
             if lease_seconds.is_some() && vmm.hosted_lease_status(id)? != LeaseStatus::Missing {
                 return Err(VmmError::AlreadyExists(id));
             }
-            profile.validate().map_err(driver_error)?;
-            let config = MachineConfig {
-                placement: Some(profile.as_ref().into()),
-                image: vmm.prepare_image(&profile.guest)?,
-                resources: profile.resources,
-                max_per_node: Some(profile.admission.max_per_node),
-                egress: profile.egress,
-                readiness: profile.readiness,
-            };
+            let config = machine_config(vmm, &profile)?;
             let started = match profile.start {
                 StartMode::Cold => {
                     vmm.create_checked(id, &config, check)?;
@@ -704,8 +775,25 @@ pub(crate) fn apply(
         NodeRequest::Retire { id } => vmm.retire(id)?,
         NodeRequest::Snapshot { id } => return Ok(NodeReply::Snapshot(vmm.snapshot(id)?)),
         NodeRequest::Restore { id, snapshot } => vmm.restore(id, &snapshot)?,
+        NodeRequest::Backup { .. } | NodeRequest::RestoreDisk { .. } => {
+            return Ok(NodeReply::Backup(backup::Reply::Error(
+                BackupError::Disabled,
+            )));
+        }
     }
     Ok(NodeReply::Ok)
+}
+
+pub(crate) fn machine_config(vmm: &dyn Vmm, profile: &Profile) -> Result<MachineConfig, VmmError> {
+    profile.validate().map_err(driver_error)?;
+    Ok(MachineConfig {
+        placement: Some(profile.into()),
+        image: vmm.prepare_image(&profile.guest)?,
+        resources: profile.resources.clone(),
+        max_per_node: Some(profile.admission.max_per_node),
+        egress: profile.egress.clone(),
+        readiness: profile.readiness.clone(),
+    })
 }
 
 fn driver_error(error: impl std::fmt::Display) -> VmmError {

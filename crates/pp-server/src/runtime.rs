@@ -1,3 +1,4 @@
+mod backup;
 pub(crate) mod hosted;
 
 use crate::node::{NodeClient, NodeReply, NodeRequest, REMOTE_NODE, apply};
@@ -63,6 +64,8 @@ pub enum RuntimeError {
     Clock,
     #[error("runtime lock was poisoned")]
     Poisoned,
+    #[error("state backup operation failed: {0:?}")]
+    Backup(pp_api::BackupError),
 }
 
 enum Backend {
@@ -104,6 +107,7 @@ pub(crate) struct Runtime {
     reservations_changed: watch::Sender<()>,
     reconciliation_errors: Mutex<HashMap<Uuid, Instant>>,
     recovery: Mutex<RecoveryHealth>,
+    backup: Mutex<backup::Schedule>,
     reconciliation_failure_threshold: NonZeroU32,
     storage: Arc<StorageHealth>,
     hosted_enabled: AtomicBool,
@@ -307,6 +311,7 @@ impl Runtime {
             reservations_changed: watch::Sender::new(()),
             reconciliation_errors: Mutex::new(HashMap::new()),
             recovery: Mutex::new(RecoveryHealth::default()),
+            backup: Mutex::new(backup::Schedule::default()),
             reconciliation_failure_threshold: pp_vmm::recovery_failure_threshold(
                 "PP_API_RECONCILIATION_FAILURE_THRESHOLD",
             ),
@@ -384,8 +389,12 @@ impl Runtime {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .clone();
-        health.degraded =
-            health.reconciliation.degraded || health.warm_pools.values().any(|pool| pool.degraded);
+        health.degraded = health.reconciliation.degraded
+            || health.warm_pools.values().any(|pool| pool.degraded)
+            || health
+                .backup
+                .as_ref()
+                .is_some_and(|backup| backup.check.degraded);
         health
     }
 
@@ -456,14 +465,20 @@ impl Runtime {
             machines,
             untracked_jails,
             warm_pools,
+            backup,
         } = node.call(NodeRequest::Inventory)?
         else {
             return Err(VmmError::Driver("invalid node inventory response".into()).into());
         };
-        self.recovery
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .warm_pools = warm_pools;
+        self.update_backup_policy(backup.as_ref().map(|(policy, _)| *policy));
+        {
+            let mut health = self
+                .recovery
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            health.warm_pools = warm_pools;
+            health.backup = backup.map(|(_, health)| health);
+        }
         let known: HashSet<_> = active
             .iter()
             .chain(&pending)
@@ -713,6 +728,18 @@ impl Runtime {
         mutation_started: Instant,
         cancellation: &CreateCancellation,
     ) -> Result<CreateOutcome, RuntimeError> {
+        self.create_with_source(request, key, started, mutation_started, cancellation, None)
+    }
+
+    pub(crate) fn create_with_source(
+        &self,
+        request: &CreateSandbox,
+        key: Option<&str>,
+        started: Instant,
+        mutation_started: Instant,
+        cancellation: &CreateCancellation,
+        snapshot: Option<Uuid>,
+    ) -> Result<CreateOutcome, RuntimeError> {
         self.storage.require_available()?;
         cancellation.check()?;
         let mutate_wait = mutation_started.elapsed();
@@ -791,7 +818,10 @@ impl Runtime {
         if let Err(error) = cancellation
             .register(sandbox.id)
             .and_then(|()| self.storage.require_available())
-            .and_then(|()| self.start_vm(sandbox.id, profile.clone()))
+            .and_then(|()| match snapshot {
+                Some(snapshot) => self.start_restored_disk(sandbox.id, snapshot, profile.clone()),
+                None => self.start_vm(sandbox.id, profile.clone()),
+            })
             .and_then(|()| cancellation.complete_staging())
             .and_then(|()| self.finish_reservation(sandbox.id))
         {
@@ -955,6 +985,9 @@ impl Runtime {
             }
         }
         sandbox.state = state;
+        if state == SandboxState::Paused && self.backup_policy().on_pause {
+            self.capture_on_transition(&sandbox);
+        }
         Ok(sandbox)
     }
 
@@ -974,6 +1007,9 @@ impl Runtime {
         self.storage.require_available()?;
         if self.has_hosted() {
             self.resolve_hosted_lease(id)?;
+        }
+        if sandbox.state != SandboxState::Dead && self.backup_policy().on_stop {
+            self.capture_on_transition(&sandbox);
         }
         self.backend.delete(id)?;
         match self.store()?.mark_sandbox_deleted(id) {
@@ -1105,6 +1141,10 @@ impl Runtime {
                 expires_at_us,
             },
         })?;
+        Self::check_host_capacity(reply)
+    }
+
+    fn check_host_capacity(reply: NodeReply) -> Result<NodeReply, RuntimeError> {
         match reply {
             NodeReply::HostCapacity {
                 limit,
@@ -1377,6 +1417,8 @@ mod tests {
             guests: Arc::new(GuestSlots::new("api")),
             mutations: Arc::new(Semaphore::new(1)),
             deletes: Arc::new(Semaphore::new(1)),
+            backup_workers: Arc::new(Semaphore::new(1)),
+            restore_worker: Arc::new(Semaphore::new(1)),
             create_queue: Arc::new(Semaphore::new(2)),
             create_queue_limit: 2,
         };
@@ -1530,6 +1572,8 @@ mod tests {
             guests: Arc::new(GuestSlots::new("api")),
             mutations: Arc::new(Semaphore::new(1)),
             deletes: Arc::new(Semaphore::new(1)),
+            backup_workers: Arc::new(Semaphore::new(1)),
+            restore_worker: Arc::new(Semaphore::new(1)),
             create_queue: Arc::new(Semaphore::new(2)),
             create_queue_limit: 2,
         };

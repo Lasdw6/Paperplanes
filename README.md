@@ -35,6 +35,13 @@ ID for a changed definition. See [disk I/O settings](docs/install.md#disk-io)
 for profile bandwidth, burst credits, and peak overrides. The browser,
 desktop, and CI examples remain declarative in this release.
 
+## Back up standalone sandboxes
+
+Enable [S3 state backup](docs/state-backup.md) to retain sandbox files and
+recovery metadata after node or disk loss. An admin can export on demand,
+list committed snapshots, and create a sandbox from a snapshot on a
+replacement Firecracker node.
+
 ## Use the hosted sandbox API
 
 For sandboxes on a Paperplanes-enrolled host, use the

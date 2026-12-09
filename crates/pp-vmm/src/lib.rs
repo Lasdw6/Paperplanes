@@ -205,6 +205,19 @@ pub struct SnapshotMetadata {
     pub cpu_model: String,
 }
 
+/// Data needed to cold-boot a verified writable disk on another node.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct DiskLayout {
+    pub bytes: u64,
+    pub base_sha256: Option<String>,
+}
+
+pub struct BackupDisk {
+    pub file: tempfile::NamedTempFile,
+    #[cfg(target_os = "linux")]
+    reservation: Option<firecracker::SnapshotSpace>,
+}
+
 #[derive(Debug, Error)]
 pub enum VmmError {
     #[error(transparent)]
@@ -319,6 +332,31 @@ pub trait Vmm: Send + Sync {
     fn snapshot(&self, id: Uuid) -> Result<Snapshot, VmmError>;
     /// Restores a snapshot as a paused VM.
     fn restore(&self, id: Uuid, snapshot: &Snapshot) -> Result<(), VmmError>;
+    fn capture_disk(&self, _id: Uuid) -> Result<(BackupDisk, DiskLayout, u64), VmmError> {
+        Err(VmmError::Driver(
+            "portable disk capture is unavailable".into(),
+        ))
+    }
+    fn has_failed_backup_resume(&self) -> bool {
+        false
+    }
+    fn stage_backup_disk(&self, _bytes: u64) -> Result<BackupDisk, VmmError> {
+        Err(VmmError::Driver(
+            "portable disk restore is unavailable".into(),
+        ))
+    }
+    fn create_from_disk(
+        &self,
+        _id: Uuid,
+        _config: &MachineConfig,
+        _disk: BackupDisk,
+        _layout: &DiskLayout,
+        _check: CreateCheck<'_>,
+    ) -> Result<(), VmmError> {
+        Err(VmmError::Driver(
+            "portable disk restore is unavailable".into(),
+        ))
+    }
     fn stop(&self, id: Uuid) -> Result<(), VmmError>;
     fn destroy(&self, id: Uuid) -> Result<(), VmmError>;
     fn install_hosted_lease(
