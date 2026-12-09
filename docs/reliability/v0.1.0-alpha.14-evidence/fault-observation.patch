@@ -1,0 +1,47 @@
+--- a/bench/reliability/run.mjs
++++ b/bench/reliability/run.mjs
+@@ -589,7 +589,8 @@
+     const args = ['fault', name, '--hold', String(hold),
+       ...(name === 'kill-vmm' ? candidate.flatMap((vm) => ['--sandbox', vm.id]) : [])];
+     const injectingAt = Date.now();
+-    const injecting = hook ? runHook(hook, context(scheduled, candidate), (hold + 210) * 1000)
++    const hookTimeout = name === 'crash-host' ? 1_950_000 : (hold + 210) * 1000;
++    const injecting = hook ? runHook(hook, context(scheduled, candidate), hookTimeout)
+       : name === 'guest-oom' ? guestOom(candidate) : host(args, (hold + 60) * 1000);
+     if (report.recovery_probes.slot_reserved) {
+       probeTask = runFaultProbes(probeStop.signal, () => shouldProbe()).catch((error) => {
+@@ -623,7 +624,12 @@
+     let cutoff = Math.min(stopBy, report.started_unix_ms + report.duration_ms);
+     const recovery = (budgetObserved) => recoveryAfter(fault.events, recoveryOrigin,
+       { eligibleFrom: Math.max(recoveryOrigin, generationAt()), until: cutoff, budgetObserved });
+-    shouldProbe = () => Date.now() < stopBy && recovery(false).status !== 'recovered';
++    const observationEnd = rebooted ? Math.min(recoveryOrigin + 1_800_000,
++      report.started_unix_ms + report.duration_ms) : stopBy;
++    const observedRebootRecovery = () => recoveryAfter(fault.events, recoveryOrigin,
++      { eligibleFrom: Math.max(recoveryOrigin, generationAt()), until: observationEnd });
++    shouldProbe = () => Date.now() < observationEnd && recovery(false).status !== 'recovered' &&
++      (!rebooted || observedRebootRecovery().status !== 'recovered');
+     while (active() && report.recovery_probes.slot_reserved && shouldProbe()) await sleep(Math.min(250, probeIntervalMs));
+     if (stopped) cutoff = Math.min(cutoff, Date.now());
+     const budgetObserved = cutoff === stopBy && Date.now() >= stopBy;
+@@ -631,6 +637,9 @@
+     await probeTask;
+     if (terminalInterruption) return;
+     fault.recovery = recovery(budgetObserved);
++    if (rebooted && fault.recovery.status !== 'recovered') {
++      fault.extended_observation = observedRebootRecovery();
++    }
+     if (!report.recovery_probes.slot_reserved) fault.recovery.reason = 'no configured admission slot beyond the workload target';
+     else if (generationAt() === Infinity) fault.recovery.reason = 'new service or boot generation unobserved';
+     if (service) check('service process replaced', generationAt() !== Infinity, lastHost?.services[service]);
+--- a/bench/reliability/hooks.py
++++ b/bench/reliability/hooks.py
+@@ -130,7 +130,7 @@
+             raise RuntimeError(f"Crash guard or injection failed: {error.stderr.strip()}") from error
+     boot = armed.get("old_boot_id", context["boot_id"])
+     try:
+-        end = time.monotonic() + 145
++        end = time.monotonic() + 1800
+         while time.monotonic() < end:
+             try:
+                 new_boot = call(host_script, "boot-id", timeout=8)["boot_id"]

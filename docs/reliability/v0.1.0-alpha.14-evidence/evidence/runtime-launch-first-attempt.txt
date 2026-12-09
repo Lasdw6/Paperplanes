@@ -1,0 +1,8 @@
+Dec 08 14:23:14 ip-10-255-241-39 bash[7446]: /usr/bin/env: use -[v]S to pass options in shebang lines
+Dec 08 14:23:14 ip-10-255-241-39 systemd[1]: pp-gate-runtime.service: Main process exited, code=exited, status=127/n/a
+Dec 08 14:23:14 ip-10-255-241-39 systemd[1]: pp-gate-runtime.service: Failed with result 'exit-code'.
+Dec 08 14:23:14 ip-10-255-241-39 systemd[1]: pp-gate-runtime.service: Consumed 8.528s CPU time, 70.6M memory peak, 0B memory swap peak.
+Dec 08 14:28:32 ip-10-255-241-39 systemd[1]: Started pp-gate-runtime.service - /bin/bash /home/ubuntu/pp-test/resume-runtime.sh runtime.
+Dec 08 14:28:32 ip-10-255-241-39 bash[7681]: /home/ubuntu/pp-test/resume-runtime.sh: line 13: gate: unbound variable
+Dec 08 14:28:32 ip-10-255-241-39 systemd[1]: pp-gate-runtime.service: Main process exited, code=exited, status=1/FAILURE
+Dec 08 14:28:32 ip-10-255-241-39 systemd[1]: pp-gate-runtime.service: Failed with result 'exit-code'.
