@@ -1,8 +1,10 @@
 //! Paperplanes runtime API v0 wire types.
 
+mod backup;
 mod contract;
 pub mod hosted;
 
+pub use backup::*;
 pub use contract::openapi;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -122,6 +124,9 @@ pub struct RecoveryHealth {
     /// Most recent warm-pool health reported by the node, keyed by profile ID.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub warm_pools: BTreeMap<String, RecoveryCheck<WarmPoolStatus>>,
+    /// Most recent state backup operation on the local node.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backup: Option<RecoveryCheck<BackupStatus>>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize, ToSchema)]
@@ -184,6 +189,7 @@ pub enum RecoveryErrorClass {
     Internal,
     WarmTemplate,
     WarmRefill,
+    Backup,
 }
 
 #[derive(Debug, Deserialize, Serialize, ToSchema)]
@@ -300,5 +306,8 @@ pub enum ErrorCode {
     GuestQueueFull,
     GuestQueueTimeout,
     NotImplemented,
+    BackupUnavailable,
+    BackupBusy,
+    SnapshotInvalid,
     Internal,
 }

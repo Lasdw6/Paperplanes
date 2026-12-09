@@ -1,6 +1,7 @@
 //! Axum implementation of the Paperplanes runtime API v0.
 
 mod auth;
+mod backup;
 mod guest_slots;
 mod hosted;
 pub use hosted::{
@@ -15,8 +16,9 @@ mod reservation_writer;
 mod runtime;
 
 pub use auth::{InvalidToken, RuntimeToken};
+pub use backup::{BackupService, collect_backup_garbage};
 pub use http_timing::serve_api;
-pub use node::{NodeClient, node_router, node_router_shared};
+pub use node::{NodeClient, node_router, node_router_shared, node_router_with_backup};
 pub use runtime::RuntimeError;
 
 use axum::{
@@ -35,9 +37,9 @@ use guest_slots::{GuestClass, GuestPermit, GuestSlots};
 use http_error::HttpError;
 use http_timing::RequestTiming;
 use pp_api::{
-    CreateAndExecRequest, CreateAndExecResult, CreateSandbox, ErrorCode, ExecRequest, ExecResult,
-    Health, HealthStatus, InitialExec, List, Node, ProfileInfo, RecoveryErrorClass, Sandbox,
-    SandboxState, Template,
+    BackupError, CreateAndExecRequest, CreateAndExecResult, CreateSandbox, ErrorCode, ExecRequest,
+    ExecResult, Health, HealthStatus, InitialExec, List, Node, ProfileInfo, RecoveryErrorClass,
+    Sandbox, SandboxState, StateSnapshot, StateSnapshots, Template,
 };
 use pp_guest::{FileData, MAX_FILE_BYTES, Reply, Request as GuestRequest};
 use pp_profile::Profile;
@@ -64,6 +66,8 @@ struct AppState {
     guests: Arc<GuestSlots>,
     mutations: Arc<Semaphore>,
     deletes: Arc<Semaphore>,
+    backup_workers: Arc<Semaphore>,
+    restore_worker: Arc<Semaphore>,
     create_queue: Arc<Semaphore>,
     create_queue_limit: usize,
 }
@@ -197,6 +201,15 @@ impl AppState {
         request: CreateSandbox,
         key: Option<String>,
     ) -> Result<CreateOutcome, HttpError> {
+        self.create_from(request, key, None).await
+    }
+
+    async fn create_from(
+        self,
+        request: CreateSandbox,
+        key: Option<String>,
+        snapshot: Option<Uuid>,
+    ) -> Result<CreateOutcome, HttpError> {
         let started = Instant::now();
         let deadline = started + CREATE_QUEUE_WAIT;
         let request = Arc::new(request);
@@ -206,7 +219,13 @@ impl AppState {
             let attempt = Arc::clone(&request);
             let attempt_key = key.clone();
             let mutation_started = Instant::now();
-            let permit = self.create_worker(deadline).await?;
+            let permit = if snapshot.is_some() {
+                Arc::clone(&self.restore_worker)
+                    .try_acquire_owned()
+                    .map_err(|_| RuntimeError::Backup(BackupError::Busy))?
+            } else {
+                self.create_worker(deadline).await?
+            };
             let signal = Arc::new(CreateCancellation::default());
             let mut cancel = CancelCreateOnDrop {
                 runtime: Arc::clone(&self.runtime),
@@ -216,13 +235,24 @@ impl AppState {
                 .clone()
                 .run(move |runtime| {
                     let _permit = permit;
-                    runtime.create_with_cancellation(
-                        &attempt,
-                        attempt_key.as_deref(),
-                        started,
-                        mutation_started,
-                        &signal,
-                    )
+                    if let Some(snapshot) = snapshot {
+                        runtime.create_with_source(
+                            &attempt,
+                            None,
+                            started,
+                            mutation_started,
+                            &signal,
+                            Some(snapshot),
+                        )
+                    } else {
+                        runtime.create_with_cancellation(
+                            &attempt,
+                            attempt_key.as_deref(),
+                            started,
+                            mutation_started,
+                            &signal,
+                        )
+                    }
                 })
                 .await;
             cancel.signal = None;
@@ -239,6 +269,20 @@ impl AppState {
                 }
             }
         }
+    }
+
+    async fn backup<T: Send + 'static>(
+        self,
+        operation: impl FnOnce(&Runtime) -> Result<T, RuntimeError> + Send + 'static,
+    ) -> Result<T, HttpError> {
+        let permit = Arc::clone(&self.backup_workers)
+            .try_acquire_owned()
+            .map_err(|_| RuntimeError::Backup(BackupError::Busy))?;
+        self.run(move |runtime| {
+            let _permit = permit;
+            operation(runtime)
+        })
+        .await
     }
 
     async fn create_worker(&self, deadline: Instant) -> Result<OwnedSemaphorePermit, HttpError> {
@@ -364,10 +408,31 @@ fn runtime_state(
         guests: Arc::new(GuestSlots::new("api")),
         mutations: Arc::new(Semaphore::new(CREATE_WORKERS as usize)),
         deletes: Arc::new(Semaphore::new(DELETE_WORKERS)),
+        backup_workers: Arc::new(Semaphore::new(4)),
+        restore_worker: Arc::new(Semaphore::new(1)),
         create_queue: Arc::new(Semaphore::new(create_queue_limit)),
         create_queue_limit,
     };
     if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        let backup_runtime = Arc::downgrade(&state.runtime);
+        handle.spawn(async move {
+            let mut ticks = tokio::time::interval(Duration::from_secs(5));
+            ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                ticks.tick().await;
+                let Some(runtime) = backup_runtime.upgrade() else {
+                    break;
+                };
+                if runtime.backup_policy().schedule_seconds.is_some() {
+                    let _ = tokio::task::spawn_blocking(move || {
+                        runtime
+                            .tick_backup()
+                            .map_err(|error| runtime.observe_store_error(error))
+                    })
+                    .await;
+                }
+            }
+        });
         let expiry_runtime = Arc::downgrade(&state.runtime);
         handle.spawn(async move {
             let mut ticks = tokio::time::interval(Duration::from_millis(250));
@@ -450,11 +515,95 @@ fn v0_router(state: AppState, token: RuntimeToken) -> Router {
         .route("/v0/nodes", get(list_nodes))
         .route("/v0/nodes/{node_id}", get(get_node))
         .method_not_allowed_fallback(method_not_allowed)
-        .route_layer(middleware::from_fn_with_state(token, auth::require_bearer))
+        .route_layer(middleware::from_fn_with_state(
+            token.clone(),
+            auth::require_bearer,
+        ))
+        .with_state(state.clone());
+    let backups = Router::new()
+        .route(
+            "/v0/sandboxes/{sandbox_id}/snapshots",
+            post(capture_state_snapshot),
+        )
+        .route("/v0/snapshots", get(list_state_snapshots))
+        .route("/v0/snapshots/{snapshot_id}", get(get_state_snapshot))
+        .route(
+            "/v0/snapshots/{snapshot_id}/restore",
+            post(restore_state_snapshot),
+        )
+        .method_not_allowed_fallback(method_not_allowed)
+        .route_layer(middleware::from_fn_with_state(token, auth::require_admin))
         .with_state(state);
     health
         .merge(api)
+        .merge(backups)
         .layer(middleware::from_fn(http_timing::measure))
+}
+
+async fn capture_state_snapshot(
+    State(state): State<AppState>,
+    ApiPath(id): ApiPath<Uuid>,
+) -> Result<(StatusCode, Json<StateSnapshot>), HttpError> {
+    let snapshot = state
+        .backup(move |runtime| runtime.capture_snapshot(id))
+        .await?;
+    Ok((StatusCode::ACCEPTED, Json(snapshot)))
+}
+
+#[derive(Deserialize)]
+struct SnapshotCursor {
+    cursor: Option<String>,
+}
+
+async fn list_state_snapshots(
+    State(state): State<AppState>,
+    query: Result<Query<SnapshotCursor>, QueryRejection>,
+) -> Result<Json<StateSnapshots>, HttpError> {
+    let Query(query) = query.map_err(|_| HttpError::bad_request("invalid snapshot cursor"))?;
+    if query
+        .cursor
+        .as_ref()
+        .is_some_and(|cursor| cursor.is_empty() || cursor.len() > 4096)
+    {
+        return Err(HttpError::bad_request("invalid snapshot cursor"));
+    }
+    state
+        .backup(move |runtime| runtime.list_snapshots(query.cursor))
+        .await
+        .map(Json)
+}
+
+async fn get_state_snapshot(
+    State(state): State<AppState>,
+    ApiPath(id): ApiPath<Uuid>,
+) -> Result<Json<StateSnapshot>, HttpError> {
+    state
+        .backup(move |runtime| runtime.get_snapshot(id))
+        .await
+        .map(Json)
+}
+
+async fn restore_state_snapshot(
+    State(state): State<AppState>,
+    ApiPath(id): ApiPath<Uuid>,
+    headers: HeaderMap,
+) -> Result<(StatusCode, Json<Sandbox>), HttpError> {
+    if headers.contains_key("idempotency-key") {
+        return Err(HttpError::bad_request(
+            "snapshot restore does not support an idempotency key",
+        ));
+    }
+    let request = state
+        .clone()
+        .backup(move |runtime| runtime.restore_source(id))
+        .await?;
+    let (sandbox, _publication) =
+        publication(state.clone().create_from(request, None, Some(id)).await?);
+    let sandbox_id = sandbox.id;
+    state
+        .run(move |runtime| runtime.publish_sandbox(sandbox_id))
+        .await?;
+    Ok((StatusCode::CREATED, Json(sandbox)))
 }
 
 async fn runtime_health(State(state): State<AppState>) -> (StatusCode, Json<Health>) {

@@ -952,6 +952,200 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorEnvelope'
+  /v0/sandboxes/{sandbox_id}/snapshots:
+    post:
+      tags:
+      - snapshots
+      description: Requires admin scope. Captures a crash-consistent disk, then uploads asynchronously. Poll the snapshot ID until complete.
+      operationId: captureStateSnapshot
+      parameters:
+      - name: sandbox_id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      responses:
+        '202':
+          description: Disk captured and export started
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StateSnapshot'
+        '403':
+          description: Admin token scope required
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '404':
+          description: Standalone sandbox not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '410':
+          description: Sandbox VM exited
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '501':
+          description: State backup is disabled
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '503':
+          description: Backup is busy or unavailable
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+  /v0/snapshots:
+    get:
+      tags:
+      - snapshots
+      description: Requires admin scope. Lists committed IDs in the configured backup prefix, including snapshots from lost nodes.
+      operationId: listStateSnapshots
+      parameters:
+      - name: cursor
+        in: query
+        description: Opaque cursor from the previous page
+        required: false
+        schema:
+          type: string
+      responses:
+        '200':
+          description: Committed snapshot IDs
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StateSnapshots'
+        '400':
+          description: Invalid cursor
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '403':
+          description: Admin token scope required
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '501':
+          description: State backup is disabled
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '503':
+          description: Backup is busy or unavailable
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+  /v0/snapshots/{snapshot_id}:
+    get:
+      tags:
+      - snapshots
+      description: Requires admin scope. A complete snapshot is readable from any node using the same backup prefix. Pending and failed statuses are temporary and local to the exporting node.
+      operationId: getStateSnapshot
+      parameters:
+      - name: snapshot_id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      responses:
+        '200':
+          description: Snapshot metadata and export status
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StateSnapshot'
+        '403':
+          description: Admin token scope required
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '404':
+          description: Snapshot not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '501':
+          description: State backup is disabled
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '503':
+          description: Backup is busy or unavailable
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+  /v0/snapshots/{snapshot_id}/restore:
+    post:
+      tags:
+      - snapshots
+      description: Requires admin scope. Verifies all disk bytes and starts a new sandbox under the installed source profile. The source labels are preserved and the new sandbox has its own ID. This operation does not accept Idempotency-Key.
+      operationId: restoreStateSnapshot
+      parameters:
+      - name: snapshot_id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      responses:
+        '201':
+          description: Restored sandbox is ready
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Sandbox'
+        '400':
+          description: Invalid snapshot ID or unsupported idempotency key
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '403':
+          description: Admin token scope required
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '404':
+          description: Snapshot or required profile not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '409':
+          description: Snapshot is incomplete, incompatible or corrupt, or capacity is exhausted
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '501':
+          description: State backup is disabled
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '503':
+          description: Backup is busy or unavailable
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
   /v0/templates:
     get:
       tags:
@@ -1034,6 +1228,23 @@ components:
           - $ref: '#/components/schemas/CapacityDetails'
         message:
           type: string
+    BackupError:
+      type: string
+      enum:
+      - disabled
+      - busy
+      - missing
+      - unavailable
+      - capture
+      - incompatible
+      - corrupt
+      - limit
+    BackupStatus:
+      type: string
+      enum:
+      - pending
+      - complete
+      - failed
     CapacityDetails:
       type: object
       required:
@@ -1117,6 +1328,9 @@ components:
       - guest_queue_full
       - guest_queue_timeout
       - not_implemented
+      - backup_unavailable
+      - backup_busy
+      - snapshot_invalid
       - internal
     ErrorEnvelope:
       type: object
@@ -1343,6 +1557,37 @@ components:
           type: string
         template_id:
           type: string
+    RecoveryCheck_BackupStatus:
+      type: object
+      required:
+      - status
+      - degraded
+      - consecutive_failures
+      properties:
+        consecutive_failures:
+          type: integer
+          format: int32
+          minimum: 0
+        degraded:
+          type: boolean
+        last_error_class:
+          oneOf:
+          - type: 'null'
+          - $ref: '#/components/schemas/RecoveryErrorClass'
+            description: Class of the most recent failure in the current streak.
+        last_success_at_ms:
+          type:
+          - integer
+          - 'null'
+          format: int64
+          description: Unix time in milliseconds of the most recent successful check.
+          minimum: 0
+        status:
+          type: string
+          enum:
+          - pending
+          - complete
+          - failed
     RecoveryCheck_ReconciliationStatus:
       type: object
       required:
@@ -1415,12 +1660,18 @@ components:
       - internal
       - warm_template
       - warm_refill
+      - backup
     RecoveryHealth:
       type: object
       required:
       - degraded
       - reconciliation
       properties:
+        backup:
+          oneOf:
+          - type: 'null'
+          - $ref: '#/components/schemas/RecoveryCheck_BackupStatus'
+            description: Most recent state backup operation on the local node.
         degraded:
           type: boolean
           description: A reconciliation or warm-pool failure streak crossed its alert threshold.
@@ -1472,6 +1723,52 @@ components:
       - running
       - paused
       - dead
+    StateSnapshot:
+      type: object
+      required:
+      - id
+      - status
+      - source
+      - captured_at_ms
+      properties:
+        captured_at_ms:
+          type: integer
+          format: int64
+          description: Unix milliseconds at which the disk was captured.
+          minimum: 0
+        error:
+          oneOf:
+          - type: 'null'
+          - $ref: '#/components/schemas/BackupError'
+        id:
+          type: string
+          format: uuid
+        source:
+          $ref: '#/components/schemas/Sandbox'
+        status:
+          $ref: '#/components/schemas/BackupStatus'
+        uploaded_bytes:
+          type:
+          - integer
+          - 'null'
+          format: int64
+          minimum: 0
+    StateSnapshots:
+      type: object
+      required:
+      - items
+      properties:
+        cursor:
+          type:
+          - string
+          - 'null'
+          description: Opaque continuation cursor for the current prefix.
+        items:
+          type: array
+          items:
+            type: string
+            format: uuid
+          description: Committed snapshot IDs in object-key order.
     Template:
       type: object
       required:

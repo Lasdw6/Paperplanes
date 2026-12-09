@@ -94,6 +94,25 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
+      - name: Test encrypted state backup with MinIO
+        env:
+          AWS_ACCESS_KEY_ID: paperplanes-test
+          AWS_SECRET_ACCESS_KEY: paperplanes-test-secret
+          AWS_EC2_METADATA_DISABLED: "true"
+          PP_BACKUP_BUCKET: paperplanes-ci
+          PP_BACKUP_ENDPOINT: http://127.0.0.1:9000
+        run: |
+          key="$(openssl rand -base64 32)"
+          container="$(docker run --detach --publish 127.0.0.1:9000:9000 \
+            --env MINIO_ROOT_USER="$AWS_ACCESS_KEY_ID" \
+            --env MINIO_ROOT_PASSWORD="$AWS_SECRET_ACCESS_KEY" \
+            --env MINIO_KMS_SECRET_KEY="paperplanes-ci:$key" \
+            ghcr.io/coollabsio/minio@sha256:a4938f37f1be1841b8e7b627ad0207b265345fd0d063e42d7410c78af0e63e68 \
+            server /data)"
+          trap 'docker rm --force "$container" >/dev/null' EXIT
+          curl --fail --silent --show-error --retry 30 --retry-all-errors \
+            --retry-delay 1 --max-time 2 "$PP_BACKUP_ENDPOINT/minio/health/ready"
+          cargo test -p pp-server --locked --lib minio_state_backup_round_trip -- --ignored
       - run: python3 -B -m unittest discover -s install
       - name: Test physical IOPS limits
         run: |

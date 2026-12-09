@@ -1,0 +1,126 @@
+# S3 state backup for standalone sandboxes
+
+A state snapshot contains the writable Firecracker root disk and the SQLite
+catalog fields needed to identify the source sandbox and recreate it under
+its installed profile. The replacement host starts with a fresh runtime
+database. Its admin can list snapshots in the same bucket and prefix,
+inspect the source IDs, and restore a snapshot into a new sandbox.
+
+## Configuration
+
+Set these variables in the node service environment, normally in
+<code>/etc/paperplanes/node.env</code>, and restart the node during a
+maintenance window. Use one prefix per standalone trust boundary or per
+source host to make inventory and retention easier to manage.
+
+| Variable | Meaning |
+| --- | --- |
+| <code>PP_BACKUP_BUCKET</code> | Existing S3 bucket. Setting this enables the feature. |
+| <code>PP_BACKUP_PREFIX</code> | Object prefix. Defaults to <code>paperplanes</code>. The runtime appends <code>/v1/</code>. |
+| <code>PP_BACKUP_REGION</code> | Signing region. Defaults to <code>AWS_REGION</code> or <code>us-east-1</code>. Use <code>auto</code> for R2. |
+| <code>PP_BACKUP_ENDPOINT</code> | Optional S3-compatible endpoint. Custom endpoints use path-style requests. Use HTTPS across networks. |
+| <code>PP_BACKUP_SSE</code> | Defaults to <code>aes256</code>, which requests SSE-S3 on every PUT. Use <code>bucket</code> if the provider implements encryption as a bucket property. Verify that bucket's encryption before using this mode. |
+| <code>PP_BACKUP_KMS_KEY</code> | Optional KMS key ID or ARN. Writes request SSE-KMS and specify this key. Requires a provider that supports SSE-KMS. |
+| <code>PP_BACKUP_MIB_PER_SECOND</code> | Transfer target in MiB/s. Defaults to 16. The node applies a lower ceiling when the disk budget requires it. |
+| <code>PP_BACKUP_INTERVAL_SECONDS</code> | Minimum interval between scheduled attempts for each sandbox. Zero disables scheduling. The scheduler checks every five seconds and services one eligible sandbox per check. |
+| <code>PP_BACKUP_ON_PAUSE</code> | Set to <code>true</code> to start an export after a standalone sandbox pauses. Defaults to false. |
+| <code>PP_BACKUP_ON_STOP</code> | Set to <code>true</code> to capture immediately before standalone sandbox deletion. Defaults to false. |
+
+The node uses the AWS SDK's default credential chain, including instance
+roles, shared profiles, and environment credentials. The API server and
+guest need no bucket credentials. Give the node <code>s3:ListBucket</code>
+for the backup prefix and <code>s3:GetObject</code> and
+<code>s3:PutObject</code> for its objects. SSE-KMS also needs permission to
+generate data keys and decrypt. Use a separate maintenance credential with
+<code>s3:DeleteObject</code> for retention. Bucket access grants access to
+guest files and sandbox metadata. Keep the bucket private and grant write
+access only to trusted nodes and operators.
+
+For R2, use the account's S3 endpoint and <code>PP_BACKUP_SSE=bucket</code>.
+R2 encrypts stored objects automatically. For MinIO, configure a MinIO KMS
+to accept SSE-S3 requests from the default mode.
+[R2 S3 compatibility](https://developers.cloudflare.com/r2/api/s3/api/) ·
+[MinIO server-side encryption](https://github.com/minio/minio/blob/master/docs/kms/README.md)
+
+## Export and restore
+
+Use an admin token on a standalone runtime. The
+[OpenAPI contract](../contracts/runtime-api/v0/openapi.yaml) describes the
+responses and error codes.
+
+| Request | Result |
+| --- | --- |
+| <code>POST /v0/sandboxes/{sandbox_id}/snapshots</code> | Returns HTTP 202 and a snapshot ID after the disk capture. Upload continues in the background. |
+| <code>GET /v0/snapshots/{snapshot_id}</code> | Returns capture time, source metadata, and <code>pending</code>, <code>complete</code>, or <code>failed</code>. A complete snapshot reports new chunk bytes uploaded. |
+| <code>GET /v0/snapshots?cursor=…</code> | Lists committed snapshot IDs. Pass the returned cursor for the next page. Omit the cursor for the first page. |
+| <code>POST /v0/snapshots/{snapshot_id}/restore</code> | Verifies and stages the disk, cold boots it, and returns HTTP 201 with a new sandbox ID and the source labels. The call can take up to 30 minutes. |
+
+Wait for <code>complete</code> before relying on a backup. A replacement
+host needs the same prefix and a compatible workload profile, kernel, and
+guest assets. Use the same profile definition and image release when
+possible. A shared-root snapshot requires the exact immutable base digest.
+Install that base image through the usual runtime asset configuration before
+restoring. The runtime checks the guest profile, disk size, and required
+base digest before booting any VM. Restore uses the normal admission limits.
+Each successful restore allocates a new sandbox. Keep its request open
+through completion and check the sandbox inventory if a response is lost.
+
+## Guarantees and limits
+
+- Export uses a reflink on the sandbox volume, such as on the recommended
+  XFS configuration. The node briefly pauses a running VM for the
+  reflink and resumes it before contacting S3. A filesystem without
+  working reflinks returns a capture failure. Snapshot capture is crash
+  consistent. Flush guest writes and quiesce databases where application
+  consistency is required. Guest processes, RAM, and network connections
+  are recreated on boot.
+- Writable disks up to 64 GiB are supported. Legacy sandboxes export their
+  full writable root image. Sandboxes with a shared read-only base export
+  their writable overlay. The runtime currently has a single writable
+  guest drive. Remote mounts and separately managed data volumes require
+  their own backup.
+- Sparse or zero regions are represented as holes. Nonzero chunks are
+  addressed by SHA-256 and shared across snapshots in the same prefix.
+  Repeated exports still scan allocated disk regions and check object
+  existence. The runtime writes an immutable manifest after all chunk
+  writes complete. A replacement host verifies each chunk's length and
+  SHA-256 before passing the staged disk to Firecracker.
+- The manifest carries the source catalog row and guest profile reference.
+  This is sufficient to discover and recover a sandbox from an empty
+  SQLite database. Host configuration, token files, hosted leases, and
+  idempotency history require separate recovery provisioning. Hosted
+  sandboxes are outside this API's scope.
+- One transfer per node limits competing disk and network work. Backup I/O
+  is paced to at most one sixteenth of the configured sustained disk
+  ceiling, including lower physical limits. It uses idle Linux I/O
+  priority where supported and spends none of the launch burst-credit
+  pool. Pace limits apply over time with individual network transfers of
+  up to 4 MiB. Restore downloads and verifies bounded chunks and flushes
+  writes as it goes. Cold boot then uses the normal sandbox I/O policy.
+- Automatic exports are best effort. Pause and deletion proceed if
+  capture fails or a transfer is already active. A scheduled attempt
+  defers while the worker is busy. Watch <code>recovery.backup</code> and
+  <code>recovery.degraded</code> in <code>/v0/healthz</code> for failures.
+  An S3 outage leaves the runtime health HTTP status governed by local
+  runtime availability. Pending and failed exports are local and
+  temporary. The age of the last committed snapshot determines the
+  recoverable point.
+
+## Retention
+
+Run garbage collection from a maintenance machine with the same bucket
+configuration. The default command previews the work and uses a 30-day
+retention period. Before applying, stop exports and restores on **every**
+node using the prefix and wait for transfers to finish. Retention validates
+all manifests, deletes expired manifests, and deletes unreferenced chunks
+older than 24 hours. Leave the provider's object lifecycle rules for these
+keys disabled so they cannot remove live chunks independently.
+
+~~~sh
+paperplanes backup-gc --retain-days 30
+paperplanes backup-gc --retain-days 30 --apply
+~~~
+
+GC removes current objects. If bucket versioning is enabled, use the
+provider's noncurrent-version retention policy to reclaim historical
+versions. An offline prefix is required for safe mark-and-sweep.
