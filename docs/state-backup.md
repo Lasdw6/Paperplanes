@@ -1,4 +1,4 @@
-# S3 state backup for standalone sandboxes
+# S3 state backup
 
 A state snapshot contains the writable Firecracker root disk and the SQLite
 catalog fields needed to identify the source sandbox and recreate it under
@@ -8,6 +8,12 @@ inspect the source IDs, and restore a snapshot into a new sandbox.
 
 ## Configuration
 
+Backup is opt-in per host. A node without <code>PP_BACKUP_BUCKET</code>
+leaves backup disabled. On a Pilot-managed host, use <code>sudo pilot configure-backup</code>
+to set the bucket and policy, then restart the node during maintenance.
+Pilot derives the account from the local enrollment. The Console reports
+the effective policy and coordinates recovery.
+
 Set these variables in the node service environment, normally in
 <code>/etc/paperplanes/node.env</code>, and restart the node during a
 maintenance window. Use one prefix per standalone trust boundary or per
@@ -16,16 +22,17 @@ source host to make inventory and retention easier to manage.
 | Variable | Meaning |
 | --- | --- |
 | <code>PP_BACKUP_BUCKET</code> | Existing S3 bucket. Setting this enables the feature. |
-| <code>PP_BACKUP_PREFIX</code> | Object prefix. Defaults to <code>paperplanes</code>. The runtime appends <code>/v1/</code>. |
+| <code>PP_BACKUP_PREFIX</code> | Object prefix. Defaults to <code>paperplanes</code>. The runtime appends <code>/v1/</code> for standalone backup and <code>/hosted/&lt;account&gt;/v1/</code> for hosted backup. |
+| <code>PP_BACKUP_HOSTED_ACCOUNT</code> | Hosted enrollment account ID. Pilot sets it from the local host configuration. Leave unset for standalone backup. |
 | <code>PP_BACKUP_REGION</code> | Signing region. Defaults to <code>AWS_REGION</code> or <code>us-east-1</code>. Use <code>auto</code> for R2. |
 | <code>PP_BACKUP_ENDPOINT</code> | Optional S3-compatible endpoint. Custom endpoints use path-style requests. Use HTTPS across networks. |
 | <code>PP_BACKUP_SSE</code> | Defaults to <code>aes256</code>, which requests SSE-S3 on every PUT. Use <code>bucket</code> if the provider implements encryption as a bucket property. Verify that bucket's encryption before using this mode. |
 | <code>PP_BACKUP_KMS_KEY</code> | Optional KMS key ID or ARN. Writes request SSE-KMS and specify this key. Requires a provider that supports SSE-KMS. |
 | <code>PP_BACKUP_MIB_PER_SECOND</code> | Transfer target in MiB/s. Defaults to 16. The node applies a lower ceiling when the disk budget requires it. |
-| <code>PP_BACKUP_INTERVAL_SECONDS</code> | Minimum interval between scheduled attempts for each sandbox. Zero disables scheduling. The scheduler checks every five seconds and services one eligible sandbox per check. |
+| <code>PP_BACKUP_INTERVAL_SECONDS</code> | Minimum interval between scheduled attempts for each sandbox. Defaults to 300 seconds. Zero disables scheduling. The scheduler checks every five seconds and services one eligible sandbox per check. |
 | <code>PP_BACKUP_COORDINATION_STALE_SECONDS</code> | Positive age in seconds at which a transfer or GC registration degrades backup health. Defaults to 21600 (six hours), three times the two-hour export I/O deadline, allowing headroom for slow storage and maintenance. |
-| <code>PP_BACKUP_ON_PAUSE</code> | Set to <code>true</code> to start an export after a standalone sandbox pauses. Defaults to false. |
-| <code>PP_BACKUP_ON_STOP</code> | Set to <code>true</code> to capture immediately before standalone sandbox deletion. Defaults to false. |
+| <code>PP_BACKUP_ON_PAUSE</code> | Defaults to true on sandboxes with a supported pause operation. |
+| <code>PP_BACKUP_ON_STOP</code> | Defaults to true. Captures before explicit deletion and after hosted lease expiry when the retained disk is available. |
 
 The node uses the AWS SDK's default credential chain, including instance
 roles, shared profiles, and environment credentials. The API server and
@@ -43,7 +50,21 @@ to accept SSE-S3 requests from the default mode.
 [R2 S3 compatibility](https://developers.cloudflare.com/r2/api/s3/api/) ·
 [MinIO server-side encryption](https://github.com/minio/minio/blob/master/docs/kms/README.md)
 
-## Export and restore
+## Hosted recovery
+
+Install the same bucket, prefix, region, compatible profile revision, and
+guest assets on the replacement host. Register it under the same Console
+account. Open the original sandbox's **State snapshots** in Fleet, select
+the replacement host, and choose a committed snapshot. Restore creates a
+new sandbox with a fresh ID and lease. The original host may be offline.
+
+Each account has a separate manifest, chunk, and coordination namespace.
+The sandbox ID further scopes manifest inventory within that account.
+Restrict the node's S3 permissions to the account's namespace and ListBucket
+prefix. The management listener derives the namespace from the trusted
+local enrollment and rejects requests addressed to another account or host.
+
+## Standalone export and restore
 
 Use an admin token on a standalone runtime. The
 [OpenAPI contract](../contracts/runtime-api/v0/openapi.yaml) describes the
@@ -93,8 +114,7 @@ through completion and check the sandbox inventory if a response is lost.
 - The manifest carries the source catalog row and guest profile reference.
   This is sufficient to discover and recover a sandbox from an empty
   SQLite database. Host configuration, token files, hosted leases, and
-  idempotency history require separate recovery provisioning. Hosted
-  sandboxes are outside this API's scope.
+  idempotency history require separate recovery provisioning.
 - One transfer per node limits competing disk and network work. Backup I/O
   is paced to at most one sixteenth of the configured sustained disk
   ceiling, including lower physical limits. It uses idle Linux I/O
@@ -114,14 +134,17 @@ through completion and check the sandbox inventory if a response is lost.
 ## Retention
 
 Run garbage collection from a maintenance machine with the same bucket
-configuration. The default command previews the work and uses a 30-day
-retention period. Retention validates all manifests, deletes expired
+configuration. The default command previews the work and uses a 7-day
+retention period. Set <code>PP_BACKUP_RETENTION_DAYS</code> or pass
+<code>--retain-days</code> to change it. For hosted storage, set the same
+<code>PP_BACKUP_HOSTED_ACCOUNT</code> on the maintenance machine. Retention validates all manifests, deletes expired
 manifests, and deletes unreferenced chunks older than 24 hours. The preview
 can run during transfers. It reports what its scan observed and includes
 the current GC and transfer registrations with each holder's operation ID
 and age in seconds.
 
-Exports and restores register in <code>&lt;prefix&gt;/v1/coordination.json</code>.
+Exports and restores register in <code>coordination.json</code> at the root of
+the standalone or account-specific namespace.
 Applying GC requires exclusive access to that record from the first manifest
 scan through the last delete. Applying GC returns busy while a transfer is
 registered. Transfers return busy while applying GC holds the record. The
@@ -132,8 +155,8 @@ Upgrade all nodes and maintenance clients sharing the prefix before using
 GC, and leave object lifecycle rules for current backup keys disabled.
 
 ~~~sh
-paperplanes backup-gc --retain-days 30
-paperplanes backup-gc --retain-days 30 --apply
+paperplanes backup-gc --retain-days 7
+paperplanes backup-gc --retain-days 7 --apply
 ~~~
 
 Registrations have no automatic expiry. A crashed transfer or an

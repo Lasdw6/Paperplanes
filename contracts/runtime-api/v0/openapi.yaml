@@ -1266,6 +1266,14 @@ components:
             - type: 'null'
             - $ref: '#/components/schemas/BackupError'
               description: Error from the most recent probe, if it failed.
+          hosted:
+            type: boolean
+            description: Whether this node stores hosted snapshots.
+          settings:
+            oneOf:
+            - type: 'null'
+            - $ref: '#/components/schemas/BackupSettings'
+              description: Effective nonsecret host settings for a configured backup service.
     BackupRegistration:
       type: object
       required:
@@ -1282,6 +1290,26 @@ components:
           type: string
           format: uuid
           description: Unique ID of the registered operation.
+    BackupSettings:
+      type: object
+      required:
+      - interval_seconds
+      - on_pause
+      - on_stop
+      - retention_days
+      properties:
+        interval_seconds:
+          type: integer
+          format: int32
+          minimum: 0
+        on_pause:
+          type: boolean
+        on_stop:
+          type: boolean
+        retention_days:
+          type: integer
+          format: int32
+          minimum: 0
     BackupStatus:
       type: string
       enum:
