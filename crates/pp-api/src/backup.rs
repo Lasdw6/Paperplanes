@@ -35,6 +35,21 @@ pub struct BackupHealth {
     /// Error from the most recent probe, if it failed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub coordination_error: Option<BackupError>,
+    /// Effective nonsecret host settings for a configured backup service.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settings: Option<BackupSettings>,
+
+    /// Whether this node stores hosted snapshots.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hosted: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize, ToSchema)]
+pub struct BackupSettings {
+    pub interval_seconds: u32,
+    pub on_pause: bool,
+    pub on_stop: bool,
+    pub retention_days: u16,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize, ToSchema)]

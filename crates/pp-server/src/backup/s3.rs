@@ -23,6 +23,7 @@ const ORPHAN_GRACE_MS: i64 = 86_400_000;
 pub(super) struct S3 {
     client: Client,
     bucket: String,
+    account: Option<String>,
     prefix: String,
     encryption: Encryption,
 }
@@ -110,13 +111,32 @@ impl S3 {
         Self {
             client: Client::from_conf(s3.build()),
             bucket: config.bucket,
-            prefix: format!("{}/v1/", config.prefix),
+            prefix: match &config.account {
+                Some(account) => format!("{}/hosted/{account}/v1/", config.prefix),
+                None => format!("{}/v1/", config.prefix),
+            },
+            account: config.account,
             encryption: config.encryption,
         }
     }
 
-    fn manifest_key(&self, id: Uuid) -> String {
-        format!("{}{MANIFESTS}{id}.json", self.prefix)
+    pub(super) fn check_account(&self, account: Option<&str>) -> Result<(), BackupError> {
+        if self.account.as_deref() == account {
+            Ok(())
+        } else {
+            Err(BackupError::Missing)
+        }
+    }
+
+    fn manifest_prefix(&self, source: Option<Uuid>) -> String {
+        match source {
+            Some(source) => format!("{}{MANIFESTS}{source}/", self.prefix),
+            None => format!("{}{MANIFESTS}", self.prefix),
+        }
+    }
+
+    fn manifest_key(&self, id: Uuid, source: Option<Uuid>) -> String {
+        format!("{}{id}.json", self.manifest_prefix(source))
     }
 
     fn chunk_key(&self, digest: &str) -> String {
@@ -363,19 +383,34 @@ impl S3 {
             })
     }
 
-    pub(super) async fn manifest(&self, id: Uuid) -> Result<Manifest, BackupError> {
-        let data = self.get(&self.manifest_key(id), MANIFEST_LIMIT).await?;
+    pub(super) async fn manifest(
+        &self,
+        id: Uuid,
+        source: Option<Uuid>,
+    ) -> Result<Manifest, BackupError> {
+        let data = self
+            .get(&self.manifest_key(id, source), MANIFEST_LIMIT)
+            .await?;
         let manifest: Manifest = serde_json::from_slice(&data).map_err(|_| BackupError::Corrupt)?;
         manifest.validate(id)?;
+        if manifest.account_id != self.account
+            || source.is_some_and(|source| manifest.source.id != source)
+        {
+            return Err(BackupError::Corrupt);
+        }
         Ok(manifest)
     }
 
-    pub(super) async fn list(&self, cursor: Option<String>) -> Result<StateSnapshots, BackupError> {
+    pub(super) async fn list(
+        &self,
+        cursor: Option<String>,
+        source: Option<Uuid>,
+    ) -> Result<StateSnapshots, BackupError> {
         let page = self
             .client
             .list_objects_v2()
             .bucket(&self.bucket)
-            .prefix(format!("{}{MANIFESTS}", self.prefix))
+            .prefix(self.manifest_prefix(source))
             .max_keys(100)
             .set_continuation_token(cursor)
             .send()
@@ -385,20 +420,27 @@ impl S3 {
             items: page
                 .contents()
                 .iter()
-                .filter_map(|obj| self.manifest_id(obj.key()?))
+                .filter_map(|obj| {
+                    let (id, actual_source) = self.parse_manifest_key(obj.key()?)?;
+                    (source == actual_source).then_some(id)
+                })
                 .collect(),
             cursor: page.next_continuation_token().map(str::to_owned),
         })
     }
 
-    fn manifest_id(&self, key: &str) -> Option<Uuid> {
-        let id: Uuid = key
-            .strip_prefix(&self.prefix)?
-            .strip_prefix(MANIFESTS)?
-            .strip_suffix(".json")?
-            .parse()
-            .ok()?;
-        (self.manifest_key(id) == key).then_some(id)
+    fn parse_manifest_key(&self, key: &str) -> Option<(Uuid, Option<Uuid>)> {
+        let suffix = key
+            .strip_prefix(&self.manifest_prefix(None))?
+            .strip_suffix(".json")?;
+        let (source, id) = if self.account.is_some() {
+            let (source, id) = suffix.split_once('/')?;
+            (Some(source.parse().ok()?), id)
+        } else {
+            (None, suffix)
+        };
+        let id = id.parse().ok()?;
+        (self.manifest_key(id, source) == key).then_some((id, source))
     }
 
     pub(super) async fn gc(
@@ -443,8 +485,8 @@ impl S3 {
             let page = page.map_err(|_| BackupError::Unavailable)?;
             for object in page.contents() {
                 let key = object.key().ok_or(BackupError::Corrupt)?;
-                let id = self.manifest_id(key).ok_or(BackupError::Corrupt)?;
-                let manifest = self.manifest(id).await?;
+                let (id, source) = self.parse_manifest_key(key).ok_or(BackupError::Corrupt)?;
+                let manifest = self.manifest(id, source).await?;
                 if object
                     .last_modified()
                     .and_then(|at| at.to_millis().ok())
@@ -523,14 +565,17 @@ impl Guard<'_> {
     }
 
     pub(super) async fn commit(&mut self, manifest: &Manifest) -> Result<(), BackupError> {
-        let key = self.store.manifest_key(manifest.id);
+        let source = self.store.account.as_ref().map(|_| manifest.source.id);
+        let key = self.store.manifest_key(manifest.id, source);
         let json = serde_json::to_vec(manifest).map_err(|_| BackupError::Corrupt)?;
         if json.len() > MANIFEST_LIMIT {
             return Err(BackupError::Limit);
         }
         let put = self.store.put(&key, json, "application/json").await;
         // A dropped response may follow a committed write.
-        if put == Ok(true) || self.store.manifest(manifest.id).await.as_ref() == Ok(manifest) {
+        if put == Ok(true)
+            || self.store.manifest(manifest.id, source).await.as_ref() == Ok(manifest)
+        {
             return Ok(());
         }
         self.unresolved_write = put.is_err();
@@ -627,6 +672,7 @@ mod tests {
         let store = S3 {
             client: Client::from_conf(config),
             bucket: "backups".into(),
+            account: None,
             prefix: "test/v1/".into(),
             encryption: Encryption::Bucket,
         };
@@ -764,8 +810,8 @@ mod tests {
                 handle.block_on(store.put_chunk(&orphan, b"uncommitted".to_vec())),
                 Ok(true)
             );
-            assert!(service.list(None).unwrap().items.is_empty());
-            assert_eq!(service.lookup(first.id), Err(BackupError::Missing));
+            assert!(service.list(None, None).unwrap().items.is_empty());
+            assert_eq!(service.lookup(first.id, None), Err(BackupError::Missing));
 
             // Seed an old, unreferenced chunk, then interleave GC between
             // the export's deduplication check and manifest publication.
@@ -822,7 +868,7 @@ mod tests {
                     .collect::<Vec<_>>(),
                 [0, 3]
             );
-            let summary = service.lookup(first.id).unwrap();
+            let summary = service.lookup(first.id, None).unwrap();
             assert_eq!(summary.status, BackupStatus::Complete);
             assert_eq!(summary.source.labels["project"], "build-cache");
 
@@ -830,14 +876,14 @@ mod tests {
             service.upload(&mut disk, &mut repeat).unwrap();
             assert_eq!(repeat.uploaded_bytes, 0);
             assert_eq!(repeat.chunks, first.chunks);
-            assert_eq!(service.list(None).unwrap().items.len(), 2);
+            assert_eq!(service.list(None, None).unwrap().items.len(), 2);
             let encrypted = handle
                 .block_on(
                     store
                         .client
                         .head_object()
                         .bucket(&store.bucket)
-                        .key(store.manifest_key(first.id))
+                        .key(store.manifest_key(first.id, None))
                         .send(),
                 )
                 .unwrap();
@@ -871,7 +917,7 @@ mod tests {
                 handle.block_on(store.get_chunk(&orphan, 11)),
                 Err(BackupError::Corrupt)
             );
-            assert_eq!(service.list(None).unwrap().items.len(), 2);
+            assert_eq!(service.list(None, None).unwrap().items.len(), 2);
             let key = store.chunk_key(&first.chunks[0].sha256);
             handle.block_on(store.delete(&key)).unwrap();
             assert_eq!(
@@ -892,9 +938,121 @@ mod tests {
             let expire = handle.block_on(store.gc(later, 1, true)).unwrap();
             assert_eq!(expire.expired_manifests, 2);
             assert_eq!(expire.unreferenced_chunks, 2);
-            assert!(service.list(None).unwrap().items.is_empty());
+            assert!(service.list(None, None).unwrap().items.is_empty());
         })
         .await
         .unwrap();
+    }
+    #[tokio::test]
+    #[ignore = "requires the MinIO service and PP_BACKUP_* settings"]
+    async fn minio_state_backup_round_trip_hosted_isolation() {
+        let config = |account: &str, bucket: &str| {
+            let mut config = Config::from_env()
+                .unwrap()
+                .expect("configure the test bucket");
+            config.bucket = bucket.into();
+            config.account = Some(account.to_owned());
+            config
+        };
+        let bucket = format!("hosted-test-{}", Uuid::new_v4());
+        let alice = S3::new(config("alice", &bucket)).await;
+        let replacement = S3::new(config("alice", &bucket)).await;
+        let bob = S3::new(config("bob", &bucket)).await;
+        alice
+            .client
+            .create_bucket()
+            .bucket(&bucket)
+            .send()
+            .await
+            .unwrap();
+
+        let mut snapshot = manifest();
+        snapshot.account_id = Some("alice".to_owned());
+        let source = snapshot.source.id;
+        let id = snapshot.id;
+        let mut writer = alice.transfer().await.unwrap();
+        writer.commit(&snapshot).await.unwrap();
+        writer.release().await.unwrap();
+        assert_eq!(
+            replacement.list(None, Some(source)).await.unwrap().items,
+            vec![id]
+        );
+        assert_eq!(
+            replacement.manifest(id, Some(source)).await.unwrap(),
+            snapshot
+        );
+        assert!(bob.list(None, Some(source)).await.unwrap().items.is_empty());
+        assert_eq!(
+            bob.manifest(id, Some(source)).await,
+            Err(BackupError::Missing)
+        );
+        assert_eq!(
+            replacement.manifest(id, Some(Uuid::new_v4())).await,
+            Err(BackupError::Missing)
+        );
+
+        let now = i64::try_from(pp_vmm::unix_millis().unwrap()).unwrap();
+        assert_eq!(
+            replacement
+                .gc(now + 6 * ORPHAN_GRACE_MS, 7, true)
+                .await
+                .unwrap()
+                .expired_manifests,
+            0
+        );
+        assert_eq!(
+            replacement
+                .gc(now + 8 * ORPHAN_GRACE_MS, 7, true)
+                .await
+                .unwrap()
+                .expired_manifests,
+            1
+        );
+
+        let bob = BackupService::new(
+            Some(bob),
+            Policy::default(),
+            MIB,
+            DEFAULT_COORDINATION_STALE_SECONDS,
+        );
+        // Even when a caller knows Alice's exact IDs, the isolated node rejects
+        // an explicit cross-account request before reaching the object store.
+        let alice_source = super::super::HostedSource {
+            account_id: "alice".into(),
+            sandbox_id: source,
+        };
+        let bob = std::sync::Arc::new(bob);
+        let vmm = pp_vmm::FakeVmm::default();
+        assert!(matches!(
+            bob.call(
+                &vmm,
+                super::super::Request::List {
+                    cursor: None,
+                    hosted: Some(alice_source.clone()),
+                }
+            ),
+            super::super::Reply::Error(BackupError::Missing)
+        ));
+        assert!(matches!(
+            bob.call(
+                &vmm,
+                super::super::Request::Get {
+                    id,
+                    hosted: Some(alice_source.clone()),
+                }
+            ),
+            super::super::Reply::Error(BackupError::Missing)
+        ));
+        assert!(matches!(
+            bob.restore(
+                &vmm,
+                Uuid::new_v4(),
+                id,
+                Some(&alice_source),
+                pp_profile::built_in_profiles().unwrap().remove(0),
+                CreateCheck::default()
+            ),
+            Err(super::super::RestoreError::Backup(BackupError::Missing))
+        ));
     }
 }
