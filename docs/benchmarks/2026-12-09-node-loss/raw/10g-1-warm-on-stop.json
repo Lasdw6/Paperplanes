@@ -1,0 +1,190 @@
+{
+  "kind": "10g",
+  "mode": "on-stop",
+  "prefix": "benchmark/10g-1-warm/on-stop",
+  "source": "i-000c088a18bee9be0",
+  "replacement": "i-06c764dcc12e4e6f5",
+  "configured_interval_seconds": 0,
+  "configured_on_stop": true,
+  "scheduled_post_commit_dwell_s": 0,
+  "source_clock_offset_bounds_ms": [
+    162,
+    1140
+  ],
+  "payload": {
+    "bytes": 10737418240,
+    "sha256": "bc9ea8897eb38ba21b8d1e2c3fc3565e9c2ebc1d04d2bbc6c4e2635049f9e638"
+  },
+  "writes": [
+    {
+      "sequence": 1,
+      "requested_unix_ms": 1796871712652,
+      "ack_unix_ms": 1796871712769
+    },
+    {
+      "sequence": 2,
+      "requested_unix_ms": 1796871712769,
+      "ack_unix_ms": 1796871712872
+    },
+    {
+      "sequence": 3,
+      "requested_unix_ms": 1796871712872,
+      "ack_unix_ms": 1796871712990
+    }
+  ],
+  "delete_requested_unix_ms": 1796871712990,
+  "delete_ack_unix_ms": 1796871713270,
+  "first_eligible_snapshot": {
+    "id": "bef1c5aa-eadb-419f-b564-6087f0828342",
+    "status": "complete",
+    "source": {
+      "id": "cfbba94e-8701-493d-8725-f2e9794d835b",
+      "profile_id": "node-loss-warm",
+      "template_id": "node-loss-warm",
+      "node_id": "local-firecracker",
+      "state": "running",
+      "labels": {
+        "bench.node-loss.run": "10g-1-warm"
+      },
+      "created_at_ms": 1796871418282
+    },
+    "captured_at_ms": 1796871713273,
+    "uploaded_bytes": 10838081536
+  },
+  "source_purchase_option": "on-demand",
+  "running_source_sentinel_at_fault": "c7af5993-3d68-4259-93b1-df0c21ff4dc5",
+  "replacement_healthy_before_fault": {
+    "status": "ok",
+    "recovery": {
+      "degraded": false,
+      "reconciliation": {
+        "status": "ok",
+        "degraded": false,
+        "consecutive_failures": 0,
+        "last_success_at_ms": 1796872614493
+      },
+      "warm_pools": {
+        "agent": {
+          "status": "ready",
+          "degraded": false,
+          "consecutive_failures": 0,
+          "last_success_at_ms": 1796871439559
+        },
+        "node-loss-warm": {
+          "status": "ready",
+          "degraded": false,
+          "consecutive_failures": 0,
+          "last_success_at_ms": 1796871439114
+        }
+      },
+      "backup": {
+        "status": "pending",
+        "degraded": false,
+        "consecutive_failures": 0,
+        "coordination": {
+          "gc_blocks_transfers": false
+        }
+      }
+    }
+  },
+  "source_healthy_before_fault": {
+    "status": "ok",
+    "recovery": {
+      "degraded": false,
+      "reconciliation": {
+        "status": "ok",
+        "degraded": false,
+        "consecutive_failures": 0,
+        "last_success_at_ms": 1796872612090
+      },
+      "warm_pools": {
+        "agent": {
+          "status": "ready",
+          "degraded": false,
+          "consecutive_failures": 0,
+          "last_success_at_ms": 1796871443030
+        },
+        "node-loss-warm": {
+          "status": "ready",
+          "degraded": false,
+          "consecutive_failures": 0,
+          "last_success_at_ms": 1796871442364
+        }
+      },
+      "backup": {
+        "status": "complete",
+        "degraded": false,
+        "consecutive_failures": 0,
+        "last_success_at_ms": 1796872608117,
+        "coordination": {
+          "oldest_registration": {
+            "holder": "8f7876e3-def1-4eca-b69c-b8ca41ce6c9f",
+            "age_seconds": 843
+          },
+          "gc_blocks_transfers": false
+        }
+      }
+    }
+  },
+  "fault_requested_utc": "2026-12-10T03:16:54.638981+00:00",
+  "fault_aws_method": "TerminateInstances",
+  "fault_aws_states": [
+    {
+      "InstanceId": "i-000c088a18bee9be0",
+      "CurrentState": {
+        "Code": 32,
+        "Name": "shutting-down"
+      },
+      "PreviousState": {
+        "Code": 16,
+        "Name": "running"
+      }
+    }
+  ],
+  "fault_aws_response_ms": 391.0,
+  "fault_aws_request_id": "8789431b-c4d7-4c00-a3ff-457ded735ff6",
+  "fault_requested_unix_ms": 1796872614638,
+  "host_api_loss_bounds_ms_from_fault_request": [
+    26047.0,
+    27297.0
+  ],
+  "snapshot": {
+    "id": "bef1c5aa-eadb-419f-b564-6087f0828342",
+    "status": "complete",
+    "source": {
+      "id": "cfbba94e-8701-493d-8725-f2e9794d835b",
+      "profile_id": "node-loss-warm",
+      "template_id": "node-loss-warm",
+      "node_id": "local-firecracker",
+      "state": "running",
+      "labels": {
+        "bench.node-loss.run": "10g-1-warm"
+      },
+      "created_at_ms": 1796871418282
+    },
+    "captured_at_ms": 1796871713273,
+    "uploaded_bytes": 10838081536,
+    "manifest_bytes": 234790,
+    "manifest_last_modified": "2026-12-10T03:16:49+00:00",
+    "sse": "AES256",
+    "chunk_references": 2585,
+    "unique_chunk_references": 2584,
+    "estimated_s3_puts": 2587,
+    "estimated_s3_gets_or_heads": 2587,
+    "estimated_s3_request_usd": 0.013969800000000001,
+    "marginal_storage_bytes": 10838316326,
+    "estimated_s3_storage_usd_per_month": 0.23216127930022776
+  },
+  "rto_fault_request_to_running_ms": 936313.0,
+  "rto_fault_request_to_exec_ms": 936422.0,
+  "rto_first_failed_probe_to_exec_ms": 909125.0,
+  "restore_api_ms": 908703.0,
+  "rto_fault_request_to_verified_ms": 1050250.0,
+  "restored_marker_sequence": 3,
+  "lost_acknowledged_marker_writes": 0,
+  "lost_acknowledged_marker_bytes": 0,
+  "lost_acknowledged_marker_span_ms": 0,
+  "restored_marker_age_at_fault_ms": 901648,
+  "payload_integrity_verified": true,
+  "source_state_verified": "shutting-down"
+}

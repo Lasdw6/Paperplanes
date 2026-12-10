@@ -1,0 +1,29 @@
+{
+  "TerminatingInstances": [
+    {
+      "InstanceId": "i-06c764dcc12e4e6f5",
+      "CurrentState": {
+        "Code": 32,
+        "Name": "shutting-down"
+      },
+      "PreviousState": {
+        "Code": 16,
+        "Name": "running"
+      }
+    }
+  ],
+  "ResponseMetadata": {
+    "RequestId": "7fd47810-745a-4ebf-bb5b-95cd92f0e64c",
+    "HTTPStatusCode": 200,
+    "HTTPHeaders": {
+      "x-amzn-requestid": "7fd47810-745a-4ebf-bb5b-95cd92f0e64c",
+      "cache-control": "no-cache, no-store",
+      "strict-transport-security": "max-age=31536000; includeSubDomains",
+      "content-type": "text/xml;charset=UTF-8",
+      "content-length": "426",
+      "date": "Thu, 10 Dec 2026 07:42:04 GMT",
+      "server": "AmazonEC2"
+    },
+    "RetryAttempts": 0
+  }
+}
