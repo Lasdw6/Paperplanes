@@ -151,7 +151,7 @@ def render_boot(raw):
         "",
         "## EC2 launch outside the recovery path",
         "",
-        "| Host group | Launch to SSH (s) | Launch to fixture readiness (s) |",
+        "| Host group | Request to SSH (s) | Request to fixture readiness (s) |",
         "| --- | ---: | ---: |",
     ]
     first_launches = raw / "fresh-ec2-launch.json"
@@ -166,9 +166,10 @@ def render_boot(raw):
         records = [item for item in successors if item.get("purchase_option") == market]
         ssh = quantified([item["ssh_ready_ms"] / 1000 for item in records])
         api = quantified([item["api_ready_ms"] / 1000 for item in records])
-        lines.append(f"| Successor sources ({market}) | {ssh} | {api} |")
+        lines.append(f"| Successor source allocation ({market}) | {ssh} | {api} |")
     lines += ["", "The initial rows time guest journal events and include commissioning. "
-              "Successor rows time the controller's SSH and runtime API probes."]
+              "Successor rows time the controller's SSH and runtime API probes from the first allocation attempt, "
+              "including any retries for capacity."]
     return "\n".join(lines) + "\n"
 
 
