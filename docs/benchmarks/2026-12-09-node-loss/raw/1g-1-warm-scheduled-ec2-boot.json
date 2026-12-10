@@ -1,0 +1,8 @@
+{
+  "instance_id": "i-00b49d4a0d4cc939e",
+  "instance_type": "m5zn.metal",
+  "purchase_option": "on-demand",
+  "ssh_ready_ms": 50219.0,
+  "api_ready_ms": 96344.0,
+  "boot_id": "237473a1-c332-4cba-b989-6234b3b842fb"
+}
