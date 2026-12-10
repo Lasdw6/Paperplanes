@@ -2,7 +2,7 @@
 
 This benchmark exercises standalone sandbox backup at Paperplanes commit `c09c3028368884f33ef0784ff1101f66d0fcaa41`. It uses the S3 state backup implementation merged in [#153](https://github.com/Lasdw6/Paperplanes/pull/153) and the standalone API client and snapshot polling from the node-loss gate merged in [#154](https://github.com/Lasdw6/Paperplanes/pull/154).
 
-**Benchmark in progress.** The [results](results.md) cover the first complete repetition for each payload. Repetitions two and three and the final AWS cleanup audit are pending.
+**Benchmark in progress.** The [results](results.md) cover all three 1 GiB repetitions and the first developer-workspace and 10 GiB repetitions. The remaining six-workload-policy measurements and final AWS cleanup audit are pending.
 
 ## Fixture
 
@@ -62,7 +62,7 @@ The provisioning script contains the EC2, S3 and IAM API requests, including the
 
 The first provisioning attempt hit IAM instance-profile propagation and resumed with the profile ARN. The first cloud-init attempt saw two NVMe aliases for the same sandbox disk. Both hosts reran the corrected bootstrap against the same blank disks, and the initial launch evidence includes that commissioning delay. A cold-profile preflight included the fixture's immutable image in the writable image. The measured cohorts used a new profile ID for the shared-root path because the runtime requires stable definitions for profiles already recorded in its SQLite catalog.
 
-The initial forced stop left the source in EC2's `stopping` state for over 15 minutes. A temporary credential expired inside the state waiter before the controller wrote the completed timing record. The CLI login remained active and the runner switched to refreshing credentials. The operator force-terminated that source and used Spot for the next source when AWS rejected fresh On-Demand launches at the 96-vCPU limit. The recovery sample was rerun with the existing warm replacement. The earlier successful manual exports remain in the dataset.
+The initial forced stop left the source in EC2's `stopping` state for over 15 minutes. A temporary credential expired inside the state waiter before the controller wrote the completed timing record. The CLI login remained active and the runner switched to refreshing credentials. The operator force-terminated that source and used Spot for the next source when AWS rejected fresh On-Demand launches at the 96-vCPU limit. The recovery sample was rerun with the existing warm replacement. The earlier successful manual exports remain in the dataset. EC2 also held quota for several terminated sources while they remained in `shutting-down`. Successor allocation timings include those wait and retry periods.
 
 ## Caveats
 
@@ -73,4 +73,8 @@ The initial forced stop left the source in EC2's `stopping` state for over 15 mi
 
 ## Publishable claims
 
-Pending completion of the repeated trials and verification of the teardown.
+- In three 1 GiB shared-root trials on AWS `m5zn.metal`, full backups committed in 96.9–99.1 seconds at the 16 MiB/s cap and in 65.5–65.9 seconds at the 31 MiB/s cap.
+- A synced 1 MiB change added 8 MiB to S3 in each 1 GiB trial. Incremental commits took 75.3–76.0 seconds because they still scanned the allocated disk and checked chunk existence.
+- The three 1 GiB on-stop recoveries preserved every acknowledged test write when the operator waited for S3 publication. Publication followed the delete response by 97.5–98.2 seconds. Across six scheduled and on-stop 1 GiB recoveries, first guest exec took 125.0–130.1 seconds after the EC2 termination request on already-running replacement capacity.
+
+Claims for the other payloads await their repeated trials.

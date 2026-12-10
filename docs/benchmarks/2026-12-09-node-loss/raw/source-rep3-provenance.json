@@ -1,0 +1,12 @@
+{
+  "instance_id": "i-048a4b1fff6c698c3",
+  "info": "Linux ip-10-203-17-19 7.0.0-1021-aws #22~24.04.1-Ubuntu SMP PREEMPT Wed Dec  2 14:32:18 UTC 2026 x86_64 x86_64 x86_64 GNU/Linux\nTARGET                         SOURCE       FSTYPE OPTIONS\n/var/lib/paperplanes-sandboxes /dev/nvme1n1 xfs    rw,relatime,inode64,logbufs=8,logbsize=32k,sunit=8,swidth=8,noquota\n0827a5f8435be0699cb2d230e87baf91e81f3681c99053a5f977467f2afb4a78  paperplanes\n3b63bd6c7943f5001fafedd2544242ce297a9d08b63801b9a31368978592c531  pp-guest\ne41c7048bd2475e7e788153823fcb9166a7e0b78c4c443bd6446d015fa735f53  vmlinux\ncb2ef6d82088a319650dc2bea646ddd882f4afbc0edf6cee1614a185cae71f88  rootfs.ext4.zst\n06e9d52c1720fca412803e3b07c4b228ff113e303f4c7ab94665319d832bbfb7  guest-protocol\n18793d846e4351fe09b3a0d957fc587dd67710d5c9897661f1687d3aff51b978  dev-fixture-bytes\n0827a5f8435be0699cb2d230e87baf91e81f3681c99053a5f977467f2afb4a78  /usr/local/bin/paperplanes\nFirecracker v1.14.1\n\n2026-12-10T03:45:49.496654065 [anonymous-instance:main] Firecracker exiting successfully. exit_code=0\n",
+  "initial_boot": {
+    "instance_id": "i-048a4b1fff6c698c3",
+    "instance_type": "m5zn.metal",
+    "purchase_option": "spot",
+    "ssh_ready_ms": 513047.0,
+    "api_ready_ms": 514657.0,
+    "boot_id": "fbb71c08-5057-4cdb-850a-fbaa962dda4b"
+  }
+}

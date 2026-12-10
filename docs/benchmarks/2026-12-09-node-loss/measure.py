@@ -61,6 +61,7 @@ class Host:
     def __init__(self, fixture, name, work, token):
         self.id = fixture.state[name]["id"]
         self.work = work
+        self.ssh_key = (work.parent if fixture.state.get("lane") else work) / "ssh"
         self.token = token
         self.name = name
         self.ip = None
@@ -76,7 +77,7 @@ class Host:
 
     def ssh_args(self):
         return [
-            "ssh", "-i", str(self.work / "ssh"), "-o", "BatchMode=yes", "-o", "ConnectTimeout=4",
+            "ssh", "-i", str(self.ssh_key), "-o", "BatchMode=yes", "-o", "ConnectTimeout=4",
             "-o", "StrictHostKeyChecking=accept-new", "-o", f"UserKnownHostsFile={self.work / 'hosts'}",
             "-o", f"HostKeyAlias={self.id}",
         ]

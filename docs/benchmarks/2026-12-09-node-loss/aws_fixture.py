@@ -7,7 +7,6 @@ import ipaddress
 import json
 from pathlib import Path
 import secrets
-import shutil
 import subprocess
 import time
 from urllib.request import urlopen
@@ -207,7 +206,7 @@ class Fixture:
                 ],
                 TagSpecifications=tags, UserData=body,
             )
-            for attempt in range(72):
+            for attempt in range(180):
                 try:
                     instance = self.ec2.run_instances(**parameters)["Instances"][0]
                     break
@@ -230,7 +229,7 @@ class Fixture:
                                                     "MaxSpotInstanceCountExceeded", "SpotMaxPriceTooLow") or (
                         detail["Code"] == "InvalidParameterValue" and "Instance Profile" in detail["Message"]
                     )
-                    if attempt == 71 or not retryable:
+                    if attempt == 179 or not retryable:
                         raise
                     time.sleep(10)
             self.remember(role, {"id": instance["InstanceId"], "requested_unix": sent,
@@ -263,8 +262,6 @@ class Fixture:
         if not state_path.exists():
             state = {key: self.state[key] for key in ("name", "bucket", "ami", "subnet", "group", "vpc")}
             state.update(lane="rep3", tokens=[secrets.token_urlsafe(48) for _ in range(2)])
-            for name in ("ssh", "ssh.pub"):
-                shutil.copy2(self.work / name, work / name)
             dump(state_path, state)
         Fixture(work).launch(spot_fallback=True)
 
