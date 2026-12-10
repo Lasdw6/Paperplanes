@@ -130,11 +130,37 @@ def render(records):
     return "\n".join(blocks) + "\n"
 
 
+def render_boot(raw):
+    lines = [
+        "",
+        "## EC2 launch outside the recovery path",
+        "",
+        "| Host group | Launch to SSH (s) | Launch to fixture readiness (s) |",
+        "| --- | ---: | ---: |",
+    ]
+    first_launches = raw / "fresh-ec2-launch.json"
+    if first_launches.exists():
+        data = json.loads(first_launches.read_text(encoding="utf-8"))
+        for name, label in (("source", "Initial source"), ("replacement", "On-Demand replacement")):
+            host = data[name]
+            lines.append(f"| {label} | {host['request_to_ssh_service_seconds']:.2f} | "
+                         f"{host['request_to_fixture_ready_seconds']:.2f} |")
+    successors = [json.loads(path.read_text(encoding="utf-8")) for path in raw.glob("*-ec2-boot.json")]
+    for market in ("on-demand", "spot"):
+        records = [item for item in successors if item.get("purchase_option") == market]
+        ssh = quantified([item["ssh_ready_ms"] / 1000 for item in records])
+        api = quantified([item["api_ready_ms"] / 1000 for item in records])
+        lines.append(f"| Successor sources ({market}) | {ssh} | {api} |")
+    lines += ["", "The initial rows time guest journal events and include commissioning. "
+              "Successor rows time the controller's SSH and runtime API probes."]
+    return "\n".join(lines) + "\n"
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("raw", type=Path)
     args = parser.parse_args()
-    print(render(list(result_files(args.raw))), end="")
+    print(render(list(result_files(args.raw))) + render_boot(args.raw), end="")
 
 
 if __name__ == "__main__":
