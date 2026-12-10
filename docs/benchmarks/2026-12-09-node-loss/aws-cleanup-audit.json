@@ -1,0 +1,27 @@
+{
+  "region": "us-east-2",
+  "account": "848125593986",
+  "tag": {
+    "PaperplanesNodeLoss": "pp-node-loss-c985168e0c"
+  },
+  "bucket_name_queried": "pp-node-loss-c985168e0c-us-east-2",
+  "queried_at_unix": 1796892941.7229016,
+  "remaining": {
+    "ec2:DescribeInstances excluding terminated": [],
+    "ec2:DescribeSpotInstanceRequests open, active or disabled": [],
+    "ec2:DescribeVolumes": [],
+    "ec2:DescribeSecurityGroups": [],
+    "ec2:DescribeSecurityGroupRules": [],
+    "ec2:DescribeKeyPairs": [],
+    "ec2:DescribeNetworkInterfaces": [],
+    "ec2:DescribeSubnets": [],
+    "ec2:DescribeRouteTables": [],
+    "ec2:DescribeNetworkAcls": [],
+    "ec2:DescribeInternetGateways": [],
+    "ec2:DescribeVpcs": [],
+    "s3:ListBuckets": [],
+    "iam:GetRole": [],
+    "iam:GetInstanceProfile": []
+  },
+  "all_zero": true
+}

@@ -303,7 +303,9 @@ class Fixture:
         ids = [instance["InstanceId"] for instance in self.instances()]
         if ids:
             self.ec2.terminate_instances(InstanceIds=ids, SkipOsShutdown=True)
-            self.ec2.get_waiter("instance_terminated").wait(InstanceIds=ids, WaiterConfig={"Delay": 5, "MaxAttempts": 180})
+            self.ec2.get_waiter("instance_terminated").wait(
+                InstanceIds=ids, WaiterConfig={"Delay": 5, "MaxAttempts": 360},
+            )
         for volume in self.ec2_resources("describe_volumes", "Volumes"):
             remove_ec2(self.ec2.delete_volume, VolumeId=volume["VolumeId"])
         for key in self.ec2_resources("describe_key_pairs", "KeyPairs"):
