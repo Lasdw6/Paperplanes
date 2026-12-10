@@ -2,7 +2,7 @@
 
 This benchmark exercises standalone sandbox backup at Paperplanes commit `c09c3028368884f33ef0784ff1101f66d0fcaa41`. It uses the S3 state backup implementation merged in [#153](https://github.com/Lasdw6/Paperplanes/pull/153) and the standalone API client and snapshot polling from the node-loss gate merged in [#154](https://github.com/Lasdw6/Paperplanes/pull/154).
 
-**Benchmark in progress.** The [results](results.md) cover all three 1 GiB and developer-workspace repetitions, plus the first 10 GiB repetition. Two more 10 GiB repetitions and the final AWS cleanup audit are pending.
+The benchmark ran December 9–10, 2026 Toronto time. The [results](results.md) cover three repetitions for each payload, 27 timed manual exports, and 18 verified recoveries across the scheduled and on-stop policies.
 
 ## Fixture
 
@@ -41,7 +41,7 @@ python "$ppNodeLoss/measure.py" "$ppFixture" "$ppFixture/raw" --payloads 1g dev 
 python "$ppNodeLoss/aws_fixture.py" launch-parallel "$ppFixture"
 ```
 
-Start the remaining two repetitions concurrently in separate terminals. Each uses its own source and warm On-Demand replacement. Both use the fixture bucket with independent prefixes.
+Set the same two variables in separate terminals and start the remaining repetitions concurrently. Each uses its own source and warm On-Demand replacement. Both use the fixture bucket with independent prefixes.
 
 ```powershell
 # Repetition 2
@@ -64,6 +64,8 @@ The first provisioning attempt hit IAM instance-profile propagation and resumed 
 
 The initial forced stop left the source in EC2's `stopping` state for over 15 minutes. A temporary credential expired inside the state waiter before the controller wrote the completed timing record. The CLI login remained active and the runner switched to refreshing credentials. The operator force-terminated that source and used Spot for the next source when AWS rejected fresh On-Demand launches at the 96-vCPU limit. The recovery sample was rerun with the existing warm replacement. The earlier successful manual exports remain in the dataset. EC2 also held quota for several terminated sources while they remained in `shutting-down`. Successor allocation timings include those wait and retry periods.
 
+During the 1 GiB retry, a scheduled capture reported a node error while the guest continued serving exec requests. The next eligible capture committed and recovered successfully. During the third 10 GiB repetition, a Windows TCP timeout interrupted snapshot polling while EC2 still reported the source running. The repeated full export used a fresh prefix so it could not deduplicate against the partial upload. The raw evidence retains both observations.
+
 ## Caveats
 
 - The benchmark measures standalone recovery in one region and one availability zone with spare, preconfigured replacement capacity. Operator discovery and restore are scripted. Application startup beyond the guest exec probe, failover routing, and rebuilding host configuration are outside the RTO.
@@ -73,9 +75,12 @@ The initial forced stop left the source in EC2's `stopping` state for over 15 mi
 
 ## Publishable claims
 
-- In three 1 GiB shared-root trials on AWS `m5zn.metal`, full backups committed in 96.9–99.1 seconds at the 16 MiB/s cap and in 65.5–65.9 seconds at the 31 MiB/s cap.
-- A synced 1 MiB change added 8 MiB to S3 in each 1 GiB trial. Incremental commits took 75.3–76.0 seconds because they still scanned the allocated disk and checked chunk existence.
-- The three 1 GiB on-stop recoveries preserved every acknowledged test write when the operator waited for S3 publication. Publication followed the delete response by 97.5–98.2 seconds. Across six scheduled and on-stop 1 GiB recoveries, first guest exec took 125.0–130.1 seconds after the EC2 termination request on already-running replacement capacity.
-- The developer payload contained 3,577 files and about 893 MiB of checkout and Cargo target data. All six restores verified its file contents and reached first guest exec in 116.8–119.2 seconds. All three on-stop restores preserved every acknowledged test write after manifest publication.
+- On AWS `m5zn.metal`, the 10 GiB full exports took 898.8–899.3 seconds at the 16 MiB/s cap and 599.7–608.4 seconds at the 31 MiB/s cap. The median effective upload rates were 11.50 and 17.11 MiB/s.
+- Each synced 1 MiB change added 8 MiB to S3 across the nine incremental exports. The 10 GiB incremental exports still took 688.6–693.2 seconds because they scanned the allocated disk and checked chunk existence.
+- All 18 restores verified payload integrity. First guest exec after the termination request took 125.0–130.0 seconds for 1 GiB, 116.8–119.2 seconds for the developer workspace, and 934.8–966.8 seconds for 10 GiB. Each restore used already-running replacement capacity.
+- With the 300-second schedule, the last recovered acknowledged write in the 10 GiB trials was 900.8–1,016.6 seconds old at the fault. The scheduled attempts had to capture and upload before S3 could publish a recoverable manifest.
+- All nine on-stop restores preserved every acknowledged test write after the corresponding manifest committed. For 10 GiB, publication followed the delete response by 895.7–901.8 seconds.
 
-Claims for the 10 GiB payload await its repeated trials.
+## AWS teardown
+
+The [cleanup audit](aws-cleanup-audit.json) records 15 AWS API checks with zero remaining resources. The checks cover the tagged EC2 fixtures and active Spot requests, the named S3 bucket, and the named IAM role and instance profile. The last On-Demand replacement reached EC2's terminated state before the audit.

@@ -49,6 +49,16 @@ def utc():
 
 
 class Runtime(gate.Runtime):
+    def call(self, method, path, body=None, code=200, timeout=30):
+        attempts = 4 if method == "GET" and path.startswith("/v0/snapshots") else 1
+        for attempt in range(attempts):
+            try:
+                return super().call(method, path, body, code, timeout)
+            except OSError:
+                if attempt == attempts - 1:
+                    raise
+                time.sleep(0.5)
+
     def exec(self, sandbox, *argv):
         result = self.call("POST", f"/v0/sandboxes/{sandbox}/exec",
                            {"argv": argv, "timeout_ms": 300_000}, timeout=310)
@@ -128,7 +138,7 @@ class Host:
             port = local.getsockname()[1]
         self.tunnel = subprocess.Popen([
             *self.ssh_args(), "-NT", "-o", "ExitOnForwardFailure=yes", "-o", "ServerAliveInterval=2",
-            "-o", "ServerAliveCountMax=2", "-L", f"127.0.0.1:{port}:127.0.0.1:8080", f"ubuntu@{self.ip}",
+            "-o", "ServerAliveCountMax=10", "-L", f"127.0.0.1:{port}:127.0.0.1:8080", f"ubuntu@{self.ip}",
         ], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         self.url = f"http://127.0.0.1:{port}"
         self.runtime = Runtime(self.url, self.token, VICTIM_PROFILE, "preflight")
@@ -266,6 +276,7 @@ def manual(work, host, run_id, kind, cap, destination):
     try:
         result = {"kind": kind, "configured_cap_mib_s": cap, "payload": payload(runtime, victim, kind)}
         _, result["baseline"] = latency(neighbour_runtime, neighbour, lambda: time.sleep(60))
+        dump(destination, result)
         for label in ("full", "incremental") if cap == DEFAULT_RATE else ("full",):
             if label == "incremental":
                 runtime.exec(victim, "dd", "if=/dev/urandom", "of=/root/node-loss-small-change",
