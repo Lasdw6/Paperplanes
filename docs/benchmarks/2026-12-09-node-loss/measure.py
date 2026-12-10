@@ -98,7 +98,9 @@ class Host:
     def connect(self, fixture, requested_ms=None):
         self.close()
         begin = clock_ms() if requested_ms is None else requested_ms
-        limit = begin + BOOT_TIMEOUT * 1000
+        # Allocation retries contribute to the provisioning metric. Once EC2
+        # accepts a new launch, give the instance a full boot timeout.
+        limit = clock_ms() + BOOT_TIMEOUT * 1000
         while clock_ms() < limit:
             instance = self.describe(fixture)
             self.ip = instance.get("PublicIpAddress")
@@ -112,6 +114,7 @@ class Host:
         else:
             raise RuntimeError(f"{self.name} SSH did not become ready")
         ssh_ready = clock_ms()
+        ssh_ready_unix_ms = unix_ms()
         while clock_ms() < limit:
             try:
                 self.remote("test -f /opt/node-loss/ready", timeout=8)
@@ -130,9 +133,12 @@ class Host:
         self.url = f"http://127.0.0.1:{port}"
         self.runtime = Runtime(self.url, self.token, VICTIM_PROFILE, "preflight")
         self.wait_healthy(limit)
+        ec2_launch_ms = instance["LaunchTime"].timestamp() * 1000
         return {"instance_id": self.id, "instance_type": instance["InstanceType"],
                 "purchase_option": instance.get("InstanceLifecycle", "on-demand"),
                 "ssh_ready_ms": ssh_ready - begin, "api_ready_ms": clock_ms() - begin,
+                "ec2_launch_to_ssh_ready_ms": ssh_ready_unix_ms - ec2_launch_ms,
+                "ec2_launch_to_api_ready_ms": unix_ms() - ec2_launch_ms,
                 "boot_id": self.remote("cat /proc/sys/kernel/random/boot_id").strip()}
 
     def wait_healthy(self, limit):

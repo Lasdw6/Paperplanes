@@ -2,7 +2,7 @@
 
 This benchmark exercises standalone sandbox backup at Paperplanes commit `c09c3028368884f33ef0784ff1101f66d0fcaa41`. It uses the S3 state backup implementation merged in [#153](https://github.com/Lasdw6/Paperplanes/pull/153) and the standalone API client and snapshot polling from the node-loss gate merged in [#154](https://github.com/Lasdw6/Paperplanes/pull/154).
 
-**Benchmark in progress.** The [results](results.md) cover all three 1 GiB repetitions and the first developer-workspace and 10 GiB repetitions. The remaining six-workload-policy measurements and final AWS cleanup audit are pending.
+**Benchmark in progress.** The [results](results.md) cover all three 1 GiB and developer-workspace repetitions, plus the first 10 GiB repetition. Two more 10 GiB repetitions and the final AWS cleanup audit are pending.
 
 ## Fixture
 
@@ -76,5 +76,6 @@ The initial forced stop left the source in EC2's `stopping` state for over 15 mi
 - In three 1 GiB shared-root trials on AWS `m5zn.metal`, full backups committed in 96.9–99.1 seconds at the 16 MiB/s cap and in 65.5–65.9 seconds at the 31 MiB/s cap.
 - A synced 1 MiB change added 8 MiB to S3 in each 1 GiB trial. Incremental commits took 75.3–76.0 seconds because they still scanned the allocated disk and checked chunk existence.
 - The three 1 GiB on-stop recoveries preserved every acknowledged test write when the operator waited for S3 publication. Publication followed the delete response by 97.5–98.2 seconds. Across six scheduled and on-stop 1 GiB recoveries, first guest exec took 125.0–130.1 seconds after the EC2 termination request on already-running replacement capacity.
+- The developer payload contained 3,577 files and about 893 MiB of checkout and Cargo target data. All six restores verified its file contents and reached first guest exec in 116.8–119.2 seconds. All three on-stop restores preserved every acknowledged test write after manifest publication.
 
-Claims for the other payloads await their repeated trials.
+Claims for the 10 GiB payload await its repeated trials.
