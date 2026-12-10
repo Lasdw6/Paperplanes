@@ -1,0 +1,41 @@
+{
+  "time_utc": "2026-12-10T00:51:05.996704+00:00",
+  "instance_id": "i-02aa19be18ec7bbde",
+  "health": {
+    "status": "ok",
+    "recovery": {
+      "degraded": true,
+      "reconciliation": {
+        "status": "ok",
+        "degraded": false,
+        "consecutive_failures": 0,
+        "last_success_at_ms": 1796863864994
+      },
+      "warm_pools": {
+        "agent": {
+          "status": "ready",
+          "degraded": false,
+          "consecutive_failures": 0,
+          "last_success_at_ms": 1796863615886
+        },
+        "node-loss-warm": {
+          "status": "ready",
+          "degraded": false,
+          "consecutive_failures": 0,
+          "last_success_at_ms": 1796863615375
+        }
+      },
+      "backup": {
+        "status": "failed",
+        "degraded": true,
+        "consecutive_failures": 1,
+        "last_error_class": "node",
+        "coordination": {
+          "gc_blocks_transfers": false
+        }
+      }
+    }
+  },
+  "guest_count": 1,
+  "guest_exec_ok": true
+}

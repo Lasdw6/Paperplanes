@@ -1,0 +1,242 @@
+{
+  "source": {
+    "instance_id": "i-050a06ce522218179",
+    "request_unix": 1796860537.1311793,
+    "ec2_launch_time": "2026-12-09T23:55:38+00:00",
+    "guest_ssh_service_started_utc": "2026-12-09T23:56:25.087486+00:00",
+    "request_to_ssh_service_seconds": 47.95630669593811,
+    "fixture_ready_utc": "2026-12-10T00:00:31.469994511Z",
+    "request_to_fixture_ready_seconds": 294.3388147354126,
+    "availability_zone": "us-east-2b",
+    "instance_type": "m5zn.metal",
+    "ami": "ami-05ae021d2a6f8d5a2",
+    "volumes": [
+      {
+        "AvailabilityZoneId": "use2-az2",
+        "Iops": 6000,
+        "Tags": [
+          {
+            "Key": "PaperplanesNodeLoss",
+            "Value": "pp-node-loss-c985168e0c"
+          },
+          {
+            "Key": "Name",
+            "Value": "pp-node-loss-c985168e0c"
+          },
+          {
+            "Key": "BenchmarkHost",
+            "Value": "source"
+          }
+        ],
+        "VolumeType": "gp3",
+        "MultiAttachEnabled": false,
+        "Throughput": 500,
+        "Operator": {
+          "Managed": false,
+          "HiddenByDefault": false
+        },
+        "VolumeArn": "arn:aws:ec2:us-east-2:848125593986:volume/vol-06fa784f4770051fd",
+        "OwnerId": "848125593986",
+        "TrimOnAttach": "disabled",
+        "VolumeId": "vol-06fa784f4770051fd",
+        "Size": 200,
+        "SnapshotId": "",
+        "AvailabilityZone": "us-east-2b",
+        "State": "in-use",
+        "CreateTime": "2026-12-09 23:55:38.045000+00:00",
+        "Attachments": [
+          {
+            "DeleteOnTermination": true,
+            "EbsCardIndex": 0,
+            "AvailabilityZone": "us-east-2b",
+            "AvailabilityZoneId": "use2-az2",
+            "TrimState": "disabled",
+            "VolumeId": "vol-06fa784f4770051fd",
+            "InstanceId": "i-050a06ce522218179",
+            "Device": "/dev/sdf",
+            "State": "attached",
+            "AttachTime": "2026-12-09 23:55:37+00:00"
+          }
+        ],
+        "Encrypted": true
+      },
+      {
+        "AvailabilityZoneId": "use2-az2",
+        "Iops": 3000,
+        "Tags": [
+          {
+            "Key": "PaperplanesNodeLoss",
+            "Value": "pp-node-loss-c985168e0c"
+          },
+          {
+            "Key": "Name",
+            "Value": "pp-node-loss-c985168e0c"
+          },
+          {
+            "Key": "BenchmarkHost",
+            "Value": "source"
+          }
+        ],
+        "VolumeType": "gp3",
+        "MultiAttachEnabled": false,
+        "Throughput": 125,
+        "Operator": {
+          "Managed": false,
+          "HiddenByDefault": false
+        },
+        "VolumeArn": "arn:aws:ec2:us-east-2:848125593986:volume/vol-028e7af717c1470d3",
+        "OwnerId": "848125593986",
+        "TrimOnAttach": "disabled",
+        "VolumeId": "vol-028e7af717c1470d3",
+        "Size": 80,
+        "SnapshotId": "snap-023ef84f1f2bbe115",
+        "AvailabilityZone": "us-east-2b",
+        "State": "in-use",
+        "CreateTime": "2026-12-09 23:55:39.135000+00:00",
+        "Attachments": [
+          {
+            "DeleteOnTermination": true,
+            "EbsCardIndex": 0,
+            "AvailabilityZone": "us-east-2b",
+            "AvailabilityZoneId": "use2-az2",
+            "TrimState": "disabled",
+            "VolumeId": "vol-028e7af717c1470d3",
+            "InstanceId": "i-050a06ce522218179",
+            "Device": "/dev/sda1",
+            "State": "attached",
+            "AttachTime": "2026-12-09 23:55:39+00:00"
+          }
+        ],
+        "Encrypted": true
+      }
+    ]
+  },
+  "replacement": {
+    "instance_id": "i-06c764dcc12e4e6f5",
+    "request_unix": 1796860538.1529584,
+    "ec2_launch_time": "2026-12-09T23:55:39+00:00",
+    "guest_ssh_service_started_utc": "2026-12-09T23:57:23.741454+00:00",
+    "request_to_ssh_service_seconds": 105.58849549293518,
+    "fixture_ready_utc": "2026-12-10T00:00:37.236560014Z",
+    "request_to_fixture_ready_seconds": 299.08360171318054,
+    "availability_zone": "us-east-2b",
+    "instance_type": "m5zn.metal",
+    "ami": "ami-05ae021d2a6f8d5a2",
+    "volumes": [
+      {
+        "AvailabilityZoneId": "use2-az2",
+        "Iops": 6000,
+        "Tags": [
+          {
+            "Key": "Name",
+            "Value": "pp-node-loss-c985168e0c"
+          },
+          {
+            "Key": "PaperplanesNodeLoss",
+            "Value": "pp-node-loss-c985168e0c"
+          },
+          {
+            "Key": "BenchmarkHost",
+            "Value": "replacement"
+          }
+        ],
+        "VolumeType": "gp3",
+        "MultiAttachEnabled": false,
+        "Throughput": 500,
+        "Operator": {
+          "Managed": false,
+          "HiddenByDefault": false
+        },
+        "VolumeArn": "arn:aws:ec2:us-east-2:848125593986:volume/vol-0727333953534f66f",
+        "OwnerId": "848125593986",
+        "TrimOnAttach": "disabled",
+        "VolumeId": "vol-0727333953534f66f",
+        "Size": 200,
+        "SnapshotId": "",
+        "AvailabilityZone": "us-east-2b",
+        "State": "in-use",
+        "CreateTime": "2026-12-09 23:55:39.150000+00:00",
+        "Attachments": [
+          {
+            "DeleteOnTermination": true,
+            "EbsCardIndex": 0,
+            "AvailabilityZone": "us-east-2b",
+            "AvailabilityZoneId": "use2-az2",
+            "TrimState": "disabled",
+            "VolumeId": "vol-0727333953534f66f",
+            "InstanceId": "i-06c764dcc12e4e6f5",
+            "Device": "/dev/sdf",
+            "State": "attached",
+            "AttachTime": "2026-12-09 23:55:39+00:00"
+          }
+        ],
+        "Encrypted": true
+      },
+      {
+        "AvailabilityZoneId": "use2-az2",
+        "Iops": 3000,
+        "Tags": [
+          {
+            "Key": "Name",
+            "Value": "pp-node-loss-c985168e0c"
+          },
+          {
+            "Key": "PaperplanesNodeLoss",
+            "Value": "pp-node-loss-c985168e0c"
+          },
+          {
+            "Key": "BenchmarkHost",
+            "Value": "replacement"
+          }
+        ],
+        "VolumeType": "gp3",
+        "MultiAttachEnabled": false,
+        "Throughput": 125,
+        "Operator": {
+          "Managed": false,
+          "HiddenByDefault": false
+        },
+        "VolumeArn": "arn:aws:ec2:us-east-2:848125593986:volume/vol-08b3cf68a68571885",
+        "OwnerId": "848125593986",
+        "TrimOnAttach": "disabled",
+        "VolumeId": "vol-08b3cf68a68571885",
+        "Size": 80,
+        "SnapshotId": "snap-023ef84f1f2bbe115",
+        "AvailabilityZone": "us-east-2b",
+        "State": "in-use",
+        "CreateTime": "2026-12-09 23:55:40.213000+00:00",
+        "Attachments": [
+          {
+            "DeleteOnTermination": true,
+            "EbsCardIndex": 0,
+            "AvailabilityZone": "us-east-2b",
+            "AvailabilityZoneId": "use2-az2",
+            "TrimState": "disabled",
+            "VolumeId": "vol-08b3cf68a68571885",
+            "InstanceId": "i-06c764dcc12e4e6f5",
+            "Device": "/dev/sda1",
+            "State": "attached",
+            "AttachTime": "2026-12-09 23:55:40+00:00"
+          }
+        ],
+        "Encrypted": true
+      }
+    ]
+  },
+  "bucket_encryption": {
+    "Rules": [
+      {
+        "ApplyServerSideEncryptionByDefault": {
+          "SSEAlgorithm": "AES256"
+        },
+        "BucketKeyEnabled": false,
+        "BlockedEncryptionTypes": {
+          "EncryptionType": [
+            "SSE-C"
+          ]
+        }
+      }
+    ]
+  },
+  "bucket_versioning": "Never enabled"
+}

@@ -1,0 +1,77 @@
+{
+  "source": "https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonS3/current/us-east-2/index.json",
+  "publication_date": "2026-12-09T18:59:20Z",
+  "currency": "USD",
+  "rates": {
+    "USE2-Requests-Tier1": {
+      "sku": "GJKK9PMSTKPNGZS9",
+      "terms": [
+        {
+          "rateCode": "GJKK9PMSTKPNGZS9.JRTCKXETXF.6YS6EN2CT7",
+          "description": "$0.005 per 1,000 PUT, COPY, POST, or LIST requests",
+          "beginRange": "0",
+          "endRange": "Inf",
+          "unit": "Requests",
+          "pricePerUnit": {
+            "USD": "0.0000050000"
+          },
+          "appliesTo": []
+        }
+      ]
+    },
+    "USE2-Requests-Tier2": {
+      "sku": "DJEKB32FV4HNZJZY",
+      "terms": [
+        {
+          "rateCode": "DJEKB32FV4HNZJZY.JRTCKXETXF.6YS6EN2CT7",
+          "description": "$0.004 per 10,000 GET and all other requests",
+          "beginRange": "0",
+          "endRange": "Inf",
+          "unit": "Requests",
+          "pricePerUnit": {
+            "USD": "0.0000004000"
+          },
+          "appliesTo": []
+        }
+      ]
+    },
+    "USE2-TimedStorage-ByteHrs": {
+      "sku": "YPGKVRB2EKTVDJDT",
+      "terms": [
+        {
+          "rateCode": "YPGKVRB2EKTVDJDT.JRTCKXETXF.PGHJ3S3EYE",
+          "description": "$0.023 per GB - first 50 TB / month of storage used",
+          "beginRange": "0",
+          "endRange": "51200",
+          "unit": "GB-Mo",
+          "pricePerUnit": {
+            "USD": "0.0230000000"
+          },
+          "appliesTo": []
+        },
+        {
+          "rateCode": "YPGKVRB2EKTVDJDT.JRTCKXETXF.D42MF2PVJS",
+          "description": "$0.022 per GB - next 450 TB / month of storage used",
+          "beginRange": "51200",
+          "endRange": "512000",
+          "unit": "GB-Mo",
+          "pricePerUnit": {
+            "USD": "0.0220000000"
+          },
+          "appliesTo": []
+        },
+        {
+          "rateCode": "YPGKVRB2EKTVDJDT.JRTCKXETXF.PXJDJ3YRG3",
+          "description": "$0.021 per GB - storage used / month over 500 TB",
+          "beginRange": "512000",
+          "endRange": "Inf",
+          "unit": "GB-Mo",
+          "pricePerUnit": {
+            "USD": "0.0210000000"
+          },
+          "appliesTo": []
+        }
+      ]
+    }
+  }
+}
