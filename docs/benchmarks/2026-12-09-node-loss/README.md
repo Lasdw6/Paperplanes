@@ -2,7 +2,7 @@
 
 This benchmark exercises standalone sandbox backup at Paperplanes commit `c09c3028368884f33ef0784ff1101f66d0fcaa41`. It uses the S3 state backup implementation merged in [#153](https://github.com/Lasdw6/Paperplanes/pull/153) and the standalone API client and snapshot polling from the node-loss gate merged in [#154](https://github.com/Lasdw6/Paperplanes/pull/154).
 
-**Benchmark in progress.** The [results](results.md) cover the first 1 GiB and developer-workspace samples. The 10 GiB cohort, remaining repetitions, and final AWS cleanup audit are pending.
+**Benchmark in progress.** The [results](results.md) cover the first complete repetition for each payload. Repetitions two and three and the final AWS cleanup audit are pending.
 
 ## Fixture
 
@@ -37,7 +37,23 @@ python -m pip install boto3==1.44.22
 aws sts get-caller-identity --profile baselayer
 aws service-quotas get-service-quota --service-code ec2 --quota-code L-1216C47A --region us-east-2 --profile baselayer
 python "$ppNodeLoss/aws_fixture.py" provision "$ppFixture"
-python "$ppNodeLoss/measure.py" "$ppFixture" "$ppFixture/raw" --payloads 1g dev 10g --trials 3 --label=-warm --terminate-source --spot-fallback
+python "$ppNodeLoss/measure.py" "$ppFixture" "$ppFixture/raw" --payloads 1g dev 10g --trials 1 --label=-warm --terminate-source --spot-fallback
+python "$ppNodeLoss/aws_fixture.py" launch-parallel "$ppFixture"
+```
+
+Start the remaining two repetitions concurrently in separate terminals. Each uses its own source and warm On-Demand replacement. Both use the fixture bucket with independent prefixes.
+
+```powershell
+# Repetition 2
+python "$ppNodeLoss/measure.py" "$ppFixture" "$ppFixture/raw" --payloads 1g dev 10g --trials 1 --start-trial 2 --label=-warm --terminate-source --resume --spot-fallback
+
+# Repetition 3
+python "$ppNodeLoss/measure.py" "$ppFixture/rep3" "$ppFixture/raw" --payloads 1g dev 10g --trials 1 --start-trial 3 --label=-warm --terminate-source --resume --spot-fallback
+```
+
+After both controllers finish, run teardown and regenerate the results.
+
+```powershell
 python "$ppNodeLoss/aws_fixture.py" delete "$ppFixture"
 python "$ppNodeLoss/summarize.py" "$ppFixture/raw"
 ```
@@ -53,7 +69,7 @@ The initial forced stop left the source in EC2's `stopping` state for over 15 mi
 - The benchmark measures standalone recovery in one region and one availability zone with spare, preconfigured replacement capacity. Operator discovery and restore are scripted. Application startup beyond the guest exec probe, failover routing, and rebuilding host configuration are outside the RTO.
 - Guest disk state is crash-consistent at capture. Running processes and RAM are recreated. The marker workload deliberately syncs writes. Application durability still depends on flush and quiesce behavior.
 - A 300-second trigger interval does not set a 300-second RPO bound. The latest recoverable snapshot depends on capture, queueing, and successful publication. On-stop results are conditional on the manifest committing before loss.
-- Three repetitions per payload describe this setup. The pooled neighbor p99s are request-level observations from a light two-lane load and a controller outside the AWS region. The Windows runner's Python monotonic clock reported a 15.625 ms resolution.
+- Three repetitions per payload describe this setup. The pooled neighbor p99s are request-level observations from a light two-lane load and a controller outside the AWS region. The two parallel repetitions shared the same controller and used distinct source and replacement instances. The Windows runner's Python monotonic clock reported a 15.625 ms resolution.
 
 ## Publishable claims
 

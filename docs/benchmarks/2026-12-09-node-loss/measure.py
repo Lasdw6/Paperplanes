@@ -487,8 +487,12 @@ def main():
                 f"cat /opt/node-loss/dist/SHA256SUMS; cat /etc/paperplanes/profiles/{VICTIM_PROFILE}.json; "
                 "sha256sum /usr/local/bin/paperplanes; /usr/local/bin/firecracker --version"
             )
-            dump(args.output / f"{host.name}-provenance.json", {"instance_id": host.id, "info": provenance,
-                                                               "initial_boot": boot if host is source else replace_boot})
+            lane = fixture.state.get("lane")
+            suffix = f"-{lane}" if lane else ""
+            dump(args.output / f"{host.name}{suffix}-provenance.json", {
+                "instance_id": host.id, "info": provenance,
+                "initial_boot": boot if host is source else replace_boot,
+            })
         schedule = [(trial, kind) for trial in range(args.start_trial, args.start_trial + args.trials)
                     for kind in args.payloads]
         for slot, (trial, kind) in enumerate(schedule):

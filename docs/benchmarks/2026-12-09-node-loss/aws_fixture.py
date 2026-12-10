@@ -7,6 +7,7 @@ import ipaddress
 import json
 from pathlib import Path
 import secrets
+import shutil
 import subprocess
 import time
 from urllib.request import urlopen
@@ -166,11 +167,14 @@ class Fixture:
         root = self.ec2.describe_images(ImageIds=[ami])["Images"][0]["RootDeviceName"]
         profile = self.iam.get_instance_profile(InstanceProfileName=self.name)["InstanceProfile"]
         prior_sources = len(self.state.get("retired_sources", []))
-        for index, token in enumerate(self.state["tokens"]):
-            role = "source" if index == 0 else "replacement"
+        lane = self.state.get("lane")
+        hosts = list(zip(("source", "replacement"), self.state["tokens"]))
+        if lane:
+            hosts.reverse()
+        for role, token in hosts:
             if role in self.state:
                 continue
-            mode = "yes" if index == 0 and prior_sources == 0 else "no"
+            mode = "yes" if role == "source" and prior_sources == 0 and not lane else "no"
             token_hash = hashlib.sha256(token.encode()).hexdigest()
             body = BOOTSTRAP.read_text(encoding="utf-8").replace(
                 "bucket=$1\nproducer=$2\ntoken_hash=$3",
@@ -181,7 +185,11 @@ class Fixture:
             for spec in tags:
                 spec["Tags"] = [*self.tags, {"Key": "BenchmarkHost", "Value": role},
                                 {"Key": "BenchmarkGeneration", "Value": str(prior_sources + 1)}]
+                if lane:
+                    spec["Tags"].append({"Key": "BenchmarkLane", "Value": lane})
             client_token = f"{self.name}-{role}"
+            if lane:
+                client_token += f"-{lane}"
             if prior_sources:
                 client_token += f"-{prior_sources + 1}"
             parameters = dict(
@@ -199,7 +207,7 @@ class Fixture:
                 ],
                 TagSpecifications=tags, UserData=body,
             )
-            for attempt in range(12):
+            for attempt in range(72):
                 try:
                     instance = self.ec2.run_instances(**parameters)["Instances"][0]
                     break
@@ -218,10 +226,11 @@ class Fixture:
                         ]
                         print("On-Demand capacity unavailable; trying a one-time Spot source", flush=True)
                         continue
-                    retryable = detail["Code"] in ("VcpuLimitExceeded", "InsufficientInstanceCapacity") or (
+                    retryable = detail["Code"] in ("VcpuLimitExceeded", "InsufficientInstanceCapacity",
+                                                    "MaxSpotInstanceCountExceeded", "SpotMaxPriceTooLow") or (
                         detail["Code"] == "InvalidParameterValue" and "Instance Profile" in detail["Message"]
                     )
-                    if attempt == 11 or not retryable:
+                    if attempt == 71 or not retryable:
                         raise
                     time.sleep(10)
             self.remember(role, {"id": instance["InstanceId"], "requested_unix": sent,
@@ -246,6 +255,18 @@ class Fixture:
                 self.state = previous
                 dump(self.state_path, self.state)
             raise
+
+    def launch_parallel_lane(self):
+        work = self.work / "rep3"
+        work.mkdir(mode=0o700, exist_ok=True)
+        state_path = work / "fixture.json"
+        if not state_path.exists():
+            state = {key: self.state[key] for key in ("name", "bucket", "ami", "subnet", "group", "vpc")}
+            state.update(lane="rep3", tokens=[secrets.token_urlsafe(48) for _ in range(2)])
+            for name in ("ssh", "ssh.pub"):
+                shutil.copy2(self.work / name, work / name)
+            dump(state_path, state)
+        Fixture(work).launch(spot_fallback=True)
 
     def ec2_resources(self, method, key, *extra):
         filters = [{"Name": f"tag:{TAG}", "Values": [self.name]}, *extra]
@@ -373,7 +394,7 @@ class Fixture:
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("provision", "launch", "rotate-source", "delete", "audit"))
+    parser.add_argument("action", choices=("provision", "launch", "rotate-source", "launch-parallel", "delete", "audit"))
     parser.add_argument("work", type=Path, help="Private operator work directory outside the repository")
     args = parser.parse_args()
     if args.action == "provision":
@@ -388,6 +409,8 @@ def main():
         fixture.launch()
     elif args.action == "rotate-source":
         fixture.rotate_source()
+    elif args.action == "launch-parallel":
+        fixture.launch_parallel_lane()
     elif args.action == "delete":
         fixture.delete()
         fixture.audit()
