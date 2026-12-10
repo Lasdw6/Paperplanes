@@ -1,15 +1,15 @@
 {
-    "StoppingInstances": [
-        {
-            "InstanceId": "i-050a06ce522218179",
-            "CurrentState": {
-                "Code": 64,
-                "Name": "stopping"
-            },
-            "PreviousState": {
-                "Code": 64,
-                "Name": "stopping"
-            }
-        }
-    ]
+  "StoppingInstances": [
+    {
+      "InstanceId": "i-050a06ce522218179",
+      "CurrentState": {
+        "Code": 64,
+        "Name": "stopping"
+      },
+      "PreviousState": {
+        "Code": 64,
+        "Name": "stopping"
+      }
+    }
+  ]
 }

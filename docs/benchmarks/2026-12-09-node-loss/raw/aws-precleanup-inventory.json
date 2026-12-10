@@ -1,0 +1,74 @@
+{
+  "region": "us-east-2",
+  "account": "848125593986",
+  "tag": {
+    "PaperplanesNodeLoss": "pp-node-loss-c985168e0c"
+  },
+  "bucket_name_queried": "pp-node-loss-c985168e0c-us-east-2",
+  "queried_at_unix": 1796866110.60277,
+  "remaining": {
+    "ec2:DescribeInstances excluding terminated": [
+      "i-003473560c9b0a184",
+      "i-06c764dcc12e4e6f5",
+      "i-0dcc128465750d126",
+      "i-0d9dc03a1b7c27645"
+    ],
+    "ec2:DescribeSpotInstanceRequests open, active or disabled": [
+      "sir-cmyiinwk"
+    ],
+    "ec2:DescribeVolumes": [
+      "vol-0d823c4cd96f4962b",
+      "vol-0b04bb015b29a69ba",
+      "vol-08964291458930dc9",
+      "vol-0b304f02025168086",
+      "vol-0362d4b02abad8fce",
+      "vol-08b3cf68a68571885",
+      "vol-02cbc0db9e466e393",
+      "vol-0727333953534f66f"
+    ],
+    "ec2:DescribeSecurityGroups": [
+      "sg-04005a6c469db020e",
+      "sg-0cc5161738483a5c8"
+    ],
+    "ec2:DescribeSecurityGroupRules": [
+      "sgr-04ff2546b4086ef3f",
+      "sgr-0db3378c2a870b9ea",
+      "sgr-0254de457380dc1af",
+      "sgr-0a4c27617ec7b14cb"
+    ],
+    "ec2:DescribeKeyPairs": [
+      "key-0c92bcfe8a9914ef9"
+    ],
+    "ec2:DescribeNetworkInterfaces": [
+      "eni-01d61dc2935d4c8bf",
+      "eni-09db9aecdc7b55abb",
+      "eni-043b62d3bfb01d63e",
+      "eni-00a3fc8f23222c786"
+    ],
+    "ec2:DescribeSubnets": [
+      "subnet-0c45ef9d73757a0cd"
+    ],
+    "ec2:DescribeRouteTables": [
+      "rtb-0071cee6bb823470f"
+    ],
+    "ec2:DescribeNetworkAcls": [
+      "acl-0f6414a8a87d2ca3d"
+    ],
+    "ec2:DescribeInternetGateways": [
+      "igw-0dd38c124a4e8fe1a"
+    ],
+    "ec2:DescribeVpcs": [
+      "vpc-022f0613bd580f026"
+    ],
+    "s3:ListBuckets": [
+      "pp-node-loss-c985168e0c-us-east-2"
+    ],
+    "iam:GetRole": [
+      "pp-node-loss-c985168e0c"
+    ],
+    "iam:GetInstanceProfile": [
+      "pp-node-loss-c985168e0c"
+    ]
+  },
+  "all_zero": false
+}

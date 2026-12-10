@@ -2,12 +2,13 @@
 
 This benchmark exercises standalone sandbox backup at Paperplanes commit `c09c3028368884f33ef0784ff1101f66d0fcaa41`. It uses the S3 state backup implementation merged in [#153](https://github.com/Lasdw6/Paperplanes/pull/153) and the standalone API client and snapshot polling from the node-loss gate merged in [#154](https://github.com/Lasdw6/Paperplanes/pull/154).
 
-**Benchmark in progress.** The [results](results.md) cover the completed samples. The three-repetition matrix and final AWS cleanup audit are pending.
+**Benchmark in progress.** The [results](results.md) cover the first 1 GiB and developer-workspace samples. The 10 GiB cohort, remaining repetitions, and final AWS cleanup audit are pending.
 
 ## Fixture
 
 - `m5zn.metal` hosts in `us-east-2b` using Ubuntu 24.04 AMI `ami-05ae021d2a6f8d5a2`. The initial source and the warm replacement were On-Demand. The harness can launch a one-time Spot source of the same type and AZ when an On-Demand allocation fails. Each host had an encrypted 80 GiB gp3 root volume and an encrypted 200 GiB gp3 sandbox volume formatted as reflink-enabled XFS and provisioned at 6,000 IOPS and 500 MiB/s. The source and replacement had the same runtime and guest image. The replacement started with its own catalog.
 - A fresh private S3 Standard bucket in `us-east-2` used SSE-S3. The benchmark used a fresh prefix for each payload, repetition, and phase. The first export in each prefix started with an empty chunk namespace. The EC2 instance profile gave the hosts access to this bucket.
+- The `pprplanes` login had expired when the operator checked its quota. All provisioning and fault injection used the authenticated `baselayer` profile in account `848125593986`. Its Ohio Standard quota was 96 vCPUs in each of the On-Demand and Spot pools.
 - The victim used the `agent` guest with a 16 GiB writable disk and a one-guest warm pool. The neighboring load used the standard `agent` profile. The controller used independent SSH forwards to the hosts' loopback APIs from Ontario. Its measured latencies include that network path.
 - Synthetic payloads were exactly 1 GiB and 10 GiB of guest-generated random bytes. The developer payload was the pinned Paperplanes checkout plus the Cargo target from the actual runtime build. The fixture supplied a seed archive in the immutable image and extracted its tree into the guest's writable workspace. The synthetic files were checked against SHA-256 digests and the developer tree was checked against per-file SHA-256 digests after restore.
 
