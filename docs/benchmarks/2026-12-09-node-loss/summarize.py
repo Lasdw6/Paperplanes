@@ -53,8 +53,12 @@ def neighbours(records, window, lane):
     return f"{p50:.2f} / {p99:.2f} (n={len(samples):,}, {errors} errors)"
 
 
+def manifest_publication_ms(record):
+    return datetime.fromisoformat(record["snapshot"]["manifest_last_modified"]).timestamp() * 1000
+
+
 def lost_after_manifest(record):
-    publication = datetime.fromisoformat(record["snapshot"]["manifest_last_modified"]).timestamp() * 1000
+    publication = manifest_publication_ms(record)
     missing = record["writes"][record["restored_marker_sequence"]:]
     return sum(9 for write in missing if write["ack_unix_ms"] > publication)
 
@@ -127,6 +131,18 @@ def render(records):
                 quantified([item["restore_api_ms"] / 1000 for item in group]),
             ]
             blocks.append("| " + " | ".join([label, mode, *columns]) + " |")
+    blocks += [
+        "",
+        "| On-stop payload | Delete request to manifest publication (s) | Delete acknowledgement to publication (s) |",
+        "| --- | ---: | ---: |",
+    ]
+    for kind, label in KINDS.items():
+        group = recovery[kind, "on-stop"]
+        columns = [
+            quantified([(manifest_publication_ms(item) - item[field]) / 1000 for item in group])
+            for field in ("delete_requested_unix_ms", "delete_ack_unix_ms")
+        ]
+        blocks.append("| " + " | ".join([label, *columns]) + " |")
     return "\n".join(blocks) + "\n"
 
 
