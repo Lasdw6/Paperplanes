@@ -1,4 +1,4 @@
-mod backup;
+pub(crate) mod backup;
 pub(crate) mod hosted;
 
 use crate::node::{NodeClient, NodeReply, NodeRequest, REMOTE_NODE, apply};

@@ -690,3 +690,51 @@ async fn recovery_fences_an_unfinished_hosted_reservation() {
         CreateOutcome::Ready { .. }
     ));
 }
+
+#[tokio::test]
+async fn hosted_snapshot_operations_reject_another_account_and_credential() {
+    let app = hosted_router(Store::in_memory("local").unwrap(), 1, 500 * 1024).management;
+    let sandbox = uuid::Uuid::new_v4();
+    let snapshot = uuid::Uuid::new_v4();
+    let mut create = fixture();
+    create.attempt.account_id = "another-account".into();
+    create.attempt.host_id = "host-1".into();
+    for (operation, body) in [
+        (
+            "list",
+            json!({"account_id": "another-account", "host_id": "host-1", "sandbox_id": sandbox}),
+        ),
+        (
+            "get",
+            json!({"account_id": "another-account", "host_id": "host-1", "sandbox_id": sandbox, "snapshot_id": snapshot}),
+        ),
+        (
+            "restore",
+            json!({"create": create, "source": {"sandbox_id": sandbox, "snapshot_id": snapshot}}),
+        ),
+        (
+            "list",
+            json!({"account_id": "acme", "host_id": "another-host", "sandbox_id": sandbox}),
+        ),
+    ] {
+        let path = format!("/hosted/v1/snapshots/{operation}");
+        assert_eq!(
+            request(&app, "POST", &path, MANAGEMENT, body)
+                .await
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+    }
+    assert_eq!(
+        request(
+            &app,
+            "POST",
+            "/hosted/v1/snapshots/list",
+            STANDALONE,
+            json!({"account_id": "acme", "host_id": "host-1", "sandbox_id": sandbox})
+        )
+        .await
+        .status(),
+        StatusCode::FORBIDDEN
+    );
+}
