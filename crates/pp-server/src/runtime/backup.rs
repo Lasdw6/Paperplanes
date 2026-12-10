@@ -1,16 +1,24 @@
 use super::{Backend, Runtime, RuntimeError, ensure_unprotected};
 use crate::{
-    backup::{Policy, Reply, Request},
+    backup::{HostedSource, Policy, Reply, Request},
     node::{NodeReply, NodeRequest},
 };
 use pp_api::{BackupError, BackupStatus, CreateSandbox, Sandbox, StateSnapshot, StateSnapshots};
 use pp_profile::Profile;
 use pp_vmm::VmmError;
+use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
     time::{Duration, Instant},
 };
 use uuid::Uuid;
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SnapshotSource {
+    pub sandbox_id: Uuid,
+    pub snapshot_id: Uuid,
+}
 
 #[derive(Default)]
 pub(super) struct Schedule {
@@ -34,27 +42,30 @@ impl Runtime {
     }
 
     pub(crate) fn tick_backup(&self) -> Result<(), RuntimeError> {
-        let Some(interval) = self.backup_policy().schedule_seconds else {
+        let policy = self.backup_policy();
+        let Some(interval) = policy.schedule_seconds else {
             return Ok(());
         };
         self.storage.require_available()?;
         let now = Instant::now();
-        let candidates = self.read_store()?.backup_candidates()?;
+        let candidates = self.read_store()?.backup_candidates(policy.hosted)?;
         let selected = {
             let mut schedule = self.backup.lock().map_err(|_| RuntimeError::Poisoned)?;
-            schedule.attempts.retain(|id, _| candidates.contains(id));
+            schedule
+                .attempts
+                .retain(|id, _| candidates.contains_key(id));
             candidates
                 .into_iter()
-                .filter(|id| {
+                .filter(|(id, _)| {
                     schedule.attempts.get(id).is_none_or(|attempt| {
                         now.duration_since(*attempt)
                             >= Duration::from_secs(u64::from(interval.get()))
                     })
                 })
-                .min_by_key(|id| schedule.attempts.get(id).copied())
+                .min_by_key(|(id, _)| schedule.attempts.get(id).copied())
         };
-        if let Some(id) = selected {
-            let result = self.capture_snapshot(id);
+        if let Some((id, account)) = selected {
+            let result = self.capture_scoped(id, account);
             if !matches!(result, Err(RuntimeError::Backup(BackupError::Busy))) {
                 self.backup
                     .lock()
@@ -67,29 +78,52 @@ impl Runtime {
     }
 
     pub(crate) fn capture_snapshot(&self, id: Uuid) -> Result<StateSnapshot, RuntimeError> {
+        self.capture_scoped(id, None)
+    }
+
+    pub(crate) fn capture_scoped(
+        &self,
+        id: Uuid,
+        account: Option<String>,
+    ) -> Result<StateSnapshot, RuntimeError> {
         self.storage.require_available()?;
         let lock = self.sandbox_lock(id)?;
         let _guard = lock
             .try_lock()
             .map_err(|_| RuntimeError::Backup(BackupError::Busy))?;
-        let sandbox = self
-            .read_store()?
-            .standalone_guest_sandbox(id)?
-            .ok_or(RuntimeError::NotFound("sandbox not found"))?;
+        let sandbox = {
+            let store = self.read_store()?;
+            let sandbox = match &account {
+                Some(account) if store.hosted_backup_account(id)?.as_ref() == Some(account) => {
+                    store
+                        .sandbox(id)?
+                        .filter(|(_, deleted)| !deleted)
+                        .map(|(sandbox, _)| sandbox)
+                }
+                Some(_) => None,
+                None => store.standalone_guest_sandbox(id)?,
+            };
+            sandbox.ok_or(RuntimeError::NotFound("sandbox not found"))?
+        };
         ensure_unprotected(&sandbox)?;
         self.ensure_current_node(&sandbox)?;
         if sandbox.state == pp_api::SandboxState::Dead {
             return Err(RuntimeError::SandboxDead);
         }
-        self.submit_capture(sandbox, false)
+        self.submit_capture(sandbox, account, false)
     }
 
     pub(super) fn capture_on_transition(&self, sandbox: &Sandbox) {
         let result = (|| {
-            if self.read_store()?.sandbox_is_hosted(sandbox.id)? {
+            let account = self.read_store()?.hosted_backup_account(sandbox.id)?;
+            if account.is_some() != self.backup_policy().hosted {
                 return Ok(());
             }
-            self.submit_capture(sandbox.clone(), true).map(drop)
+            if ensure_unprotected(sandbox).is_err() {
+                return Ok(());
+            }
+            self.submit_capture(sandbox.clone(), account, true)
+                .map(drop)
         })();
         if let Err(error) = result {
             tracing::warn!(sandbox = %sandbox.id, %error, "lifecycle backup skipped");
@@ -99,6 +133,7 @@ impl Runtime {
     fn submit_capture(
         &self,
         sandbox: Sandbox,
+        account: Option<String>,
         report_busy: bool,
     ) -> Result<StateSnapshot, RuntimeError> {
         let guest = self
@@ -111,6 +146,7 @@ impl Runtime {
             sandbox,
             guest,
             report_busy,
+            account,
         })? {
             Reply::Snapshot(snapshot) => Ok(snapshot),
             _ => Err(RuntimeError::Backup(BackupError::Unavailable)),
@@ -126,7 +162,15 @@ impl Runtime {
     }
 
     pub(crate) fn get_snapshot(&self, id: Uuid) -> Result<StateSnapshot, RuntimeError> {
-        match self.backup_call(Request::Get { id })? {
+        self.get_scoped_snapshot(id, None)
+    }
+
+    pub(crate) fn get_scoped_snapshot(
+        &self,
+        id: Uuid,
+        hosted: Option<HostedSource>,
+    ) -> Result<StateSnapshot, RuntimeError> {
+        match self.backup_call(Request::Get { id, hosted })? {
             Reply::Snapshot(snapshot) => Ok(snapshot),
             _ => Err(RuntimeError::Backup(BackupError::Unavailable)),
         }
@@ -136,7 +180,15 @@ impl Runtime {
         &self,
         cursor: Option<String>,
     ) -> Result<StateSnapshots, RuntimeError> {
-        match self.backup_call(Request::List { cursor })? {
+        self.list_scoped_snapshots(cursor, None)
+    }
+
+    pub(crate) fn list_scoped_snapshots(
+        &self,
+        cursor: Option<String>,
+        hosted: Option<HostedSource>,
+    ) -> Result<StateSnapshots, RuntimeError> {
+        match self.backup_call(Request::List { cursor, hosted })? {
             Reply::List(snapshots) => Ok(snapshots),
             _ => Err(RuntimeError::Backup(BackupError::Unavailable)),
         }
@@ -165,6 +217,8 @@ impl Runtime {
         let reply = node.call(NodeRequest::RestoreDisk {
             id,
             snapshot,
+            hosted: None,
+            lease: None,
             profile: Box::new(profile),
             register_by_us: node.create_deadline_us(),
             expires_at_us: node.restore_deadline_us(),

@@ -1,10 +1,10 @@
-//! Cross-node recovery of a standalone sandbox's persistent disk and catalog row.
+//! Cross-node recovery of sandbox disks and catalog metadata.
 
 mod s3;
 
 use pp_api::{
-    BackupCoordination, BackupError, BackupHealth, BackupStatus, RecoveryCheck, RecoveryErrorClass,
-    Sandbox, StateSnapshot, StateSnapshots,
+    BackupCoordination, BackupError, BackupHealth, BackupSettings, BackupStatus, RecoveryCheck,
+    RecoveryErrorClass, Sandbox, StateSnapshot, StateSnapshots,
 };
 use pp_profile::Guest;
 use pp_vmm::{CreateCheck, DiskLayout, Vmm, VmmError};
@@ -42,10 +42,15 @@ pub(crate) struct Policy {
     pub schedule_seconds: Option<NonZeroU32>,
     pub on_pause: bool,
     pub on_stop: bool,
+    #[serde(default)]
+    pub hosted: bool,
+    #[serde(default)]
+    pub retention_days: Option<NonZeroU16>,
 }
 
 struct Config {
     bucket: String,
+    account: Option<String>,
     prefix: String,
     region: String,
     endpoint: Option<String>,
@@ -70,6 +75,11 @@ impl Config {
         {
             return Err(invalid);
         }
+        let account = match env::var("PP_BACKUP_HOSTED_ACCOUNT") {
+            Ok(account) if crate::runtime::hosted::identifier(&account) => Some(account),
+            Err(env::VarError::NotPresent) => None,
+            _ => return Err(invalid),
+        };
         let prefix = env::var("PP_BACKUP_PREFIX").unwrap_or_else(|_| "paperplanes".into());
         let prefix = prefix.trim_matches('/');
         if prefix.is_empty()
@@ -121,21 +131,32 @@ impl Config {
             Err(env::VarError::NotPresent) => Ok(default),
             Err(_) => Err(invalid),
         };
-        let boolean = |name| match env::var(name).as_deref() {
+        let boolean = |name, default| match env::var(name).as_deref() {
             Ok("1" | "true") => Ok(true),
-            Ok("0" | "false") | Err(env::VarError::NotPresent) => Ok(false),
+            Ok("0" | "false") => Ok(false),
+            Err(env::VarError::NotPresent) => Ok(default),
             _ => Err(invalid),
         };
         Ok(Some(Self {
             bucket,
+            account: account.clone(),
             prefix: prefix.into(),
             region,
             endpoint,
             encryption,
             policy: Policy {
-                schedule_seconds: NonZeroU32::new(number("PP_BACKUP_INTERVAL_SECONDS", 0)?),
-                on_pause: boolean("PP_BACKUP_ON_PAUSE")?,
-                on_stop: boolean("PP_BACKUP_ON_STOP")?,
+                schedule_seconds: NonZeroU32::new(number("PP_BACKUP_INTERVAL_SECONDS", 300)?),
+                on_pause: boolean("PP_BACKUP_ON_PAUSE", true)?,
+                on_stop: boolean("PP_BACKUP_ON_STOP", true)?,
+                hosted: account.is_some(),
+                retention_days: Some(
+                    NonZeroU16::new(
+                        number("PP_BACKUP_RETENTION_DAYS", 7)?
+                            .try_into()
+                            .map_err(|_| invalid)?,
+                    )
+                    .ok_or(invalid)?,
+                ),
             },
             rate: NonZeroU32::new(number("PP_BACKUP_MIB_PER_SECOND", 16)?).ok_or(invalid)?,
             coordination_stale_seconds: NonZeroU32::new(number(
@@ -154,13 +175,25 @@ pub(crate) enum Request {
         sandbox: Sandbox,
         guest: Guest,
         report_busy: bool,
+        #[serde(default)]
+        account: Option<String>,
     },
     Get {
         id: Uuid,
+        #[serde(default)]
+        hosted: Option<HostedSource>,
     },
     List {
         cursor: Option<String>,
+        #[serde(default)]
+        hosted: Option<HostedSource>,
     },
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub(crate) struct HostedSource {
+    pub account_id: String,
+    pub sandbox_id: Uuid,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -176,6 +209,8 @@ pub(crate) enum Reply {
 struct Manifest {
     version: u32,
     id: Uuid,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    account_id: Option<String>,
     source: Sandbox,
     guest: Guest,
     captured_at_ms: u64,
@@ -391,6 +426,13 @@ impl BackupService {
                 check,
                 coordination,
                 coordination_error,
+                settings: self.policy.retention_days.map(|days| BackupSettings {
+                    interval_seconds: self.policy.schedule_seconds.map_or(0, NonZeroU32::get),
+                    on_pause: self.policy.on_pause,
+                    on_stop: self.policy.on_stop,
+                    retention_days: days.get(),
+                }),
+                hosted: self.policy.hosted,
             },
         )
     }
@@ -420,17 +462,34 @@ impl BackupService {
                 sandbox,
                 guest,
                 report_busy,
+                account,
             } => {
-                let result = self.capture(vmm, sandbox, guest).map(Reply::Snapshot);
+                let result = self.check_account(account.as_deref()).and_then(|()| {
+                    self.capture(vmm, sandbox, guest, account)
+                        .map(Reply::Snapshot)
+                });
                 if report_busy && matches!(result, Err(BackupError::Busy)) {
                     self.record(Err(BackupError::Busy), RecoveryErrorClass::Capacity);
                 }
                 result
             }
-            Request::Get { id } => self.lookup(id).map(Reply::Snapshot),
-            Request::List { cursor } => self.list(cursor).map(Reply::List),
+            Request::Get { id, hosted } => self
+                .check_source(hosted.as_ref())
+                .and_then(|source| self.lookup(id, source).map(Reply::Snapshot)),
+            Request::List { cursor, hosted } => self
+                .check_source(hosted.as_ref())
+                .and_then(|source| self.list(cursor, source).map(Reply::List)),
         };
         result.unwrap_or_else(Reply::Error)
+    }
+
+    fn check_account(&self, account: Option<&str>) -> Result<(), BackupError> {
+        self.store()?.check_account(account)
+    }
+
+    fn check_source(&self, source: Option<&HostedSource>) -> Result<Option<Uuid>, BackupError> {
+        self.check_account(source.map(|source| source.account_id.as_str()))?;
+        Ok(source.map(|source| source.sandbox_id))
     }
 
     fn capture(
@@ -438,6 +497,7 @@ impl BackupService {
         vmm: &dyn Vmm,
         source: Sandbox,
         guest: Guest,
+        account: Option<String>,
     ) -> Result<StateSnapshot, BackupError> {
         self.store()?;
         let permit = Arc::clone(&self.transfer)
@@ -469,6 +529,7 @@ impl BackupService {
         let mut manifest = Manifest {
             version: 1,
             id,
+            account_id: account,
             source: summary.source.clone(),
             guest,
             captured_at_ms,
@@ -497,28 +558,32 @@ impl BackupService {
         Ok(summary)
     }
 
-    fn lookup(&self, id: Uuid) -> Result<StateSnapshot, BackupError> {
+    fn lookup(&self, id: Uuid, source: Option<Uuid>) -> Result<StateSnapshot, BackupError> {
         let local = self
             .jobs
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .iter()
-            .find(|job| job.id == id)
+            .find(|job| job.id == id && source.is_none_or(|source| job.source.id == source))
             .cloned();
         if let Some(local) = local {
             return Ok(local);
         }
         let _permit = self.reads.try_acquire().map_err(|_| BackupError::Busy)?;
         let result = Handle::current()
-            .block_on(self.store()?.manifest(id))
+            .block_on(self.store()?.manifest(id, source))
             .map(Manifest::summary);
         self.record_read_failure(&result);
         result
     }
 
-    fn list(&self, cursor: Option<String>) -> Result<StateSnapshots, BackupError> {
+    fn list(
+        &self,
+        cursor: Option<String>,
+        source: Option<Uuid>,
+    ) -> Result<StateSnapshots, BackupError> {
         let _permit = self.reads.try_acquire().map_err(|_| BackupError::Busy)?;
-        let result = Handle::current().block_on(self.store()?.list(cursor));
+        let result = Handle::current().block_on(self.store()?.list(cursor, source));
         self.record_read_failure(&result);
         result
     }
@@ -604,12 +669,13 @@ impl BackupService {
         vmm: &dyn Vmm,
         id: Uuid,
         snapshot: Uuid,
+        hosted: Option<&HostedSource>,
         profile: pp_profile::Profile,
         check: CreateCheck<'_>,
     ) -> Result<(), RestoreError> {
-        self.store()?;
+        let source = self.check_source(hosted)?;
         let _permit = self.transfer.try_acquire().map_err(|_| BackupError::Busy)?;
-        let result = self.restore_inner(vmm, id, snapshot, profile, check);
+        let result = self.restore_inner(vmm, id, snapshot, source, profile, check);
         match &result {
             Ok(()) => self.record(Ok(()), RecoveryErrorClass::Backup),
             Err(RestoreError::Backup(
@@ -627,6 +693,7 @@ impl BackupService {
         vmm: &dyn Vmm,
         id: Uuid,
         snapshot: Uuid,
+        source: Option<Uuid>,
         profile: pp_profile::Profile,
         check: CreateCheck<'_>,
     ) -> Result<(), RestoreError> {
@@ -634,7 +701,7 @@ impl BackupService {
         let handle = Handle::current();
         let guard = handle.block_on(store.transfer())?;
         let staged = (|| -> Result<_, RestoreError> {
-            let manifest = handle.block_on(store.manifest(snapshot))?;
+            let manifest = handle.block_on(store.manifest(snapshot, source))?;
             if manifest.source.profile_id != profile.id
                 || manifest.guest != profile.guest
                 || manifest.disk.bytes != u64::from(profile.resources.disk_mb.get()) * MIB
@@ -877,6 +944,7 @@ mod tests {
         let profile = pp_profile::built_in_profiles().unwrap().remove(0);
         Manifest {
             version: 1,
+            account_id: None,
             id: Uuid::new_v4(),
             source: Sandbox {
                 id: Uuid::new_v4(),

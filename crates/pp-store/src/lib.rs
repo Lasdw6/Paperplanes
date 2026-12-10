@@ -620,16 +620,21 @@ impl Store {
         )
     }
 
-    pub fn backup_candidates(&self) -> Result<std::collections::HashSet<Uuid>, StoreError> {
+    pub fn backup_candidates(
+        &self,
+        hosted: bool,
+    ) -> Result<std::collections::HashMap<Uuid, Option<String>>, StoreError> {
         let mut statement = self.db.prepare_cached(
-            "SELECT id FROM sandboxes
-             WHERE account_id = ?1 AND deleted = 0 AND dead = 0 AND ready = 1
-               AND reclaiming = 0 AND unpublished_since_ms IS NULL
-               AND NOT EXISTS (SELECT 1 FROM hosted_sandboxes
-                 WHERE runtime_account_id = ?1 AND sandbox_id = sandboxes.id)",
+            "SELECT s.id, h.account_id FROM sandboxes s
+             LEFT JOIN hosted_sandboxes h ON h.runtime_account_id = s.account_id AND h.sandbox_id = s.id
+             WHERE s.account_id = ?1 AND s.deleted = 0 AND s.dead = 0 AND s.ready = 1
+               AND s.reclaiming = 0 AND s.unpublished_since_ms IS NULL
+               AND (h.account_id IS NOT NULL) = ?2",
         )?;
         statement
-            .query_map([&self.account_id], |row| row.get(0))?
+            .query_map(params![self.account_id, hosted], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })?
             .collect::<Result<_, _>>()
             .map_err(Into::into)
     }
@@ -650,6 +655,12 @@ impl Store {
         Ok(self.db.prepare_cached(
             "SELECT EXISTS(SELECT 1 FROM hosted_sandboxes WHERE sandbox_id = ?2 AND runtime_account_id = ?1)",
         )?.query_row(params![self.account_id, id], |row| row.get(0))?)
+    }
+
+    pub fn hosted_backup_account(&self, id: Uuid) -> Result<Option<String>, StoreError> {
+        Ok(self.db.prepare_cached(
+            "SELECT account_id FROM hosted_sandboxes WHERE runtime_account_id = ?1 AND sandbox_id = ?2",
+        )?.query_row(params![self.account_id, id], |row| row.get(0)).optional()?)
     }
 
     pub fn standalone_guest_sandbox(&self, id: Uuid) -> Result<Option<Sandbox>, StoreError> {

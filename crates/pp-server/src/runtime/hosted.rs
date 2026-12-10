@@ -154,6 +154,7 @@ impl Runtime {
         &self,
         enrollment: &HostedEnrollment,
         mut request: wire::Create,
+        snapshot: Option<super::backup::SnapshotSource>,
         deadline: Instant,
     ) -> Result<wire::CreateOutcome, RuntimeError> {
         self.storage.require_available()?;
@@ -163,7 +164,10 @@ impl Runtime {
         if let Some(binding) = &mut request.binding {
             binding.operations.sort();
         }
-        let digest = fingerprint(&request)?;
+        let digest = match &snapshot {
+            Some(snapshot) => fingerprint(&(&request, snapshot))?,
+            None => fingerprint(&request)?,
+        };
         let policy = enrollment
             .profiles
             .get(&request.profile_id)
@@ -235,12 +239,32 @@ impl Runtime {
             Backend::Fake(_) => 0,
         };
         let max = policy.expect("admitted lease policy").lease.maximum_seconds;
-        let ready_ms = match self.start_vm_with_deadline(
-            id,
-            profile.clone(),
-            expires_at_us,
-            Some((lease_seconds, max)),
-        ) {
+        let started = match (snapshot, &self.backend) {
+            (Some(snapshot), Backend::Node(node)) => node
+                .call(NodeRequest::RestoreDisk {
+                    id,
+                    snapshot: snapshot.snapshot_id,
+                    hosted: Some(crate::backup::HostedSource {
+                        account_id: enrollment.account_id.clone(),
+                        sandbox_id: snapshot.sandbox_id,
+                    }),
+                    lease: Some((lease_seconds, max)),
+                    profile: Box::new(profile.clone()),
+                    register_by_us: node.create_deadline_us(),
+                    expires_at_us: node.bounded_restore_deadline_us(
+                        deadline.saturating_duration_since(Instant::now()),
+                    ),
+                })
+                .map_err(RuntimeError::from),
+            (Some(_), Backend::Fake(_)) => Err(RuntimeError::Backup(pp_api::BackupError::Disabled)),
+            (None, _) => self.start_vm_with_deadline(
+                id,
+                profile.clone(),
+                expires_at_us,
+                Some((lease_seconds, max)),
+            ),
+        };
+        let ready_ms = match started {
             Ok(NodeReply::HostedReady { ready_at_ms }) if Instant::now() < deadline => ready_at_ms,
             _ => {
                 self.backend.delete(id)?;
@@ -348,15 +372,32 @@ impl Runtime {
         match self.backend.call(NodeRequest::HostedLeaseStatus { id })? {
             NodeReply::LeaseStatus(LeaseStatus::Live) => Ok(()),
             NodeReply::LeaseStatus(LeaseStatus::Retired { expired: true, .. }) => {
+                self.capture_on_hosted_stop(id);
                 Ok(self.store()?.finish_hosted_expiry(id)?)
             }
-            NodeReply::LeaseStatus(LeaseStatus::Retired { .. } | LeaseStatus::Missing) => {
+            NodeReply::LeaseStatus(LeaseStatus::Retired { .. }) => {
+                self.capture_on_hosted_stop(id);
+                Ok(self.store()?.mark_sandbox_dead(id)?)
+            }
+            NodeReply::LeaseStatus(LeaseStatus::Missing) => {
                 match self.store()?.mark_sandbox_dead(id) {
                     Ok(()) | Err(StoreError::SandboxMissing(_)) => Ok(()),
                     Err(error) => Err(error.into()),
                 }
             }
             _ => Err(VmmError::Driver("unexpected hosted lease status".into()).into()),
+        }
+    }
+
+    fn capture_on_hosted_stop(&self, id: Uuid) {
+        let policy = self.backup_policy();
+        if policy.hosted
+            && policy.on_stop
+            && let Ok(Some((sandbox, false))) =
+                self.read_store().and_then(|store| Ok(store.sandbox(id)?))
+            && sandbox.state != SandboxState::Dead
+        {
+            self.capture_on_transition(&sandbox);
         }
     }
 
@@ -598,6 +639,7 @@ impl Runtime {
         }
         drop(store);
         if record.sandbox.state != wire::SandboxState::Deleted {
+            self.capture_on_hosted_stop(id);
             self.backend.delete(id)?;
         }
         let outcome = wire::DeleteOutcome::Absent {

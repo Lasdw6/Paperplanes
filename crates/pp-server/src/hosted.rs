@@ -77,6 +77,10 @@ fn management_router(state: HostedState) -> Router {
     Router::new()
         .route("/hosted/v1/sandboxes", post(create).patch(patch))
         .route("/hosted/v1/create-status", post(status))
+        .route("/hosted/v1/snapshots/capture", post(capture_snapshot))
+        .route("/hosted/v1/snapshots/list", post(list_snapshots))
+        .route("/hosted/v1/snapshots/get", post(get_snapshot))
+        .route("/hosted/v1/snapshots/restore", post(restore_snapshot))
         .route("/hosted/v1/sandboxes/get", post(get_sandbox))
         .route("/hosted/v1/sandboxes/list", post(list))
         .route("/hosted/v1/sandboxes/delete", post(delete))
@@ -207,7 +211,31 @@ async fn create(
     headers: HeaderMap,
     input: Payload<wire::Create>,
 ) -> HostedResponse<wire::CreateOutcome> {
-    let mut request = payload(&state.lifecycle, &headers, input)?;
+    let request = payload(&state.lifecycle, &headers, input)?;
+    admit_create(state, request, None).await
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RestoreSnapshot {
+    create: wire::Create,
+    source: crate::runtime::backup::SnapshotSource,
+}
+
+async fn restore_snapshot(
+    State(state): State<HostedState>,
+    headers: HeaderMap,
+    input: Payload<RestoreSnapshot>,
+) -> HostedResponse<wire::CreateOutcome> {
+    let request = payload(&state.lifecycle, &headers, input)?;
+    admit_create(state, request.create, Some(request.source)).await
+}
+
+async fn admit_create(
+    state: HostedState,
+    mut request: wire::Create,
+    snapshot: Option<crate::runtime::backup::SnapshotSource>,
+) -> HostedResponse<wire::CreateOutcome> {
     if !valid_attempt(&request.attempt)
         || !identifier(&request.profile_id)
         || !identifier(&request.profile_revision)
@@ -221,6 +249,16 @@ async fn create(
         return Err(HostedFailure::denied());
     }
     let deadline = cap_budget(&mut request.budget)?;
+    if snapshot.is_some() {
+        return Ok(Json(
+            state
+                .app
+                .backup(move |runtime| {
+                    runtime.hosted_create(&state.enrollment, request, snapshot, deadline)
+                })
+                .await?,
+        ));
+    }
     // The short guard caps local queuing. The caller's bounded operation deadline
     // includes that time and remains authoritative for actual provisioning.
     let permit = state
@@ -234,8 +272,95 @@ async fn create(
             .app
             .run(move |runtime| {
                 let _permit = permit;
-                runtime.hosted_create(&state.enrollment, request, deadline)
+                runtime.hosted_create(&state.enrollment, request, None, deadline)
             })
+            .await?,
+    ))
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SnapshotQuery {
+    account_id: String,
+    host_id: String,
+    sandbox_id: uuid::Uuid,
+    snapshot_id: Option<uuid::Uuid>,
+    cursor: Option<String>,
+}
+
+impl SnapshotQuery {
+    fn authorized_source(
+        &self,
+        state: &HostedState,
+    ) -> Result<crate::backup::HostedSource, HostedFailure> {
+        if !state.enrollment.owns(&self.account_id, &self.host_id) {
+            return Err(HostedFailure::denied());
+        }
+        Ok(crate::backup::HostedSource {
+            account_id: state.enrollment.account_id.clone(),
+            sandbox_id: self.sandbox_id,
+        })
+    }
+}
+
+async fn capture_snapshot(
+    State(state): State<HostedState>,
+    headers: HeaderMap,
+    input: Payload<SnapshotQuery>,
+) -> HostedResponse<pp_api::StateSnapshot> {
+    let request = payload(&state.lifecycle, &headers, input)?;
+    let source = request.authorized_source(&state)?;
+    if request.snapshot_id.is_some() || request.cursor.is_some() {
+        return Err(HostedFailure::invalid());
+    }
+    Ok(Json(
+        state
+            .app
+            .backup(move |runtime| {
+                runtime.capture_scoped(source.sandbox_id, Some(source.account_id))
+            })
+            .await?,
+    ))
+}
+
+async fn list_snapshots(
+    State(state): State<HostedState>,
+    headers: HeaderMap,
+    input: Payload<SnapshotQuery>,
+) -> HostedResponse<pp_api::StateSnapshots> {
+    let request = payload(&state.lifecycle, &headers, input)?;
+    let source = request.authorized_source(&state)?;
+    if request.snapshot_id.is_some()
+        || request
+            .cursor
+            .as_ref()
+            .is_some_and(|cursor| cursor.is_empty() || cursor.len() > 4096)
+    {
+        return Err(HostedFailure::invalid());
+    }
+    Ok(Json(
+        state
+            .app
+            .backup(move |runtime| runtime.list_scoped_snapshots(request.cursor, Some(source)))
+            .await?,
+    ))
+}
+
+async fn get_snapshot(
+    State(state): State<HostedState>,
+    headers: HeaderMap,
+    input: Payload<SnapshotQuery>,
+) -> HostedResponse<pp_api::StateSnapshot> {
+    let request = payload(&state.lifecycle, &headers, input)?;
+    let source = request.authorized_source(&state)?;
+    let id = request
+        .snapshot_id
+        .filter(|_| request.cursor.is_none())
+        .ok_or_else(HostedFailure::invalid)?;
+    Ok(Json(
+        state
+            .app
+            .backup(move |runtime| runtime.get_scoped_snapshot(id, Some(source)))
             .await?,
     ))
 }

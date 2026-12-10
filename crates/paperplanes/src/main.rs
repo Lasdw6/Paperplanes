@@ -66,7 +66,7 @@ enum Command {
     },
     /// Preview or apply retention and garbage collection for an offline backup prefix.
     BackupGc {
-        #[arg(long, env = "PP_BACKUP_RETENTION_DAYS", default_value = "30")]
+        #[arg(long, env = "PP_BACKUP_RETENTION_DAYS", default_value = "7")]
         retain_days: NonZeroU16,
         /// Apply deletions after stopping exports and restores on every node using the prefix.
         #[arg(long)]

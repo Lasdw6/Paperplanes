@@ -71,6 +71,10 @@ pub(crate) enum NodeRequest {
     RestoreDisk {
         id: Uuid,
         snapshot: Uuid,
+        #[serde(default)]
+        hosted: Option<backup::HostedSource>,
+        #[serde(default)]
+        lease: Option<(u32, u32)>,
         profile: Box<Profile>,
         register_by_us: u64,
         expires_at_us: u64,
@@ -221,7 +225,11 @@ impl NodeClient {
     }
 
     pub(crate) fn restore_deadline_us(&self) -> u64 {
-        create_clock_us() + RESTORE_WINDOW.as_micros() as u64
+        self.bounded_restore_deadline_us(RESTORE_WINDOW)
+    }
+
+    pub(crate) fn bounded_restore_deadline_us(&self, remaining: Duration) -> u64 {
+        create_clock_us() + remaining.min(RESTORE_WINDOW).as_micros() as u64
     }
 
     pub(crate) fn bounded_create_deadline_us(&self, remaining: Duration) -> u64 {
@@ -638,16 +646,35 @@ async fn handle_node(
             NodeRequest::RestoreDisk {
                 id,
                 snapshot,
+                hosted,
+                lease,
                 profile,
                 ..
             } => match state.backup {
-                Some(backup) => match backup.restore(vmm, id, snapshot, *profile, check) {
-                    Ok(()) => NodeReply::Ok,
-                    Err(backup::RestoreError::Driver(error)) => reply_for(Err(error)),
-                    Err(backup::RestoreError::Backup(error)) => {
-                        NodeReply::Backup(backup::Reply::Error(error))
+                Some(backup) => {
+                    match backup.restore(vmm, id, snapshot, hosted.as_ref(), *profile, check) {
+                        Ok(()) => match lease {
+                            Some((seconds, maximum_seconds)) => {
+                                let result = (|| {
+                                    check.check()?;
+                                    let ready_at_ms =
+                                        vmm.install_hosted_lease(id, seconds, maximum_seconds)?;
+                                    check.check()?;
+                                    Ok(NodeReply::HostedReady { ready_at_ms })
+                                })();
+                                if result.is_err() {
+                                    let _ = vmm.delete(id);
+                                }
+                                reply_for(result)
+                            }
+                            None => NodeReply::Ok,
+                        },
+                        Err(backup::RestoreError::Driver(error)) => reply_for(Err(error)),
+                        Err(backup::RestoreError::Backup(error)) => {
+                            NodeReply::Backup(backup::Reply::Error(error))
+                        }
                     }
-                },
+                }
                 None => NodeReply::Backup(backup::Reply::Error(BackupError::Disabled)),
             },
             request => {
