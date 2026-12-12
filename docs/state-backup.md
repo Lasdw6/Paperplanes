@@ -28,7 +28,9 @@ source host to make inventory and retention easier to manage.
 | <code>PP_BACKUP_ENDPOINT</code> | Optional S3-compatible endpoint. Custom endpoints use path-style requests. Use HTTPS across networks. |
 | <code>PP_BACKUP_SSE</code> | Defaults to <code>aes256</code>, which requests SSE-S3 on every PUT. Use <code>bucket</code> if the provider implements encryption as a bucket property. Verify that bucket's encryption before using this mode. |
 | <code>PP_BACKUP_KMS_KEY</code> | Optional KMS key ID or ARN. Writes request SSE-KMS and specify this key. Requires a provider that supports SSE-KMS. |
-| <code>PP_BACKUP_MIB_PER_SECOND</code> | Transfer target in MiB/s. Defaults to 16. The node applies a lower ceiling when the disk budget requires it. |
+| <code>PP_BACKUP_MIB_PER_SECOND</code> | Export target in MiB/s. Defaults to 16. The node applies a lower ceiling when the disk budget requires it. |
+| <code>PP_BACKUP_RESTORE_MIB_PER_SECOND</code> | Restore target in MiB/s. Defaults to 64. The node caps this at one quarter of its sustained disk budget, including lower configured physical limits. |
+| <code>PP_BACKUP_FULL_VERIFY_SECONDS</code> | Age of a sandbox's last full scan at which its next export scans the disk again. Defaults to 3600 seconds. Zero makes every export a full scan. |
 | <code>PP_BACKUP_INTERVAL_SECONDS</code> | Minimum interval between scheduled attempts for each sandbox. Defaults to 300 seconds. Zero disables scheduling. The scheduler checks every five seconds and services one eligible sandbox per check. |
 | <code>PP_BACKUP_COORDINATION_STALE_SECONDS</code> | Positive age in seconds at which a transfer or GC registration degrades backup health. Defaults to 21600 (six hours), three times the two-hour export I/O deadline, allowing headroom for slow storage and maintenance. |
 | <code>PP_BACKUP_ON_PAUSE</code> | Defaults to true on sandboxes with a supported pause operation. |
@@ -107,21 +109,39 @@ through completion and check the sandbox inventory if a response is lost.
   their own backup.
 - Sparse or zero regions are represented as holes. Nonzero chunks are
   addressed by SHA-256 and shared across snapshots in the same prefix.
-  Repeated exports still scan allocated disk regions and check object
-  existence. The runtime writes an immutable manifest after all chunk
-  writes complete. A replacement host verifies each chunk's length and
-  SHA-256 before passing the staged disk to Firecracker.
+  On reflink XFS, the node compares the new capture's extent map with the
+  retained capture for the last committed manifest. It reuses a chunk hash
+  only when the two files have holes or share the same physical blocks at
+  every corresponding offset in the chunk. Changed or uncertain ranges
+  are read and hashed in 4 MiB chunks. This uses Firecracker's existing
+  file-backed disk capture and covers in-place writes and hole changes
+  without relying on guest instrumentation or file timestamps.
+- The node keeps at most 64 private captures totaling up to 64 GiB of
+  logical disk size. They use space on the sandbox volume while their
+  blocks are retained. Captures expire after an hour without reuse and
+  are lost on restart. The next export uses a full scan when the previous
+  capture or manifest is unavailable, the layout changed, or filesystem
+  mappings cannot be compared. The node also rereads and rehashes the
+  disk periodically. If that scan disagrees with a hash the extent
+  comparison would have reused, the node publishes the scanned result,
+  degrades backup health, and disables reuse until restart. [Linux FIEMAP interface](https://docs.kernel.org/filesystems/fiemap.html)
+- The runtime publishes an immutable manifest after all required chunk
+  writes complete. It checks the previous manifest while its transfer
+  registration protects referenced chunks from Paperplanes garbage
+  collection. A replacement host verifies each chunk's length and SHA-256
+  before passing the staged disk to Firecracker.
 - The manifest carries the source catalog row and guest profile reference.
   This is sufficient to discover and recover a sandbox from an empty
   SQLite database. Host configuration, token files, hosted leases, and
   idempotency history require separate recovery provisioning.
-- One transfer per node limits competing disk and network work. Backup I/O
-  is paced to at most one sixteenth of the configured sustained disk
-  ceiling, including lower physical limits. It uses idle Linux I/O
-  priority where supported and spends none of the launch burst-credit
-  pool. Pace limits apply over time with individual network transfers of
-  up to 4 MiB. Restore downloads and verifies bounded chunks and flushes
-  writes as it goes. Cold boot then uses the normal sandbox I/O policy.
+- One export or restore at a time per node limits competing disk and network
+  work. Exports are paced to at most one sixteenth of the configured sustained
+  disk ceiling, including lower physical limits. Restore uses its own
+  aggregate rate for download starts and disk writes, with up to four 4 MiB
+  downloads in flight and one disk writer. Both operations use idle Linux
+  I/O priority where supported and spend no launch burst credits. Throughput
+  may be lower than the target due to object-store latency or disk flushes.
+  Cold boot then uses the normal sandbox I/O policy.
 - Automatic exports are best effort. Pause and deletion proceed if
   capture fails or a transfer is already active. A scheduled attempt
   defers while the worker is busy. Watch <code>recovery.backup</code> and
@@ -130,6 +150,19 @@ through completion and check the sandbox inventory if a response is lost.
   runtime availability. Pending and failed exports are local and
   temporary. The age of the last committed snapshot determines the
   recoverable point.
+
+### Restore and object-store outages
+
+The node verifies the complete writable disk before boot. A missing or
+corrupt chunk fails the restore and the node discards the staged disk. After
+boot, the sandbox can continue through an object-store outage.
+
+Booting before the disk is local would require a block backend that can
+serve verified reads while preserving concurrent guest writes during
+backfill. It would also need to keep chunks protected from garbage
+collection and define bounded retries and guest-visible I/O failures for
+outages after boot. The current Firecracker file-backed drive and restore
+API provide a verified local disk at publication time.
 
 ## Retention
 
