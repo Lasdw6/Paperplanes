@@ -69,9 +69,11 @@ mod linux {
     pub(in super::super) fn supported(file: &File) -> bool {
         let fd = file.as_raw_fd();
         let mut stat = MaybeUninit::<libc::statfs>::uninit();
-        if unsafe { libc::fstatfs(fd, stat.as_mut_ptr()) } != 0
-            || unsafe { stat.assume_init() }.f_type != libc::XFS_SUPER_MAGIC
-        {
+        if unsafe { libc::fstatfs(fd, stat.as_mut_ptr()) } != 0 {
+            return false;
+        }
+        // glibc and musl use different signedness for f_type.
+        if i128::from(unsafe { stat.assume_init() }.f_type) != i128::from(libc::XFS_SUPER_MAGIC) {
             return false;
         }
         let mut attr = MaybeUninit::<FsXattr>::zeroed();
