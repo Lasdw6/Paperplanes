@@ -140,6 +140,16 @@ def digest(path):
         return hashlib.file_digest(file, "sha256").hexdigest()
 
 
+def version_key(release):
+    version = re.fullmatch(r"v([0-9]+)\.([0-9]+)\.([0-9]+)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?", release)
+    if not version:
+        raise ValueError("Use a versioned runtime release for the upgrade rehearsal")
+    prerelease = version[4]
+    labels = tuple((0, int(label)) if label.isdigit() else (1, label)
+                   for label in prerelease.split(".")) if prerelease else ()
+    return tuple(map(int, version.groups()[:3])), prerelease is None, labels
+
+
 def upgrade(config, context):
     installer = Path(config["installer"])
     artifacts = Path(config["artifacts"])
@@ -150,7 +160,7 @@ def upgrade(config, context):
     before_version = release_file.read_text().strip()
     before_sha = digest(installed)
     active = context["active_sandboxes"]
-    if (not active or before_version == release or not re.fullmatch(r"v[0-9][0-9A-Za-z.-]*", release)
+    if (not active or version_key(release) <= version_key(before_version)
             or not installer.is_absolute() or not artifacts.is_absolute()
             or digest(installer) != config["installer_sha256"] or digest(artifacts / "SHA256SUMS") != checksums):
         raise ValueError("Upgrade needs active work and an independently verified successor installer and artifacts")

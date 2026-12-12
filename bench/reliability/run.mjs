@@ -155,14 +155,14 @@ async function host(args, timeout = 15_000) {
   return JSON.parse(result.stdout);
 }
 
-async function snapshot(check = false) {
+async function snapshot(check = false, timeout) {
   const requested = performance.now();
   let result;
   let received;
   let receivedUnix;
   pendingHostSamples++;
   try {
-    result = await host(check ? ['sample', '--check'] : ['sample']);
+    result = await host(check ? ['sample', '--check'] : ['sample'], timeout);
     received = performance.now();
     receivedUnix = Date.now();
     appendFileSync(join(options.out, 'host.jsonl'), JSON.stringify({
@@ -246,14 +246,16 @@ async function sampleContinuously() {
     try {
       await snapshot();
     } catch (error) {
-      const retry = !activeFault && !stopped && !options.local && error.code === 255;
+      const remaining = Math.floor(sampleMs - (performance.now() - at));
+      const retry = remaining > 0 && !activeFault && !stopped && !options.local && error.code === 255;
       let failure = { operation: 'host-sample', outcome: 'failed', duration_ms: performance.now() - at,
         error: commandFailure(error) };
       if (retry) {
         const retryAt = performance.now();
         try {
-          await snapshot();
-          failure.outcome = 'retried';
+          await snapshot(false, remaining);
+          if (performance.now() - at < sampleMs) failure.outcome = 'retried';
+          record(failure, at);
         } catch (retryError) {
           record({ ...failure, outcome: 'retry-failed' }, at);
           failure = { ...failure, error: commandFailure(retryError), duration_ms: performance.now() - retryAt };
@@ -262,7 +264,6 @@ async function sampleContinuously() {
       } else {
         record(failure, at);
       }
-      if (failure.outcome === 'retried') record(failure, at);
     }
     if (!stopped) await sleep(sampleMs);
   }

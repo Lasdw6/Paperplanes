@@ -136,6 +136,10 @@ class WindowHookTest(unittest.TestCase):
         self.assertGreaterEqual(result["active_to_ms"], result["independent_probe"]["finished_ms"])
         self.assertFalse(hooks.runner_partition(config, {**context, "markers": []})["applied"])
 
+    def test_successor_version_ordering(self):
+        versions = ["v0.1.0-alpha.9", "v0.1.0-alpha.10", "v0.1.0", "v0.1.1-alpha.1"]
+        self.assertEqual(sorted(reversed(versions), key=hooks.version_key), versions)
+
 
 class FilesystemFaultTest(unittest.TestCase):
     def test_root_fills_ext4_reserve_before_confirming_single_block_enospc(self):

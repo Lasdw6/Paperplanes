@@ -217,6 +217,16 @@ test('full state can commit from allocated WAL pages or fail safely', () => {
   assert.equal(storageAdmissions('full-state', [{ outcome: 'failed' }]).ok, false);
 });
 
+test('sandbox disk faults need a typed disk rejection and zero admitted creates', () => {
+  const disk = { outcome: 'capacity', error: { details: { scope: 'host', resource: 'disk' } } };
+  const cpu = { outcome: 'capacity', error: { details: { scope: 'host', resource: 'vCPU' } } };
+  for (const scenario of ['near-full-sandboxes', 'full-sandboxes']) {
+    assert.equal(storageAdmissions(scenario, [cpu]).ok, false);
+    assert.equal(storageAdmissions(scenario, [disk, { outcome: 'ok' }]).ok, false);
+    assert.equal(storageAdmissions(scenario, [disk, cpu]).ok, true);
+  }
+});
+
 test('SQLite admission fails closed during a verified mount outage', () => {
   const rejected = { outcome: 'failed', status: 503, error: { code: 'storage_unavailable' } };
   const disconnected = { outcome: 'failed' };
