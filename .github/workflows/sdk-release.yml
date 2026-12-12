@@ -1,0 +1,85 @@
+name: SDK release
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/sdk-release.yml'
+      - 'packages/sdk/**'
+      - 'LICENSE'
+  push:
+    branches: [main]
+    tags: ['sdk-v*']
+    paths:
+      - '.github/workflows/sdk-release.yml'
+      - 'packages/sdk/**'
+      - 'LICENSE'
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24.23.0
+      - name: Match the package version to the SDK tag
+        if: github.ref_type == 'tag'
+        run: |
+          version=$(node -p 'require("./packages/sdk/package.json").version')
+          test "$GITHUB_REF_NAME" = "sdk-v$version"
+      - name: Pack and install the npm tarball
+        run: |
+          mkdir -p dist
+          (cd packages/sdk && npm ci --ignore-scripts && npm pack --pack-destination ../../dist)
+          tarballs=("$PWD"/dist/*.tgz)
+          npm publish "${tarballs[0]}" --dry-run --ignore-scripts
+          cd "$(mktemp -d)"
+          npm install --ignore-scripts "${tarballs[0]}" @computesdk/provider@2.1.34 computesdk@4.1.28
+          node --input-type=module -e '
+            import { PaperplanesClient } from "@paperplanes/sdk";
+            const client = new PaperplanesClient({
+              baseUrl: "https://api.paperplanes.sh/v1",
+              apiKey: "pp_live_ci.fixture.example",
+              runtimeOrigins: { "https://sandboxes.example.com": {} },
+            });
+            try {
+              await client.prepareCreate({
+                profile_id: "agent",
+                access: { operations: ["exec", "files:read", "files:write"] },
+              });
+            } finally {
+              await client.close();
+            }
+            await import("@paperplanes/sdk/computesdk");
+          '
+      - uses: actions/upload-artifact@v4
+        with:
+          name: npm-sdk-tarball
+          path: dist/*.tgz
+          if-no-files-found: error
+
+  publish-npm:
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: package
+    runs-on: ubuntu-latest
+    environment: npm
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24.23.0
+          registry-url: 'https://registry.npmjs.org'
+      - uses: actions/download-artifact@v4
+        with:
+          name: npm-sdk-tarball
+          path: dist
+      - name: Publish the tested tarball with provenance
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: npm publish dist/*.tgz --provenance --access public --ignore-scripts

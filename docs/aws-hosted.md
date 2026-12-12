@@ -132,11 +132,14 @@ Public mode also needs two `existing_network.public_subnet_ids`.
 
 Download the runtime checksum file and the Pilot archive. Verify both GitHub
 attestations against the release workflows and tags. Record the digests and the
-full runtime commit in the manifest.
+full runtime commit in the manifest. Use the separate installer commit below
+with this release pair. It supports the checksum pin used by the Terraform
+bootstrap.
 
 ~~~bash
-runtime_tag='REPLACE_WITH_HOSTED_RUNTIME_TAG'
-pilot_tag='REPLACE_WITH_HOSTED_PILOT_TAG'
+runtime_tag='v0.1.0-alpha.11'
+pilot_tag='v0.1.0-alpha.3'
+installer_commit='bdb5d5a399aaeefcf7b84c2d117142dc5536a4ef'
 downloads=$(mktemp -d)
 r=Lasdw6/Paperplanes
 p=Lasdw6/paperplanes-pilot
@@ -149,7 +152,10 @@ gh attestation verify "$downloads/pilot-linux-x86_64.tar.gz" -R "$p" \
 sha256sum "$downloads/SHA256SUMS" "$downloads/pilot-linux-x86_64.tar.gz"
 git fetch origin tag "$runtime_tag"
 git rev-parse "$runtime_tag^{commit}"
+git fetch origin "$installer_commit"
 ~~~
+
+Set `runtime.installer_commit` to the value of `installer_commit`.
 
 Seed the exact S3 state key with your customer setup identity before you
 switch to scoped Pilot credentials. The conditional write creates a zero-byte
@@ -243,7 +249,11 @@ ssh "${ssh_options[@]}" "ubuntu@$instance"
 ~~~
 
 Run the corresponding command on the host. Replace `VERIFIED_SHA256` with
-the digest obtained independently of the console ZIP.
+the digest obtained independently of the console ZIP. First follow
+[Pilot's host authority key procedure][Pilot host authority key] in a root
+shell on the EC2 instance. Keep the private key at
+`/root/pilot-host-authority.der`, and have the enrollment operator pin the
+printed public key to this account and host before running enrollment.
 
 ~~~bash
 cd ~/paperplanes-enrollment
@@ -261,6 +271,7 @@ Pilot connected and the runtime ready. To use delegated deletes, follow the [Pil
 explicitly grant the operation and register an approval passkey.
 
 [Pilot hosted enrollment contract]: https://github.com/Lasdw6/paperplanes-pilot/blob/main/docs/hosted-enrollment.md
+[Pilot host authority key]: https://github.com/Lasdw6/paperplanes-pilot/blob/main/docs/hosted-enrollment.md#provision-the-host-authority-key
 [Pilot policy and approval guide]: https://github.com/Lasdw6/paperplanes-pilot/blob/main/docs/install.md#3-enroll-a-passkey-while-pilot-runs
 
 ## 5. Create your first sandbox

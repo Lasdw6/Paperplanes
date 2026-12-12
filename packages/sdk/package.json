@@ -3,6 +3,8 @@
   "version": "0.1.0",
   "description": "Node.js SDK for the Paperplanes hosted sandbox API",
   "license": "Apache-2.0",
+  "homepage": "https://github.com/Lasdw6/Paperplanes/tree/main/packages/sdk#readme",
+  "bugs": { "url": "https://github.com/Lasdw6/Paperplanes/issues" },
   "type": "module",
   "repository": {
     "type": "git",
@@ -14,7 +16,7 @@
     "./computesdk": { "types": "./dist/computesdk.d.ts", "default": "./dist/computesdk.js" }
   },
   "files": ["dist"],
-  "publishConfig": { "access": "public" },
+  "publishConfig": { "access": "public", "registry": "https://registry.npmjs.org" },
   "engines": { "node": ">=22.19.0" },
   "scripts": {
     "build": "tsc",

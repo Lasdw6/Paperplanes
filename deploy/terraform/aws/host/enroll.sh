@@ -2,6 +2,19 @@
 set -euo pipefail
 umask 077
 
+setup_pilot() {
+    local credentials=$1 stage=$2 trust=$3 digest=$4 authority_key=$5
+    local -a authority_args=()
+    if [[ -n "$authority_key" ]]; then
+        authority_args=(--hosted-authority-key "$authority_key")
+    fi
+    cat "$credentials/operate" "$credentials/admin" | pilot setup \
+        --bundle "$stage/pilot.zip" --hosted-enrollment "$trust" \
+        --hosted-enrollment-sha256 "$digest" "${authority_args[@]}" --tokens-stdin --read-only
+}
+
+[[ "${BASH_SOURCE[0]}" == "$0" ]] || return 0
+
 if [[ $EUID != 0 || ( $# != 3 && $# != 5 ) ]]; then
     echo "Usage: sudo paperplanes-enroll PILOT_ZIP TRUST_JSON VERIFIED_SHA256 [TLS_FULLCHAIN TLS_KEY]" >&2
     exit 2
@@ -9,6 +22,15 @@ fi
 config=/etc/paperplanes-bootstrap.json
 credentials=/var/lib/paperplanes-bootstrap
 [[ -f "$credentials/ready" ]] || { echo "Wait for cloud-init to finish successfully." >&2; exit 1; }
+authority_key=
+# The fleet helper already injects its own per-host key through its Pilot wrapper.
+if [[ -z "${PPR_FLEET_HOST_KEY:-}" ]]; then
+    authority_key=/root/pilot-host-authority.der
+    [[ -s "$authority_key" ]] || {
+        echo "Provision the hosted Pilot authority key at $authority_key before enrollment." >&2
+        exit 1
+    }
+fi
 exec 9>"$credentials/enroll.lock"
 flock -n 9
 
@@ -142,9 +164,7 @@ systemctl daemon-reload
 systemctl restart paperplanes-server
 curl -fsS --retry 10 --retry-connrefused http://127.0.0.1:8080/healthz >/dev/null
 
-cat "$credentials/operate" "$credentials/admin" | pilot setup \
-    --bundle "$stage/pilot.zip" --hosted-enrollment "$trust" \
-    --hosted-enrollment-sha256 "$3" --tokens-stdin --read-only
+setup_pilot "$credentials" "$stage" "$trust" "$3" "$authority_key"
 systemctl enable --now nginx
 systemctl reload nginx
 pilot status
