@@ -2,6 +2,13 @@ import { readFileSync } from 'node:fs';
 
 const terminalCauses = new Set(['spot-reclaim', 'backstop-termination', 'host-terminated', 'host-stopped']);
 const noticeStatuses = new Set(['observed', 'not-observed', 'unknown']);
+export const platformReturnTimeoutMs = 30 * 60_000;
+
+export function rebootTiming(resetAt, platformAt, recoveryMs = null) {
+  const platform_ms = Number.isSafeInteger(platformAt) && platformAt >= resetAt ? platformAt - resetAt : null;
+  return { reset_unix_ms: resetAt, platform_return_unix_ms: platform_ms === null ? null : platformAt,
+    platform_ms, end_to_end_ms: platform_ms === null || recoveryMs === null ? null : platform_ms + recoveryMs };
+}
 
 export function readHostState(path, { runId, startedUnixMs, lastHostReceived, now }) {
   let source;
@@ -34,7 +41,7 @@ export function rebootInterruption(fault, runStartedUnixMs) {
   if (!fault.firstNewBoot || !['reboot', 'crash-host'].includes(fault.name)) return;
   const observed = fault.firstNewBoot.received_unix_ms;
   const start = fault.injection?.reset_scheduled_unix_ms ?? fault.lastOldBootUnixMs ?? fault.start;
-  const end = Math.max(observed, fault.injection?.host_ready_unix_ms ?? observed);
+  const end = fault.reboot_timing?.platform_return_unix_ms ?? observed;
   const started = Math.max(fault.start, Math.min(start, observed));
   return { cause: fault.name, terminal: false, started_unix_ms: started, recovered_unix_ms: end,
     elapsed_start_ms: started - runStartedUnixMs, elapsed_end_ms: end - runStartedUnixMs,

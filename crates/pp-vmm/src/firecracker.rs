@@ -438,6 +438,9 @@ impl Firecracker {
             let admission_wait = Instant::now();
             let machines = self.machines()?;
             let waited = admission_wait.elapsed();
+            if !internal {
+                check_spot_drain()?;
+            }
             if machines.contains_key(&id) || machines.values().any(|vm| vm.record.id == id) {
                 return Err(VmmError::AlreadyExists(id));
             }
@@ -634,6 +637,12 @@ impl Firecracker {
         let disk = available_disk_mib(&self.jails, self.limits.disk_reserve_mib, reserved)
             .map_err(driver_error)?;
         check_capacity("disk", disk, reserved, requested)
+    }
+
+    fn check_warm_admission(&self) -> Result<(), VmmError> {
+        check_spot_drain()?;
+        let free = available_disk_mib(&self.jails, 0, 0).map_err(driver_error)?;
+        check_capacity("disk", free, 0, self.limits.disk_reserve_mib)
     }
 
     fn check_warm_headroom(&self, config: &MachineConfig) -> Result<(), VmmError> {
@@ -1126,6 +1135,7 @@ impl Vmm for Firecracker {
         check: CreateCheck<'_>,
     ) -> Result<(), VmmError> {
         config.resources.validate_vcpu()?;
+        check_spot_drain()?;
         self.warm.launch(self, id, profile, warmup, config, check)
     }
 
@@ -2298,6 +2308,20 @@ impl Drop for Process {
     fn drop(&mut self) {
         self.unwatch();
     }
+}
+
+fn check_spot_drain() -> Result<(), VmmError> {
+    if Path::new("/run/paperplanes-spot-draining")
+        .try_exists()
+        .map_err(driver_error)?
+    {
+        return Err(VmmError::HostCapacity {
+            resource: "spot interruption",
+            limit: 0,
+            current: 0,
+        });
+    }
+    Ok(())
 }
 
 fn lock_for_create<'a, T>(

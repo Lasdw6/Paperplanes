@@ -49,7 +49,9 @@ impl ProfileSlot {
             .as_ref()
             .is_some_and(|current| Arc::ptr_eq(current, base))
         {
-            if let Some(machine) = cache.adopt(id, &vmm.machines, check)? {
+            if let Some(machine) =
+                cache.adopt(id, &vmm.machines, check, || vmm.check_warm_admission())?
+            {
                 return Ok(Some(machine));
             }
             if !cache.refilling {
@@ -97,6 +99,7 @@ impl ProfileCache {
         id: Uuid,
         machines: &Mutex<HashMap<Uuid, Arc<Machine>>>,
         check: CreateCheck<'_>,
+        check_admission: impl Fn() -> Result<(), VmmError>,
     ) -> Result<Option<Arc<Machine>>, VmmError> {
         while let Some(pooled) = self.pool.last().copied() {
             let mut machines = machines.lock().map_err(lock_error)?;
@@ -104,17 +107,21 @@ impl ProfileCache {
             if machines.contains_key(&id) || machines.values().any(|vm| vm.record.id == id) {
                 return Err(VmmError::AlreadyExists(id));
             }
-            self.pool.pop();
             if let Some(machine) = machines.get(&pooled)
                 && machine.internal.load(Ordering::Acquire)
                 && !machine.removing.load(Ordering::Acquire)
                 && !machine.process_exited().map_err(driver_error)?
             {
+                // The prepared VM already holds its disk commitment. A new
+                // customer still needs the configured physical free-space floor.
+                check_admission()?;
+                self.pool.pop();
                 let machine = machines.remove(&pooled).expect("pool entry is present");
                 machine.internal.store(false, Ordering::Release);
                 machines.insert(id, Arc::clone(&machine));
                 return Ok(Some(machine));
             }
+            self.pool.pop();
         }
         Ok(None)
     }
@@ -224,7 +231,7 @@ impl WarmStarts {
         cache.last_launch_or_eviction = Some(Instant::now());
         let base = self.base(vmm, id, &config, &mut cache, prefetch_node(warmup), check)?;
         check.check()?;
-        let adopted = cache.adopt(id, &vmm.machines, check)?;
+        let adopted = cache.adopt(id, &vmm.machines, check, || vmm.check_warm_admission())?;
         drop(cache);
         drop(lookup);
 
@@ -269,7 +276,7 @@ impl WarmStarts {
                 .as_ref()
                 .is_some_and(|current| Arc::ptr_eq(current, &base))
             {
-                cache.adopt(id, &vmm.machines, check)?
+                cache.adopt(id, &vmm.machines, check, || vmm.check_warm_admission())?
             } else {
                 None
             }
@@ -1163,7 +1170,7 @@ mod tests {
         }
         assert!(
             cache
-                .adopt(requested, &machines, CreateCheck::default())
+                .adopt(requested, &machines, CreateCheck::default(), || Ok(()))
                 .unwrap()
                 .is_none()
         );
@@ -1188,8 +1195,14 @@ mod tests {
         let expiry = create_clock_us() + 100_000;
         let guard = machines.lock().unwrap();
         thread::scope(|scope| {
-            let adoption = scope
-                .spawn(|| cache.adopt(requested, &machines, CreateCheck::new(&cancelled, expiry)));
+            let adoption = scope.spawn(|| {
+                cache.adopt(
+                    requested,
+                    &machines,
+                    CreateCheck::new(&cancelled, expiry),
+                    || Ok(()),
+                )
+            });
             while create_clock_us() < expiry {
                 thread::sleep(Duration::from_millis(1));
             }
@@ -1202,7 +1215,7 @@ mod tests {
 
         assert!(
             cache
-                .adopt(requested, &machines, CreateCheck::default())
+                .adopt(requested, &machines, CreateCheck::default(), || Ok(()))
                 .unwrap()
                 .is_some()
         );
@@ -1212,5 +1225,38 @@ mod tests {
         assert!(!machines.contains_key(&pooled));
         assert!(Arc::ptr_eq(&machines[&requested], &machine));
         assert_eq!(machines[&requested].record.numa_node, Some(3));
+    }
+
+    #[test]
+    fn disk_pressure_rejects_adoption_without_consuming_a_warm_vm() {
+        let pooled = Uuid::new_v4();
+        let requested = Uuid::new_v4();
+        let directory = tempfile::tempdir().unwrap();
+        let machine = pooled_machine(pooled, directory.path());
+        let machines = Mutex::new(HashMap::from([(pooled, Arc::clone(&machine))]));
+        let mut cache = ProfileCache {
+            pool: vec![pooled],
+            ..ProfileCache::default()
+        };
+
+        let result = cache.adopt(requested, &machines, CreateCheck::default(), || {
+            super::super::check_capacity("disk", 64, 0, 1024)
+        });
+        assert!(matches!(
+            result,
+            Err(VmmError::HostCapacity {
+                resource: "disk",
+                ..
+            })
+        ));
+        assert_eq!(cache.pool, [pooled]);
+        assert!(machine.internal.load(Ordering::Acquire));
+        assert!(!machines.lock().unwrap().contains_key(&requested));
+        assert!(
+            cache
+                .adopt(requested, &machines, CreateCheck::default(), || Ok(()))
+                .unwrap()
+                .is_some()
+        );
     }
 }
