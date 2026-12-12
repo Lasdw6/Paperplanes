@@ -15,6 +15,8 @@ import subprocess
 import sys
 import time
 import tomllib
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
 from urllib.parse import urlparse
 from uuid import UUID
 
@@ -237,8 +239,49 @@ def unix_ms():
     return time.time_ns() // 1_000_000
 
 
+def read_marker(sandbox_id, token_file):
+    guest_path = "/root/.paperplanes-reliability-marker"
+    request = Request(f"http://127.0.0.1:8080/v0/sandboxes/{sandbox_id}/exec",
+                      data=json.dumps({"argv": ["sha256sum", guest_path], "timeout_ms": 4000}).encode(),
+                      headers={"Content-Type": "application/json",
+                               "Authorization": "Bearer " + token_file.read_text().strip()})
+    try:
+        with urlopen(request, timeout=6) as response:
+            body = json.load(response)
+            return {"sandbox_id": sandbox_id, "status": response.status, "exit_code": body.get("exit_code"),
+                    "sha256": body["stdout"].split()[0] if body.get("stdout") else None}
+    except HTTPError as error:
+        return {"sandbox_id": sandbox_id, "status": error.code}
+
+
+def allocate_until_full(fd, path):
+    stat = os.statvfs(path)
+    block = stat.f_frsize
+    # Root can allocate ext4's reserved blocks. Back off for filesystem
+    # metadata and concurrent writes until a single block fails.
+    blocks = max(stat.f_bfree, 1)
+    size = os.fstat(fd).st_size
+    while True:
+        try:
+            os.posix_fallocate(fd, size, blocks * block)
+        except OSError as error:
+            if error.errno != errno.ENOSPC:
+                raise
+            if blocks == 1:
+                return os.statvfs(path)
+            blocks //= 2
+        else:
+            size += blocks * block
+            blocks = max(os.statvfs(path).f_bfree, 1)
+
+
 def fill_disk(path, seconds, leave_bytes=0):
     separate_mount(path)
+    mount = command("findmnt", "-n", "-o", "SOURCE,FSTYPE", "--mountpoint", str(path))
+    if path == STATE and mount.split()[-1] != "ext4":
+        raise RuntimeError("The dedicated state filesystem must be ext4")
+    reserve = (int(config_for("paperplanes-node")["flags"]["--disk-reserve-mib"]) * 1024 * 1024
+               if leave_bytes else 0)
     filler = path / ".pp-reliability-fill"
     fd = os.open(filler, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
     try:
@@ -248,42 +291,44 @@ def fill_disk(path, seconds, leave_bytes=0):
             if free <= leave_bytes:
                 raise RuntimeError("The sandbox volume was already nearly full")
             os.posix_fallocate(fd, 0, free - leave_bytes)
-            stat = os.statvfs(path)
-            free = stat.f_bavail * stat.f_frsize
             started = unix_ms()
-            time.sleep(seconds)
+            initial = os.statvfs(path)
+            available = initial.f_bavail * initial.f_frsize
+            maximum = available
+            end = time.monotonic() + seconds
+            while time.monotonic() < end:
+                time.sleep(min(0.25, max(0, end - time.monotonic())))
+                stat = os.statvfs(path)
+                maximum = max(maximum, stat.f_bavail * stat.f_frsize)
             return {"active_from_ms": started, "active_to_ms": unix_ms(),
-                    "available_bytes": free, "nearly_full": 0 < free <= leave_bytes}
-        try:
-            stat = os.statvfs(path)
-            os.posix_fallocate(fd, 0, max(stat.f_bavail * stat.f_frsize, 1))
-        except OSError as error:
-            if error.errno != errno.ENOSPC:
-                raise
-        # The large allocation can fail atomically. Reduce until even one
-        # filesystem block fails, leaving any privileged reserve observable.
-        block = os.statvfs(path).f_frsize
-        remaining = os.statvfs(path).f_bavail
-        while remaining:
+                    "available_bytes": available, "max_available_bytes": maximum, "reserve_bytes": reserve,
+                    "nearly_full": 0 < available <= leave_bytes and maximum < reserve, "mount": mount}
+        full = allocate_until_full(fd, path)
+        started = unix_ms()
+        end = time.monotonic() + seconds
+        probes = 1
+        refills = 0
+        while time.monotonic() < end:
+            time.sleep(min(0.25, max(0, end - time.monotonic())))
             try:
-                os.posix_fallocate(fd, os.fstat(fd).st_size, remaining * block)
-                remaining = os.statvfs(path).f_bavail
+                os.posix_fallocate(fd, os.fstat(fd).st_size, full.f_frsize)
             except OSError as error:
                 if error.errno != errno.ENOSPC:
                     raise
-                remaining //= 2
-        try:
-            os.posix_fallocate(fd, os.fstat(fd).st_size, block)
-        except OSError as error:
-            if error.errno != errno.ENOSPC:
-                raise
-        else:
-            raise RuntimeError("Probe allocation succeeded after disk fill")
-        started = time.time_ns() // 1_000_000
-        free = os.statvfs(path).f_bavail * block
-        time.sleep(seconds)
-        return {"active_from_ms": started, "active_to_ms": time.time_ns() // 1_000_000,
-                "available_bytes": free, "enospc": True}
+                probes += 1
+            else:
+                refills += 1
+                full = allocate_until_full(fd, path)
+                started = unix_ms()
+                probes = 1
+        final = os.statvfs(path)
+        ended = unix_ms()
+        return {"active_from_ms": started, "active_to_ms": ended,
+                "mount": mount, "block_size": full.f_frsize,
+                "initial_free_blocks": full.f_bfree, "initial_available_blocks": full.f_bavail,
+                "final_free_blocks": final.f_bfree, "final_available_blocks": final.f_bavail,
+                "enospc_probes": probes, "allocation_recoveries_during_hold": refills,
+                "enospc": probes > 1 and ended - started >= min(5000, seconds * 1000)}
     finally:
         os.close(fd)
         filler.unlink()
@@ -507,6 +552,10 @@ def main():
     for action in ("crash-arm", "crash-restore"):
         sub.add_parser(action).add_argument("run_id", type=lambda value: str(UUID(value)))
     sub.add_parser("boot-id")
+    sub.add_parser("package-status")
+    marker = sub.add_parser("marker")
+    marker.add_argument("sandbox_id", type=lambda value: str(UUID(value)))
+    marker.add_argument("token_file", type=Path)
     fault = sub.add_parser("fault")
     fault.add_argument("name", choices=FAULTS)
     fault.add_argument("--hold", type=int, default=20, choices=range(5, 121), metavar="5..120")
@@ -514,7 +563,11 @@ def main():
     args = parser.parse_args()
     if os.geteuid() != 0:
         parser.error("Run the collector as root on the dedicated benchmark host")
-    if args.action in ("crash-arm", "crash-restore", "boot-id"):
+    if args.action == "package-status":
+        result = json.loads(command("bash", str(Path(__file__).with_name("packages.sh")), "status"))
+    elif args.action == "marker":
+        result = read_marker(args.sandbox_id, args.token_file)
+    elif args.action in ("crash-arm", "crash-restore", "boot-id"):
         if args.action == "boot-id":
             result = {"boot_id": BOOT_ID.read_text().strip()}
         else:

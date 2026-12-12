@@ -121,7 +121,7 @@ rm -f -- /usr/local/bin/{pilot,paperplanes,firecracker,jailer} \
     /etc/systemd/system/paperplanes-state-fsck@.service \
     /etc/systemd/system/var-lib-paperplanes-server.mount.d/paperplanes-state-fsck.conf \
     /etc/paperplanes-bootstrap.json /etc/tmpfiles.d/paperplanes.conf \
-    /etc/sysctl.d/90-paperplanes-forwarding.conf /run/paperplanes-spot-reported
+    /etc/sysctl.d/90-paperplanes-forwarding.conf /run/paperplanes-spot-reported /run/paperplanes-spot-draining
 systemctl daemon-reload
 for user in pilot paperplanes paperplanes-build; do
     if id "$user" >/dev/null 2>&1; then userdel "$user"; fi

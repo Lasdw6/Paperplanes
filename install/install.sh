@@ -403,6 +403,8 @@ sysctl -q -p /etc/sysctl.d/90-paperplanes-forwarding.conf
 install -m 0644 "$source_dir"/install/*.service /etc/systemd/system/
 install -m 0644 "$source_dir/install/paperplanes-node.socket" /etc/systemd/system/
 install -m 0644 "$source_dir/install/paperplanes-host-ops.timer" /etc/systemd/system/
+install -m 0644 "$source_dir"/deploy/terraform/aws/host/paperplanes-spot.{service,timer} /etc/systemd/system/
+install -m 0750 "$source_dir/deploy/terraform/aws/host/spot.sh" /usr/local/sbin/paperplanes-spot
 install -m 0644 "$source_dir/install/paperplanes-tmpfiles.conf" /etc/tmpfiles.d/paperplanes.conf
 printf '%s\n' "$sandbox_dir" > "$work/sandbox-dir"
 install -m 0644 "$work/sandbox-dir" "$data/sandbox-dir"

@@ -3,7 +3,15 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { readHostState } from './interruptions.mjs';
+import { readHostState, rebootTiming } from './interruptions.mjs';
+
+test('slow platform return is retained separately from runtime and end-to-end recovery', () => {
+  assert.deepEqual(rebootTiming(1000, 841_000, 10_000), {
+    reset_unix_ms: 1000, platform_return_unix_ms: 841_000, platform_ms: 840_000, end_to_end_ms: 850_000,
+  });
+  assert.equal(rebootTiming(1000, null).platform_ms, null);
+  assert.equal(rebootTiming(1000, 841_000).end_to_end_ms, null);
+});
 
 test('host state requires a valid loss claim newer than the latest successful sample', (t) => {
   const directory = mkdtempSync(join(tmpdir(), 'paperplanes-host-state-'));

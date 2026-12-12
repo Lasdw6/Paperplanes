@@ -4,11 +4,12 @@ import { appendFileSync, createReadStream, mkdirSync, readFileSync, renameSync, 
 import { join, relative, sep } from 'node:path';
 import { createInterface } from 'node:readline';
 import { setTimeout as sleep } from 'node:timers/promises';
+import { fileURLToPath } from 'node:url';
 import { isDeepStrictEqual, parseArgs, promisify } from 'node:util';
 import { PaperplanesHttpClient } from '../../clients/node/index.js';
 import { workloads } from '../density/workloads.mjs';
-import { readHostState, rebootInterruption } from './interruptions.mjs';
-import { attemptFault, checkCredits, createOutcome, execOutcome, exposure, freshContinuity, leftovers, offlineSli, recoveryAfter, recoveryProbeRole, releaseGate, scenarios, SoakCounters, storageAdmissions, summarizeProbes, untrackedResources } from './results.mjs';
+import { platformReturnTimeoutMs, readHostState, rebootInterruption, rebootTiming } from './interruptions.mjs';
+import { attemptFault, checkCredits, createOutcome, execOutcome, exposure, freshContinuity, leftovers, offlineSli, recoveryAfter, recoveryProbeRole, releaseGate, scenarios, simultaneousRoleExposure, SoakCounters, storageAdmissions, summarizeProbes, untrackedResources } from './results.mjs';
 
 const { values: options } = parseArgs({ options: {
   density: { type: 'string' }, fraction: { type: 'string', default: '0.8' },
@@ -19,12 +20,12 @@ const { values: options } = parseArgs({ options: {
   'approve-delete-created': { type: 'boolean' }, 'cleanup-run': { type: 'string' },
   'clone-hook': { type: 'string' }, 'clone-at': { type: 'string' },
   'host-state': { type: 'string' },
-  release: { type: 'boolean' }, help: { type: 'boolean' },
+  'package-guard': { type: 'boolean' }, release: { type: 'boolean' }, help: { type: 'boolean' },
 } });
 const usage = 'node bench/reliability/run.mjs --density REPORT --fraction 0.8 --seconds 86400 ' +
   '(--host USER@HOST | --local) --host-script /ABS/host.py --out NEW_DIR --approve-delete-created ' +
   '[--fault-plan FILE --approve-faults] [--probe-interval-ms 1000] ' +
-  '[--clone-hook /ABS/PROGRAM --clone-at SECONDS] [--host-state FILE] [--release]';
+  '[--clone-hook /ABS/PROGRAM --clone-at SECONDS] [--host-state FILE] [--package-guard] [--release]';
 if (options.help) {
   console.log(usage);
   process.exit(0);
@@ -245,11 +246,40 @@ async function sampleContinuously() {
     try {
       await snapshot();
     } catch (error) {
-      record({ operation: 'host-sample', outcome: 'failed', duration_ms: performance.now() - at,
-        error: error.message.split('\n')[0] }, at);
+      const retry = !activeFault && !stopped && !options.local && error.code === 255;
+      let failure = { operation: 'host-sample', outcome: 'failed', duration_ms: performance.now() - at,
+        error: commandFailure(error) };
+      if (retry) {
+        const retryAt = performance.now();
+        try {
+          await snapshot();
+          failure.outcome = 'retried';
+        } catch (retryError) {
+          record({ ...failure, outcome: 'retry-failed' }, at);
+          failure = { ...failure, error: commandFailure(retryError), duration_ms: performance.now() - retryAt };
+          record(failure, retryAt);
+        }
+      } else {
+        record(failure, at);
+      }
+      if (failure.outcome === 'retried') record(failure, at);
     }
     if (!stopped) await sleep(sampleMs);
   }
+}
+
+function commandFailure(error) {
+  return { code: error.code, signal: error.signal,
+    message: error.message.split('\n')[0], stderr: error.stderr?.trim().slice(-2048) };
+}
+
+async function packageGuard() {
+  const script = fileURLToPath(new URL('./packages.sh', import.meta.url));
+  const local = async () => JSON.parse((await execute('sudo', ['-n', 'bash', script, 'status'],
+    { timeout: 15_000, env: safeEnv })).stdout);
+  const checks = await Promise.allSettled([local(), options.local ? local() : host(['package-status'])]);
+  return Object.fromEntries(checks.map((result, index) => [index === 0 ? 'runner' : 'fixture',
+    result.status === 'fulfilled' ? result.value : { error: commandFailure(result.reason) }]));
 }
 
 async function request(method, path, data, key, timeout = probeTimeoutMs, binary = false) {
@@ -506,6 +536,25 @@ async function runFaultProbes(signal, shouldProbe) {
   }
 }
 
+async function observeRunnerPath(signal) {
+  while (active() && !signal.aborted) {
+    const at = performance.now();
+    const started_ms = Date.now();
+    let status;
+    let error;
+    try {
+      status = (await client.request('/healthz', { signal: AbortSignal.timeout(2000) })).status;
+    } catch (cause) {
+      error = cause.cause?.code ?? cause.name;
+    }
+    record({ operation: 'runner-transport', started_ms, status, error,
+      outcome: status === undefined ? 'failed' : 'ok', duration_ms: performance.now() - at }, at);
+    await sleep(500, undefined, { signal }).catch((cause) => {
+      if (!signal.aborted) throw cause;
+    });
+  }
+}
+
 function setupPlan(duration) {
   const plan = options['fault-plan'] ? json(options['fault-plan']) : [];
   if (!Array.isArray(plan) || (plan.length && !options['approve-faults'])) throw new Error('Approve fault injection on the dedicated host');
@@ -532,6 +581,20 @@ async function runHook(argv, context, timeout) {
     env: { ...safeEnv, PP_RELIABILITY_CONTEXT: JSON.stringify(context) },
   });
   return JSON.parse(result.stdout);
+}
+
+async function waitForPlatform(fault, resetAt) {
+  while (active() && Date.now() < resetAt + platformReturnTimeoutMs) {
+    try {
+      const { boot_id } = await host(['boot-id'], 8000);
+      if (boot_id && boot_id !== fault.oldBoot) {
+        return { boot_id, received_unix_ms: Date.now() };
+      }
+    } catch {
+      // Full host samples retain the SSH diagnostics during the reboot.
+    }
+    await sleep(2000);
+  }
 }
 
 function context(scoped, marked = [...live.values()]) {
@@ -581,16 +644,22 @@ async function faultRun(scheduled) {
   const check = (name, passed, evidence) => fault.checks.push({ name, passed: Boolean(passed), evidence });
   const probeStop = new AbortController();
   let probeTask;
+  let runnerPathTask;
   let shouldProbe = () => true;
   try {
-    if ((await inventory()).some((vm) => vm.labels?.[runLabel] !== runId || Object.hasOwn(vm.labels, 'ppr.ignore'))) {
+    const fleet = await inventory();
+    if (fleet.some((vm) => vm.labels?.[runLabel] !== runId || Object.hasOwn(vm.labels, 'ppr.ignore'))) {
       throw new Error('Fault injection requires a dedicated fleet containing only this run');
     }
     const args = ['fault', name, '--hold', String(hold),
       ...(name === 'kill-vmm' ? candidate.flatMap((vm) => ['--sandbox', vm.id]) : [])];
     const injectingAt = Date.now();
-    const injecting = hook ? runHook(hook, context(scheduled, candidate), (hold + 210) * 1000)
+    const rebooted = name === 'reboot' || name === 'crash-host';
+    const injecting = hook ? runHook(hook, { ...context(scheduled, candidate),
+      active_sandboxes: fleet.filter((vm) => vm.state === 'running').map(({ id, state }) => ({ id, state })) },
+      rebooted ? platformReturnTimeoutMs + (hold + 120) * 1000 : (hold + 210) * 1000)
       : name === 'guest-oom' ? guestOom(candidate) : host(args, (hold + 60) * 1000);
+    if (name === 'runner-loss') runnerPathTask = observeRunnerPath(probeStop.signal);
     if (report.recovery_probes.slot_reserved) {
       probeTask = runFaultProbes(probeStop.signal, () => shouldProbe()).catch((error) => {
         if (!terminalInterruption) check('recovery probe execution', false, error.message);
@@ -606,17 +675,28 @@ async function faultRun(scheduled) {
       if (!Number.isFinite(injected.active_from_ms) || !Number.isFinite(injected.active_to_ms) ||
           injected.active_to_ms < injected.active_from_ms) throw new Error('Missing valid fault interval');
     }
-    const recoveryOrigin = injected.active_to_ms ?? injected.reset_scheduled_unix_ms ?? injected.active_from_ms ?? injectingAt;
+    const resetAt = injected.reset_scheduled_unix_ms ?? injectingAt;
+    let recoveryOrigin = injected.restored_unix_ms ?? injected.active_to_ms ?? injected.active_from_ms ?? injectingAt;
+    if (rebooted) {
+      const observed = name === 'reboot' ? await waitForPlatform(fault, resetAt)
+        : { boot_id: injected.new_boot_id, received_unix_ms: injected.platform_return_unix_ms };
+      const valid = observed?.boot_id && observed.boot_id !== oldBoot &&
+        Number.isSafeInteger(observed.received_unix_ms) && observed.received_unix_ms >= resetAt;
+      fault.reboot_timing = rebootTiming(resetAt, valid ? observed.received_unix_ms : null);
+      if (!valid) throw new Error('New host boot did not return over SSH within the platform observation window');
+      fault.firstNewBoot = observed;
+      recoveryOrigin = observed.received_unix_ms;
+    }
     const stopBy = recoveryOrigin + spec.max_ms;
-    const rebooted = name === 'reboot' || name === 'crash-host';
     const service = injected.service;
     const postInjectionAt = injected.active_to_ms ?? injected.reset_scheduled_unix_ms ?? Date.now();
     const generationAt = () => {
-      if (!rebooted && !service) return postInjectionAt;
-      const generation = (sample) => rebooted ? sample.boot_id : sample.pids[service];
+      if (rebooted) return recoveryOrigin;
+      if (!service) return postInjectionAt;
+      const generation = (sample) => sample.pids[service];
       const current = fault.generations.at(-1);
       const value = current && generation(current);
-      if (!value || value === (rebooted ? oldBoot : injected.old_pid)) return Infinity;
+      if (!value || value === injected.old_pid) return Infinity;
       const previous = fault.generations.findLastIndex((sample) => generation(sample) !== value);
       return fault.generations[previous + 1].unix_ms;
     };
@@ -628,7 +708,7 @@ async function faultRun(scheduled) {
     if (stopped) cutoff = Math.min(cutoff, Date.now());
     const budgetObserved = cutoff === stopBy && Date.now() >= stopBy;
     probeStop.abort();
-    await probeTask;
+    await Promise.all([probeTask, runnerPathTask]);
     if (terminalInterruption) return;
     fault.recovery = recovery(budgetObserved);
     if (!report.recovery_probes.slot_reserved) fault.recovery.reason = 'no configured admission slot beyond the workload target';
@@ -640,6 +720,7 @@ async function faultRun(scheduled) {
     const confirmedContinuity = spec.available && fresh.ok && (name !== 'pilot-loss' ||
       injected.control_plane_disconnected === true);
     fault.recovery_ms = confirmedContinuity && fault.recovery.status === 'recovered' ? 0 : fault.recovery.round_trip_ms;
+    if (rebooted) fault.reboot_timing = rebootTiming(resetAt, recoveryOrigin, fault.recovery_ms);
     fault.probes_during = summarizeProbes(during);
     check('three fresh create and exec round trips', fault.recovery.status === 'recovered', fault.recovery);
     if (spec.storage) {
@@ -681,13 +762,28 @@ async function faultRun(scheduled) {
         continuity.success_rate === 1 && continuity.verified_sentinels === sentinels.size, continuity);
     }
     if (name === 'runner-loss') {
-      check('runner lost transport during partition', during.some((e) => ['create', 'exec'].includes(e.operation) && !e.status));
-      check('independent data-plane probe remained available', injected.independent_probe_ok === true);
+      const attempts = during.filter((e) => e.operation === 'runner-transport');
+      check('runner lost transport during partition', attempts.length > 0 &&
+        attempts.every((e) => !e.status && e.error), attempts.map(({ started_ms, error, status }) =>
+        ({ started_ms, error, status })));
+      const observation = injected.independent_probe;
+      check('independent data-plane probe remained available', observation?.status === 200 &&
+        observation.exit_code === 0 && observation.started_ms >= injected.active_from_ms &&
+        observation.finished_ms <= injected.active_to_ms &&
+        candidate.some((vm) => vm.role === 'agent' && vm.id === observation.sandbox_id &&
+          vm.sha256 === observation.sha256), observation ?? injected.observation_error);
     }
-    if (name === 'spot-notice') check('consumer observed the interruption notice', injected.notice_observed === true);
-    if (name === 'upgrade') check('next version installed under load', injected.installed === true &&
-      injected.before_version && injected.after_version && injected.before_version !== injected.after_version &&
-      injected.stock_installer === true);
+    if (name === 'spot-notice') {
+      check('consumer observed the interruption notice', injected.notice_observed === true);
+      const creates = during.filter((e) => e.operation === 'create');
+      check('new creates receive the Spot drain reason', creates.length > 0 && creates.every((e) =>
+        e.outcome === 'capacity' && e.error?.details?.resource === 'spot interruption'), summarizeProbes(during));
+    }
+    if (name === 'upgrade') {
+      check('next version installed under load', injected.installed === true &&
+        injected.before_version && injected.after_version && injected.before_version !== injected.after_version &&
+        injected.stock_installer === true, injected.refused_under_load ? 'Stock installer requires draining the node' : injected.exit_code);
+    }
     if (name === 'reboot' || name === 'crash-host') {
       check('host boot ID changed', lastHost?.boot_id && lastHost.boot_id !== oldBoot);
     }
@@ -736,7 +832,7 @@ async function faultRun(scheduled) {
     check('SQLite quick_check', isDeepStrictEqual(after.sqlite.quick_check, ['ok']), after.sqlite.quick_check);
     fault.status = fault.checks.every((item) => item.passed) ? 'pass' : 'fail';
   } catch (error) {
-    if (!terminalInterruption) check('fault execution and observation', false, error.message);
+    if (!terminalInterruption) check('fault execution and observation', false, commandFailure(error));
     if (name === 'sqlite-fsync' && !terminalInterruption) {
       // A hook may fail after restoring the mapper. Observe the host and API
       // independently, even if the injection interval cannot be scored.
@@ -753,7 +849,7 @@ async function faultRun(scheduled) {
     }
   } finally {
     probeStop.abort();
-    await probeTask;
+    await Promise.all([probeTask, runnerPathTask]);
     if (terminalInterruption) fault.status = 'interrupted';
     fault.recovery ??= { status: 'unobserved', round_trip_ms: null,
       reason: terminalInterruption ? 'host lost' : 'fault execution or observation incomplete' };
@@ -804,13 +900,16 @@ function slis(limit) {
     .map((item) => [item.elapsed_start_ms, item.elapsed_end_ms]);
   let total = 0;
   let steady = 0;
+  const intervals = [];
   for (const vm of history) {
     if (vm.role === recoveryProbeRole) continue;
     const from = Math.max(0, vm.born - started);
     const to = Math.min(limit, (vm.end ?? deadline) - started);
+    if (['agent', 'ci', 'parked'].includes(vm.role)) intervals.push({ role: vm.role, from, to });
     total += exposure(from, to, rebootWindows).steady;
     steady += exposure(from, to, windows).steady;
   }
+  report.steady_all_roles_ms = simultaneousRoleExposure(intervals, windows);
   return { all: counters.all.summarize(total), steady: counters.steady.summarize(steady) };
 }
 
@@ -827,13 +926,14 @@ function save() {
   if (report.slis) {
     report.gate = releaseGate(report.slis.steady, faults, report.final_leaks, report.measured_ms, options.release);
     if (report.error || report.cleanup_error || report.host_state_error || counters.steadyTelemetryFailure ||
+        Object.values(report.package_guard?.after ?? {}).some((check) => check.error) ||
         report.clone_init?.status === 'fail') {
       report.gate.failed.push('run, cleanup, telemetry or clone-init validation');
       report.gate.status = 'flagged';
     }
     if (options.release) {
       if (report.clone_init?.status !== 'pass') report.gate.insufficient.push('clone-init validation');
-      if (report.target < 3) report.gate.insufficient.push('three simultaneous workload roles');
+      if (!report.steady_all_roles_ms) report.gate.insufficient.push('three simultaneous workload roles');
       if (report.gate.insufficient.length && report.gate.status === 'pass') report.gate.status = 'incomplete';
     }
     if (terminalInterruption) {
@@ -869,11 +969,12 @@ function save() {
       ' · ' + (item.terminal ? 'run ended · notice ' + item.notice_status
         : 'host returned ' + new Date(item.recovered_unix_ms).toISOString()) + ' · ' +
       Object.values(item.affected_operations).reduce((total, count) => total + count, 0) + ' affected observations'), '',
-    ...markdown([['Fault', 'Result', 'Recovery', 'Recovery (ms)', 'Probe creates (during / total)', 'Probe capacity rejections', 'Failed checks'],
-      ['---', '---', '---', '---', '---', '---', '---'],
+    ...markdown([['Fault', 'Result', 'Recovery', 'Runtime recovery (ms)', 'Platform return (ms)', 'End to end (ms)', 'Probe creates (during / total)', 'Probe capacity rejections', 'Failed checks'],
+      ['---', '---', '---', '---', '---', '---', '---', '---', '---'],
       ...faults.map((fault) => [fault.name, fault.status,
         fault.recovery.status.replaceAll('-', ' ') + (fault.recovery.reason ? ' (' + fault.recovery.reason + ')' : ''),
-        ms(fault.recovery_ms), (fault.probes_during?.create_attempts ?? 'n/a') + ' / ' + fault.probes.create_attempts,
+        ms(fault.recovery_ms), ms(fault.reboot_timing?.platform_ms), ms(fault.reboot_timing?.end_to_end_ms),
+        (fault.probes_during?.create_attempts ?? 'n/a') + ' / ' + fault.probes.create_attempts,
         fault.probes.capacity_rejections,
         fault.checks.filter((check) => !check.passed).map((check) => check.name).join(', ')])]), '',
     'Final resource findings ' + (report.final_leaks?.join(', ') || (report.final_leaks ? 'none' : 'pending')), '',
@@ -944,11 +1045,18 @@ async function main() {
   report = { run_id: runId, host: meta, knee: density.knee,
     density_report: relative(options.out, options.density).split(sep).join('/'),
     fraction_requested: fraction, fraction_actual: target / density.knee.last_pass, target, duration_ms: duration,
+    maximum_sandbox_hours: target * duration / 3_600_000,
     recovery_probes: { interval_ms: probeIntervalMs, admission_limit: admissionLimit, slot_reserved: admissionLimit > target },
     clone_init: { status: 'not-run' } };
   console.log('Reliability run ' + runId + ' writing to ' + options.out);
   let hostObserver;
   try {
+    if (options.release || options['package-guard']) {
+      report.package_guard = { before: await packageGuard() };
+      if (Object.values(report.package_guard.before).some((check) => check.error)) {
+        throw new Error('Start the dedicated runner and fixture package guards before the soak');
+      }
+    }
     baseline = await snapshot(true);
     const { vm: canary } = await create('pairing');
     if (!canary) throw new Error('API canary create failed');
@@ -1000,6 +1108,16 @@ async function main() {
       if (!terminalInterruption) report.cleanup_error = error.message;
     } finally {
       clearInterval(hostObserver);
+      if (report.package_guard && started !== undefined && !terminalInterruption) {
+        report.package_guard.after = await packageGuard();
+        for (const role of ['runner', 'fixture']) {
+          if (!report.package_guard.after[role].error &&
+              report.package_guard.before[role].held_since_unix_seconds !==
+              report.package_guard.after[role].held_since_unix_seconds) {
+            report.package_guard.after[role].error = 'Package guard changed during the soak';
+          }
+        }
+      }
     }
     if (started !== undefined) observeHostState();
     await counterRefresh;
