@@ -1146,6 +1146,100 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorEnvelope'
+  /v0/admission/teardown-fence:
+    post:
+      tags:
+      - admission
+      description: Acquire a bounded teardown admission fence and return fenced inventory.
+      operationId: acquireTeardownFence
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TeardownFenceAcquire'
+      responses:
+        '200':
+          description: Fence acquired
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TeardownFenceView'
+        '401':
+          description: Bearer token required
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '403':
+          description: Admin scope required
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '409':
+          description: Another fence is active or admission is fenced
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+    put:
+      tags:
+      - admission
+      description: Renew an active teardown admission fence lease.
+      operationId: renewTeardownFence
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TeardownFenceToken'
+      responses:
+        '200':
+          description: Fence renewed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TeardownFenceView'
+    delete:
+      tags:
+      - admission
+      description: Release a teardown admission fence before destroy starts.
+      operationId: releaseTeardownFence
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TeardownFenceToken'
+      responses:
+        '204':
+          description: Fence released
+        '409':
+          description: Destroy already started
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+  /v0/admission/teardown-fence/destroy-started:
+    post:
+      tags:
+      - admission
+      description: Mark Terraform destroy as started so the fence cannot be released.
+      operationId: beginTeardownDestroy
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TeardownFenceToken'
+      responses:
+        '200':
+          description: Destroy started under the fence
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TeardownFenceView'
   /v0/templates:
     get:
       tags:
@@ -1403,6 +1497,7 @@ components:
       - backup_busy
       - snapshot_invalid
       - internal
+      - teardown_draining
     ErrorEnvelope:
       type: object
       required:
@@ -1578,6 +1673,51 @@ components:
                 $ref: '#/components/schemas/SandboxState'
               template_id:
                 type: string
+    TeardownFenceAcquire:
+      type: object
+      required:
+      - operation_id
+      - lease_ms
+      properties:
+        operation_id:
+          type: string
+        lease_ms:
+          type: integer
+          minimum: 30000
+          maximum: 600000
+    TeardownFenceToken:
+      type: object
+      required:
+      - fence_token
+      - lease_ms
+      properties:
+        fence_token:
+          type: string
+          format: uuid
+        lease_ms:
+          type: integer
+          minimum: 30000
+          maximum: 600000
+    TeardownFenceView:
+      type: object
+      required:
+      - fence_token
+      - operation_id
+      - expires_at_ms
+      - destroy_started
+      - inventory
+      properties:
+        fence_token:
+          type: string
+          format: uuid
+        operation_id:
+          type: string
+        expires_at_ms:
+          type: integer
+        destroy_started:
+          type: boolean
+        inventory:
+          $ref: '#/components/schemas/List_Sandbox'
     List_Template:
       type: object
       required:

@@ -4,8 +4,9 @@ pub(crate) mod hosted;
 use crate::node::{NodeClient, NodeReply, NodeRequest, REMOTE_NODE, apply};
 use crate::reservation_writer::{ReservationWriter, Write};
 use pp_api::{
-    CapacityDetails, CapacityScope, CreateSandbox, NODE_PROTOCOL_VERSION, Node, NodeState,
+    CapacityDetails, CapacityScope, CreateSandbox, List, NODE_PROTOCOL_VERSION, Node, NodeState,
     ReconciliationStatus, RecoveryErrorClass, RecoveryHealth, Sandbox, SandboxState,
+    TeardownFenceAcquire, TeardownFenceToken, TeardownFenceView,
 };
 use pp_guest::{Reply, Request};
 use pp_profile::{Profile, ValidationError};
@@ -797,6 +798,13 @@ impl Runtime {
                 RuntimeError::Store(StoreError::Capacity(details)) => {
                     RuntimeError::Capacity(details)
                 }
+                RuntimeError::ReservationCommit(error)
+                    if matches!(*error, StoreError::TeardownFence(_)) =>
+                {
+                    RuntimeError::Store(StoreError::TeardownFence(
+                        "admission is fenced for teardown",
+                    ))
+                }
                 error => error,
             })?;
         CreatePhase::record(id, "admit_store_wait", committed.wait);
@@ -1159,6 +1167,84 @@ impl Runtime {
             reply => Ok(reply),
         }
     }
+
+    pub(crate) fn acquire_teardown_fence(
+        &self,
+        request: TeardownFenceAcquire,
+    ) -> Result<TeardownFenceView, RuntimeError> {
+        self.storage.require_available()?;
+        let now = now_ms()?;
+        let lease_ms = u64::from(request.lease_ms);
+        let token_id = Uuid::new_v4();
+        let token = token_id.as_bytes().to_vec();
+        let mut store = self.store()?;
+        store.clear_expired_teardown_fence(now)?;
+        let (fence, inventory) = store.acquire_teardown_fence(
+            &request.operation_id,
+            lease_ms,
+            now,
+            &token,
+        )?;
+        Ok(teardown_fence_view(fence, inventory.items))
+    }
+
+    pub(crate) fn renew_teardown_fence(
+        &self,
+        request: TeardownFenceToken,
+    ) -> Result<TeardownFenceView, RuntimeError> {
+        self.storage.require_available()?;
+        let now = now_ms()?;
+        let token = decode_teardown_fence_token(&request.fence_token)?;
+        let fence = self.store()?.renew_teardown_fence(&token, u64::from(request.lease_ms), now)?;
+        let inventory = self.read_store()?.teardown_fence_inventory()?;
+        Ok(teardown_fence_view(fence, inventory.items))
+    }
+
+    pub(crate) fn release_teardown_fence(
+        &self,
+        request: TeardownFenceToken,
+    ) -> Result<(), RuntimeError> {
+        self.storage.require_available()?;
+        let token = decode_teardown_fence_token(&request.fence_token)?;
+        self.store()?.release_teardown_fence(&token)?;
+        Ok(())
+    }
+
+    pub(crate) fn begin_teardown_destroy(
+        &self,
+        request: TeardownFenceToken,
+    ) -> Result<TeardownFenceView, RuntimeError> {
+        self.storage.require_available()?;
+        let now = now_ms()?;
+        let token = decode_teardown_fence_token(&request.fence_token)?;
+        let mut store = self.store()?;
+        store.begin_teardown_destroy(&token, now)?;
+        let fence = store
+            .active_teardown_fence(now)?
+            .ok_or(RuntimeError::Conflict("teardown fence is not active"))?;
+        let inventory = store.teardown_fence_inventory()?;
+        Ok(teardown_fence_view(fence, inventory.items))
+    }
+}
+
+fn teardown_fence_view(fence: pp_store::TeardownFence, items: Vec<Sandbox>) -> TeardownFenceView {
+    let fence_token = Uuid::from_slice(&fence.token)
+        .map(|id| id.to_string())
+        .unwrap_or_default();
+    TeardownFenceView {
+        fence_token,
+        operation_id: fence.operation_id,
+        expires_at_ms: fence.expires_at_ms,
+        destroy_started: fence.destroy_started,
+        inventory: List { items },
+    }
+}
+
+fn decode_teardown_fence_token(token: &str) -> Result<Vec<u8>, RuntimeError> {
+    Ok(Uuid::parse_str(token)
+        .map_err(|_| RuntimeError::BadRequest("invalid teardown fence token"))?
+        .as_bytes()
+        .to_vec())
 }
 
 fn create_replay(previous: ExistingReservation) -> Result<CreateOutcome, RuntimeError> {
