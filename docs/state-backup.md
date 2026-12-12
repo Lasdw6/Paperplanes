@@ -111,11 +111,12 @@ through completion and check the sandbox inventory if a response is lost.
   addressed by SHA-256 and shared across snapshots in the same prefix.
   On reflink XFS, the node compares the new capture's extent map with the
   retained capture for the last committed manifest. It reuses a chunk hash
-  only when the two files have holes or share the same physical blocks at
-  every corresponding offset in the chunk. Changed or uncertain ranges
-  are read and hashed in 4 MiB chunks. This uses Firecracker's existing
-  file-backed disk capture and covers in-place writes and hole changes
-  without relying on guest instrumentation or file timestamps.
+  only when the corresponding bytes map to holes in both files or to the
+  same shared blocks on the same XFS data device. Both captures hold their
+  blocks while the running VM writes to its own disk. Changed or uncertain
+  ranges are read and hashed in 4 MiB chunks. This uses Firecracker's
+  existing file-backed disk capture and covers in-place writes and hole
+  changes without relying on guest instrumentation or file timestamps.
 - The node keeps at most 64 private captures totaling up to 64 GiB of
   logical disk size. They use space on the sandbox volume while their
   blocks are retained. Captures expire after an hour without reuse and
@@ -128,8 +129,9 @@ through completion and check the sandbox inventory if a response is lost.
 - The runtime publishes an immutable manifest after all required chunk
   writes complete. It checks the previous manifest while its transfer
   registration protects referenced chunks from Paperplanes garbage
-  collection. A replacement host verifies each chunk's length and SHA-256
-  before passing the staged disk to Firecracker.
+  collection. A full scan rehashes the local capture and checks object
+  presence and length. A replacement host verifies each downloaded
+  chunk's length and SHA-256 before passing the staged disk to Firecracker.
 - The manifest carries the source catalog row and guest profile reference.
   This is sufficient to discover and recover a sandbox from an empty
   SQLite database. Host configuration, token files, hosted leases, and
@@ -158,11 +160,14 @@ corrupt chunk fails the restore and the node discards the staged disk. After
 boot, the sandbox can continue through an object-store outage.
 
 Booting before the disk is local would require a block backend that can
-serve verified reads while preserving concurrent guest writes during
-backfill. It would also need to keep chunks protected from garbage
-collection and define bounded retries and guest-visible I/O failures for
-outages after boot. The current Firecracker file-backed drive and restore
-API provide a verified local disk at publication time.
+verify the full chunk before serving any read from it. A writable
+overlay or equivalent allocation map would keep backfill from
+overwriting guest writes. The backend would need to pin the manifest's
+chunks against garbage collection through backfill, and bound retries
+before returning a guest I/O error on a cache miss during an outage.
+Staging the entire disk before boot keeps guest I/O independent of S3
+availability by the time the restore API returns.
+[Local export and restore measurements](benchmarks/2026-12-12-state-backup/README.md)
 
 ## Retention
 
