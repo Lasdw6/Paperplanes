@@ -15,8 +15,7 @@ cd Paperplanes
 ~~~
 
 For a pinned deployment, check out the intended Git tag or commit before
-running the installer. During review, the Phase 1 installer is on the
-<code>phase1/firecracker</code> branch.
+running the installer.
 
 ## Create runtime tokens
 
