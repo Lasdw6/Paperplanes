@@ -1,7 +1,10 @@
 //! Cross-node recovery of sandbox disks and catalog metadata.
 
+mod extents;
+mod incremental;
 mod s3;
 
+use incremental::{Base, Bases};
 use pp_api::{
     BackupCoordination, BackupError, BackupHealth, BackupSettings, BackupStatus, RecoveryCheck,
     RecoveryErrorClass, Sandbox, StateSnapshot, StateSnapshots,
@@ -24,17 +27,19 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-use tokio::{runtime::Handle, sync::Semaphore};
+use tokio::{runtime::Handle, sync::Semaphore, task::JoinSet};
 use uuid::Uuid;
 
 const MIB: u64 = 1024 * 1024;
 const CHUNK: u64 = 4 * MIB;
 const IO_BLOCK: usize = 256 * 1024;
+const RESTORE_DOWNLOADS: usize = 4;
 const MAX_DISK_BYTES: u64 = 64 * 1024 * MIB;
 const MANIFEST_LIMIT: usize = 4 * MIB as usize;
 const MAX_TRANSFER: Duration = Duration::from_secs(7200);
 const COORDINATION_POLL_INTERVAL: Duration = Duration::from_secs(60);
 const DEFAULT_COORDINATION_STALE_SECONDS: NonZeroU32 = NonZeroU32::new(6 * 60 * 60).unwrap();
+const DEFAULT_FULL_VERIFY: Duration = Duration::from_secs(3600);
 pub(crate) const RESTORE_WINDOW: Duration = Duration::from_secs(1800);
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize)]
@@ -57,6 +62,8 @@ struct Config {
     encryption: Encryption,
     policy: Policy,
     rate: NonZeroU32,
+    restore_rate: NonZeroU32,
+    full_verify: Duration,
     coordination_stale_seconds: NonZeroU32,
 }
 
@@ -159,6 +166,12 @@ impl Config {
                 ),
             },
             rate: NonZeroU32::new(number("PP_BACKUP_MIB_PER_SECOND", 16)?).ok_or(invalid)?,
+            restore_rate: NonZeroU32::new(number("PP_BACKUP_RESTORE_MIB_PER_SECOND", 64)?)
+                .ok_or(invalid)?,
+            full_verify: Duration::from_secs(u64::from(number(
+                "PP_BACKUP_FULL_VERIFY_SECONDS",
+                DEFAULT_FULL_VERIFY.as_secs() as u32,
+            )?)),
             coordination_stale_seconds: NonZeroU32::new(number(
                 "PP_BACKUP_COORDINATION_STALE_SECONDS",
                 DEFAULT_COORDINATION_STALE_SECONDS.get(),
@@ -285,7 +298,10 @@ pub struct BackupService {
     store: Option<S3>,
     policy: Policy,
     rate: u64,
+    restore_rate: u64,
+    full_verify: Duration,
     transfer: Arc<Semaphore>,
+    bases: Mutex<Bases>,
     reads: Semaphore,
     jobs: Mutex<VecDeque<StateSnapshot>>,
     recovery: Mutex<Recovery>,
@@ -294,26 +310,46 @@ pub struct BackupService {
 }
 
 impl BackupService {
-    pub async fn load(host_rate: u64) -> Option<Arc<Self>> {
-        let (store, policy, rate, stale_seconds) = match Config::from_env() {
-            Ok(None) => return None,
-            Err(_) => {
-                tracing::warn!("invalid state backup configuration");
-                (
-                    None,
-                    Policy::default(),
-                    0,
-                    DEFAULT_COORDINATION_STALE_SECONDS,
-                )
-            }
-            Ok(Some(config)) => {
-                let rate = (u64::from(config.rate.get()) * MIB).min(host_rate);
-                let policy = config.policy;
-                let stale_seconds = config.coordination_stale_seconds;
-                (Some(S3::new(config).await), policy, rate, stale_seconds)
-            }
-        };
-        let service = Arc::new(Self::new(store, policy, rate, stale_seconds));
+    pub async fn load(host_rate: u64, host_restore_rate: u64) -> Option<Arc<Self>> {
+        let (store, policy, rate, restore_rate, full_verify, stale_seconds) =
+            match Config::from_env() {
+                Ok(None) => return None,
+                Err(_) => {
+                    tracing::warn!("invalid state backup configuration");
+                    (
+                        None,
+                        Policy::default(),
+                        0,
+                        0,
+                        DEFAULT_FULL_VERIFY,
+                        DEFAULT_COORDINATION_STALE_SECONDS,
+                    )
+                }
+                Ok(Some(config)) => {
+                    let rate = (u64::from(config.rate.get()) * MIB).min(host_rate);
+                    let restore_rate =
+                        (u64::from(config.restore_rate.get()) * MIB).min(host_restore_rate);
+                    let policy = config.policy;
+                    let stale_seconds = config.coordination_stale_seconds;
+                    let full_verify = config.full_verify;
+                    (
+                        Some(S3::new(config).await),
+                        policy,
+                        rate,
+                        restore_rate,
+                        full_verify,
+                        stale_seconds,
+                    )
+                }
+            };
+        let service = Arc::new(Self::new(
+            store,
+            policy,
+            rate,
+            restore_rate,
+            full_verify,
+            stale_seconds,
+        ));
         if service.store.is_none() {
             service.record(
                 Err(BackupError::Unavailable),
@@ -332,6 +368,8 @@ impl BackupService {
                     if service.stopping.load(Ordering::Acquire) {
                         break;
                     }
+                    let cleanup = Arc::clone(&service);
+                    let _ = tokio::task::spawn_blocking(move || cleanup.bases().expire()).await;
                     service.poll_coordination().await;
                 }
             });
@@ -343,13 +381,18 @@ impl BackupService {
         store: Option<S3>,
         policy: Policy,
         rate: u64,
+        restore_rate: u64,
+        full_verify: Duration,
         coordination_stale_seconds: NonZeroU32,
     ) -> Self {
         Self {
             store,
             policy,
             rate,
+            restore_rate,
+            full_verify,
             transfer: Arc::new(Semaphore::new(1)),
+            bases: Mutex::new(Bases::default()),
             reads: Semaphore::new(4),
             jobs: Mutex::new(VecDeque::new()),
             recovery: Mutex::new(Recovery::default()),
@@ -360,6 +403,10 @@ impl BackupService {
 
     pub fn stop(&self) {
         self.stopping.store(true, Ordering::Release);
+    }
+
+    fn bases(&self) -> std::sync::MutexGuard<'_, Bases> {
+        self.bases.lock().unwrap_or_else(|error| error.into_inner())
     }
 
     async fn poll_coordination(&self) {
@@ -397,12 +444,13 @@ impl BackupService {
     }
 
     pub(crate) fn status(&self, resume_failed: bool) -> (Policy, BackupHealth) {
+        let incremental_mismatch = self.bases().is_disabled();
         let recovery = self
             .recovery
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         let mut check = recovery.operations.clone();
-        if resume_failed || recovery.coordination_failures > 0 {
+        if resume_failed || incremental_mismatch || recovery.coordination_failures > 0 {
             check.status = BackupStatus::Failed;
             check.degraded = true;
             check.consecutive_failures = check
@@ -539,8 +587,18 @@ impl BackupService {
         };
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            let result = service.upload(disk.file.as_file_mut(), &mut manifest);
-            drop(disk);
+            let base = service.bases().take(manifest.source.id);
+            let result = service.upload(disk.file.as_file_mut(), &mut manifest, base.as_ref());
+            drop(base);
+            if let Ok(verified_at) = result
+                && !service.full_verify.is_zero()
+            {
+                // The unlinked capture stays private to this process. Its
+                // allocated blocks count in statvfs, and it cannot grow.
+                service
+                    .bases()
+                    .retain(disk.file.into_file(), manifest, verified_at);
+            }
             let mut jobs = service
                 .jobs
                 .lock()
@@ -594,9 +652,16 @@ impl BackupService {
         }
     }
 
-    fn upload(&self, file: &mut File, manifest: &mut Manifest) -> Result<(), BackupError> {
+    fn upload(
+        &self,
+        file: &mut File,
+        manifest: &mut Manifest,
+        base: Option<&Base>,
+    ) -> Result<Instant, BackupError> {
+        let started = Instant::now();
         let handle = Handle::current();
-        let mut guard = match handle.block_on(self.store()?.transfer()) {
+        let store = self.store()?;
+        let mut guard = match handle.block_on(store.transfer()) {
             Ok(guard) => guard,
             Err(BackupError::Busy) => return Err(BackupError::Busy),
             Err(error) => {
@@ -604,11 +669,53 @@ impl BackupService {
                 return Err(error);
             }
         };
-        let result = self
-            .upload_chunks(&guard, file, manifest)
-            .and_then(|()| handle.block_on(guard.commit(manifest)));
+        let changes = base
+            .filter(|base| base.manifest.disk == manifest.disk)
+            .and_then(|base| {
+                extents::changed_chunks(&base.file, file, manifest.disk.bytes)
+                    .map(|changed| (base, changed))
+            });
+        // A retained capture does not pin remote objects. Prove the base
+        // manifest still protects them while we hold the GC registration.
+        let reuse = changes.as_ref().filter(|(base, _)| {
+            base.verified_at.elapsed() < self.full_verify
+                && handle
+                    .block_on(store.manifest(
+                        base.manifest.id,
+                        manifest.account_id.as_ref().map(|_| manifest.source.id),
+                    ))
+                    .is_ok_and(|stored| stored == base.manifest)
+        });
+        let result = self.upload_chunks(
+            &guard,
+            file,
+            manifest,
+            reuse.map(|(base, changed)| (base.manifest.chunks.as_slice(), changed.as_slice())),
+        ).and_then(|scanned_bytes| {
+            if reuse.is_none()
+                && let Some((base, changed)) = &changes
+            {
+                let unchanged = |chunk: &&Chunk| !changed[chunk.index as usize];
+                if !manifest.chunks.iter().filter(unchanged)
+                    .eq(base.manifest.chunks.iter().filter(unchanged))
+                {
+                    self.bases().disable();
+                    tracing::error!(sandbox = %manifest.source.id, "full backup scan disagreed with extent comparison; disabled reuse until restart");
+                }
+            }
+            handle.block_on(guard.commit(manifest))?;
+            tracing::info!(
+                snapshot = %manifest.id,
+                scanned_bytes,
+                uploaded_bytes = manifest.uploaded_bytes,
+                full_scan = reuse.is_none(),
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                "state backup export committed"
+            );
+            Ok(reuse.map_or(started, |(base, _)| base.verified_at))
+        });
         let release = handle.block_on(guard.release());
-        self.record(result.and(release), RecoveryErrorClass::Backup);
+        self.record(result.map(drop).and(release), RecoveryErrorClass::Backup);
         // The manifest is already discoverable if publication succeeded.
         result
     }
@@ -618,7 +725,8 @@ impl BackupService {
         transfer: &s3::Guard<'_>,
         file: &mut File,
         manifest: &mut Manifest,
-    ) -> Result<(), BackupError> {
+        reuse: Option<(&[Chunk], &[bool])>,
+    ) -> Result<u64, BackupError> {
         let _priority = DiskPriority::idle();
         advise_read(file);
         let handle = Handle::current();
@@ -628,17 +736,31 @@ impl BackupService {
         );
         let mut io = Pacer::new(self.rate, check);
         let mut network = Pacer::new(self.rate, check);
-        let mut offset = 0;
-        while offset < manifest.disk.bytes {
+        let mut previous = reuse.into_iter().flat_map(|(chunks, _)| chunks).peekable();
+        let mut scanned_bytes = 0;
+        let mut next_data_offset = 0;
+        for index in 0..manifest.disk.bytes.div_ceil(CHUNK) {
             io.check()?;
-            let Some(data) = next_data(file, offset).map_err(|_| BackupError::Capture)? else {
-                break;
-            };
-            offset = data / CHUNK * CHUNK;
-            if offset >= manifest.disk.bytes {
-                break;
+            let old = previous.next_if(|chunk| chunk.index == index);
+            if reuse.is_some_and(|(_, changed)| !changed[index as usize]) {
+                if let Some(old) = old {
+                    manifest.chunks.push(Chunk {
+                        index,
+                        sha256: old.sha256.clone(),
+                    });
+                }
+                continue;
             }
+            let offset = index * CHUNK;
             let len = (manifest.disk.bytes - offset).min(CHUNK) as usize;
+            if offset >= next_data_offset {
+                next_data_offset = next_data(file, offset)
+                    .map_err(|_| BackupError::Capture)?
+                    .unwrap_or(manifest.disk.bytes);
+            }
+            if next_data_offset >= offset + len as u64 {
+                continue;
+            }
             let mut chunk = vec![0; len];
             file.seek(SeekFrom::Start(offset))
                 .map_err(|_| BackupError::Capture)?;
@@ -646,6 +768,7 @@ impl BackupService {
                 io.charge(block.len())?;
                 file.read_exact(block).map_err(|_| BackupError::Capture)?;
             }
+            scanned_bytes += len as u64;
             release_cache(file, offset, len);
             if chunk.iter().any(|&byte| byte != 0) {
                 let sha256 = checksum(&chunk);
@@ -653,15 +776,12 @@ impl BackupService {
                 if handle.block_on(transfer.put_chunk(&sha256, chunk))? {
                     manifest.uploaded_bytes += len as u64;
                 }
-                manifest.chunks.push(Chunk {
-                    index: offset / CHUNK,
-                    sha256,
-                });
+                manifest.chunks.push(Chunk { index, sha256 });
             }
-            offset += len as u64;
         }
         io.check()?;
-        manifest.validate(manifest.id)
+        manifest.validate(manifest.id)?;
+        Ok(scanned_bytes)
     }
 
     pub(crate) fn restore(
@@ -736,32 +856,71 @@ impl BackupService {
     ) -> Result<(), BackupError> {
         let _priority = DiskPriority::idle();
         let handle = Handle::current();
-        let mut io = Pacer::new(self.rate, check);
-        let mut network = Pacer::new(self.rate, check);
+        let mut io = Pacer::new(self.restore_rate, check);
+        let mut network = Pacer::new(self.restore_rate, check);
         file.set_len(manifest.disk.bytes)
             .map_err(|_| BackupError::Capture)?;
-        for chunk in &manifest.chunks {
-            if self.stopping.load(Ordering::Acquire) {
-                return Err(BackupError::Unavailable);
+        let mut chunks = manifest.chunks.iter();
+        let mut downloads = JoinSet::new();
+        let started = Instant::now();
+        let mut bytes = 0;
+        let result = (|| {
+            loop {
+                if self.stopping.load(Ordering::Acquire) {
+                    return Err(BackupError::Unavailable);
+                }
+                io.check()?;
+                while downloads.len() < RESTORE_DOWNLOADS {
+                    let Some(chunk) = chunks.next() else {
+                        break;
+                    };
+                    let offset = chunk.index * CHUNK;
+                    let len = (manifest.disk.bytes - offset).min(CHUNK) as usize;
+                    network.charge(len)?;
+                    let digest = chunk.sha256.clone();
+                    let download = transfer.download_chunk(digest.clone(), len);
+                    downloads.spawn(async move { Ok((offset, len, digest, download.await?)) });
+                }
+                if downloads.is_empty() {
+                    break;
+                }
+                let completed = handle.block_on(async {
+                    tokio::time::timeout(Duration::from_millis(100), downloads.join_next()).await
+                });
+                let Ok(Some(completed)) = completed else {
+                    continue;
+                };
+                let (offset, len, digest, data) =
+                    completed.map_err(|_| BackupError::Unavailable)??;
+                if data.len() != len || checksum(&data) != digest {
+                    return Err(BackupError::Corrupt);
+                }
+                file.seek(SeekFrom::Start(offset))
+                    .map_err(|_| BackupError::Capture)?;
+                for block in data.chunks(IO_BLOCK) {
+                    io.charge(block.len())?;
+                    file.write_all(block).map_err(|_| BackupError::Capture)?;
+                }
+                file.sync_data().map_err(|_| BackupError::Capture)?;
+                release_cache(file, offset, len);
+                bytes += len;
             }
-            let offset = chunk.index * CHUNK;
-            let len = (manifest.disk.bytes - offset).min(CHUNK) as usize;
-            network.charge(len)?;
-            let data = handle.block_on(transfer.get_chunk(&chunk.sha256, len))?;
-            if data.len() != len || checksum(&data) != chunk.sha256 {
-                return Err(BackupError::Corrupt);
-            }
-            file.seek(SeekFrom::Start(offset))
-                .map_err(|_| BackupError::Capture)?;
-            for block in data.chunks(IO_BLOCK) {
-                io.charge(block.len())?;
-                file.write_all(block).map_err(|_| BackupError::Capture)?;
-            }
-            file.sync_data().map_err(|_| BackupError::Capture)?;
-            release_cache(file, offset, len);
-        }
+            file.sync_all().map_err(|_| BackupError::Capture)
+        })();
+        // The coordination registration must outlive every download, including
+        // when staging fails or the caller cancels.
+        handle.block_on(downloads.shutdown());
+        result?;
         io.check()?;
-        file.sync_all().map_err(|_| BackupError::Capture)
+        tracing::info!(
+            snapshot = %manifest.id,
+            bytes,
+            chunks = manifest.chunks.len(),
+            rate = self.restore_rate,
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            "state backup restore staged"
+        );
+        Ok(())
     }
 }
 
@@ -925,6 +1084,8 @@ mod tests {
             None,
             Policy::default(),
             MIB,
+            MIB,
+            DEFAULT_FULL_VERIFY,
             DEFAULT_COORDINATION_STALE_SECONDS,
         );
         service.record(Ok(()), RecoveryErrorClass::Backup);

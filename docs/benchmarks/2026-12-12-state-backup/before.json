@@ -1,0 +1,59 @@
+{
+  "run_id": "3f3a8b2d-77e1-41a4-a8be-d45b779fc0e7",
+  "payload_bytes": 1073741824,
+  "exports": [
+    {
+      "change_mib": null,
+      "snapshot": "2724e63b-187d-4227-8771-72a02e72fd17",
+      "uploaded_bytes": 1128267776,
+      "capture_ms": 6.024419999914244,
+      "elapsed_ms": 83435.82509099995
+    },
+    {
+      "change_mib": 1,
+      "snapshot": "2e991be5-b9d9-48e9-9d96-55dfe051a934",
+      "uploaded_bytes": 25165824,
+      "capture_ms": 3.2519340000580996,
+      "elapsed_ms": 68130.47710900009
+    },
+    {
+      "change_mib": 32,
+      "snapshot": "efbbdb35-59e6-4085-a64f-12339f38bc54",
+      "uploaded_bytes": 41943040,
+      "capture_ms": 3.934305000002496,
+      "elapsed_ms": 67847.47652999999
+    }
+  ],
+  "baseline": {
+    "duration_ms": 30002.232299000025,
+    "create": {
+      "samples": 97,
+      "p50_ms": 190.74001000006683,
+      "p99_ms": 271.17149199999403,
+      "errors": 0
+    },
+    "exec": {
+      "samples": 5053,
+      "p50_ms": 5.566491000005044,
+      "p99_ms": 12.37942400004249,
+      "errors": 0
+    }
+  },
+  "restore": {
+    "duration_ms": 75317.08344800002,
+    "create": {
+      "samples": 220,
+      "p50_ms": 159.15626800002065,
+      "p99_ms": 309.9024160000263,
+      "errors": 0
+    },
+    "exec": {
+      "samples": 12076,
+      "p50_ms": 5.768409000011161,
+      "p99_ms": 11.487116000032984,
+      "errors": 0
+    },
+    "payload_mib_s": 13.59585306707985
+  },
+  "verified_payload_sha256": "eea4cebf55d9b4ab63bf0015194d15566f85062d19af65dc447a0b5c7bb96872"
+}

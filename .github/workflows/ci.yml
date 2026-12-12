@@ -115,6 +115,19 @@ jobs:
           curl --fail --silent --show-error --retry 30 --retry-all-errors \
             --retry-delay 1 --max-time 2 "$PP_BACKUP_ENDPOINT/minio/health/ready"
           cargo test -p pp-server --locked --lib minio_state_backup_round_trip -- --ignored
+          if ! command -v mkfs.xfs >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends xfsprogs
+          fi
+          xfs_image="$RUNNER_TEMP/backup-test.xfs"
+          export PP_BACKUP_TEST_XFS_DIR="$RUNNER_TEMP/backup-test"
+          truncate -s 512M "$xfs_image"
+          mkdir "$PP_BACKUP_TEST_XFS_DIR"
+          mkfs.xfs -m reflink=1 "$xfs_image"
+          sudo mount -o loop "$xfs_image" "$PP_BACKUP_TEST_XFS_DIR"
+          trap 'sudo umount "$PP_BACKUP_TEST_XFS_DIR"; docker rm --force "$container" >/dev/null' EXIT
+          sudo chown "$(id -u):$(id -g)" "$PP_BACKUP_TEST_XFS_DIR"
+          cargo test -p pp-server --locked --lib minio_incremental_xfs_round_trip -- --ignored
       - run: python3 -B -m unittest discover -s install
       - name: Test physical IOPS limits
         run: |
