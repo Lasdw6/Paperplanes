@@ -1,0 +1,10 @@
+{
+  "instance_id": "i-002d3209bb1862175",
+  "instance_type": "m5zn.metal",
+  "purchase_option": "spot",
+  "ssh_ready_ms": 928641.0,
+  "api_ready_ms": 974828.0,
+  "ec2_launch_to_ssh_ready_ms": 46486.0,
+  "ec2_launch_to_api_ready_ms": 92676.0,
+  "boot_id": "9fd6ae18-0de1-45ea-9a6c-dcb81dc63433"
+}

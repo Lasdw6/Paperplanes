@@ -1,0 +1,26 @@
+{
+    "TerminatingInstances": [
+        {
+            "InstanceId": "i-00540a791c222944d",
+            "CurrentState": {
+                "Code": 32,
+                "Name": "shutting-down"
+            },
+            "PreviousState": {
+                "Code": 32,
+                "Name": "shutting-down"
+            }
+        },
+        {
+            "InstanceId": "i-0289a4f37887660ae",
+            "CurrentState": {
+                "Code": 32,
+                "Name": "shutting-down"
+            },
+            "PreviousState": {
+                "Code": 32,
+                "Name": "shutting-down"
+            }
+        }
+    ]
+}
