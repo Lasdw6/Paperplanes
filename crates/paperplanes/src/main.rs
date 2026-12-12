@@ -310,7 +310,11 @@ async fn main() -> Result<(), Box<dyn Error>> {
             let vmm = std::sync::Arc::new(vmm);
             let _reaper = vmm.start_exit_reaper()?;
             vmm.prepare_warm_profiles(&profiles)?;
-            let backup = pp_server::BackupService::load(vmm.backup_bytes_per_second()).await;
+            let backup = pp_server::BackupService::load(
+                vmm.backup_bytes_per_second(),
+                vmm.restore_bytes_per_second(),
+            )
+            .await;
             let router = pp_server::node_router_with_backup(vmm.clone(), auth, backup.clone());
             let shutdown_vmm = vmm.clone();
             let result = async {

@@ -20,6 +20,7 @@ const COORDINATION_LIMIT: usize = 64 * 1024;
 const COORDINATION_ATTEMPTS: usize = 8;
 const ORPHAN_GRACE_MS: i64 = 86_400_000;
 
+#[derive(Clone)]
 pub(super) struct S3 {
     client: Client,
     bucket: String,
@@ -82,6 +83,7 @@ pub(super) struct Guard<'a> {
     unresolved_write: bool,
 }
 
+#[derive(Clone)]
 pub(super) enum Encryption {
     Aes256,
     Bucket,
@@ -560,8 +562,13 @@ impl Guard<'_> {
         self.store.put_chunk(digest, data).await
     }
 
-    pub(super) async fn get_chunk(&self, digest: &str, len: usize) -> Result<Vec<u8>, BackupError> {
-        self.store.get_chunk(digest, len).await
+    pub(super) fn download_chunk(
+        &self,
+        digest: String,
+        len: usize,
+    ) -> impl Future<Output = Result<Vec<u8>, BackupError>> + Send + 'static + use<> {
+        let store = self.store.clone();
+        async move { store.get_chunk(&digest, len).await }
     }
 
     pub(super) async fn commit(&mut self, manifest: &Manifest) -> Result<(), BackupError> {
@@ -628,8 +635,8 @@ fn single_attempt() -> aws_sdk_s3::config::Builder {
 mod tests {
     use super::*;
     use crate::backup::{
-        BackupService, CHUNK, DEFAULT_COORDINATION_STALE_SECONDS, MIB, Policy, checksum,
-        tests::manifest,
+        BackupService, CHUNK, DEFAULT_COORDINATION_STALE_SECONDS, DEFAULT_FULL_VERIFY, MIB, Policy,
+        checksum, tests::manifest,
     };
     use axum::{
         Router,
@@ -643,6 +650,100 @@ mod tests {
         io::{Read, Seek, SeekFrom, Write},
         sync::{Arc, Mutex},
     };
+
+    fn test_store(address: std::net::SocketAddr) -> S3 {
+        let config = aws_sdk_s3::Config::builder()
+            .behavior_version(BehaviorVersion::latest())
+            .region(Region::new("us-east-1"))
+            .credentials_provider(aws_sdk_s3::config::Credentials::new(
+                "test", "test", None, None, "test",
+            ))
+            .endpoint_url(format!("http://{address}"))
+            .force_path_style(true)
+            .build();
+        S3 {
+            client: Client::from_conf(config),
+            bucket: "backups".into(),
+            account: None,
+            prefix: "test/v1/".into(),
+            encryption: Encryption::Bucket,
+        }
+    }
+
+    #[tokio::test]
+    async fn restore_downloads_concurrently_and_writes_at_manifest_offsets() {
+        let first = vec![41; CHUNK as usize];
+        let last = vec![73; MIB as usize];
+        let mut snapshot = manifest();
+        snapshot.chunks = vec![
+            super::super::Chunk {
+                index: 0,
+                sha256: checksum(&first),
+            },
+            super::super::Chunk {
+                index: 3,
+                sha256: checksum(&last),
+            },
+        ];
+        let received_last = Arc::new(tokio::sync::Notify::new());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let store = test_store(listener.local_addr().unwrap());
+        let router = Router::new()
+            .route(
+                &format!("/backups/{}", store.chunk_key(&snapshot.chunks[0].sha256)),
+                get({
+                    let received_last = Arc::clone(&received_last);
+                    move || async move {
+                        tokio::time::timeout(Duration::from_secs(2), received_last.notified())
+                            .await
+                            .map(|()| first)
+                            .map_err(|_| StatusCode::REQUEST_TIMEOUT)
+                    }
+                }),
+            )
+            .route(
+                &format!("/backups/{}", store.chunk_key(&snapshot.chunks[1].sha256)),
+                get(move || async move {
+                    received_last.notify_one();
+                    last
+                }),
+            );
+        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        tokio::task::spawn_blocking(move || {
+            let service = BackupService::new(
+                Some(store),
+                Policy::default(),
+                MIB,
+                1024 * MIB,
+                DEFAULT_FULL_VERIFY,
+                DEFAULT_COORDINATION_STALE_SECONDS,
+            );
+            let guard = Guard {
+                store: service.store().unwrap(),
+                id: Uuid::new_v4(),
+                gc: false,
+                unresolved_write: false,
+            };
+            let mut file = tempfile::tempfile().unwrap();
+            service
+                .download(&guard, &mut file, &snapshot, CreateCheck::default())
+                .unwrap();
+            file.rewind().unwrap();
+            let mut contents = Vec::new();
+            file.read_to_end(&mut contents).unwrap();
+            assert_eq!(
+                contents,
+                [
+                    vec![41; CHUNK as usize],
+                    vec![0; (2 * CHUNK) as usize],
+                    vec![73; MIB as usize]
+                ]
+                .concat()
+            );
+        })
+        .await
+        .unwrap();
+    }
 
     #[tokio::test]
     async fn coordination_probe_reports_stale_registrations_and_recovers() {
@@ -660,26 +761,13 @@ mod tests {
             }),
         );
         tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-        let config = aws_sdk_s3::Config::builder()
-            .behavior_version(BehaviorVersion::latest())
-            .region(Region::new("us-east-1"))
-            .credentials_provider(aws_sdk_s3::config::Credentials::new(
-                "test", "test", None, None, "test",
-            ))
-            .endpoint_url(format!("http://{address}"))
-            .force_path_style(true)
-            .build();
-        let store = S3 {
-            client: Client::from_conf(config),
-            bucket: "backups".into(),
-            account: None,
-            prefix: "test/v1/".into(),
-            encryption: Encryption::Bucket,
-        };
+        let store = test_store(address);
         let service = BackupService::new(
             Some(store),
             Policy::default(),
             MIB,
+            MIB,
+            DEFAULT_FULL_VERIFY,
             std::num::NonZeroU32::new(60).unwrap(),
         );
         let reply = |status, body| *response.lock().unwrap() = (status, body);
@@ -792,6 +880,8 @@ mod tests {
                 Some(store),
                 Policy::default(),
                 1024 * MIB,
+                1024 * MIB,
+                DEFAULT_FULL_VERIFY,
                 DEFAULT_COORDINATION_STALE_SECONDS,
             );
             let handle = tokio::runtime::Handle::current();
@@ -826,7 +916,7 @@ mod tests {
                 Ok(true)
             );
             service
-                .upload_chunks(&export, &mut disk, &mut first)
+                .upload_chunks(&export, &mut disk, &mut first, None)
                 .unwrap();
             assert_eq!(first.chunks[0].sha256, reused);
             assert_eq!(first.uploaded_bytes, MIB);
@@ -873,7 +963,7 @@ mod tests {
             assert_eq!(summary.source.labels["project"], "build-cache");
 
             let mut repeat = manifest();
-            service.upload(&mut disk, &mut repeat).unwrap();
+            service.upload(&mut disk, &mut repeat, None).unwrap();
             assert_eq!(repeat.uploaded_bytes, 0);
             assert_eq!(repeat.chunks, first.chunks);
             assert_eq!(service.list(None, None).unwrap().items.len(), 2);
@@ -943,6 +1033,160 @@ mod tests {
         .await
         .unwrap();
     }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    #[ignore = "requires MinIO and a reflink XFS mount at PP_BACKUP_TEST_XFS_DIR"]
+    async fn minio_incremental_xfs_round_trip() {
+        use std::os::{fd::AsRawFd, unix::fs::FileExt};
+
+        let directory = std::env::var_os("PP_BACKUP_TEST_XFS_DIR").expect("configure XFS mount");
+        let mut config = Config::from_env().unwrap().unwrap();
+        config.bucket = format!("paperplanes-xfs-{}", Uuid::new_v4().simple());
+        let store = S3::new(config).await;
+        store
+            .client
+            .create_bucket()
+            .bucket(&store.bucket)
+            .send()
+            .await
+            .unwrap();
+        tokio::task::spawn_blocking(move || {
+            let mut service = BackupService::new(
+                Some(store),
+                Policy::default(),
+                1024 * MIB,
+                1024 * MIB,
+                DEFAULT_FULL_VERIFY,
+                DEFAULT_COORDINATION_STALE_SECONDS,
+            );
+            let source = tempfile::tempfile_in(&directory).unwrap();
+            let size = 8 * CHUNK + MIB;
+            source.set_len(size).unwrap();
+            for index in [0, 1, 2, 4, 5, 7, 8] {
+                let len = (size - index * CHUNK).min(CHUNK);
+                source
+                    .write_all_at(&vec![index as u8 + 1; len as usize], index * CHUNK)
+                    .unwrap();
+            }
+            let sandbox = Uuid::new_v4();
+            let capture = |service: &BackupService, base: Option<&super::super::Base>| {
+                let mut disk = tempfile::tempfile_in(&directory).unwrap();
+                assert_eq!(
+                    unsafe { libc::ioctl(disk.as_raw_fd(), libc::FICLONE, source.as_raw_fd()) },
+                    0,
+                    "XFS reflink failed: {}",
+                    std::io::Error::last_os_error()
+                );
+                let mut snapshot = manifest();
+                snapshot.source.id = sandbox;
+                snapshot.disk.bytes = source.metadata().unwrap().len();
+                let verified_at = service.upload(&mut disk, &mut snapshot, base).unwrap();
+
+                let handle = tokio::runtime::Handle::current();
+                let transfer = handle
+                    .block_on(service.store().unwrap().transfer())
+                    .unwrap();
+                let mut recovered = tempfile::tempfile().unwrap();
+                service
+                    .download(&transfer, &mut recovered, &snapshot, CreateCheck::default())
+                    .unwrap();
+                handle.block_on(transfer.release()).unwrap();
+                assert_eq!(snapshot.disk.bytes, recovered.metadata().unwrap().len());
+                let mut expected = vec![0; CHUNK as usize];
+                let mut actual = vec![0; CHUNK as usize];
+                for offset in (0..snapshot.disk.bytes).step_by(CHUNK as usize) {
+                    let len = (snapshot.disk.bytes - offset).min(CHUNK) as usize;
+                    source.read_exact_at(&mut expected[..len], offset).unwrap();
+                    recovered.read_exact_at(&mut actual[..len], offset).unwrap();
+                    assert!(
+                        actual[..len] == expected[..len],
+                        "restored bytes differ at offset {offset}"
+                    );
+                }
+                service.bases().retain(disk, snapshot, verified_at);
+                service.bases().take(sandbox).unwrap()
+            };
+
+            let first = capture(&service, None);
+            let mtime = source.metadata().unwrap().modified().unwrap();
+            let mut random = 10249_u64;
+            for _ in 0..128 {
+                random ^= random << 13;
+                random ^= random >> 7;
+                random ^= random << 17;
+                let offset = (random % (3 * CHUNK / 4096)) * 4096;
+                source.write_all_at(&[0xfe; 4096], offset).unwrap();
+            }
+            // Allocate in an old hole and punch out a whole allocated chunk.
+            source
+                .write_all_at(&[0xab; 4096], 3 * CHUNK + 4096)
+                .unwrap();
+            assert_eq!(
+                unsafe {
+                    libc::fallocate(
+                        source.as_raw_fd(),
+                        libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE,
+                        (5 * CHUNK) as libc::off_t,
+                        CHUNK as libc::off_t,
+                    )
+                },
+                0
+            );
+            source
+                .set_times(std::fs::FileTimes::new().set_modified(mtime))
+                .unwrap();
+            assert_eq!(source.metadata().unwrap().modified().unwrap(), mtime);
+            assert_eq!(source.metadata().unwrap().len(), size);
+            let next = capture(&service, Some(&first));
+            assert_eq!(
+                next.verified_at, first.verified_at,
+                "expected the incremental path"
+            );
+            assert_eq!(next.manifest.uploaded_bytes, 4 * CHUNK);
+            assert!(!next.manifest.chunks.iter().any(|chunk| chunk.index == 5));
+            assert_eq!(
+                next.manifest.chunks.iter().find(|chunk| chunk.index == 7),
+                first.manifest.chunks.iter().find(|chunk| chunk.index == 7)
+            );
+
+            source.set_len(7 * CHUNK + MIB).unwrap();
+            let truncated = capture(&service, Some(&next));
+            assert!(truncated.verified_at > next.verified_at);
+            source.set_len(size).unwrap();
+            source.write_all_at(&[0xf0; 4096], size - 4096).unwrap();
+            let extended = capture(&service, Some(&truncated));
+            assert!(extended.verified_at > truncated.verified_at);
+
+            // A full verification is due even while the base is still valid.
+            service.full_verify = Duration::from_nanos(1);
+            let verified = capture(&service, Some(&extended));
+            assert!(verified.verified_at > extended.verified_at);
+            service.full_verify = DEFAULT_FULL_VERIFY;
+
+            // If the base manifest has expired, its chunks are no longer pinned
+            // by GC. Export must read the disk and repair missing objects.
+            let handle = tokio::runtime::Handle::current();
+            let store = service.store().unwrap();
+            let tail = &verified.manifest.chunks.last().unwrap().sha256;
+            handle
+                .block_on(store.delete(&store.manifest_key(verified.manifest.id, None)))
+                .unwrap();
+            handle
+                .block_on(store.delete(&store.chunk_key(tail)))
+                .unwrap();
+            let repaired = capture(&service, Some(&verified));
+            assert!(repaired.verified_at > verified.verified_at);
+            assert_eq!(repaired.manifest.uploaded_bytes, MIB);
+
+            let restarted = capture(&service, None);
+            assert!(restarted.verified_at > repaired.verified_at);
+            assert_eq!(restarted.manifest.chunks, repaired.manifest.chunks);
+        })
+        .await
+        .unwrap();
+    }
+
     #[tokio::test]
     #[ignore = "requires the MinIO service and PP_BACKUP_* settings"]
     async fn minio_state_backup_round_trip_hosted_isolation() {
@@ -1013,6 +1257,8 @@ mod tests {
             Some(bob),
             Policy::default(),
             MIB,
+            MIB,
+            DEFAULT_FULL_VERIFY,
             DEFAULT_COORDINATION_STALE_SECONDS,
         );
         // Even when a caller knows Alice's exact IDs, the isolated node rejects
