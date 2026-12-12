@@ -50,7 +50,8 @@ def neighbours(records, window, lane):
     samples.sort()
     p50 = samples[math.ceil(len(samples) * 0.50) - 1]
     p99 = samples[math.ceil(len(samples) * 0.99) - 1]
-    return f"{p50:.2f} / {p99:.2f} (n={len(samples):,}, {errors} errors)"
+    error_unit = "error" if errors == 1 else "errors"
+    return f"{p50:.2f} / {p99:.2f} (n={len(samples):,}, {errors} {error_unit})"
 
 
 def manifest_publication_ms(record):
