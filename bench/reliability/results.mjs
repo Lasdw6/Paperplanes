@@ -68,8 +68,11 @@ export function storageAdmissions(scenario, attempts, apiOffline = false) {
     return gated || event.status === 500 ||
       (['full-sandboxes', 'near-full-sandboxes'].includes(scenario) && event.outcome === 'capacity');
   }).length;
-  const ok = scenario === 'near-full-sandboxes'
-    ? attempts.length > 0 && attempts.every((event) => event.outcome === 'capacity')
+  const sandboxFault = scenario === 'near-full-sandboxes' || scenario === 'full-sandboxes';
+  const diskRejected = attempts.some((event) => event.outcome === 'capacity' &&
+    event.error?.details?.scope === 'host' && event.error.details.resource === 'disk');
+  const ok = sandboxFault
+    ? diskRejected && attempts.every((event) => event.outcome === 'capacity')
     : sqliteFault
     ? attempts.length > 0 && rejected === attempts.length
     : scenario === 'full-state'
