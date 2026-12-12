@@ -407,6 +407,24 @@ def check_public_certificate():
         assert not commands.certificate_exists("us-east-2", arn)
 
 
+def check_native_locking(case):
+    deployment = deepcopy(case)
+    deployment["state"].pop("dynamodb_table")
+    deployment["state"]["use_lockfile"] = True
+    assert commands.backend_config(deployment["state"])["use_lockfile"]
+    statements = policies(deployment)["provisioner"]["Statement"]
+    assert not any("dynamodb:" in str(row["Action"]) for row in statements)
+    lock, = [row for row in statements if "s3:DeleteObject" in row["Action"]]
+    assert lock["Resource"].endswith(deployment["state"]["key"] + ".tflock")
+    deployment["state"].pop("use_lockfile")
+    try:
+        commands.backend_config(deployment["state"])
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("An unlocked backend must fail closed.")
+
+
 def check_expiry(deployment, files):
     manifest = files / "expiry.tfvars.json"
     manifest.write_text(json.dumps({"deployment": deployment}))
@@ -430,6 +448,7 @@ def check_expiry(deployment, files):
 if __name__ == "__main__":
     case = json.loads((MODULE / "root/deployment.example.tfvars.json").read_text())["deployment"]
     check_policy(case)
+    check_native_locking(case)
     public = deepcopy(case)
     public["endpoint"] = {
         "mode": "public", "hostname": "runtime.example.com", "public_zone_id": "ZPUBLIC1",

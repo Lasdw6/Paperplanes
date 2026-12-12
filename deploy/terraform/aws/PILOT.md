@@ -16,8 +16,10 @@ Terraform state. Its outputs map directly to `state.bucket`, `state.key`,
 Check that its `Account` matches the installation. Set `state.use_lockfile`
 to `true`. Pass the customer-managed state KMS key ARN for guided onboarding.
 The template also supports SSE-S3 for disposable or manual installations.
-State stays versioned with public access blocked and TLS enforced. The pinned
-Terraform version acquires both S3 and DynamoDB locks. Restrict runner access
+State stays versioned with public access blocked and TLS enforced. Use `state.use_lockfile` on v2 controller stacks. The Terraform
+runner also acquires a DynamoDB lock when a legacy installation supplies a
+`state.dynamodb_table`. Keep the table configured while migrating runners that
+still use it. Restrict runner access
 to the exact state and lock objects, and keep state versions and stack
 deletion under the customer's setup identity.
 

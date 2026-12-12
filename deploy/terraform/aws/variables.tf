@@ -55,7 +55,7 @@ variable "deployment" {
       bucket         = string
       key            = string
       region         = string
-      dynamodb_table = string
+      dynamodb_table = optional(string)
       kms_key_id     = optional(string)
       use_lockfile   = optional(bool)
     }))

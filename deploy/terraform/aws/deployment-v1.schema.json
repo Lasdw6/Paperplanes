@@ -65,7 +65,7 @@
         "state": {
           "type": "object",
           "additionalProperties": false,
-          "required": ["bucket", "key", "region", "dynamodb_table", "use_lockfile"],
+          "required": ["bucket", "key", "region", "use_lockfile"],
           "properties": {
             "bucket": { "type": "string", "pattern": "^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$" },
             "key": { "type": "string", "pattern": "^installations/[a-z][a-z0-9-]{1,21}[a-z0-9]/terraform\\.tfstate$" },
