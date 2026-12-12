@@ -2,10 +2,11 @@
 """Time fault adapters or serve a loopback IMDSv2 Spot notice."""
 import argparse
 from datetime import datetime, timedelta, timezone
+import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 import secrets
 import shlex
@@ -27,7 +28,7 @@ def run(argv, env=None):
     return result.stdout
 
 
-def window(config, hold):
+def window(config, hold, verify=None):
     errors = (OSError, RuntimeError, subprocess.SubprocessError, ValueError)
     evidence = {}
     start = None
@@ -36,22 +37,45 @@ def window(config, hold):
         start = now()
         # Evidence should come from inside the impaired path, while the runner
         # concurrently probes its usual data-plane endpoint.
-        if "verify" in config:
+        if verify or "verify" in config:
             try:
-                evidence.update(json.loads(run(config["verify"])))
+                evidence.update(verify() if verify else json.loads(run(config["verify"])))
             except errors as error:
                 evidence["observation_error"] = str(error)
         time.sleep(max(0, hold - (now() - start) / 1000))
     except errors as error:
         evidence["apply_error"] = str(error)
     finally:
+        end = now()
         try:
             run(config["restore"])
         except errors as error:
             evidence["restore_error"] = str(error)
     restored = "restore_error" not in evidence
     return {**evidence, "applied": start is not None, "restored": restored,
-            "active_from_ms": start, "active_to_ms": now() if restored else None}
+            "active_from_ms": start, "active_to_ms": end if restored else None,
+            "restored_unix_ms": now() if restored else None}
+
+
+def runner_partition(config, context):
+    marker = next((item for item in context["markers"] if item["role"] == "agent"), None)
+    if not marker:
+        return {"applied": False, "observation_error": "No eligible running agent marker sentinel"}
+    host = config["host"]
+    script = config["host_script"]
+    token = config["marker_token_file"]
+    if (not re.fullmatch(r"[a-zA-Z0-9_.@:-]+", host)
+            or not all(PurePosixPath(path).is_absolute() for path in (script, token))):
+        raise ValueError("Use the control SSH host and absolute marker helper and token paths")
+
+    def verify():
+        start = now()
+        remote = shlex.join(["sudo", "-n", "python3", "-B", script, "marker", marker["id"], token])
+        evidence = json.loads(run(["ssh", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "--", host, remote]))
+        return {"independent_probe": {**evidence, "started_ms": start, "finished_ms": now(),
+                                      "route": "fixture loopback via control SSH"}}
+
+    return window(config, context["hold_seconds"], verify)
 
 
 def spot(config, hold):
@@ -80,6 +104,8 @@ def spot(config, hold):
             elif self.path == "/latest/meta-data/spot/instance-action":
                 observed.append(now())
                 self.send(200, response)
+            elif self.path == "/latest/meta-data/instance-id":
+                self.send(200, b"i-00000000000000000")
             else:
                 self.send(404)
 
@@ -87,19 +113,83 @@ def spot(config, hold):
             pass
 
     with ThreadingHTTPServer(("127.0.0.1", config.get("port", 0)), Handler) as server:
-        start = now()
+        evidence = {}
+        start = None
+        end = None
         worker = threading.Thread(target=server.serve_forever, daemon=True)
         worker.start()
         try:
             env = {**os.environ, "AWS_EC2_METADATA_SERVICE_ENDPOINT": f"http://127.0.0.1:{server.server_port}"}
-            evidence = json.loads(run(config["verify"], env)) if "verify" in config else {}
-            time.sleep(max(0, hold - (now() - start) / 1000))
+            if "verify" in config:
+                evidence = json.loads(run(config["verify"], env))
+            start = now()
+            time.sleep(hold)
+            end = now()
         finally:
             server.shutdown()
             worker.join()
+            if "restore" in config:
+                run(config["restore"])
     return {**evidence, "notice": action, "polls": len(observed), "applied": True,
             "notice_observed": bool(observed) and evidence.get("drain_observed") is True,
-            "active_from_ms": start, "active_to_ms": now()}
+            "active_from_ms": start, "active_to_ms": end, "restored_unix_ms": now()}
+
+
+def digest(path):
+    with Path(path).open("rb") as file:
+        return hashlib.file_digest(file, "sha256").hexdigest()
+
+
+def version_key(release):
+    version = re.fullmatch(r"v([0-9]+)\.([0-9]+)\.([0-9]+)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?", release)
+    if not version:
+        raise ValueError("Use a versioned runtime release for the upgrade rehearsal")
+    prerelease = version[4]
+    labels = tuple((0, int(label)) if label.isdigit() else (1, label)
+                   for label in prerelease.split(".")) if prerelease else ()
+    return tuple(map(int, version.groups()[:3])), prerelease is None, labels
+
+
+def upgrade(config, context):
+    installer = Path(config["installer"])
+    artifacts = Path(config["artifacts"])
+    checksums = config["checksums_sha256"]
+    release = config["release"]
+    installed = Path("/usr/local/bin/paperplanes")
+    release_file = Path("/var/lib/paperplanes/release")
+    before_version = release_file.read_text().strip()
+    before_sha = digest(installed)
+    active = context["active_sandboxes"]
+    if (not active or version_key(release) <= version_key(before_version)
+            or not installer.is_absolute() or not artifacts.is_absolute()
+            or digest(installer) != config["installer_sha256"] or digest(artifacts / "SHA256SUMS") != checksums):
+        raise ValueError("Upgrade needs active work and an independently verified successor installer and artifacts")
+    run(["sh", "-ec", 'cd "$1"; sha256sum --check --strict SHA256SUMS', "checksums", str(artifacts)])
+    candidate_sha = digest(artifacts / "paperplanes")
+    if candidate_sha == before_sha:
+        raise ValueError("The successor binary matches the baseline")
+    start = now()
+    invocation = subprocess.run([
+        "bash", str(installer), "--release", release, "--release-artifacts-dir", str(artifacts),
+        "--release-checksums-sha256", checksums, "--sandbox-dir", context["storage_dir"],
+    ], capture_output=True, text=True, timeout=180)
+    after_version = release_file.read_text().strip()
+    after_sha = digest(installed)
+    output = invocation.stdout + invocation.stderr
+    refused = invocation.returncode == 2 and before_version == after_version and before_sha == after_sha and any(
+        reason in output for reason in (
+            "Remove active sandboxes with the previous runtime before upgrading.",
+            "Drain sandboxes and stop the runtime services and node socket before installing.",
+            "The sandbox filesystem still has jails. Drain the node before staging a base image.",
+        )
+    )
+    return {"applied": True, "stock_installer": True, "active_from_ms": start,
+            "installed": invocation.returncode == 0 and after_version == release and after_sha == candidate_sha,
+            "refused_under_load": refused, "exit_code": invocation.returncode, "output": output[-16_384:],
+            "before_version": before_version, "after_version": after_version, "candidate_version": release,
+            "before_sha256": before_sha, "after_sha256": after_sha, "candidate_sha256": candidate_sha,
+            "installer_sha256": config["installer_sha256"], "checksums_sha256": checksums,
+            "active_sandboxes": active}
 
 
 def crash(config, context):
@@ -130,11 +220,12 @@ def crash(config, context):
             raise RuntimeError(f"Crash guard or injection failed: {error.stderr.strip()}") from error
     boot = armed.get("old_boot_id", context["boot_id"])
     try:
-        end = time.monotonic() + 145
+        end = time.monotonic() + 30 * 60
         while time.monotonic() < end:
             try:
                 new_boot = call(host_script, "boot-id", timeout=8)["boot_id"]
                 if new_boot != boot:
+                    platform_return = now()
                     break
             except (subprocess.SubprocessError, ValueError, KeyError):
                 pass
@@ -150,7 +241,8 @@ def crash(config, context):
             if original is None:
                 raise
             original.add_note(f"Crash guard restore failed: {cleanup}")
-    return {**result, **armed, "host_ready_unix_ms": now()}
+    return {**result, **armed, "new_boot_id": new_boot, "platform_return_unix_ms": platform_return,
+            "runtime_guard_released_unix_ms": now()}
 
 
 def interrupted(signum, _frame):
@@ -163,13 +255,17 @@ def main():
         signal.signal(signal.SIGHUP, interrupted)
 
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=("window", "spot", "crash"))
+    parser.add_argument("mode", choices=("window", "runner", "spot", "crash", "upgrade"))
     parser.add_argument("config", type=Path)
     args = parser.parse_args()
     config = json.loads(args.config.read_text())
     context = json.loads(os.environ["PP_RELIABILITY_CONTEXT"])
     if args.mode == "crash":
         result = crash(config, context)
+    elif args.mode == "runner":
+        result = runner_partition(config, context)
+    elif args.mode == "upgrade":
+        result = upgrade(config, context)
     else:
         result = window(config, context["hold_seconds"]) if args.mode == "window" else spot(config, context["hold_seconds"])
     print(json.dumps(result))

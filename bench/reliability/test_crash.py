@@ -1,9 +1,13 @@
+import errno
 import importlib.util
+from io import BytesIO
 import json
 from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+import sys
+from types import SimpleNamespace
 from unittest.mock import Mock, call, patch
 
 
@@ -118,3 +122,69 @@ class WindowHookTest(unittest.TestCase):
         self.assertTrue(result["restored"])
         self.assertEqual(result["observation_error"], "mount absent")
         self.assertGreaterEqual(result["active_to_ms"], result["active_from_ms"])
+
+    def test_runner_partition_checks_the_selected_agent_over_control_ssh(self):
+        config = {"apply": ["apply"], "restore": ["restore"], "host": "fixture-control",
+                  "host_script": "/opt/bench/host.py", "marker_token_file": "/etc/bench-token"}
+        context = {"hold_seconds": 0, "markers": [{"role": "parked", "id": "paused"},
+                                                  {"role": "agent", "id": "running"}]}
+        reply = json.dumps({"sandbox_id": "running", "status": 200, "sha256": "test", "exit_code": 0})
+        with patch.object(hooks, "run", side_effect=["", reply, ""]) as run:
+            result = hooks.runner_partition(config, context)
+        self.assertEqual(result["independent_probe"]["sandbox_id"], "running")
+        self.assertIn("host.py marker running /etc/bench-token", run.call_args_list[1].args[0][-1])
+        self.assertLessEqual(result["active_from_ms"], result["independent_probe"]["started_ms"])
+        self.assertGreaterEqual(result["active_to_ms"], result["independent_probe"]["finished_ms"])
+        self.assertFalse(hooks.runner_partition(config, {**context, "markers": []})["applied"])
+
+    def test_successor_version_ordering(self):
+        versions = ["v0.1.0-alpha.9", "v0.1.0-alpha.10", "v0.1.0", "v0.1.1-alpha.1"]
+        self.assertEqual(sorted(reversed(versions), key=hooks.version_key), versions)
+
+    def test_independent_marker_uses_direct_fixture_loopback(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        token = root / "operate"
+        token.write_text("fixture-token\n")
+        reply = BytesIO(b'{"stdout":"digest  /root/.paperplanes-reliability-marker","exit_code":0}')
+        reply.status = 200
+        with patch.object(host, "HTTPConnection") as connect:
+            connection = connect.return_value
+            connection.getresponse.return_value = reply
+            self.assertEqual(host.read_marker("sandbox", token), {
+                "sandbox_id": "sandbox", "status": 200, "exit_code": 0, "sha256": "digest",
+            })
+        connect.assert_called_once_with("127.0.0.1", 8080, timeout=6)
+        self.assertEqual(connection.request.call_args.args, ("POST", "/v0/sandboxes/sandbox/exec"))
+        self.assertEqual(connection.request.call_args.kwargs["headers"]["Authorization"], "Bearer fixture-token")
+        connection.close.assert_called_once()
+
+
+class FilesystemFaultTest(unittest.TestCase):
+    def test_root_fills_ext4_reserve_before_confirming_single_block_enospc(self):
+        block = 4096
+        reserve = SimpleNamespace(f_bavail=0, f_bfree=3, f_frsize=block)
+        free = SimpleNamespace(f_bavail=0, f_bfree=2, f_frsize=block)
+        full = SimpleNamespace(f_bavail=0, f_bfree=0, f_frsize=block)
+        enospc = OSError(errno.ENOSPC, "no space")
+        with patch.object(host.os, "statvfs", side_effect=[reserve, free, full, full], create=True), \
+                patch.object(host.os, "fstat", return_value=SimpleNamespace(st_size=0)), \
+                patch.object(host.os, "posix_fallocate", side_effect=[enospc, None, None, enospc], create=True) as fill:
+            result = host.allocate_until_full(5, host.STATE)
+        self.assertIs(result, full)
+        self.assertEqual(fill.call_args_list, [
+            call(5, 0, 3 * block), call(5, 0, block), call(5, block, 2 * block), call(5, 3 * block, block),
+        ])
+
+
+class SpotHookTest(unittest.TestCase):
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Spot consumer requires Linux utilities")
+    def test_consumer_fetches_authenticated_notice_and_leaves_sticky_marker(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        consumer = Path(__file__).resolve().parents[2] / "deploy/terraform/aws/host/spot.sh"
+        marker = root / "draining"
+        verify = ["bash", "-ec", 'PP_SPOT_DRAIN_FILE="$2" bash "$1" >&2; test -s "$2"; '
+                  'echo \'{"drain_observed":true}\'', "verify", str(consumer), str(marker)]
+        result = hooks.spot({"verify": verify}, 0)
+        self.assertTrue(result["notice_observed"])
+        self.assertEqual(result["polls"], 1)
+        self.assertEqual(json.loads(marker.read_text())["action"], "terminate")

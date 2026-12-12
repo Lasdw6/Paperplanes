@@ -2,7 +2,7 @@
 
 1. Tag the exact runtime or Pilot candidate. The tag workflow builds and attests the release assets and stages them in a GitHub draft. Download the draft assets with `gh release download VERSION` and verify `SHA256SUMS` with `gh attestation verify`. Keep the tag and draft assets fixed while collecting evidence.
 2. Install those assets on an empty, dedicated KVM host. For the runtime, check out the candidate tag and use the [runtime installer](../install.md) with the locally verified assets. Install Pilot using its release archive, and enroll it as a dedicated test host through the [Pilot install guide](https://github.com/Lasdw6/paperplanes-pilot/blob/main/docs/install.md). Record the exact versions and hashes of both installed binaries.
-3. Complete the [reboot preflight](#reboot-preflight), then calibrate density and run the [soak harness](../../bench/reliability/README.md) from an external Linux runner. Use the established 24-hour release run and cover the full fault matrix. The six-hour plan below is also suitable for a first validation run. The release report records a shorter run as incomplete unless the existing gate independently passes.
+3. Complete the [reboot preflight](#reboot-preflight), then calibrate density and run the [soak harness](../../bench/reliability/README.md) from an external Linux runner. Use at least 24 hours and size the calibrated workload and duration to exceed 100 steady sandbox-hours. Cover the full fault matrix and hold automatic package changes on both machines for the soak window. The six-hour plan below is also suitable for a first validation run. The release report records a shorter run as incomplete unless the existing gate independently passes.
 4. On an empty, dedicated hosted fixture, configure the [hosted management listener](../hosted-runtime.md) with the agent profile and a lease maximum of at least 24 seconds. Run the lease probe below using separate lifecycle and customer-delete token files. Use test credentials for the dedicated account and fixture.
 5. Store the soak, lease, fault, and host evidence where reviewers can access it. Link failures to issues with the relevant run ID, expected and observed behavior, and a reproduction. Keep the first run alongside any repeats. Any release with a flagged or incomplete gate needs an explicit owner decision in the report.
 6. Generate the runtime and Pilot reports in one `report.mjs` invocation with the same evidence and metadata. Use `--pilot-output-dir` for the Pilot checkout's `docs/reliability` directory. Submit each report at `docs/reliability/VERSION.md` in a PR. Once the applicable report is on `main`, dispatch the Release workflow with that version. It verifies the report against the tag and staged checksum, attaches it to the draft, and publishes the release.
@@ -50,7 +50,8 @@ recovery thresholds.
 For a device-mapper state fixture, run `crash-host` from the external runner
 and let the crash hook release its offline-disk guard. Verify that the same
 UUID returns writable and fresh create and exec round trips finish within 180
-seconds of the reset. Run the [dedicated SQLite I/O fault test](../../bench/reliability/README.md#fault-matrix)
+seconds of observing the new boot ID over SSH. Record platform return and
+end-to-end recovery separately. Run the [dedicated SQLite I/O fault test](../../bench/reliability/README.md#fault-matrix)
 and record mapper restoration, the writable mount, fresh writes within 60
 seconds of mapper restoration, and `PRAGMA quick_check`. During measurement,
 leave the mount, udev, and API service recovery to the installed units.

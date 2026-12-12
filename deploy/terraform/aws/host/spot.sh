@@ -2,24 +2,38 @@
 set -euo pipefail
 umask 077
 
-imds=http://169.254.169.254/latest
-metadata_token="$(curl -fsS --max-time 2 -X PUT "$imds/api/token" \
+endpoint=${AWS_EC2_METADATA_SERVICE_ENDPOINT:-http://169.254.169.254}
+if [[ "$endpoint" != http://169.254.169.254 && ! "$endpoint" =~ ^http://127\.0\.0\.1:[0-9]+$ ]]; then
+    echo "Use EC2 metadata or a loopback rehearsal endpoint." >&2
+    exit 2
+fi
+imds=$endpoint/latest
+metadata_token="$(curl -fsS --noproxy '*' --max-time 2 -X PUT "$imds/api/token" \
     -H 'X-aws-ec2-metadata-token-ttl-seconds: 60')"
 metadata() {
-    curl -sS --max-time 2 -H "X-aws-ec2-metadata-token: $metadata_token" "$@"
+    curl -sS --noproxy '*' --max-time 2 -H "X-aws-ec2-metadata-token: $metadata_token" "$@"
 }
 notice="$(mktemp)"
 trap 'rm -f -- "$notice"' EXIT
 code="$(metadata -o "$notice" -w '%{http_code}' "$imds/meta-data/spot/instance-action")"
 [[ "$code" != 404 ]] || exit 0
 [[ "$code" == 200 ]]
-jq -e '.action == "terminate" and (.time | type == "string")' "$notice" >/dev/null
+jq -e '(.action | IN("terminate", "stop", "hibernate")) and (.time | type == "string")' "$notice" >/dev/null
+date -u -d "$(jq -r .time "$notice")" >/dev/null
 instance="$(metadata -f "$imds/meta-data/instance-id")"
 
-status=pending
+# Fence new VMM admissions immediately, independently of hosted enrollment
+# and the CloudWatch path. Existing guests can still serve and checkpoint.
+marker=/run/paperplanes-spot-draining
+if [[ "$endpoint" != http://169.254.169.254 ]]; then
+    marker=${PP_SPOT_DRAIN_FILE:-$marker}
+fi
+install -m 0600 "$notice" "$marker"
+status=locally-draining
 # Repeat idempotently until the local runtime acknowledges the cordon. Its
 # hosted data listener and active leases remain up until EC2 terminates.
 if [[ -r /etc/paperplanes/hosted.json && -r /var/lib/paperplanes-bootstrap/lifecycle ]]; then
+    status=pending
     deadline=$(( $(date +%s%3N) + 3000 ))
     body="$(jq -c --arg id "aws-spot-$instance" --argjson deadline "$deadline" '
         .enrollment | {account_id, host_id, mutation_id:$id, draining:true, budget:{deadline_ms:$deadline,remaining_ms:3000}}
@@ -38,8 +52,11 @@ if [[ -r "$reported" && "$(cat "$reported")" == "$message" ]]; then
     exit 0
 fi
 printf '%s\n' "$message"
+if [[ ! -r /etc/paperplanes-bootstrap.json ]] ||
+    ! group="$(jq -er '.spot_log_group // empty' /etc/paperplanes-bootstrap.json)"; then
+    exit 0
+fi
 region="$(jq -er .region /etc/paperplanes-bootstrap.json)"
-group="$(jq -er .spot_log_group /etc/paperplanes-bootstrap.json)"
 events="$(jq -cn --argjson timestamp "$(date +%s%3N)" --arg message "$message" \
     '[{timestamp:$timestamp, message:$message}]')"
 AWS_MAX_ATTEMPTS=1 aws --no-cli-pager --region "$region" --cli-connect-timeout 3 \

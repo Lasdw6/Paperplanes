@@ -21,7 +21,7 @@ export const scenarios = {
   'guest-oom': { max_ms: 30_000, preserve: true },
   'clock-skew': { max_ms: 30_000, preserve: true, held: true },
   'runner-loss': { max_ms: 30_000, preserve: true, hook: true },
-  'spot-notice': { max_ms: 30_000, preserve: true, available: true, hook: true },
+  'spot-notice': { max_ms: 30_000, preserve: true, held: true, hook: true },
   upgrade: { max_ms: 180_000, hook: true },
 };
 
@@ -68,8 +68,11 @@ export function storageAdmissions(scenario, attempts, apiOffline = false) {
     return gated || event.status === 500 ||
       (['full-sandboxes', 'near-full-sandboxes'].includes(scenario) && event.outcome === 'capacity');
   }).length;
-  const ok = scenario === 'near-full-sandboxes'
-    ? attempts.length > 0 && attempts.every((event) => event.outcome === 'capacity')
+  const sandboxFault = scenario === 'near-full-sandboxes' || scenario === 'full-sandboxes';
+  const diskRejected = attempts.some((event) => event.outcome === 'capacity' &&
+    event.error?.details?.scope === 'host' && event.error.details.resource === 'disk');
+  const ok = sandboxFault
+    ? diskRejected && attempts.every((event) => event.outcome === 'capacity')
     : sqliteFault
     ? attempts.length > 0 && rejected === attempts.length
     : scenario === 'full-state'
@@ -89,6 +92,23 @@ export function exposure(from, to, windows) {
   const all = Math.max(0, to - from);
   const injected = windows.reduce((sum, [a, b]) => sum + Math.max(0, Math.min(to, b) - Math.max(from, a)), 0);
   return { all, steady: Math.max(0, all - injected) };
+}
+
+export function simultaneousRoleExposure(intervals, windows) {
+  const roles = new Map();
+  const changes = intervals.flatMap(({ role, from, to }) => to > from
+    ? [{ at: from, role, delta: 1 }, { at: to, role, delta: -1 }] : []);
+  changes.sort((a, b) => a.at - b.at);
+  let previous = 0;
+  let steady = 0;
+  for (const { at, role, delta } of changes) {
+    if (roles.size === 3) steady += exposure(previous, at, windows).steady;
+    const count = (roles.get(role) ?? 0) + delta;
+    if (count) roles.set(role, count);
+    else roles.delete(role);
+    previous = at;
+  }
+  return steady;
 }
 
 export class SliCounters {
