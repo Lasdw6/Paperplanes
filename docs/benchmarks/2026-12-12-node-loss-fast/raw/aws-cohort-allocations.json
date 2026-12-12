@@ -1,0 +1,65 @@
+[
+  {
+    "trials": [
+      1,
+      2
+    ],
+    "warm_replacement": {
+      "id": "i-00540a791c222944d",
+      "requested_unix": 1797097826.724642,
+      "purchase_option": "on-demand",
+      "spot_request": null
+    },
+    "sources": [
+      {
+        "id": "i-096fa04d35438529b",
+        "requested_unix": 1797097825.6990871,
+        "purchase_option": "on-demand",
+        "spot_request": null
+      },
+      {
+        "id": "i-0e149ec42a21ffa52",
+        "requested_unix": 1797098825.9131563,
+        "purchase_option": "spot",
+        "spot_request": "sir-r4zi3whj"
+      },
+      {
+        "id": "i-0a350d31707d6856c",
+        "requested_unix": 1797102021.2325084,
+        "purchase_option": "spot",
+        "spot_request": "sir-4ixi197g"
+      },
+      {
+        "id": "i-0289a4f37887660ae",
+        "requested_unix": 1797106117.6165469,
+        "purchase_option": "spot",
+        "spot_request": "sir-dv8g39qj"
+      }
+    ]
+  },
+  {
+    "trials": [
+      3
+    ],
+    "warm_replacement": {
+      "id": "i-048a6d265ad206c1e",
+      "requested_unix": 1797097995.2123642,
+      "purchase_option": "on-demand",
+      "spot_request": null
+    },
+    "sources": [
+      {
+        "id": "i-0c24f6dfaa048c5b2",
+        "requested_unix": 1797099947.2911863,
+        "purchase_option": "spot",
+        "spot_request": "sir-2k3g3bqg"
+      },
+      {
+        "id": "i-002d3209bb1862175",
+        "requested_unix": 1797103135.1391027,
+        "purchase_option": "spot",
+        "spot_request": "sir-p1yi1gek"
+      }
+    ]
+  }
+]

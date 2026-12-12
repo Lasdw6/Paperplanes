@@ -243,13 +243,19 @@ def latency(runtime, neighbour, operation):
     return value, {"duration_ms": duration, **results}
 
 
-def snapshot_details(fixture, prefix, snapshot):
+def snapshot_details(fixture, prefix, snapshot, estimate_cost=True):
     key = f"{prefix}/v1/manifests/{snapshot['id']}.json"
     response = fixture.s3.get_object(Bucket=fixture.bucket, Key=key)
     assert response["ServerSideEncryption"] == "AES256"
     data = json.load(response["Body"])
     chunks = data["chunks"]
     unique = len({item["sha256"] for item in chunks})
+    details = {**snapshot, "manifest_bytes": response["ContentLength"],
+               "manifest_last_modified": response["LastModified"].isoformat(),
+               "sse": response["ServerSideEncryption"],
+               "chunk_references": len(chunks), "unique_chunk_references": unique}
+    if not estimate_cost:
+        return details
     chunk_bytes = snapshot["uploaded_bytes"]
     puts = chunk_bytes // (4 * MIB) + 3
     # One HEAD per referenced chunk, GET+PUT at registration and release,
@@ -257,17 +263,50 @@ def snapshot_details(fixture, prefix, snapshot):
     # are outside this source-derived estimate.
     reads = len(chunks) + 2
     bytes_stored = chunk_bytes + response["ContentLength"]
-    return {**snapshot, "manifest_bytes": response["ContentLength"],
-            "manifest_last_modified": response["LastModified"].isoformat(),
-            "sse": response["ServerSideEncryption"],
-            "chunk_references": len(chunks), "unique_chunk_references": unique,
+    return {**details,
             "estimated_s3_puts": puts, "estimated_s3_gets_or_heads": reads,
             "estimated_s3_request_usd": puts * 0.005 / 1000 + reads * 0.0004 / 1000,
             "marginal_storage_bytes": bytes_stored,
             "estimated_s3_storage_usd_per_month": bytes_stored / GIB * 0.023}
 
 
-def manual(work, host, run_id, kind, cap, destination):
+def overwrite_payload(runtime, victim, kind, count):
+    script = """
+import os
+from pathlib import Path
+import sys
+
+kind, synthetic_path, count = sys.argv[1:]
+remaining = int(count)
+if kind == 'dev':
+    files = sorted(path for path in Path('/root/workspace/target').rglob('*')
+                   if not path.is_symlink() and path.is_file())
+    files.sort(key=lambda path: path.stat().st_size, reverse=True)
+else:
+    files = [Path(synthetic_path)]
+
+for path in files:
+    if not remaining:
+        break
+    changed = min(remaining, path.stat().st_size)
+    if not changed:
+        continue
+    with path.open('r+b', buffering=0) as file:
+        while changed:
+            block = os.urandom(min(changed, 1024 ** 2))
+            written = file.write(block)
+            if written != len(block):
+                raise OSError(f'short write in {path}')
+            changed -= written
+            remaining -= written
+        os.fsync(file.fileno())
+if remaining:
+    raise ValueError(f'payload has {remaining} fewer writable bytes than requested')
+"""
+    runtime.exec(victim, "python3", "-c", script, kind, gate.PAYLOAD, str(count))
+
+
+def manual(work, host, run_id, kind, cap, destination, churn_percent=0):
     prefix = f"benchmark/{run_id}/manual-{cap}"
     runtime = host.configure(run_id, prefix, cap)
     victim = runtime.create()
@@ -277,18 +316,30 @@ def manual(work, host, run_id, kind, cap, destination):
         result = {"kind": kind, "configured_cap_mib_s": cap, "payload": payload(runtime, victim, kind)}
         _, result["baseline"] = latency(neighbour_runtime, neighbour, lambda: time.sleep(60))
         dump(destination, result)
-        for label in ("full", "incremental") if cap == DEFAULT_RATE else ("full",):
+        phases = ["full"]
+        if cap == DEFAULT_RATE:
+            phases.append("incremental")
+            if churn_percent:
+                phases.append("churn")
+        for label in phases:
+            changed_bytes = None
             if label == "incremental":
                 runtime.exec(victim, "dd", "if=/dev/urandom", "of=/root/node-loss-small-change",
                              "bs=1M", "count=1", "conv=fsync", "status=none")
+                changed_bytes = MIB
+            elif label == "churn":
+                changed_bytes = result["payload"]["bytes"] * churn_percent // 100
+                overwrite_payload(runtime, victim, kind, changed_bytes)
             (snapshot, begin, accepted), stats = latency(
                 neighbour_runtime, neighbour, lambda: gate.capture(runtime, victim, TRANSFER_TIMEOUT),
             )
-            data = snapshot_details(Fixture(work), prefix, snapshot)
+            data = snapshot_details(Fixture(work), prefix, snapshot, estimate_cost=not churn_percent)
             data["observed_ms"] = stats["duration_ms"]
             data["capture_ack_ms"] = accepted - begin
             data["uploaded_mib_s"] = snapshot["uploaded_bytes"] / MIB / (stats["duration_ms"] / 1000)
             result[label] = {"snapshot": data, "neighbours": stats}
+            if churn_percent and changed_bytes is not None:
+                result[label]["guest_bytes_written"] = changed_bytes
             dump(destination, result)
             print(f"{run_id} manual {cap} {label} {data['observed_ms'] / 1000:.2f}s", flush=True)
     finally:
@@ -335,14 +386,21 @@ def observe_loss(source):
     raise RuntimeError("source API still responded after abrupt stop")
 
 
-def recover(work, source, replacement, run_id, kind, mode, destination, schedule_dwell, terminate, retry):
+def recover(work, source, replacement, run_id, kind, mode, destination, schedule_dwell, terminate, retry,
+            restore_cleanup=None):
     scheduled = mode == "scheduled"
+    restore_load = restore_cleanup is not None
     prefix = f"benchmark/{run_id}/{mode}{retry}"
     replace_runtime = replacement.configure(run_id, prefix, DEFAULT_RATE)
     runtime = source.configure(run_id, prefix, DEFAULT_RATE, SCHEDULE if scheduled else 0, not scheduled)
     report = {"kind": kind, "mode": mode, "prefix": prefix, "source": source.id, "replacement": replacement.id,
               "configured_interval_seconds": SCHEDULE if scheduled else 0,
               "configured_on_stop": not scheduled, "scheduled_post_commit_dwell_s": schedule_dwell}
+    if restore_load:
+        neighbour_runtime = Runtime(replacement.url, replacement.token, "agent", run_id)
+        neighbour = neighbour_runtime.create()
+        restore_cleanup.callback(neighbour_runtime.delete, neighbour)
+        _, report["restore_baseline"] = latency(neighbour_runtime, neighbour, lambda: time.sleep(60))
     source_time_begin = unix_ms()
     source_ms = int(source.remote("date +%s%3N").strip())
     source_time_end = unix_ms()
@@ -411,18 +469,28 @@ def recover(work, source, replacement, run_id, kind, mode, destination, schedule
     candidates = [replace_runtime.call("GET", f"/v0/snapshots/{id_}") for id_ in discovered["items"]]
     snapshot = max((item for item in candidates if item["source"]["id"] == victim),
                    key=lambda item: item["captured_at_ms"])
-    restore_start = clock_ms()
-    restored = replace_runtime.call("POST", f"/v0/snapshots/{snapshot['id']}/restore",
-                                    code=201, timeout=TRANSFER_TIMEOUT)
-    api_ready = clock_ms()
-    replace_runtime.exec(restored["id"], "true")
-    exec_ready = clock_ms()
+
+    def restore():
+        restore_start = clock_ms()
+        restored = replace_runtime.call("POST", f"/v0/snapshots/{snapshot['id']}/restore",
+                                        code=201, timeout=TRANSFER_TIMEOUT)
+        api_ready = clock_ms()
+        replace_runtime.exec(restored["id"], "true")
+        return restored, restore_start, api_ready, clock_ms()
+
+    if restore_load:
+        times, report["restore_neighbours"] = latency(neighbour_runtime, neighbour, restore)
+        restore_cleanup.close()
+        dump(destination, report)
+    else:
+        times = restore()
+    restored, restore_start, api_ready, exec_ready = times
     assert restored["id"] != victim and restored["labels"] == runtime.labels
     sequence = int(replace_runtime.exec(restored["id"], "tail", "-1", MARKER))
     assert 1 <= sequence <= len(writes)
     verify_payload(replace_runtime, restored["id"], kind, report["payload"])
     verified = clock_ms()
-    report["snapshot"] = snapshot_details(fixture, prefix, snapshot)
+    report["snapshot"] = snapshot_details(fixture, prefix, snapshot, estimate_cost=not restore_load)
     report.update({
         "rto_fault_request_to_running_ms": api_ready - fault_start,
         "rto_fault_request_to_exec_ms": exec_ready - fault_start,
@@ -480,6 +548,11 @@ def main():
     parser.add_argument("--spot-fallback", action="store_true",
                         help="Use same-type one-time Spot capacity if an On-Demand source cannot launch")
     parser.add_argument("--resume", action="store_true", help="Reuse completed measurements with the same label")
+    parser.add_argument("--churn-percent", type=int, choices=range(0, 101), default=0,
+                        metavar="PERCENT", help="Measure another incremental export after overwriting payload bytes")
+    parser.add_argument("--restore-load", action="store_true", help="Sample co-located latency on the replacement")
+    parser.add_argument("--scheduled-only", action="store_true", help="Measure only the periodic recovery policy")
+    parser.add_argument("--default-export-rate-only", action="store_true", help="Skip full export at the raised rate")
     args = parser.parse_args()
     if not re.fullmatch(r"[a-z0-9-]{0,32}", args.label) or args.trials < 1 or args.start_trial < 1:
         parser.error("use positive trial numbers and a label of up to 32 lowercase letters, digits or hyphens")
@@ -515,20 +588,25 @@ def main():
                     for kind in args.payloads]
         for slot, (trial, kind) in enumerate(schedule):
             run_id = f"{kind}-{trial}{args.label}"
-            caps = (DEFAULT_RATE, RAISED_RATE) if trial % 2 else (RAISED_RATE, DEFAULT_RATE)
+            caps = (DEFAULT_RATE,) if args.default_export_rate_only else (DEFAULT_RATE, RAISED_RATE)
+            if trial % 2 == 0:
+                caps = caps[::-1]
             for cap in caps:
                 destination = args.output / f"{run_id}-manual-{cap}.json"
-                completed = args.resume and destination.exists() and (
-                    "incremental" if cap == DEFAULT_RATE else "full"
-                ) in json.loads(destination.read_text(encoding="utf-8"))
+                final_phase = "full"
+                if cap == DEFAULT_RATE:
+                    final_phase = "churn" if args.churn_percent else "incremental"
+                completed = (args.resume and destination.exists()
+                             and final_phase in json.loads(destination.read_text(encoding="utf-8")))
                 if not completed:
                     retry = ""
                     if args.resume and destination.exists():
                         stamp = str(unix_ms())
                         destination.rename(destination.with_name(f"incomplete-{stamp}-{destination.name}"))
                         retry = f"-retry-{stamp}"
-                    manual(args.work, source, run_id + retry, kind, cap, destination)
-            for mode in ("scheduled", "on-stop"):
+                    manual(args.work, source, run_id + retry, kind, cap, destination, args.churn_percent)
+            modes = ("scheduled",) if args.scheduled_only else ("scheduled", "on-stop")
+            for mode in modes:
                 result_path = args.output / f"{run_id}-{mode}.json"
                 retry = ""
                 if args.resume and result_path.exists():
@@ -539,9 +617,11 @@ def main():
                     stamp = str(unix_ms())
                     result_path.rename(result_path.with_name(f"incomplete-{stamp}-{result_path.name}"))
                     retry = f"-retry-{stamp}"
-                recover(args.work, source, replacement, run_id, kind, mode, result_path,
-                        (0, 60, 120)[(trial - 1) % 3] if mode == "scheduled" else 0, args.terminate_source, retry)
-                if mode == "scheduled" or slot < len(schedule) - 1:
+                with ExitStack() as restore_cleanup:
+                    recover(args.work, source, replacement, run_id, kind, mode, result_path,
+                            (0, 60, 120)[(trial - 1) % 3] if mode == "scheduled" else 0, args.terminate_source, retry,
+                            restore_cleanup if args.restore_load else None)
+                if mode != modes[-1] or slot < len(schedule) - 1:
                     if args.terminate_source:
                         source.close()
                         fixture = Fixture(args.work)

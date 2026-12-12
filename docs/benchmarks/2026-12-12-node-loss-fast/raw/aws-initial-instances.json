@@ -1,0 +1,76 @@
+[
+    {
+        "id": "i-096fa04d35438529b",
+        "type": "m5zn.metal",
+        "state": "running",
+        "az": "us-east-2b",
+        "ami": "ami-05ae021d2a6f8d5a2",
+        "market": null,
+        "launch_time": "2026-12-12T17:50:27+00:00",
+        "volumes": [
+            {
+                "id": "vol-05c497fe4b6b7e267",
+                "delete_on_termination": true
+            },
+            {
+                "id": "vol-07a25b4462239f46c",
+                "delete_on_termination": true
+            }
+        ],
+        "tags": [
+            {
+                "Key": "Name",
+                "Value": "pp-node-loss-c8ba0500a2"
+            },
+            {
+                "Key": "PaperplanesNodeLoss",
+                "Value": "pp-node-loss-c8ba0500a2"
+            },
+            {
+                "Key": "BenchmarkHost",
+                "Value": "source"
+            },
+            {
+                "Key": "BenchmarkGeneration",
+                "Value": "1"
+            }
+        ]
+    },
+    {
+        "id": "i-00540a791c222944d",
+        "type": "m5zn.metal",
+        "state": "running",
+        "az": "us-east-2b",
+        "ami": "ami-05ae021d2a6f8d5a2",
+        "market": null,
+        "launch_time": "2026-12-12T17:50:29+00:00",
+        "volumes": [
+            {
+                "id": "vol-0cab6c2a297429a7d",
+                "delete_on_termination": true
+            },
+            {
+                "id": "vol-067e67ac4f22b63d4",
+                "delete_on_termination": true
+            }
+        ],
+        "tags": [
+            {
+                "Key": "BenchmarkHost",
+                "Value": "replacement"
+            },
+            {
+                "Key": "Name",
+                "Value": "pp-node-loss-c8ba0500a2"
+            },
+            {
+                "Key": "BenchmarkGeneration",
+                "Value": "1"
+            },
+            {
+                "Key": "PaperplanesNodeLoss",
+                "Value": "pp-node-loss-c8ba0500a2"
+            }
+        ]
+    }
+]
