@@ -153,7 +153,11 @@
         "hostname": { "$ref": "#/$defs/hostname", "maxLength": 64 },
         "certificate_mode": { "enum": ["acm-dns", "acm-customer"] },
         "public_zone_id": { "$ref": "#/$defs/zone_id" },
+        "managed_public_zone": { "const": true },
         "public_certificate_arn": { "type": "string", "pattern": "^arn:aws(-cn|-us-gov)?:acm:[a-z0-9-]+:[0-9]{12}:certificate/[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$" }
+      },
+      "dependentSchemas": {
+        "managed_public_zone": { "properties": { "certificate_mode": { "const": "acm-dns" } } }
       }
     }
   }

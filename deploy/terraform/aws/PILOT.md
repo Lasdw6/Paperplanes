@@ -117,6 +117,12 @@ Terraform. Use the [enrollment procedure](../../../docs/aws-hosted.md#4-enroll-i
 for staging semantics. Pilot must check bootstrap, TLS and profile readiness
 and verify reachability from the client network before declaring success.
 
+For an endpoint using a public hosted zone created by the controller stack,
+set `managed_public_zone: true` in the endpoint manifest. Terraform verifies
+that the supplied zone is public and its apex matches the runtime hostname.
+Terraform manages the ACM validation record and runtime alias in that zone.
+The controller stack manages the zone's lifetime.
+
 ## Teardown
 
 Drain the deployment, preserve any approved retained data, and capture a

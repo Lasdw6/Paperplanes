@@ -37,6 +37,7 @@ variable "deployment" {
       mode                   = string
       hostname               = string
       public_zone_id         = optional(string)
+      managed_public_zone    = optional(bool, false)
       private_zone_id        = optional(string)
       public_certificate_arn = optional(string)
       certificate_mode       = optional(string)
@@ -125,6 +126,14 @@ variable "deployment" {
       )
     )
     error_message = "Use a lowercase DNS hostname. Public mode requires a Route 53 zone ID and a hostname of at most 64 octets for ACM. Private mode can reuse a private zone ID with an existing VPC."
+  }
+
+  validation {
+    condition = !var.deployment.endpoint.managed_public_zone || (
+      var.deployment.endpoint.mode == "public" && var.deployment.endpoint.certificate_mode == "acm-dns" &&
+      var.deployment.endpoint.public_certificate_arn == null
+    )
+    error_message = "A controller-managed hosted zone requires a public endpoint with an ACM DNS certificate."
   }
 
   validation {
