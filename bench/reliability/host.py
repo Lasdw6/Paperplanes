@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Read the benchmark host or inject a fault into its dedicated runtime."""
 import argparse
+from contextlib import closing
 import errno
+from http.client import HTTPConnection
 import json
 import mmap
 import os
@@ -15,8 +17,6 @@ import subprocess
 import sys
 import time
 import tomllib
-from urllib.error import HTTPError
-from urllib.request import Request, urlopen
 from urllib.parse import urlparse
 from uuid import UUID
 
@@ -241,17 +241,19 @@ def unix_ms():
 
 def read_marker(sandbox_id, token_file):
     guest_path = "/root/.paperplanes-reliability-marker"
-    request = Request(f"http://127.0.0.1:8080/v0/sandboxes/{sandbox_id}/exec",
-                      data=json.dumps({"argv": ["sha256sum", guest_path], "timeout_ms": 4000}).encode(),
-                      headers={"Content-Type": "application/json",
-                               "Authorization": "Bearer " + token_file.read_text().strip()})
-    try:
-        with urlopen(request, timeout=6) as response:
+    evidence = {"sandbox_id": sandbox_id}
+    with closing(HTTPConnection("127.0.0.1", 8080, timeout=6)) as connection:
+        connection.request("POST", f"/v0/sandboxes/{sandbox_id}/exec",
+                           body=json.dumps({"argv": ["sha256sum", guest_path], "timeout_ms": 4000}),
+                           headers={"Content-Type": "application/json",
+                                    "Authorization": "Bearer " + token_file.read_text().strip()})
+        with connection.getresponse() as response:
+            evidence["status"] = response.status
+            if response.status != 200:
+                return evidence
             body = json.load(response)
-            return {"sandbox_id": sandbox_id, "status": response.status, "exit_code": body.get("exit_code"),
+            return {**evidence, "exit_code": body.get("exit_code"),
                     "sha256": body["stdout"].split()[0] if body.get("stdout") else None}
-    except HTTPError as error:
-        return {"sandbox_id": sandbox_id, "status": error.code}
 
 
 def allocate_until_full(fd, path):

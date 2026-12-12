@@ -1,5 +1,6 @@
 import errno
 import importlib.util
+from io import BytesIO
 import json
 from pathlib import Path
 import subprocess
@@ -139,6 +140,23 @@ class WindowHookTest(unittest.TestCase):
     def test_successor_version_ordering(self):
         versions = ["v0.1.0-alpha.9", "v0.1.0-alpha.10", "v0.1.0", "v0.1.1-alpha.1"]
         self.assertEqual(sorted(reversed(versions), key=hooks.version_key), versions)
+
+    def test_independent_marker_uses_direct_fixture_loopback(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        token = root / "operate"
+        token.write_text("fixture-token\n")
+        reply = BytesIO(b'{"stdout":"digest  /root/.paperplanes-reliability-marker","exit_code":0}')
+        reply.status = 200
+        with patch.object(host, "HTTPConnection") as connect:
+            connection = connect.return_value
+            connection.getresponse.return_value = reply
+            self.assertEqual(host.read_marker("sandbox", token), {
+                "sandbox_id": "sandbox", "status": 200, "exit_code": 0, "sha256": "digest",
+            })
+        connect.assert_called_once_with("127.0.0.1", 8080, timeout=6)
+        self.assertEqual(connection.request.call_args.args, ("POST", "/v0/sandboxes/sandbox/exec"))
+        self.assertEqual(connection.request.call_args.kwargs["headers"]["Authorization"], "Bearer fixture-token")
+        connection.close.assert_called_once()
 
 
 class FilesystemFaultTest(unittest.TestCase):

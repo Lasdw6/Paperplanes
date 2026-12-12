@@ -38,16 +38,16 @@ case "${1:-}" in
                 false
             fi
             if systemctl is-active --quiet "$unit"; then printf '%s\n' "$unit" >> "$state/active"; fi
-            systemctl mask --now "$unit" >&2
             printf '%s\n' "$unit" >> "$state/masks"
+            systemctl mask --now "$unit" >&2
         done
         held=$(apt-mark showhold)
         for package in "${packages[@]}"; do
             if dpkg-query -W -f='${db:Status-Status}' "$package" 2>/dev/null | grep -qx installed; then
                 printf '%s\n' "$package" >> "$state/packages"
                 if ! grep -qx "$package" <<< "$held"; then
-                    apt-mark hold "$package" >&2
                     printf '%s\n' "$package" >> "$state/holds"
+                    apt-mark hold "$package" >&2
                 fi
             fi
         done
