@@ -3,10 +3,19 @@
 The hosted API manages sandboxes on your enrolled hosts. Guest commands and
 files go directly to your runtime over HTTPS.
 
-Install on Node.js 22.19 or newer.
+Install on Node.js 22.19 or newer. Build the npm tarball from the pinned
+public source archive and keep it with your app so its local dependency
+can be installed again.
 
 ```sh
-npm install @paperplanes/sdk
+commit=bdb5d5a399aaeefcf7b84c2d117142dc5536a4ef
+src=$(mktemp -d)
+app_dir=$PWD
+curl -fsSL "https://codeload.github.com/Lasdw6/Paperplanes/tar.gz/$commit" -o "$src/source.tar.gz"
+tar -xzf "$src/source.tar.gz" -C "$src" --strip-components=1
+npm --prefix "$src/packages/sdk" ci --ignore-scripts
+(cd "$src/packages/sdk" && npm pack --pack-destination "$app_dir")
+npm install ./paperplanes-sdk-0.1.0.tgz
 ```
 
 ## Quickstart for E2B and Daytona users
@@ -121,7 +130,7 @@ transfers support up to 1 MiB at absolute guest paths.
 Install the adapter's peers on Linux or macOS.
 
 ```sh
-npm install @paperplanes/sdk @computesdk/provider computesdk
+npm install ./paperplanes-sdk-0.1.0.tgz @computesdk/provider@2.1.34 computesdk@4.1.28
 ```
 
 Keep your ComputeSDK instance calls and change the configured provider,
@@ -178,8 +187,7 @@ unsupported in this release. Directory listings that exceed the runtime's
 Run `npm run check` and `npm test` with Node.js, OpenSSL, and the
 [Python SDK](../sdk-python/README.md) installed in the Python 3 environment.
 The tests exercise the [managed migration fixtures](../../contracts/sdk-migration/v1/README.md).
-The unit tests use the [public OpenAPI snapshot](test/fixtures/openapi.json) pinned to
-[pprplanes commit dc95f60](https://github.com/Lasdw6/pprplanes/blob/dc95f602486b13206e2861d560451eea1a93f22b/docs/hosted-api/v1/openapi.json)
+The unit tests use the [public OpenAPI snapshot](test/fixtures/openapi.json)
 and the repository's [runtime conformance fixtures](../../contracts/runtime-api/hosted-v1/conformance.json).
 CI also runs `PP_SDK_RUNTIME=/path/to/paperplanes npm run test:integration`
 against the runtime's local development driver and a loopback control API.
