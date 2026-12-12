@@ -7,6 +7,14 @@ const RESUME_RETRY_DELAY: Duration = Duration::from_millis(50);
 
 impl Firecracker {
     pub fn backup_bytes_per_second(&self) -> u64 {
+        self.transfer_bytes_per_second() / 16
+    }
+
+    pub fn restore_bytes_per_second(&self) -> u64 {
+        self.transfer_bytes_per_second() / 4
+    }
+
+    fn transfer_bytes_per_second(&self) -> u64 {
         let budget = &self.limits.disk_budget;
         let bandwidth = [
             Some(budget.bandwidth_mib_per_sec),
@@ -28,7 +36,7 @@ impl Firecracker {
         .flatten()
         .min()
         .map_or(u64::MAX, |value| u64::from(value) * 256 * 1024);
-        bandwidth.min(ops) / 16
+        bandwidth.min(ops)
     }
 
     pub(super) fn backup_disk(&self, bytes: u64) -> Result<BackupDisk, VmmError> {
