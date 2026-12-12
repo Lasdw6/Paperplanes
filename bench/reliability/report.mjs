@@ -82,6 +82,7 @@ for (const report of [soak, ...repeats]) {
     byFault.set(fault.name, runs);
   }
 }
+const splitRebootTiming = [...byFault.values()].some((runs) => runs.some((fault) => fault.reboot_timing));
 for (const report of interruptedSoaks) {
   if (!report.run_id || runIds.has(report.run_id) || !Number.isFinite(report.measured_ms) ||
       !report.host_interruptions?.some((item) => item.terminal) || !runtimeHash ||
@@ -271,13 +272,16 @@ const fields = {
     'A terminal interruption ends the measured window. Reboot recovery is tracked in the fault matrix.\n' +
     (interruptionRows.length ? '\n' + table(['Run', 'Cause', 'Started (UTC)', 'Returned (UTC) or run disposition',
       'Last live host sample (UTC)', 'Notice', 'Affected observations'], interruptionRows) + '\n' : '') : '',
-  faults: table(['Fault', 'Expected behavior', 'Outcome', 'Recovery / budget', 'Failed checks', 'Failure issue'],
+  faults: table(['Fault', 'Expected behavior', 'Outcome',
+    ...(splitRebootTiming ? ['Runtime recovery / budget', 'Platform return', 'End to end'] : ['Recovery / budget']),
+    'Failed checks', 'Failure issue'],
     [...new Set([...requiredFaults, ...byFault.keys()])].flatMap((name) => {
       const runs = byFault.get(name) ?? [{}];
       return runs.map((fault) => [text(name), faultExpectations[name], text(fault.status ?? 'unmeasured') +
         (fault.retry_run_id ? ' · repeat ' + text(fault.retry_run_id) : ''),
         (fault.recovery && fault.recovery.status !== 'recovered' ? text(fault.recovery.status.replaceAll('-', ' '))
           : ms(fault.recovery_ms)) + ' / ' + scenarios[name].max_ms / 1000 + ' s',
+        ...(splitRebootTiming ? [ms(fault.reboot_timing?.platform_ms), ms(fault.reboot_timing?.end_to_end_ms)] : []),
         text(fault.checks?.filter((check) => !check.passed).map((check) => check.name).join(', ') || null),
         link('Issue', fault.status === 'fail' ? metadata.issues?.[name] : undefined)]);
     })),

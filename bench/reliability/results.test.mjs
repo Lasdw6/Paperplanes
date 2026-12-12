@@ -1,7 +1,16 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { attemptFault, checkCredits, createOutcome, execOutcome, exposure, freshContinuity, leftovers, offlineSli, recoveryAfter, recoveryProbeRole, releaseGate, SliCounters, SoakCounters, storageAdmissions } from './results.mjs';
+import { attemptFault, checkCredits, createOutcome, execOutcome, exposure, freshContinuity, leftovers, offlineSli, recoveryAfter, recoveryProbeRole, releaseGate, simultaneousRoleExposure, SliCounters, SoakCounters, storageAdmissions } from './results.mjs';
 import { rebootInterruption } from './interruptions.mjs';
+
+test('simultaneous role coverage requires real overlapping steady sandbox lifetimes', () => {
+  const roles = [
+    { role: 'ci', from: 0, to: 12 }, { role: 'ci', from: 4, to: 13 },
+    { role: 'agent', from: 2, to: 10 }, { role: 'parked', from: 4, to: 14 },
+  ];
+  assert.equal(simultaneousRoleExposure(roles, [[5, 7]]), 4);
+  assert.equal(simultaneousRoleExposure(roles.slice(0, 3), []), 0);
+});
 
 test('host interruption accounting retains normal outages and post-reboot data-plane failures', () => {
   const fault = { name: 'reboot', index: 1, start: 1000, oldBoot: 'old', lastOldBootUnixMs: 1020 };

@@ -722,6 +722,21 @@ Use the journal to recover the services and confirm admissions before
 starting another rollout. Keep an operator Session Manager or SSH path
 available during the rollout.
 
+## Enable Spot interruption handling
+
+On a self-hosted EC2 Spot instance, enable the installed timer with
+`sudo systemctl enable --now paperplanes-spot.timer`. It polls IMDSv2 every
+five seconds. An interruption notice records the action in
+`/run/paperplanes-spot-draining`. New sandboxes receive HTTP 409
+`capacity_exceeded` with host resource `spot interruption`. Existing guests
+can serve requests and checkpoint until EC2 interrupts the instance. The
+marker persists until reboot or explicit operator removal. Inspect
+`journalctl -u paperplanes-spot.service` for notice and cordon events.
+
+The AWS hosted deployment enables the same timer when Spot interruption
+logging is configured. Its hosted drain and CloudWatch reporting continue to
+run alongside the local admission fence.
+
 ## Uninstall a host
 
 Have a customer operator approve teardown. Stop sending new work to the host and
