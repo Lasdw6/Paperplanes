@@ -78,7 +78,7 @@ case "${1:-}" in
             fi
         done < "$state/packages"
         since=$(cat "$state/started")
-        journal=$(journalctl --since "@$since" --no-pager -q -o cat +            -u apt-daily.service -u apt-daily-upgrade.service -u unattended-upgrades.service)
+        journal=$(journalctl --since "@$since" --no-pager -q -o cat -u apt-daily.service -u apt-daily-upgrade.service -u unattended-upgrades.service)
         # An unattended-upgrades shutdown helper can log during the hold.
         if grep -Eiq 'starting |started |needrestart|reexecut' <<< "$journal"; then
             printf '%s\n' "$journal" >&2
