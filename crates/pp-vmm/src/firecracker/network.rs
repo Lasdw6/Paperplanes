@@ -643,7 +643,8 @@ fn is_namespace_mount(file: &File) -> io::Result<bool> {
     if unsafe { libc::fstatfs(file.as_raw_fd(), stat.as_mut_ptr()) } == -1 {
         return Err(io::Error::last_os_error());
     }
-    Ok(unsafe { stat.assume_init() }.f_type == libc::NSFS_MAGIC)
+    let filesystem_type = unsafe { stat.assume_init() }.f_type;
+    Ok(i128::from(filesystem_type) == i128::from(libc::NSFS_MAGIC))
 }
 
 fn named_namespace(path: &Path) -> io::Result<Option<(File, bool)>> {
