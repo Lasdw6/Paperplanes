@@ -508,6 +508,7 @@ impl Store {
                     ) {
                         Ok(reservation) => Ok(ReservationWriteResult::Reserve(reservation)),
                         Err(error @ StoreError::Capacity(_)) => Err(error),
+                        Err(error @ StoreError::TeardownFence(_)) => Err(error),
                         Err(error) => return Err(error),
                     }
                 }
@@ -1110,6 +1111,63 @@ mod tests {
             Ok(ReservationWriteResult::Reserve(Reservation::New)),
             Ok(ReservationWriteResult::Reserve(Reservation::Existing(ExistingReservation::Pending(id)))),
         ] if *id == new.id));
+    }
+
+    #[test]
+    fn fenced_batch_commits_ready_and_rejects_later_reservations() {
+        let mut store = Store::in_memory("fenced-batch").unwrap();
+        let profiles = pp_profile::built_in_profiles().unwrap();
+        let node = Node {
+            id: "node".into(),
+            protocol_version: pp_api::NODE_PROTOCOL_VERSION.into(),
+            state: NodeState::Ready,
+        };
+        let ready = Sandbox {
+            id: Uuid::new_v4(),
+            profile_id: "agent".into(),
+            template_id: "agent".into(),
+            node_id: node.id.clone(),
+            state: SandboxState::Running,
+            labels: Default::default(),
+            created_at_ms: 1,
+        };
+        store.register_catalog(&profiles, &node).unwrap();
+        let prepared = PreparedReservation::new(&ready).unwrap();
+        store
+            .reserve_sandbox(&prepared, Some("ready"), 2, 2)
+            .unwrap();
+        let now_ms = store.wall_clock_ms().unwrap();
+        let token = Uuid::new_v4().as_bytes().to_vec();
+        store
+            .acquire_teardown_fence("fleet-op-batch", 120_000, now_ms, &token)
+            .unwrap();
+        store.begin_teardown_destroy(&token, now_ms).unwrap();
+        let blocked = Sandbox {
+            id: Uuid::new_v4(),
+            ..ready.clone()
+        };
+        let blocked_prepared = PreparedReservation::new(&blocked).unwrap();
+        let results = store
+            .write_reservations([
+                ReservationWrite::Ready(ready.id),
+                ReservationWrite::Reserve {
+                    request: &blocked_prepared,
+                    key: Some("blocked"),
+                    max_per_node: 2,
+                    max_sandboxes: 2,
+                },
+            ])
+            .unwrap()
+            .results;
+        assert!(matches!(
+            results.as_slice(),
+            [
+                Ok(ReservationWriteResult::Ready),
+                Err(StoreError::TeardownFence(_)),
+            ]
+        ));
+        assert!(store.sandbox(ready.id).unwrap().is_some());
+        assert!(store.sandbox(blocked.id).unwrap().is_none());
     }
 
     #[test]
