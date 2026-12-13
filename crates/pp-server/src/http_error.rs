@@ -109,6 +109,11 @@ impl From<RuntimeError> for HttpError {
             RuntimeError::Conflict(message) => {
                 Self::new(StatusCode::CONFLICT, ErrorCode::Conflict, message)
             }
+            RuntimeError::Store(pp_store::StoreError::TeardownFence(_)) => Self::new(
+                StatusCode::CONFLICT,
+                ErrorCode::TeardownDraining,
+                "admission is fenced for teardown",
+            ),
             RuntimeError::Capacity(details) => Self {
                 status: StatusCode::CONFLICT,
                 code: ErrorCode::CapacityExceeded,
@@ -158,6 +163,15 @@ impl From<RuntimeError> for HttpError {
                     "state backup operation failed",
                 ),
             },
+            RuntimeError::ReservationCommit(error)
+                if matches!(*error, pp_store::StoreError::TeardownFence(_)) =>
+            {
+                Self::new(
+                    StatusCode::CONFLICT,
+                    ErrorCode::TeardownDraining,
+                    "admission is fenced for teardown",
+                )
+            }
             error => Self::internal(error),
         }
     }

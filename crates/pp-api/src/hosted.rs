@@ -183,6 +183,8 @@ pub enum RejectionReason {
     IdempotencyConflict,
     #[serde(rename = "draining")]
     Draining,
+    #[serde(rename = "teardown_draining")]
+    TeardownDraining,
     #[serde(rename = "deadline_exceeded")]
     DeadlineExceeded,
 }

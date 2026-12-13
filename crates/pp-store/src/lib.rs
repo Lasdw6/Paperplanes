@@ -2,10 +2,14 @@
 
 mod hosted;
 mod hosted_data;
+mod teardown_fence;
 pub use hosted::{
     HostedAdmission, HostedLeaseChange, HostedLimits, HostedMutation, HostedReceipt, HostedRecord,
 };
 pub use hosted_data::{JournalUpdate, NonceUse, ProofUse};
+pub use teardown_fence::{
+    TEARDOWN_FENCE_MAX_LEASE_MS, TEARDOWN_FENCE_MIN_LEASE_MS, TeardownFence, TeardownFenceInventory,
+};
 
 use pp_api::{
     CapacityDetails, CapacityScope, Node, NodeState, ProfileInfo, Sandbox, SandboxState, Template,
@@ -22,7 +26,7 @@ use std::time::{Duration, Instant};
 use thiserror::Error;
 use uuid::Uuid;
 
-const SCHEMA_VERSION: u32 = 8;
+const SCHEMA_VERSION: u32 = 9;
 const IDEMPOTENCY_TTL_MS: u64 = 24 * 60 * 60 * 1_000;
 const SANDBOX_COLUMNS: &str = "id, profile_id, template_id, node_id,     CASE WHEN dead = 1 THEN 'dead' ELSE state END, labels, created_at_ms";
 const BUSY_TIMEOUT: Duration = Duration::from_secs(3);
@@ -53,6 +57,8 @@ pub enum StoreError {
     SandboxMissing(Uuid),
     #[error("sandbox capacity reached")]
     Capacity(CapacityDetails),
+    #[error("teardown admission fence: {0}")]
+    TeardownFence(&'static str),
 }
 
 impl StoreError {
@@ -265,7 +271,7 @@ impl Store {
         db.pragma_update(None, "foreign_keys", true)?;
         let version = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
         match version {
-            0..=7 => {
+            0..=8 => {
                 let tx = db.transaction()?;
                 if version == 0 {
                     tx.execute_batch(include_str!("../migrations/0001_initial.sql"))?;
@@ -304,6 +310,9 @@ impl Store {
                     if !installed {
                         tx.execute_batch(migration)?;
                     }
+                }
+                if version < 9 {
+                    tx.execute_batch(include_str!("../migrations/0009_teardown_fence.sql"))?;
                 }
                 tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
                 tx.commit()?;
@@ -472,6 +481,12 @@ impl Store {
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut counts = AdmissionCounts::default();
+        let now_ms: i64 = tx.query_row(
+            "SELECT CAST(unixepoch('subsec') * 1000 AS INTEGER)",
+            [],
+            |row| row.get(0),
+        )?;
+        let now_ms = now_ms as u64;
         let mut results = Vec::new();
         for write in writes {
             let result = match write {
@@ -489,9 +504,11 @@ impl Store {
                         key,
                         max_per_node,
                         max_sandboxes,
+                        now_ms,
                     ) {
                         Ok(reservation) => Ok(ReservationWriteResult::Reserve(reservation)),
                         Err(error @ StoreError::Capacity(_)) => Err(error),
+                        Err(error @ StoreError::TeardownFence(_)) => Err(error),
                         Err(error) => return Err(error),
                     }
                 }
@@ -732,6 +749,7 @@ struct AdmissionCounts<'a> {
     per_profile: HashMap<(&'a str, &'a str), u32>,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn reserve<'a>(
     db: &Connection,
     account_id: &str,
@@ -740,7 +758,21 @@ fn reserve<'a>(
     key: Option<&str>,
     max_per_node: u32,
     max_sandboxes: u32,
+    now_ms: u64,
 ) -> Result<Reservation, StoreError> {
+    if db.query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM admission_control
+            WHERE teardown_fence_token IS NOT NULL
+              AND (teardown_destroy_started = 1 OR teardown_fence_expires_at_ms > ?1)
+         )",
+        [i64::try_from(now_ms).map_err(|_| StoreError::Timestamp)?],
+        |row| row.get(0),
+    )? {
+        return Err(StoreError::TeardownFence(
+            "admission is fenced for teardown",
+        ));
+    }
     if let Some(key) = key
         && let Some(previous) = idempotent_reservation(db, account_id, request, key)?
     {
@@ -1079,6 +1111,63 @@ mod tests {
             Ok(ReservationWriteResult::Reserve(Reservation::New)),
             Ok(ReservationWriteResult::Reserve(Reservation::Existing(ExistingReservation::Pending(id)))),
         ] if *id == new.id));
+    }
+
+    #[test]
+    fn fenced_batch_commits_ready_and_rejects_later_reservations() {
+        let mut store = Store::in_memory("fenced-batch").unwrap();
+        let profiles = pp_profile::built_in_profiles().unwrap();
+        let node = Node {
+            id: "node".into(),
+            protocol_version: pp_api::NODE_PROTOCOL_VERSION.into(),
+            state: NodeState::Ready,
+        };
+        let ready = Sandbox {
+            id: Uuid::new_v4(),
+            profile_id: "agent".into(),
+            template_id: "agent".into(),
+            node_id: node.id.clone(),
+            state: SandboxState::Running,
+            labels: Default::default(),
+            created_at_ms: 1,
+        };
+        store.register_catalog(&profiles, &node).unwrap();
+        let prepared = PreparedReservation::new(&ready).unwrap();
+        store
+            .reserve_sandbox(&prepared, Some("ready"), 2, 2)
+            .unwrap();
+        let now_ms = store.wall_clock_ms().unwrap();
+        let token = Uuid::new_v4().as_bytes().to_vec();
+        store
+            .acquire_teardown_fence("fleet-op-batch", 120_000, now_ms, &token)
+            .unwrap();
+        store.begin_teardown_destroy(&token, now_ms).unwrap();
+        let blocked = Sandbox {
+            id: Uuid::new_v4(),
+            ..ready.clone()
+        };
+        let blocked_prepared = PreparedReservation::new(&blocked).unwrap();
+        let results = store
+            .write_reservations([
+                ReservationWrite::Ready(ready.id),
+                ReservationWrite::Reserve {
+                    request: &blocked_prepared,
+                    key: Some("blocked"),
+                    max_per_node: 2,
+                    max_sandboxes: 2,
+                },
+            ])
+            .unwrap()
+            .results;
+        assert!(matches!(
+            results.as_slice(),
+            [
+                Ok(ReservationWriteResult::Ready),
+                Err(StoreError::TeardownFence(_)),
+            ]
+        ));
+        assert!(store.sandbox(ready.id).unwrap().is_some());
+        assert!(store.sandbox(blocked.id).unwrap().is_none());
     }
 
     #[test]

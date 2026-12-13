@@ -18,7 +18,7 @@ resource "aws_route53_zone" "private" {
 
 data "external" "existing_private" {
   count   = var.deployment.endpoint.private_zone_id == null ? 0 : 1
-  program = ["python3", "${path.module}/private_zone.py"]
+  program = ["python3", "${path.module}/route53_zone.py"]
 
   query = merge({
     zone_id = var.deployment.endpoint.private_zone_id
@@ -113,6 +113,16 @@ data "external" "public_certificate" {
   }, var.aws_profile == null ? {} : { profile = var.aws_profile })
 }
 
+data "external" "managed_public_zone" {
+  count   = var.deployment.endpoint.managed_public_zone ? 1 : 0
+  program = ["python3", "${path.module}/route53_zone.py"]
+
+  query = merge({
+    zone_id = var.deployment.endpoint.public_zone_id
+    region  = var.deployment.region
+  }, var.aws_profile == null ? {} : { profile = var.aws_profile })
+}
+
 resource "aws_route53_record" "validation" {
   count   = local.public ? 1 : 0
   zone_id = var.deployment.endpoint.public_zone_id
@@ -120,6 +130,16 @@ resource "aws_route53_record" "validation" {
   type    = local.validation_record.type
   records = [local.validation_record.value]
   ttl     = 300
+
+  lifecycle {
+    precondition {
+      condition = !var.deployment.endpoint.managed_public_zone ? true : (
+        data.external.managed_public_zone[0].result.name == local.hostname &&
+        data.external.managed_public_zone[0].result.private == "false"
+      )
+      error_message = "The controller-managed zone must be public and its apex must match the runtime hostname."
+    }
+  }
 }
 
 resource "aws_acm_certificate_validation" "public" {

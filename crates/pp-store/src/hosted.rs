@@ -169,8 +169,24 @@ impl Store {
             params![attempt.account_id, attempt.host_id],
             |row| row.get(0),
         )?;
+        let now_ms: i64 = tx.query_row(
+            "SELECT CAST(unixepoch('subsec') * 1000 AS INTEGER)",
+            [],
+            |row| row.get(0),
+        )?;
+        let fenced: bool = tx.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM admission_control
+                WHERE teardown_fence_token IS NOT NULL
+                  AND (teardown_destroy_started = 1 OR teardown_fence_expires_at_ms > ?1)
+             )",
+            [now_ms],
+            |row| row.get(0),
+        )?;
+        let now_ms = now_ms as u64;
         let reason = match rejection()? {
             Some(reason) => Some(reason),
+            None if fenced => Some(RejectionReason::TeardownDraining),
             None if draining => Some(RejectionReason::Draining),
             None if !hosted_disk_fits(&tx, attempt, &limits)? => Some(RejectionReason::Capacity),
             None => match reserve(
@@ -181,9 +197,11 @@ impl Store {
                 None,
                 limits.max_per_node,
                 limits.max_sandboxes,
+                now_ms,
             ) {
                 Ok(Reservation::New) => None,
                 Err(StoreError::Capacity(_)) => Some(RejectionReason::Capacity),
+                Err(StoreError::TeardownFence(_)) => Some(RejectionReason::TeardownDraining),
                 Err(error) => return Err(error),
                 Ok(Reservation::Existing(_)) => {
                     unreachable!("hosted attempts use a separate key space")

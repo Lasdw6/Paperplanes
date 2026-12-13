@@ -15,7 +15,7 @@ from unittest.mock import patch
 MODULE = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(MODULE))
 import deployment as commands
-from private_zone import lookup
+from route53_zone import lookup
 from public_certificate import lookup as lookup_certificate
 from provisioning_policy import policies
 from required_actions import local_decision
@@ -371,12 +371,16 @@ def check_private_zone():
     response = {"HostedZone": {"Id": "/hostedzone/ZTEST01", "Name": "runtime.example.com.",
                               "Config": {"PrivateZone": True}},
                 "VPCs": [{"VPCId": "vpc-1234", "VPCRegion": "us-east-2"}]}
-    with patch("private_zone.subprocess.check_output", return_value=json.dumps(response)) as cli:
+    with patch("route53_zone.subprocess.check_output", return_value=json.dumps(response)) as cli:
         assert lookup(query) == {"name": "runtime.example.com", "private": "true", "associated": "true"}
         assert cli.call_args.args[0][-4:] == ["route53", "get-hosted-zone", "--id", "ZTEST01"]
     response["VPCs"][0]["VPCRegion"] = "us-west-2"
-    with patch("private_zone.subprocess.check_output", return_value=json.dumps(response)):
+    with patch("route53_zone.subprocess.check_output", return_value=json.dumps(response)):
         assert lookup(query)["associated"] == "false"
+    response["HostedZone"]["Config"]["PrivateZone"] = False
+    del response["VPCs"], query["vpc_id"]
+    with patch("route53_zone.subprocess.check_output", return_value=json.dumps(response)):
+        assert lookup(query) == {"name": "runtime.example.com", "private": "false", "associated": "false"}
 
 
 def check_public_certificate():
@@ -407,6 +411,24 @@ def check_public_certificate():
         assert not commands.certificate_exists("us-east-2", arn)
 
 
+def check_native_locking(case):
+    deployment = deepcopy(case)
+    deployment["state"].pop("dynamodb_table")
+    deployment["state"]["use_lockfile"] = True
+    assert commands.backend_config(deployment["state"])["use_lockfile"]
+    statements = policies(deployment)["provisioner"]["Statement"]
+    assert not any("dynamodb:" in str(row["Action"]) for row in statements)
+    lock, = [row for row in statements if "s3:DeleteObject" in row["Action"]]
+    assert lock["Resource"].endswith(deployment["state"]["key"] + ".tflock")
+    deployment["state"].pop("use_lockfile")
+    try:
+        commands.backend_config(deployment["state"])
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("An unlocked backend must fail closed.")
+
+
 def check_expiry(deployment, files):
     manifest = files / "expiry.tfvars.json"
     manifest.write_text(json.dumps({"deployment": deployment}))
@@ -430,6 +452,7 @@ def check_expiry(deployment, files):
 if __name__ == "__main__":
     case = json.loads((MODULE / "root/deployment.example.tfvars.json").read_text())["deployment"]
     check_policy(case)
+    check_native_locking(case)
     public = deepcopy(case)
     public["endpoint"] = {
         "mode": "public", "hostname": "runtime.example.com", "public_zone_id": "ZPUBLIC1",

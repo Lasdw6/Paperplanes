@@ -257,6 +257,7 @@
     "data.aws_subnet.existing_host": ["ec2:DescribeSubnets"],
     "data.aws_subnet.existing_public": ["ec2:DescribeSubnets"],
     "data.external.existing_private": ["route53:GetHostedZone"],
+    "data.external.managed_public_zone": ["route53:GetHostedZone"],
     "data.external.public_certificate": ["acm:DescribeCertificate"]
   },
   "operator_policy": [

@@ -177,6 +177,18 @@ def main():
         (module / "certificate_override.tf").write_text(
             f'data "external" "public_certificate" {{\n  program = {program}\n}}\n', encoding="utf-8",
         )
+        zone_lookup = root / "zone_fixture.py"
+        zone_lookup.write_text(
+            'import json, sys\n'
+            'query = json.load(sys.stdin)\n'
+            'assert query["zone_id"] == "ZPUBLIC1"\n'
+            'print(json.dumps({"name": "sandbox.example.org", "private": "false"}))\n',
+            encoding="utf-8",
+        )
+        program = json.dumps([Path(sys.executable).as_posix(), zone_lookup.as_posix()])
+        (module / "zone_override.tf").write_text(
+            f'data "external" "managed_public_zone" {{\n  program = {program}\n}}\n', encoding="utf-8",
+        )
         run(root, "terraform", "init", "-input=false", "-lockfile=readonly", "-no-color")
         run(root, "terraform", "validate", "-no-color")
         shutil.copyfile(root / ".terraform.lock.hcl", module / ".terraform.lock.hcl")
@@ -206,9 +218,17 @@ def main():
             virtualization="metal",
             availability_zones=["us-east-2a", "us-east-2b"],
             endpoint={"mode": "public", "hostname": "sandbox.example.org",
-                      "certificate_mode": "acm-dns", "public_zone_id": "ZPUBLIC1"},
+                      "certificate_mode": "acm-dns", "public_zone_id": "ZPUBLIC1", "managed_public_zone": True},
         )
         check_pilot_plan(root, pilot, "public")
+        pilot["deployment"]["endpoint"]["hostname"] = "another.example.org"
+        tfvars = root / "mismatched-zone.tfvars.json"
+        tfvars.write_text(json.dumps(pilot), encoding="utf-8")
+        rejected = subprocess.run(
+            ["terraform", "plan", "-input=false", "-refresh=false", "-no-color", f"-var-file={tfvars}"],
+            cwd=root, capture_output=True, text=True,
+        )
+        assert rejected.returncode == 1 and "its apex must match the runtime hostname" in " ".join(rejected.stderr.split()), rejected.stderr
 
         deployment["endpoint"]["hostname"] = "a" * 53 + ".example.org"
         assert len(deployment["endpoint"]["hostname"]) == 65

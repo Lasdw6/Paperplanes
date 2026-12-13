@@ -49,7 +49,7 @@ def policies(deployment, *, managed_resources=None, phase=None):
         (name, r"[a-z][a-z0-9-]{1,21}[a-z0-9]"), (account, r"[0-9]{12}"),
         (region, r"[a-z0-9-]+"), (state["region"], r"[a-z0-9-]+"),
         (state["bucket"], r"[a-z0-9.-]+"), (state["key"], r"[A-Za-z0-9_./-]+"),
-        (state["dynamodb_table"], r"[A-Za-z0-9_.-]+"),
+        (state.get("dynamodb_table", "unused"), r"[A-Za-z0-9_.-]+"),
         (endpoint["hostname"], r"[a-z0-9.-]+"), (deployment["ami_id"], r"ami-[a-f0-9]+"),
     )
     if not all(isinstance(value, str) and re.fullmatch(pattern, value) for value, pattern in fields):
@@ -65,7 +65,9 @@ def policies(deployment, *, managed_resources=None, phase=None):
     ssm = f"arn:{partition}:ssm:{region}"
     bucket = f"arn:{partition}:s3:::{state['bucket']}"
     lock = f"{state['bucket']}/{state['key']}"
-    table = f"arn:{partition}:dynamodb:{state['region']}:{account}:table/{state['dynamodb_table']}"
+    table_name = state.get("dynamodb_table")
+    if not table_name and not state.get("use_lockfile"):
+        raise ValueError("State locking is required.")
     zone_arn = f"arn:{partition}:route53:::hostedzone/{zone}" if zone else None
     new_tags = {"StringEquals": {f"aws:RequestTag/{TAG}": name}}
     existing_tags = {"StringEquals": {f"aws:ResourceTag/{TAG}": name}}
@@ -102,10 +104,12 @@ def policies(deployment, *, managed_resources=None, phase=None):
             "StringEquals": {"kms:ViaService": f"s3.{state['region']}.{dns_suffix}",
                              "kms:EncryptionContext:aws:s3:arn": objects},
         })
-    allow(backend, "dynamodb:DescribeTable", table)
-    allow(backend, ["dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:DeleteItem"], table,
-          {"ForAllValues:StringEquals": {"dynamodb:LeadingKeys": [lock, f"{lock}-md5"]},
-           "Null": {"dynamodb:LeadingKeys": "false"}})
+    if table_name:
+        table = f"arn:{partition}:dynamodb:{state['region']}:{account}:table/{table_name}"
+        allow(backend, "dynamodb:DescribeTable", table)
+        allow(backend, ["dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:DeleteItem"], table,
+              {"ForAllValues:StringEquals": {"dynamodb:LeadingKeys": [lock, f"{lock}-md5"]},
+               "Null": {"dynamodb:LeadingKeys": "false"}})
     allow(runner, ["route53:GetChange", "route53:ListHostedZones"], "*")
     if zone_arn:
         allow(runner, ["route53:GetHostedZone", "route53:ListResourceRecordSets", "route53:ListTagsForResource"], zone_arn)
