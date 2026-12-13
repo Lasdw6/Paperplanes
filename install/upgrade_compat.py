@@ -16,7 +16,7 @@ from pathlib import Path
 GUEST_PROTOCOL = re.compile(r"^[1-9][0-9]*$")
 DIGEST = re.compile(r"^[0-9a-f]{64}$")
 NODE_PROTOCOL = "v2"
-NODE_PROTOCOL_REATTACH = "v2-reattach-2"
+NODE_PROTOCOL_REATTACH = "v2-reattach-3"
 BINARY = Path("/usr/local/bin/paperplanes")
 FIRECRACKER = Path("/usr/local/bin/firecracker")
 
@@ -84,6 +84,16 @@ def digest_file(path: Path) -> str:
         return hashlib.file_digest(source, "sha256").hexdigest()
 
 
+def staged_version(binary: Path, *args: str) -> str:
+    # Probe the release before stopping either service, as the unprivileged
+    # installer account. The executable and its parent are owned by root.
+    return subprocess.run(
+        ["runuser", "-u", "paperplanes-build", "--", "env", "-i", "PATH=/usr/bin:/bin",
+         str(binary), *args],
+        capture_output=True, text=True, check=True, timeout=10,
+    ).stdout.strip()
+
+
 def verify_staged_release(build_dir: Path, release: ReleaseCompat, firecracker: str) -> None:
     if digest_file(build_dir / "vmlinux") != release.kernel_sha256:
         raise ValueError("staged kernel digest does not match upgrade-compat.json")
@@ -91,6 +101,27 @@ def verify_staged_release(build_dir: Path, release: ReleaseCompat, firecracker: 
         raise ValueError("staged guest protocol does not match upgrade-compat.json")
     if firecracker != release.firecracker_version:
         raise ValueError("installer Firecracker version does not match upgrade-compat.json")
+    runtime = json.loads(staged_version(build_dir / "paperplanes", "version", "--upgrade-compat"))
+    if (not isinstance(runtime, dict) or runtime.get("node_protocol") != release.node_protocol
+            or type(runtime.get("state_schema")) is not int or runtime["state_schema"] != release.state_schema):
+        raise ValueError("staged runtime executable does not match the reattach protocol and SQLite schema")
+    if staged_version(build_dir / "pp-guest", "--protocol-version") != release.guest_protocol:
+        raise ValueError("staged guest executable does not match the guest protocol")
+
+
+def verify_standalone_service(proc: Path = Path("/proc")) -> None:
+    pid = subprocess.run(
+        ["systemctl", "show", "--property=MainPID", "--value", "paperplanes-server.service"],
+        capture_output=True, text=True, check=True, timeout=5,
+    ).stdout.strip()
+    if not GUEST_PROTOCOL.fullmatch(pid):
+        raise ValueError("could not identify the running API service")
+    process = proc / pid
+    args = (process / "cmdline").read_bytes().split(b"\0")
+    if (process / "exe").resolve(strict=True) != BINARY.resolve(strict=True) or args[1:2] != [b"server"]:
+        raise ValueError("live upgrade requires the stock standalone API service")
+    if any(arg == b"--hosted-config" or arg.startswith(b"--hosted-config=") for arg in args[2:]):
+        raise ValueError("the running API service uses a hosted configuration; drain before upgrading")
 
 
 def installed_kernel_digest(assets: Path) -> str:
@@ -221,6 +252,13 @@ def live_upgrade_compatible(installed: InstalledRuntime, release: ReleaseCompat)
 
 
 def main(argv: list[str]) -> int:
+    if argv[1:] == ["--standalone-service"]:
+        try:
+            verify_standalone_service()
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            print(f"{DRAIN_GUIDANCE}\n{error}", file=sys.stderr)
+            return 2
+        return 0
     if len(argv) not in (5, 6):
         raise SystemExit("Usage: upgrade_compat.py DATA SANDBOX_DIR BUILD FIRECRACKER_VERSION [SURVIVORS_JSON]")
     data, sandbox_dir, build = map(Path, argv[1:4])
@@ -237,7 +275,7 @@ def main(argv: list[str]) -> int:
             raise ValueError("active hosted leases require a drain")
         if len(argv) == 6:
             verify_survivor_assets(sandbox_dir, json.loads(argv[5]), release)
-    except (OSError, ValueError, TypeError, KeyError, sqlite3.Error) as error:
+    except (OSError, ValueError, TypeError, KeyError, sqlite3.Error, subprocess.SubprocessError) as error:
         print(f"{DRAIN_GUIDANCE}\n{error}", file=sys.stderr)
         return 2
     return 0

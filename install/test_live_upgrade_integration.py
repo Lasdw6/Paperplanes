@@ -38,7 +38,10 @@ class LiveUpgradeIntegration(unittest.TestCase):
         (root / "binary").chmod(0o751)
         (root / "data/assets/agent-rootfs.ext4").symlink_to("old-rootfs")
         (root / "data/assets/upgrade-compat.json").write_text("old compatibility")
-        self.counter = subprocess.Popen(["bash", "-c", 'while :; do date +%s%N > "$1"; sleep .03; done', "_", root / "counter"])
+        self.counter = subprocess.Popen([
+            "bash", "-c", 'while :; do date +%s%N > "$1.next"; mv -f "$1.next" "$1"; sleep .03; done',
+            "_", root / "counter",
+        ])
         self.addCleanup(self.stop_counter)
 
     def stop_counter(self):
@@ -68,6 +71,9 @@ trap 'exit 143' TERM
 acquire_node_lock() { :; }
 release_node_lock() { :; }
 verify_live_compat() { :; }
+verify_standalone_service() {
+    [[ "$FAILURE" != hosted ]] || return 2
+}
 curl() { printf '{"status":"ok"}'; }
 node_survivors() {
     [[ "$FAILURE" != inventory ]] || return 1
@@ -138,6 +144,12 @@ commit_live_upgrade
     def test_unreadable_inventory_does_not_stop_node(self):
         self.run_transaction("inventory", 1)
         self.assertNotIn("stop paperplanes-node", (self.root / "services").read_text())
+        self.assert_prior_restored()
+
+    def test_hosted_service_is_rejected_before_the_recovery_fence_or_quiesce(self):
+        self.run_transaction("hosted", 2)
+        self.assertFalse((self.root / "services").exists())
+        self.assertFalse((self.root / "data/node/upgrade-handoff.json").exists())
         self.assert_prior_restored()
 
     def test_explicit_exit_restores_every_mutation(self):

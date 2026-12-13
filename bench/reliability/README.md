@@ -303,16 +303,25 @@ binaries.
 ~~~sh
 ARTIFACTS=/srv/paperplanes-candidate
 INSTALLER="$(realpath install/install.sh)"
-jq -n --arg installer "$INSTALLER" --arg artifacts "$ARTIFACTS" +  --arg release "$NEXT_RELEASE" +  --arg installer_sha256 "$(sha256sum "$INSTALLER" | cut -d ' ' -f 1)" +  --arg checksums_sha256 "$(sha256sum "$ARTIFACTS/SHA256SUMS" | cut -d ' ' -f 1)" +  '{installer:$installer,artifacts:$artifacts,release:$release,
-    installer_sha256:$installer_sha256,checksums_sha256:$checksums_sha256}' +  > upgrade-config.json
-sudo --preserve-env=PP_BENCH_OPERATE_TOKEN,PP_BENCH_ADMIN_TOKEN +  python3 -B bench/reliability/upgrade-under-load.py +  --config upgrade-config.json --sandboxes 16 --out upgrade-evidence.json +  --approve-delete-created
+jq -n --arg installer "$INSTALLER" --arg artifacts "$ARTIFACTS" \
+  --arg release "$NEXT_RELEASE" \
+  --arg installer_sha256 "$(sha256sum "$INSTALLER" | cut -d ' ' -f 1)" \
+  --arg checksums_sha256 "$(sha256sum "$ARTIFACTS/SHA256SUMS" | cut -d ' ' -f 1)" \
+  '{installer:$installer,artifacts:$artifacts,release:$release,
+    installer_sha256:$installer_sha256,checksums_sha256:$checksums_sha256}' \
+  > upgrade-config.json
+sudo --preserve-env=PP_BENCH_OPERATE_TOKEN,PP_BENCH_ADMIN_TOKEN \
+  python3 -B bench/reliability/upgrade-under-load.py \
+  --config upgrade-config.json --sandboxes 16 --out upgrade-evidence.json \
+  --approve-delete-created
 ~~~
 
 The fixture runs commands in every sandbox at roughly 250 ms intervals. The
 report records the maximum elapsed time between successful commands that
 brackets each attempt, guest boot identity, and Firecracker process identity.
 The first attempt injects a failure after the candidate acknowledges all
-reattachments. The second installs the candidate after verified rollback.
+reattachments. The second starts only after every sandbox has returned its
+marker and original boot ID through the restored runtime.
 The fixture deletes its labeled test sandboxes at the end.
 
 If the runner dies mid-injection, restore the run's guard on the dedicated host after it returns with `sudo python3 /path/to/host.py crash-restore RUN_ID`.

@@ -386,6 +386,16 @@ if "$managed_image"; then
 fi
 
 if (( live_upgrade )); then
+    # Use the same root-owned runtime for the probe and the eventual swap.
+    candidate="$work/candidate"
+    install -d -m 0711 "$candidate"
+    install -m 0555 "$bin/paperplanes" "$bin/pp-guest" "$candidate/"
+    install -m 0600 "$build/vmlinux" "$build/guest-protocol" "$build/upgrade-compat.json" "$candidate/"
+    for file in paperplanes pp-guest vmlinux guest-protocol upgrade-compat.json; do
+        awk -v file="$file" '$2 == file {print; n++} END {if (n != 1) exit 1}' "$build/SHA256SUMS" |
+            (cd "$candidate" && sha256sum --check --strict --status -)
+    done
+    bin="$candidate"
     verify_live_compat
 else
     if ! id paperplanes >/dev/null 2>&1; then
@@ -447,8 +457,8 @@ fi
 rm -f -- "$staged_rootfs"
 staged_rootfs=
 ln -sfn -- "$base_image" "$data/assets/agent-rootfs.ext4"
-if [[ -f "$build/upgrade-compat.json" ]]; then
-    atomic_install 0644 "$build/upgrade-compat.json" "$data/assets/upgrade-compat.json"
+if [[ -f "${candidate:-$build}/upgrade-compat.json" ]]; then
+    atomic_install 0644 "${candidate:-$build}/upgrade-compat.json" "$data/assets/upgrade-compat.json"
 else
     rm -f -- "$data/assets/upgrade-compat.json"
 fi

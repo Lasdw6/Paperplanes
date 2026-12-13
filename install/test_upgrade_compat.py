@@ -1,9 +1,12 @@
 import importlib.util
+import hashlib
 import json
 import sqlite3
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import sys
 
@@ -16,6 +19,65 @@ spec.loader.exec_module(compat)
 
 
 class UpgradeCompatTest(unittest.TestCase):
+    def test_staged_executables_must_match_the_manifest(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            kernel = root / "vmlinux"
+            kernel.write_bytes(b"kernel fixture")
+            (root / "guest-protocol").write_text("7\n")
+            release = self.release(kernel_sha256=hashlib.sha256(kernel.read_bytes()).hexdigest())
+
+            def executable(name, arguments, answer):
+                path = root / name
+                path.write_text(f"#!/bin/sh\n[ \"$*\" = '{arguments}' ] || exit 1\nprintf '%s\\n' '{answer}'\n")
+                path.chmod(0o755)
+
+            def run_under_test(arguments, **kwargs):
+                self.assertEqual(arguments[:7], [
+                    "runuser", "-u", "paperplanes-build", "--", "env", "-i", "PATH=/usr/bin:/bin",
+                ])
+                return run(arguments[7:], **kwargs)
+
+            run = subprocess.run
+            with patch.object(compat.subprocess, "run", side_effect=run_under_test):
+                for protocol, schema, guest in [
+                    ("v2", 8, "7"), (compat.NODE_PROTOCOL_REATTACH, 999, "7"),
+                    (compat.NODE_PROTOCOL_REATTACH, 8, "999"),
+                    (compat.NODE_PROTOCOL_REATTACH, 8, "7"),
+                ]:
+                    with self.subTest(protocol=protocol, schema=schema, guest=guest):
+                        executable("paperplanes", "version --upgrade-compat", json.dumps({
+                            "node_protocol": protocol, "state_schema": schema,
+                        }))
+                        executable("pp-guest", "--protocol-version", guest)
+                        if protocol == release.node_protocol and schema == release.state_schema and guest == release.guest_protocol:
+                            compat.verify_staged_release(root, release, "1.12.1")
+                        else:
+                            with self.assertRaisesRegex(ValueError, "staged .* executable"):
+                                compat.verify_staged_release(root, release, "1.12.1")
+
+    def test_effective_hosted_command_is_rejected_without_hosted_leases(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            process = root / "123"
+            process.mkdir()
+            binary = root / "paperplanes"
+            binary.touch()
+            (process / "exe").symlink_to(binary)
+            self.assertEqual(compat.active_hosted_leases(root / "missing.sqlite3"), 0)
+            with patch.object(compat, "BINARY", binary), patch.object(
+                compat.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, stdout="123\n"),
+            ):
+                for arguments in [
+                    b"paperplanes\0server\0--hosted-config\0/etc/paperplanes/hosted.json\0",
+                    b"paperplanes\0server\0--hosted-config=/etc/paperplanes/hosted.json\0",
+                ]:
+                    (process / "cmdline").write_bytes(arguments)
+                    with self.assertRaisesRegex(ValueError, "hosted configuration"):
+                        compat.verify_standalone_service(root)
+                (process / "cmdline").write_bytes(b"paperplanes\0server\0")
+                compat.verify_standalone_service(root)
+
     def release(self, **overrides):
         payload = {
             "guest_protocol": "7",
@@ -120,7 +182,7 @@ class UpgradeCompatTest(unittest.TestCase):
                 connection.execute("PRAGMA user_version = 8")
             paperplanes = root / "paperplanes"
             paperplanes.write_text(
-                "#!/bin/sh\nprintf 'paperplanes 0 (runtime API v0, node protocol v2-reattach-2)\\n'\n",
+                "#!/bin/sh\nprintf 'paperplanes 0 (runtime API v0, node protocol v2-reattach-3)\\n'\n",
                 encoding="utf-8",
             )
             firecracker = root / "firecracker"

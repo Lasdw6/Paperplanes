@@ -1,4 +1,8 @@
+import json
+import os
+import shutil
 import subprocess
+import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -8,6 +12,41 @@ from upgrade_node import NODE_PROTOCOL_VERSION, node_call, survivors
 
 
 class UpgradeNodeTests(unittest.TestCase):
+    def test_documented_drain_install_passes_only_the_documented_arguments(self):
+        root = Path(__file__).resolve().parents[1]
+        block = (root / "docs/install.md").read_text().split(
+            "sudo systemctl stop paperplanes-server paperplanes-node.socket paperplanes-node\n", 1,
+        )[1].split("\n~~~", 1)[0]
+        command = 'sudo() { printf "%s\\n" "$@"; }\n' + block
+        result = subprocess.run(["bash", "-eu", "-c", command], check=True, capture_output=True, text=True,
+                                env={**os.environ, "NEXT_RELEASE": "v2.0.0", "CHECKSUMS_SHA256": "d" * 64})
+        self.assertEqual(result.stdout.splitlines(), [
+            "bash", "install/install.sh", "--release", "v2.0.0", "--release-checksums-sha256", "d" * 64,
+        ])
+
+    @unittest.skipUnless(shutil.which("jq"), "the documented fixture uses jq")
+    def test_documented_metal_run_builds_config_and_passes_fixture_arguments(self):
+        root = Path(__file__).resolve().parents[1]
+        docs = (root / "bench/reliability/README.md").read_text()
+        commands = "ARTIFACTS=" + docs.split("\nARTIFACTS=", 1)[1].split("\n~~~", 1)[0]
+        with tempfile.TemporaryDirectory() as folder:
+            work = Path(folder)
+            (work / "install").mkdir()
+            (work / "install/install.sh").write_text("# fixture")
+            (work / "SHA256SUMS").write_text("fixture digests")
+            commands = commands.replace("/srv/paperplanes-candidate", str(work), 1)
+            result = subprocess.run(
+                ["bash", "-euo", "pipefail", "-c", 'sudo() { printf "%s\\n" "$@"; }\n' + commands],
+                cwd=work, check=True, text=True, capture_output=True,
+                env={**os.environ, "NEXT_RELEASE": "v2.0.0"},
+            )
+            self.assertEqual(json.loads((work / "upgrade-config.json").read_text())["release"], "v2.0.0")
+            self.assertEqual(result.stdout.splitlines(), [
+                "--preserve-env=PP_BENCH_OPERATE_TOKEN,PP_BENCH_ADMIN_TOKEN", "python3", "-B",
+                "bench/reliability/upgrade-under-load.py", "--config", "upgrade-config.json", "--sandboxes", "16",
+                "--out", "upgrade-evidence.json", "--approve-delete-created",
+            ])
+
     def test_installers_parse(self):
         directory = Path(__file__).parent
         for script in ["install.sh", "live_upgrade_helpers.sh"]:

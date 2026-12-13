@@ -54,6 +54,36 @@ def command_gap(samples, phase):
     return max(right["finished_ms"] - left["finished_ms"] for left, right in zip(interval, interval[1:]))
 
 
+def phase_gaps(samples, rollback, forward):
+    # A sample after the successor comes up cannot establish that the old
+    # runtime served this guest after rollback.
+    return {
+        "rollback_max_command_gap_ms": command_gap(
+            [row for row in samples if row["finished_ms"] <= forward["started_ms"]], rollback,
+        ),
+        "forward_max_command_gap_ms": command_gap(
+            [row for row in samples if row["started_ms"] >= rollback["finished_ms"]], forward,
+        ),
+    }
+
+
+def wait_for_commands(sandboxes, since, baseline=None, timeout=30):
+    until = time.monotonic() + timeout
+    while True:
+        observed = {}
+        for sandbox, vm in sandboxes.items():
+            for row in vm["commands"]:
+                if (row["started_ms"] >= since and row.get("boot_id")
+                        and (baseline is None or row["boot_id"] == baseline[sandbox]["boot_id"])):
+                    observed[sandbox] = row
+                    break
+        if observed.keys() == sandboxes.keys():
+            return observed
+        if time.monotonic() >= until:
+            raise ValueError("Could not verify guest marker and boot identity for every sandbox in this phase")
+        time.sleep(0.25)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", required=True, type=Path, help="the same JSON config as hooks.py upgrade")
@@ -95,28 +125,22 @@ def main():
                 if result["exit_code"] != 0:
                     raise ValueError(f"guest marker creation failed for {sandbox}")
                 pool.submit(probe, sandbox, marker, samples)
-            until = time.monotonic() + 30
-            while not all(any(row.get("boot_id") for row in vm["commands"]) for vm in report["sandboxes"].values()):
-                if time.monotonic() >= until:
-                    raise ValueError("Could not establish successful pre-upgrade command samples")
-                time.sleep(0.25)
+            baseline = wait_for_commands(report["sandboxes"], 0)
+
+            def after_rollback(finished_ms):
+                return wait_for_commands(report["sandboxes"], finished_ms, baseline)
+
             report["upgrade"] = evidence = upgrade(config, {
                 "storage_dir": storage,
                 "active_sandboxes": [{"id": sandbox, "state": "running"} for sandbox in report["sandboxes"]],
-            })
+            }, after_rollback=after_rollback)
             if not evidence["rollback_verified"] or not evidence["installed"]:
                 raise ValueError("the installer did not prove both rollback and upgrade")
-            until = time.monotonic() + 30
-            while not all(any(row.get("boot_id") and row["started_ms"] >= evidence["active_to_ms"]
-                              for row in vm["commands"]) for vm in report["sandboxes"].values()):
-                if time.monotonic() >= until:
-                    raise ValueError("Could not verify post-upgrade command success for all sandboxes")
-                time.sleep(0.25)
+            wait_for_commands(report["sandboxes"], evidence["active_to_ms"], baseline)
             stop.set()
             for vm in report["sandboxes"].values():
                 vm["same_guest_boot"] = len({row["boot_id"] for row in vm["commands"] if "boot_id" in row}) == 1
-                for phase in ("rollback", "forward"):
-                    vm[phase + "_max_command_gap_ms"] = command_gap(vm["commands"], evidence[phase])
+                vm.update(phase_gaps(vm["commands"], evidence["rollback"], evidence["forward"]))
             report["dropped_sandboxes"] = sum(not vm["same_guest_boot"] for vm in report["sandboxes"].values())
             report["passed"] = report["dropped_sandboxes"] == 0
         except (OSError, ValueError, KeyError, RuntimeError) as error:

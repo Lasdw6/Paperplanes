@@ -446,12 +446,15 @@ before running this installer and retain any snapshots you want to migrate.
 For a live upgrade, both releases must publish matching, checksummed
 `upgrade-compat.json` manifests for the guest protocol, kernel SHA-256,
 Firecracker version, SQLite schema, and live reattach format. Use the
-successor checkout and release artifacts. The installer validates the
-running sandbox catalog, stages the release, and fences API requests
+successor checkout and release artifacts. The installer checks the
+staged executables and the running service before quiescing. It validates
+the running sandbox catalog and fences API requests
 while it restarts the daemon. Firecracker processes and their networks stay
 up. API calls can fail briefly during the restart. The node must reattach
 every sandbox and the API must report healthy before the installer
-reopens traffic.
+reopens traffic. The warm and network pools wait for that fence to open.
+The same-boot handoff protects reattached sandboxes during subsequent node
+starts until their Firecracker processes exit.
 
 The live path replaces the runtime binary, release metadata, and bundled
 guest image used by future sandboxes. It snapshots SQLite while the API
@@ -467,7 +470,8 @@ API operations, then stop the services before running the installer.
 
 ~~~bash
 sudo systemctl stop paperplanes-server paperplanes-node.socket paperplanes-node
-sudo bash install/install.sh --release "$NEXT_RELEASE" +  --release-checksums-sha256 "$CHECKSUMS_SHA256"
+sudo bash install/install.sh --release "$NEXT_RELEASE" \
+  --release-checksums-sha256 "$CHECKSUMS_SHA256"
 ~~~
 
 The installer uses the node's lock while it stages the base image. Without

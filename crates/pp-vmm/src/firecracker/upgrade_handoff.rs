@@ -8,12 +8,17 @@ use std::{
 use uuid::Uuid;
 
 const HANDOFF_FILE: &str = "upgrade-handoff.json";
-const VERSION: u32 = 2;
+const VERSION: u32 = 3;
+
+pub(super) fn refill_allowed(fence: &Path) -> bool {
+    matches!(fs::symlink_metadata(fence), Err(error) if error.kind() == io::ErrorKind::NotFound)
+}
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum HandoffState {
     Pending,
+    RollbackPending,
     Committed,
     RolledBack,
 }
@@ -45,7 +50,7 @@ impl UpgradeHandoff {
         if handoff.version != VERSION {
             return Err(io::Error::other("unsupported upgrade handoff version"));
         }
-        if !fenced && handoff.state != HandoffState::Pending {
+        if handoff.boot_id != boot_id && !handoff.requires_all(fenced) {
             return Ok(None);
         }
         if handoff.boot_id != boot_id
@@ -70,7 +75,25 @@ impl UpgradeHandoff {
         Ok(Some(handoff))
     }
 
+    pub fn requires_all(&self, fenced: bool) -> bool {
+        fenced
+            || matches!(
+                self.state,
+                HandoffState::Pending | HandoffState::RollbackPending
+            )
+    }
+
+    pub fn can_reclaim_orphans(&self, fenced: bool) -> bool {
+        self.state == HandoffState::RollbackPending || !self.requires_all(fenced)
+    }
+
     pub fn acknowledge(mut self, state_dir: &Path) -> io::Result<()> {
+        if !matches!(
+            self.state,
+            HandoffState::Pending | HandoffState::RollbackPending
+        ) {
+            return Ok(());
+        }
         self.acknowledged_survivors = Some(
             self.survivors
                 .iter()
@@ -89,6 +112,36 @@ impl UpgradeHandoff {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn automatic_restart_during_commit_reloads_the_same_boot_handoff_after_unfencing() {
+        let state = tempfile::tempdir().unwrap();
+        let boot = Uuid::new_v4();
+        let sandbox = Uuid::new_v4();
+        let instance = Uuid::new_v4();
+        for phase in ["committed", "rolled_back"] {
+            fs::write(
+                state.path().join(HANDOFF_FILE),
+                serde_json::json!({
+                    "version": VERSION, "operation_id": Uuid::new_v4(), "boot_id": boot,
+                    "state": phase, "survivors": [{"sandbox_id": sandbox, "instance_id": instance}],
+                })
+                .to_string(),
+            )
+            .unwrap();
+            let recovered = UpgradeHandoff::for_startup(state.path(), boot, false)
+                .unwrap()
+                .unwrap();
+            assert_eq!(recovered.survivors[0].instance_id, instance);
+            assert!(recovered.requires_all(true));
+            assert!(!recovered.requires_all(false));
+            assert!(
+                UpgradeHandoff::for_startup(state.path(), Uuid::new_v4(), false)
+                    .unwrap()
+                    .is_none()
+            );
+        }
+    }
 
     #[test]
     fn fenced_startup_rejects_missing_malformed_and_ambiguous_inventory() {

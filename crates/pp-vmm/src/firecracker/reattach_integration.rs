@@ -1,10 +1,10 @@
 use super::{
-    MachineRecord, UID_BASE,
+    MachineRecord, UID_BASE, live_committed_cohort,
     network::{HostNetwork, Network, NetworkPool},
     socket::probe_firecracker_peer,
     surviving_instances,
     upgrade_handoff::Survivor,
-    verify_live_cgroups,
+    upgrade_orphan_cgroups,
 };
 use crate::{MachineConfig, Vmm};
 use std::{collections::HashSet, fs, os::unix::net::UnixListener, sync::Arc, time::Duration};
@@ -32,14 +32,54 @@ fn missing_expected_survivor_is_a_hard_failure() {
 fn unknown_populated_or_unreadable_cgroup_blocks_live_startup() {
     let cgroups = tempfile::tempdir().unwrap();
     let id = Uuid::new_v4();
+    let protected = Uuid::new_v4();
     let path = cgroups.path().join(id.to_string());
+    let live = cgroups.path().join(protected.to_string());
     fs::create_dir(&path).unwrap();
-    assert!(verify_live_cgroups(cgroups.path(), &HashSet::new()).is_err());
+    fs::create_dir(&live).unwrap();
+    let expected = HashSet::from([protected]);
+    assert!(upgrade_orphan_cgroups(cgroups.path(), &expected, true).is_err());
     fs::write(path.join("cgroup.events"), "populated 1\nfrozen 0\n").unwrap();
-    assert!(verify_live_cgroups(cgroups.path(), &HashSet::new()).is_err());
-    assert!(verify_live_cgroups(cgroups.path(), &HashSet::from([id])).is_ok());
+    assert!(upgrade_orphan_cgroups(cgroups.path(), &expected, false).is_err());
+    assert_eq!(
+        upgrade_orphan_cgroups(cgroups.path(), &expected, true).unwrap(),
+        [id]
+    );
     fs::write(path.join("cgroup.events"), "populated 0\nfrozen 0\n").unwrap();
-    assert!(verify_live_cgroups(cgroups.path(), &HashSet::new()).is_ok());
+    assert!(
+        upgrade_orphan_cgroups(cgroups.path(), &expected, false)
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn committed_restart_protects_survivors_until_their_cgroups_are_empty() {
+    let cgroups = tempfile::tempdir().unwrap();
+    let live = Uuid::new_v4();
+    let gone = Uuid::new_v4();
+    let empty = Uuid::new_v4();
+    for (id, populated) in [(live, 1), (empty, 0)] {
+        let path = cgroups.path().join(id.to_string());
+        fs::create_dir(&path).unwrap();
+        fs::write(
+            path.join("cgroup.events"),
+            format!("populated {populated}\nfrozen 0\n"),
+        )
+        .unwrap();
+    }
+    let survivors = [live, gone, empty]
+        .into_iter()
+        .map(|id| Survivor {
+            sandbox_id: Uuid::new_v4(),
+            instance_id: id,
+        })
+        .collect();
+    let observed = live_committed_cohort(survivors, cgroups.path()).unwrap();
+    assert_eq!(observed.len(), 1);
+    assert_eq!(observed[0].instance_id, live);
+    fs::remove_file(cgroups.path().join(live.to_string()).join("cgroup.events")).unwrap();
+    assert!(live_committed_cohort(observed, cgroups.path()).is_err());
 }
 
 #[test]
@@ -71,14 +111,18 @@ fn survivor_and_new_vm_do_not_reuse_network_slots() {
     let network = Network::new(id, slot);
     let profile = pp_profile::built_in_profiles().unwrap().remove(0);
     network.create(&host, uid, &profile.egress).unwrap();
-    host.verify_survivor_networks(&[&network]).unwrap();
+    host.verify_survivor_networks(&[&network], false).unwrap();
     let unknown = Network::new(Uuid::new_v4(), 1);
     unknown.create(&host, uid + 1, &profile.egress).unwrap();
-    assert!(host.verify_survivor_networks(&[&network]).is_err());
-    host.verify_survivor_networks(&[&network, &unknown])
+    assert!(host.verify_survivor_networks(&[&network], false).is_err());
+    host.verify_survivor_networks(&[&network, &unknown], false)
         .unwrap();
-    unknown.remove(&host).unwrap();
-    host.verify_survivor_networks(&[&network]).unwrap();
+    host.verify_survivor_networks(&[&network], true)
+        .unwrap()
+        .remove(&host)
+        .unwrap();
+    assert!(!unknown.path().exists());
+    host.verify_survivor_networks(&[&network], false).unwrap();
 
     let instances = tempfile::tempdir().unwrap();
     let cgroups = tempfile::tempdir().unwrap();

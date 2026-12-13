@@ -201,7 +201,7 @@ def upgrade_attempt(command, inject):
             "timed_out": expired, "output": output[-16_384:]}
 
 
-def upgrade(config, context):
+def upgrade(config, context, after_rollback=None):
     installer = Path(config["installer"])
     artifacts = Path(config["artifacts"])
     checksums = config["checksums_sha256"]
@@ -240,9 +240,13 @@ def upgrade(config, context):
         rollback["handoff"]["state"] == "rolled_back" and rollback["instances"] == before and
         rollback["restored_sha256"] == before_sha and rollback["restored_version"] == before_version
     )
-    # Let fixture probes observe the restored baseline before the next swap.
+    # The fixed-count fixture can require guest command evidence before the
+    # successor installer is allowed to start.
     if rollback_ok:
-        time.sleep(3)
+        if after_rollback is None:
+            time.sleep(3)
+        else:
+            rollback["guest_probes"] = after_rollback(rollback["finished_ms"])
     forward = upgrade_attempt(command, inject=False) if rollback_ok else None
     after_version = release_file.read_text().strip()
     after_sha = digest(installed)

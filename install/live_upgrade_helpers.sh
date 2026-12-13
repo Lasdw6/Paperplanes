@@ -20,7 +20,11 @@ node_survivors() {
 }
 
 verify_live_compat() {
-    python3 -B "$source_dir/install/upgrade_compat.py" "$data" "$sandbox_dir" "$build" "$version" "$@"
+    python3 -B "$source_dir/install/upgrade_compat.py" "$data" "$sandbox_dir" "$candidate" "$version" "$@"
+}
+
+verify_standalone_service() {
+    python3 -B "$source_dir/install/upgrade_compat.py" --standalone-service
 }
 
 health_ok() {
@@ -43,7 +47,7 @@ health_ok() {
 verify_reattach() {
     local state="$1"
     jq -e --arg op "$live_upgrade_operation_id" --arg state "$state" --argjson expected "$live_upgrade_survivors" '
-        .version == 2 and .operation_id == $op and .state == $state and
+        .version == 3 and .operation_id == $op and .state == $state and
         (.survivors | map({key: .sandbox_id, value: .instance_id}) | from_entries) == $expected and
         (.acknowledged_survivors | type == "array") and
         (.acknowledged_survivors | sort) == ($expected | keys)
@@ -52,16 +56,17 @@ verify_reattach() {
 
 write_handoff() {
     local state="$1"
-    if [[ "$state" == pending ]]; then
+    if [[ "$state" == pending || "$state" == rollback_pending ]]; then
         jq -n --arg op "$live_upgrade_operation_id" --arg boot "$(cat /proc/sys/kernel/random/boot_id)" \
-            --argjson survivors "$live_upgrade_survivors" '
-            {version: 2, operation_id: $op, boot_id: $boot, state: "pending",
+            --arg state "$state" --argjson survivors "$live_upgrade_survivors" '
+            {version: 3, operation_id: $op, boot_id: $boot, state: $state,
              survivors: ($survivors | to_entries | map({sandbox_id: .key, instance_id: .value}))}
         ' >"$work/handoff.json" || return 1
     else
         jq --arg state "$state" '.state = $state' "$handoff" >"$work/handoff.json" || return 1
     fi
-    atomic_install 0600 "$work/handoff.json" "$handoff"
+    atomic_install 0600 "$work/handoff.json" "$handoff" || return 1
+    sync -- "$handoff" "$data/node"
 }
 
 snapshot_database() {
@@ -139,18 +144,27 @@ restore_upgrade_backup() {
 
 rollback_live_upgrade() {
     upgrade_journal "rollback requested" || :
+    local own_handoff=0
+    if [[ -n "$live_upgrade_operation_id" ]] &&
+       jq -e --arg op "$live_upgrade_operation_id" '.operation_id == $op' "$handoff" >/dev/null; then
+        own_handoff=1
+    fi
     if (( live_upgrade_swap_started )); then
         systemctl stop paperplanes-server.service || return 1
         systemctl stop paperplanes-node.socket paperplanes-node.service || return 1
         acquire_node_lock || return 1
         restore_upgrade_backup || return 1
-        write_handoff pending || return 1
+    fi
+    if (( own_handoff || live_upgrade_swap_started )); then
+        write_handoff rollback_pending || return 1
     fi
     release_node_lock || return 1
     systemctl start --no-block paperplanes-node.socket paperplanes-node.service paperplanes-server.service || return 1
     health_ok || return 1
-    if [[ -n "$live_upgrade_operation_id" ]] &&
-       jq -e --arg op "$live_upgrade_operation_id" '.operation_id == $op' "$handoff" >/dev/null; then
+    if (( live_upgrade_swap_started )); then
+        verify_reattach rollback_pending || return 1
+    fi
+    if (( own_handoff || live_upgrade_swap_started )); then
         # If the old node was never stopped, it may not have written an ack.
         # Its fresh inventory and the running service establish preservation.
         write_handoff rolled_back || return 1
@@ -181,6 +195,7 @@ finish_install() {
 }
 
 prepare_live_upgrade_swap() {
+    verify_standalone_service
     mkdir -m 0700 -- "$upgrade_backup"
     upgrade_backup_created=1
     live_upgrade_recovery=1

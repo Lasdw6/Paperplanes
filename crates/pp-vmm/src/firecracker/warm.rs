@@ -335,10 +335,18 @@ impl WarmStarts {
                     if vmm.warm.stopping.load(Ordering::Acquire) {
                         break;
                     }
+                    if !vmm.refill_allowed() {
+                        drop(vmm);
+                        thread::park_timeout(REFILL_INTERVAL);
+                        continue;
+                    }
                     let mut filled = false;
                     for (profile, pool, retry_at) in &mut pools {
                         if vmm.warm.stopping.load(Ordering::Acquire) {
                             return;
+                        }
+                        if !vmm.refill_allowed() {
+                            break;
                         }
                         if pool.slot.preparing.load(Ordering::Acquire) {
                             if Instant::now() < *retry_at {

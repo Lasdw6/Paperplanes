@@ -148,7 +148,11 @@ enum Command {
         firecracker: PathBuf,
     },
     /// Print the runtime build and contract versions.
-    Version,
+    Version {
+        /// Report live-upgrade compatibility compiled into this executable.
+        #[arg(long)]
+        upgrade_compat: bool,
+    },
 }
 
 #[tokio::main]
@@ -352,11 +356,21 @@ async fn main() -> Result<(), Box<dyn Error>> {
                 .map_err(|error| io::Error::other(format!("backup GC failed: {error:?}")))?;
             println!("{}", serde_json::to_string_pretty(&result)?);
         }
-        Command::Version => {
+        Command::Version { upgrade_compat } => {
             #[cfg(target_os = "linux")]
-            let node_protocol = "v2-reattach-2";
+            let node_protocol = "v2-reattach-3";
             #[cfg(not(target_os = "linux"))]
             let node_protocol = pp_api::NODE_PROTOCOL_VERSION;
+            if upgrade_compat {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "node_protocol": node_protocol,
+                        "state_schema": pp_store::SCHEMA_VERSION,
+                    })
+                );
+                return Ok(());
+            }
             println!(
                 "paperplanes {} (runtime API {}, node protocol {})",
                 env!("CARGO_PKG_VERSION"),

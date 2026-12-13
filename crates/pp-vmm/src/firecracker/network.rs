@@ -99,30 +99,35 @@ impl HostNetwork {
         nft(&mut self.command("nft"), rules)
     }
 
-    pub(super) fn verify_survivor_networks(&self, networks: &[&Network]) -> io::Result<()> {
+    pub(super) fn verify_survivor_networks(
+        &self,
+        networks: &[&Network],
+        reclaim: bool,
+    ) -> io::Result<OrphanNetworks> {
         let table = output(
             self.command("nft")
                 .args(["-j", "list", "table", "inet", HOST_TABLE]),
         )?;
         let table: serde_json::Value = serde_json::from_slice(&table).map_err(io::Error::other)?;
-        verify_host_firewall(&table, networks)?;
-        let devices: BTreeSet<_> = networks
-            .iter()
-            .map(|network| network.host_dev.clone())
-            .collect();
-        let namespaces: BTreeSet<_> = networks
-            .iter()
-            .map(|network| network.namespace.clone())
-            .collect();
-        if managed_names(Path::new("/sys/class/net"), runtime_device)? != devices
-            || managed_names(Path::new("/run/netns"), |name| runtime_name(name, "pp-"))?
-                != namespaces
-        {
-            return Err(io::Error::other(
-                "live-upgrade network inventory does not match the host",
-            ));
-        }
+        let mut orphan_devices = orphan_firewall_devices(&table, networks)?;
+        let devices = managed_names(Path::new("/sys/class/net"), runtime_device)?;
+        let netns = Path::new("/run/netns");
+        let namespaces = managed_names(netns, |name| runtime_name(name, "pp-"))?;
+        let mut orphan_namespaces = namespaces;
+        let mut protected_devices = BTreeSet::new();
+        let mut protected_namespaces = BTreeSet::new();
+        let mut protected_slots = BTreeSet::new();
         for network in networks {
+            if !devices.contains(&network.host_dev) || !orphan_namespaces.remove(&network.namespace)
+            {
+                return Err(io::Error::other(
+                    "missing live-upgrade survivor interface or namespace",
+                ));
+            }
+            protected_devices.insert(network.host_dev.clone());
+            let metadata = fs::metadata(network.path())?;
+            protected_namespaces.insert((metadata.dev(), metadata.ino()));
+            protected_slots.insert(device_slot(&network.host_dev)?);
             self.ip(&[
                 "-n",
                 &network.namespace,
@@ -133,7 +138,35 @@ impl HostNetwork {
             ])?;
             network.ns(self, &["nft", "list", "table", "inet", "paperplanes"])?;
         }
-        Ok(())
+        orphan_devices.extend(devices.difference(&protected_devices).cloned());
+        if !reclaim && (!orphan_devices.is_empty() || !orphan_namespaces.is_empty()) {
+            return Err(io::Error::other(
+                "live-upgrade network inventory does not match the host",
+            ));
+        }
+        let mut slots = BTreeSet::new();
+        for device in &orphan_devices {
+            let slot = device_slot(device)?;
+            if protected_slots.contains(&slot) {
+                return Err(io::Error::other(
+                    "unaccounted device shares a live-upgrade survivor slot",
+                ));
+            }
+            slots.insert(slot);
+        }
+        for namespace in &orphan_namespaces {
+            let metadata = fs::metadata(netns.join(namespace))?;
+            if protected_namespaces.contains(&(metadata.dev(), metadata.ino())) {
+                return Err(io::Error::other(
+                    "unaccounted namespace aliases a live-upgrade survivor",
+                ));
+            }
+        }
+        Ok(OrphanNetworks {
+            devices: orphan_devices,
+            namespaces: orphan_namespaces,
+            slots,
+        })
     }
 
     pub(super) fn install(&self) -> io::Result<()> {
@@ -542,33 +575,97 @@ fn managed_names(directory: &Path, matches: impl Fn(&str) -> bool) -> io::Result
     Ok(names)
 }
 
-fn verify_host_firewall(table: &serde_json::Value, networks: &[&Network]) -> io::Result<()> {
-    let invalid =
-        || io::Error::other("live-upgrade shared host firewall does not match survivor networks");
+pub(super) struct OrphanNetworks {
+    devices: BTreeSet<String>,
+    namespaces: BTreeSet<String>,
+    slots: BTreeSet<u16>,
+}
+
+impl OrphanNetworks {
+    pub fn remove(self, host: &HostNetwork) -> io::Result<()> {
+        for device in self.devices {
+            if Path::new("/sys/class/net").join(&device).try_exists()? {
+                host.ip(&["link", "del", &device])?;
+            }
+            let address = namespace_ip(device_slot(&device)?);
+            host.nft(&format!(
+                r#"destroy element inet {HOST_TABLE} sandbox_devices {{ "{device}" }}
+destroy element inet {HOST_TABLE} sandbox_links {{ "{device}" . {address} }}
+"#
+            ))?;
+        }
+        for namespace in self.namespaces {
+            host.ip(&["netns", "del", &namespace])?;
+        }
+        for slot in self.slots {
+            host.clear_conntrack(namespace_ip(slot))?;
+        }
+        Ok(())
+    }
+}
+
+fn device_slot(device: &str) -> io::Result<u16> {
+    if !runtime_device(device) {
+        return Err(io::Error::other("invalid managed network device"));
+    }
+    u16::from_str_radix(&device[3..6], 16).map_err(io::Error::other)
+}
+
+fn orphan_firewall_devices(
+    table: &serde_json::Value,
+    networks: &[&Network],
+) -> io::Result<BTreeSet<String>> {
+    let invalid = || io::Error::other("invalid live-upgrade shared host firewall");
     let items = table["nftables"].as_array().ok_or_else(invalid)?;
     for chain in ["prerouting", "output", "input", "forward", "nat"] {
         if !items.iter().any(|item| item["chain"]["name"] == chain) {
             return Err(invalid());
         }
     }
-    for (name, mut expected) in [
-        ("sandbox_devices", networks.iter().map(|network| serde_json::json!(network.host_dev)).collect::<Vec<_>>()),
-        ("sandbox_links", networks.iter().map(|network| {
-            serde_json::json!({"concat": [network.host_dev, network.namespace_ip]})
-        }).collect()),
-    ] {
-        let mut actual = items.iter()
+    let elements = |name| {
+        let set = &items
+            .iter()
             .find(|item| item["set"]["name"] == name)
-            .and_then(|item| item["set"]["elem"].as_array())
+            .ok_or_else(invalid)?["set"];
+        set.get("elem").map_or(Ok(&[][..]), |value| {
+            value.as_array().map(Vec::as_slice).ok_or_else(invalid)
+        })
+    };
+    let devices = elements("sandbox_devices")?
+        .iter()
+        .map(|value| value.as_str().ok_or_else(invalid))
+        .collect::<io::Result<BTreeSet<_>>>()?;
+    let mut links = BTreeSet::new();
+    for element in elements("sandbox_links")? {
+        let [device, address] = element["concat"]
+            .as_array()
+            .map(Vec::as_slice)
             .ok_or_else(invalid)?
-            .iter().map(ToString::to_string).collect::<Vec<_>>();
-        actual.sort_unstable();
-        expected.sort_unstable_by_key(ToString::to_string);
-        if !actual.into_iter().eq(expected.iter().map(ToString::to_string)) {
+        else {
+            return Err(invalid());
+        };
+        let device = device.as_str().ok_or_else(invalid)?;
+        if address.as_str().and_then(|address| address.parse().ok())
+            != Some(namespace_ip(device_slot(device)?))
+        {
             return Err(invalid());
         }
+        links.insert(device);
     }
-    Ok(())
+    let expected: BTreeSet<_> = networks
+        .iter()
+        .map(|network| network.host_dev.as_str())
+        .collect();
+    if !expected.is_subset(&devices) || !expected.is_subset(&links) {
+        return Err(io::Error::other(
+            "shared firewall is missing a live-upgrade survivor",
+        ));
+    }
+    Ok(devices
+        .union(&links)
+        .filter(|device| !expected.contains(**device))
+        .map(|device| (*device).to_owned())
+        .collect())
 }
 
 fn runtime_name(name: &str, prefix: &str) -> bool {
