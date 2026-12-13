@@ -48,9 +48,10 @@ p50 and p99 with the corresponding export window. Record successful
 sample counts, errors, payload size, and upload bytes with the latencies.
 Use the minimum sample count to reject short windows.
 
-When running on AWS, verify <code>aws sts get-caller-identity --profile
-pprplanes</code> shows account <code>604609572336</code>. Use
-<code>us-east-2</code> and tag all temporary resources with the run UUID.
+When running on AWS, verify that <code>aws sts get-caller-identity --profile
+pprplanes</code> shows the dedicated test account. Use <code>us-east-2</code>
+and tag all temporary resources with the run UUID. Replace the account ID
+with <code>000000000000</code> in published evidence.
 Set volumes to delete on termination and use an independent shutdown
 backstop. Use standalone tokens with no production-console enrollment.
 Tear down the source and replacement instances, their EBS volumes,
