@@ -35,10 +35,11 @@ test('canonical hook fingerprints distinguish public settings and ignore secret 
 test('inline diagnostic credentials are digested while structured evidence remains available', () => {
   const message = 'remote adapter refused inline api_key=opaque-fixture-inline-key';
   const evidence = archiveEvidence({ operation: 'exec', status: 500, stderr: message,
-    error: { code: 'ECONNRESET', message, api_key: 'opaque-fixture-inline-key' } });
+    error: { code: 'ECONNRESET', message, api_key: 'opaque-fixture-inline-key' },
+    resource_audit: { status: 'complete' } });
   const expected = 'sha256:' + createHash('sha256').update(message).digest('hex');
   assert.deepEqual(evidence, { operation: 'exec', status: 500, stderr: expected,
-    error: { code: 'ECONNRESET', message: expected } });
+    error: { code: 'ECONNRESET', message: expected }, resource_audit: { status: 'complete' } });
   assert.ok(!JSON.stringify(evidence).includes('opaque-fixture-inline-key'));
 });
 

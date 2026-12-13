@@ -55,7 +55,7 @@ const labels = new Set(['bench.reliability.run', 'bench.reliability.role']);
 const counts = words('VmRSS RssAnon RssFile capacity_rejections input_count');
 const allowed = new Set([...Object.keys(scenarios), ...operations, ...services, ...scopes, ...words(
   'start inject ok failed retry-failed retried absent capacity timeout retired planned-loss death reconciled replayed ' +
-  'did-not-recover recovered unobserved pass fail incomplete flagged interrupted running paused ci agent parked pairing ' +
+  'did-not-recover recovered unobserved pass fail complete incomplete flagged interrupted running paused ci agent parked pairing ' +
   'probe-cleanup probe-reconcile fsync-marker heartbeat fixture install test customer-timeout stock local release clean dirty ' +
   'unavailable backstop-termination spot-reclaim host-terminated host-stopped observed not-observed unknown disk netns veth ' +
   'capacity_exceeded storage_unavailable ECONNRESET ECONNREFUSED ETIMEDOUT EPIPE AbortError TimeoutError')]);

@@ -31,8 +31,7 @@ const fs = require('node:fs');
 function sample() {
   const cgroups = fs.existsSync(${JSON.stringify(liveFile)}) ? { [fs.readFileSync(${JSON.stringify(liveFile)}, 'utf8')]: [{}] } : {};
   console.log(JSON.stringify({ boot_id: ${JSON.stringify(fixtureBoot)}, unix_ms: Date.now(), services: {}, jails: {}, cgroups,
-    mounts: [], netns: [], host_veths: [], conntrack: {}, sandbox_fs: { available_bytes: 100 },
-    state_fs: { available_bytes: 100 },
+    mounts: [], netns: [], host_veths: [], sandbox_fs: { available_bytes: 100 },
     node_diagnostics: { instances: Object.keys(cgroups).map(id => ({ sandbox_id: id, instance_id: id })) },
     sqlite: { active: {}, quick_check: ['ok'] } }));
 }
@@ -200,7 +199,8 @@ function sample(details = {}, missingId) {
     services: { 'paperplanes-server': { pid: Date.now() >= window.server_ready_ms ? 202 : 201, ready: true },
       'paperplanes-node': { pid: Date.now() >= window.node_ready_ms ? 102 : 101, ready: true } },
     jails: {}, cgroups: Object.fromEntries(visible.map(id => [id, [{}]])),
-    mounts: [], netns: [], host_veths: [], sandbox_fs: { available_bytes: 100 },
+    mounts: [], netns: [], host_veths: [], conntrack: {}, sandbox_fs: { available_bytes: 100 },
+    state_fs: { available_bytes: 100 },
     node_diagnostics: { instances: visible.map(id => ({ sandbox_id: id, instance_id: id })),
       launch_credits: { available_mib: 100, capacity_mib: 100, refill_mib_per_second: 0, granted_mib: 0 } },
     sqlite: { active, quick_check: ['ok'] }, mock_victim: window.victim, ...details }));
@@ -743,7 +743,7 @@ test('round-7 runner regressions', { ...fixtureOptions, concurrency: 5, timeout:
 });
 
 for (const retirement of ['last-live', 'unobserved']) {
-  test('a retirement DELETE 404 ends exposure at ' + (retirement === 'last-live' ? 'the last live sample' : 'creation acknowledgement'),
+  test('a retirement DELETE 404 ends exposure at ' + (retirement === 'last-live' ? 'the confirmed loss' : 'creation acknowledgement'),
     { ...fixtureOptions, timeout: 60_000 }, async (t) => {
     const { report, events, samples, workloadId } = await runFaultScenario(t, undefined, 1, { retirement });
     const related = events.filter((e) => e.id === workloadId);
