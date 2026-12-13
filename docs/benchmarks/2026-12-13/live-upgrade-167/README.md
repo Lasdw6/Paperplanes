@@ -94,11 +94,13 @@ crates/pp-vmm/src/firecracker/network/pool.rs:153.
 
 ## AWS cleanup
 
-The test used only instance i-0df113435d391994a. EC2 accepted the
-termination request at 13:15:43 UTC. The Spot request was canceled,
-and AWS confirmed deletion of the temporary instance profile and IAM
-role. EC2 still showed the instance in shutting-down after a force
-retry. The attached volumes, network interface and security group
-remain in the first describe response. Final cleanup verification
-is pending. [Initial AWS cleanup record](raw/aws-cleanup.json)
+EC2 accepted termination of the sole instance, i-0df113435d391994a,
+at 13:15:43 UTC and later reported it terminated. The first cleanup
+check saw a delayed EC2 shutdown, followed by a successful verification
+after the force retry. The Spot request was canceled, and the temporary
+SSM instance profile and role were deleted. The two EBS volumes,
+vol-03a941c0eb40629b1 and vol-0428ee8b9cd7f9ad8, returned
+InvalidVolume.NotFound. Final describe queries for Run=upgrade-167
+returned zero nonterminal EC2 instances, EBS volumes, security groups,
+keypairs, ENIs or active Spot requests. [AWS cleanup proof](raw/aws-cleanup.json)
 · [Force termination request](raw/aws-force-terminate.json)

@@ -93,7 +93,26 @@
     "ExecutionEndDateTime": "2026-12-13T13:14:53.906Z"
   },
   "ssm_evidence_archive_sha256": "b87aa8063204f5b1d3b96b67d369888068001a73f1bcad42dffd423ffa3554e4",
-  "cleanup": {
+  "force_termination": {
+    "observed_at": "2026-12-13T13:20:12.9024483Z",
+    "prior_describe_state": "shutting-down",
+    "force_with_skip_os_shutdown": {
+      "TerminatingInstances": [
+        {
+          "InstanceId": "i-0df113435d391994a",
+          "CurrentState": {
+            "Code": 32,
+            "Name": "shutting-down"
+          },
+          "PreviousState": {
+            "Code": 32,
+            "Name": "shutting-down"
+          }
+        }
+      ]
+    }
+  },
+  "initial_cleanup": {
     "started_at": "2026-12-13T13:15:23.596761+00:00",
     "errors": [
       "Could not verify every instance reached terminated.",
@@ -728,5 +747,149 @@
     "role_gone": true,
     "finished_at": "2026-12-13T13:22:28.685916+00:00",
     "verified": false
+  },
+  "cleanup": {
+    "started_at": "2026-12-13T13:35:40.248146+00:00",
+    "errors": [],
+    "spot_before": [
+      {
+        "SpotInstanceRequestId": "sir-izpg3dnj",
+        "InstanceId": "i-0df113435d391994a",
+        "State": "cancelled",
+        "Status": {
+          "Code": "request-canceled-and-instance-running",
+          "Message": "Your Spot request is canceled, but your instance i-0df113435d391994a is still running.",
+          "UpdateTime": "2026-12-13T13:15:31+00:00"
+        }
+      }
+    ],
+    "active_before": [],
+    "describe_before_i-0df113435d391994a": [
+      {
+        "InstanceId": "i-0df113435d391994a",
+        "ImageId": "ami-064e9f551eeaee19a",
+        "InstanceType": "c5.metal",
+        "LaunchTime": "2026-12-13T12:54:16+00:00",
+        "InstanceLifecycle": "spot",
+        "State": {
+          "Code": 48,
+          "Name": "terminated"
+        },
+        "Placement": {
+          "AvailabilityZoneId": "use2-az1",
+          "GroupName": "",
+          "Tenancy": "default",
+          "AvailabilityZone": "us-east-2a"
+        },
+        "BlockDeviceMappings": [],
+        "SpotInstanceRequestId": "sir-izpg3dnj",
+        "Tags": [
+          {
+            "Key": "Owner",
+            "Value": "claude"
+          },
+          {
+            "Key": "Run",
+            "Value": "upgrade-167"
+          },
+          {
+            "Key": "Purpose",
+            "Value": "pp-test"
+          }
+        ]
+      }
+    ],
+    "terminated_instances": [
+      {
+        "InstanceId": "i-0df113435d391994a",
+        "ImageId": "ami-064e9f551eeaee19a",
+        "InstanceType": "c5.metal",
+        "LaunchTime": "2026-12-13T12:54:16+00:00",
+        "InstanceLifecycle": "spot",
+        "State": {
+          "Code": 48,
+          "Name": "terminated"
+        },
+        "Placement": {
+          "AvailabilityZoneId": "use2-az1",
+          "GroupName": "",
+          "Tenancy": "default",
+          "AvailabilityZone": "us-east-2a"
+        },
+        "BlockDeviceMappings": [],
+        "SpotInstanceRequestId": "sir-izpg3dnj",
+        "Tags": [
+          {
+            "Key": "Owner",
+            "Value": "claude"
+          },
+          {
+            "Key": "Run",
+            "Value": "upgrade-167"
+          },
+          {
+            "Key": "Purpose",
+            "Value": "pp-test"
+          }
+        ]
+      }
+    ],
+    "volumes_before_delete": [],
+    "created_volume_ids": [
+      "vol-03a941c0eb40629b1",
+      "vol-0428ee8b9cd7f9ad8"
+    ],
+    "volume_ids_gone": [
+      "vol-03a941c0eb40629b1",
+      "vol-0428ee8b9cd7f9ad8"
+    ],
+    "security_groups_before_delete": [
+      "sg-029764b9fda7251b4"
+    ],
+    "post_cleanup_describe": {
+      "active_instances": [],
+      "all_tagged_instance_records": [
+        {
+          "InstanceId": "i-0df113435d391994a",
+          "ImageId": "ami-064e9f551eeaee19a",
+          "InstanceType": "c5.metal",
+          "LaunchTime": "2026-12-13T12:54:16+00:00",
+          "InstanceLifecycle": "spot",
+          "State": {
+            "Code": 48,
+            "Name": "terminated"
+          },
+          "Placement": {
+            "AvailabilityZoneId": "use2-az1",
+            "GroupName": "",
+            "Tenancy": "default",
+            "AvailabilityZone": "us-east-2a"
+          },
+          "BlockDeviceMappings": [],
+          "SpotInstanceRequestId": "sir-izpg3dnj",
+          "Tags": [
+            {
+              "Key": "Owner",
+              "Value": "claude"
+            },
+            {
+              "Key": "Run",
+              "Value": "upgrade-167"
+            },
+            {
+              "Key": "Purpose",
+              "Value": "pp-test"
+            }
+          ]
+        }
+      ],
+      "volumes": [],
+      "security_groups": [],
+      "key_pairs": [],
+      "network_interfaces": [],
+      "active_spot_requests": []
+    },
+    "finished_at": "2026-12-13T13:36:38.304426+00:00",
+    "verified": true
   }
 }

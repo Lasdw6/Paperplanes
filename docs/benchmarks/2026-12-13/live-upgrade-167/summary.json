@@ -376,12 +376,10 @@
     "instance_lifecycle": "spot",
     "availability_zone": "us-east-2a",
     "ami_id": "ami-064e9f551eeaee19a",
-    "terminated_instance_ids": [],
-    "cleanup_verified": false,
-    "cleanup_errors": [
-      "Could not verify every instance reached terminated.",
-      "security group sg-029764b9fda7251b4: aws: [ERROR]: An error occurred (DependencyViolation) when calling the DeleteSecurityGroup operation: resource sg-029764b9fda7251b4 has a dependent object",
-      "Resources still visible after cleanup: ['active_instances', 'volumes', 'security_groups', 'network_interfaces']"
-    ]
+    "terminated_instance_ids": [
+      "i-0df113435d391994a"
+    ],
+    "cleanup_verified": true,
+    "cleanup_errors": []
   }
 }
