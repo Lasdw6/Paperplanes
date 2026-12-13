@@ -133,34 +133,22 @@
   "describe_instance": [
     {
       "id": "i-075ad843466657127",
-      "state": "shutting-down"
+      "state": "terminated"
     }
   ],
   "instance_final": [
     {
       "id": "i-075ad843466657127",
-      "state": "shutting-down"
+      "state": "terminated"
     }
   ],
-  "final_describe_at": "2026-12-13T15:13:11+00:00",
+  "final_describe_at": "2026-12-13T15:30:10+00:00",
   "final_describe": {
-    "instances": [
-      {
-        "id": "i-075ad843466657127",
-        "state": "shutting-down"
-      }
-    ],
-    "volumes": [
-      "vol-0f9da091257362cee",
-      "vol-03e90b2755a8a6796"
-    ],
-    "security_groups": [
-      "sg-09a07b6b3d03b39d1"
-    ],
+    "instances": [],
+    "volumes": [],
+    "security_groups": [],
     "keypairs": [],
-    "enis": [
-      "eni-0a26a620d58f210a4"
-    ],
+    "enis": [],
     "spot_requests": []
   },
   "force_termination": {
@@ -178,7 +166,6 @@
       }
     ]
   },
-  "final_describe_error": "ec2 describe-volumes: aws: [ERROR]: An error occurred (429) when calling the CreateOAuth2Token operation: Rate exceeded.",
   "previous_cleanup_checks": [
     {
       "cleanup_started": "2026-12-13T15:08:11+00:00",
@@ -242,5 +229,9 @@
       "final_describe_error": "ec2 describe-volumes: aws: [ERROR]: An error occurred (429) when calling the CreateOAuth2Token operation: Rate exceeded."
     }
   ],
-  "cleanup_resumed_at": "2026-12-13T15:14:06+00:00"
+  "cleanup_resumed_at": "2026-12-13T15:14:06+00:00",
+  "delete_security_group": {
+    "Return": true,
+    "GroupId": "sg-09a07b6b3d03b39d1"
+  }
 }
