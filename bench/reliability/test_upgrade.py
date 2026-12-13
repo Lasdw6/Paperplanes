@@ -1,4 +1,8 @@
 import importlib.util
+import json
+import os
+import sys
+import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -15,6 +19,56 @@ def command(start, boot="same-boot"):
 
 
 class UpgradeUnderLoadTest(unittest.TestCase):
+    def test_command_gap_limit_applies_to_each_sandbox_in_both_phases(self):
+        measurements = {
+            "one": {"rollback_max_command_gap_ms": 30_000, "forward_max_command_gap_ms": 30_001},
+            "two": {"rollback_max_command_gap_ms": 40_000, "forward_max_command_gap_ms": 29_000},
+        }
+        self.assertEqual(fixture.DEFAULT_MAX_COMMAND_GAP_MS, 30_000)
+        self.assertEqual(fixture.exceeded_command_gaps(measurements, fixture.DEFAULT_MAX_COMMAND_GAP_MS), [
+            {"sandbox_id": "one", "phase": "forward", "gap_ms": 30_001},
+            {"sandbox_id": "two", "phase": "rollback", "gap_ms": 40_000},
+        ])
+        self.assertEqual(fixture.exceeded_command_gaps(measurements, 40_000), [])
+
+    def test_fixture_fails_a_successful_upgrade_when_a_gap_exceeds_its_cli_limit(self):
+        for limit in (80, 79):
+            with self.subTest(limit=limit), tempfile.TemporaryDirectory() as folder:
+                config, out = Path(folder) / "config.json", Path(folder) / "evidence.json"
+                config.write_text("{}")
+                argv = ["upgrade-under-load.py", "--config", str(config), "--out", str(out),
+                        "--sandboxes", "1", "--max-command-gap-ms", str(limit), "--approve-delete-created"]
+                env = {"PP_BENCH_OPERATE_TOKEN": "fixture", "PP_BENCH_ADMIN_TOKEN": "fixture"}
+                read = Path.read_text
+
+                def read_fixture(path, *args, **kwargs):
+                    return "/fixture/disks" if path.name == "sandbox-dir" else read(path, *args, **kwargs)
+
+                def request(_url, _token, _method, _path, *_args, **_kwargs):
+                    return {"items": [], "id": "one", "exit_code": 0}
+
+                def observations(sandboxes, *_):
+                    sandboxes["one"]["commands"].append(command(0))
+                    return {"one": command(0)}
+
+                def upgrade(_config, _context, after_rollback):
+                    after_rollback(1)
+                    return {"installed": True, "rollback_verified": True, "active_to_ms": 2,
+                            "rollback": {}, "forward": {}}
+
+                gaps = {"rollback_max_command_gap_ms": 40, "forward_max_command_gap_ms": 80}
+                with patch.object(sys, "argv", argv), patch.dict(os.environ, env), patch(
+                    "os.geteuid", return_value=0,
+                ), patch.object(Path, "read_text", read_fixture), patch.object(
+                    fixture, "request", request,
+                ), patch.object(fixture, "wait_for_commands", observations), patch.object(
+                    fixture, "upgrade", upgrade,
+                ), patch.object(fixture, "phase_gaps", return_value=gaps):
+                    self.assertEqual(fixture.main(), 0 if limit == 80 else 1)
+                report = json.loads(out.read_text())
+                self.assertEqual(report["passed"], limit == 80)
+                self.assertEqual(len(report["command_gap_violations"]), int(limit < 80))
+
     def test_success_after_forward_cannot_stand_in_for_recovery_after_rollback(self):
         rollback = {"started_ms": 10, "finished_ms": 20}
         forward = {"started_ms": 40, "finished_ms": 50}

@@ -182,7 +182,7 @@ class UpgradeCompatTest(unittest.TestCase):
                 connection.execute("PRAGMA user_version = 8")
             paperplanes = root / "paperplanes"
             paperplanes.write_text(
-                "#!/bin/sh\nprintf 'paperplanes 0 (runtime API v0, node protocol v2-reattach-3)\\n'\n",
+                "#!/bin/sh\nprintf 'paperplanes 0 (runtime API v0, node protocol v2-reattach-4)\\n'\n",
                 encoding="utf-8",
             )
             firecracker = root / "firecracker"

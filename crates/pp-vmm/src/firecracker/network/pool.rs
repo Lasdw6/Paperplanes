@@ -16,7 +16,7 @@ const REFILL_INTERVAL: Duration = Duration::from_millis(250);
 
 pub(in crate::firecracker) struct NetworkPool {
     state: Arc<PoolState>,
-    worker: Option<JoinHandle<()>>,
+    worker: Mutex<Option<JoinHandle<()>>>,
 }
 
 struct PoolState {
@@ -59,7 +59,7 @@ impl NetworkPool {
                 admission_ceiling: AtomicUsize::new(usize::from(max_slots)),
                 stopping: AtomicBool::new(false),
             }),
-            worker: None,
+            worker: Mutex::new(None),
         }
     }
 
@@ -70,7 +70,11 @@ impl NetworkPool {
         refill_allowed: impl Fn() -> bool + Send + Sync + 'static,
         host_has_headroom: impl Fn() -> bool + Send + Sync + 'static,
     ) -> io::Result<()> {
-        if self.worker.is_some() {
+        let worker = self
+            .worker
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner);
+        if worker.is_some() {
             return Err(io::Error::other("network pool is already running"));
         }
         if target == 0 {
@@ -81,7 +85,7 @@ impl NetworkPool {
             .store(admission_ceiling, Ordering::Release);
         tracing::info!(target, "network pool refill scheduled");
         let state = Arc::clone(&self.state);
-        self.worker = Some(
+        *worker = Some(
             thread::Builder::new()
                 .name("paperplanes-network-pool".into())
                 .spawn(move || {
@@ -146,15 +150,14 @@ impl NetworkPool {
             .map(|(_, network)| network.identity())
             .collect()
     }
-}
-
-impl Drop for NetworkPool {
-    fn drop(&mut self) {
-        if let Some(worker) = self.worker.take() {
+    pub(in crate::firecracker) fn shutdown(&self) -> io::Result<()> {
+        let mut worker = self.worker.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut result = Ok(());
+        if let Some(worker) = worker.take() {
             self.state.stopping.store(true, Ordering::Release);
             worker.thread().unpark();
             if worker.join().is_err() {
-                tracing::error!("network refill worker panicked");
+                result = Err(io::Error::other("network refill worker panicked"));
             }
         }
         let mut slots = self.state.slots();
@@ -163,8 +166,19 @@ impl Drop for NetworkPool {
         drop(slots);
         for (slot, network) in ready.into_iter().chain(cleaning) {
             if let Err(error) = network.remove(&self.state.host) {
-                tracing::warn!(slot, %error, "network stack will be cleaned up on restart");
+                tracing::warn!(slot, %error, "could not remove idle network stack");
+                self.state.slots().cleaning.push_back((slot, network));
+                result = result.and(Err(error));
             }
+        }
+        result
+    }
+}
+
+impl Drop for NetworkPool {
+    fn drop(&mut self) {
+        if let Err(error) = self.shutdown() {
+            tracing::warn!(%error, "network pool cleanup incomplete");
         }
     }
 }
@@ -565,6 +579,10 @@ mod tests {
         );
         let idle = slots.ready[0].1.clone();
         drop(slots);
+        pool.shutdown().unwrap();
+        assert!(pool.prepared_networks().is_empty());
+        assert_removed(&idle);
+        assert!(std::fs::read_dir("/run/netns").unwrap().next().is_none());
         drop(pool);
         assert_removed(&idle);
         host.remove_orphans().unwrap();

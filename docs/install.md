@@ -453,15 +453,21 @@ while it restarts the daemon. Firecracker processes and their networks stay
 up. API calls can fail briefly during the restart. The node must reattach
 every sandbox and the API must report healthy before the installer
 reopens traffic. The warm and network pools wait for that fence to open.
-The same-boot handoff protects reattached sandboxes during subsequent node
-starts until their Firecracker processes exit.
+The same-boot handoff protects the cohort across a node restart during
+commit. Once the upgrade has finished, the node retires the handoff before
+admitting new sandboxes or refilling its pools. Subsequent node restarts
+follow the ordinary restart policy.
 
 The live path replaces the runtime binary, release metadata, and bundled
 guest image used by future sandboxes. It snapshots SQLite while the API
 is stopped. A failed install restores the previous files and SQLite
 database before restarting the prior runtime. The journal is
 `/var/lib/paperplanes/node/upgrade-handoff.journal`. An interrupted recovery
-keeps its backup in `/var/lib/paperplanes/node/upgrade-backup`.
+keeps its backup in `/var/lib/paperplanes/node/upgrade-backup`. Run
+`sudo bash install/install.sh --recover` from the installer checkout to
+restore the prior runtime and SQLite state after an interrupted swap. The
+recovery command also works after a host reboot and starts the prior runtime
+with ordinary cold recovery in that case.
 
 Drain first for the initial install of a live-reattach capable release,
 incompatible releases, hosted runtimes, or changes to units, host

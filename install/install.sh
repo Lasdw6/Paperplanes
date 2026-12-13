@@ -3,7 +3,8 @@ set -euo pipefail
 umask 077
 
 usage() {
-    echo "Usage: $0 [--token-config HASHES.json] [--max-sandboxes LIMIT] [--profiles-dir DIRECTORY] [--rootfs IMAGE] [--sandbox-dir DIRECTORY] [--memory-reserve-mib MIB] [--disk-reserve-mib MIB] [--network-pool-size COUNT] [--network-setup-concurrency COUNT] [--release vVERSION] [--release-checksums-sha256 SHA256] [--release-artifacts-dir DIRECTORY]"
+    echo "Usage: $0 --recover"
+    echo "       $0 [--token-config HASHES.json] [--max-sandboxes LIMIT] [--profiles-dir DIRECTORY] [--rootfs IMAGE] [--sandbox-dir DIRECTORY] [--memory-reserve-mib MIB] [--disk-reserve-mib MIB] [--network-pool-size COUNT] [--network-setup-concurrency COUNT] [--release vVERSION] [--release-checksums-sha256 SHA256] [--release-artifacts-dir DIRECTORY]"
 }
 
 install_storage_dropins() {
@@ -61,6 +62,41 @@ install_state_mount_check() {
 source "$(dirname -- "${BASH_SOURCE[0]}")/live_upgrade_helpers.sh"
 
 if [[ "${BASH_SOURCE[0]}" != "$0" ]]; then return 0; fi
+
+source_dir="$(dirname -- "$(dirname -- "$(realpath -- "$0")")")"
+config=/etc/paperplanes
+data=/var/lib/paperplanes
+state_dir="$data/server"
+bin_dir=/usr/local/bin
+sbin_dir=/usr/local/sbin
+unit_dir=/etc/systemd/system
+sysctl_dir=/etc/sysctl.d
+tmpfiles_dir=/etc/tmpfiles.d
+live_upgrade=0
+live_upgrade_operation_id=
+live_upgrade_boot_id=
+live_upgrade_survivors=
+live_upgrade_recovery=0
+live_upgrade_swap_started=0
+upgrade_backup_created=0
+upgrade_backup="$data/node/upgrade-backup"
+upgrade_gate="$state_dir/.paperplanes-upgrade"
+handoff="$data/node/upgrade-handoff.json"
+
+node_lock_fd=
+
+if [[ "${1:-}" == --recover ]]; then
+    if (( $# != 1 )); then usage >&2; exit 2; fi
+    if (( EUID != 0 )); then echo "Run the installer as root." >&2; exit 1; fi
+    if [[ ! -d "$data/node" ]]; then
+        echo "No interrupted live upgrade to recover."
+        exit 0
+    fi
+    exec {installer_lock_fd}<>"$data/node/installer.lock"
+    flock "$installer_lock_fd"
+    recover_interrupted_upgrade
+    exit 0
+fi
 
 rootfs=
 release_artifacts_dir=
@@ -138,17 +174,8 @@ if [[ ! "$max_sandboxes" =~ ^[1-9][0-9]{0,9}$ ]] || (( max_sandboxes > 429496729
     exit 2
 fi
 
-source_dir="$(dirname -- "$(dirname -- "$(realpath -- "$0")")")"
 manifest="$source_dir/images/manifest.json"
 profiles_dir="${profiles_dir:-$source_dir/profiles}"
-config=/etc/paperplanes
-data=/var/lib/paperplanes
-state_dir="$data/server"
-bin_dir=/usr/local/bin
-sbin_dir=/usr/local/sbin
-unit_dir=/etc/systemd/system
-sysctl_dir=/etc/sysctl.d
-tmpfiles_dir=/etc/tmpfiles.d
 previous() {
     if [[ -f "$config/node.env" ]]; then sed -n "s/^$1=//p" "$config/node.env"; fi
 }
@@ -181,16 +208,6 @@ if [[ ! "$sandbox_dir" =~ ^/[a-zA-Z0-9_./-]+$ || "$(stat -c %u "$sandbox_dir")" 
     echo "Mount a root-owned sandbox directory on a filesystem separate from SQLite." >&2
     exit 2
 fi
-live_upgrade=0
-live_upgrade_operation_id=
-live_upgrade_survivors=
-live_upgrade_recovery=0
-live_upgrade_swap_started=0
-upgrade_backup_created=0
-upgrade_backup="$data/node/upgrade-backup"
-upgrade_gate="$state_dir/.paperplanes-upgrade"
-handoff="$data/node/upgrade-handoff.json"
-
 if [[ ! -f "$source_dir/Cargo.lock" || ! -d "$profiles_dir" || ( -n "$rootfs" && ! -f "$rootfs" ) ]]; then
     echo "Run the installer from a complete source checkout and provide existing profile and image paths." >&2
     exit 2
@@ -207,25 +224,9 @@ fi
 exec {installer_lock_fd}<>"$data/node/installer.lock"
 flock "$installer_lock_fd"
 if [[ -e "$upgrade_gate" || -L "$upgrade_gate" || -e "$upgrade_backup" || -L "$upgrade_backup" ]]; then
-    echo "An unfinished live upgrade needs recovery. Inspect $upgrade_backup and the upgrade journal." >&2
+    printf 'An unfinished live upgrade needs recovery. Run sudo bash %q --recover.\n' "$0" >&2
     exit 2
 fi
-node_lock_fd=
-acquire_node_lock() {
-    if [[ -n "${node_lock_fd:-}" ]]; then return 0; fi
-    exec {node_lock_fd}<>"$data/node/node.lock"
-    if ! flock --nonblock "$node_lock_fd"; then
-        release_node_lock
-        echo "Drain sandboxes and stop the runtime services and node socket before installing." >&2
-        return 1
-    fi
-}
-release_node_lock() {
-    if [[ -n "${node_lock_fd:-}" ]]; then
-        exec {node_lock_fd}>&-
-        node_lock_fd=
-    fi
-}
 for directory in "$sandbox_dir/jails" "$sandbox_dir/base-images"; do
     if [[ -L "$directory" ]]; then
         echo "Use real jail and base-image directories on the sandbox filesystem." >&2
@@ -443,6 +444,7 @@ if (( live_upgrade )); then
     if [[ ! -e "$base_image" && ! -L "$base_image" ]]; then
         upgrade_paths+=("$base_image")
     fi
+    sync -- "$staged_rootfs"
     prepare_live_upgrade_swap
 fi
 if [[ -e "$base_image" || -L "$base_image" ]]; then
@@ -528,5 +530,6 @@ install -m 0750 "$source_dir/install/uninstall.sh" "$sbin_dir/paperplanes-uninst
 install -m 0750 "$source_dir/install/host-ops.py" "$sbin_dir/paperplanes-host-ops"
 systemd-tmpfiles --create "$tmpfiles_dir/paperplanes.conf"
 systemctl daemon-reload
+with_handoff_lock rm -f -- "$handoff"
 release_node_lock
 systemctl enable --now paperplanes-node.socket paperplanes-node.service paperplanes-server.service

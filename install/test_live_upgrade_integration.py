@@ -55,7 +55,7 @@ while :; do sleep .03; tick "$1"; done
         self.counter.wait(timeout=5)
         self.counter.stdout.close()
 
-    def run_transaction(self, failure="", expected=0):
+    def run_transaction(self, failure="", expected=0, interrupted=False, reboot=False):
         script = r'''
 source "$HELPERS"
 data="$ROOT/data"
@@ -66,6 +66,7 @@ upgrade_backup="$data/node/upgrade-backup"
 work="$ROOT/work"
 staged_rootfs=
 live_upgrade_operation_id=
+live_upgrade_boot_id=
 live_upgrade_survivors=
 live_upgrade_recovery=0
 live_upgrade_swap_started=0
@@ -73,8 +74,6 @@ upgrade_backup_created=0
 health_timeout=2
 upgrade_paths=("$state_dir/runtime.sqlite3" "$ROOT/binary" "$data/assets/agent-rootfs.ext4"
   "$data/assets/upgrade-compat.json" "$data/release" "$ROOT/new-rootfs")
-trap finish_install EXIT
-trap 'exit 143' TERM
 acquire_node_lock() { :; }
 release_node_lock() { :; }
 verify_live_compat() { :; }
@@ -84,20 +83,55 @@ verify_standalone_service() {
 curl() { printf '{"status":"ok"}'; }
 node_survivors() {
     [[ "$FAILURE" != inventory ]] || return 1
+    [[ -z "$RECOVERY_BOOT" ]] || return 1
     printf '%s\n' "$SURVIVORS"
 }
+if [[ -n "$RECOVERY_BOOT" ]]; then
+    current_boot_id() { printf '%s\n' "$RECOVERY_BOOT"; }
+fi
 systemctl() {
     printf '%s\n' "$*" >> "$ROOT/services"
     case "$1" in
         stop)
             if [[ "$FAILURE" == quiesce ]]; then return 7; fi ;;
         start)
-            if [[ -e "$handoff" ]] && [[ "$FAILURE" != missing_ack || "$(cat "$ROOT/binary")" == 'old binary' ]]; then
+            if [[ -f "$handoff" ]] && jq -e '.state == "pending" or .state == "rollback_pending"' "$handoff" >/dev/null &&
+               [[ "$FAILURE" != missing_ack || "$(cat "$ROOT/binary")" == 'old binary' ]]; then
                 jq '.acknowledged_survivors = [.survivors[].sandbox_id]' "$handoff" > "$work/acked"
                 mv -- "$work/acked" "$handoff"
             fi ;;
     esac
 }
+if [[ "$FAILURE" == recover ]]; then
+    recover_interrupted_upgrade
+    exit 0
+fi
+trap finish_install EXIT
+trap 'exit 143' TERM
+if [[ "$FAILURE" == gate_order ]]; then
+    eval "$(declare -f create_upgrade_gate_locked | sed '1s/create_upgrade_gate_locked/original_create_gate/')"
+    create_upgrade_gate_locked() {
+        verify_handoff_state "$handoff" pending || return 12
+        touch "$ROOT/handoff-before-fence"
+        original_create_gate
+    }
+fi
+if [[ "$FAILURE" == kill_before_gate ]]; then
+    create_upgrade_gate_locked() {
+        kill -KILL "$$"
+        return 98
+    }
+fi
+if [[ "$FAILURE" == postgate ]]; then
+    eval "$(declare -f verify_release_state | sed '1s/verify_release_state/original_verify_state/')"
+    verify_release_state() {
+        if [[ "$1" == committed && ! -e "$upgrade_gate" ]]; then
+            touch "$ROOT/reverified-after-unfencing"
+            return 19
+        fi
+        original_verify_state "$@"
+    }
+fi
 prepare_live_upgrade_swap
 printf 'candidate binary' > "$ROOT/binary"
 chmod 0755 "$ROOT/binary"
@@ -113,21 +147,25 @@ PY
 case "$FAILURE" in
     explicit_exit) exit 17 ;;
     term) kill -TERM "$$" ;;
+    kill) kill -KILL "$$" ;;
     injection) export PAPERPLANES_TEST_FAIL_LIVE_UPGRADE=after-health ;;
 esac
 systemctl start paperplanes-node.service paperplanes-server.service
 commit_live_upgrade
+if [[ "$FAILURE" == committed_kill ]]; then kill -KILL "$$"; fi
 '''
         result = subprocess.run(
             ["bash", "-euo", "pipefail", "-c", script], capture_output=True, text=True, timeout=15,
             env={**os.environ, "ROOT": str(self.root), "HELPERS": str(self.helpers), "FAILURE": failure,
+                 "RECOVERY_BOOT": str(uuid4()) if reboot else "",
                  "SURVIVORS": json.dumps({str(self.sandbox): str(self.instance)}, sort_keys=True)},
         )
         self.assertEqual(result.returncode, expected, result.stderr)
         self.assertIsNone(self.counter.poll())
         self.assertTrue((self.root / "counter").read_text().strip())
-        self.assertFalse((self.database.parent / ".paperplanes-upgrade").exists())
-        self.assertFalse((self.root / "data/node/upgrade-backup").exists())
+        if not interrupted:
+            self.assertFalse((self.database.parent / ".paperplanes-upgrade").exists())
+            self.assertFalse((self.root / "data/node/upgrade-backup").exists())
         return result
 
     def assert_prior_restored(self):
@@ -165,6 +203,50 @@ commit_live_upgrade
 
     def test_sigterm_restores_every_mutation(self):
         self.run_transaction("term", 143)
+        self.assert_prior_restored()
+
+    def test_recover_retries_a_swap_interrupted_by_sigkill(self):
+        self.run_transaction("kill", -9, interrupted=True)
+        self.assertTrue((self.database.parent / ".paperplanes-upgrade").exists())
+        self.assertTrue((self.root / "data/node/upgrade-backup/swap-ready").exists())
+        self.run_transaction("recover")
+        self.assert_prior_restored()
+        self.run_transaction("recover")
+
+    def test_recover_after_reboot_restores_state_without_a_live_cohort(self):
+        self.run_transaction("kill", -9, interrupted=True)
+        self.run_transaction("recover", reboot=True)
+        self.assert_prior_restored()
+        handoff = json.loads((self.root / "data/node/upgrade-handoff.json").read_text())
+        self.assertEqual(handoff["state"], "cold_rollback")
+        self.assertEqual(handoff["survivors"], [])
+
+    def test_recover_can_resume_if_the_installer_died_before_creating_the_fence(self):
+        self.run_transaction("kill_before_gate", -9, interrupted=True)
+        self.assertFalse((self.database.parent / ".paperplanes-upgrade").exists())
+        self.assertFalse((self.root / "data/node/upgrade-backup/swap-ready").exists())
+        self.assertEqual((self.root / "binary").read_bytes(), b"old binary")
+        self.run_transaction("recover")
+        self.assert_prior_restored()
+
+    def test_recovery_does_not_undo_a_commit_after_traffic_reopens(self):
+        self.run_transaction("committed_kill", -9, interrupted=True)
+        self.assertFalse((self.database.parent / ".paperplanes-upgrade").exists())
+        self.assertTrue((self.root / "data/node/upgrade-backup/swap-ready").exists())
+        handoff = self.root / "data/node/upgrade-handoff.json"
+        handoff.rename(handoff.with_name("upgrade-handoff.completed.json"))
+        self.run_transaction("recover")
+        self.assertEqual((self.root / "binary").read_bytes(), b"candidate binary")
+        with sqlite3.connect(self.database) as db:
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone(), (45,))
+
+    def test_publishes_the_survivor_handoff_before_fencing(self):
+        self.run_transaction("gate_order")
+        self.assertTrue((self.root / "handoff-before-fence").exists())
+
+    def test_commit_reverifies_the_handoff_after_unfencing(self):
+        self.run_transaction("postgate", 1)
+        self.assertTrue((self.root / "reverified-after-unfencing").exists())
         self.assert_prior_restored()
 
     def test_health_without_acknowledgement_cannot_commit(self):

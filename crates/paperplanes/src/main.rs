@@ -323,7 +323,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
             };
             vmm.prepare_network_pool(&profiles, network_pool_size)?;
             let vmm = std::sync::Arc::new(vmm);
-            let _reaper = vmm.start_exit_reaper()?;
+            let reaper = vmm.start_exit_reaper()?;
             vmm.prepare_warm_profiles(&profiles)?;
             let backup = pp_server::BackupService::load(
                 vmm.backup_bytes_per_second(),
@@ -347,8 +347,11 @@ async fn main() -> Result<(), Box<dyn Error>> {
             }
             .await;
             let cleanup = vmm.shutdown_warm_pool();
+            drop(reaper);
+            let network_cleanup = vmm.shutdown_network_pool();
             result?;
             cleanup?;
+            network_cleanup?;
         }
         Command::BackupGc { retain_days, apply } => {
             let result = pp_server::collect_backup_garbage(retain_days, apply)
@@ -358,7 +361,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         }
         Command::Version { upgrade_compat } => {
             #[cfg(target_os = "linux")]
-            let node_protocol = "v2-reattach-3";
+            let node_protocol = "v2-reattach-4";
             #[cfg(not(target_os = "linux"))]
             let node_protocol = pp_api::NODE_PROTOCOL_VERSION;
             if upgrade_compat {

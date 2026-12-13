@@ -209,6 +209,13 @@ def upgrade(config, context, after_rollback=None):
     installed = Path("/usr/local/bin/paperplanes")
     release_file = Path("/var/lib/paperplanes/release")
     handoff_file = Path("/var/lib/paperplanes/node/upgrade-handoff.json")
+    completed_file = handoff_file.with_name("upgrade-handoff.completed.json")
+
+    def read_handoff():
+        try:
+            return json.loads(handoff_file.read_text())
+        except FileNotFoundError:
+            return json.loads(completed_file.read_text())
     before_version = release_file.read_text().strip()
     before_sha = digest(installed)
     if version_key(release) <= version_key(before_version):
@@ -233,7 +240,7 @@ def upgrade(config, context, after_rollback=None):
     rollback["restored_version"] = release_file.read_text().strip()
     rollback["injected"] = "Injected live upgrade failure after verified reattachment." in rollback["output"]
     if rollback["injected"]:
-        rollback["handoff"] = json.loads(handoff_file.read_text())
+        rollback["handoff"] = read_handoff()
         rollback["instances"] = upgrade_instances(installer, expected)
     rollback_ok = (
         not rollback["timed_out"] and rollback["exit_code"] == 2 and rollback["injected"] and
@@ -252,7 +259,7 @@ def upgrade(config, context, after_rollback=None):
     after_sha = digest(installed)
     after = {}
     if forward and forward["exit_code"] == 0:
-        forward["handoff"] = json.loads(handoff_file.read_text())
+        forward["handoff"] = read_handoff()
         after = upgrade_instances(installer, expected)
     return {
         "applied": True, "stock_installer": True, "active_from_ms": rollback["started_ms"],

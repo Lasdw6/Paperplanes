@@ -319,6 +319,8 @@ sudo --preserve-env=PP_BENCH_OPERATE_TOKEN,PP_BENCH_ADMIN_TOKEN \
 The fixture runs commands in every sandbox at roughly 250 ms intervals. The
 report records the maximum elapsed time between successful commands that
 brackets each attempt, guest boot identity, and Firecracker process identity.
+The run fails if any sandbox exceeds the 30-second command gap limit in
+either attempt. Set `--max-command-gap-ms` to choose a different limit.
 The first attempt injects a failure after the candidate acknowledges all
 reattachments. The second starts only after every sandbox has returned its
 marker and original boot ID through the restored runtime.

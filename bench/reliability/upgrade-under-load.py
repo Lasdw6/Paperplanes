@@ -17,6 +17,8 @@ from uuid import uuid4
 
 from hooks import now, upgrade
 
+DEFAULT_MAX_COMMAND_GAP_MS = 30_000
+
 
 def request(url, token, method, path, value=None, timeout=30):
     response = urllib.request.Request(
@@ -67,6 +69,15 @@ def phase_gaps(samples, rollback, forward):
     }
 
 
+def exceeded_command_gaps(sandboxes, limit):
+    return [
+        {"sandbox_id": sandbox, "phase": phase, "gap_ms": vm[phase + "_max_command_gap_ms"]}
+        for sandbox, vm in sandboxes.items()
+        for phase in ("rollback", "forward")
+        if vm[phase + "_max_command_gap_ms"] > limit
+    ]
+
+
 def wait_for_commands(sandboxes, since, baseline=None, timeout=30):
     until = time.monotonic() + timeout
     while True:
@@ -90,9 +101,13 @@ def main():
     parser.add_argument("--sandboxes", required=True, type=int)
     parser.add_argument("--out", required=True, type=Path)
     parser.add_argument("--approve-delete-created", action="store_true", required=True)
+    parser.add_argument("--max-command-gap-ms", type=int, default=DEFAULT_MAX_COMMAND_GAP_MS,
+                        help="maximum successful-command gap per sandbox per phase (default: %(default)s)")
     args = parser.parse_args()
     if os.geteuid() != 0 or args.sandboxes < 1 or args.out.exists():
         parser.error("run on a dedicated fixture as root, with a positive sandbox count and a new output path")
+    if args.max_command_gap_ms < 1:
+        parser.error("--max-command-gap-ms must be positive")
     url = os.environ.get("PP_BENCH_URL", "http://127.0.0.1:8080").rstrip("/")
     operate, admin = os.environ["PP_BENCH_OPERATE_TOKEN"], os.environ["PP_BENCH_ADMIN_TOKEN"]
     config = json.loads(args.config.read_text())
@@ -101,7 +116,7 @@ def main():
         parser.error("the fixture must start with an empty sandbox inventory")
 
     run_id = str(uuid4())
-    report = {"run_id": run_id, "sandboxes": {}, "passed": False}
+    report = {"run_id": run_id, "sandboxes": {}, "passed": False, "max_command_gap_ms": args.max_command_gap_ms}
     stop = threading.Event()
 
     def probe(sandbox, marker, samples):
@@ -142,7 +157,8 @@ def main():
                 vm["same_guest_boot"] = len({row["boot_id"] for row in vm["commands"] if "boot_id" in row}) == 1
                 vm.update(phase_gaps(vm["commands"], evidence["rollback"], evidence["forward"]))
             report["dropped_sandboxes"] = sum(not vm["same_guest_boot"] for vm in report["sandboxes"].values())
-            report["passed"] = report["dropped_sandboxes"] == 0
+            report["command_gap_violations"] = exceeded_command_gaps(report["sandboxes"], args.max_command_gap_ms)
+            report["passed"] = report["dropped_sandboxes"] == 0 and not report["command_gap_violations"]
         except (OSError, ValueError, KeyError, RuntimeError) as error:
             report["error"] = str(error)
         finally:

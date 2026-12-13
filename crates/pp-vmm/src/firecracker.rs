@@ -85,6 +85,7 @@ const GUEST_DISCONNECT_EXIT_GRACE: Duration = Duration::from_millis(100);
 const STARTUP_CLEANUP_WORKERS: usize = 8;
 
 pub struct Firecracker {
+    upgrade_state: PathBuf,
     upgrade_fence: PathBuf,
     assets: PathBuf,
     jailer: PathBuf,
@@ -329,15 +330,17 @@ impl Firecracker {
             .map_err(io::Error::other)?;
         let host_network = Arc::new(HostNetwork::lock()?);
         let upgrade_fence = database_dir.join(".paperplanes-upgrade");
-        let fenced = !upgrade_handoff::refill_allowed(&upgrade_fence);
         let cgroups = host::cgroup_root();
-        let mut handoff = UpgradeHandoff::for_startup(&state, boot_id, fenced)?;
+        let (fenced, mut handoff) = UpgradeHandoff::for_startup(&state, boot_id, &upgrade_fence)?;
         if let Some(upgrade) = &mut handoff
             && !upgrade.requires_all(fenced)
         {
             upgrade.survivors =
                 live_committed_cohort(std::mem::take(&mut upgrade.survivors), &cgroups)?;
             if upgrade.survivors.is_empty() {
+                // A terminal handoff cannot authorize cold cleanup if any
+                // populated cgroup falls outside its retired cohort.
+                upgrade_orphan_cgroups(&cgroups, &HashSet::new(), false)?;
                 handoff = None;
             }
         }
@@ -350,7 +353,7 @@ impl Firecracker {
                 .iter()
                 .map(|entry| entry.instance_id)
                 .collect();
-            let reclaim = handoff.can_reclaim_orphans(fenced);
+            let reclaim = handoff.can_reclaim_orphans();
             let orphan_groups = upgrade_orphan_cgroups(&cgroups, &physical, reclaim)?;
             let networks: Vec<_> = survivors
                 .iter()
@@ -384,6 +387,7 @@ impl Firecracker {
         };
         let warm = WarmStarts::open(warm_snapshots)?;
         let vmm = Self {
+            upgrade_state: state.clone(),
             upgrade_fence,
             logical_cpus: thread::available_parallelism()?.get() as u64,
             numa,
@@ -517,6 +521,7 @@ impl Firecracker {
         cold_warm_profile: Option<&str>,
         check: CreateCheck<'_>,
     ) -> Result<Arc<Machine>, VmmError> {
+        self.require_resource_admission()?;
         config.resources.validate_vcpu()?;
         check.check()?;
         let admission = CreatePhase::begin(id, "host_admit");
@@ -1065,7 +1070,22 @@ impl Firecracker {
     }
 
     fn refill_allowed(&self) -> bool {
-        upgrade_handoff::refill_allowed(&self.upgrade_fence)
+        upgrade_handoff::admit_resources(&self.upgrade_state, &self.upgrade_fence, self.boot_id)
+            .is_ok_and(|allowed| allowed)
+    }
+
+    fn require_resource_admission(&self) -> Result<(), VmmError> {
+        if upgrade_handoff::admit_resources(&self.upgrade_state, &self.upgrade_fence, self.boot_id)
+            .map_err(driver_error)?
+        {
+            Ok(())
+        } else {
+            Err(VmmError::Driver("runtime upgrade in progress".into()))
+        }
+    }
+
+    pub fn shutdown_network_pool(&self) -> io::Result<()> {
+        self.network_pool.shutdown()
     }
 
     pub fn stop_warm_refill(&self) {
@@ -1172,11 +1192,16 @@ impl Firecracker {
                 && host::host_fd_headroom(1).unwrap_or(false)
         };
         let fence = self.upgrade_fence.clone();
+        let state = self.upgrade_state.clone();
+        let boot_id = self.boot_id;
         self.network_pool
             .start(
                 target,
                 ceiling,
-                move || upgrade_handoff::refill_allowed(&fence),
+                move || {
+                    upgrade_handoff::admit_resources(&state, &fence, boot_id)
+                        .is_ok_and(|allowed| allowed)
+                },
                 host_has_headroom,
             )
             .map_err(driver_error)
@@ -1266,6 +1291,7 @@ impl Vmm for Firecracker {
         config: &MachineConfig,
         check: CreateCheck<'_>,
     ) -> Result<(), VmmError> {
+        self.require_resource_admission()?;
         config.resources.validate_vcpu()?;
         check_spot_drain()?;
         self.warm.launch(self, id, profile, warmup, config, check)
@@ -1361,6 +1387,7 @@ impl Vmm for Firecracker {
         seconds: u32,
         maximum_seconds: u32,
     ) -> Result<u64, VmmError> {
+        self.require_resource_admission()?;
         self.persist_initial_lease(id, seconds, maximum_seconds)
     }
 
