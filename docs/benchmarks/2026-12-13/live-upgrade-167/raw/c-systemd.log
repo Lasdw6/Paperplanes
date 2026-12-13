@@ -1,0 +1,26 @@
+2026-12-13T13:08:50+00:00 ip-172-31-13-37 systemd[1]: paperplanes-node.service: Scheduled restart job, restart counter is at 30.
+2026-12-13T13:08:50+00:00 ip-172-31-13-37 systemd[1]: Starting paperplanes-node.service - Paperplanes sandbox node...
+2026-12-13T13:08:50+00:00 ip-172-31-13-37 paperplanes[48528]: Error: Driver("\"ip\" \"-n\" \"pp-82827cee3f80444989a097b45bc92057\" \"link\" \"show\" \"dev\" \"tap0\": setting the network namespace \"pp-82827cee3f80444989a097b45bc92057\" failed: Invalid argument")
+2026-12-13T13:08:50+00:00 ip-172-31-13-37 systemd[1]: paperplanes-node.service: Main process exited, code=exited, status=1/FAILURE
+2026-12-13T13:08:50+00:00 ip-172-31-13-37 systemd[1]: paperplanes-node.service: Failed with result 'exit-code'.
+2026-12-13T13:08:50+00:00 ip-172-31-13-37 systemd[1]: Failed to start paperplanes-node.service - Paperplanes sandbox node.
+2026-12-13T13:08:52+00:00 ip-172-31-13-37 systemd[1]: paperplanes-node.service: Scheduled restart job, restart counter is at 31.
+2026-12-13T13:08:52+00:00 ip-172-31-13-37 systemd[1]: Starting paperplanes-node.service - Paperplanes sandbox node...
+2026-12-13T13:08:52+00:00 ip-172-31-13-37 paperplanes[48631]: Error: Driver("\"ip\" \"-n\" \"pp-82827cee3f80444989a097b45bc92057\" \"link\" \"show\" \"dev\" \"tap0\": setting the network namespace \"pp-82827cee3f80444989a097b45bc92057\" failed: Invalid argument")
+2026-12-13T13:08:52+00:00 ip-172-31-13-37 systemd[1]: paperplanes-node.service: Main process exited, code=exited, status=1/FAILURE
+2026-12-13T13:08:52+00:00 ip-172-31-13-37 systemd[1]: paperplanes-node.service: Failed with result 'exit-code'.
+2026-12-13T13:08:52+00:00 ip-172-31-13-37 systemd[1]: Failed to start paperplanes-node.service - Paperplanes sandbox node.
+2026-12-13T13:08:55+00:00 ip-172-31-13-37 systemd[1]: paperplanes-node.service: Scheduled restart job, restart counter is at 32.
+2026-12-13T13:08:55+00:00 ip-172-31-13-37 systemd[1]: Starting paperplanes-node.service - Paperplanes sandbox node...
+2026-12-13T13:08:55+00:00 ip-172-31-13-37 paperplanes[48734]: Error: Driver("\"ip\" \"-n\" \"pp-82827cee3f80444989a097b45bc92057\" \"link\" \"show\" \"dev\" \"tap0\": setting the network namespace \"pp-82827cee3f80444989a097b45bc92057\" failed: Invalid argument")
+2026-12-13T13:08:55+00:00 ip-172-31-13-37 systemd[1]: paperplanes-node.service: Main process exited, code=exited, status=1/FAILURE
+2026-12-13T13:08:55+00:00 ip-172-31-13-37 systemd[1]: paperplanes-node.service: Failed with result 'exit-code'.
+2026-12-13T13:08:55+00:00 ip-172-31-13-37 systemd[1]: Failed to start paperplanes-node.service - Paperplanes sandbox node.
+2026-12-13T13:08:56+00:00 ip-172-31-13-37 systemd[1]: Stopping paperplanes-server.service - Paperplanes runtime API...
+2026-12-13T13:08:56+00:00 ip-172-31-13-37 systemd[1]: paperplanes-server.service: Deactivated successfully.
+2026-12-13T13:08:56+00:00 ip-172-31-13-37 systemd[1]: Stopped paperplanes-server.service - Paperplanes runtime API.
+2026-12-13T13:08:56+00:00 ip-172-31-13-37 systemd[1]: Stopped paperplanes-node.service - Paperplanes sandbox node.
+2026-12-13T13:09:25+00:00 ip-172-31-13-37 systemd[1]: Starting paperplanes-node.service - Paperplanes sandbox node...
+2026-12-13T13:09:25+00:00 ip-172-31-13-37 paperplanes[49467]: conntrack v1.4.8 (conntrack-tools): 16 flow entries have been shown.
+2026-12-13T13:09:25+00:00 ip-172-31-13-37 systemd[1]: Started paperplanes-node.service - Paperplanes sandbox node.
+2026-12-13T13:09:25+00:00 ip-172-31-13-37 systemd[1]: Started paperplanes-server.service - Paperplanes runtime API.

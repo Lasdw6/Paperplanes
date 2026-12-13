@@ -1,0 +1,31 @@
+# /etc/systemd/system/paperplanes-node.service
+[Unit]
+Description=Paperplanes sandbox node
+After=systemd-sysctl.service paperplanes-node.socket systemd-tmpfiles-setup.service
+Requires=paperplanes-node.socket
+
+[Service]
+Type=notify
+TimeoutStartSec=5min
+EnvironmentFile=/etc/paperplanes/node.env
+ExecStart=/usr/local/bin/paperplanes node --sandbox-dir ${SANDBOX_DIR} --memory-reserve-mib ${MEMORY_RESERVE_MIB} --disk-reserve-mib ${DISK_RESERVE_MIB} --profiles-dir /etc/paperplanes/profiles $NODE_NETWORK_ARGS
+Restart=on-failure
+RestartSec=2
+LimitNOFILE=65536
+UMask=0077
+NoNewPrivileges=true
+ProtectSystem=strict
+PrivateTmp=true
+ReadWritePaths=/var/lib/paperplanes/node /run/netns
+# Reattach reads the verified Firecracker process's network namespace via procfs.
+CapabilityBoundingSet=CAP_CHOWN CAP_DAC_OVERRIDE CAP_FOWNER CAP_KILL CAP_MKNOD CAP_NET_ADMIN CAP_SETGID CAP_SETUID CAP_SYS_ADMIN CAP_SYS_CHROOT CAP_SYS_PTRACE
+
+[Install]
+WantedBy=multi-user.target
+
+# /etc/systemd/system/paperplanes-node.service.d/storage.conf
+[Unit]
+RequiresMountsFor=/var/lib/paperplanes-sandboxes
+
+[Service]
+ReadWritePaths=/var/lib/paperplanes-sandboxes

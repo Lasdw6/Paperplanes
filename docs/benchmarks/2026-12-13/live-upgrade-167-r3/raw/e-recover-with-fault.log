@@ -1,0 +1,4 @@
+Live upgrade rollback is degraded. Sandboxes were preserved and the API catalog is read-only.
+After correcting the node failure, rerun the installer with --recover. Backup kept at /var/lib/paperplanes/node/upgrade-backup.
+curl: (7) Failed to connect to 127.0.0.1 port 8080 after 0 ms: Couldn't connect to server
+The node is still degraded: survivors could not be reattached. Backup kept at /var/lib/paperplanes/node/upgrade-backup. Fix the node and run --recover again.

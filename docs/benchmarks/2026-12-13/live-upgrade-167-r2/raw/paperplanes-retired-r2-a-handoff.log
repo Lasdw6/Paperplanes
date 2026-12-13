@@ -1,0 +1,7 @@
+2026-12-13T14:59:05+00:00 started upgrade c993d045-ef37-4027-90a3-e1dca4e38a99
+2026-12-13T14:59:06+00:00 quiesced upgrade c993d045-ef37-4027-90a3-e1dca4e38a99
+2026-12-13T14:59:07+00:00 rollback requested
+2026-12-13T14:59:09+00:00 rollback verified
+2026-12-13T14:59:27+00:00 started upgrade 714cbca3-ad96-480c-9644-32df829b56ae
+2026-12-13T14:59:28+00:00 quiesced upgrade 714cbca3-ad96-480c-9644-32df829b56ae
+2026-12-13T14:59:29+00:00 live upgrade committed

@@ -1,0 +1,6 @@
+/tmp/tmp.UJEnrPxGX7/build/rootfs.ext4.zst: 4294967296 bytes 
+Could not verify candidate health and reattachment.
+Live upgrade rollback is degraded. Sandboxes were preserved and the API catalog is read-only.
+After correcting the node failure, rerun the installer with --recover. Backup kept at /var/lib/paperplanes/node/upgrade-backup.
+curl: (7) Failed to connect to 127.0.0.1 port 8080 after 0 ms: Couldn't connect to server
+Live upgrade recovery failed. Backup kept at /var/lib/paperplanes/node/upgrade-backup.

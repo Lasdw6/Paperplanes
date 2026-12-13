@@ -1,0 +1,34 @@
+Dec 13 16:41:03 ip-172-31-37-234 systemd[1]: Starting paperplanes-node.service - Paperplanes sandbox node...
+Dec 13 16:41:03 ip-172-31-37-234 paperplanes[20455]: conntrack v1.4.8 (conntrack-tools): 0 flow entries have been shown.
+Dec 13 16:41:03 ip-172-31-37-234 systemd[1]: Started paperplanes-node.service - Paperplanes sandbox node.
+Dec 13 16:41:03 ip-172-31-37-234 systemd[1]: Started paperplanes-server.service - Paperplanes runtime API.
+Dec 13 16:41:53 ip-172-31-37-234 systemd[1]: Stopping paperplanes-server.service - Paperplanes runtime API...
+Dec 13 16:41:53 ip-172-31-37-234 systemd[1]: paperplanes-server.service: Deactivated successfully.
+Dec 13 16:41:53 ip-172-31-37-234 systemd[1]: Stopped paperplanes-server.service - Paperplanes runtime API.
+Dec 13 16:41:53 ip-172-31-37-234 systemd[1]: paperplanes-server.service: Consumed 1.344s CPU time, 17.8M memory peak, 0B memory swap peak.
+Dec 13 16:41:53 ip-172-31-37-234 systemd[1]: Stopping paperplanes-node.service - Paperplanes sandbox node...
+Dec 13 16:41:53 ip-172-31-37-234 systemd[1]: paperplanes-node.service: Deactivated successfully.
+Dec 13 16:41:53 ip-172-31-37-234 systemd[1]: Stopped paperplanes-node.service - Paperplanes sandbox node.
+Dec 13 16:41:53 ip-172-31-37-234 systemd[1]: paperplanes-node.service: Consumed 20.633s CPU time, 145.9M memory peak, 0B memory swap peak.
+Dec 13 16:41:53 ip-172-31-37-234 systemd[1]: Starting paperplanes-node.service - Paperplanes sandbox node...
+Dec 13 16:41:53 ip-172-31-37-234 systemd[1]: Started paperplanes-node.service - Paperplanes sandbox node.
+Dec 13 16:41:53 ip-172-31-37-234 systemd[1]: Started paperplanes-server.service - Paperplanes runtime API.
+Dec 13 16:41:55 ip-172-31-37-234 systemd[1]: Stopping paperplanes-server.service - Paperplanes runtime API...
+Dec 13 16:41:55 ip-172-31-37-234 systemd[1]: paperplanes-server.service: Deactivated successfully.
+Dec 13 16:41:55 ip-172-31-37-234 systemd[1]: Stopped paperplanes-server.service - Paperplanes runtime API.
+Dec 13 16:41:55 ip-172-31-37-234 systemd[1]: Stopping paperplanes-node.service - Paperplanes sandbox node...
+Dec 13 16:41:55 ip-172-31-37-234 systemd[1]: paperplanes-node.service: Deactivated successfully.
+Dec 13 16:41:55 ip-172-31-37-234 systemd[1]: Stopped paperplanes-node.service - Paperplanes sandbox node.
+Dec 13 16:41:55 ip-172-31-37-234 systemd[1]: Starting paperplanes-node.service - Paperplanes sandbox node...
+Dec 13 16:41:55 ip-172-31-37-234 systemd[1]: Started paperplanes-node.service - Paperplanes sandbox node.
+Dec 13 16:41:55 ip-172-31-37-234 systemd[1]: Started paperplanes-server.service - Paperplanes runtime API.
+Dec 13 16:42:15 ip-172-31-37-234 systemd[1]: Stopping paperplanes-server.service - Paperplanes runtime API...
+Dec 13 16:42:15 ip-172-31-37-234 systemd[1]: paperplanes-server.service: Deactivated successfully.
+Dec 13 16:42:15 ip-172-31-37-234 systemd[1]: Stopped paperplanes-server.service - Paperplanes runtime API.
+Dec 13 16:42:15 ip-172-31-37-234 systemd[1]: Stopping paperplanes-node.service - Paperplanes sandbox node...
+Dec 13 16:42:15 ip-172-31-37-234 systemd[1]: paperplanes-node.service: Deactivated successfully.
+Dec 13 16:42:15 ip-172-31-37-234 systemd[1]: Stopped paperplanes-node.service - Paperplanes sandbox node.
+Dec 13 16:42:15 ip-172-31-37-234 systemd[1]: paperplanes-node.service: Consumed 20.018s CPU time, 19.3M memory peak, 0B memory swap peak.
+Dec 13 16:42:15 ip-172-31-37-234 systemd[1]: Starting paperplanes-node.service - Paperplanes sandbox node...
+Dec 13 16:42:16 ip-172-31-37-234 systemd[1]: Started paperplanes-node.service - Paperplanes sandbox node.
+Dec 13 16:42:16 ip-172-31-37-234 systemd[1]: Started paperplanes-server.service - Paperplanes runtime API.

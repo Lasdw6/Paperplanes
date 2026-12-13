@@ -1,0 +1,3 @@
+/tmp/tmp.nozbJdLoIy/build/rootfs.ext4.zst: 4294967296 bytes 
+Could not verify candidate health and reattachment.
+Live upgrade recovery failed. Backup kept at /var/lib/paperplanes/node/upgrade-backup.

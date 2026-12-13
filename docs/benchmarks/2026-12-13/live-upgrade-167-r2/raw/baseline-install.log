@@ -1,0 +1,49 @@
+Reading package lists...
+Building dependency tree...
+Reading state information...
+ca-certificates is already the newest version (20261130ubuntu0.24.04.1).
+curl is already the newest version (8.5.0-2ubuntu10.16).
+e2fsprogs is already the newest version (1.47.0-2.4~exp1ubuntu4.1).
+ethtool is already the newest version (1:6.7-1build1).
+ethtool set to manually installed.
+iproute2 is already the newest version (6.1.0-1ubuntu6.4).
+iproute2 set to manually installed.
+jq is already the newest version (1.7.1-3ubuntu0.24.04.3).
+nftables is already the newest version (1.0.9-1ubuntu0.2).
+nftables set to manually installed.
+openssl is already the newest version (3.0.13-0ubuntu3.18).
+openssl set to manually installed.
+util-linux is already the newest version (2.39.3-9ubuntu6.7).
+zstd is already the newest version (1.5.5+dfsg2-2ubuntu0.1).
+The following NEW packages will be installed:
+  conntrack
+0 upgraded, 1 newly installed, 0 to remove and 0 not upgraded.
+Need to get 37.9 kB of archives.
+After this operation, 119 kB of additional disk space will be used.
+Get:1 http://us-east-2.ec2.archive.ubuntu.com/ubuntu noble/main amd64 conntrack amd64 1:1.4.8-1ubuntu1 [37.9 kB]
+Fetched 37.9 kB in 0s (3410 kB/s)
+Selecting previously unselected package conntrack.
+(Reading database ... (Reading database ... 5%(Reading database ... 10%(Reading database ... 15%(Reading database ... 20%(Reading database ... 25%(Reading database ... 30%(Reading database ... 35%(Reading database ... 40%(Reading database ... 45%(Reading database ... 50%(Reading database ... 55%(Reading database ... 60%(Reading database ... 65%(Reading database ... 70%(Reading database ... 75%(Reading database ... 80%(Reading database ... 85%(Reading database ... 90%(Reading database ... 95%(Reading database ... 100%(Reading database ... 85986 files and directories currently installed.)
+Preparing to unpack .../conntrack_1%3a1.4.8-1ubuntu1_amd64.deb ...
+Unpacking conntrack (1:1.4.8-1ubuntu1) ...
+Setting up conntrack (1:1.4.8-1ubuntu1) ...
+Processing triggers for man-db (2.12.0-4build2) ...
+
+Running kernel seems to be up-to-date.
+
+The processor microcode seems to be up-to-date.
+
+Restarting services...
+
+Service restarts being deferred:
+ systemctl restart unattended-upgrades.service
+
+No containers need to be restarted.
+
+No user sessions are running outdated binaries.
+
+No VM guests are running outdated hypervisor (qemu) binaries on this host.
+/tmp/tmp.Nt5f0eLXih/build/rootfs.ext4.zst: 4294967296 bytes 
+Created symlink /etc/systemd/system/sockets.target.wants/paperplanes-node.socket → /etc/systemd/system/paperplanes-node.socket.
+Created symlink /etc/systemd/system/multi-user.target.wants/paperplanes-node.service → /etc/systemd/system/paperplanes-node.service.
+Created symlink /etc/systemd/system/multi-user.target.wants/paperplanes-server.service → /etc/systemd/system/paperplanes-server.service.

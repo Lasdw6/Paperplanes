@@ -1,0 +1,385 @@
+{
+  "tested_commit": "3fe56178f1b40c50e12cb1559daaed5b8aadad70",
+  "node_reattach_protocol": "v2-reattach-5",
+  "expected_sandboxes": 16,
+  "max_allowed_command_gap_ms": 30000,
+  "run_id": "8f2be301-957b-4fd7-a6d5-b115f08eb7d8",
+  "fixture_passed": false,
+  "fixture_error": "the installer did not prove both rollback and upgrade",
+  "fixture_cleanup_errors": {
+    "b888370e-8e12-4f75-a5e8-cdeea9b4139d": "<urlopen error timed out>",
+    "2b92abac-c841-42e5-a674-183504c7e19b": "<urlopen error timed out>",
+    "c14ad1de-f850-4959-9df8-dea03f2401b8": "<urlopen error timed out>",
+    "e98803b7-ee96-4df5-a5b7-ee6819968380": "<urlopen error timed out>",
+    "34a5e57f-45a5-4ccb-b293-426523bb853a": "<urlopen error timed out>",
+    "4092400a-c3d4-4782-a177-223ba46fdf74": "<urlopen error timed out>",
+    "9f31a76f-52a3-4250-a01e-6a86ed818013": "<urlopen error timed out>",
+    "0caa5744-a40c-41f7-9960-7e5da4c5a46a": "<urlopen error timed out>",
+    "c7a2ce19-2826-40c1-93b9-c70a6cb30b7f": "<urlopen error timed out>",
+    "6e87525f-8a7a-4b97-b95f-3ca83d1821ca": "<urlopen error timed out>",
+    "f57267d6-d3a2-40bc-8d2e-41e6fc59f7d6": "<urlopen error timed out>",
+    "63e19489-445b-497b-b6cc-40a2080d3a2d": "<urlopen error timed out>",
+    "da45c9f2-4ba6-49f6-948d-b0f55b1d9585": "[Errno 104] Connection reset by peer",
+    "8e189d72-9155-44be-a805-7d01467d09e4": "<urlopen error [Errno 111] Connection refused>",
+    "d9a26633-8c95-4ac4-a5f4-ccfad32c2e4f": "<urlopen error [Errno 111] Connection refused>",
+    "444d3d56-7f6e-4e63-9364-435dc9249dbc": "<urlopen error [Errno 111] Connection refused>"
+  },
+  "rollback": {
+    "attempted": true,
+    "passed": false,
+    "exit_code": 1,
+    "post_reattach_fault_injected": false,
+    "handoff_state": null,
+    "acknowledged_survivors": 0,
+    "elapsed_ms": 80631
+  },
+  "forward": {
+    "attempted": false,
+    "passed": false,
+    "exit_code": null,
+    "post_reattach_fault_injected": null,
+    "handoff_state": null,
+    "acknowledged_survivors": 0,
+    "elapsed_ms": null
+  },
+  "before_version": "v0.0.0",
+  "candidate_version": "v0.1.0",
+  "after_version": "v0.0.0",
+  "before_sha256": "f26e928374cbd38b163698d4ac01c3e5be5e4302f91be96987533b8239f4c43e",
+  "candidate_sha256": "789e84fd075ec278531ab8d6c870248cdf092f718d7bec9c2186df01b95274e2",
+  "after_sha256": "f26e928374cbd38b163698d4ac01c3e5be5e4302f91be96987533b8239f4c43e",
+  "guest_boot_continuity_verified_count": 0,
+  "guest_boot_continuity_unverified_count": 16,
+  "command_gap_violations": null,
+  "sandboxes": [
+    {
+      "sandbox_id": "b888370e-8e12-4f75-a5e8-cdeea9b4139d",
+      "trailing_observed_command_gap_lower_bound_ms": 64903,
+      "rollback_max_command_gap_ms": null,
+      "forward_max_command_gap_ms": null,
+      "same_guest_boot": null,
+      "guest_boot_ids_seen": [
+        "a106114d-a512-4a90-91c2-1285bc0c9013"
+      ],
+      "firecracker_identity_before": {
+        "instance_id": "b888370e-8e12-4f75-a5e8-cdeea9b4139d",
+        "pid": 20316,
+        "start_ticks": 24400
+      },
+      "firecracker_identity_after_rollback": null,
+      "firecracker_identity_after_forward": null
+    },
+    {
+      "sandbox_id": "2b92abac-c841-42e5-a674-183504c7e19b",
+      "trailing_observed_command_gap_lower_bound_ms": 64887,
+      "rollback_max_command_gap_ms": null,
+      "forward_max_command_gap_ms": null,
+      "same_guest_boot": null,
+      "guest_boot_ids_seen": [
+        "78950a4f-3a40-4a72-93ba-54f194b101c4"
+      ],
+      "firecracker_identity_before": {
+        "instance_id": "2b92abac-c841-42e5-a674-183504c7e19b",
+        "pid": 20541,
+        "start_ticks": 24511
+      },
+      "firecracker_identity_after_rollback": null,
+      "firecracker_identity_after_forward": null
+    },
+    {
+      "sandbox_id": "c14ad1de-f850-4959-9df8-dea03f2401b8",
+      "trailing_observed_command_gap_lower_bound_ms": 64858,
+      "rollback_max_command_gap_ms": null,
+      "forward_max_command_gap_ms": null,
+      "same_guest_boot": null,
+      "guest_boot_ids_seen": [
+        "6e51c46c-f799-4b7b-8867-dc2ea7333157"
+      ],
+      "firecracker_identity_before": {
+        "instance_id": "c14ad1de-f850-4959-9df8-dea03f2401b8",
+        "pid": 20550,
+        "start_ticks": 24621
+      },
+      "firecracker_identity_after_rollback": null,
+      "firecracker_identity_after_forward": null
+    },
+    {
+      "sandbox_id": "e98803b7-ee96-4df5-a5b7-ee6819968380",
+      "trailing_observed_command_gap_lower_bound_ms": 64915,
+      "rollback_max_command_gap_ms": null,
+      "forward_max_command_gap_ms": null,
+      "same_guest_boot": null,
+      "guest_boot_ids_seen": [
+        "76cc39c9-63f6-4b84-894b-217523728d5f"
+      ],
+      "firecracker_identity_before": {
+        "instance_id": "e98803b7-ee96-4df5-a5b7-ee6819968380",
+        "pid": 20558,
+        "start_ticks": 24731
+      },
+      "firecracker_identity_after_rollback": null,
+      "firecracker_identity_after_forward": null
+    },
+    {
+      "sandbox_id": "34a5e57f-45a5-4ccb-b293-426523bb853a",
+      "trailing_observed_command_gap_lower_bound_ms": 64916,
+      "rollback_max_command_gap_ms": null,
+      "forward_max_command_gap_ms": null,
+      "same_guest_boot": null,
+      "guest_boot_ids_seen": [
+        "2269afa5-ed11-4ac3-b81f-bd63552d23ce"
+      ],
+      "firecracker_identity_before": {
+        "instance_id": "34a5e57f-45a5-4ccb-b293-426523bb853a",
+        "pid": 20568,
+        "start_ticks": 24958
+      },
+      "firecracker_identity_after_rollback": null,
+      "firecracker_identity_after_forward": null
+    },
+    {
+      "sandbox_id": "4092400a-c3d4-4782-a177-223ba46fdf74",
+      "trailing_observed_command_gap_lower_bound_ms": 64916,
+      "rollback_max_command_gap_ms": null,
+      "forward_max_command_gap_ms": null,
+      "same_guest_boot": null,
+      "guest_boot_ids_seen": [
+        "02db764a-daf6-4919-a424-7c2cb6d53cd9"
+      ],
+      "firecracker_identity_before": {
+        "instance_id": "4092400a-c3d4-4782-a177-223ba46fdf74",
+        "pid": 20577,
+        "start_ticks": 25194
+      },
+      "firecracker_identity_after_rollback": null,
+      "firecracker_identity_after_forward": null
+    },
+    {
+      "sandbox_id": "9f31a76f-52a3-4250-a01e-6a86ed818013",
+      "trailing_observed_command_gap_lower_bound_ms": 64831,
+      "rollback_max_command_gap_ms": null,
+      "forward_max_command_gap_ms": null,
+      "same_guest_boot": null,
+      "guest_boot_ids_seen": [
+        "9332b53c-d79b-4747-b3cb-d6460f5b96fb"
+      ],
+      "firecracker_identity_before": {
+        "instance_id": "9f31a76f-52a3-4250-a01e-6a86ed818013",
+        "pid": 20588,
+        "start_ticks": 25408
+      },
+      "firecracker_identity_after_rollback": null,
+      "firecracker_identity_after_forward": null
+    },
+    {
+      "sandbox_id": "0caa5744-a40c-41f7-9960-7e5da4c5a46a",
+      "trailing_observed_command_gap_lower_bound_ms": 64865,
+      "rollback_max_command_gap_ms": null,
+      "forward_max_command_gap_ms": null,
+      "same_guest_boot": null,
+      "guest_boot_ids_seen": [
+        "a4c2853b-cf46-42ae-b4d7-5b74400d899c"
+      ],
+      "firecracker_identity_before": {
+        "instance_id": "7a862587-f524-4c56-afb8-da84e0ebeff1",
+        "pid": 20759,
+        "start_ticks": 25493
+      },
+      "firecracker_identity_after_rollback": null,
+      "firecracker_identity_after_forward": null
+    },
+    {
+      "sandbox_id": "c7a2ce19-2826-40c1-93b9-c70a6cb30b7f",
+      "trailing_observed_command_gap_lower_bound_ms": 64831,
+      "rollback_max_command_gap_ms": null,
+      "forward_max_command_gap_ms": null,
+      "same_guest_boot": null,
+      "guest_boot_ids_seen": [
+        "54826e84-d636-4bb0-aca3-2da3b73dae3a"
+      ],
+      "firecracker_identity_before": {
+        "instance_id": "79fdc9fa-db8d-479e-952d-8567b85271f0",
+        "pid": 20642,
+        "start_ticks": 25489
+      },
+      "firecracker_identity_after_rollback": null,
+      "firecracker_identity_after_forward": null
+    },
+    {
+      "sandbox_id": "6e87525f-8a7a-4b97-b95f-3ca83d1821ca",
+      "trailing_observed_command_gap_lower_bound_ms": 64842,
+      "rollback_max_command_gap_ms": null,
+      "forward_max_command_gap_ms": null,
+      "same_guest_boot": null,
+      "guest_boot_ids_seen": [
+        "bb1ddb91-eb89-4743-94bb-62dc9dd71c1a"
+      ],
+      "firecracker_identity_before": {
+        "instance_id": "a91bd3af-a6ed-49fb-ab75-e1ec01232280",
+        "pid": 20638,
+        "start_ticks": 25486
+      },
+      "firecracker_identity_after_rollback": null,
+      "firecracker_identity_after_forward": null
+    },
+    {
+      "sandbox_id": "f57267d6-d3a2-40bc-8d2e-41e6fc59f7d6",
+      "trailing_observed_command_gap_lower_bound_ms": 64915,
+      "rollback_max_command_gap_ms": null,
+      "forward_max_command_gap_ms": null,
+      "same_guest_boot": null,
+      "guest_boot_ids_seen": [
+        "4637e158-4ddd-4dcc-83e0-d66b0635315f"
+      ],
+      "firecracker_identity_before": {
+        "instance_id": "c9ecca2f-6c6a-4e79-95a7-b6f5cf7b0401",
+        "pid": 20634,
+        "start_ticks": 25484
+      },
+      "firecracker_identity_after_rollback": null,
+      "firecracker_identity_after_forward": null
+    },
+    {
+      "sandbox_id": "63e19489-445b-497b-b6cc-40a2080d3a2d",
+      "trailing_observed_command_gap_lower_bound_ms": 64842,
+      "rollback_max_command_gap_ms": null,
+      "forward_max_command_gap_ms": null,
+      "same_guest_boot": null,
+      "guest_boot_ids_seen": [
+        "28c78cb3-7ca8-4fb0-9eee-0b0963e10b2a"
+      ],
+      "firecracker_identity_before": {
+        "instance_id": "02239457-029c-47e1-ba57-15512636ae91",
+        "pid": 20630,
+        "start_ticks": 25481
+      },
+      "firecracker_identity_after_rollback": null,
+      "firecracker_identity_after_forward": null
+    },
+    {
+      "sandbox_id": "da45c9f2-4ba6-49f6-948d-b0f55b1d9585",
+      "trailing_observed_command_gap_lower_bound_ms": 64858,
+      "rollback_max_command_gap_ms": null,
+      "forward_max_command_gap_ms": null,
+      "same_guest_boot": null,
+      "guest_boot_ids_seen": [
+        "235109f4-eb7a-4c51-a70f-f3e2ce3ebac4"
+      ],
+      "firecracker_identity_before": {
+        "instance_id": "20a21dae-e78e-46e2-8504-0fbec5ab2255",
+        "pid": 20626,
+        "start_ticks": 25479
+      },
+      "firecracker_identity_after_rollback": null,
+      "firecracker_identity_after_forward": null
+    },
+    {
+      "sandbox_id": "8e189d72-9155-44be-a805-7d01467d09e4",
+      "trailing_observed_command_gap_lower_bound_ms": 64849,
+      "rollback_max_command_gap_ms": null,
+      "forward_max_command_gap_ms": null,
+      "same_guest_boot": null,
+      "guest_boot_ids_seen": [
+        "363b73fa-8f34-4531-acf2-16788de70ee2"
+      ],
+      "firecracker_identity_before": {
+        "instance_id": "5269ee28-8aaa-47a4-bc37-c26808404a58",
+        "pid": 20622,
+        "start_ticks": 25476
+      },
+      "firecracker_identity_after_rollback": null,
+      "firecracker_identity_after_forward": null
+    },
+    {
+      "sandbox_id": "d9a26633-8c95-4ac4-a5f4-ccfad32c2e4f",
+      "trailing_observed_command_gap_lower_bound_ms": 64854,
+      "rollback_max_command_gap_ms": null,
+      "forward_max_command_gap_ms": null,
+      "same_guest_boot": null,
+      "guest_boot_ids_seen": [
+        "2f8e4be2-2874-44f1-bd67-31870153c56d"
+      ],
+      "firecracker_identity_before": {
+        "instance_id": "e2e4aeb7-586f-4c1c-a2f0-79e3aa974cda",
+        "pid": 20618,
+        "start_ticks": 25474
+      },
+      "firecracker_identity_after_rollback": null,
+      "firecracker_identity_after_forward": null
+    },
+    {
+      "sandbox_id": "444d3d56-7f6e-4e63-9364-435dc9249dbc",
+      "trailing_observed_command_gap_lower_bound_ms": 64886,
+      "rollback_max_command_gap_ms": null,
+      "forward_max_command_gap_ms": null,
+      "same_guest_boot": null,
+      "guest_boot_ids_seen": [
+        "c80154f8-f15d-4682-b130-d5aa168b8d51"
+      ],
+      "firecracker_identity_before": {
+        "instance_id": "4faf1565-4566-4dc0-9908-ecc5fb7fb5fc",
+        "pid": 20614,
+        "start_ticks": 25471
+      },
+      "firecracker_identity_after_rollback": null,
+      "firecracker_identity_after_forward": null
+    }
+  ],
+  "probes": {
+    "a": {
+      "passed": false,
+      "error": "The candidate did not commit and reopen sandbox API traffic after survivor loss",
+      "cleanup_errors": [
+        {
+          "sandbox": "dc63f13f-5a0c-49f3-a611-fc736229a1fc",
+          "error": "timed out"
+        },
+        {
+          "sandbox": "802e77c0-f238-4959-800e-d4c27c42d871",
+          "error": "timed out"
+        }
+      ],
+      "status": "fail"
+    },
+    "b": {
+      "passed": false,
+      "error": "Could not commit the live upgrade with a pre-upgrade VM",
+      "cleanup_errors": [
+        {
+          "sandbox": "de95cfe4-97fc-4b3e-bf65-48accb602a9f",
+          "error": "timed out"
+        }
+      ],
+      "status": "blocked"
+    },
+    "c": {
+      "passed": true,
+      "error": null,
+      "cleanup_errors": null,
+      "status": "pass"
+    },
+    "d": {
+      "passed": false,
+      "error": "install.sh --recover failed",
+      "cleanup_errors": [
+        {
+          "sandbox": "d4ec9832-2c4e-4731-bacb-0bd7429492b0",
+          "error": "timed out"
+        }
+      ],
+      "status": "fail"
+    }
+  },
+  "aws": {
+    "launched_instance_id": "i-0df113435d391994a",
+    "instance_type": "c5.metal",
+    "instance_lifecycle": "spot",
+    "availability_zone": "us-east-2a",
+    "ami_id": "ami-064e9f551eeaee19a",
+    "terminated_instance_ids": [
+      "i-0df113435d391994a"
+    ],
+    "cleanup_verified": true,
+    "cleanup_errors": []
+  }
+}

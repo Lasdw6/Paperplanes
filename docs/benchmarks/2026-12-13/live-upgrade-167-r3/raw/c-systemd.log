@@ -1,0 +1,9 @@
+2026-12-13T16:11:43.965074+00:00 ip-172-31-32-140 systemd[1]: Stopping paperplanes-server.service - Paperplanes runtime API...
+2026-12-13T16:11:43.969514+00:00 ip-172-31-32-140 systemd[1]: paperplanes-server.service: Deactivated successfully.
+2026-12-13T16:11:43.969713+00:00 ip-172-31-32-140 systemd[1]: Stopped paperplanes-server.service - Paperplanes runtime API.
+2026-12-13T16:11:43.971106+00:00 ip-172-31-32-140 systemd[1]: Stopping paperplanes-node.service - Paperplanes sandbox node...
+2026-12-13T16:11:44.337592+00:00 ip-172-31-32-140 systemd[1]: paperplanes-node.service: Deactivated successfully.
+2026-12-13T16:11:44.337811+00:00 ip-172-31-32-140 systemd[1]: Stopped paperplanes-node.service - Paperplanes sandbox node.
+2026-12-13T16:11:44.338002+00:00 ip-172-31-32-140 systemd[1]: paperplanes-node.service: Consumed 3.209s CPU time, 26.4M memory peak, 0B memory swap peak.
+2026-12-13T16:11:44.339248+00:00 ip-172-31-32-140 systemd[1]: paperplanes-node.socket: Deactivated successfully.
+2026-12-13T16:11:44.339469+00:00 ip-172-31-32-140 systemd[1]: Closed paperplanes-node.socket - Paperplanes private node API.

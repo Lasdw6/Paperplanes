@@ -1,0 +1,6 @@
+Traceback (most recent call last):
+  File "/root/upgrade-167/probes.py", line 474, in <module>
+    probe(row, created)
+  File "/root/upgrade-167/probes.py", line 288, in restart_probe
+    raise RuntimeError("Could not commit the live upgrade with a pre-upgrade VM")
+RuntimeError: Could not commit the live upgrade with a pre-upgrade VM
