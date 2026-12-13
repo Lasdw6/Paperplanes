@@ -1,0 +1,6 @@
+2026-12-13T16:10:12.233004+00:00 ip-172-31-32-140 systemd[1]: Stopping paperplanes-node.service - Paperplanes sandbox node...
+2026-12-13T16:10:12.238987+00:00 ip-172-31-32-140 systemd[1]: paperplanes-node.service: Deactivated successfully.
+2026-12-13T16:10:12.239165+00:00 ip-172-31-32-140 systemd[1]: Stopped paperplanes-node.service - Paperplanes sandbox node.
+2026-12-13T16:10:12.239198+00:00 ip-172-31-32-140 systemd[1]: paperplanes-node.service: Consumed 20.385s CPU time, 88.7M memory peak, 0B memory swap peak.
+2026-12-13T16:10:12.251263+00:00 ip-172-31-32-140 systemd[1]: Starting paperplanes-node.service - Paperplanes sandbox node...
+2026-12-13T16:10:12.388352+00:00 ip-172-31-32-140 systemd[1]: Started paperplanes-node.service - Paperplanes sandbox node.
