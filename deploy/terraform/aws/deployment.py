@@ -53,12 +53,14 @@ def read_json(path):
 
 
 def backend_config(state):
-    fields = {name: state[name] for name in ("bucket", "key", "region", "dynamodb_table")}
+    fields = {name: state[name] for name in ("bucket", "key", "region")}
     if not all(isinstance(value, str) and value.strip() for value in fields.values()):
-        raise ValueError("The S3 backend requires bucket, key, region, and dynamodb_table.")
-    for name in ("kms_key_id", "use_lockfile"):
+        raise ValueError("The S3 backend requires bucket, key and region.")
+    for name in ("kms_key_id", "use_lockfile", "dynamodb_table"):
         if state.get(name):
             fields[name] = state[name]
+    if not fields.get("use_lockfile") and not fields.get("dynamodb_table"):
+        raise ValueError("The S3 backend requires locking.")
     return {**fields, "workspace_key_prefix": workspace_key_prefix(fields["key"])}
 
 
@@ -119,9 +121,10 @@ def backend(args):
         region = fields["region"]
         aws(region, "s3api", "list-objects-v2", "--bucket", fields["bucket"], "--prefix", fields["key"],
             "--max-keys", "1", "--no-paginate", "--expected-bucket-owner", account_id)
-        table = aws(region, "dynamodb", "describe-table", "--table-name", fields["dynamodb_table"])
-        if table["Table"]["TableArn"].split(":")[4] != account_id:
-            raise ValueError("The DynamoDB lock table belongs to a different AWS account.")
+        if "dynamodb_table" in fields:
+            table = aws(region, "dynamodb", "describe-table", "--table-name", fields["dynamodb_table"])
+            if table["Table"]["TableArn"].split(":")[4] != account_id:
+                raise ValueError("The DynamoDB lock table belongs to a different AWS account.")
     for name, value in fields.items():
         print(f"{name} = {json.dumps(value)}")
     print(f"allowed_account_ids = [{json.dumps(account_id)}]")
@@ -622,7 +625,8 @@ def verify_backend_removed(args):
     if before.get("schema_version") != 2:
         raise ValueError("Expected a teardown receipt with a recorded backend.")
     backend = before["backend"]
-    region, bucket, table = (backend[key] for key in ("region", "bucket", "dynamodb_table"))
+    region, bucket = (backend[key] for key in ("region", "bucket"))
+    table = backend.get("dynamodb_table")
     account = before["account_id"]
     if aws(region, "sts", "get-caller-identity")["Account"] != account:
         raise ValueError("AWS credentials do not match the receipt account.")
@@ -630,7 +634,7 @@ def verify_backend_removed(args):
     if aws_exists(region, "s3api", "head-bucket", "HeadBucket", {"404", "NotFound", "NoSuchBucket"},
                   "--bucket", bucket, "--expected-bucket-owner", account):
         remaining.append(bucket)
-    if aws_exists(region, "dynamodb", "describe-table", "DescribeTable", {"ResourceNotFoundException"},
+    if table and aws_exists(region, "dynamodb", "describe-table", "DescribeTable", {"ResourceNotFoundException"},
                   "--table-name", table):
         remaining.append(table)
     report = {"deployment": before["name"], "empty": not remaining, "remaining": remaining}

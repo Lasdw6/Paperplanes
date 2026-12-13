@@ -70,7 +70,7 @@ pub enum SandboxState {
     Dead,
 }
 
-#[derive(Debug, Deserialize, Serialize, ToSchema)]
+#[derive(Clone, Debug, Deserialize, Serialize, ToSchema)]
 pub struct List<T> {
     pub items: Vec<T>,
 }
@@ -255,6 +255,27 @@ pub enum InitialExec {
     Replay,
 }
 
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize, ToSchema)]
+pub struct TeardownFenceAcquire {
+    pub operation_id: String,
+    pub lease_ms: u32,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize, ToSchema)]
+pub struct TeardownFenceToken {
+    pub fence_token: String,
+    pub lease_ms: u32,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, ToSchema)]
+pub struct TeardownFenceView {
+    pub fence_token: String,
+    pub operation_id: String,
+    pub expires_at_ms: u64,
+    pub destroy_started: bool,
+    pub inventory: List<Sandbox>,
+}
+
 #[derive(Debug, Deserialize, Serialize, ToSchema)]
 pub struct ErrorEnvelope {
     pub error: ApiError,
@@ -310,4 +331,5 @@ pub enum ErrorCode {
     BackupBusy,
     SnapshotInvalid,
     Internal,
+    TeardownDraining,
 }

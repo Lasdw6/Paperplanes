@@ -15,8 +15,16 @@ Use JSON on the private management listener. Bind the local credential to enroll
 | PATCH /hosted/v1/sandboxes | Patch | PatchOutcome |
 | POST /hosted/v1/sandboxes/delete | Delete | DeleteOutcome |
 | PUT /hosted/v1/drain | SetDrain | DrainState |
+| POST /v0/admission/teardown-fence | TeardownFenceAcquire | TeardownFenceView |
+| PUT /v0/admission/teardown-fence | TeardownFenceToken | TeardownFenceView |
+| DELETE /v0/admission/teardown-fence | TeardownFenceToken | 204 |
+| POST /v0/admission/teardown-fence/destroy-started | TeardownFenceToken | TeardownFenceView |
 | POST /hosted/v1/revocations | RevokeAccess | RevocationApplied |
 | PUT /hosted/v1/signer-set | InstallSignerSet | SignerSetApplied |
+
+Fleet teardown uses the v0 admin routes in the table above. While a teardown
+fence is active, local and hosted create admission returns `teardown_draining`,
+and label updates that would add `ppr.ignore` are rejected.
 
 Use 200 with a typed outcome for processed requests, including a definitive refusal. Use HostedError for malformed requests (400), denied caller credentials (403), hidden get targets (404), conflicts outside the outcome envelope (409), or unavailable management state (503). A transport failure or untyped error after dispatch is ambiguous. The runtime exposes only hosted-owned, visible sandboxes through these routes. An account or host mismatch, a local sandbox or a sandbox marked `ppr.ignore` is hidden. Recheck protection in the same local mutation boundary.
 

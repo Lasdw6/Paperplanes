@@ -16,8 +16,10 @@ Terraform state. Its outputs map directly to `state.bucket`, `state.key`,
 Check that its `Account` matches the installation. Set `state.use_lockfile`
 to `true`. Pass the customer-managed state KMS key ARN for guided onboarding.
 The template also supports SSE-S3 for disposable or manual installations.
-State stays versioned with public access blocked and TLS enforced. The pinned
-Terraform version acquires both S3 and DynamoDB locks. Restrict runner access
+State stays versioned with public access blocked and TLS enforced. Use `state.use_lockfile` on v2 controller stacks. The Terraform
+runner also acquires a DynamoDB lock when a legacy installation supplies a
+`state.dynamodb_table`. Keep the table configured while migrating runners that
+still use it. Restrict runner access
 to the exact state and lock objects, and keep state versions and stack
 deletion under the customer's setup identity.
 
@@ -114,6 +116,12 @@ digest. Keep the Pilot bundle, trust file and private TLS material out of
 Terraform. Use the [enrollment procedure](../../../docs/aws-hosted.md#4-enroll-in-the-console)
 for staging semantics. Pilot must check bootstrap, TLS and profile readiness
 and verify reachability from the client network before declaring success.
+
+For an endpoint using a public hosted zone created by the controller stack,
+set `managed_public_zone: true` in the endpoint manifest. Terraform verifies
+that the supplied zone is public and its apex matches the runtime hostname.
+Terraform manages the ACM validation record and runtime alias in that zone.
+The controller stack manages the zone's lifetime.
 
 ## Teardown
 

@@ -39,7 +39,8 @@ use http_timing::RequestTiming;
 use pp_api::{
     BackupError, CreateAndExecRequest, CreateAndExecResult, CreateSandbox, ErrorCode, ExecRequest,
     ExecResult, Health, HealthStatus, InitialExec, List, Node, ProfileInfo, RecoveryErrorClass,
-    Sandbox, SandboxState, StateSnapshot, StateSnapshots, Template,
+    Sandbox, SandboxState, StateSnapshot, StateSnapshots, TeardownFenceAcquire, TeardownFenceToken,
+    TeardownFenceView, Template,
 };
 use pp_guest::{FileData, MAX_FILE_BYTES, Reply, Request as GuestRequest};
 use pp_profile::Profile;
@@ -531,6 +532,16 @@ fn v0_router(state: AppState, token: RuntimeToken) -> Router {
             "/v0/snapshots/{snapshot_id}/restore",
             post(restore_state_snapshot),
         )
+        .route(
+            "/v0/admission/teardown-fence",
+            post(acquire_teardown_fence)
+                .put(renew_teardown_fence)
+                .delete(release_teardown_fence),
+        )
+        .route(
+            "/v0/admission/teardown-fence/destroy-started",
+            post(begin_teardown_destroy),
+        )
         .method_not_allowed_fallback(method_not_allowed)
         .route_layer(middleware::from_fn_with_state(token, auth::require_admin))
         .with_state(state);
@@ -538,6 +549,54 @@ fn v0_router(state: AppState, token: RuntimeToken) -> Router {
         .merge(api)
         .merge(backups)
         .layer(middleware::from_fn(http_timing::measure))
+}
+
+async fn acquire_teardown_fence(
+    State(state): State<AppState>,
+    request: Result<Json<TeardownFenceAcquire>, JsonRejection>,
+) -> Result<Json<TeardownFenceView>, HttpError> {
+    let Json(request) =
+        request.map_err(|_| HttpError::bad_request("invalid teardown fence request"))?;
+    state
+        .run(move |runtime| runtime.acquire_teardown_fence(request))
+        .await
+        .map(Json)
+}
+
+async fn renew_teardown_fence(
+    State(state): State<AppState>,
+    request: Result<Json<TeardownFenceToken>, JsonRejection>,
+) -> Result<Json<TeardownFenceView>, HttpError> {
+    let Json(request) =
+        request.map_err(|_| HttpError::bad_request("invalid teardown fence request"))?;
+    state
+        .run(move |runtime| runtime.renew_teardown_fence(request))
+        .await
+        .map(Json)
+}
+
+async fn release_teardown_fence(
+    State(state): State<AppState>,
+    request: Result<Json<TeardownFenceToken>, JsonRejection>,
+) -> Result<StatusCode, HttpError> {
+    let Json(request) =
+        request.map_err(|_| HttpError::bad_request("invalid teardown fence request"))?;
+    state
+        .run(move |runtime| runtime.release_teardown_fence(request))
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn begin_teardown_destroy(
+    State(state): State<AppState>,
+    request: Result<Json<TeardownFenceToken>, JsonRejection>,
+) -> Result<Json<TeardownFenceView>, HttpError> {
+    let Json(request) =
+        request.map_err(|_| HttpError::bad_request("invalid teardown fence request"))?;
+    state
+        .run(move |runtime| runtime.begin_teardown_destroy(request))
+        .await
+        .map(Json)
 }
 
 async fn capture_state_snapshot(
