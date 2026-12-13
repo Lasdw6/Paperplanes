@@ -5,7 +5,7 @@ use crate::{
 };
 use axum::{
     Json, Router,
-    extract::{DefaultBodyLimit, State},
+    extract::{DefaultBodyLimit, State, rejection::JsonRejection},
     http::{HeaderMap, StatusCode},
     routing::post,
 };
@@ -512,19 +512,53 @@ pub fn node_router_with_backup(
     )
 }
 
-async fn handle_node(
-    State(state): State<NodeState>,
+/// Allow the API to open its catalog without opening a VMM or serving VM operations.
+pub fn degraded_upgrade_node_router(auth: RuntimeToken) -> Router {
+    Router::new()
+        .route("/node", post(describe_degraded_node))
+        .with_state(auth)
+}
+
+async fn describe_degraded_node(
+    State(auth): State<RuntimeToken>,
     headers: HeaderMap,
-    request: Result<Json<Envelope<NodeMessage>>, axum::extract::rejection::JsonRejection>,
+    request: Result<Json<Envelope<NodeMessage>>, JsonRejection>,
 ) -> Result<Json<Envelope<NodeReply>>, StatusCode> {
-    if !state.auth.permits_admin(&headers) {
+    if !matches!(
+        node_message(&auth, &headers, request)?,
+        NodeMessage::Lifecycle(NodeRequest::Describe)
+    ) {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
+    Ok(Json(Envelope::new(NodeReply::Capabilities(Capabilities {
+        pause: false,
+        snapshots: false,
+        vmm_version: "unavailable".into(),
+        cpu_model: "unavailable".into(),
+    }))))
+}
+
+fn node_message(
+    auth: &RuntimeToken,
+    headers: &HeaderMap,
+    request: Result<Json<Envelope<NodeMessage>>, JsonRejection>,
+) -> Result<NodeMessage, StatusCode> {
+    if !auth.permits_admin(headers) {
         return Err(StatusCode::UNAUTHORIZED);
     }
     let Json(request) = request.map_err(|_| StatusCode::BAD_REQUEST)?;
     if request.node_protocol_version != NODE_PROTOCOL_VERSION {
         return Err(StatusCode::CONFLICT);
     }
-    let request = match request.message {
+    Ok(request.message)
+}
+
+async fn handle_node(
+    State(state): State<NodeState>,
+    headers: HeaderMap,
+    request: Result<Json<Envelope<NodeMessage>>, JsonRejection>,
+) -> Result<Json<Envelope<NodeReply>>, StatusCode> {
+    let request = match node_message(&state.auth, &headers, request)? {
         NodeMessage::Lifecycle(request) => request,
         NodeMessage::Guest(GuestNodeRequest::GuestLimit { id }) => {
             let limit = state

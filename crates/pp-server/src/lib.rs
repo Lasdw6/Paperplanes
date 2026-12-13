@@ -18,7 +18,10 @@ mod runtime;
 pub use auth::{InvalidToken, RuntimeToken};
 pub use backup::{BackupService, collect_backup_garbage};
 pub use http_timing::serve_api;
-pub use node::{NodeClient, node_router, node_router_shared, node_router_with_backup};
+pub use node::{
+    NodeClient, degraded_upgrade_node_router, node_router, node_router_shared,
+    node_router_with_backup,
+};
 pub use runtime::RuntimeError;
 
 use axum::{

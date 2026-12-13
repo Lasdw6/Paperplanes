@@ -110,25 +110,44 @@ async fn create(app: &Router, key: Option<&str>, body: Value) -> Response {
 }
 
 #[tokio::test]
+#[cfg(target_os = "linux")]
 async fn failed_upgrade_recovery_exposes_only_the_read_only_catalog() {
+    use std::os::unix::fs::MetadataExt;
+
     let directory = tempfile::tempdir().unwrap();
     let gate = directory.path().join(".paperplanes-upgrade");
     let degraded = directory.path().join(".paperplanes-upgrade-degraded");
-    let app = server_router_with_upgrade_gate(
-        Store::in_memory("test").unwrap(),
-        RuntimeToken::new(TOKEN).unwrap(),
-        &pp_profile::built_in_profiles().unwrap(),
-        None,
-        NonZeroU32::new(4).unwrap(),
-        gate,
-    )
-    .unwrap();
+    let database = directory.path().join("runtime.sqlite3");
+    let seed = app(Store::open(&database, "test").unwrap());
     let created: Sandbox = read(
-        create(&app, None, json!({"profile_id": "agent"})).await,
+        create(&seed, None, json!({"profile_id": "agent"})).await,
         StatusCode::CREATED,
     )
     .await;
+    drop(seed);
+
     std::fs::write(&degraded, "").unwrap();
+    let path = directory.path().join("node.sock");
+    let socket = tokio::net::UnixListener::bind(&path).unwrap();
+    let uid = std::fs::metadata(&path).unwrap().uid();
+    let node_server = tokio::spawn(async move {
+        let router = pp_server::degraded_upgrade_node_router(RuntimeToken::new(TOKEN).unwrap());
+        axum::serve(socket, router).await.unwrap();
+    });
+    let app = tokio::task::spawn_blocking(move || {
+        let node = pp_server::NodeClient::new(path, uid, TOKEN.into()).unwrap();
+        server_router_with_upgrade_gate(
+            Store::open(&database, "test").unwrap(),
+            RuntimeToken::new(TOKEN).unwrap(),
+            &pp_profile::built_in_profiles().unwrap(),
+            Some(node),
+            NonZeroU32::new(4).unwrap(),
+            gate,
+        )
+        .unwrap()
+    })
+    .await
+    .unwrap();
     let health: Health = read(
         call(&app, Method::GET, "/healthz").await,
         StatusCode::SERVICE_UNAVAILABLE,
@@ -166,6 +185,7 @@ async fn failed_upgrade_recovery_exposes_only_the_read_only_catalog() {
         call(&app, Method::GET, "/healthz").await.status(),
         StatusCode::OK
     );
+    node_server.abort();
 }
 
 #[tokio::test]

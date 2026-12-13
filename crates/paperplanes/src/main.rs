@@ -292,21 +292,16 @@ async fn main() -> Result<(), Box<dyn Error>> {
         } => {
             let startup = Instant::now();
             let listener = activated_listener()?;
+            let auth = RuntimeToken::new(&fs::read_to_string(token_file)?)?;
             if pp_server::upgrade_recovery_degraded(&database_dir) {
-                let unavailable = axum::Router::new().fallback(|| async {
-                    (
-                        axum::http::StatusCode::SERVICE_UNAVAILABLE,
-                        "live-upgrade recovery is degraded",
-                    )
-                });
+                let router = pp_server::degraded_upgrade_node_router(auth);
                 notify_node_ready()?;
                 tracing::warn!("live-upgrade recovery is degraded; preserving unmanaged sandboxes");
-                axum::serve(listener, unavailable)
+                axum::serve(listener, router)
                     .with_graceful_shutdown(shutdown())
                     .await?;
                 return Ok(());
             }
-            let auth = RuntimeToken::new(&fs::read_to_string(token_file)?)?;
             let mut vmm = pp_vmm::firecracker::Firecracker::open(
                 &assets,
                 &state,
