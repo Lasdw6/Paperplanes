@@ -39,14 +39,21 @@ class LiveUpgradeIntegration(unittest.TestCase):
         (root / "data/assets/agent-rootfs.ext4").symlink_to("old-rootfs")
         (root / "data/assets/upgrade-compat.json").write_text("old compatibility")
         self.counter = subprocess.Popen([
-            "bash", "-c", 'while :; do date +%s%N > "$1.next"; mv -f "$1.next" "$1"; sleep .03; done',
+            "bash", "-ec", '''
+tick() { date +%s%N > "$1.next"; mv -f "$1.next" "$1"; }
+tick "$1"
+printf 'ready\n'
+while :; do sleep .03; tick "$1"; done
+''',
             "_", root / "counter",
-        ])
+        ], stdout=subprocess.PIPE, text=True)
         self.addCleanup(self.stop_counter)
+        self.assertEqual(self.counter.stdout.readline(), "ready\n")
 
     def stop_counter(self):
         self.counter.terminate()
         self.counter.wait(timeout=5)
+        self.counter.stdout.close()
 
     def run_transaction(self, failure="", expected=0):
         script = r'''
