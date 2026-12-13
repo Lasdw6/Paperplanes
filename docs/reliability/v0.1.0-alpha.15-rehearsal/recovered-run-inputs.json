@@ -1,0 +1,184 @@
+{
+  "base_source_revision": "71578f95c46cb0e7185d9387e7aa36b50fd43f14",
+  "revision_matching_recovered_runner_and_scorer_patch": "7f3734448010fc2817045833b368b7b8c6eda55e",
+  "runs": [
+    {
+      "report": "rehearsal-matrix/report.json",
+      "seconds_requested": 4500,
+      "density_fraction_requested": 1,
+      "probe_interval_ms": 1000,
+      "fault_plan": [
+        {
+          "name": "kill-server",
+          "at_seconds": 45,
+          "hold_seconds": 20,
+          "external_hook": false
+        },
+        {
+          "name": "restart-server",
+          "at_seconds": 120,
+          "hold_seconds": 20,
+          "external_hook": false
+        },
+        {
+          "name": "restart-pilot",
+          "at_seconds": 195,
+          "hold_seconds": 60,
+          "external_hook": false
+        },
+        {
+          "name": "pilot-loss",
+          "at_seconds": 330,
+          "hold_seconds": 60,
+          "external_hook": false
+        },
+        {
+          "name": "runner-loss",
+          "at_seconds": 455,
+          "hold_seconds": 40,
+          "external_hook": true
+        },
+        {
+          "name": "guest-oom",
+          "at_seconds": 560,
+          "hold_seconds": 20,
+          "external_hook": false
+        },
+        {
+          "name": "host-memory-pressure",
+          "at_seconds": 660,
+          "hold_seconds": 35,
+          "external_hook": false
+        },
+        {
+          "name": "clock-skew",
+          "at_seconds": 795,
+          "hold_seconds": 35,
+          "external_hook": false
+        },
+        {
+          "name": "spot-notice",
+          "at_seconds": 905,
+          "hold_seconds": 40,
+          "external_hook": true
+        },
+        {
+          "name": "near-full-sandboxes",
+          "at_seconds": 1025,
+          "hold_seconds": 45,
+          "external_hook": false
+        },
+        {
+          "name": "full-sandboxes",
+          "at_seconds": 1180,
+          "hold_seconds": 45,
+          "external_hook": false
+        },
+        {
+          "name": "full-state",
+          "at_seconds": 1325,
+          "hold_seconds": 45,
+          "external_hook": false
+        },
+        {
+          "name": "sqlite-fsync",
+          "at_seconds": 1470,
+          "hold_seconds": 30,
+          "external_hook": true
+        },
+        {
+          "name": "kill-vmm",
+          "at_seconds": 1595,
+          "hold_seconds": 20,
+          "external_hook": false
+        },
+        {
+          "name": "kill-node",
+          "at_seconds": 1700,
+          "hold_seconds": 20,
+          "external_hook": false
+        },
+        {
+          "name": "restart-node",
+          "at_seconds": 1840,
+          "hold_seconds": 20,
+          "external_hook": false
+        },
+        {
+          "name": "reboot",
+          "at_seconds": 1990,
+          "hold_seconds": 20,
+          "external_hook": false
+        },
+        {
+          "name": "crash-host",
+          "at_seconds": 2220,
+          "hold_seconds": 20,
+          "external_hook": true
+        }
+      ]
+    },
+    {
+      "report": "rehearsal-upgrade/report.json",
+      "seconds_requested": 110,
+      "density_fraction_requested": 1,
+      "probe_interval_ms": 1000,
+      "fault_plan": [
+        {
+          "name": "upgrade",
+          "at_seconds": 30,
+          "hold_seconds": 20,
+          "external_hook": true
+        }
+      ]
+    },
+    {
+      "report": "rehearsal-vmm-retry/report.json",
+      "seconds_requested": 240,
+      "density_fraction_requested": 1,
+      "probe_interval_ms": 1000,
+      "fault_plan": [
+        {
+          "name": "kill-vmm",
+          "at_seconds": 15,
+          "hold_seconds": 20,
+          "external_hook": false
+        }
+      ]
+    },
+    {
+      "report": "rehearsal-boot-retry/report.json",
+      "seconds_requested": 4050,
+      "density_fraction_requested": 1,
+      "probe_interval_ms": 1000,
+      "fault_plan": [
+        {
+          "name": "reboot",
+          "at_seconds": 30,
+          "hold_seconds": 20,
+          "external_hook": false
+        },
+        {
+          "name": "crash-host",
+          "at_seconds": 260,
+          "hold_seconds": 20,
+          "external_hook": true
+        }
+      ]
+    },
+    {
+      "report": "rehearsal-crash-repeat/report.json",
+      "seconds_requested": 2250,
+      "density_fraction_requested": 1,
+      "probe_interval_ms": 1000,
+      "fault_plan": [
+        {
+          "name": "crash-host",
+          "at_seconds": 30,
+          "hold_seconds": 20,
+          "external_hook": true
+        }
+      ]
+    }
+  ]
+}

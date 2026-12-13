@@ -1,0 +1,26 @@
+/dev/nvme2n1
+0 8388608 linear 259:1 0
+paperplanes-state-fsck@dev-disk-by\x2duuid-f6b34128\x2d7453\x2d4939\x2db520\x2d554490c59bd0.service: Main process exited, code=exited, status=1/FAILURE
+paperplanes-state-fsck@dev-disk-by\x2duuid-f6b34128\x2d7453\x2d4939\x2db520\x2d554490c59bd0.service: Failed with result 'exit-code'.
+Failed to start paperplanes-state-fsck@dev-disk-by\x2duuid-f6b34128\x2d7453\x2d4939\x2db520\x2d554490c59bd0.service - Verify Paperplanes ext4 state filesystem on /dev/disk/by-uuid/f6b34128-7453-4939-b520-554490c59bd0.
+Starting paperplanes-state-fsck@dev-disk-by\x2duuid-f6b34128\x2d7453\x2d4939\x2db520\x2d554490c59bd0.service - Verify Paperplanes ext4 state filesystem on /dev/disk/by-uuid/f6b34128-7453-4939-b520-554490c59bd0...
+/dev/disk/by-uuid/f6b34128-7453-4939-b520-554490c59bd0 is in use.
+e2fsck: Cannot continue, aborting.
+Paperplanes state mount: offline ext4 check failed on /dev/disk/by-uuid/f6b34128-7453-4939-b520-554490c59bd0 (status 8)
+paperplanes-state-fsck@dev-disk-by\x2duuid-f6b34128\x2d7453\x2d4939\x2db520\x2d554490c59bd0.service: Main process exited, code=exited, status=1/FAILURE
+paperplanes-state-fsck@dev-disk-by\x2duuid-f6b34128\x2d7453\x2d4939\x2db520\x2d554490c59bd0.service: Failed with result 'exit-code'.
+Failed to start paperplanes-state-fsck@dev-disk-by\x2duuid-f6b34128\x2d7453\x2d4939\x2db520\x2d554490c59bd0.service - Verify Paperplanes ext4 state filesystem on /dev/disk/by-uuid/f6b34128-7453-4939-b520-554490c59bd0.
+Starting paperplanes-state-fsck@dev-disk-by\x2duuid-f6b34128\x2d7453\x2d4939\x2db520\x2d554490c59bd0.service - Verify Paperplanes ext4 state filesystem on /dev/disk/by-uuid/f6b34128-7453-4939-b520-554490c59bd0...
+/dev/disk/by-uuid/f6b34128-7453-4939-b520-554490c59bd0 is in use.
+e2fsck: Cannot continue, aborting.
+Paperplanes state mount: offline ext4 check failed on /dev/disk/by-uuid/f6b34128-7453-4939-b520-554490c59bd0 (status 8)
+paperplanes-state-fsck@dev-disk-by\x2duuid-f6b34128\x2d7453\x2d4939\x2db520\x2d554490c59bd0.service: Main process exited, code=exited, status=1/FAILURE
+paperplanes-state-fsck@dev-disk-by\x2duuid-f6b34128\x2d7453\x2d4939\x2db520\x2d554490c59bd0.service: Failed with result 'exit-code'.
+Failed to start paperplanes-state-fsck@dev-disk-by\x2duuid-f6b34128\x2d7453\x2d4939\x2db520\x2d554490c59bd0.service - Verify Paperplanes ext4 state filesystem on /dev/disk/by-uuid/f6b34128-7453-4939-b520-554490c59bd0.
+Starting paperplanes-state-fsck@dev-disk-by\x2duuid-f6b34128\x2d7453\x2d4939\x2db520\x2d554490c59bd0.service - Verify Paperplanes ext4 state filesystem on /dev/disk/by-uuid/f6b34128-7453-4939-b520-554490c59bd0...
+/dev/disk/by-uuid/f6b34128-7453-4939-b520-554490c59bd0 is in use.
+e2fsck: Cannot continue, aborting.
+Paperplanes state mount: offline ext4 check failed on /dev/disk/by-uuid/f6b34128-7453-4939-b520-554490c59bd0 (status 8)
+paperplanes-state-fsck@dev-disk-by\x2duuid-f6b34128\x2d7453\x2d4939\x2db520\x2d554490c59bd0.service: Main process exited, code=exited, status=1/FAILURE
+paperplanes-state-fsck@dev-disk-by\x2duuid-f6b34128\x2d7453\x2d4939\x2db520\x2d554490c59bd0.service: Failed with result 'exit-code'.
+Failed to start paperplanes-state-fsck@dev-disk-by\x2duuid-f6b34128\x2d7453\x2d4939\x2db520\x2d554490c59bd0.service - Verify Paperplanes ext4 state filesystem on /dev/disk/by-uuid/f6b34128-7453-4939-b520-554490c59bd0.

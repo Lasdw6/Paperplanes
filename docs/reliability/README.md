@@ -4,7 +4,7 @@
 2. Install those assets on an empty, dedicated KVM host. For the runtime, check out the candidate tag and use the [runtime installer](../install.md) with the locally verified assets. Install Pilot using its release archive, and enroll it as a dedicated test host through the [Pilot install guide](https://github.com/Lasdw6/paperplanes-pilot/blob/main/docs/install.md). Record the exact versions and hashes of both installed binaries.
 3. Complete the [reboot preflight](#reboot-preflight), then calibrate density and run the [soak harness](../../bench/reliability/README.md) from an external Linux runner. Use at least 24 hours and size the calibrated workload and duration to exceed 100 steady sandbox-hours. Cover the full fault matrix and hold automatic package changes on both machines for the soak window. The six-hour plan below is also suitable for a first validation run. The release report records a shorter run as incomplete unless the existing gate independently passes.
 4. On an empty, dedicated hosted fixture, configure the [hosted management listener](../hosted-runtime.md) with the agent profile and a lease maximum of at least 24 seconds. Run the lease probe below using separate lifecycle and customer-delete token files. Use test credentials for the dedicated account and fixture.
-5. Store the soak, lease, fault, and host evidence where reviewers can access it. Link failures to issues with the relevant run ID, expected and observed behavior, and a reproduction. Keep the first run alongside any repeats. Any release with a flagged or incomplete gate needs an explicit owner decision in the report.
+5. Store the soak, lease, fault, and host evidence where reviewers can access it. Link failures to issues with the relevant run ID, expected and observed behavior, and a reproduction. Keep the first run alongside any repeats. Record any owner decision on a release with a flagged or incomplete gate in the report. The evidence remains pending until the gate passes.
 6. Generate the runtime and Pilot reports in one `report.mjs` invocation with the same evidence and metadata. Use `--pilot-output-dir` for the Pilot checkout's `docs/reliability` directory. Submit each report at `docs/reliability/VERSION.md` in a PR. Once the applicable report is on `main`, dispatch the Release workflow with that version. It verifies the report against the tag and staged checksum, attaches it to the draft, and publishes the release.
 
 ## Reboot preflight
@@ -47,10 +47,13 @@ after applying it and record the effective kernel command line and memory.
 The preflight observation window is separate from the soak fault matrix's
 recovery thresholds.
 
-For a device-mapper state fixture, run `crash-host` from the external runner
-and let the crash hook release its offline-disk guard. Verify that the same
-UUID returns writable and fresh create and exec round trips finish within 180
-seconds of observing the new boot ID over SSH. Record platform return and
+For a device-mapper state fixture, create the linear mapping at a nonzero
+offset on a fresh backing device and format the mapper. Verify that the
+filesystem's `/dev/disk/by-uuid` link resolves to the mapper after reboot.
+Run `crash-host` from the external runner and let the crash hook release its
+offline-disk guard. Verify that the same UUID returns writable and fresh
+create and exec round trips finish within 180 seconds of observing the new
+boot ID over SSH. Record platform return and
 end-to-end recovery separately. Run the [dedicated SQLite I/O fault test](../../bench/reliability/README.md#fault-matrix)
 and record mapper restoration, the writable mount, fresh writes within 60
 seconds of mapper restoration, and `PRAGMA quick_check`. During measurement,
@@ -95,6 +98,7 @@ The lease probe configuration contains the fields below. Use the private loopbac
 ~~~json
 {
   "management_url": "http://127.0.0.1:8081",
+  "runtime_version": "v0.1.0-alpha.15",
   "account_id": "reliability-account",
   "host_id": "release-test-host",
   "profile_revision": "rev-1",
@@ -107,15 +111,15 @@ The lease probe configuration contains the fields below. Use the private loopbac
 node bench/reliability/lease.mjs --config hosted.json --trials 10 \
   --out lease.json --approve-delete-created
 node bench/reliability/report.mjs --version "$RUNTIME_VERSION" --soak soak/report.json \
-  --exec-events soak/events.jsonl --lease lease.json --metadata release-metadata.json \
+  --lease lease.json --metadata release-metadata.json \
   --pilot-output-dir "$PILOT_CHECKOUT/docs/reliability"
 ~~~
 
-The generator uses [the report template](template.md) and reads the Pilot report version from `pilot.version` in the shared metadata. Commit the metadata to the evidence bundle and link it from both reports. The generator inputs contain measurements and release provenance. Keep private probe configuration and credential files outside the committed evidence. The event input can be JSONL or gzip-compressed JSONL.
+The generator uses [the report template](template.md) and reads the Pilot report version from `pilot.version` in the shared metadata. Commit the metadata to the evidence bundle and link it from both reports. Keep private probe configuration and credential files outside the committed evidence. Set `runtime_version` to the installed release on the hosted lease fixture. Run the lease trial during the verified soak or within 24 hours before or after it.
 
-Pass `--fault-retry report.json` for each repeat on the same host and runtime build. The report displays both observations and keeps the steady-state SLIs from the original soak.
+For a pending report, pass `--fault-retry report.json` for each repeat on the same host and runtime build. The report displays both observations and keeps the steady-state SLIs from the original soak.
 
-Pass `--interrupted-soak report.json` for each prior soak ended by verified host loss on the same runtime build. Link its raw evidence in the release metadata. The report includes those host interruptions alongside any reboot in the primary soak. A terminally interrupted primary soak leaves release evidence pending.
+For a pending report, use `--interrupted-soak report.json` to include prior host-loss observations on the same runtime build. A terminally interrupted primary soak leaves release evidence pending. Accepted reports use a single replayed soak and reject supplemental run inputs. Their exec-tail analysis uses the verified archive. Pending reports can use `--exec-events` to analyze a separate JSONL or gzip-compressed JSONL file.
 
 | Key | Value |
 | --- | --- |
@@ -129,4 +133,4 @@ Pass `--interrupted-soak report.json` for each prior soak ended by verified host
 | `owner_decision` | HTTPS link to the owner's explicit acceptance and rationale for a flagged or incomplete gate |
 | `spend_usd`, `spend_basis`, `notes` | Cost, how it was measured or estimated, and observation limits |
 
-The publish workflow requires at least six measured soak hours, executed required faults, lease attempts, final resource evidence, and matching build provenance. The report includes the harness gate and missing evidence so reviewers can distinguish a full gate pass from an owner-approved exception.
+Publication requires an accepted report backed by a replayed release gate PASS, verified hosted lease trials, and matching build provenance. The report records the gate and missing evidence for pending runs.

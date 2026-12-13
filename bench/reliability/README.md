@@ -75,7 +75,16 @@ when the VM shut down early.
 
 ## Run the soak
 
+Install the Node client dependencies before running the reliability JS suite from the repository root.
+
+~~~sh
+npm ci --prefix clients/node --ignore-scripts
+node --test bench/reliability/*.test.mjs
+~~~
+
 Use the [stock installation](../../docs/install.md), its bundled `agent` profile and a dedicated empty fleet. Keep the stock admission limits, warm and network pools, disk settings, guest settings and restart policy. Use a separate Linux runner for host reboot, crash and network loss. Synchronize the runner and host clocks. Install the host scripts under a root-owned directory, retaining their `density/host.py` and `reliability/host.py` paths. Keep `packages.sh` beside the reliability host helper. The runner needs noninteractive SSH and `sudo -n` for those helpers. Use `--local` in place of `--host` when both endpoints are in WSL.
+
+For a systemd-managed SSH API relay, use `Restart=always` with a retry delay and `StartLimitIntervalSec=0` on the dedicated relay service. Check that the API listener reconnects after the installed reboot preflight.
 
 After installing dependencies, run `sudo bash bench/reliability/packages.sh hold` on the runner and run the installed copy on the fixture. The guard masks Ubuntu's automatic update units across reboots, holds unattended-upgrades and needrestart, and puts needrestart in list-only mode. Release runs verify the guard and check for package activity before and after the soak. Use `--package-guard` for rehearsals. If the runner stops unexpectedly, collect `packages.sh status` and its stderr on both machines before restoring. Run `sudo bash packages.sh restore` on both machines after the final checkpoint.
 
@@ -95,7 +104,7 @@ node bench/reliability/run.mjs --density density-agent/report.json \
 
 Supply `PP_BENCH_URL`, `PP_BENCH_OPERATE_TOKEN` and `PP_BENCH_ADMIN_TOKEN` through the runner's secret store. The soak checks the runtime hashes, stock profile, kernel and sandbox filesystem against the density report. It creates a canary to verify the sampled host and runtime API match. Target concurrency is `max(1, floor(knee.last_pass × fraction))`. Preserve whether the knee was bracketed or is a lower bound. Use 24–72 hours and the default density hold for release runs. Local runs can use `--hold-seconds 20 --baseline-trials 5` and a 30–60 minute soak.
 
-A lane holds at most one acknowledged sandbox. About 60% of lanes churn CI-style sandboxes that install and verify a fixed offline Debian package and run the density CPU test. Agent lanes run four to six hours with periodic execs and deliberate customer-deadline probes. Parked lanes hold 30 minutes, pausing via the API and occasionally resuming to verify a durable marker. Local runs compress dwell times. One or two lanes share roles in time. Use at least three lanes for simultaneous coverage of all roles. The gate measures overlap among acknowledged live CI, agent and parked sandboxes in steady state. The report gives the theoretical maximum sandbox-hours for the selected load and duration. Three lanes over 24 hours can yield at most 72 sandbox-hours. A stock fixture that passes density at three lanes can try a 48-hour run at that calibrated load, leaving 44 theoretical sandbox-hours for fault windows and between-sandbox gaps. Keep one additional admission slot for probes. At five lanes, a 24-hour run has up to 120 sandbox-hours. Record the actual steady exposure and SLI results.
+A lane holds at most one acknowledged sandbox. About 60% of lanes churn CI-style sandboxes that install and verify a fixed offline Debian package and run the density CPU test. Agent lanes run four to six hours with periodic execs and deliberate customer-deadline probes. Parked lanes hold 30 minutes, pausing via the API and occasionally resuming to verify a durable marker. Local runs compress dwell times. One or two lanes share roles in time. Use at least three lanes for simultaneous coverage of all roles. The gate measures overlap among live CI and agent sandboxes and parked sandboxes during verified paused intervals. The report gives the theoretical maximum sandbox-hours for the selected load and duration. Three lanes over 24 hours can yield at most 72 sandbox-hours. A stock fixture that passes density at three lanes can try a 48-hour run at that calibrated load, leaving 44 theoretical sandbox-hours for fault windows and between-sandbox gaps. Keep one additional admission slot for probes. At five lanes, a 24-hour run has up to 120 sandbox-hours. Record the actual steady exposure and SLI results.
 
 `events.jsonl` records each API attempt and fault event. `host.jsonl` records host samples. The runner checkpoints `report.json` and `summary.md` every 30 seconds and after faults. Store raw reports with the density evidence. The runner cleans up only its labeled sandboxes, including late create acknowledgements. If the runner is interrupted, use its run UUID and the same dedicated API.
 
@@ -120,9 +129,15 @@ Use the effective interruption time in Unix milliseconds, with synchronized cloc
 
 On verified terminal loss, the runner checkpoints the measured window through the interruption, stops sampling and issuing requests, and marks final cleanup evidence unavailable. The report records the cause, time, last live host sample when available, notice status, and affected operations. Raw events retain the observed request outcomes. Preserve the interrupted attempt and use On-Demand capacity for the replacement release run when quota permits.
 
+## Raw evidence archive
+
+When a run finishes, its output directory contains the `events.jsonl.gz` and `host.jsonl.gz` observation streams, including the final cleanup checkpoint when collected. The uncompressed streams remain available during the run. Keep both compressed streams with `report.json`, `summary.md` and `run-inputs.json`. Each evidence type has its own allowlist of typed fields. Free-form diagnostics and mount paths are stored as digests. Mount records carry a separate validated instance ID for resource reconciliation. The report binds all three archive files to their SHA-256 digests. The manifest records the Git revision when available and the SHA-256 of the deployed host helper. Dirty checkouts record fingerprints of every changed path and file content. Release evidence requires clean provenance and verified hook fingerprints. Fingerprints cover the executable, scripts, command identities and canonical public adapter settings. Commands with opaque arguments are unverified. For the runner and crash adapters, supply local copies of the remote scripts at the configured absolute paths and set `remote_script_sha256` by script field name. The adapter checks the remote digests before running.
+
+Decompress the streams for inspection or reanalysis with `gzip -dc events.jsonl.gz` and `gzip -dc host.jsonl.gz`. Recovery round trips link through `attempt_id` in the probe, create and fsynced exec records. The publisher requires the event and host streams beside the report and derives the gate from their observations. Earlier archives without those observations remain report-only. Replay requires the format from `run-inputs.json` or `report.json` and equal, well-formed expected and observed digests on both probe and heartbeat markers. The report records the final steady-state cutoff at verified recovery separately from the fault's reconciliation end, so replay can classify workload requests that arrived while reconciliation was still running.
+
 ## SLIs and initial targets
 
-Use the all-run and steady-state windows. The steady-state calculation excludes scheduled fault, recovery and reconciliation windows. Attribute attempts that overlap a fault window to that fault, including requests already in flight when injection starts. Both SLI windows exclude failed attempts that overlap a verified host reboot. On terminal loss, both windows end at the interruption time. Transport failures after the last successful host sample and observations after the interruption are counted under host loss. Earlier failures and HTTP error responses received before terminal loss stay in the SLIs. The reboot fault still measures recovery and integrity. Workload API counters count individual HTTP attempts. The fault matrix counts dedicated probe requests separately from workload SLIs and sandbox-hours.
+Use the all-run and steady-state windows. The steady-state calculation excludes the interval from effective injection through verified recovery. Attribute attempts that overlap a fault window to that fault, including requests already in flight when injection starts. Both SLI windows exclude failed attempts that overlap a verified host reboot. On terminal loss, both windows end at the interruption time. Transport failures after the last successful host sample and observations after the interruption are counted under host loss. Earlier failures and HTTP error responses received before terminal loss stay in the SLIs. The reboot fault still measures recovery and integrity. Workload API counters count individual HTTP attempts. The fault matrix counts dedicated probe requests separately from workload SLIs and sandbox-hours.
 
 | SLI | Formula and collection | Initial target |
 | --- | --- | --- |
@@ -140,6 +155,39 @@ Use the all-run and steady-state windows. The steady-state calculation excludes 
 | Crash disk integrity | `passing writable disks / disks with acknowledged marker fsync`. Sync a unique marker and its containing directory, then verify its digest. On the next boot, inspect offline copies before the node runs. Replay the guest journal, require a clean `e2fsck -fn` result and compare the hash. A missing disk fails. | 100% |
 
 A zero denominator is missing evidence. With zero observed deaths, report the one-sided 95% Poisson upper rate `−ln(0.05) × 1,000 / sandbox-hours` alongside the observed rate.
+
+### PASS requires
+
+| Gate or fault outcome | Positive evidence required |
+| --- | --- |
+| Release eligibility | Release mode, clean source revision, current archive format and matching archive digests, deployed helper digest, and verified fingerprints for every configured adapter. |
+| Soak and workload coverage | At least 24 measured hours, 100 steady sandbox-hours, and simultaneous CI, agent and verified paused parked exposure. Successful pause and resume responses establish parked intervals. |
+| Create success and capacity | At least 1,000 successful measured creates, at least 99.9% success after capacity rejection, and at most 0.1% capacity rejection. |
+| Create latency | Measured p50, p99 and p99.9 at or below 300, 1,000 and 2,500 ms. |
+| Exec and survival | At least 2,000 measured execs, at least 99.95% verified success, and at most one unexpected death per 1,000 measured steady sandbox-hours. |
+| Transfers, delete and pause transitions | Successful observations of upload, download, delete, pause and resume, with no failures. A confirmed delete 404 may establish absence. |
+| Completion, clone-init and final checkpoint | Completed uninterrupted run, successful clone-init validation, no run, cleanup or steady telemetry errors, and readable final resource inventories with no residuals. |
+| Publication archive | Nonempty event and host streams bound to the manifest by digests, with observations through the declared soak duration and a post-cleanup checkpoint. The manifest run ID must match both soak boundary events, and its schedule must match the observed fault starts, injections and completions. |
+| Publication replay | Recompute steady SLIs, workload exposure, every fault outcome and final reconciliation from the streams. Require a replayed release PASS and agreement with the report. Render measurements and timings from replay and show the environment from the archived density inputs. |
+| Publication hosted leases | Each planned trial proves the original cutoff, the acknowledged extension and its revision, survival past the original cutoff, expiration after the extended cutoff, and successful cleanup. The recorded runtime version must match the release, and the lease run must start and finish within the soak window plus 24 hours on either side. |
+| Publication release artifacts | The measured runtime hash matches the declared release binary and artifact. The release metadata identifies the runtime and Pilot builds and the guest image, and links the soak and lease evidence. |
+| Every fault | Verified application, three consecutive supported recovery trips within the scenario budget, a complete reconciled audit with zero residuals, balanced launch credits, and SQLite `quick_check` equal to `ok`. A held interval requires confirmed bounds. An adapter that applies and restores a fault must verify restoration. |
+| `kill-node`, `restart-node` | Target generation captured immediately before dispatch and a distinct ready generation afterward, pre-fault VMMs gone, and warm pool repopulated. |
+| `kill-server`, `restart-server` | Target generation captured immediately before dispatch and a distinct ready, healthy generation afterward, with surviving sentinels and verified post-fault marker heartbeats. |
+| `kill-vmm` | Dispatched victim confirmed gone, no confirmed non-victim deaths during the fault, and surviving sentinels with verified post-fault marker heartbeats. |
+| `reboot` | New boot observed, pre-fault VMMs gone, and warm pool repopulated. |
+| `crash-host` | Reboot evidence plus offline fsck and confirmed marker digests for the pre-fault disks, on the same writable state filesystem after recovery. |
+| `full-sandboxes`, `near-full-sandboxes` | Confirmed storage pressure and disk-capacity rejection, existing guest service, and surviving sentinels. |
+| `full-state` | Confirmed storage exhaustion and accounted-for admissions, existing guest service or a verified state-mount outage, and surviving sentinels. |
+| `sqlite-read-only`, `sqlite-fsync` | Confirmed write impairment, safe admission rejection, existing guest service or a verified state-mount outage, and surviving sentinels. The fsync fault also requires verified restoration of the same writable state filesystem. Either passing SQLite fault can satisfy the shared release coverage requirement. |
+| `pilot-loss` | Confirmed disconnection and reconnection, verified agent heartbeats and fresh round trips during disconnection, and surviving sentinels. |
+| `restart-pilot` | Captured Pilot generation replaced by a distinct ready generation, confirmed controller disconnection and reconnection, verified agent heartbeats during the interval, and surviving sentinels. |
+| `host-memory-pressure` | Pressure observed without an OOM kill, verified guest service through the held fault, and surviving sentinels. |
+| `guest-oom` | Workload killed by guest OOM, successful client heartbeat afterward, and surviving sentinels. |
+| `clock-skew` | Both the skew and restoration observed, verified guest service through the held fault, and surviving sentinels. |
+| `runner-loss` | Runner transport fails during the partition while a separate data-plane probe verifies a sentinel marker, followed by verified sentinel continuity. |
+| `spot-notice` | Consumer observes the notice, new creates get the Spot drain reason, guest work remains verified during the interval, and sentinels survive. |
+| `upgrade` | Stock installer successfully changes the version while under load. |
 
 An isolated SSH transport failure gets one prompt retry. The events retain the original exit code and stderr, and a sample that still fails remains a telemetry gap.
 
@@ -170,13 +218,15 @@ All scenarios require recovery round trips, SQLite `quick_check` and a resource 
 
 The fault matrix reports **recovered** for three in-budget round trips after the last unsuccessful probe, using the new service or boot generation where required. It reports **did not recover** for observed failures without a qualifying streak by the deadline, and **unobserved** when the evidence is insufficient, including zero attempts or an incomplete streak with no observed failure. Zero attempts inside a confirmed impairment are recorded explicitly.
 
+Use at least two calibrated workload lanes for `kill-vmm` so a seeded victim and an independent sentinel are available.
+
 For reboot and crash-host, the runner observes the new boot ID over SSH for up to 30 minutes. It reports elapsed time from the scheduled reset to the first observed new boot, from that observation to the recovery streak, and the sum. The 180-second runtime budget starts at platform return and includes offline disk verification and crash-guard release. SSH polling bounds the platform return estimate.
 
 | Scenario | Pass check and recovery budget | Current runtime behavior |
 | --- | --- | --- |
 | `kill-node` | Former VMMs and reservations reclaimed, warm pool recovers ≤90 s | Systemd restarts the node. Startup removes old cgroups, jails and network state. Server maintenance retires missing VM rows. Live sandboxes are lost. |
 | `kill-server` | Existing VMs and data survive, fresh work ≤30 s | The separate node keeps VMs alive and the API opens the SQLite WAL. Startup reconciliation reclaims unpublished creates. A keyed retry can recover the original ID during the 60-second publication grace. [#29](https://github.com/Lasdw6/Paperplanes/issues/29) |
-| `kill-vmm` | Random acknowledged victim dies and its resources clear, other VMs survive, fresh work ≤60 s | The node reaps the process and releases its resources. The API retires the reservation and reports the sandbox as dead. [#59](https://github.com/Lasdw6/Paperplanes/issues/59) |
+| `kill-vmm` | A seeded victim dies and its resources clear, at least one separate agent or parked sentinel survives with its marker, and fresh work recovers within 60 s | The injector selects a victim without consuming the last durable sentinel. The node reaps the process and releases its resources. The API retires the reservation and reports the sandbox as dead. [#59](https://github.com/Lasdw6/Paperplanes/issues/59) |
 | `restart-node` | Former fleet reclaimed, warm pool and fresh work ≤90 s | Node restart discards live and paused VMs. Completed snapshots persist. |
 | `restart-server` | VMs and marker data survive, fresh work ≤30 s | API and node have separate systemd services. Existing VMMs keep running. |
 | `restart-pilot` | Pilot leaves and rejoins the console with a new PID, existing local guest work continues, fresh work ≤30 s | The installed Pilot service stops during the hold, then starts and reconnects. |
