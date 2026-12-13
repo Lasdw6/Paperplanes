@@ -218,6 +218,9 @@ if (bundle) {
 }
 const checks = publicationChecks(replayed, claimedSoak, leaseReport, releaseMetadata);
 const accepted = Object.values(checks).every(Boolean);
+const observedPilot = replayed?.pilotBuild;
+const pilotBuild = accepted && observedPilot && ['version', 'commit', 'artifact_sha256', 'binary_sha256']
+  .every((field) => observedPilot[field] === releaseMetadata.pilot[field]) ? observedPilot : undefined;
 if (accepted && (options['fault-retry']?.length || options['interrupted-soak']?.length)) {
   throw new Error('Accepted reports require supplemental runs to be published separately with verified evidence');
 }
@@ -318,10 +321,12 @@ const fields = {
     ['Installed runtime SHA-256' + (accepted ? '' : ' (reported)'), text(runtimeHash)],
     ['Runtime release binary SHA-256' + (accepted ? '' : ' (declared)'), text(metadata.runtime?.artifact_sha256)],
     ['Guest image SHA-256 (declared)', text(metadata.runtime?.guest_image_sha256)],
-    ['Pilot version and commit (declared)', text(metadata.pilot?.version) + ' · ' + text(metadata.pilot?.commit)],
+    ['Pilot version and commit' + (pilotBuild ? '' : ' (declared)'),
+      text(pilotBuild?.version ?? metadata.pilot?.version) + ' · ' + text(pilotBuild?.commit ?? metadata.pilot?.commit)],
     ['Installed Pilot SHA-256' + (accepted ? '' : ' (declared)'),
       text(accepted ? replayed.start.pilot_sha256 : metadata.pilot?.binary_sha256)],
-    ['Pilot release archive SHA-256 (declared)', text(metadata.pilot?.artifact_sha256)],
+    ['Pilot release archive SHA-256' + (pilotBuild ? '' : ' (declared)'),
+      text(pilotBuild?.artifact_sha256 ?? metadata.pilot?.artifact_sha256)],
     ...(accepted ? [
       ['Host kernel fingerprint', text(soak.host?.kernel)],
       ['Sandbox volume fingerprint', text(soak.host?.mount)],
@@ -386,12 +391,14 @@ function render(component, version, directory) {
   if (!versionPattern.test(version) || subject?.version !== version) {
     throw new Error('Tested component version must match the report filename');
   }
+  const componentAccepted = component === 'runtime' ? accepted : Boolean(pilotBuild);
+  const testedArtifact = component === 'pilot' ? pilotBuild : matchingRelease && subject;
   const reportFields = {
     ...fields,
     title: (component === 'pilot' ? 'Pilot' : 'Runtime') + ' ' + version + ' reliability report',
-    eligibility: `<!-- paperplanes-reliability ${component} ${version} ${accepted ? 'accepted' : 'pending'} -->\n\n` +
-      (component === 'runtime' && matchingRelease ? `<!-- tested-artifact ${subject.commit} ${subject.artifact_sha256} -->\n\n` : '') +
-      'Soak gate **' + text(shownGate ?? 'incomplete') + '**. Release evidence **' + (accepted ? 'accepted' : 'pending') + '**.',
+    eligibility: `<!-- paperplanes-reliability ${component} ${version} ${componentAccepted ? 'accepted' : 'pending'} -->\n\n` +
+      (testedArtifact ? `<!-- tested-artifact ${testedArtifact.commit} ${testedArtifact.artifact_sha256} -->\n\n` : '') +
+      'Soak gate **' + text(shownGate ?? 'incomplete') + '**. Release evidence **' + (componentAccepted ? 'accepted' : 'pending') + '**.',
   };
   return { path: join(directory, version + '.md'), body: reportTemplate.replace(/\{\{(\w+)\}\}/g, (_, key) => reportFields[key]) };
 }

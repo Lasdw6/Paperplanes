@@ -26,6 +26,7 @@ const id = matches(uuid);
 const hash = matches(/^[0-9a-f]{64}$/);
 const networkName = matches(/^(?:pp-[0-9a-f]{32}|ppv[0-9a-f]{11})$/);
 const version = matches(/^v?\d+\.\d+\.\d+(?:-(?:alpha|beta|rc)\.\d+)?$/);
+const pilotVersion = matches(/^v\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/);
 const object = (value) => value && typeof value === 'object' && !Array.isArray(value);
 const fingerprint = (value) => digest(typeof value === 'string' ? value : JSON.stringify(value));
 const array = (item) => (value) => Array.isArray(value)
@@ -103,6 +104,7 @@ const rss = schema(fields('VmRSS RssAnon RssFile'));
 const processSample = schema({ ...fields('pid fds'), ready: bool, rss_kib: rss });
 const serviceMetadata = schema({ pid: finite, sha256: hash, binary_sha256: hash, flags: fingerprint, command: fingerprint,
   path: fingerprint, version });
+const pilotBuild = schema({ version: pilotVersion, commit: matches(/^[0-9a-f]{40}$/), binary_sha256: hash, artifact_sha256: hash });
 const credits = schema(fields('available_mib capacity_mib granted_mib refill_mib_per_second'));
 const creditCheck = schema({ ...fields('lower_mib upper_mib granted_mib'), ok: bool, restarted: bool, current: credits, reason });
 const net = schema({ namespace: networkName, host_dev: networkName, instance_id: id, sandbox_id: id,
@@ -182,7 +184,7 @@ const observationEvent = schema({
   ...fields('run_failed run_incomplete terminal', bool),
   operation, outcome, name: scenario, service, boot_id: id, run_id: id, injection,
   cohort: array(cohortEntry), ...fields('fleet ids', array(id)),
-  runtime_sha256: hash, pilot_sha256: hash, host_helper_sha256: hash,
+  runtime_sha256: hash, pilot_sha256: hash, pilot_version: pilotVersion, pilot_build: pilotBuild, host_helper_sha256: hash,
 });
 
 export function archiveEvent(row) {
@@ -268,7 +270,7 @@ export const archiveReport = schema({
 
 const hookManifest = schema({ ...fields('executable_sha256 redacted_inputs_sha256', hash), input_count: finite, verified: bool });
 const manifest = schema({ run_id: id, evidence_format: finite, replay_version: finite, host_helper_sha256: hash,
-  clone_hook_evidence: hookManifest,
+  clone_hook_evidence: hookManifest, pilot_build: pilotBuild,
   options: schema({ ...fields('seconds fraction probe-interval-ms clone-at', numeric), release: bool, local: bool }),
   density: schema({ host: metadata, knee, hold_ms: finite, tier: oneOf(words('agent')), completed_at: fingerprint }),
   fault_plan: array(schema({ name: scenario, ...fields('index at hold'), hook_evidence: hookManifest })),

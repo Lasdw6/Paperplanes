@@ -11,6 +11,7 @@ import { workloads } from '../density/workloads.mjs';
 import { archiveEvent, archiveHost, archiveReport, archiveInputs, archiveLogs, hookEvidence, readVerifiedArchive } from './archive.mjs';
 import { confirmResourceAudit, observeReconciliation } from './audit.mjs';
 import { platformReturnTimeoutMs, readHostState, rebootInterruption, rebootTiming } from './interruptions.mjs';
+import { verifyPilotArtifact } from './pilot-artifact.mjs';
 import { replaySoak } from './replay.mjs';
 import { attemptFault, checkCredits, createOutcome, execOutcome, evidenceFormat, exposure, faultSandboxes, finishSandboxDelete, freshContinuity, killVmmTargets, leftovers, missingInventories, observeSandboxSample, offlineSli, recoveryAfter, recoveryProbeRole, releaseGate, replacementGeneration, retiringSandbox, scenarios, scoreFault, simultaneousRoleExposure, SoakCounters, storageAdmissions, summarizeProbes, unexpectedNeighborDeaths, unattributedNetwork, untrackedFindings, verifiedExec, verifyGuestLiveness } from './results.mjs';
 
@@ -23,12 +24,13 @@ const { values: options } = parseArgs({ options: {
   'approve-delete-created': { type: 'boolean' }, 'cleanup-run': { type: 'string' },
   'clone-hook': { type: 'string' }, 'clone-at': { type: 'string' },
   'host-state': { type: 'string' },
-  'package-guard': { type: 'boolean' }, release: { type: 'boolean' }, help: { type: 'boolean' },
+  'package-guard': { type: 'boolean' }, 'pilot-archive': { type: 'string' },
+  release: { type: 'boolean' }, help: { type: 'boolean' },
 } });
 const usage = 'node bench/reliability/run.mjs --density REPORT --fraction 0.8 --seconds 86400 ' +
   '(--host USER@HOST | --local) --host-script /ABS/host.py --out NEW_DIR --approve-delete-created ' +
   '[--fault-plan FILE --approve-faults] [--probe-interval-ms 1000] ' +
-  '[--clone-hook /ABS/PROGRAM --clone-at SECONDS] [--host-state FILE] [--package-guard] [--release]';
+  '[--clone-hook /ABS/PROGRAM --clone-at SECONDS] [--host-state FILE] [--package-guard] [--pilot-archive FILE] [--release]';
 if (options.help) {
   console.log(usage);
   process.exit(0);
@@ -1327,17 +1329,18 @@ async function main() {
   const density = json(options.density);
   const meta = await host(['metadata']);
   verifyDensity(density, meta);
+  const { 'clone-hook': cloneHook, 'pilot-archive': pilotArchive, ...archivedOptions } = options;
+  const pilotBuild = pilotArchive ? await verifyPilotArtifact(pilotArchive, await host(['pilot-build']), safeEnv) : undefined;
   const target = Math.max(1, Math.floor(density.knee.last_pass * fraction));
   const admissionLimit = Math.min(meta.profile.admission.max_per_node,
     Number(meta.services['paperplanes-server']?.flags?.['--max-sandboxes'] ?? 64));
   if ((await inventory()).length) throw new Error('Runtime must start with an empty dedicated fleet');
   mkdirSync(options.out);
-  const { 'clone-hook': cloneHook, ...archivedOptions } = options;
   const fault_plan = plan.map(({ hook, ...fault }) => ({ ...fault, hook_evidence: hook && hookEvidence(hook) }));
   const cloneEvidence = cloneHook ? hookEvidence([cloneHook]) : undefined;
   const { provenance, revision } = await archiveInputs(options.out, { run_id: runId,
     evidence_format: evidenceFormat, replay_version: 1, options: { ...archivedOptions, seconds, fraction }, density, fault_plan,
-    host_helper_sha256: meta.helper_sha256 ?? null, clone_hook_evidence: cloneEvidence });
+    host_helper_sha256: meta.helper_sha256 ?? null, clone_hook_evidence: cloneEvidence, pilot_build: pilotBuild });
   const hooks_verified = (!cloneHook || cloneEvidence.verified) &&
     fault_plan.every((fault) => !fault.hook_evidence || fault.hook_evidence.verified);
   report = { run_id: runId, evidence_format: evidenceFormat, provenance, revision, hooks_verified, host: meta, knee: density.knee,
@@ -1370,11 +1373,16 @@ async function main() {
         : Array.from({ length: target }, (_, index) => index < Math.max(1, Math.floor(target * 0.6)) ? ['ci']
           : index < target - Math.max(1, Math.round(target * 0.15)) ? ['agent'] : ['parked']);
     report.roles = roles;
+    const pilotStart = pilotBuild && await host(['pilot-build']);
+    if (pilotStart && (pilotStart.version !== pilotBuild.version || pilotStart.binary_sha256 !== pilotBuild.binary_sha256)) {
+      throw new Error('The running Pilot build changed before the soak started');
+    }
     report.started_unix_ms = Date.now();
     started = performance.now();
     deadline = started + duration;
     record({ operation: 'soak', outcome: 'start', run_id: runId, time_ms: report.started_unix_ms, warm_sample_id: warmed.sample_id,
-      runtime_sha256: meta.services['paperplanes-server']?.sha256, pilot_sha256: meta.pilot_sha256,
+      runtime_sha256: meta.services['paperplanes-server']?.sha256,
+      pilot_sha256: pilotStart?.binary_sha256 ?? meta.pilot_sha256, pilot_build: pilotBuild,
       host_helper_sha256: meta.helper_sha256 }, started);
     save();
     if (options['host-state']) {
@@ -1421,8 +1429,17 @@ async function main() {
       }
     }
     if (started !== undefined) observeHostState();
+    let pilotFinish;
+    if (pilotBuild && started !== undefined && !terminalInterruption) {
+      try {
+        pilotFinish = await host(['pilot-build']);
+      } catch {
+        console.warn('Could not observe the running Pilot build at the end of the soak');
+      }
+    }
     await counterRefresh;
     record({ operation: 'soak', outcome: 'finish', run_id: runId, measured_ms: measuredMs,
+      pilot_sha256: pilotFinish?.binary_sha256, pilot_version: pilotFinish?.version,
       final_sample_id: report.final_checkpoint?.sample_id, terminal: Boolean(terminalInterruption),
       run_incomplete: Boolean(report.run_incomplete),
       run_failed: Boolean(report.error || report.host_state_error || report.cleanup_error ||

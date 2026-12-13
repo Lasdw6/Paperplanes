@@ -437,6 +437,23 @@ def pilot_connected():
         return False
 
 
+def pilot_build():
+    pid = service_pid("pilot.service")
+    if not pid:
+        raise RuntimeError("Pilot must be running to observe its build")
+    with Path(f"/proc/{pid}/exe").open("rb") as binary:
+        digest = file_digest(binary, "sha256").hexdigest()
+        fd = binary.fileno()
+        version = subprocess.run(["/usr/bin/setpriv", "--no-new-privs", "--", f"/proc/self/fd/{fd}", "version"],
+                                 pass_fds=(fd,),
+                                 user="pilot", group="pilot", extra_groups=[], cwd="/", env={},
+                                 capture_output=True, text=True, timeout=5, check=True).stdout.strip()
+    match = re.fullmatch(r"pilot (\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)", version)
+    if not match:
+        raise RuntimeError("Unexpected version from the running Pilot executable")
+    return {"version": "v" + match[1], "binary_sha256": digest}
+
+
 def wait_pilot(connected, seconds):
     end = time.monotonic() + seconds
     while time.monotonic() < end:
@@ -572,6 +589,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="action", required=True)
     sub.add_parser("metadata")
+    sub.add_parser("pilot-build")
     sub.add_parser("sample").add_argument("--check", action="store_true")
     sub.add_parser("generation").add_argument("service", choices=(*SERVICES, "pilot"))
     for action in ("crash-arm", "crash-restore"):
@@ -597,6 +615,8 @@ def main():
             result = {"boot_id": BOOT_ID.read_text().strip()}
         else:
             result = arm_crash(args.run_id) if args.action == "crash-arm" else restore_crash(args.run_id)
+    elif args.action == "pilot-build":
+        result = pilot_build()
     elif args.action == "metadata":
         storage = storage_path()
         try:
