@@ -30,7 +30,7 @@ export function retiringSandbox(vm) {
 }
 
 export function observeSandboxSample(vm, requested, present) {
-  if (requested < vm.born || requested < vm.lastSampleAt || vm.end) return false;
+  if (requested < vm.born || requested <= vm.lastSampleAt || vm.end) return false;
   vm.lastSampleAt = requested;
   if (present) vm.lastLiveAt = requested;
   return true;
@@ -106,7 +106,7 @@ export function storageAdmissions(scenario, attempts, apiOffline = false) {
 }
 
 export function attemptFault(event, windows) {
-  if (event.fault !== undefined || !measuredOperations.has(event.operation)) return event.fault;
+  if (event.fault !== undefined) return event.fault;
   const end = event.elapsed_ms + (event.operation === 'survival' ? 0 : event.duration_ms ?? 0);
   return windows.find((fault) =>
     end >= fault.elapsed_start_ms && event.elapsed_ms < (fault.elapsed_end_ms ?? Infinity))?.index;
@@ -358,29 +358,47 @@ export function checkCredits(before, after) {
 
 export function leftovers(snapshot, ids, networks, { runId, known, minUnacknowledgedAgeMs = 0 }) {
   if (!snapshot?.sqlite?.active) return ['SQLite inventory unavailable'];
+  return sandboxResources(snapshot, ids, networks, { runId, known, minUnacknowledgedAgeMs })
+    .map(({ description }) => description);
+}
+
+export function missingInventories(snapshot) {
+  const missing = [];
+  const inventory = (value) => value && typeof value === 'object' && !Array.isArray(value);
+  if (snapshot?.sqlite?.error || !inventory(snapshot?.sqlite?.active)) missing.push('SQLite inventory unavailable');
+  if (!Array.isArray(snapshot?.node_diagnostics?.instances)) missing.push('node diagnostics unavailable');
+  if (!inventory(snapshot?.jails) || !inventory(snapshot?.cgroups) ||
+      !['mounts', 'host_veths', 'netns'].every((name) => Array.isArray(snapshot?.[name]))) {
+    missing.push('host resource inventory unavailable');
+  }
+  return missing;
+}
+
+export function sandboxResources(snapshot, ids, networks, { runId, known, minUnacknowledgedAgeMs = 0 }) {
   const found = [];
+  const add = (kind, identity, label, id) => found.push({ key: kind + ':' + identity, description: label + ' ' + id, id });
   for (const id of ids) {
-    if (snapshot.sqlite.active[id]) found.push('SQLite active ' + id);
+    if (snapshot.sqlite.active[id]) add('sqlite', id, 'SQLite active', id);
     if (snapshot.node_diagnostics?.instances.some((entry) => entry.sandbox_id === id)) {
-      found.push('node slot and disk grant ' + id);
+      add('slot', id, 'node slot and disk grant', id);
     }
     const network = networks[id];
     const instance = network?.instance_id ?? id;
-    if (snapshot.jails[instance]) found.push('jailer directory ' + id);
-    if (snapshot.cgroups[instance]) found.push('cgroup ' + id);
-    if (snapshot.cgroups[instance]?.length) found.push('VMM ' + id);
+    if (snapshot.jails[instance]) add('jail', instance, 'jailer directory', id);
+    if (snapshot.cgroups[instance]) add('cgroup', instance, 'cgroup', id);
+    if (snapshot.cgroups[instance]?.length) add('vmm', instance, 'VMM', id);
     if (snapshot.mounts.some((mount) => mount.slice(1).some((path) => path.includes(instance)))) {
-      found.push('jailer mount ' + id);
+      add('mount', instance, 'jailer mount', id);
     }
-    if (network && snapshot.host_veths.includes(network.host_dev)) found.push('veth/slot ' + id);
+    if (network && snapshot.host_veths.includes(network.host_dev)) add('veth', network.host_dev, 'veth/slot', id);
     if (snapshot.netns.includes(network?.namespace ?? 'pp-' + instance.replaceAll('-', ''))) {
-      found.push('TAP/network namespace ' + id);
+      add('netns', network?.namespace ?? instance, 'TAP/network namespace', id);
     }
   }
   for (const [id, row] of Object.entries(snapshot.sqlite.active)) {
     const oldEnough = minUnacknowledgedAgeMs === 0 || snapshot.unix_ms - row.created_at_ms >= minUnacknowledgedAgeMs;
     if (row.labels?.['bench.reliability.run'] === runId && !known.has(id) && oldEnough) {
-      found.push((row.ready ? 'unacknowledged create ' : 'pending reservation ') + id);
+      add('sqlite', id, row.ready ? 'unacknowledged create' : 'pending reservation', id);
     }
   }
   return found;
@@ -388,12 +406,13 @@ export function leftovers(snapshot, ids, networks, { runId, known, minUnacknowle
 
 export function untrackedResources(before, after) {
   if (!before?.node_diagnostics || !after?.node_diagnostics) return ['node diagnostics unavailable'];
-  const orphanIds = (sample, key) => {
-    const tracked = new Set(sample.node_diagnostics.instances.map(({ instance_id }) => instance_id));
-    return Object.keys(sample[key]).filter((id) => !tracked.has(id));
-  };
-  return ['cgroups', 'jails'].flatMap((key) => {
-    const earlier = new Set(orphanIds(before, key));
-    return orphanIds(after, key).filter((id) => earlier.has(id)).map((id) => 'untracked ' + key + ' ' + id);
-  });
+  const earlier = new Set(untrackedFindings(before).map(({ key }) => key));
+  return untrackedFindings(after).filter(({ key }) => earlier.has(key)).map(({ description }) => description);
+}
+
+export function untrackedFindings(snapshot) {
+  const tracked = new Set(snapshot.node_diagnostics.instances.map(({ instance_id }) => instance_id));
+  return [['cgroups', 'cgroup'], ['jails', 'jail']].flatMap(([inventory, kind]) =>
+    Object.keys(snapshot[inventory]).filter((id) => !tracked.has(id))
+      .map((id) => ({ key: kind + ':' + id, description: 'untracked ' + inventory + ' ' + id })));
 }

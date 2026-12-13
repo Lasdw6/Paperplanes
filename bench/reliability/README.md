@@ -124,9 +124,9 @@ On verified terminal loss, the runner checkpoints the measured window through th
 
 ## Raw evidence archive
 
-When a run finishes, its output directory contains the complete `events.jsonl.gz` and `host.jsonl.gz` streams, including the final cleanup checkpoint when one was collected. The uncompressed logs remain available throughout the run. Keep both compressed streams with `report.json`, `summary.md` and `run-inputs.json` before tearing down the runner. The inputs file records the options, density report, fault plan, Node version, and the Git revision and working-tree state when available. The API credentials come from the environment and are omitted. Keep any external fault-hook configuration separately with its secrets removed.
+When a run finishes, its output directory contains the complete `events.jsonl.gz` and `host.jsonl.gz` streams, including the final cleanup checkpoint when one was collected. The uncompressed logs remain available throughout the run. Keep both compressed streams with `report.json`, `summary.md` and `run-inputs.json` before tearing down the runner. The inputs file records the options, density report, fault plan, Node version, Git revision when available and SHA-256 of the deployed host helper. Dirty harness source changes are captured in `harness.patch` with its SHA-256 in the manifest. Hook provenance records hashes of the executable and redacted inputs. The inputs file omits raw hook arguments and API credentials.
 
-Decompress the raw streams for inspection or reanalysis with `gzip -dc events.jsonl.gz` and `gzip -dc host.jsonl.gz`. Recovery round trips link through `attempt_id` in the probe, create and fsynced exec records. Use the fault index to match those rows, sentinel heartbeats, DELETE results and host samples to the fault entry in the report.
+Decompress the raw streams for inspection or reanalysis with `gzip -dc events.jsonl.gz` and `gzip -dc host.jsonl.gz`. Recovery round trips link through `attempt_id` in the probe, create and fsynced exec records. Successful marker execs record both the expected and observed SHA-256 digests. Use the fault index to match those rows, sentinel heartbeats, DELETE results and host samples to the fault entry in the report.
 
 ## SLIs and initial targets
 

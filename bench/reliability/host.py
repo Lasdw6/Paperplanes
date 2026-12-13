@@ -3,6 +3,7 @@
 import argparse
 from contextlib import closing
 import errno
+from hashlib import sha256
 from http.client import HTTPConnection
 import json
 import mmap
@@ -577,6 +578,7 @@ def main():
     elif args.action == "metadata":
         storage = storage_path()
         result = {"host": command("hostname"), "kernel": command("uname", "-r"),
+                  "helper_sha256": sha256(Path(__file__).read_bytes()).hexdigest(),
                   "services": {name: config_for(name) for name in SERVICES},
                   "profile": json.loads(PROFILE.read_text()),
                   "mount": command("findmnt", "-n", "-o", "SOURCE,FSTYPE,OPTIONS", "-T", str(storage))}

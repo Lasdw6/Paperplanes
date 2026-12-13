@@ -1,0 +1,83 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { confirmResourceAudit } from './audit.mjs';
+
+const id = 'sandbox';
+const active = { [id]: { labels: { 'bench.reliability.run': 'run' }, ready: true } };
+const sample = (sqlite = { active }) => ({
+  sqlite, node_diagnostics: { instances: [] }, cgroups: {}, jails: {}, mounts: [], host_veths: [], netns: [],
+});
+
+function audit(initial, options = {}) {
+  return confirmResourceAudit(initial, {
+    ids: new Set([id]), networks: {}, owned: { runId: 'run', known: new Set([id]) },
+    retirements: [], graceMs: 30_000, sampleMs: 5_000, budgetMs: 60_000,
+    ...options,
+  });
+}
+
+test('confirmation observes the grace of a retry that starts after a 25-second DELETE timeout', async () => {
+  const vm = { id, lastDeleteStarted: 0, deleting: true };
+  let clock = 0;
+  const result = await audit(sample(), {
+    retirements: [vm], now: () => clock,
+    wait: async (delay) => {
+      clock += delay;
+      if (clock >= 27_000) vm.lastDeleteStarted = 27_000;
+      if (clock >= 49_000) vm.deleting = false;
+    },
+    snapshot: async () => {
+      assert.equal(clock, 57_000);
+      assert.equal(vm.deleting, false);
+      return sample({ active: {} });
+    },
+  });
+  assert.deepEqual(result, { status: 'complete', leaks: [] });
+});
+
+test('a retry whose grace exceeds the audit deadline leaves the audit incomplete', async () => {
+  let clock = 0;
+  const vm = { id, lastDeleteStarted: 0, deleting: true };
+  const result = await audit(sample(), {
+    retirements: [vm], now: () => clock,
+    wait: async (delay) => {
+      clock += delay;
+      vm.lastDeleteStarted = clock >= 55_000 ? 55_000 : clock >= 27_000 ? 27_000 : 0;
+    },
+    snapshot: async () => assert.fail('snapshot taken during an unconfirmed DELETE'),
+  });
+  assert.deepEqual(result, {
+    status: 'incomplete', reason: 'retirement reconciliation deadline elapsed', possible_leaks: ['SQLite active ' + id],
+  });
+});
+
+test('a locked SQLite confirmation keeps the leak finding unresolved', async () => {
+  let clock = 0;
+  const result = await audit(sample(), {
+    now: () => clock, wait: async (delay) => { clock += delay; },
+    snapshot: async () => sample({ error: 'database is locked' }),
+  });
+  assert.deepEqual(result, {
+    status: 'incomplete', reason: 'SQLite inventory unavailable', possible_leaks: ['SQLite active ' + id],
+  });
+});
+
+test('a missing node inventory cannot clear a leak finding', async () => {
+  let clock = 0;
+  const result = await audit(sample(), {
+    now: () => clock, wait: async (delay) => { clock += delay; },
+    snapshot: async () => ({ ...sample({ active: {} }), node_diagnostics: null }),
+  });
+  assert.equal(result.status, 'incomplete');
+  assert.equal(result.reason, 'node diagnostics unavailable');
+});
+
+test('a reservation remains the same resource when it changes readiness', async () => {
+  let clock = 0;
+  const initial = sample({ active: { [id]: { ...active[id], ready: false } } });
+  const result = await audit(initial, {
+    ids: new Set(), owned: { runId: 'run', known: new Set() },
+    now: () => clock, wait: async (delay) => { clock += delay; }, snapshot: async () => sample(),
+  });
+  assert.deepEqual(result, { status: 'complete', leaks: ['unacknowledged create ' + id] });
+});

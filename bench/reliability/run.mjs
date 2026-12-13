@@ -8,9 +8,10 @@ import { fileURLToPath } from 'node:url';
 import { isDeepStrictEqual, parseArgs, promisify } from 'node:util';
 import { PaperplanesHttpClient } from '../../clients/node/index.js';
 import { workloads } from '../density/workloads.mjs';
-import { archiveInputs, archiveLogs } from './archive.mjs';
+import { archiveInputs, archiveLogs, hookEvidence, redactEvidence } from './archive.mjs';
+import { confirmResourceAudit } from './audit.mjs';
 import { platformReturnTimeoutMs, readHostState, rebootInterruption, rebootTiming } from './interruptions.mjs';
-import { attemptFault, checkCredits, createOutcome, execOutcome, exposure, faultSandboxes, freshContinuity, killVmmTargets, leftovers, observeSandboxSample, offlineSli, recoveryAfter, recoveryProbeRole, releaseGate, retiringSandbox, scenarios, simultaneousRoleExposure, SoakCounters, storageAdmissions, summarizeProbes, untrackedResources } from './results.mjs';
+import { attemptFault, checkCredits, createOutcome, execOutcome, exposure, faultSandboxes, freshContinuity, killVmmTargets, leftovers, missingInventories, observeSandboxSample, offlineSli, recoveryAfter, recoveryProbeRole, releaseGate, retiringSandbox, scenarios, simultaneousRoleExposure, SoakCounters, storageAdmissions, summarizeProbes, untrackedResources } from './results.mjs';
 
 const { values: options } = parseArgs({ options: {
   density: { type: 'string' }, fraction: { type: 'string', default: '0.8' },
@@ -77,6 +78,7 @@ let workloadAdmission;
 let started;
 let deadline;
 let lastHost;
+let lastHostRequested;
 let lastHostReceived;
 let pendingHostSamples = 0;
 let baseline;
@@ -89,9 +91,9 @@ for (const sig of ['SIGINT', 'SIGTERM']) process.on(sig, () => { stopped = true;
 
 function record(event, at = performance.now()) {
   if (started === undefined) return;
-  const row = { time_ms: Date.now(), elapsed_ms: at - started, fault: activeFault?.index, ...event };
+  const row = { time_ms: Date.now(), elapsed_ms: at - started, ...event };
   row.fault = attemptFault(row, activeFault ? [...faults, activeFault] : faults);
-  appendFileSync(join(options.out, 'events.jsonl'), JSON.stringify(row) + '\n');
+  appendFileSync(join(options.out, 'events.jsonl'), JSON.stringify(redactEvidence(row)) + '\n');
   counters.add(row, deadline - started, interruptions);
   eventsDuringRefresh?.push(row);
   if (activeFault && row.fault === activeFault.index) activeFault.events.push(row);
@@ -155,36 +157,40 @@ async function host(args, timeout = 15_000) {
     '-o', 'ConnectTimeout=5', '-o', 'ServerAliveInterval=5', '-o', 'ServerAliveCountMax=2',
     '--', options.host, ...command];
   const [bin, ...argv] = transport;
-  const result = await execute(bin, argv, { timeout, maxBuffer: 16 * 1024 * 1024, env: safeEnv, signal: hostLost.signal });
+  const result = await execute(bin, argv, {
+    timeout: Math.max(1, Math.ceil(timeout)), maxBuffer: 16 * 1024 * 1024, env: safeEnv, signal: hostLost.signal,
+  });
   return JSON.parse(result.stdout);
 }
 
 async function snapshot(check = false, timeout) {
   const requested = performance.now();
   let result;
-  let received;
   let receivedUnix;
   pendingHostSamples++;
   try {
     result = await host(check ? ['sample', '--check'] : ['sample'], timeout);
-    received = performance.now();
     receivedUnix = Date.now();
-    appendFileSync(join(options.out, 'host.jsonl'), JSON.stringify({
+    appendFileSync(join(options.out, 'host.jsonl'), JSON.stringify(redactEvidence({
       runner_unix_ms: receivedUnix, elapsed_ms: started === undefined ? null : requested - started,
       fault: activeFault?.index, ...result,
-    }) + '\n');
-    lastHost = result;
+    })) + '\n');
     lastHostReceived = receivedUnix;
+    if (lastHostRequested === undefined || requested > lastHostRequested) {
+      lastHost = result;
+      lastHostRequested = requested;
+    }
   } finally {
     pendingHostSamples--;
     if (started !== undefined) observeHostState();
   }
-  if (activeFault?.oldBoot && result.boot_id) {
+  if (activeFault?.oldBoot && activeFault.elapsed_start_ms !== undefined &&
+      requested - started >= activeFault.elapsed_start_ms && result.boot_id) {
     if (result.boot_id === activeFault.oldBoot) activeFault.lastOldBootUnixMs = receivedUnix;
     else activeFault.firstNewBoot ??= { boot_id: result.boot_id, received_unix_ms: receivedUnix };
   }
-  if (activeFault) {
-    activeFault.generations.push({ unix_ms: result.unix_ms, boot_id: result.boot_id,
+  if (activeFault?.elapsed_start_ms !== undefined && requested - started >= activeFault.elapsed_start_ms) {
+    activeFault.generations.push({ requested, unix_ms: result.unix_ms, boot_id: result.boot_id,
       pids: Object.fromEntries(Object.entries(result.services).map(([name, service]) => [name, service?.pid])) });
     if (activeFault.name === 'sqlite-fsync' && result.state_mount?.writable !== true &&
         !result.services['paperplanes-server']) {
@@ -207,12 +213,14 @@ async function snapshot(check = false, timeout) {
       vm.missing = undefined;
     } else if (vm.present || (result.node_diagnostics && result.sqlite.active) ||
         result.sqlite.active?.[vm.id] || (vm.instance && result.jails[vm.instance])) {
-      vm.missing ??= { at: requested, fault: activeFault?.index,
-        planned: ((activeFault?.name === 'reboot' || activeFault?.name === 'crash-host') &&
-          activeFault.firstNewBoot && vm.boot === activeFault.oldBoot) ||
-          activeFault?.fleet?.has(vm.id) ||
-          (activeFault?.before.has(vm.id) && (activeFault.spec.losesFleet || activeFault.injection?.victim === vm.id)) };
-      if (received - vm.missing.at >= sampleMs) {
+      const injected = activeFault?.elapsed_start_ms !== undefined && requested - started >= activeFault.elapsed_start_ms;
+      vm.missing ??= { at: requested, fault: injected ? activeFault.index : undefined,
+        planned: injected && (
+          ((activeFault.name === 'reboot' || activeFault.name === 'crash-host') &&
+            activeFault.firstNewBoot && vm.boot === activeFault.oldBoot) ||
+          activeFault.fleet?.has(vm.id) ||
+          (activeFault.before.has(vm.id) && (activeFault.spec.losesFleet || activeFault.injection?.victim === vm.id))) };
+      if (requested - vm.missing.at >= sampleMs) {
         vm.end = vm.missing.at;
         vm.death = true;
         vm.deathFault = vm.missing.fault;
@@ -321,7 +329,6 @@ async function inventory() {
 async function create(role, key = randomUUID(), { retry = false, attempt_id } = {}) {
   const at = performance.now();
   const wall = Date.now();
-  const fault = activeFault?.index;
   const reply = await request('POST', '', {
     profile_id: 'agent', labels: { [runLabel]: runId, [roleLabel]: role },
   }, key);
@@ -330,7 +337,7 @@ async function create(role, key = randomUUID(), { retry = false, attempt_id } = 
   let outcome = createOutcome(reply.status, data);
   if (outcome === 'ok' && !owned) outcome = 'failed';
   const id = outcome === 'ok' ? data.id : undefined;
-  record({ operation: 'create', role, id, key, attempt_id, fault, started_ms: wall, outcome, status: reply.status,
+  record({ operation: 'create', role, id, key, attempt_id, started_ms: wall, outcome, status: reply.status,
     phase: retry ? 'probe-reconcile' : undefined,
     error: reply.error ?? data?.error, duration_ms: performance.now() - at }, at);
   if (!id) return { outcome, ambiguous: reply.status === undefined ||
@@ -346,14 +353,18 @@ async function create(role, key = randomUUID(), { retry = false, attempt_id } = 
 async function guest(vm, phase, argv, { timeout = 15_000, expectedTimeout = false, stdout, attempt_id } = {}) {
   const at = performance.now();
   const wall = Date.now();
-  const fault = activeFault?.index;
   const reply = await request('POST', '/' + vm.id + '/exec', { argv, timeout_ms: timeout },
     undefined, timeout + 5_000);
   let outcome = execOutcome(reply.status, reply.body, expectedTimeout);
-  if (outcome === 'ok' && stdout !== undefined && reply.body?.stdout?.trim() !== stdout) outcome = 'failed';
-  record({ operation: 'exec', phase, role: vm.role, id: vm.id, attempt_id, fault, started_ms: wall, outcome,
+  const observed = reply.body?.stdout?.trim();
+  if (outcome === 'ok' && stdout !== undefined && observed !== stdout) outcome = 'failed';
+  const marker = ['fsync-marker', 'heartbeat'].includes(phase);
+  const evidence = marker && outcome === 'ok' ? {
+    marker_expected_sha256: stdout.split(' ')[0], marker_observed_sha256: observed.split(' ')[0],
+  } : {};
+  record({ operation: 'exec', phase, role: vm.role, id: vm.id, attempt_id, started_ms: wall, outcome,
     status: reply.status, error: reply.error ?? reply.body?.error, exit_code: reply.body?.exit_code,
-    stderr: outcome === 'failed' ? reply.body?.stderr?.slice(-512) : undefined,
+    stderr: !marker && outcome === 'failed' ? reply.body?.stderr?.slice(-512) : undefined, ...evidence,
     duration_ms: performance.now() - at }, at);
   return outcome === 'ok' || (expectedTimeout && outcome === 'timeout');
 }
@@ -376,40 +387,45 @@ async function transfer(vm) {
   for (const [operation, method, data] of [['upload', 'PUT', bytes], ['download', 'GET', undefined]]) {
     const at = performance.now();
     const started_ms = Date.now();
-    const fault = activeFault?.index;
     const reply = await request(method, path, data, undefined, probeTimeoutMs, true);
     const ok = method === 'PUT' ? reply.status === 204 : reply.status === 200 && bytes.equals(reply.body);
-    record({ operation, id: vm.id, role: vm.role, started_ms, fault, status: reply.status,
+    record({ operation, id: vm.id, role: vm.role, started_ms, status: reply.status,
       duration_ms: performance.now() - at, outcome: ok ? 'ok' : 'failed', error: reply.error ?? reply.body?.error }, at);
     if (!ok) return;
   }
 }
 
 async function pause(vm, pauseVm) {
+  const at = performance.now();
+  const started_ms = Date.now();
   const state = pauseVm ? 'paused' : 'running';
   const operation = pauseVm ? 'pause' : 'resume';
   const response = await request('POST', '/' + vm.id + '/' + operation);
   const ok = response.status === 200 && response.body?.state === state;
-  record({ operation, id: vm.id, role: vm.role, outcome: ok ? 'ok' : 'failed',
-    status: response.status, error: response.error ?? response.body?.error });
+  record({ operation, id: vm.id, role: vm.role, outcome: ok ? 'ok' : 'failed', started_ms,
+    status: response.status, error: response.error ?? response.body?.error, duration_ms: performance.now() - at }, at);
   return ok;
 }
 
 async function destroy(vm) {
-  vm.deleting = true;
   const at = performance.now();
   const started_ms = Date.now();
-  const fault = activeFault?.index;
   vm.deleteStarted ??= at;
-  const response = await request('DELETE', '/' + vm.id);
+  vm.lastDeleteStarted = at;
+  vm.deleting = true;
+  let response;
+  try {
+    response = await request('DELETE', '/' + vm.id);
+  } finally {
+    vm.deleting = false;
+  }
   const ok = [204, 404].includes(response.status);
-  vm.deleting = false;
   if (ok) {
     if (response.status === 404) vm.end = vm.lastLiveAt ?? vm.born;
     else vm.end ??= at;
     live.delete(vm.id);
   }
-  record({ operation: 'delete', id: vm.id, role: vm.role, fault, started_ms,
+  record({ operation: 'delete', id: vm.id, role: vm.role, started_ms,
     outcome: response.status === 204 ? 'ok' : ok ? 'absent' : 'failed',
     status: response.status, error: response.error ?? response.body?.error,
     duration_ms: performance.now() - at }, at);
@@ -629,11 +645,21 @@ function setupPlan(duration) {
 }
 
 async function runHook(argv, context, timeout) {
-  const result = await execute(argv[0], argv.slice(1), {
-    timeout, maxBuffer: 2 * 1024 * 1024, signal: hostLost.signal,
-    env: { ...safeEnv, PP_RELIABILITY_CONTEXT: JSON.stringify(context) },
-  });
-  return JSON.parse(result.stdout);
+  let result;
+  try {
+    result = await execute(argv[0], argv.slice(1), {
+      timeout, maxBuffer: 2 * 1024 * 1024, signal: hostLost.signal,
+      env: { ...safeEnv, PP_RELIABILITY_CONTEXT: JSON.stringify(context) },
+    });
+  } catch (error) {
+    // execFile errors can include the adapter's private command line and stderr.
+    throw Object.assign(new Error('Fault adapter command failed'), { code: error.code, signal: error.signal });
+  }
+  try {
+    return JSON.parse(result.stdout);
+  } catch {
+    throw new Error('Fault adapter did not return valid JSON');
+  }
 }
 
 async function waitForPlatform(fault, resetAt) {
@@ -704,18 +730,23 @@ async function faultRun(scheduled) {
   const historyAtStart = history.length;
   const beforeHost = lastHost;
   const oldBoot = beforeHost?.boot_id;
-  const fault = { ...scheduled, start, elapsed_start_ms: faultStarted - started, before, oldBoot,
+  const fault = { ...scheduled, start, before, oldBoot,
     lastOldBootUnixMs: lastHostReceived, pendingRetirementAtStart: [...live.values()].filter(retiringSandbox)
       .map((vm) => vm.id),
     status: 'fail', checks: [], events: [], generations: [] };
   activeFault = fault;
-  record({ operation: 'fault', outcome: 'start', name });
-  const check = (name, passed, evidence) => fault.checks.push({ name, passed: Boolean(passed), evidence });
+  record({ operation: 'fault', outcome: 'start', name, fault: fault.index });
+  const check = (name, passed, evidence) =>
+    fault.checks.push({ name, passed: passed === null ? null : Boolean(passed), evidence });
   const probeStop = new AbortController();
   let probeTask;
   let runnerPathTask;
   let shouldProbe = () => true;
-  if (spec.losesFleet) workloadAdmission = Promise.withResolvers();
+  if (spec.losesFleet) {
+    workloadAdmission = Promise.withResolvers();
+    fault.admission_pause_unix_ms = start;
+    fault.admission_pause_elapsed_ms = faultStarted - started;
+  }
   const resumeWorkload = () => {
     workloadAdmission?.resolve();
     workloadAdmission = undefined;
@@ -735,6 +766,9 @@ async function faultRun(scheduled) {
     }
     const args = ['fault', name, '--hold', String(hold), ...victims.flatMap((vm) => ['--sandbox', vm.id])];
     const injectingAt = Date.now();
+    fault.injection_unix_ms = injectingAt;
+    fault.elapsed_start_ms = performance.now() - started;
+    record({ operation: 'fault', outcome: 'inject', name });
     const rebooted = name === 'reboot' || name === 'crash-host';
     const injecting = hook ? runHook(hook, { ...context(scheduled, candidate),
       active_sandboxes: fleet.filter((vm) => vm.state === 'running').map(({ id, state }) => ({ id, state })) },
@@ -768,7 +802,6 @@ async function faultRun(scheduled) {
       fault.firstNewBoot = observed;
       recoveryOrigin = observed.received_unix_ms;
     }
-    resumeWorkload();
     const stopBy = recoveryOrigin + spec.max_ms;
     const service = injected.service;
     const postInjectionAt = injected.active_to_ms ?? injected.reset_scheduled_unix_ms ?? Date.now();
@@ -776,12 +809,23 @@ async function faultRun(scheduled) {
       if (rebooted) return recoveryOrigin;
       if (!service) return postInjectionAt;
       const generation = (sample) => sample.pids[service];
-      const current = fault.generations.at(-1);
+      const samples = fault.generations.toSorted((a, b) => a.requested - b.requested);
+      const current = samples.at(-1);
       const value = current && generation(current);
-      if (!value || value === injected.old_pid) return Infinity;
-      const previous = fault.generations.findLastIndex((sample) => generation(sample) !== value);
-      return fault.generations[previous + 1].unix_ms;
+      if (!Number.isInteger(value) || value <= 0 || value === injected.old_pid) return Infinity;
+      const previous = samples.findLastIndex((sample) => generation(sample) !== value);
+      return samples[previous + 1].unix_ms;
     };
+    if (spec.losesFleet && service) {
+      while (active() && Date.now() < stopBy && generationAt() === Infinity) await sleep(probeIntervalMs);
+      const generation = generationAt();
+      if (generation === Infinity) {
+        check('service process replaced', false, lastHost?.services[service]);
+        return;
+      }
+      fault.generation_observed_unix_ms = generation;
+    }
+    resumeWorkload();
     let cutoff = Math.min(stopBy, report.started_unix_ms + report.duration_ms);
     const recovery = (budgetObserved) => recoveryAfter(fault.events, recoveryOrigin,
       { eligibleFrom: Math.max(recoveryOrigin, generationAt()), until: cutoff, budgetObserved });
@@ -879,8 +923,16 @@ async function faultRun(scheduled) {
     // its state. The victims remain untouched by the runner through this point.
     await until(performance.now() + reconciliationGraceMs);
     if (terminalInterruption) return;
-    const prior = lastHost;
-    const after = await snapshot(true);
+    const after = await snapshot(true).catch(() => undefined);
+    if (terminalInterruption) return;
+    const unavailable = after ? missingInventories(after) : ['initial audit snapshot unavailable'];
+    if (unavailable.length) {
+      fault.resource_audit = { status: 'incomplete', reason: unavailable.join(', ') };
+      fault.leaks = null;
+      check('no fault resource leaks', null, fault.resource_audit);
+      fault.status = fault.checks.some((item) => item.passed === false) ? 'fail' : 'incomplete';
+      return;
+    }
     if ((name === 'crash-host' || name === 'sqlite-fsync') && beforeHost?.state_mount?.uuid) {
       check('same writable state filesystem recovered', after.state_mount?.writable === true &&
         after.state_mount.uuid === beforeHost.state_mount.uuid &&
@@ -910,25 +962,19 @@ async function faultRun(scheduled) {
     const probeIds = fault.events.filter((event) => event.operation === 'create' &&
       event.role === recoveryProbeRole && event.id).map((event) => event.id);
     const auditIds = new Set([...retired.filter(Boolean), ...probeIds, ...retirements.map((vm) => vm.id)]);
-    const possibleLeaks = [...leftovers(after, auditIds, networkHistory, owned), ...untrackedResources(prior, after)];
-    let confirmedLeaks = [];
-    if (possibleLeaks.length) {
-      // The first audit request can overlap a DELETE. Confirm after its own grace period.
-      const confirmAt = retirements.reduce((at, vm) => Math.max(at, vm.deleteStarted + reconciliationGraceMs),
-        performance.now() + sampleMs);
-      await sleep(Math.max(0, confirmAt - performance.now()), undefined, { signal: hostLost.signal });
-      const confirmation = await snapshot(true);
-      const remaining = new Set([
-        ...leftovers(confirmation, auditIds, networkHistory, owned), ...untrackedResources(after, confirmation),
-      ]);
-      confirmedLeaks = possibleLeaks.filter((finding) => remaining.has(finding));
-    }
-    fault.leaks = confirmedLeaks;
-    check('no fault resource leaks', fault.leaks.length === 0, fault.leaks);
+    const audit = fault.resource_audit = await confirmResourceAudit(after, {
+      ids: auditIds, networks: networkHistory, owned, retirements: history.filter((vm) => auditIds.has(vm.id)),
+      snapshot: (timeout) => snapshot(true, Math.min(timeout, 15_000)),
+      sampleMs, graceMs: reconciliationGraceMs, budgetMs: cleanupGraceMs, signal: hostLost.signal,
+    });
+    fault.leaks = audit.leaks ?? null;
+    check('no fault resource leaks', audit.leaks ? audit.leaks.length === 0 : null, audit.leaks ?? audit);
     const credits = checkCredits(beforeHost, after);
     check('launch disk credit balance', credits.ok, credits);
-    check('SQLite quick_check', isDeepStrictEqual(after.sqlite.quick_check, ['ok']), after.sqlite.quick_check);
-    fault.status = fault.checks.every((item) => item.passed) ? 'pass' : 'fail';
+    check('SQLite quick_check', after.sqlite?.quick_check ? isDeepStrictEqual(after.sqlite.quick_check, ['ok']) : null,
+      after.sqlite?.quick_check);
+    fault.status = fault.checks.some((item) => item.passed === false) ? 'fail'
+      : fault.checks.some((item) => item.passed === null) ? 'incomplete' : 'pass';
   } catch (error) {
     if (!terminalInterruption) check('fault execution and observation', false, commandFailure(error));
     if (name === 'sqlite-fsync' && !terminalInterruption) {
@@ -946,6 +992,7 @@ async function faultRun(scheduled) {
       check('post-hook API health', health?.status === 200, health?.status ?? null);
     }
   } finally {
+    if (workloadAdmission && fault.elapsed_start_ms !== undefined) stopped = true;
     resumeWorkload();
     probeStop.abort();
     await Promise.all([probeTask, runnerPathTask]);
@@ -954,7 +1001,7 @@ async function faultRun(scheduled) {
       reason: terminalInterruption ? 'host lost' : 'fault execution or observation incomplete' };
     fault.recovery_ms ??= fault.recovery.round_trip_ms;
     fault.probes = summarizeProbes(fault.events);
-    record({ operation: 'fault', outcome: fault.status, name });
+    record({ operation: 'fault', outcome: fault.status, name, fault: fault.index });
     const interruption = rebootInterruption(fault, report.started_unix_ms);
     if (interruption) {
       interruptions.push(interruption);
@@ -993,8 +1040,8 @@ async function cloneStress() {
 }
 
 function slis(limit) {
-  const windows = faults.map((f) => [f.elapsed_start_ms, f.elapsed_end_ms]);
-  if (activeFault) windows.push([activeFault.elapsed_start_ms, limit]);
+  const windows = faults.filter((f) => f.elapsed_start_ms !== undefined).map((f) => [f.elapsed_start_ms, f.elapsed_end_ms]);
+  if (activeFault?.elapsed_start_ms !== undefined) windows.push([activeFault.elapsed_start_ms, limit]);
   const rebootWindows = interruptions.filter((item) => !item.terminal)
     .map((item) => [item.elapsed_start_ms, item.elapsed_end_ms]);
   let total = 0;
@@ -1042,10 +1089,10 @@ function save() {
   }
   const write = (name, data) => {
     const path = join(options.out, name);
-    writeFileSync(path + '.tmp', data);
+    writeFileSync(path + '.tmp', data, { mode: 0o600 });
     renameSync(path + '.tmp', path);
   };
-  write('report.json', JSON.stringify(report, null, 2) + '\n');
+  write('report.json', JSON.stringify(redactEvidence(report), null, 2) + '\n');
   const pct = (n) => n === null || n === undefined ? 'n/a' : (n * 100).toFixed(3) + '%';
   const ms = (n) => typeof n === 'number' ? Math.round(n) : 'n/a';
   const table = [['Window', 'Create', 'Capacity', 'Create p50 / p95 / p99 (ms)', 'Exec',
@@ -1060,7 +1107,7 @@ function save() {
   }
   table.splice(1, 0, table[0].map(() => '---'));
   const markdown = (rows) => rows.map((row) => '| ' + row.join(' | ') + ' |');
-  write('summary.md', ['# Reliability soak ' + report.run_id, '',
+  write('summary.md', redactEvidence(['# Reliability soak ' + report.run_id, '',
     'Gate **' + (report.gate?.status ?? 'pending') + '** · target ' + report.target + ' sandboxes · ' +
       (report.measured_ms / 60_000).toFixed(1) + ' minutes', '', ...markdown(table), '',
     '## Host interruptions (' + interruptions.length + ')', '',
@@ -1081,7 +1128,7 @@ function save() {
     ...(report.error ? ['Run error ' + report.error, ''] : []),
     ...(report.cleanup_error ? ['Cleanup error ' + report.cleanup_error, ''] : []),
     ...(report.archive_error ? ['Archive error ' + report.archive_error, ''] : []),
-  ].join('\n'));
+  ].join('\n')));
 }
 
 function verifyDensity(density, actual) {
@@ -1142,7 +1189,10 @@ async function main() {
     Number(meta.services['paperplanes-server']?.flags?.['--max-sandboxes'] ?? 64));
   if ((await inventory()).length) throw new Error('Runtime must start with an empty dedicated fleet');
   mkdirSync(options.out);
-  await archiveInputs(options.out, { run_id: runId, options, density, fault_plan: plan });
+  const { 'clone-hook': cloneHook, ...archivedOptions } = options;
+  const fault_plan = plan.map(({ hook, ...fault }) => ({ ...fault, hook_evidence: hook && hookEvidence(hook) }));
+  await archiveInputs(options.out, { run_id: runId, options: archivedOptions, density, fault_plan,
+    host_helper_sha256: meta.helper_sha256 ?? null, clone_hook_evidence: cloneHook && hookEvidence([cloneHook]) });
   report = { run_id: runId, host: meta, knee: density.knee,
     density_report: relative(options.out, options.density).split(sep).join('/'),
     fraction_requested: fraction, fraction_actual: target / density.knee.last_pass, target, duration_ms: duration,

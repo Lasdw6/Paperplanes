@@ -8,7 +8,7 @@ Density passed at 2 lanes and first degraded at 3 lanes. The matrix ran for 50.4
 
 ## Fault observations
 
-The saved reports record 18 passes and 1 failure across the 19 scenarios after repeats. Every outcome below is report-only because the full event logs, host logs, run inputs and exact harness revision for each run could not be recovered from local artifacts or the rehearsal AWS account.
+The saved reports record 18 passes and 1 failure across the 19 scenarios after repeats. Every outcome below is report-only. The complete event and host logs remain unavailable.
 
 | Fault | Outcome | Runtime recovery (s) | Platform boot (s) | End to end (s) | Failed checks |
 | --- | --- | ---: | ---: | ---: | --- |
@@ -55,5 +55,15 @@ The stock upgrade installer refused to proceed while sandboxes were active. The 
 - Crash repeat with the offset mapper `ef0628ca-4995-4964-bf06-7a75bde991b2`. [Report](rehearsal-crash-repeat/report.json) · [Density](density-crash-repeat/report.json)
 - [Stock reboot preflight](stock-reboot-preflight.json) · [Installed reboot preflight](installed-reboot-preflight.json)
 - AWS verified zero resources scoped to this rehearsal after teardown. [Audit](aws-cleanup-audit.json)
+
+The recovered working directory supplied the matrix and upgrade plans, the launch scripts for the three focused repeats, and the base source archive. The recovered input manifest retains the dated run reports' requested durations, density fractions and probe intervals, plus the scheduled faults and holds. It omits deployment paths and external hook arguments. [Recovered run inputs](recovered-run-inputs.json)
+
+The base archive identifies `71578f95c46cb0e7185d9387e7aa36b50fd43f14`. Applying the recovered patch to that revision produces runner and scorer files byte-identical to those in `7f3734448010fc2817045833b368b7b8c6eda55e`. The following command shows that code change.
+
+```sh
+git diff 71578f95c46cb0e7185d9387e7aa36b50fd43f14 7f3734448010fc2817045833b368b7b8c6eda55e -- bench/reliability/run.mjs bench/reliability/results.mjs
+```
+
+The monitor files contain checkpoints of the reports. The source and schedule evidence helps reconstruct the setup, while the VMM heartbeat, probe streak and cleanup and the complete reboot sequence still require the missing raw logs.
 
 Future runs automatically retain the full raw logs and their run inputs in the output directory. [Reliability harness evidence archive](../../../bench/reliability/README.md#raw-evidence-archive)
