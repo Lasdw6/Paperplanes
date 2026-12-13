@@ -29,6 +29,12 @@ locals {
         content     = filebase64("${path.module}/host/bootstrap.sh")
       },
       {
+        path        = "/usr/local/lib/paperplanes/durable_files.sh"
+        permissions = "0644"
+        encoding    = "b64"
+        content     = filebase64("${path.module}/host/durable_files.sh")
+      },
+      {
         path        = "/usr/local/lib/paperplanes/ebs-device.sh"
         permissions = "0644"
         encoding    = "b64"

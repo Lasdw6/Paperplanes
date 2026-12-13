@@ -5,13 +5,17 @@ umask 077
 config=/etc/paperplanes-bootstrap.json
 credentials=/var/lib/paperplanes-bootstrap
 mountpoint=/var/lib/paperplanes-sandboxes
+# shellcheck source=deploy/terraform/aws/host/durable_files.sh
+source /usr/local/lib/paperplanes/durable_files.sh
+# shellcheck source=deploy/terraform/aws/host/ebs-device.sh
 source /usr/local/lib/paperplanes/ebs-device.sh
 
 # The security group allows only outbound TLS. Use the signed Ubuntu archives over HTTPS.
-sed -i -E \
+apt_sources=/etc/apt/sources.list.d/ubuntu.sources
+durable_write preserve "$apt_sources" sed -E \
     -e 's#http://([a-z0-9-]+\.)?ec2\.archive\.ubuntu\.com/#https://archive.ubuntu.com/#g' \
     -e 's#http://(archive|security)\.ubuntu\.com/#https://\1.ubuntu.com/#g' \
-    /etc/apt/sources.list.d/ubuntu.sources
+    "$apt_sources"
 apt-get update -qq -o Acquire::Retries=3
 DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
     ca-certificates curl git jq nginx nvme-cli openssl xfsprogs
@@ -23,16 +27,24 @@ fi
 
 if jq -e '.spot_log_group != null' "$config" >/dev/null; then
     DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends unzip
+    # shellcheck source=deploy/terraform/aws/host/aws-cli.sh
     source /usr/local/lib/paperplanes/aws-cli.sh
     install_aws_cli_v2
+    # Cloud-init provides the Spot units before running the bootstrap.
+    sync -- /etc/systemd/system/paperplanes-spot.{service,timer} /etc/systemd/system
     systemctl daemon-reload
     systemctl enable --now paperplanes-spot.timer
+    sync -- /etc/systemd/system/timers.target.wants /etc/systemd/system
 fi
+
+append_fstab_entry() {
+    cat /etc/fstab && printf '%s\n' "$1"
+}
 
 if ! mountpoint -q "$mountpoint"; then
     disk=
     # Nitro enumerates disks in arbitrary order. Match the EBS mapping, not the Linux name.
-    for attempt in $(seq 1 30); do
+    for _ in $(seq 1 30); do
         for node in /dev/nvme*n1; do
             [[ -b "$node" && "$(lsblk -dn -o MODEL "$node")" == "Amazon Elastic Block Store"* ]] || continue
             if nvme id-ctrl --raw-binary "$node" | is_sandbox_ebs; then
@@ -54,12 +66,13 @@ if ! mountpoint -q "$mountpoint"; then
         exit 1
     fi
     install -d -m 0755 "$mountpoint"
+    sync -- "${mountpoint%/*}"
     uuid="$(blkid -s UUID -o value "$disk")"
     entry="UUID=$uuid $mountpoint xfs defaults 0 0"
     if grep -qF " $mountpoint " /etc/fstab; then
         grep -qxF "$entry" /etc/fstab
     else
-        printf '%s\n' "$entry" >> /etc/fstab
+        durable_write preserve /etc/fstab append_fstab_entry "$entry"
     fi
     mount "$mountpoint"
 fi
@@ -89,10 +102,10 @@ if [[ "$installer_commit" != "$runtime_commit" ]]; then
 fi
 
 install -d -m 0700 "$credentials"
+sync -- "${credentials%/*}"
 for scope in operate admin; do
     if [[ ! -s "$credentials/$scope" ]]; then
-        openssl rand -hex 32 > "$credentials/$scope.tmp"
-        mv "$credentials/$scope.tmp" "$credentials/$scope"
+        durable_write 0600 "$credentials/$scope" openssl rand -hex 32
     fi
 done
 token_digest() {
@@ -103,17 +116,17 @@ jq -n --arg operate "$(token_digest "$credentials/operate")" \
     '[{scope:"operate",sha256:$operate},{scope:"admin",sha256:$admin}]' > "$stage/tokens.json"
 
 # Also make systemd refuse to start the node if the separate mount is unavailable.
-install -d -m 0755 /etc/systemd/system/paperplanes-node.service.d
-printf '[Unit]\nRequiresMountsFor=%s\n' "$mountpoint" \
-    > /etc/systemd/system/paperplanes-node.service.d/10-sandbox-mount.conf
+node_dropin=/etc/systemd/system/paperplanes-node.service.d
+install -d -m 0755 "$node_dropin"
+durable_write preserve "$node_dropin/10-sandbox-mount.conf" printf '[Unit]\nRequiresMountsFor=%s\n' "$mountpoint"
 # Apply the node FD budget even when the runtime release predates the unit setting.
-printf '[Service]\nLimitNOFILE=65536\n' \
-    > /etc/systemd/system/paperplanes-node.service.d/20-fd-budget.conf
+durable_write preserve "$node_dropin/20-fd-budget.conf" printf '[Service]\nLimitNOFILE=65536\n'
+sync -- /etc/systemd/system
 bash "$stage/runtime/install/install.sh" --release "$runtime_tag" \
     --release-checksums-sha256 "$runtime_sha" --token-config "$stage/tokens.json" \
     --max-sandboxes "$(jq -er .max_sandboxes "$config")"
 paperplanes server --help | grep -F -- --hosted-config >/dev/null
-install -m 0755 "$stage/pilot-linux-x86_64/pilot" /usr/local/bin/pilot
-rm -f /etc/nginx/sites-enabled/default
+durable_install 0755 "$stage/pilot-linux-x86_64/pilot" /usr/local/bin/pilot
+durable_remove /etc/nginx/sites-enabled/default
 systemctl disable --now nginx
-touch "$credentials/ready"
+durable_write preserve "$credentials/ready" :

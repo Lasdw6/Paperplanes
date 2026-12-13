@@ -1,10 +1,103 @@
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 import unittest
 
 
 class InstallTest(unittest.TestCase):
+    root = Path(__file__).resolve().parents[1]
+    helper = root / "deploy/terraform/aws/host/durable_files.sh"
+
+    def test_persistent_writes_use_durable_helpers(self):
+        # The remaining direct writes are staging files, advisory locks or
+        # publications with their own directory sync (links and backup retirement).
+        allowed = {
+            "install/install.sh": [
+                r'cp -R -- .* "\$build/source"',
+                r'install -o .* "\$build/\$file"',
+                r'install -m .* "\$candidate/"',
+                r'cp --reflink=auto --sparse=always -- "\$rootfs" "\$staged_rootfs"',
+                r'ln -- "\$staged_rootfs" "\$base_image"',
+                r'ln -sfnT -- "\$base_image" "\$data/assets/agent-rootfs.ext4"',
+                r'openssl rand -hex 32 > "\$work/node.token"',
+                r'exec \{installer_lock_fd\}<>"\$data/node/installer.lock"',
+            ],
+            "install/live_upgrade_helpers.sh": [
+                r'cp -a --remove-destination --reflink=auto -- "\$src" "\$temporary" \|\| exit 1',
+                r'if ! mv -fT -- "\$upgrade_backup" "\$retired"; then',
+                r'exec \{node_lock_fd\}<>"\$data/node/node.lock" \|\| return 1',
+                r'exec \{handoff_fd\}<>"\$data/node/upgrade-handoff.lock" \|\| exit 1',
+            ],
+            "deploy/terraform/aws/host/bootstrap.sh": [
+                r'jq -n .* > "\$stage/tokens.json"',
+            ],
+        }
+        raw_copy = re.compile(r'(^|[;&|!]\s*|\bthen\s+|\bdo\s+)(?:cp|install(?! -d\b)|ln|mv|tee|touch)\s')
+        file_redirect = re.compile(r'(?:^|[\s\d<])>>?\s*"?(\$[\w{][^\s"]*|/[^>\s"]+)')
+        for script, exceptions in allowed.items():
+            with self.subTest(script=script):
+                for command in (self.root / script).read_text().replace("\\\n", " ").splitlines():
+                    command = command.strip()
+                    if command.startswith("#"):
+                        continue
+                    target = file_redirect.search(command)
+                    if raw_copy.search(command) or (target and not target[1].startswith("/dev/")):
+                        self.assertTrue(any(re.fullmatch(pattern, command) for pattern in exceptions), command)
+
+    def test_durable_install_syncs_file_before_replacement_and_directory_after(self):
+        with tempfile.TemporaryDirectory() as folder:
+            original = Path(folder) / "source"
+            destination = Path(folder) / "installed file"
+            original.write_bytes(b"candidate")
+            script = r'''
+source "$1"
+target="$3"
+failure="$4"
+sync() {
+    if [[ -d "$2" ]]; then
+        [[ "$2" == "$(dirname -- "$target")" ]] || return 91
+        [[ "$(cat -- "$target")" == candidate ]] || return 92
+        printf 'directory\n'
+        [[ "$failure" != directory ]] || return 1
+    else
+        [[ "$2" != "$target" && "$(dirname -- "$2")" == "$(dirname -- "$target")" ]] || return 93
+        [[ "$(cat -- "$2")" == candidate && "$(cat -- "$target")" == previous ]] || return 94
+        [[ "$(stat -c %a -- "$2")" == 751 ]] || return 95
+        printf 'file\n'
+        [[ "$failure" != file ]] || return 1
+    fi
+    command sync "$1" "$2"
+}
+durable_install 0751 "$2" "$3"
+'''
+            for failure, expected, contents, events in [
+                ("", 0, b"candidate", ["file", "directory"]),
+                ("file", 1, b"previous", ["file"]),
+                ("directory", 1, b"candidate", ["file", "directory"]),
+            ]:
+                with self.subTest(failure=failure):
+                    destination.write_bytes(b"previous")
+                    result = subprocess.run(
+                        ["bash", "-eu", "-c", script, "bash", self.helper, original, destination, failure],
+                        check=False, capture_output=True, text=True,
+                    )
+                    self.assertEqual(result.returncode, expected, result.stderr)
+                    self.assertEqual(result.stdout.splitlines(), events)
+                    self.assertEqual(destination.read_bytes(), contents)
+                    self.assertCountEqual(Path(folder).iterdir(), [original, destination])
+
+    def test_failed_generator_does_not_replace_existing_file(self):
+        with tempfile.TemporaryDirectory() as folder:
+            destination = Path(folder) / "generated.conf"
+            destination.write_text("complete")
+            script = ('source "$1"; partial() { printf incomplete; return 1; }; '
+                      'durable_write preserve "$2" partial')
+            result = subprocess.run(["bash", "-eu", "-c", script, "bash", self.helper, destination], check=False)
+            self.assertEqual(result.returncode, 1)
+            self.assertEqual(destination.read_text(), "complete")
+            self.assertEqual(list(Path(folder).iterdir()), [destination])
+
     def test_storage_dropins_are_written_on_install_and_upgrade(self):
         source = Path(__file__).with_name("install.sh").resolve()
         with tempfile.TemporaryDirectory() as folder:

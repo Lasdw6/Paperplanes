@@ -73,6 +73,17 @@ live_upgrade_recovery=0
 live_upgrade_swap_started=0
 upgrade_backup_created=0
 health_timeout=2
+sync() {
+    command sync "$@" || return 1
+    shift
+    printf 'sync %s\n' "$@" >> "$ROOT/durability"
+}
+mv() {
+    command mv "$@" || return 1
+    if [[ "$1" == -fT ]]; then
+        printf 'rename %s %s\n' "$3" "$4" >> "$ROOT/durability"
+    fi
+}
 upgrade_paths=("$state_dir/runtime.sqlite3" "$ROOT/binary" "$data/assets/agent-rootfs.ext4"
   "$data/assets/upgrade-compat.json" "$data/release" "$ROOT/new-rootfs")
 acquire_node_lock() { :; }
@@ -108,6 +119,7 @@ if [[ -n "$RECOVERY_BOOT" ]]; then
 fi
 systemctl() {
     printf '%s\n' "$*" >> "$ROOT/services"
+    printf 'service %s\n' "$*" >> "$ROOT/durability"
     case "$1" in
         stop)
             if [[ "$FAILURE" == quiesce ]]; then return 7; fi ;;
@@ -116,9 +128,8 @@ systemctl() {
                [[ "$FAILURE" != missing_ack || "$(cat "$ROOT/binary")" == 'old binary' ]]; then
                 local departed=''
                 if [[ -f "$ROOT/departed" ]]; then departed="$DEPARTED_ID"; fi
-                jq --arg gone "$departed" '.acknowledged_survivors = [.survivors[].sandbox_id | select(. != $gone)]' \
-                    "$handoff" > "$work/acked"
-                mv -- "$work/acked" "$handoff"
+                durable_write 0600 "$handoff" jq --arg gone "$departed" \
+                    '.acknowledged_survivors = [.survivors[].sandbox_id | select(. != $gone)]' "$handoff"
             fi ;;
     esac
 }
@@ -159,11 +170,12 @@ PY
     }
 fi
 prepare_live_upgrade_swap
-printf 'candidate binary' > "$ROOT/binary"
-chmod 0755 "$ROOT/binary"
-ln -sfn candidate-rootfs "$data/assets/agent-rootfs.ext4"
-printf 'candidate compat' > "$data/assets/upgrade-compat.json"
-touch "$data/release" "$ROOT/new-rootfs"
+durable_write 0755 "$ROOT/binary" printf 'candidate binary'
+ln -sfnT candidate-rootfs "$data/assets/agent-rootfs.ext4"
+sync -- "$data/assets"
+durable_write 0644 "$data/assets/upgrade-compat.json" printf 'candidate compat'
+durable_write 0644 "$data/release" :
+durable_write 0444 "$ROOT/new-rootfs" :
 python3 - "$state_dir/runtime.sqlite3" <<'PY'
 import sqlite3, sys
 with sqlite3.connect(sys.argv[1]) as db:
@@ -211,6 +223,55 @@ fi
             self.assertEqual((self.root / "data/node/upgrade-backup").exists(), degraded)
             self.assertEqual((self.database.parent / ".paperplanes-upgrade-degraded").exists(), degraded)
         return result
+
+    def durable_publications(self, path, symlink=False):
+        events = (self.root / "durability").read_text().splitlines()
+        published = []
+        for index, event in enumerate(events):
+            if event.startswith("rename ") and event.endswith(f" {path}"):
+                temporary = Path(event.removeprefix("rename ").removesuffix(f" {path}"))
+                self.assertEqual(temporary.parent, path.parent)
+                if not symlink:
+                    self.assertEqual(events[index - 1], f"sync {temporary}")
+                self.assertEqual(events[index + 1], f"sync {path.parent}")
+                published.append(index + 1)
+        self.assertTrue(published, f"{path} was never published")
+        return published
+
+    def test_live_upgrade_flushes_markers_and_backups_before_swapping(self):
+        self.run_transaction()
+        backup = self.root / "data/node/upgrade-backup"
+        handoff = self.root / "data/node/upgrade-handoff.json"
+        gate = self.database.parent / ".paperplanes-upgrade"
+        events = (self.root / "durability").read_text().splitlines()
+        intent, = self.durable_publications(backup / "transaction.json")
+        server_stop = events.index("service stop paperplanes-server.service")
+        self.assertIn(f"sync {backup.parent}", events[intent + 1:server_stop])
+        pending, _, committed = self.durable_publications(handoff)
+        self.assertLess(pending, self.durable_publications(gate)[0])
+        paths, = self.durable_publications(backup / "paths")
+        for index in (0, 1, 2, 3):
+            saved, = self.durable_publications(backup / str(index), symlink=index == 2)
+            self.assertLess(saved, paths)
+        ready, = self.durable_publications(backup / "swap-ready")
+        candidate, = self.durable_publications(self.root / "binary")
+        self.assertLess(paths, ready)
+        self.assertLess(ready, candidate)
+        self.assertLess(candidate, committed)
+
+    def test_rollback_flushes_restored_files_before_acknowledgement(self):
+        self.run_transaction("injection", 2)
+        handoff = self.root / "data/node/upgrade-handoff.json"
+        _, _, rollback_pending, _, rolled_back = self.durable_publications(handoff)
+        for path, symlink in [
+            (self.root / "binary", False),
+            (self.root / "data/assets/upgrade-compat.json", False),
+            (self.root / "data/assets/agent-rootfs.ext4", True),
+            (self.database, False),
+        ]:
+            self.assertLess(self.durable_publications(path, symlink)[-1], rollback_pending)
+        self.assertLess(rollback_pending, rolled_back)
+        self.assert_prior_restored()
 
     def assert_prior_restored(self):
         self.assertEqual((self.root / "binary").read_bytes(), b"old binary")
