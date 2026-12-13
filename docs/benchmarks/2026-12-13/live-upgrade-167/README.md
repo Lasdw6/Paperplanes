@@ -104,3 +104,8 @@ InvalidVolume.NotFound. Final describe queries for Run=upgrade-167
 returned zero nonterminal EC2 instances, EBS volumes, security groups,
 keypairs, ENIs or active Spot requests. [AWS cleanup proof](raw/aws-cleanup.json)
 · [Force termination request](raw/aws-force-terminate.json)
+
+The published AWS cleanup receipt uses placeholders for the AWS account ID,
+public IP addresses and public DNS names. The SSM archive digest records the
+host evidence archive verified at collection. The controller wrote the cleanup
+receipt separately.
