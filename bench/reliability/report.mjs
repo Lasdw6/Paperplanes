@@ -4,8 +4,10 @@ import { createInterface } from 'node:readline';
 import { parseArgs } from 'node:util';
 import { createGunzip } from 'node:zlib';
 import { hostInterruptionFor } from './interruptions.mjs';
-import { verifyArchive } from './archive.mjs';
-import { attemptFault, evidenceFormat, latency as percentiles, missingInventories, recoveryProbeRole, releaseGate, scenarios, unattributedNetwork, verifiedExec } from './results.mjs';
+import { readVerifiedArchive } from './archive.mjs';
+import { publicationChecks } from './publication.mjs';
+import { replaySoak } from './replay.mjs';
+import { attemptFault, evidenceFormat, latency as percentiles, recoveryProbeRole, scenarios, verifiedExec } from './results.mjs';
 
 const { values: options } = parseArgs({ options: {
   version: { type: 'string' }, component: { type: 'string', default: 'runtime' },
@@ -203,27 +205,19 @@ const matchingRelease = [metadata.runtime, metadata.pilot].every((item) =>
   hex(runtimeHash, 64) && metadata.runtime.binary_sha256 === runtimeHash &&
   metadata.runtime.artifact_sha256 === runtimeHash &&
   hex(metadata.runtime.guest_image_sha256, 64);
-const eligibleProvenance = soak.evidence_format === evidenceFormat && soak.provenance === 'clean' &&
-  soak.hooks_verified === true;
-const archiveVerified = Boolean(soak.gate_evidence && eligibleProvenance && await verifyArchive(dirname(options.soak), soak));
-const recordedGate = soak.gate_evidence && releaseGate(soak.slis?.steady, soak.faults, soak.final_leaks,
-  soak.measured_ms, soak.gate?.mode === 'release', soak.provenance, {
-    ...soak.gate_evidence,
-    format: soak.evidence_format,
-    revision: soak.revision,
-    helperSha256: soak.host?.helper_sha256,
-    hooksVerified: soak.hooks_verified,
-    archived: archiveVerified,
-    finalVerified: missingInventories(soak.final_checkpoint).length === 0 &&
-      unattributedNetwork(soak.final_checkpoint).length === 0 && soak.final_checkpoint?.sqlite?.quick_check?.length === 1 && soak.final_checkpoint.sqlite.quick_check[0] === 'ok' &&
-      soak.final_credits?.ok === true,
-  });
-const leaseVerified = Number.isSafeInteger(lease?.trials) && lease.trials > 0 &&
-  !lease.error && lease.attempts === lease.trials && lease.success === lease.trials && lease.results.length === lease.trials &&
-  lease.results.every((trial) => trial.outcome === 'ok' && !trial.cleanup_error);
-const shownGate = soak.gate?.status === 'pass' ? recordedGate?.status ?? 'incomplete' : soak.gate?.status;
-const accepted = eligibleProvenance && recordedGate?.status === 'pass' && soak.gate?.status === 'pass' &&
-  leaseVerified && matchingRelease && metadata.evidence?.soak && metadata.evidence?.lease;
+const bundle = await readVerifiedArchive(dirname(options.soak), soak);
+let replayed;
+if (bundle) {
+  try {
+    replayed = replaySoak(bundle);
+  } catch {
+    // Malformed archived observations are unavailable as evidence.
+  }
+}
+const checks = publicationChecks(replayed, soak, lease, metadata);
+const shownGate = soak.gate?.status === 'pass' && !checks.replay ? replayed?.gate?.status === 'flagged' ? 'flagged' : 'incomplete'
+  : soak.gate?.status;
+const accepted = Object.values(checks).every(Boolean);
 const results = [soak.slis?.steady, soak.slis?.all];
 const row = (name, format) => [name, ...results.map((result) => format(result ?? {}))];
 const slis = table(['SLI', 'Steady state', 'All windows'], [

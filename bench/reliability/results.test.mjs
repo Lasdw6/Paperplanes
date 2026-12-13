@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { attemptFault, checkCredits, createOutcome, execOutcome, exposure, faultSandboxes, finishSandboxDelete, freshContinuity as replayContinuity, killVmmTargets, leftovers, observeSandboxSample, offlineSli, recoveryAfter as replayRecovery, recoveryProbeRole, releaseGate, replacementGeneration, requiredFaultChecks, retiringSandbox, scenarios, scoreFault, simultaneousRoleExposure, SliCounters, SoakCounters, storageAdmissions, verifyGuestLiveness, verifySandboxLive } from './results.mjs';
+import { attemptFault, checkCredits, createOutcome, execOutcome, exposure, faultSandboxes, finishSandboxDelete, freshContinuity as replayContinuity, killVmmTargets, leftovers, observeSandboxSample, offlineSli, recoveryAfter as replayRecovery, recoveryProbeRole, releaseGate, replacementGeneration, requiredFaultChecks, retiringSandbox, scenarios, scoreFault, simultaneousRoleExposure, SliCounters, SoakCounters, storageAdmissions, verifiedExec, verifyGuestLiveness, verifySandboxLive } from './results.mjs';
+const successfulExec = { phase: 'test', status: 200, exit_code: 0 };
 const marker = { marker_expected_sha256: 'a'.repeat(64), marker_observed_sha256: 'a'.repeat(64) };
 const recoveryAfter = (events, origin, options) => replayRecovery(events, origin, { format: 2, ...options });
 const freshContinuity = (events) => replayContinuity(events, 2);
@@ -115,7 +116,7 @@ test('latency, transfer, delete, and planned loss keep their own denominators', 
     ['upload', 'ok'], ['download', 'failed'], ['delete', 'ok'], ['delete', 'absent'],
     ['survival', 'planned-loss'],
   ]) counters.add({ operation, outcome, duration_ms,
-    ...(outcome === 'timeout' && { phase: 'customer-timeout', status: 200, exit_code: 124 }) });
+    ...(outcome === 'timeout' ? { phase: 'customer-timeout', status: 200, exit_code: 124 } : successfulExec) });
   const result = counters.summarize(3_600_000);
   assert.equal(result.exec.success_rate, 2 / 3);
   assert.deepEqual(result.exec.latency_ms, { n: 2, p50: 20, p95: 100, p99: 100, p999: 100 });
@@ -128,10 +129,10 @@ test('latency, transfer, delete, and planned loss keep their own denominators', 
 
 test('offline continuity counts only pre-existing sentinels and verifies each heartbeat', () => {
   const result = offlineSli([
-    { id: 'first', operation: 'exec', phase: 'heartbeat', outcome: 'ok', ...marker },
+    { id: 'first', operation: 'exec', ...successfulExec, phase: 'heartbeat', outcome: 'ok', ...marker },
     { id: 'first', operation: 'exec', phase: 'customer-timeout', outcome: 'timeout', status: 200, exit_code: 124 },
     { id: 'second', operation: 'download', outcome: 'failed' },
-    { id: 'new', operation: 'exec', phase: 'heartbeat', outcome: 'ok', ...marker },
+    { id: 'new', operation: 'exec', ...successfulExec, phase: 'heartbeat', outcome: 'ok', ...marker },
   ], new Set(['first', 'second']), 2);
   assert.deepEqual(result, { attempts: 3, success: 2, failed: 1, success_rate: 2 / 3,
     sentinels: 2, verified_sentinels: 1 });
@@ -159,7 +160,7 @@ test('current-format replay rejects an ok marker with missing or mismatched dige
   const unsupported = [...probe(10), ...probe(20), ...probe(30)].map(({ marker_expected_sha256, marker_observed_sha256, ...row }) => row);
   assert.equal(recoveryAfter(unsupported, 0).status, 'unobserved');
   assert.equal(replayContinuity(unsupported).ok, false);
-  const sentinel = { id: 'agent', operation: 'exec', phase: 'heartbeat', outcome: 'ok' };
+  const sentinel = { id: 'agent', operation: 'exec', ...successfulExec, phase: 'heartbeat', outcome: 'ok' };
   const sentinels = new Set([sentinel.id]);
   assert.equal(offlineSli([{ ...sentinel, ...marker }], sentinels, 2).verified_sentinels, 1);
   assert.equal(offlineSli([{ ...sentinel, ...marker }], sentinels).verified_sentinels, 0);
@@ -198,13 +199,13 @@ function passingFault(name) {
   const events = [10, 20, 30].flatMap((start) => probe(start).map((row) => ({
     ...row, elapsed_ms: row.started_ms, duration_ms: row.time_ms - row.started_ms,
   })));
-  const heartbeat = { id: 'sentinel', role: 'agent', operation: 'exec', phase: 'heartbeat',
+  const heartbeat = { id: 'sentinel', role: 'agent', operation: 'exec', ...successfulExec, phase: 'heartbeat',
     outcome: 'ok', ...marker, started_ms: 5, time_ms: 6 };
   const mount = { uuid: 'state', fstype: 'ext4', writable: true };
   const blocked = { operation: 'create', started_ms: 5, time_ms: 6, outcome: 'failed',
     status: 503, error: { code: 'storage_unavailable' } };
   const diskCapacity = { ...blocked, outcome: 'capacity', status: 409,
-    error: { details: { scope: 'host', resource: 'disk' } } };
+    error: { code: 'capacity_exceeded', details: { scope: 'host', resource: 'disk' } } };
   const spotCapacity = { ...diskCapacity, error: { details: { resource: 'spot interruption' } } };
   const evidence = { 'SQLite quick_check': ['ok'], 'launch disk credit balance': { ok: true },
     'surviving sentinels preserved': [heartbeat.id], 'pre-fault sandbox VMMs gone': [{ sandbox_id: 'prior', present: false }],
@@ -219,21 +220,103 @@ function passingFault(name) {
       nearly_full: true, enospc: true, read_only: true, sqlite_io_error: true, response_status: 200, exit_code: 137,
       oom_kill_delta: 1, heartbeat_ok: true, pressure_observed: true, host_oom_kill_delta: 0, observed_offset_ms: 120_000,
       restored_offset_ms: 0, notice_observed: true, installed: true, stock_installer: true, before_version: '1', after_version: '2',
-      control_plane_disconnected: true, control_plane_reconnected: true,
+      control_plane_disconnected: true, control_plane_reconnected: true, active_sandboxes: [{ id: heartbeat.id, state: 'running' }],
       independent_probe: { status: 200, exit_code: 0, started_ms: 5, finished_ms: 6, sha256: marker.marker_expected_sha256 },
       disks: [{ id: 'prior', fsck_ok: true, before_runtime_start: true, sha256: marker.marker_expected_sha256 }] },
-    fleet_before_injection: ['prior'], before: [heartbeat.id],
+    fleet_before_injection: ['prior'], before: name === 'crash-host' ? ['prior'] : [heartbeat.id],
     storage_admissions: [/full-sandboxes/.test(name) ? diskCapacity : blocked],
     elapsed_start_ms: 1, leaks: [], resource_audit: { status: 'complete', leaks: [] },
-    recovery: recoveryAfter(events, 1, { until: 50, includeProof: true }),
+    recovery: recoveryAfter(events, 1, { until: 50, eligibleFrom: spec.service ? 2 : 1, includeProof: true }),
     generation_before: { service: spec.service, pid: 2, unix_ms: 1, elapsed_ms: 0 },
     generation: spec.service ? { service: spec.service, old_pid: 2, new_pid: 3, ready: true,
-      before_elapsed_ms: 0, after_elapsed_ms: 2 } : undefined,
+      before_elapsed_ms: 0, after_elapsed_ms: 2, observed_elapsed_ms: 2, observed_unix_ms: 2 } : undefined,
     sentinel_heartbeats: [heartbeat], interval_continuity: { sentinels: [heartbeat.id], events: [heartbeat, ...events] },
     boot_transition: { old_boot_id: 'old', new_boot_id: 'new' },
     vmm_targets: ['victim'], unexpected_deaths: [],
   };
 }
+
+const evidenceFor = (fault, name) => fault.checks.find((row) => row.name === name).evidence;
+const omitCohort = (fault) => fault.fleet_before_injection.push('omitted');
+const noGeneration = (fault) => { fault.generation.new_pid = fault.generation.old_pid; };
+const noAdmission = (fault) => { fault.storage_admissions[0].outcome = 'ok'; };
+const scenarioPredicates = {
+  'kill-node': omitCohort,
+  'restart-node': omitCohort,
+  'kill-server': noGeneration,
+  'restart-server': noGeneration,
+  'kill-vmm': (fault) => fault.unexpected_deaths.push('neighbor'),
+  reboot: (fault) => { fault.boot_transition.new_boot_id = fault.boot_transition.old_boot_id; },
+  'crash-host': (fault) => { fault.injection.disks[0].fsck_ok = false; },
+  'full-sandboxes': noAdmission,
+  'near-full-sandboxes': noAdmission,
+  'full-state': (fault) => { fault.storage_admissions[0].status = 418; },
+  'sqlite-read-only': noAdmission,
+  'sqlite-fsync': noAdmission,
+  'pilot-loss': (fault) => { fault.injection.control_plane_disconnected = false; },
+  'restart-pilot': (fault) => { fault.injection.control_plane_reconnected = false; },
+  'host-memory-pressure': (fault) => { fault.injection.host_oom_kill_delta = 1; },
+  'guest-oom': (fault) => { fault.injection.exit_code = 0; },
+  'clock-skew': (fault) => { fault.injection.restored_offset_ms = 5000; },
+  'runner-loss': (fault) => { fault.injection.independent_probe.sha256 = 'b'.repeat(64); },
+  'spot-notice': (fault) => { fault.injection.notice_observed = false; },
+  upgrade: (fault) => { fault.injection.after_version = fault.injection.before_version; },
+};
+
+for (const [name, contradict] of Object.entries(scenarioPredicates)) {
+  test(name + ' rejects contradictory raw scenario evidence', () => {
+    const fault = passingFault(name);
+    assert.equal(scoreFault(fault, 2), 'pass');
+    contradict(fault);
+    assert.notEqual(scoreFault(fault, 2), 'pass');
+  });
+}
+
+test('reboot rejects a pre-fault sandbox omitted from the disappearance observations', () => {
+  const fault = passingFault('reboot');
+  omitCohort(fault);
+  assert.equal(scoreFault(fault, 2), 'incomplete');
+});
+
+test('crash rejects a pre-fault disk omitted from expected markers', () => {
+  const fault = passingFault('crash-host');
+  fault.before.push('omitted-disk');
+  assert.deepEqual(evidenceFor(fault, 'offline disk integrity before node cleanup').map((marker) => marker.id), ['prior']);
+  assert.equal(scoreFault(fault, 2), 'incomplete');
+});
+
+test('restart rejects three valid probes started before the replacement was observed', () => {
+  const fault = passingFault('restart-server');
+  for (const field of ['observed_elapsed_ms', 'observed_unix_ms']) {
+    const changed = { ...fault, generation: { ...fault.generation, [field]: 25 } };
+    assert.equal(scoreFault(changed, 2), 'incomplete', field);
+  }
+});
+
+test('upgrade requires evidence of active load', () => {
+  const fault = passingFault('upgrade');
+  fault.injection.active_sandboxes = [];
+  assert.equal(scoreFault(fault, 2), 'incomplete');
+});
+
+test('unobserved recovery leaves the fault incomplete rather than flagged', () => {
+  const fault = passingFault('kill-server');
+  fault.recovery = { status: 'unobserved', round_trip_ms: null };
+  fault.checks.find(({ name }) => name === 'three fresh create and exec round trips').passed = false;
+  assert.equal(scoreFault(fault, 2), 'incomplete');
+});
+
+test('sentinel verification requires an exec heartbeat with a recognized phase and successful response', () => {
+  const fault = passingFault('pilot-loss');
+  const [heartbeat] = fault.sentinel_heartbeats;
+  const sentinels = new Set([heartbeat.id]);
+  for (const fields of [{ status: 503 }, { exit_code: 124 }, { phase: undefined }, { operation: 'upload', status: 204 }]) {
+    const row = { ...heartbeat, ...fields };
+    assert.equal(verifiedExec(row, 2), false);
+    assert.equal(offlineSli([row], sentinels, 2).verified_sentinels, 0);
+    assert.equal(scoreFault({ ...fault, sentinel_heartbeats: [row] }, 2), 'incomplete');
+  }
+});
 
 const passingGateProof = {
   revision: 'a'.repeat(40), format: 2, archived: true, helperSha256: 'b'.repeat(64), hooksVerified: true,
@@ -263,7 +346,7 @@ function passingRelease() {
   const counters = new SliCounters();
   for (let i = 0; i < 2000; i++) {
     if (i < 1000) counters.add({ operation: 'create', outcome: 'ok', duration_ms: 2 });
-    counters.add({ operation: 'exec', outcome: 'ok', duration_ms: 2 });
+    counters.add({ operation: 'exec', ...successfulExec, outcome: 'ok', duration_ms: 2 });
   }
   for (const operation of ['upload', 'download', 'delete', 'pause', 'resume']) counters.add({
     operation, outcome: 'ok', status: 200, state: operation === 'pause' ? 'paused' : 'running',
@@ -275,12 +358,19 @@ function passingRelease() {
 for (const [name, strip] of Object.entries({
   'release eligibility': ({ proof }) => { delete proof.hooksVerified; },
   'soak and workload coverage': ({ proof }) => { delete proof.roleOverlapMs; },
-  'create success and capacity': ({ sli }) => { delete sli.create.capacity_rate; },
+  'create success and capacity': ({ sli }) => {
+    sli.create.attempts += 2;
+    sli.create.capacity = 2;
+    sli.create.capacity_rate = 2 / sli.create.attempts;
+  },
   'create latency': ({ sli }) => { delete sli.create.latency_ms.p999; },
-  'exec and survival': ({ sli }) => { delete sli.survival.deaths_per_1000_hours; },
+  'exec and survival': ({ sli }) => {
+    sli.survival.unexpected_deaths = 1;
+    sli.survival.deaths_per_1000_hours = 1000 / sli.survival.sandbox_hours;
+  },
   'transfers, delete and pause transitions': ({ sli }) => { delete sli.pause; },
   'completion, clone-init and final checkpoint': ({ proof }) => { delete proof.finalVerified; },
-  'every fault': ({ faults }) => { for (const fault of faults) delete fault.recovery.proof; },
+  'every fault': ({ faults }) => { for (const fault of faults) delete fault.resource_audit.status; },
 })) {
   test('release PASS requires ' + name, () => {
     const run = passingRelease();
@@ -299,7 +389,7 @@ test('post-recovery workload failures count in the steady release gate', () => {
   const add = (event) => counters.add({ ...event, fault: attemptFault(event, [window]) }, duration, []);
   for (let i = 0; i < 2000; i++) {
     if (i < 1000) add({ operation: 'create', outcome: 'ok', elapsed_ms: i, duration_ms: 1 });
-    add({ operation: 'exec', outcome: 'ok', elapsed_ms: i, duration_ms: 1 });
+    add({ operation: 'exec', ...successfulExec, outcome: 'ok', elapsed_ms: i, duration_ms: 1 });
   }
   for (const operation of ['upload', 'download', 'delete', 'pause', 'resume']) add({
     operation, outcome: 'ok', elapsed_ms: 3000, status: 200, state: operation === 'pause' ? 'paused' : 'running',
@@ -479,7 +569,7 @@ test('an in-flight create or exec interrupted by a fault belongs to the fault wi
 });
 
 test('full state can commit from allocated WAL pages or fail safely', () => {
-  const commit = { outcome: 'ok', status: 201 };
+  const commit = { outcome: 'ok', status: 201, state: 'running' };
   const rejected = { outcome: 'failed', status: 500 };
   assert.deepEqual(storageAdmissions('full-state', [commit, rejected]),
     { ok: true, attempts: 2, committed: 1, rejected: 1 });
@@ -488,8 +578,8 @@ test('full state can commit from allocated WAL pages or fail safely', () => {
 });
 
 test('sandbox disk faults need a typed disk rejection and zero admitted creates', () => {
-  const disk = { outcome: 'capacity', error: { details: { scope: 'host', resource: 'disk' } } };
-  const cpu = { outcome: 'capacity', error: { details: { scope: 'host', resource: 'vCPU' } } };
+  const disk = { outcome: 'capacity', status: 409, error: { code: 'capacity_exceeded', details: { scope: 'host', resource: 'disk' } } };
+  const cpu = { outcome: 'capacity', status: 409, error: { code: 'capacity_exceeded', details: { scope: 'host', resource: 'vCPU' } } };
   for (const scenario of ['near-full-sandboxes', 'full-sandboxes']) {
     assert.equal(storageAdmissions(scenario, [cpu]).ok, false);
     assert.equal(storageAdmissions(scenario, [disk, { outcome: 'ok' }]).ok, false);

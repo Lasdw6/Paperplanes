@@ -1,6 +1,27 @@
 import { setTimeout as sleep } from 'node:timers/promises';
 import { missingInventories, sandboxResources, unattributedNetwork, untrackedFindings } from './results.mjs';
 
+const incomplete = (reason, findings = []) => ({ status: 'incomplete', reason,
+  possible_leaks: findings.map(({ description }) => description) });
+
+export const resourceFindings = (sample, { ids, networks, owned }) =>
+  [...sandboxResources(sample, ids, networks, owned), ...untrackedFindings(sample)];
+
+export function compareResourceSamples(possible, observed, context) {
+  const missing = missingInventories(observed);
+  if (missing.length) return incomplete(missing.join(', '), possible);
+  const unattributed_network = unattributedNetwork(observed);
+  if (unattributed_network.length) {
+    return { ...incomplete('unattributed network resources', possible), unattributed_network };
+  }
+  const current = resourceFindings(observed, context);
+  const previous = new Set(possible.map(({ key }) => key));
+  if (current.some(({ key }) => !previous.has(key))) {
+    return incomplete('new residuals in confirmation snapshot', current);
+  }
+  return { status: 'complete', leaks: [...new Set(current.map(({ description }) => description))] };
+}
+
 export async function observeReconciliation(waitUntil, graceMs, now = () => performance.now(), deadline = Infinity) {
   const completeAt = now() + graceMs;
   await waitUntil(Math.min(completeAt, deadline));
@@ -11,13 +32,10 @@ export async function confirmResourceAudit(initial, {
   ids, networks, owned, retirements, snapshot, sampleMs, graceMs, budgetMs, signal,
   now = () => performance.now(), wait = sleep,
 }) {
-  const incomplete = (reason, findings = []) => ({ status: 'incomplete', reason,
-    possible_leaks: findings.map(({ description }) => description) });
   const initialMissing = missingInventories(initial);
   if (initialMissing.length) return incomplete(initialMissing.join(', '));
-
-  const resources = (sample) => [...sandboxResources(sample, ids, networks, owned), ...untrackedFindings(sample)];
-  const possible = resources(initial);
+  const context = { ids, networks, owned };
+  const possible = resourceFindings(initial, context);
 
   const observedIds = new Set(possible.map(({ id }) => id));
   const pending = retirements.filter((vm) => observedIds.has(vm.id));
@@ -41,22 +59,8 @@ export async function confirmResourceAudit(initial, {
       return incomplete('confirmation snapshot unavailable', possible);
     }
     if (now() >= deadline) break;
-    const missing = missingInventories(observed);
-    if (missing.length) return incomplete(missing.join(', '), possible);
     if (pending.some((vm, index) => vm.lastDeleteStarted !== attempts[index])) continue;
-    const unattributed_network = unattributedNetwork(observed);
-    if (unattributed_network.length) {
-      return { ...incomplete('unattributed network resources', possible), unattributed_network };
-    }
-
-    const current = resources(observed);
-    const previous = new Set(possible.map(({ key }) => key));
-    if (current.some(({ key }) => !previous.has(key))) {
-      return incomplete('new residuals in confirmation snapshot', current);
-    }
-    const confirmed = new Map(current.map((finding) => [finding.key, finding.description]));
-    const leaks = [...new Set(possible.map(({ key }) => confirmed.get(key)).filter(Boolean))];
-    return { status: 'complete', leaks };
+    return compareResourceSamples(possible, observed, context);
   }
   return incomplete('retirement reconciliation deadline elapsed', possible);
 }

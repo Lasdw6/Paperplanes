@@ -136,6 +136,18 @@ for (const scenario of ['backdated', 'sample-race']) {
   });
 }
 
+// The mock keeps the chosen victim and the collateral sandbox distinct even
+// when a surviving lane is listed first in the injector arguments.
+function fixtureDeaths(dispatched, ciIds) {
+  const victim = ciIds.find((id) => dispatched.includes(id)) ?? dispatched[0];
+  return { victim, removed: [victim, ...ciIds.filter((id) => id !== victim).slice(0, 1)] };
+}
+
+test('fixture selects a dispatched CI victim and only waits for removed IDs', () => {
+  assert.deepEqual(fixtureDeaths(['agent', 'ci-1', 'ci-2'], ['ci-2', 'ci-1']),
+    { victim: 'ci-2', removed: ['ci-2', 'ci-1'] });
+});
+
 async function runFaultScenario(t, name, admissionLimit,
   { probeInterruption, retirement, replayRetiredProbe, lockedConfirmation, restartHook,
     seconds = 1800, faultAt = 15, postRecoveryLoss, preexistingPid, collateralDeath, failPause } = {}) {
@@ -192,16 +204,16 @@ const slowSampleFile = ${JSON.stringify(slowSampleFile)};
 const hostFile = ${JSON.stringify(hostFile)};
 const changedPidFile = ${JSON.stringify(changedPidFile)};
 const collateralFile = ${JSON.stringify(collateralFile)};
+const fixtureDeaths = ${fixtureDeaths.toString()};
 const delayedDelete = ${retirement === 'during-audit'};
 const lockedConfirmation = ${Boolean(lockedConfirmation)};
 const window = fs.existsSync(windowFile) ? JSON.parse(fs.readFileSync(windowFile, 'utf8')) : {};
 const boot_id = Date.now() >= window.reset_scheduled_unix_ms ? ${JSON.stringify(restartedBoot)} : ${JSON.stringify(fixtureBoot)};
 function sample(details = {}, missingId) {
   const { active, ids } = JSON.parse(fs.readFileSync(${JSON.stringify(liveFile)}, 'utf8'));
-  const collateral = window.victim && fs.existsSync(collateralFile)
-    ? JSON.parse(fs.readFileSync(collateralFile, 'utf8')).find(id => id !== window.victim) : undefined;
-  const visible = boot_id === ${JSON.stringify(restartedBoot)} ? [] : ids.filter(id => id !== window.victim && id !== collateral && id !== missingId);
-  if (window.victim) delete active[window.victim];
+  const removed = window.removed ?? [];
+  const visible = boot_id === ${JSON.stringify(restartedBoot)} ? [] : ids.filter(id => !removed.includes(id) && id !== missingId);
+  for (const id of removed) delete active[id];
   console.log(JSON.stringify({ boot_id, unix_ms: Date.now(), diagnostic_monotonic_ms: Date.now(),
     services: { 'paperplanes-server': { pid: Date.now() >= window.server_ready_ms ? 202 : 201, ready: true },
       'paperplanes-node': { pid: fs.existsSync(changedPidFile) || Date.now() >= window.node_ready_ms ? 102 : 101, ready: true } },
@@ -223,11 +235,13 @@ else if (action === 'fault') {
   const immediate = ['kill-node', 'reboot', 'restart-node', 'kill-vmm'].includes(name);
   const active_to_ms = active_from_ms + (immediate ? 0 : Number(hold) * 1000);
   const dispatched = process.argv.slice(10).filter((_, i) => i % 2 === 1);
+  const ciIds = fs.existsSync(collateralFile) ? JSON.parse(fs.readFileSync(collateralFile, 'utf8')) : [];
+  const { victim, removed } = fixtureDeaths(dispatched, ciIds);
   const evidence = { applied: true, active_from_ms, active_to_ms, dispatch_ms, nearly_full: name === 'near-full-sandboxes',
     ...(name === 'reboot' ? { reset_scheduled_unix_ms: dispatch_ms + 2000 } : {}),
     ...(['restart-node', 'kill-node'].includes(name) ? { service: 'paperplanes-node', old_pid: 101, node_ready_ms: dispatch_ms + 8000 } : {}),
     ...(['restart-server', 'kill-server'].includes(name) ? { server_ready_ms: dispatch_ms + 200 } : {}),
-    ...(name === 'kill-vmm' ? { victim: dispatched[0], instance_id: dispatched[0], dispatched } : {}),
+    ...(name === 'kill-vmm' ? { victim, instance_id: victim, dispatched, removed } : {}),
     control_plane_disconnected: true, control_plane_reconnected: true };
   fs.writeFileSync(windowFile + '.tmp', JSON.stringify(evidence));
   fs.renameSync(windowFile + '.tmp', windowFile);
@@ -384,10 +398,16 @@ else if (action === 'fault') {
         return reply(404);
       }
       if (collateralDeath && ciIds.includes(id) && argv[3] !== 'reliability') {
-        await waitForLog(eventsFile, (event) => event.operation === 'survival' && event.id === id, 45_000);
-        live.delete(id);
-        saveLive();
-        return reply(404);
+        const until = Date.now() + 45_000;
+        while (!readOptional(windowFile) && Date.now() < until) await sleep(25);
+        const { removed } = JSON.parse(readOptional(windowFile) ?? '{}');
+        if (removed?.includes(id)) {
+          await waitForLog(eventsFile, (event) => event.operation === 'survival' && event.id === id, 45_000);
+          live.delete(id);
+          saveLive();
+          return reply(404);
+        }
+        return reply(200, { exit_code: 0, stdout: vm.marker });
       }
       if (id === firstCi && argv[3] !== 'reliability') {
         await waitForLog(hostFile, (sample) => sample.mock_victim === id);
@@ -555,8 +575,10 @@ test('fault probes exercise a single occupied workload lane, Pilot and storage a
       if (admissionLimit === 1) {
         assert.equal(fault.recovery.status, 'unobserved');
         assert.equal(fault.recovery_ms, null);
+        assert.equal(fault.status, 'incomplete');
+        assert.ok(!report.gate.failed.includes(name));
         assert.equal(fault.probes_during.create_attempts, 0);
-        assert.equal(fault.checks.find((c) => c.name === 'local data plane available during injected interval').passed, false);
+        assert.equal(fault.checks.find((c) => c.name === 'local data plane available during injected interval').passed, null);
         assert.match(summary, /unobserved \(no configured admission slot.*\| 0 \/ 0 \|/);
         assert.equal(probePeak, 0);
         return;
@@ -680,7 +702,7 @@ test('round-6 fault and sampling regressions', { ...fixtureOptions, concurrency:
       assert.ok(replacement && resumed);
       assert.ok(replacement.runner_unix_ms >= fault.injection.node_ready_ms);
       assert.ok(resumed.started_ms >= replacement.runner_unix_ms);
-      assert.equal(fault.generation_observed_unix_ms, replacement.unix_ms);
+      assert.ok(fault.generation_observed_unix_ms >= replacement.runner_unix_ms);
     }),
     t.test('one slow missing host sample leaves sandbox exposure open', async (t) => {
       const { report, events, samples, workloadId } =
@@ -735,6 +757,8 @@ test('round-8 runner regressions', { ...fixtureOptions, concurrency: 2, timeout:
       const collateral = events.find((event) => event.operation === 'survival' && event.role === 'ci' &&
         event.id !== fault.injection.victim && event.outcome === 'death');
       assert.ok(collateral, 'the host confirmed a second CI death');
+      assert.ok(events.some((event) => event.operation === 'survival' && event.id === fault.injection.victim &&
+        event.role === 'ci' && event.outcome === 'planned-loss'));
       assert.deepEqual(fault.unexpected_deaths, [collateral.id]);
       assert.equal(fault.checks.find((check) => check.name === 'surviving sentinels preserved').passed, true);
       assert.equal(fault.status, 'fail');

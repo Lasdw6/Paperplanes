@@ -5,6 +5,7 @@ import { appendFileSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSy
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { fileURLToPath } from 'node:url';
 import { gunzipSync } from 'node:zlib';
 import { archiveEvent, archiveHost, archiveInputs, archiveLogs, archiveReport, hookEvidence, verifyArchive } from './archive.mjs';
 import { leftovers } from './results.mjs';
@@ -17,9 +18,8 @@ function fixture(t) {
 
 test('canonical hook fingerprints distinguish public settings and ignore secret values and key order', (t) => {
   const dir = fixture(t);
-  const program = join(dir, 'hook');
+  const program = fileURLToPath(new URL('./hooks.py', import.meta.url));
   const config = join(dir, 'config.json');
-  writeFileSync(program, 'fixture executable');
   const fingerprint = (data) => {
     writeFileSync(config, JSON.stringify(data));
     return hookEvidence([program, 'spot', config]);
@@ -137,10 +137,9 @@ test('archive replay reconciles jail mounts using structured instance identity',
 
 test('window hook fingerprints bind the executed command and script identity', { skip: process.platform === 'win32' }, (t) => {
   const dir = fixture(t);
-  const executable = join(dir, 'hook');
+  const executable = fileURLToPath(new URL('./hooks.py', import.meta.url));
   const config = join(dir, 'hook.json');
   const script = join(dir, 'apply.sh');
-  writeFileSync(executable, 'fixture executable');
   writeFileSync(script, 'echo a');
   const fingerprint = (apply) => {
     writeFileSync(config, JSON.stringify({ apply, restore: ['/bin/true'] }));
@@ -175,4 +174,21 @@ test('release archive verification requires the manifest and both matching strea
   assert.equal(await verifyArchive(dir, report), false);
   rmSync(join(dir, 'host.jsonl.gz'));
   assert.equal(await verifyArchive(dir, report), false);
+});
+
+test('custom adapter config changes bind the exact file contents and opaque args are unverified', (t) => {
+  const dir = fixture(t);
+  const custom = join(dir, 'custom-hook');
+  const config = join(dir, 'config.json');
+  writeFileSync(custom, 'custom handler');
+  writeFileSync(config, JSON.stringify({ port: 1234, apply_command: '/bin/true' }));
+  const first = hookEvidence([custom, config]);
+  assert.equal(first.verified, true);
+  writeFileSync(config, JSON.stringify({ port: 1234, apply_command: '/bin/false' }));
+  const second = hookEvidence([custom, config]);
+  assert.equal(second.verified, true);
+  assert.notEqual(second.redacted_inputs_sha256, first.redacted_inputs_sha256);
+  assert.equal(hookEvidence([custom, 'window', config]).verified, false);
+  rmSync(config);
+  assert.equal(hookEvidence([custom, config]).verified, false);
 });

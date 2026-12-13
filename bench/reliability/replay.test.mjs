@@ -1,0 +1,280 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { archiveEvent, archiveHost, archiveLogs } from './archive.mjs';
+import { publicationChecks } from './publication.mjs';
+import { replaySoak } from './replay.mjs';
+import { scenarios } from './results.mjs';
+
+const duration = 24 * 3_600_000;
+const epoch = 1_760_000_000_000;
+const sha = (letter) => letter.repeat(64);
+const uuid = (n) => '00000000-0000-4000-8000-' + n.toString(16).padStart(12, '0');
+const marker = { marker_expected_sha256: sha('a'), marker_observed_sha256: sha('a') };
+const probeRole = 'recovery-probe';
+const run = uuid(1);
+const trial = { sandbox_id: uuid(2), outcome: 'ok', original_revision: 1, extended_revision: 2,
+  extension_acknowledged_ms: 10, original_expires_ms: 20, running_observed_ms: 30, extended_expires_ms: 40,
+  expired_observed_ms: 50, cleanup_acknowledged: true };
+const lease = { run_id: uuid(3), trials: 1, attempts: 1, success: 1, results: [trial] };
+const runtime = { version: 'v1.2.3', commit: 'a'.repeat(40), binary_sha256: sha('b'), artifact_sha256: sha('b'),
+  guest_image_sha256: sha('c') };
+const pilot = { version: 'v1.2.3', commit: 'b'.repeat(40), binary_sha256: sha('e'), artifact_sha256: sha('f') };
+const metadata = { runtime, pilot, evidence: { soak: 'https://example.test/soak', lease: 'https://example.test/lease' } };
+
+function fixture() {
+  let next = 100;
+  const bootChanges = [[0, uuid(5)]];
+  const serviceNames = ['paperplanes-server', 'paperplanes-node', 'pilot'];
+  const pids = Object.fromEntries(serviceNames.map((name, i) => [name, [[0, i + 1]]]));
+  const snapshots = new Map();
+  const lifetimes = [];
+  const events = [];
+  const plan = [];
+  const warmVm = { sandbox_id: uuid(10), instance_id: uuid(11), internal: true };
+  const active = [];
+  const mark = (at, row, duration_ms = 1) => events.push({
+    elapsed_ms: at, observed_elapsed_ms: at + duration_ms, started_ms: epoch + at, time_ms: epoch + at + duration_ms,
+    duration_ms, ...row,
+  });
+  const exec = (vm, at, extra = {}) => mark(at, { operation: 'exec', id: vm.id, role: vm.role,
+    phase: 'heartbeat', outcome: 'ok', status: 200, exit_code: 0, ...marker, ...extra });
+  const open = (role, at, attempt_id) => {
+    const vm = { id: uuid(++next), instance_id: uuid(++next), role, born: at + 1 };
+    lifetimes.push(vm);
+    mark(at, { operation: 'create', status: 201, outcome: 'ok', state: 'running', role, id: vm.id, attempt_id });
+    exec(vm, at + 2, { phase: 'fsync-marker', attempt_id });
+    return vm;
+  };
+  const close = (vm, at) => {
+    vm.end = at;
+    mark(at, { operation: 'delete', status: 204, outcome: 'ok', id: vm.id, role: vm.role });
+  };
+  const pause = (vm, at, paused) => mark(at, { operation: paused ? 'pause' : 'resume', status: 200,
+    outcome: 'ok', id: vm.id, role: vm.role, state: paused ? 'paused' : 'running' });
+  const probe = (at) => {
+    const attempt_id = uuid(++next);
+    const vm = open(probeRole, at + 1, attempt_id);
+    mark(at, { operation: 'recovery-probe', outcome: 'ok', role: vm.role, id: vm.id, attempt_id }, 5);
+    close(vm, at + 6);
+  };
+  const snapshot = (at, fault) => {
+    const reference = { sample_id: ++next, at, fault };
+    snapshots.set(at, reference);
+    return reference.sample_id;
+  };
+  const warm_sample_id = snapshot(-1);
+  mark(0, { operation: 'soak', outcome: 'start', time_ms: epoch, warm_sample_id,
+    runtime_sha256: runtime.binary_sha256, host_helper_sha256: sha('d'), pilot_sha256: pilot.binary_sha256 });
+  mark(100, { operation: 'clone-init', outcome: 'ok' });
+  const newLanes = (at) => {
+    for (const role of ['ci', 'ci', 'agent', 'agent', 'parked', 'parked']) {
+      const vm = open(role, at);
+      if (role === 'parked') pause(vm, at + 10, true);
+      active.push(vm);
+    }
+  };
+  newLanes(20);
+
+  for (const [offset, [name, spec]] of Object.entries(scenarios).entries()) {
+    const index = offset + 1;
+    const at = index * 200;
+    const t = at * 1000;
+    const injection = { applied: true, restored: true, active_from_ms: epoch + t + 1000,
+      active_to_ms: epoch + t + 10_000, nearly_full: true, enospc: true, read_only: true, sqlite_io_error: true,
+      control_plane_disconnected: true, control_plane_reconnected: true, pressure_observed: true, host_oom_kill_delta: 0,
+      observed_offset_ms: 120_000, restored_offset_ms: 0, response_status: 200, exit_code: 137, oom_kill_delta: 1,
+      heartbeat_ok: true, notice_observed: true, stock_installer: true, installed: true, before_version: 'v1.2.2',
+      after_version: 'v1.2.3', active_sandboxes: active.map(({ id }) => ({ id, state: 'running' })) };
+    plan.push({ at, hold: 10, name, index, ...(spec.hook && { hook_evidence: { verified: true } }) });
+    const before_sample_id = snapshot(t - 1000);
+    const cohort = active.map(({ id, instance_id, role }) => ({ id, role, instance_id, sha256: sha('a') }));
+    const agent = active.find((vm) => vm.role === 'agent');
+    mark(t, { operation: 'fault', outcome: 'start', name, fault: index });
+    mark(t + 100, { operation: 'fault', outcome: 'inject', name, fault: index, before_sample_id, cohort,
+      fleet: spec.losesFleet ? active.map((vm) => vm.id) : undefined,
+      ids: name === 'kill-vmm' ? [active[0].id] : undefined });
+    if (spec.service) {
+      const pid = pids[spec.service].at(-1)[1];
+      mark(t + 50, { operation: 'fault', outcome: 'generation-captured', name, fault: index, service: spec.service,
+        unix_ms: epoch + t + 50, pid });
+      pids[spec.service].push([t + 2000, pid + 100]);
+      const sample_id = snapshot(t + 3_000, index);
+      mark(t + 4000, { operation: 'fault', outcome: 'generation-observed', name, fault: index,
+        service: spec.service, sample_id, status: 200 });
+    }
+    if (name === 'reboot' || name === 'crash-host') {
+      const boot_id = uuid(++next);
+      bootChanges.push([t + 2_000, boot_id]);
+      injection.reset_scheduled_unix_ms = epoch + t + 1500;
+      mark(t + 5000, { operation: 'fault', outcome: 'platform-return', name, fault: index, boot_id,
+        unix_ms: epoch + t + 5000 });
+    }
+    if (name === 'crash-host') injection.disks = cohort.map(({ id, sha256 }) =>
+      ({ id, sha256, fsck_ok: true, before_runtime_start: true }));
+    if (spec.losesFleet) {
+      for (const vm of active) vm.end = t + 2000;
+      active.length = 0;
+    }
+    if (name === 'kill-vmm') {
+      const victim = active.shift();
+      injection.victim = victim.id;
+      injection.instance_id = victim.instance_id;
+      victim.end = t + 2000;
+    }
+    if (spec.losesFleet || name === 'kill-vmm') {
+      snapshot(t + 8000, index);
+      snapshot(t + 13_000, index);
+    }
+    if (spec.held || spec.pilot || spec.available) {
+      for (const vm of active.filter((vm) => vm.role === 'agent')) exec(vm, t + 2500);
+      if (spec.available) probe(t + 3000);
+    }
+    if (spec.storage || name === 'spot-notice') {
+      const disk = name === 'near-full-sandboxes' || name === 'full-sandboxes';
+      const spot = name === 'spot-notice';
+      mark(t + 3000, { operation: 'create', role: probeRole, outcome: disk || spot ? 'capacity' : 'failed',
+        status: disk || spot ? 409 : 503,
+        error: { code: disk || spot ? 'capacity_exceeded' : 'storage_unavailable',
+          details: { scope: 'host', resource: spot ? 'spot interruption' : 'disk' } } });
+      exec(agent, t + 3500);
+    }
+    if (name === 'runner-loss') {
+      mark(t + 3000, { operation: 'runner-transport', outcome: 'failed', error: 'fixture transport unavailable' });
+      injection.independent_probe = { status: 200, exit_code: 0, sandbox_id: agent.id, sha256: sha('a'),
+        started_ms: epoch + t + 2000, finished_ms: epoch + t + 4000 };
+    }
+    mark(t + 10_500, { operation: 'fault', outcome: 'injection-result', name, fault: index, injection });
+    for (const offset of [12_000, 13_000, 14_000]) probe(t + offset);
+    if (spec.preserve) for (const vm of active.filter((vm) => vm.role !== 'ci')) exec(vm, t + 15_000);
+    const initial_sample_id = snapshot(t + 50_000, index);
+    const confirmation_sample_id = snapshot(t + 56_000, index);
+    mark(t + 57_000, { operation: 'fault', outcome: 'audit-samples', name, fault: index, initial_sample_id, confirmation_sample_id });
+    mark(t + 58_000, { operation: 'fault', outcome: 'pass', name, fault: index });
+    if (spec.losesFleet) newLanes(t + 59_000);
+    if (name === 'kill-vmm') active.push(open('ci', t + 59_000));
+  }
+  for (let i = 0; i < 1050; i++) {
+    const at = 5_000_000 + i * 40;
+    const vm = open('ci', at);
+    exec(vm, at + 5, { phase: 'test' });
+    if (i === 0) {
+      mark(at + 7, { operation: 'upload', id: vm.id, role: vm.role, status: 204, outcome: 'ok' });
+      mark(at + 9, { operation: 'download', id: vm.id, role: vm.role, status: 200, outcome: 'ok' });
+    }
+    close(vm, at + 20);
+  }
+  const last = open('ci', duration - 10_000);
+  close(last, duration - 9000);
+  for (const vm of active) {
+    if (vm.role === 'parked') pause(vm, duration - 3500, false);
+    close(vm, duration - 3000);
+  }
+  for (let at = 0; at < duration; at += 25_000) if (!snapshots.has(at)) snapshot(at);
+  const final_sample_id = snapshot(duration + 5000);
+  mark(duration + 6000, { operation: 'soak', outcome: 'finish', measured_ms: duration, final_sample_id,
+    run_failed: false, run_incomplete: false, terminal: false });
+
+  const host = [...snapshots.values()].sort((a, b) => a.at - b.at).map(({ at, fault, sample_id }) => {
+    const running = lifetimes.filter((vm) => vm.born <= at && (vm.end ?? Infinity) > at);
+    const instances = [warmVm, ...running.map((vm) => ({ sandbox_id: vm.id, instance_id: vm.instance_id, internal: false }))];
+    const sqlite = { quick_check: ['ok'], active: Object.fromEntries(running.map((vm) => [vm.id, {
+      created_at_ms: epoch + vm.born, ready: true, labels: { 'bench.reliability.run': run, 'bench.reliability.role': vm.role },
+    }])) };
+    return archiveHost({ elapsed_ms: at < 0 ? null : at, observed_elapsed_ms: at < 0 ? null : at + 1,
+      sample_id, fault, services: Object.fromEntries(serviceNames.map((name) => [name, {
+        pid: pids[name].findLast(([from]) => from <= at)?.[1] ?? 1, ready: true,
+      }])), runner_unix_ms: epoch + at + 1, unix_ms: epoch + at, diagnostic_monotonic_ms: at,
+      boot_id: bootChanges.findLast(([from]) => from <= at)?.[1] ?? uuid(5), sqlite,
+      node_diagnostics: { instances, launch_credits: { available_mib: 10, capacity_mib: 10, granted_mib: 0, refill_mib_per_second: 0 } },
+      cgroups: Object.fromEntries(instances.map((vm) => [vm.instance_id, [{ pid: 1 }]])),
+      jails: {}, mounts: [], netns: [], host_veths: [], state_mount: { uuid: uuid(6), writable: true, fstype: 'ext4' },
+    });
+  });
+  return { host, events: events.sort((a, b) => a.observed_elapsed_ms - b.observed_elapsed_ms).map(archiveEvent), manifest: {
+    evidence_format: 2, replay_version: 1, run_id: run, provenance: 'clean', host_helper_sha256: sha('d'),
+    harness: { revision: 'a'.repeat(40), provenance: 'clean' }, clone_hook_evidence: { verified: true },
+    options: { release: true, seconds: duration / 1000 }, fault_plan: plan,
+  } };
+}
+
+function claims(result, bundle) {
+  return { run_id: run, evidence_format: 2, revision: bundle.manifest.harness.revision, provenance: 'clean',
+    hooks_verified: true, host: { services: { 'paperplanes-server': { sha256: runtime.binary_sha256 } }, helper_sha256: sha('d') },
+    started_unix_ms: epoch, duration_ms: duration, measured_ms: duration, slis: result.slis,
+    faults: result.faults, gate: result.gate, final_leaks: result.finalLeaks,
+    final_checkpoint: result.final, steady_all_roles_ms: result.proof.roleOverlapMs,
+  };
+}
+
+const bundle = fixture();
+const positive = replaySoak(bundle);
+const report = claims(positive, bundle);
+
+test('a complete release bundle replays all fault outcomes and the steady gate', () => {
+  assert.equal(positive.gate.status, 'pass', JSON.stringify(positive.gate));
+  assert.ok(positive.faults.every(({ status }) => status === 'pass'));
+  assert.deepEqual(Object.values(publicationChecks(positive, report, lease, metadata)), [true, true, true, true]);
+});
+
+for (const [name, strip] of Object.entries({
+  archive: (value) => { delete value.replayed.duration; },
+  replay: (value) => { value.report.slis.steady.exec.success--; },
+  leases: (value) => { delete value.lease.results[0].running_observed_ms; },
+  artifacts: (value) => { value.metadata.pilot.binary_sha256 = sha('0'); },
+})) {
+  test('publication PASS requires ' + name, () => {
+    const value = { replayed: structuredClone(positive), report: structuredClone(report), lease: structuredClone(lease), metadata: structuredClone(metadata) };
+    strip(value);
+    const checks = publicationChecks(value.replayed, value.report, value.lease, value.metadata);
+    assert.equal(checks[name], false);
+    assert.ok(!Object.values(checks).every(Boolean));
+  });
+}
+
+test('replay rejects an empty or mismatched schedule, truncated observations, and orphan mounts', () => {
+  const noPlan = { ...bundle, manifest: { ...bundle.manifest, fault_plan: [] } };
+  assert.equal(replaySoak(noPlan).gate, undefined);
+  const badSchedule = structuredClone(bundle.manifest);
+  badSchedule.fault_plan[0].name = 'upgrade';
+  assert.equal(replaySoak({ ...bundle, manifest: badSchedule }).gate, undefined);
+  assert.equal(replaySoak({ ...bundle, events: [] }).gate, undefined);
+  assert.equal(replaySoak({ ...bundle, host: [] }).gate, undefined);
+  assert.equal(replaySoak({ ...bundle, host: bundle.host.filter((row) => row.elapsed_ms < duration / 2) }).gate, undefined);
+  const host = bundle.host.slice();
+  host[host.length - 1] = { ...host.at(-1), mounts: [{ pid: 1, instance_id: uuid(42) }] };
+  const orphan = replaySoak({ ...bundle, host });
+  assert.equal(orphan.gate.status, 'flagged');
+  assert.deepEqual(orphan.finalLeaks, ['untracked mounts ' + uuid(42)]);
+});
+
+test('publisher accepts verified streams and rejects matching empty gzip claims with an orphan mount', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'paperplanes-publisher-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  for (const [name, value] of [['meta.json', metadata], ['lease.json', lease]]) {
+    writeFileSync(join(dir, name), JSON.stringify(value));
+  }
+  const publish = async (input, observations, samples, destination, label) => {
+    writeFileSync(join(dir, 'run-inputs.json'), JSON.stringify(input));
+    for (const [name, data] of [['events', observations], ['host', samples]]) {
+      writeFileSync(join(dir, name + '.jsonl'), data.map((row) => JSON.stringify(row) + '\n').join(''));
+    }
+    const summary = { ...destination, raw_evidence: await archiveLogs(dir) };
+    writeFileSync(join(dir, 'soak.json'), JSON.stringify(summary));
+    const script = fileURLToPath(new URL('./report.mjs', import.meta.url));
+    execFileSync(process.execPath, [script, '--version', runtime.version, '--metadata', join(dir, 'meta.json'),
+      '--soak', join(dir, 'soak.json'), '--lease', join(dir, 'lease.json'), '--output-dir', join(dir, label)]);
+    return readFileSync(join(dir, label, runtime.version + '.md'), 'utf8');
+  };
+  assert.match(await publish(bundle.manifest, bundle.events, bundle.host, report, 'positive'), /Release evidence \*\*accepted\*\*/);
+  const forged = { ...report, final_checkpoint: {
+    ...report.final_checkpoint, mounts: [{ pid: 1, instance_id: uuid(42) }],
+  } };
+  const output = await publish({ ...bundle.manifest, fault_plan: [] }, [], [], forged, 'forged');
+  assert.match(output, /Release evidence \*\*pending\*\*/);
+  assert.doesNotMatch(output, /Release evidence \*\*accepted\*\*/);
+});

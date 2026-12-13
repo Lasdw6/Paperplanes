@@ -65,7 +65,7 @@ export function replacementGeneration(samples, service, oldPid, dispatch) {
 
 export function faultSandboxes(live, faultName) {
   return [...live.values()].filter((vm) => vm.role !== recoveryProbeRole && vm.durable && !retiringSandbox(vm) &&
-    (faultName !== 'crash-host' || (vm.role !== 'ci' && vm.instance)) &&
+    (faultName !== 'crash-host' || vm.instance) &&
     (faultName !== 'kill-vmm' || !vm.death));
 }
 
@@ -88,9 +88,12 @@ export function execOutcome(status, data, expectedTimeout, customerDeadline = ex
 }
 
 const rate = (n, d) => d ? n / d : null;
+export const execPhases = new Set(['fsync-marker', 'heartbeat', 'fixture', 'install', 'test', 'cpu', 'customer-timeout']);
+
 export function verifiedExec(event, format) {
-  if (event.outcome === 'timeout') return event.phase === 'customer-timeout' && event.status === 200 && event.exit_code === 124;
-  if (event.outcome !== 'ok') return false;
+  if (event.operation !== 'exec' || !execPhases.has(event.phase) || event.status !== 200) return false;
+  if (event.phase === 'customer-timeout') return event.outcome === 'timeout' && event.exit_code === 124;
+  if (event.outcome !== 'ok' || event.exit_code !== 0) return false;
   return !['fsync-marker', 'heartbeat'].includes(event.phase) ||
     (format === evidenceFormat && verifiedMarker(event));
 }
@@ -112,33 +115,32 @@ export function offlineSli(events, sentinels, format) {
   const attempts = events.filter((event) => sentinels.has(event.id) &&
     ['exec', 'upload', 'download'].includes(event.operation));
   const verified = (event) => format === evidenceFormat &&
-    (event.operation === 'exec' ? verifiedExec(event, format) : event.outcome === 'ok');
+    (event.operation === 'exec' ? verifiedExec(event, format) :
+      event.outcome === 'ok' && event.status === (event.operation === 'upload' ? 204 : 200));
   const good = attempts.filter(verified);
-  const passing = new Set(good.filter((e) => e.phase === 'heartbeat').map((e) => e.id));
+  const passing = new Set(good.filter((e) => e.operation === 'exec' && e.phase === 'heartbeat').map((e) => e.id));
   return { ...outcomes(attempts.length, good.length),
     sentinels: sentinels.size, verified_sentinels: passing.size };
 }
 
 export function storageAdmissions(scenario, attempts, apiOffline = false) {
   // A full state volume can still reuse allocated SQLite/WAL pages.
-  const committed = attempts.filter((event) => event.outcome === 'ok').length;
+  const committed = attempts.filter((event) => event.outcome === 'ok' && event.status === 201 && event.state === 'running').length;
   const sqliteFault = scenario === 'sqlite-fsync' || scenario === 'sqlite-read-only';
-  const rejected = attempts.filter((event) => {
-    const gated = event.status === 503 && event.error?.code === 'storage_unavailable';
-    if (sqliteFault) return gated || (apiOffline && !event.status && event.outcome === 'failed');
-    return gated || event.status === 500 ||
-      (['full-sandboxes', 'near-full-sandboxes'].includes(scenario) && event.outcome === 'capacity');
-  }).length;
   const sandboxFault = scenario === 'near-full-sandboxes' || scenario === 'full-sandboxes';
-  const diskRejected = attempts.some((event) => event.outcome === 'capacity' &&
-    event.error?.details?.scope === 'host' && event.error.details.resource === 'disk');
-  const ok = sandboxFault
-    ? diskRejected && attempts.every((event) => event.outcome === 'capacity')
-    : sqliteFault
-    ? attempts.length > 0 && rejected === attempts.length
-    : scenario === 'full-state'
-    ? attempts.length > 0 && committed + rejected === attempts.length
-    : rejected > 0;
+  const capacity = (event) => event.outcome === 'capacity' && event.status === 409 && event.error?.code === 'capacity_exceeded';
+  const rejected = attempts.filter((event) => {
+    if (sandboxFault) return capacity(event);
+    if (event.outcome !== 'failed') return false;
+    const gated = event.status === 503 && event.error?.code === 'storage_unavailable';
+    return sqliteFault ? gated || (apiOffline && !event.status) : gated || event.status === 500;
+  }).length;
+  const diskRejected = attempts.some((event) => capacity(event) &&
+    event.error.details?.scope === 'host' && event.error.details.resource === 'disk');
+  const ok = sandboxFault ? diskRejected && rejected === attempts.length :
+    sqliteFault ? attempts.length > 0 && rejected === attempts.length :
+    scenario === 'full-state' ? attempts.length > 0 && committed + rejected === attempts.length :
+    rejected > 0;
   return { ok, attempts: attempts.length, committed, rejected };
 }
 
@@ -324,6 +326,8 @@ const count = (value) => Number.isSafeInteger(value) && value >= 0;
 const isRate = (value) => nonnegative(value) && value <= 1;
 const sha256 = (value) => typeof value === 'string' && /^[0-9a-f]{64}$/.test(value);
 const validPid = (value) => Number.isSafeInteger(value) && value > 0;
+const sameIds = (expected, actual) => Array.isArray(expected) && Array.isArray(actual) && expected.length > 0 &&
+  expected.length === actual.length && new Set(actual).size === actual.length && expected.every((id) => actual.includes(id));
 
 function scenarioEvidence(fault, spec, checks, format) {
   const { name, injection } = fault;
@@ -331,8 +335,8 @@ function scenarioEvidence(fault, spec, checks, format) {
   if (spec.losesFleet) {
     const fleet = fault.fleet_before_injection;
     const observed = checks.get('pre-fault sandbox VMMs gone');
-    if (!Array.isArray(fleet) || !fleet.length || !Array.isArray(observed) || !observed.length ||
-        !observed.every((vm) => fleet.includes(vm.sandbox_id) && vm.present === false) ||
+    if (!Array.isArray(observed) || !sameIds(fleet, observed.map((vm) => vm.sandbox_id)) ||
+        !observed.every((vm) => vm.present === false) ||
         !checks.get('warm pool repopulated')) return false;
   }
   if (spec.storage) {
@@ -356,7 +360,8 @@ function scenarioEvidence(fault, spec, checks, format) {
   }
   if (name === 'crash-host') {
     const markers = checks.get('offline disk integrity before node cleanup');
-    if (!Array.isArray(markers) || !markers.length || !Array.isArray(injection.disks) ||
+    if (!Array.isArray(markers) || !sameIds([...new Set(fault.before)], markers.map((marker) => marker.id)) ||
+        !Array.isArray(injection.disks) || !sameIds(markers.map((marker) => marker.id), injection.disks.map((disk) => disk.id)) ||
         !markers.every((marker) => sha256(marker.sha256) && injection.disks.some((disk) => disk.id === marker.id &&
           disk.fsck_ok === true && disk.before_runtime_start === true && disk.sha256 === marker.sha256))) return false;
   }
@@ -384,13 +389,16 @@ function scenarioEvidence(fault, spec, checks, format) {
       row.error?.details?.resource === 'spot interruption');
   }
   if (name === 'upgrade') return injection.installed === true && injection.stock_installer === true &&
-    Boolean(injection.before_version && injection.after_version && injection.before_version !== injection.after_version);
+    Boolean(injection.before_version && injection.after_version && injection.before_version !== injection.after_version) &&
+    Array.isArray(injection.active_sandboxes) && injection.active_sandboxes.some((vm) =>
+      vm.state === 'running' && typeof vm.id === 'string' && vm.id.length > 0);
   return true;
 }
 
 export function scoreFault(fault, format) {
   if (fault.status === 'interrupted') return 'interrupted';
-  if (fault.status === 'fail' || (Array.isArray(fault.checks) && fault.checks.some((check) => check?.passed === false)) ||
+  if (fault.status === 'fail' || (Array.isArray(fault.checks) && fault.checks.some((check) => check?.passed === false &&
+      (check.name !== 'three fresh create and exec round trips' || fault.recovery?.status !== 'unobserved'))) ||
       fault.resource_audit?.leaks?.length || fault.leaks?.length || fault.unexpected_deaths?.length) return 'fail';
   const spec = Object.hasOwn(scenarios, fault.name) && scenarios[fault.name];
   if (format !== evidenceFormat || !spec || fault.status === 'incomplete' || !Array.isArray(fault.checks) ||
@@ -447,7 +455,10 @@ export function scoreFault(fault, format) {
         before.elapsed_ms !== g.before_elapsed_ms || !nonnegative(before.unix_ms) || g.service !== spec.service || !validPid(g.old_pid) || !validPid(g.new_pid) ||
         g.old_pid === g.new_pid || g.ready !== true || g.before_elapsed_ms > fault.elapsed_start_ms ||
         !nonnegative(g.before_elapsed_ms) || !nonnegative(g.after_elapsed_ms) ||
-        g.after_elapsed_ms < fault.elapsed_start_ms || g.after_elapsed_ms > fault.recovery.completed_elapsed_ms) {
+        g.after_elapsed_ms < fault.elapsed_start_ms || !nonnegative(g.observed_elapsed_ms) ||
+        g.observed_elapsed_ms < g.after_elapsed_ms || g.observed_elapsed_ms > fault.recovery.completed_elapsed_ms ||
+        !nonnegative(g.observed_unix_ms) || recoveryProof.eligible_from_ms < g.observed_unix_ms ||
+        recoveryProof.events.some((row) => !nonnegative(row.elapsed_ms) || row.elapsed_ms < g.observed_elapsed_ms)) {
       return 'incomplete';
     }
   }
@@ -540,7 +551,7 @@ function verifiedRoundTrip(event, events, { eligibleFrom = -Infinity, until = In
   const [create] = creates;
   const [exec] = execs;
   return create.outcome === 'ok' && create.status === 201 && create.state === 'running' &&
-    exec.outcome === 'ok' && exec.status === 200 && exec.exit_code === 0 && verifiedMarker(exec) &&
+    verifiedExec(exec, format) &&
     create.started_ms >= probeAt && create.started_ms <= create.time_ms && create.time_ms <= exec.started_ms &&
     exec.started_ms <= exec.time_ms && exec.time_ms <= probeComplete;
 }

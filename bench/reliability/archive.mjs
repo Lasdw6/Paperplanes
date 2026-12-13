@@ -3,10 +3,12 @@ import { createHash } from 'node:crypto';
 import { createReadStream, createWriteStream, lstatSync, readFileSync, readlinkSync, realpathSync, renameSync, writeFileSync } from 'node:fs';
 import { isAbsolute, join } from 'node:path';
 import { pipeline } from 'node:stream/promises';
+import { compose, Transform } from 'node:stream';
+import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
-import { createGzip } from 'node:zlib';
-import { requiredFaultChecks, scenarios } from './results.mjs';
+import { createGunzip, createGzip } from 'node:zlib';
+import { execPhases, requiredFaultChecks, scenarios } from './results.mjs';
 
 const git = promisify(execFile);
 const cwd = fileURLToPath(new URL('../../', import.meta.url));
@@ -49,12 +51,12 @@ const schema = (definition) => (value) => {
 };
 
 const scenario = oneOf(new Set(Object.keys(scenarios)));
-const operation = oneOf(words('create exec pause resume upload download delete survival host-interruption host-sample recovery-probe runner-transport fault'));
+const operation = oneOf(words('create exec pause resume upload download delete survival host-interruption host-sample recovery-probe runner-transport fault soak clone-init'));
 const role = oneOf(words('ci agent parked pairing recovery-probe'));
 const service = oneOf(words('paperplanes-node paperplanes-server pilot'));
 const scope = oneOf(words('host tenant node account global missing runtime'));
-const outcome = oneOf(words('start inject generation-captured ok failed retry-failed retried absent capacity timeout retired planned-loss death reconciled replayed pass fail incomplete interrupted'));
-const phase = oneOf(words('probe-cleanup probe-reconcile fsync-marker heartbeat fixture install test customer-timeout cpu'));
+const outcome = oneOf(words('start inject injection-result platform-return generation-captured generation-observed audit-samples finish ok failed retry-failed retried absent capacity timeout retired planned-loss death reconciled replayed pass fail incomplete interrupted'));
+const phase = oneOf(new Set([...execPhases, 'probe-cleanup', 'probe-reconcile']));
 const status = oneOf(words('pass fail incomplete interrupted flagged not-run complete recovered did-not-recover unobserved'));
 const cause = oneOf(words('reboot crash-host backstop-termination spot-reclaim host-terminated host-stopped'));
 const provenance = oneOf(words('clean dirty unavailable'));
@@ -88,9 +90,9 @@ const apiError = schema({
   details: schema({ scope, resource: resources }),
 });
 const error = (value) => object(value) ? apiError(value) : fingerprint(value);
-export const archiveEvent = schema({
+const apiEvent = schema({
   ...fields('evidence_format time_ms elapsed_ms duration_ms started_ms fault status exit_code elapsed_start_ms elapsed_end_ms ' +
-    'started_unix_ms recovered_unix_ms observed_unix_ms last_host_sample_unix_ms pid unix_ms'),
+    'started_unix_ms recovered_unix_ms observed_unix_ms last_host_sample_unix_ms pid unix_ms observed_elapsed_ms'),
   ...fields('id key attempt_id old_boot_id new_boot_id', id), terminal: bool, operation, role,
   name: scenario, phase, cause, service, state: oneOf(words('paused running')), outcome: (value) => outcome(value) ?? cause(value),
   notice_status: oneOf(words('observed not-observed unknown')),
@@ -124,7 +126,7 @@ const mount = (value) => Array.isArray(value) ? mountRow({
 const numeric = (value) => typeof value === 'string' && /^\s*\d{1,12}\s*$/.test(value) ? Number(value) : finite(value);
 const pressure = schema(fields('some full'));
 const hostRow = schema({
-  ...fields('runner_unix_ms unix_ms elapsed_ms fault diagnostic_monotonic_ms audit_started_ms'), boot_id: id,
+  ...fields('sample_id observed_elapsed_ms runner_unix_ms unix_ms elapsed_ms fault diagnostic_monotonic_ms audit_started_ms'), boot_id: id,
   ...fields('mock_victim slow_missing', id), checked: bool,
   services: map(service, processSample), jails: map(id, jail), cgroups: map(id, array(processSample)),
   sqlite, node_diagnostics: node, mounts: array(mount), host_veths: array(networkName), netns: array(networkName),
@@ -148,7 +150,7 @@ export function archiveHost(sample) {
 }
 
 const metadata = schema({ host: fingerprint, kernel: fingerprint, profile: fingerprint, mount: fingerprint,
-  helper_sha256: hash, services: map(service, serviceMetadata) });
+  helper_sha256: hash, pilot_sha256: hash, services: map(service, serviceMetadata) });
 
 const offline = schema(fields('attempts success failed success_rate sentinels verified_sentinels'));
 const probeSummary = schema({ ...fields('create_attempts capacity_rejections verified_round_trips'),
@@ -157,7 +159,7 @@ const resourceAudit = schema({ status, reason, leaks: array(finding), possible_l
   unattributed_network: array(schema({ kind: oneOf(words('netns veth')), name: networkName })) });
 const recovery = schema({ status, reason, ...fields('round_trip_ms completed_elapsed_ms'),
   proof: schema({ ...fields('origin eligible_from_ms until'), events: array(archiveEvent) }) });
-const generation = schema({ ...fields('old_pid new_pid before_elapsed_ms after_elapsed_ms'), service, ready: bool });
+const generation = schema({ ...fields('old_pid new_pid before_elapsed_ms after_elapsed_ms observed_elapsed_ms observed_unix_ms'), service, ready: bool });
 const disks = array(schema({ id, ...fields('before_runtime_start fsck_ok', bool),
   ...fields('journal_replay_exit fsck_exit'), sha256: hash, error: fingerprint }));
 const injection = schema({
@@ -173,6 +175,22 @@ const injection = schema({
   service, disks, dispatched: array(id), active_sandboxes: array(schema({ id, state: oneOf(words('running paused')) })),
   independent_probe: schema({ ...fields('status exit_code started_ms finished_ms'), sandbox_id: id, sha256: hash, route: fingerprint }),
 });
+const cohortEntry = schema({ id, instance_id: id, role, sha256: hash });
+const observationEvent = schema({
+  ...fields('time_ms elapsed_ms observed_elapsed_ms fault sample_id warm_sample_id final_sample_id initial_sample_id ' +
+    'confirmation_sample_id before_sample_id measured_ms pid unix_ms status'),
+  ...fields('run_failed run_incomplete terminal', bool),
+  operation, outcome, name: scenario, service, boot_id: id, injection,
+  cohort: array(cohortEntry), ...fields('fleet ids', array(id)),
+  runtime_sha256: hash, pilot_sha256: hash, host_helper_sha256: hash,
+});
+
+export function archiveEvent(row) {
+  const observation = ['soak', 'clone-init'].includes(row.operation) ||
+    row.operation === 'fault' && ['inject', 'injection-result', 'platform-return', 'generation-observed', 'audit-samples'].includes(row.outcome);
+  return observation ? observationEvent(row) : apiEvent(row);
+}
+
 const auditCheck = (value) => Array.isArray(value) ? array(finding)(value) : resourceAudit(value);
 const checkSchemas = {
   'service process replaced': generation, 'three fresh create and exec round trips': recovery,
@@ -249,7 +267,7 @@ export const archiveReport = schema({
 });
 
 const hookManifest = schema({ ...fields('executable_sha256 redacted_inputs_sha256', hash), input_count: finite, verified: bool });
-const manifest = schema({ run_id: id, evidence_format: finite, host_helper_sha256: hash,
+const manifest = schema({ run_id: id, evidence_format: finite, replay_version: finite, host_helper_sha256: hash,
   clone_hook_evidence: hookManifest,
   options: schema({ ...fields('seconds fraction probe-interval-ms clone-at', numeric), release: bool, local: bool }),
   density: schema({ host: metadata, knee, hold_ms: finite, tier: oneOf(words('agent')), completed_at: fingerprint }),
@@ -335,26 +353,30 @@ function adapterSettings(mode, config) {
   return { settings, commands, files, verified };
 }
 
+const stockAdapterHash = sha256(readFileSync(new URL('./hooks.py', import.meta.url)));
+
 export function hookEvidence([executable, ...args]) {
-  const program = fileIdentity(executable, 32 * 1024 * 1024);
+  const maxConfigBytes = 1024 * 1024;
+  const program = fileIdentity(executable, 32 * maxConfigBytes);
   const mode = args.at(-2);
   const configPath = args.at(-1);
-  const scripts = modes.has(mode) ? args.slice(0, -2) : args;
-  const scriptIds = scripts.map((arg) => typeof arg === 'string' && /\.(?:mjs|js|py|sh)$/.test(arg)
-    ? fileIdentity(arg, 1024 * 1024) ?? null : null);
+  const stockScript = args.length === 3 ? fileIdentity(args[0], maxConfigBytes) : undefined;
+  const stock = modes.has(mode) && ((args.length === 2 && program?.content_sha256 === stockAdapterHash) ||
+    stockScript?.content_sha256 === stockAdapterHash);
+  const inputs = (stock ? args.slice(0, -2) : args).map((arg) => fileIdentity(arg, maxConfigBytes) ?? null);
   let adapter;
-  if (modes.has(mode) && typeof configPath === 'string') {
-    const contents = readInputFile(configPath, 1024 * 1024);
+  if (stock && typeof configPath === 'string' && isAbsolute(configPath)) {
     try {
+      const contents = readInputFile(configPath, maxConfigBytes);
       adapter = adapterSettings(mode, contents && JSON.parse(contents));
     } catch {
       adapter = { verified: false };
     }
   }
-  const verified = Boolean(program && scriptIds.every(Boolean) && (!modes.has(mode) || adapter?.verified === true));
+  const verified = Boolean(program && inputs.every(Boolean) && (!stock || adapter?.verified === true));
   return { executable_sha256: program?.content_sha256 ?? null, verified,
-    redacted_inputs_sha256: sha256(JSON.stringify({ program, mode: modes.has(mode) ? mode : undefined,
-      scriptIds, adapter })), input_count: args.length };
+    redacted_inputs_sha256: sha256(JSON.stringify({ program, mode: stock ? mode : undefined,
+      inputs, adapter })), input_count: args.length };
 }
 
 async function contentDigest(path) {
@@ -401,23 +423,43 @@ async function fileDigest(path) {
   return hash.digest('hex');
 }
 
-export async function verifyArchive(directory, report) {
-  const evidence = report.raw_evidence;
-  if (!evidence) return false;
-  try {
-    const matches = await Promise.all(Object.entries(archiveNames).map(async ([kind, name]) =>
-      evidence[kind] === name && hash(evidence[kind + '_sha256']) !== undefined &&
-      evidence[kind + '_sha256'] === await fileDigest(join(directory, name))));
-    if (!matches.every(Boolean)) return false;
-    const manifest = JSON.parse(readFileSync(join(directory, archiveNames.inputs), 'utf8'));
-    return manifest.run_id === report.run_id && manifest.evidence_format === report.evidence_format &&
-      manifest.provenance === 'clean' && manifest.harness?.provenance === 'clean' &&
-      manifest.harness.revision === report.revision && manifest.host_helper_sha256 === report.host?.helper_sha256 &&
-      manifest.clone_hook_evidence?.verified === true && Array.isArray(manifest.fault_plan) &&
-      manifest.fault_plan.every((fault) => !fault.hook_evidence || fault.hook_evidence.verified === true);
-  } catch {
-    return false;
+async function archiveRows(path, expected) {
+  const checksum = createHash('sha256');
+  const tap = new Transform({
+    transform(chunk, _encoding, done) { checksum.update(chunk); done(null, chunk); },
+  });
+  const input = compose(createReadStream(path), tap, createGunzip());
+  const rows = [];
+  for await (const line of createInterface({ input, crlfDelay: Infinity })) {
+    rows.push(JSON.parse(line));
   }
+  if (checksum.digest('hex') !== expected) throw new Error('Observation stream digest mismatch');
+  return rows;
+}
+
+export async function readVerifiedArchive(directory, report) {
+  const evidence = report.raw_evidence;
+  if (!evidence || !Object.entries(archiveNames).every(([kind, name]) =>
+    evidence[kind] === name && hash(evidence[kind + '_sha256']) !== undefined)) return;
+  try {
+    const input = readFileSync(join(directory, archiveNames.inputs));
+    if (sha256(input) !== evidence.inputs_sha256) return;
+    const manifest = JSON.parse(input);
+    if (manifest.run_id !== report.run_id || manifest.evidence_format !== report.evidence_format ||
+        manifest.provenance !== 'clean' || manifest.harness?.provenance !== 'clean' ||
+        manifest.harness.revision !== report.revision || manifest.host_helper_sha256 !== report.host?.helper_sha256 ||
+        manifest.clone_hook_evidence?.verified !== true || !Array.isArray(manifest.fault_plan) ||
+        !manifest.fault_plan.every((fault) => !fault.hook_evidence || fault.hook_evidence.verified === true)) return;
+    const [events, host] = await Promise.all(['events', 'host'].map((kind) =>
+      archiveRows(join(directory, archiveNames[kind]), evidence[kind + '_sha256'])));
+    return { manifest, events, host };
+  } catch {
+    return;
+  }
+}
+
+export async function verifyArchive(directory, report) {
+  return Boolean(await readVerifiedArchive(directory, report));
 }
 
 export async function archiveLogs(out) {

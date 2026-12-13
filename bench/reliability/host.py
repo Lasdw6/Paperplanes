@@ -3,7 +3,7 @@
 import argparse
 from contextlib import closing
 import errno
-from hashlib import sha256
+from hashlib import file_digest, sha256
 from http.client import HTTPConnection
 import json
 import mmap
@@ -599,8 +599,16 @@ def main():
             result = arm_crash(args.run_id) if args.action == "crash-arm" else restore_crash(args.run_id)
     elif args.action == "metadata":
         storage = storage_path()
+        try:
+            pilot_pid = service_pid("pilot.service")
+        except subprocess.SubprocessError:
+            pilot_pid = 0
+        pilot_digest = None
+        if pilot_pid:
+            with Path(f"/proc/{pilot_pid}/exe").open("rb") as binary:
+                pilot_digest = file_digest(binary, "sha256").hexdigest()
         result = {"host": command("hostname"), "kernel": command("uname", "-r"),
-                  "helper_sha256": sha256(Path(__file__).read_bytes()).hexdigest(),
+                  "helper_sha256": sha256(Path(__file__).read_bytes()).hexdigest(), "pilot_sha256": pilot_digest,
                   "services": {name: config_for(name) for name in SERVICES},
                   "profile": json.loads(PROFILE.read_text()),
                   "mount": command("findmnt", "-n", "-o", "SOURCE,FSTYPE,OPTIONS", "-T", str(storage))}
