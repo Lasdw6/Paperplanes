@@ -22,7 +22,7 @@ export const scenarios = {
   'clock-skew': { max_ms: 30_000, preserve: true, held: true },
   'runner-loss': { max_ms: 30_000, preserve: true, hook: true },
   'spot-notice': { max_ms: 30_000, preserve: true, held: true, hook: true },
-  upgrade: { max_ms: 180_000, hook: true },
+  upgrade: { max_ms: 180_000, hook: true, preserve: true },
 };
 
 export function retiringSandbox(vm) {
@@ -303,7 +303,7 @@ const specificFaultChecks = {
   'clock-skew': ['host skew was observed and the clock restored'],
   'runner-loss': ['runner lost transport during partition', 'independent data-plane probe remained available'],
   'spot-notice': ['consumer observed the interruption notice', 'new creates receive the Spot drain reason'],
-  upgrade: ['next version installed under load'],
+  upgrade: ['next version installed under load', 'injected upgrade rolled back with original VMs'],
 };
 
 export function requiredFaultChecks(name) {
@@ -388,10 +388,28 @@ function scenarioEvidence(fault, spec, checks, format) {
       row.operation === 'create' && during(row) && row.outcome === 'capacity' &&
       row.error?.details?.resource === 'spot interruption');
   }
-  if (name === 'upgrade') return injection.installed === true && injection.stock_installer === true &&
-    Boolean(injection.before_version && injection.after_version && injection.before_version !== injection.after_version) &&
-    Array.isArray(injection.active_sandboxes) && injection.active_sandboxes.some((vm) =>
-      vm.state === 'running' && typeof vm.id === 'string' && vm.id.length > 0);
+  if (name === 'upgrade') {
+    const { rollback, forward, instances_before, instances_after, active_sandboxes } = injection;
+    if (!Array.isArray(active_sandboxes)) return false;
+    const ids = active_sandboxes.map((vm) => vm?.id);
+    return injection.installed === true && injection.stock_installer === true &&
+      injection.rollback_verified === true && rollback?.injected === true && rollback.exit_code === 2 &&
+      forward?.exit_code === 0 && injection.before_version !== injection.after_version &&
+      injection.after_version === injection.candidate_version &&
+      sha256(injection.before_sha256) && sha256(injection.candidate_sha256) &&
+      injection.before_sha256 !== injection.candidate_sha256 &&
+      rollback.restored_sha256 === injection.before_sha256 && rollback.restored_version === injection.before_version &&
+      injection.after_sha256 === injection.candidate_sha256 &&
+      sameIds(ids, Object.keys(instances_before ?? {})) &&
+      sameIds(ids, Object.keys(instances_after ?? {})) && sameIds(ids, Object.keys(rollback.instances ?? {})) &&
+      active_sandboxes.some((vm) => vm?.state === 'running') &&
+      ids.every((id) => {
+        const prior = instances_before[id];
+        return typeof prior?.instance_id === 'string' && validPid(prior.pid) && validPid(prior.start_ticks) &&
+          [instances_after[id], rollback.instances[id]].every((vm) => vm?.instance_id === prior.instance_id &&
+            vm.pid === prior.pid && vm.start_ticks === prior.start_ticks);
+      });
+  }
   return true;
 }
 
@@ -524,6 +542,8 @@ export function releaseGate(sli, faults, leaks, durationMs, release, provenance,
   if (Array.isArray(leaks) && leaks.length) failed.push('final resource leaks');
   for (const name of Object.keys(scenarios)) {
     const runs = faults.filter((fault) => fault.name === name).map((fault) => scoreFault(fault, proof.format));
+    // Releases without a compatible predecessor use the documented drain procedure.
+    if (name === 'upgrade' && runs.length === 0) continue;
     if (runs.includes('fail')) failed.push(name);
     if (!runs.includes('pass') && !(
       ['sqlite-fsync', 'sqlite-read-only'].includes(name) && faults.some((fault) =>

@@ -7,6 +7,12 @@
 5. Store the soak, lease, fault, and host evidence where reviewers can access it. Link failures to issues with the relevant run ID, expected and observed behavior, and a reproduction. Keep the first run alongside any repeats. Record any owner decision on a release with a flagged or incomplete gate in the report. The evidence remains pending until the gate passes.
 6. Generate the runtime and Pilot reports in one `report.mjs` invocation with the same evidence and metadata. Use `--pilot-output-dir` for the Pilot checkout's `docs/reliability` directory. Submit each report at `docs/reliability/VERSION.md` in a PR. Once the applicable report is on `main`, dispatch the Release workflow with that version. It verifies the report against the tag and staged checksum, attaches it to the draft, and publishes the release.
 
+Use [the drained upgrade procedure](../install.md#upgrade-a-standalone-runtime)
+for a predecessor without matching live compatibility. Schedule the
+[live upgrade scenario](../../bench/reliability/README.md#fixed-count-live-upgrade-on-bare-metal)
+when both artifacts publish matching compatibility. The release gate scores
+any scheduled live upgrade using its rollback and VM continuity evidence.
+
 ## Reboot preflight
 
 Before installing on a new EC2 bare-metal fixture, record its AMI, kernel,

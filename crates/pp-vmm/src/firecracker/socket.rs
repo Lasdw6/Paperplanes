@@ -174,6 +174,10 @@ pub fn api(
     request.extend_from_slice(b"\r\n");
     request.extend_from_slice(&body);
     write_api_request(&mut socket, &request, check)?;
+    read_api_response(&mut socket, method, path)
+}
+
+fn read_api_response(socket: &mut DeadlineStream, method: &str, path: &str) -> io::Result<Value> {
     let mut reader = BufReader::new(socket);
     let status = line(&mut reader)?;
     let code = status
@@ -211,6 +215,13 @@ pub fn api(
     } else {
         Ok(serde_json::from_slice(&bytes)?)
     }
+}
+
+pub(super) fn vm_state(response: Value) -> io::Result<String> {
+    response["state"]
+        .as_str()
+        .map(str::to_owned)
+        .ok_or_else(|| io::Error::other("Firecracker did not report its VM state"))
 }
 
 fn write_api_request(
@@ -373,7 +384,7 @@ fn connect(path: &Path, uid: u32, timeout: Duration) -> io::Result<DeadlineStrea
     Ok(DeadlineStream { stream, deadline })
 }
 
-fn ensure_peer(stream: &UnixStream, uid: u32) -> io::Result<()> {
+pub(super) fn peer_credentials(stream: &UnixStream) -> io::Result<libc::ucred> {
     let mut credentials: libc::ucred = unsafe { mem::zeroed() };
     let mut length = mem::size_of_val(&credentials) as libc::socklen_t;
     if unsafe {
@@ -388,6 +399,11 @@ fn ensure_peer(stream: &UnixStream, uid: u32) -> io::Result<()> {
     {
         return Err(io::Error::last_os_error());
     }
+    Ok(credentials)
+}
+
+fn ensure_peer(stream: &UnixStream, uid: u32) -> io::Result<()> {
+    let credentials = peer_credentials(stream)?;
     if credentials.uid != uid {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
@@ -400,6 +416,116 @@ fn ensure_peer(stream: &UnixStream, uid: u32) -> io::Result<()> {
 struct DeadlineStream {
     stream: UnixStream,
     deadline: Instant,
+}
+
+pub(super) struct FirecrackerPeer {
+    pub pid: u32,
+    pub pidfd: OwnedFd,
+    pub state: String,
+}
+
+impl FirecrackerPeer {
+    pub(super) fn network_namespace(&self) -> io::Result<File> {
+        let namespace = File::open(format!("/proc/{}/ns/net", self.pid))?;
+        // A recycled numeric PID must never supply the namespace of a survivor.
+        if !pidfd_alive(&self.pidfd) {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "Firecracker exited while opening its network namespace",
+            ));
+        }
+        Ok(namespace)
+    }
+
+    pub(super) fn into_pidfd(self) -> OwnedFd {
+        self.pidfd
+    }
+}
+
+#[cfg(target_os = "linux")]
+const SO_PEERPIDFD: libc::c_int = 77;
+
+fn peer_pidfd(stream: &UnixStream) -> Option<OwnedFd> {
+    let mut pidfd: libc::c_int = -1;
+    let mut length = mem::size_of_val(&pidfd) as libc::socklen_t;
+    if unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            SO_PEERPIDFD,
+            ptr::from_mut(&mut pidfd).cast(),
+            &mut length,
+        )
+    } < 0
+        || pidfd < 0
+    {
+        return None;
+    }
+    Some(unsafe { OwnedFd::from_raw_fd(pidfd) })
+}
+
+pub(super) fn probe_firecracker_peer(
+    path: &Path,
+    uid: u32,
+    timeout: Duration,
+) -> io::Result<FirecrackerPeer> {
+    let mut stream = connect(path, uid, timeout)?;
+    let credentials = peer_credentials(&stream.stream)?;
+    if credentials.uid != uid {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "unexpected Firecracker socket owner",
+        ));
+    }
+    let pid = u32::try_from(credentials.pid).map_err(io::Error::other)?;
+    let pidfd = if let Some(pidfd) = peer_pidfd(&stream.stream) {
+        pidfd
+    } else {
+        open_pidfd(pid)?
+    };
+    if !pidfd_alive(&pidfd) {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "Firecracker process exited before reattach",
+        ));
+    }
+    // Firecracker reports InstanceInfo.state at GET /. /vm is PATCH-only.
+    let request = b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n";
+    write_api_request(&mut stream, request, CreateCheck::default())?;
+    let state = vm_state(read_api_response(&mut stream, "GET", "/")?)?;
+    if !pidfd_alive(&pidfd) {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "Firecracker process exited during reattach probe",
+        ));
+    }
+    Ok(FirecrackerPeer { pid, pidfd, state })
+}
+
+fn open_pidfd(pid: u32) -> io::Result<OwnedFd> {
+    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::pid_t, 0) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(unsafe { OwnedFd::from_raw_fd(fd as i32) })
+}
+
+fn pidfd_alive(pidfd: &OwnedFd) -> bool {
+    let mut descriptor = libc::pollfd {
+        fd: pidfd.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    match unsafe { libc::poll(&mut descriptor, 1, 0) } {
+        -1 => false,
+        0 => true,
+        _ => false,
+    }
+}
+
+#[allow(dead_code)]
+pub(super) fn firecracker_peer_pid(path: &Path, uid: u32, timeout: Duration) -> io::Result<u32> {
+    Ok(probe_firecracker_peer(path, uid, timeout)?.pid)
 }
 
 impl DeadlineStream {

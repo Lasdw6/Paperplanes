@@ -441,18 +441,76 @@ SQLite. Private admin restore and pause/resume have their own timeouts.
 For an upgrade from the loopback-based runtime, drain existing sandboxes
 before running this installer and retain any snapshots you want to migrate.
 
-For any upgrade or reinstall, drain the node using approved sandbox deletes
-and stop the API, node, and node socket before running the installer.
-Upgrade both services together so they use the same private node protocol version.
+### Upgrade a standalone runtime
+
+For a live upgrade, both releases must publish matching, checksummed
+`upgrade-compat.json` manifests for the guest protocol, kernel SHA-256,
+Firecracker version, SQLite schema, and live reattach format. Use the
+successor checkout and release artifacts. The installer checks the
+staged executables and the running service before quiescing. It validates
+the running sandbox catalog and fences API requests
+while it restarts the daemon. Firecracker processes and their networks stay
+up. API calls can fail briefly during the restart. The node must reattach
+every surviving sandbox and the API must report healthy before the installer
+reopens traffic. If a sandbox exits during the restart, the node reclaims
+its resources, and the installer records it as dead in SQLite before
+reopening traffic. If the catalog and node inventory disagree during
+preflight, the installer stops the upgrade before restarting the node.
+The warm and network pools wait for the fence to open.
+The same-boot handoff protects the cohort across a node restart during
+commit. Once the upgrade has finished, the node retires the handoff before
+admitting new sandboxes or refilling its pools. Every same-boot node
+startup uses the durable jail records and live cgroups to reattach
+sandbox VMs, including sandboxes created after an upgrade. Startup stops
+before cleanup if a populated cgroup cannot be verified. The node
+preserves a verified survivor's TAP and firewall rules if the host veth
+is already absent. Hosted workloads stop when their lease owner exits.
+If the watchdog exits with the node, the next startup stops any remaining
+VM with a verified hosted lease and preserves its disk.
+
+Check the reattach protocol compiled into each verified bundle.
+
+~~~sh
+"$BUNDLE_DIR/paperplanes" version --upgrade-compat | jq -er '.node_protocol'
+~~~
+
+The live path replaces the runtime binary, release metadata, and bundled
+guest image used by future sandboxes. It snapshots SQLite while the API
+is stopped. A failed install restores the previous files and SQLite
+database before restarting the prior runtime. The journal is
+`/var/lib/paperplanes/node/upgrade-handoff.journal`. An interrupted recovery
+keeps its backup in `/var/lib/paperplanes/node/upgrade-backup`. Run
+`sudo bash install/install.sh --recover` from the installer checkout to
+restore the prior runtime and SQLite state after an interrupted swap. The
+recovery command also works after a host reboot and starts the prior runtime
+with ordinary cold recovery in that case.
+
+If the restored node still cannot reattach the guests, recovery preserves
+their processes and enters degraded mode. The upgrade fence is removed and
+authenticated sandbox list and detail requests remain available. Their
+responses carry `X-Paperplanes-Upgrade-Recovery: degraded` and show the last
+recorded state. Health reports `upgrade_recovery_degraded`. Sandbox
+operations and background reconciliation are paused. The installer keeps
+the backup. After fixing the underlying node problem, run
+`sudo bash install/install.sh --recover` again to retry reattachment.
+`--recover` exits with status 3 while the node remains degraded and with
+status 0 only after recovery completes.
+
+Drain first for the initial install of a live-reattach capable release,
+incompatible releases, hosted runtimes, or changes to units, host
+configuration, tokens, and profiles. Delete active sandboxes using approved
+API operations, then stop the services before running the installer.
 
 ~~~bash
 sudo systemctl stop paperplanes-server paperplanes-node.socket paperplanes-node
+sudo bash install/install.sh --release "$NEXT_RELEASE" \
+  --release-checksums-sha256 "$CHECKSUMS_SHA256"
 ~~~
 
-The installer uses the node's lock while it stages the base image. It
-refuses to stage an image while the node can admit sandboxes or when jail
-directories remain on the sandbox volume. It also reclaims stale installer
-staging files under that lock and starts the services after installation.
+The installer uses the node's lock while it stages the base image. Without
+a compatible live upgrade, it refuses when jail directories remain on the
+sandbox volume. It also reclaims stale installer staging files under that
+lock and starts the services after installation.
 
 The privileged node uses systemd <code>NoNewPrivileges</code>,
 <code>ProtectSystem=strict</code>, and <code>PrivateTmp</code>.
@@ -466,6 +524,7 @@ Its capability bounding set is limited to these operations.
 | <code>CAP_NET_ADMIN</code> | Configure TAP, veth, routes, and nftables |
 | <code>CAP_SETGID</code>, <code>CAP_SETUID</code> | Switch jailer to the sandbox's UID and GID |
 | <code>CAP_SYS_ADMIN</code>, <code>CAP_SYS_CHROOT</code> | Create and enter network and mount namespaces and pivot into the jail |
+| <code>CAP_SYS_PTRACE</code> | Open the verified running Firecracker process's network namespace across node restarts |
 
 ## Configure host and workload capacity
 
@@ -704,16 +763,19 @@ fails or rolls back, the rollout stops. Fleet shows progress and
 `sudo journalctl -u paperplanes-host-ops.service` shows host-side details.
 
 Runtime upgrades are for the managed hosted layout, with the bundled guest
-image and the existing Firecracker, jailer, profiles and systemd units. Choose
-releases that publish a checksummed `guest-protocol` matching the installed
-guest generation. The console requires a ready spare in
-the same placement with matching profiles. Route hosted admissions through
-the console and suspend any direct local admissions while upgrading. Pilot
-restarts leave the runtime and its sandboxes running. Runtime upgrades drain
-hosted admissions, wait for active and retained sandboxes to clear, and restart
-the runtime only after the database is idle. Drain times out after 24 hours.
-If the runtime or Pilot health check fails, the host restores the previous
-binaries and runtime database before reopening admissions.
+image and the existing Firecracker, jailer, profiles and systemd units.
+Choose releases that publish checksummed `guest-protocol` and
+`upgrade-compat.json` matching the installed guest generation and kernel.
+The console requires a ready spare in the same placement with matching
+profiles. Route hosted admissions through the console and suspend any direct
+local admissions while upgrading. Pilot restarts leave the runtime and its
+sandboxes running.
+
+Fleet host operations drain hosted admissions first and wait for active
+and retained sandboxes to clear, and restart the runtime only after the
+database is idle. Drain times out after 24 hours. If the runtime or Pilot
+health check fails, the host restores the previous binaries and runtime
+database before reopening admissions.
 
 If Fleet reports **Needs operator recovery**, keep the host drained. The
 operation journal and any backups are under `/var/lib/paperplanes-host-ops`.

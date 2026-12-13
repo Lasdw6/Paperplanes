@@ -16,7 +16,8 @@ NoNewPrivileges=true
 ProtectSystem=strict
 PrivateTmp=true
 ReadWritePaths=/var/lib/paperplanes/node /run/netns
-CapabilityBoundingSet=CAP_CHOWN CAP_DAC_OVERRIDE CAP_FOWNER CAP_KILL CAP_MKNOD CAP_NET_ADMIN CAP_SETGID CAP_SETUID CAP_SYS_ADMIN CAP_SYS_CHROOT
+# Reattach reads the verified Firecracker process's network namespace via procfs.
+CapabilityBoundingSet=CAP_CHOWN CAP_DAC_OVERRIDE CAP_FOWNER CAP_KILL CAP_MKNOD CAP_NET_ADMIN CAP_SETGID CAP_SETUID CAP_SYS_ADMIN CAP_SYS_CHROOT CAP_SYS_PTRACE
 
 [Install]
 WantedBy=multi-user.target

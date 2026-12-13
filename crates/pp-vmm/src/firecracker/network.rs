@@ -6,6 +6,7 @@ use pp_profile::Egress;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeSet, VecDeque},
+    ffi::CString,
     fs::{self, DirBuilder, File, OpenOptions},
     io::{self, BufRead, BufReader, Write},
     net::Ipv4Addr,
@@ -13,6 +14,7 @@ use std::{
     os::{
         fd::AsRawFd,
         unix::{
+            ffi::OsStrExt,
             fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
             process::CommandExt,
         },
@@ -80,6 +82,20 @@ impl HostNetwork {
         output(self.command("ip").args(args)).map(drop)
     }
 
+    pub(super) fn remove_host_device(&self, name: &str) -> io::Result<()> {
+        match self.ip(&["link", "del", name]) {
+            Err(_) if !host_device_exists(name)? => Ok(()),
+            result => result,
+        }
+    }
+
+    pub(super) fn has_firewall(&self) -> io::Result<bool> {
+        let tables = output(self.command("nft").args(["list", "tables"]))?;
+        let tables = std::str::from_utf8(&tables).map_err(io::Error::other)?;
+        let expected = format!("table inet {HOST_TABLE}");
+        Ok(tables.lines().any(|line| line == expected))
+    }
+
     fn add_namespace(&self, name: &str) -> io::Result<()> {
         let mut initialized = self
             .1
@@ -95,8 +111,118 @@ impl HostNetwork {
         self.ip(&["netns", "add", name])
     }
 
+    fn remove_namespace(&self, name: &str) -> io::Result<()> {
+        let path = Path::new("/run/netns").join(name);
+        match named_namespace(&path)? {
+            Some((_, true)) => self.ip(&["netns", "del", name]),
+            // No namespace mount is visible here. Remove the backing file only.
+            Some((_, false)) => fs::remove_file(path),
+            None => Ok(()),
+        }
+    }
+
     fn nft(&self, rules: &str) -> io::Result<()> {
         nft(&mut self.command("nft"), rules)
+    }
+
+    pub(super) fn verify_survivor_networks(
+        &self,
+        networks: &[&Network],
+        departed: &[Network],
+        reclaim: bool,
+    ) -> io::Result<OrphanNetworks> {
+        let table = output(
+            self.command("nft")
+                .args(["-j", "list", "table", "inet", HOST_TABLE]),
+        )?;
+        let table: serde_json::Value = serde_json::from_slice(&table).map_err(io::Error::other)?;
+        let mut orphan_devices = orphan_firewall_devices(&table, networks)?;
+        let devices = managed_names(Path::new("/sys/class/net"), runtime_device)?;
+        let netns = Path::new("/run/netns");
+        let namespaces = managed_names(netns, |name| runtime_name(name, "pp-"))?;
+        let mut orphan_namespaces = namespaces;
+        let mut protected_devices = BTreeSet::new();
+        let mut protected_namespaces = BTreeSet::new();
+        let mut protected_slots = BTreeSet::new();
+        for network in networks {
+            if !orphan_namespaces.remove(&network.namespace) {
+                return Err(io::Error::other("missing survivor network namespace"));
+            }
+            if !devices.contains(&network.host_dev) {
+                tracing::warn!(interface = %network.host_dev, "survivor host veth is absent; preserving its network and slot");
+            }
+            protected_devices.insert(network.host_dev.clone());
+            let metadata = fs::metadata(network.path())?;
+            if !protected_namespaces.insert((metadata.dev(), metadata.ino())) {
+                return Err(io::Error::other(
+                    "multiple survivors share a network namespace",
+                ));
+            }
+            protected_slots.insert(device_slot(&network.host_dev)?);
+            self.ip(&[
+                "-n",
+                &network.namespace,
+                "link",
+                "show",
+                "dev",
+                network.tap(),
+            ])?;
+            network.ns(self, &["nft", "list", "table", "inet", "paperplanes"])?;
+        }
+        orphan_devices.extend(devices.difference(&protected_devices).cloned());
+        let departed_devices: BTreeSet<_> =
+            departed.iter().map(|network| &network.host_dev).collect();
+        let departed_namespaces: BTreeSet<_> =
+            departed.iter().map(|network| &network.namespace).collect();
+        if networks.iter().any(|live| {
+            departed_devices.contains(&live.host_dev)
+                || departed_namespaces.contains(&live.namespace)
+        }) {
+            return Err(io::Error::other(
+                "departed network overlaps a live survivor",
+            ));
+        }
+        if !reclaim
+            && (orphan_devices
+                .iter()
+                .any(|device| !departed_devices.contains(device))
+                || orphan_namespaces
+                    .iter()
+                    .any(|ns| !departed_namespaces.contains(ns)))
+        {
+            return Err(io::Error::other(
+                "live-upgrade network inventory does not match the host",
+            ));
+        }
+        let mut slots = BTreeSet::new();
+        for network in departed {
+            let slot = device_slot(&network.host_dev)?;
+            if !protected_slots.contains(&slot) {
+                slots.insert(slot);
+            }
+        }
+        for device in &orphan_devices {
+            let slot = device_slot(device)?;
+            if protected_slots.contains(&slot) {
+                return Err(io::Error::other(
+                    "unaccounted device shares a live-upgrade survivor slot",
+                ));
+            }
+            slots.insert(slot);
+        }
+        for namespace in &orphan_namespaces {
+            let metadata = fs::metadata(netns.join(namespace))?;
+            if protected_namespaces.contains(&(metadata.dev(), metadata.ino())) {
+                return Err(io::Error::other(
+                    "unaccounted namespace aliases a live-upgrade survivor",
+                ));
+            }
+        }
+        Ok(OrphanNetworks {
+            devices: orphan_devices,
+            namespaces: orphan_namespaces,
+            slots,
+        })
     }
 
     pub(super) fn install(&self) -> io::Result<()> {
@@ -151,18 +277,16 @@ table inet {HOST_TABLE} {{
         for entry in fs::read_dir("/sys/class/net")? {
             let name = entry?.file_name();
             if let Some(name) = name.to_str()
-                && let Some(suffix) = name.strip_prefix("ppv")
-                && suffix.len() == 11
-                && suffix.bytes().all(|byte| byte.is_ascii_hexdigit())
+                && runtime_device(name)
             {
-                self.ip(&["link", "del", name])?;
+                self.remove_host_device(name)?;
             }
         }
         for entry in fs::read_dir("/run/netns")? {
             if let Some(name) = entry?.file_name().to_str()
                 && runtime_name(name, "pp-")
             {
-                self.ip(&["netns", "del", name])?;
+                self.remove_namespace(name)?;
             }
         }
         let tables = output(self.command("nft").args(["list", "tables"]))?;
@@ -345,6 +469,51 @@ impl Network {
         Path::new("/run/netns").join(&self.namespace)
     }
 
+    pub(super) fn restore_namespace(&self, namespace: &File) -> io::Result<()> {
+        let identity = namespace.metadata()?;
+        let host = fs::metadata("/proc/self/ns/net")?;
+        if !is_namespace_mount(namespace)? || same_inode(&identity, &host) {
+            return Err(io::Error::other(
+                "survivor has no distinct network namespace",
+            ));
+        }
+        let path = self.path();
+        match named_namespace(&path)? {
+            Some((existing, true)) if same_inode(&existing.metadata()?, &identity) => return Ok(()),
+            Some((_, true)) => {
+                return Err(io::Error::other(
+                    "survivor name refers to a different namespace",
+                ));
+            }
+            Some((_, false)) => {}
+            None => {
+                OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o000)
+                    .open(&path)?;
+            }
+        }
+        // systemd's filesystem isolation keeps the previous node's bind mounts
+        // private. The Firecracker process still owns the original network.
+        let source = CString::new(format!("/proc/self/fd/{}", namespace.as_raw_fd()))
+            .map_err(io::Error::other)?;
+        let target = CString::new(path.as_os_str().as_bytes()).map_err(io::Error::other)?;
+        let result = unsafe {
+            libc::mount(
+                source.as_ptr(),
+                target.as_ptr(),
+                std::ptr::null(),
+                libc::MS_BIND,
+                std::ptr::null(),
+            )
+        };
+        if result == -1 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
     pub fn matches_slot(&self, slot: u16) -> bool {
         self.namespace
             .strip_prefix("pp-")
@@ -433,15 +602,8 @@ impl Network {
     pub fn remove(&self, host: &HostNetwork) -> io::Result<()> {
         // Disconnect the peer before flushing. A failed cleanup keeps the
         // slot reserved, and retries can start after any of these steps.
-        if Path::new("/sys/class/net")
-            .join(&self.host_dev)
-            .try_exists()?
-        {
-            host.ip(&["link", "del", &self.host_dev])?;
-        }
-        if self.path().try_exists()? {
-            host.ip(&["netns", "del", &self.namespace])?;
-        }
+        host.remove_host_device(&self.host_dev)?;
+        host.remove_namespace(&self.namespace)?;
         self.update_host_firewall(host, "destroy")?;
         host.clear_conntrack(self.namespace_ip)
     }
@@ -481,6 +643,42 @@ impl Network {
     }
 }
 
+fn same_inode(first: &fs::Metadata, second: &fs::Metadata) -> bool {
+    (first.dev(), first.ino()) == (second.dev(), second.ino())
+}
+
+fn is_namespace_mount(file: &File) -> io::Result<bool> {
+    let mut stat = std::mem::MaybeUninit::<libc::statfs>::uninit();
+    if unsafe { libc::fstatfs(file.as_raw_fd(), stat.as_mut_ptr()) } == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    let filesystem_type = unsafe { stat.assume_init() }.f_type;
+    Ok(i128::from(filesystem_type) == i128::from(libc::NSFS_MAGIC))
+}
+
+fn named_namespace(path: &Path) -> io::Result<Option<(File, bool)>> {
+    let file = match OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_PATH)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let mounted = is_namespace_mount(&file)?;
+    let metadata = file.metadata()?;
+    if !mounted
+        && !(metadata.is_file()
+            && metadata.uid() == 0
+            && metadata.len() == 0
+            && metadata.nlink() == 1)
+    {
+        return Err(io::Error::other("invalid network namespace backing file"));
+    }
+    Ok(Some((file, mounted)))
+}
+
 fn namespace_ip(slot: u16) -> Ipv4Addr {
     let [high, low] = (slot * 4).to_be_bytes();
     Ipv4Addr::new(198, 18, high, low + 2)
@@ -488,6 +686,126 @@ fn namespace_ip(slot: u16) -> Ipv4Addr {
 
 fn default_tap() -> String {
     TAP.into()
+}
+
+fn runtime_device(name: &str) -> bool {
+    name.strip_prefix("ppv").is_some_and(|suffix| {
+        suffix.len() == 11 && suffix.bytes().all(|byte| byte.is_ascii_hexdigit())
+    })
+}
+
+fn managed_names(directory: &Path, matches: impl Fn(&str) -> bool) -> io::Result<BTreeSet<String>> {
+    let mut names = BTreeSet::new();
+    for entry in fs::read_dir(directory)? {
+        let name = entry?.file_name();
+        if let Some(name) = name.to_str().filter(|name| matches(name)) {
+            names.insert(name.to_owned());
+        }
+    }
+    Ok(names)
+}
+
+fn host_device_exists(name: &str) -> io::Result<bool> {
+    let name = CString::new(name).map_err(io::Error::other)?;
+    if unsafe { libc::if_nametoindex(name.as_ptr()) } != 0 {
+        return Ok(true);
+    }
+    let error = io::Error::last_os_error();
+    match error.raw_os_error() {
+        Some(libc::ENODEV | libc::ENXIO) => Ok(false),
+        _ => Err(error),
+    }
+}
+
+pub(super) struct OrphanNetworks {
+    devices: BTreeSet<String>,
+    namespaces: BTreeSet<String>,
+    slots: BTreeSet<u16>,
+}
+
+impl OrphanNetworks {
+    pub fn remove(self, host: &HostNetwork) -> io::Result<()> {
+        for device in self.devices {
+            host.remove_host_device(&device)?;
+            let address = namespace_ip(device_slot(&device)?);
+            host.nft(&format!(
+                r#"destroy element inet {HOST_TABLE} sandbox_devices {{ "{device}" }}
+destroy element inet {HOST_TABLE} sandbox_links {{ "{device}" . {address} }}
+"#
+            ))?;
+        }
+        for namespace in self.namespaces {
+            host.remove_namespace(&namespace)?;
+        }
+        for slot in self.slots {
+            host.clear_conntrack(namespace_ip(slot))?;
+        }
+        Ok(())
+    }
+}
+
+fn device_slot(device: &str) -> io::Result<u16> {
+    if !runtime_device(device) {
+        return Err(io::Error::other("invalid managed network device"));
+    }
+    u16::from_str_radix(&device[3..6], 16).map_err(io::Error::other)
+}
+
+fn orphan_firewall_devices(
+    table: &serde_json::Value,
+    networks: &[&Network],
+) -> io::Result<BTreeSet<String>> {
+    let invalid = || io::Error::other("invalid live-upgrade shared host firewall");
+    let items = table["nftables"].as_array().ok_or_else(invalid)?;
+    for chain in ["prerouting", "output", "input", "forward", "nat"] {
+        if !items.iter().any(|item| item["chain"]["name"] == chain) {
+            return Err(invalid());
+        }
+    }
+    let elements = |name| {
+        let set = &items
+            .iter()
+            .find(|item| item["set"]["name"] == name)
+            .ok_or_else(invalid)?["set"];
+        set.get("elem").map_or(Ok(&[][..]), |value| {
+            value.as_array().map(Vec::as_slice).ok_or_else(invalid)
+        })
+    };
+    let devices = elements("sandbox_devices")?
+        .iter()
+        .map(|value| value.as_str().ok_or_else(invalid))
+        .collect::<io::Result<BTreeSet<_>>>()?;
+    let mut links = BTreeSet::new();
+    for element in elements("sandbox_links")? {
+        let [device, address] = element["concat"]
+            .as_array()
+            .map(Vec::as_slice)
+            .ok_or_else(invalid)?
+        else {
+            return Err(invalid());
+        };
+        let device = device.as_str().ok_or_else(invalid)?;
+        if address.as_str().and_then(|address| address.parse().ok())
+            != Some(namespace_ip(device_slot(device)?))
+        {
+            return Err(invalid());
+        }
+        links.insert(device);
+    }
+    let expected: BTreeSet<_> = networks
+        .iter()
+        .map(|network| network.host_dev.as_str())
+        .collect();
+    if !expected.is_subset(&devices) || !expected.is_subset(&links) {
+        return Err(io::Error::other(
+            "shared firewall is missing a live-upgrade survivor",
+        ));
+    }
+    Ok(devices
+        .union(&links)
+        .filter(|device| !expected.contains(**device))
+        .map(|device| (*device).to_owned())
+        .collect())
 }
 
 fn runtime_name(name: &str, prefix: &str) -> bool {

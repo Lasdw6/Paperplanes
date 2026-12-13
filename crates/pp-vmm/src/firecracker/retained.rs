@@ -23,6 +23,24 @@ struct BootDeadline {
     expires_at_ms: u64,
 }
 
+pub(super) fn hosted_lease_sandbox(jail: &Path) -> io::Result<Option<Uuid>> {
+    let path = jail.join(MARKER);
+    match fs::symlink_metadata(&path) {
+        Ok(metadata)
+            if metadata.is_file() && metadata.uid() == 0 && metadata.mode() & 0o022 == 0 => {}
+        Ok(_) => return Err(io::Error::other("invalid hosted lease marker")),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    }
+    let record = read_json::<RetainedDisk>(&path)?;
+    if record.sandbox_id.is_nil() || record.lease.is_none() {
+        return Err(io::Error::other(
+            "hosted lease marker does not identify a lease",
+        ));
+    }
+    Ok(Some(record.sandbox_id))
+}
+
 impl Firecracker {
     pub(super) fn persist_initial_lease(
         &self,
@@ -269,19 +287,12 @@ pub(super) fn recover_retained(
     instances: &Path,
     retained: &Path,
     boot_id: Uuid,
+    departed: &[Uuid],
 ) -> io::Result<u64> {
     let now = unix_millis().map_err(io::Error::other)?;
     let boot_ms = leases::boot_millis()?;
-    for entry in fs::read_dir(instances)? {
-        let path = entry?.path();
-        if path
-            .file_name()
-            .and_then(|id| id.to_str())
-            .and_then(|id| Uuid::parse_str(id).ok())
-            .is_none()
-        {
-            continue;
-        }
+    for id in departed {
+        let path = instances.join(id.to_string());
         match read_json::<RetainedDisk>(&path.join(MARKER)) {
             Ok(mut record) => {
                 if !record.expired
@@ -299,7 +310,6 @@ pub(super) fn recover_retained(
             Err(error) => return Err(error),
         }
     }
-    let mut total = 0;
     for entry in fs::read_dir(retained)? {
         let path = entry?.path();
         let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
@@ -317,6 +327,11 @@ pub(super) fn recover_retained(
             finish_delete(&dir.with_extension("deleting"), &path, retained)?;
         }
     }
+    disk_usage(retained)
+}
+
+pub(super) fn disk_usage(retained: &Path) -> io::Result<u64> {
+    let mut total = 0;
     for entry in fs::read_dir(retained)? {
         let path = entry?.path();
         if path
@@ -372,7 +387,8 @@ mod tests {
         let retained = root.path().join("retained");
         fs::create_dir(&instances).unwrap();
         fs::create_dir(&retained).unwrap();
-        let physical = instances.join(Uuid::new_v4().to_string());
+        let physical_id = Uuid::new_v4();
+        let physical = instances.join(physical_id.to_string());
         fs::create_dir(&physical).unwrap();
         fs::write(physical.join("disk"), b"customer data").unwrap();
         let sandbox_id = Uuid::new_v4();
@@ -392,7 +408,7 @@ mod tests {
         };
         write_json(&physical.join(MARKER), &record).unwrap();
         assert_eq!(
-            recover_retained(&instances, &retained, Uuid::nil()).unwrap(),
+            recover_retained(&instances, &retained, Uuid::nil(), &[physical_id]).unwrap(),
             32
         );
         let destination = retained.join(sandbox_id.to_string());
@@ -401,7 +417,7 @@ mod tests {
             b"customer data"
         );
         assert_eq!(
-            recover_retained(&instances, &retained, Uuid::nil()).unwrap(),
+            recover_retained(&instances, &retained, Uuid::nil(), &[physical_id]).unwrap(),
             32
         );
         let archived: RetainedDisk = read_json(&destination.join(MARKER)).unwrap();
@@ -410,7 +426,7 @@ mod tests {
         assert_eq!(archived.lease, record.lease);
         write_json(&destination.with_extension("delete.json"), &record).unwrap();
         assert_eq!(
-            recover_retained(&instances, &retained, Uuid::nil()).unwrap(),
+            recover_retained(&instances, &retained, Uuid::nil(), &[physical_id]).unwrap(),
             0
         );
         assert_eq!(fs::read_dir(&retained).unwrap().count(), 0);

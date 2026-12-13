@@ -1,0 +1,526 @@
+use super::{
+    MachineOwner, MachineRecord, UID_BASE,
+    network::{HostNetwork, Network, NetworkPool},
+    recover_networks,
+    socket::probe_firecracker_peer,
+    startup_inventory,
+    upgrade_handoff::Survivor,
+};
+use crate::{MachineConfig, Vmm};
+use std::{collections::HashSet, fs, os::unix::net::UnixListener, sync::Arc, time::Duration};
+use uuid::Uuid;
+
+#[test]
+fn populated_survivor_requires_a_valid_jail() {
+    let instances = tempfile::tempdir().unwrap();
+    let cgroups = tempfile::tempdir().unwrap();
+    let id = Uuid::new_v4();
+    let path = cgroups.path().join(id.to_string());
+    fs::create_dir(&path).unwrap();
+    fs::write(path.join("cgroup.events"), "populated 1\nfrozen 0\n").unwrap();
+    assert!(
+        startup_inventory(
+            instances.path(),
+            cgroups.path(),
+            Some(&[Survivor {
+                sandbox_id: id,
+                instance_id: id
+            }]),
+            false,
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn unknown_populated_cgroup_blocks_ordinary_startup_and_reboot_cleanup() {
+    let instances = tempfile::tempdir().unwrap();
+    let cgroups = tempfile::tempdir().unwrap();
+    let id = Uuid::new_v4();
+    let path = cgroups.path().join(id.to_string());
+    fs::create_dir(&path).unwrap();
+    for rebooted in [false, true] {
+        assert!(startup_inventory(instances.path(), cgroups.path(), None, rebooted).is_err());
+        fs::write(path.join("cgroup.events"), "populated 1\nfrozen 0\n").unwrap();
+        assert!(startup_inventory(instances.path(), cgroups.path(), None, rebooted).is_err());
+    }
+    fs::write(path.join("cgroup.events"), "populated 0\nfrozen 0\n").unwrap();
+    let (attached, departed) =
+        startup_inventory(instances.path(), cgroups.path(), None, false).unwrap();
+    assert!(attached.is_empty());
+    assert_eq!(departed, [id]);
+    let unrecognized = cgroups.path().join("noncanonical");
+    fs::create_dir(&unrecognized).unwrap();
+    fs::write(
+        unrecognized.join("cgroup.events"),
+        "populated 1\nfrozen 0\n",
+    )
+    .unwrap();
+    assert!(startup_inventory(instances.path(), cgroups.path(), None, false).is_err());
+}
+
+#[test]
+fn missing_and_empty_cgroups_are_departed_but_unreadable_cgroups_fail_closed() {
+    let instances = tempfile::tempdir().unwrap();
+    let cgroups = tempfile::tempdir().unwrap();
+    let gone = Uuid::new_v4();
+    let empty = Uuid::new_v4();
+    let path = cgroups.path().join(empty.to_string());
+    fs::create_dir(&path).unwrap();
+    fs::write(path.join("cgroup.events"), "populated 0\nfrozen 0\n").unwrap();
+    let survivors = [gone, empty].map(|id| Survivor {
+        sandbox_id: Uuid::new_v4(),
+        instance_id: id,
+    });
+    let (attached, departed) =
+        startup_inventory(instances.path(), cgroups.path(), Some(&survivors), false).unwrap();
+    assert!(attached.is_empty());
+    assert_eq!(
+        departed.into_iter().collect::<HashSet<_>>(),
+        HashSet::from([gone, empty])
+    );
+    fs::remove_file(path.join("cgroup.events")).unwrap();
+    assert!(startup_inventory(instances.path(), cgroups.path(), Some(&survivors), false).is_err());
+}
+
+#[test]
+fn rejects_wrong_firecracker_peer() {
+    let jail = tempfile::tempdir().unwrap();
+    let socket = jail.path().join("api.sock");
+    let _listener = UnixListener::bind(&socket).unwrap();
+    let uid = unsafe { libc::geteuid() };
+    assert!(probe_firecracker_peer(&socket, uid + 1, Duration::from_millis(200)).is_err());
+}
+
+#[test]
+#[ignore = "requires a writable cgroup v2 hierarchy on a dedicated Linux fixture"]
+fn startup_fences_hosted_compute_after_the_watchdog_dies() {
+    use std::{os::unix::process::ExitStatusExt, process::Command};
+
+    let instances = tempfile::tempdir().unwrap();
+    let retained = tempfile::tempdir().unwrap();
+    let cgroups = tempfile::Builder::new()
+        .prefix("pp-lease-recovery-")
+        .tempdir_in("/sys/fs/cgroup")
+        .unwrap();
+    let id = Uuid::new_v4();
+    let sandbox = Uuid::new_v4();
+    let jail = instances.path().join(id.to_string());
+    let root = jail.join("root");
+    fs::create_dir_all(&root).unwrap();
+    let profile = pp_profile::built_in_profiles().unwrap().remove(0);
+    super::write_json(
+        &jail.join("vm.json"),
+        &MachineRecord {
+            id,
+            slot: 0,
+            uid: UID_BASE,
+            root,
+            network: Network::new(id, 0),
+            swap_mib: 0,
+            numa_node: None,
+            config: MachineConfig {
+                placement: None,
+                image: crate::FakeVmm::default()
+                    .prepare_image(&profile.guest)
+                    .unwrap(),
+                resources: profile.resources,
+                max_per_node: None,
+                egress: profile.egress,
+                readiness: profile.readiness,
+            },
+            disk_rate_limit: None,
+            reserved_disk_mib: 0,
+            owner: Some(MachineOwner::Sandbox(sandbox)),
+            warm_profile: None,
+        },
+    )
+    .unwrap();
+    super::write_json(
+        &jail.join("retain.json"),
+        &serde_json::json!({
+            "sandbox_id": sandbox, "disk_mib": 32,
+            "lease": {"revision": 2, "expires_at_ms": u64::MAX}
+        }),
+    )
+    .unwrap();
+    let group = cgroups.path().join(id.to_string());
+    fs::create_dir(&group).unwrap();
+    // The guest is alive but there is no lease watchdog to terminate it.
+    let mut process = Command::new("sleep").arg("infinity").spawn().unwrap();
+    fs::write(group.join("cgroup.procs"), process.id().to_string()).unwrap();
+    let recovered = startup_inventory(instances.path(), cgroups.path(), None, false);
+    let fenced = !group.exists();
+    if !fenced && process.try_wait().unwrap().is_none() {
+        process.kill().unwrap();
+    }
+    let status = process.wait().unwrap();
+    if group.exists() {
+        fs::remove_dir(&group).unwrap();
+    }
+    fs::remove_dir(cgroups.path()).unwrap();
+    let (adopted, departed) = recovered.unwrap();
+    assert!(adopted.is_empty());
+    assert_eq!(departed, [id]);
+    assert!(fenced, "startup returned before abandoned compute stopped");
+    assert_eq!(status.signal(), Some(libc::SIGKILL));
+    assert_eq!(
+        super::retained::recover_retained(
+            instances.path(),
+            retained.path(),
+            Uuid::new_v4(),
+            &departed,
+        )
+        .unwrap(),
+        32
+    );
+    assert!(
+        retained
+            .path()
+            .join(sandbox.to_string())
+            .join("vm.json")
+            .exists()
+    );
+}
+
+#[test]
+#[ignore = "requires root in a dedicated Linux mount and network namespace"]
+fn survivor_and_new_vm_do_not_reuse_network_slots() {
+    use std::{
+        io::{Read, Write},
+        os::unix::fs::chown,
+        process::Command,
+    };
+
+    assert_eq!(std::env::var("PP_NETWORK_POOL_TEST").as_deref(), Ok("1"));
+    let host = Arc::new(HostNetwork::lock().unwrap());
+    host.install().unwrap();
+    let pool = NetworkPool::new(Arc::clone(&host), 2, UID_BASE);
+    let id = Uuid::new_v4();
+    let logical = Uuid::new_v4();
+    let slot = 0;
+    let uid = UID_BASE;
+    let network = Network::new(id, slot);
+    let profile = pp_profile::built_in_profiles().unwrap().remove(0);
+    network.create(&host, uid, &profile.egress).unwrap();
+    host.verify_survivor_networks(&[&network], &[], false)
+        .unwrap();
+    let unknown = Network::new(Uuid::new_v4(), 1);
+    unknown.create(&host, uid + 1, &profile.egress).unwrap();
+    assert!(
+        host.verify_survivor_networks(&[&network], &[], false)
+            .is_err()
+    );
+    host.verify_survivor_networks(&[&network, &unknown], &[], false)
+        .unwrap();
+    host.verify_survivor_networks(&[&network], &[], true)
+        .unwrap()
+        .remove(&host)
+        .unwrap();
+    assert!(!unknown.path().exists());
+    host.verify_survivor_networks(&[&network], &[], false)
+        .unwrap();
+
+    let instances = tempfile::tempdir().unwrap();
+    let cgroups = tempfile::tempdir().unwrap();
+    let directory = instances.path().join(id.to_string());
+    let root = directory.join("root");
+    fs::create_dir_all(&root).unwrap();
+    let socket = root.join("api.sock");
+    let child_code = r#"
+import ctypes, os, socket, sys
+libc = ctypes.CDLL(None)
+assert libc.prctl(15, b'firecracker', 0, 0, 0) == 0
+listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+listener.bind(sys.argv[1])
+parent = os.getppid()
+os.setuid(int(sys.argv[2]))
+assert libc.prctl(1, 15, 0, 0, 0) == 0
+assert os.getppid() == parent
+listener.listen()
+print('ready', flush=True)
+while True:
+    conn, _ = listener.accept()
+    with conn:
+        conn.recv(4096)
+        conn.sendall(b'HTTP/1.1 200 OK\r\nContent-Length: 19\r\n\r\n{"state":"Running"}')
+"#;
+    let spawn_peer = |socket: &std::path::Path, uid: u32, network: &Network| {
+        let mut child = Command::new("nsenter")
+            .arg(format!("--net={}", network.path().display()))
+            .arg("python3")
+            .args(["-c", child_code])
+            .arg(socket)
+            .arg(uid.to_string())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut ready = child.stdout.take().unwrap();
+        let mut message = [0; 6];
+        ready.read_exact(&mut message).unwrap();
+        assert_eq!(&message, b"ready\n");
+        chown(socket, Some(uid), None).unwrap();
+        child
+    };
+    let mut child = spawn_peer(&socket, uid, &network);
+    let record = MachineRecord {
+        id,
+        slot,
+        uid,
+        root,
+        network: network.clone(),
+        swap_mib: 0,
+        numa_node: None,
+        config: MachineConfig {
+            placement: None,
+            image: crate::FakeVmm::default()
+                .prepare_image(&profile.guest)
+                .unwrap(),
+            resources: profile.resources,
+            max_per_node: None,
+            egress: profile.egress,
+            readiness: profile.readiness,
+        },
+        disk_rate_limit: None,
+        reserved_disk_mib: 0,
+        owner: Some(MachineOwner::Sandbox(logical)),
+        warm_profile: None,
+    };
+    fs::File::create(directory.join("vm.json"))
+        .unwrap()
+        .write_all(&serde_json::to_vec(&record).unwrap())
+        .unwrap();
+    let cgroup = cgroups.path().join(id.to_string());
+    fs::create_dir(&cgroup).unwrap();
+    fs::write(cgroup.join("cgroup.procs"), format!("{}\n", child.id())).unwrap();
+    fs::write(cgroup.join("cgroup.events"), "populated 1\nfrozen 0\n").unwrap();
+    let expected = [Survivor {
+        sandbox_id: logical,
+        instance_id: id,
+    }];
+    for _ in 0..2 {
+        let (adopted, departed) =
+            startup_inventory(instances.path(), cgroups.path(), Some(&expected), false).unwrap();
+        assert!(departed.is_empty());
+        assert_eq!(adopted[0].0, logical);
+        assert_eq!(adopted[0].2.pid, child.id());
+    }
+    fs::write(cgroup.join("cgroup.procs"), "1\n").unwrap();
+    assert!(startup_inventory(instances.path(), cgroups.path(), Some(&expected), false).is_err());
+    fs::write(cgroup.join("cgroup.procs"), format!("{}\n", child.id())).unwrap();
+
+    for fenced in [false, true] {
+        let departed_id = Uuid::new_v4();
+        let jail = instances.path().join(departed_id.to_string());
+        let root = jail.join("root");
+        fs::create_dir_all(&root).unwrap();
+        let departed_network = Network::new(departed_id, 1);
+        departed_network
+            .create(&host, uid + 1, &record.config.egress)
+            .unwrap();
+        let mut departed_record: MachineRecord =
+            serde_json::from_slice(&serde_json::to_vec(&record).unwrap()).unwrap();
+        departed_record.id = departed_id;
+        let departed_logical = Uuid::new_v4();
+        departed_record.owner = Some(MachineOwner::Sandbox(departed_logical));
+        departed_record.uid = uid + 1;
+        departed_record.slot = 1;
+        departed_record.root = root;
+        departed_record.network = departed_network.clone();
+        fs::write(
+            jail.join("vm.json"),
+            serde_json::to_vec(&departed_record).unwrap(),
+        )
+        .unwrap();
+        let mut departing = spawn_peer(
+            &departed_record.root.join("api.sock"),
+            uid + 1,
+            &departed_network,
+        );
+        let departed_cgroup = cgroups.path().join(departed_id.to_string());
+        fs::create_dir(&departed_cgroup).unwrap();
+        fs::write(
+            departed_cgroup.join("cgroup.procs"),
+            format!("{}\n", departing.id()),
+        )
+        .unwrap();
+        fs::write(
+            departed_cgroup.join("cgroup.events"),
+            "populated 1\nfrozen 0\n",
+        )
+        .unwrap();
+        let expected = [
+            Survivor {
+                sandbox_id: logical,
+                instance_id: id,
+            },
+            Survivor {
+                sandbox_id: departed_logical,
+                instance_id: departed_id,
+            },
+        ];
+        assert_eq!(
+            startup_inventory(instances.path(), cgroups.path(), Some(&expected), false)
+                .unwrap()
+                .0
+                .len(),
+            2
+        );
+        departing.kill().unwrap();
+        departing.wait().unwrap();
+        fs::remove_dir_all(&departed_cgroup).unwrap();
+        let (attached, departed) = startup_inventory(
+            instances.path(),
+            cgroups.path(),
+            fenced.then_some(expected.as_slice()),
+            false,
+        )
+        .unwrap();
+        assert_eq!(departed, [departed_id]);
+        recover_networks(&host, instances.path(), &attached, &departed, false).unwrap();
+        super::remove_jail(&jail, departed_id, None).unwrap();
+        assert_eq!(attached.len(), 1);
+        assert_eq!(attached[0].2.pid, child.id());
+        assert!(!jail.exists());
+        assert!(!departed_network.path().exists());
+        assert!(network.path().exists());
+    }
+    let device = network.identity().host_dev;
+    host.remove_host_device(&device).unwrap();
+    // The peer namespace can disappear between enumeration and deletion.
+    host.remove_host_device(&device).unwrap();
+    host.verify_survivor_networks(&[&network], &[], false)
+        .unwrap();
+    assert!(network.path().exists());
+    assert!(child.try_wait().unwrap().is_none());
+    child.kill().unwrap();
+    child.wait().unwrap();
+
+    pool.reserve_survivor(slot);
+    let (cold, _, prepared) = pool.claim(Uuid::new_v4()).unwrap();
+    assert!(!prepared);
+    assert_ne!(cold, slot);
+    network.remove(&host).unwrap();
+}
+
+#[test]
+#[ignore = "called by the isolated systemd restart fixture"]
+fn systemd_restart_keeps_the_survivor_network() {
+    use std::{os::unix::fs::MetadataExt, path::PathBuf, process::Command, thread};
+
+    let fixture = PathBuf::from(std::env::var_os("PP_NETNS_RESTART_FIXTURE").unwrap());
+    let read_id = |name| -> Uuid {
+        fs::read_to_string(fixture.join(name))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap()
+    };
+    let first = read_id("instance");
+    let second = read_id("next-instance");
+    let jails = fixture.join("jails");
+    let phase = fs::read_to_string(fixture.join("phase")).unwrap();
+    let phase = phase.trim();
+    let host = HostNetwork::lock().unwrap();
+    let mount_ns = fs::read_link("/proc/self/ns/mnt").unwrap();
+    let record_mount = || {
+        fs::write(
+            fixture.join("mount-ns"),
+            mount_ns.as_os_str().as_encoded_bytes(),
+        )
+        .unwrap();
+    };
+    let prepare = |id: Uuid, slot: u16, ready: &str| {
+        let instance = jails.join(id.to_string());
+        let root = instance.join("root");
+        let network = Network::new(id, slot);
+        let uid = UID_BASE + u32::from(slot);
+        let profile = pp_profile::built_in_profiles().unwrap().remove(0);
+        network.create(&host, uid, &profile.egress).unwrap();
+        fs::create_dir_all(&root).unwrap();
+        let record = MachineRecord {
+            id,
+            uid,
+            slot,
+            root,
+            network,
+            swap_mib: 0,
+            numa_node: None,
+            config: MachineConfig {
+                placement: None,
+                image: crate::FakeVmm::default()
+                    .prepare_image(&profile.guest)
+                    .unwrap(),
+                resources: profile.resources,
+                max_per_node: None,
+                egress: profile.egress,
+                readiness: profile.readiness,
+            },
+            disk_rate_limit: None,
+            reserved_disk_mib: 0,
+            owner: Some(MachineOwner::Sandbox(id)),
+            warm_profile: None,
+        };
+        super::write_json(&instance.join("vm.json"), &record).unwrap();
+        fs::write(fixture.join(format!("{ready}-uid")), uid.to_string()).unwrap();
+        fs::write(fixture.join(ready), "ready\n").unwrap();
+    };
+
+    if phase != "prepare" {
+        assert_ne!(
+            mount_ns.as_os_str().as_encoded_bytes(),
+            fs::read(fixture.join("mount-ns")).unwrap(),
+        );
+        let cgroups = fixture.join("cgroups");
+        let (adopted, departed) = startup_inventory(&jails, &cgroups, None, false).unwrap();
+        assert!(departed.is_empty());
+        let expected = if phase == "first" {
+            HashSet::from([first])
+        } else {
+            HashSet::from([first, second])
+        };
+        assert_eq!(
+            adopted.iter().map(|(id, _, _)| *id).collect::<HashSet<_>>(),
+            expected
+        );
+        for (_, record, _) in &adopted {
+            let network = &record.network;
+            let result = Command::new("ip")
+                .args([
+                    "-n",
+                    &network.identity().namespace,
+                    "link",
+                    "show",
+                    "dev",
+                    network.tap(),
+                ])
+                .output()
+                .unwrap();
+            assert!(!result.status.success());
+            assert!(String::from_utf8_lossy(&result.stderr).contains("Invalid argument"));
+        }
+        recover_networks(&host, &jails, &adopted, &departed, false).unwrap();
+        for (_, record, peer) in &adopted {
+            let bound = fs::metadata(record.network.path()).unwrap();
+            let live = peer.network_namespace().unwrap().metadata().unwrap();
+            assert_eq!((bound.dev(), bound.ino()), (live.dev(), live.ino()));
+        }
+    }
+
+    record_mount();
+    match phase {
+        "prepare" => {
+            host.install().unwrap();
+            prepare(first, 0, "ready");
+        }
+        "first" => prepare(second, 1, "second-ready"),
+        "second" => {
+            fs::write(fixture.join("passed"), "passed\n").unwrap();
+            return;
+        }
+        _ => panic!("unexpected restart phase"),
+    }
+    loop {
+        thread::park();
+    }
+}

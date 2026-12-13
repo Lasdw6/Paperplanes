@@ -41,7 +41,10 @@ jobs:
           sudo bash images/build-rootfs.sh dist/pp-guest "$RUNNER_TEMP/rootfs.ext4" "$RUNNER_TEMP/node.tar.xz"
           sudo chown "$(id -u):$(id -g)" "$RUNNER_TEMP/rootfs.ext4"
           zstd -T0 --no-progress "$RUNNER_TEMP/rootfs.ext4" -o dist/rootfs.ext4.zst
-          (cd dist; sha256sum paperplanes pp-guest vmlinux rootfs.ext4.zst guest-protocol > SHA256SUMS)
+          fc_version="$(jq -er .firecracker.version images/manifest.json)"
+          PYTHONPATH=install python3 install/generate_upgrade_compat.py dist dist/vmlinux dist/guest-protocol \
+            --firecracker-version "$fc_version"
+          (cd dist; sha256sum paperplanes pp-guest vmlinux rootfs.ext4.zst guest-protocol upgrade-compat.json > SHA256SUMS)
       - uses: actions/attest-build-provenance@v3
         with:
           subject-path: dist/*

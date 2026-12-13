@@ -215,8 +215,14 @@ function passingFault(name) {
     'runner lost transport during partition': [{ operation: 'runner-transport', started_ms: 4, time_ms: 5, error: 'closed' }],
     'independent data-plane probe remained available': { expected_sha256: marker.marker_expected_sha256 },
     'new creates receive the Spot drain reason': [spotCapacity], 'selected VMM gone': 'victim' };
+  const instances = { [heartbeat.id]: { instance_id: 'vm', pid: 42, start_ticks: 10 } };
+  const upgradeEvidence = { rollback_verified: true, before_sha256: 'a'.repeat(64),
+    after_sha256: 'b'.repeat(64), candidate_sha256: 'b'.repeat(64), candidate_version: '2',
+    instances_before: structuredClone(instances), instances_after: structuredClone(instances),
+    rollback: { injected: true, exit_code: 2, restored_sha256: 'a'.repeat(64), restored_version: '1', instances },
+    forward: { exit_code: 0 } };
   return { name, status: 'pass', checks: requiredFaultChecks(name).map((name) => ({ name, passed: true, evidence: evidence[name] })),
-    injection: { applied: true, restored: true, active_from_ms: 1, active_to_ms: 50, victim: 'victim', instance_id: 'instance',
+    injection: { ...upgradeEvidence, applied: true, restored: true, active_from_ms: 1, active_to_ms: 50, victim: 'victim', instance_id: 'instance',
       nearly_full: true, enospc: true, read_only: true, sqlite_io_error: true, response_status: 200, exit_code: 137,
       oom_kill_delta: 1, heartbeat_ok: true, pressure_observed: true, host_oom_kill_delta: 0, observed_offset_ms: 120_000,
       restored_offset_ms: 0, notice_observed: true, installed: true, stock_installer: true, before_version: '1', after_version: '2',
@@ -606,4 +612,13 @@ test('SQLite admission fails closed during a verified mount outage', () => {
   assert.equal(storageAdmissions('sqlite-fsync', [disconnected, rejected], true).ok, true);
   assert.equal(storageAdmissions('sqlite-fsync', [rejected, { outcome: 'ok', status: 201 }], true).ok, false);
   assert.equal(storageAdmissions('sqlite-fsync', [{ outcome: 'failed', status: 500 }], true).ok, false);
+});
+
+test('upgrade rejects a replaced Firecracker process and a missing rollback', () => {
+  const replaced = passingFault('upgrade');
+  Object.values(replaced.injection.instances_after)[0].start_ticks++;
+  assert.equal(scoreFault(replaced, 2), 'incomplete');
+  const untested = passingFault('upgrade');
+  untested.injection.rollback.injected = false;
+  assert.equal(scoreFault(untested, 2), 'incomplete');
 });

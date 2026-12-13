@@ -16,7 +16,7 @@ const REFILL_INTERVAL: Duration = Duration::from_millis(250);
 
 pub(in crate::firecracker) struct NetworkPool {
     state: Arc<PoolState>,
-    worker: Option<JoinHandle<()>>,
+    worker: Mutex<Option<JoinHandle<()>>>,
 }
 
 struct PoolState {
@@ -59,7 +59,7 @@ impl NetworkPool {
                 admission_ceiling: AtomicUsize::new(usize::from(max_slots)),
                 stopping: AtomicBool::new(false),
             }),
-            worker: None,
+            worker: Mutex::new(None),
         }
     }
 
@@ -67,9 +67,14 @@ impl NetworkPool {
         &mut self,
         target: usize,
         admission_ceiling: usize,
+        refill_allowed: impl Fn() -> bool + Send + Sync + 'static,
         host_has_headroom: impl Fn() -> bool + Send + Sync + 'static,
     ) -> io::Result<()> {
-        if self.worker.is_some() {
+        let worker = self
+            .worker
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner);
+        if worker.is_some() {
             return Err(io::Error::other("network pool is already running"));
         }
         if target == 0 {
@@ -80,12 +85,13 @@ impl NetworkPool {
             .store(admission_ceiling, Ordering::Release);
         tracing::info!(target, "network pool refill scheduled");
         let state = Arc::clone(&self.state);
-        self.worker = Some(
+        *worker = Some(
             thread::Builder::new()
                 .name("paperplanes-network-pool".into())
                 .spawn(move || {
                     while !state.stopping.load(Ordering::Acquire) {
-                        if !state.retry_cleanup()
+                        if !refill_allowed()
+                            || !state.retry_cleanup()
                             || !host_has_headroom()
                             || !state.refill_one(target)
                         {
@@ -129,6 +135,13 @@ impl NetworkPool {
         self.state.slots().free.push(slot);
     }
 
+    pub(in crate::firecracker) fn reserve_survivor(&self, slot: u16) {
+        self.state
+            .slots()
+            .free
+            .retain(|candidate| *candidate != slot);
+    }
+
     pub(in crate::firecracker) fn prepared_networks(&self) -> Vec<crate::NetworkIdentity> {
         self.state
             .slots()
@@ -137,15 +150,14 @@ impl NetworkPool {
             .map(|(_, network)| network.identity())
             .collect()
     }
-}
-
-impl Drop for NetworkPool {
-    fn drop(&mut self) {
-        if let Some(worker) = self.worker.take() {
+    pub(in crate::firecracker) fn shutdown(&self) -> io::Result<()> {
+        let mut worker = self.worker.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut result = Ok(());
+        if let Some(worker) = worker.take() {
             self.state.stopping.store(true, Ordering::Release);
             worker.thread().unpark();
             if worker.join().is_err() {
-                tracing::error!("network refill worker panicked");
+                result = Err(io::Error::other("network refill worker panicked"));
             }
         }
         let mut slots = self.state.slots();
@@ -154,8 +166,19 @@ impl Drop for NetworkPool {
         drop(slots);
         for (slot, network) in ready.into_iter().chain(cleaning) {
             if let Err(error) = network.remove(&self.state.host) {
-                tracing::warn!(slot, %error, "network stack will be cleaned up on restart");
+                tracing::warn!(slot, %error, "could not remove idle network stack");
+                self.state.slots().cleaning.push_back((slot, network));
+                result = result.and(Err(error));
             }
+        }
+        result
+    }
+}
+
+impl Drop for NetworkPool {
+    fn drop(&mut self) {
+        if let Err(error) = self.shutdown() {
+            tracing::warn!(%error, "network pool cleanup incomplete");
         }
     }
 }
@@ -265,14 +288,19 @@ mod tests {
         let wait = Mutex::new(Some(wait));
         let finished = Arc::new(AtomicBool::new(false));
         let worker_finished = Arc::clone(&finished);
-        pool.start(1, 2, move || {
-            if let Some(wait) = wait.lock().unwrap().take() {
-                let _ = started.send(());
-                let _ = wait.recv_timeout(Duration::from_secs(5));
-                worker_finished.store(true, Ordering::Release);
-            }
-            false
-        })
+        pool.start(
+            1,
+            2,
+            || true,
+            move || {
+                if let Some(wait) = wait.lock().unwrap().take() {
+                    let _ = started.send(());
+                    let _ = wait.recv_timeout(Duration::from_secs(5));
+                    worker_finished.store(true, Ordering::Release);
+                }
+                false
+            },
+        )
         .unwrap();
         worker_entered.recv_timeout(Duration::from_secs(5)).unwrap();
         assert!(!finished.load(Ordering::Acquire));
@@ -351,7 +379,7 @@ mod tests {
         host.remove_orphans().unwrap();
         host.install().unwrap();
         let mut pool = NetworkPool::new(Arc::clone(&host), 2, 200_000);
-        pool.start(1, 2, || true).unwrap();
+        pool.start(1, 2, || true, || true).unwrap();
         wait_ready(&pool, 1);
         let (slot, first, prepared) = pool.claim(Uuid::new_v4()).unwrap();
         assert!(prepared && first.matches_slot(slot));
@@ -535,7 +563,7 @@ mod tests {
         drop(pool);
 
         let mut pool = NetworkPool::new(Arc::clone(&host), 128, 200_000);
-        pool.start(100, 128, || true).unwrap();
+        pool.start(100, 128, || true, || true).unwrap();
         wait_ready(&pool, 100);
         let slots = pool.state.slots();
         assert_eq!(slots.ready.len(), 100);
@@ -551,6 +579,10 @@ mod tests {
         );
         let idle = slots.ready[0].1.clone();
         drop(slots);
+        pool.shutdown().unwrap();
+        assert!(pool.prepared_networks().is_empty());
+        assert_removed(&idle);
+        assert!(std::fs::read_dir("/run/netns").unwrap().next().is_none());
         drop(pool);
         assert_removed(&idle);
         host.remove_orphans().unwrap();
@@ -662,5 +694,34 @@ with socket.create_connection(('192.0.2.250', 443), timeout=1) as conn:
 
         host.ip(&["netns", "del", guest]).unwrap();
         host.ip(&["netns", "del", peer]).unwrap();
+    }
+    #[test]
+    fn refill_waits_for_the_live_upgrade_fence_to_be_removed() {
+        let host = Arc::new(HostNetwork(
+            tempfile::tempfile().unwrap(),
+            Mutex::new(false),
+        ));
+        let fence_dir = tempfile::tempdir().unwrap();
+        let fence = fence_dir.path().join(".paperplanes-upgrade");
+        std::fs::write(&fence, "").unwrap();
+        let worker_fence = fence.clone();
+        let mut pool = NetworkPool::new(host, 2, 200_000);
+        let (attempted, attempts) = std::sync::mpsc::channel();
+        pool.start(
+            1,
+            2,
+            move || crate::firecracker::upgrade_handoff::refill_allowed(&worker_fence),
+            move || {
+                let _ = attempted.send(());
+                false
+            },
+        )
+        .unwrap();
+        assert!(matches!(
+            attempts.recv_timeout(Duration::from_millis(350)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        ));
+        std::fs::remove_file(fence).unwrap();
+        attempts.recv_timeout(Duration::from_secs(3)).unwrap();
     }
 }

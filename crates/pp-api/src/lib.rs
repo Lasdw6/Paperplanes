@@ -114,13 +114,17 @@ pub struct Health {
 pub enum HealthStatus {
     Ok,
     StorageUnavailable,
+    UpgradeRecoveryDegraded,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize, ToSchema)]
 pub struct RecoveryHealth {
-    /// A reconciliation, warm-pool, or backup check is degraded.
+    /// A reconciliation, warm-pool, backup, or reattachment check is degraded.
     pub degraded: bool,
     pub reconciliation: RecoveryCheck<ReconciliationStatus>,
+    /// Reattached guests still paused in the hypervisor but running in the catalog.
+    #[serde(default)]
+    pub unexpected_paused_sandboxes: usize,
     /// Most recent warm-pool health reported by the node, keyed by profile ID.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub warm_pools: BTreeMap<String, RecoveryCheck<WarmPoolStatus>>,

@@ -1,6 +1,7 @@
 use super::*;
 
 pub(super) const STAGING_PREFIX: &str = ".state-backup-";
+const CAPTURE_PAUSE: &str = "backup-pause.json";
 const CAPTURE_RPC_TIMEOUT: Duration = Duration::from_secs(3);
 const RESUME_ATTEMPTS: usize = 3;
 const RESUME_RETRY_DELAY: Duration = Duration::from_millis(50);
@@ -91,26 +92,35 @@ impl Firecracker {
                 operation: "capture disk",
             });
         }
+        let marker = machine.directory.join(CAPTURE_PAUSE);
         let resume = || {
-            resume_after_capture(
+            resume_capture(
                 id,
+                &machine.directory,
+                machine.uid(),
                 &machine.backup_resume_failed,
-                || set_state(&machine, "Resumed"),
-                || machine.state(CreateCheck::default(), CAPTURE_RPC_TIMEOUT),
-            )
+            )?;
+            machine.reattached_paused.store(false, Ordering::Release);
+            clear_capture_pause(&machine.directory).map_err(driver_error)?;
+            Ok(())
         };
         let capture = || capture_writable_disk(&source, &disk);
-        let captured_at_ms =
-            if state == "Paused" && !machine.backup_resume_failed.load(Ordering::Acquire) {
-                capture()?
-            } else {
-                // A later capture can recover a VM already paused by a failed
-                // capture. Keep deliberate pauses on the separate path above.
-                if state == "Paused" {
-                    resume()?;
-                }
-                capture_with_resume(|| set_state(&machine, "Paused"), capture, resume)?
-            };
+        let captured_at_ms = if state == "Paused" && !marker.try_exists().map_err(driver_error)? {
+            capture()?
+        } else {
+            // A later capture can recover a VM already paused by a failed capture.
+            if state == "Paused" {
+                resume()?;
+            }
+            // Persist the intent before PATCH. The daemon can die before the
+            // pause reply, or at any point before the VM is running again.
+            write_json(&marker, &()).map_err(driver_error)?;
+            capture_with_resume(
+                || set_state(&machine.directory, machine.uid(), "Paused"),
+                capture,
+                resume,
+            )?
+        };
         Ok((disk, layout, captured_at_ms))
     }
 
@@ -164,6 +174,66 @@ impl Firecracker {
             check,
         )?;
         self.start_checked(id, check)
+    }
+}
+
+pub(super) fn recover_capture_pause(
+    id: Uuid,
+    directory: &Path,
+    uid: u32,
+    state: &str,
+    resume_failed: &AtomicBool,
+) -> io::Result<bool> {
+    if !directory.join(CAPTURE_PAUSE).try_exists()? {
+        return Ok(state == "Paused");
+    }
+    match state {
+        "Running" => {}
+        "Paused" => {
+            if let Err(error) = resume_capture(id, directory, uid, resume_failed) {
+                tracing::error!(sandbox = %id, %error, "could not recover interrupted backup capture");
+                return Ok(true);
+            }
+        }
+        _ => {
+            return Err(io::Error::other(format!(
+                "unexpected VM state with a backup pause: {state}"
+            )));
+        }
+    }
+    clear_capture_pause(directory)?;
+    Ok(false)
+}
+
+fn resume_capture(
+    id: Uuid,
+    directory: &Path,
+    uid: u32,
+    resume_failed: &AtomicBool,
+) -> Result<(), VmmError> {
+    resume_after_capture(
+        id,
+        resume_failed,
+        || set_state(directory, uid, "Resumed"),
+        || {
+            socket::vm_state(api(
+                &directory.join("root/api.sock"),
+                uid,
+                "GET",
+                "/",
+                serde_json::Value::Null,
+                CreateCheck::default(),
+                CAPTURE_RPC_TIMEOUT,
+            )?)
+        },
+    )
+}
+
+pub(super) fn clear_capture_pause(directory: &Path) -> io::Result<()> {
+    match fs::remove_file(directory.join(CAPTURE_PAUSE)) {
+        Ok(()) => File::open(directory)?.sync_all(),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
     }
 }
 
@@ -243,10 +313,10 @@ fn resume_after_capture(
     )))
 }
 
-fn set_state(machine: &Machine, state: &str) -> Result<(), VmmError> {
+fn set_state(directory: &Path, uid: u32, state: &str) -> Result<(), VmmError> {
     api(
-        &machine.root().join("api.sock"),
-        machine.uid(),
+        &directory.join("root/api.sock"),
+        uid,
         "PATCH",
         "/vm",
         json!({ "state": state }),
@@ -260,7 +330,87 @@ fn set_state(machine: &Machine, state: &str) -> Result<(), VmmError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::cell::Cell;
+    use std::{
+        cell::Cell,
+        io::{Read, Write},
+        os::unix::net::{UnixListener, UnixStream},
+    };
+
+    fn accept_capture_request(listener: &UnixListener) -> UnixStream {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    stream
+                        .set_read_timeout(Some(Duration::from_secs(3)))
+                        .unwrap();
+                    return stream;
+                }
+                Err(error)
+                    if error.kind() == io::ErrorKind::WouldBlock && Instant::now() < deadline =>
+                {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(error) => panic!("did not receive the Firecracker request: {error}"),
+            }
+        }
+    }
+
+    #[test]
+    fn reattach_resumes_capture_pauses_and_preserves_unmarked_pauses() {
+        let jail = tempfile::tempdir().unwrap();
+        let root = jail.path().join("root");
+        fs::create_dir(&root).unwrap();
+        let listener = UnixListener::bind(root.join("api.sock")).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let id = Uuid::new_v4();
+        let uid = unsafe { libc::geteuid() };
+        let failed = AtomicBool::new(false);
+        // An unmarked pause may have been requested by the user. Stale
+        // markers on a running VM only need to be removed.
+        assert!(recover_capture_pause(id, jail.path(), uid, "Paused", &failed).unwrap());
+        let marker = jail.path().join(CAPTURE_PAUSE);
+        write_json(&marker, &()).unwrap();
+        assert!(!recover_capture_pause(id, jail.path(), uid, "Running", &failed).unwrap());
+        assert!(!marker.exists());
+        write_json(&marker, &()).unwrap();
+
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                let mut patch = accept_capture_request(&listener);
+                let mut request = [0; 256];
+                let count = patch.read(&mut request).unwrap();
+                assert!(request[..count].starts_with(b"PATCH /vm "));
+                assert!(marker.exists());
+                patch.write_all(b"HTTP/1.1 204 No Content\r\n\r\n").unwrap();
+                let mut get = accept_capture_request(&listener);
+                let count = get.read(&mut request).unwrap();
+                assert!(request[..count].starts_with(b"GET / "));
+                assert!(marker.exists());
+                get.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 19\r\n\r\n{\"state\":\"Running\"}",
+                )
+                .unwrap();
+            });
+            assert!(!recover_capture_pause(id, jail.path(), uid, "Paused", &failed).unwrap());
+        });
+        assert!(!failed.load(Ordering::Acquire));
+        assert!(!marker.exists());
+    }
+
+    #[test]
+    fn reattach_flags_a_backup_pause_when_firecracker_cannot_resume() {
+        let jail = tempfile::tempdir().unwrap();
+        let marker = jail.path().join(CAPTURE_PAUSE);
+        write_json(&marker, &()).unwrap();
+        let failed = AtomicBool::new(false);
+        let uid = unsafe { libc::geteuid() };
+        assert!(
+            recover_capture_pause(Uuid::new_v4(), jail.path(), uid, "Paused", &failed).unwrap()
+        );
+        assert!(failed.load(Ordering::Acquire));
+        assert!(marker.exists());
+    }
 
     #[test]
     fn capture_retries_resume_after_successful_reflink() {
