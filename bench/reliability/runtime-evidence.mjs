@@ -7,6 +7,8 @@ const releaseVersion = /^v\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
 const bootId = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 const positiveInteger = (value) => Number.isSafeInteger(value) && value > 0;
 const identityIntervalMs = 35_000;
+const observationWindow = ({ elapsed_ms: from, observed_elapsed_ms: to }) =>
+  Number.isFinite(from) && Number.isFinite(to) && from <= to ? [from, to] : undefined;
 
 export const defaultCommandGapMs = 30_000;
 export const preservesNode = (identity) => /^v2-reattach-[0-9A-Za-z.-]+$/.test(identity?.node_protocol ?? '');
@@ -48,20 +50,22 @@ export function runtimePhases(start, finish, scheduled, host, releases, outages)
     const observations = upgrade.rows.filter(({ outcome }) => outcome === 'runtime-build');
     const [observed] = observations;
     const injected = upgrade.rows.find(({ outcome }) => outcome === 'injection-result');
-    if (observations.length !== 1 || !injected || !Number.isFinite(observed.elapsed_ms) || observed.elapsed_ms < injected.elapsed_ms ||
-        observed.elapsed_ms >= upgrade.end.elapsed_ms) return;
+    const window = observed && observationWindow(observed);
+    if (observations.length !== 1 || !injected || !window || window[0] < injected.elapsed_ms ||
+        window[1] >= upgrade.end.elapsed_ms || window[1] - window[0] > identityIntervalMs) return;
     const proof = injected.injection;
     tested = runtimeIdentity(observed.runtime_build);
     if (!releases?.predecessor || !matchesBuild(baseline, releases.predecessor) ||
         !tested || proof?.before_sha256 !== baseline.binary_sha256 || proof.before_version !== baseline.version ||
         proof.after_sha256 !== tested.binary_sha256 || proof.after_version !== tested.version ||
         tested.binary_sha256 === baseline.binary_sha256 || tested.node_protocol !== baseline.node_protocol) return;
-    successorAt = observed.elapsed_ms;
+    successorAt = window[1];
     transition = [upgrade.inject.elapsed_ms, successorAt];
   }
   if (!releases || !matchesBuild(tested, releases.candidate) || !isDeepStrictEqual(final, tested)) return;
 
-  const observedAt = [successorAt, finish.measured_ms];
+  const observations = [[successorAt, successorAt], [finish.measured_ms, finish.measured_ms]];
+  let timely = true;
   for (const sample of host) {
     if (!Number.isFinite(sample.elapsed_ms) || sample.elapsed_ms < 0) continue;
     if (transition && sample.elapsed_ms <= transition[1] && sample.observed_elapsed_ms >= transition[0]) continue;
@@ -73,15 +77,24 @@ export function runtimePhases(start, finish, scheduled, host, releases, outages)
       if (service?.file_id || service?.ready) return;
       complete = false;
     }
-    if (complete && identity === tested && sample.elapsed_ms <= finish.measured_ms) observedAt.push(sample.elapsed_ms);
+    if (identity !== tested || sample.elapsed_ms >= finish.measured_ms) continue;
+    const window = observationWindow(sample);
+    if (!window) return;
+    const slow = window[1] - window[0] > identityIntervalMs;
+    if (slow) timely = false;
+    if (complete || slow) observations.push([window[0], Math.min(window[1], finish.measured_ms)]);
   }
-  observedAt.sort((a, b) => a - b);
-  const gaps = observedAt.slice(1).flatMap((to, index) => {
-    const from = observedAt[index];
-    return to - from > identityIntervalMs ? [[from, to]] : [];
-  });
+  observations.sort(([a], [b]) => a - b);
+  const gaps = [];
+  for (const [index, [, to]] of observations.slice(1).entries()) {
+    const [from] = observations[index];
+    if (to - from <= identityIntervalMs) continue;
+    const previous = gaps.at(-1);
+    if (previous && from <= previous[1]) previous[1] = Math.max(previous[1], to);
+    else gaps.push([from, to]);
+  }
   const measuredMs = finish.measured_ms - successorAt - gaps.reduce((total, [from, to]) => total + to - from, 0);
-  const covered = gaps.every(([from, to]) => outages.some(([start, end]) =>
+  const covered = timely && gaps.every(([from, to]) => outages.some(([start, end]) =>
     from >= start - identityIntervalMs && to <= end + identityIntervalMs));
   return { baseline, tested: { ...tested, commit: releases.candidate.commit }, successorAt, measuredMs, gaps, covered };
 }

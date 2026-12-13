@@ -4,7 +4,7 @@ import { rebootInterruption, rebootTiming } from './interruptions.mjs';
 import { defaultCommandGapMs, measuredRuntimeAttempt, nodeContinuity, preservesNode, runtimeIdentity, runtimePhases } from './runtime-evidence.mjs';
 import { releasePredecessor } from './runtime-releases.mjs';
 import { attemptFault, checkCredits, evidenceFormat, exposure, finishSandboxDelete, leftovers, missingInventories,
-  faultScenario, nodeContinuityCheck, nodeRestartFault, observeSandboxSample, offlineSli, recoveryAfter, recoveryProbeRole, releaseGate, scenarios, scoreFault,
+  faultScenario, nodeContinuityCheck, nodeRestartFault, observeSandboxSample, offlineSli, preFaultLosses, recoveryAfter, recoveryProbeRole, releaseGate, scenarios, scoreFault,
   simultaneousRoleExposure, SoakCounters, storageAdmissions, unexpectedNeighborDeaths, unattributedNetwork,
   untrackedFindings, verifiedExec, verifySandboxLive } from './results.mjs';
 
@@ -116,7 +116,7 @@ function lifecycle(events, samples, scheduled) {
         const retiring = deletes.get(vm.id)?.some((row) => row.elapsed_ms <= vm.missing.at);
         vm.end = vm.missing.at;
         live.delete(vm);
-        survival.push({ operation: 'survival', elapsed_ms: vm.end, id: vm.id, role: vm.role,
+        survival.push({ operation: 'survival', elapsed_ms: vm.end, observed_elapsed_ms: at, id: vm.id, role: vm.role,
           outcome: retiring ? 'retired' : planned ? 'planned-loss' : 'death' });
       }
     } else if (acknowledged(event) && !machines.has(event.id)) {
@@ -194,12 +194,16 @@ function replayFault(current, context) {
   }
   if (cohort.some((vm) => !machines.has(vm.id) || vm.sha256 !== sinceSeed.get(vm.id) ||
       machines.get(vm.id).role !== vm.role)) return finish();
+  const deathsAt = new Map(survival.map((row) => [row.id, row.observed_elapsed_ms]));
+  const removedBefore = (id, cutoff) => deletes.get(id)?.some((row) => [204, 404].includes(row.status) &&
+    row.observed_elapsed_ms <= cutoff) || deathsAt.get(id) <= cutoff;
+  let committed;
   if (preserving || name === 'upgrade') {
     const captured = preserving ? inject.fleet : injected?.active_sandboxes?.map(({ id }) => id);
-    const acknowledged = new Set(known.filter((row) => completeAt(row) <= elapsed_start_ms &&
-      (machines.get(row.id)?.end ?? Infinity) >= elapsed_start_ms).map(({ id }) => id));
-    const complete = Array.isArray(captured) && captured.length > 0 && captured.length === acknowledged.size &&
-      new Set(captured).size === captured.length && captured.every((id) => acknowledged.has(id));
+    committed = new Set(known.filter((row) => completeAt(row) <= elapsed_start_ms &&
+      !removedBefore(row.id, elapsed_start_ms)).map(({ id }) => id));
+    const complete = Array.isArray(captured) && captured.length > 0 && captured.length === committed.size &&
+      new Set(captured).size === captured.length && captured.every((id) => committed.has(id));
     check('pre-fault sandbox cohort complete', undefined, complete);
     if (!complete) return finish();
   }
@@ -212,7 +216,8 @@ function replayFault(current, context) {
   if (spec.losesFleet && (!Array.isArray(inject.fleet) || cohort.some((vm) => !inject.fleet.includes(vm.id)) ||
       known.some((row) => row.role !== recoveryProbeRole && row.role !== 'pairing' &&
         completeAt(row) <= elapsed_start_ms && completeAt(row) <= duration &&
-        (machines.get(row.id)?.end ?? Infinity) >= start.elapsed_ms && !inject.fleet.includes(row.id)))) return finish();
+        (nodeRestartFault(name) ? !removedBefore(row.id, start.elapsed_ms) : (machines.get(row.id)?.end ?? Infinity) >= start.elapsed_ms) &&
+        !inject.fleet.includes(row.id)))) return finish();
   if (!injected || injected.observation_error || injected.restored === false) return finish();
   check('fault applied', undefined, injected.applied === true);
   let origin = injected.restored_unix_ms ?? injected.active_to_ms ?? injected.active_from_ms ?? inject.time_ms;
@@ -258,8 +263,9 @@ function replayFault(current, context) {
     ((machines.get(vm.id)?.end ?? Infinity) >= first.elapsed_ms ||
       survival.some((event) => event.id === vm.id && event.outcome === 'death' &&
         event.elapsed_ms >= elapsed_start_ms && event.elapsed_ms < first.elapsed_ms)));
+  const successorObserved = name === 'upgrade' ? only(rows, (row) => row.outcome === 'runtime-build')?.time_ms : origin;
   fault.sentinel_heartbeats = faultEvents.filter((row) => row.phase === 'heartbeat' && verifiedExec(row, evidenceFormat) &&
-    row.started_ms >= origin && sentinels.some((vm) => vm.id === row.id));
+    row.started_ms >= Math.max(origin, successorObserved) && sentinels.some((vm) => vm.id === row.id));
   if (spec.preserve) check('surviving sentinels preserved', sentinels.map((vm) => vm.id),
     sentinels.length > 0 && sentinels.every((vm) => present(first, vm.id, networks[vm.id]?.instance_id) &&
       first.sqlite?.active?.[vm.id]));
@@ -282,10 +288,12 @@ function replayFault(current, context) {
     check('warm pool repopulated', first.node_diagnostics?.instances.find((vm) => vm.internal &&
       first.cgroups?.[vm.instance_id]?.length)?.instance_id);
   }
+  const losses = committed && preFaultLosses(committed, [...faultEvents, ...survival.filter((row) =>
+    row.observed_elapsed_ms >= elapsed_start_ms && row.observed_elapsed_ms < elapsed_end_ms)]);
   if (preserving) {
     const evidence = nodeContinuity({ fleet: inject.fleet, before, after: first, samples, probes: rows,
       dispatch: elapsed_start_ms, ready: fault.generation.observed_elapsed_ms, end: elapsed_end_ms, limit: commandGapMs,
-      losses: survival.filter((row) => row.elapsed_ms >= elapsed_start_ms && row.elapsed_ms < elapsed_end_ms) });
+      losses });
     check(nodeContinuityCheck, evidence, Boolean(evidence));
   }
   if (name === 'crash-host') check('offline disk integrity before node cleanup', cohort.map(({ id, sha256 }) => ({ id, sha256 })));
@@ -307,7 +315,7 @@ function replayFault(current, context) {
   }
   if (name === 'spot-notice') check('new creates receive the Spot drain reason', during.filter((row) => row.operation === 'create'));
   if (name === 'upgrade' && !injected.active_sandboxes?.some((vm) => vm.state === 'running' &&
-    machines.get(vm.id)?.born <= elapsed_start_ms && (machines.get(vm.id)?.end ?? Infinity) >= elapsed_start_ms)) return finish();
+    committed.has(vm.id))) return finish();
   fault.resource_audit = replayAudit({ current, started: start.elapsed_ms, recovered: fault.sli_end_elapsed_ms,
     first, second, deletes, networks, known, duration, runId });
   fault.leaks = fault.resource_audit.leaks ?? null;
@@ -345,6 +353,7 @@ function replayFault(current, context) {
   if (name === 'upgrade') {
     check('next version installed under load', undefined, injected.installed === true);
     check('injected upgrade rolled back with original VMs', injected.rollback, injected.rollback_verified === true);
+    check('pre-fault sandboxes survived', losses.map(({ id }) => id), losses.length === 0);
   }
   return finish();
 }

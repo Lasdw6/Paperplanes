@@ -165,6 +165,7 @@ async function runFaultScenario(t, name, admissionLimit,
   const profile = JSON.parse(readFileSync(new URL('../../profiles/agent.json', import.meta.url), 'utf8'));
   const helperSha = 'd'.repeat(64);
   const runtimeSha = 'e'.repeat(64);
+  const candidateSha = 'c'.repeat(64);
   const metadata = { host: 'fake-host', profile, helper_sha256: helperSha, services: {
     'paperplanes-node': { flags: { '--sandbox-dir': '/fake/sandboxes' } },
     'paperplanes-server': { sha256: runtimeSha, flags: { '--max-sandboxes': String(admissionLimit) } },
@@ -173,7 +174,30 @@ async function runFaultScenario(t, name, admissionLimit,
     knee: { last_pass: collateralDeath ? 4 : reattachNode ? 3 : name === 'kill-vmm' ? 2 : 1 }, host: metadata }));
   const plan = join(dir, 'plan.json');
   const hook = join(dir, 'restart-hook');
-  if (restartHook) {
+  if (name === 'upgrade') {
+    writeFileSync(hook, `#!/usr/bin/env node
+const fs = require('node:fs');
+const { active_sandboxes } = JSON.parse(process.env.PP_RELIABILITY_CONTEXT);
+const instances = Object.fromEntries(active_sandboxes.map(({ id }) => [id, {
+  instance_id: id, pid: 1000 + parseInt(id.slice(0, 8), 16), start_ticks: 1,
+}]));
+const boots = Object.fromEntries(active_sandboxes.map(({ id }) => [id, id]));
+const before_version = 'v0.1.0-alpha.14', after_version = 'v0.1.0-alpha.15';
+const before_sha256 = ${JSON.stringify(runtimeSha)}, after_sha256 = ${JSON.stringify(candidateSha)};
+const active_from_ms = Date.now();
+setTimeout(() => {
+  const active_to_ms = Date.now();
+  fs.writeFileSync(${JSON.stringify(windowFile)}, JSON.stringify({ upgraded: true, active_to_ms }));
+  console.log(JSON.stringify({ applied: true, stock_installer: true, installed: true, active_from_ms, active_to_ms,
+    before_version, after_version, candidate_version: after_version,
+    before_sha256, after_sha256, candidate_sha256: after_sha256,
+    rollback_verified: true, active_sandboxes, instances_before: instances, instances_after: instances,
+    guest_boot_ids_before: boots, guest_boot_ids_after: boots,
+    rollback: { injected: true, exit_code: 2, restored_version: before_version, restored_sha256: before_sha256,
+      instances, guest_boot_ids: boots }, forward: { exit_code: 0 } }));
+}, 250);
+`, { mode: 0o755 });
+  } else if (restartHook) {
     writeFileSync(hook, `#!/usr/bin/env node
 const fs = require('node:fs');
 const dispatch_ms = Date.now();
@@ -182,7 +206,8 @@ fs.writeFileSync(${JSON.stringify(windowFile)}, JSON.stringify(result));
 console.log(JSON.stringify(result));
 `, { mode: 0o755 });
   }
-  writeFileSync(plan, JSON.stringify(name ? [{ name, at: faultAt, hold: 8, hook: restartHook ? [hook] : undefined }] : []));
+  writeFileSync(plan, JSON.stringify(name ? [{ name, at: faultAt, hold: 8,
+    hook: restartHook || name === 'upgrade' ? [hook] : undefined }] : []));
   const eventsFile = join(out, 'events.jsonl');
   const hostFile = join(out, 'host.jsonl');
   const staleRows = new Map();
@@ -227,9 +252,10 @@ function sample(details = {}, missingId) {
 }
 if (action === 'metadata') console.log(${JSON.stringify(JSON.stringify(metadata))});
 else if (action === 'runtime-build') {
-  const identity = { binary_sha256: ${JSON.stringify(runtimeSha)}, file_id: 'f'.repeat(64),
+  const identity = { binary_sha256: window.upgraded ? ${JSON.stringify(candidateSha)} : ${JSON.stringify(runtimeSha)},
+    file_id: (window.upgraded ? 'b' : 'f').repeat(64),
     node_protocol: ${JSON.stringify(reattachNode ? 'v2-reattach-7' : 'v2')}, state_schema: 3 };
-  console.log(JSON.stringify({ version: 'v0.1.0-alpha.14', services: {
+  console.log(JSON.stringify({ version: window.upgraded ? 'v0.1.0-alpha.15' : 'v0.1.0-alpha.14', services: {
     'paperplanes-node': { ...identity, pid: 101 }, 'paperplanes-server': { ...identity, pid: 201 },
   } }));
 }
@@ -768,6 +794,18 @@ test('reattaching node restart witnesses every guest and restores parked state',
   assert.equal(pre.boot_id, post.boot_id);
   assert.ok(events.some((row) => row.id === parked && row.operation === 'pause' && row.outcome === 'ok' &&
     row.elapsed_ms > post.elapsed_ms));
+});
+
+test('a live upgrade resumes workload sessions before scoring their real heartbeats', { ...fixtureOptions, timeout: 120_000 }, async (t) => {
+  const { report, events } = await runFaultScenario(t, 'upgrade', 4, { reattachNode: true });
+  const [fault] = report.faults;
+  assert.equal(fault.status, 'pass', JSON.stringify(fault.checks.filter(({ passed }) => !passed)));
+  const inject = events.find((row) => row.operation === 'fault' && row.outcome === 'inject');
+  const verified = events.find((row) => row.operation === 'fault' && row.outcome === 'runtime-build');
+  for (const vm of inject.cohort.filter(({ role }) => ['agent', 'parked'].includes(role))) {
+    assert.ok(events.some((row) => row.id === vm.id && row.phase === 'heartbeat' && row.outcome === 'ok' &&
+      row.elapsed_ms > verified.observed_elapsed_ms && row.observed_elapsed_ms < fault.elapsed_end_ms), vm.role);
+  }
 });
 
 test('round-8 runner regressions', { ...fixtureOptions, concurrency: 2, timeout: 120_000 }, async (t) => {

@@ -178,7 +178,7 @@ const upgradeInstances = map(id, schema({ instance_id: id, ...fields('pid start_
 const upgradeAttempt = schema({
   ...fields('started_ms finished_ms exit_code'),
   ...fields('injected timed_out', bool), restored_version: version, restored_sha256: hash,
-  output: fingerprint, instances: upgradeInstances,
+  output: fingerprint, instances: upgradeInstances, guest_boot_ids: map(id, id),
   handoff: schema({ state: oneOf(words('committed rolled_back')), operation_id: id, acknowledged_survivors: array(id) }),
 });
 const injection = schema({
@@ -193,6 +193,7 @@ const injection = schema({
   ...fields('details observation_error apply_error restore_error output stderr', fingerprint),
   service, disks, dispatched: array(id), active_sandboxes: array(schema({ id, state: oneOf(words('running paused')) })),
   instances_before: upgradeInstances, instances_after: upgradeInstances, rollback: upgradeAttempt, forward: upgradeAttempt,
+  guest_boot_ids_before: map(id, id), guest_boot_ids_after: map(id, id),
   independent_probe: schema({ ...fields('status exit_code started_ms finished_ms'), sandbox_id: id, sha256: hash, route: fingerprint }),
 });
 const cohortEntry = schema({ id, instance_id: id, role, sha256: hash });
@@ -215,6 +216,7 @@ export function archiveEvent(row) {
 
 const auditCheck = (value) => Array.isArray(value) ? array(finding)(value) : resourceAudit(value);
 const checkSchemas = {
+  'pre-fault sandboxes survived': array(id),
   'pre-fault sandbox processes and guests preserved': array(schema({ id, boot_id: id, ...fields('pid start_ticks command_gap_ms') })),
   'service process replaced': generation, 'three fresh create and exec round trips': recovery,
   'no fault resource leaks': auditCheck, 'launch disk credit balance': creditCheck, 'SQLite quick_check': quickCheck,

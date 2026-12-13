@@ -15,7 +15,7 @@ import { verifyPilotArtifact } from './pilot-artifact.mjs';
 import { replaySoak } from './replay.mjs';
 import { defaultCommandGapMs, nodeContinuity, preservesNode, runtimeIdentity } from './runtime-evidence.mjs';
 import { releasePredecessor, runtimeVersionPattern, verifyRuntimeReleases } from './runtime-releases.mjs';
-import { attemptFault, checkCredits, createOutcome, execOutcome, evidenceFormat, exposure, faultSandboxes, faultScenario, finishSandboxDelete, freshContinuity, killVmmTargets, leftovers, missingInventories, nodeContinuityCheck, nodeRestartFault, observeSandboxSample, offlineSli, recoveryAfter, recoveryProbeRole, releaseGate, replacementGeneration, retiringSandbox, scenarios, scoreFault, simultaneousRoleExposure, SoakCounters, storageAdmissions, summarizeProbes, unexpectedNeighborDeaths, unattributedNetwork, untrackedFindings, verifiedExec, verifyGuestLiveness } from './results.mjs';
+import { attemptFault, checkCredits, createOutcome, execOutcome, evidenceFormat, exposure, faultSandboxes, faultScenario, finishSandboxDelete, freshContinuity, killVmmTargets, leftovers, missingInventories, nodeContinuityCheck, nodeRestartFault, observeSandboxSample, offlineSli, preFaultLosses, recoveryAfter, recoveryProbeRole, releaseGate, replacementGeneration, retiringSandbox, scenarios, scoreFault, simultaneousRoleExposure, SoakCounters, storageAdmissions, summarizeProbes, unexpectedNeighborDeaths, unattributedNetwork, untrackedFindings, verifiedExec, verifyGuestLiveness } from './results.mjs';
 
 const { values: options } = parseArgs({ options: {
   density: { type: 'string' }, fraction: { type: 'string', default: '0.8' },
@@ -111,7 +111,8 @@ function record(event, at = performance.now()) {
   appendFileSync(join(options.out, 'events.jsonl'), JSON.stringify(archiveEvent(row)) + '\n');
   counters.add(row, deadline - started, interruptions, evidenceFormat);
   eventsDuringRefresh?.push(row);
-  if (activeFault && attemptFault(row, [{ ...activeFault, sli_end_elapsed_ms: undefined }]) === activeFault.index) {
+  if (activeFault && (row.operation === 'survival' ? row.observed_elapsed_ms >= activeFault.elapsed_start_ms :
+    attemptFault(row, [{ ...activeFault, sli_end_elapsed_ms: undefined }]) === activeFault.index)) {
     activeFault.events.push(row);
   }
   if (row.operation === 'create' && row.role !== recoveryProbeRole && row.outcome === 'failed' && !row.status) {
@@ -515,16 +516,16 @@ async function session(vm, firstExec, lifetime, interval) {
   if (!firstExec) return;
   const end = Math.min(deadline, performance.now() + lifetime);
   let laps = 0;
-  const waitForNodeFault = async () => {
-    while (active() && (activeFault?.preserves_node || activeFault?.name === 'upgrade')) await sleep(100);
+  const waitForSessions = async () => {
+    while (active() && activeFault?.suspendsSessions) await sleep(100);
   };
   while (active() && !vm.death && (performance.now() < end || activeFault?.before.has(vm.id))) {
-    if (activeFault?.preserves_node || activeFault?.name === 'upgrade') await waitForNodeFault();
+    if (activeFault?.suspendsSessions) await waitForSessions();
     if (!active() || vm.death) break;
     if (vm.role === 'parked') await workloadMutation(pause(vm, true));
     await until(activeFault?.before.has(vm.id) ? performance.now() + interval : Math.min(end, performance.now() + interval));
     if (!active() || vm.death) break;
-    if (activeFault?.preserves_node || activeFault?.name === 'upgrade') await waitForNodeFault();
+    if (activeFault?.suspendsSessions) await waitForSessions();
     if (!active() || vm.death) break;
     if (vm.role === 'parked' && !await workloadMutation(pause(vm, false))) continue;
     await heartbeat(vm);
@@ -795,6 +796,7 @@ async function faultRun(scheduled) {
   let beforeHost = lastHost;
   const oldBoot = beforeHost?.boot_id;
   const fault = { ...scheduled, spec, start, before, oldBoot,
+    suspendsSessions: preserving || name === 'upgrade',
     ...(preserving && { preserves_node: true, nodeSamples: [], nodeProbes: [] }),
     lastOldBootUnixMs: lastHostReceived, pendingRetirementAtStart: [...live.values()].filter(retiringSandbox)
       .map((vm) => vm.id),
@@ -816,6 +818,7 @@ async function faultRun(scheduled) {
     fault.admission_pause_elapsed_ms = faultStarted - started;
   }
   const resumeWorkload = () => {
+    fault.suspendsSessions = false;
     workloadAdmission?.resolve();
     workloadAdmission = undefined;
   };
@@ -824,6 +827,7 @@ async function faultRun(scheduled) {
     const restored = await Promise.all(guests.map((vm) => pause(vm, true)));
     if (restored.some((ok) => !ok)) check(nodeContinuityCheck, false);
   };
+  let successorObserved;
   try {
     if (workloadAdmission) await Promise.all(workloadCreates);
     if (preserving || name === 'upgrade') await Promise.all(workloadMutations);
@@ -836,6 +840,7 @@ async function faultRun(scheduled) {
       fault.fleet = new Set([...fleetAtStart, ...history.slice(historyAtStart).map((vm) => vm.id), ...fleet.map((vm) => vm.id)]);
       fault.fleet_before_injection = [...fault.fleet];
     }
+    if (name === 'upgrade') fault.fleet_before_injection = fleet.map(({ id }) => id);
     if (preserving) {
       const guests = fleet.filter(({ state }) => state === 'running' || state === 'paused');
       fault.fleet_before_injection = guests.map(({ id }) => id);
@@ -902,9 +907,12 @@ async function faultRun(scheduled) {
     const injected = fault.injection = await injecting;
     record({ operation: 'fault', outcome: 'injection-result', name, fault: fault.index, injection: injected });
     if (name === 'upgrade' && injected.installed === true) {
+      const requested = performance.now();
       const observed = await host(['runtime-build'], 30_000);
       runningRuntime = runtimeIdentity(observed);
-      record({ operation: 'fault', outcome: 'runtime-build', name, fault: fault.index, runtime_build: observed });
+      successorObserved = Date.now();
+      record({ operation: 'fault', outcome: 'runtime-build', name, fault: fault.index,
+        time_ms: successorObserved, runtime_build: observed }, requested);
       if (!runningRuntime || runningRuntime.binary_sha256 !== injected.after_sha256) {
         throw new Error('Running runtime does not match the committed upgrade');
       }
@@ -1137,8 +1145,20 @@ async function faultRun(scheduled) {
     if (spec.preserve) {
       const sentinels = candidate.filter((vm) => vm.role !== 'ci' && vm.id !== injected.victim &&
         (!vm.end || vm.death));
-      fault.sentinel_heartbeats = fault.events.filter((e) => sentinels.some((vm) => vm.id === e.id) &&
-        e.phase === 'heartbeat' && verifiedExec(e, evidenceFormat) && e.started_ms >= recoveryOrigin);
+      const ids = new Set(sentinels.map(({ id }) => id));
+      const since = Math.max(recoveryOrigin, successorObserved ?? 0);
+      const heartbeats = () => fault.events.filter((e) => ids.has(e.id) && e.phase === 'heartbeat' &&
+        verifiedExec(e, evidenceFormat) && e.started_ms >= since);
+      fault.sentinel_heartbeats = heartbeats();
+      if (name === 'upgrade' && successorObserved !== undefined) {
+        // Long-lived sessions can take one 30-second cadence to run after resuming.
+        const heartbeatDeadline = performance.now() + Math.min(45_000, Math.max(0, stopBy - Date.now()));
+        while (active() && performance.now() < heartbeatDeadline &&
+            new Set(fault.sentinel_heartbeats.map(({ id }) => id)).size < ids.size) {
+          await sleep(Math.min(250, Math.max(0, heartbeatDeadline - performance.now())));
+          fault.sentinel_heartbeats = heartbeats();
+        }
+      }
       check('surviving sentinels preserved', sentinels.length > 0 && sentinels.every((vm) =>
         hasVmm(after, vm) && after.sqlite.active?.[vm.id] && fault.sentinel_heartbeats.some((e) => vm.id === e.id)),
       sentinels.map((vm) => vm.id));
@@ -1164,7 +1184,7 @@ async function faultRun(scheduled) {
       const evidence = nodeContinuity({ fleet: fault.fleet_before_injection, before: beforeHost, after,
         samples: fault.nodeSamples, probes: fault.nodeProbes, dispatch: fault.elapsed_start_ms,
         ready: fault.generation.observed_elapsed_ms, end: performance.now() - started, limit: maxCommandGapMs,
-        losses: fault.events.filter(({ operation }) => operation === 'survival') });
+        losses: preFaultLosses(fault.fleet_before_injection, fault.events) });
       check(nodeContinuityCheck, Boolean(evidence), evidence);
     }
     fault.leaks = audit.leaks ?? null;
@@ -1216,6 +1236,10 @@ async function faultRun(scheduled) {
       check('no unexpected non-victim deaths', fault.unexpected_deaths.length ? false : unresolved ? null : true,
         fault.unexpected_deaths);
     }
+    if (name === 'upgrade' && fault.fleet_before_injection) {
+      const losses = preFaultLosses(fault.fleet_before_injection, fault.events).map(({ id }) => id);
+      check('pre-fault sandboxes survived', losses.length === 0, losses);
+    }
     fault.status = scoreFault(fault, evidenceFormat);
     fault.recovery ??= { status: 'unobserved', round_trip_ms: null,
       reason: terminalInterruption ? 'host lost' : 'fault execution or observation incomplete' };
@@ -1230,7 +1254,8 @@ async function faultRun(scheduled) {
     activeFault = undefined;
     fault.end = Date.now();
     fault.elapsed_end_ms = performance.now() - started;
-    const { spec: _spec, hook: _hook, events: _events, generations: _generations, fleet: _fleet, oldBoot: _boot, firstNewBoot: _newBoot,
+    const { spec: _spec, hook: _hook, events: _events, generations: _generations, suspendsSessions: _suspended,
+      fleet: _fleet, oldBoot: _boot, firstNewBoot: _newBoot,
       lastOldBootUnixMs: _lastOldBoot, ...result } = fault;
     faults.push({ ...result, before: [...before] });
     if (interruption || fault.sli_end_elapsed_ms !== undefined) await refreshCounters();

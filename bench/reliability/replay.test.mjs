@@ -118,10 +118,13 @@ function fixture({ upgrading = true, reattaching = upgrading, compatiblePredeces
     if (name === 'upgrade') {
       const instances = Object.fromEntries(active.map(({ id, instance_id }, index) =>
         [id, { instance_id, pid: 100 + index, start_ticks: 5 }]));
+      const boots = Object.fromEntries(active.map(({ id }) => [id, id]));
       Object.assign(injection, {
         candidate_version: 'v1.2.3', before_sha256: sha('a'), after_sha256: sha('b'), candidate_sha256: sha('b'),
         instances_before: instances, instances_after: instances, rollback_verified: true,
-        rollback: { injected: true, exit_code: 2, restored_version: 'v1.2.2', restored_sha256: sha('a'), instances },
+        guest_boot_ids_before: boots, guest_boot_ids_after: boots,
+        rollback: { injected: true, exit_code: 2, restored_version: 'v1.2.2', restored_sha256: sha('a'), instances,
+          guest_boot_ids: boots },
         forward: { exit_code: 0 },
       });
     }
@@ -301,6 +304,21 @@ test('missing runtime identities cannot supply the candidate measurement window'
   assert.ok(replayed.gate.insufficient.includes('100 sandbox-hours'));
 });
 
+test('identity observations cover the successor at completion, including slow requests', () => {
+  const at = 6_000_000;
+  for (const delay of [14_000, 36_000]) {
+    const copy = structuredClone(bundle);
+    const sample = copy.host.find((row) => row.elapsed_ms === at + 25_000);
+    sample.elapsed_ms = at + 35_000;
+    sample.observed_elapsed_ms = sample.elapsed_ms + delay;
+    const replayed = replaySoak(copy);
+    assert.equal(replayed.runtime.covered, false, `request latency ${delay}`);
+    assert.ok(replayed.runtime.gaps.some(([from, to]) => from === at && to >= sample.observed_elapsed_ms));
+    assert.ok(replayed.runtime.measuredMs < positive.runtime.measuredMs);
+    assert.ok(replayed.slis.steady.survival.sandbox_hours < positive.slis.steady.survival.sandbox_hours);
+  }
+});
+
 test('a sandbox acknowledged after the cohort sample must be included before fault dispatch', () => {
   for (const name of ['kill-node', 'restart-node', 'upgrade']) {
     const copy = structuredClone(bundle);
@@ -311,6 +329,59 @@ test('a sandbox acknowledged after the cohort sample must be included before fau
       started_ms: epoch + at, time_ms: epoch + at + 1 }));
     const replayed = replaySoak(copy);
     assert.notEqual(replayed.faults.find((fault) => fault.name === name).status, 'pass', name);
+  }
+});
+
+test('a post-dispatch DELETE 404 cannot erase a pre-dispatch acknowledgement', () => {
+  for (const name of ['kill-node', 'restart-node', 'upgrade']) {
+    const copy = structuredClone(bundle);
+    const inject = copy.events.find((row) => row.name === name && row.outcome === 'inject');
+    const at = inject.elapsed_ms - 50;
+    const id = uuid(9999);
+    const event = (elapsed_ms, row) => archiveEvent({ id, role: 'ci', elapsed_ms, observed_elapsed_ms: elapsed_ms + 1,
+      duration_ms: 1, started_ms: epoch + elapsed_ms, time_ms: epoch + elapsed_ms + 1, ...row });
+    const created = event(at, { operation: 'create', state: 'running', outcome: 'ok', status: 201 });
+    const missing = event(at + 60, { operation: 'delete', outcome: 'absent', status: 404 });
+    copy.events.push(created, missing);
+    const fault = replaySoak(copy).faults.find((entry) => entry.name === name);
+    assert.equal(fault.checks.find((check) => check.name === 'pre-fault sandbox cohort complete')?.passed, false, name);
+    copy.events.pop();
+    copy.events.push(event(at + 25, { operation: 'delete', outcome: 'ok', status: 204 }));
+    const retired = replaySoak(copy).faults.find((entry) => entry.name === name);
+    assert.equal(retired.status, 'pass', name);
+  }
+});
+
+test('an included sandbox returning DELETE 404 after dispatch counts as lost', () => {
+  for (const name of ['kill-node', 'restart-node', 'upgrade']) {
+    const copy = structuredClone(bundle);
+    const inject = copy.events.find((row) => row.name === name && row.outcome === 'inject');
+    const { id, role } = inject.cohort.find((row) => row.role === 'ci');
+    const elapsed_ms = inject.elapsed_ms + 50;
+    for (const operation of ['delete', 'exec']) {
+      copy.events.push(archiveEvent({ operation, id, role, outcome: operation === 'delete' ? 'absent' : 'failed',
+        status: 404, elapsed_ms, observed_elapsed_ms: elapsed_ms + 1, duration_ms: 1,
+        started_ms: epoch + elapsed_ms, time_ms: epoch + elapsed_ms + 1 }));
+      const fault = replaySoak(copy).faults.find((entry) => entry.name === name);
+      assert.equal(fault.checks.find((check) => check.name === 'pre-fault sandbox cohort complete')?.passed, true, name);
+      assert.equal(fault.status, 'fail', `${name} ${operation}`);
+      copy.events.pop();
+    }
+  }
+});
+
+test('a reattaching upgrade rejects a guest reboot during either installer attempt', () => {
+  for (const phase of ['rollback', 'forward']) {
+    const copy = structuredClone(bundle);
+    const { injection } = copy.events.find((row) => row.name === 'upgrade' && row.outcome === 'injection-result');
+    const boots = Object.fromEntries(injection.active_sandboxes.map(({ id }) => [id, id]));
+    injection.guest_boot_ids_before = { ...boots };
+    injection.rollback.guest_boot_ids = { ...boots };
+    injection.guest_boot_ids_after = { ...boots };
+    const [{ id }] = injection.active_sandboxes;
+    const changed = phase === 'rollback' ? injection.rollback.guest_boot_ids : injection.guest_boot_ids_after;
+    changed[id] = uuid(9999);
+    assert.notEqual(replaySoak(copy).faults.find(({ name }) => name === 'upgrade').status, 'pass', phase);
   }
 });
 

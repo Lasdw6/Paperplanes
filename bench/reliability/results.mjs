@@ -50,6 +50,21 @@ export function unexpectedNeighborDeaths(events, victim) {
     .map((event) => event.id);
 }
 
+export function preFaultLosses(ids, events) {
+  const cohort = new Set(ids);
+  const deleted = new Map();
+  const completed = (event) => event.elapsed_ms + (event.duration_ms ?? 0);
+  for (const event of events) {
+    if (cohort.has(event.id) && event.operation === 'delete' && event.status === 204) {
+      deleted.set(event.id, Math.min(completed(event), deleted.get(event.id) ?? Infinity));
+    }
+  }
+  return events.filter((event) => cohort.has(event.id) &&
+    ((event.operation === 'survival' && event.outcome !== 'retired') ||
+      (['delete', 'exec', 'pause', 'resume'].includes(event.operation) && event.status === 404 &&
+        completed(event) < (deleted.get(event.id) ?? Infinity))));
+}
+
 export function finishSandboxDelete(vm, status, requested) {
   vm.end ??= status === 404 ? vm.lastLiveAt ?? vm.born : requested;
 }
@@ -303,7 +318,7 @@ const specificFaultChecks = {
   'clock-skew': ['host skew was observed and the clock restored'],
   'runner-loss': ['runner lost transport during partition', 'independent data-plane probe remained available'],
   'spot-notice': ['consumer observed the interruption notice', 'new creates receive the Spot drain reason'],
-  upgrade: ['next version installed under load', 'injected upgrade rolled back with original VMs'],
+  upgrade: ['next version installed under load', 'injected upgrade rolled back with original VMs', 'pre-fault sandboxes survived'],
 };
 
 export const nodeRestartFault = (name) => name === 'kill-node' || name === 'restart-node';
@@ -335,6 +350,7 @@ const count = (value) => Number.isSafeInteger(value) && value >= 0;
 const isRate = (value) => nonnegative(value) && value <= 1;
 const sha256 = (value) => typeof value === 'string' && /^[0-9a-f]{64}$/.test(value);
 const validPid = (value) => Number.isSafeInteger(value) && value > 0;
+const guestBootId = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 const sameIds = (expected, actual) => Array.isArray(expected) && Array.isArray(actual) && expected.length > 0 &&
   expected.length === actual.length && new Set(actual).size === actual.length && expected.every((id) => actual.includes(id));
 
@@ -398,7 +414,8 @@ function scenarioEvidence(fault, spec, checks, format) {
       row.error?.details?.resource === 'spot interruption');
   }
   if (name === 'upgrade') {
-    const { rollback, forward, instances_before, instances_after, active_sandboxes } = injection;
+    const { rollback, forward, instances_before, instances_after, active_sandboxes,
+      guest_boot_ids_before, guest_boot_ids_after } = injection;
     if (!Array.isArray(active_sandboxes)) return false;
     const ids = active_sandboxes.map((vm) => vm?.id);
     return injection.installed === true && injection.stock_installer === true &&
@@ -411,10 +428,13 @@ function scenarioEvidence(fault, spec, checks, format) {
       injection.after_sha256 === injection.candidate_sha256 &&
       sameIds(ids, Object.keys(instances_before ?? {})) &&
       sameIds(ids, Object.keys(instances_after ?? {})) && sameIds(ids, Object.keys(rollback.instances ?? {})) &&
+      [guest_boot_ids_before, rollback.guest_boot_ids, guest_boot_ids_after].every((boots) => sameIds(ids, Object.keys(boots ?? {}))) &&
       active_sandboxes.some((vm) => vm?.state === 'running') &&
       ids.every((id) => {
         const prior = instances_before[id];
-        return typeof prior?.instance_id === 'string' && validPid(prior.pid) && validPid(prior.start_ticks) &&
+        const boot = guest_boot_ids_before[id];
+        return guestBootId.test(boot ?? '') && rollback.guest_boot_ids[id] === boot && guest_boot_ids_after[id] === boot &&
+          typeof prior?.instance_id === 'string' && validPid(prior.pid) && validPid(prior.start_ticks) &&
           [instances_after[id], rollback.instances[id]].every((vm) => vm?.instance_id === prior.instance_id &&
             vm.pid === prior.pid && vm.start_ticks === prior.start_ticks);
       });
