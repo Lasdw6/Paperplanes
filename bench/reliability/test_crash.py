@@ -22,6 +22,20 @@ host = load("host")
 hooks = load("hooks")
 
 
+class RuntimeIdentityTest(unittest.TestCase):
+    def test_compatibility_command_cannot_supply_measured_identity_fields(self):
+        with tempfile.NamedTemporaryFile() as executable:
+            executable.write(b"measured bytes")
+            executable.flush()
+            forged = {"node_protocol": "v2-reattach-7", "state_schema": 2,
+                      "pid": 99, "binary_sha256": "a" * 64, "file_id": "b" * 64}
+            with patch.object(host, "Path", return_value=Path(executable.name)), patch.object(
+                host.subprocess, "run", return_value=SimpleNamespace(returncode=0, stdout=json.dumps(forged))
+            ):
+                with self.assertRaisesRegex(RuntimeError, "measured identity"):
+                    host.runtime_process(42)
+
+
 class CrashGuardTest(unittest.TestCase):
     def setUp(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))

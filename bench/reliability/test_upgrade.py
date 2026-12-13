@@ -1,4 +1,5 @@
 import importlib.util
+import io
 import json
 import os
 import subprocess
@@ -6,7 +7,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import hooks
 
@@ -20,6 +21,44 @@ def command(start, boot="same-boot"):
 
 
 class UpgradeUnderLoadTest(unittest.TestCase):
+    def test_soak_boot_probe_restores_paused_guest_on_success_and_failure(self):
+        sandbox = "00000000-0000-4000-8000-000000000001"
+        boot = "00000000-0000-4000-8000-000000000002"
+        for exit_code in (0, 1):
+            with self.subTest(exit_code=exit_code), tempfile.TemporaryDirectory() as folder:
+                token_file = Path(folder) / "operate"
+                token_file.write_text("fixture\n")
+                calls = []
+
+                def reply(method, path, body, headers):
+                    self.assertEqual(method, "POST")
+                    self.assertEqual(headers["Authorization"], "Bearer fixture")
+                    self.assertTrue(path.startswith(f"/v0/sandboxes/{sandbox}/"))
+                    calls.append(path.rsplit("/", 1)[-1])
+                    if calls[-1] == "exec":
+                        self.assertEqual(json.loads(body)["argv"], ["cat", "/proc/sys/kernel/random/boot_id"])
+
+                def response(value):
+                    result = io.BytesIO(json.dumps(value).encode())
+                    result.status = 200
+                    return result
+
+                connection = MagicMock()
+                connection.request.side_effect = reply
+                connection.getresponse.side_effect = map(response, (
+                    {"state": "running"}, {"exit_code": exit_code, "stdout": boot + "\n"}, {"state": "paused"},
+                ))
+                config = {"operate_token_file": str(token_file)}
+                active = [{"id": sandbox, "state": "paused"}]
+                with patch.object(hooks, "HTTPConnection", return_value=connection) as localhost:
+                    if exit_code:
+                        with self.assertRaisesRegex(ValueError, "Could not observe guest boot ID"):
+                            hooks.upgrade_guest_boots(config, active)
+                    else:
+                        self.assertEqual(hooks.upgrade_guest_boots(config, active), {sandbox: boot})
+                    self.assertTrue(all(call.args == ("127.0.0.1", 8080) for call in localhost.call_args_list))
+                self.assertEqual(calls, ["resume", "exec", "pause"])
+
     def test_command_gap_limit_applies_to_each_sandbox_in_both_phases(self):
         measurements = {
             "one": {"rollback_max_command_gap_ms": 30_000, "forward_max_command_gap_ms": 30_001},
@@ -154,3 +193,45 @@ class UpgradeUnderLoadTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "missing rollback guest evidence"):
                 hooks.upgrade(config, context, after_rollback=require_probe)
             self.assertEqual(attempts.call_count, 1)
+
+    def test_soak_upgrade_catches_a_guest_reboot_with_the_same_firecracker_process(self):
+        before = {"one": {"instance_id": "fixture", "pid": 1, "start_ticks": 10}}
+        config = {"installer": "/fixture/install.sh", "artifacts": "/fixture/dist", "checksums_sha256": "sums",
+                  "release": "v2.0.0", "installer_sha256": "installer", "operate_token_file": "/fixture/operate"}
+        context = {"active_sandboxes": [{"id": "one", "state": "running"}], "storage_dir": "/fixture/vms"}
+        original = "00000000-0000-4000-8000-000000000001"
+        restarted = "00000000-0000-4000-8000-000000000002"
+        for changed in (None, "rollback", "forward"):
+            with self.subTest(changed=changed):
+                phase = "before"
+
+                def attempt(command, inject):
+                    nonlocal phase
+                    phase = "rollback" if inject else "forward"
+                    output = "Injected live upgrade failure after verified reattachment." if inject else ""
+                    return {"started_ms": 10, "finished_ms": 20, "exit_code": 2 if inject else 0,
+                            "timed_out": False, "output": output}
+
+                def read(path):
+                    if path.name.endswith(".json"):
+                        return json.dumps({"state": "committed" if phase == "forward" else "rolled_back"})
+                    return "v2.0.0" if phase == "forward" else "v1.0.0"
+
+                def digest(path):
+                    if str(path).endswith("/bin/paperplanes"):
+                        return "new" if phase == "forward" else "old"
+                    return {"paperplanes": "new", "install.sh": "installer", "SHA256SUMS": "sums"}[Path(path).name]
+
+                def boots(*_):
+                    return {"one": restarted if changed == phase else original}
+
+                with patch.object(Path, "read_text", read), patch.object(hooks, "digest", digest), patch.object(
+                    hooks, "run",
+                ), patch.object(hooks, "upgrade_instances", return_value=before), patch.object(
+                    hooks, "upgrade_attempt", side_effect=attempt,
+                ) as attempts, patch.object(hooks, "upgrade_guest_boots", side_effect=boots):
+                    evidence = hooks.upgrade(config, context)
+                self.assertEqual(evidence["rollback_verified"], changed != "rollback")
+                self.assertEqual(evidence["installed"], changed is None)
+                self.assertEqual(attempts.call_count, 1 if changed == "rollback" else 2)
+                self.assertEqual(evidence["guest_boot_ids_before"], {"one": original})

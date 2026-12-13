@@ -9,9 +9,9 @@ import { fileURLToPath } from 'node:url';
 import { archiveEvent, archiveHost, archiveLogs, readVerifiedArchive } from './archive.mjs';
 import { publicationChecks, verifiedLeases } from './publication.mjs';
 import { replaySoak } from './replay.mjs';
-import { scenarios } from './results.mjs';
+import { faultScenario, nodeContinuityCheck, nodeRestartFault, scenarios } from './results.mjs';
 
-const duration = 24 * 3_600_000;
+const duration = 25 * 3_600_000;
 const epoch = 1_760_000_000_000;
 const sha = (letter) => letter.repeat(64);
 const uuid = (n) => '00000000-0000-4000-8000-' + n.toString(16).padStart(12, '0');
@@ -28,7 +28,8 @@ const lease = { run_id: uuid(3), runtime_version: runtime.version, started_unix_
 const pilot = { version: 'v2.3.4', commit: 'b'.repeat(40), binary_sha256: sha('e'), artifact_sha256: sha('f') };
 const metadata = { runtime, pilot, evidence: { soak: 'https://example.test/soak', lease: 'https://example.test/lease' } };
 
-function fixture() {
+function fixture({ upgrading = true, reattaching = upgrading, compatiblePredecessor = upgrading,
+  stagedBaseline = false, duration: soakDuration = duration } = {}) {
   let next = 100;
   const bootChanges = [[0, uuid(5)]];
   const serviceNames = ['paperplanes-server', 'paperplanes-node', 'pilot'];
@@ -39,6 +40,27 @@ function fixture() {
   const plan = [];
   const warmVm = { sandbox_id: uuid(10), instance_id: uuid(11), internal: true };
   const active = [];
+  const runtimeServices = serviceNames.filter((name) => name !== 'pilot');
+  const compatibility = { guest_protocol: '1', kernel_sha256: sha('c'), firecracker_version: 'v1.0.0' };
+  const previous = { version: 'v1.2.2', commit: 'b'.repeat(40), binary_sha256: sha('a'),
+    ...(compatiblePredecessor ? { node_protocol: 'v2-reattach-7', state_schema: 3, compatibility } : { node_protocol: 'v2' }) };
+  const publishedAt = '2026-12-12T12:00:00Z';
+  const runtimeReleases = { releases: [
+    { version: previous.version, draft: stagedBaseline, published_at: stagedBaseline ? null : publishedAt },
+    { version: runtime.version, draft: true, published_at: null },
+  ], candidate: {
+    version: runtime.version, commit: runtime.commit, binary_sha256: runtime.binary_sha256,
+    node_protocol: reattaching ? 'v2-reattach-7' : 'v2',
+    ...(reattaching && { state_schema: 3, compatibility }),
+  }, predecessors: reattaching && !stagedBaseline ? [previous] : [], ...(stagedBaseline && { staged_baseline: previous }) };
+  const runtimeBuild = (candidate) => ({
+    version: candidate ? runtime.version : 'v1.2.2',
+    services: Object.fromEntries(runtimeServices.map((name, index) => [name, {
+      pid: index + 1, binary_sha256: candidate ? runtime.binary_sha256 : sha('a'),
+      file_id: candidate ? sha('3') : sha('1'), node_protocol: reattaching ? 'v2-reattach-7' : 'v2',
+      ...(reattaching && { state_schema: 3 }),
+    }])),
+  });
   const mark = (at, row, duration_ms = 1) => events.push({
     elapsed_ms: at, observed_elapsed_ms: at + duration_ms, started_ms: epoch + at, time_ms: epoch + at + duration_ms,
     duration_ms, ...row,
@@ -70,8 +92,11 @@ function fixture() {
     return reference.sample_id;
   };
   const warm_sample_id = snapshot(-1);
+  const firstBuild = runtimeBuild(!upgrading);
   mark(0, { operation: 'soak', outcome: 'start', run_id: run, time_ms: epoch, warm_sample_id,
-    runtime_sha256: runtime.binary_sha256, host_helper_sha256: sha('d'), pilot_sha256: pilot.binary_sha256, pilot_build: pilot });
+    runtime_requested_elapsed_ms: -2, runtime_observed_elapsed_ms: -1,
+    runtime_sha256: firstBuild.services['paperplanes-server'].binary_sha256, runtime_build: firstBuild,
+    host_helper_sha256: sha('d'), pilot_sha256: pilot.binary_sha256, pilot_build: pilot });
   mark(100, { operation: 'clone-init', outcome: 'ok' });
   const newLanes = (at) => {
     for (const role of ['ci', 'ci', 'agent', 'agent', 'parked', 'parked']) {
@@ -82,7 +107,12 @@ function fixture() {
   };
   newLanes(20);
 
-  for (const [offset, [name, spec]] of Object.entries(scenarios).entries()) {
+  const faultNames = Object.keys(scenarios).filter((name) => name !== 'upgrade');
+  if (upgrading) faultNames.unshift('upgrade');
+  let commitAt = 0;
+  for (const [offset, name] of faultNames.entries()) {
+    const preserving = reattaching && nodeRestartFault(name);
+    const spec = faultScenario(name, preserving);
     const index = offset + 1;
     const at = index * 200;
     const t = at * 1000;
@@ -95,10 +125,13 @@ function fixture() {
     if (name === 'upgrade') {
       const instances = Object.fromEntries(active.map(({ id, instance_id }, index) =>
         [id, { instance_id, pid: 100 + index, start_ticks: 5 }]));
+      const boots = Object.fromEntries(active.map(({ id }) => [id, id]));
       Object.assign(injection, {
         candidate_version: 'v1.2.3', before_sha256: sha('a'), after_sha256: sha('b'), candidate_sha256: sha('b'),
         instances_before: instances, instances_after: instances, rollback_verified: true,
-        rollback: { injected: true, exit_code: 2, restored_version: 'v1.2.2', restored_sha256: sha('a'), instances },
+        guest_boot_ids_before: boots, guest_boot_ids_after: boots,
+        rollback: { injected: true, exit_code: 2, restored_version: 'v1.2.2', restored_sha256: sha('a'), instances,
+          guest_boot_ids: boots },
         forward: { exit_code: 0 },
       });
     }
@@ -108,7 +141,7 @@ function fixture() {
     const agent = active.find((vm) => vm.role === 'agent');
     mark(t, { operation: 'fault', outcome: 'start', name, fault: index });
     mark(t + 100, { operation: 'fault', outcome: 'inject', name, fault: index, before_sample_id, cohort,
-      fleet: spec.losesFleet ? active.map((vm) => vm.id) : undefined,
+      fleet: spec.losesFleet || preserving || name === 'upgrade' ? active.map((vm) => vm.id) : undefined,
       ids: name === 'kill-vmm' ? [active[0].id] : undefined });
     if (spec.service) {
       const pid = pids[spec.service].at(-1)[1];
@@ -118,6 +151,13 @@ function fixture() {
       const sample_id = snapshot(t + 3_000, index);
       mark(t + 4000, { operation: 'fault', outcome: 'generation-observed', name, fault: index,
         service: spec.service, sample_id, status: 200 });
+    }
+    if (preserving) {
+      for (const vm of active) {
+        for (const [when, outcome] of [[t, 'node-probe-before'], [t + 4500, 'node-probe-after']]) {
+          mark(when, { operation: 'fault', outcome, name, fault: index, id: vm.id, boot_id: vm.id, status: 200, exit_code: 0 });
+        }
+      }
     }
     if (name === 'reboot' || name === 'crash-host') {
       const boot_id = uuid(++next);
@@ -161,6 +201,15 @@ function fixture() {
         started_ms: epoch + t + 2000, finished_ms: epoch + t + 4000 };
     }
     mark(t + 10_500, { operation: 'fault', outcome: 'injection-result', name, fault: index, injection });
+    if (name === 'upgrade') {
+      commitAt = t + 11_000;
+      mark(commitAt, { operation: 'fault', outcome: 'runtime-build', name, fault: index, runtime_build: runtimeBuild(true) });
+      for (const vm of active) {
+        for (const [when, outcome] of [[t + 49, 'node-probe-before'], [commitAt + 5, 'node-probe-after']]) {
+          mark(when, { operation: 'fault', outcome, name, fault: index, id: vm.id, boot_id: vm.id, status: 200, exit_code: 0 });
+        }
+      }
+    }
     for (const offset of [12_000, 13_000, 14_000]) probe(t + offset);
     if (spec.preserve) for (const vm of active.filter((vm) => vm.role !== 'ci')) exec(vm, t + 15_000);
     const initial_sample_id = snapshot(t + 50_000, index);
@@ -180,15 +229,17 @@ function fixture() {
     }
     close(vm, at + 20);
   }
-  const last = open('ci', duration - 10_000);
-  close(last, duration - 9000);
+  const last = open('ci', soakDuration - 10_000);
+  close(last, soakDuration - 9000);
   for (const vm of active) {
-    if (vm.role === 'parked') pause(vm, duration - 3500, false);
-    close(vm, duration - 3000);
+    if (vm.role === 'parked') pause(vm, soakDuration - 3500, false);
+    close(vm, soakDuration - 3000);
   }
-  for (let at = 0; at < duration; at += 25_000) if (!snapshots.has(at)) snapshot(at);
-  const final_sample_id = snapshot(duration + 5000);
-  mark(duration + 6000, { operation: 'soak', outcome: 'finish', run_id: run, measured_ms: duration, final_sample_id,
+  for (let at = 0; at < soakDuration; at += 25_000) if (!snapshots.has(at)) snapshot(at);
+  const final_sample_id = snapshot(soakDuration + 5000);
+  mark(soakDuration + 6000, { operation: 'soak', outcome: 'finish', run_id: run, measured_ms: soakDuration, final_sample_id,
+    runtime_requested_elapsed_ms: soakDuration + 5002, runtime_observed_elapsed_ms: soakDuration + 6000,
+    runtime_build: runtimeBuild(true),
     pilot_sha256: pilot.binary_sha256, pilot_version: pilot.version,
     run_failed: false, run_incomplete: false, terminal: false });
 
@@ -196,15 +247,19 @@ function fixture() {
     const running = lifetimes.filter((vm) => vm.born <= at && (vm.end ?? Infinity) > at);
     const instances = [warmVm, ...running.map((vm) => ({ sandbox_id: vm.id, instance_id: vm.instance_id, internal: false }))];
     const sqlite = { quick_check: ['ok'], active: Object.fromEntries(running.map((vm) => [vm.id, {
-      created_at_ms: epoch + vm.born, ready: true, labels: { 'bench.reliability.run': run, 'bench.reliability.role': vm.role },
+      created_at_ms: epoch + vm.born, ready: true, state: vm.role === 'parked' ? 'paused' : 'running',
+      labels: { 'bench.reliability.run': run, 'bench.reliability.role': vm.role },
     }])) };
     return archiveHost({ elapsed_ms: at < 0 ? null : at, observed_elapsed_ms: at < 0 ? null : at + 1,
       sample_id, fault, services: Object.fromEntries(serviceNames.map((name) => [name, {
         pid: pids[name].findLast(([from]) => from <= at)?.[1] ?? 1, ready: true,
+        file_id: (at >= commitAt ? sha('3') : sha('1')),
       }])), runner_unix_ms: epoch + at + 1, unix_ms: epoch + at, diagnostic_monotonic_ms: at,
       boot_id: bootChanges.findLast(([from]) => from <= at)?.[1] ?? uuid(5), sqlite,
       node_diagnostics: { instances, launch_credits: { available_mib: 10, capacity_mib: 10, granted_mib: 0, refill_mib_per_second: 0 } },
-      cgroups: Object.fromEntries(instances.map((vm) => [vm.instance_id, [{ pid: 1 }]])),
+      cgroups: Object.fromEntries(instances.map((vm) => [vm.instance_id, [{
+        pid: Number.parseInt(vm.instance_id.slice(-8), 16), start_ticks: 5,
+      }]])),
       jails: {}, mounts: [], netns: [], host_veths: [], state_mount: { uuid: uuid(6), writable: true, fstype: 'ext4' },
     });
   });
@@ -212,14 +267,17 @@ function fixture() {
     evidence_format: 2, replay_version: 1, run_id: run, provenance: 'clean', host_helper_sha256: sha('d'), pilot_build: pilot,
     harness: { revision: 'a'.repeat(40), provenance: 'clean' }, clone_hook_evidence: { verified: true },
     density: { tier: 'agent', knee: { last_pass: 8 }, host: { kernel: 'sha256:' + sha('1'), mount: 'sha256:' + sha('2') } },
-    options: { release: true, seconds: duration / 1000, fraction: 0.75 }, fault_plan: plan,
+    runtime_releases: runtimeReleases,
+    options: { release: true, seconds: soakDuration / 1000, fraction: 0.75,
+      ...(stagedBaseline && { 'staged-runtime-baseline': `${previous.version}@${previous.commit}:${previous.binary_sha256}` }) },
+    fault_plan: plan,
   } };
 }
 
 function claims(result, bundle) {
   return { run_id: run, evidence_format: 2, revision: bundle.manifest.harness.revision, provenance: 'clean',
-    hooks_verified: true, host: { services: { 'paperplanes-server': { sha256: runtime.binary_sha256 } }, helper_sha256: sha('d') },
-    started_unix_ms: epoch, duration_ms: duration, measured_ms: duration, slis: result.slis,
+    hooks_verified: true, host: { services: { 'paperplanes-server': { sha256: result.start.runtime_sha256 } }, helper_sha256: sha('d') },
+    started_unix_ms: epoch, duration_ms: result.duration, measured_ms: result.duration, slis: result.slis,
     host_interruptions: result.hostInterruptions,
     faults: result.faults, gate: result.gate, final_leaks: result.finalLeaks,
     final_checkpoint: result.final, steady_all_roles_ms: result.proof.roleOverlapMs,
@@ -234,6 +292,245 @@ test('a complete release bundle replays all fault outcomes and the steady gate',
   assert.equal(positive.gate.status, 'pass', JSON.stringify(positive.gate));
   assert.ok(positive.faults.every(({ status }) => status === 'pass'));
   assert.deepEqual(Object.values(publicationChecks(positive, report, lease, metadata)), [true, true, true, true]);
+  assert.equal(positive.runtime.baseline.version, 'v1.2.2');
+  assert.equal(positive.runtime.tested.version, runtime.version);
+  assert.equal(positive.runtime.tested.binary_sha256, runtime.binary_sha256);
+});
+
+test('a compatible attested predecessor requires its upgrade even on an otherwise passing candidate-only soak', () => {
+  const candidateOnly = fixture({ upgrading: false, reattaching: true, compatiblePredecessor: true });
+  const replayed = replaySoak(candidateOnly);
+  assert.ok(replayed.faults.every(({ status }) => status === 'pass'));
+  assert.deepEqual(replayed.gate.insufficient, ['upgrade']);
+  const incompatible = fixture({ upgrading: false, reattaching: true, compatiblePredecessor: false });
+  assert.equal(replaySoak(incompatible).gate.status, 'pass');
+  incompatible.manifest.runtime_releases.predecessors = [];
+  assert.ok(replaySoak(incompatible).gate.insufficient.includes('upgrade'));
+});
+
+test('missing runtime identities cannot supply the candidate measurement window', () => {
+  const copy = structuredClone(bundle);
+  for (const row of copy.host.filter(({ elapsed_ms }) => elapsed_ms > 3_600_000 && elapsed_ms < duration - 3_600_000)) {
+    for (const service of ['paperplanes-node', 'paperplanes-server']) row.services[service] = { ready: false };
+  }
+  const replayed = replaySoak(copy);
+  assert.ok(replayed.gate.insufficient.includes('verified runtime build'));
+  assert.ok(replayed.gate.insufficient.includes('24 hours of soak'));
+  assert.ok(replayed.gate.insufficient.includes('100 sandbox-hours'));
+});
+
+test('identity observations cover the successor at completion, including slow requests', () => {
+  const at = 6_000_000;
+  for (const delay of [14_000, 36_000]) {
+    const copy = structuredClone(bundle);
+    const sample = copy.host.find((row) => row.elapsed_ms === at + 25_000);
+    sample.elapsed_ms = at + 35_000;
+    sample.observed_elapsed_ms = sample.elapsed_ms + delay;
+    const replayed = replaySoak(copy);
+    assert.equal(replayed.runtime.covered, false, `request latency ${delay}`);
+    assert.ok(replayed.runtime.gaps.some(([from, to]) => from === at && to >= sample.observed_elapsed_ms));
+    assert.ok(replayed.runtime.measuredMs < positive.runtime.measuredMs);
+    assert.ok(replayed.slis.steady.survival.sandbox_hours < positive.slis.steady.survival.sandbox_hours);
+  }
+});
+
+test('an observation completing after the measured window can reveal a gap inside it', () => {
+  const copy = structuredClone(bundle);
+  const at = duration - 32_000;
+  const previous = copy.host.find((row) => row.elapsed_ms === duration - 25_000);
+  previous.elapsed_ms = at;
+  previous.observed_elapsed_ms = at + 1;
+  const sample_id = Math.max(...copy.host.map((row) => row.sample_id)) + 1;
+  copy.host.splice(-1, 0, { ...previous, sample_id, elapsed_ms: duration - 5000, observed_elapsed_ms: duration + 4000 });
+  const replayed = replaySoak(copy);
+  assert.equal(replayed.runtime.covered, false);
+  assert.deepEqual(replayed.runtime.gaps.at(-1), [at, duration]);
+});
+
+test('real identity observations close the finish edge across a 45-second gap', () => {
+  const copy = structuredClone(bundle);
+  const prior = copy.host.find((row) => row.elapsed_ms === duration - 25_000);
+  prior.elapsed_ms = duration - 34_000;
+  prior.observed_elapsed_ms = prior.elapsed_ms + 1;
+  const final = copy.host.at(-1);
+  final.elapsed_ms = duration + 10_999;
+  final.observed_elapsed_ms = duration + 11_000;
+  const finish = copy.events.find((row) => row.operation === 'soak' && row.outcome === 'finish');
+  Object.assign(finish, { elapsed_ms: duration + 14_000, observed_elapsed_ms: duration + 14_001,
+    runtime_requested_elapsed_ms: duration + 12_000, runtime_observed_elapsed_ms: duration + 13_000 });
+  const replayed = replaySoak(copy);
+  assert.equal(replayed.runtime.covered, false);
+  assert.deepEqual(replayed.runtime.gaps.at(-1), [prior.elapsed_ms, duration]);
+});
+
+test('successor identity coverage begins at the request, so a 64-second first gap is visible', () => {
+  const copy = structuredClone(bundle);
+  const observed = copy.events.find((row) => row.name === 'upgrade' && row.outcome === 'runtime-build');
+  observed.observed_elapsed_ms = observed.elapsed_ms + 29_500;
+  const resumed = observed.elapsed_ms + 64_000;
+  for (const sample of copy.host.filter((row) => row.elapsed_ms > observed.observed_elapsed_ms && row.elapsed_ms < resumed - 1)) {
+    for (const name of ['paperplanes-node', 'paperplanes-server']) sample.services[name] = { ready: false };
+  }
+  const sample = copy.host.find((row) => row.elapsed_ms === resumed);
+  assert.ok(sample);
+  sample.elapsed_ms = resumed - 1;
+  sample.observed_elapsed_ms = resumed;
+  const replayed = replaySoak(copy);
+  assert.equal(replayed.runtime.covered, false);
+  assert.deepEqual(replayed.runtime.gaps[0], [observed.observed_elapsed_ms, resumed]);
+});
+
+test('a 45-second upgrade exec gap fails even with preserved boots and sentinel heartbeats', () => {
+  const copy = structuredClone(bundle);
+  const dispatch = copy.events.find((row) => row.name === 'upgrade' && row.outcome === 'inject');
+  const before = copy.events.find((row) => row.name === 'upgrade' && row.outcome === 'node-probe-before');
+  assert.equal(before.elapsed_ms + before.duration_ms, dispatch.elapsed_ms - 50);
+  const after = copy.events.find((row) => row.name === 'upgrade' && row.outcome === 'node-probe-after' && row.id === before.id);
+  after.elapsed_ms = dispatch.elapsed_ms + 45_000;
+  after.observed_elapsed_ms = after.elapsed_ms + after.duration_ms;
+  const fault = replaySoak(copy).faults.find(({ name }) => name === 'upgrade');
+  assert.equal(fault.status, 'fail');
+  assert.equal(fault.checks.find(({ name }) => name === nodeContinuityCheck)?.passed, false);
+});
+
+test('a sandbox acknowledged after the cohort sample must be included before fault dispatch', () => {
+  for (const name of ['kill-node', 'restart-node', 'upgrade']) {
+    const copy = structuredClone(bundle);
+    const inject = copy.events.find((row) => row.name === name && row.outcome === 'inject');
+    const at = inject.elapsed_ms - 50;
+    copy.events.push(archiveEvent({ operation: 'create', state: 'running', outcome: 'ok', status: 201,
+      role: 'ci', id: uuid(9999), elapsed_ms: at, observed_elapsed_ms: at + 1, duration_ms: 1,
+      started_ms: epoch + at, time_ms: epoch + at + 1 }));
+    const replayed = replaySoak(copy);
+    assert.notEqual(replayed.faults.find((fault) => fault.name === name).status, 'pass', name);
+  }
+});
+
+test('a post-dispatch DELETE 404 cannot erase a pre-dispatch acknowledgement', () => {
+  for (const name of ['kill-node', 'restart-node', 'upgrade']) {
+    const copy = structuredClone(bundle);
+    const inject = copy.events.find((row) => row.name === name && row.outcome === 'inject');
+    const at = inject.elapsed_ms - 50;
+    const id = uuid(9999);
+    const event = (elapsed_ms, row) => archiveEvent({ id, role: 'ci', elapsed_ms, observed_elapsed_ms: elapsed_ms + 1,
+      duration_ms: 1, started_ms: epoch + elapsed_ms, time_ms: epoch + elapsed_ms + 1, ...row });
+    const created = event(at, { operation: 'create', state: 'running', outcome: 'ok', status: 201 });
+    const missing = event(at + 60, { operation: 'delete', outcome: 'absent', status: 404 });
+    copy.events.push(created, missing);
+    const fault = replaySoak(copy).faults.find((entry) => entry.name === name);
+    assert.equal(fault.checks.find((check) => check.name === 'pre-fault sandbox cohort complete')?.passed, false, name);
+    copy.events.pop();
+    copy.events.push(event(at + 25, { operation: 'delete', outcome: 'ok', status: 204 }));
+    const retired = replaySoak(copy).faults.find((entry) => entry.name === name);
+    assert.equal(retired.status, 'pass', name);
+  }
+});
+
+test('an included sandbox returning DELETE 404 after dispatch counts as lost', () => {
+  for (const name of ['kill-node', 'restart-node', 'upgrade']) {
+    const copy = structuredClone(bundle);
+    const inject = copy.events.find((row) => row.name === name && row.outcome === 'inject');
+    const { id, role } = inject.cohort.find((row) => row.role === 'ci');
+    const elapsed_ms = inject.elapsed_ms + 50;
+    for (const operation of ['delete', 'exec']) {
+      copy.events.push(archiveEvent({ operation, id, role, outcome: operation === 'delete' ? 'absent' : 'failed',
+        status: 404, elapsed_ms, observed_elapsed_ms: elapsed_ms + 1, duration_ms: 1,
+        started_ms: epoch + elapsed_ms, time_ms: epoch + elapsed_ms + 1 }));
+      const fault = replaySoak(copy).faults.find((entry) => entry.name === name);
+      assert.equal(fault.checks.find((check) => check.name === 'pre-fault sandbox cohort complete')?.passed, true, name);
+      assert.equal(fault.status, 'fail', `${name} ${operation}`);
+      copy.events.pop();
+    }
+  }
+});
+
+test('a reattaching upgrade rejects a guest reboot during either installer attempt', () => {
+  for (const phase of ['rollback', 'forward']) {
+    const copy = structuredClone(bundle);
+    const { injection } = copy.events.find((row) => row.name === 'upgrade' && row.outcome === 'injection-result');
+    const boots = Object.fromEntries(injection.active_sandboxes.map(({ id }) => [id, id]));
+    injection.guest_boot_ids_before = { ...boots };
+    injection.rollback.guest_boot_ids = { ...boots };
+    injection.guest_boot_ids_after = { ...boots };
+    const [{ id }] = injection.active_sandboxes;
+    const changed = phase === 'rollback' ? injection.rollback.guest_boot_ids : injection.guest_boot_ids_after;
+    changed[id] = uuid(9999);
+    assert.notEqual(replaySoak(copy).faults.find(({ name }) => name === 'upgrade').status, 'pass', phase);
+  }
+});
+
+test('node faults require preserved processes, identical guest boots and bounded command gaps for reattaching runtimes', () => {
+  for (const fault of positive.faults.filter(({ name }) => nodeRestartFault(name))) {
+    assert.equal(fault.preserves_node, true);
+    assert.equal(fault.checks.find(({ name }) => name === nodeContinuityCheck).passed, true);
+  }
+  for (const alter of [
+    (copy, post) => { post.boot_id = uuid(9999); },
+    (copy, post) => { post.elapsed_ms += 30_000; },
+    (copy, post) => { post.exit_code = 1; },
+    (copy, post) => {
+      const sample = copy.host.find((row) => row.fault === post.fault && row.elapsed_ms > post.elapsed_ms);
+      const instance = sample.node_diagnostics.instances.find((vm) => vm.sandbox_id === post.id).instance_id;
+      sample.cgroups[instance][0].start_ticks++;
+    },
+    (copy, post) => {
+      const sample = copy.host.find((row) => row.fault === post.fault && row.elapsed_ms > post.elapsed_ms);
+      delete sample.sqlite.active[post.id];
+    },
+  ]) {
+    const copy = structuredClone(bundle);
+    alter(copy, copy.events.find((row) => row.name === 'restart-node' && row.outcome === 'node-probe-after'));
+    const replayed = replaySoak(copy);
+    assert.equal(replayed.faults.find(({ name }) => name === 'restart-node').status, 'fail');
+    assert.equal(replayed.gate.status, 'flagged');
+  }
+});
+
+test('node faults on a discarding runtime still require the old fleet to disappear', () => {
+  const legacy = fixture({ upgrading: false });
+  const replayed = replaySoak(legacy);
+  assert.equal(replayed.gate.status, 'pass');
+  for (const fault of replayed.faults.filter(({ name }) => nodeRestartFault(name))) {
+    assert.equal(fault.preserves_node, undefined);
+    assert.equal(fault.checks.find(({ name }) => name === 'pre-fault sandbox VMMs gone').passed, true);
+  }
+  const injected = legacy.events.find((row) => row.name === 'kill-node' && row.outcome === 'inject');
+  const before = legacy.host.find((sample) => sample.sample_id === injected.before_sample_id);
+  const audit = legacy.events.find((row) => row.name === 'kill-node' && row.outcome === 'audit-samples');
+  const after = legacy.host.find((sample) => sample.sample_id === audit.initial_sample_id);
+  const old = before.node_diagnostics.instances.find((row) => !row.internal);
+  after.cgroups[old.instance_id] = before.cgroups[old.instance_id];
+  assert.notEqual(replaySoak(legacy).faults.find(({ name }) => name === 'kill-node').status, 'pass');
+});
+
+test('publication rejects a different successor, a mid-soak executable swap, and a changed finish build', () => {
+  for (const alter of [
+    (copy) => { copy.events.find((row) => row.outcome === 'runtime-build')
+      .runtime_build.services['paperplanes-node'].binary_sha256 = sha('d'); },
+    (copy) => { copy.host.find((row) => row.elapsed_ms > 900_000)
+      .services['paperplanes-server'].file_id = sha('d'); },
+    (copy) => { copy.events.find((row) => row.operation === 'soak' && row.outcome === 'finish')
+      .runtime_build.services['paperplanes-server'].binary_sha256 = sha('d'); },
+  ]) {
+    const copy = structuredClone(bundle);
+    alter(copy);
+    const replayed = replaySoak(copy);
+    assert.equal(replayed.runtime, undefined);
+    assert.equal(publicationChecks(replayed, report, lease, metadata).artifacts, false);
+    assert.notEqual(replayed.gate.status, 'pass');
+  }
+  const source = { ...runtime, version: positive.runtime.baseline.version, binary_sha256: positive.runtime.baseline.binary_sha256,
+    artifact_sha256: positive.runtime.baseline.binary_sha256 };
+  assert.equal(publicationChecks(positive, report, lease, { ...metadata, runtime: source }).artifacts, false);
+});
+
+test('the successor needs a full 24-hour measured window even when the total soak reaches 24 hours', () => {
+  const short = fixture({ duration: 24 * 3_600_000 });
+  const replayed = replaySoak(short);
+  assert.ok(replayed.runtime.measuredMs < replayed.duration);
+  assert.ok(replayed.slis.steady.survival.sandbox_hours >= 100);
+  assert.deepEqual(replayed.gate.insufficient, ['24 hours of soak']);
+  assert.equal(publicationChecks(replayed, claims(replayed, short), lease, metadata).replay, false);
 });
 
 for (const [name, strip] of Object.entries({
@@ -255,7 +552,7 @@ test('replay rejects an empty or mismatched schedule, truncated observations, an
   const noPlan = { ...bundle, manifest: { ...bundle.manifest, fault_plan: [] } };
   assert.equal(replaySoak(noPlan).gate, undefined);
   const badSchedule = structuredClone(bundle.manifest);
-  badSchedule.fault_plan[0].name = 'upgrade';
+  badSchedule.fault_plan[0].name = 'kill-server';
   assert.equal(replaySoak({ ...bundle, manifest: badSchedule }).gate, undefined);
   assert.equal(replaySoak({ ...bundle, events: [] }).gate, undefined);
   assert.equal(replaySoak({ ...bundle, host: [] }).gate, undefined);
@@ -350,7 +647,7 @@ test('accepted reports label release metadata that the soak cannot verify', asyn
   const genuine = { ...report, raw_evidence: await pub.writeBundle(bundle) };
   const declared = {
     ...metadata,
-    runtime: { ...runtime, commit: '1'.repeat(40), guest_image_sha256: sha('2') },
+    runtime: { ...runtime, guest_image_sha256: sha('2') },
     pilot: { ...pilot, version: 'v2.0.0', commit: '3'.repeat(40), artifact_sha256: sha('4') },
   };
   writeFileSync(join(pub.dir, 'meta.json'), JSON.stringify(declared));
@@ -360,17 +657,40 @@ test('accepted reports label release metadata that the soak cannot verify', asyn
   assert.match(output, /Release evidence \*\*accepted\*\*/);
   const rows = output.split('\n');
   for (const [field, value] of [
-    ['Runtime version and commit (declared)', `${runtime.version} · ${declared.runtime.commit}`],
+    ['Runtime version and commit', `${runtime.version} · ${runtime.commit}`],
     ['Guest image SHA-256 (declared)', declared.runtime.guest_image_sha256],
     ['Pilot version and commit (declared)', `${declared.pilot.version} · ${declared.pilot.commit}`],
     ['Pilot release archive SHA-256 (declared)', declared.pilot.artifact_sha256],
-    ['Installed runtime SHA-256', positive.start.runtime_sha256],
-    ['Runtime release binary SHA-256', positive.start.runtime_sha256],
+    ['Installed runtime SHA-256', positive.runtime.tested.binary_sha256],
+    ['Runtime release binary SHA-256', positive.runtime.tested.binary_sha256],
+    ['Upgrade source', `published release ${positive.runtime.baseline.version}`],
+    ['Upgrade source commit', positive.runtime.baseline.commit],
+    ['Upgrade source binary SHA-256', positive.runtime.baseline.binary_sha256],
     ['Installed Pilot SHA-256', positive.start.pilot_sha256],
   ]) {
     const row = `| ${field} | ${value} |`;
     assert.ok(rows.includes(row), row);
   }
+});
+
+test('the accepted report identifies a verified staged upgrade source and its exact artifact', async (t) => {
+  const pub = publisher(t);
+  const staged = fixture({ stagedBaseline: true });
+  const replayed = replaySoak(staged);
+  assert.equal(replayed.gate.status, 'pass');
+  assert.equal(replayed.runtime.stagedBaseline, true);
+  const genuine = { ...claims(replayed, staged), raw_evidence: await pub.writeBundle(staged) };
+  const { output, status, stderr } = pub.render(genuine, 'staged-upgrade');
+  assert.equal(status, 0, stderr);
+  assert.match(output, /Release evidence \*\*accepted\*\*/);
+  const rows = output.split('\n');
+  const { baseline } = replayed.runtime;
+  assert.ok(rows.includes(`| Upgrade source | staged draft ${baseline.version} (no published compatible predecessor) |`));
+  assert.ok(rows.includes(`| Upgrade source commit | ${baseline.commit} |`));
+  assert.ok(rows.includes(`| Upgrade source binary SHA-256 | ${baseline.binary_sha256} |`));
+  staged.manifest.options['staged-runtime-baseline'] = `${baseline.version}@${baseline.commit}:${sha('9')}`;
+  const invalid = { ...genuine, raw_evidence: await pub.writeBundle(staged) };
+  assert.match(pub.render(invalid, 'staged-upgrade-with-wrong-digest').output, /Release evidence \*\*pending\*\*/);
 });
 
 test('verified paired reports satisfy the exact runtime and Pilot release workflow lines', async (t) => {

@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """Time fault adapters or serve a loopback IMDSv2 Spot notice."""
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 import hashlib
+from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
@@ -201,6 +203,50 @@ def upgrade_attempt(command, inject):
             "timed_out": expired, "output": output[-16_384:]}
 
 
+def upgrade_guest_boots(config, sandboxes):
+    token_file = Path(config["operate_token_file"])
+    if not token_file.is_absolute():
+        raise ValueError("Provide an absolute local operate credential path")
+    token = token_file.read_text().strip()
+    if not token or "\n" in token or "\r" in token:
+        raise ValueError("Invalid local operate credential")
+    port = config.get("api_port", 8080)
+    uuid = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
+
+    def probe(sandbox):
+        sandbox_id, state = sandbox["id"], sandbox["state"]
+        if not uuid.fullmatch(sandbox_id) or state not in ("running", "paused"):
+            raise ValueError("Invalid sandbox in upgrade cohort")
+
+        def call(operation, body=None):
+            client = HTTPConnection("127.0.0.1", port, timeout=5)
+            try:
+                client.request("POST", f"/v0/sandboxes/{sandbox_id}/{operation}",
+                               body=None if body is None else json.dumps(body),
+                               headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"})
+                reply = client.getresponse()
+                if reply.status != 200:
+                    raise ValueError(f"Guest {operation} returned HTTP {reply.status} for {sandbox_id}")
+                return json.loads(reply.read(16_384))
+            finally:
+                client.close()
+
+        try:
+            if state == "paused" and call("resume").get("state") != "running":
+                raise ValueError(f"Could not resume {sandbox_id} to probe boot ID")
+            reply = call("exec", {"argv": ["cat", "/proc/sys/kernel/random/boot_id"], "timeout_ms": 2000})
+            boot_id = reply.get("stdout", "").strip()
+            if reply.get("exit_code") != 0 or not uuid.fullmatch(boot_id):
+                raise ValueError(f"Could not observe guest boot ID for {sandbox_id}")
+            return sandbox_id, boot_id
+        finally:
+            if state == "paused" and call("pause").get("state") != "paused":
+                raise ValueError(f"Could not restore paused state for {sandbox_id}")
+
+    with ThreadPoolExecutor(max_workers=16) as pool:
+        return dict(pool.map(probe, sandboxes))
+
+
 def upgrade(config, context, after_rollback=None):
     installer = Path(config["installer"])
     artifacts = Path(config["artifacts"])
@@ -230,6 +276,10 @@ def upgrade(config, context, after_rollback=None):
     candidate_sha = digest(artifacts / "paperplanes")
     if candidate_sha == before_sha:
         raise ValueError("The successor binary matches the baseline")
+    # The fixed-count fixture has its own continuous guest probes. The soak
+    # observes each guest on the fixture, including temporarily resumed guests.
+    soak = after_rollback is None
+    boots_before = upgrade_guest_boots(config, active) if soak else None
     before = upgrade_instances(installer, expected)
     command = [
         "bash", str(installer), "--release", release, "--release-artifacts-dir", str(artifacts),
@@ -242,36 +292,41 @@ def upgrade(config, context, after_rollback=None):
     if rollback["injected"]:
         rollback["handoff"] = read_handoff()
         rollback["instances"] = upgrade_instances(installer, expected)
+        if soak:
+            rollback["guest_boot_ids"] = upgrade_guest_boots(config, active)
     rollback_ok = (
         not rollback["timed_out"] and rollback["exit_code"] == 2 and rollback["injected"] and
         rollback["handoff"]["state"] == "rolled_back" and rollback["instances"] == before and
-        rollback["restored_sha256"] == before_sha and rollback["restored_version"] == before_version
+        rollback["restored_sha256"] == before_sha and rollback["restored_version"] == before_version and
+        (not soak or rollback["guest_boot_ids"] == boots_before)
     )
     # The fixed-count fixture can require guest command evidence before the
     # successor installer is allowed to start.
-    if rollback_ok:
-        if after_rollback is None:
-            time.sleep(3)
-        else:
-            rollback["guest_probes"] = after_rollback(rollback["finished_ms"])
+    if rollback_ok and not soak:
+        rollback["guest_probes"] = after_rollback(rollback["finished_ms"])
     forward = upgrade_attempt(command, inject=False) if rollback_ok else None
     after_version = release_file.read_text().strip()
     after_sha = digest(installed)
     after = {}
+    boots_after = None
     if forward and forward["exit_code"] == 0:
         forward["handoff"] = read_handoff()
         after = upgrade_instances(installer, expected)
+        if soak:
+            boots_after = upgrade_guest_boots(config, active)
     return {
         "applied": True, "stock_installer": True, "active_from_ms": rollback["started_ms"],
         "active_to_ms": (forward or rollback)["finished_ms"],
         "installed": bool(forward and not forward["timed_out"] and forward["exit_code"] == 0
                           and after_version == release and after_sha == candidate_sha
-                          and after == before and forward["handoff"]["state"] == "committed"),
+                          and after == before and forward["handoff"]["state"] == "committed"
+                          and (not soak or boots_after == boots_before)),
         "rollback_verified": rollback_ok, "rollback": rollback, "forward": forward,
         "before_version": before_version, "after_version": after_version, "candidate_version": release,
         "before_sha256": before_sha, "after_sha256": after_sha, "candidate_sha256": candidate_sha,
         "installer_sha256": config["installer_sha256"], "checksums_sha256": checksums,
         "active_sandboxes": active, "instances_before": before, "instances_after": after,
+        "guest_boot_ids_before": boots_before, "guest_boot_ids_after": boots_after,
     }
 
 

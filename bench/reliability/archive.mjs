@@ -9,6 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { createGunzip, createGzip } from 'node:zlib';
 import { execPhases, requiredFaultChecks, scenarios } from './results.mjs';
+import { publishedAtPattern, stagedBaselinePattern } from './runtime-releases.mjs';
 
 const git = promisify(execFile);
 const cwd = fileURLToPath(new URL('../../', import.meta.url));
@@ -56,13 +57,15 @@ const operation = oneOf(words('create exec pause resume upload download delete s
 const role = oneOf(words('ci agent parked pairing recovery-probe'));
 const service = oneOf(words('paperplanes-node paperplanes-server pilot'));
 const scope = oneOf(words('host tenant node account global missing runtime'));
-const outcome = oneOf(words('start inject injection-result platform-return generation-captured generation-observed audit-samples finish ok failed retry-failed retried absent capacity timeout retired planned-loss death reconciled replayed pass fail incomplete interrupted'));
+const outcome = oneOf(words('start inject injection-result platform-return generation-captured generation-observed audit-samples runtime-build node-probe-before node-probe-after finish ok failed retry-failed retried absent capacity timeout retired planned-loss death reconciled replayed pass fail incomplete interrupted'));
 const phase = oneOf(new Set([...execPhases, 'probe-cleanup', 'probe-reconcile']));
 const status = oneOf(words('pass fail incomplete interrupted flagged not-run complete recovered did-not-recover unobserved'));
 const cause = oneOf(words('reboot crash-host backstop-termination spot-reclaim host-terminated host-stopped'));
 const provenance = oneOf(words('clean dirty unavailable'));
 const resources = oneOf(new Set(['disk', 'memory', 'sandbox', 'spot interruption']));
-const checkNames = new Set([...Object.keys(scenarios).flatMap(requiredFaultChecks),
+const checkNames = new Set([...Object.keys(scenarios).flatMap((name) => requiredFaultChecks(name)),
+  ...requiredFaultChecks('restart-node', true),
+  'pre-fault sandbox cohort complete',
   'fault execution and observation', 'recovery probe execution', 'adapter observed the fault window',
   'injector restoration reported', 'post-hook writable state mount', 'post-hook SQLite quick_check', 'post-hook API health']);
 const reasons = new Set(['no eligible probes', 'capacity rejected every eligible probe', 'fewer than three consecutive successful probes',
@@ -77,7 +80,8 @@ const gateNames = new Set([...Object.keys(scenarios), 'clean harness provenance'
   'accounted SLI observations', 'create success', 'exec success', 'capacity headroom', '100 sandbox-hours', 'sandbox survival',
   '1000 successful creates', '2000 execs', '24 hours of soak', 'upload', 'download', 'delete', 'pause', 'resume',
   'create latency p50', 'create latency p99', 'create latency p999', 'final resource checkpoint', 'final resource leaks',
-  'clone-init validation', 'three simultaneous workload roles', 'run, cleanup, telemetry or clone-init validation']);
+  'clone-init validation', 'three simultaneous workload roles', 'run, cleanup, telemetry or clone-init validation',
+  'verified runtime build']);
 const knownFinding = /^(?:SQLite active|node slot and disk grant|jailer directory|cgroup|VMM|jailer mount|veth\/slot|TAP\/network namespace|unacknowledged create|pending reservation|untracked cgroups|untracked jails|untracked mounts) ([0-9a-f-]+)$/;
 const finding = (value) => typeof value === 'string' &&
   (reasons.has(value) || checkNames.has(value) || uuid.test(knownFinding.exec(value)?.[1] ?? ''))
@@ -101,10 +105,17 @@ const apiEvent = schema({
 });
 
 const rss = schema(fields('VmRSS RssAnon RssFile'));
-const processSample = schema({ ...fields('pid fds'), ready: bool, rss_kib: rss });
+const processSample = schema({ ...fields('pid fds start_ticks'), ready: bool, rss_kib: rss, file_id: hash });
 const serviceMetadata = schema({ pid: finite, sha256: hash, binary_sha256: hash, flags: fingerprint, command: fingerprint,
   path: fingerprint, version });
 const pilotBuild = schema({ version: pilotVersion, commit: matches(/^[0-9a-f]{40}$/), binary_sha256: hash, artifact_sha256: hash });
+const runtimeProcess = schema({ pid: finite, file_id: hash, binary_sha256: hash, state_schema: finite,
+  node_protocol: matches(/^[0-9A-Za-z.-]{1,64}$/) });
+const runtimeBuild = schema({ version: (value) => value === 'source' ? value : pilotVersion(value), services: map(service, runtimeProcess) });
+const releaseBuild = schema({ version: pilotVersion, commit: matches(/^[0-9a-f]{40}$/), binary_sha256: hash,
+  node_protocol: matches(/^[0-9A-Za-z.-]{1,64}$/), state_schema: finite,
+  compatibility: schema({ guest_protocol: matches(/^\d+$/), kernel_sha256: hash,
+    firecracker_version: matches(/^v?\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/) }) });
 const credits = schema(fields('available_mib capacity_mib granted_mib refill_mib_per_second'));
 const creditCheck = schema({ ...fields('lower_mib upper_mib granted_mib'), ok: bool, restarted: bool, current: credits, reason });
 const net = schema({ namespace: networkName, host_dev: networkName, instance_id: id, sandbox_id: id,
@@ -168,7 +179,7 @@ const upgradeInstances = map(id, schema({ instance_id: id, ...fields('pid start_
 const upgradeAttempt = schema({
   ...fields('started_ms finished_ms exit_code'),
   ...fields('injected timed_out', bool), restored_version: version, restored_sha256: hash,
-  output: fingerprint, instances: upgradeInstances,
+  output: fingerprint, instances: upgradeInstances, guest_boot_ids: map(id, id),
   handoff: schema({ state: oneOf(words('committed rolled_back')), operation_id: id, acknowledged_survivors: array(id) }),
 });
 const injection = schema({
@@ -183,26 +194,32 @@ const injection = schema({
   ...fields('details observation_error apply_error restore_error output stderr', fingerprint),
   service, disks, dispatched: array(id), active_sandboxes: array(schema({ id, state: oneOf(words('running paused')) })),
   instances_before: upgradeInstances, instances_after: upgradeInstances, rollback: upgradeAttempt, forward: upgradeAttempt,
+  guest_boot_ids_before: map(id, id), guest_boot_ids_after: map(id, id),
   independent_probe: schema({ ...fields('status exit_code started_ms finished_ms'), sandbox_id: id, sha256: hash, route: fingerprint }),
 });
 const cohortEntry = schema({ id, instance_id: id, role, sha256: hash });
 const observationEvent = schema({
   ...fields('time_ms elapsed_ms observed_elapsed_ms fault sample_id warm_sample_id final_sample_id initial_sample_id ' +
-    'confirmation_sample_id before_sample_id measured_ms pid unix_ms status'),
+    'confirmation_sample_id before_sample_id measured_ms pid unix_ms status duration_ms exit_code ' +
+    'runtime_requested_elapsed_ms runtime_observed_elapsed_ms'),
   ...fields('run_failed run_incomplete terminal', bool),
-  operation, outcome, name: scenario, service, boot_id: id, run_id: id, injection,
+  operation, outcome, name: scenario, service, boot_id: id, run_id: id, id, injection,
   cohort: array(cohortEntry), ...fields('fleet ids', array(id)),
-  runtime_sha256: hash, pilot_sha256: hash, pilot_version: pilotVersion, pilot_build: pilotBuild, host_helper_sha256: hash,
+  runtime_sha256: hash, runtime_build: runtimeBuild, pilot_sha256: hash, pilot_version: pilotVersion,
+  pilot_build: pilotBuild, host_helper_sha256: hash,
 });
 
 export function archiveEvent(row) {
   const observation = ['soak', 'clone-init'].includes(row.operation) ||
-    row.operation === 'fault' && ['inject', 'injection-result', 'platform-return', 'generation-observed', 'audit-samples'].includes(row.outcome);
+    row.operation === 'fault' && ['inject', 'injection-result', 'platform-return', 'generation-observed', 'audit-samples',
+      'runtime-build', 'node-probe-before', 'node-probe-after'].includes(row.outcome);
   return observation ? observationEvent(row) : apiEvent(row);
 }
 
 const auditCheck = (value) => Array.isArray(value) ? array(finding)(value) : resourceAudit(value);
 const checkSchemas = {
+  'pre-fault sandboxes survived': array(id),
+  'pre-fault sandbox processes and guests preserved': array(schema({ id, boot_id: id, ...fields('pid start_ticks command_gap_ms') })),
   'service process replaced': generation, 'three fresh create and exec round trips': recovery,
   'no fault resource leaks': auditCheck, 'launch disk credit balance': creditCheck, 'SQLite quick_check': quickCheck,
   'surviving sentinels preserved': array(id), 'selected VMM gone': id, 'no unexpected non-victim deaths': array(id),
@@ -227,7 +244,7 @@ const faultCheck = (value) => schema({ name: oneOf(checkNames), passed: bool,
 const fault = schema({
   ...fields('index at hold start end elapsed_start_ms elapsed_end_ms sli_end_elapsed_ms admission_pause_elapsed_ms ' +
     'admission_pause_unix_ms injection_unix_ms generation_observed_unix_ms recovery_ms'),
-  name: scenario, status, checks: array(faultCheck), recovery, probes: probeSummary, probes_during: probeSummary,
+  name: scenario, status, preserves_node: bool, checks: array(faultCheck), recovery, probes: probeSummary, probes_during: probeSummary,
   generation, generation_before: schema({ service, ...fields('pid unix_ms elapsed_ms') }), injection, offline_sli: offline, resource_audit: resourceAudit, leaks: array(finding),
   sentinel_heartbeats: array(archiveEvent), storage_admissions: array(archiveEvent),
   interval_continuity: schema({ sentinels: array(id), events: array(archiveEvent) }),
@@ -273,13 +290,17 @@ export const archiveReport = schema({
   slis: schema({ steady: sli, all: sli }),
   gate: schema({ status, mode: oneOf(words('release local')), failed: array(oneOf(gateNames)), insufficient: array(oneOf(gateNames)) }),
   gate_evidence: schema({ revision: matches(hex), helperSha256: hash, cloneStatus: status,
-    ...fields('format roleOverlapMs'), ...fields('hooksVerified archived completed runFailed finalVerified interrupted', bool) }),
+    ...fields('format roleOverlapMs'), ...fields('hooksVerified archived completed runFailed finalVerified interrupted runtimeBuildVerified upgradeRequired', bool) }),
 });
 
 const hookManifest = schema({ ...fields('executable_sha256 redacted_inputs_sha256', hash), input_count: finite, verified: bool });
 const manifest = schema({ run_id: id, evidence_format: finite, replay_version: finite, host_helper_sha256: hash,
   clone_hook_evidence: hookManifest, pilot_build: pilotBuild,
-  options: schema({ ...fields('seconds fraction probe-interval-ms clone-at', numeric), release: bool, local: bool }),
+  runtime_releases: schema({ releases: array(schema({ version: pilotVersion, draft: bool,
+    published_at: matches(publishedAtPattern) })), candidate: releaseBuild,
+    predecessors: array(releaseBuild), staged_baseline: releaseBuild }),
+  options: schema({ ...fields('seconds fraction probe-interval-ms clone-at max-command-gap-ms', numeric), release: bool, local: bool,
+    'staged-runtime-baseline': matches(stagedBaselinePattern) }),
   density: schema({ host: metadata, knee, hold_ms: finite, tier: oneOf(words('agent')), completed_at: fingerprint }),
   fault_plan: array(schema({ name: scenario, ...fields('index at hold'), hook_evidence: hookManifest })),
 });
