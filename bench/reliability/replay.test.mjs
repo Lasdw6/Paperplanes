@@ -9,6 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { archiveEvent, archiveHost, archiveLogs, readVerifiedArchive } from './archive.mjs';
 import { publicationChecks, verifiedLeases } from './publication.mjs';
 import { replaySoak } from './replay.mjs';
+import { nodeContinuity } from './runtime-evidence.mjs';
 import { faultScenario, nodeContinuityCheck, nodeRestartFault, scenarios } from './results.mjs';
 
 const duration = 25 * 3_600_000;
@@ -391,6 +392,22 @@ test('a 45-second upgrade exec gap fails even with preserved boots and sentinel 
   const fault = replaySoak(copy).faults.find(({ name }) => name === 'upgrade');
   assert.equal(fault.status, 'fail');
   assert.equal(fault.checks.find(({ name }) => name === nodeContinuityCheck)?.passed, false);
+});
+
+test('the exec gap includes the earlier request at and beyond the 30-second boundary', () => {
+  const id = uuid(50);
+  const instance_id = uuid(51);
+  const boot_id = uuid(52);
+  const snapshot = { boot_id: uuid(53), elapsed_ms: 0,
+    node_diagnostics: { instances: [{ sandbox_id: id, instance_id }] },
+    cgroups: { [instance_id]: [{ pid: 7, start_ticks: 9 }] }, sqlite: { active: { [id]: { state: 'running' } } } };
+  const before = { id, outcome: 'node-probe-before', elapsed_ms: 1, duration_ms: 8000, boot_id, status: 200, exit_code: 0 };
+  for (const gap of [30_000, 30_001, 37_000]) {
+    const after = { ...before, outcome: 'node-probe-after', elapsed_ms: gap, duration_ms: 1 };
+    const evidence = nodeContinuity({ fleet: [id], before: snapshot, after: snapshot, samples: [],
+      probes: [before, after], losses: [], dispatch: 8100, ready: 8200, end: 40_000, limit: 30_000 });
+    assert.equal(evidence?.[0].command_gap_ms, gap === 30_000 ? gap : undefined, `${gap} ms from request to completion`);
+  }
 });
 
 test('a sandbox acknowledged after the cohort sample must be included before fault dispatch', () => {
