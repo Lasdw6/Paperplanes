@@ -192,16 +192,20 @@ with closing(sqlite3.connect(source.as_uri() + "?mode=ro", uri=True)) as prior:
 PY
 }
 
-snapshot_database() (
+stage_database_backup() {
+    local temporary="$1" database="$state_dir/runtime.sqlite3"
+    if ! check_upgrade_catalog "$temporary"; then
+        rm -f -- "$temporary-journal"
+        return 1
+    fi
+    chown --no-dereference --reference="$database" "$temporary" &&
+        chmod --reference="$database" "$temporary"
+}
+
+snapshot_database() {
     # The API is stopped. SQLite copies committed state, including WAL frames.
-    local database="$state_dir/runtime.sqlite3" temporary
-    temporary="$(mktemp -- "$upgrade_backup/0.XXXXXX")" || exit 1
-    trap 'rm -f -- "$temporary" "$temporary-journal"' EXIT
-    check_upgrade_catalog "$temporary" || exit 1
-    chown --reference="$database" "$temporary" || exit 1
-    chmod --reference="$database" "$temporary" || exit 1
-    durable_replace "$temporary" "$upgrade_backup/0"
-)
+    durable_publish "$upgrade_backup/0" stage_database_backup
+}
 
 mark_departed_sandboxes() {
     python3 -B - "$state_dir/runtime.sqlite3" "$live_upgrade_survivors" "$1" <<'PY'
@@ -225,13 +229,13 @@ if departed:
 PY
 }
 
-durable_copy_upgrade_path() (
-    local src="$1" dest="$2" temporary
-    temporary="$(mktemp -- "${dest}.XXXXXX")" || exit 1
-    trap 'rm -f -- "$temporary"' EXIT
-    cp -a --remove-destination --reflink=auto -- "$src" "$temporary" || exit 1
-    durable_replace "$temporary" "$dest"
-)
+stage_upgrade_path() {
+    cp -a --reflink=auto -- "$3" "$1"
+}
+
+durable_copy_upgrade_path() {
+    durable_publish "$2" stage_upgrade_path "$1"
+}
 
 write_backup_paths() {
     local path index saved present
@@ -314,10 +318,10 @@ degraded_rollback() {
     with_handoff_lock publish_degraded_rollback_locked "$1" || return 1
     release_node_lock || return 1
     with_handoff_lock release_upgrade_gate_locked rollback_degraded || return 1
-    upgrade_journal "rollback degraded; catalog read-only; backup retained" || return 1
     echo "Live upgrade rollback is degraded. Sandboxes were preserved and the API catalog is read-only." >&2
     echo "After correcting the node failure, rerun the installer with --recover. Backup kept at $upgrade_backup." >&2
     systemctl start --no-block paperplanes-server.service || return 1
+    upgrade_journal "rollback degraded; catalog read-only; backup retained" || :
     local deadline=$(( SECONDS + ${health_timeout:-30} ))
     while (( SECONDS < deadline )); do
         if curl -sS --max-time 2 http://127.0.0.1:8080/healthz |
@@ -375,7 +379,7 @@ rollback_live_upgrade() {
         fi
     fi
     with_handoff_lock release_upgrade_gate_locked "$state" || return 1
-    upgrade_journal "rollback verified"
+    upgrade_journal "rollback verified" || :
 }
 
 read_recovery_handoff_locked() {
@@ -560,5 +564,5 @@ commit_live_upgrade() {
         live_upgrade_recovery=1
         return 1
     fi
-    upgrade_journal "live upgrade committed"
+    upgrade_journal "live upgrade committed" || :
 }

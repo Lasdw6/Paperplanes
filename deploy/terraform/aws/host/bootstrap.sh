@@ -24,6 +24,7 @@ if systemctl cat snap.amazon-ssm-agent.amazon-ssm-agent.service >/dev/null 2>&1;
 else
     systemctl enable --now amazon-ssm-agent.service
 fi
+sync
 
 if jq -e '.spot_log_group != null' "$config" >/dev/null; then
     DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends unzip
@@ -129,4 +130,5 @@ paperplanes server --help | grep -F -- --hosted-config >/dev/null
 durable_install 0755 "$stage/pilot-linux-x86_64/pilot" /usr/local/bin/pilot
 durable_remove /etc/nginx/sites-enabled/default
 systemctl disable --now nginx
+sync
 durable_write preserve "$credentials/ready" :

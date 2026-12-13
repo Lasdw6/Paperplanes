@@ -73,16 +73,38 @@ live_upgrade_recovery=0
 live_upgrade_swap_started=0
 upgrade_backup_created=0
 health_timeout=2
+staging_path() {
+    local path="$1"
+    if [[ "$path" == /proc/self/fd/*/payload ]]; then
+        printf '%s/payload\n' "$(readlink -- "${path%/payload}")"
+    else
+        printf '%s\n' "$path"
+    fi
+}
 sync() {
     command sync "$@" || return 1
     shift
-    printf 'sync %s\n' "$@" >> "$ROOT/durability"
+    local path
+    for path; do printf 'sync %s\n' "$(staging_path "$path")"; done >> "$ROOT/durability"
 }
 mv() {
     command mv "$@" || return 1
     if [[ "$1" == -fT ]]; then
-        printf 'rename %s %s\n' "$3" "$4" >> "$ROOT/durability"
+        printf 'rename %s %s\n' "$(staging_path "$3")" "$4" >> "$ROOT/durability"
     fi
+}
+eval "$(declare -f upgrade_journal | sed '1s/upgrade_journal/original_upgrade_journal/')"
+upgrade_journal() {
+    case "$FAILURE:$*" in
+        'journal_commit:live upgrade committed'|'journal_rollback:rollback verified')
+            return 1 ;;
+        'recover_unattach_journal:rollback degraded;'*)
+            # In a degraded recovery, the server must already be starting.
+            grep -qx 'start --no-block paperplanes-server.service' "$ROOT/services" || return 2
+            touch "$ROOT/degraded-journal-attempted"
+            return 1 ;;
+    esac
+    original_upgrade_journal "$@"
 }
 upgrade_paths=("$state_dir/runtime.sqlite3" "$ROOT/binary" "$data/assets/agent-rootfs.ext4"
   "$data/assets/upgrade-compat.json" "$data/release" "$ROOT/new-rootfs")
@@ -95,7 +117,7 @@ verify_standalone_service() {
 curl() {
     if [[ -e "$upgrade_degraded" ]]; then
         printf '{"status":"upgrade_recovery_degraded"}'
-    elif [[ "$FAILURE" == unattach || "$FAILURE" == recover_unattach ]]; then
+    elif [[ "$FAILURE" == unattach || "$FAILURE" == recover_unattach* ]]; then
         return 1
     else
         printf '{"status":"ok"}'
@@ -133,7 +155,7 @@ systemctl() {
             fi ;;
     esac
 }
-if [[ "$FAILURE" == recover || "$FAILURE" == recover_unattach ]]; then
+if [[ "$FAILURE" == recover || "$FAILURE" == recover_unattach* ]]; then
     recover_interrupted_upgrade || exit $?
     exit 0
 fi
@@ -186,7 +208,7 @@ case "$FAILURE" in
     explicit_exit) exit 17 ;;
     term) kill -TERM "$$" ;;
     kill) kill -KILL "$$" ;;
-    injection|departed_rollback) export PAPERPLANES_TEST_FAIL_LIVE_UPGRADE=after-health ;;
+    injection|departed_rollback|journal_rollback) export PAPERPLANES_TEST_FAIL_LIVE_UPGRADE=after-health ;;
 esac
 if [[ -n "$DEPARTED_ID" ]]; then
     sleep 60 &
@@ -230,7 +252,7 @@ fi
         for index, event in enumerate(events):
             if event.startswith("rename ") and event.endswith(f" {path}"):
                 temporary = Path(event.removeprefix("rename ").removesuffix(f" {path}"))
-                self.assertEqual(temporary.parent, path.parent)
+                self.assertEqual(temporary.parent.parent, path.parent)
                 if not symlink:
                     self.assertEqual(events[index - 1], f"sync {temporary}")
                 self.assertEqual(events[index + 1], f"sync {path.parent}")
@@ -378,6 +400,19 @@ fi
         handoff = json.loads((self.root / "data/node/upgrade-handoff.json").read_text())
         self.assertEqual(handoff["state"], "rollback_degraded")
         self.assertEqual(handoff["survivors"][0]["sandbox_id"], str(self.sandbox))
+
+    def test_commit_succeeds_when_the_final_journal_write_fails(self):
+        self.run_transaction("journal_commit")
+        self.assertEqual((self.root / "binary").read_bytes(), b"candidate binary")
+
+    def test_rollback_finishes_when_the_final_journal_write_fails(self):
+        self.run_transaction("journal_rollback", 2)
+        self.assert_prior_restored()
+
+    def test_degraded_recovery_starts_read_only_server_when_journal_write_fails(self):
+        self.run_transaction("kill", -9, interrupted=True)
+        self.run_transaction("recover_unattach_journal", 3, degraded=True)
+        self.assertTrue((self.root / "degraded-journal-attempted").exists())
 
     def test_recover_reaches_degraded_state_and_can_retry_reattachment(self):
         self.run_transaction("kill", -9, interrupted=True)

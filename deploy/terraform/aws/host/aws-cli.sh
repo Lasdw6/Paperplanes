@@ -15,5 +15,7 @@ install_aws_cli_v2() (
     printf '%s  %s\n' "$sha256" "$archive" | sha256sum --check --strict
     unzip -q "$archive" -d "$stage"
     "$stage/aws/install" --bin-dir /usr/local/bin --install-dir /usr/local/aws-cli --update
+    # The vendor installer updates a tree and symlinks across two directories.
+    sync
     /usr/local/bin/aws --version | grep -F "aws-cli/$version "
 )

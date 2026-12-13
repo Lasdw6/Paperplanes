@@ -24,7 +24,7 @@ class InstallTest(unittest.TestCase):
                 r'exec \{installer_lock_fd\}<>"\$data/node/installer.lock"',
             ],
             "install/live_upgrade_helpers.sh": [
-                r'cp -a --remove-destination --reflink=auto -- "\$src" "\$temporary" \|\| exit 1',
+                r'cp -a --reflink=auto -- "\$3" "\$1"',
                 r'if ! mv -fT -- "\$upgrade_backup" "\$retired"; then',
                 r'exec \{node_lock_fd\}<>"\$data/node/node.lock" \|\| return 1',
                 r'exec \{handoff_fd\}<>"\$data/node/upgrade-handoff.lock" \|\| exit 1',
@@ -32,18 +32,161 @@ class InstallTest(unittest.TestCase):
             "deploy/terraform/aws/host/bootstrap.sh": [
                 r'jq -n .* > "\$stage/tokens.json"',
             ],
+            "deploy/terraform/aws/host/aws-cli.sh": [],
+            "deploy/terraform/aws/host/enroll.sh": [
+                r'install -m 0600 "\$[12]" "\$stage/(pilot.zip|trust.json)"',
+                r'exec 9<>"\$credentials/enroll.lock"',
+                r'jq -n .* > "\$stage/token.json"',
+                r'}\x27 "\$trust" > "\$stage/hosted.json"',
+            ],
         }
         raw_copy = re.compile(r'(^|[;&|!]\s*|\bthen\s+|\bdo\s+)(?:cp|install(?! -d\b)|ln|mv|tee|touch)\s')
         file_redirect = re.compile(r'(?:^|[\s\d<])>>?\s*"?(\$[\w{][^\s"]*|/[^>\s"]+)')
         for script, exceptions in allowed.items():
-            with self.subTest(script=script):
-                for command in (self.root / script).read_text().replace("\\\n", " ").splitlines():
-                    command = command.strip()
-                    if command.startswith("#"):
-                        continue
-                    target = file_redirect.search(command)
-                    if raw_copy.search(command) or (target and not target[1].startswith("/dev/")):
+            for command in (self.root / script).read_text().replace("\\\n", " ").splitlines():
+                command = command.strip()
+                if command.startswith("#"):
+                    continue
+                target = file_redirect.search(command)
+                if raw_copy.search(command) or (target and not target[1].startswith("/dev/")):
+                    with self.subTest(script=script, command=command):
                         self.assertTrue(any(re.fullmatch(pattern, command) for pattern in exceptions), command)
+
+    def test_directory_mutations_are_followed_by_their_syncs(self):
+        required = {
+            "install/install.sh": {
+                'install -d -m 0755 "$node_dropin" "$server_dropin"': ('sync -- "$unit_dir"', 22),
+                'install -d -m 0755 "$dropin"': ('sync -- "$unit_dir"', 7),
+                'install -d -m 0755 "$data"': ('sync -- "$data/node" "$data" "${data%/*}"', 6),
+                'install -d -m 0700 "$data/node"': (
+                    'sync -- "$data/node" "$data" "${data%/*}"|sync -- "$data" "$sandbox_dir"', 5),
+                'install -d -m 0755 "$data" "$data/assets" "$sandbox_dir/base-images"': ('sync -- "$data" "$sandbox_dir"', 3),
+                'install -d -m 0750 -o paperplanes -g paperplanes "$state_dir"': (
+                    'sync -- "$state_dir" "$data" "$config" "${config%/*}"', 3),
+                'install -d -m 0750 -g paperplanes "$config" "$config/profiles"': (
+                    'sync -- "$state_dir" "$data" "$config" "${config%/*}"', 2),
+                'install -d -m 0755 "$sysctl_dir"': ('sync -- "${sysctl_dir%/*}"', 3),
+                'ln -- "$staged_rootfs" "$base_image"': ('sync -- "$sandbox_dir/base-images"', 6),
+                'ln -sfnT -- "$base_image" "$data/assets/agent-rootfs.ext4"': ('sync -- "$data/assets"', 2),
+                'systemctl enable --now paperplanes-node.socket paperplanes-node.service paperplanes-server.service': (
+                    'sync -- "$unit_dir/multi-user.target.wants" "$unit_dir/sockets.target.wants" "$unit_dir"', 3),
+            },
+            "deploy/terraform/aws/host/bootstrap.sh": {
+                'systemctl enable --now snap.amazon-ssm-agent.amazon-ssm-agent.service': ('sync', 5),
+                'systemctl enable --now amazon-ssm-agent.service': ('sync', 3),
+                'systemctl enable --now paperplanes-spot.timer': (
+                    'sync -- /etc/systemd/system/timers.target.wants /etc/systemd/system', 2),
+                'install -d -m 0755 "$mountpoint"': ('sync -- "${mountpoint%/*}"', 2),
+                'install -d -m 0700 "$credentials"': ('sync -- "${credentials%/*}"', 2),
+                'install -d -m 0755 "$node_dropin"': ('sync -- /etc/systemd/system', 6),
+                'systemctl disable --now nginx': ('sync', 1),
+            },
+            "deploy/terraform/aws/host/enroll.sh": {
+                'install -d -m 0750 -o root -g pilot /etc/pilot': ('sync -- /etc/pilot /etc', 2),
+                'install -d -m 0700 /etc/nginx/paperplanes-tls': ('sync -- /etc/nginx', 4),
+                'install -d -m 0755 /etc/systemd/system/paperplanes-server.service.d': (
+                    'sync -- /etc/systemd/system', 8),
+                'systemctl enable --now nginx': ('sync', 4),
+            },
+            "deploy/terraform/aws/host/aws-cli.sh": {},
+            "install/live_upgrade_helpers.sh": {},
+        }
+        work_directories = {
+            'install -d -m 0700 -o paperplanes-build -g paperplanes-build "$build"',
+            'install -d -m 0711 "$candidate"',
+        }
+        mutation = re.compile(
+            r'(?:^|[;&|!]\s*|\b(?:if|elif|then|do)\s+)(?:install\s+-d\b|'
+            r'systemctl\s+(?:-\S+\s+)*(?:enable|disable)\b|sed\s+(?:-\S+\s+)*?(?:-\w*i\S*|--in-place\b)|ln\s)'
+        )
+        for script, checks in required.items():
+            lines = [line.strip() for line in (self.root / script).read_text().replace("\\\n", " ").splitlines()]
+            for index, command in enumerate(lines):
+                if command.startswith("#") or command in work_directories or not mutation.search(command):
+                    continue
+                with self.subTest(script=script, command=command):
+                    self.assertIn(command, checks, f"No sync specified for {command}")
+                    barriers, limit = checks[command]
+                    following = lines[index + 1:index + limit + 1]
+                    self.assertTrue(
+                        any(barrier in following for barrier in barriers.split("|")),
+                        f"Missing {barriers} after {command}",
+                    )
+
+    def test_dropin_parent_is_synced_after_both_files_are_written(self):
+        installer = self.root / "install/install.sh"
+        with tempfile.TemporaryDirectory() as folder:
+            script = r'''
+source "$1"
+sync() {
+    if [[ "$2" == "$unit_dir" ]]; then
+        [[ -s "$unit_dir/paperplanes-node.service.d/storage.conf" &&
+           -s "$unit_dir/paperplanes-server.service.d/storage.conf" ]] || return 92
+        printf 'parent\n'
+    fi
+}
+unit_dir="$2"
+install_storage_dropins "$unit_dir" /mnt/sandboxes /var/lib/paperplanes/server
+'''
+            result = subprocess.run(
+                ["bash", "-eu", "-c", script, "bash", installer, folder],
+                check=False, capture_output=True, text=True,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("parent", result.stdout.splitlines())
+
+    def test_durable_write_refuses_a_symlink_in_the_staging_path(self):
+        with tempfile.TemporaryDirectory() as folder:
+            directory = Path(folder)
+            reference = directory / "reference"
+            reference.write_text("original")
+            reference.chmod(0o640)
+            script = r'''
+source "$1"
+mktemp() { printf '%s\n' "$fixture/staging"; }
+fixture="$2"
+durable_write 0600 "$2/published" printf 'generated'
+'''
+            # Supply invalid staging entries in a disposable fixture.
+            staging = directory / "staging"
+            for link in (staging, staging / "payload"):
+                with self.subTest(link=link.name):
+                    if link == staging / "payload":
+                        staging.unlink()
+                        staging.mkdir(mode=0o700)
+                    link.symlink_to(reference)
+                    result = subprocess.run(
+                        ["bash", "-eu", "-c", script, "bash", self.helper, directory],
+                        check=False, capture_output=True, text=True,
+                    )
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertEqual(reference.read_text(), "original")
+                    self.assertEqual(reference.stat().st_mode & 0o777, 0o640)
+                    self.assertFalse((directory / "published").exists())
+
+    def test_aws_cli_flushes_the_install_before_checking_version(self):
+        source = self.root / "deploy/terraform/aws/host/aws-cli.sh"
+        with tempfile.TemporaryDirectory() as folder:
+            fixture = Path(folder)
+            script = r'''
+source "$1"
+curl() { :; }
+sha256sum() { cat >/dev/null; }
+unzip() {
+    mkdir "$4/aws"
+    printf '#!/usr/bin/env bash\nprintf "install\\n"\n' > "$4/aws/install"
+    chmod +x "$4/aws/install"
+}
+sync() { printf 'sync\n'; }
+aws_version() { printf 'aws-cli/2.34.0 fixture\n'; }
+install_aws_cli_v2
+'''
+            helper = fixture / "aws-cli.sh"
+            helper.write_text(source.read_text().replace('/usr/local/bin/aws --version', 'aws_version'))
+            result = subprocess.run(
+                ["bash", "-eu", "-c", script, "bash", helper], check=True, capture_output=True, text=True,
+            )
+            self.assertEqual(result.stdout.splitlines(), ["install", "sync", "aws-cli/2.34.0 fixture"])
 
     def test_durable_install_syncs_file_before_replacement_and_directory_after(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -61,7 +204,10 @@ sync() {
         printf 'directory\n'
         [[ "$failure" != directory ]] || return 1
     else
-        [[ "$2" != "$target" && "$(dirname -- "$2")" == "$(dirname -- "$target")" ]] || return 93
+        local staged_dir
+        staged_dir="$(realpath -e -- "$(dirname -- "$2")")"
+        [[ "$(dirname -- "$staged_dir")" == "$(dirname -- "$target")" ]] || return 93
+        [[ "$(stat -c %a -- "$staged_dir")" == 700 ]] || return 93
         [[ "$(cat -- "$2")" == candidate && "$(cat -- "$target")" == previous ]] || return 94
         [[ "$(stat -c %a -- "$2")" == 751 ]] || return 95
         printf 'file\n'

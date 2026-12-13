@@ -13,16 +13,14 @@ install_storage_dropins() {
     local server_dropin="$unit_dir/paperplanes-server.service.d"
     install -d -m 0755 "$node_dropin" "$server_dropin"
     durable_write preserve "$node_dropin/storage.conf" \
-        printf '[Unit]\nRequiresMountsFor=%s\n\n[Service]\nReadWritePaths=%s\n' "$sandbox_dir" "$sandbox_dir"
-    sync -- "$unit_dir"
+        printf '[Unit]\nRequiresMountsFor=%s\n\n[Service]\nReadWritePaths=%s\n' "$sandbox_dir" "$sandbox_dir" || return 1
     local state_uuid="${4:-}"
     if [[ -z "$state_uuid" ]]; then
-        durable_write preserve "$server_dropin/storage.conf" printf '[Unit]\nRequiresMountsFor=%s\n' "$state_dir"
-        return
-    fi
-    # The state mount itself is started inside ExecStartPre so mount failures
-    # count as service failures and use systemd's restart policy.
-    durable_write preserve "$server_dropin/storage.conf" cat <<EOF
+        durable_write preserve "$server_dropin/storage.conf" printf '[Unit]\nRequiresMountsFor=%s\n' "$state_dir" || return 1
+    else
+        # The state mount itself is started inside ExecStartPre so mount failures
+        # count as service failures and use systemd's restart policy.
+        durable_write preserve "$server_dropin/storage.conf" cat <<EOF || return 1
 [Unit]
 RequiresMountsFor=${state_dir%/*}
 StartLimitIntervalSec=0
@@ -33,6 +31,8 @@ ExecStartPre=+/usr/local/sbin/paperplanes-state-mount $state_dir $state_uuid
 RestartSec=5s
 TimeoutStartSec=35s
 EOF
+    fi
+    sync -- "$unit_dir"
 }
 
 configured_state_uuid() {
@@ -57,7 +57,7 @@ install_state_mount_check() {
     # successful, noninteractive ext4 check, ordered after any fstab check.
     durable_write preserve "$dropin/paperplanes-state-fsck.conf" \
         printf '[Unit]\nRequires=paperplanes-state-fsck@%s.service\nAfter=paperplanes-state-fsck@%s.service\n' \
-        "$device" "$device"
+        "$device" "$device" || return 1
     sync -- "$unit_dir"
 }
 
