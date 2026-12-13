@@ -133,7 +133,40 @@ export function summarizeHost(samples, windows, ids, meta, capacity) {
   };
 }
 
+export const latencySamples = 20;
+
+function assessLatency(reasons, metrics, baseline, expected) {
+  for (const metric of expected) {
+    const current = metrics[metric];
+    if (!current?.n) throw new Error('Missing required benchmark metric: ' + metric);
+    if (!baseline) continue;
+    const single = baseline[metric];
+    if (!(current.n >= latencySamples && single?.n >= latencySamples)) {
+      throw new Error(`${metric} requires at least ${latencySamples} observations in both the baseline and cohort`);
+    }
+    if (metric === 'cycle') {
+      if (current.p50 * 100 > single.p50 * 115) reasons.add('workload cycle p50 regression');
+      continue;
+    }
+    const spread = metric === 'fixture' ? Math.max(1, single.p95 - single.p50) : 0;
+    const medianFloor = metric === 'create' ? 25 : metric === 'exec' ? 5 : spread;
+    const tailFloor = metric === 'create' || metric === 'exec' ? 20 : spread;
+    if (current.p50 > single.p50 + Math.max(single.p50 * 0.10, medianFloor)
+        && current.p95 > single.p95 + Math.max(single.p95 * 0.20, tailFloor)) {
+      reasons.add(metric + ' p50/p95 regression');
+    }
+  }
+}
+
 export function assess(step, baseline, expected) {
+  if (step.rounds) {
+    const reasons = new Set(step.rounds.flatMap((round) => assess(round, null, expected)));
+    step.evidence = [...new Set(step.rounds.flatMap((round) => round.evidence))];
+    step.transport_interrupted = step.rounds.some((round) => round.transport_interrupted);
+    step.grades = { held: step.rounds.every((round) => round.grades.held), healthy: reasons.size === 0 };
+    if (baseline && step.grades.healthy) assessLatency(reasons, step.metrics, baseline, expected);
+    return [...reasons];
+  }
   const reasons = new Set();
   const evidence = new Set();
   const failures = step.vms.map((vm) => vm.failure).filter(Boolean);
@@ -194,22 +227,7 @@ export function assess(step, baseline, expected) {
   }
   step.grades = { held, healthy: reasons.size === 0 };
   if (failures.length === 0 && !step.transport_interrupted) {
-    for (const metric of expected) {
-      const current = step.metrics[metric];
-      if (!current?.n) throw new Error('Missing required benchmark metric: ' + metric);
-      if (!baseline) continue;
-      const single = baseline[metric];
-      if (metric === 'cycle') {
-        if (current.p50 * 100 > single.p50 * 115) reasons.add('workload cycle p50 regression');
-        continue;
-      }
-      const medianFloor = metric === 'create' ? 25 : metric === 'exec' ? 5 : 0;
-      const tailFloor = metric === 'create' || metric === 'exec' ? 20 : 0;
-      if (current.p50 > single.p50 + Math.max(single.p50 * 0.10, medianFloor)
-          && current.p95 > single.p95 + Math.max(single.p95 * 0.20, tailFloor)) {
-        reasons.add(metric + ' p50/p95 regression');
-      }
-    }
+    assessLatency(reasons, step.metrics, baseline, expected);
   }
   step.evidence = [...evidence];
   return [...reasons];
