@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { attemptFault, checkCredits, createOutcome, execOutcome, exposure, faultSandboxes, freshContinuity, killVmmTargets, leftovers, offlineSli, recoveryAfter, recoveryProbeRole, releaseGate, retiringSandbox, simultaneousRoleExposure, SliCounters, SoakCounters, storageAdmissions } from './results.mjs';
+import { attemptFault, checkCredits, createOutcome, execOutcome, exposure, faultSandboxes, freshContinuity, killVmmTargets, leftovers, observeSandboxSample, offlineSli, recoveryAfter, recoveryProbeRole, releaseGate, retiringSandbox, simultaneousRoleExposure, SliCounters, SoakCounters, storageAdmissions } from './results.mjs';
 import { rebootInterruption } from './interruptions.mjs';
 
 test('retiring sandboxes stay out of fault injection cohorts', () => {
@@ -135,10 +135,11 @@ test('offline continuity counts only pre-existing sentinels and verifies each he
 });
 
 function probe(start, outcome = 'ok', id = String(start)) {
+  const identity = { role: recoveryProbeRole, id, attempt_id: 'attempt-' + start };
   return [
-    { operation: 'create', role: recoveryProbeRole, id, outcome: 'ok', started_ms: start, time_ms: start + 1 },
-    { operation: 'exec', id, phase: 'fsync-marker', outcome: 'ok', started_ms: start + 1, time_ms: start + 2 },
-    { operation: 'recovery-probe', started_ms: start, time_ms: start + 2, outcome, id },
+    { ...identity, operation: 'create', outcome: 'ok', started_ms: start, time_ms: start + 1 },
+    { ...identity, operation: 'exec', phase: 'fsync-marker', outcome: 'ok', started_ms: start + 1, time_ms: start + 2 },
+    { ...identity, operation: 'recovery-probe', started_ms: start, time_ms: start + 2, outcome },
   ];
 }
 
@@ -169,6 +170,14 @@ test('cleanup retries and successes do not count toward the recovery streak', ()
   assert.equal(recoveryAfter(recoveredAfterCleanupNoise, 0).status, 'recovered');
 });
 
+test('an unverified successful probe breaks the recovery streak', () => {
+  const gap = probe(30).at(-1);
+  const events = [...probe(10), ...probe(20), gap, ...probe(40)];
+  assert.equal(recoveryAfter(events, 0).status, 'unobserved');
+  assert.deepEqual(recoveryAfter([...events, ...probe(50), ...probe(60)], 0),
+    { status: 'recovered', round_trip_ms: 62 });
+});
+
 test('missing attempts, capacity rejection and an incomplete successful streak are unobserved', () => {
   const capacity = (started_ms) => ({ operation: 'recovery-probe', started_ms, time_ms: started_ms + 2, outcome: 'capacity' });
   assert.deepEqual(recoveryAfter([], 1), { status: 'unobserved', round_trip_ms: null, reason: 'no eligible probes' });
@@ -193,10 +202,27 @@ test('recovery and continuity require create and exec to finish in order within 
     ['exec began before create completed', [create, { ...exec, started_ms: 120 }]],
     ['create finished after probe completed', [{ ...create, time_ms: 123 }, exec]],
     ['exec finished after probe completed', [create, { ...exec, time_ms: 123 }]],
+    ['exec belongs to a workload lane', [create, { ...exec, role: 'agent' }]],
+    ['create belongs to another attempt', [{ ...create, attempt_id: 'other' }, exec]],
+    ['exec belongs to another attempt', [create, { ...exec, attempt_id: 'other' }]],
   ]) {
     assert.equal(recoveryAfter([...prior, ...supporting, trip], 100).status, 'unobserved', name);
     assert.equal(freshContinuity([...supporting, trip]).verified_round_trips, 0, name);
   }
+  assert.equal(freshContinuity([create, exec, { ...trip, role: 'agent' }]).ok, false);
+});
+
+test('a live sample completing out of order preserves the most recent live observation', async () => {
+  const vm = { born: 0 };
+  const earlier = Promise.withResolvers();
+  const later = Promise.withResolvers();
+  const first = earlier.promise.then(() => observeSandboxSample(vm, 100, true));
+  const second = later.promise.then(() => observeSandboxSample(vm, 200, true));
+  later.resolve();
+  assert.equal(await second, true);
+  earlier.resolve();
+  assert.equal(await first, false);
+  assert.equal(vm.lastLiveAt, 200);
 });
 
 test('partition continuity needs its own completed round trip and records zero create attempts', () => {

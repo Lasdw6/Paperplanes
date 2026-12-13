@@ -29,6 +29,13 @@ export function retiringSandbox(vm) {
   return Boolean(!vm.death && vm.deleteStarted !== undefined && !vm.end);
 }
 
+export function observeSandboxSample(vm, requested, present) {
+  if (requested < vm.born || requested < vm.lastSampleAt || vm.end) return false;
+  vm.lastSampleAt = requested;
+  if (present) vm.lastLiveAt = requested;
+  return true;
+}
+
 export function faultSandboxes(live, faultName) {
   return [...live.values()].filter((vm) => vm.role !== recoveryProbeRole && vm.durable && !retiringSandbox(vm) &&
     (faultName !== 'crash-host' || (vm.role !== 'ci' && vm.instance)) &&
@@ -268,26 +275,17 @@ export function releaseGate(sli, faults, leaks, durationMs, release) {
     failed, insufficient, mode: release ? 'release' : 'local' };
 }
 
-function distinctRecoveryProbes(probes) {
-  const seen = new Set();
-  return probes.filter((event) => {
-    if (!event.id) return false;
-    if (seen.has(event.id)) return false;
-    seen.add(event.id);
-    return true;
-  });
-}
-
 function verifiedRoundTrip(event, events, { eligibleFrom = -Infinity, until = Infinity } = {}) {
-  if (event.outcome !== 'ok' || event.phase === 'probe-cleanup') return false;
-  const id = event.id;
-  if (!id) return false;
+  if (event.outcome !== 'ok' || event.role !== recoveryProbeRole || event.phase === 'probe-cleanup') return false;
+  const { id, attempt_id: attempt } = event;
+  if (!id || !attempt) return false;
   const { started_ms: probeAt, time_ms: probeComplete } = event;
   if (!(probeAt >= eligibleFrom && probeComplete <= until)) return false;
-  return events.some((exec) => exec.operation === 'exec' && exec.id === id && exec.phase === 'fsync-marker' &&
-    exec.outcome === 'ok' && exec.started_ms <= exec.time_ms && exec.time_ms <= probeComplete &&
-    events.some((create) => create.operation === 'create' && create.id === id &&
-      create.role === recoveryProbeRole && create.outcome === 'ok' && create.started_ms >= probeAt &&
+  const supports = (row) => row.id === id && row.attempt_id === attempt &&
+    row.role === recoveryProbeRole && row.outcome === 'ok';
+  return events.some((exec) => exec.operation === 'exec' && exec.phase === 'fsync-marker' && supports(exec) &&
+    exec.started_ms <= exec.time_ms && exec.time_ms <= probeComplete &&
+    events.some((create) => create.operation === 'create' && supports(create) && create.started_ms >= probeAt &&
       create.started_ms <= create.time_ms && create.time_ms <= exec.started_ms));
 }
 
@@ -295,11 +293,22 @@ export function recoveryAfter(events, origin, { eligibleFrom = origin, until = I
   const probes = events.filter((event) => event.operation === 'recovery-probe' &&
     event.started_ms >= eligibleFrom && event.time_ms <= until);
   const roundTrips = probes.filter((event) => event.phase !== 'probe-cleanup');
-  const lastFailure = roundTrips.findLastIndex((event) => event.outcome !== 'ok');
-  const good = distinctRecoveryProbes(roundTrips.slice(lastFailure + 1)
-    .filter((event) => event.outcome === 'ok'))
-    .filter((event) => verifiedRoundTrip(event, events, { eligibleFrom, until }));
-  if (good.length >= 3) return { status: 'recovered', round_trip_ms: good[2].time_ms - origin };
+  const sandboxes = new Set();
+  const attempts = new Set();
+  let consecutive = 0;
+  let recoveredAt;
+  for (const event of roundTrips) {
+    if (sandboxes.has(event.id) || attempts.has(event.attempt_id) ||
+        !verifiedRoundTrip(event, events, { eligibleFrom, until })) {
+      consecutive = 0;
+      recoveredAt = undefined;
+      continue;
+    }
+    sandboxes.add(event.id);
+    attempts.add(event.attempt_id);
+    if (++consecutive === 3) recoveredAt = event.time_ms;
+  }
+  if (recoveredAt !== undefined) return { status: 'recovered', round_trip_ms: recoveredAt - origin };
   if (budgetObserved && roundTrips.some((event) => event.outcome === 'failed')) {
     return { status: 'did-not-recover', round_trip_ms: null };
   }

@@ -122,6 +122,12 @@ Use the effective interruption time in Unix milliseconds, with synchronized cloc
 
 On verified terminal loss, the runner checkpoints the measured window through the interruption, stops sampling and issuing requests, and marks final cleanup evidence unavailable. The report records the cause, time, last live host sample when available, notice status, and affected operations. Raw events retain the observed request outcomes. Preserve the interrupted attempt and use On-Demand capacity for the replacement release run when quota permits.
 
+## Raw evidence archive
+
+When a run finishes, its output directory contains the complete `events.jsonl.gz` and `host.jsonl.gz` streams, including the final cleanup checkpoint when one was collected. The uncompressed logs remain available throughout the run. Keep both compressed streams with `report.json`, `summary.md` and `run-inputs.json` before tearing down the runner. The inputs file records the options, density report, fault plan, Node version, and the Git revision and working-tree state when available. The API credentials come from the environment and are omitted. Keep any external fault-hook configuration separately with its secrets removed.
+
+Decompress the raw streams for inspection or reanalysis with `gzip -dc events.jsonl.gz` and `gzip -dc host.jsonl.gz`. Recovery round trips link through `attempt_id` in the probe, create and fsynced exec records. Use the fault index to match those rows, sentinel heartbeats, DELETE results and host samples to the fault entry in the report.
+
 ## SLIs and initial targets
 
 Use the all-run and steady-state windows. The steady-state calculation excludes scheduled fault, recovery and reconciliation windows. Attribute attempts that overlap a fault window to that fault, including requests already in flight when injection starts. Both SLI windows exclude failed attempts that overlap a verified host reboot. On terminal loss, both windows end at the interruption time. Transport failures after the last successful host sample and observations after the interruption are counted under host loss. Earlier failures and HTTP error responses received before terminal loss stay in the SLIs. The reboot fault still measures recovery and integrity. Workload API counters count individual HTTP attempts. The fault matrix counts dedicated probe requests separately from workload SLIs and sandbox-hours.

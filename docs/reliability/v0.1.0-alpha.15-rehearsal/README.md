@@ -8,7 +8,7 @@ Density passed at 2 lanes and first degraded at 3 lanes. The matrix ran for 50.4
 
 ## Fault observations
 
-The final observations cover all 19 rows with 18 passes and 1 failure.
+The saved reports record 18 passes and 1 failure across the 19 scenarios after repeats. Every outcome below is report-only because the full event logs, host logs, run inputs and exact harness revision for each run could not be recovered from local artifacts or the rehearsal AWS account.
 
 | Fault | Outcome | Runtime recovery (s) | Platform boot (s) | End to end (s) | Failed checks |
 | --- | --- | ---: | ---: | ---: | --- |
@@ -38,9 +38,9 @@ The final observations cover all 19 rows with 18 passes and 1 failure.
 
 The stock boot preflight observed a new boot over SSH in 829.743 seconds. The installed preflight took 836.897 seconds, returned both original filesystem UUIDs writable and retained the package hold. The reboot and crash rows measure runtime recovery from the first new boot observed over SSH.
 
-The first VMM fault recovered fresh work in 3.066 seconds and retired the victim. The injector selected the only long-lived marker sentinel, which left the neighbor continuity check without evidence. The patched harness preserved a separate marker sentinel and recovered fresh work in 3.087 seconds.
+The first VMM fault recovered fresh work in 3.066 seconds and retired the victim. The injector selected the only long-lived marker sentinel, which left the neighbor continuity check without evidence. The VMM repeat report records a separate marker sentinel and recovery in 3.087 seconds. Its raw event and host logs are unavailable, so the neighbor heartbeat, three-probe sequence and cleanup cannot be independently verified.
 
-The initial reboot brought up the runtime, but the runner's SSH relay hit systemd's start limit during the platform outage. The runner recorded 180 failed reconciliation requests within the runtime budget. The recovery summary omitted those failures and the crash fault could not read inventory. The boot repeat used the patched harness and a relay configured to keep reconnecting. [Original probe retries](reboot-probe-retries.jsonl.gz)
+The initial reboot brought up the runtime, but the runner's SSH relay hit systemd's start limit during the platform outage. The runner recorded 180 failed reconciliation requests within the runtime budget. The recovery summary omitted those failures and the crash fault could not read inventory. The boot repeat used the patched harness and a relay configured to keep reconnecting. The surviving excerpt covers the initial reboot's failed retries only. The complete initial reboot and repeat cannot be replayed from it. [Original probe retries](reboot-probe-retries.jsonl.gz)
 
 The first crash repeat verified the offline guest marker. The zero-offset state mapper exposed the ext4 UUID on the backing device and the mapper, and the boot selected the backing device for fsck. The offline check refused that busy device, leaving the API unavailable. The final repeat used a fresh EBS volume with a 2,048-sector mapping offset. It recalibrated density after the sandbox volume's NVMe device name changed. The harness also recorded failed probe cleanup attempts when they blocked the recovery slot. [Original mount failure](crash-state-mount.txt) · [Replacement mount](replacement-state-mount.txt)
 
@@ -55,3 +55,5 @@ The stock upgrade installer refused to proceed while sandboxes were active. The 
 - Crash repeat with the offset mapper `ef0628ca-4995-4964-bf06-7a75bde991b2`. [Report](rehearsal-crash-repeat/report.json) · [Density](density-crash-repeat/report.json)
 - [Stock reboot preflight](stock-reboot-preflight.json) · [Installed reboot preflight](installed-reboot-preflight.json)
 - AWS verified zero resources scoped to this rehearsal after teardown. [Audit](aws-cleanup-audit.json)
+
+Future runs automatically retain the full raw logs and their run inputs in the output directory. [Reliability harness evidence archive](../../../bench/reliability/README.md#raw-evidence-archive)
