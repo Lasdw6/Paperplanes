@@ -1,6 +1,7 @@
 import importlib.util
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -84,6 +85,40 @@ class UpgradeUnderLoadTest(unittest.TestCase):
             "rollback_max_command_gap_ms": 31,
             "forward_max_command_gap_ms": 29,
         })
+
+    def test_restart_twice_preserves_pid_start_ticks_and_includes_the_new_guest(self):
+        for replace in (False, True):
+            with self.subTest(replace=replace):
+                report = {"max_command_gap_ms": 30,
+                          "sandboxes": {"one": {"commands": [command(0), command(30), command(70)]}}}
+                processes = {"one": {"instance_id": "instance-1", "pid": 1, "start_ticks": 10}}
+                new = {"two": {"instance_id": "instance-2", "pid": 2, "start_ticks": 20}}
+                all_processes = {**processes, **new}
+                restarted = {**all_processes, "two": {**new["two"], "start_ticks": 21}} if replace else all_processes
+
+                def create():
+                    report["sandboxes"]["two"] = {"commands": [command(42), command(70)]}
+                    return "two"
+
+                def observations(sandboxes, *_, **_options):
+                    return {id: data["commands"][-1] for id, data in sandboxes.items()}
+
+                result = subprocess.CompletedProcess([], 0, "", "")
+                with patch.object(fixture, "wait_for_commands", observations), patch.object(
+                    fixture, "now", side_effect=[5, 10, 20, 45, 50, 60],
+                ), patch.object(fixture, "node_invocation", side_effect=["A", "B", "B", "C"]), patch.object(
+                    fixture, "upgrade_instances", side_effect=[processes, processes, processes, all_processes, restarted],
+                ), patch.object(fixture.subprocess, "run", return_value=result) as systemctl:
+                    if replace:
+                        with self.assertRaisesRegex(ValueError, "process start time changed"):
+                            fixture.restart_under_load(report, create)
+                    else:
+                        phases = fixture.restart_under_load(report, create)
+                        self.assertEqual(phases, ("first_restart", "second_restart"))
+                        self.assertEqual(fixture.exceeded_command_gaps(report["sandboxes"], 30, phases), [
+                            {"sandbox_id": "one", "phase": "second_restart", "gap_ms": 40},
+                        ])
+                    self.assertEqual(systemctl.call_count, 2)
 
     def test_rollback_probe_requires_markers_from_every_original_guest_boot(self):
         baseline = {"one": command(0), "two": command(0)}

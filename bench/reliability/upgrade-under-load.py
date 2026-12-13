@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise a stock live upgrade and injected rollback on a dedicated metal fixture."""
+"""Exercise a stock live upgrade or two node restarts on a dedicated metal fixture."""
 
 from __future__ import annotations
 
@@ -8,6 +8,7 @@ import concurrent.futures
 import http.client
 import json
 import os
+import subprocess
 import threading
 import time
 import urllib.error
@@ -15,7 +16,7 @@ import urllib.request
 from pathlib import Path
 from uuid import uuid4
 
-from hooks import now, upgrade
+from hooks import now, upgrade, upgrade_instances
 
 DEFAULT_MAX_COMMAND_GAP_MS = 30_000
 
@@ -69,12 +70,12 @@ def phase_gaps(samples, rollback, forward):
     }
 
 
-def exceeded_command_gaps(sandboxes, limit):
+def exceeded_command_gaps(sandboxes, limit, phases=("rollback", "forward")):
     return [
         {"sandbox_id": sandbox, "phase": phase, "gap_ms": vm[phase + "_max_command_gap_ms"]}
         for sandbox, vm in sandboxes.items()
-        for phase in ("rollback", "forward")
-        if vm[phase + "_max_command_gap_ms"] > limit
+        for phase in phases
+        if vm.get(phase + "_max_command_gap_ms", 0) > limit
     ]
 
 
@@ -95,9 +96,58 @@ def wait_for_commands(sandboxes, since, baseline=None, timeout=30):
         time.sleep(0.25)
 
 
+def restart_under_load(report, create_sandbox):
+    sandboxes = report["sandboxes"]
+    phases = report["node_restarts"] = {}
+    installer = Path(__file__).resolve().parents[2] / "install" / "install.sh"
+    probe_timeout = max(30, report["max_command_gap_ms"] / 1000)
+    baseline = wait_for_commands(sandboxes, 0)
+    original = upgrade_instances(installer, sandboxes.keys())
+    for phase in ("first_restart", "second_restart"):
+        if phase == "second_restart":
+            added = create_sandbox()
+            baseline[added] = wait_for_commands({added: sandboxes[added]}, 0)[added]
+        before = upgrade_instances(installer, sandboxes.keys())
+        if any(before[id] != identity for id, identity in original.items()):
+            raise ValueError("A Firecracker identity changed between the restart attempts")
+        wait_for_commands(sandboxes, now(), baseline)
+        invocation = node_invocation()
+        evidence = phases[phase] = {"before": before, "invocation_before": invocation, "started_ms": now()}
+        result = subprocess.run(
+            ["systemctl", "restart", "paperplanes-node.service"],
+            capture_output=True, text=True, timeout=90,
+        )
+        evidence.update(finished_ms=now(), exit_code=result.returncode, stderr=result.stderr)
+        if result.returncode:
+            raise ValueError(f"The node restart failed in {phase}")
+        evidence["invocation_after"] = node_invocation()
+        if evidence["invocation_after"] == invocation:
+            raise ValueError(f"Systemd did not replace the node invocation in {phase}")
+        wait_for_commands(sandboxes, evidence["finished_ms"], baseline, timeout=probe_timeout)
+        evidence["after"] = upgrade_instances(installer, sandboxes.keys())
+        if evidence["after"] != before:
+            raise ValueError(f"A Firecracker PID or process start time changed in {phase}")
+        for vm in sandboxes.values():
+            vm[phase + "_max_command_gap_ms"] = command_gap(vm["commands"], evidence)
+    return tuple(phases)
+
+
+def node_invocation():
+    result = subprocess.run(
+        ["systemctl", "show", "--property=InvocationID", "--value", "paperplanes-node.service"],
+        check=True, capture_output=True, text=True, timeout=5,
+    )
+    value = result.stdout.strip()
+    if not value or not value.strip("0"):
+        raise ValueError("Systemd did not report an active node invocation")
+    return value
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--config", required=True, type=Path, help="the same JSON config as hooks.py upgrade")
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--config", type=Path, help="the same JSON config as hooks.py upgrade")
+    mode.add_argument("--restart-node", action="store_true", help="restart the node twice and create a guest in between")
     parser.add_argument("--sandboxes", required=True, type=int)
     parser.add_argument("--out", required=True, type=Path)
     parser.add_argument("--approve-delete-created", action="store_true", required=True)
@@ -110,8 +160,9 @@ def main():
         parser.error("--max-command-gap-ms must be positive")
     url = os.environ.get("PP_BENCH_URL", "http://127.0.0.1:8080").rstrip("/")
     operate, admin = os.environ["PP_BENCH_OPERATE_TOKEN"], os.environ["PP_BENCH_ADMIN_TOKEN"]
-    config = json.loads(args.config.read_text())
-    storage = Path("/var/lib/paperplanes/sandbox-dir").read_text().strip()
+    if args.config:
+        config = json.loads(args.config.read_text())
+        storage = Path("/var/lib/paperplanes/sandbox-dir").read_text().strip()
     if request(url, operate, "GET", "/v0/sandboxes")["items"]:
         parser.error("the fixture must start with an empty sandbox inventory")
 
@@ -124,42 +175,51 @@ def main():
             samples.append(command(url, operate, sandbox, marker))
             stop.wait(0.25)
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=args.sandboxes) as pool:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=args.sandboxes + int(args.restart_node)) as pool:
+        def create_sandbox():
+            sandbox = request(url, operate, "POST", "/v0/sandboxes", {
+                "profile_id": "agent", "labels": {"bench.reliability.run": run_id},
+            }, timeout=120)["id"]
+            marker = str(uuid4())
+            samples = []
+            report["sandboxes"][sandbox] = {"commands": samples}
+            result = request(url, operate, "POST", f"/v0/sandboxes/{sandbox}/exec", {
+                "argv": ["sh", "-ec", f"printf '%s\\n' '{marker}' > /root/upgrade-marker"],
+                "timeout_ms": 5000,
+            })
+            if result["exit_code"] != 0:
+                raise ValueError(f"guest marker creation failed for {sandbox}")
+            pool.submit(probe, sandbox, marker, samples)
+            return sandbox
+
         try:
             for _ in range(args.sandboxes):
-                sandbox = request(url, operate, "POST", "/v0/sandboxes", {
-                    "profile_id": "agent", "labels": {"bench.reliability.run": run_id},
-                }, timeout=120)["id"]
-                marker = str(uuid4())
-                samples = []
-                report["sandboxes"][sandbox] = {"commands": samples}
-                result = request(url, operate, "POST", f"/v0/sandboxes/{sandbox}/exec", {
-                    "argv": ["sh", "-ec", f"printf '%s\\n' '{marker}' > /root/upgrade-marker"],
-                    "timeout_ms": 5000,
-                })
-                if result["exit_code"] != 0:
-                    raise ValueError(f"guest marker creation failed for {sandbox}")
-                pool.submit(probe, sandbox, marker, samples)
-            baseline = wait_for_commands(report["sandboxes"], 0)
+                create_sandbox()
+            if args.restart_node:
+                phases = restart_under_load(report, create_sandbox)
+            else:
+                baseline = wait_for_commands(report["sandboxes"], 0)
 
-            def after_rollback(finished_ms):
-                return wait_for_commands(report["sandboxes"], finished_ms, baseline)
+                def after_rollback(finished_ms):
+                    return wait_for_commands(report["sandboxes"], finished_ms, baseline)
 
-            report["upgrade"] = evidence = upgrade(config, {
-                "storage_dir": storage,
-                "active_sandboxes": [{"id": sandbox, "state": "running"} for sandbox in report["sandboxes"]],
-            }, after_rollback=after_rollback)
-            if not evidence["rollback_verified"] or not evidence["installed"]:
-                raise ValueError("the installer did not prove both rollback and upgrade")
-            wait_for_commands(report["sandboxes"], evidence["active_to_ms"], baseline)
+                report["upgrade"] = evidence = upgrade(config, {
+                    "storage_dir": storage,
+                    "active_sandboxes": [{"id": sandbox, "state": "running"} for sandbox in report["sandboxes"]],
+                }, after_rollback=after_rollback)
+                if not evidence["rollback_verified"] or not evidence["installed"]:
+                    raise ValueError("the installer did not prove both rollback and upgrade")
+                wait_for_commands(report["sandboxes"], evidence["active_to_ms"], baseline)
+                phases = ("rollback", "forward")
+                for vm in report["sandboxes"].values():
+                    vm.update(phase_gaps(vm["commands"], evidence["rollback"], evidence["forward"]))
             stop.set()
             for vm in report["sandboxes"].values():
                 vm["same_guest_boot"] = len({row["boot_id"] for row in vm["commands"] if "boot_id" in row}) == 1
-                vm.update(phase_gaps(vm["commands"], evidence["rollback"], evidence["forward"]))
             report["dropped_sandboxes"] = sum(not vm["same_guest_boot"] for vm in report["sandboxes"].values())
-            report["command_gap_violations"] = exceeded_command_gaps(report["sandboxes"], args.max_command_gap_ms)
+            report["command_gap_violations"] = exceeded_command_gaps(report["sandboxes"], args.max_command_gap_ms, phases)
             report["passed"] = report["dropped_sandboxes"] == 0 and not report["command_gap_violations"]
-        except (OSError, ValueError, KeyError, RuntimeError) as error:
+        except (OSError, ValueError, KeyError, RuntimeError, subprocess.SubprocessError) as error:
             report["error"] = str(error)
         finally:
             stop.set()

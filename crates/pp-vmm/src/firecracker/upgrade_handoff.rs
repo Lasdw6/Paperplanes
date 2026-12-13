@@ -158,10 +158,6 @@ impl UpgradeHandoff {
         Ok(Some(handoff))
     }
 
-    pub fn can_reclaim_orphans(&self) -> bool {
-        self.state == HandoffState::RollbackPending
-    }
-
     pub fn acknowledge(&self, state_dir: &Path, mut attached: Vec<Uuid>) -> io::Result<()> {
         let _lock = lock_handoff(state_dir)?;
         let Some(mut current) = Self::read(state_dir)? else {
@@ -305,10 +301,6 @@ mod tests {
         for phase in ["committed", "rolled_back"] {
             let op = Uuid::new_v4();
             write_fixture(state.path(), boot, op, phase, Uuid::new_v4());
-            let active = UpgradeHandoff::startup_inventory(state.path(), boot, false)
-                .unwrap()
-                .unwrap();
-            assert!(!active.can_reclaim_orphans());
             fs::write(&fence, "").unwrap();
             assert!(!admit_resources(state.path(), &fence, boot).unwrap());
             assert!(state.path().join(HANDOFF_FILE).exists());

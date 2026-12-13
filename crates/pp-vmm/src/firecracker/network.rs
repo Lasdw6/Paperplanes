@@ -82,6 +82,20 @@ impl HostNetwork {
         output(self.command("ip").args(args)).map(drop)
     }
 
+    pub(super) fn remove_host_device(&self, name: &str) -> io::Result<()> {
+        match self.ip(&["link", "del", name]) {
+            Err(_) if !host_device_exists(name)? => Ok(()),
+            result => result,
+        }
+    }
+
+    pub(super) fn has_firewall(&self) -> io::Result<bool> {
+        let tables = output(self.command("nft").args(["list", "tables"]))?;
+        let tables = std::str::from_utf8(&tables).map_err(io::Error::other)?;
+        let expected = format!("table inet {HOST_TABLE}");
+        Ok(tables.lines().any(|line| line == expected))
+    }
+
     fn add_namespace(&self, name: &str) -> io::Result<()> {
         let mut initialized = self
             .1
@@ -131,11 +145,11 @@ impl HostNetwork {
         let mut protected_namespaces = BTreeSet::new();
         let mut protected_slots = BTreeSet::new();
         for network in networks {
-            if !devices.contains(&network.host_dev) || !orphan_namespaces.remove(&network.namespace)
-            {
-                return Err(io::Error::other(
-                    "missing live-upgrade survivor interface or namespace",
-                ));
+            if !orphan_namespaces.remove(&network.namespace) {
+                return Err(io::Error::other("missing survivor network namespace"));
+            }
+            if !devices.contains(&network.host_dev) {
+                tracing::warn!(interface = %network.host_dev, "survivor host veth is absent; preserving its network and slot");
             }
             protected_devices.insert(network.host_dev.clone());
             let metadata = fs::metadata(network.path())?;
@@ -265,7 +279,7 @@ table inet {HOST_TABLE} {{
             if let Some(name) = name.to_str()
                 && runtime_device(name)
             {
-                self.ip(&["link", "del", name])?;
+                self.remove_host_device(name)?;
             }
         }
         for entry in fs::read_dir("/run/netns")? {
@@ -588,12 +602,7 @@ impl Network {
     pub fn remove(&self, host: &HostNetwork) -> io::Result<()> {
         // Disconnect the peer before flushing. A failed cleanup keeps the
         // slot reserved, and retries can start after any of these steps.
-        if Path::new("/sys/class/net")
-            .join(&self.host_dev)
-            .try_exists()?
-        {
-            host.ip(&["link", "del", &self.host_dev])?;
-        }
+        host.remove_host_device(&self.host_dev)?;
         host.remove_namespace(&self.namespace)?;
         self.update_host_firewall(host, "destroy")?;
         host.clear_conntrack(self.namespace_ip)
@@ -696,6 +705,18 @@ fn managed_names(directory: &Path, matches: impl Fn(&str) -> bool) -> io::Result
     Ok(names)
 }
 
+fn host_device_exists(name: &str) -> io::Result<bool> {
+    let name = CString::new(name).map_err(io::Error::other)?;
+    if unsafe { libc::if_nametoindex(name.as_ptr()) } != 0 {
+        return Ok(true);
+    }
+    let error = io::Error::last_os_error();
+    match error.raw_os_error() {
+        Some(libc::ENODEV | libc::ENXIO) => Ok(false),
+        _ => Err(error),
+    }
+}
+
 pub(super) struct OrphanNetworks {
     devices: BTreeSet<String>,
     namespaces: BTreeSet<String>,
@@ -705,9 +726,7 @@ pub(super) struct OrphanNetworks {
 impl OrphanNetworks {
     pub fn remove(self, host: &HostNetwork) -> io::Result<()> {
         for device in self.devices {
-            if Path::new("/sys/class/net").join(&device).try_exists()? {
-                host.ip(&["link", "del", &device])?;
-            }
+            host.remove_host_device(&device)?;
             let address = namespace_ip(device_slot(&device)?);
             host.nft(&format!(
                 r#"destroy element inet {HOST_TABLE} sandbox_devices {{ "{device}" }}

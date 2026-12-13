@@ -124,7 +124,14 @@ pub struct HostLimits {
     pub network_setup_concurrency: NonZeroUsize,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum MachineOwner {
+    Internal,
+    Sandbox(Uuid),
+}
+
+#[derive(Clone, Deserialize, Serialize)]
 struct MachineRecord {
     id: Uuid,
     slot: u16,
@@ -140,6 +147,10 @@ struct MachineRecord {
     disk_rate_limit: Option<DiskRateLimit>,
     #[serde(default)]
     reserved_disk_mib: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    owner: Option<MachineOwner>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    warm_profile: Option<String>,
 }
 
 struct Machine {
@@ -161,6 +172,7 @@ struct Machine {
     clone_pending: AtomicBool,
     spawned: AtomicBool,
     warm_profile: Option<String>,
+    recovered_internal: bool,
     updated_disk_rate_limit: Mutex<Option<DiskRateLimit>>,
 }
 
@@ -332,31 +344,34 @@ impl Firecracker {
         let upgrade_fence = database_dir.join(".paperplanes-upgrade");
         let cgroups = host::cgroup_root();
         let handoff = UpgradeHandoff::for_startup(&state, boot_id, &upgrade_fence)?;
+        let boot_record = state.join("node-boot.json");
+        let previous_boot = match read_json::<Uuid>(&boot_record) {
+            Ok(previous) => Some(previous),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error),
+        };
         let recovery_started = Instant::now();
         let network_pool = NetworkPool::new(Arc::clone(&host_network), MAX_SLOTS, UID_BASE);
-        let (survivors, retained_disk_mib) = if let Some(handoff) = &handoff {
-            let survivors = reattach_upgrade_cohort(
-                &host_network,
-                &instances,
-                &cgroups,
-                &handoff.survivors,
-                handoff.can_reclaim_orphans(),
-            )?;
-            for (_, record, _) in &survivors {
-                network_pool.reserve_survivor(record.slot);
+        let cohort = handoff.as_ref().map(|handoff| handoff.survivors.as_slice());
+        let rebooted = previous_boot.is_some_and(|previous| previous != boot_id);
+        let (survivors, departed) = startup_inventory(&instances, &cgroups, cohort, rebooted)?;
+        cleanup_parallel(&departed, |id| {
+            // rmdir can remove an empty cgroup. It cannot stop a live process.
+            match fs::remove_dir(cgroups.join(id.to_string())) {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+                result => result,
             }
-            (survivors, retained::disk_usage(&retained_dir)?)
-        } else {
-            let retained_disk_mib = reconcile(
-                &host_network,
-                &instances,
-                &snapshots,
-                &retained_dir,
-                boot_id,
-            )?;
-            host_network.install()?;
-            (Vec::new(), retained_disk_mib)
-        };
+        })?;
+        recover_networks(&host_network, &instances, &survivors, &departed, rebooted)?;
+        let retained_disk_mib =
+            retained::recover_retained(&instances, &retained_dir, boot_id, &departed)?;
+        cleanup_parallel(&departed, |id| {
+            remove_jail(&instances.join(id.to_string()), *id, None)
+        })?;
+        cleanup_snapshot_staging(&snapshots)?;
+        for (_, record, _) in &survivors {
+            network_pool.reserve_survivor(record.slot);
+        }
         let warm = WarmStarts::open(warm_snapshots)?;
         let vmm = Self {
             upgrade_state: state.clone(),
@@ -394,11 +409,19 @@ impl Firecracker {
             },
             _lock: lock,
         };
+        let attached = survivors
+            .iter()
+            .filter_map(|(id, record, _)| {
+                matches!(record.owner, Some(MachineOwner::Sandbox(_))).then_some(*id)
+            })
+            .collect();
+        vmm.load_reattached(survivors)
+            .map_err(|error| io::Error::other(error.to_string()))?;
         if let Some(handoff) = handoff {
-            let attached = survivors.iter().map(|(id, _, _)| *id).collect();
-            vmm.load_reattached(survivors)
-                .map_err(|error| io::Error::other(error.to_string()))?;
             handoff.acknowledge(&state, attached)?;
+        }
+        if previous_boot != Some(boot_id) {
+            write_json(&boot_record, &boot_id)?;
         }
         tracing::info!(
             target: "pp_startup",
@@ -415,6 +438,8 @@ impl Firecracker {
         for (id, record, peer) in survivors {
             let directory = self.instances().join(record.id.to_string());
             let saved_limit = record.disk_rate_limit;
+            let internal = record.owner == Some(MachineOwner::Internal);
+            let warm_profile = record.warm_profile.clone();
             let arc = Arc::new(Machine {
                 directory,
                 record,
@@ -429,12 +454,13 @@ impl Firecracker {
                 lease_expired: AtomicBool::new(false),
                 network_started: AtomicBool::new(true),
                 network_prepared: AtomicBool::new(true),
-                internal: AtomicBool::new(false),
+                internal: AtomicBool::new(internal),
                 removing: AtomicBool::new(false),
                 exited: AtomicBool::new(false),
-                clone_pending: AtomicBool::new(false),
+                clone_pending: AtomicBool::new(internal),
                 spawned: AtomicBool::new(true),
-                warm_profile: None,
+                warm_profile,
+                recovered_internal: internal,
                 backup_resume_failed: AtomicBool::new(false),
                 updated_disk_rate_limit: Mutex::new(saved_limit),
             });
@@ -464,7 +490,7 @@ impl Firecracker {
                 )
                 .map_err(driver_error)?;
             self.machines()?.insert(id, arc);
-            tracing::info!(sandbox = %id, "reattached to a running Firecracker VM after upgrade");
+            tracing::info!(sandbox = %id, internal, "reattached to a running Firecracker VM");
         }
         Ok(())
     }
@@ -587,6 +613,12 @@ impl Firecracker {
             numa_node,
             disk_rate_limit,
             reserved_disk_mib: requested_disk,
+            owner: Some(if internal {
+                MachineOwner::Internal
+            } else {
+                MachineOwner::Sandbox(id)
+            }),
+            warm_profile: warm_profile.clone(),
         };
         let machine = Arc::new(Machine {
             directory,
@@ -607,6 +639,7 @@ impl Firecracker {
             spawned: AtomicBool::new(false),
             clone_pending: AtomicBool::new(warm_profile.is_some()),
             warm_profile,
+            recovered_internal: false,
             updated_disk_rate_limit: Mutex::new(None),
         });
         let _lifecycle = machine.lifecycle.lock().map_err(lock_error)?;
@@ -1071,7 +1104,7 @@ impl Firecracker {
             .machines()?
             .iter()
             .filter_map(|(&id, vm)| {
-                (vm.warm_profile.is_some()
+                ((vm.warm_profile.is_some() || vm.recovered_internal)
                     && (vm.internal.load(Ordering::Acquire) || vm.removing.load(Ordering::Acquire)))
                 .then_some(id)
             })
@@ -1953,6 +1986,12 @@ impl Machine {
         File::open(self.directory.parent().expect("VM directory has a parent"))?.sync_all()
     }
 
+    fn assign_sandbox(&self, id: Uuid) -> io::Result<()> {
+        let mut record = self.record.clone();
+        record.owner = Some(MachineOwner::Sandbox(id));
+        write_json(&self.directory.join("vm.json"), &record)
+    }
+
     fn remove_directory(&self) -> io::Result<()> {
         match fs::remove_dir_all(&self.directory) {
             Ok(()) => {}
@@ -2692,26 +2731,7 @@ fn network_profile_limit(
         .min(disk_slots)
 }
 
-fn reconcile(
-    host_network: &HostNetwork,
-    instances: &Path,
-    snapshots: &Path,
-    retained: &Path,
-    boot_id: Uuid,
-) -> io::Result<u64> {
-    // Ordinary cold recovery cleans up resources from the previous daemon.
-    let started = Instant::now();
-    let groups = vm_entries(&host::cgroup_root())?;
-    cleanup_parallel(&groups, |(id, _)| host::remove_cgroup(*id))?;
-    tracing::info!(target: "pp_startup", count = groups.len(), elapsed_ms = started.elapsed().as_millis() as u64, "stale VM cgroups removed");
-    let started = Instant::now();
-    host_network.remove_orphans()?;
-    tracing::info!(target: "pp_startup", elapsed_ms = started.elapsed().as_millis() as u64, "stale VM networks removed");
-    let started = Instant::now();
-    let retained_disk_mib = retained::recover_retained(instances, retained, boot_id)?;
-    let jails = vm_entries(instances)?;
-    cleanup_parallel(&jails, |(id, path)| remove_jail(path, *id, None))?;
-    tracing::info!(target: "pp_startup", count = jails.len(), elapsed_ms = started.elapsed().as_millis() as u64, "stale VM jails removed");
+fn cleanup_snapshot_staging(snapshots: &Path) -> io::Result<()> {
     for entry in fs::read_dir(snapshots)? {
         let entry = entry?;
         if entry
@@ -2728,7 +2748,7 @@ fn reconcile(
             fs::remove_dir_all(entry.path())?;
         }
     }
-    Ok(retained_disk_mib)
+    Ok(())
 }
 
 fn validate_machine_record(dir: &Path, id: Uuid, record: &MachineRecord) -> io::Result<()> {
@@ -2782,47 +2802,6 @@ fn survivor_populated(cgroups: &Path, id: Uuid) -> io::Result<bool> {
     Ok(path.try_exists()? && cgroup_populated(&path)?)
 }
 
-fn upgrade_orphan_cgroups(
-    cgroups: &Path,
-    expected: &HashSet<Uuid>,
-    reclaim: bool,
-) -> io::Result<Vec<Uuid>> {
-    let mut orphans = Vec::new();
-    for (id, path) in vm_entries(cgroups)? {
-        if expected.contains(&id) {
-            continue;
-        }
-        if cgroup_populated(&path)? && !reclaim {
-            return Err(io::Error::other(format!(
-                "unaccounted VM cgroup {id} during live upgrade"
-            )));
-        }
-        if reclaim {
-            orphans.push(id);
-        }
-    }
-    Ok(orphans)
-}
-
-fn upgrade_orphan_jails(
-    instances: &Path,
-    expected: &HashSet<Uuid>,
-) -> io::Result<Vec<(Uuid, PathBuf)>> {
-    let mut orphans = Vec::new();
-    for (id, path) in vm_entries(instances)? {
-        if expected.contains(&id) {
-            continue;
-        }
-        if path.join("retain.json").try_exists()? {
-            return Err(io::Error::other(format!(
-                "cannot reclaim retained VM {id} during live upgrade"
-            )));
-        }
-        orphans.push((id, path));
-    }
-    Ok(orphans)
-}
-
 fn adopted_disk_mib(record: &MachineRecord) -> io::Result<u64> {
     if record.reserved_disk_mib > 0 {
         return Ok(record.reserved_disk_mib);
@@ -2837,95 +2816,163 @@ fn adopted_disk_mib(record: &MachineRecord) -> io::Result<u64> {
     Ok(disk_budget)
 }
 
-fn reattach_upgrade_cohort(
+fn recover_networks(
     host_network: &HostNetwork,
     instances: &Path,
-    cgroups: &Path,
-    expected: &[Survivor],
-    reclaim: bool,
-) -> io::Result<AttachedInstances> {
-    let (survivors, departed) = surviving_instances(instances, cgroups, expected)?;
-    let physical = expected.iter().map(|entry| entry.instance_id).collect();
-    let orphan_groups = upgrade_orphan_cgroups(cgroups, &physical, reclaim)?;
-    let networks: Vec<_> = survivors
-        .iter()
-        .map(|(_, record, _)| &record.network)
-        .collect();
-    let orphan_jails = if reclaim {
-        upgrade_orphan_jails(instances, &physical)?
-    } else {
-        Vec::new()
-    };
+    survivors: &AttachedInstances,
+    departed: &[Uuid],
+    rebooted: bool,
+) -> io::Result<()> {
+    if rebooted {
+        // Startup has already proved that there are no populated cgroups.
+        host_network.remove_orphans()?;
+        return host_network.install();
+    }
+    if !host_network.has_firewall()? {
+        if !survivors.is_empty() {
+            return Err(io::Error::other(
+                "missing shared firewall for surviving VMs",
+            ));
+        }
+        host_network.install()?;
+    }
     let mut departed_networks = Vec::new();
-    for id in &departed {
+    for id in departed {
         let jail = instances.join(id.to_string());
         match read_json::<MachineRecord>(&jail.join("vm.json")) {
             Ok(record) => {
                 validate_machine_record(&jail, *id, &record)?;
-                if jail.join("retain.json").try_exists()? {
-                    return Err(io::Error::other("cannot reclaim a retained survivor"));
-                }
                 departed_networks.push(record.network);
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(error),
         }
     }
-    for (_, record, peer) in &survivors {
+    let networks: Vec<_> = survivors
+        .iter()
+        .map(|(_, record, _)| &record.network)
+        .collect();
+    for (_, record, peer) in survivors {
         record
             .network
             .restore_namespace(&peer.network_namespace()?)?;
     }
-    let orphan_networks =
-        host_network.verify_survivor_networks(&networks, &departed_networks, reclaim)?;
-    cleanup_parallel(&departed, |id| {
-        // An empty cgroup can be removed without sending cgroup.kill.
-        match fs::remove_dir(cgroups.join(id.to_string())) {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-            result => result,
-        }
-    })?;
-    cleanup_parallel(&orphan_groups, |id| host::remove_cgroup(*id))?;
-    orphan_networks.remove(host_network)?;
-    cleanup_parallel(&departed, |id| {
-        remove_jail(&instances.join(id.to_string()), *id, None)
-    })?;
-    cleanup_parallel(&orphan_jails, |(id, path)| remove_jail(path, *id, None))?;
-    Ok(survivors)
+    // All populated VM cgroups were verified. Unclaimed prepared network
+    // stacks can survive a crash, but no surviving VM can own one of them.
+    host_network
+        .verify_survivor_networks(&networks, &departed_networks, true)?
+        .remove(host_network)
 }
 
 type AttachedInstances = Vec<(Uuid, MachineRecord, FirecrackerPeer)>;
 
-fn surviving_instances(
+fn startup_inventory(
     instances: &Path,
     cgroups: &Path,
-    expected: &[Survivor],
+    cohort: Option<&[Survivor]>,
+    rebooted: bool,
 ) -> io::Result<(AttachedInstances, Vec<Uuid>)> {
-    let mut slots = HashSet::new();
-    let mut survivors = Vec::with_capacity(expected.len());
-    let mut departed = Vec::new();
-    for entry in expected {
-        if !survivor_populated(cgroups, entry.instance_id)? {
-            departed.push(entry.instance_id);
+    let expected: HashMap<_, _> = cohort
+        .into_iter()
+        .flatten()
+        .map(|entry| (entry.instance_id, entry.sandbox_id))
+        .collect();
+    let mut ids: std::collections::BTreeSet<_> = expected.keys().copied().collect();
+    ids.extend(vm_entries(instances)?.into_iter().map(|(id, _)| id));
+    for entry in fs::read_dir(cgroups)? {
+        let entry = entry?;
+        if !entry.file_type()?.is_dir() {
             continue;
         }
-        let dir = instances.join(entry.instance_id.to_string());
-        let record = read_json::<MachineRecord>(&dir.join("vm.json"))?;
-        validate_machine_record(&dir, entry.instance_id, &record)?;
+        let name = entry.file_name();
+        if let Some(id) = name.to_str().and_then(|name| name.parse::<Uuid>().ok())
+            && !id.is_nil()
+            && name == id.to_string().as_str()
+        {
+            ids.insert(id);
+        } else if cgroup_populated(&entry.path())? {
+            return Err(io::Error::other(format!(
+                "unrecognized populated VM cgroup {}",
+                entry.path().display()
+            )));
+        }
+    }
+    let mut slots = HashSet::new();
+    let mut logical = HashSet::new();
+    let mut survivors = Vec::new();
+    let mut departed = Vec::new();
+    for physical in ids {
+        if !survivor_populated(cgroups, physical)? {
+            departed.push(physical);
+            continue;
+        }
+        if rebooted {
+            return Err(io::Error::other(format!(
+                "VM {physical} is live despite a changed host boot ID"
+            )));
+        }
+        let jail = instances.join(physical.to_string());
+        if jail.join("retain.json").try_exists()? {
+            // Hosted leases intentionally terminate when their owner exits.
+            // Allow the watchdog to finish, without killing or forgetting a live VM.
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while survivor_populated(cgroups, physical)? {
+                if Instant::now() >= deadline {
+                    return Err(io::Error::other(format!(
+                        "hosted VM {physical} still has a live lease owner"
+                    )));
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+            departed.push(physical);
+            continue;
+        }
+        let path = jail.join("vm.json");
+        let mut record: MachineRecord = read_json(&path).map_err(|error| {
+            io::Error::other(format!(
+                "could not read the live VM record for {physical}: {error}"
+            ))
+        })?;
+        validate_machine_record(&jail, physical, &record)?;
         let peer = match probe_survivor(&record, cgroups) {
             Ok(peer) => peer,
-            Err(_) if !survivor_populated(cgroups, entry.instance_id)? => {
-                departed.push(entry.instance_id);
+            Err(_) if !survivor_populated(cgroups, physical)? => {
+                departed.push(physical);
                 continue;
             }
-            Err(error) => return Err(error),
+            Err(error) => {
+                return Err(io::Error::other(format!(
+                    "could not verify live VM {physical}: {error}"
+                )));
+            }
         };
-        if !slots.insert(record.slot) || dir.join("retain.json").try_exists()? {
+        let expected_sandbox = expected.get(&physical).copied();
+        let id = match (record.owner, expected_sandbox) {
+            (Some(MachineOwner::Internal), None) => physical,
+            (Some(MachineOwner::Sandbox(id)), expected)
+                if !id.is_nil() && (cohort.is_none() || expected == Some(id)) =>
+            {
+                id
+            }
+            (None, Some(id)) => {
+                // A validated installer handoff can supply the logical identity
+                // for an older record. Persist it before the handoff is retired.
+                record.owner = Some(MachineOwner::Sandbox(id));
+                write_json(&path, &record)?;
+                id
+            }
+            _ => {
+                return Err(io::Error::other(format!(
+                    "unverified sandbox ownership for live VM {physical}"
+                )));
+            }
+        };
+        if !slots.insert(record.slot) || !logical.insert(id) {
             return Err(io::Error::other(
-                "duplicate survivor slot or unsupported retained VM",
+                "duplicate live VM slot or sandbox identity",
             ));
         }
-        survivors.push((entry.sandbox_id, record, peer));
+        survivors.push((id, record, peer));
     }
     Ok((survivors, departed))
 }
@@ -3097,6 +3144,8 @@ mod tests {
             },
             disk_rate_limit: None,
             reserved_disk_mib: 0,
+            owner: None,
+            warm_profile: None,
         };
         let mut serialized = serde_json::to_value(&record).unwrap();
         serialized.as_object_mut().unwrap().remove("swap_mib");
@@ -3201,6 +3250,8 @@ mod tests {
                 },
                 disk_rate_limit: None,
                 reserved_disk_mib: 0,
+                owner: None,
+                warm_profile: None,
             },
             process: Mutex::new(Some(process)),
             lifecycle: Mutex::new(()),
@@ -3218,6 +3269,7 @@ mod tests {
             clone_pending: AtomicBool::new(false),
             spawned: AtomicBool::new(true),
             warm_profile: None,
+            recovered_internal: false,
             updated_disk_rate_limit: Mutex::new(None),
         }
     }

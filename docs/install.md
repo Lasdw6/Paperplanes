@@ -459,8 +459,18 @@ preflight, the installer stops the upgrade before restarting the node.
 The warm and network pools wait for the fence to open.
 The same-boot handoff protects the cohort across a node restart during
 commit. Once the upgrade has finished, the node retires the handoff before
-admitting new sandboxes or refilling its pools. Subsequent node restarts
-follow the ordinary restart policy.
+admitting new sandboxes or refilling its pools. Every same-boot node
+startup uses the durable jail records and live cgroups to reattach
+sandbox VMs, including sandboxes created after an upgrade. Startup stops
+before cleanup if a populated cgroup cannot be verified. The node
+preserves a verified survivor's TAP and firewall rules if the host veth
+is already absent. Hosted leases retain their owner-watchdog behavior.
+
+Check the reattach protocol compiled into each verified bundle.
+
+~~~sh
+"$BUNDLE_DIR/paperplanes" version --upgrade-compat | jq -er '.node_protocol'
+~~~
 
 The live path replaces the runtime binary, release metadata, and bundled
 guest image used by future sandboxes. It snapshots SQLite while the API

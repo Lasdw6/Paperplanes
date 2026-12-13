@@ -269,18 +269,12 @@ pub(super) fn recover_retained(
     instances: &Path,
     retained: &Path,
     boot_id: Uuid,
+    departed: &[Uuid],
 ) -> io::Result<u64> {
     let now = unix_millis().map_err(io::Error::other)?;
     let boot_ms = leases::boot_millis()?;
-    for entry in fs::read_dir(instances)? {
-        let path = entry?.path();
-        let Some(_id) = path
-            .file_name()
-            .and_then(|id| id.to_str())
-            .and_then(|id| Uuid::parse_str(id).ok())
-        else {
-            continue;
-        };
+    for id in departed {
+        let path = instances.join(id.to_string());
         match read_json::<RetainedDisk>(&path.join(MARKER)) {
             Ok(mut record) => {
                 if !record.expired
@@ -375,7 +369,8 @@ mod tests {
         let retained = root.path().join("retained");
         fs::create_dir(&instances).unwrap();
         fs::create_dir(&retained).unwrap();
-        let physical = instances.join(Uuid::new_v4().to_string());
+        let physical_id = Uuid::new_v4();
+        let physical = instances.join(physical_id.to_string());
         fs::create_dir(&physical).unwrap();
         fs::write(physical.join("disk"), b"customer data").unwrap();
         let sandbox_id = Uuid::new_v4();
@@ -395,7 +390,7 @@ mod tests {
         };
         write_json(&physical.join(MARKER), &record).unwrap();
         assert_eq!(
-            recover_retained(&instances, &retained, Uuid::nil()).unwrap(),
+            recover_retained(&instances, &retained, Uuid::nil(), &[physical_id]).unwrap(),
             32
         );
         let destination = retained.join(sandbox_id.to_string());
@@ -404,7 +399,7 @@ mod tests {
             b"customer data"
         );
         assert_eq!(
-            recover_retained(&instances, &retained, Uuid::nil()).unwrap(),
+            recover_retained(&instances, &retained, Uuid::nil(), &[physical_id]).unwrap(),
             32
         );
         let archived: RetainedDisk = read_json(&destination.join(MARKER)).unwrap();
@@ -413,7 +408,7 @@ mod tests {
         assert_eq!(archived.lease, record.lease);
         write_json(&destination.with_extension("delete.json"), &record).unwrap();
         assert_eq!(
-            recover_retained(&instances, &retained, Uuid::nil()).unwrap(),
+            recover_retained(&instances, &retained, Uuid::nil(), &[physical_id]).unwrap(),
             0
         );
         assert_eq!(fs::read_dir(&retained).unwrap().count(), 0);

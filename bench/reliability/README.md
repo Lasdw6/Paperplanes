@@ -300,6 +300,13 @@ installed through the stock installer. Stage the verified successor in
 bundles must have matching compatibility manifests and distinct runtime
 binaries.
 
+Read the compiled protocol from both verified bundles before staging them.
+
+~~~sh
+"$BASELINE_DIR/paperplanes" version --upgrade-compat | jq -er '.node_protocol'
+"$CANDIDATE_DIR/paperplanes" version --upgrade-compat | jq -er '.node_protocol'
+~~~
+
 ~~~sh
 ARTIFACTS=/srv/paperplanes-candidate
 INSTALLER="$(realpath install/install.sh)"
@@ -325,6 +332,25 @@ The first attempt injects a failure after the candidate acknowledges all
 reattachments. The second starts only after every sandbox has returned its
 marker and original boot ID through the restored runtime.
 The fixture deletes its labeled test sandboxes at the end.
+
+### Ordinary node restarts on bare metal
+
+The general soak's fleet-loss checks for `kill-node` and `restart-node`
+are for releases that discard VMs on node restart. Use this mode for the
+same-boot survival check.
+
+On the same kind of empty, standalone fixture, run the restart mode with
+the stock node unit installed. It restarts that unit twice and creates
+one more sandbox between the restarts. It requires the same guest marker,
+guest boot ID, Firecracker PID and process start time for every sandbox
+across each restart, and applies the same command-gap limit.
+
+~~~sh
+sudo --preserve-env=PP_BENCH_OPERATE_TOKEN,PP_BENCH_ADMIN_TOKEN \
+  python3 -B bench/reliability/upgrade-under-load.py \
+  --restart-node --sandboxes 15 --max-command-gap-ms 30000 \
+  --out restart-evidence.json --approve-delete-created
+~~~
 
 If the runner dies mid-injection, restore the run's guard on the dedicated host after it returns with `sudo python3 /path/to/host.py crash-restore RUN_ID`.
 
