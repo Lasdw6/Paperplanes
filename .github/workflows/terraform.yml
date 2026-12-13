@@ -6,12 +6,14 @@ on:
     paths:
       - 'deploy/terraform/aws/**'
       - 'install/install.sh'
+      - 'install/live_upgrade_helpers.sh'
       - 'docs/aws-hosted.md'
       - '.github/workflows/terraform.yml'
   pull_request:
     paths:
       - 'deploy/terraform/aws/**'
       - 'install/install.sh'
+      - 'install/live_upgrade_helpers.sh'
       - 'docs/aws-hosted.md'
       - '.github/workflows/terraform.yml'
 
@@ -31,10 +33,9 @@ jobs:
         run: |
           python3 -m pip install jsonschema==4.25.1
           terraform fmt -check -recursive deploy/terraform/aws
-          bash -n deploy/terraform/aws/host/bootstrap.sh
-          bash -n deploy/terraform/aws/host/enroll.sh
+          shellcheck -x install/install.sh install/live_upgrade_helpers.sh \
+            deploy/terraform/aws/host/{aws-cli,bootstrap,durable_files,enroll}.sh
           bash -n deploy/terraform/aws/host/spot.sh
-          bash -n install/install.sh
           bash deploy/terraform/aws/tests/smoke.sh
           python3 -B deploy/terraform/aws/tests/host.py
           python3 -B deploy/terraform/aws/tests/deployment.py

@@ -1,10 +1,388 @@
 from pathlib import Path
+import os
+import re
 import subprocess
 import tempfile
 import unittest
+from time import time
+
+
+IS_ROOT = os.name == "posix" and os.geteuid() == 0
 
 
 class InstallTest(unittest.TestCase):
+    root = Path(__file__).resolve().parents[1]
+    helper = root / "deploy/terraform/aws/host/durable_files.sh"
+
+    def test_persistent_writes_use_durable_helpers(self):
+        # The remaining direct writes are staging files, advisory locks or
+        # publications with their own directory sync (links and backup retirement).
+        allowed = {
+            "install/install.sh": [
+                r'cp -R -- .* "\$build/source"',
+                r'install -o .* "\$build/\$file"',
+                r'install -m .* "\$candidate/"',
+                r'cp --reflink=auto --sparse=always -- "\$rootfs" "\$staged_rootfs"',
+                r'ln -- "\$staged_rootfs" "\$base_image"',
+                r'ln -sfnT -- "\$base_image" "\$data/assets/agent-rootfs.ext4"',
+                r'openssl rand -hex 32 > "\$work/node.token"',
+                r'exec \{installer_lock_fd\}<>"\$data/node/installer.lock"',
+            ],
+            "install/live_upgrade_helpers.sh": [
+                r'cp -a --reflink=auto -- "\$3" "\$1"',
+                r'if ! mv -fT -- "\$upgrade_backup" "\$retired"; then',
+                r'exec \{node_lock_fd\}<>"\$data/node/node.lock" \|\| return 1',
+                r'exec \{handoff_fd\}<>"\$data/node/upgrade-handoff.lock" \|\| exit 1',
+            ],
+            "deploy/terraform/aws/host/bootstrap.sh": [
+                r'jq -n .* > "\$stage/tokens.json"',
+            ],
+            "deploy/terraform/aws/host/aws-cli.sh": [],
+            "deploy/terraform/aws/host/enroll.sh": [
+                r'install -m 0600 "\$[12]" "\$stage/(pilot.zip|trust.json)"',
+                r'exec 9<>"\$credentials/enroll.lock"',
+                r'jq -n .* > "\$stage/token.json"',
+                r'}\x27 "\$trust" > "\$stage/hosted.json"',
+            ],
+        }
+        raw_copy = re.compile(r'(^|[;&|!]\s*|\bthen\s+|\bdo\s+)(?:cp|install(?! -d\b)|ln|mv|tee|touch)\s')
+        file_redirect = re.compile(r'(?:^|[\s\d<])>>?\s*"?(\$[\w{][^\s"]*|/[^>\s"]+)')
+        for script, exceptions in allowed.items():
+            for command in (self.root / script).read_text().replace("\\\n", " ").splitlines():
+                command = command.strip()
+                if command.startswith("#"):
+                    continue
+                target = file_redirect.search(command)
+                if raw_copy.search(command) or (target and not target[1].startswith("/dev/")):
+                    with self.subTest(script=script, command=command):
+                        self.assertTrue(any(re.fullmatch(pattern, command) for pattern in exceptions), command)
+
+    def test_directory_mutations_are_followed_by_their_syncs(self):
+        required = {
+            "install/install.sh": {
+                'install -d -m 0755 "$node_dropin" "$server_dropin"': ('sync -- "$unit_dir"', 22),
+                'install -d -m 0755 "$dropin"': ('sync -- "$unit_dir"', 7),
+                'install -d -m 0755 "$data"': ('sync -- "$data/node" "$data" "${data%/*}"', 6),
+                'install -d -m 0700 "$data/node"': (
+                    'sync -- "$data/node" "$data" "${data%/*}"|sync -- "$data" "$sandbox_dir"', 5),
+                'install -d -m 0755 "$data" "$data/assets" "$sandbox_dir/base-images"': ('sync -- "$data" "$sandbox_dir"', 3),
+                'install -d -m 0750 -o paperplanes -g paperplanes "$state_dir"': (
+                    'sync -- "$state_dir" "$data" "$config" "${config%/*}"', 3),
+                'install -d -m 0750 -g paperplanes "$config" "$config/profiles"': (
+                    'sync -- "$state_dir" "$data" "$config" "${config%/*}"', 2),
+                'install -d -m 0755 "$sysctl_dir"': ('sync -- "${sysctl_dir%/*}"', 3),
+                'ln -- "$staged_rootfs" "$base_image"': ('sync -- "$sandbox_dir/base-images"', 6),
+                'ln -sfnT -- "$base_image" "$data/assets/agent-rootfs.ext4"': ('sync -- "$data/assets"', 2),
+                'systemctl enable --now paperplanes-node.socket paperplanes-node.service paperplanes-server.service': (
+                    'sync -- "$unit_dir/multi-user.target.wants" "$unit_dir/sockets.target.wants" "$unit_dir"', 3),
+            },
+            "deploy/terraform/aws/host/bootstrap.sh": {
+                'systemctl enable --now snap.amazon-ssm-agent.amazon-ssm-agent.service': ('sync', 5),
+                'systemctl enable --now amazon-ssm-agent.service': ('sync', 3),
+                'systemctl enable --now paperplanes-spot.timer': (
+                    'sync -- /etc/systemd/system/timers.target.wants /etc/systemd/system', 2),
+                'install -d -m 0755 "$mountpoint"': ('sync -- "${mountpoint%/*}"', 2),
+                'install -d -m 0700 "$credentials"': ('sync -- "${credentials%/*}"', 2),
+                'install -d -m 0755 "$node_dropin"': ('sync -- /etc/systemd/system', 6),
+                'systemctl disable --now nginx': ('sync', 1),
+            },
+            "deploy/terraform/aws/host/enroll.sh": {
+                'install -d -m 0750 -o root -g pilot /etc/pilot': ('sync -- /etc/pilot /etc', 2),
+                'install -d -m 0700 /etc/nginx/paperplanes-tls': ('sync -- /etc/nginx', 4),
+                'install -d -m 0755 /etc/systemd/system/paperplanes-server.service.d': (
+                    'sync -- /etc/systemd/system', 8),
+                'systemctl enable --now nginx': ('sync', 4),
+            },
+            "deploy/terraform/aws/host/aws-cli.sh": {},
+            "install/live_upgrade_helpers.sh": {},
+        }
+        work_directories = {
+            'install -d -m 0700 -o paperplanes-build -g paperplanes-build "$build"',
+            'install -d -m 0711 "$candidate"',
+        }
+        mutation = re.compile(
+            r'(?:^|[;&|!]\s*|\b(?:if|elif|then|do)\s+)(?:install\s+-d\b|'
+            r'systemctl\s+(?:-\S+\s+)*(?:enable|disable)\b|sed\s+(?:-\S+\s+)*?(?:-\w*i\S*|--in-place\b)|ln\s)'
+        )
+        for script, checks in required.items():
+            lines = [line.strip() for line in (self.root / script).read_text().replace("\\\n", " ").splitlines()]
+            for index, command in enumerate(lines):
+                if command.startswith("#") or command in work_directories or not mutation.search(command):
+                    continue
+                with self.subTest(script=script, command=command):
+                    self.assertIn(command, checks, f"No sync specified for {command}")
+                    barriers, limit = checks[command]
+                    following = lines[index + 1:index + limit + 1]
+                    self.assertTrue(
+                        any(barrier in following for barrier in barriers.split("|")),
+                        f"Missing {barriers} after {command}",
+                    )
+
+    def test_dropin_parent_is_synced_after_both_files_are_written(self):
+        installer = self.root / "install/install.sh"
+        with tempfile.TemporaryDirectory() as folder:
+            script = r'''
+source "$1"
+sync() {
+    if [[ "$2" == "$unit_dir" ]]; then
+        [[ -s "$unit_dir/paperplanes-node.service.d/storage.conf" &&
+           -s "$unit_dir/paperplanes-server.service.d/storage.conf" ]] || return 92
+        printf 'parent\n'
+    fi
+}
+unit_dir="$2"
+install_storage_dropins "$unit_dir" /mnt/sandboxes /var/lib/paperplanes/server
+'''
+            result = subprocess.run(
+                ["bash", "-eu", "-c", script, "bash", installer, folder],
+                check=False, capture_output=True, text=True,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("parent", result.stdout.splitlines())
+
+    def test_durable_write_refuses_a_symlink_in_the_staging_path(self):
+        with tempfile.TemporaryDirectory() as folder:
+            directory = Path(folder)
+            reference = directory / "reference"
+            reference.write_text("original")
+            reference.chmod(0o640)
+            script = r'''
+source "$1"
+mktemp() { printf '%s\n' "$fixture/staging"; }
+fixture="$2"
+durable_write 0600 "$2/published" printf 'generated'
+'''
+            # Supply invalid staging entries in a disposable fixture.
+            staging = directory / "staging"
+            for link in (staging, staging / "payload"):
+                with self.subTest(link=link.name):
+                    if link == staging / "payload":
+                        staging.unlink()
+                        staging.mkdir(mode=0o700)
+                    link.symlink_to(reference)
+                    result = subprocess.run(
+                        ["bash", "-eu", "-c", script, "bash", self.helper, directory],
+                        check=False, capture_output=True, text=True,
+                    )
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertEqual(reference.read_text(), "original")
+                    self.assertEqual(reference.stat().st_mode & 0o777, 0o640)
+                    self.assertFalse((directory / "published").exists())
+
+    @unittest.skipUnless(IS_ROOT, "uses a staging directory owned by another UID")
+    def test_durable_write_refuses_a_foreign_staging_directory(self):
+        with tempfile.TemporaryDirectory() as folder:
+            directory = Path(folder)
+            foreign = directory / "foreign"
+            foreign.mkdir(mode=0o700)
+            os.chown(foreign, 65534, -1)
+            link = directory / "link"
+            link.symlink_to(foreign, target_is_directory=True)
+            script = (
+                'source "$1"; fixture="$2"; mktemp() { printf "%s\\n" "$fixture"; }; '
+                'durable_write 0600 "$3" printf generated'
+            )
+            destination = directory / "published"
+            for staging in (link, foreign):
+                with self.subTest(staging=staging.name):
+                    result = subprocess.run(
+                        ["bash", "-eu", "-c", script, "bash", self.helper, staging, destination],
+                        check=False,
+                    )
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertEqual(list(foreign.iterdir()), [])
+                    self.assertFalse(destination.exists())
+
+    def test_durable_write_refuses_a_staging_directory_with_wrong_mode(self):
+        with tempfile.TemporaryDirectory() as folder:
+            directory = Path(folder)
+            staging = directory / "staging"
+            staging.mkdir()
+            staging.chmod(0o755)
+            script = (
+                'source "$1"; fixture="$2"; mktemp() { printf "%s\\n" "$fixture/staging"; }; '
+                'durable_write 0600 "$fixture/published" printf generated'
+            )
+            result = subprocess.run(
+                ["bash", "-eu", "-c", script, "bash", self.helper, directory], check=False,
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(list(staging.iterdir()), [])
+            self.assertFalse((directory / "published").exists())
+
+    def test_durable_write_refuses_a_renamed_staging_directory(self):
+        with tempfile.TemporaryDirectory() as folder:
+            directory = Path(folder)
+            (directory / "staging").mkdir(mode=0o700)
+            script = r"""
+source "$1"
+fixture="$2"
+mktemp() { printf '%s\n' "$fixture/staging"; }
+readlink() {
+    # Simulate a name change after the private directory was opened.
+    command mv -- "$fixture/staging" "$fixture/renamed"
+    command readlink "$@"
+}
+durable_write 0600 "$fixture/published" printf generated
+"""
+            result = subprocess.run(
+                ["bash", "-eu", "-c", script, "bash", self.helper, directory], check=False,
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(list((directory / "renamed").iterdir()), [])
+            self.assertFalse((directory / "published").exists())
+
+    def test_durable_write_replaces_a_destination_symlink_without_following_it(self):
+        with tempfile.TemporaryDirectory() as folder:
+            directory = Path(folder)
+            reference = directory / "reference"
+            reference.write_text("original")
+            reference.chmod(0o640)
+            destination = directory / "published"
+            destination.symlink_to(reference)
+            script = 'source "$1"; durable_write preserve "$2" printf generated'
+            subprocess.run(["bash", "-eu", "-c", script, "bash", self.helper, destination], check=True)
+            self.assertFalse(destination.is_symlink())
+            self.assertEqual(destination.read_text(), "generated")
+            self.assertEqual(destination.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(reference.read_text(), "original")
+            self.assertEqual(reference.stat().st_mode & 0o777, 0o640)
+
+    def test_durable_write_refuses_a_destination_directory(self):
+        with tempfile.TemporaryDirectory() as folder:
+            directory = Path(folder)
+            reference = directory / "reference"
+            reference.write_text("original")
+            destination = directory / "published"
+            destination.mkdir()
+            (destination / "link").symlink_to(reference)
+            script = 'source "$1"; durable_write 0600 "$2" printf generated'
+            result = subprocess.run(
+                ["bash", "-eu", "-c", script, "bash", self.helper, destination],
+                check=False, capture_output=True,
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(reference.read_text(), "original")
+            self.assertEqual(list(destination.iterdir()), [destination / "link"])
+            self.assertTrue((destination / "link").is_symlink())
+            self.assertCountEqual(directory.iterdir(), [destination, reference])
+
+    @unittest.skipUnless(IS_ROOT, "prunes root-owned directories")
+    def test_durable_write_prunes_only_stale_private_staging_directories(self):
+        with tempfile.TemporaryDirectory() as folder:
+            directory = Path(folder)
+            old = time() - 600
+            stale = directory / ".paperplanes-write.stale"
+            active = directory / ".paperplanes-write.active"
+            fresh = directory / ".paperplanes-write.fresh"
+            public = directory / ".paperplanes-write.public"
+            foreign = directory / ".paperplanes-write.foreign"
+            unrelated = directory / "unrelated"
+            symlink = directory / ".paperplanes-write.link"
+            for item in (stale, active, fresh, public, foreign, unrelated):
+                item.mkdir(mode=0o700)
+                (item / "payload").write_text("fixture")
+                if item != fresh:
+                    os.utime(item, (old, old))
+            public.chmod(0o755)
+            symlink.symlink_to(unrelated, target_is_directory=True)
+            os.chown(foreign, 65534, -1)
+            (stale / "payload").unlink()
+            (stale / "payload").symlink_to(unrelated, target_is_directory=True)
+            os.utime(stale, (old, old))
+            destination = directory / "published"
+            script = (
+                'source "$1"; exec 9<"$2"; flock -n 9; '
+                'durable_write 0600 "$3" printf generated'
+            )
+            subprocess.run(["bash", "-eu", "-c", script, "bash", self.helper, active, destination], check=True)
+            self.assertFalse(stale.exists())
+            self.assertEqual(destination.read_text(), "generated")
+            for kept in (active, fresh, public, foreign, unrelated, symlink):
+                with self.subTest(kept=kept.name):
+                    self.assertEqual((kept / "payload").read_text(), "fixture")
+            self.assertTrue(symlink.is_symlink())
+
+    def test_aws_cli_flushes_the_install_before_checking_version(self):
+        source = self.root / "deploy/terraform/aws/host/aws-cli.sh"
+        with tempfile.TemporaryDirectory() as folder:
+            fixture = Path(folder)
+            script = r'''
+source "$1"
+curl() { :; }
+sha256sum() { cat >/dev/null; }
+unzip() {
+    mkdir "$4/aws"
+    printf '#!/usr/bin/env bash\nprintf "install\\n"\n' > "$4/aws/install"
+    chmod +x "$4/aws/install"
+}
+sync() { printf 'sync\n'; }
+aws_version() { printf 'aws-cli/2.34.0 fixture\n'; }
+install_aws_cli_v2
+'''
+            helper = fixture / "aws-cli.sh"
+            helper.write_text(source.read_text().replace('/usr/local/bin/aws --version', 'aws_version'))
+            result = subprocess.run(
+                ["bash", "-eu", "-c", script, "bash", helper], check=True, capture_output=True, text=True,
+            )
+            self.assertEqual(result.stdout.splitlines(), ["install", "sync", "aws-cli/2.34.0 fixture"])
+
+    def test_durable_install_syncs_file_before_replacement_and_directory_after(self):
+        with tempfile.TemporaryDirectory() as folder:
+            original = Path(folder) / "source"
+            destination = Path(folder) / "installed file"
+            original.write_bytes(b"candidate")
+            script = r'''
+source "$1"
+target="$3"
+failure="$4"
+sync() {
+    if [[ -d "$2" ]]; then
+        [[ "$2" == "$(dirname -- "$target")" ]] || return 91
+        [[ "$(cat -- "$target")" == candidate ]] || return 92
+        printf 'directory\n'
+        [[ "$failure" != directory ]] || return 1
+    else
+        local staged_dir
+        staged_dir="$(realpath -e -- "$(dirname -- "$2")")"
+        [[ "$(dirname -- "$staged_dir")" == "$(dirname -- "$target")" ]] || return 93
+        [[ "$(stat -c %a -- "$staged_dir")" == 700 ]] || return 93
+        [[ "$(cat -- "$2")" == candidate && "$(cat -- "$target")" == previous ]] || return 94
+        [[ "$(stat -c %a -- "$2")" == 751 ]] || return 95
+        printf 'file\n'
+        [[ "$failure" != file ]] || return 1
+    fi
+    command sync "$1" "$2"
+}
+durable_install 0751 "$2" "$3"
+'''
+            for failure, expected, contents, events in [
+                ("", 0, b"candidate", ["file", "directory"]),
+                ("file", 1, b"previous", ["file"]),
+                ("directory", 1, b"candidate", ["file", "directory"]),
+            ]:
+                with self.subTest(failure=failure):
+                    destination.write_bytes(b"previous")
+                    result = subprocess.run(
+                        ["bash", "-eu", "-c", script, "bash", self.helper, original, destination, failure],
+                        check=False, capture_output=True, text=True,
+                    )
+                    self.assertEqual(result.returncode, expected, result.stderr)
+                    self.assertEqual(result.stdout.splitlines(), events)
+                    self.assertEqual(destination.read_bytes(), contents)
+                    self.assertCountEqual(Path(folder).iterdir(), [original, destination])
+
+    def test_failed_generator_does_not_replace_existing_file(self):
+        with tempfile.TemporaryDirectory() as folder:
+            destination = Path(folder) / "generated.conf"
+            destination.write_text("complete")
+            script = ('source "$1"; partial() { printf incomplete; return 1; }; '
+                      'durable_write preserve "$2" partial')
+            result = subprocess.run(["bash", "-eu", "-c", script, "bash", self.helper, destination], check=False)
+            self.assertEqual(result.returncode, 1)
+            self.assertEqual(destination.read_text(), "complete")
+            self.assertEqual(list(Path(folder).iterdir()), [destination])
+
     def test_storage_dropins_are_written_on_install_and_upgrade(self):
         source = Path(__file__).with_name("install.sh").resolve()
         with tempfile.TemporaryDirectory() as folder:

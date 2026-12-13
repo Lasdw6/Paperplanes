@@ -9,6 +9,7 @@ import tempfile
 import unittest
 from contextlib import closing
 from pathlib import Path
+from time import time
 from uuid import uuid4
 
 
@@ -73,6 +74,39 @@ live_upgrade_recovery=0
 live_upgrade_swap_started=0
 upgrade_backup_created=0
 health_timeout=2
+staging_path() {
+    local path="$1"
+    if [[ "$path" == /proc/self/fd/*/payload ]]; then
+        printf '%s/payload\n' "$(readlink -- "${path%/payload}")"
+    else
+        printf '%s\n' "$path"
+    fi
+}
+sync() {
+    command sync "$@" || return 1
+    shift
+    local path
+    for path; do printf 'sync %s\n' "$(staging_path "$path")"; done >> "$ROOT/durability"
+}
+mv() {
+    command mv "$@" || return 1
+    if [[ "$1" == -fT ]]; then
+        printf 'rename %s %s\n' "$(staging_path "$3")" "$4" >> "$ROOT/durability"
+    fi
+}
+eval "$(declare -f upgrade_journal | sed '1s/upgrade_journal/original_upgrade_journal/')"
+upgrade_journal() {
+    case "$FAILURE:$*" in
+        'journal_commit:live upgrade committed'|'journal_rollback:rollback verified')
+            return 1 ;;
+        'recover_unattach_journal:rollback degraded;'*)
+            # In a degraded recovery, the server must already be starting.
+            grep -qx 'start --no-block paperplanes-server.service' "$ROOT/services" || return 2
+            touch "$ROOT/degraded-journal-attempted"
+            return 1 ;;
+    esac
+    original_upgrade_journal "$@"
+}
 upgrade_paths=("$state_dir/runtime.sqlite3" "$ROOT/binary" "$data/assets/agent-rootfs.ext4"
   "$data/assets/upgrade-compat.json" "$data/release" "$ROOT/new-rootfs")
 acquire_node_lock() { :; }
@@ -84,7 +118,7 @@ verify_standalone_service() {
 curl() {
     if [[ -e "$upgrade_degraded" ]]; then
         printf '{"status":"upgrade_recovery_degraded"}'
-    elif [[ "$FAILURE" == unattach || "$FAILURE" == recover_unattach ]]; then
+    elif [[ "$FAILURE" == unattach || "$FAILURE" == recover_unattach* ]]; then
         return 1
     else
         printf '{"status":"ok"}'
@@ -108,6 +142,7 @@ if [[ -n "$RECOVERY_BOOT" ]]; then
 fi
 systemctl() {
     printf '%s\n' "$*" >> "$ROOT/services"
+    printf 'service %s\n' "$*" >> "$ROOT/durability"
     case "$1" in
         stop)
             if [[ "$FAILURE" == quiesce ]]; then return 7; fi ;;
@@ -116,13 +151,12 @@ systemctl() {
                [[ "$FAILURE" != missing_ack || "$(cat "$ROOT/binary")" == 'old binary' ]]; then
                 local departed=''
                 if [[ -f "$ROOT/departed" ]]; then departed="$DEPARTED_ID"; fi
-                jq --arg gone "$departed" '.acknowledged_survivors = [.survivors[].sandbox_id | select(. != $gone)]' \
-                    "$handoff" > "$work/acked"
-                mv -- "$work/acked" "$handoff"
+                durable_write 0600 "$handoff" jq --arg gone "$departed" \
+                    '.acknowledged_survivors = [.survivors[].sandbox_id | select(. != $gone)]' "$handoff"
             fi ;;
     esac
 }
-if [[ "$FAILURE" == recover || "$FAILURE" == recover_unattach ]]; then
+if [[ "$FAILURE" == recover || "$FAILURE" == recover_unattach* ]]; then
     recover_interrupted_upgrade || exit $?
     exit 0
 fi
@@ -159,11 +193,12 @@ PY
     }
 fi
 prepare_live_upgrade_swap
-printf 'candidate binary' > "$ROOT/binary"
-chmod 0755 "$ROOT/binary"
-ln -sfn candidate-rootfs "$data/assets/agent-rootfs.ext4"
-printf 'candidate compat' > "$data/assets/upgrade-compat.json"
-touch "$data/release" "$ROOT/new-rootfs"
+durable_write 0755 "$ROOT/binary" printf 'candidate binary'
+ln -sfnT candidate-rootfs "$data/assets/agent-rootfs.ext4"
+sync -- "$data/assets"
+durable_write 0644 "$data/assets/upgrade-compat.json" printf 'candidate compat'
+durable_write 0644 "$data/release" :
+durable_write 0444 "$ROOT/new-rootfs" :
 python3 - "$state_dir/runtime.sqlite3" <<'PY'
 import sqlite3, sys
 with sqlite3.connect(sys.argv[1]) as db:
@@ -174,7 +209,7 @@ case "$FAILURE" in
     explicit_exit) exit 17 ;;
     term) kill -TERM "$$" ;;
     kill) kill -KILL "$$" ;;
-    injection|departed_rollback) export PAPERPLANES_TEST_FAIL_LIVE_UPGRADE=after-health ;;
+    injection|departed_rollback|journal_rollback) export PAPERPLANES_TEST_FAIL_LIVE_UPGRADE=after-health ;;
 esac
 if [[ -n "$DEPARTED_ID" ]]; then
     sleep 60 &
@@ -211,6 +246,128 @@ fi
             self.assertEqual((self.root / "data/node/upgrade-backup").exists(), degraded)
             self.assertEqual((self.database.parent / ".paperplanes-upgrade-degraded").exists(), degraded)
         return result
+
+    def test_replaces_invalid_existing_upgrade_gates(self):
+        gate = self.database.parent / ".paperplanes-upgrade"
+        outside = self.root / "outside"
+        outside.write_text("outside")
+        script = r"""
+source "$1"
+upgrade_gate="$2"
+state_dir="$(dirname -- "$upgrade_gate")"
+sync() {
+    # Reject opening an unexpected entry even on hosts where sync would fail fast.
+    local option="$1" path
+    shift
+    for path; do
+        [[ ! -L "$path" && ( -f "$path" || "$path" == "$state_dir" ) ]] || return 91
+    done
+    command sync "$option" "$@"
+}
+create_upgrade_gate_locked
+"""
+        for entry in ("fifo", "device symlink", "directory"):
+            with self.subTest(entry=entry):
+                if entry == "fifo":
+                    os.mkfifo(gate)
+                elif entry == "device symlink":
+                    gate.symlink_to("/dev/null")
+                else:
+                    gate.mkdir()
+                    (gate / "outside").symlink_to(outside)
+                result = subprocess.run(
+                    ["bash", "-eu", "-c", script, "bash", self.helpers, gate],
+                    check=False, capture_output=True, timeout=5,
+                )
+                try:
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertFalse(gate.is_symlink())
+                    self.assertTrue(gate.is_file())
+                    self.assertEqual(gate.read_bytes(), b"")
+                    self.assertEqual(gate.stat().st_mode & 0o777, 0o600)
+                    self.assertEqual(outside.read_text(), "outside")
+                finally:
+                    if gate.is_dir():
+                        shutil.rmtree(gate)
+                    else:
+                        gate.unlink(missing_ok=True)
+
+    @unittest.skipUnless(os.name == "posix" and os.geteuid() == 0, "prunes root-owned directories")
+    def test_removing_backup_prunes_only_stale_private_retired_backups(self):
+        node_dir = self.root / "data/node"
+        old = time() - 600
+        stale = node_dir / ".upgrade-backup.stale"
+        fresh = node_dir / ".upgrade-backup.fresh"
+        public = node_dir / ".upgrade-backup.public"
+        link = node_dir / ".upgrade-backup.link"
+        unrelated = node_dir / "unrelated"
+        backup = node_dir / "upgrade-backup"
+        for item in (stale, fresh, public, unrelated, backup):
+            item.mkdir(mode=0o700)
+            (item / "content").write_text("fixture")
+            if item != fresh:
+                os.utime(item, (old, old))
+        public.chmod(0o755)
+        link.symlink_to(unrelated, target_is_directory=True)
+        script = 'source "$1"; data="$2"; upgrade_backup="$data/node/upgrade-backup"; remove_upgrade_backup'
+        subprocess.run(
+            ["bash", "-eu", "-c", script, "bash", self.helpers, node_dir.parent], check=True,
+        )
+        self.assertFalse(backup.exists())
+        self.assertFalse(stale.exists())
+        for kept in (fresh, public, link, unrelated):
+            with self.subTest(kept=kept.name):
+                self.assertEqual((kept / "content").read_text(), "fixture")
+        self.assertTrue(link.is_symlink())
+
+    def durable_publications(self, path, symlink=False):
+        events = (self.root / "durability").read_text().splitlines()
+        published = []
+        for index, event in enumerate(events):
+            if event.startswith("rename ") and event.endswith(f" {path}"):
+                temporary = Path(event.removeprefix("rename ").removesuffix(f" {path}"))
+                self.assertEqual(temporary.parent.parent, path.parent)
+                if not symlink:
+                    self.assertEqual(events[index - 1], f"sync {temporary}")
+                self.assertEqual(events[index + 1], f"sync {path.parent}")
+                published.append(index + 1)
+        self.assertTrue(published, f"{path} was never published")
+        return published
+
+    def test_live_upgrade_flushes_markers_and_backups_before_swapping(self):
+        self.run_transaction()
+        backup = self.root / "data/node/upgrade-backup"
+        handoff = self.root / "data/node/upgrade-handoff.json"
+        gate = self.database.parent / ".paperplanes-upgrade"
+        events = (self.root / "durability").read_text().splitlines()
+        intent, = self.durable_publications(backup / "transaction.json")
+        server_stop = events.index("service stop paperplanes-server.service")
+        self.assertIn(f"sync {backup.parent}", events[intent + 1:server_stop])
+        pending, _, committed = self.durable_publications(handoff)
+        self.assertLess(pending, self.durable_publications(gate)[0])
+        paths, = self.durable_publications(backup / "paths")
+        for index in (0, 1, 2, 3):
+            saved, = self.durable_publications(backup / str(index), symlink=index == 2)
+            self.assertLess(saved, paths)
+        ready, = self.durable_publications(backup / "swap-ready")
+        candidate, = self.durable_publications(self.root / "binary")
+        self.assertLess(paths, ready)
+        self.assertLess(ready, candidate)
+        self.assertLess(candidate, committed)
+
+    def test_rollback_flushes_restored_files_before_acknowledgement(self):
+        self.run_transaction("injection", 2)
+        handoff = self.root / "data/node/upgrade-handoff.json"
+        _, _, rollback_pending, _, rolled_back = self.durable_publications(handoff)
+        for path, symlink in [
+            (self.root / "binary", False),
+            (self.root / "data/assets/upgrade-compat.json", False),
+            (self.root / "data/assets/agent-rootfs.ext4", True),
+            (self.database, False),
+        ]:
+            self.assertLess(self.durable_publications(path, symlink)[-1], rollback_pending)
+        self.assertLess(rollback_pending, rolled_back)
+        self.assert_prior_restored()
 
     def assert_prior_restored(self):
         self.assertEqual((self.root / "binary").read_bytes(), b"old binary")
@@ -317,6 +474,19 @@ fi
         handoff = json.loads((self.root / "data/node/upgrade-handoff.json").read_text())
         self.assertEqual(handoff["state"], "rollback_degraded")
         self.assertEqual(handoff["survivors"][0]["sandbox_id"], str(self.sandbox))
+
+    def test_commit_succeeds_when_the_final_journal_write_fails(self):
+        self.run_transaction("journal_commit")
+        self.assertEqual((self.root / "binary").read_bytes(), b"candidate binary")
+
+    def test_rollback_finishes_when_the_final_journal_write_fails(self):
+        self.run_transaction("journal_rollback", 2)
+        self.assert_prior_restored()
+
+    def test_degraded_recovery_starts_read_only_server_when_journal_write_fails(self):
+        self.run_transaction("kill", -9, interrupted=True)
+        self.run_transaction("recover_unattach_journal", 3, degraded=True)
+        self.assertTrue((self.root / "degraded-journal-attempted").exists())
 
     def test_recover_reaches_degraded_state_and_can_retry_reattachment(self):
         self.run_transaction("kill", -9, interrupted=True)

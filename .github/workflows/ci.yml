@@ -130,7 +130,13 @@ jobs:
           trap 'sudo umount "$PP_BACKUP_TEST_XFS_DIR"; docker rm --force "$container" >/dev/null' EXIT
           sudo chown "$(id -u):$(id -g)" "$PP_BACKUP_TEST_XFS_DIR"
           cargo test -p pp-server --locked --lib minio_incremental_xfs_round_trip -- --ignored
-      - run: python3 -B -m unittest discover -s install
+      - name: Test installer and privileged durability checks
+        run: |
+          python3 -B -m unittest discover -s install
+          sudo env PYTHONPATH=install python3 -B -m unittest \
+            test_install.InstallTest.test_durable_write_refuses_a_foreign_staging_directory \
+            test_install.InstallTest.test_durable_write_prunes_only_stale_private_staging_directories \
+            test_live_upgrade_integration.LiveUpgradeIntegration.test_removing_backup_prunes_only_stale_private_retired_backups
       - name: Test physical IOPS limits
         run: |
           test_bin="$(cargo test -p pp-vmm --locked --no-run --message-format=json |

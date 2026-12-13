@@ -12,16 +12,15 @@ install_storage_dropins() {
     local node_dropin="$unit_dir/paperplanes-node.service.d"
     local server_dropin="$unit_dir/paperplanes-server.service.d"
     install -d -m 0755 "$node_dropin" "$server_dropin"
-    printf '[Unit]\nRequiresMountsFor=%s\n\n[Service]\nReadWritePaths=%s\n' "$sandbox_dir" "$sandbox_dir" \
-        > "$node_dropin/storage.conf"
+    durable_write preserve "$node_dropin/storage.conf" \
+        printf '[Unit]\nRequiresMountsFor=%s\n\n[Service]\nReadWritePaths=%s\n' "$sandbox_dir" "$sandbox_dir" || return 1
     local state_uuid="${4:-}"
     if [[ -z "$state_uuid" ]]; then
-        printf '[Unit]\nRequiresMountsFor=%s\n' "$state_dir" > "$server_dropin/storage.conf"
-        return
-    fi
-    # The state mount itself is started inside ExecStartPre so mount failures
-    # count as service failures and use systemd's restart policy.
-    cat > "$server_dropin/storage.conf" <<EOF
+        durable_write preserve "$server_dropin/storage.conf" printf '[Unit]\nRequiresMountsFor=%s\n' "$state_dir" || return 1
+    else
+        # The state mount itself is started inside ExecStartPre so mount failures
+        # count as service failures and use systemd's restart policy.
+        durable_write preserve "$server_dropin/storage.conf" cat <<EOF || return 1
 [Unit]
 RequiresMountsFor=${state_dir%/*}
 StartLimitIntervalSec=0
@@ -32,6 +31,8 @@ ExecStartPre=+/usr/local/sbin/paperplanes-state-mount $state_dir $state_uuid
 RestartSec=5s
 TimeoutStartSec=35s
 EOF
+    fi
+    sync -- "$unit_dir"
 }
 
 configured_state_uuid() {
@@ -47,15 +48,17 @@ install_state_mount_check() {
     mount_unit="$(systemd-escape --path --suffix=mount "$state_dir")"
     dropin="$unit_dir/$mount_unit.d"
     if [[ -z "$state_uuid" ]]; then
-        rm -f -- "$dropin/paperplanes-state-fsck.conf"
+        durable_remove "$dropin/paperplanes-state-fsck.conf"
         return
     fi
     device="$(systemd-escape --path "/dev/disk/by-uuid/$state_uuid")"
     install -d -m 0755 "$dropin"
     # The stock fsck service can ignore an I/O error. Gate this mount on a
     # successful, noninteractive ext4 check, ordered after any fstab check.
-    printf '[Unit]\nRequires=paperplanes-state-fsck@%s.service\nAfter=paperplanes-state-fsck@%s.service\n' \
-        "$device" "$device" > "$dropin/paperplanes-state-fsck.conf"
+    durable_write preserve "$dropin/paperplanes-state-fsck.conf" \
+        printf '[Unit]\nRequires=paperplanes-state-fsck@%s.service\nAfter=paperplanes-state-fsck@%s.service\n' \
+        "$device" "$device" || return 1
+    sync -- "$unit_dir"
 }
 
 # shellcheck source=install/live_upgrade_helpers.sh
@@ -224,6 +227,7 @@ if [[ ! -d "$data/node" ]]; then
 fi
 exec {installer_lock_fd}<>"$data/node/installer.lock"
 flock "$installer_lock_fd"
+sync -- "$data/node" "$data" "${data%/*}"
 if [[ -e "$upgrade_gate" || -L "$upgrade_gate" || -e "$upgrade_backup" || -L "$upgrade_backup" ]]; then
     printf 'An unfinished live upgrade needs recovery. Run sudo bash %q --recover.\n' "$0" >&2
     exit 2
@@ -408,26 +412,29 @@ else
     fi
     install -d -m 0755 "$data" "$data/assets" "$sandbox_dir/base-images"
     install -d -m 0700 "$data/node"
+    sync -- "$data" "$sandbox_dir"
     state_uuid="$(configured_state_uuid "$state_dir")"
-    install -m 0750 "$source_dir/install/state-mount.sh" "$sbin_dir/paperplanes-state-mount"
+    durable_install 0750 "$source_dir/install/state-mount.sh" "$sbin_dir/paperplanes-state-mount"
     install_state_mount_check "$unit_dir" "$state_dir" "$state_uuid"
     if [[ -n "$state_uuid" ]]; then
         # Prepare and verify the dedicated filesystem before changing ownership.
-        install -m 0644 "$source_dir/install/paperplanes-state-fsck@.service" "$unit_dir/"
+        durable_install 0644 "$source_dir/install/paperplanes-state-fsck@.service" "$unit_dir/paperplanes-state-fsck@.service"
         systemctl daemon-reload
         bash "$source_dir/install/state-mount.sh" "$state_dir" "$state_uuid"
     fi
     install -d -m 0750 -o paperplanes -g paperplanes "$state_dir"
     install -d -m 0750 -g paperplanes "$config" "$config/profiles"
-    atomic_install 0755 "$bin/paperplanes" "$bin_dir/paperplanes"
-    atomic_install 0755 "$build/release-$version-x86_64/firecracker-$version-x86_64" "$bin_dir/firecracker"
-    atomic_install 0755 "$build/release-$version-x86_64/jailer-$version-x86_64" "$bin_dir/jailer"
-    atomic_install 0644 "$build/vmlinux" "$data/assets/linux-x86_64.vmlinux"
+    sync -- "$state_dir" "$data" "$config" "${config%/*}"
+    durable_install 0755 "$bin/paperplanes" "$bin_dir/paperplanes"
+    durable_install 0755 "$build/release-$version-x86_64/firecracker-$version-x86_64" "$bin_dir/firecracker"
+    durable_install 0755 "$build/release-$version-x86_64/jailer-$version-x86_64" "$bin_dir/jailer"
+    durable_install 0644 "$build/vmlinux" "$data/assets/linux-x86_64.vmlinux"
     find "$sandbox_dir/base-images" -maxdepth 1 -type f -uid 0 -name '.rootfs.??????' -delete
 fi
 staged_rootfs="$(mktemp -- "$sandbox_dir/base-images/.rootfs.XXXXXX")"
 cp --reflink=auto --sparse=always -- "$rootfs" "$staged_rootfs"
 chmod 0444 "$staged_rootfs"
+sync -- "$staged_rootfs"
 read -r base_digest _ < <(sha256sum -- "$staged_rootfs")
 if [[ ! "$base_digest" =~ ^[0-9a-f]{64}$ ]]; then
     echo "Could not compute the base image SHA-256." >&2
@@ -445,7 +452,6 @@ if (( live_upgrade )); then
     if [[ ! -e "$base_image" && ! -L "$base_image" ]]; then
         upgrade_paths+=("$base_image")
     fi
-    sync -- "$staged_rootfs"
     prepare_live_upgrade_swap
 fi
 if [[ -e "$base_image" || -L "$base_image" ]]; then
@@ -454,48 +460,48 @@ if [[ -e "$base_image" || -L "$base_image" ]]; then
         echo "The existing content-addressed base image failed validation." >&2
         exit 1
     fi
+    sync -- "$base_image"
 else
+    # Publish without overwriting a content-addressed file.
     ln -- "$staged_rootfs" "$base_image"
 fi
 rm -f -- "$staged_rootfs"
 staged_rootfs=
-ln -sfn -- "$base_image" "$data/assets/agent-rootfs.ext4"
+sync -- "$sandbox_dir/base-images"
+# GNU ln replaces an existing destination with an atomic rename.
+ln -sfnT -- "$base_image" "$data/assets/agent-rootfs.ext4"
+sync -- "$data/assets"
 if [[ -f "${candidate:-$build}/upgrade-compat.json" ]]; then
-    atomic_install 0644 "${candidate:-$build}/upgrade-compat.json" "$data/assets/upgrade-compat.json"
+    durable_install 0644 "${candidate:-$build}/upgrade-compat.json" "$data/assets/upgrade-compat.json"
 else
-    rm -f -- "$data/assets/upgrade-compat.json"
+    durable_remove "$data/assets/upgrade-compat.json"
 fi
 if (( live_upgrade )); then
-    printf '%s\n' "$release" >"$work/release"
-    atomic_install 0644 "$work/release" "$data/release"
-    atomic_install 0755 "$bin/paperplanes" "$bin_dir/paperplanes"
+    durable_write 0644 "$data/release" printf '%s\n' "$release"
+    durable_install 0755 "$bin/paperplanes" "$bin_dir/paperplanes"
     release_node_lock
     systemctl start --no-block paperplanes-node.socket paperplanes-node.service paperplanes-server.service
     commit_live_upgrade
     exit 0
 fi
 if "$managed_image"; then
-    printf '%s\n' "$guest_protocol" > "$data/assets/agent-rootfs.pp-guest"
+    durable_write preserve "$data/assets/agent-rootfs.pp-guest" printf '%s\n' "$guest_protocol"
 else
-    rm -f -- "$data/assets/agent-rootfs.pp-guest"
+    durable_remove "$data/assets/agent-rootfs.pp-guest"
 fi
 
 if [[ -n "$token_config" ]]; then
     jq -e 'type == "array" and length > 0 and all(.[]; (keys == ["scope","sha256"]) and (.scope | IN("read","operate","admin")) and (.sha256 | test("^[[:xdigit:]]{64}$"))) and ([.[].sha256 | ascii_downcase] | length == (unique | length))' \
         "$token_config" >/dev/null
-    install -m 0640 -g paperplanes "$token_config" "$config/runtime-tokens.json"
+    durable_install 0640 "$token_config" "$config/runtime-tokens.json" -g paperplanes
 fi
 if [[ ! -f "$config/node.token" ]]; then
     openssl rand -hex 32 > "$work/node.token"
-    install -m 0640 -g paperplanes "$work/node.token" "$config/node.token"
+    durable_install 0640 "$work/node.token" "$config/node.token" -g paperplanes
 fi
 if [[ ! -f "$config/server.env" ]]; then
-    printf 'MAX_SANDBOXES=%s\n' "$max_sandboxes" > "$config/server.env"
+    durable_write preserve "$config/server.env" printf 'MAX_SANDBOXES=%s\n' "$max_sandboxes"
 fi
-printf 'SANDBOX_DIR=%s\nMEMORY_RESERVE_MIB=%s\nDISK_RESERVE_MIB=%s\n' \
-    "$sandbox_dir" "$memory_reserve" "$disk_reserve" > "$config/node.env"
-printf 'NETWORK_POOL_SIZE=%s\nNETWORK_SETUP_CONCURRENCY=%s\n' \
-    "$network_pool_size" "$network_setup_concurrency" >> "$config/node.env"
 node_network_args=()
 if [[ -n "$network_pool_size" ]]; then
     node_network_args+=("--network-pool-size=$network_pool_size")
@@ -503,34 +509,42 @@ fi
 if [[ -n "$network_setup_concurrency" ]]; then
     node_network_args+=("--network-setup-concurrency=$network_setup_concurrency")
 fi
-printf 'NODE_NETWORK_ARGS="%s"\n' "${node_network_args[*]}" >> "$config/node.env"
+write_node_env() {
+    printf 'SANDBOX_DIR=%s\nMEMORY_RESERVE_MIB=%s\nDISK_RESERVE_MIB=%s\n' \
+        "$sandbox_dir" "$memory_reserve" "$disk_reserve" &&
+    printf 'NETWORK_POOL_SIZE=%s\nNETWORK_SETUP_CONCURRENCY=%s\n' \
+        "$network_pool_size" "$network_setup_concurrency" &&
+    printf 'NODE_NETWORK_ARGS="%s"\n' "${node_network_args[*]}"
+}
+durable_write preserve "$config/node.env" write_node_env
 install_storage_dropins "$unit_dir" "$sandbox_dir" "$state_dir" "$state_uuid"
 for profile in "$profiles_dir"/*.json; do
     target="$config/profiles/$(basename -- "$profile")"
-    if [[ ! -e "$target" ]]; then install -m 0640 -g paperplanes "$profile" "$target"; fi
+    if [[ ! -e "$target" ]]; then durable_install 0640 "$profile" "$target" -g paperplanes; fi
 done
 
 install -d -m 0755 "$sysctl_dir"
-printf 'net.ipv4.ip_forward = 1\n' > "$sysctl_dir/90-paperplanes-forwarding.conf"
+durable_write preserve "$sysctl_dir/90-paperplanes-forwarding.conf" printf 'net.ipv4.ip_forward = 1\n'
+sync -- "${sysctl_dir%/*}"
 sysctl -q -p "$sysctl_dir/90-paperplanes-forwarding.conf"
-install -m 0644 "$source_dir"/install/*.service "$unit_dir/"
-install -m 0644 "$source_dir/install/paperplanes-node.socket" "$unit_dir/"
-install -m 0644 "$source_dir/install/paperplanes-host-ops.timer" "$unit_dir/"
-install -m 0644 "$source_dir"/deploy/terraform/aws/host/paperplanes-spot.{service,timer} "$unit_dir/"
-install -m 0750 "$source_dir/deploy/terraform/aws/host/spot.sh" "$sbin_dir/paperplanes-spot"
-install -m 0644 "$source_dir/install/paperplanes-tmpfiles.conf" "$tmpfiles_dir/paperplanes.conf"
-printf '%s\n' "$sandbox_dir" > "$work/sandbox-dir"
-install -m 0644 "$work/sandbox-dir" "$data/sandbox-dir"
+for unit in "$source_dir"/install/*.service "$source_dir/install/paperplanes-node.socket" \
+    "$source_dir/install/paperplanes-host-ops.timer" "$source_dir"/deploy/terraform/aws/host/paperplanes-spot.{service,timer}; do
+    durable_install 0644 "$unit" "$unit_dir/${unit##*/}"
+done
+durable_install 0750 "$source_dir/deploy/terraform/aws/host/spot.sh" "$sbin_dir/paperplanes-spot"
+durable_install 0644 "$source_dir/install/paperplanes-tmpfiles.conf" "$tmpfiles_dir/paperplanes.conf"
+durable_write 0644 "$data/sandbox-dir" printf '%s\n' "$sandbox_dir"
 if [[ -n "$release" ]]; then
-    printf '%s\n' "$release" > "$work/release"
-    install -m 0644 "$work/release" "$data/release"
+    durable_write 0644 "$data/release" printf '%s\n' "$release"
 else
-    rm -f -- "$data/release"
+    durable_remove "$data/release"
 fi
-install -m 0750 "$source_dir/install/uninstall.sh" "$sbin_dir/paperplanes-uninstall"
-install -m 0750 "$source_dir/install/host-ops.py" "$sbin_dir/paperplanes-host-ops"
+durable_install 0750 "$source_dir/install/uninstall.sh" "$sbin_dir/paperplanes-uninstall"
+durable_install 0750 "$source_dir/install/host-ops.py" "$sbin_dir/paperplanes-host-ops"
 systemd-tmpfiles --create "$tmpfiles_dir/paperplanes.conf"
 systemctl daemon-reload
-with_handoff_lock rm -f -- "$handoff"
+with_handoff_lock durable_remove "$handoff"
 release_node_lock
 systemctl enable --now paperplanes-node.socket paperplanes-node.service paperplanes-server.service
+# Persist the symlinks systemctl enable creates for boot.
+sync -- "$unit_dir/multi-user.target.wants" "$unit_dir/sockets.target.wants" "$unit_dir"

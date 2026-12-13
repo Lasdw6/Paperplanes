@@ -3,6 +3,9 @@
 # Variables initialized by install.sh.
 # shellcheck disable=SC2154
 
+# shellcheck source=deploy/terraform/aws/host/durable_files.sh
+source "$(dirname -- "${BASH_SOURCE[0]}")/../deploy/terraform/aws/host/durable_files.sh"
+
 acquire_node_lock() {
     if [[ -n "${node_lock_fd:-}" ]]; then return 0; fi
     exec {node_lock_fd}<>"$data/node/node.lock" || return 1
@@ -20,18 +23,17 @@ release_node_lock() {
     fi
 }
 
-atomic_install() (
-    local mode="$1" src="$2" dest="$3" temporary
-    temporary="$(mktemp -- "${dest}.XXXXXX")" || exit 1
-    trap 'rm -f -- "$temporary"' EXIT
-    install -m "$mode" -- "$src" "$temporary" || exit 1
-    mv -fT -- "$temporary" "$dest"
-)
+upgrade_journal_entry() {
+    local journal="$1" timestamp="$2"
+    shift 2
+    if [[ -e "$journal" ]]; then cat -- "$journal" || return 1; fi
+    printf '%s %s\n' "$timestamp" "$*"
+}
 
 upgrade_journal() {
-    local timestamp
+    local timestamp journal="$data/node/upgrade-handoff.journal"
     timestamp="$(date -Is)" || return 1
-    printf '%s %s\n' "$timestamp" "$*" >>"$data/node/upgrade-handoff.journal"
+    durable_write preserve "$journal" upgrade_journal_entry "$journal" "$timestamp" "$@"
 }
 
 node_survivors() {
@@ -102,27 +104,31 @@ write_handoff_locked() {
     case "$state" in
         pending|rollback_pending|cold_rollback)
             boot="$(current_boot_id)" || return 1
-            jq -n --arg op "$live_upgrade_operation_id" --arg boot "$boot" \
+            # shellcheck disable=SC2016
+            durable_write 0600 "$handoff" jq -n --arg op "$live_upgrade_operation_id" --arg boot "$boot" \
                 --arg state "$state" --argjson survivors "$live_upgrade_survivors" '
                 {version: 4, operation_id: $op, boot_id: $boot, state: $state,
                  survivors: ($survivors | to_entries | map({sandbox_id: .key, instance_id: .value}))}
-            ' >"$work/handoff.json" || return 1
+            ' || return 1
             ;;
         committed|rolled_back|rollback_degraded)
             verify_handoff_state "$handoff" "$previous" || return 1
-            jq --arg state "$state" '.state = $state' "$handoff" >"$work/handoff.json" || return 1
+            # shellcheck disable=SC2016
+            durable_write 0600 "$handoff" jq --arg state "$state" '.state = $state' "$handoff" || return 1
             ;;
         *) return 1 ;;
     esac
-    atomic_install 0600 "$work/handoff.json" "$handoff" || return 1
-    sync -- "$handoff" "$data/node"
 }
 
 create_upgrade_gate_locked() {
-    if [[ ! -e "$upgrade_gate" ]]; then
-        ( set -o noclobber; : >"$upgrade_gate" ) || return 1
+    if [[ ! -L "$upgrade_gate" && -f "$upgrade_gate" ]]; then
+        # An existing fence only needs its directory entry. Do not open a path
+        # the server could replace after the check.
+        sync -- "$state_dir"
+        return
     fi
-    sync -- "$upgrade_gate" "$state_dir"
+    rm -rf --one-file-system -- "$upgrade_gate" || return 1
+    durable_write 0600 "$upgrade_gate" :
 }
 
 publish_upgrade_gate() {
@@ -189,12 +195,19 @@ with closing(sqlite3.connect(source.as_uri() + "?mode=ro", uri=True)) as prior:
 PY
 }
 
+stage_database_backup() {
+    local temporary="$1" database="$state_dir/runtime.sqlite3"
+    if ! check_upgrade_catalog "$temporary"; then
+        rm -f -- "$temporary-journal"
+        return 1
+    fi
+    chown --no-dereference --reference="$database" "$temporary" &&
+        chmod --reference="$database" "$temporary"
+}
+
 snapshot_database() {
     # The API is stopped. SQLite copies committed state, including WAL frames.
-    local database="$state_dir/runtime.sqlite3"
-    check_upgrade_catalog "$upgrade_backup/0"
-    chown --reference="$database" "$upgrade_backup/0"
-    chmod --reference="$database" "$upgrade_backup/0"
+    durable_publish "$upgrade_backup/0" stage_database_backup
 }
 
 mark_departed_sandboxes() {
@@ -219,7 +232,15 @@ if departed:
 PY
 }
 
-backup_upgrade_paths() {
+stage_upgrade_path() {
+    cp -a --reflink=auto -- "$3" "$1"
+}
+
+durable_copy_upgrade_path() {
+    durable_publish "$2" stage_upgrade_path "$1"
+}
+
+write_backup_paths() {
     local path index saved present
     for index in "${!upgrade_paths[@]}"; do
         path="${upgrade_paths[$index]}"
@@ -228,13 +249,11 @@ backup_upgrade_paths() {
         if (( index == 0 )); then
             present=1
         elif [[ -e "$path" || -L "$path" ]]; then
-            cp -a --reflink=auto -- "$path" "$saved"
+            durable_copy_upgrade_path "$path" "$saved" || return 1
             present=1
         fi
-        if [[ -f "$saved" && ! -L "$saved" ]]; then sync -- "$saved"; fi
-        printf '%s\t%s\n' "$present" "$path"
-    done >"$upgrade_backup/paths"
-    sync -- "$upgrade_backup/paths" "$upgrade_backup" "$data/node"
+        printf '%s\t%s\n' "$present" "$path" || return 1
+    done
 }
 
 sync_live_upgrade_paths() {
@@ -246,7 +265,7 @@ sync_live_upgrade_paths() {
 }
 
 restore_upgrade_backup() {
-    local path saved staged present prior restored directory index=0 database="$state_dir/runtime.sqlite3"
+    local path saved present prior restored index=0 database="$state_dir/runtime.sqlite3"
     # Validate the full backup before removing WAL files or replacing anything.
     while IFS=$'\t' read -r present path; do
         saved="$upgrade_backup/$index"
@@ -266,12 +285,7 @@ restore_upgrade_backup() {
     while IFS=$'\t' read -r present path; do
         saved="$upgrade_backup/$index"
         if [[ "$present" == 1 ]]; then
-            staged="$(mktemp -- "${path}.rollback.XXXXXX")" || return 1
-            if ! cp -a --remove-destination --reflink=auto -- "$saved" "$staged" ||
-               ! mv -fT -- "$staged" "$path"; then
-                rm -f -- "$staged"
-                return 1
-            fi
+            durable_copy_upgrade_path "$saved" "$path" || return 1
             if [[ -L "$saved" ]]; then
                 [[ -L "$path" ]] || return 1
                 prior="$(readlink -- "$saved")" || return 1
@@ -280,29 +294,24 @@ restore_upgrade_backup() {
                 cmp -s -- "$saved" "$path" || return 1
                 prior="$(stat -c '%u:%g:%a' -- "$saved")" || return 1
                 restored="$(stat -c '%u:%g:%a' -- "$path")" || return 1
-                sync -- "$path" || return 1
             fi
             [[ "$prior" == "$restored" ]] || return 1
         else
-            rm -f -- "$path" || return 1
+            durable_remove "$path" || return 1
             [[ ! -e "$path" && ! -L "$path" ]] || return 1
         fi
-        directory="$(dirname -- "$path")" || return 1
-        sync -- "$directory" || return 1
         index=$(( index + 1 ))
     done <"$upgrade_backup/paths"
 }
 
 start_rollback_locked() {
     publish_upgrade_gate "$1" || return 1
-    rm -f -- "$upgrade_degraded" && sync -- "$state_dir"
+    durable_remove "$upgrade_degraded"
 }
 
 publish_degraded_rollback_locked() {
     # Keep the catalog read-only before making the general upgrade fence removable.
-    : >"$work/degraded" || return 1
-    atomic_install 0644 "$work/degraded" "$upgrade_degraded" || return 1
-    sync -- "$upgrade_degraded" "$state_dir" || return 1
+    durable_write 0644 "$upgrade_degraded" : || return 1
     write_handoff_locked rollback_degraded "$1"
 }
 
@@ -314,8 +323,8 @@ degraded_rollback() {
     with_handoff_lock release_upgrade_gate_locked rollback_degraded || return 1
     echo "Live upgrade rollback is degraded. Sandboxes were preserved and the API catalog is read-only." >&2
     echo "After correcting the node failure, rerun the installer with --recover. Backup kept at $upgrade_backup." >&2
-    upgrade_journal "rollback degraded; catalog read-only; backup retained" || :
     systemctl start --no-block paperplanes-server.service || return 1
+    upgrade_journal "rollback degraded; catalog read-only; backup retained" || :
     local deadline=$(( SECONDS + ${health_timeout:-30} ))
     while (( SECONDS < deadline )); do
         if curl -sS --max-time 2 http://127.0.0.1:8080/healthz |
@@ -412,16 +421,29 @@ begin_rollback_locked() {
     printf '%s' "$record"
 }
 
+remove_upgrade_backup() {
+    local retired
+    prune_stale_private_directories "$data/node" .upgrade-backup
+    retired="$(mktemp -d -- "$data/node/.upgrade-backup.XXXXXX")" || return 1
+    if ! mv -fT -- "$upgrade_backup" "$retired"; then
+        rmdir -- "$retired"
+        return 1
+    fi
+    # Keep the recovery directory intact until its removal is durable.
+    sync -- "$data/node" || return 1
+    rm -rf -- "$retired"
+}
+
 recover_interrupted_upgrade() {
     if [[ ! -d "$upgrade_backup" && ! -e "$upgrade_gate" ]]; then
         echo "No interrupted live upgrade to recover."
         return 0
     fi
-    local record="$upgrade_backup/transaction.json" saved_handoff phase boot recovery_work
+    local record="$upgrade_backup/transaction.json" saved_handoff phase boot
     if [[ ! -f "$record" ]]; then
         if [[ ! -e "$upgrade_gate" && ! -e "$upgrade_backup/swap-ready" && ! -e "$upgrade_backup/paths" ]]; then
             # The transaction intent is written before the first service stop.
-            rm -rf -- "$upgrade_backup"
+            remove_upgrade_backup
             return
         fi
         echo "The live-upgrade recovery record is missing. Backup retained at $upgrade_backup." >&2
@@ -465,11 +487,7 @@ recover_interrupted_upgrade() {
         fi
         live_upgrade_swap_started=1
     fi
-    recovery_work="$(mktemp -d)" || return 1
-    if ! (
-        trap 'rm -rf -- "$recovery_work"' EXIT
-        work="$recovery_work" rollback_live_upgrade
-    ); then
+    if ! rollback_live_upgrade; then
         echo "Live upgrade recovery failed. Backup kept at $upgrade_backup." >&2
         return 1
     fi
@@ -477,7 +495,7 @@ recover_interrupted_upgrade() {
         echo "The node is still degraded: survivors could not be reattached. Backup kept at $upgrade_backup. Fix the node and run --recover again." >&2
         return 3
     fi
-    rm -rf -- "$upgrade_backup"
+    remove_upgrade_backup
 }
 
 finish_install() {
@@ -491,11 +509,11 @@ finish_install() {
             upgrade_journal "rollback incomplete; backup retained" || :
             status=1
         else
-            if [[ ! -e "$upgrade_degraded" ]]; then rm -rf -- "$upgrade_backup"; fi
+            if [[ ! -e "$upgrade_degraded" ]]; then remove_upgrade_backup || status=1; fi
             if (( status == 0 )); then status=1; fi
         fi
     elif (( upgrade_backup_created )); then
-        rm -rf -- "$upgrade_backup"
+        remove_upgrade_backup || status=1
     fi
     if [[ -n "$staged_rootfs" ]]; then rm -f -- "$staged_rootfs"; fi
     rm -rf -- "$work"
@@ -510,10 +528,11 @@ prepare_live_upgrade_swap() {
     upgrade_backup_created=1
     live_upgrade_operation_id="$(cat /proc/sys/kernel/random/uuid)"
     live_upgrade_boot_id="$(current_boot_id)"
-    jq -n --arg op "$live_upgrade_operation_id" --arg boot "$live_upgrade_boot_id" \
-        '{operation_id: $op, boot_id: $boot}' >"$work/transaction.json"
-    atomic_install 0600 "$work/transaction.json" "$upgrade_backup/transaction.json"
-    sync -- "$upgrade_backup/transaction.json" "$upgrade_backup" "$data/node"
+    # shellcheck disable=SC2016
+    durable_write 0600 "$upgrade_backup/transaction.json" \
+        jq -n --arg op "$live_upgrade_operation_id" --arg boot "$live_upgrade_boot_id" \
+        '{operation_id: $op, boot_id: $boot}'
+    sync -- "$data/node"
     upgrade_journal "started upgrade $live_upgrade_operation_id"
     live_upgrade_recovery=1
     systemctl stop paperplanes-server.service
@@ -521,12 +540,11 @@ prepare_live_upgrade_swap() {
     snapshot_database
     verify_live_compat "$live_upgrade_survivors"
     with_handoff_lock publish_upgrade_gate pending
-    backup_upgrade_paths
+    durable_write 0600 "$upgrade_backup/paths" write_backup_paths
     upgrade_journal "quiesced upgrade $live_upgrade_operation_id"
     systemctl stop paperplanes-node.socket paperplanes-node.service
     acquire_node_lock
-    : >"$upgrade_backup/swap-ready"
-    sync -- "$upgrade_backup/swap-ready" "$upgrade_backup"
+    durable_write 0600 "$upgrade_backup/swap-ready" :
     live_upgrade_swap_started=1
 }
 

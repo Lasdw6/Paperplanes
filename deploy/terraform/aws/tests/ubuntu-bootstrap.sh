@@ -19,8 +19,10 @@ EOF
 printf '#!/bin/sh\nexit 101\n' > /usr/sbin/policy-rc.d
 chmod +x /usr/sbin/policy-rc.d
 install -d /usr/local/lib/paperplanes /fixture/bin /fixture/pilot-linux-x86_64
-install -m 0644 "$host_dir/ebs-device.sh" "$host_dir/aws-cli.sh" /usr/local/lib/paperplanes/
-install -m 0644 "$host_dir/paperplanes-spot.timer" /fixture/
+install -m 0644 "$host_dir/ebs-device.sh" "$host_dir/aws-cli.sh" \
+    "$host_dir/durable_files.sh" /usr/local/lib/paperplanes/
+install -d -m 0755 /etc/systemd/system
+install -m 0644 "$host_dir"/paperplanes-spot.{service,timer} /etc/systemd/system/
 export FIXTURE_LOG=/fixture/systemctl.log
 export PATH="/fixture/bin:$PATH"
 
@@ -30,7 +32,9 @@ cat > /fixture/bin/systemctl <<'EOF'
 #!/bin/bash
 printf '%s\n' "$*" >> "$FIXTURE_LOG"
 if [[ "$*" == "enable --now paperplanes-spot.timer" ]]; then
-    /usr/local/bin/aws --version | grep -F 'aws-cli/2.34.0 ' >/dev/null
+    /usr/local/bin/aws --version | grep -F 'aws-cli/2.34.0 ' >/dev/null || exit 1
+    mkdir -p /etc/systemd/system/timers.target.wants
+    ln -sfn ../paperplanes-spot.timer /etc/systemd/system/timers.target.wants/paperplanes-spot.timer
 fi
 EOF
 printf '#!/bin/bash\n[[ "$*" == "-q /var/lib/paperplanes-sandboxes" ]]\n' > /fixture/bin/mountpoint
