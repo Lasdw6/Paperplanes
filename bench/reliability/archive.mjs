@@ -64,6 +64,7 @@ const provenance = oneOf(words('clean dirty unavailable'));
 const resources = oneOf(new Set(['disk', 'memory', 'sandbox', 'spot interruption']));
 const checkNames = new Set([...Object.keys(scenarios).flatMap((name) => requiredFaultChecks(name)),
   ...requiredFaultChecks('restart-node', true),
+  'pre-fault sandbox cohort complete',
   'fault execution and observation', 'recovery probe execution', 'adapter observed the fault window',
   'injector restoration reported', 'post-hook writable state mount', 'post-hook SQLite quick_check', 'post-hook API health']);
 const reasons = new Set(['no eligible probes', 'capacity rejected every eligible probe', 'fewer than three consecutive successful probes',
@@ -110,6 +111,10 @@ const pilotBuild = schema({ version: pilotVersion, commit: matches(/^[0-9a-f]{40
 const runtimeProcess = schema({ pid: finite, file_id: hash, binary_sha256: hash, state_schema: finite,
   node_protocol: matches(/^[0-9A-Za-z.-]{1,64}$/) });
 const runtimeBuild = schema({ version: (value) => value === 'source' ? value : pilotVersion(value), services: map(service, runtimeProcess) });
+const releaseBuild = schema({ version: pilotVersion, commit: matches(/^[0-9a-f]{40}$/), binary_sha256: hash,
+  node_protocol: matches(/^[0-9A-Za-z.-]{1,64}$/), state_schema: finite,
+  compatibility: schema({ guest_protocol: matches(/^\d+$/), kernel_sha256: hash,
+    firecracker_version: matches(/^v?\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/) }) });
 const credits = schema(fields('available_mib capacity_mib granted_mib refill_mib_per_second'));
 const creditCheck = schema({ ...fields('lower_mib upper_mib granted_mib'), ok: bool, restarted: bool, current: credits, reason });
 const net = schema({ namespace: networkName, host_dev: networkName, instance_id: id, sandbox_id: id,
@@ -281,12 +286,13 @@ export const archiveReport = schema({
   slis: schema({ steady: sli, all: sli }),
   gate: schema({ status, mode: oneOf(words('release local')), failed: array(oneOf(gateNames)), insufficient: array(oneOf(gateNames)) }),
   gate_evidence: schema({ revision: matches(hex), helperSha256: hash, cloneStatus: status,
-    ...fields('format roleOverlapMs'), ...fields('hooksVerified archived completed runFailed finalVerified interrupted runtimeBuildVerified', bool) }),
+    ...fields('format roleOverlapMs'), ...fields('hooksVerified archived completed runFailed finalVerified interrupted runtimeBuildVerified upgradeRequired', bool) }),
 });
 
 const hookManifest = schema({ ...fields('executable_sha256 redacted_inputs_sha256', hash), input_count: finite, verified: bool });
 const manifest = schema({ run_id: id, evidence_format: finite, replay_version: finite, host_helper_sha256: hash,
   clone_hook_evidence: hookManifest, pilot_build: pilotBuild,
+  runtime_releases: schema({ versions: array(pilotVersion), candidate: releaseBuild, predecessors: array(releaseBuild) }),
   options: schema({ ...fields('seconds fraction probe-interval-ms clone-at max-command-gap-ms', numeric), release: bool, local: bool }),
   density: schema({ host: metadata, knee, hold_ms: finite, tier: oneOf(words('agent')), completed_at: fingerprint }),
   fault_plan: array(schema({ name: scenario, ...fields('index at hold'), hook_evidence: hookManifest })),

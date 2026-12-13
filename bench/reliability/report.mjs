@@ -8,6 +8,7 @@ import { hostInterruptionFor } from './interruptions.mjs';
 import { readVerifiedArchive } from './archive.mjs';
 import { publicationChecks } from './publication.mjs';
 import { replaySoak } from './replay.mjs';
+import { measuredRuntimeAttempt } from './runtime-evidence.mjs';
 import { attemptFault, evidenceFormat, latency as percentiles, recoveryProbeRole, scenarios, verifiedExec } from './results.mjs';
 
 const { values: options } = parseArgs({ options: {
@@ -96,7 +97,7 @@ async function* readExecEvents(file) {
   }
 }
 
-async function execTail(events, steadyStart = 0) {
+async function execTail(events, runtime) {
   const limit = 'Exec timing covers the full request, including guest command wall time. ' +
     'These measurements cannot separate command wall time from runner, runtime, transport, or guest-agent overhead.';
   if (!events) return limit;
@@ -112,7 +113,7 @@ async function execTail(events, steadyStart = 0) {
     const sample = { duration_ms: event.duration_ms, phase: event.phase };
     all.push(sample);
     const fault = soak.evidence_format === evidenceFormat ? attemptFault(event, soak.faults) : event.fault;
-    if (fault === undefined && event.elapsed_ms >= steadyStart) steady.push(sample);
+    if (fault === undefined && measuredRuntimeAttempt(event, runtime)) steady.push(sample);
   }
   const rows = [];
   for (const [window, events] of [['steady', steady], ['all', all]]) {
@@ -317,7 +318,7 @@ const interruptionRows = interruptionReports.flatMap((report) => (report.host_in
 const fields = {
   availability: monthlyAvailability(availability),
   environment: table(['Field', 'Value'], [
-    ['Runtime version and commit (declared)', text(metadata.runtime?.version) + ' · ' + text(metadata.runtime?.commit)],
+    ['Runtime version and commit' + (accepted ? '' : ' (declared)'), text(metadata.runtime?.version) + ' · ' + text(metadata.runtime?.commit)],
     ['Installed runtime SHA-256' + (accepted ? '' : ' (reported)'), text(runtimeHash)],
     ['Runtime release binary SHA-256' + (accepted ? '' : ' (declared)'), text(metadata.runtime?.artifact_sha256)],
     ...(accepted && replayed.runtime.successorAt ? [
@@ -347,7 +348,7 @@ const fields = {
   ]),
   slis,
   exec_tail: await execTail(accepted ? bundle.events :
-    options['exec-events'] ? readExecEvents(options['exec-events']) : undefined, accepted ? replayed.runtime.successorAt : 0),
+    options['exec-events'] ? readExecEvents(options['exec-events']) : undefined, accepted ? replayed.runtime : undefined),
   host_interruptions: interruptionReports.length ? '## Host interruptions (' + interruptionRows.length + ')\n\n' +
     'The single-host soak reports these observations separately from its data-plane SLIs. ' +
     'A terminal interruption ends the measured window. Reboot recovery is tracked in the fault matrix.\n' +

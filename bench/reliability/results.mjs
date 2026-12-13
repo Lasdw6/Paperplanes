@@ -553,7 +553,7 @@ export function releaseGate(sli, faults, leaks, durationMs, release, provenance,
   for (const name of Object.keys(scenarios)) {
     const runs = faults.filter((fault) => fault.name === name).map((fault) => scoreFault(fault, proof.format));
     // Releases without a compatible predecessor use the documented drain procedure.
-    if (name === 'upgrade' && runs.length === 0) continue;
+    if (name === 'upgrade' && runs.length === 0 && proof.upgradeRequired === false) continue;
     if (runs.includes('fail')) failed.push(name);
     if (!runs.includes('pass') && !(
       ['sqlite-fsync', 'sqlite-read-only'].includes(name) && faults.some((fault) =>

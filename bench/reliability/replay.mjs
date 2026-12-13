@@ -1,7 +1,8 @@
 import { isDeepStrictEqual } from 'node:util';
 import { compareResourceSamples, resourceFindings } from './audit.mjs';
 import { rebootInterruption, rebootTiming } from './interruptions.mjs';
-import { defaultCommandGapMs, nodeContinuity, preservesNode, runtimeIdentity, runtimePhases } from './runtime-evidence.mjs';
+import { defaultCommandGapMs, measuredRuntimeAttempt, nodeContinuity, preservesNode, runtimeIdentity, runtimePhases } from './runtime-evidence.mjs';
+import { releasePredecessor } from './runtime-releases.mjs';
 import { attemptFault, checkCredits, evidenceFormat, exposure, finishSandboxDelete, leftovers, missingInventories,
   faultScenario, nodeContinuityCheck, nodeRestartFault, observeSandboxSample, offlineSli, recoveryAfter, recoveryProbeRole, releaseGate, scenarios, scoreFault,
   simultaneousRoleExposure, SoakCounters, storageAdmissions, unexpectedNeighborDeaths, unattributedNetwork,
@@ -16,6 +17,8 @@ const only = (rows, match) => {
   return found.length === 1 ? found[0] : undefined;
 };
 const validTime = (value) => Number.isFinite(value) && value >= 0;
+const serviceOutageFaults = new Set(['kill-node', 'restart-node', 'kill-server', 'restart-server',
+  'reboot', 'crash-host', 'sqlite-read-only', 'sqlite-fsync']);
 const acknowledged = (row) => row.operation === 'create' && row.outcome === 'ok' &&
   row.status === 201 && row.state === 'running' && typeof row.id === 'string';
 const snapshotInstance = (sample, id) => sample.node_diagnostics?.instances?.find((row) => row.sandbox_id === id)?.instance_id;
@@ -191,6 +194,15 @@ function replayFault(current, context) {
   }
   if (cohort.some((vm) => !machines.has(vm.id) || vm.sha256 !== sinceSeed.get(vm.id) ||
       machines.get(vm.id).role !== vm.role)) return finish();
+  if (preserving || name === 'upgrade') {
+    const captured = preserving ? inject.fleet : injected?.active_sandboxes?.map(({ id }) => id);
+    const acknowledged = new Set(known.filter((row) => completeAt(row) <= elapsed_start_ms &&
+      (machines.get(row.id)?.end ?? Infinity) >= elapsed_start_ms).map(({ id }) => id));
+    const complete = Array.isArray(captured) && captured.length > 0 && captured.length === acknowledged.size &&
+      new Set(captured).size === captured.length && captured.every((id) => acknowledged.has(id));
+    check('pre-fault sandbox cohort complete', undefined, complete);
+    if (!complete) return finish();
+  }
   if (name === 'crash-host' && [...sinceSeed.keys()].some((id) => {
     const vm = machines.get(id);
     return vm && vm.role !== recoveryProbeRole && vm.role !== 'pairing' &&
@@ -381,8 +393,6 @@ export function replaySoak({ manifest, events, host }) {
   }
   const rebootWindows = interruptions.map((row) => [row.elapsed_start_ms, row.elapsed_end_ms]);
   if (!coveringStreams(events, host, start, finish, duration, rebootWindows)) return {};
-  const runtime = runtimePhases(start, finish, scheduled, host);
-  const successorAt = runtime?.successorAt ?? 0;
   const { machines, survival, deletes } = lifecycle(events, host, scheduled);
   const known = events.filter(acknowledged);
   const networks = identities(host);
@@ -390,6 +400,10 @@ export function replaySoak({ manifest, events, host }) {
     events, samples: host, byId, known, machines, survival, deletes, networks, duration, runId: manifest.run_id,
     commandGapMs: manifest.options?.['max-command-gap-ms'] ?? defaultCommandGapMs,
   }));
+  const releases = releasePredecessor(manifest.runtime_releases);
+  const outages = faults.filter(({ status, name }) => status === 'pass' && serviceOutageFaults.has(name))
+    .map((fault) => [fault.elapsed_start_ms, fault.sli_end_elapsed_ms]);
+  const runtime = runtimePhases(start, finish, scheduled, host, releases, outages);
   const counters = new SoakCounters();
   for (const event of [...events.filter((row) => row.operation !== 'survival'), ...survival]) {
     const { operation, status, outcome } = event;
@@ -398,12 +412,18 @@ export function replaySoak({ manifest, events, host }) {
       (operation === 'upload' && outcome === 'ok' && status !== 204) ||
       (operation === 'download' && outcome === 'ok' && status !== 200) ||
       (operation === 'delete' && (outcome === 'ok' && status !== 204 || outcome === 'absent' && status !== 404));
-    const fault = attemptFault(event, faults) ?? (event.elapsed_ms < successorAt ? 0 : undefined);
+    const fault = attemptFault(event, faults) ?? (measuredRuntimeAttempt(event, runtime) ? undefined : 0);
     counters.add({ ...event, outcome: contradictory ? 'failed' : outcome, fault },
       duration, interruptions, evidenceFormat);
   }
-  const windows = faults.map((fault) => [fault.elapsed_start_ms, fault.sli_end_elapsed_ms ?? fault.elapsed_end_ms]);
-  if (successorAt) windows[0] = [0, Math.max(windows[0][1], successorAt)];
+  const windows = [];
+  const periods = faults.map((fault) => [fault.elapsed_start_ms, fault.sli_end_elapsed_ms ?? fault.elapsed_end_ms]);
+  if (runtime) periods.push([0, runtime.successorAt], ...runtime.gaps);
+  for (const [from, to] of periods.sort((a, b) => a[0] - b[0])) {
+    const previous = windows.at(-1);
+    if (previous && previous[1] >= from) previous[1] = Math.max(previous[1], to);
+    else windows.push([from, to]);
+  }
   let all = 0;
   let steady = 0;
   const intervals = [];
@@ -432,7 +452,8 @@ export function replaySoak({ manifest, events, host }) {
     interrupted: finish.terminal !== false || events.some((row) => row.operation === 'host-interruption' && row.terminal),
     cloneStatus: clone?.outcome === 'ok' ? 'pass' : clone?.outcome === 'failed' ? 'fail' : 'not-run',
     roleOverlapMs: simultaneousRoleExposure(intervals, windows), finalVerified: Array.isArray(finalLeaks),
-    runtimeBuildVerified: Boolean(runtime),
+    runtimeBuildVerified: runtime?.covered === true,
+    upgradeRequired: releases ? Boolean(releases.predecessor) : undefined,
   };
   const gate = releaseGate(slis.steady, faults, finalLeaks, runtime?.measuredMs ?? duration,
     manifest.options?.release, manifest.provenance, proof);

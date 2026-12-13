@@ -28,7 +28,7 @@ const lease = { run_id: uuid(3), runtime_version: runtime.version, started_unix_
 const pilot = { version: 'v2.3.4', commit: 'b'.repeat(40), binary_sha256: sha('e'), artifact_sha256: sha('f') };
 const metadata = { runtime, pilot, evidence: { soak: 'https://example.test/soak', lease: 'https://example.test/lease' } };
 
-function fixture({ upgrading = true, duration: soakDuration = duration } = {}) {
+function fixture({ upgrading = true, reattaching = upgrading, compatiblePredecessor = upgrading, duration: soakDuration = duration } = {}) {
   let next = 100;
   const bootChanges = [[0, uuid(5)]];
   const serviceNames = ['paperplanes-server', 'paperplanes-node', 'pilot'];
@@ -40,12 +40,19 @@ function fixture({ upgrading = true, duration: soakDuration = duration } = {}) {
   const warmVm = { sandbox_id: uuid(10), instance_id: uuid(11), internal: true };
   const active = [];
   const runtimeServices = serviceNames.filter((name) => name !== 'pilot');
+  const compatibility = { guest_protocol: '1', kernel_sha256: sha('c'), firecracker_version: 'v1.0.0' };
+  const runtimeReleases = { versions: ['v1.2.2', runtime.version], candidate: {
+    version: runtime.version, commit: runtime.commit, binary_sha256: runtime.binary_sha256,
+    node_protocol: reattaching ? 'v2-reattach-7' : 'v2',
+    ...(reattaching && { state_schema: 3, compatibility }),
+  }, predecessors: reattaching ? [{ version: 'v1.2.2', commit: 'b'.repeat(40), binary_sha256: sha('a'),
+    ...(compatiblePredecessor ? { node_protocol: 'v2-reattach-7', state_schema: 3, compatibility } : { node_protocol: 'v2' }) }] : [] };
   const runtimeBuild = (candidate) => ({
     version: candidate ? runtime.version : 'v1.2.2',
     services: Object.fromEntries(runtimeServices.map((name, index) => [name, {
       pid: index + 1, binary_sha256: candidate ? runtime.binary_sha256 : sha('a'),
-      file_id: candidate ? sha('3') : sha('1'), node_protocol: upgrading ? 'v2-reattach-7' : 'v2',
-      ...(upgrading && { state_schema: 3 }),
+      file_id: candidate ? sha('3') : sha('1'), node_protocol: reattaching ? 'v2-reattach-7' : 'v2',
+      ...(reattaching && { state_schema: 3 }),
     }])),
   });
   const mark = (at, row, duration_ms = 1) => events.push({
@@ -97,7 +104,7 @@ function fixture({ upgrading = true, duration: soakDuration = duration } = {}) {
   if (upgrading) faultNames.unshift('upgrade');
   let commitAt = 0;
   for (const [offset, name] of faultNames.entries()) {
-    const preserving = upgrading && nodeRestartFault(name);
+    const preserving = reattaching && nodeRestartFault(name);
     const spec = faultScenario(name, preserving);
     const index = offset + 1;
     const at = index * 200;
@@ -244,6 +251,7 @@ function fixture({ upgrading = true, duration: soakDuration = duration } = {}) {
     evidence_format: 2, replay_version: 1, run_id: run, provenance: 'clean', host_helper_sha256: sha('d'), pilot_build: pilot,
     harness: { revision: 'a'.repeat(40), provenance: 'clean' }, clone_hook_evidence: { verified: true },
     density: { tier: 'agent', knee: { last_pass: 8 }, host: { kernel: 'sha256:' + sha('1'), mount: 'sha256:' + sha('2') } },
+    runtime_releases: runtimeReleases,
     options: { release: true, seconds: soakDuration / 1000, fraction: 0.75 }, fault_plan: plan,
   } };
 }
@@ -269,6 +277,41 @@ test('a complete release bundle replays all fault outcomes and the steady gate',
   assert.equal(positive.runtime.baseline.version, 'v1.2.2');
   assert.equal(positive.runtime.tested.version, runtime.version);
   assert.equal(positive.runtime.tested.binary_sha256, runtime.binary_sha256);
+});
+
+test('a compatible attested predecessor requires its upgrade even on an otherwise passing candidate-only soak', () => {
+  const candidateOnly = fixture({ upgrading: false, reattaching: true, compatiblePredecessor: true });
+  const replayed = replaySoak(candidateOnly);
+  assert.ok(replayed.faults.every(({ status }) => status === 'pass'));
+  assert.deepEqual(replayed.gate.insufficient, ['upgrade']);
+  const incompatible = fixture({ upgrading: false, reattaching: true, compatiblePredecessor: false });
+  assert.equal(replaySoak(incompatible).gate.status, 'pass');
+  incompatible.manifest.runtime_releases.predecessors = [];
+  assert.ok(replaySoak(incompatible).gate.insufficient.includes('upgrade'));
+});
+
+test('missing runtime identities cannot supply the candidate measurement window', () => {
+  const copy = structuredClone(bundle);
+  for (const row of copy.host.filter(({ elapsed_ms }) => elapsed_ms > 3_600_000 && elapsed_ms < duration - 3_600_000)) {
+    for (const service of ['paperplanes-node', 'paperplanes-server']) row.services[service] = { ready: false };
+  }
+  const replayed = replaySoak(copy);
+  assert.ok(replayed.gate.insufficient.includes('verified runtime build'));
+  assert.ok(replayed.gate.insufficient.includes('24 hours of soak'));
+  assert.ok(replayed.gate.insufficient.includes('100 sandbox-hours'));
+});
+
+test('a sandbox acknowledged after the cohort sample must be included before fault dispatch', () => {
+  for (const name of ['kill-node', 'restart-node', 'upgrade']) {
+    const copy = structuredClone(bundle);
+    const inject = copy.events.find((row) => row.name === name && row.outcome === 'inject');
+    const at = inject.elapsed_ms - 50;
+    copy.events.push(archiveEvent({ operation: 'create', state: 'running', outcome: 'ok', status: 201,
+      role: 'ci', id: uuid(9999), elapsed_ms: at, observed_elapsed_ms: at + 1, duration_ms: 1,
+      started_ms: epoch + at, time_ms: epoch + at + 1 }));
+    const replayed = replaySoak(copy);
+    assert.notEqual(replayed.faults.find((fault) => fault.name === name).status, 'pass', name);
+  }
 });
 
 test('node faults require preserved processes, identical guest boots and bounded command gaps for reattaching runtimes', () => {
@@ -459,7 +502,7 @@ test('accepted reports label release metadata that the soak cannot verify', asyn
   const genuine = { ...report, raw_evidence: await pub.writeBundle(bundle) };
   const declared = {
     ...metadata,
-    runtime: { ...runtime, commit: '1'.repeat(40), guest_image_sha256: sha('2') },
+    runtime: { ...runtime, guest_image_sha256: sha('2') },
     pilot: { ...pilot, version: 'v2.0.0', commit: '3'.repeat(40), artifact_sha256: sha('4') },
   };
   writeFileSync(join(pub.dir, 'meta.json'), JSON.stringify(declared));
@@ -469,7 +512,7 @@ test('accepted reports label release metadata that the soak cannot verify', asyn
   assert.match(output, /Release evidence \*\*accepted\*\*/);
   const rows = output.split('\n');
   for (const [field, value] of [
-    ['Runtime version and commit (declared)', `${runtime.version} · ${declared.runtime.commit}`],
+    ['Runtime version and commit', `${runtime.version} · ${runtime.commit}`],
     ['Guest image SHA-256 (declared)', declared.runtime.guest_image_sha256],
     ['Pilot version and commit (declared)', `${declared.pilot.version} · ${declared.pilot.commit}`],
     ['Pilot release archive SHA-256 (declared)', declared.pilot.artifact_sha256],

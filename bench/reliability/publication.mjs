@@ -48,7 +48,8 @@ export function publicationChecks(replayed, report, lease, metadata) {
     leases: verifiedLeases(lease, runtime?.version, replayed),
     artifacts: Boolean([runtime, pilot].every((item) => versionPattern.test(item?.version) && hex(item.commit, 40) &&
       hex(item.binary_sha256, 64) && hex(item.artifact_sha256, 64)) &&
-      runtime.version === measured?.tested.version && runtime.binary_sha256 === measured.tested.binary_sha256 &&
+      runtime.version === measured?.tested.version && runtime.commit === measured.tested.commit &&
+      runtime.binary_sha256 === measured.tested.binary_sha256 &&
       measured.baseline.binary_sha256 === report.host?.services?.['paperplanes-server']?.sha256 &&
       runtime.artifact_sha256 === runtime.binary_sha256 && pilot.binary_sha256 === observed?.pilot_sha256 &&
       hex(runtime.guest_image_sha256, 64) && httpsLink(metadata.evidence?.soak) && httpsLink(metadata.evidence?.lease)),

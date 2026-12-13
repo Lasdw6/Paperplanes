@@ -133,6 +133,8 @@ def runtime_process(pid):
         reply = subprocess.run([*argv, "--upgrade-compat"], **kwargs)
         if reply.returncode == 0:
             compat = json.loads(reply.stdout)
+            if not isinstance(compat, dict) or {"pid", "file_id", "binary_sha256"} & compat.keys():
+                raise RuntimeError("Runtime compatibility output cannot supply measured identity fields")
             if type(compat.get("state_schema")) is not int or compat["state_schema"] < 1:
                 raise RuntimeError("Invalid runtime state schema")
         elif "unexpected argument '--upgrade-compat'" in reply.stderr:
@@ -148,7 +150,9 @@ def runtime_process(pid):
             raise RuntimeError("Invalid runtime node protocol")
         if file_id != executable_file_id(binary):
             raise RuntimeError("Runtime executable changed during observation")
-        return {"pid": pid, "file_id": file_id, "binary_sha256": digest, **compat}
+        return {"pid": pid, "file_id": file_id, "binary_sha256": digest,
+                "node_protocol": compat["node_protocol"], **({"state_schema": compat["state_schema"]}
+                                                           if "state_schema" in compat else {})}
 
 
 def runtime_build():

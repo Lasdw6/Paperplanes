@@ -14,6 +14,7 @@ import { platformReturnTimeoutMs, readHostState, rebootInterruption, rebootTimin
 import { verifyPilotArtifact } from './pilot-artifact.mjs';
 import { replaySoak } from './replay.mjs';
 import { defaultCommandGapMs, nodeContinuity, preservesNode, runtimeIdentity } from './runtime-evidence.mjs';
+import { releasePredecessor, runtimeVersionPattern, verifyRuntimeReleases } from './runtime-releases.mjs';
 import { attemptFault, checkCredits, createOutcome, execOutcome, evidenceFormat, exposure, faultSandboxes, faultScenario, finishSandboxDelete, freshContinuity, killVmmTargets, leftovers, missingInventories, nodeContinuityCheck, nodeRestartFault, observeSandboxSample, offlineSli, recoveryAfter, recoveryProbeRole, releaseGate, replacementGeneration, retiringSandbox, scenarios, scoreFault, simultaneousRoleExposure, SoakCounters, storageAdmissions, summarizeProbes, unexpectedNeighborDeaths, unattributedNetwork, untrackedFindings, verifiedExec, verifyGuestLiveness } from './results.mjs';
 
 const { values: options } = parseArgs({ options: {
@@ -27,12 +28,14 @@ const { values: options } = parseArgs({ options: {
   'clone-hook': { type: 'string' }, 'clone-at': { type: 'string' },
   'host-state': { type: 'string' },
   'package-guard': { type: 'boolean' }, 'pilot-archive': { type: 'string' },
+  'runtime-release': { type: 'string' },
   release: { type: 'boolean' }, help: { type: 'boolean' },
 } });
 const usage = 'node bench/reliability/run.mjs --density REPORT --fraction 0.8 --seconds 86400 ' +
   '(--host USER@HOST | --local) --host-script /ABS/host.py --out NEW_DIR --approve-delete-created ' +
   '[--fault-plan FILE --approve-faults] [--probe-interval-ms 1000] [--max-command-gap-ms 30000] ' +
-  '[--clone-hook /ABS/PROGRAM --clone-at SECONDS] [--host-state FILE] [--package-guard] [--pilot-archive FILE] [--release]';
+  '[--clone-hook /ABS/PROGRAM --clone-at SECONDS] [--host-state FILE] [--package-guard] [--pilot-archive FILE] ' +
+  '[--release --runtime-release VERSION]';
 if (options.help) {
   console.log(usage);
   process.exit(0);
@@ -513,15 +516,15 @@ async function session(vm, firstExec, lifetime, interval) {
   const end = Math.min(deadline, performance.now() + lifetime);
   let laps = 0;
   const waitForNodeFault = async () => {
-    while (active() && activeFault?.preserves_node) await sleep(100);
+    while (active() && (activeFault?.preserves_node || activeFault?.name === 'upgrade')) await sleep(100);
   };
   while (active() && !vm.death && (performance.now() < end || activeFault?.before.has(vm.id))) {
-    if (activeFault?.preserves_node) await waitForNodeFault();
+    if (activeFault?.preserves_node || activeFault?.name === 'upgrade') await waitForNodeFault();
     if (!active() || vm.death) break;
     if (vm.role === 'parked') await workloadMutation(pause(vm, true));
     await until(activeFault?.before.has(vm.id) ? performance.now() + interval : Math.min(end, performance.now() + interval));
     if (!active() || vm.death) break;
-    if (activeFault?.preserves_node) await waitForNodeFault();
+    if (activeFault?.preserves_node || activeFault?.name === 'upgrade') await waitForNodeFault();
     if (!active() || vm.death) break;
     if (vm.role === 'parked' && !await workloadMutation(pause(vm, false))) continue;
     await heartbeat(vm);
@@ -807,7 +810,7 @@ async function faultRun(scheduled) {
   let generationDeadline;
   const resumed = [];
   let guestBefore;
-  if (spec.losesFleet || name.startsWith('restart-') || name === 'upgrade') {
+  if (spec.losesFleet || preserving || name.startsWith('restart-') || name === 'upgrade') {
     workloadAdmission = Promise.withResolvers();
     fault.admission_pause_unix_ms = start;
     fault.admission_pause_elapsed_ms = faultStarted - started;
@@ -823,7 +826,7 @@ async function faultRun(scheduled) {
   };
   try {
     if (workloadAdmission) await Promise.all(workloadCreates);
-    if (preserving) await Promise.all(workloadMutations);
+    if (preserving || name === 'upgrade') await Promise.all(workloadMutations);
     const fleet = await inventory();
     if (fleet.some((vm) => vm.labels?.[runLabel] !== runId || Object.hasOwn(vm.labels, 'ppr.ignore'))) {
       throw new Error('Fault injection requires a dedicated fleet containing only this run');
@@ -1425,6 +1428,7 @@ async function main() {
   const duration = seconds * 1000;
   const fraction = Number(options.fraction);
   if (!options.density || !options.out || !calculate(60, 72 * 3600, seconds) || !calculate(250, 10_000, probeIntervalMs) ||
+      (options.release && !runtimeVersionPattern.test(options['runtime-release'] ?? '')) ||
       !calculate(1, defaultCommandGapMs, maxCommandGapMs) ||
       !(fraction > 0 && fraction <= 1) || (options.local ? options.host : !/^[a-zA-Z0-9_.@:-]+$/.test(options.host ?? '')) ||
       !/^\/[\w./-]+$/.test(options['host-script'] ?? '')) throw new Error(usage);
@@ -1435,6 +1439,11 @@ async function main() {
     throw new Error('Schedule one upgrade as the first fault and leave more than 24 hours after its start');
   }
   const observeRuntime = options.release || plan.some(({ name }) => nodeRestartFault(name) || name === 'upgrade');
+  const runtimeReleases = options.release ? await verifyRuntimeReleases(options['runtime-release'], safeEnv) : undefined;
+  const releases = releasePredecessor(runtimeReleases);
+  if (options.release && (!releases || Boolean(releases.predecessor) !== Boolean(upgrades.length))) {
+    throw new Error('The release plan must match the upgrade requirement from the attested runtime releases');
+  }
   const density = json(options.density);
   const meta = await host(['metadata']);
   verifyDensity(density, meta);
@@ -1449,7 +1458,8 @@ async function main() {
   const cloneEvidence = cloneHook ? hookEvidence([cloneHook]) : undefined;
   const { provenance, revision } = await archiveInputs(options.out, { run_id: runId,
     evidence_format: evidenceFormat, replay_version: 1, options: { ...archivedOptions, seconds, fraction }, density, fault_plan,
-    host_helper_sha256: meta.helper_sha256 ?? null, clone_hook_evidence: cloneEvidence, pilot_build: pilotBuild });
+    host_helper_sha256: meta.helper_sha256 ?? null, clone_hook_evidence: cloneEvidence, pilot_build: pilotBuild,
+    runtime_releases: runtimeReleases });
   const hooks_verified = (!cloneHook || cloneEvidence.verified) &&
     fault_plan.every((fault) => !fault.hook_evidence || fault.hook_evidence.verified);
   report = { run_id: runId, evidence_format: evidenceFormat, provenance, revision, hooks_verified, host: meta, knee: density.knee,
@@ -1491,6 +1501,11 @@ async function main() {
     if (observeRuntime && !runningRuntime) throw new Error('Could not verify both running runtime services');
     if (runningRuntime && runningRuntime.binary_sha256 !== meta.services['paperplanes-server']?.sha256) {
       throw new Error('The running runtime changed before the soak started');
+    }
+    const expectedRuntime = releases?.predecessor ?? releases?.candidate;
+    if (expectedRuntime && (runningRuntime.version !== expectedRuntime.version ||
+        runningRuntime.binary_sha256 !== expectedRuntime.binary_sha256)) {
+      throw new Error('The installed runtime does not match the attested starting release');
     }
     report.started_unix_ms = Date.now();
     started = performance.now();
