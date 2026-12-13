@@ -54,4 +54,4 @@ The stock upgrade installer refused to proceed while sandboxes were active. The 
 - Reboot and crash repeat `c12c4385-7f23-4acc-aa33-4b57ae271abf`. [Report](rehearsal-boot-retry/report.json)
 - Crash repeat with the offset mapper `ef0628ca-4995-4964-bf06-7a75bde991b2`. [Report](rehearsal-crash-repeat/report.json) · [Density](density-crash-repeat/report.json)
 - [Stock reboot preflight](stock-reboot-preflight.json) · [Installed reboot preflight](installed-reboot-preflight.json)
-- AWS teardown is in progress.
+- AWS verified zero resources scoped to this rehearsal after teardown. [Audit](aws-cleanup-audit.json)
