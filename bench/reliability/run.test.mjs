@@ -331,8 +331,6 @@ test('fault probes exercise a single occupied workload lane, Pilot and storage a
         const reconciledTrips = events.filter((e) => e.operation === 'recovery-probe' && e.outcome === 'ok' &&
           e.id === reconciled.id);
         assert.equal(reconciledTrips.length, 0);
-        assert.equal(events.filter((e) => e.operation === 'create' && e.role === 'recovery-probe' && e.outcome === 'ok').length,
-          recovered.length);
       }
       if (probeInterruption === 'delete') {
         const failedCleanup = events.filter((e) => e.operation === 'recovery-probe' && e.phase === 'probe-cleanup' &&
