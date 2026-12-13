@@ -515,6 +515,7 @@ async function session(vm, firstExec, lifetime, interval) {
 }
 
 function preserveForFault(vm) {
+  if (activeFault?.name === 'upgrade') return true;
   if (!activeFault || !(activeFault.fleet?.has(vm.id) || activeFault.before.has(vm.id))) return false;
   const { spec, name, injection } = activeFault;
   return (name === 'kill-vmm' && (!injection?.victim || injection.victim === vm.id)) ||
@@ -769,7 +770,7 @@ async function faultRun(scheduled) {
   let runnerPathTask;
   let shouldProbe = () => true;
   let generationDeadline;
-  if (spec.losesFleet || name.startsWith('restart-')) {
+  if (spec.losesFleet || name.startsWith('restart-') || name === 'upgrade') {
     workloadAdmission = Promise.withResolvers();
     fault.admission_pause_unix_ms = start;
     fault.admission_pause_elapsed_ms = faultStarted - started;
@@ -821,12 +822,18 @@ async function faultRun(scheduled) {
     const rebooted = name === 'reboot' || name === 'crash-host';
     const dispatchBudget = generationDeadline === undefined ? Infinity : Math.max(1, generationDeadline - performance.now());
     const injecting = hook ? runHook(hook, { ...context(scheduled, candidate),
-      active_sandboxes: fleet.filter((vm) => vm.state === 'running').map(({ id, state }) => ({ id, state })) },
-      Math.ceil(Math.min(dispatchBudget, rebooted ? platformReturnTimeoutMs + (hold + 120) * 1000 : (hold + 210) * 1000)))
+      active_sandboxes: fleet.filter((vm) => vm.state === 'running' || (name === 'upgrade' && vm.state === 'paused'))
+        .map(({ id, state }) => ({ id, state })) },
+      Math.ceil(Math.min(dispatchBudget, rebooted ? platformReturnTimeoutMs + (hold + 120) * 1000
+        : (hold + (name === 'upgrade' ? 360 : 210)) * 1000)))
       : name === 'guest-oom' ? guestOom(candidate) : host(args, Math.min(dispatchBudget, (hold + 60) * 1000));
     if (name === 'runner-loss') runnerPathTask = observeRunnerPath(probeStop.signal);
     if (report.recovery_probes.slot_reserved) {
-      probeTask = runFaultProbes(probeStop.signal, () => shouldProbe()).catch((error) => {
+      const probe = async () => {
+        if (name === 'upgrade') await injecting;
+        return runFaultProbes(probeStop.signal, () => shouldProbe());
+      };
+      probeTask = probe().catch((error) => {
         if (!terminalInterruption) check('recovery probe execution', false, error.message);
       });
     }
@@ -988,8 +995,11 @@ async function faultRun(scheduled) {
     }
     if (name === 'upgrade') {
       check('next version installed under load', injected.installed === true &&
-        injected.before_version && injected.after_version && injected.before_version !== injected.after_version &&
-        injected.stock_installer === true && injected.active_sandboxes?.some((vm) => vm.state === 'running'), injected.refused_under_load ? 'Stock installer requires draining the node' : injected.exit_code);
+        injected.before_version && injected.before_version !== injected.after_version &&
+        injected.after_version === injected.candidate_version &&
+        injected.after_sha256 === injected.candidate_sha256 &&
+        injected.stock_installer === true && injected.active_sandboxes?.some((vm) => vm.state === 'running'), injected.forward?.exit_code);
+      check('injected upgrade rolled back with original VMs', injected.rollback_verified === true, injected.rollback);
     }
     if (name === 'reboot' || name === 'crash-host') {
       check('host boot ID changed', lastHost?.boot_id && lastHost.boot_id !== oldBoot);

@@ -373,7 +373,7 @@ fn connect(path: &Path, uid: u32, timeout: Duration) -> io::Result<DeadlineStrea
     Ok(DeadlineStream { stream, deadline })
 }
 
-fn ensure_peer(stream: &UnixStream, uid: u32) -> io::Result<()> {
+pub(super) fn peer_credentials(stream: &UnixStream) -> io::Result<libc::ucred> {
     let mut credentials: libc::ucred = unsafe { mem::zeroed() };
     let mut length = mem::size_of_val(&credentials) as libc::socklen_t;
     if unsafe {
@@ -388,6 +388,11 @@ fn ensure_peer(stream: &UnixStream, uid: u32) -> io::Result<()> {
     {
         return Err(io::Error::last_os_error());
     }
+    Ok(credentials)
+}
+
+fn ensure_peer(stream: &UnixStream, uid: u32) -> io::Result<()> {
+    let credentials = peer_credentials(stream)?;
     if credentials.uid != uid {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
@@ -400,6 +405,120 @@ fn ensure_peer(stream: &UnixStream, uid: u32) -> io::Result<()> {
 struct DeadlineStream {
     stream: UnixStream,
     deadline: Instant,
+}
+
+pub(super) struct FirecrackerPeer {
+    pub pid: u32,
+    pub pidfd: OwnedFd,
+    stream: DeadlineStream,
+}
+
+impl FirecrackerPeer {
+    pub(super) fn validate_api(&mut self, check: CreateCheck<'_>) -> io::Result<()> {
+        let request = b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n";
+        write_api_request(&mut self.stream, request, check)?;
+        let mut reader = BufReader::new(&mut self.stream);
+        let status = line(&mut reader)?;
+        let code = status
+            .split_whitespace()
+            .nth(1)
+            .and_then(|value| value.parse::<u16>().ok())
+            .ok_or_else(|| io::Error::other("invalid Firecracker HTTP response"))?;
+        if !(200..300).contains(&code) {
+            return Err(io::Error::other(format!(
+                "Firecracker GET / returned {code}: {status}"
+            )));
+        }
+        Ok(())
+    }
+
+    pub(super) fn into_pidfd(self) -> OwnedFd {
+        self.pidfd
+    }
+}
+
+#[cfg(target_os = "linux")]
+const SO_PEERPIDFD: libc::c_int = 77;
+
+fn peer_pidfd(stream: &UnixStream) -> Option<OwnedFd> {
+    let mut pidfd: libc::c_int = -1;
+    let mut length = mem::size_of_val(&pidfd) as libc::socklen_t;
+    if unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            SO_PEERPIDFD,
+            ptr::from_mut(&mut pidfd).cast(),
+            &mut length,
+        )
+    } < 0
+        || pidfd < 0
+    {
+        return None;
+    }
+    Some(unsafe { OwnedFd::from_raw_fd(pidfd) })
+}
+
+pub(super) fn probe_firecracker_peer(
+    path: &Path,
+    uid: u32,
+    timeout: Duration,
+) -> io::Result<FirecrackerPeer> {
+    let stream = connect(path, uid, timeout)?;
+    let credentials = peer_credentials(&stream.stream)?;
+    if credentials.uid != uid {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "unexpected Firecracker socket owner",
+        ));
+    }
+    let pid = u32::try_from(credentials.pid).map_err(io::Error::other)?;
+    let pidfd = if let Some(pidfd) = peer_pidfd(&stream.stream) {
+        pidfd
+    } else {
+        open_pidfd(pid)?
+    };
+    if !pidfd_alive(&pidfd) {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "Firecracker process exited before reattach",
+        ));
+    }
+    let mut peer = FirecrackerPeer { pid, pidfd, stream };
+    peer.validate_api(CreateCheck::default())?;
+    if !pidfd_alive(&peer.pidfd) {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "Firecracker process exited during reattach probe",
+        ));
+    }
+    Ok(peer)
+}
+
+fn open_pidfd(pid: u32) -> io::Result<OwnedFd> {
+    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::pid_t, 0) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(unsafe { OwnedFd::from_raw_fd(fd as i32) })
+}
+
+fn pidfd_alive(pidfd: &OwnedFd) -> bool {
+    let mut descriptor = libc::pollfd {
+        fd: pidfd.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    match unsafe { libc::poll(&mut descriptor, 1, 0) } {
+        -1 => false,
+        0 => true,
+        _ => false,
+    }
+}
+
+#[allow(dead_code)]
+pub(super) fn firecracker_peer_pid(path: &Path, uid: u32, timeout: Duration) -> io::Result<u32> {
+    Ok(probe_firecracker_peer(path, uid, timeout)?.pid)
 }
 
 impl DeadlineStream {

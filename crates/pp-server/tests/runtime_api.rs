@@ -8,7 +8,10 @@ use pp_api::{
     CapacityDetails, CapacityScope, CreateAndExecResult, ErrorCode, ErrorEnvelope, Health,
     HealthStatus, InitialExec, List, Node, NodeState, ProfileInfo, Sandbox, SandboxState, Template,
 };
-use pp_server::{RuntimeToken, health_router, node_router, runtime_router, server_router};
+use pp_server::{
+    RuntimeToken, health_router, node_router, runtime_router, server_router,
+    server_router_with_upgrade_gate,
+};
 use pp_store::{Store, StoreError};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -65,6 +68,37 @@ async fn read<T: DeserializeOwned>(response: Response, status: StatusCode) -> T 
 async fn assert_error(response: Response, status: StatusCode, code: ErrorCode) {
     let error: ErrorEnvelope = read(response, status).await;
     assert_eq!(error.error.code, code);
+}
+
+#[tokio::test]
+async fn live_upgrade_fence_allows_health_and_reopens_the_api_on_commit() {
+    let directory = tempfile::tempdir().unwrap();
+    let gate = directory.path().join(".paperplanes-upgrade");
+    let app = server_router_with_upgrade_gate(
+        Store::in_memory("test").unwrap(),
+        RuntimeToken::new(TOKEN).unwrap(),
+        &pp_profile::built_in_profiles().unwrap(),
+        None,
+        NonZeroU32::new(4).unwrap(),
+        gate.clone(),
+    )
+    .unwrap();
+    std::fs::write(&gate, "").unwrap();
+    assert_eq!(
+        call(&app, Method::GET, "/healthz").await.status(),
+        StatusCode::OK
+    );
+    assert_error(
+        call(&app, Method::POST, SANDBOXES).await,
+        StatusCode::SERVICE_UNAVAILABLE,
+        ErrorCode::TeardownDraining,
+    )
+    .await;
+    std::fs::remove_file(gate).unwrap();
+    assert_eq!(
+        call(&app, Method::GET, SANDBOXES).await.status(),
+        StatusCode::OK
+    );
 }
 
 async fn create(app: &Router, key: Option<&str>, body: Value) -> Response {

@@ -165,6 +165,42 @@ def version_key(release):
     return tuple(map(int, version.groups()[:3])), prerelease is None, labels
 
 
+def upgrade_instances(installer, expected):
+    mapping = json.loads(run([
+        "python3", "-B", str(installer.with_name("upgrade_node.py")), "/etc/paperplanes/node.token",
+    ]))
+    if mapping.keys() != expected:
+        raise ValueError("The node inventory does not match the full upgrade cohort")
+    result = {}
+    for sandbox, instance in mapping.items():
+        cgroup = Path("/sys/fs/cgroup/paperplanes-vms") / instance / "cgroup.procs"
+        processes = []
+        for pid in cgroup.read_text().split():
+            stat = Path("/proc") / pid / "stat"
+            comm, fields = stat.read_text().rsplit(") ", 1)
+            if comm.endswith("(firecracker"):
+                processes.append({"pid": int(pid), "start_ticks": int(fields.split()[19])})
+        if len(processes) != 1:
+            raise ValueError(f"Expected exactly one Firecracker process for {sandbox}")
+        result[sandbox] = {"instance_id": instance, **processes[0]}
+    return result
+
+
+def upgrade_attempt(command, inject):
+    env = {**os.environ, "PAPERPLANES_TEST_FAIL_LIVE_UPGRADE": "after-health" if inject else ""}
+    started = now()
+    with subprocess.Popen(command, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True) as installer:
+        expired = False
+        try:
+            output, _ = installer.communicate(timeout=120)
+        except subprocess.TimeoutExpired:
+            expired = True
+            installer.terminate()
+            output, _ = installer.communicate()
+    return {"started_ms": started, "finished_ms": now(), "exit_code": installer.returncode,
+            "timed_out": expired, "output": output[-16_384:]}
+
+
 def upgrade(config, context):
     installer = Path(config["installer"])
     artifacts = Path(config["artifacts"])
@@ -172,39 +208,60 @@ def upgrade(config, context):
     release = config["release"]
     installed = Path("/usr/local/bin/paperplanes")
     release_file = Path("/var/lib/paperplanes/release")
+    handoff_file = Path("/var/lib/paperplanes/node/upgrade-handoff.json")
     before_version = release_file.read_text().strip()
     before_sha = digest(installed)
+    if version_key(release) <= version_key(before_version):
+        raise ValueError("Upgrade rehearsal requires a successor release newer than the baseline")
     active = context["active_sandboxes"]
-    if (not active or version_key(release) <= version_key(before_version)
-            or not installer.is_absolute() or not artifacts.is_absolute()
+    expected = {vm["id"] for vm in active}
+    if (not expected or len(expected) != len(active) or
+            not installer.is_absolute() or not artifacts.is_absolute()
             or digest(installer) != config["installer_sha256"] or digest(artifacts / "SHA256SUMS") != checksums):
         raise ValueError("Upgrade needs active work and an independently verified successor installer and artifacts")
     run(["sh", "-ec", 'cd "$1"; sha256sum --check --strict SHA256SUMS', "checksums", str(artifacts)])
     candidate_sha = digest(artifacts / "paperplanes")
     if candidate_sha == before_sha:
         raise ValueError("The successor binary matches the baseline")
-    start = now()
-    invocation = subprocess.run([
+    before = upgrade_instances(installer, expected)
+    command = [
         "bash", str(installer), "--release", release, "--release-artifacts-dir", str(artifacts),
         "--release-checksums-sha256", checksums, "--sandbox-dir", context["storage_dir"],
-    ], capture_output=True, text=True, timeout=180)
+    ]
+    rollback = upgrade_attempt(command, inject=True)
+    rollback["restored_sha256"] = digest(installed)
+    rollback["restored_version"] = release_file.read_text().strip()
+    rollback["injected"] = "Injected live upgrade failure after verified reattachment." in rollback["output"]
+    if rollback["injected"]:
+        rollback["handoff"] = json.loads(handoff_file.read_text())
+        rollback["instances"] = upgrade_instances(installer, expected)
+    rollback_ok = (
+        not rollback["timed_out"] and rollback["exit_code"] == 2 and rollback["injected"] and
+        rollback["handoff"]["state"] == "rolled_back" and rollback["instances"] == before and
+        rollback["restored_sha256"] == before_sha and rollback["restored_version"] == before_version
+    )
+    # Let fixture probes observe the restored baseline before the next swap.
+    if rollback_ok:
+        time.sleep(3)
+    forward = upgrade_attempt(command, inject=False) if rollback_ok else None
     after_version = release_file.read_text().strip()
     after_sha = digest(installed)
-    output = invocation.stdout + invocation.stderr
-    refused = invocation.returncode == 2 and before_version == after_version and before_sha == after_sha and any(
-        reason in output for reason in (
-            "Remove active sandboxes with the previous runtime before upgrading.",
-            "Drain sandboxes and stop the runtime services and node socket before installing.",
-            "The sandbox filesystem still has jails. Drain the node before staging a base image.",
-        )
-    )
-    return {"applied": True, "stock_installer": True, "active_from_ms": start,
-            "installed": invocation.returncode == 0 and after_version == release and after_sha == candidate_sha,
-            "refused_under_load": refused, "exit_code": invocation.returncode, "output": output[-16_384:],
-            "before_version": before_version, "after_version": after_version, "candidate_version": release,
-            "before_sha256": before_sha, "after_sha256": after_sha, "candidate_sha256": candidate_sha,
-            "installer_sha256": config["installer_sha256"], "checksums_sha256": checksums,
-            "active_sandboxes": active}
+    after = {}
+    if forward and forward["exit_code"] == 0:
+        forward["handoff"] = json.loads(handoff_file.read_text())
+        after = upgrade_instances(installer, expected)
+    return {
+        "applied": True, "stock_installer": True, "active_from_ms": rollback["started_ms"],
+        "active_to_ms": (forward or rollback)["finished_ms"],
+        "installed": bool(forward and not forward["timed_out"] and forward["exit_code"] == 0
+                          and after_version == release and after_sha == candidate_sha
+                          and after == before and forward["handoff"]["state"] == "committed"),
+        "rollback_verified": rollback_ok, "rollback": rollback, "forward": forward,
+        "before_version": before_version, "after_version": after_version, "candidate_version": release,
+        "before_sha256": before_sha, "after_sha256": after_sha, "candidate_sha256": candidate_sha,
+        "installer_sha256": config["installer_sha256"], "checksums_sha256": checksums,
+        "active_sandboxes": active, "instances_before": before, "instances_after": after,
+    }
 
 
 def crash(config, context):

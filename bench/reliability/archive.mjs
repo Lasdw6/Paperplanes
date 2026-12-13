@@ -164,17 +164,25 @@ const recovery = schema({ status, reason, ...fields('round_trip_ms completed_ela
 const generation = schema({ ...fields('old_pid new_pid before_elapsed_ms after_elapsed_ms observed_elapsed_ms observed_unix_ms'), service, ready: bool });
 const disks = array(schema({ id, ...fields('before_runtime_start fsck_ok', bool),
   ...fields('journal_replay_exit fsck_exit'), sha256: hash, error: fingerprint }));
+const upgradeInstances = map(id, schema({ instance_id: id, ...fields('pid start_ticks') }));
+const upgradeAttempt = schema({
+  ...fields('started_ms finished_ms exit_code'),
+  ...fields('injected timed_out', bool), restored_version: version, restored_sha256: hash,
+  output: fingerprint, instances: upgradeInstances,
+  handoff: schema({ state: oneOf(words('committed rolled_back')), operation_id: id, acknowledged_survivors: array(id) }),
+});
 const injection = schema({
   ...fields('active_from_ms active_to_ms restored_unix_ms dispatch_ms reported_ms node_ready_ms reset_scheduled_unix_ms ' +
     'platform_return_unix_ms runtime_guard_released_unix_ms pid old_pid exit_code response_status reported_oom_kills ' +
     'oom_kill_delta host_oom_kill_delta allocated_bytes observed_offset_ms restored_offset_ms polls'),
   ...fields('applied restored nearly_full enospc read_only sqlite_io_error pressure_observed heartbeat_ok ' +
-    'control_plane_disconnected control_plane_reconnected notice_observed installed stock_installer refused_under_load', bool),
+    'control_plane_disconnected control_plane_reconnected notice_observed installed stock_installer rollback_verified', bool),
   ...fields('victim old_boot_id new_boot_id sandbox_id instance_id', id),
   ...fields('before_sha256 after_sha256 candidate_sha256 installer_sha256 checksums_sha256', hash),
   ...fields('before_version after_version candidate_version', version),
   ...fields('details observation_error apply_error restore_error output stderr', fingerprint),
   service, disks, dispatched: array(id), active_sandboxes: array(schema({ id, state: oneOf(words('running paused')) })),
+  instances_before: upgradeInstances, instances_after: upgradeInstances, rollback: upgradeAttempt, forward: upgradeAttempt,
   independent_probe: schema({ ...fields('status exit_code started_ms finished_ms'), sandbox_id: id, sha256: hash, route: fingerprint }),
 });
 const cohortEntry = schema({ id, instance_id: id, role, sha256: hash });

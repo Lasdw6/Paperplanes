@@ -1132,6 +1132,7 @@ mod tests {
                 network: Network::new(pooled, 0),
                 config,
                 disk_rate_limit: None,
+                reserved_disk_mib: 0,
             },
             process: Mutex::new(None),
             lifecycle: Mutex::new(()),

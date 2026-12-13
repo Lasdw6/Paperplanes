@@ -50,6 +50,7 @@ use runtime::{CreateCancellation, CreateOutcome, Runtime};
 use serde::{Deserialize, de::DeserializeOwned};
 use std::{
     num::NonZeroU32,
+    path::{Path as FsPath, PathBuf},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -397,11 +398,56 @@ pub fn server_router(
     Ok(v0_router(state, token))
 }
 
+/// Keep the stock HTTP API fenced while the installer verifies an upgrade.
+pub fn server_router_with_upgrade_gate(
+    store: Store,
+    token: RuntimeToken,
+    profiles: &[Profile],
+    node: Option<NodeClient>,
+    max_sandboxes: NonZeroU32,
+    gate: PathBuf,
+) -> Result<Router, RuntimeError> {
+    let gate = Arc::new(gate);
+    let state = runtime_state_with_gate(store, profiles, node, max_sandboxes, Some(gate.clone()))?;
+    Ok(v0_router(state, token).layer(middleware::from_fn(
+        move |request: axum::extract::Request, next: middleware::Next| {
+            let gate = gate.clone();
+            async move {
+                if !matches!(request.uri().path(), "/healthz" | "/v0/healthz")
+                    && upgrade_fenced(Some(&gate))
+                {
+                    return HttpError::new(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        ErrorCode::TeardownDraining,
+                        "runtime upgrade in progress",
+                    )
+                    .into_response();
+                }
+                next.run(request).await
+            }
+        },
+    )))
+}
+
+fn upgrade_fenced(gate: Option<&FsPath>) -> bool {
+    gate.is_some_and(|path| path.try_exists().unwrap_or(true))
+}
+
 fn runtime_state(
     store: Store,
     profiles: &[Profile],
     node: Option<NodeClient>,
     max_sandboxes: NonZeroU32,
+) -> Result<AppState, RuntimeError> {
+    runtime_state_with_gate(store, profiles, node, max_sandboxes, None)
+}
+
+fn runtime_state_with_gate(
+    store: Store,
+    profiles: &[Profile],
+    node: Option<NodeClient>,
+    max_sandboxes: NonZeroU32,
+    gate: Option<Arc<PathBuf>>,
 ) -> Result<AppState, RuntimeError> {
     let create_queue_limit = max_sandboxes.get().min(MAX_QUEUED_CREATES) as usize;
     let state = AppState {
@@ -416,6 +462,7 @@ fn runtime_state(
     };
     if let Ok(handle) = tokio::runtime::Handle::try_current() {
         let backup_runtime = Arc::downgrade(&state.runtime);
+        let backup_gate = gate.clone();
         handle.spawn(async move {
             let mut ticks = tokio::time::interval(Duration::from_secs(5));
             ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -424,7 +471,9 @@ fn runtime_state(
                 let Some(runtime) = backup_runtime.upgrade() else {
                     break;
                 };
-                if runtime.backup_policy().schedule_seconds.is_some() {
+                if !upgrade_fenced(backup_gate.as_deref().map(PathBuf::as_path))
+                    && runtime.backup_policy().schedule_seconds.is_some()
+                {
                     let _ = tokio::task::spawn_blocking(move || {
                         runtime
                             .tick_backup()
@@ -435,6 +484,7 @@ fn runtime_state(
             }
         });
         let expiry_runtime = Arc::downgrade(&state.runtime);
+        let expiry_gate = gate.clone();
         handle.spawn(async move {
             let mut ticks = tokio::time::interval(Duration::from_millis(250));
             ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -443,7 +493,9 @@ fn runtime_state(
                 let Some(runtime) = expiry_runtime.upgrade() else {
                     break;
                 };
-                if runtime.has_hosted() {
+                if !upgrade_fenced(expiry_gate.as_deref().map(PathBuf::as_path))
+                    && runtime.has_hosted()
+                {
                     let _ = tokio::task::spawn_blocking(move || {
                         runtime
                             .expire_hosted()
@@ -463,6 +515,9 @@ fn runtime_state(
                 let Some(runtime) = runtime.upgrade() else {
                     break;
                 };
+                if upgrade_fenced(gate.as_deref().map(PathBuf::as_path)) {
+                    continue;
+                }
                 sweeps = (sweeps + 1) % 12;
                 let maintenance = Arc::clone(&runtime);
                 match tokio::task::spawn_blocking(move || {

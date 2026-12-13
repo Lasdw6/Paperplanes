@@ -129,6 +129,13 @@ impl NetworkPool {
         self.state.slots().free.push(slot);
     }
 
+    pub(in crate::firecracker) fn reserve_survivor(&self, slot: u16) {
+        self.state
+            .slots()
+            .free
+            .retain(|candidate| *candidate != slot);
+    }
+
     pub(in crate::firecracker) fn prepared_networks(&self) -> Vec<crate::NetworkIdentity> {
         self.state
             .slots()

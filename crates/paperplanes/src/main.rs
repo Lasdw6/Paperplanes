@@ -4,7 +4,7 @@ mod state_mount;
 
 use clap::{Parser, Subcommand};
 use pp_profile::Profile;
-use pp_server::{NodeClient, RuntimeToken, server_router};
+use pp_server::{NodeClient, RuntimeToken, server_router_with_upgrade_gate};
 use pp_store::Store;
 use std::{
     error::Error,
@@ -182,6 +182,10 @@ async fn main() -> Result<(), Box<dyn Error>> {
             max_sandboxes,
             fake,
         } => {
+            let upgrade_gate = database.with_file_name(".paperplanes-upgrade");
+            if hosted_config.is_some() && upgrade_gate.try_exists()? {
+                return Err(io::Error::other("hosted runtime upgrades require a drain").into());
+            }
             let token = RuntimeToken::from_hash_file(&fs::read_to_string(token_file)?)?;
             let profiles = match profiles_dir {
                 Some(dir) => load_profiles(&dir)?,
@@ -225,7 +229,14 @@ async fn main() -> Result<(), Box<dyn Error>> {
                     .await?;
                 } else {
                     let router_started = Instant::now();
-                    let router = server_router(store, token, &profiles, node, max_sandboxes)?;
+                    let router = server_router_with_upgrade_gate(
+                        store,
+                        token,
+                        &profiles,
+                        node,
+                        max_sandboxes,
+                        upgrade_gate,
+                    )?;
                     tracing::info!(target: "pp_startup", address = %listener.local_addr()?, elapsed_ms = router_started.elapsed().as_millis() as u64, "Paperplanes API ready");
                     pp_server::serve_api(listener, router, shutdown()).await?;
                 }
@@ -342,11 +353,15 @@ async fn main() -> Result<(), Box<dyn Error>> {
             println!("{}", serde_json::to_string_pretty(&result)?);
         }
         Command::Version => {
+            #[cfg(target_os = "linux")]
+            let node_protocol = "v2-reattach-2";
+            #[cfg(not(target_os = "linux"))]
+            let node_protocol = pp_api::NODE_PROTOCOL_VERSION;
             println!(
                 "paperplanes {} (runtime API {}, node protocol {})",
                 env!("CARGO_PKG_VERSION"),
                 pp_api::API_VERSION,
-                pp_api::NODE_PROTOCOL_VERSION
+                node_protocol
             );
         }
     }

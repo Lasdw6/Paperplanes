@@ -274,14 +274,13 @@ pub(super) fn recover_retained(
     let boot_ms = leases::boot_millis()?;
     for entry in fs::read_dir(instances)? {
         let path = entry?.path();
-        if path
+        let Some(_id) = path
             .file_name()
             .and_then(|id| id.to_str())
             .and_then(|id| Uuid::parse_str(id).ok())
-            .is_none()
-        {
+        else {
             continue;
-        }
+        };
         match read_json::<RetainedDisk>(&path.join(MARKER)) {
             Ok(mut record) => {
                 if !record.expired
@@ -299,7 +298,6 @@ pub(super) fn recover_retained(
             Err(error) => return Err(error),
         }
     }
-    let mut total = 0;
     for entry in fs::read_dir(retained)? {
         let path = entry?.path();
         let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
@@ -317,6 +315,11 @@ pub(super) fn recover_retained(
             finish_delete(&dir.with_extension("deleting"), &path, retained)?;
         }
     }
+    disk_usage(retained)
+}
+
+pub(super) fn disk_usage(retained: &Path) -> io::Result<u64> {
+    let mut total = 0;
     for entry in fs::read_dir(retained)? {
         let path = entry?.path();
         if path

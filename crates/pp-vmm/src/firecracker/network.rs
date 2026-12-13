@@ -99,6 +99,43 @@ impl HostNetwork {
         nft(&mut self.command("nft"), rules)
     }
 
+    pub(super) fn verify_survivor_networks(&self, networks: &[&Network]) -> io::Result<()> {
+        let table = output(
+            self.command("nft")
+                .args(["-j", "list", "table", "inet", HOST_TABLE]),
+        )?;
+        let table: serde_json::Value = serde_json::from_slice(&table).map_err(io::Error::other)?;
+        verify_host_firewall(&table, networks)?;
+        let devices: BTreeSet<_> = networks
+            .iter()
+            .map(|network| network.host_dev.clone())
+            .collect();
+        let namespaces: BTreeSet<_> = networks
+            .iter()
+            .map(|network| network.namespace.clone())
+            .collect();
+        if managed_names(Path::new("/sys/class/net"), runtime_device)? != devices
+            || managed_names(Path::new("/run/netns"), |name| runtime_name(name, "pp-"))?
+                != namespaces
+        {
+            return Err(io::Error::other(
+                "live-upgrade network inventory does not match the host",
+            ));
+        }
+        for network in networks {
+            self.ip(&[
+                "-n",
+                &network.namespace,
+                "link",
+                "show",
+                "dev",
+                network.tap(),
+            ])?;
+            network.ns(self, &["nft", "list", "table", "inet", "paperplanes"])?;
+        }
+        Ok(())
+    }
+
     pub(super) fn install(&self) -> io::Result<()> {
         // External replies arrive addressed to the host's NAT IP. Reject
         // direct transit traffic before it can recreate a freed slot's tuples.
@@ -151,9 +188,7 @@ table inet {HOST_TABLE} {{
         for entry in fs::read_dir("/sys/class/net")? {
             let name = entry?.file_name();
             if let Some(name) = name.to_str()
-                && let Some(suffix) = name.strip_prefix("ppv")
-                && suffix.len() == 11
-                && suffix.bytes().all(|byte| byte.is_ascii_hexdigit())
+                && runtime_device(name)
             {
                 self.ip(&["link", "del", name])?;
             }
@@ -488,6 +523,52 @@ fn namespace_ip(slot: u16) -> Ipv4Addr {
 
 fn default_tap() -> String {
     TAP.into()
+}
+
+fn runtime_device(name: &str) -> bool {
+    name.strip_prefix("ppv").is_some_and(|suffix| {
+        suffix.len() == 11 && suffix.bytes().all(|byte| byte.is_ascii_hexdigit())
+    })
+}
+
+fn managed_names(directory: &Path, matches: impl Fn(&str) -> bool) -> io::Result<BTreeSet<String>> {
+    let mut names = BTreeSet::new();
+    for entry in fs::read_dir(directory)? {
+        let name = entry?.file_name();
+        if let Some(name) = name.to_str().filter(|name| matches(name)) {
+            names.insert(name.to_owned());
+        }
+    }
+    Ok(names)
+}
+
+fn verify_host_firewall(table: &serde_json::Value, networks: &[&Network]) -> io::Result<()> {
+    let invalid =
+        || io::Error::other("live-upgrade shared host firewall does not match survivor networks");
+    let items = table["nftables"].as_array().ok_or_else(invalid)?;
+    for chain in ["prerouting", "output", "input", "forward", "nat"] {
+        if !items.iter().any(|item| item["chain"]["name"] == chain) {
+            return Err(invalid());
+        }
+    }
+    for (name, mut expected) in [
+        ("sandbox_devices", networks.iter().map(|network| serde_json::json!(network.host_dev)).collect::<Vec<_>>()),
+        ("sandbox_links", networks.iter().map(|network| {
+            serde_json::json!({"concat": [network.host_dev, network.namespace_ip]})
+        }).collect()),
+    ] {
+        let mut actual = items.iter()
+            .find(|item| item["set"]["name"] == name)
+            .and_then(|item| item["set"]["elem"].as_array())
+            .ok_or_else(invalid)?
+            .iter().map(ToString::to_string).collect::<Vec<_>>();
+        actual.sort_unstable();
+        expected.sort_unstable_by_key(ToString::to_string);
+        if !actual.into_iter().eq(expected.iter().map(ToString::to_string)) {
+            return Err(invalid());
+        }
+    }
+    Ok(())
 }
 
 fn runtime_name(name: &str, prefix: &str) -> bool {
