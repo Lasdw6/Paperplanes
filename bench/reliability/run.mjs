@@ -9,7 +9,7 @@ import { isDeepStrictEqual, parseArgs, promisify } from 'node:util';
 import { PaperplanesHttpClient } from '../../clients/node/index.js';
 import { workloads } from '../density/workloads.mjs';
 import { platformReturnTimeoutMs, readHostState, rebootInterruption, rebootTiming } from './interruptions.mjs';
-import { attemptFault, checkCredits, createOutcome, execOutcome, exposure, freshContinuity, killVmmTargets, leftovers, offlineSli, recoveryAfter, recoveryProbeRole, releaseGate, scenarios, simultaneousRoleExposure, SoakCounters, storageAdmissions, summarizeProbes, untrackedResources } from './results.mjs';
+import { attemptFault, checkCredits, createOutcome, execOutcome, exposure, faultSandboxes, freshContinuity, killVmmTargets, leftovers, offlineSli, recoveryAfter, recoveryProbeRole, releaseGate, scenarios, simultaneousRoleExposure, SoakCounters, storageAdmissions, summarizeProbes, untrackedResources } from './results.mjs';
 
 const { values: options } = parseArgs({ options: {
   density: { type: 'string' }, fraction: { type: 'string', default: '0.8' },
@@ -70,6 +70,7 @@ let stopped = false;
 let activeFault;
 let retiringProbe;
 let pendingProbeKey;
+const acknowledgedProbes = new Set();
 let started;
 let deadline;
 let lastHost;
@@ -397,7 +398,7 @@ async function destroy(vm) {
   vm.deleteStarted ??= at;
   const response = await request('DELETE', '/' + vm.id);
   const ok = [204, 404].includes(response.status);
-  vm.deleting = false;
+  if (ok) vm.deleting = false;
   if (ok) {
     vm.end ??= at;
     live.delete(vm.id);
@@ -478,6 +479,10 @@ async function lane(roles, duration, index) {
   let retiring;
   while (active()) {
     if (retiring) {
+      if (preserveForFault(retiring)) {
+        await until(performance.now() + sampleMs);
+        continue;
+      }
       if (!retiring.death && !await destroy(retiring)) {
         await until(performance.now() + 2000);
         continue;
@@ -504,16 +509,25 @@ async function lane(roles, duration, index) {
   }
 }
 
+function recordProbeCleanup(at, started_ms, vm, outcome) {
+  record({ operation: 'recovery-probe', role: recoveryProbeRole, id: vm.id, started_ms,
+    phase: 'probe-cleanup', outcome, duration_ms: performance.now() - at }, at);
+}
+
 async function recoveryProbe() {
   const at = performance.now();
   const started_ms = Date.now();
   if (retiringProbe) {
-    if (await destroy(retiringProbe)) {
+    if (acknowledgedProbes.has(retiringProbe.id)) {
       retiringProbe = undefined;
-    } else {
-      record({ operation: 'recovery-probe', role: recoveryProbeRole, id: retiringProbe.id, started_ms,
-        phase: 'probe-cleanup', outcome: 'failed', duration_ms: performance.now() - at }, at);
+      return;
     }
+    if (await destroy(retiringProbe)) {
+      acknowledgedProbes.add(retiringProbe.id);
+      record({ operation: 'recovery-probe', role: recoveryProbeRole, id: retiringProbe.id, started_ms,
+        outcome: 'ok', duration_ms: performance.now() - at }, at);
+      retiringProbe = undefined;
+    } else recordProbeCleanup(at, started_ms, retiringProbe, 'failed');
     return;
   }
   const retry = pendingProbeKey !== undefined;
@@ -521,16 +535,39 @@ async function recoveryProbe() {
   const { vm, outcome, ambiguous } = await create(recoveryProbeRole, key, retry);
   // Resolve a potentially committed create with its original key before using the slot again.
   pendingProbeKey = ambiguous ? key : undefined;
-  if (vm) retiringProbe = vm;
-  // Failed retries still show that the API is unavailable. Only round trips
-  // that start with a new create count as fresh recovery.
-  if (!retry || outcome === 'failed') {
-    const result = vm ? (await seed(vm) ? 'ok' : 'failed') : outcome;
-    record({ operation: 'recovery-probe', role: recoveryProbeRole, id: vm?.id, started_ms, outcome: result,
-      retry: retry || undefined,
-      duration_ms: performance.now() - at }, at);
+  if (!vm) {
+    if (!retry || outcome === 'failed') {
+      record({ operation: 'recovery-probe', role: recoveryProbeRole, started_ms, outcome,
+        retry: retry || undefined, duration_ms: performance.now() - at }, at);
+    }
+    return;
   }
-  if (vm && !terminalInterruption && await destroy(vm)) retiringProbe = undefined;
+  if (acknowledgedProbes.has(vm.id)) {
+    pendingProbeKey = undefined;
+    return;
+  }
+  retiringProbe = vm;
+  const seeded = await seed(vm);
+  if (!seeded) {
+    if (!retry || outcome === 'failed') {
+      record({ operation: 'recovery-probe', role: recoveryProbeRole, id: vm.id, started_ms, outcome: 'failed',
+        retry: retry || undefined, duration_ms: performance.now() - at }, at);
+    }
+    if (!terminalInterruption && !await destroy(vm)) recordProbeCleanup(at, started_ms, vm, 'failed');
+    else if (!terminalInterruption) {
+      acknowledgedProbes.add(vm.id);
+      retiringProbe = undefined;
+    }
+    return;
+  }
+  if (!terminalInterruption && await destroy(vm)) {
+    acknowledgedProbes.add(vm.id);
+    if (!retry || outcome === 'failed') {
+      record({ operation: 'recovery-probe', role: recoveryProbeRole, id: vm.id, started_ms, outcome: 'ok',
+        retry: retry || undefined, duration_ms: performance.now() - at }, at);
+    }
+    retiringProbe = undefined;
+  } else if (!terminalInterruption) recordProbeCleanup(at, started_ms, vm, 'failed');
 }
 
 async function runFaultProbes(signal, shouldProbe) {
@@ -640,9 +677,7 @@ async function guestOom(candidate) {
 
 async function faultRun(scheduled) {
   const { name, hold, hook, spec } = scheduled;
-  const currentCandidates = () => [...live.values()].filter((vm) => vm.role !== recoveryProbeRole && vm.durable &&
-    (name !== 'crash-host' || (vm.role !== 'ci' && vm.instance)) &&
-    (name !== 'kill-vmm' || (!vm.deleting && !vm.death)));
+  const currentCandidates = () => faultSandboxes(live, name);
   let candidate = currentCandidates();
   let victims = [];
   if (name === 'kill-vmm') {

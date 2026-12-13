@@ -1,7 +1,17 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { attemptFault, checkCredits, createOutcome, execOutcome, exposure, freshContinuity, killVmmTargets, leftovers, offlineSli, recoveryAfter, recoveryProbeRole, releaseGate, simultaneousRoleExposure, SliCounters, SoakCounters, storageAdmissions } from './results.mjs';
+import { attemptFault, checkCredits, createOutcome, execOutcome, exposure, faultSandboxes, freshContinuity, killVmmTargets, leftovers, offlineSli, recoveryAfter, recoveryProbeRole, releaseGate, retiringSandbox, simultaneousRoleExposure, SliCounters, SoakCounters, storageAdmissions } from './results.mjs';
 import { rebootInterruption } from './interruptions.mjs';
+
+test('retiring sandboxes stay out of fault injection cohorts', () => {
+  const agent = { id: 'agent', role: 'agent', durable: true };
+  const parked = { id: 'parked', role: 'parked', durable: true };
+  const retiring = { id: 'ci', role: 'ci', durable: true, deleteStarted: 1 };
+  assert.equal(retiringSandbox(retiring), true);
+  assert.deepEqual(faultSandboxes(new Map(Object.entries({ agent, parked, ci: retiring })), 'kill-vmm'),
+    [agent, parked]);
+  assert.deepEqual(killVmmTargets(faultSandboxes(new Map([['agent', agent], ['ci', retiring]]), 'kill-vmm')), []);
+});
 
 test('VMM victims leave an independent durable sentinel at two lanes', () => {
   const ci = { id: 'ci', role: 'ci' };
@@ -124,13 +134,15 @@ test('offline continuity counts only pre-existing sentinels and verifies each he
 });
 
 test('recovery needs three completed probes after restoration and after the last failure', () => {
-  const probe = (start, outcome) => ({
-    operation: 'recovery-probe', started_ms: start, time_ms: start + 1, outcome,
+  const probe = (start, outcome, id = String(start)) => ({
+    operation: 'recovery-probe', started_ms: start, time_ms: start + 1, outcome, id,
   });
   const initial = [probe(1, 'ok'), probe(2, 'ok'), probe(3, 'ok'), probe(4, 'failed'), probe(5, 'ok'), probe(6, 'ok')];
   assert.deepEqual(recoveryAfter(initial, 3), { status: 'did-not-recover', round_trip_ms: null });
   const recovered = [...initial, probe(7, 'ok')];
   assert.deepEqual(recoveryAfter(recovered, 3), { status: 'recovered', round_trip_ms: 5 });
+  assert.equal(recoveryAfter([probe(1, 'ok', 'dup'), probe(2, 'ok', 'dup'), probe(3, 'ok', 'dup')], 0).status,
+    'unobserved');
   assert.equal(recoveryAfter(recovered, 3, { eligibleFrom: 6 }).status, 'unobserved');
   assert.equal(recoveryAfter(recovered, 3, { until: 7 }).status, 'did-not-recover');
   assert.equal(recoveryAfter(initial, 3, { budgetObserved: false }).status, 'unobserved');
@@ -154,6 +166,9 @@ test('partition continuity needs its own completed round trip and records zero c
   assert.equal(freshContinuity([heartbeat, create]).ok, false);
   assert.equal(freshContinuity([heartbeat, create, roundTrip]).ok, true);
   assert.equal(freshContinuity([heartbeat, create, roundTrip, capacity]).ok, false);
+  const blocked = [{ operation: 'exec', outcome: 'ok', role: 'agent' }, create, roundTrip,
+    { operation: 'recovery-probe', outcome: 'failed', phase: 'probe-cleanup', role: recoveryProbeRole }];
+  assert.equal(freshContinuity(blocked).ok, false);
 });
 
 test('dedicated probe creates, execs and deletes leave workload SLIs unchanged', () => {
