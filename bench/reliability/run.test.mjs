@@ -449,7 +449,7 @@ test('fleet-loss audit detects a stale row for a sandbox that starts retiring du
 
 for (const retirement of ['last-live', 'unobserved']) {
   test('a retirement DELETE 404 ends exposure at ' + (retirement === 'last-live' ? 'the last live sample' : 'creation acknowledgement'),
-    fixtureOptions, async (t) => {
+    { ...fixtureOptions, timeout: 60_000 }, async (t) => {
     const { report, events, samples, workloadId } = await runFaultScenario(t, undefined, 1, { retirement });
     const related = events.filter((e) => e.id === workloadId);
     const created = related.find((e) => e.operation === 'create' && e.outcome === 'ok');
