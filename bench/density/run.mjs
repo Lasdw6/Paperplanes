@@ -718,7 +718,7 @@ async function main() {
     save();
     const verdict = (count, confirmPass) => count === 1 ? true : confirmedOutcome(count, report.steps, async (n) => {
       const attempt = report.steps.filter((step) => step.count === n).length + 1;
-      const rounds = measureLatency ? Math.ceil(latencySamples / n) : 1;
+      const rounds = measureLatency ? Math.max(2, Math.ceil(latencySamples / n)) : 1;
       await measure(n, `density-${n}-attempt-${attempt}`, true, report.steps, rounds);
     }, confirmPass);
     let pass = 1;
