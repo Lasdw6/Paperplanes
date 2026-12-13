@@ -1,7 +1,34 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { attemptFault, checkCredits, createOutcome, execOutcome, exposure, freshContinuity, leftovers, offlineSli, recoveryAfter, recoveryProbeRole, releaseGate, simultaneousRoleExposure, SliCounters, SoakCounters, storageAdmissions } from './results.mjs';
+import { attemptFault, checkCredits, createOutcome, execOutcome, exposure, faultSandboxes, finishSandboxDelete, freshContinuity as replayContinuity, killVmmTargets, leftovers, observeSandboxSample, offlineSli, recoveryAfter as replayRecovery, recoveryProbeRole, releaseGate, replacementGeneration, requiredFaultChecks, retiringSandbox, scenarios, scoreFault, simultaneousRoleExposure, SliCounters, SoakCounters, storageAdmissions, verifiedExec, verifyGuestLiveness, verifySandboxLive } from './results.mjs';
+const successfulExec = { phase: 'test', status: 200, exit_code: 0 };
+const marker = { marker_expected_sha256: 'a'.repeat(64), marker_observed_sha256: 'a'.repeat(64) };
+const recoveryAfter = (events, origin, options) => replayRecovery(events, origin, { format: 2, ...options });
+const freshContinuity = (events) => replayContinuity(events, 2);
+
 import { rebootInterruption } from './interruptions.mjs';
+
+test('retiring sandboxes stay out of fault injection cohorts', () => {
+  const agent = { id: 'agent', role: 'agent', durable: true };
+  const parked = { id: 'parked', role: 'parked', durable: true };
+  const retiring = { id: 'ci', role: 'ci', durable: true, deleteStarted: 1 };
+  assert.equal(retiringSandbox(retiring), true);
+  assert.equal(retiringSandbox({ durable: true, deleting: true }), false);
+  assert.deepEqual(faultSandboxes(new Map(Object.entries({ agent, parked, ci: retiring })), 'kill-vmm'),
+    [agent, parked]);
+  assert.deepEqual(killVmmTargets(faultSandboxes(new Map([['agent', agent], ['ci', retiring]]), 'kill-vmm')), []);
+});
+
+test('VMM victims leave an independent durable sentinel at two lanes', () => {
+  const ci = { id: 'ci', role: 'ci' };
+  const agent = { id: 'agent', role: 'agent' };
+  const parked = { id: 'parked', role: 'parked' };
+  assert.deepEqual(killVmmTargets([agent, ci]), [ci]);
+  assert.deepEqual(killVmmTargets([ci, parked]), [ci]);
+  assert.deepEqual(killVmmTargets([agent, parked, ci]), [agent, parked, ci]);
+  assert.deepEqual(killVmmTargets([agent]), []);
+  assert.deepEqual(killVmmTargets([ci]), []);
+});
 
 test('simultaneous role coverage requires real overlapping steady sandbox lifetimes', () => {
   const roles = [
@@ -68,7 +95,7 @@ test('rates keep zero denominators missing and tails use nearest rank', () => {
     operation: 'create', outcome: 'ok', duration_ms: i + 1,
   }));
   rows.push({ operation: 'create', outcome: 'capacity' }, { operation: 'create', outcome: 'failed' },
-    { operation: 'exec', outcome: 'timeout' }, { operation: 'exec', outcome: 'failed' });
+    { operation: 'exec', outcome: 'timeout', phase: 'customer-timeout', status: 200, exit_code: 124 }, { operation: 'exec', outcome: 'failed' });
   rows.push({ operation: 'survival', outcome: 'death' }, { operation: 'survival', outcome: 'death' },
     { operation: 'survival', outcome: 'retired' });
   for (const row of rows) counters.add(row);
@@ -88,7 +115,8 @@ test('latency, transfer, delete, and planned loss keep their own denominators', 
     ['exec', 'ok', 20], ['exec', 'timeout', 100], ['exec', 'failed', 200],
     ['upload', 'ok'], ['download', 'failed'], ['delete', 'ok'], ['delete', 'absent'],
     ['survival', 'planned-loss'],
-  ]) counters.add({ operation, outcome, duration_ms });
+  ]) counters.add({ operation, outcome, duration_ms,
+    ...(outcome === 'timeout' ? { phase: 'customer-timeout', status: 200, exit_code: 124 } : successfulExec) });
   const result = counters.summarize(3_600_000);
   assert.equal(result.exec.success_rate, 2 / 3);
   assert.deepEqual(result.exec.latency_ms, { n: 2, p50: 20, p95: 100, p99: 100, p999: 100 });
@@ -101,48 +129,391 @@ test('latency, transfer, delete, and planned loss keep their own denominators', 
 
 test('offline continuity counts only pre-existing sentinels and verifies each heartbeat', () => {
   const result = offlineSli([
-    { id: 'first', operation: 'exec', phase: 'heartbeat', outcome: 'ok' },
-    { id: 'first', operation: 'exec', phase: 'customer-timeout', outcome: 'timeout' },
+    { id: 'first', operation: 'exec', ...successfulExec, phase: 'heartbeat', outcome: 'ok', ...marker },
+    { id: 'first', operation: 'exec', phase: 'customer-timeout', outcome: 'timeout', status: 200, exit_code: 124 },
     { id: 'second', operation: 'download', outcome: 'failed' },
-    { id: 'new', operation: 'exec', phase: 'heartbeat', outcome: 'ok' },
-  ], new Set(['first', 'second']));
+    { id: 'new', operation: 'exec', ...successfulExec, phase: 'heartbeat', outcome: 'ok', ...marker },
+  ], new Set(['first', 'second']), 2);
   assert.deepEqual(result, { attempts: 3, success: 2, failed: 1, success_rate: 2 / 3,
     sentinels: 2, verified_sentinels: 1 });
   assert.equal(attemptFault({ operation: 'download', elapsed_ms: 5, duration_ms: 10 },
     [{ index: 7, elapsed_start_ms: 10, elapsed_end_ms: 30 }]), 7);
 });
 
-test('recovery needs three completed probes after restoration and after the last failure', () => {
-  const probe = (start, outcome) => ({
-    operation: 'recovery-probe', started_ms: start, time_ms: start + 1, outcome,
+function probe(start, outcome = 'ok', id = String(start)) {
+  const identity = { role: recoveryProbeRole, id, attempt_id: 'attempt-' + start };
+  return [
+    { ...identity, operation: 'create', outcome: 'ok', status: 201, state: 'running', started_ms: start, time_ms: start + 1 },
+    { ...identity, operation: 'exec', phase: 'fsync-marker', outcome: 'ok', status: 200, exit_code: 0, ...marker, started_ms: start + 1, time_ms: start + 2 },
+    { ...identity, operation: 'recovery-probe', started_ms: start, time_ms: start + 2, outcome },
+  ];
+}
+
+test('current-format replay rejects an ok marker with missing or mismatched digests', () => {
+  const current = (start, observed = 'a'.repeat(64)) => {
+    const [create, exec, trip] = probe(start).map((row) => ({ ...row, evidence_format: 2 }));
+    return [create, { ...exec, marker_expected_sha256: 'a'.repeat(64), marker_observed_sha256: observed }, trip];
+  };
+  const prefix = [...current(10), ...current(20)];
+  assert.equal(recoveryAfter([...prefix, ...current(30)], 0).status, 'recovered');
+  assert.equal(replayRecovery([...prefix, ...current(30)], 0).status, 'unobserved');
+  const unsupported = [...probe(10), ...probe(20), ...probe(30)].map(({ marker_expected_sha256, marker_observed_sha256, ...row }) => row);
+  assert.equal(recoveryAfter(unsupported, 0).status, 'unobserved');
+  assert.equal(replayContinuity(unsupported).ok, false);
+  const sentinel = { id: 'agent', operation: 'exec', ...successfulExec, phase: 'heartbeat', outcome: 'ok' };
+  const sentinels = new Set([sentinel.id]);
+  assert.equal(offlineSli([{ ...sentinel, ...marker }], sentinels, 2).verified_sentinels, 1);
+  assert.equal(offlineSli([{ ...sentinel, ...marker }], sentinels).verified_sentinels, 0);
+  assert.equal(offlineSli([{ ...sentinel, ...marker, marker_observed_sha256: 'f'.repeat(64) }], sentinels, 2).verified_sentinels, 0);
+  for (const observed of ['b'.repeat(64), 'malformed', null]) {
+    assert.equal(recoveryAfter([...prefix, ...current(30, observed)], 0).status, 'unobserved');
+    assert.equal(freshContinuity(current(30, observed)).ok, false);
+  }
+});
+
+test('ready replacement evidence comes from the latest ordered sample, never the old PID', () => {
+  const sample = (requested, pid, ready) => ({ requested, services: { 'paperplanes-node': { pid, ready } } });
+  const old = sample(1, 101, true);
+  const starting = sample(2, 102, false);
+  const ready = sample(3, 102, true);
+  assert.equal(replacementGeneration([old], 'paperplanes-node', 101, 2), undefined);
+  assert.equal(replacementGeneration([starting, old], 'paperplanes-node', 101, 2), undefined);
+  assert.equal(replacementGeneration([ready, old, starting], 'paperplanes-node', 101, 2), ready);
+  assert.equal(replacementGeneration([ready], 'paperplanes-node', 102, 2), undefined);
+  assert.equal(replacementGeneration([ready], 'paperplanes-node', 101, 4), undefined);
+});
+
+test('a 404 preserves an already-confirmed loss and never rewinds live exposure', () => {
+  const vm = { born: 100 };
+  verifyGuestLiveness(vm, execOutcome(200, { exit_code: 124 }, true), 3100);
+  observeSandboxSample(vm, 2100, true);
+  finishSandboxDelete(vm, 404, 4000);
+  assert.equal(vm.end, 3100);
+  const lost = { born: 100, lastLiveAt: 3100, end: 4500 };
+  finishSandboxDelete(lost, 404, 5000);
+  assert.equal(lost.end, 4500);
+});
+
+function passingFault(name) {
+  const spec = scenarios[name];
+  const events = [10, 20, 30].flatMap((start) => probe(start).map((row) => ({
+    ...row, elapsed_ms: row.started_ms, duration_ms: row.time_ms - row.started_ms,
+  })));
+  const heartbeat = { id: 'sentinel', role: 'agent', operation: 'exec', ...successfulExec, phase: 'heartbeat',
+    outcome: 'ok', ...marker, started_ms: 5, time_ms: 6 };
+  const mount = { uuid: 'state', fstype: 'ext4', writable: true };
+  const blocked = { operation: 'create', started_ms: 5, time_ms: 6, outcome: 'failed',
+    status: 503, error: { code: 'storage_unavailable' } };
+  const diskCapacity = { ...blocked, outcome: 'capacity', status: 409,
+    error: { code: 'capacity_exceeded', details: { scope: 'host', resource: 'disk' } } };
+  const spotCapacity = { ...diskCapacity, error: { details: { resource: 'spot interruption' } } };
+  const evidence = { 'SQLite quick_check': ['ok'], 'launch disk credit balance': { ok: true },
+    'surviving sentinels preserved': [heartbeat.id], 'pre-fault sandbox VMMs gone': [{ sandbox_id: 'prior', present: false }],
+    'warm pool repopulated': 'warm', 'same writable state filesystem recovered': { before: mount, after: mount },
+    'existing guest service or verified state-mount outage': { guest_exec: heartbeat },
+    'offline disk integrity before node cleanup': [{ id: 'prior', sha256: marker.marker_expected_sha256 }],
+    'runner lost transport during partition': [{ operation: 'runner-transport', started_ms: 4, time_ms: 5, error: 'closed' }],
+    'independent data-plane probe remained available': { expected_sha256: marker.marker_expected_sha256 },
+    'new creates receive the Spot drain reason': [spotCapacity], 'selected VMM gone': 'victim' };
+  return { name, status: 'pass', checks: requiredFaultChecks(name).map((name) => ({ name, passed: true, evidence: evidence[name] })),
+    injection: { applied: true, restored: true, active_from_ms: 1, active_to_ms: 50, victim: 'victim', instance_id: 'instance',
+      nearly_full: true, enospc: true, read_only: true, sqlite_io_error: true, response_status: 200, exit_code: 137,
+      oom_kill_delta: 1, heartbeat_ok: true, pressure_observed: true, host_oom_kill_delta: 0, observed_offset_ms: 120_000,
+      restored_offset_ms: 0, notice_observed: true, installed: true, stock_installer: true, before_version: '1', after_version: '2',
+      control_plane_disconnected: true, control_plane_reconnected: true, active_sandboxes: [{ id: heartbeat.id, state: 'running' }],
+      independent_probe: { status: 200, exit_code: 0, started_ms: 5, finished_ms: 6, sha256: marker.marker_expected_sha256 },
+      disks: [{ id: 'prior', fsck_ok: true, before_runtime_start: true, sha256: marker.marker_expected_sha256 }] },
+    fleet_before_injection: ['prior'], before: name === 'crash-host' ? ['prior'] : [heartbeat.id],
+    storage_admissions: [/full-sandboxes/.test(name) ? diskCapacity : blocked],
+    elapsed_start_ms: 1, leaks: [], resource_audit: { status: 'complete', leaks: [] },
+    recovery: recoveryAfter(events, 1, { until: 50, eligibleFrom: spec.service ? 2 : 1, includeProof: true }),
+    generation_before: { service: spec.service, pid: 2, unix_ms: 1, elapsed_ms: 0 },
+    generation: spec.service ? { service: spec.service, old_pid: 2, new_pid: 3, ready: true,
+      before_elapsed_ms: 0, after_elapsed_ms: 2, observed_elapsed_ms: 2, observed_unix_ms: 2 } : undefined,
+    sentinel_heartbeats: [heartbeat], interval_continuity: { sentinels: [heartbeat.id], events: [heartbeat, ...events] },
+    boot_transition: { old_boot_id: 'old', new_boot_id: 'new' },
+    vmm_targets: ['victim'], unexpected_deaths: [],
+  };
+}
+
+const evidenceFor = (fault, name) => fault.checks.find((row) => row.name === name).evidence;
+const omitCohort = (fault) => fault.fleet_before_injection.push('omitted');
+const noGeneration = (fault) => { fault.generation.new_pid = fault.generation.old_pid; };
+const noAdmission = (fault) => { fault.storage_admissions[0].outcome = 'ok'; };
+const scenarioPredicates = {
+  'kill-node': omitCohort,
+  'restart-node': omitCohort,
+  'kill-server': noGeneration,
+  'restart-server': noGeneration,
+  'kill-vmm': (fault) => fault.unexpected_deaths.push('neighbor'),
+  reboot: (fault) => { fault.boot_transition.new_boot_id = fault.boot_transition.old_boot_id; },
+  'crash-host': (fault) => { fault.injection.disks[0].fsck_ok = false; },
+  'full-sandboxes': noAdmission,
+  'near-full-sandboxes': noAdmission,
+  'full-state': (fault) => { fault.storage_admissions[0].status = 418; },
+  'sqlite-read-only': noAdmission,
+  'sqlite-fsync': noAdmission,
+  'pilot-loss': (fault) => { fault.injection.control_plane_disconnected = false; },
+  'restart-pilot': (fault) => { fault.injection.control_plane_reconnected = false; },
+  'host-memory-pressure': (fault) => { fault.injection.host_oom_kill_delta = 1; },
+  'guest-oom': (fault) => { fault.injection.exit_code = 0; },
+  'clock-skew': (fault) => { fault.injection.restored_offset_ms = 5000; },
+  'runner-loss': (fault) => { fault.injection.independent_probe.sha256 = 'b'.repeat(64); },
+  'spot-notice': (fault) => { fault.injection.notice_observed = false; },
+  upgrade: (fault) => { fault.injection.after_version = fault.injection.before_version; },
+};
+
+for (const [name, contradict] of Object.entries(scenarioPredicates)) {
+  test(name + ' rejects contradictory raw scenario evidence', () => {
+    const fault = passingFault(name);
+    assert.equal(scoreFault(fault, 2), 'pass');
+    contradict(fault);
+    assert.notEqual(scoreFault(fault, 2), 'pass');
   });
-  const initial = [probe(1, 'ok'), probe(2, 'ok'), probe(3, 'ok'), probe(4, 'failed'), probe(5, 'ok'), probe(6, 'ok')];
+}
+
+test('reboot rejects a pre-fault sandbox omitted from the disappearance observations', () => {
+  const fault = passingFault('reboot');
+  omitCohort(fault);
+  assert.equal(scoreFault(fault, 2), 'incomplete');
+});
+
+test('crash rejects a pre-fault disk omitted from expected markers', () => {
+  const fault = passingFault('crash-host');
+  fault.before.push('omitted-disk');
+  assert.deepEqual(evidenceFor(fault, 'offline disk integrity before node cleanup').map((marker) => marker.id), ['prior']);
+  assert.equal(scoreFault(fault, 2), 'incomplete');
+});
+
+test('restart rejects three valid probes started before the replacement was observed', () => {
+  const fault = passingFault('restart-server');
+  for (const field of ['observed_elapsed_ms', 'observed_unix_ms']) {
+    const changed = { ...fault, generation: { ...fault.generation, [field]: 25 } };
+    assert.equal(scoreFault(changed, 2), 'incomplete', field);
+  }
+});
+
+test('upgrade requires evidence of active load', () => {
+  const fault = passingFault('upgrade');
+  fault.injection.active_sandboxes = [];
+  assert.equal(scoreFault(fault, 2), 'incomplete');
+});
+
+test('unobserved recovery leaves the fault incomplete rather than flagged', () => {
+  const fault = passingFault('kill-server');
+  fault.recovery = { status: 'unobserved', round_trip_ms: null };
+  fault.checks.find(({ name }) => name === 'three fresh create and exec round trips').passed = false;
+  assert.equal(scoreFault(fault, 2), 'incomplete');
+});
+
+test('sentinel verification requires an exec heartbeat with a recognized phase and successful response', () => {
+  const fault = passingFault('pilot-loss');
+  const [heartbeat] = fault.sentinel_heartbeats;
+  const sentinels = new Set([heartbeat.id]);
+  for (const fields of [{ status: 503 }, { exit_code: 124 }, { phase: undefined }, { operation: 'upload', status: 204 }]) {
+    const row = { ...heartbeat, ...fields };
+    assert.equal(verifiedExec(row, 2), false);
+    assert.equal(offlineSli([row], sentinels, 2).verified_sentinels, 0);
+    assert.equal(scoreFault({ ...fault, sentinel_heartbeats: [row] }, 2), 'incomplete');
+  }
+});
+
+const passingGateProof = {
+  revision: 'a'.repeat(40), format: 2, archived: true, helperSha256: 'b'.repeat(64), hooksVerified: true,
+  completed: true, runFailed: false, cloneStatus: 'pass', roleOverlapMs: 100, finalVerified: true, interrupted: false,
+};
+
+for (const name of Object.keys(scenarios)) {
+  test(name + ' requires positive evidence for every fault check', () => {
+    const fault = passingFault(name);
+    assert.equal(scoreFault(fault, 2), 'pass');
+    for (const check of fault.checks) {
+      assert.equal(scoreFault({ ...fault, checks: fault.checks.filter((row) => row !== check) }, 2), 'incomplete', check.name);
+    }
+    assert.equal(scoreFault({ ...fault, checks: [...fault.checks, { ...fault.checks[0], passed: false }] }, 2), 'fail');
+    assert.equal(scoreFault({ ...fault, recovery: { ...fault.recovery, proof: undefined } }, 2), 'incomplete');
+    assert.equal(scoreFault({ ...fault, resource_audit: undefined }, 2), 'incomplete');
+    assert.equal(scoreFault({ ...fault, injection: { ...fault.injection, applied: undefined } }, 2), 'incomplete');
+    if (scenarios[name].service) assert.equal(scoreFault({ ...fault, generation: undefined }, 2), 'incomplete');
+    if (scenarios[name].preserve) assert.equal(scoreFault({ ...fault, sentinel_heartbeats: [] }, 2), 'incomplete');
+    if (scenarios[name].held || scenarios[name].pilot || scenarios[name].available) {
+      assert.equal(scoreFault({ ...fault, interval_continuity: undefined }, 2), 'incomplete');
+    }
+  });
+}
+
+function passingRelease() {
+  const counters = new SliCounters();
+  for (let i = 0; i < 2000; i++) {
+    if (i < 1000) counters.add({ operation: 'create', outcome: 'ok', duration_ms: 2 });
+    counters.add({ operation: 'exec', ...successfulExec, outcome: 'ok', duration_ms: 2 });
+  }
+  for (const operation of ['upload', 'download', 'delete', 'pause', 'resume']) counters.add({
+    operation, outcome: 'ok', status: 200, state: operation === 'pause' ? 'paused' : 'running',
+  });
+  return { sli: counters.summarize(100 * 3600_000), faults: Object.keys(scenarios).map(passingFault), leaks: [],
+    duration: 24 * 3600_000, release: true, provenance: 'clean', proof: { ...passingGateProof } };
+}
+
+for (const [name, strip] of Object.entries({
+  'release eligibility': ({ proof }) => { delete proof.hooksVerified; },
+  'soak and workload coverage': ({ proof }) => { delete proof.roleOverlapMs; },
+  'create success and capacity': ({ sli }) => {
+    sli.create.attempts += 2;
+    sli.create.capacity = 2;
+    sli.create.capacity_rate = 2 / sli.create.attempts;
+  },
+  'create latency': ({ sli }) => { delete sli.create.latency_ms.p999; },
+  'exec and survival': ({ sli }) => {
+    sli.survival.unexpected_deaths = 1;
+    sli.survival.deaths_per_1000_hours = 1000 / sli.survival.sandbox_hours;
+  },
+  'transfers, delete and pause transitions': ({ sli }) => { delete sli.pause; },
+  'completion, clone-init and final checkpoint': ({ proof }) => { delete proof.finalVerified; },
+  'every fault': ({ faults }) => { for (const fault of faults) delete fault.resource_audit.status; },
+})) {
+  test('release PASS requires ' + name, () => {
+    const run = passingRelease();
+    const score = ({ sli, faults, leaks, duration, release, provenance, proof }) =>
+      releaseGate(sli, faults, leaks, duration, release, provenance, proof);
+    assert.equal(score(run).status, 'pass');
+    strip(run);
+    assert.notEqual(score(run).status, 'pass');
+  });
+}
+
+test('release PASS requires a verified evidence archive', () => {
+  const { sli, faults, leaks, duration, release, provenance, proof } = passingRelease();
+  assert.equal(releaseGate(sli, faults, leaks, duration, release, provenance, { ...proof, archived: false }).status, 'incomplete');
+});
+
+test('guest OOM requires an increase in the guest OOM-kill counter', () => {
+  const fault = passingFault('guest-oom');
+  fault.injection.oom_kill_delta = 0;
+  assert.equal(scoreFault(fault, 2), 'incomplete');
+});
+
+test('post-recovery workload failures count in the steady release gate', () => {
+  const counters = new SoakCounters();
+  const duration = 24 * 3600_000;
+  const window = { index: 1, elapsed_start_ms: 5000, sli_end_elapsed_ms: 6000, elapsed_end_ms: 36_000 };
+  const add = (event) => counters.add({ ...event, fault: attemptFault(event, [window]) }, duration, []);
+  for (let i = 0; i < 2000; i++) {
+    if (i < 1000) add({ operation: 'create', outcome: 'ok', elapsed_ms: i, duration_ms: 1 });
+    add({ operation: 'exec', ...successfulExec, outcome: 'ok', elapsed_ms: i, duration_ms: 1 });
+  }
+  for (const operation of ['upload', 'download', 'delete', 'pause', 'resume']) add({
+    operation, outcome: 'ok', elapsed_ms: 3000, status: 200, state: operation === 'pause' ? 'paused' : 'running',
+  });
+  const faults = Object.keys(scenarios).map(passingFault);
+  const gate = (provenance = 'clean') => releaseGate(counters.steady.summarize(100 * 3600_000), faults,
+    [], duration, true, provenance, passingGateProof);
+  assert.equal(gate().status, 'pass');
+  assert.equal(gate('dirty').status, 'incomplete');
+  assert.ok(gate('dirty').insufficient.includes('clean harness provenance'));
+  for (const elapsed_ms of [6100, 6200]) add({ operation: 'exec', outcome: 'failed', elapsed_ms, duration_ms: 1 });
+  add({ operation: 'survival', outcome: 'death', elapsed_ms: 6300 });
+  assert.equal(gate().status, 'flagged');
+  assert.deepEqual(gate().failed, ['exec success', 'sandbox survival']);
+});
+
+test('recovery needs three completed probes after restoration and after the last failure', () => {
+  const initial = [...probe(1), ...probe(2), ...probe(3), ...probe(4, 'failed'), ...probe(5), ...probe(6)];
   assert.deepEqual(recoveryAfter(initial, 3), { status: 'did-not-recover', round_trip_ms: null });
-  const recovered = [...initial, probe(7, 'ok')];
-  assert.deepEqual(recoveryAfter(recovered, 3), { status: 'recovered', round_trip_ms: 5 });
+  const recovered = [...initial, ...probe(7)];
+  assert.deepEqual(recoveryAfter(recovered, 3), { status: 'recovered', round_trip_ms: 6 });
+  assert.equal(recoveryAfter([...probe(1, 'ok', 'dup'), ...probe(2, 'ok', 'dup'), ...probe(3, 'ok', 'dup')], 0).status,
+    'unobserved');
   assert.equal(recoveryAfter(recovered, 3, { eligibleFrom: 6 }).status, 'unobserved');
   assert.equal(recoveryAfter(recovered, 3, { until: 7 }).status, 'did-not-recover');
   assert.equal(recoveryAfter(initial, 3, { budgetObserved: false }).status, 'unobserved');
 });
 
+test('cleanup retries and successes do not count toward the recovery streak', () => {
+  const events = [
+    ...probe(1, 'ok', 'a'), ...probe(2, 'ok', 'b'),
+    { operation: 'recovery-probe', phase: 'probe-cleanup', started_ms: 3, time_ms: 4, outcome: 'failed', id: 'c' },
+    { operation: 'recovery-probe', phase: 'probe-cleanup', started_ms: 5, time_ms: 6, outcome: 'ok', id: 'c' },
+  ];
+  assert.equal(recoveryAfter(events, 0).status, 'unobserved');
+  const recoveredAfterCleanupNoise = [
+    ...probe(1, 'ok', 'a'), ...probe(2, 'ok', 'b'), ...probe(3, 'ok', 'c'),
+    { operation: 'recovery-probe', phase: 'probe-cleanup', started_ms: 4, time_ms: 5, outcome: 'failed', id: 'd' },
+    { operation: 'recovery-probe', phase: 'probe-cleanup', started_ms: 6, time_ms: 7, outcome: 'ok', id: 'd' },
+  ];
+  assert.equal(recoveryAfter(recoveredAfterCleanupNoise, 0).status, 'recovered');
+});
+
+test('an unverified successful probe breaks the recovery streak', () => {
+  const gap = probe(30).at(-1);
+  const events = [...probe(10), ...probe(20), gap, ...probe(40)];
+  assert.equal(recoveryAfter(events, 0).status, 'unobserved');
+  assert.deepEqual(recoveryAfter([...events, ...probe(50), ...probe(60)], 0),
+    { status: 'recovered', round_trip_ms: 62 });
+});
+
 test('missing attempts, capacity rejection and an incomplete successful streak are unobserved', () => {
-  const result = (outcome, value) => ({ operation: 'recovery-probe', started_ms: value, time_ms: value + 1, outcome });
+  const capacity = (started_ms) => ({ operation: 'recovery-probe', started_ms, time_ms: started_ms + 2, outcome: 'capacity' });
   assert.deepEqual(recoveryAfter([], 1), { status: 'unobserved', round_trip_ms: null, reason: 'no eligible probes' });
-  assert.deepEqual(recoveryAfter([result('capacity', 1), result('capacity', 2)], 1),
+  assert.deepEqual(recoveryAfter([capacity(1), capacity(2)], 1),
     { status: 'unobserved', round_trip_ms: null, reason: 'capacity rejected every eligible probe' });
-  assert.equal(recoveryAfter([result('ok', 1), result('ok', 2)], 1).status, 'unobserved');
+  assert.equal(recoveryAfter([...probe(1), ...probe(2)], 1).status, 'unobserved');
+  assert.equal(recoveryAfter([
+    ...probe(1, 'ok', 'a'), ...probe(2, 'ok', 'b'),
+    { operation: 'recovery-probe', started_ms: 3, time_ms: 4, outcome: 'ok' },
+  ], 0).status, 'unobserved');
+});
+
+test('recovery and continuity require create and exec to finish in order within the probe', () => {
+  const [create, exec, trip] = probe(120);
+  const prior = [...probe(100), ...probe(110)];
+  assert.equal(recoveryAfter([...prior, create, exec, trip], 100).status, 'recovered');
+  assert.equal(freshContinuity([create, exec, trip]).ok, true);
+  for (const [name, supporting] of [
+    ['create began before restoration', [{ ...create, started_ms: 99 }, exec]],
+    ['create began after restoration but before this probe', [{ ...create, started_ms: 119 }, exec]],
+    ['exec began before this probe', [create, { ...exec, started_ms: 119 }]],
+    ['exec began before create completed', [create, { ...exec, started_ms: 120 }]],
+    ['create finished after probe completed', [{ ...create, time_ms: 123 }, exec]],
+    ['exec finished after probe completed', [create, { ...exec, time_ms: 123 }]],
+    ['exec belongs to a workload lane', [create, { ...exec, role: 'agent' }]],
+    ['create belongs to another attempt', [{ ...create, attempt_id: 'other' }, exec]],
+    ['exec belongs to another attempt', [create, { ...exec, attempt_id: 'other' }]],
+  ]) {
+    assert.equal(recoveryAfter([...prior, ...supporting, trip], 100).status, 'unobserved', name);
+    assert.equal(freshContinuity([...supporting, trip]).verified_round_trips, 0, name);
+  }
+  assert.equal(freshContinuity([create, exec, { ...trip, role: 'agent' }]).ok, false);
+});
+
+test('a live sample completing out of order preserves the most recent live observation', async () => {
+  const vm = { born: 0 };
+  const earlier = Promise.withResolvers();
+  const later = Promise.withResolvers();
+  const first = earlier.promise.then(() => observeSandboxSample(vm, 100, true));
+  const second = later.promise.then(() => observeSandboxSample(vm, 200, true));
+  later.resolve();
+  assert.equal(await second, true);
+  earlier.resolve();
+  assert.equal(await first, false);
+  assert.equal(vm.lastLiveAt, 200);
 });
 
 test('partition continuity needs its own completed round trip and records zero create attempts', () => {
   const heartbeat = { operation: 'exec', outcome: 'ok', role: 'agent' };
-  const create = { operation: 'create', outcome: 'ok', role: recoveryProbeRole };
-  const roundTrip = { operation: 'recovery-probe', outcome: 'ok', role: recoveryProbeRole };
-  const capacity = { ...create, outcome: 'capacity', error: { details: { scope: 'host' } } };
+  const round = probe(5, 'ok', 'probe');
+  const capacity = { operation: 'create', outcome: 'capacity', role: recoveryProbeRole,
+    error: { details: { scope: 'host' } } };
   assert.deepEqual(freshContinuity([heartbeat]), { ok: false, create_attempts: 0, capacity_rejections: 0,
     capacity_by_scope: {}, verified_round_trips: 0 });
-  assert.equal(freshContinuity([heartbeat, create]).ok, false);
-  assert.equal(freshContinuity([heartbeat, create, roundTrip]).ok, true);
-  assert.equal(freshContinuity([heartbeat, create, roundTrip, capacity]).ok, false);
+  assert.equal(freshContinuity([heartbeat, ...round]).ok, true);
+  assert.equal(freshContinuity([heartbeat, ...round, capacity]).ok, false);
+  assert.equal(freshContinuity([{
+    operation: 'recovery-probe', outcome: 'ok', phase: 'probe-cleanup', started_ms: 1, time_ms: 2, id: 'x',
+  }]).ok, false);
+  const blocked = [...round, { operation: 'recovery-probe', outcome: 'failed', phase: 'probe-cleanup',
+    role: recoveryProbeRole, started_ms: 8, time_ms: 9, id: 'probe' }];
+  assert.equal(freshContinuity(blocked).ok, false);
 });
 
 test('dedicated probe creates, execs and deletes leave workload SLIs unchanged', () => {
@@ -209,7 +580,7 @@ test('an in-flight create or exec interrupted by a fault belongs to the fault wi
 });
 
 test('full state can commit from allocated WAL pages or fail safely', () => {
-  const commit = { outcome: 'ok', status: 201 };
+  const commit = { outcome: 'ok', status: 201, state: 'running' };
   const rejected = { outcome: 'failed', status: 500 };
   assert.deepEqual(storageAdmissions('full-state', [commit, rejected]),
     { ok: true, attempts: 2, committed: 1, rejected: 1 });
@@ -218,8 +589,8 @@ test('full state can commit from allocated WAL pages or fail safely', () => {
 });
 
 test('sandbox disk faults need a typed disk rejection and zero admitted creates', () => {
-  const disk = { outcome: 'capacity', error: { details: { scope: 'host', resource: 'disk' } } };
-  const cpu = { outcome: 'capacity', error: { details: { scope: 'host', resource: 'vCPU' } } };
+  const disk = { outcome: 'capacity', status: 409, error: { code: 'capacity_exceeded', details: { scope: 'host', resource: 'disk' } } };
+  const cpu = { outcome: 'capacity', status: 409, error: { code: 'capacity_exceeded', details: { scope: 'host', resource: 'vCPU' } } };
   for (const scenario of ['near-full-sandboxes', 'full-sandboxes']) {
     assert.equal(storageAdmissions(scenario, [cpu]).ok, false);
     assert.equal(storageAdmissions(scenario, [disk, { outcome: 'ok' }]).ok, false);

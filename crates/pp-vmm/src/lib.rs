@@ -101,6 +101,20 @@ pub struct NodeDiagnostics {
     pub capacity: Option<CapacityDiagnostics>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub numa_nodes: Vec<NumaNodeDiagnostics>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network_ownership: Option<NetworkOwnership>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct NetworkOwnership {
+    pub active: Vec<NetworkIdentity>,
+    pub prepared: Vec<NetworkIdentity>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct NetworkIdentity {
+    pub namespace: String,
+    pub host_dev: String,
 }
 
 #[derive(Debug, Deserialize, Serialize)]

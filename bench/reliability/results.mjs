@@ -3,11 +3,11 @@ import { hostInterruptionFor } from './interruptions.mjs';
 export const recoveryProbeRole = 'recovery-probe';
 
 export const scenarios = {
-  'kill-node': { max_ms: 90_000, losesFleet: true },
-  'kill-server': { max_ms: 30_000, preserve: true },
+  'kill-node': { max_ms: 90_000, losesFleet: true, service: 'paperplanes-node' },
+  'kill-server': { max_ms: 30_000, preserve: true, service: 'paperplanes-server' },
   'kill-vmm': { max_ms: 60_000, preserve: true },
-  'restart-node': { max_ms: 90_000, losesFleet: true },
-  'restart-server': { max_ms: 30_000, preserve: true },
+  'restart-node': { max_ms: 90_000, losesFleet: true, service: 'paperplanes-node' },
+  'restart-server': { max_ms: 30_000, preserve: true, service: 'paperplanes-server' },
   reboot: { max_ms: 180_000, losesFleet: true },
   'crash-host': { max_ms: 180_000, losesFleet: true, hook: true },
   'full-sandboxes': { max_ms: 60_000, preserve: true, storage: true },
@@ -15,7 +15,7 @@ export const scenarios = {
   'sqlite-read-only': { max_ms: 60_000, preserve: true, storage: true },
   'sqlite-fsync': { max_ms: 60_000, preserve: true, storage: true, hook: true },
   'pilot-loss': { max_ms: 10_000, preserve: true, available: true },
-  'restart-pilot': { max_ms: 30_000, preserve: true, pilot: true },
+  'restart-pilot': { max_ms: 30_000, preserve: true, pilot: true, service: 'pilot' },
   'near-full-sandboxes': { max_ms: 60_000, preserve: true, storage: true },
   'host-memory-pressure': { max_ms: 60_000, preserve: true, held: true },
   'guest-oom': { max_ms: 30_000, preserve: true },
@@ -24,6 +24,57 @@ export const scenarios = {
   'spot-notice': { max_ms: 30_000, preserve: true, held: true, hook: true },
   upgrade: { max_ms: 180_000, hook: true },
 };
+
+export function retiringSandbox(vm) {
+  return Boolean(!vm.death && vm.deleteStarted !== undefined && !vm.end);
+}
+
+export function observeSandboxSample(vm, requested, present) {
+  if (requested < vm.born || requested <= vm.lastSampleAt || vm.end) return false;
+  vm.lastSampleAt = requested;
+  if (present) verifySandboxLive(vm, requested);
+  return true;
+}
+
+export function verifySandboxLive(vm, at) {
+  vm.lastLiveAt = Math.max(vm.lastLiveAt ?? vm.born, at);
+  if (vm.missing && at >= vm.missing.at) vm.missing = undefined;
+}
+
+export function verifyGuestLiveness(vm, outcome, at) {
+  if (outcome === 'ok' || outcome === 'timeout') verifySandboxLive(vm, at);
+}
+
+export function unexpectedNeighborDeaths(events, victim) {
+  return events.filter((event) => event.operation === 'survival' && event.outcome === 'death' && event.id !== victim)
+    .map((event) => event.id);
+}
+
+export function finishSandboxDelete(vm, status, requested) {
+  vm.end ??= status === 404 ? vm.lastLiveAt ?? vm.born : requested;
+}
+
+export function replacementGeneration(samples, service, oldPid, dispatch) {
+  if (!Number.isInteger(oldPid) || oldPid <= 0) return;
+  const current = samples.filter((sample) => sample.requested >= dispatch).reduce((latest, sample) =>
+    !latest || sample.requested > latest.requested ? sample : latest, undefined);
+  const replacement = current?.services[service];
+  if (replacement?.ready === true && Number.isInteger(replacement.pid) &&
+      replacement.pid > 0 && replacement.pid !== oldPid) return current;
+}
+
+export function faultSandboxes(live, faultName) {
+  return [...live.values()].filter((vm) => vm.role !== recoveryProbeRole && vm.durable && !retiringSandbox(vm) &&
+    (faultName !== 'crash-host' || vm.instance) &&
+    (faultName !== 'kill-vmm' || !vm.death));
+}
+
+export function killVmmTargets(candidates) {
+  const sentinels = candidates.filter((vm) => vm.role === 'agent' || vm.role === 'parked');
+  if (sentinels.length === 0) return [];
+  if (sentinels.length === 1) return candidates.filter((vm) => vm.role === 'ci');
+  return candidates;
+}
 
 export function createOutcome(status, data) {
   if (status === 409 && data?.error?.code === 'capacity_exceeded') return 'capacity';
@@ -37,7 +88,17 @@ export function execOutcome(status, data, expectedTimeout, customerDeadline = ex
 }
 
 const rate = (n, d) => d ? n / d : null;
-const measuredOperations = new Set(['create', 'exec', 'upload', 'download', 'delete', 'survival']);
+export const execPhases = new Set(['fsync-marker', 'heartbeat', 'fixture', 'install', 'test', 'cpu', 'customer-timeout']);
+
+export function verifiedExec(event, format) {
+  if (event.operation !== 'exec' || !execPhases.has(event.phase) || event.status !== 200) return false;
+  if (event.phase === 'customer-timeout') return event.outcome === 'timeout' && event.exit_code === 124;
+  if (event.outcome !== 'ok' || event.exit_code !== 0) return false;
+  return !['fsync-marker', 'heartbeat'].includes(event.phase) ||
+    (format === evidenceFormat && verifiedMarker(event));
+}
+
+const measuredOperations = new Set(['create', 'exec', 'upload', 'download', 'delete', 'pause', 'resume', 'survival']);
 
 export function latency(samples) {
   const times = [...samples].sort((a, b) => a - b);
@@ -50,42 +111,44 @@ function outcomes(attempts, success) {
   return { attempts, success, failed: attempts - success, success_rate: rate(success, attempts) };
 }
 
-export function offlineSli(events, sentinels) {
+export function offlineSli(events, sentinels, format) {
   const attempts = events.filter((event) => sentinels.has(event.id) &&
     ['exec', 'upload', 'download'].includes(event.operation));
-  const passing = new Set(attempts.filter((e) => e.phase === 'heartbeat' && e.outcome === 'ok').map((e) => e.id));
-  return { ...outcomes(attempts.length, attempts.filter((e) => ['ok', 'timeout'].includes(e.outcome)).length),
+  const verified = (event) => format === evidenceFormat &&
+    (event.operation === 'exec' ? verifiedExec(event, format) :
+      event.outcome === 'ok' && event.status === (event.operation === 'upload' ? 204 : 200));
+  const good = attempts.filter(verified);
+  const passing = new Set(good.filter((e) => e.operation === 'exec' && e.phase === 'heartbeat').map((e) => e.id));
+  return { ...outcomes(attempts.length, good.length),
     sentinels: sentinels.size, verified_sentinels: passing.size };
 }
 
 export function storageAdmissions(scenario, attempts, apiOffline = false) {
   // A full state volume can still reuse allocated SQLite/WAL pages.
-  const committed = attempts.filter((event) => event.outcome === 'ok').length;
+  const committed = attempts.filter((event) => event.outcome === 'ok' && event.status === 201 && event.state === 'running').length;
   const sqliteFault = scenario === 'sqlite-fsync' || scenario === 'sqlite-read-only';
-  const rejected = attempts.filter((event) => {
-    const gated = event.status === 503 && event.error?.code === 'storage_unavailable';
-    if (sqliteFault) return gated || (apiOffline && !event.status && event.outcome === 'failed');
-    return gated || event.status === 500 ||
-      (['full-sandboxes', 'near-full-sandboxes'].includes(scenario) && event.outcome === 'capacity');
-  }).length;
   const sandboxFault = scenario === 'near-full-sandboxes' || scenario === 'full-sandboxes';
-  const diskRejected = attempts.some((event) => event.outcome === 'capacity' &&
-    event.error?.details?.scope === 'host' && event.error.details.resource === 'disk');
-  const ok = sandboxFault
-    ? diskRejected && attempts.every((event) => event.outcome === 'capacity')
-    : sqliteFault
-    ? attempts.length > 0 && rejected === attempts.length
-    : scenario === 'full-state'
-    ? attempts.length > 0 && committed + rejected === attempts.length
-    : rejected > 0;
+  const capacity = (event) => event.outcome === 'capacity' && event.status === 409 && event.error?.code === 'capacity_exceeded';
+  const rejected = attempts.filter((event) => {
+    if (sandboxFault) return capacity(event);
+    if (event.outcome !== 'failed') return false;
+    const gated = event.status === 503 && event.error?.code === 'storage_unavailable';
+    return sqliteFault ? gated || (apiOffline && !event.status) : gated || event.status === 500;
+  }).length;
+  const diskRejected = attempts.some((event) => capacity(event) &&
+    event.error.details?.scope === 'host' && event.error.details.resource === 'disk');
+  const ok = sandboxFault ? diskRejected && rejected === attempts.length :
+    sqliteFault ? attempts.length > 0 && rejected === attempts.length :
+    scenario === 'full-state' ? attempts.length > 0 && committed + rejected === attempts.length :
+    rejected > 0;
   return { ok, attempts: attempts.length, committed, rejected };
 }
 
 export function attemptFault(event, windows) {
-  if (event.fault !== undefined || !measuredOperations.has(event.operation)) return event.fault;
   const end = event.elapsed_ms + (event.operation === 'survival' ? 0 : event.duration_ms ?? 0);
   return windows.find((fault) =>
-    end >= fault.elapsed_start_ms && event.elapsed_ms < (fault.elapsed_end_ms ?? Infinity))?.index;
+    end >= fault.elapsed_start_ms &&
+    event.elapsed_ms < (fault.sli_end_elapsed_ms ?? fault.elapsed_end_ms ?? Infinity))?.index;
 }
 
 export function exposure(from, to, windows) {
@@ -124,11 +187,13 @@ export class SliCounters {
   plannedDeaths = 0;
   calls = new Map();
 
-  add(event) {
-    if (['upload', 'download', 'delete'].includes(event.operation)) {
+  add(event, format) {
+    if (['upload', 'download', 'delete', 'pause', 'resume'].includes(event.operation)) {
       const counts = this.calls.get(event.operation) ?? { attempts: 0, success: 0, already_absent: 0 };
       counts.attempts++;
-      if (event.outcome === 'ok') counts.success++;
+      const verifiedTransition = !['pause', 'resume'].includes(event.operation) ||
+        (event.status === 200 && event.state === (event.operation === 'pause' ? 'paused' : 'running'));
+      if (event.outcome === 'ok' && verifiedTransition) counts.success++;
       if (event.outcome === 'absent') counts.already_absent++;
       this.calls.set(event.operation, counts);
       return;
@@ -145,11 +210,11 @@ export class SliCounters {
         break;
       case 'exec':
         this.execAttempts++;
-        if (event.outcome === 'ok' || event.outcome === 'timeout') {
+        if (verifiedExec(event, format)) {
           this.execGood++;
           if (Number.isFinite(event.duration_ms)) this.execLatencies.push(event.duration_ms);
         }
-        if (event.outcome === 'timeout') this.timeouts++;
+        if (event.outcome === 'timeout' && verifiedExec(event, format)) this.timeouts++;
         break;
       case 'survival':
         if (event.outcome === 'death') this.deaths++;
@@ -163,6 +228,10 @@ export class SliCounters {
     const upload = this.calls.get('upload') ?? { attempts: 0, success: 0 };
     const download = this.calls.get('download') ?? { attempts: 0, success: 0 };
     const deleted = this.calls.get('delete') ?? { attempts: 0, success: 0, already_absent: 0 };
+    const transitions = Object.fromEntries(['pause', 'resume'].map((operation) => {
+      const result = this.calls.get(operation);
+      return [operation, outcomes(result?.attempts ?? 0, result?.success ?? 0)];
+    }));
     const hours = sandboxMs / 3_600_000;
     return {
       create: {
@@ -179,6 +248,7 @@ export class SliCounters {
       file_transfer: { ...outcomes(upload.attempts + download.attempts, upload.success + download.success),
         upload: outcomes(upload.attempts, upload.success), download: outcomes(download.attempts, download.success) },
       delete: { ...outcomes(deleted.attempts, deleted.success), already_absent: deleted.already_absent },
+      ...transitions,
       survival: { unexpected_deaths: this.deaths, planned_deaths: this.plannedDeaths, sandbox_hours: hours,
         deaths_per_1000_hours: rate(this.deaths * 1000, hours),
         zero_death_95pct_upper_per_1000_hours: this.deaths === 0 ? rate(-Math.log(0.05) * 1000, hours) : null },
@@ -193,7 +263,7 @@ export class SoakCounters {
   telemetryErrors = 0;
   steadyTelemetryFailure = false;
 
-  add(event, durationMs, interruptions) {
+  add(event, durationMs, interruptions, format) {
     const telemetry = event.operation === 'host-sample' && event.outcome === 'failed';
     if (!telemetry && (!measuredOperations.has(event.operation) ||
         event.elapsed_ms < 0 || event.elapsed_ms >= durationMs)) return;
@@ -206,58 +276,326 @@ export class SoakCounters {
       this.telemetryErrors++;
       if (event.fault === undefined) this.steadyTelemetryFailure = true;
     } else if (event.role !== recoveryProbeRole) {
-      this.all.add(event);
-      if (event.fault === undefined) this.steady.add(event);
+      this.all.add(event, format);
+      if (event.fault === undefined) this.steady.add(event, format);
     }
   }
 }
 
-export function releaseGate(sli, faults, leaks, durationMs, release) {
+export const evidenceFormat = 2;
+
+const commonFaultChecks = [
+  'fault applied', 'three fresh create and exec round trips', 'no fault resource leaks',
+  'launch disk credit balance', 'SQLite quick_check',
+];
+const controllerChecks = ['controller connection loss confirmed', 'controller connection restored',
+  'existing agent sandboxes served while controller was unreachable'];
+const specificFaultChecks = {
+  'kill-vmm': ['selected VMM gone', 'no unexpected non-victim deaths'],
+  reboot: ['host boot ID changed'],
+  'crash-host': ['host boot ID changed', 'offline disk integrity before node cleanup',
+    'same writable state filesystem recovered'],
+  'sqlite-fsync': ['same writable state filesystem recovered', 'injector restored the faulted path'],
+  'pilot-loss': [...controllerChecks, 'local data plane available during injected interval'],
+  'restart-pilot': controllerChecks,
+  'host-memory-pressure': ['host memory was pressured without an OOM kill'],
+  'guest-oom': ['guest OOM killed the workload and spared the sandbox'],
+  'clock-skew': ['host skew was observed and the clock restored'],
+  'runner-loss': ['runner lost transport during partition', 'independent data-plane probe remained available'],
+  'spot-notice': ['consumer observed the interruption notice', 'new creates receive the Spot drain reason'],
+  upgrade: ['next version installed under load'],
+};
+
+export function requiredFaultChecks(name) {
+  const spec = Object.hasOwn(scenarios, name) && scenarios[name];
+  if (!spec) return [];
+  return [...commonFaultChecks, ...(specificFaultChecks[name] ?? []),
+    ...(spec.service ? ['service process replaced'] : []),
+    ...(spec.hook && ['runner-loss', 'spot-notice'].includes(name) ? ['injector restored the faulted path'] : []),
+    ...(spec.losesFleet ? ['pre-fault sandbox VMMs gone', 'warm pool repopulated'] : []),
+    ...(spec.preserve ? ['surviving sentinels preserved'] : []),
+    ...(spec.held ? ['existing guest work served throughout the held fault'] : []),
+    ...(spec.storage ? ['storage impairment confirmed', 'create behavior during confirmed storage fault',
+      'existing guest service or verified state-mount outage'] : []),
+    ...(spec.storage || spec.available || spec.held || spec.pilot || name === 'runner-loss' ? ['verified fault interval'] : []),
+  ];
+}
+
+const nonnegative = (value) => Number.isFinite(value) && value >= 0;
+const count = (value) => Number.isSafeInteger(value) && value >= 0;
+const isRate = (value) => nonnegative(value) && value <= 1;
+const sha256 = (value) => typeof value === 'string' && /^[0-9a-f]{64}$/.test(value);
+const validPid = (value) => Number.isSafeInteger(value) && value > 0;
+const sameIds = (expected, actual) => Array.isArray(expected) && Array.isArray(actual) && expected.length > 0 &&
+  expected.length === actual.length && new Set(actual).size === actual.length && expected.every((id) => actual.includes(id));
+
+function scenarioEvidence(fault, spec, checks, format) {
+  const { name, injection } = fault;
+  const during = (event) => event.started_ms >= injection.active_from_ms && event.time_ms <= injection.active_to_ms;
+  if (spec.losesFleet) {
+    const fleet = fault.fleet_before_injection;
+    const observed = checks.get('pre-fault sandbox VMMs gone');
+    if (!Array.isArray(observed) || !sameIds(fleet, observed.map((vm) => vm.sandbox_id)) ||
+        !observed.every((vm) => vm.present === false) ||
+        !checks.get('warm pool repopulated')) return false;
+  }
+  if (spec.storage) {
+    const flag = name === 'near-full-sandboxes' ? 'nearly_full' : name.startsWith('full-') ? 'enospc'
+      : name === 'sqlite-read-only' ? 'read_only' : 'sqlite_io_error';
+    const service = checks.get('existing guest service or verified state-mount outage');
+    const outage = service?.api_offline === true && fault.state_mount_outages?.some((row) =>
+      row.unix_ms >= injection.active_from_ms && row.unix_ms <= injection.active_to_ms && row.mount?.writable !== true);
+    const guest = service?.guest_exec;
+    const cohort = new Set(fault.before);
+    if (injection[flag] !== true || !Array.isArray(fault.storage_admissions) ||
+        fault.storage_admissions.some((row) => row.operation !== 'create' || !during(row)) ||
+        !storageAdmissions(name, fault.storage_admissions, outage).ok ||
+        !(outage || (guest && guest.operation === 'exec' && during(guest) &&
+          cohort.has(guest.id) && verifiedExec(guest, format)))) return false;
+  }
+  if (name === 'crash-host' || name === 'sqlite-fsync') {
+    const { before, after } = checks.get('same writable state filesystem recovered') ?? {};
+    if (!before?.uuid || !before.fstype || after?.uuid !== before.uuid || after.fstype !== before.fstype ||
+        after.writable !== true) return false;
+  }
+  if (name === 'crash-host') {
+    const markers = checks.get('offline disk integrity before node cleanup');
+    if (!Array.isArray(markers) || !sameIds([...new Set(fault.before)], markers.map((marker) => marker.id)) ||
+        !Array.isArray(injection.disks) || !sameIds(markers.map((marker) => marker.id), injection.disks.map((disk) => disk.id)) ||
+        !markers.every((marker) => sha256(marker.sha256) && injection.disks.some((disk) => disk.id === marker.id &&
+          disk.fsck_ok === true && disk.before_runtime_start === true && disk.sha256 === marker.sha256))) return false;
+  }
+  if (spec.available || spec.pilot) {
+    if (injection.control_plane_disconnected !== true || injection.control_plane_reconnected !== true) return false;
+  }
+  if (name === 'guest-oom') return injection.response_status === 200 && injection.exit_code === 137 &&
+    injection.oom_kill_delta > 0 && injection.heartbeat_ok === true;
+  if (name === 'host-memory-pressure') return injection.pressure_observed === true && injection.host_oom_kill_delta === 0;
+  if (name === 'clock-skew') return Math.abs(injection.observed_offset_ms) >= 100_000 &&
+    Math.abs(injection.restored_offset_ms) < 2_000;
+  if (name === 'runner-loss') {
+    const attempts = checks.get('runner lost transport during partition');
+    const probe = injection.independent_probe;
+    return Array.isArray(attempts) && attempts.length > 0 && attempts.every((row) =>
+      row.operation === 'runner-transport' && during(row) && !row.status && row.error) &&
+      probe?.status === 200 && probe.exit_code === 0 && probe.started_ms >= injection.active_from_ms &&
+      probe.finished_ms <= injection.active_to_ms && sha256(probe.sha256) &&
+      probe.sha256 === checks.get('independent data-plane probe remained available')?.expected_sha256;
+  }
+  if (name === 'spot-notice') {
+    const creates = checks.get('new creates receive the Spot drain reason');
+    return injection.notice_observed === true && Array.isArray(creates) && creates.length > 0 && creates.every((row) =>
+      row.operation === 'create' && during(row) && row.outcome === 'capacity' &&
+      row.error?.details?.resource === 'spot interruption');
+  }
+  if (name === 'upgrade') return injection.installed === true && injection.stock_installer === true &&
+    Boolean(injection.before_version && injection.after_version && injection.before_version !== injection.after_version) &&
+    Array.isArray(injection.active_sandboxes) && injection.active_sandboxes.some((vm) =>
+      vm.state === 'running' && typeof vm.id === 'string' && vm.id.length > 0);
+  return true;
+}
+
+export function scoreFault(fault, format) {
+  if (fault.status === 'interrupted') return 'interrupted';
+  if (fault.status === 'fail' || (Array.isArray(fault.checks) && fault.checks.some((check) => check?.passed === false &&
+      (check.name !== 'three fresh create and exec round trips' || fault.recovery?.status !== 'unobserved'))) ||
+      fault.resource_audit?.leaks?.length || fault.leaks?.length || fault.unexpected_deaths?.length) return 'fail';
+  const spec = Object.hasOwn(scenarios, fault.name) && scenarios[fault.name];
+  if (format !== evidenceFormat || !spec || fault.status === 'incomplete' || !Array.isArray(fault.checks) ||
+      !requiredFaultChecks(fault.name).every((name) => {
+        const matches = fault.checks.filter((check) => check?.name === name);
+        return matches?.length === 1 && matches[0].passed === true;
+      }) || fault.checks.some((check) => check?.passed !== true)) return 'incomplete';
+  const checks = new Map(fault.checks.map((check) => [check.name, check.evidence]));
+  if (fault.injection?.applied !== true || !Array.isArray(checks.get('SQLite quick_check')) ||
+      checks.get('SQLite quick_check').length !== 1 || checks.get('SQLite quick_check')[0] !== 'ok' ||
+      checks.get('launch disk credit balance')?.ok !== true) return 'incomplete';
+  if (requiredFaultChecks(fault.name).includes('verified fault interval') &&
+      (!nonnegative(fault.injection.active_from_ms) || !nonnegative(fault.injection.active_to_ms) ||
+        fault.injection.active_to_ms <= fault.injection.active_from_ms)) return 'incomplete';
+  if (requiredFaultChecks(fault.name).includes('injector restored the faulted path') &&
+      fault.injection.restored !== true) return 'incomplete';
+  if (spec.preserve) {
+    const sentinels = checks.get('surviving sentinels preserved');
+    if (!Array.isArray(sentinels) || !sentinels.length || !Array.isArray(fault.sentinel_heartbeats) ||
+        sentinels.some((id) => !fault.sentinel_heartbeats.some((event) => event.id === id &&
+          ['agent', 'parked'].includes(event.role) && event.operation === 'exec' && event.phase === 'heartbeat' &&
+          event.started_ms >= fault.recovery?.proof?.origin && verifiedExec(event, format)))) return 'incomplete';
+  }
+  if (spec.held || spec.pilot || spec.available) {
+    const observed = fault.interval_continuity;
+    if (!Array.isArray(observed?.sentinels) || !observed.sentinels.length || !Array.isArray(observed.events)) return 'incomplete';
+    const intervalEvents = observed.events.filter((event) => event.started_ms >= fault.injection.active_from_ms &&
+      event.time_ms <= fault.injection.active_to_ms);
+    const continuity = offlineSli(intervalEvents, new Set(observed.sentinels), format);
+    if (continuity.success_rate !== 1 || continuity.verified_sentinels !== observed.sentinels.length) return 'incomplete';
+    if (spec.available && !freshContinuity(intervalEvents, format).ok) return 'incomplete';
+  }
+  if (!nonnegative(fault.recovery?.round_trip_ms) || fault.recovery.status !== 'recovered' ||
+      fault.recovery.round_trip_ms > spec.max_ms || !nonnegative(fault.recovery.completed_elapsed_ms) ||
+      !nonnegative(fault.elapsed_start_ms) || fault.recovery.completed_elapsed_ms < fault.elapsed_start_ms ||
+      fault.resource_audit?.status !== 'complete' || !Array.isArray(fault.resource_audit.leaks) ||
+      fault.resource_audit.possible_leaks?.length || fault.resource_audit.unattributed_network?.length ||
+      !Array.isArray(fault.leaks) || fault.leaks.length) return 'incomplete';
+  const recoveryProof = fault.recovery.proof;
+  if (!recoveryProof || !Array.isArray(recoveryProof.events) || !nonnegative(recoveryProof.origin) ||
+      !nonnegative(recoveryProof.eligible_from_ms) || !nonnegative(recoveryProof.until) ||
+      recoveryProof.eligible_from_ms < recoveryProof.origin || recoveryProof.until < recoveryProof.eligible_from_ms) {
+    return 'incomplete';
+  }
+  const replay = recoveryAfter(recoveryProof.events, recoveryProof.origin, {
+    eligibleFrom: recoveryProof.eligible_from_ms, until: recoveryProof.until, format,
+  });
+  if (replay.status !== 'recovered' || replay.round_trip_ms !== fault.recovery.round_trip_ms ||
+      replay.completed_elapsed_ms !== fault.recovery.completed_elapsed_ms) return 'incomplete';
+  if (spec.service) {
+    const g = fault.generation;
+    const before = fault.generation_before;
+    if (!g || !before || before.service !== g.service || before.pid !== g.old_pid ||
+        before.elapsed_ms !== g.before_elapsed_ms || !nonnegative(before.unix_ms) || g.service !== spec.service || !validPid(g.old_pid) || !validPid(g.new_pid) ||
+        g.old_pid === g.new_pid || g.ready !== true || g.before_elapsed_ms > fault.elapsed_start_ms ||
+        !nonnegative(g.before_elapsed_ms) || !nonnegative(g.after_elapsed_ms) ||
+        g.after_elapsed_ms < fault.elapsed_start_ms || !nonnegative(g.observed_elapsed_ms) ||
+        g.observed_elapsed_ms < g.after_elapsed_ms || g.observed_elapsed_ms > fault.recovery.completed_elapsed_ms ||
+        !nonnegative(g.observed_unix_ms) || recoveryProof.eligible_from_ms < g.observed_unix_ms ||
+        recoveryProof.events.some((row) => !nonnegative(row.elapsed_ms) || row.elapsed_ms < g.observed_elapsed_ms)) {
+      return 'incomplete';
+    }
+  }
+  if ((fault.name === 'reboot' || fault.name === 'crash-host') &&
+      (!fault.boot_transition?.old_boot_id || !fault.boot_transition.new_boot_id ||
+        fault.boot_transition.old_boot_id === fault.boot_transition.new_boot_id)) return 'incomplete';
+  if (fault.name === 'kill-vmm' && (!Array.isArray(fault.unexpected_deaths) || !fault.injection.instance_id ||
+      !fault.vmm_targets?.includes(fault.injection.victim) ||
+      checks.get('selected VMM gone') !== fault.injection.victim)) return 'incomplete';
+  return scenarioEvidence(fault, spec, checks, format) ? 'pass' : 'incomplete';
+}
+
+export function releaseGate(sli, faults, leaks, durationMs, release, provenance, proof = {}) {
   const failed = [];
   const insufficient = [];
-  const { create, exec, survival } = sli;
-  for (const [name, value, target] of [
-    ['create success', create.success_rate, 0.999], ['exec success', exec.success_rate, 0.9995],
-    ['capacity headroom', create.capacity_rate === null ? null : 1 - create.capacity_rate, 0.999],
-  ]) {
-    if (value === null) insufficient.push(name);
-    else if (value < target) failed.push(name);
+  const { create = {}, exec = {}, survival = {} } = sli ?? {};
+  const need = (name, condition) => { if (!condition) insufficient.push(name); };
+  const target = (name, valid, passes) => {
+    if (!valid) insufficient.push(name);
+    else if (!passes) failed.push(name);
+  };
+  need('clean harness provenance', provenance === 'clean' && /^[0-9a-f]{40,64}$/.test(proof.revision ?? ''));
+  need('current evidence archive', proof.format === evidenceFormat && proof.archived === true);
+  need('deployed host helper digest', sha256(proof.helperSha256));
+  need('verified hook fingerprints', proof.hooksVerified === true);
+  need('completed run and cleanup', proof.completed === true && proof.runFailed === false);
+  need('uninterrupted soak', proof.interrupted === false);
+  if (proof.runFailed === true || proof.cloneStatus === 'fail') {
+    failed.push('run, cleanup, telemetry or clone-init validation');
   }
-  for (const [key, target] of [['p50', 300], ['p99', 1000], ['p999', 2500]]) {
-    if (create.latency_ms[key] === null) insufficient.push('create latency ' + key);
-    else if (create.latency_ms[key] > target) failed.push('create latency ' + key);
+  need('clone-init validation', proof.cloneStatus === 'pass');
+  need('three simultaneous workload roles', nonnegative(proof.roleOverlapMs) && proof.roleOverlapMs > 0);
+  need('accounted SLI observations', [
+    [create, create.attempts - create.capacity], [exec, exec.attempts],
+  ].every(([stats, denominator]) => count(stats.attempts) && count(stats.success) && count(stats.failed) &&
+    count(denominator) && denominator > 0 && stats.success + stats.failed === denominator &&
+    stats.success / denominator === stats.success_rate) &&
+    count(create.capacity) && create.capacity / create.attempts === create.capacity_rate &&
+    count(survival.unexpected_deaths) &&
+    survival.unexpected_deaths * 1000 / survival.sandbox_hours === survival.deaths_per_1000_hours);
+  target('create success', isRate(create.success_rate), create.success_rate >= 0.999);
+  target('exec success', isRate(exec.success_rate), exec.success_rate >= 0.9995);
+  target('capacity headroom', isRate(create.capacity_rate), create.capacity_rate <= 0.001);
+  for (const [key, limit] of [['p50', 300], ['p99', 1000], ['p999', 2500]]) {
+    const observed = create.latency_ms?.[key];
+    target('create latency ' + key, nonnegative(observed), observed <= limit);
   }
-  if (survival.deaths_per_1000_hours > 1) failed.push('sandbox survival');
-  if (survival.sandbox_hours < 100) insufficient.push('100 sandbox-hours');
-  if (create.latency_ms.n < 1000) insufficient.push('1000 successful creates');
-  if (exec.attempts < 2000) insufficient.push('2000 execs');
-  for (const [name, result] of [['upload', sli.file_transfer.upload], ['download', sli.file_transfer.download], ['delete', sli.delete]]) {
-    if (!result.attempts) insufficient.push(name);
-    else if (result.failed > (result.already_absent ?? 0)) failed.push(name);
+  target('sandbox survival', nonnegative(survival.deaths_per_1000_hours), survival.deaths_per_1000_hours <= 1);
+  need('100 sandbox-hours', nonnegative(survival.sandbox_hours) && survival.sandbox_hours >= 100);
+  need('1000 successful creates', count(create.success) && count(create.latency_ms?.n) &&
+    create.success >= 1000 && create.latency_ms.n === create.success);
+  need('2000 execs', count(exec.attempts) && exec.attempts >= 2000);
+  for (const [name, result] of [['upload', sli?.file_transfer?.upload], ['download', sli?.file_transfer?.download],
+    ['delete', sli?.delete], ['pause', sli?.pause], ['resume', sli?.resume]]) {
+    const absent = result?.already_absent ?? 0;
+    const valid = count(result?.attempts) && count(result?.failed) && count(result?.success) &&
+      count(absent) && result.failed + result.success === result.attempts && absent <= result.failed;
+    if (valid && result.failed > absent) failed.push(name);
+    if (!valid || result.success + absent === 0) insufficient.push(name);
   }
-  if (durationMs < 24 * 3_600_000) insufficient.push('24 hours of soak');
-  if (!leaks) insufficient.push('final resource checkpoint');
-  else if (leaks.length) failed.push('final resource leaks');
+  need('24 hours of soak', nonnegative(durationMs) && durationMs >= 24 * 3_600_000);
+  need('final resource checkpoint', Array.isArray(leaks) && proof.finalVerified === true);
+  if (Array.isArray(leaks) && leaks.length) failed.push('final resource leaks');
   for (const name of Object.keys(scenarios)) {
-    const runs = faults.filter((fault) => fault.name === name);
-    if (runs.some((fault) => fault.status === 'fail')) failed.push(name);
-    if (!runs.some((fault) => fault.status === 'pass') &&
-        !(name === 'sqlite-fsync' && faults.some((f) => f.name === 'sqlite-read-only' && f.status === 'pass')) &&
-        !(name === 'sqlite-read-only' && faults.some((f) => f.name === 'sqlite-fsync' && f.status === 'pass'))) {
+    const runs = faults.filter((fault) => fault.name === name).map((fault) => scoreFault(fault, proof.format));
+    if (runs.includes('fail')) failed.push(name);
+    if (!runs.includes('pass') && !(
+      ['sqlite-fsync', 'sqlite-read-only'].includes(name) && faults.some((fault) =>
+        ['sqlite-fsync', 'sqlite-read-only'].includes(fault.name) && scoreFault(fault, proof.format) === 'pass'))) {
       insufficient.push(name);
     }
   }
-  return { status: failed.length ? 'flagged' : insufficient.length || !release ? 'incomplete' : 'pass',
-    failed, insufficient, mode: release ? 'release' : 'local' };
+  const mode = release === true ? 'release' : 'local';
+  const status = proof.interrupted === true ? 'interrupted' : failed.length ? 'flagged'
+    : insufficient.length || mode !== 'release' ? 'incomplete' : 'pass';
+  return { status, failed, insufficient, mode };
 }
 
-export function recoveryAfter(events, origin, { eligibleFrom = origin, until = Infinity, budgetObserved = true } = {}) {
+function verifiedRoundTrip(event, events, { eligibleFrom = -Infinity, until = Infinity, format } = {}) {
+  if (format !== evidenceFormat || event.outcome !== 'ok' || event.role !== recoveryProbeRole || event.phase === 'probe-cleanup') return false;
+  const { id, attempt_id: attempt } = event;
+  if (!id || !attempt) return false;
+  const { started_ms: probeAt, time_ms: probeComplete } = event;
+  if (!(probeAt >= eligibleFrom && probeComplete <= until)) return false;
+  const support = events.filter((row) => row.id === id && row.attempt_id === attempt &&
+    row.role === recoveryProbeRole);
+  const creates = support.filter((row) => row.operation === 'create');
+  const execs = support.filter((row) => row.operation === 'exec' && row.phase === 'fsync-marker');
+  if (creates.length !== 1 || execs.length !== 1) return false;
+  const [create] = creates;
+  const [exec] = execs;
+  return create.outcome === 'ok' && create.status === 201 && create.state === 'running' &&
+    verifiedExec(exec, format) &&
+    create.started_ms >= probeAt && create.started_ms <= create.time_ms && create.time_ms <= exec.started_ms &&
+    exec.started_ms <= exec.time_ms && exec.time_ms <= probeComplete;
+}
+
+export function verifiedMarker(event) {
+  return sha256(event.marker_expected_sha256) &&
+    event.marker_expected_sha256 === event.marker_observed_sha256;
+}
+
+export function recoveryAfter(events, origin, { eligibleFrom = origin, until = Infinity, budgetObserved = true, format, includeProof = false } = {}) {
   const probes = events.filter((event) => event.operation === 'recovery-probe' &&
     event.started_ms >= eligibleFrom && event.time_ms <= until);
-  const lastFailure = probes.findLastIndex((event) => event.outcome !== 'ok');
-  const good = probes.slice(lastFailure + 1);
-  if (good.length >= 3) return { status: 'recovered', round_trip_ms: good[2].time_ms - origin };
-  if (budgetObserved && probes.some((event) => event.outcome === 'failed')) {
+  const roundTrips = probes.filter((event) => event.phase !== 'probe-cleanup');
+  const sandboxes = new Set();
+  const attempts = new Set();
+  let consecutive = 0;
+  let recoveredAt;
+  const streak = [];
+  let attemptsAtRecovery;
+  for (const event of roundTrips) {
+    if (sandboxes.has(event.id) || attempts.has(event.attempt_id) ||
+        !verifiedRoundTrip(event, events, { eligibleFrom, until, format })) {
+      consecutive = 0;
+      streak.length = 0;
+      recoveredAt = undefined;
+      continue;
+    }
+    sandboxes.add(event.id);
+    attempts.add(event.attempt_id);
+    streak.push(event);
+    if (++consecutive === 3) {
+      recoveredAt = event;
+      if (includeProof) attemptsAtRecovery = streak.flatMap((trip) => events.filter((row) =>
+        row.attempt_id === trip.attempt_id && row.id === trip.id &&
+        ['create', 'exec', 'recovery-probe'].includes(row.operation) && row.phase !== 'probe-cleanup'));
+    }
+  }
+  if (recoveredAt !== undefined) return { status: 'recovered', round_trip_ms: recoveredAt.time_ms - origin,
+    ...(includeProof ? { proof: { origin, eligible_from_ms: eligibleFrom, until, events: attemptsAtRecovery } } : {}),
+    ...(Number.isFinite(recoveredAt.elapsed_ms) ? {
+      completed_elapsed_ms: recoveredAt.elapsed_ms + (recoveredAt.duration_ms ?? 0),
+    } : {}),
+  };
+  if (budgetObserved && roundTrips.some((event) => event.outcome === 'failed')) {
     return { status: 'did-not-recover', round_trip_ms: null };
   }
   const reason = !probes.length ? 'no eligible probes'
@@ -266,19 +604,22 @@ export function recoveryAfter(events, origin, { eligibleFrom = origin, until = I
   return { status: 'unobserved', round_trip_ms: null, reason };
 }
 
-export function summarizeProbes(events) {
+export function summarizeProbes(events, { eligibleFrom = -Infinity, until = Infinity, format } = {}) {
   const counters = new SliCounters();
   const creates = events.filter((event) => event.role === recoveryProbeRole && event.operation === 'create');
   for (const event of creates) counters.add(event);
   const { attempts, capacity, capacity_by_scope } = counters.summarize(0).create;
   return { create_attempts: attempts, capacity_rejections: capacity, capacity_by_scope,
-    verified_round_trips: events.filter((event) => event.operation === 'recovery-probe' && event.outcome === 'ok').length };
+    verified_round_trips: events.filter((event) => event.operation === 'recovery-probe' &&
+      verifiedRoundTrip(event, events, { eligibleFrom, until, format })).length };
 }
 
-export function freshContinuity(events) {
-  const evidence = summarizeProbes(events);
+export function freshContinuity(events, format) {
+  const evidence = summarizeProbes(events, { format });
   const failed = events.some((event) =>
-    (event.operation === 'create' || event.operation === 'exec') && event.outcome === 'failed');
+    ((event.operation === 'create' || event.operation === 'exec') && event.outcome === 'failed') ||
+    (event.operation === 'delete' && event.role === recoveryProbeRole && event.outcome === 'failed') ||
+    (event.operation === 'recovery-probe' && event.outcome === 'failed'));
   return { ...evidence, ok: evidence.verified_round_trips > 0 && evidence.capacity_rejections === 0 && !failed };
 }
 
@@ -303,29 +644,51 @@ export function checkCredits(before, after) {
 
 export function leftovers(snapshot, ids, networks, { runId, known, minUnacknowledgedAgeMs = 0 }) {
   if (!snapshot?.sqlite?.active) return ['SQLite inventory unavailable'];
+  return sandboxResources(snapshot, ids, networks, { runId, known, minUnacknowledgedAgeMs })
+    .map(({ description }) => description);
+}
+
+export function missingInventories(snapshot) {
+  const missing = [];
+  const inventory = (value) => value && typeof value === 'object' && !Array.isArray(value);
+  if (snapshot?.sqlite?.error || !inventory(snapshot?.sqlite?.active)) missing.push('SQLite inventory unavailable');
+  if (Array.isArray(snapshot?.mounts) && snapshot.mounts.some((mount) => !mount?.instance_id && !Array.isArray(mount))) {
+    missing.push('mount identity unavailable');
+  }
+  if (!Array.isArray(snapshot?.node_diagnostics?.instances)) missing.push('node diagnostics unavailable');
+  if (snapshot?.inventory_valid === false || !inventory(snapshot?.jails) || !inventory(snapshot?.cgroups) ||
+      !['mounts', 'host_veths', 'netns'].every((name) => Array.isArray(snapshot?.[name]))) {
+    missing.push('host resource inventory unavailable');
+  }
+  return missing;
+}
+
+export function sandboxResources(snapshot, ids, networks, { runId, known, minUnacknowledgedAgeMs = 0 }) {
   const found = [];
+  const add = (kind, identity, label, id) => found.push({ key: kind + ':' + identity, description: label + ' ' + id, id });
   for (const id of ids) {
-    if (snapshot.sqlite.active[id]) found.push('SQLite active ' + id);
+    if (snapshot.sqlite.active[id]) add('sqlite', id, 'SQLite active', id);
     if (snapshot.node_diagnostics?.instances.some((entry) => entry.sandbox_id === id)) {
-      found.push('node slot and disk grant ' + id);
+      add('slot', id, 'node slot and disk grant', id);
     }
     const network = networks[id];
     const instance = network?.instance_id ?? id;
-    if (snapshot.jails[instance]) found.push('jailer directory ' + id);
-    if (snapshot.cgroups[instance]) found.push('cgroup ' + id);
-    if (snapshot.cgroups[instance]?.length) found.push('VMM ' + id);
-    if (snapshot.mounts.some((mount) => mount.slice(1).some((path) => path.includes(instance)))) {
-      found.push('jailer mount ' + id);
+    if (snapshot.jails[instance]) add('jail', instance, 'jailer directory', id);
+    if (snapshot.cgroups[instance]) add('cgroup', instance, 'cgroup', id);
+    if (snapshot.cgroups[instance]?.length) add('vmm', instance, 'VMM', id);
+    if (snapshot.mounts.some((mount) => mount.instance_id === instance ||
+      (Array.isArray(mount) && mount.slice(1).some((path) => path.split('/').includes(instance))))) {
+      add('mount', instance, 'jailer mount', id);
     }
-    if (network && snapshot.host_veths.includes(network.host_dev)) found.push('veth/slot ' + id);
+    if (network && snapshot.host_veths.includes(network.host_dev)) add('veth', network.host_dev, 'veth/slot', id);
     if (snapshot.netns.includes(network?.namespace ?? 'pp-' + instance.replaceAll('-', ''))) {
-      found.push('TAP/network namespace ' + id);
+      add('netns', network?.namespace ?? instance, 'TAP/network namespace', id);
     }
   }
   for (const [id, row] of Object.entries(snapshot.sqlite.active)) {
     const oldEnough = minUnacknowledgedAgeMs === 0 || snapshot.unix_ms - row.created_at_ms >= minUnacknowledgedAgeMs;
     if (row.labels?.['bench.reliability.run'] === runId && !known.has(id) && oldEnough) {
-      found.push((row.ready ? 'unacknowledged create ' : 'pending reservation ') + id);
+      add('sqlite', id, row.ready ? 'unacknowledged create' : 'pending reservation', id);
     }
   }
   return found;
@@ -333,12 +696,28 @@ export function leftovers(snapshot, ids, networks, { runId, known, minUnacknowle
 
 export function untrackedResources(before, after) {
   if (!before?.node_diagnostics || !after?.node_diagnostics) return ['node diagnostics unavailable'];
-  const orphanIds = (sample, key) => {
-    const tracked = new Set(sample.node_diagnostics.instances.map(({ instance_id }) => instance_id));
-    return Object.keys(sample[key]).filter((id) => !tracked.has(id));
-  };
-  return ['cgroups', 'jails'].flatMap((key) => {
-    const earlier = new Set(orphanIds(before, key));
-    return orphanIds(after, key).filter((id) => earlier.has(id)).map((id) => 'untracked ' + key + ' ' + id);
-  });
+  const earlier = new Set(untrackedFindings(before).map(({ key }) => key));
+  return untrackedFindings(after).filter(({ key }) => earlier.has(key)).map(({ description }) => description);
+}
+
+export function untrackedFindings(snapshot) {
+  const tracked = new Set(snapshot.node_diagnostics.instances.map(({ instance_id }) => instance_id));
+  const mounts = new Set(snapshot.mounts.map((mount) => mount.instance_id).filter(Boolean));
+  return [['cgroups', 'cgroup', Object.keys(snapshot.cgroups)], ['jails', 'jail', Object.keys(snapshot.jails)],
+    ['mounts', 'mount', [...mounts]]].flatMap(([inventory, kind, identities]) =>
+    identities.filter((id) => !tracked.has(id))
+      .map((id) => ({ key: kind + ':' + id, description: 'untracked ' + inventory + ' ' + id })));
+}
+
+export function unattributedNetwork(snapshot) {
+  const ownership = snapshot.node_diagnostics?.network_ownership;
+  const active = ownership?.active ?? snapshot.node_diagnostics?.instances?.map(({ instance_id }) =>
+    snapshot.jails?.[instance_id]?.network).filter(Boolean) ?? [];
+  const owners = [...active, ...(ownership?.prepared ?? [])];
+  const names = new Set(owners.map(({ namespace }) => namespace));
+  const interfaces = new Set(owners.map(({ host_dev }) => host_dev));
+  return [
+    ...snapshot.netns.filter((name) => !names.has(name)).map((name) => ({ kind: 'netns', name })),
+    ...snapshot.host_veths.filter((name) => !interfaces.has(name)).map((name) => ({ kind: 'veth', name })),
+  ];
 }

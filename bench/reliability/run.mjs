@@ -8,8 +8,11 @@ import { fileURLToPath } from 'node:url';
 import { isDeepStrictEqual, parseArgs, promisify } from 'node:util';
 import { PaperplanesHttpClient } from '../../clients/node/index.js';
 import { workloads } from '../density/workloads.mjs';
+import { archiveEvent, archiveHost, archiveReport, archiveInputs, archiveLogs, hookEvidence, readVerifiedArchive } from './archive.mjs';
+import { confirmResourceAudit, observeReconciliation } from './audit.mjs';
 import { platformReturnTimeoutMs, readHostState, rebootInterruption, rebootTiming } from './interruptions.mjs';
-import { attemptFault, checkCredits, createOutcome, execOutcome, exposure, freshContinuity, leftovers, offlineSli, recoveryAfter, recoveryProbeRole, releaseGate, scenarios, simultaneousRoleExposure, SoakCounters, storageAdmissions, summarizeProbes, untrackedResources } from './results.mjs';
+import { replaySoak } from './replay.mjs';
+import { attemptFault, checkCredits, createOutcome, execOutcome, evidenceFormat, exposure, faultSandboxes, finishSandboxDelete, freshContinuity, killVmmTargets, leftovers, missingInventories, observeSandboxSample, offlineSli, recoveryAfter, recoveryProbeRole, releaseGate, replacementGeneration, retiringSandbox, scenarios, scoreFault, simultaneousRoleExposure, SoakCounters, storageAdmissions, summarizeProbes, unexpectedNeighborDeaths, unattributedNetwork, untrackedFindings, verifiedExec, verifyGuestLiveness } from './results.mjs';
 
 const { values: options } = parseArgs({ options: {
   density: { type: 'string' }, fraction: { type: 'string', default: '0.8' },
@@ -70,27 +73,37 @@ let stopped = false;
 let activeFault;
 let retiringProbe;
 let pendingProbeKey;
+const acknowledgedProbes = new Set();
+const workloadCreates = new Set();
+let workloadAdmission;
 let started;
 let deadline;
 let lastHost;
+let lastHostRequested;
 let lastHostReceived;
 let pendingHostSamples = 0;
+let nextSampleId = 0;
 let baseline;
 let warmed;
 let measuredMs = 0;
 let sampling;
 let report;
+let releaseReplay;
 
 for (const sig of ['SIGINT', 'SIGTERM']) process.on(sig, () => { stopped = true; });
 
 function record(event, at = performance.now()) {
   if (started === undefined) return;
-  const row = { time_ms: Date.now(), elapsed_ms: at - started, fault: activeFault?.index, ...event };
-  row.fault = attemptFault(row, activeFault ? [...faults, activeFault] : faults);
-  appendFileSync(join(options.out, 'events.jsonl'), JSON.stringify(row) + '\n');
-  counters.add(row, deadline - started, interruptions);
+  const row = { time_ms: Date.now(), elapsed_ms: at - started, observed_elapsed_ms: performance.now() - started, ...event };
+  if (row.operation !== 'fault' || row.fault === undefined) {
+    row.fault = attemptFault(row, activeFault ? [...faults, activeFault] : faults);
+  }
+  appendFileSync(join(options.out, 'events.jsonl'), JSON.stringify(archiveEvent(row)) + '\n');
+  counters.add(row, deadline - started, interruptions, evidenceFormat);
   eventsDuringRefresh?.push(row);
-  if (activeFault && row.fault === activeFault.index) activeFault.events.push(row);
+  if (activeFault && attemptFault(row, [{ ...activeFault, sli_end_elapsed_ms: undefined }]) === activeFault.index) {
+    activeFault.events.push(row);
+  }
   if (row.operation === 'create' && row.role !== recoveryProbeRole && row.outcome === 'failed' && !row.status) {
     ambiguousCreate = true;
   }
@@ -103,12 +116,14 @@ function refreshCounters() {
     const input = createReadStream(file, { end: statSync(file).size - 1 });
     const updated = new SoakCounters();
     const windows = [...interruptions];
+    const faultWindows = activeFault ? [...faults, { ...activeFault }] : [...faults];
+    const add = (row) => updated.add({ ...row, fault: attemptFault(row, faultWindows) }, deadline - started, windows, evidenceFormat);
     eventsDuringRefresh = [];
     try {
       for await (const line of createInterface({ input, crlfDelay: Infinity })) {
-        updated.add(JSON.parse(line), deadline - started, windows);
+        add(JSON.parse(line));
       }
-      for (const row of eventsDuringRefresh) updated.add(row, deadline - started, windows);
+      for (const row of eventsDuringRefresh) add(row);
       counters = updated;
     } finally {
       eventsDuringRefresh = undefined;
@@ -151,37 +166,41 @@ async function host(args, timeout = 15_000) {
     '-o', 'ConnectTimeout=5', '-o', 'ServerAliveInterval=5', '-o', 'ServerAliveCountMax=2',
     '--', options.host, ...command];
   const [bin, ...argv] = transport;
-  const result = await execute(bin, argv, { timeout, maxBuffer: 16 * 1024 * 1024, env: safeEnv, signal: hostLost.signal });
+  const result = await execute(bin, argv, {
+    timeout: Math.max(1, Math.ceil(timeout)), maxBuffer: 16 * 1024 * 1024, env: safeEnv, signal: hostLost.signal,
+  });
   return JSON.parse(result.stdout);
 }
 
 async function snapshot(check = false, timeout) {
   const requested = performance.now();
   let result;
-  let received;
   let receivedUnix;
   pendingHostSamples++;
   try {
     result = await host(check ? ['sample', '--check'] : ['sample'], timeout);
-    received = performance.now();
     receivedUnix = Date.now();
-    appendFileSync(join(options.out, 'host.jsonl'), JSON.stringify({
-      runner_unix_ms: receivedUnix, elapsed_ms: started === undefined ? null : requested - started,
-      fault: activeFault?.index, ...result,
-    }) + '\n');
-    lastHost = result;
+    const observedAt = performance.now();
+    result = { ...result, sample_id: ++nextSampleId, runner_unix_ms: receivedUnix,
+      elapsed_ms: started === undefined ? null : requested - started,
+      observed_elapsed_ms: started === undefined ? null : observedAt - started, fault: activeFault?.index };
+    appendFileSync(join(options.out, 'host.jsonl'), JSON.stringify(archiveHost(result)) + '\n');
     lastHostReceived = receivedUnix;
+    if (lastHostRequested === undefined || requested > lastHostRequested) {
+      lastHost = result;
+      lastHostRequested = requested;
+    }
   } finally {
     pendingHostSamples--;
     if (started !== undefined) observeHostState();
   }
-  if (activeFault?.oldBoot && result.boot_id) {
+  if (activeFault?.oldBoot && activeFault.elapsed_start_ms !== undefined &&
+      requested - started >= activeFault.elapsed_start_ms && result.boot_id) {
     if (result.boot_id === activeFault.oldBoot) activeFault.lastOldBootUnixMs = receivedUnix;
     else activeFault.firstNewBoot ??= { boot_id: result.boot_id, received_unix_ms: receivedUnix };
   }
-  if (activeFault) {
-    activeFault.generations.push({ unix_ms: result.unix_ms, boot_id: result.boot_id,
-      pids: Object.fromEntries(Object.entries(result.services).map(([name, service]) => [name, service?.pid])) });
+  if (activeFault?.elapsed_start_ms !== undefined && requested - started >= activeFault.elapsed_start_ms) {
+    activeFault.generations.push({ requested, sample_id: result.sample_id, unix_ms: result.unix_ms, services: result.services });
     if (activeFault.name === 'sqlite-fsync' && result.state_mount?.writable !== true &&
         !result.services['paperplanes-server']) {
       activeFault.state_mount_outages ??= [];
@@ -189,29 +208,38 @@ async function snapshot(check = false, timeout) {
     }
   } else if (started !== undefined && !retiringProbe && !pendingProbeKey) updateHostTrends(result);
   for (const vm of live.values()) {
-    if (requested < vm.born || vm.end || vm.deleting) continue;
+    const present = hasVmm(result, vm);
+    if (!observeSandboxSample(vm, requested, present)) continue;
     vm.instance = instanceOf(result, vm);
     if (vm.instance) {
       networkHistory[vm.id] = {
         ...networkHistory[vm.id], ...result.jails[vm.instance]?.network, instance_id: vm.instance,
       };
     }
-    if (hasVmm(result, vm)) {
+    if (present) {
       vm.present = true;
       vm.boot = result.boot_id;
       vm.missing = undefined;
-    } else if (vm.present || (result.node_diagnostics && result.sqlite.active) ||
-        result.sqlite.active?.[vm.id] || (vm.instance && result.jails[vm.instance])) {
-      vm.missing ??= { at: requested, fault: activeFault?.index,
-        planned: ((activeFault?.name === 'reboot' || activeFault?.name === 'crash-host') &&
-          activeFault.firstNewBoot && vm.boot === activeFault.oldBoot) ||
-          (activeFault?.before.has(vm.id) && (activeFault.spec.losesFleet || activeFault.injection?.victim === vm.id)) };
-      if (received - vm.missing.at >= sampleMs) {
+    } else if (requested >= (vm.lastLiveAt ?? vm.born) && (vm.present ||
+        (result.node_diagnostics && result.sqlite.active) ||
+        result.sqlite.active?.[vm.id] || (vm.instance && result.jails[vm.instance]))) {
+      const injected = activeFault?.elapsed_start_ms !== undefined && requested - started >= activeFault.elapsed_start_ms;
+      vm.missing ??= { at: requested, fault: injected ? activeFault.index : undefined,
+        planned: injected && (
+          ((activeFault.name === 'reboot' || activeFault.name === 'crash-host') &&
+            activeFault.firstNewBoot && vm.boot === activeFault.oldBoot) ||
+          activeFault.fleet?.has(vm.id) ||
+          (activeFault.before.has(vm.id) && activeFault.spec.losesFleet)) };
+      if (requested - vm.missing.at >= sampleMs) {
+        const vmmTarget = activeFault?.index === vm.missing.fault && activeFault?.vmm_targets?.includes(vm.id);
+        // A host sample can see the killed process before the injector names its victim.
+        if (vmmTarget && !activeFault.injection) continue;
+        const planned = vm.missing.planned || (vmmTarget && activeFault.injection.victim === vm.id);
         vm.end = vm.missing.at;
         vm.death = true;
         vm.deathFault = vm.missing.fault;
         live.delete(vm.id);
-        const outcome = vm.deleteStarted <= vm.end ? 'retired' : vm.missing.planned ? 'planned-loss' : 'death';
+        const outcome = vm.deleteStarted <= vm.end ? 'retired' : planned ? 'planned-loss' : 'death';
         record({ operation: 'survival', outcome, id: vm.id, role: vm.role, fault: vm.deathFault }, vm.end);
       }
     }
@@ -312,10 +340,9 @@ async function inventory() {
   return reply.body.items;
 }
 
-async function create(role, key = randomUUID(), retry = false) {
+async function create(role, key = randomUUID(), { retry = false, attempt_id } = {}) {
   const at = performance.now();
   const wall = Date.now();
-  const fault = activeFault?.index;
   const reply = await request('POST', '', {
     profile_id: 'agent', labels: { [runLabel]: runId, [roleLabel]: role },
   }, key);
@@ -324,7 +351,7 @@ async function create(role, key = randomUUID(), retry = false) {
   let outcome = createOutcome(reply.status, data);
   if (outcome === 'ok' && !owned) outcome = 'failed';
   const id = outcome === 'ok' ? data.id : undefined;
-  record({ operation: 'create', role, id, key, fault, started_ms: wall, outcome, status: reply.status,
+  record({ operation: 'create', role, id, key, attempt_id, started_ms: wall, outcome, status: reply.status, state: id ? 'running' : undefined,
     phase: retry ? 'probe-reconcile' : undefined,
     error: reply.error ?? data?.error, duration_ms: performance.now() - at }, at);
   if (!id) return { outcome, ambiguous: reply.status === undefined ||
@@ -337,25 +364,30 @@ async function create(role, key = randomUUID(), retry = false) {
   return { vm, outcome };
 }
 
-async function guest(vm, phase, argv, { timeout = 15_000, expectedTimeout = false, stdout } = {}) {
+async function guest(vm, phase, argv, { timeout = 15_000, expectedTimeout = false, stdout, attempt_id } = {}) {
   const at = performance.now();
   const wall = Date.now();
-  const fault = activeFault?.index;
   const reply = await request('POST', '/' + vm.id + '/exec', { argv, timeout_ms: timeout },
     undefined, timeout + 5_000);
   let outcome = execOutcome(reply.status, reply.body, expectedTimeout);
-  if (outcome === 'ok' && stdout !== undefined && reply.body?.stdout?.trim() !== stdout) outcome = 'failed';
-  record({ operation: 'exec', phase, role: vm.role, id: vm.id, fault, started_ms: wall, outcome,
+  const observed = reply.body?.stdout?.trim();
+  if (outcome === 'ok' && stdout !== undefined && observed !== stdout) outcome = 'failed';
+  verifyGuestLiveness(vm, outcome, performance.now());
+  const marker = ['fsync-marker', 'heartbeat'].includes(phase);
+  const evidence = marker && outcome === 'ok' ? {
+    marker_expected_sha256: stdout.split(' ')[0], marker_observed_sha256: observed.split(' ')[0],
+  } : {};
+  record({ operation: 'exec', phase, role: vm.role, id: vm.id, attempt_id, started_ms: wall, outcome,
     status: reply.status, error: reply.error ?? reply.body?.error, exit_code: reply.body?.exit_code,
-    stderr: outcome === 'failed' ? reply.body?.stderr?.slice(-512) : undefined,
+    stderr: !marker && outcome === 'failed' ? reply.body?.stderr?.slice(-512) : undefined, ...evidence,
     duration_ms: performance.now() - at }, at);
   return outcome === 'ok' || (expectedTimeout && outcome === 'timeout');
 }
 
-async function seed(vm) {
+async function seed(vm, attempt_id) {
   const ok = await guest(vm, 'fsync-marker', ['sh', '-euc',
     'printf %s "$1" > "$2"; sync "$2"; sync /root; sha256sum "$2"',
-    'reliability', vm.seed, guestMarker], { stdout: vm.sha256 + '  ' + guestMarker });
+    'reliability', vm.seed, guestMarker], { stdout: vm.sha256 + '  ' + guestMarker, attempt_id });
   vm.durable = ok;
   return ok;
 }
@@ -370,39 +402,53 @@ async function transfer(vm) {
   for (const [operation, method, data] of [['upload', 'PUT', bytes], ['download', 'GET', undefined]]) {
     const at = performance.now();
     const started_ms = Date.now();
-    const fault = activeFault?.index;
     const reply = await request(method, path, data, undefined, probeTimeoutMs, true);
     const ok = method === 'PUT' ? reply.status === 204 : reply.status === 200 && bytes.equals(reply.body);
-    record({ operation, id: vm.id, role: vm.role, started_ms, fault, status: reply.status,
+    record({ operation, id: vm.id, role: vm.role, started_ms, status: reply.status,
       duration_ms: performance.now() - at, outcome: ok ? 'ok' : 'failed', error: reply.error ?? reply.body?.error }, at);
     if (!ok) return;
   }
 }
 
 async function pause(vm, pauseVm) {
+  const at = performance.now();
+  const started_ms = Date.now();
+  if (!pauseVm && vm.pausedAt !== undefined) {
+    vm.pausedIntervals.push([vm.pausedAt, at]);
+    vm.pausedAt = undefined;
+  }
   const state = pauseVm ? 'paused' : 'running';
   const operation = pauseVm ? 'pause' : 'resume';
   const response = await request('POST', '/' + vm.id + '/' + operation);
   const ok = response.status === 200 && response.body?.state === state;
-  record({ operation, id: vm.id, role: vm.role, outcome: ok ? 'ok' : 'failed',
-    status: response.status, error: response.error ?? response.body?.error });
+  if (ok && pauseVm) {
+    vm.pausedIntervals ??= [];
+    vm.pausedAt = performance.now();
+  }
+  record({ operation, id: vm.id, role: vm.role, outcome: ok ? 'ok' : 'failed', started_ms,
+    status: response.status, state: ok ? state : undefined, error: response.error ?? response.body?.error,
+    duration_ms: performance.now() - at }, at);
   return ok;
 }
 
 async function destroy(vm) {
-  vm.deleting = true;
   const at = performance.now();
   const started_ms = Date.now();
-  const fault = activeFault?.index;
   vm.deleteStarted ??= at;
-  const response = await request('DELETE', '/' + vm.id);
+  vm.lastDeleteStarted = at;
+  vm.deleting = true;
+  let response;
+  try {
+    response = await request('DELETE', '/' + vm.id);
+  } finally {
+    vm.deleting = false;
+  }
   const ok = [204, 404].includes(response.status);
-  vm.deleting = false;
   if (ok) {
-    vm.end ??= at;
+    finishSandboxDelete(vm, response.status, at);
     live.delete(vm.id);
   }
-  record({ operation: 'delete', id: vm.id, role: vm.role, fault, started_ms,
+  record({ operation: 'delete', id: vm.id, role: vm.role, started_ms,
     outcome: response.status === 204 ? 'ok' : ok ? 'absent' : 'failed',
     status: response.status, error: response.error ?? response.body?.error,
     duration_ms: performance.now() - at }, at);
@@ -467,7 +513,7 @@ async function session(vm, firstExec, lifetime, interval) {
 }
 
 function preserveForFault(vm) {
-  if (!activeFault || !activeFault.before.has(vm.id)) return false;
+  if (!activeFault || !(activeFault.fleet?.has(vm.id) || activeFault.before.has(vm.id))) return false;
   const { spec, name, injection } = activeFault;
   return (name === 'kill-vmm' && (!injection?.victim || injection.victim === vm.id)) ||
     spec.losesFleet;
@@ -478,14 +524,24 @@ async function lane(roles, duration, index) {
   let retiring;
   while (active()) {
     if (retiring) {
+      if (preserveForFault(retiring)) {
+        await until(performance.now() + sampleMs);
+        continue;
+      }
       if (!retiring.death && !await destroy(retiring)) {
         await until(performance.now() + 2000);
         continue;
       }
       retiring = undefined;
     }
+    if (workloadAdmission) {
+      await workloadAdmission.promise;
+      continue;
+    }
     const role = roles[turn++ % roles.length];
-    const { vm } = await create(role);
+    const creating = create(role);
+    workloadCreates.add(creating);
+    const { vm } = await creating.finally(() => workloadCreates.delete(creating));
     const hasSeed = vm ? await seed(vm) : false;
     if (vm) {
       if (role === 'ci') await ci(vm, hasSeed);
@@ -504,25 +560,60 @@ async function lane(roles, duration, index) {
   }
 }
 
+function recordProbeCleanup(at, started_ms, vm, outcome) {
+  record({ operation: 'recovery-probe', role: recoveryProbeRole, id: vm.id, started_ms,
+    phase: 'probe-cleanup', outcome, duration_ms: performance.now() - at }, at);
+}
+
 async function recoveryProbe() {
-  if (retiringProbe) {
-    if (await destroy(retiringProbe)) retiringProbe = undefined;
-    return;
-  }
   const at = performance.now();
   const started_ms = Date.now();
+  if (retiringProbe) {
+    if (acknowledgedProbes.has(retiringProbe.id)) {
+      retiringProbe = undefined;
+      return;
+    }
+    if (await destroy(retiringProbe)) {
+      acknowledgedProbes.add(retiringProbe.id);
+      recordProbeCleanup(at, started_ms, retiringProbe, 'ok');
+      retiringProbe = undefined;
+    } else recordProbeCleanup(at, started_ms, retiringProbe, 'failed');
+    return;
+  }
   const retry = pendingProbeKey !== undefined;
   const key = pendingProbeKey ?? randomUUID();
-  const { vm, outcome, ambiguous } = await create(recoveryProbeRole, key, retry);
+  const attempt_id = randomUUID();
+  const finish = (outcome, id) => record({ operation: 'recovery-probe', role: recoveryProbeRole, id,
+    attempt_id, started_ms, outcome, retry: retry || undefined, duration_ms: performance.now() - at }, at);
+  const { vm, outcome, ambiguous } = await create(recoveryProbeRole, key, { retry, attempt_id });
   // Resolve a potentially committed create with its original key before using the slot again.
   pendingProbeKey = ambiguous ? key : undefined;
-  if (vm) retiringProbe = vm;
-  if (!retry) {
-    const result = vm ? (await seed(vm) ? 'ok' : 'failed') : outcome;
-    record({ operation: 'recovery-probe', role: recoveryProbeRole, id: vm?.id, started_ms, outcome: result,
-      duration_ms: performance.now() - at }, at);
+  if (!vm) {
+    finish(outcome);
+    return;
   }
-  if (vm && !terminalInterruption && await destroy(vm)) retiringProbe = undefined;
+  if (acknowledgedProbes.has(vm.id)) {
+    pendingProbeKey = undefined;
+    live.delete(vm.id);
+    finish('replayed', vm.id);
+    return;
+  }
+  retiringProbe = vm;
+  const seeded = await seed(vm, attempt_id);
+  finish(seeded ? (retry ? 'reconciled' : 'ok') : 'failed', vm.id);
+  if (!seeded) {
+    if (!terminalInterruption && !await destroy(vm)) recordProbeCleanup(at, started_ms, vm, 'failed');
+    else if (!terminalInterruption) {
+      acknowledgedProbes.add(vm.id);
+      retiringProbe = undefined;
+    }
+    return;
+  }
+  if (terminalInterruption) return;
+  if (await destroy(vm)) {
+    acknowledgedProbes.add(vm.id);
+    retiringProbe = undefined;
+  } else recordProbeCleanup(at, started_ms, vm, 'failed');
 }
 
 async function runFaultProbes(signal, shouldProbe) {
@@ -577,15 +668,26 @@ function setupPlan(duration) {
 }
 
 async function runHook(argv, context, timeout) {
-  const result = await execute(argv[0], argv.slice(1), {
-    timeout, maxBuffer: 2 * 1024 * 1024, signal: hostLost.signal,
-    env: { ...safeEnv, PP_RELIABILITY_CONTEXT: JSON.stringify(context) },
-  });
-  return JSON.parse(result.stdout);
+  let result;
+  try {
+    result = await execute(argv[0], argv.slice(1), {
+      timeout, maxBuffer: 2 * 1024 * 1024, signal: hostLost.signal,
+      env: { ...safeEnv, PP_RELIABILITY_CONTEXT: JSON.stringify(context) },
+    });
+  } catch (error) {
+    // execFile errors can include the adapter's private command line and stderr.
+    throw Object.assign(new Error('Fault adapter command failed'), { code: error.code, signal: error.signal });
+  }
+  try {
+    return JSON.parse(result.stdout);
+  } catch {
+    throw new Error('Fault adapter did not return valid JSON');
+  }
 }
 
 async function waitForPlatform(fault, resetAt) {
-  while (active() && Date.now() < resetAt + platformReturnTimeoutMs) {
+  const platformDeadline = performance.now() + Math.max(0, resetAt - Date.now()) + platformReturnTimeoutMs;
+  while (active() && performance.now() < platformDeadline) {
     try {
       const { boot_id } = await host(['boot-id'], 8000);
       if (boot_id && boot_id !== fault.oldBoot) {
@@ -632,34 +734,94 @@ async function guestOom(candidate) {
 
 async function faultRun(scheduled) {
   const { name, hold, hook, spec } = scheduled;
+  const currentCandidates = () => faultSandboxes(live, name);
+  let candidate = currentCandidates();
+  let victims = [];
+  if (name === 'kill-vmm') {
+    const cohortDeadline = performance.now() + probeTimeoutMs;
+    victims = killVmmTargets(candidate);
+    while (!victims.length && active() && performance.now() < cohortDeadline) {
+      await sleep(250);
+      candidate = currentCandidates();
+      victims = killVmmTargets(candidate);
+    }
+    if (!active()) return;
+  }
   const start = Date.now();
-  const candidate = [...live.values()].filter((vm) => vm.role !== recoveryProbeRole && vm.durable &&
-    (name !== 'crash-host' || (vm.role !== 'ci' && vm.instance)));
+  const faultStarted = performance.now();
   const before = new Set(candidate.map((vm) => vm.id));
+  const fleetAtStart = spec.losesFleet ? [...live.keys()] : [];
+  const historyAtStart = history.length;
   const beforeHost = lastHost;
   const oldBoot = beforeHost?.boot_id;
-  const fault = { ...scheduled, start, elapsed_start_ms: performance.now() - started, before, oldBoot,
-    lastOldBootUnixMs: lastHostReceived, status: 'fail', checks: [], events: [], generations: [] };
+  const fault = { ...scheduled, start, before, oldBoot,
+    lastOldBootUnixMs: lastHostReceived, pendingRetirementAtStart: [...live.values()].filter(retiringSandbox)
+      .map((vm) => vm.id),
+    checks: [], events: [], generations: [] };
   activeFault = fault;
-  record({ operation: 'fault', outcome: 'start', name });
-  const check = (name, passed, evidence) => fault.checks.push({ name, passed: Boolean(passed), evidence });
+  record({ operation: 'fault', outcome: 'start', name, fault: fault.index });
+  const check = (name, passed, evidence) =>
+    fault.checks.push({ name, passed: passed === null ? null : Boolean(passed), evidence });
   const probeStop = new AbortController();
   let probeTask;
   let runnerPathTask;
   let shouldProbe = () => true;
+  let generationDeadline;
+  if (spec.losesFleet || name.startsWith('restart-')) {
+    workloadAdmission = Promise.withResolvers();
+    fault.admission_pause_unix_ms = start;
+    fault.admission_pause_elapsed_ms = faultStarted - started;
+  }
+  const resumeWorkload = () => {
+    workloadAdmission?.resolve();
+    workloadAdmission = undefined;
+  };
   try {
+    if (workloadAdmission) await Promise.all(workloadCreates);
     const fleet = await inventory();
     if (fleet.some((vm) => vm.labels?.[runLabel] !== runId || Object.hasOwn(vm.labels, 'ppr.ignore'))) {
       throw new Error('Fault injection requires a dedicated fleet containing only this run');
     }
-    const args = ['fault', name, '--hold', String(hold),
-      ...(name === 'kill-vmm' ? candidate.flatMap((vm) => ['--sandbox', vm.id]) : [])];
+    // Churn and host sampling can move sandboxes out of live while inventory is pending.
+    if (spec.losesFleet) {
+      fault.fleet = new Set([...fleetAtStart, ...history.slice(historyAtStart).map((vm) => vm.id), ...fleet.map((vm) => vm.id)]);
+      fault.fleet_before_injection = [...fault.fleet];
+    }
+    if (name === 'kill-vmm' && !victims.length) {
+      throw new Error('VMM loss requires a seeded victim and a separate agent or parked sentinel');
+    }
+    if (name === 'kill-vmm') fault.vmm_targets = victims.map((vm) => vm.id);
+    const args = ['fault', name, '--hold', String(hold), ...victims.flatMap((vm) => ['--sandbox', vm.id])];
+    const service = spec.service;
+    let beforeGeneration;
+    if (service) {
+      const requested = performance.now();
+      const observed = await host(['generation', service], Math.max(1, Math.min(15_000, deadline - requested)));
+      beforeGeneration = { service, pid: observed.pid, unix_ms: observed.unix_ms, elapsed_ms: performance.now() - started };
+      fault.generation_before = beforeGeneration;
+      record({ operation: 'fault', outcome: 'generation-captured', name, fault: fault.index, ...beforeGeneration });
+      if (!Number.isSafeInteger(beforeGeneration.pid) || beforeGeneration.pid <= 0 ||
+          !Number.isSafeInteger(beforeGeneration.unix_ms) || !active()) {
+        check('service process replaced', null, beforeGeneration);
+        report.run_incomplete = true;
+        return;
+      }
+    }
     const injectingAt = Date.now();
+    fault.injection_unix_ms = injectingAt;
+    const dispatch = performance.now();
+    fault.elapsed_start_ms = dispatch - started;
+    if (service) generationDeadline = Math.min(deadline, dispatch + spec.max_ms + (spec.pilot ? hold * 1000 : 0));
+    record({ operation: 'fault', outcome: 'inject', name, fault: fault.index, time_ms: injectingAt,
+      before_sample_id: beforeHost?.sample_id, fleet: fault.fleet_before_injection,
+      ids: fault.vmm_targets, cohort: candidate.map((vm) => ({ id: vm.id, role: vm.role,
+        instance_id: vm.instance, sha256: vm.sha256 })) }, dispatch);
     const rebooted = name === 'reboot' || name === 'crash-host';
+    const dispatchBudget = generationDeadline === undefined ? Infinity : Math.max(1, generationDeadline - performance.now());
     const injecting = hook ? runHook(hook, { ...context(scheduled, candidate),
       active_sandboxes: fleet.filter((vm) => vm.state === 'running').map(({ id, state }) => ({ id, state })) },
-      rebooted ? platformReturnTimeoutMs + (hold + 120) * 1000 : (hold + 210) * 1000)
-      : name === 'guest-oom' ? guestOom(candidate) : host(args, (hold + 60) * 1000);
+      Math.ceil(Math.min(dispatchBudget, rebooted ? platformReturnTimeoutMs + (hold + 120) * 1000 : (hold + 210) * 1000)))
+      : name === 'guest-oom' ? guestOom(candidate) : host(args, Math.min(dispatchBudget, (hold + 60) * 1000));
     if (name === 'runner-loss') runnerPathTask = observeRunnerPath(probeStop.signal);
     if (report.recovery_probes.slot_reserved) {
       probeTask = runFaultProbes(probeStop.signal, () => shouldProbe()).catch((error) => {
@@ -667,14 +829,22 @@ async function faultRun(scheduled) {
       });
     }
     const injected = fault.injection = await injecting;
-    check('fault applied', hook ? injected.applied === true : true, injected);
+    record({ operation: 'fault', outcome: 'injection-result', name, fault: fault.index, injection: injected });
+    check('fault applied', injected.applied === true);
+    if (service && injected.old_pid !== undefined && injected.old_pid !== beforeGeneration.pid) {
+      check('service process replaced', null, beforeGeneration);
+      report.run_incomplete = true;
+      return;
+    }
     if (Object.hasOwn(injected, 'restored')) {
       check('injector restored the faulted path', injected.restored === true, injected.restore_error);
     }
     if (injected.observation_error) check('adapter observed the fault window', false, injected.observation_error);
     if (spec.storage || spec.available || spec.held || spec.pilot || name === 'runner-loss') {
-      if (!Number.isFinite(injected.active_from_ms) || !Number.isFinite(injected.active_to_ms) ||
-          injected.active_to_ms < injected.active_from_ms) throw new Error('Missing valid fault interval');
+      const valid = Number.isFinite(injected.active_from_ms) && Number.isFinite(injected.active_to_ms) &&
+        injected.active_to_ms > injected.active_from_ms;
+      check('verified fault interval', valid);
+      if (!valid) return;
     }
     const resetAt = injected.reset_scheduled_unix_ms ?? injectingAt;
     let recoveryOrigin = injected.restored_unix_ms ?? injected.active_to_ms ?? injected.active_from_ms ?? injectingAt;
@@ -686,24 +856,51 @@ async function faultRun(scheduled) {
       fault.reboot_timing = rebootTiming(resetAt, valid ? observed.received_unix_ms : null);
       if (!valid) throw new Error('New host boot did not return over SSH within the platform observation window');
       fault.firstNewBoot = observed;
+      record({ operation: 'fault', outcome: 'platform-return', name, fault: fault.index,
+        boot_id: observed.boot_id, unix_ms: observed.received_unix_ms });
+      fault.boot_transition = { old_boot_id: oldBoot, new_boot_id: observed.boot_id };
       recoveryOrigin = observed.received_unix_ms;
     }
     const stopBy = recoveryOrigin + spec.max_ms;
-    const service = injected.service;
     const postInjectionAt = injected.active_to_ms ?? injected.reset_scheduled_unix_ms ?? Date.now();
-    const generationAt = () => {
-      if (rebooted) return recoveryOrigin;
-      if (!service) return postInjectionAt;
-      const generation = (sample) => sample.pids[service];
-      const current = fault.generations.at(-1);
-      const value = current && generation(current);
-      if (!value || value === injected.old_pid) return Infinity;
-      const previous = fault.generations.findLastIndex((sample) => generation(sample) !== value);
-      return fault.generations[previous + 1].unix_ms;
-    };
+    let generationAt = rebooted ? recoveryOrigin : postInjectionAt;
+    if (service) {
+      let replacement;
+      while (active() && performance.now() < generationDeadline) {
+        replacement = replacementGeneration(fault.generations, service, beforeGeneration.pid, dispatch);
+        if (replacement) {
+          const waitMs = Math.ceil(Math.min(2_000, generationDeadline - performance.now()));
+          const healthy = service !== 'paperplanes-server' || (waitMs > 0 && await client.request('/healthz',
+            { signal: AbortSignal.timeout(waitMs) }).then((response) => response.status === 200, () => false));
+          if (healthy && performance.now() < generationDeadline &&
+              replacementGeneration(fault.generations, service, beforeGeneration.pid, dispatch)?.services[service].pid ===
+                replacement.services[service].pid) break;
+          replacement = undefined;
+        }
+        await sleep(Math.max(0, Math.min(probeIntervalMs, generationDeadline - performance.now())));
+      }
+      if (!replacement) {
+        check('service process replaced', null, lastHost?.services[service]);
+        fault.status = 'incomplete';
+        report.run_incomplete = true;
+        fault.recovery = { status: 'unobserved', round_trip_ms: null, reason: 'replacement generation unobserved' };
+        return;
+      }
+      generationAt = Date.now();
+      const observedAt = performance.now();
+      fault.generation_observed_unix_ms = generationAt;
+      fault.generation = { service, old_pid: beforeGeneration.pid, new_pid: replacement.services[service].pid,
+        ready: true, before_elapsed_ms: beforeGeneration.elapsed_ms, after_elapsed_ms: replacement.requested - started,
+        observed_elapsed_ms: observedAt - started, observed_unix_ms: generationAt };
+      record({ operation: 'fault', outcome: 'generation-observed', name, fault: fault.index, service,
+        sample_id: replacement.sample_id, status: 200, time_ms: generationAt }, observedAt);
+      check('service process replaced', true, fault.generation);
+    }
+    resumeWorkload();
     let cutoff = Math.min(stopBy, report.started_unix_ms + report.duration_ms);
     const recovery = (budgetObserved) => recoveryAfter(fault.events, recoveryOrigin,
-      { eligibleFrom: Math.max(recoveryOrigin, generationAt()), until: cutoff, budgetObserved });
+      { eligibleFrom: Math.max(recoveryOrigin, generationAt), until: cutoff, budgetObserved,
+        format: evidenceFormat, includeProof: true });
     shouldProbe = () => Date.now() < stopBy && recovery(false).status !== 'recovered';
     while (active() && report.recovery_probes.slot_reserved && shouldProbe()) await sleep(Math.min(250, probeIntervalMs));
     if (stopped) cutoff = Math.min(cutoff, Date.now());
@@ -712,42 +909,48 @@ async function faultRun(scheduled) {
     await Promise.all([probeTask, runnerPathTask]);
     if (terminalInterruption) return;
     fault.recovery = recovery(budgetObserved);
+    if (fault.recovery.status === 'recovered') fault.sli_end_elapsed_ms = fault.recovery.completed_elapsed_ms;
     if (!report.recovery_probes.slot_reserved) fault.recovery.reason = 'no configured admission slot beyond the workload target';
-    else if (generationAt() === Infinity) fault.recovery.reason = 'new service or boot generation unobserved';
-    if (service) check('service process replaced', generationAt() !== Infinity, lastHost?.services[service]);
     const during = fault.events.filter((e) => e.started_ms >= (injected.active_from_ms ?? injectingAt) &&
       (injected.active_to_ms === undefined || e.time_ms <= injected.active_to_ms));
-    const fresh = freshContinuity(during);
+    const fresh = freshContinuity(during, evidenceFormat);
     const confirmedContinuity = spec.available && fresh.ok && (name !== 'pilot-loss' ||
       injected.control_plane_disconnected === true);
     fault.recovery_ms = confirmedContinuity && fault.recovery.status === 'recovered' ? 0 : fault.recovery.round_trip_ms;
     if (rebooted) fault.reboot_timing = rebootTiming(resetAt, recoveryOrigin, fault.recovery_ms);
-    fault.probes_during = summarizeProbes(during);
-    check('three fresh create and exec round trips', fault.recovery.status === 'recovered', fault.recovery);
+    fault.probes_during = summarizeProbes(during, { format: evidenceFormat });
+    check('three fresh create and exec round trips',
+      fault.recovery.status === 'unobserved' ? null : fault.recovery.status === 'recovered', fault.recovery);
     if (spec.storage) {
       const apiOffline = fault.state_mount_outages?.some(({ unix_ms }) =>
         unix_ms >= injected.active_from_ms && unix_ms <= injected.active_to_ms) ?? false;
       const admissions = storageAdmissions(name, during.filter((e) => e.operation === 'create'), apiOffline);
+      fault.storage_admissions = during.filter((e) => e.operation === 'create');
       check('create behavior during confirmed storage fault', admissions.ok, admissions);
-      if (!apiOffline) check('existing guest exec during storage fault', during.some((e) =>
-        e.operation === 'exec' && e.outcome === 'ok' && before.has(e.id)));
+      const guestExec = during.find((e) => e.operation === 'exec' && e.outcome === 'ok' && before.has(e.id));
+      check('existing guest service or verified state-mount outage', apiOffline || Boolean(guestExec),
+        { api_offline: apiOffline, guest_exec: guestExec });
       check('storage impairment confirmed', name === 'near-full-sandboxes' ? injected.nearly_full === true
         : name.startsWith('full-') ? injected.enospc === true
           : name === 'sqlite-read-only' ? injected.read_only === true : injected.sqlite_io_error === true);
     }
+    if (spec.available || spec.pilot || spec.held) {
+      const ids = candidate.filter((vm) => vm.role === 'agent').map((vm) => vm.id);
+      fault.interval_continuity = { sentinels: ids, events: during.filter((e) =>
+        ids.includes(e.id) || (spec.available && e.role === recoveryProbeRole)) };
+    }
     if (name === 'pilot-loss' || spec.pilot) {
       check('controller connection loss confirmed', injected.control_plane_disconnected === true);
       check('controller connection restored', injected.control_plane_reconnected === true);
-      if (spec.pilot) check('Pilot service process replaced',
-        Number.isInteger(injected.new_pid) && injected.new_pid > 0 && injected.old_pid !== injected.new_pid, injected);
       const sentinels = new Set(candidate.filter((vm) => vm.role === 'agent').map((vm) => vm.id));
-      fault.offline_sli = offlineSli(during, sentinels);
+      fault.offline_sli = offlineSli(during, sentinels, evidenceFormat);
       check('existing agent sandboxes served while controller was unreachable',
         fault.offline_sli.success_rate === 1 && fault.offline_sli.verified_sentinels === sentinels.size,
         fault.offline_sli);
     }
     if (spec.available) {
-      check('local data plane available during injected interval', confirmedContinuity, fresh);
+      check('local data plane available during injected interval',
+        report.recovery_probes.slot_reserved ? confirmedContinuity : null, fresh);
     }
     if (name === 'guest-oom') check('guest OOM killed the workload and spared the sandbox',
       injected.response_status === 200 && injected.exit_code === 137 && injected.oom_kill_delta > 0 &&
@@ -758,57 +961,82 @@ async function faultRun(scheduled) {
       Math.abs(injected.observed_offset_ms) >= 100_000 && Math.abs(injected.restored_offset_ms) < 2_000, injected);
     if (spec.held) {
       const sentinels = new Set(candidate.filter((vm) => vm.role === 'agent').map((vm) => vm.id));
-      const continuity = offlineSli(during, sentinels);
+      const continuity = offlineSli(during, sentinels, evidenceFormat);
       check('existing guest work served throughout the held fault',
         continuity.success_rate === 1 && continuity.verified_sentinels === sentinels.size, continuity);
     }
     if (name === 'runner-loss') {
       const attempts = during.filter((e) => e.operation === 'runner-transport');
       check('runner lost transport during partition', attempts.length > 0 &&
-        attempts.every((e) => !e.status && e.error), attempts.map(({ started_ms, error, status }) =>
-        ({ started_ms, error, status })));
+        attempts.every((e) => !e.status && e.error), attempts);
       const observation = injected.independent_probe;
       check('independent data-plane probe remained available', observation?.status === 200 &&
         observation.exit_code === 0 && observation.started_ms >= injected.active_from_ms &&
         observation.finished_ms <= injected.active_to_ms &&
         candidate.some((vm) => vm.role === 'agent' && vm.id === observation.sandbox_id &&
-          vm.sha256 === observation.sha256), observation ?? injected.observation_error);
+          vm.sha256 === observation.sha256), {
+        expected_sha256: candidate.find((vm) => vm.role === 'agent' && vm.id === observation?.sandbox_id)?.sha256,
+      });
     }
     if (name === 'spot-notice') {
       check('consumer observed the interruption notice', injected.notice_observed === true);
       const creates = during.filter((e) => e.operation === 'create');
       check('new creates receive the Spot drain reason', creates.length > 0 && creates.every((e) =>
-        e.outcome === 'capacity' && e.error?.details?.resource === 'spot interruption'), summarizeProbes(during));
+        e.outcome === 'capacity' && e.error?.details?.resource === 'spot interruption'), creates);
     }
     if (name === 'upgrade') {
       check('next version installed under load', injected.installed === true &&
         injected.before_version && injected.after_version && injected.before_version !== injected.after_version &&
-        injected.stock_installer === true, injected.refused_under_load ? 'Stock installer requires draining the node' : injected.exit_code);
+        injected.stock_installer === true && injected.active_sandboxes?.some((vm) => vm.state === 'running'), injected.refused_under_load ? 'Stock installer requires draining the node' : injected.exit_code);
     }
     if (name === 'reboot' || name === 'crash-host') {
       check('host boot ID changed', lastHost?.boot_id && lastHost.boot_id !== oldBoot);
     }
     if (name === 'crash-host') {
       const disks = injected.disks ?? [];
-      check('offline disk integrity before node cleanup', candidate.length > 0 &&
-        candidate.every((vm) => disks.some((disk) => disk.id === vm.id && disk.fsck_ok === true &&
-          disk.sha256 === vm.sha256 && disk.before_runtime_start === true)), disks);
+      const markers = candidate.map((vm) => ({ id: vm.id, sha256: vm.sha256 }));
+      check('offline disk integrity before node cleanup', markers.length > 0 &&
+        markers.every((marker) => disks.some((disk) => disk.id === marker.id && disk.fsck_ok === true &&
+          disk.sha256 === marker.sha256 && disk.before_runtime_start === true)), markers);
     }
     // Let the standard five-second reconciler run several times before reading
     // its state. The victims remain untouched by the runner through this point.
-    await until(performance.now() + reconciliationGraceMs);
+    const graceObserved = await observeReconciliation(until, reconciliationGraceMs, () => performance.now(), deadline);
     if (terminalInterruption) return;
-    const prior = lastHost;
-    const after = await snapshot(true);
-    if ((name === 'crash-host' || name === 'sqlite-fsync') && beforeHost?.state_mount?.uuid) {
-      check('same writable state filesystem recovered', after.state_mount?.writable === true &&
+    if (!graceObserved) {
+      fault.resource_audit = { status: 'incomplete', reason: 'soak ended before reconciliation grace elapsed' };
+      fault.leaks = null;
+      check('no fault resource leaks', null, fault.resource_audit);
+      fault.status = fault.checks.some((item) => item.passed === false) ? 'fail' : 'incomplete';
+      report.run_incomplete = true;
+      return;
+    }
+    const after = await snapshot(true).catch(() => undefined);
+    if (terminalInterruption) return;
+    const unavailable = after ? missingInventories(after) : ['initial audit snapshot unavailable'];
+    if (unavailable.length) {
+      fault.resource_audit = { status: 'incomplete', reason: unavailable.join(', ') };
+      fault.leaks = null;
+      check('no fault resource leaks', null, fault.resource_audit);
+      fault.status = fault.checks.some((item) => item.passed === false) ? 'fail' : 'incomplete';
+      return;
+    }
+    if (name === 'crash-host' || name === 'sqlite-fsync') {
+      const mountIdentity = beforeHost?.state_mount?.uuid;
+      check('same writable state filesystem recovered', mountIdentity ? after.state_mount?.writable === true &&
         after.state_mount.uuid === beforeHost.state_mount.uuid &&
-        after.state_mount.fstype === beforeHost.state_mount.fstype, after.state_mount);
+        after.state_mount.fstype === beforeHost.state_mount.fstype : null,
+      { before: beforeHost?.state_mount, after: after.state_mount });
     }
     if (spec.losesFleet) {
-      check('pre-fault sandbox VMMs gone', before.size > 0 && candidate.every((vm) => !hasVmm(after, vm)));
-      check('warm pool repopulated', after.node_diagnostics?.instances
-        .some((vm) => vm.internal && after.cgroups[vm.instance_id]?.length));
+      const knownFleet = new Map(history.map((vm) => [vm.id, vm]));
+      const observed = [...fault.fleet].map((id) => ({
+        sandbox_id: id, present: hasVmm(after, knownFleet.get(id) ?? { id }),
+      }));
+      check('pre-fault sandbox VMMs gone', observed.length > 0 && observed.every((entry) => !entry.present), observed);
+      const warm = after.node_diagnostics?.instances
+        .find((vm) => vm.internal && after.cgroups[vm.instance_id]?.length);
+      check('warm pool repopulated', Boolean(warm), warm?.instance_id);
     }
     if (name === 'kill-vmm') {
       check('selected VMM gone', before.has(injected.victim) && !after.cgroups[injected.instance_id]?.length, injected.victim);
@@ -816,24 +1044,44 @@ async function faultRun(scheduled) {
     if (spec.preserve) {
       const sentinels = candidate.filter((vm) => vm.role !== 'ci' && vm.id !== injected.victim &&
         (!vm.end || vm.death));
-      check('surviving sentinels preserved', (sentinels.length > 0 || (name === 'kill-vmm' && before.size === 1)) &&
-        sentinels.every((vm) => hasVmm(after, vm) && after.sqlite.active?.[vm.id] && fault.events.some((e) =>
-          e.id === vm.id && e.phase === 'heartbeat' && e.outcome === 'ok' && e.started_ms >= recoveryOrigin)),
+      fault.sentinel_heartbeats = fault.events.filter((e) => sentinels.some((vm) => vm.id === e.id) &&
+        e.phase === 'heartbeat' && verifiedExec(e, evidenceFormat) && e.started_ms >= recoveryOrigin);
+      check('surviving sentinels preserved', sentinels.length > 0 && sentinels.every((vm) =>
+        hasVmm(after, vm) && after.sqlite.active?.[vm.id] && fault.sentinel_heartbeats.some((e) => vm.id === e.id)),
       sentinels.map((vm) => vm.id));
     }
-    const retired = spec.losesFleet ? [...before] : name === 'kill-vmm' ? [injected.victim] : [];
+    const retired = spec.losesFleet ? [...fault.fleet] : name === 'kill-vmm' ? [injected.victim] : [];
+    const pendingAtStart = new Set(fault.pendingRetirementAtStart);
+    const retirements = history.filter((vm) => vm.deleteStarted !== undefined &&
+      (vm.deleteStarted >= faultStarted || pendingAtStart.has(vm.id)));
     const owned = { runId, known, minUnacknowledgedAgeMs: reconciliationGraceMs };
     const probeIds = fault.events.filter((event) => event.operation === 'create' &&
       event.role === recoveryProbeRole && event.id).map((event) => event.id);
-    fault.leaks = [...leftovers(after, [...new Set([...retired.filter(Boolean), ...probeIds])], networkHistory, owned),
-      ...untrackedResources(prior, after)];
-    check('no fault resource leaks', fault.leaks.length === 0, fault.leaks);
+    const auditIds = new Set([...retired.filter(Boolean), ...probeIds, ...retirements.map((vm) => vm.id)]);
+    let confirmation;
+    const audit = fault.resource_audit = await confirmResourceAudit(after, {
+      ids: auditIds, networks: networkHistory, owned, retirements: history.filter((vm) => auditIds.has(vm.id)),
+      snapshot: async (timeout) => (confirmation = await snapshot(true, Math.min(timeout, 15_000))),
+      sampleMs, graceMs: reconciliationGraceMs, budgetMs: Math.min(cleanupGraceMs, deadline - performance.now()),
+      signal: hostLost.signal,
+    });
+    record({ operation: 'fault', outcome: 'audit-samples', name, fault: fault.index,
+      initial_sample_id: after.sample_id, confirmation_sample_id: confirmation?.sample_id, ids: [...auditIds] });
+    fault.leaks = audit.leaks ?? null;
+    check('no fault resource leaks', audit.leaks ? audit.leaks.length === 0 : null, audit.leaks ?? audit);
     const credits = checkCredits(beforeHost, after);
     check('launch disk credit balance', credits.ok, credits);
-    check('SQLite quick_check', isDeepStrictEqual(after.sqlite.quick_check, ['ok']), after.sqlite.quick_check);
-    fault.status = fault.checks.every((item) => item.passed) ? 'pass' : 'fail';
+    check('SQLite quick_check', after.sqlite?.quick_check ? isDeepStrictEqual(after.sqlite.quick_check, ['ok']) : null,
+      after.sqlite?.quick_check);
   } catch (error) {
-    if (!terminalInterruption) check('fault execution and observation', false, commandFailure(error));
+    if (!terminalInterruption) {
+      const expired = workloadAdmission && generationDeadline !== undefined && performance.now() >= generationDeadline;
+      check('fault execution and observation', expired ? null : false, commandFailure(error));
+      if (expired) {
+        fault.status = 'incomplete';
+        report.run_incomplete = true;
+      }
+    }
     if (name === 'sqlite-fsync' && !terminalInterruption) {
       // A hook may fail after restoring the mapper. Observe the host and API
       // independently, even if the injection interval cannot be scored.
@@ -849,14 +1097,24 @@ async function faultRun(scheduled) {
       check('post-hook API health', health?.status === 200, health?.status ?? null);
     }
   } finally {
+    if (workloadAdmission && fault.elapsed_start_ms !== undefined) stopped = true;
+    resumeWorkload();
     probeStop.abort();
     await Promise.all([probeTask, runnerPathTask]);
     if (terminalInterruption) fault.status = 'interrupted';
+    if (name === 'kill-vmm' && fault.injection?.victim) {
+      fault.unexpected_deaths = unexpectedNeighborDeaths(fault.events, fault.injection.victim);
+      const unresolved = [...live.values()].some((vm) => vm.id !== fault.injection.victim &&
+        vm.missing?.fault === fault.index && !retiringSandbox(vm));
+      check('no unexpected non-victim deaths', fault.unexpected_deaths.length ? false : unresolved ? null : true,
+        fault.unexpected_deaths);
+    }
+    fault.status = scoreFault(fault, evidenceFormat);
     fault.recovery ??= { status: 'unobserved', round_trip_ms: null,
       reason: terminalInterruption ? 'host lost' : 'fault execution or observation incomplete' };
     fault.recovery_ms ??= fault.recovery.round_trip_ms;
-    fault.probes = summarizeProbes(fault.events);
-    record({ operation: 'fault', outcome: fault.status, name });
+    fault.probes = summarizeProbes(fault.events, { format: evidenceFormat });
+    record({ operation: 'fault', outcome: fault.status, name, fault: fault.index });
     const interruption = rebootInterruption(fault, report.started_unix_ms);
     if (interruption) {
       interruptions.push(interruption);
@@ -865,10 +1123,10 @@ async function faultRun(scheduled) {
     activeFault = undefined;
     fault.end = Date.now();
     fault.elapsed_end_ms = performance.now() - started;
-    const { spec: _spec, hook: _hook, events: _events, generations: _generations, oldBoot: _boot, firstNewBoot: _newBoot,
+    const { spec: _spec, hook: _hook, events: _events, generations: _generations, fleet: _fleet, oldBoot: _boot, firstNewBoot: _newBoot,
       lastOldBootUnixMs: _lastOldBoot, ...result } = fault;
     faults.push({ ...result, before: [...before] });
-    if (interruption) await refreshCounters();
+    if (interruption || fault.sli_end_elapsed_ms !== undefined) await refreshCounters();
     else save();
   }
 }
@@ -888,15 +1146,21 @@ async function cloneStress() {
   try {
     const result = await runHook([options['clone-hook']], context({ name: 'clone-init' }), 300_000);
     report.clone_init = { status: result.passed === true ? 'pass' : 'fail', evidence: result };
+    record({ operation: 'clone-init', outcome: result.passed === true ? 'ok' : 'failed' });
   } catch (error) {
-    if (!terminalInterruption) report.clone_init = { status: 'fail', evidence: error.message };
+    if (!terminalInterruption) {
+      report.clone_init = { status: 'fail', evidence: error.message };
+      record({ operation: 'clone-init', outcome: 'failed' });
+    }
   }
   save();
 }
 
 function slis(limit) {
-  const windows = faults.map((f) => [f.elapsed_start_ms, f.elapsed_end_ms]);
-  if (activeFault) windows.push([activeFault.elapsed_start_ms, limit]);
+  const windows = faults.filter((f) => f.elapsed_start_ms !== undefined)
+    .map((f) => [f.elapsed_start_ms, f.sli_end_elapsed_ms ?? f.elapsed_end_ms]);
+  if (activeFault?.elapsed_start_ms !== undefined) windows.push([activeFault.elapsed_start_ms,
+    activeFault.sli_end_elapsed_ms ?? limit]);
   const rebootWindows = interruptions.filter((item) => !item.terminal)
     .map((item) => [item.elapsed_start_ms, item.elapsed_end_ms]);
   let total = 0;
@@ -906,7 +1170,12 @@ function slis(limit) {
     if (vm.role === recoveryProbeRole) continue;
     const from = Math.max(0, vm.born - started);
     const to = Math.min(limit, (vm.end ?? deadline) - started);
-    if (['agent', 'ci', 'parked'].includes(vm.role)) intervals.push({ role: vm.role, from, to });
+    if (vm.role === 'parked') {
+      for (const [pauseAt, resumeAt] of vm.pausedIntervals ?? []) {
+        intervals.push({ role: vm.role, from: Math.max(from, pauseAt - started), to: Math.min(to, resumeAt - started) });
+      }
+      if (vm.pausedAt !== undefined) intervals.push({ role: vm.role, from: Math.max(from, vm.pausedAt - started), to });
+    } else if (['agent', 'ci'].includes(vm.role)) intervals.push({ role: vm.role, from, to });
     total += exposure(from, to, rebootWindows).steady;
     steady += exposure(from, to, windows).steady;
   }
@@ -925,26 +1194,39 @@ function save() {
   report.measured_ms = Math.min(measuredMs, terminalInterruption?.elapsed_start_ms ?? Infinity);
   if (started !== undefined) report.slis = slis(report.measured_ms);
   if (report.slis) {
-    report.gate = releaseGate(report.slis.steady, faults, report.final_leaks, report.measured_ms, options.release);
-    if (report.error || report.cleanup_error || report.host_state_error || counters.steadyTelemetryFailure ||
-        Object.values(report.package_guard?.after ?? {}).some((check) => check.error) ||
-        report.clone_init?.status === 'fail') {
-      report.gate.failed.push('run, cleanup, telemetry or clone-init validation');
-      report.gate.status = 'flagged';
-    }
-    if (options.release) {
-      if (report.clone_init?.status !== 'pass') report.gate.insufficient.push('clone-init validation');
-      if (!report.steady_all_roles_ms) report.gate.insufficient.push('three simultaneous workload roles');
-      if (report.gate.insufficient.length && report.gate.status === 'pass') report.gate.status = 'incomplete';
-    }
-    if (terminalInterruption) {
-      report.gate.insufficient.push('uninterrupted soak');
-      report.gate.status = 'interrupted';
+    report.gate_evidence = {
+      revision: report.revision, format: report.evidence_format, helperSha256: report.host.helper_sha256,
+      hooksVerified: report.hooks_verified, archived: Boolean(report.raw_evidence),
+      completed: measuredMs >= report.duration_ms && !!report.final_checkpoint && !report.run_incomplete,
+      runFailed: Boolean(report.error || report.cleanup_error || report.archive_error || report.host_state_error ||
+        counters.steadyTelemetryFailure || Object.values(report.package_guard?.after ?? {}).some((check) => check.error)),
+      cloneStatus: report.clone_init.status, roleOverlapMs: report.steady_all_roles_ms,
+      finalVerified: Array.isArray(report.final_leaks) && !!report.final_checkpoint, interrupted: Boolean(terminalInterruption),
+    };
+    report.gate = releaseGate(report.slis.steady, faults, report.final_leaks, report.measured_ms, options.release,
+      report.provenance, report.gate_evidence);
+    if (releaseReplay?.matchingFaults) {
+      report.slis = releaseReplay.slis;
+      report.gate = releaseReplay.gate;
+      report.gate_evidence = releaseReplay.proof;
+      report.steady_all_roles_ms = releaseReplay.proof.roleOverlapMs;
+      report.final_leaks = releaseReplay.finalLeaks;
+      report.faults = faults.map((fault, index) => {
+        const { status, recovery, recovery_ms, reboot_timing, sli_end_elapsed_ms } = releaseReplay.faults[index];
+        return { ...fault, status, recovery: recovery ?? fault.recovery, recovery_ms, reboot_timing, sli_end_elapsed_ms };
+      });
+    } else if (report.gate.status === 'pass') {
+      report.gate.status = 'incomplete';
+      report.gate.insufficient.push('current evidence archive');
     }
   }
+  writeReport(archiveReport(report));
+}
+
+function writeReport(report) {
   const write = (name, data) => {
     const path = join(options.out, name);
-    writeFileSync(path + '.tmp', data);
+    writeFileSync(path + '.tmp', data, { mode: 0o600 });
     renameSync(path + '.tmp', path);
   };
   write('report.json', JSON.stringify(report, null, 2) + '\n');
@@ -965,14 +1247,16 @@ function save() {
   write('summary.md', ['# Reliability soak ' + report.run_id, '',
     'Gate **' + (report.gate?.status ?? 'pending') + '** · target ' + report.target + ' sandboxes · ' +
       (report.measured_ms / 60_000).toFixed(1) + ' minutes', '', ...markdown(table), '',
-    '## Host interruptions (' + interruptions.length + ')', '',
+    'Harness provenance **' + report.provenance + '**' +
+      (report.provenance === 'clean' ? '' : ' · release evidence ineligible'), '',
+    '## Host interruptions (' + report.host_interruptions.length + ')', '',
     ...report.host_interruptions.map((item) => '- ' + item.cause + ' at ' + new Date(item.started_unix_ms).toISOString() +
       ' · ' + (item.terminal ? 'run ended · notice ' + item.notice_status
         : 'host returned ' + new Date(item.recovered_unix_ms).toISOString()) + ' · ' +
       Object.values(item.affected_operations).reduce((total, count) => total + count, 0) + ' affected observations'), '',
     ...markdown([['Fault', 'Result', 'Recovery', 'Runtime recovery (ms)', 'Platform return (ms)', 'End to end (ms)', 'Probe creates (during / total)', 'Probe capacity rejections', 'Failed checks'],
       ['---', '---', '---', '---', '---', '---', '---', '---', '---'],
-      ...faults.map((fault) => [fault.name, fault.status,
+      ...report.faults.map((fault) => [fault.name, fault.status,
         fault.recovery.status.replaceAll('-', ' ') + (fault.recovery.reason ? ' (' + fault.recovery.reason + ')' : ''),
         ms(fault.recovery_ms), ms(fault.reboot_timing?.platform_ms), ms(fault.reboot_timing?.end_to_end_ms),
         (fault.probes_during?.create_attempts ?? 'n/a') + ' / ' + fault.probes.create_attempts,
@@ -982,6 +1266,7 @@ function save() {
     ...(report.host_state_error ? ['Host state error ' + report.host_state_error, ''] : []),
     ...(report.error ? ['Run error ' + report.error, ''] : []),
     ...(report.cleanup_error ? ['Cleanup error ' + report.cleanup_error, ''] : []),
+    ...(report.archive_error ? ['Archive error ' + report.archive_error, ''] : []),
   ].join('\n'));
 }
 
@@ -1007,13 +1292,17 @@ async function finalCheckpoint() {
   if (terminalInterruption) return;
   await cleanup();
   if (terminalInterruption) return;
-  const prior = await snapshot();
+  await snapshot();
   await sleep(sampleMs);
   if (terminalInterruption) return;
   const final = await snapshot(true);
   report.final_checkpoint = final;
+  if (missingInventories(final).length || unattributedNetwork(final).length) {
+    report.final_leaks = null;
+    return;
+  }
   report.final_leaks = [...leftovers(final, known, networkHistory, { runId, known }),
-    ...untrackedResources(prior, final)];
+    ...untrackedFindings(final).map(({ description }) => description)];
   if (!isDeepStrictEqual(final.sqlite.quick_check, ['ok'])) report.final_leaks.push('SQLite quick_check');
   report.final_credits = checkCredits(warmed, final);
   if (!report.final_credits.ok) report.final_leaks.push('launch disk credit balance');
@@ -1043,7 +1332,15 @@ async function main() {
     Number(meta.services['paperplanes-server']?.flags?.['--max-sandboxes'] ?? 64));
   if ((await inventory()).length) throw new Error('Runtime must start with an empty dedicated fleet');
   mkdirSync(options.out);
-  report = { run_id: runId, host: meta, knee: density.knee,
+  const { 'clone-hook': cloneHook, ...archivedOptions } = options;
+  const fault_plan = plan.map(({ hook, ...fault }) => ({ ...fault, hook_evidence: hook && hookEvidence(hook) }));
+  const cloneEvidence = cloneHook ? hookEvidence([cloneHook]) : undefined;
+  const { provenance, revision } = await archiveInputs(options.out, { run_id: runId,
+    evidence_format: evidenceFormat, replay_version: 1, options: { ...archivedOptions, seconds, fraction }, density, fault_plan,
+    host_helper_sha256: meta.helper_sha256 ?? null, clone_hook_evidence: cloneEvidence });
+  const hooks_verified = (!cloneHook || cloneEvidence.verified) &&
+    fault_plan.every((fault) => !fault.hook_evidence || fault.hook_evidence.verified);
+  report = { run_id: runId, evidence_format: evidenceFormat, provenance, revision, hooks_verified, host: meta, knee: density.knee,
     density_report: relative(options.out, options.density).split(sep).join('/'),
     fraction_requested: fraction, fraction_actual: target / density.knee.last_pass, target, duration_ms: duration,
     maximum_sandbox_hours: target * duration / 3_600_000,
@@ -1076,6 +1373,9 @@ async function main() {
     report.started_unix_ms = Date.now();
     started = performance.now();
     deadline = started + duration;
+    record({ operation: 'soak', outcome: 'start', run_id: runId, time_ms: report.started_unix_ms, warm_sample_id: warmed.sample_id,
+      runtime_sha256: meta.services['paperplanes-server']?.sha256, pilot_sha256: meta.pilot_sha256,
+      host_helper_sha256: meta.helper_sha256 }, started);
     save();
     if (options['host-state']) {
       observeHostState();
@@ -1122,10 +1422,24 @@ async function main() {
     }
     if (started !== undefined) observeHostState();
     await counterRefresh;
+    record({ operation: 'soak', outcome: 'finish', run_id: runId, measured_ms: measuredMs,
+      final_sample_id: report.final_checkpoint?.sample_id, terminal: Boolean(terminalInterruption),
+      run_incomplete: Boolean(report.run_incomplete),
+      run_failed: Boolean(report.error || report.host_state_error || report.cleanup_error ||
+        Object.values(report.package_guard?.after ?? {}).some((item) => item.error)) });
+    try {
+      report.raw_evidence = await archiveLogs(options.out);
+      if (options.release) {
+        const bundle = await readVerifiedArchive(options.out, report);
+        if (bundle) releaseReplay = replaySoak(bundle);
+      }
+    } catch (error) {
+      report.archive_error = error.message;
+    }
     save();
   }
   console.log(readFileSync(join(options.out, 'summary.md'), 'utf8'));
-  if (terminalInterruption || report.error || report.cleanup_error || report.host_state_error ||
+  if (terminalInterruption || report.error || report.cleanup_error || report.archive_error || report.host_state_error ||
       (options.release && report.gate?.status !== 'pass')) process.exitCode = 1;
 }
 
