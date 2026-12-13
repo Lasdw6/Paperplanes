@@ -335,6 +335,15 @@ function finalAudit(final, warm, known, networks, runId) {
   return [...new Set(leaks)];
 }
 
+function replayPilotBuild(manifest, start, finish) {
+  const build = start.pilot_build;
+  if (build && isDeepStrictEqual(build, manifest.pilot_build) &&
+      /^v\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(build.version) && /^[0-9a-f]{40}$/.test(build.commit) &&
+      /^[0-9a-f]{64}$/.test(build.artifact_sha256) && /^[0-9a-f]{64}$/.test(build.binary_sha256) &&
+      build.binary_sha256 === start.pilot_sha256 && build.binary_sha256 === finish.pilot_sha256 &&
+      build.version === finish.pilot_version) return build;
+}
+
 export function replaySoak({ manifest, events, host }) {
   if (manifest.replay_version !== 1 || manifest.evidence_format !== evidenceFormat || !events.length || !host.length) return {};
   const duration = manifest.options?.seconds * 1000;
@@ -411,7 +420,8 @@ export function replaySoak({ manifest, events, host }) {
   const hostInterruptions = interruptions.map((item) => ({
     ...item, affected_operations: counters.interruptions.get(item) ?? {},
   }));
-  return { gate, slis, finalLeaks, final, faults, duration, proof, matchingFaults, start, hostInterruptions };
+  return { gate, slis, finalLeaks, final, faults, duration, proof, matchingFaults, start, hostInterruptions,
+    pilotBuild: replayPilotBuild(manifest, start, finish) };
 }
 
 export function matchesReplay(replayed, report) {

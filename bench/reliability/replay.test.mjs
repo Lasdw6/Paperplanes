@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -24,7 +25,7 @@ const trial = { sandbox_id: uuid(2), outcome: 'ok', original_revision: 1, extend
   extended_expires_ms: epoch + 40, expired_observed_ms: epoch + 50, cleanup_acknowledged: true };
 const lease = { run_id: uuid(3), runtime_version: runtime.version, started_unix_ms: epoch, finished_unix_ms: epoch + 60,
   trials: 1, attempts: 1, success: 1, results: [trial] };
-const pilot = { version: 'v1.2.3', commit: 'b'.repeat(40), binary_sha256: sha('e'), artifact_sha256: sha('f') };
+const pilot = { version: 'v2.3.4', commit: 'b'.repeat(40), binary_sha256: sha('e'), artifact_sha256: sha('f') };
 const metadata = { runtime, pilot, evidence: { soak: 'https://example.test/soak', lease: 'https://example.test/lease' } };
 
 function fixture() {
@@ -70,7 +71,7 @@ function fixture() {
   };
   const warm_sample_id = snapshot(-1);
   mark(0, { operation: 'soak', outcome: 'start', run_id: run, time_ms: epoch, warm_sample_id,
-    runtime_sha256: runtime.binary_sha256, host_helper_sha256: sha('d'), pilot_sha256: pilot.binary_sha256 });
+    runtime_sha256: runtime.binary_sha256, host_helper_sha256: sha('d'), pilot_sha256: pilot.binary_sha256, pilot_build: pilot });
   mark(100, { operation: 'clone-init', outcome: 'ok' });
   const newLanes = (at) => {
     for (const role of ['ci', 'ci', 'agent', 'agent', 'parked', 'parked']) {
@@ -178,6 +179,7 @@ function fixture() {
   for (let at = 0; at < duration; at += 25_000) if (!snapshots.has(at)) snapshot(at);
   const final_sample_id = snapshot(duration + 5000);
   mark(duration + 6000, { operation: 'soak', outcome: 'finish', run_id: run, measured_ms: duration, final_sample_id,
+    pilot_sha256: pilot.binary_sha256, pilot_version: pilot.version,
     run_failed: false, run_incomplete: false, terminal: false });
 
   const host = [...snapshots.values()].sort((a, b) => a.at - b.at).map(({ at, fault, sample_id }) => {
@@ -197,7 +199,7 @@ function fixture() {
     });
   });
   return { host, events: events.sort((a, b) => a.observed_elapsed_ms - b.observed_elapsed_ms).map(archiveEvent), manifest: {
-    evidence_format: 2, replay_version: 1, run_id: run, provenance: 'clean', host_helper_sha256: sha('d'),
+    evidence_format: 2, replay_version: 1, run_id: run, provenance: 'clean', host_helper_sha256: sha('d'), pilot_build: pilot,
     harness: { revision: 'a'.repeat(40), provenance: 'clean' }, clone_hook_evidence: { verified: true },
     density: { tier: 'agent', knee: { last_pass: 8 }, host: { kernel: 'sha256:' + sha('1'), mount: 'sha256:' + sha('2') } },
     options: { release: true, seconds: duration / 1000, fraction: 0.75 }, fault_plan: plan,
@@ -333,6 +335,107 @@ test('a manifest and matching report cannot relabel the run ID in the archived o
   assert.match(pub.render(forged, 'relabeled').output, /Release evidence \*\*pending\*\*/);
 });
 
+test('accepted reports label release metadata that the soak cannot verify', async (t) => {
+  const pub = publisher(t);
+  const genuine = { ...report, raw_evidence: await pub.writeBundle(bundle) };
+  const declared = {
+    ...metadata,
+    runtime: { ...runtime, commit: '1'.repeat(40), guest_image_sha256: sha('2') },
+    pilot: { ...pilot, version: 'v2.0.0', commit: '3'.repeat(40), artifact_sha256: sha('4') },
+  };
+  writeFileSync(join(pub.dir, 'meta.json'), JSON.stringify(declared));
+
+  const { status, stderr, output } = pub.render(genuine, 'declared-identity');
+  assert.equal(status, 0, stderr);
+  assert.match(output, /Release evidence \*\*accepted\*\*/);
+  const rows = output.split('\n');
+  for (const [field, value] of [
+    ['Runtime version and commit (declared)', `${runtime.version} · ${declared.runtime.commit}`],
+    ['Guest image SHA-256 (declared)', declared.runtime.guest_image_sha256],
+    ['Pilot version and commit (declared)', `${declared.pilot.version} · ${declared.pilot.commit}`],
+    ['Pilot release archive SHA-256 (declared)', declared.pilot.artifact_sha256],
+    ['Installed runtime SHA-256', positive.start.runtime_sha256],
+    ['Runtime release binary SHA-256', positive.start.runtime_sha256],
+    ['Installed Pilot SHA-256', positive.start.pilot_sha256],
+  ]) {
+    const row = `| ${field} | ${value} |`;
+    assert.ok(rows.includes(row), row);
+  }
+});
+
+test('verified paired reports satisfy the exact runtime and Pilot release workflow lines', async (t) => {
+  const pub = publisher(t);
+  const genuine = { ...report, raw_evidence: await pub.writeBundle(bundle) };
+  const pilotDir = join(pub.dir, 'pilot');
+
+  const rendered = pub.render(genuine, 'runtime', ['--pilot-output-dir', pilotDir]);
+  assert.equal(rendered.status, 0, rendered.stderr);
+  const pilotReport = readFileSync(join(pilotDir, pilot.version + '.md'), 'utf8');
+  for (const [component, release, body] of [['runtime', runtime, rendered.output], ['pilot', pilot, pilotReport]]) {
+    const lines = body.split('\n');
+    assert.ok(lines.includes(`<!-- paperplanes-reliability ${component} ${release.version} accepted -->`));
+    assert.ok(lines.includes(`<!-- tested-artifact ${release.commit} ${release.artifact_sha256} -->`));
+  }
+});
+
+test('a swapped Pilot archive digest or commit leaves the Pilot report pending', async (t) => {
+  const pub = publisher(t);
+  const genuine = { ...report, raw_evidence: await pub.writeBundle(bundle) };
+  for (const [field, value] of [['artifact_sha256', sha('4')], ['commit', '3'.repeat(40)]]) {
+    const declaredPilot = { ...pilot, [field]: value };
+    writeFileSync(join(pub.dir, 'meta.json'), JSON.stringify({ ...metadata, pilot: declaredPilot }));
+    const pilotDir = join(pub.dir, 'pilot-' + field);
+    const rendered = pub.render(genuine, 'runtime-' + field, ['--pilot-output-dir', pilotDir]);
+    assert.equal(rendered.status, 0, rendered.stderr);
+    assert.match(rendered.output, /<!-- paperplanes-reliability runtime v1\.2\.3 accepted -->/);
+    const pilotReport = readFileSync(join(pilotDir, pilot.version + '.md'), 'utf8');
+    assert.ok(pilotReport.split('\n').includes(`<!-- paperplanes-reliability pilot ${pilot.version} pending -->`));
+    assert.doesNotMatch(pilotReport, /<!-- tested-artifact /);
+    assert.ok(pilotReport.includes(`| Pilot version and commit (declared) | ${pilot.version} · ${declaredPilot.commit} |`));
+    assert.ok(pilotReport.includes(`| Pilot release archive SHA-256 (declared) | ${declaredPilot.artifact_sha256} |`));
+  }
+});
+
+test('Pilot build replay requires agreement in the manifest and both soak boundaries', () => {
+  assert.deepEqual(positive.pilotBuild, pilot);
+  for (const alter of [
+    (copy) => { delete copy.manifest.pilot_build; },
+    (copy) => { copy.manifest.pilot_build = { ...pilot, artifact_sha256: sha('4') }; },
+    (copy) => { copy.events.find((row) => row.operation === 'soak' && row.outcome === 'finish').pilot_sha256 = sha('4'); },
+  ]) {
+    const copy = structuredClone(bundle);
+    alter(copy);
+    const replayed = replaySoak(copy);
+    assert.equal(replayed.gate.status, 'pass');
+    assert.equal(replayed.pilotBuild, undefined);
+  }
+});
+
+test('accepted reports keep local evidence digests fixed when declared links are swapped', async (t) => {
+  const pub = publisher(t);
+  const raw_evidence = await pub.writeBundle(bundle);
+  const genuine = { ...report, raw_evidence };
+  const baseline = pub.render(genuine, 'original-links');
+  const evidence = { soak: metadata.evidence.lease, lease: metadata.evidence.soak };
+  writeFileSync(join(pub.dir, 'meta.json'), JSON.stringify({ ...metadata, evidence }));
+
+  const swapped = pub.render(genuine, 'swapped-links');
+  assert.equal(baseline.status, 0, baseline.stderr);
+  assert.equal(swapped.status, 0, swapped.stderr);
+  assert.match(swapped.output, /Release evidence \*\*accepted\*\*/);
+  const originalLinks = `- Declared evidence links [soak](${metadata.evidence.soak}) · [lease](${metadata.evidence.lease})`;
+  const swappedLinks = `- Declared evidence links [soak](${evidence.soak}) · [lease](${evidence.lease})`;
+  assert.ok(swapped.output.split('\n').includes(swappedLinks));
+  assert.equal(swapped.output, baseline.output.replace(originalLinks, swappedLinks));
+  const rows = swapped.output.split('\n');
+  assert.ok(rows.includes('- **SHA-256 of local evidence used for verification**'));
+  for (const kind of ['inputs', 'events', 'host']) {
+    assert.ok(rows.includes(`  - \`${raw_evidence[kind]}\` \`${raw_evidence[kind + '_sha256']}\``));
+  }
+  const leaseHash = createHash('sha256').update(readFileSync(join(pub.dir, 'lease.json'))).digest('hex');
+  assert.ok(rows.includes(`  - Hosted lease report \`${leaseHash}\``));
+});
+
 test('accepted output ignores forged report measurement fields and uses the observation archive', async (t) => {
   const pub = publisher(t);
   const genuine = { ...report, raw_evidence: await pub.writeBundle(bundle) };
@@ -378,8 +481,14 @@ test('accepted output ignores forged report measurement fields and uses the obse
 
   writeFileSync(join(pub.dir, 'meta.json'), JSON.stringify({ ...metadata, spend_usd: 99999,
     notes: ['forged-note'], exec_workload: 'forged-workload' }));
-  writeFileSync(join(pub.dir, 'lease.json'), JSON.stringify({ ...lease, success_rate: 99999 }));
   assert.equal(pub.render(genuine, 'unverified-context').output, baseline.output);
+
+  const originalLeaseHash = createHash('sha256').update(JSON.stringify(lease)).digest('hex');
+  const modifiedLease = JSON.stringify({ ...lease, success_rate: 99999 });
+  writeFileSync(join(pub.dir, 'lease.json'), modifiedLease);
+  const modifiedLeaseHash = createHash('sha256').update(modifiedLease).digest('hex');
+  assert.equal(pub.render(genuine, 'unverified-lease-claim').output,
+    baseline.output.replace(originalLeaseHash, modifiedLeaseHash));
 });
 
 test('accepted documents reject unverified supplemental fault repeats and interrupted soaks', async (t) => {

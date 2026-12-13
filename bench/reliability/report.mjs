@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { createReadStream, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -34,7 +35,8 @@ if (!versionPattern.test(options.version) || !['runtime', 'pilot'].includes(opti
 
 const read = (file) => JSON.parse(readFileSync(file, 'utf8'));
 const claimedSoak = read(options.soak);
-const leaseReport = options.lease ? read(options.lease) : undefined;
+const leaseBytes = options.lease ? readFileSync(options.lease) : undefined;
+const leaseReport = leaseBytes ? JSON.parse(leaseBytes.toString('utf8')) : undefined;
 const releaseMetadata = read(options.metadata);
 if (!claimedSoak.run_id || !Array.isArray(claimedSoak.faults) || !Number.isFinite(claimedSoak.measured_ms)) {
   throw new Error('Expected a reliability harness report.json');
@@ -216,6 +218,9 @@ if (bundle) {
 }
 const checks = publicationChecks(replayed, claimedSoak, leaseReport, releaseMetadata);
 const accepted = Object.values(checks).every(Boolean);
+const observedPilot = replayed?.pilotBuild;
+const pilotBuild = accepted && observedPilot && ['version', 'commit', 'artifact_sha256', 'binary_sha256']
+  .every((field) => observedPilot[field] === releaseMetadata.pilot[field]) ? observedPilot : undefined;
 if (accepted && (options['fault-retry']?.length || options['interrupted-soak']?.length)) {
   throw new Error('Accepted reports require supplemental runs to be published separately with verified evidence');
 }
@@ -311,14 +316,17 @@ const interruptionRows = interruptionReports.flatMap((report) => (report.host_in
 
 const fields = {
   availability: monthlyAvailability(availability),
-  environment: table(['Field', 'Observed'], [
-    ['Runtime version and commit', text(metadata.runtime?.version) + ' · ' + text(metadata.runtime?.commit)],
-    ['Installed runtime SHA-256', text(runtimeHash)],
-    ['Runtime release binary SHA-256', text(metadata.runtime?.artifact_sha256)],
-    ['Guest image SHA-256', text(metadata.runtime?.guest_image_sha256)],
-    ['Pilot version and commit', text(metadata.pilot?.version) + ' · ' + text(metadata.pilot?.commit)],
-    ['Installed Pilot SHA-256', text(metadata.pilot?.binary_sha256)],
-    ['Pilot release archive SHA-256', text(metadata.pilot?.artifact_sha256)],
+  environment: table(['Field', 'Value'], [
+    ['Runtime version and commit (declared)', text(metadata.runtime?.version) + ' · ' + text(metadata.runtime?.commit)],
+    ['Installed runtime SHA-256' + (accepted ? '' : ' (reported)'), text(runtimeHash)],
+    ['Runtime release binary SHA-256' + (accepted ? '' : ' (declared)'), text(metadata.runtime?.artifact_sha256)],
+    ['Guest image SHA-256 (declared)', text(metadata.runtime?.guest_image_sha256)],
+    ['Pilot version and commit' + (pilotBuild ? '' : ' (declared)'),
+      text(pilotBuild?.version ?? metadata.pilot?.version) + ' · ' + text(pilotBuild?.commit ?? metadata.pilot?.commit)],
+    ['Installed Pilot SHA-256' + (accepted ? '' : ' (declared)'),
+      text(accepted ? replayed.start.pilot_sha256 : metadata.pilot?.binary_sha256)],
+    ['Pilot release archive SHA-256' + (pilotBuild ? '' : ' (declared)'),
+      text(pilotBuild?.artifact_sha256 ?? metadata.pilot?.artifact_sha256)],
     ...(accepted ? [
       ['Host kernel fingerprint', text(soak.host?.kernel)],
       ['Sandbox volume fingerprint', text(soak.host?.mount)],
@@ -354,11 +362,16 @@ const fields = {
         link('Issue', fault.status === 'fail' ? metadata.issues?.[name] : undefined)]);
     })),
   disposition: [
+    ...(accepted ? [
+      '- **SHA-256 of local evidence used for verification**',
+      ...bundle.files.map(({ name, sha256 }) => `  - \`${name}\` \`${sha256}\``),
+      `  - Hosted lease report \`${createHash('sha256').update(leaseBytes).digest('hex')}\``,
+    ] : []),
     ...(soak.provenance && soak.provenance !== 'clean'
       ? ['- Release evidence is ineligible because a run has dirty or unavailable harness provenance.'] : []),
     ...(soak.evidence_format === evidenceFormat && soak.hooks_verified !== true
       ? ['- Release evidence is ineligible because a hook fingerprint is unverified.'] : []),
-    '- Evidence ' + Object.entries(metadata.evidence ?? {}).map(([label, url]) => link(label, url)).join(' · '),
+    '- Declared evidence links ' + Object.entries(metadata.evidence ?? {}).map(([label, url]) => link(label, url)).join(' · '),
     ...Object.entries(metadata.follow_ups ?? {}).map(([label, url]) => '- Follow-up ' + link(label, url)),
     '- Final resource findings ' + text(soak.final_leaks?.join(', ') || (soak.final_leaks ? 'none' : 'unmeasured')),
     '- Failed checks ' + text(soak.gate?.failed?.join(', ') || 'none recorded'),
@@ -378,12 +391,14 @@ function render(component, version, directory) {
   if (!versionPattern.test(version) || subject?.version !== version) {
     throw new Error('Tested component version must match the report filename');
   }
+  const componentAccepted = component === 'runtime' ? accepted : Boolean(pilotBuild);
+  const testedArtifact = component === 'pilot' ? pilotBuild : matchingRelease && subject;
   const reportFields = {
     ...fields,
     title: (component === 'pilot' ? 'Pilot' : 'Runtime') + ' ' + version + ' reliability report',
-    eligibility: `<!-- paperplanes-reliability ${component} ${version} ${accepted ? 'accepted' : 'pending'} -->\n\n` +
-      (matchingRelease ? `<!-- tested-artifact ${subject.commit} ${subject.artifact_sha256} -->\n\n` : '') +
-      'Soak gate **' + text(shownGate ?? 'incomplete') + '**. Release evidence **' + (accepted ? 'accepted' : 'pending') + '**.',
+    eligibility: `<!-- paperplanes-reliability ${component} ${version} ${componentAccepted ? 'accepted' : 'pending'} -->\n\n` +
+      (testedArtifact ? `<!-- tested-artifact ${testedArtifact.commit} ${testedArtifact.artifact_sha256} -->\n\n` : '') +
+      'Soak gate **' + text(shownGate ?? 'incomplete') + '**. Release evidence **' + (componentAccepted ? 'accepted' : 'pending') + '**.',
   };
   return { path: join(directory, version + '.md'), body: reportTemplate.replace(/\{\{(\w+)\}\}/g, (_, key) => reportFields[key]) };
 }

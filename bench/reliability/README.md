@@ -99,8 +99,11 @@ node bench/reliability/run.mjs --density density-agent/report.json \
   --fraction 0.8 --seconds 86400 --host "$METAL_SSH" \
   --host-script /usr/local/libexec/paperplanes-bench/reliability/host.py \
   --out reliability-agent --fault-plan /path/to/faults.json \
+  --pilot-archive /path/to/pilot-linux-x86_64.tar.gz \
   --approve-faults --approve-delete-created --release
 ~~~
+
+For Pilot release evidence, keep the exact staged archive on the runner and pass it with `--pilot-archive`. The runner uses authenticated `gh` to verify the archive's release attestation for the tag reported by the Pilot executable. It matches the archived binary against the running service and records Pilot's build identity in the run manifest and soak events. Pilot publication requires matching release metadata and matching observations at both soak boundaries. The archive and GitHub CLI are optional for runtime-only publication.
 
 Supply `PP_BENCH_URL`, `PP_BENCH_OPERATE_TOKEN` and `PP_BENCH_ADMIN_TOKEN` through the runner's secret store. The soak checks the runtime hashes, stock profile, kernel and sandbox filesystem against the density report. It creates a canary to verify the sampled host and runtime API match. Target concurrency is `max(1, floor(knee.last_pass × fraction))`. Preserve whether the knee was bracketed or is a lower bound. Use 24–72 hours and the default density hold for release runs. Local runs can use `--hold-seconds 20 --baseline-trials 5` and a 30–60 minute soak.
 
