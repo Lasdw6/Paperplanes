@@ -1,0 +1,7 @@
+{
+  "installer": "/srv/upgrade-167-r2/source/install/install.sh",
+  "artifacts": "/srv/paperplanes-candidate",
+  "release": "v0.1.0",
+  "installer_sha256": "52056088b325b08be7a5dc9d1f53bb35101a8a0cc72369a9d5db635cf323b547",
+  "checksums_sha256": "1def344cf75a06e580908736f5536bb0580e437b6b03a6492ec01ea083fceaea"
+}

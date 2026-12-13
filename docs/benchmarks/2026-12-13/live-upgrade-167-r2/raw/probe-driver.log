@@ -1,0 +1,25 @@
+Starting probe a
+a: PASS
+Starting probe b
+Traceback (most recent call last):
+  File "/srv/upgrade-167-r2/probe-scenarios.py", line 504, in invoke
+    result = function(record, *args)
+             ^^^^^^^^^^^^^^^^^^^^^^^
+  File "/srv/upgrade-167-r2/probe-scenarios.py", line 355, in probe_b
+    restart("first_restart", markers)
+  File "/srv/upgrade-167-r2/probe-scenarios.py", line 347, in restart
+    run("systemctl", "restart", NODE, timeout=45)
+  File "/srv/upgrade-167-r2/probe-scenarios.py", line 53, in run
+    return subprocess.run(args, text=True, capture_output=True, timeout=timeout, check=check).stdout.strip()
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/lib/python3.12/subprocess.py", line 571, in run
+    raise CalledProcessError(retcode, process.args,
+subprocess.CalledProcessError: Command '('systemctl', 'restart', 'paperplanes-node.service')' returned non-zero exit status 1.
+
+b: FAIL
+Starting probe c
+c: PASS
+Starting probe d
+d: PASS
+Starting probe e
+e: PASS

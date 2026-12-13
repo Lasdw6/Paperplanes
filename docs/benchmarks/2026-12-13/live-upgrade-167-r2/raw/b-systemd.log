@@ -1,0 +1,13 @@
+2026-12-13T15:01:37.067570+00:00 ip-172-31-44-182 systemd[1]: Stopping paperplanes-node.service - Paperplanes sandbox node...
+2026-12-13T15:01:37.074571+00:00 ip-172-31-44-182 systemd[1]: paperplanes-node.service: Deactivated successfully.
+2026-12-13T15:01:37.074774+00:00 ip-172-31-44-182 systemd[1]: Stopped paperplanes-node.service - Paperplanes sandbox node.
+2026-12-13T15:01:37.074820+00:00 ip-172-31-44-182 systemd[1]: paperplanes-node.service: Consumed 1.111s CPU time, 17.6M memory peak, 0B memory swap peak.
+2026-12-13T15:01:37.090963+00:00 ip-172-31-44-182 systemd[1]: Starting paperplanes-node.service - Paperplanes sandbox node...
+2026-12-13T15:01:37.203960+00:00 ip-172-31-44-182 paperplanes[29304]: Error: Driver("\"ip\" \"link\" \"del\" \"ppv0019f2bb879\": Cannot find device \"ppv0019f2bb879\"")
+2026-12-13T15:01:37.204942+00:00 ip-172-31-44-182 systemd[1]: paperplanes-node.service: Main process exited, code=exited, status=1/FAILURE
+2026-12-13T15:01:37.205034+00:00 ip-172-31-44-182 systemd[1]: paperplanes-node.service: Failed with result 'exit-code'.
+2026-12-13T15:01:37.205233+00:00 ip-172-31-44-182 systemd[1]: Failed to start paperplanes-node.service - Paperplanes sandbox node.
+2026-12-13T15:01:39.265397+00:00 ip-172-31-44-182 systemd[1]: paperplanes-node.service: Scheduled restart job, restart counter is at 1.
+2026-12-13T15:01:39.274818+00:00 ip-172-31-44-182 systemd[1]: Starting paperplanes-node.service - Paperplanes sandbox node...
+2026-12-13T15:01:39.345413+00:00 ip-172-31-44-182 paperplanes[29658]: conntrack v1.4.8 (conntrack-tools): 1287 flow entries have been shown.
+2026-12-13T15:01:39.346211+00:00 ip-172-31-44-182 systemd[1]: Started paperplanes-node.service - Paperplanes sandbox node.

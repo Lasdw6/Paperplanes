@@ -1,0 +1,1108 @@
+{
+  "passed": false,
+  "previous": {
+    "fence": false,
+    "degraded": false,
+    "backup": false,
+    "installed_release": "v0.0.0",
+    "runtime_sha256": "350eca51afbb0fbdf1e8a870ddc7b30158629d011625c9a47e433a354fb51661",
+    "node_pid": 40179,
+    "upgrade-handoff.completed.json": {
+      "version": 4,
+      "operation_id": "e1828e3c-8510-41cd-a764-7e6108868a69",
+      "boot_id": "28f16edf-dbb0-4f4f-91fd-d7197bd320b6",
+      "survivors": [
+        {
+          "sandbox_id": "236dffbe-961c-4561-837d-bcc7e91da262",
+          "instance_id": "236dffbe-961c-4561-837d-bcc7e91da262"
+        },
+        {
+          "sandbox_id": "97e8c70c-cb6d-4c45-8937-a4e3cf778782",
+          "instance_id": "97e8c70c-cb6d-4c45-8937-a4e3cf778782"
+        }
+      ],
+      "acknowledged_survivors": [
+        "236dffbe-961c-4561-837d-bcc7e91da262",
+        "97e8c70c-cb6d-4c45-8937-a4e3cf778782"
+      ],
+      "state": "rolled_back"
+    },
+    "handoff_state": "rolled_back"
+  },
+  "retired_data": "/var/lib/paperplanes-retired-r2-b-repeat",
+  "baseline_install_exit": 0,
+  "forward_exit": 0,
+  "committed": {
+    "fence": false,
+    "degraded": false,
+    "backup": false,
+    "installed_release": "v0.1.0",
+    "runtime_sha256": "75d0847a0435f27d7607ad01a637af7b35cdf72b802fa5d4e251646ed2a18632",
+    "node_pid": 44010,
+    "upgrade-handoff.completed.json": {
+      "version": 4,
+      "operation_id": "51ba1f06-6f62-4eb9-b859-ad934aa810fd",
+      "boot_id": "28f16edf-dbb0-4f4f-91fd-d7197bd320b6",
+      "survivors": [
+        {
+          "sandbox_id": "2b63c992-c9b4-45cd-a6d4-1a7763294d70",
+          "instance_id": "22266123-49e6-42d8-b1c5-a02e79ae4e23"
+        },
+        {
+          "sandbox_id": "3a6b123d-f590-465e-a2c2-70dee0db8b38",
+          "instance_id": "3a6b123d-f590-465e-a2c2-70dee0db8b38"
+        },
+        {
+          "sandbox_id": "42bf09ac-53fd-4d5a-b1ee-2cd3cdbd29f3",
+          "instance_id": "e15c2234-fba5-42c9-a8d2-dd1b5a218c57"
+        },
+        {
+          "sandbox_id": "49b55ca4-01f3-4d80-b0ba-f602e776991f",
+          "instance_id": "49b55ca4-01f3-4d80-b0ba-f602e776991f"
+        },
+        {
+          "sandbox_id": "730633ad-7e6c-48b0-a7dc-94da31ce105a",
+          "instance_id": "7af37967-9e0a-4fb2-aac5-e29552383874"
+        },
+        {
+          "sandbox_id": "78739bff-ca8b-49e0-8c34-1e0700bac074",
+          "instance_id": "ac0f9b09-44e1-4b02-a76e-7e0a85fc276d"
+        },
+        {
+          "sandbox_id": "7b694f93-177b-497a-84b0-d722911067fb",
+          "instance_id": "a1356bd9-8db0-4e24-b06a-df195767d5af"
+        },
+        {
+          "sandbox_id": "8bb0e772-76e6-4d4b-9883-551578b3f9a2",
+          "instance_id": "8bb0e772-76e6-4d4b-9883-551578b3f9a2"
+        },
+        {
+          "sandbox_id": "8d9c5ba4-d881-4597-949e-db4e12de8478",
+          "instance_id": "8d9c5ba4-d881-4597-949e-db4e12de8478"
+        },
+        {
+          "sandbox_id": "a290482e-5a3a-40cb-aac4-8441d8203256",
+          "instance_id": "55fd19bf-88b8-424a-a1ad-4a53b5aca942"
+        },
+        {
+          "sandbox_id": "b0c61fcc-c1b9-4a33-a5cd-03b23861ebe6",
+          "instance_id": "b0e5e9d3-d372-45ec-a5f0-18bd994bd594"
+        },
+        {
+          "sandbox_id": "b8385d09-6fcc-489c-8f66-475ffd86e3ae",
+          "instance_id": "b8385d09-6fcc-489c-8f66-475ffd86e3ae"
+        },
+        {
+          "sandbox_id": "b97a69be-72db-46de-b52f-c2f5ca5f7b6d",
+          "instance_id": "552a9850-849a-4b1c-bfe4-5ae63d1cd342"
+        },
+        {
+          "sandbox_id": "d033c8ed-472d-49bb-86f8-948c3b0b1e2b",
+          "instance_id": "d033c8ed-472d-49bb-86f8-948c3b0b1e2b"
+        },
+        {
+          "sandbox_id": "d0d5d71c-02c5-4488-9588-0ddd426fd39e",
+          "instance_id": "d0d5d71c-02c5-4488-9588-0ddd426fd39e"
+        }
+      ],
+      "acknowledged_survivors": [
+        "2b63c992-c9b4-45cd-a6d4-1a7763294d70",
+        "3a6b123d-f590-465e-a2c2-70dee0db8b38",
+        "42bf09ac-53fd-4d5a-b1ee-2cd3cdbd29f3",
+        "49b55ca4-01f3-4d80-b0ba-f602e776991f",
+        "730633ad-7e6c-48b0-a7dc-94da31ce105a",
+        "78739bff-ca8b-49e0-8c34-1e0700bac074",
+        "7b694f93-177b-497a-84b0-d722911067fb",
+        "8bb0e772-76e6-4d4b-9883-551578b3f9a2",
+        "8d9c5ba4-d881-4597-949e-db4e12de8478",
+        "a290482e-5a3a-40cb-aac4-8441d8203256",
+        "b0c61fcc-c1b9-4a33-a5cd-03b23861ebe6",
+        "b8385d09-6fcc-489c-8f66-475ffd86e3ae",
+        "b97a69be-72db-46de-b52f-c2f5ca5f7b6d",
+        "d033c8ed-472d-49bb-86f8-948c3b0b1e2b",
+        "d0d5d71c-02c5-4488-9588-0ddd426fd39e"
+      ],
+      "state": "committed"
+    },
+    "handoff_state": "committed"
+  },
+  "boot_ids_before": {
+    "8d9c5ba4-d881-4597-949e-db4e12de8478": "f6e2fedc-110f-47d8-ba51-e5ea4c0c87fe",
+    "b8385d09-6fcc-489c-8f66-475ffd86e3ae": "b621e652-9daa-41f9-8255-1c4b52d57129",
+    "d033c8ed-472d-49bb-86f8-948c3b0b1e2b": "211aa40c-28a3-45d9-b5e7-1147114b3481",
+    "49b55ca4-01f3-4d80-b0ba-f602e776991f": "76f5fd52-d48a-45a0-a2c0-593360f7ff86",
+    "d0d5d71c-02c5-4488-9588-0ddd426fd39e": "b584195f-e197-414c-9c1a-00ebd2a1e8bc",
+    "3a6b123d-f590-465e-a2c2-70dee0db8b38": "0e099e2e-5bf8-47c8-b4b2-480cb5d727e7",
+    "8bb0e772-76e6-4d4b-9883-551578b3f9a2": "1590327f-b570-41e0-931a-34702a55c8bf",
+    "7b694f93-177b-497a-84b0-d722911067fb": "d18120d4-e80c-4f24-abd4-982ad91eaa46",
+    "b0c61fcc-c1b9-4a33-a5cd-03b23861ebe6": "0bbbe3e9-022c-4fae-960e-c6a3517e9c97",
+    "730633ad-7e6c-48b0-a7dc-94da31ce105a": "5816a017-d77a-4bb3-8c5e-e41c0b4a2fbc",
+    "78739bff-ca8b-49e0-8c34-1e0700bac074": "af36fe46-108d-493b-9a21-cf93c92605e3",
+    "b97a69be-72db-46de-b52f-c2f5ca5f7b6d": "cb6fc1bc-5f8a-4d1c-b372-eea8c4b5133e",
+    "a290482e-5a3a-40cb-aac4-8441d8203256": "d38ede0a-9004-44d8-9659-0b6160c4a156",
+    "2b63c992-c9b4-45cd-a6d4-1a7763294d70": "1063d027-1038-4ca6-ae0f-af6c2a0cfcb1",
+    "42bf09ac-53fd-4d5a-b1ee-2cd3cdbd29f3": "005ecd80-1ed5-45d3-91af-6e7457170b11"
+  },
+  "firecracker_before": {
+    "2b63c992-c9b4-45cd-a6d4-1a7763294d70": {
+      "instance_id": "22266123-49e6-42d8-b1c5-a02e79ae4e23",
+      "pid": 43133,
+      "start_ticks": 74883
+    },
+    "3a6b123d-f590-465e-a2c2-70dee0db8b38": {
+      "instance_id": "3a6b123d-f590-465e-a2c2-70dee0db8b38",
+      "pid": 43094,
+      "start_ticks": 74589
+    },
+    "42bf09ac-53fd-4d5a-b1ee-2cd3cdbd29f3": {
+      "instance_id": "e15c2234-fba5-42c9-a8d2-dd1b5a218c57",
+      "pid": 43129,
+      "start_ticks": 74881
+    },
+    "49b55ca4-01f3-4d80-b0ba-f602e776991f": {
+      "instance_id": "49b55ca4-01f3-4d80-b0ba-f602e776991f",
+      "pid": 43078,
+      "start_ticks": 74136
+    },
+    "730633ad-7e6c-48b0-a7dc-94da31ce105a": {
+      "instance_id": "7af37967-9e0a-4fb2-aac5-e29552383874",
+      "pid": 43149,
+      "start_ticks": 74895
+    },
+    "78739bff-ca8b-49e0-8c34-1e0700bac074": {
+      "instance_id": "ac0f9b09-44e1-4b02-a76e-7e0a85fc276d",
+      "pid": 43145,
+      "start_ticks": 74892
+    },
+    "7b694f93-177b-497a-84b0-d722911067fb": {
+      "instance_id": "a1356bd9-8db0-4e24-b06a-df195767d5af",
+      "pid": 43266,
+      "start_ticks": 74902
+    },
+    "8bb0e772-76e6-4d4b-9883-551578b3f9a2": {
+      "instance_id": "8bb0e772-76e6-4d4b-9883-551578b3f9a2",
+      "pid": 43103,
+      "start_ticks": 74811
+    },
+    "8d9c5ba4-d881-4597-949e-db4e12de8478": {
+      "instance_id": "8d9c5ba4-d881-4597-949e-db4e12de8478",
+      "pid": 42839,
+      "start_ticks": 73805
+    },
+    "a290482e-5a3a-40cb-aac4-8441d8203256": {
+      "instance_id": "55fd19bf-88b8-424a-a1ad-4a53b5aca942",
+      "pid": 43137,
+      "start_ticks": 74886
+    },
+    "b0c61fcc-c1b9-4a33-a5cd-03b23861ebe6": {
+      "instance_id": "b0e5e9d3-d372-45ec-a5f0-18bd994bd594",
+      "pid": 43154,
+      "start_ticks": 74896
+    },
+    "b8385d09-6fcc-489c-8f66-475ffd86e3ae": {
+      "instance_id": "b8385d09-6fcc-489c-8f66-475ffd86e3ae",
+      "pid": 43064,
+      "start_ticks": 73916
+    },
+    "b97a69be-72db-46de-b52f-c2f5ca5f7b6d": {
+      "instance_id": "552a9850-849a-4b1c-bfe4-5ae63d1cd342",
+      "pid": 43141,
+      "start_ticks": 74889
+    },
+    "d033c8ed-472d-49bb-86f8-948c3b0b1e2b": {
+      "instance_id": "d033c8ed-472d-49bb-86f8-948c3b0b1e2b",
+      "pid": 43071,
+      "start_ticks": 74025
+    },
+    "d0d5d71c-02c5-4488-9588-0ddd426fd39e": {
+      "instance_id": "d0d5d71c-02c5-4488-9588-0ddd426fd39e",
+      "pid": 43086,
+      "start_ticks": 74361
+    }
+  },
+  "first_restart": {
+    "before": {
+      "fence": false,
+      "degraded": false,
+      "backup": false,
+      "installed_release": "v0.1.0",
+      "runtime_sha256": "75d0847a0435f27d7607ad01a637af7b35cdf72b802fa5d4e251646ed2a18632",
+      "node_pid": 44010,
+      "upgrade-handoff.completed.json": {
+        "version": 4,
+        "operation_id": "51ba1f06-6f62-4eb9-b859-ad934aa810fd",
+        "boot_id": "28f16edf-dbb0-4f4f-91fd-d7197bd320b6",
+        "survivors": [
+          {
+            "sandbox_id": "2b63c992-c9b4-45cd-a6d4-1a7763294d70",
+            "instance_id": "22266123-49e6-42d8-b1c5-a02e79ae4e23"
+          },
+          {
+            "sandbox_id": "3a6b123d-f590-465e-a2c2-70dee0db8b38",
+            "instance_id": "3a6b123d-f590-465e-a2c2-70dee0db8b38"
+          },
+          {
+            "sandbox_id": "42bf09ac-53fd-4d5a-b1ee-2cd3cdbd29f3",
+            "instance_id": "e15c2234-fba5-42c9-a8d2-dd1b5a218c57"
+          },
+          {
+            "sandbox_id": "49b55ca4-01f3-4d80-b0ba-f602e776991f",
+            "instance_id": "49b55ca4-01f3-4d80-b0ba-f602e776991f"
+          },
+          {
+            "sandbox_id": "730633ad-7e6c-48b0-a7dc-94da31ce105a",
+            "instance_id": "7af37967-9e0a-4fb2-aac5-e29552383874"
+          },
+          {
+            "sandbox_id": "78739bff-ca8b-49e0-8c34-1e0700bac074",
+            "instance_id": "ac0f9b09-44e1-4b02-a76e-7e0a85fc276d"
+          },
+          {
+            "sandbox_id": "7b694f93-177b-497a-84b0-d722911067fb",
+            "instance_id": "a1356bd9-8db0-4e24-b06a-df195767d5af"
+          },
+          {
+            "sandbox_id": "8bb0e772-76e6-4d4b-9883-551578b3f9a2",
+            "instance_id": "8bb0e772-76e6-4d4b-9883-551578b3f9a2"
+          },
+          {
+            "sandbox_id": "8d9c5ba4-d881-4597-949e-db4e12de8478",
+            "instance_id": "8d9c5ba4-d881-4597-949e-db4e12de8478"
+          },
+          {
+            "sandbox_id": "a290482e-5a3a-40cb-aac4-8441d8203256",
+            "instance_id": "55fd19bf-88b8-424a-a1ad-4a53b5aca942"
+          },
+          {
+            "sandbox_id": "b0c61fcc-c1b9-4a33-a5cd-03b23861ebe6",
+            "instance_id": "b0e5e9d3-d372-45ec-a5f0-18bd994bd594"
+          },
+          {
+            "sandbox_id": "b8385d09-6fcc-489c-8f66-475ffd86e3ae",
+            "instance_id": "b8385d09-6fcc-489c-8f66-475ffd86e3ae"
+          },
+          {
+            "sandbox_id": "b97a69be-72db-46de-b52f-c2f5ca5f7b6d",
+            "instance_id": "552a9850-849a-4b1c-bfe4-5ae63d1cd342"
+          },
+          {
+            "sandbox_id": "d033c8ed-472d-49bb-86f8-948c3b0b1e2b",
+            "instance_id": "d033c8ed-472d-49bb-86f8-948c3b0b1e2b"
+          },
+          {
+            "sandbox_id": "d0d5d71c-02c5-4488-9588-0ddd426fd39e",
+            "instance_id": "d0d5d71c-02c5-4488-9588-0ddd426fd39e"
+          }
+        ],
+        "acknowledged_survivors": [
+          "2b63c992-c9b4-45cd-a6d4-1a7763294d70",
+          "3a6b123d-f590-465e-a2c2-70dee0db8b38",
+          "42bf09ac-53fd-4d5a-b1ee-2cd3cdbd29f3",
+          "49b55ca4-01f3-4d80-b0ba-f602e776991f",
+          "730633ad-7e6c-48b0-a7dc-94da31ce105a",
+          "78739bff-ca8b-49e0-8c34-1e0700bac074",
+          "7b694f93-177b-497a-84b0-d722911067fb",
+          "8bb0e772-76e6-4d4b-9883-551578b3f9a2",
+          "8d9c5ba4-d881-4597-949e-db4e12de8478",
+          "a290482e-5a3a-40cb-aac4-8441d8203256",
+          "b0c61fcc-c1b9-4a33-a5cd-03b23861ebe6",
+          "b8385d09-6fcc-489c-8f66-475ffd86e3ae",
+          "b97a69be-72db-46de-b52f-c2f5ca5f7b6d",
+          "d033c8ed-472d-49bb-86f8-948c3b0b1e2b",
+          "d0d5d71c-02c5-4488-9588-0ddd426fd39e"
+        ],
+        "state": "committed"
+      },
+      "handoff_state": "committed"
+    },
+    "systemctl": {
+      "exit": 1,
+      "stdout": "",
+      "stderr": "Job for paperplanes-node.service failed because the control process exited with error code.\nSee \"systemctl status paperplanes-node.service\" and \"journalctl -xeu paperplanes-node.service\" for details.\n",
+      "started_ms": 1797174440364,
+      "finished_ms": 1797174440558
+    },
+    "ready": true,
+    "after": {
+      "fence": false,
+      "degraded": false,
+      "backup": false,
+      "installed_release": "v0.1.0",
+      "runtime_sha256": "75d0847a0435f27d7607ad01a637af7b35cdf72b802fa5d4e251646ed2a18632",
+      "node_pid": 0,
+      "upgrade-handoff.completed.json": {
+        "version": 4,
+        "operation_id": "51ba1f06-6f62-4eb9-b859-ad934aa810fd",
+        "boot_id": "28f16edf-dbb0-4f4f-91fd-d7197bd320b6",
+        "survivors": [
+          {
+            "sandbox_id": "2b63c992-c9b4-45cd-a6d4-1a7763294d70",
+            "instance_id": "22266123-49e6-42d8-b1c5-a02e79ae4e23"
+          },
+          {
+            "sandbox_id": "3a6b123d-f590-465e-a2c2-70dee0db8b38",
+            "instance_id": "3a6b123d-f590-465e-a2c2-70dee0db8b38"
+          },
+          {
+            "sandbox_id": "42bf09ac-53fd-4d5a-b1ee-2cd3cdbd29f3",
+            "instance_id": "e15c2234-fba5-42c9-a8d2-dd1b5a218c57"
+          },
+          {
+            "sandbox_id": "49b55ca4-01f3-4d80-b0ba-f602e776991f",
+            "instance_id": "49b55ca4-01f3-4d80-b0ba-f602e776991f"
+          },
+          {
+            "sandbox_id": "730633ad-7e6c-48b0-a7dc-94da31ce105a",
+            "instance_id": "7af37967-9e0a-4fb2-aac5-e29552383874"
+          },
+          {
+            "sandbox_id": "78739bff-ca8b-49e0-8c34-1e0700bac074",
+            "instance_id": "ac0f9b09-44e1-4b02-a76e-7e0a85fc276d"
+          },
+          {
+            "sandbox_id": "7b694f93-177b-497a-84b0-d722911067fb",
+            "instance_id": "a1356bd9-8db0-4e24-b06a-df195767d5af"
+          },
+          {
+            "sandbox_id": "8bb0e772-76e6-4d4b-9883-551578b3f9a2",
+            "instance_id": "8bb0e772-76e6-4d4b-9883-551578b3f9a2"
+          },
+          {
+            "sandbox_id": "8d9c5ba4-d881-4597-949e-db4e12de8478",
+            "instance_id": "8d9c5ba4-d881-4597-949e-db4e12de8478"
+          },
+          {
+            "sandbox_id": "a290482e-5a3a-40cb-aac4-8441d8203256",
+            "instance_id": "55fd19bf-88b8-424a-a1ad-4a53b5aca942"
+          },
+          {
+            "sandbox_id": "b0c61fcc-c1b9-4a33-a5cd-03b23861ebe6",
+            "instance_id": "b0e5e9d3-d372-45ec-a5f0-18bd994bd594"
+          },
+          {
+            "sandbox_id": "b8385d09-6fcc-489c-8f66-475ffd86e3ae",
+            "instance_id": "b8385d09-6fcc-489c-8f66-475ffd86e3ae"
+          },
+          {
+            "sandbox_id": "b97a69be-72db-46de-b52f-c2f5ca5f7b6d",
+            "instance_id": "552a9850-849a-4b1c-bfe4-5ae63d1cd342"
+          },
+          {
+            "sandbox_id": "d033c8ed-472d-49bb-86f8-948c3b0b1e2b",
+            "instance_id": "d033c8ed-472d-49bb-86f8-948c3b0b1e2b"
+          },
+          {
+            "sandbox_id": "d0d5d71c-02c5-4488-9588-0ddd426fd39e",
+            "instance_id": "d0d5d71c-02c5-4488-9588-0ddd426fd39e"
+          }
+        ],
+        "acknowledged_survivors": [
+          "2b63c992-c9b4-45cd-a6d4-1a7763294d70",
+          "3a6b123d-f590-465e-a2c2-70dee0db8b38",
+          "42bf09ac-53fd-4d5a-b1ee-2cd3cdbd29f3",
+          "49b55ca4-01f3-4d80-b0ba-f602e776991f",
+          "730633ad-7e6c-48b0-a7dc-94da31ce105a",
+          "78739bff-ca8b-49e0-8c34-1e0700bac074",
+          "7b694f93-177b-497a-84b0-d722911067fb",
+          "8bb0e772-76e6-4d4b-9883-551578b3f9a2",
+          "8d9c5ba4-d881-4597-949e-db4e12de8478",
+          "a290482e-5a3a-40cb-aac4-8441d8203256",
+          "b0c61fcc-c1b9-4a33-a5cd-03b23861ebe6",
+          "b8385d09-6fcc-489c-8f66-475ffd86e3ae",
+          "b97a69be-72db-46de-b52f-c2f5ca5f7b6d",
+          "d033c8ed-472d-49bb-86f8-948c3b0b1e2b",
+          "d0d5d71c-02c5-4488-9588-0ddd426fd39e"
+        ],
+        "state": "committed"
+      },
+      "handoff_state": "committed"
+    },
+    "catalog": {
+      "8d9c5ba4-d881-4597-949e-db4e12de8478": {
+        "id": "8d9c5ba4-d881-4597-949e-db4e12de8478",
+        "profile_id": "agent",
+        "template_id": "agent",
+        "node_id": "local-firecracker",
+        "state": "running",
+        "labels": {
+          "bench.upgrade-167-r2": "b-repeat"
+        },
+        "created_at_ms": 1797174380558
+      },
+      "b8385d09-6fcc-489c-8f66-475ffd86e3ae": {
+        "id": "b8385d09-6fcc-489c-8f66-475ffd86e3ae",
+        "profile_id": "agent",
+        "template_id": "agent",
+        "node_id": "local-firecracker",
+        "state": "running",
+        "labels": {
+          "bench.upgrade-167-r2": "b-repeat"
+        },
+        "created_at_ms": 1797174400286
+      },
+      "d033c8ed-472d-49bb-86f8-948c3b0b1e2b": {
+        "id": "d033c8ed-472d-49bb-86f8-948c3b0b1e2b",
+        "profile_id": "agent",
+        "template_id": "agent",
+        "node_id": "local-firecracker",
+        "state": "running",
+        "labels": {
+          "bench.upgrade-167-r2": "b-repeat"
+        },
+        "created_at_ms": 1797174401378
+      },
+      "49b55ca4-01f3-4d80-b0ba-f602e776991f": {
+        "id": "49b55ca4-01f3-4d80-b0ba-f602e776991f",
+        "profile_id": "agent",
+        "template_id": "agent",
+        "node_id": "local-firecracker",
+        "state": "running",
+        "labels": {
+          "bench.upgrade-167-r2": "b-repeat"
+        },
+        "created_at_ms": 1797174402481
+      },
+      "d0d5d71c-02c5-4488-9588-0ddd426fd39e": {
+        "id": "d0d5d71c-02c5-4488-9588-0ddd426fd39e",
+        "profile_id": "agent",
+        "template_id": "agent",
+        "node_id": "local-firecracker",
+        "state": "running",
+        "labels": {
+          "bench.upgrade-167-r2": "b-repeat"
+        },
+        "created_at_ms": 1797174404189
+      },
+      "3a6b123d-f590-465e-a2c2-70dee0db8b38": {
+        "id": "3a6b123d-f590-465e-a2c2-70dee0db8b38",
+        "profile_id": "agent",
+        "template_id": "agent",
+        "node_id": "local-firecracker",
+        "state": "running",
+        "labels": {
+          "bench.upgrade-167-r2": "b-repeat"
+        },
+        "created_at_ms": 1797174406466
+      },
+      "8bb0e772-76e6-4d4b-9883-551578b3f9a2": {
+        "id": "8bb0e772-76e6-4d4b-9883-551578b3f9a2",
+        "profile_id": "agent",
+        "template_id": "agent",
+        "node_id": "local-firecracker",
+        "state": "running",
+        "labels": {
+          "bench.upgrade-167-r2": "b-repeat"
+        },
+        "created_at_ms": 1797174408738
+      },
+      "7b694f93-177b-497a-84b0-d722911067fb": {
+        "id": "7b694f93-177b-497a-84b0-d722911067fb",
+        "profile_id": "agent",
+        "template_id": "agent",
+        "node_id": "local-firecracker",
+        "state": "running",
+        "labels": {
+          "bench.upgrade-167-r2": "b-repeat"
+        },
+        "created_at_ms": 1797174410337
+      },
+      "b0c61fcc-c1b9-4a33-a5cd-03b23861ebe6": {
+        "id": "b0c61fcc-c1b9-4a33-a5cd-03b23861ebe6",
+        "profile_id": "agent",
+        "template_id": "agent",
+        "node_id": "local-firecracker",
+        "state": "running",
+        "labels": {
+          "bench.upgrade-167-r2": "b-repeat"
+        },
+        "created_at_ms": 1797174410406
+      },
+      "730633ad-7e6c-48b0-a7dc-94da31ce105a": {
+        "id": "730633ad-7e6c-48b0-a7dc-94da31ce105a",
+        "profile_id": "agent",
+        "template_id": "agent",
+        "node_id": "local-firecracker",
+        "state": "running",
+        "labels": {
+          "bench.upgrade-167-r2": "b-repeat"
+        },
+        "created_at_ms": 1797174410474
+      },
+      "78739bff-ca8b-49e0-8c34-1e0700bac074": {
+        "id": "78739bff-ca8b-49e0-8c34-1e0700bac074",
+        "profile_id": "agent",
+        "template_id": "agent",
+        "node_id": "local-firecracker",
+        "state": "running",
+        "labels": {
+          "bench.upgrade-167-r2": "b-repeat"
+        },
+        "created_at_ms": 1797174410539
+      },
+      "b97a69be-72db-46de-b52f-c2f5ca5f7b6d": {
+        "id": "b97a69be-72db-46de-b52f-c2f5ca5f7b6d",
+        "profile_id": "agent",
+        "template_id": "agent",
+        "node_id": "local-firecracker",
+        "state": "running",
+        "labels": {
+          "bench.upgrade-167-r2": "b-repeat"
+        },
+        "created_at_ms": 1797174410605
+      },
+      "a290482e-5a3a-40cb-aac4-8441d8203256": {
+        "id": "a290482e-5a3a-40cb-aac4-8441d8203256",
+        "profile_id": "agent",
+        "template_id": "agent",
+        "node_id": "local-firecracker",
+        "state": "running",
+        "labels": {
+          "bench.upgrade-167-r2": "b-repeat"
+        },
+        "created_at_ms": 1797174410669
+      },
+      "2b63c992-c9b4-45cd-a6d4-1a7763294d70": {
+        "id": "2b63c992-c9b4-45cd-a6d4-1a7763294d70",
+        "profile_id": "agent",
+        "template_id": "agent",
+        "node_id": "local-firecracker",
+        "state": "running",
+        "labels": {
+          "bench.upgrade-167-r2": "b-repeat"
+        },
+        "created_at_ms": 1797174410734
+      },
+      "42bf09ac-53fd-4d5a-b1ee-2cd3cdbd29f3": {
+        "id": "42bf09ac-53fd-4d5a-b1ee-2cd3cdbd29f3",
+        "profile_id": "agent",
+        "template_id": "agent",
+        "node_id": "local-firecracker",
+        "state": "running",
+        "labels": {
+          "bench.upgrade-167-r2": "b-repeat"
+        },
+        "created_at_ms": 1797174410799
+      }
+    },
+    "guests": {
+      "8d9c5ba4-d881-4597-949e-db4e12de8478": {
+        "same_firecracker_process": false,
+        "started_ms": 1797174440650,
+        "finished_ms": 1797174442867,
+        "error": "HTTP Error 410: Gone"
+      },
+      "b8385d09-6fcc-489c-8f66-475ffd86e3ae": {
+        "same_firecracker_process": false,
+        "started_ms": 1797174440650,
+        "finished_ms": 1797174442886,
+        "error": "HTTP Error 410: Gone"
+      },
+      "d033c8ed-472d-49bb-86f8-948c3b0b1e2b": {
+        "same_firecracker_process": false,
+        "started_ms": 1797174440650,
+        "finished_ms": 1797174442883,
+        "error": "HTTP Error 410: Gone"
+      },
+      "49b55ca4-01f3-4d80-b0ba-f602e776991f": {
+        "same_firecracker_process": false,
+        "started_ms": 1797174440651,
+        "finished_ms": 1797174442883,
+        "error": "HTTP Error 410: Gone"
+      },
+      "d0d5d71c-02c5-4488-9588-0ddd426fd39e": {
+        "same_firecracker_process": false,
+        "started_ms": 1797174440651,
+        "finished_ms": 1797174442886,
+        "error": "HTTP Error 410: Gone"
+      },
+      "3a6b123d-f590-465e-a2c2-70dee0db8b38": {
+        "same_firecracker_process": false,
+        "started_ms": 1797174440652,
+        "finished_ms": 1797174442892,
+        "error": "HTTP Error 410: Gone"
+      },
+      "8bb0e772-76e6-4d4b-9883-551578b3f9a2": {
+        "same_firecracker_process": false,
+        "started_ms": 1797174440652,
+        "finished_ms": 1797174442870,
+        "error": "HTTP Error 410: Gone"
+      },
+      "7b694f93-177b-497a-84b0-d722911067fb": {
+        "same_firecracker_process": false,
+        "started_ms": 1797174440652,
+        "finished_ms": 1797174442896,
+        "error": "HTTP Error 410: Gone"
+      },
+      "b0c61fcc-c1b9-4a33-a5cd-03b23861ebe6": {
+        "same_firecracker_process": false,
+        "started_ms": 1797174440653,
+        "finished_ms": 1797174442895,
+        "error": "HTTP Error 410: Gone"
+      },
+      "730633ad-7e6c-48b0-a7dc-94da31ce105a": {
+        "same_firecracker_process": false,
+        "started_ms": 1797174440653,
+        "finished_ms": 1797174442896,
+        "error": "HTTP Error 410: Gone"
+      },
+      "78739bff-ca8b-49e0-8c34-1e0700bac074": {
+        "same_firecracker_process": false,
+        "started_ms": 1797174440653,
+        "finished_ms": 1797174442896,
+        "error": "HTTP Error 410: Gone"
+      },
+      "b97a69be-72db-46de-b52f-c2f5ca5f7b6d": {
+        "same_firecracker_process": false,
+        "started_ms": 1797174440653,
+        "finished_ms": 1797174442897,
+        "error": "HTTP Error 410: Gone"
+      },
+      "a290482e-5a3a-40cb-aac4-8441d8203256": {
+        "same_firecracker_process": false,
+        "started_ms": 1797174440654,
+        "finished_ms": 1797174442897,
+        "error": "HTTP Error 410: Gone"
+      },
+      "2b63c992-c9b4-45cd-a6d4-1a7763294d70": {
+        "same_firecracker_process": false,
+        "started_ms": 1797174440654,
+        "finished_ms": 1797174442896,
+        "error": "HTTP Error 410: Gone"
+      },
+      "42bf09ac-53fd-4d5a-b1ee-2cd3cdbd29f3": {
+        "same_firecracker_process": false,
+        "started_ms": 1797174440654,
+        "finished_ms": 1797174442897,
+        "error": "HTTP Error 410: Gone"
+      }
+    },
+    "command_samples": {
+      "8d9c5ba4-d881-4597-949e-db4e12de8478": [
+        {
+          "started_ms": 1797174440159,
+          "finished_ms": 1797174440164,
+          "boot_id": "f6e2fedc-110f-47d8-ba51-e5ea4c0c87fe"
+        },
+        {
+          "started_ms": 1797174440415,
+          "finished_ms": 1797174442850,
+          "error": "HTTP Error 410: Gone"
+        }
+      ],
+      "b8385d09-6fcc-489c-8f66-475ffd86e3ae": [
+        {
+          "started_ms": 1797174440159,
+          "finished_ms": 1797174440165,
+          "boot_id": "b621e652-9daa-41f9-8255-1c4b52d57129"
+        },
+        {
+          "started_ms": 1797174440415,
+          "finished_ms": 1797174442860,
+          "error": "HTTP Error 410: Gone"
+        }
+      ],
+      "d033c8ed-472d-49bb-86f8-948c3b0b1e2b": [
+        {
+          "started_ms": 1797174440160,
+          "finished_ms": 1797174440165,
+          "boot_id": "211aa40c-28a3-45d9-b5e7-1147114b3481"
+        },
+        {
+          "started_ms": 1797174440415,
+          "finished_ms": 1797174442867,
+          "error": "HTTP Error 410: Gone"
+        }
+      ],
+      "49b55ca4-01f3-4d80-b0ba-f602e776991f": [
+        {
+          "started_ms": 1797174440160,
+          "finished_ms": 1797174440165,
+          "boot_id": "76f5fd52-d48a-45a0-a2c0-593360f7ff86"
+        },
+        {
+          "started_ms": 1797174440415,
+          "finished_ms": 1797174442856,
+          "error": "HTTP Error 410: Gone"
+        }
+      ],
+      "d0d5d71c-02c5-4488-9588-0ddd426fd39e": [
+        {
+          "started_ms": 1797174440160,
+          "finished_ms": 1797174440165,
+          "boot_id": "b584195f-e197-414c-9c1a-00ebd2a1e8bc"
+        },
+        {
+          "started_ms": 1797174440415,
+          "finished_ms": 1797174442886,
+          "error": "HTTP Error 410: Gone"
+        }
+      ],
+      "3a6b123d-f590-465e-a2c2-70dee0db8b38": [
+        {
+          "started_ms": 1797174440160,
+          "finished_ms": 1797174440167,
+          "boot_id": "0e099e2e-5bf8-47c8-b4b2-480cb5d727e7"
+        },
+        {
+          "started_ms": 1797174440417,
+          "finished_ms": 1797174442892,
+          "error": "HTTP Error 410: Gone"
+        }
+      ],
+      "8bb0e772-76e6-4d4b-9883-551578b3f9a2": [
+        {
+          "started_ms": 1797174440161,
+          "finished_ms": 1797174440165,
+          "boot_id": "1590327f-b570-41e0-931a-34702a55c8bf"
+        },
+        {
+          "started_ms": 1797174440415,
+          "finished_ms": 1797174442853,
+          "error": "HTTP Error 410: Gone"
+        }
+      ],
+      "7b694f93-177b-497a-84b0-d722911067fb": [
+        {
+          "started_ms": 1797174440161,
+          "finished_ms": 1797174440166,
+          "boot_id": "d18120d4-e80c-4f24-abd4-982ad91eaa46"
+        },
+        {
+          "started_ms": 1797174440416,
+          "finished_ms": 1797174442873,
+          "error": "HTTP Error 410: Gone"
+        }
+      ],
+      "b0c61fcc-c1b9-4a33-a5cd-03b23861ebe6": [
+        {
+          "started_ms": 1797174440161,
+          "finished_ms": 1797174440166,
+          "boot_id": "0bbbe3e9-022c-4fae-960e-c6a3517e9c97"
+        },
+        {
+          "started_ms": 1797174440416,
+          "finished_ms": 1797174442883,
+          "error": "HTTP Error 410: Gone"
+        }
+      ],
+      "730633ad-7e6c-48b0-a7dc-94da31ce105a": [
+        {
+          "started_ms": 1797174440162,
+          "finished_ms": 1797174440166,
+          "boot_id": "5816a017-d77a-4bb3-8c5e-e41c0b4a2fbc"
+        },
+        {
+          "started_ms": 1797174440416,
+          "finished_ms": 1797174442863,
+          "error": "HTTP Error 410: Gone"
+        }
+      ],
+      "78739bff-ca8b-49e0-8c34-1e0700bac074": [
+        {
+          "started_ms": 1797174440162,
+          "finished_ms": 1797174440166,
+          "boot_id": "af36fe46-108d-493b-9a21-cf93c92605e3"
+        },
+        {
+          "started_ms": 1797174440417,
+          "finished_ms": 1797174442870,
+          "error": "HTTP Error 410: Gone"
+        }
+      ],
+      "b97a69be-72db-46de-b52f-c2f5ca5f7b6d": [
+        {
+          "started_ms": 1797174440162,
+          "finished_ms": 1797174440168,
+          "boot_id": "cb6fc1bc-5f8a-4d1c-b372-eea8c4b5133e"
+        },
+        {
+          "started_ms": 1797174440418,
+          "finished_ms": 1797174442876,
+          "error": "HTTP Error 410: Gone"
+        }
+      ],
+      "a290482e-5a3a-40cb-aac4-8441d8203256": [
+        {
+          "started_ms": 1797174440163,
+          "finished_ms": 1797174440167,
+          "boot_id": "d38ede0a-9004-44d8-9659-0b6160c4a156"
+        },
+        {
+          "started_ms": 1797174440418,
+          "finished_ms": 1797174442879,
+          "error": "HTTP Error 410: Gone"
+        }
+      ],
+      "2b63c992-c9b4-45cd-a6d4-1a7763294d70": [
+        {
+          "started_ms": 1797174440163,
+          "finished_ms": 1797174440168,
+          "boot_id": "1063d027-1038-4ca6-ae0f-af6c2a0cfcb1"
+        },
+        {
+          "started_ms": 1797174440418,
+          "finished_ms": 1797174442895,
+          "error": "HTTP Error 410: Gone"
+        }
+      ],
+      "42bf09ac-53fd-4d5a-b1ee-2cd3cdbd29f3": [
+        {
+          "started_ms": 1797174440163,
+          "finished_ms": 1797174440168,
+          "boot_id": "005ecd80-1ed5-45d3-91af-6e7457170b11"
+        },
+        {
+          "started_ms": 1797174440418,
+          "finished_ms": 1797174442889,
+          "error": "HTTP Error 410: Gone"
+        }
+      ]
+    }
+  },
+  "new_sandbox": {
+    "4f1a9934-98b9-4887-b88f-d21e5c5022fa": "3d0fc95d-1625-4bd3-9d9f-8b301e0737b6"
+  },
+  "firecracker_before_second": {
+    "4f1a9934-98b9-4887-b88f-d21e5c5022fa": {
+      "instance_id": "4f1a9934-98b9-4887-b88f-d21e5c5022fa",
+      "pid": 45654,
+      "start_ticks": 80048
+    }
+  },
+  "second_restart": {
+    "before": {
+      "fence": false,
+      "degraded": false,
+      "backup": false,
+      "installed_release": "v0.1.0",
+      "runtime_sha256": "75d0847a0435f27d7607ad01a637af7b35cdf72b802fa5d4e251646ed2a18632",
+      "node_pid": 44799,
+      "upgrade-handoff.completed.json": {
+        "version": 4,
+        "operation_id": "51ba1f06-6f62-4eb9-b859-ad934aa810fd",
+        "boot_id": "28f16edf-dbb0-4f4f-91fd-d7197bd320b6",
+        "survivors": [
+          {
+            "sandbox_id": "2b63c992-c9b4-45cd-a6d4-1a7763294d70",
+            "instance_id": "22266123-49e6-42d8-b1c5-a02e79ae4e23"
+          },
+          {
+            "sandbox_id": "3a6b123d-f590-465e-a2c2-70dee0db8b38",
+            "instance_id": "3a6b123d-f590-465e-a2c2-70dee0db8b38"
+          },
+          {
+            "sandbox_id": "42bf09ac-53fd-4d5a-b1ee-2cd3cdbd29f3",
+            "instance_id": "e15c2234-fba5-42c9-a8d2-dd1b5a218c57"
+          },
+          {
+            "sandbox_id": "49b55ca4-01f3-4d80-b0ba-f602e776991f",
+            "instance_id": "49b55ca4-01f3-4d80-b0ba-f602e776991f"
+          },
+          {
+            "sandbox_id": "730633ad-7e6c-48b0-a7dc-94da31ce105a",
+            "instance_id": "7af37967-9e0a-4fb2-aac5-e29552383874"
+          },
+          {
+            "sandbox_id": "78739bff-ca8b-49e0-8c34-1e0700bac074",
+            "instance_id": "ac0f9b09-44e1-4b02-a76e-7e0a85fc276d"
+          },
+          {
+            "sandbox_id": "7b694f93-177b-497a-84b0-d722911067fb",
+            "instance_id": "a1356bd9-8db0-4e24-b06a-df195767d5af"
+          },
+          {
+            "sandbox_id": "8bb0e772-76e6-4d4b-9883-551578b3f9a2",
+            "instance_id": "8bb0e772-76e6-4d4b-9883-551578b3f9a2"
+          },
+          {
+            "sandbox_id": "8d9c5ba4-d881-4597-949e-db4e12de8478",
+            "instance_id": "8d9c5ba4-d881-4597-949e-db4e12de8478"
+          },
+          {
+            "sandbox_id": "a290482e-5a3a-40cb-aac4-8441d8203256",
+            "instance_id": "55fd19bf-88b8-424a-a1ad-4a53b5aca942"
+          },
+          {
+            "sandbox_id": "b0c61fcc-c1b9-4a33-a5cd-03b23861ebe6",
+            "instance_id": "b0e5e9d3-d372-45ec-a5f0-18bd994bd594"
+          },
+          {
+            "sandbox_id": "b8385d09-6fcc-489c-8f66-475ffd86e3ae",
+            "instance_id": "b8385d09-6fcc-489c-8f66-475ffd86e3ae"
+          },
+          {
+            "sandbox_id": "b97a69be-72db-46de-b52f-c2f5ca5f7b6d",
+            "instance_id": "552a9850-849a-4b1c-bfe4-5ae63d1cd342"
+          },
+          {
+            "sandbox_id": "d033c8ed-472d-49bb-86f8-948c3b0b1e2b",
+            "instance_id": "d033c8ed-472d-49bb-86f8-948c3b0b1e2b"
+          },
+          {
+            "sandbox_id": "d0d5d71c-02c5-4488-9588-0ddd426fd39e",
+            "instance_id": "d0d5d71c-02c5-4488-9588-0ddd426fd39e"
+          }
+        ],
+        "acknowledged_survivors": [
+          "2b63c992-c9b4-45cd-a6d4-1a7763294d70",
+          "3a6b123d-f590-465e-a2c2-70dee0db8b38",
+          "42bf09ac-53fd-4d5a-b1ee-2cd3cdbd29f3",
+          "49b55ca4-01f3-4d80-b0ba-f602e776991f",
+          "730633ad-7e6c-48b0-a7dc-94da31ce105a",
+          "78739bff-ca8b-49e0-8c34-1e0700bac074",
+          "7b694f93-177b-497a-84b0-d722911067fb",
+          "8bb0e772-76e6-4d4b-9883-551578b3f9a2",
+          "8d9c5ba4-d881-4597-949e-db4e12de8478",
+          "a290482e-5a3a-40cb-aac4-8441d8203256",
+          "b0c61fcc-c1b9-4a33-a5cd-03b23861ebe6",
+          "b8385d09-6fcc-489c-8f66-475ffd86e3ae",
+          "b97a69be-72db-46de-b52f-c2f5ca5f7b6d",
+          "d033c8ed-472d-49bb-86f8-948c3b0b1e2b",
+          "d0d5d71c-02c5-4488-9588-0ddd426fd39e"
+        ],
+        "state": "committed"
+      },
+      "handoff_state": "committed"
+    },
+    "systemctl": {
+      "exit": 0,
+      "stdout": "",
+      "stderr": "",
+      "started_ms": 1797174463069,
+      "finished_ms": 1797174473084
+    },
+    "ready": true,
+    "after": {
+      "fence": false,
+      "degraded": false,
+      "backup": false,
+      "installed_release": "v0.1.0",
+      "runtime_sha256": "75d0847a0435f27d7607ad01a637af7b35cdf72b802fa5d4e251646ed2a18632",
+      "node_pid": 46064,
+      "upgrade-handoff.completed.json": {
+        "version": 4,
+        "operation_id": "51ba1f06-6f62-4eb9-b859-ad934aa810fd",
+        "boot_id": "28f16edf-dbb0-4f4f-91fd-d7197bd320b6",
+        "survivors": [
+          {
+            "sandbox_id": "2b63c992-c9b4-45cd-a6d4-1a7763294d70",
+            "instance_id": "22266123-49e6-42d8-b1c5-a02e79ae4e23"
+          },
+          {
+            "sandbox_id": "3a6b123d-f590-465e-a2c2-70dee0db8b38",
+            "instance_id": "3a6b123d-f590-465e-a2c2-70dee0db8b38"
+          },
+          {
+            "sandbox_id": "42bf09ac-53fd-4d5a-b1ee-2cd3cdbd29f3",
+            "instance_id": "e15c2234-fba5-42c9-a8d2-dd1b5a218c57"
+          },
+          {
+            "sandbox_id": "49b55ca4-01f3-4d80-b0ba-f602e776991f",
+            "instance_id": "49b55ca4-01f3-4d80-b0ba-f602e776991f"
+          },
+          {
+            "sandbox_id": "730633ad-7e6c-48b0-a7dc-94da31ce105a",
+            "instance_id": "7af37967-9e0a-4fb2-aac5-e29552383874"
+          },
+          {
+            "sandbox_id": "78739bff-ca8b-49e0-8c34-1e0700bac074",
+            "instance_id": "ac0f9b09-44e1-4b02-a76e-7e0a85fc276d"
+          },
+          {
+            "sandbox_id": "7b694f93-177b-497a-84b0-d722911067fb",
+            "instance_id": "a1356bd9-8db0-4e24-b06a-df195767d5af"
+          },
+          {
+            "sandbox_id": "8bb0e772-76e6-4d4b-9883-551578b3f9a2",
+            "instance_id": "8bb0e772-76e6-4d4b-9883-551578b3f9a2"
+          },
+          {
+            "sandbox_id": "8d9c5ba4-d881-4597-949e-db4e12de8478",
+            "instance_id": "8d9c5ba4-d881-4597-949e-db4e12de8478"
+          },
+          {
+            "sandbox_id": "a290482e-5a3a-40cb-aac4-8441d8203256",
+            "instance_id": "55fd19bf-88b8-424a-a1ad-4a53b5aca942"
+          },
+          {
+            "sandbox_id": "b0c61fcc-c1b9-4a33-a5cd-03b23861ebe6",
+            "instance_id": "b0e5e9d3-d372-45ec-a5f0-18bd994bd594"
+          },
+          {
+            "sandbox_id": "b8385d09-6fcc-489c-8f66-475ffd86e3ae",
+            "instance_id": "b8385d09-6fcc-489c-8f66-475ffd86e3ae"
+          },
+          {
+            "sandbox_id": "b97a69be-72db-46de-b52f-c2f5ca5f7b6d",
+            "instance_id": "552a9850-849a-4b1c-bfe4-5ae63d1cd342"
+          },
+          {
+            "sandbox_id": "d033c8ed-472d-49bb-86f8-948c3b0b1e2b",
+            "instance_id": "d033c8ed-472d-49bb-86f8-948c3b0b1e2b"
+          },
+          {
+            "sandbox_id": "d0d5d71c-02c5-4488-9588-0ddd426fd39e",
+            "instance_id": "d0d5d71c-02c5-4488-9588-0ddd426fd39e"
+          }
+        ],
+        "acknowledged_survivors": [
+          "2b63c992-c9b4-45cd-a6d4-1a7763294d70",
+          "3a6b123d-f590-465e-a2c2-70dee0db8b38",
+          "42bf09ac-53fd-4d5a-b1ee-2cd3cdbd29f3",
+          "49b55ca4-01f3-4d80-b0ba-f602e776991f",
+          "730633ad-7e6c-48b0-a7dc-94da31ce105a",
+          "78739bff-ca8b-49e0-8c34-1e0700bac074",
+          "7b694f93-177b-497a-84b0-d722911067fb",
+          "8bb0e772-76e6-4d4b-9883-551578b3f9a2",
+          "8d9c5ba4-d881-4597-949e-db4e12de8478",
+          "a290482e-5a3a-40cb-aac4-8441d8203256",
+          "b0c61fcc-c1b9-4a33-a5cd-03b23861ebe6",
+          "b8385d09-6fcc-489c-8f66-475ffd86e3ae",
+          "b97a69be-72db-46de-b52f-c2f5ca5f7b6d",
+          "d033c8ed-472d-49bb-86f8-948c3b0b1e2b",
+          "d0d5d71c-02c5-4488-9588-0ddd426fd39e"
+        ],
+        "state": "committed"
+      },
+      "handoff_state": "committed"
+    },
+    "catalog": {},
+    "guests": {
+      "4f1a9934-98b9-4887-b88f-d21e5c5022fa": {
+        "same_firecracker_process": false,
+        "started_ms": 1797174473179,
+        "finished_ms": 1797174473179,
+        "error": "HTTP Error 410: Gone"
+      }
+    },
+    "command_samples": {
+      "4f1a9934-98b9-4887-b88f-d21e5c5022fa": [
+        {
+          "started_ms": 1797174462868,
+          "finished_ms": 1797174462874,
+          "boot_id": "3d0fc95d-1625-4bd3-9d9f-8b301e0737b6"
+        },
+        {
+          "started_ms": 1797174463125,
+          "finished_ms": 1797174466127,
+          "error": "HTTP Error 500: Internal Server Error"
+        },
+        {
+          "started_ms": 1797174466378,
+          "finished_ms": 1797174469380,
+          "error": "HTTP Error 500: Internal Server Error"
+        },
+        {
+          "started_ms": 1797174469630,
+          "finished_ms": 1797174472632,
+          "error": "HTTP Error 500: Internal Server Error"
+        },
+        {
+          "started_ms": 1797174472883,
+          "finished_ms": 1797174473088,
+          "error": "HTTP Error 410: Gone"
+        }
+      ]
+    }
+  }
+}

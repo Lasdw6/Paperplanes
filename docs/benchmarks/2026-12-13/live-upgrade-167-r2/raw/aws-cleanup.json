@@ -1,0 +1,246 @@
+{
+  "profile": "pprplanes",
+  "region": "us-east-2",
+  "ami": "ami-064e9f551eeaee19a",
+  "tags": [
+    {
+      "Key": "Run",
+      "Value": "upgrade-167-r2"
+    },
+    {
+      "Key": "Purpose",
+      "Value": "pp-test"
+    },
+    {
+      "Key": "Owner",
+      "Value": "claude"
+    }
+  ],
+  "previous_instance_before_replacement": [
+    {
+      "id": "i-00ee206f4ad2141b4",
+      "state": "terminated"
+    }
+  ],
+  "previous_instance_checked_at": "2026-12-13T14:52:59+00:00",
+  "preflight_describe": {
+    "instances": [],
+    "volumes": [],
+    "security_groups": [],
+    "keypairs": [],
+    "enis": [],
+    "spot_requests": []
+  },
+  "created_role": true,
+  "created_profile": true,
+  "security_group": "sg-09a07b6b3d03b39d1",
+  "launch_attempts": [
+    {
+      "at": "2026-12-13T14:53:28+00:00",
+      "az": "us-east-2a",
+      "error": "ec2 run-instances: aws: [ERROR]: An error occurred (InsufficientInstanceCapacity) when calling the RunInstances operation (reached max retries: 2): There is no Spot capacity available that matches your request."
+    },
+    {
+      "at": "2026-12-13T14:53:36+00:00",
+      "az": "us-east-2b",
+      "error": "ec2 run-instances: aws: [ERROR]: An error occurred (InsufficientInstanceCapacity) when calling the RunInstances operation (reached max retries: 2): We currently do not have sufficient c5.metal capacity in the Availability Zone you requested (us-east-2b). Our system will be working on provisioning additional capacity. You can currently get c5.metal capacity by not specifying an Availability Zone in your request or choosing us-east-2a, us-east-2c."
+    },
+    {
+      "at": "2026-12-13T14:53:45+00:00",
+      "az": "us-east-2c"
+    }
+  ],
+  "instance": {
+    "id": "i-075ad843466657127",
+    "spot": "sir-7vqr2wtg"
+  },
+  "host_inventory": [
+    {
+      "id": "i-075ad843466657127",
+      "type": "c5.metal",
+      "az": "us-east-2c",
+      "ami": "ami-064e9f551eeaee19a",
+      "life": "spot",
+      "volumes": [
+        {
+          "AttachTime": "2026-12-13T14:53:50+00:00",
+          "DeleteOnTermination": true,
+          "Status": "attached",
+          "VolumeId": "vol-03e90b2755a8a6796",
+          "EbsCardIndex": 0
+        },
+        {
+          "AttachTime": "2026-12-13T14:53:49.675000+00:00",
+          "DeleteOnTermination": true,
+          "Status": "attached",
+          "VolumeId": "vol-0f9da091257362cee",
+          "EbsCardIndex": 0
+        }
+      ],
+      "enis": [
+        "eni-0a26a620d58f210a4"
+      ]
+    }
+  ],
+  "main_command_id": "33874b3d-f1dd-491c-84f4-b31555a2ef9a",
+  "main_command": {
+    "Status": "Success",
+    "ResponseCode": 0,
+    "ExecutionElapsedTime": "PT4M44.213S"
+  },
+  "ssm_evidence_archive_sha256": "adb982f745e421ea9e71b45b1497d1d25f5eb62e1743fbbf5652a564dc92d4dd",
+  "probes_command_id": "6439c6c3-5e6f-49b4-916c-ff904e341c2e",
+  "probes_command": {
+    "Status": "Failed",
+    "ResponseCode": 1,
+    "ExecutionElapsedTime": "PT5M16.967S"
+  },
+  "repair_commands": {
+    "probes": {
+      "CommandId": "95dcf4f1-7926-43d0-848c-faea836bb103",
+      "Status": "Failed",
+      "ResponseCode": 1
+    }
+  },
+  "cleanup_started": "2026-12-13T15:08:11+00:00",
+  "cancel_spot": {
+    "CancelledSpotInstanceRequests": [
+      {
+        "SpotInstanceRequestId": "sir-7vqr2wtg",
+        "State": "cancelled"
+      }
+    ]
+  },
+  "termination": {
+    "TerminatingInstances": [
+      {
+        "InstanceId": "i-075ad843466657127",
+        "CurrentState": {
+          "Code": 32,
+          "Name": "shutting-down"
+        },
+        "PreviousState": {
+          "Code": 16,
+          "Name": "running"
+        }
+      }
+    ]
+  },
+  "remove_role_from_profile": null,
+  "delete_profile": null,
+  "detach_role_policy": null,
+  "delete_role": null,
+  "describe_instance": [
+    {
+      "id": "i-075ad843466657127",
+      "state": "shutting-down"
+    }
+  ],
+  "instance_final": [
+    {
+      "id": "i-075ad843466657127",
+      "state": "shutting-down"
+    }
+  ],
+  "final_describe_at": "2026-12-13T15:13:11+00:00",
+  "final_describe": {
+    "instances": [
+      {
+        "id": "i-075ad843466657127",
+        "state": "shutting-down"
+      }
+    ],
+    "volumes": [
+      "vol-0f9da091257362cee",
+      "vol-03e90b2755a8a6796"
+    ],
+    "security_groups": [
+      "sg-09a07b6b3d03b39d1"
+    ],
+    "keypairs": [],
+    "enis": [
+      "eni-0a26a620d58f210a4"
+    ],
+    "spot_requests": []
+  },
+  "force_termination": {
+    "TerminatingInstances": [
+      {
+        "InstanceId": "i-075ad843466657127",
+        "CurrentState": {
+          "Code": 32,
+          "Name": "shutting-down"
+        },
+        "PreviousState": {
+          "Code": 32,
+          "Name": "shutting-down"
+        }
+      }
+    ]
+  },
+  "final_describe_error": "ec2 describe-volumes: aws: [ERROR]: An error occurred (429) when calling the CreateOAuth2Token operation: Rate exceeded.",
+  "previous_cleanup_checks": [
+    {
+      "cleanup_started": "2026-12-13T15:08:11+00:00",
+      "termination": {
+        "TerminatingInstances": [
+          {
+            "InstanceId": "i-075ad843466657127",
+            "CurrentState": {
+              "Code": 32,
+              "Name": "shutting-down"
+            },
+            "PreviousState": {
+              "Code": 16,
+              "Name": "running"
+            }
+          }
+        ]
+      },
+      "force_termination": {
+        "TerminatingInstances": [
+          {
+            "InstanceId": "i-075ad843466657127",
+            "CurrentState": {
+              "Code": 32,
+              "Name": "shutting-down"
+            },
+            "PreviousState": {
+              "Code": 32,
+              "Name": "shutting-down"
+            }
+          }
+        ]
+      },
+      "final_describe_at": "2026-12-13T15:13:11+00:00",
+      "final_describe": {
+        "instances": [
+          {
+            "id": "i-075ad843466657127",
+            "state": "shutting-down"
+          }
+        ],
+        "volumes": [
+          "vol-0f9da091257362cee",
+          "vol-03e90b2755a8a6796"
+        ],
+        "security_groups": [
+          "sg-09a07b6b3d03b39d1"
+        ],
+        "keypairs": [],
+        "enis": [
+          "eni-0a26a620d58f210a4"
+        ],
+        "spot_requests": []
+      },
+      "instance_final": [
+        {
+          "id": "i-075ad843466657127",
+          "state": "shutting-down"
+        }
+      ],
+      "final_describe_error": "ec2 describe-volumes: aws: [ERROR]: An error occurred (429) when calling the CreateOAuth2Token operation: Rate exceeded."
+    }
+  ],
+  "cleanup_resumed_at": "2026-12-13T15:14:06+00:00"
+}

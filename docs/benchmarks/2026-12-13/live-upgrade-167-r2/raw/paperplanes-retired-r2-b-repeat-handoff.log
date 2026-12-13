@@ -1,0 +1,13 @@
+2026-12-13T15:02:53+00:00 started upgrade 25b30b96-9917-41fe-820c-986d46d1164f
+2026-12-13T15:02:53+00:00 quiesced upgrade 25b30b96-9917-41fe-820c-986d46d1164f
+2026-12-13T15:03:04+00:00 rollback requested
+2026-12-13T15:03:05+00:00 rollback verified
+2026-12-13T15:03:24+00:00 started upgrade e1828e3c-8510-41cd-a764-7e6108868a69
+2026-12-13T15:03:26+00:00 quiesced upgrade e1828e3c-8510-41cd-a764-7e6108868a69
+2026-12-13T15:04:17+00:00 rollback requested
+2026-12-13T15:04:47+00:00 rollback degraded; catalog read-only; backup retained
+2026-12-13T15:04:48+00:00 rollback incomplete; backup retained
+2026-12-13T15:04:48+00:00 rollback requested
+2026-12-13T15:05:18+00:00 rollback degraded; catalog read-only; backup retained
+2026-12-13T15:05:20+00:00 rollback requested
+2026-12-13T15:05:21+00:00 rollback verified

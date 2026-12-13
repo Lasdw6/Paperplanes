@@ -1,0 +1,19 @@
+{
+  "prior_state": "shutting-down",
+  "at": "2026-12-13T14:38:48.6079625Z",
+  "result": {
+    "TerminatingInstances": [
+      {
+        "InstanceId": "i-00ee206f4ad2141b4",
+        "CurrentState": {
+          "Code": 32,
+          "Name": "shutting-down"
+        },
+        "PreviousState": {
+          "Code": 32,
+          "Name": "shutting-down"
+        }
+      }
+    ]
+  }
+}

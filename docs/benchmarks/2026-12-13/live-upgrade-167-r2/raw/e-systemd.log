@@ -1,0 +1,294 @@
+2026-12-13T15:03:24.673428+00:00 ip-172-31-44-182 systemd[1]: Stopping paperplanes-server.service - Paperplanes runtime API...
+2026-12-13T15:03:24.677441+00:00 ip-172-31-44-182 systemd[1]: paperplanes-server.service: Deactivated successfully.
+2026-12-13T15:03:24.677813+00:00 ip-172-31-44-182 systemd[1]: Stopped paperplanes-server.service - Paperplanes runtime API.
+2026-12-13T15:03:26.439444+00:00 ip-172-31-44-182 systemd[1]: Stopping paperplanes-node.service - Paperplanes sandbox node...
+2026-12-13T15:03:36.635631+00:00 ip-172-31-44-182 systemd[1]: paperplanes-node.service: Deactivated successfully.
+2026-12-13T15:03:36.636098+00:00 ip-172-31-44-182 systemd[1]: Stopped paperplanes-node.service - Paperplanes sandbox node.
+2026-12-13T15:03:36.636294+00:00 ip-172-31-44-182 systemd[1]: paperplanes-node.service: Consumed 20.276s CPU time, 34.6M memory peak, 0B memory swap peak.
+2026-12-13T15:03:47.010747+00:00 ip-172-31-44-182 systemd[1]: Starting paperplanes-node.service - Paperplanes sandbox node...
+2026-12-13T15:03:47.027991+00:00 ip-172-31-44-182 paperplanes[34644]: Error: Driver("Permission denied (os error 13)")
+2026-12-13T15:03:47.028540+00:00 ip-172-31-44-182 systemd[1]: paperplanes-node.service: Main process exited, code=exited, status=1/FAILURE
+2026-12-13T15:03:47.028705+00:00 ip-172-31-44-182 systemd[1]: paperplanes-node.service: Failed with result 'exit-code'.
+2026-12-13T15:03:47.028889+00:00 ip-172-31-44-182 systemd[1]: Failed to start paperplanes-node.service - Paperplanes sandbox node.
+2026-12-13T15:03:47.031882+00:00 ip-172-31-44-182 systemd[1]: Started paperplanes-server.service - Paperplanes runtime API.
+2026-12-13T15:03:49.029143+00:00 ip-172-31-44-182 systemd[1]: paperplanes-node.service: Scheduled restart job, restart counter is at 1.
+2026-12-13T15:03:49.042933+00:00 ip-172-31-44-182 systemd[1]: Starting paperplanes-node.service - Paperplanes sandbox node...
+2026-12-13T15:03:49.061674+00:00 ip-172-31-44-182 paperplanes[34848]: Error: Driver("Permission denied (os error 13)")
+2026-12-13T15:03:49.063068+00:00 ip-172-31-44-182 systemd[1]: paperplanes-node.service: Main process exited, code=exited, status=1/FAILURE
+2026-12-13T15:03:49.063155+00:00 ip-172-31-44-182 systemd[1]: paperplanes-node.service: Failed with result 'exit-code'.
+2026-12-13T15:03:49.063335+00:00 ip-172-31-44-182 systemd[1]: Failed to start paperplanes-node.service - Paperplanes sandbox node.
+2026-12-13T15:03:51.265708+00:00 ip-172-31-44-182 systemd[1]: paperplanes-node.service: Scheduled restart job, restart counter is at 2.
+2026-12-13T15:03:51.274874+00:00 ip-172-31-44-182 systemd[1]: Starting paperplanes-node.service - Paperplanes sandbox node...
+2026-12-13T15:03:51.294371+00:00 ip-172-31-44-182 paperplanes[34954]: Error: Driver("Permission denied (os error 13)")
+2026-12-13T15:03:51.295345+00:00 ip-172-31-44-182 systemd[1]: paperplanes-node.service: Main process exited, code=exited, status=1/FAILURE
+2026-12-13T15:03:51.295464+00:00 ip-172-31-44-182 systemd[1]: paperplanes-node.service: Failed with result 'exit-code'.
+2026-12-13T15:03:51.295652+00:00 ip-172-31-44-182 systemd[1]: Failed to start paperplanes-node.service - Paperplanes sandbox node.
+2026-12-13T15:03:53.515735+00:00 ip-172-31-44-182 systemd[1]: paperplanes-node.service: Scheduled restart job, restart counter is at 3.
+2026-12-13T15:03:53.525639+00:00 ip-172-31-44-182 systemd[1]: Starting paperplanes-node.service - Paperplanes sandbox node...
+2026-12-13T15:03:53.543236+00:00 ip-172-31-44-182 paperplanes[35059]: Error: Driver("Permission denied (os error 13)")
+2026-12-13T15:03:53.544175+00:00 ip-172-31-44-182 systemd[1]: paperplanes-node.service: Main process exited, code=exited, status=1/FAILURE
+2026-12-13T15:03:53.544277+00:00 ip-172-31-44-182 systemd[1]: paperplanes-node.service: Failed with result 'exit-code'.
+2026-12-13T15:03:53.544478+00:00 ip-172-31-44-182 systemd[1]: Failed to start paperplanes-node.service - Paperplanes sandbox node.
+2026-12-13T15:03:55.765794+00:00 ip-172-31-44-182 systemd[1]: paperplanes-node.service: Scheduled restart job, restart counter is at 4.
+2026-12-13T15:03:55.775802+00:00 ip-172-31-44-182 systemd[1]: Starting paperplanes-node.service - Paperplanes sandbox node...
+2026-12-13T15:03:55.794231+00:00 ip-172-31-44-182 paperplanes[35164]: Error: Driver("Permission denied (os error 13)")
+2026-12-13T15:03:55.795176+00:00 ip-172-31-44-182 systemd[1]: paperplanes-node.service: Main process exited, code=exited, status=1/FAILURE
+2026-12-13T15:03:55.795275+00:00 ip-172-31-44-182 systemd[1]: paperplanes-node.service: Failed with result 'exit-code'.
+2026-12-13T15:03:55.795485+00:00 ip-172-31-44-182 systemd[1]: Failed to start paperplanes-node.service - Paperplanes sandbox node.
+2026-12-13T15:03:58.015218+00:00 ip-172-31-44-182 systemd[1]: paperplanes-node.service: Scheduled restart job, restart counter is at 5.
+2026-12-13T15:03:58.024640+00:00 ip-172-31-44-182 systemd[1]: Starting paperplanes-node.service - Paperplanes sandbox node...
+2026-12-13T15:03:58.044242+00:00 ip-172-31-44-182 paperplanes[35269]: Error: Driver("Permission denied (os error 13)")
+2026-12-13T15:03:58.044988+00:00 ip-172-31-44-182 systemd[1]: paperplanes-node.service: Main process exited, code=exited, status=1/FAILURE
+2026-12-13T15:03:58.045086+00:00 ip-172-31-44-182 systemd[1]: paperplanes-node.service: Failed with result 'exit-code'.
+2026-12-13T15:03:58.045277+00:00 ip-172-31-44-182 systemd[1]: Failed to start paperplanes-node.service - Paperplanes sandbox node.
+2026-12-13T15:04:00.111032+00:00 ip-172-31-44-182 systemd[1]: paperplanes-node.service: Scheduled restart job, restart counter is at 6.
+2026-12-13T15:04:00.124857+00:00 ip-172-31-44-182 systemd[1]: Starting paperplanes-node.service - Paperplanes sandbox node...
+2026-12-13T15:04:00.143660+00:00 ip-172-31-44-182 paperplanes[35376]: Error: Driver("Permission denied (os error 13)")
+2026-12-13T15:04:00.144972+00:00 ip-172-31-44-182 systemd[1]: paperplanes-node.service: Main process exited, code=exited, status=1/FAILURE
+2026-12-13T15:04:00.145056+00:00 ip-172-31-44-182 systemd[1]: paperplanes-node.service: Failed with result 'exit-code'.
+2026-12-13T15:04:00.145244+00:00 ip-172-31-44-182 systemd[1]: Failed to start paperplanes-node.service - Paperplanes sandbox node.
+2026-12-13T15:04:02.265882+00:00 ip-172-31-44-182 systemd[1]: paperplanes-node.service: Scheduled restart job, restart counter is at 7.
+2026-12-13T15:04:02.278701+00:00 ip-172-31-44-182 systemd[1]: Starting paperplanes-node.service - Paperplanes sandbox node...
+2026-12-13T15:04:02.296353+00:00 ip-172-31-44-182 paperplanes[35482]: Error: Driver("Permission denied (os error 13)")
+2026-12-13T15:04:02.297442+00:00 ip-172-31-44-182 systemd[1]: paperplanes-node.service: Main process exited, code=exited, status=1/FAILURE
+2026-12-13T15:04:02.297544+00:00 ip-172-31-44-182 systemd[1]: paperplanes-node.service: Failed with result 'exit-code'.
+2026-12-13T15:04:02.297755+00:00 ip-172-31-44-182 systemd[1]: Failed to start paperplanes-node.service - Paperplanes sandbox node.
+2026-12-13T15:04:04.515238+00:00 ip-172-31-44-182 systemd[1]: paperplanes-node.service: Scheduled restart job, restart counter is at 8.
+2026-12-13T15:04:04.531759+00:00 ip-172-31-44-182 systemd[1]: Starting paperplanes-node.service - Paperplanes sandbox node...
+2026-12-13T15:04:04.550335+00:00 ip-172-31-44-182 paperplanes[35587]: Error: Driver("Permission denied (os error 13)")
+2026-12-13T15:04:04.551259+00:00 ip-172-31-44-182 systemd[1]: paperplanes-node.service: Main process exited, code=exited, status=1/FAILURE
+2026-12-13T15:04:04.551367+00:00 ip-172-31-44-182 systemd[1]: paperplanes-node.service: Failed with result 'exit-code'.
+2026-12-13T15:04:04.551568+00:00 ip-172-31-44-182 systemd[1]: Failed to start paperplanes-node.service - Paperplanes sandbox node.
+2026-12-13T15:04:06.765835+00:00 ip-172-31-44-182 systemd[1]: paperplanes-node.service: Scheduled restart job, restart counter is at 9.
+2026-12-13T15:04:06.799621+00:00 ip-172-31-44-182 systemd[1]: Starting paperplanes-node.service - Paperplanes sandbox node...
+2026-12-13T15:04:06.835059+00:00 ip-172-31-44-182 paperplanes[35692]: Error: Driver("Permission denied (os error 13)")
+2026-12-13T15:04:06.835583+00:00 ip-172-31-44-182 systemd[1]: paperplanes-node.service: Main process exited, code=exited, status=1/FAILURE
+2026-12-13T15:04:06.835670+00:00 ip-172-31-44-182 systemd[1]: paperplanes-node.service: Failed with result 'exit-code'.
+2026-12-13T15:04:06.835840+00:00 ip-172-31-44-182 systemd[1]: Failed to start paperplanes-node.service - Paperplanes sandbox node.
+2026-12-13T15:04:09.015273+00:00 ip-172-31-44-182 systemd[1]: paperplanes-node.service: Scheduled restart job, restart counter is at 10.
+2026-12-13T15:04:09.024693+00:00 ip-172-31-44-182 systemd[1]: Starting paperplanes-node.service - Paperplanes sandbox node...
+2026-12-13T15:04:09.042000+00:00 ip-172-31-44-182 paperplanes[35798]: Error: Driver("Permission denied (os error 13)")
+2026-12-13T15:04:09.042948+00:00 ip-172-31-44-182 systemd[1]: paperplanes-node.service: Main process exited, code=exited, status=1/FAILURE
+2026-12-13T15:04:09.043052+00:00 ip-172-31-44-182 systemd[1]: paperplanes-node.service: Failed with result 'exit-code'.
+2026-12-13T15:04:09.043239+00:00 ip-172-31-44-182 systemd[1]: Failed to start paperplanes-node.service - Paperplanes sandbox node.
+2026-12-13T15:04:11.194646+00:00 ip-172-31-44-182 systemd[1]: paperplanes-node.service: Scheduled restart job, restart counter is at 11.
+2026-12-13T15:04:11.203580+00:00 ip-172-31-44-182 systemd[1]: Starting paperplanes-node.service - Paperplanes sandbox node...
+2026-12-13T15:04:11.221099+00:00 ip-172-31-44-182 paperplanes[35904]: Error: Driver("Permission denied (os error 13)")
+2026-12-13T15:04:11.222444+00:00 ip-172-31-44-182 systemd[1]: paperplanes-node.service: Main process exited, code=exited, status=1/FAILURE
+2026-12-13T15:04:11.222537+00:00 ip-172-31-44-182 systemd[1]: paperplanes-node.service: Failed with result 'exit-code'.
+2026-12-13T15:04:11.222707+00:00 ip-172-31-44-182 systemd[1]: Failed to start paperplanes-node.service - Paperplanes sandbox node.
+2026-12-13T15:04:13.265281+00:00 ip-172-31-44-182 systemd[1]: paperplanes-node.service: Scheduled restart job, restart counter is at 12.
+2026-12-13T15:04:13.278894+00:00 ip-172-31-44-182 systemd[1]: Starting paperplanes-node.service - Paperplanes sandbox node...
+2026-12-13T15:04:13.297171+00:00 ip-172-31-44-182 paperplanes[36010]: Error: Driver("Permission denied (os error 13)")
+2026-12-13T15:04:13.298177+00:00 ip-172-31-44-182 systemd[1]: paperplanes-node.service: Main process exited, code=exited, status=1/FAILURE
+2026-12-13T15:04:13.298286+00:00 ip-172-31-44-182 systemd[1]: paperplanes-node.service: Failed with result 'exit-code'.
+2026-12-13T15:04:13.298483+00:00 ip-172-31-44-182 systemd[1]: Failed to start paperplanes-node.service - Paperplanes sandbox node.
+2026-12-13T15:04:15.515250+00:00 ip-172-31-44-182 systemd[1]: paperplanes-node.service: Scheduled restart job, restart counter is at 13.
+2026-12-13T15:04:15.526696+00:00 ip-172-31-44-182 systemd[1]: Starting paperplanes-node.service - Paperplanes sandbox node...
+2026-12-13T15:04:15.543971+00:00 ip-172-31-44-182 paperplanes[36115]: Error: Driver("Permission denied (os error 13)")
+2026-12-13T15:04:15.544870+00:00 ip-172-31-44-182 systemd[1]: paperplanes-node.service: Main process exited, code=exited, status=1/FAILURE
+2026-12-13T15:04:15.544968+00:00 ip-172-31-44-182 systemd[1]: paperplanes-node.service: Failed with result 'exit-code'.
+2026-12-13T15:04:15.545150+00:00 ip-172-31-44-182 systemd[1]: Failed to start paperplanes-node.service - Paperplanes sandbox node.
+2026-12-13T15:04:17.325655+00:00 ip-172-31-44-182 systemd[1]: Stopping paperplanes-server.service - Paperplanes runtime API...
+2026-12-13T15:04:17.328986+00:00 ip-172-31-44-182 systemd[1]: paperplanes-server.service: Deactivated successfully.
+2026-12-13T15:04:17.329184+00:00 ip-172-31-44-182 systemd[1]: Stopped paperplanes-server.service - Paperplanes runtime API.
+2026-12-13T15:04:17.334780+00:00 ip-172-31-44-182 systemd[1]: Stopped paperplanes-node.service - Paperplanes sandbox node.
+2026-12-13T15:04:17.872903+00:00 ip-172-31-44-182 systemd[1]: Starting paperplanes-node.service - Paperplanes sandbox node...
+2026-12-13T15:04:17.890421+00:00 ip-172-31-44-182 paperplanes[36314]: Error: Driver("Permission denied (os error 13)")
+2026-12-13T15:04:17.891005+00:00 ip-172-31-44-182 systemd[1]: paperplanes-node.service: Main process exited, code=exited, status=1/FAILURE
+2026-12-13T15:04:17.891244+00:00 ip-172-31-44-182 systemd[1]: paperplanes-node.service: Failed with result 'exit-code'.
+2026-12-13T15:04:17.891523+00:00 ip-172-31-44-182 systemd[1]: Failed to start paperplanes-node.service - Paperplanes sandbox node.
+2026-12-13T15:04:17.908054+00:00 ip-172-31-44-182 systemd[1]: Started paperplanes-server.service - Paperplanes runtime API.
+2026-12-13T15:04:19.892744+00:00 ip-172-31-44-182 systemd[1]: paperplanes-node.service: Scheduled restart job, restart counter is at 14.
+2026-12-13T15:04:19.904914+00:00 ip-172-31-44-182 systemd[1]: Starting paperplanes-node.service - Paperplanes sandbox node...
+2026-12-13T15:04:19.923088+00:00 ip-172-31-44-182 paperplanes[36518]: Error: Driver("Permission denied (os error 13)")
+2026-12-13T15:04:19.924553+00:00 ip-172-31-44-182 systemd[1]: paperplanes-node.service: Main process exited, code=exited, status=1/FAILURE
+2026-12-13T15:04:19.924639+00:00 ip-172-31-44-182 systemd[1]: paperplanes-node.service: Failed with result 'exit-code'.
+2026-12-13T15:04:19.924811+00:00 ip-172-31-44-182 systemd[1]: Failed to start paperplanes-node.service - Paperplanes sandbox node.
+2026-12-13T15:04:22.015214+00:00 ip-172-31-44-182 systemd[1]: paperplanes-node.service: Scheduled restart job, restart counter is at 15.
+2026-12-13T15:04:22.024814+00:00 ip-172-31-44-182 systemd[1]: Starting paperplanes-node.service - Paperplanes sandbox node...
+2026-12-13T15:04:22.041964+00:00 ip-172-31-44-182 paperplanes[36624]: Error: Driver("Permission denied (os error 13)")
+2026-12-13T15:04:22.042977+00:00 ip-172-31-44-182 systemd[1]: paperplanes-node.service: Main process exited, code=exited, status=1/FAILURE
+2026-12-13T15:04:22.043083+00:00 ip-172-31-44-182 systemd[1]: paperplanes-node.service: Failed with result 'exit-code'.
+2026-12-13T15:04:22.043266+00:00 ip-172-31-44-182 systemd[1]: Failed to start paperplanes-node.service - Paperplanes sandbox node.
+2026-12-13T15:04:24.265879+00:00 ip-172-31-44-182 systemd[1]: paperplanes-node.service: Scheduled restart job, restart counter is at 16.
+2026-12-13T15:04:24.274847+00:00 ip-172-31-44-182 systemd[1]: Starting paperplanes-node.service - Paperplanes sandbox node...
+2026-12-13T15:04:24.291842+00:00 ip-172-31-44-182 paperplanes[36729]: Error: Driver("Permission denied (os error 13)")
+2026-12-13T15:04:24.292746+00:00 ip-172-31-44-182 systemd[1]: paperplanes-node.service: Main process exited, code=exited, status=1/FAILURE
+2026-12-13T15:04:24.292853+00:00 ip-172-31-44-182 systemd[1]: paperplanes-node.service: Failed with result 'exit-code'.
+2026-12-13T15:04:24.293037+00:00 ip-172-31-44-182 systemd[1]: Failed to start paperplanes-node.service - Paperplanes sandbox node.
+2026-12-13T15:04:26.515351+00:00 ip-172-31-44-182 systemd[1]: paperplanes-node.service: Scheduled restart job, restart counter is at 17.
+2026-12-13T15:04:26.524859+00:00 ip-172-31-44-182 systemd[1]: Starting paperplanes-node.service - Paperplanes sandbox node...
+2026-12-13T15:04:26.543073+00:00 ip-172-31-44-182 paperplanes[36834]: Error: Driver("Permission denied (os error 13)")
+2026-12-13T15:04:26.543919+00:00 ip-172-31-44-182 systemd[1]: paperplanes-node.service: Main process exited, code=exited, status=1/FAILURE
+2026-12-13T15:04:26.544022+00:00 ip-172-31-44-182 systemd[1]: paperplanes-node.service: Failed with result 'exit-code'.
+2026-12-13T15:04:26.544214+00:00 ip-172-31-44-182 systemd[1]: Failed to start paperplanes-node.service - Paperplanes sandbox node.
+2026-12-13T15:04:28.765314+00:00 ip-172-31-44-182 systemd[1]: paperplanes-node.service: Scheduled restart job, restart counter is at 18.
+2026-12-13T15:04:28.778830+00:00 ip-172-31-44-182 systemd[1]: Starting paperplanes-node.service - Paperplanes sandbox node...
+2026-12-13T15:04:28.796775+00:00 ip-172-31-44-182 paperplanes[36940]: Error: Driver("Permission denied (os error 13)")
+2026-12-13T15:04:28.797608+00:00 ip-172-31-44-182 systemd[1]: paperplanes-node.service: Main process exited, code=exited, status=1/FAILURE
+2026-12-13T15:04:28.797711+00:00 ip-172-31-44-182 systemd[1]: paperplanes-node.service: Failed with result 'exit-code'.
+2026-12-13T15:04:28.797916+00:00 ip-172-31-44-182 systemd[1]: Failed to start paperplanes-node.service - Paperplanes sandbox node.
+2026-12-13T15:04:30.969888+00:00 ip-172-31-44-182 systemd[1]: paperplanes-node.service: Scheduled restart job, restart counter is at 19.
+2026-12-13T15:04:30.981915+00:00 ip-172-31-44-182 systemd[1]: Starting paperplanes-node.service - Paperplanes sandbox node...
+2026-12-13T15:04:30.998707+00:00 ip-172-31-44-182 paperplanes[37046]: Error: Driver("Permission denied (os error 13)")
+2026-12-13T15:04:30.999966+00:00 ip-172-31-44-182 systemd[1]: paperplanes-node.service: Main process exited, code=exited, status=1/FAILURE
+2026-12-13T15:04:31.000053+00:00 ip-172-31-44-182 systemd[1]: paperplanes-node.service: Failed with result 'exit-code'.
+2026-12-13T15:04:31.000229+00:00 ip-172-31-44-182 systemd[1]: Failed to start paperplanes-node.service - Paperplanes sandbox node.
+2026-12-13T15:04:33.015809+00:00 ip-172-31-44-182 systemd[1]: paperplanes-node.service: Scheduled restart job, restart counter is at 20.
+2026-12-13T15:04:33.025838+00:00 ip-172-31-44-182 systemd[1]: Starting paperplanes-node.service - Paperplanes sandbox node...
+2026-12-13T15:04:33.042934+00:00 ip-172-31-44-182 paperplanes[37152]: Error: Driver("Permission denied (os error 13)")
+2026-12-13T15:04:33.043762+00:00 ip-172-31-44-182 systemd[1]: paperplanes-node.service: Main process exited, code=exited, status=1/FAILURE
+2026-12-13T15:04:33.043862+00:00 ip-172-31-44-182 systemd[1]: paperplanes-node.service: Failed with result 'exit-code'.
+2026-12-13T15:04:33.044034+00:00 ip-172-31-44-182 systemd[1]: Failed to start paperplanes-node.service - Paperplanes sandbox node.
+2026-12-13T15:04:35.265300+00:00 ip-172-31-44-182 systemd[1]: paperplanes-node.service: Scheduled restart job, restart counter is at 21.
+2026-12-13T15:04:35.274694+00:00 ip-172-31-44-182 systemd[1]: Starting paperplanes-node.service - Paperplanes sandbox node...
+2026-12-13T15:04:35.291914+00:00 ip-172-31-44-182 paperplanes[37258]: Error: Driver("Permission denied (os error 13)")
+2026-12-13T15:04:35.292886+00:00 ip-172-31-44-182 systemd[1]: paperplanes-node.service: Main process exited, code=exited, status=1/FAILURE
+2026-12-13T15:04:35.292988+00:00 ip-172-31-44-182 systemd[1]: paperplanes-node.service: Failed with result 'exit-code'.
+2026-12-13T15:04:35.293173+00:00 ip-172-31-44-182 systemd[1]: Failed to start paperplanes-node.service - Paperplanes sandbox node.
+2026-12-13T15:04:37.515338+00:00 ip-172-31-44-182 systemd[1]: paperplanes-node.service: Scheduled restart job, restart counter is at 22.
+2026-12-13T15:04:37.530795+00:00 ip-172-31-44-182 systemd[1]: Starting paperplanes-node.service - Paperplanes sandbox node...
+2026-12-13T15:04:37.547794+00:00 ip-172-31-44-182 paperplanes[37364]: Error: Driver("Permission denied (os error 13)")
+2026-12-13T15:04:37.548678+00:00 ip-172-31-44-182 systemd[1]: paperplanes-node.service: Main process exited, code=exited, status=1/FAILURE
+2026-12-13T15:04:37.548781+00:00 ip-172-31-44-182 systemd[1]: paperplanes-node.service: Failed with result 'exit-code'.
+2026-12-13T15:04:37.548962+00:00 ip-172-31-44-182 systemd[1]: Failed to start paperplanes-node.service - Paperplanes sandbox node.
+2026-12-13T15:04:39.765266+00:00 ip-172-31-44-182 systemd[1]: paperplanes-node.service: Scheduled restart job, restart counter is at 23.
+2026-12-13T15:04:39.776790+00:00 ip-172-31-44-182 systemd[1]: Starting paperplanes-node.service - Paperplanes sandbox node...
+2026-12-13T15:04:39.794246+00:00 ip-172-31-44-182 paperplanes[37469]: Error: Driver("Permission denied (os error 13)")
+2026-12-13T15:04:39.795088+00:00 ip-172-31-44-182 systemd[1]: paperplanes-node.service: Main process exited, code=exited, status=1/FAILURE
+2026-12-13T15:04:39.795190+00:00 ip-172-31-44-182 systemd[1]: paperplanes-node.service: Failed with result 'exit-code'.
+2026-12-13T15:04:39.795370+00:00 ip-172-31-44-182 systemd[1]: Failed to start paperplanes-node.service - Paperplanes sandbox node.
+2026-12-13T15:04:42.015503+00:00 ip-172-31-44-182 systemd[1]: paperplanes-node.service: Scheduled restart job, restart counter is at 24.
+2026-12-13T15:04:42.025814+00:00 ip-172-31-44-182 systemd[1]: Starting paperplanes-node.service - Paperplanes sandbox node...
+2026-12-13T15:04:42.042624+00:00 ip-172-31-44-182 paperplanes[37574]: Error: Driver("Permission denied (os error 13)")
+2026-12-13T15:04:42.043484+00:00 ip-172-31-44-182 systemd[1]: paperplanes-node.service: Main process exited, code=exited, status=1/FAILURE
+2026-12-13T15:04:42.043583+00:00 ip-172-31-44-182 systemd[1]: paperplanes-node.service: Failed with result 'exit-code'.
+2026-12-13T15:04:42.043762+00:00 ip-172-31-44-182 systemd[1]: Failed to start paperplanes-node.service - Paperplanes sandbox node.
+2026-12-13T15:04:44.061114+00:00 ip-172-31-44-182 systemd[1]: paperplanes-node.service: Scheduled restart job, restart counter is at 25.
+2026-12-13T15:04:44.069922+00:00 ip-172-31-44-182 systemd[1]: Starting paperplanes-node.service - Paperplanes sandbox node...
+2026-12-13T15:04:44.087188+00:00 ip-172-31-44-182 paperplanes[37680]: Error: Driver("Permission denied (os error 13)")
+2026-12-13T15:04:44.088419+00:00 ip-172-31-44-182 systemd[1]: paperplanes-node.service: Main process exited, code=exited, status=1/FAILURE
+2026-12-13T15:04:44.088501+00:00 ip-172-31-44-182 systemd[1]: paperplanes-node.service: Failed with result 'exit-code'.
+2026-12-13T15:04:44.088666+00:00 ip-172-31-44-182 systemd[1]: Failed to start paperplanes-node.service - Paperplanes sandbox node.
+2026-12-13T15:04:46.265503+00:00 ip-172-31-44-182 systemd[1]: paperplanes-node.service: Scheduled restart job, restart counter is at 26.
+2026-12-13T15:04:46.274754+00:00 ip-172-31-44-182 systemd[1]: Starting paperplanes-node.service - Paperplanes sandbox node...
+2026-12-13T15:04:46.291755+00:00 ip-172-31-44-182 paperplanes[37787]: Error: Driver("Permission denied (os error 13)")
+2026-12-13T15:04:46.292638+00:00 ip-172-31-44-182 systemd[1]: paperplanes-node.service: Main process exited, code=exited, status=1/FAILURE
+2026-12-13T15:04:46.292743+00:00 ip-172-31-44-182 systemd[1]: paperplanes-node.service: Failed with result 'exit-code'.
+2026-12-13T15:04:46.292927+00:00 ip-172-31-44-182 systemd[1]: Failed to start paperplanes-node.service - Paperplanes sandbox node.
+2026-12-13T15:04:47.089016+00:00 ip-172-31-44-182 systemd[1]: Stopping paperplanes-server.service - Paperplanes runtime API...
+2026-12-13T15:04:47.091385+00:00 ip-172-31-44-182 systemd[1]: paperplanes-server.service: Deactivated successfully.
+2026-12-13T15:04:47.091606+00:00 ip-172-31-44-182 systemd[1]: Stopped paperplanes-server.service - Paperplanes runtime API.
+2026-12-13T15:04:47.093100+00:00 ip-172-31-44-182 systemd[1]: Stopped paperplanes-node.service - Paperplanes sandbox node.
+2026-12-13T15:04:47.158041+00:00 ip-172-31-44-182 systemd[1]: Starting paperplanes-node.service - Paperplanes sandbox node...
+2026-12-13T15:04:47.169996+00:00 ip-172-31-44-182 systemd[1]: Started paperplanes-node.service - Paperplanes sandbox node.
+2026-12-13T15:04:47.171141+00:00 ip-172-31-44-182 systemd[1]: Started paperplanes-server.service - Paperplanes runtime API.
+2026-12-13T15:04:48.547506+00:00 ip-172-31-44-182 systemd[1]: Stopping paperplanes-server.service - Paperplanes runtime API...
+2026-12-13T15:04:48.551193+00:00 ip-172-31-44-182 systemd[1]: paperplanes-server.service: Deactivated successfully.
+2026-12-13T15:04:48.551349+00:00 ip-172-31-44-182 systemd[1]: Stopped paperplanes-server.service - Paperplanes runtime API.
+2026-12-13T15:04:48.556260+00:00 ip-172-31-44-182 systemd[1]: Stopping paperplanes-node.service - Paperplanes sandbox node...
+2026-12-13T15:04:48.559082+00:00 ip-172-31-44-182 systemd[1]: paperplanes-node.service: Deactivated successfully.
+2026-12-13T15:04:48.559240+00:00 ip-172-31-44-182 systemd[1]: Stopped paperplanes-node.service - Paperplanes sandbox node.
+2026-12-13T15:04:48.708413+00:00 ip-172-31-44-182 systemd[1]: Starting paperplanes-node.service - Paperplanes sandbox node...
+2026-12-13T15:04:48.727532+00:00 ip-172-31-44-182 paperplanes[38220]: Error: Driver("Permission denied (os error 13)")
+2026-12-13T15:04:48.728565+00:00 ip-172-31-44-182 systemd[1]: paperplanes-node.service: Main process exited, code=exited, status=1/FAILURE
+2026-12-13T15:04:48.728656+00:00 ip-172-31-44-182 systemd[1]: paperplanes-node.service: Failed with result 'exit-code'.
+2026-12-13T15:04:48.728853+00:00 ip-172-31-44-182 systemd[1]: Failed to start paperplanes-node.service - Paperplanes sandbox node.
+2026-12-13T15:04:48.731102+00:00 ip-172-31-44-182 systemd[1]: Started paperplanes-server.service - Paperplanes runtime API.
+2026-12-13T15:04:50.765645+00:00 ip-172-31-44-182 systemd[1]: paperplanes-node.service: Scheduled restart job, restart counter is at 1.
+2026-12-13T15:04:50.765824+00:00 ip-172-31-44-182 systemd[1]: paperplanes-node.service: Start request repeated too quickly.
+2026-12-13T15:04:50.765830+00:00 ip-172-31-44-182 systemd[1]: paperplanes-node.service: Failed with result 'exit-code'.
+2026-12-13T15:04:50.765883+00:00 ip-172-31-44-182 systemd[1]: Failed to start paperplanes-node.service - Paperplanes sandbox node.
+2026-12-13T15:04:50.769040+00:00 ip-172-31-44-182 paperplanes[38323]: Error: Driver(Driver("io: Connection reset by peer (os error 104)"))
+2026-12-13T15:04:50.769759+00:00 ip-172-31-44-182 systemd[1]: paperplanes-server.service: Main process exited, code=exited, status=1/FAILURE
+2026-12-13T15:04:50.769992+00:00 ip-172-31-44-182 systemd[1]: paperplanes-server.service: Failed with result 'exit-code'.
+2026-12-13T15:04:53.015516+00:00 ip-172-31-44-182 systemd[1]: paperplanes-server.service: Scheduled restart job, restart counter is at 1.
+2026-12-13T15:04:53.027968+00:00 ip-172-31-44-182 systemd[1]: Starting paperplanes-node.service - Paperplanes sandbox node...
+2026-12-13T15:04:53.050415+00:00 ip-172-31-44-182 paperplanes[38434]: Error: Driver("Permission denied (os error 13)")
+2026-12-13T15:04:53.051439+00:00 ip-172-31-44-182 systemd[1]: paperplanes-node.service: Main process exited, code=exited, status=1/FAILURE
+2026-12-13T15:04:53.051533+00:00 ip-172-31-44-182 systemd[1]: paperplanes-node.service: Failed with result 'exit-code'.
+2026-12-13T15:04:53.051736+00:00 ip-172-31-44-182 systemd[1]: Failed to start paperplanes-node.service - Paperplanes sandbox node.
+2026-12-13T15:04:53.054233+00:00 ip-172-31-44-182 systemd[1]: Started paperplanes-server.service - Paperplanes runtime API.
+2026-12-13T15:04:55.265659+00:00 ip-172-31-44-182 systemd[1]: paperplanes-node.service: Scheduled restart job, restart counter is at 1.
+2026-12-13T15:04:55.278807+00:00 ip-172-31-44-182 systemd[1]: Starting paperplanes-node.service - Paperplanes sandbox node...
+2026-12-13T15:04:55.297258+00:00 ip-172-31-44-182 paperplanes[38637]: Error: Driver("Permission denied (os error 13)")
+2026-12-13T15:04:55.298629+00:00 ip-172-31-44-182 systemd[1]: paperplanes-node.service: Main process exited, code=exited, status=1/FAILURE
+2026-12-13T15:04:55.298728+00:00 ip-172-31-44-182 systemd[1]: paperplanes-node.service: Failed with result 'exit-code'.
+2026-12-13T15:04:55.298924+00:00 ip-172-31-44-182 systemd[1]: Failed to start paperplanes-node.service - Paperplanes sandbox node.
+2026-12-13T15:04:57.515556+00:00 ip-172-31-44-182 systemd[1]: paperplanes-node.service: Scheduled restart job, restart counter is at 2.
+2026-12-13T15:04:57.524803+00:00 ip-172-31-44-182 systemd[1]: Starting paperplanes-node.service - Paperplanes sandbox node...
+2026-12-13T15:04:57.543683+00:00 ip-172-31-44-182 paperplanes[38742]: Error: Driver("Permission denied (os error 13)")
+2026-12-13T15:04:57.544568+00:00 ip-172-31-44-182 systemd[1]: paperplanes-node.service: Main process exited, code=exited, status=1/FAILURE
+2026-12-13T15:04:57.544659+00:00 ip-172-31-44-182 systemd[1]: paperplanes-node.service: Failed with result 'exit-code'.
+2026-12-13T15:04:57.544843+00:00 ip-172-31-44-182 systemd[1]: Failed to start paperplanes-node.service - Paperplanes sandbox node.
+2026-12-13T15:04:59.765654+00:00 ip-172-31-44-182 systemd[1]: paperplanes-node.service: Scheduled restart job, restart counter is at 3.
+2026-12-13T15:04:59.776803+00:00 ip-172-31-44-182 systemd[1]: Starting paperplanes-node.service - Paperplanes sandbox node...
+2026-12-13T15:04:59.795717+00:00 ip-172-31-44-182 paperplanes[38847]: Error: Driver("Permission denied (os error 13)")
+2026-12-13T15:04:59.797053+00:00 ip-172-31-44-182 systemd[1]: paperplanes-node.service: Main process exited, code=exited, status=1/FAILURE
+2026-12-13T15:04:59.797141+00:00 ip-172-31-44-182 systemd[1]: paperplanes-node.service: Failed with result 'exit-code'.
+2026-12-13T15:04:59.797325+00:00 ip-172-31-44-182 systemd[1]: Failed to start paperplanes-node.service - Paperplanes sandbox node.
+2026-12-13T15:05:02.015676+00:00 ip-172-31-44-182 systemd[1]: paperplanes-node.service: Scheduled restart job, restart counter is at 4.
+2026-12-13T15:05:02.024751+00:00 ip-172-31-44-182 systemd[1]: Starting paperplanes-node.service - Paperplanes sandbox node...
+2026-12-13T15:05:02.044652+00:00 ip-172-31-44-182 paperplanes[38957]: Error: Driver("Permission denied (os error 13)")
+2026-12-13T15:05:02.045588+00:00 ip-172-31-44-182 systemd[1]: paperplanes-node.service: Main process exited, code=exited, status=1/FAILURE
+2026-12-13T15:05:02.045685+00:00 ip-172-31-44-182 systemd[1]: paperplanes-node.service: Failed with result 'exit-code'.
+2026-12-13T15:05:02.045872+00:00 ip-172-31-44-182 systemd[1]: Failed to start paperplanes-node.service - Paperplanes sandbox node.
+2026-12-13T15:05:04.265543+00:00 ip-172-31-44-182 systemd[1]: paperplanes-node.service: Scheduled restart job, restart counter is at 5.
+2026-12-13T15:05:04.274802+00:00 ip-172-31-44-182 systemd[1]: Starting paperplanes-node.service - Paperplanes sandbox node...
+2026-12-13T15:05:04.293829+00:00 ip-172-31-44-182 paperplanes[39063]: Error: Driver("Permission denied (os error 13)")
+2026-12-13T15:05:04.294833+00:00 ip-172-31-44-182 systemd[1]: paperplanes-node.service: Main process exited, code=exited, status=1/FAILURE
+2026-12-13T15:05:04.294923+00:00 ip-172-31-44-182 systemd[1]: paperplanes-node.service: Failed with result 'exit-code'.
+2026-12-13T15:05:04.295117+00:00 ip-172-31-44-182 systemd[1]: Failed to start paperplanes-node.service - Paperplanes sandbox node.
+2026-12-13T15:05:06.515688+00:00 ip-172-31-44-182 systemd[1]: paperplanes-node.service: Scheduled restart job, restart counter is at 6.
+2026-12-13T15:05:06.524790+00:00 ip-172-31-44-182 systemd[1]: Starting paperplanes-node.service - Paperplanes sandbox node...
+2026-12-13T15:05:06.542701+00:00 ip-172-31-44-182 paperplanes[39168]: Error: Driver("Permission denied (os error 13)")
+2026-12-13T15:05:06.543333+00:00 ip-172-31-44-182 systemd[1]: paperplanes-node.service: Main process exited, code=exited, status=1/FAILURE
+2026-12-13T15:05:06.543434+00:00 ip-172-31-44-182 systemd[1]: paperplanes-node.service: Failed with result 'exit-code'.
+2026-12-13T15:05:06.543604+00:00 ip-172-31-44-182 systemd[1]: Failed to start paperplanes-node.service - Paperplanes sandbox node.
+2026-12-13T15:05:08.765744+00:00 ip-172-31-44-182 systemd[1]: paperplanes-node.service: Scheduled restart job, restart counter is at 7.
+2026-12-13T15:05:08.778774+00:00 ip-172-31-44-182 systemd[1]: Starting paperplanes-node.service - Paperplanes sandbox node...
+2026-12-13T15:05:08.797599+00:00 ip-172-31-44-182 paperplanes[39273]: Error: Driver("Permission denied (os error 13)")
+2026-12-13T15:05:08.798511+00:00 ip-172-31-44-182 systemd[1]: paperplanes-node.service: Main process exited, code=exited, status=1/FAILURE
+2026-12-13T15:05:08.798619+00:00 ip-172-31-44-182 systemd[1]: paperplanes-node.service: Failed with result 'exit-code'.
+2026-12-13T15:05:08.798842+00:00 ip-172-31-44-182 systemd[1]: Failed to start paperplanes-node.service - Paperplanes sandbox node.
+2026-12-13T15:05:10.840290+00:00 ip-172-31-44-182 systemd[1]: paperplanes-node.service: Scheduled restart job, restart counter is at 8.
+2026-12-13T15:05:10.853858+00:00 ip-172-31-44-182 systemd[1]: Starting paperplanes-node.service - Paperplanes sandbox node...
+2026-12-13T15:05:10.872785+00:00 ip-172-31-44-182 paperplanes[39379]: Error: Driver("Permission denied (os error 13)")
+2026-12-13T15:05:10.874090+00:00 ip-172-31-44-182 systemd[1]: paperplanes-node.service: Main process exited, code=exited, status=1/FAILURE
+2026-12-13T15:05:10.874174+00:00 ip-172-31-44-182 systemd[1]: paperplanes-node.service: Failed with result 'exit-code'.
+2026-12-13T15:05:10.874341+00:00 ip-172-31-44-182 systemd[1]: Failed to start paperplanes-node.service - Paperplanes sandbox node.
+2026-12-13T15:05:13.015721+00:00 ip-172-31-44-182 systemd[1]: paperplanes-node.service: Scheduled restart job, restart counter is at 9.
+2026-12-13T15:05:13.024682+00:00 ip-172-31-44-182 systemd[1]: Starting paperplanes-node.service - Paperplanes sandbox node...
+2026-12-13T15:05:13.044698+00:00 ip-172-31-44-182 paperplanes[39486]: Error: Driver("Permission denied (os error 13)")
+2026-12-13T15:05:13.045478+00:00 ip-172-31-44-182 systemd[1]: paperplanes-node.service: Main process exited, code=exited, status=1/FAILURE
+2026-12-13T15:05:13.045567+00:00 ip-172-31-44-182 systemd[1]: paperplanes-node.service: Failed with result 'exit-code'.
+2026-12-13T15:05:13.045760+00:00 ip-172-31-44-182 systemd[1]: Failed to start paperplanes-node.service - Paperplanes sandbox node.
+2026-12-13T15:05:15.265250+00:00 ip-172-31-44-182 systemd[1]: paperplanes-node.service: Scheduled restart job, restart counter is at 10.
+2026-12-13T15:05:15.279733+00:00 ip-172-31-44-182 systemd[1]: Starting paperplanes-node.service - Paperplanes sandbox node...
+2026-12-13T15:05:15.297563+00:00 ip-172-31-44-182 paperplanes[39591]: Error: Driver("Permission denied (os error 13)")
+2026-12-13T15:05:15.298297+00:00 ip-172-31-44-182 systemd[1]: paperplanes-node.service: Main process exited, code=exited, status=1/FAILURE
+2026-12-13T15:05:15.298403+00:00 ip-172-31-44-182 systemd[1]: paperplanes-node.service: Failed with result 'exit-code'.
+2026-12-13T15:05:15.298602+00:00 ip-172-31-44-182 systemd[1]: Failed to start paperplanes-node.service - Paperplanes sandbox node.
+2026-12-13T15:05:17.515711+00:00 ip-172-31-44-182 systemd[1]: paperplanes-node.service: Scheduled restart job, restart counter is at 11.
+2026-12-13T15:05:17.524871+00:00 ip-172-31-44-182 systemd[1]: Starting paperplanes-node.service - Paperplanes sandbox node...
+2026-12-13T15:05:17.543159+00:00 ip-172-31-44-182 paperplanes[39696]: Error: Driver("Permission denied (os error 13)")
+2026-12-13T15:05:17.544012+00:00 ip-172-31-44-182 systemd[1]: paperplanes-node.service: Main process exited, code=exited, status=1/FAILURE
+2026-12-13T15:05:17.544099+00:00 ip-172-31-44-182 systemd[1]: paperplanes-node.service: Failed with result 'exit-code'.
+2026-12-13T15:05:17.544297+00:00 ip-172-31-44-182 systemd[1]: Failed to start paperplanes-node.service - Paperplanes sandbox node.
+2026-12-13T15:05:18.899930+00:00 ip-172-31-44-182 systemd[1]: Stopping paperplanes-server.service - Paperplanes runtime API...
+2026-12-13T15:05:18.902152+00:00 ip-172-31-44-182 systemd[1]: paperplanes-server.service: Deactivated successfully.
+2026-12-13T15:05:18.902331+00:00 ip-172-31-44-182 systemd[1]: Stopped paperplanes-server.service - Paperplanes runtime API.
+2026-12-13T15:05:18.903912+00:00 ip-172-31-44-182 systemd[1]: Stopped paperplanes-node.service - Paperplanes sandbox node.
+2026-12-13T15:05:18.957008+00:00 ip-172-31-44-182 systemd[1]: Starting paperplanes-node.service - Paperplanes sandbox node...
+2026-12-13T15:05:18.969107+00:00 ip-172-31-44-182 systemd[1]: Started paperplanes-node.service - Paperplanes sandbox node.
+2026-12-13T15:05:18.970298+00:00 ip-172-31-44-182 systemd[1]: Started paperplanes-server.service - Paperplanes runtime API.
+2026-12-13T15:05:20.296931+00:00 ip-172-31-44-182 systemd[1]: Stopping paperplanes-server.service - Paperplanes runtime API...
+2026-12-13T15:05:20.301337+00:00 ip-172-31-44-182 systemd[1]: paperplanes-server.service: Deactivated successfully.
+2026-12-13T15:05:20.301549+00:00 ip-172-31-44-182 systemd[1]: Stopped paperplanes-server.service - Paperplanes runtime API.
+2026-12-13T15:05:20.307609+00:00 ip-172-31-44-182 systemd[1]: Stopping paperplanes-node.service - Paperplanes sandbox node...
+2026-12-13T15:05:20.310426+00:00 ip-172-31-44-182 systemd[1]: paperplanes-node.service: Deactivated successfully.
+2026-12-13T15:05:20.310616+00:00 ip-172-31-44-182 systemd[1]: Stopped paperplanes-node.service - Paperplanes sandbox node.
+2026-12-13T15:05:20.516711+00:00 ip-172-31-44-182 systemd[1]: Starting paperplanes-node.service - Paperplanes sandbox node...
+2026-12-13T15:05:20.556154+00:00 ip-172-31-44-182 systemd[1]: Started paperplanes-node.service - Paperplanes sandbox node.
+2026-12-13T15:05:20.565721+00:00 ip-172-31-44-182 systemd[1]: Started paperplanes-server.service - Paperplanes runtime API.

@@ -1,0 +1,7 @@
+2026-12-13T15:01:39.974750+00:00 ip-172-31-44-182 systemd[1]: Stopping paperplanes-server.service - Paperplanes runtime API...
+2026-12-13T15:01:39.984439+00:00 ip-172-31-44-182 systemd[1]: paperplanes-server.service: Deactivated successfully.
+2026-12-13T15:01:39.984703+00:00 ip-172-31-44-182 systemd[1]: Stopped paperplanes-server.service - Paperplanes runtime API.
+2026-12-13T15:01:39.987549+00:00 ip-172-31-44-182 systemd[1]: Stopping paperplanes-node.service - Paperplanes sandbox node...
+2026-12-13T15:01:40.667174+00:00 ip-172-31-44-182 systemd[1]: paperplanes-node.service: Deactivated successfully.
+2026-12-13T15:01:40.667393+00:00 ip-172-31-44-182 systemd[1]: Stopped paperplanes-node.service - Paperplanes sandbox node.
+2026-12-13T15:01:40.667590+00:00 ip-172-31-44-182 systemd[1]: paperplanes-node.service: Consumed 1.513s CPU time, 29.2M memory peak, 0B memory swap peak.
