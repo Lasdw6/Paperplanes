@@ -10,11 +10,13 @@ use utoipa::{Modify, OpenApi};
     info(title = "Paperplanes runtime API", version = API_VERSION, description = "Self-hosted sandbox lifecycle and inventory.", license(name = "Apache-2.0")),
     paths(
         health,
+        acquire_teardown_fence, renew_teardown_fence, release_teardown_fence, begin_teardown_destroy,
         create_sandbox, create_and_exec, list_sandboxes, get_sandbox, delete_sandbox,
         pause_sandbox, resume_sandbox, exec, read_file, write_file,
         capture_state_snapshot, list_state_snapshots, get_state_snapshot, restore_state_snapshot,
         list_templates, get_template, list_profiles, get_profile, list_nodes, get_node,
     ),
+    components(schemas(TeardownFenceAcquire, TeardownFenceToken, TeardownFenceView)),
     modifiers(&BearerAuth),
     security(("runtime_bearer" = []))
 )]
@@ -51,6 +53,48 @@ pub fn openapi() -> utoipa::openapi::OpenApi {
     )
 )]
 fn health() {}
+
+#[utoipa::path(
+    post, path = "/v0/admission/teardown-fence", tag = "admission",
+    operation_id = "acquireTeardownFence",
+    description = "Acquire a bounded teardown admission fence and return fenced inventory.",
+    request_body = TeardownFenceAcquire,
+    responses(
+        (status = 200, description = "Fence acquired", body = TeardownFenceView),
+        (status = 403, description = "Admin scope required", body = ErrorEnvelope),
+        (status = 409, description = "Another fence is active or admission is fenced", body = ErrorEnvelope),
+    )
+)]
+fn acquire_teardown_fence() {}
+
+#[utoipa::path(
+    put, path = "/v0/admission/teardown-fence", tag = "admission",
+    operation_id = "renewTeardownFence",
+    description = "Renew an active teardown admission fence lease.",
+    request_body = TeardownFenceToken,
+    responses(
+        (status = 200, description = "Fence renewed", body = TeardownFenceView),
+    )
+)]
+fn renew_teardown_fence() {}
+
+#[utoipa::path(
+    delete, path = "/v0/admission/teardown-fence", tag = "admission",
+    operation_id = "releaseTeardownFence",
+    description = "Release a teardown admission fence before destroy starts.",
+    request_body = TeardownFenceToken,
+    responses((status = 204, description = "Fence released"), (status = 409, description = "Destroy already started", body = ErrorEnvelope))
+)]
+fn release_teardown_fence() {}
+
+#[utoipa::path(
+    post, path = "/v0/admission/teardown-fence/destroy-started", tag = "admission",
+    operation_id = "beginTeardownDestroy",
+    description = "Mark Terraform destroy as started so the fence cannot be released.",
+    request_body = TeardownFenceToken,
+    responses((status = 200, description = "Destroy started under the fence", body = TeardownFenceView))
+)]
+fn begin_teardown_destroy() {}
 
 #[utoipa::path(
     post, path = "/v0/sandboxes/{sandbox_id}/snapshots", tag = "snapshots",
