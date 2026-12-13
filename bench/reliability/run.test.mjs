@@ -180,6 +180,7 @@ else if (action === 'fault') {
 `, { mode: 0o755 });
 
   let probePeak = 0;
+  const committedCreates = new Map();
   const isProbe = (vm) => vm.labels['bench.reliability.role'] === 'recovery-probe';
   const interruptProbe = (vm, operation) => {
     if (!vm || probeInterruption !== operation || !isProbe(vm)) return false;
@@ -213,8 +214,19 @@ else if (action === 'fault') {
       if (isProbe(vm)) await sleep(75);
       return reply(200, { exit_code: 0, stdout: vm.marker });
     }
+    const idempotencyKey = request.headers['idempotency-key'];
+    if (idempotencyKey && committedCreates.has(idempotencyKey)) {
+      const replay = committedCreates.get(idempotencyKey);
+      return reply(201, { ...replay, labels: data.labels });
+    }
     const next = { id: randomUUID(), state: 'running', labels: data.labels, created_at_ms: Date.now(), ready: true };
-    if (interruptProbe(next, 'create')) return request.socket.destroy();
+    if (interruptProbe(next, 'create')) {
+      committedCreates.set(idempotencyKey, next);
+      live.set(next.id, next);
+      probePeak = Math.max(probePeak, [...live.values()].filter(isProbe).length);
+      saveLive();
+      return request.socket.destroy();
+    }
     if (isProbe(next) && name === 'near-full-sandboxes') {
       const window = JSON.parse(readOptional(windowFile) ?? '{}');
       if (Date.now() >= window.active_from_ms && Date.now() < window.active_to_ms) {
@@ -318,10 +330,18 @@ test('fault probes exercise a single occupied workload lane, Pilot and storage a
         const reconciled = events.find((e) => e.operation === 'create' && e.phase === 'probe-reconcile' && e.outcome === 'ok');
         assert.ok(reconciled);
         assert.ok(recovered.every((e) => e.id !== reconciled.id));
+        const reconciledTrips = events.filter((e) => e.operation === 'recovery-probe' && e.outcome === 'ok' &&
+          e.id === reconciled.id);
+        assert.equal(reconciledTrips.length, 0);
+        assert.equal(events.filter((e) => e.operation === 'create' && e.role === 'recovery-probe' && e.outcome === 'ok').length,
+          recovered.length);
       }
       if (probeInterruption === 'delete') {
-        assert.ok(events.some((e) => e.operation === 'recovery-probe' && e.phase === 'probe-cleanup' &&
-          e.outcome === 'failed' && e.started_ms >= fault.injection.active_to_ms));
+        const failedCleanup = events.filter((e) => e.operation === 'recovery-probe' && e.phase === 'probe-cleanup' &&
+          e.outcome === 'failed' && e.started_ms >= fault.injection.active_to_ms);
+        assert.ok(failedCleanup.length >= 1);
+        assert.ok(events.some((e) => e.operation === 'recovery-probe' && e.outcome === 'ok' &&
+          e.id === failedCleanup[0].id && e.started_ms > failedCleanup[0].started_ms));
       }
       if (name === 'pilot-loss') {
         assert.ok(fault.probes_during.verified_round_trips > 0);

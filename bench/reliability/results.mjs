@@ -25,6 +25,16 @@ export const scenarios = {
   upgrade: { max_ms: 180_000, hook: true },
 };
 
+export function retiringSandbox(vm) {
+  return Boolean(!vm.death && (vm.deleting || (vm.deleteStarted !== undefined && !vm.end)));
+}
+
+export function faultSandboxes(live, faultName) {
+  return [...live.values()].filter((vm) => vm.role !== recoveryProbeRole && vm.durable && !retiringSandbox(vm) &&
+    (faultName !== 'crash-host' || (vm.role !== 'ci' && vm.instance)) &&
+    (faultName !== 'kill-vmm' || !vm.death));
+}
+
 export function killVmmTargets(candidates) {
   const sentinels = candidates.filter((vm) => vm.role === 'agent' || vm.role === 'parked');
   if (sentinels.length === 0) return [];
@@ -258,11 +268,21 @@ export function releaseGate(sli, faults, leaks, durationMs, release) {
     failed, insufficient, mode: release ? 'release' : 'local' };
 }
 
+function distinctRecoveryProbes(probes) {
+  const seen = new Set();
+  return probes.filter((event) => {
+    if (!event.id) return true;
+    if (seen.has(event.id)) return false;
+    seen.add(event.id);
+    return true;
+  });
+}
+
 export function recoveryAfter(events, origin, { eligibleFrom = origin, until = Infinity, budgetObserved = true } = {}) {
   const probes = events.filter((event) => event.operation === 'recovery-probe' &&
     event.started_ms >= eligibleFrom && event.time_ms <= until);
   const lastFailure = probes.findLastIndex((event) => event.outcome !== 'ok');
-  const good = probes.slice(lastFailure + 1);
+  const good = distinctRecoveryProbes(probes.slice(lastFailure + 1));
   if (good.length >= 3) return { status: 'recovered', round_trip_ms: good[2].time_ms - origin };
   if (budgetObserved && probes.some((event) => event.outcome === 'failed')) {
     return { status: 'did-not-recover', round_trip_ms: null };
@@ -285,7 +305,9 @@ export function summarizeProbes(events) {
 export function freshContinuity(events) {
   const evidence = summarizeProbes(events);
   const failed = events.some((event) =>
-    (event.operation === 'create' || event.operation === 'exec') && event.outcome === 'failed');
+    ((event.operation === 'create' || event.operation === 'exec') && event.outcome === 'failed') ||
+    (event.operation === 'delete' && event.role === recoveryProbeRole && event.outcome === 'failed') ||
+    (event.operation === 'recovery-probe' && event.outcome === 'failed'));
   return { ...evidence, ok: evidence.verified_round_trips > 0 && evidence.capacity_rejections === 0 && !failed };
 }
 
