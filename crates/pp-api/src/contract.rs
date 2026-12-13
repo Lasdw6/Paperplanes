@@ -49,7 +49,7 @@ pub fn openapi() -> utoipa::openapi::OpenApi {
     description = "The HTTP status and status field report runtime availability. The optional recovery object reports the state of background recovery.",
     responses(
         (status = 200, description = "Runtime is available", body = Health),
-        (status = 503, description = "Runtime state storage is unavailable", body = Health)
+        (status = 503, description = "Runtime state storage is unavailable or upgrade recovery is degraded", body = Health)
     )
 )]
 fn health() {}
