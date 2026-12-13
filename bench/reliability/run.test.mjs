@@ -182,10 +182,21 @@ else if (action === 'fault') {
   let probePeak = 0;
   const committedCreates = new Map();
   const isProbe = (vm) => vm.labels['bench.reliability.role'] === 'recovery-probe';
+  const interruptedCreates = new Set();
+  let deleteInterruptIssued = false;
+  const interruptOperations = probeInterruption === 'create-delete' ? ['create', 'delete']
+    : probeInterruption ? [probeInterruption] : [];
   const interruptProbe = (vm, operation) => {
-    if (!vm || probeInterruption !== operation || !isProbe(vm)) return false;
+    if (!vm || !interruptOperations.includes(operation) || !isProbe(vm)) return false;
+    if (probeInterruption === 'create-delete' && operation === 'delete' &&
+        interruptedCreates.has(vm.id) && !deleteInterruptIssued) {
+      deleteInterruptIssued = true;
+      return true;
+    }
     const { active_to_ms } = JSON.parse(readOptional(windowFile) ?? '{}');
-    return Date.now() >= active_to_ms - 500 && Date.now() < active_to_ms + 1500;
+    if (!(Date.now() >= active_to_ms - 500 && Date.now() < active_to_ms + 1500)) return false;
+    if (probeInterruption === 'create-delete' && operation === 'create') interruptedCreates.add(vm.id);
+    return true;
   };
   const api = createServer(async (request, response) => {
     const reply = (status, data) => response.writeHead(status, { 'Content-Type': 'application/json' }).end(JSON.stringify(data));
@@ -253,7 +264,7 @@ else if (action === 'fault') {
   run.stdout.resume();
   const closed = once(run, 'close');
   const reportFile = join(out, 'report.json');
-  const until = Date.now() + 65_000;
+  const until = Date.now() + (probeInterruption === 'create-delete' ? 90_000 : 65_000);
   while (run.exitCode === null && Date.now() < until && !JSON.parse(readOptional(reportFile) ?? '{}').faults?.length) {
     await sleep(100);
   }
@@ -276,7 +287,7 @@ function readOptional(file) {
 }
 
 test('fault probes exercise a single occupied workload lane, Pilot and storage admission',
-  { ...fixtureOptions, concurrency: 5, timeout: 85_000 }, async (t) => {
+  { ...fixtureOptions, concurrency: 5, timeout: 120_000 }, async (t) => {
     await Promise.all([
       ['pilot-loss', 2], ['near-full-sandboxes', 2], ['pilot-loss', 1],
       ['kill-server', 2, 'create'], ['kill-server', 2, 'delete'],
@@ -321,23 +332,30 @@ test('fault probes exercise a single occupied workload lane, Pilot and storage a
       assert.equal(fault.recovery.status, 'recovered');
       assert.ok(fault.recovery.round_trip_ms > 0);
       const recovered = events.filter((e) => e.operation === 'recovery-probe' && e.outcome === 'ok' &&
-        e.started_ms >= fault.injection.active_to_ms);
+        e.phase !== 'probe-cleanup' && e.started_ms >= fault.injection.active_to_ms);
       assert.equal(recovered.length, 3);
       assert.equal(new Set(recovered.map((e) => e.id)).size, 3);
-      if (probeInterruption === 'create') {
+      for (const trip of recovered) {
+        assert.ok(events.some((e) => e.operation === 'create' && e.id === trip.id && e.outcome === 'ok'));
+        assert.ok(events.some((e) => e.operation === 'exec' && e.id === trip.id &&
+          e.phase === 'fsync-marker' && e.outcome === 'ok'));
+      }
+      if (probeInterruption === 'create' || probeInterruption === 'create-delete') {
         const reconciled = events.find((e) => e.operation === 'create' && e.phase === 'probe-reconcile' && e.outcome === 'ok');
         assert.ok(reconciled);
         assert.ok(recovered.every((e) => e.id !== reconciled.id));
         const reconciledTrips = events.filter((e) => e.operation === 'recovery-probe' && e.outcome === 'ok' &&
-          e.id === reconciled.id);
+          e.phase !== 'probe-cleanup' && e.id === reconciled.id);
         assert.equal(reconciledTrips.length, 0);
       }
-      if (probeInterruption === 'delete') {
+      if (probeInterruption === 'delete' || probeInterruption === 'create-delete') {
         const failedCleanup = events.filter((e) => e.operation === 'recovery-probe' && e.phase === 'probe-cleanup' &&
           e.outcome === 'failed' && e.started_ms >= fault.injection.active_to_ms);
         assert.ok(failedCleanup.length >= 1);
+        assert.ok(events.some((e) => e.operation === 'recovery-probe' && e.phase === 'probe-cleanup' &&
+          e.outcome === 'ok' && e.id === failedCleanup[0].id && e.started_ms > failedCleanup[0].started_ms));
         assert.ok(events.some((e) => e.operation === 'recovery-probe' && e.outcome === 'ok' &&
-          e.id === failedCleanup[0].id && e.started_ms > failedCleanup[0].started_ms));
+          e.phase !== 'probe-cleanup' && e.id === failedCleanup[0].id));
       }
       if (name === 'pilot-loss') {
         assert.ok(fault.probes_during.verified_round_trips > 0);
@@ -350,3 +368,18 @@ test('fault probes exercise a single occupied workload lane, Pilot and storage a
       }
     })));
   });
+
+test('recovery probes tolerate a replayed create followed by a delayed delete',
+  { ...fixtureOptions, timeout: 120_000 }, async (t) => {
+  const { report, events } = await runProbeScenario(t, 'kill-server', 2, 'create-delete');
+  const [fault] = report.faults;
+  assert.equal(fault.status, 'pass');
+  const reconciled = events.find((e) => e.operation === 'create' && e.phase === 'probe-reconcile' && e.outcome === 'ok');
+  assert.ok(reconciled);
+  const failedCleanup = events.filter((e) => e.operation === 'recovery-probe' && e.phase === 'probe-cleanup' &&
+    e.outcome === 'failed' && e.started_ms >= fault.injection.active_to_ms);
+  assert.ok(failedCleanup.length >= 1);
+  assert.ok(events.some((e) => e.operation === 'recovery-probe' && e.phase === 'probe-cleanup' &&
+    e.outcome === 'ok' && e.id === failedCleanup[0].id));
+  assert.equal(report.error, undefined);
+});

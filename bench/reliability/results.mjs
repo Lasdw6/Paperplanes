@@ -26,7 +26,7 @@ export const scenarios = {
 };
 
 export function retiringSandbox(vm) {
-  return Boolean(!vm.death && (vm.deleting || (vm.deleteStarted !== undefined && !vm.end)));
+  return Boolean(!vm.death && vm.deleteStarted !== undefined && !vm.end);
 }
 
 export function faultSandboxes(live, faultName) {
@@ -271,20 +271,32 @@ export function releaseGate(sli, faults, leaks, durationMs, release) {
 function distinctRecoveryProbes(probes) {
   const seen = new Set();
   return probes.filter((event) => {
-    if (!event.id) return true;
+    if (!event.id) return false;
     if (seen.has(event.id)) return false;
     seen.add(event.id);
     return true;
   });
 }
 
+function verifiedRoundTrip(event, events) {
+  if (event.outcome !== 'ok' || event.phase === 'probe-cleanup') return false;
+  const created = events.find((row) => row.operation === 'create' && row.id === event.id &&
+    row.role === recoveryProbeRole && row.outcome === 'ok');
+  if (!created) return false;
+  return events.some((row) => row.operation === 'exec' && row.id === event.id && row.phase === 'fsync-marker' &&
+    row.outcome === 'ok' && row.started_ms >= created.started_ms);
+}
+
 export function recoveryAfter(events, origin, { eligibleFrom = origin, until = Infinity, budgetObserved = true } = {}) {
   const probes = events.filter((event) => event.operation === 'recovery-probe' &&
     event.started_ms >= eligibleFrom && event.time_ms <= until);
-  const lastFailure = probes.findLastIndex((event) => event.outcome !== 'ok');
-  const good = distinctRecoveryProbes(probes.slice(lastFailure + 1));
+  const roundTrips = probes.filter((event) => event.phase !== 'probe-cleanup');
+  const lastFailure = roundTrips.findLastIndex((event) => event.outcome !== 'ok');
+  const good = distinctRecoveryProbes(roundTrips.slice(lastFailure + 1)
+    .filter((event) => event.outcome === 'ok'))
+    .filter((event) => verifiedRoundTrip(event, events));
   if (good.length >= 3) return { status: 'recovered', round_trip_ms: good[2].time_ms - origin };
-  if (budgetObserved && probes.some((event) => event.outcome === 'failed')) {
+  if (budgetObserved && roundTrips.some((event) => event.outcome === 'failed')) {
     return { status: 'did-not-recover', round_trip_ms: null };
   }
   const reason = !probes.length ? 'no eligible probes'

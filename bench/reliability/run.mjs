@@ -9,7 +9,7 @@ import { isDeepStrictEqual, parseArgs, promisify } from 'node:util';
 import { PaperplanesHttpClient } from '../../clients/node/index.js';
 import { workloads } from '../density/workloads.mjs';
 import { platformReturnTimeoutMs, readHostState, rebootInterruption, rebootTiming } from './interruptions.mjs';
-import { attemptFault, checkCredits, createOutcome, execOutcome, exposure, faultSandboxes, freshContinuity, killVmmTargets, leftovers, offlineSli, recoveryAfter, recoveryProbeRole, releaseGate, scenarios, simultaneousRoleExposure, SoakCounters, storageAdmissions, summarizeProbes, untrackedResources } from './results.mjs';
+import { attemptFault, checkCredits, createOutcome, execOutcome, exposure, faultSandboxes, freshContinuity, killVmmTargets, leftovers, offlineSli, recoveryAfter, recoveryProbeRole, releaseGate, retiringSandbox, scenarios, simultaneousRoleExposure, SoakCounters, storageAdmissions, summarizeProbes, untrackedResources } from './results.mjs';
 
 const { values: options } = parseArgs({ options: {
   density: { type: 'string' }, fraction: { type: 'string', default: '0.8' },
@@ -190,7 +190,7 @@ async function snapshot(check = false, timeout) {
     }
   } else if (started !== undefined && !retiringProbe && !pendingProbeKey) updateHostTrends(result);
   for (const vm of live.values()) {
-    if (requested < vm.born || vm.end || vm.deleting) continue;
+    if (requested < vm.born || vm.end) continue;
     vm.instance = instanceOf(result, vm);
     if (vm.instance) {
       networkHistory[vm.id] = {
@@ -398,9 +398,9 @@ async function destroy(vm) {
   vm.deleteStarted ??= at;
   const response = await request('DELETE', '/' + vm.id);
   const ok = [204, 404].includes(response.status);
-  if (ok) vm.deleting = false;
+  vm.deleting = false;
   if (ok) {
-    vm.end ??= at;
+    vm.end ??= response.status === 404 ? (vm.deleteStarted ?? at) : at;
     live.delete(vm.id);
   }
   record({ operation: 'delete', id: vm.id, role: vm.role, fault, started_ms,
@@ -524,8 +524,7 @@ async function recoveryProbe() {
     }
     if (await destroy(retiringProbe)) {
       acknowledgedProbes.add(retiringProbe.id);
-      record({ operation: 'recovery-probe', role: recoveryProbeRole, id: retiringProbe.id, started_ms,
-        outcome: 'ok', duration_ms: performance.now() - at }, at);
+      recordProbeCleanup(at, started_ms, retiringProbe, 'ok');
       retiringProbe = undefined;
     } else recordProbeCleanup(at, started_ms, retiringProbe, 'failed');
     return;
@@ -560,14 +559,15 @@ async function recoveryProbe() {
     }
     return;
   }
-  if (!terminalInterruption && await destroy(vm)) {
+  if (!retry || outcome === 'failed') {
+    record({ operation: 'recovery-probe', role: recoveryProbeRole, id: vm.id, started_ms, outcome: 'ok',
+      retry: retry || undefined, duration_ms: performance.now() - at }, at);
+  }
+  if (terminalInterruption) return;
+  if (await destroy(vm)) {
     acknowledgedProbes.add(vm.id);
-    if (!retry || outcome === 'failed') {
-      record({ operation: 'recovery-probe', role: recoveryProbeRole, id: vm.id, started_ms, outcome: 'ok',
-        retry: retry || undefined, duration_ms: performance.now() - at }, at);
-    }
     retiringProbe = undefined;
-  } else if (!terminalInterruption) recordProbeCleanup(at, started_ms, vm, 'failed');
+  } else recordProbeCleanup(at, started_ms, vm, 'failed');
 }
 
 async function runFaultProbes(signal, shouldProbe) {
@@ -880,10 +880,12 @@ async function faultRun(scheduled) {
       sentinels.map((vm) => vm.id));
     }
     const retired = spec.losesFleet ? [...before] : name === 'kill-vmm' ? [injected.victim] : [];
+    const pendingRetirement = [...live.values()].filter((vm) => retiringSandbox(vm)).map((vm) => vm.id);
     const owned = { runId, known, minUnacknowledgedAgeMs: reconciliationGraceMs };
     const probeIds = fault.events.filter((event) => event.operation === 'create' &&
       event.role === recoveryProbeRole && event.id).map((event) => event.id);
-    fault.leaks = [...leftovers(after, [...new Set([...retired.filter(Boolean), ...probeIds])], networkHistory, owned),
+    fault.leaks = [...leftovers(after, [...new Set([...retired.filter(Boolean), ...probeIds, ...pendingRetirement])],
+      networkHistory, owned),
       ...untrackedResources(prior, after)];
     check('no fault resource leaks', fault.leaks.length === 0, fault.leaks);
     const credits = checkCredits(beforeHost, after);
