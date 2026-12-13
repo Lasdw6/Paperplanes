@@ -122,9 +122,9 @@ async function releaseBuild(version, env) {
 }
 
 export async function verifyRuntimeReleases(version, env) {
-  const { stdout } = await execute('gh', ['api', `repos/${repo}/releases?per_page=100`, '--paginate', '--slurp',
-    '--jq', 'flatten | map(.tag_name)'], { env, timeout: 30_000 });
-  const versions = JSON.parse(stdout).filter((tag) => runtimeVersionPattern.test(tag));
+  const { stdout } = await execute('gh', ['api', `repos/${repo}/releases?per_page=100`, '--paginate',
+    '--jq', '.[].tag_name'], { env, timeout: 30_000 });
+  const versions = stdout.split(/\r?\n/).filter((tag) => runtimeVersionPattern.test(tag));
   const prior = priorVersions(versions, version);
   if (!prior) throw new Error('The expected runtime release is absent from the authenticated release catalog');
   const candidate = await releaseBuild(version, env);
