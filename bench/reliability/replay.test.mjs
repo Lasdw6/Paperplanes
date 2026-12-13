@@ -319,6 +319,19 @@ test('identity observations cover the successor at completion, including slow re
   }
 });
 
+test('an observation completing after the measured window can reveal a gap inside it', () => {
+  const copy = structuredClone(bundle);
+  const at = duration - 32_000;
+  const previous = copy.host.find((row) => row.elapsed_ms === duration - 25_000);
+  previous.elapsed_ms = at;
+  previous.observed_elapsed_ms = at + 1;
+  const sample_id = Math.max(...copy.host.map((row) => row.sample_id)) + 1;
+  copy.host.splice(-1, 0, { ...previous, sample_id, elapsed_ms: duration - 5000, observed_elapsed_ms: duration + 4000 });
+  const replayed = replaySoak(copy);
+  assert.equal(replayed.runtime.covered, false);
+  assert.deepEqual(replayed.runtime.gaps.at(-1), [at, duration]);
+});
+
 test('a sandbox acknowledged after the cohort sample must be included before fault dispatch', () => {
   for (const name of ['kill-node', 'restart-node', 'upgrade']) {
     const copy = structuredClone(bundle);

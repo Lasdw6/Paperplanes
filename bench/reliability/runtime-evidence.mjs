@@ -79,16 +79,17 @@ export function runtimePhases(start, finish, scheduled, host, releases, outages)
     }
     if (identity !== tested || sample.elapsed_ms >= finish.measured_ms) continue;
     const window = observationWindow(sample);
-    if (!window) return;
+    if (!window || window[1] > finish.elapsed_ms) return;
     const slow = window[1] - window[0] > identityIntervalMs;
     if (slow) timely = false;
-    if (complete || slow) observations.push([window[0], Math.min(window[1], finish.measured_ms)]);
+    if (complete || slow) observations.push(window);
   }
   observations.sort(([a], [b]) => a - b);
   const gaps = [];
-  for (const [index, [, to]] of observations.slice(1).entries()) {
+  for (const [index, [, completed]] of observations.slice(1).entries()) {
     const [from] = observations[index];
-    if (to - from <= identityIntervalMs) continue;
+    if (completed - from <= identityIntervalMs) continue;
+    const to = Math.min(completed, finish.measured_ms);
     const previous = gaps.at(-1);
     if (previous && from <= previous[1]) previous[1] = Math.max(previous[1], to);
     else gaps.push([from, to]);
