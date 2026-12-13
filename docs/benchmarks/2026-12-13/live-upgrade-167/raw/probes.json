@@ -1,0 +1,504 @@
+{
+  "b": {
+    "passed": false,
+    "started_at": "2026-12-13 13:06:26Z",
+    "previous_transaction": {
+      "systemd": "MainPID=0\nResult=exit-code\nControlGroup=\nId=paperplanes-server.service\nActiveState=activating\nSubState=auto-restart\n\nResult=service-start-limit-hit\nControlGroup=\nId=paperplanes-node.socket\nActiveState=failed\nSubState=failed\n\nMainPID=0\nResult=exit-code\nControlGroup=\nId=paperplanes-node.service\nActiveState=failed\nSubState=failed",
+      "gate": true,
+      "backup": true,
+      "host_boot_id": "852f2461-19d6-4ecf-b711-47523fac3fbd",
+      "installed_release": "v0.0.0",
+      "runtime_sha256": "f26e928374cbd38b163698d4ac01c3e5be5e4302f91be96987533b8239f4c43e",
+      "/healthz": "<urlopen error [Errno 111] Connection refused>",
+      "/v0/sandboxes": "<urlopen error [Errno 111] Connection refused>",
+      "handoff": {
+        "version": 4,
+        "operation_id": "bede395f-1289-44cf-b49f-3a7317f86846",
+        "boot_id": "852f2461-19d6-4ecf-b711-47523fac3fbd",
+        "state": "rollback_pending",
+        "survivors": [
+          {
+            "sandbox_id": "0caa5744-a40c-41f7-9960-7e5da4c5a46a",
+            "instance_id": "7a862587-f524-4c56-afb8-da84e0ebeff1"
+          },
+          {
+            "sandbox_id": "2b92abac-c841-42e5-a674-183504c7e19b",
+            "instance_id": "2b92abac-c841-42e5-a674-183504c7e19b"
+          },
+          {
+            "sandbox_id": "34a5e57f-45a5-4ccb-b293-426523bb853a",
+            "instance_id": "34a5e57f-45a5-4ccb-b293-426523bb853a"
+          },
+          {
+            "sandbox_id": "4092400a-c3d4-4782-a177-223ba46fdf74",
+            "instance_id": "4092400a-c3d4-4782-a177-223ba46fdf74"
+          },
+          {
+            "sandbox_id": "444d3d56-7f6e-4e63-9364-435dc9249dbc",
+            "instance_id": "4faf1565-4566-4dc0-9908-ecc5fb7fb5fc"
+          },
+          {
+            "sandbox_id": "63e19489-445b-497b-b6cc-40a2080d3a2d",
+            "instance_id": "02239457-029c-47e1-ba57-15512636ae91"
+          },
+          {
+            "sandbox_id": "6e87525f-8a7a-4b97-b95f-3ca83d1821ca",
+            "instance_id": "a91bd3af-a6ed-49fb-ab75-e1ec01232280"
+          },
+          {
+            "sandbox_id": "8e189d72-9155-44be-a805-7d01467d09e4",
+            "instance_id": "5269ee28-8aaa-47a4-bc37-c26808404a58"
+          },
+          {
+            "sandbox_id": "9f31a76f-52a3-4250-a01e-6a86ed818013",
+            "instance_id": "9f31a76f-52a3-4250-a01e-6a86ed818013"
+          },
+          {
+            "sandbox_id": "b888370e-8e12-4f75-a5e8-cdeea9b4139d",
+            "instance_id": "b888370e-8e12-4f75-a5e8-cdeea9b4139d"
+          },
+          {
+            "sandbox_id": "c14ad1de-f850-4959-9df8-dea03f2401b8",
+            "instance_id": "c14ad1de-f850-4959-9df8-dea03f2401b8"
+          },
+          {
+            "sandbox_id": "c7a2ce19-2826-40c1-93b9-c70a6cb30b7f",
+            "instance_id": "79fdc9fa-db8d-479e-952d-8567b85271f0"
+          },
+          {
+            "sandbox_id": "d9a26633-8c95-4ac4-a5f4-ccfad32c2e4f",
+            "instance_id": "e2e4aeb7-586f-4c1c-a2f0-79e3aa974cda"
+          },
+          {
+            "sandbox_id": "da45c9f2-4ba6-49f6-948d-b0f55b1d9585",
+            "instance_id": "20a21dae-e78e-46e2-8504-0fbec5ab2255"
+          },
+          {
+            "sandbox_id": "e98803b7-ee96-4df5-a5b7-ee6819968380",
+            "instance_id": "e98803b7-ee96-4df5-a5b7-ee6819968380"
+          },
+          {
+            "sandbox_id": "f57267d6-d3a2-40bc-8d2e-41e6fc59f7d6",
+            "instance_id": "c9ecca2f-6c6a-4e79-95a7-b6f5cf7b0401"
+          }
+        ]
+      }
+    },
+    "fixture_reset": {
+      "fresh_baseline_exit": 0,
+      "quarantined_units_data": "/var/lib/paperplanes-retired-upgrade-167-b",
+      "quarantined_sandboxes": "/var/lib/paperplanes-sandboxes/retired-upgrade-167-b"
+    },
+    "installer_exit": 1,
+    "error": "Could not commit the live upgrade with a pre-upgrade VM",
+    "cleanup_errors": [
+      {
+        "sandbox": "de95cfe4-97fc-4b3e-bf65-48accb602a9f",
+        "error": "timed out"
+      }
+    ],
+    "finished_at": "2026-12-13 13:08:50Z"
+  },
+  "c": {
+    "passed": false,
+    "started_at": "2026-12-13 13:08:50Z",
+    "previous_transaction": {
+      "systemd": "MainPID=46696\nResult=success\nControlGroup=/system.slice/paperplanes-server.service\nId=paperplanes-server.service\nActiveState=active\nSubState=running\n\nResult=success\nControlGroup=/system.slice/paperplanes-node.socket\nId=paperplanes-node.socket\nActiveState=active\nSubState=running\n\nMainPID=0\nResult=exit-code\nControlGroup=\nId=paperplanes-node.service\nActiveState=activating\nSubState=auto-restart",
+      "gate": true,
+      "backup": true,
+      "host_boot_id": "852f2461-19d6-4ecf-b711-47523fac3fbd",
+      "installed_release": "v0.0.0",
+      "runtime_sha256": "f26e928374cbd38b163698d4ac01c3e5be5e4302f91be96987533b8239f4c43e",
+      "/healthz": "timed out",
+      "/v0/sandboxes": "timed out",
+      "handoff": {
+        "version": 4,
+        "operation_id": "db59a527-90e5-4e66-8e55-75aa57331d10",
+        "boot_id": "852f2461-19d6-4ecf-b711-47523fac3fbd",
+        "state": "rollback_pending",
+        "survivors": [
+          {
+            "sandbox_id": "de95cfe4-97fc-4b3e-bf65-48accb602a9f",
+            "instance_id": "de95cfe4-97fc-4b3e-bf65-48accb602a9f"
+          }
+        ]
+      }
+    },
+    "fixture_reset": {
+      "fresh_baseline_exit": 0,
+      "quarantined_units_data": "/var/lib/paperplanes-retired-upgrade-167-c",
+      "quarantined_sandboxes": "/var/lib/paperplanes-sandboxes/retired-upgrade-167-c"
+    },
+    "inventory_before": {
+      "active": [
+        {
+          "namespace": "pp-ebd552a18bd64851b9c3fee0ed582de1",
+          "host_dev": "ppv001ebd552a1"
+        }
+      ],
+      "prepared": [
+        {
+          "namespace": "pp-82a04a9b10b4493698f4f9af64f6ed77",
+          "host_dev": "ppv00082a04a9b"
+        },
+        {
+          "namespace": "pp-bbfb60348f574bc79b0ae9f95ebc0b4a",
+          "host_dev": "ppv002bbfb6034"
+        },
+        {
+          "namespace": "pp-61b22912e7bc427fa617f62358d9bf95",
+          "host_dev": "ppv00361b22912"
+        },
+        {
+          "namespace": "pp-5700ead0577447a88b89eee5df5246a6",
+          "host_dev": "ppv0045700ead0"
+        },
+        {
+          "namespace": "pp-8a105588d5484cf2b448ec56573ba255",
+          "host_dev": "ppv0058a105588"
+        },
+        {
+          "namespace": "pp-d43da38df87e4e60bcf6fec8ac816154",
+          "host_dev": "ppv006d43da38d"
+        },
+        {
+          "namespace": "pp-bc425af9519c4c4ab3cea0a2717d2d52",
+          "host_dev": "ppv007bc425af9"
+        },
+        {
+          "namespace": "pp-a7c1a8cf689d40f5a31fbe1387ec9377",
+          "host_dev": "ppv008a7c1a8cf"
+        },
+        {
+          "namespace": "pp-70abd909b7084aca9d3009dedaa1cf4e",
+          "host_dev": "ppv00970abd909"
+        },
+        {
+          "namespace": "pp-0194f109f03549b9ae3a5ddc1415e6aa",
+          "host_dev": "ppv00a0194f109"
+        }
+      ]
+    },
+    "before": {
+      "namespaces": {
+        "pp-0194f109f03549b9ae3a5ddc1415e6aa": {
+          "inode": 4777,
+          "tap0": {
+            "error": "setting the network namespace \"pp-0194f109f03549b9ae3a5ddc1415e6aa\" failed: Invalid argument"
+          },
+          "nftables": {
+            "error": "setting the network namespace \"pp-0194f109f03549b9ae3a5ddc1415e6aa\" failed: Invalid argument"
+          }
+        },
+        "pp-5700ead0577447a88b89eee5df5246a6": {
+          "inode": 4621,
+          "tap0": {
+            "error": "setting the network namespace \"pp-5700ead0577447a88b89eee5df5246a6\" failed: Invalid argument"
+          },
+          "nftables": {
+            "error": "setting the network namespace \"pp-5700ead0577447a88b89eee5df5246a6\" failed: Invalid argument"
+          }
+        },
+        "pp-61b22912e7bc427fa617f62358d9bf95": {
+          "inode": 4595,
+          "tap0": {
+            "error": "setting the network namespace \"pp-61b22912e7bc427fa617f62358d9bf95\" failed: Invalid argument"
+          },
+          "nftables": {
+            "error": "setting the network namespace \"pp-61b22912e7bc427fa617f62358d9bf95\" failed: Invalid argument"
+          }
+        },
+        "pp-6e0baf474d484a1bbb73122beda55a1a": {
+          "inode": 4803,
+          "tap0": {
+            "error": "setting the network namespace \"pp-6e0baf474d484a1bbb73122beda55a1a\" failed: Invalid argument"
+          },
+          "nftables": {
+            "error": "setting the network namespace \"pp-6e0baf474d484a1bbb73122beda55a1a\" failed: Invalid argument"
+          }
+        },
+        "pp-70abd909b7084aca9d3009dedaa1cf4e": {
+          "inode": 4751,
+          "tap0": {
+            "error": "setting the network namespace \"pp-70abd909b7084aca9d3009dedaa1cf4e\" failed: Invalid argument"
+          },
+          "nftables": {
+            "error": "setting the network namespace \"pp-70abd909b7084aca9d3009dedaa1cf4e\" failed: Invalid argument"
+          }
+        },
+        "pp-82a04a9b10b4493698f4f9af64f6ed77": {
+          "inode": 4534,
+          "tap0": {
+            "error": "setting the network namespace \"pp-82a04a9b10b4493698f4f9af64f6ed77\" failed: Invalid argument"
+          },
+          "nftables": {
+            "error": "setting the network namespace \"pp-82a04a9b10b4493698f4f9af64f6ed77\" failed: Invalid argument"
+          }
+        },
+        "pp-8a105588d5484cf2b448ec56573ba255": {
+          "inode": 4647,
+          "tap0": {
+            "error": "setting the network namespace \"pp-8a105588d5484cf2b448ec56573ba255\" failed: Invalid argument"
+          },
+          "nftables": {
+            "error": "setting the network namespace \"pp-8a105588d5484cf2b448ec56573ba255\" failed: Invalid argument"
+          }
+        },
+        "pp-a7c1a8cf689d40f5a31fbe1387ec9377": {
+          "inode": 4725,
+          "tap0": {
+            "error": "setting the network namespace \"pp-a7c1a8cf689d40f5a31fbe1387ec9377\" failed: Invalid argument"
+          },
+          "nftables": {
+            "error": "setting the network namespace \"pp-a7c1a8cf689d40f5a31fbe1387ec9377\" failed: Invalid argument"
+          }
+        },
+        "pp-bbfb60348f574bc79b0ae9f95ebc0b4a": {
+          "inode": 4569,
+          "tap0": {
+            "error": "setting the network namespace \"pp-bbfb60348f574bc79b0ae9f95ebc0b4a\" failed: Invalid argument"
+          },
+          "nftables": {
+            "error": "setting the network namespace \"pp-bbfb60348f574bc79b0ae9f95ebc0b4a\" failed: Invalid argument"
+          }
+        },
+        "pp-bc425af9519c4c4ab3cea0a2717d2d52": {
+          "inode": 4699,
+          "tap0": {
+            "error": "setting the network namespace \"pp-bc425af9519c4c4ab3cea0a2717d2d52\" failed: Invalid argument"
+          },
+          "nftables": {
+            "error": "setting the network namespace \"pp-bc425af9519c4c4ab3cea0a2717d2d52\" failed: Invalid argument"
+          }
+        },
+        "pp-d43da38df87e4e60bcf6fec8ac816154": {
+          "inode": 4673,
+          "tap0": {
+            "error": "setting the network namespace \"pp-d43da38df87e4e60bcf6fec8ac816154\" failed: Invalid argument"
+          },
+          "nftables": {
+            "error": "setting the network namespace \"pp-d43da38df87e4e60bcf6fec8ac816154\" failed: Invalid argument"
+          }
+        }
+      },
+      "host_devices": [
+        "ppv00082a04a9b",
+        "ppv002bbfb6034",
+        "ppv00361b22912",
+        "ppv0045700ead0",
+        "ppv0058a105588",
+        "ppv006d43da38d",
+        "ppv007bc425af9",
+        "ppv008a7c1a8cf",
+        "ppv00970abd909",
+        "ppv00a0194f109",
+        "ppv00b6e0baf47",
+        "ppv00c922978f9"
+      ],
+      "host_nftables": "{\"nftables\": [{\"metainfo\": {\"version\": \"1.0.9\", \"release_name\": \"Old Doc Yak #3\", \"json_schema_version\": 1}}, {\"table\": {\"family\": \"inet\", \"name\": \"paperplanes_host\", \"handle\": 8}}, {\"set\": {\"family\": \"inet\", \"name\": \"sandbox_devices\", \"table\": \"paperplanes_host\", \"type\": \"ifname\", \"handle\": 6, \"elem\": [\"ppv0045700ead0\", \"ppv00361b22912\", \"ppv002bbfb6034\", \"ppv00b6e0baf47\", \"ppv0058a105588\", \"ppv00a0194f109\", \"ppv00970abd909\", \"ppv00c922978f9\", \"ppv007bc425af9\", \"ppv00082a04a9b\", \"ppv006d43da38d\", \"ppv008a7c1a8cf\"]}}, {\"set\": {\"family\": \"inet\", \"name\": \"sandbox_links\", \"table\": \"paperplanes_host\", \"type\": [\"ifname\", \"ipv4_addr\"], \"handle\": 7, \"elem\": [{\"concat\": [\"ppv00082a04a9b\", \"198.18.0.2\"]}, {\"concat\": [\"ppv002bbfb6034\", \"198.18.0.10\"]}, {\"concat\": [\"ppv00361b22912\", \"198.18.0.14\"]}, {\"concat\": [\"ppv0045700ead0\", \"198.18.0.18\"]}, {\"concat\": [\"ppv0058a105588\", \"198.18.0.22\"]}, {\"concat\": [\"ppv006d43da38d\", \"198.18.0.26\"]}, {\"concat\": [\"ppv007bc425af9\", \"198.18.0.30\"]}, {\"concat\": [\"ppv008a7c1a8cf\", \"198.18.0.34\"]}, {\"concat\": [\"ppv00970abd909\", \"198.18.0.38\"]}, {\"concat\": [\"ppv00a0194f109\", \"198.18.0.42\"]}, {\"concat\": [\"ppv00b6e0baf47\", \"198.18.0.46\"]}, {\"concat\": [\"ppv00c922978f9\", \"198.18.0.50\"]}]}}, {\"chain\": {\"family\": \"inet\", \"table\": \"paperplanes_host\", \"name\": \"prerouting\", \"handle\": 1, \"type\": \"filter\", \"hook\": \"prerouting\", \"prio\": -300, \"policy\": \"accept\"}}, {\"chain\": {\"family\": \"inet\", \"table\": \"paperplanes_host\", \"name\": \"output\", \"handle\": 2, \"type\": \"filter\", \"hook\": \"output\", \"prio\": -300, \"policy\": \"accept\"}}, {\"chain\": {\"family\": \"inet\", \"table\": \"paperplanes_host\", \"name\": \"input\", \"handle\": 3, \"type\": \"filter\", \"hook\": \"input\", \"prio\": -10, \"policy\": \"accept\"}}, {\"chain\": {\"family\": \"inet\", \"table\": \"paperplanes_host\", \"name\": \"forward\", \"handle\": 4, \"type\": \"filter\", \"hook\": \"forward\", \"prio\": -10, \"policy\": \"accept\"}}, {\"chain\": {\"family\": \"inet\", \"table\": \"paperplanes_host\", \"name\": \"nat\", \"handle\": 5, \"type\": \"nat\", \"hook\": \"postrouting\", \"prio\": 100, \"policy\": \"accept\"}}, {\"rule\": {\"family\": \"inet\", \"table\": \"paperplanes_host\", \"chain\": \"prerouting\", \"handle\": 8, \"expr\": [{\"match\": {\"op\": \"==\", \"left\": {\"payload\": {\"protocol\": \"ip\", \"field\": \"daddr\"}}, \"right\": {\"prefix\": {\"addr\": \"198.18.0.0\", \"len\": 18}}}}, {\"drop\": null}]}}, {\"rule\": {\"family\": \"inet\", \"table\": \"paperplanes_host\", \"chain\": \"prerouting\", \"handle\": 9, \"expr\": [{\"match\": {\"op\": \"==\", \"left\": {\"concat\": [{\"meta\": {\"key\": \"iifname\"}}, {\"payload\": {\"protocol\": \"ip\", \"field\": \"saddr\"}}]}, \"right\": \"@sandbox_links\"}}, {\"accept\": null}]}}, {\"rule\": {\"family\": \"inet\", \"table\": \"paperplanes_host\", \"chain\": \"prerouting\", \"handle\": 10, \"expr\": [{\"match\": {\"op\": \"==\", \"left\": {\"payload\": {\"protocol\": \"ip\", \"field\": \"saddr\"}}, \"right\": {\"prefix\": {\"addr\": \"198.18.0.0\", \"len\": 18}}}}, {\"drop\": null}]}}, {\"rule\": {\"family\": \"inet\", \"table\": \"paperplanes_host\", \"chain\": \"output\", \"handle\": 11, \"expr\": [{\"match\": {\"op\": \"==\", \"left\": {\"payload\": {\"protocol\": \"ip\", \"field\": \"daddr\"}}, \"right\": {\"prefix\": {\"addr\": \"198.18.0.0\", \"len\": 18}}}}, {\"match\": {\"op\": \"!=\", \"left\": {\"payload\": {\"protocol\": \"ip\", \"field\": \"protocol\"}}, \"right\": \"icmp\"}}, {\"drop\": null}]}}, {\"rule\": {\"family\": \"inet\", \"table\": \"paperplanes_host\", \"chain\": \"output\", \"handle\": 12, \"expr\": [{\"match\": {\"op\": \"==\", \"left\": {\"payload\": {\"protocol\": \"ip\", \"field\": \"saddr\"}}, \"right\": {\"prefix\": {\"addr\": \"198.18.0.0\", \"len\": 18}}}}, {\"match\": {\"op\": \"!=\", \"left\": {\"payload\": {\"protocol\": \"ip\", \"field\": \"protocol\"}}, \"right\": \"icmp\"}}, {\"drop\": null}]}}, {\"rule\": {\"family\": \"inet\", \"table\": \"paperplanes_host\", \"chain\": \"input\", \"handle\": 13, \"expr\": [{\"match\": {\"op\": \"==\", \"left\": {\"meta\": {\"key\": \"iifname\"}}, \"right\": \"@sandbox_devices\"}}, {\"drop\": null}]}}, {\"rule\": {\"family\": \"inet\", \"table\": \"paperplanes_host\", \"chain\": \"forward\", \"handle\": 14, \"expr\": [{\"match\": {\"op\": \"==\", \"left\": {\"meta\": {\"key\": \"iifname\"}}, \"right\": \"@sandbox_devices\"}}, {\"match\": {\"op\": \"==\", \"left\": {\"meta\": {\"key\": \"oifname\"}}, \"right\": \"@sandbox_devices\"}}, {\"drop\": null}]}}, {\"rule\": {\"family\": \"inet\", \"table\": \"paperplanes_host\", \"chain\": \"forward\", \"handle\": 16, \"expr\": [{\"match\": {\"op\": \"==\", \"left\": {\"meta\": {\"key\": \"iifname\"}}, \"right\": \"@sandbox_devices\"}}, {\"match\": {\"op\": \"==\", \"left\": {\"payload\": {\"protocol\": \"ip\", \"field\": \"daddr\"}}, \"right\": {\"set\": [{\"prefix\": {\"addr\": \"169.254.0.0\", \"len\": 16}}, {\"prefix\": {\"addr\": \"198.18.0.0\", \"len\": 15}}]}}}, {\"drop\": null}]}}, {\"rule\": {\"family\": \"inet\", \"table\": \"paperplanes_host\", \"chain\": \"forward\", \"handle\": 17, \"expr\": [{\"match\": {\"op\": \"==\", \"left\": {\"meta\": {\"key\": \"iifname\"}}, \"right\": \"@sandbox_devices\"}}, {\"match\": {\"op\": \"!=\", \"left\": {\"&\": [{\"payload\": {\"protocol\": \"tcp\", \"field\": \"flags\"}}, [\"fin\", \"syn\", \"rst\", \"ack\"]]}, \"right\": \"syn\"}}, {\"match\": {\"op\": \"in\", \"left\": {\"ct\": {\"key\": \"state\"}}, \"right\": \"new\"}}, {\"drop\": null}]}}, {\"rule\": {\"family\": \"inet\", \"table\": \"paperplanes_host\", \"chain\": \"forward\", \"handle\": 19, \"expr\": [{\"match\": {\"op\": \"==\", \"left\": {\"concat\": [{\"meta\": {\"key\": \"iifname\"}}, {\"payload\": {\"protocol\": \"ip\", \"field\": \"saddr\"}}]}, \"right\": \"@sandbox_links\"}}, {\"match\": {\"op\": \"==\", \"left\": {\"ct\": {\"key\": \"direction\"}}, \"right\": \"original\"}}, {\"match\": {\"op\": \"==\", \"left\": {\"ct\": {\"key\": \"state\"}}, \"right\": {\"set\": [\"established\", \"new\"]}}}, {\"accept\": null}]}}, {\"rule\": {\"family\": \"inet\", \"table\": \"paperplanes_host\", \"chain\": \"forward\", \"handle\": 20, \"expr\": [{\"match\": {\"op\": \"==\", \"left\": {\"meta\": {\"key\": \"iifname\"}}, \"right\": \"@sandbox_devices\"}}, {\"drop\": null}]}}, {\"rule\": {\"family\": \"inet\", \"table\": \"paperplanes_host\", \"chain\": \"forward\", \"handle\": 22, \"expr\": [{\"match\": {\"op\": \"==\", \"left\": {\"concat\": [{\"meta\": {\"key\": \"oifname\"}}, {\"payload\": {\"protocol\": \"ip\", \"field\": \"daddr\"}}]}, \"right\": \"@sandbox_links\"}}, {\"match\": {\"op\": \"==\", \"left\": {\"ct\": {\"key\": \"direction\"}}, \"right\": \"reply\"}}, {\"match\": {\"op\": \"==\", \"left\": {\"ct\": {\"key\": \"state\"}}, \"right\": {\"set\": [\"established\", \"related\"]}}}, {\"accept\": null}]}}, {\"rule\": {\"family\": \"inet\", \"table\": \"paperplanes_host\", \"chain\": \"forward\", \"handle\": 23, \"expr\": [{\"match\": {\"op\": \"==\", \"left\": {\"meta\": {\"key\": \"oifname\"}}, \"right\": \"@sandbox_devices\"}}, {\"drop\": null}]}}, {\"rule\": {\"family\": \"inet\", \"table\": \"paperplanes_host\", \"chain\": \"nat\", \"handle\": 24, \"expr\": [{\"match\": {\"op\": \"==\", \"left\": {\"concat\": [{\"meta\": {\"key\": \"iifname\"}}, {\"payload\": {\"protocol\": \"ip\", \"field\": \"saddr\"}}]}, \"right\": \"@sandbox_links\"}}, {\"masquerade\": null}]}}]}"
+    },
+    "error": "Expected a prepared-only node fixture",
+    "cleanup_errors": [],
+    "finished_at": "2026-12-13 13:09:26Z"
+  },
+  "d": {
+    "passed": false,
+    "started_at": "2026-12-13 13:09:26Z",
+    "injection_point": {
+      "systemd": "MainPID=0\nResult=success\nControlGroup=\nId=paperplanes-server.service\nActiveState=inactive\nSubState=dead\n\nResult=success\nControlGroup=\nId=paperplanes-node.socket\nActiveState=inactive\nSubState=dead\n\nMainPID=0\nResult=success\nControlGroup=\nId=paperplanes-node.service\nActiveState=inactive\nSubState=dead",
+      "gate": true,
+      "backup": true,
+      "host_boot_id": "852f2461-19d6-4ecf-b711-47523fac3fbd",
+      "installed_release": "v0.1.0",
+      "runtime_sha256": "789e84fd075ec278531ab8d6c870248cdf092f718d7bec9c2186df01b95274e2",
+      "/healthz": "<urlopen error [Errno 111] Connection refused>",
+      "/v0/sandboxes": "<urlopen error [Errno 111] Connection refused>",
+      "handoff": {
+        "version": 4,
+        "operation_id": "b28427fd-8a04-451d-b231-1ae23a1bccf6",
+        "boot_id": "852f2461-19d6-4ecf-b711-47523fac3fbd",
+        "state": "pending",
+        "survivors": [
+          {
+            "sandbox_id": "d4ec9832-2c4e-4731-bacb-0bd7429492b0",
+            "instance_id": "d4ec9832-2c4e-4731-bacb-0bd7429492b0"
+          }
+        ]
+      },
+      "installer_pid": 50374,
+      "swap_ready": true,
+      "transaction": {
+        "operation_id": "b28427fd-8a04-451d-b231-1ae23a1bccf6",
+        "boot_id": "852f2461-19d6-4ecf-b711-47523fac3fbd"
+      }
+    },
+    "injected_at_ns": 1797167411139587399,
+    "installer_exit": -9,
+    "recovery_exit": 1,
+    "after_recover": {
+      "systemd": "MainPID=51679\nResult=success\nControlGroup=/system.slice/paperplanes-server.service\nId=paperplanes-server.service\nActiveState=active\nSubState=running\n\nResult=success\nControlGroup=/system.slice/paperplanes-node.socket\nId=paperplanes-node.socket\nActiveState=active\nSubState=running\n\nMainPID=0\nResult=exit-code\nControlGroup=\nId=paperplanes-node.service\nActiveState=activating\nSubState=auto-restart",
+      "gate": true,
+      "backup": true,
+      "host_boot_id": "852f2461-19d6-4ecf-b711-47523fac3fbd",
+      "installed_release": "v0.0.0",
+      "runtime_sha256": "f26e928374cbd38b163698d4ac01c3e5be5e4302f91be96987533b8239f4c43e",
+      "/healthz": "timed out",
+      "/v0/sandboxes": "timed out"
+    },
+    "boot_id_before": "e621cc56-f1e9-4394-a6fb-0a61703951f8",
+    "processes_before": {
+      "d4ec9832-2c4e-4731-bacb-0bd7429492b0": {
+        "instance_id": "d4ec9832-2c4e-4731-bacb-0bd7429492b0",
+        "pid": 50152,
+        "start_ticks": 89820
+      }
+    },
+    "error": "install.sh --recover failed",
+    "cleanup_errors": [
+      {
+        "sandbox": "d4ec9832-2c4e-4731-bacb-0bd7429492b0",
+        "error": "timed out"
+      }
+    ],
+    "finished_at": "2026-12-13 13:10:55Z"
+  },
+  "a": {
+    "passed": false,
+    "started_at": "2026-12-13 13:10:55Z",
+    "previous_transaction": {
+      "systemd": "MainPID=51679\nResult=success\nControlGroup=/system.slice/paperplanes-server.service\nId=paperplanes-server.service\nActiveState=active\nSubState=running\n\nResult=success\nControlGroup=/system.slice/paperplanes-node.socket\nId=paperplanes-node.socket\nActiveState=active\nSubState=running\n\nMainPID=53801\nResult=success\nControlGroup=/system.slice/paperplanes-node.service\nId=paperplanes-node.service\nActiveState=activating\nSubState=start",
+      "gate": true,
+      "backup": true,
+      "host_boot_id": "852f2461-19d6-4ecf-b711-47523fac3fbd",
+      "installed_release": "v0.0.0",
+      "runtime_sha256": "f26e928374cbd38b163698d4ac01c3e5be5e4302f91be96987533b8239f4c43e",
+      "/healthz": "timed out",
+      "/v0/sandboxes": "timed out",
+      "handoff": {
+        "version": 4,
+        "operation_id": "b28427fd-8a04-451d-b231-1ae23a1bccf6",
+        "boot_id": "852f2461-19d6-4ecf-b711-47523fac3fbd",
+        "state": "rollback_pending",
+        "survivors": [
+          {
+            "sandbox_id": "d4ec9832-2c4e-4731-bacb-0bd7429492b0",
+            "instance_id": "d4ec9832-2c4e-4731-bacb-0bd7429492b0"
+          }
+        ]
+      }
+    },
+    "fixture_reset": {
+      "fresh_baseline_exit": 0,
+      "quarantined_units_data": "/var/lib/paperplanes-retired-upgrade-167-a",
+      "quarantined_sandboxes": "/var/lib/paperplanes-sandboxes/retired-upgrade-167-a"
+    },
+    "boot_ids_before": {
+      "dc63f13f-5a0c-49f3-a611-fc736229a1fc": "fd9cbff7-3a0a-43bf-bfe1-171612d2e783",
+      "802e77c0-f238-4959-800e-d4c27c42d871": "86ce0be3-64bf-43b6-9cc2-fa20a173e67a"
+    },
+    "processes_before": {
+      "802e77c0-f238-4959-800e-d4c27c42d871": {
+        "instance_id": "802e77c0-f238-4959-800e-d4c27c42d871",
+        "pid": 55647,
+        "start_ticks": 102407
+      },
+      "dc63f13f-5a0c-49f3-a611-fc736229a1fc": {
+        "instance_id": "dc63f13f-5a0c-49f3-a611-fc736229a1fc",
+        "pid": 55423,
+        "start_ticks": 102296
+      }
+    },
+    "killed_sandbox": "dc63f13f-5a0c-49f3-a611-fc736229a1fc",
+    "killed_process": {
+      "instance_id": "dc63f13f-5a0c-49f3-a611-fc736229a1fc",
+      "pid": 55423,
+      "start_ticks": 102296
+    },
+    "injection_point": {
+      "systemd": "MainPID=0\nResult=success\nControlGroup=\nId=paperplanes-server.service\nActiveState=inactive\nSubState=dead\n\nResult=success\nControlGroup=\nId=paperplanes-node.socket\nActiveState=inactive\nSubState=dead\n\nMainPID=0\nResult=success\nControlGroup=\nId=paperplanes-node.service\nActiveState=inactive\nSubState=dead",
+      "gate": true,
+      "backup": true,
+      "host_boot_id": "852f2461-19d6-4ecf-b711-47523fac3fbd",
+      "installed_release": "v0.1.0",
+      "runtime_sha256": "789e84fd075ec278531ab8d6c870248cdf092f718d7bec9c2186df01b95274e2",
+      "/healthz": "<urlopen error [Errno 111] Connection refused>",
+      "/v0/sandboxes": "<urlopen error [Errno 111] Connection refused>",
+      "handoff": {
+        "version": 4,
+        "operation_id": "3090d298-dba4-4520-af8c-c778d11ffc9c",
+        "boot_id": "852f2461-19d6-4ecf-b711-47523fac3fbd",
+        "state": "pending",
+        "survivors": [
+          {
+            "sandbox_id": "802e77c0-f238-4959-800e-d4c27c42d871",
+            "instance_id": "802e77c0-f238-4959-800e-d4c27c42d871"
+          },
+          {
+            "sandbox_id": "dc63f13f-5a0c-49f3-a611-fc736229a1fc",
+            "instance_id": "dc63f13f-5a0c-49f3-a611-fc736229a1fc"
+          }
+        ]
+      },
+      "installer_pid": 55654,
+      "swap_ready": true,
+      "transaction": {
+        "operation_id": "3090d298-dba4-4520-af8c-c778d11ffc9c",
+        "boot_id": "852f2461-19d6-4ecf-b711-47523fac3fbd"
+      }
+    },
+    "injected_at_ns": 1797167535761703130,
+    "installer_exit": 1,
+    "after": {
+      "systemd": "MainPID=58541\nResult=success\nControlGroup=/system.slice/paperplanes-server.service\nId=paperplanes-server.service\nActiveState=active\nSubState=running\n\nResult=success\nControlGroup=/system.slice/paperplanes-node.socket\nId=paperplanes-node.socket\nActiveState=active\nSubState=running\n\nMainPID=0\nResult=exit-code\nControlGroup=\nId=paperplanes-node.service\nActiveState=activating\nSubState=auto-restart",
+      "gate": true,
+      "backup": true,
+      "host_boot_id": "852f2461-19d6-4ecf-b711-47523fac3fbd",
+      "installed_release": "v0.0.0",
+      "runtime_sha256": "f26e928374cbd38b163698d4ac01c3e5be5e4302f91be96987533b8239f4c43e",
+      "/healthz": "timed out",
+      "/v0/sandboxes": "timed out"
+    },
+    "handoff_after": {
+      "version": 4,
+      "operation_id": "3090d298-dba4-4520-af8c-c778d11ffc9c",
+      "boot_id": "852f2461-19d6-4ecf-b711-47523fac3fbd",
+      "state": "rollback_pending",
+      "survivors": [
+        {
+          "sandbox_id": "802e77c0-f238-4959-800e-d4c27c42d871",
+          "instance_id": "802e77c0-f238-4959-800e-d4c27c42d871"
+        },
+        {
+          "sandbox_id": "dc63f13f-5a0c-49f3-a611-fc736229a1fc",
+          "instance_id": "dc63f13f-5a0c-49f3-a611-fc736229a1fc"
+        }
+      ]
+    },
+    "recover_attempt_exit": 1,
+    "after_recover": {
+      "systemd": "MainPID=60578\nResult=success\nControlGroup=/system.slice/paperplanes-server.service\nId=paperplanes-server.service\nActiveState=active\nSubState=running\n\nResult=success\nControlGroup=/system.slice/paperplanes-node.socket\nId=paperplanes-node.socket\nActiveState=active\nSubState=running\n\nMainPID=0\nResult=exit-code\nControlGroup=\nId=paperplanes-node.service\nActiveState=activating\nSubState=auto-restart",
+      "gate": true,
+      "backup": true,
+      "host_boot_id": "852f2461-19d6-4ecf-b711-47523fac3fbd",
+      "installed_release": "v0.0.0",
+      "runtime_sha256": "f26e928374cbd38b163698d4ac01c3e5be5e4302f91be96987533b8239f4c43e",
+      "/healthz": "timed out",
+      "/v0/sandboxes": "timed out"
+    },
+    "victim_dead": 0,
+    "victim_deleted": 0,
+    "victim_cgroup_removed": false,
+    "error": "The candidate did not commit and reopen sandbox API traffic after survivor loss",
+    "cleanup_errors": [
+      {
+        "sandbox": "dc63f13f-5a0c-49f3-a611-fc736229a1fc",
+        "error": "timed out"
+      },
+      {
+        "sandbox": "802e77c0-f238-4959-800e-d4c27c42d871",
+        "error": "timed out"
+      }
+    ],
+    "finished_at": "2026-12-13 13:14:16Z"
+  }
+}

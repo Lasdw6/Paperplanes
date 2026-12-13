@@ -1,0 +1,5 @@
+2026-12-13T13:12:13+00:00 started upgrade 3090d298-dba4-4520-af8c-c778d11ffc9c
+2026-12-13T13:12:14+00:00 quiesced upgrade 3090d298-dba4-4520-af8c-c778d11ffc9c
+2026-12-13T13:12:46+00:00 rollback requested
+2026-12-13T13:13:17+00:00 rollback incomplete; backup retained
+2026-12-13T13:13:24+00:00 rollback requested

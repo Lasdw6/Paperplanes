@@ -1,0 +1,281 @@
+{
+  "passed": true,
+  "first_attempt": "Invalid test precondition assumed no internal warm VM.",
+  "previous_transaction": {
+    "systemd": "MainPID=60578\nResult=success\nControlGroup=/system.slice/paperplanes-server.service\nId=paperplanes-server.service\nActiveState=active\nSubState=running\n\nResult=success\nControlGroup=/system.slice/paperplanes-node.socket\nId=paperplanes-node.socket\nActiveState=active\nSubState=running\n\nMainPID=0\nResult=exit-code\nControlGroup=\nId=paperplanes-node.service\nActiveState=activating\nSubState=auto-restart",
+    "gate": true,
+    "backup": true,
+    "host_boot_id": "852f2461-19d6-4ecf-b711-47523fac3fbd",
+    "installed_release": "v0.0.0",
+    "runtime_sha256": "f26e928374cbd38b163698d4ac01c3e5be5e4302f91be96987533b8239f4c43e",
+    "/healthz": "timed out",
+    "/v0/sandboxes": "timed out",
+    "handoff": {
+      "version": 4,
+      "operation_id": "3090d298-dba4-4520-af8c-c778d11ffc9c",
+      "boot_id": "852f2461-19d6-4ecf-b711-47523fac3fbd",
+      "state": "rollback_pending",
+      "survivors": [
+        {
+          "sandbox_id": "802e77c0-f238-4959-800e-d4c27c42d871",
+          "instance_id": "802e77c0-f238-4959-800e-d4c27c42d871"
+        },
+        {
+          "sandbox_id": "dc63f13f-5a0c-49f3-a611-fc736229a1fc",
+          "instance_id": "dc63f13f-5a0c-49f3-a611-fc736229a1fc"
+        }
+      ]
+    }
+  },
+  "fixture_reset": {
+    "fresh_baseline_exit": 0,
+    "quarantined_units_data": "/var/lib/paperplanes-retired-upgrade-167-c-repeat",
+    "quarantined_sandboxes": "/var/lib/paperplanes-sandboxes/retired-upgrade-167-c-repeat"
+  },
+  "inventory_before": {
+    "active": [
+      {
+        "namespace": "pp-a2baa3b6879841d08cd1ed02bb3396d7",
+        "host_dev": "ppv001a2baa3b6"
+      }
+    ],
+    "prepared": [
+      {
+        "namespace": "pp-7404ae1c16ea4293984a7f7d95054d4e",
+        "host_dev": "ppv0007404ae1c"
+      },
+      {
+        "namespace": "pp-e47fb67c0a2c4480b4698917f0c9e649",
+        "host_dev": "ppv002e47fb67c"
+      },
+      {
+        "namespace": "pp-b2117233860348878f18bce3beb596b0",
+        "host_dev": "ppv003b2117233"
+      },
+      {
+        "namespace": "pp-bb5b7177a9d541c2b7b4b4c9eb062f0a",
+        "host_dev": "ppv004bb5b7177"
+      },
+      {
+        "namespace": "pp-35f1a1a74d2e40c2a769f3af83ccbd1f",
+        "host_dev": "ppv00535f1a1a7"
+      },
+      {
+        "namespace": "pp-0f273da7d74341aaa2091eaa05635d3a",
+        "host_dev": "ppv0060f273da7"
+      },
+      {
+        "namespace": "pp-a7e497c043144de694eab334be437658",
+        "host_dev": "ppv007a7e497c0"
+      },
+      {
+        "namespace": "pp-8322db89d83b449496a34431834c2a4a",
+        "host_dev": "ppv0088322db89"
+      },
+      {
+        "namespace": "pp-9acec12c49974ae693c08bb44d43216a",
+        "host_dev": "ppv0099acec12c"
+      }
+    ]
+  },
+  "instances_before": [
+    {
+      "sandbox_id": "a2baa3b6-8798-41d0-8cd1-ed02bb3396d7",
+      "instance_id": "a2baa3b6-8798-41d0-8cd1-ed02bb3396d7",
+      "internal": true,
+      "disk_credit_mib": 0,
+      "numa_node": 0
+    }
+  ],
+  "prepared_namespaces_before": {
+    "pp-7404ae1c16ea4293984a7f7d95054d4e": {
+      "mount_filesystem": "nsfs",
+      "tap": "[{\"ifindex\":3,\"ifname\":\"tap0\",\"flags\":[\"NO-CARRIER\",\"BROADCAST\",\"MULTICAST\",\"UP\"],\"mtu\":1500,\"qdisc\":\"fq_codel\",\"operstate\":\"DOWN\",\"linkmode\":\"DEFAULT\",\"group\":\"default\",\"txqlen\":1000,\"link_type\":\"ether\",\"address\":\"6e:c9:5d:0a:d8:13\",\"broadcast\":\"ff:ff:ff:ff:ff:ff\"}]",
+      "namespace_nftables": "{\"nftables\": [{\"metainfo\": {\"version\": \"1.0.9\", \"release_name\": \"Old Doc Yak #3\", \"json_schema_version\": 1}}, {\"table\": {\"family\": \"inet\", \"name\": \"paperplanes\", \"handle\": 1}}, {\"chain\": {\"family\": \"inet\", \"table\": \"paperplanes\", \"name\": \"input\", \"handle\": 1, \"type\": \"filter\", \"hook\": \"input\", \"prio\": 0, \"policy\": \"drop\"}}, {\"chain\": {\"family\": \"inet\", \"table\": \"paperplanes\", \"name\": \"forward\", \"handle\": 2, \"type\": \"filter\", \"hook\": \"forward\", \"prio\": 0, \"policy\": \"drop\"}}, {\"chain\": {\"family\": \"inet\", \"table\": \"paperplanes\", \"name\": \"egress\", \"handle\": 3}}, {\"rule\": {\"family\": \"inet\", \"table\": \"paperplanes\", \"chain\": \"forward\", \"handle\": 4, \"expr\": [{\"match\": {\"op\": \"==\", \"left\": {\"meta\": {\"key\": \"iifname\"}}, \"right\": \"tap0\"}}, {\"match\": {\"op\": \"==\", \"left\": {\"payload\": {\"protocol\": \"ip\", \"field\": \"daddr\"}}, \"right\": {\"prefix\": {\"addr\": \"169.254.0.0\", \"len\": 16}}}}, {\"drop\": null}]}}, {\"rule\": {\"family\": \"inet\", \"table\": \"paperplanes\", \"chain\": \"forward\", \"handle\": 5, \"expr\": [{\"match\": {\"op\": \"==\", \"left\": {\"meta\": {\"key\": \"iifname\"}}, \"right\": \"tap0\"}}, {\"match\": {\"op\": \"==\", \"left\": {\"payload\": {\"protocol\": \"ip\", \"field\": \"daddr\"}}, \"right\": {\"prefix\": {\"addr\": \"198.18.0.0\", \"len\": 15}}}}, {\"drop\": null}]}}, {\"rule\": {\"family\": \"inet\", \"table\": \"paperplanes\", \"chain\": \"forward\", \"handle\": 6, \"expr\": [{\"match\": {\"op\": \"==\", \"left\": {\"meta\": {\"key\": \"iifname\"}}, \"right\": \"tap0\"}}, {\"match\": {\"op\": \"!=\", \"left\": {\"&\": [{\"payload\": {\"protocol\": \"tcp\", \"field\": \"flags\"}}, [\"fin\", \"syn\", \"rst\", \"ack\"]]}, \"right\": \"syn\"}}, {\"match\": {\"op\": \"in\", \"left\": {\"ct\": {\"key\": \"state\"}}, \"right\": \"new\"}}, {\"drop\": null}]}}, {\"rule\": {\"family\": \"inet\", \"table\": \"paperplanes\", \"chain\": \"forward\", \"handle\": 7, \"expr\": [{\"match\": {\"op\": \"==\", \"left\": {\"meta\": {\"key\": \"iifname\"}}, \"right\": \"tap0\"}}, {\"match\": {\"op\": \"==\", \"left\": {\"ct\": {\"key\": \"direction\"}}, \"right\": \"original\"}}, {\"jump\": {\"target\": \"egress\"}}]}}, {\"rule\": {\"family\": \"inet\", \"table\": \"paperplanes\", \"chain\": \"forward\", \"handle\": 9, \"expr\": [{\"match\": {\"op\": \"==\", \"left\": {\"meta\": {\"key\": \"iifname\"}}, \"right\": \"uplink\"}}, {\"match\": {\"op\": \"==\", \"left\": {\"meta\": {\"key\": \"oifname\"}}, \"right\": \"tap0\"}}, {\"match\": {\"op\": \"==\", \"left\": {\"payload\": {\"protocol\": \"ip\", \"field\": \"daddr\"}}, \"right\": \"172.30.0.2\"}}, {\"match\": {\"op\": \"==\", \"left\": {\"ct\": {\"key\": \"direction\"}}, \"right\": \"reply\"}}, {\"match\": {\"op\": \"==\", \"left\": {\"ct\": {\"key\": \"state\"}}, \"right\": {\"set\": [\"established\", \"related\"]}}}, {\"accept\": null}]}}]}"
+    },
+    "pp-e47fb67c0a2c4480b4698917f0c9e649": {
+      "mount_filesystem": "nsfs",
+      "tap": "[{\"ifindex\":3,\"ifname\":\"tap0\",\"flags\":[\"NO-CARRIER\",\"BROADCAST\",\"MULTICAST\",\"UP\"],\"mtu\":1500,\"qdisc\":\"fq_codel\",\"operstate\":\"DOWN\",\"linkmode\":\"DEFAULT\",\"group\":\"default\",\"txqlen\":1000,\"link_type\":\"ether\",\"address\":\"3e:37:34:fa:fb:cb\",\"broadcast\":\"ff:ff:ff:ff:ff:ff\"}]",
+      "namespace_nftables": "{\"nftables\": [{\"metainfo\": {\"version\": \"1.0.9\", \"release_name\": \"Old Doc Yak #3\", \"json_schema_version\": 1}}, {\"table\": {\"family\": \"inet\", \"name\": \"paperplanes\", \"handle\": 1}}, {\"chain\": {\"family\": \"inet\", \"table\": \"paperplanes\", \"name\": \"input\", \"handle\": 1, \"type\": \"filter\", \"hook\": \"input\", \"prio\": 0, \"policy\": \"drop\"}}, {\"chain\": {\"family\": \"inet\", \"table\": \"paperplanes\", \"name\": \"forward\", \"handle\": 2, \"type\": \"filter\", \"hook\": \"forward\", \"prio\": 0, \"policy\": \"drop\"}}, {\"chain\": {\"family\": \"inet\", \"table\": \"paperplanes\", \"name\": \"egress\", \"handle\": 3}}, {\"rule\": {\"family\": \"inet\", \"table\": \"paperplanes\", \"chain\": \"forward\", \"handle\": 4, \"expr\": [{\"match\": {\"op\": \"==\", \"left\": {\"meta\": {\"key\": \"iifname\"}}, \"right\": \"tap0\"}}, {\"match\": {\"op\": \"==\", \"left\": {\"payload\": {\"protocol\": \"ip\", \"field\": \"daddr\"}}, \"right\": {\"prefix\": {\"addr\": \"169.254.0.0\", \"len\": 16}}}}, {\"drop\": null}]}}, {\"rule\": {\"family\": \"inet\", \"table\": \"paperplanes\", \"chain\": \"forward\", \"handle\": 5, \"expr\": [{\"match\": {\"op\": \"==\", \"left\": {\"meta\": {\"key\": \"iifname\"}}, \"right\": \"tap0\"}}, {\"match\": {\"op\": \"==\", \"left\": {\"payload\": {\"protocol\": \"ip\", \"field\": \"daddr\"}}, \"right\": {\"prefix\": {\"addr\": \"198.18.0.0\", \"len\": 15}}}}, {\"drop\": null}]}}, {\"rule\": {\"family\": \"inet\", \"table\": \"paperplanes\", \"chain\": \"forward\", \"handle\": 6, \"expr\": [{\"match\": {\"op\": \"==\", \"left\": {\"meta\": {\"key\": \"iifname\"}}, \"right\": \"tap0\"}}, {\"match\": {\"op\": \"!=\", \"left\": {\"&\": [{\"payload\": {\"protocol\": \"tcp\", \"field\": \"flags\"}}, [\"fin\", \"syn\", \"rst\", \"ack\"]]}, \"right\": \"syn\"}}, {\"match\": {\"op\": \"in\", \"left\": {\"ct\": {\"key\": \"state\"}}, \"right\": \"new\"}}, {\"drop\": null}]}}, {\"rule\": {\"family\": \"inet\", \"table\": \"paperplanes\", \"chain\": \"forward\", \"handle\": 7, \"expr\": [{\"match\": {\"op\": \"==\", \"left\": {\"meta\": {\"key\": \"iifname\"}}, \"right\": \"tap0\"}}, {\"match\": {\"op\": \"==\", \"left\": {\"ct\": {\"key\": \"direction\"}}, \"right\": \"original\"}}, {\"jump\": {\"target\": \"egress\"}}]}}, {\"rule\": {\"family\": \"inet\", \"table\": \"paperplanes\", \"chain\": \"forward\", \"handle\": 9, \"expr\": [{\"match\": {\"op\": \"==\", \"left\": {\"meta\": {\"key\": \"iifname\"}}, \"right\": \"uplink\"}}, {\"match\": {\"op\": \"==\", \"left\": {\"meta\": {\"key\": \"oifname\"}}, \"right\": \"tap0\"}}, {\"match\": {\"op\": \"==\", \"left\": {\"payload\": {\"protocol\": \"ip\", \"field\": \"daddr\"}}, \"right\": \"172.30.0.2\"}}, {\"match\": {\"op\": \"==\", \"left\": {\"ct\": {\"key\": \"direction\"}}, \"right\": \"reply\"}}, {\"match\": {\"op\": \"==\", \"left\": {\"ct\": {\"key\": \"state\"}}, \"right\": {\"set\": [\"established\", \"related\"]}}}, {\"accept\": null}]}}]}"
+    },
+    "pp-b2117233860348878f18bce3beb596b0": {
+      "mount_filesystem": "nsfs",
+      "tap": "[{\"ifindex\":3,\"ifname\":\"tap0\",\"flags\":[\"NO-CARRIER\",\"BROADCAST\",\"MULTICAST\",\"UP\"],\"mtu\":1500,\"qdisc\":\"fq_codel\",\"operstate\":\"DOWN\",\"linkmode\":\"DEFAULT\",\"group\":\"default\",\"txqlen\":1000,\"link_type\":\"ether\",\"address\":\"16:d9:42:df:58:09\",\"broadcast\":\"ff:ff:ff:ff:ff:ff\"}]",
+      "namespace_nftables": "{\"nftables\": [{\"metainfo\": {\"version\": \"1.0.9\", \"release_name\": \"Old Doc Yak #3\", \"json_schema_version\": 1}}, {\"table\": {\"family\": \"inet\", \"name\": \"paperplanes\", \"handle\": 1}}, {\"chain\": {\"family\": \"inet\", \"table\": \"paperplanes\", \"name\": \"input\", \"handle\": 1, \"type\": \"filter\", \"hook\": \"input\", \"prio\": 0, \"policy\": \"drop\"}}, {\"chain\": {\"family\": \"inet\", \"table\": \"paperplanes\", \"name\": \"forward\", \"handle\": 2, \"type\": \"filter\", \"hook\": \"forward\", \"prio\": 0, \"policy\": \"drop\"}}, {\"chain\": {\"family\": \"inet\", \"table\": \"paperplanes\", \"name\": \"egress\", \"handle\": 3}}, {\"rule\": {\"family\": \"inet\", \"table\": \"paperplanes\", \"chain\": \"forward\", \"handle\": 4, \"expr\": [{\"match\": {\"op\": \"==\", \"left\": {\"meta\": {\"key\": \"iifname\"}}, \"right\": \"tap0\"}}, {\"match\": {\"op\": \"==\", \"left\": {\"payload\": {\"protocol\": \"ip\", \"field\": \"daddr\"}}, \"right\": {\"prefix\": {\"addr\": \"169.254.0.0\", \"len\": 16}}}}, {\"drop\": null}]}}, {\"rule\": {\"family\": \"inet\", \"table\": \"paperplanes\", \"chain\": \"forward\", \"handle\": 5, \"expr\": [{\"match\": {\"op\": \"==\", \"left\": {\"meta\": {\"key\": \"iifname\"}}, \"right\": \"tap0\"}}, {\"match\": {\"op\": \"==\", \"left\": {\"payload\": {\"protocol\": \"ip\", \"field\": \"daddr\"}}, \"right\": {\"prefix\": {\"addr\": \"198.18.0.0\", \"len\": 15}}}}, {\"drop\": null}]}}, {\"rule\": {\"family\": \"inet\", \"table\": \"paperplanes\", \"chain\": \"forward\", \"handle\": 6, \"expr\": [{\"match\": {\"op\": \"==\", \"left\": {\"meta\": {\"key\": \"iifname\"}}, \"right\": \"tap0\"}}, {\"match\": {\"op\": \"!=\", \"left\": {\"&\": [{\"payload\": {\"protocol\": \"tcp\", \"field\": \"flags\"}}, [\"fin\", \"syn\", \"rst\", \"ack\"]]}, \"right\": \"syn\"}}, {\"match\": {\"op\": \"in\", \"left\": {\"ct\": {\"key\": \"state\"}}, \"right\": \"new\"}}, {\"drop\": null}]}}, {\"rule\": {\"family\": \"inet\", \"table\": \"paperplanes\", \"chain\": \"forward\", \"handle\": 7, \"expr\": [{\"match\": {\"op\": \"==\", \"left\": {\"meta\": {\"key\": \"iifname\"}}, \"right\": \"tap0\"}}, {\"match\": {\"op\": \"==\", \"left\": {\"ct\": {\"key\": \"direction\"}}, \"right\": \"original\"}}, {\"jump\": {\"target\": \"egress\"}}]}}, {\"rule\": {\"family\": \"inet\", \"table\": \"paperplanes\", \"chain\": \"forward\", \"handle\": 9, \"expr\": [{\"match\": {\"op\": \"==\", \"left\": {\"meta\": {\"key\": \"iifname\"}}, \"right\": \"uplink\"}}, {\"match\": {\"op\": \"==\", \"left\": {\"meta\": {\"key\": \"oifname\"}}, \"right\": \"tap0\"}}, {\"match\": {\"op\": \"==\", \"left\": {\"payload\": {\"protocol\": \"ip\", \"field\": \"daddr\"}}, \"right\": \"172.30.0.2\"}}, {\"match\": {\"op\": \"==\", \"left\": {\"ct\": {\"key\": \"direction\"}}, \"right\": \"reply\"}}, {\"match\": {\"op\": \"==\", \"left\": {\"ct\": {\"key\": \"state\"}}, \"right\": {\"set\": [\"established\", \"related\"]}}}, {\"accept\": null}]}}]}"
+    },
+    "pp-bb5b7177a9d541c2b7b4b4c9eb062f0a": {
+      "mount_filesystem": "nsfs",
+      "tap": "[{\"ifindex\":3,\"ifname\":\"tap0\",\"flags\":[\"NO-CARRIER\",\"BROADCAST\",\"MULTICAST\",\"UP\"],\"mtu\":1500,\"qdisc\":\"fq_codel\",\"operstate\":\"DOWN\",\"linkmode\":\"DEFAULT\",\"group\":\"default\",\"txqlen\":1000,\"link_type\":\"ether\",\"address\":\"82:37:2e:cf:8b:5a\",\"broadcast\":\"ff:ff:ff:ff:ff:ff\"}]",
+      "namespace_nftables": "{\"nftables\": [{\"metainfo\": {\"version\": \"1.0.9\", \"release_name\": \"Old Doc Yak #3\", \"json_schema_version\": 1}}, {\"table\": {\"family\": \"inet\", \"name\": \"paperplanes\", \"handle\": 1}}, {\"chain\": {\"family\": \"inet\", \"table\": \"paperplanes\", \"name\": \"input\", \"handle\": 1, \"type\": \"filter\", \"hook\": \"input\", \"prio\": 0, \"policy\": \"drop\"}}, {\"chain\": {\"family\": \"inet\", \"table\": \"paperplanes\", \"name\": \"forward\", \"handle\": 2, \"type\": \"filter\", \"hook\": \"forward\", \"prio\": 0, \"policy\": \"drop\"}}, {\"chain\": {\"family\": \"inet\", \"table\": \"paperplanes\", \"name\": \"egress\", \"handle\": 3}}, {\"rule\": {\"family\": \"inet\", \"table\": \"paperplanes\", \"chain\": \"forward\", \"handle\": 4, \"expr\": [{\"match\": {\"op\": \"==\", \"left\": {\"meta\": {\"key\": \"iifname\"}}, \"right\": \"tap0\"}}, {\"match\": {\"op\": \"==\", \"left\": {\"payload\": {\"protocol\": \"ip\", \"field\": \"daddr\"}}, \"right\": {\"prefix\": {\"addr\": \"169.254.0.0\", \"len\": 16}}}}, {\"drop\": null}]}}, {\"rule\": {\"family\": \"inet\", \"table\": \"paperplanes\", \"chain\": \"forward\", \"handle\": 5, \"expr\": [{\"match\": {\"op\": \"==\", \"left\": {\"meta\": {\"key\": \"iifname\"}}, \"right\": \"tap0\"}}, {\"match\": {\"op\": \"==\", \"left\": {\"payload\": {\"protocol\": \"ip\", \"field\": \"daddr\"}}, \"right\": {\"prefix\": {\"addr\": \"198.18.0.0\", \"len\": 15}}}}, {\"drop\": null}]}}, {\"rule\": {\"family\": \"inet\", \"table\": \"paperplanes\", \"chain\": \"forward\", \"handle\": 6, \"expr\": [{\"match\": {\"op\": \"==\", \"left\": {\"meta\": {\"key\": \"iifname\"}}, \"right\": \"tap0\"}}, {\"match\": {\"op\": \"!=\", \"left\": {\"&\": [{\"payload\": {\"protocol\": \"tcp\", \"field\": \"flags\"}}, [\"fin\", \"syn\", \"rst\", \"ack\"]]}, \"right\": \"syn\"}}, {\"match\": {\"op\": \"in\", \"left\": {\"ct\": {\"key\": \"state\"}}, \"right\": \"new\"}}, {\"drop\": null}]}}, {\"rule\": {\"family\": \"inet\", \"table\": \"paperplanes\", \"chain\": \"forward\", \"handle\": 7, \"expr\": [{\"match\": {\"op\": \"==\", \"left\": {\"meta\": {\"key\": \"iifname\"}}, \"right\": \"tap0\"}}, {\"match\": {\"op\": \"==\", \"left\": {\"ct\": {\"key\": \"direction\"}}, \"right\": \"original\"}}, {\"jump\": {\"target\": \"egress\"}}]}}, {\"rule\": {\"family\": \"inet\", \"table\": \"paperplanes\", \"chain\": \"forward\", \"handle\": 9, \"expr\": [{\"match\": {\"op\": \"==\", \"left\": {\"meta\": {\"key\": \"iifname\"}}, \"right\": \"uplink\"}}, {\"match\": {\"op\": \"==\", \"left\": {\"meta\": {\"key\": \"oifname\"}}, \"right\": \"tap0\"}}, {\"match\": {\"op\": \"==\", \"left\": {\"payload\": {\"protocol\": \"ip\", \"field\": \"daddr\"}}, \"right\": \"172.30.0.2\"}}, {\"match\": {\"op\": \"==\", \"left\": {\"ct\": {\"key\": \"direction\"}}, \"right\": \"reply\"}}, {\"match\": {\"op\": \"==\", \"left\": {\"ct\": {\"key\": \"state\"}}, \"right\": {\"set\": [\"established\", \"related\"]}}}, {\"accept\": null}]}}]}"
+    },
+    "pp-35f1a1a74d2e40c2a769f3af83ccbd1f": {
+      "mount_filesystem": "nsfs",
+      "tap": "[{\"ifindex\":3,\"ifname\":\"tap0\",\"flags\":[\"NO-CARRIER\",\"BROADCAST\",\"MULTICAST\",\"UP\"],\"mtu\":1500,\"qdisc\":\"fq_codel\",\"operstate\":\"DOWN\",\"linkmode\":\"DEFAULT\",\"group\":\"default\",\"txqlen\":1000,\"link_type\":\"ether\",\"address\":\"92:9f:26:d5:2b:1b\",\"broadcast\":\"ff:ff:ff:ff:ff:ff\"}]",
+      "namespace_nftables": "{\"nftables\": [{\"metainfo\": {\"version\": \"1.0.9\", \"release_name\": \"Old Doc Yak #3\", \"json_schema_version\": 1}}, {\"table\": {\"family\": \"inet\", \"name\": \"paperplanes\", \"handle\": 1}}, {\"chain\": {\"family\": \"inet\", \"table\": \"paperplanes\", \"name\": \"input\", \"handle\": 1, \"type\": \"filter\", \"hook\": \"input\", \"prio\": 0, \"policy\": \"drop\"}}, {\"chain\": {\"family\": \"inet\", \"table\": \"paperplanes\", \"name\": \"forward\", \"handle\": 2, \"type\": \"filter\", \"hook\": \"forward\", \"prio\": 0, \"policy\": \"drop\"}}, {\"chain\": {\"family\": \"inet\", \"table\": \"paperplanes\", \"name\": \"egress\", \"handle\": 3}}, {\"rule\": {\"family\": \"inet\", \"table\": \"paperplanes\", \"chain\": \"forward\", \"handle\": 4, \"expr\": [{\"match\": {\"op\": \"==\", \"left\": {\"meta\": {\"key\": \"iifname\"}}, \"right\": \"tap0\"}}, {\"match\": {\"op\": \"==\", \"left\": {\"payload\": {\"protocol\": \"ip\", \"field\": \"daddr\"}}, \"right\": {\"prefix\": {\"addr\": \"169.254.0.0\", \"len\": 16}}}}, {\"drop\": null}]}}, {\"rule\": {\"family\": \"inet\", \"table\": \"paperplanes\", \"chain\": \"forward\", \"handle\": 5, \"expr\": [{\"match\": {\"op\": \"==\", \"left\": {\"meta\": {\"key\": \"iifname\"}}, \"right\": \"tap0\"}}, {\"match\": {\"op\": \"==\", \"left\": {\"payload\": {\"protocol\": \"ip\", \"field\": \"daddr\"}}, \"right\": {\"prefix\": {\"addr\": \"198.18.0.0\", \"len\": 15}}}}, {\"drop\": null}]}}, {\"rule\": {\"family\": \"inet\", \"table\": \"paperplanes\", \"chain\": \"forward\", \"handle\": 6, \"expr\": [{\"match\": {\"op\": \"==\", \"left\": {\"meta\": {\"key\": \"iifname\"}}, \"right\": \"tap0\"}}, {\"match\": {\"op\": \"!=\", \"left\": {\"&\": [{\"payload\": {\"protocol\": \"tcp\", \"field\": \"flags\"}}, [\"fin\", \"syn\", \"rst\", \"ack\"]]}, \"right\": \"syn\"}}, {\"match\": {\"op\": \"in\", \"left\": {\"ct\": {\"key\": \"state\"}}, \"right\": \"new\"}}, {\"drop\": null}]}}, {\"rule\": {\"family\": \"inet\", \"table\": \"paperplanes\", \"chain\": \"forward\", \"handle\": 7, \"expr\": [{\"match\": {\"op\": \"==\", \"left\": {\"meta\": {\"key\": \"iifname\"}}, \"right\": \"tap0\"}}, {\"match\": {\"op\": \"==\", \"left\": {\"ct\": {\"key\": \"direction\"}}, \"right\": \"original\"}}, {\"jump\": {\"target\": \"egress\"}}]}}, {\"rule\": {\"family\": \"inet\", \"table\": \"paperplanes\", \"chain\": \"forward\", \"handle\": 9, \"expr\": [{\"match\": {\"op\": \"==\", \"left\": {\"meta\": {\"key\": \"iifname\"}}, \"right\": \"uplink\"}}, {\"match\": {\"op\": \"==\", \"left\": {\"meta\": {\"key\": \"oifname\"}}, \"right\": \"tap0\"}}, {\"match\": {\"op\": \"==\", \"left\": {\"payload\": {\"protocol\": \"ip\", \"field\": \"daddr\"}}, \"right\": \"172.30.0.2\"}}, {\"match\": {\"op\": \"==\", \"left\": {\"ct\": {\"key\": \"direction\"}}, \"right\": \"reply\"}}, {\"match\": {\"op\": \"==\", \"left\": {\"ct\": {\"key\": \"state\"}}, \"right\": {\"set\": [\"established\", \"related\"]}}}, {\"accept\": null}]}}]}"
+    },
+    "pp-0f273da7d74341aaa2091eaa05635d3a": {
+      "mount_filesystem": "nsfs",
+      "tap": "[{\"ifindex\":3,\"ifname\":\"tap0\",\"flags\":[\"NO-CARRIER\",\"BROADCAST\",\"MULTICAST\",\"UP\"],\"mtu\":1500,\"qdisc\":\"fq_codel\",\"operstate\":\"DOWN\",\"linkmode\":\"DEFAULT\",\"group\":\"default\",\"txqlen\":1000,\"link_type\":\"ether\",\"address\":\"ae:e6:20:81:b3:c2\",\"broadcast\":\"ff:ff:ff:ff:ff:ff\"}]",
+      "namespace_nftables": "{\"nftables\": [{\"metainfo\": {\"version\": \"1.0.9\", \"release_name\": \"Old Doc Yak #3\", \"json_schema_version\": 1}}, {\"table\": {\"family\": \"inet\", \"name\": \"paperplanes\", \"handle\": 1}}, {\"chain\": {\"family\": \"inet\", \"table\": \"paperplanes\", \"name\": \"input\", \"handle\": 1, \"type\": \"filter\", \"hook\": \"input\", \"prio\": 0, \"policy\": \"drop\"}}, {\"chain\": {\"family\": \"inet\", \"table\": \"paperplanes\", \"name\": \"forward\", \"handle\": 2, \"type\": \"filter\", \"hook\": \"forward\", \"prio\": 0, \"policy\": \"drop\"}}, {\"chain\": {\"family\": \"inet\", \"table\": \"paperplanes\", \"name\": \"egress\", \"handle\": 3}}, {\"rule\": {\"family\": \"inet\", \"table\": \"paperplanes\", \"chain\": \"forward\", \"handle\": 4, \"expr\": [{\"match\": {\"op\": \"==\", \"left\": {\"meta\": {\"key\": \"iifname\"}}, \"right\": \"tap0\"}}, {\"match\": {\"op\": \"==\", \"left\": {\"payload\": {\"protocol\": \"ip\", \"field\": \"daddr\"}}, \"right\": {\"prefix\": {\"addr\": \"169.254.0.0\", \"len\": 16}}}}, {\"drop\": null}]}}, {\"rule\": {\"family\": \"inet\", \"table\": \"paperplanes\", \"chain\": \"forward\", \"handle\": 5, \"expr\": [{\"match\": {\"op\": \"==\", \"left\": {\"meta\": {\"key\": \"iifname\"}}, \"right\": \"tap0\"}}, {\"match\": {\"op\": \"==\", \"left\": {\"payload\": {\"protocol\": \"ip\", \"field\": \"daddr\"}}, \"right\": {\"prefix\": {\"addr\": \"198.18.0.0\", \"len\": 15}}}}, {\"drop\": null}]}}, {\"rule\": {\"family\": \"inet\", \"table\": \"paperplanes\", \"chain\": \"forward\", \"handle\": 6, \"expr\": [{\"match\": {\"op\": \"==\", \"left\": {\"meta\": {\"key\": \"iifname\"}}, \"right\": \"tap0\"}}, {\"match\": {\"op\": \"!=\", \"left\": {\"&\": [{\"payload\": {\"protocol\": \"tcp\", \"field\": \"flags\"}}, [\"fin\", \"syn\", \"rst\", \"ack\"]]}, \"right\": \"syn\"}}, {\"match\": {\"op\": \"in\", \"left\": {\"ct\": {\"key\": \"state\"}}, \"right\": \"new\"}}, {\"drop\": null}]}}, {\"rule\": {\"family\": \"inet\", \"table\": \"paperplanes\", \"chain\": \"forward\", \"handle\": 7, \"expr\": [{\"match\": {\"op\": \"==\", \"left\": {\"meta\": {\"key\": \"iifname\"}}, \"right\": \"tap0\"}}, {\"match\": {\"op\": \"==\", \"left\": {\"ct\": {\"key\": \"direction\"}}, \"right\": \"original\"}}, {\"jump\": {\"target\": \"egress\"}}]}}, {\"rule\": {\"family\": \"inet\", \"table\": \"paperplanes\", \"chain\": \"forward\", \"handle\": 9, \"expr\": [{\"match\": {\"op\": \"==\", \"left\": {\"meta\": {\"key\": \"iifname\"}}, \"right\": \"uplink\"}}, {\"match\": {\"op\": \"==\", \"left\": {\"meta\": {\"key\": \"oifname\"}}, \"right\": \"tap0\"}}, {\"match\": {\"op\": \"==\", \"left\": {\"payload\": {\"protocol\": \"ip\", \"field\": \"daddr\"}}, \"right\": \"172.30.0.2\"}}, {\"match\": {\"op\": \"==\", \"left\": {\"ct\": {\"key\": \"direction\"}}, \"right\": \"reply\"}}, {\"match\": {\"op\": \"==\", \"left\": {\"ct\": {\"key\": \"state\"}}, \"right\": {\"set\": [\"established\", \"related\"]}}}, {\"accept\": null}]}}]}"
+    },
+    "pp-a7e497c043144de694eab334be437658": {
+      "mount_filesystem": "nsfs",
+      "tap": "[{\"ifindex\":3,\"ifname\":\"tap0\",\"flags\":[\"NO-CARRIER\",\"BROADCAST\",\"MULTICAST\",\"UP\"],\"mtu\":1500,\"qdisc\":\"fq_codel\",\"operstate\":\"DOWN\",\"linkmode\":\"DEFAULT\",\"group\":\"default\",\"txqlen\":1000,\"link_type\":\"ether\",\"address\":\"02:66:bf:53:51:88\",\"broadcast\":\"ff:ff:ff:ff:ff:ff\"}]",
+      "namespace_nftables": "{\"nftables\": [{\"metainfo\": {\"version\": \"1.0.9\", \"release_name\": \"Old Doc Yak #3\", \"json_schema_version\": 1}}, {\"table\": {\"family\": \"inet\", \"name\": \"paperplanes\", \"handle\": 1}}, {\"chain\": {\"family\": \"inet\", \"table\": \"paperplanes\", \"name\": \"input\", \"handle\": 1, \"type\": \"filter\", \"hook\": \"input\", \"prio\": 0, \"policy\": \"drop\"}}, {\"chain\": {\"family\": \"inet\", \"table\": \"paperplanes\", \"name\": \"forward\", \"handle\": 2, \"type\": \"filter\", \"hook\": \"forward\", \"prio\": 0, \"policy\": \"drop\"}}, {\"chain\": {\"family\": \"inet\", \"table\": \"paperplanes\", \"name\": \"egress\", \"handle\": 3}}, {\"rule\": {\"family\": \"inet\", \"table\": \"paperplanes\", \"chain\": \"forward\", \"handle\": 4, \"expr\": [{\"match\": {\"op\": \"==\", \"left\": {\"meta\": {\"key\": \"iifname\"}}, \"right\": \"tap0\"}}, {\"match\": {\"op\": \"==\", \"left\": {\"payload\": {\"protocol\": \"ip\", \"field\": \"daddr\"}}, \"right\": {\"prefix\": {\"addr\": \"169.254.0.0\", \"len\": 16}}}}, {\"drop\": null}]}}, {\"rule\": {\"family\": \"inet\", \"table\": \"paperplanes\", \"chain\": \"forward\", \"handle\": 5, \"expr\": [{\"match\": {\"op\": \"==\", \"left\": {\"meta\": {\"key\": \"iifname\"}}, \"right\": \"tap0\"}}, {\"match\": {\"op\": \"==\", \"left\": {\"payload\": {\"protocol\": \"ip\", \"field\": \"daddr\"}}, \"right\": {\"prefix\": {\"addr\": \"198.18.0.0\", \"len\": 15}}}}, {\"drop\": null}]}}, {\"rule\": {\"family\": \"inet\", \"table\": \"paperplanes\", \"chain\": \"forward\", \"handle\": 6, \"expr\": [{\"match\": {\"op\": \"==\", \"left\": {\"meta\": {\"key\": \"iifname\"}}, \"right\": \"tap0\"}}, {\"match\": {\"op\": \"!=\", \"left\": {\"&\": [{\"payload\": {\"protocol\": \"tcp\", \"field\": \"flags\"}}, [\"fin\", \"syn\", \"rst\", \"ack\"]]}, \"right\": \"syn\"}}, {\"match\": {\"op\": \"in\", \"left\": {\"ct\": {\"key\": \"state\"}}, \"right\": \"new\"}}, {\"drop\": null}]}}, {\"rule\": {\"family\": \"inet\", \"table\": \"paperplanes\", \"chain\": \"forward\", \"handle\": 7, \"expr\": [{\"match\": {\"op\": \"==\", \"left\": {\"meta\": {\"key\": \"iifname\"}}, \"right\": \"tap0\"}}, {\"match\": {\"op\": \"==\", \"left\": {\"ct\": {\"key\": \"direction\"}}, \"right\": \"original\"}}, {\"jump\": {\"target\": \"egress\"}}]}}, {\"rule\": {\"family\": \"inet\", \"table\": \"paperplanes\", \"chain\": \"forward\", \"handle\": 9, \"expr\": [{\"match\": {\"op\": \"==\", \"left\": {\"meta\": {\"key\": \"iifname\"}}, \"right\": \"uplink\"}}, {\"match\": {\"op\": \"==\", \"left\": {\"meta\": {\"key\": \"oifname\"}}, \"right\": \"tap0\"}}, {\"match\": {\"op\": \"==\", \"left\": {\"payload\": {\"protocol\": \"ip\", \"field\": \"daddr\"}}, \"right\": \"172.30.0.2\"}}, {\"match\": {\"op\": \"==\", \"left\": {\"ct\": {\"key\": \"direction\"}}, \"right\": \"reply\"}}, {\"match\": {\"op\": \"==\", \"left\": {\"ct\": {\"key\": \"state\"}}, \"right\": {\"set\": [\"established\", \"related\"]}}}, {\"accept\": null}]}}]}"
+    },
+    "pp-8322db89d83b449496a34431834c2a4a": {
+      "mount_filesystem": "nsfs",
+      "tap": "[{\"ifindex\":3,\"ifname\":\"tap0\",\"flags\":[\"NO-CARRIER\",\"BROADCAST\",\"MULTICAST\",\"UP\"],\"mtu\":1500,\"qdisc\":\"fq_codel\",\"operstate\":\"DOWN\",\"linkmode\":\"DEFAULT\",\"group\":\"default\",\"txqlen\":1000,\"link_type\":\"ether\",\"address\":\"e2:51:e3:30:91:69\",\"broadcast\":\"ff:ff:ff:ff:ff:ff\"}]",
+      "namespace_nftables": "{\"nftables\": [{\"metainfo\": {\"version\": \"1.0.9\", \"release_name\": \"Old Doc Yak #3\", \"json_schema_version\": 1}}, {\"table\": {\"family\": \"inet\", \"name\": \"paperplanes\", \"handle\": 1}}, {\"chain\": {\"family\": \"inet\", \"table\": \"paperplanes\", \"name\": \"input\", \"handle\": 1, \"type\": \"filter\", \"hook\": \"input\", \"prio\": 0, \"policy\": \"drop\"}}, {\"chain\": {\"family\": \"inet\", \"table\": \"paperplanes\", \"name\": \"forward\", \"handle\": 2, \"type\": \"filter\", \"hook\": \"forward\", \"prio\": 0, \"policy\": \"drop\"}}, {\"chain\": {\"family\": \"inet\", \"table\": \"paperplanes\", \"name\": \"egress\", \"handle\": 3}}, {\"rule\": {\"family\": \"inet\", \"table\": \"paperplanes\", \"chain\": \"forward\", \"handle\": 4, \"expr\": [{\"match\": {\"op\": \"==\", \"left\": {\"meta\": {\"key\": \"iifname\"}}, \"right\": \"tap0\"}}, {\"match\": {\"op\": \"==\", \"left\": {\"payload\": {\"protocol\": \"ip\", \"field\": \"daddr\"}}, \"right\": {\"prefix\": {\"addr\": \"169.254.0.0\", \"len\": 16}}}}, {\"drop\": null}]}}, {\"rule\": {\"family\": \"inet\", \"table\": \"paperplanes\", \"chain\": \"forward\", \"handle\": 5, \"expr\": [{\"match\": {\"op\": \"==\", \"left\": {\"meta\": {\"key\": \"iifname\"}}, \"right\": \"tap0\"}}, {\"match\": {\"op\": \"==\", \"left\": {\"payload\": {\"protocol\": \"ip\", \"field\": \"daddr\"}}, \"right\": {\"prefix\": {\"addr\": \"198.18.0.0\", \"len\": 15}}}}, {\"drop\": null}]}}, {\"rule\": {\"family\": \"inet\", \"table\": \"paperplanes\", \"chain\": \"forward\", \"handle\": 6, \"expr\": [{\"match\": {\"op\": \"==\", \"left\": {\"meta\": {\"key\": \"iifname\"}}, \"right\": \"tap0\"}}, {\"match\": {\"op\": \"!=\", \"left\": {\"&\": [{\"payload\": {\"protocol\": \"tcp\", \"field\": \"flags\"}}, [\"fin\", \"syn\", \"rst\", \"ack\"]]}, \"right\": \"syn\"}}, {\"match\": {\"op\": \"in\", \"left\": {\"ct\": {\"key\": \"state\"}}, \"right\": \"new\"}}, {\"drop\": null}]}}, {\"rule\": {\"family\": \"inet\", \"table\": \"paperplanes\", \"chain\": \"forward\", \"handle\": 7, \"expr\": [{\"match\": {\"op\": \"==\", \"left\": {\"meta\": {\"key\": \"iifname\"}}, \"right\": \"tap0\"}}, {\"match\": {\"op\": \"==\", \"left\": {\"ct\": {\"key\": \"direction\"}}, \"right\": \"original\"}}, {\"jump\": {\"target\": \"egress\"}}]}}, {\"rule\": {\"family\": \"inet\", \"table\": \"paperplanes\", \"chain\": \"forward\", \"handle\": 9, \"expr\": [{\"match\": {\"op\": \"==\", \"left\": {\"meta\": {\"key\": \"iifname\"}}, \"right\": \"uplink\"}}, {\"match\": {\"op\": \"==\", \"left\": {\"meta\": {\"key\": \"oifname\"}}, \"right\": \"tap0\"}}, {\"match\": {\"op\": \"==\", \"left\": {\"payload\": {\"protocol\": \"ip\", \"field\": \"daddr\"}}, \"right\": \"172.30.0.2\"}}, {\"match\": {\"op\": \"==\", \"left\": {\"ct\": {\"key\": \"direction\"}}, \"right\": \"reply\"}}, {\"match\": {\"op\": \"==\", \"left\": {\"ct\": {\"key\": \"state\"}}, \"right\": {\"set\": [\"established\", \"related\"]}}}, {\"accept\": null}]}}]}"
+    },
+    "pp-9acec12c49974ae693c08bb44d43216a": {
+      "mount_filesystem": "nsfs",
+      "tap": "[{\"ifindex\":3,\"ifname\":\"tap0\",\"flags\":[\"NO-CARRIER\",\"BROADCAST\",\"MULTICAST\",\"UP\"],\"mtu\":1500,\"qdisc\":\"fq_codel\",\"operstate\":\"DOWN\",\"linkmode\":\"DEFAULT\",\"group\":\"default\",\"txqlen\":1000,\"link_type\":\"ether\",\"address\":\"36:bf:54:57:16:21\",\"broadcast\":\"ff:ff:ff:ff:ff:ff\"}]",
+      "namespace_nftables": "{\"nftables\": [{\"metainfo\": {\"version\": \"1.0.9\", \"release_name\": \"Old Doc Yak #3\", \"json_schema_version\": 1}}, {\"table\": {\"family\": \"inet\", \"name\": \"paperplanes\", \"handle\": 1}}, {\"chain\": {\"family\": \"inet\", \"table\": \"paperplanes\", \"name\": \"input\", \"handle\": 1, \"type\": \"filter\", \"hook\": \"input\", \"prio\": 0, \"policy\": \"drop\"}}, {\"chain\": {\"family\": \"inet\", \"table\": \"paperplanes\", \"name\": \"forward\", \"handle\": 2, \"type\": \"filter\", \"hook\": \"forward\", \"prio\": 0, \"policy\": \"drop\"}}, {\"chain\": {\"family\": \"inet\", \"table\": \"paperplanes\", \"name\": \"egress\", \"handle\": 3}}, {\"rule\": {\"family\": \"inet\", \"table\": \"paperplanes\", \"chain\": \"forward\", \"handle\": 4, \"expr\": [{\"match\": {\"op\": \"==\", \"left\": {\"meta\": {\"key\": \"iifname\"}}, \"right\": \"tap0\"}}, {\"match\": {\"op\": \"==\", \"left\": {\"payload\": {\"protocol\": \"ip\", \"field\": \"daddr\"}}, \"right\": {\"prefix\": {\"addr\": \"169.254.0.0\", \"len\": 16}}}}, {\"drop\": null}]}}, {\"rule\": {\"family\": \"inet\", \"table\": \"paperplanes\", \"chain\": \"forward\", \"handle\": 5, \"expr\": [{\"match\": {\"op\": \"==\", \"left\": {\"meta\": {\"key\": \"iifname\"}}, \"right\": \"tap0\"}}, {\"match\": {\"op\": \"==\", \"left\": {\"payload\": {\"protocol\": \"ip\", \"field\": \"daddr\"}}, \"right\": {\"prefix\": {\"addr\": \"198.18.0.0\", \"len\": 15}}}}, {\"drop\": null}]}}, {\"rule\": {\"family\": \"inet\", \"table\": \"paperplanes\", \"chain\": \"forward\", \"handle\": 6, \"expr\": [{\"match\": {\"op\": \"==\", \"left\": {\"meta\": {\"key\": \"iifname\"}}, \"right\": \"tap0\"}}, {\"match\": {\"op\": \"!=\", \"left\": {\"&\": [{\"payload\": {\"protocol\": \"tcp\", \"field\": \"flags\"}}, [\"fin\", \"syn\", \"rst\", \"ack\"]]}, \"right\": \"syn\"}}, {\"match\": {\"op\": \"in\", \"left\": {\"ct\": {\"key\": \"state\"}}, \"right\": \"new\"}}, {\"drop\": null}]}}, {\"rule\": {\"family\": \"inet\", \"table\": \"paperplanes\", \"chain\": \"forward\", \"handle\": 7, \"expr\": [{\"match\": {\"op\": \"==\", \"left\": {\"meta\": {\"key\": \"iifname\"}}, \"right\": \"tap0\"}}, {\"match\": {\"op\": \"==\", \"left\": {\"ct\": {\"key\": \"direction\"}}, \"right\": \"original\"}}, {\"jump\": {\"target\": \"egress\"}}]}}, {\"rule\": {\"family\": \"inet\", \"table\": \"paperplanes\", \"chain\": \"forward\", \"handle\": 9, \"expr\": [{\"match\": {\"op\": \"==\", \"left\": {\"meta\": {\"key\": \"iifname\"}}, \"right\": \"uplink\"}}, {\"match\": {\"op\": \"==\", \"left\": {\"meta\": {\"key\": \"oifname\"}}, \"right\": \"tap0\"}}, {\"match\": {\"op\": \"==\", \"left\": {\"payload\": {\"protocol\": \"ip\", \"field\": \"daddr\"}}, \"right\": \"172.30.0.2\"}}, {\"match\": {\"op\": \"==\", \"left\": {\"ct\": {\"key\": \"direction\"}}, \"right\": \"reply\"}}, {\"match\": {\"op\": \"==\", \"left\": {\"ct\": {\"key\": \"state\"}}, \"right\": {\"set\": [\"established\", \"related\"]}}}, {\"accept\": null}]}}]}"
+    }
+  },
+  "before": {
+    "namespaces": {
+      "pp-0710166601ec460aaa7ddbe6b1f8268b": {
+        "inode": 7022,
+        "tap0": {
+          "error": "setting the network namespace \"pp-0710166601ec460aaa7ddbe6b1f8268b\" failed: Invalid argument"
+        },
+        "nftables": {
+          "error": "setting the network namespace \"pp-0710166601ec460aaa7ddbe6b1f8268b\" failed: Invalid argument"
+        }
+      },
+      "pp-089a2790491c43cbb2f811bd6a739883": {
+        "inode": 6995,
+        "tap0": {
+          "error": "setting the network namespace \"pp-089a2790491c43cbb2f811bd6a739883\" failed: Invalid argument"
+        },
+        "nftables": {
+          "error": "setting the network namespace \"pp-089a2790491c43cbb2f811bd6a739883\" failed: Invalid argument"
+        }
+      },
+      "pp-0f273da7d74341aaa2091eaa05635d3a": {
+        "inode": 6840,
+        "tap0": {
+          "error": "setting the network namespace \"pp-0f273da7d74341aaa2091eaa05635d3a\" failed: Invalid argument"
+        },
+        "nftables": {
+          "error": "setting the network namespace \"pp-0f273da7d74341aaa2091eaa05635d3a\" failed: Invalid argument"
+        }
+      },
+      "pp-35f1a1a74d2e40c2a769f3af83ccbd1f": {
+        "inode": 6814,
+        "tap0": {
+          "error": "setting the network namespace \"pp-35f1a1a74d2e40c2a769f3af83ccbd1f\" failed: Invalid argument"
+        },
+        "nftables": {
+          "error": "setting the network namespace \"pp-35f1a1a74d2e40c2a769f3af83ccbd1f\" failed: Invalid argument"
+        }
+      },
+      "pp-7404ae1c16ea4293984a7f7d95054d4e": {
+        "inode": 6708,
+        "tap0": {
+          "error": "setting the network namespace \"pp-7404ae1c16ea4293984a7f7d95054d4e\" failed: Invalid argument"
+        },
+        "nftables": {
+          "error": "setting the network namespace \"pp-7404ae1c16ea4293984a7f7d95054d4e\" failed: Invalid argument"
+        }
+      },
+      "pp-8322db89d83b449496a34431834c2a4a": {
+        "inode": 6892,
+        "tap0": {
+          "error": "setting the network namespace \"pp-8322db89d83b449496a34431834c2a4a\" failed: Invalid argument"
+        },
+        "nftables": {
+          "error": "setting the network namespace \"pp-8322db89d83b449496a34431834c2a4a\" failed: Invalid argument"
+        }
+      },
+      "pp-9acec12c49974ae693c08bb44d43216a": {
+        "inode": 6918,
+        "tap0": {
+          "error": "setting the network namespace \"pp-9acec12c49974ae693c08bb44d43216a\" failed: Invalid argument"
+        },
+        "nftables": {
+          "error": "setting the network namespace \"pp-9acec12c49974ae693c08bb44d43216a\" failed: Invalid argument"
+        }
+      },
+      "pp-a7e497c043144de694eab334be437658": {
+        "inode": 6866,
+        "tap0": {
+          "error": "setting the network namespace \"pp-a7e497c043144de694eab334be437658\" failed: Invalid argument"
+        },
+        "nftables": {
+          "error": "setting the network namespace \"pp-a7e497c043144de694eab334be437658\" failed: Invalid argument"
+        }
+      },
+      "pp-b2117233860348878f18bce3beb596b0": {
+        "inode": 6762,
+        "tap0": {
+          "error": "setting the network namespace \"pp-b2117233860348878f18bce3beb596b0\" failed: Invalid argument"
+        },
+        "nftables": {
+          "error": "setting the network namespace \"pp-b2117233860348878f18bce3beb596b0\" failed: Invalid argument"
+        }
+      },
+      "pp-bb5b7177a9d541c2b7b4b4c9eb062f0a": {
+        "inode": 6788,
+        "tap0": {
+          "error": "setting the network namespace \"pp-bb5b7177a9d541c2b7b4b4c9eb062f0a\" failed: Invalid argument"
+        },
+        "nftables": {
+          "error": "setting the network namespace \"pp-bb5b7177a9d541c2b7b4b4c9eb062f0a\" failed: Invalid argument"
+        }
+      },
+      "pp-c113bff270c74fc3b36f0dd2c87864a8": {
+        "inode": 6944,
+        "tap0": {
+          "error": "setting the network namespace \"pp-c113bff270c74fc3b36f0dd2c87864a8\" failed: Invalid argument"
+        },
+        "nftables": {
+          "error": "setting the network namespace \"pp-c113bff270c74fc3b36f0dd2c87864a8\" failed: Invalid argument"
+        }
+      },
+      "pp-ca0480e325c24c8aa01d99dee0171ab7": {
+        "inode": 6970,
+        "tap0": {
+          "error": "setting the network namespace \"pp-ca0480e325c24c8aa01d99dee0171ab7\" failed: Invalid argument"
+        },
+        "nftables": {
+          "error": "setting the network namespace \"pp-ca0480e325c24c8aa01d99dee0171ab7\" failed: Invalid argument"
+        }
+      },
+      "pp-e47fb67c0a2c4480b4698917f0c9e649": {
+        "inode": 6736,
+        "tap0": {
+          "error": "setting the network namespace \"pp-e47fb67c0a2c4480b4698917f0c9e649\" failed: Invalid argument"
+        },
+        "nftables": {
+          "error": "setting the network namespace \"pp-e47fb67c0a2c4480b4698917f0c9e649\" failed: Invalid argument"
+        }
+      }
+    },
+    "host_devices": [
+      "ppv0007404ae1c",
+      "ppv002e47fb67c",
+      "ppv003b2117233",
+      "ppv004bb5b7177",
+      "ppv00535f1a1a7",
+      "ppv0060f273da7",
+      "ppv007a7e497c0",
+      "ppv0088322db89",
+      "ppv0099acec12c",
+      "ppv00ac113bff2",
+      "ppv00bca0480e3",
+      "ppv00c089a2790",
+      "ppv00d07101666"
+    ],
+    "host_nftables": "{\"nftables\": [{\"metainfo\": {\"version\": \"1.0.9\", \"release_name\": \"Old Doc Yak #3\", \"json_schema_version\": 1}}, {\"table\": {\"family\": \"inet\", \"name\": \"paperplanes_host\", \"handle\": 10}}, {\"set\": {\"family\": \"inet\", \"name\": \"sandbox_devices\", \"table\": \"paperplanes_host\", \"type\": \"ifname\", \"handle\": 6, \"elem\": [\"ppv00c089a2790\", \"ppv007a7e497c0\", \"ppv00ac113bff2\", \"ppv003b2117233\", \"ppv00bca0480e3\", \"ppv00d07101666\", \"ppv004bb5b7177\", \"ppv00535f1a1a7\", \"ppv0060f273da7\", \"ppv0088322db89\", \"ppv0007404ae1c\", \"ppv0099acec12c\", \"ppv002e47fb67c\"]}}, {\"set\": {\"family\": \"inet\", \"name\": \"sandbox_links\", \"table\": \"paperplanes_host\", \"type\": [\"ifname\", \"ipv4_addr\"], \"handle\": 7, \"elem\": [{\"concat\": [\"ppv0007404ae1c\", \"198.18.0.2\"]}, {\"concat\": [\"ppv002e47fb67c\", \"198.18.0.10\"]}, {\"concat\": [\"ppv003b2117233\", \"198.18.0.14\"]}, {\"concat\": [\"ppv004bb5b7177\", \"198.18.0.18\"]}, {\"concat\": [\"ppv00535f1a1a7\", \"198.18.0.22\"]}, {\"concat\": [\"ppv0060f273da7\", \"198.18.0.26\"]}, {\"concat\": [\"ppv007a7e497c0\", \"198.18.0.30\"]}, {\"concat\": [\"ppv0088322db89\", \"198.18.0.34\"]}, {\"concat\": [\"ppv0099acec12c\", \"198.18.0.38\"]}, {\"concat\": [\"ppv00ac113bff2\", \"198.18.0.42\"]}, {\"concat\": [\"ppv00bca0480e3\", \"198.18.0.46\"]}, {\"concat\": [\"ppv00c089a2790\", \"198.18.0.50\"]}, {\"concat\": [\"ppv00d07101666\", \"198.18.0.54\"]}]}}, {\"chain\": {\"family\": \"inet\", \"table\": \"paperplanes_host\", \"name\": \"prerouting\", \"handle\": 1, \"type\": \"filter\", \"hook\": \"prerouting\", \"prio\": -300, \"policy\": \"accept\"}}, {\"chain\": {\"family\": \"inet\", \"table\": \"paperplanes_host\", \"name\": \"output\", \"handle\": 2, \"type\": \"filter\", \"hook\": \"output\", \"prio\": -300, \"policy\": \"accept\"}}, {\"chain\": {\"family\": \"inet\", \"table\": \"paperplanes_host\", \"name\": \"input\", \"handle\": 3, \"type\": \"filter\", \"hook\": \"input\", \"prio\": -10, \"policy\": \"accept\"}}, {\"chain\": {\"family\": \"inet\", \"table\": \"paperplanes_host\", \"name\": \"forward\", \"handle\": 4, \"type\": \"filter\", \"hook\": \"forward\", \"prio\": -10, \"policy\": \"accept\"}}, {\"chain\": {\"family\": \"inet\", \"table\": \"paperplanes_host\", \"name\": \"nat\", \"handle\": 5, \"type\": \"nat\", \"hook\": \"postrouting\", \"prio\": 100, \"policy\": \"accept\"}}, {\"rule\": {\"family\": \"inet\", \"table\": \"paperplanes_host\", \"chain\": \"prerouting\", \"handle\": 8, \"expr\": [{\"match\": {\"op\": \"==\", \"left\": {\"payload\": {\"protocol\": \"ip\", \"field\": \"daddr\"}}, \"right\": {\"prefix\": {\"addr\": \"198.18.0.0\", \"len\": 18}}}}, {\"drop\": null}]}}, {\"rule\": {\"family\": \"inet\", \"table\": \"paperplanes_host\", \"chain\": \"prerouting\", \"handle\": 9, \"expr\": [{\"match\": {\"op\": \"==\", \"left\": {\"concat\": [{\"meta\": {\"key\": \"iifname\"}}, {\"payload\": {\"protocol\": \"ip\", \"field\": \"saddr\"}}]}, \"right\": \"@sandbox_links\"}}, {\"accept\": null}]}}, {\"rule\": {\"family\": \"inet\", \"table\": \"paperplanes_host\", \"chain\": \"prerouting\", \"handle\": 10, \"expr\": [{\"match\": {\"op\": \"==\", \"left\": {\"payload\": {\"protocol\": \"ip\", \"field\": \"saddr\"}}, \"right\": {\"prefix\": {\"addr\": \"198.18.0.0\", \"len\": 18}}}}, {\"drop\": null}]}}, {\"rule\": {\"family\": \"inet\", \"table\": \"paperplanes_host\", \"chain\": \"output\", \"handle\": 11, \"expr\": [{\"match\": {\"op\": \"==\", \"left\": {\"payload\": {\"protocol\": \"ip\", \"field\": \"daddr\"}}, \"right\": {\"prefix\": {\"addr\": \"198.18.0.0\", \"len\": 18}}}}, {\"match\": {\"op\": \"!=\", \"left\": {\"payload\": {\"protocol\": \"ip\", \"field\": \"protocol\"}}, \"right\": \"icmp\"}}, {\"drop\": null}]}}, {\"rule\": {\"family\": \"inet\", \"table\": \"paperplanes_host\", \"chain\": \"output\", \"handle\": 12, \"expr\": [{\"match\": {\"op\": \"==\", \"left\": {\"payload\": {\"protocol\": \"ip\", \"field\": \"saddr\"}}, \"right\": {\"prefix\": {\"addr\": \"198.18.0.0\", \"len\": 18}}}}, {\"match\": {\"op\": \"!=\", \"left\": {\"payload\": {\"protocol\": \"ip\", \"field\": \"protocol\"}}, \"right\": \"icmp\"}}, {\"drop\": null}]}}, {\"rule\": {\"family\": \"inet\", \"table\": \"paperplanes_host\", \"chain\": \"input\", \"handle\": 13, \"expr\": [{\"match\": {\"op\": \"==\", \"left\": {\"meta\": {\"key\": \"iifname\"}}, \"right\": \"@sandbox_devices\"}}, {\"drop\": null}]}}, {\"rule\": {\"family\": \"inet\", \"table\": \"paperplanes_host\", \"chain\": \"forward\", \"handle\": 14, \"expr\": [{\"match\": {\"op\": \"==\", \"left\": {\"meta\": {\"key\": \"iifname\"}}, \"right\": \"@sandbox_devices\"}}, {\"match\": {\"op\": \"==\", \"left\": {\"meta\": {\"key\": \"oifname\"}}, \"right\": \"@sandbox_devices\"}}, {\"drop\": null}]}}, {\"rule\": {\"family\": \"inet\", \"table\": \"paperplanes_host\", \"chain\": \"forward\", \"handle\": 16, \"expr\": [{\"match\": {\"op\": \"==\", \"left\": {\"meta\": {\"key\": \"iifname\"}}, \"right\": \"@sandbox_devices\"}}, {\"match\": {\"op\": \"==\", \"left\": {\"payload\": {\"protocol\": \"ip\", \"field\": \"daddr\"}}, \"right\": {\"set\": [{\"prefix\": {\"addr\": \"169.254.0.0\", \"len\": 16}}, {\"prefix\": {\"addr\": \"198.18.0.0\", \"len\": 15}}]}}}, {\"drop\": null}]}}, {\"rule\": {\"family\": \"inet\", \"table\": \"paperplanes_host\", \"chain\": \"forward\", \"handle\": 17, \"expr\": [{\"match\": {\"op\": \"==\", \"left\": {\"meta\": {\"key\": \"iifname\"}}, \"right\": \"@sandbox_devices\"}}, {\"match\": {\"op\": \"!=\", \"left\": {\"&\": [{\"payload\": {\"protocol\": \"tcp\", \"field\": \"flags\"}}, [\"fin\", \"syn\", \"rst\", \"ack\"]]}, \"right\": \"syn\"}}, {\"match\": {\"op\": \"in\", \"left\": {\"ct\": {\"key\": \"state\"}}, \"right\": \"new\"}}, {\"drop\": null}]}}, {\"rule\": {\"family\": \"inet\", \"table\": \"paperplanes_host\", \"chain\": \"forward\", \"handle\": 19, \"expr\": [{\"match\": {\"op\": \"==\", \"left\": {\"concat\": [{\"meta\": {\"key\": \"iifname\"}}, {\"payload\": {\"protocol\": \"ip\", \"field\": \"saddr\"}}]}, \"right\": \"@sandbox_links\"}}, {\"match\": {\"op\": \"==\", \"left\": {\"ct\": {\"key\": \"direction\"}}, \"right\": \"original\"}}, {\"match\": {\"op\": \"==\", \"left\": {\"ct\": {\"key\": \"state\"}}, \"right\": {\"set\": [\"established\", \"new\"]}}}, {\"accept\": null}]}}, {\"rule\": {\"family\": \"inet\", \"table\": \"paperplanes_host\", \"chain\": \"forward\", \"handle\": 20, \"expr\": [{\"match\": {\"op\": \"==\", \"left\": {\"meta\": {\"key\": \"iifname\"}}, \"right\": \"@sandbox_devices\"}}, {\"drop\": null}]}}, {\"rule\": {\"family\": \"inet\", \"table\": \"paperplanes_host\", \"chain\": \"forward\", \"handle\": 22, \"expr\": [{\"match\": {\"op\": \"==\", \"left\": {\"concat\": [{\"meta\": {\"key\": \"oifname\"}}, {\"payload\": {\"protocol\": \"ip\", \"field\": \"daddr\"}}]}, \"right\": \"@sandbox_links\"}}, {\"match\": {\"op\": \"==\", \"left\": {\"ct\": {\"key\": \"direction\"}}, \"right\": \"reply\"}}, {\"match\": {\"op\": \"==\", \"left\": {\"ct\": {\"key\": \"state\"}}, \"right\": {\"set\": [\"established\", \"related\"]}}}, {\"accept\": null}]}}, {\"rule\": {\"family\": \"inet\", \"table\": \"paperplanes_host\", \"chain\": \"forward\", \"handle\": 23, \"expr\": [{\"match\": {\"op\": \"==\", \"left\": {\"meta\": {\"key\": \"oifname\"}}, \"right\": \"@sandbox_devices\"}}, {\"drop\": null}]}}, {\"rule\": {\"family\": \"inet\", \"table\": \"paperplanes_host\", \"chain\": \"nat\", \"handle\": 24, \"expr\": [{\"match\": {\"op\": \"==\", \"left\": {\"concat\": [{\"meta\": {\"key\": \"iifname\"}}, {\"payload\": {\"protocol\": \"ip\", \"field\": \"saddr\"}}]}, \"right\": \"@sandbox_links\"}}, {\"masquerade\": null}]}}]}"
+  },
+  "after": {
+    "namespaces": {},
+    "host_devices": [],
+    "host_nftables": "{\"nftables\": [{\"metainfo\": {\"version\": \"1.0.9\", \"release_name\": \"Old Doc Yak #3\", \"json_schema_version\": 1}}, {\"table\": {\"family\": \"inet\", \"name\": \"paperplanes_host\", \"handle\": 10}}, {\"set\": {\"family\": \"inet\", \"name\": \"sandbox_devices\", \"table\": \"paperplanes_host\", \"type\": \"ifname\", \"handle\": 6}}, {\"set\": {\"family\": \"inet\", \"name\": \"sandbox_links\", \"table\": \"paperplanes_host\", \"type\": [\"ifname\", \"ipv4_addr\"], \"handle\": 7}}, {\"chain\": {\"family\": \"inet\", \"table\": \"paperplanes_host\", \"name\": \"prerouting\", \"handle\": 1, \"type\": \"filter\", \"hook\": \"prerouting\", \"prio\": -300, \"policy\": \"accept\"}}, {\"chain\": {\"family\": \"inet\", \"table\": \"paperplanes_host\", \"name\": \"output\", \"handle\": 2, \"type\": \"filter\", \"hook\": \"output\", \"prio\": -300, \"policy\": \"accept\"}}, {\"chain\": {\"family\": \"inet\", \"table\": \"paperplanes_host\", \"name\": \"input\", \"handle\": 3, \"type\": \"filter\", \"hook\": \"input\", \"prio\": -10, \"policy\": \"accept\"}}, {\"chain\": {\"family\": \"inet\", \"table\": \"paperplanes_host\", \"name\": \"forward\", \"handle\": 4, \"type\": \"filter\", \"hook\": \"forward\", \"prio\": -10, \"policy\": \"accept\"}}, {\"chain\": {\"family\": \"inet\", \"table\": \"paperplanes_host\", \"name\": \"nat\", \"handle\": 5, \"type\": \"nat\", \"hook\": \"postrouting\", \"prio\": 100, \"policy\": \"accept\"}}, {\"rule\": {\"family\": \"inet\", \"table\": \"paperplanes_host\", \"chain\": \"prerouting\", \"handle\": 8, \"expr\": [{\"match\": {\"op\": \"==\", \"left\": {\"payload\": {\"protocol\": \"ip\", \"field\": \"daddr\"}}, \"right\": {\"prefix\": {\"addr\": \"198.18.0.0\", \"len\": 18}}}}, {\"drop\": null}]}}, {\"rule\": {\"family\": \"inet\", \"table\": \"paperplanes_host\", \"chain\": \"prerouting\", \"handle\": 9, \"expr\": [{\"match\": {\"op\": \"==\", \"left\": {\"concat\": [{\"meta\": {\"key\": \"iifname\"}}, {\"payload\": {\"protocol\": \"ip\", \"field\": \"saddr\"}}]}, \"right\": \"@sandbox_links\"}}, {\"accept\": null}]}}, {\"rule\": {\"family\": \"inet\", \"table\": \"paperplanes_host\", \"chain\": \"prerouting\", \"handle\": 10, \"expr\": [{\"match\": {\"op\": \"==\", \"left\": {\"payload\": {\"protocol\": \"ip\", \"field\": \"saddr\"}}, \"right\": {\"prefix\": {\"addr\": \"198.18.0.0\", \"len\": 18}}}}, {\"drop\": null}]}}, {\"rule\": {\"family\": \"inet\", \"table\": \"paperplanes_host\", \"chain\": \"output\", \"handle\": 11, \"expr\": [{\"match\": {\"op\": \"==\", \"left\": {\"payload\": {\"protocol\": \"ip\", \"field\": \"daddr\"}}, \"right\": {\"prefix\": {\"addr\": \"198.18.0.0\", \"len\": 18}}}}, {\"match\": {\"op\": \"!=\", \"left\": {\"payload\": {\"protocol\": \"ip\", \"field\": \"protocol\"}}, \"right\": \"icmp\"}}, {\"drop\": null}]}}, {\"rule\": {\"family\": \"inet\", \"table\": \"paperplanes_host\", \"chain\": \"output\", \"handle\": 12, \"expr\": [{\"match\": {\"op\": \"==\", \"left\": {\"payload\": {\"protocol\": \"ip\", \"field\": \"saddr\"}}, \"right\": {\"prefix\": {\"addr\": \"198.18.0.0\", \"len\": 18}}}}, {\"match\": {\"op\": \"!=\", \"left\": {\"payload\": {\"protocol\": \"ip\", \"field\": \"protocol\"}}, \"right\": \"icmp\"}}, {\"drop\": null}]}}, {\"rule\": {\"family\": \"inet\", \"table\": \"paperplanes_host\", \"chain\": \"input\", \"handle\": 13, \"expr\": [{\"match\": {\"op\": \"==\", \"left\": {\"meta\": {\"key\": \"iifname\"}}, \"right\": \"@sandbox_devices\"}}, {\"drop\": null}]}}, {\"rule\": {\"family\": \"inet\", \"table\": \"paperplanes_host\", \"chain\": \"forward\", \"handle\": 14, \"expr\": [{\"match\": {\"op\": \"==\", \"left\": {\"meta\": {\"key\": \"iifname\"}}, \"right\": \"@sandbox_devices\"}}, {\"match\": {\"op\": \"==\", \"left\": {\"meta\": {\"key\": \"oifname\"}}, \"right\": \"@sandbox_devices\"}}, {\"drop\": null}]}}, {\"rule\": {\"family\": \"inet\", \"table\": \"paperplanes_host\", \"chain\": \"forward\", \"handle\": 16, \"expr\": [{\"match\": {\"op\": \"==\", \"left\": {\"meta\": {\"key\": \"iifname\"}}, \"right\": \"@sandbox_devices\"}}, {\"match\": {\"op\": \"==\", \"left\": {\"payload\": {\"protocol\": \"ip\", \"field\": \"daddr\"}}, \"right\": {\"set\": [{\"prefix\": {\"addr\": \"169.254.0.0\", \"len\": 16}}, {\"prefix\": {\"addr\": \"198.18.0.0\", \"len\": 15}}]}}}, {\"drop\": null}]}}, {\"rule\": {\"family\": \"inet\", \"table\": \"paperplanes_host\", \"chain\": \"forward\", \"handle\": 17, \"expr\": [{\"match\": {\"op\": \"==\", \"left\": {\"meta\": {\"key\": \"iifname\"}}, \"right\": \"@sandbox_devices\"}}, {\"match\": {\"op\": \"!=\", \"left\": {\"&\": [{\"payload\": {\"protocol\": \"tcp\", \"field\": \"flags\"}}, [\"fin\", \"syn\", \"rst\", \"ack\"]]}, \"right\": \"syn\"}}, {\"match\": {\"op\": \"in\", \"left\": {\"ct\": {\"key\": \"state\"}}, \"right\": \"new\"}}, {\"drop\": null}]}}, {\"rule\": {\"family\": \"inet\", \"table\": \"paperplanes_host\", \"chain\": \"forward\", \"handle\": 19, \"expr\": [{\"match\": {\"op\": \"==\", \"left\": {\"concat\": [{\"meta\": {\"key\": \"iifname\"}}, {\"payload\": {\"protocol\": \"ip\", \"field\": \"saddr\"}}]}, \"right\": \"@sandbox_links\"}}, {\"match\": {\"op\": \"==\", \"left\": {\"ct\": {\"key\": \"direction\"}}, \"right\": \"original\"}}, {\"match\": {\"op\": \"==\", \"left\": {\"ct\": {\"key\": \"state\"}}, \"right\": {\"set\": [\"established\", \"new\"]}}}, {\"accept\": null}]}}, {\"rule\": {\"family\": \"inet\", \"table\": \"paperplanes_host\", \"chain\": \"forward\", \"handle\": 20, \"expr\": [{\"match\": {\"op\": \"==\", \"left\": {\"meta\": {\"key\": \"iifname\"}}, \"right\": \"@sandbox_devices\"}}, {\"drop\": null}]}}, {\"rule\": {\"family\": \"inet\", \"table\": \"paperplanes_host\", \"chain\": \"forward\", \"handle\": 22, \"expr\": [{\"match\": {\"op\": \"==\", \"left\": {\"concat\": [{\"meta\": {\"key\": \"oifname\"}}, {\"payload\": {\"protocol\": \"ip\", \"field\": \"daddr\"}}]}, \"right\": \"@sandbox_links\"}}, {\"match\": {\"op\": \"==\", \"left\": {\"ct\": {\"key\": \"direction\"}}, \"right\": \"reply\"}}, {\"match\": {\"op\": \"==\", \"left\": {\"ct\": {\"key\": \"state\"}}, \"right\": {\"set\": [\"established\", \"related\"]}}}, {\"accept\": null}]}}, {\"rule\": {\"family\": \"inet\", \"table\": \"paperplanes_host\", \"chain\": \"forward\", \"handle\": 23, \"expr\": [{\"match\": {\"op\": \"==\", \"left\": {\"meta\": {\"key\": \"oifname\"}}, \"right\": \"@sandbox_devices\"}}, {\"drop\": null}]}}, {\"rule\": {\"family\": \"inet\", \"table\": \"paperplanes_host\", \"chain\": \"nat\", \"handle\": 24, \"expr\": [{\"match\": {\"op\": \"==\", \"left\": {\"concat\": [{\"meta\": {\"key\": \"iifname\"}}, {\"payload\": {\"protocol\": \"ip\", \"field\": \"saddr\"}}]}, \"right\": \"@sandbox_links\"}}, {\"masquerade\": null}]}}]}"
+  },
+  "service_exit": "Result=success\nExecMainCode=1\nExecMainStatus=0\nActiveState=inactive",
+  "prepared_remaining": []
+}

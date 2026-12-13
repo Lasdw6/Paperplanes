@@ -1,0 +1,6 @@
+Traceback (most recent call last):
+  File "/root/upgrade-167/probes.py", line 474, in <module>
+    probe(row, created)
+  File "/root/upgrade-167/probes.py", line 413, in recovery_probe
+    raise RuntimeError("install.sh --recover failed")
+RuntimeError: install.sh --recover failed

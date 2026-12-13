@@ -1,0 +1,4 @@
+2026-12-13T12:59:20+00:00 started upgrade bede395f-1289-44cf-b49f-3a7317f86846
+2026-12-13T12:59:21+00:00 quiesced upgrade bede395f-1289-44cf-b49f-3a7317f86846
+2026-12-13T12:59:51+00:00 rollback requested
+2026-12-13T13:00:23+00:00 rollback incomplete; backup retained

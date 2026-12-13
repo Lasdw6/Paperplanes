@@ -1,0 +1,305 @@
+2026-12-13T13:00:38Z
+
+Kernel and service settings
+Linux ip-172-31-13-37 7.0.0-1021-aws #22~24.04.1-Ubuntu SMP PREEMPT Wed Dec  2 14:32:18 UTC 2026 x86_64 x86_64 x86_64 GNU/Linux
+MainPID=0
+Result=exit-code
+NRestarts=33
+ControlGroup=
+ReadWritePaths=/var/lib/paperplanes/node /run/netns /var/lib/paperplanes-sandboxes
+PrivateTmp=yes
+PrivateMounts=no
+ProtectSystem=strict
+Id=paperplanes-node.service
+ActiveState=activating
+
+Installer state
+v0.0.0
+f26e928374cbd38b163698d4ac01c3e5be5e4302f91be96987533b8239f4c43e  /usr/local/bin/paperplanes
+drwx------ 2 root root 4096 Dec 13 12:59 /var/lib/paperplanes/node/upgrade-backup
+-rw------- 1 root root    0 Dec 13 12:59 /var/lib/paperplanes/server/.paperplanes-upgrade
+{
+  "version": 4,
+  "operation_id": "bede395f-1289-44cf-b49f-3a7317f86846",
+  "boot_id": "852f2461-19d6-4ecf-b711-47523fac3fbd",
+  "state": "rollback_pending",
+  "survivors": [
+    {
+      "sandbox_id": "0caa5744-a40c-41f7-9960-7e5da4c5a46a",
+      "instance_id": "7a862587-f524-4c56-afb8-da84e0ebeff1"
+    },
+    {
+      "sandbox_id": "2b92abac-c841-42e5-a674-183504c7e19b",
+      "instance_id": "2b92abac-c841-42e5-a674-183504c7e19b"
+    },
+    {
+      "sandbox_id": "34a5e57f-45a5-4ccb-b293-426523bb853a",
+      "instance_id": "34a5e57f-45a5-4ccb-b293-426523bb853a"
+    },
+    {
+      "sandbox_id": "4092400a-c3d4-4782-a177-223ba46fdf74",
+      "instance_id": "4092400a-c3d4-4782-a177-223ba46fdf74"
+    },
+    {
+      "sandbox_id": "444d3d56-7f6e-4e63-9364-435dc9249dbc",
+      "instance_id": "4faf1565-4566-4dc0-9908-ecc5fb7fb5fc"
+    },
+    {
+      "sandbox_id": "63e19489-445b-497b-b6cc-40a2080d3a2d",
+      "instance_id": "02239457-029c-47e1-ba57-15512636ae91"
+    },
+    {
+      "sandbox_id": "6e87525f-8a7a-4b97-b95f-3ca83d1821ca",
+      "instance_id": "a91bd3af-a6ed-49fb-ab75-e1ec01232280"
+    },
+    {
+      "sandbox_id": "8e189d72-9155-44be-a805-7d01467d09e4",
+      "instance_id": "5269ee28-8aaa-47a4-bc37-c26808404a58"
+    },
+    {
+      "sandbox_id": "9f31a76f-52a3-4250-a01e-6a86ed818013",
+      "instance_id": "9f31a76f-52a3-4250-a01e-6a86ed818013"
+    },
+    {
+      "sandbox_id": "b888370e-8e12-4f75-a5e8-cdeea9b4139d",
+      "instance_id": "b888370e-8e12-4f75-a5e8-cdeea9b4139d"
+    },
+    {
+      "sandbox_id": "c14ad1de-f850-4959-9df8-dea03f2401b8",
+      "instance_id": "c14ad1de-f850-4959-9df8-dea03f2401b8"
+    },
+    {
+      "sandbox_id": "c7a2ce19-2826-40c1-93b9-c70a6cb30b7f",
+      "instance_id": "79fdc9fa-db8d-479e-952d-8567b85271f0"
+    },
+    {
+      "sandbox_id": "d9a26633-8c95-4ac4-a5f4-ccfad32c2e4f",
+      "instance_id": "e2e4aeb7-586f-4c1c-a2f0-79e3aa974cda"
+    },
+    {
+      "sandbox_id": "da45c9f2-4ba6-49f6-948d-b0f55b1d9585",
+      "instance_id": "20a21dae-e78e-46e2-8504-0fbec5ab2255"
+    },
+    {
+      "sandbox_id": "e98803b7-ee96-4df5-a5b7-ee6819968380",
+      "instance_id": "e98803b7-ee96-4df5-a5b7-ee6819968380"
+    },
+    {
+      "sandbox_id": "f57267d6-d3a2-40bc-8d2e-41e6fc59f7d6",
+      "instance_id": "c9ecca2f-6c6a-4e79-95a7-b6f5cf7b0401"
+    }
+  ]
+}
+
+Host network namespaces and mounts
+Error: Peer netns reference is invalid.
+Error: Peer netns reference is invalid.
+Error: Peer netns reference is invalid.
+Error: Peer netns reference is invalid.
+Error: Peer netns reference is invalid.
+Error: Peer netns reference is invalid.
+Error: Peer netns reference is invalid.
+Error: Peer netns reference is invalid.
+Error: Peer netns reference is invalid.
+Error: Peer netns reference is invalid.
+Error: Peer netns reference is invalid.
+Error: Peer netns reference is invalid.
+Error: Peer netns reference is invalid.
+Error: Peer netns reference is invalid.
+Error: Peer netns reference is invalid.
+Error: Peer netns reference is invalid.
+Error: Peer netns reference is invalid.
+Error: Peer netns reference is invalid.
+Error: Peer netns reference is invalid.
+Error: Peer netns reference is invalid.
+Error: Peer netns reference is invalid.
+Error: Peer netns reference is invalid.
+Error: Peer netns reference is invalid.
+Error: Peer netns reference is invalid.
+Error: Peer netns reference is invalid.
+Error: Peer netns reference is invalid.
+Error: Peer netns reference is invalid.
+Error: Peer netns reference is invalid.
+Error: Peer netns reference is invalid.
+Error: Peer netns reference is invalid.
+Error: Peer netns reference is invalid.
+Error: Peer netns reference is invalid.
+pp-7a862587f5244c56afb8da84e0ebeff1
+pp-1790713f299e4485a2da8774d8c2f8a8
+pp-d73eda8c755b49639b7452a8e313370a
+pp-239cbc9d12264d57ad215542a40602fc
+pp-1b83099c7c3f4d878d44c2a0315c19d6
+pp-7af110ec85da47f68b052f6b63f56f7d
+pp-19e789ef9ff24e80b3512bbaf529c6e8
+pp-8cd2faf828f749da885c7a392a7fa6ef
+pp-420fe9e3848c4334ad25b06116200a5f
+pp-9a02bfea5fe540a9bd32fd1f12ccc3e6
+pp-233a54793b0b45fa9bc7c5e779cae318
+pp-29402eb85e60437090a29ce0d37a8533
+pp-142feb99a24e41a5b2f8281d4f11ba8a
+pp-012fda6cc08c4ce298872277add54c2a
+pp-9a4e47e899ab46e88dfcd3b619e90f6a
+pp-b28fcdbfd66747c091d84582b38792a8
+total 0
+2007 ---------- 1 root root 0 Dec 13 12:58 pp-012fda6cc08c4ce298872277add54c2a
+2033 ---------- 1 root root 0 Dec 13 12:58 pp-142feb99a24e41a5b2f8281d4f11ba8a
+2319 ---------- 1 root root 0 Dec 13 12:58 pp-1790713f299e4485a2da8774d8c2f8a8
+2189 ---------- 1 root root 0 Dec 13 12:58 pp-19e789ef9ff24e80b3512bbaf529c6e8
+2240 ---------- 1 root root 0 Dec 13 12:58 pp-1b83099c7c3f4d878d44c2a0315c19d6
+2085 ---------- 1 root root 0 Dec 13 12:58 pp-233a54793b0b45fa9bc7c5e779cae318
+2267 ---------- 1 root root 0 Dec 13 12:58 pp-239cbc9d12264d57ad215542a40602fc
+2059 ---------- 1 root root 0 Dec 13 12:58 pp-29402eb85e60437090a29ce0d37a8533
+2137 ---------- 1 root root 0 Dec 13 12:58 pp-420fe9e3848c4334ad25b06116200a5f
+2480 ---------- 1 root root 0 Dec 13 12:59 pp-7a862587f5244c56afb8da84e0ebeff1
+2215 ---------- 1 root root 0 Dec 13 12:58 pp-7af110ec85da47f68b052f6b63f56f7d
+2162 ---------- 1 root root 0 Dec 13 12:58 pp-8cd2faf828f749da885c7a392a7fa6ef
+2111 ---------- 1 root root 0 Dec 13 12:58 pp-9a02bfea5fe540a9bd32fd1f12ccc3e6
+1981 ---------- 1 root root 0 Dec 13 12:58 pp-9a4e47e899ab46e88dfcd3b619e90f6a
+1952 ---------- 1 root root 0 Dec 13 12:58 pp-b28fcdbfd66747c091d84582b38792a8
+2293 ---------- 1 root root 0 Dec 13 12:58 pp-d73eda8c755b49639b7452a8e313370a
+/run/netns/pp-012fda6cc08c4ce298872277add54c2a 2007 0 1c
+/run/netns/pp-012fda6cc08c4ce298872277add54c2a tmpfs
+setting the network namespace "pp-012fda6cc08c4ce298872277add54c2a" failed: Invalid argument
+/run/netns/pp-142feb99a24e41a5b2f8281d4f11ba8a 2033 0 1c
+/run/netns/pp-142feb99a24e41a5b2f8281d4f11ba8a tmpfs
+setting the network namespace "pp-142feb99a24e41a5b2f8281d4f11ba8a" failed: Invalid argument
+/run/netns/pp-1790713f299e4485a2da8774d8c2f8a8 2319 0 1c
+/run/netns/pp-1790713f299e4485a2da8774d8c2f8a8 tmpfs
+setting the network namespace "pp-1790713f299e4485a2da8774d8c2f8a8" failed: Invalid argument
+/run/netns/pp-19e789ef9ff24e80b3512bbaf529c6e8 2189 0 1c
+/run/netns/pp-19e789ef9ff24e80b3512bbaf529c6e8 tmpfs
+setting the network namespace "pp-19e789ef9ff24e80b3512bbaf529c6e8" failed: Invalid argument
+/run/netns/pp-1b83099c7c3f4d878d44c2a0315c19d6 2240 0 1c
+/run/netns/pp-1b83099c7c3f4d878d44c2a0315c19d6 tmpfs
+setting the network namespace "pp-1b83099c7c3f4d878d44c2a0315c19d6" failed: Invalid argument
+/run/netns/pp-233a54793b0b45fa9bc7c5e779cae318 2085 0 1c
+/run/netns/pp-233a54793b0b45fa9bc7c5e779cae318 tmpfs
+setting the network namespace "pp-233a54793b0b45fa9bc7c5e779cae318" failed: Invalid argument
+/run/netns/pp-239cbc9d12264d57ad215542a40602fc 2267 0 1c
+/run/netns/pp-239cbc9d12264d57ad215542a40602fc tmpfs
+setting the network namespace "pp-239cbc9d12264d57ad215542a40602fc" failed: Invalid argument
+/run/netns/pp-29402eb85e60437090a29ce0d37a8533 2059 0 1c
+/run/netns/pp-29402eb85e60437090a29ce0d37a8533 tmpfs
+setting the network namespace "pp-29402eb85e60437090a29ce0d37a8533" failed: Invalid argument
+/run/netns/pp-420fe9e3848c4334ad25b06116200a5f 2137 0 1c
+/run/netns/pp-420fe9e3848c4334ad25b06116200a5f tmpfs
+setting the network namespace "pp-420fe9e3848c4334ad25b06116200a5f" failed: Invalid argument
+/run/netns/pp-7a862587f5244c56afb8da84e0ebeff1 2480 0 1c
+/run/netns/pp-7a862587f5244c56afb8da84e0ebeff1 tmpfs
+setting the network namespace "pp-7a862587f5244c56afb8da84e0ebeff1" failed: Invalid argument
+/run/netns/pp-7af110ec85da47f68b052f6b63f56f7d 2215 0 1c
+/run/netns/pp-7af110ec85da47f68b052f6b63f56f7d tmpfs
+setting the network namespace "pp-7af110ec85da47f68b052f6b63f56f7d" failed: Invalid argument
+/run/netns/pp-8cd2faf828f749da885c7a392a7fa6ef 2162 0 1c
+/run/netns/pp-8cd2faf828f749da885c7a392a7fa6ef tmpfs
+setting the network namespace "pp-8cd2faf828f749da885c7a392a7fa6ef" failed: Invalid argument
+/run/netns/pp-9a02bfea5fe540a9bd32fd1f12ccc3e6 2111 0 1c
+/run/netns/pp-9a02bfea5fe540a9bd32fd1f12ccc3e6 tmpfs
+setting the network namespace "pp-9a02bfea5fe540a9bd32fd1f12ccc3e6" failed: Invalid argument
+/run/netns/pp-9a4e47e899ab46e88dfcd3b619e90f6a 1981 0 1c
+/run/netns/pp-9a4e47e899ab46e88dfcd3b619e90f6a tmpfs
+setting the network namespace "pp-9a4e47e899ab46e88dfcd3b619e90f6a" failed: Invalid argument
+/run/netns/pp-b28fcdbfd66747c091d84582b38792a8 1952 0 1c
+/run/netns/pp-b28fcdbfd66747c091d84582b38792a8 tmpfs
+setting the network namespace "pp-b28fcdbfd66747c091d84582b38792a8" failed: Invalid argument
+/run/netns/pp-d73eda8c755b49639b7452a8e313370a 2293 0 1c
+/run/netns/pp-d73eda8c755b49639b7452a8e313370a tmpfs
+setting the network namespace "pp-d73eda8c755b49639b7452a8e313370a" failed: Invalid argument
+
+Surviving live cgroups, namespace fds and namespace-local TAP
+PID 20316 net:[4026533922]
+0::/paperplanes-vms/b888370e-8e12-4f75-a5e8-cdeea9b4139d
+3: tap0: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc fq_codel state UP mode DEFAULT group default qlen 1000\    link/ether f2:b7:cf:c3:f7:fb brd ff:ff:ff:ff:ff:ff
+PID 20541 net:[4026534462]
+0::/paperplanes-vms/2b92abac-c841-42e5-a674-183504c7e19b
+3: tap0: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc fq_codel state UP mode DEFAULT group default qlen 1000\    link/ether 32:19:3d:6c:28:4e brd ff:ff:ff:ff:ff:ff
+PID 20550 net:[4026534402]
+0::/paperplanes-vms/c14ad1de-f850-4959-9df8-dea03f2401b8
+3: tap0: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc fq_codel state UP mode DEFAULT group default qlen 1000\    link/ether de:3e:99:7e:01:79 brd ff:ff:ff:ff:ff:ff
+PID 20558 net:[4026534342]
+0::/paperplanes-vms/e98803b7-ee96-4df5-a5b7-ee6819968380
+3: tap0: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc fq_codel state UP mode DEFAULT group default qlen 1000\    link/ether ea:ff:99:ba:1b:62 brd ff:ff:ff:ff:ff:ff
+PID 20568 net:[4026534282]
+0::/paperplanes-vms/34a5e57f-45a5-4ccb-b293-426523bb853a
+3: tap0: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc fq_codel state UP mode DEFAULT group default qlen 1000\    link/ether f2:a2:98:05:73:2d brd ff:ff:ff:ff:ff:ff
+PID 20577 net:[4026534222]
+0::/paperplanes-vms/4092400a-c3d4-4782-a177-223ba46fdf74
+3: tap0: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc fq_codel state UP mode DEFAULT group default qlen 1000\    link/ether 4a:2c:7b:e2:bc:ca brd ff:ff:ff:ff:ff:ff
+PID 20588 net:[4026534162]
+0::/paperplanes-vms/9f31a76f-52a3-4250-a01e-6a86ed818013
+3: tap0: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc fq_codel state UP mode DEFAULT group default qlen 1000\    link/ether 96:76:70:99:3c:fb brd ff:ff:ff:ff:ff:ff
+PID 20614 net:[4026534102]
+0::/paperplanes-vms/4faf1565-4566-4dc0-9908-ecc5fb7fb5fc
+3: tap0: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc fq_codel state UP mode DEFAULT group default qlen 1000\    link/ether ba:ee:73:9b:f6:c3 brd ff:ff:ff:ff:ff:ff
+PID 20618 net:[4026534042]
+0::/paperplanes-vms/e2e4aeb7-586f-4c1c-a2f0-79e3aa974cda
+3: tap0: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc fq_codel state UP mode DEFAULT group default qlen 1000\    link/ether 52:c3:88:0c:bd:97 brd ff:ff:ff:ff:ff:ff
+PID 20622 net:[4026533982]
+0::/paperplanes-vms/5269ee28-8aaa-47a4-bc37-c26808404a58
+3: tap0: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc fq_codel state UP mode DEFAULT group default qlen 1000\    link/ether de:0b:fe:50:5b:a4 brd ff:ff:ff:ff:ff:ff
+PID 20626 net:[4026533862]
+0::/paperplanes-vms/20a21dae-e78e-46e2-8504-0fbec5ab2255
+3: tap0: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc fq_codel state UP mode DEFAULT group default qlen 1000\    link/ether 42:59:82:84:09:af brd ff:ff:ff:ff:ff:ff
+PID 20630 net:[4026533802]
+0::/paperplanes-vms/02239457-029c-47e1-ba57-15512636ae91
+3: tap0: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc fq_codel state UP mode DEFAULT group default qlen 1000\    link/ether 5e:bb:a8:d8:6d:10 brd ff:ff:ff:ff:ff:ff
+PID 20634 net:[4026533742]
+0::/paperplanes-vms/c9ecca2f-6c6a-4e79-95a7-b6f5cf7b0401
+3: tap0: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc fq_codel state UP mode DEFAULT group default qlen 1000\    link/ether d2:bd:69:ca:92:9f brd ff:ff:ff:ff:ff:ff
+PID 20638 net:[4026533682]
+0::/paperplanes-vms/a91bd3af-a6ed-49fb-ab75-e1ec01232280
+3: tap0: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc fq_codel state UP mode DEFAULT group default qlen 1000\    link/ether 9a:5d:c9:19:a6:d3 brd ff:ff:ff:ff:ff:ff
+PID 20642 net:[4026533615]
+0::/paperplanes-vms/79fdc9fa-db8d-479e-952d-8567b85271f0
+3: tap0: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc fq_codel state UP mode DEFAULT group default qlen 1000\    link/ether 92:b3:c9:46:88:d1 brd ff:ff:ff:ff:ff:ff
+PID 20759 net:[4026534531]
+0::/paperplanes-vms/7a862587-f524-4c56-afb8-da84e0ebeff1
+3: tap0: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc fq_codel state UP mode DEFAULT group default qlen 1000\    link/ether 7a:41:3b:8d:cf:0c brd ff:ff:ff:ff:ff:ff
+
+Node socket/service journal and host firewall
+# /etc/systemd/system/paperplanes-node.service
+[Unit]
+Description=Paperplanes sandbox node
+After=systemd-sysctl.service paperplanes-node.socket systemd-tmpfiles-setup.service
+Requires=paperplanes-node.socket
+
+[Service]
+Type=notify
+TimeoutStartSec=5min
+EnvironmentFile=/etc/paperplanes/node.env
+ExecStart=/usr/local/bin/paperplanes node --sandbox-dir ${SANDBOX_DIR} --memory-reserve-mib ${MEMORY_RESERVE_MIB} --disk-reserve-mib ${DISK_RESERVE_MIB} --profiles-dir /etc/paperplanes/profiles $NODE_NETWORK_ARGS
+Restart=on-failure
+RestartSec=2
+LimitNOFILE=65536
+UMask=0077
+NoNewPrivileges=true
+ProtectSystem=strict
+PrivateTmp=true
+ReadWritePaths=/var/lib/paperplanes/node /run/netns
+CapabilityBoundingSet=CAP_CHOWN CAP_DAC_OVERRIDE CAP_FOWNER CAP_KILL CAP_MKNOD CAP_NET_ADMIN CAP_SETGID CAP_SETUID CAP_SYS_ADMIN CAP_SYS_CHROOT
+
+[Install]
+WantedBy=multi-user.target
+
+# /etc/systemd/system/paperplanes-node.service.d/storage.conf
+[Unit]
+RequiresMountsFor=/var/lib/paperplanes-sandboxes
+
+[Service]
+ReadWritePaths=/var/lib/paperplanes-sandboxes
+
+# /etc/systemd/system/paperplanes-node.socket
+[Unit]
+Description=Paperplanes private node API
+
+[Socket]
+ListenStream=/run/paperplanes-node.sock
+SocketUser=root
+SocketGroup=paperplanes-node
+SocketMode=0660
+FileDescriptorName=node
+RemoveOnStop=true
+
+[Install]
+WantedBy=sockets.target
+{"nftables": [{"metainfo": {"version": "1.0.9", "release_name": "Old Doc Yak #3", "json_schema_version": 1}}, {"table": {"family": "inet", "name": "paperplanes_host", "handle": 6}}, {"set": {"family": "inet", "name": "sandbox_devices", "table": "paperplanes_host", "type": "ifname", "handle": 6, "elem": ["ppv008420fe9e3", "ppv0017a862587", "ppv00529402eb8", "ppv0029a4e47e8", "ppv0098cd2faf8", "ppv006233a5479", "ppv004142feb99", "ppv0079a02bfea", "ppv003012fda6c", "ppv00ed73eda8c", "ppv00c1b83099c", "ppv00b7af110ec", "ppv00d239cbc9d", "ppv00f1790713f", "ppv000b28fcdbf", "ppv00a19e789ef"]}}, {"set": {"family": "inet", "name": "sandbox_links", "table": "paperplanes_host", "type": ["ifname", "ipv4_addr"], "handle": 7, "elem": [{"concat": ["ppv000b28fcdbf", "198.18.0.2"]}, {"concat": ["ppv0017a862587", "198.18.0.6"]}, {"concat": ["ppv0029a4e47e8", "198.18.0.10"]}, {"concat": ["ppv003012fda6c", "198.18.0.14"]}, {"concat": ["ppv004142feb99", "198.18.0.18"]}, {"concat": ["ppv00529402eb8", "198.18.0.22"]}, {"concat": ["ppv006233a5479", "198.18.0.26"]}, {"concat": ["ppv0079a02bfea", "198.18.0.30"]}, {"concat": ["ppv008420fe9e3", "198.18.0.34"]}, {"concat": ["ppv0098cd2faf8", "198.18.0.38"]}, {"concat": ["ppv00a19e789ef", "198.18.0.42"]}, {"concat": ["ppv00b7af110ec", "198.18.0.46"]}, {"concat": ["ppv00c1b83099c", "198.18.0.50"]}, {"concat": ["ppv00d239cbc9d", "198.18.0.54"]}, {"concat": ["ppv00ed73eda8c", "198.18.0.58"]}, {"concat": ["ppv00f1790713f", "198.18.0.62"]}]}}, {"chain": {"family": "inet", "table": "paperplanes_host", "name": "prerouting", "handle": 1, "type": "filter", "hook": "prerouting", "prio": -300, "policy": "accept"}}, {"chain": {"family": "inet", "table": "paperplanes_host", "name": "output", "handle": 2, "type": "filter", "hook": "output", "prio": -300, "policy": "accept"}}, {"chain": {"family": "inet", "table": "paperplanes_host", "name": "input", "handle": 3, "type": "filter", "hook": "input", "prio": -10, "policy": "accept"}}, {"chain": {"family": "inet", "table": "paperplanes_host", "name": "forward", "handle": 4, "type": "filter", "hook": "forward", "prio": -10, "policy": "accept"}}, {"chain": {"family": "inet", "table": "paperplanes_host", "name": "nat", "handle": 5, "type": "nat", "hook": "postrouting", "prio": 100, "policy": "accept"}}, {"rule": {"family": "inet", "table": "paperplanes_host", "chain": "prerouting", "handle": 8, "expr": [{"match": {"op": "==", "left": {"payload": {"protocol": "ip", "field": "daddr"}}, "right": {"prefix": {"addr": "198.18.0.0", "len": 18}}}}, {"drop": null}]}}, {"rule": {"family": "inet", "table": "paperplanes_host", "chain": "prerouting", "handle": 9, "expr": [{"match": {"op": "==", "left": {"concat": [{"meta": {"key": "iifname"}}, {"payload": {"protocol": "ip", "field": "saddr"}}]}, "right": "@sandbox_links"}}, {"accept": null}]}}, {"rule": {"family": "inet", "table": "paperplanes_host", "chain": "prerouting", "handle": 10, "expr": [{"match": {"op": "==", "left": {"payload": {"protocol": "ip", "field": "saddr"}}, "right": {"prefix": {"addr": "198.18.0.0", "len": 18}}}}, {"drop": null}]}}, {"rule": {"family": "inet", "table": "paperplanes_host", "chain": "output", "handle": 11, "expr": [{"match": {"op": "==", "left": {"payload": {"protocol": "ip", "field": "daddr"}}, "right": {"prefix": {"addr": "198.18.0.0", "len": 18}}}}, {"match": {"op": "!=", "left": {"payload": {"protocol": "ip", "field": "protocol"}}, "right": "icmp"}}, {"drop": null}]}}, {"rule": {"family": "inet", "table": "paperplanes_host", "chain": "output", "handle": 12, "expr": [{"match": {"op": "==", "left": {"payload": {"protocol": "ip", "field": "saddr"}}, "right": {"prefix": {"addr": "198.18.0.0", "len": 18}}}}, {"match": {"op": "!=", "left": {"payload": {"protocol": "ip", "field": "protocol"}}, "right": "icmp"}}, {"drop": null}]}}, {"rule": {"family": "inet", "table": "paperplanes_host", "chain": "input", "handle": 13, "expr": [{"match": {"op": "==", "left": {"meta": {"key": "iifname"}}, "right": "@sandbox_devices"}}, {"drop": null}]}}, {"rule": {"family": "inet", "table": "paperplanes_host", "chain": "forward", "handle": 14, "expr": [{"match": {"op": "==", "left": {"meta": {"key": "iifname"}}, "right": "@sandbox_devices"}}, {"match": {"op": "==", "left": {"meta": {"key": "oifname"}}, "right": "@sandbox_devices"}}, {"drop": null}]}}, {"rule": {"family": "inet", "table": "paperplanes_host", "chain": "forward", "handle": 16, "expr": [{"match": {"op": "==", "left": {"meta": {"key": "iifname"}}, "right": "@sandbox_devices"}}, {"match": {"op": "==", "left": {"payload": {"protocol": "ip", "field": "daddr"}}, "right": {"set": [{"prefix": {"addr": "169.254.0.0", "len": 16}}, {"prefix": {"addr": "198.18.0.0", "len": 15}}]}}}, {"drop": null}]}}, {"rule": {"family": "inet", "table": "paperplanes_host", "chain": "forward", "handle": 17, "expr": [{"match": {"op": "==", "left": {"meta": {"key": "iifname"}}, "right": "@sandbox_devices"}}, {"match": {"op": "!=", "left": {"&": [{"payload": {"protocol": "tcp", "field": "flags"}}, ["fin", "syn", "rst", "ack"]]}, "right": "syn"}}, {"match": {"op": "in", "left": {"ct": {"key": "state"}}, "right": "new"}}, {"drop": null}]}}, {"rule": {"family": "inet", "table": "paperplanes_host", "chain": "forward", "handle": 19, "expr": [{"match": {"op": "==", "left": {"concat": [{"meta": {"key": "iifname"}}, {"payload": {"protocol": "ip", "field": "saddr"}}]}, "right": "@sandbox_links"}}, {"match": {"op": "==", "left": {"ct": {"key": "direction"}}, "right": "original"}}, {"match": {"op": "==", "left": {"ct": {"key": "state"}}, "right": {"set": ["established", "new"]}}}, {"accept": null}]}}, {"rule": {"family": "inet", "table": "paperplanes_host", "chain": "forward", "handle": 20, "expr": [{"match": {"op": "==", "left": {"meta": {"key": "iifname"}}, "right": "@sandbox_devices"}}, {"drop": null}]}}, {"rule": {"family": "inet", "table": "paperplanes_host", "chain": "forward", "handle": 22, "expr": [{"match": {"op": "==", "left": {"concat": [{"meta": {"key": "oifname"}}, {"payload": {"protocol": "ip", "field": "daddr"}}]}, "right": "@sandbox_links"}}, {"match": {"op": "==", "left": {"ct": {"key": "direction"}}, "right": "reply"}}, {"match": {"op": "==", "left": {"ct": {"key": "state"}}, "right": {"set": ["established", "related"]}}}, {"accept": null}]}}, {"rule": {"family": "inet", "table": "paperplanes_host", "chain": "forward", "handle": 23, "expr": [{"match": {"op": "==", "left": {"meta": {"key": "oifname"}}, "right": "@sandbox_devices"}}, {"drop": null}]}}, {"rule": {"family": "inet", "table": "paperplanes_host", "chain": "nat", "handle": 24, "expr": [{"match": {"op": "==", "left": {"concat": [{"meta": {"key": "iifname"}}, {"payload": {"protocol": "ip", "field": "saddr"}}]}, "right": "@sandbox_links"}}, {"masquerade": null}]}}]}

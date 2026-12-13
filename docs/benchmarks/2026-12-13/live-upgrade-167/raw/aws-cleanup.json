@@ -1,0 +1,732 @@
+{
+  "profile": "pprplanes",
+  "region": "us-east-2",
+  "tags": [
+    {
+      "Key": "Purpose",
+      "Value": "pp-test"
+    },
+    {
+      "Key": "Owner",
+      "Value": "claude"
+    },
+    {
+      "Key": "Run",
+      "Value": "upgrade-167"
+    }
+  ],
+  "launch_attempts": [
+    {
+      "instance_type": "c5.metal",
+      "availability_zone": "us-east-2a",
+      "timestamp": "2026-12-13T12:54:12.137592+00:00"
+    }
+  ],
+  "security_group": "sg-029764b9fda7251b4",
+  "iam_role_and_instance_profile": "pp-test-upgrade-167-ssm",
+  "launched": {
+    "InstanceId": "i-0df113435d391994a",
+    "ImageId": "ami-064e9f551eeaee19a",
+    "InstanceType": "c5.metal",
+    "LaunchTime": "2026-12-13T12:54:16+00:00",
+    "InstanceLifecycle": "spot",
+    "State": {
+      "Code": 16,
+      "Name": "running"
+    },
+    "Placement": {
+      "AvailabilityZoneId": "use2-az1",
+      "GroupName": "",
+      "Tenancy": "default",
+      "AvailabilityZone": "us-east-2a"
+    },
+    "BlockDeviceMappings": [
+      {
+        "DeviceName": "/dev/sda1",
+        "Ebs": {
+          "AttachTime": "2026-12-13T12:54:17+00:00",
+          "DeleteOnTermination": true,
+          "Status": "attached",
+          "VolumeId": "vol-03a941c0eb40629b1",
+          "EbsCardIndex": 0
+        }
+      },
+      {
+        "DeviceName": "/dev/sdf",
+        "Ebs": {
+          "AttachTime": "2026-12-13T12:54:16.471000+00:00",
+          "DeleteOnTermination": true,
+          "Status": "attached",
+          "VolumeId": "vol-0428ee8b9cd7f9ad8",
+          "EbsCardIndex": 0
+        }
+      }
+    ],
+    "SpotInstanceRequestId": "sir-izpg3dnj",
+    "Tags": [
+      {
+        "Key": "Owner",
+        "Value": "claude"
+      },
+      {
+        "Key": "Run",
+        "Value": "upgrade-167"
+      },
+      {
+        "Key": "Purpose",
+        "Value": "pp-test"
+      }
+    ]
+  },
+  "ssm": {
+    "InstanceId": "i-0df113435d391994a",
+    "AgentVersion": "3.3.4793.0",
+    "PingStatus": "Online",
+    "PlatformName": "Ubuntu",
+    "PlatformVersion": "24.04"
+  },
+  "ssm_command_id": "c7cd4ed6-42eb-4e12-bcfd-2d485974ec8c",
+  "ssm_execution": {
+    "Status": "Success",
+    "ResponseCode": 0,
+    "ExecutionStartDateTime": "2026-12-13T12:55:05.906Z",
+    "ExecutionEndDateTime": "2026-12-13T13:14:53.906Z"
+  },
+  "ssm_evidence_archive_sha256": "b87aa8063204f5b1d3b96b67d369888068001a73f1bcad42dffd423ffa3554e4",
+  "cleanup": {
+    "started_at": "2026-12-13T13:15:23.596761+00:00",
+    "errors": [
+      "Could not verify every instance reached terminated.",
+      "security group sg-029764b9fda7251b4: aws: [ERROR]: An error occurred (DependencyViolation) when calling the DeleteSecurityGroup operation: resource sg-029764b9fda7251b4 has a dependent object",
+      "Resources still visible after cleanup: ['active_instances', 'volumes', 'security_groups', 'network_interfaces']"
+    ],
+    "spot_before": [
+      {
+        "SpotInstanceRequestId": "sir-izpg3dnj",
+        "InstanceId": "i-0df113435d391994a",
+        "State": "active",
+        "Status": {
+          "Code": "fulfilled",
+          "Message": "Your Spot request is fulfilled.",
+          "UpdateTime": "2026-12-13T13:15:27+00:00"
+        }
+      }
+    ],
+    "spot_cancel": {
+      "CancelledSpotInstanceRequests": [
+        {
+          "SpotInstanceRequestId": "sir-izpg3dnj",
+          "State": "cancelled"
+        }
+      ]
+    },
+    "active_before": [
+      {
+        "InstanceId": "i-0df113435d391994a",
+        "ImageId": "ami-064e9f551eeaee19a",
+        "InstanceType": "c5.metal",
+        "LaunchTime": "2026-12-13T12:54:16+00:00",
+        "InstanceLifecycle": "spot",
+        "State": {
+          "Code": 16,
+          "Name": "running"
+        },
+        "Placement": {
+          "AvailabilityZoneId": "use2-az1",
+          "GroupName": "",
+          "Tenancy": "default",
+          "AvailabilityZone": "us-east-2a"
+        },
+        "BlockDeviceMappings": [
+          {
+            "DeviceName": "/dev/sda1",
+            "Ebs": {
+              "AttachTime": "2026-12-13T12:54:17+00:00",
+              "DeleteOnTermination": true,
+              "Status": "attached",
+              "VolumeId": "vol-03a941c0eb40629b1",
+              "EbsCardIndex": 0
+            }
+          },
+          {
+            "DeviceName": "/dev/sdf",
+            "Ebs": {
+              "AttachTime": "2026-12-13T12:54:16.471000+00:00",
+              "DeleteOnTermination": true,
+              "Status": "attached",
+              "VolumeId": "vol-0428ee8b9cd7f9ad8",
+              "EbsCardIndex": 0
+            }
+          }
+        ],
+        "SpotInstanceRequestId": "sir-izpg3dnj",
+        "Tags": [
+          {
+            "Key": "Owner",
+            "Value": "claude"
+          },
+          {
+            "Key": "Run",
+            "Value": "upgrade-167"
+          },
+          {
+            "Key": "Purpose",
+            "Value": "pp-test"
+          }
+        ]
+      }
+    ],
+    "describe_before_i-0df113435d391994a": [
+      {
+        "InstanceId": "i-0df113435d391994a",
+        "ImageId": "ami-064e9f551eeaee19a",
+        "InstanceType": "c5.metal",
+        "LaunchTime": "2026-12-13T12:54:16+00:00",
+        "InstanceLifecycle": "spot",
+        "State": {
+          "Code": 16,
+          "Name": "running"
+        },
+        "Placement": {
+          "AvailabilityZoneId": "use2-az1",
+          "GroupName": "",
+          "Tenancy": "default",
+          "AvailabilityZone": "us-east-2a"
+        },
+        "BlockDeviceMappings": [
+          {
+            "DeviceName": "/dev/sda1",
+            "Ebs": {
+              "AttachTime": "2026-12-13T12:54:17+00:00",
+              "DeleteOnTermination": true,
+              "Status": "attached",
+              "VolumeId": "vol-03a941c0eb40629b1",
+              "EbsCardIndex": 0
+            }
+          },
+          {
+            "DeviceName": "/dev/sdf",
+            "Ebs": {
+              "AttachTime": "2026-12-13T12:54:16.471000+00:00",
+              "DeleteOnTermination": true,
+              "Status": "attached",
+              "VolumeId": "vol-0428ee8b9cd7f9ad8",
+              "EbsCardIndex": 0
+            }
+          }
+        ],
+        "SpotInstanceRequestId": "sir-izpg3dnj",
+        "Tags": [
+          {
+            "Key": "Owner",
+            "Value": "claude"
+          },
+          {
+            "Key": "Run",
+            "Value": "upgrade-167"
+          },
+          {
+            "Key": "Purpose",
+            "Value": "pp-test"
+          }
+        ]
+      }
+    ],
+    "terminate_i-0df113435d391994a": {
+      "TerminatingInstances": [
+        {
+          "InstanceId": "i-0df113435d391994a",
+          "CurrentState": {
+            "Code": 32,
+            "Name": "shutting-down"
+          },
+          "PreviousState": {
+            "Code": 16,
+            "Name": "running"
+          }
+        }
+      ]
+    },
+    "terminated_instances": [
+      {
+        "InstanceId": "i-0df113435d391994a",
+        "ImageId": "ami-064e9f551eeaee19a",
+        "InstanceType": "c5.metal",
+        "LaunchTime": "2026-12-13T12:54:16+00:00",
+        "InstanceLifecycle": "spot",
+        "State": {
+          "Code": 32,
+          "Name": "shutting-down"
+        },
+        "Placement": {
+          "AvailabilityZoneId": "use2-az1",
+          "GroupName": "",
+          "Tenancy": "default",
+          "AvailabilityZone": "us-east-2a"
+        },
+        "BlockDeviceMappings": [
+          {
+            "DeviceName": "/dev/sda1",
+            "Ebs": {
+              "AttachTime": "2026-12-13T12:54:17+00:00",
+              "DeleteOnTermination": true,
+              "Status": "attached",
+              "VolumeId": "vol-03a941c0eb40629b1",
+              "EbsCardIndex": 0
+            }
+          },
+          {
+            "DeviceName": "/dev/sdf",
+            "Ebs": {
+              "AttachTime": "2026-12-13T12:54:16.471000+00:00",
+              "DeleteOnTermination": true,
+              "Status": "attached",
+              "VolumeId": "vol-0428ee8b9cd7f9ad8",
+              "EbsCardIndex": 0
+            }
+          }
+        ],
+        "SpotInstanceRequestId": "sir-izpg3dnj",
+        "Tags": [
+          {
+            "Key": "Owner",
+            "Value": "claude"
+          },
+          {
+            "Key": "Run",
+            "Value": "upgrade-167"
+          },
+          {
+            "Key": "Purpose",
+            "Value": "pp-test"
+          }
+        ]
+      }
+    ],
+    "volumes_before_delete": [
+      {
+        "AvailabilityZoneId": "use2-az1",
+        "Iops": 3000,
+        "Tags": [
+          {
+            "Key": "Run",
+            "Value": "upgrade-167"
+          },
+          {
+            "Key": "Purpose",
+            "Value": "pp-test"
+          },
+          {
+            "Key": "Owner",
+            "Value": "claude"
+          }
+        ],
+        "VolumeType": "gp3",
+        "MultiAttachEnabled": false,
+        "Throughput": 125,
+        "Operator": {
+          "Managed": false,
+          "HiddenByDefault": false
+        },
+        "VolumeId": "vol-03a941c0eb40629b1",
+        "Size": 48,
+        "SnapshotId": "snap-097c1d25ddb8e9ca7",
+        "AvailabilityZone": "us-east-2a",
+        "State": "in-use",
+        "CreateTime": "2026-12-13T12:54:17.717000+00:00",
+        "Attachments": [
+          {
+            "DeleteOnTermination": true,
+            "EbsCardIndex": 0,
+            "VolumeId": "vol-03a941c0eb40629b1",
+            "InstanceId": "i-0df113435d391994a",
+            "Device": "/dev/sda1",
+            "State": "attached",
+            "AttachTime": "2026-12-13T12:54:17+00:00"
+          }
+        ],
+        "Encrypted": true,
+        "KmsKeyId": "arn:aws:kms:us-east-2:000000000000:key/a1cdb769-8d7e-42e4-883c-6df10b2bd062"
+      },
+      {
+        "AvailabilityZoneId": "use2-az1",
+        "Iops": 3000,
+        "Tags": [
+          {
+            "Key": "Owner",
+            "Value": "claude"
+          },
+          {
+            "Key": "Run",
+            "Value": "upgrade-167"
+          },
+          {
+            "Key": "Purpose",
+            "Value": "pp-test"
+          }
+        ],
+        "VolumeType": "gp3",
+        "MultiAttachEnabled": false,
+        "Throughput": 125,
+        "Operator": {
+          "Managed": false,
+          "HiddenByDefault": false
+        },
+        "VolumeId": "vol-0428ee8b9cd7f9ad8",
+        "Size": 96,
+        "SnapshotId": "",
+        "AvailabilityZone": "us-east-2a",
+        "State": "in-use",
+        "CreateTime": "2026-12-13T12:54:16.538000+00:00",
+        "Attachments": [
+          {
+            "DeleteOnTermination": true,
+            "EbsCardIndex": 0,
+            "VolumeId": "vol-0428ee8b9cd7f9ad8",
+            "InstanceId": "i-0df113435d391994a",
+            "Device": "/dev/sdf",
+            "State": "attached",
+            "AttachTime": "2026-12-13T12:54:16+00:00"
+          }
+        ],
+        "Encrypted": true,
+        "KmsKeyId": "arn:aws:kms:us-east-2:000000000000:key/a1cdb769-8d7e-42e4-883c-6df10b2bd062"
+      }
+    ],
+    "created_volume_ids": [
+      "vol-03a941c0eb40629b1",
+      "vol-0428ee8b9cd7f9ad8"
+    ],
+    "volume_ids_gone": [],
+    "security_groups_before_delete": [
+      "sg-029764b9fda7251b4"
+    ],
+    "remove_role_from_profile": null,
+    "delete_profile": null,
+    "detach_ssm_policy": null,
+    "delete_ssm_role": null,
+    "post_cleanup_describe": {
+      "active_instances": [
+        {
+          "InstanceId": "i-0df113435d391994a",
+          "ImageId": "ami-064e9f551eeaee19a",
+          "InstanceType": "c5.metal",
+          "LaunchTime": "2026-12-13T12:54:16+00:00",
+          "InstanceLifecycle": "spot",
+          "State": {
+            "Code": 32,
+            "Name": "shutting-down"
+          },
+          "Placement": {
+            "AvailabilityZoneId": "use2-az1",
+            "GroupName": "",
+            "Tenancy": "default",
+            "AvailabilityZone": "us-east-2a"
+          },
+          "BlockDeviceMappings": [
+            {
+              "DeviceName": "/dev/sda1",
+              "Ebs": {
+                "AttachTime": "2026-12-13T12:54:17+00:00",
+                "DeleteOnTermination": true,
+                "Status": "attached",
+                "VolumeId": "vol-03a941c0eb40629b1",
+                "EbsCardIndex": 0
+              }
+            },
+            {
+              "DeviceName": "/dev/sdf",
+              "Ebs": {
+                "AttachTime": "2026-12-13T12:54:16.471000+00:00",
+                "DeleteOnTermination": true,
+                "Status": "attached",
+                "VolumeId": "vol-0428ee8b9cd7f9ad8",
+                "EbsCardIndex": 0
+              }
+            }
+          ],
+          "SpotInstanceRequestId": "sir-izpg3dnj",
+          "Tags": [
+            {
+              "Key": "Owner",
+              "Value": "claude"
+            },
+            {
+              "Key": "Run",
+              "Value": "upgrade-167"
+            },
+            {
+              "Key": "Purpose",
+              "Value": "pp-test"
+            }
+          ]
+        }
+      ],
+      "all_tagged_instance_records": [
+        {
+          "InstanceId": "i-0df113435d391994a",
+          "ImageId": "ami-064e9f551eeaee19a",
+          "InstanceType": "c5.metal",
+          "LaunchTime": "2026-12-13T12:54:16+00:00",
+          "InstanceLifecycle": "spot",
+          "State": {
+            "Code": 32,
+            "Name": "shutting-down"
+          },
+          "Placement": {
+            "AvailabilityZoneId": "use2-az1",
+            "GroupName": "",
+            "Tenancy": "default",
+            "AvailabilityZone": "us-east-2a"
+          },
+          "BlockDeviceMappings": [
+            {
+              "DeviceName": "/dev/sda1",
+              "Ebs": {
+                "AttachTime": "2026-12-13T12:54:17+00:00",
+                "DeleteOnTermination": true,
+                "Status": "attached",
+                "VolumeId": "vol-03a941c0eb40629b1",
+                "EbsCardIndex": 0
+              }
+            },
+            {
+              "DeviceName": "/dev/sdf",
+              "Ebs": {
+                "AttachTime": "2026-12-13T12:54:16.471000+00:00",
+                "DeleteOnTermination": true,
+                "Status": "attached",
+                "VolumeId": "vol-0428ee8b9cd7f9ad8",
+                "EbsCardIndex": 0
+              }
+            }
+          ],
+          "SpotInstanceRequestId": "sir-izpg3dnj",
+          "Tags": [
+            {
+              "Key": "Owner",
+              "Value": "claude"
+            },
+            {
+              "Key": "Run",
+              "Value": "upgrade-167"
+            },
+            {
+              "Key": "Purpose",
+              "Value": "pp-test"
+            }
+          ]
+        }
+      ],
+      "volumes": [
+        {
+          "AvailabilityZoneId": "use2-az1",
+          "Iops": 3000,
+          "Tags": [
+            {
+              "Key": "Run",
+              "Value": "upgrade-167"
+            },
+            {
+              "Key": "Purpose",
+              "Value": "pp-test"
+            },
+            {
+              "Key": "Owner",
+              "Value": "claude"
+            }
+          ],
+          "VolumeType": "gp3",
+          "MultiAttachEnabled": false,
+          "Throughput": 125,
+          "Operator": {
+            "Managed": false,
+            "HiddenByDefault": false
+          },
+          "VolumeId": "vol-03a941c0eb40629b1",
+          "Size": 48,
+          "SnapshotId": "snap-097c1d25ddb8e9ca7",
+          "AvailabilityZone": "us-east-2a",
+          "State": "in-use",
+          "CreateTime": "2026-12-13T12:54:17.717000+00:00",
+          "Attachments": [
+            {
+              "DeleteOnTermination": true,
+              "EbsCardIndex": 0,
+              "VolumeId": "vol-03a941c0eb40629b1",
+              "InstanceId": "i-0df113435d391994a",
+              "Device": "/dev/sda1",
+              "State": "attached",
+              "AttachTime": "2026-12-13T12:54:17+00:00"
+            }
+          ],
+          "Encrypted": true,
+          "KmsKeyId": "arn:aws:kms:us-east-2:000000000000:key/a1cdb769-8d7e-42e4-883c-6df10b2bd062"
+        },
+        {
+          "AvailabilityZoneId": "use2-az1",
+          "Iops": 3000,
+          "Tags": [
+            {
+              "Key": "Owner",
+              "Value": "claude"
+            },
+            {
+              "Key": "Run",
+              "Value": "upgrade-167"
+            },
+            {
+              "Key": "Purpose",
+              "Value": "pp-test"
+            }
+          ],
+          "VolumeType": "gp3",
+          "MultiAttachEnabled": false,
+          "Throughput": 125,
+          "Operator": {
+            "Managed": false,
+            "HiddenByDefault": false
+          },
+          "VolumeId": "vol-0428ee8b9cd7f9ad8",
+          "Size": 96,
+          "SnapshotId": "",
+          "AvailabilityZone": "us-east-2a",
+          "State": "in-use",
+          "CreateTime": "2026-12-13T12:54:16.538000+00:00",
+          "Attachments": [
+            {
+              "DeleteOnTermination": true,
+              "EbsCardIndex": 0,
+              "VolumeId": "vol-0428ee8b9cd7f9ad8",
+              "InstanceId": "i-0df113435d391994a",
+              "Device": "/dev/sdf",
+              "State": "attached",
+              "AttachTime": "2026-12-13T12:54:16+00:00"
+            }
+          ],
+          "Encrypted": true,
+          "KmsKeyId": "arn:aws:kms:us-east-2:000000000000:key/a1cdb769-8d7e-42e4-883c-6df10b2bd062"
+        }
+      ],
+      "security_groups": [
+        {
+          "GroupId": "sg-029764b9fda7251b4",
+          "IpPermissionsEgress": [
+            {
+              "IpProtocol": "-1",
+              "UserIdGroupPairs": [],
+              "IpRanges": [
+                {
+                  "CidrIp": "0.0.0.0/0"
+                }
+              ],
+              "Ipv6Ranges": [],
+              "PrefixListIds": []
+            }
+          ],
+          "Tags": [
+            {
+              "Key": "Run",
+              "Value": "upgrade-167"
+            },
+            {
+              "Key": "Purpose",
+              "Value": "pp-test"
+            },
+            {
+              "Key": "Owner",
+              "Value": "claude"
+            }
+          ],
+          "VpcId": "vpc-09785e9a43dc260fe",
+          "SecurityGroupArn": "arn:aws:ec2:us-east-2:000000000000:security-group/sg-029764b9fda7251b4",
+          "OwnerId": "000000000000",
+          "GroupName": "pp-test-upgrade-167",
+          "Description": "SSM-only ingress-free disposable metal test",
+          "IpPermissions": []
+        }
+      ],
+      "key_pairs": [],
+      "network_interfaces": [
+        {
+          "Association": {
+            "IpOwnerId": "amazon",
+            "PublicDnsName": "redacted",
+            "PublicIp": "203.0.113.1"
+          },
+          "Attachment": {
+            "AttachTime": "2026-12-13T12:54:16+00:00",
+            "AttachmentId": "eni-attach-0471b63cc735e2774",
+            "DeleteOnTermination": true,
+            "DeviceIndex": 0,
+            "NetworkCardIndex": 0,
+            "InstanceId": "i-0df113435d391994a",
+            "InstanceOwnerId": "000000000000",
+            "Status": "attached"
+          },
+          "AvailabilityZone": "us-east-2a",
+          "Description": "",
+          "Groups": [
+            {
+              "GroupId": "sg-029764b9fda7251b4",
+              "GroupName": "pp-test-upgrade-167"
+            }
+          ],
+          "InterfaceType": "interface",
+          "Ipv6Addresses": [],
+          "MacAddress": "02:ff:e7:4b:99:37",
+          "NetworkInterfaceId": "eni-0e5eec5a02b238cd4",
+          "OwnerId": "000000000000",
+          "PrivateDnsName": "ip-172-31-13-37.us-east-2.compute.internal",
+          "PublicDnsName": "redacted",
+          "PublicIpDnsNameOptions": {
+            "DnsHostnameType": "public-ipv4-dns-name",
+            "PublicIpv4DnsName": "redacted"
+          },
+          "PrivateIpAddress": "172.31.13.37",
+          "PrivateIpAddresses": [
+            {
+              "Association": {
+                "IpOwnerId": "amazon",
+                "PublicDnsName": "redacted",
+                "PublicIp": "203.0.113.1"
+              },
+              "Primary": true,
+              "PrivateDnsName": "ip-172-31-13-37.us-east-2.compute.internal",
+              "PrivateIpAddress": "172.31.13.37"
+            }
+          ],
+          "RequesterManaged": false,
+          "SourceDestCheck": true,
+          "Status": "in-use",
+          "SubnetId": "subnet-04b47a1afbde1511d",
+          "TagSet": [
+            {
+              "Key": "Purpose",
+              "Value": "pp-test"
+            },
+            {
+              "Key": "Run",
+              "Value": "upgrade-167"
+            },
+            {
+              "Key": "Owner",
+              "Value": "claude"
+            }
+          ],
+          "VpcId": "vpc-09785e9a43dc260fe",
+          "Operator": {
+            "Managed": false,
+            "HiddenByDefault": false
+          },
+          "AvailabilityZoneId": "use2-az1"
+        }
+      ],
+      "active_spot_requests": []
+    },
+    "profile_gone": true,
+    "role_gone": true,
+    "finished_at": "2026-12-13T13:22:28.685916+00:00",
+    "verified": false
+  }
+}

@@ -1,0 +1,7 @@
+{
+  "installer": "/home/pp-bench-build/upgrade-167/source/install/install.sh",
+  "artifacts": "/srv/paperplanes-candidate",
+  "release": "v0.1.0",
+  "installer_sha256": "1362893929a13580248996ffb0c811fe333422709d994f1ec82d56581b12836a",
+  "checksums_sha256": "03cefa17d2d4f8f61e1117bcaef2a4e7313889670cf166a6c9bd52c9b2550668"
+}
