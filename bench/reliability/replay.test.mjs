@@ -28,7 +28,8 @@ const lease = { run_id: uuid(3), runtime_version: runtime.version, started_unix_
 const pilot = { version: 'v2.3.4', commit: 'b'.repeat(40), binary_sha256: sha('e'), artifact_sha256: sha('f') };
 const metadata = { runtime, pilot, evidence: { soak: 'https://example.test/soak', lease: 'https://example.test/lease' } };
 
-function fixture({ upgrading = true, reattaching = upgrading, compatiblePredecessor = upgrading, duration: soakDuration = duration } = {}) {
+function fixture({ upgrading = true, reattaching = upgrading, compatiblePredecessor = upgrading,
+  stagedBaseline = false, duration: soakDuration = duration } = {}) {
   let next = 100;
   const bootChanges = [[0, uuid(5)]];
   const serviceNames = ['paperplanes-server', 'paperplanes-node', 'pilot'];
@@ -41,12 +42,17 @@ function fixture({ upgrading = true, reattaching = upgrading, compatiblePredeces
   const active = [];
   const runtimeServices = serviceNames.filter((name) => name !== 'pilot');
   const compatibility = { guest_protocol: '1', kernel_sha256: sha('c'), firecracker_version: 'v1.0.0' };
-  const runtimeReleases = { versions: ['v1.2.2', runtime.version], candidate: {
+  const previous = { version: 'v1.2.2', commit: 'b'.repeat(40), binary_sha256: sha('a'),
+    ...(compatiblePredecessor ? { node_protocol: 'v2-reattach-7', state_schema: 3, compatibility } : { node_protocol: 'v2' }) };
+  const publishedAt = '2026-12-12T12:00:00Z';
+  const runtimeReleases = { releases: [
+    { version: previous.version, draft: stagedBaseline, published_at: stagedBaseline ? null : publishedAt },
+    { version: runtime.version, draft: true, published_at: null },
+  ], candidate: {
     version: runtime.version, commit: runtime.commit, binary_sha256: runtime.binary_sha256,
     node_protocol: reattaching ? 'v2-reattach-7' : 'v2',
     ...(reattaching && { state_schema: 3, compatibility }),
-  }, predecessors: reattaching ? [{ version: 'v1.2.2', commit: 'b'.repeat(40), binary_sha256: sha('a'),
-    ...(compatiblePredecessor ? { node_protocol: 'v2-reattach-7', state_schema: 3, compatibility } : { node_protocol: 'v2' }) }] : [] };
+  }, predecessors: reattaching && !stagedBaseline ? [previous] : [], ...(stagedBaseline && { staged_baseline: previous }) };
   const runtimeBuild = (candidate) => ({
     version: candidate ? runtime.version : 'v1.2.2',
     services: Object.fromEntries(runtimeServices.map((name, index) => [name, {
@@ -88,6 +94,7 @@ function fixture({ upgrading = true, reattaching = upgrading, compatiblePredeces
   const warm_sample_id = snapshot(-1);
   const firstBuild = runtimeBuild(!upgrading);
   mark(0, { operation: 'soak', outcome: 'start', run_id: run, time_ms: epoch, warm_sample_id,
+    runtime_requested_elapsed_ms: -2, runtime_observed_elapsed_ms: -1,
     runtime_sha256: firstBuild.services['paperplanes-server'].binary_sha256, runtime_build: firstBuild,
     host_helper_sha256: sha('d'), pilot_sha256: pilot.binary_sha256, pilot_build: pilot });
   mark(100, { operation: 'clone-init', outcome: 'ok' });
@@ -134,7 +141,7 @@ function fixture({ upgrading = true, reattaching = upgrading, compatiblePredeces
     const agent = active.find((vm) => vm.role === 'agent');
     mark(t, { operation: 'fault', outcome: 'start', name, fault: index });
     mark(t + 100, { operation: 'fault', outcome: 'inject', name, fault: index, before_sample_id, cohort,
-      fleet: spec.losesFleet || preserving ? active.map((vm) => vm.id) : undefined,
+      fleet: spec.losesFleet || preserving || name === 'upgrade' ? active.map((vm) => vm.id) : undefined,
       ids: name === 'kill-vmm' ? [active[0].id] : undefined });
     if (spec.service) {
       const pid = pids[spec.service].at(-1)[1];
@@ -197,6 +204,11 @@ function fixture({ upgrading = true, reattaching = upgrading, compatiblePredeces
     if (name === 'upgrade') {
       commitAt = t + 11_000;
       mark(commitAt, { operation: 'fault', outcome: 'runtime-build', name, fault: index, runtime_build: runtimeBuild(true) });
+      for (const vm of active) {
+        for (const [when, outcome] of [[t + 49, 'node-probe-before'], [commitAt + 5, 'node-probe-after']]) {
+          mark(when, { operation: 'fault', outcome, name, fault: index, id: vm.id, boot_id: vm.id, status: 200, exit_code: 0 });
+        }
+      }
     }
     for (const offset of [12_000, 13_000, 14_000]) probe(t + offset);
     if (spec.preserve) for (const vm of active.filter((vm) => vm.role !== 'ci')) exec(vm, t + 15_000);
@@ -226,6 +238,7 @@ function fixture({ upgrading = true, reattaching = upgrading, compatiblePredeces
   for (let at = 0; at < soakDuration; at += 25_000) if (!snapshots.has(at)) snapshot(at);
   const final_sample_id = snapshot(soakDuration + 5000);
   mark(soakDuration + 6000, { operation: 'soak', outcome: 'finish', run_id: run, measured_ms: soakDuration, final_sample_id,
+    runtime_requested_elapsed_ms: soakDuration + 5002, runtime_observed_elapsed_ms: soakDuration + 6000,
     runtime_build: runtimeBuild(true),
     pilot_sha256: pilot.binary_sha256, pilot_version: pilot.version,
     run_failed: false, run_incomplete: false, terminal: false });
@@ -255,7 +268,9 @@ function fixture({ upgrading = true, reattaching = upgrading, compatiblePredeces
     harness: { revision: 'a'.repeat(40), provenance: 'clean' }, clone_hook_evidence: { verified: true },
     density: { tier: 'agent', knee: { last_pass: 8 }, host: { kernel: 'sha256:' + sha('1'), mount: 'sha256:' + sha('2') } },
     runtime_releases: runtimeReleases,
-    options: { release: true, seconds: soakDuration / 1000, fraction: 0.75 }, fault_plan: plan,
+    options: { release: true, seconds: soakDuration / 1000, fraction: 0.75,
+      ...(stagedBaseline && { 'staged-runtime-baseline': `${previous.version}@${previous.commit}:${previous.binary_sha256}` }) },
+    fault_plan: plan,
   } };
 }
 
@@ -330,6 +345,52 @@ test('an observation completing after the measured window can reveal a gap insid
   const replayed = replaySoak(copy);
   assert.equal(replayed.runtime.covered, false);
   assert.deepEqual(replayed.runtime.gaps.at(-1), [at, duration]);
+});
+
+test('real identity observations close the finish edge across a 45-second gap', () => {
+  const copy = structuredClone(bundle);
+  const prior = copy.host.find((row) => row.elapsed_ms === duration - 25_000);
+  prior.elapsed_ms = duration - 34_000;
+  prior.observed_elapsed_ms = prior.elapsed_ms + 1;
+  const final = copy.host.at(-1);
+  final.elapsed_ms = duration + 10_999;
+  final.observed_elapsed_ms = duration + 11_000;
+  const finish = copy.events.find((row) => row.operation === 'soak' && row.outcome === 'finish');
+  Object.assign(finish, { elapsed_ms: duration + 14_000, observed_elapsed_ms: duration + 14_001,
+    runtime_requested_elapsed_ms: duration + 12_000, runtime_observed_elapsed_ms: duration + 13_000 });
+  const replayed = replaySoak(copy);
+  assert.equal(replayed.runtime.covered, false);
+  assert.deepEqual(replayed.runtime.gaps.at(-1), [prior.elapsed_ms, duration]);
+});
+
+test('successor identity coverage begins at the request, so a 64-second first gap is visible', () => {
+  const copy = structuredClone(bundle);
+  const observed = copy.events.find((row) => row.name === 'upgrade' && row.outcome === 'runtime-build');
+  observed.observed_elapsed_ms = observed.elapsed_ms + 29_500;
+  const resumed = observed.elapsed_ms + 64_000;
+  for (const sample of copy.host.filter((row) => row.elapsed_ms > observed.observed_elapsed_ms && row.elapsed_ms < resumed - 1)) {
+    for (const name of ['paperplanes-node', 'paperplanes-server']) sample.services[name] = { ready: false };
+  }
+  const sample = copy.host.find((row) => row.elapsed_ms === resumed);
+  assert.ok(sample);
+  sample.elapsed_ms = resumed - 1;
+  sample.observed_elapsed_ms = resumed;
+  const replayed = replaySoak(copy);
+  assert.equal(replayed.runtime.covered, false);
+  assert.deepEqual(replayed.runtime.gaps[0], [observed.observed_elapsed_ms, resumed]);
+});
+
+test('a 45-second upgrade exec gap fails even with preserved boots and sentinel heartbeats', () => {
+  const copy = structuredClone(bundle);
+  const dispatch = copy.events.find((row) => row.name === 'upgrade' && row.outcome === 'inject');
+  const before = copy.events.find((row) => row.name === 'upgrade' && row.outcome === 'node-probe-before');
+  assert.equal(before.elapsed_ms + before.duration_ms, dispatch.elapsed_ms - 50);
+  const after = copy.events.find((row) => row.name === 'upgrade' && row.outcome === 'node-probe-after' && row.id === before.id);
+  after.elapsed_ms = dispatch.elapsed_ms + 45_000;
+  after.observed_elapsed_ms = after.elapsed_ms + after.duration_ms;
+  const fault = replaySoak(copy).faults.find(({ name }) => name === 'upgrade');
+  assert.equal(fault.status, 'fail');
+  assert.equal(fault.checks.find(({ name }) => name === nodeContinuityCheck)?.passed, false);
 });
 
 test('a sandbox acknowledged after the cohort sample must be included before fault dispatch', () => {
@@ -602,13 +663,34 @@ test('accepted reports label release metadata that the soak cannot verify', asyn
     ['Pilot release archive SHA-256 (declared)', declared.pilot.artifact_sha256],
     ['Installed runtime SHA-256', positive.runtime.tested.binary_sha256],
     ['Runtime release binary SHA-256', positive.runtime.tested.binary_sha256],
-    ['Upgrade source version', positive.runtime.baseline.version],
+    ['Upgrade source', `published release ${positive.runtime.baseline.version}`],
+    ['Upgrade source commit', positive.runtime.baseline.commit],
     ['Upgrade source binary SHA-256', positive.runtime.baseline.binary_sha256],
     ['Installed Pilot SHA-256', positive.start.pilot_sha256],
   ]) {
     const row = `| ${field} | ${value} |`;
     assert.ok(rows.includes(row), row);
   }
+});
+
+test('the accepted report identifies a verified staged upgrade source and its exact artifact', async (t) => {
+  const pub = publisher(t);
+  const staged = fixture({ stagedBaseline: true });
+  const replayed = replaySoak(staged);
+  assert.equal(replayed.gate.status, 'pass');
+  assert.equal(replayed.runtime.stagedBaseline, true);
+  const genuine = { ...claims(replayed, staged), raw_evidence: await pub.writeBundle(staged) };
+  const { output, status, stderr } = pub.render(genuine, 'staged-upgrade');
+  assert.equal(status, 0, stderr);
+  assert.match(output, /Release evidence \*\*accepted\*\*/);
+  const rows = output.split('\n');
+  const { baseline } = replayed.runtime;
+  assert.ok(rows.includes(`| Upgrade source | staged draft ${baseline.version} (no published compatible predecessor) |`));
+  assert.ok(rows.includes(`| Upgrade source commit | ${baseline.commit} |`));
+  assert.ok(rows.includes(`| Upgrade source binary SHA-256 | ${baseline.binary_sha256} |`));
+  staged.manifest.options['staged-runtime-baseline'] = `${baseline.version}@${baseline.commit}:${sha('9')}`;
+  const invalid = { ...genuine, raw_evidence: await pub.writeBundle(staged) };
+  assert.match(pub.render(invalid, 'staged-upgrade-with-wrong-digest').output, /Release evidence \*\*pending\*\*/);
 });
 
 test('verified paired reports satisfy the exact runtime and Pilot release workflow lines', async (t) => {

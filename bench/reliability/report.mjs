@@ -322,7 +322,10 @@ const fields = {
     ['Installed runtime SHA-256' + (accepted ? '' : ' (reported)'), text(runtimeHash)],
     ['Runtime release binary SHA-256' + (accepted ? '' : ' (declared)'), text(metadata.runtime?.artifact_sha256)],
     ...(accepted && replayed.runtime.successorAt ? [
-      ['Upgrade source version', text(replayed.runtime.baseline.version)],
+      ['Upgrade source', replayed.runtime.stagedBaseline ?
+        'staged draft ' + text(replayed.runtime.baseline.version) + ' (no published compatible predecessor)' :
+        'published release ' + text(replayed.runtime.baseline.version)],
+      ['Upgrade source commit', text(replayed.runtime.baseline.commit)],
       ['Upgrade source binary SHA-256', text(replayed.runtime.baseline.binary_sha256)],
       ['Measured duration on the successor', hours(replayed.runtime.measuredMs)],
     ] : []),

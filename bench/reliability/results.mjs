@@ -336,7 +336,7 @@ export function requiredFaultChecks(name, preservesNode = false) {
     ...(spec.service ? ['service process replaced'] : []),
     ...(spec.hook && ['runner-loss', 'spot-notice'].includes(name) ? ['injector restored the faulted path'] : []),
     ...(spec.losesFleet ? ['pre-fault sandbox VMMs gone', 'warm pool repopulated'] : []),
-    ...(nodeRestartFault(name) && preservesNode ? [nodeContinuityCheck] : []),
+    ...(name === 'upgrade' || (nodeRestartFault(name) && preservesNode) ? [nodeContinuityCheck] : []),
     ...(spec.preserve ? ['surviving sentinels preserved'] : []),
     ...(spec.held ? ['existing guest work served throughout the held fault'] : []),
     ...(spec.storage ? ['storage impairment confirmed', 'create behavior during confirmed storage fault',

@@ -9,6 +9,8 @@ const positiveInteger = (value) => Number.isSafeInteger(value) && value > 0;
 const identityIntervalMs = 35_000;
 const observationWindow = ({ elapsed_ms: from, observed_elapsed_ms: to }) =>
   Number.isFinite(from) && Number.isFinite(to) && from <= to ? [from, to] : undefined;
+const boundaryWindow = (event) => observationWindow({ elapsed_ms: event.runtime_requested_elapsed_ms,
+  observed_elapsed_ms: event.runtime_observed_elapsed_ms });
 
 export const defaultCommandGapMs = 30_000;
 export const preservesNode = (identity) => /^v2-reattach-[0-9A-Za-z.-]+$/.test(identity?.node_protocol ?? '');
@@ -39,6 +41,10 @@ export function runtimePhases(start, finish, scheduled, host, releases, outages)
   const baseline = runtimeIdentity(start.runtime_build);
   const final = runtimeIdentity(finish.runtime_build);
   if (!baseline || !final || !releaseVersion.test(baseline.version) || !releaseVersion.test(final.version)) return;
+  let opening = boundaryWindow(start);
+  const finishWindow = boundaryWindow(finish);
+  if (!opening || opening[1] > 0 || -opening[0] > identityIntervalMs || !finishWindow ||
+      finishWindow[0] < finish.measured_ms || finishWindow[1] > finish.elapsed_ms) return;
 
   const upgrades = scheduled.filter(({ name }) => name === 'upgrade');
   let tested = baseline;
@@ -60,12 +66,13 @@ export function runtimePhases(start, finish, scheduled, host, releases, outages)
         proof.after_sha256 !== tested.binary_sha256 || proof.after_version !== tested.version ||
         tested.binary_sha256 === baseline.binary_sha256 || tested.node_protocol !== baseline.node_protocol) return;
     successorAt = window[1];
+    opening = window;
     transition = [upgrade.inject.elapsed_ms, successorAt];
   }
   if (!releases || !matchesBuild(tested, releases.candidate) || !isDeepStrictEqual(final, tested)) return;
 
-  const observations = [[successorAt, successorAt], [finish.measured_ms, finish.measured_ms]];
-  let timely = true;
+  const observations = [{ window: opening, complete: true }, { window: finishWindow, complete: true }];
+  let timely = finishWindow[1] - finishWindow[0] <= identityIntervalMs;
   for (const sample of host) {
     if (!Number.isFinite(sample.elapsed_ms) || sample.elapsed_ms < 0) continue;
     if (transition && sample.elapsed_ms <= transition[1] && sample.observed_elapsed_ms >= transition[0]) continue;
@@ -77,19 +84,22 @@ export function runtimePhases(start, finish, scheduled, host, releases, outages)
       if (service?.file_id || service?.ready) return;
       complete = false;
     }
-    if (identity !== tested || sample.elapsed_ms >= finish.measured_ms) continue;
+    if (identity !== tested) continue;
     const window = observationWindow(sample);
     if (!window || window[1] > finish.elapsed_ms) return;
     const slow = window[1] - window[0] > identityIntervalMs;
-    if (slow) timely = false;
-    if (complete || slow) observations.push(window);
+    if (slow && window[0] < finish.measured_ms) timely = false;
+    if (complete || slow) observations.push({ window, complete });
   }
-  observations.sort(([a], [b]) => a - b);
+  observations.sort((a, b) => a.window[0] - b.window[0] || a.window[1] - b.window[1]);
+  const close = observations.findIndex(({ window, complete }) => complete && window[1] >= finish.measured_ms);
   const gaps = [];
-  for (const [index, [, completed]] of observations.slice(1).entries()) {
-    const [from] = observations[index];
-    if (completed - from <= identityIntervalMs) continue;
+  for (const [index, { window: [, completed] }] of observations.slice(1, close + 1).entries()) {
+    const [requested] = observations[index].window;
+    const from = Math.max(requested, successorAt);
+    if (completed - requested <= identityIntervalMs) continue;
     const to = Math.min(completed, finish.measured_ms);
+    if (to <= from) continue;
     const previous = gaps.at(-1);
     if (previous && from <= previous[1]) previous[1] = Math.max(previous[1], to);
     else gaps.push([from, to]);
@@ -97,7 +107,9 @@ export function runtimePhases(start, finish, scheduled, host, releases, outages)
   const measuredMs = finish.measured_ms - successorAt - gaps.reduce((total, [from, to]) => total + to - from, 0);
   const covered = timely && gaps.every(([from, to]) => outages.some(([start, end]) =>
     from >= start - identityIntervalMs && to <= end + identityIntervalMs));
-  return { baseline, tested: { ...tested, commit: releases.candidate.commit }, successorAt, measuredMs, gaps, covered };
+  return { baseline: { ...baseline, commit: successorAt ? releases.predecessor.commit : releases.candidate.commit },
+    stagedBaseline: releases.stagedBaseline === true,
+    tested: { ...tested, commit: releases.candidate.commit }, successorAt, measuredMs, gaps, covered };
 }
 
 export function measuredRuntimeAttempt(event, runtime) {

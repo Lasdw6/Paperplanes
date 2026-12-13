@@ -290,11 +290,13 @@ function replayFault(current, context) {
   }
   const losses = committed && preFaultLosses(committed, [...faultEvents, ...survival.filter((row) =>
     row.observed_elapsed_ms >= elapsed_start_ms && row.observed_elapsed_ms < elapsed_end_ms)]);
-  if (preserving) {
-    const evidence = nodeContinuity({ fleet: inject.fleet, before, after: first, samples, probes: rows,
-      dispatch: elapsed_start_ms, ready: fault.generation.observed_elapsed_ms, end: elapsed_end_ms, limit: commandGapMs,
+  if (preserving || name === 'upgrade') {
+    const ready = preserving ? fault.generation.observed_elapsed_ms : only(rows, (row) => row.outcome === 'runtime-build')?.observed_elapsed_ms;
+    const evidence = Number.isFinite(ready) && ready >= elapsed_start_ms && nodeContinuity({ fleet: [...committed], before,
+      after: first, samples, probes: rows, dispatch: elapsed_start_ms, ready, end: elapsed_end_ms, limit: commandGapMs,
       losses });
-    check(nodeContinuityCheck, evidence, Boolean(evidence));
+    check(nodeContinuityCheck, evidence, Boolean(evidence) && (preserving || evidence.every(({ id, boot_id }) =>
+      injected.guest_boot_ids_before?.[id] === boot_id)));
   }
   if (name === 'crash-host') check('offline disk integrity before node cleanup', cohort.map(({ id, sha256 }) => ({ id, sha256 })));
   if (name === 'sqlite-fsync' || name === 'crash-host') {
@@ -409,7 +411,7 @@ export function replaySoak({ manifest, events, host }) {
     events, samples: host, byId, known, machines, survival, deletes, networks, duration, runId: manifest.run_id,
     commandGapMs: manifest.options?.['max-command-gap-ms'] ?? defaultCommandGapMs,
   }));
-  const releases = releasePredecessor(manifest.runtime_releases);
+  const releases = releasePredecessor(manifest.runtime_releases, manifest.options?.['staged-runtime-baseline']);
   const outages = faults.filter(({ status, name }) => status === 'pass' && serviceOutageFaults.has(name))
     .map((fault) => [fault.elapsed_start_ms, fault.sli_end_elapsed_ms]);
   const runtime = runtimePhases(start, finish, scheduled, host, releases, outages);

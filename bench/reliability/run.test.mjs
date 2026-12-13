@@ -150,7 +150,8 @@ test('fixture selects a dispatched CI victim and only waits for removed IDs', ()
 
 async function runFaultScenario(t, name, admissionLimit,
   { probeInterruption, retirement, replayRetiredProbe, lockedConfirmation, restartHook,
-    seconds = 1800, faultAt = 15, postRecoveryLoss, preexistingPid, collateralDeath, failPause, reattachNode } = {}) {
+    seconds = 1800, faultAt = 15, postRecoveryLoss, preexistingPid, collateralDeath, failPause, reattachNode,
+    naturalFinish = false } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'paperplanes-probes-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const out = join(dir, 'soak');
@@ -537,14 +538,14 @@ else if (action === 'fault') {
   const closed = once(run, 'close');
   const reportFile = join(out, 'report.json');
   const slow = ['fleet-loss', 'reboot-gap', 'during-audit'].includes(retirement) || probeInterruption === 'create-delete';
-  const until = Date.now() + (slow ? 110_000 : 70_000);
-  const finished = name ? () => JSON.parse(readOptional(reportFile) ?? '{}').faults?.length
+  const until = Date.now() + (naturalFinish ? (seconds + 20) * 1000 : slow ? 110_000 : 70_000);
+  const finished = naturalFinish ? () => false : name ? () => JSON.parse(readOptional(reportFile) ?? '{}').faults?.length
     : retirement === 'slow-missing' ? () => readRows(hostFile).some((sample) => sample.slow_missing)
     : () => readRows(eventsFile).some((e) => e.operation === 'delete' && e.id === workloadId && e.status === 404);
   while (run.exitCode === null && Date.now() < until && !finished()) {
     await sleep(100);
   }
-  run.kill('SIGTERM');
+  if (run.exitCode === null) run.kill('SIGTERM');
   const [code] = await closed;
   const report = JSON.parse(readFileSync(reportFile, 'utf8'));
   assert.equal(code, 0, stderr || JSON.stringify({ error: report.error, cleanup: report.cleanup_error, archive: report.archive_error }));
@@ -797,15 +798,28 @@ test('reattaching node restart witnesses every guest and restores parked state',
 });
 
 test('a live upgrade resumes workload sessions before scoring their real heartbeats', { ...fixtureOptions, timeout: 120_000 }, async (t) => {
-  const { report, events } = await runFaultScenario(t, 'upgrade', 4, { reattachNode: true });
+  const { report, events, samples } = await runFaultScenario(t, 'upgrade', 4, { reattachNode: true, seconds: 80, naturalFinish: true });
   const [fault] = report.faults;
   assert.equal(fault.status, 'pass', JSON.stringify(fault.checks.filter(({ passed }) => !passed)));
   const inject = events.find((row) => row.operation === 'fault' && row.outcome === 'inject');
   const verified = events.find((row) => row.operation === 'fault' && row.outcome === 'runtime-build');
+  const continuity = fault.checks.find(({ name }) => name === nodeContinuityCheck);
+  assert.equal(continuity.passed, true);
+  assert.deepEqual(new Set(continuity.evidence.map(({ id }) => id)), new Set(inject.fleet));
+  for (const id of inject.fleet) {
+    const [before, after] = events.filter((row) => row.operation === 'fault' && row.id === id && row.outcome.startsWith('node-probe-'));
+    assert.ok(before.observed_elapsed_ms <= inject.elapsed_ms);
+    assert.ok(after.elapsed_ms >= verified.observed_elapsed_ms);
+    assert.equal(before.boot_id, after.boot_id);
+  }
   for (const vm of inject.cohort.filter(({ role }) => ['agent', 'parked'].includes(role))) {
     assert.ok(events.some((row) => row.id === vm.id && row.phase === 'heartbeat' && row.outcome === 'ok' &&
       row.elapsed_ms > verified.observed_elapsed_ms && row.observed_elapsed_ms < fault.elapsed_end_ms), vm.role);
   }
+  const finish = events.find((row) => row.operation === 'soak' && row.outcome === 'finish');
+  assert.equal(finish.measured_ms, 80_000);
+  assert.ok(samples.some((row) => row.elapsed_ms >= finish.measured_ms &&
+    row.observed_elapsed_ms <= finish.runtime_requested_elapsed_ms), 'identity coverage closes before the final cleanup');
 });
 
 test('round-8 runner regressions', { ...fixtureOptions, concurrency: 2, timeout: 120_000 }, async (t) => {

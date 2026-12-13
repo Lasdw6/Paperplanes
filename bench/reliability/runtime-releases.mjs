@@ -8,6 +8,8 @@ import { isDeepStrictEqual, promisify } from 'node:util';
 const execute = promisify(execFile);
 const repo = 'Lasdw6/Paperplanes';
 export const runtimeVersionPattern = /^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$/;
+export const stagedBaselinePattern = /^(v[0-9A-Za-z.-]{1,64})@([0-9a-f]{40}):([0-9a-f]{64})$/;
+export const publishedAtPattern = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/;
 const sha256 = /^[0-9a-f]{64}$/;
 const nodeProtocol = /^[0-9A-Za-z.-]{1,64}$/;
 const reattach = (build) => /^v2-reattach-[0-9A-Za-z.-]+$/.test(build.node_protocol);
@@ -33,10 +35,15 @@ function compareVersion(a, b) {
   return left.length - right.length;
 }
 
-function priorVersions(versions, version) {
-  if (!Array.isArray(versions) || !versions.includes(version) || new Set(versions).size !== versions.length ||
-      versions.some((tag) => typeof tag !== 'string' || !runtimeVersionPattern.test(tag))) return;
-  return versions.filter((tag) => compareVersion(tag, version) < 0).sort((a, b) => compareVersion(b, a));
+function publishedPredecessors(releases, version) {
+  if (!Array.isArray(releases) || !releases.every((row) => row && typeof row.version === 'string' &&
+      runtimeVersionPattern.test(row.version) && typeof row.draft === 'boolean' &&
+      (row.published_at === null ||
+        typeof row.published_at === 'string' && publishedAtPattern.test(row.published_at)))) return;
+  const versions = new Set(releases.map((row) => row.version));
+  if (versions.size !== releases.length || !versions.has(version)) return;
+  return releases.filter((row) => !row.draft && row.published_at && compareVersion(row.version, version) < 0)
+    .map((row) => row.version).sort((a, b) => compareVersion(b, a));
 }
 
 function validBuild(build) {
@@ -54,21 +61,35 @@ function compatible(candidate, previous) {
     candidate.state_schema === previous.state_schema && isDeepStrictEqual(candidate.compatibility, previous.compatibility);
 }
 
-export function releasePredecessor(catalog) {
-  const { versions, candidate, predecessors } = catalog ?? {};
+function stagedBaselinePin(value) {
+  const [, version, commit, binary_sha256] = stagedBaselinePattern.exec(value ?? '') ?? [];
+  if (version && runtimeVersionPattern.test(version)) return { version, commit, binary_sha256 };
+}
+
+const stagedDraft = (releases, version) => releases.some((row) => row.version === version && row.draft && row.published_at === null);
+
+export function releasePredecessor(catalog, stagedPin) {
+  const { releases, candidate, predecessors, staged_baseline } = catalog ?? {};
   if (!validBuild(candidate) || !Array.isArray(predecessors)) return;
-  const prior = priorVersions(versions, candidate.version);
+  const prior = publishedPredecessors(releases, candidate.version);
   if (!prior) return;
-  if (!reattach(candidate)) return predecessors.length === 0 ? { candidate } : undefined;
+  if (!reattach(candidate)) return predecessors.length === 0 && stagedPin === undefined && !staged_baseline ? { candidate } : undefined;
   for (const [index, version] of prior.entries()) {
     const predecessor = predecessors[index];
     if (!validBuild(predecessor) || predecessor.version !== version) return;
     if (compatible(candidate, predecessor)) {
-      if (predecessors.length !== index + 1) return;
+      if (predecessors.length !== index + 1 || stagedPin !== undefined || staged_baseline) return;
       return { candidate, predecessor };
     }
   }
-  if (predecessors.length === prior.length) return { candidate };
+  if (predecessors.length !== prior.length) return;
+  if (stagedPin === undefined && !staged_baseline) return { candidate };
+  const pin = stagedBaselinePin(stagedPin);
+  if (!pin || !validBuild(staged_baseline) || !stagedDraft(releases, pin.version) ||
+      compareVersion(pin.version, candidate.version) >= 0 || !compatible(candidate, staged_baseline) ||
+      staged_baseline.binary_sha256 === candidate.binary_sha256 || !Object.entries(pin).every(([key, value]) =>
+        staged_baseline[key] === value)) return;
+  return { candidate, predecessor: staged_baseline, stagedBaseline: true };
 }
 
 async function binaryProtocol(binary, env) {
@@ -121,11 +142,16 @@ async function releaseBuild(version, env) {
   }
 }
 
-export async function verifyRuntimeReleases(version, env) {
+export async function verifyRuntimeReleases(version, env, stagedPin) {
   const { stdout } = await execute('gh', ['api', `repos/${repo}/releases?per_page=100`, '--paginate',
-    '--jq', '.[].tag_name'], { env, timeout: 30_000 });
-  const versions = stdout.split(/\r?\n/).filter((tag) => runtimeVersionPattern.test(tag));
-  const prior = priorVersions(versions, version);
+    '--jq', '.[] | [.tag_name, .draft, (.published_at // "")] | @tsv'], { env, timeout: 30_000 });
+  const releases = stdout.split(/\r?\n/).filter(Boolean).flatMap((line) => {
+    const [tag, draft, published_at] = line.split('\t');
+    if (!runtimeVersionPattern.test(tag)) return [];
+    if (!['true', 'false'].includes(draft) || published_at === undefined) throw new Error('Invalid runtime release state');
+    return [{ version: tag, draft: draft === 'true', published_at: published_at || null }];
+  });
+  const prior = publishedPredecessors(releases, version);
   if (!prior) throw new Error('The expected runtime release is absent from the authenticated release catalog');
   const candidate = await releaseBuild(version, env);
   const predecessors = [];
@@ -136,5 +162,15 @@ export async function verifyRuntimeReleases(version, env) {
       if (compatible(candidate, predecessor)) break;
     }
   }
-  return { versions, candidate, predecessors };
+  const catalog = { releases, candidate, predecessors };
+  if (stagedPin === undefined) return catalog;
+  if (releasePredecessor(catalog)?.predecessor) throw new Error('A published compatible runtime predecessor already exists');
+  const pin = stagedBaselinePin(stagedPin);
+  if (!pin || !reattach(candidate) || compareVersion(pin.version, version) >= 0 ||
+      !stagedDraft(releases, pin.version)) {
+    throw new Error('The staged baseline must pin an older draft tag, commit and binary SHA-256');
+  }
+  catalog.staged_baseline = await releaseBuild(pin.version, env);
+  if (!releasePredecessor(catalog, stagedPin)) throw new Error('The attested staged baseline does not match its pin or candidate');
+  return catalog;
 }

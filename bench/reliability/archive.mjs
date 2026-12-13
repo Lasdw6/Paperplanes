@@ -9,6 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { createGunzip, createGzip } from 'node:zlib';
 import { execPhases, requiredFaultChecks, scenarios } from './results.mjs';
+import { publishedAtPattern, stagedBaselinePattern } from './runtime-releases.mjs';
 
 const git = promisify(execFile);
 const cwd = fileURLToPath(new URL('../../', import.meta.url));
@@ -199,7 +200,8 @@ const injection = schema({
 const cohortEntry = schema({ id, instance_id: id, role, sha256: hash });
 const observationEvent = schema({
   ...fields('time_ms elapsed_ms observed_elapsed_ms fault sample_id warm_sample_id final_sample_id initial_sample_id ' +
-    'confirmation_sample_id before_sample_id measured_ms pid unix_ms status duration_ms exit_code'),
+    'confirmation_sample_id before_sample_id measured_ms pid unix_ms status duration_ms exit_code ' +
+    'runtime_requested_elapsed_ms runtime_observed_elapsed_ms'),
   ...fields('run_failed run_incomplete terminal', bool),
   operation, outcome, name: scenario, service, boot_id: id, run_id: id, id, injection,
   cohort: array(cohortEntry), ...fields('fleet ids', array(id)),
@@ -294,8 +296,11 @@ export const archiveReport = schema({
 const hookManifest = schema({ ...fields('executable_sha256 redacted_inputs_sha256', hash), input_count: finite, verified: bool });
 const manifest = schema({ run_id: id, evidence_format: finite, replay_version: finite, host_helper_sha256: hash,
   clone_hook_evidence: hookManifest, pilot_build: pilotBuild,
-  runtime_releases: schema({ versions: array(pilotVersion), candidate: releaseBuild, predecessors: array(releaseBuild) }),
-  options: schema({ ...fields('seconds fraction probe-interval-ms clone-at max-command-gap-ms', numeric), release: bool, local: bool }),
+  runtime_releases: schema({ releases: array(schema({ version: pilotVersion, draft: bool,
+    published_at: matches(publishedAtPattern) })), candidate: releaseBuild,
+    predecessors: array(releaseBuild), staged_baseline: releaseBuild }),
+  options: schema({ ...fields('seconds fraction probe-interval-ms clone-at max-command-gap-ms', numeric), release: bool, local: bool,
+    'staged-runtime-baseline': matches(stagedBaselinePattern) }),
   density: schema({ host: metadata, knee, hold_ms: finite, tier: oneOf(words('agent')), completed_at: fingerprint }),
   fault_plan: array(schema({ name: scenario, ...fields('index at hold'), hook_evidence: hookManifest })),
 });
