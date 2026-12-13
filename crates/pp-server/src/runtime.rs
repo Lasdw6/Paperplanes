@@ -1179,12 +1179,8 @@ impl Runtime {
         let token = token_id.as_bytes().to_vec();
         let mut store = self.store()?;
         store.clear_expired_teardown_fence(now)?;
-        let (fence, inventory) = store.acquire_teardown_fence(
-            &request.operation_id,
-            lease_ms,
-            now,
-            &token,
-        )?;
+        let (fence, inventory) =
+            store.acquire_teardown_fence(&request.operation_id, lease_ms, now, &token)?;
         Ok(teardown_fence_view(fence, inventory.items))
     }
 
@@ -1195,7 +1191,9 @@ impl Runtime {
         self.storage.require_available()?;
         let now = now_ms()?;
         let token = decode_teardown_fence_token(&request.fence_token)?;
-        let fence = self.store()?.renew_teardown_fence(&token, u64::from(request.lease_ms), now)?;
+        let fence = self
+            .store()?
+            .renew_teardown_fence(&token, u64::from(request.lease_ms), now)?;
         let inventory = self.read_store()?.teardown_fence_inventory()?;
         Ok(teardown_fence_view(fence, inventory.items))
     }

@@ -41,7 +41,12 @@ async fn json_response(response: Response) -> (StatusCode, serde_json::Value) {
     (status, value)
 }
 
-async fn admin_json(app: &Router, method: Method, path: &str, body: impl serde::Serialize) -> (StatusCode, serde_json::Value) {
+async fn admin_json(
+    app: &Router,
+    method: Method,
+    path: &str,
+    body: impl serde::Serialize,
+) -> (StatusCode, serde_json::Value) {
     let response = app
         .clone()
         .oneshot(
@@ -143,7 +148,9 @@ async fn teardown_fence_survives_runtime_restart() {
             .unwrap();
     }
     let store = Store::open(&path, "tenant").unwrap();
-    assert!(store
-        .teardown_fence_blocks_admission(store.wall_clock_ms().unwrap())
-        .unwrap());
+    assert!(
+        store
+            .teardown_fence_blocks_admission(store.wall_clock_ms().unwrap())
+            .unwrap()
+    );
 }

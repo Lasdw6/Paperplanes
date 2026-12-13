@@ -7,7 +7,9 @@ pub use hosted::{
     HostedAdmission, HostedLeaseChange, HostedLimits, HostedMutation, HostedReceipt, HostedRecord,
 };
 pub use hosted_data::{JournalUpdate, NonceUse, ProofUse};
-pub use teardown_fence::{TeardownFence, TeardownFenceInventory, TEARDOWN_FENCE_MAX_LEASE_MS, TEARDOWN_FENCE_MIN_LEASE_MS};
+pub use teardown_fence::{
+    TEARDOWN_FENCE_MAX_LEASE_MS, TEARDOWN_FENCE_MIN_LEASE_MS, TeardownFence, TeardownFenceInventory,
+};
 
 use pp_api::{
     CapacityDetails, CapacityScope, Node, NodeState, ProfileInfo, Sandbox, SandboxState, Template,
@@ -746,6 +748,7 @@ struct AdmissionCounts<'a> {
     per_profile: HashMap<(&'a str, &'a str), u32>,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn reserve<'a>(
     db: &Connection,
     account_id: &str,
@@ -765,7 +768,9 @@ fn reserve<'a>(
         [i64::try_from(now_ms).map_err(|_| StoreError::Timestamp)?],
         |row| row.get(0),
     )? {
-        return Err(StoreError::TeardownFence("admission is fenced for teardown"));
+        return Err(StoreError::TeardownFence(
+            "admission is fenced for teardown",
+        ));
     }
     if let Some(key) = key
         && let Some(previous) = idempotent_reservation(db, account_id, request, key)?

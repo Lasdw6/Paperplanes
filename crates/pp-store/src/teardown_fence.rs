@@ -3,6 +3,7 @@ use pp_api::{Sandbox, SandboxState};
 use rusqlite::{OptionalExtension, TransactionBehavior, params, types::Type};
 pub const TEARDOWN_FENCE_MIN_LEASE_MS: u64 = 30_000;
 pub const TEARDOWN_FENCE_MAX_LEASE_MS: u64 = 600_000;
+type ActiveFenceRow = (Vec<u8>, String, u64, bool);
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TeardownFence {
@@ -19,13 +20,11 @@ pub struct TeardownFenceInventory {
 
 impl Store {
     pub fn wall_clock_ms(&self) -> Result<u64, StoreError> {
-        Ok(self
-            .db
-            .query_row(
-                "SELECT CAST(unixepoch('subsec') * 1000 AS INTEGER)",
-                [],
-                |row| row.get::<_, i64>(0),
-            )? as u64)
+        Ok(self.db.query_row(
+            "SELECT CAST(unixepoch('subsec') * 1000 AS INTEGER)",
+            [],
+            |row| row.get::<_, i64>(0),
+        )? as u64)
     }
 
     pub fn teardown_fence_blocks_admission(&self, now_ms: u64) -> Result<bool, StoreError> {
@@ -58,22 +57,28 @@ impl Store {
         if let Some((active_token, active_operation, expires_at, destroy_started)) =
             read_teardown_fence_tx(&tx)?
         {
-            if destroy_started || expires_at > now_ms {
-                if active_operation != operation_id {
-                    tx.rollback()?;
-                    return Err(StoreError::TeardownFence(
-                        "another teardown fence is already active",
+            if active_operation == operation_id {
+                let inventory = teardown_inventory_tx(&tx, &self.account_id)?;
+                if destroy_started || expires_at > now_ms {
+                    tx.commit()?;
+                    return Ok((
+                        TeardownFence {
+                            token: active_token,
+                            operation_id: active_operation,
+                            expires_at_ms: expires_at,
+                            destroy_started,
+                        },
+                        inventory,
                     ));
                 }
+            } else if destroy_started || expires_at > now_ms {
+                tx.rollback()?;
+                return Err(StoreError::TeardownFence(
+                    "another teardown fence is already active",
+                ));
             }
         }
-        write_teardown_fence_tx(
-            &tx,
-            token,
-            operation_id,
-            expires_at_ms,
-            false,
-        )?;
+        write_teardown_fence_tx(&tx, token, operation_id, expires_at_ms, false)?;
         let inventory = teardown_inventory_tx(&tx, &self.account_id)?;
         tx.commit()?;
         Ok((
@@ -102,7 +107,9 @@ impl Store {
         let (active_token, operation_id, _, _) = read_teardown_fence_tx(&tx)?
             .ok_or(StoreError::TeardownFence("teardown fence is not active"))?;
         if active_token != token {
-            return Err(StoreError::TeardownFence("teardown fence token did not match"));
+            return Err(StoreError::TeardownFence(
+                "teardown fence token did not match",
+            ));
         }
         tx.execute(
             "UPDATE admission_control SET teardown_fence_expires_at_ms = ?1 WHERE singleton = 1",
@@ -129,7 +136,9 @@ impl Store {
         let (active_token, _, _, destroy_started) = read_teardown_fence_tx(&tx)?
             .ok_or(StoreError::TeardownFence("teardown fence is not active"))?;
         if active_token != token {
-            return Err(StoreError::TeardownFence("teardown fence token did not match"));
+            return Err(StoreError::TeardownFence(
+                "teardown fence token did not match",
+            ));
         }
         if destroy_started {
             return Err(StoreError::TeardownFence(
@@ -149,7 +158,9 @@ impl Store {
         let (active_token, _, _, destroy_started) = read_teardown_fence_tx(&tx)?
             .ok_or(StoreError::TeardownFence("teardown fence is not active"))?;
         if active_token != token {
-            return Err(StoreError::TeardownFence("teardown fence token did not match"));
+            return Err(StoreError::TeardownFence(
+                "teardown fence token did not match",
+            ));
         }
         if !destroy_started {
             tx.execute(
@@ -224,7 +235,7 @@ fn validate_operation_id(operation_id: &str) -> Result<(), StoreError> {
 
 fn read_teardown_fence_tx(
     tx: &rusqlite::Transaction<'_>,
-) -> Result<Option<(Vec<u8>, String, u64, bool)>, StoreError> {
+) -> Result<Option<ActiveFenceRow>, StoreError> {
     tx.query_row(
         "SELECT teardown_fence_token, teardown_fence_operation_id,
                 teardown_fence_expires_at_ms, teardown_destroy_started
@@ -309,6 +320,28 @@ fn teardown_inventory_tx(
     Ok(TeardownFenceInventory { items })
 }
 
+fn sandbox_inventory_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Sandbox> {
+    let state = match row.get_ref(4)?.as_str()? {
+        "running" => SandboxState::Running,
+        "paused" => SandboxState::Paused,
+        "dead" => SandboxState::Dead,
+        _ => return Err(rusqlite::Error::InvalidQuery),
+    };
+    let timestamp: i64 = row.get(6)?;
+    let labels = serde_json::from_str(row.get_ref(5)?.as_str()?)
+        .map_err(|err| rusqlite::Error::FromSqlConversionFailure(5, Type::Text, Box::new(err)))?;
+    Ok(Sandbox {
+        id: row.get(0)?,
+        profile_id: row.get(1)?,
+        template_id: row.get(2)?,
+        node_id: row.get(3)?,
+        state,
+        labels,
+        created_at_ms: u64::try_from(timestamp)
+            .map_err(|_| rusqlite::Error::IntegralValueOutOfRange(6, timestamp))?,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -317,6 +350,23 @@ mod tests {
     use pp_profile::built_in_profiles;
     use std::collections::BTreeMap;
     use uuid::Uuid;
+
+    #[test]
+    fn same_operation_reacquire_preserves_destroy_started() {
+        let mut store = Store::in_memory("fence-idempotent").unwrap();
+        let now_ms = store.wall_clock_ms().unwrap();
+        let token = Uuid::new_v4().as_bytes().to_vec();
+        let retry = Uuid::new_v4().as_bytes().to_vec();
+        let (fence, _) = store
+            .acquire_teardown_fence("fleet-op-5", 120_000, now_ms, &token)
+            .unwrap();
+        store.begin_teardown_destroy(&fence.token, now_ms).unwrap();
+        let (again, _) = store
+            .acquire_teardown_fence("fleet-op-5", 120_000, now_ms, &retry)
+            .unwrap();
+        assert_eq!(again.token, token);
+        assert!(again.destroy_started);
+    }
 
     #[test]
     fn protection_change_is_rejected_while_teardown_fence_is_active() {
@@ -348,11 +398,9 @@ mod tests {
         store
             .acquire_teardown_fence("fleet-op-2", 120_000, now_ms, &token)
             .unwrap();
-        let labels = serde_json::to_string(&BTreeMap::from([(
-            "ppr.ignore".to_string(),
-            String::new(),
-        )]))
-        .unwrap();
+        let labels =
+            serde_json::to_string(&BTreeMap::from([("ppr.ignore".to_string(), String::new())]))
+                .unwrap();
         let error = store
             .db
             .execute(
@@ -360,28 +408,8 @@ mod tests {
                 params![labels, sandbox.id],
             )
             .unwrap_err();
-        assert!(matches!(error, rusqlite::Error::SqliteFailure(_, Some(message)) if message == "teardown_fence"));
+        assert!(
+            matches!(error, rusqlite::Error::SqliteFailure(_, Some(message)) if message == "teardown_fence")
+        );
     }
-}
-
-fn sandbox_inventory_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Sandbox> {
-    let state = match row.get_ref(4)?.as_str()? {
-        "running" => SandboxState::Running,
-        "paused" => SandboxState::Paused,
-        "dead" => SandboxState::Dead,
-        _ => return Err(rusqlite::Error::InvalidQuery),
-    };
-    let timestamp: i64 = row.get(6)?;
-    let labels = serde_json::from_str(row.get_ref(5)?.as_str()?)
-        .map_err(|err| rusqlite::Error::FromSqlConversionFailure(5, Type::Text, Box::new(err)))?;
-    Ok(Sandbox {
-        id: row.get(0)?,
-        profile_id: row.get(1)?,
-        template_id: row.get(2)?,
-        node_id: row.get(3)?,
-        state,
-        labels,
-        created_at_ms: u64::try_from(timestamp)
-            .map_err(|_| rusqlite::Error::IntegralValueOutOfRange(6, timestamp))?,
-    })
 }
