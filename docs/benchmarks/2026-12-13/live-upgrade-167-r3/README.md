@@ -89,4 +89,4 @@ The second plain restart spent about 9.46 seconds in the node stop phase. The AP
 ## AWS cleanup
 
 - EC2 confirmed `i-0994d7b38b45e74ae` terminated. The final describe sequence began at 16:35:07 UTC and found zero nonterminal instances, volumes, security groups, keypairs, ENIs and active Spot requests for `Run=upgrade-167-r3`. The replacement launcher independently rechecked termination and the empty tagged inventory before launching. [First host cleanup](raw/aws-cleanup.json) · [Replacement preflight](raw/restart-retry/aws-cleanup.json)
-- The launcher canceled the replacement Spot request and requested termination of `i-0a47815f90f09825a` after collecting the measurements. EC2 accepted the request. Final tagged-resource verification is in progress. [Replacement cleanup](raw/restart-retry/aws-cleanup.json)
+- EC2 confirmed `i-0a47815f90f09825a` terminated after the launcher canceled its Spot request and requested termination. The final describe sequence began at 17:07:21 UTC and found zero nonterminal instances, volumes, security groups, keypairs, ENIs and active Spot requests for `Run=upgrade-167-r3`. [Replacement cleanup](raw/restart-retry/aws-cleanup.json)

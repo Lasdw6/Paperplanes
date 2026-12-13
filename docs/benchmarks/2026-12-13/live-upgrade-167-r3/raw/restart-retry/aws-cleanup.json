@@ -112,5 +112,108 @@
   "remove_role_from_profile": null,
   "delete_profile": null,
   "detach_role_policy": null,
-  "delete_role": null
+  "delete_role": null,
+  "describe_instance": [
+    {
+      "id": "i-0a47815f90f09825a",
+      "state": "terminated"
+    }
+  ],
+  "instance_final": [
+    {
+      "id": "i-0a47815f90f09825a",
+      "state": "terminated"
+    }
+  ],
+  "force_termination": {
+    "TerminatingInstances": [
+      {
+        "InstanceId": "i-0a47815f90f09825a",
+        "CurrentState": {
+          "Code": 32,
+          "Name": "shutting-down"
+        },
+        "PreviousState": {
+          "Code": 32,
+          "Name": "shutting-down"
+        }
+      }
+    ]
+  },
+  "final_describe_at": "2026-12-13T17:07:21+00:00",
+  "final_describe": {
+    "instances": [],
+    "volumes": [],
+    "security_groups": [],
+    "keypairs": [],
+    "enis": [],
+    "spot_requests": []
+  },
+  "previous_cleanup_checks": [
+    {
+      "cleanup_started": "2026-12-13T16:45:59+00:00",
+      "termination": {
+        "TerminatingInstances": [
+          {
+            "InstanceId": "i-0a47815f90f09825a",
+            "CurrentState": {
+              "Code": 32,
+              "Name": "shutting-down"
+            },
+            "PreviousState": {
+              "Code": 16,
+              "Name": "running"
+            }
+          }
+        ]
+      },
+      "force_termination": {
+        "TerminatingInstances": [
+          {
+            "InstanceId": "i-0a47815f90f09825a",
+            "CurrentState": {
+              "Code": 32,
+              "Name": "shutting-down"
+            },
+            "PreviousState": {
+              "Code": 32,
+              "Name": "shutting-down"
+            }
+          }
+        ]
+      },
+      "final_describe_at": "2026-12-13T16:58:05+00:00",
+      "final_describe": {
+        "instances": [
+          {
+            "id": "i-0a47815f90f09825a",
+            "state": "shutting-down"
+          }
+        ],
+        "volumes": [
+          "vol-0efbf3449a101211a",
+          "vol-02c1685432d211b3f"
+        ],
+        "security_groups": [
+          "sg-03028ee10bcb1cf24"
+        ],
+        "keypairs": [],
+        "enis": [
+          "eni-0c60100c2870b8828"
+        ],
+        "spot_requests": []
+      },
+      "instance_final": [
+        {
+          "id": "i-0a47815f90f09825a",
+          "state": "shutting-down"
+        }
+      ]
+    }
+  ],
+  "cleanup_resumed_at": "2026-12-13T16:58:31+00:00",
+  "delete_security_group": {
+    "Return": true,
+    "GroupId": "sg-03028ee10bcb1cf24"
+  }
 }

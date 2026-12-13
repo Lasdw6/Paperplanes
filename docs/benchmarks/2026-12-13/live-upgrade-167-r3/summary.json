@@ -727,5 +727,32 @@
         }
       }
     }
+  },
+  "aws_cleanup": {
+    "profile": "pprplanes",
+    "region": "us-east-2",
+    "run_tag": "upgrade-167-r3",
+    "instances": [
+      {
+        "id": "i-0994d7b38b45e74ae",
+        "state": "terminated",
+        "final_describe_at": "2026-12-13T16:35:07+00:00",
+        "evidence": "raw/aws-cleanup.json"
+      },
+      {
+        "id": "i-0a47815f90f09825a",
+        "state": "terminated",
+        "final_describe_at": "2026-12-13T17:07:21+00:00",
+        "evidence": "raw/restart-retry/aws-cleanup.json"
+      }
+    ],
+    "final_tagged_resource_counts": {
+      "instances": 0,
+      "volumes": 0,
+      "security_groups": 0,
+      "keypairs": 0,
+      "enis": 0,
+      "spot_requests": 0
+    }
   }
 }
