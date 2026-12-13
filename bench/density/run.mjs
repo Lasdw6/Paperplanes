@@ -7,7 +7,7 @@ import { createInterface } from 'node:readline';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { parseArgs } from 'node:util';
 import { PaperplanesHttpClient } from '../../clients/node/index.js';
-import { summarizeHost, assess, quantiles, ratioCounts, planCounts, runningCgroups, cycleSamples, confirmedOutcome } from './results.mjs';
+import { summarizeHost, assess, latencySamples, quantiles, ratioCounts, planCounts, runningCgroups, cycleSamples, confirmedOutcome } from './results.mjs';
 import { openTrialTransport, recordProxyConnection, transportAttempt } from './transport.mjs';
 import { minimumWorkload, workloads } from './workloads.mjs';
 
@@ -45,6 +45,7 @@ if (minimum ? ![128, 256, 512].includes(minimumMemory) : options['guest-memory-m
 const workout = minimum ? minimumWorkload(minimumMemory, tier === 'min-light') : workloads[tier];
 const healthOnly = Boolean(options['health-only']);
 const capacityOnly = Boolean(options['capacity-only']);
+const measureLatency = !healthOnly && !capacityOnly;
 const holdMetrics = healthOnly ? ['create', 'exec'] : workout?.metrics;
 if (healthOnly && !minimum) throw new Error('--health-only requires a minimum-size tier');
 if (capacityOnly && ((!minimum && !['idle', 'small'].includes(tier)) || !options.counts || options.resume)) {
@@ -72,6 +73,7 @@ const report = {
   typecheck_concurrency: workout?.typecheckConcurrency, light_heap_mib: workout?.lightHeapMib,
   health_only: healthOnly,
   capacity_only: capacityOnly || undefined,
+  latency_samples: measureLatency ? latencySamples : undefined,
   create_batch: createBatch, baseline_trials: [], steps: [],
 };
 let client;
@@ -471,21 +473,26 @@ async function trial(sampler, count, label, full, profile, holdMs) {
   return active;
 }
 
-function metricSummary(trials) {
+function sampleEvenly(observations, limit) {
+  if (observations.length <= limit) return observations;
+  return Array.from({ length: limit }, (_, index) =>
+    observations[Math.round(index * (observations.length - 1) / (limit - 1))]);
+}
+
+function metricSummary(trials, limit = Infinity) {
   const values = {};
-  for (const { vms } of trials) {
+  for (const { vms } of trials.flatMap((trial) => trial.rounds ?? [trial])) {
     for (const { metrics } of vms) {
       const series = workout.cycle ? { ...metrics, cycle: cycleSamples(metrics, workout.cycle) } : metrics;
       for (const [metric, observations] of Object.entries(series)) {
         // Sample uniformly within the hold and give each VM equal weight even
         // when some finish more cycles. The unabridged data stays in report.json.
-        const selected = observations.length <= 4 ? observations : Array.from({ length: 4 },
-          (_, i) => observations[Math.round(i * (observations.length - 1) / 3)]);
-        (values[metric] ??= []).push(...selected);
+        (values[metric] ??= []).push(...sampleEvenly(observations, 4));
       }
     }
   }
-  return Object.fromEntries(Object.entries(values).map(([name, observations]) => [name, quantiles(observations)]));
+  return Object.fromEntries(Object.entries(values).map(([name, observations]) =>
+    [name, quantiles(sampleEvenly(observations, limit))]));
 }
 
 async function loadResume(out, holdMs, profile, baselineTrials) {
@@ -493,6 +500,7 @@ async function loadResume(out, holdMs, profile, baselineTrials) {
   const previous = JSON.parse(readFileSync(join(options.resume, 'report.json'), 'utf8'));
   if (previous.tier !== tier || previous.hold_ms !== holdMs || previous.host?.profile?.id !== profile
       || (previous.create_batch ?? null) !== createBatch || Boolean(previous.health_only) !== healthOnly
+      || previous.latency_samples !== report.latency_samples
       || Boolean(previous.large_diagnostics) !== Boolean(largeDiagnostics)
       || (!previous.completed_at && !previous.checkpoint_recovered_at) || previous.cleanup_error
       || previous.error || previous.baseline_trials?.length !== baselineTrials) {
@@ -517,11 +525,15 @@ async function loadResume(out, holdMs, profile, baselineTrials) {
 
 function summary() {
   const rows = [
-    '| Trial | N | vCPU / host CPU | Create p50/p95 ms | Exec p50/p95 ms | RSS median MiB/VM | Held | Healthy | Result |',
+    '| Trial | N | vCPU / host CPU | Create p50/p95 ms | Exec p50/p95 ms | Peak round median RSS MiB/VM | Held | Healthy | Result |',
     '| --- | ---: | ---: | ---: | ---: | ---: | --- | --- | --- |',
   ];
   const timing = (p) => p ? p.p50.toFixed(2) + ' / ' + p.p95.toFixed(2) : '—';
-  const rss = (row) => row.host.memory_footprint?.per_vm_rss_mib?.p50.toFixed(1) ?? '—';
+  const rss = (row) => {
+    const medians = (row.rounds ?? [row]).map(({ host }) => host.memory_footprint?.per_vm_rss_mib.p50)
+      .filter(Number.isFinite);
+    return medians.length ? Math.max(...medians).toFixed(1) : '—';
+  };
   const grade = (value) => value == null ? '—' : value ? 'yes' : 'no';
   if (report.baseline) {
     rows.push('| Baseline | 1 | — | ' + timing(report.baseline.create) + ' | ' + timing(report.baseline.exec) + ' | — | — | yes | single VM |');
@@ -627,7 +639,7 @@ async function main() {
     report.counts = planCounts(cpuBase, workout.vcpu, report.admission_limit.effective, options.counts);
     const maxRequests = Math.max(256, report.counts.at(-1));
 
-    async function measure(count, label, full, target) {
+    async function measureRound(count, label, full, roundHoldMs) {
       assertRunning();
       // A fresh pool gives every cohort the proxy's full request and age budgets.
       await client.close();
@@ -635,21 +647,35 @@ async function main() {
       client = next.client;
       trialTransport = next.evidence;
       needsCleanup = true;
-      const step = await trial(sampler, count, label, full, profile, holdMs);
-      step.transport = structuredClone(trialTransport);
+      const round = await trial(sampler, count, label, full, profile, roundHoldMs);
+      round.transport = structuredClone(trialTransport);
       trialTransport = undefined;
-      step.metrics = metricSummary([step]);
-      step.ratio = count * workout.vcpu / cpuBase;
-      target.push(step);
-      step.reasons = assess(step, healthOnly || capacityOnly ? null : report.baseline, full ? holdMetrics : ['create']);
-      save();
-      const ambiguous = step.vms.some(({ failure }) => failure?.stage === 'create' && failure.status === undefined);
+      round.metrics = metricSummary([round]);
+      round.reasons = assess(round, null, full ? holdMetrics : ['create']);
+      const ambiguous = round.vms.some(({ failure }) => failure?.stage === 'create' && failure.status === undefined);
       await cleanup(ambiguous);
-      for (const vm of step.vms) if (vm.id) completedIds.add(vm.id);
+      for (const vm of round.vms) if (vm.id) completedIds.add(vm.id);
       needsCleanup = false;
+      await sleep(settlingMs);
+      return round;
+    }
+
+    async function measure(count, label, full, target, roundCount = 1, holdBudget = holdMs) {
+      const rounds = [];
+      for (let index = 1; index <= roundCount; index++) {
+        const round = await measureRound(count, roundCount === 1 ? label : `${label}-round-${index}`,
+          full, holdBudget / roundCount);
+        rounds.push(round);
+        if (round.reasons.length) break;
+      }
+      const step = { ...rounds[0], label, ratio: count * workout.vcpu / cpuBase };
+      if (rounds.length > 1) step.rounds = rounds;
+      step.metrics = metricSummary(rounds, measureLatency ? latencySamples : Infinity);
+      target.push(step);
+      step.reasons = assess(step, measureLatency ? report.baseline : null, full ? holdMetrics : ['create']);
+      save();
       if (step.transport_interrupted) throw new Error(label + ': transport interruption invalidated the cohort');
       console.error(label + ': N=' + count + ' ' + (step.reasons.join(', ') || 'pass'));
-      await sleep(settlingMs);
       return step;
     }
 
@@ -665,28 +691,35 @@ async function main() {
       report.baseline_trials = previous.baseline_trials;
       report.steps = previous.steps;
       for (const trial of [...report.baseline_trials, ...report.steps]) {
-        for (const id of trial.host_vmm_ids ?? []) completedIds.add(id);
+        for (const round of trial.rounds ?? [trial]) {
+          for (const id of round.host_vmm_ids ?? []) completedIds.add(id);
+        }
       }
       for (const [i, baseline] of report.baseline_trials.entries()) {
         baseline.metrics = metricSummary([baseline]);
-        baseline.reasons = assess(baseline, null, i < 5 ? holdMetrics : ['create']);
+        baseline.reasons = assess(baseline, null, measureLatency || i < 5 ? holdMetrics : ['create']);
         if (baseline.reasons.length) throw new Error('Resumed baseline failed: ' + baseline.reasons.join(', '));
       }
     } else {
+      const rounds = measureLatency ? Math.ceil(latencySamples / baselineTrials) : 1;
+      const baselineHold = measureLatency ? 5 * holdMs / baselineTrials : holdMs;
       for (let i = 1; i <= baselineTrials; i++) {
-        const baseline = await measure(1, 'baseline-' + i, i <= 5, report.baseline_trials);
+        const baseline = await measure(1, 'baseline-' + i, measureLatency || i <= 5,
+          report.baseline_trials, rounds, baselineHold);
         if (baseline.reasons.length) throw new Error('Single-VM baseline failed: ' + baseline.reasons.join(', '));
       }
     }
-    report.baseline = metricSummary(report.baseline_trials);
+    const metricLimit = measureLatency ? latencySamples : Infinity;
+    report.baseline = metricSummary(report.baseline_trials, metricLimit);
     for (const step of report.steps) {
-      step.metrics = metricSummary([step]);
+      step.metrics = metricSummary([step], metricLimit);
       step.reasons = assess(step, healthOnly ? null : report.baseline, holdMetrics);
     }
     save();
     const verdict = (count, confirmPass) => count === 1 ? true : confirmedOutcome(count, report.steps, async (n) => {
       const attempt = report.steps.filter((step) => step.count === n).length + 1;
-      await measure(n, `density-${n}-attempt-${attempt}`, true, report.steps);
+      const rounds = measureLatency ? Math.ceil(latencySamples / n) : 1;
+      await measure(n, `density-${n}-attempt-${attempt}`, true, report.steps, rounds);
     }, confirmPass);
     let pass = 1;
     let fail;
