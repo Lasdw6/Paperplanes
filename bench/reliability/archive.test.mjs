@@ -164,7 +164,8 @@ test('release archive verification requires the manifest and both matching strea
   const manifest = { run_id: id, evidence_format: 2, provenance: 'clean', host_helper_sha256: helper,
     harness: { revision, provenance: 'clean' }, fault_plan: [], clone_hook_evidence: { verified: true } };
   writeFileSync(join(dir, 'run-inputs.json'), JSON.stringify(manifest));
-  writeFileSync(join(dir, 'events.jsonl'), '{}');
+  writeFileSync(join(dir, 'events.jsonl'), ['start', 'finish'].map((outcome) =>
+    JSON.stringify(archiveEvent({ operation: 'soak', outcome, run_id: id })) + '\n').join(''));
   writeFileSync(join(dir, 'host.jsonl'), '{}');
   const raw_evidence = await archiveLogs(dir);
   const report = { raw_evidence, run_id: id, revision, evidence_format: 2, host: { helper_sha256: helper } };

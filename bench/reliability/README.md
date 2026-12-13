@@ -75,6 +75,13 @@ when the VM shut down early.
 
 ## Run the soak
 
+Install the Node client dependencies before running the reliability JS suite from the repository root.
+
+~~~sh
+npm ci --prefix clients/node --ignore-scripts
+node --test bench/reliability/*.test.mjs
+~~~
+
 Use the [stock installation](../../docs/install.md), its bundled `agent` profile and a dedicated empty fleet. Keep the stock admission limits, warm and network pools, disk settings, guest settings and restart policy. Use a separate Linux runner for host reboot, crash and network loss. Synchronize the runner and host clocks. Install the host scripts under a root-owned directory, retaining their `density/host.py` and `reliability/host.py` paths. Keep `packages.sh` beside the reliability host helper. The runner needs noninteractive SSH and `sudo -n` for those helpers. Use `--local` in place of `--host` when both endpoints are in WSL.
 
 For a systemd-managed SSH API relay, use `Restart=always` with a retry delay and `StartLimitIntervalSec=0` on the dedicated relay service. Check that the API listener reconnects after the installed reboot preflight.
@@ -160,9 +167,9 @@ A zero denominator is missing evidence. With zero observed deaths, report the on
 | Exec and survival | At least 2,000 measured execs, at least 99.95% verified success, and at most one unexpected death per 1,000 measured steady sandbox-hours. |
 | Transfers, delete and pause transitions | Successful observations of upload, download, delete, pause and resume, with no failures. A confirmed delete 404 may establish absence. |
 | Completion, clone-init and final checkpoint | Completed uninterrupted run, successful clone-init validation, no run, cleanup or steady telemetry errors, and readable final resource inventories with no residuals. |
-| Publication archive | Nonempty event and host streams bound to the manifest by digests, with observations through the declared soak duration and a post-cleanup checkpoint. The manifest schedule must match the observed fault starts, injections and completions. |
-| Publication replay | Recompute steady SLIs, workload exposure, every fault outcome and final reconciliation from the streams. Require a replayed release PASS and agreement with the report. |
-| Publication hosted leases | Each planned trial proves the original cutoff, the acknowledged extension and its revision, survival past the original cutoff, expiration after the extended cutoff, and successful cleanup. |
+| Publication archive | Nonempty event and host streams bound to the manifest by digests, with observations through the declared soak duration and a post-cleanup checkpoint. The manifest run ID must match both soak boundary events, and its schedule must match the observed fault starts, injections and completions. |
+| Publication replay | Recompute steady SLIs, workload exposure, every fault outcome and final reconciliation from the streams. Require a replayed release PASS and agreement with the report. Render measurements and timings from replay and show the environment from the archived density inputs. |
+| Publication hosted leases | Each planned trial proves the original cutoff, the acknowledged extension and its revision, survival past the original cutoff, expiration after the extended cutoff, and successful cleanup. The recorded runtime version must match the release, and the lease run must start and finish within the soak window plus 24 hours on either side. |
 | Publication release artifacts | The measured runtime hash matches the declared release binary and artifact. The release metadata identifies the runtime and Pilot builds and the guest image, and links the soak and lease evidence. |
 | Every fault | Verified application, three consecutive supported recovery trips within the scenario budget, a complete reconciled audit with zero residuals, balanced launch credits, and SQLite `quick_check` equal to `ok`. A held interval requires confirmed bounds. An adapter that applies and restores a fault must verify restoration. |
 | `kill-node`, `restart-node` | Target generation captured immediately before dispatch and a distinct ready generation afterward, pre-fault VMMs gone, and warm pool repopulated. |

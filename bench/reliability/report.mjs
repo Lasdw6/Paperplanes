@@ -33,16 +33,13 @@ if (!versionPattern.test(options.version) || !['runtime', 'pilot'].includes(opti
 }
 
 const read = (file) => JSON.parse(readFileSync(file, 'utf8'));
-const soak = read(options.soak);
-const lease = options.lease ? read(options.lease) : undefined;
-const metadata = read(options.metadata);
-const availability = options.availability ? read(options.availability) : undefined;
-const repeats = (options['fault-retry'] ?? []).map(read);
-const interruptedSoaks = (options['interrupted-soak'] ?? []).map(read);
-if (!soak.run_id || !Array.isArray(soak.faults) || !Number.isFinite(soak.measured_ms)) {
+const claimedSoak = read(options.soak);
+const leaseReport = options.lease ? read(options.lease) : undefined;
+const releaseMetadata = read(options.metadata);
+if (!claimedSoak.run_id || !Array.isArray(claimedSoak.faults) || !Number.isFinite(claimedSoak.measured_ms)) {
   throw new Error('Expected a reliability harness report.json');
 }
-if (lease && (!lease.run_id || !Array.isArray(lease.results))) throw new Error('Expected a hosted lease report');
+if (leaseReport && (!leaseReport.run_id || !Array.isArray(leaseReport.results))) throw new Error('Expected a hosted lease report');
 
 const faultExpectations = {
   'kill-node': 'Reclaim lost guests and restore warm capacity',
@@ -66,35 +63,6 @@ const faultExpectations = {
   'spot-notice': 'Observe the interruption notice and report drain behavior',
   upgrade: 'Exercise the published installer and verify service and catalog recovery',
 };
-const runtimeHash = soak.host?.services?.['paperplanes-server']?.sha256;
-const byFault = new Map();
-const requiredFaults = ['kill-server', 'restart-server', 'restart-pilot', 'pilot-loss', 'near-full-sandboxes',
-  'host-memory-pressure', 'guest-oom', 'clock-skew', 'crash-host'];
-const runIds = new Set();
-for (const report of [soak, ...repeats]) {
-  if (!report.run_id || runIds.has(report.run_id) || !Array.isArray(report.faults) ||
-      (report !== soak && (!runtimeHash || report.host?.services?.['paperplanes-server']?.sha256 !== runtimeHash ||
-        report.host?.host !== soak.host?.host || report.host?.kernel !== soak.host?.kernel))) {
-    throw new Error('Fault repeats must be distinct runs on the same host and runtime build');
-  }
-  runIds.add(report.run_id);
-  for (const fault of report.faults) {
-    if (!Object.hasOwn(scenarios, fault.name)) throw new Error('Unknown scenario: ' + fault.name);
-    const runs = byFault.get(fault.name) ?? [];
-    runs.push({ ...fault, retry_run_id: report === soak ? undefined : report.run_id });
-    byFault.set(fault.name, runs);
-  }
-}
-const splitRebootTiming = [...byFault.values()].some((runs) => runs.some((fault) => fault.reboot_timing));
-for (const report of interruptedSoaks) {
-  if (!report.run_id || runIds.has(report.run_id) || !Number.isFinite(report.measured_ms) ||
-      !report.host_interruptions?.some((item) => item.terminal) || !runtimeHash ||
-      report.host?.services?.['paperplanes-server']?.sha256 !== runtimeHash) {
-    throw new Error('Interrupted soaks must be distinct runs with verified host loss on the same runtime build');
-  }
-  runIds.add(report.run_id);
-}
-
 const text = (value) => value == null ? '—' : String(value).replace(/[\r\n]+/g, ' ')
   .replace(/[&<>]/g, (char) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' })[char])
   .replace(/[|[\]`*_]/g, '\\$&');
@@ -117,19 +85,23 @@ const link = (label, value) => {
 };
 const hex = (value, length) => typeof value === 'string' && value.length === length && /^[0-9a-f]+$/.test(value);
 
-async function execTail(file) {
-  const limit = 'Exec timing covers the full request, including guest command wall time. ' +
-    'These measurements cannot separate command wall time from runner, runtime, transport, or guest-agent overhead.';
-  if (!file) return limit;
-  if (!Number.isFinite(soak.duration_ms)) throw new Error('Exec event analysis requires the soak duration');
+async function* readExecEvents(file) {
   const source = createReadStream(file);
   const input = file.endsWith('.gz') ? source.pipe(createGunzip()) : source;
   if (input !== source) source.on('error', (error) => input.destroy(error));
+  for await (const line of createInterface({ input, crlfDelay: Infinity })) {
+    if (line) yield JSON.parse(line);
+  }
+}
+
+async function execTail(events) {
+  const limit = 'Exec timing covers the full request, including guest command wall time. ' +
+    'These measurements cannot separate command wall time from runner, runtime, transport, or guest-agent overhead.';
+  if (!events) return limit;
+  if (!Number.isFinite(soak.duration_ms)) throw new Error('Exec event analysis requires the soak duration');
   const all = [];
   const steady = [];
-  for await (const line of createInterface({ input, crlfDelay: Infinity })) {
-    if (!line) continue;
-    const event = JSON.parse(line);
+  for await (const event of events) {
     if (event.operation !== 'exec' || event.role === recoveryProbeRole || !['ok', 'timeout'].includes(event.outcome) ||
         (soak.evidence_format === evidenceFormat && !verifiedExec(event, soak.evidence_format)) ||
         !Number.isFinite(event.duration_ms) || !Number.isFinite(event.elapsed_ms) ||
@@ -200,12 +172,40 @@ function monthlyAvailability(evidence) {
   ]]) + '\n\n' + link('Monthly fleet probe evidence', evidence.evidence_url);
 }
 
-const matchingRelease = [metadata.runtime, metadata.pilot].every((item) =>
-  item?.version && hex(item.commit, 40) && hex(item.binary_sha256, 64) && hex(item.artifact_sha256, 64)) &&
-  hex(runtimeHash, 64) && metadata.runtime.binary_sha256 === runtimeHash &&
-  metadata.runtime.artifact_sha256 === runtimeHash &&
-  hex(metadata.runtime.guest_image_sha256, 64);
-const bundle = await readVerifiedArchive(dirname(options.soak), soak);
+function verifiedMeasurements(replayed, manifest) {
+  const densityHost = manifest.density?.host;
+  const fingerprint = (value) => typeof value === 'string' && /^sha256:[a-f0-9]{64}$/.test(value) ? value : undefined;
+  const knee = manifest.density?.knee?.last_pass;
+  const fraction = manifest.options?.fraction;
+  const validKnee = Number.isSafeInteger(knee) && knee >= 1 && knee <= 16;
+  const target = validKnee && Number.isFinite(fraction) && fraction > 0 && fraction <= 1
+    ? Math.max(1, Math.floor(knee * fraction)) : undefined;
+  return {
+    run_id: manifest.run_id,
+    evidence_format: manifest.evidence_format,
+    provenance: manifest.provenance,
+    hooks_verified: replayed.proof.hooksVerified,
+    started_unix_ms: replayed.start.time_ms,
+    duration_ms: replayed.duration,
+    measured_ms: replayed.duration,
+    host: {
+      kernel: fingerprint(densityHost?.kernel),
+      mount: fingerprint(densityHost?.mount),
+      profile: { id: manifest.density?.tier === 'agent' ? 'agent' : undefined },
+      services: { 'paperplanes-server': { sha256: replayed.start.runtime_sha256 } },
+    },
+    knee: validKnee ? { last_pass: knee } : undefined,
+    target,
+    fraction_actual: target === undefined ? undefined : target / knee,
+    slis: replayed.slis,
+    faults: replayed.faults,
+    gate: replayed.gate,
+    final_leaks: replayed.finalLeaks,
+    host_interruptions: replayed.hostInterruptions,
+  };
+}
+
+const bundle = await readVerifiedArchive(dirname(options.soak), claimedSoak);
 let replayed;
 if (bundle) {
   try {
@@ -214,10 +214,62 @@ if (bundle) {
     // Malformed archived observations are unavailable as evidence.
   }
 }
-const checks = publicationChecks(replayed, soak, lease, metadata);
-const shownGate = soak.gate?.status === 'pass' && !checks.replay ? replayed?.gate?.status === 'flagged' ? 'flagged' : 'incomplete'
-  : soak.gate?.status;
+const checks = publicationChecks(replayed, claimedSoak, leaseReport, releaseMetadata);
 const accepted = Object.values(checks).every(Boolean);
+if (accepted && (options['fault-retry']?.length || options['interrupted-soak']?.length)) {
+  throw new Error('Accepted reports require supplemental runs to be published separately with verified evidence');
+}
+
+const soak = accepted ? verifiedMeasurements(replayed, bundle.manifest) : claimedSoak;
+const metadata = accepted ? {
+  runtime: releaseMetadata.runtime,
+  pilot: releaseMetadata.pilot,
+  evidence: { soak: releaseMetadata.evidence.soak, lease: releaseMetadata.evidence.lease },
+} : releaseMetadata;
+const lease = accepted ? {
+  run_id: leaseReport.run_id, attempts: leaseReport.trials, trials: leaseReport.trials,
+  success: leaseReport.trials, success_rate: 1, results: leaseReport.results,
+} : leaseReport;
+const availability = !accepted && options.availability ? read(options.availability) : undefined;
+const repeats = (options['fault-retry'] ?? []).map(read);
+const interruptedSoaks = (options['interrupted-soak'] ?? []).map(read);
+const shownGate = claimedSoak.gate?.status === 'pass' && !checks.replay
+  ? replayed?.gate?.status === 'flagged' ? 'flagged' : 'incomplete'
+  : soak.gate?.status;
+const runtimeHash = soak.host?.services?.['paperplanes-server']?.sha256;
+const byFault = new Map();
+const requiredFaults = ['kill-server', 'restart-server', 'restart-pilot', 'pilot-loss', 'near-full-sandboxes',
+  'host-memory-pressure', 'guest-oom', 'clock-skew', 'crash-host'];
+const runIds = new Set();
+for (const report of [soak, ...repeats]) {
+  if (!report.run_id || runIds.has(report.run_id) || !Array.isArray(report.faults) ||
+      (report !== soak && (!runtimeHash || report.host?.services?.['paperplanes-server']?.sha256 !== runtimeHash ||
+        report.host?.host !== soak.host?.host || report.host?.kernel !== soak.host?.kernel))) {
+    throw new Error('Fault repeats must be distinct runs on the same host and runtime build');
+  }
+  runIds.add(report.run_id);
+  for (const fault of report.faults) {
+    if (!Object.hasOwn(scenarios, fault.name)) throw new Error('Unknown scenario: ' + fault.name);
+    const runs = byFault.get(fault.name) ?? [];
+    runs.push({ ...fault, retry_run_id: report === soak ? undefined : report.run_id });
+    byFault.set(fault.name, runs);
+  }
+}
+const splitRebootTiming = [...byFault.values()].some((runs) => runs.some((fault) => fault.reboot_timing));
+for (const report of interruptedSoaks) {
+  if (!report.run_id || runIds.has(report.run_id) || !Number.isFinite(report.measured_ms) ||
+      !report.host_interruptions?.some((item) => item.terminal) || !runtimeHash ||
+      report.host?.services?.['paperplanes-server']?.sha256 !== runtimeHash) {
+    throw new Error('Interrupted soaks must be distinct runs with verified host loss on the same runtime build');
+  }
+  runIds.add(report.run_id);
+}
+
+const matchingRelease = [metadata.runtime, metadata.pilot].every((item) =>
+  item?.version && hex(item.commit, 40) && hex(item.binary_sha256, 64) && hex(item.artifact_sha256, 64)) &&
+  hex(runtimeHash, 64) && metadata.runtime.binary_sha256 === runtimeHash &&
+  metadata.runtime.artifact_sha256 === runtimeHash &&
+  hex(metadata.runtime.guest_image_sha256, 64);
 const results = [soak.slis?.steady, soak.slis?.all];
 const row = (name, format) => [name, ...results.map((result) => format(result ?? {}))];
 const slis = table(['SLI', 'Steady state', 'All windows'], [
@@ -267,16 +319,22 @@ const fields = {
     ['Pilot version and commit', text(metadata.pilot?.version) + ' · ' + text(metadata.pilot?.commit)],
     ['Installed Pilot SHA-256', text(metadata.pilot?.binary_sha256)],
     ['Pilot release archive SHA-256', text(metadata.pilot?.artifact_sha256)],
-    ['Host and runner', text(metadata.host) + ' · ' + text(metadata.runner)],
-    ['Host kernel and Firecracker', text(soak.host?.kernel) + ' · ' + text(metadata.firecracker)],
-    ['Sandbox volume', text(soak.host?.mount)],
+    ...(accepted ? [
+      ['Host kernel fingerprint', text(soak.host?.kernel)],
+      ['Sandbox volume fingerprint', text(soak.host?.mount)],
+    ] : [
+      ['Host and runner', text(metadata.host) + ' · ' + text(metadata.runner)],
+      ['Host kernel and Firecracker', text(soak.host?.kernel) + ' · ' + text(metadata.firecracker)],
+      ['Sandbox volume', text(soak.host?.mount)],
+    ]),
     ['Workload profile and load', text(soak.host?.profile?.id) + ' · ' + text(soak.target) + ' concurrent lanes'],
     ['Density knee and load fraction', text(soak.knee?.last_pass) + ' last pass · ' + pct(soak.fraction_actual)],
     ['Run and start time (UTC)', text(soak.run_id) + ' · ' + when(soak.started_unix_ms)],
     ['Requested and measured duration', hours(soak.duration_ms) + ' / ' + hours(soak.measured_ms)],
   ]),
   slis,
-  exec_tail: await execTail(options['exec-events']),
+  exec_tail: await execTail(accepted ? bundle.events :
+    options['exec-events'] ? readExecEvents(options['exec-events']) : undefined),
   host_interruptions: interruptionReports.length ? '## Host interruptions (' + interruptionRows.length + ')\n\n' +
     'The single-host soak reports these observations separately from its data-plane SLIs. ' +
     'A terminal interruption ends the measured window. Reboot recovery is tracked in the fault matrix.\n' +

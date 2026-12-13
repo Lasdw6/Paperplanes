@@ -515,6 +515,9 @@ else if (action === 'fault') {
     assert.deepEqual(gunzipSync(readFileSync(join(out, archive))), readFileSync(original));
   }
   const events = readRows(eventsFile);
+  const boundaries = events.filter(({ operation }) => operation === 'soak');
+  assert.deepEqual(boundaries.map(({ outcome, run_id }) => [outcome, run_id]),
+    [['start', archivedInputs.run_id], ['finish', archivedInputs.run_id]]);
   const summary = readFileSync(join(out, 'summary.md'), 'utf8');
   return { report, events, summary, probePeak, retiredProbe, workloadId, inventoryAt, inventoryReturnedAt,
     samples: readRows(hostFile) };

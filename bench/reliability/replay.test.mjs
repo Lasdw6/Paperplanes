@@ -1,12 +1,12 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { archiveEvent, archiveHost, archiveLogs } from './archive.mjs';
-import { publicationChecks } from './publication.mjs';
+import { archiveEvent, archiveHost, archiveLogs, readVerifiedArchive } from './archive.mjs';
+import { publicationChecks, verifiedLeases } from './publication.mjs';
 import { replaySoak } from './replay.mjs';
 import { scenarios } from './results.mjs';
 
@@ -17,12 +17,13 @@ const uuid = (n) => '00000000-0000-4000-8000-' + n.toString(16).padStart(12, '0'
 const marker = { marker_expected_sha256: sha('a'), marker_observed_sha256: sha('a') };
 const probeRole = 'recovery-probe';
 const run = uuid(1);
-const trial = { sandbox_id: uuid(2), outcome: 'ok', original_revision: 1, extended_revision: 2,
-  extension_acknowledged_ms: 10, original_expires_ms: 20, running_observed_ms: 30, extended_expires_ms: 40,
-  expired_observed_ms: 50, cleanup_acknowledged: true };
-const lease = { run_id: uuid(3), trials: 1, attempts: 1, success: 1, results: [trial] };
 const runtime = { version: 'v1.2.3', commit: 'a'.repeat(40), binary_sha256: sha('b'), artifact_sha256: sha('b'),
   guest_image_sha256: sha('c') };
+const trial = { sandbox_id: uuid(2), outcome: 'ok', original_revision: 1, extended_revision: 2,
+  extension_acknowledged_ms: epoch + 10, original_expires_ms: epoch + 20, running_observed_ms: epoch + 30,
+  extended_expires_ms: epoch + 40, expired_observed_ms: epoch + 50, cleanup_acknowledged: true };
+const lease = { run_id: uuid(3), runtime_version: runtime.version, started_unix_ms: epoch, finished_unix_ms: epoch + 60,
+  trials: 1, attempts: 1, success: 1, results: [trial] };
 const pilot = { version: 'v1.2.3', commit: 'b'.repeat(40), binary_sha256: sha('e'), artifact_sha256: sha('f') };
 const metadata = { runtime, pilot, evidence: { soak: 'https://example.test/soak', lease: 'https://example.test/lease' } };
 
@@ -68,7 +69,7 @@ function fixture() {
     return reference.sample_id;
   };
   const warm_sample_id = snapshot(-1);
-  mark(0, { operation: 'soak', outcome: 'start', time_ms: epoch, warm_sample_id,
+  mark(0, { operation: 'soak', outcome: 'start', run_id: run, time_ms: epoch, warm_sample_id,
     runtime_sha256: runtime.binary_sha256, host_helper_sha256: sha('d'), pilot_sha256: pilot.binary_sha256 });
   mark(100, { operation: 'clone-init', outcome: 'ok' });
   const newLanes = (at) => {
@@ -176,7 +177,7 @@ function fixture() {
   }
   for (let at = 0; at < duration; at += 25_000) if (!snapshots.has(at)) snapshot(at);
   const final_sample_id = snapshot(duration + 5000);
-  mark(duration + 6000, { operation: 'soak', outcome: 'finish', measured_ms: duration, final_sample_id,
+  mark(duration + 6000, { operation: 'soak', outcome: 'finish', run_id: run, measured_ms: duration, final_sample_id,
     run_failed: false, run_incomplete: false, terminal: false });
 
   const host = [...snapshots.values()].sort((a, b) => a.at - b.at).map(({ at, fault, sample_id }) => {
@@ -198,7 +199,8 @@ function fixture() {
   return { host, events: events.sort((a, b) => a.observed_elapsed_ms - b.observed_elapsed_ms).map(archiveEvent), manifest: {
     evidence_format: 2, replay_version: 1, run_id: run, provenance: 'clean', host_helper_sha256: sha('d'),
     harness: { revision: 'a'.repeat(40), provenance: 'clean' }, clone_hook_evidence: { verified: true },
-    options: { release: true, seconds: duration / 1000 }, fault_plan: plan,
+    density: { tier: 'agent', knee: { last_pass: 8 }, host: { kernel: 'sha256:' + sha('1'), mount: 'sha256:' + sha('2') } },
+    options: { release: true, seconds: duration / 1000, fraction: 0.75 }, fault_plan: plan,
   } };
 }
 
@@ -206,6 +208,7 @@ function claims(result, bundle) {
   return { run_id: run, evidence_format: 2, revision: bundle.manifest.harness.revision, provenance: 'clean',
     hooks_verified: true, host: { services: { 'paperplanes-server': { sha256: runtime.binary_sha256 } }, helper_sha256: sha('d') },
     started_unix_ms: epoch, duration_ms: duration, measured_ms: duration, slis: result.slis,
+    host_interruptions: result.hostInterruptions,
     faults: result.faults, gate: result.gate, final_leaks: result.finalLeaks,
     final_checkpoint: result.final, steady_all_roles_ms: result.proof.roleOverlapMs,
   };
@@ -222,7 +225,7 @@ test('a complete release bundle replays all fault outcomes and the steady gate',
 });
 
 for (const [name, strip] of Object.entries({
-  archive: (value) => { delete value.replayed.duration; },
+  archive: (value) => { value.replayed.duration = 0; },
   replay: (value) => { value.report.slis.steady.exec.success--; },
   leases: (value) => { delete value.lease.results[0].running_observed_ms; },
   artifacts: (value) => { value.metadata.pilot.binary_sha256 = sha('0'); },
@@ -252,29 +255,144 @@ test('replay rejects an empty or mismatched schedule, truncated observations, an
   assert.deepEqual(orphan.finalLeaks, ['untracked mounts ' + uuid(42)]);
 });
 
-test('publisher accepts verified streams and rejects matching empty gzip claims with an orphan mount', async (t) => {
+test('replay rejects a fault that started before its scheduled time', () => {
+  const manifest = structuredClone(bundle.manifest);
+  manifest.fault_plan[0].at += 1;
+  assert.equal(replaySoak({ ...bundle, manifest }).gate, undefined);
+});
+
+test('hosted lease evidence requires expiry after its extended cutoff', () => {
+  const early = structuredClone(lease);
+  early.results[0].expired_observed_ms = early.results[0].extended_expires_ms - 1;
+  assert.equal(verifiedLeases(early, runtime.version, positive), false);
+});
+
+test('hosted lease evidence must match the release and verified soak window', () => {
+  assert.equal(verifiedLeases({ ...lease, runtime_version: 'v1.2.2' }, runtime.version, positive), false);
+  const day = 24 * 3_600_000;
+  for (const shift of [-2 * day, 3 * day]) {
+    const shifted = structuredClone(lease);
+    shifted.started_unix_ms += shift;
+    shifted.finished_unix_ms += shift;
+    for (const field of Object.keys(shifted.results[0]).filter((key) => key.endsWith('_ms'))) {
+      shifted.results[0][field] += shift;
+    }
+    assert.equal(verifiedLeases(shifted, runtime.version, positive), false);
+  }
+  const outsideReceipt = { ...lease, started_unix_ms: trial.extension_acknowledged_ms + 1 };
+  assert.equal(verifiedLeases(outsideReceipt, runtime.version, positive), false);
+});
+
+function publisher(t) {
   const dir = mkdtempSync(join(tmpdir(), 'paperplanes-publisher-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   for (const [name, value] of [['meta.json', metadata], ['lease.json', lease]]) {
     writeFileSync(join(dir, name), JSON.stringify(value));
   }
-  const publish = async (input, observations, samples, destination, label) => {
-    writeFileSync(join(dir, 'run-inputs.json'), JSON.stringify(input));
-    for (const [name, data] of [['events', observations], ['host', samples]]) {
-      writeFileSync(join(dir, name + '.jsonl'), data.map((row) => JSON.stringify(row) + '\n').join(''));
-    }
-    const summary = { ...destination, raw_evidence: await archiveLogs(dir) };
-    writeFileSync(join(dir, 'soak.json'), JSON.stringify(summary));
-    const script = fileURLToPath(new URL('./report.mjs', import.meta.url));
-    execFileSync(process.execPath, [script, '--version', runtime.version, '--metadata', join(dir, 'meta.json'),
-      '--soak', join(dir, 'soak.json'), '--lease', join(dir, 'lease.json'), '--output-dir', join(dir, label)]);
-    return readFileSync(join(dir, label, runtime.version + '.md'), 'utf8');
+  return {
+    dir,
+    async writeBundle({ manifest, events, host }) {
+      writeFileSync(join(dir, 'run-inputs.json'), JSON.stringify(manifest));
+      for (const [name, data] of [['events', events], ['host', host]]) {
+        writeFileSync(join(dir, name + '.jsonl'), data.map((row) => JSON.stringify(row) + '\n').join(''));
+      }
+      return archiveLogs(dir);
+    },
+    render(destination, label, args = []) {
+      writeFileSync(join(dir, 'soak.json'), JSON.stringify(destination));
+      const script = fileURLToPath(new URL('./report.mjs', import.meta.url));
+      const output = join(dir, label);
+      const command = spawnSync(process.execPath, [script, '--version', runtime.version, '--metadata', join(dir, 'meta.json'),
+        '--soak', join(dir, 'soak.json'), '--lease', join(dir, 'lease.json'), '--output-dir', output, ...args], { encoding: 'utf8' });
+      const path = join(output, runtime.version + '.md');
+      return { status: command.status, stderr: command.stderr, output: existsSync(path) ? readFileSync(path, 'utf8') : '' };
+    },
   };
-  assert.match(await publish(bundle.manifest, bundle.events, bundle.host, report, 'positive'), /Release evidence \*\*accepted\*\*/);
+}
+
+test('publisher accepts verified streams and rejects matching empty gzip claims with an orphan mount', async (t) => {
+  const pub = publisher(t);
+  const positiveFiles = await pub.writeBundle(bundle);
+  assert.match(pub.render({ ...report, raw_evidence: positiveFiles }, 'positive').output, /Release evidence \*\*accepted\*\*/);
   const forged = { ...report, final_checkpoint: {
     ...report.final_checkpoint, mounts: [{ pid: 1, instance_id: uuid(42) }],
   } };
-  const output = await publish({ ...bundle.manifest, fault_plan: [] }, [], [], forged, 'forged');
+  const emptyFiles = await pub.writeBundle({ manifest: { ...bundle.manifest, fault_plan: [] }, events: [], host: [] });
+  const { output } = pub.render({ ...forged, raw_evidence: emptyFiles }, 'forged');
   assert.match(output, /Release evidence \*\*pending\*\*/);
   assert.doesNotMatch(output, /Release evidence \*\*accepted\*\*/);
+});
+
+test('a manifest and matching report cannot relabel the run ID in the archived observations', async (t) => {
+  const pub = publisher(t);
+  const relabeled = { ...bundle, manifest: { ...bundle.manifest, run_id: uuid(5000) } };
+  assert.equal(replaySoak(relabeled).gate, undefined);
+  const raw_evidence = await pub.writeBundle(relabeled);
+  const forged = { ...report, run_id: relabeled.manifest.run_id, raw_evidence };
+  assert.equal(await readVerifiedArchive(pub.dir, forged), undefined);
+  assert.match(pub.render(forged, 'relabeled').output, /Release evidence \*\*pending\*\*/);
+});
+
+test('accepted output ignores forged report measurement fields and uses the observation archive', async (t) => {
+  const pub = publisher(t);
+  const genuine = { ...report, raw_evidence: await pub.writeBundle(bundle) };
+  const baseline = pub.render(genuine, 'baseline');
+  assert.equal(baseline.status, 0, baseline.stderr);
+  assert.match(baseline.output, /Release evidence \*\*accepted\*\*/);
+  const pilotSli = positive.faults.find(({ name }) => name === 'pilot-loss').offline_sli;
+  assert.ok(pilotSli.attempts > 0);
+  assert.ok(baseline.output.includes(pilotSli.success + '/' + pilotSli.attempts + ' (100.000%)'));
+  assert.ok(baseline.output.includes(bundle.manifest.density.host.kernel));
+  assert.ok(baseline.output.includes(bundle.manifest.density.host.mount));
+  assert.match(baseline.output, /agent \u00b7 6 concurrent lanes/);
+  assert.match(baseline.output, /8 last pass \u00b7 75\.000%/);
+  assert.match(baseline.output, /## Host interruptions \(2\)/);
+  assert.match(baseline.output, /Workload phases/);
+  assert.match(baseline.output, /test 1050/);
+
+  for (const [label, alter] of Object.entries({
+    continuity: (value) => {
+      value.faults.find(({ name }) => name === 'pilot-loss').offline_sli = {
+        attempts: 99999, success: 99999, success_rate: 1, sentinels: 99999, verified_sentinels: 99999,
+      };
+    },
+    kernel: (value) => { value.host.kernel = 'forged-kernel'; },
+    mount: (value) => { value.host.mount = 'forged-volume'; },
+    profile: (value) => { value.host.profile = { id: 'forged-profile' }; },
+    target: (value) => { value.target = 99999; },
+    knee: (value) => { value.knee = { last_pass: 99999 }; },
+    fraction: (value) => { value.fraction_actual = 999.99; },
+    failedChecks: (value) => { value.faults[0].checks.push({ name: 'forged-check', passed: false }); },
+    interruptions: (value) => {
+      value.host_interruptions.push({ cause: 'forged-interruption', affected_operations: { exec: 99999 } });
+    },
+  })) {
+    const forged = structuredClone(genuine);
+    alter(forged);
+    assert.equal(pub.render(forged, label).output, baseline.output, label);
+  }
+  const alternate = join(pub.dir, 'alternate-exec.jsonl');
+  writeFileSync(alternate, bundle.events.map((row) =>
+    JSON.stringify(row.operation === 'exec' && row.phase === 'test' ? { ...row, phase: 'install' } : row)).join('\n'));
+  assert.equal(pub.render(genuine, 'alternate-exec', ['--exec-events', alternate]).output, baseline.output);
+
+  writeFileSync(join(pub.dir, 'meta.json'), JSON.stringify({ ...metadata, spend_usd: 99999,
+    notes: ['forged-note'], exec_workload: 'forged-workload' }));
+  writeFileSync(join(pub.dir, 'lease.json'), JSON.stringify({ ...lease, success_rate: 99999 }));
+  assert.equal(pub.render(genuine, 'unverified-context').output, baseline.output);
+});
+
+test('accepted documents reject unverified supplemental fault repeats and interrupted soaks', async (t) => {
+  const pub = publisher(t);
+  const genuine = { ...report, raw_evidence: await pub.writeBundle(bundle) };
+  const supplemental = join(pub.dir, 'unverified.json');
+  const prior = { ...report, run_id: uuid(5000), host: { ...report.host, kernel: bundle.manifest.density.host.kernel },
+    host_interruptions: [{ terminal: true, cause: 'forged-interruption', affected_operations: { exec: 99999 } }] };
+  writeFileSync(supplemental, JSON.stringify(prior));
+  for (const flag of ['fault-retry', 'interrupted-soak']) {
+    const denied = pub.render(genuine, flag, ['--' + flag, supplemental]);
+    assert.equal(denied.status, 1);
+    assert.match(denied.stderr, /supplemental runs/);
+    assert.equal(denied.output, '');
+  }
 });

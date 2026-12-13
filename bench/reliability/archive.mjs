@@ -180,7 +180,7 @@ const observationEvent = schema({
   ...fields('time_ms elapsed_ms observed_elapsed_ms fault sample_id warm_sample_id final_sample_id initial_sample_id ' +
     'confirmation_sample_id before_sample_id measured_ms pid unix_ms status'),
   ...fields('run_failed run_incomplete terminal', bool),
-  operation, outcome, name: scenario, service, boot_id: id, injection,
+  operation, outcome, name: scenario, service, boot_id: id, run_id: id, injection,
   cohort: array(cohortEntry), ...fields('fleet ids', array(id)),
   runtime_sha256: hash, pilot_sha256: hash, host_helper_sha256: hash,
 });
@@ -445,13 +445,17 @@ export async function readVerifiedArchive(directory, report) {
     const input = readFileSync(join(directory, archiveNames.inputs));
     if (sha256(input) !== evidence.inputs_sha256) return;
     const manifest = JSON.parse(input);
-    if (manifest.run_id !== report.run_id || manifest.evidence_format !== report.evidence_format ||
+    if (!id(manifest.run_id) || manifest.run_id !== report.run_id || manifest.evidence_format !== report.evidence_format ||
         manifest.provenance !== 'clean' || manifest.harness?.provenance !== 'clean' ||
         manifest.harness.revision !== report.revision || manifest.host_helper_sha256 !== report.host?.helper_sha256 ||
         manifest.clone_hook_evidence?.verified !== true || !Array.isArray(manifest.fault_plan) ||
         !manifest.fault_plan.every((fault) => !fault.hook_evidence || fault.hook_evidence.verified === true)) return;
     const [events, host] = await Promise.all(['events', 'host'].map((kind) =>
       archiveRows(join(directory, archiveNames[kind]), evidence[kind + '_sha256'])));
+    const boundary = events.filter(({ operation, outcome }) =>
+      operation === 'soak' && (outcome === 'start' || outcome === 'finish'));
+    if (boundary.length !== 2 || boundary[0].outcome !== 'start' || boundary[1].outcome !== 'finish' ||
+        boundary.some((row) => row.run_id !== manifest.run_id)) return;
     return { manifest, events, host };
   } catch {
     return;

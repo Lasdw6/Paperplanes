@@ -1336,7 +1336,7 @@ async function main() {
   const fault_plan = plan.map(({ hook, ...fault }) => ({ ...fault, hook_evidence: hook && hookEvidence(hook) }));
   const cloneEvidence = cloneHook ? hookEvidence([cloneHook]) : undefined;
   const { provenance, revision } = await archiveInputs(options.out, { run_id: runId,
-    evidence_format: evidenceFormat, replay_version: 1, options: archivedOptions, density, fault_plan,
+    evidence_format: evidenceFormat, replay_version: 1, options: { ...archivedOptions, seconds, fraction }, density, fault_plan,
     host_helper_sha256: meta.helper_sha256 ?? null, clone_hook_evidence: cloneEvidence });
   const hooks_verified = (!cloneHook || cloneEvidence.verified) &&
     fault_plan.every((fault) => !fault.hook_evidence || fault.hook_evidence.verified);
@@ -1373,7 +1373,7 @@ async function main() {
     report.started_unix_ms = Date.now();
     started = performance.now();
     deadline = started + duration;
-    record({ operation: 'soak', outcome: 'start', time_ms: report.started_unix_ms, warm_sample_id: warmed.sample_id,
+    record({ operation: 'soak', outcome: 'start', run_id: runId, time_ms: report.started_unix_ms, warm_sample_id: warmed.sample_id,
       runtime_sha256: meta.services['paperplanes-server']?.sha256, pilot_sha256: meta.pilot_sha256,
       host_helper_sha256: meta.helper_sha256 }, started);
     save();
@@ -1422,7 +1422,7 @@ async function main() {
     }
     if (started !== undefined) observeHostState();
     await counterRefresh;
-    record({ operation: 'soak', outcome: 'finish', measured_ms: measuredMs,
+    record({ operation: 'soak', outcome: 'finish', run_id: runId, measured_ms: measuredMs,
       final_sample_id: report.final_checkpoint?.sample_id, terminal: Boolean(terminalInterruption),
       run_incomplete: Boolean(report.run_incomplete),
       run_failed: Boolean(report.error || report.host_state_error || report.cleanup_error ||

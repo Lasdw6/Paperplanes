@@ -98,6 +98,7 @@ The lease probe configuration contains the fields below. Use the private loopbac
 ~~~json
 {
   "management_url": "http://127.0.0.1:8081",
+  "runtime_version": "v0.1.0-alpha.15",
   "account_id": "reliability-account",
   "host_id": "release-test-host",
   "profile_revision": "rev-1",
@@ -110,15 +111,15 @@ The lease probe configuration contains the fields below. Use the private loopbac
 node bench/reliability/lease.mjs --config hosted.json --trials 10 \
   --out lease.json --approve-delete-created
 node bench/reliability/report.mjs --version "$RUNTIME_VERSION" --soak soak/report.json \
-  --exec-events soak/events.jsonl --lease lease.json --metadata release-metadata.json \
+  --lease lease.json --metadata release-metadata.json \
   --pilot-output-dir "$PILOT_CHECKOUT/docs/reliability"
 ~~~
 
-The generator uses [the report template](template.md) and reads the Pilot report version from `pilot.version` in the shared metadata. Commit the metadata to the evidence bundle and link it from both reports. The generator inputs contain measurements and release provenance. Keep private probe configuration and credential files outside the committed evidence. The event input can be JSONL or gzip-compressed JSONL.
+The generator uses [the report template](template.md) and reads the Pilot report version from `pilot.version` in the shared metadata. Commit the metadata to the evidence bundle and link it from both reports. Keep private probe configuration and credential files outside the committed evidence. Set `runtime_version` to the installed release on the hosted lease fixture. Run the lease trial during the verified soak or within 24 hours before or after it.
 
-Pass `--fault-retry report.json` for each repeat on the same host and runtime build. The report displays both observations and keeps the steady-state SLIs from the original soak.
+For a pending report, pass `--fault-retry report.json` for each repeat on the same host and runtime build. The report displays both observations and keeps the steady-state SLIs from the original soak.
 
-Pass `--interrupted-soak report.json` for each prior soak ended by verified host loss on the same runtime build. Link its raw evidence in the release metadata. The report includes those host interruptions alongside any reboot in the primary soak. A terminally interrupted primary soak leaves release evidence pending.
+For a pending report, use `--interrupted-soak report.json` to include prior host-loss observations on the same runtime build. A terminally interrupted primary soak leaves release evidence pending. Accepted reports use a single replayed soak and reject supplemental run inputs. Their exec-tail analysis uses the verified archive. Pending reports can use `--exec-events` to analyze a separate JSONL or gzip-compressed JSONL file.
 
 | Key | Value |
 | --- | --- |
@@ -132,4 +133,4 @@ Pass `--interrupted-soak report.json` for each prior soak ended by verified host
 | `owner_decision` | HTTPS link to the owner's explicit acceptance and rationale for a flagged or incomplete gate |
 | `spend_usd`, `spend_basis`, `notes` | Cost, how it was measured or estimated, and observation limits |
 
-The publish workflow requires at least six measured soak hours, executed required faults, lease attempts, final resource evidence, and matching build provenance. The report includes the harness gate and missing evidence so reviewers can distinguish a full gate pass from an owner-approved exception.
+Publication requires an accepted report backed by a replayed release gate PASS, verified hosted lease trials, and matching build provenance. The report records the gate and missing evidence for pending runs.

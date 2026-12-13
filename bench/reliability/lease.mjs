@@ -17,6 +17,9 @@ const trials = Number(options.trials);
 if (!options.config || !options.out || !options['approve-delete-created'] ||
     !Number.isSafeInteger(trials) || trials < 1 || trials > 1000) throw new Error(usage);
 const config = JSON.parse(readFileSync(options.config, 'utf8'));
+if (typeof config.runtime_version !== 'string' || !/^v\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(config.runtime_version)) {
+  throw new Error('Provide the installed runtime release in runtime_version');
+}
 const origin = new URL(config.management_url);
 if (origin.protocol !== 'http:' || !['127.0.0.1', '[::1]'].includes(origin.hostname) ||
     origin.username || origin.password || origin.pathname !== '/' || origin.search || origin.hash) {
@@ -153,6 +156,7 @@ async function trial() {
   }
 }
 
+const started_unix_ms = Date.now();
 let error;
 try {
   const inventory = await request('/sandboxes/list', { ...scope, limit: 1 });
@@ -163,6 +167,7 @@ try {
 }
 const attempts = results.filter((trial) => trial.outcome !== 'setup-failed').length;
 const success = results.filter((trial) => trial.outcome === 'ok').length;
-writeFileSync(options.out, JSON.stringify({ run_id: runId, trials, attempts, success,
+writeFileSync(options.out, JSON.stringify({ run_id: runId, runtime_version: config.runtime_version,
+  started_unix_ms, finished_unix_ms: Date.now(), trials, attempts, success,
   success_rate: attempts ? success / attempts : null, results, error }, null, 2) + '\n', { flag: 'wx' });
 if (success !== trials || error || results.some((trial) => trial.cleanup_error)) process.exitCode = 1;

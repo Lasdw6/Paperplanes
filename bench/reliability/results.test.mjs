@@ -382,6 +382,17 @@ for (const [name, strip] of Object.entries({
   });
 }
 
+test('release PASS requires a verified evidence archive', () => {
+  const { sli, faults, leaks, duration, release, provenance, proof } = passingRelease();
+  assert.equal(releaseGate(sli, faults, leaks, duration, release, provenance, { ...proof, archived: false }).status, 'incomplete');
+});
+
+test('guest OOM requires an increase in the guest OOM-kill counter', () => {
+  const fault = passingFault('guest-oom');
+  fault.injection.oom_kill_delta = 0;
+  assert.equal(scoreFault(fault, 2), 'incomplete');
+});
+
 test('post-recovery workload failures count in the steady release gate', () => {
   const counters = new SoakCounters();
   const duration = 24 * 3600_000;

@@ -309,6 +309,7 @@ function replayFault(current, context) {
     const verified = agents.length > 0 && continuity.success_rate === 1 && continuity.verified_sentinels === agents.length;
     if (spec.held) check('existing guest work served throughout the held fault', continuity, verified);
     if (spec.pilot || spec.available) {
+      fault.offline_sli = continuity;
       check('controller connection loss confirmed', undefined, injected.control_plane_disconnected === true);
       check('controller connection restored', undefined, injected.control_plane_reconnected === true);
       check('existing agent sandboxes served while controller was unreachable', continuity, verified);
@@ -341,7 +342,8 @@ export function replaySoak({ manifest, events, host }) {
   const start = only(events, (row) => row.operation === 'soak' && row.outcome === 'start');
   const finish = only(events, (row) => row.operation === 'soak' && row.outcome === 'finish');
   const scheduled = schedule(events, manifest.fault_plan, duration);
-  if (!start || !finish || !scheduled) return {};
+  if (!start || !finish || !scheduled || !manifest.run_id ||
+      start.run_id !== manifest.run_id || finish.run_id !== manifest.run_id) return {};
   const byId = new Map(host.map((sample) => [sample.sample_id, sample]));
   if (byId.size !== host.length || host.some((sample) => !Number.isSafeInteger(sample.sample_id))) return {};
   const interruptions = [];
@@ -406,7 +408,10 @@ export function replaySoak({ manifest, events, host }) {
   };
   const gate = releaseGate(slis.steady, faults, finalLeaks, duration, manifest.options?.release, manifest.provenance, proof);
   const matchingFaults = scheduled.every((entry, index) => entry.end.outcome === faults[index].status);
-  return { gate, slis, finalLeaks, final, faults, duration, proof, matchingFaults, start };
+  const hostInterruptions = interruptions.map((item) => ({
+    ...item, affected_operations: counters.interruptions.get(item) ?? {},
+  }));
+  return { gate, slis, finalLeaks, final, faults, duration, proof, matchingFaults, start, hostInterruptions };
 }
 
 export function matchesReplay(replayed, report) {
