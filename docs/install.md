@@ -464,7 +464,9 @@ startup uses the durable jail records and live cgroups to reattach
 sandbox VMs, including sandboxes created after an upgrade. Startup stops
 before cleanup if a populated cgroup cannot be verified. The node
 preserves a verified survivor's TAP and firewall rules if the host veth
-is already absent. Hosted leases retain their owner-watchdog behavior.
+is already absent. Hosted workloads stop when their lease owner exits.
+If the watchdog exits with the node, the next startup stops any remaining
+VM with a verified hosted lease and preserves its disk.
 
 Check the reattach protocol compiled into each verified bundle.
 

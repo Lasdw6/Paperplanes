@@ -1171,6 +1171,7 @@ mod tests {
             removing: AtomicBool::new(false),
             exited: AtomicBool::new(false),
             backup_resume_failed: AtomicBool::new(false),
+            reattached_paused: AtomicBool::new(false),
             clone_pending: AtomicBool::new(true),
             spawned: AtomicBool::new(true),
             warm_profile: Some("agent".into()),

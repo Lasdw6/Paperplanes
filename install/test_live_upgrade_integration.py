@@ -280,6 +280,36 @@ fi
         self.assertEqual(handoff["state"], "cold_rollback")
         self.assertEqual(handoff["survivors"], [])
 
+    def test_recover_rejects_invalid_transaction_ids_before_stopping_or_restoring(self):
+        self.run_transaction("kill", -9, interrupted=True)
+        backup = self.root / "data/node/upgrade-backup"
+        transaction = backup / "transaction.json"
+        original = json.loads(transaction.read_text())
+        handoff = self.root / "data/node/upgrade-handoff.json"
+        prior_handoff = handoff.read_bytes()
+        services = self.root / "services"
+        prior_services = services.read_bytes()
+        for field in ("boot_id", "operation_id"):
+            for invalid in (None, "bad-id", "-" * 36, "00000000-0000-0000-0000-000000000000", str(uuid4())):
+                with self.subTest(field=field, invalid=invalid):
+                    record = dict(original)
+                    if invalid is None:
+                        del record[field]
+                    else:
+                        record[field] = invalid
+                    transaction.write_text(json.dumps(record))
+                    result = self.run_transaction("recover", 1, interrupted=True)
+                    self.assertIn("Backup retained", result.stderr)
+                    self.assertEqual(services.read_bytes(), prior_services)
+                    self.assertEqual(handoff.read_bytes(), prior_handoff)
+                    self.assertEqual((self.root / "binary").read_bytes(), b"candidate binary")
+                    self.assertTrue((self.database.parent / ".paperplanes-upgrade").exists())
+                    self.assertTrue((backup / "swap-ready").exists())
+
+        transaction.write_text(json.dumps(original))
+        self.run_transaction("recover")
+        self.assert_prior_restored()
+
     def test_impossible_reattach_leaves_the_restored_catalog_open_read_only(self):
         result = self.run_transaction("unattach", 1, degraded=True)
         self.assertIn("API catalog is read-only", result.stderr)

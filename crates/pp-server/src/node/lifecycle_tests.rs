@@ -52,6 +52,7 @@ struct TestVmm {
     fail_template_cleanup: Option<Arc<AtomicBool>>,
     template: Mutex<Option<Uuid>>,
     warm_pools: Arc<Mutex<BTreeMap<String, RecoveryCheck<WarmPoolStatus>>>>,
+    reattached_paused: Arc<Mutex<Vec<Uuid>>>,
 }
 
 impl TestVmm {
@@ -74,6 +75,7 @@ impl TestVmm {
             fail_template_cleanup: None,
             template: Mutex::new(None),
             warm_pools: Arc::default(),
+            reattached_paused: Arc::default(),
         }
     }
 }
@@ -294,6 +296,10 @@ impl Vmm for TestVmm {
         self.driver.inventory()
     }
 
+    fn reattached_paused(&self) -> Result<Vec<Uuid>, VmmError> {
+        Ok(self.reattached_paused.lock().unwrap().clone())
+    }
+
     fn warm_pool_health(&self) -> BTreeMap<String, RecoveryCheck<WarmPoolStatus>> {
         self.warm_pools.lock().unwrap().clone()
     }
@@ -451,6 +457,49 @@ async fn recovery_health_reports_failure_streaks_without_changing_liveness() {
         WarmPoolStatus::Preparing
     );
     assert!(!warm_failure.warm_pools["other"].degraded);
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reattached_pause_degrades_health_only_for_a_running_catalog_entry() {
+    let artifacts = tempfile::tempdir().unwrap();
+    let fixture = TestVmm::new(artifacts.path().to_owned());
+    let paused = Arc::clone(&fixture.reattached_paused);
+    let (address, server) = serve_fixture(fixture).await;
+    spawn_blocking(move || {
+        let profile = pp_profile::built_in_profiles().unwrap().remove(0);
+        let request = CreateSandbox {
+            profile_id: profile.id.clone(),
+            labels: Default::default(),
+        };
+        let runtime = Runtime::new(
+            Store::in_memory("reattached-pause").unwrap(),
+            &[profile],
+            Some(client(address)),
+            NonZeroU32::MIN,
+        )
+        .unwrap();
+        let CreateOutcome::Ready(sandbox, _publication) = runtime
+            .create(&request, None, Instant::now(), Instant::now())
+            .unwrap()
+        else {
+            panic!("expected a new sandbox");
+        };
+        runtime.publish_sandbox(sandbox.id).unwrap();
+        paused.lock().unwrap().push(sandbox.id);
+        runtime.maintain(false).unwrap();
+        let health = runtime.recovery_health();
+        assert!(health.degraded);
+        assert_eq!(health.unexpected_paused_sandboxes, 1);
+
+        runtime.set_state(sandbox.id, SandboxState::Paused).unwrap();
+        runtime.maintain(false).unwrap();
+        let health = runtime.recovery_health();
+        assert!(!health.degraded);
+        assert_eq!(health.unexpected_paused_sandboxes, 0);
+    })
+    .await
+    .unwrap();
     server.abort();
 }
 

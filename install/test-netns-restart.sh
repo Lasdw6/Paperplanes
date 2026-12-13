@@ -76,7 +76,7 @@ with socket.socket(socket.AF_UNIX) as listener:
         conn, _ = listener.accept()
         with conn:
             conn.recv(4096)
-            conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
+            conn.sendall(b'HTTP/1.1 200 OK\r\nContent-Length: 19\r\n\r\n{"state":"Running"}')
 PY
     peer=$!
     peers+=("$peer")

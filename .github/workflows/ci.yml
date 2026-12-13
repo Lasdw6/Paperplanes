@@ -151,6 +151,7 @@ jobs:
             exec "$1" --ignored --exact firecracker::reattach_integration::survivor_and_new_vm_do_not_reuse_network_slots
           ' sh "$test_bin"
           sudo bash install/test-netns-restart.sh "$test_bin"
+          sudo "$test_bin" --ignored --exact firecracker::reattach_integration::startup_fences_hosted_compute_after_the_watchdog_dies
 
   static-linux:
     runs-on: ubuntu-latest

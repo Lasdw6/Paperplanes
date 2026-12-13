@@ -169,6 +169,7 @@ struct Machine {
     removing: AtomicBool,
     exited: AtomicBool,
     backup_resume_failed: AtomicBool,
+    reattached_paused: AtomicBool,
     clone_pending: AtomicBool,
     spawned: AtomicBool,
     warm_profile: Option<String>,
@@ -440,6 +441,15 @@ impl Firecracker {
             let saved_limit = record.disk_rate_limit;
             let internal = record.owner == Some(MachineOwner::Internal);
             let warm_profile = record.warm_profile.clone();
+            let backup_resume_failed = AtomicBool::new(false);
+            let paused = backup::recover_capture_pause(
+                id,
+                &directory,
+                record.uid,
+                &peer.state,
+                &backup_resume_failed,
+            )
+            .map_err(driver_error)?;
             let arc = Arc::new(Machine {
                 directory,
                 record,
@@ -461,7 +471,8 @@ impl Firecracker {
                 spawned: AtomicBool::new(true),
                 warm_profile,
                 recovered_internal: internal,
-                backup_resume_failed: AtomicBool::new(false),
+                backup_resume_failed,
+                reattached_paused: AtomicBool::new(paused && !internal),
                 updated_disk_rate_limit: Mutex::new(saved_limit),
             });
             {
@@ -636,6 +647,7 @@ impl Firecracker {
             removing: AtomicBool::new(false),
             exited: AtomicBool::new(false),
             backup_resume_failed: AtomicBool::new(false),
+            reattached_paused: AtomicBool::new(false),
             spawned: AtomicBool::new(false),
             clone_pending: AtomicBool::new(warm_profile.is_some()),
             warm_profile,
@@ -1309,12 +1321,10 @@ impl Vmm for Firecracker {
 
     fn resume(&self, id: Uuid) -> Result<(), VmmError> {
         let machine = self.machine(id)?;
-        {
-            let _lifecycle = machine.lifecycle.lock().map_err(lock_error)?;
-            machine
-                .api("PATCH", "/vm", json!({"state":"Resumed"}))
-                .map_err(driver_error)?;
-        }
+        let _lifecycle = machine.lifecycle.lock().map_err(lock_error)?;
+        machine
+            .api("PATCH", "/vm", json!({"state":"Resumed"}))
+            .map_err(driver_error)?;
         let check = CreateCheck::default();
         if let Err(error) = machine
             .wait_guest(None, check)
@@ -1327,6 +1337,9 @@ impl Vmm for Firecracker {
             }
             return Err(driver_error(error));
         }
+        machine.reattached_paused.store(false, Ordering::Release);
+        backup::clear_capture_pause(&machine.directory).map_err(driver_error)?;
+        machine.backup_resume_failed.store(false, Ordering::Release);
         Ok(())
     }
 
@@ -1424,6 +1437,17 @@ impl Vmm for Firecracker {
             .iter()
             .filter_map(|(id, vm)| {
                 (!vm.internal.load(Ordering::Acquire) && !vm.exited.load(Ordering::Acquire))
+                    .then_some(*id)
+            })
+            .collect())
+    }
+
+    fn reattached_paused(&self) -> Result<Vec<Uuid>, VmmError> {
+        Ok(self
+            .machines()?
+            .iter()
+            .filter_map(|(id, vm)| {
+                (vm.reattached_paused.load(Ordering::Acquire) && !vm.exited.load(Ordering::Acquire))
                     .then_some(*id)
             })
             .collect())
@@ -1814,8 +1838,12 @@ impl Firecracker {
         let _lifecycle = machine.lifecycle.lock().map_err(lock_error)?;
         machine
             .api_checked("PATCH", "/vm", json!({"state":"Paused"}), check)
-            .map(|_| ())
-            .map_err(driver_error)
+            .map_err(driver_error)?;
+        // This pause is now owned by the caller, even if it was already
+        // paused by a failed backup. Recovery must leave it paused.
+        backup::clear_capture_pause(&machine.directory).map_err(driver_error)?;
+        machine.backup_resume_failed.store(false, Ordering::Release);
+        Ok(())
     }
 
     fn capture_snapshot(
@@ -2115,7 +2143,7 @@ impl Machine {
     }
 
     fn state(&self, check: CreateCheck<'_>, timeout: Duration) -> io::Result<String> {
-        api(
+        socket::vm_state(api(
             &self.root().join("api.sock"),
             self.uid(),
             "GET",
@@ -2123,10 +2151,7 @@ impl Machine {
             serde_json::Value::Null,
             check,
             timeout,
-        )?["state"]
-            .as_str()
-            .map(str::to_owned)
-            .ok_or_else(|| io::Error::other("Firecracker did not report its VM state"))
+        )?)
     }
 
     fn wait_api(&self, check: CreateCheck<'_>) -> io::Result<()> {
@@ -2912,21 +2937,6 @@ fn startup_inventory(
             )));
         }
         let jail = instances.join(physical.to_string());
-        if jail.join("retain.json").try_exists()? {
-            // Hosted leases intentionally terminate when their owner exits.
-            // Allow the watchdog to finish, without killing or forgetting a live VM.
-            let deadline = Instant::now() + Duration::from_secs(2);
-            while survivor_populated(cgroups, physical)? {
-                if Instant::now() >= deadline {
-                    return Err(io::Error::other(format!(
-                        "hosted VM {physical} still has a live lease owner"
-                    )));
-                }
-                thread::sleep(Duration::from_millis(20));
-            }
-            departed.push(physical);
-            continue;
-        }
         let path = jail.join("vm.json");
         let mut record: MachineRecord = read_json(&path).map_err(|error| {
             io::Error::other(format!(
@@ -2934,6 +2944,31 @@ fn startup_inventory(
             ))
         })?;
         validate_machine_record(&jail, physical, &record)?;
+        if let Some(sandbox) = retained::hosted_lease_sandbox(&jail)? {
+            if record
+                .owner
+                .is_some_and(|owner| owner != MachineOwner::Sandbox(sandbox))
+            {
+                return Err(io::Error::other(format!(
+                    "hosted lease owner does not match VM {physical}"
+                )));
+            }
+            // The node lock excludes the previous lease owner. Give its
+            // watchdog time to fence compute. If it died too, finish fencing.
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while survivor_populated(cgroups, physical)? {
+                if Instant::now() >= deadline {
+                    host::remove_cgroup_at(&cgroups.join(physical.to_string()))?;
+                    tracing::warn!(
+                        sandbox = %sandbox, instance = %physical, "fenced abandoned hosted compute"
+                    );
+                    break;
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+            departed.push(physical);
+            continue;
+        }
         let peer = match probe_survivor(&record, cgroups) {
             Ok(peer) => peer,
             Err(_) if !survivor_populated(cgroups, physical)? => {
@@ -3266,6 +3301,7 @@ mod tests {
             removing: AtomicBool::new(false),
             exited: AtomicBool::new(false),
             backup_resume_failed: AtomicBool::new(false),
+            reattached_paused: AtomicBool::new(false),
             clone_pending: AtomicBool::new(false),
             spawned: AtomicBool::new(true),
             warm_profile: None,

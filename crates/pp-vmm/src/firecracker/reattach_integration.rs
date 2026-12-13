@@ -93,6 +93,97 @@ fn rejects_wrong_firecracker_peer() {
 }
 
 #[test]
+#[ignore = "requires a writable cgroup v2 hierarchy on a dedicated Linux fixture"]
+fn startup_fences_hosted_compute_after_the_watchdog_dies() {
+    use std::{os::unix::process::ExitStatusExt, process::Command};
+
+    let instances = tempfile::tempdir().unwrap();
+    let retained = tempfile::tempdir().unwrap();
+    let cgroups = tempfile::Builder::new()
+        .prefix("pp-lease-recovery-")
+        .tempdir_in("/sys/fs/cgroup")
+        .unwrap();
+    let id = Uuid::new_v4();
+    let sandbox = Uuid::new_v4();
+    let jail = instances.path().join(id.to_string());
+    let root = jail.join("root");
+    fs::create_dir_all(&root).unwrap();
+    let profile = pp_profile::built_in_profiles().unwrap().remove(0);
+    super::write_json(
+        &jail.join("vm.json"),
+        &MachineRecord {
+            id,
+            slot: 0,
+            uid: UID_BASE,
+            root,
+            network: Network::new(id, 0),
+            swap_mib: 0,
+            numa_node: None,
+            config: MachineConfig {
+                placement: None,
+                image: crate::FakeVmm::default()
+                    .prepare_image(&profile.guest)
+                    .unwrap(),
+                resources: profile.resources,
+                max_per_node: None,
+                egress: profile.egress,
+                readiness: profile.readiness,
+            },
+            disk_rate_limit: None,
+            reserved_disk_mib: 0,
+            owner: Some(MachineOwner::Sandbox(sandbox)),
+            warm_profile: None,
+        },
+    )
+    .unwrap();
+    super::write_json(
+        &jail.join("retain.json"),
+        &serde_json::json!({
+            "sandbox_id": sandbox, "disk_mib": 32,
+            "lease": {"revision": 2, "expires_at_ms": u64::MAX}
+        }),
+    )
+    .unwrap();
+    let group = cgroups.path().join(id.to_string());
+    fs::create_dir(&group).unwrap();
+    // The guest is alive but there is no lease watchdog to terminate it.
+    let mut process = Command::new("sleep").arg("infinity").spawn().unwrap();
+    fs::write(group.join("cgroup.procs"), process.id().to_string()).unwrap();
+    let recovered = startup_inventory(instances.path(), cgroups.path(), None, false);
+    let fenced = !group.exists();
+    if !fenced && process.try_wait().unwrap().is_none() {
+        process.kill().unwrap();
+    }
+    let status = process.wait().unwrap();
+    if group.exists() {
+        fs::remove_dir(&group).unwrap();
+    }
+    fs::remove_dir(cgroups.path()).unwrap();
+    let (adopted, departed) = recovered.unwrap();
+    assert!(adopted.is_empty());
+    assert_eq!(departed, [id]);
+    assert!(fenced, "startup returned before abandoned compute stopped");
+    assert_eq!(status.signal(), Some(libc::SIGKILL));
+    assert_eq!(
+        super::retained::recover_retained(
+            instances.path(),
+            retained.path(),
+            Uuid::new_v4(),
+            &departed,
+        )
+        .unwrap(),
+        32
+    );
+    assert!(
+        retained
+            .path()
+            .join(sandbox.to_string())
+            .join("vm.json")
+            .exists()
+    );
+}
+
+#[test]
 #[ignore = "requires root in a dedicated Linux mount and network namespace"]
 fn survivor_and_new_vm_do_not_reuse_network_slots() {
     use std::{
@@ -152,7 +243,7 @@ while True:
     conn, _ = listener.accept()
     with conn:
         conn.recv(4096)
-        conn.sendall(b'HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}')
+        conn.sendall(b'HTTP/1.1 200 OK\r\nContent-Length: 19\r\n\r\n{"state":"Running"}')
 "#;
     let spawn_peer = |socket: &std::path::Path, uid: u32, network: &Network| {
         let mut child = Command::new("nsenter")

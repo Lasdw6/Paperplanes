@@ -5,7 +5,7 @@
 
 acquire_node_lock() {
     if [[ -n "${node_lock_fd:-}" ]]; then return 0; fi
-    exec {node_lock_fd}<>"$data/node/node.lock"
+    exec {node_lock_fd}<>"$data/node/node.lock" || return 1
     if ! flock --nonblock "$node_lock_fd"; then
         release_node_lock
         echo "Drain sandboxes and stop the runtime services and node socket before installing." >&2
@@ -15,7 +15,7 @@ acquire_node_lock() {
 
 release_node_lock() {
     if [[ -n "${node_lock_fd:-}" ]]; then
-        exec {node_lock_fd}>&-
+        exec {node_lock_fd}>&- || return 1
         node_lock_fd=
     fi
 }
@@ -29,7 +29,9 @@ atomic_install() (
 )
 
 upgrade_journal() {
-    printf '%s %s\n' "$(date -Is)" "$*" >>"$data/node/upgrade-handoff.journal"
+    local timestamp
+    timestamp="$(date -Is)" || return 1
+    printf '%s %s\n' "$timestamp" "$*" >>"$data/node/upgrade-handoff.journal"
 }
 
 node_survivors() {
@@ -244,7 +246,7 @@ sync_live_upgrade_paths() {
 }
 
 restore_upgrade_backup() {
-    local path saved staged present index=0 database="$state_dir/runtime.sqlite3"
+    local path saved staged present prior restored directory index=0 database="$state_dir/runtime.sqlite3"
     # Validate the full backup before removing WAL files or replacing anything.
     while IFS=$'\t' read -r present path; do
         saved="$upgrade_backup/$index"
@@ -271,17 +273,22 @@ restore_upgrade_backup() {
                 return 1
             fi
             if [[ -L "$saved" ]]; then
-                [[ -L "$path" && "$(readlink -- "$saved")" == "$(readlink -- "$path")" ]] || return 1
+                [[ -L "$path" ]] || return 1
+                prior="$(readlink -- "$saved")" || return 1
+                restored="$(readlink -- "$path")" || return 1
             else
                 cmp -s -- "$saved" "$path" || return 1
-                [[ "$(stat -c '%u:%g:%a' -- "$saved")" == "$(stat -c '%u:%g:%a' -- "$path")" ]] || return 1
+                prior="$(stat -c '%u:%g:%a' -- "$saved")" || return 1
+                restored="$(stat -c '%u:%g:%a' -- "$path")" || return 1
                 sync -- "$path" || return 1
             fi
+            [[ "$prior" == "$restored" ]] || return 1
         else
             rm -f -- "$path" || return 1
             [[ ! -e "$path" && ! -L "$path" ]] || return 1
         fi
-        sync -- "$(dirname -- "$path")" || return 1
+        directory="$(dirname -- "$path")" || return 1
+        sync -- "$directory" || return 1
         index=$(( index + 1 ))
     done <"$upgrade_backup/paths"
 }
@@ -321,8 +328,8 @@ degraded_rollback() {
 }
 
 rollback_live_upgrade() {
-    local own_handoff=0 state='' boot status
-    if with_handoff_lock begin_rollback_locked; then
+    local record state='' boot status
+    if record="$(with_handoff_lock begin_rollback_locked)"; then
         upgrade_journal "rollback requested" || :
     else
         status=$?
@@ -330,11 +337,7 @@ rollback_live_upgrade() {
         return "$status"
     fi
     boot="$(current_boot_id)" || return 1
-    if [[ -n "$live_upgrade_operation_id" && -f "$handoff" ]] &&
-       jq -e --arg op "$live_upgrade_operation_id" '.operation_id == $op' "$handoff" >/dev/null; then
-        own_handoff=1
-    fi
-    if (( own_handoff || live_upgrade_swap_started )); then
+    if [[ -n "$record" ]] || (( live_upgrade_swap_started )); then
         systemctl stop paperplanes-server.service || return 1
         systemctl stop paperplanes-node.socket paperplanes-node.service || return 1
         acquire_node_lock || return 1
@@ -376,24 +379,37 @@ rollback_live_upgrade() {
 read_recovery_handoff_locked() {
     local path record
     for path in "$handoff" "$data/node/upgrade-handoff.completed.json"; do
-        if [[ -f "$path" ]] &&
-           record="$(jq -ce --arg op "$live_upgrade_operation_id" 'select(.version == 4 and .operation_id == $op)' "$path")"; then
+        if [[ ! -e "$path" && ! -L "$path" ]]; then continue; fi
+        [[ -f "$path" && ! -L "$path" ]] || return 1
+        record="$(jq -sc --arg op "$live_upgrade_operation_id" '
+            if length != 1 or (.[0] | type != "object") then error("invalid upgrade handoff")
+            else .[0] | select(.operation_id == $op) |
+                if .version == 4 then . else error("unknown upgrade handoff version") end
+            end
+        ' "$path")" || return 1
+        if [[ -n "$record" ]]; then
             printf '%s\n' "$record"
-            return 0
+            return
         fi
     done
+    return 0
 }
 
 begin_rollback_locked() {
     local record phase
     record="$(read_recovery_handoff_locked)" || return 1
-    if [[ -n "$record" && ! -e "$upgrade_gate" && ! -L "$upgrade_gate" ]]; then
+    if [[ -n "$record" ]]; then
         phase="$(jq -er .state <<<"$record")" || return 1
         case "$phase" in
-            committed|rolled_back|cold_rollback) return 2 ;;
+            committed|rolled_back|cold_rollback)
+                if [[ ! -e "$upgrade_gate" && ! -L "$upgrade_gate" ]]; then return 2; fi
+                ;;
+            pending|rollback_pending|rollback_degraded) ;;
+            *) return 1 ;;
         esac
     fi
     if (( live_upgrade_swap_started )); then create_upgrade_gate_locked || return 1; fi
+    printf '%s' "$record"
 }
 
 recover_interrupted_upgrade() {
@@ -401,33 +417,55 @@ recover_interrupted_upgrade() {
         echo "No interrupted live upgrade to recover."
         return 0
     fi
-    local record="$upgrade_backup/transaction.json" saved_handoff boot recovery_work
+    local record="$upgrade_backup/transaction.json" saved_handoff phase boot recovery_work
     if [[ ! -f "$record" ]]; then
         if [[ ! -e "$upgrade_gate" && ! -e "$upgrade_backup/swap-ready" && ! -e "$upgrade_backup/paths" ]]; then
             # The transaction intent is written before the first service stop.
             rm -rf -- "$upgrade_backup"
-            return 0
+            return
         fi
         echo "The live-upgrade recovery record is missing. Backup retained at $upgrade_backup." >&2
         return 1
     fi
-    live_upgrade_operation_id="$(jq -er '.operation_id | select(test("^[0-9a-f-]{36}$"))' "$record")"
-    live_upgrade_boot_id="$(jq -er '.boot_id | select(test("^[0-9a-f-]{36}$"))' "$record")"
-    boot="$(current_boot_id)"
-    saved_handoff="$(with_handoff_lock read_recovery_handoff_locked)"
+    local uuid='^(?!00000000-0000-0000-0000-000000000000$)[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+    if ! live_upgrade_operation_id="$(jq -ers --arg uuid "$uuid" 'select(length == 1) | .[0].operation_id | strings | select(test($uuid))' "$record")" ||
+       ! live_upgrade_boot_id="$(jq -ers --arg uuid "$uuid" 'select(length == 1) | .[0].boot_id | strings | select(test($uuid))' "$record")"; then
+        echo "The live-upgrade recovery record has an invalid operation or boot ID. Backup retained at $upgrade_backup." >&2
+        return 1
+    fi
+    boot="$(current_boot_id | jq -eR --arg uuid "$uuid" 'select(test($uuid))' -r)" || return 1
+    saved_handoff="$(with_handoff_lock read_recovery_handoff_locked)" || return 1
     if [[ -n "$saved_handoff" ]]; then
+        phase="$(jq -er .state <<<"$saved_handoff")" || return 1
+        case "$phase" in
+            pending|rollback_pending|committed|rolled_back)
+                if ! jq -e --arg boot "$live_upgrade_boot_id" '.boot_id == $boot' <<<"$saved_handoff" >/dev/null; then
+                    echo "The live-upgrade recovery record disagrees with the handoff boot ID. Backup retained at $upgrade_backup." >&2
+                    return 1
+                fi
+                ;;
+        esac
         if [[ "$live_upgrade_boot_id" == "$boot" ]]; then
-            live_upgrade_survivors="$(jq -cer '[.survivors[] | {key: .sandbox_id, value: .instance_id}] | from_entries' <<<"$saved_handoff")"
+            live_upgrade_survivors="$(jq -cer --arg uuid "$uuid" --arg boot "$boot" '
+                def valid_uuid: if type == "string" then test($uuid) else false end;
+                select(.boot_id == $boot) | .survivors
+                | select(type == "array" and all(.[];
+                    (.sandbox_id | valid_uuid) and (.instance_id | valid_uuid)
+                ))
+                | select(length == (map(.sandbox_id) | unique | length)
+                    and length == (map(.instance_id) | unique | length))
+                | map({key: .sandbox_id, value: .instance_id}) | from_entries
+            ' <<<"$saved_handoff")" || return 1
         fi
     fi
     if [[ -f "$upgrade_backup/swap-ready" ]]; then
-        if [[ "$live_upgrade_boot_id" == "$boot" && -z "$saved_handoff" ]]; then
+        if [[ -z "$saved_handoff" ]]; then
             echo "The live-upgrade survivor record is missing. Backup retained at $upgrade_backup." >&2
             return 1
         fi
         live_upgrade_swap_started=1
     fi
-    recovery_work="$(mktemp -d)"
+    recovery_work="$(mktemp -d)" || return 1
     if ! (
         trap 'rm -rf -- "$recovery_work"' EXIT
         work="$recovery_work" rollback_live_upgrade

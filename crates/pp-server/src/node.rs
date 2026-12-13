@@ -142,6 +142,8 @@ pub(crate) enum NodeReply {
     Inventory {
         machines: Vec<Uuid>,
         untracked_jails: Vec<Uuid>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        reattached_paused: Vec<Uuid>,
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
         warm_pools: BTreeMap<String, RecoveryCheck<WarmPoolStatus>>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -761,6 +763,7 @@ pub(crate) fn apply(
             return Ok(NodeReply::Inventory {
                 machines: vmm.inventory()?,
                 untracked_jails: vmm.untracked_jails()?,
+                reattached_paused: vmm.reattached_paused()?,
                 warm_pools: vmm.warm_pool_health(),
                 backup: None,
             });

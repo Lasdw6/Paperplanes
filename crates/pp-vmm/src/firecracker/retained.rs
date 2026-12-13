@@ -23,6 +23,24 @@ struct BootDeadline {
     expires_at_ms: u64,
 }
 
+pub(super) fn hosted_lease_sandbox(jail: &Path) -> io::Result<Option<Uuid>> {
+    let path = jail.join(MARKER);
+    match fs::symlink_metadata(&path) {
+        Ok(metadata)
+            if metadata.is_file() && metadata.uid() == 0 && metadata.mode() & 0o022 == 0 => {}
+        Ok(_) => return Err(io::Error::other("invalid hosted lease marker")),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    }
+    let record = read_json::<RetainedDisk>(&path)?;
+    if record.sandbox_id.is_nil() || record.lease.is_none() {
+        return Err(io::Error::other(
+            "hosted lease marker does not identify a lease",
+        ));
+    }
+    Ok(Some(record.sandbox_id))
+}
+
 impl Firecracker {
     pub(super) fn persist_initial_lease(
         &self,

@@ -391,6 +391,7 @@ impl Runtime {
             .unwrap_or_else(|error| error.into_inner())
             .clone();
         health.degraded = health.reconciliation.degraded
+            || health.unexpected_paused_sandboxes > 0
             || health.warm_pools.values().any(|pool| pool.degraded)
             || health
                 .backup
@@ -465,6 +466,7 @@ impl Runtime {
         let NodeReply::Inventory {
             machines,
             untracked_jails,
+            reattached_paused,
             warm_pools,
             backup,
         } = node.call(NodeRequest::Inventory)?
@@ -473,12 +475,21 @@ impl Runtime {
         };
         self.update_backup_policy(backup.as_ref().map(|(policy, _)| *policy));
         {
+            let paused: HashSet<_> = reattached_paused.into_iter().collect();
             let mut health = self
                 .recovery
                 .lock()
                 .unwrap_or_else(|error| error.into_inner());
             health.warm_pools = warm_pools;
             health.backup = backup.map(|(_, health)| health);
+            health.unexpected_paused_sandboxes = active
+                .iter()
+                .filter(|sandbox| {
+                    sandbox.node_id == self.backend.id()
+                        && sandbox.state == SandboxState::Running
+                        && paused.contains(&sandbox.id)
+                })
+                .count();
         }
         let known: HashSet<_> = active
             .iter()

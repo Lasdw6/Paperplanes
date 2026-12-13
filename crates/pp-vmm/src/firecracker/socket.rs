@@ -174,6 +174,10 @@ pub fn api(
     request.extend_from_slice(b"\r\n");
     request.extend_from_slice(&body);
     write_api_request(&mut socket, &request, check)?;
+    read_api_response(&mut socket, method, path)
+}
+
+fn read_api_response(socket: &mut DeadlineStream, method: &str, path: &str) -> io::Result<Value> {
     let mut reader = BufReader::new(socket);
     let status = line(&mut reader)?;
     let code = status
@@ -211,6 +215,13 @@ pub fn api(
     } else {
         Ok(serde_json::from_slice(&bytes)?)
     }
+}
+
+pub(super) fn vm_state(response: Value) -> io::Result<String> {
+    response["state"]
+        .as_str()
+        .map(str::to_owned)
+        .ok_or_else(|| io::Error::other("Firecracker did not report its VM state"))
 }
 
 fn write_api_request(
@@ -410,7 +421,7 @@ struct DeadlineStream {
 pub(super) struct FirecrackerPeer {
     pub pid: u32,
     pub pidfd: OwnedFd,
-    stream: DeadlineStream,
+    pub state: String,
 }
 
 impl FirecrackerPeer {
@@ -424,24 +435,6 @@ impl FirecrackerPeer {
             ));
         }
         Ok(namespace)
-    }
-
-    pub(super) fn validate_api(&mut self, check: CreateCheck<'_>) -> io::Result<()> {
-        let request = b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n";
-        write_api_request(&mut self.stream, request, check)?;
-        let mut reader = BufReader::new(&mut self.stream);
-        let status = line(&mut reader)?;
-        let code = status
-            .split_whitespace()
-            .nth(1)
-            .and_then(|value| value.parse::<u16>().ok())
-            .ok_or_else(|| io::Error::other("invalid Firecracker HTTP response"))?;
-        if !(200..300).contains(&code) {
-            return Err(io::Error::other(format!(
-                "Firecracker GET / returned {code}: {status}"
-            )));
-        }
-        Ok(())
     }
 
     pub(super) fn into_pidfd(self) -> OwnedFd {
@@ -476,7 +469,7 @@ pub(super) fn probe_firecracker_peer(
     uid: u32,
     timeout: Duration,
 ) -> io::Result<FirecrackerPeer> {
-    let stream = connect(path, uid, timeout)?;
+    let mut stream = connect(path, uid, timeout)?;
     let credentials = peer_credentials(&stream.stream)?;
     if credentials.uid != uid {
         return Err(io::Error::new(
@@ -496,15 +489,17 @@ pub(super) fn probe_firecracker_peer(
             "Firecracker process exited before reattach",
         ));
     }
-    let mut peer = FirecrackerPeer { pid, pidfd, stream };
-    peer.validate_api(CreateCheck::default())?;
-    if !pidfd_alive(&peer.pidfd) {
+    // Firecracker reports InstanceInfo.state at GET /. /vm is PATCH-only.
+    let request = b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n";
+    write_api_request(&mut stream, request, CreateCheck::default())?;
+    let state = vm_state(read_api_response(&mut stream, "GET", "/")?)?;
+    if !pidfd_alive(&pidfd) {
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
             "Firecracker process exited during reattach probe",
         ));
     }
-    Ok(peer)
+    Ok(FirecrackerPeer { pid, pidfd, state })
 }
 
 fn open_pidfd(pid: u32) -> io::Result<OwnedFd> {
