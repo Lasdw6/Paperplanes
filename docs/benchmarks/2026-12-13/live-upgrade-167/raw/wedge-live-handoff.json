@@ -1,0 +1,72 @@
+{
+  "version": 4,
+  "operation_id": "bede395f-1289-44cf-b49f-3a7317f86846",
+  "boot_id": "852f2461-19d6-4ecf-b711-47523fac3fbd",
+  "state": "rollback_pending",
+  "survivors": [
+    {
+      "sandbox_id": "0caa5744-a40c-41f7-9960-7e5da4c5a46a",
+      "instance_id": "7a862587-f524-4c56-afb8-da84e0ebeff1"
+    },
+    {
+      "sandbox_id": "2b92abac-c841-42e5-a674-183504c7e19b",
+      "instance_id": "2b92abac-c841-42e5-a674-183504c7e19b"
+    },
+    {
+      "sandbox_id": "34a5e57f-45a5-4ccb-b293-426523bb853a",
+      "instance_id": "34a5e57f-45a5-4ccb-b293-426523bb853a"
+    },
+    {
+      "sandbox_id": "4092400a-c3d4-4782-a177-223ba46fdf74",
+      "instance_id": "4092400a-c3d4-4782-a177-223ba46fdf74"
+    },
+    {
+      "sandbox_id": "444d3d56-7f6e-4e63-9364-435dc9249dbc",
+      "instance_id": "4faf1565-4566-4dc0-9908-ecc5fb7fb5fc"
+    },
+    {
+      "sandbox_id": "63e19489-445b-497b-b6cc-40a2080d3a2d",
+      "instance_id": "02239457-029c-47e1-ba57-15512636ae91"
+    },
+    {
+      "sandbox_id": "6e87525f-8a7a-4b97-b95f-3ca83d1821ca",
+      "instance_id": "a91bd3af-a6ed-49fb-ab75-e1ec01232280"
+    },
+    {
+      "sandbox_id": "8e189d72-9155-44be-a805-7d01467d09e4",
+      "instance_id": "5269ee28-8aaa-47a4-bc37-c26808404a58"
+    },
+    {
+      "sandbox_id": "9f31a76f-52a3-4250-a01e-6a86ed818013",
+      "instance_id": "9f31a76f-52a3-4250-a01e-6a86ed818013"
+    },
+    {
+      "sandbox_id": "b888370e-8e12-4f75-a5e8-cdeea9b4139d",
+      "instance_id": "b888370e-8e12-4f75-a5e8-cdeea9b4139d"
+    },
+    {
+      "sandbox_id": "c14ad1de-f850-4959-9df8-dea03f2401b8",
+      "instance_id": "c14ad1de-f850-4959-9df8-dea03f2401b8"
+    },
+    {
+      "sandbox_id": "c7a2ce19-2826-40c1-93b9-c70a6cb30b7f",
+      "instance_id": "79fdc9fa-db8d-479e-952d-8567b85271f0"
+    },
+    {
+      "sandbox_id": "d9a26633-8c95-4ac4-a5f4-ccfad32c2e4f",
+      "instance_id": "e2e4aeb7-586f-4c1c-a2f0-79e3aa974cda"
+    },
+    {
+      "sandbox_id": "da45c9f2-4ba6-49f6-948d-b0f55b1d9585",
+      "instance_id": "20a21dae-e78e-46e2-8504-0fbec5ab2255"
+    },
+    {
+      "sandbox_id": "e98803b7-ee96-4df5-a5b7-ee6819968380",
+      "instance_id": "e98803b7-ee96-4df5-a5b7-ee6819968380"
+    },
+    {
+      "sandbox_id": "f57267d6-d3a2-40bc-8d2e-41e6fc59f7d6",
+      "instance_id": "c9ecca2f-6c6a-4e79-95a7-b6f5cf7b0401"
+    }
+  ]
+}

@@ -1,0 +1,154 @@
+{
+  "main_passed": true,
+  "run_id": "9d7d8df5-1cad-4136-99be-adb630398b75",
+  "max_allowed_command_gap_ms": 30000,
+  "rollback_verified": true,
+  "forward_committed": true,
+  "main_error": null,
+  "sandboxes": [
+    {
+      "sandbox_id": "31f28f35-7813-41e8-882a-9fc051c2cdb6",
+      "rollback_max_command_gap_ms": 3767,
+      "forward_max_command_gap_ms": 2268,
+      "same_guest_boot": true,
+      "observed_boot_ids": [
+        "f99e9f8f-2439-469d-8f8d-4f675c6fce41"
+      ]
+    },
+    {
+      "sandbox_id": "a4c93d28-07a0-495e-862d-5f73c90e6c42",
+      "rollback_max_command_gap_ms": 3516,
+      "forward_max_command_gap_ms": 2264,
+      "same_guest_boot": true,
+      "observed_boot_ids": [
+        "6dd8f50f-2773-45a1-b7bf-a8de6060c075"
+      ]
+    },
+    {
+      "sandbox_id": "9dfa7bef-f3c7-4ab6-98d8-3bc4e6f67bd7",
+      "rollback_max_command_gap_ms": 3521,
+      "forward_max_command_gap_ms": 2267,
+      "same_guest_boot": true,
+      "observed_boot_ids": [
+        "159a3843-dd35-4e8b-9329-a3c6be821cda"
+      ]
+    },
+    {
+      "sandbox_id": "e63ab88a-7de6-4a58-8e5e-1540c69eb490",
+      "rollback_max_command_gap_ms": 3522,
+      "forward_max_command_gap_ms": 2269,
+      "same_guest_boot": true,
+      "observed_boot_ids": [
+        "733a3907-3ef4-44f5-ace6-60d72d41669e"
+      ]
+    },
+    {
+      "sandbox_id": "ff9f5132-14f8-49fa-9f3b-7f6874524a6a",
+      "rollback_max_command_gap_ms": 3776,
+      "forward_max_command_gap_ms": 2516,
+      "same_guest_boot": true,
+      "observed_boot_ids": [
+        "a104a2ac-9d29-4558-af0b-04db152767fc"
+      ]
+    },
+    {
+      "sandbox_id": "c2a9948e-3965-4bd7-b11f-f37fa39eace4",
+      "rollback_max_command_gap_ms": 3521,
+      "forward_max_command_gap_ms": 2261,
+      "same_guest_boot": true,
+      "observed_boot_ids": [
+        "93d983c4-24a4-41b7-9933-c119bdcba964"
+      ]
+    },
+    {
+      "sandbox_id": "8be8b61d-fc32-446f-864d-16b359a51f89",
+      "rollback_max_command_gap_ms": 3517,
+      "forward_max_command_gap_ms": 2515,
+      "same_guest_boot": true,
+      "observed_boot_ids": [
+        "36d0252a-e723-4a12-9cfa-5d54ad90961b"
+      ]
+    },
+    {
+      "sandbox_id": "8c38ddf5-d71c-4fd6-81ae-36dd2483d5e4",
+      "rollback_max_command_gap_ms": 3520,
+      "forward_max_command_gap_ms": 2515,
+      "same_guest_boot": true,
+      "observed_boot_ids": [
+        "6af26cf2-2753-4604-a763-69297750f91f"
+      ]
+    },
+    {
+      "sandbox_id": "fa154cc2-faa7-4307-8a2d-0dbfdbce409f",
+      "rollback_max_command_gap_ms": 3521,
+      "forward_max_command_gap_ms": 2269,
+      "same_guest_boot": true,
+      "observed_boot_ids": [
+        "715a53f8-250d-441d-890d-c2e3c2559633"
+      ]
+    },
+    {
+      "sandbox_id": "9a79a884-69ea-4a35-abcb-ddf5d097018b",
+      "rollback_max_command_gap_ms": 3776,
+      "forward_max_command_gap_ms": 2515,
+      "same_guest_boot": true,
+      "observed_boot_ids": [
+        "1716c7b2-9d4c-407f-bccf-9d89351460b9"
+      ]
+    },
+    {
+      "sandbox_id": "93f52fdc-a3bc-4b9e-b65c-b8fbca354f78",
+      "rollback_max_command_gap_ms": 3520,
+      "forward_max_command_gap_ms": 2516,
+      "same_guest_boot": true,
+      "observed_boot_ids": [
+        "647fc711-cf76-4695-856f-4627b7aa7cb7"
+      ]
+    },
+    {
+      "sandbox_id": "f82a851d-86a6-405e-9422-c31ff7255913",
+      "rollback_max_command_gap_ms": 3519,
+      "forward_max_command_gap_ms": 2515,
+      "same_guest_boot": true,
+      "observed_boot_ids": [
+        "71894f10-a922-4ff2-9b60-d02a8c855746"
+      ]
+    },
+    {
+      "sandbox_id": "ddc7a36c-13f7-4955-b15a-578e0e14a039",
+      "rollback_max_command_gap_ms": 3522,
+      "forward_max_command_gap_ms": 2269,
+      "same_guest_boot": true,
+      "observed_boot_ids": [
+        "080fac29-4e54-4ec3-b41e-0c101c3fd8a6"
+      ]
+    },
+    {
+      "sandbox_id": "c575431d-9b61-4d89-8fe5-d39b0ddef7de",
+      "rollback_max_command_gap_ms": 3775,
+      "forward_max_command_gap_ms": 2516,
+      "same_guest_boot": true,
+      "observed_boot_ids": [
+        "0dc6b9e9-890b-4f9f-b2a7-a3b4695df555"
+      ]
+    },
+    {
+      "sandbox_id": "a2172749-2616-48bc-bf67-208a0c8b89a1",
+      "rollback_max_command_gap_ms": 3520,
+      "forward_max_command_gap_ms": 2516,
+      "same_guest_boot": true,
+      "observed_boot_ids": [
+        "b307018b-e716-4b3a-9b60-e7a769bc21cf"
+      ]
+    },
+    {
+      "sandbox_id": "bfb30c16-228f-4bc7-bac6-9ef95fd1ad08",
+      "rollback_max_command_gap_ms": 3775,
+      "forward_max_command_gap_ms": 2519,
+      "same_guest_boot": true,
+      "observed_boot_ids": [
+        "143dfe7d-f63c-4e89-945b-739aba00c5c6"
+      ]
+    }
+  ]
+}

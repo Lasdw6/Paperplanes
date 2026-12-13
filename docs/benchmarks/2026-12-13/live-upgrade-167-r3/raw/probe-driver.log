@@ -1,0 +1,23 @@
+Starting probe b
+b first_restart: PASS
+Traceback (most recent call last):
+  File "/srv/upgrade-167-r3/probe-scenarios.py", line 585, in invoke
+    result = function(record, *args)
+             ^^^^^^^^^^^^^^^^^^^^^^^
+  File "/srv/upgrade-167-r3/probe-scenarios.py", line 429, in probe_b
+    new = create(1, "b-new")
+          ^^^^^^^^^^^^^^^^^^
+  File "/srv/upgrade-167-r3/probe-scenarios.py", line 203, in create
+    assert reply["status"] in (200, 201), reply
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: {'status': 409, 'recovery': None, 'body': {'error': {'code': 'capacity_exceeded', 'message': 'sandbox capacity reached', 'details': {'scope': 'profile', 'limit': 16, 'current': 16}}}}
+
+b: FAIL
+Starting probe a
+a: PASS
+Starting probe c
+c: PASS
+Starting probe d
+d: PASS
+Starting probe e
+e: PASS

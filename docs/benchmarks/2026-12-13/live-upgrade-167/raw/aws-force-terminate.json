@@ -1,0 +1,19 @@
+{
+  "observed_at": "2026-12-13T13:20:12.9024483Z",
+  "prior_describe_state": "shutting-down",
+  "force_with_skip_os_shutdown": {
+    "TerminatingInstances": [
+      {
+        "InstanceId": "i-0df113435d391994a",
+        "CurrentState": {
+          "Code": 32,
+          "Name": "shutting-down"
+        },
+        "PreviousState": {
+          "Code": 32,
+          "Name": "shutting-down"
+        }
+      }
+    ]
+  }
+}

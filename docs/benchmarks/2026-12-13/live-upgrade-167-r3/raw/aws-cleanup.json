@@ -1,0 +1,212 @@
+{
+  "profile": "pprplanes",
+  "region": "us-east-2",
+  "ami": "ami-064e9f551eeaee19a",
+  "tags": [
+    {
+      "Key": "Run",
+      "Value": "upgrade-167-r3"
+    },
+    {
+      "Key": "Purpose",
+      "Value": "pp-test"
+    },
+    {
+      "Key": "Owner",
+      "Value": "claude"
+    }
+  ],
+  "preflight_describe": {
+    "instances": [],
+    "volumes": [],
+    "security_groups": [],
+    "keypairs": [],
+    "enis": [],
+    "spot_requests": []
+  },
+  "created_role": true,
+  "created_profile": true,
+  "security_group": "sg-010d73a5c40063369",
+  "launch_attempts": [
+    {
+      "at": "2026-12-13T16:03:51+00:00",
+      "az": "us-east-2c"
+    }
+  ],
+  "instance": {
+    "id": "i-0994d7b38b45e74ae",
+    "spot": "sir-bi2r2f2j"
+  },
+  "host_inventory": [
+    {
+      "id": "i-0994d7b38b45e74ae",
+      "type": "c5.metal",
+      "az": "us-east-2c",
+      "ami": "ami-064e9f551eeaee19a",
+      "life": "spot",
+      "volumes": [
+        {
+          "AttachTime": "2026-12-13T16:03:57+00:00",
+          "DeleteOnTermination": true,
+          "Status": "attached",
+          "VolumeId": "vol-0bda2444b00788d46",
+          "EbsCardIndex": 0
+        },
+        {
+          "AttachTime": "2026-12-13T16:03:56.107000+00:00",
+          "DeleteOnTermination": true,
+          "Status": "attached",
+          "VolumeId": "vol-0b4af4f4c23a9a2d8",
+          "EbsCardIndex": 0
+        }
+      ],
+      "enis": [
+        "eni-0c19275445124b3cd"
+      ]
+    }
+  ],
+  "main_command_id": "0c6cef58-879c-4a34-a23e-b5c106b49127",
+  "main_command": {
+    "Status": "Success",
+    "ResponseCode": 0,
+    "ExecutionElapsedTime": "PT4M45.417S"
+  },
+  "probes_command_id": "f8f573da-bffe-4ba6-8ca1-cd8b7b29dcfb",
+  "probes_command": {
+    "Status": "Failed",
+    "ResponseCode": 1,
+    "ExecutionElapsedTime": "PT5M9.114S"
+  },
+  "ssm_evidence_archive_sha256": "4a840993c3a643163108c02164401ecd1feca2311cd08a4ce84915b70eb6501e",
+  "cleanup_started": "2026-12-13T16:15:48+00:00",
+  "cancel_spot": {
+    "CancelledSpotInstanceRequests": [
+      {
+        "SpotInstanceRequestId": "sir-bi2r2f2j",
+        "State": "cancelled"
+      }
+    ]
+  },
+  "termination": {
+    "TerminatingInstances": [
+      {
+        "InstanceId": "i-0994d7b38b45e74ae",
+        "CurrentState": {
+          "Code": 32,
+          "Name": "shutting-down"
+        },
+        "PreviousState": {
+          "Code": 16,
+          "Name": "running"
+        }
+      }
+    ]
+  },
+  "remove_role_from_profile": null,
+  "delete_profile": null,
+  "detach_role_policy": null,
+  "delete_role": null,
+  "describe_instance": [
+    {
+      "id": "i-0994d7b38b45e74ae",
+      "state": "terminated"
+    }
+  ],
+  "instance_final": [
+    {
+      "id": "i-0994d7b38b45e74ae",
+      "state": "terminated"
+    }
+  ],
+  "force_termination": {
+    "TerminatingInstances": [
+      {
+        "InstanceId": "i-0994d7b38b45e74ae",
+        "CurrentState": {
+          "Code": 32,
+          "Name": "shutting-down"
+        },
+        "PreviousState": {
+          "Code": 32,
+          "Name": "shutting-down"
+        }
+      }
+    ]
+  },
+  "final_describe_at": "2026-12-13T16:35:07+00:00",
+  "final_describe": {
+    "instances": [],
+    "volumes": [],
+    "security_groups": [],
+    "keypairs": [],
+    "enis": [],
+    "spot_requests": []
+  },
+  "previous_cleanup_checks": [
+    {
+      "cleanup_started": "2026-12-13T16:15:48+00:00",
+      "termination": {
+        "TerminatingInstances": [
+          {
+            "InstanceId": "i-0994d7b38b45e74ae",
+            "CurrentState": {
+              "Code": 32,
+              "Name": "shutting-down"
+            },
+            "PreviousState": {
+              "Code": 16,
+              "Name": "running"
+            }
+          }
+        ]
+      },
+      "force_termination": {
+        "TerminatingInstances": [
+          {
+            "InstanceId": "i-0994d7b38b45e74ae",
+            "CurrentState": {
+              "Code": 32,
+              "Name": "shutting-down"
+            },
+            "PreviousState": {
+              "Code": 32,
+              "Name": "shutting-down"
+            }
+          }
+        ]
+      },
+      "final_describe_at": "2026-12-13T16:27:15+00:00",
+      "final_describe": {
+        "instances": [
+          {
+            "id": "i-0994d7b38b45e74ae",
+            "state": "shutting-down"
+          }
+        ],
+        "volumes": [
+          "vol-0b4af4f4c23a9a2d8",
+          "vol-0bda2444b00788d46"
+        ],
+        "security_groups": [
+          "sg-010d73a5c40063369"
+        ],
+        "keypairs": [],
+        "enis": [
+          "eni-0c19275445124b3cd"
+        ],
+        "spot_requests": []
+      },
+      "instance_final": [
+        {
+          "id": "i-0994d7b38b45e74ae",
+          "state": "shutting-down"
+        }
+      ]
+    }
+  ],
+  "cleanup_resumed_at": "2026-12-13T16:27:43+00:00",
+  "delete_security_group": {
+    "Return": true,
+    "GroupId": "sg-010d73a5c40063369"
+  }
+}

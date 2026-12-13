@@ -1,0 +1,33 @@
+commit ae115e9c43f9fd52857db63bf95dbf36fc3d9b56
+Author:     paperplanes-bench <bench@localhost>
+AuthorDate: Sun Dec 13 12:57:32 2026 +0000
+Commit:     paperplanes-bench <bench@localhost>
+CommitDate: Sun Dec 13 12:57:32 2026 +0000
+
+    Build higher-version successor for bare-metal test
+
+diff --git a/Cargo.lock b/Cargo.lock
+index 21c8aac..306377f 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -1517,7 +1517,7 @@ checksum = "1a80800c0488c3a21695ea981a54918fbb37abf04f4d0720c453632255e2ff0e"
+ 
+ [[package]]
+ name = "paperplanes"
+-version = "0.0.0"
++version = "0.1.0"
+ dependencies = [
+  "axum",
+  "clap",
+diff --git a/crates/paperplanes/Cargo.toml b/crates/paperplanes/Cargo.toml
+index 1de34fb..9bedbbb 100644
+--- a/crates/paperplanes/Cargo.toml
++++ b/crates/paperplanes/Cargo.toml
+@@ -1,6 +1,6 @@
+ [package]
+ name = "paperplanes"
+-version.workspace = true
++version = "0.1.0"
+ edition.workspace = true
+ license.workspace = true
+ rust-version.workspace = true

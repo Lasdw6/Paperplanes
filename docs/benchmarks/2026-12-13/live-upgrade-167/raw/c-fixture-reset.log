@@ -1,0 +1,3 @@
+Retiring only the Paperplanes state on the dedicated upgrade-167 fixture.
+Retired fixture VM PIDs [43526]
+Quarantined runtime at /var/lib/paperplanes-retired-upgrade-167-c and sandbox state at /var/lib/paperplanes-sandboxes/retired-upgrade-167-c

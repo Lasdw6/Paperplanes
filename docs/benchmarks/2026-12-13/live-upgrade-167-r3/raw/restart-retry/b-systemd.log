@@ -1,0 +1,84 @@
+2026-12-13T16:42:51.551519+00:00 ip-172-31-37-234 systemd[1]: Stopping paperplanes-node.service - Paperplanes sandbox node...
+2026-12-13T16:42:51.652725+00:00 ip-172-31-37-234 systemd[1]: paperplanes-node.service: Deactivated successfully.
+2026-12-13T16:42:51.652936+00:00 ip-172-31-37-234 systemd[1]: Stopped paperplanes-node.service - Paperplanes sandbox node.
+2026-12-13T16:42:51.652969+00:00 ip-172-31-37-234 systemd[1]: paperplanes-node.service: Consumed 20.429s CPU time, 89.5M memory peak, 0B memory swap peak.
+2026-12-13T16:42:51.675929+00:00 ip-172-31-37-234 systemd[1]: Starting paperplanes-node.service - Paperplanes sandbox node...
+2026-12-13T16:42:51.808036+00:00 ip-172-31-37-234 systemd[1]: Started paperplanes-node.service - Paperplanes sandbox node.
+2026-12-13T16:43:12.212789+00:00 ip-172-31-37-234 systemd[1]: Stopping paperplanes-node.service - Paperplanes sandbox node...
+2026-12-13T16:43:15.240691+00:00 ip-172-31-37-234 paperplanes[23863]: 2026-12-13T16:43:15.240557Z ERROR pp_server::http_error: runtime request failed error=deadline has elapsed
+2026-12-13T16:43:15.243010+00:00 ip-172-31-37-234 paperplanes[23863]: 2026-12-13T16:43:15.242966Z ERROR pp_server::http_error: runtime request failed error=deadline has elapsed
+2026-12-13T16:43:15.243177+00:00 ip-172-31-37-234 paperplanes[23863]: 2026-12-13T16:43:15.243105Z ERROR pp_server::http_error: runtime request failed error=deadline has elapsed
+2026-12-13T16:43:15.243364+00:00 ip-172-31-37-234 paperplanes[23863]: 2026-12-13T16:43:15.243318Z ERROR pp_server::http_error: runtime request failed error=deadline has elapsed
+2026-12-13T16:43:15.243424+00:00 ip-172-31-37-234 paperplanes[23863]: 2026-12-13T16:43:15.243394Z ERROR pp_server::http_error: runtime request failed error=deadline has elapsed
+2026-12-13T16:43:15.244463+00:00 ip-172-31-37-234 paperplanes[23863]: 2026-12-13T16:43:15.244346Z ERROR pp_server::http_error: runtime request failed error=deadline has elapsed
+2026-12-13T16:43:15.244463+00:00 ip-172-31-37-234 paperplanes[23863]: 2026-12-13T16:43:15.244418Z ERROR pp_server::http_error: runtime request failed error=deadline has elapsed
+2026-12-13T16:43:15.244584+00:00 ip-172-31-37-234 paperplanes[23863]: 2026-12-13T16:43:15.244552Z ERROR pp_server::http_error: runtime request failed error=deadline has elapsed
+2026-12-13T16:43:15.244629+00:00 ip-172-31-37-234 paperplanes[23863]: 2026-12-13T16:43:15.244606Z ERROR pp_server::http_error: runtime request failed error=deadline has elapsed
+2026-12-13T16:43:15.246031+00:00 ip-172-31-37-234 paperplanes[23863]: 2026-12-13T16:43:15.245903Z ERROR pp_server::http_error: runtime request failed error=deadline has elapsed
+2026-12-13T16:43:15.247339+00:00 ip-172-31-37-234 paperplanes[23863]: 2026-12-13T16:43:15.247239Z ERROR pp_server::http_error: runtime request failed error=deadline has elapsed
+2026-12-13T16:43:15.247339+00:00 ip-172-31-37-234 paperplanes[23863]: 2026-12-13T16:43:15.247274Z ERROR pp_server::http_error: runtime request failed error=deadline has elapsed
+2026-12-13T16:43:15.247554+00:00 ip-172-31-37-234 paperplanes[23863]: 2026-12-13T16:43:15.247355Z ERROR pp_server::http_error: runtime request failed error=deadline has elapsed
+2026-12-13T16:43:15.247554+00:00 ip-172-31-37-234 paperplanes[23863]: 2026-12-13T16:43:15.247390Z ERROR pp_server::http_error: runtime request failed error=deadline has elapsed
+2026-12-13T16:43:15.247683+00:00 ip-172-31-37-234 paperplanes[23863]: 2026-12-13T16:43:15.247628Z ERROR pp_server::http_error: runtime request failed error=deadline has elapsed
+2026-12-13T16:43:15.432090+00:00 ip-172-31-37-234 paperplanes[23863]: 2026-12-13T16:43:15.431994Z ERROR pp_server::http_error: runtime request failed error=deadline has elapsed
+2026-12-13T16:43:18.493757+00:00 ip-172-31-37-234 paperplanes[23863]: 2026-12-13T16:43:18.493705Z ERROR pp_server::http_error: runtime request failed error=deadline has elapsed
+2026-12-13T16:43:18.497204+00:00 ip-172-31-37-234 paperplanes[23863]: 2026-12-13T16:43:18.497073Z ERROR pp_server::http_error: runtime request failed error=deadline has elapsed
+2026-12-13T16:43:18.497346+00:00 ip-172-31-37-234 paperplanes[23863]: 2026-12-13T16:43:18.497204Z ERROR pp_server::http_error: runtime request failed error=deadline has elapsed
+2026-12-13T16:43:18.498374+00:00 ip-172-31-37-234 paperplanes[23863]: 2026-12-13T16:43:18.498266Z ERROR pp_server::http_error: runtime request failed error=deadline has elapsed
+2026-12-13T16:43:18.498374+00:00 ip-172-31-37-234 paperplanes[23863]: 2026-12-13T16:43:18.498356Z ERROR pp_server::http_error: runtime request failed error=deadline has elapsed
+2026-12-13T16:43:18.498498+00:00 ip-172-31-37-234 paperplanes[23863]: 2026-12-13T16:43:18.498424Z ERROR pp_server::http_error: runtime request failed error=deadline has elapsed
+2026-12-13T16:43:18.498498+00:00 ip-172-31-37-234 paperplanes[23863]: 2026-12-13T16:43:18.498461Z ERROR pp_server::http_error: runtime request failed error=deadline has elapsed
+2026-12-13T16:43:18.498629+00:00 ip-172-31-37-234 paperplanes[23863]: 2026-12-13T16:43:18.498615Z ERROR pp_server::http_error: runtime request failed error=deadline has elapsed
+2026-12-13T16:43:18.498942+00:00 ip-172-31-37-234 paperplanes[23863]: 2026-12-13T16:43:18.498803Z ERROR pp_server::http_error: runtime request failed error=deadline has elapsed
+2026-12-13T16:43:18.499810+00:00 ip-172-31-37-234 paperplanes[23863]: 2026-12-13T16:43:18.499713Z ERROR pp_server::http_error: runtime request failed error=deadline has elapsed
+2026-12-13T16:43:18.499810+00:00 ip-172-31-37-234 paperplanes[23863]: 2026-12-13T16:43:18.499755Z ERROR pp_server::http_error: runtime request failed error=deadline has elapsed
+2026-12-13T16:43:18.501958+00:00 ip-172-31-37-234 paperplanes[23863]: 2026-12-13T16:43:18.501911Z ERROR pp_server::http_error: runtime request failed error=deadline has elapsed
+2026-12-13T16:43:18.501958+00:00 ip-172-31-37-234 paperplanes[23863]: 2026-12-13T16:43:18.501943Z ERROR pp_server::http_error: runtime request failed error=deadline has elapsed
+2026-12-13T16:43:18.502185+00:00 ip-172-31-37-234 paperplanes[23863]: 2026-12-13T16:43:18.501969Z ERROR pp_server::http_error: runtime request failed error=deadline has elapsed
+2026-12-13T16:43:18.502185+00:00 ip-172-31-37-234 paperplanes[23863]: 2026-12-13T16:43:18.502093Z ERROR pp_server::http_error: runtime request failed error=deadline has elapsed
+2026-12-13T16:43:18.684767+00:00 ip-172-31-37-234 paperplanes[23863]: 2026-12-13T16:43:18.684671Z ERROR pp_server::http_error: runtime request failed error=deadline has elapsed
+2026-12-13T16:43:21.675418+00:00 ip-172-31-37-234 systemd[1]: paperplanes-node.service: Deactivated successfully.
+2026-12-13T16:43:21.675680+00:00 ip-172-31-37-234 systemd[1]: Stopped paperplanes-node.service - Paperplanes sandbox node.
+2026-12-13T16:43:21.675721+00:00 ip-172-31-37-234 systemd[1]: paperplanes-node.service: Consumed 19.940s CPU time, 38.6M memory peak, 0B memory swap peak.
+2026-12-13T16:43:21.693055+00:00 ip-172-31-37-234 systemd[1]: Starting paperplanes-node.service - Paperplanes sandbox node...
+2026-12-13T16:43:21.747102+00:00 ip-172-31-37-234 paperplanes[23863]: 2026-12-13T16:43:21.747052Z ERROR pp_server::http_error: runtime request failed error=deadline has elapsed
+2026-12-13T16:43:21.750581+00:00 ip-172-31-37-234 paperplanes[23863]: 2026-12-13T16:43:21.750526Z ERROR pp_server::http_error: runtime request failed error=deadline has elapsed
+2026-12-13T16:43:21.750716+00:00 ip-172-31-37-234 paperplanes[23863]: 2026-12-13T16:43:21.750671Z ERROR pp_server::http_error: runtime request failed error=deadline has elapsed
+2026-12-13T16:43:21.751970+00:00 ip-172-31-37-234 paperplanes[23863]: 2026-12-13T16:43:21.751958Z ERROR pp_server::http_error: runtime request failed error=deadline has elapsed
+2026-12-13T16:43:21.752012+00:00 ip-172-31-37-234 paperplanes[23863]: 2026-12-13T16:43:21.751996Z ERROR pp_server::http_error: runtime request failed error=deadline has elapsed
+2026-12-13T16:43:21.752038+00:00 ip-172-31-37-234 paperplanes[23863]: 2026-12-13T16:43:21.752017Z ERROR pp_server::http_error: runtime request failed error=deadline has elapsed
+2026-12-13T16:43:21.752038+00:00 ip-172-31-37-234 paperplanes[23863]: 2026-12-13T16:43:21.752021Z ERROR pp_server::http_error: runtime request failed error=deadline has elapsed
+2026-12-13T16:43:21.752156+00:00 ip-172-31-37-234 paperplanes[23863]: 2026-12-13T16:43:21.752142Z ERROR pp_server::http_error: runtime request failed error=deadline has elapsed
+2026-12-13T16:43:21.753452+00:00 ip-172-31-37-234 paperplanes[23863]: 2026-12-13T16:43:21.753368Z ERROR pp_server::http_error: runtime request failed error=deadline has elapsed
+2026-12-13T16:43:21.753452+00:00 ip-172-31-37-234 paperplanes[23863]: 2026-12-13T16:43:21.753393Z ERROR pp_server::http_error: runtime request failed error=deadline has elapsed
+2026-12-13T16:43:21.753452+00:00 ip-172-31-37-234 paperplanes[23863]: 2026-12-13T16:43:21.753404Z ERROR pp_server::http_error: runtime request failed error=deadline has elapsed
+2026-12-13T16:43:21.755751+00:00 ip-172-31-37-234 paperplanes[23863]: 2026-12-13T16:43:21.755728Z ERROR pp_server::http_error: runtime request failed error=deadline has elapsed
+2026-12-13T16:43:21.755751+00:00 ip-172-31-37-234 paperplanes[23863]: 2026-12-13T16:43:21.755718Z ERROR pp_server::http_error: runtime request failed error=deadline has elapsed
+2026-12-13T16:43:21.755885+00:00 ip-172-31-37-234 paperplanes[23863]: 2026-12-13T16:43:21.755755Z ERROR pp_server::http_error: runtime request failed error=deadline has elapsed
+2026-12-13T16:43:21.755885+00:00 ip-172-31-37-234 paperplanes[23863]: 2026-12-13T16:43:21.755842Z ERROR pp_server::http_error: runtime request failed error=deadline has elapsed
+2026-12-13T16:43:21.829501+00:00 ip-172-31-37-234 systemd[1]: Started paperplanes-node.service - Paperplanes sandbox node.
+2026-12-13T16:43:22.272416+00:00 ip-172-31-37-234 systemd[1]: paperplanes-node.service: Main process exited, code=killed, status=9/KILL
+2026-12-13T16:43:22.272519+00:00 ip-172-31-37-234 systemd[1]: paperplanes-node.service: Failed with result 'signal'.
+2026-12-13T16:43:24.327401+00:00 ip-172-31-37-234 systemd[1]: paperplanes-node.service: Scheduled restart job, restart counter is at 1.
+2026-12-13T16:43:24.338941+00:00 ip-172-31-37-234 systemd[1]: Starting paperplanes-node.service - Paperplanes sandbox node...
+2026-12-13T16:43:24.518425+00:00 ip-172-31-37-234 systemd[1]: Started paperplanes-node.service - Paperplanes sandbox node.
+2026-12-13T16:43:24.977742+00:00 ip-172-31-37-234 systemd[1]: Stopping paperplanes-node.service - Paperplanes sandbox node...
+2026-12-13T16:43:24.982921+00:00 ip-172-31-37-234 systemd[1]: paperplanes-node.service: Deactivated successfully.
+2026-12-13T16:43:24.983101+00:00 ip-172-31-37-234 systemd[1]: Stopped paperplanes-node.service - Paperplanes sandbox node.
+2026-12-13T16:43:25.042918+00:00 ip-172-31-37-234 systemd[1]: Starting paperplanes-node.service - Paperplanes sandbox node...
+2026-12-13T16:43:25.183620+00:00 ip-172-31-37-234 systemd[1]: Started paperplanes-node.service - Paperplanes sandbox node.
+2026-12-13T16:43:55.603823+00:00 ip-172-31-37-234 systemd[1]: Stopping paperplanes-node.service - Paperplanes sandbox node...
+2026-12-13T16:43:55.604497+00:00 ip-172-31-37-234 systemd[1]: Stopping paperplanes-server.service - Paperplanes runtime API...
+2026-12-13T16:43:55.612054+00:00 ip-172-31-37-234 systemd[1]: paperplanes-server.service: Deactivated successfully.
+2026-12-13T16:43:55.612269+00:00 ip-172-31-37-234 systemd[1]: Stopped paperplanes-server.service - Paperplanes runtime API.
+2026-12-13T16:43:55.612427+00:00 ip-172-31-37-234 systemd[1]: paperplanes-server.service: Consumed 2.800s CPU time.
+2026-12-13T16:43:55.613489+00:00 ip-172-31-37-234 systemd[1]: paperplanes-node.service: Deactivated successfully.
+2026-12-13T16:43:55.613677+00:00 ip-172-31-37-234 systemd[1]: Stopped paperplanes-node.service - Paperplanes sandbox node.
+2026-12-13T16:43:55.613821+00:00 ip-172-31-37-234 systemd[1]: paperplanes-node.service: Consumed 20.561s CPU time, 28.1M memory peak, 0B memory swap peak.
+2026-12-13T16:43:55.615401+00:00 ip-172-31-37-234 systemd[1]: paperplanes-node.socket: Deactivated successfully.
+2026-12-13T16:43:55.615652+00:00 ip-172-31-37-234 systemd[1]: Closed paperplanes-node.socket - Paperplanes private node API.
+2026-12-13T16:44:25.737860+00:00 ip-172-31-37-234 systemd[1]: Starting paperplanes-node.socket - Paperplanes private node API...
+2026-12-13T16:44:25.744201+00:00 ip-172-31-37-234 systemd[1]: Listening on paperplanes-node.socket - Paperplanes private node API.
+2026-12-13T16:44:25.745865+00:00 ip-172-31-37-234 systemd[1]: Starting paperplanes-node.service - Paperplanes sandbox node...
+2026-12-13T16:44:25.889116+00:00 ip-172-31-37-234 systemd[1]: Started paperplanes-node.service - Paperplanes sandbox node.
+2026-12-13T16:44:25.900700+00:00 ip-172-31-37-234 systemd[1]: Started paperplanes-server.service - Paperplanes runtime API.

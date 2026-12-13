@@ -1,0 +1,16 @@
+Starting probe b
+b first_restart: PASS
+b second_restart: PASS
+b sigkill: PASS
+b stop_30s_start: FAIL
+b stop_30s_start_with_socket: PASS
+Traceback (most recent call last):
+  File "/srv/upgrade-167-r3/probe-scenarios.py", line 587, in invoke
+    result = function(record, *args)
+             ^^^^^^^^^^^^^^^^^^^^^^^
+  File "/srv/upgrade-167-r3/probe-scenarios.py", line 447, in probe_b
+    assert all(result["passed"] for result in steps.values()), "At least one restart step failed"
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: At least one restart step failed
+
+b: FAIL
