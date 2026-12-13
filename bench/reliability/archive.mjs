@@ -11,7 +11,7 @@ const git = promisify(execFile);
 const cwd = fileURLToPath(new URL('../../', import.meta.url));
 const sourcePaths = ['bench/reliability', 'bench/density', 'clients/node', 'profiles'];
 const sha256 = (data) => createHash('sha256').update(data).digest('hex');
-const privateField = /token|password|passphrase|credential|private[_-]?key|secret|authorization/i;
+const privateField = /token|password|passphrase|credential|(?:private|api|access)[_-]?key|secret|authorization/i;
 const credentials = new Set(['PP_BENCH_OPERATE_TOKEN', 'PP_BENCH_ADMIN_TOKEN']
   .map((name) => process.env[name]).filter(Boolean));
 
@@ -24,7 +24,10 @@ function redactText(value) {
 }
 
 export function redactEvidence(value) {
-  if (typeof value === 'string') return redactText(value);
+  if (typeof value === 'string') {
+    return redactText(value).replace(/-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----/g,
+      '[redacted private key]');
+  }
   if (Array.isArray(value)) return value.map(redactEvidence);
   if (value && typeof value === 'object') {
     return Object.fromEntries(Object.entries(value).map(([key, child]) =>
@@ -99,8 +102,10 @@ function redactPatch(patch) {
       if (/-----END .*PRIVATE KEY-----/.test(line)) privateKey = false;
       return line[0] + '[redacted private key]';
     }
-    return line.replace(/((?:token|password|secret|credential|passphrase|private[_-]?key)[\w"']*\s*[:=]\s*)["'][^"']*["']/gi,
-      '$1"[redacted]"');
+    const assignment = line.match(/^([ +\-]\s*(?:export\s+)?([A-Z_]\w*)\s*=\s*).+/i);
+    if (assignment && privateField.test(assignment[2])) return assignment[1] + '[redacted]';
+    return line.replace(/([\w"'-]+)(\s*[:=]\s*)["'][^"']*["']/g, (whole, key, separator) =>
+      privateField.test(key) ? key + separator + '"[redacted]"' : whole);
   }).join('\n');
 }
 

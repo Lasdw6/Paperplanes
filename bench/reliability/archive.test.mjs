@@ -30,6 +30,8 @@ test('the hook input digest tracks public configuration and excludes credential 
   assert.equal(redactEvidence('detail first fixture credential'), 'detail [redacted]');
   assert.deepEqual(redactEvidence({ headers: { Authorization: 'arbitrary credential' }, detail: 'Bearer test-credential' }),
     { headers: { Authorization: '[redacted]' }, detail: 'Bearer [redacted]' });
+  assert.equal(redactEvidence('-----BEGIN PRIVATE KEY-----\nfixture-key\n-----END PRIVATE KEY-----'),
+    '[redacted private key]');
 });
 
 test('a dirty harness archive contains its source patch with credentials redacted',
@@ -47,6 +49,9 @@ test('a dirty harness archive contains its source patch with credentials redacte
     git('-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', '-c', 'commit.gpgsign=false',
       'commit', '-qm', 'fixture');
     writeFileSync(runner, 'export const count = 2;\nconst token = "fixture-source-secret";\n');
+    const env = join(source, '.env');
+    writeFileSync(env, 'CLOUD_API_KEY=fixture-unquoted-key\n');
+    git('add', 'bench/reliability/.env');
     writeFileSync(join(source, 'new.mjs'), 'export const enabled = true;\n');
     await archiveInputs(out, {}, dir);
     const { harness } = JSON.parse(readFileSync(join(out, 'run-inputs.json')));
@@ -57,5 +62,7 @@ test('a dirty harness archive contains its source patch with credentials redacte
     assert.match(patch, /\+export const count = 2/);
     assert.match(patch, /\+export const enabled = true/);
     assert.match(patch, /\+const token = "\[redacted\]"/);
+    assert.match(patch, /\+CLOUD_API_KEY=\[redacted\]/);
     assert.ok(!patch.includes('fixture-source-secret'));
+    assert.ok(!patch.includes('fixture-unquoted-key'));
   });
