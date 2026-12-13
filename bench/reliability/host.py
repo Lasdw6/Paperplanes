@@ -28,6 +28,7 @@ STATE = Path("/var/lib/paperplanes/server")
 DATABASE = STATE / "runtime.sqlite3"
 PROFILE = Path("/etc/paperplanes/profiles/agent.json")
 BOOT_ID = Path("/proc/sys/kernel/random/boot_id")
+RELEASE = Path("/var/lib/paperplanes/release")
 FAULTS = ("kill-node", "kill-server", "kill-vmm", "restart-node", "restart-server",
           "reboot", "full-sandboxes", "near-full-sandboxes", "full-state", "sqlite-read-only",
           "host-memory-pressure", "clock-skew", "restart-pilot", "pilot-loss")
@@ -114,6 +115,62 @@ def process(pid):
     return {"pid": pid, "fds": count, "rss_kib": rss}
 
 
+def executable_file_id(binary):
+    stat = os.fstat(binary.fileno())
+    fields = (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+    return sha256(repr(fields).encode()).hexdigest()
+
+
+def runtime_process(pid):
+    with Path(f"/proc/{pid}/exe").open("rb") as binary:
+        file_id = executable_file_id(binary)
+        digest = file_digest(binary, "sha256").hexdigest()
+        fd = binary.fileno()
+        argv = ["/usr/bin/setpriv", "--no-new-privs", "--", f"/proc/self/fd/{fd}", "version"]
+        kwargs = dict(pass_fds=(fd,), user="nobody", group="nogroup", extra_groups=[], cwd="/", env={},
+                      capture_output=True, text=True, timeout=5)
+        reply = subprocess.run([*argv, "--upgrade-compat"], **kwargs)
+        if reply.returncode == 0:
+            compat = json.loads(reply.stdout)
+            if type(compat.get("state_schema")) is not int or compat["state_schema"] < 1:
+                raise RuntimeError("Invalid runtime state schema")
+        elif "unexpected argument '--upgrade-compat'" in reply.stderr:
+            # Older binaries printed the protocol in the plain version command.
+            version = subprocess.run(argv, **kwargs, check=True).stdout.strip()
+            match = re.fullmatch(r"paperplanes [^ ]+ \(runtime API [^,]+, node protocol ([^)]+)\)", version)
+            if not match or match[1].startswith("v2-reattach-"):
+                raise RuntimeError("Invalid legacy runtime protocol")
+            compat = {"node_protocol": match[1]}
+        else:
+            reply.check_returncode()
+        if not re.fullmatch(r"[0-9A-Za-z.-]{1,64}", compat.get("node_protocol", "")):
+            raise RuntimeError("Invalid runtime node protocol")
+        if file_id != executable_file_id(binary):
+            raise RuntimeError("Runtime executable changed during observation")
+        return {"pid": pid, "file_id": file_id, "binary_sha256": digest, **compat}
+
+
+def runtime_build():
+    release = (read(RELEASE) or "source").strip()
+    pids = {name: service_pid(name) for name in SERVICES}
+    if not all(pids.values()):
+        raise RuntimeError("Both runtime services must be running to observe their build")
+    services = {name: runtime_process(pid) for name, pid in pids.items()}
+    if any(service_pid(name) != pid for name, pid in pids.items()) or release != (read(RELEASE) or "source").strip():
+        raise RuntimeError("Runtime changed during build observation")
+    return {"version": release, "services": services}
+
+
+def vmm_process(pid):
+    observed = process(pid)
+    stat = read(f"/proc/{pid}/stat")
+    if stat:
+        comm, fields = stat.rsplit(") ", 1)
+        if comm.endswith("(firecracker"):
+            observed["start_ticks"] = int(fields.split()[19])
+    return observed
+
+
 def resources(storage, node):
     jails = {}
     for jail in (storage / "jails/firecracker").glob("*"):
@@ -130,7 +187,7 @@ def resources(storage, node):
         if not VM_ID.fullmatch(group.name):
             continue
         pids = [int(pid) for pid in (read(group / "cgroup.procs") or "").split()]
-        groups[group.name] = [process(pid) for pid in pids
+        groups[group.name] = [vmm_process(pid) for pid in pids
                               if read(f"/proc/{pid}/comm") == "firecracker\n"]
     mounts = set()
     jail_root = str(storage / "jails") + "/"
@@ -220,10 +277,17 @@ def sample(storage, check=False):
     diagnostic_time = time.monotonic_ns() // 1_000_000
     inventory = resources(storage, pids[SERVICES[0]])
     services = {name: process(pid) if pid else None for name, pid in pids.items()}
+    for name, pid in pids.items():
+        if pid:
+            try:
+                with Path(f"/proc/{pid}/exe").open("rb") as binary:
+                    services[name]["file_id"] = executable_file_id(binary)
+            except (FileNotFoundError, ProcessLookupError):
+                pass  # The next sample will observe the replacement generation.
     if services[SERVICES[0]]:
-        services[SERVICES[0]]["ready"] = diagnostics is not None
+        services[SERVICES[0]]["ready"] = diagnostics is not None and "file_id" in services[SERVICES[0]]
     if services[SERVICES[1]]:
-        services[SERVICES[1]]["ready"] = services[SERVICES[1]]["fds"] is not None
+        services[SERVICES[1]]["ready"] = services[SERVICES[1]]["fds"] is not None and "file_id" in services[SERVICES[1]]
     try:
         pilot = service_pid("pilot.service")
     except subprocess.SubprocessError:
@@ -590,6 +654,7 @@ def main():
     sub = parser.add_subparsers(dest="action", required=True)
     sub.add_parser("metadata")
     sub.add_parser("pilot-build")
+    sub.add_parser("runtime-build")
     sub.add_parser("sample").add_argument("--check", action="store_true")
     sub.add_parser("generation").add_argument("service", choices=(*SERVICES, "pilot"))
     for action in ("crash-arm", "crash-restore"):
@@ -617,6 +682,8 @@ def main():
             result = arm_crash(args.run_id) if args.action == "crash-arm" else restore_crash(args.run_id)
     elif args.action == "pilot-build":
         result = pilot_build()
+    elif args.action == "runtime-build":
+        result = runtime_build()
     elif args.action == "metadata":
         storage = storage_path()
         try:

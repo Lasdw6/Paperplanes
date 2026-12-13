@@ -96,7 +96,7 @@ async function* readExecEvents(file) {
   }
 }
 
-async function execTail(events) {
+async function execTail(events, steadyStart = 0) {
   const limit = 'Exec timing covers the full request, including guest command wall time. ' +
     'These measurements cannot separate command wall time from runner, runtime, transport, or guest-agent overhead.';
   if (!events) return limit;
@@ -112,7 +112,7 @@ async function execTail(events) {
     const sample = { duration_ms: event.duration_ms, phase: event.phase };
     all.push(sample);
     const fault = soak.evidence_format === evidenceFormat ? attemptFault(event, soak.faults) : event.fault;
-    if (fault === undefined) steady.push(sample);
+    if (fault === undefined && event.elapsed_ms >= steadyStart) steady.push(sample);
   }
   const rows = [];
   for (const [window, events] of [['steady', steady], ['all', all]]) {
@@ -194,7 +194,7 @@ function verifiedMeasurements(replayed, manifest) {
       kernel: fingerprint(densityHost?.kernel),
       mount: fingerprint(densityHost?.mount),
       profile: { id: manifest.density?.tier === 'agent' ? 'agent' : undefined },
-      services: { 'paperplanes-server': { sha256: replayed.start.runtime_sha256 } },
+      services: { 'paperplanes-server': { sha256: replayed.runtime.tested.binary_sha256 } },
     },
     knee: validKnee ? { last_pass: knee } : undefined,
     target,
@@ -320,6 +320,11 @@ const fields = {
     ['Runtime version and commit (declared)', text(metadata.runtime?.version) + ' · ' + text(metadata.runtime?.commit)],
     ['Installed runtime SHA-256' + (accepted ? '' : ' (reported)'), text(runtimeHash)],
     ['Runtime release binary SHA-256' + (accepted ? '' : ' (declared)'), text(metadata.runtime?.artifact_sha256)],
+    ...(accepted && replayed.runtime.successorAt ? [
+      ['Upgrade source version', text(replayed.runtime.baseline.version)],
+      ['Upgrade source binary SHA-256', text(replayed.runtime.baseline.binary_sha256)],
+      ['Measured duration on the successor', hours(replayed.runtime.measuredMs)],
+    ] : []),
     ['Guest image SHA-256 (declared)', text(metadata.runtime?.guest_image_sha256)],
     ['Pilot version and commit' + (pilotBuild ? '' : ' (declared)'),
       text(pilotBuild?.version ?? metadata.pilot?.version) + ' · ' + text(pilotBuild?.commit ?? metadata.pilot?.commit)],
@@ -342,7 +347,7 @@ const fields = {
   ]),
   slis,
   exec_tail: await execTail(accepted ? bundle.events :
-    options['exec-events'] ? readExecEvents(options['exec-events']) : undefined),
+    options['exec-events'] ? readExecEvents(options['exec-events']) : undefined, accepted ? replayed.runtime.successorAt : 0),
   host_interruptions: interruptionReports.length ? '## Host interruptions (' + interruptionRows.length + ')\n\n' +
     'The single-host soak reports these observations separately from its data-plane SLIs. ' +
     'A terminal interruption ends the measured window. Reboot recovery is tracked in the fault matrix.\n' +
@@ -353,7 +358,8 @@ const fields = {
     'Failed checks', 'Failure issue'],
     [...new Set([...requiredFaults, ...byFault.keys()])].flatMap((name) => {
       const runs = byFault.get(name) ?? [{}];
-      return runs.map((fault) => [text(name), faultExpectations[name], text(fault.status ?? 'unmeasured') +
+      return runs.map((fault) => [text(name), fault.preserves_node ? 'Preserve VM processes and guest boots across node recovery' :
+        faultExpectations[name], text(fault.status ?? 'unmeasured') +
         (fault.retry_run_id ? ' · repeat ' + text(fault.retry_run_id) : ''),
         (fault.recovery && fault.recovery.status !== 'recovered' ? text(fault.recovery.status.replaceAll('-', ' '))
           : ms(fault.recovery_ms)) + ' / ' + scenarios[name].max_ms / 1000 + ' s',

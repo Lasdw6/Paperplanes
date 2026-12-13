@@ -107,6 +107,8 @@ For Pilot release evidence, keep the exact staged archive on the runner and pass
 
 Supply `PP_BENCH_URL`, `PP_BENCH_OPERATE_TOKEN` and `PP_BENCH_ADMIN_TOKEN` through the runner's secret store. The soak checks the runtime hashes, stock profile, kernel and sandbox filesystem against the density report. It creates a canary to verify the sampled host and runtime API match. Target concurrency is `max(1, floor(knee.last_pass × fraction))`. Preserve whether the knee was bracketed or is a lower bound. Use 24–72 hours and the default density hold for release runs. Local runs can use `--hold-seconds 20 --baseline-trials 5` and a 30–60 minute soak.
 
+For a live upgrade, install and calibrate the baseline before the soak. Schedule the upgrade as the first fault. Set `--seconds` to leave at least 24 measured hours and 100 steady sandbox-hours on the successor after the install commits. Keep enough time for the upgrade itself and later fault windows. The collector takes the binary digest and compatibility report from each running service's executable at soak start, immediately after the upgrade, and at soak finish. Host samples track the backing executable throughout the run. The report names the baseline as the upgrade source and binds publication to the measured successor.
+
 A lane holds at most one acknowledged sandbox. About 60% of lanes churn CI-style sandboxes that install and verify a fixed offline Debian package and run the density CPU test. Agent lanes run four to six hours with periodic execs and deliberate customer-deadline probes. Parked lanes hold 30 minutes, pausing via the API and occasionally resuming to verify a durable marker. Local runs compress dwell times. One or two lanes share roles in time. Use at least three lanes for simultaneous coverage of all roles. The gate measures overlap among live CI and agent sandboxes and parked sandboxes during verified paused intervals. The report gives the theoretical maximum sandbox-hours for the selected load and duration. Three lanes over 24 hours can yield at most 72 sandbox-hours. A stock fixture that passes density at three lanes can try a 48-hour run at that calibrated load, leaving 44 theoretical sandbox-hours for fault windows and between-sandbox gaps. Keep one additional admission slot for probes. At five lanes, a 24-hour run has up to 120 sandbox-hours. Record the actual steady exposure and SLI results.
 
 `events.jsonl` records each API attempt and fault event. `host.jsonl` records host samples. The runner checkpoints `report.json` and `summary.md` every 30 seconds and after faults. Store raw reports with the density evidence. The runner cleans up only its labeled sandboxes, including late create acknowledgements. If the runner is interrupted, use its run UUID and the same dedicated API.
@@ -164,7 +166,7 @@ A zero denominator is missing evidence. With zero observed deaths, report the on
 | Gate or fault outcome | Positive evidence required |
 | --- | --- |
 | Release eligibility | Release mode, clean source revision, current archive format and matching archive digests, deployed helper digest, and verified fingerprints for every configured adapter. |
-| Soak and workload coverage | At least 24 measured hours, 100 steady sandbox-hours, and simultaneous CI, agent and verified paused parked exposure. Successful pause and resume responses establish parked intervals. |
+| Soak and workload coverage | At least 24 measured hours, 100 steady sandbox-hours, and simultaneous CI, agent and verified paused parked exposure. A live upgrade starts the successor's measurement window when the running successor is verified. Successful pause and resume responses establish parked intervals. |
 | Create success and capacity | At least 1,000 successful measured creates, at least 99.9% success after capacity rejection, and at most 0.1% capacity rejection. |
 | Create latency | Measured p50, p99 and p99.9 at or below 300, 1,000 and 2,500 ms. |
 | Exec and survival | At least 2,000 measured execs, at least 99.95% verified success, and at most one unexpected death per 1,000 measured steady sandbox-hours. |
@@ -173,9 +175,9 @@ A zero denominator is missing evidence. With zero observed deaths, report the on
 | Publication archive | Nonempty event and host streams bound to the manifest by digests, with observations through the declared soak duration and a post-cleanup checkpoint. The manifest run ID must match both soak boundary events, and its schedule must match the observed fault starts, injections and completions. |
 | Publication replay | Recompute steady SLIs, workload exposure, every fault outcome and final reconciliation from the streams. Require a replayed release PASS and agreement with the report. Render measurements and timings from replay and show the environment from the archived density inputs. |
 | Publication hosted leases | Each planned trial proves the original cutoff, the acknowledged extension and its revision, survival past the original cutoff, expiration after the extended cutoff, and successful cleanup. The recorded runtime version must match the release, and the lease run must start and finish within the soak window plus 24 hours on either side. |
-| Publication release artifacts | The measured runtime hash matches the declared release binary and artifact. The release metadata identifies the runtime and Pilot builds and the guest image, and links the soak and lease evidence. |
+| Publication release artifacts | Replay verifies matching node and server binaries throughout the tested release's measurement window and binds the release version and SHA-256 to the measured binary. The release metadata identifies the runtime and Pilot builds and the guest image, and links the soak and lease evidence. |
 | Every fault | Verified application, three consecutive supported recovery trips within the scenario budget, a complete reconciled audit with zero residuals, balanced launch credits, and SQLite `quick_check` equal to `ok`. A held interval requires confirmed bounds. An adapter that applies and restores a fault must verify restoration. |
-| `kill-node`, `restart-node` | Target generation captured immediately before dispatch and a distinct ready generation afterward, pre-fault VMMs gone, and warm pool repopulated. |
+| `kill-node`, `restart-node` | Target generation captured before dispatch and a distinct ready generation afterward. When the measured runtime reports `v2-reattach-*`, every pre-fault sandbox keeps its Firecracker PID, process start time, and guest boot ID, and returns a successful exec within the command-gap limit. No sandbox may be lost or marked dead. For runtimes that discard VMs, the prior sandbox VMMs must be gone and the warm pool repopulated. |
 | `kill-server`, `restart-server` | Target generation captured immediately before dispatch and a distinct ready, healthy generation afterward, with surviving sentinels and verified post-fault marker heartbeats. |
 | `kill-vmm` | Dispatched victim confirmed gone, no confirmed non-victim deaths during the fault, and surviving sentinels with verified post-fault marker heartbeats. |
 | `reboot` | New boot observed, pre-fault VMMs gone, and warm pool repopulated. |
@@ -227,10 +229,10 @@ For reboot and crash-host, the runner observes the new boot ID over SSH for up t
 
 | Scenario | Pass check and recovery budget | Current runtime behavior |
 | --- | --- | --- |
-| `kill-node` | Former VMMs and reservations reclaimed, warm pool recovers ≤90 s | Systemd restarts the node. Startup removes old cgroups, jails and network state. Server maintenance retires missing VM rows. Live sandboxes are lost. |
+| `kill-node` | Replacement node serves fresh work ≤90 s and meets the continuity or fleet-loss checks above | Systemd restarts the node. Runtimes with reattachment recover the same-boot sandboxes. Older runtimes reclaim the lost fleet. |
 | `kill-server` | Existing VMs and data survive, fresh work ≤30 s | The separate node keeps VMs alive and the API opens the SQLite WAL. Startup reconciliation reclaims unpublished creates. A keyed retry can recover the original ID during the 60-second publication grace. [#29](https://github.com/Lasdw6/Paperplanes/issues/29) |
 | `kill-vmm` | A seeded victim dies and its resources clear, at least one separate agent or parked sentinel survives with its marker, and fresh work recovers within 60 s | The injector selects a victim without consuming the last durable sentinel. The node reaps the process and releases its resources. The API retires the reservation and reports the sandbox as dead. [#59](https://github.com/Lasdw6/Paperplanes/issues/59) |
-| `restart-node` | Former fleet reclaimed, warm pool and fresh work ≤90 s | Node restart discards live and paused VMs. Completed snapshots persist. |
+| `restart-node` | Replacement node serves fresh work ≤90 s and meets the continuity or fleet-loss checks above | Runtimes with reattachment preserve the sandbox processes. Completed snapshots also persist across restarts. |
 | `restart-server` | VMs and marker data survive, fresh work ≤30 s | API and node have separate systemd services. Existing VMMs keep running. |
 | `restart-pilot` | Pilot leaves and rejoins the console with a new PID, existing local guest work continues, fresh work ≤30 s | The installed Pilot service stops during the hold, then starts and reconnects. |
 | `reboot` | Boot ID changes, orphan resources are reclaimed, warm pool restored ≤180 s | Node startup rebuilds the warm pool and reclaims old jails. Running VMs are lost. |
@@ -335,9 +337,12 @@ The fixture deletes its labeled test sandboxes at the end.
 
 ### Ordinary node restarts on bare metal
 
-The general soak's fleet-loss checks for `kill-node` and `restart-node`
-are for releases that discard VMs on node restart. Use this mode for the
-same-boot survival check.
+The general soak selects its checks from the measured runtime's node protocol.
+For reattaching releases, it briefly resumes parked sandboxes for their guest
+boot probes and restores their paused state. `--max-command-gap-ms` sets the
+maximum gap between the verified pre-fault and post-fault execs, up to the
+default 30-second limit. Use the dedicated check below for repeated restarts
+with additional sandbox creation between attempts.
 
 On the same kind of empty, standalone fixture, run the restart mode with
 the stock node unit installed. It restarts that unit twice and creates

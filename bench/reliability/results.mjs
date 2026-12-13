@@ -306,13 +306,22 @@ const specificFaultChecks = {
   upgrade: ['next version installed under load', 'injected upgrade rolled back with original VMs'],
 };
 
-export function requiredFaultChecks(name) {
+export const nodeRestartFault = (name) => name === 'kill-node' || name === 'restart-node';
+export const nodeContinuityCheck = 'pre-fault sandbox processes and guests preserved';
+
+export function faultScenario(name, preservesNode) {
   const spec = Object.hasOwn(scenarios, name) && scenarios[name];
+  return nodeRestartFault(name) && preservesNode ? { ...spec, losesFleet: false } : spec;
+}
+
+export function requiredFaultChecks(name, preservesNode = false) {
+  const spec = faultScenario(name, preservesNode);
   if (!spec) return [];
   return [...commonFaultChecks, ...(specificFaultChecks[name] ?? []),
     ...(spec.service ? ['service process replaced'] : []),
     ...(spec.hook && ['runner-loss', 'spot-notice'].includes(name) ? ['injector restored the faulted path'] : []),
     ...(spec.losesFleet ? ['pre-fault sandbox VMMs gone', 'warm pool repopulated'] : []),
+    ...(nodeRestartFault(name) && preservesNode ? [nodeContinuityCheck] : []),
     ...(spec.preserve ? ['surviving sentinels preserved'] : []),
     ...(spec.held ? ['existing guest work served throughout the held fault'] : []),
     ...(spec.storage ? ['storage impairment confirmed', 'create behavior during confirmed storage fault',
@@ -418,9 +427,9 @@ export function scoreFault(fault, format) {
   if (fault.status === 'fail' || (Array.isArray(fault.checks) && fault.checks.some((check) => check?.passed === false &&
       (check.name !== 'three fresh create and exec round trips' || fault.recovery?.status !== 'unobserved'))) ||
       fault.resource_audit?.leaks?.length || fault.leaks?.length || fault.unexpected_deaths?.length) return 'fail';
-  const spec = Object.hasOwn(scenarios, fault.name) && scenarios[fault.name];
+  const spec = faultScenario(fault.name, fault.preserves_node);
   if (format !== evidenceFormat || !spec || fault.status === 'incomplete' || !Array.isArray(fault.checks) ||
-      !requiredFaultChecks(fault.name).every((name) => {
+      !requiredFaultChecks(fault.name, fault.preserves_node).every((name) => {
         const matches = fault.checks.filter((check) => check?.name === name);
         return matches?.length === 1 && matches[0].passed === true;
       }) || fault.checks.some((check) => check?.passed !== true)) return 'incomplete';
@@ -538,6 +547,7 @@ export function releaseGate(sli, faults, leaks, durationMs, release, provenance,
     if (!valid || result.success + absent === 0) insufficient.push(name);
   }
   need('24 hours of soak', nonnegative(durationMs) && durationMs >= 24 * 3_600_000);
+  need('verified runtime build', proof.runtimeBuildVerified === true);
   need('final resource checkpoint', Array.isArray(leaks) && proof.finalVerified === true);
   if (Array.isArray(leaks) && leaks.length) failed.push('final resource leaks');
   for (const name of Object.keys(scenarios)) {

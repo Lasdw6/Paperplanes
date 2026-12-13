@@ -1,8 +1,9 @@
 import { isDeepStrictEqual } from 'node:util';
 import { compareResourceSamples, resourceFindings } from './audit.mjs';
 import { rebootInterruption, rebootTiming } from './interruptions.mjs';
+import { defaultCommandGapMs, nodeContinuity, preservesNode, runtimeIdentity, runtimePhases } from './runtime-evidence.mjs';
 import { attemptFault, checkCredits, evidenceFormat, exposure, finishSandboxDelete, leftovers, missingInventories,
-  observeSandboxSample, offlineSli, recoveryAfter, recoveryProbeRole, releaseGate, scenarios, scoreFault,
+  faultScenario, nodeContinuityCheck, nodeRestartFault, observeSandboxSample, offlineSli, recoveryAfter, recoveryProbeRole, releaseGate, scenarios, scoreFault,
   simultaneousRoleExposure, SoakCounters, storageAdmissions, unexpectedNeighborDeaths, unattributedNetwork,
   untrackedFindings, verifiedExec, verifySandboxLive } from './results.mjs';
 
@@ -20,7 +21,7 @@ const acknowledged = (row) => row.operation === 'create' && row.outcome === 'ok'
 const snapshotInstance = (sample, id) => sample.node_diagnostics?.instances?.find((row) => row.sandbox_id === id)?.instance_id;
 const present = (sample, id, instance) => !!sample.cgroups?.[snapshotInstance(sample, id) ?? instance ?? id]?.length;
 
-function schedule(events, plan, duration) {
+function schedule(events, plan, duration, runtime) {
   if (!Array.isArray(plan) || !plan.length) return;
   const stages = new Set(['start', 'inject', 'pass', 'fail', 'incomplete', 'interrupted']);
   const lifecycle = events.filter((row) => row.operation === 'fault' && stages.has(row.outcome));
@@ -41,8 +42,10 @@ function schedule(events, plan, duration) {
     if (!start || !inject || !end || !(start.elapsed_ms >= at * 1000 - 1 &&
         inject.elapsed_ms >= start.elapsed_ms && end.elapsed_ms > inject.elapsed_ms &&
         end.elapsed_ms <= duration && (!offset || start.elapsed_ms >= scheduled[offset - 1].end.elapsed_ms))) return;
-    scheduled.push({ ...entry, start, inject, end, rows,
+    const preserving = nodeRestartFault(name) && preservesNode(runtime);
+    scheduled.push({ ...entry, start, inject, end, rows, preserving, spec: faultScenario(name, preserving),
       elapsed_start_ms: inject.elapsed_ms, elapsed_end_ms: end.elapsed_ms });
+    if (name === 'upgrade') runtime = runtimeIdentity(only(rows, (row) => row.outcome === 'runtime-build')?.runtime_build);
   }
   return scheduled;
 }
@@ -106,7 +109,7 @@ function lifecycle(events, samples, scheduled) {
         if (sample.elapsed_ms - vm.missing.at < sampleMs) continue;
         const fault = scheduled.find((row) => vm.missing.at >= row.elapsed_start_ms && vm.missing.at < row.elapsed_end_ms);
         const victim = fault?.rows.find((row) => row.outcome === 'injection-result')?.injection?.victim;
-        const planned = victim === vm.id || (fault && scenarios[fault.name].losesFleet && fault.inject.fleet?.includes(vm.id));
+        const planned = victim === vm.id || (fault?.spec.losesFleet && fault.inject.fleet?.includes(vm.id));
         const retiring = deletes.get(vm.id)?.some((row) => row.elapsed_ms <= vm.missing.at);
         vm.end = vm.missing.at;
         live.delete(vm);
@@ -148,7 +151,8 @@ function replayAudit({ current, started, recovered, first, second, deletes, netw
   const retired = [...deletes].filter(([, calls]) => calls.some((row) => row.elapsed_ms <= second.elapsed_ms &&
     completeAt(row) >= started)).map(([id]) => id);
   const victim = current.rows.find((row) => row.outcome === 'injection-result')?.injection?.victim;
-  const ids = new Set([...current.inject.fleet ?? [], ...created, ...retired, ...(victim ? [victim] : [])]);
+  const lost = current.spec.losesFleet ? current.inject.fleet ?? [] : [];
+  const ids = new Set([...lost, ...created, ...retired, ...(victim ? [victim] : [])]);
   const context = { ids, networks,
     owned: { runId, known: new Set(known.filter((row) => completeAt(row) <= second.elapsed_ms).map((row) => row.id)),
       minUnacknowledgedAgeMs: graceMs } };
@@ -159,9 +163,8 @@ function replayAudit({ current, started, recovered, first, second, deletes, netw
 }
 
 function replayFault(current, context) {
-  const { events, samples, byId, known, machines, survival, deletes, networks, duration, runId } = context;
-  const { name, index, inject, start, end, rows, elapsed_start_ms, elapsed_end_ms } = current;
-  const spec = scenarios[name];
+  const { events, samples, byId, known, machines, survival, deletes, networks, duration, runId, commandGapMs } = context;
+  const { name, index, inject, start, end, rows, spec, preserving, elapsed_start_ms, elapsed_end_ms } = current;
   const observation = only(rows, (row) => row.outcome === 'injection-result');
   const references = only(rows, (row) => row.outcome === 'audit-samples');
   const before = byId.get(inject.before_sample_id);
@@ -169,6 +172,7 @@ function replayFault(current, context) {
   const second = byId.get(references?.confirmation_sample_id);
   const cohort = inject.cohort;
   const fault = { name, index, elapsed_start_ms, elapsed_end_ms, checks: [],
+    ...(preserving && { preserves_node: true }),
     fleet_before_injection: inject.fleet, before: cohort?.map((row) => row.id), vmm_targets: inject.ids,
     injection: observation?.injection };
   const check = (name, evidence, passed = true) => fault.checks.push({ name, evidence, passed });
@@ -266,6 +270,12 @@ function replayFault(current, context) {
     check('warm pool repopulated', first.node_diagnostics?.instances.find((vm) => vm.internal &&
       first.cgroups?.[vm.instance_id]?.length)?.instance_id);
   }
+  if (preserving) {
+    const evidence = nodeContinuity({ fleet: inject.fleet, before, after: first, samples, probes: rows,
+      dispatch: elapsed_start_ms, ready: fault.generation.observed_elapsed_ms, end: elapsed_end_ms, limit: commandGapMs,
+      losses: survival.filter((row) => row.elapsed_ms >= elapsed_start_ms && row.elapsed_ms < elapsed_end_ms) });
+    check(nodeContinuityCheck, evidence, Boolean(evidence));
+  }
   if (name === 'crash-host') check('offline disk integrity before node cleanup', cohort.map(({ id, sha256 }) => ({ id, sha256 })));
   if (name === 'sqlite-fsync' || name === 'crash-host') {
     check('same writable state filesystem recovered', { before: before.state_mount, after: first.state_mount });
@@ -353,7 +363,7 @@ export function replaySoak({ manifest, events, host }) {
   if (!validTime(duration)) return {};
   const start = only(events, (row) => row.operation === 'soak' && row.outcome === 'start');
   const finish = only(events, (row) => row.operation === 'soak' && row.outcome === 'finish');
-  const scheduled = schedule(events, manifest.fault_plan, duration);
+  const scheduled = schedule(events, manifest.fault_plan, duration, runtimeIdentity(start?.runtime_build));
   if (!start || !finish || !scheduled || !manifest.run_id ||
       start.run_id !== manifest.run_id || finish.run_id !== manifest.run_id) return {};
   const byId = new Map(host.map((sample) => [sample.sample_id, sample]));
@@ -371,11 +381,14 @@ export function replaySoak({ manifest, events, host }) {
   }
   const rebootWindows = interruptions.map((row) => [row.elapsed_start_ms, row.elapsed_end_ms]);
   if (!coveringStreams(events, host, start, finish, duration, rebootWindows)) return {};
+  const runtime = runtimePhases(start, finish, scheduled, host);
+  const successorAt = runtime?.successorAt ?? 0;
   const { machines, survival, deletes } = lifecycle(events, host, scheduled);
   const known = events.filter(acknowledged);
   const networks = identities(host);
   const faults = scheduled.map((fault) => replayFault(fault, {
     events, samples: host, byId, known, machines, survival, deletes, networks, duration, runId: manifest.run_id,
+    commandGapMs: manifest.options?.['max-command-gap-ms'] ?? defaultCommandGapMs,
   }));
   const counters = new SoakCounters();
   for (const event of [...events.filter((row) => row.operation !== 'survival'), ...survival]) {
@@ -385,10 +398,12 @@ export function replaySoak({ manifest, events, host }) {
       (operation === 'upload' && outcome === 'ok' && status !== 204) ||
       (operation === 'download' && outcome === 'ok' && status !== 200) ||
       (operation === 'delete' && (outcome === 'ok' && status !== 204 || outcome === 'absent' && status !== 404));
-    counters.add({ ...event, outcome: contradictory ? 'failed' : outcome, fault: attemptFault(event, faults) },
+    const fault = attemptFault(event, faults) ?? (event.elapsed_ms < successorAt ? 0 : undefined);
+    counters.add({ ...event, outcome: contradictory ? 'failed' : outcome, fault },
       duration, interruptions, evidenceFormat);
   }
   const windows = faults.map((fault) => [fault.elapsed_start_ms, fault.sli_end_elapsed_ms ?? fault.elapsed_end_ms]);
+  if (successorAt) windows[0] = [0, Math.max(windows[0][1], successorAt)];
   let all = 0;
   let steady = 0;
   const intervals = [];
@@ -417,13 +432,15 @@ export function replaySoak({ manifest, events, host }) {
     interrupted: finish.terminal !== false || events.some((row) => row.operation === 'host-interruption' && row.terminal),
     cloneStatus: clone?.outcome === 'ok' ? 'pass' : clone?.outcome === 'failed' ? 'fail' : 'not-run',
     roleOverlapMs: simultaneousRoleExposure(intervals, windows), finalVerified: Array.isArray(finalLeaks),
+    runtimeBuildVerified: Boolean(runtime),
   };
-  const gate = releaseGate(slis.steady, faults, finalLeaks, duration, manifest.options?.release, manifest.provenance, proof);
+  const gate = releaseGate(slis.steady, faults, finalLeaks, runtime?.measuredMs ?? duration,
+    manifest.options?.release, manifest.provenance, proof);
   const matchingFaults = scheduled.every((entry, index) => entry.end.outcome === faults[index].status);
   const hostInterruptions = interruptions.map((item) => ({
     ...item, affected_operations: counters.interruptions.get(item) ?? {},
   }));
-  return { gate, slis, finalLeaks, final, faults, duration, proof, matchingFaults, start, hostInterruptions,
+  return { gate, slis, finalLeaks, final, faults, duration, proof, matchingFaults, start, hostInterruptions, runtime,
     pilotBuild: replayPilotBuild(manifest, start, finish) };
 }
 

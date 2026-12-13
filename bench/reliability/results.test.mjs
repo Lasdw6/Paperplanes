@@ -326,6 +326,7 @@ test('sentinel verification requires an exec heartbeat with a recognized phase a
 
 const passingGateProof = {
   revision: 'a'.repeat(40), format: 2, archived: true, helperSha256: 'b'.repeat(64), hooksVerified: true,
+  runtimeBuildVerified: true,
   completed: true, runFailed: false, cloneStatus: 'pass', roleOverlapMs: 100, finalVerified: true, interrupted: false,
 };
 
@@ -363,6 +364,7 @@ function passingRelease() {
 
 for (const [name, strip] of Object.entries({
   'release eligibility': ({ proof }) => { delete proof.hooksVerified; },
+  'runtime build identity': ({ proof }) => { delete proof.runtimeBuildVerified; },
   'soak and workload coverage': ({ proof }) => { delete proof.roleOverlapMs; },
   'create success and capacity': ({ sli }) => {
     sli.create.attempts += 2;

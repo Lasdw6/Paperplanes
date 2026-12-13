@@ -1,0 +1,116 @@
+import { isDeepStrictEqual } from 'node:util';
+
+export const runtimeServices = ['paperplanes-node', 'paperplanes-server'];
+const digest = (value) => typeof value === 'string' && /^[0-9a-f]{64}$/.test(value);
+const nodeProtocol = /^[0-9A-Za-z.-]{1,64}$/;
+const releaseVersion = /^v\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
+const bootId = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
+const positiveInteger = (value) => Number.isSafeInteger(value) && value > 0;
+
+export const defaultCommandGapMs = 30_000;
+export const preservesNode = (identity) => /^v2-reattach-[0-9A-Za-z.-]+$/.test(identity?.node_protocol ?? '');
+
+export function runtimeIdentity(observation) {
+  const { version, services } = observation ?? {};
+  if (!(version === 'source' || releaseVersion.test(version)) || !runtimeServices.every((name) => {
+    const service = services?.[name];
+    return digest(service?.binary_sha256) && digest(service.file_id) && Number.isSafeInteger(service.pid) &&
+      service.pid > 0 && nodeProtocol.test(service.node_protocol ?? '') &&
+      (service.state_schema === undefined && !service.node_protocol.startsWith('v2-reattach-') ||
+        Number.isSafeInteger(service.state_schema) && service.state_schema > 0);
+  })) return;
+  const [node, server] = runtimeServices.map((name) => services[name]);
+  const { binary_sha256, node_protocol, state_schema } = node;
+  if (server.binary_sha256 !== binary_sha256 || server.node_protocol !== node_protocol ||
+      server.state_schema !== state_schema) return;
+  return { version, binary_sha256, node_protocol, state_schema,
+    file_ids: Object.fromEntries(runtimeServices.map((name) => [name, services[name].file_id])) };
+}
+
+export function runtimePhases(start, finish, scheduled, host) {
+  const baseline = runtimeIdentity(start.runtime_build);
+  const final = runtimeIdentity(finish.runtime_build);
+  if (!baseline || !final || !releaseVersion.test(baseline.version) || !releaseVersion.test(final.version)) return;
+
+  const upgrades = scheduled.filter(({ name }) => name === 'upgrade');
+  let tested = baseline;
+  let successorAt = 0;
+  let transition;
+  if (upgrades.length) {
+    const [upgrade] = upgrades;
+    if (upgrades.length !== 1 || upgrade !== scheduled[0] || upgrade.end.outcome !== 'pass') return;
+    const observations = upgrade.rows.filter(({ outcome }) => outcome === 'runtime-build');
+    const [observed] = observations;
+    const injected = upgrade.rows.find(({ outcome }) => outcome === 'injection-result');
+    if (observations.length !== 1 || !injected || !Number.isFinite(observed.elapsed_ms) || observed.elapsed_ms < injected.elapsed_ms ||
+        observed.elapsed_ms >= upgrade.end.elapsed_ms) return;
+    const proof = injected.injection;
+    tested = runtimeIdentity(observed.runtime_build);
+    if (!tested || proof?.before_sha256 !== baseline.binary_sha256 || proof.before_version !== baseline.version ||
+        proof.after_sha256 !== tested.binary_sha256 || proof.after_version !== tested.version ||
+        tested.binary_sha256 === baseline.binary_sha256 || tested.node_protocol !== baseline.node_protocol) return;
+    successorAt = observed.elapsed_ms;
+    transition = [upgrade.inject.elapsed_ms, successorAt];
+  }
+  if (!isDeepStrictEqual(final, tested)) return;
+
+  let witnessed = false;
+  for (const sample of host) {
+    if (!Number.isFinite(sample.elapsed_ms) || sample.elapsed_ms < 0) continue;
+    if (transition && sample.elapsed_ms <= transition[1] && sample.observed_elapsed_ms >= transition[0]) continue;
+    const identity = sample.elapsed_ms >= successorAt ? tested : baseline;
+    let complete = true;
+    for (const name of runtimeServices) {
+      const service = sample.services?.[name];
+      if (service?.file_id === identity.file_ids[name]) continue;
+      if (service?.file_id || service?.ready) return;
+      complete = false;
+    }
+    if (complete && identity === tested && sample.elapsed_ms <= finish.measured_ms) witnessed = true;
+  }
+  if (!witnessed) return;
+  return { baseline, tested, successorAt, measuredMs: finish.measured_ms - successorAt };
+}
+
+function sandboxProcesses(snapshot) {
+  const instances = new Map();
+  for (const { sandbox_id, instance_id, internal } of snapshot.node_diagnostics?.instances ?? []) {
+    if (internal) continue;
+    const processes = snapshot.cgroups?.[instance_id]?.filter((row) => positiveInteger(row.start_ticks));
+    if (instances.has(sandbox_id) || processes?.length !== 1 || !positiveInteger(processes[0].pid)) return;
+    const { pid, start_ticks } = processes[0];
+    instances.set(sandbox_id, { instance_id, pid, start_ticks });
+  }
+  return instances;
+}
+
+export function nodeContinuity({ fleet, before, after, samples, probes, losses, dispatch, ready, end, limit }) {
+  if (!Array.isArray(fleet) || !fleet.length || new Set(fleet).size !== fleet.length ||
+      !positiveInteger(limit) || limit > defaultCommandGapMs || before.boot_id !== after.boot_id) return;
+  const original = sandboxProcesses(before);
+  const current = sandboxProcesses(after);
+  if (original?.size !== fleet.length || !current || !fleet.every((id) => original.has(id)) ||
+      losses.some(({ id, outcome }) => original.has(id) && outcome !== 'retired')) return;
+  const evidence = [];
+  const completed = (row) => row.elapsed_ms + row.duration_ms;
+  const during = samples.filter((row) => row.elapsed_ms >= dispatch && row.observed_elapsed_ms <= end);
+  for (const id of fleet) {
+    const prior = original.get(id);
+    const { pid, start_ticks, instance_id } = prior;
+    if (!isDeepStrictEqual(current.get(id), prior) ||
+        ![before, after].every((sample) => ['running', 'paused'].includes(sample.sqlite?.active?.[id]?.state)) ||
+        during.some((sample) => sample.boot_id !== before.boot_id || sample.sqlite?.active?.[id]?.state === 'dead' ||
+          !sample.cgroups?.[instance_id]?.some((row) => row.pid === pid && row.start_ticks === start_ticks))) return;
+    const successful = probes.filter((row) => row.id === id && row.status === 200 && row.exit_code === 0 &&
+      bootId.test(row.boot_id ?? '') && Number.isFinite(row.duration_ms) && row.duration_ms >= 0);
+    const preceding = successful.filter((row) => row.outcome === 'node-probe-before' &&
+      row.elapsed_ms >= before.elapsed_ms && completed(row) <= dispatch);
+    const following = successful.filter((row) => row.outcome === 'node-probe-after' &&
+      row.elapsed_ms >= ready && completed(row) <= end).sort((a, b) => completed(a) - completed(b));
+    if (preceding.length !== 1 || !following.length || following.some((row) => row.boot_id !== preceding[0].boot_id)) return;
+    const gap = completed(following[0]) - completed(preceding[0]);
+    if (gap < 0 || gap > limit) return;
+    evidence.push({ id, pid, start_ticks, boot_id: preceding[0].boot_id, command_gap_ms: gap });
+  }
+  return evidence;
+}

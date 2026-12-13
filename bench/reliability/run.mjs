@@ -13,7 +13,8 @@ import { confirmResourceAudit, observeReconciliation } from './audit.mjs';
 import { platformReturnTimeoutMs, readHostState, rebootInterruption, rebootTiming } from './interruptions.mjs';
 import { verifyPilotArtifact } from './pilot-artifact.mjs';
 import { replaySoak } from './replay.mjs';
-import { attemptFault, checkCredits, createOutcome, execOutcome, evidenceFormat, exposure, faultSandboxes, finishSandboxDelete, freshContinuity, killVmmTargets, leftovers, missingInventories, observeSandboxSample, offlineSli, recoveryAfter, recoveryProbeRole, releaseGate, replacementGeneration, retiringSandbox, scenarios, scoreFault, simultaneousRoleExposure, SoakCounters, storageAdmissions, summarizeProbes, unexpectedNeighborDeaths, unattributedNetwork, untrackedFindings, verifiedExec, verifyGuestLiveness } from './results.mjs';
+import { defaultCommandGapMs, nodeContinuity, preservesNode, runtimeIdentity } from './runtime-evidence.mjs';
+import { attemptFault, checkCredits, createOutcome, execOutcome, evidenceFormat, exposure, faultSandboxes, faultScenario, finishSandboxDelete, freshContinuity, killVmmTargets, leftovers, missingInventories, nodeContinuityCheck, nodeRestartFault, observeSandboxSample, offlineSli, recoveryAfter, recoveryProbeRole, releaseGate, replacementGeneration, retiringSandbox, scenarios, scoreFault, simultaneousRoleExposure, SoakCounters, storageAdmissions, summarizeProbes, unexpectedNeighborDeaths, unattributedNetwork, untrackedFindings, verifiedExec, verifyGuestLiveness } from './results.mjs';
 
 const { values: options } = parseArgs({ options: {
   density: { type: 'string' }, fraction: { type: 'string', default: '0.8' },
@@ -21,6 +22,7 @@ const { values: options } = parseArgs({ options: {
   host: { type: 'string' }, local: { type: 'boolean' }, 'host-script': { type: 'string' },
   'fault-plan': { type: 'string' }, 'approve-faults': { type: 'boolean' },
   'probe-interval-ms': { type: 'string', default: '1000' },
+  'max-command-gap-ms': { type: 'string', default: String(defaultCommandGapMs) },
   'approve-delete-created': { type: 'boolean' }, 'cleanup-run': { type: 'string' },
   'clone-hook': { type: 'string' }, 'clone-at': { type: 'string' },
   'host-state': { type: 'string' },
@@ -29,7 +31,7 @@ const { values: options } = parseArgs({ options: {
 } });
 const usage = 'node bench/reliability/run.mjs --density REPORT --fraction 0.8 --seconds 86400 ' +
   '(--host USER@HOST | --local) --host-script /ABS/host.py --out NEW_DIR --approve-delete-created ' +
-  '[--fault-plan FILE --approve-faults] [--probe-interval-ms 1000] ' +
+  '[--fault-plan FILE --approve-faults] [--probe-interval-ms 1000] [--max-command-gap-ms 30000] ' +
   '[--clone-hook /ABS/PROGRAM --clone-at SECONDS] [--host-state FILE] [--package-guard] [--pilot-archive FILE] [--release]';
 if (options.help) {
   console.log(usage);
@@ -58,6 +60,7 @@ const cleanupGraceMs = 60_000;
 const reconciliationGraceMs = 30_000;
 const probeTimeoutMs = 25_000;
 const probeIntervalMs = Number(options['probe-interval-ms']);
+const maxCommandGapMs = Number(options['max-command-gap-ms']);
 const known = new Set();
 const live = new Map();
 const history = [];
@@ -77,6 +80,7 @@ let retiringProbe;
 let pendingProbeKey;
 const acknowledgedProbes = new Set();
 const workloadCreates = new Set();
+const workloadMutations = new Set();
 let workloadAdmission;
 let started;
 let deadline;
@@ -91,6 +95,7 @@ let measuredMs = 0;
 let sampling;
 let report;
 let releaseReplay;
+let runningRuntime;
 
 for (const sig of ['SIGINT', 'SIGTERM']) process.on(sig, () => { stopped = true; });
 
@@ -202,6 +207,7 @@ async function snapshot(check = false, timeout) {
     else activeFault.firstNewBoot ??= { boot_id: result.boot_id, received_unix_ms: receivedUnix };
   }
   if (activeFault?.elapsed_start_ms !== undefined && requested - started >= activeFault.elapsed_start_ms) {
+    activeFault.nodeSamples?.push(result);
     activeFault.generations.push({ requested, sample_id: result.sample_id, unix_ms: result.unix_ms, services: result.services });
     if (activeFault.name === 'sqlite-fsync' && result.state_mount?.writable !== true &&
         !result.services['paperplanes-server']) {
@@ -433,6 +439,11 @@ async function pause(vm, pauseVm) {
   return ok;
 }
 
+function workloadMutation(operation) {
+  workloadMutations.add(operation);
+  return operation.finally(() => workloadMutations.delete(operation));
+}
+
 async function destroy(vm) {
   const at = performance.now();
   const started_ms = Date.now();
@@ -501,11 +512,18 @@ async function session(vm, firstExec, lifetime, interval) {
   if (!firstExec) return;
   const end = Math.min(deadline, performance.now() + lifetime);
   let laps = 0;
+  const waitForNodeFault = async () => {
+    while (active() && activeFault?.preserves_node) await sleep(100);
+  };
   while (active() && !vm.death && (performance.now() < end || activeFault?.before.has(vm.id))) {
-    if (vm.role === 'parked') await pause(vm, true);
+    if (activeFault?.preserves_node) await waitForNodeFault();
+    if (!active() || vm.death) break;
+    if (vm.role === 'parked') await workloadMutation(pause(vm, true));
     await until(activeFault?.before.has(vm.id) ? performance.now() + interval : Math.min(end, performance.now() + interval));
     if (!active() || vm.death) break;
-    if (vm.role === 'parked' && !await pause(vm, false)) continue;
+    if (activeFault?.preserves_node) await waitForNodeFault();
+    if (!active() || vm.death) break;
+    if (vm.role === 'parked' && !await workloadMutation(pause(vm, false))) continue;
     await heartbeat(vm);
     if (vm.role === 'agent' && laps % 4 === 0) await transfer(vm);
     if (vm.role === 'agent' && ++laps % 8 === 0) {
@@ -515,7 +533,7 @@ async function session(vm, firstExec, lifetime, interval) {
 }
 
 function preserveForFault(vm) {
-  if (activeFault?.name === 'upgrade') return true;
+  if (activeFault?.name === 'upgrade' || activeFault?.preserves_node) return true;
   if (!activeFault || !(activeFault.fleet?.has(vm.id) || activeFault.before.has(vm.id))) return false;
   const { spec, name, injection } = activeFault;
   return (name === 'kill-vmm' && (!injection?.victim || injection.victim === vm.id)) ||
@@ -531,7 +549,7 @@ async function lane(roles, duration, index) {
         await until(performance.now() + sampleMs);
         continue;
       }
-      if (!retiring.death && !await destroy(retiring)) {
+      if (!retiring.death && !await workloadMutation(destroy(retiring))) {
         await until(performance.now() + 2000);
         continue;
       }
@@ -554,10 +572,10 @@ async function lane(roles, duration, index) {
           : role === 'agent' ? (4 + (index % 3)) * 3_600_000 : 30 * 60_000;
         await session(vm, hasSeed, lifetime, duration < 3_600_000 ? 10_000 : 30_000);
       }
-      if (!terminalInterruption && !vm.death && !preserveForFault(vm) && !await destroy(vm)) retiring = vm;
+      if (!terminalInterruption && !vm.death && !preserveForFault(vm) && !await workloadMutation(destroy(vm))) retiring = vm;
       // Wait for host evidence instead of hiding a fault victim with an API DELETE.
       while (active() && !vm.death && preserveForFault(vm)) await until(performance.now() + sampleMs);
-      if (!vm.death && live.has(vm.id) && !retiring && active() && !await destroy(vm)) retiring = vm;
+      if (!vm.death && live.has(vm.id) && !retiring && active() && !await workloadMutation(destroy(vm))) retiring = vm;
     }
     await until(performance.now() + (vm ? 500 : 2000));
   }
@@ -735,8 +753,24 @@ async function guestOom(candidate) {
     reported_oom_kills: reply.body?.guest_oom_kills, heartbeat_ok: await heartbeat(vm) };
 }
 
+async function nodeProbe(fault, id, outcome) {
+  const at = performance.now();
+  const reply = await request('POST', '/' + id + '/exec', {
+    argv: ['cat', '/proc/sys/kernel/random/boot_id'], timeout_ms: 1_000,
+  }, undefined, 2_000);
+  const boot = reply.body?.stdout?.trim();
+  const row = { operation: 'fault', fault: fault.index, name: fault.name, outcome, id,
+    elapsed_ms: at - started, duration_ms: performance.now() - at,
+    status: reply.status, exit_code: reply.body?.exit_code, boot_id: isUuid(boot) ? boot : undefined };
+  fault.nodeProbes.push(row);
+  record(row, at);
+  return row;
+}
+
 async function faultRun(scheduled) {
-  const { name, hold, hook, spec } = scheduled;
+  const { name, hold, hook } = scheduled;
+  const preserving = nodeRestartFault(name) && preservesNode(runningRuntime);
+  const spec = faultScenario(name, preserving);
   const currentCandidates = () => faultSandboxes(live, name);
   let candidate = currentCandidates();
   let victims = [];
@@ -755,9 +789,10 @@ async function faultRun(scheduled) {
   const before = new Set(candidate.map((vm) => vm.id));
   const fleetAtStart = spec.losesFleet ? [...live.keys()] : [];
   const historyAtStart = history.length;
-  const beforeHost = lastHost;
+  let beforeHost = lastHost;
   const oldBoot = beforeHost?.boot_id;
-  const fault = { ...scheduled, start, before, oldBoot,
+  const fault = { ...scheduled, spec, start, before, oldBoot,
+    ...(preserving && { preserves_node: true, nodeSamples: [], nodeProbes: [] }),
     lastOldBootUnixMs: lastHostReceived, pendingRetirementAtStart: [...live.values()].filter(retiringSandbox)
       .map((vm) => vm.id),
     checks: [], events: [], generations: [] };
@@ -770,6 +805,8 @@ async function faultRun(scheduled) {
   let runnerPathTask;
   let shouldProbe = () => true;
   let generationDeadline;
+  const resumed = [];
+  let guestBefore;
   if (spec.losesFleet || name.startsWith('restart-') || name === 'upgrade') {
     workloadAdmission = Promise.withResolvers();
     fault.admission_pause_unix_ms = start;
@@ -779,8 +816,14 @@ async function faultRun(scheduled) {
     workloadAdmission?.resolve();
     workloadAdmission = undefined;
   };
+  const restorePausedGuests = async () => {
+    const guests = resumed.splice(0);
+    const restored = await Promise.all(guests.map((vm) => pause(vm, true)));
+    if (restored.some((ok) => !ok)) check(nodeContinuityCheck, false);
+  };
   try {
     if (workloadAdmission) await Promise.all(workloadCreates);
+    if (preserving) await Promise.all(workloadMutations);
     const fleet = await inventory();
     if (fleet.some((vm) => vm.labels?.[runLabel] !== runId || Object.hasOwn(vm.labels, 'ppr.ignore'))) {
       throw new Error('Fault injection requires a dedicated fleet containing only this run');
@@ -789,6 +832,22 @@ async function faultRun(scheduled) {
     if (spec.losesFleet) {
       fault.fleet = new Set([...fleetAtStart, ...history.slice(historyAtStart).map((vm) => vm.id), ...fleet.map((vm) => vm.id)]);
       fault.fleet_before_injection = [...fault.fleet];
+    }
+    if (preserving) {
+      const guests = fleet.filter(({ state }) => state === 'running' || state === 'paused');
+      fault.fleet_before_injection = guests.map(({ id }) => id);
+      const prepared = await Promise.all(guests.filter(({ state }) => state === 'paused').map(async ({ id }) => {
+        const vm = live.get(id);
+        if (!vm || !await pause(vm, false)) return false;
+        resumed.push(vm);
+        return true;
+      }));
+      if (!guests.length || prepared.some((ok) => !ok)) throw new Error('Unable to prepare the full node restart cohort');
+      beforeHost = await snapshot();
+      guestBefore = await Promise.all(guests.map(({ id }) => nodeProbe(fault, id, 'node-probe-before')));
+      if (guestBefore.some((row) => row.status !== 200 || row.exit_code !== 0 || !row.boot_id)) {
+        throw new Error('Unable to observe every pre-fault guest boot ID');
+      }
     }
     if (name === 'kill-vmm' && !victims.length) {
       throw new Error('VMM loss requires a seeded victim and a separate agent or parked sentinel');
@@ -839,6 +898,14 @@ async function faultRun(scheduled) {
     }
     const injected = fault.injection = await injecting;
     record({ operation: 'fault', outcome: 'injection-result', name, fault: fault.index, injection: injected });
+    if (name === 'upgrade' && injected.installed === true) {
+      const observed = await host(['runtime-build'], 30_000);
+      runningRuntime = runtimeIdentity(observed);
+      record({ operation: 'fault', outcome: 'runtime-build', name, fault: fault.index, runtime_build: observed });
+      if (!runningRuntime || runningRuntime.binary_sha256 !== injected.after_sha256) {
+        throw new Error('Running runtime does not match the committed upgrade');
+      }
+    }
     check('fault applied', injected.applied === true);
     if (service && injected.old_pid !== undefined && injected.old_pid !== beforeGeneration.pid) {
       check('service process replaced', null, beforeGeneration);
@@ -904,6 +971,17 @@ async function faultRun(scheduled) {
       record({ operation: 'fault', outcome: 'generation-observed', name, fault: fault.index, service,
         sample_id: replacement.sample_id, status: 200, time_ms: generationAt }, observedAt);
       check('service process replaced', true, fault.generation);
+    }
+    if (preserving) {
+      await Promise.all(guestBefore.map(async (prior) => {
+        const limit = started + prior.elapsed_ms + prior.duration_ms + maxCommandGapMs;
+        while (active() && performance.now() < limit) {
+          const next = await nodeProbe(fault, prior.id, 'node-probe-after');
+          if (next.status === 200 && next.exit_code === 0 && next.boot_id) return;
+          await sleep(250);
+        }
+      }));
+      await restorePausedGuests();
     }
     resumeWorkload();
     let cutoff = Math.min(stopBy, report.started_unix_ms + report.duration_ms);
@@ -1079,6 +1157,13 @@ async function faultRun(scheduled) {
     });
     record({ operation: 'fault', outcome: 'audit-samples', name, fault: fault.index,
       initial_sample_id: after.sample_id, confirmation_sample_id: confirmation?.sample_id, ids: [...auditIds] });
+    if (preserving && !fault.checks.some(({ name }) => name === nodeContinuityCheck)) {
+      const evidence = nodeContinuity({ fleet: fault.fleet_before_injection, before: beforeHost, after,
+        samples: fault.nodeSamples, probes: fault.nodeProbes, dispatch: fault.elapsed_start_ms,
+        ready: fault.generation.observed_elapsed_ms, end: performance.now() - started, limit: maxCommandGapMs,
+        losses: fault.events.filter(({ operation }) => operation === 'survival') });
+      check(nodeContinuityCheck, Boolean(evidence), evidence);
+    }
     fault.leaks = audit.leaks ?? null;
     check('no fault resource leaks', audit.leaks ? audit.leaks.length === 0 : null, audit.leaks ?? audit);
     const credits = checkCredits(beforeHost, after);
@@ -1109,6 +1194,13 @@ async function faultRun(scheduled) {
       check('post-hook API health', health?.status === 200, health?.status ?? null);
     }
   } finally {
+    if (resumed.length && !terminalInterruption) {
+      try {
+        await restorePausedGuests();
+      } catch (error) {
+        check('fault execution and observation', false, commandFailure(error));
+      }
+    }
     if (workloadAdmission && fault.elapsed_start_ms !== undefined) stopped = true;
     resumeWorkload();
     probeStop.abort();
@@ -1333,9 +1425,16 @@ async function main() {
   const duration = seconds * 1000;
   const fraction = Number(options.fraction);
   if (!options.density || !options.out || !calculate(60, 72 * 3600, seconds) || !calculate(250, 10_000, probeIntervalMs) ||
+      !calculate(1, defaultCommandGapMs, maxCommandGapMs) ||
       !(fraction > 0 && fraction <= 1) || (options.local ? options.host : !/^[a-zA-Z0-9_.@:-]+$/.test(options.host ?? '')) ||
       !/^\/[\w./-]+$/.test(options['host-script'] ?? '')) throw new Error(usage);
   const plan = setupPlan(duration);
+  const upgrades = plan.filter(({ name }) => name === 'upgrade');
+  if (options.release && upgrades.length && (upgrades.length !== 1 || upgrades[0] !== plan[0] ||
+      seconds - upgrades[0].at <= 24 * 3600)) {
+    throw new Error('Schedule one upgrade as the first fault and leave more than 24 hours after its start');
+  }
+  const observeRuntime = options.release || plan.some(({ name }) => nodeRestartFault(name) || name === 'upgrade');
   const density = json(options.density);
   const meta = await host(['metadata']);
   verifyDensity(density, meta);
@@ -1387,11 +1486,18 @@ async function main() {
     if (pilotStart && (pilotStart.version !== pilotBuild.version || pilotStart.binary_sha256 !== pilotBuild.binary_sha256)) {
       throw new Error('The running Pilot build changed before the soak started');
     }
+    const runtimeStart = observeRuntime ? await host(['runtime-build'], 30_000) : undefined;
+    runningRuntime = runtimeIdentity(runtimeStart);
+    if (observeRuntime && !runningRuntime) throw new Error('Could not verify both running runtime services');
+    if (runningRuntime && runningRuntime.binary_sha256 !== meta.services['paperplanes-server']?.sha256) {
+      throw new Error('The running runtime changed before the soak started');
+    }
     report.started_unix_ms = Date.now();
     started = performance.now();
     deadline = started + duration;
     record({ operation: 'soak', outcome: 'start', run_id: runId, time_ms: report.started_unix_ms, warm_sample_id: warmed.sample_id,
-      runtime_sha256: meta.services['paperplanes-server']?.sha256,
+      runtime_sha256: runningRuntime?.binary_sha256 ?? meta.services['paperplanes-server']?.sha256,
+      runtime_build: runtimeStart,
       pilot_sha256: pilotStart?.binary_sha256 ?? meta.pilot_sha256, pilot_build: pilotBuild,
       host_helper_sha256: meta.helper_sha256 }, started);
     save();
@@ -1440,6 +1546,7 @@ async function main() {
     }
     if (started !== undefined) observeHostState();
     let pilotFinish;
+    let runtimeFinish;
     if (pilotBuild && started !== undefined && !terminalInterruption) {
       try {
         pilotFinish = await host(['pilot-build']);
@@ -1447,8 +1554,16 @@ async function main() {
         console.warn('Could not observe the running Pilot build at the end of the soak');
       }
     }
+    if (observeRuntime && started !== undefined && !terminalInterruption) {
+      try {
+        runtimeFinish = await host(['runtime-build'], 30_000);
+      } catch {
+        console.warn('Could not observe both runtime services at the end of the soak');
+      }
+    }
     await counterRefresh;
     record({ operation: 'soak', outcome: 'finish', run_id: runId, measured_ms: measuredMs,
+      runtime_build: runtimeFinish,
       pilot_sha256: pilotFinish?.binary_sha256, pilot_version: pilotFinish?.version,
       final_sample_id: report.final_checkpoint?.sample_id, terminal: Boolean(terminalInterruption),
       run_incomplete: Boolean(report.run_incomplete),
