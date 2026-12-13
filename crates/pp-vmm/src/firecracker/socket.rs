@@ -414,6 +414,18 @@ pub(super) struct FirecrackerPeer {
 }
 
 impl FirecrackerPeer {
+    pub(super) fn network_namespace(&self) -> io::Result<File> {
+        let namespace = File::open(format!("/proc/{}/ns/net", self.pid))?;
+        // A recycled numeric PID must never supply the namespace of a survivor.
+        if !pidfd_alive(&self.pidfd) {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "Firecracker exited while opening its network namespace",
+            ));
+        }
+        Ok(namespace)
+    }
+
     pub(super) fn validate_api(&mut self, check: CreateCheck<'_>) -> io::Result<()> {
         let request = b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n";
         write_api_request(&mut self.stream, request, check)?;

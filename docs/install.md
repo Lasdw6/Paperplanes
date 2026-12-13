@@ -473,6 +473,15 @@ restore the prior runtime and SQLite state after an interrupted swap. The
 recovery command also works after a host reboot and starts the prior runtime
 with ordinary cold recovery in that case.
 
+If the restored node still cannot reattach the guests, recovery preserves
+their processes and enters degraded mode. The upgrade fence is removed and
+authenticated sandbox list and detail requests remain available. Their
+responses carry `X-Paperplanes-Upgrade-Recovery: degraded` and show the last
+recorded state. Health reports `upgrade_recovery_degraded`. Sandbox
+operations and background reconciliation are paused. The installer keeps
+the backup. After fixing the underlying node problem, run
+`sudo bash install/install.sh --recover` again to retry reattachment.
+
 Drain first for the initial install of a live-reattach capable release,
 incompatible releases, hosted runtimes, or changes to units, host
 configuration, tokens, and profiles. Delete active sandboxes using approved
@@ -501,6 +510,7 @@ Its capability bounding set is limited to these operations.
 | <code>CAP_NET_ADMIN</code> | Configure TAP, veth, routes, and nftables |
 | <code>CAP_SETGID</code>, <code>CAP_SETUID</code> | Switch jailer to the sandbox's UID and GID |
 | <code>CAP_SYS_ADMIN</code>, <code>CAP_SYS_CHROOT</code> | Create and enter network and mount namespaces and pivot into the jail |
+| <code>CAP_SYS_PTRACE</code> | Open the verified running Firecracker process's network namespace across node restarts |
 
 ## Configure host and workload capacity
 

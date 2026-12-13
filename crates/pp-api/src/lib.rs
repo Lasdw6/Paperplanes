@@ -114,6 +114,7 @@ pub struct Health {
 pub enum HealthStatus {
     Ok,
     StorageUnavailable,
+    UpgradeRecoveryDegraded,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize, ToSchema)]

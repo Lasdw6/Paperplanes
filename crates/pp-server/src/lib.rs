@@ -28,7 +28,7 @@ use axum::{
         DefaultBodyLimit, FromRequestParts, Path, Query, State,
         rejection::{JsonRejection, QueryRejection},
     },
-    http::{HeaderMap, StatusCode, header, request::Parts},
+    http::{HeaderMap, Method, StatusCode, header, request::Parts},
     middleware,
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -39,8 +39,8 @@ use http_timing::RequestTiming;
 use pp_api::{
     BackupError, CreateAndExecRequest, CreateAndExecResult, CreateSandbox, ErrorCode, ExecRequest,
     ExecResult, Health, HealthStatus, InitialExec, List, Node, ProfileInfo, RecoveryErrorClass,
-    Sandbox, SandboxState, StateSnapshot, StateSnapshots, TeardownFenceAcquire, TeardownFenceToken,
-    TeardownFenceView, Template,
+    RecoveryHealth, Sandbox, SandboxState, StateSnapshot, StateSnapshots, TeardownFenceAcquire,
+    TeardownFenceToken, TeardownFenceView, Template,
 };
 use pp_guest::{FileData, MAX_FILE_BYTES, Reply, Request as GuestRequest};
 use pp_profile::Profile;
@@ -413,9 +413,19 @@ pub fn server_router_with_upgrade_gate(
         move |request: axum::extract::Request, next: middleware::Next| {
             let gate = gate.clone();
             async move {
-                if !matches!(request.uri().path(), "/healthz" | "/v0/healthz")
-                    && upgrade_fenced(Some(&gate))
-                {
+                let path = request.uri().path();
+                let health = matches!(path, "/healthz" | "/v0/healthz");
+                let degraded = upgrade_recovery_degraded(gate.parent().unwrap_or(FsPath::new(".")));
+                if health && degraded {
+                    return (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        Json(Health {
+                            status: HealthStatus::UpgradeRecoveryDegraded,
+                            recovery: Some(RecoveryHealth { degraded: true, ..Default::default() }),
+                        }),
+                    ).into_response();
+                }
+                if !health && upgrade_marker_present(&gate) {
                     return HttpError::new(
                         StatusCode::SERVICE_UNAVAILABLE,
                         ErrorCode::TeardownDraining,
@@ -423,14 +433,44 @@ pub fn server_router_with_upgrade_gate(
                     )
                     .into_response();
                 }
+                if degraded {
+                    let catalog = matches!(*request.method(), Method::GET | Method::HEAD)
+                        && (path == "/v0/sandboxes"
+                            || path.strip_prefix("/v0/sandboxes/")
+                                .is_some_and(|id| Uuid::parse_str(id).is_ok()));
+                    if !catalog {
+                        return HttpError::new(
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            ErrorCode::TeardownDraining,
+                            "upgrade rollback could not reattach sandboxes; the catalog is read-only",
+                        ).into_response();
+                    }
+                    let mut response = next.run(request).await;
+                    response.headers_mut().insert(
+                        "x-paperplanes-upgrade-recovery",
+                        header::HeaderValue::from_static("degraded"),
+                    );
+                    return response;
+                }
                 next.run(request).await
             }
         },
     )))
 }
 
-fn upgrade_fenced(gate: Option<&FsPath>) -> bool {
-    gate.is_some_and(|path| path.try_exists().unwrap_or(true))
+fn upgrade_marker_present(path: &FsPath) -> bool {
+    !matches!(std::fs::symlink_metadata(path), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
+}
+
+pub fn upgrade_recovery_degraded(database_dir: &FsPath) -> bool {
+    upgrade_marker_present(&database_dir.join(".paperplanes-upgrade-degraded"))
+}
+
+fn upgrade_paused(gate: Option<&FsPath>) -> bool {
+    gate.is_some_and(|path| {
+        upgrade_marker_present(path)
+            || upgrade_recovery_degraded(path.parent().unwrap_or(FsPath::new(".")))
+    })
 }
 
 fn runtime_state(
@@ -471,7 +511,7 @@ fn runtime_state_with_gate(
                 let Some(runtime) = backup_runtime.upgrade() else {
                     break;
                 };
-                if !upgrade_fenced(backup_gate.as_deref().map(PathBuf::as_path))
+                if !upgrade_paused(backup_gate.as_deref().map(PathBuf::as_path))
                     && runtime.backup_policy().schedule_seconds.is_some()
                 {
                     let _ = tokio::task::spawn_blocking(move || {
@@ -493,7 +533,7 @@ fn runtime_state_with_gate(
                 let Some(runtime) = expiry_runtime.upgrade() else {
                     break;
                 };
-                if !upgrade_fenced(expiry_gate.as_deref().map(PathBuf::as_path))
+                if !upgrade_paused(expiry_gate.as_deref().map(PathBuf::as_path))
                     && runtime.has_hosted()
                 {
                     let _ = tokio::task::spawn_blocking(move || {
@@ -515,7 +555,7 @@ fn runtime_state_with_gate(
                 let Some(runtime) = runtime.upgrade() else {
                     break;
                 };
-                if upgrade_fenced(gate.as_deref().map(PathBuf::as_path)) {
+                if upgrade_paused(gate.as_deref().map(PathBuf::as_path)) {
                     continue;
                 }
                 sweeps = (sweeps + 1) % 12;

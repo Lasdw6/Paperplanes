@@ -81,6 +81,7 @@ live_upgrade_swap_started=0
 upgrade_backup_created=0
 upgrade_backup="$data/node/upgrade-backup"
 upgrade_gate="$state_dir/.paperplanes-upgrade"
+upgrade_degraded="$state_dir/.paperplanes-upgrade-degraded"
 handoff="$data/node/upgrade-handoff.json"
 
 node_lock_fd=

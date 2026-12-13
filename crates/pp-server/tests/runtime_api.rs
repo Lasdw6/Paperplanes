@@ -110,6 +110,65 @@ async fn create(app: &Router, key: Option<&str>, body: Value) -> Response {
 }
 
 #[tokio::test]
+async fn failed_upgrade_recovery_exposes_only_the_read_only_catalog() {
+    let directory = tempfile::tempdir().unwrap();
+    let gate = directory.path().join(".paperplanes-upgrade");
+    let degraded = directory.path().join(".paperplanes-upgrade-degraded");
+    let app = server_router_with_upgrade_gate(
+        Store::in_memory("test").unwrap(),
+        RuntimeToken::new(TOKEN).unwrap(),
+        &pp_profile::built_in_profiles().unwrap(),
+        None,
+        NonZeroU32::new(4).unwrap(),
+        gate,
+    )
+    .unwrap();
+    let created: Sandbox = read(
+        create(&app, None, json!({"profile_id": "agent"})).await,
+        StatusCode::CREATED,
+    )
+    .await;
+    std::fs::write(&degraded, "").unwrap();
+    let health: Health = read(
+        call(&app, Method::GET, "/healthz").await,
+        StatusCode::SERVICE_UNAVAILABLE,
+    )
+    .await;
+    assert_eq!(health.status, HealthStatus::UpgradeRecoveryDegraded);
+    assert!(health.recovery.unwrap().degraded);
+    let response = call(&app, Method::GET, SANDBOXES).await;
+    assert_eq!(
+        response.headers()["x-paperplanes-upgrade-recovery"],
+        "degraded"
+    );
+    let catalog: List<Sandbox> = read(response, StatusCode::OK).await;
+    assert_eq!(catalog.items[0].id, created.id);
+    let item = format!("{SANDBOXES}/{}", created.id);
+    assert_eq!(
+        call(&app, Method::GET, &item).await.status(),
+        StatusCode::OK
+    );
+    for (method, path) in [
+        (Method::DELETE, item.clone()),
+        (Method::POST, format!("{item}/exec")),
+        (Method::GET, format!("{item}/metrics")),
+        (Method::POST, SANDBOXES.into()),
+    ] {
+        assert_error(
+            call(&app, method, &path).await,
+            StatusCode::SERVICE_UNAVAILABLE,
+            ErrorCode::TeardownDraining,
+        )
+        .await;
+    }
+    std::fs::remove_file(degraded).unwrap();
+    assert_eq!(
+        call(&app, Method::GET, "/healthz").await.status(),
+        StatusCode::OK
+    );
+}
+
+#[tokio::test]
 async fn backup_routes_require_admin_scope_and_report_when_disabled() {
     let digest = format!("{:x}", Sha256::digest(TOKEN.as_bytes()));
     let token =

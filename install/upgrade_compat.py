@@ -16,7 +16,7 @@ from pathlib import Path
 GUEST_PROTOCOL = re.compile(r"^[1-9][0-9]*$")
 DIGEST = re.compile(r"^[0-9a-f]{64}$")
 NODE_PROTOCOL = "v2"
-NODE_PROTOCOL_REATTACH = "v2-reattach-5"
+NODE_PROTOCOL_REATTACH = "v2-reattach-6"
 BINARY = Path("/usr/local/bin/paperplanes")
 FIRECRACKER = Path("/usr/local/bin/firecracker")
 
@@ -109,19 +109,28 @@ def verify_staged_release(build_dir: Path, release: ReleaseCompat, firecracker: 
         raise ValueError("staged guest executable does not match the guest protocol")
 
 
-def verify_standalone_service(proc: Path = Path("/proc")) -> None:
+def service_process(proc: Path, service: str) -> Path:
     pid = subprocess.run(
-        ["systemctl", "show", "--property=MainPID", "--value", "paperplanes-server.service"],
+        ["systemctl", "show", "--property=MainPID", "--value", service],
         capture_output=True, text=True, check=True, timeout=5,
     ).stdout.strip()
     if not GUEST_PROTOCOL.fullmatch(pid):
-        raise ValueError("could not identify the running API service")
-    process = proc / pid
+        raise ValueError(f"could not identify the running {service}")
+    return proc / pid
+
+
+def verify_standalone_service(proc: Path = Path("/proc")) -> None:
+    process = service_process(proc, "paperplanes-server.service")
     args = (process / "cmdline").read_bytes().split(b"\0")
     if (process / "exe").resolve(strict=True) != BINARY.resolve(strict=True) or args[1:2] != [b"server"]:
         raise ValueError("live upgrade requires the stock standalone API service")
     if any(arg == b"--hosted-config" or arg.startswith(b"--hosted-config=") for arg in args[2:]):
         raise ValueError("the running API service uses a hosted configuration; drain before upgrading")
+    node = service_process(proc, "paperplanes-node.service")
+    status = (node / "status").read_text()
+    caps = re.search(r"^CapEff:\s*([0-9a-f]+)$", status, re.MULTILINE)
+    if not caps or not (int(caps[1], 16) & (1 << 19)):  # CAP_SYS_PTRACE
+        raise ValueError("the node service cannot open jailed network namespaces; install the stock node unit")
 
 
 def installed_kernel_digest(assets: Path) -> str:

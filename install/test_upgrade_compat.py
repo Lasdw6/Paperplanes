@@ -76,6 +76,10 @@ class UpgradeCompatTest(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, "hosted configuration"):
                         compat.verify_standalone_service(root)
                 (process / "cmdline").write_bytes(b"paperplanes\0server\0")
+                (process / "status").write_text("CapEff:\t0000000000000000\n")
+                with self.assertRaisesRegex(ValueError, "cannot open jailed network namespaces"):
+                    compat.verify_standalone_service(root)
+                (process / "status").write_text("CapEff:\t0000000000080000\n")
                 compat.verify_standalone_service(root)
 
     def release(self, **overrides):

@@ -2871,6 +2871,11 @@ fn reattach_upgrade_cohort(
             Err(error) => return Err(error),
         }
     }
+    for (_, record, peer) in &survivors {
+        record
+            .network
+            .restore_namespace(&peer.network_namespace()?)?;
+    }
     let orphan_networks =
         host_network.verify_survivor_networks(&networks, &departed_networks, reclaim)?;
     cleanup_parallel(&departed, |id| {

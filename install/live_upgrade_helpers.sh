@@ -106,7 +106,7 @@ write_handoff_locked() {
                  survivors: ($survivors | to_entries | map({sandbox_id: .key, instance_id: .value}))}
             ' >"$work/handoff.json" || return 1
             ;;
-        committed|rolled_back)
+        committed|rolled_back|rollback_degraded)
             verify_handoff_state "$handoff" "$previous" || return 1
             jq --arg state "$state" '.state = $state' "$handoff" >"$work/handoff.json" || return 1
             ;;
@@ -132,6 +132,8 @@ verify_release_state() {
     local state="$1"
     if [[ "$state" == committed || "$state" == rolled_back ]]; then
         acknowledged_inventory "$state" >/dev/null
+    elif [[ "$state" == rollback_degraded ]]; then
+        [[ -f "$upgrade_degraded" ]] && verify_handoff_state "$handoff" "$state"
     elif [[ -n "$state" ]]; then
         verify_handoff_state "$handoff" "$state"
     fi
@@ -284,6 +286,40 @@ restore_upgrade_backup() {
     done <"$upgrade_backup/paths"
 }
 
+start_rollback_locked() {
+    publish_upgrade_gate "$1" || return 1
+    rm -f -- "$upgrade_degraded" && sync -- "$state_dir"
+}
+
+publish_degraded_rollback_locked() {
+    # Keep the catalog read-only before making the general upgrade fence removable.
+    : >"$work/degraded" || return 1
+    atomic_install 0644 "$work/degraded" "$upgrade_degraded" || return 1
+    sync -- "$upgrade_degraded" "$state_dir" || return 1
+    write_handoff_locked rollback_degraded "$1"
+}
+
+degraded_rollback() {
+    systemctl stop paperplanes-server.service paperplanes-node.socket paperplanes-node.service || return 1
+    acquire_node_lock || return 1
+    with_handoff_lock publish_degraded_rollback_locked "$1" || return 1
+    release_node_lock || return 1
+    with_handoff_lock release_upgrade_gate_locked rollback_degraded || return 1
+    echo "Live upgrade rollback is degraded. Sandboxes were preserved and the API catalog is read-only." >&2
+    echo "After correcting the node failure, rerun the installer with --recover. Backup kept at $upgrade_backup." >&2
+    upgrade_journal "rollback degraded; catalog read-only; backup retained" || :
+    systemctl start --no-block paperplanes-server.service || return 1
+    local deadline=$(( SECONDS + ${health_timeout:-30} ))
+    while (( SECONDS < deadline )); do
+        if curl -sS --max-time 2 http://127.0.0.1:8080/healthz |
+            jq -e '.status == "upgrade_recovery_degraded"' >/dev/null; then
+            return 0
+        fi
+        sleep 1
+    done
+    return 1
+}
+
 rollback_live_upgrade() {
     local own_handoff=0 state='' boot status
     if with_handoff_lock begin_rollback_locked; then
@@ -312,17 +348,26 @@ rollback_live_upgrade() {
             state=cold_rollback
             live_upgrade_survivors='{}'
         fi
-        with_handoff_lock publish_upgrade_gate "$state" || return 1
+        with_handoff_lock start_rollback_locked "$state" || return 1
         if [[ "$state" == cold_rollback ]]; then live_upgrade_survivors=; fi
     fi
     release_node_lock || return 1
-    systemctl start --no-block paperplanes-node.socket paperplanes-node.service paperplanes-server.service || return 1
+    if ! systemctl start --no-block paperplanes-node.socket paperplanes-node.service paperplanes-server.service; then
+        [[ -n "$state" ]] && degraded_rollback "$state"
+        return
+    fi
     if [[ "$state" == rollback_pending ]]; then
-        health_ok rollback_pending || return 1
+        if ! health_ok rollback_pending; then
+            degraded_rollback "$state"
+            return
+        fi
         with_handoff_lock write_handoff_locked rolled_back rollback_pending || return 1
         state=rolled_back
     else
-        health_ok || return 1
+        if ! health_ok; then
+            [[ -n "$state" ]] && degraded_rollback "$state"
+            return
+        fi
     fi
     with_handoff_lock release_upgrade_gate_locked "$state" || return 1
     upgrade_journal "rollback verified" || :
@@ -390,7 +435,7 @@ recover_interrupted_upgrade() {
         echo "Live upgrade recovery failed. Backup kept at $upgrade_backup." >&2
         return 1
     fi
-    rm -rf -- "$upgrade_backup"
+    if [[ ! -e "$upgrade_degraded" ]]; then rm -rf -- "$upgrade_backup"; fi
 }
 
 finish_install() {
@@ -404,7 +449,7 @@ finish_install() {
             upgrade_journal "rollback incomplete; backup retained" || :
             status=1
         else
-            rm -rf -- "$upgrade_backup"
+            if [[ ! -e "$upgrade_degraded" ]]; then rm -rf -- "$upgrade_backup"; fi
             if (( status == 0 )); then status=1; fi
         fi
     elif (( upgrade_backup_created )); then

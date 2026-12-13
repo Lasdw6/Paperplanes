@@ -6,6 +6,7 @@ use pp_profile::Egress;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeSet, VecDeque},
+    ffi::CString,
     fs::{self, DirBuilder, File, OpenOptions},
     io::{self, BufRead, BufReader, Write},
     net::Ipv4Addr,
@@ -13,6 +14,7 @@ use std::{
     os::{
         fd::AsRawFd,
         unix::{
+            ffi::OsStrExt,
             fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
             process::CommandExt,
         },
@@ -95,6 +97,16 @@ impl HostNetwork {
         self.ip(&["netns", "add", name])
     }
 
+    fn remove_namespace(&self, name: &str) -> io::Result<()> {
+        let path = Path::new("/run/netns").join(name);
+        match named_namespace(&path)? {
+            Some((_, true)) => self.ip(&["netns", "del", name]),
+            // No namespace mount is visible here. Remove the backing file only.
+            Some((_, false)) => fs::remove_file(path),
+            None => Ok(()),
+        }
+    }
+
     fn nft(&self, rules: &str) -> io::Result<()> {
         nft(&mut self.command("nft"), rules)
     }
@@ -127,7 +139,11 @@ impl HostNetwork {
             }
             protected_devices.insert(network.host_dev.clone());
             let metadata = fs::metadata(network.path())?;
-            protected_namespaces.insert((metadata.dev(), metadata.ino()));
+            if !protected_namespaces.insert((metadata.dev(), metadata.ino())) {
+                return Err(io::Error::other(
+                    "multiple survivors share a network namespace",
+                ));
+            }
             protected_slots.insert(device_slot(&network.host_dev)?);
             self.ip(&[
                 "-n",
@@ -256,7 +272,7 @@ table inet {HOST_TABLE} {{
             if let Some(name) = entry?.file_name().to_str()
                 && runtime_name(name, "pp-")
             {
-                self.ip(&["netns", "del", name])?;
+                self.remove_namespace(name)?;
             }
         }
         let tables = output(self.command("nft").args(["list", "tables"]))?;
@@ -439,6 +455,51 @@ impl Network {
         Path::new("/run/netns").join(&self.namespace)
     }
 
+    pub(super) fn restore_namespace(&self, namespace: &File) -> io::Result<()> {
+        let identity = namespace.metadata()?;
+        let host = fs::metadata("/proc/self/ns/net")?;
+        if !is_namespace_mount(namespace)? || same_inode(&identity, &host) {
+            return Err(io::Error::other(
+                "survivor has no distinct network namespace",
+            ));
+        }
+        let path = self.path();
+        match named_namespace(&path)? {
+            Some((existing, true)) if same_inode(&existing.metadata()?, &identity) => return Ok(()),
+            Some((_, true)) => {
+                return Err(io::Error::other(
+                    "survivor name refers to a different namespace",
+                ));
+            }
+            Some((_, false)) => {}
+            None => {
+                OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o000)
+                    .open(&path)?;
+            }
+        }
+        // systemd's filesystem isolation keeps the previous node's bind mounts
+        // private. The Firecracker process still owns the original network.
+        let source = CString::new(format!("/proc/self/fd/{}", namespace.as_raw_fd()))
+            .map_err(io::Error::other)?;
+        let target = CString::new(path.as_os_str().as_bytes()).map_err(io::Error::other)?;
+        let result = unsafe {
+            libc::mount(
+                source.as_ptr(),
+                target.as_ptr(),
+                std::ptr::null(),
+                libc::MS_BIND,
+                std::ptr::null(),
+            )
+        };
+        if result == -1 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
     pub fn matches_slot(&self, slot: u16) -> bool {
         self.namespace
             .strip_prefix("pp-")
@@ -533,9 +594,7 @@ impl Network {
         {
             host.ip(&["link", "del", &self.host_dev])?;
         }
-        if self.path().try_exists()? {
-            host.ip(&["netns", "del", &self.namespace])?;
-        }
+        host.remove_namespace(&self.namespace)?;
         self.update_host_firewall(host, "destroy")?;
         host.clear_conntrack(self.namespace_ip)
     }
@@ -573,6 +632,41 @@ impl Network {
         command.args(["netns", "exec", &self.namespace, "ip", "-batch", "-"]);
         feed(&mut command, commands)
     }
+}
+
+fn same_inode(first: &fs::Metadata, second: &fs::Metadata) -> bool {
+    (first.dev(), first.ino()) == (second.dev(), second.ino())
+}
+
+fn is_namespace_mount(file: &File) -> io::Result<bool> {
+    let mut stat = std::mem::MaybeUninit::<libc::statfs>::uninit();
+    if unsafe { libc::fstatfs(file.as_raw_fd(), stat.as_mut_ptr()) } == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(unsafe { stat.assume_init() }.f_type == libc::NSFS_MAGIC)
+}
+
+fn named_namespace(path: &Path) -> io::Result<Option<(File, bool)>> {
+    let file = match OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_PATH)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let mounted = is_namespace_mount(&file)?;
+    let metadata = file.metadata()?;
+    if !mounted
+        && !(metadata.is_file()
+            && metadata.uid() == 0
+            && metadata.len() == 0
+            && metadata.nlink() == 1)
+    {
+        return Err(io::Error::other("invalid network namespace backing file"));
+    }
+    Ok(Some((file, mounted)))
 }
 
 fn namespace_ip(slot: u16) -> Ipv4Addr {
@@ -621,7 +715,7 @@ destroy element inet {HOST_TABLE} sandbox_links {{ "{device}" . {address} }}
             ))?;
         }
         for namespace in self.namespaces {
-            host.ip(&["netns", "del", &namespace])?;
+            host.remove_namespace(&namespace)?;
         }
         for slot in self.slots {
             host.clear_conntrack(namespace_ip(slot))?;

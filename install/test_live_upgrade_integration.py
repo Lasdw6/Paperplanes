@@ -55,13 +55,14 @@ while :; do sleep .03; tick "$1"; done
         self.counter.wait(timeout=5)
         self.counter.stdout.close()
 
-    def run_transaction(self, failure="", expected=0, interrupted=False, reboot=False, departed=None):
+    def run_transaction(self, failure="", expected=0, interrupted=False, reboot=False, departed=None, degraded=False):
         script = r'''
 source "$HELPERS"
 data="$ROOT/data"
 state_dir="$data/server"
 handoff="$data/node/upgrade-handoff.json"
 upgrade_gate="$state_dir/.paperplanes-upgrade"
+upgrade_degraded="$state_dir/.paperplanes-upgrade-degraded"
 upgrade_backup="$data/node/upgrade-backup"
 work="$ROOT/work"
 staged_rootfs=
@@ -80,7 +81,15 @@ verify_live_compat() { :; }
 verify_standalone_service() {
     [[ "$FAILURE" != hosted ]] || return 2
 }
-curl() { printf '{"status":"ok"}'; }
+curl() {
+    if [[ -e "$upgrade_degraded" ]]; then
+        printf '{"status":"upgrade_recovery_degraded"}'
+    elif [[ "$FAILURE" == unattach || "$FAILURE" == recover_unattach ]]; then
+        return 1
+    else
+        printf '{"status":"ok"}'
+    fi
+}
 node_survivors() {
     [[ "$FAILURE" != inventory ]] || return 1
     [[ -z "$RECOVERY_BOOT" ]] || return 1
@@ -113,7 +122,7 @@ systemctl() {
             fi ;;
     esac
 }
-if [[ "$FAILURE" == recover ]]; then
+if [[ "$FAILURE" == recover || "$FAILURE" == recover_unattach ]]; then
     recover_interrupted_upgrade
     exit 0
 fi
@@ -199,7 +208,8 @@ fi
         self.assertTrue((self.root / "counter").read_text().strip())
         if not interrupted:
             self.assertFalse((self.database.parent / ".paperplanes-upgrade").exists())
-            self.assertFalse((self.root / "data/node/upgrade-backup").exists())
+            self.assertEqual((self.root / "data/node/upgrade-backup").exists(), degraded)
+            self.assertEqual((self.database.parent / ".paperplanes-upgrade-degraded").exists(), degraded)
         return result
 
     def assert_prior_restored(self):
@@ -269,6 +279,23 @@ fi
         handoff = json.loads((self.root / "data/node/upgrade-handoff.json").read_text())
         self.assertEqual(handoff["state"], "cold_rollback")
         self.assertEqual(handoff["survivors"], [])
+
+    def test_impossible_reattach_leaves_the_restored_catalog_open_read_only(self):
+        result = self.run_transaction("unattach", 1, degraded=True)
+        self.assertIn("API catalog is read-only", result.stderr)
+        self.assert_prior_restored()
+        handoff = json.loads((self.root / "data/node/upgrade-handoff.json").read_text())
+        self.assertEqual(handoff["state"], "rollback_degraded")
+        self.assertEqual(handoff["survivors"][0]["sandbox_id"], str(self.sandbox))
+
+    def test_recover_reaches_degraded_state_and_can_retry_reattachment(self):
+        self.run_transaction("kill", -9, interrupted=True)
+        self.run_transaction("recover_unattach", degraded=True)
+        self.assert_prior_restored()
+        self.run_transaction("recover")
+        self.assert_prior_restored()
+        handoff = json.loads((self.root / "data/node/upgrade-handoff.json").read_text())
+        self.assertEqual(handoff["state"], "rolled_back")
 
     def test_recover_can_resume_if_the_installer_died_before_creating_the_fence(self):
         self.run_transaction("kill_before_gate", -9, interrupted=True)

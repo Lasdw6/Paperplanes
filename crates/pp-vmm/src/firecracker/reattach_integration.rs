@@ -149,8 +149,10 @@ while True:
         conn.recv(4096)
         conn.sendall(b'HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}')
 "#;
-    let spawn_peer = |socket: &std::path::Path, uid: u32| {
-        let mut child = Command::new("python3")
+    let spawn_peer = |socket: &std::path::Path, uid: u32, network: &Network| {
+        let mut child = Command::new("nsenter")
+            .arg(format!("--net={}", network.path().display()))
+            .arg("python3")
             .args(["-c", child_code])
             .arg(socket)
             .arg(uid.to_string())
@@ -164,7 +166,7 @@ while True:
         chown(socket, Some(uid), None).unwrap();
         child
     };
-    let mut child = spawn_peer(&socket, uid);
+    let mut child = spawn_peer(&socket, uid, &network);
     let record = MachineRecord {
         id,
         slot,
@@ -230,7 +232,11 @@ while True:
             serde_json::to_vec(&departed_record).unwrap(),
         )
         .unwrap();
-        let mut departing = spawn_peer(&departed_record.root.join("api.sock"), uid + 1);
+        let mut departing = spawn_peer(
+            &departed_record.root.join("api.sock"),
+            uid + 1,
+            &departed_network,
+        );
         let departed_cgroup = cgroups.path().join(departed_id.to_string());
         fs::create_dir(&departed_cgroup).unwrap();
         fs::write(
@@ -281,4 +287,117 @@ while True:
     assert!(!prepared);
     assert_ne!(cold, slot);
     network.remove(&host).unwrap();
+}
+
+#[test]
+#[ignore = "called by the isolated systemd restart fixture"]
+fn systemd_restart_keeps_the_survivor_network() {
+    use std::{os::unix::fs::MetadataExt, path::PathBuf, process::Command, thread};
+
+    let fixture = PathBuf::from(std::env::var_os("PP_NETNS_RESTART_FIXTURE").unwrap());
+    let id: Uuid = fs::read_to_string(fixture.join("instance"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let instance = fixture.join("jails").join(id.to_string());
+    let root = instance.join("root");
+    let network = Network::new(id, 0);
+    let host = HostNetwork::lock().unwrap();
+    if fs::read_to_string(fixture.join("phase")).unwrap().trim() == "prepare" {
+        host.install().unwrap();
+        let profile = pp_profile::built_in_profiles().unwrap().remove(0);
+        network.create(&host, UID_BASE, &profile.egress).unwrap();
+        fs::create_dir_all(&root).unwrap();
+        let record = MachineRecord {
+            id,
+            uid: UID_BASE,
+            slot: 0,
+            root,
+            network,
+            swap_mib: 0,
+            numa_node: None,
+            config: MachineConfig {
+                placement: None,
+                image: crate::FakeVmm::default()
+                    .prepare_image(&profile.guest)
+                    .unwrap(),
+                resources: profile.resources,
+                max_per_node: None,
+                egress: profile.egress,
+                readiness: profile.readiness,
+            },
+            disk_rate_limit: None,
+            reserved_disk_mib: 0,
+        };
+        fs::write(
+            instance.join("vm.json"),
+            serde_json::to_vec(&record).unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            fixture.join("mount-ns"),
+            fs::read_link("/proc/self/ns/mnt")
+                .unwrap()
+                .as_os_str()
+                .as_encoded_bytes(),
+        )
+        .unwrap();
+        fs::write(fixture.join("uid"), UID_BASE.to_string()).unwrap();
+        fs::write(fixture.join("ready"), "ready\n").unwrap();
+        loop {
+            thread::park();
+        }
+    }
+    assert_ne!(
+        fs::read_link("/proc/self/ns/mnt")
+            .unwrap()
+            .as_os_str()
+            .as_encoded_bytes(),
+        fs::read(fixture.join("mount-ns")).unwrap(),
+    );
+    let backing_file = fs::metadata(network.path()).unwrap();
+    let result = Command::new("ip")
+        .args([
+            "-n",
+            &network.identity().namespace,
+            "link",
+            "show",
+            "dev",
+            network.tap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("Invalid argument"));
+
+    let cgroups = fixture.join("cgroups");
+    let adopted = reattach_upgrade_cohort(
+        &host,
+        &fixture.join("jails"),
+        &cgroups,
+        &[Survivor {
+            sandbox_id: id,
+            instance_id: id,
+        }],
+        false,
+    )
+    .unwrap();
+    assert_eq!(adopted.len(), 1);
+    let adopted_ns = fs::metadata(network.path()).unwrap();
+    let live_ns = adopted[0]
+        .2
+        .network_namespace()
+        .unwrap()
+        .metadata()
+        .unwrap();
+    assert_ne!(
+        (backing_file.dev(), backing_file.ino()),
+        (live_ns.dev(), live_ns.ino())
+    );
+    assert_eq!(
+        (adopted_ns.dev(), adopted_ns.ino()),
+        (live_ns.dev(), live_ns.ino())
+    );
+    fs::write(fixture.join("passed"), "passed\n").unwrap();
 }

@@ -62,6 +62,7 @@ enum HandoffState {
     Committed,
     RolledBack,
     ColdRollback,
+    RollbackDegraded,
 }
 
 impl HandoffState {
@@ -117,6 +118,11 @@ impl UpgradeHandoff {
             }
             return Ok(None);
         };
+        if handoff.state == HandoffState::RollbackDegraded {
+            return Err(io::Error::other(
+                "live-upgrade rollback is degraded; use the installer to recover",
+            ));
+        }
         if handoff.boot_id != boot_id && !fenced {
             return Ok(None);
         }
