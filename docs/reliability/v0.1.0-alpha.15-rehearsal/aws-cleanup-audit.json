@@ -1,0 +1,28 @@
+{
+  "account": "848125593986",
+  "region": "us-east-2",
+  "scope": "alpha.15 rehearsal",
+  "tag": {
+    "PaperplanesReleaseGate": "pp-rel15-d546715d61"
+  },
+  "verified_at_utc": "2026-12-13T01:52:35.268733+00:00",
+  "terminated_instances": {
+    "i-070df2f764c18c5b8": "terminated",
+    "i-023eaba7140224fee": "terminated"
+  },
+  "remaining": {
+    "describe_volumes": [],
+    "describe_security_groups": [],
+    "describe_security_group_rules": [],
+    "describe_network_interfaces": [],
+    "describe_subnets": [],
+    "describe_route_tables": [],
+    "describe_network_acls": [],
+    "describe_internet_gateways": [],
+    "describe_vpcs": [],
+    "describe_addresses": [],
+    "describe_key_pairs": [],
+    "describe_instances excluding terminated": []
+  },
+  "all_zero": true
+}
