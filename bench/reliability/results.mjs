@@ -3,11 +3,11 @@ import { hostInterruptionFor } from './interruptions.mjs';
 export const recoveryProbeRole = 'recovery-probe';
 
 export const scenarios = {
-  'kill-node': { max_ms: 90_000, losesFleet: true },
-  'kill-server': { max_ms: 30_000, preserve: true },
+  'kill-node': { max_ms: 90_000, losesFleet: true, service: 'paperplanes-node' },
+  'kill-server': { max_ms: 30_000, preserve: true, service: 'paperplanes-server' },
   'kill-vmm': { max_ms: 60_000, preserve: true },
-  'restart-node': { max_ms: 90_000, losesFleet: true },
-  'restart-server': { max_ms: 30_000, preserve: true },
+  'restart-node': { max_ms: 90_000, losesFleet: true, service: 'paperplanes-node' },
+  'restart-server': { max_ms: 30_000, preserve: true, service: 'paperplanes-server' },
   reboot: { max_ms: 180_000, losesFleet: true },
   'crash-host': { max_ms: 180_000, losesFleet: true, hook: true },
   'full-sandboxes': { max_ms: 60_000, preserve: true, storage: true },
@@ -15,7 +15,7 @@ export const scenarios = {
   'sqlite-read-only': { max_ms: 60_000, preserve: true, storage: true },
   'sqlite-fsync': { max_ms: 60_000, preserve: true, storage: true, hook: true },
   'pilot-loss': { max_ms: 10_000, preserve: true, available: true },
-  'restart-pilot': { max_ms: 30_000, preserve: true, pilot: true },
+  'restart-pilot': { max_ms: 30_000, preserve: true, pilot: true, service: 'pilot' },
   'near-full-sandboxes': { max_ms: 60_000, preserve: true, storage: true },
   'host-memory-pressure': { max_ms: 60_000, preserve: true, held: true },
   'guest-oom': { max_ms: 30_000, preserve: true },
@@ -32,8 +32,26 @@ export function retiringSandbox(vm) {
 export function observeSandboxSample(vm, requested, present) {
   if (requested < vm.born || requested <= vm.lastSampleAt || vm.end) return false;
   vm.lastSampleAt = requested;
-  if (present) vm.lastLiveAt = requested;
+  if (present) verifySandboxLive(vm, requested);
   return true;
+}
+
+export function verifySandboxLive(vm, at) {
+  vm.lastLiveAt = Math.max(vm.lastLiveAt ?? vm.born, at);
+  if (vm.missing && at >= vm.missing.at) vm.missing = undefined;
+}
+
+export function finishSandboxDelete(vm, status, requested) {
+  vm.end ??= status === 404 ? vm.lastLiveAt ?? vm.born : requested;
+}
+
+export function replacementGeneration(samples, service, oldPid) {
+  if (!Number.isInteger(oldPid) || oldPid <= 0) return;
+  const current = samples.reduce((latest, sample) =>
+    !latest || sample.requested > latest.requested ? sample : latest, undefined);
+  const replacement = current?.services[service];
+  if (replacement?.ready === true && Number.isInteger(replacement.pid) &&
+      replacement.pid > 0 && replacement.pid !== oldPid) return current;
 }
 
 export function faultSandboxes(live, faultName) {
@@ -106,10 +124,10 @@ export function storageAdmissions(scenario, attempts, apiOffline = false) {
 }
 
 export function attemptFault(event, windows) {
-  if (event.fault !== undefined) return event.fault;
   const end = event.elapsed_ms + (event.operation === 'survival' ? 0 : event.duration_ms ?? 0);
   return windows.find((fault) =>
-    end >= fault.elapsed_start_ms && event.elapsed_ms < (fault.elapsed_end_ms ?? Infinity))?.index;
+    end >= fault.elapsed_start_ms &&
+    event.elapsed_ms < (fault.sli_end_elapsed_ms ?? fault.elapsed_end_ms ?? Infinity))?.index;
 }
 
 export function exposure(from, to, windows) {
@@ -236,9 +254,10 @@ export class SoakCounters {
   }
 }
 
-export function releaseGate(sli, faults, leaks, durationMs, release) {
+export function releaseGate(sli, faults, leaks, durationMs, release, provenance) {
   const failed = [];
   const insufficient = [];
+  if (provenance !== undefined && provenance !== 'clean') insufficient.push('clean harness provenance');
   const { create, exec, survival } = sli;
   for (const [name, value, target] of [
     ['create success', create.success_rate, 0.999], ['exec success', exec.success_rate, 0.9995],
@@ -284,9 +303,15 @@ function verifiedRoundTrip(event, events, { eligibleFrom = -Infinity, until = In
   const supports = (row) => row.id === id && row.attempt_id === attempt &&
     row.role === recoveryProbeRole && row.outcome === 'ok';
   return events.some((exec) => exec.operation === 'exec' && exec.phase === 'fsync-marker' && supports(exec) &&
+    (event.evidence_format !== 2 && exec.evidence_format !== 2 || verifiedMarker(exec)) &&
     exec.started_ms <= exec.time_ms && exec.time_ms <= probeComplete &&
     events.some((create) => create.operation === 'create' && supports(create) && create.started_ms >= probeAt &&
       create.started_ms <= create.time_ms && create.time_ms <= exec.started_ms));
+}
+
+export function verifiedMarker(event) {
+  return typeof event.marker_expected_sha256 === 'string' && /^[0-9a-f]{64}$/.test(event.marker_expected_sha256) &&
+    event.marker_expected_sha256 === event.marker_observed_sha256;
 }
 
 export function recoveryAfter(events, origin, { eligibleFrom = origin, until = Infinity, budgetObserved = true } = {}) {
@@ -306,9 +331,13 @@ export function recoveryAfter(events, origin, { eligibleFrom = origin, until = I
     }
     sandboxes.add(event.id);
     attempts.add(event.attempt_id);
-    if (++consecutive === 3) recoveredAt = event.time_ms;
+    if (++consecutive === 3) recoveredAt = event;
   }
-  if (recoveredAt !== undefined) return { status: 'recovered', round_trip_ms: recoveredAt - origin };
+  if (recoveredAt !== undefined) return { status: 'recovered', round_trip_ms: recoveredAt.time_ms - origin,
+    ...(Number.isFinite(recoveredAt.elapsed_ms) ? {
+      completed_elapsed_ms: recoveredAt.elapsed_ms + (recoveredAt.duration_ms ?? 0),
+    } : {}),
+  };
   if (budgetObserved && roundTrips.some((event) => event.outcome === 'failed')) {
     return { status: 'did-not-recover', round_trip_ms: null };
   }
@@ -415,4 +444,17 @@ export function untrackedFindings(snapshot) {
   return [['cgroups', 'cgroup'], ['jails', 'jail']].flatMap(([inventory, kind]) =>
     Object.keys(snapshot[inventory]).filter((id) => !tracked.has(id))
       .map((id) => ({ key: kind + ':' + id, description: 'untracked ' + inventory + ' ' + id })));
+}
+
+export function unattributedNetwork(snapshot) {
+  const ownership = snapshot.node_diagnostics?.network_ownership;
+  const active = ownership?.active ?? snapshot.node_diagnostics?.instances?.map(({ instance_id }) =>
+    snapshot.jails?.[instance_id]?.network).filter(Boolean) ?? [];
+  const owners = [...active, ...(ownership?.prepared ?? [])];
+  const names = new Set(owners.map(({ namespace }) => namespace));
+  const interfaces = new Set(owners.map(({ host_dev }) => host_dev));
+  return [
+    ...snapshot.netns.filter((name) => !names.has(name)).map((name) => ({ kind: 'netns', name })),
+    ...snapshot.host_veths.filter((name) => !interfaces.has(name)).map((name) => ({ kind: 'veth', name })),
+  ];
 }

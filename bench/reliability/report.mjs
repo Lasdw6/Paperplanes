@@ -4,7 +4,7 @@ import { createInterface } from 'node:readline';
 import { parseArgs } from 'node:util';
 import { createGunzip } from 'node:zlib';
 import { hostInterruptionFor } from './interruptions.mjs';
-import { latency as percentiles, recoveryProbeRole, scenarios } from './results.mjs';
+import { attemptFault, latency as percentiles, recoveryProbeRole, scenarios } from './results.mjs';
 
 const { values: options } = parseArgs({ options: {
   version: { type: 'string' }, component: { type: 'string', default: 'runtime' },
@@ -133,7 +133,8 @@ async function execTail(file) {
         hostInterruptionFor(event, soak.host_interruptions ?? [])) continue;
     const sample = { duration_ms: event.duration_ms, phase: event.phase };
     all.push(sample);
-    if (event.fault === undefined) steady.push(sample);
+    const fault = soak.evidence_format === 2 ? attemptFault(event, soak.faults) : event.fault;
+    if (fault === undefined) steady.push(sample);
   }
   const rows = [];
   for (const [window, events] of [['steady', steady], ['all', all]]) {
@@ -207,7 +208,10 @@ const fullCoverage = soak.measured_ms >= 21_600_000 && allFaultsObserved && leas
   !soak.host_interruptions?.some((item) => item.terminal) &&
   Array.isArray(soak.final_leaks) && matchingRelease && metadata.evidence?.soak && metadata.evidence?.lease;
 const failedLease = !lease || lease.success !== lease.trials;
-const accepted = fullCoverage && ((soak.gate?.status === 'pass' && !failedLease) || Boolean(metadata.owner_decision));
+const eligibleProvenance = [soak, ...repeats, ...interruptedSoaks].every((run) =>
+  run.provenance === 'clean' || (run.provenance === undefined && run.evidence_format !== 2));
+const accepted = eligibleProvenance && fullCoverage &&
+  ((soak.gate?.status === 'pass' && !failedLease) || Boolean(metadata.owner_decision));
 const results = [soak.slis?.steady, soak.slis?.all];
 const row = (name, format) => [name, ...results.map((result) => format(result ?? {}))];
 const slis = table(['SLI', 'Steady state', 'All windows'], [
@@ -286,6 +290,7 @@ const fields = {
         link('Issue', fault.status === 'fail' ? metadata.issues?.[name] : undefined)]);
     })),
   disposition: [
+    ...(!eligibleProvenance ? ['- Release evidence is ineligible because a run has dirty or unavailable harness provenance.'] : []),
     '- Evidence ' + Object.entries(metadata.evidence ?? {}).map(([label, url]) => link(label, url)).join(' · '),
     ...Object.entries(metadata.follow_ups ?? {}).map(([label, url]) => '- Follow-up ' + link(label, url)),
     '- Final resource findings ' + text(soak.final_leaks?.join(', ') || (soak.final_leaks ? 'none' : 'unmeasured')),

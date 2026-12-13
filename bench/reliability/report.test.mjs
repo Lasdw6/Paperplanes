@@ -57,6 +57,9 @@ test('published report requires the measured tag, full suite evidence and a rele
   assert.match(accepted, /Soak gate \*\*incomplete\*\*/);
   assert.match(accepted, /Monthly fleet SLI unmeasured/);
   assert.match(accepted, /43 minutes 12 seconds/);
+  const dirty = render('dirty', metadata, 'runtime', { ...soak, evidence_format: 2, provenance: 'dirty' });
+  assert.match(dirty, /paperplanes-reliability runtime v0.1.0-alpha.11 pending/);
+  assert.match(dirty, /Release evidence is ineligible.*dirty or unavailable harness provenance/);
   assert.match(render('short', metadata, 'runtime', { ...soak, measured_ms: 21_599_999 }), /pending/);
   assert.match(render('pilot', metadata, 'pilot'),
     new RegExp('tested-artifact ' + pilot.commit + ' ' + pilot.artifact_sha256));

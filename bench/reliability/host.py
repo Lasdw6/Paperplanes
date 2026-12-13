@@ -209,10 +209,21 @@ def sample(storage, check=False):
     diagnostics = node_diagnostics() if pids[SERVICES[0]] else None
     diagnostic_time = time.monotonic_ns() // 1_000_000
     inventory = resources(storage, pids[SERVICES[0]])
+    services = {name: process(pid) if pid else None for name, pid in pids.items()}
+    if services[SERVICES[0]]:
+        services[SERVICES[0]]["ready"] = diagnostics is not None
+    if services[SERVICES[1]]:
+        services[SERVICES[1]]["ready"] = services[SERVICES[1]]["fds"] is not None
+    try:
+        pilot = service_pid("pilot.service")
+    except subprocess.SubprocessError:
+        pilot = 0
+    if pilot:
+        services["pilot"] = {**process(pilot), "ready": pilot_connected()}
     return {
         "unix_ms": time.time_ns() // 1_000_000,
         "boot_id": BOOT_ID.read_text().strip(),
-        "services": {name: process(pid) if pid else None for name, pid in pids.items()},
+        "services": services,
         "psi_us": {name: pressure(f"/proc/pressure/{name}") for name in ("cpu", "memory", "io")},
         "memory_kib": values("/proc/meminfo", {"MemTotal", "MemAvailable", "SwapFree"}),
         "oom_kills": values("/proc/vmstat", {"oom_kill"}),

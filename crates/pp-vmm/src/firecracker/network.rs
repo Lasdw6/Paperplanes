@@ -321,6 +321,13 @@ pub struct Network {
 }
 
 impl Network {
+    pub(super) fn identity(&self) -> crate::NetworkIdentity {
+        crate::NetworkIdentity {
+            namespace: self.namespace.clone(),
+            host_dev: self.host_dev.clone(),
+        }
+    }
+
     pub fn new(id: Uuid, slot: u16) -> Self {
         let short = id.simple().to_string();
         let [high, low] = (slot * 4).to_be_bytes();

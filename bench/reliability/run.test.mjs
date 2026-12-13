@@ -11,6 +11,9 @@ import { fileURLToPath } from 'node:url';
 import { createHash, randomUUID } from 'node:crypto';
 import { gunzipSync } from 'node:zlib';
 
+const fixtureBoot = '00000000-0000-4000-8000-000000000001';
+const restartedBoot = '00000000-0000-4000-8000-000000000002';
+
 async function runHostStateScenario(t, scenario) {
   const dir = mkdtempSync(join(tmpdir(), 'paperplanes-soak-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
@@ -27,8 +30,9 @@ async function runHostStateScenario(t, scenario) {
 const fs = require('node:fs');
 function sample() {
   const cgroups = fs.existsSync(${JSON.stringify(liveFile)}) ? { [fs.readFileSync(${JSON.stringify(liveFile)}, 'utf8')]: [{}] } : {};
-  console.log(JSON.stringify({ boot_id: 'fake-boot', unix_ms: Date.now(), services: {}, jails: {}, cgroups,
-    mounts: [], netns: [], host_veths: [], sandbox_fs: { available_bytes: 100 },
+  console.log(JSON.stringify({ boot_id: ${JSON.stringify(fixtureBoot)}, unix_ms: Date.now(), services: {}, jails: {}, cgroups,
+    mounts: [], netns: [], host_veths: [], conntrack: {}, sandbox_fs: { available_bytes: 100 },
+    state_fs: { available_bytes: 100 },
     node_diagnostics: { instances: Object.keys(cgroups).map(id => ({ sandbox_id: id, instance_id: id })) },
     sqlite: { active: {}, quick_check: ['ok'] } }));
 }
@@ -127,16 +131,14 @@ for (const scenario of ['backdated', 'sample-race']) {
     assert.ok(report.last_host_sample_unix_ms > lossAt);
     assert.ok(report.measured_ms > lossAt - report.started_unix_ms);
     assert.equal(report.slis.all.create.failed, creates - 1);
-    assert.match(summary, /Host state error Host state is inconsistent/);
-    const rejected = report.host_state_error.match(/claimed loss at (\d+) is at or before the last successful host sample at (\d+)/);
-    assert.ok(rejected);
-    assert.equal(Number(rejected[1]), lossAt);
-    assert.ok(Number(rejected[2]) > lossAt);
+    assert.match(report.host_state_error, /^sha256:[a-f0-9]{64}$/);
+    assert.match(summary, /Host state error sha256:/);
   });
 }
 
 async function runFaultScenario(t, name, admissionLimit,
-  { probeInterruption, retirement, replayRetiredProbe, lockedConfirmation } = {}) {
+  { probeInterruption, retirement, replayRetiredProbe, lockedConfirmation, restartHook,
+    seconds = 1800, faultAt = 15, postRecoveryLoss } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'paperplanes-probes-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const out = join(dir, 'soak');
@@ -149,19 +151,30 @@ async function runFaultScenario(t, name, admissionLimit,
   const profile = JSON.parse(readFileSync(new URL('../../profiles/agent.json', import.meta.url), 'utf8'));
   const helperSha = 'd'.repeat(64);
   const metadata = { host: 'fake-host', profile, helper_sha256: helperSha, services: {
+    'paperplanes-node': { flags: { '--sandbox-dir': '/fake/sandboxes' } },
     'paperplanes-server': { flags: { '--max-sandboxes': String(admissionLimit) } },
   } };
   writeFileSync(density, JSON.stringify({ tier: 'agent', completed_at: true,
     knee: { last_pass: name === 'kill-vmm' ? 2 : 1 }, host: metadata }));
   const plan = join(dir, 'plan.json');
-  writeFileSync(plan, JSON.stringify(name ? [{ name, at: 15, hold: 8 }] : []));
+  const hook = join(dir, 'restart-hook');
+  if (restartHook) {
+    writeFileSync(hook, `#!/usr/bin/env node
+const fs = require('node:fs');
+const dispatch_ms = Date.now();
+const result = { applied: true, dispatch_ms, node_ready_ms: dispatch_ms + ${restartHook === 'expired' ? 120_000 : 8_000} };
+fs.writeFileSync(${JSON.stringify(windowFile)}, JSON.stringify(result));
+console.log(JSON.stringify(result));
+`, { mode: 0o755 });
+  }
+  writeFileSync(plan, JSON.stringify(name ? [{ name, at: faultAt, hold: 8, hook: restartHook ? [hook] : undefined }] : []));
   const eventsFile = join(out, 'events.jsonl');
   const hostFile = join(out, 'host.jsonl');
   const staleRows = new Map();
   const saveLive = () => {
     const active = Object.fromEntries([...live, ...staleRows]);
     const ids = [...live.values()].filter((vm) =>
-      !(retirement === 'unobserved' && vm.labels['bench.reliability.role'] === 'ci')).map((vm) => vm.id);
+      !(['unobserved', 'guest-liveness'].includes(retirement) && vm.labels['bench.reliability.role'] === 'ci')).map((vm) => vm.id);
     writeFileSync(liveFile + '.tmp', JSON.stringify({ active, ids }));
     renameSync(liveFile + '.tmp', liveFile);
   };
@@ -178,14 +191,14 @@ const hostFile = ${JSON.stringify(hostFile)};
 const delayedDelete = ${retirement === 'during-audit'};
 const lockedConfirmation = ${Boolean(lockedConfirmation)};
 const window = fs.existsSync(windowFile) ? JSON.parse(fs.readFileSync(windowFile, 'utf8')) : {};
-const boot_id = Date.now() >= window.reset_scheduled_unix_ms ? 'new-boot' : 'fake-boot';
+const boot_id = Date.now() >= window.reset_scheduled_unix_ms ? ${JSON.stringify(restartedBoot)} : ${JSON.stringify(fixtureBoot)};
 function sample(details = {}, missingId) {
   const { active, ids } = JSON.parse(fs.readFileSync(${JSON.stringify(liveFile)}, 'utf8'));
-  const visible = boot_id === 'new-boot' ? [] : ids.filter(id => id !== window.victim && id !== missingId);
+  const visible = boot_id === ${JSON.stringify(restartedBoot)} ? [] : ids.filter(id => id !== window.victim && id !== missingId);
   if (window.victim) delete active[window.victim];
   console.log(JSON.stringify({ boot_id, unix_ms: Date.now(), diagnostic_monotonic_ms: Date.now(),
-    services: { 'paperplanes-server': null,
-      'paperplanes-node': { pid: Date.now() >= window.node_ready_ms ? 102 : 101 } },
+    services: { 'paperplanes-server': { pid: Date.now() >= window.server_ready_ms ? 202 : 201, ready: true },
+      'paperplanes-node': { pid: Date.now() >= window.node_ready_ms ? 102 : 101, ready: true } },
     jails: {}, cgroups: Object.fromEntries(visible.map(id => [id, [{}]])),
     mounts: [], netns: [], host_veths: [], sandbox_fs: { available_bytes: 100 },
     node_diagnostics: { instances: visible.map(id => ({ sandbox_id: id, instance_id: id })),
@@ -202,7 +215,8 @@ else if (action === 'fault') {
   const dispatched = process.argv.slice(10).filter((_, i) => i % 2 === 1);
   const evidence = { active_from_ms, active_to_ms, dispatch_ms, nearly_full: name === 'near-full-sandboxes',
     ...(name === 'reboot' ? { reset_scheduled_unix_ms: dispatch_ms + 2000 } : {}),
-    ...(name === 'restart-node' ? { service: 'paperplanes-node', old_pid: 101, node_ready_ms: dispatch_ms + 8000 } : {}),
+    ...(['restart-node', 'kill-node'].includes(name) ? { service: 'paperplanes-node', old_pid: 101, node_ready_ms: dispatch_ms + 8000 } : {}),
+    ...(['restart-server', 'kill-server'].includes(name) ? { server_ready_ms: dispatch_ms + 200 } : {}),
     ...(name === 'kill-vmm' ? { victim: dispatched[0], instance_id: dispatched[0], dispatched } : {}),
     control_plane_disconnected: true, control_plane_reconnected: true };
   fs.writeFileSync(windowFile + '.tmp', JSON.stringify(evidence));
@@ -243,6 +257,7 @@ else if (action === 'fault') {
   let workloadDeletes = 0;
   let resetTask;
   let blockedRestartCreate = false;
+  let lateFailures = 0;
   let staleProbe;
   let firstCi;
   let inventoryAt;
@@ -274,6 +289,7 @@ else if (action === 'fault') {
     const [, , , id, command] = path.pathname.split('/');
     const body = [];
     for await (const chunk of request) body.push(chunk);
+    if (path.pathname === '/healthz') return reply(200, {});
     if (request.method === 'DELETE') {
       if (id === workloadId && retirement === 'during-audit') {
         writeFileSync(deleteStartedFile, '');
@@ -296,6 +312,7 @@ else if (action === 'fault') {
       }
       const existed = live.delete(id);
       saveLive();
+      if (id === workloadId && retirement === 'guest-liveness') return reply(404);
       return reply(existed ? 204 : 404);
     }
     const vm = live.get(id);
@@ -314,10 +331,13 @@ else if (action === 'fault') {
       vm.bytes = Buffer.concat(body);
       return reply(204);
     }
+    if (command === 'pause' || command === 'resume') {
+      return vm ? reply(200, { state: command === 'pause' ? 'paused' : 'running' }) : reply(404);
+    }
     const data = JSON.parse(Buffer.concat(body));
     if (command === 'exec') {
       if (!vm) return reply(404);
-      if (id === workloadId && retirement !== 'reboot-gap') {
+      if (id === workloadId && !['reboot-gap', 'guest-liveness'].includes(retirement)) {
         if (retirement === 'fleet-loss') await inventoryStarted.promise;
         if (retirement === 'last-live' || retirement === 'slow-missing') {
           const create = readRows(eventsFile).find((e) => e.operation === 'create' && e.id === id);
@@ -330,6 +350,20 @@ else if (action === 'fault') {
         return reply(500, { error: { code: 'runtime_error' } });
       }
       const argv = data.argv;
+      if (id === workloadId && retirement === 'guest-liveness') {
+        if (argv[3] !== 'reliability') return reply(500);
+        await sleep(3000);
+      }
+      if (postRecoveryLoss && vm.labels['bench.reliability.role'] === 'agent' && argv[0] === 'sha256sum') {
+        const window = JSON.parse(readOptional(windowFile) ?? '{}');
+        if (Date.now() > window.active_to_ms + 3000) {
+          if (++lateFailures === 2) {
+            live.delete(id);
+            saveLive();
+          }
+          return reply(500);
+        }
+      }
       if (id === workloadId && retirement === 'reboot-gap' && argv[3] !== 'reliability') {
         await resetTask;
         return reply(404);
@@ -368,7 +402,7 @@ else if (action === 'fault') {
         await waitForLog(eventsFile, (e) => e.operation === 'fault' && e.outcome === 'start');
         // The old runner dispatches the reset while this create is still in flight.
         await sleep(750);
-        resetTask = waitForLog(hostFile, (sample) => sample.boot_id === 'new-boot').then(() => {
+        resetTask = waitForLog(hostFile, (sample) => sample.boot_id === restartedBoot).then(() => {
           staleRows.set(next.id, next);
           live.delete(next.id);
           saveLive();
@@ -401,7 +435,7 @@ else if (action === 'fault') {
   t.after(() => { api.closeAllConnections(); api.close(); });
   await once(api, 'listening');
   const run = spawn(process.execPath, [fileURLToPath(new URL('./run.mjs', import.meta.url)), '--local',
-    '--host-script', '/fake/host.py', '--density', density, '--seconds', '1800', '--out', out, '--fraction', '1',
+    '--host-script', '/fake/host.py', '--density', density, '--seconds', String(seconds), '--out', out, '--fraction', '1',
     '--fault-plan', plan, '--approve-faults', '--approve-delete-created', '--probe-interval-ms', '250'], {
     env: { ...process.env, PATH: [dir, process.env.PATH].join(delimiter), PP_BENCH_URL: `http://127.0.0.1:${api.address().port}`,
       PP_BENCH_OPERATE_TOKEN: 'unused-fixture', PP_BENCH_ADMIN_TOKEN: 'unused-fixture' },
@@ -422,9 +456,9 @@ else if (action === 'fault') {
   }
   run.kill('SIGTERM');
   const [code] = await closed;
-  assert.equal(code, 0, stderr);
-  assert.equal(live.size, 0);
   const report = JSON.parse(readFileSync(reportFile, 'utf8'));
+  assert.equal(code, 0, stderr || JSON.stringify({ error: report.error, cleanup: report.cleanup_error, archive: report.archive_error }));
+  assert.equal(live.size, 0, 'fixture sandboxes remained after cleanup');
   const { inputs, events: archivedEvents, host: archivedHost } = report.raw_evidence;
   const archivedInputs = JSON.parse(readFileSync(join(out, inputs), 'utf8'));
   assert.equal(archivedInputs.run_id, report.run_id);
@@ -570,7 +604,7 @@ test('reboot dispatch waits for in-flight admission and audits its stale row aft
   assert.ok(created.time_ms <= fault.injection.dispatch_ms);
   assert.equal(fault.injection.reset_scheduled_unix_ms - fault.injection.dispatch_ms, 2000);
   assert.ok(fault.fleet_before_injection.includes(workloadId));
-  assert.ok(samples.some((sample) => sample.boot_id === 'new-boot' &&
+  assert.ok(samples.some((sample) => sample.boot_id === restartedBoot &&
     !sample.cgroups[workloadId] && sample.sqlite.active[workloadId]));
   assert.deepEqual(fault.leaks, ['SQLite active ' + workloadId]);
 });
@@ -596,7 +630,7 @@ test('round-6 fault and sampling regressions', { ...fixtureOptions, concurrency:
     t.test('a locked confirmation marks an otherwise passing fault incomplete', async (t) => {
       const { report, samples } = await runFaultScenario(t, 'kill-server', 2, { lockedConfirmation: true });
       const [fault] = report.faults;
-      assert.ok(samples.some((sample) => sample.fault === fault.index && sample.sqlite.error === 'database is locked'));
+    assert.ok(samples.some((sample) => sample.fault === fault.index && /^sha256:/.test(sample.sqlite.error)));
       assert.equal(fault.status, 'incomplete');
       assert.equal(fault.leaks, null);
       assert.equal(fault.resource_audit.status, 'incomplete');
@@ -653,6 +687,61 @@ test('round-6 fault and sampling regressions', { ...fixtureOptions, concurrency:
   ]);
 });
 
+test('round-7 runner regressions', { ...fixtureOptions, concurrency: 5, timeout: 120_000 }, async (t) => {
+  await Promise.all([
+    t.test('hook restarts with no service output keep admission closed until a ready node replaces the old PID', async (t) => {
+      const { report, events, samples } = await runFaultScenario(t, 'restart-node', 1, { restartHook: true });
+      const [fault] = report.faults;
+      assert.equal(fault.injection.service, undefined);
+      const resumed = events.filter((event) => event.operation === 'create' && event.role !== 'recovery-probe')[1];
+      const replacement = samples.find((sample) => sample.services['paperplanes-node']?.pid === 102);
+      assert.ok(replacement && resumed);
+      assert.ok(resumed.started_ms >= replacement.runner_unix_ms);
+      assert.ok(fault.generation_observed_unix_ms >= fault.injection.node_ready_ms);
+    }),
+    t.test('a restart hook whose replacement misses the deadline ends the run incomplete with admission closed', async (t) => {
+      const { report, events } = await runFaultScenario(t, 'restart-node', 1, { restartHook: 'expired', seconds: 60 });
+      const [fault] = report.faults;
+      assert.equal(report.run_incomplete, true);
+      assert.equal(fault.status, 'incomplete');
+      assert.equal(fault.recovery.reason, 'replacement generation unobserved');
+      assert.ok(!events.some((event) => event.operation === 'create' && event.role !== 'recovery-probe' &&
+        event.started_ms >= fault.injection_unix_ms));
+    }),
+    t.test('workload failures and an unexpected death after recovery still fail the steady gate', async (t) => {
+      const { report, events } = await runFaultScenario(t, 'kill-server', 2, { postRecoveryLoss: true });
+      const [fault] = report.faults;
+      assert.equal(fault.recovery.status, 'recovered');
+      assert.ok(fault.sli_end_elapsed_ms < fault.elapsed_end_ms);
+      assert.equal(events.filter((event) => event.operation === 'exec' && event.phase === 'heartbeat' &&
+        event.status === 500 && event.elapsed_ms >= fault.sli_end_elapsed_ms).length, 2);
+      assert.ok(report.slis.steady.exec.failed >= 2);
+      assert.equal(report.slis.steady.survival.unexpected_deaths, 1);
+      assert.ok(report.gate.failed.includes('exec success'));
+      assert.ok(report.gate.failed.includes('sandbox survival'));
+    }),
+    t.test('a soak ending before the full reconciliation grace marks the audit incomplete', async (t) => {
+      const { report } = await runFaultScenario(t, 'kill-server', 2, { seconds: 60, faultAt: 35 });
+      const [fault] = report.faults;
+      assert.equal(fault.recovery.status, 'recovered');
+      assert.equal(fault.resource_audit.status, 'incomplete');
+      assert.equal(fault.resource_audit.reason, 'soak ended before reconciliation grace elapsed');
+      assert.equal(fault.status, 'incomplete');
+    }),
+    t.test('a successful three-second guest exec survives a subsequent 404 in the exposure accounting', async (t) => {
+      const { report, events, samples, workloadId } =
+        await runFaultScenario(t, undefined, 1, { retirement: 'guest-liveness' });
+      const related = events.filter((event) => event.id === workloadId);
+      const marker = related.find((event) => event.operation === 'exec' && event.phase === 'fsync-marker');
+      assert.equal(marker.outcome, 'ok');
+      assert.ok(marker.duration_ms >= 2900);
+      assert.ok(related.some((event) => event.operation === 'delete' && event.status === 404));
+      assert.ok(samples.every((sample) => !sample.cgroups[workloadId]));
+      assert.ok(report.slis.all.survival.sandbox_hours * 3_600_000 >= 2900);
+    }),
+  ]);
+});
+
 for (const retirement of ['last-live', 'unobserved']) {
   test('a retirement DELETE 404 ends exposure at ' + (retirement === 'last-live' ? 'the last live sample' : 'creation acknowledgement'),
     { ...fixtureOptions, timeout: 60_000 }, async (t) => {
@@ -665,8 +754,9 @@ for (const retirement of ['last-live', 'unobserved']) {
     const sandboxMs = report.slis.all.survival.sandbox_hours * 3_600_000;
     if (retirement === 'last-live') {
       assert.ok(lastLive);
-      assert.ok(related.some((e) => e.operation === 'survival' && e.outcome === 'retired'));
-      const expectedMs = lastLive.elapsed_ms - (created.elapsed_ms + created.duration_ms);
+      const loss = related.find((e) => e.operation === 'survival' && e.outcome === 'retired');
+      assert.ok(loss && loss.elapsed_ms > lastLive.elapsed_ms);
+      const expectedMs = loss.elapsed_ms - (created.elapsed_ms + created.duration_ms);
       assert.ok(Math.abs(sandboxMs - expectedMs) < 100, JSON.stringify({ sandboxMs, expectedMs }));
     } else {
       assert.equal(lastLive, undefined);

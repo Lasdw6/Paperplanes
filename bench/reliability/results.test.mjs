@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { attemptFault, checkCredits, createOutcome, execOutcome, exposure, faultSandboxes, freshContinuity, killVmmTargets, leftovers, observeSandboxSample, offlineSli, recoveryAfter, recoveryProbeRole, releaseGate, retiringSandbox, simultaneousRoleExposure, SliCounters, SoakCounters, storageAdmissions } from './results.mjs';
+import { attemptFault, checkCredits, createOutcome, execOutcome, exposure, faultSandboxes, finishSandboxDelete, freshContinuity, killVmmTargets, leftovers, observeSandboxSample, offlineSli, recoveryAfter, recoveryProbeRole, releaseGate, replacementGeneration, retiringSandbox, scenarios, simultaneousRoleExposure, SliCounters, SoakCounters, storageAdmissions, verifySandboxLive } from './results.mjs';
 import { rebootInterruption } from './interruptions.mjs';
 
 test('retiring sandboxes stay out of fault injection cohorts', () => {
@@ -142,6 +142,62 @@ function probe(start, outcome = 'ok', id = String(start)) {
     { ...identity, operation: 'recovery-probe', started_ms: start, time_ms: start + 2, outcome },
   ];
 }
+
+test('current-format replay rejects an ok marker with missing or mismatched digests', () => {
+  const current = (start, observed = 'a'.repeat(64)) => {
+    const [create, exec, trip] = probe(start).map((row) => ({ ...row, evidence_format: 2 }));
+    return [create, { ...exec, marker_expected_sha256: 'a'.repeat(64), marker_observed_sha256: observed }, trip];
+  };
+  const prefix = [...current(10), ...current(20)];
+  assert.equal(recoveryAfter([...prefix, ...current(30)], 0).status, 'recovered');
+  for (const observed of ['b'.repeat(64), 'malformed', null]) {
+    assert.equal(recoveryAfter([...prefix, ...current(30, observed)], 0).status, 'unobserved');
+    assert.equal(freshContinuity(current(30, observed)).ok, false);
+  }
+});
+
+test('ready replacement evidence comes from the latest ordered sample, never the old PID', () => {
+  const sample = (requested, pid, ready) => ({ requested, services: { 'paperplanes-node': { pid, ready } } });
+  const old = sample(1, 101, true);
+  const starting = sample(2, 102, false);
+  const ready = sample(3, 102, true);
+  assert.equal(replacementGeneration([old], 'paperplanes-node', 101), undefined);
+  assert.equal(replacementGeneration([starting, old], 'paperplanes-node', 101), undefined);
+  assert.equal(replacementGeneration([ready, old, starting], 'paperplanes-node', 101), ready);
+});
+
+test('a 404 preserves an already-confirmed loss and never rewinds live exposure', () => {
+  const vm = { born: 100 };
+  verifySandboxLive(vm, 3100);
+  observeSandboxSample(vm, 2100, true);
+  finishSandboxDelete(vm, 404, 4000);
+  assert.equal(vm.end, 3100);
+  const lost = { born: 100, lastLiveAt: 3100, end: 4500 };
+  finishSandboxDelete(lost, 404, 5000);
+  assert.equal(lost.end, 4500);
+});
+
+test('post-recovery workload failures count in the steady release gate', () => {
+  const counters = new SoakCounters();
+  const duration = 24 * 3600_000;
+  const window = { index: 1, elapsed_start_ms: 5000, sli_end_elapsed_ms: 6000, elapsed_end_ms: 36_000 };
+  const add = (event) => counters.add({ ...event, fault: attemptFault(event, [window]) }, duration, []);
+  for (let i = 0; i < 2000; i++) {
+    if (i < 1000) add({ operation: 'create', outcome: 'ok', elapsed_ms: i, duration_ms: 1 });
+    add({ operation: 'exec', outcome: 'ok', elapsed_ms: i, duration_ms: 1 });
+  }
+  for (const operation of ['upload', 'download', 'delete']) add({ operation, outcome: 'ok', elapsed_ms: 3000 });
+  const faults = Object.keys(scenarios).map((name) => ({ name, status: 'pass' }));
+  const gate = (provenance = 'clean') => releaseGate(counters.steady.summarize(100 * 3600_000), faults,
+    [], duration, true, provenance);
+  assert.equal(gate().status, 'pass');
+  assert.equal(gate('dirty').status, 'incomplete');
+  assert.ok(gate('dirty').insufficient.includes('clean harness provenance'));
+  for (const elapsed_ms of [6100, 6200]) add({ operation: 'exec', outcome: 'failed', elapsed_ms, duration_ms: 1 });
+  add({ operation: 'survival', outcome: 'death', elapsed_ms: 6300 });
+  assert.equal(gate().status, 'flagged');
+  assert.deepEqual(gate().failed, ['exec success', 'sandbox survival']);
+});
 
 test('recovery needs three completed probes after restoration and after the last failure', () => {
   const initial = [...probe(1), ...probe(2), ...probe(3), ...probe(4, 'failed'), ...probe(5), ...probe(6)];

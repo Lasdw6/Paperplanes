@@ -128,6 +128,15 @@ impl NetworkPool {
     pub(in crate::firecracker) fn release(&self, slot: u16) {
         self.state.slots().free.push(slot);
     }
+
+    pub(in crate::firecracker) fn prepared_networks(&self) -> Vec<crate::NetworkIdentity> {
+        self.state
+            .slots()
+            .ready
+            .iter()
+            .map(|(_, network)| network.identity())
+            .collect()
+    }
 }
 
 impl Drop for NetworkPool {

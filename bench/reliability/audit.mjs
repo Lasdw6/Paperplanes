@@ -1,5 +1,11 @@
 import { setTimeout as sleep } from 'node:timers/promises';
-import { missingInventories, sandboxResources, untrackedFindings } from './results.mjs';
+import { missingInventories, sandboxResources, unattributedNetwork, untrackedFindings } from './results.mjs';
+
+export async function observeReconciliation(waitUntil, graceMs, now = () => performance.now(), deadline = Infinity) {
+  const completeAt = now() + graceMs;
+  await waitUntil(Math.min(completeAt, deadline));
+  return completeAt <= deadline && now() >= completeAt;
+}
 
 export async function confirmResourceAudit(initial, {
   ids, networks, owned, retirements, snapshot, sampleMs, graceMs, budgetMs, signal,
@@ -12,7 +18,7 @@ export async function confirmResourceAudit(initial, {
 
   const resources = (sample) => [...sandboxResources(sample, ids, networks, owned), ...untrackedFindings(sample)];
   const possible = resources(initial);
-  if (!possible.length) return { status: 'complete', leaks: [] };
+  if (!possible.length && !unattributedNetwork(initial).length) return { status: 'complete', leaks: [] };
 
   const observedIds = new Set(possible.map(({ id }) => id));
   const pending = retirements.filter((vm) => observedIds.has(vm.id));
@@ -39,6 +45,10 @@ export async function confirmResourceAudit(initial, {
     const missing = missingInventories(observed);
     if (missing.length) return incomplete(missing.join(', '), possible);
     if (pending.some((vm, index) => vm.lastDeleteStarted !== attempts[index])) continue;
+    const unattributed_network = unattributedNetwork(observed);
+    if (unattributed_network.length) {
+      return { ...incomplete('unattributed network resources', possible), unattributed_network };
+    }
 
     const confirmed = new Map(resources(observed).map((finding) => [finding.key, finding.description]));
     const leaks = [...new Set(possible.map(({ key }) => confirmed.get(key)).filter(Boolean))];

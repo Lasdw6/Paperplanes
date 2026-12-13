@@ -1296,6 +1296,13 @@ impl Vmm for Firecracker {
                 })
             })
             .collect::<Result<_, VmmError>>()?;
+        let network_ownership = Some(crate::NetworkOwnership {
+            active: machines
+                .values()
+                .map(|machine| machine.record.network.identity())
+                .collect(),
+            prepared: self.network_pool.prepared_networks(),
+        });
         drop(machines);
         let memory = Memory::read(policy).map_err(driver_error)?;
         let capacity = memory.diagnostics(
@@ -1321,6 +1328,7 @@ impl Vmm for Firecracker {
             launch_credits: Some(launch_credits),
             capacity: Some(capacity),
             numa_nodes,
+            network_ownership,
         })
     }
 

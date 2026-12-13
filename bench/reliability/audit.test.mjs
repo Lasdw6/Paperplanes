@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { confirmResourceAudit } from './audit.mjs';
+import { confirmResourceAudit, observeReconciliation } from './audit.mjs';
 
 const id = 'sandbox';
 const active = { [id]: { labels: { 'bench.reliability.run': 'run' }, ready: true } };
@@ -15,6 +15,31 @@ function audit(initial, options = {}) {
     ...options,
   });
 }
+
+test('a wait stopped by the soak deadline cannot count as the full reconciliation grace', async () => {
+  let clock = 25_000;
+  const now = () => clock;
+  assert.equal(await observeReconciliation(async (at) => { clock = Math.min(at, 40_000); }, 30_000, now), false);
+  assert.equal(await observeReconciliation(async (at) => { clock = at; }, 30_000, now), true);
+});
+
+test('active and prepared networks are accounted for, but an unknown retired netns and veth leave the audit incomplete', async () => {
+  let clock = 0;
+  const initial = { ...sample({ active: {} }), netns: ['pp-live', 'pp-ready', 'pp-orphan'],
+    host_veths: ['ppvlive', 'ppvready', 'ppvorphan'],
+    node_diagnostics: { instances: [], network_ownership: {
+      active: [{ namespace: 'pp-live', host_dev: 'ppvlive' }],
+      prepared: [{ namespace: 'pp-ready', host_dev: 'ppvready' }],
+    } },
+  };
+  const result = await audit(initial, {
+    ids: new Set(), now: () => clock, wait: async (delay) => { clock += delay; }, snapshot: async () => initial,
+  });
+  assert.equal(result.status, 'incomplete');
+  assert.deepEqual(result.unattributed_network, [{ kind: 'netns', name: 'pp-orphan' }, { kind: 'veth', name: 'ppvorphan' }]);
+  assert.deepEqual(await audit({ ...initial, netns: initial.netns.slice(0, 2), host_veths: initial.host_veths.slice(0, 2) }),
+    { status: 'complete', leaks: [] });
+});
 
 test('confirmation observes the grace of a retry that starts after a 25-second DELETE timeout', async () => {
   const vm = { id, lastDeleteStarted: 0, deleting: true };
