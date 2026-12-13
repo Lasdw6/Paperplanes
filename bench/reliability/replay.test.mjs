@@ -285,6 +285,10 @@ test('node faults require preserved processes, identical guest boots and bounded
       const instance = sample.node_diagnostics.instances.find((vm) => vm.sandbox_id === post.id).instance_id;
       sample.cgroups[instance][0].start_ticks++;
     },
+    (copy, post) => {
+      const sample = copy.host.find((row) => row.fault === post.fault && row.elapsed_ms > post.elapsed_ms);
+      delete sample.sqlite.active[post.id];
+    },
   ]) {
     const copy = structuredClone(bundle);
     alter(copy, copy.events.find((row) => row.name === 'restart-node' && row.outcome === 'node-probe-after'));

@@ -94,12 +94,13 @@ export function nodeContinuity({ fleet, before, after, samples, probes, losses, 
   const evidence = [];
   const completed = (row) => row.elapsed_ms + row.duration_ms;
   const during = samples.filter((row) => row.elapsed_ms >= dispatch && row.observed_elapsed_ms <= end);
+  const liveRow = (sample, id) => ['running', 'paused'].includes(sample.sqlite?.active?.[id]?.state);
   for (const id of fleet) {
     const prior = original.get(id);
     const { pid, start_ticks, instance_id } = prior;
     if (!isDeepStrictEqual(current.get(id), prior) ||
-        ![before, after].every((sample) => ['running', 'paused'].includes(sample.sqlite?.active?.[id]?.state)) ||
-        during.some((sample) => sample.boot_id !== before.boot_id || sample.sqlite?.active?.[id]?.state === 'dead' ||
+        ![before, after].every((sample) => liveRow(sample, id)) ||
+        during.some((sample) => sample.boot_id !== before.boot_id || (sample.sqlite?.active && !liveRow(sample, id)) ||
           !sample.cgroups?.[instance_id]?.some((row) => row.pid === pid && row.start_ticks === start_ticks))) return;
     const successful = probes.filter((row) => row.id === id && row.status === 200 && row.exit_code === 0 &&
       bootId.test(row.boot_id ?? '') && Number.isFinite(row.duration_ms) && row.duration_ms >= 0);
