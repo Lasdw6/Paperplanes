@@ -92,6 +92,16 @@ function fixture() {
       observed_offset_ms: 120_000, restored_offset_ms: 0, response_status: 200, exit_code: 137, oom_kill_delta: 1,
       heartbeat_ok: true, notice_observed: true, stock_installer: true, installed: true, before_version: 'v1.2.2',
       after_version: 'v1.2.3', active_sandboxes: active.map(({ id }) => ({ id, state: 'running' })) };
+    if (name === 'upgrade') {
+      const instances = Object.fromEntries(active.map(({ id, instance_id }, index) =>
+        [id, { instance_id, pid: 100 + index, start_ticks: 5 }]));
+      Object.assign(injection, {
+        candidate_version: 'v1.2.3', before_sha256: sha('a'), after_sha256: sha('b'), candidate_sha256: sha('b'),
+        instances_before: instances, instances_after: instances, rollback_verified: true,
+        rollback: { injected: true, exit_code: 2, restored_version: 'v1.2.2', restored_sha256: sha('a'), instances },
+        forward: { exit_code: 0 },
+      });
+    }
     plan.push({ at, hold: 10, name, index, ...(spec.hook && { hook_evidence: { verified: true } }) });
     const before_sample_id = snapshot(t - 1000);
     const cohort = active.map(({ id, instance_id, role }) => ({ id, role, instance_id, sha256: sha('a') }));

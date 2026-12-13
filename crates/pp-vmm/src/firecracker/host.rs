@@ -598,7 +598,10 @@ fn resolve_volume_device(sysfs: &Path, number: &str) -> io::Result<String> {
 }
 
 pub fn remove_cgroup(id: Uuid) -> io::Result<()> {
-    let dir = cgroup_root().join(id.to_string());
+    remove_cgroup_at(&cgroup_root().join(id.to_string()))
+}
+
+pub(super) fn remove_cgroup_at(dir: &Path) -> io::Result<()> {
     match fs::write(dir.join("cgroup.kill"), b"1") {
         Ok(()) => {}
         Err(error) if error.kind() == io::ErrorKind::NotFound && !dir.exists() => return Ok(()),
@@ -606,7 +609,7 @@ pub fn remove_cgroup(id: Uuid) -> io::Result<()> {
     }
     let deadline = Instant::now() + Duration::from_secs(3);
     loop {
-        match fs::remove_dir(&dir) {
+        match fs::remove_dir(dir) {
             Ok(()) => return Ok(()),
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
             Err(error)

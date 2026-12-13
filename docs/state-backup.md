@@ -72,6 +72,11 @@ Use an admin token on a standalone runtime. The
 [OpenAPI contract](../contracts/runtime-api/v0/openapi.yaml) describes the
 responses and error codes.
 
+The node resumes a VM left paused by an interrupted backup when it reattaches
+to it. If the VM stays paused while its catalog entry says it is running,
+`/v0/healthz` reports `recovery.degraded` and counts it in
+`recovery.unexpected_paused_sandboxes`. A cataloged user pause is preserved.
+
 | Request | Result |
 | --- | --- |
 | <code>POST /v0/sandboxes/{sandbox_id}/snapshots</code> | Returns HTTP 202 and a snapshot ID after the disk capture. Upload continues in the background. |

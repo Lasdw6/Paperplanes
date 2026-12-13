@@ -8,7 +8,10 @@ use pp_api::{
     CapacityDetails, CapacityScope, CreateAndExecResult, ErrorCode, ErrorEnvelope, Health,
     HealthStatus, InitialExec, List, Node, NodeState, ProfileInfo, Sandbox, SandboxState, Template,
 };
-use pp_server::{RuntimeToken, health_router, node_router, runtime_router, server_router};
+use pp_server::{
+    RuntimeToken, health_router, node_router, runtime_router, server_router,
+    server_router_with_upgrade_gate,
+};
 use pp_store::{Store, StoreError};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -67,12 +70,122 @@ async fn assert_error(response: Response, status: StatusCode, code: ErrorCode) {
     assert_eq!(error.error.code, code);
 }
 
+#[tokio::test]
+async fn live_upgrade_fence_allows_health_and_reopens_the_api_on_commit() {
+    let directory = tempfile::tempdir().unwrap();
+    let gate = directory.path().join(".paperplanes-upgrade");
+    let app = server_router_with_upgrade_gate(
+        Store::in_memory("test").unwrap(),
+        RuntimeToken::new(TOKEN).unwrap(),
+        &pp_profile::built_in_profiles().unwrap(),
+        None,
+        NonZeroU32::new(4).unwrap(),
+        gate.clone(),
+    )
+    .unwrap();
+    std::fs::write(&gate, "").unwrap();
+    assert_eq!(
+        call(&app, Method::GET, "/healthz").await.status(),
+        StatusCode::OK
+    );
+    assert_error(
+        call(&app, Method::POST, SANDBOXES).await,
+        StatusCode::SERVICE_UNAVAILABLE,
+        ErrorCode::TeardownDraining,
+    )
+    .await;
+    std::fs::remove_file(gate).unwrap();
+    assert_eq!(
+        call(&app, Method::GET, SANDBOXES).await.status(),
+        StatusCode::OK
+    );
+}
+
 async fn create(app: &Router, key: Option<&str>, body: Value) -> Response {
     let mut req = request(Method::POST, SANDBOXES);
     if let Some(key) = key {
         req = req.header("Idempotency-Key", key);
     }
     send_json(app, req, body).await
+}
+
+#[tokio::test]
+#[cfg(target_os = "linux")]
+async fn failed_upgrade_recovery_exposes_only_the_read_only_catalog() {
+    use std::os::unix::fs::MetadataExt;
+
+    let directory = tempfile::tempdir().unwrap();
+    let gate = directory.path().join(".paperplanes-upgrade");
+    let degraded = directory.path().join(".paperplanes-upgrade-degraded");
+    let database = directory.path().join("runtime.sqlite3");
+    let seed = app(Store::open(&database, "test").unwrap());
+    let created: Sandbox = read(
+        create(&seed, None, json!({"profile_id": "agent"})).await,
+        StatusCode::CREATED,
+    )
+    .await;
+    drop(seed);
+
+    std::fs::write(&degraded, "").unwrap();
+    let path = directory.path().join("node.sock");
+    let socket = tokio::net::UnixListener::bind(&path).unwrap();
+    let uid = std::fs::metadata(&path).unwrap().uid();
+    let node_server = tokio::spawn(async move {
+        let router = pp_server::degraded_upgrade_node_router(RuntimeToken::new(TOKEN).unwrap());
+        axum::serve(socket, router).await.unwrap();
+    });
+    let app = tokio::task::spawn_blocking(move || {
+        let node = pp_server::NodeClient::new(path, uid, TOKEN.into()).unwrap();
+        server_router_with_upgrade_gate(
+            Store::open(&database, "test").unwrap(),
+            RuntimeToken::new(TOKEN).unwrap(),
+            &pp_profile::built_in_profiles().unwrap(),
+            Some(node),
+            NonZeroU32::new(4).unwrap(),
+            gate,
+        )
+        .unwrap()
+    })
+    .await
+    .unwrap();
+    let health: Health = read(
+        call(&app, Method::GET, "/healthz").await,
+        StatusCode::SERVICE_UNAVAILABLE,
+    )
+    .await;
+    assert_eq!(health.status, HealthStatus::UpgradeRecoveryDegraded);
+    assert!(health.recovery.unwrap().degraded);
+    let response = call(&app, Method::GET, SANDBOXES).await;
+    assert_eq!(
+        response.headers()["x-paperplanes-upgrade-recovery"],
+        "degraded"
+    );
+    let catalog: List<Sandbox> = read(response, StatusCode::OK).await;
+    assert_eq!(catalog.items[0].id, created.id);
+    let item = format!("{SANDBOXES}/{}", created.id);
+    assert_eq!(
+        call(&app, Method::GET, &item).await.status(),
+        StatusCode::OK
+    );
+    for (method, path) in [
+        (Method::DELETE, item.clone()),
+        (Method::POST, format!("{item}/exec")),
+        (Method::GET, format!("{item}/metrics")),
+        (Method::POST, SANDBOXES.into()),
+    ] {
+        assert_error(
+            call(&app, method, &path).await,
+            StatusCode::SERVICE_UNAVAILABLE,
+            ErrorCode::TeardownDraining,
+        )
+        .await;
+    }
+    std::fs::remove_file(degraded).unwrap();
+    assert_eq!(
+        call(&app, Method::GET, "/healthz").await.status(),
+        StatusCode::OK
+    );
+    node_server.abort();
 }
 
 #[tokio::test]

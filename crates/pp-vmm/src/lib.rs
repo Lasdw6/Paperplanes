@@ -409,6 +409,10 @@ pub trait Vmm: Send + Sync {
         }
     }
     fn inventory(&self) -> Result<Vec<Uuid>, VmmError>;
+    /// Guests found paused at reattach that have yet to resume.
+    fn reattached_paused(&self) -> Result<Vec<Uuid>, VmmError> {
+        Ok(Vec::new())
+    }
     fn warm_pool_health(&self) -> BTreeMap<String, RecoveryCheck<WarmPoolStatus>> {
         BTreeMap::new()
     }

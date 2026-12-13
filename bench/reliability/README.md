@@ -190,7 +190,7 @@ A zero denominator is missing evidence. With zero observed deaths, report the on
 | `clock-skew` | Both the skew and restoration observed, verified guest service through the held fault, and surviving sentinels. |
 | `runner-loss` | Runner transport fails during the partition while a separate data-plane probe verifies a sentinel marker, followed by verified sentinel continuity. |
 | `spot-notice` | Consumer observes the notice, new creates get the Spot drain reason, guest work remains verified during the interval, and sentinels survive. |
-| `upgrade` | Stock installer successfully changes the version while under load. |
+| `upgrade` | Stock installer rolls back an injected failure, then installs the successor while the original VM processes remain alive. |
 
 An isolated SSH transport failure gets one prompt retry. The events retain the original exit code and stderr, and a sample that still fails remains a telemetry gap.
 
@@ -245,7 +245,7 @@ For reboot and crash-host, the runner observes the new boot ID over SSH for up t
 | `pilot-loss` | Confirm Pilot disconnects and reconnects, verify a fresh create and fsynced exec round trip and existing guest work during the partition, recovery ≤10 s | The injector blocks the configured Pilot gateway addresses and port for the installed Pilot service UID. |
 | `runner-loss` | Confirm runner transport errors and successful independent guest exec, recover ≤30 s after restoring transport | Loss of the runner leaves existing VMs running. Requests committed before a lost response can leave an unclaimed VM. [#29](https://github.com/Lasdw6/Paperplanes/issues/29) |
 | `spot-notice` | Mock notice is fetched by the installed consumer, drain signal observed, data plane checked ≤30 s | The shipped runtime has no IMDS polling or interruption drain. [EC2 interruption notices](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/spot-instance-termination-notices.html) |
-| `upgrade` | Stock next-release installer succeeds under load, catalog valid and work recovers ≤180 s | The installer requires the node lock and no remaining jails. The supported procedure drains and stops services first. Record the under-load refusal as a capability gap. [Installation](../../docs/install.md) |
+| `upgrade` | Injected rollback and successor install preserve all Firecracker processes, with a valid catalog and fresh work recovering ≤180 s | Schedule on a standalone fixture with matching compatibility manifests. Use the documented drain procedure for other release pairs. [Installation](../../docs/install.md) |
 
 The destructive disk helpers require dedicated state and sandbox mountpoints separate from their parent filesystems. They remove the exclusive `.pp-reliability-fill` file or restore write mode on exit. If the injector itself is terminated, use the control channel for restoration. The stock runtime requires a direct ext4/XFS block device for sandbox I/O enforcement. Keep host reboot and power reset outside the runner's failure domain.
 
@@ -289,7 +289,68 @@ A fault entry can supply a `hook` array containing the executable and its argume
 | SQLite fsync | Apply a state-volume-only device fault through the window adapter. Return `{"sqlite_io_error":true}` only when the SQLite or device error is observed. |
 | Spot notice | Run `hooks.py spot CONFIG`. The loopback IMDSv2 endpoint is passed to the verification command as `AWS_EC2_METADATA_SERVICE_ENDPOINT`. Run the adapter on the fixture so the installed consumer can reach loopback. Configure `verify` to run the consumer against the mock and return `drain_observed:true` after observing the marker. Configure `restore` to remove the mock marker before recovery probes are scored. |
 | Host crash | Use `hooks.py crash CONFIG` on the external runner with `host`, `host_script`, and `disk_check` fields. Use the same SSH endpoint as the soak. The adapter guards runtime startup, hard reboots the dedicated Linux host, checks offline disks, and re-enables startup. If SSH stays unavailable, restore service startup with `sudo python3 host.py crash-restore RUN_ID` once the host returns. |
-| Upgrade | Run `hooks.py upgrade CONFIG` on the fixture with the runner context. Supply the successor checkout's absolute `installer` path, absolute `artifacts` directory, `release`, `installer_sha256` and `checksums_sha256`. Verify the staged release checksums and installer provenance independently before the soak. The hook requires running sandboxes and a distinct successor binary, then records the installer exit, output, versions and hashes. The harness checks the catalog and fresh work even when the installer refuses. |
+| Upgrade | Run `hooks.py upgrade CONFIG` on the fixture with the runner context. Supply the successor checkout's absolute `installer` path, absolute `artifacts` directory, `release`, `installer_sha256` and `checksums_sha256`. Verify the staged release checksums and installer provenance independently before the soak. The hook records both installer attempts, binary hashes, and the sandbox-to-Firecracker PID and process start-time mappings across both restarts. |
+
+### Fixed-count live upgrade on bare metal
+
+Start on an empty, standalone bare-metal fixture with the baseline release
+installed through the stock installer. Stage the verified successor in
+`/srv/paperplanes-candidate` and check out its source. Set `NEXT_RELEASE`,
+`PP_BENCH_OPERATE_TOKEN`, and `PP_BENCH_ADMIN_TOKEN` for the fixture. The two
+bundles must have matching compatibility manifests and distinct runtime
+binaries.
+
+Read the compiled protocol from both verified bundles before staging them.
+
+~~~sh
+"$BASELINE_DIR/paperplanes" version --upgrade-compat | jq -er '.node_protocol'
+"$CANDIDATE_DIR/paperplanes" version --upgrade-compat | jq -er '.node_protocol'
+~~~
+
+~~~sh
+ARTIFACTS=/srv/paperplanes-candidate
+INSTALLER="$(realpath install/install.sh)"
+jq -n --arg installer "$INSTALLER" --arg artifacts "$ARTIFACTS" \
+  --arg release "$NEXT_RELEASE" \
+  --arg installer_sha256 "$(sha256sum "$INSTALLER" | cut -d ' ' -f 1)" \
+  --arg checksums_sha256 "$(sha256sum "$ARTIFACTS/SHA256SUMS" | cut -d ' ' -f 1)" \
+  '{installer:$installer,artifacts:$artifacts,release:$release,
+    installer_sha256:$installer_sha256,checksums_sha256:$checksums_sha256}' \
+  > upgrade-config.json
+sudo --preserve-env=PP_BENCH_OPERATE_TOKEN,PP_BENCH_ADMIN_TOKEN \
+  python3 -B bench/reliability/upgrade-under-load.py \
+  --config upgrade-config.json --sandboxes 16 --out upgrade-evidence.json \
+  --approve-delete-created
+~~~
+
+The fixture runs commands in every sandbox at roughly 250 ms intervals. The
+report records the maximum elapsed time between successful commands that
+brackets each attempt, guest boot identity, and Firecracker process identity.
+The run fails if any sandbox exceeds the 30-second command gap limit in
+either attempt. Set `--max-command-gap-ms` to choose a different limit.
+The first attempt injects a failure after the candidate acknowledges all
+reattachments. The second starts only after every sandbox has returned its
+marker and original boot ID through the restored runtime.
+The fixture deletes its labeled test sandboxes at the end.
+
+### Ordinary node restarts on bare metal
+
+The general soak's fleet-loss checks for `kill-node` and `restart-node`
+are for releases that discard VMs on node restart. Use this mode for the
+same-boot survival check.
+
+On the same kind of empty, standalone fixture, run the restart mode with
+the stock node unit installed. It restarts that unit twice and creates
+one more sandbox between the restarts. It requires the same guest marker,
+guest boot ID, Firecracker PID and process start time for every sandbox
+across each restart, and applies the same command-gap limit.
+
+~~~sh
+sudo --preserve-env=PP_BENCH_OPERATE_TOKEN,PP_BENCH_ADMIN_TOKEN \
+  python3 -B bench/reliability/upgrade-under-load.py \
+  --restart-node --sandboxes 15 --max-command-gap-ms 30000 \
+  --out restart-evidence.json --approve-delete-created
+~~~
 
 If the runner dies mid-injection, restore the run's guard on the dedicated host after it returns with `sudo python3 /path/to/host.py crash-restore RUN_ID`.
 

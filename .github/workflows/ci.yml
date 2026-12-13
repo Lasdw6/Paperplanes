@@ -76,6 +76,8 @@ jobs:
           python3 -B bench/reliability/node-loss.py --help
           python3 -B -m unittest discover -s bench/reliability -p test_node_loss.py
           python3 -B bench/reliability/hooks.py --help
+          python3 -B bench/reliability/upgrade-under-load.py --help
+          python3 -B -m unittest discover -s bench/reliability -p test_upgrade.py
           python3 -B bench/reliability/disk-check.py --help
           node --test bench/blast-radius/*.test.mjs
           node bench/blast-radius/run.mjs --help
@@ -145,8 +147,11 @@ jobs:
             mount -t tmpfs tmpfs /run
             mount -t sysfs sysfs /sys
             export PP_NETWORK_POOL_TEST=1
-            exec "$1" --ignored --exact firecracker::network::pool::tests::isolates_egress_between_claims_and_cleans_up_networks
+            "$1" --ignored --exact firecracker::network::pool::tests::isolates_egress_between_claims_and_cleans_up_networks
+            exec "$1" --ignored --exact firecracker::reattach_integration::survivor_and_new_vm_do_not_reuse_network_slots
           ' sh "$test_bin"
+          sudo bash install/test-netns-restart.sh "$test_bin"
+          sudo "$test_bin" --ignored --exact firecracker::reattach_integration::startup_fences_hosted_compute_after_the_watchdog_dies
 
   static-linux:
     runs-on: ubuntu-latest
@@ -167,7 +172,10 @@ jobs:
           file target/x86_64-unknown-linux-musl/release/paperplanes | grep -E 'statically linked|static-pie linked'
           file target/x86_64-unknown-linux-musl/release/pp-guest | grep -E 'statically linked|static-pie linked'
           target/x86_64-unknown-linux-musl/release/pp-guest --protocol-version | grep -Ex '[1-9][0-9]*'
+          target/x86_64-unknown-linux-musl/release/paperplanes version --upgrade-compat |
+            jq -e '.node_protocol == "v2-reattach-7" and (.state_schema | type == "number" and . > 0)'
           bash -n install/install.sh
+          bash -n install/live_upgrade_helpers.sh
           bash -n install/uninstall.sh
           bash -n images/build-rootfs.sh
       - name: Test hosted SDK against the runtime

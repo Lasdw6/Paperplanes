@@ -320,7 +320,10 @@ function replayFault(current, context) {
   if (name === 'host-memory-pressure') check('host memory was pressured without an OOM kill', injected, injected.pressure_observed === true);
   if (name === 'clock-skew') check('host skew was observed and the clock restored', injected, validTime(Math.abs(injected.observed_offset_ms)));
   if (name === 'spot-notice') check('consumer observed the interruption notice', undefined, injected.notice_observed === true);
-  if (name === 'upgrade') check('next version installed under load', undefined, injected.installed === true);
+  if (name === 'upgrade') {
+    check('next version installed under load', undefined, injected.installed === true);
+    check('injected upgrade rolled back with original VMs', injected.rollback, injected.rollback_verified === true);
+  }
   return finish();
 }
 

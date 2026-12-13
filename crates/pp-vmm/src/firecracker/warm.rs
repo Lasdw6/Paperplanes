@@ -116,6 +116,12 @@ impl ProfileCache {
                 // customer still needs the configured physical free-space floor.
                 check_admission()?;
                 self.pool.pop();
+                if let Err(error) = machine.assign_sandbox(id) {
+                    // The rename may have reached disk even if syncing failed.
+                    // This clone cannot be offered to a different reservation.
+                    machine.removing.store(true, Ordering::Release);
+                    return Err(driver_error(error));
+                }
                 let machine = machines.remove(&pooled).expect("pool entry is present");
                 machine.internal.store(false, Ordering::Release);
                 machines.insert(id, Arc::clone(&machine));
@@ -335,10 +341,18 @@ impl WarmStarts {
                     if vmm.warm.stopping.load(Ordering::Acquire) {
                         break;
                     }
+                    if !vmm.refill_allowed() {
+                        drop(vmm);
+                        thread::park_timeout(REFILL_INTERVAL);
+                        continue;
+                    }
                     let mut filled = false;
                     for (profile, pool, retry_at) in &mut pools {
                         if vmm.warm.stopping.load(Ordering::Acquire) {
                             return;
+                        }
+                        if !vmm.refill_allowed() {
+                            break;
                         }
                         if pool.slot.preparing.load(Ordering::Acquire) {
                             if Instant::now() < *retry_at {
@@ -489,6 +503,14 @@ impl WarmStarts {
                 vmm.delete(id)?;
                 return Ok(true);
             }
+        }
+        let recovered = vmm
+            .machines()?
+            .iter()
+            .find_map(|(&id, machine)| machine.recovered_internal.then_some(id));
+        if let Some(id) = recovered {
+            vmm.delete(id)?;
+            return Ok(true);
         }
         Ok(false)
     }
@@ -936,7 +958,7 @@ mod metal_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::firecracker::{MachineRecord, Network};
+    use crate::firecracker::{MachineOwner, MachineRecord, Network, Process, read_json};
     use crate::{FakeVmm, create_clock_us};
     use std::{
         sync::atomic::{AtomicBool, AtomicU64},
@@ -1132,6 +1154,9 @@ mod tests {
                 network: Network::new(pooled, 0),
                 config,
                 disk_rate_limit: None,
+                reserved_disk_mib: 0,
+                owner: Some(MachineOwner::Internal),
+                warm_profile: Some("agent".into()),
             },
             process: Mutex::new(None),
             lifecycle: Mutex::new(()),
@@ -1146,9 +1171,11 @@ mod tests {
             removing: AtomicBool::new(false),
             exited: AtomicBool::new(false),
             backup_resume_failed: AtomicBool::new(false),
+            reattached_paused: AtomicBool::new(false),
             clone_pending: AtomicBool::new(true),
             spawned: AtomicBool::new(true),
             warm_profile: Some("agent".into()),
+            recovered_internal: false,
             updated_disk_rate_limit: Mutex::new(None),
         })
     }
@@ -1178,6 +1205,35 @@ mod tests {
         let machines = machines.lock().unwrap();
         assert!(Arc::ptr_eq(&machines[&id], &machine));
         assert!(!machines.contains_key(&requested));
+    }
+
+    #[test]
+    fn warm_adoption_persists_the_new_sandbox_id_before_returning() {
+        let physical = Uuid::new_v4();
+        let sandbox = Uuid::new_v4();
+        let directory = tempfile::tempdir().unwrap();
+        let machine = pooled_machine(physical, directory.path());
+        machine.save().unwrap();
+        let child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        *machine.process.lock().unwrap() = Some(Process::new(child).unwrap());
+        let machines = Mutex::new(HashMap::from([(physical, Arc::clone(&machine))]));
+        let mut cache = ProfileCache {
+            pool: vec![physical],
+            ..ProfileCache::default()
+        };
+        let result = cache.adopt(sandbox, &machines, CreateCheck::default(), || Ok(()));
+        let mut process = machine.process.lock().unwrap();
+        let child = process.as_mut().unwrap().child.as_mut().unwrap();
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(result.unwrap().is_some());
+        let saved: MachineRecord = read_json(&directory.path().join("vm.json")).unwrap();
+        assert_eq!(saved.id, physical);
+        assert_eq!(saved.owner, Some(MachineOwner::Sandbox(sandbox)));
+        assert!(machines.lock().unwrap().contains_key(&sandbox));
     }
 
     #[test]

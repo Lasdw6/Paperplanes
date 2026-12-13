@@ -108,7 +108,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/Health'
         '503':
-          description: Runtime state storage is unavailable
+          description: Runtime state storage is unavailable or upgrade recovery is degraded
           content:
             application/json:
               schema:
@@ -1555,6 +1555,7 @@ components:
       enum:
       - ok
       - storage_unavailable
+      - upgrade_recovery_degraded
     InitialExec:
       oneOf:
       - type: object
@@ -1834,9 +1835,13 @@ components:
             description: State backup operations on the local node and shared S3 coordination.
         degraded:
           type: boolean
-          description: A reconciliation, warm-pool, or backup check is degraded.
+          description: A reconciliation, warm-pool, backup, or reattachment check is degraded.
         reconciliation:
           $ref: '#/components/schemas/RecoveryCheck_ReconciliationStatus'
+        unexpected_paused_sandboxes:
+          type: integer
+          description: Reattached guests still paused in the hypervisor but running in the catalog.
+          minimum: 0
         warm_pools:
           type: object
           description: Most recent warm-pool health reported by the node, keyed by profile ID.
