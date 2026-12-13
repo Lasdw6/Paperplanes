@@ -155,7 +155,7 @@ export function nodeContinuity({ fleet, before, after, samples, probes, losses, 
     const following = successful.filter((row) => row.outcome === 'node-probe-after' &&
       row.elapsed_ms >= ready && completed(row) <= end).sort((a, b) => completed(a) - completed(b));
     if (preceding.length !== 1 || !following.length || following.some((row) => row.boot_id !== preceding[0].boot_id)) return;
-    const gap = completed(following[0]) - completed(preceding[0]);
+    const gap = completed(following[0]) - preceding[0].elapsed_ms;
     if (gap < 0 || gap > limit) return;
     evidence.push({ id, pid, start_ticks, boot_id: preceding[0].boot_id, command_gap_ms: gap });
   }

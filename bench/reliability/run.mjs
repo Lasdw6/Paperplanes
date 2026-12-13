@@ -1009,7 +1009,7 @@ async function faultRun(scheduled) {
     if (observeGuests && continuityReady !== undefined) {
       if (upgrade) await preparePausedGuests();
       await Promise.all(guestBefore.map(async (prior) => {
-        const limit = started + prior.elapsed_ms + prior.duration_ms + maxCommandGapMs;
+        const limit = started + prior.elapsed_ms + maxCommandGapMs;
         do {
           if (!active()) return;
           const next = await nodeProbe(fault, prior.id, 'node-probe-after');
