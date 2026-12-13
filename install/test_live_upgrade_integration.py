@@ -123,7 +123,7 @@ systemctl() {
     esac
 }
 if [[ "$FAILURE" == recover || "$FAILURE" == recover_unattach ]]; then
-    recover_interrupted_upgrade
+    recover_interrupted_upgrade || exit $?
     exit 0
 fi
 trap finish_install EXIT
@@ -290,7 +290,7 @@ fi
 
     def test_recover_reaches_degraded_state_and_can_retry_reattachment(self):
         self.run_transaction("kill", -9, interrupted=True)
-        self.run_transaction("recover_unattach", degraded=True)
+        self.run_transaction("recover_unattach", 3, degraded=True)
         self.assert_prior_restored()
         self.run_transaction("recover")
         self.assert_prior_restored()

@@ -481,6 +481,8 @@ recorded state. Health reports `upgrade_recovery_degraded`. Sandbox
 operations and background reconciliation are paused. The installer keeps
 the backup. After fixing the underlying node problem, run
 `sudo bash install/install.sh --recover` again to retry reattachment.
+`--recover` exits with status 3 while the node remains degraded and with
+status 0 only after recovery completes.
 
 Drain first for the initial install of a live-reattach capable release,
 incompatible releases, hosted runtimes, or changes to units, host

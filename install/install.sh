@@ -95,7 +95,7 @@ if [[ "${1:-}" == --recover ]]; then
     fi
     exec {installer_lock_fd}<>"$data/node/installer.lock"
     flock "$installer_lock_fd"
-    recover_interrupted_upgrade
+    recover_interrupted_upgrade || exit $?
     exit 0
 fi
 

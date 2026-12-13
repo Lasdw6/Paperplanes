@@ -435,7 +435,11 @@ recover_interrupted_upgrade() {
         echo "Live upgrade recovery failed. Backup kept at $upgrade_backup." >&2
         return 1
     fi
-    if [[ ! -e "$upgrade_degraded" ]]; then rm -rf -- "$upgrade_backup"; fi
+    if [[ -e "$upgrade_degraded" ]]; then
+        echo "The node is still degraded: survivors could not be reattached. Backup kept at $upgrade_backup. Fix the node and run --recover again." >&2
+        return 3
+    fi
+    rm -rf -- "$upgrade_backup"
 }
 
 finish_install() {
