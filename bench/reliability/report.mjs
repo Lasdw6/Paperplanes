@@ -311,14 +311,15 @@ const interruptionRows = interruptionReports.flatMap((report) => (report.host_in
 
 const fields = {
   availability: monthlyAvailability(availability),
-  environment: table(['Field', 'Observed'], [
-    ['Runtime version and commit', text(metadata.runtime?.version) + ' · ' + text(metadata.runtime?.commit)],
-    ['Installed runtime SHA-256', text(runtimeHash)],
-    ['Runtime release binary SHA-256', text(metadata.runtime?.artifact_sha256)],
-    ['Guest image SHA-256', text(metadata.runtime?.guest_image_sha256)],
-    ['Pilot version and commit', text(metadata.pilot?.version) + ' · ' + text(metadata.pilot?.commit)],
-    ['Installed Pilot SHA-256', text(metadata.pilot?.binary_sha256)],
-    ['Pilot release archive SHA-256', text(metadata.pilot?.artifact_sha256)],
+  environment: table(['Field', 'Value'], [
+    ['Runtime version and commit (declared)', text(metadata.runtime?.version) + ' · ' + text(metadata.runtime?.commit)],
+    ['Installed runtime SHA-256' + (accepted ? '' : ' (reported)'), text(runtimeHash)],
+    ['Runtime release binary SHA-256' + (accepted ? '' : ' (declared)'), text(metadata.runtime?.artifact_sha256)],
+    ['Guest image SHA-256 (declared)', text(metadata.runtime?.guest_image_sha256)],
+    ['Pilot version and commit (declared)', text(metadata.pilot?.version) + ' · ' + text(metadata.pilot?.commit)],
+    ['Installed Pilot SHA-256' + (accepted ? '' : ' (declared)'),
+      text(accepted ? replayed.start.pilot_sha256 : metadata.pilot?.binary_sha256)],
+    ['Pilot release archive SHA-256 (declared)', text(metadata.pilot?.artifact_sha256)],
     ...(accepted ? [
       ['Host kernel fingerprint', text(soak.host?.kernel)],
       ['Sandbox volume fingerprint', text(soak.host?.mount)],

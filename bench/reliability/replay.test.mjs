@@ -333,6 +333,34 @@ test('a manifest and matching report cannot relabel the run ID in the archived o
   assert.match(pub.render(forged, 'relabeled').output, /Release evidence \*\*pending\*\*/);
 });
 
+test('accepted reports label release metadata that the soak cannot verify', async (t) => {
+  const pub = publisher(t);
+  const genuine = { ...report, raw_evidence: await pub.writeBundle(bundle) };
+  const declared = {
+    ...metadata,
+    runtime: { ...runtime, commit: '1'.repeat(40), guest_image_sha256: sha('2') },
+    pilot: { ...pilot, version: 'v2.0.0', commit: '3'.repeat(40), artifact_sha256: sha('4') },
+  };
+  writeFileSync(join(pub.dir, 'meta.json'), JSON.stringify(declared));
+
+  const { status, stderr, output } = pub.render(genuine, 'declared-identity');
+  assert.equal(status, 0, stderr);
+  assert.match(output, /Release evidence \*\*accepted\*\*/);
+  const rows = output.split('\n');
+  for (const [field, value] of [
+    ['Runtime version and commit (declared)', `${runtime.version} · ${declared.runtime.commit}`],
+    ['Guest image SHA-256 (declared)', declared.runtime.guest_image_sha256],
+    ['Pilot version and commit (declared)', `${declared.pilot.version} · ${declared.pilot.commit}`],
+    ['Pilot release archive SHA-256 (declared)', declared.pilot.artifact_sha256],
+    ['Installed runtime SHA-256', positive.start.runtime_sha256],
+    ['Runtime release binary SHA-256', positive.start.runtime_sha256],
+    ['Installed Pilot SHA-256', positive.start.pilot_sha256],
+  ]) {
+    const row = `| ${field} | ${value} |`;
+    assert.ok(rows.includes(row), row);
+  }
+});
+
 test('accepted output ignores forged report measurement fields and uses the observation archive', async (t) => {
   const pub = publisher(t);
   const genuine = { ...report, raw_evidence: await pub.writeBundle(bundle) };
