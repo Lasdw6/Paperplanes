@@ -362,10 +362,69 @@ mod tests {
             .unwrap();
         store.begin_teardown_destroy(&fence.token, now_ms).unwrap();
         let (again, _) = store
-            .acquire_teardown_fence("fleet-op-5", 120_000, now_ms, &retry)
+            .acquire_teardown_fence("fleet-op-5", 120_000, now_ms + 120_001, &retry)
             .unwrap();
         assert_eq!(again.token, token);
         assert!(again.destroy_started);
+    }
+
+    #[test]
+    fn expired_pending_fence_can_be_reacquired_by_the_same_operation() {
+        let mut store = Store::in_memory("fence-expired").unwrap();
+        let now = store.wall_clock_ms().unwrap();
+        let (first, _) = store
+            .acquire_teardown_fence("first", 30_000, now, b"old")
+            .unwrap();
+        let (live, _) = store
+            .acquire_teardown_fence("first", 30_000, now + 1, b"new")
+            .unwrap();
+        assert_eq!(live.token, first.token);
+        let (expired, _) = store
+            .acquire_teardown_fence("first", 30_000, now + 30_001, b"new")
+            .unwrap();
+        assert_eq!(expired.token, b"new");
+        assert!(!expired.destroy_started);
+    }
+
+    #[test]
+    fn another_operation_cannot_replace_a_live_or_started_fence() {
+        let mut store = Store::in_memory("fence-competing").unwrap();
+        let now = store.wall_clock_ms().unwrap();
+        store
+            .acquire_teardown_fence("first", 30_000, now, b"old")
+            .unwrap();
+        assert!(
+            store
+                .acquire_teardown_fence("second", 30_000, now + 1, b"other")
+                .is_err()
+        );
+        store.begin_teardown_destroy(b"old", now + 2).unwrap();
+        assert!(
+            store
+                .acquire_teardown_fence("second", 30_000, now + 30_001, b"other")
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn expired_started_fence_survives_cleanup_and_refuses_release() {
+        let mut store = Store::in_memory("fence-cleanup").unwrap();
+        let now = store.wall_clock_ms().unwrap();
+        store
+            .acquire_teardown_fence("first", 30_000, now, b"old")
+            .unwrap();
+        store.begin_teardown_destroy(b"old", now + 1).unwrap();
+        let later = now + 30_001;
+        store.clear_expired_teardown_fence(later).unwrap();
+        assert!(store.teardown_fence_blocks_admission(later).unwrap());
+        assert!(store.release_teardown_fence(b"old").is_err());
+        assert!(
+            store
+                .active_teardown_fence(later)
+                .unwrap()
+                .unwrap()
+                .destroy_started
+        );
     }
 
     #[test]
