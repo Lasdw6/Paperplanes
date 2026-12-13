@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import { assess, confirmedOutcome, cycleSamples, planCounts, quantiles, ratioCounts, runningCgroups, summarizeHost } from './results.mjs';
 
 const id = '00000000-0000-4000-8000-000000000001';
-const baseline = { create: { p50: 100, p95: 100 } };
+const baseline = { create: { n: 20, p50: 100, p95: 100 } };
 const meta = { profile: { resources: { memory_mb: 2048 } }, service_fd_limits: {} };
 
 test('identifies the running warm cohort by host ID and excludes parked or unknown VMs', () => {
@@ -27,7 +27,7 @@ function syntheticRun({ memoryStall = 0, ioStall = 0, oom = 0 } = {}) {
   }));
   const windows = { create: [0, 1], hold: [1, 3] };
   const host = summarizeHost(snapshots, windows, [id], meta, {});
-  return { count: 1, vms: [{ metrics: { create: [100] } }], metrics: { create: { n: 10 } }, windows, host };
+  return { count: 1, vms: [{ metrics: { create: [100] } }], metrics: { create: { n: 20 } }, windows, host };
 }
 
 test('uses nearest ranks and needs both relative and absolute latency floors', () => {
@@ -40,20 +40,50 @@ test('uses nearest ranks and needs both relative and absolute latency floors', (
   Object.assign(step.metrics.create, { p50: 126, p95: 127 });
   deepEqual(assess(step, baseline, ['create']), ['create p50/p95 regression']);
   deepEqual(step.grades, { held: true, healthy: true });
-  step.metrics.exec = { n: 10, p50: 6, p95: 9 };
-  const execBaseline = { exec: { p50: 4, p95: 5 } };
+  step.metrics.exec = { n: 20, p50: 6, p95: 9 };
+  const execBaseline = { exec: { n: 20, p50: 4, p95: 5 } };
   deepEqual(assess(step, execBaseline, ['exec']), []);
   Object.assign(step.metrics.exec, { p50: 9.1, p95: 25.1 });
   deepEqual(assess(step, execBaseline, ['exec']), ['exec p50/p95 regression']);
 });
 
+test('does not use a four-guest tail as a percentile comparison', () => {
+  const step = syntheticRun();
+  const single = { fixture: quantiles([...Array(10).fill(120), ...Array(10).fill(180)]) };
+  step.metrics.fixture = quantiles([150, 160, 170, 420]);
+  throws(() => assess(step, single, ['fixture']), /fixture requires at least 20 observations/);
+
+  step.metrics.fixture = quantiles([...Array(19).fill(120), 420]);
+  deepEqual(assess(step, single, ['fixture']), []);
+  throws(() => assess(step, { fixture: quantiles([120, 180]) }, ['fixture']),
+    /fixture requires at least 20 observations/);
+});
+
+test('fixture uses baseline spread as a floor and still detects sustained regression', () => {
+  const step = syntheticRun();
+  const single = { fixture: quantiles([...Array(10).fill(120), ...Array(10).fill(180)]) };
+  step.metrics.fixture = quantiles([...Array(10).fill(150), ...Array(10).fill(220)]);
+  deepEqual(assess(step, single, ['fixture']), []);
+
+  step.metrics.fixture = quantiles([...Array(10).fill(181), ...Array(10).fill(272)]);
+  deepEqual(assess(step, single, ['fixture']), ['fixture p50/p95 regression']);
+});
+
 test('compares completed workload cycles at a strict 15 percent median threshold', () => {
   deepEqual(cycleSamples({ install: [4, 6, 8], typecheck: [10, 14] }, ['install', 'typecheck']), [14, 20]);
   const step = syntheticRun();
-  step.metrics.cycle = { n: 10, p50: 115 };
-  deepEqual(assess(step, { cycle: { p50: 100 } }, ['cycle']), []);
+  step.metrics.cycle = { n: 20, p50: 115 };
+  deepEqual(assess(step, { cycle: { n: 20, p50: 100 } }, ['cycle']), []);
   step.metrics.cycle.p50 = 116;
-  deepEqual(assess(step, { cycle: { p50: 100 } }, ['cycle']), ['workload cycle p50 regression']);
+  deepEqual(assess(step, { cycle: { n: 20, p50: 100 } }, ['cycle']), ['workload cycle p50 regression']);
+});
+
+test('grades every round before comparing the combined cohort latency', () => {
+  const rounds = [syntheticRun(), syntheticRun({ memoryStall: 1 })];
+  const metrics = { create: quantiles(Array(20).fill(100)) };
+  const step = { ...rounds[0], rounds, metrics };
+  deepEqual(assess(step, baseline, ['create']), ['full memory pressure during hold']);
+  deepEqual(step.grades, { held: true, healthy: false });
 });
 
 test('continues after a single noisy failure and confirms both sides of a knee', async () => {
