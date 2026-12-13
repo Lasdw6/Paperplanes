@@ -329,7 +329,7 @@ test('a manifest and matching report cannot relabel the run ID in the archived o
   assert.equal(replaySoak(relabeled).gate, undefined);
   const raw_evidence = await pub.writeBundle(relabeled);
   const forged = { ...report, run_id: relabeled.manifest.run_id, raw_evidence };
-  assert.equal(await readVerifiedArchive(pub.dir, forged), undefined);
+  assert.ok(!(await readVerifiedArchive(pub.dir, forged)), 'archive reader must reject a relabeled run');
   assert.match(pub.render(forged, 'relabeled').output, /Release evidence \*\*pending\*\*/);
 });
 
