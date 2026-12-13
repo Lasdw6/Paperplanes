@@ -361,7 +361,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         }
         Command::Version { upgrade_compat } => {
             #[cfg(target_os = "linux")]
-            let node_protocol = "v2-reattach-4";
+            let node_protocol = "v2-reattach-5";
             #[cfg(not(target_os = "linux"))]
             let node_protocol = pp_api::NODE_PROTOCOL_VERSION;
             if upgrade_compat {

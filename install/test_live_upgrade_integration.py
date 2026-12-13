@@ -2,12 +2,12 @@
 
 import json
 import os
-import shlex
 import shutil
 import sqlite3
 import subprocess
 import tempfile
 import unittest
+from contextlib import closing
 from pathlib import Path
 from uuid import uuid4
 
@@ -25,7 +25,7 @@ class LiveUpgradeIntegration(unittest.TestCase):
         for folder in ["data/node", "data/server", "data/assets", "work"]:
             (root / folder).mkdir(parents=True)
         self.database = root / "data/server/runtime.sqlite3"
-        with sqlite3.connect(self.database) as db:
+        with closing(sqlite3.connect(self.database)) as db, db:
             db.executescript("""
                 PRAGMA user_version = 9;
                 CREATE TABLE sandboxes (
@@ -55,7 +55,7 @@ while :; do sleep .03; tick "$1"; done
         self.counter.wait(timeout=5)
         self.counter.stdout.close()
 
-    def run_transaction(self, failure="", expected=0, interrupted=False, reboot=False):
+    def run_transaction(self, failure="", expected=0, interrupted=False, reboot=False, departed=None):
         script = r'''
 source "$HELPERS"
 data="$ROOT/data"
@@ -84,7 +84,15 @@ curl() { printf '{"status":"ok"}'; }
 node_survivors() {
     [[ "$FAILURE" != inventory ]] || return 1
     [[ -z "$RECOVERY_BOOT" ]] || return 1
-    printf '%s\n' "$SURVIVORS"
+    if [[ "$FAILURE" == unknown_before ]] ||
+       { [[ "$FAILURE" == unknown_after_stop && -f "$ROOT/services" ]] &&
+         grep -q '^stop paperplanes-server.service$' "$ROOT/services"; }; then
+        jq -c --arg id "$UNKNOWN_ID" '. + {($id): $id}' <<<"$SURVIVORS"
+    elif [[ -f "$ROOT/departed" ]]; then
+        jq -c --arg id "$DEPARTED_ID" 'del(.[$id])' <<<"$SURVIVORS"
+    else
+        printf '%s\n' "$SURVIVORS"
+    fi
 }
 if [[ -n "$RECOVERY_BOOT" ]]; then
     current_boot_id() { printf '%s\n' "$RECOVERY_BOOT"; }
@@ -97,7 +105,10 @@ systemctl() {
         start)
             if [[ -f "$handoff" ]] && jq -e '.state == "pending" or .state == "rollback_pending"' "$handoff" >/dev/null &&
                [[ "$FAILURE" != missing_ack || "$(cat "$ROOT/binary")" == 'old binary' ]]; then
-                jq '.acknowledged_survivors = [.survivors[].sandbox_id]' "$handoff" > "$work/acked"
+                local departed=''
+                if [[ -f "$ROOT/departed" ]]; then departed="$DEPARTED_ID"; fi
+                jq --arg gone "$departed" '.acknowledged_survivors = [.survivors[].sandbox_id | select(. != $gone)]' \
+                    "$handoff" > "$work/acked"
                 mv -- "$work/acked" "$handoff"
             fi ;;
     esac
@@ -122,12 +133,18 @@ if [[ "$FAILURE" == kill_before_gate ]]; then
         return 98
     }
 fi
-if [[ "$FAILURE" == postgate ]]; then
+if [[ "$FAILURE" == postgate || "$FAILURE" == late_term || "$FAILURE" == exit_after_release ]]; then
     eval "$(declare -f verify_release_state | sed '1s/verify_release_state/original_verify_state/')"
     verify_release_state() {
         if [[ "$1" == committed && ! -e "$upgrade_gate" ]]; then
             touch "$ROOT/reverified-after-unfencing"
-            return 19
+            python3 - "$state_dir/runtime.sqlite3" <<'PY'
+import sqlite3, sys
+with sqlite3.connect(sys.argv[1]) as db:
+    db.execute("INSERT INTO candidate_migration VALUES (123)")
+PY
+            if [[ "$FAILURE" == late_term ]]; then kill -TERM "$$"; fi
+            if [[ "$FAILURE" == postgate ]]; then return 19; fi
         fi
         original_verify_state "$@"
     }
@@ -148,17 +165,34 @@ case "$FAILURE" in
     explicit_exit) exit 17 ;;
     term) kill -TERM "$$" ;;
     kill) kill -KILL "$$" ;;
-    injection) export PAPERPLANES_TEST_FAIL_LIVE_UPGRADE=after-health ;;
+    injection|departed_rollback) export PAPERPLANES_TEST_FAIL_LIVE_UPGRADE=after-health ;;
 esac
+if [[ -n "$DEPARTED_ID" ]]; then
+    sleep 60 &
+    departing=$!
+    kill -KILL "$departing"
+    wait "$departing" 2>/dev/null || :
+    touch "$ROOT/departed"
+fi
 systemctl start paperplanes-node.service paperplanes-server.service
 commit_live_upgrade
 if [[ "$FAILURE" == committed_kill ]]; then kill -KILL "$$"; fi
+if [[ "$FAILURE" == exit_after_release ]]; then
+    live_upgrade_recovery=1
+    exit 143
+fi
 '''
+        survivors = {str(self.sandbox): str(self.instance)}
+        if departed and departed != self.sandbox:
+            survivors[str(departed)] = str(uuid4())
+            with closing(sqlite3.connect(self.database)) as db, db:
+                db.execute("INSERT INTO sandboxes VALUES (?, 'local', 1, 0, NULL, 0, 0)", (departed.bytes,))
         result = subprocess.run(
             ["bash", "-euo", "pipefail", "-c", script], capture_output=True, text=True, timeout=15,
             env={**os.environ, "ROOT": str(self.root), "HELPERS": str(self.helpers), "FAILURE": failure,
                  "RECOVERY_BOOT": str(uuid4()) if reboot else "",
-                 "SURVIVORS": json.dumps({str(self.sandbox): str(self.instance)}, sort_keys=True)},
+                 "SURVIVORS": json.dumps(survivors, sort_keys=True),
+                 "UNKNOWN_ID": str(uuid4()), "DEPARTED_ID": str(departed) if departed else ""},
         )
         self.assertEqual(result.returncode, expected, result.stderr)
         self.assertIsNone(self.counter.poll())
@@ -175,7 +209,7 @@ if [[ "$FAILURE" == committed_kill ]]; then kill -KILL "$$"; fi
         self.assertEqual((self.root / "data/assets/upgrade-compat.json").read_text(), "old compatibility")
         self.assertFalse((self.root / "data/release").exists())
         self.assertFalse((self.root / "new-rootfs").exists())
-        with sqlite3.connect(self.database) as db:
+        with closing(sqlite3.connect(self.database)) as db:
             self.assertEqual(db.execute("PRAGMA quick_check").fetchall(), [("ok",)])
             self.assertEqual(db.execute("PRAGMA user_version").fetchone(), (9,))
             self.assertEqual(db.execute("SELECT id FROM sandboxes").fetchall(), [(self.sandbox.bytes,)])
@@ -188,7 +222,22 @@ if [[ "$FAILURE" == committed_kill ]]; then kill -KILL "$$"; fi
 
     def test_unreadable_inventory_does_not_stop_node(self):
         self.run_transaction("inventory", 1)
-        self.assertNotIn("stop paperplanes-node", (self.root / "services").read_text())
+        self.assertFalse((self.root / "services").exists())
+        self.assert_prior_restored()
+
+    def test_unknown_vm_is_refused_before_stopping_services(self):
+        self.run_transaction("unknown_before", 1)
+        self.assertFalse((self.root / "services").exists())
+        self.assertFalse((self.root / "data/node/upgrade-handoff.json").exists())
+        self.assert_prior_restored()
+
+    def test_create_racing_api_shutdown_is_refused_before_publishing_the_handoff(self):
+        self.run_transaction("unknown_after_stop", 1)
+        services = (self.root / "services").read_text()
+        self.assertIn("stop paperplanes-server.service", services)
+        self.assertIn("start --no-block", services)
+        self.assertNotIn("stop paperplanes-node", services)
+        self.assertFalse((self.root / "data/node/upgrade-handoff.json").exists())
         self.assert_prior_restored()
 
     def test_hosted_service_is_rejected_before_the_recovery_fence_or_quiesce(self):
@@ -237,7 +286,7 @@ if [[ "$FAILURE" == committed_kill ]]; then kill -KILL "$$"; fi
         handoff.rename(handoff.with_name("upgrade-handoff.completed.json"))
         self.run_transaction("recover")
         self.assertEqual((self.root / "binary").read_bytes(), b"candidate binary")
-        with sqlite3.connect(self.database) as db:
+        with closing(sqlite3.connect(self.database)) as db:
             self.assertEqual(db.execute("PRAGMA user_version").fetchone(), (45,))
 
     def test_publishes_the_survivor_handoff_before_fencing(self):
@@ -247,7 +296,46 @@ if [[ "$FAILURE" == committed_kill ]]; then kill -KILL "$$"; fi
     def test_commit_reverifies_the_handoff_after_unfencing(self):
         self.run_transaction("postgate", 1)
         self.assertTrue((self.root / "reverified-after-unfencing").exists())
-        self.assert_prior_restored()
+        self.assert_installed_writes_preserved()
+
+    def assert_installed_writes_preserved(self):
+        self.assertEqual((self.root / "binary").read_bytes(), b"candidate binary")
+        with closing(sqlite3.connect(self.database)) as db:
+            self.assertEqual(db.execute("SELECT id FROM candidate_migration").fetchall(), [(123,)])
+
+    def test_sigterm_after_gate_release_preserves_the_running_candidate_and_api_writes(self):
+        self.run_transaction("late_term")
+        self.assertTrue((self.root / "reverified-after-unfencing").exists())
+        self.assert_installed_writes_preserved()
+
+    def test_exit_recovery_guard_preserves_the_running_candidate_with_rollback_armed(self):
+        self.run_transaction("exit_after_release", 143)
+        self.assert_installed_writes_preserved()
+
+    def assert_departed_sandbox(self, departed, state, version, attached):
+        handoff = json.loads((self.root / "data/node/upgrade-handoff.json").read_text())
+        self.assertEqual(handoff["state"], state)
+        self.assertEqual(handoff["acknowledged_survivors"], [str(id) for id in attached])
+        self.assertIn(str(departed), [row["sandbox_id"] for row in handoff["survivors"]])
+        with closing(sqlite3.connect(self.database)) as db:
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone(), (version,))
+            self.assertEqual(dict(db.execute("SELECT id, dead FROM sandboxes")),
+                             {departed.bytes: 1, **{id.bytes: 0 for id in attached}})
+
+    def test_killed_survivor_is_marked_dead_before_forward_upgrade_reopens_traffic(self):
+        departed = uuid4()
+        self.run_transaction("departed_forward", departed=departed)
+        self.assert_departed_sandbox(departed, "committed", 45, [self.sandbox])
+
+    def test_killed_survivor_is_marked_dead_in_the_restored_sqlite_before_rollback_reopens(self):
+        departed = uuid4()
+        self.run_transaction("departed_rollback", 2, departed=departed)
+        self.assertEqual((self.root / "binary").read_bytes(), b"old binary")
+        self.assert_departed_sandbox(departed, "rolled_back", 9, [self.sandbox])
+
+    def test_all_survivors_can_depart_without_wedging_the_api(self):
+        self.run_transaction("departed_forward", departed=self.sandbox)
+        self.assert_departed_sandbox(self.sandbox, "committed", 45, [])
 
     def test_health_without_acknowledgement_cannot_commit(self):
         self.run_transaction("missing_ack", 1)

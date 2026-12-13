@@ -87,3 +87,12 @@ class UpgradeNodeTests(unittest.TestCase):
         diagnostics["instances"][1]["instance_id"] = physical
         with self.assertRaises(ValueError):
             survivors(inventory, diagnostics)
+
+    def test_post_handoff_inventory_can_be_empty_without_accepting_unknown_vms(self):
+        inventory = {"machines": [], "untracked_jails": []}
+        self.assertEqual(survivors(inventory, {"instances": []}, allow_empty=True), {})
+        with self.assertRaises(ValueError):
+            survivors(inventory, {"instances": []})
+        with self.assertRaises(ValueError):
+            survivors({**inventory, "untracked_jails": [str(uuid4())]}, {"instances": []},
+                      allow_empty=True)

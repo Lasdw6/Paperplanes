@@ -172,6 +172,13 @@ impl Firecracker {
             }
             id
         };
+        super::UpgradeHandoff::record_departure(
+            &self.upgrade_state,
+            self.boot_id,
+            id,
+            machine.record.id,
+        )
+        .map_err(driver_error)?;
         if machine.retain_disk.load(Ordering::Acquire) {
             self.retire_locked(id, machine)?;
         } else {

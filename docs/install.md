@@ -451,8 +451,12 @@ staged executables and the running service before quiescing. It validates
 the running sandbox catalog and fences API requests
 while it restarts the daemon. Firecracker processes and their networks stay
 up. API calls can fail briefly during the restart. The node must reattach
-every sandbox and the API must report healthy before the installer
-reopens traffic. The warm and network pools wait for that fence to open.
+every surviving sandbox and the API must report healthy before the installer
+reopens traffic. If a sandbox exits during the restart, the node reclaims
+its resources, and the installer records it as dead in SQLite before
+reopening traffic. If the catalog and node inventory disagree during
+preflight, the installer stops the upgrade before restarting the node.
+The warm and network pools wait for the fence to open.
 The same-boot handoff protects the cohort across a node restart during
 commit. Once the upgrade has finished, the node retires the handoff before
 admitting new sandboxes or refilling its pools. Subsequent node restarts

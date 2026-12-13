@@ -16,7 +16,7 @@ from pathlib import Path
 GUEST_PROTOCOL = re.compile(r"^[1-9][0-9]*$")
 DIGEST = re.compile(r"^[0-9a-f]{64}$")
 NODE_PROTOCOL = "v2"
-NODE_PROTOCOL_REATTACH = "v2-reattach-4"
+NODE_PROTOCOL_REATTACH = "v2-reattach-5"
 BINARY = Path("/usr/local/bin/paperplanes")
 FIRECRACKER = Path("/usr/local/bin/firecracker")
 

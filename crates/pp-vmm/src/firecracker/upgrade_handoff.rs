@@ -101,14 +101,9 @@ impl UpgradeHandoff {
         }
     }
 
-    pub fn for_startup(
-        state_dir: &Path,
-        boot_id: Uuid,
-        fence: &Path,
-    ) -> io::Result<(bool, Option<Self>)> {
+    pub fn for_startup(state_dir: &Path, boot_id: Uuid, fence: &Path) -> io::Result<Option<Self>> {
         let _lock = lock_handoff(state_dir)?;
-        let fenced = !refill_allowed(fence);
-        Ok((fenced, Self::startup_inventory(state_dir, boot_id, fenced)?))
+        Self::startup_inventory(state_dir, boot_id, !refill_allowed(fence))
     }
 
     fn startup_inventory(
@@ -157,36 +152,56 @@ impl UpgradeHandoff {
         Ok(Some(handoff))
     }
 
-    pub fn requires_all(&self, fenced: bool) -> bool {
-        fenced || !self.state.terminal()
-    }
-
     pub fn can_reclaim_orphans(&self) -> bool {
         self.state == HandoffState::RollbackPending
     }
 
-    pub fn acknowledge(&self, state_dir: &Path) -> io::Result<()> {
-        if !matches!(
-            self.state,
-            HandoffState::Pending | HandoffState::RollbackPending
-        ) {
+    pub fn acknowledge(&self, state_dir: &Path, mut attached: Vec<Uuid>) -> io::Result<()> {
+        let _lock = lock_handoff(state_dir)?;
+        let Some(mut current) = Self::read(state_dir)? else {
+            return Ok(());
+        };
+        if current.operation_id != self.operation_id
+            || current.boot_id != self.boot_id
+            || current.state != self.state
+        {
+            return Ok(());
+        }
+        attached.sort_unstable();
+        current.acknowledged_survivors = Some(attached);
+        current.write(state_dir)
+    }
+
+    pub fn record_departure(
+        state_dir: &Path,
+        boot_id: Uuid,
+        sandbox_id: Uuid,
+        instance_id: Uuid,
+    ) -> io::Result<()> {
+        if !state_dir.join(HANDOFF_FILE).try_exists()? {
             return Ok(());
         }
         let _lock = lock_handoff(state_dir)?;
         let Some(mut current) = Self::read(state_dir)? else {
             return Ok(());
         };
-        if current.operation_id != self.operation_id || current.state != self.state {
-            return Ok(());
-        }
-        current.acknowledged_survivors = Some(
-            self.survivors
+        if current.boot_id == boot_id
+            && current
+                .survivors
                 .iter()
-                .map(|entry| entry.sandbox_id)
-                .collect(),
-        );
+                .any(|entry| entry.sandbox_id == sandbox_id && entry.instance_id == instance_id)
+            && let Some(attached) = current.acknowledged_survivors.as_mut()
+            && let Some(index) = attached.iter().position(|id| *id == sandbox_id)
+        {
+            attached.remove(index);
+            current.write(state_dir)?;
+        }
+        Ok(())
+    }
+
+    fn write(&self, state_dir: &Path) -> io::Result<()> {
         let mut temp = tempfile::NamedTempFile::new_in(state_dir)?;
-        serde_json::to_writer_pretty(&mut temp, &current).map_err(io::Error::other)?;
+        serde_json::to_writer_pretty(&mut temp, self).map_err(io::Error::other)?;
         temp.as_file().sync_all()?;
         temp.persist(state_dir.join(HANDOFF_FILE))
             .map_err(|error| error.error)?;
@@ -227,8 +242,31 @@ mod tests {
                 .unwrap();
             write_fixture(state.path(), boot, next_op, next, sandbox);
             let before = fs::read(state.path().join(HANDOFF_FILE)).unwrap();
-            stale.acknowledge(state.path()).unwrap();
+            stale.acknowledge(state.path(), vec![sandbox]).unwrap();
             assert_eq!(fs::read(state.path().join(HANDOFF_FILE)).unwrap(), before);
+        }
+    }
+
+    #[test]
+    fn acknowledgement_tracks_departures_without_changing_the_protected_cohort() {
+        let state = tempfile::tempdir().unwrap();
+        let boot = Uuid::new_v4();
+        let op = Uuid::new_v4();
+        let sandbox = Uuid::new_v4();
+        for phase in ["pending", "rollback_pending", "committed", "rolled_back"] {
+            write_fixture(state.path(), boot, op, phase, sandbox);
+            let handoff = UpgradeHandoff::startup_inventory(state.path(), boot, true)
+                .unwrap()
+                .unwrap();
+            handoff.acknowledge(state.path(), vec![sandbox]).unwrap();
+            UpgradeHandoff::record_departure(state.path(), boot, sandbox, Uuid::new_v4()).unwrap();
+            let attached = UpgradeHandoff::read(state.path()).unwrap().unwrap();
+            assert_eq!(attached.acknowledged_survivors, Some(vec![sandbox]));
+            UpgradeHandoff::record_departure(state.path(), boot, sandbox, sandbox).unwrap();
+            let departed = UpgradeHandoff::read(state.path()).unwrap().unwrap();
+            assert_eq!(departed.acknowledged_survivors, Some(vec![]));
+            assert_eq!(departed.survivors[0].sandbox_id, sandbox);
+            assert_eq!(departed.operation_id, op);
         }
     }
 
@@ -305,8 +343,6 @@ mod tests {
                 .unwrap()
                 .unwrap();
             assert_eq!(recovered.survivors[0].instance_id, instance);
-            assert!(recovered.requires_all(true));
-            assert!(!recovered.requires_all(false));
             assert!(
                 UpgradeHandoff::startup_inventory(state.path(), Uuid::new_v4(), false)
                     .unwrap()

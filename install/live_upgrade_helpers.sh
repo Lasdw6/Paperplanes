@@ -33,7 +33,7 @@ upgrade_journal() {
 }
 
 node_survivors() {
-    python3 -B "$source_dir/install/upgrade_node.py" "$config/node.token"
+    python3 -B "$source_dir/install/upgrade_node.py" "$config/node.token" "$@"
 }
 
 verify_live_compat() {
@@ -45,17 +45,18 @@ verify_standalone_service() {
 }
 
 health_ok() {
-    local deadline=$(( SECONDS + ${health_timeout:-30} )) observed
+    local state="${1:-}" deadline=$(( SECONDS + ${health_timeout:-30} )) observed expected
     while (( SECONDS < deadline )); do
         if systemctl is-active --quiet paperplanes-node.service &&
            systemctl is-active --quiet paperplanes-server.service &&
            curl -fsS --max-time 2 http://127.0.0.1:8080/healthz |
                jq -e '.status == "ok"' >/dev/null; then
-            if [[ -z "$live_upgrade_survivors" ]]; then
+            if [[ -z "$state" ]]; then
                 return 0
             fi
-            if observed="$(node_survivors)" &&
-               jq -ne --argjson current "$observed" --argjson expected "$live_upgrade_survivors" \
+            if expected="$(acknowledged_inventory "$state")" &&
+               observed="$(node_survivors --allow-empty)" &&
+               jq -ne --argjson current "$observed" --argjson expected "$expected" \
                    '$current == $expected' >/dev/null; then
                 return 0
             fi
@@ -83,14 +84,15 @@ verify_handoff_state() {
     ' "$path" >/dev/null
 }
 
-verify_reattach() {
+acknowledged_inventory() {
     local state="$1"
-    jq -e --arg op "$live_upgrade_operation_id" --arg state "$state" --argjson expected "$live_upgrade_survivors" '
-        .version == 4 and .operation_id == $op and .state == $state and
-        (.survivors | map({key: .sandbox_id, value: .instance_id}) | from_entries) == $expected and
-        (.acknowledged_survivors | type == "array") and
-        (.acknowledged_survivors | sort) == ($expected | keys)
-    ' "$handoff" >/dev/null
+    jq -ce --arg op "$live_upgrade_operation_id" --arg state "$state" --argjson cohort "$live_upgrade_survivors" '
+        select(.version == 4 and .operation_id == $op and .state == $state)
+        | select((.survivors | map({key: .sandbox_id, value: .instance_id}) | from_entries) == $cohort)
+        | .acknowledged_survivors
+        | select(type == "array" and length == (unique | length) and (. - ($cohort | keys)) == [])
+        | map({key: ., value: $cohort[.]}) | from_entries
+    ' "$handoff"
 }
 
 write_handoff_locked() {
@@ -127,29 +129,30 @@ publish_upgrade_gate() {
 }
 
 verify_release_state() {
-    local state="$1" acknowledged="$2"
-    if (( acknowledged )); then
-        verify_reattach "$state"
+    local state="$1"
+    if [[ "$state" == committed || "$state" == rolled_back ]]; then
+        acknowledged_inventory "$state" >/dev/null
     elif [[ -n "$state" ]]; then
         verify_handoff_state "$handoff" "$state"
     fi
 }
 
 release_upgrade_gate_locked() {
-    local state="$1" acknowledged="$2"
-    verify_release_state "$state" "$acknowledged" || return 1
-    rm -f -- "$upgrade_gate" || return 1
-    if ! sync -- "$state_dir" || ! verify_release_state "$state" "$acknowledged"; then
-        create_upgrade_gate_locked || :
-        return 1
+    local state="$1" attached
+    verify_release_state "$state" || return 1
+    if [[ "$state" == committed || "$state" == rolled_back ]]; then
+        attached="$(acknowledged_inventory "$state")" || return 1
+        mark_departed_sandboxes "$attached" || return 1
     fi
+    rm -f -- "$upgrade_gate" || return 1
+    # The API can accept writes as soon as unlink succeeds. Leave the
+    # installed runtime in place even if the post-release check fails.
+    sync -- "$state_dir" && verify_release_state "$state"
 }
 
-snapshot_database() {
-    # The API is stopped. The SQLite backup API copies the committed state,
-    # including any committed WAL frames.
+check_upgrade_catalog() {
     local database="$state_dir/runtime.sqlite3"
-    python3 -B - "$database" "$upgrade_backup/0" "$live_upgrade_survivors" <<'PY'
+    python3 -B - "$database" "$live_upgrade_survivors" "${1:-}" <<'PY'
 import json
 import sqlite3
 import sys
@@ -157,7 +160,9 @@ from contextlib import closing
 from pathlib import Path
 from uuid import UUID
 
-source, backup = map(Path, sys.argv[1:3])
+source = Path(sys.argv[1])
+expected = json.loads(sys.argv[2])
+backup = sys.argv[3]
 if not source.is_file() or source.is_symlink():
     raise SystemExit("live upgrade requires the stock runtime database")
 with closing(sqlite3.connect(source.as_uri() + "?mode=ro", uri=True)) as prior:
@@ -170,15 +175,44 @@ with closing(sqlite3.connect(source.as_uri() + "?mode=ro", uri=True)) as prior:
         if account != "local" or ready != 1 or reclaiming or unpublished is not None:
             raise SystemExit("the runtime catalog has unsettled sandbox operations")
         active.add(str(UUID(bytes=sandbox)))
-    if active != json.loads(sys.argv[3]).keys():
+    if active != expected.keys():
         raise SystemExit("the runtime catalog and node inventory disagree")
-    with closing(sqlite3.connect(backup)) as saved:
-        prior.backup(saved)
-        if saved.execute("PRAGMA quick_check").fetchall() != [("ok",)]:
-            raise SystemExit("the SQLite upgrade backup failed integrity verification")
+    if backup:
+        with closing(sqlite3.connect(backup)) as saved:
+            prior.backup(saved)
+            if saved.execute("PRAGMA quick_check").fetchall() != [("ok",)]:
+                raise SystemExit("the SQLite upgrade backup failed integrity verification")
 PY
+}
+
+snapshot_database() {
+    # The API is stopped. SQLite copies committed state, including WAL frames.
+    local database="$state_dir/runtime.sqlite3"
+    check_upgrade_catalog "$upgrade_backup/0"
     chown --reference="$database" "$upgrade_backup/0"
     chmod --reference="$database" "$upgrade_backup/0"
+}
+
+mark_departed_sandboxes() {
+    python3 -B - "$state_dir/runtime.sqlite3" "$live_upgrade_survivors" "$1" <<'PY'
+import json
+import sqlite3
+import sys
+from contextlib import closing
+from pathlib import Path
+from uuid import UUID
+
+database, cohort, attached = sys.argv[1:]
+departed = json.loads(cohort).keys() - json.loads(attached).keys()
+if departed:
+    with closing(sqlite3.connect(Path(database).as_uri() + "?mode=rw", uri=True)) as db:
+        db.execute("PRAGMA synchronous=FULL")
+        with db:
+            db.executemany("""
+                UPDATE sandboxes SET dead = 1
+                WHERE id = ? AND account_id = 'local' AND deleted = 0 AND ready = 1
+            """, [(UUID(id).bytes,) for id in departed])
+PY
 }
 
 backup_upgrade_paths() {
@@ -251,25 +285,27 @@ restore_upgrade_backup() {
 }
 
 rollback_live_upgrade() {
-    upgrade_journal "rollback requested" || :
-    local own_handoff=0 state='' require_ack=0 boot
+    local own_handoff=0 state='' boot status
+    if with_handoff_lock begin_rollback_locked; then
+        upgrade_journal "rollback requested" || :
+    else
+        status=$?
+        if (( status == 2 )); then return 0; fi
+        return "$status"
+    fi
     boot="$(current_boot_id)" || return 1
     if [[ -n "$live_upgrade_operation_id" && -f "$handoff" ]] &&
        jq -e --arg op "$live_upgrade_operation_id" '.operation_id == $op' "$handoff" >/dev/null; then
         own_handoff=1
     fi
-    if (( live_upgrade_swap_started )); then
-        with_handoff_lock create_upgrade_gate_locked || return 1
+    if (( own_handoff || live_upgrade_swap_started )); then
         systemctl stop paperplanes-server.service || return 1
         systemctl stop paperplanes-node.socket paperplanes-node.service || return 1
         acquire_node_lock || return 1
-        restore_upgrade_backup || return 1
-    fi
-    if (( own_handoff || live_upgrade_swap_started )); then
+        if (( live_upgrade_swap_started )); then restore_upgrade_backup || return 1; fi
         if [[ "$live_upgrade_boot_id" == "$boot" ]]; then
             [[ -n "$live_upgrade_survivors" ]] || return 1
             state=rollback_pending
-            require_ack=$live_upgrade_swap_started
         else
             # A reboot ended every prior VM. Only the restored binary and
             # database may now perform cold startup, with API traffic fenced.
@@ -281,13 +317,14 @@ rollback_live_upgrade() {
     fi
     release_node_lock || return 1
     systemctl start --no-block paperplanes-node.socket paperplanes-node.service paperplanes-server.service || return 1
-    health_ok || return 1
     if [[ "$state" == rollback_pending ]]; then
-        verify_release_state rollback_pending "$require_ack" || return 1
+        health_ok rollback_pending || return 1
         with_handoff_lock write_handoff_locked rolled_back rollback_pending || return 1
         state=rolled_back
+    else
+        health_ok || return 1
     fi
-    with_handoff_lock release_upgrade_gate_locked "$state" "$require_ack" || return 1
+    with_handoff_lock release_upgrade_gate_locked "$state" || return 1
     upgrade_journal "rollback verified" || :
 }
 
@@ -302,12 +339,24 @@ read_recovery_handoff_locked() {
     done
 }
 
+begin_rollback_locked() {
+    local record phase
+    record="$(read_recovery_handoff_locked)" || return 1
+    if [[ -n "$record" && ! -e "$upgrade_gate" && ! -L "$upgrade_gate" ]]; then
+        phase="$(jq -er .state <<<"$record")" || return 1
+        case "$phase" in
+            committed|rolled_back|cold_rollback) return 2 ;;
+        esac
+    fi
+    if (( live_upgrade_swap_started )); then create_upgrade_gate_locked || return 1; fi
+}
+
 recover_interrupted_upgrade() {
     if [[ ! -d "$upgrade_backup" && ! -e "$upgrade_gate" ]]; then
         echo "No interrupted live upgrade to recover."
         return 0
     fi
-    local record="$upgrade_backup/transaction.json" saved_handoff phase boot recovery_work
+    local record="$upgrade_backup/transaction.json" saved_handoff boot recovery_work
     if [[ ! -f "$record" ]]; then
         if [[ ! -e "$upgrade_gate" && ! -e "$upgrade_backup/swap-ready" && ! -e "$upgrade_backup/paths" ]]; then
             # The transaction intent is written before the first service stop.
@@ -322,13 +371,6 @@ recover_interrupted_upgrade() {
     boot="$(current_boot_id)"
     saved_handoff="$(with_handoff_lock read_recovery_handoff_locked)"
     if [[ -n "$saved_handoff" ]]; then
-        phase="$(jq -er .state <<<"$saved_handoff")"
-        if [[ ! -e "$upgrade_gate" && ( "$phase" == committed || "$phase" == rolled_back || "$phase" == cold_rollback ) ]]; then
-            # The installer finished releasing traffic. Never restore an
-            # older database over work admitted after completion.
-            rm -rf -- "$upgrade_backup"
-            return 0
-        fi
         if [[ "$live_upgrade_boot_id" == "$boot" ]]; then
             live_upgrade_survivors="$(jq -cer '[.survivors[] | {key: .sandbox_id, value: .instance_id}] | from_entries' <<<"$saved_handoff")"
         fi
@@ -375,6 +417,8 @@ finish_install() {
 
 prepare_live_upgrade_swap() {
     verify_standalone_service
+    live_upgrade_survivors="$(node_survivors)"
+    check_upgrade_catalog
     mkdir -m 0700 -- "$upgrade_backup"
     upgrade_backup_created=1
     live_upgrade_operation_id="$(cat /proc/sys/kernel/random/uuid)"
@@ -387,9 +431,9 @@ prepare_live_upgrade_swap() {
     live_upgrade_recovery=1
     systemctl stop paperplanes-server.service
     live_upgrade_survivors="$(node_survivors)"
-    with_handoff_lock publish_upgrade_gate pending
-    verify_live_compat "$live_upgrade_survivors"
     snapshot_database
+    verify_live_compat "$live_upgrade_survivors"
+    with_handoff_lock publish_upgrade_gate pending
     backup_upgrade_paths
     upgrade_journal "quiesced upgrade $live_upgrade_operation_id"
     systemctl stop paperplanes-node.socket paperplanes-node.service
@@ -400,7 +444,7 @@ prepare_live_upgrade_swap() {
 }
 
 commit_live_upgrade() {
-    if ! health_ok || ! verify_reattach pending; then
+    if ! health_ok pending; then
         echo "Could not verify candidate health and reattachment." >&2
         return 1
     fi
@@ -412,8 +456,12 @@ commit_live_upgrade() {
     # Do not make a committed handoff durable ahead of its filesystem writes.
     sync_live_upgrade_paths
     with_handoff_lock write_handoff_locked committed pending
-    health_ok
-    with_handoff_lock release_upgrade_gate_locked committed 1
+    health_ok committed
+    trap '' INT TERM HUP
     live_upgrade_recovery=0
+    if ! with_handoff_lock release_upgrade_gate_locked committed; then
+        live_upgrade_recovery=1
+        return 1
+    fi
     upgrade_journal "live upgrade committed" || :
 }

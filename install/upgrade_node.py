@@ -51,9 +51,9 @@ def uuid(value: str) -> str:
     return value
 
 
-def survivors(inventory: dict, diagnostics: dict) -> dict[str, str]:
+def survivors(inventory: dict, diagnostics: dict, *, allow_empty: bool = False) -> dict[str, str]:
     machines = inventory["machines"]
-    if not isinstance(machines, list) or not machines:
+    if not isinstance(machines, list) or (not allow_empty and not machines):
         raise ValueError("live upgrade requires a nonempty node inventory")
     expected = {uuid(id) for id in machines}
     if len(expected) != len(machines) or inventory["untracked_jails"] != []:
@@ -80,12 +80,13 @@ def survivors(inventory: dict, diagnostics: dict) -> dict[str, str]:
 
 
 def main(argv: list[str]) -> int:
-    if len(argv) != 2:
-        raise SystemExit("Usage: upgrade_node.py NODE_TOKEN_FILE")
+    if len(argv) not in (2, 3) or (len(argv) == 3 and argv[2] != "--allow-empty"):
+        raise SystemExit("Usage: upgrade_node.py NODE_TOKEN_FILE [--allow-empty]")
     token_file = Path(argv[1])
     try:
         print(json.dumps(survivors(node_call("inventory", token_file),
-                                   node_call("diagnostics", token_file)), sort_keys=True))
+                                   node_call("diagnostics", token_file),
+                                   allow_empty=len(argv) == 3), sort_keys=True))
     except (OSError, ValueError, TypeError, KeyError, http.client.HTTPException) as error:
         print(f"Could not verify live node inventory: {error}", file=sys.stderr)
         return 1

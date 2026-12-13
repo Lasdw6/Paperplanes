@@ -102,6 +102,7 @@ impl HostNetwork {
     pub(super) fn verify_survivor_networks(
         &self,
         networks: &[&Network],
+        departed: &[Network],
         reclaim: bool,
     ) -> io::Result<OrphanNetworks> {
         let table = output(
@@ -139,12 +140,37 @@ impl HostNetwork {
             network.ns(self, &["nft", "list", "table", "inet", "paperplanes"])?;
         }
         orphan_devices.extend(devices.difference(&protected_devices).cloned());
-        if !reclaim && (!orphan_devices.is_empty() || !orphan_namespaces.is_empty()) {
+        let departed_devices: BTreeSet<_> =
+            departed.iter().map(|network| &network.host_dev).collect();
+        let departed_namespaces: BTreeSet<_> =
+            departed.iter().map(|network| &network.namespace).collect();
+        if networks.iter().any(|live| {
+            departed_devices.contains(&live.host_dev)
+                || departed_namespaces.contains(&live.namespace)
+        }) {
+            return Err(io::Error::other(
+                "departed network overlaps a live survivor",
+            ));
+        }
+        if !reclaim
+            && (orphan_devices
+                .iter()
+                .any(|device| !departed_devices.contains(device))
+                || orphan_namespaces
+                    .iter()
+                    .any(|ns| !departed_namespaces.contains(ns)))
+        {
             return Err(io::Error::other(
                 "live-upgrade network inventory does not match the host",
             ));
         }
         let mut slots = BTreeSet::new();
+        for network in departed {
+            let slot = device_slot(&network.host_dev)?;
+            if !protected_slots.contains(&slot) {
+                slots.insert(slot);
+            }
+        }
         for device in &orphan_devices {
             let slot = device_slot(device)?;
             if protected_slots.contains(&slot) {

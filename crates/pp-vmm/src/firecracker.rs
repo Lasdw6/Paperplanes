@@ -331,48 +331,20 @@ impl Firecracker {
         let host_network = Arc::new(HostNetwork::lock()?);
         let upgrade_fence = database_dir.join(".paperplanes-upgrade");
         let cgroups = host::cgroup_root();
-        let (fenced, mut handoff) = UpgradeHandoff::for_startup(&state, boot_id, &upgrade_fence)?;
-        if let Some(upgrade) = &mut handoff
-            && !upgrade.requires_all(fenced)
-        {
-            upgrade.survivors =
-                live_committed_cohort(std::mem::take(&mut upgrade.survivors), &cgroups)?;
-            if upgrade.survivors.is_empty() {
-                // A terminal handoff cannot authorize cold cleanup if any
-                // populated cgroup falls outside its retired cohort.
-                upgrade_orphan_cgroups(&cgroups, &HashSet::new(), false)?;
-                handoff = None;
-            }
-        }
+        let handoff = UpgradeHandoff::for_startup(&state, boot_id, &upgrade_fence)?;
         let recovery_started = Instant::now();
         let network_pool = NetworkPool::new(Arc::clone(&host_network), MAX_SLOTS, UID_BASE);
         let (survivors, retained_disk_mib) = if let Some(handoff) = &handoff {
-            let survivors = surviving_instances(&instances, &cgroups, &handoff.survivors)?;
-            let physical = handoff
-                .survivors
-                .iter()
-                .map(|entry| entry.instance_id)
-                .collect();
-            let reclaim = handoff.can_reclaim_orphans();
-            let orphan_groups = upgrade_orphan_cgroups(&cgroups, &physical, reclaim)?;
-            let networks: Vec<_> = survivors
-                .iter()
-                .map(|(_, record, _)| &record.network)
-                .collect();
-            let orphan_jails = if reclaim {
-                upgrade_orphan_jails(&instances, &physical)?
-            } else {
-                Vec::new()
-            };
-            let orphan_networks = host_network.verify_survivor_networks(&networks, reclaim)?;
-            cleanup_parallel(&orphan_groups, |id| host::remove_cgroup(*id))?;
-            orphan_networks.remove(&host_network)?;
-            cleanup_parallel(&orphan_jails, |(id, path)| remove_jail(path, *id, None))?;
+            let survivors = reattach_upgrade_cohort(
+                &host_network,
+                &instances,
+                &cgroups,
+                &handoff.survivors,
+                handoff.can_reclaim_orphans(),
+            )?;
             for (_, record, _) in &survivors {
                 network_pool.reserve_survivor(record.slot);
             }
-            // An upgrade is read-only with respect to guest-owned resources.
-            // The inventory and the kernel must agree before serving anything.
             (survivors, retained::disk_usage(&retained_dir)?)
         } else {
             let retained_disk_mib = reconcile(
@@ -423,9 +395,10 @@ impl Firecracker {
             _lock: lock,
         };
         if let Some(handoff) = handoff {
+            let attached = survivors.iter().map(|(id, _, _)| *id).collect();
             vmm.load_reattached(survivors)
                 .map_err(|error| io::Error::other(error.to_string()))?;
-            handoff.acknowledge(&state)?;
+            handoff.acknowledge(&state, attached)?;
         }
         tracing::info!(
             target: "pp_startup",
@@ -2804,15 +2777,9 @@ fn cgroup_populated(path: &Path) -> io::Result<bool> {
     }
 }
 
-fn live_committed_cohort(cohort: Vec<Survivor>, cgroups: &Path) -> io::Result<Vec<Survivor>> {
-    let mut live = Vec::new();
-    for entry in cohort {
-        let path = cgroups.join(entry.instance_id.to_string());
-        if path.try_exists()? && cgroup_populated(&path)? {
-            live.push(entry);
-        }
-    }
-    Ok(live)
+fn survivor_populated(cgroups: &Path, id: Uuid) -> io::Result<bool> {
+    let path = cgroups.join(id.to_string());
+    Ok(path.try_exists()? && cgroup_populated(&path)?)
 }
 
 fn upgrade_orphan_cgroups(
@@ -2870,26 +2837,92 @@ fn adopted_disk_mib(record: &MachineRecord) -> io::Result<u64> {
     Ok(disk_budget)
 }
 
+fn reattach_upgrade_cohort(
+    host_network: &HostNetwork,
+    instances: &Path,
+    cgroups: &Path,
+    expected: &[Survivor],
+    reclaim: bool,
+) -> io::Result<AttachedInstances> {
+    let (survivors, departed) = surviving_instances(instances, cgroups, expected)?;
+    let physical = expected.iter().map(|entry| entry.instance_id).collect();
+    let orphan_groups = upgrade_orphan_cgroups(cgroups, &physical, reclaim)?;
+    let networks: Vec<_> = survivors
+        .iter()
+        .map(|(_, record, _)| &record.network)
+        .collect();
+    let orphan_jails = if reclaim {
+        upgrade_orphan_jails(instances, &physical)?
+    } else {
+        Vec::new()
+    };
+    let mut departed_networks = Vec::new();
+    for id in &departed {
+        let jail = instances.join(id.to_string());
+        match read_json::<MachineRecord>(&jail.join("vm.json")) {
+            Ok(record) => {
+                validate_machine_record(&jail, *id, &record)?;
+                if jail.join("retain.json").try_exists()? {
+                    return Err(io::Error::other("cannot reclaim a retained survivor"));
+                }
+                departed_networks.push(record.network);
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+    let orphan_networks =
+        host_network.verify_survivor_networks(&networks, &departed_networks, reclaim)?;
+    cleanup_parallel(&departed, |id| {
+        // An empty cgroup can be removed without sending cgroup.kill.
+        match fs::remove_dir(cgroups.join(id.to_string())) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            result => result,
+        }
+    })?;
+    cleanup_parallel(&orphan_groups, |id| host::remove_cgroup(*id))?;
+    orphan_networks.remove(host_network)?;
+    cleanup_parallel(&departed, |id| {
+        remove_jail(&instances.join(id.to_string()), *id, None)
+    })?;
+    cleanup_parallel(&orphan_jails, |(id, path)| remove_jail(path, *id, None))?;
+    Ok(survivors)
+}
+
+type AttachedInstances = Vec<(Uuid, MachineRecord, FirecrackerPeer)>;
+
 fn surviving_instances(
     instances: &Path,
     cgroups: &Path,
     expected: &[Survivor],
-) -> io::Result<Vec<(Uuid, MachineRecord, FirecrackerPeer)>> {
+) -> io::Result<(AttachedInstances, Vec<Uuid>)> {
     let mut slots = HashSet::new();
     let mut survivors = Vec::with_capacity(expected.len());
+    let mut departed = Vec::new();
     for entry in expected {
+        if !survivor_populated(cgroups, entry.instance_id)? {
+            departed.push(entry.instance_id);
+            continue;
+        }
         let dir = instances.join(entry.instance_id.to_string());
         let record = read_json::<MachineRecord>(&dir.join("vm.json"))?;
         validate_machine_record(&dir, entry.instance_id, &record)?;
+        let peer = match probe_survivor(&record, cgroups) {
+            Ok(peer) => peer,
+            Err(_) if !survivor_populated(cgroups, entry.instance_id)? => {
+                departed.push(entry.instance_id);
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
         if !slots.insert(record.slot) || dir.join("retain.json").try_exists()? {
             return Err(io::Error::other(
                 "duplicate survivor slot or unsupported retained VM",
             ));
         }
-        let peer = probe_survivor(&record, cgroups)?;
         survivors.push((entry.sandbox_id, record, peer));
     }
-    Ok(survivors)
+    Ok((survivors, departed))
 }
 
 fn vm_entries(directory: &Path) -> io::Result<Vec<(Uuid, PathBuf)>> {
