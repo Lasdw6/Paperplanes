@@ -282,16 +282,13 @@ function verifiedRoundTrip(event, events, { eligibleFrom = -Infinity, until = In
   if (event.outcome !== 'ok' || event.phase === 'probe-cleanup') return false;
   const id = event.id;
   if (!id) return false;
-  const probeAt = event.started_ms ?? event.time_ms;
-  const probeComplete = event.time_ms ?? probeAt;
-  if (probeAt < eligibleFrom || probeComplete > until) return false;
-  const created = events.findLast((row) => row.operation === 'create' && row.id === id &&
-    row.role === recoveryProbeRole && row.outcome === 'ok' && row.started_ms >= eligibleFrom &&
-    row.started_ms <= until && row.started_ms <= probeComplete);
-  if (!created) return false;
-  return events.some((row) => row.operation === 'exec' && row.id === id && row.phase === 'fsync-marker' &&
-    row.outcome === 'ok' && row.started_ms >= created.started_ms && row.started_ms <= probeComplete &&
-    row.started_ms >= eligibleFrom);
+  const { started_ms: probeAt, time_ms: probeComplete } = event;
+  if (!(probeAt >= eligibleFrom && probeComplete <= until)) return false;
+  return events.some((exec) => exec.operation === 'exec' && exec.id === id && exec.phase === 'fsync-marker' &&
+    exec.outcome === 'ok' && exec.started_ms <= exec.time_ms && exec.time_ms <= probeComplete &&
+    events.some((create) => create.operation === 'create' && create.id === id &&
+      create.role === recoveryProbeRole && create.outcome === 'ok' && create.started_ms >= probeAt &&
+      create.started_ms <= create.time_ms && create.time_ms <= exec.started_ms));
 }
 
 export function recoveryAfter(events, origin, { eligibleFrom = origin, until = Infinity, budgetObserved = true } = {}) {

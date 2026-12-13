@@ -134,7 +134,7 @@ for (const scenario of ['backdated', 'sample-race']) {
   });
 }
 
-async function runProbeScenario(t, name, admissionLimit, probeInterruption) {
+async function runFaultScenario(t, name, admissionLimit, { probeInterruption, retirement, replayRetiredProbe } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'paperplanes-probes-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const out = join(dir, 'soak');
@@ -147,9 +147,15 @@ async function runProbeScenario(t, name, admissionLimit, probeInterruption) {
   } };
   writeFileSync(density, JSON.stringify({ tier: 'agent', completed_at: true, knee: { last_pass: 1 }, host: metadata }));
   const plan = join(dir, 'plan.json');
-  writeFileSync(plan, JSON.stringify([{ name, at: 15, hold: 8 }]));
+  writeFileSync(plan, JSON.stringify(name ? [{ name, at: 15, hold: 8 }] : []));
+  const eventsFile = join(out, 'events.jsonl');
+  const hostFile = join(out, 'host.jsonl');
+  const staleRows = new Map();
   const saveLive = () => {
-    writeFileSync(liveFile + '.tmp', JSON.stringify(Object.fromEntries(live)));
+    const active = Object.fromEntries([...live, ...staleRows]);
+    const ids = [...live.values()].filter((vm) =>
+      !(retirement === 'unobserved' && vm.labels['bench.reliability.role'] === 'ci')).map((vm) => vm.id);
+    writeFileSync(liveFile + '.tmp', JSON.stringify({ active, ids }));
     renameSync(liveFile + '.tmp', liveFile);
   };
   const live = new Map();
@@ -160,7 +166,7 @@ const [, , , , , , action, name, , hold] = process.argv;
 if (action === 'metadata') console.log(${JSON.stringify(JSON.stringify(metadata))});
 else if (action === 'fault') {
   const active_from_ms = Date.now() + 100;
-  const active_to_ms = active_from_ms + Number(hold) * 1000;
+  const active_to_ms = active_from_ms + (name === 'kill-node' ? 0 : Number(hold) * 1000);
   const evidence = { active_from_ms, active_to_ms, nearly_full: name === 'near-full-sandboxes',
     control_plane_disconnected: true, control_plane_reconnected: true };
   const file = ${JSON.stringify(windowFile)};
@@ -168,8 +174,7 @@ else if (action === 'fault') {
   fs.renameSync(file + '.tmp', file);
   setTimeout(() => console.log(JSON.stringify(evidence)), Math.max(0, active_to_ms - Date.now()));
 } else {
-  const active = JSON.parse(fs.readFileSync(${JSON.stringify(liveFile)}, 'utf8'));
-  const ids = Object.keys(active);
+  const { active, ids } = JSON.parse(fs.readFileSync(${JSON.stringify(liveFile)}, 'utf8'));
   console.log(JSON.stringify({ boot_id: 'fake-boot', unix_ms: Date.now(), diagnostic_monotonic_ms: Date.now(),
     services: { 'paperplanes-server': null }, jails: {}, cgroups: Object.fromEntries(ids.map(id => [id, [{}]])),
     mounts: [], netns: [], host_veths: [], sandbox_fs: { available_bytes: 100 },
@@ -180,6 +185,15 @@ else if (action === 'fault') {
 `, { mode: 0o755 });
 
   let probePeak = 0;
+  let retiredProbe;
+  let replayed = false;
+  let workloadId;
+  let workloadDeletes = 0;
+  let inventoryAt;
+  let inventoryReturnedAt;
+  // The inventory request releases the seed failure and stays pending through host retirement.
+  const inventoryStarted = Promise.withResolvers();
+  const isRetired = (e) => e.operation === 'survival' && e.outcome === 'retired' && e.id === workloadId;
   const committedCreates = new Map();
   const isProbe = (vm) => vm.labels['bench.reliability.role'] === 'recovery-probe';
   const interruptedCreates = new Set();
@@ -205,13 +219,28 @@ else if (action === 'fault') {
     const body = [];
     for await (const chunk of request) body.push(chunk);
     if (request.method === 'DELETE') {
+      if (id === workloadId && ++workloadDeletes === 1) {
+        if (retirement === 'fleet-loss') staleRows.set(id, live.get(id));
+        live.delete(id);
+        saveLive();
+        return reply(500, { error: { code: 'runtime_error' } });
+      }
+      if (id === workloadId && retirement === 'last-live') await waitForLog(eventsFile, isRetired);
+      if (id === workloadId && retirement === 'fleet-loss') return reply(500, { error: { code: 'runtime_error' } });
       if (interruptProbe(live.get(id), 'delete')) return request.socket.destroy();
+      if (replayRetiredProbe && !retiredProbe && live.has(id) && isProbe(live.get(id))) retiredProbe = live.get(id);
       const existed = live.delete(id);
       saveLive();
       return reply(existed ? 204 : 404);
     }
     const vm = live.get(id);
     if (request.method === 'GET') {
+      if (!id && retirement === 'fleet-loss' && workloadId && inventoryAt === undefined) {
+        inventoryAt = Date.now();
+        inventoryStarted.resolve();
+        await waitForLog(eventsFile, isRetired);
+        inventoryReturnedAt = Date.now();
+      }
       return id ? response.end(vm.bytes) : reply(200, { items: [...live.values()] });
     }
     if (request.method === 'PUT') {
@@ -220,6 +249,15 @@ else if (action === 'fault') {
     }
     const data = JSON.parse(Buffer.concat(body));
     if (command === 'exec') {
+      if (!vm) return reply(404);
+      if (id === workloadId) {
+        if (retirement === 'fleet-loss') await inventoryStarted.promise;
+        if (retirement === 'last-live') {
+          const create = readRows(eventsFile).find((e) => e.operation === 'create' && e.id === id);
+          await waitForLog(hostFile, (sample) => sample.elapsed_ms > create.elapsed_ms + create.duration_ms && sample.cgroups[id]);
+        }
+        return reply(500, { error: { code: 'runtime_error' } });
+      }
       const argv = data.argv;
       if (argv[3] === 'reliability') vm.marker = createHash('sha256').update(argv[4]).digest('hex') + '  ' + argv[5];
       if (isProbe(vm)) await sleep(75);
@@ -231,6 +269,14 @@ else if (action === 'fault') {
       return reply(201, { ...replay, labels: data.labels });
     }
     const next = { id: randomUUID(), state: 'running', labels: data.labels, created_at_ms: Date.now(), ready: true };
+    if (retirement && !isProbe(next) && data.labels['bench.reliability.role'] !== 'pairing') {
+      if (workloadId) return reply(409, { error: { code: 'capacity_exceeded', details: { scope: 'host' } } });
+      workloadId = next.id;
+    }
+    if (isProbe(next) && retiredProbe && !replayed) {
+      replayed = true;
+      return reply(201, retiredProbe);
+    }
     if (interruptProbe(next, 'create')) {
       committedCreates.set(idempotencyKey, next);
       live.set(next.id, next);
@@ -264,8 +310,10 @@ else if (action === 'fault') {
   run.stdout.resume();
   const closed = once(run, 'close');
   const reportFile = join(out, 'report.json');
-  const until = Date.now() + (probeInterruption === 'create-delete' ? 90_000 : 65_000);
-  while (run.exitCode === null && Date.now() < until && !JSON.parse(readOptional(reportFile) ?? '{}').faults?.length) {
+  const until = Date.now() + (probeInterruption === 'create-delete' || retirement === 'fleet-loss' ? 90_000 : 65_000);
+  const finished = name ? () => JSON.parse(readOptional(reportFile) ?? '{}').faults?.length
+    : () => readRows(eventsFile).some((e) => e.operation === 'delete' && e.id === workloadId && e.status === 404);
+  while (run.exitCode === null && Date.now() < until && !finished()) {
     await sleep(100);
   }
   run.kill('SIGTERM');
@@ -273,9 +321,10 @@ else if (action === 'fault') {
   assert.equal(code, 0, stderr);
   assert.equal(live.size, 0);
   const report = JSON.parse(readFileSync(reportFile, 'utf8'));
-  const events = readFileSync(join(out, 'events.jsonl'), 'utf8').trimEnd().split('\n').map(JSON.parse);
+  const events = readRows(eventsFile);
   const summary = readFileSync(join(out, 'summary.md'), 'utf8');
-  return { report, events, summary, probePeak };
+  return { report, events, summary, probePeak, retiredProbe, workloadId, inventoryAt, inventoryReturnedAt,
+    samples: readRows(hostFile) };
 }
 
 function readOptional(file) {
@@ -286,6 +335,18 @@ function readOptional(file) {
   }
 }
 
+function readRows(file) {
+  return (readOptional(file) ?? '').split('\n').slice(0, -1).map(JSON.parse);
+}
+
+async function waitForLog(file, predicate) {
+  const deadline = Date.now() + 20_000;
+  while (!readRows(file).some(predicate)) {
+    assert.ok(Date.now() < deadline, 'Timed out waiting for a fixture log entry in ' + file);
+    await sleep(25);
+  }
+}
+
 test('fault probes exercise a single occupied workload lane, Pilot and storage admission',
   { ...fixtureOptions, concurrency: 5, timeout: 120_000 }, async (t) => {
     await Promise.all([
@@ -293,7 +354,7 @@ test('fault probes exercise a single occupied workload lane, Pilot and storage a
       ['kill-server', 2, 'create'], ['kill-server', 2, 'delete'],
     ].map(([name, admissionLimit, probeInterruption]) => t.test(
       `${name} with admission limit ${admissionLimit}${probeInterruption ? ' and failed probe ' + probeInterruption : ''}`, async (t) => {
-      const { report, events, summary, probePeak } = await runProbeScenario(t, name, admissionLimit, probeInterruption);
+      const { report, events, summary, probePeak } = await runFaultScenario(t, name, admissionLimit, { probeInterruption });
       const [fault] = report.faults;
       assert.equal(report.error, undefined);
       assert.equal(report.cleanup_error, undefined);
@@ -369,18 +430,62 @@ test('fault probes exercise a single occupied workload lane, Pilot and storage a
     })));
   });
 
+test('fleet-loss audit detects a stale row for a sandbox that starts retiring during inventory',
+  { ...fixtureOptions, timeout: 120_000 }, async (t) => {
+  const { report, events, samples, workloadId, inventoryAt, inventoryReturnedAt } =
+    await runFaultScenario(t, 'kill-node', 1, { retirement: 'fleet-loss' });
+  const [fault] = report.faults;
+  const deleted = events.find((e) => e.operation === 'delete' && e.id === workloadId);
+  const retired = events.find((e) => e.operation === 'survival' && e.id === workloadId && e.outcome === 'retired');
+  assert.ok(inventoryAt <= deleted.started_ms && deleted.started_ms < inventoryReturnedAt);
+  assert.ok(retired.time_ms <= inventoryReturnedAt);
+  assert.ok(!fault.before.includes(workloadId));
+  assert.ok(!fault.pendingRetirementAtStart.includes(workloadId));
+  assert.equal(samples.at(-1).cgroups[workloadId], undefined);
+  assert.ok(samples.at(-1).sqlite.active[workloadId]);
+  assert.deepEqual(fault.leaks, ['SQLite active ' + workloadId]);
+  assert.equal(fault.checks.find((c) => c.name === 'no fault resource leaks').passed, false);
+});
+
+for (const retirement of ['last-live', 'unobserved']) {
+  test('a retirement DELETE 404 ends exposure at ' + (retirement === 'last-live' ? 'the last live sample' : 'creation acknowledgement'),
+    fixtureOptions, async (t) => {
+    const { report, events, samples, workloadId } = await runFaultScenario(t, undefined, 1, { retirement });
+    const related = events.filter((e) => e.id === workloadId);
+    const created = related.find((e) => e.operation === 'create' && e.outcome === 'ok');
+    assert.ok(created);
+    assert.deepEqual(related.filter((e) => e.operation === 'delete').map((e) => e.status), [500, 404]);
+    const lastLive = samples.findLast((sample) => sample.elapsed_ms !== null && sample.cgroups[workloadId]);
+    const sandboxMs = report.slis.all.survival.sandbox_hours * 3_600_000;
+    if (retirement === 'last-live') {
+      assert.ok(lastLive);
+      assert.ok(related.some((e) => e.operation === 'survival' && e.outcome === 'retired'));
+      const expectedMs = lastLive.elapsed_ms - (created.elapsed_ms + created.duration_ms);
+      assert.ok(Math.abs(sandboxMs - expectedMs) < 100, JSON.stringify({ sandboxMs, expectedMs }));
+    } else {
+      assert.equal(lastLive, undefined);
+      assert.equal(sandboxMs, 0);
+    }
+  });
+}
+
 test('already-acknowledged probe ids are ignored when the API replays a retired create',
   { ...fixtureOptions, timeout: 120_000 }, async (t) => {
-  const { events } = await runProbeScenario(t, 'kill-server', 2, 'create');
-  const reconciled = events.find((e) => e.operation === 'create' && e.phase === 'probe-reconcile' && e.outcome === 'ok');
-  assert.ok(reconciled);
-  assert.equal(events.filter((e) => e.operation === 'recovery-probe' && e.outcome === 'ok' &&
-    e.id === reconciled.id && e.phase !== 'probe-cleanup').length, 0);
+  const { events, retiredProbe } = await runFaultScenario(t, 'kill-server', 2, { replayRetiredProbe: true });
+  assert.ok(retiredProbe);
+  const related = events.filter((e) => e.id === retiredProbe.id);
+  const creates = related.filter((e) => e.operation === 'create');
+  assert.equal(creates.length, 2);
+  assert.ok(creates.every((e) => e.outcome === 'ok'));
+  assert.notEqual(creates[0].key, creates[1].key);
+  assert.deepEqual(related.filter((e) => e.operation === 'exec').map((e) => e.outcome), ['ok']);
+  assert.deepEqual(related.filter((e) => e.operation === 'delete').map((e) => e.status), [204]);
+  assert.ok(related.findIndex((e) => e.status === 204) < related.indexOf(creates[1]));
 });
 
 test('recovery probes tolerate a replayed create followed by a delayed delete',
   { ...fixtureOptions, timeout: 120_000 }, async (t) => {
-  const { report, events } = await runProbeScenario(t, 'kill-server', 2, 'create-delete');
+  const { report, events } = await runFaultScenario(t, 'kill-server', 2, { probeInterruption: 'create-delete' });
   const [fault] = report.faults;
   assert.equal(fault.status, 'pass');
   const reconciled = events.find((e) => e.operation === 'create' && e.phase === 'probe-reconcile' && e.outcome === 'ok');

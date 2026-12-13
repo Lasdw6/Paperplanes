@@ -401,11 +401,8 @@ async function destroy(vm) {
   const ok = [204, 404].includes(response.status);
   vm.deleting = false;
   if (ok) {
-    if (response.status === 404) {
-      const lastLive = vm.lastLiveAt ?? at;
-      const firstAbsent = vm.missing?.at;
-      vm.end ??= firstAbsent === undefined ? lastLive : Math.min(Math.max(lastLive, firstAbsent), at);
-    } else vm.end ??= at;
+    if (response.status === 404) vm.end = vm.lastLiveAt ?? vm.born;
+    else vm.end ??= at;
     live.delete(vm.id);
   }
   record({ operation: 'delete', id: vm.id, role: vm.role, fault, started_ms,
@@ -697,6 +694,8 @@ async function faultRun(scheduled) {
   }
   const start = Date.now();
   const before = new Set(candidate.map((vm) => vm.id));
+  const fleetAtStart = spec.losesFleet ? [...live.keys()] : [];
+  const historyAtStart = history.length;
   const beforeHost = lastHost;
   const oldBoot = beforeHost?.boot_id;
   const fault = { ...scheduled, start, elapsed_start_ms: performance.now() - started, before, oldBoot,
@@ -715,6 +714,10 @@ async function faultRun(scheduled) {
     if (fleet.some((vm) => vm.labels?.[runLabel] !== runId || Object.hasOwn(vm.labels, 'ppr.ignore'))) {
       throw new Error('Fault injection requires a dedicated fleet containing only this run');
     }
+    // Churn and host sampling can move sandboxes out of live while inventory is pending.
+    const fleetBeforeInjection = spec.losesFleet ? [
+      ...fleetAtStart, ...history.slice(historyAtStart).map((vm) => vm.id), ...fleet.map((vm) => vm.id),
+    ] : [];
     if (name === 'kill-vmm' && !victims.length) {
       throw new Error('VMM loss requires a seeded victim and a separate agent or parked sentinel');
     }
@@ -886,7 +889,7 @@ async function faultRun(scheduled) {
           e.id === vm.id && e.phase === 'heartbeat' && e.outcome === 'ok' && e.started_ms >= recoveryOrigin)),
       sentinels.map((vm) => vm.id));
     }
-    const retired = spec.losesFleet ? [...before] : name === 'kill-vmm' ? [injected.victim] : [];
+    const retired = spec.losesFleet ? fleetBeforeInjection : name === 'kill-vmm' ? [injected.victim] : [];
     const pendingRetirement = [...new Set([...fault.pendingRetirementAtStart,
       ...[...live.values()].filter((vm) => retiringSandbox(vm)).map((vm) => vm.id)])];
     const owned = { runId, known, minUnacknowledgedAgeMs: reconciliationGraceMs };
