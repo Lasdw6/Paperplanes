@@ -47,10 +47,13 @@ after applying it and record the effective kernel command line and memory.
 The preflight observation window is separate from the soak fault matrix's
 recovery thresholds.
 
-For a device-mapper state fixture, run `crash-host` from the external runner
-and let the crash hook release its offline-disk guard. Verify that the same
-UUID returns writable and fresh create and exec round trips finish within 180
-seconds of observing the new boot ID over SSH. Record platform return and
+For a device-mapper state fixture, create the linear mapping at a nonzero
+offset on a fresh backing device and format the mapper. Verify that the
+filesystem's `/dev/disk/by-uuid` link resolves to the mapper after reboot.
+Run `crash-host` from the external runner and let the crash hook release its
+offline-disk guard. Verify that the same UUID returns writable and fresh
+create and exec round trips finish within 180 seconds of observing the new
+boot ID over SSH. Record platform return and
 end-to-end recovery separately. Run the [dedicated SQLite I/O fault test](../../bench/reliability/README.md#fault-matrix)
 and record mapper restoration, the writable mount, fresh writes within 60
 seconds of mapper restoration, and `PRAGMA quick_check`. During measurement,

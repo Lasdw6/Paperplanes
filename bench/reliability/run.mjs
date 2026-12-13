@@ -9,7 +9,7 @@ import { isDeepStrictEqual, parseArgs, promisify } from 'node:util';
 import { PaperplanesHttpClient } from '../../clients/node/index.js';
 import { workloads } from '../density/workloads.mjs';
 import { platformReturnTimeoutMs, readHostState, rebootInterruption, rebootTiming } from './interruptions.mjs';
-import { attemptFault, checkCredits, createOutcome, execOutcome, exposure, freshContinuity, leftovers, offlineSli, recoveryAfter, recoveryProbeRole, releaseGate, scenarios, simultaneousRoleExposure, SoakCounters, storageAdmissions, summarizeProbes, untrackedResources } from './results.mjs';
+import { attemptFault, checkCredits, createOutcome, execOutcome, exposure, freshContinuity, killVmmTargets, leftovers, offlineSli, recoveryAfter, recoveryProbeRole, releaseGate, scenarios, simultaneousRoleExposure, SoakCounters, storageAdmissions, summarizeProbes, untrackedResources } from './results.mjs';
 
 const { values: options } = parseArgs({ options: {
   density: { type: 'string' }, fraction: { type: 'string', default: '0.8' },
@@ -505,21 +505,29 @@ async function lane(roles, duration, index) {
 }
 
 async function recoveryProbe() {
-  if (retiringProbe) {
-    if (await destroy(retiringProbe)) retiringProbe = undefined;
-    return;
-  }
   const at = performance.now();
   const started_ms = Date.now();
+  if (retiringProbe) {
+    if (await destroy(retiringProbe)) {
+      retiringProbe = undefined;
+    } else {
+      record({ operation: 'recovery-probe', role: recoveryProbeRole, id: retiringProbe.id, started_ms,
+        phase: 'probe-cleanup', outcome: 'failed', duration_ms: performance.now() - at }, at);
+    }
+    return;
+  }
   const retry = pendingProbeKey !== undefined;
   const key = pendingProbeKey ?? randomUUID();
   const { vm, outcome, ambiguous } = await create(recoveryProbeRole, key, retry);
   // Resolve a potentially committed create with its original key before using the slot again.
   pendingProbeKey = ambiguous ? key : undefined;
   if (vm) retiringProbe = vm;
-  if (!retry) {
+  // Failed retries still show that the API is unavailable. Only round trips
+  // that start with a new create count as fresh recovery.
+  if (!retry || outcome === 'failed') {
     const result = vm ? (await seed(vm) ? 'ok' : 'failed') : outcome;
     record({ operation: 'recovery-probe', role: recoveryProbeRole, id: vm?.id, started_ms, outcome: result,
+      retry: retry || undefined,
       duration_ms: performance.now() - at }, at);
   }
   if (vm && !terminalInterruption && await destroy(vm)) retiringProbe = undefined;
@@ -632,9 +640,22 @@ async function guestOom(candidate) {
 
 async function faultRun(scheduled) {
   const { name, hold, hook, spec } = scheduled;
+  const currentCandidates = () => [...live.values()].filter((vm) => vm.role !== recoveryProbeRole && vm.durable &&
+    (name !== 'crash-host' || (vm.role !== 'ci' && vm.instance)) &&
+    (name !== 'kill-vmm' || (!vm.deleting && !vm.death)));
+  let candidate = currentCandidates();
+  let victims = [];
+  if (name === 'kill-vmm') {
+    const cohortDeadline = performance.now() + probeTimeoutMs;
+    victims = killVmmTargets(candidate);
+    while (!victims.length && active() && performance.now() < cohortDeadline) {
+      await sleep(250);
+      candidate = currentCandidates();
+      victims = killVmmTargets(candidate);
+    }
+    if (!active()) return;
+  }
   const start = Date.now();
-  const candidate = [...live.values()].filter((vm) => vm.role !== recoveryProbeRole && vm.durable &&
-    (name !== 'crash-host' || (vm.role !== 'ci' && vm.instance)));
   const before = new Set(candidate.map((vm) => vm.id));
   const beforeHost = lastHost;
   const oldBoot = beforeHost?.boot_id;
@@ -652,8 +673,10 @@ async function faultRun(scheduled) {
     if (fleet.some((vm) => vm.labels?.[runLabel] !== runId || Object.hasOwn(vm.labels, 'ppr.ignore'))) {
       throw new Error('Fault injection requires a dedicated fleet containing only this run');
     }
-    const args = ['fault', name, '--hold', String(hold),
-      ...(name === 'kill-vmm' ? candidate.flatMap((vm) => ['--sandbox', vm.id]) : [])];
+    if (name === 'kill-vmm' && !victims.length) {
+      throw new Error('VMM loss requires a seeded victim and a separate agent or parked sentinel');
+    }
+    const args = ['fault', name, '--hold', String(hold), ...victims.flatMap((vm) => ['--sandbox', vm.id])];
     const injectingAt = Date.now();
     const rebooted = name === 'reboot' || name === 'crash-host';
     const injecting = hook ? runHook(hook, { ...context(scheduled, candidate),
@@ -816,7 +839,7 @@ async function faultRun(scheduled) {
     if (spec.preserve) {
       const sentinels = candidate.filter((vm) => vm.role !== 'ci' && vm.id !== injected.victim &&
         (!vm.end || vm.death));
-      check('surviving sentinels preserved', (sentinels.length > 0 || (name === 'kill-vmm' && before.size === 1)) &&
+      check('surviving sentinels preserved', sentinels.length > 0 &&
         sentinels.every((vm) => hasVmm(after, vm) && after.sqlite.active?.[vm.id] && fault.events.some((e) =>
           e.id === vm.id && e.phase === 'heartbeat' && e.outcome === 'ok' && e.started_ms >= recoveryOrigin)),
       sentinels.map((vm) => vm.id));

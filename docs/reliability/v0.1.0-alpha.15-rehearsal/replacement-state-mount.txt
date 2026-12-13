@@ -1,0 +1,5 @@
+/dev/mapper/pp-rel15-state f6b34128-7453-4939-b520-554490c59bd0 ext4   rw,relatime,errors=remount-ro
+0 8386560 linear 259:1 2048
+/dev/dm-0
+paperplanes paperplanes 750
+active
