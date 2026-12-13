@@ -174,6 +174,7 @@ const windowFile = ${JSON.stringify(windowFile)};
 const checkedSampleFile = ${JSON.stringify(checkedSampleFile)};
 const deleteStartedFile = ${JSON.stringify(deleteStartedFile)};
 const slowSampleFile = ${JSON.stringify(slowSampleFile)};
+const hostFile = ${JSON.stringify(hostFile)};
 const delayedDelete = ${retirement === 'during-audit'};
 const lockedConfirmation = ${Boolean(lockedConfirmation)};
 const window = fs.existsSync(windowFile) ? JSON.parse(fs.readFileSync(windowFile, 'utf8')) : {};
@@ -206,7 +207,15 @@ else if (action === 'fault') {
     control_plane_disconnected: true, control_plane_reconnected: true };
   fs.writeFileSync(windowFile + '.tmp', JSON.stringify(evidence));
   fs.renameSync(windowFile + '.tmp', windowFile);
-  setTimeout(() => console.log(JSON.stringify(evidence)), Math.max(0, active_to_ms - Date.now()));
+  if (name === 'kill-vmm') {
+    const witness = '"mock_victim":' + JSON.stringify(evidence.victim);
+    const wait = setInterval(() => {
+      if (fs.existsSync(hostFile) && fs.readFileSync(hostFile, 'utf8').includes(witness)) {
+        clearInterval(wait);
+        console.log(JSON.stringify({ ...evidence, reported_ms: Date.now() }));
+      }
+    }, 25);
+  } else setTimeout(() => console.log(JSON.stringify(evidence)), Math.max(0, active_to_ms - Date.now()));
 } else if (action === 'sample' && !name && fs.existsSync(slowSampleFile)) {
   const missingId = fs.readFileSync(slowSampleFile, 'utf8');
   fs.unlinkSync(slowSampleFile);
@@ -626,11 +635,13 @@ test('round-6 fault and sampling regressions', { ...fixtureOptions, concurrency:
       const victim = events.find((event) => event.operation === 'create' && event.role === 'ci');
       const sentinel = events.find((event) => event.operation === 'create' && event.role === 'agent');
       assert.deepEqual(fault.injection.dispatched, [victim.id]);
+      assert.deepEqual(fault.vmm_targets, [victim.id]);
       assert.equal(fault.injection.victim, victim.id);
       assert.ok(events.some((event) => event.operation === 'survival' && event.id === victim.id &&
         event.outcome === 'planned-loss'));
-      assert.ok(samples.some((sample) => sample.fault === fault.index &&
-        !sample.cgroups[victim.id] && sample.cgroups[sentinel.id]));
+      const firstMissing = samples.find((sample) => sample.fault === fault.index &&
+        sample.mock_victim === victim.id && !sample.cgroups[victim.id] && sample.cgroups[sentinel.id]);
+      assert.ok(firstMissing && firstMissing.runner_unix_ms <= fault.injection.reported_ms);
       const heartbeat = events.find((event) => event.id === sentinel.id && event.phase === 'heartbeat' &&
         event.outcome === 'ok' && event.started_ms > fault.injection.dispatch_ms);
       assert.ok(heartbeat);

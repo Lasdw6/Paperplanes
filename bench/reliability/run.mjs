@@ -219,13 +219,17 @@ async function snapshot(check = false, timeout) {
           ((activeFault.name === 'reboot' || activeFault.name === 'crash-host') &&
             activeFault.firstNewBoot && vm.boot === activeFault.oldBoot) ||
           activeFault.fleet?.has(vm.id) ||
-          (activeFault.before.has(vm.id) && (activeFault.spec.losesFleet || activeFault.injection?.victim === vm.id))) };
+          (activeFault.before.has(vm.id) && activeFault.spec.losesFleet)) };
       if (requested - vm.missing.at >= sampleMs) {
+        const vmmTarget = activeFault?.index === vm.missing.fault && activeFault?.vmm_targets?.includes(vm.id);
+        // A host sample can see the killed process before the injector names its victim.
+        if (vmmTarget && !activeFault.injection) continue;
+        const planned = vm.missing.planned || (vmmTarget && activeFault.injection.victim === vm.id);
         vm.end = vm.missing.at;
         vm.death = true;
         vm.deathFault = vm.missing.fault;
         live.delete(vm.id);
-        const outcome = vm.deleteStarted <= vm.end ? 'retired' : vm.missing.planned ? 'planned-loss' : 'death';
+        const outcome = vm.deleteStarted <= vm.end ? 'retired' : planned ? 'planned-loss' : 'death';
         record({ operation: 'survival', outcome, id: vm.id, role: vm.role, fault: vm.deathFault }, vm.end);
       }
     }
@@ -764,6 +768,7 @@ async function faultRun(scheduled) {
     if (name === 'kill-vmm' && !victims.length) {
       throw new Error('VMM loss requires a seeded victim and a separate agent or parked sentinel');
     }
+    if (name === 'kill-vmm') fault.vmm_targets = victims.map((vm) => vm.id);
     const args = ['fault', name, '--hold', String(hold), ...victims.flatMap((vm) => ['--sandbox', vm.id])];
     const injectingAt = Date.now();
     fault.injection_unix_ms = injectingAt;
