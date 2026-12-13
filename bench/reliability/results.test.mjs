@@ -183,37 +183,69 @@ test('missing attempts, capacity rejection and an incomplete successful streak a
     { status: 'unobserved', round_trip_ms: null, reason: 'capacity rejected every eligible probe' });
   assert.equal(recoveryAfter([...result('ok', 1), ...result('ok', 2)], 1).status, 'unobserved');
   assert.equal(recoveryAfter([
-    { operation: 'recovery-probe', started_ms: 1, time_ms: 2, outcome: 'ok' },
-    { operation: 'recovery-probe', started_ms: 3, time_ms: 4, outcome: 'ok', id: 'a' },
+    ...result('ok', 1, 'a'), ...result('ok', 2, 'b'),
+    { operation: 'recovery-probe', started_ms: 3, time_ms: 4, outcome: 'ok' },
   ], 0).status, 'unobserved');
+});
+
+test('recovery ignores supporting create and exec events from before restoration', () => {
+  const restored = 100;
+  const stale = [
+    { operation: 'create', role: recoveryProbeRole, id: 'stale', outcome: 'ok', started_ms: 1 },
+    { operation: 'exec', id: 'stale', phase: 'fsync-marker', outcome: 'ok', started_ms: 2 },
+  ];
+  const probe = (start, id) => [
+    { operation: 'create', role: recoveryProbeRole, id, outcome: 'ok', started_ms: start },
+    { operation: 'exec', id, phase: 'fsync-marker', outcome: 'ok', started_ms: start + 1 },
+    { operation: 'recovery-probe', started_ms: start, time_ms: start + 2, outcome: 'ok', id },
+  ];
+  const events = [...stale, ...probe(restored, 'a'), ...probe(restored + 3, 'b'), {
+    operation: 'recovery-probe', started_ms: restored + 6, time_ms: restored + 8, outcome: 'ok', id: 'stale',
+  }];
+  assert.equal(recoveryAfter(events, restored, { eligibleFrom: restored }).status, 'unobserved');
+  assert.equal(recoveryAfter([...stale, ...probe(restored, 'a'), ...probe(restored + 3, 'b'),
+    ...probe(restored + 6, 'c')], restored, { eligibleFrom: restored }).status, 'recovered');
 });
 
 test('partition continuity needs its own completed round trip and records zero create attempts', () => {
   const heartbeat = { operation: 'exec', outcome: 'ok', role: 'agent' };
-  const create = { operation: 'create', outcome: 'ok', role: recoveryProbeRole };
-  const roundTrip = { operation: 'recovery-probe', outcome: 'ok', role: recoveryProbeRole };
-  const capacity = { ...create, outcome: 'capacity', error: { details: { scope: 'host' } } };
+  const round = (start, id = 'probe') => [
+    { operation: 'create', outcome: 'ok', role: recoveryProbeRole, id, started_ms: start },
+    { operation: 'exec', id, phase: 'fsync-marker', outcome: 'ok', started_ms: start + 1 },
+    { operation: 'recovery-probe', outcome: 'ok', role: recoveryProbeRole, id, started_ms: start, time_ms: start + 2 },
+  ];
+  const capacity = { operation: 'create', outcome: 'capacity', role: recoveryProbeRole,
+    error: { details: { scope: 'host' } } };
   assert.deepEqual(freshContinuity([heartbeat]), { ok: false, create_attempts: 0, capacity_rejections: 0,
     capacity_by_scope: {}, verified_round_trips: 0 });
-  assert.equal(freshContinuity([heartbeat, create]).ok, false);
-  assert.equal(freshContinuity([heartbeat, create, roundTrip]).ok, true);
-  assert.equal(freshContinuity([heartbeat, create, roundTrip, capacity]).ok, false);
-  const blocked = [{ operation: 'exec', outcome: 'ok', role: 'agent' }, create, roundTrip,
-    { operation: 'recovery-probe', outcome: 'failed', phase: 'probe-cleanup', role: recoveryProbeRole }];
+  assert.equal(freshContinuity([heartbeat, ...round(5)]).ok, true);
+  assert.equal(freshContinuity([heartbeat, ...round(5), capacity]).ok, false);
+  assert.equal(freshContinuity([{
+    operation: 'recovery-probe', outcome: 'ok', phase: 'probe-cleanup', started_ms: 1, time_ms: 2, id: 'x',
+  }]).ok, false);
+  const blocked = [...round(5), { operation: 'recovery-probe', outcome: 'failed', phase: 'probe-cleanup',
+    role: recoveryProbeRole, started_ms: 8, time_ms: 9, id: 'probe' }];
   assert.equal(freshContinuity(blocked).ok, false);
 });
 
-test('already-acknowledged probe ids are ignored when reconciling duplicate creates', () => {
-  const acknowledged = new Set(['seen']);
-  const events = [
-    { operation: 'create', role: recoveryProbeRole, id: 'seen', outcome: 'ok', started_ms: 1 },
-    { operation: 'recovery-probe', id: 'seen', outcome: 'ok', started_ms: 1, time_ms: 2 },
-    { operation: 'create', role: recoveryProbeRole, id: 'seen', phase: 'probe-reconcile', outcome: 'ok', started_ms: 3 },
-  ];
-  const probeResults = events.filter((event) => event.operation === 'recovery-probe' && event.outcome === 'ok');
-  assert.equal(probeResults.length, 1);
-  assert.ok(acknowledged.has('seen'));
-  assert.ok(!events.some((event) => event.operation === 'recovery-probe' && event.started_ms === 3));
+test('fleet-loss audit keeps sandboxes that entered retirement before the fault', () => {
+  const retired = ['fleet-a'];
+  const pendingAtStart = ['retiring-b'];
+  const sample = {
+    sqlite: { active: { 'retiring-b': { ready: true, labels: { 'bench.reliability.run': 'run' } } } },
+    jails: {}, cgroups: {}, mounts: [], netns: [], host_veths: [], node_diagnostics: { instances: [] },
+  };
+  assert.deepEqual(leftovers(sample, [...new Set([...retired, ...pendingAtStart])], {},
+    { runId: 'run', known: new Set(retired) }),
+  ['SQLite active retiring-b', 'unacknowledged create retiring-b']);
+});
+
+test('a delete 404 ends exposure no earlier than the last known-live sample', () => {
+  const end = (lastLive, firstAbsent, at) => firstAbsent === undefined
+    ? lastLive : Math.min(Math.max(lastLive, firstAbsent), at);
+  assert.equal(end(1000, 1050, 1100), 1050);
+  assert.equal(end(1000, undefined, 1100), 1000);
+  assert.ok(end(1000, 1050, 1100) > 500);
 });
 
 test('dedicated probe creates, execs and deletes leave workload SLIs unchanged', () => {

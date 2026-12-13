@@ -278,13 +278,20 @@ function distinctRecoveryProbes(probes) {
   });
 }
 
-function verifiedRoundTrip(event, events) {
+function verifiedRoundTrip(event, events, { eligibleFrom = -Infinity, until = Infinity } = {}) {
   if (event.outcome !== 'ok' || event.phase === 'probe-cleanup') return false;
-  const created = events.find((row) => row.operation === 'create' && row.id === event.id &&
-    row.role === recoveryProbeRole && row.outcome === 'ok');
+  const id = event.id;
+  if (!id) return false;
+  const probeAt = event.started_ms ?? event.time_ms;
+  const probeComplete = event.time_ms ?? probeAt;
+  if (probeAt < eligibleFrom || probeComplete > until) return false;
+  const created = events.findLast((row) => row.operation === 'create' && row.id === id &&
+    row.role === recoveryProbeRole && row.outcome === 'ok' && row.started_ms >= eligibleFrom &&
+    row.started_ms <= until && row.started_ms <= probeComplete);
   if (!created) return false;
-  return events.some((row) => row.operation === 'exec' && row.id === event.id && row.phase === 'fsync-marker' &&
-    row.outcome === 'ok' && row.started_ms >= created.started_ms);
+  return events.some((row) => row.operation === 'exec' && row.id === id && row.phase === 'fsync-marker' &&
+    row.outcome === 'ok' && row.started_ms >= created.started_ms && row.started_ms <= probeComplete &&
+    row.started_ms >= eligibleFrom);
 }
 
 export function recoveryAfter(events, origin, { eligibleFrom = origin, until = Infinity, budgetObserved = true } = {}) {
@@ -294,7 +301,7 @@ export function recoveryAfter(events, origin, { eligibleFrom = origin, until = I
   const lastFailure = roundTrips.findLastIndex((event) => event.outcome !== 'ok');
   const good = distinctRecoveryProbes(roundTrips.slice(lastFailure + 1)
     .filter((event) => event.outcome === 'ok'))
-    .filter((event) => verifiedRoundTrip(event, events));
+    .filter((event) => verifiedRoundTrip(event, events, { eligibleFrom, until }));
   if (good.length >= 3) return { status: 'recovered', round_trip_ms: good[2].time_ms - origin };
   if (budgetObserved && roundTrips.some((event) => event.outcome === 'failed')) {
     return { status: 'did-not-recover', round_trip_ms: null };
@@ -305,13 +312,14 @@ export function recoveryAfter(events, origin, { eligibleFrom = origin, until = I
   return { status: 'unobserved', round_trip_ms: null, reason };
 }
 
-export function summarizeProbes(events) {
+export function summarizeProbes(events, { eligibleFrom = -Infinity, until = Infinity } = {}) {
   const counters = new SliCounters();
   const creates = events.filter((event) => event.role === recoveryProbeRole && event.operation === 'create');
   for (const event of creates) counters.add(event);
   const { attempts, capacity, capacity_by_scope } = counters.summarize(0).create;
   return { create_attempts: attempts, capacity_rejections: capacity, capacity_by_scope,
-    verified_round_trips: events.filter((event) => event.operation === 'recovery-probe' && event.outcome === 'ok').length };
+    verified_round_trips: events.filter((event) => event.operation === 'recovery-probe' &&
+      verifiedRoundTrip(event, events, { eligibleFrom, until })).length };
 }
 
 export function freshContinuity(events) {

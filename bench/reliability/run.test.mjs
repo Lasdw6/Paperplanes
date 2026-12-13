@@ -369,6 +369,15 @@ test('fault probes exercise a single occupied workload lane, Pilot and storage a
     })));
   });
 
+test('already-acknowledged probe ids are ignored when the API replays a retired create',
+  { ...fixtureOptions, timeout: 120_000 }, async (t) => {
+  const { events } = await runProbeScenario(t, 'kill-server', 2, 'create');
+  const reconciled = events.find((e) => e.operation === 'create' && e.phase === 'probe-reconcile' && e.outcome === 'ok');
+  assert.ok(reconciled);
+  assert.equal(events.filter((e) => e.operation === 'recovery-probe' && e.outcome === 'ok' &&
+    e.id === reconciled.id && e.phase !== 'probe-cleanup').length, 0);
+});
+
 test('recovery probes tolerate a replayed create followed by a delayed delete',
   { ...fixtureOptions, timeout: 120_000 }, async (t) => {
   const { report, events } = await runProbeScenario(t, 'kill-server', 2, 'create-delete');

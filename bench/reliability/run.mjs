@@ -199,6 +199,7 @@ async function snapshot(check = false, timeout) {
     }
     if (hasVmm(result, vm)) {
       vm.present = true;
+      vm.lastLiveAt = requested;
       vm.boot = result.boot_id;
       vm.missing = undefined;
     } else if (vm.present || (result.node_diagnostics && result.sqlite.active) ||
@@ -400,7 +401,11 @@ async function destroy(vm) {
   const ok = [204, 404].includes(response.status);
   vm.deleting = false;
   if (ok) {
-    vm.end ??= response.status === 404 ? (vm.deleteStarted ?? at) : at;
+    if (response.status === 404) {
+      const lastLive = vm.lastLiveAt ?? at;
+      const firstAbsent = vm.missing?.at;
+      vm.end ??= firstAbsent === undefined ? lastLive : Math.min(Math.max(lastLive, firstAbsent), at);
+    } else vm.end ??= at;
     live.delete(vm.id);
   }
   record({ operation: 'delete', id: vm.id, role: vm.role, fault, started_ms,
@@ -695,7 +700,9 @@ async function faultRun(scheduled) {
   const beforeHost = lastHost;
   const oldBoot = beforeHost?.boot_id;
   const fault = { ...scheduled, start, elapsed_start_ms: performance.now() - started, before, oldBoot,
-    lastOldBootUnixMs: lastHostReceived, status: 'fail', checks: [], events: [], generations: [] };
+    lastOldBootUnixMs: lastHostReceived, pendingRetirementAtStart: [...live.values()].filter(retiringSandbox)
+      .map((vm) => vm.id),
+    status: 'fail', checks: [], events: [], generations: [] };
   activeFault = fault;
   record({ operation: 'fault', outcome: 'start', name });
   const check = (name, passed, evidence) => fault.checks.push({ name, passed: Boolean(passed), evidence });
@@ -880,7 +887,8 @@ async function faultRun(scheduled) {
       sentinels.map((vm) => vm.id));
     }
     const retired = spec.losesFleet ? [...before] : name === 'kill-vmm' ? [injected.victim] : [];
-    const pendingRetirement = [...live.values()].filter((vm) => retiringSandbox(vm)).map((vm) => vm.id);
+    const pendingRetirement = [...new Set([...fault.pendingRetirementAtStart,
+      ...[...live.values()].filter((vm) => retiringSandbox(vm)).map((vm) => vm.id)])];
     const owned = { runId, known, minUnacknowledgedAgeMs: reconciliationGraceMs };
     const probeIds = fault.events.filter((event) => event.operation === 'create' &&
       event.role === recoveryProbeRole && event.id).map((event) => event.id);
