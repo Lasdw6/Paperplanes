@@ -9,6 +9,7 @@ import tempfile
 import unittest
 from contextlib import closing
 from pathlib import Path
+from time import time
 from uuid import uuid4
 
 
@@ -245,6 +246,79 @@ fi
             self.assertEqual((self.root / "data/node/upgrade-backup").exists(), degraded)
             self.assertEqual((self.database.parent / ".paperplanes-upgrade-degraded").exists(), degraded)
         return result
+
+    def test_replaces_invalid_existing_upgrade_gates(self):
+        gate = self.database.parent / ".paperplanes-upgrade"
+        outside = self.root / "outside"
+        outside.write_text("outside")
+        script = r"""
+source "$1"
+upgrade_gate="$2"
+state_dir="$(dirname -- "$upgrade_gate")"
+sync() {
+    # Reject opening an unexpected entry even on hosts where sync would fail fast.
+    local option="$1" path
+    shift
+    for path; do
+        [[ ! -L "$path" && ( -f "$path" || "$path" == "$state_dir" ) ]] || return 91
+    done
+    command sync "$option" "$@"
+}
+create_upgrade_gate_locked
+"""
+        for entry in ("fifo", "device symlink", "directory"):
+            with self.subTest(entry=entry):
+                if entry == "fifo":
+                    os.mkfifo(gate)
+                elif entry == "device symlink":
+                    gate.symlink_to("/dev/null")
+                else:
+                    gate.mkdir()
+                    (gate / "outside").symlink_to(outside)
+                result = subprocess.run(
+                    ["bash", "-eu", "-c", script, "bash", self.helpers, gate],
+                    check=False, capture_output=True, timeout=5,
+                )
+                try:
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertFalse(gate.is_symlink())
+                    self.assertTrue(gate.is_file())
+                    self.assertEqual(gate.read_bytes(), b"")
+                    self.assertEqual(gate.stat().st_mode & 0o777, 0o600)
+                    self.assertEqual(outside.read_text(), "outside")
+                finally:
+                    if gate.is_dir():
+                        shutil.rmtree(gate)
+                    else:
+                        gate.unlink(missing_ok=True)
+
+    @unittest.skipUnless(os.name == "posix" and os.geteuid() == 0, "prunes root-owned directories")
+    def test_removing_backup_prunes_only_stale_private_retired_backups(self):
+        node_dir = self.root / "data/node"
+        old = time() - 600
+        stale = node_dir / ".upgrade-backup.stale"
+        fresh = node_dir / ".upgrade-backup.fresh"
+        public = node_dir / ".upgrade-backup.public"
+        link = node_dir / ".upgrade-backup.link"
+        unrelated = node_dir / "unrelated"
+        backup = node_dir / "upgrade-backup"
+        for item in (stale, fresh, public, unrelated, backup):
+            item.mkdir(mode=0o700)
+            (item / "content").write_text("fixture")
+            if item != fresh:
+                os.utime(item, (old, old))
+        public.chmod(0o755)
+        link.symlink_to(unrelated, target_is_directory=True)
+        script = 'source "$1"; data="$2"; upgrade_backup="$data/node/upgrade-backup"; remove_upgrade_backup'
+        subprocess.run(
+            ["bash", "-eu", "-c", script, "bash", self.helpers, node_dir.parent], check=True,
+        )
+        self.assertFalse(backup.exists())
+        self.assertFalse(stale.exists())
+        for kept in (fresh, public, link, unrelated):
+            with self.subTest(kept=kept.name):
+                self.assertEqual((kept / "content").read_text(), "fixture")
+        self.assertTrue(link.is_symlink())
 
     def durable_publications(self, path, symlink=False):
         events = (self.root / "durability").read_text().splitlines()

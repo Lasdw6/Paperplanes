@@ -121,11 +121,14 @@ write_handoff_locked() {
 }
 
 create_upgrade_gate_locked() {
-    if [[ ! -e "$upgrade_gate" ]]; then
-        durable_write 0600 "$upgrade_gate" :
-    else
-        sync -- "$upgrade_gate" "$state_dir"
+    if [[ ! -L "$upgrade_gate" && -f "$upgrade_gate" ]]; then
+        # An existing fence only needs its directory entry. Do not open a path
+        # the server could replace after the check.
+        sync -- "$state_dir"
+        return
     fi
+    rm -rf --one-file-system -- "$upgrade_gate" || return 1
+    durable_write 0600 "$upgrade_gate" :
 }
 
 publish_upgrade_gate() {
@@ -420,6 +423,7 @@ begin_rollback_locked() {
 
 remove_upgrade_backup() {
     local retired
+    prune_stale_private_directories "$data/node" .upgrade-backup
     retired="$(mktemp -d -- "$data/node/.upgrade-backup.XXXXXX")" || return 1
     if ! mv -fT -- "$upgrade_backup" "$retired"; then
         rmdir -- "$retired"

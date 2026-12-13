@@ -1,8 +1,13 @@
 from pathlib import Path
+import os
 import re
 import subprocess
 import tempfile
 import unittest
+from time import time
+
+
+IS_ROOT = os.name == "posix" and os.geteuid() == 0
 
 
 class InstallTest(unittest.TestCase):
@@ -163,6 +168,140 @@ durable_write 0600 "$2/published" printf 'generated'
                     self.assertEqual(reference.read_text(), "original")
                     self.assertEqual(reference.stat().st_mode & 0o777, 0o640)
                     self.assertFalse((directory / "published").exists())
+
+    @unittest.skipUnless(IS_ROOT, "uses a staging directory owned by another UID")
+    def test_durable_write_refuses_a_foreign_staging_directory(self):
+        with tempfile.TemporaryDirectory() as folder:
+            directory = Path(folder)
+            foreign = directory / "foreign"
+            foreign.mkdir(mode=0o700)
+            os.chown(foreign, 65534, -1)
+            link = directory / "link"
+            link.symlink_to(foreign, target_is_directory=True)
+            script = (
+                'source "$1"; fixture="$2"; mktemp() { printf "%s\\n" "$fixture"; }; '
+                'durable_write 0600 "$3" printf generated'
+            )
+            destination = directory / "published"
+            for staging in (link, foreign):
+                with self.subTest(staging=staging.name):
+                    result = subprocess.run(
+                        ["bash", "-eu", "-c", script, "bash", self.helper, staging, destination],
+                        check=False,
+                    )
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertEqual(list(foreign.iterdir()), [])
+                    self.assertFalse(destination.exists())
+
+    def test_durable_write_refuses_a_staging_directory_with_wrong_mode(self):
+        with tempfile.TemporaryDirectory() as folder:
+            directory = Path(folder)
+            staging = directory / "staging"
+            staging.mkdir()
+            staging.chmod(0o755)
+            script = (
+                'source "$1"; fixture="$2"; mktemp() { printf "%s\\n" "$fixture/staging"; }; '
+                'durable_write 0600 "$fixture/published" printf generated'
+            )
+            result = subprocess.run(
+                ["bash", "-eu", "-c", script, "bash", self.helper, directory], check=False,
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(list(staging.iterdir()), [])
+            self.assertFalse((directory / "published").exists())
+
+    def test_durable_write_refuses_a_renamed_staging_directory(self):
+        with tempfile.TemporaryDirectory() as folder:
+            directory = Path(folder)
+            (directory / "staging").mkdir(mode=0o700)
+            script = r"""
+source "$1"
+fixture="$2"
+mktemp() { printf '%s\n' "$fixture/staging"; }
+readlink() {
+    # Simulate a name change after the private directory was opened.
+    command mv -- "$fixture/staging" "$fixture/renamed"
+    command readlink "$@"
+}
+durable_write 0600 "$fixture/published" printf generated
+"""
+            result = subprocess.run(
+                ["bash", "-eu", "-c", script, "bash", self.helper, directory], check=False,
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(list((directory / "renamed").iterdir()), [])
+            self.assertFalse((directory / "published").exists())
+
+    def test_durable_write_replaces_a_destination_symlink_without_following_it(self):
+        with tempfile.TemporaryDirectory() as folder:
+            directory = Path(folder)
+            reference = directory / "reference"
+            reference.write_text("original")
+            reference.chmod(0o640)
+            destination = directory / "published"
+            destination.symlink_to(reference)
+            script = 'source "$1"; durable_write preserve "$2" printf generated'
+            subprocess.run(["bash", "-eu", "-c", script, "bash", self.helper, destination], check=True)
+            self.assertFalse(destination.is_symlink())
+            self.assertEqual(destination.read_text(), "generated")
+            self.assertEqual(destination.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(reference.read_text(), "original")
+            self.assertEqual(reference.stat().st_mode & 0o777, 0o640)
+
+    def test_durable_write_refuses_a_destination_directory(self):
+        with tempfile.TemporaryDirectory() as folder:
+            directory = Path(folder)
+            reference = directory / "reference"
+            reference.write_text("original")
+            destination = directory / "published"
+            destination.mkdir()
+            (destination / "link").symlink_to(reference)
+            script = 'source "$1"; durable_write 0600 "$2" printf generated'
+            result = subprocess.run(
+                ["bash", "-eu", "-c", script, "bash", self.helper, destination],
+                check=False, capture_output=True,
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(reference.read_text(), "original")
+            self.assertEqual(list(destination.iterdir()), [destination / "link"])
+            self.assertTrue((destination / "link").is_symlink())
+            self.assertCountEqual(directory.iterdir(), [destination, reference])
+
+    @unittest.skipUnless(IS_ROOT, "prunes root-owned directories")
+    def test_durable_write_prunes_only_stale_private_staging_directories(self):
+        with tempfile.TemporaryDirectory() as folder:
+            directory = Path(folder)
+            old = time() - 600
+            stale = directory / ".paperplanes-write.stale"
+            active = directory / ".paperplanes-write.active"
+            fresh = directory / ".paperplanes-write.fresh"
+            public = directory / ".paperplanes-write.public"
+            foreign = directory / ".paperplanes-write.foreign"
+            unrelated = directory / "unrelated"
+            symlink = directory / ".paperplanes-write.link"
+            for item in (stale, active, fresh, public, foreign, unrelated):
+                item.mkdir(mode=0o700)
+                (item / "payload").write_text("fixture")
+                if item != fresh:
+                    os.utime(item, (old, old))
+            public.chmod(0o755)
+            symlink.symlink_to(unrelated, target_is_directory=True)
+            os.chown(foreign, 65534, -1)
+            (stale / "payload").unlink()
+            (stale / "payload").symlink_to(unrelated, target_is_directory=True)
+            os.utime(stale, (old, old))
+            destination = directory / "published"
+            script = (
+                'source "$1"; exec 9<"$2"; flock -n 9; '
+                'durable_write 0600 "$3" printf generated'
+            )
+            subprocess.run(["bash", "-eu", "-c", script, "bash", self.helper, active, destination], check=True)
+            self.assertFalse(stale.exists())
+            self.assertEqual(destination.read_text(), "generated")
+            for kept in (active, fresh, public, foreign, unrelated, symlink):
+                with self.subTest(kept=kept.name):
+                    self.assertEqual((kept / "payload").read_text(), "fixture")
+            self.assertTrue(symlink.is_symlink())
 
     def test_aws_cli_flushes_the_install_before_checking_version(self):
         source = self.root / "deploy/terraform/aws/host/aws-cli.sh"
