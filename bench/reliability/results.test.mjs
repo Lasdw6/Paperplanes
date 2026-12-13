@@ -216,10 +216,13 @@ function passingFault(name) {
     'independent data-plane probe remained available': { expected_sha256: marker.marker_expected_sha256 },
     'new creates receive the Spot drain reason': [spotCapacity], 'selected VMM gone': 'victim' };
   const instances = { [heartbeat.id]: { instance_id: 'vm', pid: 42, start_ticks: 10 } };
+  const boots = { [heartbeat.id]: '00000000-0000-4000-8000-000000000001' };
   const upgradeEvidence = { rollback_verified: true, before_sha256: 'a'.repeat(64),
     after_sha256: 'b'.repeat(64), candidate_sha256: 'b'.repeat(64), candidate_version: '2',
     instances_before: structuredClone(instances), instances_after: structuredClone(instances),
-    rollback: { injected: true, exit_code: 2, restored_sha256: 'a'.repeat(64), restored_version: '1', instances },
+    guest_boot_ids_before: { ...boots }, guest_boot_ids_after: { ...boots },
+    rollback: { injected: true, exit_code: 2, restored_sha256: 'a'.repeat(64), restored_version: '1', instances,
+      guest_boot_ids: { ...boots } },
     forward: { exit_code: 0 } };
   return { name, status: 'pass', checks: requiredFaultChecks(name).map((name) => ({ name, passed: true, evidence: evidence[name] })),
     injection: { ...upgradeEvidence, applied: true, restored: true, active_from_ms: 1, active_to_ms: 50, victim: 'victim', instance_id: 'instance',
@@ -326,6 +329,7 @@ test('sentinel verification requires an exec heartbeat with a recognized phase a
 
 const passingGateProof = {
   revision: 'a'.repeat(40), format: 2, archived: true, helperSha256: 'b'.repeat(64), hooksVerified: true,
+  runtimeBuildVerified: true,
   completed: true, runFailed: false, cloneStatus: 'pass', roleOverlapMs: 100, finalVerified: true, interrupted: false,
 };
 
@@ -363,6 +367,7 @@ function passingRelease() {
 
 for (const [name, strip] of Object.entries({
   'release eligibility': ({ proof }) => { delete proof.hooksVerified; },
+  'runtime build identity': ({ proof }) => { delete proof.runtimeBuildVerified; },
   'soak and workload coverage': ({ proof }) => { delete proof.roleOverlapMs; },
   'create success and capacity': ({ sli }) => {
     sli.create.attempts += 2;

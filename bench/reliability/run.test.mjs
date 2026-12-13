@@ -6,7 +6,7 @@ import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import test from 'node:test';
-import { scoreFault } from './results.mjs';
+import { nodeContinuityCheck, scoreFault } from './results.mjs';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { createHash, randomUUID } from 'node:crypto';
@@ -150,7 +150,8 @@ test('fixture selects a dispatched CI victim and only waits for removed IDs', ()
 
 async function runFaultScenario(t, name, admissionLimit,
   { probeInterruption, retirement, replayRetiredProbe, lockedConfirmation, restartHook,
-    seconds = 1800, faultAt = 15, postRecoveryLoss, preexistingPid, collateralDeath, failPause } = {}) {
+    seconds = 1800, faultAt = 15, postRecoveryLoss, preexistingPid, collateralDeath, failPause, reattachNode,
+    naturalFinish = false } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'paperplanes-probes-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const out = join(dir, 'soak');
@@ -164,15 +165,40 @@ async function runFaultScenario(t, name, admissionLimit,
   const density = join(dir, 'density.json');
   const profile = JSON.parse(readFileSync(new URL('../../profiles/agent.json', import.meta.url), 'utf8'));
   const helperSha = 'd'.repeat(64);
+  const runtimeSha = 'e'.repeat(64);
+  const candidateSha = 'c'.repeat(64);
   const metadata = { host: 'fake-host', profile, helper_sha256: helperSha, services: {
     'paperplanes-node': { flags: { '--sandbox-dir': '/fake/sandboxes' } },
-    'paperplanes-server': { flags: { '--max-sandboxes': String(admissionLimit) } },
+    'paperplanes-server': { sha256: runtimeSha, flags: { '--max-sandboxes': String(admissionLimit) } },
   } };
   writeFileSync(density, JSON.stringify({ tier: 'agent', completed_at: true,
-    knee: { last_pass: collateralDeath ? 4 : name === 'kill-vmm' ? 2 : 1 }, host: metadata }));
+    knee: { last_pass: collateralDeath ? 4 : reattachNode ? 3 : name === 'kill-vmm' ? 2 : 1 }, host: metadata }));
   const plan = join(dir, 'plan.json');
   const hook = join(dir, 'restart-hook');
-  if (restartHook) {
+  if (name === 'upgrade') {
+    writeFileSync(hook, `#!/usr/bin/env node
+const fs = require('node:fs');
+const { active_sandboxes } = JSON.parse(process.env.PP_RELIABILITY_CONTEXT);
+const instances = Object.fromEntries(active_sandboxes.map(({ id }) => [id, {
+  instance_id: id, pid: 1000 + parseInt(id.slice(0, 8), 16), start_ticks: 1,
+}]));
+const boots = Object.fromEntries(active_sandboxes.map(({ id }) => [id, id]));
+const before_version = 'v0.1.0-alpha.14', after_version = 'v0.1.0-alpha.15';
+const before_sha256 = ${JSON.stringify(runtimeSha)}, after_sha256 = ${JSON.stringify(candidateSha)};
+const active_from_ms = Date.now();
+setTimeout(() => {
+  const active_to_ms = Date.now();
+  fs.writeFileSync(${JSON.stringify(windowFile)}, JSON.stringify({ upgraded: true, active_to_ms }));
+  console.log(JSON.stringify({ applied: true, stock_installer: true, installed: true, active_from_ms, active_to_ms,
+    before_version, after_version, candidate_version: after_version,
+    before_sha256, after_sha256, candidate_sha256: after_sha256,
+    rollback_verified: true, active_sandboxes, instances_before: instances, instances_after: instances,
+    guest_boot_ids_before: boots, guest_boot_ids_after: boots,
+    rollback: { injected: true, exit_code: 2, restored_version: before_version, restored_sha256: before_sha256,
+      instances, guest_boot_ids: boots }, forward: { exit_code: 0 } }));
+}, 250);
+`, { mode: 0o755 });
+  } else if (restartHook) {
     writeFileSync(hook, `#!/usr/bin/env node
 const fs = require('node:fs');
 const dispatch_ms = Date.now();
@@ -181,7 +207,8 @@ fs.writeFileSync(${JSON.stringify(windowFile)}, JSON.stringify(result));
 console.log(JSON.stringify(result));
 `, { mode: 0o755 });
   }
-  writeFileSync(plan, JSON.stringify(name ? [{ name, at: faultAt, hold: 8, hook: restartHook ? [hook] : undefined }] : []));
+  writeFileSync(plan, JSON.stringify(name ? [{ name, at: faultAt, hold: 8,
+    hook: restartHook || name === 'upgrade' ? [hook] : undefined }] : []));
   const eventsFile = join(out, 'events.jsonl');
   const hostFile = join(out, 'host.jsonl');
   const staleRows = new Map();
@@ -217,7 +244,7 @@ function sample(details = {}, missingId) {
   console.log(JSON.stringify({ boot_id, unix_ms: Date.now(), diagnostic_monotonic_ms: Date.now(),
     services: { 'paperplanes-server': { pid: Date.now() >= window.server_ready_ms ? 202 : 201, ready: true },
       'paperplanes-node': { pid: fs.existsSync(changedPidFile) || Date.now() >= window.node_ready_ms ? 102 : 101, ready: true } },
-    jails: {}, cgroups: Object.fromEntries(visible.map(id => [id, [{}]])),
+    jails: {}, cgroups: Object.fromEntries(visible.map(id => [id, [{ pid: 1000 + parseInt(id.slice(0, 8), 16), start_ticks: 1 }]])),
     mounts: [], netns: [], host_veths: [], conntrack: {}, sandbox_fs: { available_bytes: 100 },
     state_fs: { available_bytes: 100 },
     node_diagnostics: { instances: visible.map(id => ({ sandbox_id: id, instance_id: id })),
@@ -225,6 +252,14 @@ function sample(details = {}, missingId) {
     sqlite: { active, quick_check: ['ok'] }, mock_victim: window.victim, ...details }));
 }
 if (action === 'metadata') console.log(${JSON.stringify(JSON.stringify(metadata))});
+else if (action === 'runtime-build') {
+  const identity = { binary_sha256: window.upgraded ? ${JSON.stringify(candidateSha)} : ${JSON.stringify(runtimeSha)},
+    file_id: (window.upgraded ? 'b' : 'f').repeat(64),
+    node_protocol: ${JSON.stringify(reattachNode ? 'v2-reattach-7' : 'v2')}, state_schema: 3 };
+  console.log(JSON.stringify({ version: window.upgraded ? 'v0.1.0-alpha.15' : 'v0.1.0-alpha.14', services: {
+    'paperplanes-node': { ...identity, pid: 101 }, 'paperplanes-server': { ...identity, pid: 201 },
+  } }));
+}
 else if (action === 'boot-id') console.log(JSON.stringify({ boot_id }));
 else if (action === 'generation') console.log(JSON.stringify({ unix_ms: Date.now(), pid: name === 'paperplanes-node'
   ? fs.existsSync(changedPidFile) || Date.now() >= window.node_ready_ms ? 102 : 101
@@ -361,7 +396,13 @@ else if (action === 'fault') {
     }
     if (command === 'pause' || command === 'resume') {
       if (failPause && command === 'pause') return reply(500);
-      return vm ? reply(200, { state: command === 'pause' ? 'paused' : 'running' }) : reply(404);
+      if (!vm) return reply(404);
+      const state = command === 'pause' ? 'paused' : 'running';
+      if (reattachNode) {
+        vm.state = state;
+        saveLive();
+      }
+      return reply(200, { state });
     }
     const data = JSON.parse(Buffer.concat(body));
     if (command === 'exec') {
@@ -379,6 +420,9 @@ else if (action === 'fault') {
         return reply(500, { error: { code: 'runtime_error' } });
       }
       const argv = data.argv;
+      if (reattachNode && argv[1] === '/proc/sys/kernel/random/boot_id') {
+        return vm.state === 'paused' ? reply(409) : reply(200, { exit_code: 0, stdout: vm.id });
+      }
       if (id === workloadId && retirement === 'guest-liveness') {
         if (argv[3] !== 'reliability') return reply(500);
         await sleep(3000);
@@ -432,7 +476,7 @@ else if (action === 'fault') {
         writeFileSync(collateralFile, JSON.stringify(ciIds));
       }
     }
-    if (name === 'restart-node' && !isProbe(next) && data.labels['bench.reliability.role'] !== 'pairing') {
+    if (name === 'restart-node' && !reattachNode && !isProbe(next) && data.labels['bench.reliability.role'] !== 'pairing') {
       if (!blockedRestartCreate) {
         blockedRestartCreate = true;
         await waitForLog(eventsFile, (e) => e.operation === 'fault' && e.outcome === 'start');
@@ -494,14 +538,14 @@ else if (action === 'fault') {
   const closed = once(run, 'close');
   const reportFile = join(out, 'report.json');
   const slow = ['fleet-loss', 'reboot-gap', 'during-audit'].includes(retirement) || probeInterruption === 'create-delete';
-  const until = Date.now() + (slow ? 110_000 : 70_000);
-  const finished = name ? () => JSON.parse(readOptional(reportFile) ?? '{}').faults?.length
+  const until = Date.now() + (naturalFinish ? (seconds + 20) * 1000 : slow ? 110_000 : 70_000);
+  const finished = naturalFinish ? () => false : name ? () => JSON.parse(readOptional(reportFile) ?? '{}').faults?.length
     : retirement === 'slow-missing' ? () => readRows(hostFile).some((sample) => sample.slow_missing)
     : () => readRows(eventsFile).some((e) => e.operation === 'delete' && e.id === workloadId && e.status === 404);
   while (run.exitCode === null && Date.now() < until && !finished()) {
     await sleep(100);
   }
-  run.kill('SIGTERM');
+  if (run.exitCode === null) run.kill('SIGTERM');
   const [code] = await closed;
   const report = JSON.parse(readFileSync(reportFile, 'utf8'));
   assert.equal(code, 0, stderr || JSON.stringify({ error: report.error, cleanup: report.cleanup_error, archive: report.archive_error }));
@@ -738,6 +782,44 @@ test('round-6 fault and sampling regressions', { ...fixtureOptions, concurrency:
       assert.equal(fault.status, 'pass');
     }),
   ]);
+});
+
+test('reattaching node restart witnesses every guest and restores parked state', { ...fixtureOptions, timeout: 120_000 }, async (t) => {
+  const { report, events } = await runFaultScenario(t, 'restart-node', 4, { reattachNode: true });
+  const [fault] = report.faults;
+  assert.equal(fault.status, 'pass', JSON.stringify(fault.checks.filter(({ passed }) => !passed)));
+  assert.equal(fault.checks.find(({ name }) => name === nodeContinuityCheck).passed, true);
+  assert.ok(fault.fleet_before_injection.length >= 2);
+  const parked = events.find((row) => row.operation === 'create' && row.outcome === 'ok' && row.role === 'parked').id;
+  const [pre, post] = events.filter((row) => row.id === parked && row.outcome.startsWith('node-probe-'));
+  assert.equal(pre.boot_id, post.boot_id);
+  assert.ok(events.some((row) => row.id === parked && row.operation === 'pause' && row.outcome === 'ok' &&
+    row.elapsed_ms > post.elapsed_ms));
+});
+
+test('a live upgrade resumes workload sessions before scoring their real heartbeats', { ...fixtureOptions, timeout: 120_000 }, async (t) => {
+  const { report, events, samples } = await runFaultScenario(t, 'upgrade', 4, { reattachNode: true, seconds: 80, naturalFinish: true });
+  const [fault] = report.faults;
+  assert.equal(fault.status, 'pass', JSON.stringify(fault.checks.filter(({ passed }) => !passed)));
+  const inject = events.find((row) => row.operation === 'fault' && row.outcome === 'inject');
+  const verified = events.find((row) => row.operation === 'fault' && row.outcome === 'runtime-build');
+  const continuity = fault.checks.find(({ name }) => name === nodeContinuityCheck);
+  assert.equal(continuity.passed, true);
+  assert.deepEqual(new Set(continuity.evidence.map(({ id }) => id)), new Set(inject.fleet));
+  for (const id of inject.fleet) {
+    const [before, after] = events.filter((row) => row.operation === 'fault' && row.id === id && row.outcome.startsWith('node-probe-'));
+    assert.ok(before.observed_elapsed_ms <= inject.elapsed_ms);
+    assert.ok(after.elapsed_ms >= verified.observed_elapsed_ms);
+    assert.equal(before.boot_id, after.boot_id);
+  }
+  for (const vm of inject.cohort.filter(({ role }) => ['agent', 'parked'].includes(role))) {
+    assert.ok(events.some((row) => row.id === vm.id && row.phase === 'heartbeat' && row.outcome === 'ok' &&
+      row.elapsed_ms > verified.observed_elapsed_ms && row.observed_elapsed_ms < fault.elapsed_end_ms), vm.role);
+  }
+  const finish = events.find((row) => row.operation === 'soak' && row.outcome === 'finish');
+  assert.equal(finish.measured_ms, 80_000);
+  assert.ok(samples.some((row) => row.elapsed_ms >= finish.measured_ms &&
+    row.observed_elapsed_ms <= finish.runtime_requested_elapsed_ms), 'identity coverage closes before the final cleanup');
 });
 
 test('round-8 runner regressions', { ...fixtureOptions, concurrency: 2, timeout: 120_000 }, async (t) => {

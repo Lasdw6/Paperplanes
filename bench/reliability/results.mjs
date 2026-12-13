@@ -50,6 +50,21 @@ export function unexpectedNeighborDeaths(events, victim) {
     .map((event) => event.id);
 }
 
+export function preFaultLosses(ids, events) {
+  const cohort = new Set(ids);
+  const deleted = new Map();
+  const completed = (event) => event.elapsed_ms + (event.duration_ms ?? 0);
+  for (const event of events) {
+    if (cohort.has(event.id) && event.operation === 'delete' && event.status === 204) {
+      deleted.set(event.id, Math.min(completed(event), deleted.get(event.id) ?? Infinity));
+    }
+  }
+  return events.filter((event) => cohort.has(event.id) &&
+    ((event.operation === 'survival' && event.outcome !== 'retired') ||
+      (['delete', 'exec', 'pause', 'resume'].includes(event.operation) && event.status === 404 &&
+        completed(event) < (deleted.get(event.id) ?? Infinity))));
+}
+
 export function finishSandboxDelete(vm, status, requested) {
   vm.end ??= status === 404 ? vm.lastLiveAt ?? vm.born : requested;
 }
@@ -303,16 +318,25 @@ const specificFaultChecks = {
   'clock-skew': ['host skew was observed and the clock restored'],
   'runner-loss': ['runner lost transport during partition', 'independent data-plane probe remained available'],
   'spot-notice': ['consumer observed the interruption notice', 'new creates receive the Spot drain reason'],
-  upgrade: ['next version installed under load', 'injected upgrade rolled back with original VMs'],
+  upgrade: ['next version installed under load', 'injected upgrade rolled back with original VMs', 'pre-fault sandboxes survived'],
 };
 
-export function requiredFaultChecks(name) {
+export const nodeRestartFault = (name) => name === 'kill-node' || name === 'restart-node';
+export const nodeContinuityCheck = 'pre-fault sandbox processes and guests preserved';
+
+export function faultScenario(name, preservesNode) {
   const spec = Object.hasOwn(scenarios, name) && scenarios[name];
+  return nodeRestartFault(name) && preservesNode ? { ...spec, losesFleet: false } : spec;
+}
+
+export function requiredFaultChecks(name, preservesNode = false) {
+  const spec = faultScenario(name, preservesNode);
   if (!spec) return [];
   return [...commonFaultChecks, ...(specificFaultChecks[name] ?? []),
     ...(spec.service ? ['service process replaced'] : []),
     ...(spec.hook && ['runner-loss', 'spot-notice'].includes(name) ? ['injector restored the faulted path'] : []),
     ...(spec.losesFleet ? ['pre-fault sandbox VMMs gone', 'warm pool repopulated'] : []),
+    ...(name === 'upgrade' || (nodeRestartFault(name) && preservesNode) ? [nodeContinuityCheck] : []),
     ...(spec.preserve ? ['surviving sentinels preserved'] : []),
     ...(spec.held ? ['existing guest work served throughout the held fault'] : []),
     ...(spec.storage ? ['storage impairment confirmed', 'create behavior during confirmed storage fault',
@@ -326,6 +350,7 @@ const count = (value) => Number.isSafeInteger(value) && value >= 0;
 const isRate = (value) => nonnegative(value) && value <= 1;
 const sha256 = (value) => typeof value === 'string' && /^[0-9a-f]{64}$/.test(value);
 const validPid = (value) => Number.isSafeInteger(value) && value > 0;
+const guestBootId = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 const sameIds = (expected, actual) => Array.isArray(expected) && Array.isArray(actual) && expected.length > 0 &&
   expected.length === actual.length && new Set(actual).size === actual.length && expected.every((id) => actual.includes(id));
 
@@ -389,7 +414,8 @@ function scenarioEvidence(fault, spec, checks, format) {
       row.error?.details?.resource === 'spot interruption');
   }
   if (name === 'upgrade') {
-    const { rollback, forward, instances_before, instances_after, active_sandboxes } = injection;
+    const { rollback, forward, instances_before, instances_after, active_sandboxes,
+      guest_boot_ids_before, guest_boot_ids_after } = injection;
     if (!Array.isArray(active_sandboxes)) return false;
     const ids = active_sandboxes.map((vm) => vm?.id);
     return injection.installed === true && injection.stock_installer === true &&
@@ -402,10 +428,13 @@ function scenarioEvidence(fault, spec, checks, format) {
       injection.after_sha256 === injection.candidate_sha256 &&
       sameIds(ids, Object.keys(instances_before ?? {})) &&
       sameIds(ids, Object.keys(instances_after ?? {})) && sameIds(ids, Object.keys(rollback.instances ?? {})) &&
+      [guest_boot_ids_before, rollback.guest_boot_ids, guest_boot_ids_after].every((boots) => sameIds(ids, Object.keys(boots ?? {}))) &&
       active_sandboxes.some((vm) => vm?.state === 'running') &&
       ids.every((id) => {
         const prior = instances_before[id];
-        return typeof prior?.instance_id === 'string' && validPid(prior.pid) && validPid(prior.start_ticks) &&
+        const boot = guest_boot_ids_before[id];
+        return guestBootId.test(boot ?? '') && rollback.guest_boot_ids[id] === boot && guest_boot_ids_after[id] === boot &&
+          typeof prior?.instance_id === 'string' && validPid(prior.pid) && validPid(prior.start_ticks) &&
           [instances_after[id], rollback.instances[id]].every((vm) => vm?.instance_id === prior.instance_id &&
             vm.pid === prior.pid && vm.start_ticks === prior.start_ticks);
       });
@@ -418,9 +447,9 @@ export function scoreFault(fault, format) {
   if (fault.status === 'fail' || (Array.isArray(fault.checks) && fault.checks.some((check) => check?.passed === false &&
       (check.name !== 'three fresh create and exec round trips' || fault.recovery?.status !== 'unobserved'))) ||
       fault.resource_audit?.leaks?.length || fault.leaks?.length || fault.unexpected_deaths?.length) return 'fail';
-  const spec = Object.hasOwn(scenarios, fault.name) && scenarios[fault.name];
+  const spec = faultScenario(fault.name, fault.preserves_node);
   if (format !== evidenceFormat || !spec || fault.status === 'incomplete' || !Array.isArray(fault.checks) ||
-      !requiredFaultChecks(fault.name).every((name) => {
+      !requiredFaultChecks(fault.name, fault.preserves_node).every((name) => {
         const matches = fault.checks.filter((check) => check?.name === name);
         return matches?.length === 1 && matches[0].passed === true;
       }) || fault.checks.some((check) => check?.passed !== true)) return 'incomplete';
@@ -538,12 +567,13 @@ export function releaseGate(sli, faults, leaks, durationMs, release, provenance,
     if (!valid || result.success + absent === 0) insufficient.push(name);
   }
   need('24 hours of soak', nonnegative(durationMs) && durationMs >= 24 * 3_600_000);
+  need('verified runtime build', proof.runtimeBuildVerified === true);
   need('final resource checkpoint', Array.isArray(leaks) && proof.finalVerified === true);
   if (Array.isArray(leaks) && leaks.length) failed.push('final resource leaks');
   for (const name of Object.keys(scenarios)) {
     const runs = faults.filter((fault) => fault.name === name).map((fault) => scoreFault(fault, proof.format));
     // Releases without a compatible predecessor use the documented drain procedure.
-    if (name === 'upgrade' && runs.length === 0) continue;
+    if (name === 'upgrade' && runs.length === 0 && proof.upgradeRequired === false) continue;
     if (runs.includes('fail')) failed.push(name);
     if (!runs.includes('pass') && !(
       ['sqlite-fsync', 'sqlite-read-only'].includes(name) && faults.some((fault) =>
