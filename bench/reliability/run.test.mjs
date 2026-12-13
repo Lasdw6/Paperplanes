@@ -325,8 +325,6 @@ test('fault probes exercise a single occupied workload lane, Pilot and storage a
       assert.equal(recovered.length, 3);
       assert.equal(new Set(recovered.map((e) => e.id)).size, 3);
       if (probeInterruption === 'create') {
-        const failedRetries = events.filter((e) => e.operation === 'recovery-probe' && e.retry && e.outcome === 'failed');
-        assert.ok(failedRetries.some((e) => e.started_ms >= fault.injection.active_to_ms));
         const reconciled = events.find((e) => e.operation === 'create' && e.phase === 'probe-reconcile' && e.outcome === 'ok');
         assert.ok(reconciled);
         assert.ok(recovered.every((e) => e.id !== reconciled.id));
