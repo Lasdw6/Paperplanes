@@ -134,7 +134,7 @@ for (const scenario of ['backdated', 'sample-race']) {
   });
 }
 
-async function runProbeScenario(t, name, admissionLimit) {
+async function runProbeScenario(t, name, admissionLimit, probeInterruption) {
   const dir = mkdtempSync(join(tmpdir(), 'paperplanes-probes-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const out = join(dir, 'soak');
@@ -181,6 +181,11 @@ else if (action === 'fault') {
 
   let probePeak = 0;
   const isProbe = (vm) => vm.labels['bench.reliability.role'] === 'recovery-probe';
+  const interruptProbe = (vm, operation) => {
+    if (!vm || probeInterruption !== operation || !isProbe(vm)) return false;
+    const { active_to_ms } = JSON.parse(readOptional(windowFile) ?? '{}');
+    return Date.now() >= active_to_ms - 500 && Date.now() < active_to_ms + 1500;
+  };
   const api = createServer(async (request, response) => {
     const reply = (status, data) => response.writeHead(status, { 'Content-Type': 'application/json' }).end(JSON.stringify(data));
     const path = new URL(request.url, 'http://localhost');
@@ -188,6 +193,7 @@ else if (action === 'fault') {
     const body = [];
     for await (const chunk of request) body.push(chunk);
     if (request.method === 'DELETE') {
+      if (interruptProbe(live.get(id), 'delete')) return request.socket.destroy();
       const existed = live.delete(id);
       saveLive();
       return reply(existed ? 204 : 404);
@@ -208,6 +214,7 @@ else if (action === 'fault') {
       return reply(200, { exit_code: 0, stdout: vm.marker });
     }
     const next = { id: randomUUID(), state: 'running', labels: data.labels, created_at_ms: Date.now(), ready: true };
+    if (interruptProbe(next, 'create')) return request.socket.destroy();
     if (isProbe(next) && name === 'near-full-sandboxes') {
       const window = JSON.parse(readOptional(windowFile) ?? '{}');
       if (Date.now() >= window.active_from_ms && Date.now() < window.active_to_ms) {
@@ -257,11 +264,13 @@ function readOptional(file) {
 }
 
 test('fault probes exercise a single occupied workload lane, Pilot and storage admission',
-  { ...fixtureOptions, concurrency: 3, timeout: 85_000 }, async (t) => {
+  { ...fixtureOptions, concurrency: 5, timeout: 85_000 }, async (t) => {
     await Promise.all([
       ['pilot-loss', 2], ['near-full-sandboxes', 2], ['pilot-loss', 1],
-    ].map(([name, admissionLimit]) => t.test(`${name} with admission limit ${admissionLimit}`, async (t) => {
-      const { report, events, summary, probePeak } = await runProbeScenario(t, name, admissionLimit);
+      ['kill-server', 2, 'create'], ['kill-server', 2, 'delete'],
+    ].map(([name, admissionLimit, probeInterruption]) => t.test(
+      `${name} with admission limit ${admissionLimit}${probeInterruption ? ' and failed probe ' + probeInterruption : ''}`, async (t) => {
+      const { report, events, summary, probePeak } = await runProbeScenario(t, name, admissionLimit, probeInterruption);
       const [fault] = report.faults;
       assert.equal(report.error, undefined);
       assert.equal(report.cleanup_error, undefined);
@@ -303,10 +312,21 @@ test('fault probes exercise a single occupied workload lane, Pilot and storage a
         e.started_ms >= fault.injection.active_to_ms);
       assert.equal(recovered.length, 3);
       assert.equal(new Set(recovered.map((e) => e.id)).size, 3);
+      if (probeInterruption === 'create') {
+        const failedRetries = events.filter((e) => e.operation === 'recovery-probe' && e.retry && e.outcome === 'failed');
+        assert.ok(failedRetries.some((e) => e.started_ms >= fault.injection.active_to_ms));
+        const reconciled = events.find((e) => e.operation === 'create' && e.phase === 'probe-reconcile' && e.outcome === 'ok');
+        assert.ok(reconciled);
+        assert.ok(recovered.every((e) => e.id !== reconciled.id));
+      }
+      if (probeInterruption === 'delete') {
+        assert.ok(events.some((e) => e.operation === 'recovery-probe' && e.phase === 'probe-cleanup' &&
+          e.outcome === 'failed' && e.started_ms >= fault.injection.active_to_ms));
+      }
       if (name === 'pilot-loss') {
         assert.ok(fault.probes_during.verified_round_trips > 0);
         assert.equal(fault.recovery_ms, 0);
-      } else {
+      } else if (name === 'near-full-sandboxes') {
         assert.ok(fault.probes_during.capacity_rejections > 0);
         assert.equal(fault.probes_during.capacity_by_scope.host, fault.probes_during.capacity_rejections);
         assert.equal(fault.probes_during.verified_round_trips, 0);

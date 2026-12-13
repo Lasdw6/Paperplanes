@@ -25,6 +25,13 @@ export const scenarios = {
   upgrade: { max_ms: 180_000, hook: true },
 };
 
+export function killVmmTargets(candidates) {
+  const sentinels = candidates.filter((vm) => vm.role === 'agent' || vm.role === 'parked');
+  if (sentinels.length === 0) return [];
+  if (sentinels.length === 1) return candidates.filter((vm) => vm.role === 'ci');
+  return candidates;
+}
+
 export function createOutcome(status, data) {
   if (status === 409 && data?.error?.code === 'capacity_exceeded') return 'capacity';
   return status === 201 && typeof data?.id === 'string' && data.state === 'running' ? 'ok' : 'failed';

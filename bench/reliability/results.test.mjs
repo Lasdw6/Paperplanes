@@ -1,7 +1,18 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { attemptFault, checkCredits, createOutcome, execOutcome, exposure, freshContinuity, leftovers, offlineSli, recoveryAfter, recoveryProbeRole, releaseGate, simultaneousRoleExposure, SliCounters, SoakCounters, storageAdmissions } from './results.mjs';
+import { attemptFault, checkCredits, createOutcome, execOutcome, exposure, freshContinuity, killVmmTargets, leftovers, offlineSli, recoveryAfter, recoveryProbeRole, releaseGate, simultaneousRoleExposure, SliCounters, SoakCounters, storageAdmissions } from './results.mjs';
 import { rebootInterruption } from './interruptions.mjs';
+
+test('VMM victims leave an independent durable sentinel at two lanes', () => {
+  const ci = { id: 'ci', role: 'ci' };
+  const agent = { id: 'agent', role: 'agent' };
+  const parked = { id: 'parked', role: 'parked' };
+  assert.deepEqual(killVmmTargets([agent, ci]), [ci]);
+  assert.deepEqual(killVmmTargets([ci, parked]), [ci]);
+  assert.deepEqual(killVmmTargets([agent, parked, ci]), [agent, parked, ci]);
+  assert.deepEqual(killVmmTargets([agent]), []);
+  assert.deepEqual(killVmmTargets([ci]), []);
+});
 
 test('simultaneous role coverage requires real overlapping steady sandbox lifetimes', () => {
   const roles = [

@@ -77,6 +77,8 @@ when the VM shut down early.
 
 Use the [stock installation](../../docs/install.md), its bundled `agent` profile and a dedicated empty fleet. Keep the stock admission limits, warm and network pools, disk settings, guest settings and restart policy. Use a separate Linux runner for host reboot, crash and network loss. Synchronize the runner and host clocks. Install the host scripts under a root-owned directory, retaining their `density/host.py` and `reliability/host.py` paths. Keep `packages.sh` beside the reliability host helper. The runner needs noninteractive SSH and `sudo -n` for those helpers. Use `--local` in place of `--host` when both endpoints are in WSL.
 
+For a systemd-managed SSH API relay, use `Restart=always` with a retry delay and `StartLimitIntervalSec=0` on the dedicated relay service. Check that the API listener reconnects after the installed reboot preflight.
+
 After installing dependencies, run `sudo bash bench/reliability/packages.sh hold` on the runner and run the installed copy on the fixture. The guard masks Ubuntu's automatic update units across reboots, holds unattended-upgrades and needrestart, and puts needrestart in list-only mode. Release runs verify the guard and check for package activity before and after the soak. Use `--package-guard` for rehearsals. If the runner stops unexpectedly, collect `packages.sh status` and its stderr on both machines before restoring. Run `sudo bash packages.sh restore` on both machines after the final checkpoint.
 
 ~~~sh
@@ -170,13 +172,15 @@ All scenarios require recovery round trips, SQLite `quick_check` and a resource 
 
 The fault matrix reports **recovered** for three in-budget round trips after the last unsuccessful probe, using the new service or boot generation where required. It reports **did not recover** for observed failures without a qualifying streak by the deadline, and **unobserved** when the evidence is insufficient, including zero attempts or an incomplete streak with no observed failure. Zero attempts inside a confirmed impairment are recorded explicitly.
 
+Use at least two calibrated workload lanes for `kill-vmm` so a seeded victim and an independent sentinel are available.
+
 For reboot and crash-host, the runner observes the new boot ID over SSH for up to 30 minutes. It reports elapsed time from the scheduled reset to the first observed new boot, from that observation to the recovery streak, and the sum. The 180-second runtime budget starts at platform return and includes offline disk verification and crash-guard release. SSH polling bounds the platform return estimate.
 
 | Scenario | Pass check and recovery budget | Current runtime behavior |
 | --- | --- | --- |
 | `kill-node` | Former VMMs and reservations reclaimed, warm pool recovers ≤90 s | Systemd restarts the node. Startup removes old cgroups, jails and network state. Server maintenance retires missing VM rows. Live sandboxes are lost. |
 | `kill-server` | Existing VMs and data survive, fresh work ≤30 s | The separate node keeps VMs alive and the API opens the SQLite WAL. Startup reconciliation reclaims unpublished creates. A keyed retry can recover the original ID during the 60-second publication grace. [#29](https://github.com/Lasdw6/Paperplanes/issues/29) |
-| `kill-vmm` | Random acknowledged victim dies and its resources clear, other VMs survive, fresh work ≤60 s | The node reaps the process and releases its resources. The API retires the reservation and reports the sandbox as dead. [#59](https://github.com/Lasdw6/Paperplanes/issues/59) |
+| `kill-vmm` | A seeded victim dies and its resources clear, at least one separate agent or parked sentinel survives with its marker, and fresh work recovers within 60 s | The injector selects a victim without consuming the last durable sentinel. The node reaps the process and releases its resources. The API retires the reservation and reports the sandbox as dead. [#59](https://github.com/Lasdw6/Paperplanes/issues/59) |
 | `restart-node` | Former fleet reclaimed, warm pool and fresh work ≤90 s | Node restart discards live and paused VMs. Completed snapshots persist. |
 | `restart-server` | VMs and marker data survive, fresh work ≤30 s | API and node have separate systemd services. Existing VMMs keep running. |
 | `restart-pilot` | Pilot leaves and rejoins the console with a new PID, existing local guest work continues, fresh work ≤30 s | The installed Pilot service stops during the hold, then starts and reconnects. |
