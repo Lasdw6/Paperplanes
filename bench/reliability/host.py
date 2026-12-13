@@ -117,7 +117,8 @@ def process(pid):
 
 def executable_file_id(binary):
     stat = os.fstat(binary.fileno())
-    fields = (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+    # The kernel's block-device number can change when the same disk reboots.
+    fields = (stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
     return sha256(repr(fields).encode()).hexdigest()
 
 
