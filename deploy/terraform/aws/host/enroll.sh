@@ -15,6 +15,9 @@ setup_pilot() {
 
 [[ "${BASH_SOURCE[0]}" == "$0" ]] || return 0
 
+# shellcheck source=deploy/terraform/aws/host/durable_files.sh
+source /usr/local/lib/paperplanes/durable_files.sh
+
 if [[ $EUID != 0 || ( $# != 3 && $# != 5 ) ]]; then
     echo "Usage: sudo paperplanes-enroll PILOT_ZIP TRUST_JSON VERIFIED_SHA256 [TLS_FULLCHAIN TLS_KEY]" >&2
     exit 2
@@ -31,7 +34,7 @@ if [[ -z "${PPR_FLEET_HOST_KEY:-}" ]]; then
         exit 1
     }
 fi
-exec 9>"$credentials/enroll.lock"
+exec 9<>"$credentials/enroll.lock"
 flock -n 9
 
 endpoint="$(jq -er .endpoint_mode "$config")"
@@ -80,24 +83,24 @@ if ! id pilot >/dev/null 2>&1; then
     useradd --system --user-group --no-create-home --shell /usr/sbin/nologin pilot
 fi
 install -d -m 0750 -o root -g pilot /etc/pilot
+sync -- /etc/pilot /etc
 runtime=/etc/paperplanes
 for purpose in lifecycle customer-delete trust-admin operator; do
     bearer="$credentials/$purpose"
     if [[ ! -s "$bearer" ]]; then
-        openssl rand -hex 32 > "$bearer.tmp"
-        mv "$bearer.tmp" "$bearer"
+        durable_write 0600 "$bearer" openssl rand -hex 32
     fi
     digest="$(tr -d '\n' < "$bearer" | sha256sum | cut -d ' ' -f 1)"
     jq -n --arg sha "$digest" '[{scope:"admin",sha256:$sha}]' > "$stage/token.json"
-    install -m 0640 -o root -g paperplanes "$stage/token.json" "$runtime/$purpose.tokens.json"
+    durable_install 0640 "$stage/token.json" "$runtime/$purpose.tokens.json" -o root -g paperplanes
     if [[ "$purpose" != operator ]]; then
-        install -m 0640 -o root -g pilot "$bearer" "/etc/pilot/hosted-$purpose.token"
+        durable_install 0640 "$bearer" "/etc/pilot/hosted-$purpose.token" -o root -g pilot
     fi
 done
 if [[ ! -f "$runtime/session.pkcs8" ]]; then
     openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 |
         openssl pkcs8 -topk8 -nocrypt -outform DER -out "$stage/session.pkcs8"
-    install -m 0640 -o root -g paperplanes "$stage/session.pkcs8" "$runtime/session.pkcs8"
+    durable_install 0640 "$stage/session.pkcs8" "$runtime/session.pkcs8" -o root -g paperplanes
 fi
 
 retained_mib=$(( $(jq -er .sandbox_gib "$config") * 1024 - 8 * 1024 ))
@@ -116,8 +119,9 @@ jq --argjson retained "$retained_mib" '{
 if [[ "$endpoint" == private ]]; then
     openssl x509 -in "$4" -noout -checkhost "$hostname" | grep -F 'does match certificate' >/dev/null
     install -d -m 0700 /etc/nginx/paperplanes-tls
-    install -m 0600 "$4" /etc/nginx/paperplanes-tls/fullchain.pem
-    install -m 0600 "$5" /etc/nginx/paperplanes-tls/key.pem
+    durable_install 0600 "$4" /etc/nginx/paperplanes-tls/fullchain.pem
+    durable_install 0600 "$5" /etc/nginx/paperplanes-tls/key.pem
+    sync -- /etc/nginx
     listener='listen 443 ssl;'
     tls='ssl_certificate /etc/nginx/paperplanes-tls/fullchain.pem;
     ssl_certificate_key /etc/nginx/paperplanes-tls/key.pem;
@@ -127,7 +131,7 @@ else
     tls=''
 fi
 
-cat > "$stage/nginx.conf" <<EOF
+durable_write 0644 /etc/nginx/conf.d/paperplanes-data.conf cat <<EOF
 server {
     $listener
     $tls
@@ -150,16 +154,16 @@ server {
     location / { return 404; }
 }
 EOF
-install -m 0644 "$stage/nginx.conf" /etc/nginx/conf.d/paperplanes-data.conf
 nginx -t
-printf '%s\n' "$3" > "$credentials/hosted-trust.sha256"
-install -m 0640 -o root -g paperplanes "$stage/hosted.json" "$runtime/hosted.json"
+durable_write preserve "$credentials/hosted-trust.sha256" printf '%s\n' "$3"
+durable_install 0640 "$stage/hosted.json" "$runtime/hosted.json" -o root -g paperplanes
 install -d -m 0755 /etc/systemd/system/paperplanes-server.service.d
-cat > /etc/systemd/system/paperplanes-server.service.d/10-hosted.conf <<'EOF'
+durable_write preserve /etc/systemd/system/paperplanes-server.service.d/10-hosted.conf cat <<'EOF'
 [Service]
 ExecStart=
 ExecStart=/usr/local/bin/paperplanes server --database /var/lib/paperplanes/server/runtime.sqlite3 --token-file /etc/paperplanes/runtime-tokens.json --profiles-dir /etc/paperplanes/profiles --max-sandboxes ${MAX_SANDBOXES} --hosted-config /etc/paperplanes/hosted.json
 EOF
+sync -- /etc/systemd/system
 systemctl daemon-reload
 systemctl restart paperplanes-server
 curl -fsS --retry 10 --retry-connrefused http://127.0.0.1:8080/healthz >/dev/null
@@ -167,4 +171,6 @@ curl -fsS --retry 10 --retry-connrefused http://127.0.0.1:8080/healthz >/dev/nul
 setup_pilot "$credentials" "$stage" "$trust" "$3" "$authority_key"
 systemctl enable --now nginx
 systemctl reload nginx
+# Persist nginx's enablement and the files written by Pilot setup.
+sync
 pilot status
