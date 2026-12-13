@@ -4,7 +4,8 @@ import { createInterface } from 'node:readline';
 import { parseArgs } from 'node:util';
 import { createGunzip } from 'node:zlib';
 import { hostInterruptionFor } from './interruptions.mjs';
-import { attemptFault, latency as percentiles, recoveryProbeRole, scenarios } from './results.mjs';
+import { verifyArchive } from './archive.mjs';
+import { attemptFault, evidenceFormat, latency as percentiles, missingInventories, recoveryProbeRole, releaseGate, scenarios, unattributedNetwork, verifiedExec } from './results.mjs';
 
 const { values: options } = parseArgs({ options: {
   version: { type: 'string' }, component: { type: 'string', default: 'runtime' },
@@ -63,10 +64,10 @@ const faultExpectations = {
   'spot-notice': 'Observe the interruption notice and report drain behavior',
   upgrade: 'Exercise the published installer and verify service and catalog recovery',
 };
-const requiredFaults = ['kill-server', 'restart-server', 'restart-pilot', 'pilot-loss', 'near-full-sandboxes',
-  'host-memory-pressure', 'guest-oom', 'clock-skew', 'crash-host'];
 const runtimeHash = soak.host?.services?.['paperplanes-server']?.sha256;
 const byFault = new Map();
+const requiredFaults = ['kill-server', 'restart-server', 'restart-pilot', 'pilot-loss', 'near-full-sandboxes',
+  'host-memory-pressure', 'guest-oom', 'clock-skew', 'crash-host'];
 const runIds = new Set();
 for (const report of [soak, ...repeats]) {
   if (!report.run_id || runIds.has(report.run_id) || !Array.isArray(report.faults) ||
@@ -128,12 +129,13 @@ async function execTail(file) {
     if (!line) continue;
     const event = JSON.parse(line);
     if (event.operation !== 'exec' || event.role === recoveryProbeRole || !['ok', 'timeout'].includes(event.outcome) ||
+        (soak.evidence_format === evidenceFormat && !verifiedExec(event, soak.evidence_format)) ||
         !Number.isFinite(event.duration_ms) || !Number.isFinite(event.elapsed_ms) ||
         event.elapsed_ms < 0 || event.elapsed_ms >= soak.duration_ms ||
         hostInterruptionFor(event, soak.host_interruptions ?? [])) continue;
     const sample = { duration_ms: event.duration_ms, phase: event.phase };
     all.push(sample);
-    const fault = soak.evidence_format === 2 ? attemptFault(event, soak.faults) : event.fault;
+    const fault = soak.evidence_format === evidenceFormat ? attemptFault(event, soak.faults) : event.fault;
     if (fault === undefined) steady.push(sample);
   }
   const rows = [];
@@ -201,17 +203,27 @@ const matchingRelease = [metadata.runtime, metadata.pilot].every((item) =>
   hex(runtimeHash, 64) && metadata.runtime.binary_sha256 === runtimeHash &&
   metadata.runtime.artifact_sha256 === runtimeHash &&
   hex(metadata.runtime.guest_image_sha256, 64);
-const allFaultsObserved = requiredFaults.every((name) => byFault.get(name)?.some((fault) =>
-  ['pass', 'fail'].includes(fault.status) && fault.checks?.some((check) => check.name === 'fault applied' && check.passed)));
-const fullCoverage = soak.measured_ms >= 21_600_000 && allFaultsObserved && lease?.attempts > 0 &&
-  !lease.results.some((trial) => trial.cleanup_error) && !soak.error && !soak.cleanup_error && !soak.host_state_error &&
-  !soak.host_interruptions?.some((item) => item.terminal) &&
-  Array.isArray(soak.final_leaks) && matchingRelease && metadata.evidence?.soak && metadata.evidence?.lease;
-const failedLease = !lease || lease.success !== lease.trials;
-const eligibleProvenance = [soak, ...repeats, ...interruptedSoaks].every((run) =>
-  run.provenance === 'clean' || (run.provenance === undefined && run.evidence_format !== 2));
-const accepted = eligibleProvenance && fullCoverage &&
-  ((soak.gate?.status === 'pass' && !failedLease) || Boolean(metadata.owner_decision));
+const eligibleProvenance = soak.evidence_format === evidenceFormat && soak.provenance === 'clean' &&
+  soak.hooks_verified === true;
+const archiveVerified = Boolean(soak.gate_evidence && eligibleProvenance && await verifyArchive(dirname(options.soak), soak));
+const recordedGate = soak.gate_evidence && releaseGate(soak.slis?.steady, soak.faults, soak.final_leaks,
+  soak.measured_ms, soak.gate?.mode === 'release', soak.provenance, {
+    ...soak.gate_evidence,
+    format: soak.evidence_format,
+    revision: soak.revision,
+    helperSha256: soak.host?.helper_sha256,
+    hooksVerified: soak.hooks_verified,
+    archived: archiveVerified,
+    finalVerified: missingInventories(soak.final_checkpoint).length === 0 &&
+      unattributedNetwork(soak.final_checkpoint).length === 0 && soak.final_checkpoint?.sqlite?.quick_check?.length === 1 && soak.final_checkpoint.sqlite.quick_check[0] === 'ok' &&
+      soak.final_credits?.ok === true,
+  });
+const leaseVerified = Number.isSafeInteger(lease?.trials) && lease.trials > 0 &&
+  !lease.error && lease.attempts === lease.trials && lease.success === lease.trials && lease.results.length === lease.trials &&
+  lease.results.every((trial) => trial.outcome === 'ok' && !trial.cleanup_error);
+const shownGate = soak.gate?.status === 'pass' ? recordedGate?.status ?? 'incomplete' : soak.gate?.status;
+const accepted = eligibleProvenance && recordedGate?.status === 'pass' && soak.gate?.status === 'pass' &&
+  leaseVerified && matchingRelease && metadata.evidence?.soak && metadata.evidence?.lease;
 const results = [soak.slis?.steady, soak.slis?.all];
 const row = (name, format) => [name, ...results.map((result) => format(result ?? {}))];
 const slis = table(['SLI', 'Steady state', 'All windows'], [
@@ -290,7 +302,10 @@ const fields = {
         link('Issue', fault.status === 'fail' ? metadata.issues?.[name] : undefined)]);
     })),
   disposition: [
-    ...(!eligibleProvenance ? ['- Release evidence is ineligible because a run has dirty or unavailable harness provenance.'] : []),
+    ...(soak.provenance && soak.provenance !== 'clean'
+      ? ['- Release evidence is ineligible because a run has dirty or unavailable harness provenance.'] : []),
+    ...(soak.evidence_format === evidenceFormat && soak.hooks_verified !== true
+      ? ['- Release evidence is ineligible because a hook fingerprint is unverified.'] : []),
     '- Evidence ' + Object.entries(metadata.evidence ?? {}).map(([label, url]) => link(label, url)).join(' · '),
     ...Object.entries(metadata.follow_ups ?? {}).map(([label, url]) => '- Follow-up ' + link(label, url)),
     '- Final resource findings ' + text(soak.final_leaks?.join(', ') || (soak.final_leaks ? 'none' : 'unmeasured')),
@@ -316,7 +331,7 @@ function render(component, version, directory) {
     title: (component === 'pilot' ? 'Pilot' : 'Runtime') + ' ' + version + ' reliability report',
     eligibility: `<!-- paperplanes-reliability ${component} ${version} ${accepted ? 'accepted' : 'pending'} -->\n\n` +
       (matchingRelease ? `<!-- tested-artifact ${subject.commit} ${subject.artifact_sha256} -->\n\n` : '') +
-      'Soak gate **' + text(soak.gate?.status ?? 'incomplete') + '**. Release evidence **' + (accepted ? 'accepted' : 'pending') + '**.',
+      'Soak gate **' + text(shownGate ?? 'incomplete') + '**. Release evidence **' + (accepted ? 'accepted' : 'pending') + '**.',
   };
   return { path: join(directory, version + '.md'), body: reportTemplate.replace(/\{\{(\w+)\}\}/g, (_, key) => reportFields[key]) };
 }

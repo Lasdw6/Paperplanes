@@ -133,18 +133,28 @@ def resources(storage, node):
         groups[group.name] = [process(pid) for pid in pids
                               if read(f"/proc/{pid}/comm") == "firecracker\n"]
     mounts = set()
-    for pid in {1, node, *(p["pid"] for group in groups.values() for p in group)} - {0}:
+    jail_root = str(storage / "jails") + "/"
+    for character in (chr(92), " ", chr(9), chr(10)):
+        jail_root = jail_root.replace(character, chr(92) + f"{ord(character):03o}")
+    vmm_instances = {process["pid"]: instance for instance, group in groups.items() for process in group}
+    for pid in {1, node, *vmm_instances} - {0}:
         for line in (read(f"/proc/{pid}/mountinfo") or "").splitlines():
             fields = line.split()
             # Include both a jailer's private mount namespace and host-visible bindings.
-            if (pid not in (1, node) and fields[4] == "/") or any(
-                (str(storage / "jails") + "/") in field for field in fields[3:5]
-            ):
-                mounts.add((pid, fields[3], fields[4]))
+            paths = fields[3:5]
+            instances = {field.split(jail_root, 1)[1].split("/", 1)[0] for field in paths if jail_root in field}
+            if pid in vmm_instances and fields[4] == "/":
+                instances.add(vmm_instances[pid])
+            for instance in instances:
+                mounts.add((pid, instance, *paths))
     netns = sorted(p.name for p in Path("/run/netns").glob("pp-*"))
     host_veths = sorted(p.name for p in Path("/sys/class/net").glob("ppv*"))
     return {"jails": jails, "cgroups": groups, "netns": netns,
-            "host_veths": host_veths, "mounts": sorted(mounts)}
+            "host_veths": host_veths, "mounts": [
+                {"pid": pid, "instance_id": instance if VM_ID.fullmatch(instance) else None,
+                 "root": root, "mount_point": mount_point}
+                for pid, instance, root, mount_point in sorted(mounts)
+            ]}
 
 
 def sql_inventory(check=False):
@@ -563,6 +573,7 @@ def main():
     sub = parser.add_subparsers(dest="action", required=True)
     sub.add_parser("metadata")
     sub.add_parser("sample").add_argument("--check", action="store_true")
+    sub.add_parser("generation").add_argument("service", choices=(*SERVICES, "pilot"))
     for action in ("crash-arm", "crash-restore"):
         sub.add_parser(action).add_argument("run_id", type=lambda value: str(UUID(value)))
     sub.add_parser("boot-id")
@@ -595,8 +606,11 @@ def main():
                   "mount": command("findmnt", "-n", "-o", "SOURCE,FSTYPE,OPTIONS", "-T", str(storage))}
     elif args.action == "sample":
         result = sample(storage_path(), args.check)
+    elif args.action == "generation":
+        pid = service_pid("pilot.service" if args.service == "pilot" else args.service)
+        result = {"pid": pid, "unix_ms": time.time_ns() // 1_000_000}
     else:
-        result = inject(args, storage_path())
+        result = {"applied": True, **inject(args, storage_path())}
     print(json.dumps(result, separators=(",", ":")))
 
 

@@ -6,7 +6,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { gunzipSync } from 'node:zlib';
-import { archiveEvidence, archiveInputs, archiveLogs, hookEvidence } from './archive.mjs';
+import { archiveEvent, archiveHost, archiveInputs, archiveLogs, archiveReport, hookEvidence, verifyArchive } from './archive.mjs';
+import { leftovers } from './results.mjs';
 
 function fixture(t) {
   const dir = mkdtempSync(join(tmpdir(), 'paperplanes-archive-'));
@@ -34,12 +35,13 @@ test('canonical hook fingerprints distinguish public settings and ignore secret 
 
 test('inline diagnostic credentials are digested while structured evidence remains available', () => {
   const message = 'remote adapter refused inline api_key=opaque-fixture-inline-key';
-  const evidence = archiveEvidence({ operation: 'exec', status: 500, stderr: message,
-    error: { code: 'ECONNRESET', message, api_key: 'opaque-fixture-inline-key' },
-    resource_audit: { status: 'complete' } });
+  const evidence = archiveEvent({ operation: 'exec', status: 500, stderr: message,
+    error: { code: 'ECONNRESET', message, api_key: 'opaque-fixture-inline-key' } });
   const expected = 'sha256:' + createHash('sha256').update(message).digest('hex');
-  assert.deepEqual(evidence, { operation: 'exec', status: 500, stderr: expected,
-    error: { code: 'ECONNRESET', message: expected }, resource_audit: { status: 'complete' } });
+  assert.equal(evidence.stderr, expected);
+  assert.equal(evidence.error.code, 'ECONNRESET');
+  assert.equal(evidence.error.message, expected);
+  assert.match(evidence.error.extra_sha256, /^[a-z0-9]{64}$/);
   assert.ok(!JSON.stringify(evidence).includes('opaque-fixture-inline-key'));
 });
 
@@ -55,19 +57,23 @@ test('dirty YAML and secret shapes in inputs and diagnostics never enter archive
   writeFileSync(yaml, 'port: 1234\n');
   const old = join(source, 'old.mjs');
   writeFileSync(old, 'export const old = true;\n');
+  const trackedSecret = 'AKIA0000000000000002';
+  const trackedPath = join(source, trackedSecret + '.yaml');
+  writeFileSync(trackedPath, 'port: 1234\n');
   git('add', 'bench');
   git('-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', '-c', 'commit.gpgsign=false',
     'commit', '-qm', 'fixture');
   rmSync(old);
   const secrets = [
     'opaque-fixture-yaml-unquoted', 'opaque-fixture-json-value', 'opaque-fixture-env-value',
-    'opaque-fixture-bearer-value', 'AKIA0000000000000001',
+    '12345678-abcd-4abc-8def-0123456789ab', 'AKIA0000000000000001', trackedSecret,
   ];
   const payload = [
     'api_key: ' + secrets[0], JSON.stringify({ api_key: secrets[1] }), 'KEY=' + secrets[2],
     'Authorization: Bearer ' + secrets[3], 'access=' + secrets[4],
   ].join('\n');
   writeFileSync(yaml, payload);
+  writeFileSync(trackedPath, payload);
   const config = join(source, 'adapter.json');
   writeFileSync(config, JSON.stringify({ port: 1234, api_key: payload, nested: { [payload]: payload } }));
   const privatePath = join(source, secrets[1] + '.mjs');
@@ -75,27 +81,38 @@ test('dirty YAML and secret shapes in inputs and diagnostics never enter archive
   const executable = join(source, 'hook.sh');
   writeFileSync(executable, payload);
 
-  const archived = archiveEvidence({ operation: 'exec', status: 500, phase: payload, error: payload,
-    services: { 'paperplanes-node': { pid: 5, stderr: payload }, [secrets[2]]: payload },
-    injection: { stderr: payload, evidence: { [secrets[4]]: payload } }, report: payload });
-  const provenance = await archiveInputs(out, {
+  const [yamlSecret, jsonSecret, envSecret, bearerUuid, awsKey] = secrets;
+  const opaque = { key: bearerUuid, id: bearerUuid, scope: payload, status: payload, [awsKey]: payload };
+  const event = archiveEvent({ operation: 'exec', status: 500, phase: payload, error: { message: payload, details: opaque },
+    injection: opaque, stderr: payload });
+  const host = archiveHost({ services: { 'paperplanes-node': { pid: 5, stderr: payload }, [envSecret]: opaque },
+    mounts: [{ pid: 5, root: '/run/' + yamlSecret, mount_point: '/mount/' + jsonSecret }],
+    sqlite: { error: payload }, [awsKey]: opaque });
+  const report = archiveReport({ error: payload, density_report: trackedPath, host: { host: payload, mount: payload },
+    faults: [{ name: 'kill-node', injection: { details: opaque, stderr: payload }, checks: [{
+      name: 'fault applied', passed: true, evidence: opaque,
+    }] }] });
+  const { provenance } = await archiveInputs(out, {
     host: payload, options: { host: payload, key: payload }, density: { error: payload },
     fault_plan: [{ name: 'kill-node', hook: [executable, payload], hook_evidence: hookEvidence([executable, config, payload]) }],
     host_helper_sha256: payload, clone_hook_evidence: hookEvidence([executable, config, payload]),
   }, dir);
-  for (const file of ['events.jsonl', 'host.jsonl']) {
-    appendFileSync(join(out, file), JSON.stringify(archived) + '\n');
-  }
-  writeFileSync(join(out, 'report.json'), JSON.stringify(archived));
+  appendFileSync(join(out, 'events.jsonl'), JSON.stringify(event) + '\n');
+  appendFileSync(join(out, 'host.jsonl'), JSON.stringify(host) + '\n');
+  writeFileSync(join(out, 'report.json'), JSON.stringify(report));
+  assert.match(report.faults[0].injection.details, /^sha256:[a-f0-9]{64}$/);
   await archiveLogs(out);
 
   assert.equal(provenance, 'dirty');
   const { harness } = JSON.parse(readFileSync(join(out, 'run-inputs.json')));
   assert.equal(harness.revision, git('rev-parse', 'HEAD'));
   assert.equal(harness.provenance, 'dirty');
-  assert.ok(harness.changed_files.some((file) => file.path === 'bench/reliability/adapter.yaml' &&
-    file.sha256 === createHash('sha256').update(payload).digest('hex')));
-  assert.ok(harness.changed_files.some((file) => file.path === 'bench/reliability/old.mjs' && file.sha256 === null));
+  const sha = (value) => createHash('sha256').update(value).digest('hex');
+  assert.ok(harness.changed_files.some((file) => file.path_sha256 === sha('bench/reliability/adapter.yaml') &&
+    file.sha256 === sha(payload)));
+  assert.ok(harness.changed_files.some((file) =>
+    file.path_sha256 === sha('bench/reliability/old.mjs') && file.sha256 === null));
+  assert.ok(harness.changed_files.some((file) => file.path_sha256 === sha('bench/reliability/' + trackedSecret + '.yaml')));
   assert.ok(harness.changed_files.some((file) => file.path === undefined && /^[0-9a-f]{64}$/.test(file.path_sha256)));
   for (const file of readdirSync(out)) {
     const bytes = readFileSync(join(out, file));
@@ -105,4 +122,57 @@ test('dirty YAML and secret shapes in inputs and diagnostics never enter archive
     }
   }
   assert.ok(!readdirSync(out).includes('harness.patch'));
+});
+
+test('archive replay reconciles jail mounts using structured instance identity', () => {
+  const instance = '5a5a5a5a-abcd-4abc-8def-0123456789ab';
+  const snapshot = { mounts: [{ instance_id: instance, pid: 1,
+    root: '/path/credentials', mount_point: '/private/' + instance }],
+    sqlite: { active: {} }, node_diagnostics: { instances: [] }, cgroups: {}, jails: {}, host_veths: [], netns: [] };
+  const archived = archiveHost(snapshot);
+  assert.equal(archived.mounts[0].instance_id, instance);
+  assert.match(archived.mounts[0].mount_point, /^sha256:/);
+  assert.deepEqual(leftovers(archived, [instance], {}, { known: new Set([instance]) }), ['jailer mount ' + instance]);
+});
+
+test('window hook fingerprints bind the executed command and script identity', { skip: process.platform === 'win32' }, (t) => {
+  const dir = fixture(t);
+  const executable = join(dir, 'hook');
+  const config = join(dir, 'hook.json');
+  const script = join(dir, 'apply.sh');
+  writeFileSync(executable, 'fixture executable');
+  writeFileSync(script, 'echo a');
+  const fingerprint = (apply) => {
+    writeFileSync(config, JSON.stringify({ apply, restore: ['/bin/true'] }));
+    return hookEvidence([executable, 'window', config]);
+  };
+  const first = fingerprint(['/bin/true']);
+  const second = fingerprint(['/bin/false']);
+  assert.equal(first.verified, true);
+  assert.equal(second.verified, true);
+  assert.notEqual(first.redacted_inputs_sha256, second.redacted_inputs_sha256);
+  const scripted = fingerprint(['/bin/sh', script]);
+  writeFileSync(script, 'echo b');
+  assert.notEqual(scripted.redacted_inputs_sha256, fingerprint(['/bin/sh', script]).redacted_inputs_sha256);
+  assert.equal(fingerprint(['/bin/sh', '-c', 'arbitrary settings']).verified, false);
+});
+
+test('release archive verification requires the manifest and both matching streams', async (t) => {
+  const dir = fixture(t);
+  const revision = 'b'.repeat(40);
+  const helper = 'd'.repeat(64);
+  const id = 'abcdef12-3456-7890-abcd-ef1234567890';
+  const manifest = { run_id: id, evidence_format: 2, provenance: 'clean', host_helper_sha256: helper,
+    harness: { revision, provenance: 'clean' }, fault_plan: [], clone_hook_evidence: { verified: true } };
+  writeFileSync(join(dir, 'run-inputs.json'), JSON.stringify(manifest));
+  writeFileSync(join(dir, 'events.jsonl'), '{}');
+  writeFileSync(join(dir, 'host.jsonl'), '{}');
+  const raw_evidence = await archiveLogs(dir);
+  const report = { raw_evidence, run_id: id, revision, evidence_format: 2, host: { helper_sha256: helper } };
+  assert.equal(await verifyArchive(dir, report), true);
+  assert.equal(await verifyArchive(dir, { ...report, evidence_format: undefined }), false);
+  appendFileSync(join(dir, 'events.jsonl.gz'), '{}');
+  assert.equal(await verifyArchive(dir, report), false);
+  rmSync(join(dir, 'host.jsonl.gz'));
+  assert.equal(await verifyArchive(dir, report), false);
 });

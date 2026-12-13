@@ -37,8 +37,11 @@ test('active and prepared networks are accounted for, but an unknown retired net
   });
   assert.equal(result.status, 'incomplete');
   assert.deepEqual(result.unattributed_network, [{ kind: 'netns', name: 'pp-orphan' }, { kind: 'veth', name: 'ppvorphan' }]);
-  assert.deepEqual(await audit({ ...initial, netns: initial.netns.slice(0, 2), host_veths: initial.host_veths.slice(0, 2) }),
-    { status: 'complete', leaks: [] });
+  const owned = { ...initial, netns: initial.netns.slice(0, 2), host_veths: initial.host_veths.slice(0, 2) };
+  clock = 0;
+  assert.deepEqual(await audit(owned, {
+    now: () => clock, wait: async (delay) => { clock += delay; }, snapshot: async () => owned,
+  }), { status: 'complete', leaks: [] });
 });
 
 test('confirmation observes the grace of a retry that starts after a 25-second DELETE timeout', async () => {
@@ -105,4 +108,16 @@ test('a reservation remains the same resource when it changes readiness', async 
     now: () => clock, wait: async (delay) => { clock += delay; }, snapshot: async () => sample(),
   });
   assert.deepEqual(result, { status: 'complete', leaks: ['unacknowledged create ' + id] });
+});
+
+test('a new orphan in the confirmation snapshot leaves the audit incomplete', async () => {
+  for (const first of [sample(), sample({ active: {} })]) {
+    let clock = 0;
+    const result = await audit(first, {
+      now: () => clock, wait: async (delay) => { clock += delay; },
+      snapshot: async () => ({ ...sample({ active: {} }), jails: { 'new-orphan': {} } }),
+    });
+    assert.deepEqual(result, { status: 'incomplete', reason: 'new residuals in confirmation snapshot',
+      possible_leaks: ['untracked jails new-orphan'] });
+  }
 });

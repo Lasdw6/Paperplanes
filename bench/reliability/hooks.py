@@ -57,6 +57,19 @@ def window(config, hold, verify=None):
             "restored_unix_ms": now() if restored else None}
 
 
+def verify_remote_scripts(host, config, names):
+    expected = config.get("remote_script_sha256")
+    if expected is None:
+        return
+    for name in names:
+        if not re.fullmatch(r"[0-9a-f]{64}", expected.get(name, "")):
+            raise ValueError("Provide a SHA-256 digest for each remote script")
+        command = shlex.join(["sudo", "-n", "sha256sum", "--", config[name]])
+        output = run(["ssh", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "--", host, command])
+        if output.split()[0] != expected[name]:
+            raise ValueError("Remote hook script does not match its recorded SHA-256")
+
+
 def runner_partition(config, context):
     marker = next((item for item in context["markers"] if item["role"] == "agent"), None)
     if not marker:
@@ -67,6 +80,8 @@ def runner_partition(config, context):
     if (not re.fullmatch(r"[a-zA-Z0-9_.@:-]+", host)
             or not all(PurePosixPath(path).is_absolute() for path in (script, token))):
         raise ValueError("Use the control SSH host and absolute marker helper and token paths")
+
+    verify_remote_scripts(host, config, ["host_script"])
 
     def verify():
         start = now()
@@ -132,7 +147,7 @@ def spot(config, hold):
                 run(config["restore"])
     return {**evidence, "notice": action, "polls": len(observed), "applied": True,
             "notice_observed": bool(observed) and evidence.get("drain_observed") is True,
-            "active_from_ms": start, "active_to_ms": end, "restored_unix_ms": now()}
+            "active_from_ms": start, "active_to_ms": end, "restored": "restore" in config, "restored_unix_ms": now()}
 
 
 def digest(path):
@@ -197,6 +212,7 @@ def crash(config, context):
     scripts = [config["host_script"], config["disk_check"]]
     if not re.fullmatch(r"[a-zA-Z0-9_.@:-]+", host) or any(not Path(path).is_absolute() for path in scripts):
         raise ValueError("Provide the dedicated SSH host and absolute installed script paths")
+    verify_remote_scripts(host, config, ["host_script", "disk_check"])
     ssh = ["ssh", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "--", host]
 
     def call(script, *args, input_text=None, timeout=15):

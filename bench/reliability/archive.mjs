@@ -1,12 +1,12 @@
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { createReadStream, createWriteStream, lstatSync, readFileSync, readlinkSync, renameSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { createReadStream, createWriteStream, lstatSync, readFileSync, readlinkSync, realpathSync, renameSync, writeFileSync } from 'node:fs';
+import { isAbsolute, join } from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { createGzip } from 'node:zlib';
-import { scenarios } from './results.mjs';
+import { requiredFaultChecks, scenarios } from './results.mjs';
 
 const git = promisify(execFile);
 const cwd = fileURLToPath(new URL('../../', import.meta.url));
@@ -16,117 +16,251 @@ const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 const hex = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 const words = (text) => new Set(text.trim().split(/\s+/));
 
-const numbers = words('evidence_format time_ms elapsed_ms duration_ms started_ms fault status exit_code index start end pid fds ' +
-  'old_pid new_pid requested unix_ms runner_unix_ms measured_ms started_unix_ms elapsed_start_ms elapsed_end_ms ' +
-  'sli_end_elapsed_ms completed_elapsed_ms admission_pause_unix_ms admission_pause_elapsed_ms injection_unix_ms ' +
-  'generation_observed_unix_ms dispatch_ms reported_ms node_ready_ms audit_started_ms reset_scheduled_unix_ms ' +
-  'last_host_sample_unix_ms interrupted_unix_ms recovered_unix_ms observed_unix_ms restored_unix_ms elapsed_end_ms recovery_ms ' +
-  'active_from_ms active_to_ms finished_ms reset_unix_ms platform_return_unix_ms platform_ms end_to_end_ms round_trip_ms ' +
-  'seconds hold at max_ms interval_ms admission_limit target last_pass fraction_requested fraction_actual maximum_sandbox_hours ' +
-  'steady_all_roles_ms telemetry_errors free_sandbox_bytes_delta sandbox_hours planned_deaths unexpected_deaths ' +
-  'deaths_per_1000_hours zero_death_95pct_upper_per_1000_hours attempts success capacity already_absent failed success_rate ' +
-  'gross_success_rate capacity_rate customer_timeouts n p50 p95 p99 p999 create_attempts capacity_rejections verified_round_trips ' +
-  'sentinels verified_sentinels tombstones created_at_ms diagnostic_monotonic_ms available_bytes free_inodes ' +
-  'available_mib capacity_mib granted_mib refill_mib_per_second lower_mib upper_mib slot disk_credit_mib');
-const booleans = words('passed retry ready terminal release local applied restored interrupted slot_reserved losesFleet preserve ' +
-  'storage available held pilot hook internal writable read_only restarted ok before_runtime_start fsck_ok ' +
-  'control_plane_disconnected control_plane_reconnected nearly_full enospc sqlite_io_error stock_installer installed ' +
-  'refused_under_load pressure_observed heartbeat_ok notice_observed checked run_incomplete');
-const tokens = words('operation outcome status phase role name cause notice_status mode code scope resource state provenance kind ' +
-  'quick_check reason failed insufficient');
-const identities = words('id run_id key attempt_id instance_id sandbox_id pairing boot_id old_boot_id new_boot_id victim ' +
-  'before pendingRetirementAtStart fleet_before_injection vmm_targets dispatched mock_victim slow_missing uuid');
-const hashes = words('sha256 helper_sha256 host_helper_sha256 marker_expected_sha256 marker_observed_sha256 ' +
-  'executable_sha256 redacted_inputs_sha256 patch_sha256 binary_sha256 revision');
-const structures = words('host services baseline warmed final_checkpoint slis all steady gate releaseGate recovery_probes ' +
-  'faults checks evidence recovery injection probes probes_during reboot_timing resource_audit type ' +
-  'host_interruptions host_trends affected_operations package_guard after before results value clone_init file_transfer ' +
-  'create exec upload download delete survival latency_ms capacity_by_scope current final_credits launch_credits sqlite ' +
-  'active labels state_mount state_fs sandbox_fs node_diagnostics instances jails cgroups mounts netns host_veths taps ' +
-  'network network_ownership prepared details diskstats rss_kib independent_probe disks offline_sli ' +
-  'knee options density fault_plan hook_evidence clone_hook_evidence raw_evidence unattributed_network');
-const diagnostics = words('error stderr message host_state_error cleanup_error archive_error observation_error apply_error ' +
-  'restore_error stdout command storage_dir density_report kernel profile flags device source options_text');
-const operations = words('create exec pause resume upload download delete survival host-interruption host-sample recovery-probe ' +
-  'runner-transport fault');
-const services = words('paperplanes-node paperplanes-server pilot');
-const scopes = words('host tenant node account global missing runtime');
-const labels = new Set(['bench.reliability.run', 'bench.reliability.role']);
-const counts = words('VmRSS RssAnon RssFile capacity_rejections input_count');
-const allowed = new Set([...Object.keys(scenarios), ...operations, ...services, ...scopes, ...words(
-  'start inject ok failed retry-failed retried absent capacity timeout retired planned-loss death reconciled replayed ' +
-  'did-not-recover recovered unobserved pass fail complete incomplete flagged interrupted running paused ci agent parked pairing ' +
-  'probe-cleanup probe-reconcile fsync-marker heartbeat fixture install test customer-timeout stock local release clean dirty ' +
-  'unavailable backstop-termination spot-reclaim host-terminated host-stopped observed not-observed unknown disk netns veth ' +
-  'capacity_exceeded storage_unavailable ECONNRESET ECONNREFUSED ETIMEDOUT EPIPE AbortError TimeoutError')]);
-for (const token of [
-  'fault applied', 'service process replaced', 'three fresh create and exec round trips', 'recovery probe execution',
-  'injector restored the faulted path', 'adapter observed the fault window', 'create behavior during confirmed storage fault',
-  'existing guest exec during storage fault', 'storage impairment confirmed', 'controller connection loss confirmed',
-  'controller connection restored', 'Pilot service process replaced', 'existing agent sandboxes served while controller was unreachable',
-  'local data plane available during injected interval', 'guest OOM killed the workload and spared the sandbox',
-  'host was pressured without an OOM kill', 'host memory was pressured without an OOM kill',
-  'host skew was observed and the clock restored', 'existing guest work served throughout the held fault',
-  'runner lost transport during partition', 'independent data-plane probe remained available',
-  'consumer observed the interruption notice', 'new creates receive the Spot drain reason', 'next version installed under load',
-  'host boot ID changed', 'offline disk integrity before node cleanup', 'no fault resource leaks',
-  'same writable state filesystem recovered', 'pre-fault sandbox VMMs gone', 'warm pool repopulated', 'selected VMM gone',
-  'surviving sentinels preserved', 'launch disk credit balance', 'SQLite quick_check', 'fault execution and observation',
-  'injector restoration reported', 'post-hook writable state mount', 'post-hook SQLite quick_check', 'post-hook API health',
-  'no eligible probes', 'capacity rejected every eligible probe', 'fewer than three consecutive successful probes',
-  'no configured admission slot beyond the workload target', 'replacement generation unobserved',
-  'host lost', 'fault execution or observation incomplete', 'soak ended before reconciliation grace elapsed',
+const finite = (value) => typeof value === 'number' && Number.isFinite(value) ? value : undefined;
+const bool = (value) => typeof value === 'boolean' ? value : undefined;
+const matches = (pattern) => (value) => typeof value === 'string' && pattern.test(value) ? value : undefined;
+const oneOf = (values) => (value) => values.has(value) ? value : undefined;
+const id = matches(uuid);
+const hash = matches(/^[0-9a-f]{64}$/);
+const networkName = matches(/^(?:pp-[0-9a-f]{32}|ppv[0-9a-f]{11})$/);
+const version = matches(/^v?\d+\.\d+\.\d+(?:-(?:alpha|beta|rc)\.\d+)?$/);
+const object = (value) => value && typeof value === 'object' && !Array.isArray(value);
+const fingerprint = (value) => digest(typeof value === 'string' ? value : JSON.stringify(value));
+const array = (item) => (value) => Array.isArray(value)
+  ? value.map((entry) => entry === null ? null : item(entry)).filter((entry) => entry !== undefined) : undefined;
+const map = (key, item) => (value) => object(value)
+  ? Object.fromEntries(Object.entries(value).filter(([name]) => key(name) !== undefined)
+    .map(([name, entry]) => [name, entry === null ? null : item(entry)]).filter(([, entry]) => entry !== undefined))
+  : undefined;
+const fields = (names, type = finite) => Object.fromEntries([...words(names)].map((name) => [name, type]));
+const schema = (definition) => (value) => {
+  if (!object(value)) return;
+  const output = {};
+  const unknown = {};
+  for (const [name, entry] of Object.entries(value)) {
+    if (entry === undefined) continue;
+    const project = Object.hasOwn(definition, name) && definition[name];
+    const safe = project ? entry === null ? null : project(entry) : undefined;
+    if (safe !== undefined) output[name] = safe;
+    else Object.defineProperty(unknown, name, { value: entry, enumerable: true });
+  }
+  if (Object.keys(unknown).length) output.extra_sha256 = sha256(JSON.stringify(unknown));
+  return output;
+};
+
+const scenario = oneOf(new Set(Object.keys(scenarios)));
+const operation = oneOf(words('create exec pause resume upload download delete survival host-interruption host-sample recovery-probe runner-transport fault'));
+const role = oneOf(words('ci agent parked pairing recovery-probe'));
+const service = oneOf(words('paperplanes-node paperplanes-server pilot'));
+const scope = oneOf(words('host tenant node account global missing runtime'));
+const outcome = oneOf(words('start inject generation-captured ok failed retry-failed retried absent capacity timeout retired planned-loss death reconciled replayed pass fail incomplete interrupted'));
+const phase = oneOf(words('probe-cleanup probe-reconcile fsync-marker heartbeat fixture install test customer-timeout cpu'));
+const status = oneOf(words('pass fail incomplete interrupted flagged not-run complete recovered did-not-recover unobserved'));
+const cause = oneOf(words('reboot crash-host backstop-termination spot-reclaim host-terminated host-stopped'));
+const provenance = oneOf(words('clean dirty unavailable'));
+const resources = oneOf(new Set(['disk', 'memory', 'sandbox', 'spot interruption']));
+const checkNames = new Set([...Object.keys(scenarios).flatMap(requiredFaultChecks),
+  'fault execution and observation', 'recovery probe execution', 'adapter observed the fault window',
+  'injector restoration reported', 'post-hook writable state mount', 'post-hook SQLite quick_check', 'post-hook API health']);
+const reasons = new Set(['no eligible probes', 'capacity rejected every eligible probe', 'fewer than three consecutive successful probes',
+  'no configured admission slot beyond the workload target', 'replacement generation unobserved', 'host lost',
+  'fault execution or observation incomplete', 'soak ended before reconciliation grace elapsed',
   'retirement reconciliation deadline elapsed', 'unattributed network resources', 'SQLite inventory unavailable',
-  'node diagnostics unavailable', 'host resource inventory unavailable', 'confirmation snapshot unavailable',
-  'initial audit snapshot unavailable', 'spot interruption', 'clean harness provenance', 'create success', 'exec success',
-  'capacity headroom', '100 sandbox-hours', 'sandbox survival', '1000 successful creates', '2000 execs', '24 hours of soak',
+  'node diagnostics unavailable', 'host resource inventory unavailable', 'mount identity unavailable',
+  'confirmation snapshot unavailable', 'initial audit snapshot unavailable', 'new residuals in confirmation snapshot',
+  'missing node credit diagnostics']);
+const gateNames = new Set([...Object.keys(scenarios), 'clean harness provenance', 'current evidence archive',
+  'deployed host helper digest', 'verified hook fingerprints', 'completed run and cleanup', 'uninterrupted soak',
+  'accounted SLI observations', 'create success', 'exec success', 'capacity headroom', '100 sandbox-hours', 'sandbox survival',
+  '1000 successful creates', '2000 execs', '24 hours of soak', 'upload', 'download', 'delete', 'pause', 'resume',
   'create latency p50', 'create latency p99', 'create latency p999', 'final resource checkpoint', 'final resource leaks',
-  'clone-init validation', 'three simultaneous workload roles', 'uninterrupted soak', 'run, cleanup, telemetry or clone-init validation',
-]) allowed.add(token);
+  'clone-init validation', 'three simultaneous workload roles', 'run, cleanup, telemetry or clone-init validation']);
+const knownFinding = /^(?:SQLite active|node slot and disk grant|jailer directory|cgroup|VMM|jailer mount|veth\/slot|TAP\/network namespace|unacknowledged create|pending reservation|untracked cgroups|untracked jails|untracked mounts) ([0-9a-f-]+)$/;
+const finding = (value) => typeof value === 'string' &&
+  (reasons.has(value) || checkNames.has(value) || uuid.test(knownFinding.exec(value)?.[1] ?? ''))
+  ? value : fingerprint(value);
+const reason = (value) => oneOf(reasons)(value) ?? fingerprint(value);
 
-const finding = /^(?:SQLite active|node slot and disk grant|jailer directory|cgroup|VMM|jailer mount|veth\/slot|TAP\/network namespace|unacknowledged create|pending reservation|untracked cgroups|untracked jails) ([0-9a-f-]+)$/;
-const networkName = /^(?:pp-[0-9a-f]{32}|ppv[0-9a-f]{11})$/;
-const publicFiles = new Set(['run-inputs.json', 'events.jsonl.gz', 'host.jsonl.gz']);
+const apiError = schema({
+  code: oneOf(words('capacity_exceeded storage_unavailable runtime_error conflict unauthorized forbidden not_found ' +
+    'ECONNRESET ECONNREFUSED ETIMEDOUT EPIPE AbortError TimeoutError')),
+  message: fingerprint, stderr: fingerprint, signal: oneOf(words('SIGTERM SIGKILL SIGINT SIGHUP')),
+  details: schema({ scope, resource: resources }),
+});
+const error = (value) => object(value) ? apiError(value) : fingerprint(value);
+export const archiveEvent = schema({
+  ...fields('evidence_format time_ms elapsed_ms duration_ms started_ms fault status exit_code elapsed_start_ms elapsed_end_ms ' +
+    'started_unix_ms recovered_unix_ms observed_unix_ms last_host_sample_unix_ms pid unix_ms'),
+  ...fields('id key attempt_id old_boot_id new_boot_id', id), terminal: bool, operation, role,
+  name: scenario, phase, cause, service, state: oneOf(words('paused running')), outcome: (value) => outcome(value) ?? cause(value),
+  notice_status: oneOf(words('observed not-observed unknown')),
+  ...fields('marker_expected_sha256 marker_observed_sha256', hash), stderr: fingerprint, error,
+});
 
-function project(value, field) {
-  if (value === null) return null;
-  if (Array.isArray(value)) return value.map((item) => project(item, field)).filter((item) => item !== undefined);
-  if (typeof value === 'number') return Number.isFinite(value) ? value : undefined;
-  if (typeof value === 'boolean') return value;
-  if (typeof value === 'string') {
-    if ((tokens.has(field) && allowed.has(value)) || (identities.has(field) && uuid.test(value)) ||
-        (hashes.has(field) && hex.test(value)) || (['name', 'host_dev', 'namespace', 'netns', 'host_veths'].includes(field) && networkName.test(value)) ||
-        (['inputs', 'events', 'host'].includes(field) && publicFiles.has(value)) ||
-        (['leaks', 'final_leaks', 'possible_leaks'].includes(field) &&
-          (allowed.has(value) || uuid.test(finding.exec(value)?.[1] ?? '')))) return value;
-    return digest(value);
-  }
-  if (value && typeof value === 'object') {
-    const entries = [];
-    for (const [key, child] of Object.entries(value)) {
-      const dynamic = (['active', 'jails', 'cgroups'].includes(field) && uuid.test(key)) ||
-        (field === 'taps' && networkName.test(key)) || (field === 'services' && services.has(key)) ||
-        (field === 'affected_operations' && operations.has(key)) || (field === 'capacity_by_scope' && scopes.has(key)) ||
-        (field === 'labels' && labels.has(key));
-      if (dynamic || numbers.has(key) || booleans.has(key) || tokens.has(key) || identities.has(key) || hashes.has(key) ||
-          structures.has(key) || diagnostics.has(key) || counts.has(key) ||
-          ['leaks', 'final_leaks', 'possible_leaks', 'namespace', 'host_dev', 'inputs', 'events', 'kind'].includes(key)) {
-        entries.push([key, project(child, key)]);
-      }
-    }
-    return Object.fromEntries(entries);
-  }
+const rss = schema(fields('VmRSS RssAnon RssFile'));
+const processSample = schema({ ...fields('pid fds'), ready: bool, rss_kib: rss });
+const serviceMetadata = schema({ pid: finite, sha256: hash, binary_sha256: hash, flags: fingerprint, command: fingerprint,
+  path: fingerprint, version });
+const credits = schema(fields('available_mib capacity_mib granted_mib refill_mib_per_second'));
+const creditCheck = schema({ ...fields('lower_mib upper_mib granted_mib'), ok: bool, restarted: bool, current: credits, reason });
+const net = schema({ namespace: networkName, host_dev: networkName, instance_id: id, sandbox_id: id,
+  slot: finite, guest_ip: fingerprint, host_ip: fingerprint });
+const instance = schema({ sandbox_id: id, instance_id: id, internal: bool, slot_reserved: bool, disk_credit_mib: finite });
+const node = schema({ instances: array(instance), launch_credits: credits,
+  network_ownership: schema({ active: array(net), prepared: array(net) }) });
+const sqliteRow = schema({ ready: bool, state: oneOf(words('running paused dead stopping starting')), created_at_ms: finite,
+  labels: schema({ 'bench.reliability.run': id, 'bench.reliability.role': role }) });
+const quickCheck = array((value) => value === 'ok' ? value : fingerprint(value));
+const sqlite = schema({ active: map(id, sqliteRow), tombstones: finite, quick_check: quickCheck, error: fingerprint });
+const jail = schema({ network: net, slot: finite, recorded_disk_limit: finite });
+const disk = schema({ ...fields('available_bytes free_inodes'), device: fingerprint, read_only: bool,
+  diskstats: array(finite) });
+const mountState = schema({ uuid: id, source: fingerprint, options: fingerprint, writable: bool,
+  fstype: oneOf(words('ext4 xfs btrfs tmpfs')) });
+const mountRow = schema({ pid: finite, instance_id: id, root: fingerprint, mount_point: fingerprint });
+const mount = (value) => Array.isArray(value) ? mountRow({
+  pid: value[0], root: value[1], mount_point: value[2],
+}) : mountRow(value);
+const numeric = (value) => typeof value === 'string' && /^\s*\d{1,12}\s*$/.test(value) ? Number(value) : finite(value);
+const pressure = schema(fields('some full'));
+const hostRow = schema({
+  ...fields('runner_unix_ms unix_ms elapsed_ms fault diagnostic_monotonic_ms audit_started_ms'), boot_id: id,
+  ...fields('mock_victim slow_missing', id), checked: bool,
+  services: map(service, processSample), jails: map(id, jail), cgroups: map(id, array(processSample)),
+  sqlite, node_diagnostics: node, mounts: array(mount), host_veths: array(networkName), netns: array(networkName),
+  taps: map(networkName, bool), state_mount: mountState, sandbox_fs: disk, state_fs: disk,
+  memory_kib: schema(fields('MemTotal MemAvailable SwapFree')), oom_kills: schema(fields('oom_kill')),
+  psi_us: schema({ cpu: pressure, memory: pressure, io: pressure }), file_nr: array(numeric),
+  conntrack: schema(fields('count max', numeric)),
+});
+export function archiveHost(sample) {
+  const projected = hostRow(sample);
+  if (!projected) return;
+  // A field rejected by an inventory schema cannot stand for an empty inventory.
+  const counts = (source) => source && typeof source === 'object' ? Object.keys(source).length : null;
+  projected.inventory_valid = [
+    [sample.cgroups, projected.cgroups], [sample.jails, projected.jails],
+    [sample.sqlite?.active, projected.sqlite?.active], [sample.host_veths, projected.host_veths],
+    [sample.netns, projected.netns], [sample.mounts, projected.mounts],
+  ].every(([source, encoded]) => counts(source) === counts(encoded)) &&
+    (projected.node_diagnostics?.instances?.every((entry) => entry?.instance_id && entry.sandbox_id) ?? true);
+  return projected;
 }
 
-// Strings outside the typed schema are either discarded (unknown fields) or stored only as digests.
-export function archiveEvidence(value) {
-  return project(value, 'root');
-}
+const metadata = schema({ host: fingerprint, kernel: fingerprint, profile: fingerprint, mount: fingerprint,
+  helper_sha256: hash, services: map(service, serviceMetadata) });
+
+const offline = schema(fields('attempts success failed success_rate sentinels verified_sentinels'));
+const probeSummary = schema({ ...fields('create_attempts capacity_rejections verified_round_trips'),
+  capacity_by_scope: map(scope, finite), ok: bool });
+const resourceAudit = schema({ status, reason, leaks: array(finding), possible_leaks: array(finding),
+  unattributed_network: array(schema({ kind: oneOf(words('netns veth')), name: networkName })) });
+const recovery = schema({ status, reason, ...fields('round_trip_ms completed_elapsed_ms'),
+  proof: schema({ ...fields('origin eligible_from_ms until'), events: array(archiveEvent) }) });
+const generation = schema({ ...fields('old_pid new_pid before_elapsed_ms after_elapsed_ms'), service, ready: bool });
+const disks = array(schema({ id, ...fields('before_runtime_start fsck_ok', bool),
+  ...fields('journal_replay_exit fsck_exit'), sha256: hash, error: fingerprint }));
+const injection = schema({
+  ...fields('active_from_ms active_to_ms restored_unix_ms dispatch_ms reported_ms node_ready_ms reset_scheduled_unix_ms ' +
+    'platform_return_unix_ms runtime_guard_released_unix_ms pid old_pid exit_code response_status reported_oom_kills ' +
+    'oom_kill_delta host_oom_kill_delta allocated_bytes observed_offset_ms restored_offset_ms polls'),
+  ...fields('applied restored nearly_full enospc read_only sqlite_io_error pressure_observed heartbeat_ok ' +
+    'control_plane_disconnected control_plane_reconnected notice_observed installed stock_installer refused_under_load', bool),
+  ...fields('victim old_boot_id new_boot_id sandbox_id instance_id', id),
+  ...fields('before_sha256 after_sha256 candidate_sha256 installer_sha256 checksums_sha256', hash),
+  ...fields('before_version after_version candidate_version', version),
+  ...fields('details observation_error apply_error restore_error output stderr', fingerprint),
+  service, disks, dispatched: array(id), active_sandboxes: array(schema({ id, state: oneOf(words('running paused')) })),
+  independent_probe: schema({ ...fields('status exit_code started_ms finished_ms'), sandbox_id: id, sha256: hash, route: fingerprint }),
+});
+const auditCheck = (value) => Array.isArray(value) ? array(finding)(value) : resourceAudit(value);
+const checkSchemas = {
+  'service process replaced': generation, 'three fresh create and exec round trips': recovery,
+  'no fault resource leaks': auditCheck, 'launch disk credit balance': creditCheck, 'SQLite quick_check': quickCheck,
+  'surviving sentinels preserved': array(id), 'selected VMM gone': id, 'no unexpected non-victim deaths': array(id),
+  'same writable state filesystem recovered': schema({ before: mountState, after: mountState }),
+  'post-hook writable state mount': mountState,
+  'post-hook SQLite quick_check': quickCheck, 'post-hook API health': finite,
+  'offline disk integrity before node cleanup': array(schema({ id, sha256: hash })),
+  'pre-fault sandbox VMMs gone': array(schema({ sandbox_id: id, present: bool })), 'warm pool repopulated': id,
+  'runner lost transport during partition': array(archiveEvent),
+  'independent data-plane probe remained available': schema({ expected_sha256: hash }),
+  'guest OOM killed the workload and spared the sandbox': injection,
+  'host memory was pressured without an OOM kill': injection, 'host skew was observed and the clock restored': injection,
+  'create behavior during confirmed storage fault': schema({ ...fields('attempts committed rejected'), ok: bool }),
+  'existing agent sandboxes served while controller was unreachable': offline,
+  'existing guest work served throughout the held fault': offline,
+  'local data plane available during injected interval': probeSummary,
+  'new creates receive the Spot drain reason': array(archiveEvent),
+  'existing guest service or verified state-mount outage': schema({ api_offline: bool, guest_exec: archiveEvent }),
+};
+const faultCheck = (value) => schema({ name: oneOf(checkNames), passed: bool,
+  evidence: Object.hasOwn(checkSchemas, value?.name) ? checkSchemas[value.name] : fingerprint })(value);
+const fault = schema({
+  ...fields('index at hold start end elapsed_start_ms elapsed_end_ms sli_end_elapsed_ms admission_pause_elapsed_ms ' +
+    'admission_pause_unix_ms injection_unix_ms generation_observed_unix_ms recovery_ms'),
+  name: scenario, status, checks: array(faultCheck), recovery, probes: probeSummary, probes_during: probeSummary,
+  generation, generation_before: schema({ service, ...fields('pid unix_ms elapsed_ms') }), injection, offline_sli: offline, resource_audit: resourceAudit, leaks: array(finding),
+  sentinel_heartbeats: array(archiveEvent), storage_admissions: array(archiveEvent),
+  interval_continuity: schema({ sentinels: array(id), events: array(archiveEvent) }),
+  boot_transition: schema({ old_boot_id: id, new_boot_id: id }),
+  ...fields('before fleet_before_injection pendingRetirementAtStart vmm_targets unexpected_deaths', array(id)),
+  reboot_timing: schema(fields('reset_unix_ms platform_return_unix_ms platform_ms end_to_end_ms')),
+  state_mount_outages: array(schema({ unix_ms: finite, mount: mountState })),
+});
+
+const latency = schema(fields('n p50 p95 p99 p999'));
+const outcomes = fields('attempts success failed success_rate');
+const sli = schema({
+  create: schema({ ...outcomes, ...fields('capacity gross_success_rate capacity_rate'), latency_ms: latency,
+    capacity_by_scope: map(scope, finite) }),
+  exec: schema({ ...outcomes, customer_timeouts: finite, latency_ms: latency }),
+  file_transfer: schema({ ...outcomes, upload: schema(outcomes), download: schema(outcomes) }),
+  delete: schema({ ...outcomes, already_absent: finite }), pause: schema(outcomes), resume: schema(outcomes),
+  survival: schema(fields('unexpected_deaths planned_deaths sandbox_hours deaths_per_1000_hours zero_death_95pct_upper_per_1000_hours')),
+});
+const trend = schema(fields('unix_ms node_rss_kib node_fds server_rss_kib server_fds vmm_fds vmm_rss_kib netns ' +
+  'conntrack sandbox_free_bytes state_free_bytes', numeric));
+const hostInterruption = schema({ ...fields('started_unix_ms recovered_unix_ms elapsed_start_ms elapsed_end_ms ' +
+  'observed_unix_ms last_host_sample_unix_ms fault'), cause, terminal: bool, old_boot_id: id, new_boot_id: id,
+  notice_status: oneOf(words('observed not-observed unknown')), affected_operations: map(operation, finite) });
+const packageCheck = schema({ held_since_unix_seconds: finite, error });
+const packages = schema({ runner: packageCheck, fixture: packageCheck });
+const knee = schema({ last_pass: finite, lower_bound: bool, first_fail: finite, bracketed: bool });
+const archiveNames = { inputs: 'run-inputs.json', events: 'events.jsonl.gz', host: 'host.jsonl.gz' };
+const evidenceFiles = schema({ ...Object.fromEntries(Object.entries(archiveNames).map(([kind, name]) =>
+  [kind, oneOf(new Set([name]))])), ...fields('inputs_sha256 events_sha256 host_sha256', hash) });
+export const archiveReport = schema({
+  ...fields('evidence_format fraction_requested fraction_actual target duration_ms maximum_sandbox_hours steady_all_roles_ms ' +
+    'measured_ms started_unix_ms telemetry_errors last_host_sample_unix_ms free_sandbox_bytes_delta'),
+  run_id: id, pairing: id, provenance, revision: matches(hex), hooks_verified: bool, run_incomplete: bool,
+  host: metadata, knee, density_report: fingerprint, roles: array(array(role)), raw_evidence: evidenceFiles,
+  ...fields('baseline warmed final_checkpoint', archiveHost), final_leaks: array(finding), final_credits: creditCheck,
+  ...fields('error cleanup_error host_state_error archive_error', error),
+  package_guard: schema({ before: packages, after: packages }),
+  clone_init: schema({ status, evidence: schema({ passed: bool }) }),
+  recovery_probes: schema({ ...fields('interval_ms admission_limit'), slot_reserved: bool }),
+  faults: array(fault), host_interruptions: array(hostInterruption),
+  host_trends: array(schema({ ...fields('customers vms samples'), first: trend, last: trend })),
+  slis: schema({ steady: sli, all: sli }),
+  gate: schema({ status, mode: oneOf(words('release local')), failed: array(oneOf(gateNames)), insufficient: array(oneOf(gateNames)) }),
+  gate_evidence: schema({ revision: matches(hex), helperSha256: hash, cloneStatus: status,
+    ...fields('format roleOverlapMs'), ...fields('hooksVerified archived completed runFailed finalVerified interrupted', bool) }),
+});
+
+const hookManifest = schema({ ...fields('executable_sha256 redacted_inputs_sha256', hash), input_count: finite, verified: bool });
+const manifest = schema({ run_id: id, evidence_format: finite, host_helper_sha256: hash,
+  clone_hook_evidence: hookManifest,
+  options: schema({ ...fields('seconds fraction probe-interval-ms clone-at', numeric), release: bool, local: bool }),
+  density: schema({ host: metadata, knee, hold_ms: finite, tier: oneOf(words('agent')), completed_at: fingerprint }),
+  fault_plan: array(schema({ name: scenario, ...fields('index at hold'), hook_evidence: hookManifest })),
+});
 
 function readInputFile(path, limit) {
   try {
-    const info = lstatSync(path);
-    if (info.isFile() && info.size <= limit) return readFileSync(path);
+    const resolved = realpathSync(path);
+    const info = lstatSync(resolved);
+    if (info.isFile() && info.size <= limit) return readFileSync(resolved);
   } catch {
     // A hook can refer to a file on another host.
   }
@@ -149,23 +283,78 @@ export function publicHookSettings(config) {
   return settings;
 }
 
-export function hookEvidence([executable, ...args]) {
-  const publicInputs = args.map((arg) => {
-    if (modes.has(arg)) return arg;
-    const contents = arg.endsWith('.json') && readInputFile(arg, 1024 * 1024);
-    if (contents) {
-      try {
-        return publicHookSettings(JSON.parse(contents));
-      } catch {
-        return null;
-      }
+const publicCommandArguments = words('-n -B --no-block --user start stop restart reload suspend resume status ' +
+  'true false paperplanes-server paperplanes-node pilot.service');
+const commandKeys = { window: ['apply', 'restore'], runner: ['apply', 'restore'], spot: ['verify', 'restore'],
+  upgrade: [], crash: [] };
+
+function fileIdentity(path, limit) {
+  if (typeof path !== 'string' || !isAbsolute(path)) return;
+  const content = readInputFile(path, limit);
+  if (content) return { path_sha256: sha256(path), content_sha256: sha256(content) };
+}
+
+function publicCommand(argv) {
+  if (!Array.isArray(argv) || !argv.length) return;
+  const executable = fileIdentity(argv[0], 32 * 1024 * 1024);
+  if (!executable) return;
+  const args = argv.slice(1).map((arg) => publicCommandArguments.has(arg) ? arg :
+    typeof arg === 'string' && /\.(?:mjs|js|py|sh)$/.test(arg) ? fileIdentity(arg, 1024 * 1024) : undefined);
+  if (args.every((arg) => arg !== undefined)) return { executable, args };
+}
+
+function adapterSettings(mode, config) {
+  const settings = publicHookSettings(config);
+  if (!object(config)) return { settings, verified: false };
+  const commands = Object.fromEntries([...new Set([...commandKeys[mode], 'verify', 'restore', 'apply'])]
+    .filter((key) => Object.hasOwn(config, key)).map((key) => [key, publicCommand(config[key]) ?? null]));
+  const files = {};
+  let verified = commandKeys[mode].every((key) => commands[key]) && Object.values(commands).every(Boolean);
+  if (mode === 'upgrade') {
+    files.installer = fileIdentity(config.installer, 1024 * 1024) ?? null;
+    files.checksums = typeof config.artifacts === 'string'
+      ? fileIdentity(join(config.artifacts, 'SHA256SUMS'), 1024 * 1024) ?? null : null;
+    verified &&= Boolean(settings.release && files.installer?.content_sha256 === settings.installer_sha256 &&
+      files.checksums?.content_sha256 === settings.checksums_sha256);
+  }
+  if (mode === 'runner' || mode === 'crash') {
+    for (const name of mode === 'runner' ? ['host_script'] : ['host_script', 'disk_check']) {
+      files[name] = fileIdentity(config[name], 1024 * 1024) ?? null;
     }
-    const script = /\.(?:mjs|js|py|sh)$/.test(arg) && readInputFile(arg, 1024 * 1024);
-    return script ? { script_sha256: sha256(script) } : null;
-  });
-  const program = readInputFile(executable, 32 * 1024 * 1024);
-  return { executable_sha256: program ? sha256(program) : null,
-    redacted_inputs_sha256: sha256(JSON.stringify(publicInputs)), input_count: args.length };
+    // The same path can name different files on the runner and over SSH.
+    // Require locally available sources and matching declared remote digests.
+    const remote = config.remote_script_sha256;
+    verified &&= typeof config.host === 'string' && /^[a-zA-Z0-9_.@:-]+$/.test(config.host) &&
+      Object.entries(files).every(([name, file]) => file && file.content_sha256 === remote?.[name]);
+    if (typeof config.host === 'string') files.route_sha256 = sha256(config.host);
+  }
+  const understood = new Set([...Object.keys(settings), ...Object.keys(commands),
+    ...({ runner: ['host', 'host_script', 'marker_token_file', 'remote_script_sha256'],
+      crash: ['host', 'host_script', 'disk_check', 'remote_script_sha256'], upgrade: ['installer', 'artifacts'] }[mode] ?? [])]);
+  verified &&= Object.keys(config).every((key) => understood.has(key));
+  return { settings, commands, files, verified };
+}
+
+export function hookEvidence([executable, ...args]) {
+  const program = fileIdentity(executable, 32 * 1024 * 1024);
+  const mode = args.at(-2);
+  const configPath = args.at(-1);
+  const scripts = modes.has(mode) ? args.slice(0, -2) : args;
+  const scriptIds = scripts.map((arg) => typeof arg === 'string' && /\.(?:mjs|js|py|sh)$/.test(arg)
+    ? fileIdentity(arg, 1024 * 1024) ?? null : null);
+  let adapter;
+  if (modes.has(mode) && typeof configPath === 'string') {
+    const contents = readInputFile(configPath, 1024 * 1024);
+    try {
+      adapter = adapterSettings(mode, contents && JSON.parse(contents));
+    } catch {
+      adapter = { verified: false };
+    }
+  }
+  const verified = Boolean(program && scriptIds.every(Boolean) && (!modes.has(mode) || adapter?.verified === true));
+  return { executable_sha256: program?.content_sha256 ?? null, verified,
+    redacted_inputs_sha256: sha256(JSON.stringify({ program, mode: modes.has(mode) ? mode : undefined,
+      scriptIds, adapter })), input_count: args.length };
 }
 
 async function contentDigest(path) {
@@ -173,9 +362,7 @@ async function contentDigest(path) {
     const info = lstatSync(path);
     if (info.isSymbolicLink()) return sha256(readlinkSync(path, { encoding: 'buffer' }));
     if (!info.isFile()) return null;
-    const hash = createHash('sha256');
-    for await (const chunk of createReadStream(path)) hash.update(chunk);
-    return hash.digest('hex');
+    return await fileDigest(path);
   } catch (error) {
     if (error.code === 'ENOENT') return null;
     throw error;
@@ -191,12 +378,9 @@ async function harnessProvenance(sourceDirectory) {
   const { stdout } = await runGit(['status', '--porcelain=v1', '-z', '--no-renames', '--untracked-files=all']);
   const changes = stdout.split('\0').filter(Boolean);
   if (!changes.length) return { provenance: 'clean', revision };
-  const { stdout: tracked } = await runGit(['ls-tree', '-rz', '--name-only', 'HEAD']);
-  const publicPaths = new Set(tracked.split('\0'));
   const changed_files = await Promise.all(changes.map(async (entry) => {
     const path = entry.slice(3);
-    return { ...(publicPaths.has(path) ? { path } : { path_sha256: sha256(path) }),
-      sha256: await contentDigest(join(sourceDirectory, path)) };
+    return { path_sha256: sha256(path), sha256: await contentDigest(join(sourceDirectory, path)) };
   }));
   return { provenance: 'dirty', revision, changed_files };
 }
@@ -204,11 +388,36 @@ async function harnessProvenance(sourceDirectory) {
 export async function archiveInputs(out, inputs, sourceDirectory = cwd) {
   const harness = await harnessProvenance(sourceDirectory);
   writeFileSync(join(out, 'run-inputs.json'),
-    JSON.stringify({ ...archiveEvidence(inputs), provenance: harness.provenance, harness, node_version: process.version }, null, 2) + '\n',
+    JSON.stringify({ ...manifest(inputs), provenance: harness.provenance, harness, node_version: process.version }, null, 2) + '\n',
     { mode: 0o600 });
   writeFileSync(join(out, 'events.jsonl'), '', { mode: 0o600 });
   writeFileSync(join(out, 'host.jsonl'), '', { mode: 0o600 });
-  return harness.provenance;
+  return { provenance: harness.provenance, revision: harness.revision };
+}
+
+async function fileDigest(path) {
+  const hash = createHash('sha256');
+  for await (const chunk of createReadStream(path)) hash.update(chunk);
+  return hash.digest('hex');
+}
+
+export async function verifyArchive(directory, report) {
+  const evidence = report.raw_evidence;
+  if (!evidence) return false;
+  try {
+    const matches = await Promise.all(Object.entries(archiveNames).map(async ([kind, name]) =>
+      evidence[kind] === name && hash(evidence[kind + '_sha256']) !== undefined &&
+      evidence[kind + '_sha256'] === await fileDigest(join(directory, name))));
+    if (!matches.every(Boolean)) return false;
+    const manifest = JSON.parse(readFileSync(join(directory, archiveNames.inputs), 'utf8'));
+    return manifest.run_id === report.run_id && manifest.evidence_format === report.evidence_format &&
+      manifest.provenance === 'clean' && manifest.harness?.provenance === 'clean' &&
+      manifest.harness.revision === report.revision && manifest.host_helper_sha256 === report.host?.helper_sha256 &&
+      manifest.clone_hook_evidence?.verified === true && Array.isArray(manifest.fault_plan) &&
+      manifest.fault_plan.every((fault) => !fault.hook_evidence || fault.hook_evidence.verified === true);
+  } catch {
+    return false;
+  }
 }
 
 export async function archiveLogs(out) {
@@ -219,4 +428,6 @@ export async function archiveLogs(out) {
     await pipeline(createReadStream(path), createGzip(), createWriteStream(temporary, { mode: 0o600 }));
     renameSync(temporary, target);
   }
+  return Object.fromEntries((await Promise.all(Object.entries(archiveNames).map(async ([kind, name]) =>
+    [[kind, name], [kind + '_sha256', await fileDigest(join(out, name))]]))).flat());
 }

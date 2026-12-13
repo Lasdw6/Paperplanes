@@ -18,7 +18,6 @@ export async function confirmResourceAudit(initial, {
 
   const resources = (sample) => [...sandboxResources(sample, ids, networks, owned), ...untrackedFindings(sample)];
   const possible = resources(initial);
-  if (!possible.length && !unattributedNetwork(initial).length) return { status: 'complete', leaks: [] };
 
   const observedIds = new Set(possible.map(({ id }) => id));
   const pending = retirements.filter((vm) => observedIds.has(vm.id));
@@ -50,7 +49,12 @@ export async function confirmResourceAudit(initial, {
       return { ...incomplete('unattributed network resources', possible), unattributed_network };
     }
 
-    const confirmed = new Map(resources(observed).map((finding) => [finding.key, finding.description]));
+    const current = resources(observed);
+    const previous = new Set(possible.map(({ key }) => key));
+    if (current.some(({ key }) => !previous.has(key))) {
+      return incomplete('new residuals in confirmation snapshot', current);
+    }
+    const confirmed = new Map(current.map((finding) => [finding.key, finding.description]));
     const leaks = [...new Set(possible.map(({ key }) => confirmed.get(key)).filter(Boolean))];
     return { status: 'complete', leaks };
   }

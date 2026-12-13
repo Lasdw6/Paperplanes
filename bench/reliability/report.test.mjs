@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 
-test('published report requires the measured tag, full suite evidence and a release decision', (t) => {
+test('published report requires the measured tag, verified gate evidence even with an owner decision', (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'paperplanes-reliability-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const runtime = { version: 'v0.1.0-alpha.11', commit: 'a'.repeat(40), binary_sha256: 'b'.repeat(64),
@@ -52,11 +52,14 @@ test('published report requires the measured tag, full suite evidence and a rele
   }
   assert.match(render('pending', metadata), /paperplanes-reliability runtime v0.1.0-alpha.11 pending/);
   metadata.owner_decision = 'https://example.com/decision';
-  const accepted = render('accepted', metadata);
-  assert.match(accepted, /paperplanes-reliability runtime v0.1.0-alpha.11 accepted/);
-  assert.match(accepted, /Soak gate \*\*incomplete\*\*/);
-  assert.match(accepted, /Monthly fleet SLI unmeasured/);
-  assert.match(accepted, /43 minutes 12 seconds/);
+  const decision = render('decision', metadata);
+  assert.match(decision, /paperplanes-reliability runtime v0.1.0-alpha.11 pending/);
+  assert.match(decision, /Soak gate \*\*incomplete\*\*/);
+  assert.match(decision, /Monthly fleet SLI unmeasured/);
+  assert.match(decision, /43 minutes 12 seconds/);
+  const unsupportedPass = render('unsupported-pass', metadata, 'runtime',
+    { ...soak, evidence_format: 2, provenance: 'clean', gate: { status: 'pass', mode: 'release' } });
+  assert.match(unsupportedPass, /Release evidence \*\*pending\*\*/);
   const dirty = render('dirty', metadata, 'runtime', { ...soak, evidence_format: 2, provenance: 'dirty' });
   assert.match(dirty, /paperplanes-reliability runtime v0.1.0-alpha.11 pending/);
   assert.match(dirty, /Release evidence is ineligible.*dirty or unavailable harness provenance/);
@@ -68,7 +71,7 @@ test('published report requires the measured tag, full suite evidence and a rele
   assert.match(render('unapplied', metadata, 'runtime', initial), /paperplanes-reliability runtime v0.1.0-alpha.11 pending/);
   const retry = { ...soak, run_id: 'test-repeat', faults: soak.faults.slice(-1) };
   const retried = render('retried', metadata, 'runtime', initial, retry);
-  assert.match(retried, /paperplanes-reliability runtime v0.1.0-alpha.11 accepted/);
+  assert.match(retried, /paperplanes-reliability runtime v0.1.0-alpha.11 pending/);
   assert.match(retried, /crash-host.*fail/);
   assert.match(retried, /crash-host.*pass · repeat test-repeat/);
   const recoveryStates = { ...soak, faults: [
@@ -95,7 +98,7 @@ test('published report requires the measured tag, full suite evidence and a rele
   const withPrior = render('with-prior', metadata, 'runtime', { ...soak, host_interruptions: [
     { cause: 'crash-host', started_unix_ms: 2_000, recovered_unix_ms: 3_000 },
   ] }, undefined, undefined, interrupted);
-  assert.match(withPrior, /paperplanes-reliability runtime v0.1.0-alpha.11 accepted/);
+  assert.match(withPrior, /paperplanes-reliability runtime v0.1.0-alpha.11 pending/);
   assert.match(withPrior, /## Host interruptions \(2\)/);
   assert.match(withPrior, /test-only \| crash-host .*1970-01-01T00:00:03\.000Z/);
 

@@ -6,6 +6,7 @@ import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import test from 'node:test';
+import { scoreFault } from './results.mjs';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { createHash, randomUUID } from 'node:crypto';
@@ -137,13 +138,15 @@ for (const scenario of ['backdated', 'sample-race']) {
 
 async function runFaultScenario(t, name, admissionLimit,
   { probeInterruption, retirement, replayRetiredProbe, lockedConfirmation, restartHook,
-    seconds = 1800, faultAt = 15, postRecoveryLoss } = {}) {
+    seconds = 1800, faultAt = 15, postRecoveryLoss, preexistingPid, collateralDeath, failPause } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'paperplanes-probes-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const out = join(dir, 'soak');
   const liveFile = join(dir, 'live.json');
   const windowFile = join(dir, 'window.json');
   const checkedSampleFile = join(dir, 'checked.json');
+  const changedPidFile = join(dir, 'new-pid');
+  const collateralFile = join(dir, 'collateral');
   const deleteStartedFile = join(dir, 'deleting');
   const slowSampleFile = join(dir, 'slow-sample');
   const density = join(dir, 'density.json');
@@ -154,14 +157,14 @@ async function runFaultScenario(t, name, admissionLimit,
     'paperplanes-server': { flags: { '--max-sandboxes': String(admissionLimit) } },
   } };
   writeFileSync(density, JSON.stringify({ tier: 'agent', completed_at: true,
-    knee: { last_pass: name === 'kill-vmm' ? 2 : 1 }, host: metadata }));
+    knee: { last_pass: collateralDeath ? 4 : name === 'kill-vmm' ? 2 : 1 }, host: metadata }));
   const plan = join(dir, 'plan.json');
   const hook = join(dir, 'restart-hook');
   if (restartHook) {
     writeFileSync(hook, `#!/usr/bin/env node
 const fs = require('node:fs');
 const dispatch_ms = Date.now();
-const result = { applied: true, dispatch_ms, node_ready_ms: dispatch_ms + ${restartHook === 'expired' ? 120_000 : 8_000} };
+const result = { applied: true, dispatch_ms, node_ready_ms: dispatch_ms + ${restartHook === 'expired' || preexistingPid ? 120_000 : 8_000} };
 fs.writeFileSync(${JSON.stringify(windowFile)}, JSON.stringify(result));
 console.log(JSON.stringify(result));
 `, { mode: 0o755 });
@@ -187,17 +190,21 @@ const checkedSampleFile = ${JSON.stringify(checkedSampleFile)};
 const deleteStartedFile = ${JSON.stringify(deleteStartedFile)};
 const slowSampleFile = ${JSON.stringify(slowSampleFile)};
 const hostFile = ${JSON.stringify(hostFile)};
+const changedPidFile = ${JSON.stringify(changedPidFile)};
+const collateralFile = ${JSON.stringify(collateralFile)};
 const delayedDelete = ${retirement === 'during-audit'};
 const lockedConfirmation = ${Boolean(lockedConfirmation)};
 const window = fs.existsSync(windowFile) ? JSON.parse(fs.readFileSync(windowFile, 'utf8')) : {};
 const boot_id = Date.now() >= window.reset_scheduled_unix_ms ? ${JSON.stringify(restartedBoot)} : ${JSON.stringify(fixtureBoot)};
 function sample(details = {}, missingId) {
   const { active, ids } = JSON.parse(fs.readFileSync(${JSON.stringify(liveFile)}, 'utf8'));
-  const visible = boot_id === ${JSON.stringify(restartedBoot)} ? [] : ids.filter(id => id !== window.victim && id !== missingId);
+  const collateral = window.victim && fs.existsSync(collateralFile)
+    ? JSON.parse(fs.readFileSync(collateralFile, 'utf8')).find(id => id !== window.victim) : undefined;
+  const visible = boot_id === ${JSON.stringify(restartedBoot)} ? [] : ids.filter(id => id !== window.victim && id !== collateral && id !== missingId);
   if (window.victim) delete active[window.victim];
   console.log(JSON.stringify({ boot_id, unix_ms: Date.now(), diagnostic_monotonic_ms: Date.now(),
     services: { 'paperplanes-server': { pid: Date.now() >= window.server_ready_ms ? 202 : 201, ready: true },
-      'paperplanes-node': { pid: Date.now() >= window.node_ready_ms ? 102 : 101, ready: true } },
+      'paperplanes-node': { pid: fs.existsSync(changedPidFile) || Date.now() >= window.node_ready_ms ? 102 : 101, ready: true } },
     jails: {}, cgroups: Object.fromEntries(visible.map(id => [id, [{}]])),
     mounts: [], netns: [], host_veths: [], conntrack: {}, sandbox_fs: { available_bytes: 100 },
     state_fs: { available_bytes: 100 },
@@ -207,13 +214,16 @@ function sample(details = {}, missingId) {
 }
 if (action === 'metadata') console.log(${JSON.stringify(JSON.stringify(metadata))});
 else if (action === 'boot-id') console.log(JSON.stringify({ boot_id }));
+else if (action === 'generation') console.log(JSON.stringify({ unix_ms: Date.now(), pid: name === 'paperplanes-node'
+  ? fs.existsSync(changedPidFile) || Date.now() >= window.node_ready_ms ? 102 : 101
+  : Date.now() >= window.server_ready_ms ? 202 : 201 }));
 else if (action === 'fault') {
   const dispatch_ms = Date.now();
   const active_from_ms = dispatch_ms + 100;
   const immediate = ['kill-node', 'reboot', 'restart-node', 'kill-vmm'].includes(name);
   const active_to_ms = active_from_ms + (immediate ? 0 : Number(hold) * 1000);
   const dispatched = process.argv.slice(10).filter((_, i) => i % 2 === 1);
-  const evidence = { active_from_ms, active_to_ms, dispatch_ms, nearly_full: name === 'near-full-sandboxes',
+  const evidence = { applied: true, active_from_ms, active_to_ms, dispatch_ms, nearly_full: name === 'near-full-sandboxes',
     ...(name === 'reboot' ? { reset_scheduled_unix_ms: dispatch_ms + 2000 } : {}),
     ...(['restart-node', 'kill-node'].includes(name) ? { service: 'paperplanes-node', old_pid: 101, node_ready_ms: dispatch_ms + 8000 } : {}),
     ...(['restart-server', 'kill-server'].includes(name) ? { server_ready_ms: dispatch_ms + 200 } : {}),
@@ -260,6 +270,7 @@ else if (action === 'fault') {
   let lateFailures = 0;
   let staleProbe;
   let firstCi;
+  const ciIds = [];
   let inventoryAt;
   let inventoryReturnedAt;
   // The inventory request releases the seed failure and stays pending through host retirement.
@@ -317,6 +328,9 @@ else if (action === 'fault') {
     }
     const vm = live.get(id);
     if (request.method === 'GET') {
+      if (!id && preexistingPid && blockedRestartCreate && !readOptional(changedPidFile)) {
+        writeFileSync(changedPidFile, 'replacement was running before dispatch');
+      }
       if (!id && retirement === 'fleet-loss' && workloadId && inventoryAt === undefined) {
         inventoryAt = Date.now();
         inventoryStarted.resolve();
@@ -332,6 +346,7 @@ else if (action === 'fault') {
       return reply(204);
     }
     if (command === 'pause' || command === 'resume') {
+      if (failPause && command === 'pause') return reply(500);
       return vm ? reply(200, { state: command === 'pause' ? 'paused' : 'running' }) : reply(404);
     }
     const data = JSON.parse(Buffer.concat(body));
@@ -368,6 +383,12 @@ else if (action === 'fault') {
         await resetTask;
         return reply(404);
       }
+      if (collateralDeath && ciIds.includes(id) && argv[3] !== 'reliability') {
+        await waitForLog(eventsFile, (event) => event.operation === 'survival' && event.id === id, 45_000);
+        live.delete(id);
+        saveLive();
+        return reply(404);
+      }
       if (id === firstCi && argv[3] !== 'reliability') {
         await waitForLog(hostFile, (sample) => sample.mock_victim === id);
         live.delete(id);
@@ -384,7 +405,13 @@ else if (action === 'fault') {
       return reply(201, { ...replay, labels: data.labels });
     }
     const next = { id: randomUUID(), state: 'running', labels: data.labels, created_at_ms: Date.now(), ready: true };
-    if (name === 'kill-vmm' && data.labels['bench.reliability.role'] === 'ci') firstCi ??= next.id;
+    if (name === 'kill-vmm' && data.labels['bench.reliability.role'] === 'ci') {
+      firstCi ??= next.id;
+      if (collateralDeath && ciIds.length < 2) {
+        ciIds.push(next.id);
+        writeFileSync(collateralFile, JSON.stringify(ciIds));
+      }
+    }
     if (name === 'restart-node' && !isProbe(next) && data.labels['bench.reliability.role'] !== 'pairing') {
       if (!blockedRestartCreate) {
         blockedRestartCreate = true;
@@ -485,8 +512,8 @@ function readRows(file) {
   return (readOptional(file) ?? '').split('\n').slice(0, -1).map(JSON.parse);
 }
 
-async function waitForLog(file, predicate) {
-  const deadline = Date.now() + 20_000;
+async function waitForLog(file, predicate, timeout = 20_000) {
+  const deadline = Date.now() + timeout;
   while (!readRows(file).some(predicate)) {
     assert.ok(Date.now() < deadline, 'Timed out waiting for a fixture log entry in ' + file);
     await sleep(25);
@@ -536,6 +563,7 @@ test('fault probes exercise a single occupied workload lane, Pilot and storage a
       }
       assert.equal(probePeak, 1);
       assert.equal(fault.status, 'pass', JSON.stringify(fault.checks.filter((c) => !c.passed)));
+      assert.equal(scoreFault(fault, report.evidence_format), 'pass', 'archived evidence reproduces the runner score');
       assert.equal(fault.recovery.status, 'recovered');
       assert.ok(fault.recovery.round_trip_ms > 0);
       const recovered = events.filter((e) => e.operation === 'recovery-probe' && e.outcome === 'ok' &&
@@ -683,6 +711,37 @@ test('round-6 fault and sampling regressions', { ...fixtureOptions, concurrency:
       assert.equal(heartbeat.marker_observed_sha256, heartbeat.marker_expected_sha256);
       assert.equal(fault.checks.find((check) => check.name === 'surviving sentinels preserved').passed, true);
       assert.equal(fault.status, 'pass');
+    }),
+  ]);
+});
+
+test('round-8 runner regressions', { ...fixtureOptions, concurrency: 2, timeout: 120_000 }, async (t) => {
+  await Promise.all([
+    t.test('a node PID already ready before hook dispatch cannot prove replacement', async (t) => {
+      const { report, events } = await runFaultScenario(t, 'restart-node', 1,
+        { restartHook: true, preexistingPid: true, seconds: 60 });
+      const [fault] = report.faults;
+      assert.equal(fault.generation, undefined);
+      assert.equal(fault.status, 'incomplete');
+      assert.ok(events.some((event) => event.outcome === 'generation-captured' && event.pid === 102 &&
+        event.time_ms <= fault.injection_unix_ms));
+      assert.equal(report.run_incomplete, true);
+      assert.ok(!events.some((event) => event.operation === 'create' && event.role !== 'recovery-probe' &&
+        event.started_ms >= fault.injection_unix_ms));
+    }),
+    t.test('kill-vmm flags an unexpected CI death and failed pauses give no parked coverage', async (t) => {
+      const { report, events } = await runFaultScenario(t, 'kill-vmm', 6, { collateralDeath: true, failPause: true });
+      const [fault] = report.faults;
+      const collateral = events.find((event) => event.operation === 'survival' && event.role === 'ci' &&
+        event.id !== fault.injection.victim && event.outcome === 'death');
+      assert.ok(collateral, 'the host confirmed a second CI death');
+      assert.deepEqual(fault.unexpected_deaths, [collateral.id]);
+      assert.equal(fault.checks.find((check) => check.name === 'surviving sentinels preserved').passed, true);
+      assert.equal(fault.status, 'fail');
+      assert.ok(events.some((event) => event.operation === 'pause' && event.status === 500 && event.fault === undefined));
+      assert.equal(report.steady_all_roles_ms, 0);
+      assert.ok(report.slis.steady.pause.failed > 0);
+      assert.ok(report.gate.failed.includes('pause'));
     }),
   ]);
 });
