@@ -456,7 +456,8 @@ export async function readVerifiedArchive(directory, report) {
       operation === 'soak' && (outcome === 'start' || outcome === 'finish'));
     if (boundary.length !== 2 || boundary[0].outcome !== 'start' || boundary[1].outcome !== 'finish' ||
         boundary.some((row) => row.run_id !== manifest.run_id)) return;
-    return { manifest, events, host };
+    const files = Object.entries(archiveNames).map(([kind, name]) => ({ name, sha256: evidence[kind + '_sha256'] }));
+    return { manifest, events, host, files };
   } catch {
     return;
   }

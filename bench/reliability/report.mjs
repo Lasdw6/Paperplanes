@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { createReadStream, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -34,7 +35,8 @@ if (!versionPattern.test(options.version) || !['runtime', 'pilot'].includes(opti
 
 const read = (file) => JSON.parse(readFileSync(file, 'utf8'));
 const claimedSoak = read(options.soak);
-const leaseReport = options.lease ? read(options.lease) : undefined;
+const leaseBytes = options.lease ? readFileSync(options.lease) : undefined;
+const leaseReport = leaseBytes ? JSON.parse(leaseBytes.toString('utf8')) : undefined;
 const releaseMetadata = read(options.metadata);
 if (!claimedSoak.run_id || !Array.isArray(claimedSoak.faults) || !Number.isFinite(claimedSoak.measured_ms)) {
   throw new Error('Expected a reliability harness report.json');
@@ -355,11 +357,16 @@ const fields = {
         link('Issue', fault.status === 'fail' ? metadata.issues?.[name] : undefined)]);
     })),
   disposition: [
+    ...(accepted ? [
+      '- **SHA-256 of local evidence used for verification**',
+      ...bundle.files.map(({ name, sha256 }) => `  - \`${name}\` \`${sha256}\``),
+      `  - Hosted lease report \`${createHash('sha256').update(leaseBytes).digest('hex')}\``,
+    ] : []),
     ...(soak.provenance && soak.provenance !== 'clean'
       ? ['- Release evidence is ineligible because a run has dirty or unavailable harness provenance.'] : []),
     ...(soak.evidence_format === evidenceFormat && soak.hooks_verified !== true
       ? ['- Release evidence is ineligible because a hook fingerprint is unverified.'] : []),
-    '- Evidence ' + Object.entries(metadata.evidence ?? {}).map(([label, url]) => link(label, url)).join(' · '),
+    '- Declared evidence links ' + Object.entries(metadata.evidence ?? {}).map(([label, url]) => link(label, url)).join(' · '),
     ...Object.entries(metadata.follow_ups ?? {}).map(([label, url]) => '- Follow-up ' + link(label, url)),
     '- Final resource findings ' + text(soak.final_leaks?.join(', ') || (soak.final_leaks ? 'none' : 'unmeasured')),
     '- Failed checks ' + text(soak.gate?.failed?.join(', ') || 'none recorded'),
@@ -383,7 +390,7 @@ function render(component, version, directory) {
     ...fields,
     title: (component === 'pilot' ? 'Pilot' : 'Runtime') + ' ' + version + ' reliability report',
     eligibility: `<!-- paperplanes-reliability ${component} ${version} ${accepted ? 'accepted' : 'pending'} -->\n\n` +
-      (matchingRelease ? `<!-- tested-artifact ${subject.commit} ${subject.artifact_sha256} -->\n\n` : '') +
+      (component === 'runtime' && matchingRelease ? `<!-- tested-artifact ${subject.commit} ${subject.artifact_sha256} -->\n\n` : '') +
       'Soak gate **' + text(shownGate ?? 'incomplete') + '**. Release evidence **' + (accepted ? 'accepted' : 'pending') + '**.',
   };
   return { path: join(directory, version + '.md'), body: reportTemplate.replace(/\{\{(\w+)\}\}/g, (_, key) => reportFields[key]) };

@@ -64,8 +64,7 @@ test('published report requires the measured tag, verified gate evidence even wi
   assert.match(dirty, /paperplanes-reliability runtime v0.1.0-alpha.11 pending/);
   assert.match(dirty, /Release evidence is ineligible.*dirty or unavailable harness provenance/);
   assert.match(render('short', metadata, 'runtime', { ...soak, measured_ms: 21_599_999 }), /pending/);
-  assert.match(render('pilot', metadata, 'pilot'),
-    new RegExp('tested-artifact ' + pilot.commit + ' ' + pilot.artifact_sha256));
+  assert.doesNotMatch(render('pilot', metadata, 'pilot'), /<!-- tested-artifact /);
   const firstCrash = { name: 'crash-host', status: 'fail', checks: [{ name: 'fault applied', passed: false }] };
   const initial = { ...soak, faults: [...soak.faults.slice(0, -1), firstCrash] };
   assert.match(render('unapplied', metadata, 'runtime', initial), /paperplanes-reliability runtime v0.1.0-alpha.11 pending/);

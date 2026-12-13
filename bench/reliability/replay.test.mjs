@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -361,6 +362,48 @@ test('accepted reports label release metadata that the soak cannot verify', asyn
   }
 });
 
+test('only the runtime report carries the release workflow tested-artifact marker', async (t) => {
+  const pub = publisher(t);
+  const genuine = { ...report, raw_evidence: await pub.writeBundle(bundle) };
+  const declaredPilot = { ...pilot, commit: '3'.repeat(40), artifact_sha256: sha('4') };
+  writeFileSync(join(pub.dir, 'meta.json'), JSON.stringify({ ...metadata, pilot: declaredPilot }));
+  const pilotDir = join(pub.dir, 'pilot');
+
+  const rendered = pub.render(genuine, 'runtime', ['--pilot-output-dir', pilotDir]);
+  assert.equal(rendered.status, 0, rendered.stderr);
+  assert.ok(rendered.output.split('\n').includes(`<!-- tested-artifact ${runtime.commit} ${runtime.artifact_sha256} -->`));
+  const pilotReport = readFileSync(join(pilotDir, pilot.version + '.md'), 'utf8');
+  assert.match(pilotReport, /Release evidence \*\*accepted\*\*/);
+  assert.doesNotMatch(pilotReport, /<!-- tested-artifact /);
+  assert.ok(pilotReport.includes(`| Pilot version and commit (declared) | ${pilot.version} · ${declaredPilot.commit} |`));
+  assert.ok(pilotReport.includes(`| Pilot release archive SHA-256 (declared) | ${declaredPilot.artifact_sha256} |`));
+});
+
+test('accepted reports keep local evidence digests fixed when declared links are swapped', async (t) => {
+  const pub = publisher(t);
+  const raw_evidence = await pub.writeBundle(bundle);
+  const genuine = { ...report, raw_evidence };
+  const baseline = pub.render(genuine, 'original-links');
+  const evidence = { soak: metadata.evidence.lease, lease: metadata.evidence.soak };
+  writeFileSync(join(pub.dir, 'meta.json'), JSON.stringify({ ...metadata, evidence }));
+
+  const swapped = pub.render(genuine, 'swapped-links');
+  assert.equal(baseline.status, 0, baseline.stderr);
+  assert.equal(swapped.status, 0, swapped.stderr);
+  assert.match(swapped.output, /Release evidence \*\*accepted\*\*/);
+  const originalLinks = `- Declared evidence links [soak](${metadata.evidence.soak}) · [lease](${metadata.evidence.lease})`;
+  const swappedLinks = `- Declared evidence links [soak](${evidence.soak}) · [lease](${evidence.lease})`;
+  assert.ok(swapped.output.split('\n').includes(swappedLinks));
+  assert.equal(swapped.output, baseline.output.replace(originalLinks, swappedLinks));
+  const rows = swapped.output.split('\n');
+  assert.ok(rows.includes('- **SHA-256 of local evidence used for verification**'));
+  for (const kind of ['inputs', 'events', 'host']) {
+    assert.ok(rows.includes(`  - \`${raw_evidence[kind]}\` \`${raw_evidence[kind + '_sha256']}\``));
+  }
+  const leaseHash = createHash('sha256').update(readFileSync(join(pub.dir, 'lease.json'))).digest('hex');
+  assert.ok(rows.includes(`  - Hosted lease report \`${leaseHash}\``));
+});
+
 test('accepted output ignores forged report measurement fields and uses the observation archive', async (t) => {
   const pub = publisher(t);
   const genuine = { ...report, raw_evidence: await pub.writeBundle(bundle) };
@@ -406,8 +449,14 @@ test('accepted output ignores forged report measurement fields and uses the obse
 
   writeFileSync(join(pub.dir, 'meta.json'), JSON.stringify({ ...metadata, spend_usd: 99999,
     notes: ['forged-note'], exec_workload: 'forged-workload' }));
-  writeFileSync(join(pub.dir, 'lease.json'), JSON.stringify({ ...lease, success_rate: 99999 }));
   assert.equal(pub.render(genuine, 'unverified-context').output, baseline.output);
+
+  const originalLeaseHash = createHash('sha256').update(JSON.stringify(lease)).digest('hex');
+  const modifiedLease = JSON.stringify({ ...lease, success_rate: 99999 });
+  writeFileSync(join(pub.dir, 'lease.json'), modifiedLease);
+  const modifiedLeaseHash = createHash('sha256').update(modifiedLease).digest('hex');
+  assert.equal(pub.render(genuine, 'unverified-lease-claim').output,
+    baseline.output.replace(originalLeaseHash, modifiedLeaseHash));
 });
 
 test('accepted documents reject unverified supplemental fault repeats and interrupted soaks', async (t) => {
