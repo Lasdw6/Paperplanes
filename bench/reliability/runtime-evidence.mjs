@@ -13,6 +13,7 @@ const boundaryWindow = (event) => observationWindow({ elapsed_ms: event.runtime_
   observed_elapsed_ms: event.runtime_observed_elapsed_ms });
 
 export const defaultCommandGapMs = 30_000;
+export const upgradeTransitionReplayVersion = 2;
 export const preservesNode = (identity) => /^v2-reattach-[0-9A-Za-z.-]+$/.test(identity?.node_protocol ?? '');
 
 export function runtimeIdentity(observation) {
@@ -130,7 +131,42 @@ function sandboxProcesses(snapshot) {
   return instances;
 }
 
-export function nodeContinuity({ fleet, before, after, samples, probes, losses, dispatch, ready, end, limit }) {
+function transitionGap(samples, phase, afterLimit = Infinity, beforeLimit = -Infinity) {
+  const before = samples.findLastIndex((row) => row.requested_ms >= beforeLimit && row.completed_ms <= phase.started_monotonic_ms);
+  const after = samples.findIndex((row) => row.requested_ms >= phase.finished_monotonic_ms && row.completed_ms <= afterLimit);
+  if (before < 0 || after <= before) return;
+  let gap = 0;
+  for (let index = before + 1; index <= after; index++) {
+    gap = Math.max(gap, samples[index].completed_ms - samples[index - 1].requested_ms);
+  }
+  return gap;
+}
+
+export function upgradeCommandGaps(injection, fleet, limit) {
+  const { rollback, forward, upgrade_probes: probes, guest_boot_ids_before: boots } = injection ?? {};
+  const times = [rollback?.started_monotonic_ms, rollback?.finished_monotonic_ms,
+    forward?.started_monotonic_ms, forward?.finished_monotonic_ms];
+  if (!positiveInteger(limit) || limit > defaultCommandGapMs || !Array.isArray(fleet) || !fleet.length ||
+      !times.every((time, index) => Number.isSafeInteger(time) && time >= 0 && (!index || time >= times[index - 1])) ||
+      times[0] === times[1] || times[2] === times[3] || !probes || !boots || Object.keys(probes).length !== fleet.length) return;
+  const gaps = new Map();
+  const betweenDeadline = Math.min(forward.started_monotonic_ms, rollback.finished_monotonic_ms + defaultCommandGapMs);
+  for (const id of fleet) {
+    const samples = probes[id];
+    if (!Array.isArray(samples) || !bootId.test(boots[id] ?? '') || !samples.every((row, index) =>
+      Number.isSafeInteger(row?.requested_ms) && Number.isSafeInteger(row.completed_ms) && row.requested_ms >= 0 &&
+      row.completed_ms >= row.requested_ms && row.boot_id === boots[id] &&
+      (!index || row.requested_ms >= samples[index - 1].completed_ms))) return;
+    const rollback_command_gap_ms = transitionGap(samples, rollback, betweenDeadline);
+    const forward_command_gap_ms = transitionGap(samples, forward, Infinity, rollback.finished_monotonic_ms);
+    if (rollback_command_gap_ms === undefined || forward_command_gap_ms === undefined ||
+        Math.max(rollback_command_gap_ms, forward_command_gap_ms) > limit) return;
+    gaps.set(id, { rollback_command_gap_ms, forward_command_gap_ms });
+  }
+  return gaps;
+}
+
+export function nodeContinuity({ fleet, before, after, samples, probes, losses, dispatch, ready, end, limit, upgradeGaps }) {
   if (!Array.isArray(fleet) || !fleet.length || new Set(fleet).size !== fleet.length ||
       !positiveInteger(limit) || limit > defaultCommandGapMs || before.boot_id !== after.boot_id) return;
   const original = sandboxProcesses(before);
@@ -155,9 +191,12 @@ export function nodeContinuity({ fleet, before, after, samples, probes, losses, 
     const following = successful.filter((row) => row.outcome === 'node-probe-after' &&
       row.elapsed_ms >= ready && completed(row) <= end).sort((a, b) => completed(a) - completed(b));
     if (preceding.length !== 1 || !following.length || following.some((row) => row.boot_id !== preceding[0].boot_id)) return;
-    const gap = completed(following[0]) - preceding[0].elapsed_ms;
+    const transition = upgradeGaps?.get(id);
+    if (upgradeGaps && !transition) return;
+    const gap = transition ? Math.max(transition.rollback_command_gap_ms, transition.forward_command_gap_ms)
+      : completed(following[0]) - preceding[0].elapsed_ms;
     if (gap < 0 || gap > limit) return;
-    evidence.push({ id, pid, start_ticks, boot_id: preceding[0].boot_id, command_gap_ms: gap });
+    evidence.push({ id, pid, start_ticks, boot_id: preceding[0].boot_id, command_gap_ms: gap, ...transition });
   }
   return evidence;
 }

@@ -2,9 +2,10 @@
 """Time fault adapters or serve a loopback IMDSv2 Spot notice."""
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager, nullcontext
 from datetime import datetime, timedelta, timezone
 import hashlib
-from http.client import HTTPConnection
+from http.client import HTTPConnection, HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
@@ -21,6 +22,10 @@ import time
 
 def now():
     return time.time_ns() // 1_000_000
+
+
+def monotonic_ms():
+    return time.monotonic_ns() // 1_000_000
 
 
 def run(argv, env=None):
@@ -191,6 +196,7 @@ def upgrade_instances(installer, expected):
 def upgrade_attempt(command, inject):
     env = {**os.environ, "PAPERPLANES_TEST_FAIL_LIVE_UPGRADE": "after-health" if inject else ""}
     started = now()
+    requested = monotonic_ms()
     with subprocess.Popen(command, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True) as installer:
         expired = False
         try:
@@ -199,14 +205,18 @@ def upgrade_attempt(command, inject):
             expired = True
             installer.terminate()
             output, _ = installer.communicate()
-    return {"started_ms": started, "finished_ms": now(), "exit_code": installer.returncode,
+    return {"started_ms": started, "finished_ms": now(), "started_monotonic_ms": requested,
+            "finished_monotonic_ms": monotonic_ms(), "exit_code": installer.returncode,
             "timed_out": expired, "output": output[-16_384:]}
 
 
 UPGRADE_CREDENTIAL_DIR = Path("/etc/paperplanes-bench/credentials")
+GUEST_BOOT_ID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
+BOOT_COMMAND = {"argv": ["cat", "/proc/sys/kernel/random/boot_id"], "timeout_ms": 2000}
+UPGRADE_PROBE_TIMEOUT_MS = 30_000
 
 
-def upgrade_guest_boots(config, sandboxes):
+def upgrade_api(config):
     configured_path = config["operate_token_file"]
     token_file = Path(configured_path)
     if (token_file.parent != UPGRADE_CREDENTIAL_DIR or token_file.name not in ("operate", "operate.token")
@@ -218,40 +228,105 @@ def upgrade_guest_boots(config, sandboxes):
     port = config.get("api_port", 8080)
     if type(port) is not int or not 1 <= port <= 65535:
         raise ValueError("Invalid loopback API port for the upgrade probe")
-    uuid = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
-
-    def probe(sandbox):
-        sandbox_id, state = sandbox["id"], sandbox["state"]
-        if not uuid.fullmatch(sandbox_id) or state not in ("running", "paused"):
-            raise ValueError("Invalid sandbox in upgrade cohort")
-
-        def call(operation, body=None):
-            client = HTTPConnection("127.0.0.1", port, timeout=5)
-            try:
-                client.request("POST", f"/v0/sandboxes/{sandbox_id}/{operation}",
-                               body=None if body is None else json.dumps(body),
-                               headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"})
-                reply = client.getresponse()
-                if reply.status != 200:
-                    raise ValueError(f"Guest {operation} returned HTTP {reply.status} for {sandbox_id}")
-                return json.loads(reply.read(16_384))
-            finally:
-                client.close()
-
+    def call(sandbox_id, operation, body=None, timeout=5):
+        client = HTTPConnection("127.0.0.1", port, timeout=timeout)
         try:
-            if state == "paused" and call("resume").get("state") != "running":
-                raise ValueError(f"Could not resume {sandbox_id} to probe boot ID")
-            reply = call("exec", {"argv": ["cat", "/proc/sys/kernel/random/boot_id"], "timeout_ms": 2000})
-            boot_id = reply.get("stdout", "").strip()
-            if reply.get("exit_code") != 0 or not uuid.fullmatch(boot_id):
-                raise ValueError(f"Could not observe guest boot ID for {sandbox_id}")
-            return sandbox_id, boot_id
+            client.request("POST", f"/v0/sandboxes/{sandbox_id}/{operation}",
+                           body=None if body is None else json.dumps(body),
+                           headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"})
+            reply = client.getresponse()
+            if reply.status != 200:
+                raise ValueError(f"Guest {operation} returned HTTP {reply.status} for {sandbox_id}")
+            return json.loads(reply.read(16_384))
         finally:
-            if state == "paused" and call("pause").get("state") != "paused":
-                raise ValueError(f"Could not restore paused state for {sandbox_id}")
+            client.close()
 
-    with ThreadPoolExecutor(max_workers=16) as pool:
-        return dict(pool.map(probe, sandboxes))
+    return call
+
+
+def checked_guest_boot(reply, sandbox_id):
+    boot_id = reply.get("stdout", "").strip()
+    if reply.get("exit_code") != 0 or not GUEST_BOOT_ID.fullmatch(boot_id):
+        raise ValueError(f"Could not observe guest boot ID for {sandbox_id}")
+    return boot_id
+
+
+class UpgradeProbes:
+    def __init__(self, call, sandboxes):
+        self.call = call
+        self.samples = {sandbox: [] for sandbox in sandboxes}
+        self.updated = threading.Condition()
+        self.stop = threading.Event()
+
+    def sample(self, sandbox):
+        while not self.stop.is_set():
+            requested = monotonic_ms()
+            try:
+                reply = self.call(sandbox, "exec", BOOT_COMMAND, timeout=2)
+                boot = checked_guest_boot(reply, sandbox)
+            except (OSError, HTTPException, ValueError):
+                pass
+            else:
+                with self.updated:
+                    self.samples[sandbox].append({"requested_ms": requested, "completed_ms": monotonic_ms(), "boot_id": boot})
+                    self.updated.notify_all()
+            self.stop.wait(0.25)
+
+    def wait_after(self, since):
+        deadline = since + UPGRADE_PROBE_TIMEOUT_MS
+        with self.updated:
+            while True:
+                boots = {}
+                for sandbox, samples in self.samples.items():
+                    fresh = next((row for row in reversed(samples)
+                                  if since <= row["requested_ms"] and row["completed_ms"] <= deadline), None)
+                    if fresh:
+                        boots[sandbox] = fresh["boot_id"]
+                remaining = deadline - monotonic_ms()
+                if len(boots) == len(self.samples) or remaining <= 0:
+                    return boots
+                self.updated.wait(remaining / 1000)
+
+    def evidence(self):
+        with self.updated:
+            return {sandbox: list(samples) for sandbox, samples in self.samples.items()}
+
+
+@contextmanager
+def watch_upgrade_guests(config, sandboxes):
+    if any(not GUEST_BOOT_ID.fullmatch(guest["id"]) or guest["state"] not in ("running", "paused") for guest in sandboxes):
+        raise ValueError("Invalid sandbox in upgrade cohort")
+    probes = UpgradeProbes(upgrade_api(config), [guest["id"] for guest in sandboxes])
+    paused = []
+    try:
+        for guest in sandboxes:
+            if guest["state"] == "paused":
+                sandbox = guest["id"]
+                paused.append(sandbox)
+                if probes.call(sandbox, "resume").get("state") != "running":
+                    raise ValueError(f"Could not resume {sandbox} before upgrade monitoring")
+        with ThreadPoolExecutor(max_workers=len(sandboxes)) as pool:
+            started = monotonic_ms()
+            workers = [pool.submit(probes.sample, sandbox) for sandbox in probes.samples]
+            try:
+                probes.boots = probes.wait_after(started)
+                if len(probes.boots) != len(sandboxes):
+                    raise ValueError("Could not probe the complete upgrade cohort before installation")
+                yield probes
+            finally:
+                probes.stop.set()
+                for worker in workers:
+                    worker.result()
+    finally:
+        unrestored = []
+        for sandbox in paused:
+            try:
+                if probes.call(sandbox, "pause").get("state") != "paused":
+                    unrestored.append(sandbox)
+            except (OSError, HTTPException, ValueError):
+                unrestored.append(sandbox)
+        if unrestored:
+            raise ValueError("Could not restore paused state for every monitored upgrade guest")
 
 
 def upgrade(config, context, after_rollback=None):
@@ -283,58 +358,59 @@ def upgrade(config, context, after_rollback=None):
     candidate_sha = digest(artifacts / "paperplanes")
     if candidate_sha == before_sha:
         raise ValueError("The successor binary matches the baseline")
-    # The fixed-count fixture has its own continuous guest probes. The soak
-    # observes each guest on the fixture, including temporarily resumed guests.
-    soak = after_rollback is None
-    boots_before = upgrade_guest_boots(config, active) if soak else None
     before = upgrade_instances(installer, expected)
     command = [
         "bash", str(installer), "--release", release, "--release-artifacts-dir", str(artifacts),
         "--release-checksums-sha256", checksums, "--sandbox-dir", context["storage_dir"],
     ]
-    rollback = upgrade_attempt(command, inject=True)
-    rollback["restored_sha256"] = digest(installed)
-    rollback["restored_version"] = release_file.read_text().strip()
-    rollback["injected"] = "Injected live upgrade failure after verified reattachment." in rollback["output"]
-    if rollback["injected"]:
-        rollback["handoff"] = read_handoff()
-        rollback["instances"] = upgrade_instances(installer, expected)
-        if soak:
-            rollback["guest_boot_ids"] = upgrade_guest_boots(config, active)
-    rollback_ok = (
-        not rollback["timed_out"] and rollback["exit_code"] == 2 and rollback["injected"] and
-        rollback["handoff"]["state"] == "rolled_back" and rollback["instances"] == before and
-        rollback["restored_sha256"] == before_sha and rollback["restored_version"] == before_version and
-        (not soak or rollback["guest_boot_ids"] == boots_before)
-    )
-    # The fixed-count fixture can require guest command evidence before the
-    # successor installer is allowed to start.
-    if rollback_ok and not soak:
-        rollback["guest_probes"] = after_rollback(rollback["finished_ms"])
-    forward = upgrade_attempt(command, inject=False) if rollback_ok else None
-    after_version = release_file.read_text().strip()
-    after_sha = digest(installed)
-    after = {}
-    boots_after = None
-    if forward and forward["exit_code"] == 0:
-        forward["handoff"] = read_handoff()
-        after = upgrade_instances(installer, expected)
-        if soak:
-            boots_after = upgrade_guest_boots(config, active)
-    return {
-        "applied": True, "stock_installer": True, "active_from_ms": rollback["started_ms"],
-        "active_to_ms": (forward or rollback)["finished_ms"],
-        "installed": bool(forward and not forward["timed_out"] and forward["exit_code"] == 0
-                          and after_version == release and after_sha == candidate_sha
-                          and after == before and forward["handoff"]["state"] == "committed"
-                          and (not soak or boots_after == boots_before)),
-        "rollback_verified": rollback_ok, "rollback": rollback, "forward": forward,
-        "before_version": before_version, "after_version": after_version, "candidate_version": release,
-        "before_sha256": before_sha, "after_sha256": after_sha, "candidate_sha256": candidate_sha,
-        "installer_sha256": config["installer_sha256"], "checksums_sha256": checksums,
-        "active_sandboxes": active, "instances_before": before, "instances_after": after,
-        "guest_boot_ids_before": boots_before, "guest_boot_ids_after": boots_after,
-    }
+    # The fixed-count fixture supplies its own continuous probes and readiness check.
+    monitor = watch_upgrade_guests(config, active) if after_rollback is None else nullcontext()
+    with monitor as probes:
+        boots_before = probes.boots if probes else None
+        rollback = upgrade_attempt(command, inject=True)
+        rollback["restored_sha256"] = digest(installed)
+        rollback["restored_version"] = release_file.read_text().strip()
+        rollback["injected"] = "Injected live upgrade failure after verified reattachment." in rollback["output"]
+        if rollback["injected"]:
+            rollback["handoff"] = read_handoff()
+            rollback["instances"] = upgrade_instances(installer, expected)
+            if probes:
+                rollback["guest_boot_ids"] = probes.wait_after(rollback["finished_monotonic_ms"])
+        rollback_ok = (
+            not rollback["timed_out"] and rollback["exit_code"] == 2 and rollback["injected"] and
+            rollback["handoff"]["state"] == "rolled_back" and rollback["instances"] == before and
+            rollback["restored_sha256"] == before_sha and rollback["restored_version"] == before_version and
+            (not probes or rollback["guest_boot_ids"] == boots_before)
+        )
+        # The fixed-count fixture can require guest command evidence before the
+        # successor installer is allowed to start.
+        if rollback_ok and after_rollback:
+            rollback["guest_probes"] = after_rollback(rollback["finished_ms"])
+        forward = upgrade_attempt(command, inject=False) if rollback_ok else None
+        after_version = release_file.read_text().strip()
+        after_sha = digest(installed)
+        after = {}
+        boots_after = None
+        if forward and forward["exit_code"] == 0:
+            forward["handoff"] = read_handoff()
+            after = upgrade_instances(installer, expected)
+            if probes:
+                boots_after = probes.wait_after(forward["finished_monotonic_ms"])
+        return {
+            "applied": True, "stock_installer": True, "active_from_ms": rollback["started_ms"],
+            "active_to_ms": (forward or rollback)["finished_ms"],
+            "installed": bool(forward and not forward["timed_out"] and forward["exit_code"] == 0
+                              and after_version == release and after_sha == candidate_sha
+                              and after == before and forward["handoff"]["state"] == "committed"
+                              and (not probes or boots_after == boots_before)),
+            "rollback_verified": rollback_ok, "rollback": rollback, "forward": forward,
+            "before_version": before_version, "after_version": after_version, "candidate_version": release,
+            "before_sha256": before_sha, "after_sha256": after_sha, "candidate_sha256": candidate_sha,
+            "installer_sha256": config["installer_sha256"], "checksums_sha256": checksums,
+            "active_sandboxes": active, "instances_before": before, "instances_after": after,
+            "guest_boot_ids_before": boots_before, "guest_boot_ids_after": boots_after,
+            **({"upgrade_probes": probes.evidence()} if probes else {}),
+        }
 
 
 def crash(config, context):
