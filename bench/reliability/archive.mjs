@@ -6,7 +6,7 @@ import { pipeline } from 'node:stream/promises';
 import { compose, Transform } from 'node:stream';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
-import { promisify } from 'node:util';
+import { isDeepStrictEqual, promisify } from 'node:util';
 import { createGunzip, createGzip } from 'node:zlib';
 import { execPhases, requiredFaultChecks, scenarios } from './results.mjs';
 import { publishedAtPattern, stagedBaselinePattern } from './runtime-releases.mjs';
@@ -303,7 +303,12 @@ export const archiveReport = schema({
     ...fields('hooksVerified archived completed runFailed finalVerified interrupted runtimeBuildVerified upgradeRequired runnerNetworkVerified', bool) }),
 });
 
-const hookManifest = schema({ ...fields('executable_sha256 redacted_inputs_sha256', hash), input_count: finite, verified: bool });
+const upgradeCredentialPath = oneOf(words('/etc/paperplanes-bench/credentials/operate /etc/paperplanes-bench/credentials/operate.token'));
+const hookManifest = schema({ ...fields('executable_sha256 redacted_inputs_sha256', hash), input_count: finite, verified: bool,
+  operate_token_file: upgradeCredentialPath });
+export const verifiedHookManifest = (value) => value?.verified === true &&
+  (value.operate_token_file === undefined || upgradeCredentialPath(value.operate_token_file) !== undefined) &&
+  isDeepStrictEqual(value, hookManifest(value));
 const manifest = schema({ run_id: id, evidence_format: finite, replay_version: finite, host_helper_sha256: hash,
   clone_hook_evidence: hookManifest, pilot_build: pilotBuild,
   runtime_releases: schema({ releases: array(schema({ version: pilotVersion, draft: bool,
@@ -334,6 +339,9 @@ export function publicHookSettings(config) {
   for (const key of ['port', 'timeout_seconds', 'hold_seconds', 'expected_status']) {
     if (Number.isSafeInteger(config[key]) && config[key] >= 0) settings[key] = config[key];
   }
+  if (Number.isSafeInteger(config.api_port) && config.api_port >= 1 && config.api_port <= 65535) {
+    settings.api_port = config.api_port;
+  }
   for (const key of ['checksums_sha256', 'installer_sha256']) {
     if (typeof config[key] === 'string' && /^[0-9a-f]{64}$/.test(config[key])) settings[key] = config[key];
   }
@@ -347,6 +355,13 @@ const publicCommandArguments = words('-n -B --no-block --user start stop restart
   'true false paperplanes-server paperplanes-node pilot.service');
 const commandKeys = { window: ['apply', 'restore'], runner: ['apply', 'restore'], spot: ['verify', 'restore'],
   upgrade: [], crash: [] };
+export const stockAdapterConfigKeys = {
+  window: ['apply', 'restore', 'verify'],
+  runner: ['apply', 'restore', 'verify', 'host', 'host_script', 'marker_token_file', 'remote_script_sha256'],
+  spot: ['verify', 'restore', 'port'],
+  upgrade: ['installer', 'artifacts', 'release', 'installer_sha256', 'checksums_sha256', 'operate_token_file', 'api_port'],
+  crash: ['host', 'host_script', 'disk_check', 'remote_script_sha256'],
+};
 
 function fileIdentity(path, limit) {
   if (typeof path !== 'string' || !isAbsolute(path)) return;
@@ -374,8 +389,11 @@ function adapterSettings(mode, config) {
     files.installer = fileIdentity(config.installer, 1024 * 1024) ?? null;
     files.checksums = typeof config.artifacts === 'string'
       ? fileIdentity(join(config.artifacts, 'SHA256SUMS'), 1024 * 1024) ?? null : null;
+    const credential = upgradeCredentialPath(config.operate_token_file);
+    if (credential) settings.operate_token_file = credential;
     verified &&= Boolean(settings.release && files.installer?.content_sha256 === settings.installer_sha256 &&
-      files.checksums?.content_sha256 === settings.checksums_sha256);
+      files.checksums?.content_sha256 === settings.checksums_sha256 && credential &&
+      (config.api_port === undefined || settings.api_port !== undefined));
   }
   if (mode === 'runner' || mode === 'crash') {
     for (const name of mode === 'runner' ? ['host_script'] : ['host_script', 'disk_check']) {
@@ -388,10 +406,7 @@ function adapterSettings(mode, config) {
       Object.entries(files).every(([name, file]) => file && file.content_sha256 === remote?.[name]);
     if (typeof config.host === 'string') files.route_sha256 = sha256(config.host);
   }
-  const understood = new Set([...Object.keys(settings), ...Object.keys(commands),
-    ...({ runner: ['host', 'host_script', 'marker_token_file', 'remote_script_sha256'],
-      crash: ['host', 'host_script', 'disk_check', 'remote_script_sha256'], upgrade: ['installer', 'artifacts'] }[mode] ?? [])]);
-  verified &&= Object.keys(config).every((key) => understood.has(key));
+  verified &&= Object.keys(config).every((key) => stockAdapterConfigKeys[mode].includes(key));
   return { settings, commands, files, verified };
 }
 
@@ -417,6 +432,7 @@ export function hookEvidence([executable, ...args]) {
   }
   const verified = Boolean(program && inputs.every(Boolean) && (!stock || adapter?.verified === true));
   return { executable_sha256: program?.content_sha256 ?? null, verified,
+    ...(verified && adapter?.settings.operate_token_file && { operate_token_file: adapter.settings.operate_token_file }),
     redacted_inputs_sha256: sha256(JSON.stringify({ program, mode: stock ? mode : undefined,
       inputs, adapter })), input_count: args.length };
 }
@@ -490,8 +506,8 @@ export async function readVerifiedArchive(directory, report) {
     if (!id(manifest.run_id) || manifest.run_id !== report.run_id || manifest.evidence_format !== report.evidence_format ||
         manifest.provenance !== 'clean' || manifest.harness?.provenance !== 'clean' ||
         manifest.harness.revision !== report.revision || manifest.host_helper_sha256 !== report.host?.helper_sha256 ||
-        manifest.clone_hook_evidence?.verified !== true || !Array.isArray(manifest.fault_plan) ||
-        !manifest.fault_plan.every((fault) => !fault.hook_evidence || fault.hook_evidence.verified === true)) return;
+        !verifiedHookManifest(manifest.clone_hook_evidence) || !Array.isArray(manifest.fault_plan) ||
+        !manifest.fault_plan.every((fault) => !fault.hook_evidence || verifiedHookManifest(fault.hook_evidence))) return;
     const [events, host] = await Promise.all(['events', 'host'].map((kind) =>
       archiveRows(join(directory, archiveNames[kind]), evidence[kind + '_sha256'])));
     const boundary = events.filter(({ operation, outcome }) =>

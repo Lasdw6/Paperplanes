@@ -203,14 +203,21 @@ def upgrade_attempt(command, inject):
             "timed_out": expired, "output": output[-16_384:]}
 
 
+UPGRADE_CREDENTIAL_DIR = Path("/etc/paperplanes-bench/credentials")
+
+
 def upgrade_guest_boots(config, sandboxes):
-    token_file = Path(config["operate_token_file"])
-    if not token_file.is_absolute():
-        raise ValueError("Provide an absolute local operate credential path")
+    configured_path = config["operate_token_file"]
+    token_file = Path(configured_path)
+    if (token_file.parent != UPGRADE_CREDENTIAL_DIR or token_file.name not in ("operate", "operate.token")
+            or str(token_file) != configured_path or token_file.resolve() != token_file):
+        raise ValueError("Provide the protected upgrade credential path under /etc/paperplanes-bench/credentials")
     token = token_file.read_text().strip()
     if not token or "\n" in token or "\r" in token:
         raise ValueError("Invalid local operate credential")
     port = config.get("api_port", 8080)
+    if type(port) is not int or not 1 <= port <= 65535:
+        raise ValueError("Invalid loopback API port for the upgrade probe")
     uuid = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 
     def probe(sandbox):

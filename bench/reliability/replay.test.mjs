@@ -664,6 +664,29 @@ function publisher(t) {
   };
 }
 
+test('upgrade credential paths replay and injected token-like fields invalidate the archive', async (t) => {
+  const pub = publisher(t);
+  const supplied = structuredClone(bundle);
+  const upgrade = supplied.manifest.fault_plan.find((fault) => fault.name === 'upgrade');
+  const credentialPath = '/etc/paperplanes-bench/credentials/operate';
+  upgrade.hook_evidence = { verified: true, operate_token_file: credentialPath };
+  const admitted = { ...report, raw_evidence: await pub.writeBundle(supplied) };
+  const archive = await readVerifiedArchive(pub.dir, admitted);
+  assert.equal(archive.manifest.fault_plan.find((fault) => fault.name === 'upgrade').hook_evidence.operate_token_file,
+    credentialPath);
+  assert.equal(replaySoak(archive).gate.status, 'pass');
+
+  for (const hook_evidence of [
+    { verified: true, operate_token_file: 'Bearer opaque-fixture-token' },
+    { verified: true, operate_token_file: credentialPath, operate_token: 'opaque-fixture-token' },
+  ]) {
+    upgrade.hook_evidence = hook_evidence;
+    assert.equal(replaySoak(supplied).proof.hooksVerified, false);
+    const forged = { ...report, raw_evidence: await pub.writeBundle(supplied) };
+    assert.equal(await readVerifiedArchive(pub.dir, forged), undefined);
+  }
+});
+
 test('publisher accepts verified streams and rejects matching empty gzip claims with an orphan mount', async (t) => {
   const pub = publisher(t);
   const positiveFiles = await pub.writeBundle(bundle);
