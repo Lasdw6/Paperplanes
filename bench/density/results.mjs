@@ -30,7 +30,10 @@ const sum = (values) => values.reduce((total, n) => total + n, 0);
 const oomCount = (s) => s.parent_cgroup.mem_events?.oom_kill ?? 0;
 const MIB = 1024 * 1024;
 const memoryCutoff = 1;
+const memoryHoldCutoff = 0.5;
+const memoryWindowCutoff = 5;
 const ioCutoff = 5;
+const swapInCutoff = 1024;
 
 function summarizePhase(samples, capacity, meta) {
   const a = samples[0];
@@ -48,6 +51,7 @@ function summarizePhase(samples, capacity, meta) {
     return {
       ms, mem: stall('memory', 'full'), io: stall('io', 'full'),
       cpu_psi: stall('cpu', 'some'),
+      swap_in_pages_s: ((end.vmstat.pswpin ?? 0) - (start.vmstat.pswpin ?? 0)) * 1000 / ms,
       cpu_work: ticks > 0 ? 100 * sum(end.cpu_ticks.slice(0, 3).map((tick, j) => tick - start.cpu_ticks[j])) / ticks : 0,
       cpu_steal: ticks > 0 ? 100 * delta(start.cpu_ticks, end.cpu_ticks, 7) / ticks : 0,
       disk_mib_s: bytes / MIB * 1000 / ms,
@@ -62,6 +66,8 @@ function summarizePhase(samples, capacity, meta) {
   return {
     samples: samples.length, max_gap_ms: max(intervals.map((t) => t.ms)),
     memory_full_pct: quantiles(intervals.map((t) => t.mem)),
+    memory_full_hold_pct: 100 * (b.psi_us.memory.full - a.psi_us.memory.full)
+      / ((b.monotonic_ms - a.monotonic_ms) * 1000),
     io_full_pct: quantiles(intervals.map((t) => t.io)),
     cpu_some_pct: quantiles(intervals.map((t) => t.cpu_psi)),
     cpu_work_pct: quantiles(intervals.map((t) => t.cpu_work)),
@@ -78,6 +84,7 @@ function summarizePhase(samples, capacity, meta) {
     min_disk_available_mib: Math.min(...samples.map((t) => t.disk_available_bytes)) / MIB,
     sustained_memory_full: consecutive('mem', memoryCutoff),
     sustained_io_full: consecutive('io', ioCutoff),
+    sustained_swap_in: consecutive('swap_in_pages_s', swapInCutoff),
   };
 }
 
@@ -198,6 +205,10 @@ export function assess(step, baseline, expected) {
       reasons.add('host OOM kill');
       evidence.add('host or VM cgroup memory OOM');
     }
+    if (phase.sustained_swap_in) {
+      reasons.add('sustained swap-in');
+      evidence.add('host swap-in pressure');
+    }
     if (phase.sustained_memory_full) {
       evidence.add('host memory pressure');
     }
@@ -222,7 +233,11 @@ export function assess(step, baseline, expected) {
   const held = hold ? successfulCreates === step.count && step.host.live_hold_samples === hold.samples : null;
   if (hold) {
     if (!held) reasons.add('VM disappeared during hold');
-    if (hold.memory_full_pct.max > 0) reasons.add('full memory pressure during hold');
+    // Older summaries have interval percentiles but lack the hold's counter endpoints.
+    const fullMemoryPressure = hold.memory_full_hold_pct === undefined
+      ? step.reasons?.includes('full memory pressure during hold')
+      : hold.memory_full_hold_pct > memoryHoldCutoff || hold.memory_full_pct.max > memoryWindowCutoff;
+    if (fullMemoryPressure) reasons.add('full memory pressure during hold');
     if (hold.sustained_io_full) reasons.add('sustained full I/O pressure during hold');
   }
   step.grades = { held, healthy: reasons.size === 0 };

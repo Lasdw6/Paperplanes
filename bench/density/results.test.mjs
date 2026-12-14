@@ -14,18 +14,20 @@ test('identifies the running warm cohort by host ID and excludes parked or unkno
   } }), [id]);
 });
 
-function syntheticRun({ memoryStall = 0, ioStall = 0, oom = 0 } = {}) {
-  const snapshots = [0, 1, 2, 3].map((n) => ({
-    seq: n, monotonic_ms: 2000 * n, diskstats: Array(11).fill(0),
-    psi_us: { memory: { full: n * memoryStall }, io: { full: n * ioStall }, cpu: { some: 0 } },
+function syntheticRun({ memoryStall = 0, ioStall = 0, oom = 0, swapIn = 0, holdTrace } = {}) {
+  const timestamps = holdTrace ? [0, ...holdTrace.times.map((time) => time + 2000)] : [0, 2000, 4000, 6000];
+  const snapshots = timestamps.map((time, n) => ({
+    seq: n, monotonic_ms: time, diskstats: Array(11).fill(0),
+    psi_us: { memory: { full: holdTrace?.totals[Math.max(0, n - 1)] ?? n * memoryStall },
+      io: { full: n * ioStall }, cpu: { some: 0 } },
     cpu_ticks: [0, 0, 0, 200 * n, 0, 0, 0, 0],
-    vmstat: { oom_kill: n === 3 ? oom : 0 },
+    vmstat: { oom_kill: n === timestamps.length - 1 ? oom : 0, pswpin: n * swapIn },
     parent_cgroup: { mem_events: { oom_kill: 0 }, mem_current: n ? 100 * 1024 * 1024 : 0 },
     memory_kib: { MemAvailable: 1024 * (16384 - n * 50), MemTotal: 1024 * 16384 },
     vms: n ? { [id]: { rss_kib: { VmRSS: 100 * 1024, RssAnon: 20 * 1024 } } } : {},
     network: {}, service_fds: {}, disk_available_bytes: 1,
   }));
-  const windows = { create: [0, 1], hold: [1, 3] };
+  const windows = { create: [0, 1], hold: [1, timestamps.length - 1] };
   const host = summarizeHost(snapshots, windows, [id], meta, {});
   return { count: 1, vms: [{ metrics: { create: [100] } }], metrics: { create: { n: 20 } }, windows, host };
 }
@@ -79,11 +81,39 @@ test('compares completed workload cycles at a strict 15 percent median threshold
 });
 
 test('grades every round before comparing the combined cohort latency', () => {
-  const rounds = [syntheticRun(), syntheticRun({ memoryStall: 1 })];
+  const rounds = [syntheticRun(), syntheticRun({ memoryStall: 20_000 })];
   const metrics = { create: quantiles(Array(20).fill(100)) };
   const step = { ...rounds[0], rounds, metrics };
   deepEqual(assess(step, baseline, ['create']), ['full memory pressure during hold']);
   deepEqual(step.grades, { held: true, healthy: false });
+});
+
+test('passes the archived baseline-10 PSI blip', () => {
+  const times = [0, 2002, 4004, 6006, 8008, 10010, 12012, 14014, 16016, 18018, 20020, 22022,
+    24024, 26026, 28028, 30030, 32032, 34034, 36036, 38038, 40040, 42042, 44044, 46046,
+    48049, 50051, 52053, 54055, 56056, 58059, 60061, 62063, 64065, 66067, 68069, 70071,
+    72072, 74075, 76077];
+  const step = syntheticRun({ holdTrace: { times, totals: times.map((_, index) => index < 33 ? 17 : 377) } });
+  equal(step.host.phases.hold.memory_full_pct.p95, 0);
+  equal(step.host.phases.hold.memory_full_pct.max, 100 * 360 / 2_002_000);
+  deepEqual(assess(step, null, ['create']), []);
+});
+
+test('fails a sustained one-percent memory stall or a single ten-percent window', () => {
+  const sustained = syntheticRun({ memoryStall: 20_000 });
+  equal(sustained.host.phases.hold.memory_full_pct.max, 1);
+  deepEqual(assess(sustained, null, ['create']), ['full memory pressure during hold']);
+
+  const times = Array.from({ length: 39 }, (_, index) => index * 2000);
+  const spike = syntheticRun({ holdTrace: { times, totals: times.map((_, index) => index < 30 ? 0 : 200_000) } });
+  equal(spike.host.phases.hold.memory_full_pct.max, 10);
+  deepEqual(assess(spike, null, ['create']), ['full memory pressure during hold']);
+});
+
+test('treats sustained swap-in as a hard failure', () => {
+  const step = syntheticRun({ swapIn: 3000 });
+  deepEqual(assess(step, null, ['create']), ['sustained swap-in']);
+  equal(step.grades.healthy, false);
 });
 
 test('continues after a single noisy failure and confirms both sides of a knee', async () => {
@@ -120,8 +150,8 @@ test('grades a live cohort as unhealthy under hold pressure without a latency ba
   deepEqual(io.grades, { held: true, healthy: false });
 
   const memory = syntheticRun({ memoryStall: 1 });
-  deepEqual(assess(memory, null, ['create']), ['full memory pressure during hold']);
-  deepEqual(memory.grades, { held: true, healthy: false });
+  deepEqual(assess(memory, null, ['create']), []);
+  deepEqual(memory.grades, { held: true, healthy: true });
 
   const lightIo = syntheticRun({ ioStall: 100_000 });
   deepEqual(assess(lightIo, null, ['create']), []);
