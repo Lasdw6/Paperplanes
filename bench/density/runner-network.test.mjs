@@ -9,15 +9,14 @@ const fixture = { ...placement, private_ip: '10.0.0.13', instance_id: 'i-0123456
 const url = 'https://10.0.0.13:8443';
 
 test('release RTT comes from fresh TCP handshakes on the private API route', async () => {
-  let count = 0;
   const evidence = await measureRunnerNetwork(url, () => fixture, {
     readRunner: () => runner,
     probe: (endpoint) => {
       assert.deepEqual(endpoint, { host: fixture.private_ip, localAddress: runner.private_ip, port: 8443 });
-      return ++count === 20 ? 6 : 5;
+      return [...Array(19).fill(5), 6];
     },
   });
-  assert.equal(count, 20);
+  assert.equal(evidence.tcp_rtt_ms.length, 20);
   assert.deepEqual(runnerRtt(evidence), { p50: 5, p95: 5 });
   assert.equal(qualifiedRunnerNetwork(evidence), true);
   assert.ok(sameRunnerNetwork(evidence, structuredClone(evidence)));

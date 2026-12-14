@@ -54,6 +54,25 @@ def ec2_placement():
             "vpc_id": vpc}
 
 
+def tcp_rtt(host, port, source):
+    # Linux tcp_info stores the smoothed RTT in microseconds after the fixed 68-byte prefix.
+    layout = struct.Struct("=68xI")
+    socket.inet_pton(socket.AF_INET, host)
+    socket.inet_pton(socket.AF_INET, source)
+    samples = []
+    for _ in range(20):
+        with closing(socket.socket(socket.AF_INET, socket.SOCK_STREAM)) as connection:
+            connection.settimeout(2)
+            connection.bind((source, 0))
+            connection.connect((host, port))
+            if connection.getsockname()[0] != source or connection.getpeername() != (host, port):
+                raise RuntimeError("Unexpected TCP endpoints")
+            info = connection.getsockopt(socket.IPPROTO_TCP, socket.TCP_INFO, layout.size)
+            rtt_us, = layout.unpack(info)
+            samples.append(rtt_us / 1000)
+    return samples
+
+
 class NodeConnection(http.client.HTTPConnection):
     def connect(self):
         self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -310,10 +329,15 @@ def main():
     operation.add_argument("--profile")
     operation.add_argument("--check-empty", action="store_true")
     operation.add_argument("--ec2-placement", action="store_true")
+    operation.add_argument("--tcp-rtt", nargs=3, metavar=("PEER", "PORT", "SOURCE"))
     parser.add_argument("--interval", type=float, default=2)
     args = parser.parse_args()
     if args.ec2_placement:
         emit(ec2_placement())
+        return
+    if args.tcp_rtt:
+        peer, port, source = args.tcp_rtt
+        emit(tcp_rtt(peer, int(port), source))
         return
     if args.check_empty:
         config = config_for("paperplanes-server")

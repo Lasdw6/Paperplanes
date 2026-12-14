@@ -1,10 +1,11 @@
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { connect, isIPv4 } from 'node:net';
+import { isIPv4 } from 'node:net';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 
 const execute = promisify(execFile);
+const runnerHelper = fileURLToPath(new URL('./host.py', import.meta.url));
 const sampleCount = 20;
 export const maxRunnerRttMs = 5;
 const placementFields = ['instance_id', 'region', 'availability_zone', 'vpc_id'];
@@ -53,30 +54,15 @@ export function sameRunnerNetwork(first, second) {
     ['runner', 'fixture'].every((role) => placementFields.every((key) => first[role][key] === second[role][key]));
 }
 
-async function localPlacement() {
-  const script = fileURLToPath(new URL('./host.py', import.meta.url));
-  const { stdout } = await execute('python3', ['-B', script, '--ec2-placement'], { timeout: 12_000 });
+async function runnerObservation(...options) {
+  const { stdout } = await execute('python3', ['-B', runnerHelper, ...options], { timeout: 12_000 });
   return JSON.parse(stdout);
 }
 
-function tcpHandshake({ host, port, localAddress }) {
-  return new Promise((resolve, reject) => {
-    const start = performance.now();
-    const socket = connect({ host, port, localAddress, family: 4 });
-    socket.setTimeout(2_000);
-    socket.once('timeout', () => socket.destroy(new Error('TCP handshake timed out')));
-    socket.once('error', reject);
-    socket.once('connect', () => {
-      const elapsed = performance.now() - start;
-      const direct = socket.localAddress === localAddress && socket.remoteAddress === host;
-      socket.destroy();
-      if (direct) resolve(elapsed);
-      else reject(new Error('Unexpected TCP endpoints'));
-    });
-  });
-}
+const localPlacement = () => runnerObservation('--ec2-placement');
+const tcpHandshakes = ({ host, port, localAddress }) => runnerObservation('--tcp-rtt', host, String(port), localAddress);
 
-export async function measureRunnerNetwork(rawUrl, readFixture, { readRunner = localPlacement, probe = tcpHandshake } = {}) {
+export async function measureRunnerNetwork(rawUrl, readFixture, { readRunner = localPlacement, probe = tcpHandshakes } = {}) {
   const url = new URL(rawUrl);
   if (url.protocol !== 'https:' || !privateIPv4(url.hostname) || url.username || url.password) {
     throw new Error('Release measurements require HTTPS to the fixture’s private IPv4 address');
@@ -87,11 +73,9 @@ export async function measureRunnerNetwork(rawUrl, readFixture, { readRunner = l
     throw new Error('The release runner and API fixture must be distinct EC2 instances in the same AZ and VPC');
   }
   const placement = (host) => Object.fromEntries(placementFields.map((key) => [key, host[key]]));
-  const evidence = { kind: 'ec2-private', runner: placement(runner), fixture: placement(fixture),
-    endpoint_sha256: createHash('sha256').update(url.origin).digest('hex'), tcp_rtt_ms: [] };
   const endpoint = { host: url.hostname, port: Number(url.port || 443), localAddress: runner.private_ip };
-  for (let i = 0; i < sampleCount; i++) evidence.tcp_rtt_ms.push(await probe(endpoint));
-  return evidence;
+  return { kind: 'ec2-private', runner: placement(runner), fixture: placement(fixture),
+    endpoint_sha256: createHash('sha256').update(url.origin).digest('hex'), tcp_rtt_ms: await probe(endpoint) };
 }
 
 export function requireQualifiedRunnerNetwork(evidence) {

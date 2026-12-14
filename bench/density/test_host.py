@@ -1,11 +1,12 @@
 from contextlib import closing
 from pathlib import Path
+import socket
 import sqlite3
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import call, patch
 
-from host import MIB, configured_launch_budget, drive_launch_credit, ec2_placement, ensure_empty
+from host import MIB, configured_launch_budget, drive_launch_credit, ec2_placement, ensure_empty, tcp_rtt
 
 
 class PlacementTest(unittest.TestCase):
@@ -32,6 +33,15 @@ class PlacementTest(unittest.TestCase):
             call("GET", "/latest/meta-data/mac", headers=headers),
             call("GET", "/latest/meta-data/network/interfaces/macs/00:11:22:33:44:55/vpc-id", headers=headers),
         ])
+
+    @unittest.skipUnless(hasattr(socket, "TCP_INFO"), "requires Linux TCP_INFO")
+    def test_tcp_rtt_reads_fresh_kernel_samples(self):
+        with closing(socket.socket(socket.AF_INET, socket.SOCK_STREAM)) as listener:
+            listener.bind(("127.0.0.1", 0))
+            listener.listen(32)
+            samples = tcp_rtt("127.0.0.1", listener.getsockname()[1], "127.0.0.1")
+        self.assertEqual(len(samples), 20)
+        self.assertTrue(all(sample > 0 for sample in samples))
 
 
 class LaunchCreditTest(unittest.TestCase):
