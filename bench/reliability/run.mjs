@@ -1430,6 +1430,9 @@ function writeReport(report) {
 
 function verifyDensity(density, actual) {
   if (density.dry_run) throw new Error('A density dry run cannot be used for a soak');
+  if (options.release && density.knee_policy !== 'steady-state') {
+    throw new Error('Release measurements require density calibration with --gate-sizing');
+  }
   if (options.release && (density.hold_ms < 300_000 || density.baseline_trials?.length !== 20)) {
     throw new Error('Release measurements require the default density baseline and hold');
   }

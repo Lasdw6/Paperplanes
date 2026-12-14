@@ -92,7 +92,7 @@ After installing dependencies, run `sudo bash bench/reliability/packages.sh hold
 ~~~sh
 npm ci --prefix clients/node --ignore-scripts
 
-node bench/density/run.mjs agent --host "$METAL_SSH" \
+node bench/density/run.mjs agent --gate-sizing --host "$METAL_SSH" \
   --host-script /usr/local/libexec/paperplanes-bench/density/host.py \
   --out density-agent --approve-delete-created
 
@@ -107,6 +107,8 @@ node bench/reliability/run.mjs --density density-agent/report.json \
 For Pilot release evidence, keep the exact staged archive on the runner and pass it with `--pilot-archive`. The runner uses authenticated `gh` to verify the archive's release attestation for the tag reported by the Pilot executable. It matches the archived binary against the running service and records Pilot's build identity in the run manifest and soak events. Pilot publication requires matching release metadata and matching observations at both soak boundaries. The archive and GitHub CLI are optional for runtime-only publication.
 
 Supply `PP_BENCH_URL`, `PP_BENCH_OPERATE_TOKEN` and `PP_BENCH_ADMIN_TOKEN` through the runner's secret store. The soak checks the runtime hashes, stock profile, kernel and sandbox filesystem against the density report. It creates a canary to verify the sampled host and runtime API match. Target concurrency is `max(1, floor(knee.last_pass × fraction))`. Preserve whether the knee was bracketed or is a lower bound. Use 24–72 hours and the default density hold for release runs. Local runs can use `--hold-seconds 20 --baseline-trials 5` and a 30–60 minute soak.
+
+Release calibration requires `agent --gate-sizing`. This uses guest health, exec latency, fixture setup latency, and the median time of completed install and test cycles to select the knee. The density report records concurrent create latency separately.
 
 For a live upgrade, install and calibrate the baseline before the soak. Schedule the upgrade as the first fault. Set `--seconds` to leave at least 24 measured hours and 100 steady sandbox-hours on the successor after the install commits. Keep enough time for the upgrade itself and later fault windows. The collector takes the binary digest and compatibility report from each running service's executable at soak start, immediately after the upgrade, and at soak finish. Host samples track the backing executable throughout the run. The report names the baseline as the upgrade source and binds publication to the measured successor.
 
