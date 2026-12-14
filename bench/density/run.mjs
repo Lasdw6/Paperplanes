@@ -1,11 +1,11 @@
 import { randomUUID } from 'node:crypto';
-import { execFileSync, spawn } from 'node:child_process';
+import { execFile, execFileSync, spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { appendFileSync, copyFileSync, createReadStream, mkdirSync, readFileSync, writeFileSync, openSync, closeSync, realpathSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { parseArgs } from 'node:util';
+import { parseArgs, promisify } from 'node:util';
 import { PaperplanesHttpClient } from '../../clients/node/index.js';
 import { summarizeHost, assess, latencySamples, quantiles, ratioCounts, planCounts, runningCgroups, cycleSamples, confirmedOutcome } from './results.mjs';
 import { describeRunnerNetwork, measureRunnerNetwork, requireQualifiedRunnerNetwork, sameRunnerNetwork } from './runner-network.mjs';
@@ -84,6 +84,7 @@ if (!dryRun && (!url || !operate || !admin || !options['approve-delete-created']
 }
 
 const isUuid = (id) => /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(id);
+const execute = promisify(execFile);
 const runId = options['cleanup-run'] ?? randomUUID();
 if (!isUuid(runId)) throw new Error('Invalid --cleanup-run UUID');
 const report = {
@@ -634,10 +635,13 @@ async function main() {
   let needsCleanup = false;
   try {
     if (options.release) {
-      report.runner_network = await measureRunnerNetwork(url, () => JSON.parse(execFileSync('ssh', [
-        '-T', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=5', '--', options.host,
-        'sudo', '-n', 'python3', '-B', options['host-script'], '--ec2-placement',
-      ], { encoding: 'utf8', timeout: 15_000 })));
+      report.runner_network = await measureRunnerNetwork(url, async () => {
+        const { stdout } = await execute('ssh', [
+          '-T', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=5', '--', options.host,
+          'sudo', '-n', 'python3', '-B', options['host-script'], '--ec2-placement',
+        ], { timeout: 15_000 });
+        return JSON.parse(stdout);
+      });
       requireQualifiedRunnerNetwork(report.runner_network);
       if (previous && !sameRunnerNetwork(previous.runner_network, report.runner_network)) {
         throw new Error('Release density can only resume on the original qualified runner-to-fixture path');
