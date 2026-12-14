@@ -2,6 +2,7 @@
 """Stream Linux host samples over the runner's SSH session. Read-only."""
 import argparse
 from contextlib import closing
+import errno
 import hashlib
 import http.client
 import json
@@ -23,10 +24,18 @@ MIB = 1024 * 1024
 
 
 def read(path):
+    path = Path(path)
     try:
-        return Path(path).read_text()
+        return path.read_text()
     except (FileNotFoundError, ProcessLookupError, PermissionError):
         return None
+    except OSError as error:
+        parts = path.parts
+        # An exiting task can lose its mount namespace between open and read.
+        if (error.errno == errno.EINVAL and len(parts) > 3 and parts[:2] == ("/", "proc")
+                and re.fullmatch(r"[0-9]+", parts[2]) and ".." not in parts):
+            return None
+        raise
 
 
 def command(*args):

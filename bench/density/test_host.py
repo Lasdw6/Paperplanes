@@ -1,12 +1,60 @@
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
+import errno
+import os
 from pathlib import Path
 import socket
 import sqlite3
+import subprocess
 from tempfile import TemporaryDirectory
+import time
 import unittest
 from unittest.mock import call, patch
 
-from host import MIB, configured_launch_budget, drive_launch_credit, ec2_placement, ensure_empty, tcp_rtt
+from host import MIB, configured_launch_budget, drive_launch_credit, ec2_placement, ensure_empty, read, tcp_rtt
+
+
+class ProcessReadTest(unittest.TestCase):
+    def test_einval_during_pid_teardown_means_the_process_is_gone(self):
+        path = Path('/proc/595718/mountinfo')
+        with patch.object(Path, 'read_text', side_effect=OSError(errno.EINVAL, 'Invalid argument', path)):
+            self.assertIsNone(read(path))
+
+    def test_einval_outside_pid_entries_is_propagated(self):
+        for path in ('/sys/fs/cgroup/cgroup.procs', '/proc/pressure/io', '/proc/595718/../../etc/hosts'):
+            with self.subTest(path=path):
+                error = OSError(errno.EINVAL, 'Invalid argument', path)
+                with patch.object(Path, 'read_text', side_effect=error), self.assertRaises(OSError) as raised:
+                    read(path)
+                self.assertIs(raised.exception, error)
+
+    @unittest.skipUnless(os.environ.get('PAPERPLANES_TEST_MOUNTINFO_CHURN') == '1', 'requires a dedicated Linux host')
+    def test_read_mountinfo_while_private_mount_namespaces_exit(self):
+        command = ['unshare', '--mount', '--', 'sh', '-c', 'printf ready; exec sleep 0.005']
+        deadline = time.monotonic() + 180
+
+        def churn():
+            processes = samples = 0
+            while time.monotonic() < deadline:
+                with subprocess.Popen(command, stdout=subprocess.PIPE) as child:
+                    if child.stdout.read(5) != b'ready':
+                        raise RuntimeError('Could not create a private mount namespace')
+                    while True:
+                        read(f'/proc/{child.pid}/mountinfo')
+                        samples += 1
+                        if child.poll() is not None:
+                            break
+                        time.sleep(0.0005)
+                    if child.returncode != 0:
+                        raise RuntimeError(f'Mount namespace child exited {child.returncode}')
+                    processes += 1
+            return processes, samples
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            totals = list(pool.map(lambda _: churn(), range(4)))
+        processes, samples = map(sum, zip(*totals))
+        self.assertGreater(processes, 0)
+        print(f'{processes} private mount namespaces, {samples} mountinfo samples, zero errors')
 
 
 class PlacementTest(unittest.TestCase):
