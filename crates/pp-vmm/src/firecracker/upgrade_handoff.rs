@@ -37,7 +37,10 @@ pub(super) fn admit_resources(state_dir: &Path, fence: &Path, boot_id: Uuid) -> 
     if !state_dir.join(HANDOFF_FILE).try_exists()? {
         return Ok(true);
     }
+    let started = std::time::Instant::now();
     let _lock = lock_handoff(state_dir)?;
+    tracing::debug!(target: "pp_create", phase = "upgrade_handoff_lock_wait",
+        elapsed_us = started.elapsed().as_micros() as u64);
     if !refill_allowed(fence) {
         return Ok(false);
     }

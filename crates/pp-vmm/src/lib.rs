@@ -50,6 +50,17 @@ impl CreatePhase {
             "sandbox create phase"
         );
     }
+
+    pub fn record_debug(sandbox: Uuid, phase: &'static str, elapsed: Duration) {
+        tracing::debug!(
+            target: "pp_create",
+            %sandbox,
+            phase,
+            elapsed_us = elapsed.as_micros() as u64,
+            end_monotonic_us = monotonic_micros(),
+            "sandbox create phase"
+        );
+    }
 }
 
 impl Drop for CreatePhase {
@@ -67,6 +78,42 @@ pub fn record_exec_phase(sandbox: Uuid, phase: &'static str, elapsed: Duration) 
         end_monotonic_us = monotonic_micros(),
         "sandbox exec phase"
     );
+}
+
+/// A debug exec phase that can also time waits across async suspension points.
+#[must_use]
+pub struct ExecPhase {
+    sandbox: Uuid,
+    layer: &'static str,
+    phase: &'static str,
+    started: Option<Instant>,
+}
+
+impl ExecPhase {
+    pub fn begin(sandbox: Uuid, layer: &'static str, phase: &'static str) -> Self {
+        Self {
+            sandbox,
+            layer,
+            phase,
+            started: tracing::enabled!(target: "pp_exec", tracing::Level::DEBUG).then(Instant::now),
+        }
+    }
+}
+
+impl Drop for ExecPhase {
+    fn drop(&mut self) {
+        if let Some(started) = self.started {
+            tracing::debug!(
+                target: "pp_exec",
+                sandbox = %self.sandbox,
+                layer = self.layer,
+                phase = self.phase,
+                elapsed_us = started.elapsed().as_micros() as u64,
+                end_monotonic_us = monotonic_micros(),
+                "sandbox exec phase"
+            );
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]

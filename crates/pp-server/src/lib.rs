@@ -139,10 +139,11 @@ impl AppState {
 
     async fn guest(self, id: Uuid, request: GuestRequest) -> Result<Reply, HttpError> {
         let result = async {
-            let admission = matches!(&request, GuestRequest::Exec { .. }).then(Instant::now);
+            let exec = matches!(&request, GuestRequest::Exec { .. });
+            let admission = exec.then(Instant::now);
             let authorize = self
                 .clone()
-                .run_runtime(move |runtime| runtime.authorize_guest(id, None));
+                .run_runtime(move |runtime| runtime.authorize_guest(id, exec, None));
             let permit = self.admit_guest(id, &request, authorize).await?;
             let queued = admission.map(|_| Instant::now());
             let mut permit = self
@@ -152,7 +153,7 @@ impl AppState {
                         record_exec_phase(id, "exec_guest_slot", queued.duration_since(started));
                         record_exec_phase(id, "exec_worker_wait", queued.elapsed());
                     }
-                    runtime.authorize_guest(id, admission)?;
+                    runtime.authorize_guest(id, exec, admission)?;
                     Ok(permit)
                 })
                 .await?;

@@ -36,23 +36,34 @@ const REFILL_INTERVAL: Duration = Duration::from_millis(250);
 const PREPARE_RETRY: Duration = Duration::from_secs(5);
 
 impl ProfileSlot {
-    fn adopt_after_refill(
+    fn lock_cache(
+        &self,
+        id: Uuid,
+        check: CreateCheck<'_>,
+    ) -> Result<std::sync::MutexGuard<'_, ProfileCache>, VmmError> {
+        let started = Instant::now();
+        let result = lock_for_create(&self.cache, check).map_err(driver_error);
+        CreatePhase::record_debug(id, "warm_cache_lock_wait", started.elapsed());
+        result
+    }
+
+    fn claim_after_refill(
         &self,
         vmm: &Firecracker,
         id: Uuid,
         base: &Arc<Base>,
         check: CreateCheck<'_>,
-    ) -> Result<Option<Arc<Machine>>, VmmError> {
-        let mut cache = lock_for_create(&self.cache, check).map_err(driver_error)?;
+    ) -> Result<Option<Adoption>, VmmError> {
+        let mut cache = self.lock_cache(id, check)?;
         while cache
             .base
             .as_ref()
             .is_some_and(|current| Arc::ptr_eq(current, base))
         {
-            if let Some(machine) =
-                cache.adopt(id, &vmm.machines, check, || vmm.check_warm_admission())?
+            if let Some(adoption) =
+                cache.claim(id, &vmm.machines, check, || vmm.check_warm_admission())?
             {
-                return Ok(Some(machine));
+                return Ok(Some(adoption));
             }
             if !cache.refilling {
                 break;
@@ -60,10 +71,12 @@ impl ProfileSlot {
             let timeout = check
                 .io_timeout(Duration::from_millis(50))
                 .map_err(driver_error)?;
+            let started = Instant::now();
             (cache, _) = self
                 .refill_done
                 .wait_timeout(cache, timeout)
                 .map_err(lock_error)?;
+            CreatePhase::record_debug(id, "warm_refill_wait", started.elapsed());
         }
         Ok(None)
     }
@@ -93,16 +106,51 @@ struct ProfileCache {
     last_launch_or_eviction: Option<Instant>,
 }
 
+struct Adoption {
+    id: Uuid,
+    machine: Arc<Machine>,
+}
+
+impl Adoption {
+    fn persist(
+        self,
+        assign: impl FnOnce(&Machine, Uuid) -> io::Result<()>,
+    ) -> Result<Arc<Machine>, VmmError> {
+        let Self { id, machine } = self;
+        {
+            let started = Instant::now();
+            let _lifecycle = machine.lifecycle.lock().map_err(lock_error)?;
+            CreatePhase::record_debug(id, "warm_adoption_lifecycle_wait", started.elapsed());
+            if machine.removing.load(Ordering::Acquire) {
+                return Err(VmmError::NotFound(id));
+            }
+            let started = Instant::now();
+            let result = assign(&machine, id);
+            CreatePhase::record_debug(id, "warm_adoption_persist", started.elapsed());
+            if let Err(error) = result {
+                // A sync error may follow the rename. Leave the machine claimed
+                // for cleanup under the new ID and never offer it again.
+                machine.removing.store(true, Ordering::Release);
+                return Err(driver_error(error));
+            }
+            machine.internal.store(false, Ordering::Release);
+        }
+        Ok(machine)
+    }
+}
+
 impl ProfileCache {
-    fn adopt(
+    fn claim(
         &mut self,
         id: Uuid,
         machines: &Mutex<HashMap<Uuid, Arc<Machine>>>,
         check: CreateCheck<'_>,
         check_admission: impl Fn() -> Result<(), VmmError>,
-    ) -> Result<Option<Arc<Machine>>, VmmError> {
+    ) -> Result<Option<Adoption>, VmmError> {
         while let Some(pooled) = self.pool.last().copied() {
+            let started = Instant::now();
             let mut machines = machines.lock().map_err(lock_error)?;
+            CreatePhase::record_debug(id, "warm_machine_map_lock_wait", started.elapsed());
             check.check()?;
             if machines.contains_key(&id) || machines.values().any(|vm| vm.record.id == id) {
                 return Err(VmmError::AlreadyExists(id));
@@ -116,16 +164,11 @@ impl ProfileCache {
                 // customer still needs the configured physical free-space floor.
                 check_admission()?;
                 self.pool.pop();
-                if let Err(error) = machine.assign_sandbox(id) {
-                    // The rename may have reached disk even if syncing failed.
-                    // This clone cannot be offered to a different reservation.
-                    machine.removing.store(true, Ordering::Release);
-                    return Err(driver_error(error));
-                }
+                // Transfer the reservation in memory before releasing either
+                // shared lock. The VM stays internal until its ownership is durable.
                 let machine = machines.remove(&pooled).expect("pool entry is present");
-                machine.internal.store(false, Ordering::Release);
                 machines.insert(id, Arc::clone(&machine));
-                return Ok(Some(machine));
+                return Ok(Some(Adoption { id, machine }));
             }
             self.pool.pop();
         }
@@ -217,7 +260,9 @@ impl WarmStarts {
         vmm.check_warm_headroom(config)?;
         require_clone_support(config)?;
         let config = vmm.configure_warm_root(config.clone())?;
+        let started = Instant::now();
         let slot = self.slot(profile)?;
+        CreatePhase::record_debug(id, "warm_profile_lookup", started.elapsed());
         if slot.preparing.load(Ordering::Acquire) {
             drop(lookup);
             return CloneLaunch {
@@ -232,18 +277,20 @@ impl WarmStarts {
             }
             .cold(vmm, profile);
         }
-        let mut cache = lock_for_create(&slot.cache, check).map_err(driver_error)?;
+        let mut cache = slot.lock_cache(id, check)?;
         check.check()?;
         cache.last_launch_or_eviction = Some(Instant::now());
+        let started = Instant::now();
         let base = self.base(vmm, id, &config, &mut cache, prefetch_node(warmup), check)?;
+        CreatePhase::record_debug(id, "warm_template_lookup", started.elapsed());
         check.check()?;
-        let adopted = cache.adopt(id, &vmm.machines, check, || vmm.check_warm_admission())?;
+        let adopted = cache.claim(id, &vmm.machines, check, || vmm.check_warm_admission())?;
         drop(cache);
         drop(lookup);
 
         let machine = if let Some(machine) = adopted {
             CreatePhase::record(id, "warm_pool_adopt", Duration::ZERO);
-            machine
+            machine.persist(Machine::assign_sandbox)?
         } else {
             CreatePhase::record(id, "warm_pool_miss", Duration::ZERO);
             vmm.verify_snapshot(&base.directory, &base.snapshot, check)?;
@@ -256,8 +303,8 @@ impl WarmStarts {
                 }) => {
                     // Refill may have reserved the final slot while this request
                     // was moving from the pool lookup to host admission.
-                    match slot.adopt_after_refill(vmm, id, &base, check)? {
-                        Some(machine) => machine,
+                    match slot.claim_after_refill(vmm, id, &base, check)? {
+                        Some(adoption) => adoption.persist(Machine::assign_sandbox)?,
                         None => vmm.restore_at(id, &config, files, false, check)?,
                     }
                 }
@@ -276,19 +323,20 @@ impl WarmStarts {
         }
         check.check()?;
         let replacement = {
-            let mut cache = lock_for_create(&slot.cache, check).map_err(driver_error)?;
+            let mut cache = slot.lock_cache(id, check)?;
             if cache
                 .base
                 .as_ref()
                 .is_some_and(|current| Arc::ptr_eq(current, &base))
             {
-                cache.adopt(id, &vmm.machines, check, || vmm.check_warm_admission())?
+                cache.claim(id, &vmm.machines, check, || vmm.check_warm_admission())?
             } else {
                 None
             }
         };
         if let Some(replacement) = replacement {
             CreatePhase::record(id, "warm_pool_replace", Duration::ZERO);
+            let replacement = replacement.persist(Machine::assign_sandbox)?;
             if launch.complete(vmm, &replacement, true)?.is_none() {
                 return Ok(());
             }
@@ -619,7 +667,9 @@ impl CloneLaunch<'_> {
             recoverable_init,
         } = *self;
         let _guest_ready = CreatePhase::begin(id, "guest_ready");
+        let started = Instant::now();
         let _lifecycle = machine.lifecycle.lock().map_err(lock_error)?;
+        CreatePhase::record_debug(id, "clone_lifecycle_wait", started.elapsed());
         if machine.removing.load(Ordering::Acquire) {
             return Err(VmmError::NotFound(id));
         }
@@ -650,7 +700,7 @@ impl CloneLaunch<'_> {
             let limit = match flushed {
                 Reply::ClonePrepared => {
                     let _grant = CreatePhase::begin(id, "clone_credit_grant");
-                    vmm.launch_disk_rate_limit(config)?
+                    vmm.launch_disk_rate_limit(id, config)?
                 }
                 Reply::Invalid => vmm.disk_rate_limit(config, 0),
                 _ => return Err(io::Error::other("guest could not flush clone writes")),
@@ -712,10 +762,12 @@ fn refill_one(vmm: &Firecracker, pool: &PoolProfile, background: bool) -> Result
             return Ok(Refill::Deferred);
         }
         let active = machines
-            .values()
-            .filter(|machine| {
+            .iter()
+            .filter(|(id, machine)| {
                 machine.warm_profile.as_deref() == Some(pool.id.as_str())
-                    && !machine.internal.load(Ordering::Acquire)
+                    // A claimed clone counts against the refill target even
+                    // while its ownership record is being committed.
+                    && (**id != machine.record.id || !machine.internal.load(Ordering::Acquire))
             })
             .count();
         drop(machines);
@@ -1197,7 +1249,7 @@ mod tests {
         }
         assert!(
             cache
-                .adopt(requested, &machines, CreateCheck::default(), || Ok(()))
+                .claim(requested, &machines, CreateCheck::default(), || Ok(()))
                 .unwrap()
                 .is_none()
         );
@@ -1224,16 +1276,113 @@ mod tests {
             pool: vec![physical],
             ..ProfileCache::default()
         };
-        let result = cache.adopt(sandbox, &machines, CreateCheck::default(), || Ok(()));
+        let result = cache
+            .claim(sandbox, &machines, CreateCheck::default(), || Ok(()))
+            .unwrap()
+            .unwrap()
+            .persist(Machine::assign_sandbox);
         let mut process = machine.process.lock().unwrap();
         let child = process.as_mut().unwrap().child.as_mut().unwrap();
         child.kill().unwrap();
         child.wait().unwrap();
-        assert!(result.unwrap().is_some());
+        assert!(result.is_ok());
         let saved: MachineRecord = read_json(&directory.path().join("vm.json")).unwrap();
         assert_eq!(saved.id, physical);
         assert_eq!(saved.owner, Some(MachineOwner::Sandbox(sandbox)));
         assert!(machines.lock().unwrap().contains_key(&sandbox));
+    }
+
+    #[test]
+    fn concurrent_warm_creates_can_persist_ownership_independently() {
+        use std::sync::mpsc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let first = Uuid::new_v4();
+        let second = Uuid::new_v4();
+        let first_sandbox = Uuid::new_v4();
+        let second_sandbox = Uuid::new_v4();
+        let first_dir = dir.path().join("first");
+        let second_dir = dir.path().join("second");
+        fs::create_dir(&first_dir).unwrap();
+        fs::create_dir(&second_dir).unwrap();
+        let machines = Mutex::new(HashMap::from([
+            (first, pooled_machine(first, &first_dir)),
+            (second, pooled_machine(second, &second_dir)),
+        ]));
+        let slot = ProfileSlot::default();
+        slot.cache.lock().unwrap().pool.extend([second, first]);
+        let claim = |id| {
+            slot.lock_cache(id, CreateCheck::default())
+                .unwrap()
+                .claim(id, &machines, CreateCheck::default(), || Ok(()))
+                .unwrap()
+                .unwrap()
+        };
+        let (persisting, started) = mpsc::channel();
+        let (release, unblock) = mpsc::channel();
+        let (completed, done) = mpsc::channel();
+        let timeout = Duration::from_secs(5);
+
+        thread::scope(|scope| {
+            let first_worker = scope.spawn(move || {
+                claim(first_sandbox)
+                    .persist(|machine, id| {
+                        persisting.send(()).unwrap();
+                        unblock.recv_timeout(timeout * 2).unwrap();
+                        machine.assign_sandbox(id)
+                    })
+                    .unwrap();
+            });
+            started.recv_timeout(timeout).unwrap();
+            let second_worker = scope.spawn(move || {
+                let machine = claim(second_sandbox).persist(Machine::assign_sandbox);
+                completed.send(machine).unwrap();
+            });
+            let overlap = done.recv_timeout(timeout);
+            release.send(()).unwrap();
+            first_worker.join().unwrap();
+            second_worker.join().unwrap();
+            let machine = overlap
+                .expect("second adoption must finish while the first is blocked")
+                .unwrap();
+            assert_eq!(machine.record.id, second);
+        });
+        for (dir, id) in [(&first_dir, first_sandbox), (&second_dir, second_sandbox)] {
+            let saved: MachineRecord = read_json(&dir.join("vm.json")).unwrap();
+            assert_eq!(saved.owner, Some(MachineOwner::Sandbox(id)));
+        }
+    }
+
+    #[test]
+    fn failed_ownership_sync_keeps_the_clone_reserved_for_cleanup() {
+        let pooled = Uuid::new_v4();
+        let sandbox = Uuid::new_v4();
+        let dir = tempfile::tempdir().unwrap();
+        let machine = pooled_machine(pooled, dir.path());
+        let machines = Mutex::new(HashMap::from([(pooled, Arc::clone(&machine))]));
+        let mut cache = ProfileCache {
+            pool: vec![pooled],
+            ..ProfileCache::default()
+        };
+
+        let adoption = cache
+            .claim(sandbox, &machines, CreateCheck::default(), || Ok(()))
+            .unwrap()
+            .unwrap();
+        let result = adoption.persist(|machine, id| {
+            machine.assign_sandbox(id)?;
+            Err(io::Error::other(
+                "injected directory sync failure after rename",
+            ))
+        });
+
+        assert!(matches!(result, Err(VmmError::Driver(_))));
+        assert!(machine.internal.load(Ordering::Acquire));
+        assert!(machine.removing.load(Ordering::Acquire));
+        assert!(cache.pool.is_empty());
+        let machines = machines.lock().unwrap();
+        assert!(!machines.contains_key(&pooled));
+        assert!(Arc::ptr_eq(&machines[&sandbox], &machine));
     }
 
     #[test]
@@ -1252,7 +1401,7 @@ mod tests {
         let guard = machines.lock().unwrap();
         thread::scope(|scope| {
             let adoption = scope.spawn(|| {
-                cache.adopt(
+                cache.claim(
                     requested,
                     &machines,
                     CreateCheck::new(&cancelled, expiry),
@@ -1269,12 +1418,12 @@ mod tests {
         assert!(machine.internal.load(Ordering::Acquire));
         assert!(!machines.lock().unwrap().contains_key(&requested));
 
-        assert!(
-            cache
-                .adopt(requested, &machines, CreateCheck::default(), || Ok(()))
-                .unwrap()
-                .is_some()
-        );
+        cache
+            .claim(requested, &machines, CreateCheck::default(), || Ok(()))
+            .unwrap()
+            .unwrap()
+            .persist(Machine::assign_sandbox)
+            .unwrap();
         assert!(cache.pool.is_empty());
         assert!(!machine.internal.load(Ordering::Acquire));
         let machines = machines.lock().unwrap();
@@ -1295,7 +1444,7 @@ mod tests {
             ..ProfileCache::default()
         };
 
-        let result = cache.adopt(requested, &machines, CreateCheck::default(), || {
+        let result = cache.claim(requested, &machines, CreateCheck::default(), || {
             super::super::check_capacity("disk", 64, 0, 1024)
         });
         assert!(matches!(
@@ -1310,7 +1459,7 @@ mod tests {
         assert!(!machines.lock().unwrap().contains_key(&requested));
         assert!(
             cache
-                .adopt(requested, &machines, CreateCheck::default(), || Ok(()))
+                .claim(requested, &machines, CreateCheck::default(), || Ok(()))
                 .unwrap()
                 .is_some()
         );
