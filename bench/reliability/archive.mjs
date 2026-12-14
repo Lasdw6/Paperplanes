@@ -301,7 +301,8 @@ const manifest = schema({ run_id: id, evidence_format: finite, replay_version: f
     predecessors: array(releaseBuild), staged_baseline: releaseBuild }),
   options: schema({ ...fields('seconds fraction probe-interval-ms clone-at max-command-gap-ms', numeric), release: bool, local: bool,
     'staged-runtime-baseline': matches(stagedBaselinePattern) }),
-  density: schema({ host: metadata, knee, hold_ms: finite, tier: oneOf(words('agent')), completed_at: fingerprint }),
+  density: schema({ host: metadata, knee, hold_ms: finite, tier: oneOf(words('agent')), completed_at: fingerprint,
+    knee_policy: oneOf(words('steady-state')) }),
   fault_plan: array(schema({ name: scenario, ...fields('index at hold'), hook_evidence: hookManifest })),
 });
 

@@ -126,6 +126,56 @@ test('continues after a single noisy failure and confirms both sides of a knee',
   deepEqual(attempts.map((step) => step.count), [4, 4, 4, 8, 8]);
 });
 
+const gateMetrics = ['create', 'exec', 'fixture', 'cycle'];
+const observed = (values) => Object.fromEntries(gateMetrics.map((metric, index) => {
+  const [p50, p95] = values[index];
+  return [metric, { n: 20, p50, p95 }];
+}));
+const metalBaseline = observed([
+  [90.03956199996173, 148.09657000005245], [39.26122400001623, 124.58268500003032],
+  [122.41071500000544, 303.71192400017753], [3209.302246999927, 3414.1540799997747],
+]);
+const metalPairs = [
+  observed([
+    [156.1542160003446, 284.07359899999574], [45.013889000052586, 86.62888800003566],
+    [125.71030499995686, 256.2524310001172], [3230.9535969998688, 3514.2702689999714],
+  ]),
+  observed([
+    [149.03131700027734, 268.81694000028074], [41.42534000007436, 134.86822500033304],
+    [183.815671000164, 409.3270439999178], [3254.697158999741, 3376.277584000025],
+  ]),
+];
+
+test('continues gate sizing past the archived two-guest create bursts', async () => {
+  const attempts = [];
+  const passed = await confirmedOutcome(2, attempts, async (count) => {
+    const metrics = metalPairs[attempts.length];
+    const round = { ...syntheticRun(), metrics };
+    const step = { ...round, count, rounds: [round] };
+    deepEqual(assess(step, metalBaseline, gateMetrics), ['create p50/p95 regression']);
+    step.reasons = assess(step, metalBaseline, gateMetrics, { gateSizing: true });
+    attempts.push(step);
+  }, true);
+  equal(passed, true);
+  deepEqual(attempts.map(({ create_concurrency }) => create_concurrency),
+    metalPairs.map(({ create }) => ({ ...create, regression: true })));
+});
+
+test('still stops gate sizing at a confirmed steady-state regression', async () => {
+  const attempts = [];
+  const passed = await confirmedOutcome(4, attempts, async (count) => {
+    const pair = metalPairs[attempts.length];
+    const metrics = { ...pair, cycle: { ...pair.cycle, p50: metalBaseline.cycle.p50 * 1.5 } };
+    const round = { ...syntheticRun(), metrics };
+    const step = { ...round, count, rounds: [round] };
+    step.reasons = assess(step, metalBaseline, gateMetrics, { gateSizing: true });
+    attempts.push(step);
+  });
+  equal(passed, false);
+  deepEqual(attempts.map(({ reasons }) => reasons),
+    [['workload cycle p50 regression'], ['workload cycle p50 regression']]);
+});
+
 test('tests the actual admission boundary even beyond the vCPU ratio targets', () => {
   deepEqual(ratioCounts(32, 2), [16, 32, 64, 128]);
   deepEqual(planCounts(32, 2, 16), [2, 4, 8, 16, 17]);

@@ -187,6 +187,7 @@ function verifiedMeasurements(replayed, manifest) {
     run_id: manifest.run_id,
     evidence_format: manifest.evidence_format,
     provenance: manifest.provenance,
+    revision: manifest.harness.revision,
     hooks_verified: replayed.proof.hooksVerified,
     started_unix_ms: replayed.start.time_ms,
     duration_ms: replayed.duration,
@@ -198,6 +199,7 @@ function verifiedMeasurements(replayed, manifest) {
       services: { 'paperplanes-server': { sha256: replayed.runtime.tested.binary_sha256 } },
     },
     knee: validKnee ? { last_pass: knee } : undefined,
+    knee_policy: manifest.density?.knee_policy,
     target,
     fraction_actual: target === undefined ? undefined : target / knee,
     slis: replayed.slis,
@@ -337,6 +339,7 @@ const fields = {
     ['Pilot release archive SHA-256' + (pilotBuild ? '' : ' (declared)'),
       text(pilotBuild?.artifact_sha256 ?? metadata.pilot?.artifact_sha256)],
     ...(accepted ? [
+      ['Runner harness commit', text(soak.revision)],
       ['Host kernel fingerprint', text(soak.host?.kernel)],
       ['Sandbox volume fingerprint', text(soak.host?.mount)],
     ] : [
@@ -346,6 +349,9 @@ const fields = {
     ]),
     ['Workload profile and load', text(soak.host?.profile?.id) + ' · ' + text(soak.target) + ' concurrent lanes'],
     ['Density knee and load fraction', text(soak.knee?.last_pass) + ' last pass · ' + pct(soak.fraction_actual)],
+    ...(soak.knee_policy === 'steady-state' ? [
+      ['Density knee criteria', 'Health, exec, fixture setup, and workload cycle'],
+    ] : []),
     ['Run and start time (UTC)', text(soak.run_id) + ' · ' + when(soak.started_unix_ms)],
     ['Requested and measured duration', hours(soak.duration_ms) + ' / ' + hours(soak.measured_ms)],
   ]),

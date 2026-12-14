@@ -142,9 +142,9 @@ export function summarizeHost(samples, windows, ids, meta, capacity) {
 
 export const latencySamples = 20;
 
-function assessLatency(reasons, metrics, baseline, expected) {
+function assessLatency(reasons, step, baseline, expected, gateSizing) {
   for (const metric of expected) {
-    const current = metrics[metric];
+    const current = step.metrics[metric];
     if (!current?.n) throw new Error('Missing required benchmark metric: ' + metric);
     if (!baseline) continue;
     const single = baseline[metric];
@@ -158,20 +158,25 @@ function assessLatency(reasons, metrics, baseline, expected) {
     const spread = metric === 'fixture' ? Math.max(1, single.p95 - single.p50) : 0;
     const medianFloor = metric === 'create' ? 25 : metric === 'exec' ? 5 : spread;
     const tailFloor = metric === 'create' || metric === 'exec' ? 20 : spread;
-    if (current.p50 > single.p50 + Math.max(single.p50 * 0.10, medianFloor)
-        && current.p95 > single.p95 + Math.max(single.p95 * 0.20, tailFloor)) {
+    const regression = current.p50 > single.p50 + Math.max(single.p50 * 0.10, medianFloor) &&
+      current.p95 > single.p95 + Math.max(single.p95 * 0.20, tailFloor);
+    if (metric === 'create') {
+      step.create_concurrency = { ...current, regression };
+      if (gateSizing) continue;
+    }
+    if (regression) {
       reasons.add(metric + ' p50/p95 regression');
     }
   }
 }
 
-export function assess(step, baseline, expected) {
+export function assess(step, baseline, expected, { gateSizing = false } = {}) {
   if (step.rounds) {
     const reasons = new Set(step.rounds.flatMap((round) => assess(round, null, expected)));
     step.evidence = [...new Set(step.rounds.flatMap((round) => round.evidence))];
     step.transport_interrupted = step.rounds.some((round) => round.transport_interrupted);
     step.grades = { held: step.rounds.every((round) => round.grades.held), healthy: reasons.size === 0 };
-    if (baseline && step.grades.healthy) assessLatency(reasons, step.metrics, baseline, expected);
+    if (baseline && step.grades.healthy) assessLatency(reasons, step, baseline, expected, gateSizing);
     return [...reasons];
   }
   const reasons = new Set();
@@ -242,7 +247,7 @@ export function assess(step, baseline, expected) {
   }
   step.grades = { held, healthy: reasons.size === 0 };
   if (failures.length === 0 && !step.transport_interrupted) {
-    assessLatency(reasons, step.metrics, baseline, expected);
+    assessLatency(reasons, step, baseline, expected, gateSizing);
   }
   step.evidence = [...evidence];
   return [...reasons];

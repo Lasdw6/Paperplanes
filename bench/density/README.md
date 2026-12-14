@@ -23,12 +23,14 @@ The large tier limits Turbo task concurrency to two after the default workload e
 
 Use `--resume OLD_DIR --out NEW_DIR` to reassess a completed run and continue the sweep using its original trials and host samples. For a lost controller, retain only saved trials and set `checkpoint_recovered_at` after verifying that the old controller has exited and the sandbox inventory is empty. The harness checks the host, profile, runtime binaries and capacity references before reusing those measurements.
 
-The latency knee includes concurrent create bursts. A create-bound knee can precede any steady-state CPU or disk limit. The phase windows show where that happened. Use the same runner, its transport, image, stock profiles and capacity limits in every paired run. The fleet starts with an empty customer sandbox inventory and can retain the runtime's internal paused clones. The collector includes those clones in host resource totals. Warm adoption keeps the original jail and cgroup IDs, so the harness checks the observed running cohort size against successful creates and retains those host IDs through each round.
+The default latency knee includes concurrent create bursts. A create-bound knee can precede steady-state CPU or disk limits. For release soak calibration, use `agent --gate-sizing`. The report records a `steady-state` knee policy based on health, exec and fixture latency, and the median duration of completed install and test cycles. For cycles, degradation means a median increase above 15%. Each step's concurrent create p50 and p95 remain visible alongside its burst latency grade. A burst latency regression leaves the steady-state grade intact. Failed creates still fail the health grade.
+
+Use the same runner, its transport, image, stock profiles and capacity limits in every paired run. The fleet starts with an empty customer sandbox inventory and can retain the runtime's internal paused clones. The collector includes those clones in host resource totals. Warm adoption keeps the original jail and cgroup IDs, so the harness checks the observed running cohort size against successful creates and retains those host IDs through each round.
 
 Run the agent controller against its loopback stub before allocating a fixture.
 
 ~~~sh
-node bench/density/run.mjs agent --dry-run --out density-stub
+node bench/density/run.mjs agent --gate-sizing --dry-run --out density-stub
 ~~~
 
 The stub drives all 20 baseline trials, injects a failure to exercise the retry, and confirms a two-guest cohort. Its report is marked as a dry run and is rejected as soak input.

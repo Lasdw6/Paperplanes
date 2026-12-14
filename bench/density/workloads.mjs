@@ -89,6 +89,7 @@ export const workloads = {
   agent: {
     profile: 'agent', vcpu: 1, memory: 1024, disk: 4096, mode: 'warm',
     prepare: agentFixture, phases: [['install', agentInstall], ['test', cpuLoop]],
+    cycle: ['install', 'test'],
     metrics: ['create', 'exec', 'fixture', 'install', 'test'],
   },
   idle: {
