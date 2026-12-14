@@ -208,7 +208,7 @@ const disks = array(schema({ id, ...fields('before_runtime_start fsck_ok', bool)
   ...fields('journal_replay_exit fsck_exit'), sha256: hash, error: fingerprint }));
 const upgradeInstances = map(id, schema({ instance_id: id, ...fields('pid start_ticks') }));
 const upgradeAttempt = schema({
-  ...fields('started_ms finished_ms exit_code'),
+  ...fields('started_ms finished_ms started_monotonic_ms finished_monotonic_ms exit_code'),
   ...fields('injected timed_out', bool), restored_version: version, restored_sha256: hash,
   output: fingerprint, instances: upgradeInstances, guest_boot_ids: map(id, id),
   handoff: schema({ state: oneOf(words('committed rolled_back')), operation_id: id, acknowledged_survivors: array(id) }),
@@ -226,6 +226,7 @@ const injection = schema({
   service, disks, dispatched: array(id), active_sandboxes: array(schema({ id, state: oneOf(words('running paused')) })),
   instances_before: upgradeInstances, instances_after: upgradeInstances, rollback: upgradeAttempt, forward: upgradeAttempt,
   guest_boot_ids_before: map(id, id), guest_boot_ids_after: map(id, id),
+  upgrade_probes: map(id, array(schema({ ...fields('requested_ms completed_ms'), boot_id: id }))),
   independent_probe: schema({ ...fields('status exit_code started_ms finished_ms'), sandbox_id: id, sha256: hash, route: fingerprint }),
 });
 const cohortEntry = schema({ id, instance_id: id, role, sha256: hash });
@@ -250,7 +251,8 @@ export function archiveEvent(row) {
 const auditCheck = (value) => Array.isArray(value) ? array(finding)(value) : resourceAudit(value);
 const checkSchemas = {
   'pre-fault sandboxes survived': array(id),
-  'pre-fault sandbox processes and guests preserved': array(schema({ id, boot_id: id, ...fields('pid start_ticks command_gap_ms') })),
+  'pre-fault sandbox processes and guests preserved': array(schema({ id, boot_id: id,
+    ...fields('pid start_ticks command_gap_ms rollback_command_gap_ms forward_command_gap_ms') })),
   'service process replaced': generation, 'three fresh create and exec round trips': recovery,
   'no fault resource leaks': auditCheck, 'launch disk credit balance': creditCheck, 'SQLite quick_check': quickCheck,
   'surviving sentinels preserved': array(id), 'selected VMM gone': id, 'no unexpected non-victim deaths': array(id),

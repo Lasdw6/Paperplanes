@@ -14,7 +14,7 @@ import { confirmResourceAudit, observeReconciliation } from './audit.mjs';
 import { platformReturnTimeoutMs, readHostState, rebootInterruption, rebootTiming } from './interruptions.mjs';
 import { verifyPilotArtifact } from './pilot-artifact.mjs';
 import { replaySoak } from './replay.mjs';
-import { defaultCommandGapMs, nodeContinuity, preservesNode, runtimeIdentity } from './runtime-evidence.mjs';
+import { defaultCommandGapMs, nodeContinuity, preservesNode, runtimeIdentity, upgradeCommandGaps, upgradeTransitionReplayVersion } from './runtime-evidence.mjs';
 import { releasePredecessor, runtimeVersionPattern, stagedBaselinePattern, verifyRuntimeReleases } from './runtime-releases.mjs';
 import { attemptFault, checkCredits, createOutcome, execOutcome, evidenceFormat, exposure, faultSandboxes, faultScenario, finishSandboxDelete, freshContinuity, killVmmTargets, leftovers, missingInventories, nodeContinuityCheck, nodeRestartFault, observeSandboxSample, offlineSli, preFaultLosses, recoveryAfter, recoveryProbeRole, releaseGate, replacementGeneration, retiringSandbox, scenarios, scoreFault, simultaneousRoleExposure, SoakCounters, storageAdmissions, summarizeProbes, unexpectedNeighborDeaths, unattributedNetwork, untrackedFindings, verifiedExec, verifyGuestLiveness } from './results.mjs';
 
@@ -1012,7 +1012,7 @@ async function faultRun(scheduled) {
     if (observeGuests && continuityReady !== undefined) {
       if (upgrade) await preparePausedGuests();
       await Promise.all(guestBefore.map(async (prior) => {
-        const limit = started + prior.elapsed_ms + maxCommandGapMs;
+        const limit = started + (upgrade ? continuityReady : prior.elapsed_ms) + maxCommandGapMs;
         do {
           if (!active()) return;
           const next = await nodeProbe(fault, prior.id, 'node-probe-after');
@@ -1209,9 +1209,10 @@ async function faultRun(scheduled) {
     record({ operation: 'fault', outcome: 'audit-samples', name, fault: fault.index,
       initial_sample_id: after.sample_id, confirmation_sample_id: confirmation?.sample_id, ids: [...auditIds] });
     if (observeGuests && !fault.checks.some(({ name }) => name === nodeContinuityCheck)) {
-      const evidence = continuityReady !== undefined && nodeContinuity({ fleet: fault.fleet_before_injection, before: beforeHost, after,
+      const upgradeGaps = upgrade ? upgradeCommandGaps(injected, fault.fleet_before_injection, maxCommandGapMs) : undefined;
+      const evidence = (!upgrade || upgradeGaps) && continuityReady !== undefined && nodeContinuity({ fleet: fault.fleet_before_injection, before: beforeHost, after,
         samples: fault.nodeSamples, probes: fault.nodeProbes, dispatch: fault.elapsed_start_ms,
-        ready: continuityReady, end: performance.now() - started, limit: maxCommandGapMs,
+        ready: continuityReady, end: performance.now() - started, limit: maxCommandGapMs, upgradeGaps,
         losses: preFaultLosses(fault.fleet_before_injection, fault.events) });
       check(nodeContinuityCheck, Boolean(evidence) && (!upgrade || evidence.every(({ id, boot_id }) =>
         injected.guest_boot_ids_before?.[id] === boot_id)), evidence);
@@ -1534,7 +1535,8 @@ async function main() {
   const fault_plan = plan.map(({ hook, ...fault }) => ({ ...fault, hook_evidence: hook && hookEvidence(hook) }));
   const cloneEvidence = cloneHook ? hookEvidence([cloneHook]) : undefined;
   const { provenance, revision } = await archiveInputs(options.out, { run_id: runId,
-    evidence_format: evidenceFormat, replay_version: 1, options: { ...archivedOptions, seconds, fraction }, density, fault_plan,
+    evidence_format: evidenceFormat, replay_version: upgradeTransitionReplayVersion,
+    options: { ...archivedOptions, seconds, fraction }, density, fault_plan,
     host_helper_sha256: meta.helper_sha256 ?? null, clone_hook_evidence: cloneEvidence, pilot_build: pilotBuild,
     runtime_releases: runtimeReleases });
   const hooks_verified = (!cloneHook || cloneEvidence.verified) &&

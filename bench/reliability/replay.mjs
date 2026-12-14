@@ -3,7 +3,8 @@ import { sameRunnerNetwork } from '../density/runner-network.mjs';
 import { verifiedHookManifest } from './archive.mjs';
 import { compareResourceSamples, resourceFindings } from './audit.mjs';
 import { rebootInterruption, rebootTiming } from './interruptions.mjs';
-import { defaultCommandGapMs, measuredRuntimeAttempt, nodeContinuity, preservesNode, runtimeIdentity, runtimePhases } from './runtime-evidence.mjs';
+import { defaultCommandGapMs, measuredRuntimeAttempt, nodeContinuity, preservesNode, runtimeIdentity, runtimePhases,
+  upgradeCommandGaps, upgradeTransitionReplayVersion } from './runtime-evidence.mjs';
 import { releasePredecessor } from './runtime-releases.mjs';
 import { attemptFault, checkCredits, evidenceFormat, exposure, finishSandboxDelete, leftovers, missingInventories,
   faultScenario, nodeContinuityCheck, nodeRestartFault, observeSandboxSample, offlineSli, preFaultLosses, recoveryAfter, recoveryProbeRole, releaseGate, scenarios, scoreFault,
@@ -168,7 +169,7 @@ function replayAudit({ current, started, recovered, first, second, deletes, netw
 }
 
 function replayFault(current, context) {
-  const { events, samples, byId, known, machines, survival, deletes, networks, duration, runId, commandGapMs } = context;
+  const { events, samples, byId, known, machines, survival, deletes, networks, duration, runId, commandGapMs, replayVersion } = context;
   const { name, index, inject, start, end, rows, spec, preserving, elapsed_start_ms, elapsed_end_ms } = current;
   const observation = only(rows, (row) => row.outcome === 'injection-result');
   const references = only(rows, (row) => row.outcome === 'audit-samples');
@@ -294,9 +295,11 @@ function replayFault(current, context) {
     row.observed_elapsed_ms >= elapsed_start_ms && row.observed_elapsed_ms < elapsed_end_ms)]);
   if (preserving || name === 'upgrade') {
     const ready = preserving ? fault.generation.observed_elapsed_ms : only(rows, (row) => row.outcome === 'runtime-build')?.observed_elapsed_ms;
-    const evidence = Number.isFinite(ready) && ready >= elapsed_start_ms && nodeContinuity({ fleet: [...committed], before,
+    const useTransitions = name === 'upgrade' && replayVersion === upgradeTransitionReplayVersion;
+    const upgradeGaps = useTransitions ? upgradeCommandGaps(injected, [...committed], commandGapMs) : undefined;
+    const evidence = (!useTransitions || upgradeGaps) && Number.isFinite(ready) && ready >= elapsed_start_ms && nodeContinuity({ fleet: [...committed], before,
       after: first, samples, probes: rows, dispatch: elapsed_start_ms, ready, end: elapsed_end_ms, limit: commandGapMs,
-      losses });
+      losses, upgradeGaps });
     check(nodeContinuityCheck, evidence, Boolean(evidence) && (preserving || evidence.every(({ id, boot_id }) =>
       injected.guest_boot_ids_before?.[id] === boot_id)));
   }
@@ -383,7 +386,8 @@ function replayPilotBuild(manifest, start, finish) {
 }
 
 export function replaySoak({ manifest, events, host }) {
-  if (manifest.replay_version !== 1 || manifest.evidence_format !== evidenceFormat || !events.length || !host.length) return {};
+  if (![1, upgradeTransitionReplayVersion].includes(manifest.replay_version) ||
+      manifest.evidence_format !== evidenceFormat || !events.length || !host.length) return {};
   const duration = manifest.options?.seconds * 1000;
   if (!validTime(duration)) return {};
   const start = only(events, (row) => row.operation === 'soak' && row.outcome === 'start');
@@ -411,7 +415,7 @@ export function replaySoak({ manifest, events, host }) {
   const networks = identities(host);
   const faults = scheduled.map((fault) => replayFault(fault, {
     events, samples: host, byId, known, machines, survival, deletes, networks, duration, runId: manifest.run_id,
-    commandGapMs: manifest.options?.['max-command-gap-ms'] ?? defaultCommandGapMs,
+    commandGapMs: manifest.options?.['max-command-gap-ms'] ?? defaultCommandGapMs, replayVersion: manifest.replay_version,
   }));
   const releases = releasePredecessor(manifest.runtime_releases, manifest.options?.['staged-runtime-baseline']);
   const outages = faults.filter(({ status, name }) => status === 'pass' && serviceOutageFaults.has(name))

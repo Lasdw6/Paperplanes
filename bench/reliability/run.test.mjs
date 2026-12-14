@@ -203,7 +203,10 @@ setTimeout(() => {
     rollback_verified: true, active_sandboxes, instances_before: instances, instances_after: instances,
     guest_boot_ids_before: boots, guest_boot_ids_after: boots,
     rollback: { injected: true, exit_code: 2, restored_version: before_version, restored_sha256: before_sha256,
-      instances, guest_boot_ids: boots }, forward: { exit_code: 0 } }));
+      started_monotonic_ms: 100, finished_monotonic_ms: 180, instances, guest_boot_ids: boots },
+    forward: { exit_code: 0, started_monotonic_ms: 200, finished_monotonic_ms: 270 },
+    upgrade_probes: Object.fromEntries(active_sandboxes.map(({ id }) => [id, [90, 190, 280].map((requested_ms) =>
+      ({ requested_ms, completed_ms: requested_ms + 1, boot_id: id }))])) }));
 }, 250);
 `, { mode: 0o755 });
   } else if (restartHook) {
