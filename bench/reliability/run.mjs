@@ -9,7 +9,7 @@ import { isDeepStrictEqual, parseArgs, promisify } from 'node:util';
 import { PaperplanesHttpClient } from '../../clients/node/index.js';
 import { describeRunnerNetwork, measureRunnerNetwork, requireQualifiedRunnerNetwork, sameRunnerNetwork } from '../density/runner-network.mjs';
 import { workloads } from '../density/workloads.mjs';
-import { archiveEvent, archiveHost, archiveReport, archiveInputs, archiveLogs, hookEvidence, readVerifiedArchive } from './archive.mjs';
+import { archiveEvent, archiveHost, archiveReport, archiveInputs, archiveLogs, archivedHookFailure, hookEvidence, readVerifiedArchive } from './archive.mjs';
 import { confirmResourceAudit, observeReconciliation } from './audit.mjs';
 import { platformReturnTimeoutMs, readHostState, rebootInterruption, rebootTiming } from './interruptions.mjs';
 import { verifyPilotArtifact } from './pilot-artifact.mjs';
@@ -713,7 +713,9 @@ async function runHook(argv, context, timeout) {
     });
   } catch (error) {
     // execFile errors can include the adapter's private command line and stderr.
-    throw Object.assign(new Error('Fault adapter command failed'), { code: error.code, signal: error.signal });
+    throw Object.assign(new Error('Fault adapter command failed'), {
+      code: error.code, signal: error.signal, hookFailure: archivedHookFailure(error),
+    });
   }
   try {
     return JSON.parse(result.stdout);
@@ -1222,6 +1224,8 @@ async function faultRun(scheduled) {
       after.sqlite?.quick_check);
   } catch (error) {
     if (!terminalInterruption) {
+      if (error.hookFailure) record({ operation: 'fault', outcome: 'failed', name, fault: fault.index,
+        hook_failure: error.hookFailure });
       const expired = workloadAdmission && generationDeadline !== undefined && performance.now() >= generationDeadline;
       check('fault execution and observation', expired ? null : false, commandFailure(error));
       if (expired) {
@@ -1303,13 +1307,13 @@ async function cloneStress() {
   await until(started + Number(options['clone-at'] ?? 60) * 1000);
   if (!active()) return;
   try {
-    const result = await runHook([options['clone-hook']], context({ name: 'clone-init' }), 300_000);
+    const result = await runHook([options['clone-hook']], { ...context({ name: 'clone-init' }), fixture_host: options.host }, 300_000);
     report.clone_init = { status: result.passed === true ? 'pass' : 'fail', evidence: result };
     record({ operation: 'clone-init', outcome: result.passed === true ? 'ok' : 'failed' });
   } catch (error) {
     if (!terminalInterruption) {
       report.clone_init = { status: 'fail', evidence: error.message };
-      record({ operation: 'clone-init', outcome: 'failed' });
+      record({ operation: 'clone-init', outcome: 'failed', hook_failure: error.hookFailure });
     }
   }
   save();
