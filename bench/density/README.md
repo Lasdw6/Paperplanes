@@ -62,6 +62,14 @@ The small tier expects a Node.js runner distribution with `lib/node_modules/npm`
 
 Use the [runtime install procedure](../../docs/install.md), a dedicated empty fleet, its production Firecracker/image, and a private HTTPS endpoint or loopback tunnel. Run the API and sampler against the same physical node. The collector requires Linux cgroup v2, PSI, Python 3.11+, and noninteractive SSH access to the specific root-owned sampler as root via `sudo -n`. The AWS reference volume is one 640 GiB gp3 with 6,000 IOPS and 500 MiB/s on the sandbox filesystem. Check the effective block device in the metadata and record aggregate instance limits if those are lower.
 
+On the dedicated metal host, run the three-minute mount namespace churn test to exercise `/proc/<pid>/mountinfo` reads during process exit. The test reports the number of namespaces and successful reads.
+
+```sh
+cd bench/density
+sudo env PAPERPLANES_TEST_MOUNTINFO_CHURN=1 python3 -B -m unittest \
+  test_host.ProcessReadTest.test_read_mountinfo_while_private_mount_namespaces_exit
+```
+
 Set `tier` to `idle`, `small` or `large` on each machine. On the metal host, from the runtime checkout:
 
 ```sh
