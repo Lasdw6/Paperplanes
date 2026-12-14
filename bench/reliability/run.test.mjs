@@ -151,7 +151,7 @@ test('fixture selects a dispatched CI victim and only waits for removed IDs', ()
 async function runFaultScenario(t, name, admissionLimit,
   { probeInterruption, retirement, replayRetiredProbe, lockedConfirmation, restartHook,
     seconds = 1800, faultAt = 15, postRecoveryLoss, preexistingPid, collateralDeath, failPause, reattachNode,
-    naturalFinish = false } = {}) {
+    naturalFinish = false, cloneFailure = false } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'paperplanes-probes-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const out = join(dir, 'soak');
@@ -163,6 +163,14 @@ async function runFaultScenario(t, name, admissionLimit,
   const deleteStartedFile = join(dir, 'deleting');
   const slowSampleFile = join(dir, 'slow-sample');
   const density = join(dir, 'density.json');
+  const cloneHook = join(dir, 'clone-hook');
+  if (cloneFailure) writeFileSync(cloneHook, `#!/usr/bin/env node
+console.log('running 1 test');
+console.log('Authorization: Bearer opaque-fixture-clone-secret');
+console.error('Device or resource busy (os error 16)');
+console.error('opaque-fixture-uncategorized-secret');
+process.exitCode = 101;
+`, { mode: 0o755 });
   const profile = JSON.parse(readFileSync(new URL('../../profiles/agent.json', import.meta.url), 'utf8'));
   const helperSha = 'd'.repeat(64);
   const runtimeSha = 'e'.repeat(64);
@@ -527,7 +535,8 @@ else if (action === 'fault') {
   await once(api, 'listening');
   const run = spawn(process.execPath, [fileURLToPath(new URL('./run.mjs', import.meta.url)), '--local',
     '--host-script', '/fake/host.py', '--density', density, '--seconds', String(seconds), '--out', out, '--fraction', '1',
-    '--fault-plan', plan, '--approve-faults', '--approve-delete-created', '--probe-interval-ms', '250'], {
+    '--fault-plan', plan, '--approve-faults', '--approve-delete-created', '--probe-interval-ms', '250',
+    ...(cloneFailure ? ['--clone-hook', cloneHook, '--clone-at', '1'] : [])], {
     env: { ...process.env, PATH: [dir, process.env.PATH].join(delimiter), PP_BENCH_URL: `http://127.0.0.1:${api.address().port}`,
       PP_BENCH_OPERATE_TOKEN: 'unused-fixture', PP_BENCH_ADMIN_TOKEN: 'unused-fixture' },
   });
@@ -540,6 +549,7 @@ else if (action === 'fault') {
   const slow = ['fleet-loss', 'reboot-gap', 'during-audit'].includes(retirement) || probeInterruption === 'create-delete';
   const until = Date.now() + (naturalFinish ? (seconds + 20) * 1000 : slow ? 110_000 : 70_000);
   const finished = naturalFinish ? () => false : name ? () => JSON.parse(readOptional(reportFile) ?? '{}').faults?.length
+    : cloneFailure ? () => readRows(eventsFile).some((event) => event.operation === 'clone-init' && event.outcome === 'failed')
     : retirement === 'slow-missing' ? () => readRows(hostFile).some((sample) => sample.slow_missing)
     : () => readRows(eventsFile).some((e) => e.operation === 'delete' && e.id === workloadId && e.status === 404);
   while (run.exitCode === null && Date.now() < until && !finished()) {
@@ -586,6 +596,15 @@ async function waitForLog(file, predicate, timeout = 20_000) {
     await sleep(25);
   }
 }
+
+test('a failed clone hook archives its exit code and redacted stdout and stderr', { ...fixtureOptions, timeout: 90_000 }, async (t) => {
+  const { events, report } = await runFaultScenario(t, undefined, 1, { cloneFailure: true });
+  assert.equal(report.clone_init.status, 'fail');
+  const failure = events.find(({ operation, outcome }) => operation === 'clone-init' && outcome === 'failed');
+  assert.deepEqual(failure.hook_failure, { exit_code: 101, stdout: 'running 1 test\n[redacted]',
+    stderr: 'Device or resource busy (os error 16)\n[redacted]' });
+  assert.doesNotMatch(JSON.stringify(events), /opaque-fixture/);
+});
 
 test('fault probes exercise a single occupied workload lane, Pilot and storage admission',
   { ...fixtureOptions, concurrency: 5, timeout: 120_000 }, async (t) => {

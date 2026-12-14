@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { gunzipSync } from 'node:zlib';
-import { archiveEvent, archiveHost, archiveInputs, archiveLogs, archiveReport, hookEvidence,
+import { archiveEvent, archiveHost, archiveInputs, archiveLogs, archiveReport, archivedHookFailure, hookEvidence,
   stockAdapterConfigKeys, verifyArchive } from './archive.mjs';
 import { leftovers } from './results.mjs';
 
@@ -124,6 +124,18 @@ test('inline diagnostic credentials are digested while structured evidence remai
   assert.equal(evidence.error.message, expected);
   assert.match(evidence.error.extra_sha256, /^[a-z0-9]{64}$/);
   assert.ok(!JSON.stringify(evidence).includes('opaque-fixture-inline-key'));
+});
+
+test('failed adapter streams keep bounded recognized diagnostics without free-form text', () => {
+  const hook_failure = archivedHookFailure({ code: 101, stdout: 'opaque-output-secret\n'.repeat(1000) + 'running 1 test\n',
+    stderr: 'Authorization: Bearer opaque-error-secret\n' +
+      'crates/pp-vmm/src/firecracker/warm/metal_tests.rs:72:14\nDevice or resource busy (os error 16)\n' });
+  const archived = archiveEvent({ operation: 'fault', name: 'sqlite-fsync', fault: 1, outcome: 'failed', hook_failure });
+  assert.equal(archived.hook_failure.exit_code, 101);
+  assert.match(archived.hook_failure.stdout, /running 1 test$/);
+  assert.ok(archived.hook_failure.stdout.split('\n').length <= 24);
+  assert.match(archived.hook_failure.stderr, /metal_tests\.rs:72:14\nDevice or resource busy \(os error 16\)/);
+  assert.doesNotMatch(JSON.stringify(archived), /opaque-|Bearer|Authorization/);
 });
 
 test('dirty YAML and secret shapes in inputs and diagnostics never enter archive bytes', async (t) => {

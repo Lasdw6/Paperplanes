@@ -52,6 +52,29 @@ const schema = (definition) => (value) => {
   return output;
 };
 
+const hookErrorPattern = /(?:Device or resource busy|Permission denied|No such file or directory|Operation not permitted|Invalid argument|Input\/output error|Read-only file system|No space left on device|Invalid cross-device link|Connection refused|Connection reset by peer|Connection timed out|Exec format error)(?: \(os error \d{1,3}\))?/i;
+const hookLocationPattern = /(?:crates\/pp-vmm\/src\/firecracker\/(?:warm\/metal_tests|host)\.rs|bench\/reliability\/(?:clone-init|hooks)\.py):\d{1,6}:\d{1,4}\b/;
+const hookTestPattern = /^\s*(?:running \d{1,4} tests?|test result: (?:ok|FAILED)\.)/;
+
+function redactedHookText(value) {
+  if (typeof value !== 'string') return;
+  // Keep recognized diagnostics and source locations. Free-form hook text can
+  // carry credentials in formats that string replacement cannot recognize.
+  return value.slice(-4096).split(/\r?\n/).filter((line) => line.trim()).slice(-24).map((line) =>
+    [line.match(hookLocationPattern)?.[0], line.match(hookErrorPattern)?.[0], line.match(hookTestPattern)?.[0]?.trim()]
+      .filter(Boolean).join(' ') || '[redacted]').join('\n');
+}
+
+const hookExit = (value) => Number.isSafeInteger(value) && value >= 0 && value <= 255 ? value : undefined;
+const hookSignal = oneOf(words('SIGINT SIGTERM SIGKILL SIGHUP SIGPIPE SIGABRT SIGSEGV'));
+const hookFailure = schema({ exit_code: hookExit, signal: hookSignal,
+  stdout: redactedHookText, stderr: redactedHookText });
+
+export function archivedHookFailure(error) {
+  return hookFailure({ exit_code: hookExit(error.code), signal: hookSignal(error.signal),
+    stdout: error.stdout, stderr: error.stderr });
+}
+
 const scenario = oneOf(new Set(Object.keys(scenarios)));
 const operation = oneOf(words('create exec pause resume upload download delete survival host-interruption host-sample recovery-probe runner-transport fault soak clone-init'));
 const role = oneOf(words('ci agent parked pairing recovery-probe'));
@@ -214,13 +237,13 @@ const observationEvent = schema({
   operation, outcome, name: scenario, service, boot_id: id, run_id: id, id, injection,
   cohort: array(cohortEntry), ...fields('fleet ids', array(id)),
   runtime_sha256: hash, runtime_build: runtimeBuild, pilot_sha256: hash, pilot_version: pilotVersion,
-  pilot_build: pilotBuild, host_helper_sha256: hash, runner_network: runnerNetwork,
+  pilot_build: pilotBuild, host_helper_sha256: hash, runner_network: runnerNetwork, hook_failure: hookFailure,
 });
 
 export function archiveEvent(row) {
   const observation = ['soak', 'clone-init'].includes(row.operation) ||
-    row.operation === 'fault' && ['inject', 'injection-result', 'platform-return', 'generation-observed', 'audit-samples',
-      'runtime-build', 'node-probe-before', 'node-probe-after'].includes(row.outcome);
+    row.operation === 'fault' && (row.hook_failure || ['inject', 'injection-result', 'platform-return', 'generation-observed',
+      'audit-samples', 'runtime-build', 'node-probe-before', 'node-probe-after'].includes(row.outcome));
   return observation ? observationEvent(row) : apiEvent(row);
 }
 
