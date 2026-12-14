@@ -204,6 +204,83 @@ fn start(vmm: &Firecracker, profile: &Profile, config: &MachineConfig) -> Uuid {
 
 #[test]
 #[ignore = "requires Firecracker, KVM and an isolated root-owned test fixture"]
+fn concurrent_warm_launches_can_persist_ownership_independently() {
+    use std::sync::mpsc;
+
+    let fixture = Fixture::from_env();
+    let vmm = fixture.open();
+    let (profile, mut config) = profile_and_config(&vmm);
+    config.placement = Some((&profile).into());
+    let StartMode::Warm { warmup, .. } = &profile.start else {
+        unreachable!()
+    };
+    let pool = PoolProfile {
+        id: profile.id.clone(),
+        slot: vmm.warm.prepare_profile(&vmm, &profile, false).unwrap(),
+        target: 2,
+    };
+    for _ in 0..2 {
+        assert!(matches!(
+            refill_one(&vmm, &pool, false).unwrap(),
+            Refill::Added
+        ));
+    }
+    let physical = *pool.slot.cache.lock().unwrap().pool.last().unwrap();
+    let first_machine = vmm.machine(physical).unwrap();
+    let lifecycle = first_machine.lifecycle.lock().unwrap();
+    let first = Uuid::new_v4();
+    let second = Uuid::new_v4();
+    let launch = |id| {
+        vmm.warm.launch(
+            &vmm,
+            id,
+            &profile.id,
+            warmup,
+            &config,
+            CreateCheck::default(),
+        )
+    };
+    let (completed, done) = mpsc::channel();
+
+    let (claimed, first_result, overlap) = thread::scope(|scope| {
+        let first_worker = scope.spawn(|| launch(first));
+        // The first launch has claimed the newest pool entry and cannot persist
+        // while this test holds its lifecycle lock. Do not start the second
+        // request before the first reaches that point.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let claimed = loop {
+            if vmm.machine(first).is_ok() {
+                break true;
+            }
+            if first_worker.is_finished() || Instant::now() >= deadline {
+                break false;
+            }
+            thread::sleep(Duration::from_millis(1));
+        };
+        let second_worker = scope.spawn(move || completed.send(launch(second)).unwrap());
+        let overlap = done.recv_timeout(Duration::from_secs(5));
+        drop(lifecycle);
+        let first_result = first_worker.join().unwrap();
+        second_worker.join().unwrap();
+        (claimed, first_result, overlap)
+    });
+    let first_physical = vmm.machine(first).map(|machine| machine.record.id);
+    let second_physical = vmm.machine(second).map(|machine| machine.record.id);
+    let first_cleanup = vmm.delete(first);
+    let second_cleanup = vmm.delete(second);
+    first_result.unwrap();
+    assert!(claimed, "first launch did not claim its warm VM");
+    overlap
+        .expect("second launch must complete while the first cannot persist")
+        .unwrap();
+    assert_eq!(first_physical.unwrap(), physical);
+    assert_ne!(second_physical.unwrap(), physical);
+    first_cleanup.unwrap();
+    second_cleanup.unwrap();
+}
+
+#[test]
+#[ignore = "requires Firecracker, KVM and an isolated root-owned test fixture"]
 fn concurrent_pool_adoption_stress() {
     fn count(name: &str, default: usize) -> usize {
         env::var(name).map_or(default, |value| value.parse().unwrap())

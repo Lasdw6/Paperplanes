@@ -47,22 +47,23 @@ impl ProfileSlot {
         result
     }
 
-    fn claim_after_refill(
+    fn claim_after_refill<'a>(
         &self,
         vmm: &Firecracker,
         id: Uuid,
         base: &Arc<Base>,
         check: CreateCheck<'_>,
-    ) -> Result<Option<Adoption>, VmmError> {
+        abandon: AbandonAdoption<'a>,
+    ) -> Result<Option<Adoption<'a>>, VmmError> {
         let mut cache = self.lock_cache(id, check)?;
         while cache
             .base
             .as_ref()
             .is_some_and(|current| Arc::ptr_eq(current, base))
         {
-            if let Some(adoption) =
-                cache.claim(id, &vmm.machines, check, || vmm.check_warm_admission())?
-            {
+            if let Some(adoption) = cache.claim(id, &vmm.machines, check, abandon, || {
+                vmm.check_warm_admission()
+            })? {
                 return Ok(Some(adoption));
             }
             if !cache.refilling {
@@ -106,17 +107,22 @@ struct ProfileCache {
     last_launch_or_eviction: Option<Instant>,
 }
 
-struct Adoption {
+type AbandonAdoption<'a> = &'a (dyn Fn(Uuid, &Arc<Machine>) -> Result<(), VmmError> + Sync);
+
+#[must_use]
+struct Adoption<'a> {
     id: Uuid,
     machine: Arc<Machine>,
+    abandon: Option<AbandonAdoption<'a>>,
 }
 
-impl Adoption {
+impl Adoption<'_> {
     fn persist(
-        self,
+        mut self,
         assign: impl FnOnce(&Machine, Uuid) -> io::Result<()>,
     ) -> Result<Arc<Machine>, VmmError> {
-        let Self { id, machine } = self;
+        let id = self.id;
+        let machine = &self.machine;
         {
             let started = Instant::now();
             let _lifecycle = machine.lifecycle.lock().map_err(lock_error)?;
@@ -125,7 +131,8 @@ impl Adoption {
                 return Err(VmmError::NotFound(id));
             }
             let started = Instant::now();
-            let result = assign(&machine, id);
+            let result = assign(machine, id);
+            self.abandon = None;
             CreatePhase::record_debug(id, "warm_adoption_persist", started.elapsed());
             if let Err(error) = result {
                 // A sync error may follow the rename. Leave the machine claimed
@@ -135,18 +142,29 @@ impl Adoption {
             }
             machine.internal.store(false, Ordering::Release);
         }
-        Ok(machine)
+        Ok(Arc::clone(machine))
+    }
+}
+
+impl Drop for Adoption<'_> {
+    fn drop(&mut self) {
+        if let Some(abandon) = self.abandon.take()
+            && let Err(error) = abandon(self.id, &self.machine)
+        {
+            tracing::warn!(sandbox = %self.id, %error, "could not clean up uncommitted warm adoption");
+        }
     }
 }
 
 impl ProfileCache {
-    fn claim(
+    fn claim<'a>(
         &mut self,
         id: Uuid,
         machines: &Mutex<HashMap<Uuid, Arc<Machine>>>,
         check: CreateCheck<'_>,
+        abandon: AbandonAdoption<'a>,
         check_admission: impl Fn() -> Result<(), VmmError>,
-    ) -> Result<Option<Adoption>, VmmError> {
+    ) -> Result<Option<Adoption<'a>>, VmmError> {
         while let Some(pooled) = self.pool.last().copied() {
             let started = Instant::now();
             let mut machines = machines.lock().map_err(lock_error)?;
@@ -168,7 +186,11 @@ impl ProfileCache {
                 // shared lock. The VM stays internal until its ownership is durable.
                 let machine = machines.remove(&pooled).expect("pool entry is present");
                 machines.insert(id, Arc::clone(&machine));
-                return Ok(Some(Adoption { id, machine }));
+                return Ok(Some(Adoption {
+                    id,
+                    machine,
+                    abandon: Some(abandon),
+                }));
             }
             self.pool.pop();
         }
@@ -256,6 +278,7 @@ impl WarmStarts {
         config: &MachineConfig,
         check: CreateCheck<'_>,
     ) -> Result<(), VmmError> {
+        let check = check.for_sandbox(id);
         let lookup = CreatePhase::begin(id, "warm_lookup");
         vmm.check_warm_headroom(config)?;
         require_clone_support(config)?;
@@ -277,6 +300,10 @@ impl WarmStarts {
             }
             .cold(vmm, profile);
         }
+        let abandon = |id, machine: &Arc<Machine>| {
+            let _lifecycle = machine.lifecycle.lock().map_err(lock_error)?;
+            vmm.remove_locked(id, machine, true)
+        };
         let mut cache = slot.lock_cache(id, check)?;
         check.check()?;
         cache.last_launch_or_eviction = Some(Instant::now());
@@ -284,7 +311,9 @@ impl WarmStarts {
         let base = self.base(vmm, id, &config, &mut cache, prefetch_node(warmup), check)?;
         CreatePhase::record_debug(id, "warm_template_lookup", started.elapsed());
         check.check()?;
-        let adopted = cache.claim(id, &vmm.machines, check, || vmm.check_warm_admission())?;
+        let adopted = cache.claim(id, &vmm.machines, check, &abandon, || {
+            vmm.check_warm_admission()
+        })?;
         drop(cache);
         drop(lookup);
 
@@ -303,7 +332,7 @@ impl WarmStarts {
                 }) => {
                     // Refill may have reserved the final slot while this request
                     // was moving from the pool lookup to host admission.
-                    match slot.claim_after_refill(vmm, id, &base, check)? {
+                    match slot.claim_after_refill(vmm, id, &base, check, &abandon)? {
                         Some(adoption) => adoption.persist(Machine::assign_sandbox)?,
                         None => vmm.restore_at(id, &config, files, false, check)?,
                     }
@@ -329,7 +358,9 @@ impl WarmStarts {
                 .as_ref()
                 .is_some_and(|current| Arc::ptr_eq(current, &base))
             {
-                cache.claim(id, &vmm.machines, check, || vmm.check_warm_admission())?
+                cache.claim(id, &vmm.machines, check, &abandon, || {
+                    vmm.check_warm_admission()
+                })?
             } else {
                 None
             }
@@ -525,7 +556,15 @@ impl WarmStarts {
         let slot = self.slot(&profile.id)?;
         {
             let mut cache = slot.cache.lock().map_err(lock_error)?;
-            self.base(vmm, Uuid::new_v4(), &config, &mut cache, prefetch, check)?;
+            let id = Uuid::new_v4();
+            self.base(
+                vmm,
+                id,
+                &config,
+                &mut cache,
+                prefetch,
+                check.for_sandbox(id),
+            )?;
         }
         Ok(slot)
     }
@@ -1232,6 +1271,63 @@ mod tests {
         })
     }
 
+    fn ignore_abandon(_: Uuid, _: &Arc<Machine>) -> Result<(), VmmError> {
+        panic!("unexpected adoption cleanup")
+    }
+
+    #[test]
+    fn dropped_adoption_cleans_up_the_claimed_clone() {
+        let pooled = Uuid::new_v4();
+        let sandbox = Uuid::new_v4();
+        let dir = tempfile::tempdir().unwrap();
+        let machine = pooled_machine(pooled, dir.path());
+        let machines = Mutex::new(HashMap::from([(pooled, Arc::clone(&machine))]));
+        let mut cache = ProfileCache {
+            pool: vec![pooled],
+            ..ProfileCache::default()
+        };
+        let abandon = |id, abandoned: &Arc<Machine>| {
+            assert_eq!(id, sandbox);
+            assert!(Arc::ptr_eq(abandoned, &machine));
+            let removed = machines.lock().unwrap().remove(&id).unwrap();
+            assert!(Arc::ptr_eq(&removed, &machine));
+            Ok(())
+        };
+
+        let adoption = cache
+            .claim(sandbox, &machines, CreateCheck::default(), &abandon, || {
+                Ok(())
+            })
+            .unwrap()
+            .unwrap();
+        assert!(machines.lock().unwrap().contains_key(&sandbox));
+        drop(adoption);
+        assert!(machines.lock().unwrap().is_empty());
+        assert!(cache.pool.is_empty());
+    }
+
+    #[test]
+    fn shutdown_only_selects_warm_machines_under_their_physical_id() {
+        let pooled = Uuid::new_v4();
+        let sandbox = Uuid::new_v4();
+        let dir = tempfile::tempdir().unwrap();
+        let machine = pooled_machine(pooled, dir.path());
+        assert!(machine.needs_warm_shutdown(pooled));
+        assert!(!machine.needs_warm_shutdown(sandbox));
+        machine
+            .remove_if_idle_warm_on_shutdown(sandbox, || {
+                panic!("shutdown tried to remove a clone claimed under a sandbox ID")
+            })
+            .unwrap();
+        // Simulate a state change after the shutdown scan and before cleanup.
+        machine.internal.store(false, Ordering::Release);
+        machine
+            .remove_if_idle_warm_on_shutdown(pooled, || {
+                panic!("shutdown tried to remove a clone that is no longer internal")
+            })
+            .unwrap();
+    }
+
     #[test]
     fn deletion_fence_prevents_adoption_and_retains_its_reservation() {
         let id = Uuid::new_v4();
@@ -1249,7 +1345,13 @@ mod tests {
         }
         assert!(
             cache
-                .claim(requested, &machines, CreateCheck::default(), || Ok(()))
+                .claim(
+                    requested,
+                    &machines,
+                    CreateCheck::default(),
+                    &ignore_abandon,
+                    || Ok(())
+                )
                 .unwrap()
                 .is_none()
         );
@@ -1277,7 +1379,13 @@ mod tests {
             ..ProfileCache::default()
         };
         let result = cache
-            .claim(sandbox, &machines, CreateCheck::default(), || Ok(()))
+            .claim(
+                sandbox,
+                &machines,
+                CreateCheck::default(),
+                &ignore_abandon,
+                || Ok(()),
+            )
             .unwrap()
             .unwrap()
             .persist(Machine::assign_sandbox);
@@ -1293,67 +1401,6 @@ mod tests {
     }
 
     #[test]
-    fn concurrent_warm_creates_can_persist_ownership_independently() {
-        use std::sync::mpsc;
-
-        let dir = tempfile::tempdir().unwrap();
-        let first = Uuid::new_v4();
-        let second = Uuid::new_v4();
-        let first_sandbox = Uuid::new_v4();
-        let second_sandbox = Uuid::new_v4();
-        let first_dir = dir.path().join("first");
-        let second_dir = dir.path().join("second");
-        fs::create_dir(&first_dir).unwrap();
-        fs::create_dir(&second_dir).unwrap();
-        let machines = Mutex::new(HashMap::from([
-            (first, pooled_machine(first, &first_dir)),
-            (second, pooled_machine(second, &second_dir)),
-        ]));
-        let slot = ProfileSlot::default();
-        slot.cache.lock().unwrap().pool.extend([second, first]);
-        let claim = |id| {
-            slot.lock_cache(id, CreateCheck::default())
-                .unwrap()
-                .claim(id, &machines, CreateCheck::default(), || Ok(()))
-                .unwrap()
-                .unwrap()
-        };
-        let (persisting, started) = mpsc::channel();
-        let (release, unblock) = mpsc::channel();
-        let (completed, done) = mpsc::channel();
-        let timeout = Duration::from_secs(5);
-
-        thread::scope(|scope| {
-            let first_worker = scope.spawn(move || {
-                claim(first_sandbox)
-                    .persist(|machine, id| {
-                        persisting.send(()).unwrap();
-                        unblock.recv_timeout(timeout * 2).unwrap();
-                        machine.assign_sandbox(id)
-                    })
-                    .unwrap();
-            });
-            started.recv_timeout(timeout).unwrap();
-            let second_worker = scope.spawn(move || {
-                let machine = claim(second_sandbox).persist(Machine::assign_sandbox);
-                completed.send(machine).unwrap();
-            });
-            let overlap = done.recv_timeout(timeout);
-            release.send(()).unwrap();
-            first_worker.join().unwrap();
-            second_worker.join().unwrap();
-            let machine = overlap
-                .expect("second adoption must finish while the first is blocked")
-                .unwrap();
-            assert_eq!(machine.record.id, second);
-        });
-        for (dir, id) in [(&first_dir, first_sandbox), (&second_dir, second_sandbox)] {
-            let saved: MachineRecord = read_json(&dir.join("vm.json")).unwrap();
-            assert_eq!(saved.owner, Some(MachineOwner::Sandbox(id)));
-        }
-    }
-
-    #[test]
     fn failed_ownership_sync_keeps_the_clone_reserved_for_cleanup() {
         let pooled = Uuid::new_v4();
         let sandbox = Uuid::new_v4();
@@ -1366,7 +1413,13 @@ mod tests {
         };
 
         let adoption = cache
-            .claim(sandbox, &machines, CreateCheck::default(), || Ok(()))
+            .claim(
+                sandbox,
+                &machines,
+                CreateCheck::default(),
+                &ignore_abandon,
+                || Ok(()),
+            )
             .unwrap()
             .unwrap();
         let result = adoption.persist(|machine, id| {
@@ -1405,6 +1458,7 @@ mod tests {
                     requested,
                     &machines,
                     CreateCheck::new(&cancelled, expiry),
+                    &ignore_abandon,
                     || Ok(()),
                 )
             });
@@ -1419,7 +1473,13 @@ mod tests {
         assert!(!machines.lock().unwrap().contains_key(&requested));
 
         cache
-            .claim(requested, &machines, CreateCheck::default(), || Ok(()))
+            .claim(
+                requested,
+                &machines,
+                CreateCheck::default(),
+                &ignore_abandon,
+                || Ok(()),
+            )
             .unwrap()
             .unwrap()
             .persist(Machine::assign_sandbox)
@@ -1444,9 +1504,13 @@ mod tests {
             ..ProfileCache::default()
         };
 
-        let result = cache.claim(requested, &machines, CreateCheck::default(), || {
-            super::super::check_capacity("disk", 64, 0, 1024)
-        });
+        let result = cache.claim(
+            requested,
+            &machines,
+            CreateCheck::default(),
+            &ignore_abandon,
+            || super::super::check_capacity("disk", 64, 0, 1024),
+        );
         assert!(matches!(
             result,
             Err(VmmError::HostCapacity {
@@ -1457,11 +1521,17 @@ mod tests {
         assert_eq!(cache.pool, [pooled]);
         assert!(machine.internal.load(Ordering::Acquire));
         assert!(!machines.lock().unwrap().contains_key(&requested));
-        assert!(
-            cache
-                .claim(requested, &machines, CreateCheck::default(), || Ok(()))
-                .unwrap()
-                .is_some()
-        );
+        cache
+            .claim(
+                requested,
+                &machines,
+                CreateCheck::default(),
+                &ignore_abandon,
+                || Ok(()),
+            )
+            .unwrap()
+            .unwrap()
+            .persist(Machine::assign_sandbox)
+            .unwrap();
     }
 }

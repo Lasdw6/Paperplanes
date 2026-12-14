@@ -531,6 +531,7 @@ impl Firecracker {
         cold_warm_profile: Option<&str>,
         check: CreateCheck<'_>,
     ) -> Result<Arc<Machine>, VmmError> {
+        let check = check.for_sandbox(id);
         self.require_resource_admission(id)?;
         config.resources.validate_vcpu()?;
         check.check()?;
@@ -1088,8 +1089,13 @@ impl Firecracker {
     }
 
     fn refill_allowed(&self) -> bool {
-        upgrade_handoff::admit_resources(&self.upgrade_state, &self.upgrade_fence, self.boot_id)
-            .is_ok_and(|allowed| allowed)
+        upgrade_handoff::admit_resources(
+            &self.upgrade_state,
+            &self.upgrade_fence,
+            self.boot_id,
+            None,
+        )
+        .is_ok_and(|allowed| allowed)
     }
 
     fn require_resource_admission(&self, id: Uuid) -> Result<(), VmmError> {
@@ -1098,6 +1104,7 @@ impl Firecracker {
             &self.upgrade_state,
             &self.upgrade_fence,
             self.boot_id,
+            Some(id),
         );
         CreatePhase::record_debug(id, "upgrade_admission", started.elapsed());
         if allowed.map_err(driver_error)? {
@@ -1120,14 +1127,13 @@ impl Firecracker {
         let idle: Vec<_> = self
             .machines()?
             .iter()
-            .filter_map(|(&id, vm)| {
-                ((vm.warm_profile.is_some() || vm.recovered_internal)
-                    && (vm.internal.load(Ordering::Acquire) || vm.removing.load(Ordering::Acquire)))
-                .then_some(id)
-            })
+            .filter(|&(&id, vm)| vm.needs_warm_shutdown(id))
+            .map(|(&id, vm)| (id, Arc::clone(vm)))
             .collect();
-        for id in idle {
-            if let Err(error) = self.delete(id) {
+        for (id, vm) in idle {
+            let cleanup =
+                vm.remove_if_idle_warm_on_shutdown(id, || self.remove_locked(id, &vm, true));
+            if let Err(error) = cleanup {
                 tracing::warn!(%id, %error, "warm VM cleanup will be retried on restart");
                 if result.is_ok() {
                     result = Err(error);
@@ -1222,7 +1228,7 @@ impl Firecracker {
                 target,
                 ceiling,
                 move || {
-                    upgrade_handoff::admit_resources(&state, &fence, boot_id)
+                    upgrade_handoff::admit_resources(&state, &fence, boot_id, None)
                         .is_ok_and(|allowed| allowed)
                 },
                 host_has_headroom,
@@ -1354,7 +1360,8 @@ impl Vmm for Firecracker {
 
     fn restore(&self, id: Uuid, snapshot: &Snapshot) -> Result<(), VmmError> {
         let dir = self.snapshots.join(snapshot.id.to_string());
-        let record = self.verify_snapshot(&dir, snapshot, CreateCheck::default())?;
+        let record =
+            self.verify_snapshot(&dir, snapshot, CreateCheck::default().for_sandbox(id))?;
         self.restore_at(
             id,
             &record.config,
@@ -1884,7 +1891,7 @@ impl Firecracker {
         let dir = directory.join(snapshot.id.to_string());
         fs::create_dir(&dir).map_err(driver_error)?;
         let result = machine
-            .make_snapshot(&dir, &self.verified_bases, check)
+            .make_snapshot(&dir, &self.verified_bases, check.for_sandbox(id))
             .and_then(|()| {
                 check.check().map_err(io::Error::other)?;
                 write_json(
@@ -2017,6 +2024,24 @@ impl Machine {
             )?;
         }
         self.record_disk_rate_limit(limit)
+    }
+
+    fn needs_warm_shutdown(&self, id: Uuid) -> bool {
+        id == self.record.id
+            && (self.warm_profile.is_some() || self.recovered_internal)
+            && (self.internal.load(Ordering::Acquire) || self.removing.load(Ordering::Acquire))
+    }
+
+    fn remove_if_idle_warm_on_shutdown(
+        &self,
+        id: Uuid,
+        remove: impl FnOnce() -> Result<(), VmmError>,
+    ) -> Result<(), VmmError> {
+        let _lifecycle = self.lifecycle.lock().map_err(lock_error)?;
+        if self.needs_warm_shutdown(id) {
+            remove()?;
+        }
+        Ok(())
     }
 
     fn uid(&self) -> u32 {

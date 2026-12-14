@@ -569,7 +569,7 @@ impl Runtime {
             return Ok(());
         }
         let id = sandbox.id;
-        let lock = self.sandbox_lock(id)?;
+        let lock = self.sandbox_lock(id, "reconcile_unpublished")?;
         let Ok(_guard) = lock.try_lock() else {
             return Ok(());
         };
@@ -591,7 +591,7 @@ impl Runtime {
 
     pub(crate) fn publish_sandbox(&self, id: Uuid) -> Result<(), RuntimeError> {
         let publish = Instant::now();
-        let lock = self.sandbox_lock(id)?;
+        let lock = self.sandbox_lock(id, "publish")?;
         let started = Instant::now();
         let _guard = lock.lock().map_err(|_| RuntimeError::Poisoned)?;
         CreatePhase::record_debug(id, "publish_sandbox_lock_wait", started.elapsed());
@@ -627,7 +627,7 @@ impl Runtime {
     }
 
     fn reconcile_orphan(&self, id: Uuid) -> Result<(), RuntimeError> {
-        let lock = self.sandbox_lock(id)?;
+        let lock = self.sandbox_lock(id, "reconcile_orphan")?;
         let Ok(_guard) = lock.try_lock() else {
             return Ok(());
         };
@@ -657,7 +657,7 @@ impl Runtime {
         if sandbox.node_id != self.backend.id() || sandbox.labels.contains_key(PROTECTED_LABEL) {
             return Ok(());
         }
-        let lock = self.sandbox_lock(sandbox.id)?;
+        let lock = self.sandbox_lock(sandbox.id, "reconcile_sandbox")?;
         let Ok(_guard) = lock.try_lock() else {
             return Ok(());
         };
@@ -699,13 +699,17 @@ impl Runtime {
         Ok(())
     }
 
-    fn sandbox_lock(&self, id: Uuid) -> Result<Arc<Mutex<()>>, RuntimeError> {
+    fn sandbox_lock(&self, id: Uuid, caller: &'static str) -> Result<Arc<Mutex<()>>, RuntimeError> {
         let started = Instant::now();
         let mut locks = self
             .sandbox_locks
             .lock()
             .map_err(|_| RuntimeError::Poisoned)?;
-        CreatePhase::record_debug(id, "sandbox_lock_map_wait", started.elapsed());
+        tracing::debug!(
+            target: "pp_create", sandbox = %id, phase = "sandbox_lock_map_wait", caller,
+            elapsed_us = started.elapsed().as_micros() as u64,
+            "sandbox create phase"
+        );
         locks.retain(|_, lock| lock.strong_count() != 0);
         if let Some(lock) = locks.get(&id).and_then(Weak::upgrade) {
             return Ok(lock);
@@ -807,7 +811,7 @@ impl Runtime {
 
         // Hold the sandbox lock from reservation through launch so reconciliation
         // cannot cancel a create that is still owned by this request.
-        let lock = self.sandbox_lock(id)?;
+        let lock = self.sandbox_lock(id, "create")?;
         let started_waiting = Instant::now();
         let _sandbox_lock = lock.lock().map_err(|_| RuntimeError::Poisoned)?;
         CreatePhase::record_debug(id, "admit_sandbox_lock_wait", started_waiting.elapsed());
@@ -984,7 +988,7 @@ impl Runtime {
 
     pub(crate) fn set_state(&self, id: Uuid, state: SandboxState) -> Result<Sandbox, RuntimeError> {
         self.storage.require_available()?;
-        let lock = self.sandbox_lock(id)?;
+        let lock = self.sandbox_lock(id, "set_state")?;
         let _sandbox_lock = match lock.try_lock() {
             Ok(lock) => lock,
             Err(std::sync::TryLockError::WouldBlock) => {
@@ -1032,7 +1036,7 @@ impl Runtime {
 
     pub(crate) fn delete(&self, id: Uuid) -> Result<(), RuntimeError> {
         self.storage.require_available()?;
-        let lock = self.sandbox_lock(id)?;
+        let lock = self.sandbox_lock(id, "delete")?;
         let _guard = lock.lock().map_err(|_| RuntimeError::Poisoned)?;
         let (sandbox, deleted) = self
             .read_store()?

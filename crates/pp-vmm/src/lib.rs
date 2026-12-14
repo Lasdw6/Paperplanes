@@ -51,10 +51,11 @@ impl CreatePhase {
         );
     }
 
-    pub fn record_debug(sandbox: Uuid, phase: &'static str, elapsed: Duration) {
+    pub fn record_debug(sandbox: impl Into<Option<Uuid>>, phase: &'static str, elapsed: Duration) {
+        let sandbox = sandbox.into();
         tracing::debug!(
             target: "pp_create",
-            %sandbox,
+            sandbox = sandbox.as_ref().map(tracing::field::display),
             phase,
             elapsed_us = elapsed.as_micros() as u64,
             end_monotonic_us = monotonic_micros(),
@@ -498,6 +499,8 @@ pub trait Vmm: Send + Sync {
 pub struct CreateCheck<'a> {
     cancelled: Option<&'a AtomicBool>,
     expires_at_us: Option<u64>,
+    #[cfg(target_os = "linux")]
+    sandbox: Option<Uuid>,
 }
 
 impl<'a> CreateCheck<'a> {
@@ -505,6 +508,8 @@ impl<'a> CreateCheck<'a> {
         Self {
             cancelled: Some(cancelled),
             expires_at_us: Some(expires_at_us),
+            #[cfg(target_os = "linux")]
+            sandbox: None,
         }
     }
 
@@ -512,7 +517,15 @@ impl<'a> CreateCheck<'a> {
     fn cancellable(cancelled: &'a AtomicBool) -> Self {
         Self {
             cancelled: Some(cancelled),
-            expires_at_us: None,
+            ..Self::default()
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn for_sandbox(self, id: Uuid) -> Self {
+        Self {
+            sandbox: Some(id),
+            ..self
         }
     }
 
