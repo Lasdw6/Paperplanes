@@ -221,8 +221,12 @@ const injection = schema({
     'oom_kill_delta host_oom_kill_delta allocated_bytes observed_offset_ms restored_offset_ms polls'),
   ...fields('applied restored nearly_full enospc read_only sqlite_io_error pressure_observed heartbeat_ok ' +
     'control_plane_disconnected control_plane_reconnected notice_observed installed stock_installer rollback_verified', bool),
-  ...fields('available_bytes max_available_bytes reserve_bytes near_full_start_sample'),
+  ...fields('available_bytes max_available_bytes reserve_bytes near_full_start_sample target_bytes ' +
+    'min_available_bytes before_available_bytes initial_allocated_bytes memory_oom_kills_before memory_start_sample'),
   near_full_samples: array(storageObservation), top_ups: array(storageTopUp),
+  memory_samples: array(schema(fields('time_ms available_bytes oom_kills'))),
+  memory_adjustments: array(schema({ ...fields('before_sample before_bytes bytes after_bytes'),
+    action: oneOf(words('top-up release')) })),
   ...fields('victim old_boot_id new_boot_id sandbox_id instance_id', id),
   ...fields('before_sha256 after_sha256 candidate_sha256 installer_sha256 checksums_sha256', hash),
   ...fields('before_version after_version candidate_version', version),

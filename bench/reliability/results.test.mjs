@@ -7,7 +7,7 @@ const recoveryAfter = (events, origin, options) => replayRecovery(events, origin
 const freshContinuity = (events) => replayContinuity(events, 2);
 
 import { rebootInterruption } from './interruptions.mjs';
-import { confirmedNearFull } from './results.mjs';
+import { confirmedNearFull, confirmedHostMemoryPressure } from './results.mjs';
 
 test('a reclaimed disk requires a new full window covered by injector and host observations', () => {
   const reserve = 1024 * 1024 * 1024;
@@ -32,6 +32,38 @@ test('a reclaimed disk requires a new full window covered by injector and host o
   const breach = structuredClone(injection);
   breach.near_full_samples[6].available_bytes = reserve;
   assert.equal(confirmedNearFull(breach, host, 5), false);
+});
+
+test('host memory pressure starts a fresh hold after reclamation and proves headroom without OOM', () => {
+  const mib = 1024 * 1024;
+  const reserve = 2048 * mib;
+  const target = 1920 * mib;
+  const observed = (time_ms, available_bytes = target, oom_kills = 3) => ({ time_ms, available_bytes, oom_kills });
+  const injection = {
+    pressure_observed: true, active_from_ms: 1250, active_to_ms: 6250, reserve_bytes: reserve,
+    target_bytes: target, host_oom_kill_delta: 0, memory_oom_kills_before: 3, memory_start_sample: 2,
+    memory_samples: [observed(1000), observed(1250, 2432 * mib),
+      ...Array.from({ length: 21 }, (_, index) => observed(1250 + index * 250))],
+    memory_adjustments: [{ before_sample: 1, action: 'top-up', bytes: 512 * mib,
+      before_bytes: 2432 * mib, after_bytes: target }],
+  };
+  injection.memory_samples.splice(5, 0, observed(2000, 1536 * mib));
+  injection.memory_adjustments.push({ before_sample: 5, action: 'release', bytes: 384 * mib,
+    before_bytes: 1536 * mib, after_bytes: target });
+  const hostSample = (unix_ms, bytes = target, oom_kill = 3) => ({ unix_ms,
+    memory_kib: { MemAvailable: bytes / 1024 }, oom_kills: { oom_kill } });
+  const host = [hostSample(1200, reserve), hostSample(4000)];
+  assert.equal(confirmedHostMemoryPressure(injection, host, 5), true);
+  assert.equal(confirmedHostMemoryPressure({ ...injection, active_to_ms: 6249 }, host, 5), false);
+  assert.equal(confirmedHostMemoryPressure(injection, [], 5), false);
+  assert.equal(confirmedHostMemoryPressure(injection, [...host, hostSample(5000, reserve)], 5), false);
+  assert.equal(confirmedHostMemoryPressure(injection, [...host, hostSample(5000, 700 * mib)], 5), false);
+  assert.equal(confirmedHostMemoryPressure(injection, [...host, hostSample(5000, target, 4)], 5), false);
+  const changed = (alter) => { const candidate = structuredClone(injection); alter(candidate); return candidate; };
+  assert.equal(confirmedHostMemoryPressure(changed((row) => row.memory_samples[0].oom_kills++), host, 5), false);
+  assert.equal(confirmedHostMemoryPressure(changed((row) => row.memory_samples.splice(10, 5)), host, 5), false);
+  assert.equal(confirmedHostMemoryPressure(changed((row) => row.memory_adjustments.pop()), host, 5), false);
+  assert.equal(confirmedHostMemoryPressure(changed((row) => row.memory_samples[5].available_bytes = 700 * mib), host, 5), false);
 });
 
 test('retiring sandboxes stay out of fault injection cohorts', () => {
