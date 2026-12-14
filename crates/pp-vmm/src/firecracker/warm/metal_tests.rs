@@ -291,9 +291,9 @@ fn concurrent_pool_adoption_stress() {
     assert!((1..=32).contains(&width) && rounds > 0);
     let fixture = Fixture::from_env();
     let vmm = fixture.open_with_density(width as u32);
-    let (mut profile, mut config) = profile_and_config(&vmm);
+    let (mut profile, config) = profile_and_config(&vmm);
     profile.admission.max_per_node = NonZeroU32::new(width as u32).unwrap();
-    config.max_per_node = Some(profile.admission.max_per_node);
+    let config = profile_machine_config(&profile, config.image);
     let StartMode::Warm { warmup, .. } = &profile.start else {
         unreachable!()
     };
