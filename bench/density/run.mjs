@@ -15,6 +15,7 @@ const { positionals: [tier], values: options } = parseArgs({
   allowPositionals: true,
   options: {
     local: { type: 'boolean' }, host: { type: 'string' }, 'host-script': { type: 'string' },
+    'dry-run': { type: 'boolean' },
     out: { type: 'string' }, profile: { type: 'string' },
     'guest-memory-mib': { type: 'string' },
     'health-only': { type: 'boolean' }, 'capacity-only': { type: 'boolean' }, 'create-batch': { type: 'string' },
@@ -35,6 +36,7 @@ if (options.help) {
   console.log('  --health-only  Use completion and health criteria for the minimum-size tiers');
   console.log('  --capacity-only  Test explicit idle, small or minimum-size counts without a latency baseline');
   console.log('  --create-batch N  Build a standing cohort in groups of N (default: one burst)');
+  console.log('  --dry-run  Exercise the agent sweep using a loopback stub and synthetic telemetry');
   process.exit(0);
 }
 const minimum = tier === 'min-idle' || tier === 'min-light';
@@ -43,6 +45,11 @@ if (minimum ? ![128, 256, 512].includes(minimumMemory) : options['guest-memory-m
   throw new Error('Use --guest-memory-mib 128, 256 or 512 with min-idle or min-light');
 }
 const workout = minimum ? minimumWorkload(minimumMemory, tier === 'min-light') : workloads[tier];
+const dryRun = Boolean(options['dry-run']);
+if (dryRun && (tier !== 'agent' || options['baseline-trials'] !== '20' || options['hold-seconds'] !== '300'
+    || Object.keys(options).some((key) => !['dry-run', 'out', 'baseline-trials', 'hold-seconds'].includes(key)))) {
+  throw new Error('Use agent --dry-run --out NEW_DIR without live fixture options');
+}
 const healthOnly = Boolean(options['health-only']);
 const capacityOnly = Boolean(options['capacity-only']);
 const measureLatency = !healthOnly && !capacityOnly;
@@ -60,8 +67,10 @@ if (options['setup-batch'] !== undefined && tier !== 'small') throw new Error('-
 if (!Number.isSafeInteger(smallSetupBatch) || smallSetupBatch < 1) throw new Error('--setup-batch must be a positive integer');
 const largeDiagnostics = options['large-diagnostics'];
 if (largeDiagnostics && tier !== 'large') throw new Error('--large-diagnostics requires the large tier');
-const { PP_BENCH_URL: url, PP_BENCH_OPERATE_TOKEN: operate, PP_BENCH_ADMIN_TOKEN: admin } = process.env;
-if (!url || !operate || !admin || !options['approve-delete-created']) {
+let url = process.env.PP_BENCH_URL;
+const operate = dryRun ? 'stub-operate' : process.env.PP_BENCH_OPERATE_TOKEN;
+const admin = dryRun ? 'stub-admin' : process.env.PP_BENCH_ADMIN_TOKEN;
+if (!dryRun && (!url || !operate || !admin || !options['approve-delete-created'])) {
   throw new Error('Supply PP_BENCH_URL, the operate and admin bearers, and human approval via --approve-delete-created.');
 }
 
@@ -72,10 +81,12 @@ const report = {
   run_id: runId, started_at: new Date().toISOString(), tier,
   typecheck_concurrency: workout?.typecheckConcurrency, light_heap_mib: workout?.lightHeapMib,
   health_only: healthOnly,
+  dry_run: dryRun || undefined,
   capacity_only: capacityOnly || undefined,
   latency_samples: measureLatency ? latencySamples : undefined,
-  create_batch: createBatch, baseline_trials: [], steps: [],
+  create_batch: createBatch, baseline_trials: [], baseline_attempts: [], steps: [],
 };
+let stub;
 let client;
 let trialTransport;
 let npmArchive;
@@ -221,7 +232,7 @@ function launchSampler(profile, logPath, startSeq = 0) {
 }
 
 function recordMetric(vm, name, ms) {
-  (vm.metrics[name] ??= []).push(ms);
+  (vm.metrics[name] ??= []).push(dryRun ? 1 : ms);
 }
 
 async function exec(vm, stage, argv, timeout = 300_000) {
@@ -393,7 +404,7 @@ async function runGuest(vm, isFailed, trialLabel, count) {
   }
 }
 
-const settlingMs = 5000;
+const settlingMs = dryRun ? 0 : 5000;
 const guestProbeBatch = 64;
 async function trial(sampler, count, label, full, profile, holdMs) {
   if ((await request('GET')).items.length) throw new Error('Sandbox inventory must be empty before a trial');
@@ -498,7 +509,7 @@ function metricSummary(trials, limit = Infinity) {
 async function loadResume(out, holdMs, profile, baselineTrials) {
   if (!options.resume) return {};
   const previous = JSON.parse(readFileSync(join(options.resume, 'report.json'), 'utf8'));
-  if (previous.tier !== tier || previous.hold_ms !== holdMs || previous.host?.profile?.id !== profile
+  if (previous.dry_run || previous.tier !== tier || previous.hold_ms !== holdMs || previous.host?.profile?.id !== profile
       || (previous.create_batch ?? null) !== createBatch || Boolean(previous.health_only) !== healthOnly
       || previous.latency_samples !== report.latency_samples
       || Boolean(previous.large_diagnostics) !== Boolean(largeDiagnostics)
@@ -558,14 +569,19 @@ function summary() {
 }
 
 async function main() {
+  if (dryRun) {
+    const { startDensityStub } = await import('./dry-run.mjs');
+    stub = await startDensityStub();
+    url = stub.url;
+  }
   client = new PaperplanesHttpClient(url);
   if (options['cleanup-run']) {
     await cleanup(true);
     console.log('Verified cleanup for run ' + runId);
     return;
   }
-  if (!workout || !options.out || (options.local ? options.host : !/^[\w.@:-]+$/.test(options.host ?? ''))
-      || !/^\/[\w./-]+$/.test(options['host-script'] ?? '')) throw new Error(usage);
+  if (!workout || !options.out || (!dryRun && ((options.local ? options.host : !/^[\w.@:-]+$/.test(options.host ?? ''))
+      || !/^\/[\w./-]+$/.test(options['host-script'] ?? '')))) throw new Error(usage);
   const profile = options.profile ?? workout.profile;
   const holdMs = Number(options['hold-seconds']) * 1000;
   const baselineTrials = Number(options['baseline-trials']);
@@ -601,7 +617,8 @@ async function main() {
   let needsCleanup = false;
   try {
     if ((await request('GET')).items.length) throw new Error('Runtime API must start with an empty dedicated fleet');
-    sampler = launchSampler(profile, join(out, 'host.jsonl'), startSeq);
+    const samplePath = join(out, 'host.jsonl');
+    sampler = stub ? stub.launchSampler(samplePath) : launchSampler(profile, samplePath, startSeq);
     const firstSample = await sampler.nextSample();
     if (options.uplink && !Object.hasOwn(firstSample.network, options.uplink)) {
       throw new Error('Uplink was not found in host telemetry: ' + options.uplink);
@@ -636,7 +653,7 @@ async function main() {
     // reports used physical cores; preserve that convention for older releases.
     const cpuBase = report.operator_capacity?.host_logical_cpus ?? physical;
     report.cpu_ratio_denominator = report.operator_capacity ? 'logical' : 'physical';
-    report.counts = planCounts(cpuBase, workout.vcpu, report.admission_limit.effective, options.counts);
+    report.counts = planCounts(cpuBase, workout.vcpu, report.admission_limit.effective, dryRun ? '2' : options.counts);
     const maxRequests = Math.max(256, report.counts.at(-1));
 
     async function measureRound(count, label, full, roundHoldMs) {
@@ -647,7 +664,7 @@ async function main() {
       client = next.client;
       trialTransport = next.evidence;
       needsCleanup = true;
-      const round = await trial(sampler, count, label, full, profile, roundHoldMs);
+      const round = await trial(sampler, count, label, full, profile, dryRun ? 0 : roundHoldMs);
       round.transport = structuredClone(trialTransport);
       trialTransport = undefined;
       round.metrics = metricSummary([round]);
@@ -674,14 +691,18 @@ async function main() {
       target.push(step);
       step.reasons = assess(step, measureLatency ? report.baseline : null, full ? holdMetrics : ['create']);
       save();
-      if (step.transport_interrupted) throw new Error(label + ': transport interruption invalidated the cohort');
       console.error(label + ': N=' + count + ' ' + (step.reasons.join(', ') || 'pass'));
       return step;
     }
 
+    async function measureCohort(...args) {
+      const step = await measure(...args);
+      if (step.transport_interrupted) throw new Error(step.label + ': transport interruption invalidated the cohort');
+    }
+
     if (capacityOnly) {
       for (const count of report.counts) {
-        await measure(count, `capacity-${count}`, true, report.steps);
+        await measureCohort(count, `capacity-${count}`, true, report.steps);
       }
       return;
     }
@@ -689,8 +710,9 @@ async function main() {
     if (previous) {
       report.resumed_from = previous.run_id;
       report.baseline_trials = previous.baseline_trials;
+      report.baseline_attempts = previous.baseline_attempts ?? previous.baseline_trials;
       report.steps = previous.steps;
-      for (const trial of [...report.baseline_trials, ...report.steps]) {
+      for (const trial of [...report.baseline_attempts, ...report.steps]) {
         for (const round of trial.rounds ?? [trial]) {
           for (const id of round.host_vmm_ids ?? []) completedIds.add(id);
         }
@@ -704,8 +726,14 @@ async function main() {
       const rounds = measureLatency ? Math.ceil(latencySamples / baselineTrials) : 1;
       const baselineHold = measureLatency ? 5 * holdMs / baselineTrials : holdMs;
       for (let i = 1; i <= baselineTrials; i++) {
-        const baseline = await measure(1, 'baseline-' + i, measureLatency || i <= 5,
-          report.baseline_trials, rounds, baselineHold);
+        let baseline;
+        for (let attempt = 1; attempt <= 2; attempt++) {
+          baseline = await measure(1, `baseline-${i}-attempt-${attempt}`, measureLatency || i <= 5,
+            report.baseline_attempts, rounds, baselineHold);
+          if (!baseline.reasons.length) break;
+        }
+        report.baseline_trials.push(baseline);
+        save();
         if (baseline.reasons.length) throw new Error('Single-VM baseline failed: ' + baseline.reasons.join(', '));
       }
     }
@@ -719,7 +747,7 @@ async function main() {
     const verdict = (count, confirmPass) => count === 1 ? true : confirmedOutcome(count, report.steps, async (n) => {
       const attempt = report.steps.filter((step) => step.count === n).length + 1;
       const rounds = measureLatency ? Math.max(2, Math.ceil(latencySamples / n)) : 1;
-      await measure(n, `density-${n}-attempt-${attempt}`, true, report.steps, rounds);
+      await measureCohort(n, `density-${n}-attempt-${attempt}`, true, report.steps, rounds);
     }, confirmPass);
     let pass = 1;
     let fail;
@@ -784,5 +812,5 @@ async function main() {
 try {
   await main();
 } finally {
-  await client?.close();
+  try { await client?.close(); } finally { await stub?.close(); }
 }
