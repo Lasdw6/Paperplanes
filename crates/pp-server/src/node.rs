@@ -13,8 +13,8 @@ use pp_api::{BackupError, BackupHealth, NODE_PROTOCOL_VERSION, RecoveryCheck, Wa
 use pp_guest::{Reply as GuestReply, Request as GuestRequest};
 use pp_profile::{Profile, StartMode};
 use pp_vmm::{
-    Capabilities, CreateCheck, CreatePhase, LeaseStatus, MachineConfig, NodeDiagnostics, Snapshot,
-    VmLease, Vmm, VmmError, create_clock_us, record_exec_phase,
+    Capabilities, CreateCheck, CreatePhase, ExecPhase, LeaseStatus, MachineConfig, NodeDiagnostics,
+    Snapshot, VmLease, Vmm, VmmError, create_clock_us, record_exec_phase,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -299,6 +299,7 @@ impl NodeClient {
         timeout: Duration,
     ) -> Result<NodeReply, VmmError> {
         tokio::time::timeout(timeout, async {
+            let connect = exec_id.map(|id| ExecPhase::begin(id, "api", "node_socket_connect"));
             #[cfg(target_os = "linux")]
             if let Some((path, uid)) = &self.guest_socket {
                 let stream = tokio::time::timeout(
@@ -308,6 +309,7 @@ impl NodeClient {
                 .await
                 .map_err(driver_error)?
                 .map_err(driver_error)?;
+                drop(connect);
                 return self.exchange_guest(stream, request, exec_id).await;
             }
             let uri: axum::http::Uri = self.endpoint.parse().map_err(driver_error)?;
@@ -321,6 +323,7 @@ impl NodeClient {
             .await
             .map_err(driver_error)?
             .map_err(driver_error)?;
+            drop(connect);
             self.exchange_guest(stream, request, exec_id).await
         })
         .await
@@ -443,7 +446,9 @@ impl ClaimGuard {
         window_us: u64,
     ) -> Result<Self, VmmError> {
         let now = create_clock_us();
+        let started = Instant::now();
         let mut claims = state.lock().map_err(driver_error)?;
+        CreatePhase::record_debug(id, "node_create_claim_lock_wait", started.elapsed());
         claims.prune(now);
         if expires_at_us <= now
             || expires_at_us > now + window_us
@@ -575,7 +580,10 @@ async fn handle_node(
             queue_deadline_us,
         }) => {
             let reply = async {
+                let exec = matches!(request, GuestRequest::Exec { .. });
+                let lookup = exec.then(|| ExecPhase::begin(id, "node", "guest_limit_lookup"));
                 let guest_limit = state.vmm.guest_concurrency_limit(id)?;
+                drop(lookup);
                 let mut permit = state
                     .guest_workers
                     .acquire_with_limit(
@@ -587,7 +595,6 @@ async fn handle_node(
                     .await?;
                 permit.dispatch()?;
                 let start = Instant::now();
-                let exec = matches!(request, GuestRequest::Exec { .. });
                 let reply = state.vmm.guest_async(id, request, permit.deadline_us).await;
                 if exec {
                     record_exec_phase(id, "exec_node_guest", start.elapsed());
@@ -792,7 +799,9 @@ pub(crate) fn apply(
             if lease_seconds.is_some() && vmm.hosted_lease_status(id)? != LeaseStatus::Missing {
                 return Err(VmmError::AlreadyExists(id));
             }
+            let image = Instant::now();
             let config = machine_config(vmm, &profile)?;
+            CreatePhase::record_debug(id, "node_create_image_config", image.elapsed());
             let started = match profile.start {
                 StartMode::Cold => {
                     vmm.create_checked(id, &config, check)?;

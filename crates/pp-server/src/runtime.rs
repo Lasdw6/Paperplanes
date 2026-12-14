@@ -14,7 +14,7 @@ use pp_store::{
     ExistingReservation, PreparedReservation, Reservation, ReservationWriteResult, Store,
     StoreError,
 };
-use pp_vmm::{CreateCheck, CreatePhase, FakeVmm, Vmm, VmmError, record_exec_phase};
+use pp_vmm::{CreateCheck, CreatePhase, ExecPhase, FakeVmm, Vmm, VmmError, record_exec_phase};
 use std::{
     collections::{HashMap, HashSet},
     num::{NonZeroU32, NonZeroUsize},
@@ -569,7 +569,7 @@ impl Runtime {
             return Ok(());
         }
         let id = sandbox.id;
-        let lock = self.sandbox_lock(id)?;
+        let lock = self.sandbox_lock(id, "reconcile_unpublished")?;
         let Ok(_guard) = lock.try_lock() else {
             return Ok(());
         };
@@ -590,16 +590,24 @@ impl Runtime {
     }
 
     pub(crate) fn publish_sandbox(&self, id: Uuid) -> Result<(), RuntimeError> {
-        let lock = self.sandbox_lock(id)?;
+        let publish = Instant::now();
+        let lock = self.sandbox_lock(id, "publish")?;
+        let started = Instant::now();
         let _guard = lock.lock().map_err(|_| RuntimeError::Poisoned)?;
+        CreatePhase::record_debug(id, "publish_sandbox_lock_wait", started.elapsed());
+        let started = Instant::now();
         let store = self.store()?;
+        CreatePhase::record_debug(id, "publish_store_lock_wait", started.elapsed());
         self.storage.require_available()?;
-        match store.publish_sandbox(id) {
+        let result = match store.publish_sandbox(id) {
             Err(StoreError::SandboxMissing(_)) => Err(RuntimeError::Conflict(
                 "sandbox create expired before publication",
             )),
             result => result.map_err(|error| self.observe_store_error(error.into())),
-        }
+        };
+        drop(store);
+        CreatePhase::record_debug(id, "publish", publish.elapsed());
+        result
     }
 
     fn handle_reconciliation_error(
@@ -619,7 +627,7 @@ impl Runtime {
     }
 
     fn reconcile_orphan(&self, id: Uuid) -> Result<(), RuntimeError> {
-        let lock = self.sandbox_lock(id)?;
+        let lock = self.sandbox_lock(id, "reconcile_orphan")?;
         let Ok(_guard) = lock.try_lock() else {
             return Ok(());
         };
@@ -649,7 +657,7 @@ impl Runtime {
         if sandbox.node_id != self.backend.id() || sandbox.labels.contains_key(PROTECTED_LABEL) {
             return Ok(());
         }
-        let lock = self.sandbox_lock(sandbox.id)?;
+        let lock = self.sandbox_lock(sandbox.id, "reconcile_sandbox")?;
         let Ok(_guard) = lock.try_lock() else {
             return Ok(());
         };
@@ -691,11 +699,17 @@ impl Runtime {
         Ok(())
     }
 
-    fn sandbox_lock(&self, id: Uuid) -> Result<Arc<Mutex<()>>, RuntimeError> {
+    fn sandbox_lock(&self, id: Uuid, caller: &'static str) -> Result<Arc<Mutex<()>>, RuntimeError> {
+        let started = Instant::now();
         let mut locks = self
             .sandbox_locks
             .lock()
             .map_err(|_| RuntimeError::Poisoned)?;
+        tracing::debug!(
+            target: "pp_create", sandbox = %id, phase = "sandbox_lock_map_wait", caller,
+            elapsed_us = started.elapsed().as_micros() as u64,
+            "sandbox create phase"
+        );
         locks.retain(|_, lock| lock.strong_count() != 0);
         if let Some(lock) = locks.get(&id).and_then(Weak::upgrade) {
             return Ok(lock);
@@ -780,7 +794,10 @@ impl Runtime {
 
         if let Some(key) = key {
             let started = Instant::now();
-            let previous = self.read_store()?.idempotent_reservation(&prepared, key)?;
+            let store = self.read_store()?;
+            CreatePhase::record_debug(id, "admit_reader_lock_wait", started.elapsed());
+            let previous = store.idempotent_reservation(&prepared, key)?;
+            drop(store);
             CreatePhase::record(id, "admit_idempotency_read", started.elapsed());
             if let Some(previous) = previous {
                 return create_replay(previous);
@@ -794,8 +811,10 @@ impl Runtime {
 
         // Hold the sandbox lock from reservation through launch so reconciliation
         // cannot cancel a create that is still owned by this request.
-        let lock = self.sandbox_lock(id)?;
+        let lock = self.sandbox_lock(id, "create")?;
+        let started_waiting = Instant::now();
         let _sandbox_lock = lock.lock().map_err(|_| RuntimeError::Poisoned)?;
+        CreatePhase::record_debug(id, "admit_sandbox_lock_wait", started_waiting.elapsed());
         let waiting = Instant::now();
         let committed = self
             .reservation_writer
@@ -948,7 +967,12 @@ impl Runtime {
     }
 
     fn stored_sandbox(&self, id: Uuid) -> Result<Sandbox, RuntimeError> {
-        self.read_store()?
+        let store = self.read_store()?;
+        Self::load_sandbox(&store, id)
+    }
+
+    fn load_sandbox(store: &Store, id: Uuid) -> Result<Sandbox, RuntimeError> {
+        store
             .sandbox(id)?
             .filter(|(_, deleted)| !deleted)
             .map(|(sandbox, _)| sandbox)
@@ -964,7 +988,7 @@ impl Runtime {
 
     pub(crate) fn set_state(&self, id: Uuid, state: SandboxState) -> Result<Sandbox, RuntimeError> {
         self.storage.require_available()?;
-        let lock = self.sandbox_lock(id)?;
+        let lock = self.sandbox_lock(id, "set_state")?;
         let _sandbox_lock = match lock.try_lock() {
             Ok(lock) => lock,
             Err(std::sync::TryLockError::WouldBlock) => {
@@ -1012,7 +1036,7 @@ impl Runtime {
 
     pub(crate) fn delete(&self, id: Uuid) -> Result<(), RuntimeError> {
         self.storage.require_available()?;
-        let lock = self.sandbox_lock(id)?;
+        let lock = self.sandbox_lock(id, "delete")?;
         let _guard = lock.lock().map_err(|_| RuntimeError::Poisoned)?;
         let (sandbox, deleted) = self
             .read_store()?
@@ -1040,15 +1064,21 @@ impl Runtime {
     pub(crate) fn authorize_guest(
         &self,
         id: Uuid,
+        exec: bool,
         admission: Option<Instant>,
     ) -> Result<(), RuntimeError> {
         let lookup = admission.map(|_| Instant::now());
-        let sandbox = if self.has_hosted() {
-            self.read_store()?
-                .standalone_guest_sandbox(id)?
-                .ok_or(RuntimeError::NotFound("sandbox not found"))?
-        } else {
-            self.stored_sandbox(id)?
+        let sandbox = {
+            let waiting = exec.then(|| ExecPhase::begin(id, "api", "reader_lock_wait"));
+            let store = self.read_store()?;
+            drop(waiting);
+            if self.has_hosted() {
+                store
+                    .standalone_guest_sandbox(id)?
+                    .ok_or(RuntimeError::NotFound("sandbox not found"))?
+            } else {
+                Self::load_sandbox(&store, id)?
+            }
         };
         let lookup = lookup.map(|started| started.elapsed());
         ensure_unprotected(&sandbox)?;
@@ -1399,7 +1429,7 @@ mod tests {
             let (finished, result) = std::sync::mpsc::channel();
             let runtime = &runtime;
             scope.spawn(move || {
-                let reply = runtime.authorize_guest(sandbox.id, None);
+                let reply = runtime.authorize_guest(sandbox.id, false, None);
                 let _ = finished.send(reply);
             });
             let reply = result.recv_timeout(Duration::from_secs(2));

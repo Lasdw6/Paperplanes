@@ -188,7 +188,7 @@ impl Runtime {
                 .timeout_seconds
                 .unwrap_or(profile.lease.default_seconds)
         });
-        let lock = self.sandbox_lock(id)?;
+        let lock = self.sandbox_lock(id, "hosted_create")?;
         let _guard = lock.lock().map_err(|_| RuntimeError::Poisoned)?;
         let limits = HostedLimits {
             max_per_node: profile.map_or(0, |profile| profile.admission.max_per_node.get()),
@@ -344,7 +344,7 @@ impl Runtime {
 
     fn expire_hosted_target(&self, target: &wire::Target) -> Result<(), RuntimeError> {
         let id = target.sandbox_id;
-        let lock = self.sandbox_lock(id)?;
+        let lock = self.sandbox_lock(id, "expire_hosted")?;
         let Ok(_guard) = lock.try_lock() else {
             return Ok(());
         };
@@ -407,7 +407,7 @@ impl Runtime {
         }
         let pending = self.read_store()?.pending_hosted_leases()?;
         for id in pending {
-            let lock = self.sandbox_lock(id)?;
+            let lock = self.sandbox_lock(id, "capture_hosted_on_stop")?;
             let Ok(_guard) = lock.try_lock() else {
                 continue;
             };
@@ -496,7 +496,7 @@ impl Runtime {
         let deadline = deadline(&request.budget, now_ms()?);
         request.budget = EMPTY_BUDGET;
         let digest = fingerprint(&request)?;
-        let lock = self.sandbox_lock(id)?;
+        let lock = self.sandbox_lock(id, "hosted_patch")?;
         let _guard = lock.lock().map_err(|_| RuntimeError::Poisoned)?;
         self.storage.require_available()?;
         self.resolve_hosted_lease(id)?;
@@ -601,7 +601,7 @@ impl Runtime {
         let deadline = deadline(&request.budget, now_ms()?);
         request.budget = EMPTY_BUDGET;
         let digest = fingerprint(&request)?;
-        let lock = self.sandbox_lock(id)?;
+        let lock = self.sandbox_lock(id, "hosted_delete")?;
         let _guard = lock.lock().map_err(|_| RuntimeError::Poisoned)?;
         self.storage.require_available()?;
         self.resolve_hosted_lease(id)?;

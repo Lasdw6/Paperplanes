@@ -107,6 +107,7 @@ pub enum ReservationWriteResult {
 
 pub struct CommittedReservations {
     pub results: Vec<Result<ReservationWriteResult, StoreError>>,
+    pub begin_wait: Duration,
     pub commit: Duration,
 }
 
@@ -477,9 +478,11 @@ impl Store {
         &mut self,
         writes: impl IntoIterator<Item = ReservationWrite<'a>>,
     ) -> Result<CommittedReservations, StoreError> {
+        let started = Instant::now();
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let begin_wait = started.elapsed();
         let mut counts = AdmissionCounts::default();
         let now_ms: i64 = tx.query_row(
             "SELECT CAST(unixepoch('subsec') * 1000 AS INTEGER)",
@@ -534,6 +537,7 @@ impl Store {
         tx.commit()?;
         Ok(CommittedReservations {
             results,
+            begin_wait,
             commit: started.elapsed(),
         })
     }

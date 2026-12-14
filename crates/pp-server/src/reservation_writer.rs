@@ -113,6 +113,7 @@ fn run(store: &Mutex<Store>, storage: &StorageHealth, receive: &mpsc::Receiver<Q
             batch.push(next);
         }
 
+        let waiting = Instant::now();
         let committed = store
             .lock()
             .map_err(|_| RuntimeError::Poisoned)
@@ -127,6 +128,8 @@ fn run(store: &Mutex<Store>, storage: &StorageHealth, receive: &mpsc::Receiver<Q
                 tracing::debug!(
                     target: "pp_reservations",
                     writes = batch.len(),
+                    writer_lock_wait_us = started.duration_since(waiting).as_micros() as u64,
+                    sqlite_begin_wait_us = committed.begin_wait.as_micros() as u64,
                     commit_us = committed.commit.as_micros() as u64,
                     transaction_us = started.elapsed().as_micros() as u64,
                     "committed sandbox reservation batch"

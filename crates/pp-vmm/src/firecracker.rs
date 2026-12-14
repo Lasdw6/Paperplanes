@@ -33,7 +33,7 @@ use self::{
     warm::WarmStarts,
 };
 use crate::{
-    BackupDisk, Capabilities, CreateCheck, CreatePhase, DiskLayout, GuestFuture,
+    BackupDisk, Capabilities, CreateCheck, CreatePhase, DiskLayout, ExecPhase, GuestFuture,
     InstanceDiagnostics, LeaseStatus, MachineConfig, NodeDiagnostics, PreparedImage,
     SNAPSHOT_FORMAT_VERSION, Snapshot, SnapshotMetadata, VmLease, Vmm, VmmError,
 };
@@ -531,7 +531,8 @@ impl Firecracker {
         cold_warm_profile: Option<&str>,
         check: CreateCheck<'_>,
     ) -> Result<Arc<Machine>, VmmError> {
-        self.require_resource_admission()?;
+        let check = check.for_sandbox(id);
+        self.require_resource_admission(id)?;
         config.resources.validate_vcpu()?;
         check.check()?;
         let admission = CreatePhase::begin(id, "host_admit");
@@ -1088,14 +1089,25 @@ impl Firecracker {
     }
 
     fn refill_allowed(&self) -> bool {
-        upgrade_handoff::admit_resources(&self.upgrade_state, &self.upgrade_fence, self.boot_id)
-            .is_ok_and(|allowed| allowed)
+        upgrade_handoff::admit_resources(
+            &self.upgrade_state,
+            &self.upgrade_fence,
+            self.boot_id,
+            None,
+        )
+        .is_ok_and(|allowed| allowed)
     }
 
-    fn require_resource_admission(&self) -> Result<(), VmmError> {
-        if upgrade_handoff::admit_resources(&self.upgrade_state, &self.upgrade_fence, self.boot_id)
-            .map_err(driver_error)?
-        {
+    fn require_resource_admission(&self, id: Uuid) -> Result<(), VmmError> {
+        let started = Instant::now();
+        let allowed = upgrade_handoff::admit_resources(
+            &self.upgrade_state,
+            &self.upgrade_fence,
+            self.boot_id,
+            Some(id),
+        );
+        CreatePhase::record_debug(id, "upgrade_admission", started.elapsed());
+        if allowed.map_err(driver_error)? {
             Ok(())
         } else {
             Err(VmmError::Driver("runtime upgrade in progress".into()))
@@ -1115,14 +1127,13 @@ impl Firecracker {
         let idle: Vec<_> = self
             .machines()?
             .iter()
-            .filter_map(|(&id, vm)| {
-                ((vm.warm_profile.is_some() || vm.recovered_internal)
-                    && (vm.internal.load(Ordering::Acquire) || vm.removing.load(Ordering::Acquire)))
-                .then_some(id)
-            })
+            .filter(|&(&id, vm)| vm.needs_warm_shutdown(id))
+            .map(|(&id, vm)| (id, Arc::clone(vm)))
             .collect();
-        for id in idle {
-            if let Err(error) = self.delete(id) {
+        for (id, vm) in idle {
+            let cleanup =
+                vm.remove_if_idle_warm_on_shutdown(id, || self.remove_locked(id, &vm, true));
+            if let Err(error) = cleanup {
                 tracing::warn!(%id, %error, "warm VM cleanup will be retried on restart");
                 if result.is_ok() {
                     result = Err(error);
@@ -1217,7 +1228,7 @@ impl Firecracker {
                 target,
                 ceiling,
                 move || {
-                    upgrade_handoff::admit_resources(&state, &fence, boot_id)
+                    upgrade_handoff::admit_resources(&state, &fence, boot_id, None)
                         .is_ok_and(|allowed| allowed)
                 },
                 host_has_headroom,
@@ -1286,7 +1297,7 @@ impl Vmm for Firecracker {
             let _boot = CreatePhase::begin(id, "firecracker_boot");
             if !machine.awaiting_clone_init() {
                 let limit = self
-                    .launch_disk_rate_limit(&machine.record.config)
+                    .launch_disk_rate_limit(id, &machine.record.config)
                     .map_err(driver_error)?;
                 machine
                     .record_disk_rate_limit(limit)
@@ -1309,7 +1320,7 @@ impl Vmm for Firecracker {
         config: &MachineConfig,
         check: CreateCheck<'_>,
     ) -> Result<(), VmmError> {
-        self.require_resource_admission()?;
+        self.require_resource_admission(id)?;
         config.resources.validate_vcpu()?;
         check_spot_drain()?;
         self.warm.launch(self, id, profile, warmup, config, check)
@@ -1349,7 +1360,8 @@ impl Vmm for Firecracker {
 
     fn restore(&self, id: Uuid, snapshot: &Snapshot) -> Result<(), VmmError> {
         let dir = self.snapshots.join(snapshot.id.to_string());
-        let record = self.verify_snapshot(&dir, snapshot, CreateCheck::default())?;
+        let record =
+            self.verify_snapshot(&dir, snapshot, CreateCheck::default().for_sandbox(id))?;
         self.restore_at(
             id,
             &record.config,
@@ -1406,7 +1418,7 @@ impl Vmm for Firecracker {
         seconds: u32,
         maximum_seconds: u32,
     ) -> Result<u64, VmmError> {
-        self.require_resource_admission()?;
+        self.require_resource_admission(id)?;
         self.persist_initial_lease(id, seconds, maximum_seconds)
     }
 
@@ -1539,14 +1551,17 @@ impl Vmm for Firecracker {
     }
 
     fn guest_concurrency_limit(&self, id: Uuid) -> Result<NonZeroUsize, VmmError> {
+        let _lookup = ExecPhase::begin(id, "vmm", "guest_limit_machine_map_lock_wait");
         Ok(self.machine(id)?.guest_concurrency_limit())
     }
 
     fn guest(&self, id: Uuid, mut request: Request) -> Result<Reply, VmmError> {
-        let machine = self.machine(id)?;
-        check_guest_protocol(machine.record.config.image.agent_protocol, &request)?;
-        let _active = machine.claim_guest()?;
         let exec = matches!(&request, Request::Exec { .. });
+        let lookup = exec.then(|| ExecPhase::begin(id, "vmm", "guest_machine_map_lock_wait"));
+        let machine = self.machine(id)?;
+        drop(lookup);
+        check_guest_protocol(machine.record.config.image.agent_protocol, &request)?;
+        let _active = machine.claim_guest(exec.then_some(id))?;
         let timeout = guest_request_timeout(&mut request);
         let counters = machine.exec_counters(exec);
         let started = Instant::now();
@@ -1556,9 +1571,11 @@ impl Vmm for Firecracker {
 
     fn guest_async(&self, id: Uuid, request: Request, deadline_us: u64) -> GuestFuture<'_> {
         Box::pin(async move {
-            self.machine(id)?
-                .guest_async(id, request, deadline_us)
-                .await
+            let lookup = matches!(&request, Request::Exec { .. })
+                .then(|| ExecPhase::begin(id, "vmm", "guest_machine_map_lock_wait"));
+            let machine = self.machine(id)?;
+            drop(lookup);
+            machine.guest_async(id, request, deadline_us).await
         })
     }
 }
@@ -1579,8 +1596,8 @@ impl Machine {
         deadline_us: u64,
     ) -> Result<Reply, VmmError> {
         check_guest_protocol(self.record.config.image.agent_protocol, &request)?;
-        let _active = self.claim_guest()?;
         let exec = matches!(&request, Request::Exec { .. });
+        let _active = self.claim_guest(exec.then_some(id))?;
         let timeout = guest_request_timeout(&mut request);
         let counters = self.exec_counters(exec);
         let started = Instant::now();
@@ -1637,14 +1654,16 @@ impl Machine {
         guest_concurrency_limit(self.record.config.image.agent_protocol)
     }
 
-    fn claim_guest(&self) -> Result<GuestActivity<'_>, VmmError> {
+    fn claim_guest(&self, exec: Option<Uuid>) -> Result<GuestActivity<'_>, VmmError> {
         let id = self.record.id;
+        let process = exec.map(|id| ExecPhase::begin(id, "vmm", "guest_process_check"));
         if self.lease_expired.load(Ordering::Acquire)
             || self.exited.load(Ordering::Acquire)
             || self.process_exited().map_err(driver_error)?
         {
             return Err(VmmError::NotFound(id));
         }
+        drop(process);
         if self.internal.load(Ordering::Acquire)
             || self.clone_pending.load(Ordering::Acquire)
             || self.removing.load(Ordering::Acquire)
@@ -1872,7 +1891,7 @@ impl Firecracker {
         let dir = directory.join(snapshot.id.to_string());
         fs::create_dir(&dir).map_err(driver_error)?;
         let result = machine
-            .make_snapshot(&dir, &self.verified_bases, check)
+            .make_snapshot(&dir, &self.verified_bases, check.for_sandbox(id))
             .and_then(|()| {
                 check.check().map_err(io::Error::other)?;
                 write_json(
@@ -1948,9 +1967,15 @@ impl Firecracker {
         Ok(credits.grant(requested, exact, Instant::now()))
     }
 
-    fn launch_disk_rate_limit(&self, config: &MachineConfig) -> io::Result<DiskRateLimit> {
+    fn launch_disk_rate_limit(
+        &self,
+        id: Uuid,
+        config: &MachineConfig,
+    ) -> io::Result<DiskRateLimit> {
         let requested = self.limits.disk_budget.requested_credits(&config.resources);
+        let started = Instant::now();
         let granted = self.grant_disk_credits(requested, false)?;
+        CreatePhase::record_debug(id, "launch_credits_lock_and_grant", started.elapsed());
         Ok(self.disk_rate_limit(config, granted))
     }
 }
@@ -1999,6 +2024,24 @@ impl Machine {
             )?;
         }
         self.record_disk_rate_limit(limit)
+    }
+
+    fn needs_warm_shutdown(&self, id: Uuid) -> bool {
+        id == self.record.id
+            && (self.warm_profile.is_some() || self.recovered_internal)
+            && (self.internal.load(Ordering::Acquire) || self.removing.load(Ordering::Acquire))
+    }
+
+    fn remove_if_idle_warm_on_shutdown(
+        &self,
+        id: Uuid,
+        remove: impl FnOnce() -> Result<(), VmmError>,
+    ) -> Result<(), VmmError> {
+        let _lifecycle = self.lifecycle.lock().map_err(lock_error)?;
+        if self.needs_warm_shutdown(id) {
+            remove()?;
+        }
+        Ok(())
     }
 
     fn uid(&self) -> u32 {
