@@ -284,6 +284,9 @@ else if (action === 'fault') {
   const ciIds = fs.existsSync(collateralFile) ? JSON.parse(fs.readFileSync(collateralFile, 'utf8')) : [];
   const { victim, removed } = fixtureDeaths(dispatched, ciIds);
   const evidence = { applied: true, active_from_ms, active_to_ms, dispatch_ms, nearly_full: name === 'near-full-sandboxes',
+    ...(name === 'near-full-sandboxes' ? { reserve_bytes: 1024 * 1024 * 1024, available_bytes: 100, max_available_bytes: 100,
+      near_full_start_sample: 0, top_ups: [], near_full_samples: Array.from({ length: Number(hold) * 4 + 1 }, (_, offset) =>
+        ({ time_ms: active_from_ms + offset * 250, available_bytes: 100 })) } : {}),
     ...(name === 'reboot' ? { reset_scheduled_unix_ms: dispatch_ms + 2000 } : {}),
     ...(['restart-node', 'kill-node'].includes(name) ? { service: 'paperplanes-node', old_pid: 101, node_ready_ms: dispatch_ms + 8000 } : {}),
     ...(['restart-server', 'kill-server'].includes(name) ? { server_ready_ms: dispatch_ms + 200 } : {}),

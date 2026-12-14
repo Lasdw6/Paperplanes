@@ -213,12 +213,16 @@ const upgradeAttempt = schema({
   output: fingerprint, instances: upgradeInstances, guest_boot_ids: map(id, id),
   handoff: schema({ state: oneOf(words('committed rolled_back')), operation_id: id, acknowledged_survivors: array(id) }),
 });
+const storageObservation = schema(fields('time_ms available_bytes'));
+const storageTopUp = schema(fields('before_sample before_bytes allocated_bytes after_bytes'));
 const injection = schema({
   ...fields('active_from_ms active_to_ms restored_unix_ms dispatch_ms reported_ms node_ready_ms reset_scheduled_unix_ms ' +
     'platform_return_unix_ms runtime_guard_released_unix_ms pid old_pid exit_code response_status reported_oom_kills ' +
     'oom_kill_delta host_oom_kill_delta allocated_bytes observed_offset_ms restored_offset_ms polls'),
   ...fields('applied restored nearly_full enospc read_only sqlite_io_error pressure_observed heartbeat_ok ' +
     'control_plane_disconnected control_plane_reconnected notice_observed installed stock_installer rollback_verified', bool),
+  ...fields('available_bytes max_available_bytes reserve_bytes near_full_start_sample'),
+  near_full_samples: array(storageObservation), top_ups: array(storageTopUp),
   ...fields('victim old_boot_id new_boot_id sandbox_id instance_id', id),
   ...fields('before_sha256 after_sha256 candidate_sha256 installer_sha256 checksums_sha256', hash),
   ...fields('before_version after_version candidate_version', version),

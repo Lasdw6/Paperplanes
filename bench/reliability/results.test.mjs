@@ -7,6 +7,32 @@ const recoveryAfter = (events, origin, options) => replayRecovery(events, origin
 const freshContinuity = (events) => replayContinuity(events, 2);
 
 import { rebootInterruption } from './interruptions.mjs';
+import { confirmedNearFull } from './results.mjs';
+
+test('a reclaimed disk requires a new full window covered by injector and host observations', () => {
+  const reserve = 1024 * 1024 * 1024;
+  const target = 64 * 1024 * 1024;
+  const injection = {
+    nearly_full: true, active_from_ms: 1250, active_to_ms: 6250,
+    reserve_bytes: reserve, available_bytes: target, max_available_bytes: target,
+    top_ups: [{ before_sample: 1, before_bytes: 1_191_174_144, allocated_bytes: 1_191_174_144 - target, after_bytes: target }],
+    near_full_start_sample: 2,
+    near_full_samples: [{ time_ms: 1000, available_bytes: target }, { time_ms: 1250, available_bytes: 1_191_174_144 },
+      ...Array.from({ length: 21 }, (_, index) => ({ time_ms: 1250 + index * 250, available_bytes: target }))],
+  };
+  const sample = (unix_ms, available_bytes) => ({ unix_ms, sandbox_fs: { available_bytes } });
+  const host = [sample(1200, reserve), sample(4000, target)];
+  assert.equal(confirmedNearFull(injection, host, 5), true);
+  assert.equal(confirmedNearFull({ ...injection, near_full_start_sample: 1 }, host, 5), false);
+  assert.equal(confirmedNearFull(injection, [...host, sample(5000, reserve)], 5), false);
+  assert.equal(confirmedNearFull(injection, [], 5), false);
+  const gap = structuredClone(injection);
+  gap.near_full_samples.splice(7, 5);
+  assert.equal(confirmedNearFull(gap, host, 5), false);
+  const breach = structuredClone(injection);
+  breach.near_full_samples[6].available_bytes = reserve;
+  assert.equal(confirmedNearFull(breach, host, 5), false);
+});
 
 test('retiring sandboxes stay out of fault injection cohorts', () => {
   const agent = { id: 'agent', role: 'agent', durable: true };

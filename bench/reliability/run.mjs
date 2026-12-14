@@ -14,9 +14,9 @@ import { confirmResourceAudit, observeReconciliation } from './audit.mjs';
 import { platformReturnTimeoutMs, readHostState, rebootInterruption, rebootTiming } from './interruptions.mjs';
 import { verifyPilotArtifact } from './pilot-artifact.mjs';
 import { replaySoak } from './replay.mjs';
-import { defaultCommandGapMs, nodeContinuity, preservesNode, runtimeIdentity, upgradeCommandGaps, upgradeTransitionReplayVersion } from './runtime-evidence.mjs';
+import { defaultCommandGapMs, nodeContinuity, preservesNode, runtimeIdentity, upgradeCommandGaps } from './runtime-evidence.mjs';
 import { releasePredecessor, runtimeVersionPattern, stagedBaselinePattern, verifyRuntimeReleases } from './runtime-releases.mjs';
-import { attemptFault, checkCredits, createOutcome, execOutcome, evidenceFormat, exposure, faultSandboxes, faultScenario, finishSandboxDelete, freshContinuity, killVmmTargets, leftovers, missingInventories, nodeContinuityCheck, nodeRestartFault, observeSandboxSample, offlineSli, preFaultLosses, recoveryAfter, recoveryProbeRole, releaseGate, replacementGeneration, retiringSandbox, scenarios, scoreFault, simultaneousRoleExposure, SoakCounters, storageAdmissions, summarizeProbes, unexpectedNeighborDeaths, unattributedNetwork, untrackedFindings, verifiedExec, verifyGuestLiveness } from './results.mjs';
+import { attemptFault, checkCredits, confirmedNearFull, createOutcome, execOutcome, evidenceFormat, exposure, faultSandboxes, faultScenario, finishSandboxDelete, freshContinuity, killVmmTargets, leftovers, missingInventories, nearFullReplayVersion, nodeContinuityCheck, nodeRestartFault, observeSandboxSample, offlineSli, preFaultLosses, recoveryAfter, recoveryProbeRole, releaseGate, replacementGeneration, retiringSandbox, scenarios, scoreFault, simultaneousRoleExposure, SoakCounters, storageAdmissions, summarizeProbes, unexpectedNeighborDeaths, unattributedNetwork, untrackedFindings, verifiedExec, verifyGuestLiveness } from './results.mjs';
 
 const { values: options } = parseArgs({ options: {
   density: { type: 'string' }, fraction: { type: 'string', default: '0.8' },
@@ -213,6 +213,7 @@ async function snapshot(check = false, timeout) {
   }
   if (activeFault?.elapsed_start_ms !== undefined && requested - started >= activeFault.elapsed_start_ms) {
     activeFault.nodeSamples?.push(result);
+    activeFault.nearFullHostSamples?.push({ unix_ms: result.unix_ms, sandbox_fs: result.sandbox_fs });
     activeFault.generations.push({ requested, sample_id: result.sample_id, unix_ms: result.unix_ms, services: result.services });
     if (activeFault.name === 'sqlite-fsync' && result.state_mount?.writable !== true &&
         !result.services['paperplanes-server']) {
@@ -815,6 +816,7 @@ async function faultRun(scheduled) {
     suspendsSessions: observeGuests,
     ...(preserving && { preserves_node: true }),
     ...(observeGuests && { nodeSamples: [], nodeProbes: [] }),
+    ...(name === 'near-full-sandboxes' && { nearFullHostSamples: [] }),
     lastOldBootUnixMs: lastHostReceived, pendingRetirementAtStart: [...live.values()].filter(retiringSandbox)
       .map((vm) => vm.id),
     checks: [], events: [], generations: [] };
@@ -1056,7 +1058,7 @@ async function faultRun(scheduled) {
       const guestExec = during.find((e) => e.operation === 'exec' && e.outcome === 'ok' && before.has(e.id));
       check('existing guest service or verified state-mount outage', apiOffline || Boolean(guestExec),
         { api_offline: apiOffline, guest_exec: guestExec });
-      check('storage impairment confirmed', name === 'near-full-sandboxes' ? injected.nearly_full === true
+      check('storage impairment confirmed', name === 'near-full-sandboxes' ? confirmedNearFull(injected, fault.nearFullHostSamples, hold)
         : name.startsWith('full-') ? injected.enospc === true
           : name === 'sqlite-read-only' ? injected.read_only === true : injected.sqlite_io_error === true);
     }
@@ -1287,7 +1289,7 @@ async function faultRun(scheduled) {
     fault.end = Date.now();
     fault.elapsed_end_ms = performance.now() - started;
     const { spec: _spec, hook: _hook, events: _events, generations: _generations, suspendsSessions: _suspended,
-      fleet: _fleet, oldBoot: _boot, firstNewBoot: _newBoot,
+      fleet: _fleet, oldBoot: _boot, firstNewBoot: _newBoot, nearFullHostSamples: _nearFullHostSamples,
       lastOldBootUnixMs: _lastOldBoot, ...result } = fault;
     faults.push({ ...result, before: [...before] });
     if (interruption || fault.sli_end_elapsed_ms !== undefined) await refreshCounters();
@@ -1535,7 +1537,7 @@ async function main() {
   const fault_plan = plan.map(({ hook, ...fault }) => ({ ...fault, hook_evidence: hook && hookEvidence(hook) }));
   const cloneEvidence = cloneHook ? hookEvidence([cloneHook]) : undefined;
   const { provenance, revision } = await archiveInputs(options.out, { run_id: runId,
-    evidence_format: evidenceFormat, replay_version: upgradeTransitionReplayVersion,
+    evidence_format: evidenceFormat, replay_version: nearFullReplayVersion,
     options: { ...archivedOptions, seconds, fraction }, density, fault_plan,
     host_helper_sha256: meta.helper_sha256 ?? null, clone_hook_evidence: cloneEvidence, pilot_build: pilotBuild,
     runtime_releases: runtimeReleases });

@@ -368,6 +368,46 @@ def allocate_until_full(fd, path):
             blocks = max(os.statvfs(path).f_bfree, 1)
 
 
+def hold_near_full(fd, path, seconds, leave_bytes, reserve):
+    samples = []
+    top_ups = []
+
+    def observe():
+        stat = os.statvfs(path)
+        available = stat.f_bavail * stat.f_frsize
+        samples.append({"time_ms": unix_ms(), "available_bytes": available})
+        return available
+
+    first = 0
+    maximum = observe()
+    end = time.monotonic() + seconds
+    deadline = end + 30
+    slack = 1024 * 1024
+    while time.monotonic() < min(end, deadline):
+        time.sleep(min(0.25, max(0, min(end, deadline) - time.monotonic())))
+        available = observe()
+        maximum = max(maximum, available)
+        if available > leave_bytes + slack:
+            before_sample = len(samples) - 1
+            amount = available - leave_bytes
+            os.posix_fallocate(fd, os.fstat(fd).st_size, amount)
+            remaining = observe()
+            top_ups.append({"before_sample": before_sample, "before_bytes": available,
+                            "allocated_bytes": amount, "after_bytes": remaining})
+            maximum = max(maximum, remaining)
+            if maximum >= reserve:
+                # Keep the breach in evidence and measure a fresh contiguous hold.
+                first = len(samples) - 1
+                maximum = remaining
+                end = time.monotonic() + seconds
+
+    initial = samples[first]["available_bytes"]
+    return {"active_from_ms": samples[first]["time_ms"], "active_to_ms": samples[-1]["time_ms"],
+            "available_bytes": initial, "max_available_bytes": maximum, "reserve_bytes": reserve,
+            "near_full_samples": samples, "near_full_start_sample": first, "top_ups": top_ups,
+            "nearly_full": time.monotonic() >= end and 0 < initial <= leave_bytes and maximum < reserve}
+
+
 def fill_disk(path, seconds, leave_bytes=0):
     separate_mount(path)
     mount = command("findmnt", "-n", "-o", "SOURCE,FSTYPE", "--mountpoint", str(path))
@@ -384,18 +424,7 @@ def fill_disk(path, seconds, leave_bytes=0):
             if free <= leave_bytes:
                 raise RuntimeError("The sandbox volume was already nearly full")
             os.posix_fallocate(fd, 0, free - leave_bytes)
-            started = unix_ms()
-            initial = os.statvfs(path)
-            available = initial.f_bavail * initial.f_frsize
-            maximum = available
-            end = time.monotonic() + seconds
-            while time.monotonic() < end:
-                time.sleep(min(0.25, max(0, end - time.monotonic())))
-                stat = os.statvfs(path)
-                maximum = max(maximum, stat.f_bavail * stat.f_frsize)
-            return {"active_from_ms": started, "active_to_ms": unix_ms(),
-                    "available_bytes": available, "max_available_bytes": maximum, "reserve_bytes": reserve,
-                    "nearly_full": 0 < available <= leave_bytes and maximum < reserve, "mount": mount}
+            return {**hold_near_full(fd, path, seconds, leave_bytes, reserve), "mount": mount}
         full = allocate_until_full(fd, path)
         started = unix_ms()
         end = time.monotonic() + seconds
