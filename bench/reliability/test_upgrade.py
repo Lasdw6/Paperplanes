@@ -25,7 +25,7 @@ class UpgradeUnderLoadTest(unittest.TestCase):
         with patch.object(Path, "read_text") as read:
             for path in ("Bearer fixture", "/tmp/operate", "/etc/paperplanes-bench/credentials/../operate"):
                 with self.subTest(path=path), self.assertRaisesRegex(ValueError, "protected upgrade credential path"):
-                    hooks.upgrade_guest_boots({"operate_token_file": path}, [])
+                    hooks.upgrade_api({"operate_token_file": path})
             read.assert_not_called()
 
     def test_soak_boot_probe_restores_paused_guest_on_success_and_failure(self):
@@ -52,18 +52,22 @@ class UpgradeUnderLoadTest(unittest.TestCase):
 
                 connection = MagicMock()
                 connection.request.side_effect = reply
-                connection.getresponse.side_effect = map(response, (
-                    {"state": "running"}, {"exit_code": exit_code, "stdout": boot + "\n"}, {"state": "paused"},
-                ))
+                connection.getresponse.side_effect = lambda: response({
+                    "resume": {"state": "running"}, "exec": {"exit_code": exit_code, "stdout": boot + "\n"},
+                    "pause": {"state": "paused"},
+                }[calls[-1]])
                 config = {"operate_token_file": str(token_file)}
                 active = [{"id": sandbox, "state": "paused"}]
                 with (patch.object(hooks, "UPGRADE_CREDENTIAL_DIR", token_file.parent),
+                      patch.object(hooks, "UPGRADE_PROBE_TIMEOUT_MS", 100),
                       patch.object(hooks, "HTTPConnection", return_value=connection) as localhost):
                     if exit_code:
-                        with self.assertRaisesRegex(ValueError, "Could not observe guest boot ID"):
-                            hooks.upgrade_guest_boots(config, active)
+                        with self.assertRaisesRegex(ValueError, "Could not probe the complete upgrade cohort"), \
+                                hooks.watch_upgrade_guests(config, active):
+                            self.fail("The monitor started without a successful probe")
                     else:
-                        self.assertEqual(hooks.upgrade_guest_boots(config, active), {sandbox: boot})
+                        with hooks.watch_upgrade_guests(config, active) as probes:
+                            self.assertEqual(probes.boots, {sandbox: boot})
                     self.assertTrue(all(call.args == ("127.0.0.1", 8080) for call in localhost.call_args_list))
                 self.assertEqual(calls, ["resume", "exec", "pause"])
 
@@ -209,7 +213,7 @@ class UpgradeUnderLoadTest(unittest.TestCase):
         context = {"active_sandboxes": [{"id": "one", "state": "running"}], "storage_dir": "/fixture/vms"}
         original = "00000000-0000-4000-8000-000000000001"
         restarted = "00000000-0000-4000-8000-000000000002"
-        for changed in (None, "rollback", "forward"):
+        for changed in (None, "rollback", "forward", "timeout"):
             with self.subTest(changed=changed):
                 phase = "before"
 
@@ -218,7 +222,7 @@ class UpgradeUnderLoadTest(unittest.TestCase):
                     phase = "rollback" if inject else "forward"
                     output = "Injected live upgrade failure after verified reattachment." if inject else ""
                     return {"started_ms": 10, "finished_ms": 20, "exit_code": 2 if inject else 0,
-                            "timed_out": False, "output": output}
+                            "finished_monotonic_ms": 20, "timed_out": False, "output": output}
 
                 def read(path):
                     if path.name.endswith(".json"):
@@ -231,15 +235,30 @@ class UpgradeUnderLoadTest(unittest.TestCase):
                     return {"paperplanes": "new", "install.sh": "installer", "SHA256SUMS": "sums"}[Path(path).name]
 
                 def boots(*_):
+                    if changed == "timeout" and phase == "rollback":
+                        return {}
                     return {"one": restarted if changed == phase else original}
 
+                observer = MagicMock()
+                observer.boots = {"one": original}
+                observer.wait_after.side_effect = boots
+                observer.evidence.return_value = {"one": []}
                 with patch.object(Path, "read_text", read), patch.object(hooks, "digest", digest), patch.object(
                     hooks, "run",
                 ), patch.object(hooks, "upgrade_instances", return_value=before), patch.object(
                     hooks, "upgrade_attempt", side_effect=attempt,
-                ) as attempts, patch.object(hooks, "upgrade_guest_boots", side_effect=boots):
+                ) as attempts, patch.object(hooks, "watch_upgrade_guests") as watch:
+                    watch.return_value.__enter__.return_value = observer
                     evidence = hooks.upgrade(config, context)
-                self.assertEqual(evidence["rollback_verified"], changed != "rollback")
+                self.assertEqual(evidence["rollback_verified"], changed not in ("rollback", "timeout"))
                 self.assertEqual(evidence["installed"], changed is None)
-                self.assertEqual(attempts.call_count, 1 if changed == "rollback" else 2)
+                self.assertEqual(attempts.call_count, 1 if changed in ("rollback", "timeout") else 2)
                 self.assertEqual(evidence["guest_boot_ids_before"], {"one": original})
+
+    def test_rollback_barrier_counts_only_complete_probes_inside_its_30_second_window(self):
+        probes = hooks.UpgradeProbes(MagicMock(), ["one", "two"])
+        probes.samples["one"] = [{"requested_ms": 30_009, "completed_ms": 30_010, "boot_id": "boot"}]
+        probes.samples["two"] = [{"requested_ms": 9, "completed_ms": 12, "boot_id": "boot"},
+                                 {"requested_ms": 30_009, "completed_ms": 30_011, "boot_id": "boot"}]
+        with patch.object(hooks, "monotonic_ms", return_value=30_011):
+            self.assertEqual(probes.wait_after(10), {"one": "boot"})

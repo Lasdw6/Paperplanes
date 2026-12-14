@@ -10,7 +10,7 @@ import { readVerifiedArchive } from './archive.mjs';
 import { publicationChecks } from './publication.mjs';
 import { replaySoak } from './replay.mjs';
 import { measuredRuntimeAttempt } from './runtime-evidence.mjs';
-import { attemptFault, evidenceFormat, latency as percentiles, recoveryProbeRole, scenarios, verifiedExec } from './results.mjs';
+import { attemptFault, evidenceFormat, latency as percentiles, nodeContinuityCheck, recoveryProbeRole, scenarios, verifiedExec } from './results.mjs';
 
 const { values: options } = parseArgs({ options: {
   version: { type: 'string' }, component: { type: 'string', default: 'runtime' },
@@ -88,6 +88,17 @@ const link = (label, value) => {
   return '[' + text(label) + '](' + url.href + ')';
 };
 const hex = (value, length) => typeof value === 'string' && value.length === length && /^[0-9a-f]+$/.test(value);
+
+function upgradeTiming(fault) {
+  const guests = fault.checks?.find(({ name, passed }) => name === nodeContinuityCheck && passed)?.evidence;
+  return ['rollback', 'forward'].flatMap((phase) => {
+    const attempt = fault.injection?.[phase];
+    if (!Number.isFinite(attempt?.started_monotonic_ms) || !Number.isFinite(attempt.finished_monotonic_ms)) return [];
+    const time = attempt.finished_monotonic_ms - attempt.started_monotonic_ms;
+    const gaps = Array.isArray(guests) ? guests.map((guest) => guest[phase + '_command_gap_ms']) : [];
+    return [[phase, ms(time), gaps.length ? ms(Math.max(...gaps)) : '—']];
+  });
+}
 
 async function* readExecEvents(file) {
   const source = createReadStream(file);
@@ -383,7 +394,10 @@ const fields = {
         ...(splitRebootTiming ? [ms(fault.reboot_timing?.platform_ms), ms(fault.reboot_timing?.end_to_end_ms)] : []),
         text(fault.checks?.filter((check) => !check.passed).map((check) => check.name).join(', ') || null),
         link('Issue', fault.status === 'fail' ? metadata.issues?.[name] : undefined)]);
-    })),
+    })) + (byFault.get('upgrade') ?? []).map((fault) => {
+      const rows = upgradeTiming(fault);
+      return rows.length ? '\n\n' + table(['Upgrade transition', 'Installer wall time', 'Largest guest command gap'], rows) : '';
+    }).join(''),
   disposition: [
     ...(accepted ? [
       '- **SHA-256 of local evidence used for verification**',

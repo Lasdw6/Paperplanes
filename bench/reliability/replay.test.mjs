@@ -9,7 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { archiveEvent, archiveHost, archiveLogs, readVerifiedArchive } from './archive.mjs';
 import { publicationChecks, verifiedLeases } from './publication.mjs';
 import { replaySoak } from './replay.mjs';
-import { nodeContinuity } from './runtime-evidence.mjs';
+import { nodeContinuity, upgradeCommandGaps, upgradeTransitionReplayVersion } from './runtime-evidence.mjs';
 import { faultScenario, nodeContinuityCheck, nodeRestartFault, scenarios } from './results.mjs';
 
 const duration = 25 * 3_600_000;
@@ -420,6 +420,50 @@ test('a 45-second upgrade exec gap fails even with preserved boots and sentinel 
   const fault = replaySoak(copy).faults.find(({ name }) => name === 'upgrade');
   assert.equal(fault.status, 'fail');
   assert.equal(fault.checks.find(({ name }) => name === nodeContinuityCheck)?.passed, false);
+});
+
+test('upgrade replay requires a successful intervening exec on every guest and reports both transitions', async (t) => {
+  const copy = structuredClone(bundle);
+  copy.manifest.replay_version = upgradeTransitionReplayVersion;
+  const { injection } = copy.events.find((row) => row.name === 'upgrade' && row.outcome === 'injection-result');
+  Object.assign(injection.rollback, { started_monotonic_ms: 1000, finished_monotonic_ms: 17_000 });
+  Object.assign(injection.forward, { started_monotonic_ms: 17_500, finished_monotonic_ms: 32_000 });
+  injection.upgrade_probes = Object.fromEntries(Object.entries(injection.guest_boot_ids_before).map(([id, boot_id]) =>
+    [id, [900, 17_100, 32_100].map((requested_ms) => ({ requested_ms, completed_ms: requested_ms + 10, boot_id }))]));
+  const pass = replaySoak(copy);
+  assert.equal(pass.gate.status, 'pass');
+  const [first] = pass.faults.find(({ name }) => name === 'upgrade').checks.find(({ name }) => name === nodeContinuityCheck).evidence;
+  assert.equal(first.rollback_command_gap_ms, 16_210);
+  assert.equal(first.forward_command_gap_ms, 15_010);
+  const pub = publisher(t);
+  const genuine = { ...claims(pass, copy), raw_evidence: await pub.writeBundle(copy) };
+  const { output, status, stderr } = pub.render(genuine, 'upgrade-transitions');
+  assert.equal(status, 0, stderr);
+  assert.match(output, /Release evidence \*\*accepted\*\*/);
+  assert.ok(output.includes('| rollback | 16000.0 ms | 16210.0 ms |'));
+  assert.ok(output.includes('| forward | 14500.0 ms | 15010.0 ms |'));
+  Object.values(injection.upgrade_probes)[0].splice(1, 1);
+  const failed = replaySoak(copy).faults.find(({ name }) => name === 'upgrade');
+  assert.equal(failed.status, 'fail');
+  assert.equal(failed.checks.find(({ name }) => name === nodeContinuityCheck).passed, false);
+});
+
+test('separate upgrade transitions can pass even when the full bookend exceeds 30 seconds', () => {
+  const id = uuid(500);
+  const boot_id = uuid(501);
+  const injection = {
+    rollback: { started_monotonic_ms: 1000, finished_monotonic_ms: 17_000 },
+    forward: { started_monotonic_ms: 17_500, finished_monotonic_ms: 32_000 },
+    guest_boot_ids_before: { [id]: boot_id },
+    upgrade_probes: { [id]: [900, 17_100, 32_100].map((requested_ms) =>
+      ({ requested_ms, completed_ms: requested_ms + 10, boot_id })) },
+  };
+  assert.deepEqual(upgradeCommandGaps(injection, [id], 30_000)?.get(id),
+    { rollback_command_gap_ms: 16_210, forward_command_gap_ms: 15_010 });
+  const [before, after] = [injection.upgrade_probes[id][0], injection.upgrade_probes[id][2]];
+  assert.ok(after.completed_ms - before.requested_ms > 30_000);
+  injection.upgrade_probes[id].splice(1, 1);
+  assert.equal(upgradeCommandGaps(injection, [id], 30_000), undefined);
 });
 
 test('the exec gap includes the earlier request at and beyond the 30-second boundary', () => {
