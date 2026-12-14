@@ -6,8 +6,8 @@ import { rebootInterruption, rebootTiming } from './interruptions.mjs';
 import { defaultCommandGapMs, measuredRuntimeAttempt, nodeContinuity, preservesNode, runtimeIdentity, runtimePhases,
   upgradeCommandGaps, upgradeTransitionReplayVersion } from './runtime-evidence.mjs';
 import { releasePredecessor } from './runtime-releases.mjs';
-import { attemptFault, checkCredits, confirmedNearFull, evidenceFormat, exposure, finishSandboxDelete, leftovers, missingInventories,
-  faultScenario, nearFullReplayVersion, nodeContinuityCheck, nodeRestartFault, observeSandboxSample, offlineSli, preFaultLosses, recoveryAfter, recoveryProbeRole, releaseGate, scenarios, scoreFault,
+import { attemptFault, checkCredits, confirmedHostMemoryPressure, confirmedNearFull, evidenceFormat, exposure, finishSandboxDelete, leftovers, missingInventories,
+  faultScenario, hostMemoryReplayVersion, nearFullReplayVersion, nodeContinuityCheck, nodeRestartFault, observeSandboxSample, offlineSli, preFaultLosses, recoveryAfter, recoveryProbeRole, releaseGate, scenarios, scoreFault,
   simultaneousRoleExposure, SoakCounters, storageAdmissions, unexpectedNeighborDeaths, unattributedNetwork,
   untrackedFindings, verifiedExec, verifySandboxLive } from './results.mjs';
 
@@ -355,7 +355,9 @@ function replayFault(current, context) {
     if (spec.available) check('local data plane available during injected interval', continuity, verified);
   }
   if (name === 'guest-oom') check('guest OOM killed the workload and spared the sandbox', injected, injected.heartbeat_ok === true);
-  if (name === 'host-memory-pressure') check('host memory was pressured without an OOM kill', injected, injected.pressure_observed === true);
+  if (name === 'host-memory-pressure') check('host memory was pressured without an OOM kill', injected,
+    replayVersion >= hostMemoryReplayVersion ? confirmedHostMemoryPressure(injected, samples, current.hold)
+      : injected.pressure_observed === true);
   if (name === 'clock-skew') check('host skew was observed and the clock restored', injected, validTime(Math.abs(injected.observed_offset_ms)));
   if (name === 'spot-notice') check('consumer observed the interruption notice', undefined, injected.notice_observed === true);
   if (name === 'upgrade') {
@@ -387,7 +389,7 @@ function replayPilotBuild(manifest, start, finish) {
 }
 
 export function replaySoak({ manifest, events, host }) {
-  if (![1, upgradeTransitionReplayVersion, nearFullReplayVersion].includes(manifest.replay_version) ||
+  if (![1, upgradeTransitionReplayVersion, nearFullReplayVersion, hostMemoryReplayVersion].includes(manifest.replay_version) ||
       manifest.evidence_format !== evidenceFormat || !events.length || !host.length) return {};
   const duration = manifest.options?.seconds * 1000;
   if (!validTime(duration)) return {};

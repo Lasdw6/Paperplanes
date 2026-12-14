@@ -466,29 +466,71 @@ def host_memory_pressure(seconds):
     before = available()
     if target < 1536 * mib or before < target + 512 * mib or before > 64 * 1024 * mib:
         raise RuntimeError("Host cannot be pressured inside the benchmark memory bounds")
+    maximum_chunks = (values("/proc/meminfo", {"MemTotal"})["MemTotal"] * 1024 - target) // chunk
     oom_before = oom()
     allocations = []
+    samples = []
+    adjustments = []
+    slack = 64 * mib
+    safety_floor = 768 * mib
+
+    def tune(current):
+        initial = len(allocations)
+        if current > target + slack:
+            while current > target and len(allocations) < maximum_chunks:
+                pages = mmap.mmap(-1, chunk)
+                allocations.append(pages)
+                pages[::4096] = b"\x01" * (chunk // 4096)
+                current = available()
+        elif current < target - slack:
+            while allocations and current < target:
+                allocations.pop().close()
+                current = available()
+        return (len(allocations) - initial) * chunk
+
+    def observe():
+        current = available()
+        samples.append({"time_ms": unix_ms(), "available_bytes": current, "oom_kills": oom()})
+        return current
+
     try:
-        while available() > target and len(allocations) * chunk < before - target + 128 * mib:
-            pages = mmap.mmap(-1, chunk)
-            allocations.append(pages)
-            pages[::4096] = b"\x01" * (chunk // 4096)
-        started = unix_ms()
-        highest_available = 0
-        lowest_available = before
+        initial_allocated = tune(before)
+        first = 0
+        highest_available = observe()
+        safety_breached = highest_available < safety_floor
         end = time.monotonic() + seconds
+        deadline = end + 30
         memory_psi_before = pressure("/proc/pressure/memory")
-        while time.monotonic() < end:
-            current = available()
-            if current < 768 * mib:
-                raise RuntimeError("Host memory crossed the benchmark safety floor")
-            highest_available = max(highest_available, current)
-            lowest_available = min(lowest_available, current)
-            time.sleep(0.25)
-        return {"active_from_ms": started, "active_to_ms": unix_ms(), "allocated_bytes": len(allocations) * chunk,
-                "before_available_bytes": before, "min_available_bytes": lowest_available,
+        while not safety_breached and samples[-1]["oom_kills"] == oom_before and time.monotonic() < min(end, deadline):
+            time.sleep(min(0.25, max(0, min(end, deadline) - time.monotonic())))
+            current = observe()
+            before_sample = len(samples) - 1
+            safety_breached = current < safety_floor
+            if safety_breached or samples[-1]["oom_kills"] != oom_before:
+                break
+            change = tune(current)
+            remaining = current
+            if change:
+                remaining = observe()
+                safety_breached |= remaining < safety_floor
+                adjustments.append({"before_sample": before_sample, "action": "top-up" if change > 0 else "release",
+                                    "bytes": abs(change), "before_bytes": current, "after_bytes": remaining})
+            if highest_available >= reserve or current >= reserve:
+                first = len(samples) - 1
+                highest_available = remaining
+                end = time.monotonic() + seconds
+            else:
+                highest_available = max(highest_available, current, remaining)
+        oom_delta = oom() - oom_before
+        return {"active_from_ms": samples[first]["time_ms"], "active_to_ms": samples[-1]["time_ms"],
+                "allocated_bytes": len(allocations) * chunk, "initial_allocated_bytes": initial_allocated,
+                "target_bytes": target,
+                "before_available_bytes": before, "min_available_bytes": min(row["available_bytes"] for row in samples),
                 "max_available_bytes": highest_available, "reserve_bytes": reserve,
-                "pressure_observed": 0 < highest_available < reserve, "host_oom_kill_delta": oom() - oom_before,
+                "pressure_observed": not safety_breached and oom_delta == 0 and time.monotonic() >= end and
+                0 < highest_available < reserve,
+                "host_oom_kill_delta": oom_delta, "memory_oom_kills_before": oom_before,
+                "memory_samples": samples, "memory_start_sample": first, "memory_adjustments": adjustments,
                 "memory_psi_before": memory_psi_before, "memory_psi_after": pressure("/proc/pressure/memory")}
     finally:
         for pages in allocations:

@@ -10,7 +10,7 @@ import { archiveEvent, archiveHost, archiveLogs, readVerifiedArchive } from './a
 import { publicationChecks, verifiedLeases } from './publication.mjs';
 import { replaySoak } from './replay.mjs';
 import { nodeContinuity, upgradeCommandGaps, upgradeTransitionReplayVersion } from './runtime-evidence.mjs';
-import { faultScenario, nodeContinuityCheck, nodeRestartFault, scenarios } from './results.mjs';
+import { faultScenario, hostMemoryReplayVersion, nearFullReplayVersion, nodeContinuityCheck, nodeRestartFault, scenarios } from './results.mjs';
 
 const duration = 25 * 3_600_000;
 const epoch = 1_760_000_000_000;
@@ -195,6 +195,7 @@ function fixture({ upgrading = true, reattaching = upgrading, compatiblePredeces
       for (const vm of active.filter((vm) => vm.role === 'agent')) exec(vm, t + 2500);
       if (spec.available) probe(t + 3000);
     }
+    if (name === 'host-memory-pressure') snapshot(t + 2500, index);
     if (spec.storage || name === 'spot-notice') {
       const disk = name === 'near-full-sandboxes' || name === 'full-sandboxes';
       const spot = name === 'spot-notice';
@@ -305,6 +306,36 @@ test('a complete release bundle replays all fault outcomes and the steady gate',
   assert.equal(positive.runtime.baseline.version, 'v1.2.2');
   assert.equal(positive.runtime.tested.version, runtime.version);
   assert.equal(positive.runtime.tested.binary_sha256, runtime.binary_sha256);
+});
+
+test('memory pressure requires the independent window in v4 and preserves v3 replay', () => {
+  const value = structuredClone(bundle);
+  const memoryResult = () => replaySoak(value).faults.find((row) => row.name === 'host-memory-pressure');
+  const memoryCheck = () => memoryResult().checks.find((row) => row.name === 'host memory was pressured without an OOM kill');
+  value.manifest.replay_version = nearFullReplayVersion;
+  assert.equal(memoryResult().status, 'pass');
+  value.manifest.replay_version = hostMemoryReplayVersion;
+  assert.equal(memoryCheck().passed, false);
+
+  const row = value.events.find((event) => event.name === 'host-memory-pressure' && event.outcome === 'injection-result');
+  const mib = 1024 * 1024;
+  const target = 1920 * mib;
+  const start = row.injection.active_from_ms;
+  const hold = value.manifest.fault_plan.find((step) => step.name === row.name).hold;
+  Object.assign(row.injection, {
+    active_to_ms: start + hold * 1000, reserve_bytes: 2048 * mib, target_bytes: target,
+    memory_start_sample: 0, memory_oom_kills_before: 2, memory_adjustments: [],
+    memory_samples: Array.from({ length: hold * 4 + 1 }, (_, i) =>
+      ({ time_ms: start + i * 250, available_bytes: target, oom_kills: 2 })),
+  });
+  row.injection = archiveEvent(row).injection;
+  const hostSample = value.host.find((sample) => sample.unix_ms >= start && sample.unix_ms <= row.injection.active_to_ms);
+  assert.ok(hostSample);
+  hostSample.memory_kib = { MemAvailable: target / 1024 };
+  hostSample.oom_kills = { oom_kill: 2 };
+  assert.equal(memoryCheck().passed, true);
+  hostSample.oom_kills.oom_kill++;
+  assert.equal(memoryCheck().passed, false);
 });
 
 test('publication replays qualified density and soak network evidence', () => {
