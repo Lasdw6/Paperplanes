@@ -1,4 +1,4 @@
-use pp_vmm::{VmmError, create_clock_us};
+use pp_vmm::{ExecPhase, VmmError, create_clock_us};
 use std::{
     collections::{HashMap, hash_map::Entry},
     num::NonZeroUsize,
@@ -162,13 +162,16 @@ impl GuestSlots {
     fn claim(
         self: &Arc<Self>,
         id: Uuid,
+        class: GuestClass,
         active_limit: usize,
         pending_limit: usize,
     ) -> Result<GuestClaim, VmmError> {
+        let waiting = self.exec_phase(id, class, "guest_claims_lock_wait");
         let mut claims = self
             .claims
             .lock()
             .map_err(|_| VmmError::Driver("guest slot lock was poisoned".into()))?;
+        drop(waiting);
         // The first claim fixes capacity until this sandbox's queue drains.
         let queue = claims.entry(id).or_insert_with(|| SandboxQueue {
             requests: 0,
@@ -205,6 +208,10 @@ impl GuestSlots {
         .await
     }
 
+    fn exec_phase(&self, id: Uuid, class: GuestClass, phase: &'static str) -> Option<ExecPhase> {
+        (!matches!(class, GuestClass::File)).then(|| ExecPhase::begin(id, self.layer, phase))
+    }
+
     fn lane(&self, class: GuestClass) -> &Lane {
         match class {
             GuestClass::Exec => &self.exec,
@@ -228,22 +235,32 @@ impl GuestSlots {
                 .try_acquire()
                 .map_err(|_| VmmError::GuestQueueFull)?;
             tokio::time::timeout(self.wait, async {
+                let waiting = self.exec_phase(id, class, "metadata_admission_wait");
                 let _admission = self
                     .admission
                     .acquire()
                     .await
                     .map_err(|_| VmmError::GuestQueueFull)?;
+                drop(waiting);
+                let authorization = self.exec_phase(id, class, "initial_authorization");
                 authorize.await?;
-                let full = self
-                    .claims
-                    .lock()
-                    .map_err(|_| VmmError::Driver("guest slot lock was poisoned".into()))?
-                    .get(&id)
-                    .is_some_and(|queue| queue.requests >= queue.request_limit);
+                drop(authorization);
+                let full = {
+                    let waiting = self.exec_phase(id, class, "metadata_claims_lock_wait");
+                    let claims = self
+                        .claims
+                        .lock()
+                        .map_err(|_| VmmError::Driver("guest slot lock was poisoned".into()))?;
+                    drop(waiting);
+                    claims
+                        .get(&id)
+                        .is_some_and(|queue| queue.requests >= queue.request_limit)
+                };
                 if full {
                     self.record(self.lane(class), started, Some("sandbox_busy"));
                     return Err(VmmError::GuestBusy.into());
                 }
+                let _lookup = self.exec_phase(id, class, "guest_limit_rpc");
                 lookup.await.map_err(E::from)
             })
             .await
@@ -288,7 +305,7 @@ impl GuestSlots {
         let started = Instant::now();
         let lane = self.lane(class);
         let claim = self
-            .claim(id, active_limit, pending_limit)
+            .claim(id, class, active_limit, pending_limit)
             .inspect_err(|_| {
                 self.record(lane, started, Some("sandbox_busy"));
             })?;
@@ -313,11 +330,14 @@ impl GuestSlots {
             let file = if matches!(class, GuestClass::File) {
                 Some(Arc::clone(&claim.file_order).write_owned().await)
             } else {
+                let _waiting = self.exec_phase(id, class, "guest_file_order_wait");
                 drop(claim.file_order.read().await);
                 None
             };
             let (sandbox, active) = loop {
+                let waiting = self.exec_phase(id, class, "guest_sandbox_slot_wait");
                 let sandbox = Arc::clone(&claim.slots).acquire_owned().await?;
+                drop(waiting);
                 if let Ok(active) = Arc::clone(&lane.active).try_acquire_owned() {
                     break (sandbox, active);
                 }
@@ -325,12 +345,15 @@ impl GuestSlots {
                 // while waiting for the other. The semaphores wake their
                 // respective waiters in FIFO order.
                 drop(sandbox);
+                let waiting = self.exec_phase(id, class, "guest_lane_wait");
                 let active = Arc::clone(&lane.active).acquire_owned().await?;
+                drop(waiting);
                 if let Ok(sandbox) = Arc::clone(&claim.slots).try_acquire_owned() {
                     break (sandbox, active);
                 }
                 drop(active);
             };
+            let _waiting = self.exec_phase(id, class, "guest_dispatch_admission_wait");
             let admission = Arc::clone(&self.admission).acquire_owned().await?;
             Ok::<_, tokio::sync::AcquireError>((file, sandbox, active, admission))
         })

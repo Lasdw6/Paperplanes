@@ -30,14 +30,21 @@ fn lock_handoff(state_dir: &Path) -> io::Result<File> {
 
 /// Retire the handoff before any ordinary operation can allocate resources
 /// beyond its cohort. The completed file remains available as upgrade evidence.
-pub(super) fn admit_resources(state_dir: &Path, fence: &Path, boot_id: Uuid) -> io::Result<bool> {
+pub(super) fn admit_resources(
+    state_dir: &Path,
+    fence: &Path,
+    boot_id: Uuid,
+    sandbox: Option<Uuid>,
+) -> io::Result<bool> {
     if !refill_allowed(fence) {
         return Ok(false);
     }
     if !state_dir.join(HANDOFF_FILE).try_exists()? {
         return Ok(true);
     }
+    let started = std::time::Instant::now();
     let _lock = lock_handoff(state_dir)?;
+    crate::CreatePhase::record_debug(sandbox, "upgrade_handoff_lock_wait", started.elapsed());
     if !refill_allowed(fence) {
         return Ok(false);
     }
@@ -302,10 +309,10 @@ mod tests {
             let op = Uuid::new_v4();
             write_fixture(state.path(), boot, op, phase, Uuid::new_v4());
             fs::write(&fence, "").unwrap();
-            assert!(!admit_resources(state.path(), &fence, boot).unwrap());
+            assert!(!admit_resources(state.path(), &fence, boot, None).unwrap());
             assert!(state.path().join(HANDOFF_FILE).exists());
             fs::remove_file(&fence).unwrap();
-            assert!(admit_resources(state.path(), &fence, boot).unwrap());
+            assert!(admit_resources(state.path(), &fence, boot, None).unwrap());
             assert!(
                 UpgradeHandoff::startup_inventory(state.path(), boot, false)
                     .unwrap()
@@ -317,7 +324,7 @@ mod tests {
             assert_eq!(archived.operation_id, op);
             // A node restart after the new admission uses ordinary recovery,
             // with no stale terminal cohort narrowing its inventory.
-            assert!(admit_resources(state.path(), &fence, boot).unwrap());
+            assert!(admit_resources(state.path(), &fence, boot, None).unwrap());
         }
     }
 

@@ -97,7 +97,13 @@ impl LaunchAssets {
     }
 
     pub(super) fn asset(&self, source: &Path, check: CreateCheck<'_>) -> io::Result<File> {
+        let started = std::time::Instant::now();
         let mut entries = lock_for_create(&self.entries, check)?;
+        crate::CreatePhase::record_debug(
+            check.sandbox,
+            "launch_asset_lock_wait",
+            started.elapsed(),
+        );
         let source_file = OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NONBLOCK)

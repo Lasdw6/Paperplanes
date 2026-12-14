@@ -87,7 +87,7 @@ impl Runtime {
         account: Option<String>,
     ) -> Result<StateSnapshot, RuntimeError> {
         self.storage.require_available()?;
-        let lock = self.sandbox_lock(id)?;
+        let lock = self.sandbox_lock(id, "capture_backup")?;
         let _guard = lock
             .try_lock()
             .map_err(|_| RuntimeError::Backup(BackupError::Busy))?;

@@ -158,7 +158,13 @@ impl VerifiedBases {
 
     fn verify_open(&self, file: File, digest: &str, check: CreateCheck<'_>) -> io::Result<File> {
         let stamp = BaseStamp::from(file.metadata()?);
+        let started = Instant::now();
         let mut bases = lock_for_create(&self.0, check)?;
+        crate::CreatePhase::record_debug(
+            check.sandbox,
+            "verified_rootfs_lock_wait",
+            started.elapsed(),
+        );
         if let Some(base) = bases.get(digest) {
             if base.stamp != stamp {
                 return Err(io::Error::other(
