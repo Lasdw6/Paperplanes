@@ -1,6 +1,7 @@
 import { hostInterruptionFor } from './interruptions.mjs';
 
 export const recoveryProbeRole = 'recovery-probe';
+export const nearFullReplayVersion = 3;
 
 export const scenarios = {
   'kill-node': { max_ms: 90_000, losesFleet: true, service: 'paperplanes-node' },
@@ -164,6 +165,30 @@ export function attemptFault(event, windows) {
   return windows.find((fault) =>
     end >= fault.elapsed_start_ms &&
     event.elapsed_ms < (fault.sli_end_elapsed_ms ?? fault.elapsed_end_ms ?? Infinity))?.index;
+}
+
+export function confirmedNearFull(injection, host, holdSeconds) {
+  const { nearly_full, active_from_ms: from, active_to_ms: to, available_bytes, max_available_bytes,
+    reserve_bytes, near_full_samples: samples, near_full_start_sample: first, top_ups: topUps } = injection;
+  const target = 64 * 1024 * 1024;
+  if (nearly_full !== true || !Array.isArray(samples) || !Number.isSafeInteger(first) || first < 0 || first >= samples.length ||
+      !Array.isArray(topUps) || !Number.isSafeInteger(reserve_bytes) || !Number.isSafeInteger(holdSeconds) ||
+      to - from < holdSeconds * 1000) return false;
+  if ((first > 0 && !topUps.some((row) => row?.before_sample + 1 === first)) ||
+      !topUps.every((row) => Number.isSafeInteger(row?.before_sample) && row.before_sample >= 0 &&
+        samples[row.before_sample]?.available_bytes === row.before_bytes &&
+        samples[row.before_sample + 1]?.available_bytes === row.after_bytes &&
+        row.allocated_bytes === row.before_bytes - target && row.allocated_bytes > 0)) return false;
+  const window = samples.slice(first);
+  const initial = window[0];
+  const belowReserve = (bytes) => Number.isSafeInteger(bytes) && bytes >= 0 && bytes < reserve_bytes;
+  if (initial?.time_ms !== from || window.at(-1)?.time_ms !== to || initial.available_bytes !== available_bytes ||
+      !(available_bytes > 0 && available_bytes <= target)) return false;
+  if (!window.every((sample, i) => Number.isSafeInteger(sample?.time_ms) && belowReserve(sample.available_bytes) &&
+      (!i || (sample.time_ms >= window[i - 1].time_ms && sample.time_ms - window[i - 1].time_ms <= 1_000))) ||
+      Math.max(...window.map((sample) => sample.available_bytes)) !== max_available_bytes) return false;
+  const observations = host.filter((row) => row.unix_ms >= from && row.unix_ms <= to);
+  return observations.length > 0 && observations.every((row) => belowReserve(row.sandbox_fs?.available_bytes));
 }
 
 export function exposure(from, to, windows) {
