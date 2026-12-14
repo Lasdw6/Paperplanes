@@ -16,11 +16,18 @@ any scheduled live upgrade using its rollback and VM continuity evidence.
 ## Reboot preflight
 
 Before installing on a new EC2 bare-metal fixture, record its AMI, kernel,
-kernel command line, and boot ID. Reboot from the external runner with
-`aws ec2 reboot-instances`. Allow at least 30 minutes for SSH to return with
-a different `/proc/sys/kernel/random/boot_id`. Record elapsed time and poll
-the system, instance, and attached EBS status checks. AWS documents that the
-[system check can fail temporarily during a bare-metal restart](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/monitoring-system-instance-status-check.html#system-status-checks).
+kernel command line, and boot ID. Connect to the fixture over SSH, wait for
+cloud-init to finish, and reboot from the guest after flushing pending writes.
+
+~~~sh
+sudo cloud-init status --wait && sudo sync && sudo systemctl reboot
+~~~
+
+Wait for cloud-init and `sync` to succeed before issuing the reboot. Use the
+same sequence for the installed preflight. Allow at least 30 minutes for SSH
+to return with a different `/proc/sys/kernel/random/boot_id`. Record elapsed
+time and poll the system, instance, and attached EBS status checks. AWS
+documents that the [system check can fail temporarily during a bare-metal restart](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/monitoring-system-instance-status-check.html#system-status-checks).
 Keep the observation window open even if the system check reports impairment.
 If a new boot ID never appears, record the last checks and console output
 and investigate before starting density calibration.
