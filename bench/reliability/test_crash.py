@@ -22,6 +22,50 @@ host = load("host")
 hooks = load("hooks")
 
 
+class NearFullDiskTest(unittest.TestCase):
+    def test_refills_after_the_ci_guest_releases_its_disk_and_runs_a_new_full_hold(self):
+        mib = 1024 * 1024
+        block = 4096
+        elapsed = 0
+        allocated = 0
+        topups = []
+
+        def sleep(seconds):
+            nonlocal elapsed
+            elapsed += seconds
+
+        def free_space(_path):
+            restored = 1_124_069_376 if elapsed >= 1.25 else 0
+            return SimpleNamespace(f_frsize=block, f_bavail=(16_384 * mib + restored - allocated) // block)
+
+        def allocate(_fd, offset, length):
+            nonlocal allocated
+            self.assertEqual(offset, allocated)
+            allocated += length
+            topups.append(length)
+
+        with tempfile.TemporaryDirectory() as folder:
+            storage = Path(folder)
+            with (patch.object(host, 'separate_mount'), patch.object(host, 'command', return_value='/dev/test xfs'),
+                  patch.object(host, 'config_for', return_value={'flags': {'--disk-reserve-mib': '1024'}}),
+                  patch.object(host.os, 'statvfs', side_effect=free_space),
+                  patch.object(host.os, 'fstat', side_effect=lambda _fd: SimpleNamespace(st_size=allocated)),
+                  patch.object(host.os, 'posix_fallocate', side_effect=allocate),
+                  patch.object(host.time, 'monotonic', side_effect=lambda: elapsed),
+                  patch.object(host.time, 'sleep', side_effect=sleep),
+                  patch.object(host, 'unix_ms', side_effect=lambda: round(elapsed * 1000))):
+                evidence = host.fill_disk(storage, 5, leave_bytes=64 * mib)
+            self.assertFalse((storage / '.pp-reliability-fill').exists())
+
+        self.assertTrue(evidence['nearly_full'])
+        self.assertEqual(topups[1:], [1_124_069_376])
+        self.assertEqual(evidence['active_from_ms'], 1250)
+        self.assertEqual(evidence['active_to_ms'], 6250)
+        self.assertEqual(evidence['max_available_bytes'], 64 * mib)
+        self.assertEqual(evidence['top_ups'][0]['before_bytes'], 1_191_178_240)
+        self.assertEqual(evidence['top_ups'][0]['after_bytes'], 64 * mib)
+
+
 class RuntimeIdentityTest(unittest.TestCase):
     def test_compatibility_command_cannot_supply_measured_identity_fields(self):
         with tempfile.NamedTemporaryFile() as executable:

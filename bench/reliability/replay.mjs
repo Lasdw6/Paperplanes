@@ -6,8 +6,8 @@ import { rebootInterruption, rebootTiming } from './interruptions.mjs';
 import { defaultCommandGapMs, measuredRuntimeAttempt, nodeContinuity, preservesNode, runtimeIdentity, runtimePhases,
   upgradeCommandGaps, upgradeTransitionReplayVersion } from './runtime-evidence.mjs';
 import { releasePredecessor } from './runtime-releases.mjs';
-import { attemptFault, checkCredits, evidenceFormat, exposure, finishSandboxDelete, leftovers, missingInventories,
-  faultScenario, nodeContinuityCheck, nodeRestartFault, observeSandboxSample, offlineSli, preFaultLosses, recoveryAfter, recoveryProbeRole, releaseGate, scenarios, scoreFault,
+import { attemptFault, checkCredits, confirmedNearFull, evidenceFormat, exposure, finishSandboxDelete, leftovers, missingInventories,
+  faultScenario, nearFullReplayVersion, nodeContinuityCheck, nodeRestartFault, observeSandboxSample, offlineSli, preFaultLosses, recoveryAfter, recoveryProbeRole, releaseGate, scenarios, scoreFault,
   simultaneousRoleExposure, SoakCounters, storageAdmissions, unexpectedNeighborDeaths, unattributedNetwork,
   untrackedFindings, verifiedExec, verifySandboxLive } from './results.mjs';
 
@@ -295,7 +295,7 @@ function replayFault(current, context) {
     row.observed_elapsed_ms >= elapsed_start_ms && row.observed_elapsed_ms < elapsed_end_ms)]);
   if (preserving || name === 'upgrade') {
     const ready = preserving ? fault.generation.observed_elapsed_ms : only(rows, (row) => row.outcome === 'runtime-build')?.observed_elapsed_ms;
-    const useTransitions = name === 'upgrade' && replayVersion === upgradeTransitionReplayVersion;
+    const useTransitions = name === 'upgrade' && replayVersion >= upgradeTransitionReplayVersion;
     const upgradeGaps = useTransitions ? upgradeCommandGaps(injected, [...committed], commandGapMs) : undefined;
     const evidence = (!useTransitions || upgradeGaps) && Number.isFinite(ready) && ready >= elapsed_start_ms && nodeContinuity({ fleet: [...committed], before,
       after: first, samples, probes: rows, dispatch: elapsed_start_ms, ready, end: elapsed_end_ms, limit: commandGapMs,
@@ -339,7 +339,8 @@ function replayFault(current, context) {
   if (spec.storage) {
     const flag = name.startsWith('full-') ? 'enospc' : name === 'near-full-sandboxes' ? 'nearly_full' :
       name === 'sqlite-fsync' ? 'sqlite_io_error' : 'read_only';
-    check('storage impairment confirmed', undefined, injected[flag] === true);
+    check('storage impairment confirmed', undefined, name === 'near-full-sandboxes' && replayVersion >= nearFullReplayVersion
+      ? confirmedNearFull(injected, samples, current.hold) : injected[flag] === true);
   }
   if (spec.held || spec.pilot || spec.available) {
     const continuity = offlineSli(during, new Set(agents), evidenceFormat);
@@ -386,7 +387,7 @@ function replayPilotBuild(manifest, start, finish) {
 }
 
 export function replaySoak({ manifest, events, host }) {
-  if (![1, upgradeTransitionReplayVersion].includes(manifest.replay_version) ||
+  if (![1, upgradeTransitionReplayVersion, nearFullReplayVersion].includes(manifest.replay_version) ||
       manifest.evidence_format !== evidenceFormat || !events.length || !host.length) return {};
   const duration = manifest.options?.seconds * 1000;
   if (!validTime(duration)) return {};
