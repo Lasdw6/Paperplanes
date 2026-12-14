@@ -2,6 +2,7 @@ import { hostInterruptionFor } from './interruptions.mjs';
 
 export const recoveryProbeRole = 'recovery-probe';
 export const nearFullReplayVersion = 3;
+export const hostMemoryReplayVersion = 4;
 
 export const scenarios = {
   'kill-node': { max_ms: 90_000, losesFleet: true, service: 'paperplanes-node' },
@@ -189,6 +190,41 @@ export function confirmedNearFull(injection, host, holdSeconds) {
       Math.max(...window.map((sample) => sample.available_bytes)) !== max_available_bytes) return false;
   const observations = host.filter((row) => row.unix_ms >= from && row.unix_ms <= to);
   return observations.length > 0 && observations.every((row) => belowReserve(row.sandbox_fs?.available_bytes));
+}
+
+export function confirmedHostMemoryPressure(injection, host, holdSeconds) {
+  const { pressure_observed, active_from_ms: from, active_to_ms: to, reserve_bytes: reserve, target_bytes: target,
+    host_oom_kill_delta: oomDelta, memory_oom_kills_before: oomBefore, memory_samples: samples,
+    memory_start_sample: first, memory_adjustments: adjustments } = injection;
+  const mib = 1024 * 1024;
+  const slack = 64 * mib;
+  const safe = (bytes) => Number.isSafeInteger(bytes) && bytes >= 768 * mib;
+  const qualifies = (bytes) => safe(bytes) && bytes < reserve;
+  if (pressure_observed !== true || oomDelta !== 0 || !Number.isSafeInteger(oomBefore) || oomBefore < 0 ||
+      !Number.isSafeInteger(reserve) || target !== Math.min(4096 * mib, reserve - 128 * mib) || target < 1536 * mib ||
+      !Number.isSafeInteger(holdSeconds) || holdSeconds <= 0 || !Array.isArray(adjustments) || !Array.isArray(samples) ||
+      !Number.isSafeInteger(first) || first < 0 || first >= samples.length || samples[first]?.time_ms !== from ||
+      samples.at(-1)?.time_ms !== to || to - from < holdSeconds * 1000 ||
+      to - samples[0]?.time_ms > (holdSeconds + 30) * 1000) return false;
+  if (!samples.every((sample, index) => Number.isSafeInteger(sample?.time_ms) && safe(sample.available_bytes) &&
+      sample.oom_kills === oomBefore && (!index || (sample.time_ms >= samples[index - 1].time_ms &&
+        sample.time_ms - samples[index - 1].time_ms <= 1_000)))) return false;
+  const lastBreach = samples.findLastIndex((sample) => sample.available_bytes >= reserve);
+  if (first !== lastBreach + 1 || samples[first].available_bytes > target + slack) return false;
+
+  const bySample = new Map(adjustments.map((row) => [row?.before_sample, row]));
+  if (bySample.size !== adjustments.length || !adjustments.every((row) => Number.isSafeInteger(row?.before_sample) &&
+      row.before_sample > 0 && samples[row.before_sample]?.available_bytes === row.before_bytes &&
+      samples[row.before_sample + 1]?.available_bytes === row.after_bytes &&
+      Number.isSafeInteger(row.bytes) && row.bytes > 0 && row.bytes % (32 * mib) === 0 &&
+      (row.before_bytes > target + slack ? row.action === 'top-up' :
+        row.before_bytes < target - slack && row.action === 'release'))) return false;
+  if (samples.some(({ available_bytes: bytes }, index) => index > 0 && !bySample.has(index - 1) &&
+      Math.abs(bytes - target) > slack && !bySample.has(index))) return false;
+
+  const observations = host.filter((row) => row.unix_ms >= from && row.unix_ms <= to);
+  return observations.length > 0 && observations.every((row) =>
+    qualifies(row.memory_kib?.MemAvailable * 1024) && row.oom_kills?.oom_kill === oomBefore);
 }
 
 export function exposure(from, to, windows) {

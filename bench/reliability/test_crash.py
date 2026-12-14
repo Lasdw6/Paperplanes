@@ -66,6 +66,51 @@ class NearFullDiskTest(unittest.TestCase):
         self.assertEqual(evidence['top_ups'][0]['after_bytes'], 64 * mib)
 
 
+class MemoryPressureTest(unittest.TestCase):
+    def test_refills_reclaimed_memory_and_releases_pages_for_new_guest_allocations(self):
+        mib = 1024 * 1024
+        elapsed = 0
+        allocated = 0
+
+        class Pages:
+            def __setitem__(self, _slice, _value):
+                nonlocal allocated
+                allocated += self.size
+
+            def __init__(self, _fd, size):
+                self.size = size
+
+            def close(self):
+                nonlocal allocated
+                allocated -= self.size
+
+        def meminfo(path, _keys):
+            if path == '/proc/vmstat':
+                return {'oom_kill': 0}
+            reclaimed = 512 * mib if elapsed >= 1.25 else 0
+            guest_growth = 384 * mib if elapsed >= 2 else 0
+            return {'MemTotal': 8192 * 1024, 'MemAvailable': (6144 * mib + reclaimed - guest_growth - allocated) // 1024}
+
+        def sleep(seconds):
+            nonlocal elapsed
+            elapsed += seconds
+
+        with (patch.object(host, 'values', side_effect=meminfo), patch.object(host, 'pressure', return_value={}),
+              patch.object(host, 'config_for', return_value={'flags': {'--memory-reserve-mib': '2048'}}),
+              patch.object(host.mmap, 'mmap', Pages), patch.object(host.time, 'monotonic', side_effect=lambda: elapsed),
+              patch.object(host.time, 'sleep', side_effect=sleep),
+              patch.object(host, 'unix_ms', side_effect=lambda: round(elapsed * 1000))):
+            evidence = host.host_memory_pressure(5)
+
+        self.assertTrue(evidence['pressure_observed'])
+        self.assertEqual(evidence['active_from_ms'], 1250)
+        self.assertEqual(evidence['active_to_ms'], 6250)
+        self.assertEqual([row['bytes'] for row in evidence['memory_adjustments']], [512 * mib, 384 * mib])
+        self.assertEqual([row['action'] for row in evidence['memory_adjustments']], ['top-up', 'release'])
+        self.assertEqual(evidence['host_oom_kill_delta'], 0)
+        self.assertEqual(allocated, 0)
+
+
 class RuntimeIdentityTest(unittest.TestCase):
     def test_compatibility_command_cannot_supply_measured_identity_fields(self):
         with tempfile.NamedTemporaryFile() as executable:
