@@ -3,8 +3,8 @@ use super::{
     WARM_PROFILE_SLOTS, driver_error, lock_error, lock_for_create, retry, unix_time_ns,
 };
 use crate::{
-    CreateCheck, CreatePhase, MachineConfig, Snapshot, Vmm, VmmError, recovery_failure_threshold,
-    unix_millis,
+    CreateCheck, CreatePhase, MachineConfig, PreparedImage, Snapshot, Vmm, VmmError,
+    recovery_failure_threshold, unix_millis,
 };
 use pp_api::{RecoveryCheck, RecoveryErrorClass, WarmPoolStatus};
 use pp_guest::{Reply, Request};
@@ -87,6 +87,17 @@ struct PoolProfile {
     id: String,
     slot: Arc<ProfileSlot>,
     target: usize,
+}
+
+fn profile_machine_config(profile: &Profile, image: PreparedImage) -> MachineConfig {
+    MachineConfig {
+        placement: Some(profile.into()),
+        image,
+        resources: profile.resources.clone(),
+        max_per_node: Some(profile.admission.max_per_node),
+        egress: profile.egress.clone(),
+        readiness: profile.readiness.clone(),
+    }
 }
 
 pub struct WarmStarts {
@@ -544,14 +555,10 @@ impl WarmStarts {
         profile
             .validate()
             .map_err(|error| VmmError::Driver(error.to_string()))?;
-        let config = vmm.configure_warm_root(MachineConfig {
-            placement: Some(profile.into()),
-            image: vmm.prepare_image(&profile.guest)?,
-            resources: profile.resources.clone(),
-            max_per_node: Some(profile.admission.max_per_node),
-            egress: profile.egress.clone(),
-            readiness: profile.readiness.clone(),
-        })?;
+        let config = vmm.configure_warm_root(profile_machine_config(
+            profile,
+            vmm.prepare_image(&profile.guest)?,
+        ))?;
         let check = CreateCheck::cancellable(&self.stopping);
         let slot = self.slot(&profile.id)?;
         {
