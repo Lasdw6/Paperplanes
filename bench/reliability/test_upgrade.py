@@ -21,6 +21,13 @@ def command(start, boot="same-boot"):
 
 
 class UpgradeUnderLoadTest(unittest.TestCase):
+    def test_upgrade_rejects_unapproved_credential_paths_before_reading(self):
+        with patch.object(Path, "read_text") as read:
+            for path in ("Bearer fixture", "/tmp/operate", "/etc/paperplanes-bench/credentials/../operate"):
+                with self.subTest(path=path), self.assertRaisesRegex(ValueError, "protected upgrade credential path"):
+                    hooks.upgrade_guest_boots({"operate_token_file": path}, [])
+            read.assert_not_called()
+
     def test_soak_boot_probe_restores_paused_guest_on_success_and_failure(self):
         sandbox = "00000000-0000-4000-8000-000000000001"
         boot = "00000000-0000-4000-8000-000000000002"
@@ -50,7 +57,8 @@ class UpgradeUnderLoadTest(unittest.TestCase):
                 ))
                 config = {"operate_token_file": str(token_file)}
                 active = [{"id": sandbox, "state": "paused"}]
-                with patch.object(hooks, "HTTPConnection", return_value=connection) as localhost:
+                with (patch.object(hooks, "UPGRADE_CREDENTIAL_DIR", token_file.parent),
+                      patch.object(hooks, "HTTPConnection", return_value=connection) as localhost):
                     if exit_code:
                         with self.assertRaisesRegex(ValueError, "Could not observe guest boot ID"):
                             hooks.upgrade_guest_boots(config, active)

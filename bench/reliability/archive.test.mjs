@@ -7,7 +7,8 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { gunzipSync } from 'node:zlib';
-import { archiveEvent, archiveHost, archiveInputs, archiveLogs, archiveReport, hookEvidence, verifyArchive } from './archive.mjs';
+import { archiveEvent, archiveHost, archiveInputs, archiveLogs, archiveReport, hookEvidence,
+  stockAdapterConfigKeys, verifyArchive } from './archive.mjs';
 import { leftovers } from './results.mjs';
 
 function fixture(t) {
@@ -31,6 +32,86 @@ test('canonical hook fingerprints distinguish public settings and ignore secret 
     fingerprint({ port: 1235, api_key: 'first fixture credential', release: 'v1.2.3' }).redacted_inputs_sha256);
   assert.notEqual(first.redacted_inputs_sha256,
     fingerprint({ port: 1234, api_key: 'first fixture credential', release: 'v1.2.4' }).redacted_inputs_sha256);
+});
+
+test('the stock hook configurations and archive allowlists agree for every adapter', () => {
+  const program = fileURLToPath(new URL('./hooks.py', import.meta.url));
+  const keys = JSON.parse(execFileSync('python3', ['-B', '-c', `
+import ast
+import json
+import sys
+from pathlib import Path
+
+module = ast.parse(Path(sys.argv[1]).read_text())
+functions = {node.name: node for node in module.body if isinstance(node, ast.FunctionDef)}
+
+def config_reference(node):
+    return isinstance(node, ast.Name) and node.id == "config"
+
+def config_keys(function, seen):
+    if function in seen:
+        return set()
+    seen.add(function)
+    keys = set()
+    for node in ast.walk(functions[function]):
+        if (isinstance(node, ast.Subscript) and config_reference(node.value)
+                and isinstance(node.slice, ast.Constant) and isinstance(node.slice.value, str)):
+            keys.add(node.slice.value)
+        if isinstance(node, ast.Call):
+            if (isinstance(node.func, ast.Attribute) and node.func.attr == "get"
+                    and config_reference(node.func.value) and node.args
+                    and isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str)):
+                keys.add(node.args[0].value)
+            if (isinstance(node.func, ast.Name) and node.func.id in functions
+                    and any(config_reference(arg) for arg in node.args)):
+                keys.update(config_keys(node.func.id, seen))
+    return keys
+
+modes = {"window": "window", "runner": "runner_partition", "spot": "spot", "upgrade": "upgrade", "crash": "crash"}
+cli_modes = next(ast.literal_eval(keyword.value) for node in ast.walk(functions["main"])
+                 if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                 and node.func.attr == "add_argument" and node.args
+                 and isinstance(node.args[0], ast.Constant) and node.args[0].value == "mode"
+                 for keyword in node.keywords if keyword.arg == "choices")
+assert set(modes) == set(cli_modes), "Every stock CLI adapter must be covered"
+print(json.dumps({mode: sorted(config_keys(function, set())) for mode, function in modes.items()}))
+`, program], { encoding: 'utf8' }));
+  assert.deepEqual(keys, Object.fromEntries(Object.entries(stockAdapterConfigKeys).map(([mode, keys]) =>
+    [mode, [...keys].sort()])));
+});
+
+test('stock upgrade evidence binds only the canonical credential path and never needs its contents', (t) => {
+  const dir = fixture(t);
+  const program = fileURLToPath(new URL('./hooks.py', import.meta.url));
+  const config = join(dir, 'upgrade.json');
+  const installer = join(dir, 'install.sh');
+  const sums = join(dir, 'SHA256SUMS');
+  const sha = (value) => createHash('sha256').update(value).digest('hex');
+  writeFileSync(installer, 'installer');
+  writeFileSync(sums, 'manifest');
+  const valid = { installer, artifacts: dir, release: 'v1.2.3', installer_sha256: sha('installer'),
+    checksums_sha256: sha('manifest'), operate_token_file: '/etc/paperplanes-bench/credentials/operate', api_port: 8080 };
+  const fingerprint = (settings) => {
+    writeFileSync(config, JSON.stringify(settings));
+    return hookEvidence([program, 'upgrade', config]);
+  };
+  const accepted = fingerprint(valid);
+  assert.equal(accepted.verified, true);
+  assert.equal(accepted.operate_token_file, valid.operate_token_file);
+  assert.notEqual(accepted.redacted_inputs_sha256, fingerprint({ ...valid, api_port: 8443 }).redacted_inputs_sha256);
+  const inline = 'Bearer opaque-fixture-inline-secret';
+  for (const attempt of [
+    { ...valid, operate_token_file: inline },
+    { ...valid, operate_token_file: '/etc/paperplanes-bench/credentials/../operate' },
+    { ...valid, operate_token_file: '/etc/paperplanes-bench/credentials/opaque-fixture-inline-secret' },
+    { ...valid, operate_token: inline },
+    { ...valid, api_port: inline },
+  ]) {
+    const denied = fingerprint(attempt);
+    assert.equal(denied.verified, false);
+    assert.equal(denied.operate_token_file, undefined);
+    assert.doesNotMatch(JSON.stringify(denied), /opaque-fixture-inline-secret/);
+  }
 });
 
 test('inline diagnostic credentials are digested while structured evidence remains available', () => {
