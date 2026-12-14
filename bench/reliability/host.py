@@ -22,7 +22,7 @@ from urllib.parse import urlparse
 from uuid import UUID
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "density"))
-from host import CGROUP, SERVICES, UUID as VM_ID, command, config_for, disk_stats, node_diagnostics, pressure, read, values
+from host import CGROUP, SERVICES, UUID as VM_ID, command, config_for, disk_stats, ec2_placement, node_diagnostics, pressure, read, values
 
 STATE = Path("/var/lib/paperplanes/server")
 DATABASE = STATE / "runtime.sqlite3"
@@ -658,6 +658,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="action", required=True)
     sub.add_parser("metadata")
+    sub.add_parser("ec2-placement")
     sub.add_parser("pilot-build")
     sub.add_parser("runtime-build")
     sub.add_parser("sample").add_argument("--check", action="store_true")
@@ -689,6 +690,8 @@ def main():
         result = pilot_build()
     elif args.action == "runtime-build":
         result = runtime_build()
+    elif args.action == "ec2-placement":
+        result = ec2_placement()
     elif args.action == "metadata":
         storage = storage_path()
         try:

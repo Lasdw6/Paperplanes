@@ -568,6 +568,7 @@ export function releaseGate(sli, faults, leaks, durationMs, release, provenance,
   }
   need('24 hours of soak', nonnegative(durationMs) && durationMs >= 24 * 3_600_000);
   need('verified runtime build', proof.runtimeBuildVerified === true);
+  need('qualified in-region runner', proof.runnerNetworkVerified === true);
   need('final resource checkpoint', Array.isArray(leaks) && proof.finalVerified === true);
   if (Array.isArray(leaks) && leaks.length) failed.push('final resource leaks');
   for (const name of Object.keys(scenarios)) {

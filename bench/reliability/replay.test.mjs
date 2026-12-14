@@ -29,6 +29,13 @@ const lease = { run_id: uuid(3), runtime_version: runtime.version, started_unix_
 const pilot = { version: 'v2.3.4', commit: 'b'.repeat(40), binary_sha256: sha('e'), artifact_sha256: sha('f') };
 const metadata = { runtime, pilot, evidence: { soak: 'https://example.test/soak', lease: 'https://example.test/lease' } };
 
+function privateRunnerNetwork() {
+  const placement = { region: 'us-east-2', availability_zone: 'us-east-2c', vpc_id: 'vpc-0123456789abcdef0' };
+  return { kind: 'ec2-private', runner: { ...placement, instance_id: 'i-0123456789abcdef0' },
+    fixture: { ...placement, instance_id: 'i-0123456789abcdef1' },
+    endpoint_sha256: sha('9'), tcp_rtt_ms: Array(20).fill(0.75) };
+}
+
 function fixture({ upgrading = true, reattaching = upgrading, compatiblePredecessor = upgrading,
   stagedBaseline = false, duration: soakDuration = duration } = {}) {
   let next = 100;
@@ -97,7 +104,8 @@ function fixture({ upgrading = true, reattaching = upgrading, compatiblePredeces
   mark(0, { operation: 'soak', outcome: 'start', run_id: run, time_ms: epoch, warm_sample_id,
     runtime_requested_elapsed_ms: -2, runtime_observed_elapsed_ms: -1,
     runtime_sha256: firstBuild.services['paperplanes-server'].binary_sha256, runtime_build: firstBuild,
-    host_helper_sha256: sha('d'), pilot_sha256: pilot.binary_sha256, pilot_build: pilot });
+    host_helper_sha256: sha('d'), pilot_sha256: pilot.binary_sha256, pilot_build: pilot,
+    runner_network: privateRunnerNetwork() });
   mark(100, { operation: 'clone-init', outcome: 'ok' });
   const newLanes = (at) => {
     for (const role of ['ci', 'ci', 'agent', 'agent', 'parked', 'parked']) {
@@ -240,7 +248,7 @@ function fixture({ upgrading = true, reattaching = upgrading, compatiblePredeces
   const final_sample_id = snapshot(soakDuration + 5000);
   mark(soakDuration + 6000, { operation: 'soak', outcome: 'finish', run_id: run, measured_ms: soakDuration, final_sample_id,
     runtime_requested_elapsed_ms: soakDuration + 5002, runtime_observed_elapsed_ms: soakDuration + 6000,
-    runtime_build: runtimeBuild(true),
+    runtime_build: runtimeBuild(true), runner_network: privateRunnerNetwork(),
     pilot_sha256: pilot.binary_sha256, pilot_version: pilot.version,
     run_failed: false, run_incomplete: false, terminal: false });
 
@@ -267,7 +275,8 @@ function fixture({ upgrading = true, reattaching = upgrading, compatiblePredeces
   return { host, events: events.sort((a, b) => a.observed_elapsed_ms - b.observed_elapsed_ms).map(archiveEvent), manifest: {
     evidence_format: 2, replay_version: 1, run_id: run, provenance: 'clean', host_helper_sha256: sha('d'), pilot_build: pilot,
     harness: { revision: 'a'.repeat(40), provenance: 'clean' }, clone_hook_evidence: { verified: true },
-    density: { tier: 'agent', knee: { last_pass: 8 }, host: { kernel: 'sha256:' + sha('1'), mount: 'sha256:' + sha('2') } },
+    density: { tier: 'agent', knee: { last_pass: 8 }, host: { kernel: 'sha256:' + sha('1'), mount: 'sha256:' + sha('2') },
+      runner_network: privateRunnerNetwork() },
     runtime_releases: runtimeReleases,
     options: { release: true, seconds: soakDuration / 1000, fraction: 0.75,
       ...(stagedBaseline && { 'staged-runtime-baseline': `${previous.version}@${previous.commit}:${previous.binary_sha256}` }) },
@@ -296,6 +305,25 @@ test('a complete release bundle replays all fault outcomes and the steady gate',
   assert.equal(positive.runtime.baseline.version, 'v1.2.2');
   assert.equal(positive.runtime.tested.version, runtime.version);
   assert.equal(positive.runtime.tested.binary_sha256, runtime.binary_sha256);
+});
+
+test('publication replays qualified density and soak network evidence', () => {
+  for (const [phase, mutate] of Object.entries({
+    'WAN density': (density) => { density.tcp_rtt_ms.fill(40); },
+    'missing density evidence': (density) => { delete density.tcp_rtt_ms; },
+    'missing soak evidence': (_, start) => { delete start.runner_network; },
+    'different soak runner': (_, start) => { start.runner_network.runner.instance_id = 'i-0123456789abcdef2'; },
+    'finish RTT above bound': (_, __, finish) => { finish.runner_network.tcp_rtt_ms.fill(6); },
+    'different fixture endpoint': (_, __, finish) => { finish.runner_network.endpoint_sha256 = sha('0'); },
+  })) {
+    const value = structuredClone(bundle);
+    mutate(value.manifest.density.runner_network,
+      value.events.find((row) => row.operation === 'soak' && row.outcome === 'start'),
+      value.events.find((row) => row.operation === 'soak' && row.outcome === 'finish'));
+    const replayed = replaySoak(value);
+    assert.ok(replayed.gate.insufficient.includes('qualified in-region runner'), phase);
+    assert.equal(publicationChecks(replayed, claims(replayed, value), lease, metadata).replay, false, phase);
+  }
 });
 
 test('a compatible attested predecessor requires its upgrade even on an otherwise passing candidate-only soak', () => {
@@ -812,6 +840,9 @@ test('accepted output ignores forged report measurement fields and uses the obse
     target: (value) => { value.target = 99999; },
     knee: (value) => { value.knee = { last_pass: 99999 }; },
     fraction: (value) => { value.fraction_actual = 999.99; },
+    network: (value) => {
+      value.runner_network = { start: { ...privateRunnerNetwork(), tcp_rtt_ms: Array(20).fill(4) } };
+    },
     failedChecks: (value) => { value.faults[0].checks.push({ name: 'forged-check', passed: false }); },
     interruptions: (value) => {
       value.host_interruptions.push({ cause: 'forged-interruption', affected_operations: { exec: 99999 } });
