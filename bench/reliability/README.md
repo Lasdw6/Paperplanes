@@ -83,16 +83,39 @@ npm ci --prefix clients/node --ignore-scripts
 node --test bench/reliability/*.test.mjs
 ~~~
 
-Use the [stock installation](../../docs/install.md), its bundled `agent` profile and a dedicated empty fleet. Keep the stock admission limits, warm and network pools, disk settings, guest settings and restart policy. Use a separate Linux runner for host reboot, crash and network loss. Synchronize the runner and host clocks. Install the host scripts under a root-owned directory, retaining their `density/host.py` and `reliability/host.py` paths. Keep `packages.sh` beside the reliability host helper. The runner needs noninteractive SSH and `sudo -n` for those helpers. Use `--local` in place of `--host` when both endpoints are in WSL.
+Use the [stock installation](../../docs/install.md), its bundled `agent` profile and a dedicated empty fleet. Keep the stock admission limits, warm and network pools, disk settings, guest settings and restart policy. Synchronize the runner and fixture clocks. Install the host scripts under a root-owned directory, retaining their `density/host.py` and `reliability/host.py` paths. Keep `packages.sh` beside the reliability host helper. The runner needs noninteractive SSH and `sudo -n` for those helpers.
 
-For a systemd-managed SSH API relay, use `Restart=always` with a retry delay and `StartLimitIntervalSec=0` on the dedicated relay service. Check that the API listener reconnects after the installed reboot preflight.
+### In-region release runner
+
+Use a small, dedicated EC2 Linux runner in the fixture's VPC and Availability Zone for both release density and the entire soak. The runner and metal fixture must be distinct instances. Enable IMDSv2 on both. Pin the same clean harness revision on the runner and deploy its host helpers to the fixture. Run the harness from a service on the runner so an operator disconnect cannot interrupt it. Use private SSH to the fixture for control and telemetry. The CI, agent and parked workload lanes, recovery probes, fault orchestration and hosted lease probe run from the independent runner. [EC2 instance metadata](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/ec2-instance-metadata.html)
+
+Publish a dedicated HTTPS listener on the fixture's **primary private IPv4 address** in front of the stock loopback API. Use a certificate with that IP in its SAN and trust the benchmark CA on the runner with `NODE_EXTRA_CA_CERTS`. Restrict the listener's security-group ingress to the runner's security group. For example, install this server block in a fixture-local NGINX with the paths and private address filled in. Use the same listener for density and soak and enable it across fixture reboots.
+
+~~~nginx
+server {
+    listen FIXTURE_PRIVATE_IPV4:8443 ssl http2;
+    ssl_certificate /path/to/fixture.crt;
+    ssl_certificate_key /path/to/fixture.key;
+    location / {
+        proxy_pass http://127.0.0.1:8080;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+    }
+}
+~~~
+
+Validate the listener with `nginx -t` and the runner's authenticated API inventory after the fixture reboot preflight. Apply the [density keepalive settings](../density/README.md#proxy-transport). Set `PP_BENCH_URL=https://FIXTURE_PRIVATE_IPV4:8443`. Both release commands verify the two placements through IMDSv2 and take 20 fresh TCP handshakes from the runner's private IP to the API endpoint. Their nearest-rank p95 must be at most 5 ms. Density resume and the soak must use the same qualified path as calibration. Soak replay verifies the archived density, start and finish observations. The report records runner and fixture placement plus RTT without storing their private addresses. Latency SLIs measure the API requests end to end over this private path, including fixture TLS termination.
+
+For `runner-loss`, partition only the runner's traffic to the fixture API address and port. Keep control SSH working so the existing independent fixture-loopback sentinel probe can verify continuity during the partition. The Pilot loss hook still partitions only the fixture Pilot service's Console gateway traffic. Validate both routes during preflight. Use `--local` or an SSH API relay for diagnostic runs outside release mode.
+
+Tag the runner, its security group, volumes, ENIs and any Spot request or key pair with the same `Run`, `Purpose`, and `Owner` as the fixture. Track both instance IDs in a supervisor outside the pair. Set the no-progress watchdog from fixture and runner progress. Record the teardown trigger before terminating either instance, and keep the diagnostic hold for failures after preflight. Retry AWS monitoring and credential failures independently of the progress watchdog. Use runner storage that survives fixture faults and copy the checkpointed evidence over an encrypted channel to independent storage before tearing the runner down. Terminate each instance when its work is complete, and reconcile tagged instances, volumes, security groups, key pairs, ENIs and Spot requests after teardown.
 
 After installing dependencies, run `sudo bash bench/reliability/packages.sh hold` on the runner and run the installed copy on the fixture. The guard masks Ubuntu's automatic update units across reboots, holds unattended-upgrades and needrestart, and puts needrestart in list-only mode. Release runs verify the guard and check for package activity before and after the soak. Use `--package-guard` for rehearsals. If the runner stops unexpectedly, collect `packages.sh status` and its stderr on both machines before restoring. Run `sudo bash packages.sh restore` on both machines after the final checkpoint.
 
 ~~~sh
 npm ci --prefix clients/node --ignore-scripts
 
-node bench/density/run.mjs agent --gate-sizing --host "$METAL_SSH" \
+node bench/density/run.mjs agent --gate-sizing --release --host "$METAL_SSH" \
   --host-script /usr/local/libexec/paperplanes-bench/density/host.py \
   --out density-agent --approve-delete-created
 
@@ -108,7 +131,7 @@ For Pilot release evidence, keep the exact staged archive on the runner and pass
 
 Supply `PP_BENCH_URL`, `PP_BENCH_OPERATE_TOKEN` and `PP_BENCH_ADMIN_TOKEN` through the runner's secret store. The soak checks the runtime hashes, stock profile, kernel and sandbox filesystem against the density report. It creates a canary to verify the sampled host and runtime API match. Target concurrency is `max(1, floor(knee.last_pass × fraction))`. Preserve whether the knee was bracketed or is a lower bound. Use 24–72 hours and the default density hold for release runs. Local runs can use `--hold-seconds 20 --baseline-trials 5` and a 30–60 minute soak.
 
-Release calibration requires `agent --gate-sizing`. This uses guest health, exec latency, fixture setup latency, and the median time of completed install and test cycles to select the knee. The density report records concurrent create latency separately.
+Release calibration requires `agent --gate-sizing --release`. The sizing policy uses guest health, exec latency, fixture setup latency, and the median time of completed install and test cycles to select the knee. The density report records concurrent create latency separately.
 
 For a live upgrade, install and calibrate the baseline before the soak. Schedule the upgrade as the first fault. Set `--seconds` to leave at least 24 measured hours and 100 steady sandbox-hours on the successor after the install commits. Keep enough time for the upgrade itself and later fault windows. The collector takes the binary digest and compatibility report from each running service's executable at soak start, immediately after the upgrade, and at soak finish. Host samples track the backing executable throughout the run. The report names the baseline as the upgrade source and binds publication to the measured successor.
 
@@ -160,7 +183,7 @@ Use the all-run and steady-state windows. The steady-state calculation excludes 
 | File transfer success | Count upload HTTP 204 and download HTTP 200 with exact byte equality. CI lanes and agent heartbeats transfer a 64 KiB binary payload. Show upload and download counts separately. | Report every failure |
 | Delete success | Divide HTTP 204 acknowledgements by DELETE attempts during the window. A 404 establishes absence for cleanup and has its own counter. | Report every failure |
 | Hosted lease extension | A scoped PATCH confirms the exact cutoff and next revision. The same sandbox reports running after its original cutoff and expired after the extended cutoff. Count these outcomes over PATCH attempts and report setup and cleanup errors separately. | Report every failure |
-| Control-plane outage continuity | While Pilot is confirmed disconnected, count successful authenticated exec and file requests to agent sandboxes already running at fault start. Require a verified marker heartbeat from every sentinel, including after Pilot reconnects. The probe uses the runtime's local API through a private tunnel. | 100% of attempts and sentinels |
+| Control-plane outage continuity | While Pilot is confirmed disconnected, count successful authenticated exec and file requests to agent sandboxes already running at fault start. Require a verified marker heartbeat from every sentinel, including after Pilot reconnects. The probe uses the runtime API over the private fixture listener. | 100% of attempts and sentinels |
 | Sandbox survival | `1,000 × unexpected deaths / sandbox-hours`. Sum time from create acknowledgement through intended deletion, confirmed VM loss, or the end of the window. Include paused VMMs. Two consecutive host samples with a missing VMM confirm a loss and place it at the first absence. A VMM disappearance after an intended benchmark delete is a retirement even if the API could not acknowledge it. Separate planned fleet losses. | ≤1 unexpected death per 1,000 steady sandbox-hours |
 | Recovery | Elapsed wall time from injection, from releasing an intentionally held impairment, or from observing the new boot over SSH, through the third consecutive fresh create and fsynced exec after the last failed probe. A continuously serving fault can report zero outage when a fresh round trip succeeds during the confirmed impairment and the post-fault recovery check passes. | Scenario-specific below |
 | Resource leaks | Count resources remaining after the 30-second post-fault reconciliation window and after final cleanup. Join logical sandbox IDs to physical instance IDs. Check VMMs, jail mounts and directories, cgroups, SQLite active/pending rows, TAP/netns slots, host veths and node disk credit grants. During churn, count unacknowledged rows once they have remained active at least 30 seconds. At the final idle checkpoint, count every active row with the run label and no acknowledged ID. Report tombstones separately from active reservations. | Zero residuals |

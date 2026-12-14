@@ -4,6 +4,7 @@ import { dirname, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { parseArgs } from 'node:util';
 import { createGunzip } from 'node:zlib';
+import { describeRunnerNetwork } from '../density/runner-network.mjs';
 import { hostInterruptionFor } from './interruptions.mjs';
 import { readVerifiedArchive } from './archive.mjs';
 import { publicationChecks } from './publication.mjs';
@@ -200,6 +201,7 @@ function verifiedMeasurements(replayed, manifest) {
     },
     knee: validKnee ? { last_pass: knee } : undefined,
     knee_policy: manifest.density?.knee_policy,
+    runner_network: replayed.runnerNetwork,
     target,
     fraction_actual: target === undefined ? undefined : target / knee,
     slis: replayed.slis,
@@ -352,6 +354,11 @@ const fields = {
     ...(soak.knee_policy === 'steady-state' ? [
       ['Density knee criteria', 'Health, exec, fixture setup, and workload cycle'],
     ] : []),
+    ...[['density', 'Release density network'], ['start', 'Soak network at start'], ['finish', 'Soak network at finish']]
+      .flatMap(([phase, label]) => {
+        const description = describeRunnerNetwork(soak.runner_network?.[phase]);
+        return description ? [[label, description]] : [];
+      }),
     ['Run and start time (UTC)', text(soak.run_id) + ' · ' + when(soak.started_unix_ms)],
     ['Requested and measured duration', hours(soak.duration_ms) + ' / ' + hours(soak.measured_ms)],
   ]),

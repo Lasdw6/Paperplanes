@@ -3,8 +3,35 @@ from pathlib import Path
 import sqlite3
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import call, patch
 
-from host import MIB, configured_launch_budget, drive_launch_credit, ensure_empty
+from host import MIB, configured_launch_budget, drive_launch_credit, ec2_placement, ensure_empty
+
+
+class PlacementTest(unittest.TestCase):
+    @patch("host.http.client.HTTPConnection")
+    def test_uses_imdsv2_and_projects_instance_placement(self, connect):
+        connection = connect.return_value
+        response = connection.getresponse.return_value
+        response.status = 200
+        response.read.side_effect = [
+            b"test-metadata-token",
+            (b'{"instanceId":"i-0123456789abcdef0","region":"us-east-2","availabilityZone":"us-east-2c",'
+             b'"privateIp":"10.0.0.12","accountId":"000000000000"}'),
+            b"00:11:22:33:44:55",
+            b"vpc-0123456789abcdef0",
+        ]
+        self.assertEqual(ec2_placement(), {
+            "instance_id": "i-0123456789abcdef0", "region": "us-east-2", "availability_zone": "us-east-2c",
+            "private_ip": "10.0.0.12", "vpc_id": "vpc-0123456789abcdef0",
+        })
+        headers = {"X-aws-ec2-metadata-token": "test-metadata-token"}
+        self.assertEqual(connection.request.call_args_list, [
+            call("PUT", "/latest/api/token", headers={"X-aws-ec2-metadata-token-ttl-seconds": "60"}),
+            call("GET", "/latest/dynamic/instance-identity/document", headers=headers),
+            call("GET", "/latest/meta-data/mac", headers=headers),
+            call("GET", "/latest/meta-data/network/interfaces/macs/00:11:22:33:44:55/vpc-id", headers=headers),
+        ])
 
 
 class LaunchCreditTest(unittest.TestCase):

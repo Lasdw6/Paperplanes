@@ -81,7 +81,7 @@ const gateNames = new Set([...Object.keys(scenarios), 'clean harness provenance'
   '1000 successful creates', '2000 execs', '24 hours of soak', 'upload', 'download', 'delete', 'pause', 'resume',
   'create latency p50', 'create latency p99', 'create latency p999', 'final resource checkpoint', 'final resource leaks',
   'clone-init validation', 'three simultaneous workload roles', 'run, cleanup, telemetry or clone-init validation',
-  'verified runtime build']);
+  'verified runtime build', 'qualified in-region runner']);
 const knownFinding = /^(?:SQLite active|node slot and disk grant|jailer directory|cgroup|VMM|jailer mount|veth\/slot|TAP\/network namespace|unacknowledged create|pending reservation|untracked cgroups|untracked jails|untracked mounts) ([0-9a-f-]+)$/;
 const finding = (value) => typeof value === 'string' &&
   (reasons.has(value) || checkNames.has(value) || uuid.test(knownFinding.exec(value)?.[1] ?? ''))
@@ -112,6 +112,14 @@ const pilotBuild = schema({ version: pilotVersion, commit: matches(/^[0-9a-f]{40
 const runtimeProcess = schema({ pid: finite, file_id: hash, binary_sha256: hash, state_schema: finite,
   node_protocol: matches(/^[0-9A-Za-z.-]{1,64}$/) });
 const runtimeBuild = schema({ version: (value) => value === 'source' ? value : pilotVersion(value), services: map(service, runtimeProcess) });
+const ec2Placement = schema({
+  instance_id: matches(/^i-(?:[0-9a-f]{8}|[0-9a-f]{17})$/),
+  vpc_id: matches(/^vpc-(?:[0-9a-f]{8}|[0-9a-f]{17})$/),
+  region: matches(/^[a-z]{2}(?:-[a-z0-9]+)+-\d+$/),
+  availability_zone: matches(/^[a-z]{2}(?:-[a-z0-9]+)+-\d+[a-z]$/),
+});
+const runnerNetwork = schema({ kind: oneOf(words('ec2-private')), runner: ec2Placement, fixture: ec2Placement,
+  endpoint_sha256: hash, tcp_rtt_ms: array(finite) });
 const releaseBuild = schema({ version: pilotVersion, commit: matches(/^[0-9a-f]{40}$/), binary_sha256: hash,
   node_protocol: matches(/^[0-9A-Za-z.-]{1,64}$/), state_schema: finite,
   compatibility: schema({ guest_protocol: matches(/^\d+$/), kernel_sha256: hash,
@@ -206,7 +214,7 @@ const observationEvent = schema({
   operation, outcome, name: scenario, service, boot_id: id, run_id: id, id, injection,
   cohort: array(cohortEntry), ...fields('fleet ids', array(id)),
   runtime_sha256: hash, runtime_build: runtimeBuild, pilot_sha256: hash, pilot_version: pilotVersion,
-  pilot_build: pilotBuild, host_helper_sha256: hash,
+  pilot_build: pilotBuild, host_helper_sha256: hash, runner_network: runnerNetwork,
 });
 
 export function archiveEvent(row) {
@@ -280,6 +288,7 @@ export const archiveReport = schema({
     'measured_ms started_unix_ms telemetry_errors last_host_sample_unix_ms free_sandbox_bytes_delta'),
   run_id: id, pairing: id, provenance, revision: matches(hex), hooks_verified: bool, run_incomplete: bool,
   host: metadata, knee, density_report: fingerprint, roles: array(array(role)), raw_evidence: evidenceFiles,
+  runner_network: schema({ density: runnerNetwork, start: runnerNetwork, finish: runnerNetwork }),
   ...fields('baseline warmed final_checkpoint', archiveHost), final_leaks: array(finding), final_credits: creditCheck,
   ...fields('error cleanup_error host_state_error archive_error', error),
   package_guard: schema({ before: packages, after: packages }),
@@ -290,7 +299,8 @@ export const archiveReport = schema({
   slis: schema({ steady: sli, all: sli }),
   gate: schema({ status, mode: oneOf(words('release local')), failed: array(oneOf(gateNames)), insufficient: array(oneOf(gateNames)) }),
   gate_evidence: schema({ revision: matches(hex), helperSha256: hash, cloneStatus: status,
-    ...fields('format roleOverlapMs'), ...fields('hooksVerified archived completed runFailed finalVerified interrupted runtimeBuildVerified upgradeRequired', bool) }),
+    ...fields('format roleOverlapMs'),
+    ...fields('hooksVerified archived completed runFailed finalVerified interrupted runtimeBuildVerified upgradeRequired runnerNetworkVerified', bool) }),
 });
 
 const hookManifest = schema({ ...fields('executable_sha256 redacted_inputs_sha256', hash), input_count: finite, verified: bool });
@@ -301,7 +311,7 @@ const manifest = schema({ run_id: id, evidence_format: finite, replay_version: f
     predecessors: array(releaseBuild), staged_baseline: releaseBuild }),
   options: schema({ ...fields('seconds fraction probe-interval-ms clone-at max-command-gap-ms', numeric), release: bool, local: bool,
     'staged-runtime-baseline': matches(stagedBaselinePattern) }),
-  density: schema({ host: metadata, knee, hold_ms: finite, tier: oneOf(words('agent')), completed_at: fingerprint,
+  density: schema({ host: metadata, knee, hold_ms: finite, tier: oneOf(words('agent')), completed_at: fingerprint, runner_network: runnerNetwork,
     knee_policy: oneOf(words('steady-state')) }),
   fault_plan: array(schema({ name: scenario, ...fields('index at hold'), hook_evidence: hookManifest })),
 });
