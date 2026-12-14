@@ -68,6 +68,12 @@ def config_keys(function, seen):
     return keys
 
 modes = {"window": "window", "runner": "runner_partition", "spot": "spot", "upgrade": "upgrade", "crash": "crash"}
+cli_modes = next(ast.literal_eval(keyword.value) for node in ast.walk(functions["main"])
+                 if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                 and node.func.attr == "add_argument" and node.args
+                 and isinstance(node.args[0], ast.Constant) and node.args[0].value == "mode"
+                 for keyword in node.keywords if keyword.arg == "choices")
+assert set(modes) == set(cli_modes), "Every stock CLI adapter must be covered"
 print(json.dumps({mode: sorted(config_keys(function, set())) for mode, function in modes.items()}))
 `, program], { encoding: 'utf8' }));
   assert.deepEqual(keys, Object.fromEntries(Object.entries(stockAdapterConfigKeys).map(([mode, keys]) =>
