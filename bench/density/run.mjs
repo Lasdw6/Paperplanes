@@ -15,7 +15,7 @@ const { positionals: [tier], values: options } = parseArgs({
   allowPositionals: true,
   options: {
     local: { type: 'boolean' }, host: { type: 'string' }, 'host-script': { type: 'string' },
-    'dry-run': { type: 'boolean' },
+    'dry-run': { type: 'boolean' }, 'gate-sizing': { type: 'boolean' },
     out: { type: 'string' }, profile: { type: 'string' },
     'guest-memory-mib': { type: 'string' },
     'health-only': { type: 'boolean' }, 'capacity-only': { type: 'boolean' }, 'create-batch': { type: 'string' },
@@ -36,6 +36,7 @@ if (options.help) {
   console.log('  --health-only  Use completion and health criteria for the minimum-size tiers');
   console.log('  --capacity-only  Test explicit idle, small or minimum-size counts without a latency baseline');
   console.log('  --create-batch N  Build a standing cohort in groups of N (default: one burst)');
+  console.log('  --gate-sizing  Grade the agent knee on health and steady-state work');
   console.log('  --dry-run  Exercise the agent sweep using a loopback stub and synthetic telemetry');
   process.exit(0);
 }
@@ -46,14 +47,17 @@ if (minimum ? ![128, 256, 512].includes(minimumMemory) : options['guest-memory-m
 }
 const workout = minimum ? minimumWorkload(minimumMemory, tier === 'min-light') : workloads[tier];
 const dryRun = Boolean(options['dry-run']);
+const gateSizing = Boolean(options['gate-sizing']);
+if (gateSizing && tier !== 'agent') throw new Error('--gate-sizing requires the agent tier');
 if (dryRun && (tier !== 'agent' || options['baseline-trials'] !== '20' || options['hold-seconds'] !== '300'
-    || Object.keys(options).some((key) => !['dry-run', 'out', 'baseline-trials', 'hold-seconds'].includes(key)))) {
+    || Object.keys(options).some((key) => !['dry-run', 'gate-sizing', 'out', 'baseline-trials', 'hold-seconds'].includes(key)))) {
   throw new Error('Use agent --dry-run --out NEW_DIR without live fixture options');
 }
 const healthOnly = Boolean(options['health-only']);
 const capacityOnly = Boolean(options['capacity-only']);
 const measureLatency = !healthOnly && !capacityOnly;
-const holdMetrics = healthOnly ? ['create', 'exec'] : workout?.metrics;
+const holdMetrics = gateSizing ? ['create', 'exec', 'fixture', 'cycle'] :
+  healthOnly ? ['create', 'exec'] : workout?.metrics;
 if (healthOnly && !minimum) throw new Error('--health-only requires a minimum-size tier');
 if (capacityOnly && ((!minimum && !['idle', 'small'].includes(tier)) || !options.counts || options.resume)) {
   throw new Error('--capacity-only requires idle, small or a minimum-size tier with explicit --counts and a fresh report');
@@ -83,6 +87,7 @@ const report = {
   health_only: healthOnly,
   dry_run: dryRun || undefined,
   capacity_only: capacityOnly || undefined,
+  knee_policy: gateSizing ? 'steady-state' : undefined,
   latency_samples: measureLatency ? latencySamples : undefined,
   create_batch: createBatch, baseline_trials: [], baseline_attempts: [], steps: [],
 };
@@ -535,8 +540,10 @@ async function loadResume(out, holdMs, profile, baselineTrials) {
 }
 
 function summary() {
+  const createColumn = gateSizing ? 'Concurrent create p50/p95 ms (diagnostic)' : 'Create p50/p95 ms';
   const rows = [
-    '| Trial | N | vCPU / host CPU | Create p50/p95 ms | Exec p50/p95 ms | Peak round median RSS MiB/VM | Held | Healthy | Result |',
+    ...(gateSizing ? ['The gate knee uses health, exec, fixture setup, and workload cycles.', ''] : []),
+    '| Trial | N | vCPU / host CPU | ' + createColumn + ' | Exec p50/p95 ms | Peak round median RSS MiB/VM | Held | Healthy | Result |',
     '| --- | ---: | ---: | ---: | ---: | ---: | --- | --- | --- |',
   ];
   const timing = (p) => p ? p.p50.toFixed(2) + ' / ' + p.p95.toFixed(2) : '—';
@@ -550,7 +557,9 @@ function summary() {
     rows.push('| Baseline | 1 | — | ' + timing(report.baseline.create) + ' | ' + timing(report.baseline.exec) + ' | — | — | yes | single VM |');
   }
   for (const row of report.steps) {
-    rows.push('| ' + [row.label, row.count, row.ratio.toFixed(2), timing(row.metrics.create), timing(row.metrics.exec),
+    const create = timing(row.metrics.create) +
+      (gateSizing && row.create_concurrency?.regression ? ' (regression)' : '');
+    rows.push('| ' + [row.label, row.count, row.ratio.toFixed(2), create, timing(row.metrics.exec),
       rss(row), grade(row.grades?.held), grade(row.grades?.healthy), !row.reasons ? 'invalid'
         : row.transport_interrupted ? 'invalid (transport interruption)'
         : row.reasons.length ? 'degraded (' + row.reasons.join(', ') + ')' : 'pass'].join(' | ') + ' |');
@@ -689,7 +698,7 @@ async function main() {
       if (rounds.length > 1) step.rounds = rounds;
       step.metrics = metricSummary(rounds, measureLatency ? latencySamples : Infinity);
       target.push(step);
-      step.reasons = assess(step, measureLatency ? report.baseline : null, full ? holdMetrics : ['create']);
+      step.reasons = assess(step, measureLatency ? report.baseline : null, full ? holdMetrics : ['create'], { gateSizing });
       save();
       console.error(label + ': N=' + count + ' ' + (step.reasons.join(', ') || 'pass'));
       return step;
@@ -741,7 +750,7 @@ async function main() {
     report.baseline = metricSummary(report.baseline_trials, metricLimit);
     for (const step of report.steps) {
       step.metrics = metricSummary([step], metricLimit);
-      step.reasons = assess(step, healthOnly ? null : report.baseline, holdMetrics);
+      step.reasons = assess(step, healthOnly ? null : report.baseline, holdMetrics, { gateSizing });
     }
     save();
     const verdict = (count, confirmPass) => count === 1 ? true : confirmedOutcome(count, report.steps, async (n) => {
