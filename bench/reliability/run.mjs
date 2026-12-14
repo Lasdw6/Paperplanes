@@ -7,6 +7,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { isDeepStrictEqual, parseArgs, promisify } from 'node:util';
 import { PaperplanesHttpClient } from '../../clients/node/index.js';
+import { describeRunnerNetwork, measureRunnerNetwork, requireQualifiedRunnerNetwork, sameRunnerNetwork } from '../density/runner-network.mjs';
 import { workloads } from '../density/workloads.mjs';
 import { archiveEvent, archiveHost, archiveReport, archiveInputs, archiveLogs, hookEvidence, readVerifiedArchive } from './archive.mjs';
 import { confirmResourceAudit, observeReconciliation } from './audit.mjs';
@@ -1402,11 +1403,16 @@ function writeReport(report) {
   }
   table.splice(1, 0, table[0].map(() => '---'));
   const markdown = (rows) => rows.map((row) => '| ' + row.join(' | ') + ' |');
+  const network = ['start', 'finish'].map((phase) => {
+    const details = describeRunnerNetwork(report.runner_network?.[phase]);
+    return details && 'Runner at soak ' + phase + ' · ' + details;
+  }).filter(Boolean);
   write('summary.md', ['# Reliability soak ' + report.run_id, '',
     'Gate **' + (report.gate?.status ?? 'pending') + '** · target ' + report.target + ' sandboxes · ' +
       (report.measured_ms / 60_000).toFixed(1) + ' minutes', '', ...markdown(table), '',
     'Harness provenance **' + report.provenance + '**' +
       (report.provenance === 'clean' ? '' : ' · release evidence ineligible'), '',
+    ...(network.length ? [...network, ''] : []),
     '## Host interruptions (' + report.host_interruptions.length + ')', '',
     ...report.host_interruptions.map((item) => '- ' + item.cause + ' at ' + new Date(item.started_unix_ms).toISOString() +
       ' · ' + (item.terminal ? 'run ended · notice ' + item.notice_status
@@ -1484,7 +1490,7 @@ async function main() {
   const fraction = Number(options.fraction);
   const stagedBaseline = options['staged-runtime-baseline'];
   if (!options.density || !options.out || !calculate(60, 72 * 3600, seconds) || !calculate(250, 10_000, probeIntervalMs) ||
-      (options.release && !runtimeVersionPattern.test(options['runtime-release'] ?? '')) ||
+      (options.release && (options.local || !runtimeVersionPattern.test(options['runtime-release'] ?? ''))) ||
       (stagedBaseline !== undefined && (!options.release || !stagedBaselinePattern.test(stagedBaseline))) ||
       !calculate(1, defaultCommandGapMs, maxCommandGapMs) ||
       !(fraction > 0 && fraction <= 1) || (options.local ? options.host : !/^[a-zA-Z0-9_.@:-]+$/.test(options.host ?? '')) ||
@@ -1504,6 +1510,16 @@ async function main() {
   const density = json(options.density);
   const meta = await host(['metadata']);
   verifyDensity(density, meta);
+  const measureNetwork = () => measureRunnerNetwork(url, () => host(['ec2-placement']));
+  let runnerNetwork;
+  if (options.release) {
+    requireQualifiedRunnerNetwork(density.runner_network);
+    runnerNetwork = { density: density.runner_network, start: await measureNetwork() };
+    requireQualifiedRunnerNetwork(runnerNetwork.start);
+    if (!sameRunnerNetwork(density.runner_network, runnerNetwork.start)) {
+      throw new Error('Release soak requires density from the same qualified runner-to-fixture path');
+    }
+  }
   const { 'clone-hook': cloneHook, 'pilot-archive': pilotArchive, ...archivedOptions } = options;
   const pilotBuild = pilotArchive ? await verifyPilotArtifact(pilotArchive, await host(['pilot-build']), safeEnv) : undefined;
   const target = Math.max(1, Math.floor(density.knee.last_pass * fraction));
@@ -1522,6 +1538,7 @@ async function main() {
   report = { run_id: runId, evidence_format: evidenceFormat, provenance, revision, hooks_verified, host: meta, knee: density.knee,
     density_report: relative(options.out, options.density).split(sep).join('/'),
     fraction_requested: fraction, fraction_actual: target / density.knee.last_pass, target, duration_ms: duration,
+    runner_network: runnerNetwork,
     maximum_sandbox_hours: target * duration / 3_600_000,
     recovery_probes: { interval_ms: probeIntervalMs, admission_limit: admissionLimit, slot_reserved: admissionLimit > target },
     clone_init: { status: 'not-run' } };
@@ -1575,7 +1592,7 @@ async function main() {
       ...(runtimeStart && { runtime_requested_elapsed_ms: runtimeStartRequested - started,
         runtime_observed_elapsed_ms: runtimeStartObserved - started }),
       pilot_sha256: pilotStart?.binary_sha256 ?? meta.pilot_sha256, pilot_build: pilotBuild,
-      host_helper_sha256: meta.helper_sha256 }, started);
+      host_helper_sha256: meta.helper_sha256, runner_network: runnerNetwork?.start }, started);
     save();
     if (options['host-state']) {
       observeHostState();
@@ -1641,9 +1658,20 @@ async function main() {
         console.warn('Could not observe the running Pilot build at the end of the soak');
       }
     }
+    if (runnerNetwork && started !== undefined && !terminalInterruption) {
+      try {
+        runnerNetwork.finish = await measureNetwork();
+        requireQualifiedRunnerNetwork(runnerNetwork.finish);
+        if (!sameRunnerNetwork(runnerNetwork.start, runnerNetwork.finish)) {
+          throw new Error('The release soak runner-to-fixture path changed');
+        }
+      } catch (error) {
+        report.error ??= error.message;
+      }
+    }
     await counterRefresh;
     record({ operation: 'soak', outcome: 'finish', run_id: runId, measured_ms: measuredMs,
-      runtime_build: runtimeFinish, ...runtimeFinishTiming,
+      runtime_build: runtimeFinish, ...runtimeFinishTiming, runner_network: runnerNetwork?.finish,
       pilot_sha256: pilotFinish?.binary_sha256, pilot_version: pilotFinish?.version,
       final_sample_id: report.final_checkpoint?.sample_id, terminal: Boolean(terminalInterruption),
       run_incomplete: Boolean(report.run_incomplete),

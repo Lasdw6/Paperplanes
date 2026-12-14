@@ -1,13 +1,14 @@
 import { randomUUID } from 'node:crypto';
-import { execFileSync, spawn } from 'node:child_process';
+import { execFile, execFileSync, spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { appendFileSync, copyFileSync, createReadStream, mkdirSync, readFileSync, writeFileSync, openSync, closeSync, realpathSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { parseArgs } from 'node:util';
+import { parseArgs, promisify } from 'node:util';
 import { PaperplanesHttpClient } from '../../clients/node/index.js';
 import { summarizeHost, assess, latencySamples, quantiles, ratioCounts, planCounts, runningCgroups, cycleSamples, confirmedOutcome } from './results.mjs';
+import { describeRunnerNetwork, measureRunnerNetwork, requireQualifiedRunnerNetwork, sameRunnerNetwork } from './runner-network.mjs';
 import { openTrialTransport, recordProxyConnection, transportAttempt } from './transport.mjs';
 import { minimumWorkload, workloads } from './workloads.mjs';
 
@@ -15,7 +16,7 @@ const { positionals: [tier], values: options } = parseArgs({
   allowPositionals: true,
   options: {
     local: { type: 'boolean' }, host: { type: 'string' }, 'host-script': { type: 'string' },
-    'dry-run': { type: 'boolean' }, 'gate-sizing': { type: 'boolean' },
+    'dry-run': { type: 'boolean' }, 'gate-sizing': { type: 'boolean' }, release: { type: 'boolean' },
     out: { type: 'string' }, profile: { type: 'string' },
     'guest-memory-mib': { type: 'string' },
     'health-only': { type: 'boolean' }, 'capacity-only': { type: 'boolean' }, 'create-batch': { type: 'string' },
@@ -37,6 +38,7 @@ if (options.help) {
   console.log('  --capacity-only  Test explicit idle, small or minimum-size counts without a latency baseline');
   console.log('  --create-batch N  Build a standing cohort in groups of N (default: one burst)');
   console.log('  --gate-sizing  Grade the agent knee on health and steady-state work');
+  console.log('  --release  Require --gate-sizing and a qualified in-region EC2 runner');
   console.log('  --dry-run  Exercise the agent sweep using a loopback stub and synthetic telemetry');
   process.exit(0);
 }
@@ -49,6 +51,9 @@ const workout = minimum ? minimumWorkload(minimumMemory, tier === 'min-light') :
 const dryRun = Boolean(options['dry-run']);
 const gateSizing = Boolean(options['gate-sizing']);
 if (gateSizing && tier !== 'agent') throw new Error('--gate-sizing requires the agent tier');
+if (options.release && (!gateSizing || options.local || dryRun)) {
+  throw new Error('Release density requires --gate-sizing and a separate EC2 runner');
+}
 if (dryRun && (tier !== 'agent' || options['baseline-trials'] !== '20' || options['hold-seconds'] !== '300'
     || Object.keys(options).some((key) => !['dry-run', 'gate-sizing', 'out', 'baseline-trials', 'hold-seconds'].includes(key)))) {
   throw new Error('Use agent --dry-run --out NEW_DIR without live fixture options');
@@ -79,6 +84,7 @@ if (!dryRun && (!url || !operate || !admin || !options['approve-delete-created']
 }
 
 const isUuid = (id) => /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(id);
+const execute = promisify(execFile);
 const runId = options['cleanup-run'] ?? randomUUID();
 if (!isUuid(runId)) throw new Error('Invalid --cleanup-run UUID');
 const report = {
@@ -541,7 +547,9 @@ async function loadResume(out, holdMs, profile, baselineTrials) {
 
 function summary() {
   const createColumn = gateSizing ? 'Concurrent create p50/p95 ms (diagnostic)' : 'Create p50/p95 ms';
+  const runnerNetwork = describeRunnerNetwork(report.runner_network);
   const rows = [
+    ...(runnerNetwork ? [runnerNetwork, ''] : []),
     ...(gateSizing ? ['The gate knee uses health, exec, fixture setup, and workload cycles.', ''] : []),
     '| Trial | N | vCPU / host CPU | ' + createColumn + ' | Exec p50/p95 ms | Peak round median RSS MiB/VM | Held | Healthy | Result |',
     '| --- | ---: | ---: | ---: | ---: | ---: | --- | --- | --- |',
@@ -599,6 +607,7 @@ async function main() {
   if (!/^[a-z0-9][a-z0-9-]*$/.test(profile) || !Number.isSafeInteger(holdMs) || holdMs < 20_000) {
     throw new Error('Use a valid profile ID and at least 20 seconds of hold time');
   }
+  if (options.release && holdMs < 300_000) throw new Error('Release density requires a hold of at least 300 seconds');
   const out = options.out;
   report.capacity_reference = {
     disk_mib_s: Number(options['disk-mib-s'] ?? 0),
@@ -625,6 +634,19 @@ async function main() {
   let sampler;
   let needsCleanup = false;
   try {
+    if (options.release) {
+      report.runner_network = await measureRunnerNetwork(url, async () => {
+        const { stdout } = await execute('ssh', [
+          '-T', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=5', '--', options.host,
+          'sudo', '-n', 'python3', '-B', options['host-script'], '--ec2-placement',
+        ], { timeout: 15_000 });
+        return JSON.parse(stdout);
+      });
+      requireQualifiedRunnerNetwork(report.runner_network);
+      if (previous && !sameRunnerNetwork(previous.runner_network, report.runner_network)) {
+        throw new Error('Release density can only resume on the original qualified runner-to-fixture path');
+      }
+    }
     if ((await request('GET')).items.length) throw new Error('Runtime API must start with an empty dedicated fleet');
     const samplePath = join(out, 'host.jsonl');
     sampler = stub ? stub.launchSampler(samplePath) : launchSampler(profile, samplePath, startSeq);

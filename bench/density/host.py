@@ -33,6 +33,46 @@ def command(*args):
     return subprocess.check_output(args, text=True, timeout=10).strip()
 
 
+def ec2_placement():
+    def request(method, path, headers):
+        with closing(http.client.HTTPConnection("169.254.169.254", timeout=2)) as connection:
+            connection.request(method, "/latest/" + path, headers=headers)
+            response = connection.getresponse()
+            if response.status != 200:
+                raise RuntimeError("EC2 instance metadata request failed")
+            return response.read(8192).decode().strip()
+
+    token = request("PUT", "api/token", {"X-aws-ec2-metadata-token-ttl-seconds": "60"})
+    headers = {"X-aws-ec2-metadata-token": token}
+    identity = json.loads(request("GET", "dynamic/instance-identity/document", headers))
+    mac = request("GET", "meta-data/mac", headers)
+    if not re.fullmatch(r"[0-9a-f]{2}(?::[0-9a-f]{2}){5}", mac):
+        raise RuntimeError("Invalid EC2 primary network interface")
+    vpc = request("GET", f"meta-data/network/interfaces/macs/{mac}/vpc-id", headers)
+    return {"instance_id": identity["instanceId"], "region": identity["region"],
+            "availability_zone": identity["availabilityZone"], "private_ip": identity["privateIp"],
+            "vpc_id": vpc}
+
+
+def tcp_rtt(host, port, source):
+    # Linux tcp_info stores the smoothed RTT in microseconds after the fixed 68-byte prefix.
+    layout = struct.Struct("=68xI")
+    socket.inet_pton(socket.AF_INET, host)
+    socket.inet_pton(socket.AF_INET, source)
+    samples = []
+    for _ in range(20):
+        with closing(socket.socket(socket.AF_INET, socket.SOCK_STREAM)) as connection:
+            connection.settimeout(2)
+            connection.bind((source, 0))
+            connection.connect((host, port))
+            if connection.getsockname()[0] != source or connection.getpeername() != (host, port):
+                raise RuntimeError("Unexpected TCP endpoints")
+            info = connection.getsockopt(socket.IPPROTO_TCP, socket.TCP_INFO, layout.size)
+            rtt_us, = layout.unpack(info)
+            samples.append(rtt_us / 1000)
+    return samples
+
+
 class NodeConnection(http.client.HTTPConnection):
     def connect(self):
         self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -288,8 +328,17 @@ def main():
     operation = parser.add_mutually_exclusive_group(required=True)
     operation.add_argument("--profile")
     operation.add_argument("--check-empty", action="store_true")
+    operation.add_argument("--ec2-placement", action="store_true")
+    operation.add_argument("--tcp-rtt", nargs=3, metavar=("PEER", "PORT", "SOURCE"))
     parser.add_argument("--interval", type=float, default=2)
     args = parser.parse_args()
+    if args.ec2_placement:
+        emit(ec2_placement())
+        return
+    if args.tcp_rtt:
+        peer, port, source = args.tcp_rtt
+        emit(tcp_rtt(peer, int(port), source))
+        return
     if args.check_empty:
         config = config_for("paperplanes-server")
         ensure_empty(config["flags"]["--database"])

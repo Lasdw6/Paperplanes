@@ -1,4 +1,5 @@
 import { isDeepStrictEqual } from 'node:util';
+import { sameRunnerNetwork } from '../density/runner-network.mjs';
 import { compareResourceSamples, resourceFindings } from './audit.mjs';
 import { rebootInterruption, rebootTiming } from './interruptions.mjs';
 import { defaultCommandGapMs, measuredRuntimeAttempt, nodeContinuity, preservesNode, runtimeIdentity, runtimePhases } from './runtime-evidence.mjs';
@@ -454,6 +455,7 @@ export function replaySoak({ manifest, events, host }) {
   const finalLeaks = final && last === final && final.elapsed_ms >= duration && final.observed_elapsed_ms <= finish.elapsed_ms
     ? finalAudit(final, warm, known, networks, manifest.run_id) : null;
   const clone = only(events, (row) => row.operation === 'clone-init' && row.elapsed_ms >= 0 && row.elapsed_ms < duration);
+  const runnerNetwork = { density: manifest.density?.runner_network, start: start.runner_network, finish: finish.runner_network };
   const proof = { revision: manifest.harness?.revision, helperSha256: start.host_helper_sha256, format: manifest.evidence_format,
     hooksVerified: manifest.clone_hook_evidence?.verified === true &&
       manifest.fault_plan.every((entry) => !entry.hook_evidence || entry.hook_evidence.verified === true),
@@ -464,6 +466,8 @@ export function replaySoak({ manifest, events, host }) {
     cloneStatus: clone?.outcome === 'ok' ? 'pass' : clone?.outcome === 'failed' ? 'fail' : 'not-run',
     roleOverlapMs: simultaneousRoleExposure(intervals, windows), finalVerified: Array.isArray(finalLeaks),
     runtimeBuildVerified: runtime?.covered === true,
+    runnerNetworkVerified: sameRunnerNetwork(runnerNetwork.density, runnerNetwork.start) &&
+      sameRunnerNetwork(runnerNetwork.start, runnerNetwork.finish),
     upgradeRequired: releases ? Boolean(releases.predecessor) : undefined,
   };
   const gate = releaseGate(slis.steady, faults, finalLeaks, runtime?.measuredMs ?? duration,
@@ -472,7 +476,7 @@ export function replaySoak({ manifest, events, host }) {
   const hostInterruptions = interruptions.map((item) => ({
     ...item, affected_operations: counters.interruptions.get(item) ?? {},
   }));
-  return { gate, slis, finalLeaks, final, faults, duration, proof, matchingFaults, start, hostInterruptions, runtime,
+  return { gate, slis, finalLeaks, final, faults, duration, proof, matchingFaults, start, hostInterruptions, runtime, runnerNetwork,
     pilotBuild: replayPilotBuild(manifest, start, finish) };
 }
 
