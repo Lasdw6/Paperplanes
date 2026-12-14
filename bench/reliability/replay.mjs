@@ -1,5 +1,6 @@
 import { isDeepStrictEqual } from 'node:util';
 import { sameRunnerNetwork } from '../density/runner-network.mjs';
+import { verifiedHookManifest } from './archive.mjs';
 import { compareResourceSamples, resourceFindings } from './audit.mjs';
 import { rebootInterruption, rebootTiming } from './interruptions.mjs';
 import { defaultCommandGapMs, measuredRuntimeAttempt, nodeContinuity, preservesNode, runtimeIdentity, runtimePhases } from './runtime-evidence.mjs';
@@ -457,8 +458,8 @@ export function replaySoak({ manifest, events, host }) {
   const clone = only(events, (row) => row.operation === 'clone-init' && row.elapsed_ms >= 0 && row.elapsed_ms < duration);
   const runnerNetwork = { density: manifest.density?.runner_network, start: start.runner_network, finish: finish.runner_network };
   const proof = { revision: manifest.harness?.revision, helperSha256: start.host_helper_sha256, format: manifest.evidence_format,
-    hooksVerified: manifest.clone_hook_evidence?.verified === true &&
-      manifest.fault_plan.every((entry) => !entry.hook_evidence || entry.hook_evidence.verified === true),
+    hooksVerified: verifiedHookManifest(manifest.clone_hook_evidence) &&
+      manifest.fault_plan.every((entry) => !entry.hook_evidence || verifiedHookManifest(entry.hook_evidence)),
     archived: start.host_helper_sha256 === manifest.host_helper_sha256,
     completed: finish.run_incomplete === false && !!final,
     runFailed: finish.run_failed !== false || counters.steadyTelemetryFailure,
