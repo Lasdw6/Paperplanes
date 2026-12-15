@@ -14,14 +14,15 @@ from upgrade_node import NODE_PROTOCOL_VERSION, node_call, survivors
 class UpgradeNodeTests(unittest.TestCase):
     def test_documented_drain_install_passes_only_the_documented_arguments(self):
         root = Path(__file__).resolve().parents[1]
-        block = (root / "docs/install.md").read_text().split(
-            "sudo systemctl stop paperplanes-server paperplanes-node.socket paperplanes-node\n", 1,
-        )[1].split("\n~~~", 1)[0]
+        docs = (root / "docs/install.md").read_text()
+        upgrade = docs.split("## Upgrade a standalone runtime\n", 1)[1]
+        self.assertIn("sudo systemctl stop paperplanes-server paperplanes-node.socket paperplanes-node\n", upgrade)
+        block = upgrade.split("Run this command for either path.\n\n~~~bash\n", 1)[1].split("\n~~~", 1)[0]
         command = 'sudo() { printf "%s\\n" "$@"; }\n' + block
         result = subprocess.run(["bash", "-eu", "-c", command], check=True, capture_output=True, text=True,
-                                env={**os.environ, "NEXT_RELEASE": "v2.0.0", "CHECKSUMS_SHA256": "d" * 64})
+                                env={**os.environ, "checksums_sha256": "d" * 64})
         self.assertEqual(result.stdout.splitlines(), [
-            "bash", "install/install.sh", "--release", "v2.0.0", "--release-checksums-sha256", "d" * 64,
+            "bash", "install/install.sh", "--release", "v0.1.0-alpha.16", "--release-checksums-sha256", "d" * 64,
         ])
 
     @unittest.skipUnless(shutil.which("jq"), "the documented fixture uses jq")

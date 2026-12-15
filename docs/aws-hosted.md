@@ -22,7 +22,9 @@ release pins with Paperplanes before provisioning.
 - Check that your selected instance is offered in the desired AZ and that
   your Standard vCPU quota covers it. The default `c5n.metal` uses 72 vCPUs.
   For nested virtualization on a supported C8i, M8i or R8i instance, set
-  `deployment.virtualization` to `nested` and pin the instance type.
+  `deployment.virtualization` to `nested` and set `deployment.instance_type`
+  to a supported size such as [`c8i.4xlarge`](validation/compute-sdk-ec2-nested-virt-2026-12-04.md).
+  The module sets `NestedVirtualization=enabled` for these hosts.
   Spot has a separate quota. On notice, the host stops accepting new hosted
   sandboxes and reports the interruption and cordon state using a pinned,
   checksum-verified AWS CLI v2 build. The report is written to the
@@ -131,15 +133,13 @@ supply `existing_network.vpc_id` and `existing_network.host_subnet_id`.
 Public mode also needs two `existing_network.public_subnet_ids`.
 
 Download the runtime checksum file and the Pilot archive. Verify both GitHub
-attestations against the release workflows and tags. Record the digests and the
-full runtime commit in the manifest. Use the separate installer commit below
-with this release pair. It supports the checksum pin used by the Terraform
-bootstrap.
+attestations against the release workflows and tags. Stop if either check
+fails. The runtime tag includes the installer that accepts the checksum pin,
+so omit `runtime.installer_commit` from the manifest for this pair.
 
 ~~~bash
-runtime_tag='v0.1.0-alpha.11'
-pilot_tag='v0.1.0-alpha.3'
-installer_commit='bdb5d5a399aaeefcf7b84c2d117142dc5536a4ef'
+runtime_tag='v0.1.0-alpha.16'
+pilot_tag='v0.1.0-alpha.5'
 downloads=$(mktemp -d)
 r=Lasdw6/Paperplanes
 p=Lasdw6/paperplanes-pilot
@@ -152,10 +152,17 @@ gh attestation verify "$downloads/pilot-linux-x86_64.tar.gz" -R "$p" \
 sha256sum "$downloads/SHA256SUMS" "$downloads/pilot-linux-x86_64.tar.gz"
 git fetch origin tag "$runtime_tag"
 git rev-parse "$runtime_tag^{commit}"
-git fetch origin "$installer_commit"
 ~~~
 
-Set `runtime.installer_commit` to the value of `installer_commit`.
+Update the release fields under `deployment` in `deployment.tfvars.json`.
+
+| Field | Value |
+| --- | --- |
+| `runtime.tag` | `v0.1.0-alpha.16` |
+| `runtime.commit` | Full commit printed by `git rev-parse` |
+| `runtime.checksums_sha256` | SHA-256 of the verified `SHA256SUMS` |
+| `pilot.tag` | `v0.1.0-alpha.5` |
+| `pilot.archive_sha256` | SHA-256 of the verified `pilot-linux-x86_64.tar.gz` |
 
 Seed the exact S3 state key with your customer setup identity before you
 switch to scoped Pilot credentials. The conditional write creates a zero-byte
@@ -211,7 +218,7 @@ If cloud-init fails, inspect `/var/log/cloud-init-output.log` in the session.
 
 ## 4. Enroll in the console
 
-Go to **Settings → Connections → Self-hosted fleet** and select **Create Pilot
+Go to **Settings → Self-hosted fleet** and select **Create Pilot
 and download bundle**. Obtain your hosted trust file and its exact SHA-256
 through your account's independently verified enrollment channel. Use the data
 origin and zone in `terraform output -json host`, the manifest's region and
@@ -267,12 +274,37 @@ sudo pilot status
 Enrollment generates runtime credentials on the host and starts Pilot. Remove
 the staged ZIP and any copied private key once setup succeeds. Distribute only
 the public certificate or CA to private clients. Wait for the console to show
-Pilot connected and the runtime ready. To use delegated deletes, follow the [Pilot policy and approval guide] to
-explicitly grant the operation and register an approval passkey.
+Pilot connected and the runtime ready.
 
-[Pilot hosted enrollment contract]: https://github.com/Lasdw6/paperplanes-pilot/blob/main/docs/hosted-enrollment.md
-[Pilot host authority key]: https://github.com/Lasdw6/paperplanes-pilot/blob/main/docs/hosted-enrollment.md#provision-the-host-authority-key
-[Pilot policy and approval guide]: https://github.com/Lasdw6/paperplanes-pilot/blob/main/docs/install.md#3-enroll-a-passkey-while-pilot-runs
+### Hosted and legacy permissions
+
+[`paperplanes-enroll`](../deploy/terraform/aws/host/enroll.sh) calls
+`pilot setup --read-only` for legacy v0 operations. Hosted v1 lifecycle
+requests use the verified enrollment and separate lifecycle credentials.
+Use the scoped account key in step 5 to create and delete hosted sandboxes.
+Pilot reserves the enrolled `agent` profile for hosted creates and blocks
+legacy guest commands and file access on this host.
+
+For legacy operations on local sandboxes, edit `[policy]` in
+`/etc/pilot/pilot.toml` as root. Keep the existing `allowed_ops` entries and
+add only the operations you need, such as `runtime.sandboxes.pause`,
+`runtime.sandboxes.resume`, or `runtime.sandboxes.delete`. For legacy create,
+add `runtime.sandboxes.create`, set `allowed_profiles` to installed profiles
+outside the hosted enrollment, and set a positive `max_concurrent_sandboxes`.
+Rerunning setup preserves the installed policy.
+
+~~~bash
+sudo -u pilot pilot check-config &&
+    sudo systemctl restart pilot.service &&
+    sudo pilot status
+~~~
+
+For delegated deletes, [register an approval passkey][Pilot policy and approval guide].
+Each delegated delete requires fresh approval.
+
+[Pilot hosted enrollment contract]: https://github.com/Lasdw6/paperplanes-pilot/blob/v0.1.0-alpha.5/docs/hosted-enrollment.md
+[Pilot host authority key]: https://github.com/Lasdw6/paperplanes-pilot/blob/v0.1.0-alpha.5/docs/hosted-enrollment.md#provision-the-host-authority-key
+[Pilot policy and approval guide]: https://github.com/Lasdw6/paperplanes-pilot/blob/v0.1.0-alpha.5/docs/install.md#3-enroll-a-passkey-while-pilot-runs
 
 ## 5. Create your first sandbox
 
