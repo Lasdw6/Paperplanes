@@ -3,6 +3,9 @@ import { hostInterruptionFor } from './interruptions.mjs';
 export const recoveryProbeRole = 'recovery-probe';
 export const nearFullReplayVersion = 3;
 export const hostMemoryReplayVersion = 4;
+export const storageProxyReplayVersion = 5;
+export const storageProxyErrorHeader = 'x-paperplanes-gate-proxy-error';
+export const storageProxyErrorMarker = 'upstream-unavailable';
 
 export const scenarios = {
   'kill-node': { max_ms: 90_000, losesFleet: true, service: 'paperplanes-node' },
@@ -140,7 +143,30 @@ export function offlineSli(events, sentinels, format) {
     sentinels: sentinels.size, verified_sentinels: passing.size };
 }
 
-export function storageAdmissions(scenario, attempts, apiOffline = false) {
+// The host collector sleeps for five seconds between completed samples. Allow
+// one second of collector overhead when correlating a proxy response with it.
+const storageProxySampleWindowMs = 6_000;
+
+export function storageProxySamples(injection, samples) {
+  const { active_from_ms: from, active_to_ms: to, sqlite_io_error, read_only } = injection;
+  if (!(sqlite_io_error === true || read_only === true) || !Number.isFinite(from) ||
+      !Number.isFinite(to) || to <= from) return [];
+  return samples.filter((row) => row.unix_ms >= from && row.unix_ms <= to &&
+    Object.hasOwn(row.services ?? {}, 'paperplanes-server')).map((row) => ({ unix_ms: row.unix_ms,
+    unavailable: row.services['paperplanes-server'] === null &&
+      (row.state_mount === null || row.state_mount?.writable === false) }));
+}
+
+function confirmedProxyStorageFailure(event, samples) {
+  const { status, started_ms: start, time_ms: end } = event;
+  if (event.proxy_upstream_unavailable !== true || ![502, 504].includes(status) || event.error?.code ||
+      !Number.isFinite(start) || !Number.isFinite(end) || end < start) return false;
+  return samples.some(({ unix_ms, unavailable }) => unavailable === true &&
+    Math.abs(unix_ms - end) <= storageProxySampleWindowMs) &&
+    !samples.some(({ unix_ms, unavailable }) => unavailable === false && unix_ms >= start && unix_ms <= end);
+}
+
+export function storageAdmissions(scenario, attempts, apiOffline = false, proxySamples = []) {
   // A full state volume can still reuse allocated SQLite/WAL pages.
   const committed = attempts.filter((event) => event.outcome === 'ok' && event.status === 201 && event.state === 'running').length;
   const sqliteFault = scenario === 'sqlite-fsync' || scenario === 'sqlite-read-only';
@@ -150,7 +176,8 @@ export function storageAdmissions(scenario, attempts, apiOffline = false) {
     if (sandboxFault) return capacity(event);
     if (event.outcome !== 'failed') return false;
     const gated = event.status === 503 && event.error?.code === 'storage_unavailable';
-    return sqliteFault ? gated || (apiOffline && !event.status) : gated || event.status === 500;
+    return sqliteFault ? gated || (apiOffline && (!event.status || confirmedProxyStorageFailure(event, proxySamples)))
+      : gated || event.status === 500;
   }).length;
   const diskRejected = attempts.some((event) => capacity(event) &&
     event.error.details?.scope === 'host' && event.error.details.resource === 'disk');
@@ -435,7 +462,7 @@ function scenarioEvidence(fault, spec, checks, format) {
     const cohort = new Set(fault.before);
     if (injection[flag] !== true || !Array.isArray(fault.storage_admissions) ||
         fault.storage_admissions.some((row) => row.operation !== 'create' || !during(row)) ||
-        !storageAdmissions(name, fault.storage_admissions, outage).ok ||
+        !storageAdmissions(name, fault.storage_admissions, outage, fault.storage_proxy_samples).ok ||
         !(outage || (guest && guest.operation === 'exec' && during(guest) &&
           cohort.has(guest.id) && verifiedExec(guest, format)))) return false;
   }

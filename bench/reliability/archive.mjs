@@ -80,7 +80,7 @@ const operation = oneOf(words('create exec pause resume upload download delete s
 const role = oneOf(words('ci agent parked pairing recovery-probe'));
 const service = oneOf(words('paperplanes-node paperplanes-server pilot'));
 const scope = oneOf(words('host tenant node account global missing runtime'));
-const outcome = oneOf(words('start inject injection-result platform-return generation-captured generation-observed audit-samples runtime-build node-probe-before node-probe-after finish ok failed retry-failed retried absent capacity timeout retired planned-loss death reconciled replayed pass fail incomplete interrupted'));
+const outcome = oneOf(words('start inject injection-result platform-return generation-captured generation-observed audit-samples runtime-build node-probe-before node-probe-after diagnostics finish ok failed retry-failed retried absent capacity timeout retired planned-loss death reconciled replayed pass fail incomplete interrupted'));
 const phase = oneOf(new Set([...execPhases, 'probe-cleanup', 'probe-reconcile']));
 const status = oneOf(words('pass fail incomplete interrupted flagged not-run complete recovered did-not-recover unobserved'));
 const cause = oneOf(words('reboot crash-host backstop-termination spot-reclaim host-terminated host-stopped'));
@@ -124,6 +124,7 @@ const apiEvent = schema({
   ...fields('id key attempt_id old_boot_id new_boot_id', id), terminal: bool, operation, role,
   name: scenario, phase, cause, service, state: oneOf(words('paused running')), outcome: (value) => outcome(value) ?? cause(value),
   notice_status: oneOf(words('observed not-observed unknown')),
+  proxy_upstream_unavailable: bool,
   ...fields('marker_expected_sha256 marker_observed_sha256', hash), stderr: fingerprint, error,
 });
 
@@ -238,12 +239,19 @@ const injection = schema({
   independent_probe: schema({ ...fields('status exit_code started_ms finished_ms'), sandbox_id: id, sha256: hash, route: fingerprint }),
 });
 const cohortEntry = schema({ id, instance_id: id, role, sha256: hash });
+const diagnosticEntry = schema({ at_ms: finite, message_sha256: hash,
+  kind: oneOf(words('sqlite-io-error storage-unavailable filesystem-read-only filesystem-journal-aborted block-io-error ' +
+    'upstream-connection-refused upstream-timeout upstream-connection-closed service-stopped service-started other')) });
+const faultDiagnostics = schema({ sources: array(schema({
+  source: oneOf(words('paperplanes-server paperplanes-node pilot kernel proxy')), available: bool,
+  entries: array(diagnosticEntry),
+})), error: fingerprint });
 const observationEvent = schema({
   ...fields('time_ms elapsed_ms observed_elapsed_ms fault sample_id warm_sample_id final_sample_id initial_sample_id ' +
     'confirmation_sample_id before_sample_id measured_ms pid unix_ms status duration_ms exit_code ' +
     'runtime_requested_elapsed_ms runtime_observed_elapsed_ms'),
   ...fields('run_failed run_incomplete terminal', bool),
-  operation, outcome, name: scenario, service, boot_id: id, run_id: id, id, injection,
+  operation, outcome, name: scenario, service, boot_id: id, run_id: id, id, injection, diagnostics: faultDiagnostics,
   cohort: array(cohortEntry), ...fields('fleet ids', array(id)),
   runtime_sha256: hash, runtime_build: runtimeBuild, pilot_sha256: hash, pilot_version: pilotVersion,
   pilot_build: pilotBuild, host_helper_sha256: hash, runner_network: runnerNetwork, hook_failure: hookFailure,
@@ -252,7 +260,7 @@ const observationEvent = schema({
 export function archiveEvent(row) {
   const observation = ['soak', 'clone-init'].includes(row.operation) ||
     row.operation === 'fault' && (row.hook_failure || ['inject', 'injection-result', 'platform-return', 'generation-observed',
-      'audit-samples', 'runtime-build', 'node-probe-before', 'node-probe-after'].includes(row.outcome));
+      'audit-samples', 'runtime-build', 'node-probe-before', 'node-probe-after', 'diagnostics'].includes(row.outcome));
   return observation ? observationEvent(row) : apiEvent(row);
 }
 
@@ -293,6 +301,7 @@ const fault = schema({
   ...fields('before fleet_before_injection pendingRetirementAtStart vmm_targets unexpected_deaths', array(id)),
   reboot_timing: schema(fields('reset_unix_ms platform_return_unix_ms platform_ms end_to_end_ms')),
   state_mount_outages: array(schema({ unix_ms: finite, mount: mountState })),
+  storage_proxy_samples: array(schema({ unix_ms: finite, unavailable: bool })),
 });
 
 const latency = schema(fields('n p50 p95 p99 p999'));
