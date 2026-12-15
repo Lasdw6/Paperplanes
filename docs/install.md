@@ -1,25 +1,36 @@
 # Install Paperplanes on Ubuntu 24.04
 
 Use an x86-64 Ubuntu 24.04 host with working <code>/dev/kvm</code>, outbound
-internet access, and systemd. AWS bare metal and Hetzner dedicated servers
-provide KVM. The installer checks that it can create a KVM VM before making
-system changes.
+internet access, and systemd. For a trial, use bare metal (for example, EC2
+metal or a Hetzner dedicated server) or a supported EC2 instance with
+`NestedVirtualization=enabled`. The [EC2 trial](validation/compute-sdk-ec2-nested-virt-2026-12-04.md)
+ran on `c8i.4xlarge` with warm pools sized for host RAM. The installer checks
+that it can create a KVM VM before making system changes.
 
-## Get the source
+## Check out and verify the release
+
+Use one Bash session for the install and verification. Check out the installer
+from the [runtime pre-release](https://github.com/Lasdw6/Paperplanes/releases/tag/v0.1.0-alpha.16)
+and verify the release's checksum file against the pinned SHA-256 below.
 
 ~~~bash
 sudo apt-get update
-sudo apt-get install -y ca-certificates git openssl
-git clone https://github.com/Lasdw6/Paperplanes.git
+sudo apt-get install -y ca-certificates curl git openssl python3
+git clone --branch v0.1.0-alpha.16 --depth 1 https://github.com/Lasdw6/Paperplanes.git
 cd Paperplanes
+checksums_sha256=81fcfe0eae3bcbfea4f235485a6f5e7f9a4ebae8e1fae54cd3815cea7f262d1d
+checksums=$(mktemp)
+curl -fsSL https://github.com/Lasdw6/Paperplanes/releases/download/v0.1.0-alpha.16/SHA256SUMS \
+    -o "$checksums" &&
+    printf '%s  %s\n' "$checksums_sha256" "$checksums" | sha256sum --check --strict
 ~~~
 
-For a pinned deployment, check out the intended Git tag or commit before
-running the installer.
+Continue only if the check prints `OK`. This release has seven assets.
+`SHA256SUMS` covers `guest-protocol`, `paperplanes`, `pp-guest`,
+`rootfs.ext4.zst`, `upgrade-compat.json`, and `vmlinux`.
 
 ## Create runtime tokens
 
-Run these commands in a Bash session you can use for the verification below.
 Save each bearer value in the client or secret manager that will use it.
 The local configuration contains only hashes.
 
@@ -88,13 +99,23 @@ sudo mount /var/lib/paperplanes-sandboxes
 sudo mount /var/lib/paperplanes/server  # only for a dedicated state volume
 ~~~
 
+Run the tagged installer with the same checksum pin. It checks its own
+download of `SHA256SUMS` against the pin before verifying the prebuilt
+binaries, guest kernel, root filesystem, and compatibility files.
+
+~~~bash
+sudo bash install/install.sh --release v0.1.0-alpha.16 \
+    --release-checksums-sha256 "${checksums_sha256:?Verify SHA256SUMS first}" \
+    --token-config "$token_dir/runtime-tokens.json"
+~~~
+
+After installation, [verify the services and run a sandbox](#verify-the-installation).
 Use the [reboot preflight](reliability/README.md#reboot-preflight) to verify
 the mounts and services after reboot.
 
-~~~bash
-sudo bash install/install.sh --token-config "$token_dir/runtime-tokens.json"
-~~~
+### Source builds and release validation
 
+To build from source instead, omit both release flags.
 The installer installs the Ubuntu build and network tools it needs. It
 fetches the checksum-pinned Rust bootstrap binary, installs the pinned
 toolchain in a temporary directory, and uses the checked-in
@@ -113,17 +134,17 @@ Downloads and compilation use the locked, unprivileged
 <code>paperplanes-build</code> account. The installer uses root to preserve
 file ownership while assembling the ext4 image and to register the services.
 
-For a published tag, check out the tag and add <code>--release vVERSION</code>
-to install the prebuilt binaries, kernel, and root filesystem. The installer
-verifies their SHA-256 checksums. The release workflow attests each artifact
-and the checksum file. You can verify a downloaded artifact with
+The release workflow attests each artifact and the checksum file. You can
+verify a downloaded artifact with
 <code>gh attestation verify FILE --repo Lasdw6/Paperplanes</code>.
 
-For release validation with a GitHub draft, download its five staged files
+For release validation with a GitHub draft, download all staged assets
 to a trusted local directory and verify the attestation on `SHA256SUMS` before
 calculating its digest. Pass `--release-artifacts-dir DIRECTORY` and
 `--release-checksums-sha256 DIGEST` with `--release vVERSION` to install those
 exact files. See the [release reliability checklist](reliability/README.md).
+
+### Runtime configuration
 
 The runtime API binds to loopback port 8080. Systemd listens for the node
 on <code>/run/paperplanes-node.sock</code> with mode <code>0660</code> and
@@ -441,7 +462,53 @@ SQLite. Private admin restore and pause/resume have their own timeouts.
 For an upgrade from the loopback-based runtime, drain existing sandboxes
 before running this installer and retain any snapshots you want to migrate.
 
-### Upgrade a standalone runtime
+## Upgrade a standalone runtime
+
+A single-host trial has no spare for [Fleet upgrades](#upgrade-an-enrolled-host).
+[Check out and verify the target release](#check-out-and-verify-the-release)
+in a fresh directory. Keep the existing storage and tokens. Stop sending new
+work to the host and choose one path before running the installer.
+
+- **Drain and reinstall** when upgrading from `v0.1.0-alpha.11` to
+  `v0.1.0-alpha.16`. Alpha.11 lacks the live reattach manifest. Also drain
+  for incompatible releases, hosted runtimes, or changes to units, host
+  configuration, tokens, or profiles. For hosted runtimes, first
+  [drain hosted admissions](hosted-runtime.md) with `PUT /hosted/v1/drain`.
+  Let work finish, save any needed data, and delete active and retained
+  sandboxes through the approved API. Confirm the inventory is empty and
+  hosted leases have cleared, then stop the services.
+
+  ~~~bash
+  sudo systemctl stop paperplanes-server paperplanes-node.socket paperplanes-node
+  ~~~
+
+- **Live upgrade** a compatible standalone runtime with running sandboxes.
+  Leave both services running and keep the guests on this host. Use the
+  bundled image and pass only the two release flags. With active jails the
+  installer selects the live path automatically. If compatibility checks
+  fail, resolve the mismatch or use the drained procedure.
+
+Run this command for either path.
+
+~~~bash
+sudo bash install/install.sh --release v0.1.0-alpha.16 \
+    --release-checksums-sha256 "${checksums_sha256:?Verify SHA256SUMS first}"
+~~~
+
+On a drained host the installer holds the node lock while it reclaims stale
+staging files and stages the base image, then starts the services. It refuses
+to proceed with a stopped node if jail directories remain. [Verify health and
+inventory](#verify-the-installation) before reopening admissions. For a live
+upgrade, confirm that the original sandbox IDs still respond.
+
+To update an existing Pilot on the same host, use the [Pilot binary install
+steps](https://github.com/Lasdw6/paperplanes-pilot/blob/v0.1.0-alpha.5/docs/install.md#1-verify-and-install-the-pilot-binary)
+with `version=v0.1.0-alpha.5`. Preserve the enrollment and journal. For hosted
+installations, follow the [authority key and state upgrade instructions](https://github.com/Lasdw6/paperplanes-pilot/blob/v0.1.0-alpha.5/docs/hosted-enrollment.md)
+before restarting Pilot. Check `sudo -u pilot pilot check-config`, restart
+`pilot.service`, and verify `sudo pilot status`.
+
+### Live upgrade compatibility and recovery
 
 For a live upgrade, both releases must publish matching, checksummed
 `upgrade-compat.json` manifests for the guest protocol, kernel SHA-256,
@@ -496,21 +563,7 @@ the backup. After fixing the underlying node problem, run
 `--recover` exits with status 3 while the node remains degraded and with
 status 0 only after recovery completes.
 
-Drain first for the initial install of a live-reattach capable release,
-incompatible releases, hosted runtimes, or changes to units, host
-configuration, tokens, and profiles. Delete active sandboxes using approved
-API operations, then stop the services before running the installer.
-
-~~~bash
-sudo systemctl stop paperplanes-server paperplanes-node.socket paperplanes-node
-sudo bash install/install.sh --release "$NEXT_RELEASE" \
-  --release-checksums-sha256 "$CHECKSUMS_SHA256"
-~~~
-
-The installer uses the node's lock while it stages the base image. Without
-a compatible live upgrade, it refuses when jail directories remain on the
-sandbox volume. It also reclaims stale installer staging files under that
-lock and starts the services after installation.
+## Node capabilities
 
 The privileged node uses systemd <code>NoNewPrivileges</code>,
 <code>ProtectSystem=strict</code>, and <code>PrivateTmp</code>.
@@ -684,6 +737,18 @@ curl -fsS -X DELETE -H "Authorization: Bearer $admin_token" "$sandbox"
 If startup fails, inspect both service logs with <code>sudo journalctl -u
 paperplanes-node -u paperplanes-server</code>.
 
+## Connect to the Paperplanes console
+
+Pair runtime `v0.1.0-alpha.16` with Pilot `v0.1.0-alpha.5`. Follow the
+[Pilot install guide](https://github.com/Lasdw6/paperplanes-pilot/blob/v0.1.0-alpha.5/docs/install.md)
+on this host. Set `version=v0.1.0-alpha.5`, download the enrollment bundle
+from **Settings → Connections → Self-hosted fleet**, and supply the separate
+`operate` and `admin` bearer values at the setup prompts. Keep the runtime on
+loopback. Pilot defaults to read-only access. To create sandboxes from Fleet,
+grant `runtime.sandboxes.create`, select the `agent` profile, and set a
+positive sandbox limit during setup. Enroll an approval passkey and check
+`sudo pilot status` for console connectivity and runtime reachability.
+
 ## Troubleshoot guest out-of-memory kills
 
 A guest out-of-memory (OOM) kill occurs when a workload exhausts usable memory inside the VM. The runtime exec response includes `guest_oom_kills` when the guest reports an increase during the command. Check that count alongside `exit_code` and output. A shell or task runner can return an ordinary nonzero exit after one of its child processes is killed. The count covers the whole guest during exec. Use the guest kernel log (`dmesg`) to identify the victim when available.
@@ -728,10 +793,15 @@ manual storage repair. Keep `paperplanes-node` running to preserve existing
 VMs. Check the configured volume and SQLite integrity after repair, then start
 `paperplanes-server`. For state placed on the host filesystem or a custom mount,
 use the filesystem owner's recovery procedure if it needs an unmount or repair.
+
 ## Upgrade an enrolled host
 
-Use Fleet's **Upgrade hosts** action for hosts with the current Pilot and
-the host operation service enabled. Install both components from reviewed,
+Fleet's **Upgrade hosts** action requires a ready spare in the same placement
+with matching profiles for runtime upgrades. For a single host, follow the
+[manual upgrade procedure](#upgrade-a-standalone-runtime).
+
+Use Fleet for managed hosts with the current Pilot and the host operation
+service enabled. Install both components from reviewed,
 verified releases before enabling upgrades on an existing host. The installer
 provides the host operation service, timer and executable. For an existing
 managed runtime, an operator can install those files directly from the reviewed
@@ -750,8 +820,8 @@ The file is a map from component to tag to digest:
 
 ~~~json
 {
-  "pilot": { "v0.1.0-alpha.4": "<64 lowercase hex characters>" },
-  "runtime": { "v0.1.0-alpha.12": "<64 lowercase hex characters>" }
+  "pilot": { "v0.1.0-alpha.5": "b5a21005c767dde5b5df18e5478669f535d1ab91433f88bc55892048a2582b9d" },
+  "runtime": { "v0.1.0-alpha.16": "81fcfe0eae3bcbfea4f235485a6f5e7f9a4ebae8e1fae54cd3815cea7f262d1d" }
 }
 ~~~
 
@@ -766,8 +836,7 @@ Runtime upgrades are for the managed hosted layout, with the bundled guest
 image and the existing Firecracker, jailer, profiles and systemd units.
 Choose releases that publish checksummed `guest-protocol` and
 `upgrade-compat.json` matching the installed guest generation and kernel.
-The console requires a ready spare in the same placement with matching
-profiles. Route hosted admissions through the console and suspend any direct
+Route hosted admissions through the console and suspend any direct
 local admissions while upgrading. Pilot restarts leave the runtime and its
 sandboxes running.
 
