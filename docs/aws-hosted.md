@@ -218,7 +218,7 @@ If cloud-init fails, inspect `/var/log/cloud-init-output.log` in the session.
 
 ## 4. Enroll in the console
 
-Go to **Settings → Connections → Self-hosted fleet** and select **Create Pilot
+Go to **Settings → Self-hosted fleet** and select **Create Pilot
 and download bundle**. Obtain your hosted trust file and its exact SHA-256
 through your account's independently verified enrollment channel. Use the data
 origin and zone in `terraform output -json host`, the manifest's region and

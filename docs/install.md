@@ -742,7 +742,7 @@ paperplanes-node -u paperplanes-server</code>.
 Pair runtime `v0.1.0-alpha.16` with Pilot `v0.1.0-alpha.5`. Follow the
 [Pilot install guide](https://github.com/Lasdw6/paperplanes-pilot/blob/v0.1.0-alpha.5/docs/install.md)
 on this host. Set `version=v0.1.0-alpha.5`, download the enrollment bundle
-from **Settings → Connections → Self-hosted fleet**, and supply the separate
+from **Settings → Self-hosted fleet**, and supply the separate
 `operate` and `admin` bearer values at the setup prompts. Keep the runtime on
 loopback. Pilot defaults to read-only access. To create sandboxes from Fleet,
 grant `runtime.sandboxes.create`, select the `agent` profile, and set a
