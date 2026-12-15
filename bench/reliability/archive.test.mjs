@@ -138,6 +138,17 @@ test('failed adapter streams keep bounded recognized diagnostics without free-fo
   assert.doesNotMatch(JSON.stringify(archived), /opaque-|Bearer|Authorization/);
 });
 
+test('fault journal evidence keeps only known sources and diagnostic fields', () => {
+  const message_sha256 = 'a'.repeat(64);
+  const event = archiveEvent({ operation: 'fault', name: 'sqlite-fsync', fault: 1, outcome: 'diagnostics',
+    diagnostics: { sources: [{ source: 'proxy', available: true, entries: [{ at_ms: 10,
+      kind: 'upstream-connection-refused', message_sha256, message: 'opaque-output-secret' }] }] } });
+  const entry = event.diagnostics.sources[0].entries[0];
+  assert.equal(entry.kind, 'upstream-connection-refused');
+  assert.equal(entry.message_sha256, message_sha256);
+  assert.doesNotMatch(JSON.stringify(event), /opaque-output-secret/);
+});
+
 test('dirty YAML and secret shapes in inputs and diagnostics never enter archive bytes', async (t) => {
   const dir = fixture(t);
   const source = join(dir, 'bench', 'reliability');

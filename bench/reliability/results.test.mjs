@@ -9,6 +9,24 @@ const freshContinuity = (events) => replayContinuity(events, 2);
 import { rebootInterruption } from './interruptions.mjs';
 import { confirmedNearFull, confirmedHostMemoryPressure } from './results.mjs';
 
+test('SQLite credits only marked proxy errors covered by an independent server-outage sample', () => {
+  const reply = { operation: 'create', outcome: 'failed', started_ms: 17_980, time_ms: 18_000, status: 502,
+    proxy_upstream_unavailable: true };
+  const typed = { ...reply, status: 503, error: { code: 'storage_unavailable' } };
+  const absent = { unix_ms: 23_500, unavailable: true };
+  const present = { unix_ms: 17_990, unavailable: false };
+  const score = (attempts, samples) => storageAdmissions('sqlite-fsync', attempts, true, samples);
+  assert.deepEqual(score([typed, reply, { ...reply, status: 504 }], [absent]),
+    { ok: true, attempts: 3, committed: 0, rejected: 3 });
+  assert.equal(score([reply], [present]).ok, false);
+  assert.equal(score([reply], [present, absent]).ok, false);
+  assert.equal(score([{ ...reply, proxy_upstream_unavailable: undefined }], [absent]).ok, false);
+  assert.equal(score([reply], [{ ...absent, unix_ms: 24_001 }]).ok, false);
+  assert.equal(score([reply], undefined).ok, false);
+  assert.equal(score([typed], undefined).ok, true);
+  assert.equal(score([reply, { ...reply, status: 201, state: 'running', outcome: 'ok' }], [absent]).ok, false);
+});
+
 test('a reclaimed disk requires a new full window covered by injector and host observations', () => {
   const reserve = 1024 * 1024 * 1024;
   const target = 64 * 1024 * 1024;

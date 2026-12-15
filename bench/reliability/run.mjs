@@ -16,7 +16,7 @@ import { verifyPilotArtifact } from './pilot-artifact.mjs';
 import { replaySoak } from './replay.mjs';
 import { defaultCommandGapMs, nodeContinuity, preservesNode, runtimeIdentity, upgradeCommandGaps } from './runtime-evidence.mjs';
 import { releasePredecessor, runtimeVersionPattern, stagedBaselinePattern, verifyRuntimeReleases } from './runtime-releases.mjs';
-import { attemptFault, checkCredits, confirmedHostMemoryPressure, confirmedNearFull, createOutcome, execOutcome, evidenceFormat, exposure, faultSandboxes, faultScenario, finishSandboxDelete, freshContinuity, hostMemoryReplayVersion, killVmmTargets, leftovers, missingInventories, nodeContinuityCheck, nodeRestartFault, observeSandboxSample, offlineSli, preFaultLosses, recoveryAfter, recoveryProbeRole, releaseGate, replacementGeneration, retiringSandbox, scenarios, scoreFault, simultaneousRoleExposure, SoakCounters, storageAdmissions, summarizeProbes, unexpectedNeighborDeaths, unattributedNetwork, untrackedFindings, verifiedExec, verifyGuestLiveness } from './results.mjs';
+import { attemptFault, checkCredits, confirmedHostMemoryPressure, confirmedNearFull, createOutcome, execOutcome, evidenceFormat, exposure, faultSandboxes, faultScenario, finishSandboxDelete, freshContinuity, killVmmTargets, leftovers, missingInventories, nodeContinuityCheck, nodeRestartFault, observeSandboxSample, offlineSli, preFaultLosses, recoveryAfter, recoveryProbeRole, releaseGate, replacementGeneration, retiringSandbox, scenarios, scoreFault, simultaneousRoleExposure, SoakCounters, storageAdmissions, storageProxyErrorHeader, storageProxyErrorMarker, storageProxyReplayVersion, storageProxySamples, summarizeProbes, unexpectedNeighborDeaths, unattributedNetwork, untrackedFindings, verifiedExec, verifyGuestLiveness } from './results.mjs';
 
 const { values: options } = parseArgs({ options: {
   density: { type: 'string' }, fraction: { type: 'string', default: '0.8' },
@@ -213,10 +213,11 @@ async function snapshot(check = false, timeout) {
   }
   if (activeFault?.elapsed_start_ms !== undefined && requested - started >= activeFault.elapsed_start_ms) {
     activeFault.nodeSamples?.push(result);
+    activeFault.storageHostSamples?.push(result);
     activeFault.pressureHostSamples?.push({ unix_ms: result.unix_ms, sandbox_fs: result.sandbox_fs,
       memory_kib: result.memory_kib, oom_kills: result.oom_kills });
     activeFault.generations.push({ requested, sample_id: result.sample_id, unix_ms: result.unix_ms, services: result.services });
-    if (activeFault.name === 'sqlite-fsync' && result.state_mount?.writable !== true &&
+    if (activeFault.storageHostSamples && result.state_mount?.writable !== true &&
         !result.services['paperplanes-server']) {
       activeFault.state_mount_outages ??= [];
       activeFault.state_mount_outages.push({ unix_ms: result.unix_ms, mount: result.state_mount ?? null });
@@ -352,7 +353,9 @@ async function request(method, path, data, key, timeout = probeTimeoutMs, binary
     });
     const body = response.status === 204 ? undefined : binary && response.ok
       ? Buffer.from(await response.arrayBuffer()) : await response.json().catch(() => undefined);
-    return { status: response.status, body };
+    return { status: response.status, body,
+      ...([502, 504].includes(response.status) && response.headers.get(storageProxyErrorHeader) === storageProxyErrorMarker &&
+        { proxy_upstream_unavailable: true }) };
   } catch (error) {
     return { error: error.cause?.code ?? error.name };
   }
@@ -378,7 +381,7 @@ async function create(role, key = randomUUID(), { retry = false, attempt_id } = 
   if (outcome === 'ok' && !owned) outcome = 'failed';
   const id = outcome === 'ok' ? data.id : undefined;
   record({ operation: 'create', role, id, key, attempt_id, started_ms: wall, outcome, status: reply.status, state: id ? 'running' : undefined,
-    phase: retry ? 'probe-reconcile' : undefined,
+    phase: retry ? 'probe-reconcile' : undefined, proxy_upstream_unavailable: reply.proxy_upstream_unavailable,
     error: reply.error ?? data?.error, duration_ms: performance.now() - at }, at);
   if (!id) return { outcome, ambiguous: reply.status === undefined ||
     (reply.status === 201 && !(owned && data.state === 'dead')) };
@@ -817,6 +820,7 @@ async function faultRun(scheduled) {
     suspendsSessions: observeGuests,
     ...(preserving && { preserves_node: true }),
     ...(observeGuests && { nodeSamples: [], nodeProbes: [] }),
+    ...(['sqlite-fsync', 'sqlite-read-only'].includes(name) && { storageHostSamples: [] }),
     ...(['near-full-sandboxes', 'host-memory-pressure'].includes(name) && { pressureHostSamples: [] }),
     lastOldBootUnixMs: lastHostReceived, pendingRetirementAtStart: [...live.values()].filter(retiringSandbox)
       .map((vm) => vm.id),
@@ -1053,8 +1057,9 @@ async function faultRun(scheduled) {
     if (spec.storage) {
       const apiOffline = fault.state_mount_outages?.some(({ unix_ms }) =>
         unix_ms >= injected.active_from_ms && unix_ms <= injected.active_to_ms) ?? false;
-      const admissions = storageAdmissions(name, during.filter((e) => e.operation === 'create'), apiOffline);
       fault.storage_admissions = during.filter((e) => e.operation === 'create');
+      if (fault.storageHostSamples) fault.storage_proxy_samples = storageProxySamples(injected, fault.storageHostSamples);
+      const admissions = storageAdmissions(name, fault.storage_admissions, apiOffline, fault.storage_proxy_samples);
       check('create behavior during confirmed storage fault', admissions.ok, admissions);
       const guestExec = during.find((e) => e.operation === 'exec' && e.outcome === 'ok' && before.has(e.id));
       check('existing guest service or verified state-mount outage', apiOffline || Boolean(guestExec),
@@ -1289,9 +1294,18 @@ async function faultRun(scheduled) {
     activeFault = undefined;
     fault.end = Date.now();
     fault.elapsed_end_ms = performance.now() - started;
+    if (options.release && !terminalInterruption) {
+      let diagnostics;
+      try {
+        diagnostics = await host(['fault-diagnostics', String(fault.start - 2_000), String(fault.end)], 22_000);
+      } catch (error) {
+        diagnostics = { error: commandFailure(error) };
+      }
+      record({ operation: 'fault', outcome: 'diagnostics', name, fault: fault.index, diagnostics });
+    }
     const { spec: _spec, hook: _hook, events: _events, generations: _generations, suspendsSessions: _suspended,
       fleet: _fleet, oldBoot: _boot, firstNewBoot: _newBoot, pressureHostSamples: _pressureHostSamples,
-      lastOldBootUnixMs: _lastOldBoot, ...result } = fault;
+      lastOldBootUnixMs: _lastOldBoot, storageHostSamples: _storageHostSamples, ...result } = fault;
     faults.push({ ...result, before: [...before] });
     if (interruption || fault.sli_end_elapsed_ms !== undefined) await refreshCounters();
     else save();
@@ -1538,7 +1552,7 @@ async function main() {
   const fault_plan = plan.map(({ hook, ...fault }) => ({ ...fault, hook_evidence: hook && hookEvidence(hook) }));
   const cloneEvidence = cloneHook ? hookEvidence([cloneHook]) : undefined;
   const { provenance, revision } = await archiveInputs(options.out, { run_id: runId,
-    evidence_format: evidenceFormat, replay_version: hostMemoryReplayVersion,
+    evidence_format: evidenceFormat, replay_version: storageProxyReplayVersion,
     options: { ...archivedOptions, seconds, fraction }, density, fault_plan,
     host_helper_sha256: meta.helper_sha256 ?? null, clone_hook_evidence: cloneEvidence, pilot_build: pilotBuild,
     runtime_releases: runtimeReleases });
