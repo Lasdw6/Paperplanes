@@ -10,7 +10,8 @@ import { archiveEvent, archiveHost, archiveLogs, readVerifiedArchive } from './a
 import { publicationChecks, verifiedLeases } from './publication.mjs';
 import { replaySoak } from './replay.mjs';
 import { nodeContinuity, upgradeCommandGaps, upgradeTransitionReplayVersion } from './runtime-evidence.mjs';
-import { faultScenario, hostMemoryReplayVersion, nearFullReplayVersion, nodeContinuityCheck, nodeRestartFault, scenarios } from './results.mjs';
+import { faultScenario, hostMemoryReplayVersion, nearFullReplayVersion, nodeContinuityCheck, nodeRestartFault, scenarios,
+  storageProxyReplayVersion } from './results.mjs';
 
 const duration = 25 * 3_600_000;
 const epoch = 1_760_000_000_000;
@@ -195,7 +196,7 @@ function fixture({ upgrading = true, reattaching = upgrading, compatiblePredeces
       for (const vm of active.filter((vm) => vm.role === 'agent')) exec(vm, t + 2500);
       if (spec.available) probe(t + 3000);
     }
-    if (name === 'host-memory-pressure') snapshot(t + 2500, index);
+    if (name === 'host-memory-pressure' || name === 'sqlite-fsync') snapshot(t + 2500, index);
     if (spec.storage || name === 'spot-notice') {
       const disk = name === 'near-full-sandboxes' || name === 'full-sandboxes';
       const spot = name === 'spot-notice';
@@ -336,6 +337,32 @@ test('memory pressure requires the independent window in v4 and preserves v3 rep
   assert.equal(memoryCheck().passed, true);
   hostSample.oom_kills.oom_kill++;
   assert.equal(memoryCheck().passed, false);
+});
+
+test('v5 replays a marked SQLite proxy outage using the independent host stream', () => {
+  const value = structuredClone(bundle);
+  const step = value.manifest.fault_plan.find(({ name }) => name === 'sqlite-fsync');
+  const attempt = value.events.find((row) => row.operation === 'create' && row.elapsed_ms === step.at * 1000 + 3000);
+  const sample = value.host.find((row) => row.fault === step.index && row.elapsed_ms === step.at * 1000 + 2500);
+  const check = () => replaySoak(value).faults.find(({ name }) => name === step.name).checks
+    .find(({ name }) => name === 'create behavior during confirmed storage fault').passed;
+  const server = sample.services['paperplanes-server'];
+  sample.services['paperplanes-server'] = null;
+  sample.state_mount = null;
+  attempt.status = 502;
+  delete attempt.error;
+  attempt.proxy_upstream_unavailable = true;
+  assert.equal(archiveEvent(attempt).proxy_upstream_unavailable, true);
+
+  value.manifest.replay_version = hostMemoryReplayVersion;
+  assert.equal(check(), false);
+  value.manifest.replay_version = storageProxyReplayVersion;
+  assert.equal(check(), true);
+  sample.services['paperplanes-server'] = server;
+  assert.equal(check(), false);
+  sample.services['paperplanes-server'] = null;
+  delete attempt.proxy_upstream_unavailable;
+  assert.equal(check(), false);
 });
 
 test('publication replays qualified density and soak network evidence', () => {

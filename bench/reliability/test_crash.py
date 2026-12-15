@@ -1,4 +1,5 @@
 import errno
+from datetime import datetime
 import importlib.util
 from io import BytesIO
 import json
@@ -20,6 +21,29 @@ def load(name):
 
 host = load("host")
 hooks = load("hooks")
+
+
+class FaultDiagnosticsTest(unittest.TestCase):
+    def test_collects_redacted_unit_kernel_and_proxy_entries_from_the_window(self):
+        at = 1_797_310_746_000
+        credential = "secret-value.example"
+        output = json.dumps({"__REALTIME_TIMESTAMP": str(at * 1000), "MESSAGE": f"disk I/O error {credential}"})
+        reply = subprocess.CompletedProcess([], 0, stdout=output)
+        with tempfile.TemporaryDirectory() as directory:
+            log = Path(directory) / "proxy-error.log"
+            time = datetime.fromtimestamp(at / 1000).strftime("%Y/%m/%d %H:%M:%S")
+            log.write_text(f"{time} [error] connection refused while connecting to upstream, {credential}\n")
+            with (patch.object(host, "FAULT_PROXY_LOG", log),
+                  patch.object(host.subprocess, "run", return_value=reply) as journal):
+                result = host.fault_diagnostics(at - 1000, at + 1000)
+
+        sources = {source["source"]: source for source in result["sources"]}
+        self.assertEqual(set(sources), {"paperplanes-server", "paperplanes-node", "pilot", "kernel", "proxy"})
+        self.assertTrue(all(source["available"] for source in sources.values()))
+        self.assertEqual(sources["kernel"]["entries"][0]["kind"], "sqlite-io-error")
+        self.assertEqual(sources["proxy"]["entries"][0]["kind"], "upstream-connection-refused")
+        self.assertTrue(any("_TRANSPORT=kernel" in invocation.args[0] for invocation in journal.call_args_list))
+        self.assertNotIn(credential, json.dumps(result))
 
 
 class NearFullDiskTest(unittest.TestCase):

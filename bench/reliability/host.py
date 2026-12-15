@@ -2,6 +2,7 @@
 """Read the benchmark host or inject a fault into its dedicated runtime."""
 import argparse
 from contextlib import closing
+from datetime import datetime
 import errno
 from hashlib import file_digest, sha256
 from http.client import HTTPConnection
@@ -35,6 +36,84 @@ FAULTS = ("kill-node", "kill-server", "kill-vmm", "restart-node", "restart-serve
 SYSTEMD_UNITS = Path("/etc/systemd/system")
 CRASH_UNITS = ("paperplanes-node.socket", "paperplanes-node.service", "paperplanes-server.service")
 CRASH_MARKER = Path("/etc/paperplanes/bench-reliability-crash")
+FAULT_PROXY_LOG = Path("/var/log/nginx/paperplanes-reliability-error.log")
+FAULT_LOG_LIMIT = 200
+FAULT_LOG_PATTERNS = {name: re.compile(pattern, re.IGNORECASE) for name, pattern in (
+    ("sqlite-io-error", r"SQLITE_IOERR|disk I/O error"),
+    ("storage-unavailable", r"storage_unavailable|state storage (?:is )?unavailable"),
+    ("filesystem-read-only", r"read.only file ?system|remounting filesystem read-only"),
+    ("filesystem-journal-aborted", r"aborting journal|detected aborted journal|journal has aborted"),
+    ("block-io-error", r"\b(?:I/O error|Buffer I/O error|blk_update_request|lost async page write)\b"),
+    ("upstream-connection-refused", r"connection refused.*upstream"),
+    ("upstream-timeout", r"upstream timed out|upstream.*connection timed out"),
+    ("upstream-connection-closed", r"upstream prematurely closed connection|connection reset by peer.*upstream"),
+    ("service-stopped", r"^(?:Stopped|Stopping|Deactivated successfully)\b"),
+    ("service-started", r"^(?:Started|Starting)\b"),
+)}
+
+
+def diagnostic_entry(at_ms, message):
+    # The message may contain credentials or network identifiers. Keep the
+    # recognized diagnostic and an identity for the original, never its text.
+    kind = next((name for name, pattern in FAULT_LOG_PATTERNS.items() if pattern.search(message)), "other")
+    return {"at_ms": at_ms, "kind": kind, "message_sha256": sha256(message.encode("utf-8", "replace")).hexdigest()}
+
+
+def journal_diagnostics(since, until, *filters):
+    try:
+        result = subprocess.run(["journalctl", "--no-pager", "--quiet", "--output=json", "--output-fields=MESSAGE",
+                                 f"--since=@{since / 1000:.3f}", f"--until=@{until / 1000:.3f}",
+                                 f"--lines={FAULT_LOG_LIMIT}", *filters],
+                                capture_output=True, text=True, errors="replace", timeout=4, check=True)
+    except (OSError, subprocess.SubprocessError):
+        return {"available": False, "entries": []}
+    entries = []
+    for line in result.stdout.splitlines():
+        try:
+            row = json.loads(line)
+            at_ms = int(row["__REALTIME_TIMESTAMP"]) // 1000
+        except (KeyError, TypeError, ValueError):
+            continue
+        message = row.get("MESSAGE")
+        if isinstance(message, str) and since <= at_ms <= until:
+            entries.append(diagnostic_entry(at_ms, message))
+    return {"available": True, "entries": entries[-FAULT_LOG_LIMIT:]}
+
+
+def proxy_diagnostics(since, until, log):
+    available = False
+    entries = []
+    for path in (log.with_suffix(log.suffix + ".1"), log):
+        try:
+            with path.open("rb") as source:
+                start = max(0, source.seek(0, os.SEEK_END) - 512 * 1024)
+                source.seek(start)
+                if start:
+                    source.readline()
+                raw = source.read(512 * 1024)
+        except OSError:
+            continue
+        available = True
+        for line in raw.decode("utf-8", "replace").splitlines():
+            try:
+                at_ms = int(datetime.strptime(line[:19], "%Y/%m/%d %H:%M:%S").timestamp() * 1000)
+            except ValueError:
+                continue
+            # nginx's error log truncates timestamps to seconds.
+            if at_ms <= until and at_ms + 999 >= since:
+                entries.append(diagnostic_entry(at_ms, line[20:]))
+    return {"available": available, "entries": sorted(entries, key=lambda row: row["at_ms"])[-FAULT_LOG_LIMIT:]}
+
+
+def fault_diagnostics(since, until):
+    if since < 0 or not 0 < until - since <= 3_600_000:
+        raise ValueError("Fault diagnostics require a window up to one hour")
+    return {"sources": [
+        *({"source": name, **journal_diagnostics(since, until, "-u", name + ".service")}
+          for name in ("paperplanes-server", "paperplanes-node", "pilot")),
+        {"source": "kernel", **journal_diagnostics(since, until, "_TRANSPORT=kernel")},
+        {"source": "proxy", **proxy_diagnostics(since, until, FAULT_PROXY_LOG)},
+    ]}
 
 
 def crash_dropin(unit):
@@ -738,6 +817,9 @@ def main():
         sub.add_parser(action).add_argument("run_id", type=lambda value: str(UUID(value)))
     sub.add_parser("boot-id")
     sub.add_parser("package-status")
+    diagnostics = sub.add_parser("fault-diagnostics")
+    diagnostics.add_argument("since", type=int)
+    diagnostics.add_argument("until", type=int)
     marker = sub.add_parser("marker")
     marker.add_argument("sandbox_id", type=lambda value: str(UUID(value)))
     marker.add_argument("token_file", type=Path)
@@ -750,6 +832,8 @@ def main():
         parser.error("Run the collector as root on the dedicated benchmark host")
     if args.action == "package-status":
         result = json.loads(command("bash", str(Path(__file__).with_name("packages.sh")), "status"))
+    elif args.action == "fault-diagnostics":
+        result = fault_diagnostics(args.since, args.until)
     elif args.action == "marker":
         result = read_marker(args.sandbox_id, args.token_file)
     elif args.action in ("crash-arm", "crash-restore", "boot-id"):

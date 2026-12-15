@@ -8,7 +8,7 @@ import { defaultCommandGapMs, measuredRuntimeAttempt, nodeContinuity, preservesN
 import { releasePredecessor } from './runtime-releases.mjs';
 import { attemptFault, checkCredits, confirmedHostMemoryPressure, confirmedNearFull, evidenceFormat, exposure, finishSandboxDelete, leftovers, missingInventories,
   faultScenario, hostMemoryReplayVersion, nearFullReplayVersion, nodeContinuityCheck, nodeRestartFault, observeSandboxSample, offlineSli, preFaultLosses, recoveryAfter, recoveryProbeRole, releaseGate, scenarios, scoreFault,
-  simultaneousRoleExposure, SoakCounters, storageAdmissions, unexpectedNeighborDeaths, unattributedNetwork,
+  simultaneousRoleExposure, SoakCounters, storageAdmissions, storageProxyReplayVersion, storageProxySamples, unexpectedNeighborDeaths, unattributedNetwork,
   untrackedFindings, verifiedExec, verifySandboxLive } from './results.mjs';
 
 const sampleMs = 5_000;
@@ -279,8 +279,11 @@ function replayFault(current, context) {
       !sample.services?.['paperplanes-server']).map((sample) => ({ unix_ms: sample.unix_ms, mount: sample.state_mount }));
     const apiOffline = fault.state_mount_outages.some((sample) => sample.unix_ms >= injected.active_from_ms &&
       sample.unix_ms <= injected.active_to_ms);
+    if (replayVersion >= storageProxyReplayVersion && ['sqlite-fsync', 'sqlite-read-only'].includes(name)) {
+      fault.storage_proxy_samples = storageProxySamples(injected, samples.filter((sample) => sample.fault === index));
+    }
     check('create behavior during confirmed storage fault', undefined,
-      storageAdmissions(name, fault.storage_admissions, apiOffline).ok);
+      storageAdmissions(name, fault.storage_admissions, apiOffline, fault.storage_proxy_samples).ok);
     check('existing guest service or verified state-mount outage', { api_offline: apiOffline,
       guest_exec: during.find((row) => fault.before.includes(row.id) && verifiedExec(row, evidenceFormat)) });
   }
@@ -389,7 +392,7 @@ function replayPilotBuild(manifest, start, finish) {
 }
 
 export function replaySoak({ manifest, events, host }) {
-  if (![1, upgradeTransitionReplayVersion, nearFullReplayVersion, hostMemoryReplayVersion].includes(manifest.replay_version) ||
+  if (![1, upgradeTransitionReplayVersion, nearFullReplayVersion, hostMemoryReplayVersion, storageProxyReplayVersion].includes(manifest.replay_version) ||
       manifest.evidence_format !== evidenceFormat || !events.length || !host.length) return {};
   const duration = manifest.options?.seconds * 1000;
   if (!validTime(duration)) return {};
