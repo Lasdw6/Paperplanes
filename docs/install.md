@@ -15,7 +15,7 @@ and verify the release's checksum file against the pinned SHA-256 below.
 
 ~~~bash
 sudo apt-get update
-sudo apt-get install -y ca-certificates curl git openssl python3
+sudo apt-get install -y ca-certificates curl git jq openssl python3
 git clone --branch v0.1.0-alpha.16 --depth 1 https://github.com/Lasdw6/Paperplanes.git
 cd Paperplanes
 checksums_sha256=81fcfe0eae3bcbfea4f235485a6f5e7f9a4ebae8e1fae54cd3815cea7f262d1d
@@ -67,37 +67,57 @@ for the ten 4 GiB disks and snapshot tests. SQLite uses
 <code>/var/lib/paperplanes/server</code> on a filesystem separate from the
 sandbox mount. For a dedicated SQLite volume, mount ext4 at that path.
 
-For new, blank volumes, identify the devices with <code>lsblk -f</code>, then
-substitute their actual device paths below. Use the state-volume commands and
-entry when provisioning a dedicated SQLite volume.
-Existing ext4 filesystems use a copy and preallocation for each sandbox disk.
+Use `lsblk -f` to identify the devices. Replace the placeholders below and
+format only new, blank volumes. Existing ext4 sandbox filesystems use a copy
+and preallocation for each sandbox disk.
+
+**Sandbox volume (required).** Read the UUID directly from the device after
+formatting. `lsblk -f` can show a blank UUID until udev catches up.
 
 ~~~bash
 sudo apt-get install -y xfsprogs
 sudo mkfs.xfs -m reflink=1 /dev/SANDBOX_DEVICE
-sudo mkfs.ext4 /dev/STATE_DEVICE  # only for a dedicated state volume
-sudo mkdir -p /var/lib/paperplanes-sandboxes /var/lib/paperplanes/server
-lsblk -f
+sudo mkdir -p /var/lib/paperplanes-sandboxes
+sudo blkid -s UUID -o value /dev/SANDBOX_DEVICE
 ~~~
 
-Add the entries to <code>/etc/fstab</code> using the filesystem UUIDs from
-<code>lsblk -f</code>. With <code>nofail</code>, the host can boot and accept
-SSH if a data volume is missing. The installer adds a systemd mount dependency
-for the node's sandbox storage. With the dedicated ext4 entry below, the API
-requires the configured filesystem UUID and verifies the mount before opening
-SQLite.
+Check that `blkid` printed a UUID. Substitute it for `<sandbox-uuid>` in
+`/etc/fstab`. With `nofail`, the host can boot and accept SSH if the volume
+is missing. The installer makes the node depend on the sandbox mount.
 
 ~~~fstab
-UUID=<sandbox-uuid> /var/lib/paperplanes-sandboxes xfs  defaults,nofail 0 0
-# Only with a dedicated state volume:
-UUID=<state-uuid>   /var/lib/paperplanes/server    ext4 defaults,nofail,errors=remount-ro 0 2
+UUID=<sandbox-uuid> /var/lib/paperplanes-sandboxes xfs defaults,nofail 0 0
 ~~~
 
 ~~~bash
 sudo systemctl daemon-reload
 sudo mount /var/lib/paperplanes-sandboxes
-sudo mount /var/lib/paperplanes/server  # only for a dedicated state volume
 ~~~
+
+**Dedicated SQLite volume (optional).** Skip this section if SQLite will
+use the host filesystem.
+
+~~~bash
+sudo mkfs.ext4 /dev/STATE_DEVICE
+sudo mkdir -p /var/lib/paperplanes/server
+sudo blkid -s UUID -o value /dev/STATE_DEVICE
+~~~
+
+Use the nonempty UUID from this device for `<state-uuid>` in a separate
+`/etc/fstab` entry. The API verifies this mount and UUID before opening SQLite.
+
+~~~fstab
+UUID=<state-uuid> /var/lib/paperplanes/server ext4 defaults,nofail,errors=remount-ro 0 2
+~~~
+
+~~~bash
+sudo systemctl daemon-reload
+sudo mount /var/lib/paperplanes/server
+~~~
+
+**Install the runtime.** On a smaller host, [size the warm pool](#profiles-images-and-snapshots)
+before the first install and append `--profiles-dir "$profiles_dir"` to the
+command below.
 
 Run the tagged installer with the same checksum pin. It checks its own
 download of `SHA256SUMS` against the pin before verifying the prebuilt
@@ -372,11 +392,33 @@ clone restore, and per-clone warmup.
 
 ### Profiles, images, and snapshots
 
-Profile definitions are immutable once registered. Before the first install,
-set any custom admission limits or start mode in a profile directory and pass
-<code>--profiles-dir</code>. For an installed definition, keep the existing
-file and copy it to a new profile ID before changing fields. Start both
-services with the new profile available and use its new ID in create calls.
+The bundled `profiles/agent.json` uses snapshot-backed warm starts. By default,
+the node prepares up to `admission.max_per_node` idle clones (16 for `agent`),
+subject to host capacity. Each parked clone reserves CPU, memory and disk.
+On a smaller host, leave room for the host reserve, VM overhead and active
+workloads. Set `start.pool_size` to cap idle clones without lowering the
+sandbox count limit. Choose a value from `0` through `admission.max_per_node`.
+Use `0` to keep the template without an idle pool.
+
+The 16 GiB `c8i.2xlarge` trial used two idle slots. To use that configuration,
+run this from the tagged checkout **before the first install**. It creates a
+directory containing only `agent.json` and preserves the bundled warmup.
+
+~~~bash
+profiles_dir=$(mktemp -d)
+jq '.start.pool_size = 2' profiles/agent.json > "$profiles_dir/agent.json"
+~~~
+
+Append `--profiles-dir "$profiles_dir"` to the
+[install command](#install-and-start-the-services). The installer reads
+`*.json` from that directory instead of the bundled `profiles/` directory
+and copies missing files into `/etc/paperplanes/profiles/`. It leaves existing
+files in place.
+
+Profile definitions are immutable once registered. For an installed definition,
+keep the existing file and copy it to a new profile ID before changing fields.
+Start both services with the new profile available and use its new ID in
+create calls.
 Plan a maintenance window and drain sandboxes using approved deletes before
 restarting the node. Editing a registered definition under its old ID prevents
 the API service from starting.
@@ -394,10 +436,14 @@ the hosted management listener uses `invalid_request`. Move an invalid
 profile file out of the configured directory before restarting. Install and
 select a new profile ID with a valid count.
 
-The bundled <code>agent</code> profile uses snapshot-backed warm starts
-on fresh installs. On startup the node boots a private template for each
-warm profile with egress blocked. The guest bootstrap flushes the disk
-and the node captures the template before systemd starts the API.
+The node prepares each warm template in the background with egress blocked.
+The guest bootstrap flushes the disk before the node captures the snapshot.
+The API can be ready while `/v0/healthz` still reports `preparing` for `agent`
+under `recovery.warm_pools`. During preparation, new sandboxes fall back to
+a cold boot from the verified base image and run the same identity initialization
+and warmup checks. Once the template is ready, the node can restore it even
+when the idle pool is empty.
+
 Warm profiles require a guest image that supports the clone bootstrap
 protocol. Use trusted images without credentials or tenant data baked in.
 Startup logs report preparation failures. Already registered profiles
@@ -437,17 +483,10 @@ workload's egress rules.
 It rebuilds templates when the node restarts or the image, kernel, or
 workload definition changes. [Firecracker snapshot security](https://github.com/firecracker-microvm/firecracker/blob/v1.14.1/docs/snapshotting/snapshot-support.md#snapshot-security-and-uniqueness)
 
-A warm profile prepares paused clones up to its <code>max_per_node</code>,
-subject to available host memory, disk, file descriptors and network slots.
-Host capacity errors report the profile's clone count limit as
-<code>warm profile slots</code>. Set <code>"pool_size": 2</code> to cap the
-idle pool at two clones or
-<code>"pool_size": 0</code> to use the template without a pool. The node builds
-templates and refills pools in the background. While the first template is
-being prepared, creates boot from the verified base image and run the same
-identity initialization and warmup checks. Once the template is available,
-creates can restore it when the pool is empty. Foreground operations can
-reclaim idle clones under host capacity pressure.
+The node refills the idle pool in the background as host memory, disk, file
+descriptors and network slots allow. Host capacity errors report the profile's
+clone count limit as `warm profile slots`. Foreground operations can reclaim
+idle clones under host capacity pressure.
 
 If the node restarts, it discards running and starting VMs, cleans up their
 resources and releases the slots. Completed snapshots persist.
@@ -502,9 +541,9 @@ inventory](#verify-the-installation) before reopening admissions. For a live
 upgrade, confirm that the original sandbox IDs still respond.
 
 To update an existing Pilot on the same host, use the [Pilot binary install
-steps](https://github.com/Lasdw6/paperplanes-pilot/blob/v0.1.0-alpha.5/docs/install.md#1-verify-and-install-the-pilot-binary)
+steps](https://github.com/Lasdw6/paperplanes-pilot/blob/main/docs/install.md#1-verify-and-install-the-pilot-binary)
 with `version=v0.1.0-alpha.5`. Preserve the enrollment and journal. For hosted
-installations, follow the [authority key and state upgrade instructions](https://github.com/Lasdw6/paperplanes-pilot/blob/v0.1.0-alpha.5/docs/hosted-enrollment.md)
+installations, follow the [authority key and state upgrade instructions](https://github.com/Lasdw6/paperplanes-pilot/blob/main/docs/hosted-enrollment.md)
 before restarting Pilot. Check `sudo -u pilot pilot check-config`, restart
 `pilot.service`, and verify `sudo pilot status`.
 
@@ -740,7 +779,7 @@ paperplanes-node -u paperplanes-server</code>.
 ## Connect to the Paperplanes console
 
 Pair runtime `v0.1.0-alpha.16` with Pilot `v0.1.0-alpha.5`. Follow the
-[Pilot install guide](https://github.com/Lasdw6/paperplanes-pilot/blob/v0.1.0-alpha.5/docs/install.md)
+[Pilot install guide](https://github.com/Lasdw6/paperplanes-pilot/blob/main/docs/install.md)
 on this host. Set `version=v0.1.0-alpha.5`, download the enrollment bundle
 from **Settings → Self-hosted fleet**, and supply the separate
 `operate` and `admin` bearer values at the setup prompts. Keep the runtime on
@@ -874,10 +913,13 @@ let running work finish. Delete retained sandboxes through their normal
 approval flow. Move any protected sandboxes to safety before retiring the host.
 Export any data and logs you need to retain.
 
-In the console, open **Settings**, find the enrollment under **Pilot**, and
-choose **Revoke**. Verify the enrollment shows **Revoked**. Do this before
-removing certificates so the console can invalidate the active and staged
-renewal certificates and disconnect the host.
+In **Settings → Self-hosted fleet**, choose **Revoke** and approve with a
+passkey registered for that Pilot. If setup stopped before registration,
+follow [Pilot step 5](https://github.com/Lasdw6/paperplanes-pilot/blob/main/docs/install.md#5-revoke-an-incomplete-manual-enrollment).
+Verify that the enrollment shows **Revoked** before removing certificates.
+Revocation invalidates the active and staged renewal certificates and
+disconnects the host. Rotating the Pilot certificate leaves the enrollment
+active and does not satisfy `--enrollment-revoked`.
 
 On the runtime host, run `sudo paperplanes-uninstall --approved --enrollment-revoked`.
 If the installed release predates that command, run `sudo bash install/uninstall.sh
