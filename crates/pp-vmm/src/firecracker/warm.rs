@@ -120,6 +120,12 @@ impl ProfileSlot {
             ) => error,
             Err(error) => return Err(error),
         };
+        // Without a recovered pool the worker holds the cache lock while it
+        // builds the template, so waiting here would turn a real capacity
+        // rejection into a deadline error.
+        if self.recovered.get().is_none() && self.preparing.load(Ordering::Acquire) {
+            return Err(error);
+        }
         // The worker may have published a template and reserved the last slot
         // while the request was moving from the recovered pool to cold admission.
         let cache = self.lock_cache(id, check)?;
@@ -1630,6 +1636,33 @@ mod tests {
 
     fn ignore_abandon(_: Uuid, _: &Arc<Machine>) -> Result<(), VmmError> {
         panic!("unexpected adoption cleanup")
+    }
+
+    #[test]
+    fn cold_capacity_during_unrecovered_preparation_returns_without_the_cache_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = pooled_machine(Uuid::new_v4(), dir.path()).record.config.clone();
+        let slot = ProfileSlot::default();
+        slot.preparing.store(true, Ordering::Release);
+        // The preparation worker holds the cache lock while it builds the template.
+        let _held = slot.cache.lock().unwrap();
+        let capacity = VmmError::HostCapacity {
+            resource: WARM_PROFILE_SLOTS,
+            limit: 4,
+            current: 4,
+        };
+        assert!(matches!(
+            slot.prepared_after_cold_fallback(
+                Err(capacity),
+                Uuid::new_v4(),
+                &config,
+                CreateCheck::default()
+            ),
+            Err(VmmError::HostCapacity {
+                resource: WARM_PROFILE_SLOTS,
+                ..
+            })
+        ));
     }
 
     #[test]
