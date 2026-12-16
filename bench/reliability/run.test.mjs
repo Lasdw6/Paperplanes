@@ -151,7 +151,7 @@ test('fixture selects a dispatched CI victim and only waits for removed IDs', ()
 async function runFaultScenario(t, name, admissionLimit,
   { probeInterruption, retirement, replayRetiredProbe, lockedConfirmation, restartHook,
     seconds = 1800, faultAt = 15, postRecoveryLoss, preexistingPid, collateralDeath, failPause, reattachNode,
-    naturalFinish = false, cloneFailure = false } = {}) {
+    naturalFinish = false, cloneFailure = false, parkedVmmVictim = false } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'paperplanes-probes-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const out = join(dir, 'soak');
@@ -180,7 +180,7 @@ process.exitCode = 101;
     'paperplanes-server': { sha256: runtimeSha, flags: { '--max-sandboxes': String(admissionLimit) } },
   } };
   writeFileSync(density, JSON.stringify({ tier: 'agent', completed_at: true,
-    knee: { last_pass: collateralDeath ? 4 : reattachNode ? 3 : name === 'kill-vmm' ? 2 : 1 }, host: metadata }));
+    knee: { last_pass: collateralDeath || parkedVmmVictim ? 4 : reattachNode ? 3 : name === 'kill-vmm' ? 2 : 1 }, host: metadata }));
   const plan = join(dir, 'plan.json');
   const hook = join(dir, 'restart-hook');
   if (name === 'upgrade') {
@@ -282,7 +282,9 @@ else if (action === 'fault') {
   const active_to_ms = active_from_ms + (immediate ? 0 : Number(hold) * 1000);
   const dispatched = process.argv.slice(10).filter((_, i) => i % 2 === 1);
   const ciIds = fs.existsSync(collateralFile) ? JSON.parse(fs.readFileSync(collateralFile, 'utf8')) : [];
-  const { victim, removed } = fixtureDeaths(dispatched, ciIds);
+  const { active } = JSON.parse(fs.readFileSync(${JSON.stringify(liveFile)}, 'utf8'));
+  const parked = ${parkedVmmVictim} && dispatched.find(id => active[id]?.labels['bench.reliability.role'] === 'parked');
+  const { victim, removed } = parked ? { victim: parked, removed: [parked] } : fixtureDeaths(dispatched, ciIds);
   const evidence = { applied: true, active_from_ms, active_to_ms, dispatch_ms, nearly_full: name === 'near-full-sandboxes',
     ...(name === 'near-full-sandboxes' ? { reserve_bytes: 1024 * 1024 * 1024, available_bytes: 100, max_available_bytes: 100,
       near_full_start_sample: 0, top_ups: [], near_full_samples: Array.from({ length: Number(hold) * 4 + 1 }, (_, offset) =>
@@ -364,6 +366,13 @@ else if (action === 'fault') {
     const body = [];
     for await (const chunk of request) body.push(chunk);
     if (path.pathname === '/healthz') return reply(200, {});
+    if (parkedVmmVictim) {
+      const { victim } = JSON.parse(readOptional(windowFile) ?? '{}');
+      if (victim && live.delete(victim)) saveLive();
+      if (id && id === victim && ['pause', 'resume', 'exec'].includes(command)) {
+        return reply(410, { error: { code: 'sandbox_dead', message: 'sandbox VM exited' } });
+      }
+    }
     if (request.method === 'DELETE') {
       if (id === workloadId && retirement === 'during-audit') {
         writeFileSync(deleteStartedFile, '');
@@ -467,7 +476,7 @@ else if (action === 'fault') {
         }
         return reply(200, { exit_code: 0, stdout: vm.marker });
       }
-      if (id === firstCi && argv[3] !== 'reliability') {
+      if (!parkedVmmVictim && id === firstCi && argv[3] !== 'reliability') {
         await waitForLog(hostFile, (sample) => sample.mock_victim === id);
         live.delete(id);
         saveLive();
@@ -821,6 +830,20 @@ test('reattaching node restart witnesses every guest and restores parked state',
   assert.ok(events.some((row) => row.id === parked && row.operation === 'pause' && row.outcome === 'ok' &&
     row.elapsed_ms > post.elapsed_ms));
 });
+
+test('kill-vmm retires a parked lane at dispatch before the host confirms the victim loss',
+  { ...fixtureOptions, timeout: 120_000 }, async (t) => {
+    const { report, events } = await runFaultScenario(t, 'kill-vmm', 6, { parkedVmmVictim: true, faultAt: 19 });
+    const [fault] = report.faults;
+    const victim = events.find((event) => event.id === fault.injection.victim && event.operation === 'create');
+    assert.equal(victim.role, 'parked');
+    assert.ok(events.some((event) => event.id === victim.id && event.operation === 'pause' && event.outcome === 'ok'));
+    const attempts = events.filter((event) => event.id === victim.id && event.elapsed_ms >= fault.elapsed_start_ms &&
+      ['pause', 'resume', 'exec'].includes(event.operation));
+    assert.deepEqual(attempts.map(({ operation, status }) => ({ operation, status })), []);
+    assert.ok(events.some((event) => event.id === victim.id && event.outcome === 'planned-loss'));
+    assert.equal(fault.status, 'pass');
+  });
 
 test('a live upgrade resumes workload sessions before scoring their real heartbeats', { ...fixtureOptions, timeout: 120_000 }, async (t) => {
   const { report, events, samples } = await runFaultScenario(t, 'upgrade', 4, { reattachNode: true, seconds: 80, naturalFinish: true });
