@@ -174,6 +174,7 @@ struct Machine {
     spawned: AtomicBool,
     warm_profile: Option<String>,
     recovered_internal: bool,
+    recovered_internal_paused: bool,
     updated_disk_rate_limit: Mutex<Option<DiskRateLimit>>,
 }
 
@@ -471,6 +472,7 @@ impl Firecracker {
                 spawned: AtomicBool::new(true),
                 warm_profile,
                 recovered_internal: internal,
+                recovered_internal_paused: internal && paused,
                 backup_resume_failed,
                 reattached_paused: AtomicBool::new(paused && !internal),
                 updated_disk_rate_limit: Mutex::new(saved_limit),
@@ -653,6 +655,7 @@ impl Firecracker {
             clone_pending: AtomicBool::new(warm_profile.is_some()),
             warm_profile,
             recovered_internal: false,
+            recovered_internal_paused: false,
             updated_disk_rate_limit: Mutex::new(None),
         });
         let _lifecycle = machine.lifecycle.lock().map_err(lock_error)?;
@@ -3349,6 +3352,7 @@ mod tests {
             spawned: AtomicBool::new(true),
             warm_profile: None,
             recovered_internal: false,
+            recovered_internal_paused: false,
             updated_disk_rate_limit: Mutex::new(None),
         }
     }

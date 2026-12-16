@@ -859,3 +859,160 @@ fn warm_pool_clone_isolation_refill_and_crash_recovery() {
     vmm.delete(replacement).unwrap();
     assert!(vmm.inventory().unwrap().is_empty());
 }
+
+#[test]
+#[ignore = "requires Firecracker, KVM and an isolated root-owned test fixture"]
+fn full_warm_profile_keeps_admitting_after_node_sigkill() {
+    use std::sync::mpsc;
+
+    const TEST: &str =
+        "firecracker::warm::metal_tests::full_warm_profile_keeps_admitting_after_node_sigkill";
+    let fixture = Fixture::from_env();
+    let ready = fixture.directory.join("full-pool-ready.json");
+    let profile = |vmm: &Firecracker| {
+        let (mut profile, config) = profile_and_config(vmm);
+        profile.admission.max_per_node = NonZeroU32::new(4).unwrap();
+        let config = profile_machine_config(&profile, config.image);
+        (profile, config)
+    };
+    let slots = |vmm: &Firecracker| {
+        vmm.machines()
+            .unwrap()
+            .values()
+            .filter(|vm| vm.warm_profile.as_deref() == Some("agent"))
+            .map(|vm| vm.record.slot)
+            .collect::<HashSet<_>>()
+    };
+    let customer_identity = |vmm: &Firecracker, id| {
+        let instance = vmm.machine(id).unwrap().record.id;
+        let pid = fs::read_to_string(
+            cgroup_root()
+                .join(instance.to_string())
+                .join("cgroup.procs"),
+        )
+        .unwrap()
+        .trim()
+        .parse::<u32>()
+        .unwrap();
+        (
+            instance,
+            pid,
+            exec(vmm, id, "cat /proc/sys/kernel/random/boot_id"),
+        )
+    };
+
+    if env::var_os("PP_FULL_WARM_POOL_CHILD").is_some() {
+        let vmm = fixture.open_with_density(4);
+        let (profile, config) = profile(&vmm);
+        vmm.prepare_warm_profiles(std::slice::from_ref(&profile))
+            .unwrap();
+        let slot = vmm.warm.slot(&profile.id).unwrap();
+        wait_for(|| slot.cache.lock().unwrap().pool.len() == 4);
+        let customers = [
+            start(&vmm, &profile, &config),
+            start(&vmm, &profile, &config),
+        ];
+        let identities = customers.map(|id| customer_identity(&vmm, id));
+        let idle = slot.cache.lock().unwrap().pool.clone();
+        assert_eq!(idle.len(), 2);
+        assert_eq!(slots(&vmm).len(), 4);
+        super::super::write_json(&ready, &(customers, identities, idle, slots(&vmm))).unwrap();
+        loop {
+            thread::park();
+        }
+    }
+
+    let mut child = CrashChild(
+        Command::new(env::current_exe().unwrap())
+            .args(["--ignored", "--exact", TEST])
+            .env("PP_FULL_WARM_POOL_CHILD", "1")
+            .spawn()
+            .unwrap(),
+    );
+    wait_for(|| {
+        assert!(child.0.try_wait().unwrap().is_none());
+        ready.exists()
+    });
+    type CustomerIdentity = (Uuid, u32, String);
+    let (customers, identities, idle, before): (
+        [Uuid; 2],
+        [CustomerIdentity; 2],
+        Vec<Uuid>,
+        HashSet<u16>,
+    ) = super::super::read_json(&ready).unwrap();
+    child.kill();
+
+    let vmm = fixture.open_with_density(4);
+    let (profile, config) = profile(&vmm);
+    assert_eq!(slots(&vmm), before);
+    let block_once = |hook: &TestHook| {
+        let (entered, waiting) = mpsc::channel();
+        let (resume, blocked) = mpsc::channel();
+        *hook.lock().unwrap() = Some(Box::new(move || {
+            entered.send(()).unwrap();
+            blocked.recv_timeout(Duration::from_secs(60)).unwrap();
+        }));
+        (waiting, resume)
+    };
+    let slot = vmm.warm.slot(&profile.id).unwrap();
+    let (template_waiting, resume_template) = block_once(&slot.before_recovered_template);
+    vmm.prepare_warm_profiles(std::slice::from_ref(&profile))
+        .unwrap();
+    template_waiting
+        .recv_timeout(Duration::from_secs(20))
+        .unwrap();
+    {
+        let cache = slot.cache.lock().unwrap();
+        assert!(slot.preparing.load(Ordering::Acquire));
+        assert!(cache.base.is_none());
+        assert_eq!(
+            cache.pool.iter().copied().collect::<HashSet<_>>(),
+            idle.iter().copied().collect()
+        );
+    }
+    for (id, identity) in customers.iter().zip(&identities) {
+        assert_eq!(customer_identity(&vmm, *id), *identity);
+    }
+
+    // Both creates must use the original clones while the worker is blocked.
+    let customer = start(&vmm, &profile, &config);
+    let temporary = start(&vmm, &profile, &config);
+    for id in [customer, temporary] {
+        assert!(idle.contains(&vmm.machine(id).unwrap().record.id));
+    }
+    vmm.delete(temporary).unwrap();
+    assert_eq!(slots(&vmm).len(), before.len() - 1);
+
+    thread::scope(|scope| {
+        let (cold_waiting, resume_cold) = block_once(&slot.before_cold_start);
+        let pending = scope.spawn(|| start(&vmm, &profile, &config));
+        cold_waiting.recv_timeout(Duration::from_secs(20)).unwrap();
+        // The create has missed the recovered pool. Let refill take the last
+        // slot before allowing it to attempt cold admission.
+        resume_template.send(()).unwrap();
+        wait_for(|| !slot.cache.lock().unwrap().pool.is_empty());
+        assert_eq!(slots(&vmm).len(), before.len());
+        let refilled = slot.cache.lock().unwrap().pool[0];
+        resume_cold.send(()).unwrap();
+        let probe = pending.join().unwrap();
+        assert_eq!(vmm.machine(probe).unwrap().record.id, refilled);
+        assert_eq!(exec(&vmm, probe, "printf recovered"), "recovered");
+        assert_eq!(slots(&vmm).len(), before.len());
+        vmm.delete(probe).unwrap();
+    });
+
+    for _ in 0..2 {
+        let probe = start(&vmm, &profile, &config);
+        assert_eq!(exec(&vmm, probe, "printf recovered"), "recovered");
+        assert_eq!(slots(&vmm).len(), before.len());
+        vmm.delete(probe).unwrap();
+    }
+    wait_for(|| {
+        !slot.preparing.load(Ordering::Acquire) && slot.cache.lock().unwrap().pool.len() == 1
+    });
+    assert_eq!(slots(&vmm).len(), before.len());
+    vmm.shutdown_warm_pool().unwrap();
+    for id in customers.into_iter().chain([customer]) {
+        vmm.delete(id).unwrap();
+    }
+}
