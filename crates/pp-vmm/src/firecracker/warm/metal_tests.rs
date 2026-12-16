@@ -859,3 +859,122 @@ fn warm_pool_clone_isolation_refill_and_crash_recovery() {
     vmm.delete(replacement).unwrap();
     assert!(vmm.inventory().unwrap().is_empty());
 }
+
+#[test]
+#[ignore = "requires Firecracker, KVM and an isolated root-owned test fixture"]
+fn full_warm_profile_keeps_admitting_after_node_sigkill() {
+    const TEST: &str =
+        "firecracker::warm::metal_tests::full_warm_profile_keeps_admitting_after_node_sigkill";
+    let fixture = Fixture::from_env();
+    let ready = fixture.directory.join("full-pool-ready.json");
+    let profile = |vmm: &Firecracker| {
+        let (mut profile, config) = profile_and_config(vmm);
+        profile.admission.max_per_node = NonZeroU32::new(4).unwrap();
+        let config = profile_machine_config(&profile, config.image);
+        (profile, config)
+    };
+    let slots = |vmm: &Firecracker| {
+        vmm.machines()
+            .unwrap()
+            .values()
+            .filter(|vm| vm.warm_profile.as_deref() == Some("agent"))
+            .map(|vm| vm.record.slot)
+            .collect::<HashSet<_>>()
+    };
+    let customer_identity = |vmm: &Firecracker, id| {
+        let instance = vmm.machine(id).unwrap().record.id;
+        let pid = fs::read_to_string(
+            cgroup_root()
+                .join(instance.to_string())
+                .join("cgroup.procs"),
+        )
+        .unwrap()
+        .trim()
+        .parse::<u32>()
+        .unwrap();
+        (
+            instance,
+            pid,
+            exec(vmm, id, "cat /proc/sys/kernel/random/boot_id"),
+        )
+    };
+
+    if env::var_os("PP_FULL_WARM_POOL_CHILD").is_some() {
+        let vmm = fixture.open_with_density(4);
+        let (profile, config) = profile(&vmm);
+        vmm.prepare_warm_profiles(std::slice::from_ref(&profile))
+            .unwrap();
+        let slot = vmm.warm.slot(&profile.id).unwrap();
+        wait_for(|| slot.cache.lock().unwrap().pool.len() == 4);
+        let customers = [
+            start(&vmm, &profile, &config),
+            start(&vmm, &profile, &config),
+        ];
+        let identities = customers.map(|id| customer_identity(&vmm, id));
+        let idle = slot.cache.lock().unwrap().pool.clone();
+        assert_eq!(idle.len(), 2);
+        assert_eq!(slots(&vmm).len(), 4);
+        super::super::write_json(&ready, &(customers, identities, idle, slots(&vmm))).unwrap();
+        loop {
+            thread::park();
+        }
+    }
+
+    let mut child = CrashChild(
+        Command::new(env::current_exe().unwrap())
+            .args(["--ignored", "--exact", TEST])
+            .env("PP_FULL_WARM_POOL_CHILD", "1")
+            .spawn()
+            .unwrap(),
+    );
+    wait_for(|| {
+        assert!(child.0.try_wait().unwrap().is_none());
+        ready.exists()
+    });
+    type CustomerIdentity = (Uuid, u32, String);
+    let (customers, identities, idle, before): (
+        [Uuid; 2],
+        [CustomerIdentity; 2],
+        Vec<Uuid>,
+        HashSet<u16>,
+    ) = super::super::read_json(&ready).unwrap();
+    child.kill();
+
+    let vmm = fixture.open_with_density(4);
+    let (profile, config) = profile(&vmm);
+    assert_eq!(slots(&vmm), before);
+    vmm.prepare_warm_profiles(std::slice::from_ref(&profile))
+        .unwrap();
+    let slot = vmm.warm.slot(&profile.id).unwrap();
+    assert_eq!(
+        slot.cache
+            .lock()
+            .unwrap()
+            .pool
+            .iter()
+            .copied()
+            .collect::<HashSet<_>>(),
+        idle.into_iter().collect()
+    );
+    for (id, identity) in customers.iter().zip(&identities) {
+        assert_eq!(customer_identity(&vmm, *id), *identity);
+    }
+
+    // One customer create uses a recovered clone while three fresh
+    // create/exec probes take turns in the remaining slot.
+    let customer = start(&vmm, &profile, &config);
+    for _ in 0..3 {
+        let probe = start(&vmm, &profile, &config);
+        assert_eq!(exec(&vmm, probe, "printf recovered"), "recovered");
+        assert_eq!(slots(&vmm).len(), before.len());
+        vmm.delete(probe).unwrap();
+    }
+    wait_for(|| {
+        !slot.preparing.load(Ordering::Acquire) && slot.cache.lock().unwrap().pool.len() == 1
+    });
+    assert_eq!(slots(&vmm).len(), before.len());
+    vmm.shutdown_warm_pool().unwrap();
+    for id in customers.into_iter().chain([customer]) {
+        vmm.delete(id).unwrap();
+    }
+}

@@ -1,6 +1,7 @@
 use super::{
     Firecracker, GuestTiming, MAX_SLOTS, MEMORY, Machine, SnapshotFiles, VM_STATE,
-    WARM_PROFILE_SLOTS, driver_error, lock_error, lock_for_create, retry, unix_time_ns,
+    WARM_PROFILE_SLOTS, driver_error, lock_error, lock_for_create, read_json, retry, unix_time_ns,
+    write_json,
 };
 use crate::{
     CreateCheck, CreatePhase, MachineConfig, PreparedImage, Snapshot, Vmm, VmmError,
@@ -9,16 +10,17 @@ use crate::{
 use pp_api::{RecoveryCheck, RecoveryErrorClass, WarmPoolStatus};
 use pp_guest::{Reply, Request};
 use pp_profile::{Profile, StartMode};
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     fs::{self, File},
     io::{self, Read},
     num::NonZeroU32,
     os::unix::fs::{MetadataExt, PermissionsExt, chown},
     path::{Path, PathBuf},
     sync::{
-        Arc, Condvar, Mutex,
+        Arc, Condvar, Mutex, OnceLock,
         atomic::{AtomicBool, Ordering},
     },
     thread::{self, JoinHandle},
@@ -31,9 +33,11 @@ struct ProfileSlot {
     cache: Mutex<ProfileCache>,
     refill_done: Condvar,
     preparing: AtomicBool,
+    recovered: OnceLock<IdleClone>,
 }
 const REFILL_INTERVAL: Duration = Duration::from_millis(250);
 const PREPARE_RETRY: Duration = Duration::from_secs(5);
+const IDLE_CLONE_RECORD: &str = "warm-clone.json";
 
 impl ProfileSlot {
     fn lock_cache(
@@ -80,6 +84,29 @@ impl ProfileSlot {
             CreatePhase::record_debug(id, "warm_refill_wait", started.elapsed());
         }
         Ok(None)
+    }
+
+    fn recover_pool(
+        &self,
+        mut candidates: Vec<(Uuid, IdleClone)>,
+        signature: &Signature,
+        target: usize,
+    ) -> Result<Vec<Uuid>, VmmError> {
+        candidates.sort_unstable_by_key(|(id, _)| *id);
+        let mut cache = self.cache.lock().map_err(lock_error)?;
+        for (id, record) in candidates {
+            if cache.pool.len() == target {
+                break;
+            }
+            if record.signature != *signature
+                || self.recovered.get().is_some_and(|first| *first != record)
+            {
+                continue;
+            }
+            self.recovered.get_or_init(|| record);
+            cache.pool.push(id);
+        }
+        Ok(cache.pool.clone())
     }
 }
 
@@ -221,10 +248,16 @@ struct Base {
     recoverable_init: bool,
 }
 
-#[derive(PartialEq)]
+#[derive(Clone, Deserialize, PartialEq, Serialize)]
 struct Signature {
     config: Vec<u8>,
     assets: [(u64, u64, i64, i64); 2],
+}
+
+#[derive(Deserialize, PartialEq, Serialize)]
+struct IdleClone {
+    signature: Signature,
+    recoverable_init: bool,
 }
 
 impl Signature {
@@ -297,9 +330,12 @@ impl WarmStarts {
         let started = Instant::now();
         let slot = self.slot(profile)?;
         CreatePhase::record_debug(id, "warm_profile_lookup", started.elapsed());
-        if slot.preparing.load(Ordering::Acquire) {
-            drop(lookup);
-            return CloneLaunch {
+        let abandon = |id, machine: &Arc<Machine>| {
+            let _lifecycle = machine.lifecycle.lock().map_err(lock_error)?;
+            vmm.remove_locked(id, machine, true)
+        };
+        let cold_start = || {
+            CloneLaunch {
                 id,
                 warmup,
                 config: &config,
@@ -309,12 +345,43 @@ impl WarmStarts {
                 recoverable_init: config.image.agent_protocol
                     >= pp_guest::CONCURRENT_GUEST_PROTOCOL,
             }
-            .cold(vmm, profile);
-        }
-        let abandon = |id, machine: &Arc<Machine>| {
-            let _lifecycle = machine.lifecycle.lock().map_err(lock_error)?;
-            vmm.remove_locked(id, machine, true)
+            .cold(vmm, profile)
         };
+        if slot.preparing.load(Ordering::Acquire) {
+            let Some(recovered) = slot.recovered.get() else {
+                drop(lookup);
+                return cold_start();
+            };
+            let mut cache = slot.lock_cache(id, check)?;
+            if cache.base.is_none() {
+                let adopted =
+                    if recovered.signature == Signature::new(&config).map_err(driver_error)? {
+                        cache.last_launch_or_eviction = Some(Instant::now());
+                        cache.claim(id, &vmm.machines, check, &abandon, || {
+                            vmm.check_warm_admission()
+                        })?
+                    } else {
+                        None
+                    };
+                drop(cache);
+                drop(lookup);
+                if let Some(adopted) = adopted {
+                    let machine = adopted.persist(Machine::assign_sandbox)?;
+                    let launch = CloneLaunch {
+                        id,
+                        warmup,
+                        config: &config,
+                        check,
+                        recoverable_init: recovered.recoverable_init,
+                    };
+                    if launch.complete(vmm, &machine, true)?.is_none() {
+                        return Ok(());
+                    }
+                }
+                return cold_start();
+            }
+            // A replacement template was published while this create waited.
+        }
         let mut cache = slot.lock_cache(id, check)?;
         check.check()?;
         cache.last_launch_or_eviction = Some(Instant::now());
@@ -421,6 +488,7 @@ impl WarmStarts {
                 Instant::now(),
             ));
         }
+        self.recover_pools(vmm, &pools)?;
         pools.sort_by_key(|(_, pool, _)| std::cmp::Reverse(pool.target));
         if !pools.is_empty() {
             let vmm = Arc::downgrade(vmm);
@@ -471,6 +539,65 @@ impl WarmStarts {
                     }
                 })
                 .map_err(driver_error)?);
+        }
+        Ok(())
+    }
+
+    fn recover_pools(
+        &self,
+        vmm: &Firecracker,
+        profiles: &[(Profile, PoolProfile, Instant)],
+    ) -> Result<(), VmmError> {
+        let machines = vmm.machines()?.clone();
+        let mut retained = HashSet::new();
+        for (profile, pool, _) in profiles {
+            let candidates: Vec<_> = machines
+                .iter()
+                .filter(|(_, vm)| {
+                    vm.recovered_internal_paused
+                        && vm.warm_profile.as_deref() == Some(pool.id.as_str())
+                })
+                .filter_map(|(&id, vm)| {
+                    if vm.process_exited().ok() != Some(false) {
+                        return None;
+                    }
+                    let record =
+                        read_json::<IdleClone>(&vm.directory.join(IDLE_CLONE_RECORD)).ok()?;
+                    Some((id, record))
+                })
+                .collect();
+            if candidates.is_empty() {
+                continue;
+            }
+            let signature = vmm.prepare_image(&profile.guest).and_then(|image| {
+                let config = vmm.configure_warm_root(profile_machine_config(profile, image))?;
+                Signature::new(&config).map_err(driver_error)
+            });
+            let Ok(signature) = signature else {
+                // An unavailable or changed image cannot validate retained clones.
+                // The normal template worker can retry preparation later.
+                continue;
+            };
+            let active = machines
+                .values()
+                .filter(|vm| {
+                    !vm.internal.load(Ordering::Acquire)
+                        && vm.warm_profile.as_deref() == Some(pool.id.as_str())
+                })
+                .count();
+            let spare = (profile.admission.max_per_node.get() as usize).saturating_sub(active);
+            retained.extend(pool.slot.recover_pool(
+                candidates,
+                &signature,
+                pool.target.min(spare),
+            )?);
+        }
+        // A recovered internal VM either belongs to an adoptable pool or must
+        // give up its registry slot before any profile worker starts refilling.
+        for (id, vm) in machines {
+            if vm.recovered_internal && !retained.contains(&id) {
+                vmm.delete(id)?;
+            }
         }
         Ok(())
     }
@@ -561,9 +688,33 @@ impl WarmStarts {
         ))?;
         let check = CreateCheck::cancellable(&self.stopping);
         let slot = self.slot(&profile.id)?;
+        let id = Uuid::new_v4();
+        if let Some(recovered) = slot.recovered.get() {
+            // The recovered pool remains available while the replacement
+            // template takes a snapshot outside the published pool lock.
+            let base = self.base(
+                vmm,
+                id,
+                &config,
+                &mut ProfileCache::default(),
+                prefetch,
+                check,
+            )?;
+            let mut cache = slot.cache.lock().map_err(lock_error)?;
+            if recovered.signature != base.signature
+                || recovered.recoverable_init != base.recoverable_init
+            {
+                while let Some(&id) = cache.pool.last() {
+                    vmm.delete(id)?;
+                    cache.pool.pop();
+                }
+            }
+            cache.base = Some(base);
+            drop(cache);
+            return Ok(slot);
+        }
         {
             let mut cache = slot.cache.lock().map_err(lock_error)?;
-            let id = Uuid::new_v4();
             self.base(
                 vmm,
                 id,
@@ -598,10 +749,13 @@ impl WarmStarts {
                 return Ok(true);
             }
         }
-        let recovered = vmm
-            .machines()?
-            .iter()
-            .find_map(|(&id, machine)| machine.recovered_internal.then_some(id));
+        let recovered = vmm.machines()?.iter().find_map(|(&id, machine)| {
+            (machine.recovered_internal
+                && id == machine.record.id
+                && machine.internal.load(Ordering::Acquire)
+                && !machine.removing.load(Ordering::Acquire))
+            .then_some(id)
+        });
         if let Some(id) = recovered {
             vmm.delete(id)?;
             return Ok(true);
@@ -841,18 +995,30 @@ fn refill_one(vmm: &Firecracker, pool: &PoolProfile, background: bool) -> Result
     } else {
         CreateCheck::default()
     };
-    let restored = vmm.restore_at(
-        id,
-        &base.config,
-        SnapshotFiles::Template(&base.directory, &pool.id),
-        true,
-        check,
-    );
+    let restored = vmm
+        .restore_at(
+            id,
+            &base.config,
+            SnapshotFiles::Template(&base.directory, &pool.id),
+            true,
+            check,
+        )
+        .and_then(|vm| {
+            let idle = IdleClone {
+                signature: base.signature.clone(),
+                recoverable_init: base.recoverable_init,
+            };
+            if let Err(error) = write_json(&vm.directory.join(IDLE_CLONE_RECORD), &idle) {
+                vmm.delete(id)?;
+                return Err(driver_error(error));
+            }
+            Ok(())
+        });
     let mut cache = pool.slot.cache.lock().map_err(lock_error)?;
     cache.refilling = false;
     pool.slot.refill_done.notify_all();
     match restored {
-        Ok(_) => {}
+        Ok(()) => {}
         Err(VmmError::HostCapacity { .. }) => return Ok(Refill::Deferred),
         Err(error) => return Err(error),
     }
@@ -1229,6 +1395,34 @@ mod tests {
         assert!(cache.can_refill(2, 98, 100));
     }
 
+    #[test]
+    fn recovery_registers_only_compatible_clones_within_the_remaining_slots() {
+        let slot = ProfileSlot::default();
+        let signature = Signature {
+            config: b"profile".to_vec(),
+            assets: [(1, 2, 3, 4); 2],
+        };
+        let mut stale = signature.clone();
+        stale.assets[0].3 += 1;
+        let id = Uuid::from_u128;
+        let record = |signature, recoverable_init| IdleClone {
+            signature,
+            recoverable_init,
+        };
+        let candidates = vec![
+            (id(5), record(signature.clone(), true)),
+            (id(4), record(signature.clone(), true)),
+            (id(3), record(signature.clone(), false)),
+            (id(2), record(signature.clone(), true)),
+            (id(1), record(stale, true)),
+        ];
+        let retained = slot.recover_pool(candidates, &signature, 2).unwrap();
+        assert_eq!(retained, [id(2), id(4)]);
+        let cache = slot.cache.lock().unwrap();
+        assert_eq!(cache.pool, retained);
+        assert!(!cache.can_refill(4, 2, 4));
+    }
+
     fn pooled_machine(pooled: Uuid, directory: &Path) -> Arc<Machine> {
         let mut profile = pp_profile::built_in_profiles().unwrap().remove(0);
         profile.egress.allowlist.clear();
@@ -1274,6 +1468,7 @@ mod tests {
             spawned: AtomicBool::new(true),
             warm_profile: Some("agent".into()),
             recovered_internal: false,
+            recovered_internal_paused: false,
             updated_disk_rate_limit: Mutex::new(None),
         })
     }
