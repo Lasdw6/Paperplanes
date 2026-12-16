@@ -138,12 +138,14 @@ fails. The runtime tag includes the installer that accepts the checksum pin,
 so omit `runtime.installer_commit` from the manifest for this pair.
 
 ~~~bash
-runtime_tag='v0.1.0-alpha.16'
+runtime_tag='v0.1.0-alpha.17'
+runtime_checksums_sha256='c043a188c5cdc73682ba50d7cef64fcef693ae0bbf7e18777f03a4a27c4332c7'
 pilot_tag='v0.1.0-alpha.5'
 downloads=$(mktemp -d)
 r=Lasdw6/Paperplanes
 p=Lasdw6/paperplanes-pilot
 gh release download "$runtime_tag" -R "$r" -D "$downloads" -p SHA256SUMS
+printf '%s  %s\n' "$runtime_checksums_sha256" "$downloads/SHA256SUMS" | sha256sum --check
 gh release download "$pilot_tag" -R "$p" -D "$downloads" -p pilot-linux-x86_64.tar.gz
 gh attestation verify "$downloads/SHA256SUMS" -R "$r" \
   --signer-workflow "$r/.github/workflows/release.yml" --source-ref "refs/tags/$runtime_tag"
@@ -158,7 +160,7 @@ Update the release fields under `deployment` in `deployment.tfvars.json`.
 
 | Field | Value |
 | --- | --- |
-| `runtime.tag` | `v0.1.0-alpha.16` |
+| `runtime.tag` | `v0.1.0-alpha.17` |
 | `runtime.commit` | Full commit printed by `git rev-parse` |
 | `runtime.checksums_sha256` | SHA-256 of the verified `SHA256SUMS` |
 | `pilot.tag` | `v0.1.0-alpha.5` |
