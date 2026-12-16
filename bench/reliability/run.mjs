@@ -16,7 +16,7 @@ import { verifyPilotArtifact } from './pilot-artifact.mjs';
 import { replaySoak } from './replay.mjs';
 import { defaultCommandGapMs, nodeContinuity, preservesNode, runtimeIdentity, upgradeCommandGaps } from './runtime-evidence.mjs';
 import { releasePredecessor, runtimeVersionPattern, stagedBaselinePattern, verifyRuntimeReleases } from './runtime-releases.mjs';
-import { attemptFault, checkCredits, confirmedHostMemoryPressure, confirmedNearFull, createOutcome, execOutcome, evidenceFormat, exposure, faultSandboxes, faultScenario, finishSandboxDelete, freshContinuity, killVmmTargets, leftovers, missingInventories, nodeContinuityCheck, nodeRestartFault, observeSandboxSample, offlineSli, preFaultLosses, recoveryAfter, recoveryProbeRole, releaseGate, replacementGeneration, retiringSandbox, scenarios, scoreFault, simultaneousRoleExposure, SoakCounters, storageAdmissions, storageProxyErrorHeader, storageProxyErrorMarker, storageProxyReplayVersion, storageProxySamples, summarizeProbes, unexpectedNeighborDeaths, unattributedNetwork, untrackedFindings, verifiedExec, verifyGuestLiveness } from './results.mjs';
+import { attemptFault, checkCredits, confirmedHostMemoryPressure, confirmedNearFull, createOutcome, execOutcome, evidenceFormat, exposure, faultSandboxes, faultScenario, finishSandboxDelete, freshContinuity, killVmmTargets, leftovers, missingInventories, nodeContinuityCheck, nodeRestartFault, observeSandboxSample, offlineSli, plannedLossReplayVersion, preFaultLosses, recoveryAfter, recoveryProbeRole, releaseGate, replacementGeneration, retiringSandbox, scenarios, scoreFault, simultaneousRoleExposure, SoakCounters, storageAdmissions, storageProxyErrorHeader, storageProxyErrorMarker, storageProxySamples, summarizeProbes, unexpectedNeighborDeaths, unattributedNetwork, untrackedFindings, verifiedExec, verifyGuestLiveness } from './results.mjs';
 
 const { values: options } = parseArgs({ options: {
   density: { type: 'string' }, fraction: { type: 'string', default: '0.8' },
@@ -67,12 +67,13 @@ const probeIntervalMs = Number(options['probe-interval-ms']);
 const maxCommandGapMs = Number(options['max-command-gap-ms']);
 const known = new Set();
 const live = new Map();
+const plannedLosses = new Map();
 const history = [];
 const networkHistory = {};
 const hostTrends = new Map();
 const interruptions = [];
 const hostLost = new AbortController();
-let counters = new SoakCounters();
+let counters = new SoakCounters(plannedLossReplayVersion);
 let counterRefresh = Promise.resolve();
 let eventsDuringRefresh;
 let terminalInterruption;
@@ -107,7 +108,7 @@ function record(event, at = performance.now()) {
   if (started === undefined) return;
   const row = { time_ms: Date.now(), elapsed_ms: at - started, observed_elapsed_ms: performance.now() - started, ...event };
   if (row.operation !== 'fault' || row.fault === undefined) {
-    row.fault = attemptFault(row, activeFault ? [...faults, activeFault] : faults);
+    row.fault = attemptFault(row, activeFault ? [...faults, activeFault] : faults, plannedLosses);
   }
   appendFileSync(join(options.out, 'events.jsonl'), JSON.stringify(archiveEvent(row)) + '\n');
   counters.add(row, deadline - started, interruptions, evidenceFormat);
@@ -126,10 +127,11 @@ function refreshCounters() {
     // Independent host evidence can arrive after affected requests were logged.
     const file = join(options.out, 'events.jsonl');
     const input = createReadStream(file, { end: statSync(file).size - 1 });
-    const updated = new SoakCounters();
+    const updated = new SoakCounters(plannedLossReplayVersion);
     const windows = [...interruptions];
     const faultWindows = activeFault ? [...faults, { ...activeFault }] : [...faults];
-    const add = (row) => updated.add({ ...row, fault: attemptFault(row, faultWindows) }, deadline - started, windows, evidenceFormat);
+    const add = (row) => updated.add({ ...row, fault: attemptFault(row, faultWindows, plannedLosses) },
+      deadline - started, windows, evidenceFormat);
     eventsDuringRefresh = [];
     try {
       for await (const line of createInterface({ input, crlfDelay: Infinity })) {
@@ -394,6 +396,8 @@ async function create(role, key = randomUUID(), { retry = false, attempt_id } = 
 }
 
 async function guest(vm, phase, argv, { timeout = 15_000, expectedTimeout = false, stdout, attempt_id } = {}) {
+  if (vm.pendingVmmLoss) await vm.pendingVmmLoss;
+  if (vm.plannedLoss) return false;
   const at = performance.now();
   const wall = Date.now();
   const reply = await request('POST', '/' + vm.id + '/exec', { argv, timeout_ms: timeout },
@@ -429,6 +433,8 @@ async function transfer(vm) {
   const bytes = randomBytes(64 * 1024);
   const path = '/' + vm.id + '/files?path=/root/.paperplanes-reliability-transfer';
   for (const [operation, method, data] of [['upload', 'PUT', bytes], ['download', 'GET', undefined]]) {
+    if (vm.pendingVmmLoss) await vm.pendingVmmLoss;
+    if (vm.plannedLoss) return;
     const at = performance.now();
     const started_ms = Date.now();
     const reply = await request(method, path, data, undefined, probeTimeoutMs, true);
@@ -440,6 +446,8 @@ async function transfer(vm) {
 }
 
 async function pause(vm, pauseVm) {
+  if (vm.pendingVmmLoss) await vm.pendingVmmLoss;
+  if (vm.plannedLoss) return false;
   const at = performance.now();
   const started_ms = Date.now();
   if (!pauseVm && vm.pausedAt !== undefined) {
@@ -511,8 +519,8 @@ async function cleanup() {
 
 const active = () => !stopped && performance.now() < deadline;
 
-async function until(at) {
-  while (active()) {
+async function until(at, vm) {
+  while (active() && !vm?.plannedLoss) {
     const remaining = at - performance.now();
     if (remaining <= 0) return;
     await sleep(Math.min(500, remaining));
@@ -536,14 +544,15 @@ async function session(vm, firstExec, lifetime, interval) {
   const waitForSessions = async () => {
     while (active() && activeFault?.suspendsSessions) await sleep(100);
   };
-  while (active() && !vm.death && (performance.now() < end || activeFault?.before.has(vm.id))) {
+  const available = () => active() && !vm.death && !vm.plannedLoss;
+  while (available() && (performance.now() < end || activeFault?.before.has(vm.id))) {
     if (activeFault?.suspendsSessions) await waitForSessions();
-    if (!active() || vm.death) break;
+    if (!available()) break;
     if (vm.role === 'parked') await workloadMutation(pause(vm, true));
-    await until(activeFault?.before.has(vm.id) ? performance.now() + interval : Math.min(end, performance.now() + interval));
-    if (!active() || vm.death) break;
+    await until(activeFault?.before.has(vm.id) ? performance.now() + interval : Math.min(end, performance.now() + interval), vm);
+    if (!available()) break;
     if (activeFault?.suspendsSessions) await waitForSessions();
-    if (!active() || vm.death) break;
+    if (!available()) break;
     if (vm.role === 'parked' && !await workloadMutation(pause(vm, false))) continue;
     await heartbeat(vm);
     if (vm.role === 'agent' && laps % 4 === 0) await transfer(vm);
@@ -565,6 +574,7 @@ async function lane(roles, duration, index) {
   let turn = 0;
   let retiring;
   while (active()) {
+    if (retiring?.plannedLoss) retiring = undefined;
     if (retiring) {
       if (preserveForFault(retiring)) {
         await until(performance.now() + sampleMs);
@@ -593,10 +603,11 @@ async function lane(roles, duration, index) {
           : role === 'agent' ? (4 + (index % 3)) * 3_600_000 : 30 * 60_000;
         await session(vm, hasSeed, lifetime, duration < 3_600_000 ? 10_000 : 30_000);
       }
+      if (vm.plannedLoss) continue;
       if (!terminalInterruption && !vm.death && !preserveForFault(vm) && !await workloadMutation(destroy(vm))) retiring = vm;
       // Wait for host evidence instead of hiding a fault victim with an API DELETE.
-      while (active() && !vm.death && preserveForFault(vm)) await until(performance.now() + sampleMs);
-      if (!vm.death && live.has(vm.id) && !retiring && active() && !await workloadMutation(destroy(vm))) retiring = vm;
+      while (active() && !vm.death && !vm.plannedLoss && preserveForFault(vm)) await until(performance.now() + sampleMs, vm);
+      if (!vm.death && !vm.plannedLoss && live.has(vm.id) && !retiring && active() && !await workloadMutation(destroy(vm))) retiring = vm;
     }
     await until(performance.now() + (vm ? 500 : 2000));
   }
@@ -838,6 +849,13 @@ async function faultRun(scheduled) {
   let guests;
   let guestBefore;
   let continuityReady;
+  let vmmSelection;
+  const releaseVmmSelection = () => {
+    if (!vmmSelection) return;
+    for (const vm of victims) delete vm.pendingVmmLoss;
+    vmmSelection.resolve();
+    vmmSelection = undefined;
+  };
   if (spec.losesFleet || preserving || name.startsWith('restart-') || name === 'upgrade') {
     workloadAdmission = Promise.withResolvers();
     fault.admission_pause_unix_ms = start;
@@ -912,6 +930,16 @@ async function faultRun(scheduled) {
     fault.injection_unix_ms = injectingAt;
     const dispatch = performance.now();
     fault.elapsed_start_ms = dispatch - started;
+    if (spec.losesFleet) {
+      for (const id of fault.fleet) {
+        const vm = live.get(id);
+        if (vm) vm.plannedLoss = true;
+      }
+    } else if (name === 'kill-vmm') {
+      // The host selects the exact victim. Wait before issuing work on any candidate.
+      vmmSelection = Promise.withResolvers();
+      for (const vm of victims) vm.pendingVmmLoss = vmmSelection.promise;
+    }
     if (service) generationDeadline = Math.min(deadline, dispatch + spec.max_ms + (spec.pilot ? hold * 1000 : 0));
     record({ operation: 'fault', outcome: 'inject', name, fault: fault.index, time_ms: injectingAt,
       before_sample_id: beforeHost?.sample_id, fleet: fault.fleet_before_injection,
@@ -937,6 +965,18 @@ async function faultRun(scheduled) {
     }
     const injected = fault.injection = await injecting;
     record({ operation: 'fault', outcome: 'injection-result', name, fault: fault.index, injection: injected });
+    if (injected.applied === true) {
+      if (name === 'kill-vmm' && !fault.vmm_targets.includes(injected.victim)) {
+        throw new Error('The injector selected a VMM outside the dispatched targets');
+      }
+      const lost = spec.losesFleet ? fault.fleet : name === 'kill-vmm' ? [injected.victim] : [];
+      for (const id of lost) {
+        plannedLosses.set(id, { index: fault.index, elapsed_start_ms: fault.elapsed_start_ms });
+        const vm = live.get(id);
+        if (vm) vm.plannedLoss = true;
+      }
+    }
+    releaseVmmSelection();
     if (name === 'upgrade' && injected.installed === true) {
       const requested = performance.now();
       const observed = await host(['runtime-build'], 30_000);
@@ -1257,6 +1297,7 @@ async function faultRun(scheduled) {
       check('post-hook API health', health?.status === 200, health?.status ?? null);
     }
   } finally {
+    releaseVmmSelection();
     if (resumed.length && !terminalInterruption) {
       try {
         await restorePausedGuests();
@@ -1552,7 +1593,7 @@ async function main() {
   const fault_plan = plan.map(({ hook, ...fault }) => ({ ...fault, hook_evidence: hook && hookEvidence(hook) }));
   const cloneEvidence = cloneHook ? hookEvidence([cloneHook]) : undefined;
   const { provenance, revision } = await archiveInputs(options.out, { run_id: runId,
-    evidence_format: evidenceFormat, replay_version: storageProxyReplayVersion,
+    evidence_format: evidenceFormat, replay_version: plannedLossReplayVersion,
     options: { ...archivedOptions, seconds, fraction }, density, fault_plan,
     host_helper_sha256: meta.helper_sha256 ?? null, clone_hook_evidence: cloneEvidence, pilot_build: pilotBuild,
     runtime_releases: runtimeReleases });

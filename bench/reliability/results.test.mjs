@@ -7,7 +7,7 @@ const recoveryAfter = (events, origin, options) => replayRecovery(events, origin
 const freshContinuity = (events) => replayContinuity(events, 2);
 
 import { rebootInterruption } from './interruptions.mjs';
-import { confirmedNearFull, confirmedHostMemoryPressure } from './results.mjs';
+import { confirmedNearFull, confirmedHostMemoryPressure, plannedLossReplayVersion } from './results.mjs';
 
 test('SQLite credits only marked proxy errors covered by an independent server-outage sample', () => {
   const reply = { operation: 'create', outcome: 'failed', started_ms: 17_980, time_ms: 18_000, status: 502,
@@ -88,9 +88,10 @@ test('retiring sandboxes stay out of fault injection cohorts', () => {
   const agent = { id: 'agent', role: 'agent', durable: true };
   const parked = { id: 'parked', role: 'parked', durable: true };
   const retiring = { id: 'ci', role: 'ci', durable: true, deleteStarted: 1 };
+  const planned = { id: 'planned', role: 'ci', durable: true, plannedLoss: true };
   assert.equal(retiringSandbox(retiring), true);
   assert.equal(retiringSandbox({ durable: true, deleting: true }), false);
-  assert.deepEqual(faultSandboxes(new Map(Object.entries({ agent, parked, ci: retiring })), 'kill-vmm'),
+  assert.deepEqual(faultSandboxes(new Map(Object.entries({ agent, parked, ci: retiring, planned })), 'kill-vmm'),
     [agent, parked]);
   assert.deepEqual(killVmmTargets(faultSandboxes(new Map([['agent', agent], ['ci', retiring]]), 'kill-vmm')), []);
 });
@@ -145,6 +146,21 @@ test('host interruption accounting retains normal outages and post-reboot data-p
   assert.equal(counters.steady.summarize(0).delete.failed, 1);
   assert.equal(counters.all.summarize(0).exec.failed, 1);
   assert.equal(counters.all.summarize(0).survival.planned_deaths, 1);
+});
+
+test('v6 keeps an unrelated typed 410 during a verified reboot in the steady failures', () => {
+  const reboot = { elapsed_start_ms: 5, elapsed_end_ms: 20 };
+  const windows = [{ index: 1, elapsed_start_ms: 6, elapsed_end_ms: 30 }];
+  const losses = new Map([['victim', { index: 1, elapsed_start_ms: 6 }]]);
+  const counters = new SoakCounters(plannedLossReplayVersion);
+  for (const id of ['victim', 'other']) {
+    const event = { id, operation: 'resume', outcome: 'failed', status: 410, elapsed_ms: 10, duration_ms: 1,
+      error: { code: 'sandbox_dead' } };
+    counters.add({ ...event, fault: attemptFault(event, windows, losses) }, 100, [reboot], 2);
+  }
+  assert.equal(counters.all.summarize(0).resume.failed, 2);
+  assert.equal(counters.steady.summarize(0).resume.failed, 1);
+  assert.equal(counters.interruptions.size, 0);
 });
 
 test('only typed capacity rejections leave the create denominator', () => {
