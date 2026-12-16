@@ -593,7 +593,9 @@ fn assert_disk_burst_and_sustained_share(vmm: &Firecracker, id: Uuid) {
         .iter()
         .map(|ns| rate(std::slice::from_ref(ns)))
         .collect::<Vec<_>>();
-    let sustained = rate(&elapsed[2..]);
+    // At twice the sustained rate, spending the 3 GiB grant takes 6 GiB
+    // of writes. Measure sustained throughput after those first three windows.
+    let sustained = rate(&elapsed[3..]);
     println!("2 GiB write windows (MiB/s): {rates:.1?}");
     assert!(rates[0] > 175.0, "initial write should spend credits");
     assert!(
