@@ -863,6 +863,8 @@ fn warm_pool_clone_isolation_refill_and_crash_recovery() {
 #[test]
 #[ignore = "requires Firecracker, KVM and an isolated root-owned test fixture"]
 fn full_warm_profile_keeps_admitting_after_node_sigkill() {
+    use std::sync::mpsc;
+
     const TEST: &str =
         "firecracker::warm::metal_tests::full_warm_profile_keeps_admitting_after_node_sigkill";
     let fixture = Fixture::from_env();
@@ -943,27 +945,63 @@ fn full_warm_profile_keeps_admitting_after_node_sigkill() {
     let vmm = fixture.open_with_density(4);
     let (profile, config) = profile(&vmm);
     assert_eq!(slots(&vmm), before);
+    let block_once = |hook: &TestHook| {
+        let (entered, waiting) = mpsc::channel();
+        let (resume, blocked) = mpsc::channel();
+        *hook.lock().unwrap() = Some(Box::new(move || {
+            entered.send(()).unwrap();
+            blocked.recv_timeout(Duration::from_secs(60)).unwrap();
+        }));
+        (waiting, resume)
+    };
+    let slot = vmm.warm.slot(&profile.id).unwrap();
+    let (template_waiting, resume_template) = block_once(&slot.before_recovered_template);
     vmm.prepare_warm_profiles(std::slice::from_ref(&profile))
         .unwrap();
-    let slot = vmm.warm.slot(&profile.id).unwrap();
-    assert_eq!(
-        slot.cache
-            .lock()
-            .unwrap()
-            .pool
-            .iter()
-            .copied()
-            .collect::<HashSet<_>>(),
-        idle.into_iter().collect()
-    );
+    template_waiting
+        .recv_timeout(Duration::from_secs(20))
+        .unwrap();
+    {
+        let cache = slot.cache.lock().unwrap();
+        assert!(slot.preparing.load(Ordering::Acquire));
+        assert!(cache.base.is_none());
+        assert_eq!(
+            cache.pool.iter().copied().collect::<HashSet<_>>(),
+            idle.iter().copied().collect()
+        );
+    }
     for (id, identity) in customers.iter().zip(&identities) {
         assert_eq!(customer_identity(&vmm, *id), *identity);
     }
 
-    // One customer create uses a recovered clone while three fresh
-    // create/exec probes take turns in the remaining slot.
+    // Both creates must use the original clones while the worker is blocked.
     let customer = start(&vmm, &profile, &config);
-    for _ in 0..3 {
+    let temporary = start(&vmm, &profile, &config);
+    for id in [customer, temporary] {
+        assert!(idle.contains(&vmm.machine(id).unwrap().record.id));
+    }
+    vmm.delete(temporary).unwrap();
+    assert_eq!(slots(&vmm).len(), before.len() - 1);
+
+    thread::scope(|scope| {
+        let (cold_waiting, resume_cold) = block_once(&slot.before_cold_start);
+        let pending = scope.spawn(|| start(&vmm, &profile, &config));
+        cold_waiting.recv_timeout(Duration::from_secs(20)).unwrap();
+        // The create has missed the recovered pool. Let refill take the last
+        // slot before allowing it to attempt cold admission.
+        resume_template.send(()).unwrap();
+        wait_for(|| !slot.cache.lock().unwrap().pool.is_empty());
+        assert_eq!(slots(&vmm).len(), before.len());
+        let refilled = slot.cache.lock().unwrap().pool[0];
+        resume_cold.send(()).unwrap();
+        let probe = pending.join().unwrap();
+        assert_eq!(vmm.machine(probe).unwrap().record.id, refilled);
+        assert_eq!(exec(&vmm, probe, "printf recovered"), "recovered");
+        assert_eq!(slots(&vmm).len(), before.len());
+        vmm.delete(probe).unwrap();
+    });
+
+    for _ in 0..2 {
         let probe = start(&vmm, &profile, &config);
         assert_eq!(exec(&vmm, probe, "printf recovered"), "recovered");
         assert_eq!(slots(&vmm).len(), before.len());
