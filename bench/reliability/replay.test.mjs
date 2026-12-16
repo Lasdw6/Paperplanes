@@ -10,8 +10,8 @@ import { archiveEvent, archiveHost, archiveLogs, readVerifiedArchive } from './a
 import { publicationChecks, verifiedLeases } from './publication.mjs';
 import { replaySoak } from './replay.mjs';
 import { nodeContinuity, upgradeCommandGaps, upgradeTransitionReplayVersion } from './runtime-evidence.mjs';
-import { faultScenario, hostMemoryReplayVersion, nearFullReplayVersion, nodeContinuityCheck, nodeRestartFault, scenarios,
-  storageProxyReplayVersion } from './results.mjs';
+import { faultScenario, hostMemoryReplayVersion, nearFullReplayVersion, nodeContinuityCheck, nodeRestartFault,
+  plannedLossReplayVersion, scenarios, storageProxyReplayVersion } from './results.mjs';
 
 const duration = 25 * 3_600_000;
 const epoch = 1_760_000_000_000;
@@ -38,7 +38,7 @@ function privateRunnerNetwork() {
 }
 
 function fixture({ upgrading = true, reattaching = upgrading, compatiblePredecessor = upgrading,
-  stagedBaseline = false, duration: soakDuration = duration } = {}) {
+  stagedBaseline = false, parkedVmmVictim = false, duration: soakDuration = duration } = {}) {
   let next = 100;
   const bootChanges = [[0, uuid(5)]];
   const serviceNames = ['paperplanes-server', 'paperplanes-node', 'pilot'];
@@ -149,10 +149,11 @@ function fixture({ upgrading = true, reattaching = upgrading, compatiblePredeces
     const before_sample_id = snapshot(t - 1000);
     const cohort = active.map(({ id, instance_id, role }) => ({ id, role, instance_id, sha256: sha('a') }));
     const agent = active.find((vm) => vm.role === 'agent');
+    const vmmVictim = parkedVmmVictim ? active.find((vm) => vm.role === 'parked') : active[0];
     mark(t, { operation: 'fault', outcome: 'start', name, fault: index });
     mark(t + 100, { operation: 'fault', outcome: 'inject', name, fault: index, before_sample_id, cohort,
       fleet: spec.losesFleet || preserving || name === 'upgrade' ? active.map((vm) => vm.id) : undefined,
-      ids: name === 'kill-vmm' ? [active[0].id] : undefined });
+      ids: name === 'kill-vmm' ? [vmmVictim.id] : undefined });
     if (spec.service) {
       const pid = pids[spec.service].at(-1)[1];
       mark(t + 50, { operation: 'fault', outcome: 'generation-captured', name, fault: index, service: spec.service,
@@ -183,10 +184,10 @@ function fixture({ upgrading = true, reattaching = upgrading, compatiblePredeces
       active.length = 0;
     }
     if (name === 'kill-vmm') {
-      const victim = active.shift();
-      injection.victim = victim.id;
-      injection.instance_id = victim.instance_id;
-      victim.end = t + 2000;
+      active.splice(active.indexOf(vmmVictim), 1);
+      injection.victim = vmmVictim.id;
+      injection.instance_id = vmmVictim.instance_id;
+      vmmVictim.end = t + 2000;
     }
     if (spec.losesFleet || name === 'kill-vmm') {
       snapshot(t + 8000, index);
@@ -363,6 +364,70 @@ test('v5 replays a marked SQLite proxy outage using the independent host stream'
   sample.services['paperplanes-server'] = null;
   delete attempt.proxy_upstream_unavailable;
   assert.equal(check(), false);
+});
+
+function addDeadRequest(value, operation, id, at, code = 'sandbox_dead') {
+  const { role } = value.events.find((row) => row.operation === 'create' && row.id === id);
+  value.events.push(archiveEvent({ operation, id, role, status: 410, outcome: 'failed',
+    ...(operation === 'exec' && { phase: 'heartbeat' }),
+    error: { code, message: 'sandbox VM exited' }, elapsed_ms: at, duration_ms: 1.5,
+    observed_elapsed_ms: at + 1.5, started_ms: epoch + at, time_ms: epoch + at + 1.5 }));
+}
+
+test('v6 attributes the parked victim’s two typed 410s after kill-vmm recovery to the exact loss', () => {
+  const value = fixture({ parkedVmmVictim: true });
+  const { injection, sli_end_elapsed_ms: cutoff } = replaySoak(value).faults.find(({ name }) => name === 'kill-vmm');
+  addDeadRequest(value, 'resume', injection.victim, cutoff + 868);
+  addDeadRequest(value, 'pause', injection.victim, cutoff + 870);
+  addDeadRequest(value, 'exec', injection.victim, cutoff + 872);
+  addDeadRequest(value, 'download', injection.victim, cutoff + 874);
+  value.manifest.replay_version = storageProxyReplayVersion;
+  assert.deepEqual(replaySoak(value).gate.failed.filter((name) => ['pause', 'resume'].includes(name)), ['pause', 'resume']);
+
+  value.manifest.replay_version = plannedLossReplayVersion;
+  const replay = replaySoak(value);
+  assert.ok(replay.gate && !replay.gate.failed.some((name) => ['pause', 'resume'].includes(name)));
+  assert.equal(replay.slis.steady.pause.failed, 0);
+  assert.equal(replay.slis.steady.resume.failed, 0);
+  assert.equal(replay.slis.steady.exec.failed, 0);
+  assert.equal(replay.slis.steady.file_transfer.failed, 0);
+});
+
+test('v6 rejects a premature 410, the wrong sandbox, and an untyped 410', () => {
+  const base = fixture({ parkedVmmVictim: true });
+  const step = base.events.find((row) => row.name === 'kill-vmm' && row.outcome === 'inject');
+  const { injection, sli_end_elapsed_ms: cutoff } = replaySoak(base).faults.find(({ name }) => name === 'kill-vmm');
+  const neighbor = step.cohort.find(({ id, role }) => id !== injection.victim && role === 'parked').id;
+  for (const [id, at, code] of [[injection.victim, step.elapsed_ms - 10, 'sandbox_dead'],
+    [neighbor, cutoff - 2, 'sandbox_dead'], [injection.victim, cutoff + 868, 'runtime_error']]) {
+    const value = structuredClone(base);
+    value.manifest.replay_version = plannedLossReplayVersion;
+    addDeadRequest(value, 'pause', id, at, code);
+    addDeadRequest(value, 'upload', id, at, code);
+    const replayed = replaySoak(value);
+    assert.ok(replayed.gate?.failed.includes('pause'), `${id} at ${at} with ${code}`);
+    assert.equal(replayed.slis.steady.file_transfer.failed, 1, `${id} at ${at} with ${code}`);
+  }
+});
+
+test('v6 credits typed 410s for proven fleet losses and rejects them for reattached guests', () => {
+  const value = fixture({ upgrading: false });
+  for (const name of ['kill-node', 'restart-node', 'reboot', 'crash-host']) {
+    const dispatch = value.events.find((row) => row.name === name && row.outcome === 'inject');
+    const fault = replaySoak(value).faults.find((row) => row.name === name);
+    const victim = dispatch.cohort.find(({ role }) => role === 'parked').id;
+    addDeadRequest(value, 'resume', victim, fault.sli_end_elapsed_ms + 868);
+  }
+  value.manifest.replay_version = plannedLossReplayVersion;
+  const replay = replaySoak(value);
+  assert.equal(replay.slis?.steady.resume.failed, 0);
+  assert.equal(replay.slis.all.resume.failed, 4);
+  const preserving = fixture();
+  const dispatch = preserving.events.find((row) => row.name === 'kill-node' && row.outcome === 'inject');
+  const { sli_end_elapsed_ms: cutoff } = replaySoak(preserving).faults.find((row) => row.name === 'kill-node');
+  preserving.manifest.replay_version = plannedLossReplayVersion;
+  addDeadRequest(preserving, 'resume', dispatch.cohort.find(({ role }) => role === 'parked').id, cutoff + 868);
+  assert.ok(replaySoak(preserving).gate?.failed.includes('resume'));
 });
 
 test('publication replays qualified density and soak network evidence', () => {

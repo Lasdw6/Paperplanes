@@ -4,6 +4,7 @@ export const recoveryProbeRole = 'recovery-probe';
 export const nearFullReplayVersion = 3;
 export const hostMemoryReplayVersion = 4;
 export const storageProxyReplayVersion = 5;
+export const plannedLossReplayVersion = 6;
 export const storageProxyErrorHeader = 'x-paperplanes-gate-proxy-error';
 export const storageProxyErrorMarker = 'upstream-unavailable';
 
@@ -84,7 +85,7 @@ export function replacementGeneration(samples, service, oldPid, dispatch) {
 }
 
 export function faultSandboxes(live, faultName) {
-  return [...live.values()].filter((vm) => vm.role !== recoveryProbeRole && vm.durable && !retiringSandbox(vm) &&
+  return [...live.values()].filter((vm) => vm.role !== recoveryProbeRole && vm.durable && !vm.plannedLoss && !retiringSandbox(vm) &&
     (faultName !== 'crash-host' || vm.instance) &&
     (faultName !== 'kill-vmm' || !vm.death));
 }
@@ -188,7 +189,14 @@ export function storageAdmissions(scenario, attempts, apiOffline = false, proxyS
   return { ok, attempts: attempts.length, committed, rejected };
 }
 
-export function attemptFault(event, windows) {
+const goneSandboxRequest = (event) => event.status === 410 && measuredOperations.has(event.operation);
+
+export function attemptFault(event, windows, plannedLosses) {
+  if (plannedLosses && goneSandboxRequest(event)) {
+    const loss = plannedLosses.get(event.id);
+    return event.error?.code === 'sandbox_dead' && loss && event.elapsed_ms >= loss.elapsed_start_ms
+      ? loss.index : undefined;
+  }
   const end = event.elapsed_ms + (event.operation === 'survival' ? 0 : event.duration_ms ?? 0);
   return windows.find((fault) =>
     end >= fault.elapsed_start_ms &&
@@ -366,11 +374,17 @@ export class SoakCounters {
   telemetryErrors = 0;
   steadyTelemetryFailure = false;
 
+  constructor(replayVersion = storageProxyReplayVersion) {
+    this.replayVersion = replayVersion;
+  }
+
   add(event, durationMs, interruptions, format) {
     const telemetry = event.operation === 'host-sample' && event.outcome === 'failed';
     if (!telemetry && (!measuredOperations.has(event.operation) ||
         event.elapsed_ms < 0 || event.elapsed_ms >= durationMs)) return;
-    const interruption = hostInterruptionFor(event, interruptions);
+    const windows = this.replayVersion >= plannedLossReplayVersion && goneSandboxRequest(event)
+      ? interruptions.filter((window) => window.terminal) : interruptions;
+    const interruption = hostInterruptionFor(event, windows);
     if (interruption) {
       const counts = this.interruptions.get(interruption) ?? {};
       counts[event.operation] = (counts[event.operation] ?? 0) + 1;

@@ -112,7 +112,7 @@ const finding = (value) => typeof value === 'string' &&
 const reason = (value) => oneOf(reasons)(value) ?? fingerprint(value);
 
 const apiError = schema({
-  code: oneOf(words('capacity_exceeded storage_unavailable runtime_error conflict unauthorized forbidden not_found ' +
+  code: oneOf(words('capacity_exceeded storage_unavailable runtime_error conflict unauthorized forbidden not_found sandbox_dead ' +
     'ECONNRESET ECONNREFUSED ETIMEDOUT EPIPE AbortError TimeoutError')),
   message: fingerprint, stderr: fingerprint, signal: oneOf(words('SIGTERM SIGKILL SIGINT SIGHUP')),
   details: schema({ scope, resource: resources }),
