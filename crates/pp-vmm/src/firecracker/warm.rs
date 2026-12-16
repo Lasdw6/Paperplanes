@@ -1641,7 +1641,10 @@ mod tests {
     #[test]
     fn cold_capacity_during_unrecovered_preparation_returns_without_the_cache_lock() {
         let dir = tempfile::tempdir().unwrap();
-        let config = pooled_machine(Uuid::new_v4(), dir.path()).record.config.clone();
+        let config = pooled_machine(Uuid::new_v4(), dir.path())
+            .record
+            .config
+            .clone();
         let slot = ProfileSlot::default();
         slot.preparing.store(true, Ordering::Release);
         // The preparation worker holds the cache lock while it builds the template.
