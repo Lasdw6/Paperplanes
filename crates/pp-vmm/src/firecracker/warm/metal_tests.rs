@@ -1,7 +1,7 @@
 use super::*;
 use crate::firecracker::{
     DiskBudget, HostLimits,
-    host::{LaunchCredits, cgroup_root},
+    host::{LaunchCredits, cgroup_root, remove_cgroup_at},
 };
 use std::{
     collections::HashSet,
@@ -181,14 +181,7 @@ fn profile_and_config(vmm: &Firecracker) -> (Profile, MachineConfig) {
             "cat /etc/machine-id > /root/warmup-id".into(),
         ]],
     };
-    let config = MachineConfig {
-        placement: None,
-        image,
-        resources: profile.resources.clone(),
-        max_per_node: Some(profile.admission.max_per_node),
-        egress: profile.egress.clone(),
-        readiness: profile.readiness.clone(),
-    };
+    let config = profile_machine_config(&profile, image);
     (profile, config)
 }
 
@@ -209,8 +202,7 @@ fn concurrent_warm_launches_can_persist_ownership_independently() {
 
     let fixture = Fixture::from_env();
     let vmm = fixture.open();
-    let (profile, mut config) = profile_and_config(&vmm);
-    config.placement = Some((&profile).into());
+    let (profile, config) = profile_and_config(&vmm);
     let StartMode::Warm { warmup, .. } = &profile.start else {
         unreachable!()
     };
@@ -601,7 +593,9 @@ fn assert_disk_burst_and_sustained_share(vmm: &Firecracker, id: Uuid) {
         .iter()
         .map(|ns| rate(std::slice::from_ref(ns)))
         .collect::<Vec<_>>();
-    let sustained = rate(&elapsed[2..]);
+    // At twice the sustained rate, spending the 3 GiB grant takes 6 GiB
+    // of writes. Measure sustained throughput after those first three windows.
+    let sustained = rate(&elapsed[3..]);
     println!("2 GiB write windows (MiB/s): {rates:.1?}");
     assert!(rates[0] > 175.0, "initial write should spend credits");
     assert!(
@@ -702,11 +696,20 @@ fn warm_pool_clone_isolation_refill_and_crash_recovery() {
         ready.exists()
     });
     let jails = fixture.jails();
-    assert_eq!(fs::read_dir(&jails).unwrap().count(), 2);
+    let crashed_vms = fs::read_dir(&jails)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect::<Vec<_>>();
+    assert_eq!(crashed_vms.len(), 2);
     let interrupted = jails.join(Uuid::new_v4().to_string());
     fs::create_dir(&interrupted).unwrap();
     fs::write(interrupted.join("vm.tmp"), b"{").unwrap();
     child.kill();
+    // Existing VMMs survive a same-boot node crash. Lose them separately
+    // here to exercise cleanup of departed VMMs and incomplete jail records.
+    for vm in crashed_vms {
+        remove_cgroup_at(&cgroup_root().join(vm)).unwrap();
+    }
 
     let vmm = fixture.open();
     assert_eq!(fs::read_dir(&jails).unwrap().count(), 0);
