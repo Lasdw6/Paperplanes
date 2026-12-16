@@ -380,6 +380,7 @@ test('v6 attributes the parked victim’s two typed 410s after kill-vmm recovery
   addDeadRequest(value, 'resume', injection.victim, cutoff + 868);
   addDeadRequest(value, 'pause', injection.victim, cutoff + 870);
   addDeadRequest(value, 'exec', injection.victim, cutoff + 872);
+  addDeadRequest(value, 'download', injection.victim, cutoff + 874);
   value.manifest.replay_version = storageProxyReplayVersion;
   assert.deepEqual(replaySoak(value).gate.failed.filter((name) => ['pause', 'resume'].includes(name)), ['pause', 'resume']);
 
@@ -389,6 +390,7 @@ test('v6 attributes the parked victim’s two typed 410s after kill-vmm recovery
   assert.equal(replay.slis.steady.pause.failed, 0);
   assert.equal(replay.slis.steady.resume.failed, 0);
   assert.equal(replay.slis.steady.exec.failed, 0);
+  assert.equal(replay.slis.steady.file_transfer.failed, 0);
 });
 
 test('v6 rejects a premature 410, the wrong sandbox, and an untyped 410', () => {
@@ -401,7 +403,10 @@ test('v6 rejects a premature 410, the wrong sandbox, and an untyped 410', () => 
     const value = structuredClone(base);
     value.manifest.replay_version = plannedLossReplayVersion;
     addDeadRequest(value, 'pause', id, at, code);
-    assert.ok(replaySoak(value).gate?.failed.includes('pause'), `${id} at ${at} with ${code}`);
+    addDeadRequest(value, 'upload', id, at, code);
+    const replayed = replaySoak(value);
+    assert.ok(replayed.gate?.failed.includes('pause'), `${id} at ${at} with ${code}`);
+    assert.equal(replayed.slis.steady.file_transfer.failed, 1, `${id} at ${at} with ${code}`);
   }
 });
 

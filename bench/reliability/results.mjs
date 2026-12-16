@@ -189,10 +189,10 @@ export function storageAdmissions(scenario, attempts, apiOffline = false, proxyS
   return { ok, attempts: attempts.length, committed, rejected };
 }
 
-const goneGuestRequest = (event) => event.status === 410 && ['pause', 'resume', 'exec'].includes(event.operation);
+const goneSandboxRequest = (event) => event.status === 410 && measuredOperations.has(event.operation);
 
 export function attemptFault(event, windows, plannedLosses) {
-  if (plannedLosses && goneGuestRequest(event)) {
+  if (plannedLosses && goneSandboxRequest(event)) {
     const loss = plannedLosses.get(event.id);
     return event.error?.code === 'sandbox_dead' && loss && event.elapsed_ms >= loss.elapsed_start_ms
       ? loss.index : undefined;
@@ -382,7 +382,7 @@ export class SoakCounters {
     const telemetry = event.operation === 'host-sample' && event.outcome === 'failed';
     if (!telemetry && (!measuredOperations.has(event.operation) ||
         event.elapsed_ms < 0 || event.elapsed_ms >= durationMs)) return;
-    const windows = this.replayVersion >= plannedLossReplayVersion && goneGuestRequest(event)
+    const windows = this.replayVersion >= plannedLossReplayVersion && goneSandboxRequest(event)
       ? interruptions.filter((window) => window.terminal) : interruptions;
     const interruption = hostInterruptionFor(event, windows);
     if (interruption) {
