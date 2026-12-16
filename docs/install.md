@@ -508,6 +508,12 @@ A single-host trial has no spare for [Fleet upgrades](#upgrade-an-enrolled-host)
 in a fresh directory. Keep the existing storage and tokens. Stop sending new
 work to the host and choose one path before running the installer.
 
+Starting with `v0.1.0-alpha.17`, the runtime refuses to start when two
+profiles share an ID. Before upgrading a host with a custom profiles
+directory, check for duplicates with
+`jq -r .id "$profiles_dir"/*.json | sort | uniq -d`. Remove or rename
+any duplicate it prints.
+
 - **Drain and reinstall** when upgrading from `v0.1.0-alpha.11` to
   `v0.1.0-alpha.16`. Alpha.11 lacks the live reattach manifest. Also drain
   for incompatible releases, hosted runtimes, or changes to units, host
