@@ -10,24 +10,25 @@ that it can create a KVM VM before making system changes.
 ## Check out and verify the release
 
 Use one Bash session for the install and verification. Check out the installer
-from the [runtime pre-release](https://github.com/Lasdw6/Paperplanes/releases/tag/v0.1.0-alpha.16)
+from the [runtime pre-release](https://github.com/Lasdw6/Paperplanes/releases/tag/v0.1.0-alpha.17)
 and verify the release's checksum file against the pinned SHA-256 below.
 
 ~~~bash
 sudo apt-get update
 sudo apt-get install -y ca-certificates curl git jq openssl python3
-git clone --branch v0.1.0-alpha.16 --depth 1 https://github.com/Lasdw6/Paperplanes.git
+git clone --branch v0.1.0-alpha.17 --depth 1 https://github.com/Lasdw6/Paperplanes.git
 cd Paperplanes
-checksums_sha256=81fcfe0eae3bcbfea4f235485a6f5e7f9a4ebae8e1fae54cd3815cea7f262d1d
+checksums_sha256=c043a188c5cdc73682ba50d7cef64fcef693ae0bbf7e18777f03a4a27c4332c7
 checksums=$(mktemp)
-curl -fsSL https://github.com/Lasdw6/Paperplanes/releases/download/v0.1.0-alpha.16/SHA256SUMS \
+curl -fsSL https://github.com/Lasdw6/Paperplanes/releases/download/v0.1.0-alpha.17/SHA256SUMS \
     -o "$checksums" &&
     printf '%s  %s\n' "$checksums_sha256" "$checksums" | sha256sum --check --strict
 ~~~
 
 Continue only if the check prints `OK`. This release has seven assets.
-`SHA256SUMS` covers `guest-protocol`, `paperplanes`, `pp-guest`,
-`rootfs.ext4.zst`, `upgrade-compat.json`, and `vmlinux`.
+The alpha.17 release includes `SHA256SUMS` and the six files it covers.
+They are `paperplanes`, `pp-guest`, `vmlinux`, `rootfs.ext4.zst`,
+`guest-protocol`, and `upgrade-compat.json`.
 
 ## Create runtime tokens
 
@@ -124,7 +125,7 @@ download of `SHA256SUMS` against the pin before verifying the prebuilt
 binaries, guest kernel, root filesystem, and compatibility files.
 
 ~~~bash
-sudo bash install/install.sh --release v0.1.0-alpha.16 \
+sudo bash install/install.sh --release v0.1.0-alpha.17 \
     --release-checksums-sha256 "${checksums_sha256:?Verify SHA256SUMS first}" \
     --token-config "$token_dir/runtime-tokens.json"
 ~~~
@@ -515,7 +516,7 @@ directory, check for duplicates with
 any duplicate it prints.
 
 - **Drain and reinstall** when upgrading from `v0.1.0-alpha.11` to
-  `v0.1.0-alpha.16`. Alpha.11 lacks the live reattach manifest. Also drain
+  `v0.1.0-alpha.17`. Alpha.11 lacks the live reattach manifest. Also drain
   for incompatible releases, hosted runtimes, or changes to units, host
   configuration, tokens, or profiles. For hosted runtimes, first
   [drain hosted admissions](hosted-runtime.md) with `PUT /hosted/v1/drain`.
@@ -536,7 +537,7 @@ any duplicate it prints.
 Run this command for either path.
 
 ~~~bash
-sudo bash install/install.sh --release v0.1.0-alpha.16 \
+sudo bash install/install.sh --release v0.1.0-alpha.17 \
     --release-checksums-sha256 "${checksums_sha256:?Verify SHA256SUMS first}"
 ~~~
 
@@ -784,7 +785,7 @@ paperplanes-node -u paperplanes-server</code>.
 
 ## Connect to the Paperplanes console
 
-Pair runtime `v0.1.0-alpha.16` with Pilot `v0.1.0-alpha.5`. Follow the
+Pair runtime `v0.1.0-alpha.17` with Pilot `v0.1.0-alpha.5`. Follow the
 [Pilot install guide](https://github.com/Lasdw6/paperplanes-pilot/blob/main/docs/install.md)
 on this host. Set `version=v0.1.0-alpha.5`, download the enrollment bundle
 from **Settings → Self-hosted fleet**, and supply the separate
@@ -866,7 +867,7 @@ The file is a map from component to tag to digest:
 ~~~json
 {
   "pilot": { "v0.1.0-alpha.5": "b5a21005c767dde5b5df18e5478669f535d1ab91433f88bc55892048a2582b9d" },
-  "runtime": { "v0.1.0-alpha.16": "81fcfe0eae3bcbfea4f235485a6f5e7f9a4ebae8e1fae54cd3815cea7f262d1d" }
+  "runtime": { "v0.1.0-alpha.17": "c043a188c5cdc73682ba50d7cef64fcef693ae0bbf7e18777f03a4a27c4332c7" }
 }
 ~~~
 
