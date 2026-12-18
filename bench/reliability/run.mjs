@@ -1253,12 +1253,12 @@ async function faultRun(scheduled) {
     }
     const retired = spec.losesFleet ? [...fault.fleet] : name === 'kill-vmm' ? [injected.victim] : [];
     const pendingAtStart = new Set(fault.pendingRetirementAtStart);
-    const cutoff = after.observed_elapsed_ms;
-    const retirements = history.filter((vm) => vm.deleteStarted <= started + cutoff &&
+    const auditCutoff = after.observed_elapsed_ms;
+    const retirements = history.filter((vm) => vm.deleteStarted <= started + auditCutoff &&
       (vm.deleteStarted >= faultStarted || pendingAtStart.has(vm.id)));
     const owned = { runId, known, minUnacknowledgedAgeMs: reconciliationGraceMs };
     const probeIds = fault.events.filter((event) => event.operation === 'create' &&
-      event.role === recoveryProbeRole && event.id && event.elapsed_ms + event.duration_ms <= cutoff)
+      event.role === recoveryProbeRole && event.id && event.elapsed_ms + event.duration_ms <= auditCutoff)
       .map((event) => event.id);
     const auditIds = new Set([...retired.filter(Boolean), ...probeIds, ...retirements.map((vm) => vm.id)]);
     let confirmation;
