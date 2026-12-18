@@ -107,6 +107,30 @@ test('VMM victims leave an independent durable sentinel at two lanes', () => {
   assert.deepEqual(killVmmTargets([ci]), []);
 });
 
+test('crash-host uses the pre-fault inventory for a seeded CI guest absent from the lane cache', () => {
+  const ci = { id: 'ci', role: 'ci', durable: true, born: 33_297_065 };
+  const agent = { id: 'agent', role: 'agent', durable: true, instance: 'agent-vmm' };
+  const parked = { id: 'parked', role: 'parked', durable: true, instance: 'parked-vmm' };
+  const live = new Map([ci, agent, parked].map((vm) => [vm.id, vm]));
+  // The archived host read began before the CI create was acknowledged.
+  assert.equal(observeSandboxSample(ci, 33_296_803, true), false);
+  const snapshot = {
+    sqlite: { active: { ci: {}, agent: {}, parked: {}, 'sqlite-only': {} } },
+    node_diagnostics: { instances: [
+      { sandbox_id: 'agent', instance_id: 'agent-vmm' },
+      { sandbox_id: 'parked', instance_id: 'parked-vmm' },
+      { sandbox_id: 'ci', instance_id: 'ci-vmm' },
+      { sandbox_id: 'node-only', instance_id: 'node-only-vmm' },
+      { sandbox_id: 'warm', instance_id: 'warm-vmm', internal: true },
+    ] },
+  };
+  assert.deepEqual(faultSandboxes(live, 'crash-host', snapshot)
+    .map(({ id, instance }) => [id, instance]),
+  [['agent', 'agent-vmm'], ['parked', 'parked-vmm'], ['ci', 'ci-vmm']]);
+  ci.durable = false;
+  assert.throws(() => faultSandboxes(live, 'crash-host', snapshot), /durable marker/);
+});
+
 test('simultaneous role coverage requires real overlapping steady sandbox lifetimes', () => {
   const roles = [
     { role: 'ci', from: 0, to: 12 }, { role: 'ci', from: 4, to: 13 },

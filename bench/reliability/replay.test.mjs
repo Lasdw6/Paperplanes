@@ -310,6 +310,90 @@ test('a complete release bundle replays all fault outcomes and the steady gate',
   assert.equal(positive.runtime.tested.binary_sha256, runtime.binary_sha256);
 });
 
+test('fault audit freezes CI retirements at the initial snapshot and keeps the 30-second grace', () => {
+  const value = structuredClone(bundle);
+  value.manifest.replay_version = plannedLossReplayVersion;
+  const name = 'kill-server';
+  const inject = value.events.find((row) => row.name === name && row.outcome === 'inject');
+  const refs = value.events.find((row) => row.name === name && row.outcome === 'audit-samples');
+  const initial = value.host.find((row) => row.sample_id === refs.initial_sample_id);
+  const confirmation = value.host.find((row) => row.sample_id === refs.confirmation_sample_id);
+  // Relative timings from the alpha.17 kill-server audit. The two CI DELETEs
+  // returned 204 after the initial sample and before the confirmation sample.
+  initial.observed_elapsed_ms = initial.elapsed_ms + 343.354110;
+  confirmation.elapsed_ms = initial.elapsed_ms + 5347.049853;
+  confirmation.observed_elapsed_ms = confirmation.elapsed_ms + 553.705100;
+  const ci = inject.cohort.filter(({ role }) => role === 'ci');
+  const deletions = ci.map(({ id, role, instance_id }, index) => {
+    assert.ok(initial.sqlite.active[id]);
+    delete confirmation.sqlite.active[id];
+    delete confirmation.cgroups[instance_id];
+    confirmation.node_diagnostics.instances = confirmation.node_diagnostics.instances
+      .filter((row) => row.instance_id !== instance_id);
+    return archiveEvent({ operation: 'delete', id, role, outcome: 'ok', status: 204,
+      elapsed_ms: confirmation.elapsed_ms - [2706.521241, 2374.938039][index],
+      duration_ms: [103.500734, 82.698322][index] });
+  });
+  const setOrder = () => {
+    for (const row of deletions) {
+      row.observed_elapsed_ms = row.elapsed_ms + row.duration_ms;
+      row.started_ms = epoch + row.elapsed_ms;
+      row.time_ms = epoch + row.observed_elapsed_ms;
+    }
+    value.events.sort((a, b) => a.observed_elapsed_ms - b.observed_elapsed_ms);
+  };
+  value.events.push(...deletions);
+  setOrder();
+  const result = () => replaySoak(value).faults.find((row) => row.name === name);
+  assert.equal(result().status, 'pass');
+
+  // An already-started DELETE is still in scope, even during sample collection.
+  deletions[0].elapsed_ms = initial.observed_elapsed_ms - 1;
+  setOrder();
+  assert.equal(result().status, 'incomplete');
+  assert.equal(result().checks.find(({ name }) => name === 'no fault resource leaks').passed, null);
+  deletions[0].elapsed_ms = confirmation.elapsed_ms - 29_999;
+  setOrder();
+  assert.equal(result().status, 'incomplete');
+  deletions[0].elapsed_ms -= 1;
+  setOrder();
+  assert.equal(result().status, 'pass');
+});
+
+test('crash-host replay requires disk proof for all CI guests in both pre-fault inventories', () => {
+  const value = structuredClone(bundle);
+  value.manifest.replay_version = plannedLossReplayVersion;
+  const name = 'crash-host';
+  const inject = value.events.find((row) => row.name === name && row.outcome === 'inject');
+  const observation = value.events.find((row) => row.name === name && row.outcome === 'injection-result');
+  const before = value.host.find((row) => row.sample_id === inject.before_sample_id);
+  const guest = inject.cohort.find(({ role }) => role === 'ci');
+  const disk = observation.injection.disks.find(({ id }) => id === guest.id);
+  // Model the service-identity gap with host inventories still available.
+  for (const sample of value.host.filter((row) => row.elapsed_ms >= before.elapsed_ms &&
+      row.elapsed_ms < inject.elapsed_ms + 15_000)) {
+    delete sample.services['paperplanes-node'];
+    delete sample.services['paperplanes-server'];
+  }
+  inject.cohort = inject.cohort.filter(({ id }) => id !== guest.id);
+  observation.injection.disks = observation.injection.disks.filter(({ id }) => id !== guest.id);
+  const result = () => replaySoak(value).faults.find((row) => row.name === name);
+  assert.ok(before.sqlite.active[guest.id]);
+  assert.ok(before.node_diagnostics.instances.some(({ sandbox_id }) => sandbox_id === guest.id));
+  assert.equal(result().status, 'incomplete');
+  assert.ok(replaySoak(value).runtime.gaps.some(([from, to]) => from < inject.elapsed_ms && to > inject.elapsed_ms));
+  assert.equal(replaySoak(value).proof.runtimeBuildVerified, false);
+
+  // Cohort completeness comes from SQLite and node, independently of the cgroup roster.
+  delete before.cgroups[guest.instance_id];
+  assert.equal(result().status, 'incomplete');
+  inject.cohort.push(guest);
+  assert.equal(result().status, 'incomplete', 'a cohort row alone cannot supply offline disk proof');
+  observation.injection.disks.push(disk);
+  assert.equal(result().status, 'pass');
+  assert.equal(replaySoak(value).proof.runtimeBuildVerified, true);
+});
+
 test('memory pressure requires the independent window in v4 and preserves v3 replay', () => {
   const value = structuredClone(bundle);
   const memoryResult = () => replaySoak(value).faults.find((row) => row.name === 'host-memory-pressure');

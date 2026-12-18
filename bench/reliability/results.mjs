@@ -84,9 +84,34 @@ export function replacementGeneration(samples, service, oldPid, dispatch) {
       replacement.pid > 0 && replacement.pid !== oldPid) return current;
 }
 
-export function faultSandboxes(live, faultName) {
+export function crashSnapshotFleet(snapshot) {
+  const active = snapshot?.sqlite?.active;
+  const instances = snapshot?.node_diagnostics?.instances;
+  if (snapshot?.sqlite?.error || !active || typeof active !== 'object' ||
+      Array.isArray(active) || !Array.isArray(instances)) return;
+  const fleet = new Map();
+  for (const { internal, sandbox_id, instance_id } of instances) {
+    if (internal || !Object.hasOwn(active, sandbox_id)) continue;
+    if (!instance_id || fleet.has(sandbox_id)) return;
+    fleet.set(sandbox_id, instance_id);
+  }
+  return fleet;
+}
+
+export function faultSandboxes(live, faultName, snapshot) {
+  if (faultName === 'crash-host') {
+    const fleet = crashSnapshotFleet(snapshot);
+    if (!fleet?.size) throw new Error('Crash requires a pre-fault node and SQLite inventory of the workload');
+    return Array.from(fleet, ([id, instance]) => {
+      const vm = live.get(id);
+      if (!vm?.durable || vm.role === recoveryProbeRole || vm.role === 'pairing' ||
+          vm.death || vm.plannedLoss || retiringSandbox(vm)) {
+        throw new Error('Every pre-crash sandbox needs a durable marker and an observed instance: ' + id);
+      }
+      return { ...vm, instance };
+    });
+  }
   return [...live.values()].filter((vm) => vm.role !== recoveryProbeRole && vm.durable && !vm.plannedLoss && !retiringSandbox(vm) &&
-    (faultName !== 'crash-host' || vm.instance) &&
     (faultName !== 'kill-vmm' || !vm.death));
 }
 
