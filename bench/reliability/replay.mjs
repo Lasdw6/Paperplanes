@@ -6,7 +6,7 @@ import { rebootInterruption, rebootTiming } from './interruptions.mjs';
 import { defaultCommandGapMs, measuredRuntimeAttempt, nodeContinuity, preservesNode, runtimeIdentity, runtimePhases,
   upgradeCommandGaps, upgradeTransitionReplayVersion } from './runtime-evidence.mjs';
 import { releasePredecessor } from './runtime-releases.mjs';
-import { attemptFault, checkCredits, confirmedHostMemoryPressure, confirmedNearFull, evidenceFormat, exposure, finishSandboxDelete, leftovers, missingInventories,
+import { attemptFault, checkCredits, confirmedHostMemoryPressure, confirmedNearFull, crashSnapshotFleet, evidenceFormat, exposure, finishSandboxDelete, leftovers, missingInventories,
   faultScenario, hostMemoryReplayVersion, nearFullReplayVersion, nodeContinuityCheck, nodeRestartFault, observeSandboxSample, offlineSli, plannedLossReplayVersion, preFaultLosses, recoveryAfter, recoveryProbeRole, releaseGate, scenarios, scoreFault,
   simultaneousRoleExposure, SoakCounters, storageAdmissions, storageProxyReplayVersion, storageProxySamples, unexpectedNeighborDeaths, unattributedNetwork,
   untrackedFindings, verifiedExec, verifySandboxLive } from './results.mjs';
@@ -158,9 +158,12 @@ function replayAudit({ current, started, recovered, first, second, deletes, netw
       second.observed_elapsed_ms > duration || missingInventories(first).length || missingInventories(second).length) {
     return { status: 'incomplete' };
   }
+  // Live audit membership is fixed when the initial sample is observed. A
+  // subsequent DELETE can extend the grace for an existing member, but cannot add one.
+  const cutoff = first.observed_elapsed_ms;
   const created = known.filter((row) => row.role === recoveryProbeRole && row.elapsed_ms >= current.elapsed_start_ms &&
-    row.elapsed_ms <= second.elapsed_ms).map((row) => row.id);
-  const retired = [...deletes].filter(([, calls]) => calls.some((row) => row.elapsed_ms <= second.elapsed_ms &&
+    completeAt(row) <= cutoff).map((row) => row.id);
+  const retired = [...deletes].filter(([, calls]) => calls.some((row) => row.elapsed_ms <= cutoff &&
     completeAt(row) >= started)).map(([id]) => id);
   const victim = current.rows.find((row) => row.outcome === 'injection-result')?.injection?.victim;
   const lost = current.spec.losesFleet ? current.inject.fleet ?? [] : [];
@@ -169,7 +172,7 @@ function replayAudit({ current, started, recovered, first, second, deletes, netw
     owned: { runId, known: new Set(known.filter((row) => completeAt(row) <= second.elapsed_ms).map((row) => row.id)),
       minUnacknowledgedAgeMs: graceMs } };
   const possible = resourceFindings(first, context);
-  if (possible.some(({ id }) => deletes.get(id)?.some((row) => row.elapsed_ms <= second.observed_elapsed_ms &&
+  if (possible.some(({ id }) => ids.has(id) && deletes.get(id)?.some((row) => row.elapsed_ms <= second.observed_elapsed_ms &&
       (completeAt(row) > second.elapsed_ms || row.elapsed_ms + graceMs > second.elapsed_ms)))) return { status: 'incomplete' };
   return compareResourceSamples(possible, second, context);
 }
@@ -216,12 +219,12 @@ function replayFault(current, context) {
     check('pre-fault sandbox cohort complete', undefined, complete);
     if (!complete) return finish();
   }
-  if (name === 'crash-host' && [...sinceSeed.keys()].some((id) => {
-    const vm = machines.get(id);
-    return vm && vm.role !== recoveryProbeRole && vm.role !== 'pairing' &&
-      (vm.end ?? Infinity) >= elapsed_start_ms && !deletes.get(id)?.some((row) => row.elapsed_ms <= elapsed_start_ms) &&
-      present(before, id, networks[id]?.instance_id) && !cohort.some((entry) => entry.id === id);
-  })) return finish();
+  if (name === 'crash-host') {
+    const fleet = crashSnapshotFleet(before);
+    const recorded = new Map(cohort.map(({ id, instance_id }) => [id, instance_id]));
+    if (!fleet?.size || fleet.size !== cohort.length || recorded.size !== cohort.length ||
+        [...fleet].some(([id, instance]) => recorded.get(id) !== instance)) return finish();
+  }
   if (spec.losesFleet && (!Array.isArray(inject.fleet) || cohort.some((vm) => !inject.fleet.includes(vm.id)) ||
       known.some((row) => row.role !== recoveryProbeRole && row.role !== 'pairing' &&
         completeAt(row) <= elapsed_start_ms && completeAt(row) <= duration &&

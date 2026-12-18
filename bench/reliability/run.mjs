@@ -85,6 +85,7 @@ let retiringProbe;
 let pendingProbeKey;
 const acknowledgedProbes = new Set();
 const workloadCreates = new Set();
+const workloadPreparations = new Set();
 const workloadMutations = new Set();
 let workloadAdmission;
 let started;
@@ -563,7 +564,8 @@ async function session(vm, firstExec, lifetime, interval) {
 }
 
 function preserveForFault(vm) {
-  if (activeFault?.name === 'upgrade' || activeFault?.preserves_node) return true;
+  if (activeFault?.name === 'upgrade' || activeFault?.preserves_node ||
+      (activeFault?.name === 'crash-host' && workloadAdmission)) return true;
   if (!activeFault || !(activeFault.fleet?.has(vm.id) || activeFault.before.has(vm.id))) return false;
   const { spec, name, injection } = activeFault;
   return (name === 'kill-vmm' && (!injection?.victim || injection.victim === vm.id)) ||
@@ -593,8 +595,10 @@ async function lane(roles, duration, index) {
     const role = roles[turn++ % roles.length];
     const creating = create(role);
     workloadCreates.add(creating);
-    const { vm } = await creating.finally(() => workloadCreates.delete(creating));
-    const hasSeed = vm ? await seed(vm) : false;
+    const preparing = creating.finally(() => workloadCreates.delete(creating))
+      .then(async ({ vm }) => ({ vm, hasSeed: vm ? await seed(vm) : false }));
+    workloadPreparations.add(preparing);
+    const { vm, hasSeed } = await preparing.finally(() => workloadPreparations.delete(preparing));
     if (vm) {
       if (role === 'ci') await ci(vm, hasSeed);
       else {
@@ -808,7 +812,7 @@ async function faultRun(scheduled) {
   const observeGuests = preserving || upgrade;
   const spec = faultScenario(name, preserving);
   const currentCandidates = () => faultSandboxes(live, name);
-  let candidate = currentCandidates();
+  let candidate = name === 'crash-host' ? [] : currentCandidates();
   let victims = [];
   if (name === 'kill-vmm') {
     const cohortDeadline = performance.now() + probeTimeoutMs;
@@ -883,8 +887,9 @@ async function faultRun(scheduled) {
   };
   let successorObserved;
   try {
-    if (workloadAdmission) await Promise.all(workloadCreates);
-    if (preserving || name === 'upgrade') await Promise.all(workloadMutations);
+    if (name === 'crash-host') await Promise.all(workloadPreparations);
+    else if (workloadAdmission) await Promise.all(workloadCreates);
+    if (preserving || name === 'upgrade' || name === 'crash-host') await Promise.all(workloadMutations);
     const fleet = await inventory();
     if (fleet.some((vm) => vm.labels?.[runLabel] !== runId || Object.hasOwn(vm.labels, 'ppr.ignore'))) {
       throw new Error('Fault injection requires a dedicated fleet containing only this run');
@@ -893,6 +898,13 @@ async function faultRun(scheduled) {
     if (spec.losesFleet) {
       fault.fleet = new Set([...fleetAtStart, ...history.slice(historyAtStart).map((vm) => vm.id), ...fleet.map((vm) => vm.id)]);
       fault.fleet_before_injection = [...fault.fleet];
+    }
+    if (name === 'crash-host') {
+      // Sample after closing admission and draining creates, marker writes and deletes.
+      beforeHost = await snapshot();
+      if (!oldBoot || beforeHost.boot_id !== oldBoot) throw new Error('Host boot changed before the crash was dispatched');
+      candidate = faultSandboxes(live, name, beforeHost);
+      for (const { id } of candidate) before.add(id);
     }
     if (observeGuests) {
       guests = fleet.filter(({ state }) => state === 'running' || state === 'paused');
@@ -1241,11 +1253,13 @@ async function faultRun(scheduled) {
     }
     const retired = spec.losesFleet ? [...fault.fleet] : name === 'kill-vmm' ? [injected.victim] : [];
     const pendingAtStart = new Set(fault.pendingRetirementAtStart);
-    const retirements = history.filter((vm) => vm.deleteStarted !== undefined &&
+    const auditCutoff = after.observed_elapsed_ms;
+    const retirements = history.filter((vm) => vm.deleteStarted <= started + auditCutoff &&
       (vm.deleteStarted >= faultStarted || pendingAtStart.has(vm.id)));
     const owned = { runId, known, minUnacknowledgedAgeMs: reconciliationGraceMs };
     const probeIds = fault.events.filter((event) => event.operation === 'create' &&
-      event.role === recoveryProbeRole && event.id).map((event) => event.id);
+      event.role === recoveryProbeRole && event.id && event.elapsed_ms + event.duration_ms <= auditCutoff)
+      .map((event) => event.id);
     const auditIds = new Set([...retired.filter(Boolean), ...probeIds, ...retirements.map((vm) => vm.id)]);
     let confirmation;
     const audit = fault.resource_audit = await confirmResourceAudit(after, {
