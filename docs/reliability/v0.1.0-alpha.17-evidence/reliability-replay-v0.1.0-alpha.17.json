@@ -1,0 +1,1094 @@
+{
+  "run_id": "207b05e9-abb0-4caf-9842-482dcb333acb",
+  "evidence_revision": "b6411983dd2a878d3a169e5671db79027b726746",
+  "replay_revision": "7e59d5fd68cf8054f0825d45d948d35fa3c098e5",
+  "evidence_replay_version": 6,
+  "archive_sha256": "f4ae241fe613c3f04134f7e547b68e143e9a592fd9228cd0a8e2f50b03b1e763",
+  "verified_archive_files": [
+    {
+      "name": "run-inputs.json",
+      "sha256": "2aa3c450e62b2e392af7aba377c0ba16238d1101ff8afdf64d22b933099d92e2"
+    },
+    {
+      "name": "events.jsonl.gz",
+      "sha256": "9bddb49275e5226e61be9497981abf8c5e604869479774f8ae8f5f1195627aed"
+    },
+    {
+      "name": "host.jsonl.gz",
+      "sha256": "27b954cbfd5ed52f410c9b5fb3b4406659457967e20bfe3c13b57d0d7a85ad0d"
+    }
+  ],
+  "started_utc": "2026-12-17T01:10:07.826Z",
+  "elapsed_ms": 109800000,
+  "runtime_baseline": {
+    "version": "v0.1.0-alpha.16",
+    "commit": "2940e336acbdeda89b70cae9a9eaea780f8b6c94",
+    "binary_sha256": "903033ccf2668c7d8f9425766391f6ddb142facf05a4c005ab16d4123427e911",
+    "node_protocol": "v2-reattach-7",
+    "state_schema": 9
+  },
+  "runtime_successor": {
+    "version": "v0.1.0-alpha.17",
+    "commit": "b6411983dd2a878d3a169e5671db79027b726746",
+    "binary_sha256": "2172d88c45c398e12b22ec75a033c879db94555862fa2d73a81f80578d9c8441",
+    "node_protocol": "v2-reattach-7",
+    "state_schema": 9
+  },
+  "successor_measured_ms": 107588976.49336301,
+  "runtime_identity_coverage_verified": false,
+  "runtime_identity_gaps": [
+    {
+      "since_start_ms": 20705664.712205,
+      "from_utc": "2026-12-17T06:55:13.490Z",
+      "duration_ms": 74877.49107000232,
+      "overlapping_faults": [
+        {
+          "name": "sqlite-fsync",
+          "status": "pass"
+        }
+      ]
+    },
+    {
+      "since_start_ms": 31500166.113769002,
+      "from_utc": "2026-12-17T09:55:07.992Z",
+      "duration_ms": 601437.3324979991,
+      "overlapping_faults": [
+        {
+          "name": "reboot",
+          "status": "pass"
+        }
+      ]
+    },
+    {
+      "since_start_ms": 33302119.377490003,
+      "from_utc": "2026-12-17T10:25:09.945Z",
+      "duration_ms": 602082.9962759949,
+      "overlapping_faults": [
+        {
+          "name": "crash-host",
+          "status": "incomplete"
+        }
+      ]
+    }
+  ],
+  "uncredited_crash_gap_ms": 602082.9962759949,
+  "qualified_in_region_runner": true,
+  "runner_network": {
+    "density": {
+      "zone": "us-east-2c",
+      "tcp_rtt_p50_ms": 0.09,
+      "tcp_rtt_p95_ms": 0.22
+    },
+    "start": {
+      "zone": "us-east-2c",
+      "tcp_rtt_p50_ms": 0.101,
+      "tcp_rtt_p95_ms": 0.246
+    },
+    "finish": {
+      "zone": "us-east-2c",
+      "tcp_rtt_p50_ms": 0.084,
+      "tcp_rtt_p95_ms": 0.236
+    }
+  },
+  "workload": {
+    "density_knee": 5,
+    "lanes": 4,
+    "fraction": 0.8
+  },
+  "gate": {
+    "status": "incomplete",
+    "failed": [],
+    "insufficient": [
+      "verified runtime build",
+      "crash-host"
+    ],
+    "mode": "release"
+  },
+  "fault_totals": {
+    "passed": 18,
+    "incomplete": 1
+  },
+  "faults": [
+    {
+      "name": "upgrade",
+      "status": "pass",
+      "recovery_ms": 6394,
+      "checks": [
+        {
+          "name": "pre-fault sandbox cohort complete",
+          "passed": true
+        },
+        {
+          "name": "fault applied",
+          "passed": true
+        },
+        {
+          "name": "three fresh create and exec round trips",
+          "passed": true
+        },
+        {
+          "name": "surviving sentinels preserved",
+          "passed": true
+        },
+        {
+          "name": "pre-fault sandbox processes and guests preserved",
+          "passed": true
+        },
+        {
+          "name": "no fault resource leaks",
+          "passed": true
+        },
+        {
+          "name": "launch disk credit balance",
+          "passed": true
+        },
+        {
+          "name": "SQLite quick_check",
+          "passed": true
+        },
+        {
+          "name": "next version installed under load",
+          "passed": true
+        },
+        {
+          "name": "injected upgrade rolled back with original VMs",
+          "passed": true
+        },
+        {
+          "name": "pre-fault sandboxes survived",
+          "passed": true
+        }
+      ]
+    },
+    {
+      "name": "kill-server",
+      "status": "pass",
+      "recovery_ms": 9070,
+      "checks": [
+        {
+          "name": "fault applied",
+          "passed": true
+        },
+        {
+          "name": "service process replaced",
+          "passed": true
+        },
+        {
+          "name": "three fresh create and exec round trips",
+          "passed": true
+        },
+        {
+          "name": "surviving sentinels preserved",
+          "passed": true
+        },
+        {
+          "name": "no fault resource leaks",
+          "passed": true
+        },
+        {
+          "name": "launch disk credit balance",
+          "passed": true
+        },
+        {
+          "name": "SQLite quick_check",
+          "passed": true
+        }
+      ]
+    },
+    {
+      "name": "restart-node",
+      "status": "pass",
+      "preserves_node": true,
+      "recovery_ms": 9796,
+      "checks": [
+        {
+          "name": "pre-fault sandbox cohort complete",
+          "passed": true
+        },
+        {
+          "name": "fault applied",
+          "passed": true
+        },
+        {
+          "name": "service process replaced",
+          "passed": true
+        },
+        {
+          "name": "three fresh create and exec round trips",
+          "passed": true
+        },
+        {
+          "name": "pre-fault sandbox processes and guests preserved",
+          "passed": true
+        },
+        {
+          "name": "no fault resource leaks",
+          "passed": true
+        },
+        {
+          "name": "launch disk credit balance",
+          "passed": true
+        },
+        {
+          "name": "SQLite quick_check",
+          "passed": true
+        }
+      ]
+    },
+    {
+      "name": "kill-node",
+      "status": "pass",
+      "preserves_node": true,
+      "recovery_ms": 11733,
+      "checks": [
+        {
+          "name": "pre-fault sandbox cohort complete",
+          "passed": true
+        },
+        {
+          "name": "fault applied",
+          "passed": true
+        },
+        {
+          "name": "service process replaced",
+          "passed": true
+        },
+        {
+          "name": "three fresh create and exec round trips",
+          "passed": true
+        },
+        {
+          "name": "pre-fault sandbox processes and guests preserved",
+          "passed": true
+        },
+        {
+          "name": "no fault resource leaks",
+          "passed": true
+        },
+        {
+          "name": "launch disk credit balance",
+          "passed": true
+        },
+        {
+          "name": "SQLite quick_check",
+          "passed": true
+        }
+      ]
+    },
+    {
+      "name": "restart-server",
+      "status": "pass",
+      "recovery_ms": 6069,
+      "checks": [
+        {
+          "name": "fault applied",
+          "passed": true
+        },
+        {
+          "name": "service process replaced",
+          "passed": true
+        },
+        {
+          "name": "three fresh create and exec round trips",
+          "passed": true
+        },
+        {
+          "name": "surviving sentinels preserved",
+          "passed": true
+        },
+        {
+          "name": "no fault resource leaks",
+          "passed": true
+        },
+        {
+          "name": "launch disk credit balance",
+          "passed": true
+        },
+        {
+          "name": "SQLite quick_check",
+          "passed": true
+        }
+      ]
+    },
+    {
+      "name": "kill-vmm",
+      "status": "pass",
+      "recovery_ms": 2069,
+      "checks": [
+        {
+          "name": "fault applied",
+          "passed": true
+        },
+        {
+          "name": "three fresh create and exec round trips",
+          "passed": true
+        },
+        {
+          "name": "surviving sentinels preserved",
+          "passed": true
+        },
+        {
+          "name": "selected VMM gone",
+          "passed": true
+        },
+        {
+          "name": "no unexpected non-victim deaths",
+          "passed": true
+        },
+        {
+          "name": "no fault resource leaks",
+          "passed": true
+        },
+        {
+          "name": "launch disk credit balance",
+          "passed": true
+        },
+        {
+          "name": "SQLite quick_check",
+          "passed": true
+        }
+      ]
+    },
+    {
+      "name": "restart-pilot",
+      "status": "pass",
+      "recovery_ms": 7731,
+      "offline_sli": {
+        "attempts": 4,
+        "success": 4,
+        "success_rate": 1,
+        "verified_sentinels": 1,
+        "sentinels": 1
+      },
+      "checks": [
+        {
+          "name": "fault applied",
+          "passed": true
+        },
+        {
+          "name": "service process replaced",
+          "passed": true
+        },
+        {
+          "name": "three fresh create and exec round trips",
+          "passed": true
+        },
+        {
+          "name": "surviving sentinels preserved",
+          "passed": true
+        },
+        {
+          "name": "no fault resource leaks",
+          "passed": true
+        },
+        {
+          "name": "launch disk credit balance",
+          "passed": true
+        },
+        {
+          "name": "SQLite quick_check",
+          "passed": true
+        },
+        {
+          "name": "verified fault interval",
+          "passed": true
+        },
+        {
+          "name": "controller connection loss confirmed",
+          "passed": true
+        },
+        {
+          "name": "controller connection restored",
+          "passed": true
+        },
+        {
+          "name": "existing agent sandboxes served while controller was unreachable",
+          "passed": true
+        }
+      ]
+    },
+    {
+      "name": "pilot-loss",
+      "status": "pass",
+      "recovery_ms": 0,
+      "offline_sli": {
+        "attempts": 5,
+        "success": 5,
+        "success_rate": 1,
+        "verified_sentinels": 1,
+        "sentinels": 1
+      },
+      "checks": [
+        {
+          "name": "fault applied",
+          "passed": true
+        },
+        {
+          "name": "three fresh create and exec round trips",
+          "passed": true
+        },
+        {
+          "name": "surviving sentinels preserved",
+          "passed": true
+        },
+        {
+          "name": "no fault resource leaks",
+          "passed": true
+        },
+        {
+          "name": "launch disk credit balance",
+          "passed": true
+        },
+        {
+          "name": "SQLite quick_check",
+          "passed": true
+        },
+        {
+          "name": "verified fault interval",
+          "passed": true
+        },
+        {
+          "name": "controller connection loss confirmed",
+          "passed": true
+        },
+        {
+          "name": "controller connection restored",
+          "passed": true
+        },
+        {
+          "name": "existing agent sandboxes served while controller was unreachable",
+          "passed": true
+        },
+        {
+          "name": "local data plane available during injected interval",
+          "passed": true
+        }
+      ]
+    },
+    {
+      "name": "near-full-sandboxes",
+      "status": "pass",
+      "recovery_ms": 2480,
+      "checks": [
+        {
+          "name": "fault applied",
+          "passed": true
+        },
+        {
+          "name": "three fresh create and exec round trips",
+          "passed": true
+        },
+        {
+          "name": "surviving sentinels preserved",
+          "passed": true
+        },
+        {
+          "name": "create behavior during confirmed storage fault",
+          "passed": true
+        },
+        {
+          "name": "existing guest service or verified state-mount outage",
+          "passed": true
+        },
+        {
+          "name": "no fault resource leaks",
+          "passed": true
+        },
+        {
+          "name": "launch disk credit balance",
+          "passed": true
+        },
+        {
+          "name": "SQLite quick_check",
+          "passed": true
+        },
+        {
+          "name": "verified fault interval",
+          "passed": true
+        },
+        {
+          "name": "storage impairment confirmed",
+          "passed": true
+        }
+      ]
+    },
+    {
+      "name": "full-sandboxes",
+      "status": "pass",
+      "recovery_ms": 2771,
+      "checks": [
+        {
+          "name": "fault applied",
+          "passed": true
+        },
+        {
+          "name": "three fresh create and exec round trips",
+          "passed": true
+        },
+        {
+          "name": "surviving sentinels preserved",
+          "passed": true
+        },
+        {
+          "name": "create behavior during confirmed storage fault",
+          "passed": true
+        },
+        {
+          "name": "existing guest service or verified state-mount outage",
+          "passed": true
+        },
+        {
+          "name": "no fault resource leaks",
+          "passed": true
+        },
+        {
+          "name": "launch disk credit balance",
+          "passed": true
+        },
+        {
+          "name": "SQLite quick_check",
+          "passed": true
+        },
+        {
+          "name": "verified fault interval",
+          "passed": true
+        },
+        {
+          "name": "storage impairment confirmed",
+          "passed": true
+        }
+      ]
+    },
+    {
+      "name": "full-state",
+      "status": "pass",
+      "recovery_ms": 5754,
+      "checks": [
+        {
+          "name": "fault applied",
+          "passed": true
+        },
+        {
+          "name": "three fresh create and exec round trips",
+          "passed": true
+        },
+        {
+          "name": "surviving sentinels preserved",
+          "passed": true
+        },
+        {
+          "name": "create behavior during confirmed storage fault",
+          "passed": true
+        },
+        {
+          "name": "existing guest service or verified state-mount outage",
+          "passed": true
+        },
+        {
+          "name": "no fault resource leaks",
+          "passed": true
+        },
+        {
+          "name": "launch disk credit balance",
+          "passed": true
+        },
+        {
+          "name": "SQLite quick_check",
+          "passed": true
+        },
+        {
+          "name": "verified fault interval",
+          "passed": true
+        },
+        {
+          "name": "storage impairment confirmed",
+          "passed": true
+        }
+      ]
+    },
+    {
+      "name": "sqlite-fsync",
+      "status": "pass",
+      "recovery_ms": 6674,
+      "checks": [
+        {
+          "name": "fault applied",
+          "passed": true
+        },
+        {
+          "name": "three fresh create and exec round trips",
+          "passed": true
+        },
+        {
+          "name": "surviving sentinels preserved",
+          "passed": true
+        },
+        {
+          "name": "create behavior during confirmed storage fault",
+          "passed": true
+        },
+        {
+          "name": "existing guest service or verified state-mount outage",
+          "passed": true
+        },
+        {
+          "name": "same writable state filesystem recovered",
+          "passed": true
+        },
+        {
+          "name": "no fault resource leaks",
+          "passed": true
+        },
+        {
+          "name": "launch disk credit balance",
+          "passed": true
+        },
+        {
+          "name": "SQLite quick_check",
+          "passed": true
+        },
+        {
+          "name": "verified fault interval",
+          "passed": true
+        },
+        {
+          "name": "injector restored the faulted path",
+          "passed": true
+        },
+        {
+          "name": "storage impairment confirmed",
+          "passed": true
+        }
+      ]
+    },
+    {
+      "name": "host-memory-pressure",
+      "status": "pass",
+      "recovery_ms": 2550,
+      "checks": [
+        {
+          "name": "fault applied",
+          "passed": true
+        },
+        {
+          "name": "three fresh create and exec round trips",
+          "passed": true
+        },
+        {
+          "name": "surviving sentinels preserved",
+          "passed": true
+        },
+        {
+          "name": "no fault resource leaks",
+          "passed": true
+        },
+        {
+          "name": "launch disk credit balance",
+          "passed": true
+        },
+        {
+          "name": "SQLite quick_check",
+          "passed": true
+        },
+        {
+          "name": "verified fault interval",
+          "passed": true
+        },
+        {
+          "name": "existing guest work served throughout the held fault",
+          "passed": true
+        },
+        {
+          "name": "host memory was pressured without an OOM kill",
+          "passed": true
+        }
+      ]
+    },
+    {
+      "name": "guest-oom",
+      "status": "pass",
+      "recovery_ms": 2065,
+      "checks": [
+        {
+          "name": "fault applied",
+          "passed": true
+        },
+        {
+          "name": "three fresh create and exec round trips",
+          "passed": true
+        },
+        {
+          "name": "surviving sentinels preserved",
+          "passed": true
+        },
+        {
+          "name": "no fault resource leaks",
+          "passed": true
+        },
+        {
+          "name": "launch disk credit balance",
+          "passed": true
+        },
+        {
+          "name": "SQLite quick_check",
+          "passed": true
+        },
+        {
+          "name": "guest OOM killed the workload and spared the sandbox",
+          "passed": true
+        }
+      ]
+    },
+    {
+      "name": "clock-skew",
+      "status": "pass",
+      "recovery_ms": 2580,
+      "checks": [
+        {
+          "name": "fault applied",
+          "passed": true
+        },
+        {
+          "name": "three fresh create and exec round trips",
+          "passed": true
+        },
+        {
+          "name": "surviving sentinels preserved",
+          "passed": true
+        },
+        {
+          "name": "no fault resource leaks",
+          "passed": true
+        },
+        {
+          "name": "launch disk credit balance",
+          "passed": true
+        },
+        {
+          "name": "SQLite quick_check",
+          "passed": true
+        },
+        {
+          "name": "verified fault interval",
+          "passed": true
+        },
+        {
+          "name": "existing guest work served throughout the held fault",
+          "passed": true
+        },
+        {
+          "name": "host skew was observed and the clock restored",
+          "passed": true
+        }
+      ]
+    },
+    {
+      "name": "runner-loss",
+      "status": "pass",
+      "recovery_ms": 3761,
+      "checks": [
+        {
+          "name": "fault applied",
+          "passed": true
+        },
+        {
+          "name": "three fresh create and exec round trips",
+          "passed": true
+        },
+        {
+          "name": "surviving sentinels preserved",
+          "passed": true
+        },
+        {
+          "name": "runner lost transport during partition",
+          "passed": true
+        },
+        {
+          "name": "independent data-plane probe remained available",
+          "passed": true
+        },
+        {
+          "name": "no fault resource leaks",
+          "passed": true
+        },
+        {
+          "name": "launch disk credit balance",
+          "passed": true
+        },
+        {
+          "name": "SQLite quick_check",
+          "passed": true
+        },
+        {
+          "name": "verified fault interval",
+          "passed": true
+        },
+        {
+          "name": "injector restored the faulted path",
+          "passed": true
+        }
+      ]
+    },
+    {
+      "name": "spot-notice",
+      "status": "pass",
+      "recovery_ms": 2617,
+      "checks": [
+        {
+          "name": "fault applied",
+          "passed": true
+        },
+        {
+          "name": "three fresh create and exec round trips",
+          "passed": true
+        },
+        {
+          "name": "surviving sentinels preserved",
+          "passed": true
+        },
+        {
+          "name": "new creates receive the Spot drain reason",
+          "passed": true
+        },
+        {
+          "name": "no fault resource leaks",
+          "passed": true
+        },
+        {
+          "name": "launch disk credit balance",
+          "passed": true
+        },
+        {
+          "name": "SQLite quick_check",
+          "passed": true
+        },
+        {
+          "name": "verified fault interval",
+          "passed": true
+        },
+        {
+          "name": "injector restored the faulted path",
+          "passed": true
+        },
+        {
+          "name": "existing guest work served throughout the held fault",
+          "passed": true
+        },
+        {
+          "name": "consumer observed the interruption notice",
+          "passed": true
+        }
+      ]
+    },
+    {
+      "name": "reboot",
+      "status": "pass",
+      "recovery_ms": 8120,
+      "reboot_timing": {
+        "reset_unix_ms": 1797501310120,
+        "platform_return_unix_ms": 1797501905963,
+        "platform_ms": 595843,
+        "end_to_end_ms": 603963
+      },
+      "checks": [
+        {
+          "name": "fault applied",
+          "passed": true
+        },
+        {
+          "name": "host boot ID changed",
+          "passed": true
+        },
+        {
+          "name": "three fresh create and exec round trips",
+          "passed": true
+        },
+        {
+          "name": "pre-fault sandbox VMMs gone",
+          "passed": true
+        },
+        {
+          "name": "warm pool repopulated",
+          "passed": true
+        },
+        {
+          "name": "no fault resource leaks",
+          "passed": true
+        },
+        {
+          "name": "launch disk credit balance",
+          "passed": true
+        },
+        {
+          "name": "SQLite quick_check",
+          "passed": true
+        }
+      ]
+    },
+    {
+      "name": "crash-host",
+      "status": "incomplete",
+      "checks": []
+    }
+  ],
+  "slis": {
+    "all": {
+      "create": {
+        "attempts": 54836,
+        "success": 54546,
+        "capacity": 229,
+        "capacity_by_scope": {
+          "host": 229
+        },
+        "failed": 61,
+        "success_rate": 0.9988829270972586,
+        "gross_success_rate": 0.9947115033919323,
+        "capacity_rate": 0.004176088700853454,
+        "latency_ms": {
+          "n": 54546,
+          "p50": 52.70535300672054,
+          "p95": 55.60366100072861,
+          "p99": 62.42689999938011,
+          "p999": 119.63987999781966
+        }
+      },
+      "exec": {
+        "attempts": 223927,
+        "success": 223915,
+        "failed": 12,
+        "success_rate": 0.9999464111071912,
+        "customer_timeouts": 450,
+        "latency_ms": {
+          "n": 223915,
+          "p50": 52.43721900880337,
+          "p95": 3140.2498200014234,
+          "p99": 3317.7724250108004,
+          "p999": 3467.6348630040884
+        }
+      },
+      "file_transfer": {
+        "attempts": 109614,
+        "success": 109612,
+        "failed": 2,
+        "success_rate": 0.9999817541554911,
+        "upload": {
+          "attempts": 54808,
+          "success": 54806,
+          "failed": 2,
+          "success_rate": 0.9999635089767918
+        },
+        "download": {
+          "attempts": 54806,
+          "success": 54806,
+          "failed": 0,
+          "success_rate": 1
+        }
+      },
+      "delete": {
+        "attempts": 54658,
+        "success": 54533,
+        "failed": 125,
+        "success_rate": 0.9977130520692304,
+        "already_absent": 0
+      },
+      "pause": {
+        "attempts": 3622,
+        "success": 3615,
+        "failed": 7,
+        "success_rate": 0.9980673660960795
+      },
+      "resume": {
+        "attempts": 3619,
+        "success": 3612,
+        "failed": 7,
+        "success_rate": 0.9980657640232108
+      },
+      "survival": {
+        "unexpected_deaths": 0,
+        "planned_deaths": 9,
+        "sandbox_hours": 110.55257828448208,
+        "deaths_per_1000_hours": 0,
+        "zero_death_95pct_upper_per_1000_hours": 27.097805587538183
+      }
+    },
+    "steady": {
+      "create": {
+        "attempts": 53907,
+        "success": 53907,
+        "capacity": 0,
+        "capacity_by_scope": {},
+        "failed": 0,
+        "success_rate": 1,
+        "gross_success_rate": 1,
+        "capacity_rate": 0,
+        "latency_ms": {
+          "n": 53907,
+          "p50": 52.705042999237776,
+          "p95": 55.59434498846531,
+          "p99": 62.38355199992657,
+          "p999": 94.1026249974966
+        }
+      },
+      "exec": {
+        "attempts": 221413,
+        "success": 221412,
+        "failed": 1,
+        "success_rate": 0.9999954835533595,
+        "customer_timeouts": 444,
+        "latency_ms": {
+          "n": 221412,
+          "p50": 52.443735003471375,
+          "p95": 3140.1870049983263,
+          "p99": 3317.800327003002,
+          "p999": 3467.535589002073
+        }
+      },
+      "file_transfer": {
+        "attempts": 108424,
+        "success": 108424,
+        "failed": 0,
+        "success_rate": 1,
+        "upload": {
+          "attempts": 54212,
+          "success": 54212,
+          "failed": 0,
+          "success_rate": 1
+        },
+        "download": {
+          "attempts": 54212,
+          "success": 54212,
+          "failed": 0,
+          "success_rate": 1
+        }
+      },
+      "delete": {
+        "attempts": 53905,
+        "success": 53905,
+        "failed": 0,
+        "success_rate": 1,
+        "already_absent": 0
+      },
+      "pause": {
+        "attempts": 3554,
+        "success": 3554,
+        "failed": 0,
+        "success_rate": 1
+      },
+      "resume": {
+        "attempts": 3556,
+        "success": 3556,
+        "failed": 0,
+        "success_rate": 1
+      },
+      "survival": {
+        "unexpected_deaths": 0,
+        "planned_deaths": 0,
+        "sandbox_hours": 108.9381385758081,
+        "deaths_per_1000_hours": 0,
+        "zero_death_95pct_upper_per_1000_hours": 27.49938921959195
+      }
+    }
+  },
+  "final_resource_leaks": 0,
+  "hosted_lease_evidence": "unmeasured"
+}
