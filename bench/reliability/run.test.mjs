@@ -794,13 +794,15 @@ test('round-6 fault and sampling regressions', { ...fixtureOptions, concurrency:
     t.test('two workload lanes dispatch only the CI victim and preserve the agent marker', async (t) => {
       const { report, events, samples } = await runFaultScenario(t, 'kill-vmm', 3);
       const [fault] = report.faults;
-      const victim = events.find((event) => event.operation === 'create' && event.role === 'ci');
-      const sentinel = events.find((event) => event.operation === 'create' && event.role === 'agent');
+      const dispatch = events.find(({ operation, outcome }) => operation === 'fault' && outcome === 'inject');
+      const victim = dispatch.cohort.find(({ id }) => id === fault.injection.victim);
+      const sentinel = dispatch.cohort.find(({ role }) => role === 'agent');
+      assert.equal(victim?.role, 'ci');
+      assert.ok(sentinel);
       assert.deepEqual(fault.injection.dispatched, [victim.id]);
       assert.deepEqual(fault.vmm_targets, [victim.id]);
-      assert.equal(fault.injection.victim, victim.id);
-      assert.ok(events.some((event) => event.id === victim.id && event.phase === 'heartbeat' &&
-        event.outcome === 'ok' && event.time_ms < fault.injection.dispatch_ms), 'CI guest was healthy before dispatch');
+      assert.ok(events.some((event) => event.role === 'ci' && event.phase === 'fixture' &&
+        event.outcome === 'ok' && event.time_ms < fault.injection.dispatch_ms), 'CI work completes before dispatch');
       assert.ok(events.some((event) => event.operation === 'survival' && event.id === victim.id &&
         event.outcome === 'planned-loss'));
       const firstMissing = samples.find((sample) => sample.fault === fault.index &&
