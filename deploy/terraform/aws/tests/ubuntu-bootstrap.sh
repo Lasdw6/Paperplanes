@@ -6,9 +6,9 @@ set -euo pipefail
 [[ "$ID" == ubuntu && "$VERSION_ID" == 24.04 && "$(uname -m)" == x86_64 ]]
 host_dir=$1
 
-# The cloud image already has CA roots and a deb822 regional mirror config.
+# The cloud image already has CA roots, Python for cloud-init, and a deb822 regional mirror config.
 apt-get update -qq
-DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates
+DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates python3
 cat > /etc/apt/sources.list.d/ubuntu.sources <<'EOF'
 Types: deb
 URIs: http://us-east-2.ec2.archive.ubuntu.com/ubuntu/
