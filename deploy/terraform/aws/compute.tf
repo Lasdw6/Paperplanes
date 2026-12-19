@@ -194,10 +194,7 @@ resource "aws_instance" "host" {
     }
   }
 
-  depends_on = [
-    aws_iam_role_policy.session,
-    aws_route_table_association.host,
-    aws_route_table_association.public,
-    aws_vpc_security_group_egress_rule.host_https
-  ]
+  # Boot in the private subnet while NAT and its route are being created.
+  # Bootstrap retries the signed package index until HTTPS egress is available.
+  depends_on = [aws_iam_role_policy.session, aws_vpc_security_group_egress_rule.host_https]
 }
