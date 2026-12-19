@@ -334,7 +334,6 @@ else if (action === 'fault') {
   let blockedRestartCreate = false;
   let lateFailures = 0;
   let staleProbe;
-  let firstCi;
   const ciIds = [];
   let inventoryAt;
   let inventoryReturnedAt;
@@ -476,8 +475,9 @@ else if (action === 'fault') {
         }
         return reply(200, { exit_code: 0, stdout: vm.marker });
       }
-      if (!parkedVmmVictim && id === firstCi && argv[3] !== 'reliability') {
-        await waitForLog(hostFile, (sample) => sample.mock_victim === id);
+      // A CI guest stays healthy until the mock injector actually selects it.
+      // Waiting for a host sample here can block a command issued before injection.
+      if (name === 'kill-vmm' && JSON.parse(readOptional(windowFile) ?? '{}').victim === id) {
         live.delete(id);
         saveLive();
         return reply(404);
@@ -492,12 +492,9 @@ else if (action === 'fault') {
       return reply(201, { ...replay, labels: data.labels });
     }
     const next = { id: randomUUID(), state: 'running', labels: data.labels, created_at_ms: Date.now(), ready: true };
-    if (name === 'kill-vmm' && data.labels['bench.reliability.role'] === 'ci') {
-      firstCi ??= next.id;
-      if (collateralDeath && ciIds.length < 2) {
-        ciIds.push(next.id);
-        writeFileSync(collateralFile, JSON.stringify(ciIds));
-      }
+    if (collateralDeath && data.labels['bench.reliability.role'] === 'ci' && ciIds.length < 2) {
+      ciIds.push(next.id);
+      writeFileSync(collateralFile, JSON.stringify(ciIds));
     }
     if (name === 'restart-node' && !reattachNode && !isProbe(next) && data.labels['bench.reliability.role'] !== 'pairing') {
       if (!blockedRestartCreate) {
@@ -802,6 +799,8 @@ test('round-6 fault and sampling regressions', { ...fixtureOptions, concurrency:
       assert.deepEqual(fault.injection.dispatched, [victim.id]);
       assert.deepEqual(fault.vmm_targets, [victim.id]);
       assert.equal(fault.injection.victim, victim.id);
+      assert.ok(events.some((event) => event.id === victim.id && event.phase === 'heartbeat' &&
+        event.outcome === 'ok' && event.time_ms < fault.injection.dispatch_ms), 'CI guest was healthy before dispatch');
       assert.ok(events.some((event) => event.operation === 'survival' && event.id === victim.id &&
         event.outcome === 'planned-loss'));
       const firstMissing = samples.find((sample) => sample.fault === fault.index &&
