@@ -16,7 +16,16 @@ durable_write preserve "$apt_sources" sed -E \
     -e 's#http://([a-z0-9-]+\.)?ec2\.archive\.ubuntu\.com/#https://archive.ubuntu.com/#g' \
     -e 's#http://(archive|security)\.ubuntu\.com/#https://\1.ubuntu.com/#g' \
     "$apt_sources"
-apt-get update -qq -o Acquire::Retries=3
+# A new private subnet starts with local routes only. Terraform can launch
+# this instance while AWS provisions NAT and associates its route table.
+apt_deadline=$((SECONDS + 180))
+until apt-get update -qq -o APT::Update::Error-Mode=any -o Acquire::Retries=0 -o Acquire::https::Timeout=10; do
+    if (( SECONDS >= apt_deadline )); then
+        echo 'Could not refresh the signed Ubuntu package index during host bootstrap.' >&2
+        exit 1
+    fi
+    sleep 3
+done
 DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
     ca-certificates curl git jq nginx nvme-cli openssl xfsprogs
 if systemctl cat snap.amazon-ssm-agent.amazon-ssm-agent.service >/dev/null 2>&1; then
