@@ -34,7 +34,7 @@ jobs:
           python3 -m pip install jsonschema==4.25.1
           terraform fmt -check -recursive deploy/terraform/aws
           shellcheck -x install/install.sh install/live_upgrade_helpers.sh \
-            deploy/terraform/aws/host/{aws-cli,bootstrap,durable_files,enroll}.sh
+            deploy/terraform/aws/host/{aws-cli,bake-runtime,bootstrap,durable_files,enroll}.sh
           bash -n deploy/terraform/aws/host/spot.sh
           bash deploy/terraform/aws/tests/smoke.sh
           python3 -B deploy/terraform/aws/tests/host.py

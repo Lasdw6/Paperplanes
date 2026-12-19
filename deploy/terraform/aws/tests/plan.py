@@ -123,6 +123,10 @@ def check_pilot_plan(root, manifest, case):
             for key, value in (("Name", deployment["name"]), ("ppr.owner", deployment["owner"])):
                 assert resource["tags"][key] == value
     host = resources["aws_instance"]
+    if image := deployment.get("runtime_image"):
+        cloud_config = gzip.decompress(base64.b64decode(host["user_data_base64"])).decode()
+        assert host["ami"] == deployment["ami_id"]
+        assert image["manifest_sha256"] in cloud_config and image["owner_id"] in cloud_config
     assert host["volume_tags"]["ppr.owner"] == deployment["owner"]
     template = resources["aws_launch_template"]
     assert template["tag_specifications"][0]["resource_type"] == "network-interface"
@@ -217,7 +221,9 @@ def main():
         check_plan(root, deployment, "public")
 
         pilot = json.loads((module / "deployment-v1.example.json").read_text())
+        pilot["deployment"]["runtime_image"] = {"owner_id": "123456789012", "manifest_sha256": "b" * 64}
         check_pilot_plan(root, pilot, "private")
+        del pilot["deployment"]["runtime_image"]
         pilot["deployment"].update(
             instance_type="c5n.metal",
             virtualization="metal",

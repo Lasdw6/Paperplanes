@@ -3,6 +3,7 @@ import argparse
 import base64
 import gzip
 import json
+import os
 from pathlib import Path
 import re
 import signal
@@ -19,7 +20,8 @@ class Aws:
             self.options += ["--profile", profile]
 
     def call(self, *args):
-        result = subprocess.run(["aws", *self.options, *args], check=True, capture_output=True, text=True)
+        result = subprocess.run(["aws", *self.options, *args], check=True, capture_output=True, encoding="utf-8",
+                                env={**os.environ, "AWS_CLI_OUTPUT_ENCODING": "utf-8"})
         return json.loads(result.stdout) if result.stdout.strip() else None
 
     def verify_identity(self):
@@ -62,7 +64,7 @@ def bake(args, aws):
 
     filters = ["--filters", f"Name=tag:ppr.test,Values={args.name}",
                "Name=instance-state-name,Values=pending,running,stopping,stopped"]
-    group = instance = image = None
+    group = instance = None
     complete = False
     aws.verify_identity()
     try:
@@ -101,18 +103,22 @@ def bake(args, aws):
         aws.verify_identity()
         # A successful build hands its private AMI and snapshot to the caller.
         # Discover tagged resources to cover requests AWS accepted before a client interruption.
-        reservations = aws.call("ec2", "describe-instances", *filters)["Reservations"]
-        instances = [node["InstanceId"] for row in reservations for node in row["Instances"]]
-        if instance and instance not in instances:
-            instances.append(instance)
-        if instances:
-            aws.call("ec2", "terminate-instances", "--instance-ids", *instances)
-            aws.call("ec2", "wait", "instance-terminated", "--instance-ids", *instances)
-        groups = aws.call("ec2", "describe-security-groups", "--filters", f"Name=tag:ppr.test,Values={args.name}")["SecurityGroups"]
-        for security_group in {row["GroupId"] for row in groups} | ({group} if group else set()):
-            aws.call("ec2", "delete-security-group", "--group-id", security_group)
-        if not complete:
-            remove_images(aws, args.name)
+        cleaned = False
+        try:
+            reservations = aws.call("ec2", "describe-instances", *filters)["Reservations"]
+            instances = {node["InstanceId"] for row in reservations for node in row["Instances"]}
+            if instance:
+                instances.add(instance)
+            if instances:
+                aws.call("ec2", "terminate-instances", "--instance-ids", *sorted(instances))
+                aws.call("ec2", "wait", "instance-terminated", "--instance-ids", *sorted(instances))
+            groups = aws.call("ec2", "describe-security-groups", "--filters", f"Name=tag:ppr.test,Values={args.name}")["SecurityGroups"]
+            for security_group in {row["GroupId"] for row in groups} | ({group} if group else set()):
+                aws.call("ec2", "delete-security-group", "--group-id", security_group)
+            cleaned = True
+        finally:
+            if not complete or not cleaned:
+                remove_images(aws, args.name)
 
 
 def remove_images(aws, name):
@@ -122,12 +128,19 @@ def remove_images(aws, name):
         if image["Name"] != name:
             raise ValueError("tagged AMI does not match the requested build")
         aws.call("ec2", "deregister-image", "--image-id", image["ImageId"], "--delete-associated-snapshots")
-    for snapshot in aws.call("ec2", "describe-snapshots", "--owner-ids", "self", *filters)["Snapshots"]:
-        try:
-            aws.call("ec2", "delete-snapshot", "--snapshot-id", snapshot["SnapshotId"])
-        except subprocess.CalledProcessError as error:
-            if "InvalidSnapshot.NotFound" not in error.stderr:
-                raise
+    def delete_snapshots():
+        pending = False
+        for snapshot in aws.call("ec2", "describe-snapshots", "--owner-ids", "self", *filters)["Snapshots"]:
+            try:
+                aws.call("ec2", "delete-snapshot", "--snapshot-id", snapshot["SnapshotId"])
+            except subprocess.CalledProcessError as error:
+                if "InvalidSnapshot.InUse" in error.stderr:
+                    pending = True
+                elif "InvalidSnapshot.NotFound" not in error.stderr:
+                    raise
+        return not pending
+
+    wait_for(delete_snapshots, 120, "tagged snapshots are still in use after AMI deregistration")
 
 
 def main():

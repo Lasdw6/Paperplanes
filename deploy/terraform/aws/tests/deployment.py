@@ -32,6 +32,7 @@ def check_contract(files):
     for field, value in (
         ("contract_version", 2),
         ("host_count", 2),
+        ("runtime_image", {"owner_id": "123456789012", "manifest_sha256": "no-digest"}),
         ("aws_secret_access_key", "fixture-secret"),
         ("state", {**example["deployment"]["state"], "key": "installations/other/terraform.tfstate"}),
     ):
@@ -58,11 +59,31 @@ def check_contract(files):
         terraform_call.assert_not_called()
 
     deployment = example["deployment"]
+    baked = deepcopy(example)
+    baked["deployment"]["purchase"] = "on-demand"
+    baked["deployment"]["runtime_image"] = {"owner_id": "123456789012", "manifest_sha256": "b" * 64}
+    manifest.write_text(json.dumps(baked), encoding="utf-8")
+    with contextlib.redirect_stdout(io.StringIO()) as output:
+        commands.compile_manifest(SimpleNamespace(manifest=manifest))
+    assert json.loads(output.getvalue()) == baked
     terraform_plan = {
         "complete": True,
         "variables": {"deployment": {"value": deployment}},
         "resource_changes": [{"mode": "managed", "change": {"actions": ["delete", "create"]}}],
     }
+    terraform_plan["resource_changes"] = [
+        {"address": "aws_instance.host", "mode": "managed", "change": {"actions": ["create"]}},
+        {"address": "data.aws_vpc.host", "mode": "data", "change": {"actions": ["read"]}},
+        {"address": "aws_volume.old", "mode": "managed", "change": {"actions": ["delete"], "before": {"id": "vol-fixture"}}},
+    ]
+    with patch.object(commands, "terraform", return_value=json.dumps(terraform_plan)) as show, \
+         patch.object(commands, "costs", return_value={}), contextlib.redirect_stdout(io.StringIO()) as output:
+        commands.summary(SimpleNamespace(plan=plan))
+    show.assert_called_once_with("show", "-json", str(plan.absolute()))
+    summary = json.loads(output.getvalue())
+    assert summary["changes"] == [{"address": "aws_instance.host", "action": "create"}]
+    assert summary["delete_targets"] == [{"address": "aws_volume.old", "id": "vol-fixture"}]
+    terraform_plan["resource_changes"] = [{"mode": "managed", "change": {"actions": ["delete", "create"]}}]
     with patch.object(commands, "terraform", return_value=json.dumps(terraform_plan)), \
          patch.object(commands, "current_backend", return_value=commands.backend_config(deployment["state"])), \
          patch.object(commands, "aws", return_value={"Account": deployment["account_id"]}), \

@@ -53,6 +53,19 @@ before dispatch. `runtime.installer_commit` can pin a compatible runtime
 installer independently of the artifact tag. It is fetched only from the
 runtime repository.
 
+The manual **Build private runtime AMI** workflow bakes the runtime dependencies,
+installer and release artifacts. Supply a pinned Canonical Ubuntu 24.04 base AMI,
+a signed Ubuntu repository snapshot timestamp, and the same `runtime` and `pilot`
+objects used in the deployment manifest. The installer commit must support
+`--offline`. The workflow uses the `runtime-image-build` environment with
+`RUNTIME_AMI_BUILD_ROLE_ARN` and `RUNTIME_AMI_OWNER_ACCOUNT`, and outputs a
+region-keyed pin for the Pilot bundle's `runtime_baked_amis` map. The image and
+its snapshots stay private in the build account. A deployment using the image
+must have EC2 launch access to it. The guarded controller verifies the AMI ID,
+owner and manifest digest. Boot verifies the cached installer and release bytes
+and then creates the deployment's tokens and storage locally. Regions with no
+baked pin and Spot deployments use the existing Ubuntu bootstrap.
+
 Private mode creates private DNS or uses the specified private zone. Supply
 the customer TLS chain and key during enrollment. Public mode exposes HTTPS
 data routes through an ALB in the customer's delegated Route 53 zone.

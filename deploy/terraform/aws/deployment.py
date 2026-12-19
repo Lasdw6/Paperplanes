@@ -84,6 +84,8 @@ def compile_manifest(args):
         field = ".".join(map(str, error.absolute_path)) or "manifest"
         raise ValueError(f"Invalid v1 manifest field {field} ({error.validator}).") from None
     deployment = manifest["deployment"]
+    if "runtime_image" in deployment and deployment["purchase"] != "on-demand":
+        raise ValueError("A baked runtime AMI requires On-Demand.")
     state = deployment["state"]
     if state["key"] != f"installations/{deployment['name']}/terraform.tfstate":
         raise ValueError("The state key must match the installation name.")
