@@ -441,6 +441,7 @@ if [[ ! "$base_digest" =~ ^[0-9a-f]{64}$ ]]; then
     exit 1
 fi
 base_image="$sandbox_dir/base-images/agent-rootfs-$base_digest.ext4"
+verified_base=
 if (( live_upgrade )); then
     upgrade_paths=(
         "$state_dir/runtime.sqlite3"
@@ -451,16 +452,24 @@ if (( live_upgrade )); then
     )
     if [[ ! -e "$base_image" && ! -L "$base_image" ]]; then
         upgrade_paths+=("$base_image")
+    else
+        if ! verified_base="$(verify_rootfs_base "$base_image" "$base_digest")"; then
+            echo "The existing content-addressed base image failed validation." >&2
+            exit 1
+        fi
     fi
     prepare_live_upgrade_swap
 fi
 if [[ -e "$base_image" || -L "$base_image" ]]; then
-    if [[ ! -f "$base_image" || -L "$base_image" || "$(stat -c '%u:%a' -- "$base_image")" != '0:444' ]] ||
-        ! printf '%s  %s\n' "$base_digest" "$base_image" | sha256sum --check --status; then
+    if ! validate_rootfs_base "$base_image" "$base_digest" "$verified_base"; then
         echo "The existing content-addressed base image failed validation." >&2
         exit 1
     fi
     sync -- "$base_image"
+elif [[ -n "$verified_base" ]]; then
+    # The backup was planned for an existing base. Do not create an untracked path.
+    echo "The verified content-addressed base image disappeared during the upgrade." >&2
+    exit 1
 else
     # Publish without overwriting a content-addressed file.
     ln -- "$staged_rootfs" "$base_image"
