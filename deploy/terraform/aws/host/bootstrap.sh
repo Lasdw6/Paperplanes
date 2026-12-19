@@ -18,7 +18,8 @@ durable_write preserve "$apt_sources" sed -E \
     "$apt_sources"
 # A new private subnet starts with local routes only. Terraform can launch
 # this instance while AWS provisions NAT and associates its route table.
-apt_deadline=$((SECONDS + 180))
+# Allow the provider's ten-minute NAT creation timeout and route association.
+apt_deadline=$((SECONDS + 660))
 until apt-get update -qq -o APT::Update::Error-Mode=any -o Acquire::Retries=0 -o Acquire::https::Timeout=10; do
     if (( SECONDS >= apt_deadline )); then
         echo 'Could not refresh the signed Ubuntu package index during host bootstrap.' >&2
