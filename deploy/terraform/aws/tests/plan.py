@@ -40,6 +40,11 @@ def check_plan(root, deployment, case):
     reads = set(configured_reads(shown["configuration"]["root_module"]))
     check_plan_actions(types, reads, deployment)
     host = next(r["change"]["after"] for r in changes if r["type"] == "aws_instance")
+    module = shown["configuration"]["root_module"]["module_calls"]["host"]["module"]
+    host_config = next(r for r in module["resources"] if r["type"] == "aws_instance")
+    assert set(host_config["depends_on"]) == {
+        "aws_iam_role_policy.session", "aws_vpc_security_group_egress_rule.host_https",
+    }
     assert host["associate_public_ip_address"] is False
     expiry = deployment.get("test_expires_at")
     for item in (host["tags"], host["volume_tags"]):

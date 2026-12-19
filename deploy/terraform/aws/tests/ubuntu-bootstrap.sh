@@ -26,6 +26,16 @@ install -m 0644 "$host_dir"/paperplanes-spot.{service,timer} /etc/systemd/system
 export FIXTURE_LOG=/fixture/systemctl.log
 export PATH="/fixture/bin:$PATH"
 
+# Exercise the initial retry when the private subnet has yet to receive its NAT route.
+cat > /fixture/bin/apt-get <<'EOF'
+#!/bin/bash
+if [[ "$1" == update && ! -e /fixture/apt-egress-pending ]]; then
+    touch /fixture/apt-egress-pending
+    exit 100
+fi
+exec /usr/bin/apt-get "$@"
+EOF
+
 # Infrastructure interfaces and unreleased Paperplanes binaries are fixtures.
 # Apt, the AWS artifact download, digest check and CLI installer run normally.
 cat > /fixture/bin/systemctl <<'EOF'
@@ -81,6 +91,7 @@ cat > /etc/paperplanes-bootstrap.json <<EOF
 {"spot_log_group":"/paperplanes/bootstrap-fixture/spot","sandbox_gib":128,"max_sandboxes":1,"runtime":{"tag":"v0.0.1","commit":"fixture-commit","checksums_sha256":"fixture"},"pilot":{"tag":"v0.0.1","archive_sha256":"$pilot_digest"}}
 EOF
 bash "$host_dir/bootstrap.sh"
+test -f /fixture/apt-egress-pending
 test -f /var/lib/paperplanes-bootstrap/ready
 test -x /usr/local/bin/pilot
 grep -qx 'runtime installer ran' "$FIXTURE_LOG"
