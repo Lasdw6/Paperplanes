@@ -13,6 +13,7 @@ locals {
           sandbox_gib    = var.deployment.sandbox_volume_gib
           runtime        = { for key, value in var.deployment.runtime : key => value if value != null }
           pilot          = var.deployment.pilot
+          runtime_image  = var.deployment.runtime_image
           spot_log_group = one(aws_cloudwatch_log_group.spot[*].name)
         })
       },

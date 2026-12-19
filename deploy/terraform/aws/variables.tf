@@ -11,6 +11,10 @@ variable "deployment" {
     account_id                       = string
     region                           = string
     ami_id                           = string
+    runtime_image = optional(object({
+      owner_id        = string
+      manifest_sha256 = string
+    }))
     ssh_public_key                   = string
     runtime_permissions_boundary_arn = optional(string)
     instance_type                    = optional(string, "c5n.metal")
@@ -98,6 +102,15 @@ variable "deployment" {
       )
     )
     error_message = "Contract v1 requires a state backend, owner and immutable profile/build digests. Use one host, outbound HTTPS management and runtime profile guest egress."
+  }
+
+  validation {
+    condition = var.deployment.runtime_image == null ? true : (
+      var.deployment.purchase == "on-demand" &&
+      can(regex("^[0-9]{12}$", var.deployment.runtime_image.owner_id)) &&
+      can(regex("^[0-9a-f]{64}$", var.deployment.runtime_image.manifest_sha256))
+    )
+    error_message = "A baked runtime AMI requires On-Demand, a 12-digit owner account, and a SHA-256 contents manifest."
   }
 
   validation {

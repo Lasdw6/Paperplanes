@@ -282,6 +282,11 @@ def summary(args):
             for row in plan.get("resource_changes", [])
             if row["mode"] == "managed" and "delete" in row["change"]["actions"]
         ]
+        report["changes"] = [
+            {"address": row["address"], "action": row["change"]["actions"][0]}
+            for row in plan.get("resource_changes", [])
+            if row["mode"] == "managed" and row["change"]["actions"] in (["create"], ["update"])
+        ]
     print(json.dumps(report, indent=2))
 
 

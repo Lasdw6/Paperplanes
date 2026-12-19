@@ -21,6 +21,13 @@
         "account_id": { "type": "string", "pattern": "^[0-9]{12}$" },
         "region": { "$ref": "#/$defs/region" },
         "ami_id": { "type": "string", "pattern": "^ami-[0-9a-f]+$" },
+        "runtime_image": {
+            "type": "object", "additionalProperties": false, "required": ["owner_id", "manifest_sha256"],
+            "properties": {
+                "owner_id": { "type": "string", "pattern": "^[0-9]{12}$" },
+                "manifest_sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+            }
+        },
         "ssh_public_key": { "type": "string", "pattern": "^ssh-ed25519 [A-Za-z0-9+/=]+( [^\\r\\n]*)?$" },
         "runtime_permissions_boundary_arn": { "type": "string", "pattern": "^arn:aws(-cn|-us-gov)?:iam::[0-9]{12}:policy/.+$" },
         "host_count": { "const": 1 },

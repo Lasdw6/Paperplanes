@@ -1,0 +1,53 @@
+name: Build private runtime AMI
+
+on:
+  workflow_dispatch:
+    inputs:
+      region:
+        description: AWS region for the reviewed base image and build subnet
+        required: true
+        type: string
+      subnet:
+        description: Dedicated build subnet with outbound Internet access
+        required: true
+        type: string
+      pins:
+        description: JSON with base_ami, ubuntu_snapshot, runtime and pilot release pins
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  bake:
+    environment: runtime-image-build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: aws-actions/configure-aws-credentials@61815dcd50bd041e203e49132bacad1fd04d2708 # v5.1.1
+        with:
+          aws-region: ${{ inputs.region }}
+          role-to-assume: ${{ vars.RUNTIME_AMI_BUILD_ROLE_ARN }}
+          allowed-account-ids: ${{ vars.RUNTIME_AMI_OWNER_ACCOUNT }}
+      - name: Build and record the regional pin
+        env:
+          BUILD_REGION: ${{ inputs.region }}
+          BUILD_SUBNET: ${{ inputs.subnet }}
+          BUILD_PINS: ${{ inputs.pins }}
+          BUILD_ACCOUNT: ${{ vars.RUNTIME_AMI_OWNER_ACCOUNT }}
+        run: |
+          printf '%s\n' "$BUILD_PINS" > "$RUNNER_TEMP/runtime-image-input.json"
+          python3 deploy/terraform/aws/build_runtime_ami.py \
+            --name "paperplanes-runtime-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" \
+            --account "$BUILD_ACCOUNT" --region "$BUILD_REGION" --subnet "$BUILD_SUBNET" \
+            --inputs "$RUNNER_TEMP/runtime-image-input.json" --output runtime-baked-amis.json
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: runtime-baked-amis-${{ inputs.region }}
+          path: runtime-baked-amis.json
+          if-no-files-found: error

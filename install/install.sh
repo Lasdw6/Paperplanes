@@ -4,7 +4,7 @@ umask 077
 
 usage() {
     echo "Usage: $0 --recover"
-    echo "       $0 [--token-config HASHES.json] [--max-sandboxes LIMIT] [--profiles-dir DIRECTORY] [--rootfs IMAGE] [--sandbox-dir DIRECTORY] [--memory-reserve-mib MIB] [--disk-reserve-mib MIB] [--network-pool-size COUNT] [--network-setup-concurrency COUNT] [--release vVERSION] [--release-checksums-sha256 SHA256] [--release-artifacts-dir DIRECTORY]"
+    echo "       $0 [--token-config HASHES.json] [--max-sandboxes LIMIT] [--profiles-dir DIRECTORY] [--rootfs IMAGE] [--sandbox-dir DIRECTORY] [--memory-reserve-mib MIB] [--disk-reserve-mib MIB] [--network-pool-size COUNT] [--network-setup-concurrency COUNT] [--release vVERSION] [--release-checksums-sha256 SHA256] [--release-artifacts-dir DIRECTORY] [--offline]"
 }
 
 install_storage_dropins() {
@@ -104,6 +104,7 @@ fi
 
 rootfs=
 release_artifacts_dir=
+offline=0
 token_config=
 profiles_dir=
 max_sandboxes=64
@@ -138,6 +139,7 @@ while (( $# )); do
                 --release-checksums-sha256) release_checksums_sha256="$2" ;;
             esac
             shift 2 ;;
+        --offline) offline=1; shift ;;
         --help) usage; exit 0 ;;
         *) usage >&2; exit 2 ;;
     esac
@@ -152,6 +154,10 @@ if [[ -n "$release_artifacts_dir" ]]; then
         exit 2
     fi
     release_artifacts_dir="$(realpath -- "$release_artifacts_dir")"
+fi
+if (( offline )) && [[ -z "$release_artifacts_dir" ]]; then
+    echo "Use --release-artifacts-dir for an offline release install." >&2
+    exit 2
 fi
 managed_image=false
 if [[ -z "$rootfs" ]]; then managed_image=true; fi
@@ -282,8 +288,14 @@ else
     if [[ -z "$rootfs" ]]; then packages+=(skopeo umoci xz-utils); fi
 fi
 if (( ! live_upgrade )); then
-    apt-get update -qq
-    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "${packages[@]}"
+    if (( offline )); then
+        for package in "${packages[@]}"; do
+            dpkg-query -W -f='${db:Status-Status}\n' "$package" | grep -qx installed
+        done
+    else
+        apt-get update -qq
+        DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "${packages[@]}"
+    fi
 fi
 
 work="$(mktemp -d)"
@@ -307,9 +319,13 @@ as_builder() (
 )
 fetch() {
     local part="$1" path="$2" url sum
-    url="$(jq -er ".$part.url" "$manifest")"
     sum="$(jq -er ".$part.sha256" "$manifest")"
-    as_builder curl -fsSL --retry 3 --proto '=https' "$url" -o "$path"
+    if (( offline )); then
+        install -o paperplanes-build -g paperplanes-build -m 0600 -- "$release_artifacts_dir/firecracker.tgz" "$path"
+    else
+        url="$(jq -er ".$part.url" "$manifest")"
+        as_builder curl -fsSL --retry 3 --proto '=https' "$url" -o "$path"
+    fi
     printf '%s  %s\n' "$sum" "$path" | sha256sum --check --status
 }
 version="$(jq -er .firecracker.version "$manifest")"
