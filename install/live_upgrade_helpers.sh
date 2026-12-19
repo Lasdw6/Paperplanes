@@ -520,6 +520,34 @@ finish_install() {
     exit "$status"
 }
 
+rootfs_base_stamp() {
+    local image=$1 stamp
+    [[ -f "$image" && ! -L "$image" ]] || return 1
+    # Change time catches timestamp restoration and ownership or mode changes.
+    stamp="$(stat -c '%u:%a:%d:%i:%s:%y:%z' -- "$image")" || return 1
+    [[ "$stamp" == 0:444:* ]] || return 1
+    printf '%s\n' "$stamp"
+}
+
+verify_rootfs_base() (
+    local image=$1 expected=$2 stamp fd opened digest
+    stamp="$(rootfs_base_stamp "$image")" || return 1
+    exec {fd}<"$image" || return 1
+    opened="/proc/$BASHPID/fd/$fd"
+    [[ "$(stat -Lc '%u:%a:%d:%i:%s:%y:%z' -- "$opened")" == "$stamp" ]] || return 1
+    digest="$(sha256sum <&"$fd")" || return 1
+    [[ "${digest%% *}" == "$expected" && "$(rootfs_base_stamp "$image")" == "$stamp" ]] || return 1
+    printf '%s\n' "$stamp"
+)
+
+validate_rootfs_base() {
+    local image=$1 expected=$2 verified_stamp=$3
+    # Jailing a VM can change the link count and ctime without changing its contents.
+    if [[ -z "$verified_stamp" || "$(rootfs_base_stamp "$image")" != "$verified_stamp" ]]; then
+        verify_rootfs_base "$image" "$expected" >/dev/null
+    fi
+}
+
 prepare_live_upgrade_swap() {
     verify_standalone_service
     live_upgrade_survivors="$(node_survivors)"

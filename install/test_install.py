@@ -118,6 +118,36 @@ class InstallTest(unittest.TestCase):
                         f"Missing {barriers} after {command}",
                     )
 
+    @unittest.skipUnless(IS_ROOT, "root-owned rootfs fixture")
+    def test_live_upgrade_base_reuses_only_a_current_verified_stamp(self):
+        helper = self.root / "install/live_upgrade_helpers.sh"
+        with tempfile.TemporaryDirectory() as folder:
+            script = r'''
+source "$1"
+image="$2/agent-rootfs.ext4"
+printf 'original' > "$image"
+chmod 0444 "$image"
+read -r digest _ < <(sha256sum -- "$image")
+stamp="$(verify_rootfs_base "$image" "$digest")"
+# An unchanged file uses its cached verification, even without a hasher.
+(sha256sum() { return 1; }; validate_rootfs_base "$image" "$digest" "$stamp")
+cp -p -- "$image" "$2/replacement"
+mv -T -- "$2/replacement" "$image"
+# A different inode is independently verified, even with the same contents.
+if (sha256sum() { return 1; }; validate_rootfs_base "$image" "$digest" "$stamp"); then exit 1; fi
+validate_rootfs_base "$image" "$digest" "$stamp"
+stamp="$(verify_rootfs_base "$image" "$digest")"
+cp -p -- "$image" "$2/saved"
+printf 'tampered' > "$image"
+touch -r "$2/saved" "$image"
+# Matching size and mtime cannot hide an in-place change.
+if validate_rootfs_base "$image" "$digest" "$stamp"; then exit 1; fi
+rm -- "$image"
+ln -s -- "$2/saved" "$image"
+if validate_rootfs_base "$image" "$digest" "$stamp"; then exit 1; fi
+'''
+            subprocess.run(["bash", "-eu", "-c", script, "bash", str(helper), folder], check=True)
+
     def test_dropin_parent_is_synced_after_both_files_are_written(self):
         installer = self.root / "install/install.sh"
         with tempfile.TemporaryDirectory() as folder:
