@@ -10,25 +10,34 @@ source /usr/local/lib/paperplanes/durable_files.sh
 # shellcheck source=deploy/terraform/aws/host/ebs-device.sh
 source /usr/local/lib/paperplanes/ebs-device.sh
 
-# The security group allows only outbound TLS. Use the signed Ubuntu archives over HTTPS.
-apt_sources=/etc/apt/sources.list.d/ubuntu.sources
-durable_write preserve "$apt_sources" sed -E \
-    -e 's#http://([a-z0-9-]+\.)?ec2\.archive\.ubuntu\.com/#https://archive.ubuntu.com/#g' \
-    -e 's#http://(archive|security)\.ubuntu\.com/#https://\1.ubuntu.com/#g' \
-    "$apt_sources"
-# A new private subnet starts with local routes only. Terraform can launch
-# this instance while AWS provisions NAT and associates its route table.
-# Allow the provider's ten-minute NAT creation timeout and route association.
-apt_deadline=$((SECONDS + 660))
-until apt-get update -qq -o APT::Update::Error-Mode=any -o Acquire::Retries=0 -o Acquire::https::Timeout=10; do
-    if (( SECONDS >= apt_deadline )); then
-        echo 'Could not refresh the signed Ubuntu package index during host bootstrap.' >&2
-        exit 1
-    fi
-    sleep 3
-done
-DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-    ca-certificates curl git jq nginx nvme-cli openssl xfsprogs
+image_cache=/opt/paperplanes-image
+image_manifest_sha=$(python3 -c 'import json, sys; print((json.load(open(sys.argv[1])).get("runtime_image") or {}).get("manifest_sha256", ""))' "$config")
+if [[ -n "$image_manifest_sha" ]]; then
+    printf '%s  %s\n' "$image_manifest_sha" "$image_cache/manifest.json" | sha256sum --check --strict --status
+    jq -e --slurpfile configuration "$config" '
+        .format == "paperplanes.runtime-image.v1" and .runtime == $configuration[0].runtime and .pilot == $configuration[0].pilot
+        and $configuration[0].spot_log_group == null
+    ' "$image_cache/manifest.json" >/dev/null
+else
+    # The security group allows only outbound TLS. Use the signed Ubuntu archives over HTTPS.
+    apt_sources=/etc/apt/sources.list.d/ubuntu.sources
+    durable_write preserve "$apt_sources" sed -E \
+        -e 's#http://([a-z0-9-]+\.)?ec2\.archive\.ubuntu\.com/#https://archive.ubuntu.com/#g' \
+        -e 's#http://(archive|security)\.ubuntu\.com/#https://\1.ubuntu.com/#g' \
+        "$apt_sources"
+    # A new private subnet starts with local routes only. Terraform can launch
+    # this instance while AWS provisions NAT and associates its route table.
+    apt_deadline=$((SECONDS + 660))
+    until apt-get update -qq -o APT::Update::Error-Mode=any -o Acquire::Retries=0 -o Acquire::https::Timeout=10; do
+        if (( SECONDS >= apt_deadline )); then
+            echo 'Could not refresh the signed Ubuntu package index during host bootstrap.' >&2
+            exit 1
+        fi
+        sleep 3
+    done
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+        ca-certificates curl git jq nginx nvme-cli openssl xfsprogs
+fi
 if systemctl cat snap.amazon-ssm-agent.amazon-ssm-agent.service >/dev/null 2>&1; then
     systemctl enable --now snap.amazon-ssm-agent.amazon-ssm-agent.service
 else
@@ -97,20 +106,30 @@ runtime_commit="$(jq -er .runtime.commit "$config")"
 installer_commit="$(jq -er '.runtime.installer_commit // .runtime.commit' "$config")"
 runtime_sha="$(jq -er .runtime.checksums_sha256 "$config")"
 archive="$stage/pilot-linux-x86_64.tar.gz"
-curl -fsSL --retry 3 --proto '=https' \
-    "https://github.com/Lasdw6/paperplanes-pilot/releases/download/$pilot_tag/pilot-linux-x86_64.tar.gz" -o "$archive"
+installer_args=()
+if [[ -n "$image_manifest_sha" ]]; then
+    archive="$image_cache/pilot-linux-x86_64.tar.gz"
+    source_archive="$image_cache/installer.tar"
+    printf '%s  %s\n' "$(jq -er .installer_sha256 "$image_cache/manifest.json")" "$source_archive" |
+        sha256sum --check --strict --status
+    mkdir "$stage/runtime"
+    tar -xf "$source_archive" -C "$stage/runtime"
+    installer_args=(--offline --release-artifacts-dir "$image_cache/release")
+else
+    curl -fsSL --retry 3 --proto '=https' \
+        "https://github.com/Lasdw6/paperplanes-pilot/releases/download/$pilot_tag/pilot-linux-x86_64.tar.gz" -o "$archive"
+    git -c advice.detachedHead=false clone --depth 1 --branch "$runtime_tag" \
+        https://github.com/Lasdw6/Paperplanes.git "$stage/runtime"
+    test "$(git -C "$stage/runtime" rev-parse HEAD)" = "$runtime_commit"
+    if [[ "$installer_commit" != "$runtime_commit" ]]; then
+        git -C "$stage/runtime" fetch --depth 1 origin "$installer_commit"
+        git -C "$stage/runtime" checkout --detach FETCH_HEAD
+        test "$(git -C "$stage/runtime" rev-parse HEAD)" = "$installer_commit"
+    fi
+fi
 printf '%s  %s\n' "$pilot_sha" "$archive" | sha256sum --check --status
 tar -xzf "$archive" -C "$stage"
 "$stage/pilot-linux-x86_64/pilot" setup --help | grep -F -- --hosted-enrollment-sha256 >/dev/null
-
-git -c advice.detachedHead=false clone --depth 1 --branch "$runtime_tag" \
-    https://github.com/Lasdw6/Paperplanes.git "$stage/runtime"
-test "$(git -C "$stage/runtime" rev-parse HEAD)" = "$runtime_commit"
-if [[ "$installer_commit" != "$runtime_commit" ]]; then
-    git -C "$stage/runtime" fetch --depth 1 origin "$installer_commit"
-    git -C "$stage/runtime" checkout --detach FETCH_HEAD
-    test "$(git -C "$stage/runtime" rev-parse HEAD)" = "$installer_commit"
-fi
 
 install -d -m 0700 "$credentials"
 sync -- "${credentials%/*}"
@@ -135,7 +154,7 @@ durable_write preserve "$node_dropin/20-fd-budget.conf" printf '[Service]\nLimit
 sync -- /etc/systemd/system
 bash "$stage/runtime/install/install.sh" --release "$runtime_tag" \
     --release-checksums-sha256 "$runtime_sha" --token-config "$stage/tokens.json" \
-    --max-sandboxes "$(jq -er .max_sandboxes "$config")"
+    --max-sandboxes "$(jq -er .max_sandboxes "$config")" "${installer_args[@]}"
 paperplanes server --help | grep -F -- --hosted-config >/dev/null
 durable_install 0755 "$stage/pilot-linux-x86_64/pilot" /usr/local/bin/pilot
 durable_remove /etc/nginx/sites-enabled/default
