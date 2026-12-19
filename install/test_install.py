@@ -21,6 +21,7 @@ class InstallTest(unittest.TestCase):
             "install/install.sh": [
                 r'cp -R -- .* "\$build/source"',
                 r'install -o .* "\$build/\$file"',
+                r'install -o paperplanes-build -g paperplanes-build -m 0600 -- "\$release_artifacts_dir/firecracker\.tgz" "\$path"',
                 r'install -m .* "\$candidate/"',
                 r'cp --reflink=auto --sparse=always -- "\$rootfs" "\$staged_rootfs"',
                 r'ln -- "\$staged_rootfs" "\$base_image"',

@@ -12,6 +12,11 @@ install -d -m 0700 "$image/release"
 snapshot=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["ubuntu_snapshot"])' "$input")
 [[ "$snapshot" =~ ^[0-9]{8}T[0-9]{6}Z$ ]]
 systemctl stop apt-daily.timer apt-daily-upgrade.timer
+for agent in snap.amazon-ssm-agent.amazon-ssm-agent.service amazon-ssm-agent.service; do
+    if systemctl cat "$agent" >/dev/null 2>&1; then
+        systemctl disable --now "$agent"
+    fi
+done
 sed -i -E 's#http://([a-z0-9-]+\.)?ec2\.archive\.ubuntu\.com/#https://archive.ubuntu.com/#g; s#http://(archive|security)\.ubuntu\.com/#https://\1.ubuntu.com/#g' \
     /etc/apt/sources.list.d/ubuntu.sources
 apt-get -S "$snapshot" update -o APT::Update::Error-Mode=any -qq
@@ -76,6 +81,7 @@ jq -cS --arg installer "$(sha "$image/installer.tar")" --arg packages "$(sha "$i
 ' "$input" > "$image/manifest.json"
 apt-get clean
 systemctl disable --now nginx
+rm -rf -- /var/lib/amazon/ssm /var/log/amazon/ssm
 rm -f /etc/ssh/ssh_host_* /home/ubuntu/.ssh/authorized_keys
 cloud-init clean --logs --machine-id --seed
 sync

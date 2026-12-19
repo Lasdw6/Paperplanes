@@ -98,6 +98,38 @@ grep -qx 'runtime installer ran' "$FIXTURE_LOG"
 unit_limit=$(grep '^LimitNOFILE=' "$host_dir/../../../../install/paperplanes-node.service")
 bootstrap_limit=$(grep '^LimitNOFILE=' /etc/systemd/system/paperplanes-node.service.d/20-fd-budget.conf)
 [[ "$bootstrap_limit" == "$unit_limit" ]]
+
+# The baked path succeeds with apt, Git and downloads disabled. A cache mismatch fails closed.
+image=/opt/paperplanes-image
+mkdir -p "$image/release" /fixture/baked-src/install /fixture/no-network
+cp /fixture/pilot.tar.gz "$image/pilot-linux-x86_64.tar.gz"
+cat >/fixture/baked-src/install/install.sh <<'EOF'
+#!/bin/bash
+[[ "$*" == *"--offline --release-artifacts-dir /opt/paperplanes-image/release" ]] || exit 1
+printf 'offline installer ran\n' >> "$FIXTURE_LOG"
+EOF
+tar -cf "$image/installer.tar" -C /fixture/baked-src install
+installer_digest=$(sha256sum "$image/installer.tar" | cut -d ' ' -f 1)
+jq -cS --arg installer "$installer_digest" '
+    {format:"paperplanes.runtime-image.v1",runtime,pilot,installer_sha256:$installer}
+' /etc/paperplanes-bootstrap.json > "$image/manifest.json"
+image_digest=$(sha256sum "$image/manifest.json" | cut -d ' ' -f 1)
+jq --arg image "$image_digest" '
+    .spot_log_group = null | .runtime_image = {manifest_sha256:$image,owner_id:"123456789012"}
+' /etc/paperplanes-bootstrap.json > /fixture/baked-config.json
+cp /fixture/baked-config.json /etc/paperplanes-bootstrap.json
+for command in apt-get git curl; do
+    printf '#!/bin/bash\nexit 91\n' > "/fixture/no-network/$command"
+    chmod +x "/fixture/no-network/$command"
+done
+PATH="/fixture/no-network:$PATH" bash "$host_dir/bootstrap.sh"
+grep -qx 'offline installer ran' "$FIXTURE_LOG"
+printf 'altered installer archive' > "$image/installer.tar"
+if PATH="/fixture/no-network:$PATH" bash "$host_dir/bootstrap.sh"; then
+    echo "Bootstrap accepted an altered baked installer archive." >&2
+    exit 1
+fi
+
 # Check that an altered archive is rejected before unzip or installation.
 mkdir -p /fixture/bad-download
 cat > /fixture/bad-download/curl <<'EOF'

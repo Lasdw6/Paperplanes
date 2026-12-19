@@ -7,10 +7,10 @@ variable "aws_profile" {
 variable "deployment" {
   description = "Non-secret deployment choices. Pin the runtime and Pilot to releases that support hosted v1."
   type = object({
-    name                             = string
-    account_id                       = string
-    region                           = string
-    ami_id                           = string
+    name       = string
+    account_id = string
+    region     = string
+    ami_id     = string
     runtime_image = optional(object({
       owner_id        = string
       manifest_sha256 = string
