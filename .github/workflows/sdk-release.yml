@@ -37,7 +37,8 @@ jobs:
           mkdir -p dist
           (cd packages/sdk && npm ci --ignore-scripts && npm pack --pack-destination ../../dist)
           tarballs=("$PWD"/dist/*.tgz)
-          npm publish "${tarballs[0]}" --dry-run --ignore-scripts
+          # Validate the tarball even when this version is already on npm.
+          npm publish "${tarballs[0]}" --dry-run --offline --cache "$RUNNER_TEMP/npm-publish-dry-run" --ignore-scripts
           cd "$(mktemp -d)"
           npm install --ignore-scripts "${tarballs[0]}" @computesdk/provider@2.1.34 computesdk@4.1.28
           node --input-type=module -e '
@@ -69,6 +70,7 @@ jobs:
     runs-on: ubuntu-latest
     environment: npm
     permissions:
+      contents: read
       id-token: write
     steps:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
@@ -79,7 +81,5 @@ jobs:
         with:
           name: npm-sdk-tarball
           path: dist
-      - name: Publish the tested tarball with provenance
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+      - name: Publish the tested tarball using npm trusted publishing
         run: npm publish ./dist/*.tgz --provenance --access public --ignore-scripts
