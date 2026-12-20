@@ -1,6 +1,6 @@
 {
   "name": "@paperplanes/sdk",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Node.js SDK for the Paperplanes hosted sandbox API",
   "license": "Apache-2.0",
   "homepage": "https://github.com/Lasdw6/Paperplanes/tree/main/packages/sdk#readme",
