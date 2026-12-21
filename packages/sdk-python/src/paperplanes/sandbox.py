@@ -9,7 +9,8 @@ from ._protocol import DpopKey, PaperplanesError, epoch, matches
 from .client import PaperplanesClient, RuntimeBinding, RuntimeSandbox, SandboxVersion
 
 
-_EXEC_WITH_CONTEXT = """+if [ -n "$1" ]; then
+_EXEC_WITH_CONTEXT = """
+if [ -n "$1" ]; then
     CDPATH= cd -- "$1" || exit
 fi
 shift

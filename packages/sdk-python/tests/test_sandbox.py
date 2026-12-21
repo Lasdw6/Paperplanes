@@ -83,5 +83,5 @@ class SandboxTest(unittest.TestCase):
             self.assertNotIn(literal, argv[2])
             self.assertNotIn(str(cwd), argv[2])
             result = subprocess.run(argv, capture_output=True, text=True)
-            self.assertEqual(result.returncode, 7)
+            self.assertEqual(result.returncode, 7, result.stderr)
             self.assertEqual(result.stdout.splitlines(), [str(cwd), literal, literal])
