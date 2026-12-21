@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process';
-import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { createHash, randomBytes, randomInt, randomUUID } from 'node:crypto';
 import { appendFileSync, createReadStream, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { join, relative, sep } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -88,7 +88,7 @@ const workloadCreates = new Set();
 const workloadPreparations = new Set();
 const workloadMutations = new Set();
 let workloadAdmission;
-let pendingVmmCohort;
+let selectVmmCohort;
 let started;
 let deadline;
 let lastHost;
@@ -424,6 +424,7 @@ async function seed(vm, attempt_id) {
     'printf %s "$1" > "$2"; sync "$2"; sync /root; sha256sum "$2"',
     'reliability', vm.seed, guestMarker], { stdout: vm.sha256 + '  ' + guestMarker, attempt_id });
   vm.durable = ok;
+  if (ok && vm.role !== recoveryProbeRole) selectVmmCohort?.();
   return ok;
 }
 
@@ -565,12 +566,9 @@ async function session(vm, firstExec, lifetime, interval) {
 }
 
 function preserveForFault(vm) {
-  if (activeFault?.name === 'upgrade' || activeFault?.preserves_node ||
+  if (vm.reservedVmmVictim || activeFault?.name === 'upgrade' || activeFault?.preserves_node ||
       (activeFault?.name === 'crash-host' && workloadAdmission)) return true;
-  if (!activeFault || !(activeFault.fleet?.has(vm.id) || activeFault.before.has(vm.id))) return false;
-  const { spec, name, injection } = activeFault;
-  return (name === 'kill-vmm' && (!injection?.victim || injection.victim === vm.id)) ||
-    spec.losesFleet;
+  return Boolean(activeFault?.spec.losesFleet && (activeFault.fleet?.has(vm.id) || activeFault.before.has(vm.id)));
 }
 
 async function lane(roles, duration, index) {
@@ -601,11 +599,8 @@ async function lane(roles, duration, index) {
     workloadPreparations.add(preparing);
     const { vm, hasSeed } = await preparing.finally(() => workloadPreparations.delete(preparing));
     if (vm) {
-      if (role === 'ci') {
-        await ci(vm, hasSeed);
-        // Keep a seeded CI guest eligible until the pending selector takes its snapshot.
-        if (hasSeed && pendingVmmCohort) await pendingVmmCohort.promise;
-      } else {
+      if (role === 'ci') await ci(vm, hasSeed);
+      else {
         const localDwell = Math.max(15_000, Math.min(120_000, duration / 12));
         const lifetime = duration < 3_600_000 ? localDwell * (roles.length === 1 ? 3 : 1)
           : role === 'agent' ? (4 + (index % 3)) * 3_600_000 : 30 * 60_000;
@@ -817,25 +812,41 @@ async function faultRun(scheduled) {
   const spec = faultScenario(name, preserving);
   const currentCandidates = () => faultSandboxes(live, name);
   let candidate = name === 'crash-host' ? [] : currentCandidates();
-  let victims = [];
+  let victim;
+  let vmmSelection;
+  const releaseVmmSelection = () => {
+    if (!victim) return;
+    delete victim.reservedVmmVictim;
+    delete victim.pendingVmmLoss;
+    vmmSelection?.resolve();
+  };
   if (name === 'kill-vmm') {
-    const cohortDeadline = performance.now() + probeTimeoutMs;
-    victims = killVmmTargets(candidate);
-    if (!victims.length) {
-      pendingVmmCohort = Promise.withResolvers();
-      try {
-        while (!victims.length && active() && performance.now() < cohortDeadline) {
-          await sleep(250);
-          candidate = currentCandidates();
-          victims = killVmmTargets(candidate);
-        }
-      } finally {
-        // The selected cohort enters activeFault before waiting lanes resume.
-        pendingVmmCohort.resolve();
-        pendingVmmCohort = undefined;
+    const cohortDeadline = Math.min(deadline, performance.now() + probeTimeoutMs);
+    const ready = Promise.withResolvers();
+    selectVmmCohort = () => {
+      if (victim || !active() || performance.now() >= cohortDeadline) return;
+      candidate = currentCandidates();
+      const eligible = killVmmTargets(candidate).toSorted((a, b) => a.role.localeCompare(b.role));
+      if (!eligible.length) return;
+      victim = eligible[randomInt(eligible.length)];
+      // Reserve before returning to the lane that just seeded a guest.
+      victim.reservedVmmVictim = true;
+      ready.resolve();
+    };
+    try {
+      selectVmmCohort();
+      while (!victim && active() && performance.now() < cohortDeadline) {
+        // Seeding wakes selection immediately. The timer only bounds the wait and notices stops.
+        await Promise.race([ready.promise, sleep(Math.min(250, Math.max(0, cohortDeadline - performance.now())))]);
       }
+    } finally {
+      selectVmmCohort = undefined;
     }
-    if (!active()) return;
+    if (!active()) {
+      releaseVmmSelection();
+      return;
+    }
+    if (!victim) candidate = currentCandidates();
   }
   const start = Date.now();
   const faultStarted = performance.now();
@@ -866,13 +877,6 @@ async function faultRun(scheduled) {
   let guests;
   let guestBefore;
   let continuityReady;
-  let vmmSelection;
-  const releaseVmmSelection = () => {
-    if (!vmmSelection) return;
-    for (const vm of victims) delete vm.pendingVmmLoss;
-    vmmSelection.resolve();
-    vmmSelection = undefined;
-  };
   if (spec.losesFleet || preserving || name.startsWith('restart-') || name === 'upgrade') {
     workloadAdmission = Promise.withResolvers();
     fault.admission_pause_unix_ms = start;
@@ -900,6 +904,10 @@ async function faultRun(scheduled) {
   };
   let successorObserved;
   try {
+    if (name === 'kill-vmm' && !victim) {
+      check('VMM cohort available', false, 'VMM loss requires a seeded victim and a separate agent or parked sentinel');
+      return;
+    }
     if (name === 'crash-host') await Promise.all(workloadPreparations);
     else if (workloadAdmission) await Promise.all(workloadCreates);
     if (preserving || name === 'upgrade' || name === 'crash-host') await Promise.all(workloadMutations);
@@ -931,11 +939,12 @@ async function faultRun(scheduled) {
       }
       if (upgrade && !await restorePausedGuests()) throw new Error('Unable to restore paused guests before upgrade dispatch');
     }
-    if (name === 'kill-vmm' && !victims.length) {
-      throw new Error('VMM loss requires a seeded victim and a separate agent or parked sentinel');
+    if (victim && (victim.death || !fleet.some(({ id }) => id === victim.id))) {
+      check('VMM victim available', false, victim.id);
+      return;
     }
-    if (name === 'kill-vmm') fault.vmm_targets = victims.map((vm) => vm.id);
-    const args = ['fault', name, '--hold', String(hold), ...victims.flatMap((vm) => ['--sandbox', vm.id])];
+    if (victim) fault.vmm_targets = [victim.id];
+    const args = ['fault', name, '--hold', String(hold), ...(victim ? ['--sandbox', victim.id] : [])];
     const service = spec.service;
     let beforeGeneration;
     if (service) {
@@ -960,10 +969,10 @@ async function faultRun(scheduled) {
         const vm = live.get(id);
         if (vm) vm.plannedLoss = true;
       }
-    } else if (name === 'kill-vmm') {
-      // The host selects the exact victim. Wait before issuing work on any candidate.
+    } else if (victim) {
+      // The selected lane waits for host confirmation before issuing any new guest work.
       vmmSelection = Promise.withResolvers();
-      for (const vm of victims) vm.pendingVmmLoss = vmmSelection.promise;
+      victim.pendingVmmLoss = vmmSelection.promise;
     }
     if (service) generationDeadline = Math.min(deadline, dispatch + spec.max_ms + (spec.pilot ? hold * 1000 : 0));
     record({ operation: 'fault', outcome: 'inject', name, fault: fault.index, time_ms: injectingAt,
