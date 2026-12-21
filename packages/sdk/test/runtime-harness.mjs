@@ -68,7 +68,11 @@ export async function startRuntime(t, { binary, fake = true }) {
     local_operator_token_file: 'local-operator.json',
   }));
   const child = spawn(binary, [
-    'server', ...(fake ? ['--fake'] : ['--profiles-dir', '/etc/paperplanes/profiles']),
+    'server', ...(fake ? ['--fake'] : [
+      '--profiles-dir', process.env.PP_SDK_PROFILES_DIR ?? '/etc/paperplanes/profiles',
+      '--node-socket', process.env.PP_SDK_NODE_SOCKET ?? '/run/paperplanes-node.sock',
+      '--node-token-file', process.env.PP_SDK_NODE_TOKEN_FILE ?? '/etc/paperplanes/node.token',
+    ]),
     '--bind', `127.0.0.1:${standalonePort}`, '--database', join(dir, 'runtime.sqlite3'),
     '--token-file', join(dir, 'standalone.json'), '--hosted-config', config,
   ], { stdio: ['ignore', 'pipe', 'pipe'] });

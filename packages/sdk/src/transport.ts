@@ -81,13 +81,21 @@ export class Transport {
   async json<T>(response: Response): Promise<T> {
     try {
       return await response.json() as T;
-    } catch {
-      throw this.invalid('Expected a JSON response', response.status);
+    } catch (cause) {
+      if (cause instanceof SyntaxError) throw this.invalid('Expected a JSON response', response.status);
+      throw new PaperplanesError('transport_error', 'Paperplanes request failed', {
+        plane: this.plane, status: response.status, transport: diagnostic(cause), retryAfterMs: retryAfterMs(response),
+      });
     }
   }
 
   async error(response: Response, redactions?: Redactions): Promise<PaperplanesError> {
-    const body = await response.json().catch(() => null) as { error?: unknown } | null;
+    let body: { error?: unknown } | null = null;
+    try {
+      body = await this.json<{ error?: unknown }>(response);
+    } catch (error) {
+      if (error instanceof PaperplanesError && error.code === 'transport_error') return error;
+    }
     const detail = decodeError(this.plane, this.plane === 'control' ? body?.error : body, redactions);
     return new PaperplanesError(detail.code, detail.message, {
       plane: this.plane,

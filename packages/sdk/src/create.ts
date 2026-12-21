@@ -2,6 +2,10 @@ import type { DpopKey } from './dpop.js';
 import { PaperplanesError } from './errors.js';
 import type { CreateSandbox } from './types.js';
 
+export function accountLocator(apiKey: string): string | undefined {
+  return /^pp_live_([A-Za-z0-9_-]+)\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/.exec(apiKey)?.[1];
+}
+
 export const CREATE_REPLAY_WINDOW_MS = 24 * 60 * 60 * 1000;
 
 export interface CreateHandleState {
@@ -43,6 +47,9 @@ export class CreateHandle {
   }
 }
 
+// Track the evidence used by the CLI without changing the public error shape.
+export const createRefusals = new WeakMap<CreateRecoveryError, 'post_refused' | 'no_effect'>();
+
 export class CreateRecoveryError extends PaperplanesError {
   readonly #handle: CreateHandle;
 
@@ -51,6 +58,8 @@ export class CreateRecoveryError extends PaperplanesError {
     this.name = 'CreateRecoveryError';
     this.#handle = handle;
   }
+
+  get resourceId(): string | undefined { return this.options.resourceId; }
 
   get handle(): CreateHandle {
     return this.#handle;
