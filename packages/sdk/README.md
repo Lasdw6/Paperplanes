@@ -87,11 +87,15 @@ ppr run --profile agent -- printf 'hello\n'
   Use `--keep` to keep the sandbox. `ppr cleanup` lists incomplete runs.
   Use `ppr cleanup --apply ID` to finish cleanup or `ppr cleanup --forget ID`
   to discard its recovery record. Cleanup skips runs that are still active.
-  If the original response was lost before the CLI received an operation ID,
-  applying cleanup can replay the recorded create before deleting its result.
+  With `--json`, preview returns `{ items }` and `--apply` returns
+  `{ deleted }`, an array of confirmed sandbox IDs. Cleanup checks recorded
+  operations and never submits a create. If the original response omitted an
+  operation ID and the CLI could not confirm a sandbox, use `--forget` to
+  discard the record. A sandbox could exist until its lease expires.
 - `exec` and `run` pass guest argv through. With `--cwd` or `--env` they use a fixed
   `/bin/sh` wrapper, plus `env` when setting variables. Environment values are
-  visible in the guest process list. `cp` supports one regular file and a 1 MiB
+  visible in the guest process list. Pass a directory starting with a dash as
+  `--cwd=-work`. `cp` supports one regular file and a 1 MiB
   maximum. The runtime checks download size and file type before returning bytes.
   `list` and `profiles` take `--limit` and `--cursor` for pagination.
 

@@ -116,6 +116,10 @@ async function apiFixture(t) {
   let rejectCreate;
   let onCreate;
   let failCreateReplay = false;
+  let failInitialConfirmation = false;
+  let failOperation;
+  let onCreateReplay;
+  let createPosts = 0;
   let expired = false;
   let deleteCalls = 0;
   const control = await listen(t, async (req, res) => {
@@ -124,7 +128,14 @@ async function apiFixture(t) {
     const [route, id, subresource] = url.pathname.split('/').slice(2);
     const op = route === 'operations' && operationsById.get(id);
     assert.equal(req.headers.authorization, 'Bearer ' + (req.method === 'DELETE' || op?.deletion ? deleteKey : key));
-    if (op) return json(res, 200, { id, state: 'succeeded', resource_id: op.id });
+    if (op) {
+      if (failOperation && op.createKey) {
+        attempts.delete(op.createKey);
+        resources.delete(op.id);
+        return json(res, 200, { id, state: 'failed', error: { code: failOperation } });
+      }
+      return json(res, 200, { id, state: 'succeeded', resource_id: op.id });
+    }
     if (route === 'profiles') return json(res, 200, { items: [{
       id: 'agent', resource_class: 'agent', data_operations: operations, binding_tier: 'hosted',
       lease_policy: { default_seconds: 60, maximum_seconds: 300 },
@@ -140,6 +151,7 @@ async function apiFixture(t) {
     }
     if (req.method === 'POST') {
       assert.equal(id, undefined);
+      createPosts++;
       const input = await jsonBody(req);
       const jkt = proof(req, control.url + req.url, usedProofs);
       assert.equal(input.access.key_thumbprint, jkt);
@@ -148,6 +160,7 @@ async function apiFixture(t) {
       if (state) {
         assert.equal(state.jkt, jkt);
         assert.deepEqual(input, state.input);
+        await onCreateReplay?.();
         if (failCreateReplay) return json(res, 504, { error: { code: 'deadline_exceeded' } });
         return json(res, 201, { ...display(state), data: { ...issue(state), origin: data.url } }, { ETag: '"1"' });
       }
@@ -171,7 +184,8 @@ async function apiFixture(t) {
       state = { observation, grant, jkt, input };
       attempts.set(attemptKey, state);
       resources.set(observation.target.sandbox_id, state);
-      return accepted(res, op, { id: observation.target.sandbox_id });
+      if (failInitialConfirmation) return json(res, 504, { error: { code: 'deadline_exceeded' } });
+      return accepted(res, op, { id: observation.target.sandbox_id, createKey: attemptKey });
     }
     const state = resources.get(id);
     if (!state) return json(res, 404, { error: { code: 'not_found' } });
@@ -214,6 +228,9 @@ async function apiFixture(t) {
     onCreate: callback => { onCreate = callback; },
     rejectCreate: value => { rejectCreate = value; }, failCreateReplay: value => { failCreateReplay = value; },
     setExpired: value => { expired = value; }, deletes: () => deleteCalls,
+    failInitialConfirmation: value => { failInitialConfirmation = value; },
+    failOperation: value => { failOperation = value; },
+    onCreateReplay: callback => { onCreateReplay = callback; }, createPosts: () => createPosts,
   };
 }
 
@@ -537,7 +554,7 @@ test('ordinary create refusals remain discoverable without blocking new attempts
   const run = () => call(['--json', 'run', '--profile', 'agent', ...failingGuest]);
   const refusals = [
     [404, 'not_found'], [403, 'policy_denied'], [403, 'scope_required'], [503, 'no_eligible_host'],
-    [503, 'host_unreachable'], [429, 'account_quota_exceeded'],
+    [503, 'host_unreachable'], [429, 'account_quota_exceeded'], [503, 'capacity_exhausted'],
   ];
   const results = [];
   for (const [status, code] of refusals) {
@@ -547,10 +564,15 @@ test('ordinary create refusals remain discoverable without blocking new attempts
     assert.equal(JSON.parse(result.stderr).error.code, code);
     results.push(JSON.parse(result.stderr).error.recovery.id);
   }
+  assert.equal(api.createPosts(), refusals.length);
   const { items } = await ok(['create', '--pending']);
   assert.deepEqual(new Set(items.map(item => item.id)), new Set(results));
   assert.equal((await call(['cleanup', '--apply'])).code, 2);
-  assert.equal((await call(['cleanup', '--apply', results[0]])).code, 3);
+  const beforeCleanup = api.createPosts();
+  const unresolved = await call(['cleanup', '--apply', results[0]]);
+  assert.equal(unresolved.code, 2, unresolved.stderr);
+  assert.match(unresolved.stderr, /No operation ID/);
+  assert.equal(api.createPosts(), beforeCleanup);
 
   api.rejectCreate(undefined);
   assert.equal((await run()).code, 7);
@@ -569,22 +591,22 @@ test('concurrent creates submit independently while another response is outstand
   skip: Boolean(binary), timeout: 90_000,
 }, async t => {
   const { call, ok, api } = await loggedIn(t);
-  const firstArrival = Promise.withResolvers();
+  const width = process.platform === 'win32' ? 8 : 2;
   const release = Promise.withResolvers();
   let requests = 0;
   api.onCreate(async () => {
-    if (++requests === 1) firstArrival.resolve();
-    else release.resolve();
+    if (++requests === width) release.resolve();
     await release.promise;
   });
   const create = () => call(['--json', 'create', '--profile', 'agent']);
-  const first = create();
-  await Promise.race([firstArrival.promise, first.then(result => assert.fail(result.stderr))]);
-  const second = create().finally(() => release.resolve());
-  const results = await Promise.all([first, second]);
+  const commands = Array.from({ length: width }, () => create().then(result => {
+    if (result.code !== 0) release.resolve();
+    return result;
+  }));
+  const results = await Promise.all(commands);
   for (const result of results) assert.equal(result.code, 0, result.stderr);
   const ids = results.map(result => JSON.parse(result.stdout).sandbox.id);
-  assert.equal(new Set(ids).size, 2);
+  assert.equal(new Set(ids).size, width);
   assert.deepEqual(await ok(['create', '--pending']), { items: [] });
   await ok(['rm', ...ids]);
 });
@@ -649,4 +671,121 @@ test('a legacy single pending file can be resumed by its listed ID', { skip: Boo
   const result = await ok(['create', '--resume', recoveryId]);
   await ok(['rm', result.sandbox.id]);
   assert.deepEqual(await ok(['create', '--pending']), { items: [] });
+});
+
+
+test('cleanup resolves terminal refusals and never creates a sandbox', { skip: Boolean(binary) }, async t => {
+  const { call, ok, api } = await loggedIn(t);
+  api.failOperation('policy_denied');
+  const refused = await call(['--json', 'run', '--profile', 'agent', ...failingGuest]);
+  assert.equal(refused.code, 3, refused.stderr);
+  const terminalId = JSON.parse(refused.stderr).error.recovery.id;
+  assert.equal(api.resources.size, 0);
+  const postCount = api.createPosts();
+  assert.deepEqual(await ok(['cleanup', '--apply', terminalId]), { deleted: [] });
+  assert.equal(api.createPosts(), postCount);
+  assert.deepEqual(await ok(['cleanup']), { items: [] });
+
+  api.failOperation(undefined);
+  api.rejectCreate({ status: 403, code: 'scope_required' });
+  const denied = await call(['--json', 'run', '--profile', 'agent', ...failingGuest]);
+  const unknownId = JSON.parse(denied.stderr).error.recovery.id;
+  api.rejectCreate(undefined);
+  const deniedPosts = api.createPosts();
+  const deferred = await call(['cleanup', '--apply', unknownId]);
+  assert.equal(deferred.code, 2, deferred.stderr);
+  assert.equal(api.createPosts(), deniedPosts);
+  assert.equal(api.resources.size, 0);
+  assert.equal((await ok(['cleanup', '--forget', unknownId])).forgotten, true);
+});
+
+test('run reconciles a 504 before the operation ID and deletes the confirmed result', { skip: Boolean(binary) }, async t => {
+  const { call, ok, api } = await loggedIn(t);
+  api.failInitialConfirmation(true);
+  const result = await call(['--json', 'run', '--profile', 'agent', ...failingGuest]);
+  assert.equal(result.code, 3, result.stderr);
+  const error = JSON.parse(result.stderr).error;
+  assert.equal(error.code, 'deadline_exceeded');
+  assert.match(error.sandboxId, /^[0-9a-f-]{36}$/);
+  assert.equal(api.createPosts(), 2);
+  assert.equal(api.attempts.size, 1);
+  assert.equal(api.deletes(), 1);
+  assert.equal(api.resources.size, 0);
+  assert.deepEqual(await ok(['cleanup']), { items: [] });
+});
+
+test('live creates cannot be forgotten and a missing checkpoint reports a local failure', {
+  skip: Boolean(binary), timeout: 60_000,
+}, async t => {
+  const { call, dir, ok, api } = await loggedIn(t);
+  const arrived = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  api.onCreate(async () => { arrived.resolve(); await release.promise; });
+  const creating = call(['--json', 'create', '--profile', 'agent']);
+  await Promise.race([arrived.promise, creating.then(result => assert.fail(result.stderr))]);
+  try {
+    const [record] = (await ok(['create', '--pending'])).items;
+    assert.equal(record.active, true);
+    const forget = await call(['create', '--forget', record.id]);
+    assert.equal(forget.code, 2);
+    assert.match(forget.stderr, /still active/);
+    const root = join(dir, 'paperplanes-state');
+    const [scope] = await readdir(root);
+    const pending = join(root, scope, 'pending-' + record.id + '.json');
+    api.onCreateReplay(() => rm(pending));
+  } finally {
+    release.resolve();
+  }
+  const failure = await creating;
+  assert.equal(failure.code, 3, failure.stderr);
+  const error = JSON.parse(failure.stderr).error;
+  assert.equal(error.code, 'local_error');
+  assert.match(error.sandboxId, /^[0-9a-f-]{36}$/);
+  assert.equal(api.resources.size, 1);
+  await ok(['rm', error.sandboxId]);
+});
+
+test('a reused PID does not block forgetting a pending record', { skip: Boolean(binary) }, async t => {
+  const { call, dir, ok, api } = await loggedIn(t);
+  api.rejectCreate({ status: 403, code: 'policy_denied' });
+  const refused = await call(['--json', 'create', '--profile', 'agent']);
+  const recoveryId = JSON.parse(refused.stderr).error.recovery.id;
+  const root = join(dir, 'paperplanes-state');
+  const [scope] = await readdir(root);
+  const pending = join(root, scope, 'pending-' + recoveryId + '.json');
+  const record = JSON.parse(await readFile(pending, 'utf8'));
+  record.ownerPid = process.pid;
+  record.ownerSince = Date.now() - 60 * 60 * 1000;
+  await writeFile(pending, JSON.stringify(record));
+  assert.equal((await ok(['create', '--pending'])).items[0].active, false);
+  assert.equal((await ok(['create', '--forget', recoveryId])).forgotten, true);
+});
+
+test('a storage error in onProgress is reported as local and remains recoverable', {
+  skip: Boolean(binary), timeout: 60_000,
+}, async t => {
+  const { call, dir, ok, api } = await loggedIn(t);
+  const arrived = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  api.onCreate(async () => { arrived.resolve(); await release.promise; });
+  const creating = call(['--json', 'create', '--profile', 'agent']);
+  await Promise.race([arrived.promise, creating.then(result => assert.fail(result.stderr))]);
+  let lock;
+  try {
+    const [record] = (await ok(['create', '--pending'])).items;
+    const root = join(dir, 'paperplanes-state');
+    const [scope] = await readdir(root);
+    lock = join(root, scope, '.write-' + record.id + '.lock');
+    await writeFile(lock, '');
+  } finally {
+    release.resolve();
+  }
+  const failed = await creating;
+  await rm(lock);
+  const error = JSON.parse(failed.stderr).error;
+  assert.equal(failed.code, 3, failed.stderr);
+  assert.equal(error.code, 'local_error');
+  assert.match(error.recovery.operationId, /^op_/);
+  const result = await ok(['create', '--resume', error.recovery.id]);
+  await ok(['rm', result.sandbox.id]);
 });

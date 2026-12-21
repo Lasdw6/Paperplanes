@@ -156,7 +156,11 @@ export class PaperplanesClient {
     let confirmedId = this.#accountLocator === handle.accountLocator && validSandboxId(resourceId) ? resourceId : undefined;
     const progress = (state: Partial<CreateHandleState>) => {
       recovery = new CreateHandle({ ...recovery.snapshot(), ...state });
-      options?.onProgress?.(recovery);
+      try {
+        options?.onProgress?.(recovery);
+      } catch {
+        throw new PaperplanesError('create_checkpoint_failed', 'Could not save create progress locally', { plane: 'control' });
+      }
     };
     try {
       this.#assertReplay(handle);

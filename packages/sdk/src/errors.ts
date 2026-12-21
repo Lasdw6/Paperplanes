@@ -15,7 +15,7 @@ export const DATA_ERROR_CODES = [
 export type ControlErrorCode = typeof CONTROL_ERROR_CODES[number];
 export type DataErrorCode = typeof DATA_ERROR_CODES[number];
 export type ErrorCode = ControlErrorCode | DataErrorCode | 'unexpected_response' | 'transport_error'
-  | 'create_replay_expired' | 'create_account_mismatch';
+  | 'create_replay_expired' | 'create_account_mismatch' | 'create_checkpoint_failed';
 export type Redactions = readonly (string | undefined)[];
 export type Plane = 'control' | 'data';
 

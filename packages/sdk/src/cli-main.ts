@@ -85,7 +85,7 @@ function output(value: unknown, plain?: string): void {
 
 function errorOutput(error: unknown, details: Record<string, unknown> = {}): number {
   const api = error instanceof PaperplanesError;
-  const code = api ? error.code : error instanceof CliError || error instanceof TypeError ? 'usage' : 'local_error';
+  const code = api ? error.code === 'create_checkpoint_failed' ? 'local_error' : error.code : error instanceof CliError || error instanceof TypeError ? 'usage' : 'local_error';
   const message = error instanceof Error ? error.message : 'Command failed';
   const diagnostics = api ? {
     plane: error.options.plane, status: error.options.status, requestId: error.options.requestId,
@@ -276,7 +276,7 @@ async function create(
       profile_id: profile, timeout_seconds: lease, access: { operations: execOnly ? ['exec'] : operations },
     }, { key });
     const { key: _, ...state } = handle.snapshot();
-    record = { ...state, schemaVersion: 1, pem: await key.exportPkcs8(), ownerPid: process.pid,
+    record = { ...state, schemaVersion: 1, pem: await key.exportPkcs8(), ownerPid: process.pid, ownerSince: Date.now(),
       ...(cleanup ? { cleanupPid: process.pid } : {}) };
     local.begin(record);
   }
@@ -325,7 +325,7 @@ async function create(
     local.finish(record, { schemaVersion: 1, id: sandboxId, origin, grantId, baseUrl: handle.baseUrl, pem: record.pem });
   } catch {
     throw new CreateRecoveryError(handle, new PaperplanesError(
-      'unexpected_response', 'Could not save the runtime binding', { plane: 'control', resourceId: sandboxId },
+      'create_checkpoint_failed', 'Could not save the runtime binding', { plane: 'control', resourceId: sandboxId },
     ));
   }
   return {
@@ -430,7 +430,7 @@ function pendingInfo(record: PendingCreate) {
   return {
     id: pendingId(record), profile: record.request.profile_id, sandboxId: record.resourceId,
     operationId: record.operationId, cleanup: Boolean(record.cleanupPid),
-    active: isActive(record.ownerPid ?? record.cleanupPid),
+    active: isActive(record.ownerPid ?? record.cleanupPid, record.ownerSince),
   };
 }
 
@@ -473,7 +473,7 @@ async function cleanupRuns({ apply, forget }: { apply?: boolean; forget?: boolea
     const items = id ? [select(targets, id, target => target.id, 'ppr cleanup')!] : targets;
     output({ items: items.map(target => target.pending
       ? pendingInfo(target.pending)
-      : { id: target.id, sandboxId: target.ready!.sandboxId, active: isActive(target.ready!.ownerPid) }) });
+      : { id: target.id, sandboxId: target.ready!.sandboxId, active: isActive(target.ready!.ownerPid, target.ready!.ownerSince) }) });
     return 0;
   }
 
@@ -498,31 +498,26 @@ async function cleanupRuns({ apply, forget }: { apply?: boolean; forget?: boolea
     if (target.pending) {
       const pendingRun = local.claim(target.id);
       sandboxId = pendingRun.resourceId;
-      if (!sandboxId && pendingRun.capacityReleased) {
-        // A previous replay may have been interrupted before reporting a new
-        // operation. Keep the record until the operator explicitly forgets it.
-        throw new CliError('The previous reservation was released. Inspect the run or forget it explicitly.');
-      } else if (!sandboxId && pendingRun.operationId) {
+      if (!sandboxId && !pendingRun.operationId) {
+        throw new CliError('No operation ID was received. Cleanup cannot confirm a sandbox. Use ppr cleanup --forget ' + target.id +
+          ' to discard this record. A sandbox may still exist until its lease expires.');
+      }
+      if (!sandboxId && pendingRun.operationId) {
         const op = await openClient(auth).getOperation(pendingRun.operationId, { signal });
         if (op.state === 'succeeded') {
           sandboxId = op.resource_id;
           local.remember({ ...pendingRun, resourceId: sandboxId });
-        } else if (op.state === 'failed' && op.error.code === 'create_no_effect') {
+        } else if (op.state === 'failed' && !pendingRun.capacityReleased) {
+          // The hosted create dispatcher only marks an operation failed after
+          // the runtime rejected it or acknowledged release of its reservation.
           local.forget(target.id);
         } else {
           throw new CliError('The run has no confirmed sandbox. Inspect it with ppr cleanup or forget it explicitly.');
         }
-      } else if (!sandboxId) {
-        try {
-          sandboxId = (await create({}, { resumeId: target.id, auth, recoverCleanup: true })).version.sandbox.id;
-        } catch (error) {
-          if (!(error instanceof CreateRecoveryError) || !error.resourceId) throw error;
-          sandboxId = error.resourceId;
-        }
       }
     } else {
       const ready = target.ready!;
-      if (isActive(ready.ownerPid)) throw new CliError('That run is still active');
+      if (isActive(ready.ownerPid, ready.ownerSince)) throw new CliError('That run is still active');
       sandboxId = ready.sandboxId;
     }
     if (sandboxId) await deleteConfirmed(control, local, auth.endpoint, sandboxId, signal, target.ready ? target.ready.recordId : target.id);
@@ -531,6 +526,13 @@ async function cleanupRuns({ apply, forget }: { apply?: boolean; forget?: boolea
   }
   output({ deleted: sandboxId ? [sandboxId] : [] });
   return 0;
+}
+
+function ambiguousCreate(error: CreateRecoveryError): boolean {
+  if (error.resourceId || error.handle.snapshot().capacityReleased) return false;
+  if (error.code === 'transport_error') return true;
+  return (error.options.status ?? 0) >= 500 &&
+    ['deadline_exceeded', 'internal_error', 'service_unavailable', 'unexpected_response'].includes(error.code);
 }
 
 async function run(values: { profile?: string; lease?: string; cwd?: string; env?: string[]; timeout?: string; keep?: boolean }) {
@@ -554,7 +556,7 @@ async function run(values: { profile?: string; lease?: string; cwd?: string; env
     if (error instanceof CreateRecoveryError) {
       sandboxId = error.resourceId;
       createId = pendingId(error.handle);
-      if (!sandboxId && deletion && signal.aborted) {
+      if (deletion && ambiguousCreate(error)) {
         try {
           sandboxId = (await create({}, { resumeId: createId, auth, recoverCleanup: true,
             requestSignal: AbortSignal.timeout(30_000) })).version.sandbox.id;
