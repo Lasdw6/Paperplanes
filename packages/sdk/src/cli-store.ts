@@ -98,8 +98,8 @@ $sidType = [Security.Principal.SecurityIdentifier]
 function Check-Acl([string] $path, [bool] $write, [bool] $directory) {
     $type = if ($directory) { [IO.Directory] } else { [IO.File] }
     $acl = $type::GetAccessControl($path)
-    if ($acl.GetOwner($sidType) -ne $identity) { throw 'Unexpected owner' }
     if ($write) {
+        if ($acl.GetOwner($sidType) -ne $identity) { $acl.SetOwner($identity) }
         $acl.SetAccessRuleProtection($true, $false)
         foreach ($rule in $acl.GetAccessRules($true, $false, $sidType)) {
             $acl.RemoveAccessRuleSpecific($rule)
@@ -113,9 +113,10 @@ function Check-Acl([string] $path, [bool] $write, [bool] $directory) {
     }
     $allowed = @($acl.GetAccessRules($true, $true, $sidType) |
         Where-Object AccessControlType -eq 'Allow')
+    if ($acl.GetOwner($sidType) -ne $identity) { throw 'PprAclOwner' }
     if (($write -and !$acl.AreAccessRulesProtected) -or !$allowed.Count -or
         @($allowed | Where-Object IdentityReference -ne $identity).Count) {
-        throw 'Unexpected access rights'
+        throw 'PprAclAccess'
     }
 }
 if ($env:PPR_ACL_DIRECTORY) {
@@ -134,8 +135,11 @@ function windowsAcl(file: string, dir?: string): void {
       stdio: 'pipe',
       windowsHide: true,
     });
-  } catch {
-    throw new CliError('Expected owner-only Windows permissions at ' + file);
+  } catch (error) {
+    const report = String((error as { stderr?: Buffer }).stderr ?? '');
+    const reason = report.includes('PprAclOwner') ? ' (unexpected owner)'
+      : report.includes('PprAclAccess') ? ' (unexpected access rules)' : '';
+    throw new CliError('Expected owner-only Windows permissions at ' + file + reason);
   }
 }
 
