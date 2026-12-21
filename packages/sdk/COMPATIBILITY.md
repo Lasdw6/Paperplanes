@@ -6,7 +6,7 @@ The Node SDK and ppr ship in one npm package and can be installed or upgraded in
 
 The public package entry points, exported TypeScript types and methods, documented CLI commands and flags, JSON fields, exit codes, and local storage schemas are compatibility surfaces. During 0.x, patches preserve these surfaces and minor releases may make deliberate breaking changes with release notes and migration instructions. Starting with 1.0, breaking changes require a major release. New exports, commands, flags, and optional JSON fields can be added in a compatible release. Automation should read the documented fields and allow additional fields.
 
-The CLI reads older local configuration and writes the current schema on mutation. A CLI that encounters a newer schema fails without overwriting it. Pending creates and saved runtime bindings are versioned independently from the configuration and kept with their endpoint and account. Retain local binding state if any of its sandboxes are still in use.
+The CLI reads older local configuration and writes the current schema on mutation. A CLI that encounters a newer schema fails without overwriting it. Saved runtime bindings are versioned independently from the configuration and kept with their endpoint and account. Retain local binding state if any of its sandboxes are still in use.
 
 ## Service versions
 

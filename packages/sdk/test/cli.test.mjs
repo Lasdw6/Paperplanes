@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { chmod, mkdtemp, readFile, readdir, rename, rm, stat, writeFile, mkdir } from 'node:fs/promises';
+import { chmod, mkdtemp, readFile, readdir, rm, stat, writeFile, mkdir } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -10,7 +10,7 @@ const { Sandbox, DpopKey } = await import(process.env.PP_SDK_TEST_PACKAGE ?? '@p
 import { accountKey, bytes, credential, json, jsonBody, keyPair, listen, proof, tlsFixture } from './helpers.mjs';
 import { startRuntime } from './runtime-harness.mjs';
 
-const bin = process.env.PP_CLI_TEST_BIN ?? fileURLToPath(new URL('../dist/cli.js', import.meta.url));
+const bin = process.env.PP_CLI_TEST_BIN ?? fileURLToPath(new URL('../dist/cli.cjs', import.meta.url));
 const key = accountKey('cli-work');
 const deleteKey = accountKey('cli-delete');
 const binary = process.env.PP_SDK_RUNTIME;
@@ -60,8 +60,8 @@ async function apiFixture(t) {
     const [id, route] = url.pathname.split('/').slice(4);
     const state = resources.get(id);
     assert(state);
+    if (expired) return json(res, 410, { code: 'lease_expired' });
     if (route === 'session-challenges') {
-      if (expired) return json(res, 410, { code: 'lease_expired' });
       assert.deepEqual(await jsonBody(req), { grant_id: state.grant });
       return json(res, 200, { nonce: 'cli-nonce', expires_at: new Date(Date.now() + 30_000).toISOString() }, {
         'DPoP-Nonce': 'cli-nonce',
@@ -76,7 +76,8 @@ async function apiFixture(t) {
     if (route === 'exec') {
       const { argv } = await jsonBody(req);
       if (argv[0] === 'ppr-fixture-wait') {
-        onExec?.();
+        const result = await onExec?.();
+        if (result) return json(res, 200, result);
         return;
       }
       assert.deepEqual(argv, ['/bin/sh', '-c', 'printf guest-out; printf guest-err >&2; exit 7']);
@@ -115,10 +116,10 @@ async function apiFixture(t) {
   let failCleanup = false;
   let rejectCreate;
   let onCreate;
+  let onAccepted;
   let failCreateReplay = false;
   let failInitialConfirmation = false;
-  let failOperation;
-  let onCreateReplay;
+  let failDeleteResponse;
   let createPosts = 0;
   let expired = false;
   let deleteCalls = 0;
@@ -128,14 +129,7 @@ async function apiFixture(t) {
     const [route, id, subresource] = url.pathname.split('/').slice(2);
     const op = route === 'operations' && operationsById.get(id);
     assert.equal(req.headers.authorization, 'Bearer ' + (req.method === 'DELETE' || op?.deletion ? deleteKey : key));
-    if (op) {
-      if (failOperation && op.createKey) {
-        attempts.delete(op.createKey);
-        resources.delete(op.id);
-        return json(res, 200, { id, state: 'failed', error: { code: failOperation } });
-      }
-      return json(res, 200, { id, state: 'succeeded', resource_id: op.id });
-    }
+    if (op) return json(res, 200, { id, state: 'succeeded', resource_id: op.id });
     if (route === 'profiles') return json(res, 200, { items: [{
       id: 'agent', resource_class: 'agent', data_operations: operations, binding_tier: 'hosted',
       lease_policy: { default_seconds: 60, maximum_seconds: 300 },
@@ -160,7 +154,6 @@ async function apiFixture(t) {
       if (state) {
         assert.equal(state.jkt, jkt);
         assert.deepEqual(input, state.input);
-        await onCreateReplay?.();
         if (failCreateReplay) return json(res, 504, { error: { code: 'deadline_exceeded' } });
         return json(res, 201, { ...display(state), data: { ...issue(state), origin: data.url } }, { ETag: '"1"' });
       }
@@ -184,8 +177,9 @@ async function apiFixture(t) {
       state = { observation, grant, jkt, input };
       attempts.set(attemptKey, state);
       resources.set(observation.target.sandbox_id, state);
+      await onAccepted?.();
       if (failInitialConfirmation) return json(res, 504, { error: { code: 'deadline_exceeded' } });
-      return accepted(res, op, { id: observation.target.sandbox_id, createKey: attemptKey });
+      return accepted(res, op, { id: observation.target.sandbox_id });
     }
     const state = resources.get(id);
     if (!state) return json(res, 404, { error: { code: 'not_found' } });
@@ -213,6 +207,7 @@ async function apiFixture(t) {
     assert.equal(req.method, 'DELETE');
     deleteCalls++;
     if (failCleanup) return json(res, 503, { error: { code: 'service_unavailable' } });
+    if (failDeleteResponse) return json(res, failDeleteResponse.status, { error: { code: failDeleteResponse.code } });
     if (runtime) {
       const result = await runtime('sandboxes/delete', 'POST', 'customer-delete', {
         target: sandboxTarget, budget: budget(), operation_id: opId, originating_key_id: 'delete-key',
@@ -229,8 +224,8 @@ async function apiFixture(t) {
     rejectCreate: value => { rejectCreate = value; }, failCreateReplay: value => { failCreateReplay = value; },
     setExpired: value => { expired = value; }, deletes: () => deleteCalls,
     failInitialConfirmation: value => { failInitialConfirmation = value; },
-    failOperation: value => { failOperation = value; },
-    onCreateReplay: callback => { onCreateReplay = callback; }, createPosts: () => createPosts,
+    onAccepted: callback => { onAccepted = callback; },
+    failDeleteResponse: value => { failDeleteResponse = value; }, createPosts: () => createPosts,
   };
 }
 
@@ -253,17 +248,11 @@ test('the built CLI keeps config, pins, recovery and access across processes', {
   });
   assert.deepEqual(await ok(['whoami']), { baseUrl: api.baseUrl, keySource: 'config', deleteKeySource: 'config', runtimeOrigins: [] });
   if (process.platform !== 'win32') assert.equal((await stat(configPath)).mode & 0o777, 0o600);
-  assert.deepEqual(await ok(['pin', 'https://other.example']), { origin: 'https://other.example', customCa: false });
-  const create = await call(['--json', 'create', '--profile', 'agent', '--lease', '60s']);
-  assert.equal(create.code, 3, create.stderr);
-  assert.match(JSON.parse(create.stderr).error.message, /ppr pin/);
-  assert(create.stderr.includes(api.data.url));
-  assert.equal(api.attempts.size, 1);
   const ca = join(dir, 'runtime.pem');
   await writeFile(ca, api.tls.cert);
   assert.deepEqual(await ok(['pin', api.data.url, '--ca', ca]), { origin: api.data.url, customCa: true });
   assert.equal((await call(['pin', api.data.url])).code, 2);
-  const { sandbox, etag } = await ok(['create', '--resume']);
+  const { sandbox, etag } = await ok(['create', '--profile', 'agent', '--lease', '60s']);
   assert.equal(etag, '"1"');
   assert.equal(api.attempts.size, 1);
   assert.deepEqual(await ok(['ls']), { items: [sandbox], next_cursor: null });
@@ -323,6 +312,7 @@ test('the built CLI keeps config, pins, recovery and access across processes', {
     const failed = JSON.parse(badCleanup.stderr).error;
     assert.equal(failed.cleanupFailed, true);
     assert.equal(failed.sandboxId, JSON.parse(badCleanup.stdout).sandboxId);
+    assert.equal(failed.cleanupCommand, 'ppr rm ' + failed.sandboxId);
     api.failCleanup(false);
     await ok(['rm', failed.sandboxId]);
   }
@@ -435,38 +425,18 @@ test('saved keys are restricted to the login endpoint and account', async t => {
 });
 
 test('run deletes a sandbox confirmed by polling even when create replay fails', { skip: Boolean(binary) }, async t => {
-  const { call, ok, api } = await loggedIn(t);
+  const { call, dir, api } = await loggedIn(t);
   api.failCreateReplay(true);
   const result = await call(['--json', 'run', '--profile', 'agent', ...failingGuest]);
   assert.equal(result.code, 3, result.stderr);
-  assert.equal(JSON.parse(result.stderr).error.code, 'deadline_exceeded');
-  assert.match(JSON.parse(result.stderr).error.sandboxId, /^[0-9a-f-]{36}$/);
+  const { error } = JSON.parse(result.stderr);
+  assert.equal(error.code, 'deadline_exceeded');
+  assert.match(error.operationId, /^op_/);
+  assert.match(error.sandboxId, /^[0-9a-f-]{36}$/);
   assert.equal(api.deletes(), 1);
   assert.equal(api.resources.size, 0);
-  assert.deepEqual(await ok(['cleanup']), { items: [] });
-});
-
-test('cleanup recovers a killed run and leaves kept and independently created sandboxes alone', {
-  skip: Boolean(binary), timeout: 120_000,
-}, async t => {
-  const { call, ok, api } = await loggedIn(t);
-  const independent = (await ok(['create', '--profile', 'agent'])).sandbox.id;
-  const kept = await call(['--json', 'run', '--keep', '--profile', 'agent', ...failingGuest]);
-  assert.equal(kept.code, 7, kept.stderr);
-  const keptId = JSON.parse(kept.stdout).sandboxId;
-  let child;
-  api.onExec(() => child.kill('SIGKILL'));
-  const killed = await call(['run', '--profile', 'agent', '--', 'ppr-fixture-wait'], { processStarted: running => { child = running; } });
-  assert.equal(killed.code, null);
-  const { items: [record] } = await ok(['cleanup']);
-  assert.equal(record.active, false);
-  assert.notEqual(record.sandboxId, independent);
-  assert.notEqual(record.sandboxId, keptId);
-  assert.equal(api.resources.size, 3);
-  assert.deepEqual(await ok(['cleanup', '--apply']), { deleted: [record.sandboxId] });
-  assert.deepEqual(await ok(['cleanup']), { items: [] });
-  assert.deepEqual([...api.resources.keys()], [independent, keptId]);
-  await ok(['rm', independent, keptId]);
+  assert.equal(api.createPosts(), 2);
+  await assertNoBindings(dir);
 });
 
 test('expiration preserves the binding until the sandbox is actually deleted', { skip: Boolean(binary) }, async t => {
@@ -491,24 +461,6 @@ test('run requests only exec access even with --keep', { skip: Boolean(binary) }
   }
   for (const record of api.attempts.values()) assert.deepEqual(record.input.access.operations, ['exec']);
   await ok(['rm', ...api.resources.keys()]);
-});
-
-test('create keeps only unresolved failed attempts', { skip: Boolean(binary) }, async t => {
-  const { call, ok, api } = await loggedIn(t);
-  const create = () => call(['--json', 'create', '--profile', 'agent']);
-  api.rejectCreate({ status: 400, code: 'invalid_request' });
-  const rejected = await create();
-  assert.equal(JSON.parse(rejected.stderr).error.code, 'invalid_request');
-  assert.equal(JSON.parse(rejected.stderr).error.recovery, undefined);
-  api.rejectCreate(undefined);
-  api.rejectCreate({ status: 504, code: 'deadline_exceeded' });
-  const uncertain = await create();
-  assert.equal(JSON.parse(uncertain.stderr).error.recovery.command, 'ppr create --resume');
-  api.rejectCreate(undefined);
-  const other = await ok(['create', '--profile', 'agent']);
-  const recoveryId = JSON.parse(uncertain.stderr).error.recovery.id;
-  const { sandbox } = await ok(['create', '--resume', recoveryId]);
-  await ok(['rm', sandbox.id, other.sandbox.id]);
 });
 
 test('Windows restricts new secret files and refuses files readable by other users', {
@@ -549,66 +501,53 @@ test('Windows restricts new secret files and refuses files readable by other use
 });
 
 
-test('ordinary create refusals remain discoverable without blocking new attempts', { skip: Boolean(binary) }, async t => {
-  const { call, ok, api } = await loggedIn(t);
-  const run = () => call(['--json', 'run', '--profile', 'agent', ...failingGuest]);
+test('ordinary refusals leave no state and an immediate retry works', { skip: Boolean(binary) }, async t => {
+  const { call, dir, ok, api } = await loggedIn(t);
   const refusals = [
     [404, 'not_found'], [403, 'policy_denied'], [403, 'scope_required'], [503, 'no_eligible_host'],
     [503, 'host_unreachable'], [429, 'account_quota_exceeded'], [503, 'capacity_exhausted'],
   ];
-  const results = [];
   for (const [status, code] of refusals) {
     api.rejectCreate({ status, code });
-    const result = await run();
+    const result = await call(['--json', 'run', '--profile', 'agent', ...failingGuest]);
     assert.equal(result.code, 3, result.stderr);
     assert.equal(JSON.parse(result.stderr).error.code, code);
-    results.push(JSON.parse(result.stderr).error.recovery.id);
   }
   assert.equal(api.createPosts(), refusals.length);
-  const { items } = await ok(['create', '--pending']);
-  assert.deepEqual(new Set(items.map(item => item.id)), new Set(results));
-  assert.equal((await call(['cleanup', '--apply'])).code, 2);
-  const beforeCleanup = api.createPosts();
-  const unresolved = await call(['cleanup', '--apply', results[0]]);
-  assert.equal(unresolved.code, 2, unresolved.stderr);
-  assert.match(unresolved.stderr, /No operation ID/);
-  assert.equal(api.createPosts(), beforeCleanup);
-
+  await assertNoBindings(dir);
   api.rejectCreate(undefined);
-  assert.equal((await run()).code, 7);
+  assert.equal((await call(['run', '--profile', 'agent', ...failingGuest])).code, 7);
+  await assertNoBindings(dir);
   const { sandbox } = await ok(['create', '--profile', 'agent']);
   await ok(['rm', sandbox.id]);
-  const forgotten = await ok(['cleanup', '--forget', results[0]]);
-  assert.equal(forgotten.forgotten, true);
-  assert.match(forgotten.warning, /may still exist/);
-  for (const id of results.slice(1)) {
-    assert.equal((await ok(['create', '--forget', id])).forgotten, true);
-  }
-  assert.deepEqual(await ok(['cleanup']), { items: [] });
 });
 
-test('concurrent creates submit independently while another response is outstanding', {
-  skip: Boolean(binary), timeout: 90_000,
-}, async t => {
-  const { call, ok, api } = await loggedIn(t);
+test('concurrent creates and runs are independent', { skip: Boolean(binary), timeout: 90_000 }, async t => {
+  const { call, dir, ok, api } = await loggedIn(t);
   const width = process.platform === 'win32' ? 8 : 2;
-  const release = Promise.withResolvers();
-  let requests = 0;
-  api.onCreate(async () => {
-    if (++requests === width) release.resolve();
-    await release.promise;
-  });
-  const create = () => call(['--json', 'create', '--profile', 'agent']);
-  const commands = Array.from({ length: width }, () => create().then(result => {
-    if (result.code !== 0) release.resolve();
-    return result;
-  }));
-  const results = await Promise.all(commands);
-  for (const result of results) assert.equal(result.code, 0, result.stderr);
-  const ids = results.map(result => JSON.parse(result.stdout).sandbox.id);
+  async function concurrent(args, expectedCode) {
+    const release = Promise.withResolvers();
+    let requests = 0;
+    api.onCreate(async () => {
+      if (++requests === width) release.resolve();
+      await release.promise;
+    });
+    const all = Array.from({ length: width }, () => call(['--json', ...args]).then(result => {
+      if (result.code !== expectedCode) release.resolve();
+      return result;
+    }));
+    const results = await Promise.all(all);
+    for (const result of results) assert.equal(result.code, expectedCode, result.stderr);
+    return results.map(result => JSON.parse(result.stdout));
+  }
+  const created = await concurrent(['create', '--profile', 'agent'], 0);
+  const ids = created.map(result => result.sandbox.id);
   assert.equal(new Set(ids).size, width);
-  assert.deepEqual(await ok(['create', '--pending']), { items: [] });
   await ok(['rm', ...ids]);
+  const runs = await concurrent(['run', '--profile', 'agent', ...failingGuest], 7);
+  assert.equal(new Set(runs.map(result => result.sandboxId)).size, width);
+  assert.equal(api.resources.size, 0);
+  await assertNoBindings(dir);
 });
 
 test('a brief storage lock does not reject a competing command', async t => {
@@ -631,7 +570,10 @@ test('unsupported Node is rejected before loading the SDK', () => {
   ], { encoding: 'utf8' });
   assert.equal(result.status, 2);
   assert.equal(result.stdout, '');
-  assert.equal(result.stderr, 'ppr requires Node.js 22.19.0 or newer (current 22.14.0).\n');
+  const version = node
+    ? spawnSync(node, ['-p', 'process.versions.node'], { encoding: 'utf8' }).stdout.trim()
+    : '22.14.0';
+  assert.equal(result.stderr, 'ppr requires Node.js 22.19.0 or newer (current ' + version + ').\n');
 });
 
 
@@ -656,51 +598,18 @@ test('config reads keep a verified process snapshot and edits merge the latest f
   }
 });
 
-test('a legacy single pending file can be resumed by its listed ID', { skip: Boolean(binary) }, async t => {
-  const { call, dir, ok, api } = await loggedIn(t);
-  api.rejectCreate({ status: 504, code: 'deadline_exceeded' });
-  const rejected = await call(['--json', 'create', '--profile', 'agent']);
-  assert.equal(rejected.code, 3, rejected.stderr);
+
+async function assertNoBindings(dir) {
   const root = join(dir, 'paperplanes-state');
-  const [scope] = await readdir(root);
-  const pendingDir = join(root, scope);
-  const recoveryId = JSON.parse(rejected.stderr).error.recovery.id;
-  await rename(join(pendingDir, 'pending-' + recoveryId + '.json'), join(pendingDir, 'pending-create.json'));
-  assert.equal((await ok(['create', '--pending'])).items[0].id, recoveryId);
-  api.rejectCreate(undefined);
-  const result = await ok(['create', '--resume', recoveryId]);
-  await ok(['rm', result.sandbox.id]);
-  assert.deepEqual(await ok(['create', '--pending']), { items: [] });
-});
-
-
-test('cleanup resolves terminal refusals and never creates a sandbox', { skip: Boolean(binary) }, async t => {
-  const { call, ok, api } = await loggedIn(t);
-  api.failOperation('policy_denied');
-  const refused = await call(['--json', 'run', '--profile', 'agent', ...failingGuest]);
-  assert.equal(refused.code, 3, refused.stderr);
-  const terminalId = JSON.parse(refused.stderr).error.recovery.id;
-  assert.equal(api.resources.size, 0);
-  const postCount = api.createPosts();
-  assert.deepEqual(await ok(['cleanup', '--apply', terminalId]), { deleted: [] });
-  assert.equal(api.createPosts(), postCount);
-  assert.deepEqual(await ok(['cleanup']), { items: [] });
-
-  api.failOperation(undefined);
-  api.rejectCreate({ status: 403, code: 'scope_required' });
-  const denied = await call(['--json', 'run', '--profile', 'agent', ...failingGuest]);
-  const unknownId = JSON.parse(denied.stderr).error.recovery.id;
-  api.rejectCreate(undefined);
-  const deniedPosts = api.createPosts();
-  const deferred = await call(['cleanup', '--apply', unknownId]);
-  assert.equal(deferred.code, 2, deferred.stderr);
-  assert.equal(api.createPosts(), deniedPosts);
-  assert.equal(api.resources.size, 0);
-  assert.equal((await ok(['cleanup', '--forget', unknownId])).forgotten, true);
-});
+  const scopes = await readdir(root).catch(error => {
+    if (error.code === 'ENOENT') return [];
+    throw error;
+  });
+  for (const scope of scopes) assert.deepEqual(await readdir(join(root, scope)), []);
+}
 
 test('run reconciles a 504 before the operation ID and deletes the confirmed result', { skip: Boolean(binary) }, async t => {
-  const { call, ok, api } = await loggedIn(t);
+  const { call, dir, api } = await loggedIn(t);
   api.failInitialConfirmation(true);
   const result = await call(['--json', 'run', '--profile', 'agent', ...failingGuest]);
   assert.equal(result.code, 3, result.stderr);
@@ -711,81 +620,124 @@ test('run reconciles a 504 before the operation ID and deletes the confirmed res
   assert.equal(api.attempts.size, 1);
   assert.equal(api.deletes(), 1);
   assert.equal(api.resources.size, 0);
-  assert.deepEqual(await ok(['cleanup']), { items: [] });
+  await assertNoBindings(dir);
 });
 
-test('live creates cannot be forgotten and a missing checkpoint reports a local failure', {
-  skip: Boolean(binary), timeout: 60_000,
+test('create retries with the same handle and saves the binding after an ambiguous response', { skip: Boolean(binary) }, async t => {
+  const { ok, call, api } = await loggedIn(t);
+  api.failInitialConfirmation(true);
+  const { sandbox } = await ok(['create', '--profile', 'agent']);
+  assert.equal(api.createPosts(), 2);
+  assert.equal(api.attempts.size, 1);
+  assert.equal((await call(['exec', sandbox.id, ...failingGuest])).code, 7);
+  await ok(['rm', sandbox.id]);
+});
+
+test('an unresolved create reports the lease bound and does not save state', { skip: Boolean(binary) }, async t => {
+  const { call, dir, api } = await loggedIn(t);
+  api.rejectCreate({ status: 504, code: 'deadline_exceeded' });
+  const result = await call(['--json', 'create', '--profile', 'agent']);
+  assert.equal(result.code, 3, result.stderr);
+  const { message } = JSON.parse(result.stderr).error;
+  assert.match(message, /may exist until its lease expires/);
+  assert.match(message, /ppr list.*ppr rm/);
+  assert.equal(api.createPosts(), 2);
+  await assertNoBindings(dir);
+});
+
+test('run interrupted during create reconciles and deletes without executing', {
+  skip: Boolean(binary) || process.platform === 'win32', timeout: 60_000,
 }, async t => {
-  const { call, dir, ok, api } = await loggedIn(t);
-  const arrived = Promise.withResolvers();
-  const release = Promise.withResolvers();
-  api.onCreate(async () => { arrived.resolve(); await release.promise; });
-  const creating = call(['--json', 'create', '--profile', 'agent']);
-  await Promise.race([arrived.promise, creating.then(result => assert.fail(result.stderr))]);
-  try {
-    const [record] = (await ok(['create', '--pending'])).items;
-    assert.equal(record.active, true);
-    const forget = await call(['create', '--forget', record.id]);
-    assert.equal(forget.code, 2);
-    assert.match(forget.stderr, /still active/);
-    const root = join(dir, 'paperplanes-state');
-    const [scope] = await readdir(root);
-    const pending = join(root, scope, 'pending-' + record.id + '.json');
-    api.onCreateReplay(() => rm(pending));
-  } finally {
-    release.resolve();
-  }
-  const failure = await creating;
-  assert.equal(failure.code, 3, failure.stderr);
-  const error = JSON.parse(failure.stderr).error;
-  assert.equal(error.code, 'local_error');
+  const { call, dir, api } = await loggedIn(t);
+  let child;
+  api.onAccepted(async () => {
+    child.kill('SIGINT');
+    await new Promise(resolve => setTimeout(resolve, 200));
+  });
+  let executions = 0;
+  api.onExec(() => executions++);
+  const result = await call(['--json', 'run', '--profile', 'agent', '--', 'ppr-fixture-wait'], {
+    processStarted: process => { child = process; },
+  });
+  assert.equal(result.code, 130, result.stderr);
+  assert.equal(api.createPosts(), 2);
+  assert.equal(api.attempts.size, 1);
+  assert.equal(api.deletes(), 1);
+  assert.equal(api.resources.size, 0);
+  assert.equal(executions, 0);
+  await assertNoBindings(dir);
+});
+
+test('run removes a confirmed sandbox on an unpinned runtime', { skip: Boolean(binary) }, async t => {
+  const { dir, call } = await cliHarness(t);
+  const api = await apiFixture(t);
+  assert.equal((await call(['login', '--base-url', api.baseUrl, '--key-stdin'], { input: key })).code, 0);
+  assert.equal((await call(['login', '--delete', '--key-stdin'], { input: deleteKey })).code, 0);
+  assert.equal((await call(['pin', 'https://other.example'])).code, 0);
+  const result = await call(['--json', 'run', '--profile', 'agent', ...failingGuest]);
+  assert.equal(result.code, 3, result.stderr);
+  const error = JSON.parse(result.stderr).error;
+  assert.match(error.message, /ppr pin/);
   assert.match(error.sandboxId, /^[0-9a-f-]{36}$/);
+  assert.equal(api.deletes(), 1);
+  assert.equal(api.resources.size, 0);
+  await assertNoBindings(dir);
+});
+
+test('run --keep saves its binding but an ordinary run keeps the key in memory', { skip: Boolean(binary) }, async t => {
+  const { call, dir, ok, api } = await loggedIn(t);
+  api.onExec(async () => {
+    await assertNoBindings(dir);
+    return { exit_code: 7, stdout: '', stderr: '' };
+  });
+  assert.equal((await call(['run', '--profile', 'agent', '--', 'ppr-fixture-wait'])).code, 7);
+  await assertNoBindings(dir);
+  const kept = await call(['--json', 'run', '--keep', '--profile', 'agent', ...failingGuest]);
+  assert.equal(kept.code, 7, kept.stderr);
+  const { sandboxId } = JSON.parse(kept.stdout);
   assert.equal(api.resources.size, 1);
+  assert.equal((await call(['exec', sandboxId, ...failingGuest])).code, 7);
+  await ok(['rm', sandboxId]);
+  await assertNoBindings(dir);
+});
+
+test('run reports guest and deletion errors separately with the exact rm command', { skip: Boolean(binary) }, async t => {
+  const { dir, call, ok, api } = await loggedIn(t);
+  api.setExpired(true);
+  api.failCleanup(true);
+  const result = await call(['--json', 'run', '--profile', 'agent', ...failingGuest]);
+  assert.equal(result.code, 3, result.stderr);
+  const [deletion, run] = result.stderr.trim().split('\n').map(line => JSON.parse(line).error);
+  assert.equal(deletion.sandboxId, run.sandboxId);
+  assert.equal(deletion.cleanupCommand, 'ppr rm ' + run.sandboxId);
+  assert.equal(run.code, 'lease_expired');
+  assert.equal(api.resources.size, 1);
+  await assertNoBindings(dir);
+  api.failCleanup(false);
+  await ok(['rm', run.sandboxId]);
+});
+
+test('failed binding save reports the sandbox ID and its removal command', { skip: Boolean(binary) }, async t => {
+  const { call, dir, ok } = await loggedIn(t);
+  const blocked = join(dir, 'paperplanes-state');
+  await writeFile(blocked, '');
+  const result = await call(['--json', 'create', '--profile', 'agent']);
+  assert.equal(result.code, 3, result.stderr);
+  const error = JSON.parse(result.stderr).error;
+  assert.equal(error.code, 'local_error');
+  assert.match(error.message, /Exec and cp are unavailable/);
+  assert(error.message.includes('ppr rm ' + error.sandboxId));
+  await rm(blocked);
   await ok(['rm', error.sandboxId]);
 });
 
-test('a reused PID does not block forgetting a pending record', { skip: Boolean(binary) }, async t => {
-  const { call, dir, ok, api } = await loggedIn(t);
-  api.rejectCreate({ status: 403, code: 'policy_denied' });
-  const refused = await call(['--json', 'create', '--profile', 'agent']);
-  const recoveryId = JSON.parse(refused.stderr).error.recovery.id;
-  const root = join(dir, 'paperplanes-state');
-  const [scope] = await readdir(root);
-  const pending = join(root, scope, 'pending-' + recoveryId + '.json');
-  const record = JSON.parse(await readFile(pending, 'utf8'));
-  record.ownerPid = process.pid;
-  record.ownerSince = Date.now() - 60 * 60 * 1000;
-  await writeFile(pending, JSON.stringify(record));
-  assert.equal((await ok(['create', '--pending'])).items[0].active, false);
-  assert.equal((await ok(['create', '--forget', recoveryId])).forgotten, true);
-});
-
-test('a storage error in onProgress is reported as local and remains recoverable', {
-  skip: Boolean(binary), timeout: 60_000,
-}, async t => {
-  const { call, dir, ok, api } = await loggedIn(t);
-  const arrived = Promise.withResolvers();
-  const release = Promise.withResolvers();
-  api.onCreate(async () => { arrived.resolve(); await release.promise; });
-  const creating = call(['--json', 'create', '--profile', 'agent']);
-  await Promise.race([arrived.promise, creating.then(result => assert.fail(result.stderr))]);
-  let lock;
-  try {
-    const [record] = (await ok(['create', '--pending'])).items;
-    const root = join(dir, 'paperplanes-state');
-    const [scope] = await readdir(root);
-    lock = join(root, scope, '.write-' + record.id + '.lock');
-    await writeFile(lock, '');
-  } finally {
-    release.resolve();
-  }
-  const failed = await creating;
-  await rm(lock);
-  const error = JSON.parse(failed.stderr).error;
-  assert.equal(failed.code, 3, failed.stderr);
-  assert.equal(error.code, 'local_error');
-  assert.match(error.recovery.operationId, /^op_/);
-  const result = await ok(['create', '--resume', error.recovery.id]);
-  await ok(['rm', result.sandbox.id]);
+test('rm keeps bindings on a masked 404 and removes them on a definitive 410', { skip: Boolean(binary) }, async t => {
+  const { call, ok, api } = await loggedIn(t);
+  const { sandbox: { id } } = await ok(['create', '--profile', 'agent']);
+  api.failDeleteResponse({ status: 404, code: 'not_found' });
+  assert.equal((await call(['rm', id])).code, 3);
+  assert.equal((await call(['exec', id, ...failingGuest])).code, 7);
+  api.failDeleteResponse({ status: 410, code: 'sandbox_gone' });
+  await ok(['rm', id]);
+  assert.match((await call(['exec', id, ...failingGuest])).stderr, /original binding/);
 });

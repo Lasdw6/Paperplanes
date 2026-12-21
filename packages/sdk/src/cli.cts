@@ -8,5 +8,5 @@ if (major < minMajor || (major === minMajor && (minor < minMinor || (minor === m
   process.stderr.write('ppr requires Node.js ' + required + ' or newer (current ' + current + ').\n');
   process.exitCode = 2;
 } else {
-  await import('./cli-main.js');
+  void import('./cli-main.js');
 }

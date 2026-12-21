@@ -1122,13 +1122,12 @@ test('create recovery retains a confirmed sandbox ID before a failed credential 
     allowInsecureLoopback: true, baseUrl: control.url + '/v1', apiKey: accountKey('create-replay'),
   });
   t.after(() => client.close());
-  const progress = [];
   const handle = await client.prepareCreate({ profile_id: 'agent' });
-  await assert.rejects(client.resumeCreate(handle, { onProgress: current => progress.push(current.snapshot()) }), error => {
+  await assert.rejects(client.resumeCreate(handle), error => {
     assert.equal(error.resourceId, id);
     assert.equal(error.options.resourceId, id);
-    assert.equal(error.handle.snapshot().resourceId, id);
+    assert.equal(error.handle.operationId, pending.id);
+    assert.equal(error.options.operationId, pending.id);
     return true;
   });
-  assert.deepEqual(progress.map(state => [state.operationId, state.resourceId]), [[pending.id, undefined], [pending.id, id]]);
 });

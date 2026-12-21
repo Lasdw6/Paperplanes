@@ -1,12 +1,11 @@
 import { execFileSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import {
-  closeSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, unlinkSync, writeFileSync,
+  closeSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync,
 } from 'node:fs';
 import { homedir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
-import { accountLocator, type CreateHandleState } from './create.js';
-import { validSandboxId } from './runtime.js';
+import { accountLocator } from './create.js';
 
 export interface Pins {
   [origin: string]: { ca?: string };
@@ -30,71 +29,9 @@ export interface SavedBinding {
   pem: string;
 }
 
-export interface PendingCreate extends Omit<CreateHandleState, 'key'> {
-  schemaVersion: 1;
-  pem: string;
-  cleanupPid?: number;
-  ownerPid?: number;
-  ownerSince?: number;
-}
-
-export interface CleanupRecord {
-  schemaVersion: 1;
-  sandboxId: string;
-  ownerPid: number;
-  ownerSince?: number;
-  recordId?: string;
-}
-
-function validPid(value: unknown): value is number {
-  return typeof value === 'number' && Number.isSafeInteger(value) && value > 0 && value <= 2_147_483_647;
-}
-
 export class CliError extends Error {}
 
-function pidExists(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (error) {
-    return (error as NodeJS.ErrnoException).code !== 'ESRCH';
-  }
-}
-
-export function isActive(pid: number | undefined, recordedAt?: number): boolean {
-  if (!pid) return false;
-  if (pid === process.pid) return true;
-  if (!pidExists(pid)) return false;
-  if (recordedAt === undefined) return true;
-  try {
-    const options = { encoding: 'utf8', windowsHide: true, timeout: 2_000 } as const;
-    const start = process.platform === 'win32'
-      ? Number(execFileSync(windowsShell(), ['-NoProfile', '-NonInteractive', '-Command',
-        '([DateTimeOffset][Diagnostics.Process]::GetProcessById([int]$env:PPR_OWNER_PID).StartTime).ToUnixTimeMilliseconds()'],
-        { ...options, env: { ...process.env, PPR_OWNER_PID: String(pid) }, stdio: ['ignore', 'pipe', 'ignore'] }).trim())
-      : Date.parse(execFileSync('ps', ['-p', String(pid), '-o', 'lstart='],
-        { ...options, env: { ...process.env, LC_ALL: 'C' }, stdio: ['ignore', 'pipe', 'ignore'] }).trim());
-    if (Number.isFinite(start) && start > 0) return start <= recordedAt;
-  } catch {
-    // The process may have exited during inspection.
-  }
-  return pidExists(pid);
-}
-
-export function pendingId(record: Pick<CreateHandleState, 'idempotencyKey'>): string {
-  return createHash('sha256').update(record.idempotencyKey).digest('hex');
-}
-
-const recordId = /^[0-9a-f]{64}$/;
 const lockWait = new Int32Array(new SharedArrayBuffer(4));
-
-function statTime(dir: string, name: string): number | undefined {
-  try {
-    return lstatSync(join(dir, name)).mtimeMs;
-  } catch (error) {
-    if (!missing(error)) throw error;
-  }
-}
 
 function missing(error: unknown): boolean {
   return (error as NodeJS.ErrnoException).code === 'ENOENT';
@@ -219,6 +156,7 @@ class Disk {
   }
 
   protected write(name: string, value: unknown): void {
+    this.#ensure();
     const target = join(this.dir, name);
     let existing: string | undefined;
     if (process.platform === 'win32') {
@@ -261,19 +199,9 @@ class Disk {
     }
   }
 
-  protected names(): string[] {
-    try {
-      checkPrivate(this.dir, true);
-      return readdirSync(this.dir);
-    } catch (error) {
-      if (missing(error)) return [];
-      throw error;
-    }
-  }
-
-  protected change(action: () => void, key?: string): void {
+  protected change(action: () => void): void {
     this.#ensure();
-    const lock = join(this.dir, key ? '.write-' + key + '.lock' : '.write-lock');
+    const lock = join(this.dir, '.write-lock');
     let fd: number;
     const deadline = performance.now() + 5_000;
     for (;;) {
@@ -285,8 +213,6 @@ class Disk {
         if (performance.now() >= deadline) {
           throw new CliError('Configuration is busy. Retry after the other ppr process exits. If it crashed during a write, remove ' + lock);
         }
-        // SDK create progress callbacks are synchronous so the record is on
-        // disk before the next request. Only wait while a file mutation holds the lock.
         Atomics.wait(lockWait, 0, 0, 25);
       }
     }
@@ -347,116 +273,8 @@ export class State extends Disk {
     super(join(userDirectory('state'), scope));
   }
 
-  #readPending(name: string): PendingCreate | undefined {
-    const raw = this.read(name);
-    if (raw === undefined) return;
-    if (!object(raw) || raw.schemaVersion !== 1 || typeof raw.pem !== 'string' ||
-        typeof raw.idempotencyKey !== 'string' || !object(raw.request) ||
-        (raw.resourceId !== undefined && !validSandboxId(raw.resourceId)) ||
-        (raw.cleanupPid !== undefined && !validPid(raw.cleanupPid)) ||
-        (raw.ownerPid !== undefined && !validPid(raw.ownerPid)) ||
-        (raw.ownerSince !== undefined && !Number.isFinite(raw.ownerSince))) {
-      throw new CliError('Unreadable pending create. Use a compatible ppr version to recover it.');
-    }
-    const record = { ...raw, ownerSince: raw.ownerSince ?? statTime(this.dir, name) } as unknown as PendingCreate;
-    if (name !== 'pending-create.json' && name !== this.#pendingName(pendingId(record))) {
-      throw new CliError('Pending create ID does not match its file name');
-    }
-    return record;
-  }
-
-  #pendingName(id: string): string {
-    if (!recordId.test(id)) throw new CliError('Expected a pending create ID from ppr create --pending');
-    return 'pending-' + id + '.json';
-  }
-
-  #pendingEntry(id: string): { name: string; record: PendingCreate } | undefined {
-    const name = this.#pendingName(id);
-    const record = this.#readPending(name);
-    if (record) return { name, record };
-    const legacy = this.#readPending('pending-create.json');
-    if (legacy && pendingId(legacy) === id) return { name: 'pending-create.json', record: legacy };
-  }
-
-  pendingRecords(): PendingCreate[] {
-    return this.names().filter(name => /^pending-(create|[0-9a-f]{64})\.json$/.test(name))
-      .flatMap(name => {
-        const record = this.#readPending(name);
-        return record ? [record] : [];
-      });
-  }
-
-  begin(record: PendingCreate): void {
-    const id = pendingId(record);
-    this.change(() => {
-      const name = this.#pendingName(id);
-      if (this.#readPending(name)) throw new CliError('This create is already pending');
-      this.write(name, record);
-    }, id);
-  }
-
-  claim(id: string): PendingCreate {
-    let claimed: PendingCreate | undefined;
-    this.change(() => {
-      const entry = this.#pendingEntry(id);
-      if (!entry) throw new CliError('No pending create with that ID');
-      const pid = entry.record.ownerPid ?? entry.record.cleanupPid;
-      if (pid === process.pid) {
-        claimed = entry.record;
-        return;
-      }
-      if (isActive(pid, entry.record.ownerSince)) throw new CliError('That create is still active');
-      claimed = {
-        ...entry.record, ownerPid: process.pid, ownerSince: Date.now(),
-        ...(entry.record.cleanupPid ? { cleanupPid: process.pid } : {}),
-      };
-      this.write(entry.name, claimed);
-    }, id);
-    return claimed!;
-  }
-
-  remember(record: PendingCreate): void {
-    const id = pendingId(record);
-    this.change(() => {
-      const entry = this.#pendingEntry(id);
-      if (!entry) throw new CliError('The pending create record is missing');
-      this.write(entry.name, record);
-    }, id);
-  }
-
-  finish(record: PendingCreate, binding: SavedBinding): void {
-    const id = pendingId(record);
-    this.change(() => {
-      const entry = this.#pendingEntry(id);
-      if (!entry) throw new CliError('The pending create record is missing');
-      if (record.cleanupPid) {
-        const cleanup: CleanupRecord = {
-          schemaVersion: 1, sandboxId: binding.id, ownerPid: record.cleanupPid, ownerSince: record.ownerSince, recordId: id,
-        };
-        this.write('cleanup-' + binding.id + '.json', cleanup);
-      }
-      this.write('binding-' + binding.id + '.json', binding);
-      this.remove(join(this.dir, entry.name));
-    }, id);
-  }
-
-  forget(id: string, inactive = false): boolean {
-    let forgotten = false;
-    this.change(() => {
-      const entry = this.#pendingEntry(id);
-      if (!entry) return;
-      if (inactive && isActive(entry.record.ownerPid ?? entry.record.cleanupPid, entry.record.ownerSince)) {
-        throw new CliError('That create is still active');
-      }
-      if (inactive && entry.record.cleanupPid && entry.record.resourceId) {
-        const name = 'cleanup-' + entry.record.resourceId + '.json';
-        const cleanup = this.read(name);
-        if (object(cleanup) && cleanup.recordId === id) this.remove(join(this.dir, name));
-      }
-      this.remove(join(this.dir, entry.name));
-      forgotten = true;
-    }, id);
-    return forgotten;
+  saveBinding(binding: SavedBinding): void {
+    this.write('binding-' + binding.id + '.json', binding);
   }
 
   binding(id: string): SavedBinding {
@@ -468,47 +286,11 @@ export class State extends Disk {
     return raw as unknown as SavedBinding;
   }
 
-  cleanupRecords(): CleanupRecord[] {
-    return this.names().filter(name => /^cleanup-[0-9a-f-]+\.json$/.test(name)).flatMap(name => {
-      const raw = this.read(name);
-      if (raw === undefined) return [];
-      if (!object(raw) || raw.schemaVersion !== 1 || !validSandboxId(raw.sandboxId) ||
-          name !== 'cleanup-' + raw.sandboxId + '.json' || !validPid(raw.ownerPid) ||
-          (raw.recordId !== undefined && (typeof raw.recordId !== 'string' || !recordId.test(raw.recordId))) ||
-          (raw.ownerSince !== undefined && !Number.isFinite(raw.ownerSince))) {
-        throw new CliError('Unreadable run cleanup record. Use a compatible ppr version to recover it.');
-      }
-      return [{ ...raw, ownerSince: raw.ownerSince ?? statTime(this.dir, name) } as unknown as CleanupRecord];
-    });
-  }
-
-  forgetCleanup(record: CleanupRecord): void {
-    this.change(() => {
-      const name = 'cleanup-' + record.sandboxId + '.json';
-      const raw = this.read(name);
-      if (!object(raw) || raw.schemaVersion !== 1) return;
-      if (validPid(raw.ownerPid) && isActive(raw.ownerPid, record.ownerSince)) throw new CliError('That run is still active');
+  removeBinding(id: string, baseUrl: string): void {
+    const name = 'binding-' + id + '.json';
+    const binding = this.read(name);
+    if (object(binding) && binding.schemaVersion === 1 && binding.baseUrl === baseUrl) {
       this.remove(join(this.dir, name));
-    }, record.recordId ?? record.sandboxId);
-  }
-
-  confirmDeleted(id: string, baseUrl: string, createId?: string): void {
-    const bindingName = 'binding-' + id + '.json';
-    const cleanupName = 'cleanup-' + id + '.json';
-    const record = createId ? undefined : this.read(cleanupName);
-    const activeId = createId ?? (object(record) && typeof record.recordId === 'string' && recordId.test(record.recordId)
-      ? record.recordId : this.pendingRecords().filter(item => item.resourceId === id).map(pendingId)[0]);
-    this.change(() => {
-      const binding = this.read(bindingName);
-      if (object(binding) && binding.schemaVersion === 1 && binding.baseUrl === baseUrl) {
-        this.remove(join(this.dir, bindingName));
-      }
-      const cleanup = this.read(cleanupName);
-      if (object(cleanup) && cleanup.schemaVersion === 1 && cleanup.sandboxId === id) {
-        this.remove(join(this.dir, cleanupName));
-      }
-      const entry = activeId ? this.#pendingEntry(activeId) : undefined;
-      if (entry?.record.baseUrl === baseUrl && entry.record.resourceId === id) this.remove(join(this.dir, entry.name));
-    }, activeId ?? id);
+    }
   }
 }

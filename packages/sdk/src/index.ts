@@ -3,7 +3,7 @@ import { sandbox, type SandboxInfo } from './sandbox.js';
 import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import type { Response } from 'undici';
-import { accountLocator, CreateHandle, CreateRecoveryError, type CreateHandleState } from './create.js';
+import { accountLocator, CreateHandle, CreateRecoveryError } from './create.js';
 import { DpopKey } from './dpop.js';
 import { decodeError, diagnostic, PaperplanesError, safeErrorId, type ErrorDetail, type Redactions } from './errors.js';
 import {
@@ -40,11 +40,6 @@ export interface CreateOptions extends RequestOptions {
   idempotencyKey?: string;
   /** Supply the same key when replaying a data-bound create from another process. */
   key?: DpopKey;
-}
-
-export interface ResumeCreateOptions extends RequestOptions {
-  /** Synchronous checkpoint called before the SDK makes its next request. */
-  onProgress?: (handle: CreateHandle) => void;
 }
 
 export interface CreatedSandbox extends SandboxVersion {
@@ -144,24 +139,16 @@ export class PaperplanesClient {
   }
 
   /** Retry an existing logical create with its original request and proof binding. */
-  async resumeCreate(handle: CreateHandle, options?: ResumeCreateOptions): Promise<CreatedSandbox> {
+  async resumeCreate(handle: CreateHandle, options?: RequestOptions): Promise<CreatedSandbox> {
     if (!(handle instanceof CreateHandle) || handle.baseUrl !== this.#baseUrl.href) {
       throw new TypeError('The create handle belongs to a different control endpoint');
     }
-    const { request: input, idempotencyKey, key, operationId, resourceId, capacityReleased } = handle.snapshot();
+    const { request: input, idempotencyKey, key, operationId, capacityReleased } = handle.snapshot();
     const knownOperation = capacityReleased === true ? undefined : operationId;
     const signal = this.#signal(options);
     const redactions = [this.#apiKey, idempotencyKey];
     let recovery = handle;
-    let confirmedId = this.#accountLocator === handle.accountLocator && validSandboxId(resourceId) ? resourceId : undefined;
-    const progress = (state: Partial<CreateHandleState>) => {
-      recovery = new CreateHandle({ ...recovery.snapshot(), ...state });
-      try {
-        options?.onProgress?.(recovery);
-      } catch {
-        throw new PaperplanesError('create_checkpoint_failed', 'Could not save create progress locally', { plane: 'control' });
-      }
-    };
+    let resourceId: string | undefined;
     try {
       this.#assertReplay(handle);
       this.#validateCreate(idempotencyKey, input);
@@ -171,35 +158,31 @@ export class PaperplanesClient {
         method: 'POST', body, headers: { 'Idempotency-Key': idempotencyKey }, key, signal,
         beforeSend: () => this.#assertReplay(handle),
       };
-      const confirm = (id: string) => {
-        if (confirmedId && id !== confirmedId) throw this.#control.invalid('Create returned an unexpected resource ID');
-        confirmedId = id;
-        if (recovery.snapshot().resourceId !== id) progress({ resourceId: id });
-      };
-      const poll = async (id: string, wait = 0) => {
-        const operation = await this.#pollOperation(id, signal, {
-          wait, redactions, target: confirmedId,
-          onCapacityReleased: () => { if (!confirmedId) progress({ capacityReleased: true }); },
-        });
-        confirm(operation.resource_id);
-      };
-      if (knownOperation) await poll(knownOperation);
+      const poll = (id: string, wait = 0) => this.#pollOperation(id, signal, {
+        wait, redactions, target: resourceId,
+        onCapacityReleased: () => {
+          recovery = new CreateHandle({ ...recovery.snapshot(), capacityReleased: true });
+        },
+      });
+      if (knownOperation) resourceId = (await poll(knownOperation)).resource_id;
       let response = await this.#sendCreate(request, handle);
       if (response.status === 202) {
         const pending = await this.#pending(response);
         if (knownOperation && knownOperation !== pending) {
           throw this.#control.invalid('Create replay changed the operation ID', 202);
         }
-        progress({ operationId: pending, capacityReleased: undefined });
-        await poll(pending, retryAfterMs(response) ?? 1000);
+        recovery = new CreateHandle({ ...handle.snapshot(), operationId: pending, capacityReleased: undefined });
+        resourceId = (await poll(pending, retryAfterMs(response) ?? 1000)).resource_id;
         response = await this.#sendCreate(request, handle);
       }
       const { sandbox: value, etag } = await this.#version<Sandbox & { data?: DataCredential & { origin: string } }>(
         response, 201, redactions,
       );
       const { data, ...sandbox } = value;
-      if (!validSandboxId(sandbox.id)) throw this.#control.invalid('Create returned an unexpected resource ID');
-      confirm(sandbox.id);
+      if (!validSandboxId(sandbox.id) || (resourceId && resourceId !== sandbox.id)) {
+        throw this.#control.invalid('Create returned an unexpected resource ID');
+      }
+      resourceId = sandbox.id;
       const runtime = key && data ? this.#connect(sandbox.id, data, key, sandbox.data_origin) : undefined;
       if (key && !runtime) throw this.#control.invalid('Create omitted the requested runtime credential');
       return { sandbox, etag, ...(runtime ? { runtime } : {}) };
@@ -208,9 +191,12 @@ export class PaperplanesClient {
         'transport_error', 'Paperplanes could not confirm the create outcome',
         { plane: 'control', transport: diagnostic(signal.aborted ? signal.reason : error) },
       );
-      throw new CreateRecoveryError(recovery, confirmedId
-        ? new PaperplanesError(failure.code, failure.message, { ...failure.options, resourceId: confirmedId })
-        : failure);
+      const operationId = recovery.operationId;
+      throw new CreateRecoveryError(recovery, new PaperplanesError(failure.code, failure.message, {
+        ...failure.options,
+        operationId: failure.options.operationId ?? (safeErrorId(operationId, 'op', redactions) ? operationId : undefined),
+        resourceId,
+      }));
     }
   }
 

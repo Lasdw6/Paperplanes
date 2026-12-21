@@ -7,17 +7,18 @@ import { createSecureContext } from 'node:tls';
 import { Writable } from 'node:stream';
 import { parseArgs } from 'node:util';
 import {
-  CreateHandle, CreateRecoveryError, DpopKey, PaperplanesClient, PaperplanesError,
-  type ExecResult, type RuntimeBinding, type SandboxVersion,
+  CreateRecoveryError, DpopKey, PaperplanesClient, PaperplanesError,
+  type CreatedSandbox, type ExecResult, type RuntimeBinding, type SandboxVersion,
 } from './index.js';
 import { accountLocator } from './create.js';
-import { CliError, State, Store, isActive, pendingId, type CleanupRecord, type PendingCreate, type Pins } from './cli-store.js';
+import { CliError, State, Store, type Pins } from './cli-store.js';
 import { ConnectedSandbox, extendLease, guestArgv, maxFileBytes, operations, pinInstruction, pinOrigin } from './sandbox.js';
 import { validSandboxId } from './runtime.js';
 import { canonicalOrigin } from './transport.js';
 import { version } from './version.js';
 
 const defaultUrl = 'https://api.paperplanes.sh/v1';
+const reconcileMs = 30_000;
 const help = `ppr [--json] <command>
 
   login [--key-stdin] [--delete] [--base-url URL]
@@ -27,12 +28,10 @@ const help = `ppr [--json] <command>
   pin <origin> [--ca FILE] [--replace]
   profiles [--limit N] [--cursor CURSOR]
   create --profile ID [--lease DURATION]
-  create --pending | --resume [id] | --forget [id]
   list | ls [--limit N] [--cursor CURSOR]
   get | info <id>
   extend <id> <duration>
   rm <id...>
-  cleanup [--apply | --forget] [id]
   exec <id> [--cwd DIR] [--env K=V]... [--timeout DURATION] -- <cmd...>
   run --profile ID [--lease DURATION] [--cwd DIR] [--env K=V]... [--timeout DURATION] [--keep] -- <cmd...>
   cp <src> <dst>  (a guest path is <id>:/absolute/path)
@@ -83,24 +82,25 @@ function output(value: unknown, plain?: string): void {
   stdout.write((json ? JSON.stringify(value) : plain ?? JSON.stringify(value, null, 2)) + '\n');
 }
 
+class BindingSaveError extends Error {
+  constructor(readonly sandboxId: string) {
+    super('Could not save the runtime binding. Exec and cp are unavailable. Remove it with ppr rm ' + sandboxId + '.');
+  }
+}
+
 function errorOutput(error: unknown, details: Record<string, unknown> = {}): number {
   const api = error instanceof PaperplanesError;
-  const code = api ? error.code === 'create_checkpoint_failed' ? 'local_error' : error.code : error instanceof CliError || error instanceof TypeError ? 'usage' : 'local_error';
+  const code = api ? error.code : error instanceof CliError || error instanceof TypeError ? 'usage' : 'local_error';
   const message = error instanceof Error ? error.message : 'Command failed';
   const diagnostics = api ? {
     plane: error.options.plane, status: error.options.status, requestId: error.options.requestId,
     operationId: error.options.operationId, transport: error.options.transport, sandboxId: error.options.resourceId,
-  } : {};
-  const recovery = error instanceof CreateRecoveryError ? {
-    recovery: { command: command === 'cleanup' || (command === 'run' && !args.includes('--keep'))
-      ? 'ppr cleanup --apply' : 'ppr create --resume', id: pendingId(error.handle),
-      operationId: error.handle.operationId },
-  } : {};
+  } : { sandboxId: error instanceof BindingSaveError ? error.sandboxId : undefined };
+  const sandboxId = details.sandboxId ?? diagnostics.sandboxId;
   stderr.write(json
-    ? JSON.stringify({ error: { code, message, ...diagnostics, ...recovery, ...details } }) + '\n'
-    : 'ppr: ' + message + (details.sandboxId || diagnostics.sandboxId ?
-      ' (sandbox ' + (details.sandboxId ?? diagnostics.sandboxId) + ')' : '') +
-      (recovery.recovery ? '\nRecover with ' + recovery.recovery.command + ' ' + recovery.recovery.id + '.' : '') +
+    ? JSON.stringify({ error: { code, message, ...diagnostics, ...details } }) + '\n'
+    : 'ppr: ' + message + (sandboxId ? ' (sandbox ' + sandboxId + ')' : '') +
+      (api && error.options.operationId ? ' (operation ' + error.options.operationId + ')' : '') +
       (details.cleanupCommand ? '\nRetry with ' + details.cleanupCommand + '.' : '') + '\n');
   return code === 'usage' ? 2 : 3;
 }
@@ -164,14 +164,9 @@ function session(deletion = false, selected = credentials()) {
   return { endpoint, key };
 }
 
-function state(deletion = false): State {
-  const { endpoint, key } = session(deletion);
-  return new State(endpoint, key);
-}
-
-function openClient({ endpoint, key }: ReturnType<typeof session>): PaperplanesClient {
+function openClient({ endpoint, key }: ReturnType<typeof session>, runtimeOrigins = pins()): PaperplanesClient {
   const client = new PaperplanesClient({
-    apiKey: key, baseUrl: endpoint, runtimeOrigins: pins(),
+    apiKey: key, baseUrl: endpoint, runtimeOrigins,
     allowInsecureLoopback: process.env.PAPERPLANES_ALLOW_INSECURE_LOOPBACK === '1',
   });
   clients.push(client);
@@ -248,90 +243,83 @@ async function connected(sandboxId: string): Promise<ConnectedSandbox> {
   return new ConnectedSandbox(saved.id, control.openRuntime(binding), control);
 }
 
+function ambiguousCreate(error: CreateRecoveryError): boolean {
+  if (error.handle.snapshot().capacityReleased) return false;
+  if (error.code === 'transport_error') return true;
+  return (error.options.status ?? 0) >= 500 &&
+    ['deadline_exceeded', 'internal_error', 'service_unavailable', 'unexpected_response'].includes(error.code);
+}
+
+function createFailure(error: CreateRecoveryError, uncertain = ambiguousCreate(error), prior?: CreateRecoveryError) {
+  const sandboxId = error.resourceId ?? prior?.resourceId;
+  const operationId = error.options.operationId ?? prior?.options.operationId;
+  const origin = error.options.runtimeOrigin;
+  const message = origin ? pinInstruction(origin) : error.message;
+  const guidance = !sandboxId && uncertain
+    ? ' A sandbox may exist until its lease expires. Check ppr list and remove it with ppr rm <id>.'
+    : sandboxId && (command !== 'run' || args.includes('--keep')) ? ' Remove it with ppr rm ' + sandboxId + '.' : '';
+  return new PaperplanesError(error.code, message + guidance, { ...error.options, resourceId: sandboxId, operationId });
+}
+
 async function create(
   values: { profile?: string; lease?: string },
-  { resumeId, requestSignal = signal, auth = session(), cleanup = false, execOnly = false,
-    recoverCleanup = false }: { resumeId?: string; requestSignal?: AbortSignal; auth?: ReturnType<typeof session>;
-    cleanup?: boolean; execOnly?: boolean; recoverCleanup?: boolean } = {},
-): Promise<{ version: SandboxVersion; connection: ConnectedSandbox; createId: string }> {
-  if (!Object.keys(pins()).length && !resumeId) {
-    throw new CliError('Pin your enrolled HTTPS runtime first with ppr pin <origin>');
-  }
+  { auth = session(), forRun = false, save = true } = {},
+): Promise<{ version: SandboxVersion; connection: ConnectedSandbox }> {
+  if (!Object.keys(pins()).length) throw new CliError('Pin your enrolled HTTPS runtime first with ppr pin <origin>');
+  const profile = values.profile ?? process.env.PAPERPLANES_PROFILE;
+  if (!profile) throw new CliError('Set --profile or PAPERPLANES_PROFILE to an installed profile');
+  const lease = values.lease === undefined ? undefined : duration(values.lease, 1000);
   let control = openClient(auth);
-  const local = new State(auth.endpoint, auth.key);
-  let record: PendingCreate;
-  let handle: CreateHandle;
-  if (resumeId) {
-    record = local.claim(resumeId);
-    if (record.cleanupPid && !recoverCleanup) {
-      throw new CliError('The pending create belongs to run. Use ppr cleanup --apply ' + resumeId + ' to recover it.');
-    }
-    handle = new CreateHandle({ ...record, key: await DpopKey.fromPkcs8(record.pem) });
-  } else {
-    const profile = values.profile ?? process.env.PAPERPLANES_PROFILE;
-    if (!profile) throw new CliError('Set --profile or PAPERPLANES_PROFILE to an installed profile');
-    const lease = values.lease === undefined ? undefined : duration(values.lease, 1000);
-    const key = await DpopKey.generate({ extractable: true });
-    handle = await control.prepareCreate({
-      profile_id: profile, timeout_seconds: lease, access: { operations: execOnly ? ['exec'] : operations },
-    }, { key });
-    const { key: _, ...state } = handle.snapshot();
-    record = { ...state, schemaVersion: 1, pem: await key.exportPkcs8(), ownerPid: process.pid, ownerSince: Date.now(),
-      ...(cleanup ? { cleanupPid: process.pid } : {}) };
-    local.begin(record);
-  }
+  const key = await DpopKey.generate({ extractable: save });
+  const handle = await control.prepareCreate({
+    profile_id: profile, timeout_seconds: lease, access: { operations: forRun ? ['exec'] : operations },
+  }, { key });
+  signal.throwIfAborted();
 
-  const createId = pendingId(record);
-  const remember = (next: CreateHandle) => {
-    const { key: _, ...snapshot } = next.snapshot();
-    record = { ...record, ...snapshot };
-    handle = next;
-    local.remember(record);
-  };
-
-  const dispatch = async () => {
-    try {
-      return await control.resumeCreate(handle, { signal: requestSignal, onProgress: remember });
-    } catch (error) {
-      if (error instanceof CreateRecoveryError) {
-        if (createHadNoEffect(error, resumeId !== undefined)) {
-          local.forget(createId);
-          throw new PaperplanesError(error.code, error.message, error.options);
-        }
-      }
-      throw error;
-    }
-  };
-
-  let created;
+  let created: CreatedSandbox;
   try {
-    created = await dispatch();
+    created = await control.resumeCreate(handle, { signal });
   } catch (error) {
-    if (!(error instanceof CreateRecoveryError) || !error.options.runtimeOrigin) throw error;
-    const origin = error.options.runtimeOrigin;
-    try {
-      await requirePin(origin);
-    } catch (confirmationError) {
-      throw new CreateRecoveryError(handle, new PaperplanesError(
-        error.code, (confirmationError as Error).message, error.options,
-      ));
+    if (!(error instanceof CreateRecoveryError)) throw error;
+    const uncertain = ambiguousCreate(error);
+    // An ordinary run cleans up a known sandbox without another create
+    // request or any interaction with a newly reported runtime origin.
+    if (forRun && !save && error.resourceId) throw createFailure(error);
+    if (error.options.runtimeOrigin) {
+      if (forRun || signal.aborted) throw createFailure(error);
+      await requirePin(error.options.runtimeOrigin).catch(() => { throw createFailure(error); });
+      control = openClient(auth);
+    } else if (!uncertain) {
+      throw createFailure(error, false);
     }
-    control = openClient(auth);
-    created = await dispatch();
+    // Use the original request and DPoP signer, even after Ctrl-C. The
+    // fresh deadline bounds recovery independently of the interrupted request.
+    try {
+      created = await control.resumeCreate(error.handle, { signal: AbortSignal.timeout(reconcileMs) });
+    } catch (second) {
+      if (!(second instanceof CreateRecoveryError)) throw second;
+      throw createFailure(second, uncertain, error);
+    }
+    if (forRun && !save) {
+      // Recovery identifies the resource for deletion after a failed run.
+      throw new PaperplanesError(error.code, error.message, { ...error.options, resourceId: created.sandbox.id });
+    }
   }
+
   const runtime = created.runtime!;
-  const { id: sandboxId, origin, grantId } = runtime.getBinding();
-  try {
-    local.finish(record, { schemaVersion: 1, id: sandboxId, origin, grantId, baseUrl: handle.baseUrl, pem: record.pem });
-  } catch {
-    throw new CreateRecoveryError(handle, new PaperplanesError(
-      'create_checkpoint_failed', 'Could not save the runtime binding', { plane: 'control', resourceId: sandboxId },
-    ));
+  if (save) {
+    const { id, origin, grantId } = runtime.getBinding();
+    try {
+      new State(auth.endpoint, auth.key).saveBinding({
+        schemaVersion: 1, id, origin, grantId, baseUrl: handle.baseUrl, pem: await key.exportPkcs8(),
+      });
+    } catch {
+      throw new BindingSaveError(id);
+    }
   }
   return {
     version: { sandbox: created.sandbox, etag: created.etag },
-    createId,
-    connection: new ConnectedSandbox(sandboxId, runtime, control),
+    connection: new ConnectedSandbox(runtime.id, runtime, control),
   };
 }
 
@@ -417,171 +405,46 @@ async function copy(src: string, dst: string): Promise<void> {
   output({ bytes: size }, 'Copied ' + size + ' bytes');
 }
 
-function createHadNoEffect(error: CreateRecoveryError, resumed: boolean): boolean {
-  if (error.resourceId) return false;
-  if (error.code === 'create_no_effect') return true;
-  // Invalid input is rejected before reservation on a fresh create. Authorization and
-  // policy failures can also occur after reservation when reissuing access.
-  return !resumed && !error.handle.operationId && error.options.status === 400 &&
-    error.code === 'invalid_request';
-}
-
-function pendingInfo(record: PendingCreate) {
-  return {
-    id: pendingId(record), profile: record.request.profile_id, sandboxId: record.resourceId,
-    operationId: record.operationId, cleanup: Boolean(record.cleanupPid),
-    active: isActive(record.ownerPid ?? record.cleanupPid, record.ownerSince),
-  };
-}
-
-function select<T>(items: readonly T[], selected: string | undefined, idOf: (item: T) => string, hint: string): T | undefined {
-  if (selected) {
-    const item = items.find(candidate => idOf(candidate) === selected);
-    if (!item) throw new CliError('No recovery record with that ID. See ' + hint + '.');
-    return item;
-  }
-  if (items.length > 1) throw new CliError('Supply a recovery ID from ' + hint + '.');
-  return items[0];
-}
-
-function forgotten(value: boolean): void {
-  const warning = value ? 'Recovery record forgotten. A sandbox may still exist until its lease expires.' : undefined;
-  output({ forgotten: value, warning }, warning ?? 'No recovery record to forget');
-}
-
-async function deleteConfirmed(
-  control: PaperplanesClient, local: State, endpoint: string, sandboxId: string, signal: AbortSignal, createId?: string,
-): Promise<void> {
-  // A 404 can hide an out-of-scope resource. Only a successful delete proves
-  // that the server has confirmed removal with these credentials.
-  await control.deleteSandbox(sandboxId, { signal });
-  local.confirmDeleted(sandboxId, endpoint + '/', createId);
-}
-
-async function cleanupRuns({ apply, forget }: { apply?: boolean; forget?: boolean }, id?: string): Promise<number> {
-  const selected = credentials();
-  const auth = session(false, selected);
-  const local = new State(auth.endpoint, auth.key);
-  const pending = local.pendingRecords().filter(record => record.cleanupPid);
-  const recordedIds = new Set(pending.map(record => record.resourceId));
-  const targets: { id: string; pending?: PendingCreate; ready?: CleanupRecord }[] = [
-    ...pending.map(record => ({ id: pendingId(record), pending: record })),
-    ...local.cleanupRecords().filter(record => !recordedIds.has(record.sandboxId))
-      .map(ready => ({ id: ready.recordId ?? ready.sandboxId, ready })),
-  ];
-  if (!apply && !forget) {
-    const items = id ? [select(targets, id, target => target.id, 'ppr cleanup')!] : targets;
-    output({ items: items.map(target => target.pending
-      ? pendingInfo(target.pending)
-      : { id: target.id, sandboxId: target.ready!.sandboxId, active: isActive(target.ready!.ownerPid, target.ready!.ownerSince) }) });
-    return 0;
-  }
-
-  const target = select(targets, id, item => item.id, 'ppr cleanup');
-  if (!target) {
-    if (forget) forgotten(false);
-    else output({ deleted: [] });
-    return 0;
-  }
-  if (forget) {
-    if (target.pending) forgotten(local.forget(target.id, true));
-    else {
-      local.forgetCleanup(target.ready!);
-      forgotten(true);
-    }
-    return 0;
-  }
-
-  const control = openClient(session(true, selected));
-  let sandboxId: string | undefined;
+async function deleteSandbox(control: PaperplanesClient, sandboxId: string, signal: AbortSignal): Promise<void> {
   try {
-    if (target.pending) {
-      const pendingRun = local.claim(target.id);
-      sandboxId = pendingRun.resourceId;
-      if (!sandboxId && !pendingRun.operationId) {
-        throw new CliError('No operation ID was received. Cleanup cannot confirm a sandbox. Use ppr cleanup --forget ' + target.id +
-          ' to discard this record. A sandbox may still exist until its lease expires.');
-      }
-      if (!sandboxId && pendingRun.operationId) {
-        const op = await openClient(auth).getOperation(pendingRun.operationId, { signal });
-        if (op.state === 'succeeded') {
-          sandboxId = op.resource_id;
-          local.remember({ ...pendingRun, resourceId: sandboxId });
-        } else if (op.state === 'failed' && !pendingRun.capacityReleased) {
-          // The hosted create dispatcher only marks an operation failed after
-          // the runtime rejected it or acknowledged release of its reservation.
-          local.forget(target.id);
-        } else {
-          throw new CliError('The run has no confirmed sandbox. Inspect it with ppr cleanup or forget it explicitly.');
-        }
-      }
-    } else {
-      const ready = target.ready!;
-      if (isActive(ready.ownerPid, ready.ownerSince)) throw new CliError('That run is still active');
-      sandboxId = ready.sandboxId;
-    }
-    if (sandboxId) await deleteConfirmed(control, local, auth.endpoint, sandboxId, signal, target.ready ? target.ready.recordId : target.id);
+    await control.deleteSandbox(sandboxId, { signal });
   } catch (error) {
-    return errorOutput(error, { sandboxId });
+    // A plain 404 can conceal a resource outside the key's scope.
+    if (!(error instanceof PaperplanesError) || error.code !== 'sandbox_gone' || error.options.status !== 410) throw error;
   }
-  output({ deleted: sandboxId ? [sandboxId] : [] });
-  return 0;
-}
-
-function ambiguousCreate(error: CreateRecoveryError): boolean {
-  if (error.resourceId || error.handle.snapshot().capacityReleased) return false;
-  if (error.code === 'transport_error') return true;
-  return (error.options.status ?? 0) >= 500 &&
-    ['deadline_exceeded', 'internal_error', 'service_unavailable', 'unexpected_response'].includes(error.code);
 }
 
 async function run(values: { profile?: string; lease?: string; cwd?: string; env?: string[]; timeout?: string; keep?: boolean }) {
   const options = runOptions(values);
   const selected = credentials();
   const auth = session(false, selected);
-  const local = new State(auth.endpoint, auth.key);
-  const deletion = values.keep ? undefined : openClient(session(true, selected));
+  const deletion = values.keep ? undefined : openClient(session(true, selected), {});
   let sandboxId: string | undefined;
-  let createId: string | undefined;
   let result: ExecResult | undefined;
   let failure: unknown;
   try {
-    const created = await create(values, { auth, cleanup: !values.keep, execOnly: true });
+    const created = await create(values, { auth, forRun: true, save: Boolean(values.keep) });
     sandboxId = created.version.sandbox.id;
-    createId = created.createId;
     signal.throwIfAborted();
     result = await created.connection.run(guest[0], guest.slice(1), options);
   } catch (error) {
     failure = error;
-    if (error instanceof CreateRecoveryError) {
-      sandboxId = error.resourceId;
-      createId = pendingId(error.handle);
-      if (deletion && ambiguousCreate(error)) {
-        try {
-          sandboxId = (await create({}, { resumeId: createId, auth, recoverCleanup: true,
-            requestSignal: AbortSignal.timeout(30_000) })).version.sandbox.id;
-        } catch (reconcileError) {
-          failure = reconcileError;
-          if (reconcileError instanceof CreateRecoveryError) sandboxId = reconcileError.resourceId;
-        }
-      }
-    }
+    if (error instanceof PaperplanesError) sandboxId ??= error.options.resourceId;
   }
 
   let cleanupError: unknown;
   if (deletion && sandboxId) {
     try {
-      await deleteConfirmed(deletion, local, auth.endpoint, sandboxId, AbortSignal.timeout(30_000), createId);
-      if (failure instanceof CreateRecoveryError) failure = new PaperplanesError(failure.code, failure.message, failure.options);
+      await deleteSandbox(deletion, sandboxId, AbortSignal.timeout(reconcileMs));
     } catch (error) {
       cleanupError = error;
-      errorOutput(error, { sandboxId, cleanupFailed: true, cleanupCommand: 'ppr cleanup --apply ' + (createId ?? sandboxId) });
+      errorOutput(error, { sandboxId, cleanupFailed: true, cleanupCommand: 'ppr rm ' + sandboxId });
     }
   } else if (values.keep && sandboxId && !json) {
-    stderr.write('ppr: kept sandbox ' + sandboxId + '\n');
+    stderr.write('ppr: kept sandbox ' + sandboxId + '\\n');
   }
 
-  if (failure) return errorOutput(failure, { sandboxId });
+  if (failure) return errorOutput(failure, sandboxId ? { sandboxId } : {});
   return execOutput(result!, sandboxId) || (cleanupError ? 3 : 0);
 }
 
@@ -675,45 +538,22 @@ async function main(): Promise<number> {
       break;
     }
     case 'create': {
-      const { values, positionals } = parse({
-        ...createFlags, pending: { type: 'boolean' }, resume: { type: 'boolean' }, forget: { type: 'boolean' },
-      }, 0, 1);
-      const modes = [values.pending, values.resume, values.forget].filter(Boolean).length;
-      if (modes > 1 || (modes && (values.profile || values.lease)) ||
-          (positionals.length && !values.resume && !values.forget)) {
-        throw new CliError('Use ppr create --pending, --resume [id], or --forget [id] without create options');
-      }
-      if (modes) {
-        const local = state();
-        const records = local.pendingRecords();
-        if (values.pending) output({ items: records.map(pendingInfo) });
-        else {
-          const selected = select(records, positionals[0], pendingId, 'ppr create --pending');
-          if (values.forget) forgotten(selected ? local.forget(pendingId(selected), true) : false);
-          else {
-            if (!selected) throw new CliError('There is no pending create to resume');
-            if (selected.cleanupPid) {
-              throw new CliError('Use ppr cleanup --apply ' + pendingId(selected) + ' to recover that run.');
-            }
-            output((await create({}, { resumeId: pendingId(selected) })).version);
-          }
-        }
-      } else {
-        output((await create(values)).version);
-      }
+      const { values } = parse(createFlags);
+      output((await create(values)).version);
       break;
     }
     case 'rm': {
       const { positionals } = parse({}, 1, Infinity);
       const ids = [...new Set(positionals.map(id))];
       const auth = session(true);
-      const control = openClient(auth);
+      const control = openClient(auth, {});
       const local = new State(auth.endpoint, auth.key);
       let failed = false;
       const deleted: string[] = [];
       for (const sandboxId of ids) {
         try {
-          await deleteConfirmed(control, local, auth.endpoint, sandboxId, signal);
+          await deleteSandbox(control, sandboxId, signal);
+          local.removeBinding(sandboxId, auth.endpoint + '/');
           deleted.push(sandboxId);
         } catch (error) {
           errorOutput(error, { sandboxId });
@@ -722,11 +562,6 @@ async function main(): Promise<number> {
       }
       output({ deleted }, deleted.join('\n'));
       return failed ? 3 : 0;
-    }
-    case 'cleanup': {
-      const { values, positionals } = parse({ apply: { type: 'boolean' }, forget: { type: 'boolean' } }, 0, 1);
-      if (values.apply && values.forget) throw new CliError('Use either --apply or --forget');
-      return cleanupRuns(values, positionals[0]);
     }
     case 'exec': {
       const { values, positionals } = parse(execFlags, 1);

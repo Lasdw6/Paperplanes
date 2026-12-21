@@ -15,7 +15,7 @@
     ".": { "types": "./dist/index.d.ts", "default": "./dist/index.js" },
     "./computesdk": { "types": "./dist/computesdk.d.ts", "default": "./dist/computesdk.js" }
   },
-  "bin": { "ppr": "./dist/cli.js" },
+  "bin": { "ppr": "./dist/cli.cjs" },
   "files": ["dist", "COMPATIBILITY.md"],
   "publishConfig": { "access": "public", "registry": "https://registry.npmjs.org" },
   "engines": { "node": ">=22.19.0" },

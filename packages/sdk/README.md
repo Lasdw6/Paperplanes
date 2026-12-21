@@ -72,26 +72,17 @@ ppr run --profile agent -- printf 'hello\n'
   is required to change a saved CA. An unfamiliar origin requires interactive
   confirmation or an explicit pin for a non-interactive run.
   `PAPERPLANES_RUNTIME_ORIGIN` supplies a system-CA pin for automation.
-- `ppr create` saves each create and its DPoP key before sending the request.
-  Unresolved attempts remain listed in `ppr create --pending` and new creates
-  can proceed independently. Use `ppr create --resume ID` with the same
-  account and endpoint within the 24-hour SDK replay window. Use
-  `ppr create --forget ID` to discard a record after reconciling it. A
-  sandbox may still exist until its lease expires. When there is one pending
-  record, you can omit the ID. The CLI keeps private bindings in local state
-  separate from config and removes them on confirmed deletion. An expired lease
-  can still require deletion, so expiry preserves the binding. `exec` and
-  `cp` require the local binding from the original create.
-- `run` creates, executes and attempts cleanup on failure or Ctrl-C. It
-  requests exec access only and reports the sandbox ID if cleanup fails.
-  Use `--keep` to keep the sandbox. `ppr cleanup` lists incomplete runs.
-  Use `ppr cleanup --apply ID` to finish cleanup or `ppr cleanup --forget ID`
-  to discard its recovery record. Cleanup skips runs that are still active.
-  With `--json`, preview returns `{ items }` and `--apply` returns
-  `{ deleted }`, an array of confirmed sandbox IDs. Cleanup checks recorded
-  operations and never submits a create. If the original response omitted an
-  operation ID and the CLI could not confirm a sandbox, use `--forget` to
-  discard the record. A sandbox could exist until its lease expires.
+- `ppr create` keeps its idempotency key and DPoP key in memory while it
+  reconciles an uncertain response. If the outcome remains unknown, a sandbox
+  may exist until its lease expires. Use `ppr list` and `ppr rm ID` to find
+  and remove it. After a successful create, the CLI saves the private runtime
+  binding needed for `exec` and `cp`. Confirmed removal clears that binding.
+- `run` requests exec access and keeps its key in memory. It attempts removal
+  on completion, guest failure, or Ctrl-C as soon as it knows the sandbox ID.
+  A newly reported runtime origin must already be pinned for `run` to execute.
+  Use `--keep` to keep the sandbox and save its runtime binding. A hard kill
+  such as SIGKILL or power loss can leave the sandbox until the lease expires
+  or you remove it with `ppr rm ID`. Use `--lease` to set a shorter lease.
 - `exec` and `run` pass guest argv through. With `--cwd` or `--env` they use a fixed
   `/bin/sh` wrapper, plus `env` when setting variables. Environment values are
   visible in the guest process list. Pass a directory starting with a dash as
@@ -104,8 +95,9 @@ the command or among its options, before the guest `--` separator. Success emits
 one JSON object to stdout. Exec emits `exit_code`, `stdout`, `stderr`, and optional
 result fields. Run also includes `sandboxId`. Failures write an object with an
 `error` field to stderr. Its fields include `code`, `message`, and available
-diagnostics. Multi-sandbox `rm` can emit one error per ID and a `deleted` list on
-stdout. With plain output, `exec` and `run` write guest stdout and stderr to the
+diagnostics. `run --json` can emit two error objects to stderr when both
+execution and deletion fail. Multi-sandbox `rm` can emit one error per ID and
+a `deleted` list on stdout. With plain output, `exec` and `run` write guest stdout and stderr to the
 corresponding streams.
 
 The CLI exits with 0 on success, 2 for invalid arguments or configuration,

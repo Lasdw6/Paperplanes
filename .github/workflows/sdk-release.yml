@@ -102,7 +102,7 @@ jobs:
           npm install --prefix "$scratch" --ignore-scripts "$PWD"/dist/*.tgz
           installed="$scratch/node_modules/@paperplanes/sdk/dist"
           PP_SDK_RUNTIME="$scratch/paperplanes" PP_SDK_TEST_PACKAGE="$installed/index.js" \
-            PP_CLI_TEST_BIN="$installed/cli.js" node --test packages/sdk/test/{runtime,cli}.test.mjs
+            PP_CLI_TEST_BIN="$installed/cli.cjs" node --test packages/sdk/test/{runtime,cli}.test.mjs
       - name: Test the npm command shim and private storage on Windows
         if: runner.os == 'Windows'
         shell: pwsh
@@ -113,7 +113,7 @@ jobs:
           & "$scratch/node_modules/.bin/ppr.cmd" version --json
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $installed = Join-Path $scratch 'node_modules/@paperplanes/sdk/dist'
-          $env:PP_CLI_TEST_BIN = Join-Path $installed 'cli.js'
+          $env:PP_CLI_TEST_BIN = Join-Path $installed 'cli.cjs'
           $env:PP_SDK_TEST_PACKAGE = ([Uri](Join-Path $installed 'index.js')).AbsoluteUri
           $env:OPENSSL = 'C:/Program Files/Git/usr/bin/openssl.exe'
           node --test packages/sdk/test/cli.test.mjs
