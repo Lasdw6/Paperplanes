@@ -3,6 +3,7 @@ import { lstat, open, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { stdin, stdout, stderr } from 'node:process';
 import { createInterface } from 'node:readline';
+import { setTimeout as delay } from 'node:timers/promises';
 import { createSecureContext } from 'node:tls';
 import { Writable } from 'node:stream';
 import { parseArgs } from 'node:util';
@@ -10,7 +11,7 @@ import {
   CreateRecoveryError, DpopKey, PaperplanesClient, PaperplanesError,
   type CreatedSandbox, type ExecResult, type RuntimeBinding, type SandboxVersion,
 } from './index.js';
-import { accountLocator } from './create.js';
+import { accountLocator, createRefusals } from './create.js';
 import { CliError, State, Store, type Pins } from './cli-store.js';
 import { ConnectedSandbox, extendLease, guestArgv, maxFileBytes, operations, pinInstruction, pinOrigin } from './sandbox.js';
 import { validSandboxId } from './runtime.js';
@@ -243,14 +244,11 @@ async function connected(sandboxId: string): Promise<ConnectedSandbox> {
   return new ConnectedSandbox(saved.id, control.openRuntime(binding), control);
 }
 
-function ambiguousCreate(error: CreateRecoveryError): boolean {
-  if (error.handle.snapshot().capacityReleased) return false;
-  if (error.code === 'transport_error') return true;
-  return (error.options.status ?? 0) >= 500 &&
-    ['deadline_exceeded', 'internal_error', 'service_unavailable', 'unexpected_response'].includes(error.code);
+function rateLimitedPoll(error: CreateRecoveryError): boolean {
+  return Boolean(error.handle.operationId && !error.resourceId && error.options.status === 429);
 }
 
-function createFailure(error: CreateRecoveryError, uncertain = ambiguousCreate(error), prior?: CreateRecoveryError) {
+function createFailure(error: CreateRecoveryError, uncertain = !createRefusals.has(error), prior?: CreateRecoveryError) {
   const sandboxId = error.resourceId ?? prior?.resourceId;
   const operationId = error.options.operationId ?? prior?.options.operationId;
   const origin = error.options.runtimeOrigin;
@@ -281,7 +279,7 @@ async function create(
     created = await control.resumeCreate(handle, { signal });
   } catch (error) {
     if (!(error instanceof CreateRecoveryError)) throw error;
-    const uncertain = ambiguousCreate(error);
+    const uncertain = !createRefusals.has(error);
     // An ordinary run cleans up a known sandbox without another create
     // request or any interaction with a newly reported runtime origin.
     if (forRun && !save && error.resourceId) throw createFailure(error);
@@ -294,13 +292,25 @@ async function create(
     }
     // Use the original request and DPoP signer, even after Ctrl-C. The
     // fresh deadline bounds recovery independently of the interrupted request.
-    try {
-      created = await control.resumeCreate(error.handle, { signal: AbortSignal.timeout(reconcileMs) });
-    } catch (second) {
-      if (!(second instanceof CreateRecoveryError)) throw second;
-      throw createFailure(second, uncertain, error);
+    const recoverySignal = AbortSignal.timeout(reconcileMs);
+    let last = error;
+    for (;;) {
+      if (rateLimitedPoll(last)) {
+        await delay(last.options.retryAfterMs ?? 1000, undefined, { signal: recoverySignal })
+          .catch(() => { throw createFailure(last, uncertain, error); });
+      }
+      try {
+        created = await control.resumeCreate(last.handle, { signal: recoverySignal });
+        break;
+      } catch (next) {
+        if (!(next instanceof CreateRecoveryError)) throw next;
+        if (!rateLimitedPoll(next) || recoverySignal.aborted) {
+          throw createFailure(next, uncertain && createRefusals.get(next) !== 'no_effect', error);
+        }
+        last = next;
+      }
     }
-    if (forRun && !save) {
+    if (forRun && !save && !rateLimitedPoll(error)) {
       // Recovery identifies the resource for deletion after a failed run.
       throw new PaperplanesError(error.code, error.message, { ...error.options, resourceId: created.sandbox.id });
     }
@@ -336,9 +346,11 @@ function runOptions(values: { cwd?: string; env?: string[]; timeout?: string }) 
 }
 
 function execOutput(result: ExecResult, sandboxId?: string): number {
-  if (!Number.isInteger(result.exit_code) || result.exit_code < 0 || result.exit_code > 255 ||
+  if (!result || !Number.isInteger(result.exit_code) || result.exit_code < 0 || result.exit_code > 255 ||
       typeof result.stdout !== 'string' || typeof result.stderr !== 'string') {
-    throw new PaperplanesError('unexpected_response', 'Runtime returned an invalid guest result', { plane: 'data' });
+    throw new PaperplanesError('unexpected_response', 'Runtime returned an invalid guest result', {
+      plane: 'data', resourceId: sandboxId,
+    });
   }
   if (json) output({
     ...(sandboxId ? { sandboxId } : {}), exit_code: result.exit_code, stdout: result.stdout, stderr: result.stderr,
@@ -441,7 +453,7 @@ async function run(values: { profile?: string; lease?: string; cwd?: string; env
       errorOutput(error, { sandboxId, cleanupFailed: true, cleanupCommand: 'ppr rm ' + sandboxId });
     }
   } else if (values.keep && sandboxId && !json) {
-    stderr.write('ppr: kept sandbox ' + sandboxId + '\\n');
+    stderr.write('ppr: kept sandbox ' + sandboxId + '\n');
   }
 
   if (failure) return errorOutput(failure, sandboxId ? { sandboxId } : {});

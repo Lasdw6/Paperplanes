@@ -3,7 +3,7 @@ import { sandbox, type SandboxInfo } from './sandbox.js';
 import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import type { Response } from 'undici';
-import { accountLocator, CreateHandle, CreateRecoveryError } from './create.js';
+import { accountLocator, CreateHandle, CreateRecoveryError, createRefusals } from './create.js';
 import { DpopKey } from './dpop.js';
 import { decodeError, diagnostic, PaperplanesError, safeErrorId, type ErrorDetail, type Redactions } from './errors.js';
 import {
@@ -63,7 +63,7 @@ interface PollOptions {
   wait?: number;
   target?: string;
   redactions?: Redactions;
-  onCapacityReleased?: () => void;
+  onFailure?: (code: ErrorDetail['code']) => void;
 }
 
 type ControlRequest = {
@@ -78,6 +78,22 @@ type ControlRequest = {
 function validOperationState(value: unknown): value is string {
   return typeof value === 'string' && /^[a-z][a-z0-9_-]{0,63}$/i.test(value);
 }
+
+// Hosted v1 create POST responses that explicitly refuse the request.
+const createPostRefusals = new Map<number, readonly string[]>([
+  [400, ['invalid_request']],
+  [401, ['invalid_api_key', 'invalid_dpop_proof', 'use_dpop_nonce']],
+  [403, ['scope_required', 'policy_denied']],
+  [404, ['not_found']],
+  [409, ['create_no_effect', 'idempotency_conflict']],
+  [410, ['sandbox_gone']],
+  [429, ['rate_limited', 'account_quota_exceeded']],
+  [503, ['capacity_exhausted', 'no_eligible_host', 'host_unreachable']],
+]);
+const createOperationNoEffect: readonly string[] = [
+  'create_no_effect', 'capacity_exhausted', 'account_quota_exceeded', 'invalid_request',
+  'policy_denied', 'not_found', 'deadline_exceeded', 'internal_error', 'no_eligible_host',
+];
 
 export class PaperplanesClient {
   readonly #control: Transport;
@@ -149,6 +165,8 @@ export class PaperplanesClient {
     const redactions = [this.#apiKey, idempotencyKey];
     let recovery = handle;
     let resourceId: string | undefined;
+    let firstPost = false;
+    let noEffect = false;
     try {
       this.#assertReplay(handle);
       this.#validateCreate(idempotencyKey, input);
@@ -160,13 +178,18 @@ export class PaperplanesClient {
       };
       const poll = (id: string, wait = 0) => this.#pollOperation(id, signal, {
         wait, redactions, target: resourceId,
-        onCapacityReleased: () => {
-          recovery = new CreateHandle({ ...recovery.snapshot(), capacityReleased: true });
+        onFailure: code => {
+          noEffect = createOperationNoEffect.includes(code);
+          if (code === 'capacity_exhausted') {
+            recovery = new CreateHandle({ ...recovery.snapshot(), capacityReleased: true });
+          }
         },
       });
       if (knownOperation) resourceId = (await poll(knownOperation)).resource_id;
-      let response = await this.#sendCreate(request, handle);
+      firstPost = !knownOperation;
+      let response = await this.#sendCreate(request, handle, () => { firstPost = false; });
       if (response.status === 202) {
+        firstPost = false;
         const pending = await this.#pending(response);
         if (knownOperation && knownOperation !== pending) {
           throw this.#control.invalid('Create replay changed the operation ID', 202);
@@ -192,11 +215,17 @@ export class PaperplanesClient {
         { plane: 'control', transport: diagnostic(signal.aborted ? signal.reason : error) },
       );
       const operationId = recovery.operationId;
-      throw new CreateRecoveryError(recovery, new PaperplanesError(failure.code, failure.message, {
+      const failed = new CreateRecoveryError(recovery, new PaperplanesError(failure.code, failure.message, {
         ...failure.options,
         operationId: failure.options.operationId ?? (safeErrorId(operationId, 'op', redactions) ? operationId : undefined),
         resourceId,
       }));
+      if (noEffect || (firstPost && failure.code === 'create_no_effect' && failure.options.status === 409)) {
+        createRefusals.set(failed, 'no_effect');
+      } else if (firstPost && createPostRefusals.get(failure.options.status ?? 0)?.includes(failure.code)) {
+        createRefusals.set(failed, 'post_refused');
+      }
+      throw failed;
     }
   }
 
@@ -337,7 +366,7 @@ export class PaperplanesClient {
     throw this.#control.invalid(`Expected HTTP ${status}`, response.status);
   }
 
-  async #sendCreate(request: ControlRequest, handle: CreateHandle): Promise<Response> {
+  async #sendCreate(request: ControlRequest, handle: CreateHandle, onReplay?: () => void): Promise<Response> {
     const send = () => {
       this.#assertReplay(handle);
       const replaySignal = AbortSignal.timeout(Math.max(0, handle.replayDeadline - Date.now()));
@@ -348,6 +377,7 @@ export class PaperplanesClient {
     } catch (error) {
       this.#assertReplay(handle);
       if (!(error instanceof PaperplanesError) || error.options.transport !== 'connection' || request.signal.aborted) throw error;
+      onReplay?.();
       return send();
     }
   }
@@ -417,7 +447,7 @@ export class PaperplanesClient {
   }
 
   async #pollOperation(
-    id: string, signal: AbortSignal, { wait = 0, target, redactions = [this.#apiKey], onCapacityReleased }: PollOptions,
+    id: string, signal: AbortSignal, { wait = 0, target, redactions = [this.#apiKey], onFailure }: PollOptions,
   ): Promise<SuccessfulOperation> {
     const path = this.#operationPath(id);
     for (;;) {
@@ -426,7 +456,7 @@ export class PaperplanesClient {
       const operation = await this.#operation(response, id, redactions);
       if (operation.state === 'failed') {
         const { code, message, request_id, details } = operation.error;
-        if (code === 'capacity_exhausted') onCapacityReleased?.();
+        onFailure?.(code);
         throw new PaperplanesError(code, message, {
           plane: 'control', requestId: request_id, details,
           operationId: safeErrorId(id, 'op', redactions) ? id : undefined,

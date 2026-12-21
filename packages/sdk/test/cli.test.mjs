@@ -116,7 +116,8 @@ async function apiFixture(t) {
   let failCleanup = false;
   let rejectCreate;
   let onCreate;
-  let onAccepted;
+  let initialReply;
+  let pollReply;
   let failCreateReplay = false;
   let failInitialConfirmation = false;
   let failDeleteResponse;
@@ -129,7 +130,10 @@ async function apiFixture(t) {
     const [route, id, subresource] = url.pathname.split('/').slice(2);
     const op = route === 'operations' && operationsById.get(id);
     assert.equal(req.headers.authorization, 'Bearer ' + (req.method === 'DELETE' || op?.deletion ? deleteKey : key));
-    if (op) return json(res, 200, { id, state: 'succeeded', resource_id: op.id });
+    if (op) {
+      if (!op.deletion && pollReply && await pollReply(res, id)) return;
+      return json(res, 200, { id, state: 'succeeded', resource_id: op.id });
+    }
     if (route === 'profiles') return json(res, 200, { items: [{
       id: 'agent', resource_class: 'agent', data_operations: operations, binding_tier: 'hosted',
       lease_policy: { default_seconds: 60, maximum_seconds: 300 },
@@ -177,7 +181,7 @@ async function apiFixture(t) {
       state = { observation, grant, jkt, input };
       attempts.set(attemptKey, state);
       resources.set(observation.target.sandbox_id, state);
-      await onAccepted?.();
+      if (initialReply) return initialReply(res, op);
       if (failInitialConfirmation) return json(res, 504, { error: { code: 'deadline_exceeded' } });
       return accepted(res, op, { id: observation.target.sandbox_id });
     }
@@ -224,7 +228,8 @@ async function apiFixture(t) {
     rejectCreate: value => { rejectCreate = value; }, failCreateReplay: value => { failCreateReplay = value; },
     setExpired: value => { expired = value; }, deletes: () => deleteCalls,
     failInitialConfirmation: value => { failInitialConfirmation = value; },
-    onAccepted: callback => { onAccepted = callback; },
+    initialReply: callback => { initialReply = callback; },
+    pollReply: callback => { pollReply = callback; },
     failDeleteResponse: value => { failDeleteResponse = value; }, createPosts: () => createPosts,
   };
 }
@@ -608,19 +613,82 @@ async function assertNoBindings(dir) {
   for (const scope of scopes) assert.deepEqual(await readdir(join(root, scope)), []);
 }
 
-test('run reconciles a 504 before the operation ID and deletes the confirmed result', { skip: Boolean(binary) }, async t => {
-  const { call, dir, api } = await loggedIn(t);
-  api.failInitialConfirmation(true);
-  const result = await call(['--json', 'run', '--profile', 'agent', ...failingGuest]);
-  assert.equal(result.code, 3, result.stderr);
-  const error = JSON.parse(result.stderr).error;
-  assert.equal(error.code, 'deadline_exceeded');
-  assert.match(error.sandboxId, /^[0-9a-f-]{36}$/);
-  assert.equal(api.createPosts(), 2);
-  assert.equal(api.attempts.size, 1);
-  assert.equal(api.deletes(), 1);
-  assert.equal(api.resources.size, 0);
-  await assertNoBindings(dir);
+function partialJson(res, status, headers = {}) {
+  res.writeHead(status, { 'Content-Type': 'application/json', 'Content-Length': '512', ...headers });
+  res.write('{');
+}
+
+test('run classifies create failures by their source and reconciles uncertain outcomes', { skip: Boolean(binary) }, async t => {
+  const cases = [
+    { name: '201 body drops', initial: async res => {
+      partialJson(res, 201, { ETag: '"1"' });
+      await new Promise(resolve => setTimeout(resolve, 50));
+      res.destroy();
+    }, code: 'transport_error', posts: 2, cleanup: true },
+    { name: 'malformed 202', initial: (res, id) => json(res, 202, { id, state: 'succeeded' }),
+      code: 'unexpected_response', posts: 2, cleanup: true },
+    { name: '504 before confirmation', initial: res => json(res, 504, { error: { code: 'deadline_exceeded' } }),
+      code: 'deadline_exceeded', posts: 2, cleanup: true },
+    { name: 'unfamiliar 502', initial: res => json(res, 502, { error: { code: 'new_proxy_failure' } }),
+      code: 'unexpected_response', posts: 2, cleanup: true },
+    { name: 'poll 429 with Retry-After', poll: { status: 429, code: 'rate_limited', count: 2 }, posts: 2, cleanup: true },
+    { name: 'poll 404', poll: { status: 404, code: 'not_found' }, posts: 1 },
+    { name: 'poll 401', poll: { status: 401, code: 'invalid_api_key' }, posts: 1 },
+    { name: 'poll 403', poll: { status: 403, code: 'scope_required' }, posts: 1 },
+    { name: 'poll body drops', dropPoll: true, code: 'transport_error', posts: 2, cleanup: true },
+    { name: 'terminal no-effect operation', terminal: true, code: 'create_no_effect', posts: 1 },
+    { name: 'POST refusal', refusal: { status: 403, code: 'scope_required' }, posts: 1 },
+  ];
+  for (const scenario of cases) {
+    await t.test(scenario.name, async t => {
+      const { call, dir, api } = await loggedIn(t);
+      if (scenario.initial) api.initialReply(scenario.initial);
+      if (scenario.refusal) api.rejectCreate(scenario.refusal);
+      const polls = [];
+      api.pollReply(async (res, id) => {
+        polls.push(Date.now());
+        if (scenario.terminal) {
+          json(res, 200, { id, state: 'failed', error: { code: scenario.code } });
+          return true;
+        }
+        if (scenario.dropPoll && polls.length === 1) {
+          partialJson(res, 200);
+          await new Promise(resolve => setTimeout(resolve, 50));
+          res.destroy();
+          return true;
+        }
+        const { status, code, count = Infinity } = scenario.poll ?? {};
+        if (!status || polls.length > count) return false;
+        json(res, status, { error: { code } }, { 'Retry-After': '1' });
+        return true;
+      });
+      const result = await call(['--json', 'run', '--profile', 'agent', ...failingGuest]);
+      const guestRan = scenario.poll?.status === 429;
+      assert.equal(result.code, guestRan ? 7 : 3, result.stderr);
+      if (guestRan) {
+        assert.equal(JSON.parse(result.stdout).exit_code, 7);
+        assert.equal(polls.length, 3);
+        assert(polls[1] - polls[0] >= 950);
+        assert(polls[2] - polls[1] >= 950);
+      } else {
+        const error = JSON.parse(result.stderr).error;
+        assert.equal(error.code, scenario.code ?? scenario.poll?.code ?? scenario.refusal.code);
+        if (scenario.cleanup) assert.match(error.sandboxId, /^[0-9a-f-]{36}$/);
+        if (scenario.poll) {
+          assert.equal(polls.length, 2);
+          assert.match(error.operationId, /^op_/);
+          assert.match(error.message, /until its lease expires.*ppr list.*ppr rm/);
+        } else {
+          assert.doesNotMatch(error.message, /may exist/);
+        }
+      }
+      assert.equal(api.createPosts(), scenario.posts);
+      assert(api.attempts.size <= 1);
+      assert.equal(api.deletes(), scenario.cleanup ? 1 : 0);
+      if (scenario.cleanup) assert.equal(api.resources.size, 0);
+      await assertNoBindings(dir);
+    });
+  }
 });
 
 test('create retries with the same handle and saves the binding after an ambiguous response', { skip: Boolean(binary) }, async t => {
@@ -650,9 +718,10 @@ test('run interrupted during create reconciles and deletes without executing', {
 }, async t => {
   const { call, dir, api } = await loggedIn(t);
   let child;
-  api.onAccepted(async () => {
-    child.kill('SIGINT');
+  api.initialReply(async res => {
+    partialJson(res, 201, { ETag: '"1"' });
     await new Promise(resolve => setTimeout(resolve, 200));
+    child.kill('SIGINT');
   });
   let executions = 0;
   api.onExec(() => executions++);
@@ -660,6 +729,9 @@ test('run interrupted during create reconciles and deletes without executing', {
     processStarted: process => { child = process; },
   });
   assert.equal(result.code, 130, result.stderr);
+  const { error } = JSON.parse(result.stderr);
+  assert.equal(error.transport, 'aborted');
+  assert.equal(error.status, 201);
   assert.equal(api.createPosts(), 2);
   assert.equal(api.attempts.size, 1);
   assert.equal(api.deletes(), 1);
@@ -699,6 +771,24 @@ test('run --keep saves its binding but an ordinary run keeps the key in memory',
   assert.equal((await call(['exec', sandboxId, ...failingGuest])).code, 7);
   await ok(['rm', sandboxId]);
   await assertNoBindings(dir);
+});
+
+test('run --keep reports the sandbox ID for plain output and malformed JSON guest results', {
+  skip: Boolean(binary),
+}, async t => {
+  const { call, ok, api } = await loggedIn(t);
+  const plain = await call(['run', '--keep', '--profile', 'agent', ...failingGuest]);
+  assert.equal(plain.code, 7, plain.stderr);
+  const match = /^ppr: kept sandbox ([0-9a-f-]{36})\nguest-err$/.exec(plain.stderr);
+  assert(match, plain.stderr);
+  await ok(['rm', match[1]]);
+  api.onExec(() => ({ exit_code: 'invalid', stdout: '', stderr: '' }));
+  const malformed = await call(['--json', 'run', '--keep', '--profile', 'agent', '--', 'ppr-fixture-wait']);
+  assert.equal(malformed.code, 3, malformed.stderr);
+  const { error } = JSON.parse(malformed.stderr);
+  assert.equal(error.code, 'unexpected_response');
+  assert(api.resources.has(error.sandboxId));
+  await ok(['rm', error.sandboxId]);
 });
 
 test('run reports guest and deletion errors separately with the exact rm command', { skip: Boolean(binary) }, async t => {

@@ -47,6 +47,9 @@ export class CreateHandle {
   }
 }
 
+// Track the evidence used by the CLI without changing the public error shape.
+export const createRefusals = new WeakMap<CreateRecoveryError, 'post_refused' | 'no_effect'>();
+
 export class CreateRecoveryError extends PaperplanesError {
   readonly #handle: CreateHandle;
 
