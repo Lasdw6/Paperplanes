@@ -140,6 +140,7 @@ class ClientTest(unittest.TestCase):
     def test_exchange_access_uses_dpop_nonce_and_checks_credentials(self):
         key = DpopKey.generate()
         token = credential(key.thumbprint, int(time()) + 60)
+        token["expires_at"] = token["expires_at"].replace("+00:00", ".123456789Z")
         client = self.new_client(runtime_origins={ORIGIN: None})
         self.queue(Reply(401, {"error": {"code": "use_dpop_nonce"}}, {"DPoP-Nonce": "retry"}),
                    Reply(200, {**token, "new_field": True}))

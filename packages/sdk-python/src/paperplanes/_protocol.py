@@ -60,7 +60,11 @@ def _sha256(value: bytes) -> str:
 
 
 def epoch(value: str) -> float:
-    date = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    timestamp = value.replace("Z", "+00:00")
+    # Python 3.10 only accepts three or six fractional digits.
+    timestamp = re.sub(r"(\d{2}:\d{2}:\d{2}\.)(\d+)(?=[+-]\d{2}:\d{2}$)",
+                       lambda match: match[1] + match[2][:6].ljust(6, "0"), timestamp)
+    date = datetime.fromisoformat(timestamp)
     if date.utcoffset() is None:
         raise ValueError("Expected a timezone-aware timestamp")
     return date.timestamp()
@@ -72,7 +76,8 @@ class DpopKey:
             raise TypeError("DPoP requires a P-256 private key")
         self._key = private_key
         number = private_key.public_key().public_numbers()
-        self._jwk = {"crv": "P-256", "kty": "EC", "x": _b64(number.x.to_bytes(32)), "y": _b64(number.y.to_bytes(32))}
+        self._jwk = {"crv": "P-256", "kty": "EC",
+                     "x": _b64(number.x.to_bytes(32, "big")), "y": _b64(number.y.to_bytes(32, "big"))}
         self.thumbprint = _sha256(json_bytes(self._jwk))
 
     @classmethod
@@ -96,7 +101,7 @@ class DpopKey:
         header = {"typ": "dpop+jwt", "alg": "ES256", "jwk": self._jwk}
         content = f"{_b64(json_bytes(header))}.{_b64(json_bytes(claims))}"
         r, s = utils.decode_dss_signature(self._key.sign(content.encode(), ec.ECDSA(hashes.SHA256())))
-        return f"{content}.{_b64(r.to_bytes(32) + s.to_bytes(32))}"
+        return f"{content}.{_b64(r.to_bytes(32, 'big') + s.to_bytes(32, 'big'))}"
 
 
 @dataclass(frozen=True, repr=False)
