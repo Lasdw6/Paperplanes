@@ -28,8 +28,8 @@ export const MAX_RUNTIME_EXEC_BUDGET_MS = MAX_GUEST_EXEC_MS + RENEWAL_BUDGET_MS 
 
 type Token = { value: string; expires: number; renewAt: number };
 
-export function validSandboxId(id: string): boolean {
-  return /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(id);
+export function validSandboxId(id: unknown): id is string {
+  return typeof id === 'string' && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(id);
 }
 
 export function validIdentifier(id: unknown): id is string {

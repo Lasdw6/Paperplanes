@@ -1,7 +1,9 @@
+import { version } from './version.js';
+import { sandbox, type SandboxInfo } from './sandbox.js';
 import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import type { Response } from 'undici';
-import { CreateHandle, CreateRecoveryError } from './create.js';
+import { accountLocator, CreateHandle, CreateRecoveryError } from './create.js';
 import { DpopKey } from './dpop.js';
 import { decodeError, diagnostic, PaperplanesError, safeErrorId, type ErrorDetail, type Redactions } from './errors.js';
 import {
@@ -10,7 +12,7 @@ import {
 import { Transport, canonicalOrigin, retryAfterMs, type CertificateAuthority } from './transport.js';
 import type {
   CreateSandbox, CursorQuery, DataOperation, Page, Profile, RequestOptions,
-  Sandbox, SandboxPatch, SandboxQuery, SandboxVersion,
+  SandboxPatch, SandboxQuery, SandboxVersion,
 } from './types.js';
 
 export { CreateHandle, CreateRecoveryError, DpopKey, PaperplanesError, RuntimeSandbox };
@@ -18,6 +20,9 @@ export type { CreateHandleState } from './create.js';
 export type { RuntimeBinding, CertificateAuthority };
 export type { ControlErrorCode, DataErrorCode, ErrorCode, ErrorDetail, ErrorDetails, TransportDiagnostic } from './errors.js';
 export type * from './types.js';
+export type { SandboxOptions, SandboxCreateOptions, SandboxConnectOptions, SandboxRunOptions, ConnectedSandbox } from './sandbox.js';
+export interface Sandbox extends SandboxInfo {}
+export const Sandbox = sandbox;
 
 export interface PaperplanesClientOptions {
   apiKey: string;
@@ -45,7 +50,12 @@ export type PatchResult =
   | ({ state: 'applied' } & SandboxVersion)
   | { state: 'confirmed'; id: string };
 
-type PendingOperation = { id: string; state: 'pending' | 'reconciling' };
+type PendingOperation = {
+  id: string;
+  state: 'pending' | 'reconciling';
+  /** A newer server state treated as unresolved by this client. */
+  serverState?: string;
+};
 type SuccessfulOperation = { id: string; state: 'succeeded'; resource_id: string };
 export type Operation = PendingOperation | SuccessfulOperation | { id: string; state: 'failed'; error: ErrorDetail };
 
@@ -64,6 +74,10 @@ type ControlRequest = {
   signal: AbortSignal;
   beforeSend?: () => void;
 };
+
+function validOperationState(value: unknown): value is string {
+  return typeof value === 'string' && /^[a-z][a-z0-9_-]{0,63}$/i.test(value);
+}
 
 export class PaperplanesClient {
   readonly #control: Transport;
@@ -93,7 +107,7 @@ export class PaperplanesClient {
       throw new RangeError('timeoutMs must be between 1 and 2147483647');
     }
     this.#apiKey = options.apiKey;
-    this.#accountLocator = /^pp_live_([A-Za-z0-9_-]+)\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/.exec(this.#apiKey)?.[1];
+    this.#accountLocator = accountLocator(this.#apiKey);
     this.#control = new Transport(origin, 'control', options.ca);
   }
 
@@ -134,6 +148,7 @@ export class PaperplanesClient {
     const signal = this.#signal(options);
     const redactions = [this.#apiKey, idempotencyKey];
     let recovery = handle;
+    let resourceId: string | undefined;
     try {
       this.#assertReplay(handle);
       this.#validateCreate(idempotencyKey, input);
@@ -168,6 +183,7 @@ export class PaperplanesClient {
       if (!validSandboxId(sandbox.id) || (operation && operation.resource_id !== sandbox.id)) {
         throw this.#control.invalid('Create returned an unexpected resource ID');
       }
+      resourceId = sandbox.id;
       const runtime = key && data ? this.#connect(sandbox.id, data, key, sandbox.data_origin) : undefined;
       if (key && !runtime) throw this.#control.invalid('Create omitted the requested runtime credential');
       return { sandbox, etag, ...(runtime ? { runtime } : {}) };
@@ -176,7 +192,9 @@ export class PaperplanesClient {
         'transport_error', 'Paperplanes could not confirm the create outcome',
         { plane: 'control', transport: diagnostic(signal.aborted ? signal.reason : error) },
       );
-      throw new CreateRecoveryError(recovery, failure);
+      throw new CreateRecoveryError(recovery, resourceId
+        ? new PaperplanesError(failure.code, failure.message, { ...failure.options, resourceId })
+        : failure);
     }
   }
 
@@ -342,6 +360,7 @@ export class PaperplanesClient {
         method, body, signal,
         headers: {
           ...headers,
+          'User-Agent': `paperplanes-sdk/${version}`,
           Authorization: `Bearer ${this.#apiKey}`,
           ...(body === undefined ? {} : { 'Content-Type': 'application/json' }),
           ...(proof ? { DPoP: proof } : {}),
@@ -358,7 +377,7 @@ export class PaperplanesClient {
 
   async #operation(response: Response, id: string, redactions: Redactions = [this.#apiKey]): Promise<Operation> {
     await this.#expect(response, 200, redactions);
-    const operation = await this.#control.json<Operation>(response);
+    const operation = await this.#control.json<{ id: string; state: unknown; error?: unknown; resource_id?: unknown }>(response);
     if (operation?.id !== id) throw this.#control.invalid('Unexpected operation response');
     switch (operation.state) {
       case 'failed':
@@ -368,6 +387,15 @@ export class PaperplanesClient {
         return { id, state: operation.state };
       case 'succeeded':
         if (validSandboxId(operation.resource_id)) return { id, state: 'succeeded', resource_id: operation.resource_id };
+        break;
+      default: {
+        const state: unknown = operation.state;
+        if (validOperationState(state)) {
+          const safe = !/pp_(?:live|test)_/i.test(state) &&
+            !redactions.some(secret => secret && state.toLowerCase().includes(secret.toLowerCase()));
+          return { id, state: 'reconciling', ...(safe ? { serverState: state } : {}) };
+        }
+      }
     }
     throw this.#control.invalid('Unexpected operation response');
   }
@@ -376,7 +404,7 @@ export class PaperplanesClient {
     const pending = await this.#control.json<PendingOperation>(response);
     const path = this.#operationPath(pending?.id);
     if (response.headers.get('location') !== `/v1/${path}` ||
-        (pending.state !== 'pending' && pending.state !== 'reconciling')) {
+        !validOperationState(pending.state) || ['succeeded', 'failed'].includes(pending.state)) {
       throw this.#control.invalid('Unexpected pending operation response', 202);
     }
     return pending.id;
@@ -416,7 +444,11 @@ export class PaperplanesClient {
     if (this.#closed) throw new Error('Paperplanes client is closed');
     const origin = canonicalOrigin(value, 'data');
     const settings = this.#allowedOrigins.get(origin);
-    if (!settings) throw this.#control.invalid('Runtime origin is outside the customer-pinned origins');
+    if (!settings) {
+      const safeOrigin = origin.toLowerCase().includes(this.#apiKey.toLowerCase()) ? undefined : origin;
+      throw new PaperplanesError('unexpected_response',
+        'Runtime origin is outside the customer-pinned origins', { plane: 'control', runtimeOrigin: safeOrigin });
+    }
     let transport = this.#data.get(origin);
     if (!transport) {
       transport = new Transport(origin, 'data', settings.ca, MAX_RUNTIME_EXEC_BUDGET_MS);

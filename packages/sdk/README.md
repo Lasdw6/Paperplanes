@@ -3,20 +3,105 @@
 The hosted API manages sandboxes on your enrolled hosts. Guest commands and
 files go directly to your runtime over HTTPS.
 
-Install on Node.js 22.19 or newer. Build the npm tarball from the pinned
-public source archive and keep it with your app so its local dependency
-can be installed again.
+Install on Node.js 22.19 or newer.
 
 ```sh
-commit=bdb5d5a399aaeefcf7b84c2d117142dc5536a4ef
-src=$(mktemp -d)
-app_dir=$PWD
-curl -fsSL "https://codeload.github.com/Lasdw6/Paperplanes/tar.gz/$commit" -o "$src/source.tar.gz"
-tar -xzf "$src/source.tar.gz" -C "$src" --strip-components=1
-npm --prefix "$src/packages/sdk" ci --ignore-scripts
-(cd "$src/packages/sdk" && npm pack --pack-destination "$app_dir")
-npm install ./paperplanes-sdk-0.1.0.tgz
+npm install @paperplanes/sdk
 ```
+
+## Quickstart
+
+Set `PAPERPLANES_API_KEY` to an account key, `PAPERPLANES_PROFILE` to an enrolled
+profile, and `PAPERPLANES_RUNTIME_ORIGIN` to the HTTPS origin verified from your
+enrollment. For a private CA, set `PAPERPLANES_RUNTIME_CA_FILE` to its PEM file.
+Set `PAPERPLANES_DELETE_KEY` for cleanup when the delete scope is on a separate key.
+
+```ts
+import { Sandbox } from '@paperplanes/sdk';
+
+const sandbox = await Sandbox.create();
+try {
+  const result = await sandbox.run('printf', ['hello\n']);
+  console.log(result.stdout, result.exit_code);
+} finally {
+  try {
+    await sandbox.kill();
+  } finally {
+    await sandbox.close();
+  }
+}
+```
+
+The convenience layer provides `run`, `readFile`, `writeFile`, `extend` (seconds),
+`kill`, and `close`. A non-zero guest exit is part of the exec result.
+Use `Sandbox.connect(id, { binding })` with the original runtime binding, or
+`Sandbox.connect(id, { key })` with the original DPoP key and a control key
+with read, connect, and the requested data scopes. Use `getBinding()` to obtain
+the binding. Keep the original private key in protected storage when reconnecting
+from a different process.
+
+## Command line
+
+Install globally with `npm install -g @paperplanes/sdk`, or run `npm exec -- ppr`
+from a project with the SDK installed.
+
+```sh
+ppr login
+ppr pin https://sandboxes.example.com
+ppr profiles
+ppr create --profile agent --lease 1m
+ppr list
+ppr exec SANDBOX_ID -- printf 'hello\n'
+ppr cp ./example.txt SANDBOX_ID:/tmp/example.txt
+ppr cp SANDBOX_ID:/tmp/example.txt ./copy.txt
+ppr extend SANDBOX_ID 30s
+ppr rm SANDBOX_ID
+ppr run --profile agent -- printf 'hello\n'
+```
+
+- Feed a key to `ppr login --key-stdin` for automation. For a separate delete
+  key, use `ppr login --delete` with the same input methods. `PAPERPLANES_API_KEY`
+  and `PAPERPLANES_DELETE_KEY` override saved keys. `PAPERPLANES_BASE_URL`
+  overrides the configured control endpoint. `whoami` displays sources and
+  pins without printing credentials. `logout` removes stored API keys. Local
+  bindings remain available when you log back into the same account and endpoint.
+- Verify the exact runtime origin against enrollment. Use
+  `ppr pin ORIGIN --ca /path/to/ca.pem` for a private CA. An explicit `--replace`
+  is required to change a saved CA. An unfamiliar origin requires interactive
+  confirmation or an explicit pin for a non-interactive run.
+  `PAPERPLANES_RUNTIME_ORIGIN` supplies a system-CA pin for automation.
+- `ppr create` saves a logical create and its DPoP key before sending the request.
+  After an ambiguous failure, use `ppr create --resume` with the same account and
+  endpoint within the 24-hour SDK replay window. A second create in that account
+  is blocked until the pending one is resolved. Use `ppr create --forget` only
+  after reconciling the original operation or otherwise verifying it is safe to
+  start over. The CLI keeps private bindings in local state separate from config
+  and removes them after confirmed deletion or an observed lease expiration.
+  `exec` and `cp` require the local binding from the original create.
+- `run` creates, executes and attempts cleanup on failure or Ctrl-C. It reports
+  the sandbox ID if cleanup fails. Use `--keep` to keep the sandbox. A dispatched
+  create with an unknown result must be reconciled before cleanup can complete.
+- `exec` and `run` pass guest argv through. With `--cwd` or `--env` they use a fixed
+  `/bin/sh` wrapper, plus `env` when setting variables. Environment values are
+  visible in the guest process list. `cp` supports one regular file and a 1 MiB
+  maximum. The runtime checks download size and file type before returning bytes.
+  `list` and `profiles` take `--limit` and `--cursor` for pagination.
+
+See `ppr help` for the full command list. Every command accepts `--json` before
+the command or among its options, before the guest `--` separator. Success emits
+one JSON object to stdout. Exec emits `exit_code`, `stdout`, `stderr`, and optional
+result fields. Run also includes `sandboxId`. Failures write an object with an
+`error` field to stderr. Its fields include `code`, `message`, and available
+diagnostics. Multi-sandbox `rm` can emit one error per ID and a `deleted` list on
+stdout. With plain output, `exec` and `run` write guest stdout and stderr to the
+corresponding streams.
+
+The CLI exits with 0 on success, 2 for invalid arguments or configuration,
+3 for API, filesystem, or cleanup failures, and 130 after Ctrl-C. A completed
+exec or run returns the guest's exit code, including when run cleanup fails
+after a non-zero guest exit. Guest programs can return the same numeric codes
+as the CLI. Use the presence of an exec result or structured stderr error to
+distinguish them in JSON mode.
 
 ## Quickstart for E2B and Daytona users
 
@@ -130,7 +215,7 @@ transfers support up to 1 MiB at absolute guest paths.
 Install the adapter's peers on Linux or macOS.
 
 ```sh
-npm install ./paperplanes-sdk-0.1.0.tgz @computesdk/provider@2.1.34 computesdk@4.1.28
+npm install @paperplanes/sdk @computesdk/provider@2.1.34 computesdk@4.1.28
 ```
 
 Keep your ComputeSDK instance calls and change the configured provider,
@@ -182,6 +267,10 @@ be reopened with `openRuntime` after restart. Port URLs and previews are
 unsupported in this release. Directory listings that exceed the runtime's
 128 KiB output cap return an incomplete-listing error.
 
+## Compatibility
+
+See the [Node SDK and ppr compatibility policy](COMPATIBILITY.md).
+
 ## Development
 
 Run `npm run check` and `npm test` with Node.js, OpenSSL, and the
@@ -191,3 +280,7 @@ The unit tests use the [public OpenAPI snapshot](test/fixtures/openapi.json)
 and the repository's [runtime conformance fixtures](../../contracts/runtime-api/hosted-v1/conformance.json).
 CI also runs `PP_SDK_RUNTIME=/path/to/paperplanes npm run test:integration`
 against the runtime's local development driver and a loopback control API.
+
+Set `PP_CLI_LIVE=1` to exercise the CLI against a real Linux node and its guest
+assets. The harness accepts `PP_SDK_NODE_SOCKET`, `PP_SDK_NODE_TOKEN_FILE` and
+`PP_SDK_PROFILES_DIR` for an isolated local node.

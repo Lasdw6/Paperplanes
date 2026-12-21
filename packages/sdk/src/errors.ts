@@ -77,6 +77,8 @@ export class PaperplanesError extends Error {
       operationId?: string;
       retryAfterMs?: number;
       transport?: TransportDiagnostic;
+      runtimeOrigin?: string;
+      resourceId?: string;
     },
   ) {
     super(message);

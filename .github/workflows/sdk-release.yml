@@ -41,6 +41,7 @@ jobs:
           npm publish "${tarballs[0]}" --dry-run --offline --cache "$RUNNER_TEMP/npm-publish-dry-run" --ignore-scripts
           cd "$(mktemp -d)"
           npm install --ignore-scripts "${tarballs[0]}" @computesdk/provider@2.1.34 computesdk@4.1.28
+          ./node_modules/.bin/ppr version --json
           node --input-type=module -e '
             import { PaperplanesClient } from "@paperplanes/sdk";
             const client = new PaperplanesClient({
@@ -64,9 +65,54 @@ jobs:
           path: dist/*.tgz
           if-no-files-found: error
 
+  installed-compatibility:
+    needs: package
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 24.23.0
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: npm-sdk-tarball
+          path: dist
+      - name: Test the installed CLI and SDK against the published Linux runtime
+        if: runner.os == 'Linux'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          scratch="$(mktemp -d)"
+          gh release download v0.1.0-alpha.17 --repo "${{ github.repository }}" --pattern paperplanes --dir "$scratch"
+          echo "2172d88c45c398e12b22ec75a033c879db94555862fa2d73a81f80578d9c8441  $scratch/paperplanes" | sha256sum -c
+          chmod +x "$scratch/paperplanes"
+          npm install --prefix "$scratch" --ignore-scripts "$PWD"/dist/*.tgz
+          installed="$scratch/node_modules/@paperplanes/sdk/dist"
+          PP_SDK_RUNTIME="$scratch/paperplanes" PP_SDK_TEST_PACKAGE="$installed/index.js" \
+            PP_CLI_TEST_BIN="$installed/cli.js" node --test packages/sdk/test/{runtime,cli}.test.mjs
+      - name: Test the npm command shim and private storage on Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $scratch = Join-Path $env:RUNNER_TEMP 'installed-ppr'
+          $archive = (Get-ChildItem dist -Filter '*.tgz').FullName
+          npm install --prefix $scratch --ignore-scripts $archive
+          & "$scratch/node_modules/.bin/ppr.cmd" version --json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $installed = Join-Path $scratch 'node_modules/@paperplanes/sdk/dist'
+          $env:PP_CLI_TEST_BIN = Join-Path $installed 'cli.js'
+          $env:PP_SDK_TEST_PACKAGE = ([Uri](Join-Path $installed 'index.js')).AbsoluteUri
+          $env:OPENSSL = 'C:/Program Files/Git/usr/bin/openssl.exe'
+          node --test packages/sdk/test/cli.test.mjs
+
   publish-npm:
     if: github.event_name == 'push' && github.ref_type == 'tag'
-    needs: package
+    needs: [package, installed-compatibility]
     runs-on: ubuntu-latest
     environment: npm
     permissions:

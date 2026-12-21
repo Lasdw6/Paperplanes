@@ -1075,3 +1075,34 @@ test('ComputeSDK readdir rejects regular files and follows links to directories'
   assert.deepEqual(await instance.filesystem.readdir(link), expected);
   assert.deepEqual(await instance.filesystem.readdir(link + '/'), expected);
 });
+
+test('new server operation states remain unresolved and additive response data survives', async t => {
+  let polls = 0;
+  const control = await listen(t, async (req, res) => {
+    assert.match(req.headers['user-agent'], /^paperplanes-sdk\/\d+\.\d+\.\d+$/);
+    if (req.method === 'PATCH') {
+      await jsonBody(req);
+      return json(res, 202, { id: pending.id, state: 'provisioning_v2', future: true }, {
+        Location: createPath, 'Retry-After': '0',
+      });
+    }
+    if (req.url === createPath) {
+      polls++;
+      const state = polls > 2 ? 'succeeded' : 'waiting_for_node';
+      return json(res, 200, { id: pending.id, state, resource_id: id, future: true }, { 'Retry-After': '0' });
+    }
+    return json(res, 200, { ...sandbox, state: 'sleeping', extra: { notes: 'future field' } }, { ETag: '"1"' });
+  });
+  const client = new PaperplanesClient({
+    allowInsecureLoopback: true, baseUrl: control.url + '/v1', apiKey: accountKey('future'),
+  });
+  t.after(() => client.close());
+  const result = await client.getSandbox(id);
+  assert.equal(result.sandbox.state, 'sleeping');
+  assert.deepEqual(result.sandbox.extra, { notes: 'future field' });
+  assert.deepEqual(await client.getOperation(pending.id), {
+    id: pending.id, state: 'reconciling', serverState: 'waiting_for_node',
+  });
+  assert.deepEqual(await client.patchSandbox(id, {}, { etag: '"1"' }), { state: 'confirmed', id });
+  assert.equal(polls, 3);
+});

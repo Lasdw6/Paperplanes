@@ -198,6 +198,9 @@ jobs:
           npm ci --ignore-scripts
           npm run build
           npm run test:integration
+          old_sdk="$(mktemp -d)"
+          npm install --prefix "$old_sdk" --ignore-scripts @paperplanes/sdk@0.1.1
+          PP_SDK_TEST_PACKAGE="$old_sdk/node_modules/@paperplanes/sdk/dist/index.js" node --test test/runtime.test.mjs
       - name: Build and inspect the bundled guest image
         run: |
           curl --fail --silent --show-error --location --proto '=https' \

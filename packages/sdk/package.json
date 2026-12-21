@@ -15,6 +15,7 @@
     ".": { "types": "./dist/index.d.ts", "default": "./dist/index.js" },
     "./computesdk": { "types": "./dist/computesdk.d.ts", "default": "./dist/computesdk.js" }
   },
+  "bin": { "ppr": "./dist/cli.js" },
   "files": ["dist"],
   "publishConfig": { "access": "public", "registry": "https://registry.npmjs.org" },
   "engines": { "node": ">=22.19.0" },
@@ -22,8 +23,8 @@
     "build": "tsc",
     "check": "tsc --noEmit",
     "prepack": "npm run build && node -e \"require('node:fs').copyFileSync('../../LICENSE', 'LICENSE')\"",
-    "test": "npm run build && node --test test/sdk.test.mjs test/migration.test.mjs",
-    "test:integration": "node --test test/runtime.test.mjs"
+    "test": "npm run build && node --test test/sdk.test.mjs test/migration.test.mjs test/cli.test.mjs test/public-api.test.mjs",
+    "test:integration": "node --test test/runtime.test.mjs test/cli.test.mjs"
   },
   "dependencies": { "undici": "8.14.1" },
   "peerDependencies": {

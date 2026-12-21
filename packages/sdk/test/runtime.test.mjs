@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { DpopKey, PaperplanesClient } from '@paperplanes/sdk';
+const { DpopKey, PaperplanesClient } = await import(process.env.PP_SDK_TEST_PACKAGE ?? '@paperplanes/sdk');
 import { accountKey, credential, json, jsonBody, listen, proof } from './helpers.mjs';
 import { startRuntime } from './runtime-harness.mjs';
 
