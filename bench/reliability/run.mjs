@@ -88,6 +88,7 @@ const workloadCreates = new Set();
 const workloadPreparations = new Set();
 const workloadMutations = new Set();
 let workloadAdmission;
+let pendingVmmCohort;
 let started;
 let deadline;
 let lastHost;
@@ -600,8 +601,11 @@ async function lane(roles, duration, index) {
     workloadPreparations.add(preparing);
     const { vm, hasSeed } = await preparing.finally(() => workloadPreparations.delete(preparing));
     if (vm) {
-      if (role === 'ci') await ci(vm, hasSeed);
-      else {
+      if (role === 'ci') {
+        await ci(vm, hasSeed);
+        // Keep a seeded CI guest eligible until the pending selector takes its snapshot.
+        if (hasSeed && pendingVmmCohort) await pendingVmmCohort.promise;
+      } else {
         const localDwell = Math.max(15_000, Math.min(120_000, duration / 12));
         const lifetime = duration < 3_600_000 ? localDwell * (roles.length === 1 ? 3 : 1)
           : role === 'agent' ? (4 + (index % 3)) * 3_600_000 : 30 * 60_000;
@@ -817,10 +821,19 @@ async function faultRun(scheduled) {
   if (name === 'kill-vmm') {
     const cohortDeadline = performance.now() + probeTimeoutMs;
     victims = killVmmTargets(candidate);
-    while (!victims.length && active() && performance.now() < cohortDeadline) {
-      await sleep(250);
-      candidate = currentCandidates();
-      victims = killVmmTargets(candidate);
+    if (!victims.length) {
+      pendingVmmCohort = Promise.withResolvers();
+      try {
+        while (!victims.length && active() && performance.now() < cohortDeadline) {
+          await sleep(250);
+          candidate = currentCandidates();
+          victims = killVmmTargets(candidate);
+        }
+      } finally {
+        // The selected cohort enters activeFault before waiting lanes resume.
+        pendingVmmCohort.resolve();
+        pendingVmmCohort = undefined;
+      }
     }
     if (!active()) return;
   }

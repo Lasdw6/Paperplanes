@@ -794,7 +794,11 @@ test('round-6 fault and sampling regressions', { ...fixtureOptions, concurrency:
     t.test('two workload lanes dispatch only the CI victim and preserve the agent marker', async (t) => {
       const { report, events, samples } = await runFaultScenario(t, 'kill-vmm', 3);
       const [fault] = report.faults;
+      assert.ok(fault, 'kill-vmm did not produce a fault report');
+      const faultDetails = JSON.stringify({ status: fault.status, checks: fault.checks, audit: fault.resource_audit });
       const dispatch = events.find(({ operation, outcome }) => operation === 'fault' && outcome === 'inject');
+      assert.ok(dispatch, 'kill-vmm dispatch missing: ' + faultDetails);
+      assert.ok(fault.injection, 'kill-vmm injector result missing: ' + faultDetails);
       const victim = dispatch.cohort.find(({ id }) => id === fault.injection.victim);
       const sentinel = dispatch.cohort.find(({ role }) => role === 'agent');
       assert.equal(victim?.role, 'ci');
@@ -813,7 +817,9 @@ test('round-6 fault and sampling regressions', { ...fixtureOptions, concurrency:
       assert.ok(heartbeat);
       assert.match(heartbeat.marker_expected_sha256, /^[a-f0-9]{64}$/);
       assert.equal(heartbeat.marker_observed_sha256, heartbeat.marker_expected_sha256);
-      assert.equal(fault.checks.find((check) => check.name === 'surviving sentinels preserved').passed, true);
+      const sentinelCheck = fault.checks.find((check) => check.name === 'surviving sentinels preserved');
+      assert.ok(sentinelCheck, 'kill-vmm sentinel check missing: ' + faultDetails);
+      assert.equal(sentinelCheck.passed, true);
       assert.equal(fault.status, 'pass');
     }),
   ]);
