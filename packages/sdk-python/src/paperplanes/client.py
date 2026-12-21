@@ -13,7 +13,7 @@ from ._protocol import (
 
 
 _IDEMPOTENCY_KEY = r"[!-~]{1,128}"
-_MAX_RETRY_DELAY_SECONDS = 2_147_483_647 / 1000
+_DIAGNOSTIC_OPERATION_ID = f"op_{SANDBOX_ID}"
 DEFAULT_BASE_URL = "https://api.paperplanes.sh/v1"
 
 
@@ -46,8 +46,13 @@ class CreateHandle:
 class CreateRecoveryError(PaperplanesError):
     def __init__(self, handle: CreateHandle, error: PaperplanesError):
         self.handle = handle
+        operation_id = error.operation_id or handle.operation_id
+        if (not matches(_DIAGNOSTIC_OPERATION_ID, operation_id)
+                or (handle.idempotency_key and handle.idempotency_key.lower() in operation_id.lower())):
+            operation_id = None
         super().__init__(error.code, status=error.status, transport=error.transport,
-                         runtime_origin=error.runtime_origin)
+                         runtime_origin=error.runtime_origin, retry_after_ms=error.retry_after_ms,
+                         operation_id=operation_id)
 
     @property
     def resource_id(self) -> str | None:
@@ -98,8 +103,8 @@ def _pending(response: Response) -> str:
 
 
 def _wait(response: Response, deadline: float) -> None:
-    retry = response.headers.get("retry-after", "1")
-    seconds = min(float(retry), _MAX_RETRY_DELAY_SECONDS) if matches(r"[0-9]+", retry) else 1
+    after_ms = response.retry_after_ms
+    seconds = after_ms / 1000 if after_ms is not None else 1
     if time.monotonic() + seconds >= deadline:
         raise PaperplanesError("deadline_exceeded")
     if seconds:
@@ -154,7 +159,8 @@ class PaperplanesClient:
             operation = self._operation(response, operation_id)
             state = operation["state"]
             if state == "failed":
-                raise server_error(operation.get("error"))
+                diagnostic_id = operation_id if matches(_DIAGNOSTIC_OPERATION_ID, operation_id) else None
+                raise server_error(operation.get("error"), operation_id=diagnostic_id)
             if state == "succeeded":
                 return operation["resource_id"]
 
@@ -241,7 +247,7 @@ class PaperplanesClient:
             try:
                 return post()
             except PaperplanesError as error:
-                if error.transport != "connection" or time.monotonic() >= deadline:
+                if error.transport != "connection" or error.status is not None or time.monotonic() >= deadline:
                     raise
                 return post()
 

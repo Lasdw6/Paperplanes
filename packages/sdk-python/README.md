@@ -117,11 +117,18 @@ discard the confirmed sandbox, pass the ID to `PaperplanesClient.delete_sandbox`
 with a delete-scoped key for the same account and control endpoint. Keep the
 handle if you intend to resume the create.
 
-The SDK retries a create POST once after a connection failure, reusing its
-idempotency key, body and signer. Operation polling honors numeric `Retry-After`
-seconds with the TypeScript SDK's 2,147,483,647 ms timer cap. A missing or
-invalid value waits one second. If the wait would reach the operation deadline,
-the client raises `deadline_exceeded` without polling early.
+The SDK retries a create POST once after a connection failure before response
+headers, reusing its idempotency key, body and signer. An interrupted response
+body raises `transport_error` with the HTTP status in `CreateRecoveryError`.
+
+While an operation is pending, polling honors numeric `Retry-After` seconds
+with the TypeScript SDK's 2,147,483,647 ms timer cap. A missing or invalid value
+waits one second. A wait that would reach the operation deadline raises
+`deadline_exceeded`. If a create poll receives HTTP 429, both
+`PaperplanesClient.create_sandbox()` and `Sandbox.create()` return the error
+to the caller with the recovery handle, `operation_id`, and
+`retry_after_ms` when the server supplied a valid delay. Resume the existing
+create with its handle after the delay.
 
 The client refreshes direct credentials against the runtime. To continue after
 a restart, restore the original `RuntimeBinding` and P-256 key from a credential

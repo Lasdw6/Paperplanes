@@ -22,7 +22,7 @@ from paperplanes._protocol import Credential, Response
 
 SANDBOX_ID = "8ae687e8-8c99-4df7-8a50-0ec5a5362dc0"
 SANDBOX_PATH = f"/v1/sandboxes/{SANDBOX_ID}"
-OPERATION_ID = "op_migration-test"
+OPERATION_ID = "op_18b276a8-e1b5-43e7-8e2a-1f863c5f7050"
 OPERATION_PATH = f"/v1/operations/{OPERATION_ID}"
 CREATE_PATH = "/v1/sandboxes"
 ORIGIN = "https://runtime.example.invalid"
@@ -31,7 +31,7 @@ ORIGIN = "https://runtime.example.invalid"
 @dataclass
 class Reply:
     status: int | None
-    body: dict = field(default_factory=dict)
+    body: dict | bytes = field(default_factory=dict)
     headers: dict = field(default_factory=dict)
 
 
@@ -49,11 +49,12 @@ class StubHandler(BaseHTTPRequestHandler):
         if reply.status is None:
             self.close_connection = True
             return
-        content = b"" if reply.status == 204 else json.dumps(reply.body).encode()
+        content = reply.body if isinstance(reply.body, bytes) else json.dumps(reply.body).encode()
+        if reply.status == 204:
+            content = b""
         self.send_response(reply.status)
         self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(content)))
-        for name, value in reply.headers.items():
+        for name, value in {"Content-Length": str(len(content)), **reply.headers}.items():
             self.send_header(name, value)
         self.end_headers()
         self.wfile.write(content)
@@ -276,6 +277,54 @@ class ClientTest(unittest.TestCase):
         self.assertEqual(self.requests(), [("POST", CREATE_PATH), ("POST", CREATE_PATH)])
         self.assertEqual(raised.exception.handle.idempotency_key, self.server.received[0][2]["Idempotency-Key"])
         self.assertIsNone(raised.exception.resource_id)
+
+    def test_interrupted_create_body_is_a_transport_error_with_status(self):
+        self.queue(Reply(201, b'{"id":', {"ETag": '"1"', "Content-Length": "100"}))
+        with self.assertRaises(CreateRecoveryError) as raised:
+            self.client.create_sandbox({"profile_id": "agent"})
+        error = raised.exception
+        self.assertEqual((error.code, error.status, error.transport), ("transport_error", 201, "connection"))
+        self.assertEqual(self.requests(), [("POST", CREATE_PATH)])
+
+        self.queue(Reply(201, {"id": SANDBOX_ID}, {"ETag": '"1"'}))
+        self.assertEqual(self.client.resume_create(error.handle).sandbox["id"], SANDBOX_ID)
+        self.assertEqual(self.server.received[0][2]["Idempotency-Key"], self.server.received[1][2]["Idempotency-Key"])
+
+    def test_complete_malformed_create_json_is_an_unexpected_response(self):
+        self.queue(Reply(201, b'{"id":', {"ETag": '"1"'}))
+        with self.assertRaises(CreateRecoveryError) as raised:
+            self.client.create_sandbox({"profile_id": "agent"})
+        error = raised.exception
+        self.assertEqual((error.code, error.status, error.transport), ("unexpected_response", 201, None))
+        self.assertEqual(self.requests(), [("POST", CREATE_PATH)])
+
+    def test_rate_limited_create_polling_returns_the_handle_and_retry_delay(self):
+        self.queue(pending("0"), Reply(429, {"error": {"code": "rate_limited"}}, {"Retry-After": "17"}))
+        with self.assertRaises(CreateRecoveryError) as raised, patch("paperplanes.client.time.sleep") as sleep:
+            self.client.create_sandbox({"profile_id": "agent"})
+        error = raised.exception
+        self.assertEqual((error.code, error.status, error.retry_after_ms), ("rate_limited", 429, 17_000))
+        self.assertEqual(error.operation_id, OPERATION_ID)
+        self.assertEqual(error.handle.operation_id, OPERATION_ID)
+        self.assertEqual(self.requests(), [("POST", CREATE_PATH), ("GET", OPERATION_PATH)])
+        sleep.assert_not_called()
+
+        self.queue(succeeded(), Reply(201, {"id": SANDBOX_ID}, {"ETag": '"1"'}))
+        self.assertEqual(self.client.resume_create(error.handle).sandbox["id"], SANDBOX_ID)
+        self.assertEqual(self.requests()[-2:], [("GET", OPERATION_PATH), ("POST", CREATE_PATH)])
+
+    def test_sandbox_create_returns_rate_limit_without_retry(self):
+        client = self.new_client(runtime_origins={ORIGIN: None})
+        self.queue(pending("0"), Reply(429, {"error": {"code": "rate_limited"}}, {"Retry-After": "4"}))
+        with patch.dict(os.environ, {}, clear=True), patch("paperplanes.sandbox.PaperplanesClient", return_value=client):
+            with self.assertRaises(CreateRecoveryError) as raised, patch("paperplanes.client.time.sleep") as sleep:
+                Sandbox.create("agent", api_key="pp_live_fixture.key.secret", runtime_origins={ORIGIN: None})
+        error = raised.exception
+        self.assertEqual((error.code, error.operation_id, error.retry_after_ms), ("rate_limited", OPERATION_ID, 4_000))
+        self.assertEqual(error.handle.operation_id, OPERATION_ID)
+        self.assertIsNotNone(error.handle.key)
+        self.assertEqual(self.requests(), [("POST", CREATE_PATH), ("GET", OPERATION_PATH)])
+        sleep.assert_not_called()
 
     def test_create_recovery_retains_confirmed_id_when_replay_fails(self):
         self.queue(pending("0"), succeeded(), error_reply(503, "service_unavailable"))
