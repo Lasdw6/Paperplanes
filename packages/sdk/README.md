@@ -36,7 +36,7 @@ The convenience layer provides `run`, `readFile`, `writeFile`, `extend` (seconds
 `kill`, and `close`. A non-zero guest exit is part of the exec result.
 Use `Sandbox.connect(id, { binding })` with the original runtime binding, or
 `Sandbox.connect(id, { key })` with the original DPoP key and a control key
-with read, connect, and the requested data scopes. Use `getBinding()` to obtain
+with connect and the requested data scopes. Use `getBinding()` to obtain
 the binding. Keep the original private key in protected storage when reconnecting
 from a different process.
 

@@ -171,8 +171,10 @@ export const sandbox = {
     const { binding, key, operations: allowed = operations, signal } = options;
     try {
       if (binding && binding.id !== id) throw new TypeError('The supplied binding belongs to a different sandbox');
-      const origin = binding?.origin ?? (await client.getSandbox(id, { signal })).sandbox.data_origin;
-      if (!pins.includes(canonicalOrigin(origin, 'data'))) {
+      // With an explicit pin, key-only reconnect uses the exchange endpoint and
+      // does not require the account key to also have sandboxes:read.
+      const origin = binding?.origin ?? (pins.length ? undefined : (await client.getSandbox(id, { signal })).sandbox.data_origin);
+      if (origin && !pins.includes(canonicalOrigin(origin, 'data'))) {
         throw new PaperplanesError('unexpected_response', pinInstruction(origin), { plane: 'control' });
       }
       const runtime = binding ? client.openRuntime(binding) : await client.exchangeAccess(id, key!, allowed, { signal });

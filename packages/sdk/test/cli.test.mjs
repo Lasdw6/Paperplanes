@@ -115,7 +115,7 @@ async function apiFixture(t) {
   const control = await listen(t, async (req, res) => {
     assert.match(req.headers['user-agent'], /^paperplanes-sdk\/\d+\.\d+\.\d+$/);
     const url = new URL(req.url, control.url);
-    const [route, id] = url.pathname.split('/').slice(2);
+    const [route, id, subresource] = url.pathname.split('/').slice(2);
     const op = route === 'operations' && operationsById.get(id);
     assert.equal(req.headers.authorization, 'Bearer ' + (req.method === 'DELETE' || op?.deletion ? deleteKey : key));
     if (op) return json(res, 200, { id, state: 'succeeded', resource_id: op.id });
@@ -125,7 +125,15 @@ async function apiFixture(t) {
     }], next_cursor: null });
     assert.equal(route, 'sandboxes');
     if (!id && req.method === 'GET') return json(res, 200, { items: [...resources.values()].map(display), next_cursor: null });
+    if (req.method === 'POST' && subresource === 'access-tokens') {
+      const state = resources.get(id);
+      assert(state);
+      assert.deepEqual(await jsonBody(req), { operations });
+      assert.equal(proof(req, control.url + req.url, usedProofs), state.jkt);
+      return json(res, 200, { ...issue(state), origin: data.url });
+    }
     if (req.method === 'POST') {
+      assert.equal(id, undefined);
       const input = await jsonBody(req);
       const jkt = proof(req, control.url + req.url, usedProofs);
       assert.equal(input.access.key_thumbprint, jkt);
@@ -345,6 +353,9 @@ test('Sandbox convenience create, connect, guest result and explicit delete', { 
   t.after(() => reopened.close());
   const result = await reopened.run('/bin/sh', ['-c', 'printf guest-out; printf guest-err >&2; exit 7']);
   assert.equal(result.exit_code, 7);
+  const exchanged = await Sandbox.connect(original.id, { ...options, key: original.getBinding().key });
+  t.after(() => exchanged.close());
+  assert.equal((await exchanged.run('/bin/sh', ['-c', 'printf guest-out; printf guest-err >&2; exit 7'])).exit_code, 7);
   await reopened.kill();
   assert.equal(target.resources.size, 0);
 });
