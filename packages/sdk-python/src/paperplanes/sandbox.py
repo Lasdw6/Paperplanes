@@ -5,27 +5,39 @@ from collections.abc import Mapping, Sequence
 from datetime import datetime, timedelta, timezone
 
 from ._protocol import DpopKey, PaperplanesError, epoch, matches, unpinned_runtime_error
-from .client import PaperplanesClient, RuntimeBinding, RuntimeSandbox, SandboxVersion
+from .client import DEFAULT_BASE_URL, PaperplanesClient, RuntimeBinding, RuntimeSandbox, SandboxVersion, account_locator
 
 
-_DEFAULT_OPERATIONS = ("exec", "files:read", "files:write")
+_DEFAULT_OPERATIONS = ("exec",)
 _EXEC_IN_CWD = 'if [ -n "$1" ]; then CDPATH= cd "$1" || exit; fi; shift; exec "$@"'
 _EXEC_COMMAND = 'case "$1" in -*) "$@";; *) exec "$@";; esac'
 
 
 def _clients(api_key: str | None, base_url: str | None, runtime_origins: Mapping[str, str | None] | None,
              delete_key: str | None) -> tuple[PaperplanesClient, PaperplanesClient, dict[str, str | None]]:
+    env_base = os.environ.get("PAPERPLANES_BASE_URL", DEFAULT_BASE_URL).removesuffix("/")
+    if base_url is None and env_base != DEFAULT_BASE_URL and (api_key is not None or delete_key is not None):
+        raise ValueError("Supply base_url with explicit credentials when PAPERPLANES_BASE_URL specifies another endpoint")
+    base = base_url.removesuffix("/") if base_url is not None else env_base
+    if api_key is None and base != env_base:
+        raise ValueError("Supply api_key explicitly for this control endpoint")
     key = api_key if api_key is not None else os.environ.get("PAPERPLANES_API_KEY")
     if not key:
         raise ValueError("Set api_key or PAPERPLANES_API_KEY")
+    cleanup_key = delete_key
+    if cleanup_key is None and base == env_base:
+        cleanup_key = os.environ.get("PAPERPLANES_DELETE_KEY")
+    if cleanup_key and cleanup_key != key:
+        account = account_locator(key)
+        if account is None or account_locator(cleanup_key) != account:
+            raise ValueError("The delete key belongs to a different Paperplanes account or its account cannot be verified")
+
     origin = os.environ.get("PAPERPLANES_RUNTIME_ORIGIN")
     pins = dict(runtime_origins) if runtime_origins is not None else {}
     if runtime_origins is None and origin:
         pins[origin] = os.environ.get("PAPERPLANES_RUNTIME_CA_FILE")
-    base = base_url if base_url is not None else os.environ.get("PAPERPLANES_BASE_URL", "https://api.paperplanes.sh/v1")
-    cleanup_key = delete_key if delete_key is not None else os.environ.get("PAPERPLANES_DELETE_KEY")
     client = PaperplanesClient(api_key=key, base_url=base, runtime_origins=pins)
-    cleanup = PaperplanesClient(api_key=cleanup_key, base_url=base) if cleanup_key else client
+    cleanup = PaperplanesClient(api_key=cleanup_key, base_url=base) if cleanup_key and cleanup_key != key else client
     return client, cleanup, pins
 
 

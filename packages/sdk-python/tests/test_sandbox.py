@@ -5,7 +5,9 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from paperplanes import CreatedSandbox, DpopKey, PaperplanesError, RuntimeBinding, Sandbox, SandboxVersion
+from paperplanes import (
+    CreateHandle, CreateRecoveryError, CreatedSandbox, DpopKey, PaperplanesError, RuntimeBinding, Sandbox, SandboxVersion,
+)
 
 
 SANDBOX_ID = "8ae687e8-8c99-4df7-8a50-0ec5a5362dc0"
@@ -24,8 +26,8 @@ class SandboxTest(unittest.TestCase):
 
     def test_create_and_connect_have_different_context_ownership(self):
         with patch("paperplanes.sandbox.PaperplanesClient", side_effect=[self.client, self.cleanup] * 2) as factory:
-            with patch.dict(os.environ, {"PAPERPLANES_API_KEY": "fixture",
-                                         "PAPERPLANES_DELETE_KEY": "delete-fixture",
+            with patch.dict(os.environ, {"PAPERPLANES_API_KEY": "pp_live_fixture.work.secret",
+                                         "PAPERPLANES_DELETE_KEY": "pp_live_fixture.delete.secret",
                                          "PAPERPLANES_RUNTIME_ORIGIN": ORIGIN,
                                          "PAPERPLANES_PROFILE": "agent-small"}, clear=True):
                 with Sandbox.create(timeout_seconds=60) as created:
@@ -36,7 +38,7 @@ class SandboxTest(unittest.TestCase):
                 self.cleanup.delete_sandbox.assert_called_once_with(SANDBOX_ID)
                 self.client.create_sandbox.assert_called_once_with({
                     "profile_id": "agent-small", "timeout_seconds": 60,
-                    "access": {"operations": ["exec", "files:read", "files:write"]},
+                    "access": {"operations": ["exec"]},
                 }, key=None)
                 self.assertEqual(factory.call_args_list[0].kwargs["runtime_origins"], {ORIGIN: None})
                 key = DpopKey.generate()
@@ -51,6 +53,64 @@ class SandboxTest(unittest.TestCase):
         with patch.dict(os.environ, clear=True):
             with self.assertRaisesRegex(ValueError, "original DPoP key"):
                 Sandbox.connect(SANDBOX_ID)
+
+    def test_connect_defaults_to_exec_and_honors_explicit_file_scope(self):
+        with patch.dict(os.environ, {}, clear=True), patch("paperplanes.sandbox.PaperplanesClient",
+                                                           return_value=self.client):
+            key = DpopKey.generate()
+            options = {"api_key": "fixture", "runtime_origins": {ORIGIN: None}, "key": key}
+            Sandbox.connect(SANDBOX_ID, **options)
+            self.client.exchange_access.assert_called_once_with(SANDBOX_ID, key, ["exec"])
+            Sandbox.connect(SANDBOX_ID, operations=["files:read"], **options)
+            self.client.exchange_access.assert_called_with(SANDBOX_ID, key, ["files:read"])
+
+    def test_caller_can_clean_up_when_context_creation_fails(self):
+        handle = CreateHandle("https://api.paperplanes.sh/v1", "pp_live_fixture", 0, "attempt", b"{}",
+                              DpopKey.generate(), "op_fixture", resource_id=SANDBOX_ID)
+        self.client.create_sandbox.side_effect = CreateRecoveryError(handle, PaperplanesError("service_unavailable"))
+        with patch.dict(os.environ, {"PAPERPLANES_API_KEY": "pp_live_fixture.work.secret",
+                                     "PAPERPLANES_DELETE_KEY": "pp_live_fixture.delete.secret"}, clear=True), patch(
+            "paperplanes.sandbox.PaperplanesClient", side_effect=[self.client, self.cleanup],
+        ):
+            with self.assertRaises(CreateRecoveryError) as failure:
+                with Sandbox.create("agent", runtime_origins={ORIGIN: None}):
+                    self.fail("The context body must not run after a failed create")
+        self.cleanup.delete_sandbox.assert_not_called()
+        self.assertEqual(failure.exception.resource_id, SANDBOX_ID)
+        self.assertIs(failure.exception.handle, handle)
+
+    def test_environment_work_key_cannot_follow_an_endpoint_override(self):
+        with patch.dict(os.environ, {"PAPERPLANES_API_KEY": "pp_live_fixture.work.secret",
+                                     "PAPERPLANES_BASE_URL": "https://control.example.invalid/v1"}, clear=True), patch(
+            "paperplanes.sandbox.PaperplanesClient",
+        ) as factory:
+            with self.assertRaisesRegex(ValueError, "api_key"):
+                Sandbox.create("agent", base_url="https://other.example.invalid/v1", runtime_origins={ORIGIN: None})
+            with self.assertRaisesRegex(ValueError, "base_url"):
+                Sandbox.create("agent", api_key="pp_live_example.work.secret", runtime_origins={ORIGIN: None})
+            factory.assert_not_called()
+
+    def test_environment_delete_key_does_not_follow_explicit_endpoint(self):
+        with patch.dict(os.environ, {"PAPERPLANES_DELETE_KEY": "pp_live_fixture.delete.secret"}, clear=True), patch(
+            "paperplanes.sandbox.PaperplanesClient", return_value=self.client,
+        ) as factory:
+            sandbox = Sandbox.create("agent", api_key="pp_live_fixture.work.secret",
+                                     base_url="https://other.example.invalid/v1", runtime_origins={ORIGIN: None})
+            sandbox.kill()
+            factory.assert_called_once_with(api_key="pp_live_fixture.work.secret",
+                                            base_url="https://other.example.invalid/v1", runtime_origins={ORIGIN: None})
+            self.client.delete_sandbox.assert_called_once_with(SANDBOX_ID)
+
+    def test_delete_key_must_belong_to_the_work_account(self):
+        with patch.dict(os.environ, {"PAPERPLANES_API_KEY": "pp_live_fixture.work.secret",
+                                     "PAPERPLANES_DELETE_KEY": "pp_live_other.delete.secret"}, clear=True), patch(
+            "paperplanes.sandbox.PaperplanesClient",
+        ) as factory:
+            with self.assertRaisesRegex(ValueError, "different Paperplanes account"):
+                Sandbox.create("agent", runtime_origins={ORIGIN: None})
+            with self.assertRaisesRegex(ValueError, "different Paperplanes account"):
+                Sandbox.create("agent", delete_key="pp_live_other.delete.secret", runtime_origins={ORIGIN: None})
+            factory.assert_not_called()
 
     def test_create_requires_an_explicit_profile(self):
         with patch.dict(os.environ, {"PAPERPLANES_API_KEY": "fixture", "PAPERPLANES_RUNTIME_ORIGIN": ORIGIN},

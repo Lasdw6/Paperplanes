@@ -1,14 +1,18 @@
 import base64
 import json
+import subprocess
+import sys
 import unittest
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from importlib.metadata import version
 from queue import Queue
 from threading import Thread
 from time import time
 from unittest.mock import Mock, call, patch
 
+import paperplanes
 from paperplanes import CreateRecoveryError, DpopKey, PaperplanesClient, PaperplanesError, RuntimeBinding, RuntimeSandbox
 from paperplanes._protocol import Credential, Response
 
@@ -42,7 +46,7 @@ class StubHandler(BaseHTTPRequestHandler):
         if reply.status is None:
             self.close_connection = True
             return
-        content = json.dumps(reply.body).encode()
+        content = b"" if reply.status == 204 else json.dumps(reply.body).encode()
         self.send_response(reply.status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(content)))
@@ -51,7 +55,7 @@ class StubHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(content)
 
-    do_GET = do_PATCH = do_POST = handle_request
+    do_GET = do_PATCH = do_POST = do_DELETE = handle_request
 
 
 def error_reply(status, code):
@@ -94,8 +98,8 @@ class ClientTest(unittest.TestCase):
         self.server = server
         self.client = self.new_client()
 
-    def new_client(self, **settings):
-        return PaperplanesClient(api_key="pp_live_fixture.key.secret", allow_insecure_loopback=True,
+    def new_client(self, *, api_key="pp_live_fixture.key.secret", **settings):
+        return PaperplanesClient(api_key=api_key, allow_insecure_loopback=True,
                                  base_url=f"http://127.0.0.1:{self.server.server_port}/v1", **settings)
 
     def queue(self, *replies):
@@ -232,6 +236,47 @@ class ClientTest(unittest.TestCase):
         self.assertEqual(raised.exception.transport, "connection")
         self.assertEqual(self.requests(), [("POST", CREATE_PATH), ("POST", CREATE_PATH)])
         self.assertEqual(raised.exception.handle.idempotency_key, self.server.received[0][2]["Idempotency-Key"])
+        self.assertIsNone(raised.exception.resource_id)
+
+    def test_create_recovery_retains_confirmed_id_when_replay_fails(self):
+        self.queue(pending("0"), succeeded(), error_reply(503, "service_unavailable"))
+        client = self.new_client(runtime_origins={ORIGIN: None})
+        with self.assertRaises(CreateRecoveryError) as raised:
+            client.create_sandbox({"profile_id": "agent", "access": {"operations": ["exec"]}},
+                                  idempotency_key="fixture-recovery-key")
+        failure = raised.exception
+        self.assertEqual(failure.resource_id, SANDBOX_ID)
+        self.assertEqual(failure.handle.resource_id, SANDBOX_ID)
+        self.assertEqual(failure.handle.operation_id, OPERATION_ID)
+        self.assertIsNotNone(failure.handle.key)
+        self.assertEqual(self.requests(), [("POST", CREATE_PATH), ("GET", OPERATION_PATH), ("POST", CREATE_PATH)])
+
+        self.queue(error_reply(503, "service_unavailable"))
+        with self.assertRaises(CreateRecoveryError) as resumed:
+            client.resume_create(failure.handle)
+        self.assertEqual(resumed.exception.resource_id, SANDBOX_ID)
+        self.assertIs(resumed.exception.handle.key, failure.handle.key)
+
+        self.queue(succeeded(), Reply(201, {"id": "00000000-0000-0000-0000-000000000001"}, {"ETag": '"1"'}))
+        with self.assertRaises(CreateRecoveryError) as wrong_resource:
+            client.resume_create(failure.handle)
+        self.assertEqual(wrong_resource.exception.code, "unexpected_response")
+        self.assertEqual(wrong_resource.exception.resource_id, SANDBOX_ID)
+
+        self.queue(Reply(204))
+        delete_key = "pp_live_fixture.delete.secret"
+        self.new_client(api_key=delete_key).delete_sandbox(failure.resource_id)
+        self.assertEqual(self.requests()[-1], ("DELETE", SANDBOX_PATH))
+        self.assertEqual(self.server.received[-1][2]["Authorization"], f"Bearer {delete_key}")
+
+    def test_create_recovery_exposes_confirmed_id_when_runtime_credential_is_invalid(self):
+        self.queue(Reply(201, {"id": SANDBOX_ID, "data_origin": ORIGIN}, {"ETag": '"1"'}))
+        client = self.new_client(runtime_origins={ORIGIN: None})
+        with self.assertRaises(CreateRecoveryError) as raised:
+            client.create_sandbox({"profile_id": "agent", "access": {"operations": ["exec"]}})
+        self.assertEqual(raised.exception.code, "unexpected_response")
+        self.assertEqual(raised.exception.resource_id, SANDBOX_ID)
+        self.assertIsNotNone(raised.exception.handle.key)
 
     def test_pending_create_replay_polls_first_and_keeps_original_signer(self):
         self.queue(pending("0"), error_reply(503, "service_unavailable"))
@@ -295,3 +340,29 @@ class ClientTest(unittest.TestCase):
             self.assertEqual(sleep.call_count, 2)
         self.assertEqual(transport.request.call_count, 4)
         self.assertEqual(len({jwt_payload(item.args[3]["DPoP"])["jti"] for item in transport.request.call_args_list}), 4)
+
+    def test_lease_expiry_preserves_the_original_runtime_binding(self):
+        key = DpopKey.generate()
+        binding = RuntimeBinding(SANDBOX_ID, ORIGIN, "stub-grant", key)
+        transport = Mock()
+        transport.request.return_value = Response(410, {}, b'{"code":"lease_expired"}', False)
+        runtime = RuntimeSandbox(binding, transport)
+        with self.assertRaises(PaperplanesError) as raised:
+            runtime.exec(["true"])
+        self.assertEqual(raised.exception.code, "lease_expired")
+        self.assertIs(runtime.binding, binding)
+        self.assertIs(runtime.binding.key, key)
+
+    def test_reported_version_matches_package_metadata(self):
+        self.assertEqual(paperplanes.__version__, version("paperplanes-sdk"))
+
+    def test_import_works_when_package_metadata_is_unavailable(self):
+        result = subprocess.run([sys.executable, "-B", "-c", """
+from importlib import metadata
+from unittest.mock import patch
+
+with patch.object(metadata, "version", side_effect=metadata.PackageNotFoundError("paperplanes-sdk")):
+    import paperplanes
+assert paperplanes.__version__ == "0+unknown"
+"""], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)

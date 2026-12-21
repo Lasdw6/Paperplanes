@@ -14,6 +14,13 @@ from ._protocol import (
 
 _IDEMPOTENCY_KEY = r"[!-~]{1,128}"
 _MAX_RETRY_DELAY_SECONDS = 2_147_483_647 / 1000
+DEFAULT_BASE_URL = "https://api.paperplanes.sh/v1"
+
+
+def account_locator(api_key: str) -> str | None:
+    if matches(r"pp_live_[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+", api_key):
+        return api_key.split(".", 1)[0]
+    return None
 
 
 @dataclass(frozen=True, repr=False)
@@ -33,6 +40,7 @@ class CreateHandle:
     body: bytes
     key: DpopKey | None
     operation_id: str | None = None
+    resource_id: str | None = None
 
 
 class CreateRecoveryError(PaperplanesError):
@@ -40,6 +48,11 @@ class CreateRecoveryError(PaperplanesError):
         self.handle = handle
         super().__init__(error.code, status=error.status, transport=error.transport,
                          runtime_origin=error.runtime_origin)
+
+    @property
+    def resource_id(self) -> str | None:
+        """The sandbox ID once a create response or operation confirms it."""
+        return self.handle.resource_id
 
 
 @dataclass(frozen=True)
@@ -94,13 +107,13 @@ def _wait(response: Response, deadline: float) -> None:
 
 
 class PaperplanesClient:
-    def __init__(self, *, api_key: str, base_url: str = "https://api.paperplanes.sh/v1",
+    def __init__(self, *, api_key: str, base_url: str = DEFAULT_BASE_URL,
                  runtime_origins: dict[str, str | None] | None = None, ca_file: str | None = None,
                  timeout_seconds: float = 300, allow_insecure_loopback: bool = False):
         if not matches(r"[!-~]+", api_key):
             raise ValueError("An account API key is required")
         self._api_key = api_key
-        self._account = api_key.split(".")[0] if matches(r"pp_live_[\w-]+\.[\w-]+\.[\w-]+", api_key) else None
+        self._account = account_locator(api_key)
         self._base_url = base_url.removesuffix("/")
         if not self._base_url.endswith("/v1"):
             raise ValueError("The control base URL must end in /v1")
@@ -203,10 +216,20 @@ class PaperplanesClient:
             raise ValueError("Create recovery requires the original key and a pinned runtime origin")
         expires = handle.prepared_at + 86400
         now = time.time()
-        if not handle.prepared_at <= now < expires:
-            raise PaperplanesError("create_replay_expired")
         deadline = time.monotonic() + min(self._timeout, expires - now)
-        recovery = handle
+        recovery = handle if matches(SANDBOX_ID, handle.resource_id) else replace(handle, resource_id=None)
+
+        def remember(**fields):
+            nonlocal recovery
+            recovery = replace(recovery, **fields)
+            if handle.idempotency_key in self._attempts:
+                self._attempts[handle.idempotency_key] = recovery
+
+        def confirm(resource_id: str, *, status: int | None = None):
+            if recovery.resource_id is not None and recovery.resource_id != resource_id:
+                raise PaperplanesError("unexpected_response", status=status)
+            if recovery.resource_id != resource_id:
+                remember(resource_id=resource_id)
 
         def post():
             if time.time() >= expires:
@@ -223,22 +246,22 @@ class PaperplanesClient:
                 return post()
 
         try:
-            target = self._poll(handle.operation_id, deadline) if handle.operation_id else None
+            if not handle.prepared_at <= now < expires:
+                raise PaperplanesError("create_replay_expired")
+            if handle.operation_id:
+                confirm(self._poll(handle.operation_id, deadline))
             response = send()
             if response.status == 202:
                 operation_id = _pending(response)
                 if handle.operation_id and handle.operation_id != operation_id:
                     raise PaperplanesError("unexpected_response", status=202)
-                recovery = replace(handle, operation_id=operation_id)
-                if handle.idempotency_key in self._attempts:
-                    self._attempts[handle.idempotency_key] = recovery
-                target = self._poll(operation_id, deadline, response)
+                remember(operation_id=operation_id)
+                confirm(self._poll(operation_id, deadline, response))
                 response = send()
             result = _version(response, 201)
             sandbox = result.sandbox
             data = sandbox.pop("data", None)
-            if target and target != sandbox["id"]:
-                raise PaperplanesError("unexpected_response", status=201)
+            confirm(sandbox["id"], status=201)
             runtime = None
             if handle.key:
                 if not isinstance(data, dict) or data.get("origin") != sandbox.get("data_origin"):
@@ -246,10 +269,8 @@ class PaperplanesClient:
                 runtime = self._connect(sandbox["id"], data, handle.key)
             return CreatedSandbox(sandbox, result.etag, runtime)
         except PaperplanesError as error:
-            if error.code == "capacity_exhausted":
-                recovery = replace(recovery, operation_id=None)
-                if handle.idempotency_key in self._attempts:
-                    self._attempts[handle.idempotency_key] = recovery
+            if error.code == "capacity_exhausted" and recovery.resource_id is None:
+                remember(operation_id=None)
             raise CreateRecoveryError(recovery, error) from None
 
     def get_sandbox(self, sandbox_id: str) -> SandboxVersion:

@@ -15,6 +15,10 @@ Set `PAPERPLANES_API_KEY`, set `PAPERPLANES_PROFILE` to an installed profile, an
 pin the HTTPS runtime origin verified from enrollment with
 `PAPERPLANES_RUNTIME_ORIGIN`. Use a key with create, read, update and data
 access scopes. Set `PAPERPLANES_DELETE_KEY` if cleanup requires a separate key.
+Use work and delete keys from the same account. Environment keys apply to
+the control endpoint selected by `PAPERPLANES_BASE_URL` or the default hosted
+endpoint. To use a different endpoint, pass its `base_url`, `api_key`, and an
+optional `delete_key` explicitly.
 
 ```python
 from paperplanes import Sandbox
@@ -32,6 +36,9 @@ bundle or pass a mapping of enrolled origins to CA paths in `runtime_origins`.
 `run` accepts `cwd`, `env`, and `timeout_ms`. Guest failures return an
 `exit_code` alongside `stdout` and `stderr`. Use `read_file` and `write_file`
 with bytes, and `extend(seconds)` to add time to the current lease.
+Creation and key-based reconnect request only `exec` by default. Pass
+`operations=["exec", "files:read", "files:write"]` if you also need both file
+operations. A saved binding retains its existing grant.
 
 Use `sandbox.get_binding()` to obtain the runtime binding.
 `Sandbox.connect(sandbox_id, binding=binding)` resumes it against the pinned
@@ -102,6 +109,13 @@ new logical create. `PaperplanesError.code` and `.status` provide bounded
 diagnostics. On `revision_mismatch`, read the current lease and strong ETag
 before deciding whether to retry the change.
 
+If a create response or lifecycle operation confirms the sandbox ID before
+recovery fails, `CreateRecoveryError.resource_id` contains that ID. Catch the
+error around the entire `with Sandbox.create(...)` statement. If you want to
+discard the confirmed sandbox, pass the ID to `PaperplanesClient.delete_sandbox`
+with a delete-scoped key for the same account and control endpoint. Keep the
+handle if you intend to resume the create.
+
 The SDK retries a create POST once after a connection failure, reusing its
 idempotency key, body and signer. Operation polling honors numeric `Retry-After`
 seconds with the TypeScript SDK's 2,147,483,647 ms timer cap. A missing or
@@ -127,3 +141,5 @@ to the configured deadline. Unknown server error codes use the bounded
 See the [migration guide](https://github.com/Lasdw6/Paperplanes/blob/main/docs/migration.md)
 and [migration fixture contract](https://github.com/Lasdw6/Paperplanes/blob/main/contracts/sdk-migration/v1/README.md).
 The SDK follows the shared [service API compatibility policy](https://github.com/Lasdw6/Paperplanes/blob/main/packages/sdk/COMPATIBILITY.md#service-versions).
+`paperplanes.__version__` reports the installed distribution version, or
+`0+unknown` when the distribution metadata is unavailable.

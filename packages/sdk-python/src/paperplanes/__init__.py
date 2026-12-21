@@ -1,10 +1,17 @@
+from importlib import metadata as _metadata
+
 from ._protocol import DpopKey, PaperplanesError
 from .client import (
     CreateHandle, CreateRecoveryError, CreatedSandbox, PaperplanesClient, RuntimeBinding, RuntimeSandbox, SandboxVersion,
 )
 from .sandbox import Sandbox
 
+try:
+    __version__ = _metadata.version("paperplanes-sdk")
+except (_metadata.PackageNotFoundError, OSError):
+    __version__ = "0+unknown"
+
 __all__ = [
     "CreateHandle", "CreateRecoveryError", "CreatedSandbox", "DpopKey", "PaperplanesClient", "PaperplanesError",
-    "RuntimeBinding", "RuntimeSandbox", "Sandbox", "SandboxVersion",
+    "RuntimeBinding", "RuntimeSandbox", "Sandbox", "SandboxVersion", "__version__",
 ]
