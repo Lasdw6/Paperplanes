@@ -5,7 +5,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from paperplanes import CreatedSandbox, DpopKey, RuntimeBinding, Sandbox, SandboxVersion
+from paperplanes import CreatedSandbox, DpopKey, PaperplanesError, RuntimeBinding, Sandbox, SandboxVersion
 
 
 SANDBOX_ID = "8ae687e8-8c99-4df7-8a50-0ec5a5362dc0"
@@ -20,6 +20,7 @@ class SandboxTest(unittest.TestCase):
         self.runtime.binding = RuntimeBinding(SANDBOX_ID, ORIGIN, "fixture-grant", Mock())
         self.client.create_sandbox.return_value = CreatedSandbox({"id": SANDBOX_ID}, '"1"', self.runtime)
         self.client.exchange_access.return_value = self.runtime
+        self.client.open_runtime.return_value = self.runtime
 
     def test_create_and_connect_have_different_context_ownership(self):
         with patch("paperplanes.sandbox.PaperplanesClient", side_effect=[self.client, self.cleanup] * 2) as factory:
@@ -29,6 +30,8 @@ class SandboxTest(unittest.TestCase):
                                          "PAPERPLANES_PROFILE": "agent-small"}, clear=True):
                 with Sandbox.create(timeout_seconds=60) as created:
                     self.assertEqual(created.id, SANDBOX_ID)
+                    created.close()
+                    self.cleanup.delete_sandbox.assert_not_called()
                 created.close()
                 self.cleanup.delete_sandbox.assert_called_once_with(SANDBOX_ID)
                 self.client.create_sandbox.assert_called_once_with({
@@ -48,6 +51,54 @@ class SandboxTest(unittest.TestCase):
         with patch.dict(os.environ, clear=True):
             with self.assertRaisesRegex(ValueError, "original DPoP key"):
                 Sandbox.connect(SANDBOX_ID)
+
+    def test_create_requires_an_explicit_profile(self):
+        with patch.dict(os.environ, {"PAPERPLANES_API_KEY": "fixture", "PAPERPLANES_RUNTIME_ORIGIN": ORIGIN},
+                        clear=True), patch("paperplanes.sandbox.PaperplanesClient") as factory:
+            with self.assertRaisesRegex(ValueError, "PAPERPLANES_PROFILE"):
+                Sandbox.create()
+            factory.assert_not_called()
+
+    def test_connect_reopens_saved_binding_without_control_requests(self):
+        binding = self.runtime.binding
+        with patch.dict(os.environ, {"PAPERPLANES_RUNTIME_ORIGIN": "https://ignored.example.invalid"},
+                        clear=True), patch("paperplanes.sandbox.PaperplanesClient", return_value=self.client) as factory:
+            with Sandbox.connect(SANDBOX_ID, binding=binding, api_key="fixture",
+                                 runtime_origins={ORIGIN: "private-ca.pem"}) as connected:
+                self.assertIs(connected.get_binding(), binding)
+            self.assertEqual(factory.call_args.kwargs["runtime_origins"], {ORIGIN: "private-ca.pem"})
+            self.client.open_runtime.assert_called_once_with(binding)
+            self.client.exchange_access.assert_not_called()
+            self.client.get_sandbox.assert_not_called()
+            self.client.delete_sandbox.assert_not_called()
+            with self.assertRaisesRegex(ValueError, "different sandbox"):
+                Sandbox.connect("some-other-sandbox", binding=binding)
+            with self.assertRaisesRegex(ValueError, "exactly one"):
+                Sandbox.connect(SANDBOX_ID, binding=binding, key=DpopKey.generate())
+
+    def test_connect_names_the_unpinned_origin_without_exchanging_access(self):
+        self.client.get_sandbox.return_value = SandboxVersion({"data_origin": ORIGIN}, '"1"')
+        with patch.dict(os.environ, {}, clear=True), patch("paperplanes.sandbox.PaperplanesClient",
+                                                           return_value=self.client):
+            for options in ({"key": DpopKey.generate()}, {"binding": self.runtime.binding}):
+                with self.subTest(options=tuple(options)), self.assertRaises(PaperplanesError) as raised:
+                    Sandbox.connect(SANDBOX_ID, api_key="fixture", **options)
+                self.assertEqual(raised.exception.runtime_origin, ORIGIN)
+                self.assertIn(ORIGIN, str(raised.exception))
+                self.assertIn("PAPERPLANES_RUNTIME_ORIGIN", str(raised.exception))
+            self.client.get_sandbox.assert_called_once_with(SANDBOX_ID)
+            self.client.exchange_access.assert_not_called()
+            self.client.open_runtime.assert_not_called()
+
+    def test_close_disables_guest_calls_without_deleting(self):
+        sandbox = Sandbox(self.client, self.cleanup, self.runtime, owned=True)
+        sandbox.close()
+        with self.assertRaisesRegex(ValueError, "closed"):
+            sandbox.run("true")
+        self.runtime.exec.assert_not_called()
+        self.cleanup.delete_sandbox.assert_not_called()
+        sandbox.kill()
+        self.cleanup.delete_sandbox.assert_called_once_with(SANDBOX_ID)
 
     def test_run_and_file_helpers_delegate_to_runtime(self):
         sandbox = Sandbox(self.client, self.cleanup, self.runtime, owned=False)

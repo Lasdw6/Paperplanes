@@ -39,7 +39,8 @@ class PaperplanesError(Exception):
         self.runtime_origin = runtime_origin
         message = f"Paperplanes request failed ({code})"
         if runtime_origin is not None:
-            message += f". Pin runtime origin {runtime_origin} with runtime_origins or PAPERPLANES_RUNTIME_ORIGIN"
+            message += (f". Runtime origin {runtime_origin} needs a customer-verified pin. "
+                        "Set runtime_origins or PAPERPLANES_RUNTIME_ORIGIN to the enrolled HTTPS origin")
         super().__init__(message)
 
 
@@ -173,6 +174,17 @@ def checked_origin(origin: str, *, insecure_loopback: bool = False) -> str:
     if parsed.scheme != "https" and not (insecure_loopback and parsed.hostname in {"127.0.0.1", "::1", "localhost"}):
         raise ValueError("HTTPS is required")
     return origin
+
+
+def unpinned_runtime_error(origin: object) -> PaperplanesError:
+    if isinstance(origin, str):
+        try:
+            checked_origin(origin)
+        except ValueError:
+            pass
+        else:
+            return PaperplanesError("unexpected_response", runtime_origin=origin)
+    return PaperplanesError("unexpected_response")
 
 
 class Transport:

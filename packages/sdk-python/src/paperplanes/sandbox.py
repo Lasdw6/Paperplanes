@@ -3,47 +3,30 @@
 import os
 from collections.abc import Mapping, Sequence
 from datetime import datetime, timedelta, timezone
-from pathlib import Path
 
-from ._protocol import DpopKey, PaperplanesError, epoch, matches
+from ._protocol import DpopKey, PaperplanesError, epoch, matches, unpinned_runtime_error
 from .client import PaperplanesClient, RuntimeBinding, RuntimeSandbox, SandboxVersion
 
 
-_EXEC_WITH_CONTEXT = """
-if [ -n "$1" ]; then
-    CDPATH= cd -- "$1" || exit
-fi
-shift
-while [ "$1" != "--" ]; do
-    export "$1" || exit
-    shift
-done
-shift
-exec "$@"
-"""
+_DEFAULT_OPERATIONS = ("exec", "files:read", "files:write")
+_EXEC_IN_CWD = 'if [ -n "$1" ]; then CDPATH= cd "$1" || exit; fi; shift; exec "$@"'
+_EXEC_COMMAND = 'case "$1" in -*) "$@";; *) exec "$@";; esac'
 
 
-def _clients(api_key: str | None, base_url: str | None, runtime_origin: str | None,
-             runtime_ca_file: str | None, delete_key: str | None) -> tuple[PaperplanesClient, PaperplanesClient]:
+def _clients(api_key: str | None, base_url: str | None, runtime_origins: Mapping[str, str | None] | None,
+             delete_key: str | None) -> tuple[PaperplanesClient, PaperplanesClient, dict[str, str | None]]:
     key = api_key if api_key is not None else os.environ.get("PAPERPLANES_API_KEY")
     if not key:
         raise ValueError("Set api_key or PAPERPLANES_API_KEY")
-    origin = runtime_origin if runtime_origin is not None else os.environ.get("PAPERPLANES_RUNTIME_ORIGIN")
-    if not origin:
-        raise ValueError("Pin the runtime HTTPS origin with runtime_origin or PAPERPLANES_RUNTIME_ORIGIN")
+    origin = os.environ.get("PAPERPLANES_RUNTIME_ORIGIN")
+    pins = dict(runtime_origins) if runtime_origins is not None else {}
+    if runtime_origins is None and origin:
+        pins[origin] = os.environ.get("PAPERPLANES_RUNTIME_CA_FILE")
     base = base_url if base_url is not None else os.environ.get("PAPERPLANES_BASE_URL", "https://api.paperplanes.sh/v1")
-    ca = runtime_ca_file if runtime_ca_file is not None else os.environ.get("PAPERPLANES_RUNTIME_CA_FILE")
     cleanup_key = delete_key if delete_key is not None else os.environ.get("PAPERPLANES_DELETE_KEY")
-    client = PaperplanesClient(api_key=key, base_url=base, runtime_origins={origin: ca})
+    client = PaperplanesClient(api_key=key, base_url=base, runtime_origins=pins)
     cleanup = PaperplanesClient(api_key=cleanup_key, base_url=base) if cleanup_key else client
-    return client, cleanup
-
-
-def _configured_key(key: DpopKey | None) -> DpopKey | None:
-    if key is not None:
-        return key
-    key_file = os.environ.get("PAPERPLANES_DPOP_KEY_FILE")
-    return DpopKey.from_pkcs8(Path(key_file).read_bytes()) if key_file else None
+    return client, cleanup, pins
 
 
 class Sandbox:
@@ -56,48 +39,66 @@ class Sandbox:
         self._runtime = runtime
         self._owned = owned
         self._deleted = False
+        self._closed = False
 
     @property
     def id(self) -> str:
         return self._runtime.binding.sandbox_id
 
-    @property
-    def binding(self) -> RuntimeBinding:
+    def get_binding(self) -> RuntimeBinding:
         """Return the runtime binding, including the key needed for reconnection."""
         return self._runtime.binding
 
     @classmethod
     def create(cls, profile_id: str | None = None, *, timeout_seconds: int | None = None,
-               api_key: str | None = None, base_url: str | None = None, runtime_origin: str | None = None,
-               runtime_ca_file: str | None = None, delete_key: str | None = None,
-               operations: Sequence[str] = ("exec", "files:read", "files:write"),
+               api_key: str | None = None, base_url: str | None = None,
+               runtime_origins: Mapping[str, str | None] | None = None, delete_key: str | None = None,
+               operations: Sequence[str] = _DEFAULT_OPERATIONS,
                key: DpopKey | None = None) -> "Sandbox":
-        """Create a sandbox that is deleted when its context is closed."""
-        client, cleanup = _clients(api_key, base_url, runtime_origin, runtime_ca_file, delete_key)
-        profile = profile_id if profile_id is not None else os.environ.get("PAPERPLANES_PROFILE", "agent")
+        """Create a sandbox that is deleted on context-manager exit."""
+        profile = profile_id if profile_id is not None else os.environ.get("PAPERPLANES_PROFILE")
+        if not profile:
+            raise ValueError("Set profile_id or PAPERPLANES_PROFILE to an installed profile")
+        client, cleanup, pins = _clients(api_key, base_url, runtime_origins, delete_key)
+        if not pins:
+            raise ValueError("Set runtime_origins or PAPERPLANES_RUNTIME_ORIGIN to your enrolled HTTPS origin")
         request: dict = {"profile_id": profile, "access": {"operations": list(operations)}}
         if timeout_seconds is not None:
             request["timeout_seconds"] = timeout_seconds
-        created = client.create_sandbox(request, key=_configured_key(key))
+        created = client.create_sandbox(request, key=key)
         assert created.runtime is not None  # create_sandbox requires a credential when access was requested.
         return cls(client, cleanup, created.runtime, owned=True)
 
     @classmethod
     def connect(cls, sandbox_id: str, *, api_key: str | None = None, base_url: str | None = None,
-                runtime_origin: str | None = None, runtime_ca_file: str | None = None, delete_key: str | None = None,
-                operations: Sequence[str] = ("exec", "files:read", "files:write"),
-                key: DpopKey | None = None) -> "Sandbox":
+                runtime_origins: Mapping[str, str | None] | None = None, delete_key: str | None = None,
+                operations: Sequence[str] = _DEFAULT_OPERATIONS, key: DpopKey | None = None,
+                binding: RuntimeBinding | None = None) -> "Sandbox":
         """Connect to an existing sandbox without taking ownership of it."""
-        key = _configured_key(key)
-        if key is None:
-            raise ValueError("Supply the original DPoP key with key or PAPERPLANES_DPOP_KEY_FILE")
-        client, cleanup = _clients(api_key, base_url, runtime_origin, runtime_ca_file, delete_key)
-        runtime = client.exchange_access(sandbox_id, key, list(operations))
+        if (key is None) == (binding is None):
+            raise ValueError("Supply exactly one of the original DPoP key or saved runtime binding")
+        if binding is not None and binding.sandbox_id != sandbox_id:
+            raise ValueError("The supplied binding belongs to a different sandbox")
+        client, cleanup, pins = _clients(api_key, base_url, runtime_origins, delete_key)
+        if binding is not None:
+            if not isinstance(binding.origin, str) or binding.origin not in pins:
+                raise unpinned_runtime_error(binding.origin)
+            runtime = client.open_runtime(binding)
+        else:
+            assert key is not None
+            if not pins:
+                # Discover the origin only for diagnostics. Never use it as a pin.
+                sandbox = client.get_sandbox(sandbox_id).sandbox
+                raise unpinned_runtime_error(sandbox.get("data_origin"))
+            runtime = client.exchange_access(sandbox_id, key, list(operations))
         return cls(client, cleanup, runtime, owned=False)
 
     def run(self, cmd: str, args: Sequence[str] = (), *, cwd: str | None = None,
             env: Mapping[str, str] | None = None, timeout_ms: int = 30_000) -> dict:
         """Run a guest command and return stdout, stderr, and its exit code."""
+        self._ensure_open()
+        if not isinstance(cmd, str) or not cmd:
+            raise ValueError("A guest command is required")
         if isinstance(args, str):
             raise ValueError("Pass command arguments as a sequence of strings")
         argv = [cmd, *args]
@@ -109,17 +110,24 @@ class Sandbox:
                 raise ValueError("env must map shell variable names to strings without NUL bytes")
             assignments.append(f"{name}={value}")
         if cwd is not None or assignments:
-            argv = ["/bin/sh", "-c", _EXEC_WITH_CONTEXT, "paperplanes", cwd or "", *assignments, "--", *argv]
+            directory = cwd if cwd is None or cwd.startswith("/") else "./" + cwd
+            command = ["/bin/sh", "-c", _EXEC_COMMAND, "paperplanes", *argv]
+            if assignments:
+                command = ["env", *assignments, *command]
+            argv = ["/bin/sh", "-c", _EXEC_IN_CWD, "paperplanes", directory or "", *command]
         return self._runtime.exec(argv, timeout_ms=timeout_ms)
 
     def read_file(self, path: str) -> bytes:
+        self._ensure_open()
         return self._runtime.download_file(path)
 
     def write_file(self, path: str, contents: bytes) -> None:
+        self._ensure_open()
         self._runtime.upload_file(path, contents)
 
     def extend(self, seconds: int) -> SandboxVersion:
         """Add seconds to the current lease using its latest strong ETag."""
+        self._ensure_open()
         if type(seconds) is not int or seconds <= 0:
             raise ValueError("Supply a positive number of seconds")
         current = self._client.get_sandbox(self.id)
@@ -138,12 +146,20 @@ class Sandbox:
             self._deleted = True
 
     def close(self) -> None:
-        """Delete the sandbox if this instance created it."""
-        if self._owned:
-            self.kill()
+        """Close this local handle without deleting the sandbox."""
+        self._closed = True
+
+    def _ensure_open(self) -> None:
+        if self._closed:
+            raise ValueError("The sandbox handle is closed")
 
     def __enter__(self) -> "Sandbox":
+        self._ensure_open()
         return self
 
     def __exit__(self, exc_type, exc_value, traceback) -> None:
-        self.close()
+        try:
+            if self._owned:
+                self.kill()
+        finally:
+            self.close()

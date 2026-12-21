@@ -8,7 +8,7 @@ from uuid import uuid4
 
 from ._protocol import (
     ETAG, IDENTIFIER, SANDBOX_ID, Credential, DpopKey, PaperplanesError, Response, Transport,
-    checked_origin, epoch, json_bytes, matches, server_error, with_nonce,
+    checked_origin, epoch, json_bytes, matches, server_error, unpinned_runtime_error, with_nonce,
 )
 
 
@@ -318,14 +318,8 @@ class PaperplanesClient:
     def _connect(self, sandbox_id: str, data: dict, key: DpopKey,
                  *, prior: RuntimeBinding | None = None) -> "RuntimeSandbox":
         origin = data.get("origin")
-        if not isinstance(origin, str):
-            raise PaperplanesError("unexpected_response")
-        if origin not in self._data:
-            try:
-                checked_origin(origin)
-            except ValueError:
-                raise PaperplanesError("unexpected_response") from None
-            raise PaperplanesError("unexpected_response", runtime_origin=origin)
+        if not isinstance(origin, str) or origin not in self._data:
+            raise unpinned_runtime_error(origin)
         token = Credential.parse(data, sandbox_id, key)
         if prior and (prior.origin != origin or prior.grant_id != token.grant_id
                       or prior.key.thumbprint != key.thumbprint):
