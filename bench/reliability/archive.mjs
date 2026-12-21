@@ -90,6 +90,7 @@ const checkNames = new Set([...Object.keys(scenarios).flatMap((name) => required
   ...requiredFaultChecks('restart-node', true),
   'pre-fault sandbox cohort complete',
   'fault execution and observation', 'recovery probe execution', 'adapter observed the fault window',
+  'VMM cohort available', 'VMM victim available',
   'injector restoration reported', 'post-hook writable state mount', 'post-hook SQLite quick_check', 'post-hook API health']);
 const reasons = new Set(['no eligible probes', 'capacity rejected every eligible probe', 'fewer than three consecutive successful probes',
   'no configured admission slot beyond the workload target', 'replacement generation unobserved', 'host lost',
@@ -272,6 +273,8 @@ const checkSchemas = {
   'service process replaced': generation, 'three fresh create and exec round trips': recovery,
   'no fault resource leaks': auditCheck, 'launch disk credit balance': creditCheck, 'SQLite quick_check': quickCheck,
   'surviving sentinels preserved': array(id), 'selected VMM gone': id, 'no unexpected non-victim deaths': array(id),
+  'VMM cohort available': oneOf(new Set(['VMM loss requires a seeded victim and a separate agent or parked sentinel'])),
+  'VMM victim available': id,
   'same writable state filesystem recovered': schema({ before: mountState, after: mountState }),
   'post-hook writable state mount': mountState,
   'post-hook SQLite quick_check': quickCheck, 'post-hook API health': finite,

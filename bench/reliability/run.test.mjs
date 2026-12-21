@@ -919,7 +919,10 @@ test('kill-vmm cohort selection', { ...fixtureOptions, concurrency: 3, timeout: 
       const [fault] = report.faults;
       assert.equal(fault.status, 'fail');
       assert.equal(cohortInventories, 0);
-      assert.equal(fault.checks.find(({ name }) => name === 'VMM cohort available')?.passed, false);
+      assert.deepEqual(fault.checks.find(({ name }) => name === 'VMM cohort available'), {
+        name: 'VMM cohort available', passed: false,
+        evidence: 'VMM loss requires a seeded victim and a separate agent or parked sentinel',
+      });
       assert.ok(!events.some(({ operation, outcome }) => operation === 'fault' && outcome === 'inject'));
     }),
   ]);
