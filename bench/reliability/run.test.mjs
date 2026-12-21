@@ -151,7 +151,7 @@ test('fixture selects a dispatched CI victim and only waits for removed IDs', ()
 async function runFaultScenario(t, name, admissionLimit,
   { probeInterruption, retirement, replayRetiredProbe, lockedConfirmation, restartHook,
     seconds = 1800, faultAt = 15, postRecoveryLoss, preexistingPid, collateralDeath, failPause, reattachNode,
-    naturalFinish = false, cloneFailure = false, parkedVmmVictim = false, vmmCohort } = {}) {
+    naturalFinish = false, cloneFailure = false, parkedVmmVictim = false, vmmCohort, vmmInventory } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'paperplanes-probes-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const out = join(dir, 'soak');
@@ -329,7 +329,7 @@ else if (action === 'fault') {
     control_plane_disconnected: true, control_plane_reconnected: true };
   fs.writeFileSync(windowFile + '.tmp', JSON.stringify(evidence));
   fs.renameSync(windowFile + '.tmp', windowFile);
-  if (name === 'kill-vmm') {
+  if (name === 'kill-vmm' && !${vmmInventory === 'stop' || vmmInventory === 'deadline'}) {
     const witness = '"mock_victim":' + JSON.stringify(evidence.victim);
     const wait = setInterval(() => {
       if (fs.existsSync(hostFile) && fs.readFileSync(hostFile, 'utf8').includes(witness)) {
@@ -370,6 +370,7 @@ else if (action === 'fault') {
   const ciIds = [];
   let inventoryAt;
   let inventoryReturnedAt;
+  let inventoryAborted = false;
   let cohortInventories = 0;
   const soakStart = () => readRows(eventsFile).find((event) => event.operation === 'soak' && event.outcome === 'start');
   // The inventory request releases the seed failure and stays pending through host retirement.
@@ -414,6 +415,10 @@ else if (action === 'fault') {
           return reply(500, { error: { code: 'runtime_error' } });
         }
       }
+      if (vmmInventory === 'slow' && live.get(id)?.labels['bench.reliability.role'] === 'ci' &&
+          inventoryAt !== undefined && Date.now() - inventoryAt < 5_500) {
+        return reply(500, { error: { code: 'runtime_error' } });
+      }
       if (id === workloadId && retirement === 'during-audit') {
         writeFileSync(deleteStartedFile, '');
         await waitForLog(hostFile, (sample) => sample.audit_started_ms !== undefined);
@@ -440,15 +445,34 @@ else if (action === 'fault') {
     }
     const vm = live.get(id);
     if (request.method === 'GET') {
-      if (!id && (noSentinel || handoff)) {
+      if (!id && (noSentinel || handoff || vmmInventory)) {
         const faultEvents = readRows(eventsFile).filter((event) => event.operation === 'fault');
-        if (faultEvents.at(-1)?.outcome === 'start') {
+        if (faultEvents.at(-1)?.outcome === 'start' && inventoryAt === undefined) {
           cohortInventories++;
-          // Keep inventory in flight across the expected retirement of the seeded guest.
+          inventoryAt = Date.now();
+          response.on('close', () => { inventoryAborted = !response.writableEnded; });
+          const items = [...live.values()];
           if (handoff) {
+            // Force the first eligible CI guest to retire while inventory is in flight.
             await waitForLog(eventsFile, ({ role, phase, outcome }) =>
               role === 'ci' && phase === 'test' && outcome === 'ok');
-          } else await sleep(10_000);
+            await waitForLog(eventsFile, ({ role, operation, outcome }) =>
+              role === 'ci' && operation === 'delete' && outcome === 'ok');
+          } else if (vmmInventory === 'stop') {
+            await sleep(100);
+            run.kill('SIGTERM');
+            await sleep(2_000);
+          } else if (vmmInventory === 'sentinel-loss') {
+            for (const guest of items) {
+              if (['agent', 'parked'].includes(guest.labels['bench.reliability.role'])) live.delete(guest.id);
+            }
+            saveLive();
+          } else {
+            await sleep(vmmInventory ? 7_000 : 10_000);
+          }
+          if (response.destroyed) return;
+          inventoryReturnedAt = Date.now();
+          return reply(200, { items: vmmInventory === 'sentinel-loss' ? [...live.values()] : items });
         }
       }
       if (!id && preexistingPid && blockedRestartCreate && !readOptional(changedPidFile)) {
@@ -544,7 +568,8 @@ else if (action === 'fault') {
       return reply(201, { ...replay, labels: data.labels });
     }
     const next = { id: randomUUID(), state: 'running', labels: data.labels, created_at_ms: Date.now(), ready: true };
-    if (noSentinel && ['agent', 'parked'].includes(data.labels['bench.reliability.role'])) {
+    if ((noSentinel || (vmmInventory === 'sentinel-loss' && inventoryAt !== undefined)) &&
+        ['agent', 'parked'].includes(data.labels['bench.reliability.role'])) {
       return reply(409, { error: { code: 'capacity_exceeded', details: { scope: 'host' } } });
     }
     if (data.labels['bench.reliability.role'] === 'agent') {
@@ -646,7 +671,7 @@ else if (action === 'fault') {
     [['start', archivedInputs.run_id], ['finish', archivedInputs.run_id]]);
   const summary = readFileSync(join(out, 'summary.md'), 'utf8');
   return { report, events, summary, probePeak, retiredProbe, workloadId, inventoryAt, inventoryReturnedAt,
-    cohortInventories, cohortTimer: readRows(cohortTimerFile)[0],
+    cohortInventories, cohortTimer: readRows(cohortTimerFile)[0], inventoryAborted,
     samples: readRows(hostFile) };
 }
 
@@ -897,8 +922,8 @@ test('kill-vmm cohort selection', { ...fixtureOptions, concurrency: 3, timeout: 
       assert.equal(report.slis.steady.delete.failed, failedDeletes.length);
       assert.ok(report.gate.failed.includes('delete'));
     }),
-    t.test('seeding wakes selection and reserves the victim through inventory', async (t) => {
-      const { report, events, cohortInventories, cohortTimer } =
+    t.test('seeding wakes selection and dispatch uses the cohort after inventory', async (t) => {
+      const { report, events, cohortInventories, cohortTimer, inventoryReturnedAt } =
         await runFaultScenario(t, 'kill-vmm', 3, { vmmCohort: 'handoff' });
       const [fault] = report.faults;
       assert.ok(cohortTimer, 'the fixture delayed the first cohort timer');
@@ -908,9 +933,12 @@ test('kill-vmm cohort selection', { ...fixtureOptions, concurrency: 3, timeout: 
       assert.deepEqual(dispatched, [victim]);
       assert.equal(cohortInventories, 1);
       assert.ok(events.some(({ id, phase, outcome }) => id === victim && phase === 'fsync-marker' && outcome === 'ok'));
+      assert.ok(events.some(({ id, role, operation, outcome, time_ms }) =>
+        id !== victim && role === 'ci' && operation === 'delete' && outcome === 'ok' && time_ms <= inventoryReturnedAt),
+        'the first eligible guest must be free to retire during inventory');
       assert.ok(!events.some(({ id, operation, elapsed_ms }) =>
         id === victim && operation === 'delete' && elapsed_ms < fault.elapsed_start_ms),
-        'the selected victim must survive inventory without ordinary retirement');
+        'the selected victim must be live at dispatch');
       assert.equal(fault.status, 'pass');
     }),
     t.test('selection timeout records a failure before requesting inventory', async (t) => {
@@ -924,6 +952,40 @@ test('kill-vmm cohort selection', { ...fixtureOptions, concurrency: 3, timeout: 
         evidence: 'VMM loss requires a seeded victim and a separate agent or parked sentinel',
       });
       assert.ok(!events.some(({ operation, outcome }) => operation === 'fault' && outcome === 'inject'));
+    }),
+  ]);
+});
+
+test('kill-vmm inventory ordering', { ...fixtureOptions, concurrency: 4, timeout: 120_000 }, async (t) => {
+  await Promise.all([
+    t.test('CI DELETE failures remain steady during slow inventory', async (t) => {
+      const { report, events, inventoryAt, inventoryReturnedAt } =
+        await runFaultScenario(t, 'kill-vmm', 3, { vmmInventory: 'slow' });
+      const failedDeletes = events.filter(({ operation, role, status }) =>
+        operation === 'delete' && role === 'ci' && status === 500);
+      assert.ok(failedDeletes.length > 0, 'CI retirement must proceed during inventory');
+      assert.ok(failedDeletes.every(({ fault, started_ms }) =>
+        fault === undefined && started_ms >= inventoryAt && started_ms <= inventoryReturnedAt));
+      assert.equal(report.slis.steady.delete.failed, failedDeletes.length);
+      assert.ok(report.gate.failed.includes('delete'));
+    }),
+    ...[
+      ['SIGTERM', 'stop', {}],
+      ['the soak deadline', 'deadline', { seconds: 60, faultAt: 57, naturalFinish: true }],
+    ].map(([reason, vmmInventory, schedule]) => t.test(`${reason} cancels pending inventory without dispatch`, async (t) => {
+      const { events, inventoryAt, inventoryAborted } =
+        await runFaultScenario(t, 'kill-vmm', 3, { vmmInventory, ...schedule });
+      assert.ok(inventoryAt, 'the fixture reached inventory before stopping');
+      assert.ok(!events.some(({ operation, outcome }) => operation === 'fault' && outcome === 'inject'),
+        'the runner must not dispatch after the soak stops');
+      assert.equal(inventoryAborted, true, 'the runner must abort the pending request');
+    })),
+    t.test('a sentinel missing from inventory prevents dispatch', async (t) => {
+      const { report, events, inventoryReturnedAt } =
+        await runFaultScenario(t, 'kill-vmm', 3, { vmmInventory: 'sentinel-loss' });
+      assert.ok(inventoryReturnedAt, 'the fixture returned inventory without the sentinel');
+      assert.ok(!events.some(({ operation, outcome }) => operation === 'fault' && outcome === 'inject'));
+      assert.equal(report.faults[0].checks.find(({ name }) => name === 'VMM cohort available')?.passed, false);
     }),
   ]);
 });
