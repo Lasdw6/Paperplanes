@@ -32,6 +32,9 @@ You can also pass `profile_id` directly to `Sandbox.create()`. Set
 `PAPERPLANES_BASE_URL` to your control URL, including `/v1`, for a self-hosted
 install. For a private runtime CA, set `PAPERPLANES_RUNTIME_CA_FILE` to the PEM
 bundle or pass a mapping of enrolled origins to CA paths in `runtime_origins`.
+If the control endpoint uses a private CA, pass its PEM bundle as
+`control_ca_file` to `Sandbox.create()` or `Sandbox.connect()`. Both the work
+and delete clients use that bundle for control requests.
 
 `run` accepts `cwd`, `env`, and `timeout_ms`. Guest failures return an
 `exit_code` alongside `stdout` and `stderr`. Use `read_file` and `write_file`
@@ -51,6 +54,9 @@ use.
 `close()` closes the local handle and `kill()` deletes the sandbox. On context
 exit, a created sandbox is deleted automatically and a connected sandbox stays
 running.
+If deletion fails after a successful context body, the delete error includes
+the sandbox ID. If the body already raised, its exception propagates and the
+SDK logs the deletion failure with the sandbox ID.
 
 ## Low-level client
 

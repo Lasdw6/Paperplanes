@@ -3,7 +3,7 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 from paperplanes import (
     CreateHandle, CreateRecoveryError, CreatedSandbox, DpopKey, PaperplanesError, RuntimeBinding, Sandbox, SandboxVersion,
@@ -100,7 +100,8 @@ class SandboxTest(unittest.TestCase):
                                      base_url="https://other.example.invalid/v1", runtime_origins={ORIGIN: None})
             sandbox.kill()
             factory.assert_called_once_with(api_key="pp_live_fixture.work.secret",
-                                            base_url="https://other.example.invalid/v1", runtime_origins={ORIGIN: None})
+                                            base_url="https://other.example.invalid/v1", runtime_origins={ORIGIN: None},
+                                            ca_file=None)
             self.client.delete_sandbox.assert_called_once_with(SANDBOX_ID)
 
     def test_delete_key_must_belong_to_the_work_account(self):
@@ -161,6 +162,54 @@ class SandboxTest(unittest.TestCase):
         self.cleanup.delete_sandbox.assert_not_called()
         sandbox.kill()
         self.cleanup.delete_sandbox.assert_called_once_with(SANDBOX_ID)
+
+    def test_context_preserves_body_exception_when_deletion_fails(self):
+        for body_error in (RuntimeError("body failed"), KeyboardInterrupt()):
+            with self.subTest(error=type(body_error)):
+                sandbox = Sandbox(self.client, self.cleanup, self.runtime, owned=True)
+                self.cleanup.delete_sandbox.side_effect = PaperplanesError("service_unavailable")
+                with self.assertLogs("paperplanes.sandbox", level="ERROR") as report:
+                    with self.assertRaises(type(body_error)) as raised:
+                        with sandbox:
+                            raise body_error
+                self.assertIs(raised.exception, body_error)
+                self.assertIn(SANDBOX_ID, report.output[0])
+                self.assertIn("service_unavailable", report.output[0])
+                with self.assertRaisesRegex(ValueError, "closed"):
+                    sandbox.run("true")
+
+    def test_context_raises_delete_error_with_sandbox_id_after_success(self):
+        sandbox = Sandbox(self.client, self.cleanup, self.runtime, owned=True)
+        delete_error = PaperplanesError("service_unavailable", status=503)
+        self.cleanup.delete_sandbox.side_effect = delete_error
+        with self.assertRaises(PaperplanesError) as raised:
+            with sandbox:
+                pass
+        self.assertIs(raised.exception, delete_error)
+        self.assertIn(SANDBOX_ID, str(raised.exception))
+        self.assertEqual((raised.exception.code, raised.exception.status), ("service_unavailable", 503))
+        with self.assertRaisesRegex(ValueError, "closed"):
+            sandbox.run("true")
+
+    def test_control_ca_is_used_for_work_and_delete_clients(self):
+        work_key = "pp_live_fixture.work.secret"
+        delete_key = "pp_live_fixture.delete.secret"
+        base_url = "https://control.example.invalid/v1"
+        options = {"api_key": work_key, "delete_key": delete_key, "base_url": base_url,
+                   "control_ca_file": "control-ca.pem", "runtime_origins": {ORIGIN: "runtime-ca.pem"}}
+        for mode in ("create", "connect"):
+            with self.subTest(mode=mode), patch.dict(os.environ, {}, clear=True), patch(
+                "paperplanes.sandbox.PaperplanesClient", side_effect=[self.client, self.cleanup],
+            ) as factory:
+                if mode == "create":
+                    Sandbox.create("agent", **options)
+                else:
+                    Sandbox.connect(SANDBOX_ID, binding=self.runtime.binding, **options)
+                self.assertEqual(factory.call_args_list, [
+                    call(api_key=work_key, base_url=base_url, runtime_origins={ORIGIN: "runtime-ca.pem"},
+                         ca_file="control-ca.pem"),
+                    call(api_key=delete_key, base_url=base_url, ca_file="control-ca.pem"),
+                ])
 
     def test_run_and_file_helpers_delegate_to_runtime(self):
         sandbox = Sandbox(self.client, self.cleanup, self.runtime, owned=False)

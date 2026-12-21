@@ -1,5 +1,6 @@
 """Synchronous convenience API for creating and using a sandbox."""
 
+import logging
 import os
 from collections.abc import Mapping, Sequence
 from datetime import datetime, timedelta, timezone
@@ -8,13 +9,16 @@ from ._protocol import DpopKey, PaperplanesError, epoch, matches, unpinned_runti
 from .client import DEFAULT_BASE_URL, PaperplanesClient, RuntimeBinding, RuntimeSandbox, SandboxVersion, account_locator
 
 
+_LOGGER = logging.getLogger(__name__)
 _DEFAULT_OPERATIONS = ("exec", "files:read", "files:write")
 _EXEC_IN_CWD = 'if [ -n "$1" ]; then CDPATH= cd "$1" || exit; fi; shift; exec "$@"'
 _EXEC_COMMAND = 'case "$1" in -*) "$@";; *) exec "$@";; esac'
 
 
-def _clients(api_key: str | None, base_url: str | None, runtime_origins: Mapping[str, str | None] | None,
-             delete_key: str | None) -> tuple[PaperplanesClient, PaperplanesClient, dict[str, str | None]]:
+def _clients(
+    api_key: str | None, base_url: str | None, runtime_origins: Mapping[str, str | None] | None,
+    delete_key: str | None, *, control_ca_file: str | None,
+) -> tuple[PaperplanesClient, PaperplanesClient, dict[str, str | None]]:
     env_base = os.environ.get("PAPERPLANES_BASE_URL", DEFAULT_BASE_URL).removesuffix("/")
     if base_url is None and env_base != DEFAULT_BASE_URL and (api_key is not None or delete_key is not None):
         raise ValueError("Supply base_url with explicit credentials when PAPERPLANES_BASE_URL specifies another endpoint")
@@ -36,8 +40,10 @@ def _clients(api_key: str | None, base_url: str | None, runtime_origins: Mapping
     pins = dict(runtime_origins) if runtime_origins is not None else {}
     if runtime_origins is None and origin:
         pins[origin] = os.environ.get("PAPERPLANES_RUNTIME_CA_FILE")
-    client = PaperplanesClient(api_key=key, base_url=base, runtime_origins=pins)
-    cleanup = PaperplanesClient(api_key=cleanup_key, base_url=base) if cleanup_key and cleanup_key != key else client
+    client = PaperplanesClient(api_key=key, base_url=base, runtime_origins=pins, ca_file=control_ca_file)
+    cleanup = client
+    if cleanup_key and cleanup_key != key:
+        cleanup = PaperplanesClient(api_key=cleanup_key, base_url=base, ca_file=control_ca_file)
     return client, cleanup, pins
 
 
@@ -66,12 +72,13 @@ class Sandbox:
                api_key: str | None = None, base_url: str | None = None,
                runtime_origins: Mapping[str, str | None] | None = None, delete_key: str | None = None,
                operations: Sequence[str] = _DEFAULT_OPERATIONS,
-               key: DpopKey | None = None) -> "Sandbox":
+               key: DpopKey | None = None, control_ca_file: str | None = None) -> "Sandbox":
         """Create a sandbox that is deleted on context-manager exit."""
         profile = profile_id if profile_id is not None else os.environ.get("PAPERPLANES_PROFILE")
         if not profile:
             raise ValueError("Set profile_id or PAPERPLANES_PROFILE to an installed profile")
-        client, cleanup, pins = _clients(api_key, base_url, runtime_origins, delete_key)
+        client, cleanup, pins = _clients(api_key, base_url, runtime_origins, delete_key,
+                                         control_ca_file=control_ca_file)
         if not pins:
             raise ValueError("Set runtime_origins or PAPERPLANES_RUNTIME_ORIGIN to your enrolled HTTPS origin")
         request: dict = {"profile_id": profile, "access": {"operations": list(operations)}}
@@ -85,13 +92,14 @@ class Sandbox:
     def connect(cls, sandbox_id: str, *, api_key: str | None = None, base_url: str | None = None,
                 runtime_origins: Mapping[str, str | None] | None = None, delete_key: str | None = None,
                 operations: Sequence[str] = _DEFAULT_OPERATIONS, key: DpopKey | None = None,
-                binding: RuntimeBinding | None = None) -> "Sandbox":
+                binding: RuntimeBinding | None = None, control_ca_file: str | None = None) -> "Sandbox":
         """Connect to an existing sandbox without taking ownership of it."""
         if (key is None) == (binding is None):
             raise ValueError("Supply exactly one of the original DPoP key or saved runtime binding")
         if binding is not None and binding.sandbox_id != sandbox_id:
             raise ValueError("The supplied binding belongs to a different sandbox")
-        client, cleanup, pins = _clients(api_key, base_url, runtime_origins, delete_key)
+        client, cleanup, pins = _clients(api_key, base_url, runtime_origins, delete_key,
+                                         control_ca_file=control_ca_file)
         if binding is not None:
             if not isinstance(binding.origin, str) or binding.origin not in pins:
                 raise unpinned_runtime_error(binding.origin)
@@ -173,5 +181,14 @@ class Sandbox:
         try:
             if self._owned:
                 self.kill()
+        except BaseException as cleanup_error:
+            if exc_value is None:
+                cleanup_error.args = (f"Failed to delete sandbox {self.id}: {cleanup_error}",)
+                raise
+            try:
+                _LOGGER.error("Failed to delete sandbox %s: %s", self.id, cleanup_error)
+            except BaseException:
+                # Preserve the body exception even if an application logging handler fails.
+                pass
         finally:
             self.close()
