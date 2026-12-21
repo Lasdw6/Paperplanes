@@ -36,9 +36,10 @@ bundle or pass a mapping of enrolled origins to CA paths in `runtime_origins`.
 `run` accepts `cwd`, `env`, and `timeout_ms`. Guest failures return an
 `exit_code` alongside `stdout` and `stderr`. Use `read_file` and `write_file`
 with bytes, and `extend(seconds)` to add time to the current lease.
-Creation and key-based reconnect request only `exec` by default. Pass
-`operations=["exec", "files:read", "files:write"]` if you also need both file
-operations. A saved binding retains its existing grant.
+Creation and key-based reconnect request `exec`, `files:read`, and
+`files:write` by default. Pass a narrower `operations` list, such as
+`operations=["exec"]`, when your workload needs fewer permissions. A saved
+binding retains its existing grant.
 
 Use `sandbox.get_binding()` to obtain the runtime binding.
 `Sandbox.connect(sandbox_id, binding=binding)` resumes it against the pinned

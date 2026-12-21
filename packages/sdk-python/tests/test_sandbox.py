@@ -38,7 +38,7 @@ class SandboxTest(unittest.TestCase):
                 self.cleanup.delete_sandbox.assert_called_once_with(SANDBOX_ID)
                 self.client.create_sandbox.assert_called_once_with({
                     "profile_id": "agent-small", "timeout_seconds": 60,
-                    "access": {"operations": ["exec"]},
+                    "access": {"operations": ["exec", "files:read", "files:write"]},
                 }, key=None)
                 self.assertEqual(factory.call_args_list[0].kwargs["runtime_origins"], {ORIGIN: None})
                 key = DpopKey.generate()
@@ -54,15 +54,17 @@ class SandboxTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "original DPoP key"):
                 Sandbox.connect(SANDBOX_ID)
 
-    def test_connect_defaults_to_exec_and_honors_explicit_file_scope(self):
+    def test_create_and_connect_honor_explicit_file_scope(self):
         with patch.dict(os.environ, {}, clear=True), patch("paperplanes.sandbox.PaperplanesClient",
                                                            return_value=self.client):
             key = DpopKey.generate()
             options = {"api_key": "fixture", "runtime_origins": {ORIGIN: None}, "key": key}
-            Sandbox.connect(SANDBOX_ID, **options)
-            self.client.exchange_access.assert_called_once_with(SANDBOX_ID, key, ["exec"])
+            Sandbox.create("agent", operations=["files:read"], **options)
+            self.client.create_sandbox.assert_called_once_with(
+                {"profile_id": "agent", "access": {"operations": ["files:read"]}}, key=key,
+            )
             Sandbox.connect(SANDBOX_ID, operations=["files:read"], **options)
-            self.client.exchange_access.assert_called_with(SANDBOX_ID, key, ["files:read"])
+            self.client.exchange_access.assert_called_once_with(SANDBOX_ID, key, ["files:read"])
 
     def test_caller_can_clean_up_when_context_creation_fails(self):
         handle = CreateHandle("https://api.paperplanes.sh/v1", "pp_live_fixture", 0, "attempt", b"{}",

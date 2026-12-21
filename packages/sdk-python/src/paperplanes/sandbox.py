@@ -8,7 +8,7 @@ from ._protocol import DpopKey, PaperplanesError, epoch, matches, unpinned_runti
 from .client import DEFAULT_BASE_URL, PaperplanesClient, RuntimeBinding, RuntimeSandbox, SandboxVersion, account_locator
 
 
-_DEFAULT_OPERATIONS = ("exec",)
+_DEFAULT_OPERATIONS = ("exec", "files:read", "files:write")
 _EXEC_IN_CWD = 'if [ -n "$1" ]; then CDPATH= cd "$1" || exit; fi; shift; exec "$@"'
 _EXEC_COMMAND = 'case "$1" in -*) "$@";; *) exec "$@";; esac'
 

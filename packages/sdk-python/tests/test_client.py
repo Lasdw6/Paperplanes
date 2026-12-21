@@ -1,5 +1,6 @@
 import base64
 import json
+import os
 import subprocess
 import sys
 import unittest
@@ -13,7 +14,9 @@ from time import time
 from unittest.mock import Mock, call, patch
 
 import paperplanes
-from paperplanes import CreateRecoveryError, DpopKey, PaperplanesClient, PaperplanesError, RuntimeBinding, RuntimeSandbox
+from paperplanes import (
+    CreateRecoveryError, DpopKey, PaperplanesClient, PaperplanesError, RuntimeBinding, RuntimeSandbox, Sandbox,
+)
 from paperplanes._protocol import Credential, Response
 
 
@@ -108,6 +111,42 @@ class ClientTest(unittest.TestCase):
 
     def requests(self):
         return [(method, path) for method, path, _, _ in self.server.received]
+
+    def test_sandbox_default_options_allow_file_round_trips(self):
+        key = DpopKey.generate()
+        token = credential(key.thumbprint, int(time()) + 120)
+        client = self.new_client(runtime_origins={ORIGIN: None})
+        file_contents = b""
+
+        def serve_files(method, path, deadline, headers, body):
+            nonlocal file_contents
+            payload = json.loads(self.server.received[-1][3])
+            operations = payload.get("access", payload)["operations"]
+            required = {"GET": "files:read", "PUT": "files:write"}[method]
+            if required not in operations:
+                return Response(403, {}, b'{"code":"insufficient_scope"}', False)
+            if method == "PUT":
+                file_contents = body
+                return Response(204, {}, b"", False)
+            return Response(200, {}, file_contents, False)
+
+        client._data[ORIGIN].request = Mock(side_effect=serve_files)
+        self.queue(Reply(201, {"id": SANDBOX_ID, "data_origin": ORIGIN, "data": token}, {"ETag": '"1"'}))
+        with patch.dict(os.environ, {}, clear=True), patch("paperplanes.sandbox.PaperplanesClient", return_value=client):
+            options = {"api_key": "pp_live_fixture.key.secret", "runtime_origins": {ORIGIN: None}, "key": key}
+            with Sandbox.create("agent", **options) as created:
+                try:
+                    created.write_file("/tmp/fixture", b"created")
+                    self.assertEqual(created.read_file("/tmp/fixture"), b"created")
+                    self.queue(Reply(200, token))
+                    with Sandbox.connect(created.id, **options) as connected:
+                        self.assertEqual(connected.read_file("/tmp/fixture"), b"created")
+                        connected.write_file("/tmp/fixture", b"connected")
+                        self.assertEqual(connected.read_file("/tmp/fixture"), b"connected")
+                finally:
+                    self.queue(Reply(204))
+        self.assertEqual(self.requests(),
+                         [("POST", CREATE_PATH), ("POST", f"{SANDBOX_PATH}/access-tokens"), ("DELETE", SANDBOX_PATH)])
 
     def test_cursor_pages_preserve_additive_fields_and_states(self):
         sandboxes = {"items": [{"id": SANDBOX_ID, "state": "hibernating"}], "next_cursor": "a+/#", "new": True}
