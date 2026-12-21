@@ -72,21 +72,23 @@ ppr run --profile agent -- printf 'hello\n'
   is required to change a saved CA. An unfamiliar origin requires interactive
   confirmation or an explicit pin for a non-interactive run.
   `PAPERPLANES_RUNTIME_ORIGIN` supplies a system-CA pin for automation.
-- `ppr create` saves a logical create and its DPoP key before sending the request.
-  After an ambiguous failure, use `ppr create --resume` with the same account and
-  endpoint within the 24-hour SDK replay window. A second create in that account
-  is blocked until the pending one is resolved. Use `ppr create --forget` only
-  after reconciling the original operation or otherwise verifying it is safe to
-  start over. The CLI keeps private bindings in local state separate from config
-  and removes them on confirmed deletion. An expired lease can still require
-  deletion, so expiry preserves the binding.
-  `exec` and `cp` require the local binding from the original create.
-- `run` creates, executes and attempts cleanup on failure or Ctrl-C. It reports
-  the sandbox ID if cleanup fails. Use `--keep` to keep the sandbox. Run requests
-  exec access only. Use `ppr cleanup` to inspect unresolved runs and
-  `ppr cleanup --apply` to finish their cleanup. Cleanup skips runs whose
-  process is still active. If no operation ID was received, applying cleanup can replay the recorded create before deleting
-  its result.
+- `ppr create` saves each create and its DPoP key before sending the request.
+  Unresolved attempts remain listed in `ppr create --pending` and new creates
+  can proceed independently. Use `ppr create --resume ID` with the same
+  account and endpoint within the 24-hour SDK replay window. Use
+  `ppr create --forget ID` to discard a record after reconciling it. A
+  sandbox may still exist until its lease expires. When there is one pending
+  record, you can omit the ID. The CLI keeps private bindings in local state
+  separate from config and removes them on confirmed deletion. An expired lease
+  can still require deletion, so expiry preserves the binding. `exec` and
+  `cp` require the local binding from the original create.
+- `run` creates, executes and attempts cleanup on failure or Ctrl-C. It
+  requests exec access only and reports the sandbox ID if cleanup fails.
+  Use `--keep` to keep the sandbox. `ppr cleanup` lists incomplete runs.
+  Use `ppr cleanup --apply ID` to finish cleanup or `ppr cleanup --forget ID`
+  to discard its recovery record. Cleanup skips runs that are still active.
+  If the original response was lost before the CLI received an operation ID,
+  applying cleanup can replay the recorded create before deleting its result.
 - `exec` and `run` pass guest argv through. With `--cwd` or `--env` they use a fixed
   `/bin/sh` wrapper, plus `env` when setting variables. Environment values are
   visible in the guest process list. `cp` supports one regular file and a 1 MiB

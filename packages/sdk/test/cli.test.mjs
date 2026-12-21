@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { chmod, mkdtemp, readFile, rm, stat, writeFile, mkdir } from 'node:fs/promises';
+import { chmod, mkdtemp, readFile, readdir, rename, rm, stat, writeFile, mkdir } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -114,6 +114,7 @@ async function apiFixture(t) {
   let onExec;
   let failCleanup = false;
   let rejectCreate;
+  let onCreate;
   let failCreateReplay = false;
   let expired = false;
   let deleteCalls = 0;
@@ -151,6 +152,7 @@ async function apiFixture(t) {
         return json(res, 201, { ...display(state), data: { ...issue(state), origin: data.url } }, { ETag: '"1"' });
       }
       if (rejectCreate) return json(res, rejectCreate.status, { error: { code: rejectCreate.code } });
+      await onCreate?.();
       const op = 'op_' + randomUUID();
       const grant = randomUUID();
       const now = Date.now();
@@ -209,6 +211,7 @@ async function apiFixture(t) {
   return {
     data, tls, baseUrl: control.url + '/v1', resources, attempts,
     onExec: callback => { onExec = callback; }, failCleanup: value => { failCleanup = value; },
+    onCreate: callback => { onCreate = callback; },
     rejectCreate: value => { rejectCreate = value; }, failCreateReplay: value => { failCreateReplay = value; },
     setExpired: value => { expired = value; }, deletes: () => deleteCalls,
   };
@@ -238,8 +241,6 @@ test('the built CLI keeps config, pins, recovery and access across processes', {
   assert.equal(create.code, 3, create.stderr);
   assert.match(JSON.parse(create.stderr).error.message, /ppr pin/);
   assert(create.stderr.includes(api.data.url));
-  assert.equal(api.attempts.size, 1);
-  assert.equal((await call(['create', '--profile', 'agent'])).code, 2);
   assert.equal(api.attempts.size, 1);
   const ca = join(dir, 'runtime.pem');
   await writeFile(ca, api.tls.cert);
@@ -486,10 +487,11 @@ test('create keeps only unresolved failed attempts', { skip: Boolean(binary) }, 
   api.rejectCreate({ status: 504, code: 'deadline_exceeded' });
   const uncertain = await create();
   assert.equal(JSON.parse(uncertain.stderr).error.recovery.command, 'ppr create --resume');
-  assert.equal((await create()).code, 2);
   api.rejectCreate(undefined);
-  const { sandbox } = await ok(['create', '--resume']);
-  await ok(['rm', sandbox.id]);
+  const other = await ok(['create', '--profile', 'agent']);
+  const recoveryId = JSON.parse(uncertain.stderr).error.recovery.id;
+  const { sandbox } = await ok(['create', '--resume', recoveryId]);
+  await ok(['rm', sandbox.id, other.sandbox.id]);
 });
 
 test('Windows restricts new secret files and refuses files readable by other users', {
@@ -527,4 +529,124 @@ test('Windows restricts new secret files and refuses files readable by other use
   const who = await call(['whoami']);
   assert.equal(who.code, 2, who.stderr);
   assert.match(who.stderr, /owner-only Windows permissions/);
+});
+
+
+test('ordinary create refusals remain discoverable without blocking new attempts', { skip: Boolean(binary) }, async t => {
+  const { call, ok, api } = await loggedIn(t);
+  const run = () => call(['--json', 'run', '--profile', 'agent', ...failingGuest]);
+  const refusals = [
+    [404, 'not_found'], [403, 'policy_denied'], [403, 'scope_required'], [503, 'no_eligible_host'],
+    [503, 'host_unreachable'], [429, 'account_quota_exceeded'],
+  ];
+  const results = [];
+  for (const [status, code] of refusals) {
+    api.rejectCreate({ status, code });
+    const result = await run();
+    assert.equal(result.code, 3, result.stderr);
+    assert.equal(JSON.parse(result.stderr).error.code, code);
+    results.push(JSON.parse(result.stderr).error.recovery.id);
+  }
+  const { items } = await ok(['create', '--pending']);
+  assert.deepEqual(new Set(items.map(item => item.id)), new Set(results));
+  assert.equal((await call(['cleanup', '--apply'])).code, 2);
+  assert.equal((await call(['cleanup', '--apply', results[0]])).code, 3);
+
+  api.rejectCreate(undefined);
+  assert.equal((await run()).code, 7);
+  const { sandbox } = await ok(['create', '--profile', 'agent']);
+  await ok(['rm', sandbox.id]);
+  const forgotten = await ok(['cleanup', '--forget', results[0]]);
+  assert.equal(forgotten.forgotten, true);
+  assert.match(forgotten.warning, /may still exist/);
+  for (const id of results.slice(1)) {
+    assert.equal((await ok(['create', '--forget', id])).forgotten, true);
+  }
+  assert.deepEqual(await ok(['cleanup']), { items: [] });
+});
+
+test('concurrent creates submit independently while another response is outstanding', {
+  skip: Boolean(binary), timeout: 90_000,
+}, async t => {
+  const { call, ok, api } = await loggedIn(t);
+  const firstArrival = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  let requests = 0;
+  api.onCreate(async () => {
+    if (++requests === 1) firstArrival.resolve();
+    else release.resolve();
+    await release.promise;
+  });
+  const create = () => call(['--json', 'create', '--profile', 'agent']);
+  const first = create();
+  await Promise.race([firstArrival.promise, first.then(result => assert.fail(result.stderr))]);
+  const second = create().finally(() => release.resolve());
+  const results = await Promise.all([first, second]);
+  for (const result of results) assert.equal(result.code, 0, result.stderr);
+  const ids = results.map(result => JSON.parse(result.stdout).sandbox.id);
+  assert.equal(new Set(ids).size, 2);
+  assert.deepEqual(await ok(['create', '--pending']), { items: [] });
+  await ok(['rm', ...ids]);
+});
+
+test('a brief storage lock does not reject a competing command', async t => {
+  const { call, configPath } = await cliHarness(t);
+  const dir = fileURLToPath(new URL('.', pathToFileURL(configPath)));
+  const lock = join(dir, '.write-lock');
+  await mkdir(dir, { mode: 0o700 });
+  await writeFile(lock, '');
+  const waiting = call(['pin', 'https://runtime.example']);
+  const release = new Promise(resolve => setTimeout(resolve, 1200)).then(() => rm(lock));
+  const [result] = await Promise.all([waiting, release]);
+  assert.equal(result.code, 0, result.stderr);
+});
+
+test('unsupported Node is rejected before loading the SDK', () => {
+  const simulated = 'data:text/javascript,Object.defineProperty(process.versions,"node",{value:"22.14.0"})';
+  const node = process.env.PP_CLI_OLD_NODE;
+  const result = spawnSync(node ?? process.execPath, [
+    ...(node ? [] : ['--import', simulated]), bin, 'version',
+  ], { encoding: 'utf8' });
+  assert.equal(result.status, 2);
+  assert.equal(result.stdout, '');
+  assert.equal(result.stderr, 'ppr requires Node.js 22.19.0 or newer (current 22.14.0).\n');
+});
+
+
+test('config reads keep a verified process snapshot and edits merge the latest file', async t => {
+  const { dir } = await cliHarness(t);
+  const { Store } = await import(new URL('cli-store.js', pathToFileURL(bin)));
+  const variable = process.platform === 'win32' ? 'APPDATA' : 'XDG_CONFIG_HOME';
+  const prior = process.env[variable];
+  process.env[variable] = dir;
+  try {
+    const first = new Store();
+    first.update(config => { config.apiKey = key; });
+    assert.equal(first.config().apiKey, key);
+    new Store().update(config => { config.apiKey = deleteKey; });
+    assert.equal(first.config().apiKey, key);
+    first.update(config => { config.extra = true; });
+    assert.equal(first.config().apiKey, deleteKey);
+    assert.equal(first.config().extra, true);
+  } finally {
+    if (prior === undefined) delete process.env[variable];
+    else process.env[variable] = prior;
+  }
+});
+
+test('a legacy single pending file can be resumed by its listed ID', { skip: Boolean(binary) }, async t => {
+  const { call, dir, ok, api } = await loggedIn(t);
+  api.rejectCreate({ status: 504, code: 'deadline_exceeded' });
+  const rejected = await call(['--json', 'create', '--profile', 'agent']);
+  assert.equal(rejected.code, 3, rejected.stderr);
+  const root = join(dir, 'paperplanes-state');
+  const [scope] = await readdir(root);
+  const pendingDir = join(root, scope);
+  const recoveryId = JSON.parse(rejected.stderr).error.recovery.id;
+  await rename(join(pendingDir, 'pending-' + recoveryId + '.json'), join(pendingDir, 'pending-create.json'));
+  assert.equal((await ok(['create', '--pending'])).items[0].id, recoveryId);
+  api.rejectCreate(undefined);
+  const result = await ok(['create', '--resume', recoveryId]);
+  await ok(['rm', result.sandbox.id]);
+  assert.deepEqual(await ok(['create', '--pending']), { items: [] });
 });
