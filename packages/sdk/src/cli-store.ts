@@ -52,14 +52,19 @@ function validPid(value: unknown): value is number {
 
 export class CliError extends Error {}
 
+function pidExists(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code !== 'ESRCH';
+  }
+}
+
 export function isActive(pid: number | undefined, recordedAt?: number): boolean {
   if (!pid) return false;
   if (pid === process.pid) return true;
-  try {
-    process.kill(pid, 0);
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ESRCH') return false;
-  }
+  if (!pidExists(pid)) return false;
   if (recordedAt === undefined) return true;
   try {
     const options = { encoding: 'utf8', windowsHide: true, timeout: 2_000 } as const;
@@ -69,11 +74,11 @@ export function isActive(pid: number | undefined, recordedAt?: number): boolean 
         { ...options, env: { ...process.env, PPR_OWNER_PID: String(pid) }, stdio: ['ignore', 'pipe', 'ignore'] }).trim())
       : Date.parse(execFileSync('ps', ['-p', String(pid), '-o', 'lstart='],
         { ...options, env: { ...process.env, LC_ALL: 'C' }, stdio: ['ignore', 'pipe', 'ignore'] }).trim());
-    return Number.isFinite(start) && start <= recordedAt;
+    if (Number.isFinite(start) && start > 0) return start <= recordedAt;
   } catch {
-    // A process we can no longer inspect cannot prove it owns the record.
-    return false;
+    // The process may have exited during inspection.
   }
+  return pidExists(pid);
 }
 
 export function pendingId(record: Pick<CreateHandleState, 'idempotencyKey'>): string {
