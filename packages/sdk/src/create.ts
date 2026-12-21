@@ -16,6 +16,8 @@ export interface CreateHandleState {
   request: CreateSandbox;
   key?: DpopKey;
   operationId?: string;
+  /** Sandbox ID confirmed by a successful operation or create response. */
+  resourceId?: string;
   /** The operation definitively released the reservation due to exhausted capacity. */
   capacityReleased?: boolean;
 }
@@ -26,9 +28,9 @@ export class CreateHandle {
   readonly #request: string;
 
   constructor({
-    request, baseUrl, accountLocator, preparedAt, idempotencyKey, key, operationId, capacityReleased,
+    request, baseUrl, accountLocator, preparedAt, idempotencyKey, key, operationId, resourceId, capacityReleased,
   }: CreateHandleState) {
-    this.#state = { baseUrl, accountLocator, preparedAt, idempotencyKey, key, operationId, capacityReleased };
+    this.#state = { baseUrl, accountLocator, preparedAt, idempotencyKey, key, operationId, resourceId, capacityReleased };
     this.#request = JSON.stringify(request);
   }
 
@@ -55,6 +57,8 @@ export class CreateRecoveryError extends PaperplanesError {
     this.name = 'CreateRecoveryError';
     this.#handle = handle;
   }
+
+  get resourceId(): string | undefined { return this.options.resourceId; }
 
   get handle(): CreateHandle {
     return this.#handle;

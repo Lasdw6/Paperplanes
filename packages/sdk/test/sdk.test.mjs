@@ -1106,3 +1106,29 @@ test('new server operation states remain unresolved and additive response data s
   assert.deepEqual(await client.patchSandbox(id, {}, { etag: '"1"' }), { state: 'confirmed', id });
   assert.equal(polls, 3);
 });
+
+test('create recovery retains a confirmed sandbox ID before a failed credential replay', async t => {
+  let posts = 0;
+  const control = await listen(t, async (req, res) => {
+    if (req.method === 'GET') {
+      assert.equal(req.url, createPath);
+      return json(res, 200, { id: pending.id, state: 'succeeded', resource_id: id });
+    }
+    await jsonBody(req);
+    if (++posts === 1) return json(res, 202, pending, { Location: createPath, 'Retry-After': '0' });
+    return json(res, 504, { error: { code: 'deadline_exceeded' } });
+  });
+  const client = new PaperplanesClient({
+    allowInsecureLoopback: true, baseUrl: control.url + '/v1', apiKey: accountKey('create-replay'),
+  });
+  t.after(() => client.close());
+  const progress = [];
+  const handle = await client.prepareCreate({ profile_id: 'agent' });
+  await assert.rejects(client.resumeCreate(handle, { onProgress: current => progress.push(current.snapshot()) }), error => {
+    assert.equal(error.resourceId, id);
+    assert.equal(error.options.resourceId, id);
+    assert.equal(error.handle.snapshot().resourceId, id);
+    return true;
+  });
+  assert.deepEqual(progress.map(state => [state.operationId, state.resourceId]), [[pending.id, undefined], [pending.id, id]]);
+});

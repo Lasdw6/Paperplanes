@@ -6,7 +6,7 @@ files go directly to your runtime over HTTPS.
 Install on Node.js 22.19 or newer.
 
 ```sh
-npm install @paperplanes/sdk
+npm install @paperplanes/sdk@0.2.0
 ```
 
 ## Quickstart
@@ -42,7 +42,7 @@ from a different process.
 
 ## Command line
 
-Install globally with `npm install -g @paperplanes/sdk`, or run `npm exec -- ppr`
+Install globally with `npm install -g @paperplanes/sdk@0.2.0`, or run `npm exec -- ppr`
 from a project with the SDK installed.
 
 ```sh
@@ -62,7 +62,9 @@ ppr run --profile agent -- printf 'hello\n'
 - Feed a key to `ppr login --key-stdin` for automation. For a separate delete
   key, use `ppr login --delete` with the same input methods. `PAPERPLANES_API_KEY`
   and `PAPERPLANES_DELETE_KEY` override saved keys. `PAPERPLANES_BASE_URL`
-  overrides the configured control endpoint. `whoami` displays sources and
+  overrides the configured control endpoint. Supply credentials explicitly for
+  the new endpoint. Saved credentials are scoped to the login endpoint and account.
+  `whoami` displays sources and
   pins without printing credentials. `logout` removes stored API keys. Local
   bindings remain available when you log back into the same account and endpoint.
 - Verify the exact runtime origin against enrollment. Use
@@ -76,11 +78,15 @@ ppr run --profile agent -- printf 'hello\n'
   is blocked until the pending one is resolved. Use `ppr create --forget` only
   after reconciling the original operation or otherwise verifying it is safe to
   start over. The CLI keeps private bindings in local state separate from config
-  and removes them after confirmed deletion or an observed lease expiration.
+  and removes them on confirmed deletion. An expired lease can still require
+  deletion, so expiry preserves the binding.
   `exec` and `cp` require the local binding from the original create.
 - `run` creates, executes and attempts cleanup on failure or Ctrl-C. It reports
-  the sandbox ID if cleanup fails. Use `--keep` to keep the sandbox. A dispatched
-  create with an unknown result must be reconciled before cleanup can complete.
+  the sandbox ID if cleanup fails. Use `--keep` to keep the sandbox. Run requests
+  exec access only. Use `ppr cleanup` to inspect unresolved runs and
+  `ppr cleanup --apply` to finish their cleanup. Cleanup skips runs whose
+  process is still active. If no operation ID was received, applying cleanup can replay the recorded create before deleting
+  its result.
 - `exec` and `run` pass guest argv through. With `--cwd` or `--env` they use a fixed
   `/bin/sh` wrapper, plus `env` when setting variables. Environment values are
   visible in the guest process list. `cp` supports one regular file and a 1 MiB
@@ -175,7 +181,8 @@ fresh signal if the previous request timed out or was cancelled. Use the same
 account-key lineage and control endpoint. The SDK records the account locator
 from the account key and allows replay for 24 hours from handle preparation.
 When the operation ID is known, the SDK checks that operation before replaying
-the create. If the operation reports that capacity was exhausted, an explicit
+the create. If the operation confirms a sandbox before a later request fails,
+`CreateRecoveryError.resourceId` identifies that sandbox. If the operation reports that capacity was exhausted, an explicit
 resume can retry the same request within the original replay window. Treat the
 handle and its snapshot as credentials.
 
@@ -215,7 +222,7 @@ transfers support up to 1 MiB at absolute guest paths.
 Install the adapter's peers on Linux or macOS.
 
 ```sh
-npm install @paperplanes/sdk @computesdk/provider@2.1.34 computesdk@4.1.28
+npm install @paperplanes/sdk@0.2.0 @computesdk/provider@2.1.34 computesdk@4.1.28
 ```
 
 Keep your ComputeSDK instance calls and change the configured provider,

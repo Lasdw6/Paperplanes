@@ -1,11 +1,12 @@
 import { execFileSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import {
-  closeSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync,
+  closeSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, unlinkSync, writeFileSync,
 } from 'node:fs';
 import { homedir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
 import { accountLocator, type CreateHandleState } from './create.js';
+import { validSandboxId } from './runtime.js';
 
 export interface Pins {
   [origin: string]: { ca?: string };
@@ -32,6 +33,17 @@ export interface SavedBinding {
 export interface PendingCreate extends Omit<CreateHandleState, 'key'> {
   schemaVersion: 1;
   pem: string;
+  cleanupPid?: number;
+}
+
+export interface CleanupRecord {
+  schemaVersion: 1;
+  sandboxId: string;
+  ownerPid: number;
+}
+
+function validPid(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value > 0 && value <= 2_147_483_647;
 }
 
 export class CliError extends Error {}
@@ -46,6 +58,7 @@ function checkPrivate(path: string, directory: boolean): void {
       ((info.mode & 0o077) !== 0 || info.uid !== process.getuid?.()))) {
     throw new CliError('Expected a private ' + (directory ? 'directory at ' : 'file at ') + path);
   }
+  if (!directory && process.platform === 'win32') windowsAcl(path);
 }
 
 function privateJson(path: string): unknown {
@@ -76,13 +89,54 @@ function userDirectory(kind: 'config' | 'state'): string {
   return join(parent, state ? 'paperplanes-state' : 'paperplanes');
 }
 
-function protectWindowsDirectory(dir: string): void {
-  const system = join(process.env.SystemRoot ?? 'C:/Windows', 'System32');
-  const user = execFileSync(join(system, 'whoami.exe'), ['/user', '/fo', 'csv', '/nh'], { encoding: 'utf8', windowsHide: true });
-  const sid = /"((?:S-1)(?:-\d+)+)"/.exec(user)?.[1];
-  if (!sid) throw new CliError('Unable to identify the Windows user for private storage');
-  execFileSync(join(system, 'icacls.exe'), [dir, '/inheritance:r', '/grant:r', '*' + sid + ':(OI)(CI)F'],
-    { stdio: 'pipe', windowsHide: true });
+// Pass paths as environment data to a fixed script. Use SIDs so ACL behavior
+// is independent of localized account names and PowerShell output.
+const aclScript = `
+$ErrorActionPreference = 'Stop'
+$identity = [Security.Principal.WindowsIdentity]::GetCurrent().User
+$sidType = [Security.Principal.SecurityIdentifier]
+function Check-Acl([string] $path, [bool] $write, [bool] $directory) {
+    $type = if ($directory) { [IO.Directory] } else { [IO.File] }
+    $acl = $type::GetAccessControl($path)
+    if ($acl.GetOwner($sidType) -ne $identity) { throw 'Unexpected owner' }
+    if ($write) {
+        $acl.SetAccessRuleProtection($true, $false)
+        foreach ($rule in $acl.GetAccessRules($true, $false, $sidType)) {
+            $acl.RemoveAccessRuleSpecific($rule)
+        }
+        $inherit = if ($directory) { 'ContainerInherit, ObjectInherit' } else { 'None' }
+        $rule = [Security.AccessControl.FileSystemAccessRule]::new(
+            $identity, 'FullControl', $inherit, 'None', 'Allow')
+        $acl.AddAccessRule($rule)
+        $type::SetAccessControl($path, $acl)
+        $acl = $type::GetAccessControl($path)
+    }
+    $allowed = @($acl.GetAccessRules($true, $true, $sidType) |
+        Where-Object AccessControlType -eq 'Allow')
+    if (($write -and !$acl.AreAccessRulesProtected) -or !$allowed.Count -or
+        @($allowed | Where-Object IdentityReference -ne $identity).Count) {
+        throw 'Unexpected access rights'
+    }
+}
+if ($env:PPR_ACL_DIRECTORY) {
+    Check-Acl $env:PPR_ACL_DIRECTORY $true $true
+    Check-Acl $env:PPR_ACL_FILE $true $false
+} else {
+    Check-Acl $env:PPR_ACL_FILE $false $false
+}
+`;
+
+function windowsAcl(file: string, dir?: string): void {
+  const shell = join(process.env.SystemRoot ?? 'C:/Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+  try {
+    execFileSync(shell, ['-NoProfile', '-NonInteractive', '-Command', aclScript], {
+      env: { ...process.env, PPR_ACL_FILE: file, PPR_ACL_DIRECTORY: dir ?? '' },
+      stdio: 'pipe',
+      windowsHide: true,
+    });
+  } catch {
+    throw new CliError('Expected owner-only Windows permissions at ' + file);
+  }
 }
 
 class Disk {
@@ -91,7 +145,6 @@ class Disk {
   #ensure(): void {
     mkdirSync(this.dir, { recursive: true, mode: 0o700 });
     checkPrivate(this.dir, true);
-    if (process.platform === 'win32') protectWindowsDirectory(this.dir);
   }
 
   protected read(name: string): unknown {
@@ -105,16 +158,25 @@ class Disk {
   }
 
   protected write(name: string, value: unknown): void {
+    const target = join(this.dir, name);
+    if (process.platform === 'win32') {
+      try {
+        checkPrivate(target, false);
+      } catch (error) {
+        if (!missing(error)) throw error;
+      }
+    }
     const temporary = join(this.dir, '.' + randomUUID() + '.tmp');
     const file = openSync(temporary, 'wx', 0o600);
     try {
       try {
+        if (process.platform === 'win32') windowsAcl(temporary, this.dir);
         writeFileSync(file, JSON.stringify(value, null, 2) + '\n');
         fsyncSync(file);
       } finally {
         closeSync(file);
       }
-      renameSync(temporary, join(this.dir, name));
+      renameSync(temporary, target);
       if (process.platform !== 'win32') {
         const directory = openSync(this.dir, 'r');
         try {
@@ -201,7 +263,9 @@ export class State extends Disk {
     const raw = this.read('pending-create.json');
     if (raw === undefined) return;
     if (!object(raw) || raw.schemaVersion !== 1 || typeof raw.pem !== 'string' ||
-        typeof raw.idempotencyKey !== 'string' || !object(raw.request)) {
+        typeof raw.idempotencyKey !== 'string' || !object(raw.request) ||
+        (raw.resourceId !== undefined && !validSandboxId(raw.resourceId)) ||
+        (raw.cleanupPid !== undefined && !validPid(raw.cleanupPid))) {
       throw new CliError('Unreadable pending create. Use a compatible ppr version to recover it.');
     }
     return raw as unknown as PendingCreate;
@@ -223,6 +287,10 @@ export class State extends Disk {
   finish(record: PendingCreate, binding: SavedBinding): void {
     this.change(() => {
       if (this.pending()?.idempotencyKey !== record.idempotencyKey) return;
+      if (record.cleanupPid) {
+        const cleanup: CleanupRecord = { schemaVersion: 1, sandboxId: binding.id, ownerPid: record.cleanupPid };
+        this.write('cleanup-' + binding.id + '.json', cleanup);
+      }
       this.write('binding-' + binding.id + '.json', binding);
       this.remove(join(this.dir, 'pending-create.json'));
     });
@@ -243,12 +311,43 @@ export class State extends Disk {
     return raw as unknown as SavedBinding;
   }
 
-  removeBinding(id: string, baseUrl: string): void {
-    const name = 'binding-' + id + '.json';
-    if (!this.read(name)) return;
-    this.change(() => {
+  cleanupRecords(): CleanupRecord[] {
+    let names: string[];
+    try {
+      checkPrivate(this.dir, true);
+      names = readdirSync(this.dir);
+    } catch (error) {
+      if (missing(error)) return [];
+      throw error;
+    }
+    return names.filter(name => /^cleanup-[0-9a-f-]+\.json$/.test(name)).flatMap(name => {
       const raw = this.read(name);
-      if (object(raw) && raw.schemaVersion === 1 && raw.baseUrl === baseUrl) this.remove(join(this.dir, name));
+      if (raw === undefined) return [];
+      if (!object(raw) || raw.schemaVersion !== 1 || !validSandboxId(raw.sandboxId) ||
+          name !== 'cleanup-' + raw.sandboxId + '.json' || !validPid(raw.ownerPid)) {
+        throw new CliError('Unreadable run cleanup record. Use a compatible ppr version to recover it.');
+      }
+      return [raw as unknown as CleanupRecord];
+    });
+  }
+
+  confirmDeleted(id: string, baseUrl: string): void {
+    const bindingName = 'binding-' + id + '.json';
+    const cleanupName = 'cleanup-' + id + '.json';
+    if (this.pending()?.resourceId !== id && !this.read(cleanupName) && !this.read(bindingName)) return;
+    this.change(() => {
+      const binding = this.read(bindingName);
+      if (object(binding) && binding.schemaVersion === 1 && binding.baseUrl === baseUrl) {
+        this.remove(join(this.dir, bindingName));
+      }
+      const cleanup = this.read(cleanupName);
+      if (object(cleanup) && cleanup.schemaVersion === 1 && cleanup.sandboxId === id) {
+        this.remove(join(this.dir, cleanupName));
+      }
+      const pending = this.pending();
+      if (pending?.baseUrl === baseUrl && pending.resourceId === id) {
+        this.remove(join(this.dir, 'pending-create.json'));
+      }
     });
   }
 }

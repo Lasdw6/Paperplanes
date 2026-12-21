@@ -12,3 +12,9 @@ test('public Node SDK declarations match the reviewed API', async () => {
   }
   assert.deepEqual(actual, expected, 'Review declaration changes and update the fixture for intentional public API changes');
 });
+
+test('the embedded version matches the npm package', async () => {
+  const { version } = await import('../dist/version.js');
+  const metadata = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'));
+  assert.equal(version, metadata.version);
+});
