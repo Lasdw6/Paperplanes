@@ -105,6 +105,61 @@ class ClientTest(unittest.TestCase):
     def requests(self):
         return [(method, path) for method, path, _, _ in self.server.received]
 
+    def test_cursor_pages_preserve_additive_fields_and_states(self):
+        sandboxes = {"items": [{"id": SANDBOX_ID, "state": "hibernating"}], "next_cursor": "a+/#", "new": True}
+        profiles = {"items": [{"id": "agent", "data_operations": ["exec", "future_operation"]}], "next_cursor": None}
+        self.queue(Reply(200, sandboxes), Reply(200, profiles))
+        self.assertEqual(self.client.list_sandboxes(limit=1, cursor="a+/#", region="us-east-2",
+                                                     state="hibernating", profile="agent", workload="work"), sandboxes)
+        self.assertEqual(self.client.list_profiles(cursor="a+/#"), profiles)
+        self.assertEqual(self.requests(), [
+            ("GET", "/v1/sandboxes?limit=1&cursor=a%2B%2F%23&workload=work&state=hibernating&profile=agent&region=us-east-2"),
+            ("GET", "/v1/profiles?cursor=a%2B%2F%23"),
+        ])
+
+    def test_operation_lookup_and_poll_allow_new_states(self):
+        operation = {"id": OPERATION_ID, "state": "queued", "kind": "new_operation", "additional": {"value": 1}}
+        self.queue(Reply(200, operation), Reply(202, operation, {"Location": OPERATION_PATH, "Retry-After": "0"}),
+                   Reply(200, operation, {"Retry-After": "0"}), succeeded(),
+                   Reply(200, {"id": SANDBOX_ID}, {"ETag": '"2"'}))
+        self.assertEqual(self.client.get_operation(OPERATION_ID), operation)
+        self.assertEqual(self.client.patch_sandbox(SANDBOX_ID, {"metadata": {}}, etag='"1"').etag, '"2"')
+
+    def test_operation_errors_keep_bounded_diagnostics(self):
+        self.queue(Reply(200, {"id": OPERATION_ID, "state": "failed",
+                               "error": {"code": "future_error", "message": "untrusted diagnostics"}}))
+        self.assertEqual(self.client.get_operation(OPERATION_ID)["error"], {"code": "unexpected_response"})
+        self.queue(Reply(200, {"id": OPERATION_ID, "state": "succeeded", "resource_id": "wrong"}))
+        with self.assertRaises(PaperplanesError):
+            self.client.get_operation(OPERATION_ID)
+        self.queue(error_reply(400, "future_error"))
+        with self.assertRaises(PaperplanesError) as failure:
+            self.client.list_profiles()
+        self.assertEqual((failure.exception.code, failure.exception.status), ("unexpected_response", 400))
+
+    def test_exchange_access_uses_dpop_nonce_and_checks_credentials(self):
+        key = DpopKey.generate()
+        token = credential(key.thumbprint, int(time()) + 60)
+        client = self.new_client(runtime_origins={ORIGIN: None})
+        self.queue(Reply(401, {"error": {"code": "use_dpop_nonce"}}, {"DPoP-Nonce": "retry"}),
+                   Reply(200, {**token, "new_field": True}))
+        runtime = client.exchange_access(SANDBOX_ID, key, ["exec"])
+        self.assertEqual(runtime.binding, RuntimeBinding(SANDBOX_ID, ORIGIN, "stub-grant", key))
+        self.assertEqual(self.requests(), [("POST", f"{SANDBOX_PATH}/access-tokens")] * 2)
+        _, _, headers, body = self.server.received[-1]
+        self.assertEqual(jwt_payload(headers["DPoP"])["nonce"], "retry")
+        self.assertEqual(json.loads(body), {"operations": ["exec"]})
+
+        for bad in ({**token, "origin": "https://other.example.invalid"}, {**token, "token_type": "Bearer"},
+                    credential(DpopKey.generate().thumbprint, int(time()) + 60)):
+            with self.subTest(origin=bad["origin"], token_type=bad["token_type"]):
+                self.queue(Reply(200, bad))
+                with self.assertRaises(PaperplanesError) as raised:
+                    client.exchange_access(SANDBOX_ID, key, ["exec"])
+                if bad["origin"] != ORIGIN:
+                    self.assertIn("https://other.example.invalid", str(raised.exception))
+                    self.assertIn("PAPERPLANES_RUNTIME_ORIGIN", str(raised.exception))
+
     def test_revision_mismatch_surfaces_stale_etag_without_retry(self):
         self.queue(error_reply(409, "revision_mismatch"))
         with self.assertRaises(PaperplanesError) as raised:

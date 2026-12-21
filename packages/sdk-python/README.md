@@ -1,10 +1,45 @@
 # Paperplanes Python SDK
 
-Install the Python 3.10+ package from this checkout.
+## Installation
+
+The SDK requires Python 3.10 or later. The first PyPI release is pending.
+Install from the repository root for now.
 
 ```sh
 python -m pip install ./packages/sdk-python
 ```
+
+## Quickstart
+
+Set `PAPERPLANES_API_KEY` and pin your enrolled HTTPS runtime origin with
+`PAPERPLANES_RUNTIME_ORIGIN`. Use a key with create, read, update and data access
+scopes. Set `PAPERPLANES_DELETE_KEY` if cleanup requires a separate key.
+
+```python
+from paperplanes import Sandbox
+
+with Sandbox.create() as sandbox:
+    result = sandbox.run("printf", ["hello"])
+    print(result["stdout"])
+```
+
+`Sandbox.create()` uses the `agent` profile unless you supply `profile_id` or set
+`PAPERPLANES_PROFILE`. Set `PAPERPLANES_BASE_URL` to your control URL, including
+`/v1`, for a self-hosted install. To trust a private runtime CA, supply
+`runtime_ca_file` or set `PAPERPLANES_RUNTIME_CA_FILE`.
+
+`run` accepts `cwd`, `env`, and `timeout_ms`. Guest failures return an
+`exit_code` alongside `stdout` and `stderr`. Use `read_file` and `write_file`
+with bytes, and `extend(seconds)` to add time to the current lease. Closing a
+created sandbox deletes it. `Sandbox.connect(sandbox_id, key=original_key)`
+requires the originating key and `sandboxes:connect` plus the requested data
+scopes. Use `sandbox.binding.key` for an in-process connection or configure
+`PAPERPLANES_DPOP_KEY_FILE` with the original private key in PKCS#8 PEM format.
+Creation also uses that key if configured. Keep the private key in a credential
+store for cross-process use. A connected sandbox stays running on context exit.
+Call `kill()` to delete it explicitly.
+
+## Low-level client
 
 Use a Paperplanes account key with create, read, update, and the requested
 data scopes. Pin the HTTPS origin from your enrollment. For a private runtime,
@@ -74,5 +109,15 @@ store and pass the binding to `client.open_runtime(binding)`. This renews
 against the pinned runtime without a control-plane request. Both the original
 lease and local revocations apply.
 
-See the [migration guide](../../docs/migration.md) and
-[migration fixture contract](../../contracts/sdk-migration/v1/README.md).
+`list_sandboxes` and `list_profiles` return cursor pages. Pass the returned
+`next_cursor` as `cursor` until it is `None`. Use `get_operation` to inspect a
+lifecycle operation and `exchange_access(sandbox_id, key, operations)` to obtain
+runtime access for an existing sandbox.
+
+Response dictionaries can contain additional fields and state values. An
+unrecognized lifecycle operation state remains unresolved during polling, up
+to the configured deadline. Unknown server error codes use the bounded
+`unexpected_response` diagnostic.
+
+See the [migration guide](https://github.com/Lasdw6/Paperplanes/blob/main/docs/migration.md)
+and [migration fixture contract](https://github.com/Lasdw6/Paperplanes/blob/main/contracts/sdk-migration/v1/README.md).

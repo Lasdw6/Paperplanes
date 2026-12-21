@@ -31,11 +31,16 @@ _ERROR_CODES = {
 
 
 class PaperplanesError(Exception):
-    def __init__(self, code: str, *, status: int | None = None, transport: str | None = None):
+    def __init__(self, code: str, *, status: int | None = None, transport: str | None = None,
+                 runtime_origin: str | None = None):
         self.code = code
         self.status = status
         self.transport = transport
-        super().__init__(f"Paperplanes request failed ({code})")
+        self.runtime_origin = runtime_origin
+        message = f"Paperplanes request failed ({code})"
+        if runtime_origin is not None:
+            message += f". Pin runtime origin {runtime_origin} with runtime_origins or PAPERPLANES_RUNTIME_ORIGIN"
+        super().__init__(message)
 
 
 def matches(pattern: str, value: object) -> bool:

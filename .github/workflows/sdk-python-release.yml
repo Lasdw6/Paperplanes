@@ -1,0 +1,109 @@
+name: Python SDK release
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/sdk-python-release.yml'
+      - 'packages/sdk-python/**'
+      - 'contracts/sdk-migration/v1/**'
+      - 'LICENSE'
+  push:
+    branches: [main]
+    tags: ['sdk-python-v*']
+    paths:
+      - '.github/workflows/sdk-python-release.yml'
+      - 'packages/sdk-python/**'
+      - 'contracts/sdk-migration/v1/**'
+      - 'LICENSE'
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
+        with:
+          python-version: '3.14'
+      - name: Match package version to release tag
+        if: github.ref_type == 'tag'
+        run: |
+          python - <<'PY'
+          import os
+          import tomllib
+
+          with open("packages/sdk-python/pyproject.toml", "rb") as project:
+              version = tomllib.load(project)["project"]["version"]
+          expected = f"sdk-python-v{version}"
+          if os.environ["GITHUB_REF_NAME"] != expected:
+              raise SystemExit(f"Expected release tag {expected}")
+          PY
+      - name: Build and check the source and wheel distributions
+        run: |
+          cmp LICENSE packages/sdk-python/LICENSE
+          python -m pip install build twine
+          python -m build --outdir dist packages/sdk-python
+          python -m twine check --strict dist/*
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: python-sdk-distributions
+          path: dist/*
+          if-no-files-found: error
+
+  test-wheel:
+    needs: package
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python-version: ['3.10', '3.14']
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
+        with:
+          python-version: ${{ matrix.python-version }}
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: python-sdk-distributions
+          path: dist
+      - name: Install and test the wheel in a clean virtual environment
+        run: |
+          python -m venv "$RUNNER_TEMP/python-sdk-venv"
+          venv_python="$RUNNER_TEMP/python-sdk-venv/bin/python"
+          "$venv_python" -m pip install dist/*.whl
+          "$venv_python" -m pip check
+          "$venv_python" -I -c '
+          from importlib.metadata import distribution
+          from importlib.resources import files
+          from paperplanes import PaperplanesClient, Sandbox
+
+          dist = distribution("paperplanes-sdk")
+          assert files("paperplanes").joinpath("py.typed").is_file()
+          assert dist.metadata["License-Expression"] == "Apache-2.0"
+          assert any(str(path).endswith(".dist-info/licenses/LICENSE") for path in dist.files)
+          client = PaperplanesClient(api_key="pp_live_ci.fixture.example",
+                                     runtime_origins={"https://runtime.example.invalid": None})
+          assert client.prepare_create({"profile_id": "agent", "access": {"operations": ["exec"]}}).key
+          assert callable(Sandbox.create)
+          '
+          "$venv_python" -B -m unittest discover -s packages/sdk-python/tests
+
+  publish-pypi:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/sdk-python-v')
+    needs: test-wheel
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: python-sdk-distributions
+          path: dist
+      - name: Publish the tested distributions using PyPI Trusted Publishing
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
