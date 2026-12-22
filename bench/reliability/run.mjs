@@ -832,12 +832,13 @@ async function faultRun(scheduled) {
   const cohortReady = name !== 'kill-vmm' || await waitForVmmCohort(currentCandidates, cohortDeadline());
   if (!active()) return;
   let candidate = name === 'crash-host' || name === 'kill-vmm' ? [] : currentCandidates();
-  let victim;
+  let victims = [];
   let vmmSelection;
   const releaseVmmSelection = () => {
-    if (!victim) return;
-    delete victim.pendingVmmLoss;
-    vmmSelection?.resolve();
+    if (!vmmSelection) return;
+    for (const vm of victims) delete vm.pendingVmmLoss;
+    vmmSelection.resolve();
+    vmmSelection = undefined;
   };
   const start = Date.now();
   const faultStarted = performance.now();
@@ -962,21 +963,21 @@ async function faultRun(scheduled) {
         candidate = liveCohort();
         const eligible = killVmmTargets(candidate).toSorted((a, b) => a.role.localeCompare(b.role));
         if (!eligible.length) continue;
-        victim = eligible[randomInt(eligible.length)];
+        victims = hook ? eligible : [eligible[randomInt(eligible.length)]];
         break;
       }
       if (!active()) return;
-      if (!victim) {
+      if (!victims.length) {
         missingCohort();
         return;
       }
       for (const { id } of candidate) before.add(id);
       beforeHost = lastHost;
-      fault.vmm_targets = [victim.id];
+      fault.vmm_targets = victims.map(({ id }) => id);
     }
     // Preparation can outlast the measurement. There are no waits from here to dispatch.
     if (!active()) return;
-    const args = ['fault', name, '--hold', String(hold), ...(victim ? ['--sandbox', victim.id] : [])];
+    const args = ['fault', name, '--hold', String(hold), ...victims.flatMap(({ id }) => ['--sandbox', id])];
     const injectingAt = Date.now();
     fault.injection_unix_ms = injectingAt;
     const dispatch = performance.now();
@@ -986,10 +987,10 @@ async function faultRun(scheduled) {
         const vm = live.get(id);
         if (vm) vm.plannedLoss = true;
       }
-    } else if (victim) {
-      // The selected lane waits for host confirmation before issuing any new guest work.
+    } else if (victims.length) {
+      // A custom hook can choose any eligible victim. Those lanes wait for its result.
       vmmSelection = Promise.withResolvers();
-      victim.pendingVmmLoss = vmmSelection.promise;
+      for (const vm of victims) vm.pendingVmmLoss = vmmSelection.promise;
     }
     if (service) generationDeadline = Math.min(deadline, dispatch + spec.max_ms + (spec.pilot ? hold * 1000 : 0));
     record({ operation: 'fault', outcome: 'inject', name, fault: fault.index, time_ms: injectingAt,

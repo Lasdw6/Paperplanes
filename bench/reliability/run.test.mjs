@@ -151,7 +151,7 @@ test('fixture selects a dispatched CI victim and only waits for removed IDs', ()
 async function runFaultScenario(t, name, admissionLimit,
   { probeInterruption, retirement, replayRetiredProbe, lockedConfirmation, restartHook,
     seconds = 1800, faultAt = 15, postRecoveryLoss, preexistingPid, collateralDeath, failPause, reattachNode,
-    naturalFinish = false, cloneFailure = false, parkedVmmVictim = false, vmmCohort, vmmInventory } = {}) {
+    naturalFinish = false, cloneFailure = false, parkedVmmVictim = false, parkedVmmHook = false, vmmCohort, vmmInventory } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'paperplanes-probes-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const out = join(dir, 'soak');
@@ -168,7 +168,8 @@ async function runFaultScenario(t, name, admissionLimit,
   const handoff = vmmCohort === 'handoff';
   const delayedAgent = vmmCohort === 'delete-failures';
   const noSentinel = vmmCohort === 'timeout';
-  if (handoff || parkedVmmVictim || collateralDeath) {
+  const parkedVictim = parkedVmmVictim || parkedVmmHook;
+  if (handoff || parkedVictim || collateralDeath) {
     writeFileSync(runnerSetup, `
 import crypto from 'node:crypto';
 import { writeFileSync } from 'node:fs';
@@ -176,7 +177,8 @@ import { syncBuiltinESMExports } from 'node:module';
 import timers from 'node:timers/promises';
 
 // The runner orders eligible victims by role before sampling one.
-if (${parkedVmmVictim}) crypto.randomInt = (count) => count - 1;
+if (${parkedVmmHook}) crypto.randomInt = () => 0;
+else if (${parkedVmmVictim}) crypto.randomInt = (count) => count - 1;
 if (${Boolean(collateralDeath)}) crypto.randomInt = (count) => Math.min(1, count - 1);
 if (${handoff}) {
   const sleep = timers.setTimeout;
@@ -213,7 +215,7 @@ process.exitCode = 101;
     'paperplanes-server': { sha256: runtimeSha, flags: { '--max-sandboxes': String(admissionLimit) } },
   } };
   writeFileSync(density, JSON.stringify({ tier: 'agent', completed_at: true,
-    knee: { last_pass: collateralDeath || parkedVmmVictim ? 4 : reattachNode ? 3 : name === 'kill-vmm' ? 2 : 1 }, host: metadata }));
+    knee: { last_pass: collateralDeath || parkedVictim ? 4 : reattachNode ? 3 : name === 'kill-vmm' ? 2 : 1 }, host: metadata }));
   const plan = join(dir, 'plan.json');
   const hook = join(dir, 'restart-hook');
   if (name === 'upgrade') {
@@ -242,6 +244,15 @@ setTimeout(() => {
       ({ requested_ms, completed_ms: requested_ms + 1, boot_id: id }))])) }));
 }, 250);
 `, { mode: 0o755 });
+  } else if (parkedVmmHook) {
+    writeFileSync(hook, `#!/usr/bin/env node
+const { execFileSync } = require('node:child_process');
+const { markers, hold_seconds } = JSON.parse(process.env.PP_RELIABILITY_CONTEXT);
+const victim = markers.find(({ role }) => role === 'parked');
+if (!victim) throw new Error('Fixture requires an eligible parked guest');
+process.stdout.write(execFileSync(${JSON.stringify(join(dir, 'sudo'))},
+  ['-n', 'python3', '-B', '/fake/host.py', 'fault', 'kill-vmm', '--hold', String(hold_seconds), '--sandbox', victim.id]));
+`, { mode: 0o755 });
   } else if (restartHook) {
     writeFileSync(hook, `#!/usr/bin/env node
 const fs = require('node:fs');
@@ -252,7 +263,7 @@ console.log(JSON.stringify(result));
 `, { mode: 0o755 });
   }
   writeFileSync(plan, JSON.stringify(name ? [{ name, at: faultAt, hold: 8,
-    hook: restartHook || name === 'upgrade' ? [hook] : undefined }] : []));
+    hook: restartHook || parkedVmmHook || name === 'upgrade' ? [hook] : undefined }] : []));
   const eventsFile = join(out, 'events.jsonl');
   const hostFile = join(out, 'host.jsonl');
   const staleRows = new Map();
@@ -316,7 +327,7 @@ else if (action === 'fault') {
   const dispatched = process.argv.slice(10).filter((_, i) => i % 2 === 1);
   const ciIds = fs.existsSync(collateralFile) ? JSON.parse(fs.readFileSync(collateralFile, 'utf8')) : [];
   const { active } = JSON.parse(fs.readFileSync(${JSON.stringify(liveFile)}, 'utf8'));
-  const parked = ${parkedVmmVictim} && dispatched.find(id => active[id]?.labels['bench.reliability.role'] === 'parked');
+  const parked = ${parkedVictim} && dispatched.find(id => active[id]?.labels['bench.reliability.role'] === 'parked');
   const { victim, removed } = parked ? { victim: parked, removed: [parked] } : fixtureDeaths(dispatched, ciIds);
   const evidence = { applied: true, active_from_ms, active_to_ms, dispatch_ms, nearly_full: name === 'near-full-sandboxes',
     ...(name === 'near-full-sandboxes' ? { reserve_bytes: 1024 * 1024 * 1024, available_bytes: 100, max_available_bytes: 100,
@@ -401,7 +412,7 @@ else if (action === 'fault') {
     const body = [];
     for await (const chunk of request) body.push(chunk);
     if (path.pathname === '/healthz') return reply(200, {});
-    if (parkedVmmVictim) {
+    if (parkedVictim) {
       const { victim } = JSON.parse(readOptional(windowFile) ?? '{}');
       if (victim && live.delete(victim)) saveLive();
       if (id && id === victim && ['pause', 'resume', 'exec'].includes(command)) {
@@ -629,7 +640,7 @@ else if (action === 'fault') {
   api.listen(0, '127.0.0.1');
   t.after(() => { api.closeAllConnections(); api.close(); });
   await once(api, 'listening');
-  const preload = handoff || parkedVmmVictim || collateralDeath ? ['--import', runnerSetup] : [];
+  const preload = handoff || parkedVictim || collateralDeath ? ['--import', runnerSetup] : [];
   const run = spawn(process.execPath, [...preload, fileURLToPath(new URL('./run.mjs', import.meta.url)), '--local',
     '--host-script', '/fake/host.py', '--density', density, '--seconds', String(seconds), '--out', out, '--fraction', '1',
     '--fault-plan', plan, '--approve-faults', '--approve-delete-created', '--probe-interval-ms', '250',
@@ -1016,6 +1027,17 @@ test('kill-vmm retires a parked lane at dispatch before the host confirms the vi
     assert.ok(events.some((event) => event.id === victim.id && event.outcome === 'planned-loss'));
     assert.equal(fault.status, 'pass');
   });
+
+test('a kill-vmm hook can choose an eligible parked victim', { ...fixtureOptions, timeout: 120_000 }, async (t) => {
+  const { report, events } = await runFaultScenario(t, 'kill-vmm', 6, { parkedVmmHook: true, faultAt: 19 });
+  const [fault] = report.faults;
+  assert.ok(fault?.injection?.victim, 'the custom injector must report its victim');
+  const { victim } = fault.injection;
+  assert.equal(events.find((event) => event.id === victim && event.operation === 'create')?.role, 'parked');
+  assert.ok(fault.vmm_targets.includes(victim), 'the reported victim must be one of the eligible targets');
+  assert.ok(events.some((event) => event.id === victim && event.outcome === 'planned-loss'));
+  assert.equal(fault.status, 'pass', JSON.stringify(fault.checks.filter(({ passed }) => !passed)));
+});
 
 test('a live upgrade resumes workload sessions before scoring their real heartbeats', { ...fixtureOptions, timeout: 120_000 }, async (t) => {
   const { report, events, samples } = await runFaultScenario(t, 'upgrade', 4, { reattachNode: true, seconds: 80, naturalFinish: true });
