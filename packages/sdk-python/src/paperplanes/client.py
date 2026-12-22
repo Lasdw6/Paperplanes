@@ -3,6 +3,7 @@
 import json
 import time
 from dataclasses import dataclass, replace
+from typing import TypedDict
 from urllib.parse import urlencode
 from uuid import uuid4
 
@@ -15,6 +16,32 @@ from ._protocol import (
 _IDEMPOTENCY_KEY = r"[!-~]{1,128}"
 _DIAGNOSTIC_OPERATION_ID = f"op_{SANDBOX_ID}"
 DEFAULT_BASE_URL = "https://api.paperplanes.sh/v1"
+
+
+class Placement(TypedDict, total=False):
+    """Require the host to match every supplied filter."""
+
+    region: str
+    zone: str
+    host_labels: dict[str, str]
+
+
+def _validate_placement(placement: object) -> None:
+    if not isinstance(placement, dict) or placement.keys() - {"region", "zone", "host_labels"}:
+        raise ValueError("placement must be a dictionary with region, zone or host_labels")
+    for field in ("region", "zone"):
+        if field in placement and not matches(IDENTIFIER, placement[field]):
+            raise ValueError(f"placement {field} must be an identifier of 1 to 128 characters")
+    if "host_labels" not in placement:
+        return
+    labels = placement["host_labels"]
+    if not isinstance(labels, dict) or len(labels) > 32:
+        raise ValueError("placement host_labels must be a dictionary with at most 32 labels")
+    for key, value in labels.items():
+        if key == "ppr.ignore" or not matches(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}", key):
+            raise ValueError("Invalid placement label key")
+        if not isinstance(value, str) or len(value) > 256:
+            raise ValueError("Each placement label value must be a string of at most 256 characters")
 
 
 def account_locator(api_key: str) -> str | None:
@@ -182,6 +209,8 @@ class PaperplanesClient:
             raise ValueError("Create requires an account API key with an account locator")
         if idempotency_key is not None and not matches(_IDEMPOTENCY_KEY, idempotency_key):
             raise ValueError("Invalid idempotency key")
+        if "placement" in input:
+            _validate_placement(input["placement"])
         body = json.loads(json_bytes(input))
         if not matches(IDENTIFIER, body.get("profile_id")):
             raise ValueError("A profile ID is required")

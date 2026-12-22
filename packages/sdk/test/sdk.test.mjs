@@ -318,6 +318,7 @@ test('ComputeSDK maps lifecycle and guest operations, with local renewal and no 
       checkSchema('CreateSandbox', body);
       assert.equal(body.profile_id, 'agent');
       assert.equal(body.timeout_seconds, 6);
+      assert.equal(Object.hasOwn(body, 'placement'), false);
       thumbprint = proof(req, url.origin + url.pathname, seen);
       assert.equal(body.access.key_thumbprint, thumbprint);
       const bootstrap = signed(thumbprint, 'pp-bootstrap+jwt', -1);
@@ -508,7 +509,8 @@ test('ComputeSDK resumes the original operation and create replay with the same 
     runtimeOrigins: { [sandbox.data_origin]: {} },
   });
   t.after(() => client.close());
-  const compute = paperplanes({ client, profileId: 'agent' });
+  const hostLabels = { pool: 'fast' };
+  const compute = paperplanes({ client, profileId: 'agent', region: 'east', zone: 'east-1a', hostLabels });
   let handle;
   const expectedFailure = error => {
     assert(error instanceof CreateRecoveryError);
@@ -519,6 +521,10 @@ test('ComputeSDK resumes the original operation and create replay with the same 
     return true;
   };
   await assert.rejects(compute.instances.create(), expectedFailure);
+  assert.deepEqual(posts[0].body.placement, {
+    region: 'east', zone: 'east-1a', host_labels: { pool: 'fast' },
+  });
+  hostLabels.pool = 'slow';
   await assert.rejects(compute.instances.create({ paperplanesCreate: handle }), expectedFailure);
   const created = await compute.instances.create({ paperplanesCreate: handle });
   assert.equal(created.instanceId, id);

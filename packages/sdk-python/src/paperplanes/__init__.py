@@ -2,7 +2,8 @@ from importlib import metadata as _metadata
 
 from ._protocol import DpopKey, PaperplanesError
 from .client import (
-    CreateHandle, CreateRecoveryError, CreatedSandbox, PaperplanesClient, RuntimeBinding, RuntimeSandbox, SandboxVersion,
+    CreateHandle, CreateRecoveryError, CreatedSandbox, PaperplanesClient, Placement, RuntimeBinding, RuntimeSandbox,
+    SandboxVersion,
 )
 from .sandbox import Sandbox
 
@@ -13,5 +14,5 @@ except (_metadata.PackageNotFoundError, OSError):
 
 __all__ = [
     "CreateHandle", "CreateRecoveryError", "CreatedSandbox", "DpopKey", "PaperplanesClient", "PaperplanesError",
-    "RuntimeBinding", "RuntimeSandbox", "Sandbox", "SandboxVersion", "__version__",
+    "Placement", "RuntimeBinding", "RuntimeSandbox", "Sandbox", "SandboxVersion", "__version__",
 ]

@@ -6,7 +6,9 @@ from collections.abc import Mapping, Sequence
 from datetime import datetime, timedelta, timezone
 
 from ._protocol import DpopKey, PaperplanesError, epoch, matches, unpinned_runtime_error
-from .client import DEFAULT_BASE_URL, PaperplanesClient, RuntimeBinding, RuntimeSandbox, SandboxVersion, account_locator
+from .client import (
+    DEFAULT_BASE_URL, PaperplanesClient, Placement, RuntimeBinding, RuntimeSandbox, SandboxVersion, account_locator,
+)
 
 
 _LOGGER = logging.getLogger(__name__)
@@ -69,6 +71,7 @@ class Sandbox:
 
     @classmethod
     def create(cls, profile_id: str | None = None, *, timeout_seconds: int | None = None,
+               placement: Placement | None = None,
                api_key: str | None = None, base_url: str | None = None,
                runtime_origins: Mapping[str, str | None] | None = None, delete_key: str | None = None,
                operations: Sequence[str] = _DEFAULT_OPERATIONS,
@@ -84,6 +87,8 @@ class Sandbox:
         request: dict = {"profile_id": profile, "access": {"operations": list(operations)}}
         if timeout_seconds is not None:
             request["timeout_seconds"] = timeout_seconds
+        if placement is not None:
+            request["placement"] = placement
         created = client.create_sandbox(request, key=key)
         assert created.runtime is not None  # create_sandbox requires a credential when access was requested.
         return cls(client, cleanup, created.runtime, owned=True)

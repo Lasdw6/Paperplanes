@@ -527,6 +527,65 @@ test('ordinary refusals leave no state and an immediate retry works', { skip: Bo
   await ok(['rm', sandbox.id]);
 });
 
+test('placement options reach create and run, and get and list report the observed region', {
+  skip: Boolean(binary),
+}, async t => {
+  const { call, ok, api } = await loggedIn(t);
+  const { usage } = await ok(['help']);
+  assert.match(usage, /create .*\[--region REGION\] \[--zone ZONE\] \[--label KEY=VALUE\]\.\.\./);
+  assert.match(usage, /run .*\[--region REGION\] \[--zone ZONE\] \[--label KEY=VALUE\]\.\.\./);
+
+  const { sandbox } = await ok(['create', '--profile', 'agent', '--region', 'east']);
+  assert.equal((await ok(['get', sandbox.id])).sandbox.region, 'test');
+  assert.equal((await ok(['list'])).items[0].region, 'test');
+  const run = await call(['--json', 'run', '--profile', 'agent', '--zone', 'east-1a',
+    '--label', 'pool=build=fast', '--label', 'flag=', ...failingGuest]);
+  assert.equal(run.code, 7, run.stderr);
+  await ok(['create', '--profile', 'agent']);
+  assert.deepEqual([...api.attempts.values()].map(({ input }) => input.placement), [
+    { region: 'east' }, { zone: 'east-1a', host_labels: { pool: 'build=fast', flag: '' } }, undefined,
+  ]);
+});
+
+test('placement rejects malformed and duplicate labels before dispatch', { skip: Boolean(binary) }, async t => {
+  const { call, api } = await loggedIn(t);
+  const failures = [
+    [['--label'], /KEY=VALUE/],
+    [['--label', 'pool'], /KEY=VALUE/],
+    [['--label', '=fast'], /KEY=VALUE/],
+    [['--label', 'ppr.ignore=fast'], /label key/],
+    [['--label', 'pool=fast', '--label', 'pool=slow'], /duplicate.*pool/i],
+    [['--label', 'pool=' + '😀'.repeat(257)], /256 characters/],
+    [Array.from({ length: 33 }, (_, i) => ['--label', `key${i}=value`]).flat(), /32 labels/],
+    [['--region', ''], /region.*identifier/],
+    [['--zone', 'east/1'], /zone.*identifier/],
+  ];
+  for (const [options, message] of failures) {
+    const result = await call(['--json', 'create', '--profile', 'agent', ...options]);
+    assert.equal(result.code, 2, result.stderr);
+    assert.match(JSON.parse(result.stderr).error.message, message);
+  }
+  const run = await call(['run', '--profile', 'agent', '--label', 'pool', ...failingGuest]);
+  assert.equal(run.code, 2, run.stderr);
+  assert.match(run.stderr, /KEY=VALUE/);
+  assert.equal(api.createPosts(), 0);
+});
+
+test('placement refusals identify no matching host and insufficient capacity', { skip: Boolean(binary) }, async t => {
+  const { call, api } = await loggedIn(t);
+  const failures = [
+    ['no_eligible_host', 'No runtime host matches the requested placement'],
+    ['capacity_exhausted', 'The runtime fleet has insufficient capacity'],
+  ];
+  for (const [code, message] of failures) {
+    api.rejectCreate({ status: 503, code });
+    const result = await call(['create', '--profile', 'agent', '--zone', 'east-1a']);
+    assert.equal(result.code, 3, result.stderr);
+    assert.equal(result.stderr, `ppr: ${message}\n`);
+  }
+  assert.equal(api.createPosts(), failures.length);
+});
+
 test('concurrent creates and runs are independent', { skip: Boolean(binary), timeout: 90_000 }, async t => {
   const { call, dir, ok, api } = await loggedIn(t);
   const width = process.platform === 'win32' ? 8 : 2;
@@ -694,9 +753,12 @@ test('run classifies create failures by their source and reconciles uncertain ou
 test('create retries with the same handle and saves the binding after an ambiguous response', { skip: Boolean(binary) }, async t => {
   const { ok, call, api } = await loggedIn(t);
   api.failInitialConfirmation(true);
-  const { sandbox } = await ok(['create', '--profile', 'agent']);
+  const { sandbox } = await ok(['create', '--profile', 'agent', '--region', 'east', '--zone', 'east-1a', '--label', 'pool=fast']);
   assert.equal(api.createPosts(), 2);
   assert.equal(api.attempts.size, 1);
+  assert.deepEqual([...api.attempts.values()][0].input.placement, {
+    region: 'east', zone: 'east-1a', host_labels: { pool: 'fast' },
+  });
   assert.equal((await call(['exec', sandbox.id, ...failingGuest])).code, 7);
   await ok(['rm', sandbox.id]);
 });

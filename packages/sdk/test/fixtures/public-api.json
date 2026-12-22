@@ -7,5 +7,5 @@
   "runtime.d.ts": "748c6372873117684a82c4df516c01bbff52d7d0d7cc77bba806226e0396767a",
   "types.d.ts": "0b1eb4557211aec8737de0996c52cfc8fdb99f6152cd17839697c4aadfd39b9d",
   "transport.d.ts": "bf58e28274101eb31d3828bf3d92a28b2540b0cc79f692a32e6259b9006b77bb",
-  "computesdk.d.ts": "d5dc3eabf94985faccdfe407d980171d9a01c12dd674c9f12f50fe71a6a7d83f"
+  "computesdk.d.ts": "0d2dfa2df72c4822803e17d8ece946a865a27c0b4954df2ec8337757634fe854"
 }
