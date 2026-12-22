@@ -226,17 +226,49 @@ class ClientTest(unittest.TestCase):
 
     def test_capacity_exhausted_create_can_be_explicitly_replayed(self):
         self.queue(error_reply(503, "capacity_exhausted"), Reply(201, {"id": SANDBOX_ID}, {"ETag": '"1"'}))
+        placement = {"region": "east", "zone": "east-1a", "host_labels": {"pool": "fast"}}
         with self.assertRaises(CreateRecoveryError) as raised:
-            self.client.create_sandbox({"profile_id": "agent"}, idempotency_key="replay/capacity+1")
+            self.client.create_sandbox({"profile_id": "agent", "placement": placement},
+                                       idempotency_key="replay/capacity+1")
         failure = raised.exception
         self.assertEqual((failure.code, failure.status), ("capacity_exhausted", 503))
         self.assertIsNone(failure.handle.operation_id)
         self.assertEqual(self.requests(), [("POST", CREATE_PATH)])
+        placement["host_labels"]["pool"] = "slow"
         self.assertEqual(self.client.resume_create(failure.handle).sandbox["id"], SANDBOX_ID)
         self.assertEqual(self.requests(), [("POST", CREATE_PATH), ("POST", CREATE_PATH)])
         for _, _, headers, body in self.server.received:
             self.assertEqual(headers["Idempotency-Key"], "replay/capacity+1")
             self.assertEqual(body, failure.handle.body)
+            self.assertEqual(json.loads(body)["placement"], {
+                "region": "east", "zone": "east-1a", "host_labels": {"pool": "fast"},
+            })
+
+    def test_create_rejects_invalid_placement_before_dispatch(self):
+        cases = (
+            (None, "placement"),
+            ({"host_id": "some-host"}, "placement"),
+            ({"region": ""}, "region"),
+            ({"zone": "east/1"}, "zone"),
+            ({"host_labels": []}, "host_labels"),
+            ({"host_labels": {1: "value"}}, "label key"),
+            ({"host_labels": {"ppr.ignore": "reserved"}}, "label key"),
+            ({"host_labels": {"a" * 65: "value"}}, "label key"),
+            ({"host_labels": {"key": 1}}, "label value"),
+            ({"host_labels": {"key": "😀" * 257}}, "label value"),
+            ({"host_labels": {str(i): "value" for i in range(33)}}, "32 labels"),
+        )
+        for placement, message in cases:
+            with self.subTest(message=message), self.assertRaisesRegex(ValueError, message):
+                self.client.create_sandbox({"profile_id": "agent", "placement": placement})
+        self.assertEqual(self.requests(), [])
+
+    def test_create_reports_no_eligible_host(self):
+        self.queue(error_reply(503, "no_eligible_host"))
+        with self.assertRaisesRegex(PaperplanesError, "no_eligible_host") as raised:
+            self.client.create_sandbox({"profile_id": "agent", "placement": {"zone": "east-1a"}})
+        self.assertEqual((raised.exception.code, raised.exception.status), ("no_eligible_host", 503))
+        self.assertEqual(self.requests(), [("POST", CREATE_PATH)])
 
     def test_polling_honors_retry_after_on_each_pending_response(self):
         self.queue(pending("12"), Reply(200, {"id": OPERATION_ID, "state": "pending"}, {"Retry-After": "23"}),

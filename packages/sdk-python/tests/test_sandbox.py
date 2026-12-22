@@ -6,7 +6,8 @@ from pathlib import Path
 from unittest.mock import Mock, call, patch
 
 from paperplanes import (
-    CreateHandle, CreateRecoveryError, CreatedSandbox, DpopKey, PaperplanesError, RuntimeBinding, Sandbox, SandboxVersion,
+    CreateHandle, CreateRecoveryError, CreatedSandbox, DpopKey, PaperplanesError, Placement, RuntimeBinding, Sandbox,
+    SandboxVersion,
 )
 
 
@@ -53,6 +54,16 @@ class SandboxTest(unittest.TestCase):
         with patch.dict(os.environ, clear=True):
             with self.assertRaisesRegex(ValueError, "original DPoP key"):
                 Sandbox.connect(SANDBOX_ID)
+
+    def test_create_forwards_placement(self):
+        placement: Placement = {"region": "east", "zone": "east-1a", "host_labels": {"pool": "fast"}}
+        with patch.dict(os.environ, {}, clear=True), patch("paperplanes.sandbox.PaperplanesClient",
+                                                           return_value=self.client):
+            Sandbox.create("agent", api_key="fixture", runtime_origins={ORIGIN: None}, placement=placement)
+        self.client.create_sandbox.assert_called_once_with({
+            "profile_id": "agent", "access": {"operations": ["exec", "files:read", "files:write"]},
+            "placement": placement,
+        }, key=None)
 
     def test_create_and_connect_honor_explicit_file_scope(self):
         with patch.dict(os.environ, {}, clear=True), patch("paperplanes.sandbox.PaperplanesClient",

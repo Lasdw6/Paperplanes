@@ -11,6 +11,8 @@ export interface PaperplanesProviderConfig {
   profiles?: Readonly<Record<string, string>>;
   dataOperations?: readonly DataOperation[];
   region?: string;
+  zone?: string;
+  hostLabels?: Readonly<Record<string, string>>;
 }
 
 interface Instance {
@@ -67,11 +69,14 @@ const definePaperplanes = defineProvider<Instance, PaperplanesProviderConfig>({
         if (timeout !== undefined && (!Number.isSafeInteger(timeout) || timeout <= 0)) {
           throw new RangeError('ComputeSDK timeout must be a positive duration in milliseconds');
         }
+        const { region, zone, hostLabels } = config;
         const { sandbox } = await config.client.createSandbox({
           profile_id: profile,
           ...(timeout !== undefined ? { timeout_seconds: Math.ceil(timeout / 1000) } : {}),
           ...(options?.metadata !== undefined ? { metadata: options.metadata } : {}),
-          ...(config.region ? { placement: { region: config.region } } : {}),
+          ...(region || zone !== undefined || hostLabels !== undefined
+            ? { placement: { region: region || undefined, zone, host_labels: hostLabels } }
+            : {}),
           access: { operations: config.dataOperations ?? defaultOperations },
         }, { signal });
         return instance(config.client, sandbox.id);
