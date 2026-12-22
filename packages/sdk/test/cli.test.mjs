@@ -244,7 +244,7 @@ test('the built CLI keeps config, pins, recovery and access across processes', {
     assert.equal(result.stderr, '');
     return JSON.parse(result.stdout);
   };
-  assert.equal((await ok(['version'])).version, '0.2.0');
+  assert.equal((await ok(['version'])).version, '0.3.0');
   assert.deepEqual(await ok(['login', '--key-stdin', '--base-url', api.baseUrl], { input: key + '\n' }), {
     configured: true, baseUrl: api.baseUrl,
   });
