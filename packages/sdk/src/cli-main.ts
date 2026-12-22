@@ -9,7 +9,7 @@ import { Writable } from 'node:stream';
 import { parseArgs } from 'node:util';
 import {
   CreateRecoveryError, DpopKey, PaperplanesClient, PaperplanesError,
-  type CreatedSandbox, type ExecResult, type RuntimeBinding, type SandboxVersion,
+  type CreatedSandbox, type CreateSandbox, type ExecResult, type RuntimeBinding, type SandboxVersion,
 } from './index.js';
 import { accountLocator, createRefusals } from './create.js';
 import { CliError, State, Store, type Pins } from './cli-store.js';
@@ -28,17 +28,23 @@ const help = `ppr [--json] <command>
   version
   pin <origin> [--ca FILE] [--replace]
   profiles [--limit N] [--cursor CURSOR]
-  create --profile ID [--lease DURATION]
+  create --profile ID [--lease DURATION] [--region REGION] [--zone ZONE] [--label KEY=VALUE]...
   list | ls [--limit N] [--cursor CURSOR]
   get | info <id>
   extend <id> <duration>
   rm <id...>
   exec <id> [--cwd DIR] [--env K=V]... [--timeout DURATION] -- <cmd...>
-  run --profile ID [--lease DURATION] [--cwd DIR] [--env K=V]... [--timeout DURATION] [--keep] -- <cmd...>
+  run --profile ID [--lease DURATION] [--region REGION] [--zone ZONE] [--label KEY=VALUE]...
+      [--cwd DIR] [--env K=V]... [--timeout DURATION] [--keep] -- <cmd...>
   cp <src> <dst>  (a guest path is <id>:/absolute/path)
 
-Durations use ms, s, m or h, for example 30s. Whole seconds are required for leases.`;
-const createFlags = { profile: { type: 'string' }, lease: { type: 'string' } } as const;
+Durations use ms, s, m or h, for example 30s. Whole seconds are required for leases.
+Placement requires the host to match every supplied region, zone and label filter.`;
+const createFlags = {
+  profile: { type: 'string' }, lease: { type: 'string' }, region: { type: 'string' }, zone: { type: 'string' },
+  label: { type: 'string', multiple: true },
+} as const;
+type CreateFlags = { profile?: string; lease?: string; region?: string; zone?: string; label?: string[] };
 const execFlags = {
   cwd: { type: 'string' }, env: { type: 'string', multiple: true }, timeout: { type: 'string' },
 } as const;
@@ -63,7 +69,11 @@ function parse<T extends NonNullable<Parameters<typeof parseArgs>[0]>['options']
   let parsed;
   try {
     parsed = parseArgs({ args, allowPositionals: true, options: { ...options, json: { type: 'boolean' } } });
-  } catch {
+  } catch (error) {
+    if (error instanceof Error && 'code' in error && error.code === 'ERR_PARSE_ARGS_INVALID_OPTION_VALUE' &&
+        /^Option '--label(?: <value>)?'/.test(error.message)) {
+      throw new CliError('Expected --label KEY=VALUE');
+    }
     throw new CliError('Invalid options for ' + command + '. See ppr help.');
   }
   if (parsed.positionals.length < minimum || parsed.positionals.length > maximum ||
@@ -259,18 +269,48 @@ function createFailure(error: CreateRecoveryError, uncertain = !createRefusals.h
   return new PaperplanesError(error.code, message + guidance, { ...error.options, resourceId: sandboxId, operationId });
 }
 
+function createRequest({ profile, lease, region, zone, label = [] }: CreateFlags): CreateSandbox {
+  const profileId = profile ?? process.env.PAPERPLANES_PROFILE;
+  if (!profileId) throw new CliError('Set --profile or PAPERPLANES_PROFILE to an installed profile');
+  const timeout = lease === undefined ? undefined : duration(lease, 1000);
+  for (const [flag, value] of [['--region', region], ['--zone', zone]] as const) {
+    if (value !== undefined && !/^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/.test(value)) {
+      throw new CliError(`${flag} requires an identifier of 1 to 128 characters`);
+    }
+  }
+  if (label.length > 32) throw new CliError('Specify at most 32 labels');
+  const labels = new Map<string, string>();
+  for (const entry of label) {
+    const split = entry.indexOf('=');
+    if (split < 1) throw new CliError('Expected --label KEY=VALUE');
+    const key = entry.slice(0, split);
+    const value = entry.slice(split + 1);
+    if (key === 'ppr.ignore' || !/^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/.test(key)) {
+      throw new CliError('Invalid label key in --label KEY=VALUE');
+    }
+    if (labels.has(key)) throw new CliError(`Duplicate label key: ${key}`);
+    if ([...value].length > 256) throw new CliError('Label values may contain at most 256 characters');
+    labels.set(key, value);
+  }
+
+  return {
+    profile_id: profileId,
+    timeout_seconds: timeout,
+    ...(region !== undefined || zone !== undefined || labels.size
+      ? { placement: { region, zone, ...(labels.size ? { host_labels: Object.fromEntries(labels) } : {}) } }
+      : {}),
+  };
+}
+
 async function create(
-  values: { profile?: string; lease?: string },
+  request: CreateSandbox,
   { auth = session(), forRun = false, save = true } = {},
 ): Promise<{ version: SandboxVersion; connection: ConnectedSandbox }> {
   if (!Object.keys(pins()).length) throw new CliError('Pin your enrolled HTTPS runtime first with ppr pin <origin>');
-  const profile = values.profile ?? process.env.PAPERPLANES_PROFILE;
-  if (!profile) throw new CliError('Set --profile or PAPERPLANES_PROFILE to an installed profile');
-  const lease = values.lease === undefined ? undefined : duration(values.lease, 1000);
   let control = openClient(auth);
   const key = await DpopKey.generate({ extractable: save });
   const handle = await control.prepareCreate({
-    profile_id: profile, timeout_seconds: lease, access: { operations: forRun ? ['exec'] : operations },
+    ...request, access: { operations: forRun ? ['exec'] : operations },
   }, { key });
   signal.throwIfAborted();
 
@@ -426,8 +466,9 @@ async function deleteSandbox(control: PaperplanesClient, sandboxId: string, sign
   }
 }
 
-async function run(values: { profile?: string; lease?: string; cwd?: string; env?: string[]; timeout?: string; keep?: boolean }) {
+async function run(values: CreateFlags & { cwd?: string; env?: string[]; timeout?: string; keep?: boolean }) {
   const options = runOptions(values);
+  const request = createRequest(values);
   const selected = credentials();
   const auth = session(false, selected);
   const deletion = values.keep ? undefined : openClient(session(true, selected), {});
@@ -435,7 +476,7 @@ async function run(values: { profile?: string; lease?: string; cwd?: string; env
   let result: ExecResult | undefined;
   let failure: unknown;
   try {
-    const created = await create(values, { auth, forRun: true, save: Boolean(values.keep) });
+    const created = await create(request, { auth, forRun: true, save: Boolean(values.keep) });
     sandboxId = created.version.sandbox.id;
     signal.throwIfAborted();
     result = await created.connection.run(guest[0], guest.slice(1), options);
@@ -551,7 +592,7 @@ async function main(): Promise<number> {
     }
     case 'create': {
       const { values } = parse(createFlags);
-      output((await create(values)).version);
+      output((await create(createRequest(values))).version);
       break;
     }
     case 'rm': {

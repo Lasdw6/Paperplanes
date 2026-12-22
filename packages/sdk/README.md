@@ -49,14 +49,14 @@ from a project with the SDK installed.
 ppr login
 ppr pin https://sandboxes.example.com
 ppr profiles
-ppr create --profile agent --lease 1m
+ppr create --profile agent --lease 1m --region us-east-2 --zone us-east-2a --label pool=build
 ppr list
 ppr exec SANDBOX_ID -- printf 'hello\n'
 ppr cp ./example.txt SANDBOX_ID:/tmp/example.txt
 ppr cp SANDBOX_ID:/tmp/example.txt ./copy.txt
 ppr extend SANDBOX_ID 30s
 ppr rm SANDBOX_ID
-ppr run --profile agent -- printf 'hello\n'
+ppr run --profile agent --label pool=build -- printf 'hello\n'
 ```
 
 - Feed a key to `ppr login --key-stdin` for automation. For a separate delete
@@ -77,6 +77,12 @@ ppr run --profile agent -- printf 'hello\n'
   may exist until its lease expires. Use `ppr list` and `ppr rm ID` to find
   and remove it. After a successful create, the CLI saves the private runtime
   binding needed for `exec` and `cp`. Confirmed removal clears that binding.
+- `create` and `run` accept `--region`, `--zone`, and repeatable `--label KEY=VALUE`
+  filters. The enrolled host must match every supplied filter. Use up to 32
+  distinct labels with values up to 256 characters. `get` and `list` show the
+  region reported by the API. A placement request can fail with
+  `no_eligible_host` when no host matches, or `capacity_exhausted` when the
+  matching hosts have no room.
 - `run` requests exec access and keeps its key in memory. It attempts removal
   on completion, guest failure, or Ctrl-C as soon as it knows the sandbox ID.
   A newly reported runtime origin must already be pinned for `run` to execute.
@@ -245,6 +251,9 @@ const compute = paperplanes({
   deleteClient,
   profileId: 'agent',
   profiles: { 'my-e2b-template': 'agent', 'my-daytona-template': 'agent' },
+  region: 'us-east-2',
+  zone: 'us-east-2a',
+  hostLabels: { pool: 'build' },
 });
 
 try {
@@ -259,14 +268,18 @@ try {
 }
 ```
 
+`region`, `zone`, and `hostLabels` are optional provider settings. Each supplied
+filter must match the enrolled host.
+
 If ComputeSDK create returns a `CreateRecoveryError`, resume the same create with
 `compute.instances.create({ paperplanesCreate: error.handle })`. The referenced
-handle supplies the original profile, metadata, lease, idempotency key, and DPoP
+handle supplies the original profile, metadata, placement, lease, idempotency key, and DPoP
 binding. Cancellation after dispatch can return this recovery error because
 the control API may have accepted the request.
 
 ComputeSDK get and list can inspect sandboxes visible to the account key.
-Commands and file access require the original runtime binding. It is
+Use `client.getSandbox(instance.instanceId)` to read the region reported by the
+API. Commands and file access require the original runtime binding. It is
 available automatically for sandboxes created with the same client and can
 be reopened with `openRuntime` after restart. Port URLs and previews are
 unsupported in this release. Directory listings that exceed the runtime's

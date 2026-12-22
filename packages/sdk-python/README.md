@@ -36,6 +36,17 @@ If the control endpoint uses a private CA, pass its PEM bundle as
 `control_ca_file` to `Sandbox.create()` or `Sandbox.connect()`. Both the work
 and delete clients use that bundle for control requests.
 
+To choose an enrolled host, pass a `Placement` dictionary with any combination
+of `region`, `zone`, and `host_labels`. The host must match every supplied filter.
+
+```python
+from paperplanes import Placement, Sandbox
+
+placement: Placement = {"region": "us-east-2", "zone": "us-east-2a", "host_labels": {"pool": "build"}}
+with Sandbox.create("agent", placement=placement) as sandbox:
+    print(sandbox.id)
+```
+
 `run` accepts `cwd`, `env`, and `timeout_ms`. Guest failures return an
 `exit_code` alongside `stdout` and `stderr`. Use `read_file` and `write_file`
 with bytes, and `extend(seconds)` to add time to the current lease.
@@ -79,6 +90,7 @@ cleanup = PaperplanesClient(api_key=os.environ["PAPERPLANES_DELETE_KEY"])
 created = client.create_sandbox({
     "profile_id": "agent",
     "timeout_seconds": 60,
+    "placement": {"host_labels": {"pool": "build"}},
     "access": {"operations": ["exec", "files:read", "files:write"]},
 })
 
@@ -109,12 +121,17 @@ rejects per-request CPU or resource overrides. The installed profile supplies
 
 If `create_sandbox` raises `CreateRecoveryError`, keep its `handle` and use
 `resume_create(handle)` on the same account and control endpoint within the
-24-hour replay window. Keep the handle and DPoP key in a credential store if
+24-hour replay window. The handle retains the original placement filters.
+Keep the handle and DPoP key in a credential store if
 you need recovery across processes. An ambiguous outcome may already have
 created a sandbox. Check the existing operation or sandbox before starting a
 new logical create. `PaperplanesError.code` and `.status` provide bounded
 diagnostics. On `revision_mismatch`, read the current lease and strong ETag
 before deciding whether to retry the change.
+
+Placement failures report `no_eligible_host` when no host matches or
+`capacity_exhausted` when the matching hosts have no room. `get_sandbox` and
+`list_sandboxes` expose the region reported by the API.
 
 If a create response or lifecycle operation confirms the sandbox ID before
 recovery fails, `CreateRecoveryError.resource_id` contains that ID. Catch the
