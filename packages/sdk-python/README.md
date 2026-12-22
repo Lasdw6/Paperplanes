@@ -1,10 +1,64 @@
 # Paperplanes Python SDK
 
-Install the Python 3.10+ package from this checkout.
+## Installation
+
+The SDK requires Python 3.10 or later. The first PyPI release is pending.
+Install from the repository root for now.
 
 ```sh
 python -m pip install ./packages/sdk-python
 ```
+
+## Quickstart
+
+Set `PAPERPLANES_API_KEY`, set `PAPERPLANES_PROFILE` to an installed profile, and
+pin the HTTPS runtime origin verified from enrollment with
+`PAPERPLANES_RUNTIME_ORIGIN`. Use a key with create, read, update and data
+access scopes. Set `PAPERPLANES_DELETE_KEY` if cleanup requires a separate key.
+Use work and delete keys from the same account. Environment keys apply to
+the control endpoint selected by `PAPERPLANES_BASE_URL` or the default hosted
+endpoint. To use a different endpoint, pass its `base_url`, `api_key`, and an
+optional `delete_key` explicitly.
+
+```python
+from paperplanes import Sandbox
+
+with Sandbox.create() as sandbox:
+    result = sandbox.run("printf", ["hello"])
+    print(result["stdout"])
+```
+
+You can also pass `profile_id` directly to `Sandbox.create()`. Set
+`PAPERPLANES_BASE_URL` to your control URL, including `/v1`, for a self-hosted
+install. For a private runtime CA, set `PAPERPLANES_RUNTIME_CA_FILE` to the PEM
+bundle or pass a mapping of enrolled origins to CA paths in `runtime_origins`.
+If the control endpoint uses a private CA, pass its PEM bundle as
+`control_ca_file` to `Sandbox.create()` or `Sandbox.connect()`. Both the work
+and delete clients use that bundle for control requests.
+
+`run` accepts `cwd`, `env`, and `timeout_ms`. Guest failures return an
+`exit_code` alongside `stdout` and `stderr`. Use `read_file` and `write_file`
+with bytes, and `extend(seconds)` to add time to the current lease.
+Creation and key-based reconnect request `exec`, `files:read`, and
+`files:write` by default. Pass a narrower `operations` list, such as
+`operations=["exec"]`, when your workload needs fewer permissions. A saved
+binding retains its existing grant.
+
+Use `sandbox.get_binding()` to obtain the runtime binding.
+`Sandbox.connect(sandbox_id, binding=binding)` resumes it against the pinned
+runtime. `Sandbox.connect(sandbox_id, key=original_key)` exchanges access using
+the original DPoP key and requires `sandboxes:connect` plus the requested data
+scopes. Keep bindings and private keys in protected storage for cross-process
+use.
+
+`close()` closes the local handle and `kill()` deletes the sandbox. On context
+exit, a created sandbox is deleted automatically and a connected sandbox stays
+running.
+If deletion fails after a successful context body, the delete error includes
+the sandbox ID. If the body already raised, its exception propagates and the
+SDK logs the deletion failure with the sandbox ID.
+
+## Low-level client
 
 Use a Paperplanes account key with create, read, update, and the requested
 data scopes. Pin the HTTPS origin from your enrollment. For a private runtime,
@@ -62,11 +116,25 @@ new logical create. `PaperplanesError.code` and `.status` provide bounded
 diagnostics. On `revision_mismatch`, read the current lease and strong ETag
 before deciding whether to retry the change.
 
-The SDK retries a create POST once after a connection failure, reusing its
-idempotency key, body and signer. Operation polling honors numeric `Retry-After`
-seconds with the TypeScript SDK's 2,147,483,647 ms timer cap. A missing or
-invalid value waits one second. If the wait would reach the operation deadline,
-the client raises `deadline_exceeded` without polling early.
+If a create response or lifecycle operation confirms the sandbox ID before
+recovery fails, `CreateRecoveryError.resource_id` contains that ID. Catch the
+error around the entire `with Sandbox.create(...)` statement. If you want to
+discard the confirmed sandbox, pass the ID to `PaperplanesClient.delete_sandbox`
+with a delete-scoped key for the same account and control endpoint. Keep the
+handle if you intend to resume the create.
+
+The SDK retries a create POST once after a connection failure before response
+headers, reusing its idempotency key, body and signer. An interrupted response
+body raises `transport_error` with the HTTP status in `CreateRecoveryError`.
+
+While an operation is pending, polling honors numeric `Retry-After` seconds
+with the TypeScript SDK's 2,147,483,647 ms timer cap. A missing or invalid value
+waits one second. A wait that would reach the operation deadline raises
+`deadline_exceeded`. If a create poll receives HTTP 429, both
+`PaperplanesClient.create_sandbox()` and `Sandbox.create()` return the error
+to the caller with the recovery handle, `operation_id`, and
+`retry_after_ms` when the server supplied a valid delay. Resume the existing
+create with its handle after the delay.
 
 The client refreshes direct credentials against the runtime. To continue after
 a restart, restore the original `RuntimeBinding` and P-256 key from a credential
@@ -74,5 +142,18 @@ store and pass the binding to `client.open_runtime(binding)`. This renews
 against the pinned runtime without a control-plane request. Both the original
 lease and local revocations apply.
 
-See the [migration guide](../../docs/migration.md) and
-[migration fixture contract](../../contracts/sdk-migration/v1/README.md).
+`list_sandboxes` and `list_profiles` return cursor pages. Pass the returned
+`next_cursor` as `cursor` until it is `None`. Use `get_operation` to inspect a
+lifecycle operation and `exchange_access(sandbox_id, key, operations)` to obtain
+runtime access for an existing sandbox.
+
+Response dictionaries can contain additional fields and state values. An
+unrecognized lifecycle operation state remains unresolved during polling, up
+to the configured deadline. Unknown server error codes use the bounded
+`unexpected_response` diagnostic.
+
+See the [migration guide](https://github.com/Lasdw6/Paperplanes/blob/main/docs/migration.md)
+and [migration fixture contract](https://github.com/Lasdw6/Paperplanes/blob/main/contracts/sdk-migration/v1/README.md).
+The SDK follows the shared [service API compatibility policy](https://github.com/Lasdw6/Paperplanes/blob/main/packages/sdk/COMPATIBILITY.md#service-versions).
+`paperplanes.__version__` reports the installed distribution version, or
+`0+unknown` when the distribution metadata is unavailable.

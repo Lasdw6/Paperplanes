@@ -8,12 +8,19 @@ from uuid import uuid4
 
 from ._protocol import (
     ETAG, IDENTIFIER, SANDBOX_ID, Credential, DpopKey, PaperplanesError, Response, Transport,
-    checked_origin, epoch, json_bytes, matches, server_error, with_nonce,
+    checked_origin, epoch, json_bytes, matches, server_error, unpinned_runtime_error, with_nonce,
 )
 
 
 _IDEMPOTENCY_KEY = r"[!-~]{1,128}"
-_MAX_RETRY_DELAY_SECONDS = 2_147_483_647 / 1000
+_DIAGNOSTIC_OPERATION_ID = f"op_{SANDBOX_ID}"
+DEFAULT_BASE_URL = "https://api.paperplanes.sh/v1"
+
+
+def account_locator(api_key: str) -> str | None:
+    if matches(r"pp_live_[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+", api_key):
+        return api_key.split(".", 1)[0]
+    return None
 
 
 @dataclass(frozen=True, repr=False)
@@ -33,12 +40,24 @@ class CreateHandle:
     body: bytes
     key: DpopKey | None
     operation_id: str | None = None
+    resource_id: str | None = None
 
 
 class CreateRecoveryError(PaperplanesError):
     def __init__(self, handle: CreateHandle, error: PaperplanesError):
         self.handle = handle
-        super().__init__(error.code, status=error.status, transport=error.transport)
+        operation_id = error.operation_id or handle.operation_id
+        if (not matches(_DIAGNOSTIC_OPERATION_ID, operation_id)
+                or (handle.idempotency_key and handle.idempotency_key.lower() in operation_id.lower())):
+            operation_id = None
+        super().__init__(error.code, status=error.status, transport=error.transport,
+                         runtime_origin=error.runtime_origin, retry_after_ms=error.retry_after_ms,
+                         operation_id=operation_id)
+
+    @property
+    def resource_id(self) -> str | None:
+        """The sandbox ID once a create response or operation confirms it."""
+        return self.handle.resource_id
 
 
 @dataclass(frozen=True)
@@ -76,15 +95,16 @@ def _operation_path(operation_id: str) -> str:
 def _pending(response: Response) -> str:
     operation = response.json()
     operation_id = operation.get("id")
+    state = operation.get("state")
     if (response.headers.get("location") != "/v1/" + _operation_path(operation_id)
-            or operation.get("state") not in ("pending", "reconciling")):
+            or not isinstance(state, str) or not state or state in ("failed", "succeeded")):
         raise PaperplanesError("unexpected_response", status=202)
     return operation_id
 
 
 def _wait(response: Response, deadline: float) -> None:
-    retry = response.headers.get("retry-after", "1")
-    seconds = min(float(retry), _MAX_RETRY_DELAY_SECONDS) if matches(r"[0-9]+", retry) else 1
+    after_ms = response.retry_after_ms
+    seconds = after_ms / 1000 if after_ms is not None else 1
     if time.monotonic() + seconds >= deadline:
         raise PaperplanesError("deadline_exceeded")
     if seconds:
@@ -92,13 +112,13 @@ def _wait(response: Response, deadline: float) -> None:
 
 
 class PaperplanesClient:
-    def __init__(self, *, api_key: str, base_url: str = "https://api.paperplanes.sh/v1",
+    def __init__(self, *, api_key: str, base_url: str = DEFAULT_BASE_URL,
                  runtime_origins: dict[str, str | None] | None = None, ca_file: str | None = None,
                  timeout_seconds: float = 300, allow_insecure_loopback: bool = False):
         if not matches(r"[!-~]+", api_key):
             raise ValueError("An account API key is required")
         self._api_key = api_key
-        self._account = api_key.split(".")[0] if matches(r"pp_live_[\w-]+\.[\w-]+\.[\w-]+", api_key) else None
+        self._account = account_locator(api_key)
         self._base_url = base_url.removesuffix("/")
         if not self._base_url.endswith("/v1"):
             raise ValueError("The control base URL must end in /v1")
@@ -114,6 +134,7 @@ class PaperplanesClient:
                 raise ValueError("The runtime and control API require separate origins")
             self._data[origin] = Transport(origin, ca)
         self._attempts: dict[str, CreateHandle] = {}
+        self._bindings: dict[str, RuntimeBinding] = {}
 
     def _send(self, method: str, route: str, deadline: float, *, body: bytes | None = None,
               headers: dict[str, str] | None = None, key: DpopKey | None = None) -> Response:
@@ -135,17 +156,25 @@ class PaperplanesClient:
             if response is not None:
                 _wait(response, deadline)
             response = self._send("GET", route, deadline)
-            response.expect(200)
-            operation = response.json()
-            if operation.get("id") != operation_id:
-                raise PaperplanesError("unexpected_response")
-            state = operation.get("state")
+            operation = self._operation(response, operation_id)
+            state = operation["state"]
             if state == "failed":
-                raise server_error(operation.get("error"))
-            if state == "succeeded" and matches(SANDBOX_ID, operation.get("resource_id")):
+                diagnostic_id = operation_id if matches(_DIAGNOSTIC_OPERATION_ID, operation_id) else None
+                raise server_error(operation.get("error"), operation_id=diagnostic_id)
+            if state == "succeeded":
                 return operation["resource_id"]
-            if state not in ("pending", "reconciling"):
-                raise PaperplanesError("unexpected_response")
+
+    @staticmethod
+    def _operation(response: Response, operation_id: str) -> dict:
+        response.expect(200)
+        operation = response.json()
+        state = operation.get("state")
+        if (operation.get("id") != operation_id or not isinstance(state, str) or not state
+                or (state == "succeeded" and not matches(SANDBOX_ID, operation.get("resource_id")))):
+            raise PaperplanesError("unexpected_response", status=response.status)
+        if state == "failed":
+            operation["error"] = {"code": server_error(operation.get("error")).code}
+        return operation
 
     def prepare_create(self, input: dict, *, idempotency_key: str | None = None,
                        key: DpopKey | None = None) -> CreateHandle:
@@ -193,10 +222,20 @@ class PaperplanesClient:
             raise ValueError("Create recovery requires the original key and a pinned runtime origin")
         expires = handle.prepared_at + 86400
         now = time.time()
-        if not handle.prepared_at <= now < expires:
-            raise PaperplanesError("create_replay_expired")
         deadline = time.monotonic() + min(self._timeout, expires - now)
-        recovery = handle
+        recovery = handle if matches(SANDBOX_ID, handle.resource_id) else replace(handle, resource_id=None)
+
+        def remember(**fields):
+            nonlocal recovery
+            recovery = replace(recovery, **fields)
+            if handle.idempotency_key in self._attempts:
+                self._attempts[handle.idempotency_key] = recovery
+
+        def confirm(resource_id: str, *, status: int | None = None):
+            if recovery.resource_id is not None and recovery.resource_id != resource_id:
+                raise PaperplanesError("unexpected_response", status=status)
+            if recovery.resource_id != resource_id:
+                remember(resource_id=resource_id)
 
         def post():
             if time.time() >= expires:
@@ -208,34 +247,36 @@ class PaperplanesClient:
             try:
                 return post()
             except PaperplanesError as error:
-                if error.transport != "connection" or time.monotonic() >= deadline:
+                if error.transport != "connection" or error.status is not None or time.monotonic() >= deadline:
                     raise
                 return post()
 
         try:
-            target = self._poll(handle.operation_id, deadline) if handle.operation_id else None
+            if not handle.prepared_at <= now < expires:
+                raise PaperplanesError("create_replay_expired")
+            if handle.operation_id:
+                confirm(self._poll(handle.operation_id, deadline))
             response = send()
             if response.status == 202:
                 operation_id = _pending(response)
                 if handle.operation_id and handle.operation_id != operation_id:
                     raise PaperplanesError("unexpected_response", status=202)
-                recovery = replace(handle, operation_id=operation_id)
-                if handle.idempotency_key in self._attempts:
-                    self._attempts[handle.idempotency_key] = recovery
-                target = self._poll(operation_id, deadline, response)
+                remember(operation_id=operation_id)
+                confirm(self._poll(operation_id, deadline, response))
                 response = send()
             result = _version(response, 201)
             sandbox = result.sandbox
             data = sandbox.pop("data", None)
-            if target and target != sandbox["id"]:
-                raise PaperplanesError("unexpected_response", status=201)
-            runtime = self._connect(sandbox, data, handle.key) if handle.key else None
+            confirm(sandbox["id"], status=201)
+            runtime = None
+            if handle.key:
+                if not isinstance(data, dict) or data.get("origin") != sandbox.get("data_origin"):
+                    raise PaperplanesError("unexpected_response")
+                runtime = self._connect(sandbox["id"], data, handle.key)
             return CreatedSandbox(sandbox, result.etag, runtime)
         except PaperplanesError as error:
-            if error.code == "capacity_exhausted":
-                recovery = replace(recovery, operation_id=None)
-                if handle.idempotency_key in self._attempts:
-                    self._attempts[handle.idempotency_key] = recovery
+            if error.code == "capacity_exhausted" and recovery.resource_id is None:
+                remember(operation_id=None)
             raise CreateRecoveryError(recovery, error) from None
 
     def get_sandbox(self, sandbox_id: str) -> SandboxVersion:
@@ -243,6 +284,28 @@ class PaperplanesClient:
         if result.sandbox["id"] != sandbox_id:
             raise PaperplanesError("unexpected_response")
         return result
+
+    def list_sandboxes(self, *, limit: int | None = None, cursor: str | None = None,
+                       workload: str | None = None, state: str | None = None, profile: str | None = None,
+                       region: str | None = None) -> dict:
+        """Return one sandbox page. Pass its next_cursor to read the next page."""
+        return self._list("sandboxes", limit=limit, cursor=cursor, workload=workload, state=state,
+                          profile=profile, region=region)
+
+    def list_profiles(self, *, limit: int | None = None, cursor: str | None = None) -> dict:
+        """Return one profile page. Pass its next_cursor to read the next page."""
+        return self._list("profiles", limit=limit, cursor=cursor)
+
+    def _list(self, route: str, **query: str | int | None) -> dict:
+        params = urlencode({key: value for key, value in query.items() if value is not None})
+        response = self._send("GET", f"{route}?{params}", time.monotonic() + self._timeout)
+        response.expect(200)
+        return response.json()
+
+    def get_operation(self, operation_id: str) -> dict:
+        """Look up an operation without waiting for completion."""
+        response = self._send("GET", _operation_path(operation_id), time.monotonic() + self._timeout)
+        return self._operation(response, operation_id)
 
     def patch_sandbox(self, sandbox_id: str, patch: dict, *, etag: str) -> SandboxVersion:
         if not matches(ETAG, etag):
@@ -267,21 +330,36 @@ class PaperplanesClient:
                 raise PaperplanesError("unexpected_response")
         else:
             response.expect(204)
+        self._bindings.pop(sandbox_id, None)
 
-    def _connect(self, sandbox: dict, data: object, key: DpopKey) -> "RuntimeSandbox":
-        if not isinstance(data, dict) or not isinstance(data.get("origin"), str):
+    def exchange_access(self, sandbox_id: str, key: DpopKey, operations: list[str]) -> "RuntimeSandbox":
+        """Exchange account access for a runtime credential bound to the supplied key."""
+        if not self._data:
+            raise ValueError("Pin a runtime HTTPS origin before requesting data access")
+        route = f"{_sandbox_path(sandbox_id)}/access-tokens"
+        response = self._send("POST", route, time.monotonic() + self._timeout,
+                              body=json_bytes({"operations": operations}), key=key)
+        response.expect(200)
+        return self._connect(sandbox_id, response.json(), key, prior=self._bindings.get(sandbox_id))
+
+    def _connect(self, sandbox_id: str, data: dict, key: DpopKey,
+                 *, prior: RuntimeBinding | None = None) -> "RuntimeSandbox":
+        origin = data.get("origin")
+        if not isinstance(origin, str) or origin not in self._data:
+            raise unpinned_runtime_error(origin)
+        token = Credential.parse(data, sandbox_id, key)
+        if prior and (prior.origin != origin or prior.grant_id != token.grant_id
+                      or prior.key.thumbprint != key.thumbprint):
             raise PaperplanesError("unexpected_response")
-        origin = data["origin"]
-        if origin != sandbox.get("data_origin") or origin not in self._data:
-            raise PaperplanesError("unexpected_response")
-        token = Credential.parse(data, sandbox["id"], key)
-        binding = RuntimeBinding(sandbox["id"], origin, token.grant_id, key)
+        binding = RuntimeBinding(sandbox_id, origin, token.grant_id, key)
+        self._bindings[sandbox_id] = binding
         return RuntimeSandbox(binding, self._data[origin], token)
 
     def open_runtime(self, binding: RuntimeBinding) -> "RuntimeSandbox":
         _sandbox_path(binding.sandbox_id)
         if binding.origin not in self._data or not matches(IDENTIFIER, binding.grant_id):
             raise ValueError("The continuation binding requires a pinned origin and a valid grant ID")
+        self._bindings[binding.sandbox_id] = binding
         return RuntimeSandbox(binding, self._data[binding.origin])
 
 
