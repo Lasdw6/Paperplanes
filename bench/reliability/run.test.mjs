@@ -151,7 +151,7 @@ test('fixture selects a dispatched CI victim and only waits for removed IDs', ()
 async function runFaultScenario(t, name, admissionLimit,
   { probeInterruption, retirement, replayRetiredProbe, lockedConfirmation, restartHook,
     seconds = 1800, faultAt = 15, postRecoveryLoss, preexistingPid, collateralDeath, failPause, reattachNode,
-    naturalFinish = false, cloneFailure = false, parkedVmmVictim = false } = {}) {
+    naturalFinish = false, cloneFailure = false, parkedVmmVictim = false, parkedVmmHook = false, vmmCohort, vmmInventory } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'paperplanes-probes-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const out = join(dir, 'soak');
@@ -162,6 +162,41 @@ async function runFaultScenario(t, name, admissionLimit,
   const collateralFile = join(dir, 'collateral');
   const deleteStartedFile = join(dir, 'deleting');
   const slowSampleFile = join(dir, 'slow-sample');
+  const cohortWaitFile = join(dir, 'cohort-wait.jsonl');
+  const cohortTimerFile = join(dir, 'cohort-timer.jsonl');
+  const runnerSetup = join(dir, 'runner-setup.mjs');
+  const handoff = vmmCohort === 'handoff';
+  const delayedAgent = vmmCohort === 'delete-failures';
+  const noSentinel = vmmCohort === 'timeout';
+  const parkedVictim = parkedVmmVictim || parkedVmmHook;
+  if (handoff || parkedVictim || collateralDeath) {
+    writeFileSync(runnerSetup, `
+import crypto from 'node:crypto';
+import { writeFileSync } from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
+import timers from 'node:timers/promises';
+
+// The runner orders eligible victims by role before sampling one.
+if (${parkedVmmHook}) crypto.randomInt = () => 0;
+else if (${parkedVmmVictim}) crypto.randomInt = (count) => count - 1;
+if (${Boolean(collateralDeath)}) crypto.randomInt = (count) => Math.min(1, count - 1);
+if (${handoff}) {
+  const sleep = timers.setTimeout;
+  let intercepted = false;
+  timers.setTimeout = async (ms, ...args) => {
+    if (!intercepted && ms === 250 && new Error().stack.includes('at faultRun')) {
+      intercepted = true;
+      writeFileSync(${JSON.stringify(cohortWaitFile)}, '{}\\n');
+      const result = await sleep(10_000, ...args);
+      writeFileSync(${JSON.stringify(cohortTimerFile)}, JSON.stringify({ time_ms: Date.now() }) + '\\n');
+      return result;
+    }
+    return sleep(ms, ...args);
+  };
+}
+syncBuiltinESMExports();
+`);
+  }
   const density = join(dir, 'density.json');
   const cloneHook = join(dir, 'clone-hook');
   if (cloneFailure) writeFileSync(cloneHook, `#!/usr/bin/env node
@@ -180,7 +215,7 @@ process.exitCode = 101;
     'paperplanes-server': { sha256: runtimeSha, flags: { '--max-sandboxes': String(admissionLimit) } },
   } };
   writeFileSync(density, JSON.stringify({ tier: 'agent', completed_at: true,
-    knee: { last_pass: collateralDeath || parkedVmmVictim ? 4 : reattachNode ? 3 : name === 'kill-vmm' ? 2 : 1 }, host: metadata }));
+    knee: { last_pass: collateralDeath || parkedVictim ? 4 : reattachNode ? 3 : name === 'kill-vmm' ? 2 : 1 }, host: metadata }));
   const plan = join(dir, 'plan.json');
   const hook = join(dir, 'restart-hook');
   if (name === 'upgrade') {
@@ -209,6 +244,15 @@ setTimeout(() => {
       ({ requested_ms, completed_ms: requested_ms + 1, boot_id: id }))])) }));
 }, 250);
 `, { mode: 0o755 });
+  } else if (parkedVmmHook) {
+    writeFileSync(hook, `#!/usr/bin/env node
+const { execFileSync } = require('node:child_process');
+const { markers, hold_seconds } = JSON.parse(process.env.PP_RELIABILITY_CONTEXT);
+const victim = markers.find(({ role }) => role === 'parked');
+if (!victim) throw new Error('Fixture requires an eligible parked guest');
+process.stdout.write(execFileSync(${JSON.stringify(join(dir, 'sudo'))},
+  ['-n', 'python3', '-B', '/fake/host.py', 'fault', 'kill-vmm', '--hold', String(hold_seconds), '--sandbox', victim.id]));
+`, { mode: 0o755 });
   } else if (restartHook) {
     writeFileSync(hook, `#!/usr/bin/env node
 const fs = require('node:fs');
@@ -219,7 +263,7 @@ console.log(JSON.stringify(result));
 `, { mode: 0o755 });
   }
   writeFileSync(plan, JSON.stringify(name ? [{ name, at: faultAt, hold: 8,
-    hook: restartHook || name === 'upgrade' ? [hook] : undefined }] : []));
+    hook: restartHook || parkedVmmHook || name === 'upgrade' ? [hook] : undefined }] : []));
   const eventsFile = join(out, 'events.jsonl');
   const hostFile = join(out, 'host.jsonl');
   const staleRows = new Map();
@@ -283,7 +327,7 @@ else if (action === 'fault') {
   const dispatched = process.argv.slice(10).filter((_, i) => i % 2 === 1);
   const ciIds = fs.existsSync(collateralFile) ? JSON.parse(fs.readFileSync(collateralFile, 'utf8')) : [];
   const { active } = JSON.parse(fs.readFileSync(${JSON.stringify(liveFile)}, 'utf8'));
-  const parked = ${parkedVmmVictim} && dispatched.find(id => active[id]?.labels['bench.reliability.role'] === 'parked');
+  const parked = ${parkedVictim} && dispatched.find(id => active[id]?.labels['bench.reliability.role'] === 'parked');
   const { victim, removed } = parked ? { victim: parked, removed: [parked] } : fixtureDeaths(dispatched, ciIds);
   const evidence = { applied: true, active_from_ms, active_to_ms, dispatch_ms, nearly_full: name === 'near-full-sandboxes',
     ...(name === 'near-full-sandboxes' ? { reserve_bytes: 1024 * 1024 * 1024, available_bytes: 100, max_available_bytes: 100,
@@ -296,7 +340,7 @@ else if (action === 'fault') {
     control_plane_disconnected: true, control_plane_reconnected: true };
   fs.writeFileSync(windowFile + '.tmp', JSON.stringify(evidence));
   fs.renameSync(windowFile + '.tmp', windowFile);
-  if (name === 'kill-vmm') {
+  if (name === 'kill-vmm' && !${vmmInventory === 'stop' || vmmInventory === 'deadline'}) {
     const witness = '"mock_victim":' + JSON.stringify(evidence.victim);
     const wait = setInterval(() => {
       if (fs.existsSync(hostFile) && fs.readFileSync(hostFile, 'utf8').includes(witness)) {
@@ -337,6 +381,9 @@ else if (action === 'fault') {
   const ciIds = [];
   let inventoryAt;
   let inventoryReturnedAt;
+  let inventoryAborted = false;
+  let cohortInventories = 0;
+  const soakStart = () => readRows(eventsFile).find((event) => event.operation === 'soak' && event.outcome === 'start');
   // The inventory request releases the seed failure and stays pending through host retirement.
   const inventoryStarted = Promise.withResolvers();
   const isRetired = (e) => e.operation === 'survival' && e.outcome === 'retired' && e.id === workloadId;
@@ -365,7 +412,7 @@ else if (action === 'fault') {
     const body = [];
     for await (const chunk of request) body.push(chunk);
     if (path.pathname === '/healthz') return reply(200, {});
-    if (parkedVmmVictim) {
+    if (parkedVictim) {
       const { victim } = JSON.parse(readOptional(windowFile) ?? '{}');
       if (victim && live.delete(victim)) saveLive();
       if (id && id === victim && ['pause', 'resume', 'exec'].includes(command)) {
@@ -373,6 +420,16 @@ else if (action === 'fault') {
       }
     }
     if (request.method === 'DELETE') {
+      if (delayedAgent && live.get(id)?.labels['bench.reliability.role'] === 'ci') {
+        const elapsed = Date.now() - soakStart()?.time_ms;
+        if (elapsed >= 16_000 && elapsed < 21_000) {
+          return reply(500, { error: { code: 'runtime_error' } });
+        }
+      }
+      if (vmmInventory === 'slow' && live.get(id)?.labels['bench.reliability.role'] === 'ci' &&
+          inventoryAt !== undefined && Date.now() - inventoryAt < 5_500) {
+        return reply(500, { error: { code: 'runtime_error' } });
+      }
       if (id === workloadId && retirement === 'during-audit') {
         writeFileSync(deleteStartedFile, '');
         await waitForLog(hostFile, (sample) => sample.audit_started_ms !== undefined);
@@ -399,6 +456,36 @@ else if (action === 'fault') {
     }
     const vm = live.get(id);
     if (request.method === 'GET') {
+      if (!id && (noSentinel || handoff || vmmInventory)) {
+        const faultEvents = readRows(eventsFile).filter((event) => event.operation === 'fault');
+        if (faultEvents.at(-1)?.outcome === 'start' && inventoryAt === undefined) {
+          cohortInventories++;
+          inventoryAt = Date.now();
+          response.on('close', () => { inventoryAborted = !response.writableEnded; });
+          const items = [...live.values()];
+          if (handoff) {
+            // Force the first eligible CI guest to retire while inventory is in flight.
+            await waitForLog(eventsFile, ({ role, phase, outcome }) =>
+              role === 'ci' && phase === 'test' && outcome === 'ok');
+            await waitForLog(eventsFile, ({ role, operation, outcome }) =>
+              role === 'ci' && operation === 'delete' && outcome === 'ok');
+          } else if (vmmInventory === 'stop') {
+            await sleep(100);
+            run.kill('SIGTERM');
+            await sleep(2_000);
+          } else if (vmmInventory === 'sentinel-loss') {
+            for (const guest of items) {
+              if (['agent', 'parked'].includes(guest.labels['bench.reliability.role'])) live.delete(guest.id);
+            }
+            saveLive();
+          } else {
+            await sleep(vmmInventory ? 7_000 : 10_000);
+          }
+          if (response.destroyed) return;
+          inventoryReturnedAt = Date.now();
+          return reply(200, { items: vmmInventory === 'sentinel-loss' ? [...live.values()] : items });
+        }
+      }
       if (!id && preexistingPid && blockedRestartCreate && !readOptional(changedPidFile)) {
         writeFileSync(changedPidFile, 'replacement was running before dispatch');
       }
@@ -492,6 +579,14 @@ else if (action === 'fault') {
       return reply(201, { ...replay, labels: data.labels });
     }
     const next = { id: randomUUID(), state: 'running', labels: data.labels, created_at_ms: Date.now(), ready: true };
+    if ((noSentinel || (vmmInventory === 'sentinel-loss' && inventoryAt !== undefined)) &&
+        ['agent', 'parked'].includes(data.labels['bench.reliability.role'])) {
+      return reply(409, { error: { code: 'capacity_exceeded', details: { scope: 'host' } } });
+    }
+    if (data.labels['bench.reliability.role'] === 'agent') {
+      if (delayedAgent) await sleep(Math.max(0, soakStart().time_ms + 22_000 - Date.now()));
+    }
+    if (handoff && data.labels['bench.reliability.role'] === 'ci') await waitForLog(cohortWaitFile, Boolean);
     if (collateralDeath && data.labels['bench.reliability.role'] === 'ci' && ciIds.length < 2) {
       ciIds.push(next.id);
       writeFileSync(collateralFile, JSON.stringify(ciIds));
@@ -545,7 +640,8 @@ else if (action === 'fault') {
   api.listen(0, '127.0.0.1');
   t.after(() => { api.closeAllConnections(); api.close(); });
   await once(api, 'listening');
-  const run = spawn(process.execPath, [fileURLToPath(new URL('./run.mjs', import.meta.url)), '--local',
+  const preload = handoff || parkedVictim || collateralDeath ? ['--import', runnerSetup] : [];
+  const run = spawn(process.execPath, [...preload, fileURLToPath(new URL('./run.mjs', import.meta.url)), '--local',
     '--host-script', '/fake/host.py', '--density', density, '--seconds', String(seconds), '--out', out, '--fraction', '1',
     '--fault-plan', plan, '--approve-faults', '--approve-delete-created', '--probe-interval-ms', '250',
     ...(cloneFailure ? ['--clone-hook', cloneHook, '--clone-at', '1'] : [])], {
@@ -586,6 +682,7 @@ else if (action === 'fault') {
     [['start', archivedInputs.run_id], ['finish', archivedInputs.run_id]]);
   const summary = readFileSync(join(out, 'summary.md'), 'utf8');
   return { report, events, summary, probePeak, retiredProbe, workloadId, inventoryAt, inventoryReturnedAt,
+    cohortInventories, cohortTimer: readRows(cohortTimerFile)[0], inventoryAborted,
     samples: readRows(hostFile) };
 }
 
@@ -794,7 +891,11 @@ test('round-6 fault and sampling regressions', { ...fixtureOptions, concurrency:
     t.test('two workload lanes dispatch only the CI victim and preserve the agent marker', async (t) => {
       const { report, events, samples } = await runFaultScenario(t, 'kill-vmm', 3);
       const [fault] = report.faults;
+      assert.ok(fault, 'kill-vmm did not produce a fault report');
+      const faultDetails = JSON.stringify({ status: fault.status, checks: fault.checks, audit: fault.resource_audit });
       const dispatch = events.find(({ operation, outcome }) => operation === 'fault' && outcome === 'inject');
+      assert.ok(dispatch, 'kill-vmm dispatch missing: ' + faultDetails);
+      assert.ok(fault.injection, 'kill-vmm injector result missing: ' + faultDetails);
       const victim = dispatch.cohort.find(({ id }) => id === fault.injection.victim);
       const sentinel = dispatch.cohort.find(({ role }) => role === 'agent');
       assert.equal(victim?.role, 'ci');
@@ -813,8 +914,89 @@ test('round-6 fault and sampling regressions', { ...fixtureOptions, concurrency:
       assert.ok(heartbeat);
       assert.match(heartbeat.marker_expected_sha256, /^[a-f0-9]{64}$/);
       assert.equal(heartbeat.marker_observed_sha256, heartbeat.marker_expected_sha256);
-      assert.equal(fault.checks.find((check) => check.name === 'surviving sentinels preserved').passed, true);
+      const sentinelCheck = fault.checks.find((check) => check.name === 'surviving sentinels preserved');
+      assert.ok(sentinelCheck, 'kill-vmm sentinel check missing: ' + faultDetails);
+      assert.equal(sentinelCheck.passed, true);
       assert.equal(fault.status, 'pass');
+    }),
+  ]);
+});
+
+test('kill-vmm cohort selection', { ...fixtureOptions, concurrency: 3, timeout: 120_000 }, async (t) => {
+  await Promise.all([
+    t.test('CI DELETE failures remain steady while the sentinel is unavailable', async (t) => {
+      const { report, events } = await runFaultScenario(t, 'kill-vmm', 3, { vmmCohort: 'delete-failures' });
+      const failedDeletes = events.filter(({ operation, role, status }) =>
+        operation === 'delete' && role === 'ci' && status === 500);
+      assert.ok(failedDeletes.length > 0, 'the CI lane must attempt ordinary retirement before the sentinel is ready');
+      assert.ok(failedDeletes.every(({ fault }) => fault === undefined));
+      assert.equal(report.slis.steady.delete.failed, failedDeletes.length);
+      assert.ok(report.gate.failed.includes('delete'));
+    }),
+    t.test('seeding wakes selection and dispatch uses the cohort after inventory', async (t) => {
+      const { report, events, cohortInventories, cohortTimer, inventoryReturnedAt } =
+        await runFaultScenario(t, 'kill-vmm', 3, { vmmCohort: 'handoff' });
+      const [fault] = report.faults;
+      assert.ok(cohortTimer, 'the fixture delayed the first cohort timer');
+      assert.ok(fault?.injection, 'the seeded cohort must reach dispatch');
+      assert.ok(fault.injection_unix_ms < cohortTimer.time_ms, 'seeding must wake the selector before its timer');
+      const { victim, dispatched } = fault.injection;
+      assert.deepEqual(dispatched, [victim]);
+      assert.equal(cohortInventories, 1);
+      assert.ok(events.some(({ id, phase, outcome }) => id === victim && phase === 'fsync-marker' && outcome === 'ok'));
+      assert.ok(events.some(({ id, role, operation, outcome, time_ms }) =>
+        id !== victim && role === 'ci' && operation === 'delete' && outcome === 'ok' && time_ms <= inventoryReturnedAt),
+        'the first eligible guest must be free to retire during inventory');
+      assert.ok(!events.some(({ id, operation, elapsed_ms }) =>
+        id === victim && operation === 'delete' && elapsed_ms < fault.elapsed_start_ms),
+        'the selected victim must be live at dispatch');
+      assert.equal(fault.status, 'pass');
+    }),
+    t.test('selection timeout records a failure before requesting inventory', async (t) => {
+      const { report, events, cohortInventories } =
+        await runFaultScenario(t, 'kill-vmm', 3, { vmmCohort: 'timeout' });
+      const [fault] = report.faults;
+      assert.equal(fault.status, 'fail');
+      assert.equal(cohortInventories, 0);
+      assert.deepEqual(fault.checks.find(({ name }) => name === 'VMM cohort available'), {
+        name: 'VMM cohort available', passed: false,
+        evidence: 'VMM loss requires a seeded victim and a separate agent or parked sentinel',
+      });
+      assert.ok(!events.some(({ operation, outcome }) => operation === 'fault' && outcome === 'inject'));
+    }),
+  ]);
+});
+
+test('kill-vmm inventory ordering', { ...fixtureOptions, concurrency: 4, timeout: 120_000 }, async (t) => {
+  await Promise.all([
+    t.test('CI DELETE failures remain steady during slow inventory', async (t) => {
+      const { report, events, inventoryAt, inventoryReturnedAt } =
+        await runFaultScenario(t, 'kill-vmm', 3, { vmmInventory: 'slow' });
+      const failedDeletes = events.filter(({ operation, role, status }) =>
+        operation === 'delete' && role === 'ci' && status === 500);
+      assert.ok(failedDeletes.length > 0, 'CI retirement must proceed during inventory');
+      assert.ok(failedDeletes.every(({ fault, started_ms }) =>
+        fault === undefined && started_ms >= inventoryAt && started_ms <= inventoryReturnedAt));
+      assert.equal(report.slis.steady.delete.failed, failedDeletes.length);
+      assert.ok(report.gate.failed.includes('delete'));
+    }),
+    ...[
+      ['SIGTERM', 'stop', {}],
+      ['the soak deadline', 'deadline', { seconds: 60, faultAt: 57, naturalFinish: true }],
+    ].map(([reason, vmmInventory, schedule]) => t.test(`${reason} cancels pending inventory without dispatch`, async (t) => {
+      const { events, inventoryAt, inventoryAborted } =
+        await runFaultScenario(t, 'kill-vmm', 3, { vmmInventory, ...schedule });
+      assert.ok(inventoryAt, 'the fixture reached inventory before stopping');
+      assert.ok(!events.some(({ operation, outcome }) => operation === 'fault' && outcome === 'inject'),
+        'the runner must not dispatch after the soak stops');
+      assert.equal(inventoryAborted, true, 'the runner must abort the pending request');
+    })),
+    t.test('a sentinel missing from inventory prevents dispatch', async (t) => {
+      const { report, events, inventoryReturnedAt } =
+        await runFaultScenario(t, 'kill-vmm', 3, { vmmInventory: 'sentinel-loss' });
+      assert.ok(inventoryReturnedAt, 'the fixture returned inventory without the sentinel');
+      assert.ok(!events.some(({ operation, outcome }) => operation === 'fault' && outcome === 'inject'));
+      assert.equal(report.faults[0].checks.find(({ name }) => name === 'VMM cohort available')?.passed, false);
     }),
   ]);
 });
@@ -845,6 +1027,17 @@ test('kill-vmm retires a parked lane at dispatch before the host confirms the vi
     assert.ok(events.some((event) => event.id === victim.id && event.outcome === 'planned-loss'));
     assert.equal(fault.status, 'pass');
   });
+
+test('a kill-vmm hook can choose an eligible parked victim', { ...fixtureOptions, timeout: 120_000 }, async (t) => {
+  const { report, events } = await runFaultScenario(t, 'kill-vmm', 6, { parkedVmmHook: true, faultAt: 19 });
+  const [fault] = report.faults;
+  assert.ok(fault?.injection?.victim, 'the custom injector must report its victim');
+  const { victim } = fault.injection;
+  assert.equal(events.find((event) => event.id === victim && event.operation === 'create')?.role, 'parked');
+  assert.ok(fault.vmm_targets.includes(victim), 'the reported victim must be one of the eligible targets');
+  assert.ok(events.some((event) => event.id === victim && event.outcome === 'planned-loss'));
+  assert.equal(fault.status, 'pass', JSON.stringify(fault.checks.filter(({ passed }) => !passed)));
+});
 
 test('a live upgrade resumes workload sessions before scoring their real heartbeats', { ...fixtureOptions, timeout: 120_000 }, async (t) => {
   const { report, events, samples } = await runFaultScenario(t, 'upgrade', 4, { reattachNode: true, seconds: 80, naturalFinish: true });

@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process';
-import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { createHash, randomBytes, randomInt, randomUUID } from 'node:crypto';
 import { appendFileSync, createReadStream, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { join, relative, sep } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -73,13 +73,13 @@ const networkHistory = {};
 const hostTrends = new Map();
 const interruptions = [];
 const hostLost = new AbortController();
+const soakStop = new AbortController();
 let counters = new SoakCounters(plannedLossReplayVersion);
 let counterRefresh = Promise.resolve();
 let eventsDuringRefresh;
 let terminalInterruption;
 let ambiguousCreate = false;
 const faults = [];
-let stopped = false;
 let activeFault;
 let retiringProbe;
 let pendingProbeKey;
@@ -88,6 +88,7 @@ const workloadCreates = new Set();
 const workloadPreparations = new Set();
 const workloadMutations = new Set();
 let workloadAdmission;
+let wakeVmmSelection;
 let started;
 let deadline;
 let lastHost;
@@ -103,7 +104,7 @@ let report;
 let releaseReplay;
 let runningRuntime;
 
-for (const sig of ['SIGINT', 'SIGTERM']) process.on(sig, () => { stopped = true; });
+for (const sig of ['SIGINT', 'SIGTERM']) process.on(sig, () => soakStop.abort());
 
 function record(event, at = performance.now()) {
   if (started === undefined) return;
@@ -145,7 +146,7 @@ function refreshCounters() {
     }
     save();
   }).catch((error) => {
-    stopped = true;
+    soakStop.abort();
     report.error ??= error.message;
   });
   return counterRefresh;
@@ -160,7 +161,7 @@ function observeHostState() {
     });
   } catch (error) {
     report.host_state_error = error.message;
-    stopped = true;
+    soakStop.abort();
     measuredMs = Math.min(deadline - started, performance.now() - started);
     save();
     return;
@@ -169,7 +170,7 @@ function observeHostState() {
   interruptions.push(terminalInterruption);
   record({ operation: 'host-interruption', outcome: terminalInterruption.cause, ...terminalInterruption });
   measuredMs = Math.min(deadline - started, performance.now() - started);
-  stopped = true;
+  soakStop.abort();
   hostLost.abort();
   void refreshCounters();
 }
@@ -288,13 +289,13 @@ function updateHostTrends(sample) {
 }
 
 async function sampleContinuously(closeRuntimeWindow) {
-  while (!stopped && performance.now() < deadline) {
+  while (active()) {
     const at = performance.now();
     try {
       await snapshot();
     } catch (error) {
       const remaining = Math.floor(sampleMs - (performance.now() - at));
-      const retry = remaining > 0 && !activeFault && !stopped && !options.local && error.code === 255;
+      const retry = remaining > 0 && !activeFault && !soakStop.signal.aborted && !options.local && error.code === 255;
       let failure = { operation: 'host-sample', outcome: 'failed', duration_ms: performance.now() - at,
         error: commandFailure(error) };
       if (retry) {
@@ -312,7 +313,7 @@ async function sampleContinuously(closeRuntimeWindow) {
         record(failure, at);
       }
     }
-    if (!stopped) await sleep(Math.max(0, Math.min(sampleMs, deadline - performance.now())));
+    if (!soakStop.signal.aborted) await sleep(Math.max(0, Math.min(sampleMs, deadline - performance.now())));
   }
   // Close identity coverage at the deadline even if a workload lane is still
   // waiting for an in-flight command and the final checkpoint cannot start yet.
@@ -341,7 +342,7 @@ async function packageGuard() {
     result.status === 'fulfilled' ? result.value : { error: commandFailure(result.reason) }]));
 }
 
-async function request(method, path, data, key, timeout = probeTimeoutMs, binary = false) {
+async function request(method, path, data, key, timeout = probeTimeoutMs, binary = false, signal = hostLost.signal) {
   hostLost.signal.throwIfAborted();
   try {
     const response = await client.request('/v0/sandboxes' + path, {
@@ -352,7 +353,7 @@ async function request(method, path, data, key, timeout = probeTimeoutMs, binary
         ...(key && { 'Idempotency-Key': key }),
       },
       body: binary ? data : data && JSON.stringify(data),
-      signal: AbortSignal.any([hostLost.signal, AbortSignal.timeout(timeout)]),
+      signal: AbortSignal.any([hostLost.signal, signal, AbortSignal.timeout(timeout)]),
     });
     const body = response.status === 204 ? undefined : binary && response.ok
       ? Buffer.from(await response.arrayBuffer()) : await response.json().catch(() => undefined);
@@ -364,8 +365,8 @@ async function request(method, path, data, key, timeout = probeTimeoutMs, binary
   }
 }
 
-async function inventory() {
-  const reply = await request('GET', '');
+async function inventory({ timeout, signal } = {}) {
+  const reply = await request('GET', '', undefined, undefined, timeout, false, signal);
   if (reply.status !== 200 || !Array.isArray(reply.body?.items)) {
     throw new Error('Unable to read API inventory: ' + (reply.status ?? reply.error));
   }
@@ -423,6 +424,7 @@ async function seed(vm, attempt_id) {
     'printf %s "$1" > "$2"; sync "$2"; sync /root; sha256sum "$2"',
     'reliability', vm.seed, guestMarker], { stdout: vm.sha256 + '  ' + guestMarker, attempt_id });
   vm.durable = ok;
+  if (ok && vm.role !== recoveryProbeRole) wakeVmmSelection?.();
   return ok;
 }
 
@@ -518,7 +520,7 @@ async function cleanup() {
   if (error && !terminalInterruption) throw new Error('Cleanup incomplete: ' + error);
 }
 
-const active = () => !stopped && performance.now() < deadline;
+const active = () => !soakStop.signal.aborted && performance.now() < deadline;
 
 async function until(at, vm) {
   while (active() && !vm?.plannedLoss) {
@@ -564,12 +566,9 @@ async function session(vm, firstExec, lifetime, interval) {
 }
 
 function preserveForFault(vm) {
-  if (activeFault?.name === 'upgrade' || activeFault?.preserves_node ||
+  if (vm.pendingVmmLoss || activeFault?.name === 'upgrade' || activeFault?.preserves_node ||
       (activeFault?.name === 'crash-host' && workloadAdmission)) return true;
-  if (!activeFault || !(activeFault.fleet?.has(vm.id) || activeFault.before.has(vm.id))) return false;
-  const { spec, name, injection } = activeFault;
-  return (name === 'kill-vmm' && (!injection?.victim || injection.victim === vm.id)) ||
-    spec.losesFleet;
+  return Boolean(activeFault?.spec.losesFleet && (activeFault.fleet?.has(vm.id) || activeFault.before.has(vm.id)));
 }
 
 async function lane(roles, duration, index) {
@@ -805,25 +804,42 @@ async function nodeProbe(fault, id, outcome) {
   return row;
 }
 
+async function waitForVmmCohort(candidates, by) {
+  let seeded = Promise.withResolvers();
+  wakeVmmSelection = () => seeded.resolve();
+  try {
+    while (active() && performance.now() < by) {
+      if (killVmmTargets(candidates()).length) return true;
+      // Seeding wakes selection immediately. The timer notices stops and other liveness updates.
+      await Promise.race([seeded.promise, sleep(Math.min(250, Math.max(0, by - performance.now())))]);
+      seeded = Promise.withResolvers();
+    }
+    return false;
+  } finally {
+    wakeVmmSelection = undefined;
+  }
+}
+
 async function faultRun(scheduled) {
   const { name, hold, hook } = scheduled;
   const preserving = nodeRestartFault(name) && preservesNode(runningRuntime);
   const upgrade = name === 'upgrade';
   const observeGuests = preserving || upgrade;
   const spec = faultScenario(name, preserving);
-  const currentCandidates = () => faultSandboxes(live, name);
-  let candidate = name === 'crash-host' ? [] : currentCandidates();
+  const currentCandidates = () => faultSandboxes(live, name).filter((vm) => name !== 'kill-vmm' || !vm.missing);
+  const cohortDeadline = () => Math.min(deadline, performance.now() + probeTimeoutMs);
+  // A missing cohort can fail without inventory. This readiness check leaves every lane running.
+  const cohortReady = name !== 'kill-vmm' || await waitForVmmCohort(currentCandidates, cohortDeadline());
+  if (!active()) return;
+  let candidate = name === 'crash-host' || name === 'kill-vmm' ? [] : currentCandidates();
   let victims = [];
-  if (name === 'kill-vmm') {
-    const cohortDeadline = performance.now() + probeTimeoutMs;
-    victims = killVmmTargets(candidate);
-    while (!victims.length && active() && performance.now() < cohortDeadline) {
-      await sleep(250);
-      candidate = currentCandidates();
-      victims = killVmmTargets(candidate);
-    }
-    if (!active()) return;
-  }
+  let vmmSelection;
+  const releaseVmmSelection = () => {
+    if (!vmmSelection) return;
+    for (const vm of victims) delete vm.pendingVmmLoss;
+    vmmSelection.resolve();
+    vmmSelection = undefined;
+  };
   const start = Date.now();
   const faultStarted = performance.now();
   const before = new Set(candidate.map((vm) => vm.id));
@@ -844,6 +860,8 @@ async function faultRun(scheduled) {
   record({ operation: 'fault', outcome: 'start', name, fault: fault.index });
   const check = (name, passed, evidence) =>
     fault.checks.push({ name, passed: passed === null ? null : Boolean(passed), evidence });
+  const missingCohort = () =>
+    check('VMM cohort available', false, 'VMM loss requires a seeded victim and a separate agent or parked sentinel');
   const probeStop = new AbortController();
   let probeTask;
   let runnerPathTask;
@@ -853,13 +871,6 @@ async function faultRun(scheduled) {
   let guests;
   let guestBefore;
   let continuityReady;
-  let vmmSelection;
-  const releaseVmmSelection = () => {
-    if (!vmmSelection) return;
-    for (const vm of victims) delete vm.pendingVmmLoss;
-    vmmSelection.resolve();
-    vmmSelection = undefined;
-  };
   if (spec.losesFleet || preserving || name.startsWith('restart-') || name === 'upgrade') {
     workloadAdmission = Promise.withResolvers();
     fault.admission_pause_unix_ms = start;
@@ -887,10 +898,20 @@ async function faultRun(scheduled) {
   };
   let successorObserved;
   try {
+    if (!cohortReady) {
+      missingCohort();
+      return;
+    }
     if (name === 'crash-host') await Promise.all(workloadPreparations);
     else if (workloadAdmission) await Promise.all(workloadCreates);
     if (preserving || name === 'upgrade' || name === 'crash-host') await Promise.all(workloadMutations);
-    const fleet = await inventory();
+    if (!active()) return;
+    const inventoryStarted = performance.now();
+    const timeout = Math.min(probeTimeoutMs, Math.max(1, Math.ceil(deadline - inventoryStarted)));
+    const fleet = await inventory({ timeout, signal: soakStop.signal }).catch((error) => {
+      if (active()) throw error;
+    });
+    if (!active()) return;
     if (fleet.some((vm) => vm.labels?.[runLabel] !== runId || Object.hasOwn(vm.labels, 'ppr.ignore'))) {
       throw new Error('Fault injection requires a dedicated fleet containing only this run');
     }
@@ -918,11 +939,6 @@ async function faultRun(scheduled) {
       }
       if (upgrade && !await restorePausedGuests()) throw new Error('Unable to restore paused guests before upgrade dispatch');
     }
-    if (name === 'kill-vmm' && !victims.length) {
-      throw new Error('VMM loss requires a seeded victim and a separate agent or parked sentinel');
-    }
-    if (name === 'kill-vmm') fault.vmm_targets = victims.map((vm) => vm.id);
-    const args = ['fault', name, '--hold', String(hold), ...victims.flatMap((vm) => ['--sandbox', vm.id])];
     const service = spec.service;
     let beforeGeneration;
     if (service) {
@@ -938,6 +954,30 @@ async function faultRun(scheduled) {
         return;
       }
     }
+    if (name === 'kill-vmm') {
+      const inventoried = new Set(fleet.filter(({ state }) => state === 'running' || state === 'paused').map(({ id }) => id));
+      // A guest admitted by this runner during or after inventory can join the current cohort.
+      const liveCohort = () => currentCandidates().filter((vm) => inventoried.has(vm.id) || vm.born >= inventoryStarted);
+      const by = cohortDeadline();
+      while (await waitForVmmCohort(liveCohort, by)) {
+        candidate = liveCohort();
+        const eligible = killVmmTargets(candidate).toSorted((a, b) => a.role.localeCompare(b.role));
+        if (!eligible.length) continue;
+        victims = hook ? eligible : [eligible[randomInt(eligible.length)]];
+        break;
+      }
+      if (!active()) return;
+      if (!victims.length) {
+        missingCohort();
+        return;
+      }
+      for (const { id } of candidate) before.add(id);
+      beforeHost = lastHost;
+      fault.vmm_targets = victims.map(({ id }) => id);
+    }
+    // Preparation can outlast the measurement. There are no waits from here to dispatch.
+    if (!active()) return;
+    const args = ['fault', name, '--hold', String(hold), ...victims.flatMap(({ id }) => ['--sandbox', id])];
     const injectingAt = Date.now();
     fault.injection_unix_ms = injectingAt;
     const dispatch = performance.now();
@@ -947,8 +987,8 @@ async function faultRun(scheduled) {
         const vm = live.get(id);
         if (vm) vm.plannedLoss = true;
       }
-    } else if (name === 'kill-vmm') {
-      // The host selects the exact victim. Wait before issuing work on any candidate.
+    } else if (victims.length) {
+      // A custom hook can choose any eligible victim. Those lanes wait for its result.
       vmmSelection = Promise.withResolvers();
       for (const vm of victims) vm.pendingVmmLoss = vmmSelection.promise;
     }
@@ -1088,7 +1128,7 @@ async function faultRun(scheduled) {
         format: evidenceFormat, includeProof: true });
     shouldProbe = () => Date.now() < stopBy && recovery(false).status !== 'recovered';
     while (active() && report.recovery_probes.slot_reserved && shouldProbe()) await sleep(Math.min(250, probeIntervalMs));
-    if (stopped) cutoff = Math.min(cutoff, Date.now());
+    if (soakStop.signal.aborted) cutoff = Math.min(cutoff, Date.now());
     const budgetObserved = cutoff === stopBy && Date.now() >= stopBy;
     probeStop.abort();
     await Promise.all([probeTask, runnerPathTask]);
@@ -1319,7 +1359,7 @@ async function faultRun(scheduled) {
         check('fault execution and observation', false, commandFailure(error));
       }
     }
-    if (workloadAdmission && fault.elapsed_start_ms !== undefined) stopped = true;
+    if (workloadAdmission && fault.elapsed_start_ms !== undefined) soakStop.abort();
     resumeWorkload();
     probeStop.abort();
     await Promise.all([probeTask, runnerPathTask]);
@@ -1684,7 +1724,7 @@ async function main() {
     try {
       const tasks = [...roles.map((role, index) => lane(role, duration, index)), injectPlan(plan), cloneStress()];
       await Promise.all(tasks.map((task) => task.catch((error) => {
-        stopped = true;
+        soakStop.abort();
         if (!terminalInterruption) report.error ??= error.message;
       })));
     } finally {
@@ -1694,7 +1734,7 @@ async function main() {
     report.error ??= error.message;
   } finally {
     measuredMs = started === undefined ? 0 : Math.min(duration, performance.now() - started);
-    stopped = true;
+    soakStop.abort();
     await sampling;
     let runtimeFinish;
     let runtimeFinishTiming;
