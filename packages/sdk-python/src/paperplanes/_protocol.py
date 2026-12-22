@@ -20,6 +20,7 @@ from cryptography.hazmat.primitives.asymmetric import ec, utils
 SANDBOX_ID = r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"
 IDENTIFIER = r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}"
 ETAG = r'"[1-9][0-9]*"'
+_MAX_RETRY_AFTER_MS = 2_147_483_647
 _ERROR_CODES = {
     "invalid_request", "invalid_cursor", "invalid_api_key", "scope_required", "policy_denied", "not_found",
     "idempotency_conflict", "invalid_state", "sandbox_gone", "revision_mismatch", "rate_limited",
@@ -31,15 +32,31 @@ _ERROR_CODES = {
 
 
 class PaperplanesError(Exception):
-    def __init__(self, code: str, *, status: int | None = None, transport: str | None = None):
+    def __init__(self, code: str, *, status: int | None = None, transport: str | None = None,
+                 runtime_origin: str | None = None, retry_after_ms: int | None = None,
+                 operation_id: str | None = None):
         self.code = code
         self.status = status
         self.transport = transport
-        super().__init__(f"Paperplanes request failed ({code})")
+        self.runtime_origin = runtime_origin
+        self.retry_after_ms = retry_after_ms
+        self.operation_id = operation_id
+        message = f"Paperplanes request failed ({code})"
+        if runtime_origin is not None:
+            message += (f". Runtime origin {runtime_origin} needs a customer-verified pin. "
+                        "Set runtime_origins or PAPERPLANES_RUNTIME_ORIGIN to the enrolled HTTPS origin")
+        super().__init__(message)
 
 
 def matches(pattern: str, value: object) -> bool:
     return isinstance(value, str) and re.fullmatch(pattern, value) is not None
+
+
+def retry_after_ms(headers: dict[str, str]) -> int | None:
+    value = headers.get("retry-after")
+    if matches(r"[0-9]+", value):
+        return int(min(float(value) * 1000, _MAX_RETRY_AFTER_MS))
+    return None
 
 
 def json_bytes(value: dict) -> bytes:
@@ -55,7 +72,11 @@ def _sha256(value: bytes) -> str:
 
 
 def epoch(value: str) -> float:
-    date = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    timestamp = value.replace("Z", "+00:00")
+    # Python 3.10 only accepts three or six fractional digits.
+    timestamp = re.sub(r"(\d{2}:\d{2}:\d{2}\.)(\d+)(?=[+-]\d{2}:\d{2}$)",
+                       lambda match: match[1] + match[2][:6].ljust(6, "0"), timestamp)
+    date = datetime.fromisoformat(timestamp)
     if date.utcoffset() is None:
         raise ValueError("Expected a timezone-aware timestamp")
     return date.timestamp()
@@ -67,7 +88,8 @@ class DpopKey:
             raise TypeError("DPoP requires a P-256 private key")
         self._key = private_key
         number = private_key.public_key().public_numbers()
-        self._jwk = {"crv": "P-256", "kty": "EC", "x": _b64(number.x.to_bytes(32)), "y": _b64(number.y.to_bytes(32))}
+        self._jwk = {"crv": "P-256", "kty": "EC",
+                     "x": _b64(number.x.to_bytes(32, "big")), "y": _b64(number.y.to_bytes(32, "big"))}
         self.thumbprint = _sha256(json_bytes(self._jwk))
 
     @classmethod
@@ -91,7 +113,7 @@ class DpopKey:
         header = {"typ": "dpop+jwt", "alg": "ES256", "jwk": self._jwk}
         content = f"{_b64(json_bytes(header))}.{_b64(json_bytes(claims))}"
         r, s = utils.decode_dss_signature(self._key.sign(content.encode(), ec.ECDSA(hashes.SHA256())))
-        return f"{content}.{_b64(r.to_bytes(32) + s.to_bytes(32))}"
+        return f"{content}.{_b64(r.to_bytes(32, 'big') + s.to_bytes(32, 'big'))}"
 
 
 @dataclass(frozen=True, repr=False)
@@ -126,6 +148,10 @@ class Response:
     body: bytes
     control: bool
 
+    @property
+    def retry_after_ms(self) -> int | None:
+        return retry_after_ms(self.headers)
+
     def json(self) -> dict:
         try:
             value = json.loads(self.body)
@@ -136,22 +162,24 @@ class Response:
         raise PaperplanesError("unexpected_response", status=self.status)
 
     def error(self) -> PaperplanesError:
+        after_ms = self.retry_after_ms
         try:
             value = self.json()
-            return server_error(value.get("error") if self.control else value, self.status)
-        except PaperplanesError as error:
-            return error
+        except PaperplanesError:
+            return PaperplanesError("unexpected_response", status=self.status, retry_after_ms=after_ms)
+        return server_error(value.get("error") if self.control else value, self.status, retry_after_ms=after_ms)
 
     def expect(self, *statuses: int) -> None:
         if self.status not in statuses:
             raise self.error()
 
 
-def server_error(value: object, status: int | None = None) -> PaperplanesError:
+def server_error(value: object, status: int | None = None, *, retry_after_ms: int | None = None,
+                 operation_id: str | None = None) -> PaperplanesError:
     code = value.get("code") if isinstance(value, dict) else None
     if not isinstance(code, str) or code not in _ERROR_CODES:
         code = "unexpected_response"
-    return PaperplanesError(code, status=status)
+    return PaperplanesError(code, status=status, retry_after_ms=retry_after_ms, operation_id=operation_id)
 
 
 def checked_origin(origin: str, *, insecure_loopback: bool = False) -> str:
@@ -163,6 +191,17 @@ def checked_origin(origin: str, *, insecure_loopback: bool = False) -> str:
     if parsed.scheme != "https" and not (insecure_loopback and parsed.hostname in {"127.0.0.1", "::1", "localhost"}):
         raise ValueError("HTTPS is required")
     return origin
+
+
+def unpinned_runtime_error(origin: object) -> PaperplanesError:
+    if isinstance(origin, str):
+        try:
+            checked_origin(origin)
+        except ValueError:
+            pass
+        else:
+            return PaperplanesError("unexpected_response", runtime_origin=origin)
+    return PaperplanesError("unexpected_response")
 
 
 class Transport:
@@ -179,18 +218,32 @@ class Transport:
         address = (self._origin.hostname, self._origin.port)
         connection = (http.client.HTTPSConnection(*address, context=self._tls, timeout=remaining) if self._tls else
                       http.client.HTTPConnection(*address, timeout=remaining))
+        status = None
+        response_headers = {}
         try:
             connection.request(method, path, body=body, headers=headers)
-            response = connection.getresponse()
-            # The runtime transfers at most 1 MiB per file. Leave room for JSON and pagination.
-            payload = response.read(2 * 1024 * 1024 + 1)
-            if len(payload) > 2 * 1024 * 1024:
-                raise PaperplanesError("unexpected_response", status=response.status)
-            return Response(response.status, {k.lower(): v for k, v in response.getheaders()}, payload, self._control)
-        except (ConnectionError, socket.gaierror, http.client.IncompleteRead):
-            raise PaperplanesError("transport_error", transport="connection") from None
-        except (OSError, http.client.HTTPException, ValueError):
-            raise PaperplanesError("transport_error") from None
+            with connection.getresponse() as response:
+                status = response.status
+                response_headers = {key.lower(): value for key, value in response.getheaders()}
+                # The runtime transfers at most 1 MiB per file. Leave room for JSON and pagination.
+                payload = response.read(2 * 1024 * 1024 + 1)
+                if len(payload) > 2 * 1024 * 1024:
+                    raise PaperplanesError("unexpected_response", status=status)
+                # Bounded reads can return a short body without raising on early EOF.
+                if response.length:
+                    raise http.client.IncompleteRead(payload, response.length)
+                return Response(status, response_headers, payload, self._control)
+        except (OSError, http.client.HTTPException, ValueError) as error:
+            if isinstance(error, (ConnectionError, socket.gaierror, ssl.SSLEOFError, http.client.IncompleteRead)):
+                diagnostic = "connection"
+            elif isinstance(error, TimeoutError):
+                diagnostic = "timeout"
+            elif isinstance(error, ssl.SSLCertVerificationError):
+                diagnostic = "tls"
+            else:
+                diagnostic = "unknown" if status is not None else None
+            raise PaperplanesError("transport_error", status=status, transport=diagnostic,
+                                   retry_after_ms=retry_after_ms(response_headers)) from None
         finally:
             connection.close()
 
