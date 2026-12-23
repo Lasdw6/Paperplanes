@@ -307,10 +307,10 @@ pub(super) fn choose(
 }
 
 impl Sample<'_> {
-    pub(super) fn uncommitted(&self) -> Self {
+    pub(super) fn uncommitted(&self, policy: Oversubscription) -> Self {
         Self {
             node: self.node,
-            memory: self.memory.uncommitted(),
+            memory: self.memory.uncommitted(self.node.reserve_mib, policy),
         }
     }
 

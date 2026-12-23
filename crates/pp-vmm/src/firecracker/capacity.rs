@@ -209,9 +209,13 @@ impl Memory {
         )
     }
 
-    pub fn uncommitted(self) -> Self {
+    pub fn uncommitted(self, reserve: u64, policy: Oversubscription) -> Self {
+        // Project an empty host against the configured commitment budget.
+        // Live availability and swap pressure are sampled only for headroom.
         Self {
-            available: self.total,
+            available: self
+                .memory_limit(reserve, policy.memory)
+                .saturating_add(reserve),
             swap_free: self.swap,
             pressure: false,
             ..self

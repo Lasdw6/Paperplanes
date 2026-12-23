@@ -1968,7 +1968,7 @@ mod tests {
         };
         let fit = |machines: Vec<&Machine>| {
             let (usage, numa_usage) = commitments(&topology, machines, config);
-            placement.select(&memory, &[], &usage, &numa_usage, config)
+            placement.select(&memory, &usage, &numa_usage, config, || Ok([]))
         };
         assert!(fit(snapshot.iter().map(|(_, vm, _)| vm.as_ref()).collect()).is_err());
 

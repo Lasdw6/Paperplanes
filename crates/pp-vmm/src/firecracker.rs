@@ -729,10 +729,11 @@ impl Firecracker {
     ) -> Result<(u16, Network, bool, Option<u32>), VmmError> {
         let (usage, numa_usage) =
             commitments(&self.numa, machines.values().map(Arc::as_ref), config);
-        let numa = self.numa.sample(memory).map_err(driver_error)?;
         let numa_node = self
             .placement()
-            .select(memory, &numa, &usage, &numa_usage, config)?;
+            .select(memory, &usage, &numa_usage, config, || {
+                self.numa.sample(memory)
+            })?;
         check_capacity(
             "file descriptors",
             self.fd_capacity.saturating_sub(machines.len()) as u64,
@@ -1514,9 +1515,9 @@ impl Vmm for Firecracker {
         let placement = self.placement();
         let capacity_slots = placement.fitting_slots(
             config,
-            memory.uncommitted(),
+            memory.uncommitted(reserve, policy),
             numa::Usage::default(),
-            nodes.iter().map(numa::Sample::uncommitted).collect(),
+            nodes.iter().map(|node| node.uncommitted(policy)).collect(),
             HashMap::new(),
             (disk / disk_per_vm).min(self.fd_capacity.min(usize::from(MAX_SLOTS)) as u64),
         );
@@ -2936,13 +2937,13 @@ struct Placement<'a> {
 }
 
 impl Placement<'_> {
-    fn select(
+    fn select<'a, Samples: AsRef<[numa::Sample<'a>]>>(
         &self,
         memory: &Memory,
-        nodes: &[numa::Sample<'_>],
         usage: &numa::Usage,
         numa_usage: &HashMap<u32, numa::Usage>,
         config: &MachineConfig,
+        sample: impl FnOnce() -> io::Result<Samples>,
     ) -> Result<Option<u32>, VmmError> {
         memory.check(
             self.cpus,
@@ -2952,7 +2953,8 @@ impl Placement<'_> {
             &usage.profile,
             config,
         )?;
-        numa::choose(nodes, numa_usage, self.policy, config)
+        let nodes = sample().map_err(driver_error)?;
+        numa::choose(nodes.as_ref(), numa_usage, self.policy, config)
     }
 
     fn fitting_slots(
@@ -2967,7 +2969,7 @@ impl Placement<'_> {
         let policy = self.policy;
         let charge = memory_mib(&config.resources);
         for slots in 0..ceiling {
-            let Ok(node) = self.select(&memory, &nodes, &usage, &numa_usage, config) else {
+            let Ok(node) = self.select(&memory, &usage, &numa_usage, config, || Ok(&nodes)) else {
                 return slots;
             };
             let swap = memory.swap_mib(policy, config);
@@ -3624,15 +3626,13 @@ mod tests {
         }
     }
 
-    #[test]
-    fn guided_density_uses_usable_memory_and_the_full_vm_charge() {
-        let topology = numa::Topology::default();
+    fn agent_config() -> MachineConfig {
         let profile = pp_profile::built_in_profiles()
             .unwrap()
             .into_iter()
             .find(|profile| profile.id == "agent")
             .unwrap();
-        let config = MachineConfig {
+        MachineConfig {
             placement: Some((&profile).into()),
             image: crate::FakeVmm::default()
                 .prepare_image(&profile.guest)
@@ -3641,7 +3641,101 @@ mod tests {
             max_per_node: Some(profile.admission.max_per_node),
             egress: profile.egress,
             readiness: profile.readiness,
+        }
+    }
+
+    #[test]
+    fn full_host_is_rejected_before_a_failing_numa_read() {
+        let topology = numa::Topology::default();
+        let placement = Placement {
+            topology: &topology,
+            cpus: 8,
+            reserve: 2_048,
+            policy: Oversubscription::default(),
         };
+        let memory = Memory {
+            total: 15_700,
+            available: 15_700,
+            swap: 0,
+            swap_free: 0,
+            pressure: false,
+        };
+        let config = agent_config();
+        let usage = numa::Usage {
+            total: Commitment {
+                vcpus: 8,
+                ..Commitment::default()
+            },
+            ..numa::Usage::default()
+        };
+        let sampled = std::cell::Cell::new(false);
+        let sample = || -> io::Result<Vec<numa::Sample<'_>>> {
+            sampled.set(true);
+            Err(io::Error::other("NUMA statistics unavailable"))
+        };
+        assert!(matches!(
+            placement.select(&memory, &usage, &HashMap::new(), &config, sample),
+            Err(VmmError::HostCapacity {
+                resource: "vCPU",
+                current: 8,
+                ..
+            })
+        ));
+        assert!(!sampled.get());
+        assert!(matches!(
+            placement.select(
+                &memory,
+                &numa::Usage::default(),
+                &HashMap::new(),
+                &config,
+                sample
+            ),
+            Err(VmmError::Driver(_))
+        ));
+        assert!(sampled.get());
+    }
+
+    #[test]
+    fn total_slots_use_the_swap_backed_commitment_budget() {
+        let topology = numa::Topology::default();
+        let policy = Oversubscription { cpu: 1, memory: 2 };
+        let placement = Placement {
+            topology: &topology,
+            cpus: 8,
+            reserve: 2_048,
+            policy,
+        };
+        let memory = Memory {
+            total: 8_192,
+            available: 512,
+            swap: 8_192,
+            swap_free: 0,
+            pressure: true,
+        };
+        let config = agent_config();
+        assert_eq!(memory_mib(&config.resources), 1_728);
+        let fit = |memory| {
+            placement.fitting_slots(
+                &config,
+                memory,
+                numa::Usage::default(),
+                Vec::new(),
+                HashMap::new(),
+                8,
+            )
+        };
+        assert_eq!(
+            memory.memory_limit(placement.reserve, policy.memory),
+            12_288
+        );
+        assert_eq!(fit(memory.uncommitted(placement.reserve, policy)), 7);
+        assert_eq!(fit(memory), 0);
+    }
+
+    #[test]
+    fn guided_density_uses_usable_memory_and_the_full_vm_charge() {
+        let topology = numa::Topology::default();
+        let config = agent_config();
         assert_eq!(memory_mib(&config.resources), 1_728);
         for (cpus, total, expected) in [(8, 15_700, 7), (16, 31_549, 16)] {
             let placement = Placement {
