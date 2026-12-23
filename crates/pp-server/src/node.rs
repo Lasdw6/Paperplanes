@@ -26,7 +26,7 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use tokio::sync::watch;
+use tokio::sync::{Semaphore, watch};
 use uuid::Uuid;
 
 #[cfg(target_os = "linux")]
@@ -56,6 +56,9 @@ pub(crate) enum NodeRequest {
     Describe,
     Inventory,
     Diagnostics,
+    AdmissionCapacity {
+        profile: Box<Profile>,
+    },
     Create {
         id: Uuid,
         profile: Box<Profile>,
@@ -150,6 +153,7 @@ pub(crate) enum NodeReply {
         backup: Option<(backup::Policy, BackupHealth)>,
     },
     Diagnostics(NodeDiagnostics),
+    AdmissionCapacity(Option<pp_api::hosted::AdmissionCapacity>),
     Guest(GuestReply),
     GuestLimit(NonZeroUsize),
     Snapshot(Snapshot),
@@ -490,6 +494,7 @@ struct NodeState {
     creates: Arc<Mutex<CreateClaims>>,
     auth: RuntimeToken,
     backup: Option<Arc<BackupService>>,
+    capacity_probe: Arc<Semaphore>,
 }
 
 pub fn node_router(vmm: impl Vmm + 'static, auth: RuntimeToken) -> Router {
@@ -515,6 +520,7 @@ pub fn node_router_with_backup(
                 creates: Arc::new(Mutex::new(CreateClaims::default())),
                 auth,
                 backup,
+                capacity_probe: Arc::new(Semaphore::new(1)),
             }),
     )
 }
@@ -665,12 +671,22 @@ async fn handle_node(
     } else {
         None
     };
+    let capacity_probe = if matches!(&request, NodeRequest::AdmissionCapacity { .. }) {
+        match Arc::clone(&state.capacity_probe).try_acquire_owned() {
+            Ok(permit) => Some(permit),
+            Err(_) => return Ok(Json(Envelope::new(NodeReply::AdmissionCapacity(None)))),
+        }
+    } else {
+        None
+    };
     let queued = Instant::now();
     let create = match &request {
         NodeRequest::Create { id, .. } | NodeRequest::HostedCreate { id, .. } => Some(*id),
         _ => None,
     };
     let reply = tokio::task::spawn_blocking(move || {
+        // The worker owns the permit even if the API drops the request.
+        let _capacity_probe = capacity_probe;
         let _worker = create.map(|id| {
             CreatePhase::record(id, "node_create_worker_wait", queued.elapsed());
             CreatePhase::begin(id, "node_create_worker")
@@ -766,6 +782,14 @@ pub(crate) fn apply(
     match request {
         NodeRequest::Describe => return Ok(NodeReply::Capabilities(vmm.capabilities())),
         NodeRequest::Diagnostics => return Ok(NodeReply::Diagnostics(vmm.diagnostics()?)),
+        NodeRequest::AdmissionCapacity { profile } => {
+            let config = machine_config(vmm, &profile)?;
+            let warm_profile =
+                matches!(profile.start, StartMode::Warm { .. }).then_some(profile.id.as_str());
+            return Ok(NodeReply::AdmissionCapacity(
+                vmm.admission_capacity(&config, warm_profile)?,
+            ));
+        }
         NodeRequest::Inventory => {
             return Ok(NodeReply::Inventory {
                 machines: vmm.inventory()?,

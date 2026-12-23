@@ -307,6 +307,26 @@ pub(super) fn choose(
 }
 
 impl Sample<'_> {
+    pub(super) fn uncommitted(&self, policy: Oversubscription) -> Self {
+        Self {
+            node: self.node,
+            memory: self.memory.uncommitted(self.node.reserve_mib, policy),
+        }
+    }
+
+    pub(super) fn reclaim(&mut self, bytes: &HashMap<u32, u64>) {
+        self.memory
+            .reclaim(bytes.get(&self.node.id).copied().unwrap_or_default() / super::host::MIB);
+    }
+
+    pub(super) fn charge(&mut self, selected: Option<u32>, memory: u64, swap: u64) {
+        if selected == Some(self.node.id) {
+            self.memory.project(memory, 0);
+        }
+        // Swap is shared by the host and every NUMA node.
+        self.memory.project(0, swap);
+    }
+
     pub fn diagnostics(
         &self,
         policy: Oversubscription,

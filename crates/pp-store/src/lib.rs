@@ -4,7 +4,8 @@ mod hosted;
 mod hosted_data;
 mod teardown_fence;
 pub use hosted::{
-    HostedAdmission, HostedLeaseChange, HostedLimits, HostedMutation, HostedReceipt, HostedRecord,
+    HostedAdmission, HostedCapacityUsage, HostedLeaseChange, HostedLimits, HostedMutation,
+    HostedReceipt, HostedRecord,
 };
 pub use hosted_data::{JournalUpdate, NonceUse, ProofUse};
 pub use teardown_fence::{
@@ -753,6 +754,10 @@ struct AdmissionCounts<'a> {
     per_profile: HashMap<(&'a str, &'a str), u32>,
 }
 
+const ACTIVE_COUNT_SQL: &str = "SELECT count(*) FROM sandboxes WHERE deleted = 0 AND dead = 0";
+const ACTIVE_PROFILE_COUNT_SQL: &str = "SELECT count(*) FROM sandboxes
+    WHERE deleted = 0 AND dead = 0 AND account_id = ?1 AND node_id = ?2 AND profile_id = ?3";
+
 #[allow(clippy::too_many_arguments)]
 fn reserve<'a>(
     db: &Connection,
@@ -788,7 +793,7 @@ fn reserve<'a>(
     let total = match &mut counts.total {
         Some(total) => total,
         slot @ None => slot.insert(
-            db.prepare_cached("SELECT count(*) FROM sandboxes WHERE deleted = 0 AND dead = 0")?
+            db.prepare_cached(ACTIVE_COUNT_SQL)?
                 .query_row([], |row| row.get(0))?,
         ),
     };
@@ -806,16 +811,12 @@ fn reserve<'a>(
         .entry((&sandbox.node_id, &sandbox.profile_id))
     {
         std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
-        std::collections::hash_map::Entry::Vacant(entry) => entry.insert(
-            db.prepare_cached(
-                "SELECT count(*) FROM sandboxes
-             WHERE deleted = 0 AND dead = 0 AND account_id = ?1 AND node_id = ?2 AND profile_id = ?3",
-            )?
-            .query_row(
+        std::collections::hash_map::Entry::Vacant(entry) => {
+            entry.insert(db.prepare_cached(ACTIVE_PROFILE_COUNT_SQL)?.query_row(
                 params![account_id, sandbox.node_id, sandbox.profile_id],
                 |row| row.get(0),
-            )?,
-        ),
+            )?)
+        }
     };
     if *on_node >= max_per_node {
         return Err(StoreError::Capacity(CapacityDetails {
