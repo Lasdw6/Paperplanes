@@ -22,7 +22,7 @@ use self::{
     capacity::{Commitment, Memory},
     host::{
         CGROUP_PARENT, DiskRateLimit, LaunchCredits, MIB, VolumeIo, available_disk_mib,
-        cgroup_limits, check_capacity, memory_mib,
+        cgroup_limits, check_capacity, disk_budget_mib, memory_mib,
     },
     network::{HostNetwork, Network, NetworkPool, NetworkSetups, output},
     socket::{
@@ -728,25 +728,7 @@ impl Firecracker {
         requested_disk: u64,
     ) -> Result<(u16, Network, bool, Option<u32>), VmmError> {
         let policy = self.limits.oversubscription;
-        let mut total = Commitment::default();
-        let mut profile = Commitment::default();
-        let mut numa_usage = HashMap::<_, numa::Usage>::new();
-        for machine in machines.values() {
-            let record = &machine.record;
-            let existing = &record.config;
-            let same_profile = matches_profile(config, existing);
-            total.add(existing, record.swap_mib);
-            if same_profile {
-                profile.add(existing, record.swap_mib);
-            }
-            self.numa.charge(
-                &mut numa_usage,
-                record.numa_node,
-                existing,
-                record.swap_mib,
-                same_profile,
-            );
-        }
+        let (total, profile, numa_usage) = commitments(&self.numa, machines, config);
         memory.check(
             self.logical_cpus,
             self.limits.memory_reserve_mib,
@@ -772,6 +754,46 @@ impl Firecracker {
                 limit: u32::from(MAX_SLOTS),
                 current: u32::from(MAX_SLOTS),
             })
+    }
+
+    fn fitting_slots(
+        &self,
+        config: &MachineConfig,
+        mut memory: Memory,
+        mut usage: numa::Usage,
+        mut nodes: Vec<numa::Sample<'_>>,
+        mut numa_usage: HashMap<u32, numa::Usage>,
+        ceiling: u64,
+    ) -> u64 {
+        let policy = self.limits.oversubscription;
+        let charge = memory_mib(&config.resources);
+        for slots in 0..ceiling {
+            if memory
+                .check(
+                    self.logical_cpus,
+                    self.limits.memory_reserve_mib,
+                    policy,
+                    &usage.total,
+                    &usage.profile,
+                    config,
+                )
+                .is_err()
+            {
+                return slots;
+            }
+            let Ok(node) = numa::choose(&nodes, &numa_usage, policy, config) else {
+                return slots;
+            };
+            let swap = memory.swap_mib(policy, config);
+            usage.total.add(config, swap);
+            usage.profile.add(config, swap);
+            self.numa.charge(&mut numa_usage, node, config, swap, true);
+            memory.project(charge, swap);
+            for sample in &mut nodes {
+                sample.charge(node, charge, swap);
+            }
+        }
+        ceiling
     }
 
     fn check_disk(
@@ -1470,6 +1492,102 @@ impl Vmm for Firecracker {
 
     fn warm_pool_health(&self) -> BTreeMap<String, RecoveryCheck<WarmPoolStatus>> {
         self.warm.health()
+    }
+
+    fn admission_capacity(
+        &self,
+        config: &MachineConfig,
+        warm_profile: Option<&str>,
+    ) -> Result<Option<pp_api::hosted::AdmissionCapacity>, VmmError> {
+        use pp_api::hosted::Resources;
+
+        let policy = self.limits.oversubscription;
+        let reserve = self.limits.memory_reserve_mib;
+        let memory = Memory::read(policy).map_err(driver_error)?;
+        let admission_open = check_spot_drain().is_ok();
+        let warm = if let Some(profile) = warm_profile
+            && admission_open
+            && self.check_warm_admission().is_ok()
+            && self.check_warm_headroom(config).is_ok()
+            && let Ok(config) = self.configure_warm_root(config.clone())
+        {
+            self.warm.reusable(profile, &config)?
+        } else {
+            Vec::new()
+        };
+        let machines = self.machines()?;
+        let reusable = warm
+            .iter()
+            .filter_map(|id| machines.get(id))
+            .try_fold(0, |count, machine| {
+                Ok::<_, VmmError>(count + u64::from(machine.can_adopt()?))
+            })?;
+        let (total, profile, numa_usage) = commitments(&self.numa, &machines, config);
+        let used_disk =
+            disk_commitment_mib(&machines, &self.snapshot_disk_mib, &self.retained_disk_mib);
+        let (disk, free_disk) =
+            disk_budget_mib(&self.jails, self.limits.disk_reserve_mib).map_err(driver_error)?;
+        let remaining_disk = free_disk.saturating_sub(used_disk);
+        // Use the same logical charge as a fresh cold or template-backed VM.
+        let disk_per_vm = disk_mib(&config.resources, Path::new(&config.image.kernel_ref));
+        let fd_ceiling = self.fd_capacity;
+        let fd_remaining = fd_ceiling.saturating_sub(machines.len());
+        let network_remaining = self.network_pool.available();
+        let nodes = self.numa.sample(&memory).map_err(driver_error)?;
+        let capacity_slots = self.fitting_slots(
+            config,
+            memory.uncommitted(),
+            numa::Usage::default(),
+            nodes.iter().map(numa::Sample::uncommitted).collect(),
+            HashMap::new(),
+            (disk / disk_per_vm).min(fd_ceiling.min(usize::from(MAX_SLOTS)) as u64),
+        );
+        let mut launch_ceiling = if admission_open {
+            (remaining_disk / disk_per_vm).min(fd_remaining.min(network_remaining) as u64)
+        } else {
+            0
+        };
+        if let Some(warm_profile) = warm_profile
+            && let Some(limit) = config.max_per_node
+        {
+            let allocated = machines
+                .values()
+                .filter(|vm| vm.warm_profile.as_deref() == Some(warm_profile))
+                .count() as u64;
+            launch_ceiling = launch_ceiling.min(u64::from(limit.get()).saturating_sub(allocated));
+        }
+        drop(machines);
+        let remaining_slots = self.fitting_slots(
+            config,
+            memory,
+            numa::Usage { total, profile },
+            nodes,
+            numa_usage,
+            launch_ceiling,
+        ) + reusable;
+        let cpu = self.logical_cpus * u64::from(policy.cpu);
+        let memory_limit = memory.memory_limit(reserve, policy.memory);
+        let remaining_memory = if memory.pressure {
+            0
+        } else {
+            memory_limit
+                .saturating_sub(total.memory)
+                .min(memory.available.saturating_sub(reserve))
+        };
+        Ok(Some(pp_api::hosted::AdmissionCapacity {
+            capacity: Resources {
+                slots: capacity_slots,
+                cpu_millis: cpu * 1000,
+                memory_bytes: memory_limit * MIB,
+                disk_bytes: disk * MIB,
+            },
+            headroom: Resources {
+                slots: remaining_slots.min(capacity_slots),
+                cpu_millis: cpu.saturating_sub(total.vcpus) * 1000,
+                memory_bytes: remaining_memory * MIB,
+                disk_bytes: remaining_disk * MIB,
+            },
+        }))
     }
 
     fn diagnostics(&self) -> Result<NodeDiagnostics, VmmError> {
@@ -2743,6 +2861,33 @@ fn drive_count(config: &MachineConfig) -> u64 {
     }
 }
 
+fn commitments(
+    topology: &numa::Topology,
+    machines: &HashMap<Uuid, Arc<Machine>>,
+    config: &MachineConfig,
+) -> (Commitment, Commitment, HashMap<u32, numa::Usage>) {
+    let mut total = Commitment::default();
+    let mut profile = Commitment::default();
+    let mut numa_usage = HashMap::<_, numa::Usage>::new();
+    for machine in machines.values() {
+        let record = &machine.record;
+        let existing = &record.config;
+        let same_profile = matches_profile(config, existing);
+        total.add(existing, record.swap_mib);
+        if same_profile {
+            profile.add(existing, record.swap_mib);
+        }
+        topology.charge(
+            &mut numa_usage,
+            record.numa_node,
+            existing,
+            record.swap_mib,
+            same_profile,
+        );
+    }
+    (total, profile, numa_usage)
+}
+
 fn disk_commitment_mib(
     machines: &HashMap<Uuid, Arc<Machine>>,
     snapshots: &AtomicU64,
@@ -3355,6 +3500,32 @@ mod tests {
             recovered_internal_paused: false,
             updated_disk_rate_limit: Mutex::new(None),
         }
+    }
+
+    #[test]
+    fn warm_clone_charges_cpu_memory_and_disk_alongside_retained_disk() {
+        let directory = tempfile::tempdir().unwrap();
+        let child = Command::new("sleep").arg("10").spawn().unwrap();
+        let mut process = Process::new(child).unwrap();
+        process.terminate().unwrap();
+        let machine = test_machine_with_process(directory.path(), process);
+        machine.internal.store(true, Ordering::Release);
+        machine.reserved_disk_mib.store(4100, Ordering::Release);
+
+        let config = machine.record.config.clone();
+        let machines = HashMap::from([(machine.record.id, Arc::new(machine))]);
+        let (total, _, _) = commitments(&numa::Topology::default(), &machines, &config);
+        assert_eq!(total.vcpus, u64::from(config.resources.vcpu.get()));
+        assert!(total.memory > u64::from(config.resources.memory_mb.get()));
+        assert_eq!(total.memory, memory_mib(&config.resources));
+
+        let retained = AtomicU64::new(4096);
+        let snapshots = AtomicU64::new(500);
+        assert_eq!(disk_commitment_mib(&machines, &snapshots, &retained), 8696);
+        assert_eq!(
+            disk_commitment_mib(&HashMap::new(), &snapshots, &retained),
+            4596
+        );
     }
 
     #[test]

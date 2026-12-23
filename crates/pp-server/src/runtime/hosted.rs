@@ -135,6 +135,59 @@ const EMPTY_BUDGET: wire::Budget = wire::Budget {
 };
 
 impl Runtime {
+    pub(crate) fn hosted_capacity(
+        &self,
+        enrollment: &HostedEnrollment,
+    ) -> Result<Option<pp_api::hosted::AdmissionCapacity>, RuntimeError> {
+        // Guided installations enroll one profile. A multi-profile enrollment
+        // has no default unless it explicitly enrolls a profile named default.
+        let profile_id = if enrollment.profiles.len() == 1 {
+            enrollment.profiles.keys().next().map(String::as_str)
+        } else {
+            enrollment
+                .profiles
+                .get_key_value("default")
+                .map(|(id, _)| id.as_str())
+        };
+        let Some(profile) = profile_id.and_then(|id| self.profiles.get(id)) else {
+            return Ok(None);
+        };
+        let NodeReply::AdmissionCapacity(Some(mut report)) =
+            self.backend.call(NodeRequest::AdmissionCapacity {
+                profile: Box::new(profile.clone()),
+            })?
+        else {
+            return Ok(None);
+        };
+        let (active, profile_active, reserved_disk) = self.read_store()?.hosted_capacity_usage(
+            &enrollment.account_id,
+            &enrollment.host_id,
+            self.backend.id(),
+            &profile.id,
+        )?;
+        let server_limit = u64::from(self.max_sandboxes.get());
+        let profile_limit = u64::from(profile.admission.max_per_node.get());
+        let disk_limit = u64::from(enrollment.retained_disk_limit_mib.get());
+        let disk_remaining = disk_limit.saturating_sub(reserved_disk);
+        let disk_per_vm = u64::from(profile.resources.disk_mb.get());
+        report.capacity.slots = report
+            .capacity
+            .slots
+            .min(server_limit)
+            .min(profile_limit)
+            .min(disk_limit / disk_per_vm);
+        report.capacity.disk_bytes = report.capacity.disk_bytes.min(disk_limit * 1024 * 1024);
+        report.headroom.slots = report
+            .headroom
+            .slots
+            .min(report.capacity.slots)
+            .min(server_limit.saturating_sub(u64::from(active)))
+            .min(profile_limit.saturating_sub(u64::from(profile_active)))
+            .min(disk_remaining / disk_per_vm);
+        report.headroom.disk_bytes = report.headroom.disk_bytes.min(disk_remaining * 1024 * 1024);
+        Ok(Some(report))
+    }
+
     pub(crate) fn pin_hosted(&self, enrollment: &HostedEnrollment) -> Result<(), RuntimeError> {
         enrollment.validate()?;
         if !self.store()?.pin_hosted_enrollment(

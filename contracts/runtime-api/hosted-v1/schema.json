@@ -119,6 +119,15 @@
       },
       "additionalProperties": false
     },
+    "AdmissionCapacity": {
+      "type": "object",
+      "required": ["capacity", "headroom"],
+      "properties": {
+        "capacity": { "$ref": "#/$defs/Resources" },
+        "headroom": { "$ref": "#/$defs/Resources" }
+      },
+      "additionalProperties": false
+    },
     "Resources": {
       "type": "object",
       "required": [

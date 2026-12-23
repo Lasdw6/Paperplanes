@@ -134,6 +134,24 @@ fn ready(outcome: CreateOutcome) -> wire::Sandbox {
 }
 
 #[tokio::test]
+async fn capacity_requires_lifecycle_credentials_and_measurement_support() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = open(&dir.path().join("runtime.sqlite"), 2).await;
+    for (token, expected) in [
+        (MANAGEMENT, StatusCode::SERVICE_UNAVAILABLE),
+        (DELETE, StatusCode::FORBIDDEN),
+        (STANDALONE, StatusCode::FORBIDDEN),
+    ] {
+        assert_eq!(
+            request(&app.management, "GET", "/hosted/v1/capacity", token, ())
+                .await
+                .status(),
+            expected,
+        );
+    }
+}
+
+#[tokio::test]
 async fn invalid_vcpus_do_not_create_a_hosted_attempt_or_claim_capacity() {
     let mut store = Store::in_memory("local").unwrap();
     let mut legacy = pp_profile::built_in_profiles().unwrap().remove(0);
@@ -597,7 +615,12 @@ async fn retired_disks_keep_their_quota_until_authorized_deletion() {
     .await;
     assert_eq!(expired.state, wire::SandboxState::Expired);
     drop(app);
-    let app = open_with_disk_limit(&db, 2, disk_mib).await.management;
+    let store = open_store(&db).await;
+    let (active, profile_active, disk) = store
+        .hosted_capacity_usage("acme", "host-1", "local-fake", "agent")
+        .unwrap();
+    assert_eq!((active, profile_active, disk), (0, 0, u64::from(disk_mib)));
+    let app = hosted_router(store, 2, disk_mib).management;
     create.attempt.attempt_key = "quota-check".into();
     create.attempt.operation_id = "quota-check".into();
     create.budget = budget();

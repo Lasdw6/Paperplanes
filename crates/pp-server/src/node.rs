@@ -56,6 +56,9 @@ pub(crate) enum NodeRequest {
     Describe,
     Inventory,
     Diagnostics,
+    AdmissionCapacity {
+        profile: Box<Profile>,
+    },
     Create {
         id: Uuid,
         profile: Box<Profile>,
@@ -150,6 +153,7 @@ pub(crate) enum NodeReply {
         backup: Option<(backup::Policy, BackupHealth)>,
     },
     Diagnostics(NodeDiagnostics),
+    AdmissionCapacity(Option<pp_api::hosted::AdmissionCapacity>),
     Guest(GuestReply),
     GuestLimit(NonZeroUsize),
     Snapshot(Snapshot),
@@ -766,6 +770,14 @@ pub(crate) fn apply(
     match request {
         NodeRequest::Describe => return Ok(NodeReply::Capabilities(vmm.capabilities())),
         NodeRequest::Diagnostics => return Ok(NodeReply::Diagnostics(vmm.diagnostics()?)),
+        NodeRequest::AdmissionCapacity { profile } => {
+            let config = machine_config(vmm, &profile)?;
+            let warm_profile =
+                matches!(profile.start, StartMode::Warm { .. }).then_some(profile.id.as_str());
+            return Ok(NodeReply::AdmissionCapacity(
+                vmm.admission_capacity(&config, warm_profile)?,
+            ));
+        }
         NodeRequest::Inventory => {
             return Ok(NodeReply::Inventory {
                 machines: vmm.inventory()?,

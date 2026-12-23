@@ -71,7 +71,7 @@ fn check_commitment(
     Ok(())
 }
 
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 pub(super) struct Commitment {
     pub vcpus: u64,
     pub memory: u64,
@@ -207,6 +207,20 @@ impl Memory {
             requested.memory,
             current.memory + requested.memory > usable,
         )
+    }
+
+    pub fn uncommitted(self) -> Self {
+        Self {
+            available: self.total,
+            swap_free: self.swap,
+            pressure: false,
+            ..self
+        }
+    }
+
+    pub fn project(&mut self, memory: u64, swap: u64) {
+        self.available = self.available.saturating_sub(memory);
+        self.swap_free = self.swap_free.saturating_sub(swap);
     }
 
     pub fn diagnostics(

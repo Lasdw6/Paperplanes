@@ -26,6 +26,21 @@ Fleet teardown uses the v0 admin routes in the table above. While a teardown
 fence is active, local and hosted create admission returns `teardown_draining`,
 and label updates that would add `ppr.ignore` are rejected.
 
+The lifecycle credential also authorizes read-only `GET /hosted/v1/capacity`
+on the management listener. Its `AdmissionCapacity` response includes total
+`capacity` and remaining `headroom` in slots, CPU millicores, memory bytes, and
+disk bytes. Slots use the sole enrolled profile, or the profile named
+`default` when several are enrolled. Both slot counts honor runtime server,
+profile, and resource limits. Host commitments include prepared warm clones,
+VM memory overhead, and retained disk. An adoptable default-profile warm clone
+can supply one slot without a new CPU, memory, or VMM disk commitment.
+Hosted disk quota still applies to the new reservation.
+
+Measurements reflect a point in time. Admission can change while a request
+is in flight, and idle pool eviction can free additional capacity. The
+endpoint returns 503 when capacity is unavailable. Runtime builds from
+before this endpoint return 404.
+
 Use 200 with a typed outcome for processed requests, including a definitive refusal. Use HostedError for malformed requests (400), denied caller credentials (403), hidden get targets (404), conflicts outside the outcome envelope (409), or unavailable management state (503). A transport failure or untyped error after dispatch is ambiguous. The runtime exposes only hosted-owned, visible sandboxes through these routes. An account or host mismatch, a local sandbox or a sandbox marked `ppr.ignore` is hidden. Recheck protection in the same local mutation boundary.
 
 The hosted credentials authorize only their hosted management routes. Keep v0

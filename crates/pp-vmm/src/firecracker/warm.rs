@@ -259,6 +259,14 @@ impl Drop for Adoption<'_> {
     }
 }
 
+impl Machine {
+    pub(super) fn can_adopt(&self) -> Result<bool, VmmError> {
+        Ok(self.internal.load(Ordering::Acquire)
+            && !self.removing.load(Ordering::Acquire)
+            && !self.process_exited().map_err(driver_error)?)
+    }
+}
+
 impl ProfileCache {
     fn claim<'a>(
         &mut self,
@@ -277,9 +285,7 @@ impl ProfileCache {
                 return Err(VmmError::AlreadyExists(id));
             }
             if let Some(machine) = machines.get(&pooled)
-                && machine.internal.load(Ordering::Acquire)
-                && !machine.removing.load(Ordering::Acquire)
-                && !machine.process_exited().map_err(driver_error)?
+                && machine.can_adopt()?
             {
                 // The prepared VM already holds its disk commitment. A new
                 // customer still needs the configured physical free-space floor.
@@ -696,6 +702,41 @@ impl WarmStarts {
             }
         }
         Ok(())
+    }
+
+    pub(super) fn reusable(
+        &self,
+        profile: &str,
+        config: &MachineConfig,
+    ) -> Result<Vec<Uuid>, VmmError> {
+        let slot = self
+            .profiles
+            .lock()
+            .map_err(lock_error)?
+            .get(profile)
+            .cloned();
+        let Some(slot) = slot else {
+            return Ok(Vec::new());
+        };
+        // Template preparation can hold this lock while booting a guest.
+        let Ok(cache) = slot.cache.try_lock() else {
+            return Ok(Vec::new());
+        };
+        let signature = Signature::new(config).map_err(driver_error)?;
+        let matches = cache
+            .base
+            .as_ref()
+            .is_some_and(|base| base.signature == signature)
+            || (cache.base.is_none()
+                && slot
+                    .recovered
+                    .get()
+                    .is_some_and(|idle| idle.signature == signature));
+        Ok(if matches {
+            cache.pool.clone()
+        } else {
+            Vec::new()
+        })
     }
 
     pub(super) fn health(&self) -> BTreeMap<String, RecoveryCheck<WarmPoolStatus>> {

@@ -1146,6 +1146,13 @@
   },
   "samples": [
     {
+      "schema": "AdmissionCapacity",
+      "value": {
+        "capacity": { "slots": 8, "cpu_millis": 8000, "memory_bytes": 16000000000, "disk_bytes": 120000000000 },
+        "headroom": { "slots": 0, "cpu_millis": 0, "memory_bytes": 256000000, "disk_bytes": 64000000000 }
+      }
+    },
+    {
       "schema": "RevokeAccess",
       "value": {
         "account_id": "acme",

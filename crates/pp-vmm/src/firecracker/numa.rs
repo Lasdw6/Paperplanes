@@ -307,6 +307,21 @@ pub(super) fn choose(
 }
 
 impl Sample<'_> {
+    pub(super) fn uncommitted(&self) -> Self {
+        Self {
+            node: self.node,
+            memory: self.memory.uncommitted(),
+        }
+    }
+
+    pub(super) fn charge(&mut self, selected: Option<u32>, memory: u64, swap: u64) {
+        if selected == Some(self.node.id) {
+            self.memory.project(memory, 0);
+        }
+        // Swap is shared by the host and every NUMA node.
+        self.memory.project(0, swap);
+    }
+
     pub fn diagnostics(
         &self,
         policy: Oversubscription,
