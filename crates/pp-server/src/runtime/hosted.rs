@@ -159,7 +159,7 @@ impl Runtime {
         else {
             return Ok(None);
         };
-        let (active, profile_active, reserved_disk) = self.read_store()?.hosted_capacity_usage(
+        let usage = self.read_store()?.hosted_capacity_usage(
             &enrollment.account_id,
             &enrollment.host_id,
             self.backend.id(),
@@ -168,7 +168,7 @@ impl Runtime {
         let server_limit = u64::from(self.max_sandboxes.get());
         let profile_limit = u64::from(profile.admission.max_per_node.get());
         let disk_limit = u64::from(enrollment.retained_disk_limit_mib.get());
-        let disk_remaining = disk_limit.saturating_sub(reserved_disk);
+        let disk_remaining = disk_limit.saturating_sub(usage.disk_mib);
         let disk_per_vm = u64::from(profile.resources.disk_mb.get());
         report.capacity.slots = report
             .capacity
@@ -181,9 +181,12 @@ impl Runtime {
             .headroom
             .slots
             .min(report.capacity.slots)
-            .min(server_limit.saturating_sub(u64::from(active)))
-            .min(profile_limit.saturating_sub(u64::from(profile_active)))
+            .min(server_limit.saturating_sub(u64::from(usage.active)))
+            .min(profile_limit.saturating_sub(u64::from(usage.profile_active)))
             .min(disk_remaining / disk_per_vm);
+        if !usage.admitting {
+            report.headroom.slots = 0;
+        }
         report.headroom.disk_bytes = report.headroom.disk_bytes.min(disk_remaining * 1024 * 1024);
         Ok(Some(report))
     }

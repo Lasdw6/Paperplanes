@@ -9,6 +9,13 @@ pub enum HostedAdmission {
     Outcome(CreateOutcome),
 }
 
+pub struct HostedCapacityUsage {
+    pub active: u32,
+    pub profile_active: u32,
+    pub disk_mib: u64,
+    pub admitting: bool,
+}
+
 pub struct HostedLimits {
     pub max_per_node: u32,
     pub max_sandboxes: u32,
@@ -164,25 +171,13 @@ impl Store {
             }
             return Ok(HostedAdmission::Outcome(outcome));
         }
-        let draining: bool = tx.query_row(
-            "SELECT draining FROM hosted_enrollment WHERE account_id = ?1 AND host_id = ?2",
-            params![attempt.account_id, attempt.host_id],
-            |row| row.get(0),
-        )?;
         let now_ms: i64 = tx.query_row(
             "SELECT CAST(unixepoch('subsec') * 1000 AS INTEGER)",
             [],
             |row| row.get(0),
         )?;
-        let fenced: bool = tx.query_row(
-            "SELECT EXISTS(
-                SELECT 1 FROM admission_control
-                WHERE teardown_fence_token IS NOT NULL
-                  AND (teardown_destroy_started = 1 OR teardown_fence_expires_at_ms > ?1)
-             )",
-            [now_ms],
-            |row| row.get(0),
-        )?;
+        let (draining, fenced) =
+            hosted_admission_status(&tx, &attempt.account_id, &attempt.host_id, now_ms)?;
         let now_ms = now_ms as u64;
         let reason = match rejection()? {
             Some(reason) => Some(reason),
@@ -381,7 +376,7 @@ impl Store {
         host: &str,
         node: &str,
         profile: &str,
-    ) -> Result<(u32, u32, u64), StoreError> {
+    ) -> Result<HostedCapacityUsage, StoreError> {
         let tx = self.db.unchecked_transaction()?;
         let active = tx
             .prepare_cached(ACTIVE_COUNT_SQL)?
@@ -390,7 +385,18 @@ impl Store {
             .prepare_cached(ACTIVE_PROFILE_COUNT_SQL)?
             .query_row(params![self.account_id, node, profile], |row| row.get(0))?;
         let disk = hosted_disk_reserved(&tx, account, host)?;
-        Ok((active, profile_active, disk))
+        let now_ms: i64 = tx.query_row(
+            "SELECT CAST(unixepoch('subsec') * 1000 AS INTEGER)",
+            [],
+            |row| row.get(0),
+        )?;
+        let (draining, fenced) = hosted_admission_status(&tx, account, host, now_ms)?;
+        Ok(HostedCapacityUsage {
+            active,
+            profile_active,
+            disk_mib: disk,
+            admitting: !draining && !fenced,
+        })
     }
 
     pub fn hosted_ids(
@@ -594,6 +600,29 @@ impl Store {
         tx.commit()?;
         Ok(())
     }
+}
+
+fn hosted_admission_status(
+    db: &Connection,
+    account: &str,
+    host: &str,
+    now_ms: i64,
+) -> Result<(bool, bool), StoreError> {
+    let draining: bool = db.query_row(
+        "SELECT draining FROM hosted_enrollment WHERE account_id = ?1 AND host_id = ?2",
+        params![account, host],
+        |row| row.get(0),
+    )?;
+    let fenced: bool = db.query_row(
+        "SELECT EXISTS(
+                SELECT 1 FROM admission_control
+                WHERE teardown_fence_token IS NOT NULL
+                  AND (teardown_destroy_started = 1 OR teardown_fence_expires_at_ms > ?1)
+             )",
+        [now_ms],
+        |row| row.get(0),
+    )?;
+    Ok((draining, fenced))
 }
 
 // Each admitted disk can become retained. Reserve its full profile size through

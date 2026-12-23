@@ -57,6 +57,11 @@ const IDLE_CLONE_RECORD: &str = "warm-clone.json";
 const IDLE_CLONE_COMPATIBILITY_VERSION: u32 = 1;
 
 impl ProfileSlot {
+    fn available_cache(&self) -> Option<std::sync::MutexGuard<'_, ProfileCache>> {
+        // Template preparation can hold this lock while booting a guest.
+        self.cache.try_lock().ok()
+    }
+
     fn lock_cache(
         &self,
         id: Uuid,
@@ -260,6 +265,17 @@ impl Drop for Adoption<'_> {
 }
 
 impl Machine {
+    pub(super) fn evictable(&self, id: Uuid, pooled: bool) -> bool {
+        (pooled || self.recovered_internal)
+            && id == self.record.id
+            && self.internal.load(Ordering::Acquire)
+            && !self.removing.load(Ordering::Acquire)
+    }
+
+    pub(super) fn recovered_evictable(&self, id: Uuid) -> bool {
+        self.evictable(id, false)
+    }
+
     pub(super) fn can_adopt(&self) -> Result<bool, VmmError> {
         Ok(self.internal.load(Ordering::Acquire)
             && !self.removing.load(Ordering::Acquire)
@@ -268,6 +284,31 @@ impl Machine {
 }
 
 impl ProfileCache {
+    fn take_evictable(
+        &mut self,
+        machines: &Mutex<HashMap<Uuid, Arc<Machine>>>,
+    ) -> Result<Option<Uuid>, VmmError> {
+        let machines = machines.lock().map_err(lock_error)?;
+        while let Some(id) = self.pool.pop() {
+            if machines.get(&id).is_some_and(|vm| vm.evictable(id, true)) {
+                self.last_launch_or_eviction = Some(Instant::now());
+                return Ok(Some(id));
+            }
+        }
+        Ok(None)
+    }
+
+    fn matches_signature(&self, slot: &ProfileSlot, signature: &Signature) -> bool {
+        self.base
+            .as_ref()
+            .is_some_and(|base| base.signature == *signature)
+            || (self.base.is_none()
+                && slot
+                    .recovered
+                    .get()
+                    .is_some_and(|idle| idle.signature == *signature))
+    }
+
     fn claim<'a>(
         &mut self,
         id: Uuid,
@@ -704,39 +745,39 @@ impl WarmStarts {
         Ok(())
     }
 
-    pub(super) fn reusable(
-        &self,
-        profile: &str,
-        config: &MachineConfig,
-    ) -> Result<Vec<Uuid>, VmmError> {
-        let slot = self
+    fn pool_slots(&self) -> Result<Vec<(String, Arc<ProfileSlot>)>, VmmError> {
+        Ok(self
             .profiles
             .lock()
             .map_err(lock_error)?
-            .get(profile)
-            .cloned();
-        let Some(slot) = slot else {
-            return Ok(Vec::new());
-        };
-        // Template preparation can hold this lock while booting a guest.
-        let Ok(cache) = slot.cache.try_lock() else {
-            return Ok(Vec::new());
-        };
-        let signature = Signature::new(config).map_err(driver_error)?;
-        let matches = cache
-            .base
-            .as_ref()
-            .is_some_and(|base| base.signature == signature)
-            || (cache.base.is_none()
-                && slot
-                    .recovered
-                    .get()
-                    .is_some_and(|idle| idle.signature == signature));
-        Ok(if matches {
-            cache.pool.clone()
-        } else {
-            Vec::new()
-        })
+            .iter()
+            .map(|(profile, slot)| (profile.clone(), Arc::clone(slot)))
+            .collect())
+    }
+
+    pub(super) fn idle_clones(
+        &self,
+        requested: Option<(&str, &MachineConfig)>,
+    ) -> Result<HashMap<Uuid, bool>, VmmError> {
+        let signature = requested
+            .map(|(_, config)| Signature::new(config))
+            .transpose()
+            .map_err(driver_error)?;
+        let mut clones = HashMap::new();
+        for (profile, slot) in self.pool_slots()? {
+            let Some(cache) = slot.available_cache() else {
+                continue;
+            };
+            let reusable = requested.is_some_and(|(id, _)| id == profile)
+                && cache.matches_signature(
+                    &slot,
+                    signature
+                        .as_ref()
+                        .expect("requested profile has a signature"),
+                );
+            clones.extend(cache.pool.iter().map(|&id| (id, reusable)));
+        }
+        Ok(clones)
     }
 
     pub(super) fn health(&self) -> BTreeMap<String, RecoveryCheck<WarmPoolStatus>> {
@@ -868,33 +909,20 @@ impl WarmStarts {
 
     pub(super) fn evict_idle(&self, vmm: &Firecracker) -> Result<bool, VmmError> {
         let _eviction = self.eviction.lock().map_err(lock_error)?;
-        let slots: Vec<_> = self
-            .profiles
-            .lock()
-            .map_err(lock_error)?
-            .values()
-            .cloned()
-            .collect();
-        for slot in slots {
-            // A request can be rebuilding its own template while reserving
-            // space. Eviction only considers available clones.
-            let Ok(mut cache) = slot.cache.try_lock() else {
+        for (_, slot) in self.pool_slots()? {
+            let Some(mut cache) = slot.available_cache() else {
                 continue;
             };
-            if let Some(id) = cache.pool.pop() {
-                cache.last_launch_or_eviction = Some(Instant::now());
+            if let Some(id) = cache.take_evictable(&vmm.machines)? {
                 drop(cache);
                 vmm.delete(id)?;
                 return Ok(true);
             }
         }
-        let recovered = vmm.machines()?.iter().find_map(|(&id, machine)| {
-            (machine.recovered_internal
-                && id == machine.record.id
-                && machine.internal.load(Ordering::Acquire)
-                && !machine.removing.load(Ordering::Acquire))
-            .then_some(id)
-        });
+        let recovered = vmm
+            .machines()?
+            .iter()
+            .find_map(|(&id, machine)| machine.recovered_evictable(id).then_some(id));
         if let Some(id) = recovered {
             vmm.delete(id)?;
             return Ok(true);
@@ -1774,6 +1802,98 @@ mod tests {
             .unwrap();
         assert!(Arc::ptr_eq(&claimed, &machine));
         assert!(cache.pool.is_empty());
+    }
+
+    #[test]
+    fn measured_warm_slots_match_adoption_and_eviction() {
+        use super::super::{
+            Placement,
+            capacity::{Memory, Oversubscription},
+            commitments, numa, warm_capacity,
+        };
+
+        let directory = tempfile::tempdir().unwrap();
+        let idle_id = Uuid::new_v4();
+        let idle = pooled_machine(idle_id, directory.path());
+        let config = &idle.record.config;
+        let mut snapshot = vec![(idle_id, Arc::clone(&idle), 4096)];
+        for _ in 0..7 {
+            let id = Uuid::new_v4();
+            let machine = pooled_machine(id, directory.path());
+            machine.internal.store(false, Ordering::Release);
+            snapshot.push((id, machine, 4096));
+        }
+        let topology = numa::Topology::default();
+        let placement = Placement {
+            topology: &topology,
+            cpus: 8,
+            reserve: 2048,
+            policy: Oversubscription::default(),
+        };
+        let memory = Memory {
+            total: 32768,
+            available: 32768,
+            swap: 0,
+            swap_free: 0,
+            pressure: false,
+        };
+        let fit = |machines: Vec<&Machine>| {
+            let (usage, numa_usage) = commitments(&topology, machines, config);
+            placement.select(&memory, &[], &usage, &numa_usage, config)
+        };
+        assert!(fit(snapshot.iter().map(|(_, vm, _)| vm.as_ref()).collect()).is_err());
+
+        let retained = 8_192;
+        for reusable in [false, true] {
+            let warm_profile = if reusable { "agent" } else { "other-profile" };
+            let plan = warm_capacity(
+                &snapshot,
+                retained,
+                Some(warm_profile),
+                &HashMap::from([(idle_id, reusable)]),
+            )
+            .unwrap();
+            let mut pool = ProfileCache {
+                pool: vec![idle_id],
+                ..ProfileCache::default()
+            };
+            let machines = Mutex::new(
+                snapshot
+                    .iter()
+                    .map(|(id, vm, _)| (*id, Arc::clone(vm)))
+                    .collect(),
+            );
+            if reusable {
+                assert_eq!(
+                    (plan.reusable, plan.reclaimable, plan.reserved_disk),
+                    (1, 0, retained + 8 * 4096)
+                );
+                assert!(fit(plan.active).is_err());
+                let abandon = |_: Uuid, _: &Arc<Machine>| Ok(());
+                assert!(
+                    pool.claim(
+                        Uuid::new_v4(),
+                        &machines,
+                        CreateCheck::default(),
+                        &abandon,
+                        || Ok(())
+                    )
+                    .unwrap()
+                    .is_some()
+                );
+            } else {
+                assert_eq!(
+                    (plan.reusable, plan.reclaimable, plan.reserved_disk),
+                    (0, 1, retained + 7 * 4096)
+                );
+                assert!(fit(plan.active).is_ok());
+                let evicted = pool.take_evictable(&machines).unwrap().unwrap();
+                assert_eq!(evicted, idle_id);
+                let mut remaining = machines.lock().unwrap();
+                remaining.remove(&evicted).unwrap();
+                assert!(fit(remaining.values().map(Arc::as_ref).collect()).is_ok());
+            }
+        }
     }
 
     #[test]

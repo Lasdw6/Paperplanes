@@ -151,6 +151,126 @@ async fn capacity_requires_lifecycle_credentials_and_measurement_support() {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn measured_capacity_survives_hosted_drain_and_teardown_fence() {
+    use axum::{Json, routing::post};
+    use std::os::unix::fs::MetadataExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let socket_path = dir.path().join("node.sock");
+    let db = dir.path().join("runtime.sqlite");
+    let socket = tokio::net::UnixListener::bind(&socket_path).unwrap();
+    let uid = std::fs::metadata(&socket_path).unwrap().uid();
+    let mib = 1_048_576u64;
+    let node = Router::new().route("/node", post(move |Json(frame): Json<Value>| async move {
+        let response = match frame["message"]["operation"].as_str().unwrap() {
+            "describe" => json!({"result": "capabilities", "value": {
+                "pause": false, "snapshots": false, "vmm_version": "fixture", "cpu_model": "fixture"
+            }}),
+            "inventory" => json!({"result": "inventory", "value": {"machines": [], "untracked_jails": []}}),
+            "admission_capacity" => {
+                assert_eq!(frame["message"]["profile"]["id"], "agent");
+                json!({"result": "admission_capacity", "value": {
+                    "capacity": {"slots": 7, "cpu_millis": 8000, "memory_bytes": 13_652 * mib, "disk_bytes": 50_000 * mib},
+                    "headroom": {"slots": 7, "cpu_millis": 8000, "memory_bytes": 13_652 * mib, "disk_bytes": 48_000 * mib}
+                }})
+            }
+            _ => panic!("unexpected node operation {frame}"),
+        };
+        Json(json!({"node_protocol_version": pp_api::NODE_PROTOCOL_VERSION, "message": response}))
+    }));
+    let server = tokio::spawn(async move {
+        axum::serve(socket, node).await.unwrap();
+    });
+    let open = |store| {
+        let socket_path = socket_path.clone();
+        tokio::task::spawn_blocking(move || {
+            let node = pp_server::NodeClient::new(socket_path, uid, "node-fixture".into()).unwrap();
+            hosted_lifecycle(
+                store, RuntimeToken::new(STANDALONE).unwrap(), &pp_profile::built_in_profiles().unwrap(),
+                Some(node), NonZeroU32::new(6).unwrap(),
+                serde_json::from_value(json!({
+                    "account_id": "acme", "host_id": "host-1", "data_origin": "https://host.example",
+                    "trust_root_id": "root-1", "retained_disk_limit_mib": 40_000,
+                    "profiles": {"agent": {"revision": "rev-1", "lease": {"default_seconds": 60, "maximum_seconds": 120}}}
+                })).unwrap(),
+                HostedManagementCredentials {
+                    lifecycle: RuntimeToken::new(MANAGEMENT).unwrap(),
+                    customer_delete: RuntimeToken::new(DELETE).unwrap(),
+                },
+            ).unwrap().management
+        })
+    };
+
+    async fn capacity(app: &Router) -> Value {
+        let response = request(app, "GET", "/hosted/v1/capacity", MANAGEMENT, ()).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = to_bytes(response.into_body(), 4096).await.unwrap();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    let app = open(open_store(&db).await).await.unwrap();
+    let totals = json!({"slots": 6, "cpu_millis": 8000, "memory_bytes": 13_652 * mib, "disk_bytes": 40_000 * mib});
+    assert_eq!(
+        capacity(&app).await,
+        json!({"capacity": totals, "headroom": totals})
+    );
+    let response = request(
+        &app,
+        "PUT",
+        "/hosted/v1/drain",
+        MANAGEMENT,
+        wire::SetDrain {
+            account_id: "acme".into(),
+            host_id: "host-1".into(),
+            budget: budget(),
+            mutation_id: "drain".into(),
+            draining: true,
+        },
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut draining = totals.clone();
+    draining["slots"] = json!(0);
+    assert_eq!(
+        capacity(&app).await,
+        json!({"capacity": totals, "headroom": draining})
+    );
+    let response = request(
+        &app,
+        "PUT",
+        "/hosted/v1/drain",
+        MANAGEMENT,
+        wire::SetDrain {
+            account_id: "acme".into(),
+            host_id: "host-1".into(),
+            budget: budget(),
+            mutation_id: "resume".into(),
+            draining: false,
+        },
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    drop(app);
+
+    let mut store = open_store(&db).await;
+    store
+        .acquire_teardown_fence(
+            "capacity-test",
+            30_000,
+            budget().deadline_ms - 30_000,
+            b"fixture-token",
+        )
+        .unwrap();
+    let app = open(store).await.unwrap();
+    assert_eq!(
+        capacity(&app).await,
+        json!({"capacity": totals, "headroom": draining})
+    );
+    server.abort();
+}
+
 #[tokio::test]
 async fn invalid_vcpus_do_not_create_a_hosted_attempt_or_claim_capacity() {
     let mut store = Store::in_memory("local").unwrap();
@@ -616,10 +736,13 @@ async fn retired_disks_keep_their_quota_until_authorized_deletion() {
     assert_eq!(expired.state, wire::SandboxState::Expired);
     drop(app);
     let store = open_store(&db).await;
-    let (active, profile_active, disk) = store
+    let usage = store
         .hosted_capacity_usage("acme", "host-1", "local-fake", "agent")
         .unwrap();
-    assert_eq!((active, profile_active, disk), (0, 0, u64::from(disk_mib)));
+    assert_eq!(
+        (usage.active, usage.profile_active, usage.disk_mib),
+        (0, 0, u64::from(disk_mib))
+    );
     let app = hosted_router(store, 2, disk_mib).management;
     create.attempt.attempt_key = "quota-check".into();
     create.attempt.operation_id = "quota-check".into();

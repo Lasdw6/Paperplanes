@@ -26,7 +26,7 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use tokio::sync::watch;
+use tokio::sync::{Semaphore, watch};
 use uuid::Uuid;
 
 #[cfg(target_os = "linux")]
@@ -494,6 +494,7 @@ struct NodeState {
     creates: Arc<Mutex<CreateClaims>>,
     auth: RuntimeToken,
     backup: Option<Arc<BackupService>>,
+    capacity_probe: Arc<Semaphore>,
 }
 
 pub fn node_router(vmm: impl Vmm + 'static, auth: RuntimeToken) -> Router {
@@ -519,6 +520,7 @@ pub fn node_router_with_backup(
                 creates: Arc::new(Mutex::new(CreateClaims::default())),
                 auth,
                 backup,
+                capacity_probe: Arc::new(Semaphore::new(1)),
             }),
     )
 }
@@ -669,12 +671,22 @@ async fn handle_node(
     } else {
         None
     };
+    let capacity_probe = if matches!(&request, NodeRequest::AdmissionCapacity { .. }) {
+        match Arc::clone(&state.capacity_probe).try_acquire_owned() {
+            Ok(permit) => Some(permit),
+            Err(_) => return Ok(Json(Envelope::new(NodeReply::AdmissionCapacity(None)))),
+        }
+    } else {
+        None
+    };
     let queued = Instant::now();
     let create = match &request {
         NodeRequest::Create { id, .. } | NodeRequest::HostedCreate { id, .. } => Some(*id),
         _ => None,
     };
     let reply = tokio::task::spawn_blocking(move || {
+        // The worker owns the permit even if the API drops the request.
+        let _capacity_probe = capacity_probe;
         let _worker = create.map(|id| {
             CreatePhase::record(id, "node_create_worker_wait", queued.elapsed());
             CreatePhase::begin(id, "node_create_worker")
