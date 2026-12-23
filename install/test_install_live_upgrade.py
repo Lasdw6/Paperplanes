@@ -22,7 +22,7 @@ class UpgradeNodeTests(unittest.TestCase):
         result = subprocess.run(["bash", "-eu", "-c", command], check=True, capture_output=True, text=True,
                                 env={**os.environ, "checksums_sha256": "d" * 64})
         self.assertEqual(result.stdout.splitlines(), [
-            "bash", "install/install.sh", "--release", "v0.1.0-alpha.17", "--release-checksums-sha256", "d" * 64,
+            "bash", "install/install.sh", "--release", "v0.1.0-alpha.18", "--release-checksums-sha256", "d" * 64,
         ])
 
     @unittest.skipUnless(shutil.which("jq"), "the documented fixture uses jq")

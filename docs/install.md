@@ -10,23 +10,23 @@ that it can create a KVM VM before making system changes.
 ## Check out and verify the release
 
 Use one Bash session for the install and verification. Check out the installer
-from the [runtime pre-release](https://github.com/Lasdw6/Paperplanes/releases/tag/v0.1.0-alpha.17)
+from the [runtime pre-release](https://github.com/Lasdw6/Paperplanes/releases/tag/v0.1.0-alpha.18)
 and verify the release's checksum file against the pinned SHA-256 below.
 
 ~~~bash
 sudo apt-get update
 sudo apt-get install -y ca-certificates curl git jq openssl python3
-git clone --branch v0.1.0-alpha.17 --depth 1 https://github.com/Lasdw6/Paperplanes.git
+git clone --branch v0.1.0-alpha.18 --depth 1 https://github.com/Lasdw6/Paperplanes.git
 cd Paperplanes
-checksums_sha256=c043a188c5cdc73682ba50d7cef64fcef693ae0bbf7e18777f03a4a27c4332c7
+checksums_sha256=484baac636e7024256e2e132fb252991e8994d896b61f760d2e98c2dd9277ce2
 checksums=$(mktemp)
-curl -fsSL https://github.com/Lasdw6/Paperplanes/releases/download/v0.1.0-alpha.17/SHA256SUMS \
+curl -fsSL https://github.com/Lasdw6/Paperplanes/releases/download/v0.1.0-alpha.18/SHA256SUMS \
     -o "$checksums" &&
     printf '%s  %s\n' "$checksums_sha256" "$checksums" | sha256sum --check --strict
 ~~~
 
 Continue only if the check prints `OK`. This release has seven assets.
-The alpha.17 release includes `SHA256SUMS` and the six files it covers.
+The alpha.18 release includes `SHA256SUMS` and the six files it covers.
 They are `paperplanes`, `pp-guest`, `vmlinux`, `rootfs.ext4.zst`,
 `guest-protocol`, and `upgrade-compat.json`.
 
@@ -125,7 +125,7 @@ download of `SHA256SUMS` against the pin before verifying the prebuilt
 binaries, guest kernel, root filesystem, and compatibility files.
 
 ~~~bash
-sudo bash install/install.sh --release v0.1.0-alpha.17 \
+sudo bash install/install.sh --release v0.1.0-alpha.18 \
     --release-checksums-sha256 "${checksums_sha256:?Verify SHA256SUMS first}" \
     --token-config "$token_dir/runtime-tokens.json"
 ~~~
@@ -516,7 +516,7 @@ directory, check for duplicates with
 any duplicate it prints.
 
 - **Drain and reinstall** when upgrading from `v0.1.0-alpha.11` to
-  `v0.1.0-alpha.17`. Alpha.11 lacks the live reattach manifest. Also drain
+  `v0.1.0-alpha.18`. Alpha.11 lacks the live reattach manifest. Also drain
   for incompatible releases, hosted runtimes, or changes to units, host
   configuration, tokens, or profiles. For hosted runtimes, first
   [drain hosted admissions](hosted-runtime.md) with `PUT /hosted/v1/drain`.
@@ -537,7 +537,7 @@ any duplicate it prints.
 Run this command for either path.
 
 ~~~bash
-sudo bash install/install.sh --release v0.1.0-alpha.17 \
+sudo bash install/install.sh --release v0.1.0-alpha.18 \
     --release-checksums-sha256 "${checksums_sha256:?Verify SHA256SUMS first}"
 ~~~
 
@@ -549,7 +549,7 @@ upgrade, confirm that the original sandbox IDs still respond.
 
 To update an existing Pilot on the same host, use the [Pilot binary install
 steps](https://github.com/Lasdw6/paperplanes-pilot/blob/main/docs/install.md#1-verify-and-install-the-pilot-binary)
-with `version=v0.1.0-alpha.5`. Preserve the enrollment and journal. For hosted
+with `version=v0.1.0-alpha.8`. Preserve the enrollment and journal. For hosted
 installations, follow the [authority key and state upgrade instructions](https://github.com/Lasdw6/paperplanes-pilot/blob/main/docs/hosted-enrollment.md)
 before restarting Pilot. Check `sudo -u pilot pilot check-config`, restart
 `pilot.service`, and verify `sudo pilot status`.
@@ -785,9 +785,9 @@ paperplanes-node -u paperplanes-server</code>.
 
 ## Connect to the Paperplanes console
 
-Pair runtime `v0.1.0-alpha.17` with Pilot `v0.1.0-alpha.5`. Follow the
+Pair runtime `v0.1.0-alpha.18` with Pilot `v0.1.0-alpha.8`. Follow the
 [Pilot install guide](https://github.com/Lasdw6/paperplanes-pilot/blob/main/docs/install.md)
-on this host. Set `version=v0.1.0-alpha.5`, download the enrollment bundle
+on this host. Set `version=v0.1.0-alpha.8`, download the enrollment bundle
 from **Settings → Self-hosted fleet**, and supply the separate
 `operate` and `admin` bearer values at the setup prompts. Keep the runtime on
 loopback. Pilot defaults to read-only access. To create sandboxes from Fleet,
@@ -866,8 +866,8 @@ The file is a map from component to tag to digest:
 
 ~~~json
 {
-  "pilot": { "v0.1.0-alpha.5": "b5a21005c767dde5b5df18e5478669f535d1ab91433f88bc55892048a2582b9d" },
-  "runtime": { "v0.1.0-alpha.17": "c043a188c5cdc73682ba50d7cef64fcef693ae0bbf7e18777f03a4a27c4332c7" }
+  "pilot": { "v0.1.0-alpha.8": "845188a21c24d7b76bf72c2cd1d491862ead2aec0a325cb6ed2f0b455baecf91" },
+  "runtime": { "v0.1.0-alpha.18": "484baac636e7024256e2e132fb252991e8994d896b61f760d2e98c2dd9277ce2" }
 }
 ~~~
 
