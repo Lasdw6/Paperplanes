@@ -35,7 +35,8 @@ profile, and resource limits. Host commitments include prepared warm clones,
 VM memory overhead, and retained disk. An adoptable default-profile warm clone
 can supply one slot without a new CPU, memory, or VMM disk commitment.
 An idle warm clone that the runtime can evict can also make space for a
-new default-profile VM. Headroom in CPU, memory, and disk continues to
+new default-profile VM, including after its template changes. The slot
+estimate credits measured resident anonymous memory from evictable clones. Headroom in CPU, memory, and disk continues to
 charge live warm clones until eviction. Hosted disk quota still applies to
 the new reservation. During a hosted drain or teardown fence, slot headroom
 is zero while the capacity totals remain measured.

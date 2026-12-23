@@ -283,6 +283,13 @@ impl Machine {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum IdleCloneDisposition {
+    Compatible,
+    StaleTemplate,
+    OtherPool,
+}
+
 impl ProfileCache {
     fn take_evictable(
         &mut self,
@@ -298,15 +305,49 @@ impl ProfileCache {
         Ok(None)
     }
 
-    fn matches_signature(&self, slot: &ProfileSlot, signature: &Signature) -> bool {
+    fn matching_base(&self, signature: &Signature) -> Option<&Arc<Base>> {
         self.base
             .as_ref()
-            .is_some_and(|base| base.signature == *signature)
-            || (self.base.is_none()
-                && slot
-                    .recovered
-                    .get()
-                    .is_some_and(|idle| idle.signature == *signature))
+            .filter(|base| base.signature == *signature)
+    }
+
+    fn disposition(
+        &self,
+        slot: &ProfileSlot,
+        signature: Option<&Signature>,
+    ) -> IdleCloneDisposition {
+        let Some(signature) = signature else {
+            return IdleCloneDisposition::OtherPool;
+        };
+        if self.base.is_some() {
+            if self.matching_base(signature).is_some() {
+                IdleCloneDisposition::Compatible
+            } else {
+                IdleCloneDisposition::StaleTemplate
+            }
+        } else if let Some(idle) = slot.recovered.get() {
+            if idle.signature == *signature {
+                IdleCloneDisposition::Compatible
+            } else {
+                // Recovered clones are refreshed by the background worker.
+                // A create can take the cold path before that refresh finishes.
+                IdleCloneDisposition::OtherPool
+            }
+        } else {
+            IdleCloneDisposition::OtherPool
+        }
+    }
+
+    fn discard_template(
+        &mut self,
+        mut delete: impl FnMut(Uuid) -> Result<(), VmmError>,
+    ) -> Result<(), VmmError> {
+        while let Some(&id) = self.pool.last() {
+            delete(id)?;
+            self.pool.pop();
+        }
+        self.base = None;
+        Ok(())
     }
 
     fn claim<'a>(
@@ -758,7 +799,7 @@ impl WarmStarts {
     pub(super) fn idle_clones(
         &self,
         requested: Option<(&str, &MachineConfig)>,
-    ) -> Result<HashMap<Uuid, bool>, VmmError> {
+    ) -> Result<HashMap<Uuid, IdleCloneDisposition>, VmmError> {
         let signature = requested
             .map(|(_, config)| Signature::new(config))
             .transpose()
@@ -768,14 +809,11 @@ impl WarmStarts {
             let Some(cache) = slot.available_cache() else {
                 continue;
             };
-            let reusable = requested.is_some_and(|(id, _)| id == profile)
-                && cache.matches_signature(
-                    &slot,
-                    signature
-                        .as_ref()
-                        .expect("requested profile has a signature"),
-                );
-            clones.extend(cache.pool.iter().map(|&id| (id, reusable)));
+            let requested_signature = signature
+                .as_ref()
+                .filter(|_| requested.is_some_and(|(id, _)| id == profile));
+            let disposition = cache.disposition(&slot, requested_signature);
+            clones.extend(cache.pool.iter().map(|&id| (id, disposition)));
         }
         Ok(clones)
     }
@@ -946,17 +984,13 @@ impl WarmStarts {
     ) -> Result<Arc<Base>, VmmError> {
         require_clone_support(config)?;
         let signature = Signature::new(config).map_err(driver_error)?;
-        if let Some(base) = &cache.base
-            && base.signature == signature
-        {
+        if let Some(base) = cache.matching_base(&signature) {
             return Ok(Arc::clone(base));
         }
-        while let Some(&id) = cache.pool.last() {
+        cache.discard_template(|id| {
             check.check()?;
-            vmm.delete(id)?;
-            cache.pool.pop();
-        }
-        cache.base = None;
+            vmm.delete(id)
+        })?;
         let mut template = config.clone();
         template.egress.allowlist.clear();
         // A request builds its temporary VM under the same ID as its reservation.
@@ -1805,6 +1839,101 @@ mod tests {
     }
 
     #[test]
+    fn a_new_signature_reclaims_the_stale_clone_in_its_own_pool() {
+        use super::super::{commitments, numa, warm_capacity};
+
+        let dir = tempfile::tempdir().unwrap();
+        let warmed = WarmStarts::open(dir.path().join("warm")).unwrap();
+        let slot = warmed.slot("agent").unwrap();
+        let id = Uuid::new_v4();
+        let machine = pooled_machine(id, dir.path());
+        let mut config = machine.record.config.clone();
+        for (path, target) in [
+            ("rootfs", &mut config.image.image_ref),
+            ("kernel", &mut config.image.kernel_ref),
+        ] {
+            let asset = dir.path().join(path);
+            fs::write(&asset, path).unwrap();
+            *target = asset.to_str().unwrap().into();
+        }
+        let snapshot_dir = dir.path().join("snapshot");
+        fs::create_dir(&snapshot_dir).unwrap();
+        {
+            let mut cache = slot.cache.lock().unwrap();
+            cache.pool.push(id);
+            cache.base = Some(Arc::new(Base {
+                config: config.clone(),
+                signature: Signature::new(&config).unwrap(),
+                directory: snapshot_dir,
+                snapshot: Snapshot {
+                    id: Uuid::new_v4(),
+                    metadata: crate::SnapshotMetadata {
+                        format_version: String::new(),
+                        vmm: String::new(),
+                        vmm_version: String::new(),
+                        cpu_model: String::new(),
+                    },
+                },
+                recoverable_init: true,
+            }));
+        }
+        assert_eq!(
+            warmed.idle_clones(Some(("agent", &config))).unwrap()[&id],
+            IdleCloneDisposition::Compatible
+        );
+
+        let new_kernel = dir.path().join("new-kernel");
+        fs::write(&new_kernel, b"new kernel image").unwrap();
+        config.image.kernel_ref = new_kernel.to_str().unwrap().into();
+        let idle = warmed.idle_clones(Some(("agent", &config))).unwrap();
+        assert_eq!(idle[&id], IdleCloneDisposition::StaleTemplate);
+        let mut snapshot = vec![(id, machine, 4096)];
+        for _ in 0..6 {
+            let id = Uuid::new_v4();
+            let active = pooled_machine(id, dir.path());
+            active.internal.store(false, Ordering::Release);
+            snapshot.push((id, active, 4096));
+        }
+        let topology = numa::Topology::default();
+        assert_eq!(
+            commitments(
+                &topology,
+                snapshot.iter().map(|(_, vm, _)| vm.as_ref()),
+                &config
+            )
+            .0
+            .total
+            .vcpus,
+            7
+        );
+        let plan = warm_capacity(&snapshot, 8192, Some("agent"), true, &idle).unwrap();
+        assert_eq!(
+            (
+                plan.reusable,
+                plan.reclaimable.len(),
+                plan.active.len(),
+                plan.reserved_disk
+            ),
+            (0, 1, 6, 8192 + 6 * 4096)
+        );
+        let mut cache = slot.cache.lock().unwrap();
+        assert!(
+            cache
+                .matching_base(&Signature::new(&config).unwrap())
+                .is_none()
+        );
+        let mut removed = Vec::new();
+        cache
+            .discard_template(|id| {
+                removed.push(id);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(removed, [id]);
+        assert!(cache.pool.is_empty());
+    }
+
+    #[test]
     fn measured_warm_slots_match_adoption_and_eviction() {
         use super::super::{
             Placement,
@@ -1850,7 +1979,15 @@ mod tests {
                 &snapshot,
                 retained,
                 Some(warm_profile),
-                &HashMap::from([(idle_id, reusable)]),
+                true,
+                &HashMap::from([(
+                    idle_id,
+                    if reusable {
+                        IdleCloneDisposition::Compatible
+                    } else {
+                        IdleCloneDisposition::OtherPool
+                    },
+                )]),
             )
             .unwrap();
             let mut pool = ProfileCache {
@@ -1865,7 +2002,7 @@ mod tests {
             );
             if reusable {
                 assert_eq!(
-                    (plan.reusable, plan.reclaimable, plan.reserved_disk),
+                    (plan.reusable, plan.reclaimable.len(), plan.reserved_disk),
                     (1, 0, retained + 8 * 4096)
                 );
                 assert!(fit(plan.active).is_err());
@@ -1883,7 +2020,7 @@ mod tests {
                 );
             } else {
                 assert_eq!(
-                    (plan.reusable, plan.reclaimable, plan.reserved_disk),
+                    (plan.reusable, plan.reclaimable.len(), plan.reserved_disk),
                     (0, 1, retained + 7 * 4096)
                 );
                 assert!(fit(plan.active).is_ok());

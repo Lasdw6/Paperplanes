@@ -1497,7 +1497,6 @@ impl Vmm for Firecracker {
         let idle = self.warm.idle_clones(
             prepared_config
                 .as_ref()
-                .filter(|_| can_adopt)
                 .map(|(profile, config)| (*profile, config)),
         )?;
 
@@ -1511,7 +1510,7 @@ impl Vmm for Firecracker {
             disk_budget_mib(&self.jails, self.limits.disk_reserve_mib).map_err(driver_error)?;
         let remaining_disk = free_disk.saturating_sub(used_disk);
         let disk_per_vm = disk_mib(&config.resources, Path::new(&config.image.kernel_ref));
-        let nodes = self.numa.sample(&memory).map_err(driver_error)?;
+        let mut nodes = self.numa.sample(&memory).map_err(driver_error)?;
         let placement = self.placement();
         let capacity_slots = placement.fitting_slots(
             config,
@@ -1527,13 +1526,13 @@ impl Vmm for Firecracker {
                 reclaimable,
                 reserved_disk,
                 active,
-            } = warm_capacity(&machines, retained, warm_profile, &idle)?;
+            } = warm_capacity(&machines, retained, warm_profile, can_adopt, &idle)?;
             let mut launch_ceiling = (free_disk.saturating_sub(reserved_disk) / disk_per_vm)
                 .min(self.fd_capacity.saturating_sub(active.len()) as u64)
                 .min(
                     self.network_pool
                         .available()
-                        .saturating_add(reclaimable)
+                        .saturating_add(reclaimable.len())
                         .min(usize::from(MAX_SLOTS)) as u64,
                 );
             if let Some(profile) = warm_profile
@@ -1547,6 +1546,13 @@ impl Vmm for Firecracker {
                     launch_ceiling.min(u64::from(limit.get()).saturating_sub(allocated as u64));
             }
             let (usage, numa_usage) = commitments(&self.numa, active, config);
+            let memory = memory_after_eviction(
+                memory,
+                &mut nodes,
+                reclaimable
+                    .iter()
+                    .map(|vm| host::resident_anonymous_memory(vm.record.id)),
+            );
             placement.fitting_slots(config, memory, usage, nodes, numa_usage, launch_ceiling)
                 + reusable
         } else {
@@ -2851,7 +2857,7 @@ fn drive_count(config: &MachineConfig) -> u64 {
 
 struct WarmCapacity<'a> {
     reusable: u64,
-    reclaimable: usize,
+    reclaimable: Vec<&'a Machine>,
     reserved_disk: u64,
     active: Vec<&'a Machine>,
 }
@@ -2860,15 +2866,19 @@ fn warm_capacity<'a>(
     machines: &'a [(Uuid, Arc<Machine>, u64)],
     retained: u64,
     warm_profile: Option<&str>,
-    idle: &HashMap<Uuid, bool>,
+    can_adopt: bool,
+    idle: &HashMap<Uuid, warm::IdleCloneDisposition>,
 ) -> Result<WarmCapacity<'a>, VmmError> {
     let mut reusable = 0;
-    let mut reclaimable = 0;
+    let mut reclaimable = Vec::new();
     let mut reserved_disk = retained;
     let mut active = Vec::with_capacity(machines.len());
     for (id, machine, disk) in machines {
         // Reusing a prepared VM keeps its existing commitments.
-        let adopt = idle.get(id) == Some(&true) && machine.can_adopt()?;
+        let disposition = idle.get(id);
+        let adopt = can_adopt
+            && disposition == Some(&warm::IdleCloneDisposition::Compatible)
+            && machine.can_adopt()?;
         if adopt {
             reusable += 1;
         }
@@ -2876,8 +2886,12 @@ fn warm_capacity<'a>(
         // host-pressure eviction path. Keep those commitments here.
         let same_warm_pool =
             warm_profile.is_some() && machine.warm_profile.as_deref() == warm_profile;
-        if !adopt && !same_warm_pool && machine.evictable(*id, idle.contains_key(id)) {
-            reclaimable += 1;
+        let stale_template = disposition == Some(&warm::IdleCloneDisposition::StaleTemplate);
+        if !adopt
+            && (!same_warm_pool || stale_template)
+            && machine.evictable(*id, disposition.is_some())
+        {
+            reclaimable.push(machine.as_ref());
         } else {
             active.push(machine.as_ref());
             reserved_disk += disk;
@@ -2889,6 +2903,29 @@ fn warm_capacity<'a>(
         reserved_disk,
         active,
     })
+}
+
+fn memory_after_eviction(
+    mut memory: Memory,
+    nodes: &mut [numa::Sample<'_>],
+    measured: impl IntoIterator<Item = HashMap<u32, u64>>,
+) -> Memory {
+    let mut reclaimable = HashMap::<u32, u64>::new();
+    for sample in measured {
+        for (node, bytes) in sample {
+            let current = reclaimable.entry(node).or_default();
+            *current = current.saturating_add(bytes);
+        }
+    }
+    let bytes = reclaimable
+        .values()
+        .copied()
+        .fold(0u64, u64::saturating_add);
+    memory.reclaim(bytes / MIB);
+    for node in nodes {
+        node.reclaim(&reclaimable);
+    }
+    memory
 }
 
 struct Placement<'a> {
@@ -3631,6 +3668,61 @@ mod tests {
                 ),
                 expected
             );
+        }
+    }
+
+    #[test]
+    fn physical_headroom_credits_only_resident_anon_from_evicted_clones() {
+        let profile = pp_profile::built_in_profiles()
+            .unwrap()
+            .into_iter()
+            .find(|profile| profile.id == "agent")
+            .unwrap();
+        let config = MachineConfig {
+            placement: None,
+            image: crate::FakeVmm::default()
+                .prepare_image(&profile.guest)
+                .unwrap(),
+            resources: profile.resources,
+            max_per_node: None,
+            egress: profile.egress,
+            readiness: profile.readiness,
+        };
+        let topology = numa::Topology::default();
+        let placement = Placement {
+            topology: &topology,
+            cpus: 8,
+            reserve: 2_048,
+            policy: Oversubscription::default(),
+        };
+        let memory = Memory {
+            total: 15_700,
+            available: 3600,
+            swap: 0,
+            swap_free: 0,
+            pressure: false,
+        };
+        let fit = |memory| {
+            placement.fitting_slots(
+                &config,
+                memory,
+                numa::Usage::default(),
+                Vec::new(),
+                HashMap::new(),
+                1,
+            )
+        };
+        assert_eq!(fit(memory), 0);
+        for (reclaimed, slots) in [(0, 0), (175, 0), (176, 1)] {
+            let stat = format!(
+                "anon N0={}\nfile N0={}\nshmem N0={}\n",
+                reclaimed * MIB,
+                1024 * MIB,
+                512 * MIB
+            );
+            let projected = memory_after_eviction(memory, &mut [], [host::anonymous_memory(&stat)]);
+            assert_eq!(projected.available, 3600 + reclaimed);
+            assert_eq!(fit(projected), slots);
         }
     }
 

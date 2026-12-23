@@ -218,6 +218,10 @@ impl Memory {
         }
     }
 
+    pub fn reclaim(&mut self, mib: u64) {
+        self.available = self.available.saturating_add(mib).min(self.total);
+    }
+
     pub fn project(&mut self, memory: u64, swap: u64) {
         self.available = self.available.saturating_sub(memory);
         self.swap_free = self.swap_free.saturating_sub(swap);
