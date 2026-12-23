@@ -77,6 +77,7 @@ fn management_router(state: HostedState) -> Router {
     Router::new()
         .route("/hosted/v1/sandboxes", post(create).patch(patch))
         .route("/hosted/v1/create-status", post(status))
+        .route("/hosted/v1/capacity", get(capacity))
         .route("/hosted/v1/snapshots/capture", post(capture_snapshot))
         .route("/hosted/v1/snapshots/list", post(list_snapshots))
         .route("/hosted/v1/snapshots/get", post(get_snapshot))
@@ -424,6 +425,25 @@ async fn get_sandbox(
             .run(move |runtime| runtime.hosted_get(&request.target))
             .await?,
     ))
+}
+
+async fn capacity(
+    State(state): State<HostedState>,
+    headers: HeaderMap,
+) -> HostedResponse<pp_api::hosted::AdmissionCapacity> {
+    if !state.lifecycle.permits_admin(&headers) {
+        return Err(HostedFailure::denied());
+    }
+    state
+        .app
+        .run(move |runtime| runtime.hosted_capacity(&state.enrollment))
+        .await?
+        .map(Json)
+        .ok_or(HostedFailure(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "service_unavailable",
+            "host capacity unavailable",
+        ))
 }
 
 async fn list(

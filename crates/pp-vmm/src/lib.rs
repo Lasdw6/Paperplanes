@@ -464,6 +464,13 @@ pub trait Vmm: Send + Sync {
     fn warm_pool_health(&self) -> BTreeMap<String, RecoveryCheck<WarmPoolStatus>> {
         BTreeMap::new()
     }
+    fn admission_capacity(
+        &self,
+        _config: &MachineConfig,
+        _warm_profile: Option<&str>,
+    ) -> Result<Option<pp_api::hosted::AdmissionCapacity>, VmmError> {
+        Ok(None)
+    }
     fn diagnostics(&self) -> Result<NodeDiagnostics, VmmError> {
         Ok(NodeDiagnostics::default())
     }

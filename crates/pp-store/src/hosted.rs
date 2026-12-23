@@ -9,6 +9,13 @@ pub enum HostedAdmission {
     Outcome(CreateOutcome),
 }
 
+pub struct HostedCapacityUsage {
+    pub active: u32,
+    pub profile_active: u32,
+    pub disk_mib: u64,
+    pub admitting: bool,
+}
+
 pub struct HostedLimits {
     pub max_per_node: u32,
     pub max_sandboxes: u32,
@@ -164,25 +171,13 @@ impl Store {
             }
             return Ok(HostedAdmission::Outcome(outcome));
         }
-        let draining: bool = tx.query_row(
-            "SELECT draining FROM hosted_enrollment WHERE account_id = ?1 AND host_id = ?2",
-            params![attempt.account_id, attempt.host_id],
-            |row| row.get(0),
-        )?;
         let now_ms: i64 = tx.query_row(
             "SELECT CAST(unixepoch('subsec') * 1000 AS INTEGER)",
             [],
             |row| row.get(0),
         )?;
-        let fenced: bool = tx.query_row(
-            "SELECT EXISTS(
-                SELECT 1 FROM admission_control
-                WHERE teardown_fence_token IS NOT NULL
-                  AND (teardown_destroy_started = 1 OR teardown_fence_expires_at_ms > ?1)
-             )",
-            [now_ms],
-            |row| row.get(0),
-        )?;
+        let (draining, fenced) =
+            hosted_admission_status(&tx, &attempt.account_id, &attempt.host_id, now_ms)?;
         let now_ms = now_ms as u64;
         let reason = match rejection()? {
             Some(reason) => Some(reason),
@@ -373,6 +368,35 @@ impl Store {
             )
             .optional()?;
         Ok(record.filter(|record| record.sandbox.target == *target))
+    }
+
+    pub fn hosted_capacity_usage(
+        &self,
+        account: &str,
+        host: &str,
+        node: &str,
+        profile: &str,
+    ) -> Result<HostedCapacityUsage, StoreError> {
+        let tx = self.db.unchecked_transaction()?;
+        let active = tx
+            .prepare_cached(ACTIVE_COUNT_SQL)?
+            .query_row([], |row| row.get(0))?;
+        let profile_active = tx
+            .prepare_cached(ACTIVE_PROFILE_COUNT_SQL)?
+            .query_row(params![self.account_id, node, profile], |row| row.get(0))?;
+        let disk = hosted_disk_reserved(&tx, account, host)?;
+        let now_ms: i64 = tx.query_row(
+            "SELECT CAST(unixepoch('subsec') * 1000 AS INTEGER)",
+            [],
+            |row| row.get(0),
+        )?;
+        let (draining, fenced) = hosted_admission_status(&tx, account, host, now_ms)?;
+        Ok(HostedCapacityUsage {
+            active,
+            profile_active,
+            disk_mib: disk,
+            admitting: !draining && !fenced,
+        })
     }
 
     pub fn hosted_ids(
@@ -578,6 +602,29 @@ impl Store {
     }
 }
 
+fn hosted_admission_status(
+    db: &Connection,
+    account: &str,
+    host: &str,
+    now_ms: i64,
+) -> Result<(bool, bool), StoreError> {
+    let draining: bool = db.query_row(
+        "SELECT draining FROM hosted_enrollment WHERE account_id = ?1 AND host_id = ?2",
+        params![account, host],
+        |row| row.get(0),
+    )?;
+    let fenced: bool = db.query_row(
+        "SELECT EXISTS(
+                SELECT 1 FROM admission_control
+                WHERE teardown_fence_token IS NOT NULL
+                  AND (teardown_destroy_started = 1 OR teardown_fence_expires_at_ms > ?1)
+             )",
+        [now_ms],
+        |row| row.get(0),
+    )?;
+    Ok((draining, fenced))
+}
+
 // Each admitted disk can become retained. Reserve its full profile size through
 // retirement and release it only once cleanup has been committed.
 fn hosted_disk_fits(
@@ -585,16 +632,21 @@ fn hosted_disk_fits(
     attempt: &Attempt,
     limits: &HostedLimits,
 ) -> Result<bool, StoreError> {
-    let reserved: i64 = db
+    let reserved = hosted_disk_reserved(db, &attempt.account_id, &attempt.host_id)?;
+    Ok(reserved.saturating_add(u64::from(limits.disk_mib)) <= u64::from(limits.max_disk_mib))
+}
+
+fn hosted_disk_reserved(db: &Connection, account: &str, host: &str) -> Result<u64, StoreError> {
+    Ok(db
         .prepare_cached(
             "SELECT coalesce(sum(a.disk_mib), 0) FROM hosted_attempts AS a
          JOIN sandboxes AS s ON s.account_id = a.runtime_account_id AND s.id = a.sandbox_id
          WHERE a.account_id = ?1 AND a.host_id = ?2 AND s.deleted = 0",
         )?
-        .query_row(params![attempt.account_id, attempt.host_id], |row| {
-            row.get(0)
-        })?;
-    Ok(reserved.saturating_add(i64::from(limits.disk_mib)) <= i64::from(limits.max_disk_mib))
+        .query_row(params![account, host], |row| {
+            let value: i64 = row.get(0)?;
+            u64::try_from(value).map_err(|_| rusqlite::Error::IntegralValueOutOfRange(0, value))
+        })?)
 }
 
 fn attempt_row(

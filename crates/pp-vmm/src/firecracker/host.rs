@@ -3,6 +3,7 @@ use crate::{LaunchCreditDiagnostics, VmmError};
 use pp_profile::Resources;
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::HashMap,
     ffi::CString,
     fs, io,
     mem::MaybeUninit,
@@ -335,6 +336,25 @@ pub fn cgroup_limits(resources: &Resources, swap_mib: u64) -> [String; 4] {
 
 pub fn cgroup_root() -> PathBuf {
     Path::new(CGROUP_MOUNT).join(CGROUP_PARENT)
+}
+
+pub(super) fn resident_anonymous_memory(id: Uuid) -> HashMap<u32, u64> {
+    let stat = cgroup_root().join(id.to_string()).join("memory.numa_stat");
+    fs::read_to_string(stat).map_or_else(|_| HashMap::new(), |text| anonymous_memory(&text))
+}
+
+pub(super) fn anonymous_memory(text: &str) -> HashMap<u32, u64> {
+    // MemAvailable already credits reclaimable page cache. A stopped VM
+    // releases resident anonymous pages; exclude file cache, swap and kernel allocations.
+    text.lines()
+        .find_map(|line| line.strip_prefix("anon "))
+        .into_iter()
+        .flat_map(str::split_ascii_whitespace)
+        .filter_map(|field| {
+            let (node, bytes) = field.strip_prefix('N')?.split_once('=')?;
+            Some((node.parse().ok()?, bytes.parse().ok()?))
+        })
+        .collect()
 }
 
 pub(super) struct ExecCounters {
@@ -696,6 +716,10 @@ fn fd_capacity(soft: u64, open: u64) -> usize {
 }
 
 pub fn available_disk_mib(path: &Path, reserve: u64, staging: u64) -> io::Result<u64> {
+    Ok(disk_budget_mib(path, reserve)?.1.saturating_sub(staging))
+}
+
+pub(super) fn disk_budget_mib(path: &Path, reserve: u64) -> io::Result<(u64, u64)> {
     let path = CString::new(path.as_os_str().as_bytes())?;
     let mut info = MaybeUninit::<libc::statvfs>::uninit();
     // statvfs initializes the structure on success.
@@ -703,10 +727,12 @@ pub fn available_disk_mib(path: &Path, reserve: u64, staging: u64) -> io::Result
         return Err(io::Error::last_os_error());
     }
     let info = unsafe { info.assume_init() };
-    let bytes = info.f_bavail.saturating_mul(info.f_frsize);
-    Ok((bytes / MIB)
-        .saturating_sub(reserve)
-        .saturating_sub(staging))
+    let reserved = info.f_bfree.saturating_sub(info.f_bavail);
+    let usable = |blocks: u64| (blocks.saturating_mul(info.f_frsize) / MIB).saturating_sub(reserve);
+    Ok((
+        usable(info.f_blocks.saturating_sub(reserved)),
+        usable(info.f_bavail),
+    ))
 }
 
 pub fn check_capacity(

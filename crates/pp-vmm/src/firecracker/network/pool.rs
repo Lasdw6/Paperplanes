@@ -103,6 +103,11 @@ impl NetworkPool {
         Ok(())
     }
 
+    pub(in crate::firecracker) fn available(&self) -> usize {
+        let slots = self.state.slots();
+        slots.free.len() + slots.ready.len()
+    }
+
     pub(in crate::firecracker) fn claim(&self, id: Uuid) -> Option<(u16, Network, bool)> {
         let mut slots = self.state.slots();
         slots.last_claim = Some(Instant::now());

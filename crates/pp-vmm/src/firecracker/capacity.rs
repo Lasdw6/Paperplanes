@@ -71,7 +71,7 @@ fn check_commitment(
     Ok(())
 }
 
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 pub(super) struct Commitment {
     pub vcpus: u64,
     pub memory: u64,
@@ -207,6 +207,28 @@ impl Memory {
             requested.memory,
             current.memory + requested.memory > usable,
         )
+    }
+
+    pub fn uncommitted(self, reserve: u64, policy: Oversubscription) -> Self {
+        // Project an empty host against the configured commitment budget.
+        // Live availability and swap pressure are sampled only for headroom.
+        Self {
+            available: self
+                .memory_limit(reserve, policy.memory)
+                .saturating_add(reserve),
+            swap_free: self.swap,
+            pressure: false,
+            ..self
+        }
+    }
+
+    pub fn reclaim(&mut self, mib: u64) {
+        self.available = self.available.saturating_add(mib).min(self.total);
+    }
+
+    pub fn project(&mut self, memory: u64, swap: u64) {
+        self.available = self.available.saturating_sub(memory);
+        self.swap_free = self.swap_free.saturating_sub(swap);
     }
 
     pub fn diagnostics(

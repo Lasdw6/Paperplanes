@@ -75,6 +75,13 @@ pub struct Resources {
     pub disk_bytes: u64,
 }
 
+#[derive(Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdmissionCapacity {
+    pub capacity: Resources,
+    pub headroom: Resources,
+}
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct LeasePolicy {
