@@ -164,13 +164,13 @@ class CutoverTest(unittest.TestCase):
             ops.check_database(db, 10)
             self.assertEqual(db.execute("SELECT draining FROM hosted_enrollment").fetchone(), (1,))
 
-    def simulate_runtime_migration(self, sql=""):
-        self.manifest["state_schema"] = 11
+    def simulate_runtime_migration(self, sql="", next_schema=11):
+        self.manifest["state_schema"] = next_schema
         self.migration.side_effect = self.real_migration
 
         def migrate(path):
             with ops.open_db(path, "rw") as db:
-                db.executescript(f"BEGIN IMMEDIATE; {sql} PRAGMA user_version=11; COMMIT;")
+                db.executescript(f"BEGIN IMMEDIATE; {sql} PRAGMA user_version={next_schema}; COMMIT;")
 
         def command(*args, **_):
             if args[1] == "check-state":
@@ -228,7 +228,8 @@ class CutoverTest(unittest.TestCase):
                 INSERT INTO hosted_mutations (account_id,host_id,purpose,resource_id,mutation_id,fingerprint,outcome)
                 VALUES ('a','h','delete','sandbox','delete-op',X'01','{"state":"deleted"}');
                 UPDATE sandboxes SET dead=1, deleted=1 WHERE id=CAST('sandbox' AS BLOB);
-                INSERT INTO hosted_reclaims (sandbox_id,sequence,deleted_at_ms) VALUES (CAST('sandbox' AS BLOB),1,10);
+                UPDATE hosted_sandboxes SET reclaimed_at_ms=10 WHERE sandbox_id=CAST('sandbox' AS BLOB);
+                INSERT INTO hosted_reclaims (sandbox_id) VALUES (CAST('sandbox' AS BLOB));
                 UPDATE hosted_sandboxes SET expires_at_ms=10, expiry_pending=1,
                     summary=json_set(summary,'$.target.generation',2) WHERE sandbox_id=CAST('sandbox' AS BLOB);
                 INSERT INTO hosted_lease_changes VALUES ('a','h',CAST('sandbox' AS BLOB),'a','{"expires_at_ms":10}');
@@ -278,6 +279,28 @@ class CutoverTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "No durable migration rehearsal"):
             ops.restore_database(original)
         self.assertTrue(ops.already_draining())
+
+    def test_reclaim_migration_rolls_back_to_schema_nine_after_failed_verification(self):
+        with ops.open_db(ops.DATABASE, "rw") as db, db:
+            db.executescript("""
+                DROP TRIGGER hosted_finish_time;
+                DROP TABLE hosted_reclaims;
+                ALTER TABLE hosted_mutations DROP COLUMN sandbox_id;
+                ALTER TABLE hosted_sandboxes DROP COLUMN stop_backup_owed;
+                ALTER TABLE hosted_sandboxes DROP COLUMN stop_capture_id;
+                ALTER TABLE hosted_sandboxes DROP COLUMN reclaimed_at_ms;
+                ALTER TABLE hosted_sandboxes DROP COLUMN finished_state;
+                ALTER TABLE hosted_sandboxes DROP COLUMN finished_at_ms;
+                PRAGMA user_version=9;
+            """)
+        self.simulate_runtime_migration((MIGRATIONS / "0010_hosted_reclaim.sql").read_text(), next_schema=10)
+        self.healthy.side_effect = [RuntimeError("health check failed"), None, None]
+        self.execute()
+        self.assertEqual(self.phase(), "rolled_back")
+        self.assertEqual(self.runtime.read_bytes(), OLD)
+        with ops.open_db(ops.DATABASE) as db:
+            ops.check_database(db, 9)
+            self.assertIsNone(db.execute("SELECT 1 FROM sqlite_schema WHERE name='hosted_reclaims'").fetchone())
 
     def test_untouched_added_column_rolls_back_using_durable_rehearsal(self):
         self.simulate_runtime_migration("ALTER TABLE hosted_signers ADD COLUMN reviewed INTEGER DEFAULT 0;")

@@ -258,6 +258,8 @@ pub struct Get {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct List {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub include_terminal: bool,
     pub account_id: String,
     pub host_id: String,
     pub limit: u32,
@@ -270,6 +272,19 @@ pub struct List {
 pub struct InventoryPage {
     pub items: Vec<Sandbox>,
     pub next_cursor: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal: Option<Vec<TerminalObservation>>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct TerminalObservation {
+    pub sandbox_id: Uuid,
+    pub generation: u64,
+    pub state: SandboxState,
+    pub finished_at: String,
+    pub deleted_at: Option<String>,
+    pub disk_bytes: u64,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]

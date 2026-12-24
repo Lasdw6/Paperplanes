@@ -441,6 +441,10 @@ pub trait Vmm: Send + Sync {
             "hosted leases are unavailable on this node".into(),
         ))
     }
+    fn hosted_reclaim_completed(&self, id: Uuid) -> Result<bool, VmmError> {
+        self.hosted_lease_status(id)
+            .map(|status| matches!(status, LeaseStatus::Missing))
+    }
     fn retire(&self, _id: Uuid) -> Result<(), VmmError> {
         Err(VmmError::Driver(
             "hosted disk retirement is unavailable on this node".into(),
@@ -501,9 +505,22 @@ pub trait Vmm: Send + Sync {
     }
 }
 
+#[derive(Debug, serde::Deserialize, serde::Serialize)]
+pub struct HostedReclaimPlan {
+    pub required_mib: u64,
+    pub victims: Vec<HostedReclaimVictim>,
+}
+
+#[derive(Debug, serde::Deserialize, serde::Serialize)]
+pub struct HostedReclaimVictim {
+    pub id: Uuid,
+    pub disk_mib: u64,
+}
+
 /// Launch authorization shared by the API and node on the same host.
 #[derive(Clone, Copy, Default)]
 pub struct CreateCheck<'a> {
+    reclaim: Option<&'a HostedReclaimPlan>,
     cancelled: Option<&'a AtomicBool>,
     expires_at_us: Option<u64>,
     #[cfg(target_os = "linux")]
@@ -511,8 +528,13 @@ pub struct CreateCheck<'a> {
 }
 
 impl<'a> CreateCheck<'a> {
+    pub fn with_hosted_reclaim(self, reclaim: Option<&'a HostedReclaimPlan>) -> Self {
+        Self { reclaim, ..self }
+    }
+
     pub fn new(cancelled: &'a AtomicBool, expires_at_us: u64) -> Self {
         Self {
+            reclaim: None,
             cancelled: Some(cancelled),
             expires_at_us: Some(expires_at_us),
             #[cfg(target_os = "linux")]

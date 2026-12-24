@@ -1187,6 +1187,7 @@ impl Runtime {
                 expires_at_us,
                 lease_seconds,
                 maximum_lease_seconds,
+                reclaim: None,
             },
             None => NodeRequest::Create {
                 id,

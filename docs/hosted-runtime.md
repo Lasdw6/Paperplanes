@@ -85,31 +85,42 @@ hosted disks and create outcomes.
 
 ### Retained sandbox disks
 
-New guided installations set `enrollment.reclaim_finished_sandboxes` to `true`.
-The omitted setting is `false`. Existing hosts can opt in through their local
-hosted configuration. An opted-in host reclaims disk only when an otherwise
-valid create needs disk capacity, including its local retained-disk limit.
-Expired sandboxes go first, then crash-stopped sandboxes, oldest finish first
-within each group. Older crash-stopped records that predate finish timestamps
-use creation order. Running, protected and standalone sandboxes are excluded,
-as are sandboxes with pending mutations or active captures and exports.
+New guided installations set `PP_HOSTED_RECLAIM_FINISHED=1` in a local runtime
+service drop-in. Existing or manual installations can opt in by setting the
+same environment variable on the runtime service. An opted-in host reclaims
+disk only when a create passes other admission checks and needs disk capacity,
+including its local retained-disk limit. It chooses the smallest sufficient set
+of eligible disks, starting with the earliest finish time across expired and
+crash-stopped sandboxes. Historical crash-stop records without a finish
+timestamp use their creation time. All users and workloads for an account on
+the same host share this pool. Running, protected and standalone sandboxes,
+and sandboxes with pending mutations or active captures and exports, remain
+ineligible.
 
 A finished sandbox's metadata remains visible until deletion. The guest data
 API and lease update API require a running sandbox. Customers with hosted
 backups can list and restore completed snapshots in the Console even after the
 source sandbox is deleted. This starts a new sandbox from the backup store.
-When on-stop backup is enabled, reclaim waits for the capture to complete. If
-capture fails or completion cannot be verified, the source disk stays reserved
-and a customer can still delete it explicitly. The retained guest disk has no
-additional time-based grace period.
+When a stop requires on-stop backup, reclaim waits for verified completion,
+including after the host restarts or on-stop backup is disabled. If capture fails
+or completion cannot be verified, the source disk stays reserved and a customer
+can still delete it explicitly. A retained guest disk becomes eligible as soon
+as these checks pass.
 
-Pilot forwards reclaim deletion receipts using hosted usage reporting. The
-Console releases the reservation when it receives the receipt. Placement
-credits eligible disk only when Pilot and Console negotiated reclaim reporting.
+Pilot forwards terminal sandbox state through inventory reconciliation when it
+and Console negotiate reclaim support. The Console uses the finished and deleted
+timestamps to write usage and release the reservation. It can apply the same
+observation again after interruption or rollback. Placement credits only disk
+the host reports as eligible under the negotiated capability.
 For a fixed account quota, the Console credits this disk when the host's local
 retained-disk limit plus the reservations on other hosts fits the account quota.
 Customers can delete finished sandboxes to free space when an account quota
 limits admission before host-local reclaim can apply.
+
+Roll out compatible Console and Pilot versions before upgrading the runtime
+and node together. Older Console or Pilot versions omit reclaim credit and
+reconcile through their legacy inventory path. A runtime that predates this
+feature ignores the service environment variable.
 
 The on-demand path is local to the host configuration. The customer-delete
 credential is still required for a caller to delete a specific sandbox.

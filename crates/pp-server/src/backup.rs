@@ -628,6 +628,10 @@ impl BackupService {
         Ok(summary)
     }
 
+    pub(crate) fn retirement_capture_required(&self) -> bool {
+        self.policy.hosted && self.policy.on_stop
+    }
+
     pub(crate) fn reclaim_ready(
         &self,
         id: Uuid,
@@ -644,8 +648,6 @@ impl BackupService {
             return false;
         }
         !require_capture
-            || !self.policy.hosted
-            || !self.policy.on_stop
             || capture.is_some_and(|capture| {
                 self.lookup(capture, Some(id))
                     .is_ok_and(|job| job.status == BackupStatus::Complete)

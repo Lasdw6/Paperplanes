@@ -63,6 +63,9 @@ fn lifecycle_state(
     enrollment: HostedEnrollment,
     credentials: HostedManagementCredentials,
 ) -> Result<HostedState, RuntimeError> {
+    let mut enrollment = enrollment;
+    enrollment.reclaim_finished_sandboxes |=
+        std::env::var("PP_HOSTED_RECLAIM_FINISHED").as_deref() == Ok("1");
     let app = runtime_state(store, profiles, node, max_sandboxes)?;
     app.runtime.pin_hosted(&enrollment)?;
     Ok(HostedState {
@@ -78,7 +81,6 @@ fn management_router(state: HostedState) -> Router {
         .route("/hosted/v1/sandboxes", post(create).patch(patch))
         .route("/hosted/v1/create-status", post(status))
         .route("/hosted/v1/capacity", get(capacity))
-        .route("/hosted/v1/reclaim-receipts", get(reclaim_receipts))
         .route("/hosted/v1/snapshots/capture", post(capture_snapshot))
         .route("/hosted/v1/snapshots/list", post(list_snapshots))
         .route("/hosted/v1/snapshots/get", post(get_snapshot))
@@ -455,8 +457,7 @@ async fn capacity(
             let Some(capacity) = runtime.hosted_capacity(&state.enrollment)? else {
                 return Ok(None);
             };
-            let reclaim = if query.reclaim == Some(1) && state.enrollment.reclaim_finished_sandboxes
-            {
+            let reclaim = if query.reclaim == Some(2) {
                 Some(runtime.reclaim_capacity(&state.enrollment)?)
             } else {
                 None
@@ -470,30 +471,6 @@ async fn capacity(
             "service_unavailable",
             "host capacity unavailable",
         ))
-}
-
-#[derive(serde::Deserialize)]
-struct ReclaimReceiptQuery {
-    after: u64,
-}
-
-async fn reclaim_receipts(
-    State(state): State<HostedState>,
-    headers: HeaderMap,
-    Query(query): Query<ReclaimReceiptQuery>,
-) -> HostedResponse<Option<serde_json::Value>> {
-    if !state.lifecycle.permits_admin(&headers) {
-        return Err(HostedFailure::denied());
-    }
-    if query.after > 9_007_199_254_740_991 {
-        return Err(HostedFailure::invalid());
-    }
-    Ok(Json(
-        state
-            .app
-            .run(move |runtime| runtime.hosted_reclaim_receipts(&state.enrollment, query.after))
-            .await?,
-    ))
 }
 
 async fn list(
@@ -527,19 +504,31 @@ async fn list(
                     &request.host_id,
                     cursor,
                     request.limit + 1,
+                    request.include_terminal,
                 )?;
                 let mut items = Vec::new();
+                let mut terminal = request.include_terminal.then(Vec::new);
                 for id in ids.iter().take(request.limit as usize) {
-                    match runtime.hosted_get(&state.enrollment.target(*id)) {
+                    let target = state.enrollment.target(*id);
+                    match runtime.hosted_get(&target) {
                         Ok(item) => items.push(item),
                         Err(RuntimeError::NotFound(_)) => {}
                         Err(error) => return Err(error),
+                    }
+                    if let Some(terminal) = terminal.as_mut()
+                        && let Some(observation) = runtime.hosted_terminal(&target)?
+                    {
+                        terminal.push(observation);
                     }
                 }
                 let next_cursor = ids
                     .get(request.limit as usize)
                     .map(|_| ids[request.limit as usize - 1].to_string());
-                Ok(wire::InventoryPage { items, next_cursor })
+                Ok(wire::InventoryPage {
+                    items,
+                    next_cursor,
+                    terminal,
+                })
             })
             .await?,
     ))

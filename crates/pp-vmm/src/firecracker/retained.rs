@@ -4,11 +4,11 @@ use crate::unix_millis;
 const MARKER: &str = "retain.json";
 
 #[derive(Deserialize, Serialize)]
-struct RetainedDisk {
+pub(super) struct RetainedDisk {
     sandbox_id: Uuid,
-    disk_mib: u64,
+    pub(super) disk_mib: u64,
     #[serde(default)]
-    lease: Option<VmLease>,
+    pub(super) lease: Option<VmLease>,
     #[serde(default)]
     expired: bool,
     #[serde(default)]
@@ -181,6 +181,10 @@ impl Firecracker {
 
     fn archived_disk(&self, id: Uuid) -> Result<Option<RetainedDisk>, VmmError> {
         let _disks = self.retained.lock().map_err(lock_error)?;
+        self.archived_disk_locked(id)
+    }
+
+    pub(super) fn archived_disk_locked(&self, id: Uuid) -> Result<Option<RetainedDisk>, VmmError> {
         let path = self.retained_dir.join(id.to_string()).join(MARKER);
         match read_json(&path) {
             Ok(record) => Ok(Some(record)),
@@ -245,6 +249,24 @@ impl Firecracker {
 
     pub(super) fn delete_retained(&self, id: Uuid) -> Result<(), VmmError> {
         let _disks = self.retained.lock().map_err(lock_error)?;
+        self.delete_retained_locked(id)
+    }
+
+    pub(super) fn reclaim_retained_completed(&self, id: Uuid) -> Result<bool, VmmError> {
+        let _disks = self.retained.lock().map_err(lock_error)?;
+        let dir = self.retained_dir.join(id.to_string());
+        let receipt = dir.with_extension("delete.json");
+        if receipt.try_exists().map_err(driver_error)? {
+            // A durable node receipt authorizes completing this deletion,
+            // including an interruption before the directory was renamed.
+            self.delete_retained_locked(id)?;
+        } else if dir.try_exists().map_err(driver_error)? {
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
+    pub(super) fn delete_retained_locked(&self, id: Uuid) -> Result<(), VmmError> {
         let dir = self.retained_dir.join(id.to_string());
         let tombstone = dir.with_extension("deleting");
         // Rename first so startup can finish a delete interrupted by a crash.
@@ -376,6 +398,42 @@ fn finish_delete(tombstone: &Path, receipt: &Path, retained: &Path) -> io::Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn crash_recovery_finishes_deletes_at_each_filesystem_step() {
+        for step in 0..4 {
+            let root = tempfile::tempdir().unwrap();
+            let id = Uuid::new_v4();
+            let disk = root.path().join(id.to_string());
+            fs::create_dir(&disk).unwrap();
+            let record = RetainedDisk {
+                sandbox_id: id,
+                disk_mib: 16,
+                lease: None,
+                expired: true,
+                expiry_observed: false,
+                boot_deadline: None,
+            };
+            write_json(&disk.join(MARKER), &record).unwrap();
+            if step >= 1 {
+                write_json(&disk.with_extension("delete.json"), &record).unwrap();
+            }
+            if step >= 2 {
+                fs::rename(&disk, disk.with_extension("deleting")).unwrap();
+            }
+            if step >= 3 {
+                fs::remove_dir_all(disk.with_extension("deleting")).unwrap();
+            }
+            let expected = if step == 0 { 16 } else { 0 };
+            for _ in 0..2 {
+                assert_eq!(
+                    recover_retained(root.path(), root.path(), Uuid::nil(), &[]).unwrap(),
+                    expected
+                );
+            }
+            assert_eq!(disk.exists(), step == 0);
+        }
+    }
 
     #[test]
     fn node_restart_preserves_marked_disks_and_completes_recorded_deletes() {
