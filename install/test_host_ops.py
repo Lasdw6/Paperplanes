@@ -78,6 +78,7 @@ PIN = {"tag": "v1.2.3", "sha256": "a" * 64}
 OPERATION = "00000000-0000-4000-8000-000000000001"
 MIGRATIONS = Path(__file__).resolve().parents[1] / "crates/pp-store/migrations"
 AUTHORIZATION_TABLES = {
+    "hosted_reclaims",
     "sandboxes", "hosted_enrollment", "hosted_attempts", "hosted_sandboxes",
     "hosted_mutations", "hosted_lease_changes", "hosted_data_pins", "hosted_signers",
     "hosted_signer_set_receipts", "hosted_proofs", "hosted_challenges",
@@ -93,7 +94,7 @@ class CutoverTest(unittest.TestCase):
         for name in ("status", "inbox", "work"):
             (self.state / name).mkdir(parents=True)
         db_path = directory / "runtime.sqlite3"
-        self.manifest = {"guest_protocol": "4", "kernel_sha256": "a" * 64, "state_schema": 9,
+        self.manifest = {"guest_protocol": "4", "kernel_sha256": "a" * 64, "state_schema": 10,
                          "node_protocol": "v2-reattach-7", "firecracker_version": "1"}
         self.systemctl = Mock()
         self.healthy = Mock()
@@ -121,7 +122,7 @@ class CutoverTest(unittest.TestCase):
                 INSERT INTO nodes VALUES ('a','node','v2');
                 INSERT INTO hosted_enrollment (account_id, host_id, origin) VALUES ('a','h','https://example.test');
                 INSERT INTO hosted_data_pins (account_id, host_id, fingerprint) VALUES ('a','h',X'01');
-                PRAGMA user_version=9;
+                PRAGMA user_version=10;
             """)
         self.request = {"id": OPERATION, "kind": "upgrade", "releases": {"runtime": PIN}}
         self.status = self.state / "status" / f"{OPERATION}.json"
@@ -141,7 +142,8 @@ class CutoverTest(unittest.TestCase):
         mutation = f"{operation}-{'drain' if draining else 'open'}"
         with ops.open_db(ops.DATABASE, "rw") as db, db:
             if db.execute("""
-                INSERT INTO hosted_mutations VALUES ('a','h','drain','',?,X'00',?)
+                INSERT INTO hosted_mutations (account_id,host_id,purpose,resource_id,mutation_id,fingerprint,outcome)
+                VALUES ('a','h','drain','',?,X'00',?)
                 ON CONFLICT DO NOTHING
             """, (mutation, json.dumps({"draining": draining}))).rowcount:
                 db.execute("UPDATE hosted_enrollment SET draining=?", (draining,))
@@ -159,16 +161,16 @@ class CutoverTest(unittest.TestCase):
 
     def migrate(self, _, original):
         with ops.open_db(original) as db:
-            ops.check_database(db, 9)
+            ops.check_database(db, 10)
             self.assertEqual(db.execute("SELECT draining FROM hosted_enrollment").fetchone(), (1,))
 
     def simulate_runtime_migration(self, sql=""):
-        self.manifest["state_schema"] = 10
+        self.manifest["state_schema"] = 11
         self.migration.side_effect = self.real_migration
 
         def migrate(path):
             with ops.open_db(path, "rw") as db:
-                db.executescript(f"BEGIN IMMEDIATE; {sql} PRAGMA user_version=10; COMMIT;")
+                db.executescript(f"BEGIN IMMEDIATE; {sql} PRAGMA user_version=11; COMMIT;")
 
         def command(*args, **_):
             if args[1] == "check-state":
@@ -223,8 +225,10 @@ class CutoverTest(unittest.TestCase):
                 INSERT INTO hosted_revocations VALUES ('a','h','binding','binding');
                 INSERT INTO hosted_revocation_receipts VALUES ('a','h',1,'account_key','key','later');
                 INSERT INTO hosted_attempts VALUES ('a','h','attempt','op',X'01','a',NULL,0,'{"state":"fenced_no_effect"}');
-                INSERT INTO hosted_mutations VALUES ('a','h','delete','sandbox','delete-op',X'01','{"state":"deleted"}');
+                INSERT INTO hosted_mutations (account_id,host_id,purpose,resource_id,mutation_id,fingerprint,outcome)
+                VALUES ('a','h','delete','sandbox','delete-op',X'01','{"state":"deleted"}');
                 UPDATE sandboxes SET dead=1, deleted=1 WHERE id=CAST('sandbox' AS BLOB);
+                INSERT INTO hosted_reclaims (sandbox_id,sequence,deleted_at_ms) VALUES (CAST('sandbox' AS BLOB),1,10);
                 UPDATE hosted_sandboxes SET expires_at_ms=10, expiry_pending=1,
                     summary=json_set(summary,'$.target.generation',2) WHERE sandbox_id=CAST('sandbox' AS BLOB);
                 INSERT INTO hosted_lease_changes VALUES ('a','h',CAST('sandbox' AS BLOB),'a','{"expires_at_ms":10}');
@@ -253,7 +257,7 @@ class CutoverTest(unittest.TestCase):
                 self.fail("rollback must not start the old runtime with an unproven database")
             with ops.open_db(ops.DATABASE, "rw") as db, db:
                 db.execute("UPDATE hosted_data_pins SET last_proof_time=10")
-                db.execute("PRAGMA user_version=10")
+                db.execute("PRAGMA user_version=11")
             raise RuntimeError("health check failed")
 
         self.healthy.side_effect = health
@@ -282,7 +286,7 @@ class CutoverTest(unittest.TestCase):
         self.assertEqual(self.phase(), "rolled_back")
         self.assertEqual(self.runtime.read_bytes(), OLD)
         with ops.open_db(ops.DATABASE) as db:
-            ops.check_database(db, 9)
+            ops.check_database(db, 10)
             self.assertNotIn("reviewed", [column[1] for column in db.execute("PRAGMA table_info(hosted_signers)")])
 
     def test_signer_retirement_after_added_column_stays_fenced(self):
@@ -483,14 +487,14 @@ class CutoverTest(unittest.TestCase):
 
     def test_sigkill_after_rollback_database_check_repeats_safely_for_both_variants(self):
         restore = ops.restore_database
-        for schema in (9, 10):
+        for schema in (10, 11):
             with self.subTest(schema=schema):
                 self.status.unlink(missing_ok=True)
                 self.result.unlink(missing_ok=True)
                 with ops.open_db(ops.DATABASE, "rw") as db, db:
                     db.execute("DELETE FROM hosted_mutations")
                     db.execute("UPDATE hosted_enrollment SET draining=0")
-                if schema == 10:
+                if schema == 11:
                     self.simulate_runtime_migration()
 
                 def health(_, __, rollback=False):
@@ -511,7 +515,7 @@ class CutoverTest(unittest.TestCase):
                 self.assertEqual(self.phase(), "rolled_back")
                 self.assertFalse(ops.already_draining())
                 with ops.open_db(ops.DATABASE) as db:
-                    ops.check_database(db, 9)
+                    ops.check_database(db, 10)
 
     def test_old_command_format_and_pilot_only_does_not_drain(self):
         self.request["releases"] = {"pilot": PIN}
@@ -586,7 +590,7 @@ class CutoverTest(unittest.TestCase):
             if len(args) >= 3 and args[1] == "check-state":
                 self.assertNotEqual(args[2], ops.DATABASE)
                 with ops.open_db(args[2], "rw") as db:
-                    db.execute("PRAGMA user_version=10")
+                    db.execute("PRAGMA user_version=11")
                 raise subprocess.CalledProcessError(1, "check-state")
         self.systemctl.side_effect = fail_probe
         with (patch.object(ops, "test_migration", self.real_migration),
@@ -595,7 +599,7 @@ class CutoverTest(unittest.TestCase):
         self.assertEqual(self.phase(), "rolled_back")
         self.assertEqual(self.runtime.read_bytes(), OLD)
         with ops.open_db(ops.DATABASE) as db:
-            ops.check_database(db, 9)
+            ops.check_database(db, 10)
         self.assertFalse(ops.already_draining())
 
     def test_failed_verification_rolls_back_and_keeps_new_revocations(self):
@@ -614,7 +618,7 @@ class CutoverTest(unittest.TestCase):
         self.assertEqual(self.phase(), "rolled_back")
         self.assertEqual(self.runtime.read_bytes(), OLD)
         with ops.open_db(ops.DATABASE) as db:
-            ops.check_database(db, 9)
+            ops.check_database(db, 10)
             self.assertEqual(db.execute("SELECT max(sequence) FROM hosted_revocation_receipts").fetchone(), (1,))
             self.assertEqual(db.execute("SELECT count(*) FROM hosted_revocations").fetchone(), (2,))
         self.assertFalse(ops.already_draining())

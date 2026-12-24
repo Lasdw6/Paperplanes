@@ -2,7 +2,7 @@ mod data;
 pub use data::{DataTrust, HostedDataCredentials, HostedOptions, HostedRouters, hosted_routers};
 
 use super::*;
-use axum::routing::put;
+use axum::{extract::Query, routing::put};
 use pp_api::hosted as wire;
 use runtime::{hosted::identifier, now_ms};
 
@@ -78,6 +78,7 @@ fn management_router(state: HostedState) -> Router {
         .route("/hosted/v1/sandboxes", post(create).patch(patch))
         .route("/hosted/v1/create-status", post(status))
         .route("/hosted/v1/capacity", get(capacity))
+        .route("/hosted/v1/reclaim-receipts", get(reclaim_receipts))
         .route("/hosted/v1/snapshots/capture", post(capture_snapshot))
         .route("/hosted/v1/snapshots/list", post(list_snapshots))
         .route("/hosted/v1/snapshots/get", post(get_snapshot))
@@ -427,16 +428,41 @@ async fn get_sandbox(
     ))
 }
 
+#[derive(serde::Deserialize)]
+struct CapacityQuery {
+    reclaim: Option<u8>,
+}
+
+#[derive(serde::Serialize)]
+struct CapacityReport {
+    #[serde(flatten)]
+    capacity: wire::AdmissionCapacity,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reclaim: Option<runtime::hosted::ReclaimCapacity>,
+}
+
 async fn capacity(
     State(state): State<HostedState>,
     headers: HeaderMap,
-) -> HostedResponse<pp_api::hosted::AdmissionCapacity> {
+    Query(query): Query<CapacityQuery>,
+) -> HostedResponse<CapacityReport> {
     if !state.lifecycle.permits_admin(&headers) {
         return Err(HostedFailure::denied());
     }
     state
         .app
-        .run(move |runtime| runtime.hosted_capacity(&state.enrollment))
+        .run(move |runtime| {
+            let Some(capacity) = runtime.hosted_capacity(&state.enrollment)? else {
+                return Ok(None);
+            };
+            let reclaim = if query.reclaim == Some(1) && state.enrollment.reclaim_finished_sandboxes
+            {
+                Some(runtime.reclaim_capacity(&state.enrollment)?)
+            } else {
+                None
+            };
+            Ok(Some(CapacityReport { capacity, reclaim }))
+        })
         .await?
         .map(Json)
         .ok_or(HostedFailure(
@@ -444,6 +470,30 @@ async fn capacity(
             "service_unavailable",
             "host capacity unavailable",
         ))
+}
+
+#[derive(serde::Deserialize)]
+struct ReclaimReceiptQuery {
+    after: u64,
+}
+
+async fn reclaim_receipts(
+    State(state): State<HostedState>,
+    headers: HeaderMap,
+    Query(query): Query<ReclaimReceiptQuery>,
+) -> HostedResponse<Option<serde_json::Value>> {
+    if !state.lifecycle.permits_admin(&headers) {
+        return Err(HostedFailure::denied());
+    }
+    if query.after > 9_007_199_254_740_991 {
+        return Err(HostedFailure::invalid());
+    }
+    Ok(Json(
+        state
+            .app
+            .run(move |runtime| runtime.hosted_reclaim_receipts(&state.enrollment, query.after))
+            .await?,
+    ))
 }
 
 async fn list(

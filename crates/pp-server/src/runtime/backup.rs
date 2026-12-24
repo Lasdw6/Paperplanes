@@ -110,23 +110,42 @@ impl Runtime {
         if sandbox.state == pp_api::SandboxState::Dead {
             return Err(RuntimeError::SandboxDead);
         }
-        self.submit_capture(sandbox, account, false)
+        self.submit_capture(sandbox, account, false, false)
     }
 
-    pub(super) fn capture_on_transition(&self, sandbox: &Sandbox) {
+    pub(super) fn capture_on_transition(&self, sandbox: &Sandbox) -> Option<StateSnapshot> {
+        self.capture_on_transition_with_policy(sandbox, false)
+    }
+
+    pub(super) fn capture_on_hosted_retirement(&self, sandbox: &Sandbox) -> Option<StateSnapshot> {
+        self.capture_on_transition_with_policy(sandbox, true)
+    }
+
+    fn capture_on_transition_with_policy(
+        &self,
+        sandbox: &Sandbox,
+        on_stop: bool,
+    ) -> Option<StateSnapshot> {
         let result = (|| {
             let account = self.read_store()?.hosted_backup_account(sandbox.id)?;
-            if account.is_some() != self.backup_policy().hosted {
-                return Ok(());
+            if (on_stop && account.is_none())
+                || (!on_stop && account.is_some() != self.backup_policy().hosted)
+            {
+                return Ok(None);
             }
             if ensure_unprotected(sandbox).is_err() {
-                return Ok(());
+                return Ok(None);
             }
-            self.submit_capture(sandbox.clone(), account, true)
-                .map(drop)
+            self.submit_capture(sandbox.clone(), account, true, on_stop)
+                .map(Some)
         })();
-        if let Err(error) = result {
-            tracing::warn!(sandbox = %sandbox.id, %error, "lifecycle backup skipped");
+        match result {
+            Ok(capture) => capture,
+            Err(RuntimeError::Backup(BackupError::Disabled)) => None,
+            Err(error) => {
+                tracing::warn!(sandbox = %sandbox.id, %error, "lifecycle backup skipped");
+                None
+            }
         }
     }
 
@@ -135,6 +154,7 @@ impl Runtime {
         sandbox: Sandbox,
         account: Option<String>,
         report_busy: bool,
+        on_stop: bool,
     ) -> Result<StateSnapshot, RuntimeError> {
         let guest = self
             .profiles
@@ -146,6 +166,7 @@ impl Runtime {
             sandbox,
             guest,
             report_busy,
+            on_stop,
             account,
         })? {
             Reply::Snapshot(snapshot) => Ok(snapshot),

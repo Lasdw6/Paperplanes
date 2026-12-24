@@ -144,6 +144,7 @@ fn seed(store: &mut Store, fixture: &Value, target: &wire::Target, jkt: Option<S
                     max_sandboxes: 10,
                     disk_mib: 1,
                     max_disk_mib: 10,
+                    reclaim_finished: false,
                 },
                 || Ok(None)
             )

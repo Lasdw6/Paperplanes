@@ -104,10 +104,15 @@ if [[ ! -f "$runtime/session.pkcs8" ]]; then
 fi
 
 retained_mib=$(( $(jq -er .sandbox_gib "$config") * 1024 - 8 * 1024 ))
-jq --argjson retained "$retained_mib" '{
+reclaim_finished=true
+if [[ -f "$runtime/hosted.json" ]]; then
+    reclaim_finished=$(jq -e '.enrollment.reclaim_finished_sandboxes == true' "$runtime/hosted.json") || reclaim_finished=false
+fi
+jq --argjson retained "$retained_mib" --argjson reclaim_finished "$reclaim_finished" '{
     management_bind: "127.0.0.1:8081", data_bind: "127.0.0.1:8082",
     enrollment: {
         account_id, host_id, data_origin, trust_root_id, retained_disk_limit_mib: $retained,
+        reclaim_finished_sandboxes: $reclaim_finished,
         profiles: (.profiles | map({key: .profile_id, value: {revision: .profile_revision, lease: .lease_policy}}) | from_entries)
     },
     bootstrap_issuer: "https://paperplanes.sh", root_public_jwk,

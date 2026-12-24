@@ -189,6 +189,8 @@ pub(crate) enum Request {
         guest: Guest,
         report_busy: bool,
         #[serde(default)]
+        on_stop: bool,
+        #[serde(default)]
         account: Option<String>,
     },
     Get {
@@ -510,8 +512,12 @@ impl BackupService {
                 sandbox,
                 guest,
                 report_busy,
+                on_stop,
                 account,
             } => {
+                if on_stop && (!self.policy.hosted || !self.policy.on_stop) {
+                    return Reply::Error(BackupError::Disabled);
+                }
                 let result = self.check_account(account.as_deref()).and_then(|()| {
                     self.capture(vmm, sandbox, guest, account)
                         .map(Reply::Snapshot)
@@ -608,12 +614,42 @@ impl BackupService {
                     job.status = BackupStatus::Failed;
                     job.error = Some(error);
                 }
-                jobs.truncate(128);
+                if jobs.len() > 128
+                    && let Some(index) = jobs
+                        .iter()
+                        .rposition(|job| job.status == BackupStatus::Failed)
+                {
+                    jobs.remove(index);
+                }
             } else {
                 jobs.retain(|job| job.id != id);
             }
         });
         Ok(summary)
+    }
+
+    pub(crate) fn reclaim_ready(
+        &self,
+        id: Uuid,
+        capture: Option<Uuid>,
+        require_capture: bool,
+    ) -> bool {
+        if self
+            .jobs
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .iter()
+            .any(|job| job.source.id == id && job.status == BackupStatus::Pending)
+        {
+            return false;
+        }
+        !require_capture
+            || !self.policy.hosted
+            || !self.policy.on_stop
+            || capture.is_some_and(|capture| {
+                self.lookup(capture, Some(id))
+                    .is_ok_and(|job| job.status == BackupStatus::Complete)
+            })
     }
 
     fn lookup(&self, id: Uuid, source: Option<Uuid>) -> Result<StateSnapshot, BackupError> {

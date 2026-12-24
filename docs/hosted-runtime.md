@@ -7,7 +7,7 @@ only the data paths to the data listener. Use a dedicated origin and preserve th
 request path without rewriting it. The runtime validates proofs against the
 configured HTTPS origin and request path. It ignores forwarding headers.
 
-Start the runtime with `paperplanes server --token-file … --hosted-config …`.
+Start the runtime with `paperplanes server --token-file Ã¢â‚¬Â¦ --hosted-config Ã¢â‚¬Â¦`.
 Use the same runtime database and workload profiles as the standalone server.
 The enrollment configuration is JSON. Relative file paths resolve beside that
 file. A database accepts one enrollment account, host, and data origin.
@@ -75,14 +75,45 @@ contents by atomic rename in the guest. The Firecracker node enforces the lease
 while the runtime API is down. It anchors the maximum to the original readiness
 time and commits a new deadline before acknowledging an update. Hosted compute
 stops if the node exits. The runtime rejects data requests at the lease cutoff
-and reconciles retired sandboxes after an outage. The node keeps its retained
-disk under the configured sandbox filesystem and counts it against available disk
-until an authorized delete. The enrollment's `retained_disk_limit_mib` defaults
-to 500 GiB and charges the profile's disk size from admission through expiry and
-retention until cleanup. Existing hosted sandboxes keep their original
+and reconciles retired sandboxes after an outage. The enrollment's `retained_disk_limit_mib`
+defaults to 500 GiB and charges the profile's disk size from admission through
+expiry and retention until cleanup. The node applies the same profile disk
+charge and also checks filesystem free space and its disk reserve. Existing hosted sandboxes keep their original
 generation and client binding. A server restart preserves direct access when the
 node and guest survive. A node restart stops its guests and carries forward the
 hosted disks and create outcomes.
+
+### Retained sandbox disks
+
+New guided installations set `enrollment.reclaim_finished_sandboxes` to `true`.
+The omitted setting is `false`. Existing hosts can opt in through their local
+hosted configuration. An opted-in host reclaims disk only when an otherwise
+valid create needs disk capacity, including its local retained-disk limit.
+Expired sandboxes go first, then crash-stopped sandboxes, oldest finish first
+within each group. Older crash-stopped records that predate finish timestamps
+use creation order. Running, protected and standalone sandboxes are excluded,
+as are sandboxes with pending mutations or active captures and exports.
+
+A finished sandbox's metadata remains visible until deletion. The guest data
+API and lease update API require a running sandbox. Customers with hosted
+backups can list and restore completed snapshots in the Console even after the
+source sandbox is deleted. This starts a new sandbox from the backup store.
+When on-stop backup is enabled, reclaim waits for the capture to complete. If
+capture fails or completion cannot be verified, the source disk stays reserved
+and a customer can still delete it explicitly. The retained guest disk has no
+additional time-based grace period.
+
+Pilot forwards reclaim deletion receipts using hosted usage reporting. The
+Console releases the reservation when it receives the receipt. Placement
+credits eligible disk only when Pilot and Console negotiated reclaim reporting.
+For a fixed account quota, the Console credits this disk when the host's local
+retained-disk limit plus the reservations on other hosts fits the account quota.
+Customers can delete finished sandboxes to free space when an account quota
+limits admission before host-local reclaim can apply.
+
+The on-demand path is local to the host configuration. The customer-delete
+credential is still required for a caller to delete a specific sandbox.
+
 
 ## Drained upgrades
 

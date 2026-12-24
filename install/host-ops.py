@@ -595,6 +595,13 @@ def restore_database(original):
                OR current.last_proof_time < old.last_proof_time
         """).fetchone():
             raise RuntimeError("The live database lost the pinned trust root or proof watermark")
+        if any(kind == "table" and name == "hosted_reclaims"
+               for kind, name, _, _ in original_schema[1]):
+            if live.execute("""
+                SELECT sandbox_id, sequence, deleted_at_ms FROM original.hosted_reclaims WHERE sequence IS NOT NULL
+                EXCEPT SELECT sandbox_id, sequence, deleted_at_ms FROM main.hosted_reclaims
+            """).fetchone():
+                raise RuntimeError("The live database lost durable hosted reclaim receipts")
         if live_schema == original_schema:
             return
         verify_rehearsed_state(live, live_schema, original.with_name("migrated-runtime.sqlite3"))
