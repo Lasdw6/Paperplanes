@@ -79,10 +79,7 @@ impl Firecracker {
         }
         let record = RetainedDisk {
             sandbox_id: id,
-            disk_mib: disk_mib(
-                &machine.record.config.resources,
-                Path::new(&machine.record.config.image.kernel_ref),
-            ),
+            disk_mib: disk_mib(&machine.record.config.resources),
             lease: Some(lease),
             expired: false,
             expiry_observed: false,
@@ -184,6 +181,10 @@ impl Firecracker {
 
     fn archived_disk(&self, id: Uuid) -> Result<Option<RetainedDisk>, VmmError> {
         let _disks = self.retained.lock().map_err(lock_error)?;
+        self.archived_disk_locked(id)
+    }
+
+    fn archived_disk_locked(&self, id: Uuid) -> Result<Option<RetainedDisk>, VmmError> {
         let path = self.retained_dir.join(id.to_string()).join(MARKER);
         match read_json(&path) {
             Ok(record) => Ok(Some(record)),
@@ -246,8 +247,29 @@ impl Firecracker {
         Ok(())
     }
 
+    pub(super) fn release_retained_hosted_disk(&self, id: Uuid) -> Result<bool, VmmError> {
+        let _disks = self.retained.lock().map_err(lock_error)?;
+        if self.machines()?.contains_key(&id) {
+            return Ok(false);
+        }
+        let dir = self.retained_dir.join(id.to_string());
+        if dir.try_exists().map_err(driver_error)?
+            && self
+                .archived_disk_locked(id)?
+                .is_none_or(|record| record.lease.is_none())
+        {
+            return Ok(false);
+        }
+        self.delete_retained_locked(id)?;
+        Ok(true)
+    }
+
     pub(super) fn delete_retained(&self, id: Uuid) -> Result<(), VmmError> {
         let _disks = self.retained.lock().map_err(lock_error)?;
+        self.delete_retained_locked(id)
+    }
+
+    fn delete_retained_locked(&self, id: Uuid) -> Result<(), VmmError> {
         let dir = self.retained_dir.join(id.to_string());
         let tombstone = dir.with_extension("deleting");
         // Rename first so startup can finish a delete interrupted by a crash.

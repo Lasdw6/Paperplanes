@@ -616,6 +616,16 @@ impl BackupService {
         Ok(summary)
     }
 
+    pub(crate) fn can_release_disk(&self, id: Uuid, captured: bool) -> bool {
+        (captured || !self.policy.hosted || !self.policy.on_stop)
+            && !self
+                .jobs
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .iter()
+                .any(|job| job.source.id == id && job.status == BackupStatus::Pending)
+    }
+
     fn lookup(&self, id: Uuid, source: Option<Uuid>) -> Result<StateSnapshot, BackupError> {
         let local = self
             .jobs

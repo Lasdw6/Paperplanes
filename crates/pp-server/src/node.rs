@@ -102,6 +102,10 @@ pub(crate) enum NodeRequest {
     Retire {
         id: Uuid,
     },
+    ReleaseHostedDisk {
+        id: Uuid,
+        captured: bool,
+    },
     Snapshot {
         id: Uuid,
     },
@@ -698,6 +702,21 @@ async fn handle_node(
             });
         let vmm = state.vmm.as_ref();
         match request {
+            NodeRequest::ReleaseHostedDisk { id, captured } => {
+                if state
+                    .backup
+                    .as_ref()
+                    .is_some_and(|backup| !backup.can_release_disk(id, captured))
+                {
+                    NodeReply::LeaseUpdated(false)
+                } else {
+                    reply_for(apply(
+                        vmm,
+                        NodeRequest::ReleaseHostedDisk { id, captured },
+                        check,
+                    ))
+                }
+            }
             NodeRequest::Backup { request } => NodeReply::Backup(match state.backup {
                 Some(backup) => backup.call(vmm, request),
                 None => backup::Reply::Error(BackupError::Disabled),
@@ -870,6 +889,9 @@ pub(crate) fn apply(
             return Ok(NodeReply::LeaseStatus(vmm.hosted_lease_status(id)?));
         }
         NodeRequest::Retire { id } => vmm.retire(id)?,
+        NodeRequest::ReleaseHostedDisk { id, .. } => {
+            return Ok(NodeReply::LeaseUpdated(vmm.release_hosted_disk(id)?));
+        }
         NodeRequest::Snapshot { id } => return Ok(NodeReply::Snapshot(vmm.snapshot(id)?)),
         NodeRequest::Restore { id, snapshot } => vmm.restore(id, &snapshot)?,
         NodeRequest::Backup { .. } | NodeRequest::RestoreDisk { .. } => {

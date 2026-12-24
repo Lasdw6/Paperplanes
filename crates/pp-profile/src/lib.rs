@@ -445,3 +445,6 @@ mod tests {
         assert!(serde_json::from_str::<NonZeroU32>("0").is_err());
     }
 }
+
+/// Charge for per-sandbox files in addition to the writable disk.
+pub const HOSTED_DISK_OVERHEAD_MIB: u64 = 4;

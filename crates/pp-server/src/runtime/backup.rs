@@ -130,7 +130,7 @@ impl Runtime {
         }
     }
 
-    fn submit_capture(
+    pub(super) fn submit_capture(
         &self,
         sandbox: Sandbox,
         account: Option<String>,

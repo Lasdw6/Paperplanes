@@ -446,6 +446,12 @@ pub trait Vmm: Send + Sync {
             "hosted disk retirement is unavailable on this node".into(),
         ))
     }
+    fn release_hosted_disk(&self, id: Uuid) -> Result<bool, VmmError> {
+        Ok(matches!(
+            self.hosted_lease_status(id)?,
+            LeaseStatus::Missing
+        ))
+    }
     fn delete(&self, id: Uuid) -> Result<(), VmmError> {
         match self.stop(id) {
             Ok(()) | Err(VmmError::NotFound(_)) => {}

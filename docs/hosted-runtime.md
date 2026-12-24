@@ -77,12 +77,26 @@ time and commits a new deadline before acknowledging an update. Hosted compute
 stops if the node exits. The runtime rejects data requests at the lease cutoff
 and reconciles retired sandboxes after an outage. The node keeps its retained
 disk under the configured sandbox filesystem and counts it against available disk
-until an authorized delete. The enrollment's `retained_disk_limit_mib` defaults
+until disk release or an authorized delete. The enrollment's `retained_disk_limit_mib` defaults
 to 500 GiB and charges the profile's disk size from admission through expiry and
 retention until cleanup. Existing hosted sandboxes keep their original
 generation and client binding. A server restart preserves direct access when the
 node and guest survive. A node restart stops its guests and carries forward the
 hosted disks and create outcomes.
+
+### Finished sandbox disks
+
+New guided hosts set `PP_HOSTED_RECLAIM_FINISHED=1` in the runtime service.
+Existing and manual installations may set it locally to enable disk release.
+The runtime releases an expired or stopped sandbox's disk after the node
+confirms the sandbox has stopped and any required backup has completed.
+The record and metadata stay visible until customer deletion. Customers can
+restore completed snapshots after disk release. Guest data and lease updates
+require a running sandbox.
+
+If on-stop backup is disabled while the runtime is down, a newly observed
+stop without a recorded capture may release its disk. Recorded pending or
+failed stop captures keep their disk until verified completion or customer delete.
 
 ## Drained upgrades
 

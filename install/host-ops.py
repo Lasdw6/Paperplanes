@@ -397,7 +397,12 @@ def blockers(*, include_node=True):
                 FROM sandboxes s LEFT JOIN hosted_sandboxes h
                     ON h.runtime_account_id = s.account_id AND h.sandbox_id = s.id
                 WHERE (s.deleted = 0 AND (s.dead = 0 OR json_type(s.labels, '$."ppr.ignore"') IS NOT NULL))
-                   OR (h.summary IS NOT NULL AND json_extract(h.summary, '$.state') IS NOT 'deleted')
+                   OR (h.summary IS NOT NULL AND json_extract(h.summary, '$.state') IS NOT 'deleted'
+                       AND NOT (json_extract(h.summary, '$.state') IN ('stopped', 'expired') AND EXISTS (
+                           SELECT 1 FROM hosted_mutations m WHERE m.account_id=h.account_id AND m.host_id=h.host_id
+                               AND m.purpose='disk-release' AND m.mutation_id='disk' AND m.outcome='"Released"'
+                               AND m.resource_id=json_extract(h.summary, '$.target.sandbox_id')
+                       )))
             )
         """).fetchone()
     if not include_node:

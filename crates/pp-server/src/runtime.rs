@@ -112,6 +112,7 @@ pub(crate) struct Runtime {
     reconciliation_failure_threshold: NonZeroU32,
     storage: Arc<StorageHealth>,
     hosted_enabled: AtomicBool,
+    release_hosted_disks: AtomicBool,
 }
 
 #[derive(Default)]
@@ -318,6 +319,7 @@ impl Runtime {
             ),
             storage,
             hosted_enabled,
+            release_hosted_disks: AtomicBool::new(false),
         };
         if matches!(runtime.backend, Backend::Fake(_)) {
             runtime.recover_fake()?;
@@ -439,6 +441,7 @@ impl Runtime {
         self.reconcile_hosted_leases()?;
         self.expire_hosted()?;
         let failure = self.reconcile_node()?;
+        self.release_finished_hosted_disks()?;
         if recovering && failure.is_none() {
             self.storage.recover(generation);
         }
