@@ -7,7 +7,7 @@ only the data paths to the data listener. Use a dedicated origin and preserve th
 request path without rewriting it. The runtime validates proofs against the
 configured HTTPS origin and request path. It ignores forwarding headers.
 
-Start the runtime with `paperplanes server --token-file … --hosted-config …`.
+Start the runtime with `paperplanes server --token-file Ã¢â‚¬Â¦ --hosted-config Ã¢â‚¬Â¦`.
 Use the same runtime database and workload profiles as the standalone server.
 The enrollment configuration is JSON. Relative file paths resolve beside that
 file. A database accepts one enrollment account, host, and data origin.
@@ -110,9 +110,14 @@ health, enrolled identity, sandbox ceiling, and Pilot readiness.
 Pilot's local admin socket must report `hosted-reconciled` as the fifth line of
 its `status` reply after the Console has acknowledged reconciliation for the
 current session. Pilots that only report connectivity cannot verify a new
-cutover. The existing Pilot inbox protocol also needs support for the optional
-timing fields before Console can send them. Guided installs still require
-explicit enablement.
+cutover. Enable the executor with a Pilot that supports owner-approved host
+operations protocol 2. Pilot verifies a WebAuthn assertion against the
+independently installed owner passkey before writing a protocol 2 request
+to the inbox. The executor rejects fresh requests from the older unsigned
+protocol. It can finish a previously accepted operation from its root-owned
+active record. Protocol 2 requests remain bound to the approved account and
+host if the machine is re-enrolled before a scheduled cutover. Guided setup must explicitly install owner and release trust
+before enabling the timer.
 
 The timer resumes unfinished work after a restart. If cutover fails or is
 interrupted before verification, the executor restores the previous files and
@@ -133,6 +138,10 @@ release times out, the executor rolls it back. After rollback it keeps the
 old versions running and waits for Pilot with admission closed.
 `reopen_pending` means the executor is retrying admission reopen. A terminal
 result can show `drained` for a later drain or `fenced` for a teardown fence.
+Blocker counts are updated during the drain. A cancellation request can
+cancel a scheduled job until staging starts. The executor publishes
+`cancelled` after checking the marker. Keep status files across upgrades and
+recovery because Pilot uses them as receipts for spent operation IDs.
 
 ### Clear a recovery-required operation
 

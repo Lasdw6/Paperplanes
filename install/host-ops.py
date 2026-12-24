@@ -43,9 +43,11 @@ PILOT_CONFIG = Path("/etc/pilot/pilot.toml")
 PILOT_ENROLLMENT = Path("/etc/pilot/hosted-enrollment.json")
 PILOT_SOCKET = Path("/run/pilot/admin.sock")
 SYSTEMD = Path("/etc/systemd/system")
-TERMINAL = {"succeeded", "failed", "rolled_back", "recovery_required"}
+PROTOCOL = 2
+TERMINAL = {"succeeded", "failed", "rolled_back", "cancelled", "recovery_required"}
 TAGS = re.compile(r"v[0-9][A-Za-z0-9.-]{0,78}")
 DIGEST = re.compile(r"[0-9a-f]{64}")
+IDENTIFIER = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}")
 OP_ID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 MAX_DRAIN_SECONDS = 24 * 60 * 60
 MAX_FORWARD_PILOT_WAIT_SECONDS = 15 * 60
@@ -99,9 +101,9 @@ def save(path, value, mode=0o600):
     atomic(path, lambda temp: temp.write_text(json.dumps(value)), mode)
 
 
-def read_request():
+def read_inbox(name):
     try:
-        fd = os.open(STATE / "inbox/request.json", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        fd = os.open(STATE / "inbox" / name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except FileNotFoundError:
         return None
     with os.fdopen(fd, "rb") as source:
@@ -111,8 +113,21 @@ def read_request():
         data = source.read(4097)
     if len(data) > 4096:
         raise ValueError("Operation is too large")
-    request = json.loads(data)
+    return json.loads(data)
+
+
+def read_request():
+    request = read_inbox("request.json")
+    if request is None:
+        return None
     required = {"kind", "id", "releases"}
+    if isinstance(request, dict) and "protocol" in request:
+        if type(request["protocol"]) is not int or request["protocol"] != PROTOCOL:
+            raise ValueError("Unsupported host operations protocol")
+        required.update(("protocol", "account_id", "host_id"))
+        for name in ("account_id", "host_id"):
+            if not isinstance(request.get(name), str) or not IDENTIFIER.fullmatch(request[name]):
+                raise ValueError(f"Invalid operation {name}")
     if (not isinstance(request, dict) or not required <= request.keys()
             or request.keys() - required - {"not_before_ms", "deadline_ms"}
             or request["kind"] != "upgrade" or not isinstance(request["id"], str)
@@ -124,6 +139,14 @@ def read_request():
     if request.get("not_before_ms", 0) >= request.get("deadline_ms", 2**53):
         raise ValueError("The deadline must follow not-before")
     return request
+
+
+def cancellation_requested(operation):
+    try:
+        return read_inbox("cancel.json") == operation
+    except OP_ERRORS as error:
+        print(f"Could not read cancellation for {operation}: {error}", file=sys.stderr)
+        return False
 
 
 def local_pins():
@@ -202,6 +225,15 @@ def sandbox_path():
     return directory
 
 
+def check_pilot_protocol(binary):
+    try:
+        output = run(binary, "host-ops-protocol", capture_output=True, text=True, timeout=15)
+    except OP_ERRORS as error:
+        raise RuntimeError("Pilot does not support owner-approved host operations protocol 2") from error
+    if output.stdout.strip() != str(PROTOCOL):
+        raise RuntimeError("Pilot does not support owner-approved host operations protocol 2")
+
+
 def stage(work, releases):
     require_space((work, 0))
     if "pilot" in releases:
@@ -221,6 +253,7 @@ def stage(work, releases):
         candidate.chmod(0o700)
         if version(candidate, "pilot") != pin["tag"].removeprefix("v"):
             raise ValueError("Pilot build version did not match the release tag")
+        check_pilot_protocol(candidate)
         archive.unlink()
     if "runtime" in releases:
         pin = releases["runtime"]
@@ -642,6 +675,9 @@ def restore(work, releases, baseline):
 
 
 def apply(work, releases, baseline, progress, expired):
+    if "runtime" not in releases and expired():
+        progress("staging")
+        return False
     if "runtime" in releases:
         prevent_runtime_start()
         run("systemctl", "stop", SERVER)
@@ -703,7 +739,8 @@ def execute(request):
     cutting_over = work / "cutover"
 
     def progress(phase):
-        if phase in {"applying", "verifying"} and "runtime" not in releases:
+        if (request.get("protocol") != PROTOCOL and phase in {"applying", "verifying"}
+                and "runtime" not in releases):
             # Older Pilots and Fleet treat these public phases as a placement drain.
             save(cutting_over, phase)
         else:
@@ -712,6 +749,24 @@ def execute(request):
     def interrupted_cutover():
         return cutting_over.exists() or (
             status.exists() and json.loads(status.read_text()) in {"applying", "verifying"})
+
+    def check_target():
+        if request.get("protocol") != PROTOCOL:
+            return True
+        try:
+            enrolled = json.loads(HOST_CONFIG.read_text())["enrollment"]
+            if all(enrolled[key] == request[key] for key in ("account_id", "host_id")):
+                return True
+            reason = "host_enrollment_changed"
+        except OP_ERRORS as error:
+            print(f"Host operation {operation} could not verify its local enrollment: {error}", file=sys.stderr)
+            reason = "host_enrollment_unavailable"
+        # A replaced enrollment owns its own admission and service state.
+        changed_host = ("recovery_required" if marker.exists() or interrupted_cutover()
+                        or previous == "rolling_back" else "failed")
+        save(status.with_suffix(".result.json"), {"phase": changed_host, "reason": reason}, 0o644)
+        progress(changed_host)
+        return False
 
     def expired():
         deadline = request.get("deadline_ms")
@@ -727,6 +782,8 @@ def execute(request):
         publish()
 
     def publish():
+        if not check_target():
+            return
         result = json.loads(final.read_text())
         if result["phase"] == "rolling_back":
             recover(result["reason"])
@@ -809,6 +866,8 @@ def execute(request):
 
     def begin_rollback(reason):
         save(final, {"phase": "rolling_back", "reason": reason})
+        if request.get("protocol") == PROTOCOL:
+            progress("rolling_back")
         recover(reason)
 
     def recovery_required(error):
@@ -824,6 +883,8 @@ def execute(request):
         progress("recovery_required")
 
     try:
+        if not check_target():
+            return
         if final.exists():
             publish()
             return
@@ -831,7 +892,11 @@ def execute(request):
             finish("succeeded", "verified_by_previous_executor")
             return
         if interrupted_cutover():
-            recover("interrupted_cutover")
+            begin_rollback("interrupted_cutover")
+            return
+        if (request.get("protocol") == PROTOCOL and previous == "queued"
+                and "not_before_ms" in request and cancellation_requested(operation)):
+            finish("cancelled", "cancelled_before_start")
             return
         if expired():
             cancel()
@@ -842,17 +907,23 @@ def execute(request):
         if not prepared.exists():
             if previous != "draining":
                 progress("staging")
+            if (request.get("protocol") == PROTOCOL and previous == "queued"
+                    and "not_before_ms" in request and cancellation_requested(operation)):
+                finish("cancelled", "cancelled_before_start")
+                return
             stage(work, releases)
             preflight_space(work, releases)
             enrollment = enrollment_state()
             versions = {component: version(BIN / binary, binary)
                         for component, binary in (("runtime", "paperplanes"), ("pilot", "pilot"))}
             reconciled = probe_pilot(enrollment["identity"], reconciled=True)
-            if not reconciled and "pilot" not in releases:
+            if not reconciled and (request.get("protocol") == PROTOCOL or "pilot" not in releases):
                 raise RuntimeError("Pilot does not report a reconciled hosted session")
             save(prepared, {"enrollment": enrollment, "versions": versions, "reconciled": reconciled})
         if expired():
             cancel()
+            return
+        if not check_target():
             return
         if "runtime" in releases:
             progress("draining")
@@ -866,11 +937,17 @@ def execute(request):
             if expired():
                 cancel()
                 return
-            if any(blockers().values()):
+            counts = blockers()
+            if request.get("protocol") == PROTOCOL:
+                save(status.with_suffix(".result.json"),
+                     {"phase": "draining", "blockers": counts, "admission": "drained"}, 0o644)
+            if any(counts.values()):
                 return
         backup(work, releases)
         if expired():
             cancel()
+            return
+        if not check_target():
             return
         progress("applying")
         if apply(work, releases, json.loads(prepared.read_text()), progress, expired):
@@ -882,7 +959,7 @@ def execute(request):
         if final.exists():
             return  # The next timer tick retries publication.
         if interrupted_cutover():
-            recover(str(error))
+            begin_rollback(str(error))
         else:
             finish("failed", str(error))
 
@@ -890,19 +967,23 @@ def execute(request):
 def enable():
     if not local_pins():
         raise ValueError("Configure an approved release pin before enabling host operations")
+    check_pilot_protocol(BIN / "pilot")
     pilot = pwd.getpwnam("pilot")
     if STATE.is_symlink():
         raise ValueError("Operation state must be a real directory")
     STATE.mkdir(mode=0o755, exist_ok=True)
+    if STATE.stat().st_uid != 0:
+        raise ValueError("Operation state must be owned by root")
     STATE.chmod(0o755)
     for name, mode in (("inbox", 0o700), ("status", 0o755), ("work", 0o700)):
         directory = STATE / name
         directory.mkdir(mode=mode, exist_ok=True)
-        if directory.is_symlink():
-            raise ValueError("Operation directories must be real directories")
+        if directory.is_symlink() or (name != "inbox" and directory.stat().st_uid != 0):
+            raise ValueError("Operation status and work must be real root-owned directories")
         directory.chmod(mode)
         if name == "inbox":
             os.chown(directory, pilot.pw_uid, pilot.pw_gid)
+    atomic(STATE / "protocol", lambda path: path.write_text(f"{PROTOCOL}\n"), 0o644)
     run("systemctl", "enable", "--now", "paperplanes-host-ops.timer")
     run("systemctl", "restart", PILOT)
 
@@ -912,10 +993,17 @@ def poll_inbox():
     request = json.loads(active.read_text()) if active.exists() else read_request()
     if request is None:
         return
+    status = STATE / "status" / f"{request['id']}.json"
     if not active.exists():
+        if request.get("protocol") != PROTOCOL:
+            if not status.exists():
+                save(status.with_suffix(".result.json"),
+                     {"phase": "failed", "reason": "owner_approval_protocol_required",
+                      "admission": "unchanged"}, 0o644)
+                save(status, "failed", 0o644)
+            return
         save(active, request)
     execute(request)
-    status = STATE / "status" / f"{request['id']}.json"
     if status.exists() and json.loads(status.read_text()) in TERMINAL - {"recovery_required"}:
         active.unlink()
         sync_directory(STATE)
