@@ -180,8 +180,12 @@ resource "aws_lb_target_group" "host" {
   protocol = "HTTP"
   tags     = local.tags
 
+  # The load balancer returns 503 after a host restart until a check passes.
   health_check {
-    path = "/healthz"
+    path              = "/healthz"
+    interval          = 5
+    timeout           = 2
+    healthy_threshold = 2
   }
 }
 
