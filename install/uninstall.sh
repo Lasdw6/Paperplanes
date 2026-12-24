@@ -117,12 +117,12 @@ rm -rf --one-file-system -- "$data" "$config" "$bootstrap" /etc/pilot /var/lib/p
     /usr/local/lib/paperplanes /run/paperplanes-host
 rm -f -- /usr/local/bin/{pilot,paperplanes,firecracker,jailer} \
     /usr/local/sbin/{paperplanes-enroll,paperplanes-bootstrap,paperplanes-spot,paperplanes-host-ops} \
-    /usr/local/sbin/{upgrade_compat.py,upgrade_node.py} \
+    /usr/local/sbin/{upgrade_compat.py,upgrade_node.py,release_statement.py} \
     /usr/local/sbin/paperplanes-state-mount \
     /etc/systemd/system/paperplanes-state-fsck@.service \
     /etc/systemd/system/var-lib-paperplanes-server.mount.d/paperplanes-state-fsck.conf \
     /etc/paperplanes-bootstrap.json /etc/tmpfiles.d/paperplanes.conf \
-    /etc/sysctl.d/90-paperplanes-forwarding.conf /run/paperplanes-spot-reported /run/paperplanes-spot-draining
+    /etc/sysctl.d/90-paperplanes-forwarding.conf /run/paperplanes-spot-reported /run/paperplanes-spot-draining /run/paperplanes-spot-draining.lock
 systemctl daemon-reload
 for user in pilot paperplanes paperplanes-build; do
     if id "$user" >/dev/null 2>&1; then userdel "$user"; fi

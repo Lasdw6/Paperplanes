@@ -28,6 +28,9 @@ marker=/run/paperplanes-spot-draining
 if [[ "$endpoint" != http://169.254.169.254 ]]; then
     marker=${PP_SPOT_DRAIN_FILE:-$marker}
 fi
+# Serialize the hosted drain with the upgrade executor's reopen.
+exec 9>"$marker.lock"
+flock -x 9
 install -m 0600 "$notice" "$marker"
 status=locally-draining
 # Repeat idempotently until the local runtime acknowledges the cordon. Its
@@ -45,6 +48,7 @@ if [[ -r /etc/paperplanes/hosted.json && -r /var/lib/paperplanes-bootstrap/lifec
         status=cordoned
     fi
 fi
+flock -u 9
 message="$(jq -c --arg id "$instance" --arg status "$status" \
     '{event:"spot-interruption", instance_id:$id, cordon:$status, interruption:.}' "$notice")"
 reported=/run/paperplanes-spot-reported

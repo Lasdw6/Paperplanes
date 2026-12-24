@@ -871,7 +871,9 @@ The file is a map from component to tag to digest:
 }
 ~~~
 
-Run `sudo paperplanes-host-ops --enable`. The timer checks the local inbox and
+Run `sudo paperplanes-host-ops --enable`. New guided AWS setups enable the
+executor as part of setup and can accept [signed release statements](host-release-signing.md).
+The timer checks the local inbox and
 Pilot reconnects with the operations capability. In **Fleet**, select the hosts,
 enter the same release tags and digests, and approve the rollout. The console
 waits for each host to finish before sending the command to the next. If a host
@@ -886,11 +888,12 @@ Route hosted admissions through the console and suspend any direct
 local admissions while upgrading. Pilot restarts leave the runtime and its
 sandboxes running.
 
-Fleet host operations drain hosted admissions first and wait for active
-and retained sandboxes to clear, and restart the runtime only after the
-database is idle. Drain times out after 24 hours. If the runtime or Pilot
-health check fails, the host restores the previous binaries and runtime
-database before reopening admissions.
+Fleet host operations pause new admissions and wait for active sandboxes
+to finish and retained records to clear. If blockers remain at the deadline,
+the upgrade fails. Protocol 2 defaults to a two-hour window from the scheduled
+start or acceptance. Runtime cutover causes a short service interruption.
+If verification fails, the host attempts rollback before reopening admission.
+Recovery can require a customer operator.
 
 If Fleet reports **Needs operator recovery**, keep the host drained. The
 operation journal and any backups are under `/var/lib/paperplanes-host-ops`.

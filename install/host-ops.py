@@ -23,11 +23,15 @@ import urllib.request
 from contextlib import closing
 from pathlib import Path
 
+from release_statement import MAX_KEYS_FILE, ReleaseError, unpack, validate_keys, verify
 from upgrade_compat import ReleaseCompat, firecracker_version, installed_guest_protocol
 from upgrade_node import node_call
 
 STATE = Path("/var/lib/paperplanes-host-ops")
 POLICY = Path("/etc/paperplanes-host-ops/releases.json")
+RELEASE_KEYS = POLICY.with_name("release-keys.json")
+SPOT = Path("/run/paperplanes-spot-draining")
+SPOT_LOCK = SPOT.with_suffix(".lock")
 RUNTIME = Path("/var/lib/paperplanes")
 CONFIG = Path("/etc/paperplanes")
 BIN = Path("/usr/local/bin")
@@ -109,7 +113,11 @@ def save(path, value, mode=0o600):
 
 def read_inbox(name):
     try:
-        fd = os.open(STATE / "inbox" / name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        inbox = os.open(STATE / "inbox", os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=inbox)
+        finally:
+            os.close(inbox)
     except FileNotFoundError:
         return None
     with os.fdopen(fd, "rb") as source:
@@ -137,7 +145,7 @@ def validate_request(request):
             if not isinstance(request.get(name), str) or not IDENTIFIER.fullmatch(request[name]):
                 raise ValueError(f"Invalid operation {name}")
     if (not isinstance(request, dict) or not required <= request.keys()
-            or request.keys() - required - {"not_before_ms", "deadline_ms"}
+            or request.keys() - required - {"not_before_ms", "deadline_ms", "release_statements"}
             or request["kind"] != "upgrade" or not isinstance(request["id"], str)
             or not OP_ID.fullmatch(request["id"])):
         raise ValueError("Invalid host operation")
@@ -147,6 +155,13 @@ def validate_request(request):
     if request.get("not_before_ms", 0) >= request.get("deadline_ms", 2**53):
         raise ValueError("The deadline must follow not-before")
     validate_releases(request["releases"])
+    if "release_statements" in request:
+        proofs = request["release_statements"]
+        if (request.get("protocol") != PROTOCOL or not isinstance(proofs, dict) or not proofs
+                or proofs.keys() - request["releases"].keys()):
+            raise ValueError("Invalid release statement selection")
+        for proof in proofs.values():
+            unpack(proof)
     return request
 
 
@@ -158,11 +173,30 @@ def cancellation_requested(operation):
         return False
 
 
+def protected_directory(path):
+    info = path.stat(follow_symlinks=False)
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
+        raise ValueError("Host operations requires a root-owned directory")
+
+
+def root_json(path, limit):
+    protected_directory(path.parent)
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as source:
+        info = os.fstat(source.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
+            raise ValueError("Host operations policy must be a root-owned regular file")
+        data = source.read(limit + 1)
+    if len(data) > limit:
+        raise ValueError("Host operations policy is too large")
+    return json.loads(data)
+
+
 def local_pins():
-    info = POLICY.stat(follow_symlinks=False)
-    if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
-        raise ValueError("Release pins must be owned by root")
-    pins = json.loads(POLICY.read_text())
+    try:
+        pins = root_json(POLICY, 65536)
+    except FileNotFoundError:
+        return {}
     if (not isinstance(pins, dict) or pins.keys() - {"pilot", "runtime"}
             or not all(isinstance(values, dict) for values in pins.values())):
         raise ValueError("Invalid local release pins")
@@ -179,12 +213,24 @@ def validate_releases(releases):
             raise ValueError(f"Invalid {component} release pin")
 
 
-def check_pins(releases):
+def check_pins(releases, proofs=None):
     validate_releases(releases)
     policies = local_pins()
+    signed = set()
     for component, pin in releases.items():
-        if policies.get(component, {}).get(pin["tag"]) != pin["sha256"]:
+        if policies.get(component, {}).get(pin["tag"]) == pin["sha256"]:
+            continue
+        if not proofs or component not in proofs:
             raise ValueError(f"The {component} release is missing an approved local pin")
+        try:
+            keys = validate_keys(root_json(RELEASE_KEYS, MAX_KEYS_FILE))
+        except ReleaseError:
+            raise
+        except (OSError, ValueError, TypeError) as error:
+            raise ReleaseError("release_trust_unavailable") from error
+        verify(component, pin, proofs[component], keys)
+        signed.add(component)
+    return signed
 
 
 def check_sha(path, expected):
@@ -275,7 +321,42 @@ def check_pilot_protocol(binary):
         raise RuntimeError("Pilot does not support owner-approved host operations protocol 2")
 
 
-def stage(work, releases):
+def check_guest_protocol(work):
+    expected = (work / "guest-protocol").read_text().strip()
+    installed = installed_guest_protocol(ASSETS)
+    if not re.fullmatch(r"[1-9][0-9]*", expected) or installed != expected:
+        raise ValueError(f"Guest protocol mismatch: release {expected!r}, installed {installed!r}")
+    return expected
+
+
+RUNTIME_FILES = ("guest-protocol", "upgrade-compat.json", "paperplanes", "vmlinux", "rootfs.ext4.zst")
+
+
+def unpack_runtime(work, url, sha256):
+    archive = work / "runtime.tar.gz"
+    fetch(url + "/paperplanes-host-upgrade-linux-x86_64.tar.gz", archive)
+    check_sha(archive, sha256)
+    names = set(RUNTIME_FILES)
+    seen = set()
+    with tarfile.open(archive, "r|gz") as package:
+        for entry in package:
+            if (entry.name not in names | {"release-keys.json"} or entry.name in seen
+                    or not entry.isfile()):
+                raise ValueError("Unexpected file in runtime upgrade archive")
+            if entry.name == "release-keys.json" and entry.size > MAX_KEYS_FILE:
+                raise ValueError("Release key rotation file is too large")
+            require_space((work, entry.size))
+            with package.extractfile(entry) as source, (work / entry.name).open("wb") as target:
+                shutil.copyfileobj(source, target)
+            seen.add(entry.name)
+    archive.unlink()
+    if names - seen:
+        raise ValueError("Runtime upgrade archive is missing required files")
+    if "release-keys.json" in seen:
+        validate_keys(json.loads((work / "release-keys.json").read_bytes()))
+
+
+def stage(work, releases, signed=()):
     require_space((work, 0))
     if "pilot" in releases:
         pin = releases["pilot"]
@@ -295,24 +376,30 @@ def stage(work, releases):
         if version(candidate, "pilot") != pin["tag"].removeprefix("v"):
             raise ValueError("Pilot build version did not match the release tag")
         check_pilot_protocol(candidate)
+        if (STATE / "signed-releases").exists() and run(
+            candidate, "host-ops-signed-releases", capture_output=True, text=True, timeout=15
+        ).stdout.strip() != "1":
+            raise ValueError("Pilot does not support signed host releases")
         archive.unlink()
     if "runtime" in releases:
+        (work / "release-keys.json").unlink(missing_ok=True)
         pin = releases["runtime"]
         repo = f"https://github.com/Lasdw6/Paperplanes/releases/download/{pin['tag']}"
-        fetch(f"{repo}/SHA256SUMS", work / "SHA256SUMS")
-        check_sha(work / "SHA256SUMS", pin["sha256"])
-        lines = (work / "SHA256SUMS").read_text().splitlines()
-        for name in ("guest-protocol", "upgrade-compat.json", "paperplanes", "vmlinux", "rootfs.ext4.zst"):
-            matches = [line.split()[0] for line in lines if line.split()[1:] == [name]]
-            if len(matches) != 1 or not DIGEST.fullmatch(matches[0]):
-                raise ValueError(f"Missing release checksum for {name}")
-            fetch(f"{repo}/{name}", work / name)
-            check_sha(work / name, matches[0])
-            if name == "guest-protocol":
-                expected = (work / name).read_text().strip()
-                installed = installed_guest_protocol(ASSETS)
-                if not re.fullmatch(r"[1-9][0-9]*", expected) or installed != expected:
-                    raise ValueError(f"Guest protocol mismatch: release {expected!r}, installed {installed!r}")
+        if "runtime" in signed:
+            unpack_runtime(work, repo, pin["sha256"])
+        else:
+            fetch(f"{repo}/SHA256SUMS", work / "SHA256SUMS")
+            check_sha(work / "SHA256SUMS", pin["sha256"])
+            lines = (work / "SHA256SUMS").read_text().splitlines()
+            for name in RUNTIME_FILES:
+                matches = [line.split()[0] for line in lines if line.split()[1:] == [name]]
+                if len(matches) != 1 or not DIGEST.fullmatch(matches[0]):
+                    raise ValueError(f"Missing release checksum for {name}")
+                fetch(f"{repo}/{name}", work / name)
+                check_sha(work / name, matches[0])
+                if name == "guest-protocol":
+                    check_guest_protocol(work)
+        expected = check_guest_protocol(work)
         (work / "paperplanes").chmod(0o700)
         manifest = ReleaseCompat.load(work / "upgrade-compat.json")
         if manifest.guest_protocol != expected or manifest.firecracker_version != firecracker_version():
@@ -442,7 +529,7 @@ def teardown_fenced():
         """, (int(time.time() * 1000),)).fetchone()[0]
 
 
-def managed_files(releases):
+def managed_files(releases, work=None):
     files = {}
     if "pilot" in releases:
         files[BIN / "pilot"] = 0o755
@@ -450,6 +537,8 @@ def managed_files(releases):
         files.update({BIN / "paperplanes": 0o755, ASSETS / "linux-x86_64.vmlinux": 0o644,
                       ASSETS / "agent-rootfs.ext4": 0o644, RUNTIME / "release": 0o644,
                       ASSETS / "upgrade-compat.json": 0o644})
+        if work is not None and (work / "release-keys.json").is_file():
+            files[RELEASE_KEYS] = 0o600
     return files
 
 
@@ -469,7 +558,7 @@ def preflight_space(work, releases):
 
 def backup(work, releases):
     preflight_space(work, releases)
-    for path in managed_files(releases):
+    for path in managed_files(releases, work):
         if path.is_symlink():
             atomic(work / f"old-{path.name}", lambda temp: temp.symlink_to(path.readlink()), 0)
         elif path.exists():
@@ -699,7 +788,7 @@ def restore(work, releases, baseline):
         restore_files["runtime"] = releases["runtime"]
     if "pilot" in releases and (work / "pilot-ready").exists():
         restore_files["pilot"] = releases["pilot"]
-    for path, mode in managed_files(restore_files).items():
+    for path, mode in managed_files(restore_files, work).items():
         previous = work / f"old-{path.name}"
         if previous.is_symlink():
             atomic(path, lambda temp: temp.symlink_to(previous.readlink()), mode)
@@ -743,6 +832,8 @@ def apply(work, releases, baseline, progress, expired):
         atomic(ASSETS / "agent-rootfs.ext4", lambda temp: temp.symlink_to(rootfs), 0)
         install(ASSETS / "upgrade-compat.json", work / "upgrade-compat.json", 0o644)
         atomic(RUNTIME / "release", lambda temp: temp.write_text(releases["runtime"]["tag"] + "\n"), 0o644)
+        if (work / "release-keys.json").is_file():
+            install(RELEASE_KEYS, work / "release-keys.json", 0o600)
         start_runtime()
     if "pilot" in releases:
         save(work / "pilot-ready", True)
@@ -845,7 +936,7 @@ def execute(request, *, accepted_deadline=None):
                 if reopened.exists():
                     admission = json.loads(reopened.read_text())
                     needs_reopen = False
-                elif admission_after_other_drain(operation):
+                elif SPOT.exists() or admission_after_other_drain(operation):
                     admission = "drained"
                     needs_reopen = False
                 elif not already_draining():
@@ -856,7 +947,7 @@ def execute(request, *, accepted_deadline=None):
                 reopen_pending(error)
                 return
 
-        if (await_pilot and (not approved or not marker.exists() or needs_reopen)
+        if (await_pilot and (not approved or not marker.exists() or needs_reopen or SPOT.exists())
                 or approved and needs_reopen):
             baseline = json.loads(prepared.read_text())
             rollback = result["phase"] == "rolled_back"
@@ -894,14 +985,17 @@ def execute(request, *, accepted_deadline=None):
 
         try:
             if needs_reopen:
-                if not admission_after_other_drain(operation):
-                    cordon(operation, False)
-                if admission_after_other_drain(operation):
-                    admission = "drained"
-                elif already_draining():
-                    raise RuntimeError("The hosted drain did not reopen")
-                else:
-                    admission = "fenced" if teardown_fenced() else "open"
+                fd = os.open(SPOT_LOCK, os.O_CREAT | os.O_NOFOLLOW | os.O_RDWR, 0o600)
+                with os.fdopen(fd, "wb") as lock:
+                    fcntl.flock(lock, fcntl.LOCK_EX)
+                    if not SPOT.exists() and not admission_after_other_drain(operation):
+                        cordon(operation, False)
+                    if SPOT.exists() or admission_after_other_drain(operation):
+                        admission = "drained"
+                    elif already_draining():
+                        raise RuntimeError("The hosted drain did not reopen")
+                    else:
+                        admission = "fenced" if teardown_fenced() else "open"
             if approved and marker.exists() and not reopened.exists():
                 save(reopened, admission)
         except OP_ERRORS as error:
@@ -978,14 +1072,20 @@ def execute(request, *, accepted_deadline=None):
             return
         if waiting:
             return
-        check_pins(releases)
+        if SPOT.exists():
+            finish("failed", "spot_interruption")
+            return
+        signed = check_pins(releases, request.get("release_statements"))
         if not prepared.exists():
             if not approved and previous != "draining":
                 progress("staging")
             versions = installed_versions()
             if approved:
                 check_no_downgrades(releases, versions)
-            stage(work, releases)
+            if signed:
+                stage(work, releases, signed)
+            else:
+                stage(work, releases)
             preflight_space(work, releases)
             enrollment = enrollment_state()
             reconciled = probe_pilot(enrollment["identity"], reconciled=True)
@@ -1023,6 +1123,9 @@ def execute(request, *, accepted_deadline=None):
             return
         if approved:
             check_no_downgrades(releases, installed_versions())
+        if SPOT.exists():
+            finish("failed", "spot_interruption")
+            return
         progress("applying")
         if apply(work, releases, json.loads(prepared.read_text()), progress, expired):
             finish("succeeded", "verified", await_pilot=True)
@@ -1038,28 +1141,92 @@ def execute(request, *, accepted_deadline=None):
             finish("failed", str(error))
 
 
-def enable():
+def prepare_guided_setup(document):
+    if not isinstance(document, dict) or document.keys() != {"passkeys", "release_keys", "releases"}:
+        raise ValueError("Invalid guided host operations configuration")
+    releases = document["releases"]
+    validate_releases(releases)
+    if set(releases) != {"pilot", "runtime"} or installed_versions() != {
+        component: pin["tag"][1:] for component, pin in releases.items()
+    }:
+        raise ValueError("Host operations pins must match both installed releases")
+    validate_keys(document["release_keys"])
+    try:
+        already_enabled = (STATE / "signed-releases").stat(follow_symlinks=False)
+    except FileNotFoundError:
+        already_enabled = None
+    if already_enabled is not None:
+        protected_directory(STATE)
+        if (not stat.S_ISREG(already_enabled.st_mode) or already_enabled.st_uid != 0
+                or already_enabled.st_mode & 0o022):
+            raise ValueError("Invalid signed releases activation marker")
+    if run(BIN / "pilot", "host-ops-signed-releases", capture_output=True, text=True).stdout.strip() != "1":
+        raise ValueError("Pilot does not support signed host releases")
+    POLICY.parent.mkdir(mode=0o750, exist_ok=True)
+    protected_directory(POLICY.parent)
+    pilot = pwd.getpwnam("pilot")
+    os.chown(POLICY.parent, 0, pilot.pw_gid)
+    POLICY.parent.chmod(0o750)
+    trust = POLICY.with_name("approval-passkeys.json")
+    for path in (trust, RELEASE_KEYS, POLICY):
+        if path.exists() or path.is_symlink():
+            root_json(path, 65536)
+
+    def write_passkeys(temp):
+        temp.write_text(json.dumps(document["passkeys"]))
+        os.chown(temp, 0, pilot.pw_gid)
+
+    pins = {component: {pin["tag"]: pin["sha256"]} for component, pin in releases.items()}
+    if already_enabled is not None:
+        if root_json(trust, 8192) != document["passkeys"] or local_pins() != pins:
+            raise ValueError("Guided host operations pins changed after setup")
+        validate_keys(root_json(RELEASE_KEYS, MAX_KEYS_FILE))
+    else:
+        atomic(trust, write_passkeys, 0o640)
+        save(RELEASE_KEYS, document["release_keys"])
+        save(POLICY, pins)
+    run("runuser", "-u", "pilot", "--", BIN / "pilot", "check-fleet-trust", "--trust", trust)
+
+
+def enable(*, guided=False):
     if not local_pins():
         raise ValueError("Configure an approved release pin before enabling host operations")
     check_pilot_protocol(BIN / "pilot")
     pilot = pwd.getpwnam("pilot")
-    if STATE.is_symlink():
-        raise ValueError("Operation state must be a real directory")
     STATE.mkdir(mode=0o755, exist_ok=True)
-    if STATE.stat().st_uid != 0:
-        raise ValueError("Operation state must be owned by root")
+    protected_directory(STATE)
     STATE.chmod(0o755)
     for name, mode in (("inbox", 0o700), ("status", 0o755), ("work", 0o700)):
         directory = STATE / name
         directory.mkdir(mode=mode, exist_ok=True)
-        if directory.is_symlink() or (name != "inbox" and directory.stat().st_uid != 0):
-            raise ValueError("Operation status and work must be real root-owned directories")
+        info = directory.stat(follow_symlinks=False)
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid not in (0, pilot.pw_uid if name == "inbox" else 0):
+            raise ValueError("Invalid host operation directory ownership")
         directory.chmod(mode)
         if name == "inbox":
             os.chown(directory, pilot.pw_uid, pilot.pw_gid)
-    atomic(STATE / "protocol", lambda path: path.write_text(f"{PROTOCOL}\n"), 0o644)
-    run("systemctl", "enable", "--now", "paperplanes-host-ops.timer")
-    run("systemctl", "restart", PILOT)
+    marker = STATE / "signed-releases"
+    if not guided:
+        atomic(STATE / "protocol", lambda path: path.write_text(f"{PROTOCOL}\n"), 0o644)
+        run("systemctl", "enable", "--now", "paperplanes-host-ops.timer")
+        run("systemctl", "restart", PILOT)
+        return
+    try:
+        run("systemctl", "enable", "--now", "paperplanes-host-ops.timer")
+        run("systemctl", "is-active", "--quiet", "paperplanes-host-ops.timer")
+        atomic(STATE / "protocol", lambda path: path.write_text(f"{PROTOCOL}\n"), 0o644)
+        atomic(marker, lambda path: path.write_text("1\n"), 0o644)
+        run("systemctl", "restart", PILOT)
+        run("systemctl", "is-active", "--quiet", PILOT)
+    except OP_ERRORS:
+        marker.unlink(missing_ok=True)
+        (STATE / "protocol").unlink(missing_ok=True)
+        sync_directory(STATE)
+        try:
+            run("systemctl", "disable", "--now", "paperplanes-host-ops.timer")
+        except OP_ERRORS as error:
+            print(f"Could not disable the host operations timer: {error}", file=sys.stderr)
+        raise
 
 
 def poll_inbox():
@@ -1097,12 +1264,21 @@ def poll_inbox():
 
 
 if __name__ == "__main__":
-    if os.geteuid() != 0 or sys.argv[1:] not in ([], ["--enable"]):
-        sys.exit("Usage: sudo paperplanes-host-ops [--enable]")
-    if sys.argv[1:]:
-        enable()
+    args = sys.argv[1:]
+    if os.geteuid() != 0 or args not in ([], ["--enable"], ["--enable", "--guided"]):
+        sys.exit("Usage: sudo paperplanes-host-ops [--enable [--guided]]")
+    if args:
+        guided = "--guided" in args
+        if guided:
+            data = sys.stdin.buffer.read(16385)
+            if len(data) > 16384:
+                sys.exit("Guided host operations configuration is too large")
+            prepare_guided_setup(json.loads(data))
+        enable(guided=guided)
     elif STATE.is_dir():
-        with (STATE / "executor.lock").open("a") as lock:
+        protected_directory(STATE)
+        fd = os.open(STATE / "executor.lock", os.O_CREAT | os.O_NOFOLLOW | os.O_WRONLY, 0o600)
+        with os.fdopen(fd, "wb") as lock:
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:

@@ -117,7 +117,8 @@ class CutoverTest(unittest.TestCase):
         self.host_config.write_text(json.dumps({"enrollment": {"account_id": "a", "host_id": "h"}}))
         self.enterContext(patch.multiple(
             ops, STATE=self.state, HOST_CONFIG=self.host_config, DATABASE=db_path, RUNTIME=directory, BIN=directory, ASSETS=directory,
-            SYSTEMD=directory, check_pins=Mock(), stage=self.stage,
+            SYSTEMD=directory, SPOT=directory / "spot", SPOT_LOCK=directory / "spot.lock",
+            check_pins=Mock(return_value=set()), stage=self.stage,
             enrollment_state=Mock(return_value={"identity": {}}), version=Mock(return_value="1.0.0"),
             node_call=Mock(return_value=EMPTY_NODE), probe_pilot=Mock(return_value=True),
             run=self.systemctl, wait_healthy=self.healthy, test_migration=self.migration, cordon=self.cordon,
@@ -366,6 +367,25 @@ class CutoverTest(unittest.TestCase):
         self.assertFalse(ops.already_draining())
         self.assertTrue(ops.teardown_fenced())
         self.assertEqual(json.loads(self.result.read_text())["admission"], "fenced")
+
+    def test_spot_notice_keeps_admission_drained_and_prevents_cutover(self):
+        self.request.update(protocol=2, account_id="a", host_id="h")
+        with ops.open_db(ops.DATABASE, "rw") as db, db:
+            self.insert_sandbox(db, "running")
+        self.execute()
+        self.assertEqual(self.phase(), "draining")
+        self.assertTrue(ops.already_draining())
+
+        ops.SPOT.touch()
+        self.set_drain("aws-spot", True)
+        self.cordon.reset_mock()
+        self.execute()
+        self.assertEqual(self.phase(), "failed")
+        self.assertEqual(json.loads(self.result.read_text())["reason"], "spot_interruption")
+        self.assertEqual(json.loads(self.result.read_text())["admission"], "drained")
+        self.cordon.assert_not_called()
+        self.systemctl.assert_not_called()
+        self.assertTrue(ops.already_draining())
 
     def test_reopen_lost_reply_then_independent_drain_is_terminal(self):
         def lost_reply(operation, draining):
