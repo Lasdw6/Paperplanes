@@ -379,11 +379,18 @@ impl Runtime {
                         "hosted attempt is no longer pending",
                     ));
             }
-            _ => {
+            started => {
+                let reason = if Instant::now() >= deadline {
+                    "deadline_exceeded"
+                } else {
+                    "readiness_failed"
+                };
+                let error = started.err().map(|error| error.to_string());
+                tracing::warn!(sandbox = %id, reason, error, "hosted sandbox did not become ready");
                 self.backend.delete(id)?;
                 return self
                     .store()?
-                    .fail_hosted(id, "readiness_failed", from_ms(now_ms()?)?)?
+                    .fail_hosted(id, reason, from_ms(now_ms()?)?)?
                     .ok_or(RuntimeError::Conflict(
                         "hosted attempt is no longer pending",
                     ));

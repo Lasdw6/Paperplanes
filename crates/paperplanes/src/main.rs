@@ -410,6 +410,15 @@ async fn main() -> Result<(), Box<dyn Error>> {
 }
 
 fn tracing_targets(config: &str) -> Targets {
+    // An empty string parses as an error-only filter. Installed services set no
+    // filter, so give them ordinary logs without the timing of every request.
+    if config.trim().is_empty() {
+        return Targets::new()
+            .with_default(tracing::Level::INFO)
+            .with_targets(
+                ["pp_create", "pp_exec", "pp_http"].map(|name| (name, tracing::Level::WARN)),
+            );
+    }
     let targets = config.parse::<Targets>().unwrap_or_default();
     if targets.default_level().is_some() {
         targets
@@ -515,6 +524,16 @@ fn load_profiles(dir: &Path) -> io::Result<Vec<Profile>> {
 mod tests {
     use super::*;
     use tracing::Level;
+
+    #[test]
+    fn installed_services_log_warnings_without_request_timing() {
+        let targets = tracing_targets("");
+        assert!(targets.would_enable("pp_server::runtime", &Level::WARN));
+        assert!(targets.would_enable("pp_startup", &Level::INFO));
+        assert!(!targets.would_enable("pp_server::runtime", &Level::DEBUG));
+        assert!(targets.would_enable("pp_exec", &Level::WARN));
+        assert!(!targets.would_enable("pp_exec", &Level::INFO));
+    }
 
     #[test]
     fn tracing_targets_enable_requested_timing_events() {

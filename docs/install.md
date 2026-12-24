@@ -742,6 +742,10 @@ Set `PP_API_RECONCILIATION_FAILURE_THRESHOLD` on `paperplanes-server` or
 service drop-in to adjust the corresponding threshold. Each takes a positive
 integer and is read at service start.
 
+Both services log at `info` by default and leave out the timing of each
+request. A hosted sandbox that fails to start logs a warning with the cause.
+Set `RUST_LOG=info` in a service drop-in to add create and exec timings.
+
 When reconciliation degrades, check
 `journalctl -u paperplanes-server -u paperplanes-node` for inventory, cleanup,
 or storage errors. A failed cleanup can keep sandbox capacity reserved until
