@@ -83,3 +83,41 @@ retention until cleanup. Existing hosted sandboxes keep their original
 generation and client binding. A server restart preserves direct access when the
 node and guest survive. A node restart stops its guests and carries forward the
 hosted disks and create outcomes.
+
+## Drained upgrades
+
+The optional host operations executor upgrades an enrolled runtime after it
+has drained. New creates pause. Running sandboxes can finish, and retained or
+protected records can still block the upgrade. The executor never deletes
+sandboxes or retained records. A Pilot-only upgrade restarts Pilot and leaves
+admission open.
+
+An operation can carry `not_before_ms` and `deadline_ms`, both Unix timestamps
+in milliseconds. The executor starts work on or after not-before and cancels
+if it has yet to begin replacing files at the deadline. With no deadline it
+allows 24 hours from the start of the runtime drain. After a cutover begins,
+verification or rollback runs to completion. A deadline cancellation reopens
+admission. Its result gives the active, retained, and untracked blocker counts
+when the runtime and node can report them.
+
+The operation uses locally approved release digests. The runtime bundle must
+include its compatibility manifest and support `paperplanes check-state`.
+The executor checks disk space for staging and rollback, makes and checks a
+SQLite backup with the runtime stopped, then runs the release's migration on
+a throwaway copy. Before reopening it checks the running versions, runtime
+health, enrolled identity, sandbox ceiling, and Pilot readiness.
+
+Pilot's local admin socket must report `hosted-reconciled` as the fifth line of
+its `status` reply after the Console has acknowledged reconciliation for the
+current session. Pilots that only report connectivity cannot verify a new
+cutover. The existing Pilot inbox protocol also needs support for the optional
+timing fields before Console can send them. Guided installs still require
+explicit enablement.
+
+The timer resumes unfinished work after a restart. If cutover fails or is
+interrupted before verification, the executor restores the previous files and
+database while preserving newer revocations. The operation's phase is in
+`/var/lib/paperplanes-host-ops/status/<id>.json` and outcome details are in
+`<id>.result.json` in the same directory. `reopen_pending` means the executor is
+retrying admission reopen. `recovery_required` means automatic recovery failed
+and the executor keeps its recovery files and admission fence for an operator.

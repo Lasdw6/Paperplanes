@@ -3,20 +3,28 @@
 
 import fcntl
 import hashlib
+import http.client
 import json
 import os
 import pwd
 import re
 import shutil
+import socket
 import sqlite3
 import stat
+import struct
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
+import tomllib
 import urllib.request
 from contextlib import closing
 from pathlib import Path
+
+from upgrade_compat import ReleaseCompat, firecracker_version, installed_guest_protocol
+from upgrade_node import node_call
 
 STATE = Path("/var/lib/paperplanes-host-ops")
 POLICY = Path("/etc/paperplanes-host-ops/releases.json")
@@ -31,11 +39,18 @@ SERVER = "paperplanes-server.service"
 NODE = "paperplanes-node.service"
 SOCKET = "paperplanes-node.socket"
 PILOT = "pilot.service"
+PILOT_CONFIG = Path("/etc/pilot/pilot.toml")
+PILOT_ENROLLMENT = Path("/etc/pilot/hosted-enrollment.json")
+PILOT_SOCKET = Path("/run/pilot/admin.sock")
+SYSTEMD = Path("/etc/systemd/system")
 TERMINAL = {"succeeded", "failed", "rolled_back", "recovery_required"}
 TAGS = re.compile(r"v[0-9][A-Za-z0-9.-]{0,78}")
 DIGEST = re.compile(r"[0-9a-f]{64}")
 OP_ID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 MAX_DRAIN_SECONDS = 24 * 60 * 60
+DISK_RESERVE = 64 * 1024 * 1024
+OP_ERRORS = (OSError, ValueError, TypeError, RuntimeError, KeyError, sqlite3.Error,
+             subprocess.SubprocessError, http.client.HTTPException, tarfile.TarError)
 
 
 def run(*args, **kwargs):
@@ -79,10 +94,17 @@ def read_request():
     if len(data) > 4096:
         raise ValueError("Operation is too large")
     request = json.loads(data)
-    if (not isinstance(request, dict) or request.keys() != {"kind", "id", "releases"}
+    required = {"kind", "id", "releases"}
+    if (not isinstance(request, dict) or not required <= request.keys()
+            or request.keys() - required - {"not_before_ms", "deadline_ms"}
             or request["kind"] != "upgrade" or not isinstance(request["id"], str)
             or not OP_ID.fullmatch(request["id"])):
         raise ValueError("Invalid host operation")
+    for field in ("not_before_ms", "deadline_ms"):
+        if field in request and (type(request[field]) is not int or not 0 < request[field] < 2**53):
+            raise ValueError(f"Invalid {field}")
+    if request.get("not_before_ms", 0) >= request.get("deadline_ms", 2**53):
+        raise ValueError("The deadline must follow not-before")
     return request
 
 
@@ -118,9 +140,30 @@ def check_sha(path, expected):
 
 
 def fetch(url, path):
+    available = shutil.disk_usage(path.parent).free - DISK_RESERVE
+    if available <= 0:
+        raise RuntimeError(f"Insufficient disk space for {path.name}")
     run("curl", "--disable", "--fail", "--silent", "--show-error", "--location",
         "--proto", "=https", "--proto-redir", "=https", "--retry", "2",
-        "--max-time", "300", "--output", path, url, timeout=360)
+        "--max-time", "300", "--max-filesize", str(available), "--output", path, url, timeout=360)
+
+
+def require_space(*allocations):
+    by_device = {}
+    for directory, size in allocations:
+        device = directory.stat().st_dev
+        _, needed = by_device.get(device, (directory, DISK_RESERVE))
+        by_device[device] = (directory, needed + size)
+    for directory, needed in by_device.values():
+        if shutil.disk_usage(directory).free < needed:
+            raise RuntimeError(f"Insufficient disk space on {directory} (need {needed} free bytes)")
+
+
+def version(binary, component):
+    fields = run(binary, "version", capture_output=True, text=True, timeout=15).stdout.split()
+    if len(fields) < 2 or fields[0] != component:
+        raise ValueError(f"Could not read the {component} version")
+    return fields[1]
 
 
 def sandbox_path():
@@ -142,6 +185,7 @@ def sandbox_path():
 
 
 def stage(work, releases):
+    require_space((work, 0))
     if "pilot" in releases:
         pin = releases["pilot"]
         repo = "https://github.com/Lasdw6/paperplanes-pilot/releases/download"
@@ -149,11 +193,15 @@ def stage(work, releases):
         fetch(f"{repo}/{pin['tag']}/pilot-linux-x86_64.tar.gz", archive)
         check_sha(archive, pin["sha256"])
         candidate = work / "pilot"
+        with tarfile.open(archive, "r:gz") as package:
+            member = package.getmember("pilot-linux-x86_64/pilot")
+            if not member.isfile():
+                raise ValueError("Pilot binary must be a regular file")
+            require_space((work, member.size))
         with candidate.open("wb") as out:
             run("tar", "-xOzf", archive, "pilot-linux-x86_64/pilot", stdout=out)
         candidate.chmod(0o700)
-        version = run(candidate, "version", capture_output=True, text=True).stdout.split()
-        if version[:2] != ["pilot", pin["tag"].removeprefix("v")]:
+        if version(candidate, "pilot") != pin["tag"].removeprefix("v"):
             raise ValueError("Pilot build version did not match the release tag")
         archive.unlink()
     if "runtime" in releases:
@@ -162,7 +210,7 @@ def stage(work, releases):
         fetch(f"{repo}/SHA256SUMS", work / "SHA256SUMS")
         check_sha(work / "SHA256SUMS", pin["sha256"])
         lines = (work / "SHA256SUMS").read_text().splitlines()
-        for name in ("guest-protocol", "paperplanes", "vmlinux", "rootfs.ext4.zst"):
+        for name in ("guest-protocol", "upgrade-compat.json", "paperplanes", "vmlinux", "rootfs.ext4.zst"):
             matches = [line.split()[0] for line in lines if line.split()[1:] == [name]]
             if len(matches) != 1 or not DIGEST.fullmatch(matches[0]):
                 raise ValueError(f"Missing release checksum for {name}")
@@ -170,12 +218,27 @@ def stage(work, releases):
             check_sha(work / name, matches[0])
             if name == "guest-protocol":
                 expected = (work / name).read_text().strip()
-                installed = (ASSETS / "agent-rootfs.pp-guest").read_text().strip()
+                installed = installed_guest_protocol(ASSETS)
                 if not re.fullmatch(r"[1-9][0-9]*", expected) or installed != expected:
                     raise ValueError(f"Guest protocol mismatch: release {expected!r}, installed {installed!r}")
         (work / "paperplanes").chmod(0o700)
-        run(work / "paperplanes", "version", stdout=subprocess.DEVNULL)
+        manifest = ReleaseCompat.load(work / "upgrade-compat.json")
+        if manifest.guest_protocol != expected or manifest.firecracker_version != firecracker_version():
+            raise ValueError("Release compatibility does not match the installed guest or Firecracker")
+        check_sha(work / "vmlinux", manifest.kernel_sha256)
+        compiled = json.loads(run(work / "paperplanes", "version", "--upgrade-compat",
+                                  capture_output=True, text=True, timeout=15).stdout)
+        if compiled != {"node_protocol": manifest.node_protocol, "state_schema": manifest.state_schema}:
+            raise ValueError("Release compatibility does not match the runtime binary")
+        if version(work / "paperplanes", "paperplanes") != pin["tag"].removeprefix("v"):
+            raise ValueError("Runtime build version did not match the release tag")
         base_images = sandbox_path() / "base-images"
+        listing = run("zstd", "-lv", work / "rootfs.ext4.zst",
+                      capture_output=True, text=True).stdout
+        size = re.search(r"^Decompressed Size:.*\((\d+) B\)", listing, re.MULTILINE)
+        if size is None:
+            raise ValueError("Cannot determine uncompressed root filesystem size")
+        require_space((base_images, int(size[1])))
         with tempfile.TemporaryDirectory(dir=base_images) as build:
             rootfs = Path(build) / "rootfs.ext4"
             run("zstd", "-qd", work / "rootfs.ext4.zst", "-o", rootfs, timeout=300)
@@ -227,23 +290,37 @@ def cordon(operation, draining):
         raise RuntimeError("Runtime did not confirm admission state")
 
 
-def idle():
-    with closing(sqlite3.connect(f"{DATABASE.as_uri()}?mode=ro", uri=True, timeout=5)) as db:
-        # Include unpublished reservations. Keep any protected row intact.
-        return db.execute("""
-            SELECT NOT EXISTS (
-                SELECT 1 FROM sandboxes WHERE deleted=0 AND
-                  (dead=0 OR EXISTS (SELECT 1 FROM json_each(sandboxes.labels) WHERE key='ppr.ignore'))
-                UNION ALL
-                SELECT 1 FROM hosted_sandboxes WHERE json_extract(summary, '$.state') <> 'deleted'
+def open_db(path, mode="ro"):
+    return closing(sqlite3.connect(f"{path.as_uri()}?mode={mode}", uri=True, timeout=5))
+
+
+def blockers(*, include_node=True):
+    with open_db(DATABASE) as db:
+        active, retained = db.execute("""
+            SELECT count(*) FILTER (WHERE active), count(*) FILTER (WHERE NOT active)
+            FROM (
+                SELECT dead = 0 OR COALESCE(json_extract(summary, '$.state') IN
+                    ('starting', 'running', 'paused', 'snapshotting', 'destroying', 'stopping'), 0)
+                    AS active
+                FROM sandboxes s LEFT JOIN hosted_sandboxes h
+                    ON h.runtime_account_id = s.account_id AND h.sandbox_id = s.id
+                WHERE (s.deleted = 0 AND (s.dead = 0 OR json_type(s.labels, '$."ppr.ignore"') IS NOT NULL))
+                   OR (h.summary IS NOT NULL AND json_extract(h.summary, '$.state') IS NOT 'deleted')
             )
-        """).fetchone()[0]
+        """).fetchone()
+    if not include_node:
+        return {"active": active, "retained": retained, "untracked": None}
+    inventory = node_call("inventory", CONFIG / "node.token")
+    return {"active": max(active, len(inventory["machines"])),
+            "retained": retained, "untracked": len(inventory["untracked_jails"])}
 
 
 def already_draining():
-    with closing(sqlite3.connect(f"{DATABASE.as_uri()}?mode=ro", uri=True, timeout=5)) as db:
+    with open_db(DATABASE) as db:
         row = db.execute("SELECT draining FROM hosted_enrollment").fetchone()
-        return row is None or bool(row[0])
+        if row is None:
+            raise RuntimeError("Runtime has no hosted enrollment")
+        return bool(row[0])
 
 
 def managed_files(releases):
@@ -252,28 +329,53 @@ def managed_files(releases):
         files[BIN / "pilot"] = 0o755
     if "runtime" in releases:
         files.update({BIN / "paperplanes": 0o755, ASSETS / "linux-x86_64.vmlinux": 0o644,
-                      ASSETS / "agent-rootfs.ext4": 0, RUNTIME / "release": 0o644})
+                      ASSETS / "agent-rootfs.ext4": 0o644, RUNTIME / "release": 0o644,
+                      ASSETS / "upgrade-compat.json": 0o644})
     return files
 
 
+def preflight_space(work, releases):
+    files = managed_files(releases)
+    allocations = [(work, sum(file_size(path) for path in files))]
+    for path in files:
+        new = {"linux-x86_64.vmlinux": "vmlinux", "agent-rootfs.ext4": "rootfs.json"}.get(path.name, path.name)
+        allocations.append((path.parent, max(file_size(path), file_size(work / new))))
+    if "runtime" in releases:
+        size = file_size(DATABASE) + file_size(DATABASE.with_name(DATABASE.name + "-wal"))
+        # Quiesced backup, migration copy and WAL, and the merged rollback image.
+        allocations.extend(((work, 4 * size), (DATABASE.parent, 2 * size)))
+    require_space(*allocations)
+
+
 def backup(work, releases):
+    preflight_space(work, releases)
     for path in managed_files(releases):
         if path.is_symlink():
-            (work / f"old-{path.name}").symlink_to(path.readlink())
+            atomic(work / f"old-{path.name}", lambda temp: temp.symlink_to(path.readlink()), 0)
         elif path.exists():
             install(work / f"old-{path.name}", path, 0o600)
 
 
-def stop_runtime():
-    run("systemctl", "stop", SERVER)
-    if not idle():
-        run("systemctl", "start", SERVER)
-        return False
-    run("systemctl", "stop", SOCKET, NODE)
-    return True
+def file_size(path):
+    return path.stat().st_size if path.is_file() and not path.is_symlink() else 0
+
+
+def prevent_runtime_start():
+    # The drop-in survives a reboot halfway through replacing files or SQLite.
+    marker = STATE / "runtime-offline"
+    for unit in (SERVER, SOCKET, NODE):
+        folder = SYSTEMD / f"{unit}.d"
+        folder.mkdir(exist_ok=True)
+        sync_directory(folder.parent)
+        atomic(folder / "host-ops.conf",
+               lambda temp: temp.write_text(f"[Unit]\nConditionPathExists=!{marker}\n"), 0o644)
+    run("systemctl", "daemon-reload")
+    save(marker, True)
 
 
 def start_runtime():
+    (STATE / "runtime-offline").unlink(missing_ok=True)
+    sync_directory(STATE)
     run("systemctl", "start", SOCKET, NODE, SERVER, timeout=400)
 
 
@@ -281,36 +383,153 @@ def install(path, source, mode):
     atomic(path, lambda temp: shutil.copyfile(source, temp), mode)
 
 
-def probe_pilot():
-    result = run(BIN / "pilot", "status", capture_output=True, text=True, timeout=15)
-    return "Console connected" in result.stdout.splitlines()
+def service_process(service):
+    pid = int(run("systemctl", "show", "--property=MainPID", "--value", service,
+                  capture_output=True, text=True, timeout=5).stdout)
+    if pid <= 0:
+        raise RuntimeError(f"{service} is not running")
+    return Path("/proc") / str(pid)
 
 
-def wait_healthy(releases):
-    for _ in range(30):
+def probe_pilot(identity, reconciled):
+    process = service_process(PILOT)
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+        sock.settimeout(5)
+        sock.connect(str(PILOT_SOCKET))
+        peer = sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
+        if struct.unpack("3i", peer)[0] != int(process.name):
+            raise RuntimeError("Unexpected Pilot status socket peer")
+        sock.sendall(b"status\n")
+        sock.shutdown(socket.SHUT_WR)
+        with sock.makefile("rb") as response:
+            lines = response.read(1024).decode().splitlines()
+    return (lines[:3] == [identity["account_id"], identity["pilot_id"], "true"]
+            and (not reconciled or lines[4:5] == ["hosted-reconciled"]))
+
+
+def enrollment_state():
+    config = json.loads(HOST_CONFIG.read_text())["enrollment"]
+    pilot = json.loads(PILOT_ENROLLMENT.read_text())
+    with PILOT_CONFIG.open("rb") as source:
+        identity = tomllib.load(source)["identity"]
+    pinned = [config[key] for key in ("account_id", "host_id", "data_origin")]
+    with open_db(DATABASE) as db:
+        rows = db.execute("SELECT account_id, host_id, origin FROM hosted_enrollment").fetchall()
+    if (rows != [tuple(pinned)] or identity["account_id"] != pinned[0]
+            or [pilot[key] for key in ("account_id", "host_id", "data_origin")] != pinned):
+        raise RuntimeError("Hosted enrollment does not agree across the runtime and Pilot")
+    args = (service_process(SERVER) / "cmdline").read_bytes().split(b"\0")
+    ceiling = int(args[args.index(b"--max-sandboxes") + 1])
+    return {"identity": identity, "host": pinned, "server_ceiling": ceiling,
+            "pilot_ceiling": pilot["max_sandboxes"], "retained_disk_limit": config["retained_disk_limit_mib"]}
+
+
+def wait_healthy(releases, baseline, *, rollback=False):
+    expected = dict(baseline["versions"])
+    if not rollback:
+        expected.update({component: pin["tag"].removeprefix("v") for component, pin in releases.items()})
+    for component, tag in expected.items():
+        binary = "paperplanes" if component == "runtime" else "pilot"
+        if version(BIN / binary, binary) != tag:
+            raise RuntimeError(f"Installed {component} version does not match {tag}")
+    deadline = time.monotonic() + 90
+    while time.monotonic() < deadline:
         try:
-            runtime_ok = "runtime" not in releases or local("/healthz").get("status") == "ok"
-            if runtime_ok and ("pilot" not in releases or probe_pilot()):
+            run("systemctl", "is-active", "--quiet", SOCKET, timeout=5)
+            for service, binary in ((SERVER, "paperplanes"), (NODE, "paperplanes"), (PILOT, "pilot")):
+                if not (service_process(service) / "exe").samefile(BIN / binary):
+                    raise RuntimeError(f"{service} is not running the installed binary")
+            health = local("/healthz")
+            recovery = health.get("recovery") or {}
+            if (health.get("status") == "ok" and recovery.get("degraded") is False
+                    and recovery.get("reconciliation", {}).get("status") == "ok"
+                    and local("/hosted/v1/capacity", port=8081, token=LIFECYCLE)
+                    and enrollment_state() == baseline["enrollment"]
+                    and probe_pilot(baseline["enrollment"]["identity"],
+                                    reconciled=not rollback or baseline["reconciled"])):
                 return
-        except (OSError, ValueError, subprocess.SubprocessError):
+        except OP_ERRORS:
             pass
         time.sleep(2)
-    raise RuntimeError("The updated services did not become healthy")
+    raise RuntimeError("Could not verify runtime health, enrollment, sandbox ceiling and Pilot readiness")
 
 
-def restore(work, releases):
-    restore_runtime = "runtime" in releases and (work / "db-ready").exists()
-    if restore_runtime:
+def check_database(db, schema=None):
+    if db.execute("PRAGMA integrity_check").fetchall() != [("ok",)]:
+        raise RuntimeError("SQLite integrity check failed")
+    if db.execute("PRAGMA foreign_key_check").fetchone() is not None:
+        raise RuntimeError("SQLite foreign key check failed")
+    if schema is not None and db.execute("PRAGMA user_version").fetchone()[0] != schema:
+        raise RuntimeError("SQLite migration did not reach the release schema")
+
+
+def backup_database(destination):
+    def copy(temp):
+        with open_db(DATABASE) as source, closing(sqlite3.connect(temp)) as backup:
+            source.backup(backup)
+            backup.execute("PRAGMA journal_mode=DELETE")
+            check_database(backup)
+            if backup.execute("SELECT draining FROM hosted_enrollment").fetchall() != [(1,)]:
+                raise RuntimeError("Database backup is missing the hosted drain")
+    atomic(destination, copy, 0o600)
+
+
+def test_migration(work, original):
+    with tempfile.TemporaryDirectory(dir=work) as folder:
+        copy = Path(folder) / DATABASE.name
+        shutil.copyfile(original, copy)
+        run(work / "paperplanes", "check-state", copy, timeout=120)
+        with open_db(copy) as db:
+            check_database(db, ReleaseCompat.load(work / "upgrade-compat.json").state_schema)
+            if db.execute("SELECT draining FROM hosted_enrollment").fetchall() != [(1,)]:
+                raise RuntimeError("SQLite migration did not preserve the hosted drain")
+
+
+def restore_database(original):
+    def prepare(temp):
+        shutil.copyfile(original, temp)
+        with open_db(temp, "rw") as restored:
+            restored.execute("PRAGMA foreign_keys=ON")
+            restored.execute("ATTACH DATABASE ? AS live", (f"{DATABASE.as_uri()}?mode=ro",))
+            with restored:
+                for table, columns in (
+                    ("hosted_revocations", "account_id, host_id, kind, subject_id"),
+                    ("hosted_revocation_receipts",
+                     "account_id, host_id, sequence, kind, subject_id, applied_at"),
+                ):
+                    restored.execute(f"""
+                        INSERT INTO main.{table} ({columns})
+                        SELECT {columns} FROM live.{table} WHERE true
+                        ON CONFLICT DO NOTHING
+                    """)
+                    if restored.execute(f"""
+                        SELECT {columns} FROM live.{table} EXCEPT SELECT {columns} FROM main.{table}
+                    """).fetchone() is not None:
+                        raise RuntimeError(f"Rollback could not preserve {table}")
+                check_database(restored)
+                if restored.execute("SELECT draining FROM hosted_enrollment").fetchall() != [(1,)]:
+                    raise RuntimeError("Rollback database is missing the hosted drain")
+            restored.execute("DETACH DATABASE live")
+        shutil.chown(temp, user="paperplanes", group="paperplanes")
+        # Preserve any committed WAL writes even if we crash before the rename.
+        with open_db(DATABASE, "rw") as live:
+            if live.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0]:
+                raise RuntimeError("The live SQLite database still has a writer")
+        for suffix in ("-wal", "-shm"):
+            DATABASE.with_name(DATABASE.name + suffix).unlink(missing_ok=True)
+        sync_directory(DATABASE.parent)
+    atomic(DATABASE, prepare, 0o600)
+
+
+def restore(work, releases, baseline):
+    restore_files = {}
+    if "runtime" in releases and (work / "db-ready").exists():
+        prevent_runtime_start()
         run("systemctl", "stop", SERVER, SOCKET, NODE)
-        for suffix in ("", "-wal", "-shm"):
-            path = DATABASE.with_name(DATABASE.name + suffix)
-            original = work / f"old-{path.name}"
-            if original.exists():
-                atomic(path, lambda temp: shutil.copy2(original, temp), 0o600)
-                shutil.chown(path, user="paperplanes", group="paperplanes")
-            else:
-                path.unlink(missing_ok=True)
-    restore_files = releases if restore_runtime else {k: v for k, v in releases.items() if k != "runtime"}
+        restore_database(work / "old-runtime.sqlite3")
+        restore_files["runtime"] = releases["runtime"]
+    if "pilot" in releases and (work / "pilot-ready").exists():
+        restore_files["pilot"] = releases["pilot"]
     for path, mode in managed_files(restore_files).items():
         previous = work / f"old-{path.name}"
         if previous.is_symlink():
@@ -319,35 +538,50 @@ def restore(work, releases):
             install(path, previous, mode)
         else:
             path.unlink(missing_ok=True)
+            sync_directory(path.parent)
     if "runtime" in releases:
         start_runtime()
-    if "pilot" in releases:
+    if "pilot" in restore_files:
         run("systemctl", "restart", PILOT)
-    wait_healthy(releases)
+    wait_healthy(releases, baseline, rollback=True)
 
 
-def apply(work, releases, progress):
+def apply(work, releases, baseline, progress, expired):
     if "runtime" in releases:
-        if not stop_runtime():
+        prevent_runtime_start()
+        run("systemctl", "stop", SERVER)
+        counts = blockers()
+        if any(counts.values()) or expired():
+            start_runtime()
             progress("draining")
             return False
-        for suffix in ("", "-wal", "-shm"):
-            path = DATABASE.with_name(DATABASE.name + suffix)
-            if path.exists():
-                    install(work / f"old-{path.name}", path, 0o600)
+        run("systemctl", "stop", SOCKET, NODE)
+        original = work / "old-runtime.sqlite3"
+        backup_database(original)
+        test_migration(work, original)
+        if expired():
+            start_runtime()
+            progress("draining")
+            return False
         save(work / "db-ready", True)
         install(BIN / "paperplanes", work / "paperplanes", 0o755)
         install(ASSETS / "linux-x86_64.vmlinux", work / "vmlinux", 0o644)
         rootfs = json.loads((work / "rootfs.json").read_text())
         atomic(ASSETS / "agent-rootfs.ext4", lambda temp: temp.symlink_to(rootfs), 0)
+        install(ASSETS / "upgrade-compat.json", work / "upgrade-compat.json", 0o644)
         atomic(RUNTIME / "release", lambda temp: temp.write_text(releases["runtime"]["tag"] + "\n"), 0o644)
         start_runtime()
     if "pilot" in releases:
+        save(work / "pilot-ready", True)
         install(BIN / "pilot", work / "pilot", 0o755)
         run("systemctl", "restart", PILOT)
     progress("verifying")
-    wait_healthy(releases)
-    save(work / "committed", True)
+    wait_healthy(releases, baseline)
+    if "runtime" in releases:
+        with open_db(DATABASE) as db:
+            check_database(db, ReleaseCompat.load(work / "upgrade-compat.json").state_schema)
+        if not already_draining():
+            raise RuntimeError("Updated runtime lost the hosted drain")
     return True
 
 
@@ -361,68 +595,147 @@ def execute(request):
             shutil.rmtree(work)
         return
     work.mkdir(parents=True, exist_ok=True)
+    sync_directory(work.parent)
     intent = work / "intent.json"
     if intent.exists() and json.loads(intent.read_text()) != request:
         raise ValueError("Operation ID already has a different request")
     save(intent, request)
     releases = request["releases"]
+    marker = work / "cordon"
+    final = work / "finish.json"
+    prepared = work / "prepared.json"
+    cutting_over = work / "cutover"
 
     def progress(phase):
-        save(status, phase, 0o644)
-
-    def reopen():
-        if "runtime" in releases and (work / "cordon").exists():
-            cordon(operation, False)
-
-    try:
-        if (work / "committed").exists():
-            reopen()
-            progress("succeeded")
-        elif previous in {"applying", "verifying"}:
-            restore(work, releases)
-            reopen()
-            progress("rolled_back")
+        if phase in {"applying", "verifying"} and "runtime" not in releases:
+            # Older Pilots and Fleet treat these public phases as a placement drain.
+            save(cutting_over, phase)
         else:
-            check_pins(releases)
-            if previous in {"staging", "queued"}:
-                progress("staging")
-                stage(work, releases)
-                backup(work, releases)
-            if "runtime" in releases:
-                progress("draining")
-                marker = work / "cordon"
-                if not marker.exists():
-                    if already_draining():
-                        raise RuntimeError("The runtime is already drained or has no hosted enrollment")
-                    save(marker, time.time())
-                cordon(operation, True)
-                if time.time() - json.loads(marker.read_text()) > MAX_DRAIN_SECONDS:
-                    raise RuntimeError("Timed out waiting for sandboxes to finish")
-                if not idle():
-                    return
-            progress("applying")
-            if not apply(work, releases, progress):
-                return
-            reopen()
-            progress("succeeded")
-    except (OSError, ValueError, RuntimeError, KeyError, StopIteration, sqlite3.Error, subprocess.SubprocessError) as error:
-        print(f"Host operation {operation} failed: {error}", file=sys.stderr)
+            save(status, phase, 0o644)
+
+    def interrupted_cutover():
+        return cutting_over.exists() or (
+            status.exists() and json.loads(status.read_text()) in {"applying", "verifying"})
+
+    def expired():
+        deadline = request.get("deadline_ms")
+        if deadline is None and marker.exists():
+            deadline = (json.loads(marker.read_text()) + MAX_DRAIN_SECONDS) * 1000
+        return deadline is not None and time.time() * 1000 >= deadline
+
+    def finish(phase, reason, counts=None):
+        # From here an open request can have committed even if its reply is lost.
+        save(final, {"phase": phase, "reason": reason, "blockers": counts})
+        publish()
+
+    def publish():
+        result = json.loads(final.read_text())
         try:
-            failure = "failed"
-            if (work / "committed").exists():
-                # Reopening admissions is retryable. Never restore a DB after
-                # an open request may have committed at the runtime.
-                return
-            if status.exists() and json.loads(status.read_text()) in {"applying", "verifying"}:
-                restore(work, releases)
-                failure = "rolled_back"
-            reopen()
-            progress(failure)
-        except (OSError, ValueError, RuntimeError, KeyError, subprocess.SubprocessError) as recovery:
-            print(f"Host operation {operation} needs operator recovery: {recovery}", file=sys.stderr)
+            if marker.exists():
+                cordon(operation, False)
+                if already_draining():
+                    raise RuntimeError("The hosted drain did not reopen")
+        except OP_ERRORS as error:
+            save(status.with_suffix(".result.json"), {**result, "admission": "reopen_pending"}, 0o644)
+            print(f"Host operation {operation} is retrying admission reopen: {error}", file=sys.stderr)
+            return
+        save(status.with_suffix(".result.json"), {**result, "admission": "open" if marker.exists() else "unchanged"}, 0o644)
+        progress(result["phase"])
+        shutil.rmtree(work)
+
+    def cancel():
+        counts = None
+        if "runtime" in releases:
+            try:
+                counts = blockers()
+            except OP_ERRORS as error:
+                print(f"Host operation {operation} could not count deadline blockers: {error}", file=sys.stderr)
+                try:
+                    counts = blockers(include_node=False)
+                except OP_ERRORS:
+                    pass
+        finish("failed", "deadline_expired", counts)
+
+    def recover(reason):
+        try:
+            baseline = json.loads(prepared.read_text())
+            restore(work, releases, baseline)
+        except OP_ERRORS as error:
+            print(f"Host operation {operation} needs operator recovery: {error}", file=sys.stderr)
+            if "runtime" in releases and (work / "db-ready").exists():
+                try:
+                    prevent_runtime_start()
+                    run("systemctl", "stop", SERVER)
+                except OP_ERRORS as fence_error:
+                    print(f"Host operation {operation} could not stop the runtime: {fence_error}", file=sys.stderr)
+            save(status.with_suffix(".result.json"),
+                 {"phase": "recovery_required", "reason": str(error)}, 0o644)
             progress("recovery_required")
             return
-    shutil.rmtree(work)
+        finish("rolled_back", reason)
+
+    try:
+        if final.exists():
+            publish()
+            return
+        if (work / "committed").exists():
+            finish("succeeded", "verified_by_previous_executor")
+            return
+        if interrupted_cutover():
+            recover("interrupted_cutover")
+            return
+        if expired():
+            cancel()
+            return
+        if time.time() * 1000 < request.get("not_before_ms", 0):
+            return
+        check_pins(releases)
+        if not prepared.exists():
+            if previous != "draining":
+                progress("staging")
+            stage(work, releases)
+            preflight_space(work, releases)
+            enrollment = enrollment_state()
+            versions = {component: version(BIN / binary, binary)
+                        for component, binary in (("runtime", "paperplanes"), ("pilot", "pilot"))}
+            reconciled = probe_pilot(enrollment["identity"], reconciled=True)
+            if not reconciled and "pilot" not in releases:
+                raise RuntimeError("Pilot does not report a reconciled hosted session")
+            save(prepared, {"enrollment": enrollment, "versions": versions, "reconciled": reconciled})
+        if expired():
+            cancel()
+            return
+        if "runtime" in releases:
+            progress("draining")
+            if not marker.exists():
+                if already_draining():
+                    raise RuntimeError("The runtime is already drained or has no hosted enrollment")
+                save(marker, time.time())
+            cordon(operation, True)
+            if not already_draining():
+                raise RuntimeError("The hosted drain did not persist")
+            if expired():
+                cancel()
+                return
+            if any(blockers().values()):
+                return
+        backup(work, releases)
+        if expired():
+            cancel()
+            return
+        progress("applying")
+        if apply(work, releases, json.loads(prepared.read_text()), progress, expired):
+            finish("succeeded", "verified")
+        elif expired():
+            cancel()
+    except OP_ERRORS as error:
+        print(f"Host operation {operation} failed: {error}", file=sys.stderr)
+        if final.exists():
+            return  # The next timer tick retries publication.
+        if interrupted_cutover():
+            recover(str(error))
+        else:
+            finish("failed", str(error))
 
 
 def enable():
@@ -445,6 +758,20 @@ def enable():
     run("systemctl", "restart", PILOT)
 
 
+def poll_inbox():
+    active = STATE / "active.json"
+    request = json.loads(active.read_text()) if active.exists() else read_request()
+    if request is None:
+        return
+    if not active.exists():
+        save(active, request)
+    execute(request)
+    status = STATE / "status" / f"{request['id']}.json"
+    if status.exists() and json.loads(status.read_text()) in TERMINAL - {"recovery_required"}:
+        active.unlink()
+        sync_directory(STATE)
+
+
 if __name__ == "__main__":
     if os.geteuid() != 0 or sys.argv[1:] not in ([], ["--enable"]):
         sys.exit("Usage: sudo paperplanes-host-ops [--enable]")
@@ -456,6 +783,4 @@ if __name__ == "__main__":
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
                 sys.exit(0)
-            operation = read_request()
-            if operation:
-                execute(operation)
+            poll_inbox()

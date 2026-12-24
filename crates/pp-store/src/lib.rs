@@ -60,6 +60,8 @@ pub enum StoreError {
     Capacity(CapacityDetails),
     #[error("teardown admission fence: {0}")]
     TeardownFence(&'static str),
+    #[error("hosted admissions are draining")]
+    HostedDraining,
 }
 
 impl StoreError {
@@ -491,9 +493,15 @@ impl Store {
             |row| row.get(0),
         )?;
         let now_ms = now_ms as u64;
+        let draining: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM hosted_enrollment WHERE draining = 1)",
+            [],
+            |row| row.get(0),
+        )?;
         let mut results = Vec::new();
         for write in writes {
             let result = match write {
+                ReservationWrite::Reserve { .. } if draining => Err(StoreError::HostedDraining),
                 ReservationWrite::Reserve {
                     request,
                     key,

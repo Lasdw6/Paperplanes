@@ -550,6 +550,9 @@ else
 fi
 durable_install 0750 "$source_dir/install/uninstall.sh" "$sbin_dir/paperplanes-uninstall"
 durable_install 0750 "$source_dir/install/host-ops.py" "$sbin_dir/paperplanes-host-ops"
+for helper in upgrade_compat.py upgrade_node.py; do
+    durable_install 0644 "$source_dir/install/$helper" "$sbin_dir/$helper"
+done
 systemd-tmpfiles --create "$tmpfiles_dir/paperplanes.conf"
 systemctl daemon-reload
 with_handoff_lock durable_remove "$handoff"
