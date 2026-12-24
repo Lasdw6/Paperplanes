@@ -114,6 +114,11 @@ impl From<RuntimeError> for HttpError {
                 ErrorCode::TeardownDraining,
                 "admission is fenced for teardown",
             ),
+            RuntimeError::Store(pp_store::StoreError::HostedDraining) => Self::new(
+                StatusCode::CONFLICT,
+                ErrorCode::Conflict,
+                "hosted admissions are draining",
+            ),
             RuntimeError::Capacity(details) => Self {
                 status: StatusCode::CONFLICT,
                 code: ErrorCode::CapacityExceeded,

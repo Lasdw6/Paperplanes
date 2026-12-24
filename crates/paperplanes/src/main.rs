@@ -30,6 +30,8 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Run the runtime's schema migration on a disposable SQLite database.
+    CheckState { database: PathBuf },
     /// Run the HTTP API and local scheduler.
     Server {
         #[arg(long, default_value = "127.0.0.1:8080")]
@@ -170,6 +172,14 @@ async fn main() -> Result<(), Box<dyn Error>> {
             .with(targets),
     )?;
     match cli.command {
+        Command::CheckState { database } => {
+            if !database.is_file() {
+                return Err(
+                    io::Error::other("check-state requires an existing database copy").into(),
+                );
+            }
+            Store::open_checked(&database, INSTALLATION_ACCOUNT)?;
+        }
         Command::Server {
             bind,
             database,

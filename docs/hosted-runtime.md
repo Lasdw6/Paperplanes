@@ -83,3 +83,74 @@ retention until cleanup. Existing hosted sandboxes keep their original
 generation and client binding. A server restart preserves direct access when the
 node and guest survive. A node restart stops its guests and carries forward the
 hosted disks and create outcomes.
+
+## Drained upgrades
+
+The optional host operations executor upgrades an enrolled runtime after it
+has drained. New creates pause. Running sandboxes can finish, and retained or
+protected records can still block the upgrade. The executor never deletes
+sandboxes or retained records. A Pilot-only upgrade restarts Pilot and leaves
+admission open.
+
+An operation can carry `not_before_ms` and `deadline_ms`, both Unix timestamps
+in milliseconds. The executor starts work on or after not-before and cancels
+if it has yet to begin replacing files at the deadline. With no deadline it
+allows 24 hours from the start of the runtime drain. After a cutover begins,
+verification or rollback runs to completion. A deadline cancellation reopens
+admission. Its result gives the active, retained, and untracked blocker counts
+when the runtime and node can report them.
+
+The operation uses locally approved release digests. The runtime bundle must
+include its compatibility manifest and support `paperplanes check-state`.
+The executor checks disk space for staging and rollback, makes and checks a
+SQLite backup with the runtime stopped, then runs the release's migration on
+a throwaway copy. Before reopening it checks the running versions, runtime
+health, enrolled identity, sandbox ceiling, and Pilot readiness.
+
+Pilot's local admin socket must report `hosted-reconciled` as the fifth line of
+its `status` reply after the Console has acknowledged reconciliation for the
+current session. Pilots that only report connectivity cannot verify a new
+cutover. The existing Pilot inbox protocol also needs support for the optional
+timing fields before Console can send them. Guided installs still require
+explicit enablement.
+
+The timer resumes unfinished work after a restart. If cutover fails or is
+interrupted before verification, the executor restores the previous files and
+keeps the live SQLite database if it is healthy and still has the previous
+schema. This preserves signer retirements, revocations, spent proofs, leases,
+deletion records, and fences written during cutover. For a schema or version
+change it can restore the backup if the live database matches the saved
+migration rehearsal exactly. If the two differ, it leaves the host fenced for
+operator recovery.
+
+The operation's phase is in
+`/var/lib/paperplanes-host-ops/status/<id>.json` and outcome details are in
+`<id>.result.json` in the same directory. `waiting_for_pilot` means local
+verification passed and the timer is waiting for Pilot before reopening.
+The new release has 15 minutes to establish Pilot readiness. Reboots keep
+the recorded wait and changes to the wall clock have no effect. If the new
+release times out, the executor rolls it back. After rollback it keeps the
+old versions running and waits for Pilot with admission closed.
+`reopen_pending` means the executor is retrying admission reopen. A terminal
+result can show `drained` for a later drain or `fenced` for a teardown fence.
+
+### Clear a recovery-required operation
+
+1. Stop `paperplanes-host-ops.timer` and `paperplanes-host-ops.service`. Read
+   the operation ID from `/var/lib/paperplanes-host-ops/active.json` and confirm
+   its status is `recovery_required`. Keep the matching `work/<id>/` directory,
+   status files, live SQLite database and any WAL for investigation.
+2. Repair the files and database as a compatible pair while the runtime is
+   stopped. Preserve or reconcile every authorization change in the live
+   database before starting an older runtime. If that cannot be verified, keep
+   the host fenced. After verifying the database's persisted drain and the
+   compatible files, remove `/var/lib/paperplanes-host-ops/runtime-offline` if
+   present and start the runtime socket, node, and server. Verify runtime
+   health, enrollment, sandbox limits, and Pilot reconciliation.
+3. Resolve the failed operation in the control plane. Stop `pilot.service`
+   before clearing the inbox. If `inbox/request.json` exists, confirm its ID
+   matches `active.json`, then move it into `work/<id>/` for the recovery record.
+   Move `active.json` into that directory as well and keep the terminal status.
+   Start Pilot and the host operations timer. Reopen with a fresh
+   `PUT /hosted/v1/drain` mutation only after readiness checks pass and any
+   later drain or teardown has been resolved.

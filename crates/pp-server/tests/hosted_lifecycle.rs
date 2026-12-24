@@ -20,6 +20,57 @@ const MANAGEMENT: &str = "test-lifecycle";
 const DELETE: &str = "test-customer-delete";
 const STANDALONE: &str = "test-standalone";
 
+#[tokio::test]
+async fn hosted_drain_fences_standalone_creates_across_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("runtime.sqlite");
+    let app = open(&db, 2).await;
+    let set_drain = |draining| wire::SetDrain {
+        account_id: "acme".into(),
+        host_id: "host-1".into(),
+        budget: budget(),
+        mutation_id: format!("drain-{draining}"),
+        draining,
+    };
+    assert_eq!(
+        request(
+            &app.management,
+            "PUT",
+            "/hosted/v1/drain",
+            MANAGEMENT,
+            set_drain(true)
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+    drop(app);
+    let app = open(&db, 2).await;
+    let create = || {
+        request(
+            &app.standalone,
+            "POST",
+            "/v0/sandboxes",
+            STANDALONE,
+            json!({"profile_id": "agent"}),
+        )
+    };
+    assert_eq!(create().await.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        request(
+            &app.management,
+            "PUT",
+            "/hosted/v1/drain",
+            MANAGEMENT,
+            set_drain(false)
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+    assert_eq!(create().await.status(), StatusCode::CREATED);
+}
+
 async fn open_store(path: &Path) -> Store {
     tokio::time::timeout(Duration::from_secs(2), async {
         loop {

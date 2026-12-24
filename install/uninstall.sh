@@ -117,6 +117,7 @@ rm -rf --one-file-system -- "$data" "$config" "$bootstrap" /etc/pilot /var/lib/p
     /usr/local/lib/paperplanes /run/paperplanes-host
 rm -f -- /usr/local/bin/{pilot,paperplanes,firecracker,jailer} \
     /usr/local/sbin/{paperplanes-enroll,paperplanes-bootstrap,paperplanes-spot,paperplanes-host-ops} \
+    /usr/local/sbin/{upgrade_compat.py,upgrade_node.py} \
     /usr/local/sbin/paperplanes-state-mount \
     /etc/systemd/system/paperplanes-state-fsck@.service \
     /etc/systemd/system/var-lib-paperplanes-server.mount.d/paperplanes-state-fsck.conf \
