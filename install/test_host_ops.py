@@ -691,6 +691,16 @@ class CutoverTest(unittest.TestCase):
         self.assertFalse(legacy.exists())
         self.assertEqual(json.loads((self.state / "active-v2.json").read_text()), self.request)
 
+    def test_migrated_immediate_job_keeps_its_original_acceptance_time(self):
+        self.request.update(protocol=2, account_id="a", host_id="h", releases={"pilot": PIN})
+        legacy = self.state / "active.json"
+        ops.save(legacy, self.request)
+        os.utime(legacy, (10, 10))
+        with patch.object(ops.time, "time", return_value=7210):
+            ops.poll_inbox()
+        self.assertEqual(json.loads(self.result.read_text())["reason"], "deadline_expired")
+        self.systemctl.assert_not_called()
+
     def test_deadline_is_persisted_atomically_with_immediate_pilot_only_acceptance(self):
         self.request.update(protocol=2, account_id="a", host_id="h", releases={"pilot": PIN})
         # Crash between accepting the job and recording any progress.

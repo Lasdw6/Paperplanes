@@ -1110,6 +1110,10 @@ def poll_inbox():
         start = request.get("not_before_ms", int(time.time() * 1000))
         accepted_deadline = request.get("deadline_ms", start + DEFAULT_UPGRADE_MS)
         save(active, {"request": request, "deadline_ms": accepted_deadline})
+    if request.get("protocol") == PROTOCOL and accepted_deadline is None:
+        # Renaming the older v2 record preserves its acceptance timestamp.
+        start = request.get("not_before_ms", active.stat().st_mtime_ns // 1_000_000)
+        accepted_deadline = request.get("deadline_ms", start + DEFAULT_UPGRADE_MS)
     execute(request, accepted_deadline=accepted_deadline)
     if status.exists() and json.loads(status.read_text()) in TERMINAL - {"recovery_required"}:
         active.unlink()
