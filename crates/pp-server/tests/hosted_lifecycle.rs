@@ -1256,6 +1256,41 @@ async fn restart_completes_journaled_reclaim_and_replays_the_same_receipt() {
 }
 
 #[tokio::test]
+async fn insufficient_total_reclaim_keeps_every_finished_disk() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("reclaim.sqlite");
+    let app = hosted_router_with_reclaim(open_store(&db).await, 3, 2 * disk_mib(), true).management;
+    let eligible = ready(posted(&app, CREATE_PATH, MANAGEMENT, unique_create("eligible")).await);
+    let owed = ready(posted(&app, CREATE_PATH, MANAGEMENT, unique_create("owed")).await);
+    drop(app);
+    let mut store = open_store(&db).await;
+    store
+        .finish_hosted_expiry(eligible.target.sandbox_id)
+        .unwrap();
+    store
+        .require_hosted_stop_backup(owed.target.sandbox_id)
+        .unwrap();
+    store.finish_hosted_expiry(owed.target.sandbox_id).unwrap();
+
+    let app = hosted_router_with_reclaim(store, 3, disk_mib(), true).management;
+    assert!(matches!(
+        posted(
+            &app,
+            CREATE_PATH,
+            MANAGEMENT,
+            unique_create("requires-both")
+        )
+        .await,
+        CreateOutcome::Rejected {
+            reason: RejectionReason::Capacity,
+            ..
+        }
+    ));
+    assert!(reclaimed(&app).await.is_empty());
+    assert_eq!(terminal_inventory(&app, false).await.items.len(), 2);
+}
+
+#[tokio::test]
 async fn an_owed_backup_blocks_reclaim_even_without_a_backup_service() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("reclaim.sqlite");

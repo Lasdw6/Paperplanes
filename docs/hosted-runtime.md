@@ -92,7 +92,8 @@ disk only when a create passes other admission checks and needs disk capacity,
 including its local retained-disk limit. It chooses the smallest sufficient set
 of eligible disks, starting with the earliest finish time across expired and
 crash-stopped sandboxes. Historical crash-stop records without a finish
-timestamp use their creation time. All users and workloads for an account on
+timestamp use their creation time for ordering. Console records their deletion
+without generating a stop time. All users and workloads for an account on
 the same host share this pool. Running, protected and standalone sandboxes,
 and sandboxes with pending mutations or active captures and exports, remain
 ineligible.
