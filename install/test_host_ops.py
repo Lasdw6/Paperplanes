@@ -1,12 +1,12 @@
 import hashlib
 import importlib.util
 import json
+import os
 from pathlib import Path
-import sqlite3
+import signal
 import subprocess
 import tempfile
 import unittest
-from contextlib import closing
 from unittest.mock import Mock, patch
 
 spec = importlib.util.spec_from_file_location("host_ops", Path(__file__).with_name("host-ops.py"))
@@ -38,26 +38,6 @@ class HostOperationsTest(unittest.TestCase):
                        "bash", source, link]
             self.assertEqual(subprocess.run([*command, sandbox_dir]).returncode, 0)
             self.assertNotEqual(subprocess.run([*command, sandbox_dir.parent]).returncode, 0)
-
-    def test_runtime_waits_for_unpublished_retained_and_protected_sandboxes(self):
-        with tempfile.TemporaryDirectory() as folder:
-            db_path = Path(folder) / "runtime.sqlite3"
-            with closing(sqlite3.connect(db_path)) as db, patch.object(ops, "DATABASE", db_path):
-                db.executescript("""
-                    CREATE TABLE sandboxes (deleted INTEGER, dead INTEGER, labels TEXT);
-                    CREATE TABLE hosted_sandboxes (summary TEXT);
-                """)
-                self.assertTrue(ops.idle())
-                db.execute("INSERT INTO sandboxes VALUES (0,0,'{}')")
-                db.commit()
-                self.assertFalse(ops.idle())
-                db.execute("UPDATE sandboxes SET dead=1,labels=?", (json.dumps({"ppr.ignore": ""}),))
-                db.commit()
-                self.assertFalse(ops.idle())
-                db.execute("UPDATE sandboxes SET labels='{}'")
-                db.execute("INSERT INTO hosted_sandboxes VALUES (?)", (json.dumps({"state": "expired"}),))
-                db.commit()
-                self.assertFalse(ops.idle())
 
     def test_pinned_release_and_download_are_checked_independently(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -91,41 +71,611 @@ class HostOperationsTest(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "Guest protocol mismatch"):
                     ops.stage(work, releases)
 
-    def test_failed_apply_restores_previous_files_once_and_reopens_admission(self):
-        with tempfile.TemporaryDirectory() as folder:
-            state = Path(folder)
-            (state / "status").mkdir()
-            operation = "00000000-0000-4000-8000-000000000001"
-            request = {"id": operation, "kind": "upgrade", "releases": {"runtime": {}}}
-            cordon = Mock()
-            restore = Mock()
-            with patch.multiple(ops, STATE=state, cordon=cordon, restore=restore,
-                                check_pins=Mock(), stage=Mock(), backup=Mock(),
-                                idle=Mock(return_value=True), already_draining=Mock(return_value=False),
-                                apply=Mock(side_effect=RuntimeError("health check failed"))):
-                ops.execute(request)
-                ops.execute(request)
-            self.assertEqual(json.loads((state / "status" / f"{operation}.json").read_text()), "rolled_back")
-            restore.assert_called_once()
-            self.assertEqual([call.args for call in cordon.call_args_list], [(operation, True), (operation, False)])
+EMPTY_NODE = {"machines": [], "untracked_jails": []}
+OLD = b"old"
+NEW = b"new"
+PIN = {"tag": "v1.2.3", "sha256": "a" * 64}
+OPERATION = "00000000-0000-4000-8000-000000000001"
+MIGRATIONS = Path(__file__).resolve().parents[1] / "crates/pp-store/migrations"
+AUTHORIZATION_TABLES = {
+    "sandboxes", "hosted_enrollment", "hosted_attempts", "hosted_sandboxes",
+    "hosted_mutations", "hosted_lease_changes", "hosted_data_pins", "hosted_signers",
+    "hosted_signer_set_receipts", "hosted_proofs", "hosted_challenges",
+    "hosted_revocations", "hosted_revocation_receipts", "admission_control",
+}
+CATALOG_TABLES = {"templates", "profiles", "nodes"}
 
-    def test_uncertain_reopen_retries_without_restoring_database(self):
-        with tempfile.TemporaryDirectory() as folder:
-            state = Path(folder)
-            (state / "status").mkdir()
-            operation = "00000000-0000-4000-8000-000000000002"
-            request = {"id": operation, "kind": "upgrade", "releases": {"runtime": {}}}
-            work = state / "work" / operation
-            work.mkdir(parents=True)
-            ops.save(work / "committed", True)
-            ops.save(work / "cordon", 0)
-            status = state / "status" / f"{operation}.json"
-            ops.save(status, "verifying")
-            cordon = Mock(side_effect=[OSError("reply lost"), None])
-            restore = Mock()
-            with patch.multiple(ops, STATE=state, cordon=cordon, restore=restore):
-                ops.execute(request)
-                self.assertEqual(json.loads(status.read_text()), "verifying")
-                ops.execute(request)
-                self.assertEqual(json.loads(status.read_text()), "succeeded")
+
+class CutoverTest(unittest.TestCase):
+    def setUp(self):
+        directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.state = directory / "state"
+        for name in ("status", "inbox", "work"):
+            (self.state / name).mkdir(parents=True)
+        db_path = directory / "runtime.sqlite3"
+        self.manifest = {"guest_protocol": "4", "kernel_sha256": "a" * 64, "state_schema": 9,
+                         "node_protocol": "v2-reattach-7", "firecracker_version": "1"}
+        self.systemctl = Mock()
+        self.healthy = Mock()
+        self.real_migration = ops.test_migration
+        self.migration = Mock(side_effect=self.migrate)
+        self.cordon = Mock(side_effect=self.set_drain)
+        self.enterContext(patch.multiple(
+            ops, STATE=self.state, DATABASE=db_path, RUNTIME=directory, BIN=directory, ASSETS=directory,
+            SYSTEMD=directory, check_pins=Mock(), stage=self.stage,
+            enrollment_state=Mock(return_value={"identity": {}}), version=Mock(return_value="1.0.0"),
+            node_call=Mock(return_value=EMPTY_NODE), probe_pilot=Mock(return_value=True),
+            run=self.systemctl, wait_healthy=self.healthy, test_migration=self.migration, cordon=self.cordon,
+        ))
+        self.enterContext(patch.object(ops.shutil, "chown"))
+        for path in (directory / "paperplanes", directory / "pilot", directory / "release"):
+            path.write_bytes(OLD)
+        with ops.open_db(db_path, "rwc") as db:
+            db.execute("PRAGMA journal_mode=WAL")
+            for migration in sorted(MIGRATIONS.glob("*.sql")):
+                db.executescript(migration.read_text())
+            db.executescript("""
+                PRAGMA foreign_keys=ON;
+                INSERT INTO templates VALUES ('a','agent','image','kernel');
+                INSERT INTO profiles VALUES ('a','agent','agent','{}');
+                INSERT INTO nodes VALUES ('a','node','v2');
+                INSERT INTO hosted_enrollment (account_id, host_id, origin) VALUES ('a','h','https://example.test');
+                INSERT INTO hosted_data_pins (account_id, host_id, fingerprint) VALUES ('a','h',X'01');
+                PRAGMA user_version=9;
+            """)
+        self.request = {"id": OPERATION, "kind": "upgrade", "releases": {"runtime": PIN}}
+        self.status = self.state / "status" / f"{OPERATION}.json"
+        self.result = self.status.with_suffix(".result.json")
+        self.runtime = directory / "paperplanes"
+
+    def stage(self, work, releases):
+        if "runtime" in releases:
+            for artifact in ("paperplanes", "vmlinux"):
+                (work / artifact).write_bytes(NEW)
+            ops.save(work / "rootfs.json", str(work.parent.parent / "new-rootfs"))
+            ops.save(work / "upgrade-compat.json", self.manifest)
+        if "pilot" in releases:
+            (work / "pilot").write_bytes(NEW)
+
+    def set_drain(self, operation, draining):
+        mutation = f"{operation}-{'drain' if draining else 'open'}"
+        with ops.open_db(ops.DATABASE, "rw") as db, db:
+            if db.execute("""
+                INSERT INTO hosted_mutations VALUES ('a','h','drain','',?,X'00',?)
+                ON CONFLICT DO NOTHING
+            """, (mutation, json.dumps({"draining": draining}))).rowcount:
+                db.execute("UPDATE hosted_enrollment SET draining=?", (draining,))
+
+    def insert_sandbox(self, db, name, *, dead=False, state=None):
+        db.execute("""
+            INSERT INTO sandboxes (account_id,id,profile_id,template_id,node_id,state,labels,created_at_ms,dead)
+            VALUES ('a',?,'agent','agent','node','running','{}',0,?)
+        """, (name.encode(), dead))
+        if state:
+            db.execute("""
+                INSERT INTO hosted_sandboxes (account_id,host_id,sandbox_id,runtime_account_id,expires_at_ms,summary)
+                VALUES ('a','h',?,'a',1000,?)
+            """, (name.encode(), json.dumps({"state": state, "revision": 0, "target": {"generation": 1}})))
+
+    def migrate(self, _, original):
+        with ops.open_db(original) as db:
+            ops.check_database(db, 9)
+            self.assertEqual(db.execute("SELECT draining FROM hosted_enrollment").fetchone(), (1,))
+
+    def simulate_runtime_migration(self, sql=""):
+        self.manifest["state_schema"] = 10
+        self.migration.side_effect = self.real_migration
+
+        def migrate(path):
+            with ops.open_db(path, "rw") as db:
+                db.executescript(f"BEGIN IMMEDIATE; {sql} PRAGMA user_version=10; COMMIT;")
+
+        def command(*args, **_):
+            if args[1] == "check-state":
+                migrate(args[2])
+            elif args[:3] == ("systemctl", "start", ops.SOCKET) and self.runtime.read_bytes() == NEW:
+                migrate(ops.DATABASE)
+
+        self.systemctl.side_effect = command
+
+    def execute(self):
+        ops.execute(self.request)
+
+    def phase(self):
+        return json.loads(self.status.read_text()) if self.status.exists() else "queued"
+
+    def test_all_runtime_tables_have_a_rollback_classification(self):
+        with ops.open_db(ops.DATABASE) as db:
+            tables = {name for name, in db.execute("SELECT name FROM sqlite_schema WHERE type='table'")}
+        self.assertEqual(tables, AUTHORIZATION_TABLES | CATALOG_TABLES)
+
+    def test_runtime_waits_for_unpublished_retained_and_protected_sandboxes(self):
+        self.assertEqual(ops.blockers(), {"active": 0, "retained": 0, "untracked": 0})
+        with ops.open_db(ops.DATABASE, "rw") as db, db:
+            self.insert_sandbox(db, "unpublished")
+            db.execute("UPDATE sandboxes SET ready=0")
+        self.assertEqual(ops.blockers()["active"], 1)
+        with ops.open_db(ops.DATABASE, "rw") as db, db:
+            db.execute("UPDATE sandboxes SET dead=1,labels=?", (json.dumps({"ppr.ignore": ""}),))
+        self.assertEqual(ops.blockers()["retained"], 1)
+
+    def test_same_schema_rollback_preserves_each_live_authorization_table(self):
+        self.set_drain(OPERATION, True)
+        with ops.open_db(ops.DATABASE, "rw") as db, db:
+            self.insert_sandbox(db, "sandbox", state="running")
+            db.executescript("""
+                INSERT INTO hosted_signers VALUES ('a','h','retired','{"kty":"EC"}',1);
+                INSERT INTO hosted_signer_set_receipts VALUES ('a','h',1,X'01','before');
+                INSERT INTO hosted_challenges VALUES ('a','h',CAST('sandbox' AS BLOB),1,'g','binding','nonce',1000);
+            """)
+        original = self.state / "backup.sqlite3"
+        ops.backup_database(original)
+        with ops.open_db(ops.DATABASE, "rw") as db:
+            db.executescript("""
+                BEGIN IMMEDIATE;
+                UPDATE hosted_signers SET active=0 WHERE kid='retired';
+                INSERT INTO hosted_signers VALUES ('a','h','current','{"kty":"EC"}',1);
+                INSERT INTO hosted_signer_set_receipts VALUES ('a','h',2,X'02','later');
+                UPDATE hosted_data_pins SET last_proof_time=12;
+                DELETE FROM hosted_challenges;
+                INSERT INTO hosted_proofs VALUES ('a','h','binding','used-jti',1000);
+                INSERT INTO hosted_revocations VALUES ('a','h','account_key','key');
+                INSERT INTO hosted_revocations VALUES ('a','h','binding','binding');
+                INSERT INTO hosted_revocation_receipts VALUES ('a','h',1,'account_key','key','later');
+                INSERT INTO hosted_attempts VALUES ('a','h','attempt','op',X'01','a',NULL,0,'{"state":"fenced_no_effect"}');
+                INSERT INTO hosted_mutations VALUES ('a','h','delete','sandbox','delete-op',X'01','{"state":"deleted"}');
+                UPDATE sandboxes SET dead=1, deleted=1 WHERE id=CAST('sandbox' AS BLOB);
+                UPDATE hosted_sandboxes SET expires_at_ms=10, expiry_pending=1,
+                    summary=json_set(summary,'$.target.generation',2) WHERE sandbox_id=CAST('sandbox' AS BLOB);
+                INSERT INTO hosted_lease_changes VALUES ('a','h',CAST('sandbox' AS BLOB),'a','{"expires_at_ms":10}');
+                UPDATE admission_control SET teardown_fence_token=X'01', teardown_fence_operation_id='teardown',
+                    teardown_fence_expires_at_ms=500, teardown_destroy_started=1;
+                COMMIT;
+            """)
+            expected = {table: db.execute(f"SELECT * FROM {table} ORDER BY rowid").fetchall()
+                        for table in AUTHORIZATION_TABLES}
+        inode = ops.DATABASE.stat().st_ino
+        ops.restore_database(original)
+        self.assertEqual(ops.DATABASE.stat().st_ino, inode)
+        with ops.open_db(ops.DATABASE) as live, ops.open_db(original) as old:
+            for table, rows in expected.items():
+                with self.subTest(table=table):
+                    query = f"SELECT * FROM {table} ORDER BY rowid"
+                    self.assertEqual(live.execute(query).fetchall(), rows)
+                    if table != "hosted_enrollment":
+                        self.assertNotEqual(old.execute(query).fetchall(), rows)
+
+    def test_changed_schema_with_unproven_state_stays_fenced(self):
+        self.simulate_runtime_migration()
+
+        def health(_, __, rollback=False):
+            if rollback:
+                self.fail("rollback must not start the old runtime with an unproven database")
+            with ops.open_db(ops.DATABASE, "rw") as db, db:
+                db.execute("UPDATE hosted_data_pins SET last_proof_time=10")
+                db.execute("PRAGMA user_version=10")
+            raise RuntimeError("health check failed")
+
+        self.healthy.side_effect = health
+        self.execute()
+        self.assertEqual(self.phase(), "recovery_required")
+        self.assertIn("Cannot preserve changed hosted_data_pins", self.result.read_text())
+        self.assertTrue(ops.already_draining())
+        self.assertTrue((self.state / "runtime-offline").exists())
+        with ops.open_db(ops.DATABASE) as db:
+            self.assertEqual(db.execute("SELECT last_proof_time FROM hosted_data_pins").fetchone(), (10,))
+
+    def test_changed_table_definition_without_rehearsal_cannot_roll_back(self):
+        self.set_drain(OPERATION, True)
+        original = self.state / "backup.sqlite3"
+        ops.backup_database(original)
+        with ops.open_db(ops.DATABASE, "rw") as db, db:
+            db.execute("ALTER TABLE hosted_signers ADD COLUMN disabled INTEGER DEFAULT 1")
+        with self.assertRaisesRegex(RuntimeError, "No durable migration rehearsal"):
+            ops.restore_database(original)
+        self.assertTrue(ops.already_draining())
+
+    def test_untouched_added_column_rolls_back_using_durable_rehearsal(self):
+        self.simulate_runtime_migration("ALTER TABLE hosted_signers ADD COLUMN reviewed INTEGER DEFAULT 0;")
+        self.healthy.side_effect = [RuntimeError("health check failed"), None, None]
+        self.execute()
+        self.assertEqual(self.phase(), "rolled_back")
+        self.assertEqual(self.runtime.read_bytes(), OLD)
+        with ops.open_db(ops.DATABASE) as db:
+            ops.check_database(db, 9)
+            self.assertNotIn("reviewed", [column[1] for column in db.execute("PRAGMA table_info(hosted_signers)")])
+
+    def test_signer_retirement_after_added_column_stays_fenced(self):
+        with ops.open_db(ops.DATABASE, "rw") as db, db:
+            db.execute("INSERT INTO hosted_signers VALUES ('a','h','retired','{}',1)")
+        self.simulate_runtime_migration("ALTER TABLE hosted_signers ADD COLUMN reviewed INTEGER DEFAULT 0;")
+
+        def fail_verification(_, __, rollback=False):
+            self.assertFalse(rollback)
+            with ops.open_db(ops.DATABASE, "rw") as db, db:
+                db.execute("UPDATE hosted_signers SET active=0 WHERE kid='retired'")
+            raise RuntimeError("health check failed")
+
+        self.healthy.side_effect = fail_verification
+        self.execute()
+        self.assertEqual(self.phase(), "recovery_required")
+        self.assertIn("Cannot preserve changed hosted_signers", self.result.read_text())
+        self.assertTrue(ops.already_draining())
+        with ops.open_db(ops.DATABASE) as db:
+            self.assertEqual(db.execute("SELECT active FROM hosted_signers").fetchone(), (0,))
+
+    def test_revocation_after_added_table_stays_fenced(self):
+        self.simulate_runtime_migration("CREATE TABLE extra (value TEXT COLLATE NOCASE);")
+
+        def fail_verification(_, __, rollback=False):
+            self.assertFalse(rollback)
+            with ops.open_db(ops.DATABASE, "rw") as db, db:
+                db.execute("INSERT INTO hosted_revocations VALUES ('a','h','account_key','disabled')")
+            raise RuntimeError("health check failed")
+
+        self.healthy.side_effect = fail_verification
+        self.execute()
+        self.assertEqual(self.phase(), "recovery_required")
+        self.assertIn("Cannot preserve changed hosted_revocations", self.result.read_text())
+        self.assertTrue(ops.already_draining())
+
+    def test_rehearsal_comparison_preserves_duplicate_counts_and_text_case(self):
+        self.set_drain(OPERATION, True)
+        original = self.state / "backup.sqlite3"
+        rehearsal = self.state / "migrated-runtime.sqlite3"
+        ops.backup_database(original)
+        with ops.open_db(ops.DATABASE, "rw") as db:
+            db.executescript("CREATE TABLE extra (value TEXT COLLATE NOCASE); INSERT INTO extra VALUES ('a'), ('a');")
+        ops.backup_database(rehearsal)
+        for change in ("DELETE FROM extra WHERE rowid=1", "UPDATE extra SET value='A' WHERE rowid=2"):
+            with self.subTest(change=change):
+                with ops.open_db(ops.DATABASE, "rw") as db, db:
+                    db.execute(change)
+                with self.assertRaisesRegex(RuntimeError, "Cannot preserve changed extra"):
+                    ops.restore_database(original)
+                with ops.open_db(ops.DATABASE, "rw") as db, db:
+                    db.execute("DELETE FROM extra")
+                    db.execute("INSERT INTO extra VALUES ('a'), ('a')")
+
+    def test_reopen_does_not_clear_new_teardown_fence(self):
+        def health(_, __, rollback=False):
+            if not rollback:
+                with ops.open_db(ops.DATABASE, "rw") as db, db:
+                    db.execute("""UPDATE admission_control SET teardown_fence_token=X'01',
+                               teardown_fence_operation_id='teardown', teardown_destroy_started=1""")
+                raise RuntimeError("health check failed")
+
+        self.healthy.side_effect = health
+        self.execute()
+        self.assertEqual(self.phase(), "rolled_back")
+        self.assertFalse(ops.already_draining())
+        self.assertTrue(ops.teardown_fenced())
+        self.assertEqual(json.loads(self.result.read_text())["admission"], "fenced")
+
+    def test_reopen_lost_reply_then_independent_drain_is_terminal(self):
+        def lost_reply(operation, draining):
+            self.set_drain(operation, draining)
+            if not draining:
+                self.set_drain("independent", True)
+                raise OSError("reply lost")
+
+        with patch.object(ops, "cordon", side_effect=lost_reply):
+            self.execute()
+        self.assertEqual(self.phase(), "verifying")
+        self.cordon.reset_mock()
+        self.execute()
+        self.cordon.assert_not_called()
+        self.assertEqual(self.phase(), "succeeded")
+        self.assertTrue(ops.already_draining())
+        self.assertEqual(json.loads(self.result.read_text())["admission"], "drained")
+
+    def kill_executor(self):
+        pid = os.fork()
+        if pid == 0:
+            try:
+                self.execute()
+            finally:
+                os._exit(1)
+        _, status = os.waitpid(pid, 0)
+        self.assertEqual(os.waitstatus_to_exitcode(status), -signal.SIGKILL)
+
+    def test_sigkill_during_pilot_wait_after_forward_or_rollback(self):
+        save = ops.save
+        for rollback in (False, True):
+            with self.subTest(rollback=rollback):
+                self.status.unlink(missing_ok=True)
+                self.result.unlink(missing_ok=True)
+                with ops.open_db(ops.DATABASE, "rw") as db, db:
+                    db.execute("DELETE FROM hosted_mutations")
+                    db.execute("UPDATE hosted_enrollment SET draining=0")
+
+                def kill_after_save(path, value, mode=0o600):
+                    save(path, value, mode)
+                    if path == self.result and value.get("admission") == "waiting_for_pilot":
+                        os.kill(os.getpid(), signal.SIGKILL)
+
+                def health(_, __, rollback=False):
+                    if fail_forward and not rollback:
+                        raise RuntimeError("local health failed")
+
+                fail_forward = rollback
+                self.healthy.side_effect = health
+                with (patch.object(ops, "save", side_effect=kill_after_save),
+                      patch.object(ops, "probe_pilot", side_effect=[True, False])):
+                    self.kill_executor()
+                self.assertTrue(ops.already_draining())
+                self.assertEqual(json.loads(self.result.read_text())["admission"], "waiting_for_pilot")
+                self.systemctl.reset_mock()
+                with patch.object(ops, "restore") as restore:
+                    with patch.object(ops, "probe_pilot", return_value=False):
+                        self.execute()
+                        self.assertTrue(ops.already_draining())
+                    self.execute()
+                    restore.assert_not_called()
+                self.systemctl.assert_not_called()
+                self.assertEqual(self.phase(), "rolled_back" if rollback else "succeeded")
+                self.assertFalse(ops.already_draining())
+
+    def test_forward_pilot_timeout_rolls_back_and_reopens_when_old_pilot_connects(self):
+        self.request["releases"]["pilot"] = PIN
+        clock = Mock(return_value=("boot", 10))
+        old_pilot = lambda *_args, **_kwargs: (ops.BIN / "pilot").read_bytes() == OLD
+        with patch.object(ops, "boot_time", clock), patch.object(ops, "probe_pilot", side_effect=old_pilot):
+            self.execute()
+            self.assertTrue(ops.already_draining())
+            clock.return_value = ("boot", 10 + ops.MAX_FORWARD_PILOT_WAIT_SECONDS)
+            self.execute()
+        self.assertEqual(self.phase(), "rolled_back")
+        self.assertEqual((ops.BIN / "pilot").read_bytes(), OLD)
+        self.assertEqual(json.loads(self.result.read_text())["reason"], "pilot_readiness_timeout")
+        self.assertFalse(ops.already_draining())
+
+    def test_forward_wait_survives_reboot_and_rollback_waits_through_console_outage(self):
+        clock = Mock(return_value=("first-boot", 10))
+        limit = ops.MAX_FORWARD_PILOT_WAIT_SECONDS
+        self.request["releases"]["pilot"] = PIN
+        with (patch.object(ops, "boot_time", clock),
+              patch.object(ops, "probe_pilot", side_effect=[True, False, False, False, False, True])):
+            self.execute()
+            clock.return_value = ("first-boot", 10 + limit - 5)
+            with patch.object(ops.time, "time", return_value=0):
+                self.execute()
+            self.assertEqual((ops.BIN / "pilot").read_bytes(), NEW)
+            clock.return_value = ("second-boot", 5)
+            self.execute()
+            self.assertEqual((ops.BIN / "pilot").read_bytes(), OLD)
+            self.assertEqual(self.runtime.read_bytes(), OLD)
+            self.assertFalse((self.state / "runtime-offline").exists())
+            self.assertEqual(json.loads(self.result.read_text())["pending_result"], "rolled_back")
+            self.assertTrue(ops.already_draining())
+            clock.return_value = ("second-boot", limit * 4)
+            self.systemctl.reset_mock()
+            self.execute()
+            self.assertEqual(json.loads(self.result.read_text())["admission"], "waiting_for_pilot")
+            self.assertTrue(ops.already_draining())
+            self.assertFalse((self.state / "runtime-offline").exists())
+            self.execute()
+            self.systemctl.assert_not_called()
+        self.assertEqual(self.phase(), "rolled_back")
+        self.assertFalse(ops.already_draining())
+
+    def test_sigkill_at_forward_pilot_limit_resumes_persisted_rollback(self):
+        clock = Mock(return_value=("boot", 1))
+        save = ops.save
+
+        def kill_after_rollback_intent(path, value, mode=0o600):
+            save(path, value, mode)
+            if path.name == "finish.json" and value.get("phase") == "rolling_back":
+                os.kill(os.getpid(), signal.SIGKILL)
+
+        with patch.object(ops, "boot_time", clock):
+            with patch.object(ops, "probe_pilot", side_effect=[True, False]):
+                self.execute()
+            clock.return_value = ("boot", 1 + ops.MAX_FORWARD_PILOT_WAIT_SECONDS)
+            with patch.object(ops, "save", side_effect=kill_after_rollback_intent):
+                self.kill_executor()
+            self.assertEqual(self.runtime.read_bytes(), NEW)
+            self.assertTrue(ops.already_draining())
+            self.execute()
+        self.assertEqual(self.phase(), "rolled_back")
+        self.assertEqual(json.loads(self.result.read_text())["reason"], "pilot_readiness_timeout")
+        self.assertFalse(ops.already_draining())
+
+    def test_sigkill_after_rollback_database_check_repeats_safely_for_both_variants(self):
+        restore = ops.restore_database
+        for schema in (9, 10):
+            with self.subTest(schema=schema):
+                self.status.unlink(missing_ok=True)
+                self.result.unlink(missing_ok=True)
+                with ops.open_db(ops.DATABASE, "rw") as db, db:
+                    db.execute("DELETE FROM hosted_mutations")
+                    db.execute("UPDATE hosted_enrollment SET draining=0")
+                if schema == 10:
+                    self.simulate_runtime_migration()
+
+                def health(_, __, rollback=False):
+                    if not rollback:
+                        with ops.open_db(ops.DATABASE, "rw") as db:
+                            db.execute(f"PRAGMA user_version={schema}")
+                        raise RuntimeError("local health failed")
+
+                def kill_after_restore(original):
+                    restore(original)
+                    os.kill(os.getpid(), signal.SIGKILL)
+
+                self.healthy.side_effect = health
+                with patch.object(ops, "restore_database", side_effect=kill_after_restore):
+                    self.kill_executor()
+                self.assertTrue(ops.already_draining())
+                self.execute()
+                self.assertEqual(self.phase(), "rolled_back")
+                self.assertFalse(ops.already_draining())
+                with ops.open_db(ops.DATABASE) as db:
+                    ops.check_database(db, 9)
+
+    def test_old_command_format_and_pilot_only_does_not_drain(self):
+        self.request["releases"] = {"pilot": PIN}
+        inbox = self.state / "inbox/request.json"
+        inbox.write_text(json.dumps(self.request))
+        with patch.object(ops.pwd, "getpwnam", return_value=Mock(pw_uid=os.getuid())):
+            self.assertEqual(ops.read_request(), self.request)
+            inbox.write_text(json.dumps({**self.request, "not_before_ms": 1000, "deadline_ms": 2000}))
+            self.assertEqual(ops.read_request()["deadline_ms"], 2000)
+            inbox.write_text(json.dumps({**self.request, "not_before_ms": 2000, "deadline_ms": 1000}))
+            with self.assertRaisesRegex(ValueError, "must follow"):
+                ops.read_request()
+        self.execute()
+        self.assertEqual(self.phase(), "succeeded")
+        self.assertEqual(self.runtime.read_bytes(), OLD)
+        self.cordon.assert_not_called()
+        self.systemctl.assert_called_once_with("systemctl", "restart", ops.PILOT)
+
+    def test_waits_until_not_before(self):
+        self.request.update(not_before_ms=2000, deadline_ms=4000)
+        with patch.object(ops.time, "time", return_value=1):
+            self.execute()
+        self.assertEqual(self.phase(), "queued")
+        self.assertFalse(ops.already_draining())
+        with patch.object(ops.time, "time", return_value=2):
+            self.execute()
+        self.assertEqual(self.phase(), "succeeded")
+
+    def test_deadline_reopens_and_reports_active_and_retained_without_deleting(self):
+        with ops.open_db(ops.DATABASE, "rw") as db, db:
+            self.insert_sandbox(db, "running")
+            self.insert_sandbox(db, "retained", dead=True, state="expired")
+        self.request["deadline_ms"] = 2000
+        with patch.object(ops.time, "time", return_value=1):
+            self.execute()
+        self.assertEqual(self.phase(), "draining")
+        self.assertTrue(ops.already_draining())
+        self.systemctl.assert_not_called()
+        with patch.object(ops.time, "time", return_value=2):
+            self.execute()
+        expected = {"active": 1, "retained": 1, "untracked": 0}
+        self.assertEqual(json.loads(self.result.read_text()),
+                         {"phase": "failed", "reason": "deadline_expired", "blockers": expected, "admission": "open"})
+        self.assertEqual(ops.blockers(), expected)
+        self.assertFalse(ops.already_draining())
+
+    def test_retained_record_blocks_cutover_and_persisted_request_survives_inbox_loss(self):
+        with ops.open_db(ops.DATABASE, "rw") as db, db:
+            self.insert_sandbox(db, "retained", dead=True, state="expired")
+        self.request["deadline_ms"] = 2000
+        with patch.object(ops, "read_request", return_value=self.request), patch.object(ops.time, "time", return_value=1):
+            ops.poll_inbox()
+        self.assertEqual(self.phase(), "draining")
+        self.systemctl.assert_not_called()
+        with patch.object(ops, "read_request", return_value=None), patch.object(ops.time, "time", return_value=2):
+            ops.poll_inbox()
+        self.assertEqual(self.phase(), "failed")
+        self.assertFalse(ops.already_draining())
+        self.assertEqual(ops.blockers()["retained"], 1)
+        self.assertFalse((self.state / "active.json").exists())
+
+    def test_disk_full_fails_before_draining(self):
+        with patch.object(ops.shutil, "disk_usage", return_value=Mock(free=4096)):
+            self.execute()
+        self.assertEqual(self.phase(), "failed")
+        self.assertIn("Insufficient disk space", self.result.read_text())
+        self.systemctl.assert_not_called()
+        self.cordon.assert_not_called()
+
+    def test_failed_migration_restarts_old_runtime_and_reopens(self):
+        def fail_probe(*args, **kwargs):
+            if len(args) >= 3 and args[1] == "check-state":
+                self.assertNotEqual(args[2], ops.DATABASE)
+                with ops.open_db(args[2], "rw") as db:
+                    db.execute("PRAGMA user_version=10")
+                raise subprocess.CalledProcessError(1, "check-state")
+        self.systemctl.side_effect = fail_probe
+        with (patch.object(ops, "test_migration", self.real_migration),
+              patch.object(ops, "probe_pilot", side_effect=[True, False])):
+            self.execute()
+        self.assertEqual(self.phase(), "rolled_back")
+        self.assertEqual(self.runtime.read_bytes(), OLD)
+        with ops.open_db(ops.DATABASE) as db:
+            ops.check_database(db, 9)
+        self.assertFalse(ops.already_draining())
+
+    def test_failed_verification_rolls_back_and_keeps_new_revocations(self):
+        def health(_, __, rollback=False):
+            if rollback:
+                return
+            with ops.open_db(ops.DATABASE, "rw") as db, db:
+                db.execute("INSERT INTO hosted_revocations VALUES ('a','h','grant','g')")
+                db.execute("INSERT INTO hosted_revocations VALUES ('a','h','grant','local')")
+                db.execute("INSERT INTO hosted_revocation_receipts VALUES ('a','h',1,'grant','g','now')")
+            raise RuntimeError("health check failed")
+
+        self.healthy.side_effect = health
+        self.execute()
+        self.execute()
+        self.assertEqual(self.phase(), "rolled_back")
+        self.assertEqual(self.runtime.read_bytes(), OLD)
+        with ops.open_db(ops.DATABASE) as db:
+            ops.check_database(db, 9)
+            self.assertEqual(db.execute("SELECT max(sequence) FROM hosted_revocation_receipts").fetchone(), (1,))
+            self.assertEqual(db.execute("SELECT count(*) FROM hosted_revocations").fetchone(), (2,))
+        self.assertFalse(ops.already_draining())
+
+    def test_failed_restore_stays_fenced(self):
+        self.healthy.side_effect = RuntimeError("health check failed")
+        with patch.object(ops, "restore_database", side_effect=OSError("restore failed")):
+            self.execute()
+        self.assertEqual(self.phase(), "recovery_required")
+        self.assertTrue(ops.already_draining())
+        self.assertTrue((self.state / "runtime-offline").exists())
+
+    def test_uncertain_reopen_retries_without_restoring(self):
+        def lost_reply(operation, draining):
+            self.set_drain(operation, draining)
+            if not draining:
+                raise OSError("reply lost")
+
+        with patch.object(ops, "cordon", side_effect=lost_reply):
+            self.execute()
+        self.assertEqual(self.phase(), "verifying")
+        self.assertIn("reopen_pending", self.result.read_text())
+        with patch.object(ops, "restore") as restore:
+            self.execute()
             restore.assert_not_called()
+        self.assertEqual(self.phase(), "succeeded")
+
+    def test_sigkill_resume_or_rollback_at_each_persisted_phase(self):
+        cases = (
+            ("intent.json", None, "succeeded"),
+            (self.status.name, "staging", "succeeded"),
+            ("prepared.json", None, "succeeded"),
+            (self.status.name, "draining", "succeeded"),
+            ("cordon", None, "succeeded"),
+            (self.status.name, "applying", "rolled_back"),
+            ("runtime-offline", True, "rolled_back"),
+            ("db-ready", True, "rolled_back"),
+            (self.status.name, "verifying", "rolled_back"),
+            ("finish.json", None, "succeeded"),
+            (self.result.name, None, "succeeded"),
+            (self.status.name, "succeeded", "succeeded"),
+        )
+        save = ops.save
+        for filename, expected, recovered in cases:
+            with self.subTest(filename=filename, expected=expected):
+                if self.status.exists():
+                    self.status.unlink()
+                self.result.unlink(missing_ok=True)
+                self.runtime.write_bytes(OLD)
+                with ops.open_db(ops.DATABASE, "rw") as db, db:
+                    db.execute("UPDATE hosted_enrollment SET draining=0")
+                    db.execute("DELETE FROM hosted_mutations")
+
+                def kill_after_save(path, value, mode=0o600):
+                    save(path, value, mode)
+                    if path.name == filename and (expected is None or value == expected):
+                        os.kill(os.getpid(), signal.SIGKILL)
+
+                with patch.object(ops, "save", side_effect=kill_after_save):
+                    self.kill_executor()
+                self.execute()
+                self.assertEqual(self.phase(), recovered)
+                self.assertEqual(self.runtime.read_bytes(), NEW if recovered == "succeeded" else OLD)
+                self.assertFalse(ops.already_draining())
