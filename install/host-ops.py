@@ -50,6 +50,12 @@ DIGEST = re.compile(r"[0-9a-f]{64}")
 IDENTIFIER = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}")
 OP_ID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 MAX_DRAIN_SECONDS = 24 * 60 * 60
+DEFAULT_UPGRADE_MS = 2 * 60 * 60 * 1000
+SEMVER = re.compile(
+    r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)"
+    r"(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?"
+    r"(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?"
+)
 MAX_FORWARD_PILOT_WAIT_SECONDS = 15 * 60
 DISK_RESERVE = 64 * 1024 * 1024
 OP_ERRORS = (OSError, ValueError, TypeError, RuntimeError, KeyError, sqlite3.Error,
@@ -118,8 +124,10 @@ def read_inbox(name):
 
 def read_request():
     request = read_inbox("request.json")
-    if request is None:
-        return None
+    return None if request is None else validate_request(request)
+
+
+def validate_request(request):
     required = {"kind", "id", "releases"}
     if isinstance(request, dict) and "protocol" in request:
         if type(request["protocol"]) is not int or request["protocol"] != PROTOCOL:
@@ -138,6 +146,7 @@ def read_request():
             raise ValueError(f"Invalid {field}")
     if request.get("not_before_ms", 0) >= request.get("deadline_ms", 2**53):
         raise ValueError("The deadline must follow not-before")
+    validate_releases(request["releases"])
     return request
 
 
@@ -160,15 +169,21 @@ def local_pins():
     return pins
 
 
-def check_pins(releases):
+def validate_releases(releases):
     if not isinstance(releases, dict) or not releases or releases.keys() - {"pilot", "runtime"}:
         raise ValueError("Invalid release selection")
-    policies = local_pins()
     for component, pin in releases.items():
         if (not isinstance(pin, dict) or pin.keys() != {"tag", "sha256"}
                 or not isinstance(pin["tag"], str) or not TAGS.fullmatch(pin["tag"])
-                or not isinstance(pin["sha256"], str) or not DIGEST.fullmatch(pin["sha256"])
-                or policies.get(component, {}).get(pin["tag"]) != pin["sha256"]):
+                or not isinstance(pin["sha256"], str) or not DIGEST.fullmatch(pin["sha256"])):
+            raise ValueError(f"Invalid {component} release pin")
+
+
+def check_pins(releases):
+    validate_releases(releases)
+    policies = local_pins()
+    for component, pin in releases.items():
+        if policies.get(component, {}).get(pin["tag"]) != pin["sha256"]:
             raise ValueError(f"The {component} release is missing an approved local pin")
 
 
@@ -205,6 +220,32 @@ def version(binary, component):
     if len(fields) < 2 or fields[0] != component:
         raise ValueError(f"Could not read the {component} version")
     return fields[1]
+
+
+def semver_key(value):
+    match = SEMVER.fullmatch(value)
+    if not match:
+        raise ValueError(f"Cannot order release version {value!r}")
+    pre = []
+    for identifier in match[4].split(".") if match[4] else ():
+        if identifier.isdigit():
+            if len(identifier) > 1 and identifier.startswith("0"):
+                raise ValueError(f"Cannot order release version {value!r}")
+            pre.append((0, int(identifier)))
+        else:
+            pre.append((1, identifier))
+    return tuple(map(int, match.groups()[:3])), match[4] is None, pre
+
+
+def check_no_downgrades(releases, installed):
+    for component, pin in releases.items():
+        if semver_key(pin["tag"][1:]) < semver_key(installed[component]):
+            raise ValueError(f"Downgrade refused for {component}: {installed[component]} to {pin['tag']}")
+
+
+def installed_versions():
+    return {component: version(BIN / binary, binary)
+            for component, binary in (("runtime", "paperplanes"), ("pilot", "pilot"))}
 
 
 def sandbox_path():
@@ -717,8 +758,9 @@ def apply(work, releases, baseline, progress, expired):
     return True
 
 
-def execute(request):
+def execute(request, *, accepted_deadline=None):
     operation = request["id"]
+    approved = request.get("protocol") == PROTOCOL
     status = STATE / "status" / f"{operation}.json"
     previous = json.loads(status.read_text()) if status.exists() else "queued"
     work = STATE / "work" / operation
@@ -768,11 +810,22 @@ def execute(request):
         progress(changed_host)
         return False
 
+    deadline = request.get("deadline_ms", accepted_deadline)
+    if approved and deadline is None:
+        clock = work / "deadline.json"
+        if not clock.exists():
+            start = request.get("not_before_ms", int(time.time() * 1000))
+            # Preserve the elapsed drain time of an operation from the earlier executor.
+            if "not_before_ms" not in request and marker.exists():
+                start = int(json.loads(marker.read_text()) * 1000)
+            save(clock, start + DEFAULT_UPGRADE_MS)
+        deadline = json.loads(clock.read_text())
+
     def expired():
-        deadline = request.get("deadline_ms")
-        if deadline is None and marker.exists():
-            deadline = (json.loads(marker.read_text()) + MAX_DRAIN_SECONDS) * 1000
-        return deadline is not None and time.time() * 1000 >= deadline
+        cutoff = deadline
+        if not approved and cutoff is None and marker.exists():
+            cutoff = (json.loads(marker.read_text()) + MAX_DRAIN_SECONDS) * 1000
+        return cutoff is not None and time.time() * 1000 >= cutoff
 
     def finish(phase, reason, counts=None, await_pilot=False):
         result = {"phase": phase, "reason": reason, "blockers": counts}
@@ -788,10 +841,36 @@ def execute(request):
         if result["phase"] == "rolling_back":
             recover(result["reason"])
             return
-        if result.pop("await_pilot", False):
+        await_pilot = result.pop("await_pilot", False)
+        reopened = work / "reopened.json"
+
+        def reopen_pending(error):
+            save(status.with_suffix(".result.json"), {**result, "admission": "reopen_pending"}, 0o644)
+            print(f"Host operation {operation} is retrying admission reopen: {error}", file=sys.stderr)
+
+        admission = "unchanged"
+        needs_reopen = marker.exists()
+        if approved and needs_reopen:
+            try:
+                if reopened.exists():
+                    admission = json.loads(reopened.read_text())
+                    needs_reopen = False
+                elif admission_after_other_drain(operation):
+                    admission = "drained"
+                    needs_reopen = False
+                elif not already_draining():
+                    # The open RPC may have committed before its caller lost the reply.
+                    admission = "fenced" if teardown_fenced() else "open"
+                    needs_reopen = False
+            except OP_ERRORS as error:
+                reopen_pending(error)
+                return
+
+        if (await_pilot and (not approved or not marker.exists() or needs_reopen)
+                or approved and needs_reopen):
             baseline = json.loads(prepared.read_text())
             rollback = result["phase"] == "rolled_back"
-            if not rollback:
+            if await_pilot and not rollback:
                 try:
                     expired_wait = forward_pilot_wait_expired(work / "pilot-wait.json")
                 except OP_ERRORS as error:
@@ -800,18 +879,19 @@ def execute(request):
                 if expired_wait:
                     begin_rollback("pilot_readiness_timeout")
                     return
-            try:
-                wait_healthy(releases, baseline, rollback=rollback)
-            except OP_ERRORS as error:
-                if rollback:
-                    recovery_required(error)
-                else:
-                    begin_rollback(str(error))
-                return
+            if await_pilot:
+                try:
+                    wait_healthy(releases, baseline, rollback=rollback)
+                except OP_ERRORS as error:
+                    if rollback:
+                        recovery_required(error)
+                    else:
+                        begin_rollback(str(error))
+                    return
             connected = False
             try:
                 connected = probe_pilot(baseline["enrollment"]["identity"],
-                                        reconciled=not rollback or baseline["reconciled"])
+                                        reconciled=approved or not rollback or baseline["reconciled"])
             except OP_ERRORS as error:
                 print(f"Host operation {operation} could not check Pilot readiness: {error}", file=sys.stderr)
             if not connected:
@@ -819,12 +899,11 @@ def execute(request):
                      {**result, "phase": "verifying", "pending_result": result["phase"],
                       "admission": "waiting_for_pilot"}, 0o644)
                 return
-            # From here an open request can commit even if its reply is lost.
-            save(final, result)
+            if not approved:
+                save(final, result)
 
-        admission = "unchanged"
         try:
-            if marker.exists():
+            if needs_reopen:
                 if not admission_after_other_drain(operation):
                     cordon(operation, False)
                 if admission_after_other_drain(operation):
@@ -833,9 +912,10 @@ def execute(request):
                     raise RuntimeError("The hosted drain did not reopen")
                 else:
                     admission = "fenced" if teardown_fenced() else "open"
+            if approved and marker.exists() and not reopened.exists():
+                save(reopened, admission)
         except OP_ERRORS as error:
-            save(status.with_suffix(".result.json"), {**result, "admission": "reopen_pending"}, 0o644)
-            print(f"Host operation {operation} is retrying admission reopen: {error}", file=sys.stderr)
+            reopen_pending(error)
             return
         save(status.with_suffix(".result.json"), {**result, "admission": admission}, 0o644)
         progress(result["phase"])
@@ -894,28 +974,30 @@ def execute(request):
         if interrupted_cutover():
             begin_rollback("interrupted_cutover")
             return
-        if (request.get("protocol") == PROTOCOL and previous == "queued"
-                and "not_before_ms" in request and cancellation_requested(operation)):
-            finish("cancelled", "cancelled_before_start")
-            return
-        if expired():
+        waiting = time.time() * 1000 < request.get("not_before_ms", 0)
+        deadline_passed = expired()
+        if approved and previous == "queued":
+            if cancellation_requested(operation):
+                finish("cancelled", "cancelled_before_start")
+                return
+            if not waiting and not deadline_passed:
+                # The persisted phase is the only cancellation cutoff.
+                progress("staging")
+        if deadline_passed:
             cancel()
             return
-        if time.time() * 1000 < request.get("not_before_ms", 0):
+        if waiting:
             return
         check_pins(releases)
         if not prepared.exists():
-            if previous != "draining":
+            if not approved and previous != "draining":
                 progress("staging")
-            if (request.get("protocol") == PROTOCOL and previous == "queued"
-                    and "not_before_ms" in request and cancellation_requested(operation)):
-                finish("cancelled", "cancelled_before_start")
-                return
+            versions = installed_versions()
+            if approved:
+                check_no_downgrades(releases, versions)
             stage(work, releases)
             preflight_space(work, releases)
             enrollment = enrollment_state()
-            versions = {component: version(BIN / binary, binary)
-                        for component, binary in (("runtime", "paperplanes"), ("pilot", "pilot"))}
             reconciled = probe_pilot(enrollment["identity"], reconciled=True)
             if not reconciled and (request.get("protocol") == PROTOCOL or "pilot" not in releases):
                 raise RuntimeError("Pilot does not report a reconciled hosted session")
@@ -949,6 +1031,8 @@ def execute(request):
             return
         if not check_target():
             return
+        if approved:
+            check_no_downgrades(releases, installed_versions())
         progress("applying")
         if apply(work, releases, json.loads(prepared.read_text()), progress, expired):
             finish("succeeded", "verified", await_pilot=True)
@@ -989,21 +1073,44 @@ def enable():
 
 
 def poll_inbox():
-    active = STATE / "active.json"
-    request = json.loads(active.read_text()) if active.exists() else read_request()
+    legacy = STATE / "active.json"
+    active = STATE / "active-v2.json"
+    accepted_deadline = None
+    if legacy.exists():
+        request = json.loads(legacy.read_text())
+        if request.get("protocol") == PROTOCOL:
+            if active.exists():
+                raise RuntimeError("Conflicting host operations active records")
+            legacy.replace(active)
+            sync_directory(STATE)
+        else:
+            active = legacy
+    elif active.exists():
+        record = json.loads(active.read_text())
+        if "request" in record:
+            request = record["request"]
+            accepted_deadline = record["deadline_ms"]
+        else:
+            request = record  # An active v2 request migrated from active.json.
+    else:
+        request = read_request()
     if request is None:
         return
     status = STATE / "status" / f"{request['id']}.json"
     if not active.exists():
-        if request.get("protocol") != PROTOCOL:
-            if not status.exists():
-                save(status.with_suffix(".result.json"),
-                     {"phase": "failed", "reason": "owner_approval_protocol_required",
-                      "admission": "unchanged"}, 0o644)
-                save(status, "failed", 0o644)
+        if status.exists() and json.loads(status.read_text()) in TERMINAL:
             return
-        save(active, request)
-    execute(request)
+        if request.get("protocol") != PROTOCOL:
+            save(status.with_suffix(".result.json"),
+                 {"phase": "failed", "reason": "owner_approval_protocol_required",
+                  "admission": "unchanged"}, 0o644)
+            save(status, "failed", 0o644)
+            return
+        # The old executable treats active.json as trusted and skips wire validation.
+        start = request.get("not_before_ms", int(time.time() * 1000))
+        accepted_deadline = request.get("deadline_ms", start + DEFAULT_UPGRADE_MS)
+        save(active, {"request": request, "deadline_ms": accepted_deadline})
+    execute(request, accepted_deadline=accepted_deadline)
     if status.exists() and json.loads(status.read_text()) in TERMINAL - {"recovery_required"}:
         active.unlink()
         sync_directory(STATE)

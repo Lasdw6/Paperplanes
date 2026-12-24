@@ -7,7 +7,7 @@ only the data paths to the data listener. Use a dedicated origin and preserve th
 request path without rewriting it. The runtime validates proofs against the
 configured HTTPS origin and request path. It ignores forwarding headers.
 
-Start the runtime with `paperplanes server --token-file Ã¢â‚¬Â¦ --hosted-config Ã¢â‚¬Â¦`.
+Start the runtime with `paperplanes server --token-file ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â¦ --hosted-config ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â¦`.
 Use the same runtime database and workload profiles as the standalone server.
 The enrollment configuration is JSON. Relative file paths resolve beside that
 file. A database accepts one enrollment account, host, and data origin.
@@ -94,14 +94,20 @@ admission open.
 
 An operation can carry `not_before_ms` and `deadline_ms`, both Unix timestamps
 in milliseconds. The executor starts work on or after not-before and cancels
-if it has yet to begin replacing files at the deadline. With no deadline it
-allows 24 hours from the start of the runtime drain. After a cutover begins,
-verification or rollback runs to completion. A deadline cancellation reopens
-admission. Its result gives the active, retained, and untracked blocker counts
-when the runtime and node can report them.
+if it has yet to begin replacing files at the deadline. For protocol 2, the
+default is two hours from the scheduled start or, for an immediate job, from
+the executor's acceptance. The timer persists that deadline alongside the job
+and applies it to Pilot-only and runtime upgrades. An explicit deadline is
+used as submitted. Verification or rollback continues after cutover starts.
+A deadline cancellation reopens admission once Pilot has reconciled. Its
+result gives the active, retained, and untracked blocker counts when available.
 
-The operation uses locally approved release digests. The runtime bundle must
-include its compatibility manifest and support `paperplanes check-state`.
+The executor requires the requested digest and tag in the host's root-owned
+release pins, and protocol 2 refuses older releases even if they are pinned.
+The Console displays the passkey prompt and can misrepresent the pinned
+release or schedule it asks the owner to sign. It cannot use that approval to
+install an unpinned binary. The runtime bundle must include its compatibility
+manifest and support `paperplanes check-state`.
 The executor checks disk space for staging and rollback, makes and checks a
 SQLite backup with the runtime stopped, then runs the release's migration on
 a throwaway copy. Before reopening it checks the running versions, runtime
@@ -116,11 +122,17 @@ independently installed owner passkey before writing a protocol 2 request
 to the inbox. The executor rejects fresh requests from the older unsigned
 protocol. It can finish a previously accepted operation from its root-owned
 active record. Protocol 2 requests remain bound to the approved account and
-host if the machine is re-enrolled before a scheduled cutover. Guided setup must explicitly install owner and release trust
-before enabling the timer.
+host if the machine is re-enrolled before a scheduled cutover. Guided setup
+must explicitly install owner and release trust before enabling the timer.
 
-The timer resumes unfinished work after a restart. If cutover fails or is
-interrupted before verification, the executor restores the previous files and
+The timer resumes unfinished work after a restart. Protocol 2 jobs are stored
+in `active-v2.json`. The legacy executable cannot load that record or
+accept a protocol 2 inbox request. Cutover and rollback replace only the
+selected component binaries and assets. They keep the protocol 2 executor
+installed so it can finish reopening admission. If an administrator replaces
+the executor manually, restore protocol 2 before resuming an active job.
+If cutover fails or is interrupted before verification, the executor restores
+the previous files and
 keeps the live SQLite database if it is healthy and still has the previous
 schema. This preserves signer retirements, revocations, spent proofs, leases,
 deletion records, and fences written during cutover. For a schema or version
@@ -136,18 +148,21 @@ The new release has 15 minutes to establish Pilot readiness. Reboots keep
 the recorded wait and changes to the wall clock have no effect. If the new
 release times out, the executor rolls it back. After rollback it keeps the
 old versions running and waits for Pilot with admission closed.
-`reopen_pending` means the executor is retrying admission reopen. A terminal
-result can show `drained` for a later drain or `fenced` for a teardown fence.
-Blocker counts are updated during the drain. A cancellation request can
-cancel a scheduled job until staging starts. The executor publishes
-`cancelled` after checking the marker. Keep status files across upgrades and
+`reopen_pending` means the executor is retrying admission reopen. Each
+uncommitted attempt requires reconciliation for the current Pilot session.
+If the previous attempt already reopened admission, the executor records the
+result without sending another open request. A terminal result can show
+`drained` for a later drain or `fenced` for a teardown fence. Blocker counts
+are updated during the drain. A queued job can be cancelled until the
+executor persists `staging`. Keep terminal status files across upgrades and
 recovery because Pilot uses them as receipts for spent operation IDs.
 
 ### Clear a recovery-required operation
 
 1. Stop `paperplanes-host-ops.timer` and `paperplanes-host-ops.service`. Read
-   the operation ID from `/var/lib/paperplanes-host-ops/active.json` and confirm
-   its status is `recovery_required`. Keep the matching `work/<id>/` directory,
+   the operation ID from the request inside
+   `/var/lib/paperplanes-host-ops/active-v2.json` (or `active.json` for a legacy
+   operation) and confirm its status is `recovery_required`. Keep the matching `work/<id>/` directory,
    status files, live SQLite database and any WAL for investigation.
 2. Repair the files and database as a compatible pair while the runtime is
    stopped. Preserve or reconcile every authorization change in the live
@@ -158,8 +173,9 @@ recovery because Pilot uses them as receipts for spent operation IDs.
    health, enrollment, sandbox limits, and Pilot reconciliation.
 3. Resolve the failed operation in the control plane. Stop `pilot.service`
    before clearing the inbox. If `inbox/request.json` exists, confirm its ID
-   matches `active.json`, then move it into `work/<id>/` for the recovery record.
-   Move `active.json` into that directory as well and keep the terminal status.
+   matches the active record, then move it into `work/<id>/` for the recovery
+   record. Move the active record into that directory and keep the terminal
+   status.
    Start Pilot and the host operations timer. Reopen with a fresh
    `PUT /hosted/v1/drain` mutation only after readiness checks pass and any
    later drain or teardown has been resolved.
