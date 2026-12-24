@@ -10,25 +10,26 @@ that it can create a KVM VM before making system changes.
 ## Check out and verify the release
 
 Use one Bash session for the install and verification. Check out the installer
-from the [runtime pre-release](https://github.com/Lasdw6/Paperplanes/releases/tag/v0.1.0-alpha.19)
+from the [runtime pre-release](https://github.com/Lasdw6/Paperplanes/releases/tag/v0.1.0-alpha.20)
 and verify the release's checksum file against the pinned SHA-256 below.
 
 ~~~bash
 sudo apt-get update
 sudo apt-get install -y ca-certificates curl git jq openssl python3
-git clone --branch v0.1.0-alpha.19 --depth 1 https://github.com/Lasdw6/Paperplanes.git
+git clone --branch v0.1.0-alpha.20 --depth 1 https://github.com/Lasdw6/Paperplanes.git
 cd Paperplanes
-checksums_sha256=29882ba878cfbccb7188e94d893c3810561241b5da6b51fc7a0596820a7f57dc
+checksums_sha256=05e6e0f016773a8b4c8122c89e7e17706c8283806afd7cd562209e2670f359f0
 checksums=$(mktemp)
-curl -fsSL https://github.com/Lasdw6/Paperplanes/releases/download/v0.1.0-alpha.19/SHA256SUMS \
+curl -fsSL https://github.com/Lasdw6/Paperplanes/releases/download/v0.1.0-alpha.20/SHA256SUMS \
     -o "$checksums" &&
     printf '%s  %s\n' "$checksums_sha256" "$checksums" | sha256sum --check --strict
 ~~~
 
-Continue only if the check prints `OK`. This release has seven assets.
-The alpha.19 release includes `SHA256SUMS` and the six files it covers.
+Continue only if the check prints `OK`. This release has eight assets.
+The alpha.20 release includes `SHA256SUMS` and the seven files it covers.
 They are `paperplanes`, `pp-guest`, `vmlinux`, `rootfs.ext4.zst`,
-`guest-protocol`, and `upgrade-compat.json`.
+`guest-protocol`, `upgrade-compat.json`, and
+`paperplanes-host-upgrade-linux-x86_64.tar.gz`.
 
 ## Create runtime tokens
 
@@ -125,7 +126,7 @@ download of `SHA256SUMS` against the pin before verifying the prebuilt
 binaries, guest kernel, root filesystem, and compatibility files.
 
 ~~~bash
-sudo bash install/install.sh --release v0.1.0-alpha.19 \
+sudo bash install/install.sh --release v0.1.0-alpha.20 \
     --release-checksums-sha256 "${checksums_sha256:?Verify SHA256SUMS first}" \
     --token-config "$token_dir/runtime-tokens.json"
 ~~~
@@ -516,7 +517,7 @@ directory, check for duplicates with
 any duplicate it prints.
 
 - **Drain and reinstall** when upgrading from `v0.1.0-alpha.11` to
-  `v0.1.0-alpha.19`. Alpha.11 lacks the live reattach manifest. Also drain
+  `v0.1.0-alpha.20`. Alpha.11 lacks the live reattach manifest. Also drain
   for incompatible releases, hosted runtimes, or changes to units, host
   configuration, tokens, or profiles. For hosted runtimes, first
   [drain hosted admissions](hosted-runtime.md) with `PUT /hosted/v1/drain`.
@@ -537,7 +538,7 @@ any duplicate it prints.
 Run this command for either path.
 
 ~~~bash
-sudo bash install/install.sh --release v0.1.0-alpha.19 \
+sudo bash install/install.sh --release v0.1.0-alpha.20 \
     --release-checksums-sha256 "${checksums_sha256:?Verify SHA256SUMS first}"
 ~~~
 
@@ -549,7 +550,7 @@ upgrade, confirm that the original sandbox IDs still respond.
 
 To update an existing Pilot on the same host, use the [Pilot binary install
 steps](https://github.com/Lasdw6/paperplanes-pilot/blob/main/docs/install.md#1-verify-and-install-the-pilot-binary)
-with `version=v0.1.0-alpha.9`. Preserve the enrollment and journal. For hosted
+with `version=v0.1.0-alpha.10`. Preserve the enrollment and journal. For hosted
 installations, follow the [authority key and state upgrade instructions](https://github.com/Lasdw6/paperplanes-pilot/blob/main/docs/hosted-enrollment.md)
 before restarting Pilot. Check `sudo -u pilot pilot check-config`, restart
 `pilot.service`, and verify `sudo pilot status`.
@@ -785,9 +786,9 @@ paperplanes-node -u paperplanes-server</code>.
 
 ## Connect to the Paperplanes console
 
-Pair runtime `v0.1.0-alpha.19` with Pilot `v0.1.0-alpha.9`. Follow the
+Pair runtime `v0.1.0-alpha.20` with Pilot `v0.1.0-alpha.10`. Follow the
 [Pilot install guide](https://github.com/Lasdw6/paperplanes-pilot/blob/main/docs/install.md)
-on this host. Set `version=v0.1.0-alpha.9`, download the enrollment bundle
+on this host. Set `version=v0.1.0-alpha.10`, download the enrollment bundle
 from **Settings → Self-hosted fleet**, and supply the separate
 `operate` and `admin` bearer values at the setup prompts. Keep the runtime on
 loopback. Pilot defaults to read-only access. To create sandboxes from Fleet,
@@ -865,8 +866,8 @@ The file is a map from component to tag to digest:
 
 ~~~json
 {
-  "pilot": { "v0.1.0-alpha.9": "104d668fc0c93193eb743d0946e0d69b38cdf780e402247205b95fd11715b0fa" },
-  "runtime": { "v0.1.0-alpha.19": "29882ba878cfbccb7188e94d893c3810561241b5da6b51fc7a0596820a7f57dc" }
+  "pilot": { "v0.1.0-alpha.10": "843692403c6fa42f1ca745b5d7340361ec83eea6361efba328d96eb6a2e9eb2f" },
+  "runtime": { "v0.1.0-alpha.20": "05e6e0f016773a8b4c8122c89e7e17706c8283806afd7cd562209e2670f359f0" }
 }
 ~~~
 
