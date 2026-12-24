@@ -323,6 +323,33 @@ def already_draining():
         return bool(row[0])
 
 
+def admission_after_other_drain(operation):
+    with open_db(DATABASE) as db:
+        if db.execute("SELECT draining FROM hosted_enrollment").fetchall() != [(1,)]:
+            return False
+        return db.execute("""
+            SELECT NOT EXISTS (
+                SELECT 1 FROM hosted_mutations WHERE purpose = 'drain' AND mutation_id = ?
+            ) OR EXISTS (
+                SELECT 1 FROM hosted_mutations AS ours JOIN hosted_mutations AS later
+                USING (account_id, host_id, purpose, resource_id)
+                WHERE ours.purpose = 'drain' AND ours.mutation_id IN (?, ?)
+                  AND later.rowid > ours.rowid AND later.mutation_id NOT IN (?, ?)
+            )
+        """, (f"{operation}-drain",) + (f"{operation}-drain", f"{operation}-open") * 2).fetchone()[0]
+
+
+def teardown_fenced():
+    with open_db(DATABASE) as db:
+        return db.execute("""
+            SELECT EXISTS (
+                SELECT 1 FROM admission_control
+                WHERE teardown_fence_token IS NOT NULL
+                  AND (teardown_destroy_started = 1 OR teardown_fence_expires_at_ms > ?)
+            )
+        """, (int(time.time() * 1000),)).fetchone()[0]
+
+
 def managed_files(releases):
     files = {}
     if "pilot" in releases:
@@ -444,14 +471,12 @@ def wait_healthy(releases, baseline, *, rollback=False):
             if (health.get("status") == "ok" and recovery.get("degraded") is False
                     and recovery.get("reconciliation", {}).get("status") == "ok"
                     and local("/hosted/v1/capacity", port=8081, token=LIFECYCLE)
-                    and enrollment_state() == baseline["enrollment"]
-                    and probe_pilot(baseline["enrollment"]["identity"],
-                                    reconciled=not rollback or baseline["reconciled"])):
+                    and enrollment_state() == baseline["enrollment"]):
                 return
         except OP_ERRORS:
             pass
         time.sleep(2)
-    raise RuntimeError("Could not verify runtime health, enrollment, sandbox ceiling and Pilot readiness")
+    raise RuntimeError("Could not verify local service health, enrollment and sandbox ceiling")
 
 
 def check_database(db, schema=None):
@@ -486,30 +511,46 @@ def test_migration(work, original):
 
 
 def restore_database(original):
+    # A compatible live database already contains the complete authorization
+    # state, including updates and deletions made after the backup.
+    with open_db(DATABASE) as live:
+        check_database(live)
+        if live.execute("SELECT draining FROM hosted_enrollment").fetchall() != [(1,)]:
+            raise RuntimeError("The live database is missing the hosted drain")
+        live.execute("ATTACH DATABASE ? AS original", (f"{original.as_uri()}?mode=ro",))
+        schema = "SELECT type, name, tbl_name, sql FROM {}.sqlite_schema ORDER BY type, name"
+        old_schema = live.execute(schema.format("original")).fetchall()
+        if live.execute(schema.format("main")).fetchall() != old_schema:
+            raise RuntimeError("Cannot roll back a changed SQLite schema safely")
+        for table in ("hosted_revocations", "hosted_revocation_receipts", "hosted_signer_set_receipts"):
+            if live.execute(f"SELECT * FROM original.{table} EXCEPT SELECT * FROM main.{table}").fetchone():
+                raise RuntimeError(f"The live database lost durable records from {table}")
+        if live.execute("""
+            SELECT 1 FROM original.hosted_data_pins AS old LEFT JOIN main.hosted_data_pins AS current
+            USING (account_id, host_id)
+            WHERE current.fingerprint IS NULL OR current.fingerprint != old.fingerprint
+               OR current.last_proof_time < old.last_proof_time
+        """).fetchone():
+            raise RuntimeError("The live database lost the pinned trust root or proof watermark")
+        if live.execute("PRAGMA user_version").fetchone() == live.execute("PRAGMA original.user_version").fetchone():
+            return
+
+        # A version-only migration can be reversed using the backup if it
+        # contains exactly the live data. A row change requires an operator.
+        for kind, table, _, _ in old_schema:
+            if kind != "table":
+                continue
+            quoted = '"' + table.replace('"', '""') + '"'
+            for source, target in (("main", "original"), ("original", "main")):
+                if live.execute(f"SELECT * FROM {source}.{quoted} EXCEPT SELECT * FROM {target}.{quoted}").fetchone():
+                    raise RuntimeError(f"Cannot preserve changed {table} across SQLite versions")
+
     def prepare(temp):
         shutil.copyfile(original, temp)
-        with open_db(temp, "rw") as restored:
-            restored.execute("PRAGMA foreign_keys=ON")
-            restored.execute("ATTACH DATABASE ? AS live", (f"{DATABASE.as_uri()}?mode=ro",))
-            with restored:
-                for table, columns in (
-                    ("hosted_revocations", "account_id, host_id, kind, subject_id"),
-                    ("hosted_revocation_receipts",
-                     "account_id, host_id, sequence, kind, subject_id, applied_at"),
-                ):
-                    restored.execute(f"""
-                        INSERT INTO main.{table} ({columns})
-                        SELECT {columns} FROM live.{table} WHERE true
-                        ON CONFLICT DO NOTHING
-                    """)
-                    if restored.execute(f"""
-                        SELECT {columns} FROM live.{table} EXCEPT SELECT {columns} FROM main.{table}
-                    """).fetchone() is not None:
-                        raise RuntimeError(f"Rollback could not preserve {table}")
-                check_database(restored)
-                if restored.execute("SELECT draining FROM hosted_enrollment").fetchall() != [(1,)]:
-                    raise RuntimeError("Rollback database is missing the hosted drain")
-            restored.execute("DETACH DATABASE live")
+        with open_db(temp) as restored:
+            check_database(restored)
+            if restored.execute("SELECT draining FROM hosted_enrollment").fetchall() != [(1,)]:
+                raise RuntimeError("Rollback database is missing the hosted drain")
         shutil.chown(temp, user="paperplanes", group="paperplanes")
         # Preserve any committed WAL writes even if we crash before the rename.
         with open_db(DATABASE, "rw") as live:
@@ -623,23 +664,58 @@ def execute(request):
             deadline = (json.loads(marker.read_text()) + MAX_DRAIN_SECONDS) * 1000
         return deadline is not None and time.time() * 1000 >= deadline
 
-    def finish(phase, reason, counts=None):
-        # From here an open request can have committed even if its reply is lost.
-        save(final, {"phase": phase, "reason": reason, "blockers": counts})
+    def finish(phase, reason, counts=None, await_pilot=False):
+        result = {"phase": phase, "reason": reason, "blockers": counts}
+        if await_pilot:
+            result["await_pilot"] = True
+        save(final, result)
         publish()
 
     def publish():
         result = json.loads(final.read_text())
+        if result.pop("await_pilot", False):
+            baseline = json.loads(prepared.read_text())
+            rollback = result["phase"] == "rolled_back"
+            try:
+                wait_healthy(releases, baseline, rollback=rollback)
+            except OP_ERRORS as error:
+                if rollback:
+                    recovery_required(error)
+                else:
+                    final.unlink()
+                    sync_directory(work)
+                    recover(str(error))
+                return
+            connected = False
+            try:
+                connected = probe_pilot(baseline["enrollment"]["identity"],
+                                        reconciled=not rollback or baseline["reconciled"])
+            except OP_ERRORS as error:
+                print(f"Host operation {operation} could not check Pilot readiness: {error}", file=sys.stderr)
+            if not connected:
+                save(status.with_suffix(".result.json"),
+                     {**result, "phase": "verifying", "pending_result": result["phase"],
+                      "admission": "waiting_for_pilot"}, 0o644)
+                return
+            # From here an open request can commit even if its reply is lost.
+            save(final, result)
+
+        admission = "unchanged"
         try:
             if marker.exists():
-                cordon(operation, False)
-                if already_draining():
+                if not admission_after_other_drain(operation):
+                    cordon(operation, False)
+                if admission_after_other_drain(operation):
+                    admission = "drained"
+                elif already_draining():
                     raise RuntimeError("The hosted drain did not reopen")
+                else:
+                    admission = "fenced" if teardown_fenced() else "open"
         except OP_ERRORS as error:
             save(status.with_suffix(".result.json"), {**result, "admission": "reopen_pending"}, 0o644)
             print(f"Host operation {operation} is retrying admission reopen: {error}", file=sys.stderr)
             return
-        save(status.with_suffix(".result.json"), {**result, "admission": "open" if marker.exists() else "unchanged"}, 0o644)
+        save(status.with_suffix(".result.json"), {**result, "admission": admission}, 0o644)
         progress(result["phase"])
         shutil.rmtree(work)
 
@@ -661,18 +737,22 @@ def execute(request):
             baseline = json.loads(prepared.read_text())
             restore(work, releases, baseline)
         except OP_ERRORS as error:
-            print(f"Host operation {operation} needs operator recovery: {error}", file=sys.stderr)
-            if "runtime" in releases and (work / "db-ready").exists():
-                try:
-                    prevent_runtime_start()
-                    run("systemctl", "stop", SERVER)
-                except OP_ERRORS as fence_error:
-                    print(f"Host operation {operation} could not stop the runtime: {fence_error}", file=sys.stderr)
-            save(status.with_suffix(".result.json"),
-                 {"phase": "recovery_required", "reason": str(error)}, 0o644)
-            progress("recovery_required")
+            recovery_required(error)
             return
-        finish("rolled_back", reason)
+        touched_files = (work / "db-ready").exists() or (work / "pilot-ready").exists()
+        finish("rolled_back", reason, await_pilot=touched_files)
+
+    def recovery_required(error):
+        print(f"Host operation {operation} needs operator recovery: {error}", file=sys.stderr)
+        if "runtime" in releases and (work / "db-ready").exists():
+            try:
+                prevent_runtime_start()
+                run("systemctl", "stop", SERVER)
+            except OP_ERRORS as fence_error:
+                print(f"Host operation {operation} could not stop the runtime: {fence_error}", file=sys.stderr)
+        save(status.with_suffix(".result.json"),
+             {"phase": "recovery_required", "reason": str(error)}, 0o644)
+        progress("recovery_required")
 
     try:
         if final.exists():
@@ -725,7 +805,7 @@ def execute(request):
             return
         progress("applying")
         if apply(work, releases, json.loads(prepared.read_text()), progress, expired):
-            finish("succeeded", "verified")
+            finish("succeeded", "verified", await_pilot=True)
         elif expired():
             cancel()
     except OP_ERRORS as error:

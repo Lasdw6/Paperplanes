@@ -116,8 +116,37 @@ explicit enablement.
 
 The timer resumes unfinished work after a restart. If cutover fails or is
 interrupted before verification, the executor restores the previous files and
-database while preserving newer revocations. The operation's phase is in
+keeps the live SQLite database if it is healthy and still has the previous
+schema. This preserves signer retirements, revocations, spent proofs,
+leases, deletion records, and fences written during cutover. For a version-only
+change it can restore the backup after proving the schema definitions and all
+table contents match. A changed schema or data that cannot be carried over
+requires operator recovery.
+
+The operation's phase is in
 `/var/lib/paperplanes-host-ops/status/<id>.json` and outcome details are in
-`<id>.result.json` in the same directory. `reopen_pending` means the executor is
-retrying admission reopen. `recovery_required` means automatic recovery failed
-and the executor keeps its recovery files and admission fence for an operator.
+`<id>.result.json` in the same directory. `waiting_for_pilot` means local
+verification passed and the timer is waiting for Pilot before reopening.
+`reopen_pending` means the executor is retrying admission reopen. A terminal
+result can show `drained` for a later drain or `fenced` for a teardown fence.
+
+### Clear a recovery-required operation
+
+1. Stop `paperplanes-host-ops.timer` and `paperplanes-host-ops.service`. Read
+   the operation ID from `/var/lib/paperplanes-host-ops/active.json` and confirm
+   its status is `recovery_required`. Keep the matching `work/<id>/` directory,
+   status files, live SQLite database and any WAL for investigation.
+2. Repair the files and database as a compatible pair while the runtime is
+   stopped. Preserve or reconcile every authorization change in the live
+   database before starting an older runtime. If that cannot be verified, keep
+   the host fenced. After verifying the database's persisted drain and the
+   compatible files, remove `/var/lib/paperplanes-host-ops/runtime-offline` if
+   present and start the runtime socket, node, and server. Verify runtime
+   health, enrollment, sandbox limits, and Pilot reconciliation.
+3. Resolve the failed operation in the control plane. Stop `pilot.service`
+   before clearing the inbox. If `inbox/request.json` exists, confirm its ID
+   matches `active.json`, then move it into `work/<id>/` for the recovery record.
+   Move `active.json` into that directory as well and keep the terminal status.
+   Start Pilot and the host operations timer. Reopen with a fresh
+   `PUT /hosted/v1/drain` mutation only after readiness checks pass and any
+   later drain or teardown has been resolved.

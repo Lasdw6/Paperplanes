@@ -493,15 +493,9 @@ impl Store {
             |row| row.get(0),
         )?;
         let now_ms = now_ms as u64;
-        let draining: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM hosted_enrollment WHERE draining = 1)",
-            [],
-            |row| row.get(0),
-        )?;
         let mut results = Vec::new();
         for write in writes {
             let result = match write {
-                ReservationWrite::Reserve { .. } if draining => Err(StoreError::HostedDraining),
                 ReservationWrite::Reserve {
                     request,
                     key,
@@ -521,6 +515,7 @@ impl Store {
                         Ok(reservation) => Ok(ReservationWriteResult::Reserve(reservation)),
                         Err(error @ StoreError::Capacity(_)) => Err(error),
                         Err(error @ StoreError::TeardownFence(_)) => Err(error),
+                        Err(error @ StoreError::HostedDraining) => Err(error),
                         Err(error) => return Err(error),
                     }
                 }
@@ -794,6 +789,12 @@ fn reserve<'a>(
         && let Some(previous) = idempotent_reservation(db, account_id, request, key)?
     {
         return Ok(Reservation::Existing(previous));
+    }
+    if db
+        .prepare_cached("SELECT EXISTS(SELECT 1 FROM hosted_enrollment WHERE draining = 1)")?
+        .query_row([], |row| row.get::<_, bool>(0))?
+    {
+        return Err(StoreError::HostedDraining);
     }
 
     // Counts are scoped to the transaction and include pending reservations.
@@ -1124,6 +1125,52 @@ mod tests {
             Ok(ReservationWriteResult::Reserve(Reservation::New)),
             Ok(ReservationWriteResult::Reserve(Reservation::Existing(ExistingReservation::Pending(id)))),
         ] if *id == new.id));
+    }
+
+    #[test]
+    fn hosted_drain_blocks_new_reservations_but_allows_idempotent_replays() {
+        let mut store = Store::in_memory("hosted-drain").unwrap();
+        let profiles = pp_profile::built_in_profiles().unwrap();
+        let node = Node {
+            id: "node".into(),
+            protocol_version: pp_api::NODE_PROTOCOL_VERSION.into(),
+            state: NodeState::Ready,
+        };
+        store.register_catalog(&profiles, &node).unwrap();
+        let sandbox = Sandbox {
+            id: Uuid::new_v4(),
+            profile_id: "agent".into(),
+            template_id: "agent".into(),
+            node_id: node.id,
+            state: SandboxState::Running,
+            labels: Default::default(),
+            created_at_ms: store.wall_clock_ms().unwrap(),
+        };
+        let prepared = PreparedReservation::new(&sandbox).unwrap();
+        store
+            .reserve_sandbox(&prepared, Some("first"), 2, 2)
+            .unwrap();
+        store
+            .db
+            .execute(
+                "INSERT INTO hosted_enrollment (account_id, host_id, origin, draining)
+             VALUES ('account','host','https://example.test',1)",
+                [],
+            )
+            .unwrap();
+        let retry = PreparedReservation::new(&Sandbox {
+            id: Uuid::new_v4(),
+            ..sandbox.clone()
+        })
+        .unwrap();
+        assert!(matches!(
+            store.reserve_sandbox(&retry, Some("first"), 2, 2),
+            Ok(Reservation::Existing(ExistingReservation::Pending(id))) if id == sandbox.id
+        ));
+        assert!(matches!(
+            store.reserve_sandbox(&retry, Some("new"), 2, 2),
+            Err(StoreError::HostedDraining)
+        ));
     }
 
     #[test]
