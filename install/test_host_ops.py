@@ -162,6 +162,22 @@ class CutoverTest(unittest.TestCase):
             ops.check_database(db, 9)
             self.assertEqual(db.execute("SELECT draining FROM hosted_enrollment").fetchone(), (1,))
 
+    def simulate_runtime_migration(self, sql=""):
+        self.manifest["state_schema"] = 10
+        self.migration.side_effect = self.real_migration
+
+        def migrate(path):
+            with ops.open_db(path, "rw") as db:
+                db.executescript(f"BEGIN IMMEDIATE; {sql} PRAGMA user_version=10; COMMIT;")
+
+        def command(*args, **_):
+            if args[1] == "check-state":
+                migrate(args[2])
+            elif args[:3] == ("systemctl", "start", ops.SOCKET) and self.runtime.read_bytes() == NEW:
+                migrate(ops.DATABASE)
+
+        self.systemctl.side_effect = command
+
     def execute(self):
         ops.execute(self.request)
 
@@ -230,6 +246,8 @@ class CutoverTest(unittest.TestCase):
                         self.assertNotEqual(old.execute(query).fetchall(), rows)
 
     def test_changed_schema_with_unproven_state_stays_fenced(self):
+        self.simulate_runtime_migration()
+
         def health(_, __, rollback=False):
             if rollback:
                 self.fail("rollback must not start the old runtime with an unproven database")
@@ -247,15 +265,77 @@ class CutoverTest(unittest.TestCase):
         with ops.open_db(ops.DATABASE) as db:
             self.assertEqual(db.execute("SELECT last_proof_time FROM hosted_data_pins").fetchone(), (10,))
 
-    def test_changed_table_definition_cannot_roll_back(self):
+    def test_changed_table_definition_without_rehearsal_cannot_roll_back(self):
         self.set_drain(OPERATION, True)
         original = self.state / "backup.sqlite3"
         ops.backup_database(original)
         with ops.open_db(ops.DATABASE, "rw") as db, db:
             db.execute("ALTER TABLE hosted_signers ADD COLUMN disabled INTEGER DEFAULT 1")
-        with self.assertRaisesRegex(RuntimeError, "changed SQLite schema"):
+        with self.assertRaisesRegex(RuntimeError, "No durable migration rehearsal"):
             ops.restore_database(original)
         self.assertTrue(ops.already_draining())
+
+    def test_untouched_added_column_rolls_back_using_durable_rehearsal(self):
+        self.simulate_runtime_migration("ALTER TABLE hosted_signers ADD COLUMN reviewed INTEGER DEFAULT 0;")
+        self.healthy.side_effect = [RuntimeError("health check failed"), None, None]
+        self.execute()
+        self.assertEqual(self.phase(), "rolled_back")
+        self.assertEqual(self.runtime.read_bytes(), OLD)
+        with ops.open_db(ops.DATABASE) as db:
+            ops.check_database(db, 9)
+            self.assertNotIn("reviewed", [column[1] for column in db.execute("PRAGMA table_info(hosted_signers)")])
+
+    def test_signer_retirement_after_added_column_stays_fenced(self):
+        with ops.open_db(ops.DATABASE, "rw") as db, db:
+            db.execute("INSERT INTO hosted_signers VALUES ('a','h','retired','{}',1)")
+        self.simulate_runtime_migration("ALTER TABLE hosted_signers ADD COLUMN reviewed INTEGER DEFAULT 0;")
+
+        def fail_verification(_, __, rollback=False):
+            self.assertFalse(rollback)
+            with ops.open_db(ops.DATABASE, "rw") as db, db:
+                db.execute("UPDATE hosted_signers SET active=0 WHERE kid='retired'")
+            raise RuntimeError("health check failed")
+
+        self.healthy.side_effect = fail_verification
+        self.execute()
+        self.assertEqual(self.phase(), "recovery_required")
+        self.assertIn("Cannot preserve changed hosted_signers", self.result.read_text())
+        self.assertTrue(ops.already_draining())
+        with ops.open_db(ops.DATABASE) as db:
+            self.assertEqual(db.execute("SELECT active FROM hosted_signers").fetchone(), (0,))
+
+    def test_revocation_after_added_table_stays_fenced(self):
+        self.simulate_runtime_migration("CREATE TABLE extra (value TEXT COLLATE NOCASE);")
+
+        def fail_verification(_, __, rollback=False):
+            self.assertFalse(rollback)
+            with ops.open_db(ops.DATABASE, "rw") as db, db:
+                db.execute("INSERT INTO hosted_revocations VALUES ('a','h','account_key','disabled')")
+            raise RuntimeError("health check failed")
+
+        self.healthy.side_effect = fail_verification
+        self.execute()
+        self.assertEqual(self.phase(), "recovery_required")
+        self.assertIn("Cannot preserve changed hosted_revocations", self.result.read_text())
+        self.assertTrue(ops.already_draining())
+
+    def test_rehearsal_comparison_preserves_duplicate_counts_and_text_case(self):
+        self.set_drain(OPERATION, True)
+        original = self.state / "backup.sqlite3"
+        rehearsal = self.state / "migrated-runtime.sqlite3"
+        ops.backup_database(original)
+        with ops.open_db(ops.DATABASE, "rw") as db:
+            db.executescript("CREATE TABLE extra (value TEXT COLLATE NOCASE); INSERT INTO extra VALUES ('a'), ('a');")
+        ops.backup_database(rehearsal)
+        for change in ("DELETE FROM extra WHERE rowid=1", "UPDATE extra SET value='A' WHERE rowid=2"):
+            with self.subTest(change=change):
+                with ops.open_db(ops.DATABASE, "rw") as db, db:
+                    db.execute(change)
+                with self.assertRaisesRegex(RuntimeError, "Cannot preserve changed extra"):
+                    ops.restore_database(original)
+                with ops.open_db(ops.DATABASE, "rw") as db, db:
+                    db.execute("DELETE FROM extra")
+                    db.execute("INSERT INTO extra VALUES ('a'), ('a')")
 
     def test_reopen_does_not_clear_new_teardown_fence(self):
         def health(_, __, rollback=False):
@@ -336,6 +416,71 @@ class CutoverTest(unittest.TestCase):
                 self.assertEqual(self.phase(), "rolled_back" if rollback else "succeeded")
                 self.assertFalse(ops.already_draining())
 
+    def test_forward_pilot_timeout_rolls_back_and_reopens_when_old_pilot_connects(self):
+        self.request["releases"]["pilot"] = PIN
+        clock = Mock(return_value=("boot", 10))
+        old_pilot = lambda *_args, **_kwargs: (ops.BIN / "pilot").read_bytes() == OLD
+        with patch.object(ops, "boot_time", clock), patch.object(ops, "probe_pilot", side_effect=old_pilot):
+            self.execute()
+            self.assertTrue(ops.already_draining())
+            clock.return_value = ("boot", 10 + ops.MAX_FORWARD_PILOT_WAIT_SECONDS)
+            self.execute()
+        self.assertEqual(self.phase(), "rolled_back")
+        self.assertEqual((ops.BIN / "pilot").read_bytes(), OLD)
+        self.assertEqual(json.loads(self.result.read_text())["reason"], "pilot_readiness_timeout")
+        self.assertFalse(ops.already_draining())
+
+    def test_forward_wait_survives_reboot_and_rollback_waits_through_console_outage(self):
+        clock = Mock(return_value=("first-boot", 10))
+        limit = ops.MAX_FORWARD_PILOT_WAIT_SECONDS
+        self.request["releases"]["pilot"] = PIN
+        with (patch.object(ops, "boot_time", clock),
+              patch.object(ops, "probe_pilot", side_effect=[True, False, False, False, False, True])):
+            self.execute()
+            clock.return_value = ("first-boot", 10 + limit - 5)
+            with patch.object(ops.time, "time", return_value=0):
+                self.execute()
+            self.assertEqual((ops.BIN / "pilot").read_bytes(), NEW)
+            clock.return_value = ("second-boot", 5)
+            self.execute()
+            self.assertEqual((ops.BIN / "pilot").read_bytes(), OLD)
+            self.assertEqual(self.runtime.read_bytes(), OLD)
+            self.assertFalse((self.state / "runtime-offline").exists())
+            self.assertEqual(json.loads(self.result.read_text())["pending_result"], "rolled_back")
+            self.assertTrue(ops.already_draining())
+            clock.return_value = ("second-boot", limit * 4)
+            self.systemctl.reset_mock()
+            self.execute()
+            self.assertEqual(json.loads(self.result.read_text())["admission"], "waiting_for_pilot")
+            self.assertTrue(ops.already_draining())
+            self.assertFalse((self.state / "runtime-offline").exists())
+            self.execute()
+            self.systemctl.assert_not_called()
+        self.assertEqual(self.phase(), "rolled_back")
+        self.assertFalse(ops.already_draining())
+
+    def test_sigkill_at_forward_pilot_limit_resumes_persisted_rollback(self):
+        clock = Mock(return_value=("boot", 1))
+        save = ops.save
+
+        def kill_after_rollback_intent(path, value, mode=0o600):
+            save(path, value, mode)
+            if path.name == "finish.json" and value.get("phase") == "rolling_back":
+                os.kill(os.getpid(), signal.SIGKILL)
+
+        with patch.object(ops, "boot_time", clock):
+            with patch.object(ops, "probe_pilot", side_effect=[True, False]):
+                self.execute()
+            clock.return_value = ("boot", 1 + ops.MAX_FORWARD_PILOT_WAIT_SECONDS)
+            with patch.object(ops, "save", side_effect=kill_after_rollback_intent):
+                self.kill_executor()
+            self.assertEqual(self.runtime.read_bytes(), NEW)
+            self.assertTrue(ops.already_draining())
+            self.execute()
+        self.assertEqual(self.phase(), "rolled_back")
+        self.assertEqual(json.loads(self.result.read_text())["reason"], "pilot_readiness_timeout")
+        self.assertFalse(ops.already_draining())
+
     def test_sigkill_after_rollback_database_check_repeats_safely_for_both_variants(self):
         restore = ops.restore_database
         for schema in (9, 10):
@@ -345,6 +490,8 @@ class CutoverTest(unittest.TestCase):
                 with ops.open_db(ops.DATABASE, "rw") as db, db:
                     db.execute("DELETE FROM hosted_mutations")
                     db.execute("UPDATE hosted_enrollment SET draining=0")
+                if schema == 10:
+                    self.simulate_runtime_migration()
 
                 def health(_, __, rollback=False):
                     if not rollback:

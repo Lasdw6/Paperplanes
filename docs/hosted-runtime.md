@@ -117,16 +117,20 @@ explicit enablement.
 The timer resumes unfinished work after a restart. If cutover fails or is
 interrupted before verification, the executor restores the previous files and
 keeps the live SQLite database if it is healthy and still has the previous
-schema. This preserves signer retirements, revocations, spent proofs,
-leases, deletion records, and fences written during cutover. For a version-only
-change it can restore the backup after proving the schema definitions and all
-table contents match. A changed schema or data that cannot be carried over
-requires operator recovery.
+schema. This preserves signer retirements, revocations, spent proofs, leases,
+deletion records, and fences written during cutover. For a schema or version
+change it can restore the backup if the live database matches the saved
+migration rehearsal exactly. If the two differ, it leaves the host fenced for
+operator recovery.
 
 The operation's phase is in
 `/var/lib/paperplanes-host-ops/status/<id>.json` and outcome details are in
 `<id>.result.json` in the same directory. `waiting_for_pilot` means local
 verification passed and the timer is waiting for Pilot before reopening.
+The new release has 15 minutes to establish Pilot readiness. Reboots keep
+the recorded wait and changes to the wall clock have no effect. If the new
+release times out, the executor rolls it back. After rollback it keeps the
+old versions running and waits for Pilot with admission closed.
 `reopen_pending` means the executor is retrying admission reopen. A terminal
 result can show `drained` for a later drain or `fenced` for a teardown fence.
 

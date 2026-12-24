@@ -48,6 +48,7 @@ TAGS = re.compile(r"v[0-9][A-Za-z0-9.-]{0,78}")
 DIGEST = re.compile(r"[0-9a-f]{64}")
 OP_ID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 MAX_DRAIN_SECONDS = 24 * 60 * 60
+MAX_FORWARD_PILOT_WAIT_SECONDS = 15 * 60
 DISK_RESERVE = 64 * 1024 * 1024
 OP_ERRORS = (OSError, ValueError, TypeError, RuntimeError, KeyError, sqlite3.Error,
              subprocess.SubprocessError, http.client.HTTPException, tarfile.TarError)
@@ -55,6 +56,23 @@ OP_ERRORS = (OSError, ValueError, TypeError, RuntimeError, KeyError, sqlite3.Err
 
 def run(*args, **kwargs):
     return subprocess.run(args, check=True, timeout=kwargs.pop("timeout", 90), **kwargs)
+
+
+def boot_time():
+    return Path("/proc/sys/kernel/random/boot_id").read_text().strip(), time.clock_gettime(time.CLOCK_BOOTTIME)
+
+
+def forward_pilot_wait_expired(path):
+    boot, uptime = boot_time()
+    elapsed = 0
+    if path.exists():
+        previous = json.loads(path.read_text())
+        # Carry completed intervals across reboot. Time before the last
+        # checkpoint or since this boot counts without reading the wall clock.
+        since_checkpoint = uptime - previous["uptime"] if previous["boot"] == boot else uptime
+        elapsed = previous["elapsed"] + max(0, since_checkpoint)
+    save(path, {"boot": boot, "uptime": uptime, "elapsed": elapsed})
+    return elapsed >= MAX_FORWARD_PILOT_WAIT_SECONDS
 
 
 def sync_directory(path):
@@ -369,8 +387,9 @@ def preflight_space(work, releases):
         allocations.append((path.parent, max(file_size(path), file_size(work / new))))
     if "runtime" in releases:
         size = file_size(DATABASE) + file_size(DATABASE.with_name(DATABASE.name + "-wal"))
-        # Quiesced backup, migration copy and WAL, and the merged rollback image.
-        allocations.extend(((work, 4 * size), (DATABASE.parent, 2 * size)))
+        # Quiesced backup, durable rehearsal, SQLite scratch space, and
+        # room for a second rehearsal if a previous cutover was interrupted.
+        allocations.extend(((work, 5 * size), (DATABASE.parent, 2 * size)))
     require_space(*allocations)
 
 
@@ -500,14 +519,56 @@ def backup_database(destination):
 
 
 def test_migration(work, original):
-    with tempfile.TemporaryDirectory(dir=work) as folder:
-        copy = Path(folder) / DATABASE.name
+    def rehearse(copy):
         shutil.copyfile(original, copy)
         run(work / "paperplanes", "check-state", copy, timeout=120)
-        with open_db(copy) as db:
+        with open_db(copy, "rw") as db:
+            if db.execute("PRAGMA journal_mode=DELETE").fetchone() != ("delete",):
+                raise RuntimeError("Could not checkpoint the rehearsed SQLite migration")
             check_database(db, ReleaseCompat.load(work / "upgrade-compat.json").state_schema)
             if db.execute("SELECT draining FROM hosted_enrollment").fetchall() != [(1,)]:
                 raise RuntimeError("SQLite migration did not preserve the hosted drain")
+    atomic(work / "migrated-runtime.sqlite3", rehearse, 0o600)
+
+
+def inspect_schema(db, database):
+    header = tuple(db.execute(f"PRAGMA {database}.{field}").fetchone()[0]
+                   for field in ("user_version", "application_id", "encoding"))
+    objects = db.execute(
+        f"SELECT type, name, tbl_name, sql FROM {database}.sqlite_schema ORDER BY type, name"
+    ).fetchall()
+    return header, objects
+
+
+def quote_identifier(identifier):
+    return '"' + identifier.replace('"', '""') + '"'
+
+
+def verify_rehearsed_state(live, live_schema, rehearsal):
+    if not rehearsal.is_file():
+        raise RuntimeError("No durable migration rehearsal is available for rollback")
+    live.execute("ATTACH DATABASE ? AS rehearsed", (f"{rehearsal.as_uri()}?mode=ro",))
+    if inspect_schema(live, "rehearsed") != live_schema:
+        raise RuntimeError("The live SQLite schema differs from the rehearsed migration")
+    for kind, table, _, _ in live_schema[1]:
+        if kind != "table":
+            continue
+        quoted = quote_identifier(table)
+        columns = [quote_identifier(column[0]) for column in live.execute(
+            f"SELECT * FROM main.{quoted} LIMIT 0").description]
+        if table == "hosted_mutations":
+            columns.append("rowid")  # Drain receipt ordering is meaningful.
+        # Compare multiplicities and storage classes too, including on new
+        # tables with no primary key or with case-insensitive text columns.
+        values = ", ".join(f"typeof({column}), {column} COLLATE BINARY" for column in columns)
+        group = ", ".join(str(i) for i in range(1, 2 * len(columns) + 1))
+
+        def rows(database):
+            return f"SELECT {values}, count(*) FROM {database}.{quoted} GROUP BY {group}"
+
+        for source, target in (("main", "rehearsed"), ("rehearsed", "main")):
+            if live.execute(f"{rows(source)} EXCEPT {rows(target)}").fetchone():
+                raise RuntimeError(f"Cannot preserve changed {table} across SQLite schemas")
 
 
 def restore_database(original):
@@ -518,12 +579,14 @@ def restore_database(original):
         if live.execute("SELECT draining FROM hosted_enrollment").fetchall() != [(1,)]:
             raise RuntimeError("The live database is missing the hosted drain")
         live.execute("ATTACH DATABASE ? AS original", (f"{original.as_uri()}?mode=ro",))
-        schema = "SELECT type, name, tbl_name, sql FROM {}.sqlite_schema ORDER BY type, name"
-        old_schema = live.execute(schema.format("original")).fetchall()
-        if live.execute(schema.format("main")).fetchall() != old_schema:
-            raise RuntimeError("Cannot roll back a changed SQLite schema safely")
-        for table in ("hosted_revocations", "hosted_revocation_receipts", "hosted_signer_set_receipts"):
-            if live.execute(f"SELECT * FROM original.{table} EXCEPT SELECT * FROM main.{table}").fetchone():
+        live_schema = inspect_schema(live, "main")
+        original_schema = inspect_schema(live, "original")
+        for table, columns in (
+            ("hosted_revocations", "account_id, host_id, kind, subject_id"),
+            ("hosted_revocation_receipts", "account_id, host_id, sequence, kind, subject_id, applied_at"),
+            ("hosted_signer_set_receipts", "account_id, host_id, version, digest, applied_at"),
+        ):
+            if live.execute(f"SELECT {columns} FROM original.{table} EXCEPT SELECT {columns} FROM main.{table}").fetchone():
                 raise RuntimeError(f"The live database lost durable records from {table}")
         if live.execute("""
             SELECT 1 FROM original.hosted_data_pins AS old LEFT JOIN main.hosted_data_pins AS current
@@ -532,18 +595,9 @@ def restore_database(original):
                OR current.last_proof_time < old.last_proof_time
         """).fetchone():
             raise RuntimeError("The live database lost the pinned trust root or proof watermark")
-        if live.execute("PRAGMA user_version").fetchone() == live.execute("PRAGMA original.user_version").fetchone():
+        if live_schema == original_schema:
             return
-
-        # A version-only migration can be reversed using the backup if it
-        # contains exactly the live data. A row change requires an operator.
-        for kind, table, _, _ in old_schema:
-            if kind != "table":
-                continue
-            quoted = '"' + table.replace('"', '""') + '"'
-            for source, target in (("main", "original"), ("original", "main")):
-                if live.execute(f"SELECT * FROM {source}.{quoted} EXCEPT SELECT * FROM {target}.{quoted}").fetchone():
-                    raise RuntimeError(f"Cannot preserve changed {table} across SQLite versions")
+        verify_rehearsed_state(live, live_schema, original.with_name("migrated-runtime.sqlite3"))
 
     def prepare(temp):
         shutil.copyfile(original, temp)
@@ -597,6 +651,7 @@ def apply(work, releases, baseline, progress, expired):
             progress("draining")
             return False
         run("systemctl", "stop", SOCKET, NODE)
+        preflight_space(work, releases)
         original = work / "old-runtime.sqlite3"
         backup_database(original)
         test_migration(work, original)
@@ -673,18 +728,28 @@ def execute(request):
 
     def publish():
         result = json.loads(final.read_text())
+        if result["phase"] == "rolling_back":
+            recover(result["reason"])
+            return
         if result.pop("await_pilot", False):
             baseline = json.loads(prepared.read_text())
             rollback = result["phase"] == "rolled_back"
+            if not rollback:
+                try:
+                    expired_wait = forward_pilot_wait_expired(work / "pilot-wait.json")
+                except OP_ERRORS as error:
+                    begin_rollback(f"Could not track the forward Pilot wait: {error}")
+                    return
+                if expired_wait:
+                    begin_rollback("pilot_readiness_timeout")
+                    return
             try:
                 wait_healthy(releases, baseline, rollback=rollback)
             except OP_ERRORS as error:
                 if rollback:
                     recovery_required(error)
                 else:
-                    final.unlink()
-                    sync_directory(work)
-                    recover(str(error))
+                    begin_rollback(str(error))
                 return
             connected = False
             try:
@@ -741,6 +806,10 @@ def execute(request):
             return
         touched_files = (work / "db-ready").exists() or (work / "pilot-ready").exists()
         finish("rolled_back", reason, await_pilot=touched_files)
+
+    def begin_rollback(reason):
+        save(final, {"phase": "rolling_back", "reason": reason})
+        recover(reason)
 
     def recovery_required(error):
         print(f"Host operation {operation} needs operator recovery: {error}", file=sys.stderr)
