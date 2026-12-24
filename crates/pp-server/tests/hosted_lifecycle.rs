@@ -274,7 +274,7 @@ async fn measured_capacity_survives_hosted_drain_and_teardown_fence() {
     }
 
     let app = open(open_store(&db).await).await.unwrap();
-    let totals = json!({"slots": 6, "cpu_millis": 8000, "memory_bytes": 13_652 * mib, "disk_bytes": 40_000 * mib});
+    let totals = json!({"slots": 6, "cpu_millis": 8000, "memory_bytes": 13_652 * mib, "disk_bytes": (40_000 + 9 * 4) * mib});
     assert_eq!(
         capacity(&app).await,
         json!({"capacity": totals, "headroom": totals})
@@ -862,7 +862,7 @@ async fn recovery_fences_an_unfinished_hosted_reservation() {
                     max_per_node: 1,
                     max_sandboxes: 1,
                     disk_mib: 1,
-                    max_disk_mib: 1 + pp_profile::HOSTED_DISK_OVERHEAD_MIB as u32,
+                    max_disk_mib: 1,
                 },
                 || Ok(None)
             )
@@ -950,7 +950,6 @@ fn hosted_disk_mib() -> u32 {
         .resources
         .disk_mb
         .get()
-        + pp_profile::HOSTED_DISK_OVERHEAD_MIB as u32
 }
 
 fn unique_create(index: usize, timeout: u32) -> wire::Create {
@@ -1075,7 +1074,17 @@ async fn startup_refills_sixteen_after_a_crash_and_replay_finishes_missing_disks
     drop(app);
     // A runtime with the feature disabled can still decode and read the
     // original strict summary and exact public state.
-    let app = hosted_router(open_store(&db).await, 16, limit).management;
+    let store = open_store(&db).await;
+    // This is the same reservation sum used by the previous runtime. The
+    // stopped cohort released before refill must be charged zero in that sum.
+    assert_eq!(
+        store
+            .hosted_capacity_usage("acme", "host-1", "local-fake", "agent")
+            .unwrap()
+            .disk_mib,
+        u64::from(limit)
+    );
+    let app = hosted_router(store, 16, limit).management;
     let legacy: wire::InventoryPage =
         serde_json::from_value(disk_inventory(&app, false).await).unwrap();
     assert_eq!(legacy.items.len(), 32);
@@ -1211,7 +1220,7 @@ async fn startup_does_not_release_a_recorded_capture_or_a_protected_or_local_san
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
-async fn a_failed_stop_capture_retries_and_only_completion_releases_the_disk() {
+async fn a_failed_scheduled_capture_retries_and_only_completion_releases_the_disk() {
     use axum::{Json, routing::post};
     use std::os::unix::fs::MetadataExt;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1235,7 +1244,7 @@ async fn a_failed_stop_capture_retries_and_only_completion_releases_the_disk() {
                 let result = match input["operation"].as_str().unwrap() {
                     "describe" => json!({"result":"capabilities","value":{"pause":false,"snapshots":false,"vmm_version":"fixture","cpu_model":"fixture"}}),
                     "inventory" => json!({"result":"inventory","value":{"machines":[],"untracked_jails":[],
-                        "backup":[{"schedule_seconds":null,"on_pause":false,"on_stop":true,"hosted":true}, pp_api::BackupHealth::default()]}}),
+                        "backup":[{"schedule_seconds":null,"on_pause":false,"on_stop":false,"hosted":true}, pp_api::BackupHealth::default()]}}),
                     "hosted_create" => json!({"result":"hosted_ready","value":{"ready_at_ms":budget().deadline_ms - 30_000}}),
                     "backup" if input["request"]["operation"] == "capture" => {
                         attempts.fetch_add(1, Ordering::SeqCst);
@@ -1251,14 +1260,19 @@ async fn a_failed_stop_capture_retries_and_only_completion_releases_the_disk() {
                         json!({"result":"backup","value":{"kind":"snapshot","value":saved}})
                     }
                     "release_hosted_disk" => {
+                        if step == 0 {
+                            let saved = snapshot.lock().unwrap().clone().unwrap();
+                            return Json(json!({"node_protocol_version":pp_api::NODE_PROTOCOL_VERSION,
+                                "message":{"result":"backup","value":{"kind":"snapshot","value":saved}}}));
+                        }
                         assert!(step >= 3 && input["captured"] == true);
                         if step == 3 {
-                            // The node removed the disk, but the API did not receive its confirmation.
-                            json!({"result":"error","value":"lost disk removal reply"})
-                        } else {
-                            json!({"result":"lease_updated","value":true})
+                            // The node removed the disk, but the API's deadline expired before its reply.
+                            tokio::time::sleep(Duration::from_secs(3)).await;
                         }
+                        json!({"result":"lease_updated","value":true})
                     }
+                    "delete" => json!({"result":"ok"}),
                     _ => panic!("unexpected node request {frame}"),
                 };
                 Json(json!({"node_protocol_version":pp_api::NODE_PROTOCOL_VERSION,"message":result}))
@@ -1295,17 +1309,61 @@ async fn a_failed_stop_capture_retries_and_only_completion_releases_the_disk() {
     drop(app);
     let mut store = open_store(&db).await;
     store.finish_hosted_expiry(ready.target.sandbox_id).unwrap();
+    let source = store.sandbox(ready.target.sandbox_id).unwrap().unwrap().0;
+    *snapshot.lock().unwrap() = Some(json!({
+        "id":uuid::Uuid::new_v4(),"status":"failed","source":source,"captured_at_ms":1,
+    }));
+    let mut wrong = ready.target.clone();
+    wrong.generation += 1;
+    store
+        .set_hosted_disk(&wrong, pp_store::HostedDisk::Released)
+        .unwrap();
+    assert_eq!(
+        store.hosted_disk(&ready.target).unwrap(),
+        pp_store::HostedDisk::Retained
+    );
+    assert_eq!(
+        store
+            .hosted_capacity_usage("acme", "host-1", "local-firecracker", "agent")
+            .unwrap()
+            .disk_mib,
+        u64::from(hosted_disk_mib())
+    );
     drop(store);
     for step in 0..=4 {
         stage.store(step, Ordering::SeqCst);
+        let started = std::time::Instant::now();
         let app = open(open_store(&db).await, true).await.unwrap();
+        if step == 3 {
+            assert!(
+                started.elapsed() < Duration::from_secs(2),
+                "{:?}",
+                started.elapsed()
+            );
+        }
         let inventory = disk_inventory(&app, true).await;
         assert_eq!(inventory["items"][0]["state"], "expired");
         assert_eq!(inventory["items"][0]["disk_released"] == true, step == 4);
         assert_eq!(
             attempts.load(Ordering::SeqCst),
-            if step < 2 { 1 } else { 2 }
+            if step < 2 { 0 } else { 1 }
         );
+        if step == 4 {
+            let deleted: DeleteOutcome = posted(
+                &app,
+                DELETE_PATH,
+                DELETE,
+                wire::Delete {
+                    target: ready.target.clone(),
+                    budget: budget(),
+                    operation_id: "delete-released".into(),
+                    originating_key_id: "key-1".into(),
+                },
+            )
+            .await;
+            assert!(matches!(deleted, DeleteOutcome::Absent { .. }));
+            assert_eq!(attempts.load(Ordering::SeqCst), 1);
+        }
     }
     server.abort();
 }

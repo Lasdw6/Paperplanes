@@ -13,6 +13,10 @@ setup_pilot() {
         --hosted-enrollment-sha256 "$digest" "${authority_args[@]}" --tokens-stdin --read-only
 }
 
+enable_guided_disk_release() {
+    [[ "$1" == true && "${PP_GUIDED_RELEASE_FINISHED_DISKS:-0}" == 1 ]]
+}
+
 [[ "${BASH_SOURCE[0]}" == "$0" ]] || return 0
 
 # shellcheck source=deploy/terraform/aws/host/durable_files.sh
@@ -160,7 +164,7 @@ nginx -t
 durable_write preserve "$credentials/hosted-trust.sha256" printf '%s\n' "$3"
 install -d -m 0755 /etc/systemd/system/paperplanes-server.service.d
 sync -- /etc/systemd/system
-if [[ "$new_hosted_config" == true ]]; then
+if enable_guided_disk_release "$new_hosted_config"; then
     durable_write preserve /etc/systemd/system/paperplanes-server.service.d/20-hosted-reclaim.conf cat <<'EOF'
 [Service]
 Environment=PP_HOSTED_RECLAIM_FINISHED=1

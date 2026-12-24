@@ -113,6 +113,7 @@ pub(crate) struct Runtime {
     storage: Arc<StorageHealth>,
     hosted_enabled: AtomicBool,
     release_hosted_disks: AtomicBool,
+    release_cursor: Mutex<Uuid>,
 }
 
 #[derive(Default)]
@@ -320,6 +321,7 @@ impl Runtime {
             storage,
             hosted_enabled,
             release_hosted_disks: AtomicBool::new(false),
+            release_cursor: Mutex::new(Uuid::nil()),
         };
         if matches!(runtime.backend, Backend::Fake(_)) {
             runtime.recover_fake()?;
@@ -441,7 +443,6 @@ impl Runtime {
         self.reconcile_hosted_leases()?;
         self.expire_hosted()?;
         let failure = self.reconcile_node()?;
-        self.release_finished_hosted_disks()?;
         if recovering && failure.is_none() {
             self.storage.recover(generation);
         }

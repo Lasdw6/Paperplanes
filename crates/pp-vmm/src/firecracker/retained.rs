@@ -287,7 +287,12 @@ impl Firecracker {
                         "invalid retained sandbox ID",
                     )));
                 }
-                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    // Retry the final barrier without charging the same deletion again.
+                    return File::open(&self.retained_dir)
+                        .and_then(|dir| dir.sync_all())
+                        .map_err(driver_error);
+                }
                 Err(error) => return Err(driver_error(error)),
             };
         let receipt = tombstone.with_extension("delete.json");
@@ -298,10 +303,17 @@ impl Firecracker {
                 .and_then(|dir| dir.sync_all())
                 .map_err(driver_error)?;
         }
-        finish_delete(&tombstone, &receipt, &self.retained_dir).map_err(driver_error)?;
-        self.retained_disk_mib
-            .fetch_sub(record.disk_mib, Ordering::AcqRel);
-        Ok(())
+        finish_delete(
+            &tombstone,
+            &receipt,
+            &self.retained_dir,
+            || {
+                self.retained_disk_mib
+                    .fetch_sub(record.disk_mib, Ordering::AcqRel);
+            },
+            || File::open(&self.retained_dir)?.sync_all(),
+        )
+        .map_err(driver_error)
     }
 }
 
@@ -346,7 +358,13 @@ pub(super) fn recover_retained(
                 // The delete was recorded but the rename was interrupted.
                 fs::rename(&dir, dir.with_extension("deleting"))?;
             }
-            finish_delete(&dir.with_extension("deleting"), &path, retained)?;
+            finish_delete(
+                &dir.with_extension("deleting"),
+                &path,
+                retained,
+                || {},
+                || File::open(retained)?.sync_all(),
+            )?;
         }
     }
     disk_usage(retained)
@@ -387,7 +405,13 @@ fn archive(source: &Path, retained: &Path, record: &RetainedDisk) -> io::Result<
     File::open(source.parent().expect("jail has a parent"))?.sync_all()
 }
 
-fn finish_delete(tombstone: &Path, receipt: &Path, retained: &Path) -> io::Result<()> {
+fn finish_delete(
+    tombstone: &Path,
+    receipt: &Path,
+    retained: &Path,
+    unlinked: impl FnOnce(),
+    sync_receipt_removal: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
     match fs::remove_dir_all(tombstone) {
         Ok(()) => {}
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
@@ -395,12 +419,38 @@ fn finish_delete(tombstone: &Path, receipt: &Path, retained: &Path) -> io::Resul
     }
     File::open(retained)?.sync_all()?;
     unlink(receipt)?;
-    File::open(retained)?.sync_all()
+    unlinked();
+    sync_receipt_removal()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_final_sync_keeps_already_removed_disk_unaccounted() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let tombstone = root.join("disk.deleting");
+        let receipt = root.join("disk.delete.json");
+        fs::create_dir(&tombstone).unwrap();
+        fs::write(&receipt, b"receipt").unwrap();
+        let charge = AtomicU64::new(4100);
+        let error = finish_delete(
+            &tombstone,
+            &receipt,
+            root,
+            || {
+                charge.fetch_sub(4100, Ordering::AcqRel);
+            },
+            || Err(io::Error::other("failed final fsync")),
+        );
+        assert!(error.is_err());
+        assert_eq!(charge.load(Ordering::Acquire), 0);
+        assert!(!receipt.exists());
+        File::open(root).unwrap().sync_all().unwrap();
+        assert_eq!(charge.load(Ordering::Acquire), 0);
+    }
 
     #[test]
     fn node_restart_preserves_marked_disks_and_completes_recorded_deletes() {

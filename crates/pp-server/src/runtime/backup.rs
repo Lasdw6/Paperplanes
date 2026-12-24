@@ -24,6 +24,7 @@ pub(crate) struct SnapshotSource {
 pub(super) struct Schedule {
     policy: Policy,
     attempts: HashMap<Uuid, Instant>,
+    stop_retries: HashMap<Uuid, Instant>,
 }
 
 impl Runtime {
@@ -110,7 +111,31 @@ impl Runtime {
         if sandbox.state == pp_api::SandboxState::Dead {
             return Err(RuntimeError::SandboxDead);
         }
-        self.submit_capture(sandbox, account, false)
+        let target = if account.is_some() {
+            self.read_store()?.hosted_target(id)?
+        } else {
+            None
+        };
+        let previous = if let Some(target) = &target {
+            let store = self.store()?;
+            let previous = store.hosted_disk(target)?;
+            store.set_hosted_disk(target, pp_store::HostedDisk::Capture(None))?;
+            Some(previous)
+        } else {
+            None
+        };
+        let result = self.submit_capture(sandbox, account, false, None);
+        if let Some(target) = &target {
+            let state = match &result {
+                Ok(snapshot) => Some(pp_store::HostedDisk::Capture(Some(snapshot.id))),
+                Err(RuntimeError::Backup(BackupError::Busy | BackupError::Disabled)) => previous,
+                _ => None,
+            };
+            if let Some(state) = state {
+                self.store()?.set_hosted_disk(target, state)?;
+            }
+        }
+        result
     }
 
     pub(super) fn capture_on_transition(&self, sandbox: &Sandbox) {
@@ -122,7 +147,7 @@ impl Runtime {
             if ensure_unprotected(sandbox).is_err() {
                 return Ok(());
             }
-            self.submit_capture(sandbox.clone(), account, true)
+            self.submit_capture(sandbox.clone(), account, true, None)
                 .map(drop)
         })();
         if let Err(error) = result {
@@ -135,6 +160,7 @@ impl Runtime {
         sandbox: Sandbox,
         account: Option<String>,
         report_busy: bool,
+        deadline: Option<Instant>,
     ) -> Result<StateSnapshot, RuntimeError> {
         let guest = self
             .profiles
@@ -142,22 +168,55 @@ impl Runtime {
             .ok_or(RuntimeError::NotFound("profile not found"))?
             .guest
             .clone();
-        match self.backup_call(Request::Capture {
-            sandbox,
-            guest,
-            report_busy,
-            account,
-        })? {
+        match self.backup_call_until(
+            Request::Capture {
+                sandbox,
+                guest,
+                report_busy,
+                account,
+            },
+            deadline,
+        )? {
             Reply::Snapshot(snapshot) => Ok(snapshot),
             _ => Err(RuntimeError::Backup(BackupError::Unavailable)),
         }
     }
 
     fn backup_call(&self, request: Request) -> Result<Reply, RuntimeError> {
-        match self.backend.call(NodeRequest::Backup { request })? {
+        self.backup_call_until(request, None)
+    }
+
+    pub(super) fn backup_call_until(
+        &self,
+        request: Request,
+        deadline: Option<Instant>,
+    ) -> Result<Reply, RuntimeError> {
+        let request = NodeRequest::Backup { request };
+        let reply = match deadline {
+            Some(deadline) => self.hosted_disk_node(request, deadline)?,
+            None => self.backend.call(request)?,
+        };
+        match reply {
             NodeReply::Backup(Reply::Error(error)) => Err(RuntimeError::Backup(error)),
             NodeReply::Backup(reply) => Ok(reply),
             _ => Err(RuntimeError::Backup(BackupError::Unavailable)),
+        }
+    }
+
+    pub(super) fn take_stop_retry(&self, id: Uuid) -> bool {
+        const RETRY_DELAY: Duration = Duration::from_secs(30);
+        let now = Instant::now();
+        let mut backup = self
+            .backup
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        backup.stop_retries.retain(|_, retry| *retry > now);
+        match backup.stop_retries.entry(id) {
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                entry.insert(now + RETRY_DELAY);
+                true
+            }
+            std::collections::hash_map::Entry::Occupied(_) => false,
         }
     }
 
@@ -228,5 +287,35 @@ impl Runtime {
             NodeReply::Backup(Reply::Error(error)) => Err(RuntimeError::Backup(error)),
             _ => Err(VmmError::Driver("unexpected node restore response".into()).into()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stop_capture_retry_has_an_independent_backoff_per_sandbox() {
+        let store = pp_store::Store::in_memory("backup").unwrap();
+        let runtime = Runtime::new(
+            store,
+            &pp_profile::built_in_profiles().unwrap(),
+            None,
+            2.try_into().unwrap(),
+        )
+        .unwrap();
+        let first = Uuid::new_v4();
+        let second = Uuid::new_v4();
+        assert!(runtime.take_stop_retry(first));
+        assert!(!runtime.take_stop_retry(first));
+        assert!(runtime.take_stop_retry(second));
+        runtime
+            .backup
+            .lock()
+            .unwrap()
+            .stop_retries
+            .insert(first, Instant::now());
+        assert!(runtime.take_stop_retry(first));
+        assert!(!runtime.take_stop_retry(second));
     }
 }

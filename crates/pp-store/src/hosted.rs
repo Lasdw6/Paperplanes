@@ -611,18 +611,42 @@ impl Store {
         Ok(())
     }
 
-    // Persist host-local lifecycle state alongside other hosted mutations.
-    // The old runtime strictly decodes the sandbox summary and ignores this purpose.
+    pub fn hosted_target(&self, id: Uuid) -> Result<Option<Target>, StoreError> {
+        Ok(self
+            .db
+            .query_row(
+                "SELECT json_extract(summary,'$.target') FROM hosted_sandboxes
+             WHERE runtime_account_id=?1 AND sandbox_id=?2",
+                params![self.account_id, id],
+                |row| deserialize_column(row, 0),
+            )
+            .optional()?)
+    }
+
+    // Keep capture state separate from the reservation and strict sandbox summary.
     pub fn hosted_disk(&self, target: &Target) -> Result<HostedDisk, StoreError> {
+        let released: bool = self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM hosted_attempts a JOIN hosted_sandboxes h
+               ON h.account_id=a.account_id AND h.host_id=a.host_id AND h.sandbox_id=a.sandbox_id
+               AND h.runtime_account_id=a.runtime_account_id
+             WHERE a.runtime_account_id=?1 AND a.account_id=?2 AND a.host_id=?3
+               AND a.sandbox_id=?4 AND json_extract(h.summary,'$.target.generation')=?5 AND a.disk_mib=0)",
+            params![self.account_id,target.account_id,target.host_id,target.sandbox_id,target.generation as i64],
+            |row| row.get(0),
+        )?;
+        if released {
+            return Ok(HostedDisk::Released);
+        }
         Ok(self
             .db
             .query_row(
                 "SELECT outcome FROM hosted_mutations WHERE account_id=?1 AND host_id=?2
-             AND purpose='disk-release' AND resource_id=?3 AND mutation_id='disk'",
+             AND purpose='disk-release' AND resource_id=?3 AND mutation_id=?4",
                 params![
                     target.account_id,
                     target.host_id,
-                    target.sandbox_id.to_string()
+                    target.sandbox_id.to_string(),
+                    target.generation.to_string()
                 ],
                 |row| deserialize_column(row, 0),
             )
@@ -631,6 +655,24 @@ impl Store {
     }
 
     pub fn set_hosted_disk(&self, target: &Target, disk: HostedDisk) -> Result<(), StoreError> {
+        if disk == HostedDisk::Released {
+            let tx = self.db.unchecked_transaction()?;
+            tx.execute(
+                "UPDATE hosted_attempts AS a SET disk_mib=0
+                 WHERE a.runtime_account_id=?1 AND a.account_id=?2 AND a.host_id=?3 AND a.sandbox_id=?4
+                   AND EXISTS (SELECT 1 FROM hosted_sandboxes h WHERE h.runtime_account_id=a.runtime_account_id
+                     AND h.account_id=a.account_id AND h.host_id=a.host_id AND h.sandbox_id=a.sandbox_id
+                     AND json_extract(h.summary,'$.target.generation')=?5
+                     AND json_extract(h.summary,'$.state') IN ('expired','stopped'))",
+                params![self.account_id,target.account_id,target.host_id,target.sandbox_id,target.generation as i64],
+            )?;
+            tx.execute(
+                "DELETE FROM hosted_mutations WHERE account_id=?1 AND host_id=?2 AND purpose='disk-release' AND resource_id=?3 AND mutation_id=?4",
+                params![target.account_id,target.host_id,target.sandbox_id.to_string(),target.generation.to_string()],
+            )?;
+            tx.commit()?;
+            return Ok(());
+        }
         save_receipt(
             &self.db,
             HostedMutation {
@@ -638,7 +680,7 @@ impl Store {
                 host_id: &target.host_id,
                 purpose: "disk-release",
                 resource: &target.sandbox_id.to_string(),
-                id: "disk",
+                id: &target.generation.to_string(),
                 fingerprint: b"",
             },
             Some(serde_json::to_string(&disk)?),
@@ -646,20 +688,23 @@ impl Store {
         Ok(())
     }
 
-    pub fn hosted_disks_to_release(&self, node: &str) -> Result<Vec<Target>, StoreError> {
+    pub fn hosted_disks_to_release(
+        &self,
+        node: &str,
+        after: Uuid,
+        limit: u32,
+    ) -> Result<Vec<Target>, StoreError> {
         Ok(self.db.prepare_cached(
-            r#"SELECT h.account_id, h.host_id, h.sandbox_id, json_extract(h.summary, '$.target.generation')
-             FROM hosted_sandboxes h JOIN sandboxes s ON s.account_id=h.runtime_account_id AND s.id=h.sandbox_id
-             LEFT JOIN hosted_mutations m ON m.account_id=h.account_id AND m.host_id=h.host_id
-                 AND m.purpose='disk-release' AND m.mutation_id='disk'
-                 AND m.resource_id=json_extract(h.summary,'$.target.sandbox_id')
-             WHERE h.runtime_account_id=?1 AND s.node_id=?2 AND s.ready=1 AND s.dead=1 AND s.deleted=0
-                 AND json_type(s.labels,'$."ppr.ignore"') IS NULL
-                 AND json_extract(h.summary,'$.state') IN ('stopped','expired') AND m.outcome IS NOT '"Released"'"#,
-        )?.query_map(params![self.account_id,node], |row| Ok(Target {
-             account_id:row.get(0)?, host_id:row.get(1)?, sandbox_id:row.get(2)?,
-             generation:u64::from(row.get::<_,u32>(3)?),
-        }))?.collect::<Result<_,_>>()?)
+            r#"SELECT json_extract(h.summary, '$.target')
+               FROM hosted_sandboxes h JOIN sandboxes s ON s.account_id=h.runtime_account_id AND s.id=h.sandbox_id
+               JOIN hosted_attempts a ON a.runtime_account_id=s.account_id AND a.account_id=h.account_id
+                 AND a.host_id=h.host_id AND a.sandbox_id=s.id
+               WHERE h.runtime_account_id=?1 AND s.node_id=?2 AND s.ready=1 AND s.deleted=0
+                 AND json_type(s.labels,'$."ppr.ignore"') IS NULL AND a.disk_mib>0
+                 AND json_extract(h.summary,'$.state') IN ('running','stopped','expired') AND h.sandbox_id>?3
+               ORDER BY h.sandbox_id LIMIT ?4"#,
+        )?.query_map(params![self.account_id,node,after,limit], |row| deserialize_column(row, 0))?
+            .collect::<Result<_,_>>()?)
     }
 
     pub fn save_hosted_drain(
@@ -712,31 +757,20 @@ fn hosted_disk_fits(
     limits: &HostedLimits,
 ) -> Result<bool, StoreError> {
     let reserved = hosted_disk_reserved(db, &attempt.account_id, &attempt.host_id)?;
-    Ok(
-        reserved.saturating_add(u64::from(limits.disk_mib) + pp_profile::HOSTED_DISK_OVERHEAD_MIB)
-            <= u64::from(limits.max_disk_mib),
-    )
+    Ok(reserved.saturating_add(u64::from(limits.disk_mib)) <= u64::from(limits.max_disk_mib))
 }
 
 fn hosted_disk_reserved(db: &Connection, account: &str, host: &str) -> Result<u64, StoreError> {
     Ok(db
         .prepare_cached(
-            "SELECT coalesce(sum(a.disk_mib + ?3), 0) FROM hosted_attempts AS a
-         JOIN sandboxes AS s ON s.account_id = a.runtime_account_id AND s.id = a.sandbox_id
-         LEFT JOIN hosted_sandboxes h ON h.runtime_account_id=s.account_id AND h.sandbox_id=s.id
-         LEFT JOIN hosted_mutations m ON m.account_id=a.account_id AND m.host_id=a.host_id
-             AND m.purpose='disk-release' AND m.mutation_id='disk'
-             AND m.resource_id=json_extract(h.summary,'$.target.sandbox_id')
-         WHERE a.account_id = ?1 AND a.host_id = ?2 AND s.deleted = 0
-             AND m.outcome IS NOT '\"Released\"'",
+            "SELECT coalesce(sum(a.disk_mib),0) FROM hosted_attempts a
+         JOIN sandboxes s ON s.account_id=a.runtime_account_id AND s.id=a.sandbox_id
+         WHERE a.account_id=?1 AND a.host_id=?2 AND s.deleted=0",
         )?
-        .query_row(
-            params![account, host, pp_profile::HOSTED_DISK_OVERHEAD_MIB as u32],
-            |row| {
-                let value: i64 = row.get(0)?;
-                u64::try_from(value).map_err(|_| rusqlite::Error::IntegralValueOutOfRange(0, value))
-            },
-        )?)
+        .query_row(params![account, host], |row| {
+            let value: i64 = row.get(0)?;
+            u64::try_from(value).map_err(|_| rusqlite::Error::IntegralValueOutOfRange(0, value))
+        })?)
 }
 
 fn attempt_row(

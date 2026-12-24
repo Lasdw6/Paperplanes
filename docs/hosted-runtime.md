@@ -89,7 +89,11 @@ hosted disks and create outcomes.
 New guided hosts set `PP_HOSTED_RECLAIM_FINISHED=1` in the runtime service.
 Existing and manual installations may set it locally to enable disk release.
 The runtime releases an expired or stopped sandbox's disk after the node
-confirms the sandbox has stopped and any required backup has completed.
+confirms the sandbox has stopped and any required backup has completed. A
+failed scheduled capture also keeps the disk until a retry completes. The
+startup sweep waits up to five seconds before admission opens. Maintenance
+continues in batches of up to 32 disks, with four workers and a 400 ms
+node-call deadline.
 The record and metadata stay visible until customer deletion. Customers can
 restore completed snapshots after disk release. Guest data and lease updates
 require a running sandbox.

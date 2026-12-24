@@ -179,8 +179,8 @@ class CutoverTest(unittest.TestCase):
                 db.execute("UPDATE hosted_sandboxes SET summary=json_set(summary, '$.target.sandbox_id', ?) WHERE sandbox_id=?",
                            (name, name.encode()))
             for name in ("released", "live"):
-                db.execute("INSERT INTO hosted_mutations VALUES ('a','h','disk-release',?,'disk',X'',?)",
-                           (name, json.dumps("Released")))
+                db.execute("INSERT INTO hosted_attempts VALUES ('a','h',?,? ,X'','a',?,0,'{}')",
+                           (name, name, name.encode()))
         self.assertEqual(ops.blockers(include_node=False), {"active": 1, "retained": 1, "untracked": None})
 
     def migrate(self, _, original):
