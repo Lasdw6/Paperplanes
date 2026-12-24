@@ -549,6 +549,26 @@ fn runtime_state_with_gate(
                 }
             }
         });
+        let disk_runtime = Arc::downgrade(&state.runtime);
+        let disk_gate = gate.clone();
+        handle.spawn(async move {
+            let mut ticks = tokio::time::interval(Duration::from_secs(5));
+            ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                ticks.tick().await;
+                let Some(runtime) = disk_runtime.upgrade() else {
+                    break;
+                };
+                if !upgrade_paused(disk_gate.as_deref().map(PathBuf::as_path)) {
+                    let _ = tokio::task::spawn_blocking(move || {
+                        runtime
+                            .release_finished_hosted_disks()
+                            .map_err(|error| runtime.observe_store_error(error))
+                    })
+                    .await;
+                }
+            }
+        });
         let runtime = Arc::downgrade(&state.runtime);
         handle.spawn(async move {
             let mut sweeps = 0;

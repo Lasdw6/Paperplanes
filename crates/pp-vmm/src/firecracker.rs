@@ -545,7 +545,7 @@ impl Firecracker {
                 ));
             }
         }
-        let disk_budget = disk_mib(&config.resources, Path::new(&config.image.kernel_ref));
+        let disk_budget = disk_mib(&config.resources);
         let mut requested_disk = disk_budget;
         if let Some(SnapshotFiles::Manual(dir, _)) = snapshot {
             for name in [MEMORY, VM_STATE] {
@@ -794,8 +794,7 @@ impl Firecracker {
     }
 
     fn reserve_snapshot(&self, config: &MachineConfig) -> Result<SnapshotSpace, VmmError> {
-        let mib = disk_mib(&config.resources, Path::new(&config.image.kernel_ref))
-            + u64::from(config.resources.memory_mb.get());
+        let mib = disk_mib(&config.resources) + u64::from(config.resources.memory_mb.get());
         loop {
             let machines = self.machines()?;
             match self.check_disk(&machines, mib) {
@@ -1158,11 +1157,7 @@ impl Firecracker {
             available_disk_mib(&self.jails, disk_reserve, disk_committed).map_err(driver_error)?;
         let demands: Vec<_> = profiles
             .iter()
-            .map(|profile| {
-                let kernel = resolve_asset(&self.assets, &profile.guest.kernel_ref, "vmlinux")
-                    .unwrap_or_default();
-                (profile, disk_mib(&profile.resources, &kernel))
-            })
+            .map(|profile| (profile, disk_mib(&profile.resources)))
             .collect();
         let ceiling = demands
             .iter()
@@ -1423,6 +1418,10 @@ impl Vmm for Firecracker {
         self.retire_retained(id)
     }
 
+    fn release_hosted_disk(&self, id: Uuid) -> Result<bool, VmmError> {
+        self.release_retained_hosted_disk(id)
+    }
+
     fn delete(&self, id: Uuid) -> Result<(), VmmError> {
         self.remove_vm(id, true)?;
         let retained = self.retained_dir.join(id.to_string());
@@ -1510,7 +1509,7 @@ impl Vmm for Firecracker {
         let (disk, free_disk) =
             disk_budget_mib(&self.jails, self.limits.disk_reserve_mib).map_err(driver_error)?;
         let remaining_disk = free_disk.saturating_sub(used_disk);
-        let disk_per_vm = disk_mib(&config.resources, Path::new(&config.image.kernel_ref));
+        let disk_per_vm = disk_mib(&config.resources);
         let mut nodes = self.numa.sample(&memory).map_err(driver_error)?;
         let placement = self.placement();
         let capacity_slots = placement.fitting_slots(
@@ -3036,10 +3035,8 @@ fn matches_profile(requested: &MachineConfig, existing: &MachineConfig) -> bool 
     })
 }
 
-fn disk_mib(resources: &Resources, kernel: &Path) -> u64 {
-    u64::from(resources.disk_mb.get())
-        + fs::metadata(kernel).map_or(0, |file| file.len().div_ceil(MIB))
-        + 16
+fn disk_mib(resources: &Resources) -> u64 {
+    u64::from(resources.disk_mb.get()) + pp_profile::HOSTED_DISK_OVERHEAD_MIB
 }
 
 fn network_profile_limit(
@@ -3146,10 +3143,7 @@ fn adopted_disk_mib(record: &MachineRecord) -> io::Result<u64> {
     if record.reserved_disk_mib > 0 {
         return Ok(record.reserved_disk_mib);
     }
-    let disk_budget = disk_mib(
-        &record.config.resources,
-        Path::new(&record.config.image.kernel_ref),
-    );
+    let disk_budget = disk_mib(&record.config.resources);
     if record.config.image.rootfs_sha256.is_some() {
         return Ok(disk_budget);
     }

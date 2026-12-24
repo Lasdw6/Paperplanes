@@ -14,6 +14,18 @@ class InstallTest(unittest.TestCase):
     root = Path(__file__).resolve().parents[1]
     helper = root / "deploy/terraform/aws/host/durable_files.sh"
 
+    def test_disk_release_requires_explicit_guided_enrollment(self):
+        script = self.root / "deploy/terraform/aws/host/enroll.sh"
+        for flag, fresh, enabled in ((None, "true", False), ("0", "true", False),
+                                     ("1", "false", False), ("1", "true", True)):
+            with self.subTest(flag=flag, fresh=fresh):
+                env = {key: value for key, value in os.environ.items() if key != "PP_GUIDED_RELEASE_FINISHED_DISKS"}
+                if flag is not None:
+                    env["PP_GUIDED_RELEASE_FINISHED_DISKS"] = flag
+                result = subprocess.run(["bash", "-c", 'source "$1"; enable_guided_disk_release "$2"',
+                                         "enrollment-fixture", str(script), fresh], env=env)
+                self.assertEqual(result.returncode, 0 if enabled else 1)
+
     def test_persistent_writes_use_durable_helpers(self):
         # The remaining direct writes are staging files, advisory locks or
         # publications with their own directory sync (links and backup retirement).

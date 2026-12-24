@@ -102,6 +102,12 @@ pub(crate) enum NodeRequest {
     Retire {
         id: Uuid,
     },
+    ReleaseHostedDisk {
+        id: Uuid,
+        captured: bool,
+        #[serde(default)]
+        probe_only: bool,
+    },
     Snapshot {
         id: Uuid,
     },
@@ -243,6 +249,15 @@ impl NodeClient {
     }
 
     pub(crate) fn call(&self, request: NodeRequest) -> Result<NodeReply, VmmError> {
+        let timeout = matches!(request, NodeRequest::RestoreDisk { .. }).then_some(RESTORE_WINDOW);
+        self.call_with_timeout(request, timeout)
+    }
+
+    pub(crate) fn call_with_timeout(
+        &self,
+        request: NodeRequest,
+        timeout: Option<Duration>,
+    ) -> Result<NodeReply, VmmError> {
         let _rpc = match &request {
             NodeRequest::Create { id, .. } | NodeRequest::HostedCreate { id, .. } => {
                 Some(CreatePhase::begin(*id, "node_create_rpc"))
@@ -253,8 +268,12 @@ impl NodeClient {
             .agent
             .post(&self.endpoint)
             .header("authorization", format!("Bearer {}", self.token));
-        if matches!(request, NodeRequest::RestoreDisk { .. }) {
-            http = http.config().timeout_global(Some(RESTORE_WINDOW)).build();
+        if let Some(timeout) = timeout {
+            http = http
+                .config()
+                .timeout_global(Some(timeout))
+                .timeout_connect(Some(timeout.min(Duration::from_secs(3))))
+                .build();
         }
         let response = http.send_json(Envelope::new(request)).map_err(driver_error);
         let reply: Envelope<NodeReply> = response?
@@ -698,6 +717,37 @@ async fn handle_node(
             });
         let vmm = state.vmm.as_ref();
         match request {
+            NodeRequest::ReleaseHostedDisk {
+                id,
+                captured,
+                probe_only,
+            } => {
+                if let Some(job) = state
+                    .backup
+                    .as_ref()
+                    .and_then(|backup| backup.unfinished_disk_capture(id))
+                {
+                    NodeReply::Backup(backup::Reply::Snapshot(job))
+                } else if probe_only
+                    || (!captured
+                        && state
+                            .backup
+                            .as_ref()
+                            .is_some_and(|backup| backup.requires_stop_capture()))
+                {
+                    NodeReply::LeaseUpdated(false)
+                } else {
+                    reply_for(apply(
+                        vmm,
+                        NodeRequest::ReleaseHostedDisk {
+                            id,
+                            captured,
+                            probe_only,
+                        },
+                        check,
+                    ))
+                }
+            }
             NodeRequest::Backup { request } => NodeReply::Backup(match state.backup {
                 Some(backup) => backup.call(vmm, request),
                 None => backup::Reply::Error(BackupError::Disabled),
@@ -870,6 +920,11 @@ pub(crate) fn apply(
             return Ok(NodeReply::LeaseStatus(vmm.hosted_lease_status(id)?));
         }
         NodeRequest::Retire { id } => vmm.retire(id)?,
+        NodeRequest::ReleaseHostedDisk { id, probe_only, .. } => {
+            return Ok(NodeReply::LeaseUpdated(
+                !probe_only && vmm.release_hosted_disk(id)?,
+            ));
+        }
         NodeRequest::Snapshot { id } => return Ok(NodeReply::Snapshot(vmm.snapshot(id)?)),
         NodeRequest::Restore { id, snapshot } => vmm.restore(id, &snapshot)?,
         NodeRequest::Backup { .. } | NodeRequest::RestoreDisk { .. } => {
