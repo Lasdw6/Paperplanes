@@ -1,0 +1,55 @@
+{
+  "public_keys": [
+    "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEqF5ro1sVQVLFSxd9A8uw6RMVEB3OxDbIipT6Hefw63zhq3fHV5+47aDaELyAqqZuZyije9vAKeY9Gy7tXHhTKQ==",
+    "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE0N9J5HHryF8xceoIJeVK4cpw4JtoOkfJOoo434y5/l8RWl8LckV8uI+SnM2s+TzY8bPOUt8ZgpbkSQVnd/rSjQ=="
+  ],
+  "release": {
+    "tag": "v1.2.5",
+    "sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+  },
+  "wrong_purpose": {
+    "statement": "eyJwdXJwb3NlIjoicGFwZXJwbGFuZXMuaG9zdC1wdWJsaXNoLnYxIiwiY29tcG9uZW50IjoicGlsb3QiLCJ0YWciOiJ2MS4yLjUiLCJzaGEyNTYiOiJkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkIn0=",
+    "signature": "MEYCIQCqyEtzswnwmwRt30eC3u8QDyUZXdSTGwKetR7Yyqg3vQIhAPPwavoZW+ebzzdU5t+I1RCDlmDLTrP5MFzovbklIdke"
+  },
+  "wrong_component": {
+    "statement": "eyJwdXJwb3NlIjoicGFwZXJwbGFuZXMuaG9zdC1yZWxlYXNlLnYxIiwiY29tcG9uZW50IjoicnVudGltZSIsInRhZyI6InYxLjIuNSIsInNoYTI1NiI6ImRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGQifQ==",
+    "signature": "MEUCIQCTgQX8d9s+PkTcGxXwkc0el9XKIfHmyyfk/n8SMZ8DyQIgbIYF7TOAbmdJe5VCc8zzc0EisWYK9HB2avOhOWPf3XE="
+  },
+  "rotated": {
+    "statement": "eyJwdXJwb3NlIjoicGFwZXJwbGFuZXMuaG9zdC1yZWxlYXNlLnYxIiwiY29tcG9uZW50IjoicGlsb3QiLCJ0YWciOiJ2MS4yLjUiLCJzaGEyNTYiOiJkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkIn0=",
+    "signature": "MEUCIQD3M3BS0Zn3YeY2OCs/Z7uV8iWarP3/XlP/NZ1FCq8J3gIgIk/xk2M8rHK5egaRTpIBcis53O9oDMLwViI0kmBWrXc="
+  },
+  "owner_pin": {
+    "credential_id": "Zml4dHVyZS1vd25lcg",
+    "public_key_cose": "pAEBAycgBiFYIBhB3Eydd-u4Y10-Vp4PsdJFxysaXe2XZ5aS_ETkhrkY",
+    "rp_id": "console.example.test",
+    "origins": [
+      "https://console.example.test"
+    ]
+  },
+  "message": {
+    "type": "host.operation.request.v2",
+    "session_epoch": 1,
+    "account_id": "account",
+    "host_id": "host",
+    "command": {
+      "kind": "upgrade",
+      "id": "00000000-0000-4000-8000-000000000001",
+      "approval": {
+        "manifest": "{\"purpose\":\"paperplanes.host-upgrade.v1\",\"account_id\":\"account\",\"host_id\":\"host\",\"id\":\"00000000-0000-4000-8000-000000000001\",\"releases\":{\"pilot\":{\"tag\":\"v1.2.5\",\"sha256\":\"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd\"}},\"not_before_ms\":1300000,\"deadline_ms\":6000000,\"expires_at_ms\":1200000}",
+        "assertion": {
+          "credential_id": "Zml4dHVyZS1vd25lcg",
+          "authenticator_data": "o1L2SpwQNK1zqUq99kJ8nEmTFhI1JSGh2BtyJa-_r6UFAAAAAA",
+          "client_data_json": "eyJ0eXBlIjoid2ViYXV0aG4uZ2V0Iiwib3JpZ2luIjoiaHR0cHM6Ly9jb25zb2xlLmV4YW1wbGUudGVzdCIsImNoYWxsZW5nZSI6IkpzWWZnMnAxcXh3QXAtdlBMNTVjek1kRkk2MlpWQkNqdDhnb01FXzd5aFEifQ",
+          "signature": "4GW0LwOOKKCaNrF8l8NKBJvb6fPxJIx4-pkVzJJys8Cf0Ii7lenhwiCvU5-HVUTu6tkMEpl-7j0Fnh4aDiM0DQ"
+        }
+      },
+      "release_statements": {
+        "pilot": {
+          "statement": "eyJwdXJwb3NlIjoicGFwZXJwbGFuZXMuaG9zdC1yZWxlYXNlLnYxIiwiY29tcG9uZW50IjoicGlsb3QiLCJ0YWciOiJ2MS4yLjUiLCJzaGEyNTYiOiJkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkIn0=",
+          "signature": "MEYCIQDp2JHupl9ZscqYcZHDs5qDi8Wa+UhlLSls58A0IelTjAIhANQ81PU+qPcevJtLul1TQJWGSr0PZ96zhD7lyFUVBskr"
+        }
+      }
+    }
+  }
+}

@@ -117,7 +117,8 @@ class CutoverTest(unittest.TestCase):
         self.host_config.write_text(json.dumps({"enrollment": {"account_id": "a", "host_id": "h"}}))
         self.enterContext(patch.multiple(
             ops, STATE=self.state, HOST_CONFIG=self.host_config, DATABASE=db_path, RUNTIME=directory, BIN=directory, ASSETS=directory,
-            SYSTEMD=directory, check_pins=Mock(), stage=self.stage,
+            SYSTEMD=directory, SPOT=directory / "spot", SPOT_LOCK=directory / "spot.lock",
+            check_pins=Mock(return_value=set()), stage=self.stage,
             enrollment_state=Mock(return_value={"identity": {}}), version=Mock(return_value="1.0.0"),
             node_call=Mock(return_value=EMPTY_NODE), probe_pilot=Mock(return_value=True),
             run=self.systemctl, wait_healthy=self.healthy, test_migration=self.migration, cordon=self.cordon,
@@ -214,6 +215,33 @@ class CutoverTest(unittest.TestCase):
         with ops.open_db(ops.DATABASE) as db:
             tables = {name for name, in db.execute("SELECT name FROM sqlite_schema WHERE type='table'")}
         self.assertEqual(tables, AUTHORIZATION_TABLES | CATALOG_TABLES)
+
+    def stage_executor(self, work, releases):
+        self.stage(work, releases)
+        (work / "executor").mkdir()
+
+    def test_success_keeps_the_executor_payload_and_records_pending_publication(self):
+        self.request.update(protocol=2, account_id="a", host_id="h")
+        with patch.object(ops, "stage", side_effect=self.stage_executor):
+            self.execute()
+        self.assertEqual(self.phase(), "succeeded")
+        self.assertEqual(json.loads(self.result.read_bytes())["executor_update"], "pending")
+        self.assertEqual(json.loads((self.state / ops.EXECUTOR_UPDATE).read_bytes()), OPERATION)
+        self.assertTrue((self.state / "work" / OPERATION / "executor").is_dir())
+
+    def test_rollback_discards_the_staged_executor(self):
+        self.request.update(protocol=2, account_id="a", host_id="h")
+
+        def healthy(*_, rollback=False):
+            if not rollback:
+                raise RuntimeError("fixture failed health check")
+
+        self.healthy.side_effect = healthy
+        with patch.object(ops, "stage", side_effect=self.stage_executor):
+            self.execute()
+        self.assertEqual(self.phase(), "rolled_back")
+        self.assertFalse((self.state / ops.EXECUTOR_UPDATE).exists())
+        self.assertFalse((self.state / "work" / OPERATION).exists())
 
     def test_runtime_waits_for_unpublished_retained_and_protected_sandboxes(self):
         self.assertEqual(ops.blockers(), {"active": 0, "retained": 0, "untracked": 0})
@@ -377,6 +405,25 @@ class CutoverTest(unittest.TestCase):
         self.assertFalse(ops.already_draining())
         self.assertTrue(ops.teardown_fenced())
         self.assertEqual(json.loads(self.result.read_text())["admission"], "fenced")
+
+    def test_spot_notice_keeps_admission_drained_and_prevents_cutover(self):
+        self.request.update(protocol=2, account_id="a", host_id="h")
+        with ops.open_db(ops.DATABASE, "rw") as db, db:
+            self.insert_sandbox(db, "running")
+        self.execute()
+        self.assertEqual(self.phase(), "draining")
+        self.assertTrue(ops.already_draining())
+
+        ops.SPOT.touch()
+        self.set_drain("aws-spot", True)
+        self.cordon.reset_mock()
+        self.execute()
+        self.assertEqual(self.phase(), "failed")
+        self.assertEqual(json.loads(self.result.read_text())["reason"], "spot_interruption")
+        self.assertEqual(json.loads(self.result.read_text())["admission"], "drained")
+        self.cordon.assert_not_called()
+        self.systemctl.assert_not_called()
+        self.assertTrue(ops.already_draining())
 
     def test_reopen_lost_reply_then_independent_drain_is_terminal(self):
         def lost_reply(operation, draining):

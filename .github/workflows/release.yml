@@ -44,7 +44,9 @@ jobs:
           fc_version="$(jq -er .firecracker.version images/manifest.json)"
           PYTHONPATH=install python3 install/generate_upgrade_compat.py dist dist/vmlinux dist/guest-protocol \
             --firecracker-version "$fc_version"
-          (cd dist; sha256sum paperplanes pp-guest vmlinux rootfs.ext4.zst guest-protocol upgrade-compat.json > SHA256SUMS)
+          python3 install/build_host_upgrade.py dist
+          (cd dist; sha256sum paperplanes pp-guest vmlinux rootfs.ext4.zst guest-protocol upgrade-compat.json \
+            paperplanes-host-upgrade-linux-x86_64.tar.gz > SHA256SUMS)
       - uses: actions/attest-build-provenance@v3
         with:
           subject-path: dist/*
@@ -76,5 +78,9 @@ jobs:
           report="docs/reliability/$RELEASE_VERSION.md"
           sha=$(git rev-parse --verify "refs/tags/$RELEASE_VERSION^{commit}")
           assets=$(mktemp -d "$RUNNER_TEMP/release-assets.XXXXXX")
+          expected=(paperplanes pp-guest vmlinux rootfs.ext4.zst guest-protocol upgrade-compat.json)
+          if git cat-file -e "$sha:install/build_host_upgrade.py"; then
+            expected+=(paperplanes-host-upgrade-linux-x86_64.tar.gz)
+          fi
           bash install/publish-release.sh "$assets" "$GITHUB_REPOSITORY" "$RELEASE_VERSION" "$sha" "$report" runtime \
-            paperplanes pp-guest vmlinux rootfs.ext4.zst guest-protocol upgrade-compat.json
+            "${expected[@]}"

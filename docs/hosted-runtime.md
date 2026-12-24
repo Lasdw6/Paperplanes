@@ -120,11 +120,12 @@ used as submitted. Verification or rollback continues after cutover starts.
 A deadline cancellation reopens admission once Pilot has reconciled. Its
 result gives the active, retained, and untracked blocker counts when available.
 
-The executor requires the requested digest and tag in the host's root-owned
-release pins, and protocol 2 refuses older releases even if they are pinned.
-The Console displays the passkey prompt and can misrepresent the pinned
-release or schedule it asks the owner to sign. It cannot use that approval to
-install an unpinned binary. The runtime bundle must include its compatibility
+The executor requires the requested tag and digest in the host's root-owned
+pins or a release statement signed by a key the host already trusts.
+Protocol 2 refuses downgrades in either case. A customer passkey approval
+binds the exact component, tag and digest. See [Signing releases](host-release-signing.md)
+for the publisher workflow. The Console controls what it displays at approval.
+The runtime bundle must include its compatibility
 manifest and support `paperplanes check-state`.
 The executor checks disk space for staging and rollback, makes and checks a
 SQLite backup with the runtime stopped, then runs the release's migration on
@@ -140,14 +141,22 @@ independently installed owner passkey before writing a protocol 2 request
 to the inbox. The executor rejects fresh requests from the older unsigned
 protocol. It can finish a previously accepted operation from its root-owned
 active record. Protocol 2 requests remain bound to the approved account and
-host if the machine is re-enrolled before a scheduled cutover. Guided setup
-must explicitly install owner and release trust before enabling the timer.
+host if the machine is re-enrolled before a scheduled cutover. New guided AWS setups install the verified owner passkey and release keys
+before enabling the timer. The host advertises signed release support
+after setup has enabled the executor.
 
-The timer resumes unfinished work after a restart. Protocol 2 jobs are stored
+The timer resumes unfinished work after a restart. A Spot notice blocks a
+new cutover and keeps admission drained. If cutover already started, the
+executor can finish verification or roll back while the host remains alive.
+An EC2 termination ends work on that host. The executor preserves its
+recovery journal across a reboot of the same disk. Protocol 2 jobs are stored
 in `active-v2.json`. The legacy executable cannot load that record or
-accept a protocol 2 inbox request. Cutover and rollback replace only the
-selected component binaries and assets. They keep the protocol 2 executor
-installed so it can finish reopening admission. If an administrator replaces
+accept a protocol 2 inbox request. Cutover and rollback replace the selected runtime and Pilot files.
+A signed runtime release can supply a new executor. Its installation starts
+after a durable successful receipt and when the host has no active
+operation. The current executor checks the replacement before switching it.
+An executor update failure leaves the successful runtime result intact and
+keeps the previous executor. If an administrator replaces
 the executor manually, restore protocol 2 before resuming an active job.
 If cutover fails or is interrupted before verification, the executor restores
 the previous files and
