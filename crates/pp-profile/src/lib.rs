@@ -337,6 +337,9 @@ pub fn built_in_profiles() -> Result<Vec<Profile>, serde_json::Error> {
     .collect()
 }
 
+/// Charge for per-sandbox files in addition to the writable disk.
+pub const HOSTED_DISK_OVERHEAD_MIB: u64 = 4;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -445,6 +448,3 @@ mod tests {
         assert!(serde_json::from_str::<NonZeroU32>("0").is_err());
     }
 }
-
-/// Charge for per-sandbox files in addition to the writable disk.
-pub const HOSTED_DISK_OVERHEAD_MIB: u64 = 4;
