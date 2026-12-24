@@ -4,8 +4,8 @@ mod hosted;
 mod hosted_data;
 mod teardown_fence;
 pub use hosted::{
-    HostedAdmission, HostedCapacityUsage, HostedLeaseChange, HostedLimits, HostedMutation,
-    HostedReceipt, HostedRecord,
+    HostedAdmission, HostedCapacityUsage, HostedDisk, HostedLeaseChange, HostedLimits,
+    HostedMutation, HostedReceipt, HostedRecord,
 };
 pub use hosted_data::{JournalUpdate, NonceUse, ProofUse};
 pub use teardown_fence::{

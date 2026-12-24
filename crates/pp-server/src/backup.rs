@@ -587,7 +587,8 @@ impl BackupService {
         };
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            let base = service.bases().take(manifest.source.id);
+            let source_id = manifest.source.id;
+            let base = service.bases().take(source_id);
             let result = service.upload(disk.file.as_file_mut(), &mut manifest, base.as_ref());
             drop(base);
             if let Ok(verified_at) = result
@@ -610,10 +611,29 @@ impl BackupService {
                 }
                 jobs.truncate(128);
             } else {
-                jobs.retain(|job| job.id != id);
+                jobs.retain(|job| {
+                    job.id != id
+                        && (job.source.id != source_id || job.status == BackupStatus::Pending)
+                });
             }
         });
         Ok(summary)
+    }
+
+    pub(crate) fn requires_stop_capture(&self) -> bool {
+        self.policy.hosted && self.policy.on_stop
+    }
+
+    pub(crate) fn unfinished_disk_capture(&self, id: Uuid) -> Option<StateSnapshot> {
+        self.jobs
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .iter()
+            .find(|job| {
+                job.source.id == id
+                    && (job.status == BackupStatus::Pending || job.status == BackupStatus::Failed)
+            })
+            .cloned()
     }
 
     fn lookup(&self, id: Uuid, source: Option<Uuid>) -> Result<StateSnapshot, BackupError> {

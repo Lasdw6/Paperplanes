@@ -172,6 +172,17 @@ class CutoverTest(unittest.TestCase):
                 VALUES ('a','h',?,'a',1000,?)
             """, (name.encode(), json.dumps({"state": state, "revision": 0, "target": {"generation": 1}})))
 
+    def test_only_unreleased_finished_disks_block_a_drained_upgrade(self):
+        with ops.open_db(ops.DATABASE, "rw") as db, db:
+            for name, state in (("released", "expired"), ("retained", "stopped"), ("live", "running")):
+                self.insert_sandbox(db, name, dead=state != "running", state=state)
+                db.execute("UPDATE hosted_sandboxes SET summary=json_set(summary, '$.target.sandbox_id', ?) WHERE sandbox_id=?",
+                           (name, name.encode()))
+            for name in ("released", "live"):
+                db.execute("INSERT INTO hosted_attempts VALUES ('a','h',?,? ,X'','a',?,0,'{}')",
+                           (name, name, name.encode()))
+        self.assertEqual(ops.blockers(include_node=False), {"active": 1, "retained": 1, "untracked": None})
+
     def migrate(self, _, original):
         with ops.open_db(original) as db:
             ops.check_database(db, 9)

@@ -2,7 +2,8 @@ use super::*;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use pp_api::hosted as wire;
 use pp_store::{
-    HostedAdmission, HostedLeaseChange, HostedLimits, HostedMutation, HostedReceipt, HostedRecord,
+    HostedAdmission, HostedDisk, HostedLeaseChange, HostedLimits, HostedMutation, HostedReceipt,
+    HostedRecord,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -10,6 +11,10 @@ use std::collections::BTreeMap;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 const GENERATION: u64 = 1;
+const DISK_SWEEP_BUDGET: Duration = Duration::from_secs(5);
+const DISK_NODE_TIMEOUT: Duration = Duration::from_millis(400);
+const DISK_SWEEP_BATCH: u32 = 32;
+const DISK_SWEEP_WORKERS: usize = 4;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -21,6 +26,8 @@ pub struct HostedEnrollment {
     pub profiles: BTreeMap<String, HostedProfile>,
     #[serde(default = "default_disk_limit_mib")]
     pub retained_disk_limit_mib: NonZeroU32,
+    #[serde(skip)]
+    pub release_finished_disks: bool,
 }
 
 #[derive(Deserialize)]
@@ -170,13 +177,21 @@ impl Runtime {
         let disk_limit = u64::from(enrollment.retained_disk_limit_mib.get());
         let disk_remaining = disk_limit.saturating_sub(usage.disk_mib);
         let disk_per_vm = u64::from(profile.resources.disk_mb.get());
+        let bytes_with_overhead = |logical_mib: u64| {
+            (logical_mib + logical_mib / disk_per_vm * pp_profile::HOSTED_DISK_OVERHEAD_MIB)
+                * 1024
+                * 1024
+        };
         report.capacity.slots = report
             .capacity
             .slots
             .min(server_limit)
             .min(profile_limit)
             .min(disk_limit / disk_per_vm);
-        report.capacity.disk_bytes = report.capacity.disk_bytes.min(disk_limit * 1024 * 1024);
+        report.capacity.disk_bytes = report
+            .capacity
+            .disk_bytes
+            .min(bytes_with_overhead(disk_limit));
         report.headroom.slots = report
             .headroom
             .slots
@@ -187,7 +202,10 @@ impl Runtime {
         if !usage.admitting {
             report.headroom.slots = 0;
         }
-        report.headroom.disk_bytes = report.headroom.disk_bytes.min(disk_remaining * 1024 * 1024);
+        report.headroom.disk_bytes = report
+            .headroom
+            .disk_bytes
+            .min(bytes_with_overhead(disk_remaining));
         Ok(Some(report))
     }
 
@@ -203,6 +221,35 @@ impl Runtime {
             ));
         }
         self.hosted_enabled.store(true, Ordering::Release);
+        Ok(())
+    }
+
+    pub(crate) fn enable_hosted_disk_release(self: &Arc<Self>) -> Result<(), RuntimeError> {
+        self.release_hosted_disks.store(true, Ordering::Release);
+        let runtime = Arc::clone(self);
+        let (send, receive) = std::sync::mpsc::sync_channel(1);
+        let started = Instant::now();
+        thread::Builder::new()
+            .name("hosted-disk-startup".into())
+            .spawn(move || {
+                let _ = send.send(runtime.release_finished_hosted_disks());
+            })
+            .map_err(|error| VmmError::Driver(error.to_string()))?;
+        match receive.recv_timeout(DISK_SWEEP_BUDGET) {
+            Ok(result) => {
+                result?;
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                tracing::info!("remaining hosted disks will reconcile during maintenance");
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                return Err(VmmError::Driver("startup disk sweep stopped".into()).into());
+            }
+        }
+        tracing::info!(
+            elapsed_ms = started.elapsed().as_millis(),
+            "startup hosted disk sweep finished waiting"
+        );
         Ok(())
     }
 
@@ -311,7 +358,8 @@ impl Runtime {
                         deadline.saturating_duration_since(Instant::now()),
                     ),
                 })
-                .map_err(RuntimeError::from),
+                .map_err(RuntimeError::from)
+                .and_then(Self::check_host_capacity),
             (Some(_), Backend::Fake(_)) => Err(RuntimeError::Backup(pp_api::BackupError::Disabled)),
             (None, _) => self.start_vm_with_deadline(
                 id,
@@ -322,6 +370,15 @@ impl Runtime {
         };
         let ready_ms = match started {
             Ok(NodeReply::HostedReady { ready_at_ms }) if Instant::now() < deadline => ready_at_ms,
+            Err(RuntimeError::Capacity(_)) => {
+                self.backend.delete(id)?;
+                return self
+                    .store()?
+                    .reject_pending_hosted(id, wire::RejectionReason::Capacity)?
+                    .ok_or(RuntimeError::Conflict(
+                        "hosted attempt is no longer pending",
+                    ));
+            }
             _ => {
                 self.backend.delete(id)?;
                 return self
@@ -418,6 +475,9 @@ impl Runtime {
         if matches!(self.backend, Backend::Fake(_)) {
             self.retire_hosted(id)?;
             self.store()?.finish_hosted_expiry(id)?;
+            if self.release_hosted_disks.load(Ordering::Acquire) {
+                self.release_hosted_disk(target, Instant::now() + DISK_NODE_TIMEOUT)?;
+            }
             return Ok(());
         }
         self.observe_hosted_stop(id)
@@ -428,11 +488,15 @@ impl Runtime {
         match self.backend.call(NodeRequest::HostedLeaseStatus { id })? {
             NodeReply::LeaseStatus(LeaseStatus::Live) => Ok(()),
             NodeReply::LeaseStatus(LeaseStatus::Retired { expired: true, .. }) => {
-                self.capture_on_hosted_stop(id);
+                if !self.release_hosted_disks.load(Ordering::Acquire) {
+                    self.capture_on_hosted_stop(id);
+                }
                 Ok(self.store()?.finish_hosted_expiry(id)?)
             }
             NodeReply::LeaseStatus(LeaseStatus::Retired { .. }) => {
-                self.capture_on_hosted_stop(id);
+                if !self.release_hosted_disks.load(Ordering::Acquire) {
+                    self.capture_on_hosted_stop(id);
+                }
                 Ok(self.store()?.mark_sandbox_dead(id)?)
             }
             NodeReply::LeaseStatus(LeaseStatus::Missing) => {
@@ -442,6 +506,223 @@ impl Runtime {
                 }
             }
             _ => Err(VmmError::Driver("unexpected hosted lease status".into()).into()),
+        }
+    }
+
+    pub(crate) fn release_finished_hosted_disks(&self) -> Result<usize, RuntimeError> {
+        if !self.release_hosted_disks.load(Ordering::Acquire) {
+            return Ok(0);
+        }
+        let Ok(mut cursor) = self.release_cursor.try_lock() else {
+            return Ok(0);
+        };
+        let deadline = Instant::now() + DISK_SWEEP_BUDGET;
+        let mut targets = self.read_store()?.hosted_disks_to_release(
+            self.backend.id(),
+            *cursor,
+            DISK_SWEEP_BATCH,
+        )?;
+        if targets.is_empty() && *cursor != Uuid::nil() {
+            *cursor = Uuid::nil();
+            targets = self.read_store()?.hosted_disks_to_release(
+                self.backend.id(),
+                *cursor,
+                DISK_SWEEP_BATCH,
+            )?;
+        }
+        if targets.is_empty() {
+            return Ok(0);
+        }
+        if matches!(&self.backend, Backend::Node(_))
+            && let Ok(NodeReply::Inventory { backup, .. }) =
+                self.hosted_disk_node(NodeRequest::Inventory, deadline)
+        {
+            self.update_backup_policy(backup.map(|(policy, _)| policy));
+        }
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let released = std::sync::atomic::AtomicUsize::new(0);
+        thread::scope(|scope| {
+            let scan = || -> Result<(), RuntimeError> {
+                while Instant::now() < deadline {
+                    let index = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(target) = targets.get(index) else {
+                        break;
+                    };
+                    let lock = self.sandbox_lock(target.sandbox_id, "release_hosted_disk")?;
+                    let Ok(_guard) = lock.try_lock() else {
+                        continue;
+                    };
+                    match self.release_hosted_disk(target, deadline) {
+                        Ok(done) => {
+                            released.fetch_add(usize::from(done), Ordering::Relaxed);
+                        }
+                        Err(error) => self.handle_reconciliation_error(target.sandbox_id, error)?,
+                    }
+                }
+                Ok(())
+            };
+            let workers: Vec<_> = (0..DISK_SWEEP_WORKERS.min(targets.len()))
+                .map(|_| scope.spawn(scan))
+                .collect();
+            for worker in workers {
+                worker.join().map_err(|_| RuntimeError::Poisoned)??;
+            }
+            Ok::<_, RuntimeError>(())
+        })?;
+        if let Some(last) = targets.get(
+            next.load(Ordering::Relaxed)
+                .min(targets.len())
+                .saturating_sub(1),
+        ) {
+            *cursor = last.sandbox_id;
+        }
+        Ok(released.load(Ordering::Relaxed))
+    }
+
+    pub(super) fn hosted_disk_node(
+        &self,
+        request: NodeRequest,
+        deadline: Instant,
+    ) -> Result<NodeReply, RuntimeError> {
+        let remaining = deadline
+            .saturating_duration_since(Instant::now())
+            .min(DISK_NODE_TIMEOUT);
+        if remaining.is_zero() {
+            return Err(VmmError::Driver("hosted disk sweep budget exceeded".into()).into());
+        }
+        match &self.backend {
+            Backend::Node(node) => Ok(node.call_with_timeout(request, Some(remaining))?),
+            Backend::Fake(_) => self.backend.call(request),
+        }
+    }
+
+    fn release_hosted_disk(
+        &self,
+        target: &wire::Target,
+        deadline: Instant,
+    ) -> Result<bool, RuntimeError> {
+        use crate::backup::{Reply, Request};
+        use pp_api::{BackupError, BackupStatus};
+        use pp_vmm::LeaseStatus;
+        let id = target.sandbox_id;
+        let record = {
+            let store = self.read_store()?;
+            if store.pending_hosted_lease(id)?.is_some() {
+                return Ok(false);
+            }
+            store.hosted_record(target)?
+        };
+        let Some(record) = record else {
+            return Ok(false);
+        };
+        if record.sandbox.state == wire::SandboxState::Running {
+            match self.hosted_disk_node(NodeRequest::HostedLeaseStatus { id }, deadline)? {
+                NodeReply::LeaseStatus(LeaseStatus::Live) => return Ok(false),
+                NodeReply::LeaseStatus(LeaseStatus::Retired { expired: true, .. }) => {
+                    self.store()?.finish_hosted_expiry(id)?
+                }
+                NodeReply::LeaseStatus(LeaseStatus::Retired { .. } | LeaseStatus::Missing) => {
+                    self.store()?.mark_sandbox_dead(id)?
+                }
+                _ => return Err(VmmError::Driver("unexpected hosted lease status".into()).into()),
+            }
+        } else if !matches!(
+            record.sandbox.state,
+            wire::SandboxState::Expired | wire::SandboxState::Stopped
+        ) {
+            return Ok(false);
+        }
+        let (sandbox, disk) = {
+            let store = self.read_store()?;
+            let Some((sandbox, false)) = store.sandbox(id)? else {
+                return Ok(false);
+            };
+            if sandbox.node_id != self.backend.id()
+                || sandbox.state != SandboxState::Dead
+                || ensure_unprotected(&sandbox).is_err()
+            {
+                return Ok(false);
+            }
+            (sandbox, store.hosted_disk(target)?)
+        };
+        if disk == HostedDisk::Released {
+            return Ok(false);
+        }
+        let policy = self.backup_policy();
+        let owed = (policy.hosted && policy.on_stop) || disk != HostedDisk::Retained;
+        let captured = if let HostedDisk::Capture(Some(capture)) = disk {
+            let hosted = Some(crate::backup::HostedSource {
+                account_id: target.account_id.clone(),
+                sandbox_id: id,
+            });
+            match self.backup_call_until(
+                Request::Get {
+                    id: capture,
+                    hosted,
+                },
+                Some(deadline),
+            ) {
+                Ok(Reply::Snapshot(snapshot)) if snapshot.status == BackupStatus::Complete => true,
+                Ok(Reply::Snapshot(snapshot)) if snapshot.status == BackupStatus::Pending => {
+                    return Ok(false);
+                }
+                Ok(_) | Err(RuntimeError::Backup(BackupError::Missing)) => false,
+                Err(error) => return Err(error),
+            }
+        } else {
+            false
+        };
+        if !captured && owed {
+            if disk == HostedDisk::Capture(None)
+                && let NodeReply::Backup(Reply::Snapshot(snapshot)) = self.hosted_disk_node(
+                    NodeRequest::ReleaseHostedDisk {
+                        id,
+                        captured: false,
+                        probe_only: true,
+                    },
+                    deadline,
+                )?
+            {
+                self.store()?
+                    .set_hosted_disk(target, HostedDisk::Capture(Some(snapshot.id)))?;
+                if snapshot.status == BackupStatus::Pending {
+                    return Ok(false);
+                }
+            }
+            if policy.hosted && self.take_stop_retry(id) {
+                self.store()?
+                    .set_hosted_disk(target, HostedDisk::Capture(None))?;
+                let snapshot = self.submit_capture(
+                    sandbox,
+                    Some(target.account_id.clone()),
+                    true,
+                    Some(deadline),
+                )?;
+                self.store()?
+                    .set_hosted_disk(target, HostedDisk::Capture(Some(snapshot.id)))?;
+            }
+            return Ok(false);
+        }
+        match self.hosted_disk_node(
+            NodeRequest::ReleaseHostedDisk {
+                id,
+                captured,
+                probe_only: false,
+            },
+            deadline,
+        )? {
+            NodeReply::LeaseUpdated(true) => {
+                self.store()?
+                    .set_hosted_disk(target, HostedDisk::Released)?;
+                Ok(true)
+            }
+            NodeReply::LeaseUpdated(false) => Ok(false),
+            NodeReply::Backup(Reply::Snapshot(snapshot)) => {
+                self.store()?
+                    .set_hosted_disk(target, HostedDisk::Capture(Some(snapshot.id)))?;
+                Ok(false)
+            }
+            _ => Err(VmmError::Driver("unexpected hosted disk release response".into()).into()),
         }
     }
 
@@ -693,9 +974,12 @@ impl Runtime {
                 }
             }
         }
+        let released = store.hosted_disk(&request.target)? == HostedDisk::Released;
         drop(store);
         if record.sandbox.state != wire::SandboxState::Deleted {
-            self.capture_on_hosted_stop(id);
+            if !released {
+                self.capture_on_hosted_stop(id);
+            }
             self.backend.delete(id)?;
         }
         let outcome = wire::DeleteOutcome::Absent {

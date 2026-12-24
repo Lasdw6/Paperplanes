@@ -65,6 +65,11 @@ fn lifecycle_state(
 ) -> Result<HostedState, RuntimeError> {
     let app = runtime_state(store, profiles, node, max_sandboxes)?;
     app.runtime.pin_hosted(&enrollment)?;
+    if enrollment.release_finished_disks
+        || std::env::var("PP_HOSTED_RECLAIM_FINISHED").as_deref() == Ok("1")
+    {
+        app.runtime.enable_hosted_disk_release()?;
+    }
     Ok(HostedState {
         app,
         enrollment: Arc::new(enrollment),
@@ -449,8 +454,10 @@ async fn capacity(
 async fn list(
     State(state): State<HostedState>,
     headers: HeaderMap,
+    axum::extract::RawQuery(query): axum::extract::RawQuery,
     input: Payload<wire::List>,
-) -> HostedResponse<wire::InventoryPage> {
+) -> HostedResponse<serde_json::Value> {
+    let include_release = query.as_deref() == Some("disk_released=1");
     let request = payload(&state.lifecycle, &headers, input)?;
     let cursor = request
         .cursor
@@ -479,17 +486,44 @@ async fn list(
                     request.limit + 1,
                 )?;
                 let mut items = Vec::new();
-                for id in ids.iter().take(request.limit as usize) {
-                    match runtime.hosted_get(&state.enrollment.target(*id)) {
-                        Ok(item) => items.push(item),
+                // Reserve enough space for the page envelope and a UUID cursor.
+                const PAGE_BYTES: usize = 261_632;
+                let mut bytes = 128;
+                let mut last = None;
+                let mut has_more = false;
+                for (index, id) in ids.iter().enumerate() {
+                    if index >= request.limit as usize {
+                        has_more = true;
+                        break;
+                    }
+                    let target = state.enrollment.target(*id);
+                    match runtime.hosted_get(&target) {
+                        Ok(item) => {
+                            let mut item =
+                                serde_json::to_value(item).map_err(pp_store::StoreError::from)?;
+                            if include_release
+                                && runtime.read_store()?.hosted_disk(&target)?
+                                    == pp_store::HostedDisk::Released
+                            {
+                                item["disk_released"] = true.into();
+                            }
+                            bytes += serde_json::to_vec(&item)
+                                .map_err(pp_store::StoreError::from)?
+                                .len()
+                                + 1;
+                            if bytes > PAGE_BYTES && last.is_some() {
+                                has_more = true;
+                                break;
+                            }
+                            items.push(item);
+                        }
                         Err(RuntimeError::NotFound(_)) => {}
                         Err(error) => return Err(error),
                     }
+                    last = Some(*id);
                 }
-                let next_cursor = ids
-                    .get(request.limit as usize)
-                    .map(|_| ids[request.limit as usize - 1].to_string());
-                Ok(wire::InventoryPage { items, next_cursor })
+                let next_cursor = last.filter(|_| has_more);
+                Ok(serde_json::json!({ "items": items, "next_cursor": next_cursor }))
             })
             .await?,
     ))

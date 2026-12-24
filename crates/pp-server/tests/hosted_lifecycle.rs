@@ -94,25 +94,37 @@ async fn open_with_disk_limit(path: &Path, max: u32, disk_limit_mib: u32) -> Hos
 }
 
 fn hosted_router(store: Store, max: u32, disk_limit_mib: u32) -> HostedLifecycle {
+    hosted_router_with_release(store, max, disk_limit_mib, false)
+}
+
+fn hosted_router_with_release(
+    store: Store,
+    max: u32,
+    disk_limit_mib: u32,
+    release: bool,
+) -> HostedLifecycle {
+    let mut enrollment: pp_server::HostedEnrollment = serde_json::from_value(json!({
+        "account_id": "acme", "host_id": "host-1", "data_origin": "https://host.example",
+        "trust_root_id": "root-1", "retained_disk_limit_mib": disk_limit_mib,
+        "profiles": {
+            "agent": {"revision": "rev-1", "lease": {"default_seconds": 60, "maximum_seconds": 120}},
+            "legacy-cpu": {"revision": "rev-1", "lease": {"default_seconds": 60, "maximum_seconds": 120}}
+        }
+    })).unwrap();
+    enrollment.release_finished_disks = release;
     hosted_lifecycle(
         store,
         RuntimeToken::new(STANDALONE).unwrap(),
         &pp_profile::built_in_profiles().unwrap(),
         None,
         NonZeroU32::new(max).unwrap(),
-        serde_json::from_value(json!({
-            "account_id": "acme", "host_id": "host-1", "data_origin": "https://host.example",
-            "trust_root_id": "root-1", "retained_disk_limit_mib": disk_limit_mib,
-            "profiles": {
-                "agent": {"revision": "rev-1", "lease": {"default_seconds": 60, "maximum_seconds": 120}},
-                "legacy-cpu": {"revision": "rev-1", "lease": {"default_seconds": 60, "maximum_seconds": 120}}
-            }
-        })).unwrap(),
+        enrollment,
         HostedManagementCredentials {
             lifecycle: RuntimeToken::new(MANAGEMENT).unwrap(),
             customer_delete: RuntimeToken::new(DELETE).unwrap(),
         },
-    ).unwrap()
+    )
+    .unwrap()
 }
 
 fn fixture() -> wire::Create {
@@ -262,7 +274,7 @@ async fn measured_capacity_survives_hosted_drain_and_teardown_fence() {
     }
 
     let app = open(open_store(&db).await).await.unwrap();
-    let totals = json!({"slots": 6, "cpu_millis": 8000, "memory_bytes": 13_652 * mib, "disk_bytes": 40_000 * mib});
+    let totals = json!({"slots": 6, "cpu_millis": 8000, "memory_bytes": 13_652 * mib, "disk_bytes": (40_000 + 9 * 4) * mib});
     assert_eq!(
         capacity(&app).await,
         json!({"capacity": totals, "headroom": totals})
@@ -328,7 +340,7 @@ async fn invalid_vcpus_do_not_create_a_hosted_attempt_or_claim_capacity() {
     let mut legacy = pp_profile::built_in_profiles().unwrap().remove(0);
     legacy.id = "legacy-cpu".into();
     legacy.resources.vcpu = 33.try_into().unwrap();
-    let disk_limit = legacy.resources.disk_mb.get();
+    let disk_limit = hosted_disk_mib();
     store
         .register_catalog(
             &[legacy],
@@ -740,14 +752,7 @@ async fn customer_delete_hides_a_protected_hosted_record() {
 async fn retired_disks_keep_their_quota_until_authorized_deletion() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("runtime.sqlite");
-    let disk_mib = pp_profile::built_in_profiles()
-        .unwrap()
-        .into_iter()
-        .find(|profile| profile.id == "agent")
-        .unwrap()
-        .resources
-        .disk_mb
-        .get();
+    let disk_mib = hosted_disk_mib();
     let app = open_with_disk_limit(&db, 2, disk_mib).await.management;
     let mut create = fixture();
     create.timeout_seconds = Some(1);
@@ -934,4 +939,431 @@ async fn hosted_snapshot_operations_reject_another_account_and_credential() {
         .status(),
         StatusCode::FORBIDDEN
     );
+}
+
+fn hosted_disk_mib() -> u32 {
+    pp_profile::built_in_profiles()
+        .unwrap()
+        .into_iter()
+        .find(|profile| profile.id == "agent")
+        .unwrap()
+        .resources
+        .disk_mb
+        .get()
+}
+
+fn unique_create(index: usize, timeout: u32) -> wire::Create {
+    let mut create = fixture();
+    create.timeout_seconds = Some(timeout);
+    create.attempt.attempt_key = format!("create-{index}");
+    create.attempt.operation_id = format!("create-{index}");
+    create
+}
+
+async fn disk_inventory(app: &Router, extension: bool) -> Value {
+    let path = if extension {
+        "/hosted/v1/sandboxes/list?disk_released=1"
+    } else {
+        "/hosted/v1/sandboxes/list"
+    };
+    posted(
+        app,
+        path,
+        MANAGEMENT,
+        json!({"account_id":"acme","host_id":"host-1","limit":100}),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn thirty_two_expiries_release_disk_and_keep_visible_metadata() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = hosted_router_with_release(
+        open_store(&dir.path().join("runtime.sqlite")).await,
+        16,
+        16 * hosted_disk_mib(),
+        true,
+    )
+    .management;
+    for batch in 0..2 {
+        for index in 0..16 {
+            ready(
+                posted(
+                    &app,
+                    CREATE_PATH,
+                    MANAGEMENT,
+                    unique_create(batch * 16 + index, 1),
+                )
+                .await,
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        let inventory = disk_inventory(&app, true).await;
+        let items = inventory["items"].as_array().unwrap();
+        assert_eq!(items.len(), (batch + 1) * 16);
+        assert!(
+            items
+                .iter()
+                .all(|item| item["state"] == "expired" && item["disk_released"] == true)
+        );
+    }
+    ready(posted(&app, CREATE_PATH, MANAGEMENT, unique_create(32, 60)).await);
+    let legacy: wire::InventoryPage =
+        serde_json::from_value(disk_inventory(&app, false).await).unwrap();
+    assert_eq!(legacy.items.len(), 33);
+    assert_eq!(
+        legacy
+            .items
+            .iter()
+            .filter(|item| item.state == wire::SandboxState::Expired)
+            .count(),
+        32
+    );
+    let victim = legacy
+        .items
+        .into_iter()
+        .find(|item| item.state == wire::SandboxState::Expired)
+        .unwrap();
+    assert!(matches!(
+        posted(
+            &app,
+            DELETE_PATH,
+            DELETE,
+            wire::Delete {
+                target: victim.target,
+                budget: budget(),
+                operation_id: "delete-released".into(),
+                originating_key_id: "key-1".into(),
+            }
+        )
+        .await,
+        DeleteOutcome::Absent { .. }
+    ));
+}
+
+#[tokio::test]
+async fn startup_refills_sixteen_after_a_crash_and_replay_finishes_missing_disks() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("runtime.sqlite");
+    let limit = 16 * hosted_disk_mib();
+    let app = hosted_router_with_release(open_store(&db).await, 16, limit, true).management;
+    for index in 0..16 {
+        ready(posted(&app, CREATE_PATH, MANAGEMENT, unique_create(index, 60)).await);
+    }
+    drop(app);
+    // The fresh fake node has no old disks. The sweep still has to record all
+    // sixteen confirmations before admitting the new requests.
+    let store = open_store(&db).await;
+    let started = std::time::Instant::now();
+    let app = hosted_router_with_release(store, 16, limit, true).management;
+    assert!(started.elapsed() < Duration::from_secs(2));
+    eprintln!("startup refill sweep: {:?}", started.elapsed());
+    let items = disk_inventory(&app, true).await;
+    assert_eq!(
+        items["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|item| item["state"] == "stopped" && item["disk_released"] == true)
+            .count(),
+        16
+    );
+    for index in 16..32 {
+        ready(posted(&app, CREATE_PATH, MANAGEMENT, unique_create(index, 60)).await);
+    }
+    drop(app);
+    // A runtime with the feature disabled can still decode and read the
+    // original strict summary and exact public state.
+    let store = open_store(&db).await;
+    // This is the same reservation sum used by the previous runtime. The
+    // stopped cohort released before refill must be charged zero in that sum.
+    assert_eq!(
+        store
+            .hosted_capacity_usage("acme", "host-1", "local-fake", "agent")
+            .unwrap()
+            .disk_mib,
+        u64::from(limit)
+    );
+    let app = hosted_router(store, 16, limit).management;
+    let legacy: wire::InventoryPage =
+        serde_json::from_value(disk_inventory(&app, false).await).unwrap();
+    assert_eq!(legacy.items.len(), 32);
+    assert!(
+        legacy
+            .items
+            .iter()
+            .all(|item| item.state == wire::SandboxState::Stopped)
+    );
+}
+
+#[tokio::test]
+async fn bounded_inventory_pages_preserve_the_cursor_for_large_metadata() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("runtime.sqlite");
+    let limit = 16 * hosted_disk_mib();
+    let metadata: std::collections::BTreeMap<_, _> = (0..32)
+        .map(|index| (format!("{}-{index}", "k".repeat(60)), "🗺".repeat(256)))
+        .collect();
+    for batch in 0..7 {
+        let app = hosted_router_with_release(open_store(&db).await, 16, limit, true).management;
+        for index in batch * 16..((batch + 1) * 16).min(100) {
+            let mut create = unique_create(index, 60);
+            create.metadata = metadata.clone();
+            ready(posted(&app, CREATE_PATH, MANAGEMENT, create).await);
+        }
+    }
+    let app = hosted_router_with_release(open_store(&db).await, 16, limit, true).management;
+    let mut cursor = Value::Null;
+    let mut ids = std::collections::HashSet::new();
+    loop {
+        let response = request(
+            &app,
+            "POST",
+            "/hosted/v1/sandboxes/list?disk_released=1",
+            MANAGEMENT,
+            json!({"account_id":"acme","host_id":"host-1","limit":100,"cursor":cursor}),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        // Same byte ceiling as Pilot's runtime HTTP reader.
+        let bytes = to_bytes(response.into_body(), 261_632).await.unwrap();
+        let page: Value = serde_json::from_slice(&bytes).unwrap();
+        for item in page["items"].as_array().unwrap() {
+            assert_eq!(item["disk_released"], true);
+            assert!(ids.insert(item["target"]["sandbox_id"].as_str().unwrap().to_owned()));
+        }
+        cursor = page["next_cursor"].clone();
+        if cursor.is_null() {
+            break;
+        }
+    }
+    assert_eq!(ids.len(), 100);
+}
+
+#[tokio::test]
+async fn startup_does_not_release_a_recorded_capture_or_a_protected_or_local_sandbox() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("runtime.sqlite");
+    let app = hosted_router(open_store(&db).await, 4, 4 * hosted_disk_mib());
+    let capture = ready(
+        posted(
+            &app.management,
+            CREATE_PATH,
+            MANAGEMENT,
+            unique_create(0, 60),
+        )
+        .await,
+    );
+    let ignored = ready(
+        posted(
+            &app.management,
+            CREATE_PATH,
+            MANAGEMENT,
+            unique_create(1, 60),
+        )
+        .await,
+    );
+    let local: pp_api::Sandbox = {
+        let response = request(
+            &app.standalone,
+            "POST",
+            "/v0/sandboxes",
+            STANDALONE,
+            json!({"profile_id":"agent"}),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::CREATED);
+        serde_json::from_slice(&to_bytes(response.into_body(), 64 * 1024).await.unwrap()).unwrap()
+    };
+    drop(app);
+    let mut store = open_store(&db).await;
+    let disk = pp_store::HostedDisk::Capture(Some(uuid::Uuid::new_v4()));
+    store.set_hosted_disk(&capture.target, disk).unwrap();
+    let mut record = store.hosted_record(&ignored.target).unwrap().unwrap();
+    record
+        .sandbox
+        .metadata
+        .insert("ppr.ignore".into(), "true".into());
+    store
+        .save_hosted_patch(
+            pp_store::HostedMutation {
+                account_id: "acme",
+                host_id: "host-1",
+                purpose: "local-test",
+                resource: "",
+                id: "mark-protected",
+                fingerprint: b"test",
+            },
+            &json!({}),
+            Some(&record),
+        )
+        .unwrap();
+    store.mark_sandbox_dead(ignored.target.sandbox_id).unwrap();
+    let app = hosted_router_with_release(store, 4, 4 * hosted_disk_mib(), true);
+    let items = disk_inventory(&app.management, true).await;
+    assert_eq!(items["items"].as_array().unwrap().len(), 1);
+    assert!(items["items"][0]["disk_released"].is_null());
+    drop(app);
+    let store = open_store(&db).await;
+    assert_eq!(store.hosted_disk(&capture.target).unwrap(), disk);
+    assert_eq!(
+        store.hosted_disk(&ignored.target).unwrap(),
+        pp_store::HostedDisk::Retained
+    );
+    assert!(
+        store
+            .sandbox(local.id)
+            .unwrap()
+            .is_some_and(|(_, deleted)| !deleted)
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_failed_scheduled_capture_retries_and_only_completion_releases_the_disk() {
+    use axum::{Json, routing::post};
+    use std::os::unix::fs::MetadataExt;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("runtime.sqlite");
+    let path = dir.path().join("node.sock");
+    let socket = tokio::net::UnixListener::bind(&path).unwrap();
+    let uid = std::fs::metadata(&path).unwrap().uid();
+    let stage = Arc::new(AtomicUsize::new(0));
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let snapshot = Arc::new(Mutex::new(None::<Value>));
+    let node = {
+        let (stage, attempts, snapshot) = (stage.clone(), attempts.clone(), snapshot.clone());
+        Router::new().route("/node", post(move |Json(frame): Json<Value>| {
+            let (stage, attempts, snapshot) = (stage.clone(), attempts.clone(), snapshot.clone());
+            async move {
+                let input = &frame["message"];
+                let step = stage.load(Ordering::SeqCst);
+                let result = match input["operation"].as_str().unwrap() {
+                    "describe" => json!({"result":"capabilities","value":{"pause":false,"snapshots":false,"vmm_version":"fixture","cpu_model":"fixture"}}),
+                    "inventory" => json!({"result":"inventory","value":{"machines":[],"untracked_jails":[],
+                        "backup":[{"schedule_seconds":null,"on_pause":false,"on_stop":false,"hosted":true}, pp_api::BackupHealth::default()]}}),
+                    "hosted_create" => json!({"result":"hosted_ready","value":{"ready_at_ms":budget().deadline_ms - 30_000}}),
+                    "backup" if input["request"]["operation"] == "capture" => {
+                        attempts.fetch_add(1, Ordering::SeqCst);
+                        let saved = json!({"id":uuid::Uuid::new_v4(),"status":"pending",
+                            "source":input["request"]["sandbox"],"captured_at_ms":1});
+                        *snapshot.lock().unwrap() = Some(saved.clone());
+                        json!({"result":"backup","value":{"kind":"snapshot","value":saved}})
+                    }
+                    "backup" if input["request"]["operation"] == "get" => {
+                        let mut saved = snapshot.lock().unwrap().clone().unwrap();
+                        assert_eq!(input["request"]["id"], saved["id"]);
+                        saved["status"] = json!(match step { 0 | 1 => "pending", 2 => "failed", _ => "complete" });
+                        json!({"result":"backup","value":{"kind":"snapshot","value":saved}})
+                    }
+                    "release_hosted_disk" => {
+                        if step == 0 {
+                            let saved = snapshot.lock().unwrap().clone().unwrap();
+                            return Json(json!({"node_protocol_version":pp_api::NODE_PROTOCOL_VERSION,
+                                "message":{"result":"backup","value":{"kind":"snapshot","value":saved}}}));
+                        }
+                        assert!(step >= 3 && input["captured"] == true);
+                        if step == 3 {
+                            // The node removed the disk, but the API's deadline expired before its reply.
+                            tokio::time::sleep(Duration::from_secs(3)).await;
+                        }
+                        json!({"result":"lease_updated","value":true})
+                    }
+                    "delete" => json!({"result":"ok"}),
+                    _ => panic!("unexpected node request {frame}"),
+                };
+                Json(json!({"node_protocol_version":pp_api::NODE_PROTOCOL_VERSION,"message":result}))
+            }
+        }))
+    };
+    let server = tokio::spawn(async move { axum::serve(socket, node).await.unwrap() });
+    let open = |store, release| {
+        let path = path.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut enrollment: pp_server::HostedEnrollment = serde_json::from_value(json!({
+                "account_id":"acme","host_id":"host-1","data_origin":"https://host.example","trust_root_id":"root-1",
+                "profiles":{"agent":{"revision":"rev-1","lease":{"default_seconds":60,"maximum_seconds":120}}}
+            })).unwrap();
+            enrollment.release_finished_disks = release;
+            hosted_lifecycle(
+                store,
+                RuntimeToken::new(STANDALONE).unwrap(),
+                &pp_profile::built_in_profiles().unwrap(),
+                Some(pp_server::NodeClient::new(path, uid, "node-fixture".into()).unwrap()),
+                NonZeroU32::new(2).unwrap(),
+                enrollment,
+                HostedManagementCredentials {
+                    lifecycle: RuntimeToken::new(MANAGEMENT).unwrap(),
+                    customer_delete: RuntimeToken::new(DELETE).unwrap(),
+                },
+            )
+            .unwrap()
+            .management
+        })
+    };
+    let app = open(open_store(&db).await, false).await.unwrap();
+    let ready = ready(posted(&app, CREATE_PATH, MANAGEMENT, unique_create(0, 60)).await);
+    drop(app);
+    let mut store = open_store(&db).await;
+    store.finish_hosted_expiry(ready.target.sandbox_id).unwrap();
+    let source = store.sandbox(ready.target.sandbox_id).unwrap().unwrap().0;
+    *snapshot.lock().unwrap() = Some(json!({
+        "id":uuid::Uuid::new_v4(),"status":"failed","source":source,"captured_at_ms":1,
+    }));
+    let mut wrong = ready.target.clone();
+    wrong.generation += 1;
+    store
+        .set_hosted_disk(&wrong, pp_store::HostedDisk::Released)
+        .unwrap();
+    assert_eq!(
+        store.hosted_disk(&ready.target).unwrap(),
+        pp_store::HostedDisk::Retained
+    );
+    assert_eq!(
+        store
+            .hosted_capacity_usage("acme", "host-1", "local-firecracker", "agent")
+            .unwrap()
+            .disk_mib,
+        u64::from(hosted_disk_mib())
+    );
+    drop(store);
+    for step in 0..=4 {
+        stage.store(step, Ordering::SeqCst);
+        let started = std::time::Instant::now();
+        let app = open(open_store(&db).await, true).await.unwrap();
+        if step == 3 {
+            assert!(
+                started.elapsed() < Duration::from_secs(2),
+                "{:?}",
+                started.elapsed()
+            );
+        }
+        let inventory = disk_inventory(&app, true).await;
+        assert_eq!(inventory["items"][0]["state"], "expired");
+        assert_eq!(inventory["items"][0]["disk_released"] == true, step == 4);
+        assert_eq!(
+            attempts.load(Ordering::SeqCst),
+            if step < 2 { 0 } else { 1 }
+        );
+        if step == 4 {
+            let deleted: DeleteOutcome = posted(
+                &app,
+                DELETE_PATH,
+                DELETE,
+                wire::Delete {
+                    target: ready.target.clone(),
+                    budget: budget(),
+                    operation_id: "delete-released".into(),
+                    originating_key_id: "key-1".into(),
+                },
+            )
+            .await;
+            assert!(matches!(deleted, DeleteOutcome::Absent { .. }));
+            assert_eq!(attempts.load(Ordering::SeqCst), 1);
+        }
+    }
+    server.abort();
 }
