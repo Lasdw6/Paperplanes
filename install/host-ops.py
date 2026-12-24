@@ -811,16 +811,6 @@ def execute(request, *, accepted_deadline=None):
         return False
 
     deadline = request.get("deadline_ms", accepted_deadline)
-    if approved and deadline is None:
-        clock = work / "deadline.json"
-        if not clock.exists():
-            start = request.get("not_before_ms", int(time.time() * 1000))
-            # Preserve the elapsed drain time of an operation from the earlier executor.
-            if "not_before_ms" not in request and marker.exists():
-                start = int(json.loads(marker.read_text()) * 1000)
-            save(clock, start + DEFAULT_UPGRADE_MS)
-        deadline = json.loads(clock.read_text())
-
     def expired():
         cutoff = deadline
         if not approved and cutoff is None and marker.exists():
@@ -1078,20 +1068,10 @@ def poll_inbox():
     accepted_deadline = None
     if legacy.exists():
         request = json.loads(legacy.read_text())
-        if request.get("protocol") == PROTOCOL:
-            if active.exists():
-                raise RuntimeError("Conflicting host operations active records")
-            legacy.replace(active)
-            sync_directory(STATE)
-        else:
-            active = legacy
+        active = legacy
     elif active.exists():
         record = json.loads(active.read_text())
-        if "request" in record:
-            request = record["request"]
-            accepted_deadline = record["deadline_ms"]
-        else:
-            request = record  # An active v2 request migrated from active.json.
+        request, accepted_deadline = record["request"], record["deadline_ms"]
     else:
         request = read_request()
     if request is None:
@@ -1110,10 +1090,6 @@ def poll_inbox():
         start = request.get("not_before_ms", int(time.time() * 1000))
         accepted_deadline = request.get("deadline_ms", start + DEFAULT_UPGRADE_MS)
         save(active, {"request": request, "deadline_ms": accepted_deadline})
-    if request.get("protocol") == PROTOCOL and accepted_deadline is None:
-        # Renaming the older v2 record preserves its acceptance timestamp.
-        start = request.get("not_before_ms", active.stat().st_mtime_ns // 1_000_000)
-        accepted_deadline = request.get("deadline_ms", start + DEFAULT_UPGRADE_MS)
     execute(request, accepted_deadline=accepted_deadline)
     if status.exists() and json.loads(status.read_text()) in TERMINAL - {"recovery_required"}:
         active.unlink()

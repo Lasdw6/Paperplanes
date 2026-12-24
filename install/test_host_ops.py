@@ -682,25 +682,6 @@ class CutoverTest(unittest.TestCase):
             self.assertFalse((self.state / "active-v2.json").exists())
         self.cordon.assert_not_called()
 
-    def test_migrates_previously_written_protocol_two_active_record(self):
-        self.request.update(protocol=2, account_id="a", host_id="h", not_before_ms=2000)
-        legacy = self.state / "active.json"
-        ops.save(legacy, self.request)
-        with patch.object(ops.time, "time", return_value=1):
-            ops.poll_inbox()
-        self.assertFalse(legacy.exists())
-        self.assertEqual(json.loads((self.state / "active-v2.json").read_text()), self.request)
-
-    def test_migrated_immediate_job_keeps_its_original_acceptance_time(self):
-        self.request.update(protocol=2, account_id="a", host_id="h", releases={"pilot": PIN})
-        legacy = self.state / "active.json"
-        ops.save(legacy, self.request)
-        os.utime(legacy, (10, 10))
-        with patch.object(ops.time, "time", return_value=7210):
-            ops.poll_inbox()
-        self.assertEqual(json.loads(self.result.read_text())["reason"], "deadline_expired")
-        self.systemctl.assert_not_called()
-
     def test_deadline_is_persisted_atomically_with_immediate_pilot_only_acceptance(self):
         self.request.update(protocol=2, account_id="a", host_id="h", releases={"pilot": PIN})
         # Crash between accepting the job and recording any progress.
@@ -722,15 +703,15 @@ class CutoverTest(unittest.TestCase):
         self.request.update(protocol=2, account_id="a", host_id="h", not_before_ms=20_000)
         with ops.open_db(ops.DATABASE, "rw") as db, db:
             self.insert_sandbox(db, "retained", dead=True, state="expired")
-        with patch.object(ops.time, "time", return_value=10):
-            self.execute()
-        clock = self.state / "work" / OPERATION / "deadline.json"
-        self.assertEqual(json.loads(clock.read_text()), 7_220_000)
+        with patch.object(ops.time, "time", return_value=10), patch.object(
+                ops, "read_request", return_value=self.request):
+            ops.poll_inbox()
+        self.assertEqual(json.loads((self.state / "active-v2.json").read_text())["deadline_ms"], 7_220_000)
         with patch.object(ops.time, "time", return_value=21):
-            self.execute()
+            ops.poll_inbox()
         self.assertEqual(self.phase(), "draining")
         with patch.object(ops.time, "time", return_value=7220):
-            self.execute()
+            ops.poll_inbox()
         self.assertEqual(json.loads(self.result.read_text())["reason"], "deadline_expired")
         self.assertFalse(ops.already_draining())
         self.assertEqual(ops.blockers()["retained"], 1)
