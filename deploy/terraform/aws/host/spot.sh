@@ -29,7 +29,8 @@ if [[ "$endpoint" != http://169.254.169.254 ]]; then
     marker=${PP_SPOT_DRAIN_FILE:-$marker}
 fi
 # Serialize the hosted drain with the upgrade executor's reopen.
-exec 9>"$marker.lock"
+[[ ! -L "$marker.lock" ]]
+exec 9<>"$marker.lock"
 flock -x 9
 install -m 0600 "$notice" "$marker"
 status=locally-draining
