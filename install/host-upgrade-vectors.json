@@ -1,0 +1,283 @@
+{
+  "inbox_base": {
+    "kind": "upgrade",
+    "protocol": 2,
+    "account_id": "account",
+    "host_id": "host",
+    "id": "12345678-0000-4000-8000-000000000001",
+    "releases": {
+      "pilot": {
+        "tag": "v1.2.3",
+        "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      }
+    }
+  },
+  "inbox_cases": [
+    {
+      "name": "optional times omitted",
+      "valid": true,
+      "replace": {}
+    },
+    {
+      "name": "identifier maximum",
+      "valid": true,
+      "replace": {
+        "account_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "host_id": "hhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh"
+      }
+    },
+    {
+      "name": "identifier over maximum",
+      "valid": false,
+      "replace": {
+        "account_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      }
+    },
+    {
+      "name": "account with a space",
+      "valid": false,
+      "replace": {
+        "account_id": "two words"
+      }
+    },
+    {
+      "name": "account trailing newline",
+      "valid": false,
+      "replace": {
+        "account_id": "account\n"
+      }
+    },
+    {
+      "name": "invalid host",
+      "valid": false,
+      "replace": {
+        "host_id": "-host"
+      }
+    },
+    {
+      "name": "missing host",
+      "valid": false,
+      "replace": {},
+      "omit": "host_id"
+    },
+    {
+      "name": "uppercase operation ID",
+      "valid": false,
+      "replace": {
+        "id": "12345678-ABCD-4000-8000-000000000001"
+      }
+    },
+    {
+      "name": "unknown protocol",
+      "valid": false,
+      "replace": {
+        "protocol": 3
+      }
+    },
+    {
+      "name": "boolean protocol",
+      "valid": false,
+      "replace": {
+        "protocol": true
+      }
+    },
+    {
+      "name": "maximum timestamp",
+      "valid": true,
+      "replace": {
+        "not_before_ms": 1,
+        "deadline_ms": 9007199254740991
+      }
+    },
+    {
+      "name": "timestamp exceeds limit",
+      "valid": false,
+      "replace": {
+        "deadline_ms": 9007199254740992
+      }
+    },
+    {
+      "name": "zero timestamp",
+      "valid": false,
+      "replace": {
+        "not_before_ms": 0
+      }
+    },
+    {
+      "name": "boolean timestamp",
+      "valid": false,
+      "replace": {
+        "deadline_ms": true
+      }
+    },
+    {
+      "name": "explicit null timestamp",
+      "valid": false,
+      "replace": {
+        "not_before_ms": null
+      }
+    },
+    {
+      "name": "equal timestamps",
+      "valid": false,
+      "replace": {
+        "not_before_ms": 123,
+        "deadline_ms": 123
+      }
+    },
+    {
+      "name": "negative timing window",
+      "valid": false,
+      "replace": {
+        "not_before_ms": 124,
+        "deadline_ms": 123
+      }
+    },
+    {
+      "name": "no releases",
+      "valid": false,
+      "replace": {
+        "releases": {}
+      }
+    },
+    {
+      "name": "null release",
+      "valid": false,
+      "replace": {
+        "releases": {
+          "pilot": null
+        }
+      }
+    },
+    {
+      "name": "unknown component",
+      "valid": false,
+      "replace": {
+        "releases": {
+          "other": {
+            "tag": "v1.2.3",
+            "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+          }
+        }
+      }
+    },
+    {
+      "name": "invalid digest",
+      "valid": false,
+      "replace": {
+        "releases": {
+          "runtime": {
+            "tag": "v1.2.3",
+            "sha256": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+          }
+        }
+      }
+    },
+    {
+      "name": "tag maximum",
+      "valid": true,
+      "replace": {
+        "releases": {
+          "runtime": {
+            "tag": "v1aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+          }
+        }
+      }
+    },
+    {
+      "name": "tag over maximum",
+      "valid": false,
+      "replace": {
+        "releases": {
+          "runtime": {
+            "tag": "v1aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+          }
+        }
+      }
+    }
+  ],
+  "assertion_cases": [
+    {
+      "field": "credential_id",
+      "bytes": 0,
+      "valid": false
+    },
+    {
+      "field": "credential_id",
+      "bytes": 1,
+      "valid": true
+    },
+    {
+      "field": "credential_id",
+      "bytes": 1024,
+      "valid": true
+    },
+    {
+      "field": "credential_id",
+      "bytes": 1025,
+      "valid": false
+    },
+    {
+      "field": "authenticator_data",
+      "bytes": 36,
+      "valid": false
+    },
+    {
+      "field": "authenticator_data",
+      "bytes": 37,
+      "valid": true
+    },
+    {
+      "field": "authenticator_data",
+      "bytes": 1024,
+      "valid": true
+    },
+    {
+      "field": "authenticator_data",
+      "bytes": 1025,
+      "valid": false
+    },
+    {
+      "field": "client_data_json",
+      "bytes": 0,
+      "valid": false
+    },
+    {
+      "field": "client_data_json",
+      "bytes": 1,
+      "valid": true
+    },
+    {
+      "field": "client_data_json",
+      "bytes": 4096,
+      "valid": true
+    },
+    {
+      "field": "client_data_json",
+      "bytes": 4097,
+      "valid": false
+    },
+    {
+      "field": "signature",
+      "bytes": 0,
+      "valid": false
+    },
+    {
+      "field": "signature",
+      "bytes": 1,
+      "valid": true
+    },
+    {
+      "field": "signature",
+      "bytes": 128,
+      "valid": true
+    },
+    {
+      "field": "signature",
+      "bytes": 129,
+      "valid": false
+    }
+  ]
+}
