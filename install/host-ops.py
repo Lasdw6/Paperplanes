@@ -598,8 +598,8 @@ def restore_database(original):
         if any(kind == "table" and name == "hosted_reclaims"
                for kind, name, _, _ in original_schema[1]):
             if live.execute("""
-                SELECT sandbox_id, sequence, deleted_at_ms FROM original.hosted_reclaims WHERE sequence IS NOT NULL
-                EXCEPT SELECT sandbox_id, sequence, deleted_at_ms FROM main.hosted_reclaims
+                SELECT sandbox_id, reclaimed_at_ms FROM original.hosted_sandboxes WHERE reclaimed_at_ms IS NOT NULL
+                EXCEPT SELECT sandbox_id, reclaimed_at_ms FROM main.hosted_sandboxes
             """).fetchone():
                 raise RuntimeError("The live database lost durable hosted reclaim receipts")
         if live_schema == original_schema:

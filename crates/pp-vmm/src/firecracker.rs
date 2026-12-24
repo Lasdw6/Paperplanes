@@ -570,11 +570,16 @@ impl Firecracker {
         };
 
         let policy = self.limits.oversubscription;
-        let (mut machines, (slot, network, prepared, numa_node), swap_mib, waited) = loop {
+        // Retirement takes the retained lock before acquiring the machine map.
+        let (mut machines, retained, (slot, network, prepared, numa_node), swap_mib, waited) = loop {
             // Sample the kernel outside the shared lock. Take all outstanding
             // commitments into account again under the lock before claiming.
             let mut memory = Memory::read(policy).map_err(driver_error)?;
             let admission_wait = Instant::now();
+            let retained = check
+                .reclaim
+                .map(|_| self.retained.lock().map_err(lock_error))
+                .transpose()?;
             let machines = self.machines()?;
             let waited = admission_wait.elapsed();
             if !internal {
@@ -601,11 +606,20 @@ impl Firecracker {
             if policy.memory > 1 {
                 memory.refresh_swap().map_err(driver_error)?;
             }
-            let claimed = self.claim_slot(&machines, id, config, &memory, requested_disk);
+            let claimed = self.claim_slot(&machines, id, config, &memory, requested_disk, check);
             match claimed {
-                Ok(slot) => break (machines, slot, memory.swap_mib(policy, config), waited),
+                Ok(slot) => {
+                    break (
+                        machines,
+                        retained,
+                        slot,
+                        memory.swap_mib(policy, config),
+                        waited,
+                    );
+                }
                 Err(error) => {
                     drop(machines);
+                    drop(retained);
                     CreatePhase::record(id, "host_admit_wait", waited);
                     if (internal && warm_profile.is_some())
                         || !matches!(error, VmmError::HostCapacity { .. })
@@ -661,6 +675,7 @@ impl Firecracker {
         let _lifecycle = machine.lifecycle.lock().map_err(lock_error)?;
         machines.insert(id, Arc::clone(&machine));
         drop(machines);
+        drop(retained);
         CreatePhase::record(id, "host_admit_wait", waited);
         drop(admission);
 
@@ -726,6 +741,7 @@ impl Firecracker {
         config: &MachineConfig,
         memory: &Memory,
         requested_disk: u64,
+        check: CreateCheck<'_>,
     ) -> Result<(u16, Network, bool, Option<u32>), VmmError> {
         let (usage, numa_usage) =
             commitments(&self.numa, machines.values().map(Arc::as_ref), config);
@@ -740,15 +756,72 @@ impl Firecracker {
             machines.len() as u64,
             1,
         )?;
-        self.check_disk(machines, requested_disk)?;
-        self.network_pool
-            .claim(id)
-            .map(|(slot, network, prepared)| (slot, network, prepared, numa_node))
-            .ok_or(VmmError::HostCapacity {
+        if check.reclaim.is_none() {
+            self.check_disk(machines, requested_disk)?;
+        }
+        let (slot, network, prepared) =
+            self.network_pool.claim(id).ok_or(VmmError::HostCapacity {
                 resource: "network slots",
                 limit: u32::from(MAX_SLOTS),
                 current: u32::from(MAX_SLOTS),
-            })
+            })?;
+        if let Some(plan) = check.reclaim
+            && let Err(error) =
+                self.reclaim_for_admitted_slot(machines, requested_disk, plan, check)
+        {
+            self.network_pool.abandon(slot, network, prepared);
+            return Err(error);
+        }
+        Ok((slot, network, prepared, numa_node))
+    }
+
+    fn reclaim_for_admitted_slot(
+        &self,
+        machines: &HashMap<Uuid, Arc<Machine>>,
+        requested_disk: u64,
+        plan: &crate::HostedReclaimPlan,
+        check: CreateCheck<'_>,
+    ) -> Result<(), VmmError> {
+        let (_, free) =
+            disk_budget_mib(&self.jails, self.limits.disk_reserve_mib).map_err(driver_error)?;
+        let committed =
+            disk_commitment_mib(machines, &self.snapshot_disk_mib, &self.retained_disk_mib);
+        let mut physical = committed
+            .saturating_add(requested_disk)
+            .saturating_sub(free);
+        let mut logical = plan.required_mib;
+        let mut chosen = Vec::new();
+        let mut seen = HashSet::new();
+        for victim in &plan.victims {
+            if physical == 0 && logical == 0 {
+                break;
+            }
+            check.check()?;
+            if !seen.insert(victim.id) || machines.contains_key(&victim.id) {
+                continue;
+            }
+            if let Some(record) = self.archived_disk_locked(victim.id)?
+                && record.lease.is_some()
+            {
+                // Actual freed blocks can only improve upon this conservative
+                // projection. Credit the node's durable commitment.
+                physical = physical.saturating_sub(record.disk_mib);
+                logical = logical.saturating_sub(victim.disk_mib);
+                chosen.push(victim.id);
+            }
+        }
+        if physical != 0 || logical != 0 {
+            return Err(VmmError::HostCapacity {
+                resource: "disk",
+                limit: 0,
+                current: 0,
+            });
+        }
+        check.check()?;
+        for id in chosen {
+            self.delete_retained_locked(id)?;
+        }
+        self.check_disk(machines, requested_disk)
     }
 
     fn placement(&self) -> Placement<'_> {
@@ -1412,6 +1485,13 @@ impl Vmm for Firecracker {
 
     fn hosted_lease_status(&self, id: Uuid) -> Result<LeaseStatus, VmmError> {
         self.retained_status(id)
+    }
+
+    fn hosted_reclaim_completed(&self, id: Uuid) -> Result<bool, VmmError> {
+        if self.machines()?.contains_key(&id) {
+            return Ok(false);
+        }
+        self.reclaim_retained_completed(id)
     }
 
     fn retire(&self, id: Uuid) -> Result<(), VmmError> {

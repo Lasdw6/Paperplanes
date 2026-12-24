@@ -525,6 +525,11 @@ impl WarmStarts {
             }
             .cold(vmm, profile)
         };
+        // Admission must reserve a slot before reclaim. A cold fallback
+        // uses the same resource admission path as a snapshot clone.
+        if check.reclaim.is_some() {
+            return cold_start();
+        }
         let preparing = slot.preparing.load(Ordering::Acquire);
         let recovered = slot.recovered.get();
         let mut cache = if !preparing || recovered.is_some() {

@@ -104,15 +104,12 @@ if [[ ! -f "$runtime/session.pkcs8" ]]; then
 fi
 
 retained_mib=$(( $(jq -er .sandbox_gib "$config") * 1024 - 8 * 1024 ))
-reclaim_finished=true
-if [[ -f "$runtime/hosted.json" ]]; then
-    reclaim_finished=$(jq -e '.enrollment.reclaim_finished_sandboxes == true' "$runtime/hosted.json") || reclaim_finished=false
-fi
-jq --argjson retained "$retained_mib" --argjson reclaim_finished "$reclaim_finished" '{
+new_hosted_config=false
+[[ -f "$runtime/hosted.json" ]] || new_hosted_config=true
+jq --argjson retained "$retained_mib" '{
     management_bind: "127.0.0.1:8081", data_bind: "127.0.0.1:8082",
     enrollment: {
         account_id, host_id, data_origin, trust_root_id, retained_disk_limit_mib: $retained,
-        reclaim_finished_sandboxes: $reclaim_finished,
         profiles: (.profiles | map({key: .profile_id, value: {revision: .profile_revision, lease: .lease_policy}}) | from_entries)
     },
     bootstrap_issuer: "https://paperplanes.sh", root_public_jwk,
@@ -161,8 +158,14 @@ server {
 EOF
 nginx -t
 durable_write preserve "$credentials/hosted-trust.sha256" printf '%s\n' "$3"
-durable_install 0640 "$stage/hosted.json" "$runtime/hosted.json" -o root -g paperplanes
 install -d -m 0755 /etc/systemd/system/paperplanes-server.service.d
+if [[ "$new_hosted_config" == true ]]; then
+    durable_write preserve /etc/systemd/system/paperplanes-server.service.d/20-hosted-reclaim.conf cat <<'EOF'
+[Service]
+Environment=PP_HOSTED_RECLAIM_FINISHED=1
+EOF
+fi
+durable_install 0640 "$stage/hosted.json" "$runtime/hosted.json" -o root -g paperplanes
 durable_write preserve /etc/systemd/system/paperplanes-server.service.d/10-hosted.conf cat <<'EOF'
 [Service]
 ExecStart=

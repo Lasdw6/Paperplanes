@@ -240,6 +240,7 @@ impl Runtime {
             snapshot,
             hosted: None,
             lease: None,
+            reclaim: None,
             profile: Box::new(profile),
             register_by_us: node.create_deadline_us(),
             expires_at_us: node.restore_deadline_us(),

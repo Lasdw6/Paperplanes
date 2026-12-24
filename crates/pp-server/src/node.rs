@@ -70,6 +70,8 @@ pub(crate) enum NodeRequest {
         expires_at_us: u64,
         lease_seconds: u32,
         maximum_lease_seconds: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reclaim: Option<pp_vmm::HostedReclaimPlan>,
     },
     RestoreDisk {
         id: Uuid,
@@ -78,6 +80,8 @@ pub(crate) enum NodeRequest {
         hosted: Option<backup::HostedSource>,
         #[serde(default)]
         lease: Option<(u32, u32)>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reclaim: Option<pp_vmm::HostedReclaimPlan>,
         profile: Box<Profile>,
         register_by_us: u64,
         expires_at_us: u64,
@@ -102,11 +106,14 @@ pub(crate) enum NodeRequest {
     Retire {
         id: Uuid,
     },
+    RetirementBackupRequired,
+    ReclaimCompleted {
+        id: Uuid,
+    },
     ReclaimRetired {
         id: Uuid,
-        check_only: bool,
         capture: Option<Uuid>,
-        physical: bool,
+        backup_owed: bool,
     },
     Snapshot {
         id: Uuid,
@@ -708,31 +715,30 @@ async fn handle_node(
                 Some(backup) => backup.call(vmm, request),
                 None => backup::Reply::Error(BackupError::Disabled),
             }),
+            NodeRequest::RetirementBackupRequired => NodeReply::LeaseUpdated(
+                state
+                    .backup
+                    .as_ref()
+                    .is_some_and(|backup| backup.retirement_capture_required()),
+            ),
+            NodeRequest::ReclaimCompleted { id } => reply_for(
+                vmm.hosted_reclaim_completed(id)
+                    .map(NodeReply::LeaseUpdated),
+            ),
             NodeRequest::ReclaimRetired {
                 id,
-                check_only,
                 capture,
-                physical,
+                backup_owed,
             } => reply_for((|| {
                 let status = vmm.hosted_lease_status(id)?;
-                if matches!(status, LeaseStatus::Live)
-                    || (physical && matches!(status, LeaseStatus::Missing))
-                    || (check_only
-                        && capture.is_some()
-                        && state.backup.is_none()
-                        && !matches!(status, LeaseStatus::Missing))
-                    || state.backup.as_ref().is_some_and(|backup| {
-                        !backup.reclaim_ready(
-                            id,
-                            capture,
-                            check_only && !matches!(status, LeaseStatus::Missing),
-                        )
-                    })
+                if !matches!(status, LeaseStatus::Retired { lease: Some(_), .. })
+                    || (backup_owed && state.backup.is_none())
+                    || state
+                        .backup
+                        .as_ref()
+                        .is_some_and(|backup| !backup.reclaim_ready(id, capture, backup_owed))
                 {
                     return Ok(NodeReply::GuestBusy);
-                }
-                if !check_only {
-                    vmm.delete(id)?;
                 }
                 Ok(NodeReply::Ok)
             })()),
@@ -741,11 +747,19 @@ async fn handle_node(
                 snapshot,
                 hosted,
                 lease,
+                reclaim,
                 profile,
                 ..
             } => match state.backup {
                 Some(backup) => {
-                    match backup.restore(vmm, id, snapshot, hosted.as_ref(), *profile, check) {
+                    match backup.restore(
+                        vmm,
+                        id,
+                        snapshot,
+                        hosted.as_ref(),
+                        *profile,
+                        check.with_hosted_reclaim(reclaim.as_ref()),
+                    ) {
                         Ok(()) => match lease {
                             Some((seconds, maximum_seconds)) => {
                                 let result = (|| {
@@ -834,13 +848,14 @@ pub(crate) fn apply(
             });
         }
         NodeRequest::Create { .. } | NodeRequest::HostedCreate { .. } => {
-            let (id, profile, lease_seconds) = match request {
-                NodeRequest::Create { id, profile, .. } => (id, profile, None),
+            let (id, profile, lease_seconds, reclaim) = match request {
+                NodeRequest::Create { id, profile, .. } => (id, profile, None, None),
                 NodeRequest::HostedCreate {
                     id,
                     profile,
                     lease_seconds,
                     maximum_lease_seconds,
+                    reclaim,
                     ..
                 } => {
                     if lease_seconds == 0 || lease_seconds > maximum_lease_seconds {
@@ -849,10 +864,16 @@ pub(crate) fn apply(
                             operation: "install invalid initial lease",
                         });
                     }
-                    (id, profile, Some((lease_seconds, maximum_lease_seconds)))
+                    (
+                        id,
+                        profile,
+                        Some((lease_seconds, maximum_lease_seconds)),
+                        reclaim,
+                    )
                 }
                 _ => unreachable!(),
             };
+            let check = check.with_hosted_reclaim(reclaim.as_ref());
             check.check()?;
             if lease_seconds.is_some() && vmm.hosted_lease_status(id)? != LeaseStatus::Missing {
                 return Err(VmmError::AlreadyExists(id));
@@ -906,8 +927,10 @@ pub(crate) fn apply(
         NodeRequest::Retire { id } => vmm.retire(id)?,
         NodeRequest::Snapshot { id } => return Ok(NodeReply::Snapshot(vmm.snapshot(id)?)),
         NodeRequest::Restore { id, snapshot } => vmm.restore(id, &snapshot)?,
+        NodeRequest::RetirementBackupRequired => return Ok(NodeReply::LeaseUpdated(false)),
         NodeRequest::Backup { .. }
         | NodeRequest::RestoreDisk { .. }
+        | NodeRequest::ReclaimCompleted { .. }
         | NodeRequest::ReclaimRetired { .. } => {
             return Ok(NodeReply::Backup(backup::Reply::Error(
                 BackupError::Disabled,
