@@ -7,7 +7,7 @@ only the data paths to the data listener. Use a dedicated origin and preserve th
 request path without rewriting it. The runtime validates proofs against the
 configured HTTPS origin and request path. It ignores forwarding headers.
 
-Start the runtime with `paperplanes server --token-file Ã¢â‚¬Â¦ --hosted-config Ã¢â‚¬Â¦`.
+Start the runtime with `paperplanes server --token-file … --hosted-config …`.
 Use the same runtime database and workload profiles as the standalone server.
 The enrollment configuration is JSON. Relative file paths resolve beside that
 file. A database accepts one enrollment account, host, and data origin.
