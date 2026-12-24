@@ -15,6 +15,19 @@ spec.loader.exec_module(ops)
 
 
 class HostOperationsTest(unittest.TestCase):
+    def test_shared_inbox_boundaries(self):
+        vectors = json.loads(Path(__file__).with_name("host-upgrade-vectors.json").read_text())
+        for vector in vectors["inbox_cases"]:
+            with self.subTest(vector=vector["name"]):
+                request = {**vectors["inbox_base"], **vector["replace"]}
+                if "omit" in vector:
+                    del request[vector["omit"]]
+                if vector["valid"]:
+                    self.assertEqual(ops.validate_request(request), request)
+                else:
+                    with self.assertRaises(ValueError):
+                        ops.validate_request(request)
+
     def test_sandbox_path_explains_missing_install_metadata(self):
         with tempfile.TemporaryDirectory() as folder:
             directory = Path(folder)
@@ -100,8 +113,10 @@ class CutoverTest(unittest.TestCase):
         self.real_migration = ops.test_migration
         self.migration = Mock(side_effect=self.migrate)
         self.cordon = Mock(side_effect=self.set_drain)
+        self.host_config = directory / "hosted.json"
+        self.host_config.write_text(json.dumps({"enrollment": {"account_id": "a", "host_id": "h"}}))
         self.enterContext(patch.multiple(
-            ops, STATE=self.state, DATABASE=db_path, RUNTIME=directory, BIN=directory, ASSETS=directory,
+            ops, STATE=self.state, HOST_CONFIG=self.host_config, DATABASE=db_path, RUNTIME=directory, BIN=directory, ASSETS=directory,
             SYSTEMD=directory, check_pins=Mock(), stage=self.stage,
             enrollment_state=Mock(return_value={"identity": {}}), version=Mock(return_value="1.0.0"),
             node_call=Mock(return_value=EMPTY_NODE), probe_pilot=Mock(return_value=True),
@@ -561,7 +576,7 @@ class CutoverTest(unittest.TestCase):
     def test_retained_record_blocks_cutover_and_persisted_request_survives_inbox_loss(self):
         with ops.open_db(ops.DATABASE, "rw") as db, db:
             self.insert_sandbox(db, "retained", dead=True, state="expired")
-        self.request["deadline_ms"] = 2000
+        self.request.update(protocol=2, account_id="a", host_id="h", deadline_ms=2000)
         with patch.object(ops, "read_request", return_value=self.request), patch.object(ops.time, "time", return_value=1):
             ops.poll_inbox()
         self.assertEqual(self.phase(), "draining")
@@ -572,6 +587,196 @@ class CutoverTest(unittest.TestCase):
         self.assertFalse(ops.already_draining())
         self.assertEqual(ops.blockers()["retained"], 1)
         self.assertFalse((self.state / "active.json").exists())
+
+    def test_old_pilot_cannot_start_an_unsigned_operation(self):
+        with patch.object(ops, "read_request", return_value=self.request):
+            ops.poll_inbox()
+        self.assertEqual(self.phase(), "failed")
+        self.assertEqual(json.loads(self.result.read_text())["reason"], "owner_approval_protocol_required")
+        self.assertFalse((self.state / "active.json").exists())
+        self.cordon.assert_not_called()
+        self.systemctl.assert_not_called()
+
+    def test_cancel_is_persisted_before_a_scheduled_start(self):
+        self.request.update(protocol=2, account_id="a", host_id="h", not_before_ms=2000, deadline_ms=5000)
+        ops.save(self.state / "inbox/cancel.json", OPERATION)
+        with patch.object(ops, "read_request", return_value=self.request), patch.object(ops.pwd, "getpwnam",
+                return_value=Mock(pw_uid=os.getuid())), patch.object(ops.time, "time", return_value=3):
+            ops.poll_inbox()
+            ops.poll_inbox()
+        self.assertEqual(self.phase(), "cancelled")
+        self.assertEqual(json.loads(self.result.read_text())["admission"], "unchanged")
+        self.cordon.assert_not_called()
+        self.systemctl.assert_not_called()
+
+    def test_cancellation_after_staging_cannot_abort_the_upgrade(self):
+        self.request.update(protocol=2, account_id="a", host_id="h", not_before_ms=2000, deadline_ms=5000)
+        ops.save(self.status, "staging")
+        ops.save(self.state / "inbox/cancel.json", OPERATION)
+        with patch.object(ops.pwd, "getpwnam", return_value=Mock(pw_uid=os.getuid())), \
+                patch.object(ops.time, "time", return_value=3):
+            self.execute()
+        self.assertEqual(self.phase(), "succeeded")
+        self.systemctl.assert_called()
+
+    def test_a_scheduled_upgrade_cannot_cut_over_a_new_enrollment(self):
+        self.request.update(protocol=2, account_id="a", host_id="h", not_before_ms=2000)
+        for key in ("account_id", "host_id"):
+            with self.subTest(key=key):
+                replacement = {"account_id": "a", "host_id": "h", key: "new"}
+                self.host_config.write_text(json.dumps({"enrollment": replacement}))
+                self.status.unlink(missing_ok=True)
+                self.execute()
+                self.assertEqual(self.phase(), "failed")
+                self.assertEqual(json.loads(self.result.read_text())["reason"], "host_enrollment_changed")
+        self.cordon.assert_not_called()
+        self.systemctl.assert_not_called()
+
+    def test_cancel_immediate_job_and_do_not_recreate_active_record(self):
+        self.request.update(protocol=2, account_id="a", host_id="h")
+        ops.save(self.state / "inbox/cancel.json", OPERATION)
+        with patch.object(ops, "read_request", return_value=self.request), patch.object(
+                ops.pwd, "getpwnam", return_value=Mock(pw_uid=os.getuid())):
+            ops.poll_inbox()
+            self.assertEqual(self.phase(), "cancelled")
+            with patch.object(ops, "save", wraps=ops.save) as save:
+                ops.poll_inbox()
+                save.assert_not_called()
+        self.cordon.assert_not_called()
+        self.systemctl.assert_not_called()
+
+    def test_cancellation_has_the_same_cutoff_before_and_after_restart(self):
+        self.request.update(protocol=2, account_id="a", host_id="h")
+        save = ops.save
+
+        def insert_cancel(path, value, *args):
+            save(path, value, *args)
+            if path == self.status and value == "staging":
+                save(self.state / "inbox/cancel.json", OPERATION)
+
+        with patch.object(ops, "save", side_effect=insert_cancel), patch.object(
+                ops.pwd, "getpwnam", return_value=Mock(pw_uid=os.getuid())):
+            self.execute()
+        self.assertEqual(self.phase(), "succeeded")
+
+    def test_protocol_two_active_record_is_invisible_to_legacy_executor(self):
+        self.request.update(protocol=2, account_id="a", host_id="h", not_before_ms=2000)
+        inbox = self.state / "inbox/request.json"
+        ops.save(inbox, self.request)
+        with patch.object(ops.pwd, "getpwnam", return_value=Mock(pw_uid=os.getuid())), \
+                patch.object(ops.time, "time", return_value=1):
+            ops.poll_inbox()
+            self.assertFalse((self.state / "active.json").exists())
+            self.assertEqual(json.loads((self.state / "active-v2.json").read_text()),
+                             {"request": self.request, "deadline_ms": 7_202_000})
+            # The legacy reader rejects these v2-only inbox fields. Its trusted active path must stay absent.
+            self.assertTrue(set(json.loads(inbox.read_text())) - {
+                "kind", "id", "releases", "not_before_ms", "deadline_ms"})
+            ops.save(self.state / "inbox/cancel.json", OPERATION)
+            # Simulate interruption after the terminal receipt but before removal of the active record.
+            ops.execute(self.request)
+            self.assertEqual(self.phase(), "cancelled")
+            self.assertFalse((self.state / "active.json").exists())
+            self.assertTrue((self.state / "active-v2.json").exists())
+            ops.poll_inbox()
+            self.assertFalse((self.state / "active-v2.json").exists())
+        self.cordon.assert_not_called()
+
+    def test_deadline_is_persisted_atomically_with_immediate_pilot_only_acceptance(self):
+        self.request.update(protocol=2, account_id="a", host_id="h", releases={"pilot": PIN})
+        # Crash between accepting the job and recording any progress.
+        with patch.object(ops.time, "time", return_value=10), patch.object(
+                ops, "read_request", return_value=self.request), patch.object(
+                ops, "execute", side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                ops.poll_inbox()
+        record = self.state / "active-v2.json"
+        self.assertEqual(json.loads(record.read_text()), {
+            "request": self.request, "deadline_ms": 7_210_000,
+        })
+        with patch.object(ops.time, "time", return_value=7210):
+            ops.poll_inbox()
+        self.assertEqual(json.loads(self.result.read_text())["reason"], "deadline_expired")
+        self.systemctl.assert_not_called()
+
+    def test_scheduled_default_deadline_reopens_without_deleting_a_retained_sandbox(self):
+        self.request.update(protocol=2, account_id="a", host_id="h", not_before_ms=20_000)
+        with ops.open_db(ops.DATABASE, "rw") as db, db:
+            self.insert_sandbox(db, "retained", dead=True, state="expired")
+        with patch.object(ops.time, "time", return_value=10), patch.object(
+                ops, "read_request", return_value=self.request):
+            ops.poll_inbox()
+        self.assertEqual(json.loads((self.state / "active-v2.json").read_text())["deadline_ms"], 7_220_000)
+        with patch.object(ops.time, "time", return_value=21):
+            ops.poll_inbox()
+        self.assertEqual(self.phase(), "draining")
+        with patch.object(ops.time, "time", return_value=7220):
+            ops.poll_inbox()
+        self.assertEqual(json.loads(self.result.read_text())["reason"], "deadline_expired")
+        self.assertFalse(ops.already_draining())
+        self.assertEqual(ops.blockers()["retained"], 1)
+
+    def test_retry_reopen_checks_reconciliation_again_after_failed_rpc(self):
+        self.request.update(protocol=2, account_id="a", host_id="h")
+
+        def fail_reopen(operation, draining):
+            if not draining:
+                raise OSError("open failed before commit")
+            self.set_drain(operation, True)
+
+        with patch.object(ops, "cordon", side_effect=fail_reopen):
+            self.execute()
+        self.assertEqual(json.loads(self.result.read_text())["admission"], "reopen_pending")
+        self.assertTrue(ops.already_draining())
+        ops.probe_pilot.return_value = False
+        self.cordon.reset_mock()
+        self.execute()
+        self.cordon.assert_not_called()
+        self.assertTrue(ops.already_draining())
+        self.assertEqual(json.loads(self.result.read_text())["admission"], "waiting_for_pilot")
+        ops.probe_pilot.return_value = True
+        self.execute()
+        self.assertEqual(self.phase(), "succeeded")
+        self.assertFalse(ops.already_draining())
+
+    def test_observed_open_after_lost_reply_does_not_reopen_again(self):
+        self.request.update(protocol=2, account_id="a", host_id="h")
+
+        def lost_reply(operation, draining):
+            self.set_drain(operation, draining)
+            if not draining:
+                raise OSError("open committed but reply was lost")
+
+        with patch.object(ops, "cordon", side_effect=lost_reply):
+            self.execute()
+        self.assertEqual(json.loads(self.result.read_text())["admission"], "reopen_pending")
+        self.assertFalse(ops.already_draining())
+        ops.probe_pilot.reset_mock()
+        ops.probe_pilot.return_value = False
+        self.cordon.reset_mock()
+        self.execute()
+        ops.probe_pilot.assert_not_called()
+        self.cordon.assert_not_called()
+        self.assertEqual(self.phase(), "succeeded")
+
+    def test_pinned_downgrade_is_refused_before_staging(self):
+        self.request.update(protocol=2, account_id="a", host_id="h",
+                            releases={"pilot": {"tag": "v1.0.0-alpha.9", "sha256": "a" * 64}})
+        ops.version.return_value = "1.0.0-alpha.10"
+        with patch.object(ops, "stage") as stage:
+            self.execute()
+        stage.assert_not_called()
+        self.assertIn("Downgrade refused for pilot", json.loads(self.result.read_text())["reason"])
+        self.systemctl.assert_not_called()
+        self.assertLess(ops.semver_key("1.0.0-rc.10"), ops.semver_key("1.0.0"))
+        self.assertGreater(ops.semver_key("1.10.0"), ops.semver_key("1.9.1"))
+
+    def test_old_target_pilot_is_rejected_before_cutover(self):
+        with patch.object(ops, "run", return_value=Mock(stdout="1\n")):
+            with self.assertRaisesRegex(RuntimeError, "owner-approved host operations protocol 2"):
+                ops.check_pilot_protocol("old-pilot")
+        with patch.object(ops, "run", return_value=Mock(stdout="2\n")):
+            ops.check_pilot_protocol("new-pilot")
 
     def test_disk_full_fails_before_draining(self):
         with patch.object(ops.shutil, "disk_usage", return_value=Mock(free=4096)):
