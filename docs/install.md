@@ -842,12 +842,10 @@ use the filesystem owner's recovery procedure if it needs an unmount or repair.
 
 ## Upgrade an enrolled host
 
-Fleet's **Upgrade hosts** action requires a ready spare in the same placement
-with matching profiles for runtime upgrades. For a single host, follow the
-[manual upgrade procedure](#upgrade-a-standalone-runtime).
-
 Use Fleet for managed hosts with the current Pilot and the host operation
-service enabled. Install both components from reviewed,
+service enabled. A ready spare with matching profiles can take new work
+during a runtime upgrade. On a single host, new admissions pause until the
+operation completes or rolls back. Install both components from reviewed,
 verified releases before enabling upgrades on an existing host. The installer
 provides the host operation service, timer and executable. For an existing
 managed runtime, an operator can install those files directly from the reviewed
@@ -855,6 +853,7 @@ checkout without restarting the runtime:
 
 ~~~bash
 sudo install -m 0750 install/host-ops.py /usr/local/sbin/paperplanes-host-ops
+sudo install -m 0644 install/{upgrade_compat,upgrade_node,release_statement}.py /usr/local/sbin/
 sudo install -m 0644 install/paperplanes-host-ops.{service,timer} /etc/systemd/system/
 sudo systemctl daemon-reload
 ~~~
