@@ -159,6 +159,7 @@ EOF
 nginx -t
 durable_write preserve "$credentials/hosted-trust.sha256" printf '%s\n' "$3"
 install -d -m 0755 /etc/systemd/system/paperplanes-server.service.d
+sync -- /etc/systemd/system
 if [[ "$new_hosted_config" == true ]]; then
     durable_write preserve /etc/systemd/system/paperplanes-server.service.d/20-hosted-reclaim.conf cat <<'EOF'
 [Service]
