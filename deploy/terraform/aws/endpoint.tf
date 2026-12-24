@@ -85,6 +85,19 @@ resource "aws_vpc_security_group_egress_rule" "public_to_host" {
   tags                         = local.tags
 }
 
+# After an abrupt restart the load balancer can reuse a connection the host no
+# longer knows. That reply is a TCP reset outside any tracked flow, so it needs
+# its own rule. Without it requests hang until the client gives up.
+resource "aws_vpc_security_group_egress_rule" "host_to_alb" {
+  count                        = local.public ? 1 : 0
+  security_group_id            = aws_security_group.host.id
+  referenced_security_group_id = aws_security_group.public[0].id
+  ip_protocol                  = "tcp"
+  from_port                    = 1024
+  to_port                      = 65535
+  tags                         = local.tags
+}
+
 locals {
   create_certificate = local.public && var.deployment.endpoint.public_certificate_arn == null
   certificate_arn    = local.create_certificate ? aws_acm_certificate.public[0].arn : var.deployment.endpoint.public_certificate_arn
