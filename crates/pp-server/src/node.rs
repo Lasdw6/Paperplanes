@@ -102,6 +102,12 @@ pub(crate) enum NodeRequest {
     Retire {
         id: Uuid,
     },
+    ReclaimRetired {
+        id: Uuid,
+        check_only: bool,
+        capture: Option<Uuid>,
+        physical: bool,
+    },
     Snapshot {
         id: Uuid,
     },
@@ -702,6 +708,34 @@ async fn handle_node(
                 Some(backup) => backup.call(vmm, request),
                 None => backup::Reply::Error(BackupError::Disabled),
             }),
+            NodeRequest::ReclaimRetired {
+                id,
+                check_only,
+                capture,
+                physical,
+            } => reply_for((|| {
+                let status = vmm.hosted_lease_status(id)?;
+                if matches!(status, LeaseStatus::Live)
+                    || (physical && matches!(status, LeaseStatus::Missing))
+                    || (check_only
+                        && capture.is_some()
+                        && state.backup.is_none()
+                        && !matches!(status, LeaseStatus::Missing))
+                    || state.backup.as_ref().is_some_and(|backup| {
+                        !backup.reclaim_ready(
+                            id,
+                            capture,
+                            check_only && !matches!(status, LeaseStatus::Missing),
+                        )
+                    })
+                {
+                    return Ok(NodeReply::GuestBusy);
+                }
+                if !check_only {
+                    vmm.delete(id)?;
+                }
+                Ok(NodeReply::Ok)
+            })()),
             NodeRequest::RestoreDisk {
                 id,
                 snapshot,
@@ -872,7 +906,9 @@ pub(crate) fn apply(
         NodeRequest::Retire { id } => vmm.retire(id)?,
         NodeRequest::Snapshot { id } => return Ok(NodeReply::Snapshot(vmm.snapshot(id)?)),
         NodeRequest::Restore { id, snapshot } => vmm.restore(id, &snapshot)?,
-        NodeRequest::Backup { .. } | NodeRequest::RestoreDisk { .. } => {
+        NodeRequest::Backup { .. }
+        | NodeRequest::RestoreDisk { .. }
+        | NodeRequest::ReclaimRetired { .. } => {
             return Ok(NodeReply::Backup(backup::Reply::Error(
                 BackupError::Disabled,
             )));

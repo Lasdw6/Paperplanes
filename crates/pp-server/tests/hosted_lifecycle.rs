@@ -94,15 +94,36 @@ async fn open_with_disk_limit(path: &Path, max: u32, disk_limit_mib: u32) -> Hos
 }
 
 fn hosted_router(store: Store, max: u32, disk_limit_mib: u32) -> HostedLifecycle {
+    hosted_router_with_reclaim(store, max, disk_limit_mib, false)
+}
+
+fn hosted_router_with_reclaim(
+    store: Store,
+    max: u32,
+    disk_limit_mib: u32,
+    reclaim: bool,
+) -> HostedLifecycle {
+    let mut profiles = pp_profile::built_in_profiles().unwrap();
+    if reclaim {
+        let agent = profiles
+            .iter_mut()
+            .find(|profile| profile.id == "agent")
+            .unwrap();
+        agent.admission.max_per_node = agent
+            .admission
+            .max_per_node
+            .max(NonZeroU32::new(max).unwrap());
+    }
     hosted_lifecycle(
         store,
         RuntimeToken::new(STANDALONE).unwrap(),
-        &pp_profile::built_in_profiles().unwrap(),
+        &profiles,
         None,
         NonZeroU32::new(max).unwrap(),
         serde_json::from_value(json!({
             "account_id": "acme", "host_id": "host-1", "data_origin": "https://host.example",
             "trust_root_id": "root-1", "retained_disk_limit_mib": disk_limit_mib,
+            "reclaim_finished_sandboxes": reclaim,
             "profiles": {
                 "agent": {"revision": "rev-1", "lease": {"default_seconds": 60, "maximum_seconds": 120}},
                 "legacy-cpu": {"revision": "rev-1", "lease": {"default_seconds": 60, "maximum_seconds": 120}}
@@ -220,6 +241,10 @@ async fn measured_capacity_survives_hosted_drain_and_teardown_fence() {
                 "pause": false, "snapshots": false, "vmm_version": "fixture", "cpu_model": "fixture"
             }}),
             "inventory" => json!({"result": "inventory", "value": {"machines": [], "untracked_jails": []}}),
+            "hosted_create" => json!({"result": "host_capacity", "value": {
+                "resource": "disk", "limit": 120_000, "current": 119_000
+            }}),
+            "delete" => json!({"result": "ok"}),
             "admission_capacity" => {
                 assert_eq!(frame["message"]["profile"]["id"], "agent");
                 json!({"result": "admission_capacity", "value": {
@@ -266,6 +291,19 @@ async fn measured_capacity_survives_hosted_drain_and_teardown_fence() {
     assert_eq!(
         capacity(&app).await,
         json!({"capacity": totals, "headroom": totals})
+    );
+    let create = unique_create("node-disk-pressure");
+    let rejection: CreateOutcome = posted(&app, CREATE_PATH, MANAGEMENT, &create).await;
+    assert!(matches!(
+        rejection,
+        CreateOutcome::Rejected {
+            reason: RejectionReason::Capacity,
+            ..
+        }
+    ));
+    assert_eq!(
+        posted::<CreateOutcome>(&app, CREATE_PATH, MANAGEMENT, create).await,
+        rejection
     );
     let response = request(
         &app,
@@ -858,6 +896,7 @@ async fn recovery_fences_an_unfinished_hosted_reservation() {
                     max_sandboxes: 1,
                     disk_mib: 1,
                     max_disk_mib: 1,
+                    reclaim_finished: false,
                 },
                 || Ok(None)
             )
@@ -934,4 +973,274 @@ async fn hosted_snapshot_operations_reject_another_account_and_credential() {
         .status(),
         StatusCode::FORBIDDEN
     );
+}
+
+fn disk_mib() -> u32 {
+    pp_profile::built_in_profiles()
+        .unwrap()
+        .into_iter()
+        .find(|profile| profile.id == "agent")
+        .unwrap()
+        .resources
+        .disk_mb
+        .get()
+}
+
+fn unique_create(key: impl Into<String>) -> wire::Create {
+    let mut create = fixture();
+    create.attempt.attempt_key = key.into();
+    create.attempt.operation_id = create.attempt.attempt_key.clone();
+    create
+}
+
+async fn reclaim_events(app: &Router) -> Value {
+    read(
+        request(
+            app,
+            "GET",
+            "/hosted/v1/reclaim-receipts?after=0",
+            MANAGEMENT,
+            (),
+        )
+        .await,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn refills_sixteen_crash_stopped_disks_at_the_retained_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("reclaim.sqlite");
+    let limit = 16 * disk_mib();
+    let app = hosted_router_with_reclaim(open_store(&db).await, 16, limit, true).management;
+    let mut victims = std::collections::BTreeSet::new();
+    for index in 0..16 {
+        let sandbox = ready(
+            posted(
+                &app,
+                CREATE_PATH,
+                MANAGEMENT,
+                unique_create(format!("before-{index}")),
+            )
+            .await,
+        );
+        victims.insert(sandbox.target.sandbox_id.to_string());
+    }
+    drop(app);
+    let app = hosted_router_with_reclaim(open_store(&db).await, 16, limit, true).management;
+    assert!(reclaim_events(&app).await.is_null());
+    for index in 0..16 {
+        ready(
+            posted(
+                &app,
+                CREATE_PATH,
+                MANAGEMENT,
+                unique_create(format!("after-{index}")),
+            )
+            .await,
+        );
+    }
+    let events = reclaim_events(&app).await;
+    let events = events["events"].as_array().unwrap();
+    assert_eq!(events.len(), 16);
+    for (index, event) in events.iter().enumerate() {
+        assert_eq!(event["event_sequence"], (index + 1) as u64);
+        assert_eq!(event["kind"], "deleted");
+        assert!(victims.remove(event["target"]["sandbox_id"].as_str().unwrap()));
+    }
+    assert!(victims.is_empty());
+    drop(app);
+    let usage = open_store(&db)
+        .await
+        .hosted_capacity_usage("acme", "host-1", "local-fake", "agent")
+        .unwrap();
+    assert_eq!((usage.active, usage.disk_mib), (16, u64::from(limit)));
+}
+
+#[tokio::test]
+async fn concurrent_creates_reclaim_only_eligible_disks_expired_first() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("reclaim.sqlite");
+    let limit = 5 * disk_mib();
+    let app = hosted_router_with_reclaim(open_store(&db).await, 5, limit, true).management;
+    let mut boxes = Vec::new();
+    for key in [
+        "protected",
+        "old-stopped",
+        "pending-delete",
+        "first-expired",
+        "last-expired",
+    ] {
+        let mut create = unique_create(key);
+        if key == "first-expired" {
+            create.timeout_seconds = Some(59);
+        }
+        boxes.push(ready(posted(&app, CREATE_PATH, MANAGEMENT, create).await));
+    }
+    drop(app);
+    let mut store = open_store(&db).await;
+    let mut protected = store.hosted_record(&boxes[0].target).unwrap().unwrap();
+    protected
+        .sandbox
+        .metadata
+        .insert("ppr.ignore".into(), "false".into());
+    store
+        .save_hosted_patch(
+            pp_store::HostedMutation {
+                account_id: "acme",
+                host_id: "host-1",
+                purpose: "operator-test",
+                resource: "local",
+                id: "mark-protected",
+                fingerprint: b"protected",
+            },
+            &json!({}),
+            Some(&protected),
+        )
+        .unwrap();
+    store.mark_sandbox_dead(boxes[0].target.sandbox_id).unwrap();
+    store.mark_sandbox_dead(boxes[1].target.sandbox_id).unwrap();
+    store.mark_sandbox_dead(boxes[2].target.sandbox_id).unwrap();
+    store
+        .begin_hosted_delete_for(
+            pp_store::HostedMutation {
+                account_id: "acme",
+                host_id: "host-1",
+                purpose: "delete",
+                resource: "",
+                id: "pending",
+                fingerprint: b"pending",
+            },
+            Some(boxes[2].target.sandbox_id),
+        )
+        .unwrap();
+    store
+        .finish_hosted_expiry(boxes[3].target.sandbox_id)
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    store
+        .finish_hosted_expiry(boxes[4].target.sandbox_id)
+        .unwrap();
+    let standalone = pp_api::Sandbox {
+        id: uuid::Uuid::new_v4(),
+        template_id: "agent".into(),
+        profile_id: "agent".into(),
+        node_id: "local-fake".into(),
+        state: pp_api::SandboxState::Running,
+        labels: Default::default(),
+        created_at_ms: 0,
+    };
+    store
+        .reserve_sandbox(&PreparedReservation::new(&standalone).unwrap(), None, 6, 6)
+        .unwrap();
+    store.publish_sandbox(standalone.id).unwrap();
+    store.mark_sandbox_dead(standalone.id).unwrap();
+    let app = hosted_router_with_reclaim(store, 5, limit, true).management;
+
+    let (one, two) = tokio::join!(
+        posted(
+            &app,
+            CREATE_PATH,
+            MANAGEMENT,
+            unique_create("replacement-1")
+        ),
+        posted(
+            &app,
+            CREATE_PATH,
+            MANAGEMENT,
+            unique_create("replacement-2")
+        ),
+    );
+    ready(one);
+    ready(two);
+    let page = reclaim_events(&app).await;
+    let events = page["events"].as_array().unwrap();
+    assert_eq!(events.len(), 2);
+    for (event, victim) in events.iter().zip(&boxes[3..]) {
+        assert_eq!(
+            event["target"]["sandbox_id"],
+            victim.target.sandbox_id.to_string()
+        );
+    }
+    ready(
+        posted(
+            &app,
+            CREATE_PATH,
+            MANAGEMENT,
+            unique_create("replacement-3"),
+        )
+        .await,
+    );
+    assert!(matches!(
+        posted(
+            &app,
+            CREATE_PATH,
+            MANAGEMENT,
+            unique_create("replacement-4")
+        )
+        .await,
+        CreateOutcome::Rejected {
+            reason: RejectionReason::Capacity,
+            ..
+        }
+    ));
+    let page = reclaim_events(&app).await;
+    assert_eq!(page["events"].as_array().unwrap().len(), 3);
+    assert_eq!(
+        page["events"][2]["target"]["sandbox_id"],
+        boxes[1].target.sandbox_id.to_string()
+    );
+    drop(app);
+    let store = open_store(&db).await;
+    assert!(!store.sandbox(standalone.id).unwrap().unwrap().1);
+    for box_index in [0, 2] {
+        assert!(
+            !store
+                .sandbox(boxes[box_index].target.sandbox_id)
+                .unwrap()
+                .unwrap()
+                .1
+        );
+    }
+}
+
+#[tokio::test]
+async fn restart_completes_journaled_reclaim_and_replays_the_same_receipt() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("reclaim.sqlite");
+    let app = hosted_router_with_reclaim(open_store(&db).await, 2, disk_mib(), true).management;
+    let original = ready(posted(&app, CREATE_PATH, MANAGEMENT, unique_create("victim")).await);
+    drop(app);
+    let mut store = open_store(&db).await;
+    let id = original.target.sandbox_id;
+    store.finish_hosted_expiry(id).unwrap();
+    assert!(
+        store
+            .begin_hosted_reclaim("acme", "host-1", "local-fake", id)
+            .unwrap()
+    );
+    assert_eq!(store.pending_hosted_reclaims().unwrap(), [id]);
+    assert!(!store.sandbox(id).unwrap().unwrap().1);
+    // The backend instance and its disk are gone; SQLite committed only the intent.
+    drop(store);
+    let app = hosted_router(open_store(&db).await, 2, disk_mib()).management;
+    let receipt = reclaim_events(&app).await;
+    assert_eq!(receipt["events"].as_array().unwrap().len(), 1);
+    assert_eq!(receipt["events"][0]["target"]["sandbox_id"], id.to_string());
+    ready(posted(&app, CREATE_PATH, MANAGEMENT, unique_create("replacement")).await);
+    drop(app);
+    let app = hosted_router(open_store(&db).await, 2, disk_mib()).management;
+    assert_eq!(reclaim_events(&app).await, receipt);
+    let empty: Value = read(
+        request(
+            &app,
+            "GET",
+            "/hosted/v1/reclaim-receipts?after=1",
+            MANAGEMENT,
+            (),
+        )
+        .await,
+    )
+    .await;
+    assert!(empty.is_null());
 }

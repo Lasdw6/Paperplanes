@@ -10,6 +10,13 @@ use std::collections::BTreeMap;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 const GENERATION: u64 = 1;
+const MIB: u64 = 1024 * 1024;
+
+#[derive(Serialize)]
+pub(crate) struct ReclaimCapacity {
+    pub eligible_disk_bytes: u64,
+    pub retained_disk_limit_bytes: u64,
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -21,6 +28,8 @@ pub struct HostedEnrollment {
     pub profiles: BTreeMap<String, HostedProfile>,
     #[serde(default = "default_disk_limit_mib")]
     pub retained_disk_limit_mib: NonZeroU32,
+    #[serde(default)]
+    pub reclaim_finished_sandboxes: bool,
 }
 
 #[derive(Deserialize)]
@@ -191,6 +200,67 @@ impl Runtime {
         Ok(Some(report))
     }
 
+    pub(crate) fn reclaim_capacity(
+        &self,
+        enrollment: &HostedEnrollment,
+    ) -> Result<ReclaimCapacity, RuntimeError> {
+        let candidates = self.read_store()?.hosted_reclaim_candidates(
+            &enrollment.account_id,
+            &enrollment.host_id,
+            self.backend.id(),
+        )?;
+        let retained_disk_limit_bytes = u64::from(enrollment.retained_disk_limit_mib.get()) * MIB;
+        let eligible_disk_bytes = candidates
+            .iter()
+            .map(|candidate| candidate.disk_mib * MIB)
+            .sum::<u64>();
+        Ok(ReclaimCapacity {
+            eligible_disk_bytes: eligible_disk_bytes.min(retained_disk_limit_bytes),
+            retained_disk_limit_bytes,
+        })
+    }
+
+    pub(crate) fn hosted_reclaim_receipts(
+        &self,
+        enrollment: &HostedEnrollment,
+        after: u64,
+    ) -> Result<Option<serde_json::Value>, RuntimeError> {
+        let store = self.read_store()?;
+        let receipts =
+            store.hosted_reclaim_receipts(&enrollment.account_id, &enrollment.host_id, after)?;
+        if receipts.is_empty() {
+            return Ok(None);
+        }
+        let first =
+            store.hosted_reclaim_receipts(&enrollment.account_id, &enrollment.host_id, 0)?;
+        let incarnation = format!("reclaim-{}", first[0].sandbox.target.sandbox_id);
+        let events = receipts
+            .into_iter()
+            .map(|receipt| {
+                let sandbox = receipt.sandbox;
+                Ok(serde_json::json!({
+                    "target": sandbox.target,
+                    "incarnation": incarnation,
+                    "event_id": sandbox.target.sandbox_id,
+                    "event_sequence": receipt.sequence,
+                    "kind": "deleted",
+                    "profile_id": sandbox.profile_id,
+                    "profile_revision": sandbox.profile_revision,
+                    "occurred_at": from_ms(receipt.deleted_at_ms)?,
+                    "resources": {
+                        "slots": 0,
+                        "cpu_millis": 0,
+                        "memory_bytes": 0,
+                        "disk_bytes": receipt.disk_mib * MIB,
+                    }
+                }))
+            })
+            .collect::<Result<Vec<_>, RuntimeError>>()?;
+        Ok(Some(
+            serde_json::json!({ "incarnation": incarnation, "events": events }),
+        ))
+    }
+
     pub(crate) fn pin_hosted(&self, enrollment: &HostedEnrollment) -> Result<(), RuntimeError> {
         enrollment.validate()?;
         if !self.store()?.pin_hosted_enrollment(
@@ -246,13 +316,22 @@ impl Runtime {
         });
         let lock = self.sandbox_lock(id, "hosted_create")?;
         let _guard = lock.lock().map_err(|_| RuntimeError::Poisoned)?;
-        let limits = HostedLimits {
+        let _admission_guard = enrollment
+            .reclaim_finished_sandboxes
+            .then(|| {
+                self.hosted_create_lock
+                    .lock()
+                    .map_err(|_| RuntimeError::Poisoned)
+            })
+            .transpose()?;
+        let mut limits = HostedLimits {
             max_per_node: profile.map_or(0, |profile| profile.admission.max_per_node.get()),
             max_sandboxes: self.max_sandboxes.get(),
             disk_mib: profile.map_or(0, |profile| profile.resources.disk_mb.get()),
             max_disk_mib: enrollment.retained_disk_limit_mib.get(),
+            reclaim_finished: enrollment.reclaim_finished_sandboxes,
         };
-        let mut store = self.store()?;
+        let store = self.store()?;
         self.storage.require_available()?;
         let binding_revoked = match &request.binding {
             Some(binding) => store.hosted_grant_revoked(
@@ -261,7 +340,7 @@ impl Runtime {
             )?,
             None => false,
         };
-        let admission = store.admit_hosted(attempt, &digest, &local, limits, || {
+        let rejection = || {
             use wire::RejectionReason::*;
             let reason = if Instant::now() >= deadline {
                 Some(DeadlineExceeded)
@@ -282,10 +361,27 @@ impl Runtime {
                     .then_some(InvalidLease)
             };
             Ok(reason)
-        })?;
+        };
         drop(store);
-        if let HostedAdmission::Outcome(outcome) = admission {
-            return Ok(outcome);
+        loop {
+            let admission = self
+                .store()?
+                .admit_hosted(attempt, &digest, &local, limits, rejection)?;
+            match admission {
+                HostedAdmission::Outcome(outcome) => return Ok(outcome),
+                HostedAdmission::Launch => break,
+                HostedAdmission::DiskPressure(needed) => {
+                    if !self.reclaim_finished_for_create(
+                        enrollment,
+                        needed,
+                        deadline,
+                        snapshot.as_ref(),
+                        false,
+                    )? {
+                        limits.reclaim_finished = false;
+                    }
+                }
+            }
         }
         let profile = profile.expect("admitted profile");
         let expires_at_us = match &self.backend {
@@ -295,7 +391,7 @@ impl Runtime {
             Backend::Fake(_) => 0,
         };
         let max = policy.expect("admitted lease policy").lease.maximum_seconds;
-        let started = match (snapshot, &self.backend) {
+        let start = || match (&snapshot, &self.backend) {
             (Some(snapshot), Backend::Node(node)) => node
                 .call(NodeRequest::RestoreDisk {
                     id,
@@ -311,7 +407,8 @@ impl Runtime {
                         deadline.saturating_duration_since(Instant::now()),
                     ),
                 })
-                .map_err(RuntimeError::from),
+                .map_err(RuntimeError::from)
+                .and_then(Self::check_host_capacity),
             (Some(_), Backend::Fake(_)) => Err(RuntimeError::Backup(pp_api::BackupError::Disabled)),
             (None, _) => self.start_vm_with_deadline(
                 id,
@@ -320,16 +417,36 @@ impl Runtime {
                 Some((lease_seconds, max)),
             ),
         };
-        let ready_ms = match started {
-            Ok(NodeReply::HostedReady { ready_at_ms }) if Instant::now() < deadline => ready_at_ms,
-            _ => {
-                self.backend.delete(id)?;
-                return self
-                    .store()?
-                    .fail_hosted(id, "readiness_failed", from_ms(now_ms()?)?)?
-                    .ok_or(RuntimeError::Conflict(
+        let ready_ms = loop {
+            let result = start();
+            match result {
+                Ok(NodeReply::HostedReady { ready_at_ms }) if Instant::now() < deadline => {
+                    break ready_at_ms;
+                }
+                Err(RuntimeError::Capacity(ref details))
+                    if details.resource.as_deref() == Some("disk")
+                        && enrollment.reclaim_finished_sandboxes
+                        && self.reclaim_finished_for_create(
+                            enrollment,
+                            // Recheck node admission after each physical release. Freeing
+                            // allocated extents can recover more than the logical charge.
+                            1,
+                            deadline,
+                            snapshot.as_ref(),
+                            true,
+                        )? => {}
+                result => {
+                    self.backend.delete(id)?;
+                    let mut store = self.store()?;
+                    let outcome = if matches!(result, Err(RuntimeError::Capacity(_))) {
+                        store.refuse_hosted_capacity(id)?
+                    } else {
+                        store.fail_hosted(id, "readiness_failed", from_ms(now_ms()?)?)?
+                    };
+                    return outcome.ok_or(RuntimeError::Conflict(
                         "hosted attempt is no longer pending",
                     ));
+                }
             }
         };
         let expires_at_ms = ready_ms + u64::from(lease_seconds) * 1000;
@@ -372,6 +489,104 @@ impl Runtime {
                 expires_at_ms,
             },
         )?)
+    }
+
+    fn reclaim_finished_for_create(
+        &self,
+        enrollment: &HostedEnrollment,
+        needed: u64,
+        deadline: Instant,
+        source: Option<&super::backup::SnapshotSource>,
+        physical: bool,
+    ) -> Result<bool, RuntimeError> {
+        let candidates = self.read_store()?.hosted_reclaim_candidates(
+            &enrollment.account_id,
+            &enrollment.host_id,
+            self.backend.id(),
+        )?;
+        let mut selected = Vec::new();
+        let mut space = 0u64;
+        for candidate in candidates {
+            if source.is_some_and(|source| source.sandbox_id == candidate.id) {
+                continue;
+            }
+            let lock = self.sandbox_lock(candidate.id, "hosted_reclaim")?;
+            // Reserve only victims we can lock. Keep the guards until we know
+            // the eligible prefix can make enough space for this request.
+            selected.push((candidate, lock));
+        }
+        let mut ready = Vec::new();
+        for (candidate, lock) in &selected {
+            let Ok(guard) = lock.try_lock() else { continue };
+            if !self.reclaim_node(candidate.id, true, physical)? {
+                continue;
+            }
+            space = space.saturating_add(candidate.disk_mib);
+            ready.push((candidate.id, guard));
+            if space >= needed {
+                break;
+            }
+        }
+        if space < needed {
+            return Ok(false);
+        }
+        let mut reclaimed = false;
+        for (id, _guard) in ready {
+            if Instant::now() >= deadline
+                || !self.store()?.begin_hosted_reclaim(
+                    &enrollment.account_id,
+                    &enrollment.host_id,
+                    self.backend.id(),
+                    id,
+                )?
+            {
+                break;
+            }
+            if self.reclaim_node(id, false, false)? {
+                self.store()?.finish_hosted_reclaim(id, now_ms()?)?;
+                reclaimed = true;
+            }
+        }
+        Ok(reclaimed)
+    }
+
+    fn reclaim_node(
+        &self,
+        id: Uuid,
+        check_only: bool,
+        physical: bool,
+    ) -> Result<bool, RuntimeError> {
+        if matches!(&self.backend, Backend::Fake(_)) {
+            if !check_only {
+                self.backend.delete(id)?;
+            }
+            return Ok(true);
+        }
+        let capture = self.read_store()?.hosted_stop_capture(id)?;
+        match self.backend.call(NodeRequest::ReclaimRetired {
+            id,
+            check_only,
+            capture,
+            physical,
+        })? {
+            NodeReply::Ok => Ok(true),
+            NodeReply::GuestBusy => Ok(false),
+            _ => Err(VmmError::Driver("unexpected hosted reclaim response".into()).into()),
+        }
+    }
+
+    pub(super) fn resume_hosted_reclaims(&self) -> Result<(), RuntimeError> {
+        let pending = self.read_store()?.pending_hosted_reclaims()?;
+        for id in pending {
+            let lock = self.sandbox_lock(id, "resume_hosted_reclaim")?;
+            let Ok(_guard) = lock.try_lock() else {
+                continue;
+            };
+            if self.reclaim_node(id, false, false)? {
+                self.store()?.finish_hosted_reclaim(id, now_ms()?)?;
+            }
+        }
+        Ok(())
     }
 
     fn hosted_node(&self, request: NodeRequest) -> Result<(), RuntimeError> {
@@ -428,11 +643,11 @@ impl Runtime {
         match self.backend.call(NodeRequest::HostedLeaseStatus { id })? {
             NodeReply::LeaseStatus(LeaseStatus::Live) => Ok(()),
             NodeReply::LeaseStatus(LeaseStatus::Retired { expired: true, .. }) => {
-                self.capture_on_hosted_stop(id);
+                self.record_stop_capture(id)?;
                 Ok(self.store()?.finish_hosted_expiry(id)?)
             }
             NodeReply::LeaseStatus(LeaseStatus::Retired { .. }) => {
-                self.capture_on_hosted_stop(id);
+                self.record_stop_capture(id)?;
                 Ok(self.store()?.mark_sandbox_dead(id)?)
             }
             NodeReply::LeaseStatus(LeaseStatus::Missing) => {
@@ -445,16 +660,23 @@ impl Runtime {
         }
     }
 
-    fn capture_on_hosted_stop(&self, id: Uuid) {
-        let policy = self.backup_policy();
-        if policy.hosted
-            && policy.on_stop
-            && let Ok(Some((sandbox, false))) =
-                self.read_store().and_then(|store| Ok(store.sandbox(id)?))
+    fn record_stop_capture(&self, id: Uuid) -> Result<(), RuntimeError> {
+        if self.read_store()?.hosted_stop_capture(id)?.is_none()
+            && let Some(capture) = self.capture_on_hosted_stop(id)
+        {
+            self.store()?.record_hosted_stop_capture(id, capture.id)?;
+        }
+        Ok(())
+    }
+
+    fn capture_on_hosted_stop(&self, id: Uuid) -> Option<pp_api::StateSnapshot> {
+        if let Ok(Some((sandbox, false))) =
+            self.read_store().and_then(|store| Ok(store.sandbox(id)?))
             && sandbox.state != SandboxState::Dead
         {
-            self.capture_on_transition(&sandbox);
+            return self.capture_on_hosted_retirement(&sandbox);
         }
+        None
     }
 
     pub(super) fn reconcile_hosted_leases(&self) -> Result<(), RuntimeError> {
@@ -683,7 +905,7 @@ impl Runtime {
                 if Instant::now() >= deadline {
                     return Ok(reject("deadline_exceeded"));
                 }
-                if !store.begin_hosted_delete(receipt)? {
+                if !store.begin_hosted_delete_for(receipt, Some(id))? {
                     return Ok(reject("operation_conflict"));
                 }
             }
@@ -695,7 +917,7 @@ impl Runtime {
         }
         drop(store);
         if record.sandbox.state != wire::SandboxState::Deleted {
-            self.capture_on_hosted_stop(id);
+            let _ = self.capture_on_hosted_stop(id);
             self.backend.delete(id)?;
         }
         let outcome = wire::DeleteOutcome::Absent {

@@ -112,6 +112,7 @@ pub(crate) struct Runtime {
     reconciliation_failure_threshold: NonZeroU32,
     storage: Arc<StorageHealth>,
     hosted_enabled: AtomicBool,
+    hosted_create_lock: Mutex<()>,
 }
 
 #[derive(Default)]
@@ -318,6 +319,7 @@ impl Runtime {
             ),
             storage,
             hosted_enabled,
+            hosted_create_lock: Mutex::new(()),
         };
         if matches!(runtime.backend, Backend::Fake(_)) {
             runtime.recover_fake()?;
@@ -329,6 +331,7 @@ impl Runtime {
     }
 
     fn recover_fake(&self) -> Result<(), RuntimeError> {
+        self.resume_hosted_reclaims()?;
         self.expire_hosted()?;
         let pending = self.read_store()?.pending_sandboxes()?;
         for sandbox in pending {
@@ -436,6 +439,7 @@ impl Runtime {
         if purge_keys {
             self.purge_keys()?;
         }
+        self.resume_hosted_reclaims()?;
         self.reconcile_hosted_leases()?;
         self.expire_hosted()?;
         let failure = self.reconcile_node()?;

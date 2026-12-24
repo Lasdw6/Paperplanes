@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 pub enum HostedAdmission {
     Launch,
+    DiskPressure(u64),
     Outcome(CreateOutcome),
 }
 
@@ -16,11 +17,26 @@ pub struct HostedCapacityUsage {
     pub admitting: bool,
 }
 
+#[derive(Clone, Copy)]
 pub struct HostedLimits {
     pub max_per_node: u32,
     pub max_sandboxes: u32,
     pub disk_mib: u32,
     pub max_disk_mib: u32,
+    pub reclaim_finished: bool,
+}
+#[derive(Debug)]
+pub struct HostedReclaimCandidate {
+    pub id: Uuid,
+    pub disk_mib: u64,
+}
+
+#[derive(Debug)]
+pub struct HostedReclaimReceipt {
+    pub sandbox: HostedSandbox,
+    pub sequence: u64,
+    pub deleted_at_ms: u64,
+    pub disk_mib: u64,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -179,11 +195,18 @@ impl Store {
         let (draining, fenced) =
             hosted_admission_status(&tx, &attempt.account_id, &attempt.host_id, now_ms)?;
         let now_ms = now_ms as u64;
+        let disk_needed = hosted_disk_reserved(&tx, &attempt.account_id, &attempt.host_id)?
+            .saturating_add(u64::from(limits.disk_mib))
+            .saturating_sub(u64::from(limits.max_disk_mib));
         let reason = match rejection()? {
             Some(reason) => Some(reason),
             None if fenced => Some(RejectionReason::TeardownDraining),
             None if draining => Some(RejectionReason::Draining),
-            None if !hosted_disk_fits(&tx, attempt, &limits)? => Some(RejectionReason::Capacity),
+            None if disk_needed > 0
+                && (!limits.reclaim_finished || limits.disk_mib > limits.max_disk_mib) =>
+            {
+                Some(RejectionReason::Capacity)
+            }
             None => match reserve(
                 &tx,
                 &self.account_id,
@@ -194,6 +217,10 @@ impl Store {
                 limits.max_sandboxes,
                 now_ms,
             ) {
+                Ok(Reservation::New) if disk_needed > 0 => {
+                    // Dropping this transaction rolls back the provisional slot.
+                    return Ok(HostedAdmission::DiskPressure(disk_needed));
+                }
                 Ok(Reservation::New) => None,
                 Err(StoreError::Capacity(_)) => Some(RejectionReason::Capacity),
                 Err(StoreError::TeardownFence(_)) => Some(RejectionReason::TeardownDraining),
@@ -281,6 +308,25 @@ impl Store {
         reason: &str,
         released_at: String,
     ) -> Result<Option<CreateOutcome>, StoreError> {
+        self.finish_failed_hosted(id, |attempt| CreateOutcome::Failed {
+            attempt,
+            reason: reason.into(),
+            released_at: Some(released_at),
+        })
+    }
+
+    pub fn refuse_hosted_capacity(
+        &mut self,
+        id: Uuid,
+    ) -> Result<Option<CreateOutcome>, StoreError> {
+        self.finish_failed_hosted(id, |attempt| rejected(&attempt, RejectionReason::Capacity))
+    }
+
+    fn finish_failed_hosted(
+        &mut self,
+        id: Uuid,
+        outcome: impl FnOnce(Attempt) -> CreateOutcome,
+    ) -> Result<Option<CreateOutcome>, StoreError> {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -302,11 +348,7 @@ impl Store {
         let Some(attempt) = attempt else {
             return Ok(None);
         };
-        let outcome = CreateOutcome::Failed {
-            attempt,
-            reason: reason.into(),
-            released_at: Some(released_at),
-        };
+        let outcome = outcome(attempt);
         if tx.execute(
             "UPDATE hosted_attempts SET sandbox_id = NULL, outcome = ?3
              WHERE runtime_account_id = ?1 AND sandbox_id = ?2
@@ -557,11 +599,19 @@ impl Store {
     }
 
     pub fn begin_hosted_delete(&self, mutation: HostedMutation<'_>) -> Result<bool, StoreError> {
+        self.begin_hosted_delete_for(mutation, None)
+    }
+
+    pub fn begin_hosted_delete_for(
+        &self,
+        mutation: HostedMutation<'_>,
+        id: Option<Uuid>,
+    ) -> Result<bool, StoreError> {
         Ok(self.db.execute(
-            "INSERT INTO hosted_mutations (account_id, host_id, purpose, resource_id, mutation_id, fingerprint)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT DO NOTHING",
+            "INSERT INTO hosted_mutations (account_id, host_id, purpose, resource_id, mutation_id, fingerprint, sandbox_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) ON CONFLICT DO NOTHING",
             params![mutation.account_id, mutation.host_id, mutation.purpose, mutation.resource,
-                mutation.id, mutation.fingerprint],
+                mutation.id, mutation.fingerprint, id],
         )? == 1)
     }
 
@@ -581,6 +631,150 @@ impl Store {
         save_receipt(&tx, mutation, Some(serde_json::to_string(outcome)?))?;
         tx.commit()?;
         Ok(())
+    }
+
+    pub fn hosted_stop_capture(&self, id: Uuid) -> Result<Option<Uuid>, StoreError> {
+        Ok(self.db.query_row(
+            "SELECT stop_capture_id FROM hosted_sandboxes WHERE runtime_account_id = ?1 AND sandbox_id = ?2",
+            params![self.account_id, id], |row| row.get(0),
+        ).optional()?.flatten())
+    }
+
+    pub fn record_hosted_stop_capture(&self, id: Uuid, capture: Uuid) -> Result<(), StoreError> {
+        self.db.execute(
+            "UPDATE hosted_sandboxes SET stop_capture_id = ?3 WHERE runtime_account_id = ?1 AND sandbox_id = ?2",
+            params![self.account_id, id, capture],
+        )?;
+        Ok(())
+    }
+
+    pub fn hosted_reclaim_candidates(
+        &self,
+        account: &str,
+        host: &str,
+        node: &str,
+    ) -> Result<Vec<HostedReclaimCandidate>, StoreError> {
+        self.hosted_reclaim_candidates_for(account, host, node, None)
+    }
+
+    fn hosted_reclaim_candidates_for(
+        &self,
+        account: &str,
+        host: &str,
+        node: &str,
+        id: Option<Uuid>,
+    ) -> Result<Vec<HostedReclaimCandidate>, StoreError> {
+        Ok(self.db.prepare_cached(
+            "SELECT h.sandbox_id, a.disk_mib FROM hosted_sandboxes h
+             JOIN sandboxes s ON s.account_id = h.runtime_account_id AND s.id = h.sandbox_id
+             JOIN hosted_attempts a ON a.account_id = h.account_id AND a.host_id = h.host_id
+                AND a.sandbox_id = h.sandbox_id
+             WHERE h.account_id = ?1 AND h.host_id = ?2 AND h.runtime_account_id = ?3
+               AND s.node_id = ?4 AND (?5 IS NULL OR h.sandbox_id = ?5)
+               AND s.ready = 1 AND s.dead = 1 AND s.deleted = 0 AND h.expiry_pending = 0
+               AND json_extract(h.summary, '$.state') IN ('expired', 'stopped')
+               AND json_type(s.labels, '$.\"ppr.ignore\"') IS NULL
+               AND NOT EXISTS (SELECT 1 FROM hosted_lease_changes l WHERE l.sandbox_id = h.sandbox_id)
+               AND NOT EXISTS (SELECT 1 FROM hosted_reclaims r WHERE r.sandbox_id = h.sandbox_id)
+               AND NOT EXISTS (SELECT 1 FROM hosted_mutations m
+                  WHERE m.account_id = h.account_id AND m.host_id = h.host_id AND m.outcome IS NULL
+                    AND (m.sandbox_id = h.sandbox_id OR m.resource_id = json_extract(h.summary, '$.target.sandbox_id')
+                         OR (m.purpose = 'delete' AND m.sandbox_id IS NULL)))
+             ORDER BY json_extract(h.summary, '$.state'),
+               CASE WHEN json_extract(h.summary, '$.state') = 'expired' THEN h.expires_at_ms
+                    ELSE coalesce(h.finished_at_ms, s.created_at_ms) END, h.sandbox_id",
+        )?.query_map(params![account, host, self.account_id, node, id], |row| Ok(HostedReclaimCandidate {
+            id: row.get(0)?,
+            disk_mib: nonnegative_u64(row, 1)?,
+        }))?.collect::<Result<_, _>>()?)
+    }
+
+    pub fn begin_hosted_reclaim(
+        &mut self,
+        account: &str,
+        host: &str,
+        node: &str,
+        id: Uuid,
+    ) -> Result<bool, StoreError> {
+        // The caller holds the sandbox lifecycle lock; the store writer guard
+        // spans eligibility and the committed intent.
+        if self
+            .hosted_reclaim_candidates_for(account, host, node, Some(id))?
+            .is_empty()
+        {
+            return Ok(false);
+        }
+        let now = self.db.query_row(
+            "SELECT CAST(unixepoch('subsec') * 1000 AS INTEGER)",
+            [],
+            |row| row.get(0),
+        )?;
+        if hosted_admission_status(&self.db, account, host, now)? != (false, false) {
+            return Ok(false);
+        }
+        Ok(self
+            .db
+            .execute("INSERT INTO hosted_reclaims (sandbox_id) VALUES (?1)", [id])?
+            == 1)
+    }
+
+    pub fn pending_hosted_reclaims(&self) -> Result<Vec<Uuid>, StoreError> {
+        Ok(self.db.prepare_cached(
+            "SELECT r.sandbox_id FROM hosted_reclaims r JOIN hosted_sandboxes h USING (sandbox_id)
+             JOIN sandboxes s ON s.id = h.sandbox_id AND s.account_id = h.runtime_account_id
+             WHERE r.sequence IS NULL AND h.runtime_account_id = ?1 AND s.dead = 1
+               AND json_type(s.labels, '$.\"ppr.ignore\"') IS NULL",
+        )?.query_map([&self.account_id], |row| row.get(0))?.collect::<Result<_, _>>()?)
+    }
+
+    pub fn finish_hosted_reclaim(&mut self, id: Uuid, now: u64) -> Result<(), StoreError> {
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if tx.execute(
+            "UPDATE hosted_reclaims SET sequence = (SELECT coalesce(max(sequence), 0) + 1 FROM hosted_reclaims),
+                 deleted_at_ms = ?2 WHERE sandbox_id = ?1 AND sequence IS NULL",
+            params![id, i64::try_from(now).map_err(|_| StoreError::Timestamp)?],
+        )? == 1 {
+            tx.execute(
+                "UPDATE sandboxes SET deleted = 1 WHERE account_id = ?1 AND id = ?2 AND deleted = 0",
+                params![self.account_id, id],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn hosted_reclaim_receipts(
+        &self,
+        account: &str,
+        host: &str,
+        after: u64,
+    ) -> Result<Vec<HostedReclaimReceipt>, StoreError> {
+        Ok(self
+            .db
+            .prepare_cached(
+                "SELECT h.summary, r.sequence, r.deleted_at_ms, a.disk_mib FROM hosted_reclaims r
+             JOIN hosted_sandboxes h USING (sandbox_id) JOIN hosted_attempts a USING (sandbox_id)
+             WHERE h.account_id = ?1 AND h.host_id = ?2 AND r.sequence > ?3
+             ORDER BY r.sequence LIMIT 32",
+            )?
+            .query_map(
+                params![
+                    account,
+                    host,
+                    i64::try_from(after).map_err(|_| StoreError::Timestamp)?
+                ],
+                |row| {
+                    Ok(HostedReclaimReceipt {
+                        sandbox: deserialize_column(row, 0)?,
+                        sequence: nonnegative_u64(row, 1)?,
+                        deleted_at_ms: nonnegative_u64(row, 2)?,
+                        disk_mib: nonnegative_u64(row, 3)?,
+                    })
+                },
+            )?
+            .collect::<Result<_, _>>()?)
     }
 
     pub fn save_hosted_drain(
@@ -627,13 +821,9 @@ fn hosted_admission_status(
 
 // Each admitted disk can become retained. Reserve its full profile size through
 // retirement and release it only once cleanup has been committed.
-fn hosted_disk_fits(
-    db: &Connection,
-    attempt: &Attempt,
-    limits: &HostedLimits,
-) -> Result<bool, StoreError> {
-    let reserved = hosted_disk_reserved(db, &attempt.account_id, &attempt.host_id)?;
-    Ok(reserved.saturating_add(u64::from(limits.disk_mib)) <= u64::from(limits.max_disk_mib))
+fn nonnegative_u64(row: &Row<'_>, column: usize) -> rusqlite::Result<u64> {
+    let value: i64 = row.get(column)?;
+    u64::try_from(value).map_err(|_| rusqlite::Error::IntegralValueOutOfRange(column, value))
 }
 
 fn hosted_disk_reserved(db: &Connection, account: &str, host: &str) -> Result<u64, StoreError> {
@@ -643,10 +833,7 @@ fn hosted_disk_reserved(db: &Connection, account: &str, host: &str) -> Result<u6
          JOIN sandboxes AS s ON s.account_id = a.runtime_account_id AND s.id = a.sandbox_id
          WHERE a.account_id = ?1 AND a.host_id = ?2 AND s.deleted = 0",
         )?
-        .query_row(params![account, host], |row| {
-            let value: i64 = row.get(0)?;
-            u64::try_from(value).map_err(|_| rusqlite::Error::IntegralValueOutOfRange(0, value))
-        })?)
+        .query_row(params![account, host], |row| nonnegative_u64(row, 0))?)
 }
 
 fn attempt_row(

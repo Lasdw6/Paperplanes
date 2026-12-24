@@ -79,10 +79,7 @@ impl Firecracker {
         }
         let record = RetainedDisk {
             sandbox_id: id,
-            disk_mib: disk_mib(
-                &machine.record.config.resources,
-                Path::new(&machine.record.config.image.kernel_ref),
-            ),
+            disk_mib: disk_mib(&machine.record.config.resources),
             lease: Some(lease),
             expired: false,
             expiry_observed: false,
