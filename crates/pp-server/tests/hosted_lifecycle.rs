@@ -1133,6 +1133,13 @@ async fn concurrent_creates_reclaim_only_eligible_disks_expired_first() {
     store
         .reserve_sandbox(&PreparedReservation::new(&standalone).unwrap(), None, 6, 6)
         .unwrap();
+    store
+        .write_reservations([pp_store::ReservationWrite::Ready(standalone.id)])
+        .unwrap()
+        .results
+        .pop()
+        .unwrap()
+        .unwrap();
     store.publish_sandbox(standalone.id).unwrap();
     store.mark_sandbox_dead(standalone.id).unwrap();
     let app = hosted_router_with_reclaim(store, 5, limit, true).management;

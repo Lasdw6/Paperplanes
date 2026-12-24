@@ -314,16 +314,9 @@ impl Runtime {
                 .timeout_seconds
                 .unwrap_or(profile.lease.default_seconds)
         });
+        let _admission_guard = self.hosted_capacity_guard(enrollment.reclaim_finished_sandboxes)?;
         let lock = self.sandbox_lock(id, "hosted_create")?;
         let _guard = lock.lock().map_err(|_| RuntimeError::Poisoned)?;
-        let _admission_guard = enrollment
-            .reclaim_finished_sandboxes
-            .then(|| {
-                self.hosted_create_lock
-                    .lock()
-                    .map_err(|_| RuntimeError::Poisoned)
-            })
-            .transpose()?;
         let mut limits = HostedLimits {
             max_per_node: profile.map_or(0, |profile| profile.admission.max_per_node.get()),
             max_sandboxes: self.max_sandboxes.get(),
@@ -491,6 +484,19 @@ impl Runtime {
         )?)
     }
 
+    fn hosted_capacity_guard(
+        &self,
+        reclaim: bool,
+    ) -> Result<Option<MutexGuard<'_, ()>>, RuntimeError> {
+        reclaim
+            .then(|| {
+                self.hosted_capacity_lock
+                    .lock()
+                    .map_err(|_| RuntimeError::Poisoned)
+            })
+            .transpose()
+    }
+
     fn reclaim_finished_for_create(
         &self,
         enrollment: &HostedEnrollment,
@@ -499,6 +505,9 @@ impl Runtime {
         source: Option<&super::backup::SnapshotSource>,
         physical: bool,
     ) -> Result<bool, RuntimeError> {
+        if self.finish_pending_hosted_reclaims()? {
+            return Ok(true);
+        }
         let candidates = self.read_store()?.hosted_reclaim_candidates(
             &enrollment.account_id,
             &enrollment.host_id,
@@ -576,7 +585,15 @@ impl Runtime {
     }
 
     pub(super) fn resume_hosted_reclaims(&self) -> Result<(), RuntimeError> {
+        let Ok(_admission_guard) = self.hosted_capacity_lock.try_lock() else {
+            return Ok(());
+        };
+        self.finish_pending_hosted_reclaims().map(drop)
+    }
+
+    fn finish_pending_hosted_reclaims(&self) -> Result<bool, RuntimeError> {
         let pending = self.read_store()?.pending_hosted_reclaims()?;
+        let mut reclaimed = false;
         for id in pending {
             let lock = self.sandbox_lock(id, "resume_hosted_reclaim")?;
             let Ok(_guard) = lock.try_lock() else {
@@ -584,9 +601,10 @@ impl Runtime {
             };
             if self.reclaim_node(id, false, false)? {
                 self.store()?.finish_hosted_reclaim(id, now_ms()?)?;
+                reclaimed = true;
             }
         }
-        Ok(())
+        Ok(reclaimed)
     }
 
     fn hosted_node(&self, request: NodeRequest) -> Result<(), RuntimeError> {
@@ -874,11 +892,13 @@ impl Runtime {
     pub(crate) fn hosted_delete(
         &self,
         mut request: wire::Delete,
+        reclaim: bool,
     ) -> Result<wire::DeleteOutcome, RuntimeError> {
         let id = request.target.sandbox_id;
         let deadline = deadline(&request.budget, now_ms()?);
         request.budget = EMPTY_BUDGET;
         let digest = fingerprint(&request)?;
+        let _admission_guard = self.hosted_capacity_guard(reclaim)?;
         let lock = self.sandbox_lock(id, "hosted_delete")?;
         let _guard = lock.lock().map_err(|_| RuntimeError::Poisoned)?;
         self.storage.require_available()?;

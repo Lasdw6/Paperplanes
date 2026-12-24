@@ -112,7 +112,7 @@ pub(crate) struct Runtime {
     reconciliation_failure_threshold: NonZeroU32,
     storage: Arc<StorageHealth>,
     hosted_enabled: AtomicBool,
-    hosted_create_lock: Mutex<()>,
+    hosted_capacity_lock: Mutex<()>,
 }
 
 #[derive(Default)]
@@ -319,7 +319,7 @@ impl Runtime {
             ),
             storage,
             hosted_enabled,
-            hosted_create_lock: Mutex::new(()),
+            hosted_capacity_lock: Mutex::new(()),
         };
         if matches!(runtime.backend, Backend::Fake(_)) {
             runtime.recover_fake()?;
