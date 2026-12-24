@@ -842,12 +842,10 @@ use the filesystem owner's recovery procedure if it needs an unmount or repair.
 
 ## Upgrade an enrolled host
 
-Fleet's **Upgrade hosts** action requires a ready spare in the same placement
-with matching profiles for runtime upgrades. For a single host, follow the
-[manual upgrade procedure](#upgrade-a-standalone-runtime).
-
 Use Fleet for managed hosts with the current Pilot and the host operation
-service enabled. Install both components from reviewed,
+service enabled. A ready spare with matching profiles can take new work
+during a runtime upgrade. On a single host, new admissions pause until the
+operation completes or rolls back. Install both components from reviewed,
 verified releases before enabling upgrades on an existing host. The installer
 provides the host operation service, timer and executable. For an existing
 managed runtime, an operator can install those files directly from the reviewed
@@ -855,6 +853,7 @@ checkout without restarting the runtime:
 
 ~~~bash
 sudo install -m 0750 install/host-ops.py /usr/local/sbin/paperplanes-host-ops
+sudo install -m 0644 install/{upgrade_compat,upgrade_node,release_statement}.py /usr/local/sbin/
 sudo install -m 0644 install/paperplanes-host-ops.{service,timer} /etc/systemd/system/
 sudo systemctl daemon-reload
 ~~~
@@ -871,7 +870,9 @@ The file is a map from component to tag to digest:
 }
 ~~~
 
-Run `sudo paperplanes-host-ops --enable`. The timer checks the local inbox and
+Run `sudo paperplanes-host-ops --enable`. New guided AWS setups enable the
+executor as part of setup and can accept [signed release statements](host-release-signing.md).
+The timer checks the local inbox and
 Pilot reconnects with the operations capability. In **Fleet**, select the hosts,
 enter the same release tags and digests, and approve the rollout. The console
 waits for each host to finish before sending the command to the next. If a host
@@ -886,11 +887,12 @@ Route hosted admissions through the console and suspend any direct
 local admissions while upgrading. Pilot restarts leave the runtime and its
 sandboxes running.
 
-Fleet host operations drain hosted admissions first and wait for active
-and retained sandboxes to clear, and restart the runtime only after the
-database is idle. Drain times out after 24 hours. If the runtime or Pilot
-health check fails, the host restores the previous binaries and runtime
-database before reopening admissions.
+Fleet host operations pause new admissions and wait for active sandboxes
+to finish and retained records to clear. If blockers remain at the deadline,
+the upgrade fails. Protocol 2 defaults to a two-hour window from the scheduled
+start or acceptance. Runtime cutover causes a short service interruption.
+If verification fails, the host attempts rollback before reopening admission.
+Recovery can require a customer operator.
 
 If Fleet reports **Needs operator recovery**, keep the host drained. The
 operation journal and any backups are under `/var/lib/paperplanes-host-ops`.
