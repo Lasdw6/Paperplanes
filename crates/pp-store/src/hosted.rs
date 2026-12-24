@@ -35,7 +35,7 @@ pub struct HostedReclaimCandidate {
 #[derive(Debug)]
 pub struct HostedTerminal {
     pub finished_state: String,
-    pub finished_at_ms: u64,
+    pub finished_at_ms: Option<u64>,
     pub reclaimed_at_ms: Option<u64>,
     pub disk_mib: u64,
 }
@@ -629,6 +629,10 @@ impl Store {
             "UPDATE sandboxes SET deleted = 1 WHERE account_id = ?1 AND id = ?2 AND ready = 1",
             params![self.account_id, id],
         )?;
+        tx.execute(
+            "UPDATE hosted_sandboxes SET stop_backup_owed = 0 WHERE runtime_account_id = ?1 AND sandbox_id = ?2",
+            params![self.account_id, id],
+        )?;
         save_receipt(&tx, mutation, Some(serde_json::to_string(outcome)?))?;
         tx.commit()?;
         Ok(())
@@ -757,8 +761,16 @@ impl Store {
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         if tx.execute("DELETE FROM hosted_reclaims WHERE sandbox_id = ?1", [id])? == 1 {
             tx.execute(
-                "UPDATE hosted_sandboxes SET reclaimed_at_ms = ?3 WHERE runtime_account_id = ?1 AND sandbox_id = ?2",
-                params![self.account_id, id, i64::try_from(now).map_err(|_| StoreError::Timestamp)?],
+                "UPDATE hosted_sandboxes SET reclaimed_at_ms = ?3,
+                   finished_state = coalesce(finished_state, json_extract(summary, '$.state')),
+                   finished_at_ms = coalesce(finished_at_ms,
+                     CASE WHEN json_extract(summary, '$.state') = 'expired' THEN expires_at_ms END)
+                 WHERE runtime_account_id = ?1 AND sandbox_id = ?2",
+                params![
+                    self.account_id,
+                    id,
+                    i64::try_from(now).map_err(|_| StoreError::Timestamp)?
+                ],
             )?;
             tx.execute(
                 "UPDATE sandboxes SET deleted = 1 WHERE account_id = ?1 AND id = ?2 AND deleted = 0",
@@ -776,7 +788,7 @@ impl Store {
                 "SELECT h.finished_state, h.finished_at_ms, h.reclaimed_at_ms, a.disk_mib
              FROM hosted_sandboxes h JOIN hosted_attempts a USING (sandbox_id)
              WHERE h.account_id = ?1 AND h.host_id = ?2 AND h.sandbox_id = ?3
-               AND h.runtime_account_id = ?4 AND h.finished_at_ms IS NOT NULL",
+               AND h.runtime_account_id = ?4 AND h.finished_state IS NOT NULL",
                 params![
                     target.account_id,
                     target.host_id,
@@ -786,7 +798,7 @@ impl Store {
                 |row| {
                     Ok(HostedTerminal {
                         finished_state: row.get(0)?,
-                        finished_at_ms: nonnegative_u64(row, 1)?,
+                        finished_at_ms: row.get::<_, Option<i64>>(1)?.map(|ms| ms as u64),
                         reclaimed_at_ms: row.get::<_, Option<i64>>(2)?.map(|ms| ms as u64),
                         disk_mib: nonnegative_u64(row, 3)?,
                     })

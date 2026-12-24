@@ -282,7 +282,7 @@ pub struct TerminalObservation {
     pub sandbox_id: Uuid,
     pub generation: u64,
     pub state: SandboxState,
-    pub finished_at: String,
+    pub finished_at: Option<String>,
     pub deleted_at: Option<String>,
     pub disk_bytes: u64,
 }

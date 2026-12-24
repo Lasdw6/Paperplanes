@@ -263,7 +263,7 @@ impl Runtime {
                     } else {
                         wire::SandboxState::Stopped
                     },
-                    finished_at: from_ms(terminal.finished_at_ms)?,
+                    finished_at: terminal.finished_at_ms.map(from_ms).transpose()?,
                     deleted_at: terminal.reclaimed_at_ms.map(from_ms).transpose()?,
                     disk_bytes: terminal.disk_mib * MIB,
                 })

@@ -733,10 +733,13 @@ async fn handle_node(
                 let status = vmm.hosted_lease_status(id)?;
                 if !matches!(status, LeaseStatus::Retired { lease: Some(_), .. })
                     || (backup_owed && state.backup.is_none())
-                    || state
-                        .backup
-                        .as_ref()
-                        .is_some_and(|backup| !backup.reclaim_ready(id, capture, backup_owed))
+                    || state.backup.as_ref().is_some_and(|backup| {
+                        !backup.reclaim_ready(
+                            id,
+                            capture,
+                            backup_owed || backup.retirement_capture_required(),
+                        )
+                    })
                 {
                     return Ok(NodeReply::GuestBusy);
                 }
