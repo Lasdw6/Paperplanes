@@ -598,10 +598,11 @@ async fn delete(
         }));
     }
     cap_budget(&mut request.budget)?;
+    let reclaim = state.enrollment.reclaim_finished_sandboxes;
     Ok(Json(
         state
             .app
-            .delete(move |runtime| runtime.hosted_delete(request))
+            .delete(move |runtime| runtime.hosted_delete(request, reclaim))
             .await?,
     ))
 }
