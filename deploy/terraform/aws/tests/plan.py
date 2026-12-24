@@ -88,6 +88,10 @@ def check_plan(root, deployment, case):
     assert ("aws_lb" in types) == (case == "public")
     ingress = [r["change"]["after"] for r in changes if r["type"] == "aws_vpc_security_group_ingress_rule"]
     assert {rule["from_port"] for rule in ingress} == ({443, 8083} if case == "public" else {443})
+    egress = [r["change"]["after"] for r in changes if r["type"] == "aws_vpc_security_group_egress_rule"]
+    assert sorted((rule["from_port"], rule["to_port"], rule["cidr_ipv4"]) for rule in egress) == (
+        [(443, 443, "0.0.0.0/0"), (1024, 65535, None), (8083, 8083, None)] if case == "public"
+        else [(443, 443, "0.0.0.0/0")])
     if case == "public":
         assert host["instance_market_options"][0]["market_type"] == "spot"
         template = next(r["change"]["after"] for r in changes if r["type"] == "aws_launch_template")
