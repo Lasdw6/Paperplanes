@@ -135,6 +135,8 @@ jobs:
         run: |
           python3 -B -m unittest discover -s install
           sudo env PYTHONPATH=install python3 -B -m unittest \
+            test_executor_update \
+            test_release_statement.GuidedExecutorTests \
             test_install.InstallTest.test_live_upgrade_base_reuses_only_a_current_verified_stamp \
             test_install.InstallTest.test_durable_write_refuses_a_foreign_staging_directory \
             test_install.InstallTest.test_durable_write_prunes_only_stale_private_staging_directories \

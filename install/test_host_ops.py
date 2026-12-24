@@ -205,6 +205,33 @@ class CutoverTest(unittest.TestCase):
             tables = {name for name, in db.execute("SELECT name FROM sqlite_schema WHERE type='table'")}
         self.assertEqual(tables, AUTHORIZATION_TABLES | CATALOG_TABLES)
 
+    def stage_executor(self, work, releases):
+        self.stage(work, releases)
+        (work / "executor").mkdir()
+
+    def test_success_keeps_the_executor_payload_and_records_pending_publication(self):
+        self.request.update(protocol=2, account_id="a", host_id="h")
+        with patch.object(ops, "stage", side_effect=self.stage_executor):
+            self.execute()
+        self.assertEqual(self.phase(), "succeeded")
+        self.assertEqual(json.loads(self.result.read_bytes())["executor_update"], "pending")
+        self.assertEqual(json.loads((self.state / ops.EXECUTOR_UPDATE).read_bytes()), OPERATION)
+        self.assertTrue((self.state / "work" / OPERATION / "executor").is_dir())
+
+    def test_rollback_discards_the_staged_executor(self):
+        self.request.update(protocol=2, account_id="a", host_id="h")
+
+        def healthy(*_, rollback=False):
+            if not rollback:
+                raise RuntimeError("fixture failed health check")
+
+        self.healthy.side_effect = healthy
+        with patch.object(ops, "stage", side_effect=self.stage_executor):
+            self.execute()
+        self.assertEqual(self.phase(), "rolled_back")
+        self.assertFalse((self.state / ops.EXECUTOR_UPDATE).exists())
+        self.assertFalse((self.state / "work" / OPERATION).exists())
+
     def test_runtime_waits_for_unpublished_retained_and_protected_sandboxes(self):
         self.assertEqual(ops.blockers(), {"active": 0, "retained": 0, "untracked": 0})
         with ops.open_db(ops.DATABASE, "rw") as db, db:

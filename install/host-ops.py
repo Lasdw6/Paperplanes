@@ -23,11 +23,17 @@ import urllib.request
 from contextlib import closing
 from pathlib import Path
 
-from release_statement import MAX_KEYS_FILE, ReleaseError, unpack, validate_keys, verify
+from release_statement import (
+    ARCHIVE_FORMAT, EXECUTOR_BUNDLE, EXECUTOR_FILES, MAX_EXECUTOR_BUNDLE, MAX_KEYS_FILE,
+    RUNTIME_ARCHIVE, RUNTIME_FILES, ReleaseError, unpack, validate_keys, verify,
+)
 from upgrade_compat import ReleaseCompat, firecracker_version, installed_guest_protocol
 from upgrade_node import node_call
 
 STATE = Path("/var/lib/paperplanes-host-ops")
+EXECUTOR = Path("/usr/local/sbin/paperplanes-host-ops")
+EXECUTORS = Path("/usr/local/lib/paperplanes-host-ops")
+EXECUTOR_UPDATE = "executor-update.json"
 POLICY = Path("/etc/paperplanes-host-ops/releases.json")
 RELEASE_KEYS = POLICY.with_name("release-keys.json")
 SPOT = Path("/run/paperplanes-spot-draining")
@@ -329,22 +335,43 @@ def check_guest_protocol(work):
     return expected
 
 
-RUNTIME_FILES = ("guest-protocol", "upgrade-compat.json", "paperplanes", "vmlinux", "rootfs.ext4.zst")
+def unpack_executor(bundle, directory):
+    if directory.exists():
+        shutil.rmtree(directory)
+    directory.mkdir(mode=0o700)
+    remaining = set(EXECUTOR_FILES)
+    with tarfile.open(bundle, "r:") as package:
+        for entry in package:
+            if entry.name not in remaining or not entry.isfile() or not 0 < entry.size <= MAX_EXECUTOR_BUNDLE:
+                raise ValueError("Unexpected file in host executor bundle")
+            with package.extractfile(entry) as source, (directory / entry.name).open("wb") as target:
+                shutil.copyfileobj(source, target)
+                target.flush()
+                os.fsync(target.fileno())
+            remaining.remove(entry.name)
+    if remaining:
+        raise ValueError("Host executor bundle is missing required files")
+    sync_directory(directory)
+    sync_directory(directory.parent)
 
 
 def unpack_runtime(work, url, sha256):
     archive = work / "runtime.tar.gz"
-    fetch(url + "/paperplanes-host-upgrade-linux-x86_64.tar.gz", archive)
+    fetch(url + "/" + RUNTIME_ARCHIVE, archive)
     check_sha(archive, sha256)
     names = set(RUNTIME_FILES)
+    limits = {"release-keys.json": MAX_KEYS_FILE, EXECUTOR_BUNDLE: MAX_EXECUTOR_BUNDLE}
     seen = set()
     with tarfile.open(archive, "r|gz") as package:
-        for entry in package:
-            if (entry.name not in names | {"release-keys.json"} or entry.name in seen
-                    or not entry.isfile()):
-                raise ValueError("Unexpected file in runtime upgrade archive")
-            if entry.name == "release-keys.json" and entry.size > MAX_KEYS_FILE:
-                raise ValueError("Release key rotation file is too large")
+        header = package.next()
+        if (header is None or header.name != "host-upgrade-format" or not header.isfile()
+                or header.size != len(ARCHIVE_FORMAT)
+                or package.extractfile(header).read() != ARCHIVE_FORMAT):
+            raise ValueError("Unsupported runtime upgrade archive format")
+        for entry in iter(package.next, None):
+            if (entry.name not in names | limits.keys() or entry.name in seen or not entry.isfile()
+                    or entry.size > limits.get(entry.name, entry.size)):
+                raise ValueError(f"Unexpected file in runtime upgrade archive: {entry.name!r}")
             require_space((work, entry.size))
             with package.extractfile(entry) as source, (work / entry.name).open("wb") as target:
                 shutil.copyfileobj(source, target)
@@ -354,6 +381,8 @@ def unpack_runtime(work, url, sha256):
         raise ValueError("Runtime upgrade archive is missing required files")
     if "release-keys.json" in seen:
         validate_keys(json.loads((work / "release-keys.json").read_bytes()))
+    if EXECUTOR_BUNDLE in seen:
+        unpack_executor(work / EXECUTOR_BUNDLE, work / "executor")
 
 
 def stage(work, releases, signed=()):
@@ -383,6 +412,8 @@ def stage(work, releases, signed=()):
         archive.unlink()
     if "runtime" in releases:
         (work / "release-keys.json").unlink(missing_ok=True)
+        if (work / "executor").exists():
+            shutil.rmtree(work / "executor")
         pin = releases["runtime"]
         repo = f"https://github.com/Lasdw6/Paperplanes/releases/download/{pin['tag']}"
         if "runtime" in signed:
@@ -856,7 +887,8 @@ def execute(request, *, accepted_deadline=None):
     previous = json.loads(status.read_text()) if status.exists() else "queued"
     work = STATE / "work" / operation
     if previous in TERMINAL:
-        if previous != "recovery_required" and work.exists():
+        if (previous != "recovery_required" and work.exists()
+                and not (previous == "succeeded" and (work / "executor").is_dir())):
             shutil.rmtree(work)
         return
     work.mkdir(parents=True, exist_ok=True)
@@ -1001,9 +1033,14 @@ def execute(request, *, accepted_deadline=None):
         except OP_ERRORS as error:
             reopen_pending(error)
             return
+        update_executor = result["phase"] == "succeeded" and (work / "executor").is_dir()
+        if update_executor:
+            save(STATE / EXECUTOR_UPDATE, operation)
+            result["executor_update"] = "pending"
         save(status.with_suffix(".result.json"), {**result, "admission": admission}, 0o644)
         progress(result["phase"])
-        shutil.rmtree(work)
+        if not update_executor:
+            shutil.rmtree(work)
 
     def cancel():
         counts = None
@@ -1229,6 +1266,83 @@ def enable(*, guided=False):
         raise
 
 
+def executor_update_receipt():
+    operation = root_json(STATE / EXECUTOR_UPDATE, 64)
+    if not isinstance(operation, str) or not OP_ID.fullmatch(operation):
+        raise ValueError("Invalid executor update operation ID")
+    status = STATE / "status" / f"{operation}.json"
+    result_file = status.with_suffix(".result.json")
+    result = root_json(result_file, 4096)
+    if root_json(status, 64) != "succeeded" or result["phase"] != "succeeded":
+        raise ValueError("Executor update requires a successful terminal operation")
+    return operation, result_file, result
+
+
+def executor_self_check():
+    if any((STATE / name).exists() for name in ("active.json", "active-v2.json")):
+        raise ValueError("Executor update cannot run during an active operation")
+    executor_update_receipt()
+    if not local_pins():
+        raise ValueError("Executor cannot read local release pins")
+    validate_keys(root_json(RELEASE_KEYS, MAX_KEYS_FILE))
+    print(PROTOCOL)
+
+
+def switch_executor(work, candidate):
+    protected_directory(EXECUTORS.parent)
+    EXECUTORS.mkdir(mode=0o700, exist_ok=True)
+    sync_directory(EXECUTORS.parent)
+    protected_directory(EXECUTORS)
+    protected_directory(EXECUTOR.parent)
+    if candidate.parent.exists():
+        protected_directory(candidate.parent)
+        shutil.rmtree(candidate.parent)
+    candidate.parent.mkdir(mode=0o700)
+    sync_directory(EXECUTORS)
+    for name in EXECUTOR_FILES:
+        source = work / "executor" / name
+        if not stat.S_ISREG(source.stat(follow_symlinks=False).st_mode):
+            raise ValueError("Expected a regular file in the staged executor")
+        install(candidate.parent / name, source, 0o750 if name == candidate.name else 0o644)
+    check_pilot_protocol(BIN / "pilot")
+    reported = run(candidate, "--self-check", capture_output=True, text=True, timeout=15).stdout.strip()
+    if reported != str(PROTOCOL):
+        raise ValueError("The replacement executor does not support the installed Pilot protocol")
+    atomic(EXECUTOR, lambda temp: temp.symlink_to(candidate), 0)
+
+
+def executor_selected(candidate):
+    return EXECUTOR.is_symlink() and EXECUTOR.readlink() == candidate
+
+
+def complete_executor_update():
+    pending = STATE / EXECUTOR_UPDATE
+    if not pending.exists():
+        return False
+    operation, result_file, result = executor_update_receipt()
+    work = STATE / "work" / operation
+    candidate = EXECUTORS / operation / "host-ops.py"
+    if result.get("executor_update") == "pending":
+        try:
+            if not executor_selected(candidate):
+                switch_executor(work, candidate)
+            result["executor_update"] = "succeeded"
+        except OP_ERRORS as error:
+            if executor_selected(candidate):
+                # The rename succeeded. Retry publication without reinstalling.
+                raise
+            print(f"Host operation {operation} executor update failed: {error}", file=sys.stderr)
+            result["executor_update"] = "failed"
+        save(result_file, result, 0o644)
+    if work.exists():
+        shutil.rmtree(work)
+        sync_directory(work.parent)
+    pending.unlink()
+    sync_directory(STATE)
+    # Never consume the next job from the old executable after a switch.
+    return True
+
+
 def poll_inbox():
     legacy = STATE / "active.json"
     active = STATE / "active-v2.json"
@@ -1240,6 +1354,8 @@ def poll_inbox():
         record = json.loads(active.read_text())
         request, accepted_deadline = record["request"], record["deadline_ms"]
     else:
+        if complete_executor_update():
+            return
         request = read_request()
     if request is None:
         return
@@ -1265,9 +1381,11 @@ def poll_inbox():
 
 if __name__ == "__main__":
     args = sys.argv[1:]
-    if os.geteuid() != 0 or args not in ([], ["--enable"], ["--enable", "--guided"]):
+    if os.geteuid() != 0 or args not in ([], ["--enable"], ["--enable", "--guided"], ["--self-check"]):
         sys.exit("Usage: sudo paperplanes-host-ops [--enable [--guided]]")
-    if args:
+    if args == ["--self-check"]:
+        executor_self_check()
+    elif args:
         guided = "--guided" in args
         if guided:
             data = sys.stdin.buffer.read(16385)

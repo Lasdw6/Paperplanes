@@ -133,9 +133,12 @@ executor can finish verification or roll back while the host remains alive.
 An EC2 termination ends work on that host. The executor preserves its
 recovery journal across a reboot of the same disk. Protocol 2 jobs are stored
 in `active-v2.json`. The legacy executable cannot load that record or
-accept a protocol 2 inbox request. Cutover and rollback replace only the
-selected component binaries and assets. They keep the protocol 2 executor
-installed so it can finish reopening admission. If an administrator replaces
+accept a protocol 2 inbox request. Cutover and rollback replace the selected runtime and Pilot files.
+A signed runtime release can supply a new executor. Its installation starts
+after a durable successful receipt and when the host has no active
+operation. The current executor checks the replacement before switching it.
+An executor update failure leaves the successful runtime result intact and
+keeps the previous executor. If an administrator replaces
 the executor manually, restore protocol 2 before resuming an active job.
 If cutover fails or is interrupted before verification, the executor restores
 the previous files and

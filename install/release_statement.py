@@ -17,6 +17,13 @@ MAX_SIGNATURE = 72
 MAX_KEYS = 8
 MAX_KEYS_FILE = 2048
 
+RUNTIME_FILES = ("guest-protocol", "upgrade-compat.json", "paperplanes", "vmlinux", "rootfs.ext4.zst")
+RUNTIME_ARCHIVE = "paperplanes-host-upgrade-linux-x86_64.tar.gz"
+ARCHIVE_FORMAT = b"1\n"
+EXECUTOR_BUNDLE = "host-ops.tar"
+EXECUTOR_FILES = ("host-ops.py", "release_statement.py", "upgrade_compat.py", "upgrade_node.py")
+MAX_EXECUTOR_BUNDLE = 256 * 1024
+
 
 class ReleaseError(ValueError):
     pass

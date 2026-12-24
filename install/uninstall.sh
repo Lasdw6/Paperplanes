@@ -114,7 +114,7 @@ if [[ -f "$nginx_config" ]]; then
 fi
 rm -rf --one-file-system -- "$data" "$config" "$bootstrap" /etc/pilot /var/lib/pilot /run/pilot \
     /etc/paperplanes-host-ops /var/lib/paperplanes-host-ops /etc/nginx/paperplanes-tls \
-    /usr/local/lib/paperplanes /run/paperplanes-host
+    /usr/local/lib/paperplanes /usr/local/lib/paperplanes-host-ops /run/paperplanes-host
 rm -f -- /usr/local/bin/{pilot,paperplanes,firecracker,jailer} \
     /usr/local/sbin/{paperplanes-enroll,paperplanes-bootstrap,paperplanes-spot,paperplanes-host-ops} \
     /usr/local/sbin/{upgrade_compat.py,upgrade_node.py,release_statement.py} \

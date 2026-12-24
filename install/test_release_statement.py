@@ -14,6 +14,7 @@ from unittest.mock import patch
 
 import release_statement as release
 from sign_host_release import sign
+from build_host_upgrade import build
 
 HERE = Path(__file__).parent
 VECTORS = json.loads((HERE / "host-release-statement-vectors.json").read_bytes())
@@ -98,6 +99,9 @@ print(base64.b64encode(signature).decode())
             work.mkdir()
             for unsafe_link in (False, True):
                 with tarfile.open(bundle, "w:gz") as package:
+                    header = tarfile.TarInfo("host-upgrade-format")
+                    header.size = len(ops.ARCHIVE_FORMAT)
+                    package.addfile(header, io.BytesIO(ops.ARCHIVE_FORMAT))
                     for name in (*ops.RUNTIME_FILES, "release-keys.json"):
                         contents = (json.dumps(VECTORS["public_keys"]).encode() if name == "release-keys.json"
                                     else b"fixture")
@@ -117,6 +121,44 @@ print(base64.b64encode(signature).decode())
                     else:
                         ops.unpack_runtime(work, "https://fixtures.test", digest)
                         self.assertEqual(json.loads((work / "release-keys.json").read_bytes()), VECTORS["public_keys"])
+
+    def test_release_build_is_deterministic_and_can_stage_the_executor(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            dist = root / "dist"
+            dist.mkdir()
+            for name in ops.RUNTIME_FILES:
+                (dist / name).write_bytes(name.encode())
+            build(dist, HERE)
+            archive = dist / ops.RUNTIME_ARCHIVE
+            first = archive.read_bytes()
+            for name in ops.RUNTIME_FILES:
+                os.utime(dist / name, (12345, 12345))
+                (dist / name).chmod(0o700)
+            build(dist, HERE)
+            self.assertEqual(archive.read_bytes(), first)
+            work = root / "work"
+            work.mkdir()
+            digest = hashlib.sha256(first).hexdigest()
+            with patch.object(ops, "fetch", side_effect=lambda _, target: shutil.copyfile(archive, target)):
+                ops.unpack_runtime(work, "https://fixture.test", digest)
+            for name in ops.EXECUTOR_FILES:
+                self.assertEqual((work / "executor" / name).read_bytes(), (HERE / name).read_bytes())
+
+    def test_archive_with_newer_format_is_refused_before_extracting_payload(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            bundle = root / "unsupported.tar.gz"
+            with tarfile.open(bundle, "w:gz") as archive:
+                for name, data in (("host-upgrade-format", b"2\n"), ("paperplanes", b"payload")):
+                    entry = tarfile.TarInfo(name)
+                    entry.size = len(data)
+                    archive.addfile(entry, io.BytesIO(data))
+            digest = hashlib.sha256(bundle.read_bytes()).hexdigest()
+            with patch.object(ops, "fetch", side_effect=lambda _, target: shutil.copyfile(bundle, target)):
+                with self.assertRaisesRegex(ValueError, "Unsupported runtime upgrade archive format"):
+                    ops.unpack_runtime(root, "https://fixture.test", digest)
+            self.assertFalse((root / "paperplanes").exists())
 
 
 @unittest.skipUnless(os.geteuid() == 0 and shutil.which("openssl"), "needs root and OpenSSL")
