@@ -1,5 +1,7 @@
 use super::*;
 use crate::runtime::{CreateOutcome, Runtime, RuntimeError};
+use crate::{HostedEnrollment, HostedProfile};
+use pp_api::hosted;
 use pp_api::{
     CreateSandbox, Health, HealthStatus, Node, NodeState as ApiNodeState, ReconciliationStatus,
     RecoveryErrorClass, Sandbox, SandboxState,
@@ -122,6 +124,10 @@ impl Vmm for TestVmm {
             thread::sleep(Duration::from_millis(350));
         }
         Ok(())
+    }
+
+    fn hosted_lease_status(&self, id: Uuid) -> Result<LeaseStatus, VmmError> {
+        self.driver.hosted_lease_status(id)
     }
 
     fn start_warm(
@@ -1657,4 +1663,83 @@ async fn reconciliation_preserves_owned_creates_and_keyed_replays() {
     .await
     .unwrap();
     server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_hosted_create_that_runs_out_of_time_reports_its_deadline() {
+    for (slow, expected) in [(true, "deadline_exceeded"), (false, "readiness_failed")] {
+        let artifacts = tempfile::tempdir().unwrap();
+        let mut fixture = TestVmm::new(artifacts.path().to_owned());
+        *fixture.delay_launch_once.get_mut() = slow;
+        let (address, server) = serve_fixture(fixture).await;
+        let mut profile = pp_profile::built_in_profiles().unwrap().remove(0);
+        profile.start = StartMode::Cold;
+        let outcome = spawn_blocking(move || {
+            let enrollment = HostedEnrollment {
+                account_id: "acct".into(),
+                host_id: "host".into(),
+                data_origin: "https://host.example".into(),
+                trust_root_id: "root".into(),
+                profiles: BTreeMap::from([(
+                    profile.id.clone(),
+                    HostedProfile {
+                        revision: "1".into(),
+                        lease: hosted::LeasePolicy {
+                            default_seconds: 60,
+                            maximum_seconds: 60,
+                        },
+                    },
+                )]),
+                retained_disk_limit_mib: NonZeroU32::MAX,
+                release_finished_disks: false,
+            };
+            let request = hosted::Create {
+                attempt: hosted::Attempt {
+                    account_id: "acct".into(),
+                    host_id: "host".into(),
+                    operation_id: "op".into(),
+                    attempt_key: "key".into(),
+                },
+                budget: hosted::Budget {
+                    deadline_ms: 1,
+                    remaining_ms: 1,
+                },
+                profile_id: profile.id.clone(),
+                profile_revision: "1".into(),
+                metadata: BTreeMap::new(),
+                timeout_seconds: None,
+                binding: None,
+            };
+            let store = Store::in_memory("hosted-deadline").unwrap();
+            assert!(
+                store
+                    .pin_hosted_enrollment("acct", "host", &enrollment.data_origin)
+                    .unwrap()
+            );
+            let runtime =
+                Runtime::new(store, &[profile], Some(client(address)), NonZeroU32::MIN).unwrap();
+            // The slow launch sleeps past this deadline. The other launch fails
+            // at once because the fixture cannot install a lease.
+            let budget = Duration::from_millis(if slow { 200 } else { 30_000 });
+            let outcome = runtime
+                .hosted_create(&enrollment, request, None, Instant::now() + budget)
+                .unwrap();
+            assert!(
+                runtime
+                    .store()
+                    .unwrap()
+                    .pending_sandboxes()
+                    .unwrap()
+                    .is_empty()
+            );
+            outcome
+        })
+        .await
+        .unwrap();
+        assert!(
+            matches!(&outcome, hosted::CreateOutcome::Failed { reason, released_at: Some(_), .. } if reason == expected),
+            "expected {expected}, got {outcome:?}"
+        );
+        server.abort();
+    }
 }
