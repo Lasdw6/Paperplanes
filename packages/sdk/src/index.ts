@@ -9,7 +9,7 @@ import { decodeError, diagnostic, PaperplanesError, safeErrorId, type ErrorDetai
 import {
   MAX_RUNTIME_EXEC_BUDGET_MS, RuntimeSandbox, readCredential, validIdentifier, validSandboxId, type DataCredential, type RuntimeBinding,
 } from './runtime.js';
-import { Transport, canonicalOrigin, retryAfterMs, type CertificateAuthority } from './transport.js';
+import { Transport, canonicalOrigin, refuseBunCa, retryAfterMs, type CertificateAuthority } from './transport.js';
 import type {
   CreateSandbox, CursorQuery, DataOperation, Page, Profile, RequestOptions,
   SandboxPatch, SandboxQuery, SandboxVersion,
@@ -116,6 +116,7 @@ export class PaperplanesClient {
     for (const [value, settings] of Object.entries(options.runtimeOrigins ?? {})) {
       const runtimeOrigin = canonicalOrigin(value, 'data');
       if (runtimeOrigin === origin) throw new TypeError('The runtime and control API require separate origins');
+      refuseBunCa(settings.ca);
       this.#allowedOrigins.set(runtimeOrigin, { ...settings });
     }
     this.#timeoutMs = options.timeoutMs ?? 300_000;

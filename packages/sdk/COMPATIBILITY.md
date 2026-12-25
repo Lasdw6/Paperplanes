@@ -8,7 +8,7 @@ The public package entry points, exported TypeScript types and methods, document
 
 The CLI reads older local configuration and writes the current schema on mutation. A CLI that encounters a newer schema fails without overwriting it. Saved runtime bindings are versioned independently from the configuration and kept with their endpoint and account. Retain local binding state if any of its sandboxes are still in use.
 
-The SDK runs on Node.js 22.19 or newer. On an older Node.js release, importing it fails with a message that names the required version. The hosted client also runs under Bun 1.3 or newer. CI checks its requests, redirects, and certificate checks with Bun 1.3.3. The `ppr` CLI is tested on Node.js only.
+The SDK runs on Node.js 22.19 or newer. On an older Node.js release, importing it fails with a message that names the required version. The hosted client also runs under Bun 1.3 or newer, except with a custom `ca`, which fails with an error. CI checks its requests, redirects, and certificate checks with Bun 1.3.3. The `ppr` CLI is tested on Node.js only.
 
 ## Service versions
 

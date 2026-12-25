@@ -36,14 +36,22 @@ function replayableBody(body: RequestInit['body']): Buffer | Blob | undefined {
   if (body instanceof ArrayBuffer) return Buffer.from(new Uint8Array(body));
 }
 
+/** Bun adds a custom CA to the public ones instead of trusting only it. */
+export function refuseBunCa(ca?: CertificateAuthority): void {
+  if (process.versions.bun && ca !== undefined) {
+    throw new TypeError('A custom CA is not supported under Bun because Bun would also trust public CAs. Use Node.js 22.19 or newer');
+  }
+}
+
 export class Transport {
   readonly #pool?: Pool;
-  readonly #bunTls?: { ca?: CertificateAuthority; rejectUnauthorized: true };
+  readonly #active = new Set<Promise<Response>>();
+  #closed = false;
 
   constructor(readonly origin: string, readonly plane: Plane, ca?: CertificateAuthority, headersTimeout?: number) {
     // Bun replaces undici with a version whose Pool cannot send requests. Use Bun's own fetch there.
     if (process.versions.bun) {
-      this.#bunTls = { ...(ca === undefined ? {} : { ca }), rejectUnauthorized: true };
+      refuseBunCa(ca);
       return;
     }
     this.#pool = new Pool(origin, {
@@ -89,8 +97,13 @@ export class Transport {
     // Bun reuses pooled connections across different TLS settings, so a request could skip certificate checks.
     // A new connection per request keeps them. Bun's five-minute idle limit is shorter than the longest guest
     // command, so it is off. Callers bound requests with signals.
-    const options = { ...init, redirect: 'manual', tls: this.#bunTls, keepalive: false, timeout: false };
-    return globalThis.fetch(url, options as unknown as globalThis.RequestInit) as unknown as Promise<Response>;
+    if (this.#closed) return Promise.reject(new Error('The client is closed'));
+    const options = { ...init, redirect: 'manual', tls: { rejectUnauthorized: true }, keepalive: false, timeout: false };
+    const request = globalThis.fetch(url, options as unknown as globalThis.RequestInit) as unknown as Promise<Response>;
+    this.#active.add(request);
+    const done = () => { this.#active.delete(request); };
+    request.then(done, done);
+    return request;
   }
 
   invalid(message: string, status?: number): PaperplanesError {
@@ -125,7 +138,9 @@ export class Transport {
     });
   }
 
-  close(): Promise<void> {
-    return this.#pool?.close() ?? Promise.resolve();
+  async close(): Promise<void> {
+    if (this.#pool) return this.#pool.close();
+    this.#closed = true;
+    await Promise.allSettled(this.#active);
   }
 }
