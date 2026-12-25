@@ -26,6 +26,22 @@ class InstallTest(unittest.TestCase):
                                          "enrollment-fixture", str(script), fresh], env=env)
                 self.assertEqual(result.returncode, 0 if enabled else 1)
 
+    def test_wrong_release_checksum_is_reported(self):
+        source = (self.root / "install/install.sh").read_text(encoding="utf-8")
+        checks = source[source.index("checksum_failed() {"):source.index("    if grep -q '  guest-protocol$'")] + "fi\n"
+        with tempfile.TemporaryDirectory() as build:
+            script = """
+build="$1"; release=v1; live_upgrade=1; release_artifacts_dir=; manifest=unused
+release_checksums_sha256="$(printf '%064d' 0)"
+jq() { echo unused; }
+as_builder() { if [[ "$1" == curl ]]; then echo sums >"$build/SHA256SUMS"; else (cd "$build" && "$@"); fi; }
+""" + checks + "echo installed\n"
+            result = subprocess.run(["bash", "-euo", "pipefail", "-c", script, "bash", build],
+                                    capture_output=True, text=True)
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.stdout, "")
+        self.assertIn("SHA256SUMS for v1 does not match --release-checksums-sha256", result.stderr)
+
     def test_persistent_writes_use_durable_helpers(self):
         # The remaining direct writes are staging files, advisory locks or
         # publications with their own directory sync (links and backup retirement).
