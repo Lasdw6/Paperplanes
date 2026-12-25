@@ -1,3 +1,4 @@
+import './node-version.js';
 import { Pool, fetch, type Dispatcher, type RequestInit, type Response } from 'undici';
 import type { ConnectionOptions } from 'node:tls';
 import { decodeError, diagnostic, PaperplanesError, type Plane, type Redactions } from './errors.js';
@@ -35,10 +36,24 @@ function replayableBody(body: RequestInit['body']): Buffer | Blob | undefined {
   if (body instanceof ArrayBuffer) return Buffer.from(new Uint8Array(body));
 }
 
+/** Bun adds a custom CA to the public ones instead of trusting only it. */
+export function refuseBunCa(ca?: CertificateAuthority): void {
+  if (process.versions.bun && ca !== undefined) {
+    throw new TypeError('A custom CA is not supported under Bun because Bun would also trust public CAs. Use Node.js 22.19 or newer');
+  }
+}
+
 export class Transport {
-  readonly #pool: Pool;
+  readonly #pool?: Pool;
+  readonly #active = new Set<Promise<void>>();
+  #closed = false;
 
   constructor(readonly origin: string, readonly plane: Plane, ca?: CertificateAuthority, headersTimeout?: number) {
+    // Bun replaces undici with a version whose Pool cannot send requests. Use Bun's own fetch there.
+    if (process.versions.bun) {
+      refuseBunCa(ca);
+      return;
+    }
     this.#pool = new Pool(origin, {
       connections: 32,
       pipelining: 1,
@@ -53,15 +68,8 @@ export class Transport {
       throw new TypeError('Request URL is outside the configured origin');
     }
     try {
-      const body = replayableBody(init.body);
-      // Send replayable bodies through Undici's stream-aware retry path.
-      // Undici 8.14.1 bounds retries for queued requests when GOAWAY repeats.
-      const dispatcher = body === undefined ? this.#pool : this.#pool.compose(
-        // The dispatcher accepts Blob at runtime. Its options type omits Blob.
-        dispatch => (request, handler) => dispatch({ ...request, body } as Dispatcher.DispatchOptions, handler),
-      );
       // Manual mode lets callers distinguish redirects from ambiguous transport failures.
-      const response = await fetch(url, { ...init, dispatcher, redirect: 'manual' });
+      const response = await (this.#pool ? this.#fetch(this.#pool, url, init) : this.#bunFetch(url, init));
       if (response.status >= 300 && response.status < 400) {
         await response.body?.cancel();
         throw this.invalid('Unexpected redirect', response.status);
@@ -71,6 +79,59 @@ export class Transport {
       if (!init.signal?.aborted && cause instanceof PaperplanesError) throw cause;
       const transport = init.signal?.aborted ? diagnostic(init.signal.reason) : diagnostic(cause);
       throw new PaperplanesError('transport_error', 'Paperplanes request failed', { plane: this.plane, transport });
+    }
+  }
+
+  #fetch(pool: Pool, url: URL, init: RequestInit): Promise<Response> {
+    const body = replayableBody(init.body);
+    // Send replayable bodies through Undici's stream-aware retry path.
+    // Undici 8.14.1 bounds retries for queued requests when GOAWAY repeats.
+    const dispatcher = body === undefined ? pool : pool.compose(
+      // The dispatcher accepts Blob at runtime. Its options type omits Blob.
+      dispatch => (request, handler) => dispatch({ ...request, body } as Dispatcher.DispatchOptions, handler),
+    );
+    return fetch(url, { ...init, dispatcher, redirect: 'manual' });
+  }
+
+  async #bunFetch(url: URL, init: RequestInit): Promise<Response> {
+    // Bun reuses pooled connections across different TLS settings, so a request could skip certificate checks.
+    // A new connection per request keeps them. Bun's five-minute idle limit is shorter than the longest guest
+    // command, so it is off. Callers bound requests with signals.
+    if (this.#closed) throw new Error('The client is closed');
+    const cancelled = new AbortController();
+    const signal = init.signal ? AbortSignal.any([init.signal, cancelled.signal]) : cancelled.signal;
+    const options = { ...init, signal, redirect: 'manual', tls: { rejectUnauthorized: true }, keepalive: false, timeout: false };
+    // Like Undici's Pool, close() waits until each response body is read, cancelled, or aborted.
+    let settle!: () => void;
+    const active = new Promise<void>(resolve => { settle = resolve; });
+    const done = () => { this.#active.delete(active); settle(); };
+    this.#active.add(active);
+    try {
+      const response = await globalThis.fetch(url, options as unknown as globalThis.RequestInit);
+      if (!response.body) { done(); return response as unknown as Response; }
+      const reader = response.body.getReader();
+      if (init.signal?.aborted) done();
+      else init.signal?.addEventListener('abort', done, { once: true });
+      const finish = () => { init.signal?.removeEventListener('abort', done); done(); };
+      const body = new ReadableStream<Uint8Array>({
+        async pull(controller) {
+          try {
+            const chunk = await reader.read();
+            if (!chunk.done) return controller.enqueue(chunk.value);
+            controller.close();
+          } catch (error) { controller.error(error); }
+          finish();
+        },
+        async cancel(reason) {
+          // Bun leaves the connection open after a cancel, which can keep the process running.
+          try { await reader.cancel(reason); } finally { cancelled.abort(); finish(); }
+        },
+      });
+      const { status, statusText, headers } = response;
+      return new globalThis.Response(body, { status, statusText, headers }) as unknown as Response;
+    } catch (error) {
+      done();
+      throw error;
     }
   }
 
@@ -106,7 +167,9 @@ export class Transport {
     });
   }
 
-  close(): Promise<void> {
-    return this.#pool.close();
+  async close(): Promise<void> {
+    if (this.#pool) return this.#pool.close();
+    this.#closed = true;
+    await Promise.all(this.#active);
   }
 }
