@@ -237,6 +237,14 @@ def costs(plan):
         else:
             add(address, kind, actions, None, None)
 
+    sources = PRICES["sources"]
+    if "as_of" in rates:
+        region = deployment["region"]
+        prefix = "https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/"
+        service = lambda name: f"{prefix}{name}/current/{region}/index.csv"
+        sources = {**sources, **{kind: service("AmazonEC2") for kind in rates["instances"]},
+                   "gp3_gib_month": service("AmazonEC2"), "nat_hour": service("AmazonEC2"),
+                   "ipv4_hour": service("AmazonVPC"), "alb_hour": service("AWSELB")}
     return {
         "schema_version": 1,
         "deployment": deployment["name"],
@@ -247,8 +255,8 @@ def costs(plan):
         "endpoint": deployment["endpoint"]["mode"],
         "data_origin": f"https://{deployment['endpoint']['hostname']}",
         "currency": PRICES["currency"],
-        "rates_as_of": PRICES["as_of"],
-        "price_sources": PRICES["sources"],
+        "rates_as_of": rates.get("as_of", PRICES["as_of"]),
+        "price_sources": sources,
         "hours_per_month": hours,
         "monthly_known_subtotal_usd": {mode: usd(price) for mode, price in total.items()},
         "monthly_base_estimate_usd": {

@@ -21,6 +21,34 @@ from provisioning_policy import policies
 from required_actions import local_decision
 
 
+def check_regional_prices():
+    deployment = json.loads((MODULE / "deployment-v1.example.json").read_text())["deployment"]
+    bills = {
+        "us-east-2": (346.52, 620.16),
+        "us-east-1": (346.52, 620.16),
+        "us-west-2": (346.52, 620.16),
+        "eu-west-1": (371.87, 665.47),
+    }
+    resource = lambda kind, after: {"mode": "managed", "type": kind, "address": kind,
+                                    "change": {"actions": ["create"], "after": after}}
+    for region, amounts in bills.items():
+        for instance, expected in zip(("c8i.2xlarge", "c8i.4xlarge"), amounts):
+            plan = {"variables": {"deployment": {"value": {**deployment, "region": region,
+                                                            "instance_type": instance}}}, "resource_changes": [
+                resource("aws_instance", {"instance_type": instance, "root_block_device": [{"volume_size": 24}],
+                                          "ebs_block_device": [{"volume_size": 128}]}),
+                resource("aws_lb", {}), resource("aws_nat_gateway", {}), resource("aws_eip", {}),
+                resource("aws_route53_zone", {}),
+            ]}
+            summary = commands.costs(plan)
+            assert summary["monthly_base_estimate_usd"]["on_demand"] == expected, (region, instance, summary)
+            if region != "us-east-2":
+                assert summary["monthly_base_estimate_usd"]["spot"] is None
+                assert f"/{region}/" in summary["price_sources"][instance]
+    plan["variables"]["deployment"]["value"]["region"] = "ap-south-1"
+    assert commands.costs(plan)["monthly_base_estimate_usd"]["on_demand"] is None
+
+
 def check_contract(files):
     example = json.loads((MODULE / "deployment-v1.example.json").read_text())
     manifest = files / "guided.json"
@@ -476,6 +504,7 @@ if __name__ == "__main__":
                                   "elasticloadbalancing:AddTags"):
                     assert tags["aws:ResourceTag/PaperplanesDeployment"] == public["name"]
     check_private_zone()
+    check_regional_prices()
     check_public_certificate()
     with tempfile.TemporaryDirectory() as temp:
         check_receipt(case, Path(temp))
