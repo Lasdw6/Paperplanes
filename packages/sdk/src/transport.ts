@@ -45,7 +45,7 @@ export function refuseBunCa(ca?: CertificateAuthority): void {
 
 export class Transport {
   readonly #pool?: Pool;
-  readonly #active = new Set<Promise<Response>>();
+  readonly #active = new Set<Promise<void>>();
   #closed = false;
 
   constructor(readonly origin: string, readonly plane: Plane, ca?: CertificateAuthority, headersTimeout?: number) {
@@ -93,17 +93,46 @@ export class Transport {
     return fetch(url, { ...init, dispatcher, redirect: 'manual' });
   }
 
-  #bunFetch(url: URL, init: RequestInit): Promise<Response> {
+  async #bunFetch(url: URL, init: RequestInit): Promise<Response> {
     // Bun reuses pooled connections across different TLS settings, so a request could skip certificate checks.
     // A new connection per request keeps them. Bun's five-minute idle limit is shorter than the longest guest
     // command, so it is off. Callers bound requests with signals.
-    if (this.#closed) return Promise.reject(new Error('The client is closed'));
-    const options = { ...init, redirect: 'manual', tls: { rejectUnauthorized: true }, keepalive: false, timeout: false };
-    const request = globalThis.fetch(url, options as unknown as globalThis.RequestInit) as unknown as Promise<Response>;
-    this.#active.add(request);
-    const done = () => { this.#active.delete(request); };
-    request.then(done, done);
-    return request;
+    if (this.#closed) throw new Error('The client is closed');
+    const cancelled = new AbortController();
+    const signal = init.signal ? AbortSignal.any([init.signal, cancelled.signal]) : cancelled.signal;
+    const options = { ...init, signal, redirect: 'manual', tls: { rejectUnauthorized: true }, keepalive: false, timeout: false };
+    // Like Undici's Pool, close() waits until each response body is read, cancelled, or aborted.
+    let settle!: () => void;
+    const active = new Promise<void>(resolve => { settle = resolve; });
+    const done = () => { this.#active.delete(active); settle(); };
+    this.#active.add(active);
+    try {
+      const response = await globalThis.fetch(url, options as unknown as globalThis.RequestInit);
+      if (!response.body) { done(); return response as unknown as Response; }
+      const reader = response.body.getReader();
+      if (init.signal?.aborted) done();
+      else init.signal?.addEventListener('abort', done, { once: true });
+      const finish = () => { init.signal?.removeEventListener('abort', done); done(); };
+      const body = new ReadableStream<Uint8Array>({
+        async pull(controller) {
+          try {
+            const chunk = await reader.read();
+            if (!chunk.done) return controller.enqueue(chunk.value);
+            controller.close();
+          } catch (error) { controller.error(error); }
+          finish();
+        },
+        async cancel(reason) {
+          // Bun leaves the connection open after a cancel, which can keep the process running.
+          try { await reader.cancel(reason); } finally { cancelled.abort(); finish(); }
+        },
+      });
+      const { status, statusText, headers } = response;
+      return new globalThis.Response(body, { status, statusText, headers }) as unknown as Response;
+    } catch (error) {
+      done();
+      throw error;
+    }
   }
 
   invalid(message: string, status?: number): PaperplanesError {
@@ -141,6 +170,6 @@ export class Transport {
   async close(): Promise<void> {
     if (this.#pool) return this.#pool.close();
     this.#closed = true;
-    await Promise.allSettled(this.#active);
+    await Promise.all(this.#active);
   }
 }

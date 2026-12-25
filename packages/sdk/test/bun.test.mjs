@@ -21,7 +21,12 @@ test('the hosted client sends requests and verifies TLS under Bun', { skip: miss
   let reads = 0;
   const server = await listen(t, async (request, response) => {
     if (request.url === '/warm') return response.end('ok');
-    if (request.url === '/slow') return setTimeout(() => response.end('ok'), 300);
+    if (request.url === '/slow') return setTimeout(() => response.end('{"ok":true}'), 900);
+    if (request.url === '/endless') return response.write('{');
+    if (request.url.endsWith('/00000000-0000-4000-8000-000000000001')) {
+      response.writeHead(200, { 'Content-Type': 'application/json' }).write('{');
+      return setTimeout(() => response.end('}'), 600);
+    }
     if (request.url.endsWith('/00000000-0000-4000-8000-000000000000')) return response.writeHead(307, { Location: '/v1/elsewhere' }).end();
     assert.equal(request.url, `/v1/sandboxes/${sandbox.id}`);
     assert.equal(request.headers.authorization, `Bearer ${accountKey('bun')}`);
@@ -52,6 +57,7 @@ test('the hosted client sends requests and verifies TLS under Bun', { skip: miss
     refused: { code: 'transport_error', transport: 'connection' },
     customCa: ['TypeError', 'TypeError'],
     closed: { answered: true, next: 'transport_error' },
+    bodyReadBeforeClose: true,
   });
   assert.deepEqual(await run(false), { untrusted: { code: 'transport_error', transport: 'tls' } });
   assert.equal(reads, 1, 'The untrusted client must not reach the server');
