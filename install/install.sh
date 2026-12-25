@@ -305,12 +305,17 @@ as_builder() (
     cd "$build"
     runuser -u paperplanes-build -- env -i HOME="$build" PATH=/usr/bin:/bin "$@"
 )
+checksum_failed() {
+    echo "Checksum mismatch: $1." >&2
+    exit 1
+}
 fetch() {
     local part="$1" path="$2" url sum
     url="$(jq -er ".$part.url" "$manifest")"
     sum="$(jq -er ".$part.sha256" "$manifest")"
     as_builder curl -fsSL --retry 3 --proto '=https' "$url" -o "$path"
-    printf '%s  %s\n' "$sum" "$path" | sha256sum --check --status
+    printf '%s  %s\n' "$sum" "$path" | sha256sum --check --status ||
+        checksum_failed "$part does not match images/manifest.json"
 }
 version="$(jq -er .firecracker.version "$manifest")"
 if (( ! live_upgrade )); then
@@ -331,7 +336,8 @@ if [[ -n "$release" ]]; then
     }
     release_file SHA256SUMS
     if [[ -n "$release_checksums_sha256" ]]; then
-        printf '%s  %s\n' "$release_checksums_sha256" SHA256SUMS | as_builder sha256sum --check --strict --status -
+        printf '%s  %s\n' "$release_checksums_sha256" SHA256SUMS | as_builder sha256sum --check --strict --status - ||
+            checksum_failed "SHA256SUMS for $release does not match --release-checksums-sha256"
     fi
     if grep -q '  guest-protocol$' "$build/SHA256SUMS"; then files+=(guest-protocol); fi
     if grep -q '  upgrade-compat.json$' "$build/SHA256SUMS"; then files+=(upgrade-compat.json); fi
@@ -340,7 +346,8 @@ if [[ -n "$release" ]]; then
     done
     for file in "${files[@]}"; do
         awk -v file="$file" '$2 == file {print; n++} END {if (n != 1) exit 1}' "$build/SHA256SUMS" |
-            as_builder sha256sum --check --strict --status -
+            as_builder sha256sum --check --strict --status - ||
+            checksum_failed "$file does not match SHA256SUMS for $release"
     done
     if [[ -z "$rootfs" ]]; then
         as_builder zstd --decompress --no-progress -o "$build/rootfs.ext4" "$build/rootfs.ext4.zst"
@@ -399,7 +406,8 @@ if (( live_upgrade )); then
     install -m 0600 "$build/vmlinux" "$build/guest-protocol" "$build/upgrade-compat.json" "$candidate/"
     for file in paperplanes pp-guest vmlinux guest-protocol upgrade-compat.json; do
         awk -v file="$file" '$2 == file {print; n++} END {if (n != 1) exit 1}' "$build/SHA256SUMS" |
-            (cd "$candidate" && sha256sum --check --strict --status -)
+            (cd "$candidate" && sha256sum --check --strict --status -) ||
+            checksum_failed "$file does not match SHA256SUMS for $release"
     done
     bin="$candidate"
     verify_live_compat
