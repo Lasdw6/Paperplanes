@@ -451,7 +451,7 @@ def stage(work, releases, signed=()):
         require_space((base_images, int(size[1])))
         with tempfile.TemporaryDirectory(dir=base_images) as build:
             rootfs = Path(build) / "rootfs.ext4"
-            run("zstd", "-qd", work / "rootfs.ext4.zst", "-o", rootfs, timeout=300)
+            run("zstd", "-qd", "--sparse", work / "rootfs.ext4.zst", "-o", rootfs, timeout=300)
             rootfs.chmod(0o444)
             with rootfs.open("rb") as source:
                 digest = hashlib.file_digest(source, "sha256").hexdigest()

@@ -95,6 +95,8 @@ pub(super) struct VerifiedBases(Mutex<HashMap<String, PinnedBase>>);
 struct PinnedBase {
     file: File,
     stamp: BaseStamp,
+    // The digest so far. A create that runs out of time leaves it for the next one.
+    unverified: Option<Sha256>,
 }
 
 #[derive(PartialEq)]
@@ -117,30 +119,32 @@ impl From<fs::Metadata> for BaseStamp {
 }
 
 impl PinnedBase {
-    fn verify(
-        file: File,
-        stamp: BaseStamp,
-        digest: &str,
-        check: CreateCheck<'_>,
-    ) -> io::Result<Self> {
-        let mut stream = &file;
-        let mut hash = Sha256::new();
+    /// Hashes more of the file. Returns false when `check` ends first.
+    fn hash(&mut self, check: CreateCheck<'_>) -> io::Result<bool> {
+        let Some(hash) = &mut self.unverified else {
+            return Ok(true);
+        };
         let mut buffer = [0; 128 * 1024];
-        loop {
-            check.check().map_err(io::Error::other)?;
-            let read = stream.read(&mut buffer)?;
+        while check.check().is_ok() {
+            let read = self.file.read(&mut buffer)?;
             if read == 0 {
-                break;
+                return Ok(true);
             }
             hash.update(&buffer[..read]);
         }
-        if format!("{:x}", hash.finalize()) != digest || BaseStamp::from(file.metadata()?) != stamp
+        Ok(false)
+    }
+
+    fn finish(&mut self, digest: &str) -> io::Result<()> {
+        if let Some(hash) = self.unverified.take()
+            && (format!("{:x}", hash.finalize()) != digest
+                || BaseStamp::from(self.file.metadata()?) != self.stamp)
         {
             return Err(io::Error::other(
                 "shared base image failed its SHA-256 verification",
             ));
         }
-        Ok(Self { file, stamp })
+        Ok(())
     }
 }
 
@@ -165,21 +169,40 @@ impl VerifiedBases {
             "verified_rootfs_lock_wait",
             started.elapsed(),
         );
-        if let Some(base) = bases.get(digest) {
-            if base.stamp != stamp {
+        if let Some(base) = bases.get(digest)
+            && base.stamp != stamp
+        {
+            if base.unverified.is_none() {
                 return Err(io::Error::other(
                     "shared base image differs from the verified inode",
                 ));
             }
+            bases.remove(digest);
+        }
+        let bytes = stamp.size;
+        let base = bases.entry(digest.to_owned()).or_insert(PinnedBase {
+            file,
+            stamp,
+            unverified: Some(Sha256::new()),
+        });
+        if base.unverified.is_none() {
             return base.file.try_clone();
         }
         let started = Instant::now();
-        let bytes = stamp.size;
-        let base = PinnedBase::verify(file, stamp, digest, check)?;
-        tracing::info!(target: "pp_startup", %digest, bytes, elapsed_ms = started.elapsed().as_millis() as u64, "base image verified");
-        let file = base.file.try_clone()?;
-        bases.insert(digest.to_owned(), base);
-        Ok(file)
+        let result = match base.hash(check) {
+            Ok(false) => {
+                check.check().map_err(io::Error::other)?;
+                return Err(io::Error::other("base image verification was interrupted"));
+            }
+            Ok(true) => base.finish(digest).and_then(|()| base.file.try_clone()),
+            Err(error) => Err(error),
+        };
+        if result.is_err() {
+            bases.remove(digest);
+        } else {
+            tracing::info!(target: "pp_startup", %digest, bytes, elapsed_ms = started.elapsed().as_millis() as u64, "base image verified");
+        }
+        result
     }
 }
 
@@ -419,6 +442,55 @@ mod tests {
             fs::metadata(snapshot_base).unwrap().ino(),
             pin.metadata().unwrap().ino()
         );
+    }
+
+    #[test]
+    fn interrupted_base_verification_resumes_and_still_rejects_bad_bytes() {
+        let directory = tempfile::tempdir().unwrap();
+        let bytes = vec![7; 300 * 1024];
+        let digest = format!("{:x}", Sha256::digest(&bytes));
+        let base = directory.path().join(base_name(&digest).unwrap());
+        let start = |contents: &[u8]| {
+            fs::write(&base, contents).unwrap();
+            let file = File::open(&base).unwrap();
+            let mut partial = PinnedBase {
+                stamp: BaseStamp::from(file.metadata().unwrap()),
+                file,
+                unverified: Some(Sha256::new()),
+            };
+            // Stand in for a create that expired after the first buffer.
+            let mut buffer = vec![0; 128 * 1024];
+            partial.file.read_exact(&mut buffer).unwrap();
+            partial.unverified.as_mut().unwrap().update(&buffer);
+            VerifiedBases(Mutex::new(HashMap::from([(digest.clone(), partial)])))
+        };
+        let open = |bases: &VerifiedBases, check: CreateCheck<'_>| {
+            bases.verify_open(File::open(&base).unwrap(), &digest, check)
+        };
+        let position = |bases: &VerifiedBases| {
+            use std::io::Seek;
+            (&bases.0.lock().unwrap()[&digest].file)
+                .stream_position()
+                .unwrap()
+        };
+
+        let bases = start(&bytes);
+        let cancelled = std::sync::atomic::AtomicBool::new(true);
+        assert!(open(&bases, CreateCheck::cancellable(&cancelled)).is_err());
+        assert_eq!(position(&bases), 128 * 1024);
+        assert!(open(&bases, CreateCheck::default()).is_ok());
+        assert_eq!(position(&bases), bytes.len() as u64);
+
+        let mut damaged = bytes.clone();
+        *damaged.last_mut().unwrap() = 8;
+        let error = open(&start(&damaged), CreateCheck::default()).unwrap_err();
+        assert!(error.to_string().contains("SHA-256"));
+
+        // A file that changed since the interrupted check is hashed from the start.
+        let bases = start(&damaged);
+        fs::remove_file(&base).unwrap();
+        fs::write(&base, &bytes).unwrap();
+        assert!(open(&bases, CreateCheck::default()).is_ok());
     }
 
     #[test]
