@@ -3,10 +3,11 @@
 The hosted API manages sandboxes on your enrolled hosts. Guest commands and
 files go directly to your runtime over HTTPS.
 
-Install on Node.js 22.19 or newer.
+Install on Node.js 22.19 or newer, or on Bun 1.3 or newer. Under Bun the SDK opens a new
+connection for each request, because Bun can reuse a connection whose certificate was not checked.
 
 ```sh
-npm install @paperplanes/sdk@0.3.0
+npm install @paperplanes/sdk@0.3.1
 ```
 
 ## Quickstart
@@ -42,7 +43,7 @@ from a different process.
 
 ## Command line
 
-Install globally with `npm install -g @paperplanes/sdk@0.3.0`, or run `npm exec -- ppr`
+Install globally with `npm install -g @paperplanes/sdk@0.3.1`, or run `npm exec -- ppr`
 from a project with the SDK installed.
 
 ```sh
@@ -226,7 +227,7 @@ transfers support up to 1 MiB at absolute guest paths.
 Install the adapter's peers on Linux or macOS.
 
 ```sh
-npm install @paperplanes/sdk@0.3.0 @computesdk/provider@2.1.34 computesdk@4.1.28
+npm install @paperplanes/sdk@0.3.1 @computesdk/provider@2.1.34 computesdk@4.1.28
 ```
 
 Keep your ComputeSDK instance calls and change the configured provider,

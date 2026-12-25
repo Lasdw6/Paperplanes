@@ -1,6 +1,6 @@
 {
   "name": "@paperplanes/sdk",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Node.js SDK for the Paperplanes hosted sandbox API",
   "license": "Apache-2.0",
   "homepage": "https://github.com/Lasdw6/Paperplanes/tree/main/packages/sdk#readme",
@@ -23,7 +23,7 @@
     "build": "tsc && node scripts/embed-version.mjs",
     "check": "tsc --noEmit",
     "prepack": "npm run build && node -e \"require('node:fs').copyFileSync('../../LICENSE', 'LICENSE')\"",
-    "test": "npm run build && node --test test/sdk.test.mjs test/migration.test.mjs test/cli.test.mjs test/public-api.test.mjs",
+    "test": "npm run build && node --test test/sdk.test.mjs test/migration.test.mjs test/cli.test.mjs test/public-api.test.mjs test/bun.test.mjs",
     "test:integration": "node --test test/runtime.test.mjs test/cli.test.mjs"
   },
   "dependencies": { "undici": "8.14.1" },
