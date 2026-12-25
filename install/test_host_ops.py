@@ -3,6 +3,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import shutil
 import signal
 import subprocess
 import tempfile
@@ -51,6 +52,18 @@ class HostOperationsTest(unittest.TestCase):
                        "bash", source, link]
             self.assertEqual(subprocess.run([*command, sandbox_dir]).returncode, 0)
             self.assertNotEqual(subprocess.run([*command, sandbox_dir.parent]).returncode, 0)
+
+    @unittest.skipUnless(shutil.which("zstd"), "needs zstd")
+    def test_unpacked_image_leaves_out_the_zeros(self):
+        with tempfile.TemporaryDirectory() as folder:
+            source, archive, image = (Path(folder) / name for name in ("source", "archive", "image"))
+            with source.open("wb") as output:
+                output.write(b"data" * 1024)
+                output.truncate(64 * 1024 * 1024)
+            subprocess.run(["zstd", "-q", source, "-o", archive], check=True)
+            ops.unpack_image(archive, image)
+            self.assertEqual(image.read_bytes(), source.read_bytes())
+            self.assertLess(image.stat().st_blocks * 512, 8 * 1024 * 1024)
 
     def test_pinned_release_and_download_are_checked_independently(self):
         with tempfile.TemporaryDirectory() as folder:
