@@ -20,6 +20,7 @@ variable "deployment" {
     host_count                       = optional(number, 1)
     management_egress                = optional(string, "outbound-https")
     guest_egress                     = optional(string, "runtime-profile")
+    managed_guest_egress             = optional(bool, false)
     profile_revision                 = optional(string)
     build_digest                     = optional(string)
     purchase                         = optional(string, "on-demand")
@@ -85,7 +86,7 @@ variable "deployment" {
     condition = (
       var.deployment.host_count == 1 &&
       var.deployment.management_egress == "outbound-https" &&
-      var.deployment.guest_egress == "runtime-profile" && (
+      contains(["runtime-profile", "internet"], var.deployment.guest_egress) && (
         var.deployment.contract_version == null || (
           var.deployment.contract_version == 1 &&
           can(regex("^[a-zA-Z0-9._-]{1,64}$", var.deployment.owner)) &&
@@ -101,6 +102,14 @@ variable "deployment" {
       )
     )
     error_message = "Contract v1 requires a state backend, owner and immutable profile/build digests. Use one host, outbound HTTPS management and runtime profile guest egress."
+  }
+
+  validation {
+    condition = (var.deployment.guest_egress != "internet" && !var.deployment.managed_guest_egress) || (
+      var.deployment.existing_network == null &&
+      can(regex("^(10[.][0-9.]+/(8|9|[12][0-9]|3[0-2])|172[.](1[6-9]|2[0-9]|3[01])[.][0-9.]+/(1[2-9]|2[0-9]|3[0-2])|192[.]168[.][0-9.]+/(1[6-9]|2[0-9]|3[0-2]))$", var.deployment.vpc_cidr))
+    )
+    error_message = "Sandbox internet requires a new VPC with a private RFC 1918 IPv4 range."
   }
 
   validation {

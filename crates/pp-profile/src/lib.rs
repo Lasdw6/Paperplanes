@@ -198,6 +198,7 @@ pub struct Egress {
 #[serde(rename_all = "snake_case")]
 pub enum EgressMode {
     DenyByDefault,
+    Internet,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
@@ -280,6 +281,11 @@ impl Profile {
                     "HTTP readiness requires an origin-relative path",
                 ));
             }
+        }
+        if self.egress.mode == EgressMode::Internet && !self.egress.allowlist.is_empty() {
+            return Err(ValidationError(
+                "internet egress requires an empty allowlist",
+            ));
         }
         if self
             .egress

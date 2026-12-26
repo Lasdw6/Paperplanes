@@ -227,6 +227,30 @@ resource "aws_lb_listener" "https" {
   tags = local.tags
 }
 
+# The public load balancer answers connections from this server's NAT IP
+# with HTTP 403 instead of forwarding them to the runtime.
+resource "aws_lb_listener_rule" "block_sandbox_egress" {
+  count        = local.public && local.internet_transport ? 1 : 0
+  listener_arn = aws_lb_listener.https[0].arn
+  priority     = 5
+
+  action {
+    type = "fixed-response"
+    fixed_response {
+      content_type = "text/plain"
+      status_code  = "403"
+    }
+  }
+
+  condition {
+    source_ip {
+      values = ["${aws_eip.nat[0].public_ip}/32"]
+    }
+  }
+
+  tags = local.tags
+}
+
 resource "aws_lb_listener_rule" "data" {
   count        = local.public ? 1 : 0
   listener_arn = aws_lb_listener.https[0].arn

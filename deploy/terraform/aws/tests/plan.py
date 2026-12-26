@@ -144,8 +144,10 @@ def check_pilot_plan(root, manifest, case):
         expected = (.08 * disk["volume_size"] + .005 * (disk["iops"] - 3000) + .04 * (disk["throughput"] - 125))
         assert sandbox["monthly_usd"]["on_demand"] == round(expected, 2)
     template = resources["aws_launch_template"]
-    assert template["tag_specifications"][0]["resource_type"] == "network-interface"
-    assert template["tag_specifications"][0]["tags"]["ppr.owner"] == deployment["owner"]
+    spot = deployment["purchase"] == "spot"
+    expected_tags = ["spot-instances-request", "network-interface"] if spot else ["network-interface"]
+    assert [tags["resource_type"] for tags in template["tag_specifications"]] == expected_tags
+    assert all(tags["tags"]["ppr.owner"] == deployment["owner"] for tags in template["tag_specifications"])
     if case == "private":
         assert host["cpu_options"][0]["nested_virtualization"] == "enabled"
         assert "aws_route53_zone" in resources and "aws_lb" not in resources
@@ -157,6 +159,33 @@ def check_pilot_plan(root, manifest, case):
     assert handoff["schema_version"] == 1
     assert handoff["endpoint"]["mode"] == case
     assert handoff["enrollment"]["profile_revision"] == deployment["profile_revision"]
+    assert handoff["network"]["guest_egress"] == deployment["guest_egress"]
+    internet_rules = [row["change"]["after"] for row in plan["resource_changes"]
+                      if ".sandbox_internet[" in row["address"]]
+    endpoint_rules = [row["change"]["after"] for row in plan["resource_changes"]
+                      if ".block_sandbox_egress[" in row["address"]]
+    managed = deployment.get("managed_guest_egress", False)
+    assert handoff["network"]["managed_guest_egress"] is managed
+    user_data = base64.b64decode(host["user_data_base64"])
+    cloud_config = gzip.decompress(user_data).decode()
+    assert ("/usr/local/sbin/paperplanes-sandbox-internet" in cloud_config) is managed
+    assert ("30-managed-guest-access.conf" in cloud_config) is managed
+    assert ("/etc/systemd/system/paperplanes-spot.timer" in cloud_config) is spot
+    if managed:
+        size = len(host["user_data_base64"])
+        assert size <= 20800, f"managed {deployment['purchase']} user data has only {21844 - size} characters of headroom"
+        print(f"Managed {deployment['purchase']} ({deployment['guest_egress']}) user data: "
+              f"{size} characters ({len(user_data)} compressed bytes)")
+    if deployment["guest_egress"] == "internet" or managed:
+        assert {(r["ip_protocol"], r["from_port"], r["to_port"], r["cidr_ipv4"]) for r in internet_rules} == {
+            (proto, first, last, "0.0.0.0/0") for proto in ("tcp", "udp") for first, last in [(1, 24), (26, 65535)]
+        }
+        if case == "public":
+            rule, = endpoint_rules
+            assert rule["priority"] == 5
+            assert rule["action"][0]["fixed_response"][0]["status_code"] == "403"
+    else:
+        assert not internet_rules and not endpoint_rules
     print(f"Pilot {case}: {len(resources)} Terraform resource types, tagged host and v1 handoff")
 
 
@@ -244,6 +273,16 @@ def main():
             endpoint={"mode": "public", "hostname": "sandbox.example.org",
                       "certificate_mode": "acm-dns", "public_zone_id": "ZPUBLIC1", "managed_public_zone": True},
         )
+        check_pilot_plan(root, pilot, "public")
+        pilot["deployment"]["guest_egress"] = "internet"
+        check_pilot_plan(root, pilot, "public")
+        pilot["deployment"]["managed_guest_egress"] = True
+        check_pilot_plan(root, pilot, "public")
+        pilot["deployment"]["guest_egress"] = "runtime-profile"
+        check_pilot_plan(root, pilot, "public")
+        pilot["deployment"]["purchase"] = "spot"
+        check_pilot_plan(root, pilot, "public")
+        pilot["deployment"]["guest_egress"] = "internet"
         check_pilot_plan(root, pilot, "public")
         pilot["deployment"]["endpoint"]["hostname"] = "another.example.org"
         tfvars = root / "mismatched-zone.tfvars.json"

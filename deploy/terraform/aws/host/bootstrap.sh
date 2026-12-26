@@ -10,7 +10,7 @@ source /usr/local/lib/paperplanes/durable_files.sh
 # shellcheck source=deploy/terraform/aws/host/ebs-device.sh
 source /usr/local/lib/paperplanes/ebs-device.sh
 
-# The security group allows only outbound TLS. Use the signed Ubuntu archives over HTTPS.
+# Use the signed Ubuntu archives over HTTPS in both guest egress modes.
 apt_sources=/etc/apt/sources.list.d/ubuntu.sources
 durable_write preserve "$apt_sources" sed -E \
     -e 's#http://([a-z0-9-]+\.)?ec2\.archive\.ubuntu\.com/#https://archive.ubuntu.com/#g' \
@@ -106,6 +106,18 @@ tar -xzf "$archive" -C "$stage"
 git -c advice.detachedHead=false clone --depth 1 --branch "$runtime_tag" \
     https://github.com/Lasdw6/Paperplanes.git "$stage/runtime"
 test "$(git -C "$stage/runtime" rev-parse HEAD)" = "$runtime_commit"
+guest_egress="$(jq -er '.guest_egress // "runtime-profile"' "$config")"
+case "$guest_egress" in
+    runtime-profile) ;;
+    internet)
+        if ! git -C "$stage/runtime" show "$runtime_commit:contracts/profile/v0/profile.schema.json" |
+            jq -e '."$defs".EgressMode.enum | index("internet") != null' >/dev/null; then
+            echo 'Sandbox internet requires a runtime release that supports internet profiles.' >&2
+            exit 1
+        fi
+        ;;
+    *) echo 'Unknown sandbox egress mode.' >&2; exit 1 ;;
+esac
 if [[ "$installer_commit" != "$runtime_commit" ]]; then
     git -C "$stage/runtime" fetch --depth 1 origin "$installer_commit"
     git -C "$stage/runtime" checkout --detach FETCH_HEAD
@@ -151,6 +163,15 @@ fi
 bash "$stage/runtime/install/install.sh" --release "$runtime_tag" \
     --release-checksums-sha256 "$runtime_sha" --token-config "$stage/tokens.json" \
     --max-sandboxes "$slots" "${profile_args[@]}"
+if [[ "$guest_egress" = internet ]]; then
+    image_protocol="$(cat /var/lib/paperplanes/assets/agent-rootfs.pp-guest)"
+    if ! [[ "$image_protocol" =~ ^[0-9]+$ ]] || (( image_protocol < 7 )); then
+        echo 'Sandbox internet requires a guest image that supports public DNS.' >&2
+        exit 1
+    fi
+    profile=/etc/paperplanes/profiles/agent.json
+    durable_write preserve "$profile" jq '.egress = {"mode":"internet","allowlist":[]}' "$profile"
+fi
 paperplanes server --help | grep -F -- --hosted-config >/dev/null
 durable_install 0755 "$stage/pilot-linux-x86_64/pilot" /usr/local/bin/pilot
 durable_remove /etc/nginx/sites-enabled/default

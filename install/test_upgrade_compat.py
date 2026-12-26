@@ -171,6 +171,26 @@ class UpgradeCompatTest(unittest.TestCase):
         self.assertFalse(ok)
         self.assertIn("Firecracker", reason)
 
+    def test_previous_firewall_protocol_requires_drain(self):
+        with tempfile.TemporaryDirectory() as folder:
+            binary = Path(folder) / "paperplanes"
+            binary.write_text(
+                "#!/bin/sh\nprintf 'paperplanes 0 (runtime API v0, node protocol v2-reattach-7)\n'\n",
+                encoding="utf-8",
+            )
+            binary.chmod(0o755)
+            previous = compat.BINARY
+            compat.BINARY = binary
+            try:
+                installed = compat.installed_node_protocol()
+            finally:
+                compat.BINARY = previous
+            self.assertEqual(installed, "v2-reattach-7")
+            self.assertEqual(compat.NODE_PROTOCOL_REATTACH, "v2-reattach-8")
+            ok, reason = compat.live_upgrade_compatible(self.installed(node_protocol=installed), self.release())
+            self.assertFalse(ok)
+            self.assertIn("drain before upgrading", reason)
+
     def test_read_installed_and_release_files(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)

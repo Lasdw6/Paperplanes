@@ -500,6 +500,9 @@ impl WarmStarts {
     ) -> Result<(), VmmError> {
         let check = check.for_sandbox(id);
         let mut lookup = Some(CreatePhase::begin(id, "warm_lookup"));
+        vmm.host_network
+            .check_egress_capacity(&config.egress)
+            .map_err(driver_error)?;
         vmm.check_warm_headroom(config)?;
         require_clone_support(config)?;
         let config = vmm.configure_warm_root(config.clone())?;
@@ -1113,10 +1116,12 @@ impl CloneLaunch<'_> {
             {
                 let _egress = CreatePhase::begin(id, "clone_egress");
                 check.check().map_err(io::Error::other)?;
+                machine.update_internet_rate_limit(vmm.logical_cpus, check)?;
+                machine.persist_clone_initialized()?;
                 machine
                     .record
                     .network
-                    .apply_egress(&vmm.host_network, &config.egress)?;
+                    .apply_claimed_egress(&vmm.host_network, &config.egress)?;
             }
             machine.clone_pending.store(false, Ordering::Release);
             Ok(())
@@ -1712,6 +1717,7 @@ mod tests {
                 disk_rate_limit: None,
                 reserved_disk_mib: 0,
                 owner: Some(MachineOwner::Internal),
+                clone_initialized: None,
                 warm_profile: Some("agent".into()),
             },
             process: Mutex::new(None),
