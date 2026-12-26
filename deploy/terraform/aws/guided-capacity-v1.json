@@ -1,10 +1,10 @@
 {
-  "c8i.2xlarge":     { "max_sandboxes":  7, "sandbox_volume_gib":  45, "sandbox_volume_iops": 3000, "sandbox_volume_throughput": 125 },
-  "c8i.4xlarge":     { "max_sandboxes": 16, "sandbox_volume_gib":  81, "sandbox_volume_iops": 3000, "sandbox_volume_throughput": 134 },
-  "c8i.8xlarge":     { "max_sandboxes": 32, "sandbox_volume_gib": 145, "sandbox_volume_iops": 3200, "sandbox_volume_throughput": 267 },
-  "m8i.2xlarge":     { "max_sandboxes":  8, "sandbox_volume_gib":  49, "sandbox_volume_iops": 3000, "sandbox_volume_throughput": 125 },
-  "c7i.metal-24xl":  { "max_sandboxes": 96, "sandbox_volume_gib": 401, "sandbox_volume_iops": 9600, "sandbox_volume_throughput": 800 },
-  "m7i.metal-24xl":  { "max_sandboxes": 96, "sandbox_volume_gib": 401, "sandbox_volume_iops": 9600, "sandbox_volume_throughput": 800 },
-  "r7i.metal-24xl":  { "max_sandboxes": 96, "sandbox_volume_gib": 401, "sandbox_volume_iops": 9600, "sandbox_volume_throughput": 800 },
-  "r7iz.metal-16xl": { "max_sandboxes": 64, "sandbox_volume_gib": 273, "sandbox_volume_iops": 6400, "sandbox_volume_throughput": 534 }
+  "c8i.2xlarge":     { "max_sandboxes":  7, "sandbox_volume_gib":  89, "sandbox_volume_iops": 3000, "sandbox_volume_throughput": 125 },
+  "c8i.4xlarge":     { "max_sandboxes": 16, "sandbox_volume_gib": 161, "sandbox_volume_iops": 3000, "sandbox_volume_throughput": 134 },
+  "c8i.8xlarge":     { "max_sandboxes": 32, "sandbox_volume_gib": 289, "sandbox_volume_iops": 3200, "sandbox_volume_throughput": 267 },
+  "m8i.2xlarge":     { "max_sandboxes":  8, "sandbox_volume_gib":  97, "sandbox_volume_iops": 3000, "sandbox_volume_throughput": 125 },
+  "c7i.metal-24xl":  { "max_sandboxes": 96, "sandbox_volume_gib": 801, "sandbox_volume_iops": 9600, "sandbox_volume_throughput": 800 },
+  "m7i.metal-24xl":  { "max_sandboxes": 96, "sandbox_volume_gib": 801, "sandbox_volume_iops": 9600, "sandbox_volume_throughput": 800 },
+  "r7i.metal-24xl":  { "max_sandboxes": 96, "sandbox_volume_gib": 801, "sandbox_volume_iops": 9600, "sandbox_volume_throughput": 800 },
+  "r7iz.metal-16xl": { "max_sandboxes": 64, "sandbox_volume_gib": 545, "sandbox_volume_iops": 6400, "sandbox_volume_throughput": 534 }
 }

@@ -12,7 +12,7 @@
     "instance_type": "c8i.8xlarge",
     "virtualization": "nested",
     "purchase": "on-demand",
-    "sandbox_volume_gib": 145,
+    "sandbox_volume_gib": 289,
     "sandbox_volume_iops": 3200,
     "sandbox_volume_throughput": 267,
     "pin_agent_capacity": true,

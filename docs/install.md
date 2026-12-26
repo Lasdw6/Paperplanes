@@ -395,8 +395,11 @@ clone restore, and per-clone warmup.
 ### Profiles, images, and snapshots
 
 The bundled `profiles/agent.json` uses snapshot-backed warm starts. By default,
-the node prepares up to `admission.max_per_node` idle clones (16 for `agent`),
-subject to host capacity. Each parked clone reserves CPU, memory and disk.
+the node prepares up to `start.pool_size` idle clones, subject to host capacity.
+The bundled `agent` sets both `start.pool_size` and `admission.max_per_node` to 16.
+If `start.pool_size` is omitted, it follows `admission.max_per_node`. Hardware-scaled
+guided AWS setup sets `admission.max_per_node` to the pinned hardware count and
+caps the idle pool at two. Each parked clone reserves CPU, memory and disk.
 On a smaller host, leave room for the host reserve, VM overhead and active
 workloads. Set `start.pool_size` to cap idle clones without lowering the
 sandbox count limit. Choose a value from `0` through `admission.max_per_node`.

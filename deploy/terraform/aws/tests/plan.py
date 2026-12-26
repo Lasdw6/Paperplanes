@@ -46,6 +46,7 @@ def check_plan(root, deployment, case):
         "aws_iam_role_policy.session", "aws_vpc_security_group_egress_rule.host_https",
     }
     assert host["associate_public_ip_address"] is False
+    assert (host.get("timeouts") or {}).get("create") == ("30m" if deployment.get("virtualization", "metal") == "metal" else None)
     expiry = deployment.get("test_expires_at")
     for item in (host["tags"], host["volume_tags"]):
         assert item.get("PaperplanesTestExpiresAt") == expiry

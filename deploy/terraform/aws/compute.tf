@@ -184,6 +184,10 @@ resource "aws_instance" "host" {
   tags        = merge(local.tags, { Name = local.name })
   volume_tags = local.tags
 
+  timeouts {
+    create = var.deployment.virtualization == "metal" ? "30m" : null
+  }
+
   user_data_base64 = local.cloud_init
 
   lifecycle {

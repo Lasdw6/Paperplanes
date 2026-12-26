@@ -118,7 +118,7 @@ variable "deployment" {
 
   validation {
     condition = (
-      var.deployment.sandbox_volume_gib >= (var.deployment.pin_agent_capacity ? ceil(var.deployment.max_sandboxes * 4100 / 1024 + 16) : 0) &&
+      var.deployment.sandbox_volume_gib >= (var.deployment.pin_agent_capacity ? ceil(var.deployment.max_sandboxes * 8200 / 1024 + 32) : 0) &&
       (var.deployment.sandbox_volume_iops == null ? true : (
         var.deployment.sandbox_volume_iops >= 3000 &&
         var.deployment.sandbox_volume_iops <= min(80000, max(3000, var.deployment.sandbox_volume_gib * 500)) &&
@@ -130,7 +130,7 @@ variable "deployment" {
         floor(var.deployment.sandbox_volume_throughput) == var.deployment.sandbox_volume_throughput
       ))
     )
-    error_message = "Use gp3 IOPS and throughput within the volume's supported limits. Pinned agent capacity needs an additional 4 MiB of disk per sandbox."
+    error_message = "Use gp3 IOPS and throughput within the volume's supported limits. Pinned agent capacity needs 8,200 MiB per sandbox plus 32 GiB for the host."
   }
 
   validation {
