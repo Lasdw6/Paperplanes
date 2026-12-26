@@ -92,7 +92,7 @@ def compile_manifest(args):
             raise ValueError("Every availability zone must be in the deployment region.")
     if "vpc_cidr" in deployment:
         ipaddress.IPv4Network(deployment["vpc_cidr"], strict=True)
-    if deployment["guest_egress"] == "internet":
+    if deployment["guest_egress"] == "internet" or deployment.get("managed_guest_egress"):
         vpc = ipaddress.IPv4Network(deployment.get("vpc_cidr", "10.74.0.0/16"))
         if deployment.get("existing_network") or not any(vpc.subnet_of(ipaddress.IPv4Network(cidr))
                 for cidr in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")):

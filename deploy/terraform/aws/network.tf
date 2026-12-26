@@ -1,10 +1,11 @@
 locals {
-  name        = var.deployment.name
-  create_vpc  = var.deployment.existing_network == null
-  public      = var.deployment.endpoint.mode == "public"
-  internet    = var.deployment.guest_egress == "internet"
-  hostname    = var.deployment.endpoint.hostname
-  data_origin = "https://${local.hostname}"
+  name               = var.deployment.name
+  create_vpc         = var.deployment.existing_network == null
+  public             = var.deployment.endpoint.mode == "public"
+  internet           = var.deployment.guest_egress == "internet"
+  internet_transport = local.internet || var.deployment.managed_guest_egress
+  hostname           = var.deployment.endpoint.hostname
+  data_origin        = "https://${local.hostname}"
   tags = merge(
     { PaperplanesDeployment = local.name },
     var.deployment.contract_version == null ? {} : {
@@ -118,7 +119,7 @@ resource "aws_vpc_security_group_egress_rule" "host_https" {
 # The runtime also filters destinations. These IPv4 rules apply to the host
 # ENI, so its own processes share the additional AWS egress allowance.
 resource "aws_vpc_security_group_egress_rule" "sandbox_internet" {
-  for_each = local.internet ? {
+  for_each = local.internet_transport ? {
     tcp_low  = { protocol = "tcp", from = 1, to = 24 }
     tcp_high = { protocol = "tcp", from = 26, to = 65535 }
     udp_low  = { protocol = "udp", from = 1, to = 24 }

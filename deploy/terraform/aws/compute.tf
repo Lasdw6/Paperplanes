@@ -41,7 +41,20 @@ locals {
         encoding    = "b64"
         content     = filebase64("${path.module}/host/ebs-device.sh")
       }
-      ], var.deployment.purchase == "spot" ? [
+      ], var.deployment.managed_guest_egress ? [
+      {
+        path        = "/usr/local/sbin/paperplanes-sandbox-internet"
+        permissions = "0750"
+        encoding    = "b64"
+        content     = filebase64("${path.module}/host/sandbox-internet.sh")
+      },
+      {
+        path        = "/etc/systemd/system/paperplanes-node.service.d/30-managed-guest-access.conf"
+        permissions = "0644"
+        encoding    = "b64"
+        content     = filebase64("${path.module}/host/30-managed-guest-access.conf")
+      }
+      ] : [], var.deployment.purchase == "spot" ? [
       for target_path, name in {
         "/usr/local/lib/paperplanes/aws-cli.sh"        = "aws-cli.sh"
         "/usr/local/sbin/paperplanes-spot"             = "spot.sh"

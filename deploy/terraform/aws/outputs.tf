@@ -18,14 +18,15 @@ output "handoff" {
     region         = var.deployment.region
     ownership_tags = local.tags
     network = {
-      vpc_id            = local.vpc_id
-      host_subnet_id    = local.host_subnet
-      public_subnets    = sort(tolist(local.public_subnets))
-      security_group    = aws_security_group.host.id
-      nat_gateway_id    = one(aws_nat_gateway.host[*].id)
-      managed_vpc       = local.create_vpc
-      management_egress = var.deployment.management_egress
-      guest_egress      = var.deployment.guest_egress
+      vpc_id               = local.vpc_id
+      host_subnet_id       = local.host_subnet
+      public_subnets       = sort(tolist(local.public_subnets))
+      security_group       = aws_security_group.host.id
+      nat_gateway_id       = one(aws_nat_gateway.host[*].id)
+      managed_vpc          = local.create_vpc
+      management_egress    = var.deployment.management_egress
+      guest_egress         = var.deployment.guest_egress
+      managed_guest_egress = var.deployment.managed_guest_egress
     }
     host = {
       instance_id    = aws_instance.host.id

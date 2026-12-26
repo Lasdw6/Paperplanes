@@ -17,8 +17,16 @@ release pins with Paperplanes before provisioning.
 
 In guided setup, Internet access for sandboxes is on by default on new servers.
 Choose Off to block public internet access. AWS charges for data transfer.
-To change a guided server's choice, set up a new server. Existing deployments
-keep their original settings.
+On a compatible guided server, open **Servers**, select the server, and use
+**Settings** to change access with the owner passkey. The host firewall applies
+the change to running and new sandboxes while they continue to run. Earlier
+installations keep their original setting.
+
+For compatible guided servers, Terraform configures the host's outbound rules
+and the public listener guard at setup in both modes. The host starts with
+guest forwarding blocked and restores the last verified mode on boot. The
+manager opens forwarding after checking the firewall and confirms the setting
+with a test sandbox.
 
 For a manual Terraform deployment, use `deployment.guest_egress = "internet"`
 with a compatible runtime and guest image in a new VPC with a private IPv4 CIDR.

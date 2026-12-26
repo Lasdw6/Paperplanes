@@ -20,6 +20,7 @@ variable "deployment" {
     host_count                       = optional(number, 1)
     management_egress                = optional(string, "outbound-https")
     guest_egress                     = optional(string, "runtime-profile")
+    managed_guest_egress             = optional(bool, false)
     profile_revision                 = optional(string)
     build_digest                     = optional(string)
     purchase                         = optional(string, "on-demand")
@@ -101,7 +102,7 @@ variable "deployment" {
   }
 
   validation {
-    condition = var.deployment.guest_egress != "internet" || (
+    condition = (var.deployment.guest_egress != "internet" && !var.deployment.managed_guest_egress) || (
       var.deployment.existing_network == null &&
       can(regex("^(10[.][0-9.]+/(8|9|[12][0-9]|3[0-2])|172[.](1[6-9]|2[0-9]|3[01])[.][0-9.]+/(1[2-9]|2[0-9]|3[0-2])|192[.]168[.][0-9.]+/(1[6-9]|2[0-9]|3[0-2]))$", var.deployment.vpc_cidr))
     )

@@ -147,7 +147,11 @@ def check_pilot_plan(root, manifest, case):
                       if ".sandbox_internet[" in row["address"]]
     endpoint_rules = [row["change"]["after"] for row in plan["resource_changes"]
                       if ".block_sandbox_egress[" in row["address"]]
-    if deployment["guest_egress"] == "internet":
+    managed = deployment.get("managed_guest_egress", False)
+    assert handoff["network"]["managed_guest_egress"] is managed
+    cloud_config = gzip.decompress(base64.b64decode(host["user_data_base64"])).decode()
+    assert ("/usr/local/sbin/paperplanes-sandbox-internet" in cloud_config) is managed
+    if deployment["guest_egress"] == "internet" or managed:
         assert {(r["ip_protocol"], r["from_port"], r["to_port"], r["cidr_ipv4"]) for r in internet_rules} == {
             (proto, first, last, "0.0.0.0/0") for proto in ("tcp", "udp") for first, last in [(1, 24), (26, 65535)]
         }
@@ -246,6 +250,10 @@ def main():
         )
         check_pilot_plan(root, pilot, "public")
         pilot["deployment"]["guest_egress"] = "internet"
+        check_pilot_plan(root, pilot, "public")
+        pilot["deployment"]["managed_guest_egress"] = True
+        check_pilot_plan(root, pilot, "public")
+        pilot["deployment"]["guest_egress"] = "runtime-profile"
         check_pilot_plan(root, pilot, "public")
         pilot["deployment"]["endpoint"]["hostname"] = "another.example.org"
         tfvars = root / "mismatched-zone.tfvars.json"
