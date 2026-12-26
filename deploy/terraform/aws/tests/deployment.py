@@ -15,10 +15,126 @@ from unittest.mock import patch
 MODULE = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(MODULE))
 import deployment as commands
+from fleet_contract import CAPACITIES, fleet_instances, fleet_nodes, fleet_reduction, fleet_retry
 from route53_zone import lookup
 from public_certificate import lookup as lookup_certificate
 from provisioning_policy import policies
 from required_actions import local_decision
+
+
+def check_fleet_contract(files):
+    document = json.loads((MODULE / "deployment-v1.example.json").read_text())
+    deployment = document["deployment"]
+    deployment.update(contract_version=2, host_count=2, fleet_identity="dd7670e4-beb1-4d82-bd3f-00336a151111",
+                      availability_zones=["us-east-2a", "us-east-2b"], additional_nodes={
+                          "n02": {"instance_type": "c7i.metal-24xl", "virtualization": "metal", **CAPACITIES["c7i.metal-24xl"]}},
+                      endpoint={"mode": "public", "hostname": "runtime.example.com", "certificate_mode": "acm-dns",
+                                "public_zone_id": "ZPUBLIC1", "managed_public_zone": True})
+    manifest = files / "fleet.json"
+    manifest.write_text(json.dumps(document), encoding="utf-8")
+    with contextlib.redirect_stdout(io.StringIO()) as output:
+        commands.compile_manifest(SimpleNamespace(manifest=manifest))
+    assert json.loads(output.getvalue()) == document
+
+    def denied(callback):
+        try:
+            callback()
+        except ValueError:
+            return
+        raise AssertionError("An out-of-scope fleet operation was accepted.")
+
+    primary, metal = fleet_nodes(deployment)
+    assert primary["node_id"] == "n01" and metal["hostname"] == "n02.runtime.example.com"
+    rendered = policies(deployment)
+    endpoint_policy = rendered["public_endpoint"]["Statement"]
+    certificate, = (row for row in endpoint_policy if row["Action"] == "acm:RequestCertificate")
+    assert certificate["Condition"]["ForAllValues:StringEquals"]["acm:DomainNames"] == [
+        primary["hostname"], metal["hostname"]]
+    target_groups, = (row for row in endpoint_policy if row["Action"] == "elasticloadbalancing:CreateTargetGroup")
+    assert {arn.split("/")[-2] for arn in target_groups["Resource"]} == {"paperplanes-host-n01", "paperplanes-host-n02"}
+    runner_policy = rendered["provisioner"]["Statement"]
+    launch, = (row for row in runner_policy if row["Action"] == "ec2:RunInstances"
+               and isinstance(row["Resource"], str) and row["Resource"].endswith(":instance/*"))
+    assert launch["Condition"]["StringEquals"]["ec2:InstanceType"] == ["c7i.metal-24xl", "c8i.8xlarge"]
+    invalid = deepcopy(deployment)
+    invalid["additional_nodes"]["n02"]["sandbox_volume_iops"] += 100
+    denied(lambda: fleet_nodes(invalid))
+    instance = "i-00000000000000001"
+    previous = {"id": instance, "ami": metal["ami_id"], "instance_type": metal["instance_type"],
+                "availability_zone": metal["zone"], "tags": {
+                    "PaperplanesNode": metal["node_id"], "PaperplanesHost": metal["host_id"],
+                    "PaperplanesDeployment": deployment["name"], "ppr.owner": deployment["owner"]},
+                "arn": f"arn:aws:ec2:us-east-2:123456789012:instance/{instance}"}
+    denied(lambda: fleet_instances(deployment, [previous, previous]))
+    denied(lambda: fleet_instances(deployment, [{**previous, "availability_zone": "us-east-2b"}]))
+    assert fleet_instances(deployment, [previous]) == {"n02": {
+        "host_id": metal["host_id"], "instance_id": instance, "hostname": metal["hostname"]}}
+
+    def launch(node):
+        return {"address": node["address"], "mode": "managed", "type": "aws_instance", "change": {
+            "actions": ["create"], "before": None,
+            "after": {"instance_type": node["instance_type"], "launch_template": [{}]},
+            "after_unknown": {"id": True, "subnet_id": True, "launch_template": [{"id": True, "version": True}]}}}
+
+    approved = {"complete": True, "configuration": {"root_module": {}},
+                "variables": {"deployment": {"value": deployment}}, "resource_changes": [launch(primary), launch(metal)]}
+    retry = deepcopy(approved)
+    retry["resource_changes"][0]["change"]["actions"] = ["no-op"]
+    retry["resource_changes"][1]["change"]["after"]["subnet_id"] = "subnet-00000000000000001"
+    retry["resource_changes"][1]["change"]["after"]["launch_template"] = [{"id": "lt-00000000000000001", "version": "1"}]
+    retry["resource_changes"][1]["change"]["after_unknown"]["launch_template"] = [{}]
+    del retry["resource_changes"][1]["change"]["after_unknown"]["subnet_id"]
+    prior_resources = [
+        {"address": "module.host.aws_subnet.host[0]", "mode": "managed", "values": {"id": "subnet-00000000000000001"}},
+        {"address": "module.host.aws_launch_template.spot_request[0]", "mode": "managed",
+         "values": {"id": "lt-00000000000000001", "latest_version": 1}},
+    ]
+    retry["prior_state"] = {"values": {"root_module": {"resources": prior_resources}}}
+    assert fleet_retry(approved, retry) == [{"node_id": "n02", "replaces": None}]
+    for change in (
+        lambda doc: doc["resource_changes"][1]["change"]["after"].update(subnet_id="subnet-00000000000000002"),
+        lambda doc: doc["resource_changes"][1]["change"]["after"].update(instance_type="c8i.4xlarge"),
+        lambda doc: doc["resource_changes"][1]["change"]["after"]["launch_template"][0].update(version="2"),
+        lambda doc: doc["resource_changes"][0]["change"].update(actions=["update"]),
+        lambda doc: doc["resource_changes"].append({"address": "aws_vpc.other", "mode": "managed",
+                                                   "type": "aws_vpc", "change": {"actions": ["create"]}}),
+        lambda doc: doc.update(configuration={"root_module": {"different": True}}),
+        lambda doc: doc.update(complete=False),
+    ):
+        unsafe = deepcopy(retry)
+        change(unsafe)
+        denied(lambda: fleet_retry(approved, unsafe))
+
+    retry["resource_changes"][1]["action_reason"] = "replace_because_tainted"
+    retry["resource_changes"][1]["change"].update(actions=["delete", "create"], before=previous)
+    prior_resources.append({"address": metal["address"], "mode": "managed", "values": previous})
+    assert fleet_retry(approved, retry) == [{"node_id": "n02", "replaces": instance}]
+    retry["resource_changes"][1]["action_reason"] = "replace_by_request"
+    denied(lambda: fleet_retry(approved, retry))
+
+    keep_metal = {**deployment, "fleet_active_nodes": ["n02"]}
+    initial = {**previous, "ami": primary["ami_id"], "instance_type": primary["instance_type"],
+               "tags": {**previous["tags"], "PaperplanesNode": "n01", "PaperplanesHost": primary["host_id"]}}
+    reduced = {
+        "complete": True, "variables": {"deployment": {"value": keep_metal}},
+        "prior_state": {"values": {"root_module": {"resources": [
+            {"mode": "managed", "address": primary["address"], "values": initial},
+        ]}}},
+        "resource_changes": [{"address": primary["address"], "mode": "managed", "type": "aws_instance",
+                              "change": {"actions": ["delete"], "before": initial, "after": None}}],
+    }
+    assert fleet_nodes(keep_metal) == [metal]
+    assert fleet_reduction(deployment, reduced) == {
+        "removed_nodes": [primary], "delete_targets": [{"address": primary["address"], "id": instance}]}
+    drift = deepcopy(reduced)
+    drift["resource_drift"] = [launch(primary)]
+    denied(lambda: fleet_reduction(deployment, drift))
+    edited = deepcopy(reduced)
+    edited["variables"]["deployment"]["value"]["vpc_cidr"] = "10.90.0.0/16"
+    denied(lambda: fleet_reduction(deployment, edited))
+    edited = deepcopy(reduced)
+    edited["resource_changes"].append(launch(metal))
+    denied(lambda: fleet_reduction(deployment, edited))
 
 
 def check_contract(files):
@@ -480,6 +596,7 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as temp:
         check_receipt(case, Path(temp))
         check_contract(Path(temp))
+        check_fleet_contract(Path(temp))
         check_guided_policies(Path(temp))
         check_expiry(case, Path(temp))
         check_state_seed(case, Path(temp))

@@ -56,7 +56,7 @@ run "existing_private_network" {
   }
 
   assert {
-    condition     = aws_instance.host.subnet_id == "subnet-0123456789abcdef0" && one(aws_vpc_security_group_ingress_rule.host_private).cidr_ipv4 == "10.84.0.0/16"
+    condition     = one(aws_instance.host).subnet_id == "subnet-0123456789abcdef0" && one(aws_vpc_security_group_ingress_rule.host_private).cidr_ipv4 == "10.84.0.0/16"
     error_message = "Private mode must use the existing host subnet and VPC CIDR."
   }
   assert {

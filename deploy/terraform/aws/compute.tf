@@ -1,4 +1,19 @@
 locals {
+  fleet = var.deployment.contract_version == 2
+  fleet_settings = merge({
+    n01 = {
+      instance_type             = var.deployment.instance_type
+      virtualization            = var.deployment.virtualization
+      max_sandboxes             = var.deployment.max_sandboxes
+      sandbox_volume_gib        = var.deployment.sandbox_volume_gib
+      sandbox_volume_iops       = var.deployment.sandbox_volume_iops
+      sandbox_volume_throughput = var.deployment.sandbox_volume_throughput
+    }
+  }, var.deployment.additional_nodes)
+  active_fleet = {
+    for key, settings in local.fleet_settings : key => settings
+    if local.fleet && (var.deployment.fleet_active_nodes == null ? true : contains(var.deployment.fleet_active_nodes, key))
+  }
   fleet_nodes = merge(
     { n01 = { hostname = local.hostname, data_origin = local.data_origin,
     max_sandboxes = var.deployment.max_sandboxes, sandbox_volume_gib = var.deployment.sandbox_volume_gib } },
@@ -64,8 +79,14 @@ locals {
     ] : []),
     runcmd = [["/usr/local/sbin/paperplanes-bootstrap"]]
   })}") }
-  cloud_init   = local.node_cloud_init["n01"]
-  primary_tags = merge(local.tags, var.deployment.contract_version == 2 ? { PaperplanesNode = "n01" } : {})
+  cloud_init = local.node_cloud_init["n01"]
+  node_tags = {
+    for key in keys(local.fleet_nodes) : key => merge(local.tags, var.deployment.contract_version == 2 ? {
+      PaperplanesNode = key
+      PaperplanesHost = uuidv5("url", "paperplanes:${var.deployment.fleet_identity}:${key}")
+    } : {})
+  }
+  primary_tags = local.node_tags["n01"]
 }
 
 resource "aws_key_pair" "operator" {
@@ -129,6 +150,7 @@ resource "aws_iam_instance_profile" "host" {
 }
 
 resource "aws_instance" "host" {
+  count                       = local.fleet ? 0 : 1
   ami                         = var.deployment.ami_id
   instance_type               = var.deployment.instance_type
   subnet_id                   = local.host_subnet
@@ -210,4 +232,9 @@ resource "aws_instance" "host" {
   # Boot in the private subnet while NAT and its route are being created.
   # Bootstrap retries the signed package index until HTTPS egress is available.
   depends_on = [aws_iam_role_policy.session, aws_vpc_security_group_egress_rule.host_https]
+}
+
+moved {
+  from = aws_instance.host
+  to   = aws_instance.host[0]
 }

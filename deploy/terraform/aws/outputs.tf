@@ -1,11 +1,16 @@
+locals {
+  first_instance = local.fleet ? aws_instance.node[sort(keys(local.active_fleet))[0]] : aws_instance.host[0]
+  first_origin   = local.fleet ? local.fleet_nodes[sort(keys(local.active_fleet))[0]].data_origin : local.data_origin
+}
+
 output "host" {
   description = "Instance identifiers and the data origin to register with the hosted console."
   value = {
-    instance_id = aws_instance.host.id
-    private_ip  = aws_instance.host.private_ip
-    zone        = aws_instance.host.availability_zone
+    instance_id = local.first_instance.id
+    private_ip  = local.first_instance.private_ip
+    zone        = local.first_instance.availability_zone
     endpoint    = var.deployment.endpoint.mode
-    data_origin = local.data_origin
+    data_origin = local.first_origin
   }
 }
 
@@ -28,10 +33,10 @@ output "handoff" {
       guest_egress      = var.deployment.guest_egress
     }
     host = {
-      instance_id    = aws_instance.host.id
+      instance_id    = aws_instance.host[0].id
       runtime_role   = aws_iam_role.host.arn
-      private_ip     = aws_instance.host.private_ip
-      zone           = aws_instance.host.availability_zone
+      private_ip     = aws_instance.host[0].private_ip
+      zone           = aws_instance.host[0].availability_zone
       ami_id         = var.deployment.ami_id
       instance_type  = var.deployment.instance_type
       virtualization = var.deployment.virtualization
@@ -70,8 +75,10 @@ output "fleet_handoff" {
     subnet_id      = local.host_subnet
     zone_id        = var.deployment.endpoint.public_zone_id
     nodes = {
-      for key, instance in merge({ n01 = aws_instance.host }, aws_instance.node) : key => {
+      for key, instance in aws_instance.node : key => {
         instance_id   = instance.id
+        host_id       = local.node_tags[key].PaperplanesHost
+        hostname      = local.fleet_nodes[key].hostname
         instance_type = instance.instance_type
         private_ip    = instance.private_ip
         zone          = instance.availability_zone

@@ -13,6 +13,7 @@ import time
 from datetime import datetime, timezone
 from decimal import Decimal, ROUND_HALF_UP
 from pathlib import Path
+from fleet_contract import fleet_instances, fleet_nodes, fleet_reduction, fleet_retry
 from provisioning_policy import policies, workspace_key_prefix
 
 TAG = "PaperplanesDeployment"
@@ -78,11 +79,21 @@ def compile_manifest(args):
 
     manifest = json.loads(args.manifest.read_text(encoding="utf-8"), object_pairs_hook=strict_object)
     schema = read_json(Path(__file__).with_name("deployment-v1.schema.json"))
+    deployment = manifest.get("deployment") if isinstance(manifest, dict) else None
+    version = deployment.get("contract_version") if isinstance(deployment, dict) else None
+    if version == 2:
+        # Keep the shared constraints in the v1 schema. The fleet validator
+        # checks the changed fields and every additional node independently.
+        fleet_nodes(deployment)
+        shared = {key: value for key, value in deployment.items() if key not in ("fleet_identity", "additional_nodes", "fleet_active_nodes")}
+        candidate = {**manifest, "deployment": {**shared, "contract_version": 1, "host_count": 1}}
+    else:
+        candidate = manifest
     try:
-        Draft202012Validator(schema, format_checker=FormatChecker()).validate(manifest)
+        Draft202012Validator(schema, format_checker=FormatChecker()).validate(candidate)
     except ValidationError as error:
         field = ".".join(map(str, error.absolute_path)) or "manifest"
-        raise ValueError(f"Invalid v1 manifest field {field} ({error.validator}).") from None
+        raise ValueError(f"Invalid deployment manifest field {field} ({error.validator}).") from None
     deployment = manifest["deployment"]
     state = deployment["state"]
     if state["key"] != f"installations/{deployment['name']}/terraform.tfstate":
@@ -285,8 +296,8 @@ def summary(args):
         raise ValueError("The saved plan changed during review.")
     report = {"plan_sha256": plan_hash, **costs(plan)}
     deployment = plan["variables"]["deployment"]["value"]
-    if deployment.get("contract_version") == 1:
-        report["contract_version"] = 1
+    if (version := deployment.get("contract_version")) in (1, 2):
+        report["contract_version"] = version
         report["deployment_sha256"] = hashlib.sha256(json.dumps(
             deployment, sort_keys=True, separators=(",", ":"), ensure_ascii=True
         ).encode()).hexdigest()
@@ -295,7 +306,35 @@ def summary(args):
             for row in plan.get("resource_changes", [])
             if row["mode"] == "managed" and "delete" in row["change"]["actions"]
         ]
+        if version == 2:
+            report["nodes"] = fleet_nodes(deployment)
     print(json.dumps(report, indent=2))
+
+
+def review_fleet_retry(args):
+    approved_digest = args.approved_sha256
+    retry_digest = args.retry_sha256
+    with tempfile.TemporaryDirectory(prefix="paperplanes-fleet-review-") as scratch:
+        plans = []
+        for name, source, expected in (("approved", args.approved, approved_digest), ("retry", args.retry, retry_digest)):
+            data = source.read_bytes()
+            if hashlib.sha256(data).hexdigest() != expected:
+                raise ValueError(f"The {name} plan does not match its supplied SHA-256.")
+            path = Path(scratch) / f"{name}.tfplan"
+            path.write_bytes(data)
+            plans.append(json.loads(terraform("show", "-json", str(path))))
+        changes = fleet_retry(*plans)
+    print(json.dumps({"schema_version": 1, "approved_plan_sha256": approved_digest,
+                      "retry_plan_sha256": retry_digest, "nodes": changes}, indent=2))
+
+
+def review_fleet_reduction(args):
+    plan_hash = hashlib.sha256(args.plan.read_bytes()).hexdigest()
+    plan = json.loads(terraform("show", "-json", str(args.plan.absolute())))
+    if hashlib.sha256(args.plan.read_bytes()).hexdigest() != plan_hash:
+        raise ValueError("The saved fleet reduction changed during review.")
+    before = read_json(args.before)["deployment"]
+    print(json.dumps({"schema_version": 1, "plan_sha256": plan_hash, **fleet_reduction(before, plan)}, indent=2))
 
 
 def has_managed_resources(module):
@@ -439,7 +478,8 @@ def receipt(args):
     resources = state_instances(state)
     hosts = [values for kind, values in resources if kind == "aws_instance"]
     region, account, name = (deployment[key] for key in ("region", "account_id", "name"))
-    guided = deployment.get("contract_version") == 1
+    version = deployment.get("contract_version")
+    guided = version in (1, 2)
     if guided:
         identity = aws(region, "sts", "get-caller-identity")
         if identity["Account"] != account:
@@ -448,14 +488,17 @@ def receipt(args):
         tagged = [values["tags"] for _, values in resources if "tags" in values]
         if not tagged or any(tags.get(TAG) != name or tags.get("ppr.owner") != deployment["owner"] for tags in tagged):
             raise ValueError("The Terraform state does not have this installation's ownership tags.")
-    if len(hosts) > 1 or (not hosts and not guided):
-        raise ValueError("Expected at most one host owned by this installation.")
-    host = next(iter(hosts), None)
-    if host:
-        arn = host["arn"].split(":", 5)
-        partition = arn[1]
-        if host["tags"][TAG] != name or arn[2:] != ["ec2", region, account, f"instance/{host['id']}"]:
-            raise ValueError("The deployed instance does not match the manifest.")
+    if version == 2:
+        nodes = fleet_instances(deployment, hosts)
+    else:
+        if len(hosts) > 1 or (not hosts and not guided):
+            raise ValueError("Expected at most one host owned by this installation.")
+        host = next(iter(hosts), None)
+        if host:
+            arn = host["arn"].split(":", 5)
+            partition = arn[1]
+            if host["tags"][TAG] != name or arn[2:] != ["ec2", region, account, f"instance/{host['id']}"]:
+                raise ValueError("The deployed instance does not match the manifest.")
     records = [
         {key: values[key] for key in ("zone_id", "fqdn", "type")}
         for kind, values in resources if kind == "aws_route53_record"
@@ -464,11 +507,12 @@ def receipt(args):
     for kind, values in resources:
         if kind not in NON_OBJECT_RESOURCES:
             ids.setdefault(kind, []).append(values["key_pair_id"] if kind == "aws_key_pair" else values["id"])
-    if host:
+    if hosts:
         ids["aws_ebs_volume"] = [
-            block["volume_id"] for key in ("root_block_device", "ebs_block_device") for block in host[key]
+            block["volume_id"] for instance in hosts
+            for key in ("root_block_device", "ebs_block_device") for block in instance[key]
         ]
-        ids["aws_network_interface"] = [host["primary_network_interface_id"]]
+        ids["aws_network_interface"] = [instance["primary_network_interface_id"] for instance in hosts]
     certificate = deployment["endpoint"].get("public_certificate_arn")
     if certificate:
         attached = {values["certificate_arn"] for kind, values in resources if kind == "aws_lb_listener"}
@@ -478,8 +522,9 @@ def receipt(args):
         if certificate not in certificates:
             certificates.append(certificate)
     print(json.dumps({
-        "schema_version": 2, "name": deployment["name"], "region": region,
-        "account_id": account, "partition": partition, "instance_id": host["id"] if host else None,
+        "schema_version": 3 if version == 2 else 2, "name": deployment["name"], "region": region,
+        "account_id": account, "partition": partition,
+        **({"nodes": nodes} if version == 2 else {"instance_id": host["id"] if host else None}),
         "backend": backend, "lineage": state["lineage"], "serial": state["serial"],
         "records": records, "ids": ids,
     }, indent=2))
@@ -504,7 +549,7 @@ def certificate_exists(region, arn):
 def verify_empty(args, before=None):
     if before is None:
         before = read_json(args.receipt)
-    if before.get("schema_version") != 2 or current_backend() != before["backend"]:
+    if before.get("schema_version") not in (2, 3) or current_backend() != before["backend"]:
         raise ValueError("The cleanup receipt does not match the current state backend.")
     state = deployed_state()
     if state["lineage"] != before["lineage"] or state["serial"] <= before["serial"]:
@@ -565,7 +610,9 @@ def verify_empty(args, before=None):
         rows = aws(region, "ec2", "describe-security-group-rules", "--filters", query)["SecurityGroupRules"]
         remaining.update(row["SecurityGroupRuleId"] for row in rows)
     spot_filters = [tag_filter]
-    if before["instance_id"]:
+    if before["schema_version"] == 3 and (instances := before["ids"].get("aws_instance")):
+        spot_filters.append(f"Name=instance-id,Values={','.join(instances)}")
+    elif before.get("instance_id"):
         spot_filters.append(f"Name=instance-id,Values={before['instance_id']}")
     for query in spot_filters:
         spot = aws(region, "ec2", "describe-spot-instance-requests", "--filters", query, "Name=state,Values=open,active")
@@ -635,7 +682,7 @@ def verify_empty(args, before=None):
 
 def verify_backend_removed(args):
     before = read_json(args.receipt)
-    if before.get("schema_version") != 2:
+    if before.get("schema_version") not in (2, 3):
         raise ValueError("Expected a teardown receipt with a recorded backend.")
     backend = before["backend"]
     region, bucket = (backend[key] for key in ("region", "bucket"))
@@ -664,7 +711,7 @@ def provisioning_policy(args):
     managed_resources = None
     if args.receipt:
         before = read_json(args.receipt)
-        if (before.get("schema_version") != 2 or
+        if (before.get("schema_version") != (3 if deployment.get("contract_version") == 2 else 2) or
                 any(before[key] != deployment[key] for key in ("name", "account_id", "region")) or
                 before["backend"] != backend_config(deployment["state"]) or
                 not isinstance(before.get("ids"), dict)):
@@ -702,6 +749,16 @@ def main():
             subparser.add_argument("--phase", choices=("provision", "teardown"),
                                    help="With a receipt, defaults to teardown. Use provision to refresh the apply policy.")
         subparser.set_defaults(handler=handler)
+    retry = subcommands.add_parser("review-fleet-retry")
+    retry.add_argument("approved", type=Path)
+    retry.add_argument("retry", type=Path)
+    retry.add_argument("--approved-sha256", required=True)
+    retry.add_argument("--retry-sha256", required=True)
+    retry.set_defaults(handler=review_fleet_retry)
+    reduction = subcommands.add_parser("review-fleet-reduction")
+    reduction.add_argument("before", type=Path)
+    reduction.add_argument("plan", type=Path)
+    reduction.set_defaults(handler=review_fleet_reduction)
     for action in ("apply-approved", "destroy"):
         subparser = subcommands.add_parser(action)
         subparser.add_argument("plan", type=Path)

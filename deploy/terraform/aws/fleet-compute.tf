@@ -1,5 +1,5 @@
 resource "aws_instance" "node" {
-  for_each                    = var.deployment.additional_nodes
+  for_each                    = local.active_fleet
   ami                         = var.deployment.ami_id
   instance_type               = each.value.instance_type
   subnet_id                   = local.host_subnet
@@ -48,8 +48,8 @@ resource "aws_instance" "node" {
     delete_on_termination = true
   }
 
-  tags             = merge(local.tags, { Name = local.name, PaperplanesNode = each.key })
-  volume_tags      = merge(local.tags, { PaperplanesNode = each.key })
+  tags             = local.node_tags[each.key]
+  volume_tags      = local.node_tags[each.key]
   user_data_base64 = local.node_cloud_init[each.key]
 
   lifecycle {

@@ -18,6 +18,8 @@ variable "deployment" {
     contract_version                 = optional(number)
     owner                            = optional(string)
     host_count                       = optional(number, 1)
+    fleet_identity                   = optional(string)
+    fleet_active_nodes               = optional(set(string))
     additional_nodes = optional(map(object({
       instance_type             = string
       virtualization            = string
@@ -113,14 +115,23 @@ variable "deployment" {
 
   validation {
     condition = var.deployment.contract_version == 2 ? (
-      length(var.deployment.additional_nodes) > 0 && var.deployment.host_count <= 99 &&
+      var.deployment.host_count >= 1 && var.deployment.host_count <= 99 &&
+      can(regex("^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$", var.deployment.fleet_identity)) &&
       var.deployment.host_count <= try(pow(2, 30 - tonumber(split("/", var.deployment.vpc_cidr)[1])) - 5, 0) &&
       var.deployment.region == "us-east-2" && var.deployment.purchase == "on-demand" &&
       var.deployment.existing_network == null && var.deployment.pin_agent_capacity &&
       var.deployment.endpoint.managed_public_zone && length(var.deployment.endpoint.hostname) <= 60 &&
       sort(keys(var.deployment.additional_nodes)) == formatlist("n%02d", range(2, var.deployment.host_count + 1))
-    ) : length(var.deployment.additional_nodes) == 0
+    ) : length(var.deployment.additional_nodes) == 0 && var.deployment.fleet_identity == null && var.deployment.fleet_active_nodes == null
     error_message = "A fleet requires contract v2, contiguous node keys starting at n02, pinned Ohio On-Demand capacity, and a managed public endpoint in a new VPC."
+  }
+
+  validation {
+    condition = var.deployment.fleet_active_nodes == null ? true : (
+      length(var.deployment.fleet_active_nodes) > 0 &&
+      length(setsubtract(var.deployment.fleet_active_nodes, toset(concat(["n01"], keys(var.deployment.additional_nodes))))) == 0
+    )
+    error_message = "An active fleet may retain only nodes from its original ordered node set."
   }
 
   validation {

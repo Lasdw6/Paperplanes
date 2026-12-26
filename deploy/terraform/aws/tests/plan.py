@@ -217,7 +217,7 @@ def main():
         shutil.copyfile(root / ".terraform.lock.hcl", module / ".terraform.lock.hcl")
         run(module, "terraform", "init", "-input=false", "-lockfile=readonly", "-no-color")
         existing = run(module, "terraform", "test", "-no-color").strip()
-        assert "2 passed, 0 failed" in existing, existing
+        assert "3 passed, 0 failed" in existing, existing
         print(existing)
         deployment = json.loads((root / "deployment.example.tfvars.json").read_text())["deployment"]
         deployment["ami_id"] = "ami-0123456789abcdef0"

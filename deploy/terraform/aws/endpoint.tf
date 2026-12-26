@@ -33,7 +33,7 @@ resource "aws_route53_record" "private" {
   name    = local.hostname
   type    = "A"
   ttl     = 60
-  records = [aws_instance.host.private_ip]
+  records = [aws_instance.host[0].private_ip]
 
   lifecycle {
     precondition {
@@ -193,7 +193,7 @@ resource "aws_lb" "public" {
 }
 
 resource "aws_lb_target_group" "host" {
-  count    = local.public ? 1 : 0
+  count    = local.public && !local.fleet ? 1 : 0
   name     = "${local.name}-data"
   vpc_id   = local.vpc_id
   port     = 8083
@@ -210,9 +210,9 @@ resource "aws_lb_target_group" "host" {
 }
 
 resource "aws_lb_target_group_attachment" "host" {
-  count            = local.public ? 1 : 0
+  count            = local.public && !local.fleet ? 1 : 0
   target_group_arn = aws_lb_target_group.host[0].arn
-  target_id        = aws_instance.host.id
+  target_id        = aws_instance.host[0].id
 }
 
 resource "aws_lb_listener" "https" {
@@ -235,7 +235,7 @@ resource "aws_lb_listener" "https" {
 }
 
 resource "aws_lb_listener_rule" "data" {
-  count        = local.public ? 1 : 0
+  count        = local.public && !local.fleet ? 1 : 0
   listener_arn = aws_lb_listener.https[0].arn
   priority     = 10
 
@@ -259,7 +259,7 @@ resource "aws_lb_listener_rule" "data" {
 }
 
 resource "aws_route53_record" "public" {
-  count   = local.public ? 1 : 0
+  count   = local.public && !local.fleet ? 1 : 0
   zone_id = var.deployment.endpoint.public_zone_id
   name    = local.hostname
   type    = "A"
@@ -267,6 +267,6 @@ resource "aws_route53_record" "public" {
   alias {
     name                   = aws_lb.public[0].dns_name
     zone_id                = aws_lb.public[0].zone_id
-    evaluate_target_health = var.deployment.contract_version != 2
+    evaluate_target_health = true
   }
 }
