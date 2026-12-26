@@ -283,10 +283,7 @@ mod tests {
     fn start_returns_before_background_refill_and_allows_a_cold_claim() {
         use std::sync::mpsc;
 
-        let host = Arc::new(HostNetwork(
-            tempfile::tempfile().unwrap(),
-            Mutex::new(false),
-        ));
+        let host = Arc::new(HostNetwork::new(tempfile::tempfile().unwrap(), 64));
         let mut pool = NetworkPool::new(host, 2, 200_000);
         let (started, worker_entered) = mpsc::channel();
         let (release, wait) = mpsc::channel();
@@ -315,10 +312,7 @@ mod tests {
 
     #[test]
     fn ready_building_and_claimed_stacks_share_one_slot_budget() {
-        let host = Arc::new(HostNetwork(
-            tempfile::tempfile().unwrap(),
-            Mutex::new(false),
-        ));
+        let host = Arc::new(HostNetwork::new(tempfile::tempfile().unwrap(), 64));
         let pool = NetworkPool::new(host, 3, 200_000);
         let ready = pool.state.reserve_build(1, false).unwrap();
         assert!(pool.state.reserve_build(1, false).is_none());
@@ -350,10 +344,7 @@ mod tests {
 
     #[test]
     fn background_refill_leaves_capacity_for_cold_claims() {
-        let host = Arc::new(HostNetwork(
-            tempfile::tempfile().unwrap(),
-            Mutex::new(false),
-        ));
+        let host = Arc::new(HostNetwork::new(tempfile::tempfile().unwrap(), 64));
         let pool = NetworkPool::new(host, 2, 200_000);
         assert!(pool.state.reserve_build(2, true).is_some());
         assert!(pool.state.reserve_build(2, true).is_none());
@@ -362,10 +353,7 @@ mod tests {
 
     #[test]
     fn occupied_slots_reduce_the_admission_budget_for_prewarm() {
-        let host = Arc::new(HostNetwork(
-            tempfile::tempfile().unwrap(),
-            Mutex::new(false),
-        ));
+        let host = Arc::new(HostNetwork::new(tempfile::tempfile().unwrap(), 64));
         let pool = NetworkPool::new(host, 4, 200_000);
         pool.state.admission_ceiling.store(1, Ordering::Release);
         let (slot, _, _) = pool.claim(Uuid::new_v4()).unwrap();
@@ -379,8 +367,8 @@ mod tests {
     #[ignore = "requires root in a dedicated Linux mount and network namespace"]
     fn isolates_egress_between_claims_and_cleans_up_networks() {
         assert_eq!(std::env::var("PP_NETWORK_POOL_TEST").as_deref(), Ok("1"));
-        let host = Arc::new(HostNetwork::lock().unwrap());
-        assert!(HostNetwork::lock().is_err());
+        let host = Arc::new(HostNetwork::lock(96).unwrap());
+        assert!(HostNetwork::lock(96).is_err());
         host.remove_orphans().unwrap();
         host.install().unwrap();
         let mut pool = NetworkPool::new(Arc::clone(&host), 2, 200_000);
@@ -604,17 +592,17 @@ mod tests {
 
         let mut helper = host.command("sleep").arg("60").spawn().unwrap();
         drop(host);
-        assert!(HostNetwork::lock().is_err());
+        assert!(HostNetwork::lock(96).is_err());
         helper.kill().unwrap();
         helper.wait().unwrap();
-        assert!(HostNetwork::lock().is_ok());
+        assert!(HostNetwork::lock(96).is_ok());
     }
 
     #[test]
     #[ignore = "requires root in a dedicated Linux mount and network namespace"]
     fn internet_packets_are_public_only_and_recycled_networks_start_closed() {
         assert_eq!(std::env::var("PP_NETWORK_POOL_TEST").as_deref(), Ok("1"));
-        let host = HostNetwork::lock().unwrap();
+        let host = HostNetwork::lock(96).unwrap();
         host.install().unwrap();
         host.ip(&["netns", "add", "peer"]).unwrap();
         host.ip(&[
@@ -644,23 +632,15 @@ mod tests {
             mode: EgressMode::Internet,
             allowlist: Vec::new(),
         };
-        let configure_guest = |network: &Network| {
-            host.ip(&["netns", "add", "guest"]).unwrap();
-            network.ns_batch(&host, "link del tap0\nlink add tap0 type veth peer name eth0 netns guest\naddr add 172.30.0.1/30 dev tap0\nlink set tap0 up\n").unwrap();
-            host.ip(&["-n", "guest", "addr", "add", "172.30.0.2/30", "dev", "eth0"])
+        let configure_guest = |network: &Network, guest: &str| {
+            host.ip(&["netns", "add", guest]).unwrap();
+            network.ns_batch(&host, &format!("link del tap0\nlink add tap0 type veth peer name eth0 netns {guest}\naddr add 172.30.0.1/30 dev tap0\nlink set tap0 up\n")).unwrap();
+            host.ip(&["-n", guest, "addr", "add", "172.30.0.2/30", "dev", "eth0"])
                 .unwrap();
-            host.ip(&["-n", "guest", "link", "set", "eth0", "up"])
+            host.ip(&["-n", guest, "link", "set", "eth0", "up"])
                 .unwrap();
-            host.ip(&[
-                "-n",
-                "guest",
-                "route",
-                "add",
-                "default",
-                "via",
-                "172.30.0.1",
-            ])
-            .unwrap();
+            host.ip(&["-n", guest, "route", "add", "default", "via", "172.30.0.1"])
+                .unwrap();
         };
         let script = include_str!("internet_packets.py");
         let mut peer = host
@@ -676,33 +656,34 @@ mod tests {
         assert_eq!(ready.trim(), "ready");
         let resolver = tempfile::NamedTempFile::new().unwrap();
         std::fs::write(resolver.path(), pp_guest::INTERNET_RESOLV_CONF).unwrap();
-        let run_guest = |mode| {
+        let run_guest = |guest, mode, arg| {
             output(host.command("ip").args([
                 "netns",
                 "exec",
-                "guest",
+                guest,
                 "unshare",
                 "--mount",
                 "--propagation",
                 "private",
                 "sh",
                 "-ec",
-                r#"mount --bind "$1" /etc/resolv.conf; exec python3 -c "$2" "$3""#,
+                r#"mount --bind "$1" /etc/resolv.conf; exec python3 -c "$2" "$3" "$4""#,
                 "packet-test",
                 resolver.path().to_str().unwrap(),
                 script,
                 mode,
+                arg,
             ]))
             .unwrap()
         };
 
         let first = Network::new(Uuid::new_v4(), 0);
         first.create(&host, 0, &off).unwrap();
-        configure_guest(&first);
-        run_guest("off");
+        configure_guest(&first, "guest");
+        run_guest("guest", "off", "");
         // The network pool and the initialized clone use this transition.
         first.apply_egress(&host, &on).unwrap();
-        run_guest("on");
+        run_guest("guest", "on", "");
         first.remove(&host).unwrap();
         assert!(
             output(host.command("nft").args([
@@ -719,52 +700,89 @@ mod tests {
         let reused = Network::new(Uuid::new_v4(), 0);
         assert_eq!(first.namespace_ip, reused.namespace_ip);
         reused.create(&host, 0, &off).unwrap();
-        configure_guest(&reused);
-        run_guest("off");
+        configure_guest(&reused, "guest");
+        run_guest("guest", "off", "");
         reused.remove(&host).unwrap();
         host.ip(&["netns", "del", "guest"]).unwrap();
-        for (mode, isolate_rate_limit) in [
-            ("dns-200", false),
-            ("tcp-64", false),
-            ("tcp-500", false),
-            ("tcp-500", true),
-        ] {
-            let burst = Network::new(Uuid::new_v4(), 0);
-            burst.create(&host, 0, &on).unwrap();
-            configure_guest(&burst);
-            if isolate_rate_limit {
-                // The production cap deliberately limits simultaneous flows.
-                // Lift it in this lab case to measure the rate limiter alone.
-                let table = super::super::internet_guard_table(&burst.host_dev);
-                host.nft(&format!(
-                    "destroy table inet {table}\n{}",
-                    burst
-                        .internet_guard_policy()
-                        .replace("ct count over 256", "ct count over 1024")
-                ))
-                .unwrap();
-                let rules = super::super::egress_rules(&on)
-                    .unwrap()
-                    .replace("ct count over 256", "ct count over 1024");
-                let mut batch = String::from("flush chain inet paperplanes egress\n");
-                for rule in rules.lines() {
-                    batch.push_str(&format!("add rule inet paperplanes egress {rule}\n"));
-                }
-                burst.install_policy(&host, &batch).unwrap();
-            }
-            let report = String::from_utf8(run_guest(mode)).unwrap();
-            eprintln!("{mode}, rate-only={isolate_rate_limit}: {}", report.trim());
-            let completed = report.split_whitespace().nth(1).unwrap();
-            let (ok, total) = completed.split_once('/').unwrap();
-            let ok: usize = ok.parse().unwrap();
-            let total: usize = total.parse().unwrap();
-            if mode == "tcp-500" && !isolate_rate_limit {
-                assert!(ok <= 256);
+        let cap = host.internet.connections().unwrap();
+        eprintln!("production limit for 96 sandboxes: {cap} tracked connections per sandbox");
+        assert_eq!(cap, 537);
+        let conntrack = |network: &Network, sandbox: bool, protocol: &str, port: &str| {
+            let mut command = if sandbox {
+                let mut command = host.command("ip");
+                command.args(["netns", "exec", &network.namespace, "conntrack", "-L"]);
+                command
             } else {
-                assert_eq!(ok, total);
+                let mut command = host.command("conntrack");
+                command.args(["-L", "--orig-src", &network.namespace_ip.to_string()]);
+                command
+            };
+            String::from_utf8(output(command.args(["-p", protocol, "--dport", port])).unwrap())
+                .unwrap()
+        };
+        for mode in ["dns-200", "tcp-64", "tcp-500", "dns-sequential"] {
+            let network = Network::new(Uuid::new_v4(), 0);
+            network.create(&host, 0, &on).unwrap();
+            configure_guest(&network, "guest");
+            let report = String::from_utf8(run_guest("guest", mode, "")).unwrap();
+            eprintln!("{mode}: {}", report.trim());
+            let completed = report
+                .split_whitespace()
+                .find(|word| word.contains('/'))
+                .unwrap();
+            let (ok, total) = completed.split_once('/').unwrap();
+            assert_eq!(ok, total);
+            if mode == "dns-200" || mode == "tcp-64" {
+                for (layer, sandbox) in [("host", false), ("sandbox", true)] {
+                    let (protocol, port) = if mode == "dns-200" {
+                        ("udp", "53")
+                    } else {
+                        ("tcp", "443")
+                    };
+                    let entries = conntrack(&network, sandbox, protocol, port);
+                    let timeout = entries
+                        .lines()
+                        .map(|line| {
+                            line.split_whitespace()
+                                .nth(2)
+                                .unwrap()
+                                .parse::<u32>()
+                                .unwrap()
+                        })
+                        .max()
+                        .unwrap();
+                    eprintln!(
+                        "{layer} {mode}: {} tracked after closing sockets, longest expires in {timeout}s",
+                        entries.lines().count()
+                    );
+                    if mode == "dns-200" {
+                        assert!(timeout <= 5);
+                    }
+                }
             }
-            burst.remove(&host).unwrap();
+            network.remove(&host).unwrap();
             host.ip(&["netns", "del", "guest"]).unwrap();
+        }
+
+        let first = Network::new(Uuid::new_v4(), 0);
+        let second = Network::new(Uuid::new_v4(), 1);
+        for (network, guest) in [(&first, "guest"), (&second, "second")] {
+            network.create(&host, 0, &on).unwrap();
+            configure_guest(network, guest);
+        }
+        let cap_arg = cap.to_string();
+        let report = run_guest("guest", "cap", &cap_arg);
+        eprintln!("{}", String::from_utf8(report).unwrap().trim());
+        let count_first = || conntrack(&first, false, "udp", "8443").lines().count();
+        assert_eq!(count_first(), cap as usize);
+        run_guest("second", "udp", "");
+        assert_eq!(count_first(), cap as usize);
+        eprintln!("second sandbox received public UDP with the first at its cap");
+        thread::sleep(Duration::from_secs(6));
+        assert_eq!(count_first(), cap as usize, "non-DNS UDP expired early");
+        for (network, guest) in [(&first, "guest"), (&second, "second")] {
+            network.remove(&host).unwrap();
+            host.ip(&["netns", "del", guest]).unwrap();
         }
 
         peer.kill().unwrap();
@@ -872,10 +890,7 @@ with socket.create_connection(('93.184.216.250', 443), timeout=1) as conn:
     }
     #[test]
     fn refill_waits_for_the_live_upgrade_fence_to_be_removed() {
-        let host = Arc::new(HostNetwork(
-            tempfile::tempfile().unwrap(),
-            Mutex::new(false),
-        ));
+        let host = Arc::new(HostNetwork::new(tempfile::tempfile().unwrap(), 64));
         let fence_dir = tempfile::tempdir().unwrap();
         let fence = fence_dir.path().join(".paperplanes-upgrade");
         std::fs::write(&fence, "").unwrap();

@@ -194,7 +194,7 @@ fn survivor_and_new_vm_do_not_reuse_network_slots() {
     };
 
     assert_eq!(std::env::var("PP_NETWORK_POOL_TEST").as_deref(), Ok("1"));
-    let host = Arc::new(HostNetwork::lock().unwrap());
+    let host = Arc::new(HostNetwork::lock(96).unwrap());
     host.install().unwrap();
     let pool = NetworkPool::new(Arc::clone(&host), 2, UID_BASE);
     let id = Uuid::new_v4();
@@ -393,16 +393,8 @@ while True:
                 .success()
         );
         recover_networks(&host, instances.path(), &attached, &departed, false, 8).unwrap();
-        let rules = Command::new("nft")
-            .args(["list", "table", "inet", &guard])
-            .output()
-            .unwrap();
-        assert!(rules.status.success());
-        assert!(
-            String::from_utf8(rules.stdout)
-                .unwrap()
-                .contains("ct count over 256")
-        );
+        assert!(network.internet_guard_matches(&host));
+        assert!(network.internet_namespace_matches(&host));
         super::remove_jail(&jail, departed_id, None).unwrap();
         assert_eq!(attached.len(), 1);
         assert_eq!(attached[0].2.pid, child.id());
@@ -497,13 +489,21 @@ while True:
     assert!(!link_up(&first_device));
     assert!(link_up(&second_device));
 
-    // A legacy warm clone with working namespace egress can be migrated.
+    // An old-cap guard needs repair in both layers. The old warm clone
+    // still has the egress chain that proves initialization completed.
+    second_network
+        .install_previous_internet_policy(&host)
+        .unwrap();
+    assert!(!second_network.internet_guard_matches(&host));
+    assert!(!second_network.internet_namespace_matches(&host));
     let mut legacy = second.clone();
     legacy.warm_profile = Some("agent".into());
     let metadata = instances.path().join(second_id.to_string()).join("vm.json");
     super::write_json(&metadata, &legacy).unwrap();
     recover_networks(&host, instances.path(), &attached(&legacy), &[], false, 8).unwrap();
     assert!(link_up(&second_device));
+    assert!(second_network.internet_guard_matches(&host));
+    assert!(second_network.internet_namespace_matches(&host));
     assert_eq!(
         super::read_json::<MachineRecord>(&metadata)
             .unwrap()
@@ -532,6 +532,27 @@ while True:
     .unwrap();
     assert!(!link_up(&second_device));
     assert!(link_up(&first_device));
+
+    // A temporary template from an earlier runtime could have an open link.
+    // It must give up that Internet capacity before owned guests are repaired.
+    let mut template = interrupted;
+    template.owner = Some(MachineOwner::Internal);
+    template.warm_profile = None;
+    template.clone_initialized = None;
+    second_network
+        .install_previous_internet_policy(&host)
+        .unwrap();
+    assert!(
+        Command::new("ip")
+            .args(["link", "set", "dev", &second_device, "up"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    recover_networks(&host, instances.path(), &attached(&template), &[], false, 8).unwrap();
+    assert!(!link_up(&second_device));
+    assert!(link_up(&first_device));
+
     second_child.kill().unwrap();
     second_child.wait().unwrap();
     second_network.remove(&host).unwrap();
@@ -572,7 +593,7 @@ fn systemd_restart_keeps_the_survivor_network() {
     let jails = fixture.join("jails");
     let phase = fs::read_to_string(fixture.join("phase")).unwrap();
     let phase = phase.trim();
-    let host = HostNetwork::lock().unwrap();
+    let host = HostNetwork::lock(96).unwrap();
     let mount_ns = fs::read_link("/proc/self/ns/mnt").unwrap();
     let record_mount = || {
         fs::write(

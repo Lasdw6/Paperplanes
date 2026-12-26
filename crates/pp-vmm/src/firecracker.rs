@@ -117,6 +117,7 @@ pub struct Firecracker {
 }
 
 pub struct HostLimits {
+    pub max_sandboxes: std::num::NonZeroU32,
     pub oversubscription: Oversubscription,
     pub memory_reserve_mib: u64,
     pub disk_reserve_mib: u64,
@@ -345,7 +346,7 @@ impl Firecracker {
             .parse()
             .map_err(io::Error::other)?;
         let logical_cpus = thread::available_parallelism()?.get() as u64;
-        let host_network = Arc::new(HostNetwork::lock()?);
+        let host_network = Arc::new(HostNetwork::lock(limits.max_sandboxes.get())?);
         let upgrade_fence = database_dir.join(".paperplanes-upgrade");
         let cgroups = host::cgroup_root();
         let handoff = UpgradeHandoff::for_startup(&state, boot_id, &upgrade_fence)?;
@@ -931,7 +932,11 @@ impl Firecracker {
             allowlist: Vec::new(),
         };
         network::check_internet_image(&config.egress, config.image.agent_protocol)?;
-        let egress = if machine.clone_pending.load(Ordering::Acquire) {
+        // Template guests still need the profile's boot settings (including
+        // DNS), but only an initialized, owned sandbox can use a NAT share.
+        let egress = if machine.clone_pending.load(Ordering::Acquire)
+            || machine.internal.load(Ordering::Acquire)
+        {
             &denied
         } else {
             &machine.record.config.egress
@@ -3252,9 +3257,17 @@ fn recover_networks(
     let mut failure = None;
     let mut internet = Vec::new();
     for (_, record, peer) in survivors {
-        if record.owner == Some(MachineOwner::Internal)
-            || record.config.egress.mode != pp_profile::EgressMode::Internet
-        {
+        if record.config.egress.mode != pp_profile::EgressMode::Internet {
+            continue;
+        }
+        if record.owner == Some(MachineOwner::Internal) {
+            // An older runtime could open egress while booting a temporary
+            // template. Idle clones already start closed and can be adopted.
+            if record.warm_profile.is_none()
+                && let Err(error) = fence_surviving_link(host_network, record, peer)
+            {
+                failure.get_or_insert(error);
+            }
             continue;
         }
         if record.clone_initialized != Some(false)
@@ -3325,10 +3338,7 @@ fn recover_networks(
                 return Ok(());
             }
             if record.warm_profile.is_some() && record.clone_initialized.is_none() {
-                if !record
-                    .network
-                    .legacy_clone_egress_open(host_network, &record.config.egress)
-                {
+                if !record.network.legacy_clone_egress_open(host_network) {
                     fence_surviving_link(host_network, record, peer)?;
                     return Ok(());
                 }
@@ -3339,6 +3349,16 @@ fn recover_networks(
                     &verified,
                 )?;
             }
+            // Namespace bind mounts may only become visible after shared
+            // recovery. A confirmed host guard can protect the link until then.
+            let repair = if !repair && !record.network.internet_namespace_matches(host_network) {
+                if !fence_surviving_link(host_network, record, peer)? {
+                    return Ok(());
+                }
+                true
+            } else {
+                repair
+            };
             record.network.recover_internet_guard(
                 host_network,
                 &record.config.egress,

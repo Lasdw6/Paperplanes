@@ -77,6 +77,9 @@ enum Command {
     /// Start the Linux Firecracker node with a systemd-activated Unix socket.
     #[cfg(target_os = "linux")]
     Node {
+        /// Host sandbox ceiling used to divide the internet egress budget.
+        #[arg(long, env = "MAX_SANDBOXES", default_value = "64")]
+        max_sandboxes: NonZeroU32,
         #[arg(long, default_value = "/etc/paperplanes/node.token")]
         token_file: PathBuf,
         #[arg(long, default_value = "/var/lib/paperplanes/assets")]
@@ -275,6 +278,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         }
         #[cfg(target_os = "linux")]
         Command::Node {
+            max_sandboxes,
             token_file,
             assets,
             state,
@@ -320,6 +324,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
                 &jailer,
                 &firecracker,
                 pp_vmm::firecracker::HostLimits {
+                    max_sandboxes,
                     oversubscription: pp_vmm::firecracker::Oversubscription {
                         cpu: cpu_oversubscription,
                         memory: memory_oversubscription,

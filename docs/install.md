@@ -178,9 +178,11 @@ option for development peers.
 Set a different fleet limit than the default 64 on a
 fresh install with <code>--max-sandboxes</code>. To change it after install,
 edit <code>MAX_SANDBOXES</code> in <code>/etc/paperplanes/server.env</code>
-and restart <code>paperplanes-server</code>. To supply a set of workload
-profiles at install, pass <code>--profiles-dir</code>. The installed profiles
-are in <code>/etc/paperplanes/profiles</code>.
+and restart <code>paperplanes-node</code> and <code>paperplanes-server</code>.
+Before lowering the limit, reduce the number of Internet-enabled sandboxes to
+fit. To supply a set of workload profiles at install, pass
+<code>--profiles-dir</code>. The installed profiles are in
+<code>/etc/paperplanes/profiles</code>.
 
 Use <code>--sandbox-dir</code> for a different mount path.
 <code>--memory-reserve-mib</code> and <code>--disk-reserve-mib</code> set
@@ -301,14 +303,31 @@ The bundled image's resolver file is empty by default.
 
 Both modes filter out private, loopback, shared carrier, link-local, multicast
 and reserved IPv4 ranges, the host, other sandbox interfaces, IPv6 and port 25.
-Internet mode permits outbound IPv4 TCP and UDP to public addresses and caps
-each sandbox at 256 tracked connections in each NAT layer. New traffic is
+Internet mode permits outbound IPv4 TCP and UDP to public addresses. The node
+keeps at least 20% of the smaller of the host's conntrack capacity and the
+64,512 NAT ports available for each protocol. It divides the remainder by
+the configured maximum number of sandboxes and uses the resulting limit in
+both NAT layers. The managed node reads the server's `MAX_SANDBOXES` setting.
+If you run the node directly, set its `--max-sandboxes` to the server's limit.
+The node enforces that number of concurrent Internet-enabled links.
+
+The 4,096-connection ceiling limits how much state one sandbox can occupy on
+a low-density host. Internet egress requires a share of at least 512
+connections so that a 500-connection burst can fit. If the share is smaller,
+lower the configured sandbox count. If the host's conntrack capacity is the
+limiting value, increasing it with a persistent host sysctl can help. Restart
+the node to read the new capacity. The node leaves host sysctls unchanged.
+
+UDP flows to destination port 53 expire after five idle seconds in both NAT
+layers. Other UDP and TCP keep the host kernel's timeouts. New traffic is
 limited to 1,024 packets per second with a burst of 1,024. Firecracker caps both
 directions at 100 Mbit/s and 12,500 frames/s per available host CPU, with a
 100 ms refill interval. An eight-CPU host therefore allows each sandbox up to
 800 Mbit/s and 100,000 frames/s in each direction. This leaves room for normal
 downloads and Git clones while pacing sustained traffic from one sandbox.
-Restored and warm sandboxes use the current host's limits. If your network
+Restored and warm sandboxes use the current host's limits. A service restart
+that changes the connection cap briefly disconnects affected Internet links
+and clears their old NAT state before reopening them. If your network
 routes public addresses privately or forwards a public address to this host,
 block those destinations at the network boundary before enabling Internet mode.
 The guided AWS setup applies the appropriate VPC and public endpoint protections.

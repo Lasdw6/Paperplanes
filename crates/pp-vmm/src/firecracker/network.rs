@@ -1,7 +1,9 @@
+mod internet;
 mod pool;
 
 pub(super) use pool::NetworkPool;
 
+use internet::{InternetBudget, tracking_policy};
 use pp_profile::{Egress, EgressMode};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -32,7 +34,8 @@ const UPLINK: &str = "uplink";
 // Block special-use addresses as well as the runtime's transit subnet. Apply
 // before conntrack, and check again on the host after any destination NAT.
 const BLOCKED_IPV4: &str = "0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.0.0.0/24, 192.0.2.0/24, 192.88.99.0/24, 192.168.0.0/16, 198.18.0.0/15, 198.51.100.0/24, 203.0.113.0/24, 224.0.0.0/3";
-const MAX_INTERNET_CONNECTIONS: u32 = 256;
+const PREVIOUS_INTERNET_CONNECTIONS: u32 = 256;
+const NAMESPACE_INTERNET_TABLE: &str = "paperplanes_internet";
 const INTERNET_BURST_PACKETS: u32 = 1024;
 const SLOT_NETWORK: Ipv4Addr = Ipv4Addr::new(198, 18, 0, 0);
 const SLOT_PREFIX: u8 = 18;
@@ -40,10 +43,22 @@ const HOST_TABLE: &str = "paperplanes_host";
 const HOST_LOCK_DIR: &str = "/run/paperplanes-host";
 
 /// Owns the host network and cgroups even when nodes use different state paths.
-pub(super) struct HostNetwork(File, Mutex<bool>);
+pub(super) struct HostNetwork {
+    lock: File,
+    namespace_initialized: Mutex<bool>,
+    internet: InternetBudget,
+}
 
 impl HostNetwork {
-    pub(super) fn lock() -> io::Result<Self> {
+    fn new(lock: File, max_sandboxes: u32) -> Self {
+        Self {
+            lock,
+            namespace_initialized: Mutex::new(false),
+            internet: InternetBudget::new(max_sandboxes),
+        }
+    }
+
+    pub(super) fn lock(max_sandboxes: u32) -> io::Result<Self> {
         DirBuilder::new()
             .mode(0o700)
             .recursive(true)
@@ -62,12 +77,12 @@ impl HostNetwork {
             io::Error::other(format!("could not lock {HOST_LOCK_DIR}: {error}"))
         })?;
         fs::create_dir_all("/run/netns")?;
-        Ok(Self(directory, Mutex::new(false)))
+        Ok(Self::new(directory, max_sandboxes))
     }
 
     fn command(&self, program: &str) -> Command {
         let mut command = Command::new(program);
-        let fd = self.0.as_raw_fd();
+        let fd = self.lock.as_raw_fd();
         // A helper can still be in a privileged syscall when the node dies.
         // Keep the same flock alive until that helper exits. Only network
         // helpers inherit it, so surviving jailers cannot prevent recovery.
@@ -102,7 +117,7 @@ impl HostNetwork {
 
     fn add_namespace(&self, name: &str) -> io::Result<()> {
         let mut initialized = self
-            .1
+            .namespace_initialized
             .lock()
             .map_err(|_| io::Error::other("network namespace initialization lock poisoned"))?;
         if !*initialized {
@@ -541,7 +556,11 @@ impl Network {
     }
 
     pub fn create(&self, host: &HostNetwork, uid: u32, egress: &Egress) -> io::Result<()> {
-        let policy = namespace_policy(egress)?;
+        let connections = internet_connections(host, egress)?;
+        let mut policy = namespace_policy(egress, connections)?;
+        if egress.mode == EgressMode::Internet {
+            policy.push_str(&self.namespace_internet_policy());
+        }
         host.add_namespace(&self.namespace)?;
         host.ip(&[
             "link",
@@ -567,7 +586,7 @@ impl Network {
             &self.host_dev,
         ])?;
         self.update_host_firewall(host, "add")?;
-        self.guard_internet(host, egress)?;
+        self.guard_internet(host, egress, connections)?;
         self.install_policy(host, &policy)?;
         self.ns_batch(host, &format!(
             "link set dev lo up\nlink set dev {} up\nlink set dev {UPLINK} up\nroute add default via {}\n",
@@ -591,10 +610,16 @@ impl Network {
     }
 
     pub fn apply_egress(&self, host: &HostNetwork, egress: &Egress) -> io::Result<()> {
-        let rules = egress_rules(egress)?;
-        self.guard_internet(host, egress)?;
+        let connections = internet_connections(host, egress)?;
+        let rules = egress_rules(egress, connections)?;
+        self.guard_internet(host, egress, connections)?;
         // Replace the policy atomically, including when the incoming policy is empty.
-        let mut batch = String::from("flush chain inet paperplanes egress\n");
+        let mut batch = format!(
+            "destroy table inet {NAMESPACE_INTERNET_TABLE}\nflush chain inet paperplanes egress\n"
+        );
+        if egress.mode == EgressMode::Internet {
+            batch.push_str(&self.namespace_internet_policy());
+        }
         for rule in rules.lines() {
             use std::fmt::Write as _;
             writeln!(batch, "add rule inet paperplanes egress {rule}")
@@ -604,55 +629,73 @@ impl Network {
     }
 
     pub(super) fn internet_guard_matches(&self, host: &HostNetwork) -> bool {
-        let table = internet_guard_table(&self.host_dev);
-        let expected = self.internet_guard_policy();
-        // A surviving link with the previous, smaller burst still has the
-        // required protections. Keep its flows rather than resetting NAT.
-        let previous = expected.replace(
-            &format!("burst {INTERNET_BURST_PACKETS} packets"),
-            "burst 256 packets",
-        );
-        output(host.command("nft").args([
-            "--stateless",
-            "--numeric-priority",
-            "list",
-            "table",
-            "inet",
-            &table,
-        ]))
-        .ok()
-        .and_then(|rules| String::from_utf8(rules).ok())
-        .is_some_and(|rules| {
-            rules.split_whitespace().eq(expected.split_whitespace())
-                || rules.split_whitespace().eq(previous.split_whitespace())
-        })
-    }
-
-    pub(super) fn legacy_clone_egress_open(&self, host: &HostNetwork, egress: &Egress) -> bool {
-        let Ok(rules) = egress_rules(egress) else {
+        let Ok(connections) = host.internet.connections() else {
             return false;
         };
-        // The previous runtime could only install this chain after clone
-        // initialization and warmup. The host guard alone is not that evidence.
-        let rules = rules.replace("{ new, established }", "{ established, new }");
+        let table = internet_guard_table(&self.host_dev);
+        rules_match(
+            host.command("nft").args([
+                "--stateless",
+                "--numeric-priority",
+                "list",
+                "table",
+                "inet",
+                &table,
+            ]),
+            &self.internet_guard_policy(connections),
+        ) && host.internet.reserve(&self.host_dev).is_ok()
+    }
+
+    pub(super) fn internet_namespace_matches(&self, host: &HostNetwork) -> bool {
+        let Ok(connections) = host.internet.connections() else {
+            return false;
+        };
+        rules_match(
+            host.command("ip").args([
+                "netns",
+                "exec",
+                &self.namespace,
+                "nft",
+                "--stateless",
+                "--numeric-priority",
+                "list",
+                "table",
+                "inet",
+                NAMESPACE_INTERNET_TABLE,
+            ]),
+            &self.namespace_internet_policy(),
+        ) && self.internet_egress_matches(host, connections)
+    }
+
+    pub(super) fn legacy_clone_egress_open(&self, host: &HostNetwork) -> bool {
+        // Before durable clone initialization markers, the old runtime could
+        // only install the 256-connection chain after initialization and warmup.
+        self.internet_egress_matches(host, PREVIOUS_INTERNET_CONNECTIONS)
+            || host
+                .internet
+                .connections()
+                .is_ok_and(|connections| self.internet_egress_matches(host, connections))
+    }
+
+    fn internet_egress_matches(&self, host: &HostNetwork, connections: u32) -> bool {
+        let rules = internet_egress_rules(connections)
+            .replace("{ new, established }", "{ established, new }");
         let expected = format!("table inet paperplanes {{ chain egress {{ {rules} }} }}");
-        let mut command = host.command("ip");
-        command.args([
-            "netns",
-            "exec",
-            &self.namespace,
-            "nft",
-            "--stateless",
-            "list",
-            "chain",
-            "inet",
-            "paperplanes",
-            "egress",
-        ]);
-        output(&mut command)
-            .ok()
-            .and_then(|rules| String::from_utf8(rules).ok())
-            .is_some_and(|rules| rules.split_whitespace().eq(expected.split_whitespace()))
+        rules_match(
+            host.command("ip").args([
+                "netns",
+                "exec",
+                &self.namespace,
+                "nft",
+                "--stateless",
+                "list",
+                "chain",
+                "inet",
+                "paperplanes",
+                "egress",
+            ]),
+            &expected,
+        )
     }
 
     pub(super) fn fence_host_link(
@@ -681,6 +724,9 @@ impl Network {
         }
         if repair {
             self.apply_egress(host, egress)?;
+            // A replaced ct count expression cannot count entries made under
+            // the old expression. Discard them at both layers before reopening.
+            self.ns(host, &["conntrack", "-F"])?;
             host.clear_conntrack(self.namespace_ip)?;
         }
         configure_interface()?;
@@ -689,33 +735,67 @@ impl Network {
 
     // Namespace NAT and host NAT use independent conntrack tables. Each
     // needs its own limit since their entries can expire at different times.
-    fn guard_internet(&self, host: &HostNetwork, egress: &Egress) -> io::Result<()> {
+    fn guard_internet(
+        &self,
+        host: &HostNetwork,
+        egress: &Egress,
+        connections: u32,
+    ) -> io::Result<()> {
         if egress.mode != EgressMode::Internet {
             return Ok(());
         }
+        host.internet.reserve(&self.host_dev)?;
         let table = internet_guard_table(&self.host_dev);
         host.nft(&format!(
             "destroy table inet {table}\n{}",
-            self.internet_guard_policy()
+            self.internet_guard_policy(connections)
         ))
     }
 
-    fn internet_guard_policy(&self) -> String {
+    fn internet_guard_policy(&self, connections: u32) -> String {
         let dev = &self.host_dev;
-        let table = internet_guard_table(dev);
+        tracking_policy(
+            &internet_guard_table(dev),
+            dev,
+            self.namespace_ip,
+            &self.internet_guard_forward(connections),
+        )
+    }
+
+    fn internet_guard_forward(&self, connections: u32) -> String {
+        let dev = &self.host_dev;
         format!(
-            r#"table inet {table} {{
-    chain forward {{
+            r#"    chain forward {{
         type filter hook forward priority -20; policy accept;
         iifname "{dev}" meta nfproto != ipv4 drop
         iifname "{dev}" ip daddr {{ {BLOCKED_IPV4} }} drop
         iifname "{dev}" meta l4proto {{ tcp, udp }} th dport 25 drop
         iifname "{dev}" ct state new limit rate over 1024/second burst {INTERNET_BURST_PACKETS} packets drop
-        iifname "{dev}" ct state new ct count over {MAX_INTERNET_CONNECTIONS} drop
+        iifname "{dev}" ct state new ct count over {connections} drop
     }}
-}}
 "#
         )
+    }
+
+    fn namespace_internet_policy(&self) -> String {
+        tracking_policy(NAMESPACE_INTERNET_TABLE, self.tap(), GUEST_IP, "")
+    }
+
+    #[cfg(test)]
+    pub(super) fn install_previous_internet_policy(&self, host: &HostNetwork) -> io::Result<()> {
+        use std::fmt::Write as _;
+        let table = internet_guard_table(&self.host_dev);
+        let forward = self.internet_guard_forward(PREVIOUS_INTERNET_CONNECTIONS);
+        host.nft(&format!(
+            "destroy table inet {table}\ntable inet {table} {{\n{forward}}}"
+        ))?;
+        let mut batch = format!(
+            "destroy table inet {NAMESPACE_INTERNET_TABLE}\nflush chain inet paperplanes egress\n"
+        );
+        for rule in internet_egress_rules(PREVIOUS_INTERNET_CONNECTIONS).lines() {
+            writeln!(batch, "add rule inet paperplanes egress {rule}").unwrap();
+        }
+        self.install_policy(host, &batch)
     }
 
     fn install_policy(&self, host: &HostNetwork, policy: &str) -> io::Result<()> {
@@ -734,7 +814,8 @@ impl Network {
             "destroy table inet {}",
             internet_guard_table(&self.host_dev)
         ))?;
-        host.clear_conntrack(self.namespace_ip)
+        host.clear_conntrack(self.namespace_ip)?;
+        host.internet.release(&self.host_dev)
     }
 
     fn update_host_firewall(&self, host: &HostNetwork, operation: &str) -> io::Result<()> {
@@ -854,10 +935,10 @@ pub(super) struct OrphanNetworks {
 
 impl OrphanNetworks {
     pub fn remove(self, host: &HostNetwork) -> io::Result<()> {
-        for device in self.devices {
-            host.remove_host_device(&device)?;
-            let address = namespace_ip(device_slot(&device)?);
-            let table = internet_guard_table(&device);
+        for device in &self.devices {
+            host.remove_host_device(device)?;
+            let address = namespace_ip(device_slot(device)?);
+            let table = internet_guard_table(device);
             host.nft(&format!(
                 r#"destroy table inet {table}
 destroy element inet {HOST_TABLE} sandbox_devices {{ "{device}" }}
@@ -870,6 +951,9 @@ destroy element inet {HOST_TABLE} sandbox_links {{ "{device}" . {address} }}
         }
         for slot in self.slots {
             host.clear_conntrack(namespace_ip(slot))?;
+        }
+        for device in self.devices {
+            host.internet.release(&device)?;
         }
         Ok(())
     }
@@ -989,7 +1073,29 @@ pub(super) fn check_internet_image(egress: &Egress, protocol: u32) -> io::Result
     Ok(())
 }
 
-fn egress_rules(egress: &Egress) -> io::Result<String> {
+fn internet_connections(host: &HostNetwork, egress: &Egress) -> io::Result<u32> {
+    if egress.mode == EgressMode::Internet {
+        return host.internet.connections();
+    }
+    Ok(0)
+}
+
+fn rules_match(command: &mut Command, expected: &str) -> bool {
+    output(command)
+        .ok()
+        .and_then(|rules| String::from_utf8(rules).ok())
+        .is_some_and(|rules| rules.split_whitespace().eq(expected.split_whitespace()))
+}
+
+fn internet_egress_rules(connections: u32) -> String {
+    format!(
+        r#"iifname "{TAP}" oifname "{UPLINK}" ip saddr {GUEST_IP} ct state new ct count over {connections} drop
+iifname "{TAP}" oifname "{UPLINK}" ip saddr {GUEST_IP} meta l4proto {{ tcp, udp }} ct state {{ new, established }} accept
+"#
+    )
+}
+
+fn egress_rules(egress: &Egress, connections: u32) -> io::Result<String> {
     use std::fmt::Write as _;
     if egress.mode == EgressMode::Internet {
         if !egress.allowlist.is_empty() {
@@ -997,11 +1103,7 @@ fn egress_rules(egress: &Egress) -> io::Result<String> {
                 "internet egress requires an empty allowlist",
             ));
         }
-        return Ok(format!(
-            r#"iifname "{TAP}" oifname "{UPLINK}" ip saddr {GUEST_IP} ct state new ct count over {MAX_INTERNET_CONNECTIONS} drop
-iifname "{TAP}" oifname "{UPLINK}" ip saddr {GUEST_IP} meta l4proto {{ tcp, udp }} ct state {{ new, established }} accept
-"#
-        ));
+        return Ok(internet_egress_rules(connections));
     }
     let mut rules = String::new();
     for rule in &egress.allowlist {
@@ -1020,8 +1122,8 @@ iifname "{TAP}" oifname "{UPLINK}" ip saddr {GUEST_IP} meta l4proto {{ tcp, udp 
     Ok(rules)
 }
 
-fn namespace_policy(egress: &Egress) -> io::Result<String> {
-    let rules = egress_rules(egress)?;
+fn namespace_policy(egress: &Egress, connections: u32) -> io::Result<String> {
+    let rules = egress_rules(egress, connections)?;
     Ok(format!(
         r#"
 table inet paperplanes {{

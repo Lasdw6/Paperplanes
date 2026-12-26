@@ -81,9 +81,9 @@ def blocked(target):
     raise AssertionError(f"traffic reached blocked target {target}")
 
 
-def check_connection_limit():
+def check_connection_limit(cap):
     with selectors.DefaultSelector() as selector:
-        flows = [socket.socket(type=socket.SOCK_DGRAM) for _ in range(280)]
+        flows = [socket.socket(type=socket.SOCK_DGRAM) for _ in range(cap + 16)]
         try:
             for flow in flows:
                 flow.connect((PUBLIC, 8443))
@@ -96,7 +96,8 @@ def check_connection_limit():
                     assert key.fileobj.recv(16) == b"limit"
                     selector.unregister(key.fileobj)
                     received += 1
-            assert 200 <= received <= 256, received
+            assert received == cap, (received, cap)
+            print(f"udp {received}/{len(flows)} admitted at cap", flush=True)
             # An established flow continues working with the table full.
             flows[0].send(b"kept")
             flows[0].settimeout(1)
@@ -104,6 +105,31 @@ def check_connection_limit():
         finally:
             for flow in flows:
                 flow.close()
+
+
+def public_dns_query(n):
+    return (struct.pack("!H", n)
+            + b"\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x05burst\x07example\x00\x00\x01\x00\x01")
+
+
+def verify_dns(query, answer):
+    return answer[:2] == query[:2] and answer[-4:] == socket.inet_aton(PUBLIC)
+
+
+def sequential_dns(count):
+    started = time.monotonic()
+    for lookup in range(count):
+        query = public_dns_query(lookup)
+        with socket.socket(type=socket.SOCK_DGRAM) as connection:
+            # Use a different tuple for every lookup so DNS must recycle slots.
+            connection.bind(("", 20000 + lookup))
+            connection.settimeout(0.4)
+            connection.sendto(query, (DNS, 53))
+            answer, _ = connection.recvfrom(4096)
+            assert verify_dns(query, answer), lookup
+        # Exercise sustained resolution with 100 newly opened sockets per second.
+        time.sleep(max(0, started + (lookup + 1) / 100 - time.monotonic()))
+    print(f"sequential dns {count}/{count} completed in {time.monotonic() - started:.3f}s", flush=True)
 
 
 async def burst(mode, count):
@@ -115,11 +141,10 @@ async def burst(mode, count):
             connection.setblocking(False)
             if mode == "dns":
                 connection.connect((DNS, 53))
-                query_id = struct.pack("!H", n)
-                query = query_id + b"\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x05burst\x07example\x00\x00\x01\x00\x01"
+                query = public_dns_query(n)
                 await loop.sock_sendall(connection, query)
                 answer = await loop.sock_recv(connection, 4096)
-                return answer[:2] == query_id and answer[-4:] == socket.inet_aton(PUBLIC)
+                return verify_dns(query, answer)
             await loop.sock_connect(connection, (PUBLIC, 443))
             return await loop.sock_recv(connection, 2) == b"ok"
 
@@ -152,7 +177,6 @@ def guest():
         list(pool.map(blocked, [(address, 443, stream)
             for address in (*BLOCKED, private_answer) for stream in (True, False)]
             + [(PUBLIC, 25, True), (PUBLIC, 25, False)]))
-    check_connection_limit()
 
 
 if sys.argv[1] == "peer":
@@ -160,5 +184,11 @@ if sys.argv[1] == "peer":
 elif sys.argv[1] in {"dns-200", "tcp-64", "tcp-500"}:
     mode, count = sys.argv[1].split("-")
     asyncio.run(burst(mode, int(count)))
+elif sys.argv[1] == "dns-sequential":
+    sequential_dns(2000)
+elif sys.argv[1] == "cap":
+    check_connection_limit(int(sys.argv[2]))
+elif sys.argv[1] == "udp":
+    assert request(PUBLIC, 8443, False) == b"ok"
 else:
     guest()
