@@ -94,6 +94,14 @@ runtime host, other sandboxes, IPv6 and port 25 stay blocked.
 - Sign in to the Paperplanes console and confirm hosted access is enabled for
   your account.
 
+The [guided capacity catalog](../deploy/terraform/aws/guided-capacity-v1.json)
+lists projections for x86-64 hosts running the 1 vCPU, 1 GiB agent profile.
+Set `pin_agent_capacity` and supply the catalog's sandbox count, gp3 size, IOPS
+and throughput to use that profile in a new deployment. Cloud-init uses the
+same count for the profile and the runtime server. The Firecracker node still
+checks CPU, memory, disk, network slots, and file descriptors before admitting
+each sandbox.
+
 [Session Manager plugin]: https://docs.aws.amazon.com/systems-manager/latest/userguide/session-manager-working-with-install-plugin.html
 
 Set up a versioned, encrypted S3 bucket and DynamoDB lock table once. If you

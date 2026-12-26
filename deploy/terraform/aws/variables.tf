@@ -25,6 +25,9 @@ variable "deployment" {
     build_digest                     = optional(string)
     purchase                         = optional(string, "on-demand")
     sandbox_volume_gib               = optional(number, 128)
+    sandbox_volume_iops              = optional(number)
+    sandbox_volume_throughput        = optional(number)
+    pin_agent_capacity               = optional(bool, false)
     max_sandboxes                    = optional(number, 16)
     availability_zones               = optional(list(string), [])
     vpc_cidr                         = optional(string, "10.74.0.0/16")
@@ -113,13 +116,30 @@ variable "deployment" {
     condition = (
       can(regex("^ami-[0-9a-f]+$", var.deployment.ami_id)) &&
       can(regex("^ssh-ed25519 [A-Za-z0-9+/=]+( [^\\r\\n]*)?$", var.deployment.ssh_public_key)) &&
-      var.deployment.max_sandboxes >= 1 && var.deployment.max_sandboxes <= 16 &&
+      var.deployment.max_sandboxes >= 1 && var.deployment.max_sandboxes <= 4096 &&
       floor(var.deployment.max_sandboxes) == var.deployment.max_sandboxes &&
       var.deployment.sandbox_volume_gib >= var.deployment.max_sandboxes * 4 + 16 &&
       var.deployment.sandbox_volume_gib <= 16384 &&
       floor(var.deployment.sandbox_volume_gib) == var.deployment.sandbox_volume_gib
     )
-    error_message = "Supply an Ubuntu 24.04 amd64 AMI ID, an Ed25519 public key, 1–16 agent slots, and an integer gp3 size of at least 4 GiB per slot plus 16 GiB."
+    error_message = "Supply an Ubuntu 24.04 amd64 AMI ID, an Ed25519 public key, a slot count within the 4096 runtime network slots, and an integer gp3 size of at least 4 GiB per slot plus 16 GiB."
+  }
+
+  validation {
+    condition = (
+      var.deployment.sandbox_volume_gib >= (var.deployment.pin_agent_capacity ? ceil(var.deployment.max_sandboxes * 8200 / 1024 + 32) : 0) &&
+      (var.deployment.sandbox_volume_iops == null ? true : (
+        var.deployment.sandbox_volume_iops >= 3000 &&
+        var.deployment.sandbox_volume_iops <= min(80000, max(3000, var.deployment.sandbox_volume_gib * 500)) &&
+        floor(var.deployment.sandbox_volume_iops) == var.deployment.sandbox_volume_iops
+      )) &&
+      (var.deployment.sandbox_volume_throughput == null ? true : (
+        var.deployment.sandbox_volume_throughput >= 125 &&
+        var.deployment.sandbox_volume_throughput <= min(2000, coalesce(var.deployment.sandbox_volume_iops, 3000) / 4) &&
+        floor(var.deployment.sandbox_volume_throughput) == var.deployment.sandbox_volume_throughput
+      ))
+    )
+    error_message = "Use gp3 IOPS and throughput within the volume's supported limits. Pinned agent capacity needs 8,200 MiB per sandbox plus 32 GiB for the host."
   }
 
   validation {

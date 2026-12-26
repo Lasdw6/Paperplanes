@@ -4243,6 +4243,109 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires a dedicated reflink-enabled XFS loop volume"]
+    fn guided_catalog_disk_admission_on_xfs() {
+        use std::io::{Seek, Write};
+
+        // The fixture scales the 4,100 MiB promise and catalog volume by 100.
+        // Round the 1,024 MiB runtime reserve up to the next MiB after scaling.
+        const PROMISE: u64 = 41;
+        const RESERVE: u64 = 11;
+        let volume = PathBuf::from(std::env::var_os("PP_GUIDED_TEST_VOLUME").unwrap());
+        let count = std::env::var("PP_GUIDED_TEST_COUNT")
+            .unwrap()
+            .parse::<usize>()
+            .unwrap();
+        let old_volume = std::env::var_os("PP_GUIDED_TEST_OLD_VOLUME").is_some();
+        let work = tempfile::tempdir_in(&volume).unwrap();
+        let open = |name: &str| {
+            OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .open(work.path().join(name))
+                .unwrap()
+        };
+        let mut template = open("template");
+        let block = vec![0x5a; MIB as usize];
+        template.set_len(PROMISE * MIB).unwrap();
+        template.write_all(&block).unwrap();
+        template.sync_all().unwrap();
+
+        let mut machines = HashMap::new();
+        let snapshot = AtomicU64::new(0);
+        let retained = AtomicU64::new(0);
+        let admit = |machines: &HashMap<Uuid, Arc<Machine>>| {
+            let reserved = disk_commitment_mib(machines, &snapshot, &retained);
+            let disk = available_disk_mib(work.path(), RESERVE, reserved).unwrap();
+            check_capacity("disk", disk, reserved, PROMISE)
+        };
+
+        let mut admissions = Vec::new();
+        let mut clones = Vec::new();
+        for index in 0..count {
+            let started = Instant::now();
+            let admission = admit(&machines);
+            admissions.push(started.elapsed());
+            if admission.is_err() {
+                assert!(
+                    old_volume,
+                    "admission rejected sandbox {} of {count}",
+                    index + 1
+                );
+                println!("old volume admitted {index}/{count} with earlier disks filled");
+                return;
+            }
+            let mut drive = open(&format!("drive-{index}"));
+            assert!(host::reflink(&template, &drive).unwrap());
+            clones.push(started.elapsed());
+            drive.rewind().unwrap();
+            for _ in 0..PROMISE {
+                drive.write_all(&block).unwrap();
+            }
+            drive.sync_all().unwrap();
+            assert_eq!(drive.metadata().unwrap().len(), PROMISE * MIB);
+            assert!(drive.metadata().unwrap().blocks() * 512 >= PROMISE * MIB);
+            let child = Command::new("sleep").arg("10").spawn().unwrap();
+            let mut process = Process::new(child).unwrap();
+            process.terminate().unwrap();
+            let machine = test_machine_with_process(work.path(), process);
+            machine.reserved_disk_mib.store(PROMISE, Ordering::Release);
+            machines.insert(machine.record.id, Arc::new(machine));
+        }
+        assert!(
+            !old_volume,
+            "old volume unexpectedly admitted its full catalog count"
+        );
+        let remaining = available_disk_mib(work.path(), 0, 0).unwrap();
+        assert!(
+            remaining >= RESERVE,
+            "{remaining} MiB left after filling all drives"
+        );
+
+        // Isolate admission cost at a full 96-machine inventory from VM boot and disk writes.
+        let mut at_capacity: Vec<_> = (0..10_000)
+            .map(|_| {
+                let started = Instant::now();
+                let _ = std::hint::black_box(admit(&machines));
+                started.elapsed()
+            })
+            .collect();
+        at_capacity.sort_unstable();
+        clones.sort_unstable();
+        println!(
+            "admitted and filled {count}/{count}; free={remaining} MiB; final create disk check={:?}; \
+             admission + reflink p50={:?}, max={:?}; full-inventory disk check p50={:?}, p95={:?}, max={:?}",
+            admissions[count - 1],
+            clones[count / 2],
+            clones[count - 1],
+            at_capacity[5000],
+            at_capacity[9500],
+            at_capacity[9999]
+        );
+    }
+
+    #[test]
     fn a_guest_blocked_in_readiness_is_killed_within_the_deadline_grace() {
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path().join("root");

@@ -145,9 +145,24 @@ durable_write preserve "$node_dropin/10-sandbox-mount.conf" printf '[Unit]\nRequ
 # Apply the node FD budget even when the runtime release predates the unit setting.
 durable_write preserve "$node_dropin/20-fd-budget.conf" printf '[Service]\nLimitNOFILE=65536\n'
 sync -- /etc/systemd/system
+slots="$(jq -er .max_sandboxes "$config")"
+profile_args=()
+if [[ "$(jq -r '.pin_agent_capacity // false' "$config")" == true ]]; then
+    profile_dir="$stage/host-profiles"
+    install -d -m 0700 "$profile_dir"
+    cp -- "$stage/runtime/profiles/"*.json "$profile_dir/"
+    jq -e --argjson slots "$slots" '
+      if .id == "agent" and .start.mode == "warm" and
+        .resources.vcpu == 1 and .resources.memory_mb == 1024 and .resources.disk_mb == 4096
+      then .admission.max_per_node = $slots | .start.pool_size = ([$slots, 2] | min)
+      else error("the pinned agent profile differs from the capacity catalog")
+      end
+    ' "$stage/runtime/profiles/agent.json" > "$profile_dir/agent.json"
+    profile_args=(--profiles-dir "$profile_dir")
+fi
 bash "$stage/runtime/install/install.sh" --release "$runtime_tag" \
     --release-checksums-sha256 "$runtime_sha" --token-config "$stage/tokens.json" \
-    --max-sandboxes "$(jq -er .max_sandboxes "$config")"
+    --max-sandboxes "$slots" "${profile_args[@]}"
 if [[ "$guest_egress" = internet ]]; then
     image_protocol="$(cat /var/lib/paperplanes/assets/agent-rootfs.pp-guest)"
     if ! [[ "$image_protocol" =~ ^[0-9]+$ ]] || (( image_protocol < 7 )); then
