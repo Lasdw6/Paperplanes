@@ -8,7 +8,11 @@ pub use auth::DataTrust;
 
 use super::*;
 use auth::{Access, DataProof, Destination, Verifier, live_record, renewal_grant};
-use axum::{extract::Request, http::HeaderValue, middleware::Next};
+use axum::{
+    extract::{FromRequest, Request},
+    http::HeaderValue,
+    middleware::Next,
+};
 use pp_vmm::{VmmError, create_clock_us};
 use runtime::hosted::from_ms;
 use std::sync::Mutex;
@@ -185,46 +189,75 @@ impl DataState {
     ) -> Result<Reply, DataFailure> {
         let RequestAccess { access, revoked } = request_access;
         let id = access.grant.target.sandbox_id;
+        let exec = matches!(request, GuestRequest::Exec { .. });
         let token_deadline = access.expires_at_ms;
-        let permit = self
-            .host
-            .app
-            .admit_guest(id, &request, std::future::ready(Ok(())))
-            .await
-            .map_err(DataFailure::from)?;
-        let (mut permit, deadline) = self
-            .run(move |state| {
+        let dispatch_by = tokio::time::Instant::now()
+            + Duration::from_millis(token_deadline.saturating_sub(now_ms()?));
+        let permit = tokio::time::timeout_at(
+            dispatch_by,
+            self.host
+                .app
+                .admit_guest(id, &request, std::future::ready(Ok(()))),
+        )
+        .await
+        .map_err(|_| DataFailure::TOKEN)?
+        .map_err(DataFailure::from)?;
+        let (mut permit, deadline) = tokio::time::timeout_at(
+            dispatch_by,
+            self.run(move |state| {
                 let now = now_ms()?;
                 let store = state.host.app.runtime.read_store()?;
-                let deadline = check_live_access(&store, &access, now)?;
+                let deadline = check_live_access(&store, &access, now, true)?;
                 Ok((permit, deadline))
-            })
-            .await?;
+            }),
+        )
+        .await
+        .map_err(|_| DataFailure::TOKEN)??;
         if *revoked.borrow() {
             return Err(DataFailure::REVOKED);
         }
+        // Token expiry gates admission and dispatch. Once dispatched, an
+        // exec can run to its guest timeout, subject to the lease and grant.
+        let deadline = if exec {
+            deadline
+        } else {
+            deadline.min(token_deadline)
+        };
         let expired = || {
-            if deadline == token_deadline {
+            if !exec && deadline == token_deadline {
                 DataFailure::TOKEN
             } else {
                 DataFailure::EXPIRED
             }
         };
-        let remaining = deadline.saturating_sub(now_ms()?);
+        // Capture the shared monotonic clock before sampling wall time, so
+        // scheduling delays cannot extend the credential's dispatch window.
+        let clock_us = create_clock_us();
+        let now = now_ms()?;
+        if now >= token_deadline {
+            return Err(DataFailure::TOKEN);
+        }
+        let remaining = deadline.saturating_sub(now);
         if remaining == 0 {
             return Err(expired());
         }
         if let GuestRequest::Exec { timeout_ms, .. } = &mut request {
-            *timeout_ms = Some(pp_guest::exec_timeout(*timeout_ms).min(remaining as u32));
+            *timeout_ms =
+                Some(u64::from(pp_guest::exec_timeout(*timeout_ms)).min(remaining) as u32);
         }
-        let access_deadline_us = create_clock_us().saturating_add(remaining.saturating_mul(1000));
+        // The node already carries this pre-dispatch deadline through worker
+        // admission and the vsock handshake, including with older nodes.
+        // now_ms rounds wall time down. Round the remaining token budget
+        // down too, so the monotonic deadline cannot grant a fractional ms.
+        let dispatch_ms = remaining.min((token_deadline - now).saturating_sub(1));
+        let dispatch_deadline_us = clock_us.saturating_add(dispatch_ms.saturating_mul(1000));
         permit.dispatch().map_err(DataFailure::from)?;
         tokio::time::timeout(
             Duration::from_millis(remaining),
             self.host.app.runtime.authorized_guest(
                 id,
                 request,
-                permit.deadline_us.min(access_deadline_us),
+                permit.deadline_us.min(dispatch_deadline_us),
             ),
         )
         .await
@@ -232,20 +265,30 @@ impl DataState {
         .map_err(|error| match error {
             RuntimeError::NotFound(_) => DataFailure::HIDDEN,
             RuntimeError::BadRequest(_) => DataFailure::INVALID,
+            RuntimeError::Driver(VmmError::GuestQueueTimeout)
+                if now_ms().is_ok_and(|now| now >= token_deadline) =>
+            {
+                DataFailure::TOKEN
+            }
             other => DataFailure::from(other),
         })
     }
 }
 
-fn check_live_access(store: &Store, access: &Access, now: u64) -> Result<u64, DataFailure> {
-    if now >= access.expires_at_ms {
+fn check_live_access(
+    store: &Store,
+    access: &Access,
+    now: u64,
+    require_token: bool,
+) -> Result<u64, DataFailure> {
+    if require_token && now >= access.expires_at_ms {
         return Err(DataFailure::TOKEN);
     }
     let record = live_record(store, &access.grant.target, now)?;
     if store.hosted_grant_revoked(&access.grant, access.signer.as_deref())? {
         return Err(DataFailure::REVOKED);
     }
-    Ok(record.expires_at_ms.min(access.expires_at_ms))
+    Ok(record.expires_at_ms)
 }
 
 async fn require_data_proof(
@@ -266,6 +309,7 @@ async fn require_data_proof(
         ("PUT", "files") => wire::DataOperation::FilesWrite,
         _ => return Err(DataFailure::HIDDEN),
     };
+    let require_token_at_completion = operation != wire::DataOperation::Exec;
     let auth = single_header(request.headers(), header::AUTHORIZATION.as_str())
         .ok_or(DataFailure::TOKEN)?;
     let (scheme, token) = auth.split_once(' ').ok_or(DataFailure::TOKEN)?;
@@ -323,14 +367,14 @@ async fn require_data_proof(
     let response = tokio::select! {
         biased;
         _ = revoked.changed() => return Err(DataFailure::REVOKED),
-        _ = tokio::time::sleep(Duration::from_millis(access.expires_at_ms.saturating_sub(now_ms()?))) => {
+        _ = tokio::time::sleep(Duration::from_millis(access.expires_at_ms.saturating_sub(now_ms()?))), if require_token_at_completion => {
             return Err(DataFailure::TOKEN);
         }
         response = next.run(request) => response,
     };
     let check = state.run(move |state| {
         let store = state.host.app.runtime.read_store()?;
-        check_live_access(&store, &access, now_ms()?).map(drop)
+        check_live_access(&store, &access, now_ms()?, require_token_at_completion).map(drop)
     });
     tokio::select! {
         biased;
@@ -428,14 +472,40 @@ async fn session(
 async fn exec(
     State(state): State<DataState>,
     Extension(access): Extension<RequestAccess>,
-    input: Payload<ExecRequest>,
+    request: Request,
 ) -> Result<Json<ExecResult>, DataFailure> {
-    let Json(request) = input.map_err(|_| DataFailure::INVALID)?;
+    let request = read_exec_request(request, access.access.expires_at_ms).await?;
     validate_exec(&request).map_err(|_| DataFailure::INVALID)?;
     match state.guest(access, GuestRequest::exec(request)).await? {
         Reply::Exec(reply) => Ok(Json(reply.result)),
         _ => Err(DataFailure::UNAVAILABLE),
     }
+}
+
+async fn read_exec_request(
+    request: Request,
+    token_deadline: u64,
+) -> Result<ExecRequest, DataFailure> {
+    let remaining = Duration::from_millis(token_deadline.saturating_sub(now_ms()?));
+    if remaining.is_zero() {
+        return Err(DataFailure::TOKEN);
+    }
+    let budget = remaining.min(Duration::from_secs(15));
+    let input = tokio::time::timeout(budget, Json::<ExecRequest>::from_request(request, &()))
+        .await
+        .map_err(|_| {
+            if budget == remaining {
+                DataFailure::TOKEN
+            } else {
+                DataFailure::INVALID
+            }
+        })?;
+    if now_ms()? >= token_deadline {
+        return Err(DataFailure::TOKEN);
+    }
+    input
+        .map(|Json(request)| request)
+        .map_err(|_| DataFailure::INVALID)
 }
 
 async fn read_file(

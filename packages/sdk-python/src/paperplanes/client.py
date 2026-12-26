@@ -459,6 +459,7 @@ class RuntimeSandbox:
             time.sleep(wait)
 
     def exec(self, argv: list[str], *, timeout_ms: int = 30_000) -> dict:
+        """Run a command. New guests include timed_out when the exit code is 124."""
         if not isinstance(argv, list) or not argv or not all(isinstance(arg, str) for arg in argv):
             raise ValueError("Supply a nonempty argv list")
         if type(timeout_ms) is not int or not 1 <= timeout_ms <= 300_000:
