@@ -77,6 +77,10 @@ const DEFAULT_MAX_NETWORK_POOL_SIZE: u16 = 256;
 pub const MAX_NETWORK_POOL_SIZE: u16 = 1024;
 const UID_BASE: u32 = 200_000;
 const WARM_PROFILE_SLOTS: &str = "warm profile slots";
+static CLOSED_WARM_EGRESS: pp_profile::Egress = pp_profile::Egress {
+    mode: pp_profile::EgressMode::DenyByDefault,
+    allowlist: Vec::new(),
+};
 const FIRECRACKER_VERSION: &str = "v1.14.1";
 const KERNEL: &str = "vmlinux";
 const MEMORY: &str = "memory";
@@ -217,6 +221,137 @@ impl<'a> SnapshotFiles<'a> {
     }
 }
 
+/// Fence unverified host links before opening the node and its storage.
+pub fn fence_node_startup_networks(
+    sandbox_dir: &Path,
+    firecracker: &Path,
+    max_sandboxes: u32,
+) -> io::Result<()> {
+    let lock = HostNetwork::startup_lock();
+    if matches!(lock, Ok(None)) {
+        return Err(network::host_lock_held());
+    }
+    // Even when the lock directory is broken, close unverified links before
+    // reporting the startup failure. Keep a successfully acquired lock alive
+    // through the preflight so helpers cannot race a running node.
+    let jails = sandbox_dir.join("jails");
+    let cgroups = host::cgroup_root();
+    let result = network::fence_unverified_startup_links(max_sandboxes, |candidates| {
+        verify_startup_sandboxes(jails, cgroups, Some(firecracker.to_owned()), candidates)
+    });
+    match lock {
+        Ok(_) => result,
+        Err(error) => fence_inventory_error(Err(error), || result),
+    }
+}
+
+fn recovery_egress(record: &MachineRecord) -> &pp_profile::Egress {
+    let off = record.config.egress.mode != pp_profile::EgressMode::Internet;
+    if (record.owner == Some(MachineOwner::Internal) && (off || record.warm_profile.is_some()))
+        || (off && record.clone_initialized == Some(false))
+    {
+        &CLOSED_WARM_EGRESS
+    } else {
+        &record.config.egress
+    }
+}
+
+// Collect proofs within one startup budget. Keep the links already verified
+// if a later record or network namespace stalls.
+fn verify_startup_sandboxes(
+    instances: PathBuf,
+    cgroups: PathBuf,
+    firecracker: Option<PathBuf>,
+    candidates: std::collections::BTreeMap<String, (u64, bool)>,
+) -> std::collections::BTreeSet<String> {
+    verify_startup_sandboxes_with_workers(instances, cgroups, firecracker, candidates, 8)
+}
+
+fn verify_startup_sandboxes_with_workers(
+    instances: PathBuf,
+    cgroups: PathBuf,
+    firecracker: Option<PathBuf>,
+    candidates: std::collections::BTreeMap<String, (u64, bool)>,
+    workers: usize,
+) -> std::collections::BTreeSet<String> {
+    if candidates.is_empty() {
+        return Default::default();
+    }
+    let (send, receive) = std::sync::mpsc::channel();
+    let deadline = Instant::now() + Duration::from_secs(1);
+    let worker = thread::Builder::new()
+        .name("startup-network-policies".into())
+        .spawn(move || {
+            let instances = if let Some(binary) = firecracker {
+                let binary = binary.canonicalize().unwrap_or(binary);
+                instances.join(binary.file_name().unwrap_or_default())
+            } else {
+                instances
+            };
+            let jobs = Mutex::new(vm_entries(&instances).unwrap_or_default().into_iter());
+            let verify = || {
+                while Instant::now() < deadline {
+                    let Some((id, jail)) = jobs
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .next()
+                    else {
+                        break;
+                    };
+                    let Some(record) = read_json::<MachineRecord>(&jail.join("vm.json")).ok()
+                    else {
+                        continue;
+                    };
+                    if validate_machine_record(&jail, id, &record).is_err() {
+                        continue;
+                    }
+                    let device = record.network.identity().host_dev;
+                    let Some(&(index, host_guard)) = candidates.get(&device) else {
+                        continue;
+                    };
+                    if !survivor_populated(&cgroups, id).unwrap_or(false) {
+                        continue;
+                    }
+                    let egress = recovery_egress(&record);
+                    let verified = if egress.mode == pp_profile::EgressMode::Internet {
+                        host_guard
+                    } else {
+                        let pids =
+                            fs::read_to_string(cgroups.join(id.to_string()).join("cgroup.procs"))
+                                .unwrap_or_default();
+                        pids.lines().filter_map(|pid| pid.parse().ok()).any(|pid| {
+                            Instant::now() < deadline
+                                && socket::startup_peer_namespace(pid, record.uid).is_ok_and(
+                                    |namespace| {
+                                        network::startup_off_rules_match(&namespace, index, egress)
+                                    },
+                                )
+                        })
+                    };
+                    if verified && send.send(device).is_err() {
+                        break;
+                    }
+                }
+            };
+            thread::scope(|scope| {
+                for _ in 0..workers.min(candidates.len()) {
+                    let _ = thread::Builder::new()
+                        .name("startup-network-policy".into())
+                        .spawn_scoped(scope, verify);
+                }
+            });
+        });
+    let mut verified = std::collections::BTreeSet::new();
+    if worker.is_ok() {
+        while let Ok(device) =
+            receive.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        {
+            verified.insert(device);
+        }
+    }
+    verified
+}
+
 impl Firecracker {
     pub fn open(
         assets: &Path,
@@ -349,18 +484,24 @@ impl Firecracker {
         let host_network = Arc::new(HostNetwork::lock(limits.max_sandboxes.get())?);
         let upgrade_fence = database_dir.join(".paperplanes-upgrade");
         let cgroups = host::cgroup_root();
-        let handoff = UpgradeHandoff::for_startup(&state, boot_id, &upgrade_fence)?;
         let boot_record = state.join("node-boot.json");
-        let previous_boot = match read_json::<Uuid>(&boot_record) {
-            Ok(previous) => Some(previous),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-            Err(error) => return Err(error),
-        };
         let recovery_started = Instant::now();
         let network_pool = NetworkPool::new(Arc::clone(&host_network), MAX_SLOTS, UID_BASE);
-        let cohort = handoff.as_ref().map(|handoff| handoff.survivors.as_slice());
-        let rebooted = previous_boot.is_some_and(|previous| previous != boot_id);
-        let (survivors, departed) = startup_inventory(&instances, &cgroups, cohort, rebooted)?;
+        let (handoff, previous_boot, rebooted, (survivors, departed)) = fence_inventory_error(
+            (|| {
+                let handoff = UpgradeHandoff::for_startup(&state, boot_id, &upgrade_fence)?;
+                let previous_boot = match read_json::<Uuid>(&boot_record) {
+                    Ok(previous) => Some(previous),
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+                    Err(error) => return Err(error),
+                };
+                let rebooted = previous_boot.is_some_and(|previous| previous != boot_id);
+                let cohort = handoff.as_ref().map(|handoff| handoff.survivors.as_slice());
+                let inventory = startup_inventory(&instances, &cgroups, cohort, rebooted)?;
+                Ok((handoff, previous_boot, rebooted, inventory))
+            })(),
+            || host_network.fence_inventory_links(),
+        )?;
         recover_networks(
             &host_network,
             &instances,
@@ -546,6 +687,11 @@ impl Firecracker {
         check: CreateCheck<'_>,
     ) -> Result<Arc<Machine>, VmmError> {
         let check = check.for_sandbox(id);
+        if !internal {
+            self.host_network
+                .check_egress_capacity(&config.egress)
+                .map_err(driver_error)?;
+        }
         self.require_resource_admission(id)?;
         config.resources.validate_vcpu()?;
         check.check()?;
@@ -644,9 +790,7 @@ impl Firecracker {
             } else {
                 MachineOwner::Sandbox(id)
             }),
-            clone_initialized: (warm_profile.is_some()
-                && config.egress.mode == pp_profile::EgressMode::Internet)
-                .then_some(false),
+            clone_initialized: warm_profile.is_some().then_some(false),
             warm_profile: warm_profile.clone(),
         };
         let machine = Arc::new(Machine {
@@ -927,17 +1071,13 @@ impl Firecracker {
             .transpose()?;
         drop(cgroup);
         let network = &machine.record.network;
-        let denied = pp_profile::Egress {
-            mode: pp_profile::EgressMode::DenyByDefault,
-            allowlist: Vec::new(),
-        };
         network::check_internet_image(&config.egress, config.image.agent_protocol)?;
         // Template guests still need the profile's boot settings (including
         // DNS), but only an initialized, owned sandbox can use a NAT share.
         let egress = if machine.clone_pending.load(Ordering::Acquire)
             || machine.internal.load(Ordering::Acquire)
         {
-            &denied
+            &CLOSED_WARM_EGRESS
         } else {
             &machine.record.config.egress
         };
@@ -2212,9 +2352,7 @@ impl Machine {
     fn assign_sandbox(&self, id: Uuid) -> io::Result<()> {
         let mut record = self.record.clone();
         record.owner = Some(MachineOwner::Sandbox(id));
-        if record.warm_profile.is_some()
-            && record.config.egress.mode == pp_profile::EgressMode::Internet
-        {
+        if record.warm_profile.is_some() {
             record.clone_initialized = Some(false);
         }
         write_json(&self.directory.join("vm.json"), &record)
@@ -3257,7 +3395,7 @@ fn recover_networks(
     let mut failure = None;
     let mut internet = Vec::new();
     for (_, record, peer) in survivors {
-        if record.config.egress.mode != pp_profile::EgressMode::Internet {
+        if recovery_egress(record).mode != pp_profile::EgressMode::Internet {
             continue;
         }
         if record.owner == Some(MachineOwner::Internal) {
@@ -3313,6 +3451,9 @@ fn recover_networks(
             record
                 .network
                 .restore_namespace(&peer.network_namespace()?)?;
+            if recovery_egress(record).mode == pp_profile::EgressMode::Internet {
+                record.network.check_namespace_firewall(host_network)?;
+            }
         }
         // All populated VM cgroups were verified. Unclaimed prepared network
         // stacks can survive a crash, but no surviving VM can own one of them.
@@ -3332,6 +3473,33 @@ fn recover_networks(
             return Err(failure.unwrap_or(error));
         }
     };
+    for (_, record, peer) in survivors {
+        let mut egress = recovery_egress(record);
+        if egress.mode == pp_profile::EgressMode::Internet {
+            continue;
+        }
+        if record.owner != Some(MachineOwner::Internal)
+            && record.warm_profile.is_some()
+            && record.clone_initialized.is_none()
+            && !record.network.closed_policy_matches(host_network, egress)
+        {
+            // Older Off clones had no completion marker. Their finalized
+            // live rules are evidence of initialization; missing rules aren't.
+            egress = &CLOSED_WARM_EGRESS;
+        }
+        let idle_clone =
+            record.owner == Some(MachineOwner::Internal) && record.warm_profile.is_some();
+        if let Err(error) =
+            record
+                .network
+                .recover_closed_policy(host_network, egress, idle_clone, || {
+                    fence_surviving_link(host_network, record, peer)
+                })
+        {
+            tracing::warn!(sandbox = %record.id, %error, "could not recover closed sandbox firewall");
+            failure.get_or_insert(error);
+        }
+    }
     for (record, peer, repair) in internet {
         let recovered = (|| {
             if record.clone_initialized == Some(false) {
@@ -3378,9 +3546,18 @@ fn recover_networks(
             )
         })();
         if let Err(error) = recovered {
-            tracing::warn!(sandbox = %record.id, %error, "could not recover sandbox internet");
-            let fenced = fence_surviving_link(host_network, record, peer);
-            failure.get_or_insert(fenced.err().unwrap_or(error));
+            match fence_surviving_link(host_network, record, peer) {
+                Err(fence_error) => {
+                    failure.get_or_insert(fence_error);
+                }
+                Ok(_) if network::internet_admission_error(&error).is_some() => {
+                    tracing::warn!(sandbox = %record.id, %error, "sandbox internet remains fenced due to host internet capacity");
+                }
+                Ok(_) => {
+                    tracing::warn!(sandbox = %record.id, %error, "could not recover sandbox internet");
+                    failure.get_or_insert(error);
+                }
+            }
         }
     }
     let cleanup = orphans.remove(host_network);
@@ -3401,6 +3578,18 @@ fn fence_surviving_link(
             ));
         }
         Ok(())
+    })
+}
+
+// Inventory can fail before it has a trustworthy record or API peer for
+// every live VM. Use host-side link identity on that error path.
+fn fence_inventory_error<T>(
+    inventory: io::Result<T>,
+    fence: impl FnOnce() -> io::Result<()>,
+) -> io::Result<T> {
+    inventory.map_err(|error| match fence() {
+        Ok(()) => error,
+        Err(fence) => io::Error::other(format!("{error}; managed network fencing failed: {fence}")),
     })
 }
 
@@ -3598,7 +3787,7 @@ fn remove_jail(dir: &Path, id: Uuid, host_network: Option<&HostNetwork>) -> io::
 }
 
 fn driver_error(error: io::Error) -> VmmError {
-    VmmError::Driver(error.to_string())
+    network::internet_admission_error(&error).unwrap_or_else(|| VmmError::Driver(error.to_string()))
 }
 
 #[cfg(test)]
@@ -4195,6 +4384,7 @@ mod tests {
                 stdout: String::new(),
                 stderr: "Killed".into(),
                 guest_oom_kills: Some(1),
+                timed_out: None,
             },
             timings: Some(ExecTimings {
                 receive_us: 100,
@@ -4222,6 +4412,7 @@ mod tests {
                 stdout: String::new(),
                 stderr: String::new(),
                 guest_oom_kills: None,
+                timed_out: None,
             },
             timings: Some(ExecTimings {
                 receive_us: 100,

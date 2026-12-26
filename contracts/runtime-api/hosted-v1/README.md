@@ -133,7 +133,10 @@ An explicitly enabled, customer-controlled HTTPS origin serves /data/v1/sandboxe
   Require the exact configured issuer and audience paperplanes.runtime.data.v1.
   NumericDates use Unix seconds. Require iat <= nbf < exp and cap exp at
   min(iat + 300 seconds, local lease deadline). Allow at most 30 seconds of
-  future iat/nbf skew. Treat exp and the local lease deadline as hard cutoffs.
+  future iat/nbf skew. Require an unexpired token when accepting a request
+  and dispatching guest work. An exec that has been dispatched can finish
+  after token expiry. The lease and revocations still apply. File operations
+  remain subject to token expiry through completion.
   Match account, host, sandbox, generation, grant and cnf.jkt to live local
   state. Require operations to be a subset of the grant and the selected route
   to be allowed by both the credential and current local policy. Protection,

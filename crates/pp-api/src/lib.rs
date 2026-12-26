@@ -14,6 +14,8 @@ use uuid::Uuid;
 
 pub const API_VERSION: &str = "v0";
 pub const NODE_PROTOCOL_VERSION: &str = "v2";
+/// Compatibility of the host network and sandbox state across node upgrades.
+pub const NODE_PROTOCOL_REATTACH: &str = "v2-reattach-8";
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, ToSchema)]
 pub struct CreateSandbox {
@@ -210,6 +212,9 @@ pub const MAX_GUEST_OOM_KILLS: u64 = 1_000_000;
 #[derive(Debug, Deserialize, Serialize, ToSchema)]
 pub struct ExecResult {
     pub exit_code: i32,
+    /// Whether the guest enforced the exec timeout. Reported for exit code 124 by guests that distinguish it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timed_out: Option<bool>,
     /// UTF-8 output, with invalid bytes replaced.
     pub stdout: String,
     /// UTF-8 output, with invalid bytes replaced.

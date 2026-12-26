@@ -241,6 +241,7 @@ impl Vmm for TestVmm {
                         },
                         stderr: String::new(),
                         guest_oom_kills: None,
+                        timed_out: None,
                     },
                     timings: None,
                 }))

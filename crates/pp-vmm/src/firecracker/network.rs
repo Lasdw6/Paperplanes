@@ -1,13 +1,15 @@
 mod internet;
+mod link_ioctl;
 mod pool;
 
 pub(super) use pool::NetworkPool;
 
-use internet::{InternetBudget, tracking_policy};
+use internet::{InternetBudget, InternetCapacity, tracking_policy};
+use link_ioctl::{fence_links_without_dump, link_is_up, lower_link};
 use pp_profile::{Egress, EgressMode};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     ffi::CString,
     fs::{self, DirBuilder, File, OpenOptions},
     io::{self, BufRead, BufReader, Write},
@@ -42,6 +44,211 @@ const SLOT_PREFIX: u8 = 18;
 const HOST_TABLE: &str = "paperplanes_host";
 const HOST_LOCK_DIR: &str = "/run/paperplanes-host";
 
+/// Runs before startup touches sandbox storage or waits for any VM.
+pub(super) fn fence_unverified_startup_links(
+    max_sandboxes: u32,
+    verify_sandboxes: impl FnOnce(BTreeMap<String, (u64, bool)>) -> BTreeSet<String>,
+) -> io::Result<()> {
+    let links = match startup_links() {
+        Ok(links) => links,
+        Err(error) => return Err(fence_after_failed_dump(error)),
+    };
+    let devices: BTreeMap<_, _> = links
+        .iter()
+        .filter_map(|link| {
+            Some((
+                open_runtime_link(link)?.to_owned(),
+                link["ifindex"].as_u64()?,
+            ))
+        })
+        .collect();
+    if devices.is_empty() {
+        return Ok(());
+    }
+    let rules = output(startup_command("nft").args([
+        "--stateless",
+        "--numeric-priority",
+        "list",
+        "ruleset",
+    ]));
+    if let Err(error) = &rules {
+        eprintln!("cannot read startup firewall state; fencing managed links: {error}");
+    }
+    let tables: BTreeMap<_, _> = rules
+        .as_deref()
+        .ok()
+        .and_then(|rules| std::str::from_utf8(rules).ok())
+        .into_iter()
+        .flat_map(|rules| rules.split_inclusive("\n}\n"))
+        .filter_map(|table| {
+            let table = table.trim_start();
+            let header = table.lines().next()?;
+            Some((
+                header.strip_prefix("table inet ")?.strip_suffix(" {")?,
+                table,
+            ))
+        })
+        .collect();
+    let mut unverified: BTreeSet<_> = devices.keys().cloned().collect();
+    if let Some(shared) = tables
+        .get(HOST_TABLE)
+        .and_then(|table| verified_shared_members(table))
+    {
+        let cap = InternetBudget::new(max_sandboxes).usable_connections().ok();
+        let candidates = devices
+            .into_iter()
+            .filter_map(|(device, index)| {
+                if !shared.covers(&device) {
+                    return None;
+                }
+                let address = namespace_ip(device_slot(&device).expect("managed device slot"));
+                let guarded = cap.is_some_and(|cap| {
+                    tables
+                        .get(internet_guard_table(&device).as_str())
+                        .is_some_and(|actual| {
+                            matching_rules(actual, &internet_guard_rules(&device, address, cap))
+                        })
+                });
+                Some((device, (index, guarded)))
+            })
+            .collect();
+        for verified in verify_sandboxes(candidates) {
+            unverified.remove(&verified);
+        }
+    }
+    fence_startup_devices(&unverified)
+}
+
+fn fence_startup_devices(devices: &BTreeSet<String>) -> io::Result<()> {
+    if devices.is_empty() {
+        return Ok(());
+    }
+    // Force batch processing so a failing link operation does not skip later
+    // links. If the command fails, independently lower any remaining links.
+    let batch: String = devices
+        .iter()
+        .map(|device| {
+            format!(
+                "link set dev {device} alias {} down\n",
+                fenced_link_alias(device)
+            )
+        })
+        .collect();
+    if let Err(error) = feed(
+        startup_command("ip").args(["-force", "-batch", "-"]),
+        &batch,
+    ) {
+        eprintln!("could not mark and disable every unverified managed link: {error}");
+        fence_inventory_devices(devices.iter().map(String::as_str), lower_link)?;
+    }
+    Ok(())
+}
+
+pub(super) fn host_lock_held() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::WouldBlock,
+        "another node holds the host network lock",
+    )
+}
+
+fn startup_command(program: &str) -> Command {
+    let mut cmd = Command::new("timeout");
+    cmd.args(["--signal=KILL", "2s", program])
+        .env("LC_ALL", "C");
+    cmd
+}
+
+fn startup_links() -> io::Result<Vec<serde_json::Value>> {
+    let output =
+        output(startup_command("ip").args(["-j", "-d", "address", "show", "type", "veth"]))?;
+    parse_startup_links(&output)
+}
+
+fn fence_after_failed_dump(error: io::Error) -> io::Error {
+    match fence_links_without_dump() {
+        Ok(()) => error,
+        Err(fence) => io::Error::other(format!("{error}; fallback fencing failed: {fence}")),
+    }
+}
+
+fn parse_startup_links(output: &[u8]) -> io::Result<Vec<serde_json::Value>> {
+    let links: Vec<serde_json::Value> = serde_json::from_slice(output).map_err(io::Error::other)?;
+    if links.iter().any(|link| {
+        link["ifname"].as_str().is_none()
+            || link["flags"].as_array().is_none()
+            || link["ifindex"].as_u64().is_none()
+            || link["linkinfo"]["info_kind"] != "veth"
+    }) {
+        return Err(io::Error::other("invalid startup veth inventory"));
+    }
+    Ok(links)
+}
+
+struct SharedPolicy<'a> {
+    devices: BTreeSet<&'a str>,
+    links: BTreeSet<&'a str>,
+}
+
+impl SharedPolicy<'_> {
+    fn covers(&self, device: &str) -> bool {
+        self.devices.contains(device) && self.links.contains(device)
+    }
+}
+
+fn verified_shared_members(table: &str) -> Option<SharedPolicy<'_>> {
+    fn members<'a>(table: &'a str, name: &str) -> Option<&'a str> {
+        let (_, body) = table.split_once(&format!("set {name} {{"))?;
+        let (body, _) = body.split_once("\n\t}")?;
+        Some(
+            body.split_once("elements = {")
+                .and_then(|(_, elements)| elements.split_once('}'))
+                .map_or("", |(elements, _)| elements),
+        )
+    }
+    let devices = members(table, "sandbox_devices")?;
+    let links = members(table, "sandbox_links")?;
+    let mut tokens = table.split_whitespace();
+    let mut policy = Vec::new();
+    while let Some(token) = tokens.next() {
+        if token == "elements" && tokens.next() == Some("=") && tokens.next() == Some("{") {
+            for item in tokens.by_ref() {
+                if item == "}" {
+                    break;
+                }
+            }
+        } else {
+            policy.push(token);
+        }
+    }
+    if !policy
+        .into_iter()
+        .eq(shared_firewall_rules(&format!("{SLOT_NETWORK}/{SLOT_PREFIX}")).split_whitespace())
+    {
+        return None;
+    }
+    let devices = devices
+        .split(',')
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(|name| {
+            let name = name.strip_prefix('"')?.strip_suffix('"')?;
+            runtime_device(name).then_some(name)
+        })
+        .collect::<Option<_>>()?;
+    let links = links
+        .split(',')
+        .map(str::trim)
+        .filter(|link| !link.is_empty())
+        .map(|link| {
+            let (name, address) = link.split_once(" . ")?;
+            let name = name.strip_prefix('"')?.strip_suffix('"')?;
+            (address.parse::<Ipv4Addr>().ok()? == namespace_ip(device_slot(name).ok()?))
+                .then_some(name)
+        })
+        .collect::<Option<_>>()?;
+    Some(SharedPolicy { devices, links })
+}
+
 /// Owns the host network and cgroups even when nodes use different state paths.
 pub(super) struct HostNetwork {
     lock: File,
@@ -59,6 +266,14 @@ impl HostNetwork {
     }
 
     pub(super) fn lock(max_sandboxes: u32) -> io::Result<Self> {
+        let directory = Self::startup_lock()?.ok_or_else(host_lock_held)?;
+        fs::create_dir_all("/run/netns")?;
+        Ok(Self::new(directory, max_sandboxes))
+    }
+
+    /// Hold the same exclusive lock across preflight. A distinct lock would
+    /// let a manual invocation race a running node's network helpers.
+    pub(super) fn startup_lock() -> io::Result<Option<File>> {
         DirBuilder::new()
             .mode(0o700)
             .recursive(true)
@@ -73,11 +288,23 @@ impl HostNetwork {
                 "{HOST_LOCK_DIR} must be accessible only to root"
             )));
         }
-        directory.try_lock().map_err(|error| {
-            io::Error::other(format!("could not lock {HOST_LOCK_DIR}: {error}"))
-        })?;
-        fs::create_dir_all("/run/netns")?;
-        Ok(Self::new(directory, max_sandboxes))
+        match directory.try_lock() {
+            Ok(()) => Ok(Some(directory)),
+            Err(fs::TryLockError::WouldBlock) => Ok(None),
+            Err(fs::TryLockError::Error(error)) => Err(error),
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn with_test_sandbox_limit(&self, max_sandboxes: u32) -> Self {
+        Self::new(self.lock.try_clone().unwrap(), max_sandboxes)
+    }
+
+    pub(super) fn check_egress_capacity(&self, egress: &Egress) -> io::Result<()> {
+        if egress.mode == EgressMode::Internet {
+            self.internet.check_available()?;
+        }
+        Ok(())
     }
 
     fn command(&self, program: &str) -> Command {
@@ -106,6 +333,34 @@ impl HostNetwork {
             Err(_) if !host_device_exists(name)? => Ok(()),
             result => result,
         }
+    }
+
+    pub(super) fn fence_inventory_links(&self) -> io::Result<()> {
+        let links = output(
+            self.command("ip")
+                .args(["-j", "-d", "address", "show", "type", "veth"]),
+        )
+        .and_then(|links| parse_startup_links(&links))
+        .map_err(fence_after_failed_dump)?;
+        fence_inventory_devices(
+            links.iter().filter_map(open_runtime_link),
+            |device| match self.ip(&[
+                "link",
+                "set",
+                "dev",
+                device,
+                "alias",
+                &fenced_link_alias(device),
+                "down",
+            ]) {
+                Ok(()) => Ok(()),
+                Err(down) => self.remove_host_device(device).map_err(|remove| {
+                    io::Error::other(format!(
+                        "link down failed: {down}; link removal failed: {remove}"
+                    ))
+                }),
+            },
+        )
     }
 
     pub(super) fn has_firewall(&self) -> io::Result<bool> {
@@ -150,12 +405,33 @@ impl HostNetwork {
         departed: &[Network],
         reclaim: bool,
     ) -> io::Result<OrphanNetworks> {
-        let table = output(
-            self.command("nft")
-                .args(["-j", "list", "table", "inet", HOST_TABLE]),
-        )?;
-        let table: serde_json::Value = serde_json::from_slice(&table).map_err(io::Error::other)?;
-        let mut orphan_devices = orphan_firewall_devices(&table, networks)?;
+        let table = output(self.command("nft").args([
+            "--stateless",
+            "--numeric-priority",
+            "list",
+            "table",
+            "inet",
+            HOST_TABLE,
+        ]))?;
+        let table = std::str::from_utf8(&table).map_err(io::Error::other)?;
+        let shared = verified_shared_members(table)
+            .ok_or_else(|| io::Error::other("invalid live-upgrade shared host firewall"))?;
+        let expected: BTreeSet<_> = networks
+            .iter()
+            .map(|network| network.host_dev.as_str())
+            .collect();
+        if !expected.iter().all(|device| shared.covers(device)) {
+            return Err(io::Error::other(
+                "shared firewall is missing a live-upgrade survivor",
+            ));
+        }
+        let mut orphan_devices: BTreeSet<_> = shared
+            .devices
+            .union(&shared.links)
+            .copied()
+            .filter(|device| !expected.contains(device))
+            .map(str::to_owned)
+            .collect();
         let devices = managed_names(Path::new("/sys/class/net"), runtime_device)?;
         let netns = Path::new("/run/netns");
         let namespaces = managed_names(netns, |name| runtime_name(name, "pp-"))?;
@@ -186,7 +462,6 @@ impl HostNetwork {
                 "dev",
                 network.tap(),
             ])?;
-            network.ns(self, &["nft", "list", "table", "inet", "paperplanes"])?;
         }
         orphan_devices.extend(devices.difference(&protected_devices).cloned());
         let departed_devices: BTreeSet<_> =
@@ -248,47 +523,7 @@ impl HostNetwork {
         // External replies arrive addressed to the host's NAT IP. Reject
         // direct transit traffic before it can recreate a freed slot's tuples.
         let slot_range = format!("{SLOT_NETWORK}/{SLOT_PREFIX}");
-        self.nft(&format!(
-            r#"
-table inet {HOST_TABLE} {{
-    set sandbox_devices {{
-        type ifname;
-    }}
-    set sandbox_links {{
-        type ifname . ipv4_addr;
-    }}
-    chain prerouting {{
-        type filter hook prerouting priority raw; policy accept;
-        ip daddr {slot_range} drop
-        iifname . ip saddr @sandbox_links accept
-        ip saddr {slot_range} drop
-    }}
-    chain output {{
-        type filter hook output priority raw; policy accept;
-        ip daddr {slot_range} ip protocol != icmp drop
-        ip saddr {slot_range} ip protocol != icmp drop
-    }}
-    chain input {{
-        type filter hook input priority -10; policy accept;
-        iifname @sandbox_devices drop
-    }}
-    chain forward {{
-        type filter hook forward priority -10; policy accept;
-        iifname @sandbox_devices oifname @sandbox_devices drop
-        iifname @sandbox_devices ip daddr {{ {BLOCKED_IPV4} }} drop
-        iifname @sandbox_devices tcp flags & (fin | syn | rst | ack) != syn ct state new drop
-        iifname . ip saddr @sandbox_links ct direction original ct state {{ new, established }} accept
-        iifname @sandbox_devices drop
-        oifname . ip daddr @sandbox_links ct direction reply ct state {{ established, related }} accept
-        oifname @sandbox_devices drop
-    }}
-    chain nat {{
-        type nat hook postrouting priority srcnat; policy accept;
-        iifname . ip saddr @sandbox_links masquerade
-    }}
-}}
-"#
-        ))?;
+        self.nft(&shared_firewall_rules(&slot_range))?;
         self.clear_recovered_conntrack(&slot_range)
     }
 
@@ -593,7 +828,15 @@ impl Network {
             self.tap(), self.host_ip,
         ))?;
         self.ns(host, &["sysctl", "-qw", "net.ipv4.ip_forward=1"])?;
-        host.ip(&["link", "set", "dev", &self.host_dev, "up"])?;
+        host.ip(&[
+            "link",
+            "set",
+            "dev",
+            &self.host_dev,
+            "alias",
+            &runtime_link_alias(&self.host_dev),
+            "up",
+        ])?;
         let host_gro = output(
             host.command("ethtool")
                 .args(["-K", &self.host_dev, "gro", "on"]),
@@ -607,6 +850,17 @@ impl Network {
             "sandbox veth GRO configuration"
         );
         Ok(())
+    }
+
+    pub(super) fn apply_claimed_egress(
+        &self,
+        host: &HostNetwork,
+        egress: &Egress,
+    ) -> io::Result<()> {
+        if !link_is_up(&self.host_dev)? {
+            return Err(io::Error::other("warm sandbox host link is down"));
+        }
+        self.apply_egress(host, egress)
     }
 
     pub fn apply_egress(&self, host: &HostNetwork, egress: &Egress) -> io::Result<()> {
@@ -705,10 +959,111 @@ impl Network {
     ) -> io::Result<bool> {
         let dev = &self.host_dev;
         fence_link(
-            || host.ip(&["link", "set", "dev", dev, "down"]),
+            || {
+                if link_is_up(dev).unwrap_or(false) {
+                    host.ip(&[
+                        "link",
+                        "set",
+                        "dev",
+                        dev,
+                        "alias",
+                        &fenced_link_alias(dev),
+                        "down",
+                    ])
+                } else {
+                    host.ip(&["link", "set", "dev", dev, "down"])
+                }
+            },
             || host.remove_host_device(dev),
             stop_sandbox,
         )
+    }
+
+    pub(super) fn check_namespace_firewall(&self, host: &HostNetwork) -> io::Result<()> {
+        self.ns(host, &["nft", "list", "table", "inet", "paperplanes"])
+    }
+
+    pub(super) fn closed_policy_matches(&self, host: &HostNetwork, egress: &Egress) -> bool {
+        let Ok(Some(index)) = host_device_index(&self.host_dev) else {
+            return false;
+        };
+        let Ok(expected) = closed_policy(egress) else {
+            return false;
+        };
+        verify_off_rules(
+            host.command("ip").args(["netns", "exec", &self.namespace]),
+            u64::from(index),
+            &expected,
+        )
+    }
+
+    pub(super) fn recover_closed_policy(
+        &self,
+        host: &HostNetwork,
+        egress: &Egress,
+        idle_clone: bool,
+        fence: impl FnOnce() -> io::Result<bool>,
+    ) -> io::Result<()> {
+        let Some(index) = host_device_index(&self.host_dev)? else {
+            return Ok(());
+        };
+        let expected = closed_policy(egress);
+        let rules_match_expected = |expected: &str| {
+            verify_off_rules(
+                host.command("ip").args(["netns", "exec", &self.namespace]),
+                u64::from(index),
+                expected,
+            )
+        };
+        if !expected
+            .as_ref()
+            .is_ok_and(|policy| rules_match_expected(policy))
+        {
+            if !fence()? {
+                return Ok(());
+            }
+            let expected = expected?;
+            // Replace our tables atomically, then verify what the kernel
+            // installed before a fence may be lifted.
+            self.install_policy(host, &format!(
+                "destroy table inet {NAMESPACE_INTERNET_TABLE}\ndestroy table inet paperplanes\ndestroy table ip paperplanes\n{expected}"
+            ))?;
+            self.ns(host, &["conntrack", "-F"])?;
+            host.clear_conntrack(self.namespace_ip)?;
+            if !rules_match_expected(&expected) {
+                return Err(io::Error::other("could not verify restored Off firewall"));
+            }
+        }
+        let reopen = if idle_clone {
+            // An idle clone is host-owned and will be handed to a customer.
+            // Restore verified links even if ioctl fencing left no marker.
+            !link_is_up(&self.host_dev)?
+        } else {
+            let link = output(host.command("ip").args([
+                "-j",
+                "-d",
+                "link",
+                "show",
+                "dev",
+                &self.host_dev,
+            ]))?;
+            let link: Vec<serde_json::Value> =
+                serde_json::from_slice(&link).map_err(io::Error::other)?;
+            link.first()
+                .is_some_and(|link| link["ifalias"] == fenced_link_alias(&self.host_dev))
+        };
+        if reopen {
+            host.ip(&[
+                "link",
+                "set",
+                "dev",
+                &self.host_dev,
+                "alias",
+                &runtime_link_alias(&self.host_dev),
+                "up",
+            ])?;
+        }
+        Ok(())
     }
 
     pub(super) fn recover_internet_guard(
@@ -730,7 +1085,15 @@ impl Network {
             host.clear_conntrack(self.namespace_ip)?;
         }
         configure_interface()?;
-        host.ip(&["link", "set", "dev", dev, "up"])
+        host.ip(&[
+            "link",
+            "set",
+            "dev",
+            dev,
+            "alias",
+            &runtime_link_alias(dev),
+            "up",
+        ])
     }
 
     // Namespace NAT and host NAT use independent conntrack tables. Each
@@ -753,28 +1116,7 @@ impl Network {
     }
 
     fn internet_guard_policy(&self, connections: u32) -> String {
-        let dev = &self.host_dev;
-        tracking_policy(
-            &internet_guard_table(dev),
-            dev,
-            self.namespace_ip,
-            &self.internet_guard_forward(connections),
-        )
-    }
-
-    fn internet_guard_forward(&self, connections: u32) -> String {
-        let dev = &self.host_dev;
-        format!(
-            r#"    chain forward {{
-        type filter hook forward priority -20; policy accept;
-        iifname "{dev}" meta nfproto != ipv4 drop
-        iifname "{dev}" ip daddr {{ {BLOCKED_IPV4} }} drop
-        iifname "{dev}" meta l4proto {{ tcp, udp }} th dport 25 drop
-        iifname "{dev}" ct state new limit rate over 1024/second burst {INTERNET_BURST_PACKETS} packets drop
-        iifname "{dev}" ct state new ct count over {connections} drop
-    }}
-"#
-        )
+        internet_guard_rules(&self.host_dev, self.namespace_ip, connections)
     }
 
     fn namespace_internet_policy(&self) -> String {
@@ -785,7 +1127,7 @@ impl Network {
     pub(super) fn install_previous_internet_policy(&self, host: &HostNetwork) -> io::Result<()> {
         use std::fmt::Write as _;
         let table = internet_guard_table(&self.host_dev);
-        let forward = self.internet_guard_forward(PREVIOUS_INTERNET_CONNECTIONS);
+        let forward = internet_guard_forward(&self.host_dev, PREVIOUS_INTERNET_CONNECTIONS);
         host.nft(&format!(
             "destroy table inet {table}\ntable inet {table} {{\n{forward}}}"
         ))?;
@@ -894,6 +1236,50 @@ fn namespace_ip(slot: u16) -> Ipv4Addr {
     Ipv4Addr::new(198, 18, high, low + 2)
 }
 
+fn shared_firewall_rules(slot_range: &str) -> String {
+    format!(
+        r#"
+table inet {HOST_TABLE} {{
+    set sandbox_devices {{
+        type ifname
+    }}
+    set sandbox_links {{
+        type ifname . ipv4_addr
+    }}
+    chain prerouting {{
+        type filter hook prerouting priority -300; policy accept;
+        ip daddr {slot_range} drop
+        iifname . ip saddr @sandbox_links accept
+        ip saddr {slot_range} drop
+    }}
+    chain output {{
+        type filter hook output priority -300; policy accept;
+        ip daddr {slot_range} ip protocol != icmp drop
+        ip saddr {slot_range} ip protocol != icmp drop
+    }}
+    chain input {{
+        type filter hook input priority -10; policy accept;
+        iifname @sandbox_devices drop
+    }}
+    chain forward {{
+        type filter hook forward priority -10; policy accept;
+        iifname @sandbox_devices oifname @sandbox_devices drop
+        iifname @sandbox_devices ip daddr {{ {BLOCKED_IPV4} }} drop
+        iifname @sandbox_devices tcp flags & (fin | syn | rst | ack) != syn ct state new drop
+        iifname . ip saddr @sandbox_links ct direction original ct state {{ established, new }} accept
+        iifname @sandbox_devices drop
+        oifname . ip daddr @sandbox_links ct direction reply ct state {{ established, related }} accept
+        oifname @sandbox_devices drop
+    }}
+    chain nat {{
+        type nat hook postrouting priority 100; policy accept;
+        iifname . ip saddr @sandbox_links masquerade
+    }}
+}}
+"#
+    )
+}
+
 fn default_tap() -> String {
     TAP.into()
 }
@@ -902,6 +1288,54 @@ fn runtime_device(name: &str) -> bool {
     name.strip_prefix("ppv").is_some_and(|suffix| {
         suffix.len() == 11 && suffix.bytes().all(|byte| byte.is_ascii_hexdigit())
     })
+}
+
+fn open_runtime_link(link: &serde_json::Value) -> Option<&str> {
+    let device = link["ifname"].as_str()?;
+    let slot = device_slot(device).ok()?;
+    let up = link["flags"].as_array()?.iter().any(|flag| flag == "UP");
+    if !up
+        || link["linkinfo"]["info_kind"] != "veth"
+        || device.bytes().any(|byte| byte.is_ascii_uppercase())
+    {
+        return None;
+    }
+    if link["ifalias"] == runtime_link_alias(device) || link["ifalias"] == fenced_link_alias(device)
+    {
+        return Some(device);
+    }
+    // Links created by older versions carry the slot's reserved address
+    // before being brought up. A matching name alone does not identify them.
+    let mut host_ip = namespace_ip(slot).octets();
+    host_ip[3] -= 1;
+    let address = Ipv4Addr::from(host_ip).to_string();
+    link["addr_info"]
+        .as_array()?
+        .iter()
+        .any(|info| info["family"] == "inet" && info["prefixlen"] == 30 && info["local"] == address)
+        .then_some(device)
+}
+
+fn runtime_link_alias(device: &str) -> String {
+    format!("paperplanes:{device}")
+}
+
+fn fenced_link_alias(device: &str) -> String {
+    format!("paperplanes:fenced:{device}")
+}
+
+fn fence_inventory_devices<'a>(
+    devices: impl IntoIterator<Item = &'a str>,
+    mut fence: impl FnMut(&str) -> io::Result<()>,
+) -> io::Result<()> {
+    let mut failure = None;
+    for device in devices {
+        if let Err(error) = fence(device) {
+            tracing::error!(interface = %device, %error, "could not fence managed link after startup inventory failed");
+            failure.get_or_insert_with(|| io::Error::other(format!("{device}: {error}")));
+        }
+    }
+    failure.map_or(Ok(()), Err)
 }
 
 fn managed_names(directory: &Path, matches: impl Fn(&str) -> bool) -> io::Result<BTreeSet<String>> {
@@ -916,13 +1350,18 @@ fn managed_names(directory: &Path, matches: impl Fn(&str) -> bool) -> io::Result
 }
 
 fn host_device_exists(name: &str) -> io::Result<bool> {
+    host_device_index(name).map(|index| index.is_some())
+}
+
+fn host_device_index(name: &str) -> io::Result<Option<u32>> {
     let name = CString::new(name).map_err(io::Error::other)?;
-    if unsafe { libc::if_nametoindex(name.as_ptr()) } != 0 {
-        return Ok(true);
+    let index = unsafe { libc::if_nametoindex(name.as_ptr()) };
+    if index != 0 {
+        return Ok(Some(index));
     }
     let error = io::Error::last_os_error();
     match error.raw_os_error() {
-        Some(libc::ENODEV | libc::ENXIO) => Ok(false),
+        Some(libc::ENODEV | libc::ENXIO) => Ok(None),
         _ => Err(error),
     }
 }
@@ -966,63 +1405,6 @@ fn device_slot(device: &str) -> io::Result<u16> {
     u16::from_str_radix(&device[3..6], 16).map_err(io::Error::other)
 }
 
-fn orphan_firewall_devices(
-    table: &serde_json::Value,
-    networks: &[&Network],
-) -> io::Result<BTreeSet<String>> {
-    let invalid = || io::Error::other("invalid live-upgrade shared host firewall");
-    let items = table["nftables"].as_array().ok_or_else(invalid)?;
-    for chain in ["prerouting", "output", "input", "forward", "nat"] {
-        if !items.iter().any(|item| item["chain"]["name"] == chain) {
-            return Err(invalid());
-        }
-    }
-    let elements = |name| {
-        let set = &items
-            .iter()
-            .find(|item| item["set"]["name"] == name)
-            .ok_or_else(invalid)?["set"];
-        set.get("elem").map_or(Ok(&[][..]), |value| {
-            value.as_array().map(Vec::as_slice).ok_or_else(invalid)
-        })
-    };
-    let devices = elements("sandbox_devices")?
-        .iter()
-        .map(|value| value.as_str().ok_or_else(invalid))
-        .collect::<io::Result<BTreeSet<_>>>()?;
-    let mut links = BTreeSet::new();
-    for element in elements("sandbox_links")? {
-        let [device, address] = element["concat"]
-            .as_array()
-            .map(Vec::as_slice)
-            .ok_or_else(invalid)?
-        else {
-            return Err(invalid());
-        };
-        let device = device.as_str().ok_or_else(invalid)?;
-        if address.as_str().and_then(|address| address.parse().ok())
-            != Some(namespace_ip(device_slot(device)?))
-        {
-            return Err(invalid());
-        }
-        links.insert(device);
-    }
-    let expected: BTreeSet<_> = networks
-        .iter()
-        .map(|network| network.host_dev.as_str())
-        .collect();
-    if !expected.is_subset(&devices) || !expected.is_subset(&links) {
-        return Err(io::Error::other(
-            "shared firewall is missing a live-upgrade survivor",
-        ));
-    }
-    Ok(devices
-        .union(&links)
-        .filter(|device| !expected.contains(**device))
-        .map(|device| (*device).to_owned())
-        .collect())
-}
-
 fn runtime_name(name: &str, prefix: &str) -> bool {
     name.strip_prefix(prefix)
         .is_some_and(|suffix| suffix.len() == 32 && Uuid::parse_str(suffix).is_ok())
@@ -1060,6 +1442,29 @@ fn failed_link_down_removes_the_link_or_stops_the_sandbox() {
     assert!(stopped.get());
 }
 
+fn internet_guard_rules(device: &str, address: Ipv4Addr, connections: u32) -> String {
+    tracking_policy(
+        &internet_guard_table(device),
+        device,
+        address,
+        &internet_guard_forward(device, connections),
+    )
+}
+
+fn internet_guard_forward(dev: &str, connections: u32) -> String {
+    format!(
+        r#"    chain forward {{
+        type filter hook forward priority -20; policy accept;
+        iifname "{dev}" meta nfproto != ipv4 drop
+        iifname "{dev}" ip daddr {{ {BLOCKED_IPV4} }} drop
+        iifname "{dev}" meta l4proto {{ tcp, udp }} th dport 25 drop
+        iifname "{dev}" ct state new limit rate over 1024/second burst {INTERNET_BURST_PACKETS} packets drop
+        iifname "{dev}" ct state new ct count over {connections} drop
+    }}
+"#
+    )
+}
+
 fn internet_guard_table(device: &str) -> String {
     format!("paperplanes_{device}")
 }
@@ -1073,6 +1478,10 @@ pub(super) fn check_internet_image(egress: &Egress, protocol: u32) -> io::Result
     Ok(())
 }
 
+pub(super) fn internet_admission_error(error: &io::Error) -> Option<crate::VmmError> {
+    InternetCapacity::admission_error(error)
+}
+
 fn internet_connections(host: &HostNetwork, egress: &Egress) -> io::Result<u32> {
     if egress.mode == EgressMode::Internet {
         return host.internet.connections();
@@ -1084,7 +1493,59 @@ fn rules_match(command: &mut Command, expected: &str) -> bool {
     output(command)
         .ok()
         .and_then(|rules| String::from_utf8(rules).ok())
-        .is_some_and(|rules| rules.split_whitespace().eq(expected.split_whitespace()))
+        .is_some_and(|rules| matching_rules(&rules, expected))
+}
+
+fn closed_policy(egress: &Egress) -> io::Result<String> {
+    if egress.mode == EgressMode::Internet {
+        return Err(io::Error::other("expected an Off egress policy"));
+    }
+    namespace_policy(egress, 0)
+}
+
+pub(super) fn startup_off_rules_match(namespace: &File, host_index: u64, egress: &Egress) -> bool {
+    let Ok(expected) = closed_policy(egress) else {
+        return false;
+    };
+    // Pin the namespace across both queries. The uplink must belong to the
+    // exact host veth inspected earlier, not merely an Off-configured VM.
+    let path = format!(
+        "--net=/proc/{}/fd/{}",
+        std::process::id(),
+        namespace.as_raw_fd()
+    );
+    verify_off_rules(
+        startup_command("nsenter").args([&path, "--"]),
+        host_index,
+        &expected,
+    )
+}
+
+fn verify_off_rules(command: &mut Command, host_index: u64, expected: &str) -> bool {
+    let result = output(command.args([
+        "sh",
+        "-ec",
+        "ip -j -d link show dev uplink; exec nft --stateless --numeric-priority list ruleset",
+    ]));
+    result.is_ok_and(|result| {
+        let Ok(result) = std::str::from_utf8(&result) else {
+            return false;
+        };
+        let Some((link, rules)) = result.split_once('\n') else {
+            return false;
+        };
+        let Ok(links) = serde_json::from_str::<Vec<serde_json::Value>>(link) else {
+            return false;
+        };
+        links.first().is_some_and(|link| {
+            link["linkinfo"]["info_kind"] == "veth"
+                && link["link_index"].as_u64() == Some(host_index)
+        }) && matching_rules(rules, expected)
+    })
+}
+
+fn matching_rules(rules: &str, expected: &str) -> bool {
+    rules.split_whitespace().eq(expected.split_whitespace())
 }
 
 fn internet_egress_rules(connections: u32) -> String {
@@ -1116,7 +1577,14 @@ fn egress_rules(egress: &Egress, connections: u32) -> io::Result<String> {
                 "Firecracker egress rules require an IPv4 address or CIDR",
             ));
         };
-        writeln!(rules, r#"iifname "{TAP}" oifname "{UPLINK}" ip saddr {GUEST_IP} ip daddr {address}/{prefix} tcp dport {} ct state {{ new, established }} accept"#, rule.port)
+        let mask = u32::MAX.checked_shl(u32::from(32 - prefix)).unwrap_or(0);
+        let network = Ipv4Addr::from(u32::from(address) & mask);
+        let destination = if prefix == 32 {
+            network.to_string()
+        } else {
+            format!("{network}/{prefix}")
+        };
+        writeln!(rules, r#"iifname "{TAP}" oifname "{UPLINK}" ip saddr {GUEST_IP} ip daddr {destination} tcp dport {} ct state {{ established, new }} accept"#, rule.port)
             .expect("writing to a string succeeds");
     }
     Ok(rules)
@@ -1128,17 +1596,17 @@ fn namespace_policy(egress: &Egress, connections: u32) -> io::Result<String> {
         r#"
 table inet paperplanes {{
     chain prerouting {{
-        type filter hook prerouting priority raw; policy accept;
+        type filter hook prerouting priority -300; policy accept;
         iifname "{TAP}" meta nfproto != ipv4 drop
         iifname "{TAP}" ip saddr != {GUEST_IP} drop
         iifname "{TAP}" ip daddr {{ {BLOCKED_IPV4} }} drop
         iifname "{TAP}" meta l4proto {{ tcp, udp }} th dport {{ 0, 25 }} drop
     }}
     chain input {{
-        type filter hook input priority filter; policy drop;
+        type filter hook input priority 0; policy drop;
     }}
     chain forward {{
-        type filter hook forward priority filter; policy drop;
+        type filter hook forward priority 0; policy drop;
         iifname "{TAP}" tcp flags & (fin | syn | rst | ack) != syn ct state new drop
         iifname "{TAP}" ct direction original jump egress
         iifname "{UPLINK}" oifname "{TAP}" ip daddr {GUEST_IP} ct direction reply ct state {{ established, related }} accept
@@ -1148,7 +1616,7 @@ table inet paperplanes {{
 }}
 table ip paperplanes {{
     chain nat {{
-        type nat hook postrouting priority srcnat; policy accept;
+        type nat hook postrouting priority 100; policy accept;
         oifname "{UPLINK}" ip saddr {GUEST_IP} masquerade
     }}
 }}
@@ -1201,6 +1669,46 @@ mod tests {
         },
         thread,
     };
+
+    #[test]
+    fn inventory_fences_only_up_runtime_veths() {
+        let mut link = serde_json::json!({
+            "ifname": "ppv001aabbccdd",
+            "flags": ["UP"],
+            "linkinfo": {"info_kind": "veth"},
+            "addr_info": [{"family": "inet", "local": "198.18.0.5", "prefixlen": 30}]
+        });
+        assert_eq!(open_runtime_link(&link), Some("ppv001aabbccdd"));
+        for (pointer, unrelated) in [
+            ("/ifname", serde_json::json!("ppv001aabbccDD")),
+            ("/linkinfo/info_kind", serde_json::json!("dummy")),
+            ("/addr_info/0/local", serde_json::json!("198.18.0.1")),
+            ("/flags", serde_json::json!(["LOWER_UP"])),
+        ] {
+            let field = link.pointer_mut(pointer).unwrap();
+            let original = std::mem::replace(field, unrelated);
+            assert!(open_runtime_link(&link).is_none());
+            *link.pointer_mut(pointer).unwrap() = original;
+        }
+        link["addr_info"] = serde_json::json!([]);
+        assert!(open_runtime_link(&link).is_none());
+        link["ifalias"] = serde_json::json!("paperplanes:ppv001aabbccdd");
+        assert_eq!(open_runtime_link(&link), Some("ppv001aabbccdd"));
+    }
+
+    #[test]
+    fn a_failed_inventory_fence_does_not_skip_later_devices() {
+        let mut attempted = Vec::new();
+        let result = fence_inventory_devices(["one", "two", "three"], |device| {
+            attempted.push(device.to_owned());
+            if device == "two" {
+                return Err(io::Error::other("test link failure"));
+            }
+            Ok(())
+        });
+        assert_eq!(attempted, ["one", "two", "three"]);
+        assert_eq!(result.unwrap_err().to_string(), "two: test link failure");
+    }
 
     #[test]
     fn finds_recovered_transit_addresses_in_both_directions() {

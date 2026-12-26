@@ -168,6 +168,31 @@ async fn request(
     app.clone().oneshot(request).await.unwrap()
 }
 
+// Expiry runs on a timer, so it can be late on a busy machine.
+const EXPIRY_WAIT: Duration = Duration::from_secs(20);
+
+async fn expired_sandbox(app: &Router, target: &wire::Target) -> wire::Sandbox {
+    tokio::time::timeout(EXPIRY_WAIT, async {
+        loop {
+            let sandbox: wire::Sandbox = posted(
+                app,
+                GET_PATH,
+                MANAGEMENT,
+                wire::Get {
+                    target: target.clone(),
+                },
+            )
+            .await;
+            if sandbox.state == wire::SandboxState::Expired {
+                break sandbox;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the sandbox expires")
+}
+
 async fn posted<T: DeserializeOwned>(
     app: &Router,
     path: &str,
@@ -586,16 +611,7 @@ async fn lease_changes_expiry_and_scoped_deletes_replay_once() {
         StatusCode::NOT_FOUND
     );
 
-    tokio::time::sleep(Duration::from_millis(1300)).await;
-    let expired: wire::Sandbox = posted(
-        app,
-        GET_PATH,
-        MANAGEMENT,
-        wire::Get {
-            target: target.clone(),
-        },
-    )
-    .await;
+    let expired = expired_sandbox(app, &target).await;
     assert_eq!(expired.state, wire::SandboxState::Expired);
     assert_eq!(expired.revision, 3);
     patch.mutation_id = "late-edit".into();
@@ -779,16 +795,7 @@ async fn retired_disks_keep_their_quota_until_authorized_deletion() {
         StatusCode::FORBIDDEN
     );
 
-    tokio::time::sleep(Duration::from_millis(1100)).await;
-    let expired: wire::Sandbox = posted(
-        &app,
-        GET_PATH,
-        MANAGEMENT,
-        wire::Get {
-            target: original.target.clone(),
-        },
-    )
-    .await;
+    let expired = expired_sandbox(&app, &original.target).await;
     assert_eq!(expired.state, wire::SandboxState::Expired);
     drop(app);
     let store = open_store(&db).await;
@@ -997,15 +1004,22 @@ async fn thirty_two_expiries_release_disk_and_keep_visible_metadata() {
                 .await,
             );
         }
-        tokio::time::sleep(Duration::from_millis(1100)).await;
-        let inventory = disk_inventory(&app, true).await;
-        let items = inventory["items"].as_array().unwrap();
-        assert_eq!(items.len(), (batch + 1) * 16);
-        assert!(
-            items
-                .iter()
-                .all(|item| item["state"] == "expired" && item["disk_released"] == true)
-        );
+        tokio::time::timeout(EXPIRY_WAIT, async {
+            loop {
+                let inventory = disk_inventory(&app, true).await;
+                let items = inventory["items"].as_array().unwrap();
+                assert_eq!(items.len(), (batch + 1) * 16);
+                if items
+                    .iter()
+                    .all(|item| item["state"] == "expired" && item["disk_released"] == true)
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("every sandbox expires and releases its disk");
     }
     ready(posted(&app, CREATE_PATH, MANAGEMENT, unique_create(32, 60)).await);
     let legacy: wire::InventoryPage =

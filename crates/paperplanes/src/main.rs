@@ -160,9 +160,22 @@ enum Command {
     },
 }
 
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn Error>> {
+fn main() -> Result<(), Box<dyn Error>> {
     let cli = Cli::parse();
+    #[cfg(target_os = "linux")]
+    if let Command::Node {
+        sandbox_dir,
+        firecracker,
+        max_sandboxes,
+        ..
+    } = &cli.command
+    {
+        pp_vmm::firecracker::fence_node_startup_networks(
+            sandbox_dir,
+            firecracker,
+            max_sandboxes.get(),
+        )?;
+    }
     let targets = tracing_targets(std::env::var("RUST_LOG").as_deref().unwrap_or(""));
     // Install tracing directly. The log bridge would forward raw node HTTP trace dumps.
     tracing::subscriber::set_global_default(
@@ -174,6 +187,13 @@ async fn main() -> Result<(), Box<dyn Error>> {
             ))
             .with(targets),
     )?;
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?
+        .block_on(run(cli))
+}
+
+async fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
     match cli.command {
         Command::CheckState { database } => {
             if !database.is_file() {
@@ -390,7 +410,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         }
         Command::Version { upgrade_compat } => {
             #[cfg(target_os = "linux")]
-            let node_protocol = "v2-reattach-7";
+            let node_protocol = pp_api::NODE_PROTOCOL_REATTACH;
             #[cfg(not(target_os = "linux"))]
             let node_protocol = pp_api::NODE_PROTOCOL_VERSION;
             if upgrade_compat {

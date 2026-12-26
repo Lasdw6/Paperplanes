@@ -16,7 +16,7 @@ from pathlib import Path
 GUEST_PROTOCOL = re.compile(r"^[1-9][0-9]*$")
 DIGEST = re.compile(r"^[0-9a-f]{64}$")
 NODE_PROTOCOL = "v2"
-NODE_PROTOCOL_REATTACH = "v2-reattach-7"
+NODE_PROTOCOL_REATTACH = "v2-reattach-8"
 BINARY = Path("/usr/local/bin/paperplanes")
 FIRECRACKER = Path("/usr/local/bin/firecracker")
 
@@ -214,11 +214,13 @@ def installed_node_protocol() -> str:
     output = subprocess.run(
         [str(BINARY), "version"], capture_output=True, text=True, check=False
     )
-    text = output.stdout + output.stderr
-    if f"node protocol {NODE_PROTOCOL_REATTACH})" in text:
-        return NODE_PROTOCOL_REATTACH
-    if f"node protocol {NODE_PROTOCOL})" in text:
-        return NODE_PROTOCOL
+    if output.returncode == 0:
+        protocol = re.fullmatch(
+            rf"paperplanes [^\r\n]+ \(runtime API [^,]+, node protocol ({re.escape(NODE_PROTOCOL)}(?:-reattach-[0-9]+)?)\)",
+            output.stdout.strip(),
+        )
+        if protocol:
+            return protocol.group(1)
     raise ValueError("could not determine installed node protocol")
 
 
@@ -239,10 +241,13 @@ def read_installed(
 
 
 def live_upgrade_compatible(installed: InstalledRuntime, release: ReleaseCompat) -> tuple[bool, str | None]:
-    if installed.node_protocol != NODE_PROTOCOL_REATTACH:
+    if installed.node_protocol == NODE_PROTOCOL:
         return False, "installed runtime predates live reattach; drain before upgrading"
-    if installed.node_protocol != release.node_protocol:
-        return False, "node protocol mismatch"
+    if installed.node_protocol != NODE_PROTOCOL_REATTACH or installed.node_protocol != release.node_protocol:
+        return False, (
+            f"node protocol mismatch (installed {installed.node_protocol}, release {release.node_protocol}); "
+            "drain before upgrading"
+        )
     if installed.guest_protocol != release.guest_protocol:
         return (
             False,

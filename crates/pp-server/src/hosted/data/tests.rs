@@ -569,7 +569,7 @@ async fn authenticated_guest_queue_errors_release_the_active_registration() {
     let target = &grant.target;
     let (_, client, jwk) = new_key();
     let thumbprint = jws::thumbprint(&jwk);
-    let verifier = Verifier::new(trust(new_key().2)).unwrap();
+    let verifier = Arc::new(Verifier::new(trust(new_key().2)).unwrap());
     let mut store = Store::in_memory("hosted-guest-queue").unwrap();
     seed(&mut store, &fixtures, target, Some(thumbprint.clone()), now);
     let mut host = lifecycle_state(
@@ -590,34 +590,38 @@ async fn authenticated_guest_queue_errors_release_the_active_registration() {
         crate::guest_slots::GuestSlots::with_limits("test", 1, 1, Duration::from_millis(500))
             .with_sandbox_limits(4, 4),
     );
-    let token = verifier
-        .session
-        .sign(
-            &wire::SessionHeader {
-                alg: "ES256".into(),
-                typ: jws::SESSION.into(),
-                kid: verifier.session_kid.clone(),
-            },
-            &wire::TokenClaims {
-                iss: ORIGIN.into(),
-                aud: jws::AUDIENCE.into(),
-                account_id: target.account_id.clone(),
-                host_id: target.host_id.clone(),
-                sub: target.sandbox_id,
-                generation: target.generation,
-                operations: vec![wire::DataOperation::Exec],
-                cnf: wire::Confirmation { jkt: thumbprint },
-                grant_id: grant.grant_id.clone(),
-                jti: Uuid::new_v4().to_string(),
-                iat: now / 1000,
-                nbf: now / 1000,
-                exp: now / 1000 + 60,
-            },
-        )
-        .unwrap();
+    let issue_token = |exp| {
+        verifier
+            .session
+            .sign(
+                &wire::SessionHeader {
+                    alg: "ES256".into(),
+                    typ: jws::SESSION.into(),
+                    kid: verifier.session_kid.clone(),
+                },
+                &wire::TokenClaims {
+                    iss: ORIGIN.into(),
+                    aud: jws::AUDIENCE.into(),
+                    account_id: target.account_id.clone(),
+                    host_id: target.host_id.clone(),
+                    sub: target.sandbox_id,
+                    generation: target.generation,
+                    operations: vec![wire::DataOperation::Exec],
+                    cnf: wire::Confirmation {
+                        jkt: thumbprint.clone(),
+                    },
+                    grant_id: grant.grant_id.clone(),
+                    jti: Uuid::new_v4().to_string(),
+                    iat: now / 1000,
+                    nbf: now / 1000,
+                    exp,
+                },
+            )
+            .unwrap()
+    };
     let state = DataState {
         host,
-        verifier: Arc::new(verifier),
+        verifier: Arc::clone(&verifier),
         active: Arc::new(Mutex::new(Vec::new())),
         credentials: Arc::new(HostedDataCredentials {
             trust_admin: RuntimeToken::new("signers").unwrap(),
@@ -626,7 +630,7 @@ async fn authenticated_guest_queue_errors_release_the_active_registration() {
     };
     let app = data_router(state.clone());
     let route = format!("{PREFIX}{}/exec", target.sandbox_id);
-    let request = || {
+    let request = |token: &str| {
         Request::post(&route)
             .header(header::AUTHORIZATION, format!("DPoP {token}"))
             .header(header::CONTENT_TYPE, "application/json")
@@ -638,16 +642,17 @@ async fn authenticated_guest_queue_errors_release_the_active_registration() {
                     "POST",
                     &format!("{ORIGIN}{route}"),
                     now / 1000,
-                    Some(&token),
+                    Some(token),
                     None,
                 ),
             )
             .body(Body::from(r#"{"argv":["true"]}"#))
             .unwrap()
     };
+    let token = issue_token(now / 1000 + 60);
     let check = |status, code, retry| {
         let app = app.clone();
-        let request = request();
+        let request = request(&token);
         let active = Arc::clone(&state.active);
         async move {
             let response = app.oneshot(request).await.unwrap();
@@ -714,6 +719,95 @@ async fn authenticated_guest_queue_errors_release_the_active_registration() {
     drop(running);
     check(StatusCode::SERVICE_UNAVAILABLE, "result_unavailable", None).await;
 
+    struct StalledBody;
+    impl http_body::Body for StalledBody {
+        type Data = Bytes;
+        type Error = std::convert::Infallible;
+
+        fn poll_frame(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
+            std::task::Poll::Pending
+        }
+    }
+
+    let expires = now_ms().unwrap() / 1000 + 2;
+    let short_token = issue_token(expires);
+    let assert_expired = |response: Response| async {
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        let bytes = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<wire::DataError>(&bytes)
+                .unwrap()
+                .code,
+            "invalid_token"
+        );
+    };
+    let mut slow_body = request(&short_token);
+    *slow_body.body_mut() = Body::new(StalledBody);
+
+    let mut queue_state = state.clone();
+    queue_state.host.app.guests = Arc::new(crate::guest_slots::GuestSlots::with_limits(
+        "test",
+        1,
+        1,
+        Duration::from_secs(5),
+    ));
+    let mut blocker = queue_state
+        .host
+        .app
+        .guests
+        .acquire(Uuid::new_v4(), crate::guest_slots::GuestClass::Exec, None)
+        .await
+        .unwrap();
+    blocker.dispatch().unwrap();
+    let (slow, queued) = tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::join!(
+            app.clone().oneshot(slow_body),
+            data_router(queue_state).oneshot(request(&short_token))
+        )
+    })
+    .await
+    .unwrap();
+    assert_expired(slow.unwrap()).await;
+    assert_expired(queued.unwrap()).await;
+    drop(blocker);
+    assert!(state.active.lock().unwrap().is_empty());
+
+    // Exercise both middleware checks around a handler that returns after
+    // the exp claim. A second HTTP request with the same token must fail.
+    let expires = now_ms().unwrap() / 1000 + 2;
+    let short_token = issue_token(expires);
+    let long_exec = Router::new()
+        .route(
+            &format!("{PREFIX}{{id}}/exec"),
+            post(move || async move {
+                let remaining = (expires * 1000 + 10).saturating_sub(now_ms().unwrap());
+                tokio::time::sleep(Duration::from_millis(remaining)).await;
+                Json(json!({ "exit_code": 124, "timed_out": true, "stdout": "", "stderr": "" }))
+            }),
+        )
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            require_data_proof,
+        ));
+    let response = long_exec.oneshot(request(&short_token)).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let result = axum::body::to_bytes(response.into_body(), 4096)
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::from_slice::<ExecResult>(&result)
+            .unwrap()
+            .timed_out,
+        Some(true)
+    );
+    assert!(state.active.lock().unwrap().is_empty());
+    assert_expired(app.oneshot(request(&short_token)).await.unwrap()).await;
+
     // Hold a handler open after the real proof middleware has registered it.
     // Revocation must cancel that handler and wait for its receiver to close.
     let entered = Arc::new(tokio::sync::Notify::new());
@@ -732,7 +826,7 @@ async fn authenticated_guest_queue_errors_release_the_active_registration() {
             state.clone(),
             require_data_proof,
         ));
-    let result = tokio::spawn(open.oneshot(request()));
+    let result = tokio::spawn(open.oneshot(request(&token)));
     tokio::time::timeout(Duration::from_secs(2), entered.notified())
         .await
         .unwrap();
