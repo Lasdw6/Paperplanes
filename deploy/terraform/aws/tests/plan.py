@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 from required_actions import check_plan_actions
+from fleet_contract import CAPACITIES, fleet_nodes
 
 MODULE = Path(__file__).resolve().parents[1]
 CLI = MODULE / "deployment.py"
@@ -160,6 +161,45 @@ def check_pilot_plan(root, manifest, case):
     print(f"Pilot {case}: {len(resources)} Terraform resource types, tagged host and v1 handoff")
 
 
+def check_managed_fleet_plan(root, pilot):
+    deployment = pilot["deployment"]
+    deployment.update(contract_version=2, host_count=2, fleet_identity="dd7670e4-beb1-4d82-bd3f-00336a151111",
+                      instance_type="c8i.2xlarge", virtualization="nested", **CAPACITIES["c8i.2xlarge"],
+                      additional_nodes={"n02": {"instance_type": "c7i.metal-24xl", "virtualization": "metal",
+                                                **CAPACITIES["c7i.metal-24xl"]}})
+    tfvars = root / "fleet.tfvars.json"
+    tfvars.write_text(json.dumps(pilot), encoding="utf-8")
+    saved = root / "fleet.tfplan"
+    run(root, "terraform", "plan", "-input=false", "-refresh=false", "-no-color", f"-var-file={tfvars}", f"-out={saved}")
+    plan = json.loads(run(root, "terraform", "show", "-json", str(saved)))
+    changes = [row for row in plan["resource_changes"] if row["mode"] == "managed"]
+    # The provider action inventory describes the managed public-endpoint API
+    # calls. The fleet contract tests check their expanded resource scope.
+    check_plan_actions({row["type"] for row in changes}, set(configured_reads(plan["configuration"]["root_module"])),
+                       {**deployment, "contract_version": 1})
+    instances = {row["address"]: row["change"]["after"] for row in changes if row["type"] == "aws_instance"}
+    nodes = fleet_nodes(deployment)
+    assert instances.keys() == {node["address"] for node in nodes}
+    for node in nodes:
+        value = instances[node["address"]]
+        assert value["instance_type"] == node["instance_type"] and value["availability_zone"] == node["zone"]
+        assert value["volume_tags"]["PaperplanesHost"] == node["host_id"]
+        if node["virtualization"] == "nested":
+            assert value["cpu_options"][0]["nested_virtualization"] == "enabled"
+        else:
+            assert not value.get("cpu_options")
+        assert value["ebs_block_device"][0]["volume_size"] == node["sandbox_volume_gib"]
+    report = json.loads(run(root, sys.executable, str(CLI), "summary", str(saved)))
+    for shared in ("aws_nat_gateway", "aws_lb", "aws_acm_certificate"):
+        assert sum(resource["type"] == shared for resource in report["resources"]) == 1
+    total = report["monthly_base_estimate_usd"]["on_demand"]
+    unpriced = [resource["address"] for resource in report["resources"] if resource["monthly_usd"]["on_demand"] is None]
+    assert not unpriced, f"Unpriced managed fleet resources: {unpriced}"
+    assert total > 3000
+    assert report["rates_as_of"] == "2026-12-24"
+    print("Managed fleet: mixed saved plan pins both nodes and quotes one shared network.")
+
+
 def main():
     # Deliberately isolate this process from any AWS account or configured endpoint.
     for name in list(os.environ):
@@ -245,6 +285,8 @@ def main():
                       "certificate_mode": "acm-dns", "public_zone_id": "ZPUBLIC1", "managed_public_zone": True},
         )
         check_pilot_plan(root, pilot, "public")
+        fleet = json.loads(json.dumps(pilot))
+        check_managed_fleet_plan(root, fleet)
         pilot["deployment"]["endpoint"]["hostname"] = "another.example.org"
         tfvars = root / "mismatched-zone.tfvars.json"
         tfvars.write_text(json.dumps(pilot), encoding="utf-8")

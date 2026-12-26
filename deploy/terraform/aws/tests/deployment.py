@@ -24,6 +24,8 @@ from required_actions import local_decision
 
 
 def check_fleet_contract(files):
+    on_demand = commands.PRICES["regions"]["us-east-2"]["instances"]
+    assert all(on_demand.get(kind, {}).get("on_demand", 0) > 0 for kind in CAPACITIES)
     document = json.loads((MODULE / "deployment-v1.example.json").read_text())
     deployment = document["deployment"]
     deployment.update(contract_version=2, host_count=2, fleet_identity="dd7670e4-beb1-4d82-bd3f-00336a151111",
@@ -36,6 +38,7 @@ def check_fleet_contract(files):
     with contextlib.redirect_stdout(io.StringIO()) as output:
         commands.compile_manifest(SimpleNamespace(manifest=manifest))
     assert json.loads(output.getvalue()) == document
+    check_state_seed(deployment, files)
 
     def denied(callback):
         try:
@@ -86,7 +89,8 @@ def check_fleet_contract(files):
     approval = {"format": "paperplanes.fleet.execution.v2", "action": "apply", "plan_sha256": plan_hash,
                 "deployment_sha256": commands.deployment_digest(deployment), "nodes": [primary, metal],
                 "delete_targets": [], "receipt_sha256": None, "aws_account_id": deployment["account_id"],
-                "region": deployment["region"], "installation": deployment["name"], "state_lineage": None, "state_serial": 0,
+                "region": deployment["region"], "installation": deployment["name"],
+                "state_lineage": deployment["fleet_identity"], "state_serial": 0,
                 "expires_at_ms": int(time.time() * 1000) + 60_000,
                 "changes": [{"address": node["address"], "action": "create"} for node in (primary, metal)]}
 
@@ -99,14 +103,18 @@ def check_fleet_contract(files):
     with patch.object(commands, "terraform", return_value=json.dumps(approved)), \
          patch.object(commands, "current_backend", return_value=commands.backend_config(deployment["state"])), \
          patch.object(commands, "aws", return_value={"Account": deployment["account_id"]}), \
-         patch.object(commands, "deployed_state", return_value={"lineage": "", "serial": 0}) as state, \
+         patch.object(commands, "deployed_state", return_value={"lineage": deployment["fleet_identity"], "serial": 0}) as state, \
          patch.object(commands.subprocess, "run") as apply_call, contextlib.redirect_stdout(io.StringIO()) as output:
         args = apply_args(approval)
         denied(lambda: commands.apply_approved(SimpleNamespace(**{**vars(args), "approval_sha256": "0" * 64})))
         denied(lambda: commands.apply_approved(apply_args({**approval, "nodes": [metal, primary]})))
         denied(lambda: commands.apply_approved(apply_args({**approval, "state_serial": 1})))
         apply_call.assert_not_called()
+        state.assert_not_called()
+        state.return_value["serial"] = 1
+        denied(lambda: commands.apply_approved(apply_args(approval)))
         state.assert_called_once()
+        state.return_value["serial"] = 0
         commands.apply_approved(apply_args(approval))
         apply_call.assert_called_once()
         assert json.loads(output.getvalue())["applied"] is True
@@ -152,6 +160,45 @@ def check_fleet_contract(files):
     ]
     retry["prior_state"] = {"values": {"root_module": {"resources": prior_resources}}}
     assert fleet_retry(approved, retry) == [{"node_id": "n02", "replaces": None}]
+    with_attachments, residual_attachment = deepcopy(approved), deepcopy(retry)
+    for node in (primary, metal):
+        type_name = "aws_lb_target_group_attachment"
+        registration = f'module.host.{type_name}.node["{node["node_id"]}"]'
+        with_attachments["resource_changes"].append({"address": registration, "mode": "managed", "type": type_name, "change": {
+            "actions": ["create"], "before": None, "after": {"port": None},
+            "after_unknown": {"id": True, "target_id": True, "target_group_arn": True},
+        }})
+    group = 'module.host.aws_lb_target_group.node["n02"]'
+    registration = deepcopy(with_attachments["resource_changes"][-1])
+    registration["change"]["after"]["target_group_arn"] = "fixture-group-n02"
+    del registration["change"]["after_unknown"]["target_group_arn"]
+    residual_attachment["resource_changes"].append(registration)
+    residual_attachment["prior_state"]["values"]["root_module"]["resources"].append(
+        {"address": group, "mode": "managed", "values": {"arn": "fixture-group-n02"}})
+    assert fleet_retry(with_attachments, residual_attachment) == [{"node_id": "n02", "replaces": None}]
+    registration["change"]["after"]["target_group_arn"] = "another-group"
+    denied(lambda: fleet_retry(with_attachments, residual_attachment))
+    registration["address"] = with_attachments["resource_changes"][-2]["address"]
+    denied(lambda: fleet_retry(with_attachments, residual_attachment))
+    residual_path = files / "residual-fleet.tfplan"
+    residual_path.write_bytes(b"saved missing node plan")
+    dispatch = files / "fleet-dispatch.json"
+    args = apply_args({**approval, "expires_at_ms": 0})
+    dispatch.write_text(json.dumps(args.approval_sha256), encoding="utf-8")
+    args.original, args.original_sha256, args.dispatch = args.plan, args.sha256, dispatch
+    args.plan, args.sha256 = residual_path, hashlib.sha256(residual_path.read_bytes()).hexdigest()
+    with patch.object(commands, "terraform", side_effect=lambda *_args: json.dumps(
+             retry if Path(_args[-1]).name == "retry.tfplan" else approved)), \
+         patch.object(commands, "current_backend", return_value=commands.backend_config(deployment["state"])), \
+         patch.object(commands, "aws", return_value={"Account": deployment["account_id"]}), \
+         patch.object(commands, "deployed_state", return_value={"lineage": "different-state", "serial": 2}) as state, \
+         patch.object(commands.subprocess, "run") as retry_call, contextlib.redirect_stdout(io.StringIO()) as output:
+        denied(lambda: commands.apply_fleet_retry(args))
+        retry_call.assert_not_called()
+        state.return_value["lineage"] = deployment["fleet_identity"]
+        commands.apply_fleet_retry(args)
+        retry_call.assert_called_once()
+        assert json.loads(output.getvalue())["nodes"] == [{"node_id": "n02", "replaces": None}]
     for change in (
         lambda doc: doc["resource_changes"][1]["change"]["after"].update(subnet_id="subnet-00000000000000002"),
         lambda doc: doc["resource_changes"][1]["change"]["after"].update(instance_type="c8i.4xlarge"),
@@ -517,7 +564,13 @@ def check_state_seed(deployment, files):
         assert command[command.index("--key") + 1] == fields["key"]
         assert command[command.index("--if-none-match") + 1] == "*"
         assert command[command.index("--expected-bucket-owner") + 1] == deployment["account_id"]
-        assert Path(command[command.index("--body") + 1]).read_bytes() == b""
+        payload = Path(command[command.index("--body") + 1]).read_bytes()
+        if deployment.get("contract_version") == 2:
+            seed = json.loads(payload)
+            assert seed["version"] == 4 and seed["serial"] == 0
+            assert seed["lineage"] == deployment["fleet_identity"] and not seed["resources"] and not seed["outputs"]
+        else:
+            assert payload == b""
 
     for responses, expected in (
         ([cli_return(0)], True),

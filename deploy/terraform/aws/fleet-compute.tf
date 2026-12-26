@@ -2,6 +2,7 @@ resource "aws_instance" "node" {
   for_each                    = local.active_fleet
   ami                         = var.deployment.ami_id
   instance_type               = each.value.instance_type
+  availability_zone           = var.deployment.availability_zones[0]
   subnet_id                   = local.host_subnet
   vpc_security_group_ids      = [aws_security_group.host.id]
   key_name                    = aws_key_pair.operator.key_name

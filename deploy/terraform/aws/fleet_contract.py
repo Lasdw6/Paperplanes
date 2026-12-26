@@ -96,15 +96,10 @@ def prior_values(module):
         yield from prior_values(child)
 
 
-def same_create(original, candidate, prior):
+def same_create(original, candidate, prior, references):
     before, after = (dict(change["after"]) for change in (original, candidate))
     unknown_before, unknown_after = (dict(change["after_unknown"]) for change in (original, candidate))
-    dependencies = {
-        "subnet_id": ("module.host.aws_subnet.host[0]", "id", False),
-        "vpc_security_group_ids": ("module.host.aws_security_group.host", "id", True),
-        "iam_instance_profile": ("module.host.aws_iam_instance_profile.host", "name", False),
-    }
-    for attribute, (address, field, plural) in dependencies.items():
+    for attribute, (address, field, plural) in references.items():
         # A previously unknown reference may resolve only to the corresponding
         # resource in this state. Configuration equality binds the reference itself.
         value = prior.get(address, {}).get(field)
@@ -158,6 +153,12 @@ def fleet_retry(approved, candidate):
     nodes = {node["address"]: node for node in fleet_nodes(deployment)}
     approved_changes, candidate_changes = map(managed_changes, (approved, candidate))
     prior = dict(prior_values(candidate.get("prior_state", {}).get("values", {}).get("root_module", {})))
+    instance_references = {
+        "subnet_id": ("module.host.aws_subnet.host[0]", "id", False),
+        "vpc_security_group_ids": ("module.host.aws_security_group.host", "id", True),
+        "iam_instance_profile": ("module.host.aws_iam_instance_profile.host", "name", False),
+    }
+    attachments = {}
     pending = {}
     for address, row in candidate_changes.items():
         change = row["change"]
@@ -165,9 +166,12 @@ def fleet_retry(approved, candidate):
         if actions == ["no-op"]:
             continue
         original = approved_changes.get(address)
+        if row.get("type") == "aws_lb_target_group_attachment":
+            attachments[address] = (row, original)
+            continue
         if (address not in nodes or row.get("type") != "aws_instance" or not original
                 or original["type"] != "aws_instance" or original["change"]["actions"] != ["create"]
-                or not same_create(original["change"], change, prior)):
+                or not same_create(original["change"], change, prior, instance_references)):
             raise ValueError("The residual plan exceeds the approved fleet changes.")
         node = nodes[address]
         instance = None
@@ -184,6 +188,22 @@ def fleet_retry(approved, candidate):
         else:
             raise ValueError("A retry may only create a missing node or replace its tainted instance.")
         pending[address] = {"node_id": node["node_id"], "replaces": instance}
+    # An absent instance's original target registration can be absent too.
+    # The group must already exist and the registration can only be for that node.
+    registration_targets = {
+        f'module.host.aws_lb_target_group_attachment.node["{item["node_id"]}"]': item["node_id"]
+        for item in pending.values() if item["replaces"] is None
+    }
+    for address, (row, original) in attachments.items():
+        key = registration_targets.get(address)
+        group = f'module.host.aws_lb_target_group.node["{key}"]'
+        change = row["change"]
+        if (not key or not original or original["type"] != row["type"] or original["change"]["actions"] != ["create"]
+                or change["actions"] != ["create"] or change.get("before") is not None or address in prior
+                or change.get("replace_paths") or change["after_unknown"].get("target_id") is not True
+                or change["after_unknown"].get("target_group_arn") or not prior.get(group, {}).get("arn")
+                or not same_create(original["change"], change, prior, {"target_group_arn": (group, "arn", False)})):
+            raise ValueError("The residual target registration differs from the approved missing node.")
     for address in nodes:
         if address not in candidate_changes and address not in prior:
             raise ValueError("The residual plan omitted an approved node.")

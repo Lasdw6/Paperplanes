@@ -152,11 +152,16 @@ def seed_state(args):
     deployment = read_json(args.manifest)["deployment"]
     state = backend_config(deployment["state"])
     account = backend_account(deployment)
-    # Terraform 1.14 treats a zero-length object as empty state. In a bucket
-    # with prefix-scoped ListBucket, an absent object can return AccessDenied.
+    # In a bucket with prefix-scoped ListBucket, an absent object can return
+    # AccessDenied. Give a fleet a pinned lineage before its first plan.
     with tempfile.TemporaryDirectory(prefix="paperplanes-state-seed-") as scratch:
         empty = Path(scratch) / "empty-state"
-        empty.touch()
+        if deployment.get("contract_version") == 2:
+            fleet_nodes(deployment)
+            empty.write_text(json.dumps({"version": 4, "terraform_version": "1.14.3", "serial": 0,
+                                         "lineage": deployment["fleet_identity"], "outputs": {}, "resources": []}), encoding="utf-8")
+        else:
+            empty.touch()
         command_line = [
             *aws_cli(state["region"]), "s3api", "put-object",
             "--bucket", state["bucket"], "--key", state["key"], "--body", str(empty),
@@ -271,7 +276,9 @@ def costs(plan):
         "endpoint": deployment["endpoint"]["mode"],
         "data_origin": f"https://{deployment['endpoint']['hostname']}",
         "currency": PRICES["currency"],
-        "rates_as_of": PRICES["as_of"],
+        "rates_as_of": (PRICES["guided_on_demand_as_of"] if deployment.get("pin_agent_capacity")
+                        and deployment["region"] == "us-east-2" and deployment.get("purchase") == "on-demand"
+                        else PRICES["as_of"]),
         "price_sources": PRICES["sources"],
         "hours_per_month": hours,
         "monthly_known_subtotal_usd": {mode: usd(price) for mode, price in total.items()},
@@ -362,13 +369,14 @@ def fleet_approval_matches(approved, deployment, nodes):
             == (deployment["account_id"], deployment["region"], deployment["name"]))
 
 
-def check_fleet_apply(args, plan, deployment):
+def check_fleet_apply(args, plan, deployment, *, resume=False):
     approved = fleet_approval(args)
     nodes = fleet_nodes(deployment)
     if (not fleet_approval_matches(approved, deployment, nodes) or approved.get("action") != "apply"
             or approved.get("plan_sha256") != args.sha256 or approved.get("delete_targets") != []
             or approved.get("receipt_sha256") is not None
-            or type(approved.get("expires_at_ms")) is not int or approved["expires_at_ms"] <= int(time.time() * 1000)
+            or (approved.get("state_lineage"), approved.get("state_serial")) != (deployment["fleet_identity"], 0)
+            or type(approved.get("expires_at_ms")) is not int or not resume and approved["expires_at_ms"] <= int(time.time() * 1000)
             or "fleet_active_nodes" in deployment):
         raise ValueError("The fleet approval does not match the saved initial apply.")
     planned = [row for row in plan["resource_changes"] if row["mode"] == "managed"
@@ -476,6 +484,37 @@ def apply_approved(args):
         print(json.dumps({"schema_version": 1, "plan_sha256": args.sha256, "applied": True}))
 
 
+def apply_fleet_retry(args):
+    if read_json(args.dispatch) != args.approval_sha256:
+        raise ValueError("A retry requires the original dispatched fleet approval.")
+    with tempfile.TemporaryDirectory(prefix="paperplanes-approved-retry-") as scratch:
+        original_path, retry_path = (Path(scratch) / name for name in ("original.tfplan", "retry.tfplan"))
+        for path, source, expected in ((original_path, args.original, args.original_sha256),
+                                       (retry_path, args.plan, args.sha256)):
+            data = source.read_bytes()
+            if hashlib.sha256(data).hexdigest() != expected:
+                raise ValueError("The fleet retry plans do not match their supplied fingerprints.")
+            path.write_bytes(data)
+        original = json.loads(terraform("show", "-json", str(original_path)))
+        retry = json.loads(terraform("show", "-json", str(retry_path)))
+        deployment = original["variables"]["deployment"]["value"]
+        approval = check_fleet_apply(argparse.Namespace(**{**vars(args), "sha256": args.original_sha256}),
+                                     original, deployment, resume=True)
+        pending = fleet_retry(original, retry)
+        if not pending or any(node["replaces"] is not None for node in pending):
+            raise ValueError("This retry requires missing instances. A tainted instance must be fenced and verified absent first.")
+        state = deployed_state()
+        if (current_backend() != backend_config(deployment["state"])
+                or state["lineage"] != approval["state_lineage"]
+                or state["serial"] < approval["state_serial"]):
+            raise ValueError("The runtime backend or state lineage no longer matches the original fleet approval.")
+        if aws(deployment["region"], "sts", "get-caller-identity")["Account"] != deployment["account_id"]:
+            raise ValueError("AWS credentials do not match the saved fleet account.")
+        subprocess.run(["terraform", "apply", "-input=false", "-lock-timeout=5m", "-no-color", str(retry_path)],
+                       stdout=sys.stderr, check=True)
+    print(json.dumps({"schema_version": 1, "plan_sha256": args.sha256, "applied": True, "nodes": pending}))
+
+
 
 EC2_INVENTORY = {
     "aws_instance": ("describe-instances", "Instances", "InstanceId", "instance-id"),
@@ -570,6 +609,9 @@ def receipt(args):
             raise ValueError("The Terraform state does not have this installation's ownership tags.")
     if version == 2:
         nodes = fleet_instances(deployment, hosts)
+        tainted = fleet_instances(deployment, [instance["attributes"] for resource in state["resources"]
+            if resource["mode"] == "managed" and resource["type"] == "aws_instance"
+            for instance in resource["instances"] if instance.get("status") == "tainted"])
     else:
         if len(hosts) > 1 or (not hosts and not guided):
             raise ValueError("Expected at most one host owned by this installation.")
@@ -604,7 +646,7 @@ def receipt(args):
     print(json.dumps({
         "schema_version": 3 if version == 2 else 2, "name": deployment["name"], "region": region,
         "account_id": account, "partition": partition,
-        **({"nodes": nodes} if version == 2 else {"instance_id": host["id"] if host else None}),
+        **({"nodes": nodes, "tainted_nodes": sorted(tainted)} if version == 2 else {"instance_id": host["id"] if host else None}),
         "backend": backend, "lineage": state["lineage"], "serial": state["serial"],
         "records": records, "ids": ids,
     }, indent=2))
@@ -839,6 +881,15 @@ def main():
     reduction.add_argument("before", type=Path)
     reduction.add_argument("plan", type=Path)
     reduction.set_defaults(handler=review_fleet_reduction)
+    retry_apply = subcommands.add_parser("apply-fleet-retry")
+    retry_apply.add_argument("original", type=Path)
+    retry_apply.add_argument("plan", type=Path)
+    retry_apply.add_argument("--original-sha256", required=True)
+    retry_apply.add_argument("--sha256", required=True)
+    retry_apply.add_argument("--approval-manifest", type=Path, required=True)
+    retry_apply.add_argument("--approval-sha256", required=True)
+    retry_apply.add_argument("--dispatch", type=Path, required=True, help="The controller's durable original dispatch receipt.")
+    retry_apply.set_defaults(handler=apply_fleet_retry)
     for action in ("apply-approved", "destroy"):
         subparser = subcommands.add_parser(action)
         subparser.add_argument("plan", type=Path)
