@@ -97,7 +97,7 @@ def check_fleet_contract(files):
     def apply_args(value):
         raw = json.dumps(value).encode()
         approval_path.write_bytes(raw)
-        return SimpleNamespace(plan=plan_bytes, sha256=plan_hash, receipt=None, approval_manifest=approval_path,
+        return SimpleNamespace(plan=plan_bytes, sha256=plan_hash, receipt=None, receipt_sha256=value.get("receipt_sha256"), approval_manifest=approval_path,
                                approval_sha256=hashlib.sha256(raw).hexdigest())
 
     with patch.object(commands, "terraform", return_value=json.dumps(approved)), \
@@ -146,6 +146,21 @@ def check_fleet_contract(files):
     edited = deepcopy(residual)
     edited["resource_changes"][0]["change"]["before"]["id"] = "i-11111111111111111"
     denied(lambda: commands.check_fleet_destroy(args, edited, deployment, before))
+    for retained in (primary, metal):
+        instance_row = {**previous, "instance_type": retained["instance_type"],
+                        "tags": {**previous["tags"], "PaperplanesNode": retained["node_id"],
+                                 "PaperplanesHost": retained["host_id"]}}
+        for egress in ("runtime-profile", "internet"):
+            active = {**deployment, "fleet_active_nodes": [retained["node_id"]], "guest_egress": egress}
+            active_receipt = {**before, "nodes": fleet_instances(active, [instance_row])}
+            assert list(active_receipt["nodes"]) == [retained["node_id"]]
+            bound = {**removal, "deployment_sha256": commands.deployment_digest(active),
+                     "delete_targets": [{"address": retained["address"], "id": instance}, removed]}
+            destroy = {"resource_changes": [{**residual["resource_changes"][0], "address": retained["address"],
+                        "change": {"actions": ["delete"], "before": instance_row, "after": None}}]}
+            commands.check_fleet_destroy(apply_args(bound), destroy, active, active_receipt)
+            denied(lambda: commands.check_fleet_destroy(
+                apply_args({**bound, "nodes": [retained]}), destroy, active, active_receipt))
 
     retry = deepcopy(approved)
     retry["resource_changes"][0]["change"]["actions"] = ["no-op"]
@@ -160,6 +175,48 @@ def check_fleet_contract(files):
     ]
     retry["prior_state"] = {"values": {"root_module": {"resources": prior_resources}}}
     assert fleet_retry(approved, retry) == [{"node_id": "n02", "replaces": None}]
+    computed = deepcopy(retry)
+    group = "module.host.aws_security_group.host"
+    public_group = "module.host.aws_security_group.public[0]"
+    balancer = "module.host.aws_lb.public[0]"
+    target_group = 'module.host.aws_lb_target_group.node["n02"]'
+    public_arn = "arn:aws:elasticloadbalancing:us-east-2:123456789012:loadbalancer/app/example/1234567890123456"
+    public_id = "sg-00000000000000001"
+    before_ingress = {"id": "sg-00000000000000002", "ingress": []}
+    after_ingress = {**before_ingress, "ingress": [{"protocol": "tcp", "from_port": 8083,
+                      "to_port": 8083, "security_groups": [public_id]}]}
+    before_target = {"id": "fixture-target", "load_balancer_arns": []}
+    after_target = {**before_target, "load_balancer_arns": [public_arn]}
+    computed["prior_state"]["values"]["root_module"]["resources"].extend(
+        {"address": address, "mode": "managed", "values": data} for address, data in (
+            (group, after_ingress), (public_group, {"id": public_id}), (balancer, {"arn": public_arn}), (target_group, after_target)))
+    computed["resource_drift"] = [
+        {"address": address, "mode": "managed", "type": kind, "change": {
+            "actions": ["update"], "before": before, "after": after}}
+        for address, kind, before, after in ((group, "aws_security_group", before_ingress, after_ingress),
+                                            (target_group, "aws_lb_target_group", before_target, after_target))
+    ]
+    assert fleet_retry(approved, computed) == [{"node_id": "n02", "replaces": None}]
+    after_ingress["ingress"][0]["from_port"] = 22
+    denied(lambda: fleet_retry(approved, computed))
+    surviving_retry = deepcopy(retry)
+    surviving_retry["variables"]["deployment"]["value"]["fleet_active_nodes"] = ["n02"]
+    surviving_retry["resource_changes"].pop(0)
+    denied(lambda: fleet_retry(approved, surviving_retry))
+    assert fleet_retry(approved, surviving_retry, active_nodes=["n02"]) == [{"node_id": "n02", "replaces": None}]
+    surviving_retry["resource_changes"].append(launch(primary))
+    denied(lambda: fleet_retry(approved, surviving_retry, active_nodes=["n02"]))
+    larger = deepcopy(approved)
+    larger_deployment = larger["variables"]["deployment"]["value"]
+    larger_deployment["host_count"] = 3
+    larger_deployment["additional_nodes"]["n03"] = deepcopy(larger_deployment["additional_nodes"]["n02"])
+    third = fleet_nodes(larger_deployment)[2]
+    larger["resource_changes"].append(launch(third))
+    keep_primary_and_third = deepcopy(retry)
+    keep_primary_and_third["variables"]["deployment"]["value"] = {**larger_deployment, "fleet_active_nodes": ["n01", "n03"]}
+    keep_primary_and_third["resource_changes"][1]["address"] = third["address"]
+    assert fleet_retry(larger, keep_primary_and_third, active_nodes=["n01", "n03"]) == [
+        {"node_id": "n03", "replaces": None}]
     with_attachments, residual_attachment = deepcopy(approved), deepcopy(retry)
     for node in (primary, metal):
         type_name = "aws_lb_target_group_attachment"
@@ -237,6 +294,21 @@ def check_fleet_contract(files):
     drift = deepcopy(reduced)
     drift["resource_drift"] = [launch(primary)]
     denied(lambda: fleet_reduction(deployment, drift))
+    stopped = deepcopy(reduced)
+    refreshed = {**initial, "instance_state": "stopped"}
+    stopped["resource_drift"] = [stopped["resource_changes"][0] | {"change": {
+        "actions": ["update"], "before": {**initial, "instance_state": "running"}, "after": refreshed,
+    }}]
+    stopped["resource_changes"][0]["change"]["before"] = refreshed
+    stopped["prior_state"]["values"]["root_module"]["resources"][0]["values"] = refreshed
+    assert fleet_reduction(deployment, stopped) == fleet_reduction(deployment, reduced)
+    stopped["resource_drift"][0]["change"]["before"]["ami"] = "ami-00000000000000000"
+    denied(lambda: fleet_reduction(deployment, stopped))
+    missing = deepcopy(reduced)
+    missing["resource_drift"] = missing["resource_changes"]
+    missing["resource_changes"] = []
+    missing["prior_state"]["values"]["root_module"]["resources"] = []
+    assert fleet_reduction(deployment, missing) == {"removed_nodes": [primary], "delete_targets": []}
     edited = deepcopy(reduced)
     edited["variables"]["deployment"]["value"]["vpc_cidr"] = "10.90.0.0/16"
     denied(lambda: fleet_reduction(deployment, edited))

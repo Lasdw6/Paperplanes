@@ -141,15 +141,70 @@ def same_create(original, candidate, prior, references):
             and original.get("after_sensitive", {}) == candidate.get("after_sensitive", {}))
 
 
-def fleet_retry(approved, candidate):
+def drift_only(change, attribute):
+    before, after = change.get("before"), change.get("after")
+    return (change.get("actions") == ["update"] and isinstance(before, dict) and isinstance(after, dict)
+            and {key for key in before.keys() | after.keys() if before.get(key) != after.get(key)} == {attribute})
+
+
+def computed_fleet_drift(row, prior, node_ids):
+    """Recognize computed references derived from the existing fleet resources."""
+    address, change = row["address"], row["change"]
+    after = change.get("after")
+    if row.get("mode") != "managed" or after is None or after != prior.get(address):
+        return False
+    if row["type"] == "aws_lb_target_group" and address in {
+            f'module.host.aws_lb_target_group.node["{key}"]' for key in node_ids}:
+        arn = prior.get("module.host.aws_lb.public[0]", {}).get("arn")
+        return (bool(arn) and drift_only(change, "load_balancer_arns")
+                and all(value in ([], [arn]) for value in (
+                    change["before"].get("load_balancer_arns"), after.get("load_balancer_arns"))))
+
+    host, public = "module.host.aws_security_group.host", "module.host.aws_security_group.public[0]"
+    if (row["type"] != "aws_security_group" or address not in (host, public)
+            or not drift_only(change, "ingress") or change["before"].get("ingress") not in (None, [])):
+        return False
+    rules = after.get("ingress")
+    if not isinstance(rules, list) or len(rules) != 1 or not isinstance(rules[0], dict):
+        return False
+    rule = rules[0]
+    alb_group = prior.get(public, {}).get("id")
+    if address == host and not alb_group:
+        return False
+    port = 8083 if address == host else 443
+    return (rule.get("protocol") == "tcp" and rule.get("from_port") == port and rule.get("to_port") == port
+            and rule.get("cidr_blocks", []) == ([] if address == host else ["0.0.0.0/0"])
+            and rule.get("security_groups", []) == ([alb_group] if address == host else [])
+            and not any(rule.get(key) for key in ("self", "ipv6_cidr_blocks", "prefix_list_ids")))
+
+
+def target_instance_drift(deployment, row, node, prior):
+    change = row["change"]
+    if row.get("mode") != "managed" or row.get("type") != "aws_instance" or not isinstance(change.get("before"), dict):
+        return False
+    if node["node_id"] not in fleet_instances(deployment, [change["before"]]):
+        return False
+    if change["actions"] == ["delete"]:
+        return change.get("after") is None and row["address"] not in prior
+    return (drift_only(change, "instance_state") and change["after"]["instance_state"] in ("stopping", "stopped")
+            and change["after"] == prior.get(row["address"]))
+
+
+def fleet_retry(approved, candidate, *, active_nodes=None):
     """Return the exact EC2 work a residual plan would need, or deny it."""
     for plan in (approved, candidate):
         if (plan.get("errored") or plan.get("complete") is not True or plan.get("deferred_changes")
                 or plan.get("action_invocations") or not isinstance(plan.get("configuration"), dict)):
             raise ValueError("A fleet retry requires complete saved Terraform plans.")
-    if approved["configuration"] != candidate["configuration"] or approved["variables"] != candidate["variables"]:
+    variables = approved["variables"]
+    deployment = variables["deployment"]["value"]
+    if active_nodes is not None:
+        if "fleet_active_nodes" in deployment or not 0 < len(active_nodes) < deployment["host_count"]:
+            raise ValueError("A reduced retry requires a smaller set of the original approved nodes.")
+        deployment = {**deployment, "fleet_active_nodes": active_nodes}
+        variables = {**variables, "deployment": {**variables["deployment"], "value": deployment}}
+    if approved["configuration"] != candidate["configuration"] or variables != candidate["variables"]:
         raise ValueError("A fleet retry cannot change Terraform configuration or pinned values.")
-    deployment = approved["variables"]["deployment"]["value"]
     nodes = {node["address"]: node for node in fleet_nodes(deployment)}
     approved_changes, candidate_changes = map(managed_changes, (approved, candidate))
     prior = dict(prior_values(candidate.get("prior_state", {}).get("values", {}).get("root_module", {})))
@@ -209,12 +264,11 @@ def fleet_retry(approved, candidate):
             raise ValueError("The residual plan omitted an approved node.")
     for row in candidate.get("resource_drift", []):
         address = row["address"]
-        if (address not in pending or pending[address]["replaces"] is not None
-                or row["change"]["actions"] != ["delete"]):
+        if computed_fleet_drift(row, prior, [node["node_id"] for node in nodes.values()]):
+            continue
+        if (address not in pending or not target_instance_drift(deployment, row, nodes[address], prior)
+                or (pending[address]["replaces"] is None) != (row["change"]["actions"] == ["delete"])):
             raise ValueError("Concurrent drift requires a new fleet approval.")
-        before = fleet_instances(deployment, [row["change"]["before"]])
-        if pending[address]["node_id"] not in before:
-            raise ValueError("The missing instance does not match its approved node.")
     return [pending[address] for address in nodes if address in pending]
 
 
@@ -250,7 +304,13 @@ def fleet_reduction(deployment, candidate):
         if row["type"] == "aws_instance" and targets[address] not in fleet_instances(deployment, [change["before"]]):
             raise ValueError("The deleted instance does not match its reviewed node identity.")
         deleted[address] = change["before"]["id"]
-    if expected != deleted.keys() or candidate.get("resource_drift"):
+    removed_instances = {previous[key]["address"]: previous[key] for key in removed}
+    for row in candidate.get("resource_drift", []):
+        node = removed_instances.get(row["address"])
+        if (not computed_fleet_drift(row, prior, previous)
+                and not (node and target_instance_drift(deployment, row, node, prior))):
+            raise ValueError("The reduction detected drift outside the removed nodes.")
+    if expected != deleted.keys():
         raise ValueError("The reduction omitted node resources or detected drift. Reconcile before approval.")
     return {"removed_nodes": [previous[key] for key in sorted(removed)],
             "delete_targets": [{"address": address, "id": deleted[address]} for address in sorted(deleted)]}

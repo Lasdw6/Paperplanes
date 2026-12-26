@@ -333,7 +333,7 @@ def review_fleet_retry(args):
             path = Path(scratch) / f"{name}.tfplan"
             path.write_bytes(data)
             plans.append(json.loads(terraform("show", "-json", str(path))))
-        changes = fleet_retry(*plans)
+        changes = fleet_retry(*plans, active_nodes=getattr(args, "active_node", None))
     print(json.dumps({"schema_version": 1, "approved_plan_sha256": approved_digest,
                       "retry_plan_sha256": retry_digest, "nodes": changes}, indent=2))
 
@@ -567,7 +567,7 @@ def apply_fleet_retry(args):
         deployment = original["variables"]["deployment"]["value"]
         approval = check_fleet_apply(argparse.Namespace(**{**vars(args), "sha256": args.original_sha256}),
                                      original, deployment, resume=True)
-        pending = fleet_retry(original, retry)
+        pending = fleet_retry(original, retry, active_nodes=getattr(args, "active_node", None))
         if not pending or any(node["replaces"] is not None for node in pending):
             raise ValueError("This retry requires missing instances. A tainted instance must be fenced and verified absent first.")
         state = deployed_state()
@@ -943,6 +943,7 @@ def main():
     retry.add_argument("retry", type=Path)
     retry.add_argument("--approved-sha256", required=True)
     retry.add_argument("--retry-sha256", required=True)
+    retry.add_argument("--active-node", action="append", help="A surviving node from the verified fleet membership.")
     retry.set_defaults(handler=review_fleet_retry)
     reduction = subcommands.add_parser("review-fleet-reduction")
     reduction.add_argument("before", type=Path)
@@ -961,6 +962,7 @@ def main():
     retry_apply.add_argument("plan", type=Path)
     retry_apply.add_argument("--original-sha256", required=True)
     retry_apply.add_argument("--sha256", required=True)
+    retry_apply.add_argument("--active-node", action="append", help="A surviving node from the verified fleet membership.")
     retry_apply.add_argument("--approval-manifest", type=Path, required=True)
     retry_apply.add_argument("--approval-sha256", required=True)
     retry_apply.add_argument("--dispatch", type=Path, required=True, help="The controller's durable original dispatch receipt.")
