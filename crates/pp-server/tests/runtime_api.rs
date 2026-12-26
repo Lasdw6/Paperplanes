@@ -288,12 +288,15 @@ async fn create_rejects_invalid_catalog_vcpus_and_request_overrides_before_reser
 async fn concurrent_creates_enforce_the_profile_and_server_caps() {
     let dir = tempfile::tempdir().unwrap();
     let mut profiles = pp_profile::built_in_profiles().unwrap();
-    profiles
+    let agent = profiles
         .iter_mut()
         .find(|profile| profile.id == "agent")
-        .unwrap()
-        .admission
-        .max_per_node = NonZeroU32::MIN;
+        .unwrap();
+    agent.admission.max_per_node = NonZeroU32::MIN;
+    // The bundled pool is larger than this cap. Let it follow the cap instead.
+    if let pp_profile::StartMode::Warm { pool_size, .. } = &mut agent.start {
+        *pool_size = None;
+    }
     // Both contenders for the last slot need a supported launch mode.
     let mut alternate = profiles
         .iter()

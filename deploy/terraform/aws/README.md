@@ -2,6 +2,15 @@
 
 For automated deployments, use the [versioned Terraform contract for Pilot](PILOT.md).
 
+## Release notes
+
+Upgrading an existing standalone deployment to the module with hardware-scaled
+capacity changes the runtime host's EC2 user data. Terraform replaces the
+instance because `user_data_replace_on_change` is enabled. Its sandbox EBS
+volume is set to delete on termination. Review the replacement in the saved
+plan and back up any sandbox data you need before applying. Guided setup uses
+immutable module pins for existing installations.
+
 Follow the [AWS hosted runtime guide](../../../docs/aws-hosted.md) from account
 setup through enrollment and sandbox creation. The [root configuration](root)
 uses a customer-owned S3 backend with DynamoDB locking. To call the module

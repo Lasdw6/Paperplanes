@@ -46,6 +46,7 @@ def check_plan(root, deployment, case):
         "aws_iam_role_policy.session", "aws_vpc_security_group_egress_rule.host_https",
     }
     assert host["associate_public_ip_address"] is False
+    assert (host.get("timeouts") or {}).get("create") == ("30m" if deployment.get("virtualization", "metal") == "metal" else None)
     expiry = deployment.get("test_expires_at")
     for item in (host["tags"], host["volume_tags"]):
         assert item.get("PaperplanesTestExpiresAt") == expiry
@@ -128,6 +129,20 @@ def check_pilot_plan(root, manifest, case):
                 assert resource["tags"][key] == value
     host = resources["aws_instance"]
     assert host["volume_tags"]["ppr.owner"] == deployment["owner"]
+    if deployment.get("pin_agent_capacity"):
+        disk = host["ebs_block_device"][0]
+        for attribute, field in (("volume_size", "sandbox_volume_gib"), ("iops", "sandbox_volume_iops"),
+                                 ("throughput", "sandbox_volume_throughput")):
+            assert disk[attribute] == deployment[field]
+        cloud_config = gzip.decompress(base64.b64decode(host["user_data_base64"])).decode()
+        # yamlencode quotes the compact JSON written by cloud-init.
+        cloud_config = cloud_config.replace(r'\"', '"')
+        assert f'"max_sandboxes":{deployment["max_sandboxes"]}' in cloud_config
+        assert '"pin_agent_capacity":true' in cloud_config
+        report = json.loads(run(root, sys.executable, str(CLI), "summary", str(plan_path)))
+        sandbox = next(row for row in report["resources"] if row["address"].endswith("ebs_block_device"))
+        expected = (.08 * disk["volume_size"] + .005 * (disk["iops"] - 3000) + .04 * (disk["throughput"] - 125))
+        assert sandbox["monthly_usd"]["on_demand"] == round(expected, 2)
     template = resources["aws_launch_template"]
     assert template["tag_specifications"][0]["resource_type"] == "network-interface"
     assert template["tag_specifications"][0]["tags"]["ppr.owner"] == deployment["owner"]

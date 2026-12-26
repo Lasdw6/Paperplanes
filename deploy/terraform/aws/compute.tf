@@ -5,15 +5,16 @@ locals {
         path        = "/etc/paperplanes-bootstrap.json"
         permissions = "0600"
         content = jsonencode({
-          endpoint_mode  = var.deployment.endpoint.mode
-          data_origin    = local.data_origin
-          hostname       = local.hostname
-          region         = var.deployment.region
-          max_sandboxes  = var.deployment.max_sandboxes
-          sandbox_gib    = var.deployment.sandbox_volume_gib
-          runtime        = { for key, value in var.deployment.runtime : key => value if value != null }
-          pilot          = var.deployment.pilot
-          spot_log_group = one(aws_cloudwatch_log_group.spot[*].name)
+          endpoint_mode      = var.deployment.endpoint.mode
+          data_origin        = local.data_origin
+          hostname           = local.hostname
+          region             = var.deployment.region
+          max_sandboxes      = var.deployment.max_sandboxes
+          pin_agent_capacity = var.deployment.pin_agent_capacity
+          sandbox_gib        = var.deployment.sandbox_volume_gib
+          runtime            = { for key, value in var.deployment.runtime : key => value if value != null }
+          pilot              = var.deployment.pilot
+          spot_log_group     = one(aws_cloudwatch_log_group.spot[*].name)
         })
       },
       {
@@ -175,11 +176,17 @@ resource "aws_instance" "host" {
     encrypted             = true
     volume_type           = "gp3"
     volume_size           = var.deployment.sandbox_volume_gib
+    iops                  = var.deployment.sandbox_volume_iops
+    throughput            = var.deployment.sandbox_volume_throughput
     delete_on_termination = true
   }
 
   tags        = merge(local.tags, { Name = local.name })
   volume_tags = local.tags
+
+  timeouts {
+    create = var.deployment.virtualization == "metal" ? "30m" : null
+  }
 
   user_data_base64 = local.cloud_init
 
