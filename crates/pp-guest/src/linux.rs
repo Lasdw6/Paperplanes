@@ -1578,6 +1578,28 @@ fn exec_distinguishes_a_guest_timeout_from_an_explicit_exit_124() {
 }
 
 #[test]
+#[ignore = "runs for the full five-minute command limit"]
+fn exec_returns_a_timeout_at_the_maximum() {
+    let directory = tempfile::tempdir().unwrap();
+    let (_host, guest) = UnixStream::pair().unwrap();
+    let started = Instant::now();
+    let output = exec(
+        ExecRequest {
+            argv: vec!["/bin/sleep".into(), "600".into()],
+            timeout_ms: Some(pp_guest::MAX_EXEC_TIMEOUT_MS),
+        },
+        started,
+        false,
+        &guest,
+        directory.path(),
+    )
+    .unwrap();
+    assert!(started.elapsed() >= Duration::from_millis(pp_guest::MAX_EXEC_TIMEOUT_MS.into()));
+    assert_eq!(output.result.exit_code, 124);
+    assert_eq!(output.result.timed_out, Some(true));
+}
+
+#[test]
 fn exec_disconnect_kills_the_command_while_another_exec_can_complete() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().to_owned();

@@ -719,6 +719,64 @@ async fn authenticated_guest_queue_errors_release_the_active_registration() {
     drop(running);
     check(StatusCode::SERVICE_UNAVAILABLE, "result_unavailable", None).await;
 
+    struct StalledBody;
+    impl http_body::Body for StalledBody {
+        type Data = Bytes;
+        type Error = std::convert::Infallible;
+
+        fn poll_frame(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
+            std::task::Poll::Pending
+        }
+    }
+
+    let expires = now_ms().unwrap() / 1000 + 2;
+    let short_token = issue_token(expires);
+    let assert_expired = |response: Response| async {
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        let bytes = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<wire::DataError>(&bytes)
+                .unwrap()
+                .code,
+            "invalid_token"
+        );
+    };
+    let mut slow_body = request(&short_token);
+    *slow_body.body_mut() = Body::new(StalledBody);
+
+    let mut queue_state = state.clone();
+    queue_state.host.app.guests = Arc::new(crate::guest_slots::GuestSlots::with_limits(
+        "test",
+        1,
+        1,
+        Duration::from_secs(5),
+    ));
+    let mut blocker = queue_state
+        .host
+        .app
+        .guests
+        .acquire(Uuid::new_v4(), crate::guest_slots::GuestClass::Exec, None)
+        .await
+        .unwrap();
+    blocker.dispatch().unwrap();
+    let (slow, queued) = tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::join!(
+            app.clone().oneshot(slow_body),
+            data_router(queue_state).oneshot(request(&short_token))
+        )
+    })
+    .await
+    .unwrap();
+    assert_expired(slow.unwrap()).await;
+    assert_expired(queued.unwrap()).await;
+    drop(blocker);
+    assert!(state.active.lock().unwrap().is_empty());
+
     // Exercise both middleware checks around a handler that returns after
     // the exp claim. A second HTTP request with the same token must fail.
     let expires = now_ms().unwrap() / 1000 + 2;
@@ -748,17 +806,7 @@ async fn authenticated_guest_queue_errors_release_the_active_registration() {
         Some(true)
     );
     assert!(state.active.lock().unwrap().is_empty());
-    let response = app.oneshot(request(&short_token)).await.unwrap();
-    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
-    let result = axum::body::to_bytes(response.into_body(), 4096)
-        .await
-        .unwrap();
-    assert_eq!(
-        serde_json::from_slice::<wire::DataError>(&result)
-            .unwrap()
-            .code,
-        "invalid_token"
-    );
+    assert_expired(app.oneshot(request(&short_token)).await.unwrap()).await;
 
     // Hold a handler open after the real proof middleware has registered it.
     // Revocation must cancel that handler and wait for its receiver to close.
