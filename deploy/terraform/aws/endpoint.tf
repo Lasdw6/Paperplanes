@@ -227,7 +227,8 @@ resource "aws_lb_listener" "https" {
   tags = local.tags
 }
 
-# The dedicated NAT gateway identifies connections from this server.
+# The public load balancer answers connections from this server's NAT IP
+# with HTTP 403 instead of forwarding them to the runtime.
 resource "aws_lb_listener_rule" "block_sandbox_egress" {
   count        = local.public && local.internet ? 1 : 0
   listener_arn = aws_lb_listener.https[0].arn

@@ -42,6 +42,12 @@ A Spot runtime can also publish to its own interruption log stream. Sandbox
 network rules block instance metadata, and the host enforces IMDSv2 with an
 IPv4 hop limit of one.
 
+With sandbox internet On, the host security group permits additional outbound
+IPv4 TCP and UDP traffic. The host's own trusted processes share those wider
+permissions. The runtime filters guest traffic independently. A sandbox can
+connect to its server's public load balancer, which returns HTTP 403 to traffic
+from the server's NAT IP.
+
 A customer-side runner needs a foothold before invoking Terraform. A
 CloudFormation quick-create stack can install a runner such as Pilot with a
 Terraform executor, grant it a scoped provisioning and backend role, and

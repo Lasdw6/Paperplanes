@@ -1113,6 +1113,7 @@ impl CloneLaunch<'_> {
             {
                 let _egress = CreatePhase::begin(id, "clone_egress");
                 check.check().map_err(io::Error::other)?;
+                machine.update_internet_rate_limit(vmm.logical_cpus, check)?;
                 machine
                     .record
                     .network

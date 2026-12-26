@@ -31,7 +31,7 @@ const GATEWAY: &str = "172.30.0.1";
 const UPLINK: &str = "uplink";
 // Block special-use addresses as well as the runtime's transit subnet. Apply
 // before conntrack, and check again on the host after any destination NAT.
-const BLOCKED_IPV4: &str = "0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.0.0.0/24, 192.0.2.0/24, 192.88.99.0/24, 192.168.0.0/16, 198.18.0.0/15, 198.51.100.0/24, 203.0.113.0/24, 224.0.0.0/4, 240.0.0.0/4";
+const BLOCKED_IPV4: &str = "0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.0.0.0/24, 192.0.2.0/24, 192.88.99.0/24, 192.168.0.0/16, 198.18.0.0/15, 198.51.100.0/24, 203.0.113.0/24, 224.0.0.0/3";
 const MAX_INTERNET_CONNECTIONS: u32 = 256;
 const SLOT_NETWORK: Ipv4Addr = Ipv4Addr::new(198, 18, 0, 0);
 const SLOT_PREFIX: u8 = 18;
@@ -529,6 +529,8 @@ impl Network {
             .is_some_and(|id| *self == Self::new(id, slot))
     }
 
+    pub const API_PATH: &str = "/network-interfaces/eth0";
+
     pub fn tap(&self) -> &str {
         &self.tap
     }
@@ -600,28 +602,73 @@ impl Network {
         self.install_policy(host, &batch)
     }
 
+    pub(super) fn recover_internet_guard(
+        &self,
+        host: &HostNetwork,
+        egress: &Egress,
+        configure_interface: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<()> {
+        let dev = &self.host_dev;
+        if !host_device_exists(dev)? {
+            return Ok(());
+        }
+        let table = internet_guard_table(dev);
+        let expected = self.internet_guard_policy();
+        let matches = output(host.command("nft").args([
+            "--stateless",
+            "--numeric-priority",
+            "list",
+            "table",
+            "inet",
+            &table,
+        ]))
+        .ok()
+        .and_then(|rules| String::from_utf8(rules).ok())
+        .is_some_and(|rules| rules.split_whitespace().eq(expected.split_whitespace()));
+        if matches {
+            return configure_interface().or_else(|error| {
+                host.ip(&["link", "set", "dev", dev, "down"])?;
+                Err(error)
+            });
+        }
+        // A missing, altered, or unreadable guard must be rebuilt while the
+        // link is down. If any step fails, the sandbox stays disconnected.
+        host.ip(&["link", "set", "dev", dev, "down"])?;
+        self.apply_egress(host, egress)?;
+        host.clear_conntrack(self.namespace_ip)?;
+        configure_interface()?;
+        host.ip(&["link", "set", "dev", dev, "up"])
+    }
+
     // Namespace NAT and host NAT use independent conntrack tables. Each
     // needs its own limit since their entries can expire at different times.
     fn guard_internet(&self, host: &HostNetwork, egress: &Egress) -> io::Result<()> {
         if egress.mode != EgressMode::Internet {
             return Ok(());
         }
+        let table = internet_guard_table(&self.host_dev);
+        host.nft(&format!(
+            "destroy table inet {table}\n{}",
+            self.internet_guard_policy()
+        ))
+    }
+
+    fn internet_guard_policy(&self) -> String {
         let dev = &self.host_dev;
         let table = internet_guard_table(dev);
-        host.nft(&format!(
-            r#"
-destroy table inet {table}
-table inet {table} {{
+        format!(
+            r#"table inet {table} {{
     chain forward {{
         type filter hook forward priority -20; policy accept;
         iifname "{dev}" meta nfproto != ipv4 drop
         iifname "{dev}" ip daddr {{ {BLOCKED_IPV4} }} drop
         iifname "{dev}" meta l4proto {{ tcp, udp }} th dport 25 drop
+        iifname "{dev}" ct state new limit rate over 1024/second burst 256 packets drop
         iifname "{dev}" ct state new ct count over {MAX_INTERNET_CONNECTIONS} drop
     }}
 }}
 "#
-        ))
+        )
     }
 
     fn install_policy(&self, host: &HostNetwork, policy: &str) -> io::Result<()> {

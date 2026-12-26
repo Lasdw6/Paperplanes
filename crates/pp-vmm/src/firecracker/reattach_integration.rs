@@ -201,7 +201,8 @@ fn survivor_and_new_vm_do_not_reuse_network_slots() {
     let slot = 0;
     let uid = UID_BASE;
     let network = Network::new(id, slot);
-    let profile = pp_profile::built_in_profiles().unwrap().remove(0);
+    let mut profile = pp_profile::built_in_profiles().unwrap().remove(0);
+    profile.egress.mode = pp_profile::EgressMode::Internet;
     network.create(&host, uid, &profile.egress).unwrap();
     host.verify_survivor_networks(&[&network], &[], false)
         .unwrap();
@@ -377,7 +378,25 @@ while True:
         )
         .unwrap();
         assert_eq!(departed, [departed_id]);
-        recover_networks(&host, instances.path(), &attached, &departed, false).unwrap();
+        let guard = format!("paperplanes_{}", network.identity().host_dev);
+        assert!(
+            Command::new("nft")
+                .args(["delete", "table", "inet", &guard])
+                .status()
+                .unwrap()
+                .success()
+        );
+        recover_networks(&host, instances.path(), &attached, &departed, false, 8).unwrap();
+        let rules = Command::new("nft")
+            .args(["list", "table", "inet", &guard])
+            .output()
+            .unwrap();
+        assert!(rules.status.success());
+        assert!(
+            String::from_utf8(rules.stdout)
+                .unwrap()
+                .contains("ct count over 256")
+        );
         super::remove_jail(&jail, departed_id, None).unwrap();
         assert_eq!(attached.len(), 1);
         assert_eq!(attached[0].2.pid, child.id());
@@ -499,7 +518,7 @@ fn systemd_restart_keeps_the_survivor_network() {
             assert!(!result.status.success());
             assert!(String::from_utf8_lossy(&result.stderr).contains("Invalid argument"));
         }
-        recover_networks(&host, &jails, &adopted, &departed, false).unwrap();
+        recover_networks(&host, &jails, &adopted, &departed, false, 8).unwrap();
         for (_, record, peer) in &adopted {
             let bound = fs::metadata(record.network.path()).unwrap();
             let live = peer.network_namespace().unwrap().metadata().unwrap();

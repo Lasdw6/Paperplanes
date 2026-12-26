@@ -302,7 +302,13 @@ The bundled image's resolver file is empty by default.
 Both modes filter out private, loopback, shared carrier, link-local, multicast
 and reserved IPv4 ranges, the host, other sandbox interfaces, IPv6 and port 25.
 Internet mode permits outbound IPv4 TCP and UDP to public addresses and caps
-each sandbox at 256 tracked connections in each NAT layer. If your network
+each sandbox at 256 tracked connections in each NAT layer. New traffic is
+limited to 1,024 packets per second with a burst of 256. Firecracker caps both
+directions at 100 Mbit/s and 12,500 frames/s per available host CPU, with a
+100 ms refill interval. An eight-CPU host therefore allows each sandbox up to
+800 Mbit/s and 100,000 frames/s in each direction. This leaves room for normal
+downloads and Git clones while pacing sustained traffic from one sandbox.
+Restored and warm sandboxes use the current host's limits. If your network
 routes public addresses privately or forwards a public address to this host,
 block those destinations at the network boundary before enabling Internet mode.
 The guided AWS setup applies the appropriate VPC and public endpoint protections.

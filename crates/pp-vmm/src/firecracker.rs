@@ -342,6 +342,7 @@ impl Firecracker {
             .trim()
             .parse()
             .map_err(io::Error::other)?;
+        let logical_cpus = thread::available_parallelism()?.get() as u64;
         let host_network = Arc::new(HostNetwork::lock()?);
         let upgrade_fence = database_dir.join(".paperplanes-upgrade");
         let cgroups = host::cgroup_root();
@@ -364,7 +365,14 @@ impl Firecracker {
                 result => result,
             }
         })?;
-        recover_networks(&host_network, &instances, &survivors, &departed, rebooted)?;
+        recover_networks(
+            &host_network,
+            &instances,
+            &survivors,
+            &departed,
+            rebooted,
+            logical_cpus,
+        )?;
         let retained_disk_mib =
             retained::recover_retained(&instances, &retained_dir, boot_id, &departed)?;
         cleanup_parallel(&departed, |id| {
@@ -378,7 +386,7 @@ impl Firecracker {
         let vmm = Self {
             upgrade_state: state.clone(),
             upgrade_fence,
-            logical_cpus: thread::available_parallelism()?.get() as u64,
+            logical_cpus,
             numa,
             assets,
             jailer,
@@ -1289,7 +1297,7 @@ impl Vmm for Firecracker {
                     .map_err(driver_error)?;
             }
             machine
-                .cold_boot(ready.is_some(), check)
+                .cold_boot(ready.is_some(), self.logical_cpus, check)
                 .map_err(driver_error)?;
             ready
         };
@@ -2051,6 +2059,7 @@ impl Firecracker {
                 }),
                 check,
             )?;
+            machine.update_internet_rate_limit(self.logical_cpus, check)?;
             if let SnapshotFiles::Manual(_, Some(captured)) = files {
                 let requested = captured.refillable_credit_mib;
                 if requested > 0 && self.grant_disk_credits(requested, true)? < requested {
@@ -2140,6 +2149,22 @@ impl Machine {
             )?;
         }
         self.record_disk_rate_limit(limit)
+    }
+
+    fn update_internet_rate_limit(
+        &self,
+        logical_cpus: u64,
+        check: CreateCheck<'_>,
+    ) -> io::Result<()> {
+        if self.record.config.egress.mode == pp_profile::EgressMode::Internet {
+            self.api_checked(
+                "PATCH",
+                Network::API_PATH,
+                internet_rate_limit(logical_cpus),
+                check,
+            )?;
+        }
+        Ok(())
     }
 
     fn needs_warm_shutdown(&self, id: Uuid) -> bool {
@@ -2329,7 +2354,12 @@ impl Machine {
         )
     }
 
-    fn cold_boot(&self, notify_ready: bool, check: CreateCheck<'_>) -> io::Result<()> {
+    fn cold_boot(
+        &self,
+        notify_ready: bool,
+        logical_cpus: u64,
+        check: CreateCheck<'_>,
+    ) -> io::Result<()> {
         let config = &self.record.config;
         let digest = config.image.rootfs_sha256.as_deref();
         let access = if digest.is_some() { "ro" } else { "rw" };
@@ -2375,14 +2405,14 @@ impl Machine {
         } else {
             self.attach_drive("rootfs", rootfs::LEGACY_ROOT, true, false, check)?;
         }
-        self.api_checked(
-            "PUT",
-            "/network-interfaces/eth0",
-            json!({
-                "iface_id": "eth0", "host_dev_name": self.record.network.tap(), "guest_mac": "02:00:00:00:00:02",
-            }),
-            check,
-        )?;
+        let mut interface = if config.egress.mode == pp_profile::EgressMode::Internet {
+            internet_rate_limit(logical_cpus)
+        } else {
+            json!({"iface_id": "eth0"})
+        };
+        interface["host_dev_name"] = json!(self.record.network.tap());
+        interface["guest_mac"] = json!("02:00:00:00:00:02");
+        self.api_checked("PUT", Network::API_PATH, interface, check)?;
         self.api_checked(
             "PUT",
             "/vsock",
@@ -3154,12 +3184,41 @@ fn adopted_disk_mib(record: &MachineRecord) -> io::Result<u64> {
     Ok(disk_budget)
 }
 
+fn internet_rate_limit(logical_cpus: u64) -> serde_json::Value {
+    // A 100 ms bucket smooths bursts. Per host CPU, allow 100 Mbit/s and
+    // 12,500 frames/s per direction (800 Mbit/s and 100,000 frames/s on 8 CPUs).
+    let limiter = json!({
+        "bandwidth": {"size": logical_cpus * 1_250_000, "refill_time": 100},
+        "ops": {"size": logical_cpus * 1_250, "refill_time": 100},
+    });
+    json!({"iface_id": "eth0", "rx_rate_limiter": limiter, "tx_rate_limiter": limiter})
+}
+
+#[test]
+fn internet_interface_limits_scale_in_both_directions() {
+    let starter = internet_rate_limit(8);
+    assert_eq!(starter["rx_rate_limiter"], starter["tx_rate_limiter"]);
+    assert_eq!(
+        starter["rx_rate_limiter"]["bandwidth"],
+        json!({"size": 10_000_000, "refill_time": 100})
+    );
+    assert_eq!(
+        starter["rx_rate_limiter"]["ops"],
+        json!({"size": 10_000, "refill_time": 100})
+    );
+    assert_eq!(
+        internet_rate_limit(32)["tx_rate_limiter"]["bandwidth"]["size"],
+        40_000_000
+    );
+}
+
 fn recover_networks(
     host_network: &HostNetwork,
     instances: &Path,
     survivors: &AttachedInstances,
     departed: &[Uuid],
     rebooted: bool,
+    logical_cpus: u64,
 ) -> io::Result<()> {
     if rebooted {
         // Startup has already proved that there are no populated cgroups.
@@ -3197,9 +3256,28 @@ fn recover_networks(
     }
     // All populated VM cgroups were verified. Unclaimed prepared network
     // stacks can survive a crash, but no surviving VM can own one of them.
-    host_network
-        .verify_survivor_networks(&networks, &departed_networks, true)?
-        .remove(host_network)
+    let orphans = host_network.verify_survivor_networks(&networks, &departed_networks, true)?;
+    for (_, record, _) in survivors {
+        if record.owner != Some(MachineOwner::Internal)
+            && record.config.egress.mode == pp_profile::EgressMode::Internet
+        {
+            record
+                .network
+                .recover_internet_guard(host_network, &record.config.egress, || {
+                    api(
+                        &record.root.join("api.sock"),
+                        record.uid,
+                        "PATCH",
+                        Network::API_PATH,
+                        internet_rate_limit(logical_cpus),
+                        CreateCheck::default(),
+                        Duration::from_secs(5),
+                    )
+                    .map(drop)
+                })?;
+        }
+    }
+    orphans.remove(host_network)
 }
 
 type AttachedInstances = Vec<(Uuid, MachineRecord, FirecrackerPeer)>;
