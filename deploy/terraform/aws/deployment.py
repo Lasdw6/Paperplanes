@@ -298,9 +298,7 @@ def summary(args):
     deployment = plan["variables"]["deployment"]["value"]
     if (version := deployment.get("contract_version")) in (1, 2):
         report["contract_version"] = version
-        report["deployment_sha256"] = hashlib.sha256(json.dumps(
-            deployment, sort_keys=True, separators=(",", ":"), ensure_ascii=True
-        ).encode()).hexdigest()
+        report["deployment_sha256"] = deployment_digest(deployment)
         report["delete_targets"] = [
             {"address": row["address"], "id": row["change"]["before"]["id"]}
             for row in plan.get("resource_changes", [])
@@ -343,6 +341,76 @@ def has_managed_resources(module):
     )
 
 
+def deployment_digest(deployment):
+    return hashlib.sha256(json.dumps(deployment, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode()).hexdigest()
+
+
+def fleet_approval(args):
+    manifest_path = getattr(args, "approval_manifest", None)
+    if not manifest_path:
+        raise ValueError("A fleet operation requires its exact approval manifest.")
+    exact = manifest_path.read_bytes()
+    if hashlib.sha256(exact).hexdigest() != args.approval_sha256:
+        raise ValueError("The fleet approval manifest does not match its SHA-256.")
+    return json.loads(exact, object_pairs_hook=strict_object)
+
+
+def fleet_approval_matches(approved, deployment, nodes):
+    return (approved.get("format") == "paperplanes.fleet.execution.v2" and approved.get("nodes") == nodes
+            and approved.get("deployment_sha256") == deployment_digest(deployment)
+            and (approved.get("aws_account_id"), approved.get("region"), approved.get("installation"))
+            == (deployment["account_id"], deployment["region"], deployment["name"]))
+
+
+def check_fleet_apply(args, plan, deployment):
+    approved = fleet_approval(args)
+    nodes = fleet_nodes(deployment)
+    if (not fleet_approval_matches(approved, deployment, nodes) or approved.get("action") != "apply"
+            or approved.get("plan_sha256") != args.sha256 or approved.get("delete_targets") != []
+            or approved.get("receipt_sha256") is not None
+            or type(approved.get("expires_at_ms")) is not int or approved["expires_at_ms"] <= int(time.time() * 1000)
+            or "fleet_active_nodes" in deployment):
+        raise ValueError("The fleet approval does not match the saved initial apply.")
+    planned = [row for row in plan["resource_changes"] if row["mode"] == "managed"
+               and row["change"]["actions"] != ["no-op"]]
+    by_address = {node["address"]: node for node in nodes}
+    launches = [row for row in planned if row["type"] == "aws_instance"]
+    if len(launches) != len(nodes) or {row["address"] for row in launches} != set(by_address) or any(
+            row["change"]["actions"] != ["create"]
+            or row["change"]["after"]["instance_type"] != by_address[row["address"]]["instance_type"] for row in launches):
+        raise ValueError("The approved plan must launch each pinned fleet node once.")
+    if approved.get("changes") != [{"address": row["address"], "action": row["change"]["actions"][0]} for row in planned]:
+        raise ValueError("The fleet approval's infrastructure changes differ from the saved plan.")
+    return approved
+
+
+def check_fleet_destroy(args, plan, deployment, receipt):
+    approved = fleet_approval(args)
+    nodes = fleet_nodes(deployment)
+    if (not fleet_approval_matches(approved, deployment, nodes) or approved.get("action") != "teardown"
+            or approved.get("receipt_sha256") != args.receipt_sha256 or receipt.get("schema_version") != 3
+            or (approved.get("state_lineage"), approved.get("state_serial")) != (receipt["lineage"], receipt["serial"])):
+        raise ValueError("The fleet removal approval does not match its original receipt.")
+    by_key = {node["node_id"]: node for node in nodes}
+    expected = {}
+    for key, runtime in receipt["nodes"].items():
+        node = by_key.get(key)
+        if not node or runtime["host_id"] != node["host_id"] or runtime["hostname"] != node["hostname"]:
+            raise ValueError("The cleanup receipt contains a node outside the approved fleet.")
+        expected[node["address"]] = runtime["instance_id"]
+    targets = {row["address"]: row["id"] for row in approved["delete_targets"]}
+    if len(targets) != len(approved["delete_targets"]) or any(targets.get(address) != instance for address, instance in expected.items()):
+        raise ValueError("The approval must identify every instance in the original fleet cleanup receipt.")
+    for row in plan["resource_changes"]:
+        if row["mode"] != "managed" or row["change"]["actions"] == ["no-op"]:
+            continue
+        address = row["address"]
+        instance = row["change"].get("before") or {}
+        if (row["change"]["actions"] != ["delete"] or not isinstance(instance.get("id"), str) or targets.get(address) != instance["id"]
+                or row["type"] == "aws_instance" and expected.get(address) != instance.get("id")):
+            raise ValueError("The residual destroy exceeds the original approved fleet inventory.")
+
+
 def apply_approved(args):
     data = args.plan.read_bytes()
     if hashlib.sha256(data).hexdigest() != args.sha256:
@@ -359,8 +427,15 @@ def apply_approved(args):
         plan_path.write_bytes(data)
         plan = json.loads(terraform("show", "-json", str(plan_path)))
         deployment = plan["variables"]["deployment"]["value"]
-        if deployment.get("contract_version") != 1 or plan.get("errored") or not plan.get("complete"):
-            raise ValueError("Expected a complete, successful contract v1 plan.")
+        version = deployment.get("contract_version")
+        if version not in (1, 2) or plan.get("errored") or not plan.get("complete"):
+            raise ValueError("Expected a complete, successful guided plan.")
+        fleet = None
+        if version == 2:
+            if before is None:
+                fleet = check_fleet_apply(args, plan, deployment)
+            else:
+                check_fleet_destroy(args, plan, deployment, before)
         expected_backend = backend_config(deployment["state"])
         if current_backend() != expected_backend:
             raise ValueError("The saved plan and initialized state backend differ.")
@@ -382,11 +457,16 @@ def apply_approved(args):
             if state["serial"] > before["serial"] and not state_instances(state):
                 verify_empty(args, before)
                 return
-            if state["serial"] != before["serial"]:
+            if state["serial"] < before["serial"] or (version == 1 and state["serial"] != before["serial"]):
                 raise ValueError("State changed since receipt capture. Reconcile before approving another delete.")
             # Terraform itself rejects stale plans under the backend lock.
         elif any("delete" in actions for actions in changes):
             raise ValueError("Any deletion or replacement requires the separate destructive approval path.")
+        if fleet is not None:
+            state = deployed_state()
+            lineage = state["lineage"] or None
+            if (lineage, state["serial"]) != (fleet.get("state_lineage"), fleet["state_serial"]):
+                raise ValueError("The runtime state changed after the fleet approval was prepared.")
         # Stdout is reserved for the bounded result.
         subprocess.run(["terraform", "apply", "-input=false", "-lock-timeout=5m", "-no-color",
                         str(plan_path)], stdout=sys.stderr, check=True)
@@ -763,6 +843,8 @@ def main():
         subparser = subcommands.add_parser(action)
         subparser.add_argument("plan", type=Path)
         subparser.add_argument("--sha256", required=True, help="SHA-256 from the approved saved plan summary.")
+        subparser.add_argument("--approval-manifest", type=Path, help="The exact approved manifest for contract v2.")
+        subparser.add_argument("--approval-sha256", help="SHA-256 of the approved fleet manifest.")
         subparser.set_defaults(handler=apply_approved, receipt=None)
         if action == "destroy":
             subparser.add_argument("--receipt", type=Path, required=True)

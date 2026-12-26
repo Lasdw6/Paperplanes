@@ -9,6 +9,7 @@ from pathlib import Path
 from subprocess import CompletedProcess
 import sys
 import tempfile
+import time
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -78,6 +79,66 @@ def check_fleet_contract(files):
 
     approved = {"complete": True, "configuration": {"root_module": {}},
                 "variables": {"deployment": {"value": deployment}}, "resource_changes": [launch(primary), launch(metal)]}
+    plan_bytes = files / "approved-fleet.tfplan"
+    plan_bytes.write_bytes(b"saved mixed plan")
+    plan_hash = hashlib.sha256(plan_bytes.read_bytes()).hexdigest()
+    approval_path = files / "approved-fleet.json"
+    approval = {"format": "paperplanes.fleet.execution.v2", "action": "apply", "plan_sha256": plan_hash,
+                "deployment_sha256": commands.deployment_digest(deployment), "nodes": [primary, metal],
+                "delete_targets": [], "receipt_sha256": None, "aws_account_id": deployment["account_id"],
+                "region": deployment["region"], "installation": deployment["name"], "state_lineage": None, "state_serial": 0,
+                "expires_at_ms": int(time.time() * 1000) + 60_000,
+                "changes": [{"address": node["address"], "action": "create"} for node in (primary, metal)]}
+
+    def apply_args(value):
+        raw = json.dumps(value).encode()
+        approval_path.write_bytes(raw)
+        return SimpleNamespace(plan=plan_bytes, sha256=plan_hash, receipt=None, approval_manifest=approval_path,
+                               approval_sha256=hashlib.sha256(raw).hexdigest())
+
+    with patch.object(commands, "terraform", return_value=json.dumps(approved)), \
+         patch.object(commands, "current_backend", return_value=commands.backend_config(deployment["state"])), \
+         patch.object(commands, "aws", return_value={"Account": deployment["account_id"]}), \
+         patch.object(commands, "deployed_state", return_value={"lineage": "", "serial": 0}) as state, \
+         patch.object(commands.subprocess, "run") as apply_call, contextlib.redirect_stdout(io.StringIO()) as output:
+        args = apply_args(approval)
+        denied(lambda: commands.apply_approved(SimpleNamespace(**{**vars(args), "approval_sha256": "0" * 64})))
+        denied(lambda: commands.apply_approved(apply_args({**approval, "nodes": [metal, primary]})))
+        denied(lambda: commands.apply_approved(apply_args({**approval, "state_serial": 1})))
+        apply_call.assert_not_called()
+        state.assert_called_once()
+        commands.apply_approved(apply_args(approval))
+        apply_call.assert_called_once()
+        assert json.loads(output.getvalue())["applied"] is True
+
+    receipt_path = files / "fleet-removal-receipt.json"
+    before = {"schema_version": 3, "name": deployment["name"], "account_id": deployment["account_id"],
+              "region": deployment["region"], "backend": commands.backend_config(deployment["state"]),
+              "lineage": "fixture-state", "serial": 3, "nodes": fleet_instances(deployment, [previous])}
+    receipt_path.write_bytes(json.dumps(before).encode())
+    receipt_hash = hashlib.sha256(receipt_path.read_bytes()).hexdigest()
+    remaining = {"address": metal["address"], "id": instance}
+    removed = {"address": "module.host.aws_lb.this", "id": "original-shared-balancer"}
+    removal = {**approval, "action": "teardown", "receipt_sha256": receipt_hash, "state_lineage": before["lineage"],
+               "state_serial": 3, "plan_sha256": "a" * 64, "delete_targets": [remaining, removed]}
+    residual = deepcopy(approved)
+    residual["resource_changes"] = [{"address": metal["address"], "type": "aws_instance", "mode": "managed",
+                                     "change": {"actions": ["delete"], "before": previous, "after": None}}]
+    args = apply_args(removal)
+    args.receipt, args.receipt_sha256 = receipt_path, receipt_hash
+    with patch.object(commands, "terraform", return_value=json.dumps(residual)), \
+         patch.object(commands, "current_backend", return_value=before["backend"]), \
+         patch.object(commands, "aws", return_value={"Account": deployment["account_id"]}), \
+         patch.object(commands, "deployed_state", return_value={"lineage": before["lineage"], "serial": 4, "resources": [
+             {"mode": "managed", "type": "aws_instance", "instances": [{"attributes": previous}]},
+         ]}), patch.object(commands, "verify_empty") as verified, patch.object(commands.subprocess, "run") as destroy_call:
+        commands.apply_approved(args)
+        destroy_call.assert_called_once()
+        verified.assert_called_once_with(args, before)
+    edited = deepcopy(residual)
+    edited["resource_changes"][0]["change"]["before"]["id"] = "i-11111111111111111"
+    denied(lambda: commands.check_fleet_destroy(args, edited, deployment, before))
+
     retry = deepcopy(approved)
     retry["resource_changes"][0]["change"]["actions"] = ["no-op"]
     retry["resource_changes"][1]["change"]["after"]["subnet_id"] = "subnet-00000000000000001"
