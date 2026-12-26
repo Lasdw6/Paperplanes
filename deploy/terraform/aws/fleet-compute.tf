@@ -52,6 +52,10 @@ resource "aws_instance" "node" {
   volume_tags      = local.node_tags[each.key]
   user_data_base64 = local.node_cloud_init[each.key]
 
+  timeouts {
+    create = each.value.virtualization == "metal" ? "30m" : null
+  }
+
   lifecycle {
     precondition {
       condition     = length(local.node_cloud_init[each.key]) <= 21844

@@ -118,6 +118,10 @@ run "shared_topology" {
     condition     = one(aws_instance.node["n02"].ebs_block_device).throughput == var.deployment.additional_nodes["n02"].sandbox_volume_throughput && one(aws_instance.node["n03"].cpu_options).nested_virtualization == "enabled"
     error_message = "Storage performance and nested virtualization are provisioned per node."
   }
+  assert {
+    condition     = aws_instance.node["n02"].timeouts.create == "30m" && aws_instance.node["n03"].timeouts.create == null
+    error_message = "Bare metal has the reviewed startup timeout."
+  }
 
   assert {
     condition     = length(aws_lb_listener_rule.node) == 3 && aws_route53_record.node["n02"].name == "n02.runtime.example.test" && !one(aws_route53_record.node["n02"].alias).evaluate_target_health && !one(aws_route53_record.node["n01"].alias).evaluate_target_health
