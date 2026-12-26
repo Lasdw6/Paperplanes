@@ -13,7 +13,7 @@ import time
 from datetime import datetime, timezone
 from decimal import Decimal, ROUND_HALF_UP
 from pathlib import Path
-from fleet_contract import fleet_instances, fleet_nodes, fleet_reduction, fleet_retry
+from fleet_contract import describe_drift, fleet_instances, fleet_nodes, fleet_reduction, fleet_retry
 from provisioning_policy import policies, workspace_key_prefix
 
 TAG = "PaperplanesDeployment"
@@ -318,6 +318,7 @@ def summary(args):
         ]
         if version == 2:
             report["nodes"] = fleet_nodes(deployment)
+            report["observed_drift"] = describe_drift(plan)
     print(json.dumps(report, indent=2))
 
 
@@ -335,7 +336,8 @@ def review_fleet_retry(args):
             plans.append(json.loads(terraform("show", "-json", str(path))))
         changes = fleet_retry(*plans, active_nodes=getattr(args, "active_node", None))
     print(json.dumps({"schema_version": 1, "approved_plan_sha256": approved_digest,
-                      "retry_plan_sha256": retry_digest, "nodes": changes}, indent=2))
+                      "retry_plan_sha256": retry_digest, "nodes": changes,
+                      "observed_drift": describe_drift(plans[1])}, indent=2))
 
 
 def review_fleet_reduction(args):
@@ -345,7 +347,8 @@ def review_fleet_reduction(args):
         raise ValueError("The saved fleet reduction changed during review.")
     before = read_json(args.before)["deployment"]
     print(json.dumps({"schema_version": 1, "plan_sha256": plan_hash,
-                      "deployment_sha256": deployment_digest(before), **fleet_reduction(before, plan)}, indent=2))
+                      "deployment_sha256": deployment_digest(before), "observed_drift": describe_drift(plan),
+                      **fleet_reduction(before, plan)}, indent=2))
 
 
 def has_managed_resources(module):

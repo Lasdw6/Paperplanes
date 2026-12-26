@@ -16,7 +16,7 @@ from unittest.mock import patch
 MODULE = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(MODULE))
 import deployment as commands
-from fleet_contract import CAPACITIES, fleet_instances, fleet_nodes, fleet_reduction, fleet_retry
+from fleet_contract import CAPACITIES, describe_drift, fleet_instances, fleet_nodes, fleet_reduction, fleet_retry
 from route53_zone import lookup
 from public_certificate import lookup as lookup_certificate
 from provisioning_policy import policies
@@ -182,9 +182,12 @@ def check_fleet_contract(files):
     target_group = 'module.host.aws_lb_target_group.node["n02"]'
     public_arn = "arn:aws:elasticloadbalancing:us-east-2:123456789012:loadbalancer/app/example/1234567890123456"
     public_id = "sg-00000000000000001"
-    before_ingress = {"id": "sg-00000000000000002", "ingress": []}
+    before_ingress = {"id": "sg-00000000000000002", "ingress": [], "egress": []}
     after_ingress = {**before_ingress, "ingress": [{"protocol": "tcp", "from_port": 8083,
-                      "to_port": 8083, "security_groups": [public_id]}]}
+                      "to_port": 8083, "security_groups": [public_id]}], "egress": [
+                          {"protocol": "tcp", "from_port": 443, "to_port": 443, "cidr_blocks": ["0.0.0.0/0"]},
+                          {"protocol": "tcp", "from_port": 1024, "to_port": 65535, "security_groups": [public_id]},
+                      ]}
     before_target = {"id": "fixture-target", "load_balancer_arns": []}
     after_target = {**before_target, "load_balancer_arns": [public_arn]}
     computed["prior_state"]["values"]["root_module"]["resources"].extend(
@@ -197,6 +200,44 @@ def check_fleet_contract(files):
                                             (target_group, "aws_lb_target_group", before_target, after_target))
     ]
     assert fleet_retry(approved, computed) == [{"node_id": "n02", "replaces": None}]
+    role = "module.host.aws_iam_role.host"
+    policy = "module.host.aws_iam_role_policy.session"
+    certificate = "module.host.aws_acm_certificate.public[0]"
+    validation = "module.host.aws_acm_certificate_validation.public[0]"
+    elastic_ip = "module.host.aws_eip.nat[0]"
+    gateway = "module.host.aws_nat_gateway.host[0]"
+    policy_text = '{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"ssm:UpdateInstanceInformation"}]}'
+    resources = computed["prior_state"]["values"]["root_module"]["resources"]
+    resources.extend({"address": address, "mode": "managed", "values": values} for address, values in (
+        (policy, {"name": "session-manager-agent", "role": "fixture-runtime", "policy": policy_text}),
+        (validation, {"certificate_arn": "fixture-acm"}),
+        (gateway, {"allocation_id": "eipalloc-fixture", "association_id": "eipassoc-fixture",
+                   "public_ip": "192.0.2.10", "network_interface_id": "eni-fixture", "private_ip": "10.0.0.10"}),
+    ))
+    for address, kind, before, after in (
+        (role, "aws_iam_role", {"name": "fixture-runtime", "inline_policy": []},
+         {"name": "fixture-runtime", "inline_policy": [{"name": "session-manager-agent", "policy": policy_text}]}),
+        (certificate, "aws_acm_certificate", {"arn": "fixture-acm", "status": "PENDING_VALIDATION"},
+         {"arn": "fixture-acm", "status": "ISSUED"}),
+        (elastic_ip, "aws_eip", {"id": "eipalloc-fixture", "public_ip": "192.0.2.10"},
+         {"id": "eipalloc-fixture", "public_ip": "192.0.2.10", "association_id": "eipassoc-fixture",
+          "network_interface": "eni-fixture", "private_ip": "10.0.0.10"}),
+    ):
+        resources.append({"address": address, "mode": "managed", "values": after})
+        computed["resource_drift"].append({"address": address, "mode": "managed", "type": kind,
+                                           "change": {"actions": ["update"], "before": before, "after": after}})
+    assert fleet_retry(approved, computed) == [{"node_id": "n02", "replaces": None}]
+    assert {"address": role, "attributes": ["inline_policy"]} in describe_drift(computed)
+    assert policy_text not in json.dumps(describe_drift(computed))
+    for address, field, value in (
+        (role, "inline_policy", [{"name": "session-manager-agent", "policy": '{"Statement":[{"Action":"*"}]}'}]),
+        (elastic_ip, "network_interface", "eni-unapproved"),
+        (certificate, "status", "EXPIRED"),
+    ):
+        tampered = deepcopy(computed)
+        row = next(row for row in tampered["resource_drift"] if row["address"] == address)
+        row["change"]["after"][field] = value
+        denied(lambda: fleet_retry(approved, tampered))
     after_ingress["ingress"][0]["from_port"] = 22
     denied(lambda: fleet_retry(approved, computed))
     surviving_retry = deepcopy(retry)

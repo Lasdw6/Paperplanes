@@ -141,41 +141,142 @@ def same_create(original, candidate, prior, references):
             and original.get("after_sensitive", {}) == candidate.get("after_sensitive", {}))
 
 
-def drift_only(change, attribute):
+def drift_attributes(change):
     before, after = change.get("before"), change.get("after")
-    return (change.get("actions") == ["update"] and isinstance(before, dict) and isinstance(after, dict)
-            and {key for key in before.keys() | after.keys() if before.get(key) != after.get(key)} == {attribute})
+    if not isinstance(before, dict) or not isinstance(after, dict):
+        return []
+    return sorted(key for key in before.keys() | after.keys() if before.get(key) != after.get(key))
 
 
-def computed_fleet_drift(row, prior, node_ids):
-    """Recognize computed references derived from the existing fleet resources."""
-    address, change = row["address"], row["change"]
-    after = change.get("after")
-    if row.get("mode") != "managed" or after is None or after != prior.get(address):
+def drift_only(change, attribute):
+    return change.get("actions") == ["update"] and drift_attributes(change) == [attribute]
+
+
+def describe_drift(plan):
+    """Report fields, without publishing state values or secrets."""
+    return [{"address": row["address"],
+             "attributes": drift_attributes(row["change"]) or row["change"]["actions"]}
+            for row in sorted(plan.get("resource_drift", []), key=lambda row: row["address"])]
+
+
+def group_rules(rules):
+    if rules is None:
+        return set()
+    if not isinstance(rules, list):
+        return None
+    result = set()
+    for rule in rules:
+        if (not isinstance(rule, dict) or set(rule) - {
+                "cidr_blocks", "description", "from_port", "ipv6_cidr_blocks", "prefix_list_ids",
+                "protocol", "security_groups", "self", "to_port"}
+                or any(rule.get(key) for key in ("self", "ipv6_cidr_blocks", "prefix_list_ids"))):
+            return None
+        cidrs = rule.get("cidr_blocks") or []
+        groups = rule.get("security_groups") or []
+        if not isinstance(cidrs, list) or not isinstance(groups, list):
+            return None
+        rule_key = (rule.get("protocol"), rule.get("from_port"), rule.get("to_port"), tuple(cidrs), tuple(groups))
+        if rule_key in result:
+            return None
+        result.add(rule_key)
+    return result
+
+
+def managed_group_drift(address, before, after, changed, prior, deployment):
+    host = "module.host.aws_security_group.host"
+    public = "module.host.aws_security_group.public[0]"
+    if address not in (host, public) or not changed <= {"ingress", "egress"}:
         return False
-    if row["type"] == "aws_lb_target_group" and address in {
+    other = prior.get(public if address == host else host, {}).get("id")
+    if not other:
+        return False
+    if address == host:
+        ingress = {("tcp", 8083, 8083, (), (other,))}
+        egress = {("tcp", 443, 443, ("0.0.0.0/0",), ()), ("tcp", 1024, 65535, (), (other,))}
+        if deployment.get("managed_guest_egress") is True or deployment.get("guest_egress") == "internet":
+            egress.update((protocol, low, high, ("0.0.0.0/0",), ())
+                          for protocol in ("tcp", "udp") for low, high in ((1, 24), (26, 65535)))
+    else:
+        ingress = {("tcp", 443, 443, ("0.0.0.0/0",), ())}
+        egress = {("tcp", 8083, 8083, (), (other,))}
+    for key, expected in (("ingress", ingress), ("egress", egress)):
+        old, new = group_rules(before.get(key)), group_rules(after.get(key))
+        if old is None or new is None or not old <= expected or not new <= expected:
+            return False
+        if key in changed and (new != expected or not old < new):
+            return False
+    return True
+
+
+def managed_eip_drift(before, after, changed, prior, deployment):
+    nat = prior.get("module.host.aws_nat_gateway.host[0]", {})
+    private_ip = nat.get("private_ip")
+    association = {
+        "association_id": nat.get("association_id"),
+        "network_interface": nat.get("network_interface_id"),
+        "private_ip": private_ip,
+        "private_dns": f"ip-{private_ip.replace('.', '-')}.{deployment['region']}.compute.internal" if private_ip else None,
+    }
+    return (bool(after.get("id")) and nat.get("allocation_id") == after["id"]
+            and nat.get("public_ip") == after.get("public_ip")
+            and all(association[key] and after.get(key) == association[key]
+                    for key in ("association_id", "network_interface", "private_ip"))
+            and changed <= association.keys()
+            and all(before.get(key) in (None, "") and association[key] and after.get(key) == association[key]
+                    for key in changed))
+
+
+def computed_fleet_drift(row, prior, node_ids, deployment):
+    """Recognize observations derived from exact managed resources in this state."""
+    address, change = row["address"], row["change"]
+    before, after = change.get("before"), change.get("after")
+    changed = set(drift_attributes(change))
+    if (row.get("mode") != "managed" or not changed or change["actions"] != ["update"]
+            or after != prior.get(address)):
+        return False
+    kind = row["type"]
+    if kind == "aws_lb_target_group" and address in {
             f'module.host.aws_lb_target_group.node["{key}"]' for key in node_ids}:
         arn = prior.get("module.host.aws_lb.public[0]", {}).get("arn")
-        return (bool(arn) and drift_only(change, "load_balancer_arns")
-                and all(value in ([], [arn]) for value in (
-                    change["before"].get("load_balancer_arns"), after.get("load_balancer_arns"))))
-
-    host, public = "module.host.aws_security_group.host", "module.host.aws_security_group.public[0]"
-    if (row["type"] != "aws_security_group" or address not in (host, public)
-            or not drift_only(change, "ingress") or change["before"].get("ingress") not in (None, [])):
-        return False
-    rules = after.get("ingress")
-    if not isinstance(rules, list) or len(rules) != 1 or not isinstance(rules[0], dict):
-        return False
-    rule = rules[0]
-    alb_group = prior.get(public, {}).get("id")
-    if address == host and not alb_group:
-        return False
-    port = 8083 if address == host else 443
-    return (rule.get("protocol") == "tcp" and rule.get("from_port") == port and rule.get("to_port") == port
-            and rule.get("cidr_blocks", []) == ([] if address == host else ["0.0.0.0/0"])
-            and rule.get("security_groups", []) == ([alb_group] if address == host else [])
-            and not any(rule.get(key) for key in ("self", "ipv6_cidr_blocks", "prefix_list_ids")))
+        return (bool(arn) and changed == {"load_balancer_arns"}
+                and before.get("load_balancer_arns") in (None, []) and after.get("load_balancer_arns") == [arn])
+    # Provider state can normalize an absent collection after a refresh.
+    # Accept only the specific empty representations of managed fleet objects.
+    if kind == "aws_route53_record" and address in {
+            f'module.host.aws_route53_record.node["{key}"]' for key in node_ids}:
+        return (changed == {"records"} and before.get("records") is None and after.get("records") == []
+                and bool(after.get("alias")))
+    if kind == "aws_launch_template" and address == "module.host.aws_launch_template.spot_request[0]":
+        return (changed <= {"security_group_names", "vpc_security_group_ids"}
+                and all(before.get(key) is None and after.get(key) == [] for key in changed))
+    if kind == "aws_instance" and address in {
+            f'module.host.aws_instance.node["{key}"]' for key in node_ids}:
+        old_root, new_root = before.get("root_block_device"), after.get("root_block_device")
+        if (changed != {"root_block_device"} or not isinstance(old_root, list) or not isinstance(new_root, list)
+                or len(old_root) != 1 or len(new_root) != 1 or not isinstance(old_root[0], dict)):
+            return False
+        return old_root[0].get("tags") is None and new_root == [{**old_root[0], "tags": {}}]
+    if kind == "aws_security_group":
+        return managed_group_drift(address, before, after, changed, prior, deployment)
+    if kind == "aws_eip" and address == "module.host.aws_eip.nat[0]":
+        return managed_eip_drift(before, after, changed, prior, deployment)
+    if kind == "aws_acm_certificate" and address == "module.host.aws_acm_certificate.public[0]":
+        return (changed == {"status"} and before.get("status") == "PENDING_VALIDATION" and after.get("status") == "ISSUED"
+                and bool(after.get("arn")) and
+                prior.get("module.host.aws_acm_certificate_validation.public[0]", {}).get("certificate_arn") == after["arn"])
+    if kind == "aws_iam_role" and address == "module.host.aws_iam_role.host":
+        session = prior.get("module.host.aws_iam_role_policy.session", {})
+        observed = after.get("inline_policy")
+        if (changed != {"inline_policy"} or before.get("inline_policy") not in (None, [])
+                or not isinstance(observed, list) or len(observed) != 1 or not isinstance(observed[0], dict)
+                or set(observed[0]) != {"name", "policy"} or observed[0]["name"] != "session-manager-agent"
+                or session.get("name") != observed[0]["name"] or session.get("role") != after.get("name")):
+            return False
+        try:
+            return json.loads(observed[0]["policy"]) == json.loads(session["policy"])
+        except (KeyError, TypeError, ValueError):
+            return False
+    return False
 
 
 def target_instance_drift(deployment, row, node, prior):
@@ -264,7 +365,7 @@ def fleet_retry(approved, candidate, *, active_nodes=None):
             raise ValueError("The residual plan omitted an approved node.")
     for row in candidate.get("resource_drift", []):
         address = row["address"]
-        if computed_fleet_drift(row, prior, [node["node_id"] for node in nodes.values()]):
+        if computed_fleet_drift(row, prior, [node["node_id"] for node in nodes.values()], deployment):
             continue
         if (address not in pending or not target_instance_drift(deployment, row, nodes[address], prior)
                 or (pending[address]["replaces"] is None) != (row["change"]["actions"] == ["delete"])):
@@ -307,7 +408,7 @@ def fleet_reduction(deployment, candidate):
     removed_instances = {previous[key]["address"]: previous[key] for key in removed}
     for row in candidate.get("resource_drift", []):
         node = removed_instances.get(row["address"])
-        if (not computed_fleet_drift(row, prior, previous)
+        if (not computed_fleet_drift(row, prior, previous, deployment)
                 and not (node and target_instance_drift(deployment, row, node, prior))):
             raise ValueError("The reduction detected drift outside the removed nodes.")
     if expected != deleted.keys():
