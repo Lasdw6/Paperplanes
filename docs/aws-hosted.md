@@ -28,11 +28,19 @@ guest forwarding blocked and restores the last verified mode on boot. The
 manager opens forwarding after checking the firewall and confirms the setting
 with a test sandbox.
 
-If turning access Off reports that saving Off failed, the running firewall has
-already blocked guest forwarding. A node service restart keeps the block while
-the switch table is present. Restore writable storage and retry Off before
-rebooting the host. If the host could neither save Off nor remove the old On
-record, a host reboot can restore On from that record.
+The switch saves On after the canary succeeds while the kernel lease still
+limits forwarding. An interruption before promotion lets the lease expire.
+A node service restart sees the unpromoted table and restores Off. A full host
+reboot in that interval loses the table and can restore the saved, approved On
+setting. Use Off in Settings to clear it.
+
+For switch operations, exit code `0` means success, `1` means an operation
+failed, and `2` means an unknown command. Exit code `3` means the firewall
+confirmed Off, but the host could neither save Off nor durably remove a
+possibly stale On record. A node service restart keeps the block while the
+switch table is present. Restore writable storage and retry Off before a host
+reboot, which can restore the old On setting. If the switch cannot confirm the
+live block, it still attempts to save Off for the next startup.
 
 For a manual Terraform deployment, use `deployment.guest_egress = "internet"`
 with a compatible runtime and guest image in a new VPC with a private IPv4 CIDR.

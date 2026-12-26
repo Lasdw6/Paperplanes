@@ -61,12 +61,14 @@ confirm() {
     nft -j list chain inet "$table" private_networks | jq -e --arg blocked "$blocked_ipv4" '
         {match:{left:{meta:{key:"iifname"}},op:"==",right:"ppv*"}} as $guest |
         ($blocked | split(" ") | map(split("/") | {prefix:{addr:.[0],len:(.[1]|tonumber)}})) as $ranges |
-        [.nftables[] | .rule? | select(.) | .expr] == [
+        [.nftables[] | .rule? | select(.) | .expr] as $rules |
+        # nftables 1.0.9 on Ubuntu 24.04 lists TCP and UDP by protocol number.
+        any([["tcp","udp"],[6,17]][]; . as $protocols | $rules == [
             [$guest,{match:{left:{meta:{key:"nfproto"}},op:"!=",right:"ipv4"}},{drop:null}],
             [$guest,{match:{left:{payload:{protocol:"ip",field:"daddr"}},op:"==",right:{set:$ranges}}},{drop:null}],
-            [$guest,{match:{left:{meta:{key:"l4proto"}},op:"==",right:{set:["tcp","udp"]}}},
+            [$guest,{match:{left:{meta:{key:"l4proto"}},op:"==",right:{set:$protocols}}},
                 {match:{left:{payload:{protocol:"th",field:"dport"}},op:"==",right:25}},{drop:null}]
-        ]
+        ])
     ' >/dev/null || return 1
     nft -j list chain inet "$table" host_input | jq -e '
         [.nftables[] | .rule? | select(.) | .expr] ==
@@ -97,22 +99,53 @@ opening_allowed() {
 }
 
 save_off() {
+    local previous=off
+    if [[ -e "$mode_file" ]]; then
+        previous="$(cat "$mode_file" 2>/dev/null)" || previous=on
+    fi
     if durable_write 0600 "$mode_file" printf 'off\n'; then return 0; fi
     # Unlink a stale On record if the filesystem can remove it but cannot
     # allocate a replacement. Still report the failed write to the caller.
-    durable_remove "$mode_file" || :
-    echo 'Guest forwarding is Off, but saving Off failed.' >&2
+    if ! durable_remove "$mode_file" && [[ "$previous" == on ]]; then
+        echo 'Could not durably save Off or remove the previous On record.' >&2
+        return 3
+    fi
+    echo 'Could not save Off.' >&2
     return 1
+}
+
+close_access() {
+    local status=0 confirmed=false saved=0
+    policy off || status=1
+    if confirm off; then
+        confirmed=true
+    else
+        status=1
+        echo 'Could not confirm that guest forwarding is Off.' >&2
+    fi
+    # Even if nftables failed, have the next startup apply Off.
+    save_off || saved=$?
+    if "$confirmed" && (( saved == 3 )); then
+        echo 'Guest forwarding is Off now, but a host reboot may restore On.' >&2
+        return 3
+    fi
+    (( status == 0 && saved == 0 ))
+}
+
+rollback_commit() {
+    local status=1
+    close_access || status=$?
+    exit "$status"
 }
 
 case "${1:-}" in
     boot)
         mode=off
-        interrupted_close=false
+        interrupted_transition=false
         if [[ "$(cat "$mode_file" 2>/dev/null)" == on ]]; then
-            # A node restart retains the table. Respect a previously closed
-            # table even if saving Off was interrupted. A host reboot starts
-            # with no table and falls back to the durable setting.
+            # A node restart retains the table. A closed or leased table
+            # can mean close or commit was interrupted. A host reboot has
+            # no table and restores the durable setting.
             if confirm on 2>/dev/null; then
                 mode=on
             else
@@ -121,13 +154,13 @@ case "${1:-}" in
                     <<< "$tables" >/dev/null; then
                     mode=on
                 else
-                    interrupted_close=true
+                    interrupted_transition=true
                 fi
             fi
         fi
         policy "$mode"
         confirm "$mode"
-        if "$interrupted_close"; then save_off || :; fi
+        if "$interrupted_transition"; then save_off || :; fi
         image_protocol="$(cat /var/lib/paperplanes/assets/agent-rootfs.pp-guest)"
         [[ "$image_protocol" =~ ^[0-9]+$ ]] && (( image_protocol >= 7 ))
         if ! jq -e '.egress == {"mode":"internet","allowlist":[]}' "$profile" >/dev/null; then
@@ -136,9 +169,7 @@ case "${1:-}" in
         ;;
     close|trial)
         if [[ "$1" == trial ]] && committed_on; then exit 0; fi
-        policy off
-        confirm off
-        save_off
+        close_access
         if [[ "$1" == trial ]]; then
             opening_allowed "${2:-}"
             policy trial
@@ -150,13 +181,15 @@ case "${1:-}" in
         if committed_on; then exit 0; fi
         confirm trial
         opening_allowed "${3:-}"
-        # Keep the restart setting Off until permanent access is confirmed
-        # under this approval. Roll back ordinary failures after promotion.
-        trap 'policy off && confirm off && save_off' EXIT
+        # Persist approval while the live policy still expires on its own.
+        # Promote only while both the kernel lease and approval are valid.
+        trap rollback_commit EXIT
+        durable_write 0600 "$mode_file" printf 'on\n'
+        confirm trial
+        opening_allowed "${3:-}"
         policy on
         confirm on
         opening_allowed "${3:-}"
-        durable_write 0600 "$mode_file" printf 'on\n'
         trap - EXIT
         ;;
     confirm)

@@ -44,14 +44,23 @@ jobs:
           python3 -B deploy/terraform/aws/tests/deployment.py
           python3 -B deploy/terraform/aws/tests/required_actions.py
           python3 -B deploy/terraform/aws/tests/plan.py
-      - name: Exercise the sandbox internet switch in a private network namespace
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends nftables
-          sudo unshare --net bash deploy/terraform/aws/tests/sandbox-internet-lease.sh
       - name: Exercise Spot bootstrap on Ubuntu 24.04
         run: |
           docker run --rm --mount "type=bind,src=$GITHUB_WORKSPACE,target=/repo,readonly" \
             ubuntu:24.04 bash /repo/deploy/terraform/aws/tests/ubuntu-bootstrap.sh /repo/deploy/terraform/aws/host
       - name: Check manual enrollment arguments against the public Pilot CLI
         run: bash deploy/terraform/aws/tests/pilot-cli.sh
+
+  sandbox-internet-lease:
+    strategy:
+      matrix:
+        runner: [ubuntu-latest, ubuntu-24.04]
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Exercise the sandbox internet switch in a private network namespace
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends nftables
+          nft --version
+          sudo unshare --net bash deploy/terraform/aws/tests/sandbox-internet-lease.sh

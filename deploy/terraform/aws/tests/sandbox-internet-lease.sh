@@ -11,6 +11,7 @@ printf '{"egress":{"mode":"internet","allowlist":[]}}\n' > "$scratch/agent.json"
 sed 's/^durable_write()/real_durable_write()/; s/^durable_remove()/real_durable_remove()/' "$host_dir/durable_files.sh" > "$scratch/durable_files.sh"
 cat > "$scratch/hooks.sh" <<'HOOKS'
 fault_at() {
+    if [[ "${FAIL_POINT:-}" == "$1" ]]; then return 1; fi
     if [[ "${FAULT_POINT:-}" == "$1" ]]; then
         case "$FAULT" in
             kill) kill -KILL "$$" ;;
@@ -59,11 +60,14 @@ if "$control" confirm trial; then
     echo 'Interrupted trial still grants access.' >&2
     exit 1
 fi
-# The empty permit set falls through to both closing rules.
-nft -j list table inet paperplanes_guest_access | jq -e '
-    [.nftables[] | .set? | select(.name == "open_trial") | (.elem // [])] == [[]]
-    and ([.nftables[] | .rule? | select(.chain == "forwarding") | .expr[] | select(has("drop"))] | length == 2)
-' >/dev/null
+confirm_expired_lease() {
+    # The empty permit set falls through to both closing rules.
+    nft -j list table inet paperplanes_guest_access | jq -e '
+        [.nftables[] | .set? | select(.name == "open_trial") | (.elem // [])] == [[]]
+        and ([.nftables[] | .rule? | select(.chain == "forwarding") | .expr[] | select(has("drop"))] | length == 2)
+    ' >/dev/null
+}
+confirm_expired_lease
 
 "$control" trial
 "$control" commit on
@@ -104,23 +108,56 @@ for point in before-save-off after-save-off; do
         "$control" commit on
         status=0
         FAIL_REMOVE="$fail_remove" FAULT_POINT="$point" FAULT=fail "$control" close || status=$?
-        [[ "$status" == 1 ]]
         "$control" confirm off
         if [[ "$fail_remove" == false ]]; then
+            [[ "$status" == 1 ]]
             [[ ! -e "$scratch/mode" ]]
             # A fresh kernel also stays Off once the stale record is gone.
             nft delete table inet paperplanes_guest_access
-        elif [[ "$point" == before-save-off ]]; then
-            [[ "$(cat "$scratch/mode")" == on ]]
-            # A node restart keeps the live block with storage still failing.
-            FAIL_REMOVE=true FAULT_POINT="$point" FAULT=fail "$control" boot
-            "$control" confirm off
-            [[ "$(cat "$scratch/mode")" == on ]]
+        else
+            # Even a failure after rename can leave the old On on disk.
+            [[ "$status" == 3 ]]
+            if [[ "$point" == before-save-off ]]; then
+                [[ "$(cat "$scratch/mode")" == on ]]
+                # A node restart keeps the live block with storage still failing.
+                FAIL_REMOVE=true FAULT_POINT="$point" FAULT=fail "$control" boot
+                "$control" confirm off
+                [[ "$(cat "$scratch/mode")" == on ]]
+            fi
         fi
         "$control" boot
         "$control" confirm off
     done
 done
+
+echo 'Close writes Off despite a kernel apply or confirmation failure'
+for point in before-policy-off after-policy-off before-confirm-off; do
+    "$control" trial
+    "$control" commit on
+    status=0
+    FAULT_POINT="$point" FAULT=fail "$control" close || status=$?
+    [[ "$status" == 1 && "$(cat "$scratch/mode")" == off ]]
+    if [[ "$point" == before-policy-off ]]; then
+        "$control" confirm on
+    else
+        "$control" confirm off
+    fi
+    "$control" boot
+    "$control" confirm off
+done
+
+echo 'Unconfirmed Off and an already-Off record use the ordinary failure code'
+"$control" trial
+"$control" commit on
+status=0
+FAIL_REMOVE=true FAIL_POINT=before-save-off FAULT_POINT=before-policy-off FAULT=fail "$control" close || status=$?
+[[ "$status" == 1 && "$(cat "$scratch/mode")" == on ]]
+"$control" confirm on
+"$control" close
+status=0
+FAIL_REMOVE=true FAULT_POINT=before-save-off FAULT=fail "$control" close || status=$?
+[[ "$status" == 1 && "$(cat "$scratch/mode")" == off ]]
+"$control" confirm off
 
 echo 'Expired trial with an Off file and a stale open kernel table'
 "$control" trial
@@ -131,30 +168,54 @@ status=0
 [[ "$status" == 1 ]]
 "$control" confirm off
 
-echo 'Commit interrupted at each policy, confirmation and save boundary'
-for point in before-policy-on after-policy-on before-confirm-on after-confirm-on before-save-on after-save-on; do
+echo 'Commit interrupted at each save, promotion and confirmation boundary'
+for point in before-save-on after-save-on before-policy-on after-policy-on before-confirm-on after-confirm-on; do
     "$control" close
     "$control" trial
-    approval=$(( $(date +%s%3N) + 1500 ))
+    approval=$(( $(date +%s%3N) + 2500 ))
     status=0
     FAULT_POINT="$point" FAULT=kill "$control" commit on "$approval" || status=$?
     [[ "$status" == 137 ]]
-    if [[ "$point" == after-save-on ]]; then
-        [[ "$(cat "$scratch/mode")" == on ]]
-        "$control" boot
-        "$control" confirm on
-    else
-        [[ "$(cat "$scratch/mode")" == off ]]
-        if [[ "$point" == before-policy-on ]]; then
-            # Wait for both the trial and the approval to expire before the
-            # node runs its startup hook. A stale commit must not revive it.
-            sleep 4
-            if "$control" commit on "$approval"; then exit 1; fi
-        fi
-        "$control" boot
-        "$control" confirm off
-    fi
+    case "$point" in
+        before-save-on)
+            [[ "$(cat "$scratch/mode")" == off ]]
+            "$control" confirm trial
+            expected=off
+            ;;
+        after-save-on|before-policy-on)
+            [[ "$(cat "$scratch/mode")" == on ]]
+            "$control" confirm trial
+            if [[ "$point" == before-policy-on ]]; then
+                # Expiry alone must stop access, even without a restart.
+                sleep 4
+                confirm_expired_lease
+                if "$control" commit on "$approval"; then exit 1; fi
+            fi
+            expected=off
+            ;;
+        *)
+            [[ "$(cat "$scratch/mode")" == on ]]
+            "$control" confirm on
+            expected=on
+            ;;
+    esac
+    "$control" boot
+    "$control" confirm "$expected"
+    [[ "$(cat "$scratch/mode")" == "$expected" ]]
 done
+
+echo 'Full host reboot after an approved save and before promotion'
+"$control" close
+"$control" trial
+status=0
+FAULT_POINT=after-save-on FAULT=kill "$control" commit on || status=$?
+[[ "$status" == 137 && "$(cat "$scratch/mode")" == on ]]
+"$control" confirm trial
+nft delete table inet paperplanes_guest_access
+"$control" boot
+"$control" confirm on
+"$control" close
+"$control" confirm off
 
 echo 'Commit save failure before and after publication'
 for point in before-save-on after-save-on; do
@@ -168,13 +229,33 @@ for point in before-save-on after-save-on; do
     "$control" confirm off
 done
 
-echo 'Approval expires during promotion'
+echo 'Commit rollback writes Off even when the kernel close fails'
 "$control" trial
-approval=$(( $(date +%s%3N) + 1500 ))
 status=0
-FAULT_POINT=after-policy-on FAULT=expire "$control" commit on "$approval" || status=$?
+FAIL_POINT=before-policy-off FAULT_POINT=after-confirm-on FAULT=fail "$control" commit on || status=$?
 [[ "$status" == 1 && "$(cat "$scratch/mode")" == off ]]
+"$control" confirm on
+"$control" boot
 "$control" confirm off
+
+echo 'Commit rollback reports a stale On record when the kernel is Off'
+"$control" trial
+status=0
+FAIL_REMOVE=true FAIL_POINT=before-save-off FAULT_POINT=after-save-on FAULT=fail "$control" commit on || status=$?
+[[ "$status" == 3 && "$(cat "$scratch/mode")" == on ]]
+"$control" confirm off
+"$control" boot
+"$control" confirm off
+
+echo 'Approval expires before and during promotion'
+for point in after-save-on after-policy-on; do
+    "$control" trial
+    approval=$(( $(date +%s%3N) + 1500 ))
+    status=0
+    FAULT_POINT="$point" FAULT=expire "$control" commit on "$approval" || status=$?
+    [[ "$status" == 1 && "$(cat "$scratch/mode")" == off ]]
+    "$control" confirm off
+done
 
 echo 'Node restart with the table present in On, trial and Off'
 "$control" trial
