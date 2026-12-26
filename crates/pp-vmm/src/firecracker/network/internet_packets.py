@@ -1,5 +1,6 @@
 """Traffic endpoints for the isolated Rust network test. No external calls."""
 
+import asyncio
 from concurrent.futures import ThreadPoolExecutor
 import selectors
 import socket
@@ -19,10 +20,14 @@ BLOCKED = (
 
 
 def dns_answer(query, stream):
-    # Force UDP to fall back to TCP. The response points to a private service.
-    return (query[:2] + struct.pack("!5H", 0x8180 if stream else 0x8380, 1,
-        int(stream), 0, 0) + query[12:] + (
-        b"\xc0\x0c" + struct.pack("!2HIH", 1, 1, 60, 4) + socket.inet_aton("10.1.0.2") if stream else b""))
+    # The private-answer fixture forces TCP fallback. Burst queries use
+    # ordinary UDP responses, as a public A lookup normally would.
+    private = query[12:].startswith(b"\x07private")
+    truncated = private and not stream
+    address = "10.1.0.2" if private else PUBLIC
+    return (query[:2] + struct.pack("!5H", 0x8380 if truncated else 0x8180, 1,
+        int(not truncated), 0, 0) + query[12:] + (
+        b"\xc0\x0c" + struct.pack("!2HIH", 1, 1, 60, 4) + socket.inet_aton(address) if not truncated else b""))
 
 
 def peer():
@@ -35,7 +40,7 @@ def peer():
                 listener = socket.socket(type=kind)
                 listener.bind((address, port))
                 if kind == socket.SOCK_STREAM:
-                    listener.listen()
+                    listener.listen(1024)
                 selector.register(listener, selectors.EVENT_READ, port)
         print("ready", flush=True)
         while events := selector.select(20):
@@ -101,6 +106,34 @@ def check_connection_limit():
                 flow.close()
 
 
+async def burst(mode, count):
+    loop = asyncio.get_running_loop()
+
+    async def probe(n):
+        kind = socket.SOCK_DGRAM if mode == "dns" else socket.SOCK_STREAM
+        with socket.socket(type=kind) as connection:
+            connection.setblocking(False)
+            if mode == "dns":
+                connection.connect((DNS, 53))
+                query_id = struct.pack("!H", n)
+                query = query_id + b"\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x05burst\x07example\x00\x00\x01\x00\x01"
+                await loop.sock_sendall(connection, query)
+                answer = await loop.sock_recv(connection, 4096)
+                return answer[:2] == query_id and answer[-4:] == socket.inet_aton(PUBLIC)
+            await loop.sock_connect(connection, (PUBLIC, 443))
+            return await loop.sock_recv(connection, 2) == b"ok"
+
+    async def bounded(n):
+        try:
+            return await asyncio.wait_for(probe(n), 0.8)
+        except OSError:
+            return False
+
+    started = time.monotonic()
+    completed = sum(await asyncio.gather(*(bounded(n) for n in range(count))))
+    print(f"{mode} {completed}/{count} completed in {time.monotonic() - started:.3f}s", flush=True)
+
+
 def guest():
     dns_query = b"\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x07private\x07example\x00\x00\x01\x00\x01"
     if sys.argv[1] == "off":
@@ -124,5 +157,8 @@ def guest():
 
 if sys.argv[1] == "peer":
     peer()
+elif sys.argv[1] in {"dns-200", "tcp-64", "tcp-500"}:
+    mode, count = sys.argv[1].split("-")
+    asyncio.run(burst(mode, int(count)))
 else:
     guest()

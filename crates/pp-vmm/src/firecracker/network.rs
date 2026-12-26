@@ -33,6 +33,7 @@ const UPLINK: &str = "uplink";
 // before conntrack, and check again on the host after any destination NAT.
 const BLOCKED_IPV4: &str = "0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.0.0.0/24, 192.0.2.0/24, 192.88.99.0/24, 192.168.0.0/16, 198.18.0.0/15, 198.51.100.0/24, 203.0.113.0/24, 224.0.0.0/3";
 const MAX_INTERNET_CONNECTIONS: u32 = 256;
+const INTERNET_BURST_PACKETS: u32 = 1024;
 const SLOT_NETWORK: Ipv4Addr = Ipv4Addr::new(198, 18, 0, 0);
 const SLOT_PREFIX: u8 = 18;
 const HOST_TABLE: &str = "paperplanes_host";
@@ -602,19 +603,16 @@ impl Network {
         self.install_policy(host, &batch)
     }
 
-    pub(super) fn recover_internet_guard(
-        &self,
-        host: &HostNetwork,
-        egress: &Egress,
-        configure_interface: impl FnOnce() -> io::Result<()>,
-    ) -> io::Result<()> {
-        let dev = &self.host_dev;
-        if !host_device_exists(dev)? {
-            return Ok(());
-        }
-        let table = internet_guard_table(dev);
+    pub(super) fn internet_guard_matches(&self, host: &HostNetwork) -> bool {
+        let table = internet_guard_table(&self.host_dev);
         let expected = self.internet_guard_policy();
-        let matches = output(host.command("nft").args([
+        // A surviving link with the previous, smaller burst still has the
+        // required protections. Keep its flows rather than resetting NAT.
+        let previous = expected.replace(
+            &format!("burst {INTERNET_BURST_PACKETS} packets"),
+            "burst 256 packets",
+        );
+        output(host.command("nft").args([
             "--stateless",
             "--numeric-priority",
             "list",
@@ -624,18 +622,67 @@ impl Network {
         ]))
         .ok()
         .and_then(|rules| String::from_utf8(rules).ok())
-        .is_some_and(|rules| rules.split_whitespace().eq(expected.split_whitespace()));
-        if matches {
-            return configure_interface().or_else(|error| {
-                host.ip(&["link", "set", "dev", dev, "down"])?;
-                Err(error)
-            });
+        .is_some_and(|rules| {
+            rules.split_whitespace().eq(expected.split_whitespace())
+                || rules.split_whitespace().eq(previous.split_whitespace())
+        })
+    }
+
+    pub(super) fn legacy_clone_egress_open(&self, host: &HostNetwork, egress: &Egress) -> bool {
+        let Ok(rules) = egress_rules(egress) else {
+            return false;
+        };
+        // The previous runtime could only install this chain after clone
+        // initialization and warmup. The host guard alone is not that evidence.
+        let rules = rules.replace("{ new, established }", "{ established, new }");
+        let expected = format!("table inet paperplanes {{ chain egress {{ {rules} }} }}");
+        let mut command = host.command("ip");
+        command.args([
+            "netns",
+            "exec",
+            &self.namespace,
+            "nft",
+            "--stateless",
+            "list",
+            "chain",
+            "inet",
+            "paperplanes",
+            "egress",
+        ]);
+        output(&mut command)
+            .ok()
+            .and_then(|rules| String::from_utf8(rules).ok())
+            .is_some_and(|rules| rules.split_whitespace().eq(expected.split_whitespace()))
+    }
+
+    pub(super) fn fence_host_link(
+        &self,
+        host: &HostNetwork,
+        stop_sandbox: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<bool> {
+        let dev = &self.host_dev;
+        fence_link(
+            || host.ip(&["link", "set", "dev", dev, "down"]),
+            || host.remove_host_device(dev),
+            stop_sandbox,
+        )
+    }
+
+    pub(super) fn recover_internet_guard(
+        &self,
+        host: &HostNetwork,
+        egress: &Egress,
+        repair: bool,
+        configure_interface: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<()> {
+        let dev = &self.host_dev;
+        if !host_device_exists(dev)? {
+            return Ok(());
         }
-        // A missing, altered, or unreadable guard must be rebuilt while the
-        // link is down. If any step fails, the sandbox stays disconnected.
-        host.ip(&["link", "set", "dev", dev, "down"])?;
-        self.apply_egress(host, egress)?;
-        host.clear_conntrack(self.namespace_ip)?;
+        if repair {
+            self.apply_egress(host, egress)?;
+            host.clear_conntrack(self.namespace_ip)?;
+        }
         configure_interface()?;
         host.ip(&["link", "set", "dev", dev, "up"])
     }
@@ -663,7 +710,7 @@ impl Network {
         iifname "{dev}" meta nfproto != ipv4 drop
         iifname "{dev}" ip daddr {{ {BLOCKED_IPV4} }} drop
         iifname "{dev}" meta l4proto {{ tcp, udp }} th dport 25 drop
-        iifname "{dev}" ct state new limit rate over 1024/second burst 256 packets drop
+        iifname "{dev}" ct state new limit rate over 1024/second burst {INTERNET_BURST_PACKETS} packets drop
         iifname "{dev}" ct state new ct count over {MAX_INTERNET_CONNECTIONS} drop
     }}
 }}
@@ -895,6 +942,38 @@ fn orphan_firewall_devices(
 fn runtime_name(name: &str, prefix: &str) -> bool {
     name.strip_prefix(prefix)
         .is_some_and(|suffix| suffix.len() == 32 && Uuid::parse_str(suffix).is_ok())
+}
+
+fn fence_link(
+    down: impl FnOnce() -> io::Result<()>,
+    remove: impl FnOnce() -> io::Result<()>,
+    stop_sandbox: impl FnOnce() -> io::Result<()>,
+) -> io::Result<bool> {
+    if down().is_ok() {
+        return Ok(true);
+    }
+    if remove().is_ok() {
+        return Ok(false);
+    }
+    stop_sandbox()?;
+    Err(io::Error::other(
+        "stopped sandbox after failing to disconnect its host link",
+    ))
+}
+
+#[test]
+fn failed_link_down_removes_the_link_or_stops_the_sandbox() {
+    let fail = || Err(io::Error::other("test link failure"));
+    assert!(!fence_link(fail, || Ok(()), || panic!("link already removed")).unwrap());
+    let stopped = std::cell::Cell::new(false);
+    assert!(
+        fence_link(fail, fail, || {
+            stopped.set(true);
+            Ok(())
+        })
+        .is_err()
+    );
+    assert!(stopped.get());
 }
 
 fn internet_guard_table(device: &str) -> String {

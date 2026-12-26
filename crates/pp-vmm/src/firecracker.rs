@@ -151,6 +151,8 @@ struct MachineRecord {
     owner: Option<MachineOwner>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     warm_profile: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    clone_initialized: Option<bool>,
 }
 
 struct Machine {
@@ -358,13 +360,6 @@ impl Firecracker {
         let cohort = handoff.as_ref().map(|handoff| handoff.survivors.as_slice());
         let rebooted = previous_boot.is_some_and(|previous| previous != boot_id);
         let (survivors, departed) = startup_inventory(&instances, &cgroups, cohort, rebooted)?;
-        cleanup_parallel(&departed, |id| {
-            // rmdir can remove an empty cgroup. It cannot stop a live process.
-            match fs::remove_dir(cgroups.join(id.to_string())) {
-                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-                result => result,
-            }
-        })?;
         recover_networks(
             &host_network,
             &instances,
@@ -373,6 +368,13 @@ impl Firecracker {
             rebooted,
             logical_cpus,
         )?;
+        cleanup_parallel(&departed, |id| {
+            // rmdir can remove an empty cgroup. It cannot stop a live process.
+            match fs::remove_dir(cgroups.join(id.to_string())) {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+                result => result,
+            }
+        })?;
         let retained_disk_mib =
             retained::recover_retained(&instances, &retained_dir, boot_id, &departed)?;
         cleanup_parallel(&departed, |id| {
@@ -449,6 +451,7 @@ impl Firecracker {
             let directory = self.instances().join(record.id.to_string());
             let saved_limit = record.disk_rate_limit;
             let internal = record.owner == Some(MachineOwner::Internal);
+            let clone_pending = internal || record.clone_initialized == Some(false);
             let warm_profile = record.warm_profile.clone();
             let backup_resume_failed = AtomicBool::new(false);
             let paused = backup::recover_capture_pause(
@@ -476,7 +479,7 @@ impl Firecracker {
                 internal: AtomicBool::new(internal),
                 removing: AtomicBool::new(false),
                 exited: AtomicBool::new(false),
-                clone_pending: AtomicBool::new(internal),
+                clone_pending: AtomicBool::new(clone_pending),
                 spawned: AtomicBool::new(true),
                 warm_profile,
                 recovered_internal: internal,
@@ -640,6 +643,9 @@ impl Firecracker {
             } else {
                 MachineOwner::Sandbox(id)
             }),
+            clone_initialized: (warm_profile.is_some()
+                && config.egress.mode == pp_profile::EgressMode::Internet)
+                .then_some(false),
             warm_profile: warm_profile.clone(),
         };
         let machine = Arc::new(Machine {
@@ -2201,7 +2207,19 @@ impl Machine {
     fn assign_sandbox(&self, id: Uuid) -> io::Result<()> {
         let mut record = self.record.clone();
         record.owner = Some(MachineOwner::Sandbox(id));
+        if record.warm_profile.is_some()
+            && record.config.egress.mode == pp_profile::EgressMode::Internet
+        {
+            record.clone_initialized = Some(false);
+        }
         write_json(&self.directory.join("vm.json"), &record)
+    }
+
+    fn persist_clone_initialized(&self) -> io::Result<()> {
+        let path = self.directory.join("vm.json");
+        let mut record: MachineRecord = read_json(&path)?;
+        record.clone_initialized = Some(true);
+        write_json(&path, &record)
     }
 
     fn remove_directory(&self) -> io::Result<()> {
@@ -2640,8 +2658,12 @@ impl Process {
     }
 
     fn wait_exit(&self, milliseconds: i32) -> io::Result<bool> {
+        Self::wait_for_pidfd(&self.pidfd, milliseconds)
+    }
+
+    fn wait_for_pidfd(pidfd: &OwnedFd, milliseconds: i32) -> io::Result<bool> {
         let mut descriptor = libc::pollfd {
-            fd: self.pidfd.as_raw_fd(),
+            fd: pidfd.as_raw_fd(),
             events: libc::POLLIN,
             revents: 0,
         };
@@ -3225,45 +3247,103 @@ fn recover_networks(
         host_network.remove_orphans()?;
         return host_network.install();
     }
-    if !host_network.has_firewall()? {
-        if !survivors.is_empty() {
-            return Err(io::Error::other(
-                "missing shared firewall for surviving VMs",
-            ));
-        }
-        host_network.install()?;
-    }
-    let mut departed_networks = Vec::new();
-    for id in departed {
-        let jail = instances.join(id.to_string());
-        match read_json::<MachineRecord>(&jail.join("vm.json")) {
-            Ok(record) => {
-                validate_machine_record(&jail, *id, &record)?;
-                departed_networks.push(record.network);
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error),
-        }
-    }
-    let networks: Vec<_> = survivors
-        .iter()
-        .map(|(_, record, _)| &record.network)
-        .collect();
+    // Fence the whole cohort before reading shared state or attempting
+    // repairs. A per-sandbox error must not leave a later link open.
+    let mut failure = None;
+    let mut internet = Vec::new();
     for (_, record, peer) in survivors {
-        record
-            .network
-            .restore_namespace(&peer.network_namespace()?)?;
-    }
-    // All populated VM cgroups were verified. Unclaimed prepared network
-    // stacks can survive a crash, but no surviving VM can own one of them.
-    let orphans = host_network.verify_survivor_networks(&networks, &departed_networks, true)?;
-    for (_, record, _) in survivors {
-        if record.owner != Some(MachineOwner::Internal)
-            && record.config.egress.mode == pp_profile::EgressMode::Internet
+        if record.owner == Some(MachineOwner::Internal)
+            || record.config.egress.mode != pp_profile::EgressMode::Internet
         {
+            continue;
+        }
+        if record.clone_initialized != Some(false)
+            && record.network.internet_guard_matches(host_network)
+        {
+            internet.push((record, peer, false));
+        } else {
+            match fence_surviving_link(host_network, record, peer) {
+                Ok(true) => internet.push((record, peer, true)),
+                Ok(false) => {}
+                Err(error) => {
+                    failure.get_or_insert(error);
+                }
+            }
+        }
+    }
+    let orphans = match (|| {
+        if !host_network.has_firewall()? {
+            if !survivors.is_empty() {
+                return Err(io::Error::other(
+                    "missing shared firewall for surviving VMs",
+                ));
+            }
+            host_network.install()?;
+        }
+        let mut departed_networks = Vec::new();
+        for id in departed {
+            let jail = instances.join(id.to_string());
+            match read_json::<MachineRecord>(&jail.join("vm.json")) {
+                Ok(record) => {
+                    validate_machine_record(&jail, *id, &record)?;
+                    departed_networks.push(record.network);
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+        }
+        let networks: Vec<_> = survivors
+            .iter()
+            .map(|(_, record, _)| &record.network)
+            .collect();
+        for (_, record, peer) in survivors {
             record
                 .network
-                .recover_internet_guard(host_network, &record.config.egress, || {
+                .restore_namespace(&peer.network_namespace()?)?;
+        }
+        // All populated VM cgroups were verified. Unclaimed prepared network
+        // stacks can survive a crash, but no surviving VM can own one of them.
+        host_network.verify_survivor_networks(&networks, &departed_networks, true)
+    })() {
+        Ok(orphans) => orphans,
+        Err(error) => {
+            // A per-sandbox forward guard cannot replace the shared input
+            // and forwarding restrictions. Disconnect even previously
+            // confirmed links while the shared firewall cannot be trusted.
+            for (_, record, peer) in survivors {
+                if let Err(fence_error) = fence_surviving_link(host_network, record, peer) {
+                    tracing::warn!(sandbox = %record.id, %fence_error, "could not fence sandbox after shared network recovery failed");
+                    failure.get_or_insert(fence_error);
+                }
+            }
+            return Err(failure.unwrap_or(error));
+        }
+    };
+    for (record, peer, repair) in internet {
+        let recovered = (|| {
+            if record.clone_initialized == Some(false) {
+                return Ok(());
+            }
+            if record.warm_profile.is_some() && record.clone_initialized.is_none() {
+                if !record
+                    .network
+                    .legacy_clone_egress_open(host_network, &record.config.egress)
+                {
+                    fence_surviving_link(host_network, record, peer)?;
+                    return Ok(());
+                }
+                let mut verified = record.clone();
+                verified.clone_initialized = Some(true);
+                write_json(
+                    &instances.join(record.id.to_string()).join("vm.json"),
+                    &verified,
+                )?;
+            }
+            record.network.recover_internet_guard(
+                host_network,
+                &record.config.egress,
+                repair,
+                || {
                     api(
                         &record.root.join("api.sock"),
                         record.uid,
@@ -3274,10 +3354,34 @@ fn recover_networks(
                         Duration::from_secs(5),
                     )
                     .map(drop)
-                })?;
+                },
+            )
+        })();
+        if let Err(error) = recovered {
+            tracing::warn!(sandbox = %record.id, %error, "could not recover sandbox internet");
+            let fenced = fence_surviving_link(host_network, record, peer);
+            failure.get_or_insert(fenced.err().unwrap_or(error));
         }
     }
-    orphans.remove(host_network)
+    let cleanup = orphans.remove(host_network);
+    failure.map_or(cleanup, Err)
+}
+
+fn fence_surviving_link(
+    host: &HostNetwork,
+    record: &MachineRecord,
+    peer: &FirecrackerPeer,
+) -> io::Result<bool> {
+    record.network.fence_host_link(host, || {
+        leases::signal_exit(&peer.pidfd)?;
+        if !Process::wait_for_pidfd(&peer.pidfd, 3000)? {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "Firecracker did not exit",
+            ));
+        }
+        Ok(())
+    })
 }
 
 type AttachedInstances = Vec<(Uuid, MachineRecord, FirecrackerPeer)>;
@@ -3571,6 +3675,7 @@ mod tests {
             disk_rate_limit: None,
             reserved_disk_mib: 0,
             owner: None,
+            clone_initialized: None,
             warm_profile: None,
         };
         let mut serialized = serde_json::to_value(&record).unwrap();
@@ -3677,6 +3782,7 @@ mod tests {
                 disk_rate_limit: None,
                 reserved_disk_mib: 0,
                 owner: None,
+                clone_initialized: None,
                 warm_profile: None,
             },
             process: Mutex::new(Some(process)),

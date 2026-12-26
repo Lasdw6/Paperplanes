@@ -132,6 +132,7 @@ fn startup_fences_hosted_compute_after_the_watchdog_dies() {
             disk_rate_limit: None,
             reserved_disk_mib: 0,
             owner: Some(MachineOwner::Sandbox(sandbox)),
+            clone_initialized: None,
             warm_profile: None,
         },
     )
@@ -243,8 +244,11 @@ print('ready', flush=True)
 while True:
     conn, _ = listener.accept()
     with conn:
-        conn.recv(4096)
-        conn.sendall(b'HTTP/1.1 200 OK\r\nContent-Length: 19\r\n\r\n{"state":"Running"}')
+        request = conn.recv(4096)
+        if request.startswith(b'PATCH ') and os.path.exists(sys.argv[3]):
+            conn.sendall(b'HTTP/1.1 500 Error\r\nContent-Length: 2\r\n\r\n{}')
+        else:
+            conn.sendall(b'HTTP/1.1 200 OK\r\nContent-Length: 19\r\n\r\n{"state":"Running"}')
 "#;
     let spawn_peer = |socket: &std::path::Path, uid: u32, network: &Network| {
         let mut child = Command::new("nsenter")
@@ -253,6 +257,7 @@ while True:
             .args(["-c", child_code])
             .arg(socket)
             .arg(uid.to_string())
+            .arg(format!("/run/fail-patch-{}", network.identity().host_dev))
             .stdout(std::process::Stdio::piped())
             .spawn()
             .unwrap();
@@ -285,6 +290,7 @@ while True:
         disk_rate_limit: None,
         reserved_disk_mib: 0,
         owner: Some(MachineOwner::Sandbox(logical)),
+        clone_initialized: None,
         warm_profile: None,
     };
     fs::File::create(directory.join("vm.json"))
@@ -404,6 +410,132 @@ while True:
         assert!(!departed_network.path().exists());
         assert!(network.path().exists());
     }
+    let second_id = Uuid::new_v4();
+    let second_network = Network::new(second_id, 1);
+    second_network
+        .create(&host, uid + 1, &record.config.egress)
+        .unwrap();
+    let mut second = record.clone();
+    second.id = second_id;
+    second.slot = 1;
+    second.uid = uid + 1;
+    second.network = second_network.clone();
+    second.root = instances.path().join(second_id.to_string()).join("root");
+    second.owner = Some(MachineOwner::Sandbox(second_id));
+    fs::create_dir_all(&second.root).unwrap();
+    let mut second_child = spawn_peer(&second.root.join("api.sock"), second.uid, &second_network);
+    let group = cgroups.path().join(second_id.to_string());
+    fs::create_dir(&group).unwrap();
+    fs::write(
+        group.join("cgroup.procs"),
+        format!("{}\n", second_child.id()),
+    )
+    .unwrap();
+    fs::write(group.join("cgroup.events"), "populated 1\nfrozen 0\n").unwrap();
+
+    let first_device = network.identity().host_dev;
+    let second_device = second_network.identity().host_dev;
+    let nft = |args: &[&str]| assert!(Command::new("nft").args(args).status().unwrap().success());
+    let link_up = |device: &str| {
+        let out = Command::new("ip")
+            .args(["-j", "link", "show", "dev", device])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        let link: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        link[0]["flags"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|flag| flag == "UP")
+    };
+    let attached = |second: &MachineRecord| {
+        vec![
+            (
+                logical,
+                record.clone(),
+                super::probe_survivor(&record, cgroups.path()).unwrap(),
+            ),
+            (
+                second_id,
+                second.clone(),
+                super::probe_survivor(second, cgroups.path()).unwrap(),
+            ),
+        ]
+    };
+    for device in [&first_device, &second_device] {
+        nft(&["delete", "table", "inet", &format!("paperplanes_{device}")]);
+    }
+    nft(&[
+        "delete",
+        "element",
+        "inet",
+        "paperplanes_host",
+        "sandbox_devices",
+        "{",
+        &format!("\"{second_device}\""),
+        "}",
+    ]);
+    assert!(recover_networks(&host, instances.path(), &attached(&second), &[], false, 8).is_err());
+    assert!(!link_up(&first_device));
+    assert!(!link_up(&second_device));
+    nft(&[
+        "add",
+        "element",
+        "inet",
+        "paperplanes_host",
+        "sandbox_devices",
+        "{",
+        &format!("\"{second_device}\""),
+        "}",
+    ]);
+
+    let failure = format!("/run/fail-patch-{first_device}");
+    fs::write(&failure, "").unwrap();
+    assert!(recover_networks(&host, instances.path(), &attached(&second), &[], false, 8).is_err());
+    fs::remove_file(&failure).unwrap();
+    assert!(!link_up(&first_device));
+    assert!(link_up(&second_device));
+
+    // A legacy warm clone with working namespace egress can be migrated.
+    let mut legacy = second.clone();
+    legacy.warm_profile = Some("agent".into());
+    let metadata = instances.path().join(second_id.to_string()).join("vm.json");
+    super::write_json(&metadata, &legacy).unwrap();
+    recover_networks(&host, instances.path(), &attached(&legacy), &[], false, 8).unwrap();
+    assert!(link_up(&second_device));
+    assert_eq!(
+        super::read_json::<MachineRecord>(&metadata)
+            .unwrap()
+            .clone_initialized,
+        Some(true)
+    );
+
+    // Ownership, and even an installed host guard, do not prove the new
+    // clone completed initialization. Its namespace must stay closed.
+    let off = pp_profile::Egress {
+        mode: pp_profile::EgressMode::DenyByDefault,
+        allowlist: Vec::new(),
+    };
+    second_network.apply_egress(&host, &off).unwrap();
+    let mut interrupted = legacy;
+    interrupted.clone_initialized = Some(false);
+    super::write_json(&metadata, &interrupted).unwrap();
+    recover_networks(
+        &host,
+        instances.path(),
+        &attached(&interrupted),
+        &[],
+        false,
+        8,
+    )
+    .unwrap();
+    assert!(!link_up(&second_device));
+    assert!(link_up(&first_device));
+    second_child.kill().unwrap();
+    second_child.wait().unwrap();
+    second_network.remove(&host).unwrap();
+
     let device = network.identity().host_dev;
     host.remove_host_device(&device).unwrap();
     // The peer namespace can disappear between enumeration and deletion.
@@ -478,6 +610,7 @@ fn systemd_restart_keeps_the_survivor_network() {
             disk_rate_limit: None,
             reserved_disk_mib: 0,
             owner: Some(MachineOwner::Sandbox(id)),
+            clone_initialized: None,
             warm_profile: None,
         };
         super::write_json(&instance.join("vm.json"), &record).unwrap();

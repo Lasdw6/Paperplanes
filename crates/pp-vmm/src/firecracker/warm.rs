@@ -1114,6 +1114,9 @@ impl CloneLaunch<'_> {
                 let _egress = CreatePhase::begin(id, "clone_egress");
                 check.check().map_err(io::Error::other)?;
                 machine.update_internet_rate_limit(vmm.logical_cpus, check)?;
+                if config.egress.mode == pp_profile::EgressMode::Internet {
+                    machine.persist_clone_initialized()?;
+                }
                 machine
                     .record
                     .network
@@ -1713,6 +1716,7 @@ mod tests {
                 disk_rate_limit: None,
                 reserved_disk_mib: 0,
                 owner: Some(MachineOwner::Internal),
+                clone_initialized: None,
                 warm_profile: Some("agent".into()),
             },
             process: Mutex::new(None),

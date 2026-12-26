@@ -303,7 +303,7 @@ Both modes filter out private, loopback, shared carrier, link-local, multicast
 and reserved IPv4 ranges, the host, other sandbox interfaces, IPv6 and port 25.
 Internet mode permits outbound IPv4 TCP and UDP to public addresses and caps
 each sandbox at 256 tracked connections in each NAT layer. New traffic is
-limited to 1,024 packets per second with a burst of 256. Firecracker caps both
+limited to 1,024 packets per second with a burst of 1,024. Firecracker caps both
 directions at 100 Mbit/s and 12,500 frames/s per available host CPU, with a
 100 ms refill interval. An eight-CPU host therefore allows each sandbox up to
 800 Mbit/s and 100,000 frames/s in each direction. This leaves room for normal

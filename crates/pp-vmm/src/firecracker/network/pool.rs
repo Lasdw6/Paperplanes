@@ -693,7 +693,7 @@ mod tests {
                 script,
                 mode,
             ]))
-            .unwrap();
+            .unwrap()
         };
 
         let first = Network::new(Uuid::new_v4(), 0);
@@ -723,6 +723,50 @@ mod tests {
         run_guest("off");
         reused.remove(&host).unwrap();
         host.ip(&["netns", "del", "guest"]).unwrap();
+        for (mode, isolate_rate_limit) in [
+            ("dns-200", false),
+            ("tcp-64", false),
+            ("tcp-500", false),
+            ("tcp-500", true),
+        ] {
+            let burst = Network::new(Uuid::new_v4(), 0);
+            burst.create(&host, 0, &on).unwrap();
+            configure_guest(&burst);
+            if isolate_rate_limit {
+                // The production cap deliberately limits simultaneous flows.
+                // Lift it in this lab case to measure the rate limiter alone.
+                let table = super::super::internet_guard_table(&burst.host_dev);
+                host.nft(&format!(
+                    "destroy table inet {table}\n{}",
+                    burst
+                        .internet_guard_policy()
+                        .replace("ct count over 256", "ct count over 1024")
+                ))
+                .unwrap();
+                let rules = super::super::egress_rules(&on)
+                    .unwrap()
+                    .replace("ct count over 256", "ct count over 1024");
+                let mut batch = String::from("flush chain inet paperplanes egress\n");
+                for rule in rules.lines() {
+                    batch.push_str(&format!("add rule inet paperplanes egress {rule}\n"));
+                }
+                burst.install_policy(&host, &batch).unwrap();
+            }
+            let report = String::from_utf8(run_guest(mode)).unwrap();
+            eprintln!("{mode}, rate-only={isolate_rate_limit}: {}", report.trim());
+            let completed = report.split_whitespace().nth(1).unwrap();
+            let (ok, total) = completed.split_once('/').unwrap();
+            let ok: usize = ok.parse().unwrap();
+            let total: usize = total.parse().unwrap();
+            if mode == "tcp-500" && !isolate_rate_limit {
+                assert!(ok <= 256);
+            } else {
+                assert_eq!(ok, total);
+            }
+            burst.remove(&host).unwrap();
+            host.ip(&["netns", "del", "guest"]).unwrap();
+        }
+
         peer.kill().unwrap();
         peer.wait().unwrap();
         host.ip(&["netns", "del", "peer"]).unwrap();
