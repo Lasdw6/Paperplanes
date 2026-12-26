@@ -225,22 +225,26 @@ pub fn fence_node_startup_networks(
 ) -> io::Result<()> {
     let jails = sandbox_dir.join("jails");
     let cgroups = host::cgroup_root();
-    network::fence_unverified_startup_links(max_sandboxes, || {
-        closed_startup_links(jails, cgroups, Some(firecracker.to_owned()))
+    network::fence_unverified_startup_links(max_sandboxes, |candidates| {
+        verify_startup_sandboxes(jails, cgroups, Some(firecracker.to_owned()), candidates)
     })
 }
 
-// Older Off links lack a host internet guard by design. Identify them from
-// root-owned records in populated VM cgroups, without probing Firecracker.
-// If storage stalls, continue with unknown modes fenced.
-fn closed_startup_links(
+// Collect proofs within one startup budget. Keep the links already verified
+// if a later record or network namespace stalls.
+fn verify_startup_sandboxes(
     instances: PathBuf,
     cgroups: PathBuf,
     firecracker: Option<PathBuf>,
+    mut candidates: std::collections::BTreeMap<String, (u64, bool)>,
 ) -> std::collections::BTreeSet<String> {
-    let (send, receive) = std::sync::mpsc::sync_channel(1);
+    if candidates.is_empty() {
+        return Default::default();
+    }
+    let (send, receive) = std::sync::mpsc::channel();
+    let deadline = Instant::now() + Duration::from_secs(1);
     let worker = thread::Builder::new()
-        .name("startup-network-modes".into())
+        .name("startup-network-policies".into())
         .spawn(move || {
             let instances = if let Some(binary) = firecracker {
                 let binary = binary.canonicalize().unwrap_or(binary);
@@ -248,27 +252,59 @@ fn closed_startup_links(
             } else {
                 instances
             };
-            let devices = vm_entries(&instances)
-                .unwrap_or_default()
-                .into_iter()
-                .filter_map(|(id, jail)| {
-                    if !survivor_populated(&cgroups, id).unwrap_or(false) {
-                        return None;
+            for (id, jail) in vm_entries(&instances).unwrap_or_default() {
+                if Instant::now() >= deadline || candidates.is_empty() {
+                    break;
+                }
+                let Some(record) = read_json::<MachineRecord>(&jail.join("vm.json")).ok() else {
+                    continue;
+                };
+                if validate_machine_record(&jail, id, &record).is_err() {
+                    continue;
+                }
+                let device = record.network.identity().host_dev;
+                let Some(&(index, host_guard)) = candidates.get(&device) else {
+                    continue;
+                };
+                if !survivor_populated(&cgroups, id).unwrap_or(false) {
+                    continue;
+                }
+                let verified = if record.config.egress.mode == pp_profile::EgressMode::Internet {
+                    host_guard
+                } else {
+                    let pids =
+                        fs::read_to_string(cgroups.join(id.to_string()).join("cgroup.procs"))
+                            .unwrap_or_default();
+                    pids.lines().filter_map(|pid| pid.parse().ok()).any(|pid| {
+                        Instant::now() < deadline
+                            && socket::startup_peer_namespace(pid, record.uid).is_ok_and(
+                                |namespace| {
+                                    network::startup_off_rules_match(
+                                        &namespace,
+                                        index,
+                                        &record.config.egress,
+                                    )
+                                },
+                            )
+                    })
+                };
+                if verified {
+                    candidates.remove(&device);
+                    if send.send(device).is_err() {
+                        break;
                     }
-                    let record = read_json::<MachineRecord>(&jail.join("vm.json")).ok()?;
-                    validate_machine_record(&jail, id, &record).ok()?;
-                    (record.config.egress.mode != pp_profile::EgressMode::Internet)
-                        .then(|| record.network.identity().host_dev)
-                })
-                .collect();
-            let _ = send.send(devices);
+                }
+            }
         });
-    if worker.is_err() {
-        return std::collections::BTreeSet::new();
+    let mut verified = std::collections::BTreeSet::new();
+    if worker.is_ok() {
+        while let Ok(device) =
+            receive.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        {
+            verified.insert(device);
+        }
     }
-    receive
-        .recv_timeout(Duration::from_secs(1))
-        .unwrap_or_default()
+    verified
 }
 
 impl Firecracker {
@@ -3373,6 +3409,9 @@ fn recover_networks(
             record
                 .network
                 .restore_namespace(&peer.network_namespace()?)?;
+            if record.config.egress.mode == pp_profile::EgressMode::Internet {
+                record.network.check_namespace_firewall(host_network)?;
+            }
         }
         // All populated VM cgroups were verified. Unclaimed prepared network
         // stacks can survive a crash, but no surviving VM can own one of them.
@@ -3392,6 +3431,19 @@ fn recover_networks(
             return Err(failure.unwrap_or(error));
         }
     };
+    for (_, record, peer) in survivors {
+        if record.config.egress.mode != pp_profile::EgressMode::Internet
+            && let Err(error) =
+                record
+                    .network
+                    .recover_closed_policy(host_network, &record.config.egress, || {
+                        fence_surviving_link(host_network, record, peer)
+                    })
+        {
+            tracing::warn!(sandbox = %record.id, %error, "could not recover sandbox Off firewall");
+            failure.get_or_insert(error);
+        }
+    }
     for (record, peer, repair) in internet {
         let recovered = (|| {
             if record.clone_initialized == Some(false) {
@@ -3444,14 +3496,7 @@ fn recover_networks(
         }
     }
     let cleanup = orphans.remove(host_network);
-    failure.map_or(cleanup, Err)?;
-    for (_, record, _) in survivors {
-        record.network.finish_inventory_fence(
-            host_network,
-            record.config.egress.mode != pp_profile::EgressMode::Internet,
-        )?;
-    }
-    Ok(())
+    failure.map_or(cleanup, Err)
 }
 
 fn fence_surviving_link(

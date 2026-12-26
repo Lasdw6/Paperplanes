@@ -485,6 +485,13 @@ while True:
     let second_path = second.root.parent().unwrap().join("vm.json");
     let mut off = second.clone();
     off.config.egress.mode = pp_profile::EgressMode::DenyByDefault;
+    off.config.egress.allowlist = ["192.0.2.7/32", "198.51.100.27/24"]
+        .into_iter()
+        .map(|host| pp_profile::EgressRule {
+            host: host.into(),
+            port: 443.try_into().unwrap(),
+        })
+        .collect();
     second_network
         .apply_egress(&host, &off.config.egress)
         .unwrap();
@@ -546,6 +553,61 @@ while True:
         assert!(link_up(&first_device));
         assert!(link_up(&second_device));
     }
+    // Keep the shared chain and both membership sets, but remove the actual
+    // host input guard. Recovery alone must reject this weaker firewall.
+    host.fence_inventory_links().unwrap();
+    nft(&["flush", "chain", "inet", "paperplanes_host", "input"]);
+    let (survivors, departed) =
+        startup_inventory(instances.path(), cgroups.path(), None, false).unwrap();
+    let error =
+        recover_networks(&host, instances.path(), &survivors, &departed, false, 8).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("invalid live-upgrade shared host firewall")
+    );
+    assert!(!link_up(&first_device));
+    assert!(!link_up(&second_device));
+    nft(&[
+        "add",
+        "rule",
+        "inet",
+        "paperplanes_host",
+        "input",
+        "iifname",
+        "@sandbox_devices",
+        "drop",
+    ]);
+    recover_networks(&host, instances.path(), &survivors, &departed, false, 8).unwrap();
+    assert!(link_up(&first_device));
+    assert!(link_up(&second_device));
+
+    // Off repair also works when the base filter table is missing entirely.
+    let second_namespace = second_network.identity().namespace;
+    ip(&[
+        "netns",
+        "exec",
+        &second_namespace,
+        "nft",
+        "delete",
+        "table",
+        "inet",
+        "paperplanes",
+    ]);
+    recover_networks(&host, instances.path(), &survivors, &departed, false, 8).unwrap();
+    assert!(link_up(&second_device));
+    ip(&[
+        "netns",
+        "exec",
+        &second_namespace,
+        "nft",
+        "list",
+        "chain",
+        "inet",
+        "paperplanes",
+        "egress",
+    ]);
+
     second_network
         .apply_egress(&host, &second.config.egress)
         .unwrap();
@@ -719,10 +781,23 @@ fn systemd_restart_keeps_the_survivor_network() {
             .iter()
             .any(|flag| flag == "UP")
     };
-    super::network::fence_unverified_startup_links(96, || {
-        super::closed_startup_links(jails.clone(), cgroups.clone(), None)
-    })
-    .unwrap();
+    let early = super::network::fence_unverified_startup_links(96, |candidates| {
+        super::verify_startup_sandboxes(jails.clone(), cgroups.clone(), None, candidates)
+    });
+    if phase == "bad-link-dump" {
+        assert!(early.is_err());
+        fs::write(fixture.join("fallback-fenced"), "fenced\n").unwrap();
+        return;
+    }
+    early.unwrap();
+
+    if phase == "off-drift" {
+        assert!(link_up(&first_link), "healthy Internet link was fenced");
+        assert!(
+            !link_up(&second_link),
+            "Off link with altered live rules was left up"
+        );
+    }
 
     if phase == "unreadable-firewall" {
         assert!(!link_up(&first_link));
@@ -776,7 +851,14 @@ fn systemd_restart_keeps_the_survivor_network() {
         if slot == 0 {
             profile.egress.mode = pp_profile::EgressMode::Internet;
         }
-        network.create(&host, uid, &profile.egress).unwrap();
+        // Leave a valid Internet host guard on the Off fixture. The
+        // recorded Off mode still requires checking the live namespace.
+        let mut initial_egress = profile.egress.clone();
+        initial_egress.mode = pp_profile::EgressMode::Internet;
+        network.create(&host, uid, &initial_egress).unwrap();
+        if profile.egress.mode != initial_egress.mode {
+            network.apply_egress(&host, &profile.egress).unwrap();
+        }
         fs::create_dir_all(&root).unwrap();
         let record = MachineRecord {
             id,
@@ -808,10 +890,13 @@ fn systemd_restart_keeps_the_survivor_network() {
     };
 
     if phase != "prepare" {
-        assert_ne!(
-            mount_ns.as_os_str().as_encoded_bytes(),
-            fs::read(fixture.join("mount-ns")).unwrap(),
-        );
+        if matches!(phase, "first" | "second") {
+            // The fixture pins the previous namespace inode for these starts.
+            assert_ne!(
+                mount_ns.as_os_str().as_encoded_bytes(),
+                fs::read(fixture.join("mount-ns")).unwrap(),
+            );
+        }
         let (adopted, departed) = startup_inventory(&jails, &cgroups, None, false).unwrap();
         assert!(departed.is_empty());
         let expected = if phase == "first" {
@@ -840,7 +925,7 @@ fn systemd_restart_keeps_the_survivor_network() {
             assert!(String::from_utf8_lossy(&result.stderr).contains("Invalid argument"));
         }
         recover_networks(&host, &jails, &adopted, &departed, false, 8).unwrap();
-        if phase == "resume" {
+        if matches!(phase, "resume" | "off-drift") {
             assert!(link_up(&first_link));
             assert!(link_up(&second_link));
         }
@@ -858,7 +943,7 @@ fn systemd_restart_keeps_the_survivor_network() {
             prepare(first, 0, "ready");
         }
         "first" => prepare(second, 1, "second-ready"),
-        "second" | "resume" => {
+        "second" | "resume" | "off-drift" => {
             fs::write(fixture.join("passed"), "passed\n").unwrap();
             return;
         }

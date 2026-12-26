@@ -426,15 +426,7 @@ pub(super) struct FirecrackerPeer {
 
 impl FirecrackerPeer {
     pub(super) fn network_namespace(&self) -> io::Result<File> {
-        let namespace = File::open(format!("/proc/{}/ns/net", self.pid))?;
-        // A recycled numeric PID must never supply the namespace of a survivor.
-        if !pidfd_alive(&self.pidfd) {
-            return Err(io::Error::new(
-                io::ErrorKind::NotFound,
-                "Firecracker exited while opening its network namespace",
-            ));
-        }
-        Ok(namespace)
+        pinned_network_namespace(self.pid, &self.pidfd)
     }
 
     pub(super) fn into_pidfd(self) -> OwnedFd {
@@ -500,6 +492,37 @@ pub(super) fn probe_firecracker_peer(
         ));
     }
     Ok(FirecrackerPeer { pid, pidfd, state })
+}
+
+// The caller restricts candidates to the root-owned VM cgroup. No API
+// handshake is needed to verify the isolated namespace's early guard.
+pub(super) fn startup_peer_namespace(pid: u32, uid: u32) -> io::Result<File> {
+    let pidfd = open_pidfd(pid)?;
+    let comm = std::fs::read_to_string(format!("/proc/{pid}/comm"))?;
+    let status = std::fs::read_to_string(format!("/proc/{pid}/status"))?;
+    let effective_uid = status.lines().find_map(|line| {
+        line.strip_prefix("Uid:")?
+            .split_whitespace()
+            .nth(1)?
+            .parse::<u32>()
+            .ok()
+    });
+    if comm.trim() != "firecracker" || effective_uid != Some(uid) {
+        return Err(io::Error::other("unexpected VM cgroup process"));
+    }
+    pinned_network_namespace(pid, &pidfd)
+}
+
+fn pinned_network_namespace(pid: u32, pidfd: &OwnedFd) -> io::Result<File> {
+    let namespace = File::open(format!("/proc/{pid}/ns/net"))?;
+    // A recycled numeric PID must never supply the namespace of a survivor.
+    if !pidfd_alive(pidfd) {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "Firecracker exited while opening its network namespace",
+        ));
+    }
+    Ok(namespace)
 }
 
 fn open_pidfd(pid: u32) -> io::Result<OwnedFd> {

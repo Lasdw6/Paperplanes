@@ -102,6 +102,7 @@ case "$phase" in
         ;;
     *)
         if [[ "$phase" == unreadable-firewall ]]; then export PATH="$fixture/unreadable-bin:$PATH"; fi
+        if [[ "$phase" == bad-link-dump ]]; then export PATH="$fixture/bad-link-bin:$PATH"; fi
         exec "$fixture/recovery-test" --nocapture --ignored --exact firecracker::reattach_integration::systemd_restart_keeps_the_survivor_network
         ;;
 esac
@@ -257,3 +258,32 @@ echo resume >"$fixture/phase"
 systemctl restart "$unit"
 wait_for_file "$fixture/passed"
 echo "Fenced unguarded links during startup failures and recovered both peers."
+
+# The VM record still says Off. Change the live policy from the surviving
+# peer's namespace, where the next node has no old namespace bind mount.
+nsenter --net="/proc/${peers[1]}/ns/net" -- nft add rule inet paperplanes egress accept
+rm -- "$fixture/passed"
+echo off-drift >"$fixture/phase"
+systemctl restart "$unit"
+wait_for_file "$fixture/passed"
+if nsenter --net="/proc/${peers[1]}/ns/net" -- nft list chain inet paperplanes egress | grep -qw accept; then
+    echo "Off network retained its unexpected allow rule" >&2
+    exit 1
+fi
+
+# Disable ip entirely. Enumeration and link-down must still work.
+mkdir "$fixture/bad-link-bin"
+printf '#!/bin/sh\nexit 1\n' >"$fixture/bad-link-bin/ip"
+chmod 0755 "$fixture/bad-link-bin/ip"
+net ip link set dev "$first_link" alias ""
+unrelated=ppvfff00ffaa00
+net ip link add "$unrelated" type veth peer name unrelated
+net ip link set dev "$unrelated" up
+echo bad-link-dump >"$fixture/phase"
+systemctl restart "$unit"
+wait_for_file "$fixture/fallback-fenced"
+for device in "$first_link" "$second_link"; do
+    net ip -j link show dev "$device" | python3 -c 'import json,sys; assert "UP" not in json.load(sys.stdin)[0]["flags"]'
+done
+net ip -j link show dev "$unrelated" | python3 -c 'import json,sys; assert "UP" in json.load(sys.stdin)[0]["flags"]'
+echo "Fenced and repaired changed Off rules, and disabled both managed links without ip."
