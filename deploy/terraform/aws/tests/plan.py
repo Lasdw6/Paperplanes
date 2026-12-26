@@ -129,8 +129,10 @@ def check_pilot_plan(root, manifest, case):
     host = resources["aws_instance"]
     assert host["volume_tags"]["ppr.owner"] == deployment["owner"]
     template = resources["aws_launch_template"]
-    assert template["tag_specifications"][0]["resource_type"] == "network-interface"
-    assert template["tag_specifications"][0]["tags"]["ppr.owner"] == deployment["owner"]
+    spot = deployment["purchase"] == "spot"
+    expected_tags = ["spot-instances-request", "network-interface"] if spot else ["network-interface"]
+    assert [tags["resource_type"] for tags in template["tag_specifications"]] == expected_tags
+    assert all(tags["tags"]["ppr.owner"] == deployment["owner"] for tags in template["tag_specifications"])
     if case == "private":
         assert host["cpu_options"][0]["nested_virtualization"] == "enabled"
         assert "aws_route53_zone" in resources and "aws_lb" not in resources
@@ -149,8 +151,16 @@ def check_pilot_plan(root, manifest, case):
                       if ".block_sandbox_egress[" in row["address"]]
     managed = deployment.get("managed_guest_egress", False)
     assert handoff["network"]["managed_guest_egress"] is managed
-    cloud_config = gzip.decompress(base64.b64decode(host["user_data_base64"])).decode()
+    user_data = base64.b64decode(host["user_data_base64"])
+    cloud_config = gzip.decompress(user_data).decode()
     assert ("/usr/local/sbin/paperplanes-sandbox-internet" in cloud_config) is managed
+    assert ("30-managed-guest-access.conf" in cloud_config) is managed
+    assert ("/etc/systemd/system/paperplanes-spot.timer" in cloud_config) is spot
+    if managed:
+        size = len(host["user_data_base64"])
+        assert size <= 20800, f"managed {deployment['purchase']} user data has only {21844 - size} characters of headroom"
+        print(f"Managed {deployment['purchase']} ({deployment['guest_egress']}) user data: "
+              f"{size} characters ({len(user_data)} compressed bytes)")
     if deployment["guest_egress"] == "internet" or managed:
         assert {(r["ip_protocol"], r["from_port"], r["to_port"], r["cidr_ipv4"]) for r in internet_rules} == {
             (proto, first, last, "0.0.0.0/0") for proto in ("tcp", "udp") for first, last in [(1, 24), (26, 65535)]
@@ -254,6 +264,10 @@ def main():
         pilot["deployment"]["managed_guest_egress"] = True
         check_pilot_plan(root, pilot, "public")
         pilot["deployment"]["guest_egress"] = "runtime-profile"
+        check_pilot_plan(root, pilot, "public")
+        pilot["deployment"]["purchase"] = "spot"
+        check_pilot_plan(root, pilot, "public")
+        pilot["deployment"]["guest_egress"] = "internet"
         check_pilot_plan(root, pilot, "public")
         pilot["deployment"]["endpoint"]["hostname"] = "another.example.org"
         tfvars = root / "mismatched-zone.tfvars.json"

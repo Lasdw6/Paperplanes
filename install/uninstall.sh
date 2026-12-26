@@ -81,15 +81,30 @@ if command -v ip >/dev/null; then
         if [[ "$namespace" =~ ^pp-[[:xdigit:]]{32}$ ]]; then ip netns del "$namespace"; fi
     done <<< "$namespaces"
 fi
+guest_control=/usr/local/sbin/paperplanes-sandbox-internet
+owned_guest_control=false
+if [[ -f "$guest_control" && ! -L "$guest_control" && "$(stat -c %u -- "$guest_control")" == 0 ]] &&
+    grep -Fxq '# Paperplanes managed guest access: kernel trial lease v1' "$guest_control"; then
+    owned_guest_control=true
+fi
 if command -v nft >/dev/null; then
     tables="$(nft list tables)"
     while read -r keyword family table; do
         if [[ "$keyword" == table && ( "$table" =~ ^pp_[[:xdigit:]]{32}$ ||
             "$family:$table" == inet:paperplanes_host ) ]]; then
             nft delete table "$family" "$table"
+        elif [[ "$keyword:$family:$table" == table:inet:paperplanes_guest_access ]]; then
+            # Older switches have no table comment. Verify their guard rules
+            # with the installed helper before removing the legacy table.
+            if nft -j list table "$family" "$table" | jq -e '
+                any(.nftables[].table?; .comment == "Paperplanes managed guest access")
+            ' >/dev/null || { "$owned_guest_control" && "$guest_control" confirm guard; }; then
+                nft delete table "$family" "$table"
+            fi
         fi
     done <<< "$tables"
 fi
+if "$owned_guest_control"; then rm -f -- "$guest_control"; fi
 if [[ -d "$sandbox_dir" ]]; then
     # Only remove the managed contents from customer-supplied mounts.
     rm -rf --one-file-system -- "$sandbox_dir"/{base-images,jails,snapshots,warm-snapshots,retained}

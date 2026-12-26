@@ -28,6 +28,12 @@ guest forwarding blocked and restores the last verified mode on boot. The
 manager opens forwarding after checking the firewall and confirms the setting
 with a test sandbox.
 
+If turning access Off reports that saving Off failed, the running firewall has
+already blocked guest forwarding. A node service restart keeps the block while
+the switch table is present. Restore writable storage and retry Off before
+rebooting the host. If the host could neither save Off nor remove the old On
+record, a host reboot can restore On from that record.
+
 For a manual Terraform deployment, use `deployment.guest_egress = "internet"`
 with a compatible runtime and guest image in a new VPC with a private IPv4 CIDR.
 The default, `"runtime-profile"`, retains outbound HTTPS for host management

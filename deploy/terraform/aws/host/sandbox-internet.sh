@@ -10,6 +10,7 @@ profile=/etc/paperplanes/profiles/agent.json
 table=paperplanes_guest_access
 trial_seconds=120
 blocked_ipv4="0.0.0.0/8 10.0.0.0/8 100.64.0.0/10 127.0.0.0/8 169.254.0.0/16 172.16.0.0/12 192.0.0.0/24 192.0.2.0/24 192.88.99.0/24 192.168.0.0/16 198.18.0.0/15 198.51.100.0/24 203.0.113.0/24 224.0.0.0/3"
+# shellcheck source=deploy/terraform/aws/host/durable_files.sh
 source /usr/local/lib/paperplanes/durable_files.sh
 exec 9>/run/paperplanes-guest-access.lock
 flock 9
@@ -18,7 +19,7 @@ policy() {
     local mode=$1
     {
         printf 'add table inet %s\ndelete table inet %s\n' "$table" "$table"
-        printf 'table inet %s {\n' "$table"
+        printf 'table inet %s {\ncomment "Paperplanes managed guest access";\n' "$table"
         if [[ "$mode" == trial ]]; then
             printf 'set open_trial { type nf_proto; flags timeout; elements = { ipv4 timeout %ss }; }\n' "$trial_seconds"
         fi
@@ -95,42 +96,68 @@ opening_allowed() {
     [[ -z "$expires" ]] || { [[ "$expires" =~ ^[0-9]{1,13}$ ]] && (( expires > $(date +%s%3N) )); }
 }
 
+save_off() {
+    if durable_write 0600 "$mode_file" printf 'off\n'; then return 0; fi
+    # Unlink a stale On record if the filesystem can remove it but cannot
+    # allocate a replacement. Still report the failed write to the caller.
+    durable_remove "$mode_file" || :
+    echo 'Guest forwarding is Off, but saving Off failed.' >&2
+    return 1
+}
+
 case "${1:-}" in
     boot)
-        mode="$(cat "$mode_file" 2>/dev/null || printf off)"
-        [[ "$mode" == on || "$mode" == off ]] || exit 1
+        mode=off
+        interrupted_close=false
+        if [[ "$(cat "$mode_file" 2>/dev/null)" == on ]]; then
+            # A node restart retains the table. Respect a previously closed
+            # table even if saving Off was interrupted. A host reboot starts
+            # with no table and falls back to the durable setting.
+            if confirm on 2>/dev/null; then
+                mode=on
+            else
+                tables="$(nft -j list tables)"
+                if jq -e --arg table "$table" 'all(.nftables[].table? | select(.family == "inet"); .name != $table)' \
+                    <<< "$tables" >/dev/null; then
+                    mode=on
+                else
+                    interrupted_close=true
+                fi
+            fi
+        fi
         policy "$mode"
         confirm "$mode"
+        if "$interrupted_close"; then save_off || :; fi
         image_protocol="$(cat /var/lib/paperplanes/assets/agent-rootfs.pp-guest)"
         [[ "$image_protocol" =~ ^[0-9]+$ ]] && (( image_protocol >= 7 ))
-        durable_write preserve "$profile" jq '.egress = {"mode":"internet","allowlist":[]}' "$profile"
+        if ! jq -e '.egress == {"mode":"internet","allowlist":[]}' "$profile" >/dev/null; then
+            durable_write preserve "$profile" jq '.egress = {"mode":"internet","allowlist":[]}' "$profile"
+        fi
         ;;
-    close)
-        durable_write 0600 "$mode_file" printf 'off\n'
+    close|trial)
+        if [[ "$1" == trial ]] && committed_on; then exit 0; fi
         policy off
         confirm off
-        ;;
-    trial)
-        if committed_on; then exit 0; fi
-        durable_write 0600 "$mode_file" printf 'off\n'
-        opening_allowed "${2:-}"
-        policy trial
-        confirm trial
+        save_off
+        if [[ "$1" == trial ]]; then
+            opening_allowed "${2:-}"
+            policy trial
+            confirm trial
+        fi
         ;;
     commit)
         [[ "${2:-}" == on ]] || exit 1
         if committed_on; then exit 0; fi
         confirm trial
         opening_allowed "${3:-}"
-        # The canary has succeeded. Save the verified mode before replacing
-        # the time-limited kernel rule with a permanent rule.
-        durable_write 0600 "$mode_file" printf 'on\n'
-        if ! opening_allowed "${3:-}"; then
-            durable_write 0600 "$mode_file" printf 'off\n'
-            exit 1
-        fi
+        # Keep the restart setting Off until permanent access is confirmed
+        # under this approval. Roll back ordinary failures after promotion.
+        trap 'policy off && confirm off && save_off' EXIT
         policy on
         confirm on
+        opening_allowed "${3:-}"
+        durable_write 0600 "$mode_file" printf 'on\n'
+        trap - EXIT
         ;;
     confirm)
         mode="${2:-}"

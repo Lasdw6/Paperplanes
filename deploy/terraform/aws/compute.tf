@@ -1,4 +1,5 @@
 locals {
+  # The outer gzip compresses shell text directly and avoids nested base64.
   cloud_init = base64gzip("#cloud-config\n${yamlencode({
     write_files = concat([
       {
@@ -20,39 +21,33 @@ locals {
       {
         path        = "/usr/local/sbin/paperplanes-enroll"
         permissions = "0750"
-        encoding    = "b64"
-        content     = filebase64("${path.module}/host/enroll.sh")
+        content     = file("${path.module}/host/enroll.sh")
       },
       {
         path        = "/usr/local/sbin/paperplanes-bootstrap"
         permissions = "0750"
-        encoding    = "b64"
-        content     = filebase64("${path.module}/host/bootstrap.sh")
+        content     = file("${path.module}/host/bootstrap.sh")
       },
       {
         path        = "/usr/local/lib/paperplanes/durable_files.sh"
         permissions = "0644"
-        encoding    = "b64"
-        content     = filebase64("${path.module}/host/durable_files.sh")
+        content     = file("${path.module}/host/durable_files.sh")
       },
       {
         path        = "/usr/local/lib/paperplanes/ebs-device.sh"
         permissions = "0644"
-        encoding    = "b64"
-        content     = filebase64("${path.module}/host/ebs-device.sh")
+        content     = file("${path.module}/host/ebs-device.sh")
       }
       ], var.deployment.managed_guest_egress ? [
       {
         path        = "/usr/local/sbin/paperplanes-sandbox-internet"
         permissions = "0750"
-        encoding    = "b64"
-        content     = filebase64("${path.module}/host/sandbox-internet.sh")
+        content     = file("${path.module}/host/sandbox-internet.sh")
       },
       {
         path        = "/etc/systemd/system/paperplanes-node.service.d/30-managed-guest-access.conf"
         permissions = "0644"
-        encoding    = "b64"
-        content     = filebase64("${path.module}/host/30-managed-guest-access.conf")
+        content     = file("${path.module}/host/30-managed-guest-access.conf")
       }
       ] : [], var.deployment.purchase == "spot" ? [
       for target_path, name in {
@@ -63,8 +58,7 @@ locals {
         } : {
         path        = target_path
         permissions = name == "spot.sh" ? "0750" : "0644"
-        encoding    = "b64"
-        content     = filebase64("${path.module}/host/${name}")
+        content     = file("${path.module}/host/${name}")
       }
     ] : []),
     runcmd = [["/usr/local/sbin/paperplanes-bootstrap"]]
