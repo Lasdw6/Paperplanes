@@ -1,5 +1,5 @@
 use super::{
-    MachineOwner, MachineRecord, UID_BASE,
+    MachineOwner, MachineRecord, UID_BASE, fence_inventory_error,
     network::{HostNetwork, Network, NetworkPool},
     recover_networks,
     socket::probe_firecracker_peer,
@@ -18,17 +18,27 @@ fn populated_survivor_requires_a_valid_jail() {
     let path = cgroups.path().join(id.to_string());
     fs::create_dir(&path).unwrap();
     fs::write(path.join("cgroup.events"), "populated 1\nfrozen 0\n").unwrap();
+    let inventory = startup_inventory(
+        instances.path(),
+        cgroups.path(),
+        Some(&[Survivor {
+            sandbox_id: id,
+            instance_id: id,
+        }]),
+        false,
+    );
+    let fenced = std::cell::Cell::new(false);
+    let error = fence_inventory_error(inventory, || {
+        fenced.set(true);
+        Ok(())
+    })
+    .err()
+    .unwrap();
+    assert!(fenced.get());
     assert!(
-        startup_inventory(
-            instances.path(),
-            cgroups.path(),
-            Some(&[Survivor {
-                sandbox_id: id,
-                instance_id: id
-            }]),
-            false,
-        )
-        .is_err()
+        error
+            .to_string()
+            .contains("could not read the live VM record")
     );
 }
 
@@ -90,6 +100,27 @@ fn rejects_wrong_firecracker_peer() {
     let _listener = UnixListener::bind(&socket).unwrap();
     let uid = unsafe { libc::geteuid() };
     assert!(probe_firecracker_peer(&socket, uid + 1, Duration::from_millis(200)).is_err());
+}
+
+#[test]
+fn a_timed_out_peer_still_reports_a_fencing_failure() {
+    let jail = tempfile::tempdir().unwrap();
+    let socket = jail.path().join("api.sock");
+    let _listener = UnixListener::bind(&socket).unwrap();
+    let uid = unsafe { libc::geteuid() };
+    let probe = probe_firecracker_peer(&socket, uid, Duration::from_millis(50));
+    assert!(
+        [std::io::ErrorKind::TimedOut, std::io::ErrorKind::WouldBlock]
+            .contains(&probe.as_ref().err().unwrap().kind())
+    );
+    let error = fence_inventory_error(probe, || Err(std::io::Error::other("test link failure")))
+        .err()
+        .unwrap();
+    assert!(
+        error
+            .to_string()
+            .contains("managed network fencing failed: test link failure")
+    );
 }
 
 #[test]
@@ -197,7 +228,7 @@ fn survivor_and_new_vm_do_not_reuse_network_slots() {
     let host = Arc::new(HostNetwork::lock(96).unwrap());
     host.install().unwrap();
     let pool = NetworkPool::new(Arc::clone(&host), 2, UID_BASE);
-    let id = Uuid::new_v4();
+    let id = Uuid::from_u128(1);
     let logical = Uuid::new_v4();
     let slot = 0;
     let uid = UID_BASE;
@@ -230,7 +261,7 @@ fn survivor_and_new_vm_do_not_reuse_network_slots() {
     fs::create_dir_all(&root).unwrap();
     let socket = root.join("api.sock");
     let child_code = r#"
-import ctypes, os, socket, sys
+import ctypes, os, socket, sys, time
 libc = ctypes.CDLL(None)
 assert libc.prctl(15, b'firecracker', 0, 0, 0) == 0
 listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -245,6 +276,10 @@ while True:
     conn, _ = listener.accept()
     with conn:
         request = conn.recv(4096)
+        if request.startswith(b'GET ') and os.path.exists(sys.argv[4]):
+            while os.path.exists(sys.argv[4]):
+                time.sleep(0.01)
+            continue
         if request.startswith(b'PATCH ') and os.path.exists(sys.argv[3]):
             conn.sendall(b'HTTP/1.1 500 Error\r\nContent-Length: 2\r\n\r\n{}')
         else:
@@ -258,6 +293,7 @@ while True:
             .arg(socket)
             .arg(uid.to_string())
             .arg(format!("/run/fail-patch-{}", network.identity().host_dev))
+            .arg(format!("/run/fail-probe-{}", network.identity().host_dev))
             .stdout(std::process::Stdio::piped())
             .spawn()
             .unwrap();
@@ -441,6 +477,80 @@ while True:
             .iter()
             .any(|flag| flag == "UP")
     };
+    let ip = |args: &[&str]| assert!(Command::new("ip").args(args).status().unwrap().success());
+    let unrelated = "ppvfff00ffaa00";
+    // A survivor created by an older version has no ownership label.
+    ip(&["link", "set", "dev", &first_device, "alias", ""]);
+    let record_path = directory.join("vm.json");
+    let second_path = second.root.parent().unwrap().join("vm.json");
+    let mut off = second.clone();
+    off.config.egress.mode = pp_profile::EgressMode::DenyByDefault;
+    second_network
+        .apply_egress(&host, &off.config.egress)
+        .unwrap();
+    super::write_json(&second_path, &off).unwrap();
+    for missing_record in [true, false] {
+        ip(&[
+            "link",
+            "add",
+            unrelated,
+            "type",
+            "veth",
+            "peer",
+            "name",
+            "unrelated",
+        ]);
+        ip(&["link", "set", "dev", unrelated, "up"]);
+        assert!(link_up(&first_device));
+        assert!(link_up(&second_device));
+        nft(&[
+            "delete",
+            "table",
+            "inet",
+            &format!("paperplanes_{first_device}"),
+        ]);
+        let probe_flag = format!("/run/fail-probe-{first_device}");
+        if missing_record {
+            fs::remove_file(&record_path).unwrap();
+        } else {
+            fs::write(&probe_flag, "").unwrap();
+        }
+        let result = fence_inventory_error(
+            startup_inventory(instances.path(), cgroups.path(), None, false),
+            || host.fence_inventory_links(),
+        );
+        let error = result.err().unwrap();
+        if missing_record {
+            assert!(
+                error
+                    .to_string()
+                    .contains("could not read the live VM record")
+            );
+            super::write_json(&record_path, &record).unwrap();
+        } else {
+            assert!(error.to_string().contains("could not verify live VM"));
+            fs::remove_file(&probe_flag).unwrap();
+        }
+        assert!(!link_up(&first_device));
+        assert!(!link_up(&second_device));
+        assert!(link_up(unrelated));
+        // Keep the unrelated fixture out of orphan reclamation, which uses
+        // the runtime's reserved name range.
+        ip(&["link", "del", unrelated]);
+        let (attached, departed) = fence_inventory_error(
+            startup_inventory(instances.path(), cgroups.path(), None, false),
+            || host.fence_inventory_links(),
+        )
+        .unwrap();
+        recover_networks(&host, instances.path(), &attached, &departed, false, 8).unwrap();
+        assert!(link_up(&first_device));
+        assert!(link_up(&second_device));
+    }
+    second_network
+        .apply_egress(&host, &second.config.egress)
+        .unwrap();
+    super::write_json(&second_path, &second).unwrap();
+
     let attached = |second: &MachineRecord| {
         vec![
             (

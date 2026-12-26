@@ -349,18 +349,24 @@ impl Firecracker {
         let host_network = Arc::new(HostNetwork::lock(limits.max_sandboxes.get())?);
         let upgrade_fence = database_dir.join(".paperplanes-upgrade");
         let cgroups = host::cgroup_root();
-        let handoff = UpgradeHandoff::for_startup(&state, boot_id, &upgrade_fence)?;
         let boot_record = state.join("node-boot.json");
-        let previous_boot = match read_json::<Uuid>(&boot_record) {
-            Ok(previous) => Some(previous),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-            Err(error) => return Err(error),
-        };
         let recovery_started = Instant::now();
         let network_pool = NetworkPool::new(Arc::clone(&host_network), MAX_SLOTS, UID_BASE);
-        let cohort = handoff.as_ref().map(|handoff| handoff.survivors.as_slice());
-        let rebooted = previous_boot.is_some_and(|previous| previous != boot_id);
-        let (survivors, departed) = startup_inventory(&instances, &cgroups, cohort, rebooted)?;
+        let (handoff, previous_boot, rebooted, (survivors, departed)) = fence_inventory_error(
+            (|| {
+                let handoff = UpgradeHandoff::for_startup(&state, boot_id, &upgrade_fence)?;
+                let previous_boot = match read_json::<Uuid>(&boot_record) {
+                    Ok(previous) => Some(previous),
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+                    Err(error) => return Err(error),
+                };
+                let rebooted = previous_boot.is_some_and(|previous| previous != boot_id);
+                let cohort = handoff.as_ref().map(|handoff| handoff.survivors.as_slice());
+                let inventory = startup_inventory(&instances, &cgroups, cohort, rebooted)?;
+                Ok((handoff, previous_boot, rebooted, inventory))
+            })(),
+            || host_network.fence_inventory_links(),
+        )?;
         recover_networks(
             &host_network,
             &instances,
@@ -3384,7 +3390,14 @@ fn recover_networks(
         }
     }
     let cleanup = orphans.remove(host_network);
-    failure.map_or(cleanup, Err)
+    failure.map_or(cleanup, Err)?;
+    for (_, record, _) in survivors {
+        record.network.finish_inventory_fence(
+            host_network,
+            record.config.egress.mode != pp_profile::EgressMode::Internet,
+        )?;
+    }
+    Ok(())
 }
 
 fn fence_surviving_link(
@@ -3401,6 +3414,18 @@ fn fence_surviving_link(
             ));
         }
         Ok(())
+    })
+}
+
+// Inventory can fail before it has a trustworthy record or API peer for
+// every live VM. Use host-side link identity on that error path.
+fn fence_inventory_error<T>(
+    inventory: io::Result<T>,
+    fence: impl FnOnce() -> io::Result<()>,
+) -> io::Result<T> {
+    inventory.map_err(|error| match fence() {
+        Ok(()) => error,
+        Err(fence) => io::Error::other(format!("{error}; managed network fencing failed: {fence}")),
     })
 }
 

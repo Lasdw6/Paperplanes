@@ -108,6 +108,29 @@ impl HostNetwork {
         }
     }
 
+    pub(super) fn fence_inventory_links(&self) -> io::Result<()> {
+        let links = output(
+            self.command("ip")
+                .args(["-j", "-d", "address", "show", "type", "veth"]),
+        )?;
+        let links: Vec<serde_json::Value> =
+            serde_json::from_slice(&links).map_err(io::Error::other)?;
+        fence_inventory_devices(links.iter().filter_map(open_runtime_link), |device| {
+            // Persist the fence before taking the link down. A later startup
+            // can then reopen a recovered non-Internet link without changing
+            // links that were already down.
+            let marker = File::create(inventory_fence_path(device));
+            match self.ip(&["link", "set", "dev", device, "down"]) {
+                Ok(()) => marker.map(drop),
+                Err(down) => self.remove_host_device(device).map_err(|remove| {
+                    io::Error::other(format!(
+                        "link down failed: {down}; link removal failed: {remove}"
+                    ))
+                }),
+            }
+        })
+    }
+
     pub(super) fn has_firewall(&self) -> io::Result<bool> {
         let tables = output(self.command("nft").args(["list", "tables"]))?;
         let tables = std::str::from_utf8(&tables).map_err(io::Error::other)?;
@@ -593,7 +616,15 @@ impl Network {
             self.tap(), self.host_ip,
         ))?;
         self.ns(host, &["sysctl", "-qw", "net.ipv4.ip_forward=1"])?;
-        host.ip(&["link", "set", "dev", &self.host_dev, "up"])?;
+        host.ip(&[
+            "link",
+            "set",
+            "dev",
+            &self.host_dev,
+            "alias",
+            &runtime_link_alias(&self.host_dev),
+            "up",
+        ])?;
         let host_gro = output(
             host.command("ethtool")
                 .args(["-K", &self.host_dev, "gro", "on"]),
@@ -709,6 +740,18 @@ impl Network {
             || host.remove_host_device(dev),
             stop_sandbox,
         )
+    }
+
+    pub(super) fn finish_inventory_fence(
+        &self,
+        host: &HostNetwork,
+        reopen: bool,
+    ) -> io::Result<()> {
+        let marker = inventory_fence_path(&self.host_dev);
+        if reopen && marker.try_exists()? && host_device_exists(&self.host_dev)? {
+            host.ip(&["link", "set", "dev", &self.host_dev, "up"])?;
+        }
+        clear_inventory_fence(marker)
     }
 
     pub(super) fn recover_internet_guard(
@@ -904,6 +947,60 @@ fn runtime_device(name: &str) -> bool {
     })
 }
 
+fn open_runtime_link(link: &serde_json::Value) -> Option<&str> {
+    let device = link["ifname"].as_str()?;
+    let slot = device_slot(device).ok()?;
+    let up = link["flags"].as_array()?.iter().any(|flag| flag == "UP");
+    if !up
+        || link["linkinfo"]["info_kind"] != "veth"
+        || device.bytes().any(|byte| byte.is_ascii_uppercase())
+    {
+        return None;
+    }
+    if link["ifalias"] == runtime_link_alias(device) {
+        return Some(device);
+    }
+    // Links created by older versions carry the slot's reserved address
+    // before being brought up. A matching name alone does not identify them.
+    let mut host_ip = namespace_ip(slot).octets();
+    host_ip[3] -= 1;
+    let address = Ipv4Addr::from(host_ip).to_string();
+    link["addr_info"]
+        .as_array()?
+        .iter()
+        .any(|info| info["family"] == "inet" && info["prefixlen"] == 30 && info["local"] == address)
+        .then_some(device)
+}
+
+fn runtime_link_alias(device: &str) -> String {
+    format!("paperplanes:{device}")
+}
+
+fn inventory_fence_path(device: &str) -> PathBuf {
+    Path::new(HOST_LOCK_DIR).join(format!("inventory-fenced-{device}"))
+}
+
+fn clear_inventory_fence(marker: PathBuf) -> io::Result<()> {
+    match fs::remove_file(marker) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        result => result,
+    }
+}
+
+fn fence_inventory_devices<'a>(
+    devices: impl IntoIterator<Item = &'a str>,
+    mut fence: impl FnMut(&str) -> io::Result<()>,
+) -> io::Result<()> {
+    let mut failure = None;
+    for device in devices {
+        if let Err(error) = fence(device) {
+            tracing::error!(interface = %device, %error, "could not fence managed link after startup inventory failed");
+            failure.get_or_insert_with(|| io::Error::other(format!("{device}: {error}")));
+        }
+    }
+    failure.map_or(Ok(()), Err)
+}
+
 fn managed_names(directory: &Path, matches: impl Fn(&str) -> bool) -> io::Result<BTreeSet<String>> {
     let mut names = BTreeSet::new();
     for entry in fs::read_dir(directory)? {
@@ -937,6 +1034,7 @@ impl OrphanNetworks {
     pub fn remove(self, host: &HostNetwork) -> io::Result<()> {
         for device in &self.devices {
             host.remove_host_device(device)?;
+            clear_inventory_fence(inventory_fence_path(device))?;
             let address = namespace_ip(device_slot(device)?);
             let table = internet_guard_table(device);
             host.nft(&format!(
@@ -1201,6 +1299,46 @@ mod tests {
         },
         thread,
     };
+
+    #[test]
+    fn inventory_fences_only_up_runtime_veths() {
+        let mut link = serde_json::json!({
+            "ifname": "ppv001aabbccdd",
+            "flags": ["UP"],
+            "linkinfo": {"info_kind": "veth"},
+            "addr_info": [{"family": "inet", "local": "198.18.0.5", "prefixlen": 30}]
+        });
+        assert_eq!(open_runtime_link(&link), Some("ppv001aabbccdd"));
+        for (pointer, unrelated) in [
+            ("/ifname", serde_json::json!("ppv001aabbccDD")),
+            ("/linkinfo/info_kind", serde_json::json!("dummy")),
+            ("/addr_info/0/local", serde_json::json!("198.18.0.1")),
+            ("/flags", serde_json::json!(["LOWER_UP"])),
+        ] {
+            let field = link.pointer_mut(pointer).unwrap();
+            let original = std::mem::replace(field, unrelated);
+            assert!(open_runtime_link(&link).is_none());
+            *link.pointer_mut(pointer).unwrap() = original;
+        }
+        link["addr_info"] = serde_json::json!([]);
+        assert!(open_runtime_link(&link).is_none());
+        link["ifalias"] = serde_json::json!("paperplanes:ppv001aabbccdd");
+        assert_eq!(open_runtime_link(&link), Some("ppv001aabbccdd"));
+    }
+
+    #[test]
+    fn a_failed_inventory_fence_does_not_skip_later_devices() {
+        let mut attempted = Vec::new();
+        let result = fence_inventory_devices(["one", "two", "three"], |device| {
+            attempted.push(device.to_owned());
+            if device == "two" {
+                return Err(io::Error::other("test link failure"));
+            }
+            Ok(())
+        });
+        assert_eq!(attempted, ["one", "two", "three"]);
+        assert_eq!(result.unwrap_err().to_string(), "two: test link failure");
+    }
 
     #[test]
     fn finds_recovered_transit_addresses_in_both_directions() {
