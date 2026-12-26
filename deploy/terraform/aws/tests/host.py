@@ -21,7 +21,21 @@ def disk_fixture(mapping, decoy):
     return bytes(data)
 
 
+def check_command_timeouts():
+    """A quiet command may run to the guest limit; every proxy must outlast it."""
+    def seconds(path, pattern):
+        return int(re.search(pattern, (MODULE.parents[2] / path).read_text(encoding="utf-8"), re.M)[1].replace("_", ""))
+    guest = seconds("crates/pp-guest/src/lib.rs", r"MAX_EXEC_TIMEOUT_MS: u32 = ([\d_]+);") // 1000
+    queue = seconds("crates/pp-server/src/guest_slots.rs", r"GUEST_QUEUE_WAIT: Duration = Duration::from_secs\((\d+)\)")
+    enroll = "deploy/terraform/aws/host/enroll.sh"
+    proxy = seconds(enroll, r"^ *proxy_read_timeout (\d+)s;")
+    balancer = seconds("deploy/terraform/aws/endpoint.tf", r"^ *idle_timeout *= (\d+)")
+    keepalive = seconds(enroll, r"^ *keepalive_timeout (\d+)s;")
+    assert guest + queue < proxy < balancer < keepalive, (guest, queue, proxy, balancer, keepalive)
+
+
 def main():
+    check_command_timeouts()
     script = (MODULE / "host/ebs-device.sh").read_text()
     for field, decoy, expected in (
         (b"/dev/sda1", b"/dev/sdf", "root"),
@@ -67,7 +81,7 @@ cd() { :; }
         assert ("openssl <subjectAltName=DNS:runtime.example.com>" in output) == (mode == "private"), output
         assert ("scp </local test/staging/tls.key>" in output) == (mode == "private"), output
         assert ("sudo <tls.key>" in output) == (mode == "private"), output
-    print("NVMe root/sandbox and public/private enrollment fixtures passed.")
+    print("Command timeout, NVMe root/sandbox and public/private enrollment fixtures passed.")
 
 
 if __name__ == "__main__":
