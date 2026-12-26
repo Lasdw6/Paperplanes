@@ -134,6 +134,8 @@ def check_pilot_plan(root, manifest, case):
                                  ("throughput", "sandbox_volume_throughput")):
             assert disk[attribute] == deployment[field]
         cloud_config = gzip.decompress(base64.b64decode(host["user_data_base64"])).decode()
+        # yamlencode quotes the compact JSON written by cloud-init.
+        cloud_config = cloud_config.replace(r'\"', '"')
         assert f'"max_sandboxes":{deployment["max_sandboxes"]}' in cloud_config
         assert '"pin_agent_capacity":true' in cloud_config
         report = json.loads(run(root, sys.executable, str(CLI), "summary", str(plan_path)))
