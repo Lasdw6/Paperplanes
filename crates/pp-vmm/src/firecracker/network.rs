@@ -2,7 +2,7 @@ mod pool;
 
 pub(super) use pool::NetworkPool;
 
-use pp_profile::Egress;
+use pp_profile::{Egress, EgressMode};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeSet, VecDeque},
@@ -29,7 +29,10 @@ pub const TAP: &str = "tap0";
 pub const GUEST_IP: &str = "172.30.0.2";
 const GATEWAY: &str = "172.30.0.1";
 const UPLINK: &str = "uplink";
-const TRANSIT_RANGE: &str = "198.18.0.0/15";
+// Block special-use addresses as well as the runtime's transit subnet. Apply
+// before conntrack, and check again on the host after any destination NAT.
+const BLOCKED_IPV4: &str = "0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.0.0.0/24, 192.0.2.0/24, 192.88.99.0/24, 192.168.0.0/16, 198.18.0.0/15, 198.51.100.0/24, 203.0.113.0/24, 224.0.0.0/4, 240.0.0.0/4";
+const MAX_INTERNET_CONNECTIONS: u32 = 256;
 const SLOT_NETWORK: Ipv4Addr = Ipv4Addr::new(198, 18, 0, 0);
 const SLOT_PREFIX: u8 = 18;
 const HOST_TABLE: &str = "paperplanes_host";
@@ -256,7 +259,7 @@ table inet {HOST_TABLE} {{
     chain forward {{
         type filter hook forward priority -10; policy accept;
         iifname @sandbox_devices oifname @sandbox_devices drop
-        iifname @sandbox_devices ip daddr {{ 169.254.0.0/16, {TRANSIT_RANGE} }} drop
+        iifname @sandbox_devices ip daddr {{ {BLOCKED_IPV4} }} drop
         iifname @sandbox_devices tcp flags & (fin | syn | rst | ack) != syn ct state new drop
         iifname . ip saddr @sandbox_links ct direction original ct state {{ new, established }} accept
         iifname @sandbox_devices drop
@@ -297,7 +300,12 @@ table inet {HOST_TABLE} {{
             let mut fields = line.split_whitespace();
             if let (Some("table"), Some(family @ ("inet" | "ip")), Some(name), None) =
                 (fields.next(), fields.next(), fields.next(), fields.next())
-                && (runtime_name(name, "pp_") || (family == "inet" && name == HOST_TABLE))
+                && (runtime_name(name, "pp_")
+                    || (family == "inet"
+                        && (name == HOST_TABLE
+                            || name
+                                .strip_prefix("paperplanes_")
+                                .is_some_and(runtime_device))))
             {
                 output(self.command("nft").args(["delete", "table", family, name]))?;
             }
@@ -556,6 +564,7 @@ impl Network {
             &self.host_dev,
         ])?;
         self.update_host_firewall(host, "add")?;
+        self.guard_internet(host, egress)?;
         self.install_policy(host, &policy)?;
         self.ns_batch(host, &format!(
             "link set dev lo up\nlink set dev {} up\nlink set dev {UPLINK} up\nroute add default via {}\n",
@@ -579,18 +588,40 @@ impl Network {
     }
 
     pub fn apply_egress(&self, host: &HostNetwork, egress: &Egress) -> io::Result<()> {
-        // Ready stacks have never run a VM and have an empty egress chain.
-        if egress.allowlist.is_empty() {
-            return Ok(());
-        }
         let rules = egress_rules(egress)?;
-        let mut batch = String::new();
+        self.guard_internet(host, egress)?;
+        // Replace the policy atomically, including when the incoming policy is empty.
+        let mut batch = String::from("flush chain inet paperplanes egress\n");
         for rule in rules.lines() {
             use std::fmt::Write as _;
             writeln!(batch, "add rule inet paperplanes egress {rule}")
                 .expect("writing to a string succeeds");
         }
         self.install_policy(host, &batch)
+    }
+
+    // Namespace NAT and host NAT use independent conntrack tables. Each
+    // needs its own limit since their entries can expire at different times.
+    fn guard_internet(&self, host: &HostNetwork, egress: &Egress) -> io::Result<()> {
+        if egress.mode != EgressMode::Internet {
+            return Ok(());
+        }
+        let dev = &self.host_dev;
+        let table = internet_guard_table(dev);
+        host.nft(&format!(
+            r#"
+destroy table inet {table}
+table inet {table} {{
+    chain forward {{
+        type filter hook forward priority -20; policy accept;
+        iifname "{dev}" meta nfproto != ipv4 drop
+        iifname "{dev}" ip daddr {{ {BLOCKED_IPV4} }} drop
+        iifname "{dev}" meta l4proto {{ tcp, udp }} th dport 25 drop
+        iifname "{dev}" ct state new ct count over {MAX_INTERNET_CONNECTIONS} drop
+    }}
+}}
+"#
+        ))
     }
 
     fn install_policy(&self, host: &HostNetwork, policy: &str) -> io::Result<()> {
@@ -605,6 +636,10 @@ impl Network {
         host.remove_host_device(&self.host_dev)?;
         host.remove_namespace(&self.namespace)?;
         self.update_host_firewall(host, "destroy")?;
+        host.nft(&format!(
+            "destroy table inet {}",
+            internet_guard_table(&self.host_dev)
+        ))?;
         host.clear_conntrack(self.namespace_ip)
     }
 
@@ -728,8 +763,10 @@ impl OrphanNetworks {
         for device in self.devices {
             host.remove_host_device(&device)?;
             let address = namespace_ip(device_slot(&device)?);
+            let table = internet_guard_table(&device);
             host.nft(&format!(
-                r#"destroy element inet {HOST_TABLE} sandbox_devices {{ "{device}" }}
+                r#"destroy table inet {table}
+destroy element inet {HOST_TABLE} sandbox_devices {{ "{device}" }}
 destroy element inet {HOST_TABLE} sandbox_links {{ "{device}" . {address} }}
 "#
             ))?;
@@ -813,8 +850,33 @@ fn runtime_name(name: &str, prefix: &str) -> bool {
         .is_some_and(|suffix| suffix.len() == 32 && Uuid::parse_str(suffix).is_ok())
 }
 
+fn internet_guard_table(device: &str) -> String {
+    format!("paperplanes_{device}")
+}
+
+pub(super) fn check_internet_image(egress: &Egress, protocol: u32) -> io::Result<()> {
+    if egress.mode == EgressMode::Internet && protocol < pp_guest::INTERNET_DNS_PROTOCOL {
+        return Err(io::Error::other(
+            "internet egress requires a guest image with internet DNS support",
+        ));
+    }
+    Ok(())
+}
+
 fn egress_rules(egress: &Egress) -> io::Result<String> {
     use std::fmt::Write as _;
+    if egress.mode == EgressMode::Internet {
+        if !egress.allowlist.is_empty() {
+            return Err(io::Error::other(
+                "internet egress requires an empty allowlist",
+            ));
+        }
+        return Ok(format!(
+            r#"iifname "{TAP}" oifname "{UPLINK}" ip saddr {GUEST_IP} ct state new ct count over {MAX_INTERNET_CONNECTIONS} drop
+iifname "{TAP}" oifname "{UPLINK}" ip saddr {GUEST_IP} meta l4proto {{ tcp, udp }} ct state {{ new, established }} accept
+"#
+        ));
+    }
     let mut rules = String::new();
     for rule in &egress.allowlist {
         let (address, prefix) = match rule.host.split_once('/') {
@@ -837,13 +899,18 @@ fn namespace_policy(egress: &Egress) -> io::Result<String> {
     Ok(format!(
         r#"
 table inet paperplanes {{
+    chain prerouting {{
+        type filter hook prerouting priority raw; policy accept;
+        iifname "{TAP}" meta nfproto != ipv4 drop
+        iifname "{TAP}" ip saddr != {GUEST_IP} drop
+        iifname "{TAP}" ip daddr {{ {BLOCKED_IPV4} }} drop
+        iifname "{TAP}" meta l4proto {{ tcp, udp }} th dport {{ 0, 25 }} drop
+    }}
     chain input {{
         type filter hook input priority filter; policy drop;
     }}
     chain forward {{
         type filter hook forward priority filter; policy drop;
-        iifname "{TAP}" ip daddr 169.254.0.0/16 drop
-        iifname "{TAP}" ip daddr {TRANSIT_RANGE} drop
         iifname "{TAP}" tcp flags & (fin | syn | rst | ack) != syn ct state new drop
         iifname "{TAP}" ct direction original jump egress
         iifname "{UPLINK}" oifname "{TAP}" ip daddr {GUEST_IP} ct direction reply ct state {{ established, related }} accept

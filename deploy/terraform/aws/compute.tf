@@ -4,17 +4,18 @@ locals {
       {
         path        = "/etc/paperplanes-bootstrap.json"
         permissions = "0600"
-        content = jsonencode({
+        content = jsonencode({ for key, value in {
           endpoint_mode  = var.deployment.endpoint.mode
           data_origin    = local.data_origin
           hostname       = local.hostname
           region         = var.deployment.region
           max_sandboxes  = var.deployment.max_sandboxes
           sandbox_gib    = var.deployment.sandbox_volume_gib
+          guest_egress   = local.internet ? "internet" : null
           runtime        = { for key, value in var.deployment.runtime : key => value if value != null }
           pilot          = var.deployment.pilot
           spot_log_group = one(aws_cloudwatch_log_group.spot[*].name)
-        })
+        } : key => value if key != "guest_egress" || value != null })
       },
       {
         path        = "/usr/local/sbin/paperplanes-enroll"

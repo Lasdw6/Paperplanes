@@ -92,6 +92,11 @@ def compile_manifest(args):
             raise ValueError("Every availability zone must be in the deployment region.")
     if "vpc_cidr" in deployment:
         ipaddress.IPv4Network(deployment["vpc_cidr"], strict=True)
+    if deployment["guest_egress"] == "internet":
+        vpc = ipaddress.IPv4Network(deployment.get("vpc_cidr", "10.74.0.0/16"))
+        if deployment.get("existing_network") or not any(vpc.subnet_of(ipaddress.IPv4Network(cidr))
+                for cidr in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")):
+            raise ValueError("Sandbox internet requires a new VPC with a private RFC 1918 IPv4 range.")
     if "existing_network" in deployment:
         network = deployment["existing_network"]
         if network["host_subnet_id"] in network.get("public_subnet_ids", []):

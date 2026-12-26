@@ -48,6 +48,10 @@ option, storage, network, endpoint, release pins, and profile and build
 references. A new VPC has a private host subnet and NAT egress; an existing
 network supplies the subnets and outbound route. Management uses outbound
 HTTPS and SSM. Guest destination policy is enforced by the runtime profile.
+Set `guest_egress` to `internet` only when the reviewed plan explicitly enables
+sandbox internet and the runtime and guest image support it. Otherwise use
+`runtime-profile`. Internet mode requires a new RFC 1918 VPC and adds IPv4 TCP
+and UDP egress rules, excluding port 25, to the host security group.
 Verify quota, AMI provenance, offerings and the approved profile's egress
 before dispatch. `runtime.installer_commit` can pin a compatible runtime
 installer independently of the artifact tag. It is fetched only from the

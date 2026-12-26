@@ -30,7 +30,7 @@
         "sandbox_volume_gib": { "type": "integer", "minimum": 20, "maximum": 16384 },
         "max_sandboxes": { "type": "integer", "minimum": 1, "maximum": 16 },
         "management_egress": { "const": "outbound-https" },
-        "guest_egress": { "const": "runtime-profile" },
+        "guest_egress": { "enum": ["runtime-profile", "internet"] },
         "availability_zones": {
           "type": "array",
           "uniqueItems": true,

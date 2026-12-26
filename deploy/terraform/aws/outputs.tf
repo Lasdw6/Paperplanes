@@ -56,5 +56,5 @@ output "handoff" {
     }
   }
 
-  depends_on = [aws_lb_listener_rule.data, aws_route53_record.public, aws_route53_record.private]
+  depends_on = [aws_lb_listener_rule.data, aws_lb_listener_rule.block_sandbox_egress, aws_route53_record.public, aws_route53_record.private]
 }

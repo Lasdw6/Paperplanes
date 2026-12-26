@@ -474,8 +474,8 @@ mod tests {
         rejected.allowlist.extend(egress("invalid IPv4").allowlist);
         assert!(first.apply_egress(&host, &rejected).is_err());
         assert!(!rules(&first).contains("accept"));
-        check_tcp_egress(&host, &first, &egress("192.0.2.250"));
-        assert!(rules(&first).contains("192.0.2.250"));
+        check_tcp_egress(&host, &first, &egress("93.184.216.250"));
+        assert!(rules(&first).contains("93.184.216.250"));
         first
             .ns(
                 &host,
@@ -535,7 +535,7 @@ mod tests {
         assert!(!rules(&next).contains("accept"));
         next.apply_egress(&host, &egress("192.0.2.20")).unwrap();
         assert!(rules(&next).contains("192.0.2.20"));
-        assert!(!rules(&next).contains("192.0.2.250"));
+        assert!(!rules(&next).contains("93.184.216.250"));
         seed_conntrack("192.0.2.2", &next.namespace_ip.to_string());
 
         // The claimed stack is outside the idle pool. The startup sweep also
@@ -610,6 +610,124 @@ mod tests {
         assert!(HostNetwork::lock().is_ok());
     }
 
+    #[test]
+    #[ignore = "requires root in a dedicated Linux mount and network namespace"]
+    fn internet_packets_are_public_only_and_recycled_networks_start_closed() {
+        assert_eq!(std::env::var("PP_NETWORK_POOL_TEST").as_deref(), Ok("1"));
+        let host = HostNetwork::lock().unwrap();
+        host.install().unwrap();
+        host.ip(&["netns", "add", "peer"]).unwrap();
+        host.ip(&[
+            "link", "add", "test-ext", "type", "veth", "peer", "name", "eth0", "netns", "peer",
+        ])
+        .unwrap();
+        host.ip(&["addr", "add", "192.0.2.1/30", "dev", "test-ext"])
+            .unwrap();
+        host.ip(&["link", "set", "test-ext", "up"]).unwrap();
+        host.ip(&["-n", "peer", "addr", "add", "192.0.2.2/30", "dev", "eth0"])
+            .unwrap();
+        host.ip(&["-n", "peer", "link", "set", "eth0", "up"])
+            .unwrap();
+        host.ip(&["route", "add", "default", "via", "192.0.2.2"])
+            .unwrap();
+        output(
+            host.command("sysctl")
+                .args(["-qw", "net.ipv4.ip_forward=1"]),
+        )
+        .unwrap();
+
+        let off = Egress {
+            mode: EgressMode::DenyByDefault,
+            allowlist: Vec::new(),
+        };
+        let on = Egress {
+            mode: EgressMode::Internet,
+            allowlist: Vec::new(),
+        };
+        let configure_guest = |network: &Network| {
+            host.ip(&["netns", "add", "guest"]).unwrap();
+            network.ns_batch(&host, "link del tap0\nlink add tap0 type veth peer name eth0 netns guest\naddr add 172.30.0.1/30 dev tap0\nlink set tap0 up\n").unwrap();
+            host.ip(&["-n", "guest", "addr", "add", "172.30.0.2/30", "dev", "eth0"])
+                .unwrap();
+            host.ip(&["-n", "guest", "link", "set", "eth0", "up"])
+                .unwrap();
+            host.ip(&[
+                "-n",
+                "guest",
+                "route",
+                "add",
+                "default",
+                "via",
+                "172.30.0.1",
+            ])
+            .unwrap();
+        };
+        let script = include_str!("internet_packets.py");
+        let mut peer = host
+            .command("ip")
+            .args(["netns", "exec", "peer", "python3", "-c", script, "peer"])
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut ready = String::new();
+        BufReader::new(peer.stdout.take().unwrap())
+            .read_line(&mut ready)
+            .unwrap();
+        assert_eq!(ready.trim(), "ready");
+        let resolver = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(resolver.path(), pp_guest::INTERNET_RESOLV_CONF).unwrap();
+        let run_guest = |mode| {
+            output(host.command("ip").args([
+                "netns",
+                "exec",
+                "guest",
+                "unshare",
+                "--mount",
+                "--propagation",
+                "private",
+                "sh",
+                "-ec",
+                r#"mount --bind "$1" /etc/resolv.conf; exec python3 -c "$2" "$3""#,
+                "packet-test",
+                resolver.path().to_str().unwrap(),
+                script,
+                mode,
+            ]))
+            .unwrap();
+        };
+
+        let first = Network::new(Uuid::new_v4(), 0);
+        first.create(&host, 0, &off).unwrap();
+        configure_guest(&first);
+        run_guest("off");
+        // The network pool and the initialized clone use this transition.
+        first.apply_egress(&host, &on).unwrap();
+        run_guest("on");
+        first.remove(&host).unwrap();
+        assert!(
+            output(host.command("nft").args([
+                "list",
+                "table",
+                "inet",
+                &super::super::internet_guard_table(&first.host_dev)
+            ]))
+            .is_err()
+        );
+        host.ip(&["netns", "del", "guest"]).unwrap();
+
+        // Build with the same transit IP and a fresh network identity.
+        let reused = Network::new(Uuid::new_v4(), 0);
+        assert_eq!(first.namespace_ip, reused.namespace_ip);
+        reused.create(&host, 0, &off).unwrap();
+        configure_guest(&reused);
+        run_guest("off");
+        reused.remove(&host).unwrap();
+        host.ip(&["netns", "del", "guest"]).unwrap();
+        peer.kill().unwrap();
+        peer.wait().unwrap();
+        host.ip(&["netns", "del", "peer"]).unwrap();
+    }
+
     fn check_tcp_egress(host: &HostNetwork, network: &Network, policy: &Egress) {
         let guest = "test-guest";
         let peer = "test-peer";
@@ -633,11 +751,19 @@ mod tests {
             "link", "add", "test-ext", "type", "veth", "peer", "name", "eth0", "netns", peer,
         ])
         .unwrap();
-        host.ip(&["addr", "add", "192.0.2.249/30", "dev", "test-ext"])
+        host.ip(&["addr", "add", "93.184.216.249/30", "dev", "test-ext"])
             .unwrap();
         host.ip(&["link", "set", "test-ext", "up"]).unwrap();
-        host.ip(&["-n", peer, "addr", "add", "192.0.2.250/30", "dev", "eth0"])
-            .unwrap();
+        host.ip(&[
+            "-n",
+            peer,
+            "addr",
+            "add",
+            "93.184.216.250/30",
+            "dev",
+            "eth0",
+        ])
+        .unwrap();
         host.ip(&["-n", peer, "link", "set", "eth0", "up"]).unwrap();
 
         let mut server = host
@@ -651,13 +777,13 @@ mod tests {
                 r#"
 import socket
 with socket.socket() as listener:
-    listener.bind(('192.0.2.250', 443))
+    listener.bind(('93.184.216.250', 443))
     listener.listen()
     listener.settimeout(15)
     print('ready', flush=True)
     connection, address = listener.accept()
     with connection:
-        assert address[0] == '192.0.2.249'
+        assert address[0] == '93.184.216.249'
         connection.sendall(b'ok')
 "#,
             ])
@@ -679,7 +805,7 @@ with socket.socket() as listener:
                 "-c",
                 r#"
 import socket
-with socket.create_connection(('192.0.2.250', 443), timeout=1) as conn:
+with socket.create_connection(('93.184.216.250', 443), timeout=1) as conn:
     assert conn.makefile('rb').read(2) == b'ok'
 "#,
             ]))

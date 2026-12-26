@@ -285,11 +285,27 @@ name. It replaces the hosts file atomically and leaves any symlink target
 intact. Cold boots use the kernel hostname
 `paperplanes`. Protocol 4 warm clones replace the template entry with
 `pp-` followed by the sandbox UUID without hyphens. A clone whose hosts file
-cannot be updated fails initialization. Image-provided hosts entries and
-resolver configuration are preserved. The bundled Debian root
-filesystem ships an empty `/etc/resolv.conf`, and image builds use the host
-resolver only while installing packages. Custom images that use DNS should
-configure their own reachable nameservers and resolver options.
+cannot be updated fails initialization. Image-provided hosts entries are
+preserved.
+
+### Sandbox internet access
+
+For a standalone Linux installation, set a profile's egress to
+`{"mode":"internet","allowlist":[]}` and start new sandboxes from that profile.
+Use a runtime and root filesystem with guest protocol 7 or later. The guest
+configures Cloudflare's public resolvers at `1.1.1.1` and `1.0.0.1`. DNS works
+over UDP and TCP. Names resolving to blocked addresses stay blocked. In
+`deny_by_default`, the guest keeps the image's resolver configuration and the
+runtime permits only explicitly allowed IPv4 TCP destinations and ports.
+The bundled image's resolver file is empty by default.
+
+Both modes filter out private, loopback, shared carrier, link-local, multicast
+and reserved IPv4 ranges, the host, other sandbox interfaces, IPv6 and port 25.
+Internet mode permits outbound IPv4 TCP and UDP to public addresses and caps
+each sandbox at 256 tracked connections in each NAT layer. If your network
+routes public addresses privately or forwards a public address to this host,
+block those destinations at the network boundary before enabling Internet mode.
+The guided AWS setup applies the appropriate VPC and public endpoint protections.
 
 ### Disk I/O
 

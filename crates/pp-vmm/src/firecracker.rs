@@ -916,6 +916,7 @@ impl Firecracker {
             mode: pp_profile::EgressMode::DenyByDefault,
             allowlist: Vec::new(),
         };
+        network::check_internet_image(&config.egress, config.image.agent_protocol)?;
         let egress = if machine.clone_pending.load(Ordering::Acquire) {
             &denied
         } else {
@@ -2340,6 +2341,9 @@ impl Machine {
             format!("PP_SHM_MB={}", config.resources.shm_mb),
         ];
         boot_args.extend(config.image.kernel_args.iter().cloned());
+        if config.egress.mode == pp_profile::EgressMode::Internet {
+            boot_args.push("PP_INTERNET_DNS=1".into());
+        }
         if notify_ready {
             boot_args.push("PP_NOTIFY_READY=1".into());
         }

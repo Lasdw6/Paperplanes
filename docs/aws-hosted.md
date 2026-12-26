@@ -13,6 +13,25 @@ Pilot release whose setup accepts `--hosted-enrollment-sha256`. Standalone
 alpha releases that predate hosted v1 cannot enroll. Confirm account access and
 release pins with Paperplanes before provisioning.
 
+## Sandbox internet access
+
+In guided setup, Internet access for sandboxes is on by default on new servers.
+Choose Off to block public internet access. AWS charges for data transfer.
+To change a guided server's choice, set up a new server. Existing deployments
+keep their original settings.
+
+For a manual Terraform deployment, use `deployment.guest_egress = "internet"`
+with a compatible runtime and guest image in a new VPC with a private IPv4 CIDR.
+The default, `"runtime-profile"`, retains outbound HTTPS for host management
+and the existing sandbox profile. In Internet mode, the EC2 security group
+allows the additional IPv4 TCP and UDP ports needed for guests. Host processes
+share that security group. On public deployments, the ALB refuses requests
+from the server's NAT IP before they reach the runtime.
+
+Guests can reach public IPv4 TCP and UDP services, including public DNS. Private
+and special-use ranges, the AWS VPC and its resolver, instance metadata, the
+runtime host, other sandboxes, IPv6 and port 25 stay blocked.
+
 ## 1. Prepare the accounts and workstation
 
 - Sign in to your AWS account with an identity that can manage the resources in

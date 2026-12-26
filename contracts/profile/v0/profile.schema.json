@@ -162,7 +162,8 @@
     "EgressMode": {
       "type": "string",
       "enum": [
-        "deny_by_default"
+        "deny_by_default",
+        "internet"
       ]
     },
     "EgressRule": {

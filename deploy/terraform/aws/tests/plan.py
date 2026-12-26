@@ -142,6 +142,21 @@ def check_pilot_plan(root, manifest, case):
     assert handoff["schema_version"] == 1
     assert handoff["endpoint"]["mode"] == case
     assert handoff["enrollment"]["profile_revision"] == deployment["profile_revision"]
+    assert handoff["network"]["guest_egress"] == deployment["guest_egress"]
+    internet_rules = [row["change"]["after"] for row in plan["resource_changes"]
+                      if ".sandbox_internet[" in row["address"]]
+    endpoint_rules = [row["change"]["after"] for row in plan["resource_changes"]
+                      if ".block_sandbox_egress[" in row["address"]]
+    if deployment["guest_egress"] == "internet":
+        assert {(r["ip_protocol"], r["from_port"], r["to_port"], r["cidr_ipv4"]) for r in internet_rules} == {
+            (proto, first, last, "0.0.0.0/0") for proto in ("tcp", "udp") for first, last in [(1, 24), (26, 65535)]
+        }
+        if case == "public":
+            rule, = endpoint_rules
+            assert rule["priority"] == 5
+            assert rule["action"][0]["fixed_response"][0]["status_code"] == "403"
+    else:
+        assert not internet_rules and not endpoint_rules
     print(f"Pilot {case}: {len(resources)} Terraform resource types, tagged host and v1 handoff")
 
 
@@ -229,6 +244,8 @@ def main():
             endpoint={"mode": "public", "hostname": "sandbox.example.org",
                       "certificate_mode": "acm-dns", "public_zone_id": "ZPUBLIC1", "managed_public_zone": True},
         )
+        check_pilot_plan(root, pilot, "public")
+        pilot["deployment"]["guest_egress"] = "internet"
         check_pilot_plan(root, pilot, "public")
         pilot["deployment"]["endpoint"]["hostname"] = "another.example.org"
         tfvars = root / "mismatched-zone.tfvars.json"

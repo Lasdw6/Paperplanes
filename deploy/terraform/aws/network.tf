@@ -2,6 +2,7 @@ locals {
   name        = var.deployment.name
   create_vpc  = var.deployment.existing_network == null
   public      = var.deployment.endpoint.mode == "public"
+  internet    = var.deployment.guest_egress == "internet"
   hostname    = var.deployment.endpoint.hostname
   data_origin = "https://${local.hostname}"
   tags = merge(
@@ -110,6 +111,24 @@ resource "aws_vpc_security_group_egress_rule" "host_https" {
   ip_protocol       = "tcp"
   from_port         = 443
   to_port           = 443
+  cidr_ipv4         = "0.0.0.0/0"
+  tags              = local.tags
+}
+
+# The runtime also filters destinations. These IPv4 rules apply to the host
+# ENI, so its own processes share the additional AWS egress allowance.
+resource "aws_vpc_security_group_egress_rule" "sandbox_internet" {
+  for_each = local.internet ? {
+    tcp_low  = { protocol = "tcp", from = 1, to = 24 }
+    tcp_high = { protocol = "tcp", from = 26, to = 65535 }
+    udp_low  = { protocol = "udp", from = 1, to = 24 }
+    udp_high = { protocol = "udp", from = 26, to = 65535 }
+  } : {}
+
+  security_group_id = aws_security_group.host.id
+  ip_protocol       = each.value.protocol
+  from_port         = each.value.from
+  to_port           = each.value.to
   cidr_ipv4         = "0.0.0.0/0"
   tags              = local.tags
 }

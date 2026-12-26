@@ -29,6 +29,13 @@ def check_contract(files):
         commands.compile_manifest(SimpleNamespace(manifest=manifest))
     assert json.loads(output.getvalue()) == example
 
+    internet = deepcopy(example)
+    internet["deployment"]["guest_egress"] = "internet"
+    manifest.write_text(json.dumps(internet), encoding="utf-8")
+    with contextlib.redirect_stdout(io.StringIO()) as output:
+        commands.compile_manifest(SimpleNamespace(manifest=manifest))
+    assert json.loads(output.getvalue()) == internet
+
     for field, value in (
         ("contract_version", 2),
         ("host_count", 2),
