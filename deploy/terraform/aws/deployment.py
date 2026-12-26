@@ -221,7 +221,20 @@ def costs(plan):
                 hours * instance["on_demand"] if "on_demand" in instance else None,
                 hours * instance["spot"] if "spot" in instance else None)
             for device in ("root_block_device", "ebs_block_device"):
-                price = rate("gp3_gib_month", after[device][0]["volume_size"])
+                volume = after[device][0]
+                price = rate("gp3_gib_month", volume["volume_size"])
+                if price is not None:
+                    for field, baseline, price_key in (
+                        ("iops", 3000, "gp3_iops_month"),
+                        ("throughput", 125, "gp3_throughput_month"),
+                    ):
+                        extra = (volume.get(field) or baseline) - baseline
+                        if extra > 0:
+                            charge = rate(price_key, extra)
+                            if charge is None:
+                                price = None
+                                break
+                            price += charge
                 add(f"{address}.{device}", "ebs_gp3", actions, price, price)
         elif kind == "aws_lb":
             hourly = rate("alb_hour", hours)

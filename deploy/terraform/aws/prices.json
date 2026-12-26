@@ -1,13 +1,17 @@
 {
   "as_of": "2026-12-04",
+  "guided_on_demand_as_of": "2026-12-24",
   "currency": "USD",
   "hours_per_month": 730,
   "sources": {
     "c5n.metal": "https://aws-pricing.com/c5n.metal.html",
     "c8i.4xlarge": "docs/validation/compute-sdk-ec2-nested-virt-2026-12-04/raw/price-snapshot.json",
+    "c8i.8xlarge": "https://b0.p.awsstatic.com/pricing/2.0/meteredUnitMaps/ec2/USD/current/ec2-ondemand-without-sec-sel/US%20East%20%28Ohio%29/Linux/index.json",
     "m5n.metal": "https://sparecores.com/server/aws/ec2/m5n.metal",
     "r7iz.metal-16xl": "https://aws-pricing.com/r7iz.metal-16xl.html",
     "gp3_gib_month": "https://aws.amazon.com/ebs/pricing/",
+    "gp3_iops_month": "https://aws.amazon.com/ebs/pricing/",
+    "gp3_throughput_month": "https://aws.amazon.com/ebs/pricing/",
     "nat_hour": "https://aws.amazon.com/vpc/pricing/",
     "ipv4_hour": "https://aws.amazon.com/vpc/pricing/",
     "alb_hour": "https://aws.amazon.com/elasticloadbalancing/pricing/",
@@ -18,10 +22,13 @@
       "instances": {
         "c5n.metal": {"on_demand": 3.888, "spot": 0.7013},
         "c8i.4xlarge": {"on_demand": 0.74968, "spot": 0.2184},
+        "c8i.8xlarge": {"on_demand": 1.49936},
         "m5n.metal": {"on_demand": 5.712, "spot": 0.8747},
         "r7iz.metal-16xl": {"on_demand": 5.952, "spot": 1.2764}
       },
       "gp3_gib_month": 0.08,
+      "gp3_iops_month": 0.005,
+      "gp3_throughput_month": 0.04,
       "nat_hour": 0.045,
       "ipv4_hour": 0.005,
       "alb_hour": 0.0225,
