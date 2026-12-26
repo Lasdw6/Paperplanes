@@ -18,19 +18,27 @@ variable "deployment" {
     contract_version                 = optional(number)
     owner                            = optional(string)
     host_count                       = optional(number, 1)
-    management_egress                = optional(string, "outbound-https")
-    guest_egress                     = optional(string, "runtime-profile")
-    profile_revision                 = optional(string)
-    build_digest                     = optional(string)
-    purchase                         = optional(string, "on-demand")
-    sandbox_volume_gib               = optional(number, 128)
-    sandbox_volume_iops              = optional(number)
-    sandbox_volume_throughput        = optional(number)
-    pin_agent_capacity               = optional(bool, false)
-    max_sandboxes                    = optional(number, 16)
-    availability_zones               = optional(list(string), [])
-    vpc_cidr                         = optional(string, "10.74.0.0/16")
-    test_expires_at                  = optional(string)
+    additional_nodes = optional(map(object({
+      instance_type             = string
+      virtualization            = string
+      max_sandboxes             = number
+      sandbox_volume_gib        = number
+      sandbox_volume_iops       = number
+      sandbox_volume_throughput = number
+    })), {})
+    management_egress         = optional(string, "outbound-https")
+    guest_egress              = optional(string, "runtime-profile")
+    profile_revision          = optional(string)
+    build_digest              = optional(string)
+    purchase                  = optional(string, "on-demand")
+    sandbox_volume_gib        = optional(number, 128)
+    sandbox_volume_iops       = optional(number)
+    sandbox_volume_throughput = optional(number)
+    pin_agent_capacity        = optional(bool, false)
+    max_sandboxes             = optional(number, 16)
+    availability_zones        = optional(list(string), [])
+    vpc_cidr                  = optional(string, "10.74.0.0/16")
+    test_expires_at           = optional(string)
     existing_network = optional(object({
       vpc_id            = string
       host_subnet_id    = string
@@ -83,11 +91,11 @@ variable "deployment" {
 
   validation {
     condition = (
-      var.deployment.host_count == 1 &&
+      var.deployment.host_count == 1 + length(var.deployment.additional_nodes) &&
       var.deployment.management_egress == "outbound-https" &&
       var.deployment.guest_egress == "runtime-profile" && (
         var.deployment.contract_version == null || (
-          var.deployment.contract_version == 1 &&
+          try(contains([1, 2], var.deployment.contract_version), false) &&
           can(regex("^[a-zA-Z0-9._-]{1,64}$", var.deployment.owner)) &&
           can(regex("^sha256:[0-9a-f]{64}$", var.deployment.profile_revision)) &&
           can(regex("^sha256:[0-9a-f]{64}$", var.deployment.build_digest)) &&
@@ -100,7 +108,40 @@ variable "deployment" {
         )
       )
     )
-    error_message = "Contract v1 requires a state backend, owner and immutable profile/build digests. Use one host, outbound HTTPS management and runtime profile guest egress."
+    error_message = "A hosted contract requires a state backend, owner, immutable profile/build digests, the exact host count, outbound HTTPS management and runtime profile guest egress."
+  }
+
+  validation {
+    condition = var.deployment.contract_version == 2 ? (
+      length(var.deployment.additional_nodes) > 0 && var.deployment.host_count <= 99 &&
+      var.deployment.host_count <= try(pow(2, 30 - tonumber(split("/", var.deployment.vpc_cidr)[1])) - 5, 0) &&
+      var.deployment.region == "us-east-2" && var.deployment.purchase == "on-demand" &&
+      var.deployment.existing_network == null && var.deployment.pin_agent_capacity &&
+      var.deployment.endpoint.managed_public_zone && length(var.deployment.endpoint.hostname) <= 60 &&
+      sort(keys(var.deployment.additional_nodes)) == formatlist("n%02d", range(2, var.deployment.host_count + 1))
+    ) : length(var.deployment.additional_nodes) == 0
+    error_message = "A fleet requires contract v2, contiguous node keys starting at n02, pinned Ohio On-Demand capacity, and a managed public endpoint in a new VPC."
+  }
+
+  validation {
+    condition = var.deployment.contract_version == 2 ? alltrue([
+      for node in concat([{
+        instance_type             = var.deployment.instance_type
+        virtualization            = var.deployment.virtualization
+        max_sandboxes             = var.deployment.max_sandboxes
+        sandbox_volume_gib        = var.deployment.sandbox_volume_gib
+        sandbox_volume_iops       = var.deployment.sandbox_volume_iops
+        sandbox_volume_throughput = var.deployment.sandbox_volume_throughput
+        }], values(var.deployment.additional_nodes)) : try(
+        node.virtualization == (strcontains(node.instance_type, ".metal") ? "metal" : "nested") &&
+        {
+          max_sandboxes             = node.max_sandboxes
+          sandbox_volume_gib        = node.sandbox_volume_gib
+          sandbox_volume_iops       = node.sandbox_volume_iops
+          sandbox_volume_throughput = node.sandbox_volume_throughput
+      } == jsondecode(file("${path.module}/guided-capacity-v1.json"))[node.instance_type], false)
+    ]) : true
+    error_message = "Each fleet node must match the reviewed instance type, virtualization, capacity and gp3 settings."
   }
 
   validation {
@@ -188,9 +229,9 @@ variable "deployment" {
       split(":", var.deployment.endpoint.public_certificate_arn)[4] == var.deployment.account_id, false)
       ) : (
       var.deployment.endpoint.public_certificate_arn == null &&
-      (var.deployment.endpoint.mode == "private" || var.deployment.contract_version == 1)
+      (var.deployment.endpoint.mode == "private" || try(contains([1, 2], var.deployment.contract_version), false))
     )
-    error_message = "A supplied ACM certificate must be in the public deployment's account and region. Contract v1 can request an ACM certificate for public mode."
+    error_message = "A supplied ACM certificate must be in the public deployment's account and region. Hosted contracts can request an ACM certificate for public mode."
   }
 
   validation {

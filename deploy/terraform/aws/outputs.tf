@@ -11,7 +11,7 @@ output "host" {
 
 output "handoff" {
   description = "Version 1 infrastructure identifiers for a Pilot enrollment and readiness probe."
-  value = var.deployment.contract_version == null ? null : {
+  value = var.deployment.contract_version != 1 ? null : {
     schema_version = 1
     account_id     = var.deployment.account_id
     installation   = local.name
@@ -57,4 +57,29 @@ output "handoff" {
   }
 
   depends_on = [aws_lb_listener_rule.data, aws_route53_record.public, aws_route53_record.private]
+}
+
+output "fleet_handoff" {
+  description = "Version 2 runtime inventory with an independent data origin for each node."
+  value = var.deployment.contract_version != 2 ? null : {
+    schema_version = 2
+    installation   = local.name
+    account_id     = var.deployment.account_id
+    region         = var.deployment.region
+    vpc_id         = local.vpc_id
+    subnet_id      = local.host_subnet
+    zone_id        = var.deployment.endpoint.public_zone_id
+    nodes = {
+      for key, instance in merge({ n01 = aws_instance.host }, aws_instance.node) : key => {
+        instance_id   = instance.id
+        instance_type = instance.instance_type
+        private_ip    = instance.private_ip
+        zone          = instance.availability_zone
+        data_origin   = local.fleet_nodes[key].data_origin
+        max_sandboxes = local.fleet_nodes[key].max_sandboxes
+      }
+    }
+  }
+
+  depends_on = [aws_lb_listener_rule.data, aws_lb_listener_rule.node, aws_route53_record.public, aws_route53_record.node]
 }

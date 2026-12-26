@@ -101,18 +101,22 @@ resource "aws_vpc_security_group_egress_rule" "host_to_alb" {
 locals {
   create_certificate = local.public && var.deployment.endpoint.public_certificate_arn == null
   certificate_arn    = local.create_certificate ? aws_acm_certificate.public[0].arn : var.deployment.endpoint.public_certificate_arn
+  certificate_options = local.create_certificate ? {
+    for record in aws_acm_certificate.public[0].domain_validation_options : record.domain_name => record
+  } : {}
   validation_record = !local.public ? null : local.create_certificate ? {
-    name  = one(aws_acm_certificate.public[0].domain_validation_options).resource_record_name
-    type  = one(aws_acm_certificate.public[0].domain_validation_options).resource_record_type
-    value = one(aws_acm_certificate.public[0].domain_validation_options).resource_record_value
+    name  = local.certificate_options[local.hostname].resource_record_name
+    type  = local.certificate_options[local.hostname].resource_record_type
+    value = local.certificate_options[local.hostname].resource_record_value
   } : data.external.public_certificate[0].result
 }
 
 resource "aws_acm_certificate" "public" {
-  count             = local.create_certificate ? 1 : 0
-  domain_name       = local.hostname
-  validation_method = "DNS"
-  tags              = local.tags
+  count                     = local.create_certificate ? 1 : 0
+  domain_name               = local.hostname
+  subject_alternative_names = [for key in keys(var.deployment.additional_nodes) : local.fleet_nodes[key].hostname]
+  validation_method         = "DNS"
+  tags                      = local.tags
 }
 
 data "external" "public_certificate" {
@@ -156,9 +160,12 @@ resource "aws_route53_record" "validation" {
 }
 
 resource "aws_acm_certificate_validation" "public" {
-  count                   = local.public ? 1 : 0
-  certificate_arn         = local.certificate_arn
-  validation_record_fqdns = [aws_route53_record.validation[0].fqdn]
+  count           = local.public ? 1 : 0
+  certificate_arn = local.certificate_arn
+  validation_record_fqdns = concat(
+    [aws_route53_record.validation[0].fqdn],
+    [for record in aws_route53_record.node_validation : record.fqdn]
+  )
 }
 
 resource "aws_lb" "public" {
@@ -260,6 +267,6 @@ resource "aws_route53_record" "public" {
   alias {
     name                   = aws_lb.public[0].dns_name
     zone_id                = aws_lb.public[0].zone_id
-    evaluate_target_health = true
+    evaluate_target_health = var.deployment.contract_version != 2
   }
 }

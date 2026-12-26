@@ -1,17 +1,25 @@
 locals {
-  cloud_init = base64gzip("#cloud-config\n${yamlencode({
+  fleet_nodes = merge(
+    { n01 = { hostname = local.hostname, data_origin = local.data_origin,
+    max_sandboxes = var.deployment.max_sandboxes, sandbox_volume_gib = var.deployment.sandbox_volume_gib } },
+    { for key, node in var.deployment.additional_nodes : key => {
+      hostname      = "${key}.${local.hostname}", data_origin = "https://${key}.${local.hostname}",
+      max_sandboxes = node.max_sandboxes, sandbox_volume_gib = node.sandbox_volume_gib
+    } }
+  )
+  node_cloud_init = { for key, node in local.fleet_nodes : key => base64gzip("#cloud-config\n${yamlencode({
     write_files = concat([
       {
         path        = "/etc/paperplanes-bootstrap.json"
         permissions = "0600"
         content = jsonencode({
           endpoint_mode      = var.deployment.endpoint.mode
-          data_origin        = local.data_origin
-          hostname           = local.hostname
+          data_origin        = node.data_origin
+          hostname           = node.hostname
           region             = var.deployment.region
-          max_sandboxes      = var.deployment.max_sandboxes
+          max_sandboxes      = node.max_sandboxes
           pin_agent_capacity = var.deployment.pin_agent_capacity
-          sandbox_gib        = var.deployment.sandbox_volume_gib
+          sandbox_gib        = node.sandbox_volume_gib
           runtime            = { for key, value in var.deployment.runtime : key => value if value != null }
           pilot              = var.deployment.pilot
           spot_log_group     = one(aws_cloudwatch_log_group.spot[*].name)
@@ -55,7 +63,9 @@ locals {
       }
     ] : []),
     runcmd = [["/usr/local/sbin/paperplanes-bootstrap"]]
-  })}")
+  })}") }
+  cloud_init   = local.node_cloud_init["n01"]
+  primary_tags = merge(local.tags, var.deployment.contract_version == 2 ? { PaperplanesNode = "n01" } : {})
 }
 
 resource "aws_key_pair" "operator" {
@@ -181,8 +191,8 @@ resource "aws_instance" "host" {
     delete_on_termination = true
   }
 
-  tags        = merge(local.tags, { Name = local.name })
-  volume_tags = local.tags
+  tags        = merge(local.primary_tags, { Name = local.name })
+  volume_tags = local.primary_tags
 
   user_data_base64 = local.cloud_init
 
