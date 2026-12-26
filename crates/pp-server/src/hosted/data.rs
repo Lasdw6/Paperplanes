@@ -185,6 +185,7 @@ impl DataState {
     ) -> Result<Reply, DataFailure> {
         let RequestAccess { access, revoked } = request_access;
         let id = access.grant.target.sandbox_id;
+        let exec = matches!(request, GuestRequest::Exec { .. });
         let token_deadline = access.expires_at_ms;
         let permit = self
             .host
@@ -196,26 +197,38 @@ impl DataState {
             .run(move |state| {
                 let now = now_ms()?;
                 let store = state.host.app.runtime.read_store()?;
-                let deadline = check_live_access(&store, &access, now)?;
+                let deadline = check_live_access(&store, &access, now, true)?;
                 Ok((permit, deadline))
             })
             .await?;
         if *revoked.borrow() {
             return Err(DataFailure::REVOKED);
         }
+        // Token expiry gates admission and dispatch. Once dispatched, an
+        // exec can run to its guest timeout, subject to the lease and grant.
+        let deadline = if exec {
+            deadline
+        } else {
+            deadline.min(token_deadline)
+        };
         let expired = || {
-            if deadline == token_deadline {
+            if !exec && deadline == token_deadline {
                 DataFailure::TOKEN
             } else {
                 DataFailure::EXPIRED
             }
         };
-        let remaining = deadline.saturating_sub(now_ms()?);
+        let now = now_ms()?;
+        if now >= token_deadline {
+            return Err(DataFailure::TOKEN);
+        }
+        let remaining = deadline.saturating_sub(now);
         if remaining == 0 {
             return Err(expired());
         }
         if let GuestRequest::Exec { timeout_ms, .. } = &mut request {
-            *timeout_ms = Some(pp_guest::exec_timeout(*timeout_ms).min(remaining as u32));
+            *timeout_ms =
+                Some(u64::from(pp_guest::exec_timeout(*timeout_ms)).min(remaining) as u32);
         }
         let access_deadline_us = create_clock_us().saturating_add(remaining.saturating_mul(1000));
         permit.dispatch().map_err(DataFailure::from)?;
@@ -237,15 +250,20 @@ impl DataState {
     }
 }
 
-fn check_live_access(store: &Store, access: &Access, now: u64) -> Result<u64, DataFailure> {
-    if now >= access.expires_at_ms {
+fn check_live_access(
+    store: &Store,
+    access: &Access,
+    now: u64,
+    require_token: bool,
+) -> Result<u64, DataFailure> {
+    if require_token && now >= access.expires_at_ms {
         return Err(DataFailure::TOKEN);
     }
     let record = live_record(store, &access.grant.target, now)?;
     if store.hosted_grant_revoked(&access.grant, access.signer.as_deref())? {
         return Err(DataFailure::REVOKED);
     }
-    Ok(record.expires_at_ms.min(access.expires_at_ms))
+    Ok(record.expires_at_ms)
 }
 
 async fn require_data_proof(
@@ -266,6 +284,7 @@ async fn require_data_proof(
         ("PUT", "files") => wire::DataOperation::FilesWrite,
         _ => return Err(DataFailure::HIDDEN),
     };
+    let require_token_at_completion = operation != wire::DataOperation::Exec;
     let auth = single_header(request.headers(), header::AUTHORIZATION.as_str())
         .ok_or(DataFailure::TOKEN)?;
     let (scheme, token) = auth.split_once(' ').ok_or(DataFailure::TOKEN)?;
@@ -323,14 +342,14 @@ async fn require_data_proof(
     let response = tokio::select! {
         biased;
         _ = revoked.changed() => return Err(DataFailure::REVOKED),
-        _ = tokio::time::sleep(Duration::from_millis(access.expires_at_ms.saturating_sub(now_ms()?))) => {
+        _ = tokio::time::sleep(Duration::from_millis(access.expires_at_ms.saturating_sub(now_ms()?))), if require_token_at_completion => {
             return Err(DataFailure::TOKEN);
         }
         response = next.run(request) => response,
     };
     let check = state.run(move |state| {
         let store = state.host.app.runtime.read_store()?;
-        check_live_access(&store, &access, now_ms()?).map(drop)
+        check_live_access(&store, &access, now_ms()?, require_token_at_completion).map(drop)
     });
     tokio::select! {
         biased;

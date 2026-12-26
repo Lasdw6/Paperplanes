@@ -395,10 +395,18 @@ function execOutput(result: ExecResult, sandboxId?: string): number {
   if (json) output({
     ...(sandboxId ? { sandboxId } : {}), exit_code: result.exit_code, stdout: result.stdout, stderr: result.stderr,
     ...(typeof result.guest_oom_kills === 'number' ? { guest_oom_kills: result.guest_oom_kills } : {}),
+    ...(typeof result.timed_out === 'boolean' ? { timed_out: result.timed_out } : {}),
   });
   else {
     stdout.write(result.stdout);
+    const timeout = result.timed_out === true ? 'guest command timed out'
+      : result.exit_code === 124 && result.timed_out === undefined ? 'guest command exited with status 124 (possible timeout)'
+      : undefined;
     stderr.write(result.stderr);
+    if (timeout) {
+      if (result.stderr && !result.stderr.endsWith('\n')) stderr.write('\n');
+      stderr.write('ppr: ' + timeout + '\n');
+    }
   }
   return result.exit_code;
 }

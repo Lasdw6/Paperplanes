@@ -1334,6 +1334,7 @@ fn exec(
                     stdout: String::new(),
                     stderr: error.to_string(),
                     guest_oom_kills: None,
+                    timed_out: None,
                 },
                 timings: None,
             });
@@ -1388,9 +1389,12 @@ fn exec(
         .as_ref()
         .and_then(|(before, after)| delta(before.oom_kill, after.oom_kill))
         .filter(|&count| count > 0);
+    let result = result?;
+    let exit_code = result.unwrap_or(124);
     Ok(ExecReply {
         result: ExecResult {
-            exit_code: result?.unwrap_or(124),
+            exit_code,
+            timed_out: (exit_code == 124).then_some(result.is_none()),
             stdout: String::from_utf8_lossy(&stdout.bytes).into_owned(),
             stderr: String::from_utf8_lossy(&stderr.bytes).into_owned(),
             guest_oom_kills,
@@ -1548,6 +1552,29 @@ fn disk_counters_include_both_drives_without_counting_partitions() {
     assert_eq!(disk_bytes(stats), Some((7 * 512, 16 * 512)));
     assert_eq!(disk_bytes(""), None);
     assert_eq!(disk_bytes("254 0 vda 1 2 bad 4 5 6 7 8"), None);
+}
+
+#[test]
+fn exec_distinguishes_a_guest_timeout_from_an_explicit_exit_124() {
+    let directory = tempfile::tempdir().unwrap();
+    let (_host, guest) = UnixStream::pair().unwrap();
+    for (command, timeout, timed_out) in [("exec sleep 30", 20, true), ("exit 124", 1000, false)] {
+        let output = exec(
+            ExecRequest {
+                argv: vec!["/bin/sh".into(), "-c".into(), command.into()],
+                timeout_ms: Some(timeout),
+            },
+            Instant::now(),
+            false,
+            &guest,
+            directory.path(),
+        )
+        .unwrap();
+        assert_eq!(output.result.exit_code, 124);
+        assert_eq!(output.result.timed_out, Some(timed_out));
+        assert!(output.result.stdout.is_empty());
+        assert!(output.result.stderr.is_empty());
+    }
 }
 
 #[test]

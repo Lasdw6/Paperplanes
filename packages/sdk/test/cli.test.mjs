@@ -835,6 +835,28 @@ test('run --keep saves its binding but an ordinary run keeps the key in memory',
   await assertNoBindings(dir);
 });
 
+test('ppr reports a guest timeout and preserves exit code and output', { skip: Boolean(binary) }, async t => {
+  const { call, ok, api } = await loggedIn(t);
+  const { sandbox: { id: sandboxId } } = await ok(['create', '--profile', 'agent']);
+  api.onExec(() => ({ exit_code: 124, stdout: 'partial', stderr: 'guest error', timed_out: true }));
+  const args = ['exec', sandboxId, '--timeout', '300s', '--', 'ppr-fixture-wait'];
+  const plain = await call(args);
+  assert.equal(plain.code, 124);
+  assert.equal(plain.stdout, 'partial');
+  assert.equal(plain.stderr, 'guest error\nppr: guest command timed out\n');
+  const json = await call(['--json', ...args]);
+  assert.equal(json.code, 124);
+  assert.deepEqual(JSON.parse(json.stdout), {
+    exit_code: 124, stdout: 'partial', stderr: 'guest error', timed_out: true,
+  });
+  assert.equal(json.stderr, '');
+  api.onExec(() => ({ exit_code: 124, stdout: '', stderr: '', timed_out: false }));
+  assert.equal((await call(args)).stderr, '');
+  api.onExec(() => ({ exit_code: 124, stdout: '', stderr: '' }));
+  assert.match((await call(args)).stderr, /possible timeout/);
+  await ok(['rm', sandboxId]);
+});
+
 test('run --keep reports the sandbox ID for plain output and malformed JSON guest results', {
   skip: Boolean(binary),
 }, async t => {
