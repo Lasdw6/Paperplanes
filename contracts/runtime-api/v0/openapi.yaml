@@ -1539,6 +1539,11 @@ components:
         stdout:
           type: string
           description: UTF-8 output, with invalid bytes replaced.
+        timed_out:
+          type:
+          - boolean
+          - 'null'
+          description: Whether the guest enforced the exec timeout. Reported for exit code 124 by guests that distinguish it.
     Health:
       type: object
       required:

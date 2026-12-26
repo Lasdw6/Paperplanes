@@ -4319,6 +4319,7 @@ mod tests {
                 stdout: String::new(),
                 stderr: "Killed".into(),
                 guest_oom_kills: Some(1),
+                timed_out: None,
             },
             timings: Some(ExecTimings {
                 receive_us: 100,
@@ -4346,6 +4347,7 @@ mod tests {
                 stdout: String::new(),
                 stderr: String::new(),
                 guest_oom_kills: None,
+                timed_out: None,
             },
             timings: Some(ExecTimings {
                 receive_us: 100,

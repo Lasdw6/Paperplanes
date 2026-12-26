@@ -70,6 +70,8 @@ export interface ExecRequest {
 
 export interface ExecResult {
   exit_code: number;
+  /** Whether exit code 124 came from the guest timeout. Older guests omit this. */
+  timed_out?: boolean;
   stdout: string;
   stderr: string;
   /** Guest-wide OOM kills observed during exec, when reported by the sandbox. */

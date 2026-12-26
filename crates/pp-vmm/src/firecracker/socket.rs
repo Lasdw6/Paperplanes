@@ -348,10 +348,21 @@ pub(super) async fn guest_async(
         record_exec_phase(id, "vsock_connect", started.elapsed());
     }
 
-    // After starting the frame write the result may be ambiguous. Every
-    // transport failure from this point on is terminal to the SDK.
+    let sent = match start_guest_frame(
+        reader.get_ref(),
+        &frame,
+        deadline_us,
+        timeout.saturating_sub(started.elapsed()),
+    )
+    .await?
+    {
+        Ok(sent) => sent,
+        Err(error) => return Ok(Err(error)),
+    };
+    // From the first byte onward a transport failure is ambiguous. Token
+    // expiry does not constrain the response to an already dispatched frame.
     let reply = tokio::time::timeout(timeout.saturating_sub(started.elapsed()), async {
-        reader.get_mut().write_all(&frame).await?;
+        reader.get_mut().write_all(&frame[sent..]).await?;
         drop(frame);
         let length = reader.read_u32().await? as usize;
         if length > pp_guest::MAX_FRAME {
@@ -370,6 +381,38 @@ pub(super) async fn guest_async(
         record_exec_phase(id, "rpc_total", started.elapsed());
     }
     Ok(reply)
+}
+
+// Readiness can stall after the handshake. Check the deadline in the same
+// poll as the first write, after the socket reports it can accept data.
+async fn start_guest_frame(
+    stream: &tokio::net::UnixStream,
+    frame: &[u8],
+    deadline_us: u64,
+    timeout: Duration,
+) -> Result<io::Result<usize>, VmmError> {
+    let remaining = Duration::from_micros(deadline_us.saturating_sub(create_clock_us()));
+    let first_write = tokio::time::timeout(remaining.min(timeout), async {
+        loop {
+            stream.writable().await?;
+            if create_clock_us() >= deadline_us {
+                return Ok(None);
+            }
+            match stream.try_write(frame) {
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,
+                result => return result.map(Some),
+            }
+        }
+    })
+    .await;
+    match first_write {
+        Ok(Ok(Some(0))) => Ok(Err(io::ErrorKind::WriteZero.into())),
+        Ok(Ok(Some(sent))) => Ok(Ok(sent)),
+        Ok(Err(error)) => Ok(Err(error)),
+        Ok(Ok(None)) => Err(VmmError::GuestQueueTimeout),
+        Err(_) if create_clock_us() >= deadline_us => Err(VmmError::GuestQueueTimeout),
+        Err(_) => Ok(Err(io::ErrorKind::TimedOut.into())),
+    }
 }
 
 fn connect(path: &Path, uid: u32, timeout: Duration) -> io::Result<DeadlineStream> {
@@ -766,6 +809,128 @@ mod tests {
         .unwrap_err();
         assert_eq!(socket.bytes, request);
         assert!(error.to_string().contains("deadline expired"));
+    }
+
+    #[tokio::test]
+    async fn expiry_waiting_for_writable_vsock_sends_no_frame() {
+        let (host, guest) = tokio::net::UnixStream::pair().unwrap();
+        host.writable().await.unwrap();
+        let fill = [0; 8192];
+        let mut bytes_sent = 0;
+        loop {
+            match host.try_write(&fill) {
+                Ok(sent) => bytes_sent += sent,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                Err(error) => panic!("could not fill the fixture socket: {error}"),
+            }
+        }
+        let deadline = create_clock_us() + 50_000;
+        let result =
+            start_guest_frame(&host, b"guest frame", deadline, Duration::from_secs(2)).await;
+        assert!(matches!(result, Err(VmmError::GuestQueueTimeout)));
+        drop(host);
+        let mut guest = guest;
+        let mut bytes = Vec::new();
+        tokio::io::AsyncReadExt::read_to_end(&mut guest, &mut bytes)
+            .await
+            .unwrap();
+        assert_eq!(bytes.len(), bytes_sent);
+        assert!(bytes.iter().all(|&byte| byte == 0));
+    }
+
+    #[tokio::test]
+    async fn expiry_during_the_vsock_handshake_prevents_guest_dispatch() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("guest.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let fixture = thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            assert!(
+                line(&mut BufReader::new(&mut socket))
+                    .unwrap()
+                    .starts_with("CONNECT ")
+            );
+            thread::sleep(Duration::from_millis(150));
+            let _ = socket.write_all(b"OK 123\n");
+            assert_eq!(socket.read(&mut [0]).unwrap(), 0);
+        });
+        let result = guest_async(
+            &path,
+            unsafe { libc::geteuid() },
+            Request::Health,
+            Duration::from_secs(2),
+            create_clock_us() + 75_000,
+            None,
+        )
+        .await;
+        assert!(matches!(result, Err(VmmError::GuestQueueTimeout)));
+        fixture.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn dispatched_exec_keeps_the_response_after_its_dispatch_deadline() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("guest.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let deadline = create_clock_us() + 500_000;
+        let fixture = thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            assert!(
+                line(&mut BufReader::new(&mut socket))
+                    .unwrap()
+                    .starts_with("CONNECT ")
+            );
+            socket.write_all(b"OK 123\n").unwrap();
+            let request: Request = pp_guest::read_frame(&mut socket).unwrap();
+            assert!(matches!(
+                request,
+                Request::Exec {
+                    timeout_ms: Some(300_000),
+                    ..
+                }
+            ));
+            while create_clock_us() <= deadline {
+                thread::sleep(Duration::from_millis(2));
+            }
+            pp_guest::write_frame(
+                &mut socket,
+                &Reply::Exec(pp_guest::ExecReply {
+                    result: pp_api::ExecResult {
+                        exit_code: 124,
+                        timed_out: Some(true),
+                        stdout: String::new(),
+                        stderr: String::new(),
+                        guest_oom_kills: None,
+                    },
+                    timings: None,
+                }),
+            )
+            .unwrap();
+        });
+        let response = guest_async(
+            &path,
+            unsafe { libc::geteuid() },
+            Request::exec(pp_api::ExecRequest {
+                argv: vec!["true".into()],
+                timeout_ms: Some(300_000),
+            }),
+            Duration::from_secs(2),
+            deadline,
+            None,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(
+            matches!(response, Reply::Exec(reply) if reply.result.exit_code == 124 && reply.result.timed_out == Some(true))
+        );
+        fixture.join().unwrap();
     }
 
     #[tokio::test]

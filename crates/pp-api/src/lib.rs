@@ -210,6 +210,9 @@ pub const MAX_GUEST_OOM_KILLS: u64 = 1_000_000;
 #[derive(Debug, Deserialize, Serialize, ToSchema)]
 pub struct ExecResult {
     pub exit_code: i32,
+    /// Whether the guest enforced the exec timeout. Reported for exit code 124 by guests that distinguish it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timed_out: Option<bool>,
     /// UTF-8 output, with invalid bytes replaced.
     pub stdout: String,
     /// UTF-8 output, with invalid bytes replaced.
