@@ -6,6 +6,7 @@ on:
     paths:
       - 'deploy/terraform/aws/**'
       - 'install/install.sh'
+      - 'install/uninstall.sh'
       - 'install/live_upgrade_helpers.sh'
       - 'docs/aws-hosted.md'
       - '.github/workflows/terraform.yml'
@@ -13,6 +14,7 @@ on:
     paths:
       - 'deploy/terraform/aws/**'
       - 'install/install.sh'
+      - 'install/uninstall.sh'
       - 'install/live_upgrade_helpers.sh'
       - 'docs/aws-hosted.md'
       - '.github/workflows/terraform.yml'
@@ -33,8 +35,9 @@ jobs:
         run: |
           python3 -m pip install jsonschema==4.25.1
           terraform fmt -check -recursive deploy/terraform/aws
-          shellcheck -x install/install.sh install/live_upgrade_helpers.sh \
-            deploy/terraform/aws/host/{aws-cli,bootstrap,durable_files,enroll}.sh
+          shellcheck -x install/install.sh install/uninstall.sh install/live_upgrade_helpers.sh \
+            deploy/terraform/aws/host/{aws-cli,bootstrap,durable_files,enroll,sandbox-internet}.sh \
+            deploy/terraform/aws/tests/sandbox-internet-lease.sh
           bash -n deploy/terraform/aws/host/spot.sh
           bash deploy/terraform/aws/tests/smoke.sh
           python3 -B deploy/terraform/aws/tests/host.py
@@ -47,3 +50,17 @@ jobs:
             ubuntu:24.04 bash /repo/deploy/terraform/aws/tests/ubuntu-bootstrap.sh /repo/deploy/terraform/aws/host
       - name: Check manual enrollment arguments against the public Pilot CLI
         run: bash deploy/terraform/aws/tests/pilot-cli.sh
+
+  sandbox-internet-lease:
+    strategy:
+      matrix:
+        runner: [ubuntu-latest, ubuntu-24.04]
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Exercise the sandbox internet switch in a private network namespace
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends nftables
+          nft --version
+          sudo unshare --net bash deploy/terraform/aws/tests/sandbox-internet-lease.sh

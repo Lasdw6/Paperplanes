@@ -264,7 +264,7 @@ fn monitor(shared: &Shared) -> io::Result<()> {
     Ok(())
 }
 
-fn signal_exit(pidfd: &OwnedFd) -> io::Result<()> {
+pub(super) fn signal_exit(pidfd: &OwnedFd) -> io::Result<()> {
     let result = unsafe {
         libc::syscall(
             libc::SYS_pidfd_send_signal,

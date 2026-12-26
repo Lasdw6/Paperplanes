@@ -64,6 +64,9 @@ as_builder() { if [[ "$1" == curl ]]; then echo sums >"$build/SHA256SUMS"; else 
             ],
             "deploy/terraform/aws/host/bootstrap.sh": [
                 r'jq -n .* > "\$stage/tokens.json"',
+                # $profile_dir is inside $stage. The installer publishes its files durably.
+                r'cp -- "\$stage/runtime/profiles/"\*\.json "\$profile_dir/"',
+                r'\x27 "\$stage/runtime/profiles/agent\.json" > "\$profile_dir/agent\.json"',
             ],
             "deploy/terraform/aws/host/aws-cli.sh": [],
             "deploy/terraform/aws/host/enroll.sh": [
@@ -127,11 +130,14 @@ as_builder() { if [[ "$1" == curl ]]; then echo sums >"$build/SHA256SUMS"; else 
         work_directories = {
             'install -d -m 0700 -o paperplanes-build -g paperplanes-build "$build"',
             'install -d -m 0711 "$candidate"',
+            'install -d -m 0700 "$profile_dir"',
         }
         mutation = re.compile(
             r'(?:^|[;&|!]\s*|\b(?:if|elif|then|do)\s+)(?:install\s+-d\b|'
             r'systemctl\s+(?:-\S+\s+)*(?:enable|disable)\b|sed\s+(?:-\S+\s+)*?(?:-\w*i\S*|--in-place\b)|ln\s)'
         )
+        bootstrap = (self.root / "deploy/terraform/aws/host/bootstrap.sh").read_text()
+        self.assertEqual(re.findall(r"^\s*profile_dir=(.*)$", bootstrap, re.M), ['"$stage/host-profiles"'])
         for script, checks in required.items():
             lines = [line.strip() for line in (self.root / script).read_text().replace("\\\n", " ").splitlines()]
             for index, command in enumerate(lines):

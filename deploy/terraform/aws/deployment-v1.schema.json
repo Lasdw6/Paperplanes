@@ -33,7 +33,8 @@
         "pin_agent_capacity": { "type": "boolean" },
         "max_sandboxes": { "type": "integer", "minimum": 1, "maximum": 4096 },
         "management_egress": { "const": "outbound-https" },
-        "guest_egress": { "const": "runtime-profile" },
+        "guest_egress": { "enum": ["runtime-profile", "internet"] },
+        "managed_guest_egress": { "type": "boolean" },
         "availability_zones": {
           "type": "array",
           "uniqueItems": true,

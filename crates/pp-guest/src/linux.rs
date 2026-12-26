@@ -147,6 +147,17 @@ pub fn run() -> io::Result<()> {
     }
     if bootstrap.is_none() {
         mount_filesystems()?;
+        if std::env::var("PP_INTERNET_DNS").as_deref() == Ok("1") {
+            // Replace the image's resolver file, including a dangling stub resolver link.
+            let mut resolver = tempfile::NamedTempFile::new_in("/etc")?;
+            resolver.write_all(pp_guest::INTERNET_RESOLV_CONF.as_bytes())?;
+            resolver
+                .as_file()
+                .set_permissions(fs::Permissions::from_mode(0o644))?;
+            resolver
+                .persist("/etc/resolv.conf")
+                .map_err(|error| error.error)?;
+        }
         register_hostname(Path::new("/etc/hosts"), &kernel_hostname()?, None)?;
         if std::env::var("PP_CLONE_TEMPLATE").as_deref() == Ok("1") {
             return listen(true, None);

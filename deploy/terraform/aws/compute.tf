@@ -27,7 +27,7 @@ locals {
       {
         path        = "/etc/paperplanes-bootstrap.json"
         permissions = "0600"
-        content = jsonencode({
+        content = jsonencode({ for key, value in {
           endpoint_mode      = var.deployment.endpoint.mode
           data_origin        = node.data_origin
           hostname           = node.hostname
@@ -35,36 +35,44 @@ locals {
           max_sandboxes      = node.max_sandboxes
           pin_agent_capacity = var.deployment.pin_agent_capacity
           sandbox_gib        = node.sandbox_volume_gib
+          guest_egress       = local.internet ? "internet" : null
           runtime            = { for key, value in var.deployment.runtime : key => value if value != null }
           pilot              = var.deployment.pilot
           spot_log_group     = one(aws_cloudwatch_log_group.spot[*].name)
-        })
+        } : key => value if key != "guest_egress" || value != null })
       },
       {
         path        = "/usr/local/sbin/paperplanes-enroll"
         permissions = "0750"
-        encoding    = "b64"
-        content     = filebase64("${path.module}/host/enroll.sh")
+        content     = file("${path.module}/host/enroll.sh")
       },
       {
         path        = "/usr/local/sbin/paperplanes-bootstrap"
         permissions = "0750"
-        encoding    = "b64"
-        content     = filebase64("${path.module}/host/bootstrap.sh")
+        content     = file("${path.module}/host/bootstrap.sh")
       },
       {
         path        = "/usr/local/lib/paperplanes/durable_files.sh"
         permissions = "0644"
-        encoding    = "b64"
-        content     = filebase64("${path.module}/host/durable_files.sh")
+        content     = file("${path.module}/host/durable_files.sh")
       },
       {
         path        = "/usr/local/lib/paperplanes/ebs-device.sh"
         permissions = "0644"
-        encoding    = "b64"
-        content     = filebase64("${path.module}/host/ebs-device.sh")
+        content     = file("${path.module}/host/ebs-device.sh")
       }
-      ], var.deployment.purchase == "spot" ? [
+      ], var.deployment.managed_guest_egress ? [
+      {
+        path        = "/usr/local/sbin/paperplanes-sandbox-internet"
+        permissions = "0750"
+        content     = file("${path.module}/host/sandbox-internet.sh")
+      },
+      {
+        path        = "/etc/systemd/system/paperplanes-node.service.d/30-managed-guest-access.conf"
+        permissions = "0644"
+        content     = file("${path.module}/host/30-managed-guest-access.conf")
+      }
+      ] : [], var.deployment.purchase == "spot" ? [
       for target_path, name in {
         "/usr/local/lib/paperplanes/aws-cli.sh"        = "aws-cli.sh"
         "/usr/local/sbin/paperplanes-spot"             = "spot.sh"
@@ -73,8 +81,7 @@ locals {
         } : {
         path        = target_path
         permissions = name == "spot.sh" ? "0750" : "0644"
-        encoding    = "b64"
-        content     = filebase64("${path.module}/host/${name}")
+        content     = file("${path.module}/host/${name}")
       }
     ] : []),
     runcmd = [["/usr/local/sbin/paperplanes-bootstrap"]]

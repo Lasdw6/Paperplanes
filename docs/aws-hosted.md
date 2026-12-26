@@ -13,6 +13,47 @@ Pilot release whose setup accepts `--hosted-enrollment-sha256`. Standalone
 alpha releases that predate hosted v1 cannot enroll. Confirm account access and
 release pins with Paperplanes before provisioning.
 
+## Sandbox internet access
+
+In guided setup, Internet access for sandboxes is on by default on new servers.
+Choose Off to block public internet access. AWS charges for data transfer.
+On a compatible guided server, open **Servers**, select the server, and use
+**Settings** to change access with the owner passkey. The host firewall applies
+the change to running and new sandboxes while they continue to run. Earlier
+installations keep their original setting.
+
+For compatible guided servers, Terraform configures the host's outbound rules
+and the public listener guard at setup in both modes. The host starts with
+guest forwarding blocked and restores the last verified mode on boot. The
+manager opens forwarding after checking the firewall and confirms the setting
+with a test sandbox.
+
+The switch saves On after the canary succeeds while the kernel lease still
+limits forwarding. An interruption before promotion lets the lease expire.
+A node service restart sees the unpromoted table and restores Off. A full host
+reboot in that interval loses the table and can restore the saved, approved On
+setting. Use Off in Settings to clear it.
+
+For switch operations, exit code `0` means success, `1` means an operation
+failed, and `2` means an unknown command. Exit code `3` means the firewall
+confirmed Off, but the host could neither save Off nor durably remove a
+possibly stale On record. A node service restart keeps the block while the
+switch table is present. Restore writable storage and retry Off before a host
+reboot, which can restore the old On setting. If the switch cannot confirm the
+live block, it still attempts to save Off for the next startup.
+
+For a manual Terraform deployment, use `deployment.guest_egress = "internet"`
+with a compatible runtime and guest image in a new VPC with a private IPv4 CIDR.
+The default, `"runtime-profile"`, retains outbound HTTPS for host management
+and the existing sandbox profile. In Internet mode, the EC2 security group
+allows the additional IPv4 TCP and UDP ports needed for guests. Host processes
+share that security group. On public deployments, the ALB refuses requests
+from the server's NAT IP before they reach the runtime.
+
+Guests can reach public IPv4 TCP and UDP services, including public DNS. Private
+and special-use ranges, the AWS VPC and its resolver, instance metadata, the
+runtime host, other sandboxes, IPv6 and port 25 stay blocked.
+
 ## 1. Prepare the accounts and workstation
 
 - Sign in to your AWS account with an identity that can manage the resources in

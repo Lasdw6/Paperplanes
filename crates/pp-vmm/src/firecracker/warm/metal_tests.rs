@@ -51,6 +51,7 @@ impl Fixture {
                 &self.jailer,
                 &self.firecracker,
                 HostLimits {
+                    max_sandboxes: NonZeroU32::new(density).unwrap(),
                     oversubscription: Default::default(),
                     memory_reserve_mib: 0,
                     disk_reserve_mib: 0,

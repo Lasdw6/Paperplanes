@@ -244,6 +244,44 @@ def check_fleet_contract(files):
     edited["resource_changes"].append(launch(metal))
     denied(lambda: fleet_reduction(deployment, edited))
 
+    before = files / "reduction-before.json"
+    before.write_text(json.dumps({"deployment": deployment}), encoding="utf-8")
+    plan_path = files / "reduction.tfplan"
+    plan_path.write_bytes(b"reviewed reduction")
+    plan_hash = hashlib.sha256(plan_path.read_bytes()).hexdigest()
+    exact = {**approval, "format": "paperplanes.fleet.node-removal.v1", "action": "reduce",
+             "plan_sha256": plan_hash, "node": primary, "state_serial": 3,
+             "delete_targets": [{"address": primary["address"], "id": instance}]}
+    exact_path = files / "node-removal.json"
+    approval_bytes = json.dumps(exact).encode()
+    exact_path.write_bytes(approval_bytes)
+    approval_hash = hashlib.sha256(approval_bytes).hexdigest()
+    args = SimpleNamespace(before=before, plan=plan_path, sha256=plan_hash, approval_manifest=exact_path,
+                           approval_sha256=approval_hash, dispatch=None)
+    post = {"lineage": deployment["fleet_identity"], "serial": 4, "resources": []}
+    initial = {**post, "serial": 3}
+    receipts = files / "removal-dispatch.json"
+    receipts.write_text(json.dumps(approval_hash), encoding="utf-8")
+    with patch.object(commands, "terraform", return_value=json.dumps(reduced)) as terraform_call, \
+         patch.object(commands, "current_backend", return_value=commands.backend_config(deployment["state"])), \
+         patch.object(commands, "deployed_state", side_effect=[initial, post, post, post, post]), \
+         patch.object(commands, "aws", side_effect=lambda _region, _service, action, *_args: {
+             "get-caller-identity": {"Account": deployment["account_id"]},
+             "describe-instances": {"Reservations": []}, "describe-volumes": {"Volumes": []},
+         }[action]), \
+         patch.object(commands.subprocess, "run") as apply_call, contextlib.redirect_stdout(io.StringIO()):
+        args.sha256 = "0" * 64
+        denied(lambda: commands.apply_fleet_reduction(args))
+        args.sha256 = plan_hash
+        commands.apply_fleet_reduction(args)
+        apply_call.assert_called_once()
+        denied(lambda: commands.apply_fleet_reduction(args))
+        args.dispatch = receipts
+        residual = {**reduced, "resource_changes": [], "prior_state": {}}
+        terraform_call.return_value = json.dumps(residual)
+        commands.apply_fleet_reduction(args)
+        apply_call.assert_called_once()
+
 
 def check_contract(files):
     example = json.loads((MODULE / "deployment-v1.example.json").read_text())
@@ -252,6 +290,13 @@ def check_contract(files):
     with contextlib.redirect_stdout(io.StringIO()) as output:
         commands.compile_manifest(SimpleNamespace(manifest=manifest))
     assert json.loads(output.getvalue()) == example
+
+    internet = deepcopy(example)
+    internet["deployment"]["guest_egress"] = "internet"
+    manifest.write_text(json.dumps(internet), encoding="utf-8")
+    with contextlib.redirect_stdout(io.StringIO()) as output:
+        commands.compile_manifest(SimpleNamespace(manifest=manifest))
+    assert json.loads(output.getvalue()) == internet
 
     for field, value in (
         ("contract_version", 2),

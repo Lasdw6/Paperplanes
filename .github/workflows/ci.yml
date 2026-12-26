@@ -165,7 +165,8 @@ jobs:
             "$1" --ignored --exact firecracker::network::pool::tests::isolates_egress_between_claims_and_cleans_up_networks
             exec "$1" --ignored --exact firecracker::reattach_integration::survivor_and_new_vm_do_not_reuse_network_slots
           ' sh "$test_bin"
-          sudo bash install/test-netns-restart.sh "$test_bin"
+          cargo build -p paperplanes --locked
+          sudo bash install/test-netns-restart.sh "$test_bin" "${CARGO_TARGET_DIR:-target}/debug/paperplanes"
           sudo "$test_bin" --ignored --exact firecracker::reattach_integration::startup_fences_hosted_compute_after_the_watchdog_dies
 
   static-linux:
@@ -192,7 +193,7 @@ jobs:
           file target/x86_64-unknown-linux-musl/release/pp-guest | grep -E 'statically linked|static-pie linked'
           target/x86_64-unknown-linux-musl/release/pp-guest --protocol-version | grep -Ex '[1-9][0-9]*'
           target/x86_64-unknown-linux-musl/release/paperplanes version --upgrade-compat |
-            jq -e '.node_protocol == "v2-reattach-7" and (.state_schema | type == "number" and . > 0)'
+            jq -e '.node_protocol == "v2-reattach-8" and (.state_schema | type == "number" and . > 0)'
           bash -n install/install.sh
           bash -n install/live_upgrade_helpers.sh
           bash -n install/uninstall.sh

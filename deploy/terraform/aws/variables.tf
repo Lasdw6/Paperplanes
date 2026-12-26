@@ -30,6 +30,7 @@ variable "deployment" {
     })), {})
     management_egress         = optional(string, "outbound-https")
     guest_egress              = optional(string, "runtime-profile")
+    managed_guest_egress      = optional(bool, false)
     profile_revision          = optional(string)
     build_digest              = optional(string)
     purchase                  = optional(string, "on-demand")
@@ -95,7 +96,7 @@ variable "deployment" {
     condition = (
       var.deployment.host_count == 1 + length(var.deployment.additional_nodes) &&
       var.deployment.management_egress == "outbound-https" &&
-      var.deployment.guest_egress == "runtime-profile" && (
+      contains(["runtime-profile", "internet"], var.deployment.guest_egress) && (
         var.deployment.contract_version == null || (
           try(contains([1, 2], var.deployment.contract_version), false) &&
           can(regex("^[a-zA-Z0-9._-]{1,64}$", var.deployment.owner)) &&
@@ -153,6 +154,14 @@ variable "deployment" {
       } == jsondecode(file("${path.module}/guided-capacity-v1.json"))[node.instance_type], false)
     ]) : true
     error_message = "Each fleet node must match the reviewed instance type, virtualization, capacity and gp3 settings."
+  }
+
+  validation {
+    condition = (var.deployment.guest_egress != "internet" && !var.deployment.managed_guest_egress) || (
+      var.deployment.existing_network == null &&
+      can(regex("^(10[.][0-9.]+/(8|9|[12][0-9]|3[0-2])|172[.](1[6-9]|2[0-9]|3[01])[.][0-9.]+/(1[2-9]|2[0-9]|3[0-2])|192[.]168[.][0-9.]+/(1[6-9]|2[0-9]|3[0-2]))$", var.deployment.vpc_cidr))
+    )
+    error_message = "Sandbox internet requires a new VPC with a private RFC 1918 IPv4 range."
   }
 
   validation {

@@ -103,6 +103,11 @@ def compile_manifest(args):
             raise ValueError("Every availability zone must be in the deployment region.")
     if "vpc_cidr" in deployment:
         ipaddress.IPv4Network(deployment["vpc_cidr"], strict=True)
+    if deployment["guest_egress"] == "internet" or deployment.get("managed_guest_egress"):
+        vpc = ipaddress.IPv4Network(deployment.get("vpc_cidr", "10.74.0.0/16"))
+        if deployment.get("existing_network") or not any(vpc.subnet_of(ipaddress.IPv4Network(cidr))
+                for cidr in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")):
+            raise ValueError("Sandbox internet requires a new VPC with a private RFC 1918 IPv4 range.")
     if "existing_network" in deployment:
         network = deployment["existing_network"]
         if network["host_subnet_id"] in network.get("public_subnet_ids", []):
@@ -339,7 +344,8 @@ def review_fleet_reduction(args):
     if hashlib.sha256(args.plan.read_bytes()).hexdigest() != plan_hash:
         raise ValueError("The saved fleet reduction changed during review.")
     before = read_json(args.before)["deployment"]
-    print(json.dumps({"schema_version": 1, "plan_sha256": plan_hash, **fleet_reduction(before, plan)}, indent=2))
+    print(json.dumps({"schema_version": 1, "plan_sha256": plan_hash,
+                      "deployment_sha256": deployment_digest(before), **fleet_reduction(before, plan)}, indent=2))
 
 
 def has_managed_resources(module):
@@ -360,6 +366,66 @@ def fleet_approval(args):
     if hashlib.sha256(exact).hexdigest() != args.approval_sha256:
         raise ValueError("The fleet approval manifest does not match its SHA-256.")
     return json.loads(exact, object_pairs_hook=strict_object)
+
+
+def apply_fleet_reduction(args):
+    approved = fleet_approval(args)
+    original = read_json(args.before)["deployment"]
+    data = args.plan.read_bytes()
+    resumed = args.dispatch is not None
+    if (approved.get("format") != "paperplanes.fleet.node-removal.v1" or approved.get("action") != "reduce"
+            or approved.get("deployment_sha256") != deployment_digest(original)
+            or (approved.get("aws_account_id"), approved.get("region"), approved.get("installation"))
+               != (original["account_id"], original["region"], original["name"])
+            or hashlib.sha256(data).hexdigest() != args.sha256
+            or type(approved.get("state_serial")) is not int
+            or (resumed and read_json(args.dispatch) != args.approval_sha256)
+            or (not resumed and (approved.get("plan_sha256") != args.sha256
+                or approved["expires_at_ms"] <= int(time.time() * 1000)))):
+        raise ValueError("The node removal does not match its passkey approval.")
+    with tempfile.TemporaryDirectory(prefix="paperplanes-node-removal-") as scratch:
+        saved = Path(scratch) / "approved.tfplan"
+        saved.write_bytes(data)
+        plan = json.loads(terraform("show", "-json", str(saved)))
+        reviewed = fleet_reduction(original, plan)
+        targets = {(row["address"], row["id"]) for row in approved["delete_targets"]}
+        remaining = {(row["address"], row["id"]) for row in reviewed["delete_targets"]}
+        if (reviewed["removed_nodes"] != [approved["node"]]
+                or len(targets) != len(approved["delete_targets"])
+                or (not resumed and targets != remaining)
+                or not remaining <= targets):
+            raise ValueError("The saved plan deletes resources outside the approved node.")
+        state = deployed_state()
+        if (current_backend() != backend_config(original["state"]) or state["lineage"] != approved["state_lineage"]
+                or state["serial"] < approved["state_serial"]
+                or (not resumed and state["serial"] != approved["state_serial"])):
+            raise ValueError("The backend or state version differs from the approved node removal.")
+        if aws(original["region"], "sts", "get-caller-identity")["Account"] != original["account_id"]:
+            raise ValueError("AWS credentials do not match the saved plan account.")
+        if remaining:
+            subprocess.run(["terraform", "apply", "-input=false", "-lock-timeout=5m", "-no-color", str(saved)],
+                           stdout=sys.stderr, check=True)
+        after = deployed_state()
+        if after["lineage"] != state["lineage"] or after["serial"] < state["serial"]:
+            raise ValueError("The node removal state lineage changed.")
+        reduced = plan["variables"]["deployment"]["value"]
+        fleet_instances(reduced, [values for kind, values in state_instances(after) if kind == "aws_instance"])
+        if any(values.get("id") in {value for _, value in targets}
+               for _, values in state_instances(after)):
+            raise ValueError("Terraform still tracks resources for the removed node.")
+        instance = next((value for address, value in targets if address == approved["node"]["address"]), None)
+        if instance:
+            live = aws(original["region"], "ec2", "describe-instances", "--filters", f"Name=instance-id,Values={instance}")
+            if live.get("NextToken") or any(row.get("State", {}).get("Name") != "terminated"
+                    for reservation in live["Reservations"] for row in reservation["Instances"]):
+                raise ValueError("EC2 still reports the removed node.")
+        volumes = aws(original["region"], "ec2", "describe-volumes", "--filters",
+                      f"Name=tag:PaperplanesHost,Values={approved['node']['host_id']}",
+                      f"Name=tag:PaperplanesDeployment,Values={original['name']}")
+        if volumes.get("NextToken") or volumes["Volumes"]:
+            raise ValueError("EC2 still reports disks owned by the removed node.")
+    print(json.dumps({"schema_version": 1, "removed_node": approved["node"]["node_id"],
+                      "state_lineage": after["lineage"], "state_serial": after["serial"]}))
 
 
 def fleet_approval_matches(approved, deployment, nodes):
@@ -395,7 +461,8 @@ def check_fleet_apply(args, plan, deployment, *, resume=False):
 def check_fleet_destroy(args, plan, deployment, receipt):
     approved = fleet_approval(args)
     nodes = fleet_nodes(deployment)
-    if (not fleet_approval_matches(approved, deployment, nodes) or approved.get("action") != "teardown"
+    original_nodes = fleet_nodes({key: value for key, value in deployment.items() if key != "fleet_active_nodes"})
+    if (not fleet_approval_matches(approved, deployment, original_nodes) or approved.get("action") != "teardown"
             or approved.get("receipt_sha256") != args.receipt_sha256 or receipt.get("schema_version") != 3
             or (approved.get("state_lineage"), approved.get("state_serial")) != (receipt["lineage"], receipt["serial"])):
         raise ValueError("The fleet removal approval does not match its original receipt.")
@@ -881,6 +948,14 @@ def main():
     reduction.add_argument("before", type=Path)
     reduction.add_argument("plan", type=Path)
     reduction.set_defaults(handler=review_fleet_reduction)
+    remove_node = subcommands.add_parser("apply-fleet-reduction")
+    remove_node.add_argument("before", type=Path)
+    remove_node.add_argument("plan", type=Path)
+    remove_node.add_argument("--sha256", required=True)
+    remove_node.add_argument("--approval-manifest", type=Path, required=True)
+    remove_node.add_argument("--approval-sha256", required=True)
+    remove_node.add_argument("--dispatch", type=Path, help="The original dispatch receipt for a residual plan.")
+    remove_node.set_defaults(handler=apply_fleet_reduction)
     retry_apply = subcommands.add_parser("apply-fleet-retry")
     retry_apply.add_argument("original", type=Path)
     retry_apply.add_argument("plan", type=Path)
