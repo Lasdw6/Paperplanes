@@ -7,7 +7,7 @@ use internet::{InternetBudget, tracking_policy};
 use pp_profile::{Egress, EgressMode};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     ffi::CString,
     fs::{self, DirBuilder, File, OpenOptions},
     io::{self, BufRead, BufReader, Write},
@@ -41,6 +41,158 @@ const SLOT_NETWORK: Ipv4Addr = Ipv4Addr::new(198, 18, 0, 0);
 const SLOT_PREFIX: u8 = 18;
 const HOST_TABLE: &str = "paperplanes_host";
 const HOST_LOCK_DIR: &str = "/run/paperplanes-host";
+
+/// Runs before startup touches sandbox storage or waits for any VM.
+pub(super) fn fence_unverified_startup_links(
+    max_sandboxes: u32,
+    closed_links: impl FnOnce() -> BTreeSet<String>,
+) -> io::Result<()> {
+    let links = startup_links()?;
+    let devices: BTreeSet<_> = links.iter().filter_map(open_runtime_link).collect();
+    if devices.is_empty() {
+        return Ok(());
+    }
+    let rules = output(startup_command("nft").args([
+        "--stateless",
+        "--numeric-priority",
+        "list",
+        "ruleset",
+    ]));
+    if let Err(error) = &rules {
+        eprintln!("cannot read startup firewall state; fencing managed links: {error}");
+    }
+    let tables: BTreeMap<_, _> = rules
+        .as_deref()
+        .ok()
+        .and_then(|rules| std::str::from_utf8(rules).ok())
+        .into_iter()
+        .flat_map(|rules| rules.split_inclusive("\n}\n"))
+        .filter_map(|table| {
+            let table = table.trim_start();
+            let header = table.lines().next()?;
+            Some((
+                header.strip_prefix("table inet ")?.strip_suffix(" {")?,
+                table,
+            ))
+        })
+        .collect();
+    let shared = tables
+        .get(HOST_TABLE)
+        .and_then(|table| verified_shared_members(table));
+    let cap = InternetBudget::new(max_sandboxes).connections().ok();
+    let mut unverified: BTreeSet<_> = devices
+        .into_iter()
+        .filter(|device| {
+            let address = namespace_ip(device_slot(device).expect("managed device slot"));
+            let has_shared_guard = shared.as_ref().is_some_and(|(devices, links)| {
+                devices.contains(format!("\"{device}\"").as_str())
+                    && links.contains(format!("\"{device}\" . {address}").as_str())
+            });
+            !has_shared_guard
+                || !cap.is_some_and(|cap| {
+                    tables
+                        .get(internet_guard_table(device).as_str())
+                        .is_some_and(|actual| {
+                            matching_rules(actual, &internet_guard_rules(device, address, cap))
+                        })
+                })
+        })
+        .collect();
+    if let Some((devices, links)) = shared
+        && !unverified.is_empty()
+    {
+        let closed = closed_links();
+        unverified.retain(|device| {
+            let address = namespace_ip(device_slot(device).expect("managed device slot"));
+            !closed.contains(*device)
+                || !devices.contains(format!("\"{device}\"").as_str())
+                || !links.contains(format!("\"{device}\" . {address}").as_str())
+        });
+    }
+    if unverified.is_empty() {
+        return Ok(());
+    }
+    // Force batch processing so a failing link operation does not skip later
+    // links. If any remain up, try deleting only those same managed links.
+    let batch: String = unverified
+        .iter()
+        .map(|device| {
+            format!(
+                "link set dev {device} alias {} down\n",
+                fenced_link_alias(device)
+            )
+        })
+        .collect();
+    if let Err(error) = feed(
+        startup_command("ip").args(["-force", "-batch", "-"]),
+        &batch,
+    ) {
+        eprintln!("could not mark and disable every unverified managed link: {error}");
+        let remaining = startup_links()?;
+        let batch: String = remaining
+            .iter()
+            .filter_map(open_runtime_link)
+            .filter(|device| unverified.contains(device))
+            .map(|device| format!("link del dev {device}\n"))
+            .collect();
+        if !batch.is_empty() {
+            feed(
+                startup_command("ip").args(["-force", "-batch", "-"]),
+                &batch,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn startup_command(program: &str) -> Command {
+    let mut cmd = Command::new("timeout");
+    cmd.args(["--signal=KILL", "2s", program])
+        .env("LC_ALL", "C");
+    cmd
+}
+
+fn startup_links() -> io::Result<Vec<serde_json::Value>> {
+    let output =
+        output(startup_command("ip").args(["-j", "-d", "address", "show", "type", "veth"]))?;
+    serde_json::from_slice(&output).map_err(io::Error::other)
+}
+
+fn verified_shared_members(table: &str) -> Option<(BTreeSet<&str>, BTreeSet<&str>)> {
+    fn members<'a>(table: &'a str, name: &str) -> Option<&'a str> {
+        let (_, body) = table.split_once(&format!("set {name} {{"))?;
+        let (body, _) = body.split_once("\n\t}")?;
+        Some(
+            body.split_once("elements = {")
+                .and_then(|(_, elements)| elements.split_once('}'))
+                .map_or("", |(elements, _)| elements),
+        )
+    }
+    let devices = members(table, "sandbox_devices")?;
+    let links = members(table, "sandbox_links")?;
+    let mut tokens = table.split_whitespace();
+    let mut policy = Vec::new();
+    while let Some(token) = tokens.next() {
+        if token == "elements" && tokens.next() == Some("=") && tokens.next() == Some("{") {
+            for item in tokens.by_ref() {
+                if item == "}" {
+                    break;
+                }
+            }
+        } else {
+            policy.push(token);
+        }
+    }
+    policy
+        .into_iter()
+        .eq(shared_firewall_rules(&format!("{SLOT_NETWORK}/{SLOT_PREFIX}")).split_whitespace())
+        .then(|| {
+            (
+                devices.split(',').map(str::trim).collect(),
+                links.split(',').map(str::trim).collect(),
+            )
+        })
+}
 
 /// Owns the host network and cgroups even when nodes use different state paths.
 pub(super) struct HostNetwork {
@@ -115,20 +267,25 @@ impl HostNetwork {
         )?;
         let links: Vec<serde_json::Value> =
             serde_json::from_slice(&links).map_err(io::Error::other)?;
-        fence_inventory_devices(links.iter().filter_map(open_runtime_link), |device| {
-            // Persist the fence before taking the link down. A later startup
-            // can then reopen a recovered non-Internet link without changing
-            // links that were already down.
-            let marker = File::create(inventory_fence_path(device));
-            match self.ip(&["link", "set", "dev", device, "down"]) {
-                Ok(()) => marker.map(drop),
+        fence_inventory_devices(
+            links.iter().filter_map(open_runtime_link),
+            |device| match self.ip(&[
+                "link",
+                "set",
+                "dev",
+                device,
+                "alias",
+                &fenced_link_alias(device),
+                "down",
+            ]) {
+                Ok(()) => Ok(()),
                 Err(down) => self.remove_host_device(device).map_err(|remove| {
                     io::Error::other(format!(
                         "link down failed: {down}; link removal failed: {remove}"
                     ))
                 }),
-            }
-        })
+            },
+        )
     }
 
     pub(super) fn has_firewall(&self) -> io::Result<bool> {
@@ -271,47 +428,7 @@ impl HostNetwork {
         // External replies arrive addressed to the host's NAT IP. Reject
         // direct transit traffic before it can recreate a freed slot's tuples.
         let slot_range = format!("{SLOT_NETWORK}/{SLOT_PREFIX}");
-        self.nft(&format!(
-            r#"
-table inet {HOST_TABLE} {{
-    set sandbox_devices {{
-        type ifname;
-    }}
-    set sandbox_links {{
-        type ifname . ipv4_addr;
-    }}
-    chain prerouting {{
-        type filter hook prerouting priority raw; policy accept;
-        ip daddr {slot_range} drop
-        iifname . ip saddr @sandbox_links accept
-        ip saddr {slot_range} drop
-    }}
-    chain output {{
-        type filter hook output priority raw; policy accept;
-        ip daddr {slot_range} ip protocol != icmp drop
-        ip saddr {slot_range} ip protocol != icmp drop
-    }}
-    chain input {{
-        type filter hook input priority -10; policy accept;
-        iifname @sandbox_devices drop
-    }}
-    chain forward {{
-        type filter hook forward priority -10; policy accept;
-        iifname @sandbox_devices oifname @sandbox_devices drop
-        iifname @sandbox_devices ip daddr {{ {BLOCKED_IPV4} }} drop
-        iifname @sandbox_devices tcp flags & (fin | syn | rst | ack) != syn ct state new drop
-        iifname . ip saddr @sandbox_links ct direction original ct state {{ new, established }} accept
-        iifname @sandbox_devices drop
-        oifname . ip daddr @sandbox_links ct direction reply ct state {{ established, related }} accept
-        oifname @sandbox_devices drop
-    }}
-    chain nat {{
-        type nat hook postrouting priority srcnat; policy accept;
-        iifname . ip saddr @sandbox_links masquerade
-    }}
-}}
-"#
-        ))?;
+        self.nft(&shared_firewall_rules(&slot_range))?;
         self.clear_recovered_conntrack(&slot_range)
     }
 
@@ -747,11 +864,31 @@ impl Network {
         host: &HostNetwork,
         reopen: bool,
     ) -> io::Result<()> {
-        let marker = inventory_fence_path(&self.host_dev);
-        if reopen && marker.try_exists()? && host_device_exists(&self.host_dev)? {
-            host.ip(&["link", "set", "dev", &self.host_dev, "up"])?;
+        if !reopen || !host_device_exists(&self.host_dev)? {
+            return Ok(());
         }
-        clear_inventory_fence(marker)
+        let link =
+            output(
+                host.command("ip")
+                    .args(["-j", "-d", "link", "show", "dev", &self.host_dev]),
+            )?;
+        let link: Vec<serde_json::Value> =
+            serde_json::from_slice(&link).map_err(io::Error::other)?;
+        if link
+            .first()
+            .is_some_and(|link| link["ifalias"] == fenced_link_alias(&self.host_dev))
+        {
+            host.ip(&[
+                "link",
+                "set",
+                "dev",
+                &self.host_dev,
+                "alias",
+                &runtime_link_alias(&self.host_dev),
+                "up",
+            ])?;
+        }
+        Ok(())
     }
 
     pub(super) fn recover_internet_guard(
@@ -773,7 +910,15 @@ impl Network {
             host.clear_conntrack(self.namespace_ip)?;
         }
         configure_interface()?;
-        host.ip(&["link", "set", "dev", dev, "up"])
+        host.ip(&[
+            "link",
+            "set",
+            "dev",
+            dev,
+            "alias",
+            &runtime_link_alias(dev),
+            "up",
+        ])
     }
 
     // Namespace NAT and host NAT use independent conntrack tables. Each
@@ -796,28 +941,7 @@ impl Network {
     }
 
     fn internet_guard_policy(&self, connections: u32) -> String {
-        let dev = &self.host_dev;
-        tracking_policy(
-            &internet_guard_table(dev),
-            dev,
-            self.namespace_ip,
-            &self.internet_guard_forward(connections),
-        )
-    }
-
-    fn internet_guard_forward(&self, connections: u32) -> String {
-        let dev = &self.host_dev;
-        format!(
-            r#"    chain forward {{
-        type filter hook forward priority -20; policy accept;
-        iifname "{dev}" meta nfproto != ipv4 drop
-        iifname "{dev}" ip daddr {{ {BLOCKED_IPV4} }} drop
-        iifname "{dev}" meta l4proto {{ tcp, udp }} th dport 25 drop
-        iifname "{dev}" ct state new limit rate over 1024/second burst {INTERNET_BURST_PACKETS} packets drop
-        iifname "{dev}" ct state new ct count over {connections} drop
-    }}
-"#
-        )
+        internet_guard_rules(&self.host_dev, self.namespace_ip, connections)
     }
 
     fn namespace_internet_policy(&self) -> String {
@@ -828,7 +952,7 @@ impl Network {
     pub(super) fn install_previous_internet_policy(&self, host: &HostNetwork) -> io::Result<()> {
         use std::fmt::Write as _;
         let table = internet_guard_table(&self.host_dev);
-        let forward = self.internet_guard_forward(PREVIOUS_INTERNET_CONNECTIONS);
+        let forward = internet_guard_forward(&self.host_dev, PREVIOUS_INTERNET_CONNECTIONS);
         host.nft(&format!(
             "destroy table inet {table}\ntable inet {table} {{\n{forward}}}"
         ))?;
@@ -937,6 +1061,50 @@ fn namespace_ip(slot: u16) -> Ipv4Addr {
     Ipv4Addr::new(198, 18, high, low + 2)
 }
 
+fn shared_firewall_rules(slot_range: &str) -> String {
+    format!(
+        r#"
+table inet {HOST_TABLE} {{
+    set sandbox_devices {{
+        type ifname
+    }}
+    set sandbox_links {{
+        type ifname . ipv4_addr
+    }}
+    chain prerouting {{
+        type filter hook prerouting priority -300; policy accept;
+        ip daddr {slot_range} drop
+        iifname . ip saddr @sandbox_links accept
+        ip saddr {slot_range} drop
+    }}
+    chain output {{
+        type filter hook output priority -300; policy accept;
+        ip daddr {slot_range} ip protocol != icmp drop
+        ip saddr {slot_range} ip protocol != icmp drop
+    }}
+    chain input {{
+        type filter hook input priority -10; policy accept;
+        iifname @sandbox_devices drop
+    }}
+    chain forward {{
+        type filter hook forward priority -10; policy accept;
+        iifname @sandbox_devices oifname @sandbox_devices drop
+        iifname @sandbox_devices ip daddr {{ {BLOCKED_IPV4} }} drop
+        iifname @sandbox_devices tcp flags & (fin | syn | rst | ack) != syn ct state new drop
+        iifname . ip saddr @sandbox_links ct direction original ct state {{ established, new }} accept
+        iifname @sandbox_devices drop
+        oifname . ip daddr @sandbox_links ct direction reply ct state {{ established, related }} accept
+        oifname @sandbox_devices drop
+    }}
+    chain nat {{
+        type nat hook postrouting priority 100; policy accept;
+        iifname . ip saddr @sandbox_links masquerade
+    }}
+}}
+"#
+    )
+}
+
 fn default_tap() -> String {
     TAP.into()
 }
@@ -957,7 +1125,8 @@ fn open_runtime_link(link: &serde_json::Value) -> Option<&str> {
     {
         return None;
     }
-    if link["ifalias"] == runtime_link_alias(device) {
+    if link["ifalias"] == runtime_link_alias(device) || link["ifalias"] == fenced_link_alias(device)
+    {
         return Some(device);
     }
     // Links created by older versions carry the slot's reserved address
@@ -976,15 +1145,8 @@ fn runtime_link_alias(device: &str) -> String {
     format!("paperplanes:{device}")
 }
 
-fn inventory_fence_path(device: &str) -> PathBuf {
-    Path::new(HOST_LOCK_DIR).join(format!("inventory-fenced-{device}"))
-}
-
-fn clear_inventory_fence(marker: PathBuf) -> io::Result<()> {
-    match fs::remove_file(marker) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-        result => result,
-    }
+fn fenced_link_alias(device: &str) -> String {
+    format!("paperplanes:fenced:{device}")
 }
 
 fn fence_inventory_devices<'a>(
@@ -1034,7 +1196,6 @@ impl OrphanNetworks {
     pub fn remove(self, host: &HostNetwork) -> io::Result<()> {
         for device in &self.devices {
             host.remove_host_device(device)?;
-            clear_inventory_fence(inventory_fence_path(device))?;
             let address = namespace_ip(device_slot(device)?);
             let table = internet_guard_table(device);
             host.nft(&format!(
@@ -1158,6 +1319,29 @@ fn failed_link_down_removes_the_link_or_stops_the_sandbox() {
     assert!(stopped.get());
 }
 
+fn internet_guard_rules(device: &str, address: Ipv4Addr, connections: u32) -> String {
+    tracking_policy(
+        &internet_guard_table(device),
+        device,
+        address,
+        &internet_guard_forward(device, connections),
+    )
+}
+
+fn internet_guard_forward(dev: &str, connections: u32) -> String {
+    format!(
+        r#"    chain forward {{
+        type filter hook forward priority -20; policy accept;
+        iifname "{dev}" meta nfproto != ipv4 drop
+        iifname "{dev}" ip daddr {{ {BLOCKED_IPV4} }} drop
+        iifname "{dev}" meta l4proto {{ tcp, udp }} th dport 25 drop
+        iifname "{dev}" ct state new limit rate over 1024/second burst {INTERNET_BURST_PACKETS} packets drop
+        iifname "{dev}" ct state new ct count over {connections} drop
+    }}
+"#
+    )
+}
+
 fn internet_guard_table(device: &str) -> String {
     format!("paperplanes_{device}")
 }
@@ -1182,7 +1366,11 @@ fn rules_match(command: &mut Command, expected: &str) -> bool {
     output(command)
         .ok()
         .and_then(|rules| String::from_utf8(rules).ok())
-        .is_some_and(|rules| rules.split_whitespace().eq(expected.split_whitespace()))
+        .is_some_and(|rules| matching_rules(&rules, expected))
+}
+
+fn matching_rules(rules: &str, expected: &str) -> bool {
+    rules.split_whitespace().eq(expected.split_whitespace())
 }
 
 fn internet_egress_rules(connections: u32) -> String {

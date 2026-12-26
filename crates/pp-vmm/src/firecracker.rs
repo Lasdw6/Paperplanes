@@ -217,6 +217,60 @@ impl<'a> SnapshotFiles<'a> {
     }
 }
 
+/// Fence unverified host links before opening the node and its storage.
+pub fn fence_node_startup_networks(
+    sandbox_dir: &Path,
+    firecracker: &Path,
+    max_sandboxes: u32,
+) -> io::Result<()> {
+    let jails = sandbox_dir.join("jails");
+    let cgroups = host::cgroup_root();
+    network::fence_unverified_startup_links(max_sandboxes, || {
+        closed_startup_links(jails, cgroups, Some(firecracker.to_owned()))
+    })
+}
+
+// Older Off links lack a host internet guard by design. Identify them from
+// root-owned records in populated VM cgroups, without probing Firecracker.
+// If storage stalls, continue with unknown modes fenced.
+fn closed_startup_links(
+    instances: PathBuf,
+    cgroups: PathBuf,
+    firecracker: Option<PathBuf>,
+) -> std::collections::BTreeSet<String> {
+    let (send, receive) = std::sync::mpsc::sync_channel(1);
+    let worker = thread::Builder::new()
+        .name("startup-network-modes".into())
+        .spawn(move || {
+            let instances = if let Some(binary) = firecracker {
+                let binary = binary.canonicalize().unwrap_or(binary);
+                instances.join(binary.file_name().unwrap_or_default())
+            } else {
+                instances
+            };
+            let devices = vm_entries(&instances)
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|(id, jail)| {
+                    if !survivor_populated(&cgroups, id).unwrap_or(false) {
+                        return None;
+                    }
+                    let record = read_json::<MachineRecord>(&jail.join("vm.json")).ok()?;
+                    validate_machine_record(&jail, id, &record).ok()?;
+                    (record.config.egress.mode != pp_profile::EgressMode::Internet)
+                        .then(|| record.network.identity().host_dev)
+                })
+                .collect();
+            let _ = send.send(devices);
+        });
+    if worker.is_err() {
+        return std::collections::BTreeSet::new();
+    }
+    receive
+        .recv_timeout(Duration::from_secs(1))
+        .unwrap_or_default()
+}
+
 impl Firecracker {
     pub fn open(
         assets: &Path,

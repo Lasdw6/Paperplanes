@@ -700,9 +700,64 @@ fn systemd_restart_keeps_the_survivor_network() {
     };
     let first = read_id("instance");
     let second = read_id("next-instance");
-    let jails = fixture.join("jails");
+    let jails = fixture.join("sandbox/jails/firecracker");
     let phase = fs::read_to_string(fixture.join("phase")).unwrap();
     let phase = phase.trim();
+    let cgroups = fixture.join("cgroups");
+    let first_link = Network::new(first, 0).identity().host_dev;
+    let second_link = Network::new(second, 1).identity().host_dev;
+    let link_up = |device: &str| {
+        let output = Command::new("ip")
+            .args(["-j", "link", "show", "dev", device])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let links: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        links[0]["flags"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|flag| flag == "UP")
+    };
+    super::network::fence_unverified_startup_links(96, || {
+        super::closed_startup_links(jails.clone(), cgroups.clone(), None)
+    })
+    .unwrap();
+
+    if phase == "unreadable-firewall" {
+        assert!(!link_up(&first_link));
+        assert!(!link_up(&second_link));
+        fs::write(fixture.join("unreadable-fenced"), "fenced\n").unwrap();
+        return;
+    }
+    if phase == "lock-failure" {
+        assert!(!link_up(&first_link));
+        assert!(link_up(&second_link));
+        assert!(HostNetwork::lock(96).is_err());
+        fs::write(fixture.join("lock-fenced"), "fenced\n").unwrap();
+        return;
+    }
+    if phase == "hung-api" {
+        assert!(!link_up(&first_link));
+        assert!(link_up(&second_link));
+        let started = std::time::Instant::now();
+        let error = startup_inventory(&jails, &cgroups, None, false)
+            .err()
+            .unwrap();
+        assert!(error.to_string().contains("could not verify live VM"));
+        assert!(started.elapsed() < Duration::from_secs(4));
+        fs::write(fixture.join("hung-fenced"), "fenced\n").unwrap();
+        return;
+    }
+    if matches!(phase, "first" | "second") {
+        assert!(link_up(&first_link), "healthy Internet link was fenced");
+        if phase == "second" {
+            assert!(link_up(&second_link), "healthy Off link was fenced");
+        }
+    }
+
+    let error = fs::File::create("/run/paperplanes-host/write-test").unwrap_err();
+    assert_eq!(error.raw_os_error(), Some(libc::EROFS));
     let host = HostNetwork::lock(96).unwrap();
     let mount_ns = fs::read_link("/proc/self/ns/mnt").unwrap();
     let record_mount = || {
@@ -717,7 +772,10 @@ fn systemd_restart_keeps_the_survivor_network() {
         let root = instance.join("root");
         let network = Network::new(id, slot);
         let uid = UID_BASE + u32::from(slot);
-        let profile = pp_profile::built_in_profiles().unwrap().remove(0);
+        let mut profile = pp_profile::built_in_profiles().unwrap().remove(0);
+        if slot == 0 {
+            profile.egress.mode = pp_profile::EgressMode::Internet;
+        }
         network.create(&host, uid, &profile.egress).unwrap();
         fs::create_dir_all(&root).unwrap();
         let record = MachineRecord {
@@ -754,7 +812,6 @@ fn systemd_restart_keeps_the_survivor_network() {
             mount_ns.as_os_str().as_encoded_bytes(),
             fs::read(fixture.join("mount-ns")).unwrap(),
         );
-        let cgroups = fixture.join("cgroups");
         let (adopted, departed) = startup_inventory(&jails, &cgroups, None, false).unwrap();
         assert!(departed.is_empty());
         let expected = if phase == "first" {
@@ -783,6 +840,10 @@ fn systemd_restart_keeps_the_survivor_network() {
             assert!(String::from_utf8_lossy(&result.stderr).contains("Invalid argument"));
         }
         recover_networks(&host, &jails, &adopted, &departed, false, 8).unwrap();
+        if phase == "resume" {
+            assert!(link_up(&first_link));
+            assert!(link_up(&second_link));
+        }
         for (_, record, peer) in &adopted {
             let bound = fs::metadata(record.network.path()).unwrap();
             let live = peer.network_namespace().unwrap().metadata().unwrap();
@@ -797,7 +858,7 @@ fn systemd_restart_keeps_the_survivor_network() {
             prepare(first, 0, "ready");
         }
         "first" => prepare(second, 1, "second-ready"),
-        "second" => {
+        "second" | "resume" => {
             fs::write(fixture.join("passed"), "passed\n").unwrap();
             return;
         }
