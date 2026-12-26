@@ -170,7 +170,7 @@ resource "aws_lb" "public" {
   subnets                    = local.public_subnets
   drop_invalid_header_fields = true
   preserve_host_header       = true
-  idle_timeout               = 120
+  idle_timeout               = 360 # Commands can run for 300 s without sending data.
   tags                       = local.tags
 
   lifecycle {
