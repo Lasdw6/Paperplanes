@@ -10,6 +10,8 @@ import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
+from upgrade_compat import NODE_PROTOCOL_REATTACH
+
 spec = importlib.util.spec_from_file_location("host_ops", Path(__file__).with_name("host-ops.py"))
 ops = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(ops)
@@ -120,7 +122,7 @@ class CutoverTest(unittest.TestCase):
             (self.state / name).mkdir(parents=True)
         db_path = directory / "runtime.sqlite3"
         self.manifest = {"guest_protocol": "4", "kernel_sha256": "a" * 64, "state_schema": 9,
-                         "node_protocol": "v2-reattach-7", "firecracker_version": "1"}
+                         "node_protocol": NODE_PROTOCOL_REATTACH, "firecracker_version": "1"}
         self.systemctl = Mock()
         self.healthy = Mock()
         self.real_migration = ops.test_migration

@@ -14,6 +14,8 @@ use uuid::Uuid;
 
 pub const API_VERSION: &str = "v0";
 pub const NODE_PROTOCOL_VERSION: &str = "v2";
+/// Compatibility of the host network and sandbox state across node upgrades.
+pub const NODE_PROTOCOL_REATTACH: &str = "v2-reattach-8";
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, ToSchema)]
 pub struct CreateSandbox {

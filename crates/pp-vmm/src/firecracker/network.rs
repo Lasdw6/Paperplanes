@@ -4,7 +4,7 @@ mod pool;
 
 pub(super) use pool::NetworkPool;
 
-use internet::{InternetBudget, tracking_policy};
+use internet::{InternetBudget, InternetCapacity, tracking_policy};
 use link_ioctl::{fence_links_without_dump, link_is_up, lower_link};
 use pp_profile::{Egress, EgressMode};
 use serde::{Deserialize, Serialize};
@@ -94,7 +94,7 @@ pub(super) fn fence_unverified_startup_links(
         .get(HOST_TABLE)
         .and_then(|table| verified_shared_members(table))
     {
-        let cap = InternetBudget::new(max_sandboxes).connections().ok();
+        let cap = InternetBudget::new(max_sandboxes).usable_connections().ok();
         let candidates = devices
             .into_iter()
             .filter_map(|(device, index)| {
@@ -142,6 +142,13 @@ fn fence_startup_devices(devices: &BTreeSet<String>) -> io::Result<()> {
         fence_inventory_devices(devices.iter().map(String::as_str), lower_link)?;
     }
     Ok(())
+}
+
+pub(super) fn host_lock_held() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::WouldBlock,
+        "another node holds the host network lock",
+    )
 }
 
 fn startup_command(program: &str) -> Command {
@@ -259,6 +266,14 @@ impl HostNetwork {
     }
 
     pub(super) fn lock(max_sandboxes: u32) -> io::Result<Self> {
+        let directory = Self::startup_lock()?.ok_or_else(host_lock_held)?;
+        fs::create_dir_all("/run/netns")?;
+        Ok(Self::new(directory, max_sandboxes))
+    }
+
+    /// Hold the same exclusive lock across preflight. A distinct lock would
+    /// let a manual invocation race a running node's network helpers.
+    pub(super) fn startup_lock() -> io::Result<Option<File>> {
         DirBuilder::new()
             .mode(0o700)
             .recursive(true)
@@ -273,11 +288,23 @@ impl HostNetwork {
                 "{HOST_LOCK_DIR} must be accessible only to root"
             )));
         }
-        directory.try_lock().map_err(|error| {
-            io::Error::other(format!("could not lock {HOST_LOCK_DIR}: {error}"))
-        })?;
-        fs::create_dir_all("/run/netns")?;
-        Ok(Self::new(directory, max_sandboxes))
+        match directory.try_lock() {
+            Ok(()) => Ok(Some(directory)),
+            Err(fs::TryLockError::WouldBlock) => Ok(None),
+            Err(fs::TryLockError::Error(error)) => Err(error),
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn with_test_sandbox_limit(&self, max_sandboxes: u32) -> Self {
+        Self::new(self.lock.try_clone().unwrap(), max_sandboxes)
+    }
+
+    pub(super) fn check_egress_capacity(&self, egress: &Egress) -> io::Result<()> {
+        if egress.mode == EgressMode::Internet {
+            self.internet.check_available()?;
+        }
+        Ok(())
     }
 
     fn command(&self, program: &str) -> Command {
@@ -825,6 +852,17 @@ impl Network {
         Ok(())
     }
 
+    pub(super) fn apply_claimed_egress(
+        &self,
+        host: &HostNetwork,
+        egress: &Egress,
+    ) -> io::Result<()> {
+        if !link_is_up(&self.host_dev)? {
+            return Err(io::Error::other("warm sandbox host link is down"));
+        }
+        self.apply_egress(host, egress)
+    }
+
     pub fn apply_egress(&self, host: &HostNetwork, egress: &Egress) -> io::Result<()> {
         let connections = internet_connections(host, egress)?;
         let rules = egress_rules(egress, connections)?;
@@ -945,10 +983,25 @@ impl Network {
         self.ns(host, &["nft", "list", "table", "inet", "paperplanes"])
     }
 
+    pub(super) fn closed_policy_matches(&self, host: &HostNetwork, egress: &Egress) -> bool {
+        let Ok(Some(index)) = host_device_index(&self.host_dev) else {
+            return false;
+        };
+        let Ok(expected) = closed_policy(egress) else {
+            return false;
+        };
+        verify_off_rules(
+            host.command("ip").args(["netns", "exec", &self.namespace]),
+            u64::from(index),
+            &expected,
+        )
+    }
+
     pub(super) fn recover_closed_policy(
         &self,
         host: &HostNetwork,
         egress: &Egress,
+        idle_clone: bool,
         fence: impl FnOnce() -> io::Result<bool>,
     ) -> io::Result<()> {
         let Some(index) = host_device_index(&self.host_dev)? else {
@@ -981,17 +1034,25 @@ impl Network {
                 return Err(io::Error::other("could not verify restored Off firewall"));
             }
         }
-        let link =
-            output(
-                host.command("ip")
-                    .args(["-j", "-d", "link", "show", "dev", &self.host_dev]),
-            )?;
-        let link: Vec<serde_json::Value> =
-            serde_json::from_slice(&link).map_err(io::Error::other)?;
-        if link
-            .first()
-            .is_some_and(|link| link["ifalias"] == fenced_link_alias(&self.host_dev))
-        {
+        let reopen = if idle_clone {
+            // An idle clone is host-owned and will be handed to a customer.
+            // Restore verified links even if ioctl fencing left no marker.
+            !link_is_up(&self.host_dev)?
+        } else {
+            let link = output(host.command("ip").args([
+                "-j",
+                "-d",
+                "link",
+                "show",
+                "dev",
+                &self.host_dev,
+            ]))?;
+            let link: Vec<serde_json::Value> =
+                serde_json::from_slice(&link).map_err(io::Error::other)?;
+            link.first()
+                .is_some_and(|link| link["ifalias"] == fenced_link_alias(&self.host_dev))
+        };
+        if reopen {
             host.ip(&[
                 "link",
                 "set",
@@ -1415,6 +1476,10 @@ pub(super) fn check_internet_image(egress: &Egress, protocol: u32) -> io::Result
         ));
     }
     Ok(())
+}
+
+pub(super) fn internet_admission_error(error: &io::Error) -> Option<crate::VmmError> {
+    InternetCapacity::admission_error(error)
 }
 
 fn internet_connections(host: &HostNetwork, egress: &Egress) -> io::Result<u32> {

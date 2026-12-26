@@ -85,7 +85,7 @@ set -eu
 fixture=$PP_NETNS_RESTART_FIXTURE
 phase=$(cat "$fixture/phase")
 case "$phase" in
-    no-socket)
+    no-socket|busy-lock|bad-lock)
         exec "$fixture/node" node --sandbox-dir "$fixture/sandbox" --firecracker "$fixture/firecracker"
         ;;
     no-kvm|bad-version|bad-storage)
@@ -228,14 +228,28 @@ if [[ -n "$node_binary" ]]; then
     done
 fi
 
-(
-    flock -x 9
-    net ip link set dev "$first_link" up
-    echo lock-failure >"$fixture/phase"
+if [[ -n "$node_binary" ]]; then
+    (
+        flock -x 9
+        net ip link set dev "$first_link" up
+        : >"$fixture/node.log"
+        echo busy-lock >"$fixture/phase"
+        systemctl restart "$unit"
+        wait_for_file "$fixture/node.log"
+        grep -q 'another node holds the host network lock' "$fixture/node.log"
+        net ip -j link show dev "$first_link" | python3 -c 'import json,sys; assert "UP" in json.load(sys.stdin)[0]["flags"]'
+    ) 9<"$fixture/host-lock"
+
+    # Broken lock permissions must not suppress fencing as contention does.
+    chmod 0755 "$fixture/host-lock"
+    : >"$fixture/node.log"
+    echo bad-lock >"$fixture/phase"
     systemctl restart "$unit"
-    wait_for_file "$fixture/lock-fenced"
-) 9<"$fixture/host-lock"
-assert_fenced
+    wait_for_file "$fixture/node.log"
+    grep -q 'must be accessible only to root' "$fixture/node.log"
+    chmod 0700 "$fixture/host-lock"
+    assert_fenced
+fi
 
 net ip link set dev "$first_link" up
 printf 1 >"$fixture/api-mode"

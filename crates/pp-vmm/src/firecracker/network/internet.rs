@@ -12,6 +12,35 @@ const NAT_PORTS: u32 = NAT_PORT_END - NAT_PORT_START + 1;
 const MIN_CONNECTIONS: u32 = 512;
 const MAX_CONNECTIONS: u32 = 4096;
 
+#[derive(Debug, thiserror::Error)]
+pub(super) enum InternetCapacity {
+    #[error(
+        "internet egress needs at least {MIN_CONNECTIONS} connections per sandbox; the host budget provides {share} for {max_sandboxes} sandboxes"
+    )]
+    Share { share: u32, max_sandboxes: u32 },
+    #[error("all {limit} host internet sandbox slots are reserved")]
+    Slots { limit: u32 },
+}
+
+impl InternetCapacity {
+    fn into_io(self) -> io::Error {
+        io::Error::other(self)
+    }
+
+    pub(super) fn admission_error(error: &io::Error) -> Option<crate::VmmError> {
+        let capacity = error.get_ref()?.downcast_ref::<Self>()?;
+        let (limit, current) = match capacity {
+            Self::Share { .. } => (0, 0),
+            Self::Slots { limit } => (*limit, *limit),
+        };
+        Some(crate::VmmError::HostCapacity {
+            resource: "internet_sandboxes",
+            limit,
+            current,
+        })
+    }
+}
+
 pub(super) struct InternetBudget {
     max_sandboxes: u32,
     connections: OnceLock<u32>,
@@ -41,23 +70,45 @@ impl InternetBudget {
             .get_or_init(|| connection_cap(capacity, self.max_sandboxes)))
     }
 
-    pub(super) fn reserve(&self, device: &str) -> io::Result<()> {
-        let connections = self.connections()?;
-        if connections < MIN_CONNECTIONS {
-            return Err(io::Error::other(format!(
-                "internet egress needs at least {MIN_CONNECTIONS} connections per sandbox; \
-                 the host budget provides {connections} for {} sandboxes",
-                self.max_sandboxes
-            )));
+    pub(super) fn usable_connections(&self) -> io::Result<u32> {
+        let share = self.connections()?;
+        if share < MIN_CONNECTIONS {
+            return Err(InternetCapacity::Share {
+                share,
+                max_sandboxes: self.max_sandboxes,
+            }
+            .into_io());
         }
+        Ok(share)
+    }
+
+    pub(super) fn check_available(&self) -> io::Result<()> {
+        self.usable_connections()?;
+        let active = self
+            .active_devices
+            .lock()
+            .map_err(|_| io::Error::other("internet sandbox quota lock poisoned"))?;
+        self.check_slots(active.len())
+    }
+
+    fn check_slots(&self, count: usize) -> io::Result<()> {
+        if count >= self.max_sandboxes as usize {
+            return Err(InternetCapacity::Slots {
+                limit: self.max_sandboxes,
+            }
+            .into_io());
+        }
+        Ok(())
+    }
+
+    pub(super) fn reserve(&self, device: &str) -> io::Result<()> {
+        self.usable_connections()?;
         let mut active = self
             .active_devices
             .lock()
             .map_err(|_| io::Error::other("internet sandbox quota lock poisoned"))?;
         if !active.contains(device) {
-            if active.len() >= self.max_sandboxes as usize {
-                return Err(io::Error::other("host internet sandbox limit reached"));
-            }
+            self.check_slots(active.len())?;
             active.insert(device.to_owned());
         }
         Ok(())

@@ -313,10 +313,15 @@ The node enforces that number of concurrent Internet-enabled links.
 
 The 4,096-connection ceiling limits how much state one sandbox can occupy on
 a low-density host. Internet egress requires a share of at least 512
-connections so that a 500-connection burst can fit. If the share is smaller,
-lower the configured sandbox count. If the host's conntrack capacity is the
-limiting value, increasing it with a persistent host sysctl can help. Restart
-the node to read the new capacity. The node leaves host sysctls unchanged.
+connections so that a 500-connection burst can fit. With at least 64,512 host
+conntrack entries, the reserved budget supports at most 100 configured slots
+for Internet egress. A 96-slot host gets 537 connections per sandbox, while
+a 128-slot host gets 403 and cannot offer Internet egress. A smaller
+`nf_conntrack_max` lowers the maximum further. Below the 512-connection floor,
+the node keeps existing Internet links fenced and rejects new Internet
+sandboxes as host capacity errors. Off-mode sandboxes and the API continue
+operating. Restart after changing the configured sandbox count or host
+conntrack limit so the node can read the new budget.
 
 UDP flows to destination port 53 expire after five idle seconds in both NAT
 layers. Other UDP and TCP keep the host kernel's timeouts. New traffic is

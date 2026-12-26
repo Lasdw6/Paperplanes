@@ -582,6 +582,54 @@ while True:
     assert!(link_up(&first_device));
     assert!(link_up(&second_device));
 
+    // Lowering the reserved share below 512 fences Internet without
+    // taking an otherwise usable node or an Off sandbox out of service.
+    let limited = host.with_test_sandbox_limit(128);
+    recover_networks(&limited, instances.path(), &survivors, &departed, false, 8).unwrap();
+    assert!(!link_up(&first_device));
+    assert!(link_up(&second_device));
+    let error = limited
+        .check_egress_capacity(&record.config.egress)
+        .unwrap_err();
+    assert!(error.to_string().contains("needs at least 512"));
+    assert!(matches!(
+        super::driver_error(error),
+        crate::VmmError::HostCapacity {
+            resource: "internet_sandboxes",
+            limit: 0,
+            current: 0,
+        }
+    ));
+    limited.check_egress_capacity(&off.config.egress).unwrap();
+    let off_create = Network::new(Uuid::new_v4(), 2);
+    off_create
+        .create(&limited, uid + 2, &off.config.egress)
+        .unwrap();
+    off_create.remove(&limited).unwrap();
+    recover_networks(&host, instances.path(), &survivors, &departed, false, 8).unwrap();
+
+    // A claimed but uninitialized Off clone has a saved allowlist. Restore
+    // the empty policy rather than making those destinations reachable.
+    let mut pending_off = off.clone();
+    pending_off.warm_profile = Some("agent".into());
+    pending_off.clone_initialized = Some(false);
+    super::write_json(&second_path, &pending_off).unwrap();
+    let (pending, departed_pending) =
+        startup_inventory(instances.path(), cgroups.path(), None, false).unwrap();
+    recover_networks(
+        &host,
+        instances.path(),
+        &pending,
+        &departed_pending,
+        false,
+        8,
+    )
+    .unwrap();
+    assert!(link_up(&second_device));
+    assert!(second_network.closed_policy_matches(&host, &super::CLOSED_WARM_EGRESS));
+    assert!(!second_network.closed_policy_matches(&host, &pending_off.config.egress));
+    super::write_json(&second_path, &off).unwrap();
+
     // Off repair also works when the base filter table is missing entirely.
     let second_namespace = second_network.identity().namespace;
     ip(&[
@@ -705,6 +753,32 @@ while True:
     assert!(!link_up(&second_device));
     assert!(link_up(&first_device));
 
+    // The idle Internet clone has a closed namespace and deliberately no
+    // host Internet guard. The startup fence may have brought its link down.
+    let mut idle = interrupted.clone();
+    idle.owner = Some(MachineOwner::Internal);
+    nft(&[
+        "delete",
+        "table",
+        "inet",
+        &format!("paperplanes_{second_device}"),
+    ]);
+    assert!(
+        second_network
+            .apply_claimed_egress(&host, &idle.config.egress)
+            .unwrap_err()
+            .to_string()
+            .contains("host link is down")
+    );
+    recover_networks(&host, instances.path(), &attached(&idle), &[], false, 8).unwrap();
+    assert!(link_up(&second_device));
+    assert!(second_network.closed_policy_matches(&host, &super::CLOSED_WARM_EGRESS));
+    assert!(!second_network.internet_guard_matches(&host));
+    second_network
+        .apply_claimed_egress(&host, &idle.config.egress)
+        .unwrap();
+    assert!(second_network.internet_guard_matches(&host));
+
     // A temporary template from an earlier runtime could have an open link.
     // It must give up that Internet capacity before owned guests are repaired.
     let mut template = interrupted;
@@ -745,6 +819,176 @@ while True:
     assert!(!prepared);
     assert_ne!(cold, slot);
     network.remove(&host).unwrap();
+}
+
+#[test]
+#[ignore = "requires root in an isolated mount and network namespace; measures 100 and 200 live Off links"]
+fn dense_startup_off_policy_verification() {
+    use std::{
+        collections::BTreeMap,
+        ffi::CString,
+        io::{BufRead, BufReader, Write},
+        process::{Command, Stdio},
+        time::Instant,
+    };
+
+    assert_eq!(std::env::var("PP_NETWORK_POOL_TEST").as_deref(), Ok("1"));
+    let host = HostNetwork::lock(200).unwrap();
+    host.install().unwrap();
+    let instances = tempfile::tempdir().unwrap();
+    let cgroups = tempfile::tempdir().unwrap();
+    let profile = pp_profile::built_in_profiles().unwrap().remove(0);
+    let image = crate::FakeVmm::default()
+        .prepare_image(&profile.guest)
+        .unwrap();
+    // Fork one small controller per batch. Each child holds a distinct real
+    // namespace with the same process identity used during early verification.
+    let peer_code = r#"
+import ctypes, json, os, signal, sys
+libc = ctypes.CDLL(None)
+children = []
+try:
+    for path, uid in json.loads(sys.stdin.readline()):
+        read_fd, write_fd = os.pipe()
+        parent = os.getpid()
+        pid = os.fork()
+        if pid == 0:
+            os.close(read_fd)
+            fd = os.open(path, os.O_RDONLY)
+            assert libc.setns(fd, 0) == 0
+            os.close(fd)
+            os.setuid(uid)
+            assert libc.prctl(1, signal.SIGKILL, 0, 0, 0) == 0
+            assert os.getppid() == parent
+            assert libc.prctl(15, b"firecracker", 0, 0, 0) == 0
+            os.write(write_fd, b"1")
+            os.close(write_fd)
+            signal.pause()
+            os._exit(0)
+        children.append(pid)
+        os.close(write_fd)
+        assert os.read(read_fd, 1) == b"1"
+        os.close(read_fd)
+    print(json.dumps(children), flush=True)
+    sys.stdin.read()
+finally:
+    for pid in children:
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+    for pid in children:
+        os.waitpid(pid, 0)
+"#;
+    let mut candidates = BTreeMap::new();
+    let mut controllers = Vec::new();
+    for count in [100u16, 200] {
+        let mut batch = Vec::new();
+        for slot in count - 100..count {
+            let id = Uuid::new_v4();
+            let directory = instances.path().join(id.to_string());
+            let root = directory.join("root");
+            fs::create_dir_all(&root).unwrap();
+            let network = Network::new(id, slot);
+            let uid = UID_BASE + u32::from(slot);
+            network
+                .create(&host, uid, &super::CLOSED_WARM_EGRESS)
+                .unwrap();
+            let name = network.identity().host_dev;
+            let raw_name = CString::new(name.as_str()).unwrap();
+            let index = unsafe { libc::if_nametoindex(raw_name.as_ptr()) };
+            assert_ne!(index, 0);
+            candidates.insert(name, (u64::from(index), false));
+            batch.push((id, network.path(), uid));
+            super::write_json(
+                &directory.join("vm.json"),
+                &MachineRecord {
+                    id,
+                    slot,
+                    uid,
+                    root,
+                    network,
+                    config: MachineConfig {
+                        image: image.clone(),
+                        resources: profile.resources.clone(),
+                        max_per_node: None,
+                        placement: None,
+                        egress: super::CLOSED_WARM_EGRESS.clone(),
+                        readiness: Vec::new(),
+                    },
+                    swap_mib: 0,
+                    numa_node: None,
+                    disk_rate_limit: None,
+                    reserved_disk_mib: 0,
+                    owner: Some(MachineOwner::Sandbox(id)),
+                    clone_initialized: None,
+                    warm_profile: None,
+                },
+            )
+            .unwrap();
+        }
+        let mut actor = Command::new("python3")
+            .args(["-u", "-c", peer_code])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let control = actor.stdin.as_mut().unwrap();
+        let commands: Vec<_> = batch.iter().map(|(_, path, uid)| (path, uid)).collect();
+        writeln!(control, "{}", serde_json::to_string(&commands).unwrap()).unwrap();
+        let mut ready = String::new();
+        BufReader::new(actor.stdout.take().unwrap())
+            .read_line(&mut ready)
+            .unwrap();
+        let pids: Vec<u32> = serde_json::from_str(&ready).unwrap();
+        assert_eq!(pids.len(), batch.len());
+        for ((id, _, _), pid) in batch.into_iter().zip(pids) {
+            let group = cgroups.path().join(id.to_string());
+            fs::create_dir(&group).unwrap();
+            fs::write(group.join("cgroup.events"), "populated 1\nfrozen 0\n").unwrap();
+            fs::write(group.join("cgroup.procs"), pid.to_string()).unwrap();
+        }
+        controllers.push(actor);
+
+        let started = Instant::now();
+        let serial = super::verify_startup_sandboxes_with_workers(
+            instances.path().to_owned(),
+            cgroups.path().to_owned(),
+            None,
+            candidates.clone(),
+            1,
+        );
+        println!(
+            "{count} Off links, one worker (proofs only): {}/{} in {:.1} ms",
+            serial.len(),
+            count,
+            started.elapsed().as_secs_f64() * 1000.0
+        );
+        for trial in 1..=3 {
+            let started = Instant::now();
+            let mut verified = 0;
+            super::network::fence_unverified_startup_links(200, |candidates| {
+                let proofs = super::verify_startup_sandboxes(
+                    instances.path().to_owned(),
+                    cgroups.path().to_owned(),
+                    None,
+                    candidates,
+                );
+                verified = proofs.len();
+                proofs
+            })
+            .unwrap();
+            println!(
+                "{count} Off links, full startup check, trial {trial}: {verified}/{count} in {:.1} ms",
+                started.elapsed().as_secs_f64() * 1000.0
+            );
+            assert_eq!(verified, usize::from(count));
+        }
+    }
+    for mut actor in controllers {
+        drop(actor.stdin.take());
+        assert!(actor.wait().unwrap().success());
+    }
 }
 
 #[test]
@@ -803,13 +1047,6 @@ fn systemd_restart_keeps_the_survivor_network() {
         assert!(!link_up(&first_link));
         assert!(!link_up(&second_link));
         fs::write(fixture.join("unreadable-fenced"), "fenced\n").unwrap();
-        return;
-    }
-    if phase == "lock-failure" {
-        assert!(!link_up(&first_link));
-        assert!(link_up(&second_link));
-        assert!(HostNetwork::lock(96).is_err());
-        fs::write(fixture.join("lock-fenced"), "fenced\n").unwrap();
         return;
     }
     if phase == "hung-api" {
