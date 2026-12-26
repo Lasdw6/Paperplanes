@@ -491,6 +491,8 @@ def main():
             (profile_dir / "agent.json").write_text(json.dumps(agent) + "\n")
         agent["id"] = "agent-allow-test"
         agent["admission"]["max_per_node"] = 1
+        if agent["start"]["mode"] == "warm":
+            agent["start"]["pool_size"] = min(agent["start"].get("pool_size", 1), 1)
         agent["egress"]["allowlist"] = [{"host": "1.1.1.1/32", "port": 443}]
         (profile_dir / "agent-allow-test.json").write_text(json.dumps(agent) + "\n")
         agent["id"] = "agent-oversized-test"
