@@ -73,7 +73,8 @@ impl Ruleset {
                 "--",
                 "sh",
                 "-ec",
-                "nft -f -; exec nft --json --stateless --numeric-priority \"$@\"",
+                // nft's "-f -" opens /dev/stdin, which a minimal /dev may lack.
+                "nft -f /proc/self/fd/0; exec nft --json --stateless --numeric-priority \"$@\"",
                 "sh",
             ])
             .args(args);
