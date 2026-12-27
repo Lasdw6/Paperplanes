@@ -603,7 +603,7 @@ upgrade, confirm that the original sandbox IDs still respond.
 
 To update an existing Pilot on the same host, use the [Pilot binary install
 steps](https://github.com/Lasdw6/paperplanes-pilot/blob/main/docs/install.md#1-verify-and-install-the-pilot-binary)
-with `version=v0.1.0-alpha.10`. Preserve the enrollment and journal. For hosted
+with `version=v0.1.0-alpha.11`. Preserve the enrollment and journal. For hosted
 installations, follow the [authority key and state upgrade instructions](https://github.com/Lasdw6/paperplanes-pilot/blob/main/docs/hosted-enrollment.md)
 before restarting Pilot. Check `sudo -u pilot pilot check-config`, restart
 `pilot.service`, and verify `sudo pilot status`.
@@ -845,7 +845,7 @@ paperplanes-node -u paperplanes-server</code>.
 
 Pair runtime `v0.1.0-alpha.23` with Pilot `v0.1.0-alpha.11`. Follow the
 [Pilot install guide](https://github.com/Lasdw6/paperplanes-pilot/blob/main/docs/install.md)
-on this host. Set `version=v0.1.0-alpha.10`, download the enrollment bundle
+on this host. Set `version=v0.1.0-alpha.11`, download the enrollment bundle
 from **Settings → Self-hosted fleet**, and supply the separate
 `operate` and `admin` bearer values at the setup prompts. Keep the runtime on
 loopback. Pilot defaults to read-only access. To create sandboxes from Fleet,
