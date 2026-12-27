@@ -6,6 +6,7 @@ import {
 import { homedir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
 import { accountLocator } from './create.js';
+import { validGeneration } from './runtime.js';
 
 export interface Pins {
   [origin: string]: { ca?: string };
@@ -26,6 +27,7 @@ export interface SavedBinding {
   id: string;
   origin: string;
   grantId: string;
+  generation?: number;
   pem: string;
 }
 
@@ -280,7 +282,8 @@ export class State extends Disk {
   binding(id: string): SavedBinding {
     const raw = this.read('binding-' + id + '.json');
     if (!object(raw) || raw.schemaVersion !== 1 || raw.id !== id ||
-        ['baseUrl', 'origin', 'grantId', 'pem'].some(field => typeof raw[field] !== 'string')) {
+        ['baseUrl', 'origin', 'grantId', 'pem'].some(field => typeof raw[field] !== 'string') ||
+        ('generation' in raw && !validGeneration(raw.generation))) {
       throw new CliError('No usable local runtime binding for ' + id + '. Use the original binding from the process that created it.');
     }
     return raw as unknown as SavedBinding;

@@ -9,13 +9,13 @@ export const CONTROL_ERROR_CODES = [
 export const DATA_ERROR_CODES = [
   'invalid_request', 'invalid_token', 'invalid_dpop_proof', 'use_dpop_nonce',
   'insufficient_scope', 'grant_revoked', 'not_found', 'lease_expired', 'result_unavailable',
-  'guest_busy', 'guest_queue_full', 'guest_queue_timeout',
+  'guest_busy', 'guest_queue_full', 'guest_queue_timeout', 'sandbox_moved',
 ] as const;
 
 export type ControlErrorCode = typeof CONTROL_ERROR_CODES[number];
 export type DataErrorCode = typeof DATA_ERROR_CODES[number];
 export type ErrorCode = ControlErrorCode | DataErrorCode | 'unexpected_response' | 'transport_error'
-  | 'create_replay_expired' | 'create_account_mismatch';
+  | 'create_replay_expired' | 'create_account_mismatch' | 'outcome_unknown';
 export type Redactions = readonly (string | undefined)[];
 export type Plane = 'control' | 'data';
 
@@ -49,6 +49,7 @@ const messages: Record<ControlErrorCode | DataErrorCode | 'unexpected_response',
   guest_busy: 'The sandbox guest operation limit reached',
   guest_queue_full: 'The guest operation queue is full',
   guest_queue_timeout: 'The guest operation worker wait expired',
+  sandbox_moved: 'The sandbox has moved to another placement',
   unexpected_response: 'Paperplanes returned an unexpected error response',
 };
 
@@ -66,6 +67,8 @@ export interface ErrorDetail {
 }
 
 export class PaperplanesError extends Error {
+  reconnectError?: PaperplanesError;
+
   constructor(
     readonly code: ErrorCode,
     message: string,
@@ -85,6 +88,27 @@ export class PaperplanesError extends Error {
     this.name = 'PaperplanesError';
   }
 }
+
+export class OutcomeUnknownError extends PaperplanesError {
+  constructor(
+    readonly operation: 'exec' | 'uploadFile',
+    failure: PaperplanesError,
+    reconnectError?: PaperplanesError,
+  ) {
+    const reconnect = reconnectError ? ` The reconnect attempt failed. ${reconnectError.message}` : '';
+    super(failure.code === 'transport_error' ? failure.code : 'outcome_unknown', `The outcome of ${operation} is unknown. Check the sandbox before trying again.${reconnect}`, {
+      ...failure.options, runtimeOrigin: reconnectError?.options.runtimeOrigin ?? failure.options.runtimeOrigin,
+    });
+    this.name = 'OutcomeUnknownError';
+    this.reconnectError = reconnectError;
+  }
+}
+
+/** @internal A control reply named a placement the client cannot accept. */
+export class RefusedMoveError extends PaperplanesError {}
+
+/** @internal The transport established that no HTTP request bytes were sent. */
+export class RequestNotSentError extends PaperplanesError {}
 
 function record(value: unknown): Record<string, unknown> {
   return typeof value === 'object' && value !== null ? value as Record<string, unknown> : {};
@@ -128,6 +152,6 @@ export function diagnostic(reason: unknown): TransportDiagnostic {
   if (['DEPTH_ZERO_SELF_SIGNED_CERT', 'SELF_SIGNED_CERT_IN_CHAIN', 'UNABLE_TO_VERIFY_LEAF_SIGNATURE',
     'UNABLE_TO_GET_ISSUER_CERT_LOCALLY', 'ERR_TLS_CERT_ALTNAME_INVALID', 'CERT_HAS_EXPIRED'].includes(code)) return 'tls';
   if (['ECONNREFUSED', 'ECONNRESET', 'ENOTFOUND', 'EAI_AGAIN', 'UND_ERR_SOCKET',
-    'ConnectionRefused', 'ConnectionClosed', 'FailedToOpenSocket'].includes(code)) return 'connection';
+    'EHOSTUNREACH', 'ENETUNREACH', 'EPIPE', 'ConnectionRefused', 'ConnectionClosed', 'FailedToOpenSocket'].includes(code)) return 'connection';
   return 'unknown';
 }

@@ -208,11 +208,43 @@ operation ID, save that snapshot. Restore the binding with
 `await DpopKey.fromPkcs8(pem)`, construct a new `CreateHandle` with the saved
 fields and key, and resume it from the new process.
 
+### Reconnecting after a sandbox moves
+
+Runtime handles from create and `exchangeAccess()` keep their DPoP key and
+requested operations. A connection failure, HTTP 404 or 410, or `sandbox_moved`
+prompts a lookup through the existing access-token endpoint. Concurrent calls
+on the same handle share the lookup. Each operation makes at most one placement
+refresh and accepts a changed origin or grant only at a higher generation.
+Configure each customer-verified destination as an exact HTTPS origin in
+`runtimeOrigins`. A rejected destination is reported in
+`PaperplanesError.options.runtimeOrigin`.
+
+A file read can resume on the new placement. A command or file write can
+resume if it had yet to be sent or if the runtime explicitly rejected it with
+`410 sandbox_moved` before dispatch. If the request may have run and its result
+was lost, the SDK throws `OutcomeUnknownError`. Its code is
+`transport_error` for transport failures and `outcome_unknown` otherwise. Check
+the sandbox before retrying the operation. A file or sandbox that is
+still missing continues to return `not_found`.
+A file read that returns 404 or `410 lease_expired` waits up to two seconds
+for a placement lookup. After a lookup fails or confirms the same placement,
+those file reads skip lookups for 30 seconds. Commands, renewals, connection
+failures and explicit move responses bypass that quiet period. Other
+reconnect attempts wait up to ten seconds from the failure. If the lookup
+itself fails, the original runtime error carries the lookup error in `reconnectError`. A rejected placement is reported
+separately. If a write may have reached the old runtime, the SDK preserves the
+unknown outcome and attaches the rejected placement error.
+
+
+### Local credential renewal
+
 The SDK renews direct credentials with the customer runtime as needed. To
 reconnect during a control API outage, save the runtime's `getBinding()` fields
-alongside the original persisted key. After restarting, load the key and use
+alongside the original persisted key. Save the placement generation when
+present. After restarting, load the key and use
 `client.openRuntime()` with the restored binding. The customer runtime enforces
-the existing lease and local revocations throughout. `client.exchangeAccess()`
+the existing lease and local revocations throughout. Handles opened with
+`openRuntime()` only use the saved runtime binding. `client.exchangeAccess()`
 is available when the hosted API is reachable and your key has
 `sandboxes:connect` and the requested data scopes.
 

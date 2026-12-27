@@ -249,7 +249,7 @@ async function connected(sandboxId: string): Promise<ConnectedSandbox> {
   await requirePin(saved.origin);
   const control = openClient(auth);
   const binding: RuntimeBinding = {
-    id: saved.id, grantId: saved.grantId, origin: saved.origin, key: await DpopKey.fromPkcs8(saved.pem),
+    id: saved.id, grantId: saved.grantId, generation: saved.generation, origin: saved.origin, key: await DpopKey.fromPkcs8(saved.pem),
   };
   return new ConnectedSandbox(saved.id, control.openRuntime(binding), control);
 }
@@ -358,10 +358,10 @@ async function create(
 
   const runtime = created.runtime!;
   if (save) {
-    const { id, origin, grantId } = runtime.getBinding();
+    const { id, origin, grantId, generation } = runtime.getBinding();
     try {
       new State(auth.endpoint, auth.key).saveBinding({
-        schemaVersion: 1, id, origin, grantId, baseUrl: handle.baseUrl, pem: await key.exportPkcs8(),
+        schemaVersion: 1, id, origin, grantId, generation, baseUrl: handle.baseUrl, pem: await key.exportPkcs8(),
       });
     } catch {
       throw new BindingSaveError(id);

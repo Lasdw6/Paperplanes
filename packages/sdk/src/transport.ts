@@ -1,7 +1,7 @@
 import './node-version.js';
-import { Pool, fetch, type Dispatcher, type RequestInit, type Response } from 'undici';
+import { DecoratorHandler, Pool, fetch, type Dispatcher, type RequestInit, type Response } from 'undici';
 import type { ConnectionOptions } from 'node:tls';
-import { decodeError, diagnostic, PaperplanesError, type Plane, type Redactions } from './errors.js';
+import { decodeError, diagnostic, PaperplanesError, RequestNotSentError, type Plane, type Redactions } from './errors.js';
 
 export type CertificateAuthority = ConnectionOptions['ca'];
 
@@ -67,9 +67,12 @@ export class Transport {
     if (url.origin !== this.origin || url.username || url.password) {
       throw new TypeError('Request URL is outside the configured origin');
     }
+    let started = false;
+    const track = this.#pool && this.plane === 'data' && (init.method === 'POST' || init.method === 'PUT')
+      ? () => { started = true; } : undefined;
     try {
       // Manual mode lets callers distinguish redirects from ambiguous transport failures.
-      const response = await (this.#pool ? this.#fetch(this.#pool, url, init) : this.#bunFetch(url, init));
+      const response = await (this.#pool ? this.#fetch(this.#pool, url, init, track) : this.#bunFetch(url, init));
       if (response.status >= 300 && response.status < 400) {
         await response.body?.cancel();
         throw this.invalid('Unexpected redirect', response.status);
@@ -78,18 +81,34 @@ export class Transport {
     } catch (cause) {
       if (!init.signal?.aborted && cause instanceof PaperplanesError) throw cause;
       const transport = init.signal?.aborted ? diagnostic(init.signal.reason) : diagnostic(cause);
-      throw new PaperplanesError('transport_error', 'Paperplanes request failed', { plane: this.plane, transport });
+      // Bun has no dispatch callback. Treat only concrete socket refusal or certificate failure as pre-send.
+      const bunConnectFailure = !this.#pool && (transport === 'tls' ||
+        (typeof cause === 'object' && cause !== null && 'code' in cause && cause.code === 'ConnectionRefused'));
+      const Failure = (track && !started) || bunConnectFailure ? RequestNotSentError : PaperplanesError;
+      throw new Failure('transport_error', 'Paperplanes request failed', { plane: this.plane, transport });
     }
   }
 
-  #fetch(pool: Pool, url: URL, init: RequestInit): Promise<Response> {
+  #fetch(pool: Pool, url: URL, init: RequestInit, started?: () => void): Promise<Response> {
     const body = replayableBody(init.body);
-    // Send replayable bodies through Undici's stream-aware retry path.
-    // Undici 8.14.1 bounds retries for queued requests when GOAWAY repeats.
-    const dispatcher = body === undefined ? pool : pool.compose(
+    // Undici calls onRequestStart before writing HTTP bytes. Keep the observation across its retries.
+    const dispatcher = body === undefined && !started ? pool : pool.compose(dispatch => (request, handler) => {
+      if (started) {
+        const tracked: Dispatcher.DispatchHandler = new DecoratorHandler(handler);
+        const start = tracked.onRequestStart?.bind(tracked);
+        if (start) {
+          tracked.onRequestStart = (controller, context) => {
+            started();
+            start(controller, context);
+          };
+          handler = tracked;
+        } else {
+          started();
+        }
+      }
       // The dispatcher accepts Blob at runtime. Its options type omits Blob.
-      dispatch => (request, handler) => dispatch({ ...request, body } as Dispatcher.DispatchOptions, handler),
-    );
+      return dispatch(body === undefined ? request : { ...request, body } as Dispatcher.DispatchOptions, handler);
+    });
     return fetch(url, { ...init, dispatcher, redirect: 'manual' });
   }
 
