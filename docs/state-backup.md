@@ -270,23 +270,34 @@ a chance to register. Use <code>--lock-seconds</code> to change the
 60-second batch window or <code>--max-run-seconds</code> to change the
 30-minute total apply window.
 
-A preview lists up to 4,096 eligible object versions, oldest first within
-the manifest and chunk phases. Run a fresh preview for the next batch.
-Cleanup commits verified chunk explanations before deleting manifests.
-Those explanations bind the bucket's exact chunk versions and carry forward
-to later previews after an interruption. Current manifest references still
-protect their chunks. A killed cleaner may leave an exclusive registration
-that needs the fenced recovery procedure before the next run.
+A preview lists up to 65,536 eligible object versions. Each manifest is
+included with the chunks that lose their final reference in that run.
+Cleanup saves the verified explanations for that run before deleting
+manifests and deletes chunks only after the relevant manifest deletes
+are acknowledged. If the explanation list or the object cap would be
+exceeded, the preview takes fewer manifest groups. Old unreferenced
+chunks have a separate cap of 8,192 per run to bound delete requests
+without preventing an interrupted first upload from being cleaned up.
+The 24-hour orphan grace period still applies.
+
+Both preview and apply report <code>more_remaining</code>. After a
+successful apply with <code>more_remaining: true</code>, generate and
+apply a fresh preview. The apply result can also report remaining work
+when its time limit expires. Resolve any reported safety stop before
+continuing.
 
 Apply keeps the latest snapshot of each live sandbox generation outside
 the deletion set. Apply stops before its first delete if unexplained
-removals account for more than half of stored snapshots or bytes. Retirement
+removals account for more than half of stored snapshots or bytes. Old
+unreferenced chunks are excluded from that calculation. Retirement
 records can explain scheduled removal. For a first run, setting
 <code>PP_BACKUP_RETENTION_DAYS</code> to the manager's configured retention
 days establishes that untiered policy. Other first-run policies count
 live snapshot removals toward the snapshot threshold.
-A shorter policy or enabling tiers after an earlier apply returns
-<code>retention_policy_changed</code> with exit status 3. Approve that change
+The approved policy is stored in <code>maintenance/cleanup-policy.json</code>
+under the backup prefix. A shorter policy, enabling tiers after an
+earlier apply, or a missing policy with evidence of prior cleanup
+returns <code>retention_policy_changed</code> with exit status 3. Approve that change
 or a percentage exception by passing <code>--override-preview-digest</code>
 with the SHA-256 of the exact preview. The protection for the latest live
 snapshot still applies. If supplied, retention flags on <code>--apply</code> must match
@@ -299,7 +310,7 @@ batches detect a safety issue, the report includes deletes from prior
 batches. Exit status 3 indicates a safety stop, 4 indicates a blocked
 lock at the deadline, and 5 indicates the total time limit. A blocked
 result identifies the registrations observed at the lock deadline. On
-Ctrl-C or SIGTERM, apply finishes the current delete, releases the batch
+Ctrl-C or SIGTERM, apply finishes the in-flight deletes, releases the batch
 lock and reports exit status 6. If forced termination leaves an
 unconfirmed lock, use the fenced recovery procedure below before replaying
 the preview.
@@ -402,7 +413,10 @@ proof for the previous process, or a signed receipt if its boot ended. For entri
 and maintenance processes using the prefix. After observing them stopped,
 wait at least 15 minutes before removing the current
 <code>coordination.json</code> object with the maintenance credential.
-Restart the nodes after clearing the record.
+Keep <code>maintenance/cleanup-policy.json</code> and
+<code>maintenance/cleanup-started</code> in place. They preserve the
+approved retention policy and evidence of earlier cleanup when
+coordination is recovered. Restart the nodes after clearing the record.
 
 GC removes current objects. On a versioned bucket, space is freed only
 when the bucket lifecycle policy expires the noncurrent versions.
@@ -410,7 +424,11 @@ when the bucket lifecycle policy expires the noncurrent versions.
 
 The standalone deletion command checks the local runtime catalog read-only.
 Set <code>--database</code> to the server's catalog path if it differs
-from <code>paperplanes.sqlite3</code>. Cleanup ignores a standalone marker
-when a snapshot was published at or after the marker. To undo the marker
+from <code>paperplanes.sqlite3</code>. The catalog must record the
+sandbox as deleted. Use <code>--force</code> only when you have separately
+verified deletion of an ID missing from that catalog. A live catalog
+entry always blocks the command. Cleanup ignores a standalone marker when
+a snapshot was published at or after the marker. Repeating the marking
+command refreshes the marker after a confirmed deletion. To undo the marker
 for future cleanup, run <code>paperplanes backup-unmark-deleted
 --sandbox-id UUID --host-id maintenance-1</code>.

@@ -559,13 +559,19 @@ impl Store {
     }
 
     /// Read the live catalog without taking the server's exclusive writer lock.
-    pub fn has_undeleted_sandbox(path: &Path, account: &str, id: Uuid) -> Result<bool, StoreError> {
+    pub fn sandbox_deleted(
+        path: &Path,
+        account: &str,
+        id: Uuid,
+    ) -> Result<Option<bool>, StoreError> {
         let db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-        Ok(db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM sandboxes WHERE account_id=?1 AND id=?2 AND deleted=0)",
-            params![account, id],
-            |row| row.get(0),
-        )?)
+        Ok(db
+            .query_row(
+                "SELECT deleted FROM sandboxes WHERE account_id=?1 AND id=?2",
+                params![account, id],
+                |row| row.get(0),
+            )
+            .optional()?)
     }
 
     /// Reads a claim and whether it can be replayed, including completed claims later deleted.

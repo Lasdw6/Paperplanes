@@ -606,8 +606,8 @@ async fn minio_state_backup_round_trip_self_test_reuses_a_fixed_prefix_and_leave
 
 #[tokio::test]
 #[ignore = "requires MinIO and PP_BACKUP_* settings"]
-async fn minio_state_backup_round_trip_self_test_bytes_cannot_mask_cleanup_safety_stop() {
-    use super::gc::{CleanupStatus, CleanupStopReason, CleanupTiming};
+async fn minio_state_backup_round_trip_expired_self_test_and_old_orphan_use_independent_limits() {
+    use super::gc::{CleanupStatus, CleanupTiming};
 
     let store = create_bucket().await;
     assert_eq!(
@@ -616,8 +616,8 @@ async fn minio_state_backup_round_trip_self_test_bytes_cannot_mask_cleanup_safet
     );
     let orphan = b"unattributed customer chunk".to_vec();
     let digest = checksum(&orphan);
-    store.put_chunk(&digest, orphan.clone()).await.unwrap();
-
+    let size = orphan.len();
+    store.put_chunk(&digest, orphan).await.unwrap();
     let later = store.cleanup_now().await.unwrap() + 2 * ORPHAN_GRACE_MS;
     let preview = store
         .preview_gc(later, cleanup_policy(7, false))
@@ -626,18 +626,16 @@ async fn minio_state_backup_round_trip_self_test_bytes_cannot_mask_cleanup_safet
     assert_eq!(preview.totals.snapshots, 0);
     assert_eq!(preview.by_reason.expired.self_test_objects, 3);
     assert_eq!(preview.by_reason.retention_schedule.chunks, 1);
-    assert_eq!(
-        preview.safety_stop,
-        Some(CleanupStopReason::MoreThanHalfOfBytes)
-    );
+    assert_eq!(preview.safety_stop, None);
     let result = store
         .apply_gc(later, preview, CleanupTiming::default())
         .await;
-    assert_eq!(result.status, CleanupStatus::SafetyStop);
-    assert_eq!(result.deleted, Default::default());
+    assert_eq!(result.status, CleanupStatus::Complete);
+    assert_eq!(result.deleted.chunks, 1);
+    assert_eq!(result.deleted.self_test_objects, 3);
     assert_eq!(
-        store.get_chunk(&digest, orphan.len()).await.unwrap(),
-        orphan
+        store.get_chunk(&digest, size).await,
+        Err(BackupError::Corrupt)
     );
 }
 
@@ -1173,17 +1171,15 @@ async fn minio_state_backup_round_trip_cleanup_safety_stop_deletes_nothing() {
     let store = create_bucket().await;
     let source = placement(Uuid::new_v4(), 1);
     let old = snapshot(&store, &source, 1, true).await;
-    let kept = snapshot(&store, &source, 2, true).await;
-    let bytes = vec![42; 3 * CHUNK as usize];
-    let digest = checksum(&bytes);
-    store.put_chunk(&digest, bytes).await.unwrap();
+    snapshot(&store, &source, 2, true).await;
+    let kept = snapshot(&store, &source, 3, true).await;
     let now = store.cleanup_now().await.unwrap() + 8 * ORPHAN_GRACE_MS;
     let policy = cleanup_policy(7, false);
     let mut preview = store.preview_gc(now, policy).await.unwrap();
-    assert_eq!(preview.totals.snapshots, 1);
+    assert_eq!(preview.totals.snapshots, 2);
     assert_eq!(
         preview.safety_stop,
-        Some(CleanupStopReason::MoreThanHalfOfBytes)
+        Some(CleanupStopReason::MoreThanHalfOfSnapshots)
     );
     for entry in &mut preview.objects {
         entry.reason = gc::CleanupReason::Deleted;
@@ -1191,7 +1187,10 @@ async fn minio_state_backup_round_trip_cleanup_safety_stop_deletes_nothing() {
     preview.safety_stop = None;
     let result = store.apply_gc(now, preview, CleanupTiming::default()).await;
     assert_eq!(result.status, CleanupStatus::SafetyStop);
-    assert_eq!(result.reason, Some(CleanupStopReason::MoreThanHalfOfBytes));
+    assert_eq!(
+        result.reason,
+        Some(CleanupStopReason::MoreThanHalfOfSnapshots)
+    );
     assert_eq!(result.exit_code(), 3);
     assert_eq!(result.deleted, Default::default());
     assert!(
@@ -1215,7 +1214,7 @@ async fn minio_state_backup_round_trip_cleanup_safety_stop_deletes_nothing() {
         .apply_gc(now, approved, CleanupTiming::default())
         .await;
     assert_eq!(result.status, CleanupStatus::Complete);
-    assert_eq!(result.deleted.snapshots, 1);
+    assert_eq!(result.deleted.snapshots, 2);
     assert_eq!(result.deleted.chunks, 2);
     assert_eq!(
         store
@@ -1402,37 +1401,41 @@ async fn minio_state_backup_round_trip_cleanup_yields_to_exports_at_2400_snapsho
     while writes_completed.load(Ordering::Relaxed) < 8 {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
+    let exports_before = writes_completed.load(Ordering::Acquire);
     let started = Instant::now();
+    let lock_limit = Duration::from_secs(15);
     let report = store
         .apply_gc(
             now,
             preview,
             CleanupTiming {
-                run_limit: Duration::from_secs(45),
+                lock_limit,
                 ..Default::default()
             },
         )
         .await;
+    let exports_during = writes_completed.load(Ordering::Acquire) - exports_before;
     done.store(true, Ordering::Release);
     while let Some(exporter) = exporters.join_next().await {
         exporter.unwrap();
     }
-    let exports = writes_completed.load(Ordering::Relaxed);
     assert_eq!(
         report.status,
         CleanupStatus::Complete,
-        "deleted {} snapshots in {:?} while {exports} exports completed",
+        "deleted {} snapshots in {:?} while {exports_during} exports completed",
         report.deleted.snapshots,
         started.elapsed(),
     );
     assert_eq!(report.deleted.snapshots, SNAPSHOTS);
     assert_eq!(report.remaining, Default::default());
     assert!(
-        exports >= 5,
-        "expected continuous exports during cleanup, saw {exports}"
+        exports_during >= 5,
+        "expected continuous exports during cleanup, saw {exports_during}"
     );
+    let max_wait = Duration::from_millis(longest_wait.load(Ordering::Relaxed));
+    assert!(max_wait <= 2 * lock_limit, "export waited {max_wait:?}");
     println!(
-        "cleanup {SNAPSHOTS} snapshots with {exports} exports finished in {:?}, maximum export wait {} ms",
+        "cleanup {SNAPSHOTS} snapshots with {exports_during} exports finished in {:?}, maximum export wait {} ms",
         started.elapsed(),
         longest_wait.load(Ordering::Relaxed),
     );
@@ -1448,13 +1451,17 @@ async fn minio_state_backup_round_trip_cleanup_replays_verified_retirement_after
     let saved = snapshot(&store, &source, 31, true).await;
     store.mark_retired(&source, None).await.unwrap();
     let now = pp_vmm::unix_millis().unwrap() as i64 + 8 * ORPHAN_GRACE_MS;
+    let policy = cleanup_policy(7, false);
+    let key = format!("{}{COORDINATION}", store.prefix);
+    let mut guard = store.acquire_at(true, None, None, None).await.unwrap();
+    guard.save_cleanup_policy(policy, None).await.unwrap();
+    guard.release().await.unwrap();
     let preview = store
         .preview_gc(now, cleanup_policy(7, false))
         .await
         .unwrap();
     assert!(preview.safety_stop.is_none());
     assert_eq!(preview.by_reason.deleted.chunks, 1);
-    let key = format!("{}{COORDINATION}", store.prefix);
     let (state, _) = store.read_coordination(&key).await.unwrap();
     let digest = preview.retirement_digest().unwrap().unwrap();
     let mut guard = store
@@ -1470,14 +1477,9 @@ async fn minio_state_backup_round_trip_cleanup_replays_verified_retirement_after
     assert!(guard.delete_approved(snapshot).await.unwrap());
     guard.release().await.unwrap();
 
-    assert_eq!(
-        store
-            .preview_gc(now, cleanup_policy(7, false))
-            .await
-            .unwrap()
-            .safety_stop,
-        Some(gc::CleanupStopReason::MoreThanHalfOfBytes)
-    );
+    let fresh = store.preview_gc(now, policy).await.unwrap();
+    assert_eq!(fresh.safety_stop, None);
+    assert_eq!(fresh.by_reason.retention_schedule.chunks, 1);
     let restarted = open_store(store.bucket.clone(), "replacement").await;
     let report = restarted
         .apply_gc(now, preview, CleanupTiming::default())
@@ -1695,7 +1697,7 @@ async fn cleanup_uses_the_successful_s3_response_date() {
     assert_eq!(result, Ok(1_577_836_800_000));
 }
 
-fn fixture_s3(endpoint: String) -> S3 {
+pub(super) fn fixture_s3(endpoint: String) -> S3 {
     use aws_sdk_s3::config::Credentials;
 
     S3 {
@@ -1982,6 +1984,32 @@ async fn minio_state_backup_round_trip_requires_digest_to_shorten_a_cleanup_poli
         CleanupStatus::Complete
     );
 
+    // Fenced removal of coordination must retain the independently stored
+    // policy. The durable marker also covers a lost or manually removed policy.
+    store
+        .delete(&format!("{}{COORDINATION}", store.prefix))
+        .await
+        .unwrap();
+    let recovery = store
+        .preview_gc(now, cleanup_policy(7, false))
+        .await
+        .unwrap();
+    assert_eq!(
+        recovery.safety_stop,
+        Some(CleanupStopReason::RetentionPolicyChanged)
+    );
+    let report = store
+        .apply_gc(now, recovery, CleanupTiming::default())
+        .await;
+    assert_eq!(
+        report.reason,
+        Some(CleanupStopReason::RetentionPolicyChanged)
+    );
+    assert_eq!(report.deleted, Default::default());
+    store
+        .delete(&format!("{}maintenance/cleanup-policy.json", store.prefix))
+        .await
+        .unwrap();
     let proposal = store
         .preview_gc(now, cleanup_policy(7, false))
         .await
@@ -2014,6 +2042,33 @@ async fn minio_state_backup_round_trip_requires_digest_to_shorten_a_cleanup_poli
         tiering.safety_stop,
         Some(CleanupStopReason::RetentionPolicyChanged)
     );
+}
+
+#[tokio::test]
+#[ignore = "requires MinIO and PP_BACKUP_* settings"]
+async fn minio_state_backup_round_trip_newer_backup_cancels_a_standalone_marker_until_refreshed() {
+    let mut store = create_bucket().await;
+    store.account = None;
+    let mut saved = manifest();
+    let source = placement(saved.source.id, 1);
+    store.mark_retired(&source, None).await.unwrap();
+    let marker = store.placement_key(DELETIONS, &source);
+    let original = store.get_object(&marker, 128).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(1050)).await;
+    saved.account_id = None;
+    let mut upload = store.transfer().await.unwrap();
+    upload.commit(&saved, source.generation).await.unwrap();
+    upload.release().await.unwrap();
+    let now = store.cleanup_now().await.unwrap() + 8 * ORPHAN_GRACE_MS;
+    let policy = cleanup_policy(7, false);
+    let contradicted = store.preview_gc(now, policy).await.unwrap();
+    assert_eq!(contradicted.totals.snapshots, 0);
+    tokio::time::sleep(Duration::from_millis(1050)).await;
+    store.mark_retired(&source, None).await.unwrap();
+    let renewed = store.get_object(&marker, 128).await.unwrap();
+    assert!(renewed.modified_ms > original.modified_ms);
+    let confirmed = store.preview_gc(now, policy).await.unwrap();
+    assert_eq!(confirmed.by_reason.deleted.snapshots, 1);
 }
 
 #[tokio::test]

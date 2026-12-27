@@ -1544,6 +1544,54 @@ mod tests {
     }
 
     #[test]
+    fn standalone_deletion_markers_refuse_hosted_accounts_and_prefixes() {
+        let mut config = Config {
+            bucket: "test-backup".into(),
+            account: None,
+            host_id: "maintenance".into(),
+            prefix: "paperplanes".into(),
+            region: "us-east-1".into(),
+            endpoint: None,
+            encryption: Encryption::Bucket,
+            policy: Policy::default(),
+            rate: NonZeroU32::MIN,
+            restore_rate: NonZeroU32::MIN,
+            full_verify: DEFAULT_FULL_VERIFY,
+            coordination_stale_seconds: DEFAULT_COORDINATION_STALE_SECONDS,
+        };
+        assert_eq!(require_standalone_prefix(&config), Ok(()));
+        config.account = Some("known-account".into());
+        assert_eq!(
+            require_standalone_prefix(&config),
+            Err(BackupError::Disabled)
+        );
+        config.account = None;
+        config.prefix = "paperplanes/hosted/known-account".into();
+        assert_eq!(
+            require_standalone_prefix(&config),
+            Err(BackupError::Disabled)
+        );
+    }
+
+    #[test]
+    fn a_busy_backup_does_not_change_operation_health() {
+        let service = BackupService::new(
+            None,
+            Policy::default(),
+            MIB,
+            MIB,
+            DEFAULT_FULL_VERIFY,
+            DEFAULT_COORDINATION_STALE_SECONDS,
+        );
+        service.record(Ok(()), RecoveryErrorClass::Backup);
+        service.record(Err(BackupError::Busy), RecoveryErrorClass::Capacity);
+        let (_, health) = service.status(false);
+        assert_eq!(health.check.status, BackupStatus::Complete);
+        assert!(!health.check.degraded);
+        assert_eq!(health.check.consecutive_failures, 0);
+    }
+
+    #[test]
     fn failed_resume_keeps_recovery_degraded_after_other_backups_succeed() {
         let service = BackupService::new(
             None,

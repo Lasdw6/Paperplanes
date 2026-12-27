@@ -5,7 +5,6 @@ use super::{
     self_test::{SELF_TEST, SELF_TEST_CHUNK, SELF_TEST_LEASE, SELF_TEST_MANIFEST},
     *,
 };
-use aws_sdk_s3::error::ProvideErrorMetadata;
 use serde::{Deserialize, Serialize};
 use std::{
     borrow::Cow,
@@ -26,15 +25,20 @@ use tokio::{
 const SELF_TEST_RETENTION_MS: i64 = 24 * 60 * 60 * 1000;
 const INVENTORY_CONCURRENCY: usize = 16;
 const BATCH_OBJECTS: usize = 128;
+const DELETE_CONCURRENCY: usize = 8;
 const PROOF_FIELD: &str = "cleanup_retirement_proofs";
 const PROOF_LIMIT: usize = 8;
 const WAITING_FIELD: &str = "cleanup_waiting_until_ms";
 const WAITING_MS: u64 = 5_000;
+const WAITING_CLOCK_SKEW_MS: u64 = 30_000;
 const FORCE_AFTER: usize = 3;
-const POLICY_FIELD: &str = "last_cleanup_policy";
+const LEGACY_POLICY_FIELD: &str = "last_cleanup_policy";
+const POLICY_KEY: &str = "maintenance/cleanup-policy.json";
+const CLEANUP_STARTED: &str = "maintenance/cleanup-started";
 const CHUNK_JOURNAL: &str = "maintenance/cleanup-chunks-v1.json";
 const CHUNK_JOURNAL_LIMIT: usize = 32 * 1024 * 1024;
-const MAX_PREVIEW_OBJECTS: usize = 4096;
+const MAX_PREVIEW_OBJECTS: usize = 65_536;
+const MAX_PREVIEW_ORPHANS: usize = 8_192;
 const TRANSFER_WINDOW: Duration = Duration::from_millis(150);
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -178,6 +182,8 @@ pub struct CleanupPreview {
     pub totals: CleanupTotals,
     pub by_reason: CleanupReasonTotals,
     pub stored: CleanupTotals,
+    #[serde(default)]
+    pub more_remaining: bool,
     pub safety_stop: Option<CleanupStopReason>,
     pub(super) registrations: Option<Registrations>,
     #[serde(skip)]
@@ -218,6 +224,7 @@ pub struct CleanupResult {
     pub by_reason: CleanupReasonTotals,
     pub remaining: CleanupTotals,
     pub skipped: CleanupTotals,
+    pub more_remaining: bool,
     pub(super) registrations: Option<Registrations>,
 }
 
@@ -236,6 +243,7 @@ impl CleanupResult {
             by_reason: CleanupReasonTotals::default(),
             remaining,
             skipped: CleanupTotals::default(),
+            more_remaining: remaining != CleanupTotals::default(),
             registrations: None,
         }
     }
@@ -439,6 +447,7 @@ struct Selected {
     objects: VecDeque<CleanupEntry>,
     stored: CleanupTotals,
     safety_stop: Option<CleanupStopReason>,
+    more_remaining: bool,
     explained_chunks: HashMap<CleanupObject, CleanupReason>,
 }
 
@@ -446,6 +455,7 @@ struct Selected {
 struct SelectedReference {
     reason: CleanupReason,
     explained: bool,
+    last: usize,
 }
 
 #[derive(Clone, Copy)]
@@ -453,6 +463,40 @@ enum ChunkReferences {
     Unreferenced,
     Kept,
     Candidate(SelectedReference),
+}
+
+#[derive(Clone, Copy, Default)]
+struct RunCost {
+    objects: usize,
+    journal_bytes: usize,
+}
+
+impl RunCost {
+    fn admit(&mut self, group: Self) -> bool {
+        let objects = self.objects + group.objects;
+        let journal_bytes = self.journal_bytes + group.journal_bytes;
+        // Allow for the JSON array delimiters. Each record includes a comma.
+        if objects > MAX_PREVIEW_OBJECTS || journal_bytes > CHUNK_JOURNAL_LIMIT - 2 {
+            return false;
+        }
+        *self = Self {
+            objects,
+            journal_bytes,
+        };
+        true
+    }
+
+    fn add_chunk(
+        &mut self,
+        object: &CleanupObject,
+        reference: SelectedReference,
+    ) -> Result<(), BackupError> {
+        self.objects += 1;
+        if reference.explained {
+            self.journal_bytes += journal_size(object, reference.reason)?;
+        }
+        Ok(())
+    }
 }
 
 impl CleanupObject {
@@ -538,37 +582,28 @@ impl Inventory {
                 })
                 .count() as u64
         };
-        if approved.is_none() && consider.len() > MAX_PREVIEW_OBJECTS {
-            let mut oldest: Vec<_> = self
-                .snapshots
-                .iter()
-                .filter(|snapshot| {
-                    consider.contains(&ManifestKey {
-                        id: snapshot.header.id,
-                        source: snapshot.header.source,
-                    })
-                })
-                .collect();
-            oldest.sort_unstable_by(|a, b| object_age(&a.object, &b.object));
-            consider = oldest
-                .into_iter()
-                .take(MAX_PREVIEW_OBJECTS)
-                .map(|snapshot| ManifestKey {
+        let mut candidates = self
+            .snapshots
+            .iter()
+            .filter(|snapshot| {
+                consider.contains(&ManifestKey {
                     id: snapshot.header.id,
                     source: snapshot.header.source,
-                })
-                .collect();
-        }
-        let deleting = |snapshot: &Snapshot| {
-            let key = ManifestKey {
-                id: snapshot.header.id,
-                source: snapshot.header.source,
-            };
-            consider.contains(&key)
-                && approved.is_none_or(|objects| objects.contains(&snapshot.object))
-        };
+                }) && approved.is_none_or(|objects| objects.contains(&snapshot.object))
+            })
+            .collect::<Vec<_>>();
+        candidates.sort_unstable_by(|a, b| object_age(&a.object, &b.object));
+        let candidate_index: HashMap<_, _> = candidates
+            .iter()
+            .enumerate()
+            .map(|(index, snapshot)| (&snapshot.object, index))
+            .collect();
         let mut newest_kept = HashMap::new();
-        for snapshot in self.snapshots.iter().filter(|snapshot| !deleting(snapshot)) {
+        for snapshot in self
+            .snapshots
+            .iter()
+            .filter(|snapshot| !candidate_index.contains_key(&snapshot.object))
+        {
             let header = &snapshot.header;
             let order = (header.published_at, header.captured_at, header.id);
             newest_kept
@@ -576,17 +611,17 @@ impl Inventory {
                 .and_modify(|newest| *newest = std::cmp::max(*newest, order))
                 .or_insert(order);
         }
-        let mut objects = VecDeque::new();
         let mut refs: HashMap<_, _> = self
             .chunks
             .iter()
             .map(|(digest, _)| (*digest, ChunkReferences::Unreferenced))
             .collect();
         let mut unexplained = CleanupTotals::default();
+        let mut reasons = vec![CleanupReason::RetentionSchedule; candidates.len()];
         for snapshot in &self.snapshots {
-            let header = &snapshot.header;
-            let retirement = self.retired.reason(snapshot.sandbox, header.generation);
-            let reference = if deleting(snapshot) {
+            let reference = candidate_index.get(&snapshot.object).copied().map(|last| {
+                let header = &snapshot.header;
+                let retirement = self.retired.reason(snapshot.sandbox, header.generation);
                 let reason = retirement.unwrap_or(CleanupReason::RetentionSchedule);
                 let order = (header.published_at, header.captured_at, header.id);
                 let explained = retirement.is_some()
@@ -596,17 +631,16 @@ impl Inventory {
                 if !explained {
                     unexplained.add(&snapshot.object);
                 }
-                objects.push_back(CleanupEntry {
-                    object: snapshot.object.clone(),
+                reasons[last] = reason;
+                SelectedReference {
                     reason,
-                });
-                Some(SelectedReference { reason, explained })
-            } else {
-                None
-            };
+                    explained,
+                    last,
+                }
+            });
             let digests = snapshot.references.read().await?;
-            for &digest in digests.iter() {
-                let Some(existing) = refs.get_mut(&digest) else {
+            for digest in digests.iter() {
+                let Some(existing) = refs.get_mut(digest) else {
                     continue;
                 };
                 *existing = match (*existing, reference) {
@@ -618,63 +652,130 @@ impl Inventory {
                         ChunkReferences::Candidate(SelectedReference {
                             reason: combine_reasons(a.reason, b.reason),
                             explained: a.explained && b.explained,
+                            last: a.last.max(b.last),
                         })
                     }
                 };
             }
         }
-        let mut attributed = HashMap::new();
+
+        let old_enough =
+            |object: &CleanupObject| object.modified_at_ms < now.saturating_sub(ORPHAN_GRACE_MS);
+        let allowed =
+            |object: &CleanupObject| approved.is_none_or(|objects| objects.contains(object));
+        // Keep the last manifest for a chunk still within the grace period or
+        // not in the approved preview. Its other live references also win.
+        let mut held = HashSet::new();
         for (digest, object) in &self.chunks {
-            let eligible = object.modified_at_ms < now.saturating_sub(ORPHAN_GRACE_MS)
-                && approved.is_none_or(|objects| objects.contains(object));
-            let reference = match refs[digest] {
-                ChunkReferences::Kept => continue,
-                ChunkReferences::Candidate(reference) => reference,
-                ChunkReferences::Unreferenced => match explained_chunks.get(object) {
-                    Some(&reason) => SelectedReference {
-                        reason,
-                        explained: true,
-                    },
-                    None => SelectedReference {
-                        reason: CleanupReason::RetentionSchedule,
-                        explained: false,
-                    },
-                },
-            };
-            if reference.explained {
-                attributed.insert(object.clone(), reference.reason);
+            if let ChunkReferences::Candidate(reference) = refs[digest]
+                && (!old_enough(object) || !allowed(object))
+            {
+                held.insert(reference.last);
             }
-            if eligible {
+        }
+        for &index in &held {
+            for digest in candidates[index].references.read().await?.iter() {
+                if let Some(reference) = refs.get_mut(digest) {
+                    *reference = ChunkReferences::Kept;
+                }
+            }
+        }
+
+        // A chunk shared by several candidates retires with its last manifest.
+        // Taking a prefix of these groups means manifests beyond the budget
+        // keep all their chunks, even when an earlier manifest references them.
+        let mut groups = vec![
+            RunCost {
+                objects: 1,
+                journal_bytes: 0
+            };
+            candidates.len()
+        ];
+        for (digest, object) in &self.chunks {
+            if let ChunkReferences::Candidate(reference) = refs[digest] {
+                groups[reference.last].add_chunk(object, reference)?;
                 if !reference.explained {
                     unexplained.add(object);
                 }
-                objects.push_back(CleanupEntry {
-                    object: object.clone(),
-                    reason: reference.reason,
-                });
+            }
+        }
+        let mut budget = RunCost::default();
+        let mut objects = VecDeque::new();
+        let mut more_remaining = false;
+        let mut selected = vec![false; candidates.len()];
+        for (index, snapshot) in candidates.iter().enumerate() {
+            if held.contains(&index) {
+                continue;
+            }
+            if !budget.admit(groups[index]) {
+                more_remaining = true;
+                break;
+            }
+            selected[index] = true;
+            objects.push_back(CleanupEntry {
+                object: snapshot.object.clone(),
+                reason: reasons[index],
+            });
+        }
+
+        let mut attributed = HashMap::new();
+        let mut extras = Vec::new();
+        let mut orphans = CleanupTotals::default();
+        for (digest, object) in &self.chunks {
+            match refs[digest] {
+                ChunkReferences::Candidate(reference) if selected[reference.last] => {
+                    if reference.explained {
+                        attributed.insert(object.clone(), reference.reason);
+                    }
+                    objects.push_back(CleanupEntry {
+                        object: object.clone(),
+                        reason: reference.reason,
+                    });
+                }
+                ChunkReferences::Unreferenced if old_enough(object) => {
+                    orphans.add(object);
+                    if allowed(object) {
+                        extras.push((object, explained_chunks.get(object).copied()));
+                    }
+                }
+                _ => {}
             }
         }
         for object in &self.self_tests {
-            if object.modified_at_ms < now.saturating_sub(SELF_TEST_RETENTION_MS)
-                && approved.is_none_or(|objects| objects.contains(object))
+            if object.modified_at_ms < now.saturating_sub(SELF_TEST_RETENTION_MS) && allowed(object)
             {
-                objects.push_back(CleanupEntry {
-                    object: object.clone(),
-                    reason: CleanupReason::Expired,
-                });
+                extras.push((object, Some(CleanupReason::Expired)));
             }
         }
-        // Delete manifests before their chunks. Within each phase the oldest
-        // candidates go first, so the next preview advances the backlog.
+        extras.sort_unstable_by(|(a, _), (b, _)| object_age(a, b));
+        let mut orphan_count = 0;
+        for (object, reason) in extras {
+            let orphan = object.kind == CleanupKind::Chunk;
+            if orphan && orphan_count == MAX_PREVIEW_ORPHANS {
+                more_remaining = true;
+                continue;
+            }
+            if !budget.admit(RunCost {
+                objects: 1,
+                journal_bytes: 0,
+            }) {
+                more_remaining = true;
+                break;
+            }
+            orphan_count += usize::from(orphan);
+            objects.push_back(CleanupEntry {
+                object: object.clone(),
+                reason: reason.unwrap_or(CleanupReason::RetentionSchedule),
+            });
+        }
+        // Delete manifests before chunks. Every last reference must be
+        // acknowledged gone before a chunk can be deleted.
         objects.make_contiguous().sort_unstable_by(|a, b| {
             (a.object.kind != CleanupKind::Snapshot)
                 .cmp(&(b.object.kind != CleanupKind::Snapshot))
                 .then_with(|| object_age(&a.object, &b.object))
         });
-        if approved.is_none() {
-            objects.truncate(MAX_PREVIEW_OBJECTS);
-        }
-        let backup_totals = CleanupTotals::from_objects(
+        let mut backup_totals = CleanupTotals::from_objects(
             self.snapshots
                 .iter()
                 .map(|s| &s.object)
@@ -684,12 +785,18 @@ impl Inventory {
         for object in &self.self_tests {
             stored.add(object);
         }
+        // An interrupted first upload can dominate the bucket. Unreferenced
+        // chunks past the grace period have their own cap and do not affect
+        // the percentage guard for backups or their referenced data.
+        backup_totals.bytes = backup_totals.bytes.saturating_sub(orphans.bytes);
+        backup_totals.chunks -= orphans.chunks;
         unexplained.snapshots = unexplained.snapshots.max(untrusted_snapshots);
         let safety_stop = cleanup_safety_stop(backup_totals, unexplained);
         Ok(Selected {
             objects,
             stored,
             safety_stop,
+            more_remaining,
             explained_chunks: attributed,
         })
     }
@@ -853,7 +960,7 @@ impl S3 {
     ) -> Result<CleanupPreview, BackupError> {
         let key = format!("{}{COORDINATION}", self.prefix);
         let (coordination, _) = self.read_coordination(&key).await?;
-        let previous = coordination.cleanup_policy()?;
+        let previous = self.observe_cleanup_policy(&coordination).await?;
         let explained = self.read_chunk_journal().await?.0;
         let selection = self
             .inventory(now, policy, &mut ManifestCache::new()?)
@@ -863,7 +970,7 @@ impl S3 {
                 policy,
                 None,
                 &explained,
-                policy_is_established(policy, previous),
+                policy_is_established(policy, previous.approved),
             )
             .await?;
         let mut by_reason = CleanupReasonTotals::default();
@@ -882,7 +989,8 @@ impl S3 {
             objects: selection.objects.into(),
             by_reason,
             stored: selection.stored,
-            safety_stop: changed_policy(policy, previous).or(selection.safety_stop),
+            more_remaining: selection.more_remaining,
+            safety_stop: previous.needs_approval(policy).or(selection.safety_stop),
             registrations: Some(coordination.observed(now as u64)),
             allow_threshold_override: false,
         })
@@ -912,6 +1020,7 @@ impl S3 {
             .map(|entry| entry.object.clone())
             .collect();
         let mut result = CleanupResult::new(CleanupTotals::from_objects(approved.iter()));
+        result.more_remaining |= preview.more_remaining;
         if preview.version != 1
             || preview.bucket != self.bucket
             || preview.prefix != self.prefix
@@ -957,10 +1066,11 @@ impl S3 {
         let mut explained_chunks = HashMap::new();
         let key = format!("{}{COORDINATION}", self.prefix);
         let mut policy_committed = false;
+        let mut journal_committed = false;
         let mut blocked_since = None;
         let mut attempts = 0;
         let mut slowdown = 0;
-        while (!approved.is_empty() || !policy_committed)
+        while (!approved.is_empty() || !policy_committed || journal_committed)
             && Instant::now() < total_deadline
             && !cancelled.load(Ordering::Acquire)
         {
@@ -993,13 +1103,23 @@ impl S3 {
                 continue;
             }
             result.registrations = None;
-            let Ok(previous) = coordination.cleanup_policy() else {
-                return CleanupResult::stopped(
-                    CleanupStatus::StorageError,
-                    CleanupStopReason::StorageUnavailable,
-                );
+            let previous = match timeout_at(
+                total_deadline,
+                self.observe_cleanup_policy(&coordination),
+            )
+            .await
+            {
+                Ok(Ok(previous)) => previous,
+                Err(_) => break,
+                Ok(Err(_)) => {
+                    result.stop(
+                        CleanupStatus::StorageError,
+                        CleanupStopReason::StorageUnavailable,
+                    );
+                    return result;
+                }
             };
-            let policy_stop = changed_policy(preview.policy, previous);
+            let policy_stop = previous.needs_approval(preview.policy);
             if policy_stop.is_some() && !preview.allow_threshold_override {
                 result.stop(
                     CleanupStatus::SafetyStop,
@@ -1007,7 +1127,7 @@ impl S3 {
                 );
                 return result;
             }
-            policy_committed = previous == Some(preview.policy);
+            policy_committed = previous.approved == Some(preview.policy);
             let revision = coordination.revision;
             let retired_attested = retirement_digest
                 .as_ref()
@@ -1076,19 +1196,19 @@ impl S3 {
                             preview.policy,
                             Some(&approved),
                             &explained_chunks,
-                            policy_is_established(preview.policy, previous),
+                            policy_is_established(preview.policy, previous.approved),
                         )
                         .await
                 })
                 .await;
                 match selection {
-                    Ok(Ok(selection)) => session = Some((revision, selection)),
+                    Ok(Ok(selection)) => {
+                        session = Some((revision, selection));
+                        journal_committed = false;
+                    }
                     failure => {
                         if let Some(guard) = early_guard.take()
-                            && !matches!(
-                                timeout_at(forced_end, guard.release_revision()).await,
-                                Ok(Ok(_))
-                            )
+                            && guard.release_revision_until(forced_end).await.is_err()
                         {
                             result.stop(
                                 CleanupStatus::Unconfirmed,
@@ -1126,7 +1246,7 @@ impl S3 {
             let work_end = end - release_margin;
             if work_end <= Instant::now() || cancelled.load(Ordering::Acquire) {
                 if let Some(guard) = early_guard.take()
-                    && !matches!(timeout_at(end, guard.release_revision()).await, Ok(Ok(_)))
+                    && guard.release_revision_until(end).await.is_err()
                 {
                     result.stop(
                         CleanupStatus::Unconfirmed,
@@ -1143,7 +1263,8 @@ impl S3 {
                 .safety_stop
                 .filter(|_| !preview.allow_threshold_override);
             let certify = retirement_digest.as_deref().filter(|_| {
-                !retired_attested
+                policy_committed
+                    && !retired_attested
                     && safety_stop.is_none()
                     && valid_retirement_claims(&preview, selection)
             });
@@ -1184,8 +1305,18 @@ impl S3 {
                 result.stop(CleanupStatus::SafetyStop, reason);
             } else {
                 if !policy_committed {
-                    match timeout_at(work_end, guard.save_cleanup_policy(preview.policy)).await {
+                    match timeout_at(
+                        work_end,
+                        guard.save_cleanup_policy(preview.policy, previous.etag.as_deref()),
+                    )
+                    .await
+                    {
                         Ok(Ok(())) => policy_committed = true,
+                        Ok(Err(BackupError::Busy)) => saw_slowdown = true,
+                        Ok(Err(_)) if !guard.unresolved_write => result.stop(
+                            CleanupStatus::StorageError,
+                            CleanupStopReason::StorageUnavailable,
+                        ),
                         _ => {
                             guard.unresolved_write = true;
                             result.stop(
@@ -1211,16 +1342,19 @@ impl S3 {
                         false
                     }
                 });
+                result.more_remaining =
+                    preview.more_remaining || !approved.is_empty() || selection.more_remaining;
                 // Commit the explanations before a manifest can disappear. Exact
                 // object versions are revalidated and kept references always win.
-                if result.status == CleanupStatus::Complete {
+                if result.status == CleanupStatus::Complete && !saw_slowdown && !journal_committed {
                     match timeout_at(
                         work_end,
                         guard.save_chunk_journal(&selection.explained_chunks),
                     )
                     .await
                     {
-                        Ok(Ok(())) => {}
+                        Ok(Ok(())) => journal_committed = true,
+                        Ok(Err(BackupError::Busy)) => saw_slowdown = true,
                         Ok(Err(_)) => result.stop(
                             if guard.unresolved_write {
                                 CleanupStatus::Unconfirmed
@@ -1249,80 +1383,108 @@ impl S3 {
                 }
 
                 let operation_window = (window / 4).min(Duration::from_secs(5));
-                for _ in 0..BATCH_OBJECTS {
-                    if result.status != CleanupStatus::Complete {
+                for _ in 0..BATCH_OBJECTS.div_ceil(DELETE_CONCURRENCY) {
+                    let deadline = Instant::now() + operation_window;
+                    if result.status != CleanupStatus::Complete
+                        || saw_slowdown
+                        || deadline >= work_end
+                        || cancelled.load(Ordering::Acquire)
+                    {
                         break;
                     }
-                    let Some(entry) = selection.objects.front() else {
+                    let Some(first) = selection.objects.front() else {
                         break;
                     };
-                    let deadline = Instant::now() + operation_window;
-                    if deadline >= work_end || cancelled.load(Ordering::Acquire) {
-                        break;
+                    let snapshots = first.object.kind == CleanupKind::Snapshot;
+                    let mut requests = JoinSet::new();
+                    while requests.len() < DELETE_CONCURRENCY
+                        && selection.objects.front().is_some_and(|entry| {
+                            (entry.object.kind == CleanupKind::Snapshot) == snapshots
+                        })
+                    {
+                        let entry = selection.objects.pop_front().expect("checked queue");
+                        let store = self.clone();
+                        requests.spawn(async move {
+                            let deleted = timeout_at(
+                                deadline,
+                                store.conditional_delete(
+                                    &entry.object.key,
+                                    Some(&entry.object.etag),
+                                ),
+                            )
+                            .await
+                            .unwrap_or(Err(MutationError::Unconfirmed));
+                            (entry, deleted)
+                        });
                     }
-                    match timeout_at(deadline, guard.delete_approved(&entry.object)).await {
-                        Ok(Ok(true)) => {
-                            approved.remove(&entry.object);
-                            result.remaining.remove(&entry.object);
-                            result.deleted.add(&entry.object);
-                            result.by_reason.add(entry);
-                            selection.explained_chunks.remove(&entry.object);
-                            explained_chunks.remove(&entry.object);
-                            #[cfg(test)]
-                            if entry.object.kind == CleanupKind::Snapshot {
-                                cleanup_checkpoint("manifest", Some(guard.id)).await;
-                            } else if entry.object.kind == CleanupKind::Chunk {
-                                cleanup_checkpoint("chunk", Some(guard.id)).await;
-                            }
-                            selection.objects.pop_front();
-                        }
-                        Ok(Ok(false)) => {
-                            result.stop(
-                                CleanupStatus::StorageError,
-                                CleanupStopReason::ConcurrentObjectChange,
-                            );
-                            break;
-                        }
-                        Ok(Err(BackupError::Busy)) => {
-                            saw_slowdown = true;
-                            break;
-                        }
-                        Ok(Err(error)) => {
-                            result.stop(
-                                if guard.unresolved_write {
-                                    CleanupStatus::Unconfirmed
-                                } else {
-                                    CleanupStatus::StorageError
-                                },
-                                if guard.unresolved_write {
-                                    CleanupStopReason::UnconfirmedDelete
-                                } else {
-                                    CleanupStopReason::StorageUnavailable
-                                },
-                            );
-                            tracing::warn!(?error, "backup cleanup delete failed");
-                            break;
-                        }
-                        Err(_) => {
+                    let mut retry = Vec::new();
+                    while let Some(deleted) = requests.join_next().await {
+                        let Ok((entry, deleted)) = deleted else {
                             guard.unresolved_write = true;
                             result.stop(
                                 CleanupStatus::Unconfirmed,
                                 CleanupStopReason::UnconfirmedDelete,
                             );
-                            break;
+                            continue;
+                        };
+                        match guard.finish_mutation(deleted) {
+                            Ok(true) => {
+                                approved.remove(&entry.object);
+                                result.remaining.remove(&entry.object);
+                                result.deleted.add(&entry.object);
+                                result.by_reason.add(&entry);
+                                selection.explained_chunks.remove(&entry.object);
+                                explained_chunks.remove(&entry.object);
+                                #[cfg(test)]
+                                if entry.object.kind == CleanupKind::Snapshot {
+                                    cleanup_checkpoint("manifest", Some(guard.id)).await;
+                                } else if entry.object.kind == CleanupKind::Chunk {
+                                    cleanup_checkpoint("chunk", Some(guard.id)).await;
+                                }
+                            }
+                            Err(BackupError::Busy) => {
+                                saw_slowdown = true;
+                                retry.push(entry);
+                            }
+                            failure if guard.unresolved_write => {
+                                result.stop(
+                                    CleanupStatus::Unconfirmed,
+                                    CleanupStopReason::UnconfirmedDelete,
+                                );
+                                tracing::warn!(?failure, "backup cleanup delete not confirmed");
+                            }
+                            Ok(false) => {
+                                result.stop(
+                                    CleanupStatus::StorageError,
+                                    CleanupStopReason::ConcurrentObjectChange,
+                                );
+                            }
+                            Err(error) => {
+                                result.stop(
+                                    CleanupStatus::StorageError,
+                                    CleanupStopReason::StorageUnavailable,
+                                );
+                                tracing::warn!(?error, "backup cleanup delete failed");
+                            }
                         }
                     }
+                    retry.sort_unstable_by(|a, b| object_age(&b.object, &a.object));
+                    for entry in retry {
+                        selection.objects.push_front(entry);
+                    }
+                    result.more_remaining =
+                        preview.more_remaining || !approved.is_empty() || selection.more_remaining;
                 }
             }
 
-            if approved.is_empty() && result.status == CleanupStatus::Complete {
-                match timeout_at(
-                    work_end,
-                    guard.save_chunk_journal(&selection.explained_chunks),
-                )
-                .await
-                {
-                    Ok(Ok(())) => {}
+            if approved.is_empty()
+                && policy_committed
+                && !saw_slowdown
+                && result.status == CleanupStatus::Complete
+            {
+                match timeout_at(work_end, guard.save_chunk_journal(&HashMap::new())).await {
+                    Ok(Ok(())) => journal_committed = false,
+                    Ok(Err(BackupError::Busy)) => saw_slowdown = true,
                     Ok(Err(_)) if !guard.unresolved_write => {
                         result.stop(
                             CleanupStatus::StorageError,
@@ -1339,22 +1501,23 @@ impl S3 {
                 }
             }
 
-            match timeout_at(end, guard.release_revision()).await {
-                Ok(Ok(released)) => {
+            match guard.release_revision_until(end).await {
+                Ok(released) => {
                     #[cfg(test)]
                     cleanup_checkpoint("released", None).await;
                     if let Some((expected, _)) = &mut session {
                         *expected = released;
                     }
                 }
-                _ if result.status == CleanupStatus::Unconfirmed
-                    || result.status == CleanupStatus::SafetyStop => {}
+                _ if result.status == CleanupStatus::Unconfirmed => {}
                 _ => result.stop(
                     CleanupStatus::Unconfirmed,
                     CleanupStopReason::UnconfirmedLock,
                 ),
             }
-            if result.status != CleanupStatus::Complete || approved.is_empty() {
+            if result.status != CleanupStatus::Complete
+                || (approved.is_empty() && policy_committed && !saw_slowdown)
+            {
                 return result;
             }
             if saw_slowdown {
@@ -1366,7 +1529,7 @@ impl S3 {
                 sleep_until_next_batch(total_deadline).await;
             }
         }
-        if !approved.is_empty() || !policy_committed {
+        if !approved.is_empty() || !policy_committed || journal_committed {
             if cancelled.load(Ordering::Acquire) {
                 result.stop(CleanupStatus::Cancelled, CleanupStopReason::Interrupted);
             } else if result.registrations.is_some() {
@@ -1377,6 +1540,18 @@ impl S3 {
         }
         result
     }
+}
+
+fn journal_entry(object: &CleanupObject, reason: CleanupReason) -> CleanupEntry {
+    let mut object = object.clone();
+    object.key = object.key.rsplit('/').next().expect("chunk key").to_owned();
+    CleanupEntry { object, reason }
+}
+
+fn journal_size(object: &CleanupObject, reason: CleanupReason) -> Result<usize, BackupError> {
+    serde_json::to_vec(&journal_entry(object, reason))
+        .map(|bytes| bytes.len() + 1)
+        .map_err(|_| BackupError::Corrupt)
 }
 
 fn diagnostic_key(key: &str) -> bool {
@@ -1413,16 +1588,20 @@ fn valid_retirement_claims(preview: &CleanupPreview, selection: &Selected) -> bo
         .all(|entry| verified.get(&entry.object) == Some(&entry.reason))
 }
 
-fn changed_policy(
-    policy: CleanupPolicy,
-    previous: Option<CleanupPolicy>,
-) -> Option<CleanupStopReason> {
-    previous
-        .filter(|previous| {
+struct PolicyObservation {
+    approved: Option<CleanupPolicy>,
+    etag: Option<String>,
+    previous_cleanup: bool,
+}
+
+impl PolicyObservation {
+    fn needs_approval(&self, policy: CleanupPolicy) -> Option<CleanupStopReason> {
+        let requires_approval = self.approved.map_or(self.previous_cleanup, |previous| {
             policy.retention_days < previous.retention_days
                 || (policy.tiered_retention && !previous.tiered_retention)
-        })
-        .map(|_| CleanupStopReason::RetentionPolicyChanged)
+        });
+        requires_approval.then_some(CleanupStopReason::RetentionPolicyChanged)
+    }
 }
 
 fn policy_is_established(policy: CleanupPolicy, previous: Option<CleanupPolicy>) -> bool {
@@ -1439,18 +1618,11 @@ impl Coordination {
         self.extra
             .get(WAITING_FIELD)
             .and_then(serde_json::Value::as_u64)
-            .is_some_and(|until| now < until && until - now <= WAITING_MS)
+            .is_some_and(|until| now < until && until - now <= WAITING_MS + WAITING_CLOCK_SKEW_MS)
     }
 
     pub(super) fn clear_cleanup_waiting(&mut self) {
         self.extra.remove(WAITING_FIELD);
-    }
-
-    fn cleanup_policy(&self) -> Result<Option<CleanupPolicy>, BackupError> {
-        self.extra
-            .get(POLICY_FIELD)
-            .map(|policy| serde_json::from_value(policy.clone()).map_err(|_| BackupError::Corrupt))
-            .transpose()
     }
 
     fn has_cleanup_proof(&self, digest: &str) -> bool {
@@ -1491,8 +1663,60 @@ impl Coordination {
 }
 
 impl S3 {
-    async fn signal_cleanup_waiting(&self) -> Result<(), BackupError> {
-        let now = pp_vmm::unix_millis().map_err(|_| BackupError::Unavailable)?;
+    async fn observe_cleanup_policy(
+        &self,
+        coordination: &Coordination,
+    ) -> Result<PolicyObservation, BackupError> {
+        let key = format!("{}{POLICY_KEY}", self.prefix);
+        match self.get_object(&key, 1024).await {
+            Ok(object) => Ok(PolicyObservation {
+                approved: Some(
+                    serde_json::from_slice(&object.data).map_err(|_| BackupError::Corrupt)?,
+                ),
+                etag: Some(object.etag.ok_or(BackupError::Corrupt)?),
+                previous_cleanup: true,
+            }),
+            Err(BackupError::Missing) => {
+                let marker = format!("{}{CLEANUP_STARTED}", self.prefix);
+                let previous_cleanup = coordination.extra.contains_key(LEGACY_POLICY_FIELD)
+                    || coordination.extra.contains_key(PROOF_FIELD)
+                    || self.cleanup_object_exists(&marker).await?
+                    || self
+                        .cleanup_object_exists(&format!("{}{CHUNK_JOURNAL}", self.prefix))
+                        .await?;
+                Ok(PolicyObservation {
+                    approved: None,
+                    etag: None,
+                    previous_cleanup,
+                })
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    async fn cleanup_object_exists(&self, key: &str) -> Result<bool, BackupError> {
+        match self
+            .client
+            .head_object()
+            .bucket(&self.bucket)
+            .key(key)
+            .send()
+            .await
+        {
+            Ok(_) => Ok(true),
+            Err(error)
+                if error
+                    .as_service_error()
+                    .is_some_and(|error| error.is_not_found()) =>
+            {
+                Ok(false)
+            }
+            Err(_) => Err(BackupError::Unavailable),
+        }
+    }
+
+    pub(super) async fn signal_cleanup_waiting(&self) -> Result<(), BackupError> {
+        let now = self.cleanup_now().await? as u64;
         self.update_coordination(|state| {
             if state.gc.is_some() || state.cleanup_waiting(now) {
                 return Err(BackupError::Busy);
@@ -1510,7 +1734,18 @@ impl S3 {
         &self,
     ) -> Result<(HashMap<CleanupObject, CleanupReason>, Option<String>), BackupError> {
         let key = format!("{}{CHUNK_JOURNAL}", self.prefix);
-        let object = match self.get_object(&key, CHUNK_JOURNAL_LIMIT).await {
+        let result = self.read_chunk_journal_at(&key).await;
+        if let Err(error) = &result {
+            tracing::error!(bucket = %self.bucket, %key, ?error, "could not read cleanup chunk journal");
+        }
+        result
+    }
+
+    async fn read_chunk_journal_at(
+        &self,
+        key: &str,
+    ) -> Result<(HashMap<CleanupObject, CleanupReason>, Option<String>), BackupError> {
+        let object = match self.get_object(key, CHUNK_JOURNAL_LIMIT).await {
             Ok(object) => object,
             Err(BackupError::Missing) => return Ok((HashMap::new(), None)),
             Err(error) => return Err(error),
@@ -1519,7 +1754,11 @@ impl S3 {
             serde_json::from_slice(&object.data).map_err(|_| BackupError::Corrupt)?;
         let prefix = format!("{}{CHUNKS}", self.prefix);
         let mut result = HashMap::new();
-        for entry in entries {
+        for mut entry in entries {
+            // New entries omit the common prefix. Read absolute keys used by older drafts.
+            if super::super::valid_digest(&entry.object.key) {
+                entry.object.key = format!("{prefix}{}", entry.object.key);
+            }
             if entry.object.kind != CleanupKind::Chunk
                 || !entry
                     .object
@@ -1536,17 +1775,27 @@ impl S3 {
 }
 
 impl Guard<'_> {
-    async fn save_cleanup_policy(&self, policy: CleanupPolicy) -> Result<(), BackupError> {
-        let encoded = serde_json::to_value(policy).map_err(|_| BackupError::Corrupt)?;
-        self.store
-            .update_coordination(|state| {
-                if state.gc.as_ref().map(Registration::holder) != Some(self.id) {
-                    return Err(BackupError::Corrupt);
-                }
-                state.extra.insert(POLICY_FIELD.to_owned(), encoded.clone());
-                Ok(())
-            })
-            .await
+    pub(super) async fn save_cleanup_policy(
+        &mut self,
+        policy: CleanupPolicy,
+        etag: Option<&str>,
+    ) -> Result<(), BackupError> {
+        let marker = format!("{}{CLEANUP_STARTED}", self.store.prefix);
+        let created = self
+            .store
+            .conditional_put(&marker, Vec::new(), "application/octet-stream", None, None)
+            .await;
+        self.finish_mutation(created)?;
+        let key = format!("{}{POLICY_KEY}", self.store.prefix);
+        let body = serde_json::to_vec(&policy).map_err(|_| BackupError::Corrupt)?;
+        let saved = self
+            .store
+            .conditional_put(&key, body, "application/json", etag, None)
+            .await;
+        if !self.finish_mutation(saved)? {
+            return Err(BackupError::Busy);
+        }
+        Ok(())
     }
 
     async fn save_chunk_journal(
@@ -1559,15 +1808,15 @@ impl Guard<'_> {
         }
         let key = format!("{}{CHUNK_JOURNAL}", self.store.prefix);
         if entries.is_empty() {
-            let result = self.store.delete(&key).await;
-            return self.finish_mutation(result);
+            let result = self.store.conditional_delete(&key, etag.as_deref()).await;
+            return self
+                .finish_mutation(result)?
+                .then_some(())
+                .ok_or(BackupError::Busy);
         }
         let records: Vec<_> = entries
             .iter()
-            .map(|(object, reason)| CleanupEntry {
-                object: object.clone(),
-                reason: *reason,
-            })
+            .map(|(object, reason)| journal_entry(object, *reason))
             .collect();
         let body = serde_json::to_vec(&records).map_err(|_| BackupError::Unavailable)?;
         if body.len() > CHUNK_JOURNAL_LIMIT {
@@ -1583,42 +1832,15 @@ impl Guard<'_> {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(super) async fn delete_approved(
         &mut self,
         object: &CleanupObject,
     ) -> Result<bool, BackupError> {
-        let request = self
+        let result = self
             .store
-            .client
-            .delete_object()
-            .bucket(&self.store.bucket)
-            .key(&object.key)
-            .if_match(&object.etag)
-            .customize()
-            .config_override(single_attempt());
-        let result = match request.send().await {
-            Ok(_) => Ok(true),
-            Err(error)
-                if error
-                    .raw_response()
-                    .is_some_and(|response| response.status().as_u16() == 412) =>
-            {
-                Ok(false)
-            }
-            Err(error)
-                if error
-                    .as_service_error()
-                    .is_some_and(|response| response.code() == Some("SlowDown")) =>
-            {
-                return Err(BackupError::Busy);
-            }
-            Err(error) => Err(MutationError::from_response(
-                error
-                    .as_service_error()
-                    .and_then(|_| error.raw_response())
-                    .map(|response| response.status().as_u16()),
-            )),
-        };
+            .conditional_delete(&object.key, Some(&object.etag))
+            .await;
         self.finish_mutation(result)
     }
 }
@@ -1737,7 +1959,8 @@ mod tests {
             .insert(WAITING_FIELD.into(), serde_json::json!(10_000));
         assert!(state.cleanup_waiting(9_999));
         assert!(!state.cleanup_waiting(10_000));
-        assert!(!state.cleanup_waiting(0));
+        assert!(state.cleanup_waiting(0));
+        assert!(!state.cleanup_waiting(10_000 + WAITING_CLOCK_SKEW_MS));
         state.clear_cleanup_waiting();
         assert!(!state.cleanup_waiting(9_999));
     }
@@ -1775,15 +1998,31 @@ mod tests {
             retention_days: NonZeroU16::MIN,
             tiered_retention: false,
         };
+        let index = inventory.snapshots.len() - MAX_PREVIEW_OBJECTS;
+        let digest = [42; 32];
+        Arc::get_mut(&mut inventory.snapshots[index])
+            .unwrap()
+            .references = CachedReferences::Inline(Box::new([digest]));
+        inventory.chunks.push((
+            digest,
+            CleanupObject {
+                key: format!("chunks/{}", "2a".repeat(32)),
+                etag: "stable".into(),
+                bytes: 1,
+                modified_at_ms: 1,
+                kind: CleanupKind::Chunk,
+            },
+        ));
         let first = inventory
             .select(2 * ORPHAN_GRACE_MS, policy, None, &HashMap::new(), true)
             .await
             .unwrap();
-        assert_eq!(first.objects.len(), MAX_PREVIEW_OBJECTS);
+        assert_eq!(first.objects.len(), MAX_PREVIEW_OBJECTS - 1);
+        assert!(first.more_remaining);
         assert_eq!(first.objects.front().unwrap().object.modified_at_ms, 1);
         assert_eq!(
             first.objects.back().unwrap().object.modified_at_ms,
-            MAX_PREVIEW_OBJECTS as i64
+            MAX_PREVIEW_OBJECTS as i64 - 1
         );
         let removed: HashSet<_> = first.objects.iter().map(|entry| &entry.object).collect();
         inventory
@@ -1793,19 +2032,215 @@ mod tests {
             .select(2 * ORPHAN_GRACE_MS, policy, None, &HashMap::new(), true)
             .await
             .unwrap();
-        assert_eq!(next.objects.len(), 2);
+        assert_eq!(next.objects.len(), 4);
+        assert!(!next.more_remaining);
+        assert_eq!(next.objects.back().unwrap().object.kind, CleanupKind::Chunk);
+    }
+
+    #[tokio::test]
+    async fn old_unreferenced_chunks_have_an_independent_limit_and_keep_live_references() {
+        let mut inventory = Inventory::default();
+        let saved = Uuid::new_v4();
+        let shared = [0; 32];
+        inventory.snapshots.push(Arc::new(Snapshot {
+            object: CleanupObject {
+                key: format!("manifests/{saved}.json"),
+                etag: saved.to_string(),
+                bytes: 10,
+                modified_at_ms: 1,
+                kind: CleanupKind::Snapshot,
+            },
+            header: SnapshotHeader {
+                id: saved,
+                source: None,
+                generation: INITIAL_GENERATION,
+                captured_at: 1,
+                published_at: 1,
+            },
+            sandbox: saved,
+            references: CachedReferences::Inline(Box::new([shared])),
+        }));
+        for i in 0..=MAX_PREVIEW_ORPHANS + 1 {
+            let key = format!("chunks/{i:064x}");
+            let object = CleanupObject {
+                etag: key.clone(),
+                key,
+                bytes: 4 * crate::backup::MIB,
+                modified_at_ms: 1,
+                kind: CleanupKind::Chunk,
+            };
+            let mut digest = [0; 32];
+            digest[..8].copy_from_slice(&(i as u64).to_le_bytes());
+            inventory.chunks.push((digest, object));
+        }
+        let kept = inventory.chunks[0].1.clone();
+        let policy = CleanupPolicy {
+            retention_days: NonZeroU16::MIN,
+            tiered_retention: false,
+        };
+        let journal = HashMap::from([(kept.clone(), CleanupReason::Deleted)]);
+        let selected = inventory
+            .select(2 * ORPHAN_GRACE_MS, policy, None, &journal, true)
+            .await
+            .unwrap();
+        assert_eq!(selected.safety_stop, None);
+        assert!(selected.more_remaining);
+        assert_eq!(selected.objects.len(), MAX_PREVIEW_ORPHANS);
+        assert!(!selected.objects.iter().any(|entry| entry.object == kept));
+        assert!(!selected.explained_chunks.contains_key(&kept));
     }
 
     #[test]
-    fn large_unattributed_orphans_trip_the_byte_stop_without_snapshot_deletions() {
-        let totals = CleanupTotals {
+    fn the_byte_threshold_still_applies_to_unexplained_backup_deletions() {
+        let stored = CleanupTotals {
+            snapshots: 3,
             bytes: 100,
             ..Default::default()
         };
+        let unexplained = CleanupTotals {
+            snapshots: 1,
+            bytes: 51,
+            ..Default::default()
+        };
         assert_eq!(
-            cleanup_safety_stop(totals, totals),
+            cleanup_safety_stop(stored, unexplained),
             Some(CleanupStopReason::MoreThanHalfOfBytes)
         );
+    }
+
+    #[test]
+    fn the_journal_budget_takes_whole_manifest_groups() {
+        let mut budget = RunCost::default();
+        let group = RunCost {
+            objects: 4001,
+            journal_bytes: CHUNK_JOURNAL_LIMIT / 3 + 1,
+        };
+        assert!(budget.admit(group));
+        assert!(budget.admit(group));
+        assert!(!budget.admit(group));
+        assert_eq!(budget.objects, 8002);
+        assert!(budget.admit(RunCost {
+            objects: 4,
+            journal_bytes: 1024
+        }));
+    }
+
+    #[test]
+    fn sixty_days_of_five_minute_backups_reach_steady_storage() {
+        const TICKS_PER_DAY: i64 = 288;
+        const TICK_MS: i64 = 300_000;
+        const RETENTION: i64 = 7 * ORPHAN_GRACE_MS;
+        const DAYS: i64 = 60;
+        const OUTAGE: i64 = 14;
+        let policy = CleanupPolicy {
+            retention_days: NonZeroU16::new(7).unwrap(),
+            tiered_retention: true,
+        };
+        let shard = CleanupObject {
+            key: format!("chunks/{}", "f".repeat(64)),
+            etag: format!("\"{}\"", "a".repeat(32)),
+            bytes: crate::backup::CHUNK,
+            modified_at_ms: 1,
+            kind: CleanupKind::Chunk,
+        };
+        let journal_bytes = journal_size(&shard, CleanupReason::RetentionSchedule).unwrap();
+        for sandboxes in [12, 50, 100] {
+            for changes in [1, 4] {
+                // Identical schedules across independent sandboxes allow the
+                // real retention function to run on a single representative
+                // timeline. Each backup contributes its actual object-group
+                // cost; each change is a distinct chunk in this workload.
+                let one_sandbox = Uuid::new_v4();
+                let mut slots = Vec::new();
+                let mut stored = Vec::new();
+                let mut rounds_per_day = Vec::new();
+                let mut seconds_per_day = Vec::new();
+                for day in 1..=DAYS {
+                    let now = day * ORPHAN_GRACE_MS;
+                    slots.extend((now - ORPHAN_GRACE_MS..now).step_by(TICK_MS as usize));
+                    assert!(slots.len() >= TICKS_PER_DAY as usize);
+                    let mut rounds = 0;
+                    let mut seconds = 0.0;
+                    if day > OUTAGE {
+                        let mut keep = Keep::new(now, now - RETENTION, policy.tiered_retention);
+                        let key = |slot| ManifestKey {
+                            id: Uuid::from_u128(slot as u128),
+                            source: Some(one_sandbox),
+                        };
+                        let mut historic = HashSet::new();
+                        for &slot in &slots {
+                            let protected = keep.register(
+                                key(slot),
+                                one_sandbox,
+                                INITIAL_GENERATION,
+                                true,
+                                SnapshotTime {
+                                    captured_at: slot as u64,
+                                    published_at: Some(slot),
+                                },
+                            );
+                            if slot >= now - ORPHAN_GRACE_MS || protected {
+                                historic.insert(slot);
+                            }
+                        }
+                        let retained = keep.retained();
+                        let retired_slots = slots
+                            .iter()
+                            .filter(|&&slot| {
+                                !historic.contains(&slot) && !retained.contains(&key(slot))
+                            })
+                            .count();
+                        let mut pending = retired_slots * sandboxes;
+                        let mut manifests = slots.len() * sandboxes;
+                        while pending > 0 {
+                            let mut count = 0;
+                            let mut run = RunCost::default();
+                            while count < pending
+                                && run.admit(RunCost {
+                                    objects: changes + 1,
+                                    journal_bytes: changes * journal_bytes,
+                                })
+                            {
+                                count += 1;
+                            }
+                            assert!(count > 0);
+                            rounds += 1;
+                            // Estimate two scans with 16 readers and deletes
+                            // with 8 workers at a 50 ms request RTT, plus the
+                            // real transfer window between delete batches.
+                            let scans = 2 * manifests.div_ceil(INVENTORY_CONCURRENCY);
+                            let delete_waves = run.objects.div_ceil(DELETE_CONCURRENCY);
+                            let batches = run.objects.div_ceil(BATCH_OBJECTS);
+                            seconds += (scans + delete_waves) as f64 * 0.05
+                                + batches as f64 * TRANSFER_WINDOW.as_secs_f64();
+                            manifests -= count;
+                            pending -= count;
+                        }
+                        slots.retain(|&slot| {
+                            historic.contains(&slot) || retained.contains(&key(slot))
+                        });
+                    }
+                    stored.push(
+                        slots.len() * sandboxes * (changes * crate::backup::CHUNK as usize + 1024),
+                    );
+                    rounds_per_day.push(rounds);
+                    seconds_per_day.push(seconds);
+                }
+                let steady = *stored.last().unwrap();
+                assert!(stored[OUTAGE as usize - 1] > steady * 5);
+                assert!(stored[45..].iter().all(|&bytes| bytes == steady));
+                assert!(rounds_per_day[OUTAGE as usize] > 1);
+                println!(
+                    "{sandboxes:3} sandboxes, {changes} chunks/backup: peak {:.1} GiB, steady {:.1} GiB; catch-up {} rounds/{:.1} s, steady {} rounds/{:.1} s per day (model)",
+                    *stored.iter().max().unwrap() as f64 / (1_u64 << 30) as f64,
+                    steady as f64 / (1_u64 << 30) as f64,
+                    rounds_per_day[OUTAGE as usize],
+                    seconds_per_day[OUTAGE as usize],
+                    rounds_per_day[DAYS as usize - 1],
+                    seconds_per_day[DAYS as usize - 1],
+                );
+            }
+        }
     }
 
     #[tokio::test]
@@ -1913,6 +2348,7 @@ mod tests {
             by_reason: CleanupReasonTotals::default(),
             stored: CleanupTotals::default(),
             safety_stop: None,
+            more_remaining: false,
             registrations: None,
             allow_threshold_override: false,
         };
@@ -1923,6 +2359,7 @@ mod tests {
             }]),
             stored: CleanupTotals::default(),
             safety_stop: None,
+            more_remaining: false,
             explained_chunks: HashMap::new(),
         };
         assert!(!valid_retirement_claims(&preview, &selected));

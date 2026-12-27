@@ -98,9 +98,12 @@ enum Command {
         sandbox_id: String,
         #[arg(long, env = "PP_BACKUP_HOST_ID")]
         host_id: String,
-        /// Runtime catalog used to verify the sandbox is absent or deleted.
+        /// Runtime catalog used to verify the sandbox was deleted.
         #[arg(long, default_value = "paperplanes.sqlite3")]
         database: PathBuf,
+        /// Confirm a deletion for an ID absent from the selected catalog.
+        #[arg(long)]
+        force: bool,
     },
     /// Undo a standalone sandbox deletion marker for future backup cleanup.
     BackupUnmarkDeleted {
@@ -561,12 +564,24 @@ async fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
             sandbox_id,
             host_id,
             database,
+            force,
         } => {
             let id = sandbox_id.parse()?;
-            if Store::has_undeleted_sandbox(&database, INSTALLATION_ACCOUNT, id)? {
-                return Err(
-                    io::Error::other("sandbox is still present in the runtime catalog").into(),
-                );
+            match Store::sandbox_deleted(&database, INSTALLATION_ACCOUNT, id)? {
+                Some(true) => {}
+                Some(false) => {
+                    return Err(io::Error::other(
+                        "sandbox is still present in the runtime catalog",
+                    )
+                    .into());
+                }
+                None if force => {}
+                None => {
+                    return Err(io::Error::other(
+                        "sandbox is unknown to this runtime catalog; confirm with --force",
+                    )
+                    .into());
+                }
             }
             pp_server::mark_standalone_backup_deleted(id, &host_id)
                 .await

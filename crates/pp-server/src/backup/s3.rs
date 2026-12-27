@@ -9,7 +9,8 @@ use aws_sdk_s3::{
         ConfigBag, Intercept, RequestChecksumCalculation, ResponseChecksumValidation,
         RuntimeComponents, interceptors::BeforeDeserializationInterceptorContextRef,
     },
-    primitives::{ByteStream, DateTime, DateTimeFormat},
+    error::ProvideErrorMetadata,
+    primitives::{ByteStream, DateTime, DateTimeFormat, SdkBody},
     types::ServerSideEncryption,
 };
 use pp_api::{BackupError, BackupOwner, BackupProcess, BackupRegistration, StateSnapshots};
@@ -243,39 +244,47 @@ impl S3 {
         etag: Option<&str>,
         generation: Option<NonZeroU64>,
     ) -> Result<bool, MutationError> {
-        let put = self.prepare_put(key, data, content_type);
-        let put = if let Some(generation) = generation {
-            put.metadata(GENERATION, generation.to_string())
-        } else {
-            put
-        };
-        let put = match etag {
-            Some(etag) => put.if_match(etag),
-            None => put.if_none_match("*"),
-        };
-        #[cfg(test)]
-        self.put_requests
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        match put
-            .customize()
-            .config_override(single_attempt())
-            .send()
-            .await
-        {
-            Ok(_) => Ok(true),
-            Err(error)
-                if error
-                    .raw_response()
-                    .is_some_and(|r| r.status().as_u16() == 412) =>
+        let data = SdkBody::from(data);
+        let mut backoff = MutationBackoff::default();
+        loop {
+            let stream = ByteStream::new(data.try_clone().expect("in-memory S3 body"));
+            let put = self.prepare_put(key, stream, content_type);
+            let put = if let Some(generation) = generation {
+                put.metadata(GENERATION, generation.to_string())
+            } else {
+                put
+            };
+            let put = match etag {
+                Some(etag) => put.if_match(etag),
+                None => put.if_none_match("*"),
+            };
+            #[cfg(test)]
+            self.put_requests
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            match put
+                .customize()
+                .config_override(single_attempt())
+                .send()
+                .await
             {
-                Ok(false)
+                Ok(_) => return Ok(true),
+                Err(error) => {
+                    let code = error
+                        .as_service_error()
+                        .and_then(ProvideErrorMetadata::code);
+                    let status = error.raw_response().map(|r| r.status().as_u16());
+                    if status == Some(412) {
+                        return Ok(false);
+                    }
+                    let failure = MutationError::from_response(
+                        code,
+                        status.filter(|_| error.as_service_error().is_some()),
+                    );
+                    if failure != MutationError::SlowDown || !backoff.wait().await {
+                        return Err(failure);
+                    }
+                }
             }
-            Err(error) => Err(MutationError::from_response(
-                error
-                    .as_service_error()
-                    .and_then(|_| error.raw_response())
-                    .map(|r| r.status().as_u16()),
-            )),
         }
     }
 
@@ -547,9 +556,17 @@ impl S3 {
             })
             .await;
         if result == Err(BackupError::Unavailable) {
-            tracing::error!(operation = %id, gc, "could not confirm state backup coordination");
+            let key = format!("{}{COORDINATION}", self.prefix);
+            let observed = self.read_coordination(&key).await;
+            if !observed
+                .is_ok_and(|(state, _)| state.entries(gc).iter().any(|entry| entry.holder() == id))
+            {
+                tracing::error!(operation = %id, gc, "could not confirm state backup coordination");
+                result?;
+            }
+        } else {
+            result?;
         }
-        result?;
         Ok(Guard {
             store: self,
             id,
@@ -741,10 +758,14 @@ impl S3 {
         };
         // Retirement evidence participates in the cleanup revision, just like pins.
         let mut guard = self.transfer_as(None).await?;
-        let put = self
-            .conditional_put(&key, Vec::new(), "application/octet-stream", None, None)
-            .await;
-        let result = guard.finish_mutation(put.map(drop));
+        let result = if self.account.is_none() && expired_at_ms.is_none() {
+            guard.refresh_standalone_marker(&key).await
+        } else {
+            let put = self
+                .conditional_put(&key, Vec::new(), "application/octet-stream", None, None)
+                .await;
+            guard.finish_mutation(put.map(drop))
+        };
         let release = guard.release().await;
         result.and(release)
     }
@@ -881,7 +902,7 @@ impl S3 {
     fn prepare_put(
         &self,
         key: &str,
-        data: Vec<u8>,
+        data: impl Into<ByteStream>,
         content_type: &'static str,
     ) -> aws_sdk_s3::operation::put_object::builders::PutObjectFluentBuilder {
         let put = self
@@ -890,7 +911,7 @@ impl S3 {
             .bucket(&self.bucket)
             .key(key)
             .content_type(content_type)
-            .body(ByteStream::from(data));
+            .body(data.into());
         match &self.encryption {
             Encryption::Bucket => put,
             Encryption::Aes256 => put.server_side_encryption(ServerSideEncryption::Aes256),
@@ -901,29 +922,78 @@ impl S3 {
     }
 
     async fn delete(&self, key: &str) -> Result<(), MutationError> {
-        self.client
-            .delete_object()
-            .bucket(&self.bucket)
-            .key(key)
-            .customize()
-            .config_override(single_attempt())
-            .send()
+        self.conditional_delete(key, None)
             .await
-            .map(drop)
-            .map_err(|error| {
-                MutationError::from_response(
-                    error
+            .and_then(|deleted| deleted.then_some(()).ok_or(MutationError::Conflict))
+    }
+
+    async fn conditional_delete(
+        &self,
+        key: &str,
+        etag: Option<&str>,
+    ) -> Result<bool, MutationError> {
+        let mut backoff = MutationBackoff::default();
+        loop {
+            let response = self
+                .client
+                .delete_object()
+                .bucket(&self.bucket)
+                .key(key)
+                .set_if_match(etag.map(str::to_owned))
+                .customize()
+                .config_override(single_attempt())
+                .send()
+                .await;
+            match response {
+                Ok(_) => return Ok(true),
+                Err(error) => {
+                    let code = error
                         .as_service_error()
-                        .and_then(|_| error.raw_response())
-                        .map(|r| r.status().as_u16()),
-                )
-            })
+                        .and_then(ProvideErrorMetadata::code);
+                    let status = error.raw_response().map(|r| r.status().as_u16());
+                    if status == Some(412) {
+                        return Ok(false);
+                    }
+                    let failure = MutationError::from_response(
+                        code,
+                        status.filter(|_| error.as_service_error().is_some()),
+                    );
+                    if failure != MutationError::SlowDown || !backoff.wait().await {
+                        return Err(failure);
+                    }
+                }
+            }
+        }
     }
 }
 
 impl Guard<'_> {
     pub(super) async fn put_chunk(&self, digest: &str, data: Vec<u8>) -> Result<bool, BackupError> {
         self.store.put_chunk(digest, data).await
+    }
+
+    async fn refresh_standalone_marker(&mut self, key: &str) -> Result<(), BackupError> {
+        for _ in 0..COORDINATION_ATTEMPTS {
+            let etag = match self.store.get_object(key, 128).await {
+                Ok(object) => Some(object.etag.ok_or(BackupError::Corrupt)?),
+                Err(BackupError::Missing) => None,
+                Err(error) => return Err(error),
+            };
+            let put = self
+                .store
+                .conditional_put(
+                    key,
+                    Uuid::new_v4().as_bytes().to_vec(),
+                    "application/octet-stream",
+                    etag.as_deref(),
+                    None,
+                )
+                .await;
+            if self.finish_mutation(put)? {
+                return Ok(());
+            }
+        }
+        Err(BackupError::Busy)
     }
 
     pub(super) async fn verify_manifest_chunks(
@@ -1034,47 +1104,74 @@ impl Guard<'_> {
     }
 
     async fn release_revision(self) -> Result<Uuid, BackupError> {
-        if self.unresolved_write {
-            if self.gc {
-                let update = self.store.update_coordination::<BackupError>(|state| {
-                    if let Some(Registration::Timed { holder, extra, .. }) = state.gc.as_mut()
-                        && *holder == self.id
-                    {
-                        extra.insert(
-                            "unconfirmed_write".to_owned(),
-                            serde_json::Value::Bool(true),
-                        );
-                    }
-                    Ok(())
-                });
-                let _ = tokio::time::timeout(Duration::from_secs(1), update).await;
+        self.release_revision_until(tokio::time::Instant::now() + OP_TIMEOUT)
+            .await
+    }
+
+    async fn release_revision_until(
+        self,
+        deadline: tokio::time::Instant,
+    ) -> Result<Uuid, BackupError> {
+        if !self.unresolved_write {
+            let released = tokio::time::timeout_at(deadline, self.try_release()).await;
+            if let Ok(Ok(revision)) = released {
+                return Ok(revision);
             }
-            tracing::error!(operation = %self.id, gc = self.gc, "state backup coordination retained after an unacknowledged S3 write");
-            return Err(BackupError::Unavailable);
         }
-        let result = self
-            .store
-            .update_coordination_revision(|state| {
-                if self.gc {
-                    if state.gc.as_ref().map(Registration::holder) != Some(self.id) {
-                        return Err(BackupError::Corrupt);
-                    }
-                    state.gc = None;
-                } else {
-                    let index = state
-                        .transfers
-                        .iter()
-                        .position(|entry| entry.holder() == self.id)
-                        .ok_or(BackupError::Corrupt)?;
-                    state.transfers.swap_remove(index);
+        if self.gc {
+            let update = self.store.update_coordination::<BackupError>(|state| {
+                let Some(Registration::Timed { holder, extra, .. }) = state.gc.as_mut() else {
+                    return Err(BackupError::Busy);
+                };
+                if *holder != self.id {
+                    return Err(BackupError::Busy);
                 }
+                extra.insert(
+                    "unconfirmed_write".to_owned(),
+                    serde_json::Value::Bool(true),
+                );
                 Ok(())
-            })
-            .await;
-        if let Err(error) = result {
-            tracing::error!(operation = %self.id, gc = self.gc, ?error, "could not release state backup coordination");
+            });
+            let _ = tokio::time::timeout(Duration::from_secs(1), update).await;
         }
-        result
+        tracing::error!(operation = %self.id, gc = self.gc, "could not confirm state backup coordination release");
+        Err(BackupError::Unavailable)
+    }
+
+    async fn try_release(&self) -> Result<Uuid, BackupError> {
+        let key = format!("{}{COORDINATION}", self.store.prefix);
+        let mut attempted = None;
+        for _ in 0..=COORDINATION_ATTEMPTS {
+            let (mut state, etag) = self.store.read_coordination(&key).await?;
+            let index = state
+                .entries(self.gc)
+                .iter()
+                .position(|entry| entry.holder() == self.id);
+            let Some(index) = index else {
+                // The last release may have committed even if its reply was lost.
+                // Reuse a scan only if we can prove the revision is ours.
+                return attempted.ok_or(BackupError::Corrupt);
+            };
+            if self.gc {
+                state.gc = None;
+            } else {
+                state.transfers.swap_remove(index);
+            }
+            let revision = Uuid::new_v4();
+            state.revision = revision;
+            let body = serde_json::to_vec(&state).map_err(|_| BackupError::Corrupt)?;
+            match self
+                .store
+                .conditional_put(&key, body, "application/json", etag.as_deref(), None)
+                .await
+            {
+                Ok(true) => return Ok(revision),
+                Ok(false) | Err(MutationError::Conflict | MutationError::SlowDown) => {}
+                Err(MutationError::Unconfirmed) => attempted = Some(revision),
+                Err(error) => return Err(error.backup_error()),
+            }
+        }
+        Err(BackupError::Unavailable)
     }
 }
 
@@ -1202,11 +1299,15 @@ enum MutationError {
     Conflict,
     Denied,
     Refused,
+    SlowDown,
     Unconfirmed,
 }
 
 impl MutationError {
-    fn from_response(status: Option<u16>) -> Self {
+    fn from_response(code: Option<&str>, status: Option<u16>) -> Self {
+        if code == Some("SlowDown") && status == Some(503) {
+            return Self::SlowDown;
+        }
         match status {
             Some(401 | 403) => Self::Denied,
             Some(409) => Self::Conflict,
@@ -1216,7 +1317,24 @@ impl MutationError {
     }
 
     fn backup_error(self) -> BackupError {
-        BackupError::Unavailable
+        match self {
+            Self::SlowDown => BackupError::Busy,
+            _ => BackupError::Unavailable,
+        }
+    }
+}
+
+#[derive(Default)]
+struct MutationBackoff(u32);
+
+impl MutationBackoff {
+    async fn wait(&mut self) -> bool {
+        if self.0 == 3 {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(25 << self.0)).await;
+        self.0 += 1;
+        true
     }
 }
 
@@ -1230,6 +1348,8 @@ fn single_attempt() -> aws_sdk_s3::config::Builder {
     aws_sdk_s3::config::Builder::new().retry_config(RetryConfig::standard().with_max_attempts(1))
 }
 
+#[cfg(test)]
+mod gc_fault_tests;
 #[cfg(test)]
 mod recovery_tests;
 
