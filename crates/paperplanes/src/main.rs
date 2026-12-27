@@ -630,7 +630,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
             retained_cutover_hold,
         } => {
             if retained_cutover_hold {
-                println!("{}", u8::from(cfg!(target_os = "linux")));
+                println!("{}", if cfg!(target_os = "linux") { 2 } else { 0 });
                 return Ok(());
             }
             #[cfg(target_os = "linux")]

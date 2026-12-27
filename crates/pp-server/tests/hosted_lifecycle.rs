@@ -1984,6 +1984,55 @@ async fn a_completed_capture_cannot_release_a_retained_disk_during_cutover() {
 }
 
 #[cfg(target_os = "linux")]
+#[tokio::test]
+async fn hosted_delete_rejects_customer_mutations_during_retained_cutover() {
+    let hold = "PP_ADDITIONAL_RETAINED_CUTOVER_HOLD";
+    let child = "PP_TEST_HOSTED_DELETE_HOLD";
+    let dir = tempfile::tempdir().unwrap();
+    if std::env::var_os(child).is_none() {
+        let marker = dir.path().join("retained-cutover.json");
+        std::fs::write(&marker, b"operation").unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "hosted_delete_rejects_customer_mutations_during_retained_cutover",
+                "--nocapture",
+            ])
+            .env(child, "1")
+            .env(hold, marker)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed; 0 failed"),
+            "{stdout}{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+
+    let db = dir.path().join("runtime.sqlite");
+    let routers = open(&db, 2).await;
+    let app = &routers.management;
+    let ready = ready(posted(app, CREATE_PATH, MANAGEMENT, unique_create(0, 60)).await);
+    let delete = wire::Delete {
+        target: ready.target,
+        operation_id: "cutover-delete".into(),
+        originating_key_id: "key-1".into(),
+        budget: budget(),
+    };
+    let response = request(app, "POST", DELETE_PATH, DELETE, &delete).await;
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    let body = to_bytes(response.into_body(), 4096).await.unwrap();
+    let error: wire::HostedError = serde_json::from_slice(&body).unwrap();
+    assert_eq!(error.code, "conflict");
+
+    std::fs::remove_file(std::env::var_os(hold).unwrap()).unwrap();
+    let outcome: DeleteOutcome = posted(app, DELETE_PATH, DELETE, delete).await;
+    assert!(matches!(outcome, DeleteOutcome::Absent { .. }));
+}
+
+#[cfg(target_os = "linux")]
 async fn check_stop_disk_case(case: StopDiskCase) {
     use StopDiskCase::*;
     use axum::{Json, routing::post};

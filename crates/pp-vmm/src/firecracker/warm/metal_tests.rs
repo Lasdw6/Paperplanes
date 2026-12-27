@@ -155,6 +155,48 @@ fn warm_create_cold_boots_while_template_preparation_is_blocked() {
     vmm.shutdown_warm_pool().unwrap();
 }
 
+#[test]
+#[ignore = "requires Firecracker, KVM and an isolated root-owned test fixture"]
+fn retained_hold_allows_real_warm_template_cleanup_and_node_restart() {
+    let fixture = Fixture::from_env();
+    let hold = "PP_ADDITIONAL_RETAINED_CUTOVER_HOLD";
+    if env::var_os("PP_WARM_POOL_RETAINED_HOLD_CHILD").is_none() {
+        let marker = tempfile::NamedTempFile::new_in(&fixture.directory).unwrap();
+        let status = Command::new(env::current_exe().unwrap())
+            .args([
+                "--ignored",
+                "--exact",
+                "firecracker::warm::metal_tests::retained_hold_allows_real_warm_template_cleanup_and_node_restart",
+            ])
+            .env("PP_WARM_POOL_RETAINED_HOLD_CHILD", "1")
+            .env(hold, marker.path())
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+
+    assert!(crate::retained_cutover_held());
+    let vmm = fixture.open();
+    let (profile, _) = profile_and_config(&vmm);
+    let slot = vmm.warm.prepare_profile(&vmm, &profile, false).unwrap();
+    assert!(slot.cache.lock().unwrap().base.is_some());
+    assert!(vmm.machines().unwrap().is_empty());
+    assert_eq!(fs::read_dir(fixture.jails()).unwrap().count(), 0);
+    vmm.shutdown_warm_pool().unwrap();
+    drop(vmm);
+
+    let vmm = fixture.open();
+    let (profile, config) = profile_and_config(&vmm);
+    vmm.prepare_warm_profiles(&[]).unwrap();
+    let id = start(&vmm, &profile, &config);
+    assert_eq!(vmm.inventory().unwrap(), vec![id]);
+    vmm.delete(id).unwrap();
+    assert!(vmm.inventory().unwrap().is_empty());
+    assert_eq!(fs::read_dir(fixture.jails()).unwrap().count(), 0);
+    vmm.shutdown_warm_pool().unwrap();
+}
+
 fn profile_and_config(vmm: &Firecracker) -> (Profile, MachineConfig) {
     let mut profile = pp_profile::built_in_profiles().unwrap().remove(0);
     profile.resources.memory_mb = 256_u32.try_into().unwrap();

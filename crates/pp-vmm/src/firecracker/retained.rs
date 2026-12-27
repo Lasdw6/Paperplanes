@@ -355,6 +355,31 @@ impl Firecracker {
         Ok(true)
     }
 
+    pub(super) fn check_retained_delete_during_cutover(&self, id: Uuid) -> Result<(), VmmError> {
+        let _disks = self.retained.lock().map_err(lock_error)?;
+        let parent = fs::symlink_metadata(&self.retained_dir).map_err(driver_error)?;
+        if !parent.is_dir() {
+            return Err(VmmError::Driver("invalid retained disk directory".into()));
+        }
+        let dir = self.retained_dir.join(id.to_string());
+        for path in [
+            &dir,
+            &dir.with_extension("deleting"),
+            &dir.with_extension("delete.json"),
+        ] {
+            match fs::symlink_metadata(path) {
+                Ok(_) => {
+                    return Err(VmmError::Driver(
+                        "retained disk cutover hold is active".into(),
+                    ));
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(driver_error(error)),
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn delete_retained(&self, id: Uuid) -> Result<(), VmmError> {
         let _disks = self.retained.lock().map_err(lock_error)?;
         self.delete_retained_locked(id)

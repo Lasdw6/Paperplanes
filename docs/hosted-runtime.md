@@ -219,9 +219,10 @@ recovery because Pilot uses them as receipts for spent operation IDs.
 
 ### Clear a recovery-required operation
 
-If the retained disk mount cannot be read during rollback, Pilot reports
-recovery required while the runtime stays fenced. Restore access to the mount
-and let the host operations timer retry the rollback. The executor verifies
+If the retained disk mount or an individual archive file cannot be read
+during cutover or rollback, Pilot reports recovery required while the runtime
+stays fenced. Restore access to the affected storage and let the host
+operations timer retry the rollback. The executor verifies
 the retained archives before restarting the old runtime. Use the steps below
 if recovery still needs operator intervention.
 

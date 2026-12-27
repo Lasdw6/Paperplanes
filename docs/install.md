@@ -952,6 +952,13 @@ compatible and both runtime builds support the durable retained-disk hold.
 The executor from the installed runtime runs the upgrade, so an upgrade
 starting from alpha.23 still uses alpha.23's drain requirements.
 
+Both runtime binaries must report retained-hold protocol 2. The new node can
+build and clean up warm templates while the hold protects retained archives.
+Alpha.23 ignores the hold file and performs its normal warm-pool cleanup.
+It cannot take part in a cutover that keeps retained disks. A binary reporting
+protocol 1 can deny its own template cleanup during cutover, so the executor
+also excludes it from retained-disk upgrades and held rollback.
+
 A schema-changing upgrade waits until retained disks are released. A required
 final backup that cannot finish can hold the disk indefinitely. Let the final
 backup finish and enable disk release. If the old bucket is unavailable, point

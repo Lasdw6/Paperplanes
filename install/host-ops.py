@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Execute a pinned host operation received by the local Pilot."""
 
+import errno
 import fcntl
 import hashlib
 import http.client
@@ -81,7 +82,7 @@ class RetainedArchiveUncertain(RuntimeError):
     """The node is offline and restarting it could change an unverified archive."""
 
 
-class RetainedMountUnavailable(RetainedArchiveUncertain):
+class RetainedStorageUnavailable(RetainedArchiveUncertain):
     """The archive inventory could not be read and can be retried."""
 
 
@@ -596,7 +597,7 @@ def clear_orphaned_retained_hold(operation):
 def supports_retained_hold(binary):
     result = subprocess.run((binary, "version", "--retained-cutover-hold"),
                             check=False, capture_output=True, text=True, timeout=15)
-    return result.returncode == 0 and result.stdout.strip() == "1"
+    return result.returncode == 0 and result.stdout.strip() == "2"
 
 
 def retained_hold_supported(work):
@@ -750,6 +751,10 @@ def blockers(*, include_node=True, release=None, hold_supported=False, reasons=N
                             raise ValueError("invalid final capture receipt")
                 check_retained_archive(path, sandbox, record["disk_mib"])
             except (OSError, TypeError, ValueError, AttributeError, KeyError) as error:
+                if (not include_node and isinstance(error, OSError)
+                        and not isinstance(error, (FileNotFoundError, NotADirectoryError))
+                        and error.errno != errno.ELOOP):
+                    raise RetainedStorageUnavailable(f"Could not read retained archive {sandbox}: {error}") from error
                 retained += 1
                 note(f"{sandbox}: {error}")
     retained += len(archives)
@@ -1058,16 +1063,30 @@ def restore_database(original):
     atomic(DATABASE, prepare, 0o600)
 
 
+def bounded_reason(reason, limit=1024):
+    return reason if len(reason) <= limit else reason[:limit - 3] + "..."
+
+
+def summarize_archive_blockers(reasons):
+    limit = 3
+    summary = [bounded_reason(reason, 256) for reason in reasons[:limit]]
+    if len(reasons) > limit:
+        summary.append(f"{len(reasons) - limit} more blockers")
+    return "\n".join(summary)
+
+
 def check_offline_archives(release, *, hold_supported):
     reasons = []
     try:
         counts = blockers(include_node=False, release=release, hold_supported=hold_supported, reasons=reasons)
+    except RetainedStorageUnavailable:
+        raise
     except (OSError, SandboxMountUnavailable) as error:
-        raise RetainedMountUnavailable(f"Could not read retained archives before restart: {error}") from error
+        raise RetainedStorageUnavailable(f"Could not read retained archives before restart: {error}") from error
     except OP_ERRORS as error:
         raise RetainedArchiveUncertain(f"Could not verify retained archives before restart: {error}") from error
     if any(counts.values()):
-        raise RetainedArchiveUncertain("\n".join(reasons))
+        raise RetainedArchiveUncertain(summarize_archive_blockers(reasons))
 
 
 def restore(work, releases, baseline):
@@ -1224,7 +1243,7 @@ def execute(request, *, accepted_deadline=None):
         return cutoff is not None and time.time() * 1000 >= cutoff
 
     def finish(phase, reason, counts=None, await_pilot=False):
-        result = {"phase": phase, "reason": reason, "blockers": counts}
+        result = {"phase": phase, "reason": bounded_reason(reason), "blockers": counts}
         if await_pilot:
             result["await_pilot"] = True
         save(final, result)
@@ -1387,7 +1406,7 @@ def execute(request, *, accepted_deadline=None):
                 check_offline_archives(ReleaseCompat.load(work / "upgrade-compat.json"), hold_supported=True)
             baseline = json.loads(prepared.read_text())
             restore(work, releases, baseline)
-        except RetainedMountUnavailable as error:
+        except RetainedStorageUnavailable as error:
             recovery_required(error, retry_rollback=True)
             return
         except OP_ERRORS as error:
@@ -1407,7 +1426,7 @@ def execute(request, *, accepted_deadline=None):
     def recovery_required(error, *, retry_rollback=False):
         if retry_rollback:
             save(retry_retained_rollback, True)
-            print(f"Host operation {operation} will retry rollback when the retained mount is readable: {error}",
+            print(f"Host operation {operation} will retry rollback when the retained storage is readable: {error}",
                   file=sys.stderr)
         else:
             if retry_retained_rollback.exists():
@@ -1421,7 +1440,7 @@ def execute(request, *, accepted_deadline=None):
             except OP_ERRORS as fence_error:
                 print(f"Host operation {operation} could not stop the runtime: {fence_error}", file=sys.stderr)
         save(status.with_suffix(".result.json"),
-             {"phase": "recovery_required", "reason": "recovery_required" if retry_rollback else str(error)}, 0o644)
+             {"phase": "recovery_required", "reason": "recovery_required" if retry_rollback else bounded_reason(str(error))}, 0o644)
         progress("recovery_required")
 
     try:
@@ -1493,7 +1512,7 @@ def execute(request, *, accepted_deadline=None):
             if request.get("protocol") == PROTOCOL:
                 result = {"phase": "draining", "blockers": counts, "admission": "drained"}
                 if reasons:
-                    result["reason"] = reasons[0]
+                    result["reason"] = bounded_reason(reasons[0])
                 save(status.with_suffix(".result.json"), result, 0o644)
             for reason in reasons:
                 print(f"Host operation {operation} is waiting: {reason}", file=sys.stderr)
@@ -1523,7 +1542,7 @@ def execute(request, *, accepted_deadline=None):
             cancel()
     except RetainedArchiveUncertain as error:
         if ((STATE / "runtime-offline").exists()
-                and (isinstance(error, RetainedMountUnavailable) or not (work / "db-ready").exists())):
+                and (isinstance(error, RetainedStorageUnavailable) or not (work / "db-ready").exists())):
             begin_rollback(str(error))
         else:
             recovery_required(error)

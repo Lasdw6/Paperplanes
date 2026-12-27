@@ -1,4 +1,5 @@
 import contextlib
+import errno
 import hashlib
 import importlib.util
 import io
@@ -32,6 +33,13 @@ class HostOperationsTest(unittest.TestCase):
     def test_retained_hold_probe_runs_the_built_runtime(self):
         binary = Path(os.environ["PP_TEST_RUNTIME_BINARY"]).resolve(strict=True)
         self.assertTrue(ops.supports_retained_hold(binary))
+
+    def test_retained_hold_probe_refuses_protocol_with_blanket_delete_guard(self):
+        with patch.object(ops.subprocess, "run") as run:
+            for output, supported in (("0\n", False), ("1\n", False), ("2\n", True)):
+                with self.subTest(output=output):
+                    run.return_value = subprocess.CompletedProcess([], 0, stdout=output)
+                    self.assertEqual(ops.supports_retained_hold(Path("paperplanes")), supported)
 
     def test_shared_inbox_boundaries(self):
         vectors = json.loads(Path(__file__).with_name("host-upgrade-vectors.json").read_text())
@@ -918,6 +926,82 @@ class CutoverTest(unittest.TestCase):
         self.assertFalse(active.exists())
         self.assertFalse(work.exists())
         self.assertEqual(self.retained_state(sandbox, archive), before)
+
+    def test_archive_file_io_error_after_file_replacement_retries_rollback(self):
+        self.assert_archive_io_retries(while_verifying=False)
+
+    def test_archive_file_io_error_during_rollback_retries_rollback(self):
+        self.assert_archive_io_retries(while_verifying=True)
+
+    def assert_archive_io_retries(self, *, while_verifying):
+        sandbox, archive = self.seed_retained_disk()
+        before = self.retained_state(sandbox, archive)
+        self.request.update(protocol=2, account_id="a", host_id="h")
+        install, read = ops.install, ops.read_archive_record
+        unavailable = False
+
+        def install_candidate(path, source, mode):
+            nonlocal unavailable
+            install(path, source, mode)
+            if not while_verifying and path == self.runtime and path.read_bytes() == NEW:
+                unavailable = True
+
+        def health(*_, rollback=False):
+            nonlocal unavailable
+            if while_verifying and not rollback:
+                unavailable = True
+                raise RuntimeError("injected candidate verification failure")
+
+        def read_archive(path):
+            if unavailable and path == archive / "retain.json":
+                raise OSError(errno.EIO, "retained marker read error", str(path))
+            return read(path)
+
+        self.healthy.side_effect = health
+        with (patch.object(ops, "install", side_effect=install_candidate),
+              patch.object(ops, "read_archive_record", side_effect=read_archive)):
+            with patch.object(ops, "read_request", return_value=self.request):
+                ops.poll_inbox()
+            self.assertEqual(self.phase(), "recovery_required")
+            self.assertEqual(self.runtime.read_bytes(), OLD)
+            self.assertEqual(json.loads(self.result.read_bytes()),
+                             {"phase": "recovery_required", "reason": "recovery_required"})
+            self.assertTrue((self.state / "runtime-offline").exists())
+            self.assertEqual(ops.retained_hold_owner(), OPERATION)
+            ops.poll_inbox()
+            self.assertEqual(self.phase(), "recovery_required")
+            unavailable = False
+            ops.poll_inbox()
+
+        self.assertEqual(self.phase(), "rolled_back")
+        self.assertFalse(ops.already_draining())
+        self.assertIsNone(ops.retained_hold_owner())
+        self.assertFalse((self.state / "runtime-offline").exists())
+        self.assertEqual(self.retained_state(sandbox, archive), before)
+
+    def test_archive_changes_before_commit_block_cutover_and_bound_the_result(self):
+        _, archive = self.seed_retained_disk()
+        self.request.update(protocol=2, account_id="a", host_id="h")
+
+        def probe(*_, **__):
+            if self.runtime.read_bytes() == NEW:
+                for index in range(10):
+                    (archive.parent / f"unexpected-{index}").mkdir(exist_ok=True)
+            return True
+
+        ops.probe_pilot.side_effect = probe
+        self.execute()
+        work = self.state / "work" / OPERATION
+        self.assertFalse((work / "committed").exists())
+        self.assertEqual(self.phase(), "recovery_required")
+        self.assertEqual(self.runtime.read_bytes(), OLD)
+        self.assertEqual(ops.retained_hold_owner(), OPERATION)
+        reason = json.loads(self.result.read_text())["reason"]
+        for index in range(3):
+            self.assertIn(f"unexpected-{index}", reason)
+        self.assertNotIn("unexpected-3", reason)
+        self.assertIn("7 more blockers", reason)
+        self.assertLess(len(reason), 1024)
 
     def test_held_rollback_before_file_replacement_still_verifies_the_mount(self):
         sandbox, archive = self.seed_retained_disk()

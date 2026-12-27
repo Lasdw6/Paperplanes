@@ -1734,9 +1734,16 @@ impl Vmm for Firecracker {
 
     fn delete(&self, id: Uuid) -> Result<(), VmmError> {
         if crate::retained_cutover_held() {
-            return Err(VmmError::Driver(
-                "retained disk cutover hold is active".into(),
-            ));
+            let internal = self.machines()?.get(&id).is_some_and(|vm| {
+                vm.record.owner == Some(MachineOwner::Internal)
+                    && vm.internal.load(Ordering::Acquire)
+            });
+            if !internal {
+                self.check_retained_delete_during_cutover(id)?;
+            }
+            // Under the hold, even a concurrent retirement must leave its
+            // archive for a later delete after cutover.
+            return self.remove_vm(id, true);
         }
         self.remove_vm(id, true)?;
         let retained = self.retained_dir.join(id.to_string());
@@ -4326,7 +4333,7 @@ mod tests {
         assert_eq!(usage.profile.memory, 0);
     }
 
-    fn test_machine_with_process(directory: &Path, process: Process) -> Machine {
+    pub(super) fn test_machine_with_process(directory: &Path, process: Process) -> Machine {
         let profile = pp_profile::built_in_profiles().unwrap().remove(0);
         let id = Uuid::new_v4();
         Machine {
