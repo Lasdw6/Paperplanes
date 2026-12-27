@@ -722,7 +722,7 @@ fn cpu_busy_percent() -> io::Result<u8> {
         Ok((values.into_iter().sum(), idle))
     }
     let before = sample()?;
-    std::thread::sleep(std::time::Duration::from_millis(100));
+    std::thread::sleep(std::time::Duration::from_millis(750));
     let after = sample()?;
     let elapsed = after
         .0

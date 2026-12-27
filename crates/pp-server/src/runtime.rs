@@ -114,7 +114,7 @@ pub(crate) struct Runtime {
     reconciliation_failure_threshold: NonZeroU32,
     storage: Arc<StorageHealth>,
     hosted_enabled: AtomicBool,
-    sleep_enabled: bool,
+    sleep_support: Mutex<Option<(Instant, bool)>>,
     release_hosted_disks: AtomicBool,
     release_cursor: Mutex<Uuid>,
 }
@@ -306,11 +306,6 @@ impl Runtime {
         let storage = Arc::new(StorageHealth::default());
         let reservation_writer = ReservationWriter::start(Arc::clone(&store), Arc::clone(&storage))
             .map_err(StoreError::from)?;
-        let sleep_enabled = matches!(&backend, Backend::Node(_))
-            && matches!(
-                backend.call(NodeRequest::SleepSupported),
-                Ok(NodeReply::SleepSupported(true))
-            );
         let runtime = Self {
             store,
             reservation_writer,
@@ -328,7 +323,7 @@ impl Runtime {
             ),
             storage,
             hosted_enabled,
-            sleep_enabled,
+            sleep_support: Mutex::new(None),
             release_hosted_disks: AtomicBool::new(false),
             release_cursor: Mutex::new(Uuid::nil()),
         };
@@ -1044,11 +1039,23 @@ impl Runtime {
         }
         let policy = self
             .read_store()?
-            .profile_sleep_policy(&sandbox.profile_id)?
+            .sandbox_sleep_policy(sandbox.id)?
             .filter(|policy| policy.enabled)
             .ok_or(VmmError::SleepUnavailable)?;
         self.call_live_vm(NodeRequest::Sleep { id, policy })?;
-        self.power(id)
+        let power = self.power(id)?;
+        let backup = self.backup_policy();
+        if let Some(epoch) = power.parked_at_ms
+            && backup.retention_days.is_some() && backup.hosted == hosted
+        {
+            let account = self.read_store()?.hosted_backup_account(id)?;
+            if account.is_some() == hosted
+                && let Err(error) = self.capture_parked(sandbox, account, epoch)
+            {
+                tracing::warn!(sandbox = %id, %error, "parked disk backup will retry during maintenance");
+            }
+        }
+        Ok(power)
     }
 
     pub(crate) fn wake(
@@ -1064,7 +1071,7 @@ impl Runtime {
         let reply = self
             .call_live_vm(NodeRequest::Wake {
                 id,
-                allow_memory_loss,
+                allow_memory_loss: hosted || allow_memory_loss,
             })
             .map_err(|error| match error {
                 RuntimeError::Driver(VmmError::HostCapacity { .. }) => RuntimeError::WakeCapacity,
@@ -1073,10 +1080,12 @@ impl Runtime {
         let NodeReply::Woke(memory_restored) = reply else {
             return Err(VmmError::Driver("unexpected wake response".into()).into());
         };
+        let boot = self.power(id)?.boot;
         Ok(pp_api::power::WakeResult {
             sandbox,
             memory_restored,
-            boot: self.power(id)?.boot,
+            boot,
+            reason: (!memory_restored && boot > 1).then(|| "memory_checkpoint_unavailable".into()),
         })
     }
 
@@ -1096,7 +1105,24 @@ impl Runtime {
     }
 
     pub(crate) fn sleep_enabled(&self) -> bool {
-        self.sleep_enabled
+        if !matches!(&self.backend, Backend::Node(_)) {
+            return false;
+        }
+        let mut cache = self
+            .sleep_support
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if let Some((checked, supported)) = *cache
+            && checked.elapsed() < Duration::from_secs(2)
+        {
+            return supported;
+        }
+        let supported = matches!(
+            self.backend.call(NodeRequest::SleepSupported),
+            Ok(NodeReply::SleepSupported(true))
+        );
+        *cache = Some((Instant::now(), supported));
+        supported
     }
 
     fn sleeping_slot_credit(&self, profile: &str) -> Result<(u32, u32, u32), RuntimeError> {
@@ -1159,15 +1185,20 @@ impl Runtime {
         })
     }
 
-    pub(crate) fn wake_for_request(&self, id: Uuid) -> Result<(), RuntimeError> {
-        if self.power(id)?.power == pp_api::power::SleepState::Awake {
-            return Ok(());
+    pub(crate) fn wake_for_request(&self, id: Uuid) -> Result<(u64, bool), RuntimeError> {
+        let current = self.power(id)?;
+        if current.power == pp_api::power::SleepState::Awake {
+            return Ok((current.boot, false));
         }
-        self.call_live_vm(NodeRequest::Wake {
+        let NodeReply::Woke(memory_restored) = self.call_live_vm(NodeRequest::Wake {
             id,
-            allow_memory_loss: false,
-        })?;
-        Ok(())
+            allow_memory_loss: true,
+        })?
+        else {
+            return Err(VmmError::Driver("unexpected wake response".into()).into());
+        };
+        let boot = self.power(id)?.boot;
+        Ok((boot, !memory_restored && boot > 1))
     }
 
     pub(crate) fn activity(

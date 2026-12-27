@@ -15,7 +15,7 @@ use axum::{
 };
 use pp_vmm::{VmmError, create_clock_us};
 use runtime::hosted::from_ms;
-use std::sync::Mutex;
+use std::{collections::HashMap, sync::Mutex};
 use tokio::sync::watch;
 
 pub struct HostedDataCredentials {
@@ -41,6 +41,7 @@ struct DataState {
     host: HostedState,
     verifier: Arc<Verifier>,
     active: Arc<Mutex<Vec<Active>>>,
+    wake_holds: Arc<Mutex<WakeHolds>>,
     credentials: Arc<HostedDataCredentials>,
 }
 
@@ -66,6 +67,59 @@ impl Drop for ActiveRegistration {
 struct RequestAccess {
     access: Arc<Access>,
     revoked: watch::Receiver<bool>,
+    wake: Option<Arc<RequestWake>>,
+}
+
+#[derive(Default)]
+struct WakeHolds {
+    total: usize,
+    per_sandbox: HashMap<Uuid, usize>,
+}
+
+struct WakeHold {
+    holds: Arc<Mutex<WakeHolds>>,
+    id: Uuid,
+}
+
+impl WakeHold {
+    fn acquire(holds: &Arc<Mutex<WakeHolds>>, id: Uuid) -> Result<Self, DataFailure> {
+        const HOST_LIMIT: usize = 64;
+        const SANDBOX_LIMIT: usize = 8;
+        let mut count = holds
+            .lock()
+            .map_err(|_| DataFailure::wake_queue("hold_unavailable"))?;
+        if count.total >= HOST_LIMIT
+            || count.per_sandbox.get(&id).copied().unwrap_or(0) >= SANDBOX_LIMIT
+        {
+            return Err(DataFailure::wake_queue("hold_limit"));
+        }
+        *count.per_sandbox.entry(id).or_default() += 1;
+        count.total += 1;
+        Ok(Self {
+            holds: holds.clone(),
+            id,
+        })
+    }
+}
+
+impl Drop for WakeHold {
+    fn drop(&mut self) {
+        let mut count = self.holds.lock().unwrap_or_else(|error| error.into_inner());
+        count.total -= 1;
+        if let std::collections::hash_map::Entry::Occupied(mut entry) =
+            count.per_sandbox.entry(self.id)
+        {
+            *entry.get_mut() -= 1;
+            if *entry.get() == 0 {
+                entry.remove();
+            }
+        }
+    }
+}
+
+struct RequestWake {
+    permit: Mutex<Option<WakeHold>>,
+    ready: Mutex<Option<(u64, bool)>>,
 }
 
 const PREFIX: &str = "/data/v1/sandboxes/";
@@ -123,6 +177,7 @@ pub fn hosted_routers(
         host: state.clone(),
         verifier: Arc::new(verifier),
         active: Arc::new(Mutex::new(Vec::new())),
+        wake_holds: Arc::new(Mutex::new(WakeHolds::default())),
         credentials: Arc::new(config.data),
     };
     Ok(HostedRouters {
@@ -187,8 +242,18 @@ impl DataState {
         request: &RequestAccess,
         timeout: Duration,
     ) -> Result<(), DataFailure> {
-        if !self.host.app.runtime.sleep_enabled() {
+        let Some(wake_state) = request.wake.as_ref() else {
             return Ok(());
+        };
+        let id = request.access.grant.target.sandbox_id;
+        {
+            let mut permit = wake_state
+                .permit
+                .lock()
+                .map_err(|_| DataFailure::wake_queue("hold_unavailable"))?;
+            if permit.is_none() {
+                *permit = Some(WakeHold::acquire(&self.wake_holds, id)?);
+            }
         }
         let initial = Arc::clone(&request.access);
         let lease_ms = self
@@ -206,9 +271,10 @@ impl DataState {
                     .saturating_sub(now_ms()?),
             ));
         let mut revoked = request.revoked.clone();
+        let mut reason = "waking";
         loop {
             if tokio::time::Instant::now() >= until {
-                return Err(DataFailure::wake_queue("waking"));
+                return Err(DataFailure::wake_queue(reason));
             }
             let access = Arc::clone(&request.access);
             let revoked_now = revoked.clone();
@@ -222,30 +288,37 @@ impl DataState {
                     check_live_access(&store, &access, now_ms()?, true)?;
                 }
                 match runtime.wake_for_request(access.grant.target.sandbox_id) {
-                    Ok(()) => Ok(true),
-                    Err(RuntimeError::Driver(VmmError::SleepBusy)) => Ok(false),
-                    Err(RuntimeError::Driver(VmmError::HostCapacity { .. })) => {
-                        Err(DataFailure::wake_queue("no_room"))
-                    }
+                    Ok(ready) => Ok(Ok(ready)),
+                    Err(RuntimeError::Driver(VmmError::SleepBusy)) => Ok(Err("waking")),
+                    Err(RuntimeError::Driver(VmmError::HostCapacity { .. })) => Ok(Err("no_room")),
                     Err(RuntimeError::Driver(VmmError::BootConfirmationRequired)) => {
                         Err(DataFailure::wake_queue("waiting_for_boot_confirmation"))
                     }
-                    Err(RuntimeError::Driver(VmmError::WakeMemoryLossRequired)) => {
-                        Err(DataFailure::wake_queue("memory_loss_requires_consent"))
+                    Err(RuntimeError::Driver(VmmError::ColdWakeExhausted)) => {
+                        Err(DataFailure::wake_queue("disk_start_failed"))
                     }
-                    Err(RuntimeError::SandboxDead) => Err(DataFailure::HIDDEN),
-                    Err(error) => Err(error.into()),
+                    Err(_) => Err(DataFailure::wake_queue("wake_unavailable")),
                 }
             });
             let ready = tokio::select! {
                 biased;
                 _ = revoked.changed() => return Err(DataFailure::REVOKED),
                 ready = tokio::time::timeout_at(until, wake) => {
-                    ready.map_err(|_| DataFailure::wake_queue("waking"))??
+                    ready.map_err(|_| DataFailure::wake_queue(reason))??
                 }
             };
-            if ready {
-                return Ok(());
+            match ready {
+                Ok(ready) => {
+                    let mut observed = wake_state
+                        .ready
+                        .lock()
+                        .map_err(|_| DataFailure::wake_queue("hold_unavailable"))?;
+                    let cold_boot =
+                        ready.1 || observed.is_some_and(|(boot, cold)| boot == ready.0 && cold);
+                    *observed = Some((ready.0, cold_boot));
+                    return Ok(());
+                }
+                Err(wait) => reason = wait,
             }
             tokio::time::sleep_until(
                 (tokio::time::Instant::now() + Duration::from_millis(50)).min(until),
@@ -266,31 +339,24 @@ impl DataState {
             }
             _ => Duration::from_secs(30),
         };
-        if !self.host.app.runtime.sleep_enabled() {
+        if request_access.wake.is_none() {
             return self.dispatch_guest(request_access, request, hold).await;
         }
         let until = tokio::time::Instant::now() + hold;
-        // Sleep can begin between the power check and the guest admission gate.
-        // The node only returns SleepBusy before issuing the guest operation.
-        match self
-            .dispatch_guest(request_access.clone(), request.clone(), hold)
-            .await
-        {
-            Err(DataFailure(_, _, _, Some(reason))) if reason == "sleep_transition" => self
-                .dispatch_guest(
-                    request_access,
-                    request,
-                    until.saturating_duration_since(tokio::time::Instant::now()),
-                )
+        loop {
+            let remaining = until.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return Err(DataFailure::wake_queue("waking"));
+            }
+            // A sleep can start between the wake check and guest admission.
+            // SleepBusy from the node guarantees the guest call was never sent.
+            match self
+                .dispatch_guest(request_access.clone(), request.clone(), remaining)
                 .await
-                .map_err(|error| {
-                    if error.3.as_deref() == Some("sleep_transition") {
-                        DataFailure::wake_queue("waking")
-                    } else {
-                        error
-                    }
-                }),
-            result => result,
+            {
+                Err(DataFailure(_, _, _, Some(reason))) if reason == "sleep_transition" => {}
+                result => return result,
+            }
         }
     }
 
@@ -301,7 +367,11 @@ impl DataState {
         hold: Duration,
     ) -> Result<Reply, DataFailure> {
         self.hold_for_wake(&request_access, hold).await?;
-        let RequestAccess { access, revoked } = request_access;
+        let RequestAccess {
+            access,
+            revoked,
+            wake,
+        } = request_access;
         let id = access.grant.target.sandbox_id;
         let exec = matches!(request, GuestRequest::Exec { .. });
         let token_deadline = access.expires_at_ms;
@@ -366,6 +436,12 @@ impl DataState {
         let dispatch_ms = remaining.min((token_deadline - now).saturating_sub(1));
         let dispatch_deadline_us = clock_us.saturating_add(dispatch_ms.saturating_mul(1000));
         permit.dispatch().map_err(DataFailure::from)?;
+        if let Some(wake) = &wake {
+            wake.permit
+                .lock()
+                .map_err(|_| DataFailure::wake_queue("hold_unavailable"))?
+                .take();
+        }
         tokio::time::timeout(
             Duration::from_millis(remaining),
             self.host.app.runtime.authorized_guest(
@@ -474,11 +550,23 @@ async fn require_data_proof(
         .await?;
     // Keep the cancellation sender registered until the final access check.
     let _registration = registration;
+    let wake = if state
+        .run(|state| Ok(state.host.app.runtime.sleep_enabled()))
+        .await?
+    {
+        Some(Arc::new(RequestWake {
+            permit: Mutex::new(Some(WakeHold::acquire(&state.wake_holds, id)?)),
+            ready: Mutex::new(None),
+        }))
+    } else {
+        None
+    };
     request.extensions_mut().insert(RequestAccess {
         access: access.clone(),
         revoked: revoked.clone(),
+        wake: wake.clone(),
     });
-    let response = tokio::select! {
+    let mut response = tokio::select! {
         biased;
         _ = revoked.changed() => return Err(DataFailure::REVOKED),
         _ = tokio::time::sleep(Duration::from_millis(access.expires_at_ms.saturating_sub(now_ms()?))), if require_token_at_completion => {
@@ -486,6 +574,19 @@ async fn require_data_proof(
         }
         response = next.run(request) => response,
     };
+    if let Some(wake) = wake
+        && let Some((boot, cold)) = *wake.ready.lock().map_err(|_| DataFailure::UNAVAILABLE)?
+    {
+        response
+            .headers_mut()
+            .insert("paperplanes-boot", HeaderValue::from(boot));
+        if cold {
+            response.headers_mut().insert(
+                "paperplanes-wake-reason",
+                HeaderValue::from_static("memory_checkpoint_unavailable"),
+            );
+        }
+    }
     let check = state.run(move |state| {
         let store = state.host.app.runtime.read_store()?;
         check_live_access(&store, &access, now_ms()?, require_token_at_completion).map(drop)

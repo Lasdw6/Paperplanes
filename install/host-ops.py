@@ -823,7 +823,6 @@ def restore_database(original):
 def restore(work, releases, baseline):
     restore_files = {}
     if "runtime" in releases and (work / "db-ready").exists():
-        require_no_sleep_checkpoints(sandbox_path())
         prevent_runtime_start()
         run("systemctl", "stop", SERVER, SOCKET, NODE)
         restore_database(work / "old-runtime.sqlite3")
@@ -1162,6 +1161,12 @@ def execute(request, *, accepted_deadline=None):
                 save(status.with_suffix(".result.json"),
                      {"phase": "draining", "blockers": counts, "admission": "drained"}, 0o644)
             if any(counts.values()):
+                return
+        if "runtime" in releases:
+            try:
+                require_no_sleep_checkpoints(sandbox_path())
+            except ValueError:
+                finish("failed", "sleep_checkpoints_present")
                 return
         backup(work, releases)
         if expired():

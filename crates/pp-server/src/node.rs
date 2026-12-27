@@ -174,6 +174,7 @@ pub(crate) enum NodeReply {
     SleepUnavailable,
     SleepBusy,
     WakeMemoryLossRequired,
+    ColdWakeExhausted,
     BootConfirmationRequired,
     Inventory {
         machines: Vec<Uuid>,
@@ -448,6 +449,7 @@ impl NodeClient {
             NodeReply::SleepUnavailable => Err(VmmError::SleepUnavailable),
             NodeReply::SleepBusy => Err(VmmError::SleepBusy),
             NodeReply::WakeMemoryLossRequired => Err(VmmError::WakeMemoryLossRequired),
+            NodeReply::ColdWakeExhausted => Err(VmmError::ColdWakeExhausted),
             NodeReply::BootConfirmationRequired => Err(VmmError::BootConfirmationRequired),
             NodeReply::GuestQueueFull => Err(VmmError::GuestQueueFull),
             NodeReply::GuestQueueTimeout => Err(VmmError::GuestQueueTimeout),
@@ -846,6 +848,7 @@ fn reply_for(result: Result<NodeReply, VmmError>) -> NodeReply {
         Err(VmmError::SleepUnavailable) => NodeReply::SleepUnavailable,
         Err(VmmError::SleepBusy) => NodeReply::SleepBusy,
         Err(VmmError::WakeMemoryLossRequired) => NodeReply::WakeMemoryLossRequired,
+        Err(VmmError::ColdWakeExhausted) => NodeReply::ColdWakeExhausted,
         Err(VmmError::BootConfirmationRequired) => NodeReply::BootConfirmationRequired,
         Err(VmmError::GuestQueueFull) => NodeReply::GuestQueueFull,
         Err(VmmError::GuestQueueTimeout) => NodeReply::GuestQueueTimeout,

@@ -27,7 +27,7 @@ use std::time::{Duration, Instant};
 use thiserror::Error;
 use uuid::Uuid;
 
-pub const SCHEMA_VERSION: u32 = 11;
+pub const SCHEMA_VERSION: u32 = 12;
 const IDEMPOTENCY_TTL_MS: u64 = 24 * 60 * 60 * 1_000;
 const SANDBOX_COLUMNS: &str = "id, profile_id, template_id, node_id,     CASE WHEN dead = 1 THEN 'dead' ELSE state END, labels, created_at_ms";
 const BUSY_TIMEOUT: Duration = Duration::from_secs(3);
@@ -275,7 +275,7 @@ impl Store {
         db.pragma_update(None, "foreign_keys", true)?;
         let version = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
         match version {
-            0..=10 => {
+            0..=11 => {
                 let tx = db.transaction()?;
                 if version == 0 {
                     tx.execute_batch(include_str!("../migrations/0001_initial.sql"))?;
@@ -321,7 +321,10 @@ impl Store {
                 if version < 10 {
                     tx.execute_batch(include_str!("../migrations/0010_hosted_boot.sql"))?;
                 }
-                tx.execute_batch(include_str!("../migrations/0011_backup_retirements.sql"))?;
+                if version < 11 {
+                    tx.execute_batch(include_str!("../migrations/0011_backup_retirements.sql"))?;
+                }
+                tx.execute_batch(include_str!("../migrations/0012_sleep_policy.sql"))?;
                 tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
                 tx.commit()?;
             }
@@ -363,12 +366,6 @@ impl Store {
              ON CONFLICT (account_id, id) DO UPDATE SET protocol_version = excluded.protocol_version",
             params![account_id, node.id, node.protocol_version],
         )?;
-        tx.execute_batch(
-            "CREATE TABLE IF NOT EXISTS profile_sleep_policies (
-                account_id TEXT NOT NULL, profile_id TEXT NOT NULL, policy TEXT NOT NULL,
-                PRIMARY KEY (account_id, profile_id)
-            ) STRICT",
-        )?;
         for profile in profiles {
             let mut definition = profile.clone();
             definition.sleep = None;
@@ -405,12 +402,12 @@ impl Store {
         Ok(())
     }
 
-    pub fn profile_sleep_policy(
+    pub fn sandbox_sleep_policy(
         &self,
-        id: &str,
+        id: Uuid,
     ) -> Result<Option<pp_profile::SleepPolicy>, StoreError> {
         let policy: Option<String> = self.find(
-            "SELECT policy FROM profile_sleep_policies WHERE account_id = ?1 AND profile_id = ?2",
+            "SELECT policy FROM sandbox_sleep_policies WHERE account_id = ?1 AND sandbox_id = ?2",
             id,
             |row| row.get(0),
         )?;
@@ -918,6 +915,12 @@ fn reserve<'a>(
         request.timestamp,
         key,
     ])?;
+    db.prepare_cached(
+        "INSERT INTO sandbox_sleep_policies (account_id, sandbox_id, policy)
+         SELECT account_id, ?2, policy FROM profile_sleep_policies
+         WHERE account_id = ?1 AND profile_id = ?3",
+    )?
+    .execute(params![account_id, sandbox.id, sandbox.profile_id])?;
     *total += 1;
     *on_node += 1;
     Ok(Reservation::New)
@@ -1110,6 +1113,41 @@ mod tests {
             .unwrap();
         store.register_catalog(&profiles, &node).unwrap();
         assert!(store.profile_definitions().unwrap().contains(profile));
+    }
+
+    #[test]
+    fn sleep_profile_changes_only_apply_to_new_reservations() {
+        let mut store = Store::in_memory("sleep-policy").unwrap();
+        let profiles = pp_profile::built_in_profiles().unwrap();
+        let node = Node {
+            id: "node".into(),
+            protocol_version: pp_api::NODE_PROTOCOL_VERSION.into(),
+            state: NodeState::Ready,
+        };
+        store.register_catalog(&profiles, &node).unwrap();
+        let original = Sandbox {
+            id: Uuid::new_v4(),
+            profile_id: "agent".into(),
+            template_id: "agent".into(),
+            node_id: node.id,
+            state: SandboxState::Running,
+            labels: Default::default(),
+            created_at_ms: IDEMPOTENCY_TTL_MS,
+        };
+        store.reserve_sandbox(&PreparedReservation::new(&original).unwrap(), None, 3, 3).unwrap();
+        let policy = pp_profile::SleepPolicy {
+            enabled: true,
+            idle_seconds: std::num::NonZeroU32::MIN,
+            allow_background: false,
+            allow_connections: false,
+            max_sleep_seconds: std::num::NonZeroU32::new(60).unwrap(),
+        };
+        assert!(store.set_profile_sleep_policy("agent", policy).unwrap());
+        let new = Sandbox { id: Uuid::new_v4(), ..original.clone() };
+        store.reserve_sandbox(&PreparedReservation::new(&new).unwrap(), None, 3, 3).unwrap();
+        assert!(store.set_profile_sleep_policy("agent", pp_profile::SleepPolicy { enabled: false, ..policy }).unwrap());
+        assert_eq!(store.sandbox_sleep_policy(original.id).unwrap(), None);
+        assert_eq!(store.sandbox_sleep_policy(new.id).unwrap(), Some(policy));
     }
 
     #[test]

@@ -24,6 +24,7 @@ pub(crate) struct SnapshotSource {
 pub(super) struct Schedule {
     policy: Policy,
     attempts: HashMap<Uuid, Instant>,
+    parked_captures: HashMap<Uuid, (u64, Uuid)>,
     stop_retries: HashMap<Uuid, Instant>,
 }
 
@@ -44,8 +45,10 @@ impl Runtime {
 
     pub(crate) fn tick_backup(&self) -> Result<(), RuntimeError> {
         let policy = self.backup_policy();
-        let Some(interval) = policy.schedule_seconds else {
-            return Ok(());
+        let interval = match policy.schedule_seconds {
+            Some(interval) => interval.get(),
+            None if policy.retention_days.is_some() && self.sleep_enabled() => 30,
+            None => return Ok(()),
         };
         self.storage.require_available()?;
         let now = Instant::now();
@@ -55,18 +58,23 @@ impl Runtime {
             schedule
                 .attempts
                 .retain(|id, _| candidates.contains_key(id));
+            schedule.parked_captures.retain(|id, _| candidates.contains_key(id));
             candidates
                 .into_iter()
                 .filter(|(id, _)| {
                     schedule.attempts.get(id).is_none_or(|attempt| {
                         now.duration_since(*attempt)
-                            >= Duration::from_secs(u64::from(interval.get()))
+                            >= Duration::from_secs(u64::from(interval))
                     })
                 })
                 .min_by_key(|(id, _)| schedule.attempts.get(id).copied())
         };
         if let Some((id, account)) = selected {
-            let result = self.capture_scoped(id, account);
+            let result = if policy.schedule_seconds.is_none() && self.parked_backup_epoch(id)?.is_none() {
+                Ok(())
+            } else {
+                self.capture_scoped(id, account).map(drop)
+            };
             if !matches!(result, Err(RuntimeError::Backup(BackupError::Busy))) {
                 self.backup
                     .lock()
@@ -111,8 +119,8 @@ impl Runtime {
         if sandbox.state == pp_api::SandboxState::Dead {
             return Err(RuntimeError::SandboxDead);
         }
-        if self.sleep_enabled() && self.power(id)?.power != pp_api::power::SleepState::Awake {
-            return Err(RuntimeError::Conflict("wake the sandbox before backing up"));
+        if let Some(epoch) = self.parked_backup_epoch(id)? {
+            return self.capture_parked(sandbox, account, epoch);
         }
         let target = if account.is_some() {
             self.read_store()?.hosted_target(id)?
@@ -139,6 +147,39 @@ impl Runtime {
             }
         }
         result
+    }
+
+    fn parked_backup_epoch(&self, id: Uuid) -> Result<Option<u64>, RuntimeError> {
+        if !self.sleep_enabled() {
+            return Ok(None);
+        }
+        Ok(self.power(id)?.parked_at_ms)
+    }
+
+    pub(super) fn capture_parked(
+        &self, sandbox: Sandbox, account: Option<String>, epoch: u64,
+    ) -> Result<StateSnapshot, RuntimeError> {
+        let id = sandbox.id;
+        let previous = self.backup.lock().map_err(|_| RuntimeError::Poisoned)?
+            .parked_captures.get(&id).copied();
+        if let Some((captured_epoch, snapshot)) = previous
+            && captured_epoch == epoch
+        {
+            let hosted = account.as_ref().map(|account_id| HostedSource { account_id: account_id.clone(), sandbox_id: id });
+            match self.backup_call(Request::Get { id: snapshot, hosted }) {
+                Ok(Reply::Snapshot(snapshot))
+                    if snapshot.status != BackupStatus::Failed && snapshot.captured_at_ms >= epoch =>
+                {
+                    return Ok(snapshot);
+                }
+                Ok(_) | Err(RuntimeError::Backup(BackupError::Missing)) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        let snapshot = self.submit_capture(sandbox, account, true, None)?;
+        self.backup.lock().map_err(|_| RuntimeError::Poisoned)?
+            .parked_captures.insert(id, (epoch, snapshot.id));
+        Ok(snapshot)
     }
 
     pub(super) fn capture_on_transition(&self, sandbox: &Sandbox) {

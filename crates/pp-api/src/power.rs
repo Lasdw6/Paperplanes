@@ -27,6 +27,8 @@ pub struct WakeResult {
     pub sandbox: Sandbox,
     pub memory_restored: bool,
     pub boot: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize, ToSchema)]
@@ -49,6 +51,8 @@ pub struct SandboxPower {
     pub power: SleepState,
     pub snapshot_bytes: u64,
     pub pause_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parked_at_ms: Option<u64>,
     pub waiting_for_boot_confirmation: bool,
 }
 

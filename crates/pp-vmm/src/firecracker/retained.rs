@@ -57,6 +57,24 @@ pub(super) fn update_waking_lease(
     write_json(&path, &record)
 }
 
+pub(super) fn expire_sleeping_lease(
+    directory: &Path,
+    boot_id: Uuid,
+    lease: VmLease,
+    expires_at_ms: u64,
+) -> io::Result<()> {
+    let path = directory.join(MARKER);
+    let mut record: RetainedDisk = read_json(&path)?;
+    record.lease = Some(lease);
+    record.boot_deadline = Some(BootDeadline {
+        boot_id,
+        expires_at_ms,
+    });
+    record.expired = true;
+    record.expiry_observed = true;
+    write_json(&path, &record)
+}
+
 impl Firecracker {
     pub(super) fn persist_initial_lease(
         &self,

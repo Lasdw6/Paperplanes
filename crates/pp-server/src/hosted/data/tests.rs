@@ -624,6 +624,7 @@ async fn authenticated_guest_queue_errors_release_the_active_registration() {
         host,
         verifier: Arc::clone(&verifier),
         active: Arc::new(Mutex::new(Vec::new())),
+        wake_holds: Arc::new(Mutex::new(WakeHolds::default())),
         credentials: Arc::new(HostedDataCredentials {
             trust_admin: RuntimeToken::new("signers").unwrap(),
             local_operator: RuntimeToken::new("operator").unwrap(),
@@ -958,4 +959,28 @@ async fn invalid_management_shapes_reach_the_real_router() {
             );
         }
     }
+}
+
+#[test]
+fn wake_holds_cap_each_sandbox_and_total_and_release_dropped_requests() {
+    let holds = Arc::new(Mutex::new(WakeHolds::default()));
+    let sandbox = Uuid::new_v4();
+    let mut first = (0..8)
+        .map(|_| WakeHold::acquire(&holds, sandbox).unwrap())
+        .collect::<Vec<_>>();
+    assert!(matches!(
+        WakeHold::acquire(&holds, sandbox),
+        Err(DataFailure(_, "guest_queue_timeout", _, _))
+    ));
+    drop(first.pop());
+    first.push(WakeHold::acquire(&holds, sandbox).unwrap());
+
+    let host = (0..56)
+        .map(|_| WakeHold::acquire(&holds, Uuid::new_v4()).unwrap())
+        .collect::<Vec<_>>();
+    assert!(WakeHold::acquire(&holds, Uuid::new_v4()).is_err());
+    drop(host);
+    assert!(WakeHold::acquire(&holds, Uuid::new_v4()).is_ok());
+    drop(first);
+    assert!(holds.lock().unwrap().per_sandbox.is_empty());
 }

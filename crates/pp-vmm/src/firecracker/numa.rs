@@ -221,6 +221,37 @@ impl Topology {
     }
 }
 
+pub(super) fn check_wake_node(
+    samples: &[Sample<'_>],
+    usage: &HashMap<u32, Usage>,
+    policy: Oversubscription,
+    config: &MachineConfig,
+    original: Option<u32>,
+    swap_mib: u64,
+) -> Result<(), VmmError> {
+    if original.is_none() && samples.is_empty() {
+        return Ok(());
+    }
+    let sample = samples
+        .iter()
+        .find(|sample| Some(sample.node.id) == original)
+        .ok_or(VmmError::HostCapacity {
+            resource: "original NUMA node",
+            limit: 0,
+            current: 0,
+        })?;
+    let idle = Usage::default();
+    let used = usage.get(&sample.node.id).unwrap_or(&idle);
+    sample.memory.check_with_swap(
+        sample.node.cpus.len() as u64,
+        sample.node.reserve_mib,
+        policy,
+        (&used.total, &used.profile),
+        config,
+        swap_mib,
+    )
+}
+
 pub(super) fn choose(
     samples: &[Sample<'_>],
     usage: &HashMap<u32, Usage>,

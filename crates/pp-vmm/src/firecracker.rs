@@ -119,6 +119,8 @@ pub struct Firecracker {
     fd_capacity: usize,
     metadata: SnapshotMetadata,
     sleep_enabled: bool,
+    sleep_writer: Mutex<()>,
+    wake_slots: AtomicUsize,
     wake_reserve_slots: u32,
     _lock: File,
 }
@@ -172,6 +174,8 @@ struct Machine {
     sleep_phase: std::sync::atomic::AtomicU8,
     sleep_demand: std::sync::atomic::AtomicU8,
     reserved_disk_mib: AtomicU64,
+    sleep_image_mib: AtomicU64,
+    verified_sleep_image: Mutex<Option<sleep::VerifiedImage>>,
     retain_disk: AtomicBool,
     hosted: AtomicBool,
     lease_expired: AtomicBool,
@@ -540,6 +544,7 @@ impl Firecracker {
         cleanup_parallel(&departed, |id| {
             remove_jail(&instances.join(id.to_string()), *id, None)
         })?;
+        cleanup_deleted_jails(&instances)?;
         cleanup_snapshot_staging(&snapshots)?;
         let mut occupied_slots = HashSet::new();
         let mut identities = HashSet::new();
@@ -590,6 +595,8 @@ impl Firecracker {
                 cpu_model,
             },
             sleep_enabled: false,
+            sleep_writer: Mutex::new(()),
+            wake_slots: AtomicUsize::new(0),
             wake_reserve_slots: 1,
             _lock: lock,
         };
@@ -646,6 +653,8 @@ impl Firecracker {
                 sleep_phase: std::sync::atomic::AtomicU8::new(0),
                 sleep_demand: std::sync::atomic::AtomicU8::new(0),
                 reserved_disk_mib: AtomicU64::new(0),
+                sleep_image_mib: AtomicU64::new(0),
+                verified_sleep_image: Mutex::new(None),
                 retain_disk: AtomicBool::new(false),
                 hosted: AtomicBool::new(false),
                 lease_expired: AtomicBool::new(false),
@@ -677,9 +686,13 @@ impl Firecracker {
                     self.disk_rate_limit(&arc.record.config, 0)
                         .refillable_credit_mib
                 });
-            let reserved = adopted_disk_mib(&arc.record).map_err(driver_error)?
-                + sleep::awake_image_mib(&arc.directory).map_err(driver_error)?;
-            arc.reserved_disk_mib.store(reserved, Ordering::Release);
+            let (disk_mib, image_mib) = sleep::awake_disk_reservation(
+                &arc.directory,
+                adopted_disk_mib(&arc.record).map_err(driver_error)?,
+            )
+            .map_err(driver_error)?;
+            arc.reserved_disk_mib.store(disk_mib, Ordering::Release);
+            arc.sleep_image_mib.store(image_mib, Ordering::Release);
             self.grant_disk_credits(requested, true)
                 .map_err(driver_error)?;
             self.volume_io
@@ -838,6 +851,8 @@ impl Firecracker {
             sleep_phase: std::sync::atomic::AtomicU8::new(0),
             sleep_demand: std::sync::atomic::AtomicU8::new(0),
             reserved_disk_mib: AtomicU64::new(requested_disk),
+            sleep_image_mib: AtomicU64::new(0),
+            verified_sleep_image: Mutex::new(None),
             retain_disk: AtomicBool::new(false),
             hosted: AtomicBool::new(false),
             lease_expired: AtomicBool::new(false),
@@ -1752,7 +1767,8 @@ impl Vmm for Firecracker {
                     (
                         id,
                         Arc::clone(vm),
-                        vm.reserved_disk_mib.load(Ordering::Acquire),
+                        vm.reserved_disk_mib.load(Ordering::Acquire)
+                            + vm.sleep_image_mib.load(Ordering::Acquire),
                     )
                 })
                 .collect::<Vec<_>>();
@@ -2501,12 +2517,7 @@ impl Machine {
     }
 
     fn remove_directory(&self) -> io::Result<()> {
-        match fs::remove_dir_all(&self.directory) {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error),
-        }
-        File::open(self.directory.parent().expect("VM directory has a parent"))?.sync_all()
+        delete_jail_directory(&self.directory)
     }
 
     fn alive(&self) -> io::Result<bool> {
@@ -2624,6 +2635,17 @@ impl Machine {
         body: serde_json::Value,
         check: CreateCheck<'_>,
     ) -> io::Result<serde_json::Value> {
+        self.raw_api_with_timeout(method, path, body, check, Duration::from_secs(30))
+    }
+
+    fn raw_api_with_timeout(
+        &self,
+        method: &str,
+        path: &str,
+        body: serde_json::Value,
+        check: CreateCheck<'_>,
+        timeout: Duration,
+    ) -> io::Result<serde_json::Value> {
         api(
             &self.root().join("api.sock"),
             self.uid(),
@@ -2631,7 +2653,7 @@ impl Machine {
             path,
             body,
             check,
-            Duration::from_secs(30),
+            timeout,
         )
     }
 
@@ -3449,7 +3471,10 @@ fn disk_commitment_mib(
         + retained.load(Ordering::Acquire)
         + machines
             .values()
-            .map(|machine| machine.reserved_disk_mib.load(Ordering::Acquire))
+            .map(|machine| {
+                machine.reserved_disk_mib.load(Ordering::Acquire)
+                    + machine.sleep_image_mib.load(Ordering::Acquire)
+            })
             .sum::<u64>()
 }
 
@@ -4007,7 +4032,7 @@ fn remove_jail(dir: &Path, id: Uuid, host_network: Option<&HostNetwork>) -> io::
         Ok(metadata)
             if metadata.is_dir() && metadata.uid() == 0 && metadata.mode() & 0o022 == 0 => {}
         Ok(_) => return Err(io::Error::other(format!("invalid VM jail for {id}"))),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return delete_jail_directory(dir),
         Err(error) => return Err(error),
     }
     match read_json::<MachineRecord>(&dir.join("vm.json")) {
@@ -4025,7 +4050,39 @@ fn remove_jail(dir: &Path, id: Uuid, host_network: Option<&HostNetwork>) -> io::
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         _ => return Err(io::Error::other(format!("invalid VM record for {id}"))),
     }
-    fs::remove_dir_all(dir)
+    delete_jail_directory(dir)
+}
+
+fn delete_jail_directory(dir: &Path) -> io::Result<()> {
+    let tombstone = dir.with_extension("deleting");
+    let parent = File::open(dir.parent().expect("VM directory has a parent"))?;
+    match fs::rename(dir, &tombstone) {
+        Ok(()) => parent.sync_all()?,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    match fs::remove_dir_all(tombstone) {
+        Ok(()) => parent.sync_all(),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+fn cleanup_deleted_jails(instances: &Path) -> io::Result<()> {
+    for entry in fs::read_dir(instances)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if let Some(id) = name
+            .to_str()
+            .and_then(|name| name.strip_suffix(".deleting"))
+            && id.parse::<Uuid>().is_ok()
+        {
+            if let Err(error) = fs::remove_dir_all(entry.path()) {
+                tracing::warn!(path = %entry.path().display(), %error, "could not remove deleted VM jail");
+            }
+        }
+    }
+    File::open(instances)?.sync_all()
 }
 
 fn driver_error(error: io::Error) -> VmmError {
@@ -4036,6 +4093,18 @@ fn driver_error(error: io::Error) -> VmmError {
 mod tests {
     use super::*;
     use pp_guest::ExecTimings;
+
+    #[test]
+    fn interrupted_delete_is_outside_live_inventory_and_is_finished() {
+        let root = tempfile::tempdir().unwrap();
+        let jail = root.path().join(Uuid::new_v4().to_string());
+        let tombstone = jail.with_extension("deleting");
+        fs::create_dir(&tombstone).unwrap();
+        fs::write(tombstone.join("sleep.json"), b"partially removed jail").unwrap();
+        assert!(vm_entries(root.path()).unwrap().is_empty());
+        cleanup_deleted_jails(root.path()).unwrap();
+        assert!(!tombstone.exists());
+    }
 
     #[test]
     fn stale_cleanup_overlaps_and_joins_all_workers_before_returning_an_error() {
@@ -4242,6 +4311,8 @@ mod tests {
             sleep_phase: std::sync::atomic::AtomicU8::new(0),
             sleep_demand: std::sync::atomic::AtomicU8::new(0),
             reserved_disk_mib: AtomicU64::new(0),
+            sleep_image_mib: AtomicU64::new(0),
+            verified_sleep_image: Mutex::new(None),
             retain_disk: AtomicBool::new(false),
             hosted: AtomicBool::new(false),
             lease_expired: AtomicBool::new(false),

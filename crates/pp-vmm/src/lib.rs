@@ -288,6 +288,8 @@ pub enum VmmError {
     SleepBusy,
     #[error("snapshot is unavailable or incompatible; explicit memory loss is required")]
     WakeMemoryLossRequired,
+    #[error("sandbox could not start from disk after three attempts")]
+    ColdWakeExhausted,
     #[error("the sandbox needs placement confirmation after a host reboot")]
     BootConfirmationRequired,
 

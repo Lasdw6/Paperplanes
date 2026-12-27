@@ -76,7 +76,14 @@ impl Firecracker {
                 id,
                 operation: "capture disk during a lifecycle transition",
             })?;
-        machine.require_unparked().map_err(driver_error)?;
+        let parked = machine.releases_compute() && !machine.removing.load(Ordering::Acquire);
+        if parked {
+            if machine.alive().map_err(driver_error)? {
+                return Err(VmmError::SleepBusy);
+            }
+        } else {
+            machine.require_unparked().map_err(driver_error)?;
+        }
         let config = &machine.record.config;
         let layout = DiskLayout {
             bytes: u64::from(config.resources.disk_mb.get()) * MIB,
@@ -84,6 +91,10 @@ impl Firecracker {
         };
         let disk = self.backup_disk(layout.bytes)?;
         let source = open_writable_disk(machine.root(), &layout)?;
+        if parked {
+            let captured_at_ms = capture_writable_disk(&source, &disk)?;
+            return Ok((disk, layout, captured_at_ms));
+        }
         let state = machine
             .state(CreateCheck::default(), CAPTURE_RPC_TIMEOUT)
             .map_err(driver_error)?;
