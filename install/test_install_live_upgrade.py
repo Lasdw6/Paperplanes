@@ -21,9 +21,10 @@ class UpgradeNodeTests(unittest.TestCase):
         command = 'sudo() { printf "%s\\n" "$@"; }\n' + block
         result = subprocess.run(["bash", "-eu", "-c", command], check=True, capture_output=True, text=True,
                                 env={**os.environ, "checksums_sha256": "d" * 64})
-        self.assertEqual(result.stdout.splitlines(), [
-            "bash", "install/install.sh", "--release", "v0.1.0-alpha.23", "--release-checksums-sha256", "d" * 64,
-        ])
+        args = result.stdout.splitlines()
+        self.assertEqual(args[:3], ["bash", "install/install.sh", "--release"])
+        self.assertRegex(args[3], r"^v[0-9]+\.[0-9]+\.[0-9]+(?:-[a-zA-Z0-9.-]+)?$")
+        self.assertEqual(args[4:], ["--release-checksums-sha256", "d" * 64])
 
     @unittest.skipUnless(shutil.which("jq"), "the documented fixture uses jq")
     def test_documented_metal_run_builds_config_and_passes_fixture_arguments(self):

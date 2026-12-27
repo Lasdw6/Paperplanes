@@ -1,0 +1,90 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$comment": "HostOperationResult from Pilot v0.1.0-alpha.11 (e3b94b9290992db4f374600b949b63df17f2d172), contracts/pilot-protocol/v1/schema.json.",
+  "type": "object",
+  "required": [
+    "phase"
+  ],
+  "properties": {
+    "phase": {
+      "enum": [
+        "queued",
+        "staging",
+        "draining",
+        "applying",
+        "verifying",
+        "succeeded",
+        "rolled_back",
+        "failed",
+        "recovery_required",
+        "rolling_back",
+        "cancelled"
+      ]
+    },
+    "reason": {
+      "type": "string"
+    },
+    "admission": {
+      "enum": [
+        "unchanged",
+        "open",
+        "drained",
+        "fenced",
+        "waiting_for_pilot",
+        "reopen_pending"
+      ]
+    },
+    "pending_result": {
+      "enum": [
+        "succeeded",
+        "rolled_back",
+        "failed"
+      ]
+    },
+    "executor_update": {
+      "enum": [
+        "pending",
+        "succeeded",
+        "failed"
+      ]
+    },
+    "blockers": {
+      "oneOf": [
+        {
+          "type": "null"
+        },
+        {
+          "type": "object",
+          "required": [
+            "active",
+            "retained",
+            "untracked"
+          ],
+          "properties": {
+            "active": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "retained": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "untracked": {
+              "oneOf": [
+                {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "additionalProperties": false
+        }
+      ]
+    }
+  },
+  "additionalProperties": false
+}

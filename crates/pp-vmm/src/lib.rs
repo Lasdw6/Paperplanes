@@ -280,6 +280,17 @@ pub struct BackupDisk {
     reservation: Option<firecracker::SnapshotSpace>,
 }
 
+impl BackupDisk {
+    /// Wrap a staged file for a VMM that manages its own backup space accounting.
+    pub fn from_staged_file(file: tempfile::NamedTempFile) -> Self {
+        Self {
+            file,
+            #[cfg(target_os = "linux")]
+            reservation: None,
+        }
+    }
+}
+
 #[derive(Debug, Error)]
 pub enum VmmError {
     #[error("sleep and wake are disabled on this node or unsupported by this guest")]
@@ -642,4 +653,18 @@ pub fn create_clock_us() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .expect("development node clock is after the Unix epoch")
         .as_micros() as u64
+}
+
+/// The installed executor creates this hold while the API and node are stopped.
+/// Both services check it until the executor durably commits or restores the old runtime.
+pub fn retained_cutover_held() -> bool {
+    fn held(path: impl AsRef<std::path::Path>) -> bool {
+        !matches!(
+            std::fs::symlink_metadata(path),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound
+        )
+    }
+
+    held("/etc/paperplanes/retained-cutover.json")
+        || std::env::var_os("PP_ADDITIONAL_RETAINED_CUTOVER_HOLD").is_some_and(held)
 }

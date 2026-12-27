@@ -336,6 +336,9 @@ impl Firecracker {
     }
 
     pub(super) fn release_retained_hosted_disk(&self, id: Uuid) -> Result<bool, VmmError> {
+        if crate::retained_cutover_held() {
+            return Ok(false);
+        }
         let _disks = self.retained.lock().map_err(lock_error)?;
         if self.machines()?.contains_key(&id) {
             return Ok(false);
@@ -350,6 +353,31 @@ impl Firecracker {
         }
         self.delete_retained_locked(id)?;
         Ok(true)
+    }
+
+    pub(super) fn check_retained_delete_during_cutover(&self, id: Uuid) -> Result<(), VmmError> {
+        let _disks = self.retained.lock().map_err(lock_error)?;
+        let parent = fs::symlink_metadata(&self.retained_dir).map_err(driver_error)?;
+        if !parent.is_dir() {
+            return Err(VmmError::Driver("invalid retained disk directory".into()));
+        }
+        let dir = self.retained_dir.join(id.to_string());
+        for path in [
+            &dir,
+            &dir.with_extension("deleting"),
+            &dir.with_extension("delete.json"),
+        ] {
+            match fs::symlink_metadata(path) {
+                Ok(_) => {
+                    return Err(VmmError::Driver(
+                        "retained disk cutover hold is active".into(),
+                    ));
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(driver_error(error)),
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn delete_retained(&self, id: Uuid) -> Result<(), VmmError> {
@@ -518,6 +546,10 @@ pub(super) fn recover_retained(
             Err(error) => return Err(error),
         }
     }
+    if crate::retained_cutover_held() {
+        tracing::warn!("retained disk cutover hold is active; skipping deletion receipt replay");
+        return disk_usage(retained);
+    }
     for entry in fs::read_dir(retained)? {
         let path = entry?.path();
         let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
@@ -596,6 +628,9 @@ fn finish_delete(
     unlinked();
     sync_receipt_removal()
 }
+
+#[cfg(test)]
+mod hold_tests;
 
 #[cfg(test)]
 mod tests {
@@ -708,6 +743,57 @@ mod tests {
         assert!(!receipt.exists());
         File::open(root).unwrap().sync_all().unwrap();
         assert_eq!(charge.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn node_restart_leaves_delete_receipts_untouched_while_cutover_is_held() {
+        let hold = "PP_ADDITIONAL_RETAINED_CUTOVER_HOLD";
+        let root = tempfile::tempdir().unwrap();
+        if std::env::var_os(hold).is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "firecracker::retained::tests::node_restart_leaves_delete_receipts_untouched_while_cutover_is_held"])
+                .env(hold, root.path().join("cutover"))
+                .status().unwrap();
+            assert!(status.success());
+            return;
+        }
+        let marker = PathBuf::from(std::env::var_os(hold).unwrap());
+        fs::write(&marker, b"operation").unwrap();
+        let retained = root.path().join("retained");
+        fs::create_dir(&retained).unwrap();
+        let id = Uuid::new_v4();
+        let archive = retained.join(id.to_string());
+        let receipt = archive.with_extension("delete.json");
+        fs::create_dir(&archive).unwrap();
+        let record = RetainedDisk {
+            sandbox_id: id,
+            disk_mib: 32,
+            lease: None,
+            expired: true,
+            expiry_observed: true,
+            boot_deadline: None,
+        };
+        write_json(&archive.join(MARKER), &record).unwrap();
+        write_json(&receipt, &record).unwrap();
+        fs::write(archive.join("disk"), b"retained customer data").unwrap();
+        for _ in 0..2 {
+            assert_eq!(
+                recover_retained(root.path(), &retained, Uuid::nil(), &[]).unwrap(),
+                32
+            );
+            assert!(receipt.exists());
+            assert_eq!(
+                fs::read(archive.join("disk")).unwrap(),
+                b"retained customer data"
+            );
+        }
+        fs::remove_file(marker).unwrap();
+        assert_eq!(
+            recover_retained(root.path(), &retained, Uuid::nil(), &[]).unwrap(),
+            0
+        );
+        assert!(!receipt.exists());
+        assert!(!archive.exists());
     }
 
     #[test]

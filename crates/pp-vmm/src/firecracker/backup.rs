@@ -137,6 +137,11 @@ impl Firecracker {
     }
 
     fn capture_retained_backup(&self, id: Uuid) -> Result<(BackupDisk, DiskLayout, u64), VmmError> {
+        if crate::retained_cutover_held() {
+            return Err(VmmError::Driver(
+                "retained disk cutover hold is active".into(),
+            ));
+        }
         let _retained = self.retained.lock().map_err(lock_error)?;
         let directory = self.retained_dir.join(id.to_string());
         let record = read_json::<MachineRecord>(&directory.join("vm.json")).map_err(|error| {

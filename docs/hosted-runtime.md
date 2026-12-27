@@ -93,8 +93,10 @@ optional capabilities.
 
 ### Finished sandbox disks
 
-New guided hosts set `PP_HOSTED_RECLAIM_FINISHED=1` in the runtime service.
-Existing and manual installations may set it locally to enable disk release.
+Guided setup through Pilot enables disk release when
+<code>PP_GUIDED_RELEASE_FINISHED_DISKS=1</code> is supplied or enrollment sets
+<code>release_finished_disks</code> to true. Existing and manual installations
+can set <code>PP_HOSTED_RECLAIM_FINISHED=1</code> in the runtime service.
 The runtime releases an expired or stopped sandbox's disk after the node
 confirms the sandbox has stopped and any required backup has completed. A
 failed scheduled capture also keeps the disk until a retry completes. The
@@ -114,10 +116,26 @@ runtime records the loss of the final state and releases the retained disk quota
 ## Drained upgrades
 
 The optional host operations executor upgrades an enrolled runtime after it
-has drained. New creates pause. Running sandboxes can finish, and retained or
-protected records can still block the upgrade. The executor never deletes
-sandboxes or retained records. A Pilot-only upgrade restarts Pilot and leaves
-admission open.
+has drained. New creates pause while running sandboxes finish. A stopped
+hosted sandbox can keep its retained disk through an upgrade when its lease,
+quota, ownership, and on-disk archive agree and the release uses the same
+runtime state schema and compatible node protocol. Both runtime builds must
+support the retained-disk cutover hold. The executor sets the hold while the
+services are stopped and clears it after it durably commits the upgrade or
+finishes rollback. The recorded final backup can finish after the services
+restart and the hold clears. Unresolved leases, protected records,
+unidentified archives, and incomplete archive deletion still block. A
+Pilot-only upgrade restarts Pilot and leaves admission open.
+
+A retained disk blocks a schema-changing upgrade for as long as it stays on
+the host. An unfinished required backup can keep that disk indefinitely, even
+if new backups are disabled. Let the final backup finish and enable disk
+release. If the old backup bucket is unavailable, configure a working bucket
+and restart the runtime and node. The node can capture the retained disk
+again and release it once the replacement backup completes. Deleting the
+sandbox gives up its final state. A completed backup still leaves the disk in
+place when disk release is disabled. An upgrade starting from alpha.23 uses alpha.23's executor, so the
+hold-aware retained-disk path is available only on a later upgrade.
 
 An operation can carry `not_before_ms` and `deadline_ms`, both Unix timestamps
 in milliseconds. The executor starts work on or after not-before and cancels
@@ -127,7 +145,10 @@ the executor's acceptance. The timer persists that deadline alongside the job
 and applies it to Pilot-only and runtime upgrades. An explicit deadline is
 used as submitted. Verification or rollback continues after cutover starts.
 A deadline cancellation reopens admission once Pilot has reconciled. Its
-result gives the active, retained, and untracked blocker counts when available.
+result gives the active, retained, and untracked blocker counts when available. Blocker
+details identify storage or lease records that need attention. A rollback
+with a compatible schema preserves the live catalog and its disk-release
+state.
 
 The executor requires the requested tag and digest in the host's root-owned
 pins or a release statement signed by a key the host already trusts.
@@ -198,6 +219,13 @@ recovery because Pilot uses them as receipts for spent operation IDs.
 
 ### Clear a recovery-required operation
 
+If the retained disk mount or an individual archive file cannot be read
+during cutover or rollback, Pilot reports recovery required while the runtime
+stays fenced. Restore access to the affected storage and let the host
+operations timer retry the rollback. The executor verifies
+the retained archives before restarting the old runtime. Use the steps below
+if recovery still needs operator intervention.
+
 1. Stop `paperplanes-host-ops.timer` and `paperplanes-host-ops.service`. Read
    the operation ID from the request inside
    `/var/lib/paperplanes-host-ops/active-v2.json` (or `active.json` for a legacy
@@ -206,15 +234,17 @@ recovery because Pilot uses them as receipts for spent operation IDs.
 2. Repair the files and database as a compatible pair while the runtime is
    stopped. Preserve or reconcile every authorization change in the live
    database before starting an older runtime. If that cannot be verified, keep
-   the host fenced. After verifying the database's persisted drain and the
-   compatible files, remove `/var/lib/paperplanes-host-ops/runtime-offline` if
-   present and start the runtime socket, node, and server. Verify runtime
-   health, enrollment, sandbox limits, and Pilot reconciliation.
-3. Resolve the failed operation in the control plane. Stop `pilot.service`
-   before clearing the inbox. If `inbox/request.json` exists, confirm its ID
-   matches the active record, then move it into `work/<id>/` for the recovery
-   record. Move the active record into that directory and keep the terminal
-   status.
-   Start Pilot and the host operations timer. Reopen with a fresh
-   `PUT /hosted/v1/drain` mutation only after readiness checks pass and any
-   later drain or teardown has been resolved.
+   the host fenced. Verify that the database still records the drain and that
+   the retained archives match the catalog.
+3. Resolve the failed operation in the control plane and stop
+   `pilot.service` before clearing the inbox. If `inbox/request.json`
+   exists, confirm its ID matches the active record, then move it into
+   `work/<id>/`. Move the active record into that directory and keep the
+   terminal status. If this operation left a retained-disk hold, run
+   `sudo paperplanes-host-ops --clear-retained-hold OPERATION` with its
+   operation ID while the runtime is still stopped.
+4. Remove `/var/lib/paperplanes-host-ops/runtime-offline` if present and
+   start the runtime socket, node, and server. Start Pilot and the host
+   operations timer. Verify runtime health, enrollment, sandbox limits, and
+   Pilot reconciliation. Reopen with a fresh `PUT /hosted/v1/drain` mutation
+   after readiness checks pass and any later drain or teardown is resolved.

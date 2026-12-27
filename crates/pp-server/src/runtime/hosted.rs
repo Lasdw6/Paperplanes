@@ -241,6 +241,10 @@ impl Runtime {
 
     pub(crate) fn enable_hosted_disk_release(self: &Arc<Self>) -> Result<(), RuntimeError> {
         self.release_hosted_disks.store(true, Ordering::Release);
+        if pp_vmm::retained_cutover_held() {
+            tracing::warn!("retained disk cutover hold is active; deferring hosted disk release");
+            return Ok(());
+        }
         let runtime = Arc::clone(self);
         let (send, receive) = std::sync::mpsc::sync_channel(1);
         let started = Instant::now();
@@ -546,7 +550,7 @@ impl Runtime {
     }
 
     pub(crate) fn release_finished_hosted_disks(&self) -> Result<usize, RuntimeError> {
-        if !self.release_hosted_disks.load(Ordering::Acquire) {
+        if !self.release_hosted_disks.load(Ordering::Acquire) || pp_vmm::retained_cutover_held() {
             return Ok(0);
         }
         let Ok(mut cursor) = self.release_cursor.try_lock() else {
@@ -803,6 +807,9 @@ impl Runtime {
     }
 
     fn capture_on_hosted_stop(&self, id: Uuid) {
+        if pp_vmm::retained_cutover_held() {
+            return;
+        }
         let policy = self.backup_policy();
         if policy.hosted
             && policy.on_stop
@@ -1010,6 +1017,11 @@ impl Runtime {
         &self,
         mut request: wire::Delete,
     ) -> Result<wire::DeleteOutcome, RuntimeError> {
+        if pp_vmm::retained_cutover_held() {
+            return Err(RuntimeError::Conflict(
+                "retained disk cutover hold is active",
+            ));
+        }
         let id = request.target.sandbox_id;
         let deadline = deadline(&request.budget, now_ms()?);
         request.budget = EMPTY_BUDGET;
