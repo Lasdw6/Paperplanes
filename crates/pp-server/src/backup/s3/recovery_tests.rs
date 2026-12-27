@@ -460,11 +460,11 @@ async fn minio_state_backup_round_trip_generation_deletion_and_expiry_grace() {
 
 #[tokio::test]
 #[ignore = "requires MinIO and PP_BACKUP_* settings"]
-async fn minio_state_backup_round_trip_self_test_reuses_two_objects_and_leaves_cleanup_to_manager()
-{
+async fn minio_state_backup_round_trip_self_test_reuses_a_fixed_prefix_and_leaves_cleanup_to_manager()
+ {
     use super::{
         gc::CleanupTiming,
-        self_test::{SELF_TEST_CHUNK, SELF_TEST_MANIFEST},
+        self_test::{SELF_TEST_CHUNK, SELF_TEST_LEASE, SELF_TEST_MANIFEST},
     };
 
     let store = create_bucket().await;
@@ -482,6 +482,7 @@ async fn minio_state_backup_round_trip_self_test_reuses_two_objects_and_leaves_c
     }
     let manifest = format!("{prefix}{SELF_TEST_MANIFEST}");
     let chunk = format!("{prefix}{SELF_TEST_CHUNK}");
+    let lease = format!("{prefix}{SELF_TEST_LEASE}");
     let restarted = open_store(store.bucket.clone(), &store.host_id).await;
     let fetch = |key| store.get(key, MANIFEST_LIMIT);
     let list = || {
@@ -519,6 +520,7 @@ async fn minio_state_backup_round_trip_self_test_reuses_two_objects_and_leaves_c
         HashSet::from([
             manifest.as_str(),
             chunk.as_str(),
+            lease.as_str(),
             marker.as_str(),
             unrelated.as_str()
         ])
@@ -541,20 +543,21 @@ async fn minio_state_backup_round_trip_self_test_reuses_two_objects_and_leaves_c
         .preview_gc(newest + ORPHAN_GRACE_MS + 1, cleanup_policy(7, false))
         .await
         .unwrap();
-    assert_eq!(just_expired.by_reason.expired.self_test_objects, 3);
+    assert_eq!(just_expired.by_reason.expired.self_test_objects, 4);
     let later = newest + 2 * ORPHAN_GRACE_MS;
     let stale = store
         .preview_gc(later, cleanup_policy(7, false))
         .await
         .unwrap();
-    assert_eq!(stale.by_reason.expired.self_test_objects, 3);
+    assert_eq!(stale.by_reason.expired.self_test_objects, 4);
+    tokio::time::sleep(Duration::from_secs(1)).await;
     assert_eq!(
         restarted.test_backup().await,
         crate::backup::BackupSelfTest::Passed
     );
     let report = store.apply_gc(later, stale, CleanupTiming::default()).await;
     assert_eq!(report.deleted.self_test_objects, 1);
-    assert_eq!(report.skipped.self_test_objects, 2);
+    assert_eq!(report.skipped.self_test_objects, 3);
 
     let confirmed = store
         .preview_gc(later, cleanup_policy(7, false))
@@ -563,7 +566,7 @@ async fn minio_state_backup_round_trip_self_test_reuses_two_objects_and_leaves_c
     let report = store
         .apply_gc(later, confirmed, CleanupTiming::default())
         .await;
-    assert_eq!(report.deleted.self_test_objects, 2);
+    assert_eq!(report.deleted.self_test_objects, 3);
     let remaining = list().await.unwrap();
     assert_eq!(remaining.contents().len(), 1);
     assert_eq!(remaining.contents()[0].key(), Some(unrelated.as_str()));
@@ -596,7 +599,7 @@ async fn minio_state_backup_round_trip_self_test_bytes_cannot_mask_cleanup_safet
         .await
         .unwrap();
     assert_eq!(preview.totals.snapshots, 0);
-    assert_eq!(preview.by_reason.expired.self_test_objects, 2);
+    assert_eq!(preview.by_reason.expired.self_test_objects, 3);
     assert_eq!(preview.by_reason.retention_schedule.chunks, 1);
     assert_eq!(
         preview.safety_stop,
@@ -643,6 +646,25 @@ async fn minio_self_test_with_list_get_put_only() {
         );
     }
 
+    let mut runs = tokio::task::JoinSet::new();
+    for _ in 0..40 {
+        let probe = probe.clone();
+        runs.spawn(async move { probe.test_backup().await });
+    }
+    let mut completed = 0;
+    let mut busy = 0;
+    while let Some(result) = runs.join_next().await {
+        match result.unwrap() {
+            crate::backup::BackupSelfTest::Passed => completed += 1,
+            crate::backup::BackupSelfTest::Failed {
+                reason: crate::backup::BackupSelfTestFailure::Busy,
+            } => busy += 1,
+            result => panic!("concurrent self-test failed: {result:?}"),
+        }
+    }
+    assert!(completed > 0 && busy > 0);
+    println!("40 same-host self-tests: {completed} passed and {busy} busy");
+
     let prefix = probe.self_test_prefix();
     let manifest = format!("{prefix}{}", super::self_test::SELF_TEST_MANIFEST);
     let refused = probe
@@ -677,7 +699,7 @@ async fn minio_self_test_with_list_get_put_only() {
         .unwrap();
     assert_eq!(observed.stored.snapshots, 0);
     assert_eq!(observed.stored.chunks, 0);
-    assert_eq!(observed.stored.self_test_objects, 2);
+    assert_eq!(observed.stored.self_test_objects, 3);
 }
 
 #[tokio::test]
@@ -754,6 +776,184 @@ async fn minio_state_backup_round_trip_idle_puts_and_restart_comparison() {
         assert_eq!(changed.id, id);
         assert_ne!(changed.chunks, unchanged.chunks);
         assert!(checkpoint() - baseline >= 4);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires MinIO and PP_BACKUP_* settings"]
+async fn minio_state_backup_round_trip_unchanged_detects_data_holes_metadata_and_generation() {
+    use crate::backup::CapturePlacement;
+    use std::io::Write as _;
+
+    let store = create_bucket().await;
+    tokio::task::spawn_blocking(move || {
+        let checks = tempfile::tempdir().unwrap();
+        let mut service = BackupService::new(
+            Some(store),
+            Policy::default(),
+            1024 * CHUNK,
+            1024 * CHUNK,
+            DEFAULT_FULL_VERIFY,
+            DEFAULT_COORDINATION_STALE_SECONDS,
+        );
+        service.checks_dir = Some(checks.path().into());
+        let mut first = manifest();
+        first.account_id = Some(ACCOUNT.into());
+        let size = first.disk.bytes;
+        let mut data = tempfile::tempfile().unwrap();
+        data.set_len(size).unwrap();
+        data.write_all(b"allocated bytes").unwrap();
+        service
+            .complete_capture(&mut data, &mut first, None, None, false)
+            .unwrap();
+
+        let next = |previous: &Manifest| {
+            let mut manifest = previous.clone();
+            manifest.id = Uuid::new_v4();
+            manifest.captured_at_ms += 1;
+            manifest.chunks.clear();
+            manifest.uploaded_bytes = 0;
+            manifest
+        };
+        let mut hole = tempfile::tempfile().unwrap();
+        hole.set_len(size).unwrap();
+        let mut removed = next(&first);
+        let removed_id = removed.id;
+        service
+            .complete_capture(&mut hole, &mut removed, None, None, true)
+            .unwrap();
+        assert_eq!(removed.id, removed_id, "data becoming a hole must publish");
+        assert!(removed.chunks.is_empty());
+
+        let mut written = next(&removed);
+        let written_id = written.id;
+        service
+            .complete_capture(&mut data, &mut written, None, None, true)
+            .unwrap();
+        assert_eq!(written.id, written_id, "a hole becoming data must publish");
+        assert!(!written.chunks.is_empty());
+
+        let mut metadata = next(&written);
+        let metadata_id = metadata.id;
+        metadata
+            .source
+            .labels
+            .insert("test".into(), "metadata changed".into());
+        service
+            .complete_capture(&mut data, &mut metadata, None, None, true)
+            .unwrap();
+        assert_eq!(metadata.id, metadata_id, "changed metadata must publish");
+
+        let mut moved = next(&metadata);
+        let moved_id = moved.id;
+        let generation = CapturePlacement {
+            generation: 2u64.try_into().unwrap(),
+            host_id: "replacement".into(),
+        };
+        service
+            .complete_capture(&mut data, &mut moved, None, Some(&generation), true)
+            .unwrap();
+        assert_eq!(moved.id, moved_id, "a new generation must publish");
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires MinIO and PP_BACKUP_* settings"]
+async fn minio_state_backup_round_trip_standalone_refresh_at_24_hours() {
+    let mut config = Config::from_env().unwrap().unwrap();
+    config.bucket = format!("standalone-{}", Uuid::new_v4().simple());
+    config.account = None;
+    let store = S3::new(config).await;
+    store
+        .client
+        .create_bucket()
+        .bucket(&store.bucket)
+        .send()
+        .await
+        .unwrap();
+    tokio::task::spawn_blocking(move || {
+        let checks = tempfile::tempdir().unwrap();
+        let mut service = BackupService::new(
+            Some(store.clone()),
+            Policy::default(),
+            1024 * CHUNK,
+            1024 * CHUNK,
+            DEFAULT_FULL_VERIFY,
+            DEFAULT_COORDINATION_STALE_SECONDS,
+        );
+        service.checks_dir = Some(checks.path().into());
+        let mut first = manifest();
+        let mut file = tempfile::tempfile().unwrap();
+        file.set_len(first.disk.bytes).unwrap();
+        service
+            .complete_capture(&mut file, &mut first, None, None, false)
+            .unwrap();
+        let (_, published_at) = tokio::runtime::Handle::current()
+            .block_on(store.manifest_for_generation(first.id, None, INITIAL_GENERATION))
+            .unwrap();
+        let mut refresh = first.clone();
+        refresh.id = Uuid::new_v4();
+        let id = refresh.id;
+        refresh.captured_at_ms = published_at.unwrap() + ORPHAN_GRACE_MS as u64;
+        service
+            .complete_capture(&mut file, &mut refresh, None, None, true)
+            .unwrap();
+        assert_eq!(refresh.id, id);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires MinIO and PP_BACKUP_* settings"]
+async fn minio_state_backup_round_trip_due_verification_repairs_missing_unchanged_chunks() {
+    use std::io::Write as _;
+
+    let store = create_bucket().await;
+    tokio::task::spawn_blocking(move || {
+        let checks = tempfile::tempdir().unwrap();
+        let mut service = BackupService::new(
+            Some(store.clone()),
+            Policy::default(),
+            1024 * CHUNK,
+            1024 * CHUNK,
+            Duration::ZERO,
+            DEFAULT_COORDINATION_STALE_SECONDS,
+        );
+        service.checks_dir = Some(checks.path().into());
+        let mut first = manifest();
+        first.account_id = Some(ACCOUNT.into());
+        let mut file = tempfile::tempfile().unwrap();
+        file.set_len(first.disk.bytes).unwrap();
+        file.write_all(b"unchanged data with a missing chunk")
+            .unwrap();
+        service
+            .complete_capture(&mut file, &mut first, None, None, false)
+            .unwrap();
+        let handle = tokio::runtime::Handle::current();
+        let chunk = &first.chunks[0].sha256;
+        handle
+            .block_on(store.delete(&store.chunk_key(chunk)))
+            .unwrap();
+
+        let mut repair = first.clone();
+        repair.id = Uuid::new_v4();
+        repair.chunks.clear();
+        repair.uploaded_bytes = 0;
+        let id = repair.id;
+        service
+            .complete_capture(&mut file, &mut repair, None, None, true)
+            .unwrap();
+        assert_eq!(repair.id, id);
+        assert!(
+            handle
+                .block_on(store.get_chunk(chunk, CHUNK as usize))
+                .is_ok()
+        );
     })
     .await
     .unwrap();
@@ -894,62 +1094,164 @@ async fn minio_state_backup_round_trip_cleanup_safety_stop_deletes_nothing() {
 
     let store = create_bucket().await;
     let source = placement(Uuid::new_v4(), 1);
-    let mut snapshots = Vec::new();
-    for tick in 1..=5 {
-        snapshots.push(snapshot(&store, &source, tick, true).await);
-    }
-    let now = pp_vmm::unix_millis().unwrap() as i64 + 8 * ORPHAN_GRACE_MS;
-    let preview = store
-        .preview_gc(now, cleanup_policy(7, false))
-        .await
-        .unwrap();
-    assert_eq!(preview.totals.snapshots, 4);
+    let old = snapshot(&store, &source, 1, true).await;
+    let kept = snapshot(&store, &source, 2, true).await;
+    let bytes = vec![42; 3 * CHUNK as usize];
+    let digest = checksum(&bytes);
+    store.put_chunk(&digest, bytes).await.unwrap();
+    let now = store.cleanup_now().await.unwrap() + 8 * ORPHAN_GRACE_MS;
+    let policy = cleanup_policy(7, false);
+    let mut preview = store.preview_gc(now, policy).await.unwrap();
+    assert_eq!(preview.totals.snapshots, 1);
     assert_eq!(
         preview.safety_stop,
-        Some(CleanupStopReason::MoreThanHalfOfSnapshots)
+        Some(CleanupStopReason::MoreThanHalfOfBytes)
     );
-    let mut preview = preview;
     for entry in &mut preview.objects {
         entry.reason = gc::CleanupReason::Deleted;
     }
     preview.safety_stop = None;
     let result = store.apply_gc(now, preview, CleanupTiming::default()).await;
     assert_eq!(result.status, CleanupStatus::SafetyStop);
-    assert_eq!(
-        result.reason,
-        Some(CleanupStopReason::MoreThanHalfOfSnapshots)
-    );
+    assert_eq!(result.reason, Some(CleanupStopReason::MoreThanHalfOfBytes));
     assert_eq!(result.exit_code(), 3);
     assert_eq!(result.deleted, Default::default());
-    for m in snapshots {
-        assert!(store.manifest(m.id, Some(source.sandbox_id)).await.is_ok());
-        assert!(
-            store
-                .get_chunk(&m.chunks[0].sha256, CHUNK as usize)
-                .await
-                .is_ok()
-        );
-    }
+    assert!(
+        store
+            .manifest(old.id, Some(source.sandbox_id))
+            .await
+            .is_ok()
+    );
+
+    let plan = store.preview_gc(now, policy).await.unwrap();
+    let file = serde_json::to_vec(&plan).unwrap();
+    let sha = checksum(&file);
+    let mut modified = file.clone();
+    modified.push(b' ');
+    assert!(matches!(
+        gc::CleanupPreview::from_json(&modified, Some(&sha)),
+        Err(CleanupStopReason::PreviewDigestMismatch)
+    ));
+    let approved = gc::CleanupPreview::from_json(&file, Some(&sha)).unwrap();
+    let result = store
+        .apply_gc(now, approved, CleanupTiming::default())
+        .await;
+    assert_eq!(result.status, CleanupStatus::Complete);
+    assert_eq!(result.deleted.snapshots, 1);
+    assert_eq!(result.deleted.chunks, 2);
+    assert_eq!(
+        store
+            .manifest(kept.id, Some(source.sandbox_id))
+            .await
+            .unwrap(),
+        kept
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires MinIO and PP_BACKUP_* settings"]
+async fn minio_state_backup_round_trip_shared_chunk_and_orphan_grace() {
+    use super::gc::{CleanupStatus, CleanupTiming};
+
+    let store = create_bucket().await;
+    let source = placement(Uuid::new_v4(), 1);
+    let old = snapshot(&store, &source, 21, true).await;
+    let kept = snapshot(&store, &source, 277, true).await;
+    assert_eq!(old.chunks, kept.chunks);
+    let orphan = b"recent unreferenced chunk".to_vec();
+    let digest = checksum(&orphan);
+    store.put_chunk(&digest, orphan.clone()).await.unwrap();
+    let page = store
+        .client
+        .list_objects_v2()
+        .bucket(&store.bucket)
+        .prefix(store.chunk_key(&digest))
+        .send()
+        .await
+        .unwrap();
+    let published = page.contents()[0]
+        .last_modified()
+        .unwrap()
+        .to_millis()
+        .unwrap();
+    let policy = cleanup_policy(1, false);
+    let grace = store
+        .preview_gc(published + ORPHAN_GRACE_MS, policy)
+        .await
+        .unwrap();
+    assert_eq!(grace.totals.chunks, 0);
+    let expired = published + ORPHAN_GRACE_MS + 2_000;
+    let preview = store.preview_gc(expired, policy).await.unwrap();
+    assert_eq!(preview.totals.snapshots, 1);
+    assert_eq!(preview.totals.chunks, 1);
+    let result = store
+        .apply_gc(expired, preview, CleanupTiming::default())
+        .await;
+    assert_eq!(result.status, CleanupStatus::Complete);
+    assert_eq!(result.deleted.chunks, 1);
+    assert_eq!(
+        store.get_chunk(&digest, orphan.len()).await,
+        Err(BackupError::Corrupt)
+    );
+    assert_eq!(
+        store
+            .manifest(kept.id, Some(source.sandbox_id))
+            .await
+            .unwrap(),
+        kept
+    );
+    assert!(
+        store
+            .get_chunk(&kept.chunks[0].sha256, CHUNK as usize)
+            .await
+            .is_ok()
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires MinIO and PP_BACKUP_* settings"]
+async fn minio_state_backup_round_trip_cleanup_rejects_stale_revision() {
+    let store = create_bucket().await;
+    let coordination = format!("{}{COORDINATION}", store.prefix);
+    let (old, _) = store.read_coordination(&coordination).await.unwrap();
+    let data = b"old".to_vec();
+    let digest = checksum(&data);
+    let transfer = store.transfer().await.unwrap();
+    transfer.put_chunk(&digest, data).await.unwrap();
+    transfer.release().await.unwrap();
+    assert!(matches!(
+        store.acquire_at(true, None, Some(old.revision), None).await,
+        Err(BackupError::Busy)
+    ));
 }
 
 #[tokio::test]
 #[ignore = "requires MinIO and PP_BACKUP_* settings"]
 async fn minio_state_backup_round_trip_cleanup_yields_to_exports_at_2400_snapshots() {
     use super::gc::{CleanupStatus, CleanupTiming};
+    use std::sync::{Arc, atomic::Ordering};
     use tokio::{task::JoinSet, time::Instant};
 
     const SNAPSHOTS: u64 = 2400;
     let store = create_bucket().await;
     let source = placement(Uuid::new_v4(), 1);
+    let shard = vec![42; CHUNK as usize];
+    let shard_hash = checksum(&shard);
+    store.put_chunk(&shard_hash, shard).await.unwrap();
     let mut writes = JoinSet::new();
     for number in 0..SNAPSHOTS {
         let store = store.clone();
         let id = source.sandbox_id;
+        let digest = shard_hash.clone();
         writes.spawn(async move {
             let mut object = manifest();
             object.account_id = Some(ACCOUNT.into());
             object.source.id = id;
             object.captured_at_ms = number + 1;
+            object.chunks.push(Chunk {
+                index: 0,
+                sha256: digest,
+            });
             let key = store.manifest_key(object.id, Some(id));
             store
                 .put(
@@ -975,39 +1277,71 @@ async fn minio_state_backup_round_trip_cleanup_yields_to_exports_at_2400_snapsho
         .await
         .unwrap();
     assert_eq!(preview.totals.snapshots, SNAPSHOTS);
-    let worker = store.clone();
-    let apply = tokio::spawn(async move {
-        worker
-            .apply_gc(now, preview, CleanupTiming::default())
-            .await
-    });
-    let mut waits = Vec::new();
-    while !apply.is_finished() && waits.len() < 3 {
-        if store.registrations().await.unwrap().gc.is_some() {
-            let waiting = Instant::now();
-            loop {
-                match store.transfer().await {
-                    Ok(transfer) => {
-                        waits.push(waiting.elapsed().as_millis());
-                        let data = Uuid::new_v4().as_bytes().to_vec();
-                        transfer.put_chunk(&checksum(&data), data).await.unwrap();
-                        transfer.release().await.unwrap();
-                        break;
-                    }
+    let live = placement(Uuid::new_v4(), 1);
+    let writer = store.clone();
+    let writes_completed = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let writes_counter = writes_completed.clone();
+    let longest_wait = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let wait_counter = longest_wait.clone();
+    let exports = tokio::spawn(async move {
+        let mut ticks = tokio::time::interval(Duration::from_millis(750));
+        ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            ticks.tick().await;
+            let wait = Instant::now();
+            let mut transfer = loop {
+                match writer.transfer().await {
+                    Ok(transfer) => break transfer,
                     Err(BackupError::Busy) => tokio::time::sleep(Duration::from_millis(10)).await,
-                    Err(other) => panic!("export registration failed: {other:?}"),
+                    Err(error) => panic!("export registration failed: {error:?}"),
                 }
-            }
-        } else {
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            };
+            wait_counter.fetch_max(wait.elapsed().as_millis() as u64, Ordering::Relaxed);
+            let mut object = manifest();
+            object.account_id = Some(ACCOUNT.into());
+            object.source.id = live.sandbox_id;
+            object.captured_at_ms = pp_vmm::unix_millis().unwrap();
+            transfer.commit(&object, live.generation).await.unwrap();
+            transfer.release().await.unwrap();
+            writes_counter.fetch_add(1, Ordering::Relaxed);
         }
+    });
+    while writes_completed.load(Ordering::Relaxed) == 0 {
+        tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    let report = apply.await.unwrap();
-    assert_eq!(report.status, CleanupStatus::Complete);
+    let started = Instant::now();
+    let report = store
+        .apply_gc(
+            now,
+            preview,
+            CleanupTiming {
+                run_limit: Duration::from_secs(45),
+                ..Default::default()
+            },
+        )
+        .await;
+    // Let any active transfer finish before terminating the fixture writer.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    exports.abort();
+    let exports = writes_completed.load(Ordering::Relaxed);
+    assert_eq!(
+        report.status,
+        CleanupStatus::Complete,
+        "deleted {} snapshots in {:?} while {exports} exports completed",
+        report.deleted.snapshots,
+        started.elapsed(),
+    );
     assert_eq!(report.deleted.snapshots, SNAPSHOTS);
     assert_eq!(report.remaining, Default::default());
-    assert_eq!(waits.len(), 3);
-    println!("cleanup {SNAPSHOTS} snapshots, export lock waits (ms): {waits:?}");
+    assert!(
+        exports >= 5,
+        "expected continuous exports during cleanup, saw {exports}"
+    );
+    println!(
+        "cleanup {SNAPSHOTS} snapshots with {exports} exports finished in {:?}, maximum export wait {} ms",
+        started.elapsed(),
+        longest_wait.load(Ordering::Relaxed),
+    );
 }
 
 #[tokio::test]
@@ -1145,20 +1479,18 @@ async fn minio_state_backup_round_trip_reread_refuses_a_replaced_manifest() {
         .send()
         .await
         .unwrap();
-    let (record, _) = store
-        .listed_snapshot(&matching.contents()[0])
-        .await
-        .unwrap();
+    let listed = &matching.contents()[0];
+    store.listed_snapshot(listed).await.unwrap();
 
     store.delete(&prefix).await.unwrap();
     first.captured_at_ms += 1;
     let mut transfer = store.transfer().await.unwrap();
     transfer.commit(&first, source.generation).await.unwrap();
     transfer.release().await.unwrap();
-    assert_eq!(
-        store.read_same_snapshot(&record).await,
+    assert!(matches!(
+        store.listed_snapshot(listed).await,
         Err(BackupError::Busy)
-    );
+    ));
 }
 
 #[cfg(target_os = "linux")]
@@ -1243,7 +1575,6 @@ async fn minio_cleanup_compact_memory_2400_full_manifests() {
 
 #[tokio::test]
 async fn cleanup_uses_the_successful_s3_response_date() {
-    use aws_sdk_s3::config::Credentials;
     use axum::{Router, body::Body, http::Response};
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1264,7 +1595,16 @@ async fn cleanup_uses_the_successful_s3_response_date() {
         .await
         .unwrap()
     });
-    let store = S3 {
+    let store = fixture_s3(endpoint);
+    let result = store.cleanup_now().await;
+    server.abort();
+    assert_eq!(result, Ok(1_577_836_800_000));
+}
+
+fn fixture_s3(endpoint: String) -> S3 {
+    use aws_sdk_s3::config::Credentials;
+
+    S3 {
         client: Client::from_conf(
             aws_sdk_s3::Config::builder()
                 .behavior_version_latest()
@@ -1280,8 +1620,56 @@ async fn cleanup_uses_the_successful_s3_response_date() {
         prefix: "test/".into(),
         encryption: Encryption::Bucket,
         put_requests: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+    }
+}
+
+#[tokio::test]
+async fn cleanup_delete_sends_the_approved_etag_and_honors_precondition_failure() {
+    use super::gc::{CleanupKind, CleanupObject};
+    use axum::{
+        Router,
+        http::{HeaderMap, StatusCode},
+        routing::delete,
     };
-    let result = store.cleanup_now().await;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        axum::serve(
+            listener,
+            Router::new().route(
+                "/local-bucket/test/chunks/object",
+                delete(|headers: HeaderMap| async move {
+                    match headers
+                        .get("if-match")
+                        .and_then(|header| header.to_str().ok())
+                    {
+                        Some("\"old-version\"") => StatusCode::PRECONDITION_FAILED,
+                        Some("\"current-version\"") => StatusCode::NO_CONTENT,
+                        _ => StatusCode::BAD_REQUEST,
+                    }
+                }),
+            ),
+        )
+        .await
+        .unwrap();
+    });
+    let store = fixture_s3(endpoint);
+    let mut guard = Guard {
+        store: &store,
+        id: Uuid::new_v4(),
+        gc: true,
+        unresolved_write: false,
+    };
+    let mut approved = CleanupObject {
+        key: "test/chunks/object".into(),
+        etag: "\"old-version\"".into(),
+        bytes: 1,
+        modified_at_ms: 1,
+        kind: CleanupKind::Chunk,
+    };
+    assert_eq!(guard.delete_approved(&approved).await, Ok(false));
+    approved.etag = "\"current-version\"".into();
+    assert_eq!(guard.delete_approved(&approved).await, Ok(true));
     server.abort();
-    assert_eq!(result, Ok(1_577_836_800_000));
 }

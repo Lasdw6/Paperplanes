@@ -14,6 +14,8 @@ pub(super) struct Checked {
     pub(super) attempt: Uuid,
     pub(super) snapshot: Uuid,
     pub(super) at_ms: u64,
+    #[serde(default)]
+    pub(super) verified_at_ms: Option<u64>,
 }
 
 impl Checked {
@@ -24,11 +26,22 @@ impl Checked {
         serde_json::from_slice(&json).ok()
     }
 
+    pub(super) fn clear(dir: &Path, sandbox: Uuid) -> Result<(), BackupError> {
+        match std::fs::remove_file(dir.join(sandbox.to_string())) {
+            Ok(()) => File::open(dir)
+                .and_then(|directory| directory.sync_all())
+                .map_err(|_| BackupError::Capture),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(_) => Err(BackupError::Capture),
+        }
+    }
+
     pub(super) fn save(
         dir: &Path,
         attempt: Uuid,
         snapshot: &Manifest,
         at_ms: u64,
+        verified_at_ms: u64,
     ) -> Result<(), BackupError> {
         let save = || -> std::io::Result<()> {
             std::fs::create_dir_all(dir)?;
@@ -39,6 +52,7 @@ impl Checked {
                     attempt,
                     snapshot: snapshot.id,
                     at_ms,
+                    verified_at_ms: Some(verified_at_ms),
                 },
             )?;
             file.flush()?;

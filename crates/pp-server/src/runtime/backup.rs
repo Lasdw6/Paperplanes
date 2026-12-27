@@ -65,8 +65,20 @@ impl Runtime {
                 })
                 .min_by_key(|(id, _)| schedule.attempts.get(id).copied())
         };
-        if let Some((id, account)) = selected {
-            let result = self.capture_with_policy(id, account, true);
+        if let Some((id, candidate)) = selected {
+            if let Some(paused_at_ms) = candidate.paused_at_ms
+                && matches!(
+                    self.backup_call(Request::StandaloneChecked {
+                        sandbox_id: id,
+                        paused_at_ms
+                    }),
+                    Ok(Reply::Checked(true))
+                )
+            {
+                self.store()?.finish_paused_backup(id, paused_at_ms)?;
+                return Ok(());
+            }
+            let result = self.capture_with_policy(id, candidate.account, true);
             if !matches!(result, Err(RuntimeError::Backup(BackupError::Busy))) {
                 self.backup
                     .lock()

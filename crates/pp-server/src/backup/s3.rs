@@ -545,39 +545,38 @@ impl S3 {
         })
     }
 
-    async fn put_chunk(&self, digest: &str, data: Vec<u8>) -> Result<bool, BackupError> {
-        let key = self.chunk_key(digest);
+    async fn chunk_exists(&self, digest: &str, len: usize) -> Result<bool, BackupError> {
         let head = self
             .client
             .head_object()
             .bucket(&self.bucket)
-            .key(&key)
+            .key(self.chunk_key(digest))
             .send()
             .await;
         match head {
-            Ok(head) if head.content_length() == Some(data.len() as i64) => Ok(false),
+            Ok(head) if head.content_length() == Some(len as i64) => Ok(true),
             Ok(_) => Err(BackupError::Corrupt),
-            Err(error) if error.as_service_error().is_some_and(|e| e.is_not_found()) => {
-                let len = data.len() as i64;
-                if self.put(&key, data, "application/octet-stream").await? {
-                    return Ok(true);
-                }
-                // A concurrent transfer may have won the conditional PUT.
-                let head = self
-                    .client
-                    .head_object()
-                    .bucket(&self.bucket)
-                    .key(&key)
-                    .send()
-                    .await
-                    .map_err(|_| BackupError::Unavailable)?;
-                if head.content_length() == Some(len) {
-                    Ok(false)
-                } else {
-                    Err(BackupError::Corrupt)
-                }
-            }
+            Err(error) if error.as_service_error().is_some_and(|e| e.is_not_found()) => Ok(false),
             Err(_) => Err(BackupError::Unavailable),
+        }
+    }
+
+    async fn put_chunk(&self, digest: &str, data: Vec<u8>) -> Result<bool, BackupError> {
+        let len = data.len();
+        if self.chunk_exists(digest, len).await? {
+            return Ok(false);
+        }
+        if self
+            .put(&self.chunk_key(digest), data, "application/octet-stream")
+            .await?
+        {
+            return Ok(true);
+        }
+        // A concurrent transfer may have won the conditional PUT.
+        if self.chunk_exists(digest, len).await? {
+            Ok(false)
+        } else {
+            Err(BackupError::Unavailable)
         }
     }
 
@@ -713,21 +712,9 @@ impl S3 {
                 generation: stored.generation()?,
                 captured_at: manifest.captured_at_ms,
                 published_at,
-                etag: etag.to_owned(),
             },
             manifest,
         ))
-    }
-
-    async fn read_same_snapshot(&self, snapshot: &SnapshotHeader) -> Result<Manifest, BackupError> {
-        let (manifest, stored) = self.read_manifest(snapshot.id, snapshot.source).await?;
-        if stored.etag.as_deref() != Some(&snapshot.etag)
-            || !stored.was_published_at(snapshot.published_at)
-            || stored.generation()? != snapshot.generation
-        {
-            return Err(BackupError::Busy);
-        }
-        Ok(manifest)
     }
 
     pub(super) async fn mark_retired(
@@ -790,8 +777,15 @@ impl S3 {
                         .key()
                         .and_then(|key| self.parse_placement(kind, key))
                         .ok_or(BackupError::Corrupt)?;
+                    let published = object
+                        .last_modified()
+                        .and_then(|at| at.to_millis().ok())
+                        .ok_or(BackupError::Corrupt)?;
                     match (kind, tail) {
                         (DELETIONS, None) => {
+                            if published > cutoff {
+                                continue;
+                            }
                             retired
                                 .deleted
                                 .entry(sandbox)
@@ -801,10 +795,6 @@ impl S3 {
                         (EXPIRATIONS, Some(time)) => {
                             let at: i64 = canonical(time)
                                 .filter(|time| *time > 0)
-                                .ok_or(BackupError::Corrupt)?;
-                            let published = object
-                                .last_modified()
-                                .and_then(|at| at.to_millis().ok())
                                 .ok_or(BackupError::Corrupt)?;
                             let grace_start = at.max(published);
                             expiry_times
@@ -904,6 +894,35 @@ impl S3 {
 impl Guard<'_> {
     pub(super) async fn put_chunk(&self, digest: &str, data: Vec<u8>) -> Result<bool, BackupError> {
         self.store.put_chunk(digest, data).await
+    }
+
+    pub(super) async fn verify_manifest_chunks(
+        &self,
+        manifest: &Manifest,
+    ) -> Result<bool, BackupError> {
+        let mut requests = tokio::task::JoinSet::new();
+        for chunk in &manifest.chunks {
+            let store = self.store.clone();
+            let digest = chunk.sha256.clone();
+            let size =
+                (manifest.disk.bytes - chunk.index * super::CHUNK).min(super::CHUNK) as usize;
+            requests.spawn(async move { store.chunk_exists(&digest, size).await });
+            if requests.len() >= 16
+                && !requests
+                    .join_next()
+                    .await
+                    .ok_or(BackupError::Unavailable)?
+                    .map_err(|_| BackupError::Unavailable)??
+            {
+                return Ok(false);
+            }
+        }
+        while let Some(exists) = requests.join_next().await {
+            if !exists.map_err(|_| BackupError::Unavailable)?? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     pub(super) fn download_chunk(
@@ -1089,7 +1108,6 @@ struct SnapshotHeader {
     generation: NonZeroU64,
     captured_at: u64,
     published_at: i64,
-    etag: String,
 }
 
 fn compact_digest(digest: &str) -> Option<[u8; 32]> {
@@ -1604,6 +1622,8 @@ mod tests {
             assert_eq!(summary.source.labels["project"], "build-cache");
 
             let mut repeat = manifest();
+            repeat.source = first.source.clone();
+            repeat.captured_at_ms = first.captured_at_ms + 1;
             service.upload(&mut disk, &mut repeat, None, None).unwrap();
             assert_eq!(repeat.uploaded_bytes, 0);
             assert_eq!(repeat.chunks, first.chunks);
@@ -1667,10 +1687,35 @@ mod tests {
             service.record(failed, RecoveryErrorClass::Backup);
             assert!(service.status(false).1.check.degraded);
             let expire = handle.block_on(store.gc(later, 1, true)).unwrap();
-            assert_eq!(expire.status, gc::CleanupStatus::SafetyStop);
-            assert_eq!(expire.expired_manifests, 0);
+            assert_eq!(expire.status, gc::CleanupStatus::Complete);
+            assert_eq!(expire.expired_manifests, 1);
             assert_eq!(expire.unreferenced_chunks, 0);
-            assert_eq!(service.list(None, None).unwrap().items.len(), 2);
+            assert_eq!(service.list(None, None).unwrap().items.len(), 1);
+
+            let placement = Placement {
+                sandbox_id: first.source.id,
+                generation: INITIAL_GENERATION,
+            };
+            handle
+                .block_on(store.mark_retired(&placement, None))
+                .unwrap();
+            let now = handle.block_on(store.cleanup_now()).unwrap();
+            assert!(
+                !handle
+                    .block_on(store.retired_placements(now - ORPHAN_GRACE_MS))
+                    .unwrap()
+                    .contains(placement.sandbox_id, placement.generation)
+            );
+            let grace = handle
+                .block_on(store.gc(now + ORPHAN_GRACE_MS - 1, 1, true))
+                .unwrap();
+            assert_eq!(grace.expired_manifests, 0);
+            let retired = handle
+                .block_on(store.gc(now + 2 * ORPHAN_GRACE_MS, 1, true))
+                .unwrap();
+            assert_eq!(retired.status, gc::CleanupStatus::Complete);
+            assert_eq!(retired.expired_manifests, 1);
+            assert!(service.list(None, None).unwrap().items.is_empty());
         })
         .await
         .unwrap();
@@ -1753,6 +1798,40 @@ mod tests {
             };
 
             let first = capture(&service, None);
+            let checks = tempfile::tempdir().unwrap();
+            service.checks_dir = Some(checks.path().into());
+            let checked_at = pp_vmm::unix_millis().unwrap();
+            service
+                .save_check(first.manifest.id, &first.manifest, checked_at, checked_at)
+                .unwrap();
+            let mut still_shared = tempfile::tempfile_in(&directory).unwrap();
+            assert_eq!(
+                unsafe { libc::ioctl(still_shared.as_raw_fd(), libc::FICLONE, source.as_raw_fd()) },
+                0
+            );
+            let mut unchanged = manifest();
+            unchanged.source = first.manifest.source.clone();
+            unchanged.disk = first.manifest.disk.clone();
+            unchanged.captured_at_ms = checked_at;
+            let baseline = service
+                .store()
+                .unwrap()
+                .put_requests
+                .load(Ordering::Relaxed);
+            service
+                .complete_capture(&mut still_shared, &mut unchanged, Some(&first), None, true)
+                .unwrap();
+            assert_eq!(unchanged.id, first.manifest.id);
+            assert_eq!(service.unchanged_disk_reads.load(Ordering::Relaxed), 0);
+            assert_eq!(
+                service
+                    .store()
+                    .unwrap()
+                    .put_requests
+                    .load(Ordering::Relaxed),
+                baseline
+            );
+
             let mtime = source.metadata().unwrap().modified().unwrap();
             let mut random = 10249_u64;
             for _ in 0..128 {

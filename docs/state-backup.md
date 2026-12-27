@@ -184,9 +184,11 @@ captured contents against the committed chunk digests. A missing check
 record or an unavailable manifest takes the normal export path. Explicit
 capture requests still publish a new snapshot ID.
 
-The periodic scheduler selects running disks. Pause and stop transitions
-perform their own backup checks, so an idle paused or retained disk does
-not keep running scheduled exports.
+The periodic scheduler selects running disks and standalone paused disks
+that still need a check after pausing. Pausing records the pending check
+even when pause-triggered backups are disabled or storage is busy. A
+completed check clears it. When full verification is due, an unchanged
+disk check also verifies the length and presence of the stored chunks.
 
 ## Hosted backup self-test
 
@@ -197,9 +199,10 @@ private hosted management listener. The runtime advertises
 a one-MiB file-backed sandbox to verify manifest publication, chunk reads
 and restored contents. It uses no VM slot or customer usage records.
 
-One test can run per node. It overwrites a fixed manifest and chunk under
-<code>hosted/&lt;account&gt;/v1/self-test/&lt;host&gt;/</code> and checks
-that their contents came from the current run. The node needs only list,
+One test can run per host ID. A short S3 lease returns <code>busy</code>
+to concurrent checks for that host. The test overwrites a fixed manifest
+and chunk under <code>hosted/&lt;account&gt;/v1/self-test/&lt;host&gt;/</code>
+and checks that their contents came from the current run. The node needs only list,
 read and write permissions. Daily cleanup removes diagnostic objects older
 than one day, including abandoned tests from older runtimes. It reports
 them separately from customer snapshots and chunks. Diagnostic objects are
@@ -214,11 +217,15 @@ retention period. Set <code>PP_BACKUP_RETENTION_DAYS</code> or pass
 <code>--retain-days</code> to change it. For hosted storage, set the same
 <code>PP_BACKUP_HOSTED_ACCOUNT</code> on the maintenance machine. Retention validates
 all manifests before deleting eligible expired manifests and unreferenced
-chunks older than 24 hours. Hosted cleanup protects the latest completed
-snapshot of each generation unless the shared prefix records retirement.
-A hosted delete durably queues a marker covering that generation and every
-earlier generation of the same sandbox. The marker never covers a later
-generation. Expiry is recorded only after the disk has been reclaimed. The
+chunks older than 24 hours. Cleanup protects the latest completed snapshot
+of each generation unless the shared prefix records retirement. A hosted
+delete durably queues a marker covering that generation and every earlier
+generation of the same sandbox. The marker never covers a later generation.
+The deletion grace period starts at the marker's storage timestamp and
+lasts for the configured retention period. For a confirmed standalone
+deletion, run <code>paperplanes backup-mark-deleted --sandbox-id ID --host-id HOST</code>
+with the standalone bucket configuration. Expiry is recorded only after
+the disk has been reclaimed. The
 last snapshot of that generation stays protected for a full retention
 period from the later of its lease expiry and the storage service's marker
 timestamp. A backup published at or after the marker invalidates that expiry
@@ -255,7 +262,9 @@ removed its retired manifest.
 Exports and restores register in <code>coordination.json</code> at the
 root of the prefix. Cleanup reads the inventory without the lock, then
 uses the coordination revision to verify that the inventory is still
-current when it acquires the lock. Each delete uses its approved ETag.
+current when it acquires the lock. If a transfer changes the revision,
+cleanup relists and reuses manifest data for matching object versions.
+Each delete uses its approved ETag.
 Cleanup releases the lock between batches to give exports and restores
 a chance to register. Use <code>--lock-seconds</code> to change the
 60-second batch window or <code>--max-run-seconds</code> to change the
@@ -263,9 +272,17 @@ a chance to register. Use <code>--lock-seconds</code> to change the
 
 Apply stops before its first delete if the approved, eligible objects
 would remove the last snapshot of a live sandbox or account for more
-than half of the stored snapshots or bytes without verified deletion
-or expiry evidence. Apply prints JSON with the deleted, skipped and
-remaining totals, the outcome and a stable reason code. If later
+than half of the stored backup snapshots or bytes without an explanation.
+A retirement marker or a newer kept snapshot of the same sandbox and
+generation explains a scheduled removal. Chunks with no verified
+provenance remain subject to the safety threshold. To approve a percentage
+threshold exception for one reviewed preview, pass
+<code>--override-preview-digest</code> with the SHA-256 of that exact JSON file
+to <code>backup-gc --apply</code>. The last-live-snapshot safety stop still applies.
+Apply prints JSON with the deleted, skipped and remaining totals, the
+outcome and a stable reason code. Oversized previews report
+<code>preview_too_large</code> and digest mismatches report
+<code>preview_digest_mismatch</code>, both with exit status 2. If later
 batches detect a safety issue, the report includes deletes from prior
 batches. Exit status 3 indicates a safety stop, 4 indicates a blocked
 lock at the deadline, and 5 indicates the total time limit. A blocked
@@ -368,6 +385,5 @@ wait at least 15 minutes before removing the current
 <code>coordination.json</code> object with the maintenance credential.
 Restart the nodes after clearing the record.
 
-GC removes current objects. If bucket versioning is enabled, use the
-provider's noncurrent-version retention policy to reclaim historical
-versions.
+GC removes current objects. On a versioned bucket, space is freed only
+when the bucket lifecycle policy expires the noncurrent versions.

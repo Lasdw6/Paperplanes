@@ -82,12 +82,22 @@ enum Command {
         /// JSON from a previous backup-gc preview. Required with --apply.
         #[arg(long, requires = "apply")]
         preview: Option<PathBuf>,
+        /// Allow the percentage safety threshold for the exact preview with this SHA-256.
+        #[arg(long, requires_all = ["apply", "preview"])]
+        override_preview_digest: Option<String>,
         /// Maximum lock window per batch, in seconds.
         #[arg(long, default_value = "60", value_parser = clap::value_parser!(u32).range(3..))]
         lock_seconds: u32,
         /// Total apply time limit, in seconds.
         #[arg(long, default_value = "1800", value_parser = clap::value_parser!(u32).range(1..))]
         max_run_seconds: u32,
+    },
+    /// Record a confirmed standalone sandbox deletion for backup retention.
+    BackupMarkDeleted {
+        #[arg(long)]
+        sandbox_id: String,
+        #[arg(long, env = "PP_BACKUP_HOST_ID")]
+        host_id: String,
     },
     /// Clear a single backup registration with a trusted fencing receipt.
     BackupClearRegistration {
@@ -447,6 +457,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
             host_id,
             tiered_retention,
             preview,
+            override_preview_digest,
             lock_seconds,
             max_run_seconds,
         } => {
@@ -455,46 +466,47 @@ async fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
             };
             let result = if apply {
                 match (host_id.as_deref(), preview) {
-                    (Some(host_id), Some(path)) => match read_cleanup_preview(&path) {
-                        Some(preview) => {
-                            use std::sync::{
-                                Arc,
-                                atomic::{AtomicBool, Ordering},
-                            };
-                            let cancelled = Arc::new(AtomicBool::new(false));
-                            let on_stop = Arc::clone(&cancelled);
-                            let watcher = tokio::spawn(async move {
-                                shutdown().await;
-                                on_stop.store(true, Ordering::Release);
-                            });
-                            let result = pp_server::apply_backup_garbage(
-                                preview,
-                                Some(host_id),
-                                CleanupTiming {
-                                    lock_limit: std::time::Duration::from_secs(u64::from(
-                                        lock_seconds,
-                                    )),
-                                    run_limit: std::time::Duration::from_secs(u64::from(
-                                        max_run_seconds,
-                                    )),
-                                },
-                                &cancelled,
-                            )
-                            .await
-                            .unwrap_or_else(|_| {
-                                CleanupResult::stopped(
-                                    CleanupStatus::StorageError,
-                                    CleanupStopReason::StorageUnavailable,
+                    (Some(host_id), Some(path)) => {
+                        match read_cleanup_preview(&path, override_preview_digest.as_deref()) {
+                            Ok(preview) => {
+                                use std::sync::{
+                                    Arc,
+                                    atomic::{AtomicBool, Ordering},
+                                };
+                                let cancelled = Arc::new(AtomicBool::new(false));
+                                let on_stop = Arc::clone(&cancelled);
+                                let watcher = tokio::spawn(async move {
+                                    shutdown().await;
+                                    on_stop.store(true, Ordering::Release);
+                                });
+                                let result = pp_server::apply_backup_garbage(
+                                    preview,
+                                    Some(host_id),
+                                    CleanupTiming {
+                                        lock_limit: std::time::Duration::from_secs(u64::from(
+                                            lock_seconds,
+                                        )),
+                                        run_limit: std::time::Duration::from_secs(u64::from(
+                                            max_run_seconds,
+                                        )),
+                                    },
+                                    &cancelled,
                                 )
-                            });
-                            watcher.abort();
-                            result
+                                .await
+                                .unwrap_or_else(|_| {
+                                    CleanupResult::stopped(
+                                        CleanupStatus::StorageError,
+                                        CleanupStopReason::StorageUnavailable,
+                                    )
+                                });
+                                watcher.abort();
+                                result
+                            }
+                            Err(reason) => {
+                                CleanupResult::stopped(CleanupStatus::InvalidPreview, reason)
+                            }
                         }
-                        None => CleanupResult::stopped(
-                            CleanupStatus::InvalidPreview,
-                            CleanupStopReason::InvalidPreview,
-                        ),
-                    },
+                    }
                     _ => CleanupResult::stopped(
                         CleanupStatus::InvalidPreview,
                         CleanupStopReason::InvalidPreview,
@@ -524,6 +536,16 @@ async fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
                 io::stdout().flush()?;
                 std::process::exit(status);
             }
+        }
+        Command::BackupMarkDeleted {
+            sandbox_id,
+            host_id,
+        } => {
+            pp_server::mark_standalone_backup_deleted(sandbox_id.parse()?, &host_id)
+                .await
+                .map_err(|error| {
+                    io::Error::other(format!("could not record backup deletion: {error:?}"))
+                })?;
         }
         Command::BackupClearRegistration {
             evidence,
@@ -561,19 +583,30 @@ async fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-fn read_cleanup_preview(path: &Path) -> Option<pp_server::CleanupPreview> {
+fn read_cleanup_preview(
+    path: &Path,
+    digest: Option<&str>,
+) -> Result<pp_server::CleanupPreview, pp_server::CleanupStopReason> {
+    use pp_server::CleanupStopReason::{InvalidPreview, PreviewTooLarge};
     use std::io::Read as _;
+
     const PLAN_LIMIT: u64 = 128 * 1024 * 1024;
-    let file = fs::File::open(path).ok()?;
-    if !file.metadata().ok()?.is_file() {
-        return None;
+    let file = fs::File::open(path).map_err(|_| InvalidPreview)?;
+    let metadata = file.metadata().map_err(|_| InvalidPreview)?;
+    if !metadata.is_file() {
+        return Err(InvalidPreview);
+    }
+    if metadata.len() > PLAN_LIMIT {
+        return Err(PreviewTooLarge);
     }
     let mut bytes = Vec::new();
-    file.take(PLAN_LIMIT + 1).read_to_end(&mut bytes).ok()?;
+    file.take(PLAN_LIMIT + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| InvalidPreview)?;
     if bytes.len() as u64 > PLAN_LIMIT {
-        return None;
+        return Err(PreviewTooLarge);
     }
-    serde_json::from_slice(&bytes).ok()
+    pp_server::CleanupPreview::from_json(&bytes, digest)
 }
 
 fn tracing_targets(config: &str) -> Targets {
