@@ -1051,16 +1051,12 @@ impl Runtime {
         self.call_live_vm(NodeRequest::Sleep { id, policy })?;
         let power = self.power(id)?;
         let backup = self.backup_policy();
-        if let Some(epoch) = power.parked_at_ms
+        if power.parked_at_ms.is_some()
             && backup.retention_days.is_some()
             && backup.hosted == hosted
+            && let Err(error) = self.capture_newly_parked(sandbox, hosted)
         {
-            let account = self.read_store()?.hosted_backup_account(id)?;
-            if account.is_some() == hosted
-                && let Err(error) = self.capture_parked(sandbox, account, epoch)
-            {
-                tracing::warn!(sandbox = %id, %error, "parked disk backup will retry during maintenance");
-            }
+            tracing::warn!(sandbox = %id, %error, "parked disk backup will retry during maintenance");
         }
         Ok(power)
     }

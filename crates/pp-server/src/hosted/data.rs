@@ -802,10 +802,7 @@ async fn write_file(
     {
         return Err(DataFailure::INVALID);
     }
-    let _upload = state
-        .upload_bodies
-        .try_acquire()
-        .map_err(|_| DataFailure::from(VmmError::GuestQueueFull))?;
+    let _upload = upload_permit(&state.upload_bodies, access.wake.is_some())?;
     let body = Bytes::from_request(request, &());
     let body = match access.wake.as_ref() {
         Some(wake) => tokio::time::timeout_at(wake.until, body)
@@ -827,6 +824,18 @@ async fn write_file(
         Reply::Ok => Ok(StatusCode::NO_CONTENT),
         _ => Err(DataFailure::UNAVAILABLE),
     }
+}
+
+// Bounds the bodies buffered while sandboxes wake. Without sleep, uploads
+// reach guest admission directly and a stalled client cannot block others.
+fn upload_permit(
+    bodies: &tokio::sync::Semaphore,
+    sleep_enabled: bool,
+) -> Result<Option<tokio::sync::SemaphorePermit<'_>>, DataFailure> {
+    sleep_enabled
+        .then(|| bodies.try_acquire())
+        .transpose()
+        .map_err(|_| VmmError::GuestQueueFull.into())
 }
 
 fn hosted_path(query: Result<Query<FileQuery>, QueryRejection>) -> Result<String, DataFailure> {

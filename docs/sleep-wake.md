@@ -4,7 +4,7 @@ Sleep is an explicit operation. Start the node with `--sleep-enabled` or
 `PP_NODE_SLEEP_ENABLED=true` and set the sandbox profile's `sleep` policy.
 The defaults keep sleep disabled. Profiles are copied into each new sandbox's
 policy when it is reserved. Updates apply to subsequent sandboxes. The guest
-needs agent protocol 8. The
+needs agent protocol 7 and must report sleep support in its health reply. The
 activity report checks for a VMGenID driver on either the ACPI or platform
 bus. Firecracker 1.14.1 uses an older ACPI hardware ID. The pinned Linux
 6.1.155 guest bound its platform driver in the local KVM fixture. Wake

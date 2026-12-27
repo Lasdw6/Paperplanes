@@ -518,8 +518,10 @@ fn runtime_state_with_gate(
                 let Some(runtime) = backup_runtime.upgrade() else {
                     break;
                 };
+                // Without a schedule, only sleeping disks need retries.
+                let policy = runtime.backup_policy();
                 if !upgrade_paused(backup_gate.as_deref().map(PathBuf::as_path))
-                    && runtime.backup_policy().schedule_seconds.is_some()
+                    && (policy.schedule_seconds.is_some() || policy.retention_days.is_some())
                 {
                     let _ = tokio::task::spawn_blocking(move || {
                         runtime

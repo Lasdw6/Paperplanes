@@ -1025,3 +1025,11 @@ fn awake_requests_do_not_consume_a_wake_hold() {
             .is_err()
     );
 }
+
+#[test]
+fn stalled_uploads_are_only_limited_when_sleep_is_enabled() {
+    let bodies = tokio::sync::Semaphore::new(1);
+    let _stalled = upload_permit(&bodies, true).unwrap();
+    assert!(upload_permit(&bodies, true).is_err());
+    assert!(upload_permit(&bodies, false).unwrap().is_none());
+}

@@ -127,29 +127,41 @@ impl Runtime {
         if let Some(epoch) = self.parked_backup_epoch(id)? {
             return self.capture_parked(sandbox, account, epoch);
         }
-        let target = if account.is_some() {
+        self.track_hosted_capture(id, account.is_some(), || {
+            self.submit_capture(sandbox, account, false, None)
+        })
+    }
+
+    // A capture of a live sandbox makes its final backup owed, because the
+    // sandbox can write again after it. A failed capture leaves it owed too.
+    fn track_hosted_capture(
+        &self,
+        id: Uuid,
+        hosted: bool,
+        capture: impl FnOnce() -> Result<StateSnapshot, RuntimeError>,
+    ) -> Result<StateSnapshot, RuntimeError> {
+        let target = if hosted {
             self.read_store()?.hosted_target(id)?
         } else {
             None
         };
-        let previous = if let Some(target) = &target {
-            let store = self.store()?;
-            let previous = store.hosted_disk(target)?;
-            store.set_hosted_disk(target, pp_store::HostedDisk::Capture(None))?;
-            Some(previous)
-        } else {
-            None
+        let Some(target) = target else {
+            return capture();
         };
-        let result = self.submit_capture(sandbox, account, false, None);
-        if let Some(target) = &target {
-            let state = match &result {
-                Ok(snapshot) => Some(pp_store::HostedDisk::Capture(Some(snapshot.id))),
-                Err(RuntimeError::Backup(BackupError::Busy | BackupError::Disabled)) => previous,
-                _ => None,
-            };
-            if let Some(state) = state {
-                self.store()?.set_hosted_disk(target, state)?;
-            }
+        let previous = {
+            let store = self.store()?;
+            let previous = store.hosted_disk(&target)?;
+            store.set_hosted_disk(&target, pp_store::HostedDisk::Capture(None))?;
+            previous
+        };
+        let result = capture();
+        let state = match &result {
+            Ok(snapshot) => Some(pp_store::HostedDisk::Capture(Some(snapshot.id))),
+            Err(RuntimeError::Backup(BackupError::Busy | BackupError::Disabled)) => Some(previous),
+            _ => None,
+        };
+        if let Some(state) = state {
+            self.store()?.set_hosted_disk(&target, state)?;
         }
         result
     }
@@ -161,7 +173,40 @@ impl Runtime {
         Ok(self.power(id)?.parked_at_ms)
     }
 
-    pub(super) fn capture_parked(
+    // The sleep call runs without the sandbox lock. Take it again so a wake,
+    // a scheduled capture or the final release cannot interleave.
+    pub(super) fn capture_newly_parked(
+        &self,
+        sandbox: Sandbox,
+        hosted: bool,
+    ) -> Result<(), RuntimeError> {
+        let id = sandbox.id;
+        let lock = self.sandbox_lock(id, "capture_parked")?;
+        let _guard = lock
+            .try_lock()
+            .map_err(|_| RuntimeError::Backup(BackupError::Busy))?;
+        let account = self.read_store()?.hosted_backup_account(id)?;
+        if account.is_some() == hosted
+            && let Some(epoch) = self.parked_backup_epoch(id)?
+        {
+            self.capture_parked(sandbox, account, epoch)?;
+        }
+        Ok(())
+    }
+
+    fn capture_parked(
+        &self,
+        sandbox: Sandbox,
+        account: Option<String>,
+        epoch: u64,
+    ) -> Result<StateSnapshot, RuntimeError> {
+        let id = sandbox.id;
+        self.track_hosted_capture(id, account.is_some(), || {
+            self.capture_parked_once(sandbox, account, epoch)
+        })
+    }
+
+    fn capture_parked_once(
         &self,
         sandbox: Sandbox,
         account: Option<String>,
