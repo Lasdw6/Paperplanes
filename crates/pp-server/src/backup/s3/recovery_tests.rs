@@ -459,22 +459,30 @@ async fn minio_state_backup_round_trip_generation_deletion_and_expiry_grace() {
 
 #[tokio::test]
 #[ignore = "requires MinIO and PP_BACKUP_* settings"]
-async fn minio_state_backup_round_trip_self_test_cleans_success_and_abandoned_markers() {
+async fn minio_state_backup_round_trip_self_test_reuses_two_objects_and_leaves_cleanup_to_manager()
+{
+    use super::{
+        gc::CleanupTiming,
+        self_test::{SELF_TEST_CHUNK, SELF_TEST_MANIFEST},
+    };
+
     let store = create_bucket().await;
     let saved = snapshot(&store, &placement(Uuid::new_v4(), 1), 44, true).await;
-    let marker = format!("{}interrupted/pending", store.self_test_prefix());
-    assert!(
-        store
-            .put(&marker, Vec::new(), "application/octet-stream")
-            .await
-            .unwrap()
-    );
-    let restarted = open_store(store.bucket.clone(), "restarted").await;
-    assert_eq!(
-        restarted.test_backup().await,
-        crate::backup::BackupSelfTest::Passed
-    );
-    let prefix = format!("{}self-test/", restarted.prefix);
+    let prefix = store.self_test_prefix();
+    let marker = format!("{prefix}{}/pending", Uuid::new_v4());
+    let unrelated = format!("{prefix}unrelated");
+    for key in [&marker, &unrelated] {
+        assert!(
+            store
+                .put(key, Vec::new(), "application/octet-stream")
+                .await
+                .unwrap()
+        );
+    }
+    let manifest = format!("{prefix}{SELF_TEST_MANIFEST}");
+    let chunk = format!("{prefix}{SELF_TEST_CHUNK}");
+    let restarted = open_store(store.bucket.clone(), &store.host_id).await;
+    let fetch = |key| store.get(key, MANIFEST_LIMIT);
     let list = || {
         restarted
             .client
@@ -483,20 +491,69 @@ async fn minio_state_backup_round_trip_self_test_cleans_success_and_abandoned_ma
             .prefix(&prefix)
             .send()
     };
+
+    assert_eq!(
+        store.test_backup().await,
+        crate::backup::BackupSelfTest::Passed
+    );
+    let first_manifest = fetch(&manifest).await.unwrap();
+    let first_chunk = store.get(&chunk, CHUNK as usize).await.unwrap();
+    assert_eq!(
+        restarted.test_backup().await,
+        crate::backup::BackupSelfTest::Passed
+    );
+    let next_manifest = fetch(&manifest).await.unwrap();
+    let next_chunk = store.get(&chunk, CHUNK as usize).await.unwrap();
+    assert_ne!(first_manifest, next_manifest);
+    assert_ne!(first_chunk, next_chunk);
+    let latest: Manifest = serde_json::from_slice(&next_manifest).unwrap();
+    assert_eq!(latest.chunks[0].sha256, checksum(&next_chunk));
     let entries = list().await.unwrap();
     assert_eq!(
         entries
             .contents()
             .iter()
             .filter_map(|item| item.key())
-            .collect::<Vec<_>>(),
-        [marker]
+            .collect::<HashSet<_>>(),
+        HashSet::from([
+            manifest.as_str(),
+            chunk.as_str(),
+            marker.as_str(),
+            unrelated.as_str()
+        ])
     );
-    restarted
-        .sweep_self_tests(pp_vmm::unix_millis().unwrap() as i64 + ORPHAN_GRACE_MS)
+
+    let now = pp_vmm::unix_millis().unwrap() as i64;
+    let fresh = store
+        .preview_gc(now, cleanup_policy(7, false))
         .await
         .unwrap();
-    assert!(list().await.unwrap().contents().is_empty());
+    assert_eq!(fresh.totals.self_test_objects, 0);
+    let later = now + 8 * ORPHAN_GRACE_MS;
+    let stale = store
+        .preview_gc(later, cleanup_policy(7, false))
+        .await
+        .unwrap();
+    assert_eq!(stale.by_reason.expired.self_test_objects, 3);
+    assert_eq!(
+        restarted.test_backup().await,
+        crate::backup::BackupSelfTest::Passed
+    );
+    let report = store.apply_gc(later, stale, CleanupTiming::default()).await;
+    assert_eq!(report.deleted.self_test_objects, 1);
+    assert_eq!(report.skipped.self_test_objects, 2);
+
+    let confirmed = store
+        .preview_gc(later, cleanup_policy(7, false))
+        .await
+        .unwrap();
+    let report = store
+        .apply_gc(later, confirmed, CleanupTiming::default())
+        .await;
+    assert_eq!(report.deleted.self_test_objects, 2);
+    let remaining = list().await.unwrap();
+    assert_eq!(remaining.contents().len(), 1);
+    assert_eq!(remaining.contents()[0].key(), Some(unrelated.as_str()));
     assert_eq!(
         restarted
             .manifest(saved.id, Some(saved.source.id))

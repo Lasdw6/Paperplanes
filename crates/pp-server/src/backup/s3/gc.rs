@@ -2,6 +2,7 @@
 
 use super::{
     retention::{Keep, ManifestKey, SnapshotTime},
+    self_test::{SELF_TEST, SELF_TEST_CHUNK, SELF_TEST_MANIFEST},
     *,
 };
 use serde::{Deserialize, Serialize};
@@ -34,6 +35,7 @@ pub enum CleanupReason {
 pub enum CleanupKind {
     Snapshot,
     Chunk,
+    SelfTest,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
@@ -58,6 +60,8 @@ pub struct CleanupEntry {
 pub struct CleanupTotals {
     pub snapshots: u64,
     pub chunks: u64,
+    #[serde(default)]
+    pub self_test_objects: u64,
     pub bytes: u64,
 }
 
@@ -66,6 +70,7 @@ impl CleanupTotals {
         match object.kind {
             CleanupKind::Snapshot => self.snapshots += 1,
             CleanupKind::Chunk => self.chunks += 1,
+            CleanupKind::SelfTest => self.self_test_objects += 1,
         }
         self.bytes = self.bytes.saturating_add(object.bytes);
     }
@@ -74,6 +79,7 @@ impl CleanupTotals {
         match object.kind {
             CleanupKind::Snapshot => self.snapshots -= 1,
             CleanupKind::Chunk => self.chunks -= 1,
+            CleanupKind::SelfTest => self.self_test_objects -= 1,
         }
         self.bytes = self.bytes.saturating_sub(object.bytes);
     }
@@ -249,6 +255,7 @@ struct Inventory {
     chunks: Vec<(String, CleanupObject)>,
     retired: Retired,
     pins: HashSet<(Uuid, Uuid)>,
+    self_tests: Vec<CleanupObject>,
 }
 
 struct Selected {
@@ -368,11 +375,22 @@ impl Inventory {
                 reason,
             });
         }
+        for object in &self.self_tests {
+            if object.modified_at_ms < cutoff
+                && approved.is_none_or(|objects| objects.contains(object))
+            {
+                objects.push_back(CleanupEntry {
+                    object: object.clone(),
+                    reason: CleanupReason::Expired,
+                });
+            }
+        }
         let stored = CleanupTotals::from_objects(
             self.snapshots
                 .iter()
                 .map(|s| &s.object)
-                .chain(self.chunks.iter().map(|(_, object)| object)),
+                .chain(self.chunks.iter().map(|(_, object)| object))
+                .chain(&self.self_tests),
         );
         let unexplained = CleanupTotals::from_objects(
             objects
@@ -486,6 +504,30 @@ impl S3 {
                     .ok_or(BackupError::Corrupt)?
                     .to_owned();
                 inventory.chunks.push((digest, object));
+            }
+        }
+        if self.account.is_some() {
+            let prefix = format!("{}{SELF_TEST}", self.prefix);
+            let mut pages = self
+                .client
+                .list_objects_v2()
+                .bucket(&self.bucket)
+                .prefix(&prefix)
+                .into_paginator()
+                .send();
+            while let Some(page) = pages.next().await {
+                let page = page.map_err(|_| BackupError::Unavailable)?;
+                for object in page.contents() {
+                    if object
+                        .key()
+                        .and_then(|key| key.strip_prefix(&prefix))
+                        .is_some_and(diagnostic_key)
+                    {
+                        inventory
+                            .self_tests
+                            .push(CleanupObject::listed(object, CleanupKind::SelfTest)?);
+                    }
+                }
             }
         }
         Ok(inventory)
@@ -783,6 +825,22 @@ impl S3 {
             }
         }
         result
+    }
+}
+
+fn diagnostic_key(key: &str) -> bool {
+    let Some((host, path)) = key.split_once('/') else {
+        return false;
+    };
+    if !crate::runtime::hosted::identifier(host) {
+        return false;
+    }
+    match path.split_once('/') {
+        None => matches!(path, SELF_TEST_MANIFEST | SELF_TEST_CHUNK),
+        Some((attempt, name)) => {
+            canonical::<Uuid>(attempt).is_some()
+                && matches!(name, SELF_TEST_MANIFEST | SELF_TEST_CHUNK | "pending")
+        }
     }
 }
 

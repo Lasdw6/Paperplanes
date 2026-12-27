@@ -197,11 +197,13 @@ private hosted management listener. The runtime advertises
 a one-MiB file-backed sandbox to verify manifest publication, chunk reads
 and restored contents. It uses no VM slot or customer usage records.
 
-One test can run per node. It writes under
-<code>hosted/&lt;account&gt;/v1/self-test/</code> and removes its files at
-the end. The node also sweeps abandoned test files after a grace period,
-including after a restart. The credential needs <code>s3:DeleteObject</code>
-on the self-test prefix in addition to its usual backup permissions.
+One test can run per node. It overwrites a fixed manifest and chunk under
+<code>hosted/&lt;account&gt;/v1/self-test/&lt;host&gt;/</code> and checks
+that their contents came from the current run. The node needs only list,
+read and write permissions. Daily cleanup removes expired diagnostic
+objects, including abandoned tests from older runtimes, after the normal
+retention period. On versioned buckets, the bucket lifecycle policy
+expires noncurrent versions.
 
 ## Retention
 

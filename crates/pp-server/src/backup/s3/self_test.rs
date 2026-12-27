@@ -4,34 +4,27 @@ use super::*;
 use crate::backup::{BackupSelfTest, BackupSelfTestFailure, CHUNK, Chunk, checksum, verify_chunk};
 use std::io::{Read, Write};
 
-const SWEEP_GRACE_MS: i64 = 15 * 60 * 1000;
+pub(super) const SELF_TEST: &str = "self-test/";
+pub(super) const SELF_TEST_MANIFEST: &str = "manifest.json";
+pub(super) const SELF_TEST_CHUNK: &str = "chunk";
 
 impl S3 {
     pub(super) fn self_test_prefix(&self) -> String {
-        format!("{}self-test/{}/", self.prefix, self.host_id)
+        format!("{}{SELF_TEST}{}/", self.prefix, self.host_id)
     }
 
     pub(in crate::backup) async fn test_backup(&self) -> BackupSelfTest {
         use BackupSelfTestFailure::*;
-        let task = format!("{}{}/", self.self_test_prefix(), Uuid::new_v4());
-        let marker = format!("{task}pending");
-        let manifest = format!("{task}manifest.json");
-        let chunk = format!("{task}chunk");
+        let task = self.self_test_prefix();
+        let manifest = format!("{task}{SELF_TEST_MANIFEST}");
+        let chunk = format!("{task}{SELF_TEST_CHUNK}");
         let checked = tokio::time::timeout(
             Duration::from_secs(20),
-            self.round_trip_fixture(&marker, &manifest, &chunk),
+            self.round_trip_fixture(&task, &manifest, &chunk),
         )
         .await
         .unwrap_or(Err(Timeout));
-        let cleanup = tokio::time::timeout(Duration::from_secs(10), async {
-            for key in [&manifest, &chunk, &marker] {
-                self.delete(key).await.map_err(probe_mutation_error)?;
-            }
-            Ok(())
-        })
-        .await
-        .unwrap_or(Err(Timeout));
-        match checked.and(cleanup) {
+        match checked {
             Ok(()) => BackupSelfTest::Passed,
             Err(reason) => BackupSelfTest::Failed { reason },
         }
@@ -39,7 +32,7 @@ impl S3 {
 
     async fn round_trip_fixture(
         &self,
-        marker: &str,
+        prefix: &str,
         manifest_key: &str,
         chunk_key: &str,
     ) -> Result<(), BackupSelfTestFailure> {
@@ -82,17 +75,41 @@ impl S3 {
         // The diagnostic namespace cannot collide with production chunks or manifests.
         let encoded = serde_json::to_vec(&expected).map_err(|_| LocalIo)?;
         for (key, contents, content_type) in [
-            (marker, Vec::new(), "application/octet-stream"),
             (chunk_key, data, "application/octet-stream"),
             (manifest_key, encoded, "application/json"),
         ] {
-            if !self
-                .conditional_put(key, contents, content_type, None, Some(INITIAL_GENERATION))
+            self.prepare_put(key, contents, content_type)
+                .customize()
+                .config_override(single_attempt())
+                .send()
                 .await
-                .map_err(probe_mutation_error)?
-            {
-                return Err(StorageUnreachable);
+                .map_err(|error| {
+                    fixture_error(error.raw_response().map(|r| r.status().as_u16()))
+                })?;
+        }
+        let mut pages = self
+            .client
+            .list_objects_v2()
+            .bucket(&self.bucket)
+            .prefix(prefix)
+            .delimiter("/")
+            .into_paginator()
+            .send();
+        let (mut found_manifest, mut found_chunk) = (false, false);
+        while let Some(page) = pages.next().await {
+            let page = page.map_err(|error| {
+                fixture_error(error.raw_response().map(|r| r.status().as_u16()))
+            })?;
+            for key in page.contents().iter().filter_map(|item| item.key()) {
+                found_manifest |= key == manifest_key;
+                found_chunk |= key == chunk_key;
             }
+            if found_manifest && found_chunk {
+                break;
+            }
+        }
+        if !found_manifest || !found_chunk {
+            return Err(RestoreMismatch);
         }
         let bytes = self.read_fixture(manifest_key, MANIFEST_LIMIT).await?;
         let manifest: Manifest = serde_json::from_slice(&bytes).map_err(|_| RestoreMismatch)?;
@@ -119,12 +136,7 @@ impl S3 {
             .key(key)
             .send()
             .await
-            .map_err(
-                |error| match error.raw_response().map(|r| r.status().as_u16()) {
-                    Some(401 | 403) => AccessDenied,
-                    _ => StorageUnreachable,
-                },
-            )?;
+            .map_err(|error| fixture_error(error.raw_response().map(|r| r.status().as_u16())))?;
         let mut bytes = Vec::new();
         response
             .body
@@ -138,36 +150,11 @@ impl S3 {
         }
         Ok(bytes)
     }
-
-    pub(in crate::backup) async fn sweep_self_tests(&self, now_ms: i64) -> Result<(), BackupError> {
-        let page = self
-            .client
-            .list_objects_v2()
-            .bucket(&self.bucket)
-            .prefix(format!("{}self-test/", self.prefix))
-            .max_keys(64)
-            .send()
-            .await
-            .map_err(|_| BackupError::Unavailable)?;
-        for item in page.contents() {
-            if let Some(key) = item.key()
-                && item
-                    .last_modified()
-                    .and_then(|time| time.to_millis().ok())
-                    .is_some_and(|at| at <= now_ms.saturating_sub(SWEEP_GRACE_MS))
-            {
-                self.delete(key)
-                    .await
-                    .map_err(MutationError::backup_error)?;
-            }
-        }
-        Ok(())
-    }
 }
 
-fn probe_mutation_error(error: MutationError) -> BackupSelfTestFailure {
-    match error {
-        MutationError::Denied => BackupSelfTestFailure::AccessDenied,
+fn fixture_error(status: Option<u16>) -> BackupSelfTestFailure {
+    match status {
+        Some(401 | 403) => BackupSelfTestFailure::AccessDenied,
         _ => BackupSelfTestFailure::StorageUnreachable,
     }
 }

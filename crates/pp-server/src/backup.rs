@@ -443,7 +443,6 @@ impl BackupService {
             tokio::spawn(async move {
                 let mut ticks = tokio::time::interval(COORDINATION_POLL_INTERVAL);
                 ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-                let mut next_sweep = Instant::now();
                 loop {
                     ticks.tick().await;
                     let Some(service) = service.upgrade() else {
@@ -455,10 +454,6 @@ impl BackupService {
                     let cleanup = Arc::clone(&service);
                     let _ = tokio::task::spawn_blocking(move || cleanup.bases().expire()).await;
                     service.poll_coordination().await;
-                    if Instant::now() >= next_sweep {
-                        next_sweep = Instant::now() + Duration::from_secs(15 * 60);
-                        service.sweep_self_tests().await;
-                    }
                 }
             });
         }
@@ -513,20 +508,6 @@ impl BackupService {
             return BackupSelfTest::Failed { reason: Busy };
         };
         store.test_backup().await
-    }
-
-    async fn sweep_self_tests(&self) {
-        if self.policy.hosted
-            && let Ok(_permit) = self.self_test.try_acquire()
-            && let Ok(store) = self.store()
-            && let Ok(now) = pp_vmm::unix_millis()
-        {
-            // No test is active during a sweep. Each pass is bounded, so storage
-            // interruptions cannot stall the node's recovery reporting.
-            let _ =
-                tokio::time::timeout(Duration::from_secs(10), store.sweep_self_tests(now as i64))
-                    .await;
-        }
     }
 
     fn bases(&self) -> std::sync::MutexGuard<'_, Bases> {

@@ -230,13 +230,7 @@ impl S3 {
         etag: Option<&str>,
         generation: Option<NonZeroU64>,
     ) -> Result<bool, MutationError> {
-        let put = self
-            .client
-            .put_object()
-            .bucket(&self.bucket)
-            .key(key)
-            .content_type(content_type)
-            .body(ByteStream::from(data));
+        let put = self.prepare_put(key, data, content_type);
         let put = if let Some(generation) = generation {
             put.metadata(GENERATION, generation.to_string())
         } else {
@@ -245,13 +239,6 @@ impl S3 {
         let put = match etag {
             Some(etag) => put.if_match(etag),
             None => put.if_none_match("*"),
-        };
-        let put = match &self.encryption {
-            Encryption::Bucket => put,
-            Encryption::Aes256 => put.server_side_encryption(ServerSideEncryption::Aes256),
-            Encryption::Kms(key) => put
-                .server_side_encryption(ServerSideEncryption::AwsKms)
-                .ssekms_key_id(key),
         };
         #[cfg(test)]
         self.put_requests
@@ -796,6 +783,29 @@ impl S3 {
         Ok(pins)
     }
 
+    fn prepare_put(
+        &self,
+        key: &str,
+        data: Vec<u8>,
+        content_type: &'static str,
+    ) -> aws_sdk_s3::operation::put_object::builders::PutObjectFluentBuilder {
+        let put = self
+            .client
+            .put_object()
+            .bucket(&self.bucket)
+            .key(key)
+            .content_type(content_type)
+            .body(ByteStream::from(data));
+        match &self.encryption {
+            Encryption::Bucket => put,
+            Encryption::Aes256 => put.server_side_encryption(ServerSideEncryption::Aes256),
+            Encryption::Kms(key) => put
+                .server_side_encryption(ServerSideEncryption::AwsKms)
+                .ssekms_key_id(key),
+        }
+    }
+
+    #[cfg(test)]
     async fn delete(&self, key: &str) -> Result<(), MutationError> {
         self.client
             .delete_object()
