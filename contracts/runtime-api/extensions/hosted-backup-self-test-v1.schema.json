@@ -1,0 +1,23 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Hosted backup self-test response",
+  "oneOf": [
+    {
+      "type": "object",
+      "properties": {"status": {"const": "passed"}},
+      "required": ["status"],
+      "additionalProperties": false
+    },
+    {
+      "type": "object",
+      "properties": {
+        "status": {"const": "failed"},
+        "reason": {
+          "enum": ["not_configured", "busy", "storage_unreachable", "access_denied", "local_io", "restore_mismatch", "timeout"]
+        }
+      },
+      "required": ["status", "reason"],
+      "additionalProperties": false
+    }
+  ]
+}

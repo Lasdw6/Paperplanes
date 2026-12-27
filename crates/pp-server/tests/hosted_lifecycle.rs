@@ -31,12 +31,43 @@ async fn features_require_lifecycle_credentials_and_advertise_only_supported_rou
     let body = to_bytes(response.into_body(), 1024).await.unwrap();
     assert_eq!(
         serde_json::from_slice::<Value>(&body).unwrap(),
-        json!({"capabilities": []})
+        json!({"capabilities": ["backup_self_test"]})
     );
     let denied = request(&app.management, "GET", path, DELETE, ()).await;
     assert_eq!(denied.status(), StatusCode::FORBIDDEN);
     let hidden = request(&app.standalone, "GET", path, STANDALONE, ()).await;
     assert_eq!(hidden.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn backup_self_test_is_local_and_requires_administration_credentials() {
+    let path = "/hosted/v1/backup-self-test";
+    let dir = tempfile::tempdir().unwrap();
+    let app = open(&dir.path().join("runtime.sqlite"), 2).await;
+    let node = pp_server::node_router(
+        pp_vmm::FakeVmm::default(),
+        RuntimeToken::new(MANAGEMENT).unwrap(),
+    );
+    assert_eq!(
+        request(&node, "POST", path, DELETE, ()).await.status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        request(&app.management, "POST", path, DELETE, ())
+            .await
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    for router in [&node, &app.management] {
+        let result: Value = posted(router, path, MANAGEMENT, ()).await;
+        assert_eq!(result, json!({"status":"failed","reason":"not_configured"}));
+    }
+    assert_eq!(
+        request(&app.standalone, "POST", path, STANDALONE, ())
+            .await
+            .status(),
+        StatusCode::NOT_FOUND
+    );
 }
 
 #[cfg(target_os = "linux")]
@@ -1647,6 +1678,125 @@ async fn a_capture_while_asleep_leaves_the_final_backup_owed() {
     server.abort();
 }
 
+// With on_stop off, a capture of the running disk is the only record that a
+// final backup is owed for anything the sandbox writes after it.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_running_capture_leaves_the_final_backup_owed() {
+    use axum::{Json, routing::post};
+    use pp_store::HostedDisk;
+    use std::os::unix::fs::MetadataExt;
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicU8, Ordering},
+    };
+
+    const RUNNING: u8 = 0;
+    const BUSY: u8 = 1;
+    const STOPPED: u8 = 2;
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("runtime.sqlite");
+    let path = dir.path().join("node.sock");
+    let socket = tokio::net::UnixListener::bind(&path).unwrap();
+    let uid = std::fs::metadata(&path).unwrap().uid();
+    let phase = Arc::new(AtomicU8::new(BUSY));
+    let captures = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let node = {
+        let (phase, captures) = (phase.clone(), captures.clone());
+        Router::new().route("/node", post(move |Json(frame): Json<Value>| {
+            let (phase, captures) = (phase.load(Ordering::SeqCst), captures.clone());
+            async move {
+                let input = &frame["message"];
+                let result = match input["operation"].as_str().unwrap() {
+                    "describe" => json!({"result":"capabilities","value":{"pause":false,"snapshots":false,"vmm_version":"fixture","cpu_model":"fixture"}}),
+                    "inventory" => json!({"result":"inventory","value":{"machines":[],"untracked_jails":[],
+                        "backup":[{"schedule_seconds":null,"on_pause":false,"on_stop":false,"hosted":true}, pp_api::BackupHealth::default()]}}),
+                    "hosted_create" => json!({"result":"hosted_ready","value":{"ready_at_ms":budget().deadline_ms - 30_000}}),
+                    "hosted_lease_status" if phase == STOPPED => json!({"result":"lease_status","value":{"Retired":{"lease":null,"expired":true}}}),
+                    "hosted_lease_status" => json!({"result":"lease_status","value":"Live"}),
+                    "backup" if input["request"]["operation"] == "capture" && phase == BUSY => {
+                        json!({"result":"backup","value":{"kind":"error","value":"busy"}})
+                    }
+                    "backup" if input["request"]["operation"] == "capture" => {
+                        let saved = json!({"id":uuid::Uuid::new_v4(),"status":"complete",
+                            "source":input["request"]["sandbox"],"captured_at_ms":1});
+                        captures.lock().unwrap().push(saved.clone());
+                        json!({"result":"backup","value":{"kind":"snapshot","value":saved}})
+                    }
+                    "backup" if input["request"]["operation"] == "get" => {
+                        let saved = captures.lock().unwrap().iter()
+                            .find(|saved| saved["id"] == input["request"]["id"]).cloned().unwrap();
+                        json!({"result":"backup","value":{"kind":"snapshot","value":saved}})
+                    }
+                    "release_hosted_disk" => {
+                        assert_eq!(input["captured"], true, "released without the final backup");
+                        json!({"result":"lease_updated","value":true})
+                    }
+                    _ => panic!("unexpected node request {frame}"),
+                };
+                Json(json!({"node_protocol_version":pp_api::NODE_PROTOCOL_VERSION,"message":result}))
+            }
+        }))
+    };
+    let server = tokio::spawn(async move { axum::serve(socket, node).await.unwrap() });
+    let mut app = open_stop_capture_fixture(&path, uid, open_store(&db).await, false)
+        .await
+        .unwrap();
+    let ready = ready(posted(&app, CREATE_PATH, MANAGEMENT, unique_create(0, 60)).await);
+    let sandbox = ready.target.sandbox_id;
+    let capture = |app: Router| async move {
+        let body = json!({"account_id":"acme","host_id":"host-1","sandbox_id":sandbox});
+        request(
+            &app,
+            "POST",
+            "/hosted/v1/snapshots/capture",
+            MANAGEMENT,
+            body,
+        )
+        .await
+        .status()
+    };
+    // A capture that never started leaves nothing owed.
+    assert!(!capture(app).await.is_success());
+    let store = open_store(&db).await;
+    assert_eq!(
+        store.hosted_disk(&ready.target).unwrap(),
+        HostedDisk::Retained
+    );
+    app = open_stop_capture_fixture(&path, uid, store, false)
+        .await
+        .unwrap();
+
+    phase.store(RUNNING, Ordering::SeqCst);
+    assert!(capture(app).await.is_success());
+    let mut store = open_store(&db).await;
+    let running = captures.lock().unwrap()[0].clone();
+    assert_eq!(running["source"]["state"], "running");
+    assert_eq!(
+        store.hosted_disk(&ready.target).unwrap(),
+        HostedDisk::Capture(Some(running["id"].as_str().unwrap().parse().unwrap()))
+    );
+
+    store.finish_hosted_expiry(ready.target.sandbox_id).unwrap();
+    phase.store(STOPPED, Ordering::SeqCst);
+    for released in [false, true] {
+        let app = open_stop_capture_fixture(&path, uid, store, true)
+            .await
+            .unwrap();
+        drop(app);
+        store = open_store(&db).await;
+        assert_eq!(
+            store.hosted_disk(&ready.target).unwrap().is_released(),
+            released
+        );
+    }
+    let captures = captures.lock().unwrap();
+    assert_eq!(captures.len(), 2);
+    assert_eq!(captures[1]["source"]["state"], "dead");
+    server.abort();
+}
+
 #[cfg(target_os = "linux")]
 fn open_stop_capture_fixture(
     path: &Path,
@@ -1804,8 +1954,8 @@ async fn check_stop_disk_case(case: StopDiskCase) {
                         json!({"result":"lease_updated","value":true})
                     }
                     "release_hosted_disk" if retry.load(Ordering::SeqCst) => {
-                        assert_eq!(input["probe_only"], true);
-                        json!({"result":"lease_updated","value":false})
+                        assert_ne!(input["probe_only"], input["captured"]);
+                        json!({"result":"lease_updated","value":input["captured"]})
                     }
                     "release_hosted_disk" if matches!(case, WrongSandboxCapture | FailedRunningRelease) => {
                         assert_eq!(input["probe_only"], case == WrongSandboxCapture);
@@ -1894,6 +2044,23 @@ async fn check_stop_disk_case(case: StopDiskCase) {
             store.hosted_disk(&ready.target).unwrap(),
             HostedDisk::Capture(Some(_))
         ));
+        old_snapshot.lock().unwrap()["status"] = json!("complete");
+        let app = open_stop_capture_fixture(&path, uid, store, true)
+            .await
+            .unwrap();
+        drop(app);
+        let store = open_store(&db).await;
+        assert_eq!(
+            store.hosted_disk(&ready.target).unwrap(),
+            HostedDisk::Released
+        );
+        assert_eq!(
+            store
+                .hosted_capacity_usage("acme", "host-1", "local-firecracker", "agent")
+                .unwrap()
+                .disk_mib,
+            0
+        );
     } else if case == OwnerlessJail {
         let record = store.hosted_record(&ready.target).unwrap().unwrap();
         assert_eq!(record.sandbox.state, wire::SandboxState::Stopped);

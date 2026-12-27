@@ -175,6 +175,40 @@ Staging the entire disk before boot keeps guest I/O independent of S3
 availability by the time the restore API returns.
 [Local export and restore measurements](benchmarks/2026-12-12-state-backup/README.md)
 
+Scheduled and lifecycle backups reuse a completed snapshot when its disk
+contents and restore metadata match. The node records the check locally,
+and snapshot detail reports <code>checked_at_ms</code> separately from
+<code>captured_at_ms</code>. A check on an unchanged disk writes nothing to
+S3. After a restart or loss of the private reflink, the node compares the
+captured contents against the committed chunk digests. A missing check
+record or an unavailable manifest takes the normal export path. Explicit
+capture requests still publish a new snapshot ID.
+
+The periodic scheduler selects running disks and standalone paused disks
+that still need a check after pausing. Pausing records the pending check
+even when pause-triggered backups are disabled or storage is busy. A
+completed check clears it. When full verification is due, an unchanged
+disk check also verifies the length and presence of the stored chunks.
+
+## Hosted backup self-test
+
+Call <code>POST /hosted/v1/backup-self-test</code> with the local node
+credential on the node socket, or with the lifecycle credential on the
+private hosted management listener. The runtime advertises
+<code>backup_self_test</code> in its hosted features response. The test uses
+a one-MiB file-backed sandbox to verify manifest publication, chunk reads
+and restored contents. It uses no VM slot or customer usage records.
+
+One test can run per host ID. A short S3 lease returns <code>busy</code>
+to concurrent checks for that host. The test overwrites a fixed manifest
+and chunk under <code>hosted/&lt;account&gt;/v1/self-test/&lt;host&gt;/</code>
+and checks that their contents came from the current run. The node needs only list,
+read and write permissions. Daily cleanup removes diagnostic objects older
+than one day, including abandoned tests from older runtimes. It reports
+them separately from customer snapshots and chunks. Diagnostic objects are
+excluded from the cleanup safety thresholds. On versioned buckets, the
+bucket lifecycle policy expires noncurrent versions.
+
 ## Retention
 
 Run garbage collection from a maintenance machine with the same bucket
@@ -183,11 +217,15 @@ retention period. Set <code>PP_BACKUP_RETENTION_DAYS</code> or pass
 <code>--retain-days</code> to change it. For hosted storage, set the same
 <code>PP_BACKUP_HOSTED_ACCOUNT</code> on the maintenance machine. Retention validates
 all manifests before deleting eligible expired manifests and unreferenced
-chunks older than 24 hours. Hosted cleanup protects the latest completed
-snapshot of each generation unless the shared prefix records retirement.
-A hosted delete durably queues a marker covering that generation and every
-earlier generation of the same sandbox. The marker never covers a later
-generation. Expiry is recorded only after the disk has been reclaimed. The
+chunks older than 24 hours. Cleanup protects the latest completed snapshot
+of each generation unless the shared prefix records retirement. A hosted
+delete durably queues a marker covering that generation and every earlier
+generation of the same sandbox. The marker never covers a later generation.
+The deletion grace period starts at the marker's storage timestamp and
+lasts for the configured retention period. For a confirmed standalone
+deletion, run <code>paperplanes backup-mark-deleted --sandbox-id ID --host-id HOST</code>
+with the standalone bucket configuration. Expiry is recorded only after
+the disk has been reclaimed. The
 last snapshot of that generation stays protected for a full retention
 period from the later of its lease expiry and the storage service's marker
 timestamp. A backup published at or after the marker invalidates that expiry
@@ -210,25 +248,182 @@ upgrading all servers sharing the backup bucket and the maintenance binary.
 An earlier cleanup binary can delete protected snapshots. An earlier server
 can lose registration ownership or omit a restore source pin.
 
-The preview can run during transfers. It reports what its scan observed
-and includes each holder's operation ID, age in seconds, and owner when
-known.
+The preview can run during transfers and writes JSON to standard output.
+It includes the exact object keys, ETags, sizes and modification times,
+totals per reason (<code>retention_schedule</code>, <code>deleted</code>,
+<code>expired</code>), and the current registration holders. Save that
+JSON for apply. Apply rechecks eligibility against the current inventory
+and deletes only object versions listed in the preview. Reapplying the
+same file skips objects already removed or that have become ineligible.
+The coordination record keeps recent verified retirement proofs so a
+replayed preview can still explain an orphan chunk after an earlier batch
+removed its retired manifest.
 
-Exports and restores register in <code>coordination.json</code> at the root of
-the standalone or account-specific namespace.
-Applying GC requires exclusive access to that record from the first manifest
-scan through the last delete. Applying GC returns busy while a transfer is
-registered. Transfers return busy while applying GC holds the record. The
-record uses strongly consistent reads and ETag-conditional PUTs, including
-<code>If-None-Match</code> for creation and <code>If-Match</code> for updates.
-Use an S3-compatible endpoint that implements both conditions atomically.
-Upgrade all nodes and maintenance clients sharing the prefix before using
-GC, and leave object lifecycle rules for current backup keys disabled.
+Exports and restores register in <code>coordination.json</code> at the
+root of the prefix. If the registration write loses its reply, the
+runtime checks for the same holder and retries only the same conditional
+write while that version is current. Cleanup reads the inventory without
+the lock, then uses the coordination revision to verify that the
+inventory is still current when it acquires the lock. A transfer records its confirmed
+publications or marker changes in a bounded history in the same
+conditional write that removes its registration. A publication protects its
+referenced chunks. A restore pin protects its source manifest and chunks.
+These protections only remove entries from the approved delete set.
+New hosted deletion markers can make more objects eligible for a fresh
+preview. Each delete uses its approved ETag.
+
+Cleanup rescans without the lock when another cleaner changes the
+inventory, a manifest disappears or changes during a scan, or the
+history has a gap. Older writers, unknown changes, and history overflow
+create gaps. Removing a deletion marker, refreshing a standalone
+marker, or fencing a registration also invalidates the history. A
+publication that cancels a retirement can protect earlier snapshots or
+pins, so cleanup rescans. An expiry marker also needs a rescan if the
+plan already relied on expiry for that placement.
+
+Cleanup releases the lock between batches to give exports and restores
+a chance to register. If transfers keep arriving while cleanup waits, a
+short coordination flag lets the transfers already registered finish
+before the next cleanup batch. Backup uploads retry a busy registration
+with jitter. Use <code>--lock-seconds</code> to change the 60-second batch
+window or <code>--max-run-seconds</code> to change the 30-minute total
+apply window.
+
+A preview lists up to 65,536 eligible object versions. Each manifest is
+included with the chunks that lose their final reference in that run.
+Cleanup saves the verified explanations for that run before deleting
+manifests and deletes chunks only after the relevant manifest deletes
+are acknowledged. If the explanation list or the object cap would be
+exceeded, the preview takes fewer manifest groups. Old unreferenced
+chunks have a separate cap of 8,192 in each preview. Chunks approved
+with a retiring manifest or recorded in the cleanup journal stay
+eligible when that manifest has been removed. The 24-hour orphan grace
+period still applies.
+
+Cleanup duration depends on listing latency, the number of keys in the
+prefix, and the number of object versions the preview approves. In the
+local million-key test, two rounds cleared 700 snapshots and 20,793
+chunks in about 6 minutes and 21 seconds, including both previews.
+Both rounds fit within one 30-minute window when the manager generates
+a fresh preview after the first round. The fixture ages one snapshot and 18 distinct chunks per sandbox per
+day, so 50 sandboxes add 50 snapshots and 900 chunks per modeled day.
+Most keys in that fixture are recent chunks.
+
+For a busier planning example, assume each five-minute attempt publishes
+a snapshot that eventually releases four unique chunks. In steady
+state that means 1,440 expired objects per sandbox per day. One preview
+per day can cover at most 45 sandboxes at that churn because of the
+65,536-object cap. A manager that generates fresh previews can spend
+the rest of its window on additional rounds.
+
+The following estimates use a 30-minute window including previews,
+about 161 seconds for two inventory listings of one million keys,
+and 50 ms manifest-read and delete latency. Eight concurrent deletes
+give a modeled rate of 160 deletes per second during requests, or about
+135 per second for full batches after the 150 ms transfer windows.
+Inventory time is counted separately. The model keeps 294 manifests per
+sandbox after steady cleanup and scales listing time for inventories
+above one million keys. The outage
+projection starts from 14 missed days of five-minute publications plus
+the first recovery day's arrivals.
+
+| Sandboxes | Objects expiring per day | Steady cleanup time | Objects cleared on the first recovery day |
+| --- | --- | --- | --- |
+| 50 | 72,000 | About 19 minutes | About 23,000 |
+| 100 | 144,000 | About 40 minutes | 0, because the scans exceed the window |
+
+With those inputs, the model keeps pace at up to 86 sandboxes in steady
+state and starts reducing a 14-day backlog at up to 41. The inventory
+scans are the main catch-up cost. Use measured publication churn,
+inventory size, and storage latency when sizing a production window.
+
+Both preview and apply report <code>more_remaining</code>. After a
+successful apply with <code>more_remaining: true</code>, generate and
+apply a fresh preview. The apply result can also report remaining work
+when its time limit expires. Resolve any reported safety stop before
+continuing.
+
+Apply keeps the latest snapshot of each live sandbox generation outside
+the deletion set. Apply stops before its first delete if unexplained
+removals account for more than half of stored snapshots or bytes. Old
+unreferenced chunks are excluded from that calculation. Retirement
+records can explain scheduled removal. For a first run, setting
+<code>PP_BACKUP_RETENTION_DAYS</code> to the manager's configured retention
+days establishes that policy. Add <code>PP_BACKUP_TIERED_RETENTION=1</code>
+to establish the tiered schedule, which also makes it the default for
+previews. Other first-run policies count live snapshot removals toward the
+snapshot threshold. After the first apply, only an approved change can
+shorten the policy or enable tiers.
+The approved policy is stored in <code>maintenance/cleanup-policy.json</code>
+under the backup prefix. A shorter policy, enabling tiers after an
+earlier apply, or a missing policy with evidence of prior cleanup
+returns <code>retention_policy_changed</code> with exit status 3. Approve that change
+or a percentage exception by passing <code>--override-preview-digest</code>
+with the SHA-256 of the exact preview. The protection for the latest live
+snapshot still applies. If supplied, retention flags on <code>--apply</code> must match
+the preview.
+Apply prints JSON with the deleted, skipped and remaining totals, the
+outcome and a stable reason code. Oversized previews report
+<code>preview_too_large</code> and digest mismatches report
+<code>preview_digest_mismatch</code>, both with exit status 2. If later
+batches detect a safety issue, the report includes deletes from prior
+batches. Exit status 3 indicates a safety stop, 4 indicates a blocked
+lock at the deadline, and 5 indicates the total time limit.
+<code>inventory_scan_timeout</code> identifies a run that spent its
+remaining time checking the inventory. A blocked result identifies the
+registrations observed at the lock deadline. On
+Ctrl-C or SIGTERM, apply finishes the in-flight deletes, releases the batch
+lock and reports exit status 6. If forced termination leaves an
+unconfirmed lock, use the fenced recovery procedure below before replaying
+the preview.
+
+Use an S3-compatible endpoint that implements conditional PUT and DELETE
+atomically. Keep current-key object lifecycle rules disabled and upgrade
+every server and maintenance binary sharing the bucket before applying
+cleanup. If a conditional write or lock release cannot be confirmed, the
+runtime reports that state and preserves the registration for fenced
+recovery. Backup health also reports an overdue cleanup registration
+based on the storage clock, even if storage refused the health update.
 
 ~~~sh
-paperplanes backup-gc --retain-days 7
-paperplanes backup-gc --retain-days 7 --apply --host-id maintenance-1
+paperplanes backup-gc --retain-days 7 > backup-preview.json
+paperplanes backup-gc --apply --preview backup-preview.json --host-id maintenance-1
 ~~~
+
+Grant <code>s3:ListBucket</code> on the backup bucket and
+<code>s3:GetObject</code> on manifest objects and the four control objects
+below. <code>HeadObject</code> on a control object uses
+<code>s3:GetObject</code> authorization. These names are relative to the
+full backup prefix shown in the preview.
+
+| Control object | Mutation actions |
+| --- | --- |
+| <code>coordination.json</code> | <code>s3:PutObject</code> |
+| <code>maintenance/cleanup-started</code> | <code>s3:PutObject</code> |
+| <code>maintenance/cleanup-policy.json</code> | <code>s3:PutObject</code> |
+| <code>maintenance/cleanup-chunks-v1.json</code> | <code>s3:PutObject</code>, <code>s3:DeleteObject</code> |
+
+Grant <code>s3:DeleteObject</code> on eligible state data in
+<code>manifests/</code> and <code>chunks/</code>. For each host using
+backup self-test, also grant <code>s3:DeleteObject</code> on
+<code>self-test/&lt;host-id&gt;/manifest.json</code>,
+<code>self-test/&lt;host-id&gt;/chunk</code>, and
+<code>self-test/&lt;host-id&gt;/lease</code>. Cleanup uses a local manifest
+cache and the four fixed S3 control objects. It ignores other diagnostic
+names and nested self-test attempt directories.
+
+If transfers repeatedly change the inventory, cleanup briefly holds back
+new transfer registrations while existing transfers finish. The waiting
+flag expires automatically. The exclusive batch then reuses cached
+manifest versions and relists before deleting. Run maintenance from the
+runtime data directory or set <code>PP_BACKUP_DATA_DIR</code> to that
+directory. Maintenance removes abandoned manifest caches on its next run.
+
+Pass <code>--tiered-retention</code> to preview a schedule that keeps
+every snapshot for two hours, the latest snapshot in each UTC hour
+through 24 hours, and the latest snapshot on each UTC day through the
+retention limit. Sampling is per sandbox and generation. The latest
+live snapshot and pinned restore sources stay protected.
 
 Registrations have no automatic expiry. A crashed transfer or an
 unacknowledged manifest write can leave a registration that blocks GC.
@@ -303,8 +498,22 @@ proof for the previous process, or a signed receipt if its boot ended. For entri
 and maintenance processes using the prefix. After observing them stopped,
 wait at least 15 minutes before removing the current
 <code>coordination.json</code> object with the maintenance credential.
-Restart the nodes after clearing the record.
+Keep <code>maintenance/cleanup-policy.json</code> and
+<code>maintenance/cleanup-started</code> in place. They preserve the
+approved retention policy and evidence of earlier cleanup when
+coordination is recovered. Restart the nodes after clearing the record.
 
-GC removes current objects. If bucket versioning is enabled, use the
-provider's noncurrent-version retention policy to reclaim historical
-versions.
+GC removes current objects. On a versioned bucket, space is freed only
+when the bucket lifecycle policy expires the noncurrent versions.
+
+
+The standalone deletion command checks the local runtime catalog read-only.
+Set <code>--database</code> to the server's catalog path if it differs
+from <code>paperplanes.sqlite3</code>. The catalog must record the
+sandbox as deleted. Use <code>--force</code> only when you have separately
+verified deletion of an ID missing from that catalog. A live catalog
+entry always blocks the command. Cleanup ignores a standalone marker when
+a snapshot was published at or after the marker. Repeating the marking
+command refreshes the marker after a confirmed deletion. To undo the marker
+for future cleanup, run <code>paperplanes backup-unmark-deleted
+--sandbox-id UUID --host-id maintenance-1</code>.
