@@ -210,6 +210,9 @@ pub(crate) struct Placement {
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(tag = "operation", rename_all = "snake_case")]
 pub(crate) enum Request {
+    SelfTest {
+        account: String,
+    },
     Capture {
         sandbox: Sandbox,
         guest: Guest,
@@ -257,10 +260,30 @@ pub(crate) struct HostedSource {
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(tag = "kind", content = "value", rename_all = "snake_case")]
 pub(crate) enum Reply {
+    SelfTest(BackupSelfTest),
     Snapshot(StateSnapshot),
     List(StateSnapshots),
     Deleted,
     Error(BackupError),
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub(crate) enum BackupSelfTest {
+    Passed,
+    Failed { reason: BackupSelfTestFailure },
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum BackupSelfTestFailure {
+    NotConfigured,
+    Busy,
+    StorageUnreachable,
+    AccessDenied,
+    LocalIo,
+    RestoreMismatch,
+    Timeout,
 }
 
 #[derive(Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -349,6 +372,7 @@ pub struct BackupService {
     transfer: Arc<Semaphore>,
     bases: Mutex<Bases>,
     reads: Semaphore,
+    self_test: Semaphore,
     jobs: Mutex<VecDeque<StateSnapshot>>,
     recovery: Mutex<Recovery>,
     coordination_stale_seconds: NonZeroU32,
@@ -406,6 +430,7 @@ impl BackupService {
             tokio::spawn(async move {
                 let mut ticks = tokio::time::interval(COORDINATION_POLL_INTERVAL);
                 ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                let mut next_sweep = Instant::now();
                 loop {
                     ticks.tick().await;
                     let Some(service) = service.upgrade() else {
@@ -417,6 +442,10 @@ impl BackupService {
                     let cleanup = Arc::clone(&service);
                     let _ = tokio::task::spawn_blocking(move || cleanup.bases().expire()).await;
                     service.poll_coordination().await;
+                    if Instant::now() >= next_sweep {
+                        next_sweep = Instant::now() + Duration::from_secs(15 * 60);
+                        service.sweep_self_tests().await;
+                    }
                 }
             });
         }
@@ -440,6 +469,7 @@ impl BackupService {
             transfer: Arc::new(Semaphore::new(1)),
             bases: Mutex::new(Bases::default()),
             reads: Semaphore::new(4),
+            self_test: Semaphore::new(1),
             jobs: Mutex::new(VecDeque::new()),
             recovery: Mutex::new(Recovery::default()),
             coordination_stale_seconds,
@@ -449,6 +479,40 @@ impl BackupService {
 
     pub fn stop(&self) {
         self.stopping.store(true, Ordering::Release);
+    }
+
+    pub(crate) async fn self_test(&self, account: Option<&str>) -> BackupSelfTest {
+        use BackupSelfTestFailure::*;
+        let Ok(store) = self.store() else {
+            return BackupSelfTest::Failed {
+                reason: NotConfigured,
+            };
+        };
+        if !self.policy.hosted
+            || account.is_some_and(|account| store.check_account(Some(account)).is_err())
+        {
+            return BackupSelfTest::Failed {
+                reason: NotConfigured,
+            };
+        }
+        let Ok(_permit) = self.self_test.try_acquire() else {
+            return BackupSelfTest::Failed { reason: Busy };
+        };
+        store.test_backup().await
+    }
+
+    async fn sweep_self_tests(&self) {
+        if self.policy.hosted
+            && let Ok(_permit) = self.self_test.try_acquire()
+            && let Ok(store) = self.store()
+            && let Ok(now) = pp_vmm::unix_millis()
+        {
+            // No test is active during a sweep. Each pass is bounded, so storage
+            // interruptions cannot stall the node's recovery reporting.
+            let _ =
+                tokio::time::timeout(Duration::from_secs(10), store.sweep_self_tests(now as i64))
+                    .await;
+        }
     }
 
     fn bases(&self) -> std::sync::MutexGuard<'_, Bases> {
@@ -552,6 +616,9 @@ impl BackupService {
 
     pub(crate) fn call(self: &Arc<Self>, vmm: &dyn Vmm, request: Request) -> Reply {
         let result = match request {
+            Request::SelfTest { account } => Ok(Reply::SelfTest(
+                Handle::current().block_on(self.self_test(Some(&account))),
+            )),
             Request::Capture {
                 sandbox,
                 guest,
@@ -998,9 +1065,7 @@ impl BackupService {
                 };
                 let (offset, len, digest, data) =
                     completed.map_err(|_| BackupError::Unavailable)??;
-                if data.len() != len || checksum(&data) != digest {
-                    return Err(BackupError::Corrupt);
-                }
+                verify_chunk(&data, len, &digest)?;
                 file.seek(SeekFrom::Start(offset))
                     .map_err(|_| BackupError::Capture)?;
                 for block in data.chunks(IO_BLOCK) {
@@ -1028,6 +1093,13 @@ impl BackupService {
         );
         Ok(())
     }
+}
+
+fn verify_chunk(data: &[u8], len: usize, digest: &str) -> Result<(), BackupError> {
+    if data.len() != len || checksum(data) != digest {
+        return Err(BackupError::Corrupt);
+    }
+    Ok(())
 }
 
 pub(crate) enum RestoreError {

@@ -31,12 +31,43 @@ async fn features_require_lifecycle_credentials_and_advertise_only_supported_rou
     let body = to_bytes(response.into_body(), 1024).await.unwrap();
     assert_eq!(
         serde_json::from_slice::<Value>(&body).unwrap(),
-        json!({"capabilities": []})
+        json!({"capabilities": ["backup_self_test"]})
     );
     let denied = request(&app.management, "GET", path, DELETE, ()).await;
     assert_eq!(denied.status(), StatusCode::FORBIDDEN);
     let hidden = request(&app.standalone, "GET", path, STANDALONE, ()).await;
     assert_eq!(hidden.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn backup_self_test_is_local_and_requires_administration_credentials() {
+    let path = "/hosted/v1/backup-self-test";
+    let dir = tempfile::tempdir().unwrap();
+    let app = open(&dir.path().join("runtime.sqlite"), 2).await;
+    let node = pp_server::node_router(
+        pp_vmm::FakeVmm::default(),
+        RuntimeToken::new(MANAGEMENT).unwrap(),
+    );
+    assert_eq!(
+        request(&node, "POST", path, DELETE, ()).await.status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        request(&app.management, "POST", path, DELETE, ())
+            .await
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    for router in [&node, &app.management] {
+        let result: Value = posted(router, path, MANAGEMENT, ()).await;
+        assert_eq!(result, json!({"status":"failed","reason":"not_configured"}));
+    }
+    assert_eq!(
+        request(&app.standalone, "POST", path, STANDALONE, ())
+            .await
+            .status(),
+        StatusCode::NOT_FOUND
+    );
 }
 
 #[cfg(target_os = "linux")]

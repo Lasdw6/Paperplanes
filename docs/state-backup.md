@@ -175,6 +175,21 @@ Staging the entire disk before boot keeps guest I/O independent of S3
 availability by the time the restore API returns.
 [Local export and restore measurements](benchmarks/2026-12-12-state-backup/README.md)
 
+## Hosted backup self-test
+
+Call <code>POST /hosted/v1/backup-self-test</code> with the local node
+credential on the node socket, or with the lifecycle credential on the
+private hosted management listener. The runtime advertises
+<code>backup_self_test</code> in its hosted features response. The test uses
+a one-MiB file-backed sandbox to verify manifest publication, chunk reads
+and restored contents. It uses no VM slot or customer usage records.
+
+One test can run per node. It writes under
+<code>hosted/&lt;account&gt;/v1/self-test/</code> and removes its files at
+the end. The node also sweeps abandoned test files after a grace period,
+including after a restart. The credential needs <code>s3:DeleteObject</code>
+on the self-test prefix in addition to its usual backup permissions.
+
 ## Retention
 
 Run garbage collection from a maintenance machine with the same bucket

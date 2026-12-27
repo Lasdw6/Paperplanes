@@ -26,6 +26,8 @@ use std::{
 use tokio::io::AsyncReadExt;
 use uuid::Uuid;
 
+mod self_test;
+
 const OP_TIMEOUT: Duration = Duration::from_secs(15);
 const MANIFESTS: &str = "manifests/";
 const CHUNKS: &str = "chunks/";
@@ -1201,6 +1203,7 @@ impl Intercept for S3Date {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum MutationError {
     Conflict,
+    Denied,
     Refused,
     Unconfirmed,
 }
@@ -1208,6 +1211,7 @@ enum MutationError {
 impl MutationError {
     fn from_response(status: Option<u16>) -> Self {
         match status {
+            Some(401 | 403) => Self::Denied,
             Some(409) => Self::Conflict,
             Some(400..=407 | 410..=499) => Self::Refused,
             _ => Self::Unconfirmed,

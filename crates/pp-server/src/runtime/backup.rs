@@ -78,6 +78,21 @@ impl Runtime {
         Ok(())
     }
 
+    pub(crate) fn hosted_backup_self_test(&self, account: String) -> crate::backup::BackupSelfTest {
+        use crate::backup::{BackupSelfTest, BackupSelfTestFailure};
+        if matches!(self.backend, Backend::Fake(_)) {
+            return BackupSelfTest::Failed {
+                reason: BackupSelfTestFailure::NotConfigured,
+            };
+        }
+        match self.backup_call(Request::SelfTest { account }) {
+            Ok(Reply::SelfTest(result)) => result,
+            _ => BackupSelfTest::Failed {
+                reason: BackupSelfTestFailure::StorageUnreachable,
+            },
+        }
+    }
+
     pub(crate) fn capture_snapshot(&self, id: Uuid) -> Result<StateSnapshot, RuntimeError> {
         self.capture_scoped(id, None)
     }
