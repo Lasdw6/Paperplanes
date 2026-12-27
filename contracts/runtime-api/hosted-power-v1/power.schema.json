@@ -30,6 +30,9 @@
           "type": "integer",
           "minimum": 0
         },
+        "wake_reason": {
+          "enum": ["memory_checkpoint_unavailable"]
+        },
         "parked_at_ms": {
           "type": "integer",
           "minimum": 0

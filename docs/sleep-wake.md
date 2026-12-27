@@ -47,10 +47,12 @@ checkpoint is unusable. Standalone callers give explicit consent. The restored g
 host entropy and a synchronized clock before network and guest access
 reopen. If that acknowledgment fails, the runtime terminates the restored
 VM before allowing a disk boot. Hosted disk boots retry up to three times
-with growing delays. A cold boot increments `boot`. Data responses report
-`paperplanes-boot` and include `paperplanes-wake-reason` when the request
-triggered a disk boot. Authenticated requests can wait up to 30 seconds for
-wake, with at most eight holds per sandbox and 64 per host. After a host reboot, wake remains blocked pending
+with growing delays. An explicit management wake can start a new attempt
+after those retries are exhausted. A cold boot increments `boot`. Data
+responses include `paperplanes-boot` and repeat `paperplanes-wake-reason`
+for that boot. A request waiting for wake can hold for up to 30 seconds,
+with at most eight holds per sandbox and 64 per host. Upload bodies have a
+separate concurrency limit. After a host reboot, wake remains blocked pending
 placement confirmation. While asleep, the sandbox consumes disk capacity
 and its lease continues to run. Wake can return a retryable capacity error. New creates leave room for one
 sleeping sandbox by default. Set `--wake-reserve-slots` or

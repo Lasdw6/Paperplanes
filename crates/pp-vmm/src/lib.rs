@@ -382,6 +382,11 @@ pub type GuestFuture<'a> = std::pin::Pin<
     Box<dyn std::future::Future<Output = Result<pp_guest::Reply, VmmError>> + Send + 'a>,
 >;
 
+pub struct PowerInventory {
+    pub awake: Vec<Uuid>,
+    pub sleeping: BTreeMap<Uuid, pp_api::power::SleepState>,
+}
+
 pub trait Vmm: Send + Sync {
     fn capabilities(&self) -> Capabilities;
     fn prepare_image(&self, guest: &Guest) -> Result<PreparedImage, VmmError>;
@@ -420,6 +425,9 @@ pub trait Vmm: Send + Sync {
     fn wake(&self, _id: Uuid, _allow_memory_loss: bool) -> Result<bool, VmmError> {
         Err(VmmError::SleepUnavailable)
     }
+    fn wake_managed(&self, id: Uuid, allow_memory_loss: bool) -> Result<bool, VmmError> {
+        self.wake(id, allow_memory_loss)
+    }
     fn sandbox_activity(&self, _id: Uuid) -> Result<pp_api::power::SandboxActivity, VmmError> {
         Err(VmmError::SleepUnavailable)
     }
@@ -433,8 +441,11 @@ pub trait Vmm: Send + Sync {
         None
     }
 
-    fn sleep_inventory(&self) -> Result<BTreeMap<Uuid, pp_api::power::SleepState>, VmmError> {
-        Ok(BTreeMap::new())
+    fn power_inventory(&self) -> Result<PowerInventory, VmmError> {
+        Ok(PowerInventory {
+            awake: self.inventory()?,
+            sleeping: BTreeMap::new(),
+        })
     }
     /// Takes a snapshot while the VM is paused.
     fn snapshot(&self, id: Uuid) -> Result<Snapshot, VmmError>;

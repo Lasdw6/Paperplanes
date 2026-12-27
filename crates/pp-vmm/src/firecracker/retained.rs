@@ -41,6 +41,18 @@ pub(super) fn hosted_lease_sandbox(jail: &Path) -> io::Result<Option<Uuid>> {
     Ok(Some(record.sandbox_id))
 }
 
+pub(super) fn saved_lease(directory: &Path, boot_id: Uuid) -> io::Result<Option<(VmLease, u64)>> {
+    let record: RetainedDisk = read_json(&directory.join(MARKER))?;
+    Ok(record
+        .lease
+        .zip(
+            record
+                .boot_deadline
+                .filter(|deadline| deadline.boot_id == boot_id),
+        )
+        .map(|(lease, deadline)| (lease, deadline.expires_at_ms)))
+}
+
 pub(super) fn update_waking_lease(
     directory: &Path,
     boot_id: Uuid,
@@ -138,9 +150,34 @@ impl Firecracker {
             Err(VmmError::NotFound(_)) => return self.acknowledge_expired_lease(id, lease),
             Err(error) => return Err(error),
         };
-        let _lifecycle = machine.lifecycle.lock().map_err(lock_error)?;
+        loop {
+            match machine.lifecycle.try_lock() {
+                Ok(_lifecycle) => return self.persist_lease_locked(id, &machine, lease),
+                Err(std::sync::TryLockError::Poisoned(error)) => return Err(lock_error(error)),
+                Err(std::sync::TryLockError::WouldBlock) => {}
+            }
+            machine.signal_sleep_demand();
+            {
+                let _updates = machine.sleep_lease_updates.lock().map_err(lock_error)?;
+                if machine.sleep_capture_cancelled() {
+                    return self.persist_lease_locked(id, &machine, lease);
+                }
+                if machine.sleep_capture_committed().map_err(driver_error)? {
+                    return self.renew_sleeping_lease(&machine, lease);
+                }
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    fn persist_lease_locked(
+        &self,
+        id: Uuid,
+        machine: &Machine,
+        lease: VmLease,
+    ) -> Result<bool, VmmError> {
         if machine.releases_compute() && !machine.removing.load(Ordering::Acquire) {
-            return self.renew_sleeping_lease(&machine, lease);
+            return self.renew_sleeping_lease(machine, lease);
         }
         let Some((current, _)) = self.leases.current(id).map_err(driver_error)? else {
             return self.acknowledge_expired_lease(id, lease);
@@ -247,6 +284,7 @@ impl Firecracker {
             Err(VmmError::NotFound(_)) => return Ok(()),
             Err(error) => return Err(error),
         };
+        machine.signal_sleep_demand();
         let _lifecycle = machine.lifecycle.lock().map_err(lock_error)?;
         self.retire_locked(id, &machine)
     }

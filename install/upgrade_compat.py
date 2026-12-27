@@ -142,6 +142,9 @@ def installed_kernel_digest(assets: Path) -> str:
 
 def require_no_sleep_checkpoints(sandbox_dir: Path) -> None:
     for marker in (sandbox_dir / "jails").glob("*/*/sleep.json"):
+        jail = marker.parent.name
+        if jail.endswith(".deleting") or ".quarantined-" in jail:
+            continue
         journal = json.loads(marker.read_text(encoding="utf-8"))
         if not isinstance(journal, dict) or journal.get("phase") != "awake":
             raise ValueError("Wake or delete sleeping sandboxes before replacing the runtime")

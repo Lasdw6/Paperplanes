@@ -97,6 +97,8 @@ pub(crate) enum NodeRequest {
     Wake {
         id: Uuid,
         allow_memory_loss: bool,
+        #[serde(default)]
+        management: bool,
     },
     Power {
         id: Uuid,
@@ -883,9 +885,10 @@ pub(crate) fn apply(
             ));
         }
         NodeRequest::Inventory => {
+            let inventory = vmm.power_inventory()?;
             return Ok(NodeReply::Inventory {
-                machines: vmm.inventory()?,
-                sleeping: vmm.sleep_inventory()?,
+                machines: inventory.awake,
+                sleeping: inventory.sleeping,
                 wake_reserve_slots: vmm.wake_reserve_slots(),
                 untracked_jails: vmm.untracked_jails()?,
                 reattached_paused: vmm.reattached_paused()?,
@@ -961,7 +964,15 @@ pub(crate) fn apply(
         NodeRequest::Wake {
             id,
             allow_memory_loss,
-        } => return Ok(NodeReply::Woke(vmm.wake(id, allow_memory_loss)?)),
+            management,
+        } => {
+            let restored = if management {
+                vmm.wake_managed(id, allow_memory_loss)?
+            } else {
+                vmm.wake(id, allow_memory_loss)?
+            };
+            return Ok(NodeReply::Woke(restored));
+        }
         NodeRequest::Power { id } => return Ok(NodeReply::Power(vmm.sandbox_power(id)?)),
         NodeRequest::Activity { id } => return Ok(NodeReply::Activity(vmm.sandbox_activity(id)?)),
         NodeRequest::Delete { id } => vmm.delete(id)?,

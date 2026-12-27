@@ -170,6 +170,7 @@ struct Machine {
     record: MachineRecord,
     process: Mutex<Option<Process>>,
     lifecycle: Mutex<()>,
+    sleep_lease_updates: Mutex<()>,
     guest_operations: AtomicUsize,
     sleep_phase: std::sync::atomic::AtomicU8,
     sleep_demand: std::sync::atomic::AtomicU8,
@@ -646,6 +647,7 @@ impl Firecracker {
                     Process::reattach_pidfd(peer.into_pidfd()).map_err(driver_error)?,
                 )),
                 lifecycle: Mutex::new(()),
+                sleep_lease_updates: Mutex::new(()),
                 guest_operations: AtomicUsize::new(0),
                 sleep_phase: std::sync::atomic::AtomicU8::new(0),
                 sleep_demand: std::sync::atomic::AtomicU8::new(0),
@@ -844,6 +846,7 @@ impl Firecracker {
             record,
             process: Mutex::new(None),
             lifecycle: Mutex::new(()),
+            sleep_lease_updates: Mutex::new(()),
             guest_operations: AtomicUsize::new(0),
             sleep_phase: std::sync::atomic::AtomicU8::new(0),
             sleep_demand: std::sync::atomic::AtomicU8::new(0),
@@ -1077,6 +1080,7 @@ impl Firecracker {
             }
             result => result?,
         };
+        machine.signal_sleep_demand();
         let _lifecycle = machine.lifecycle.lock().map_err(lock_error)?;
         self.remove_locked(id, &machine, stop)
     }
@@ -1593,7 +1597,11 @@ impl Vmm for Firecracker {
     }
 
     fn wake(&self, id: Uuid, allow_memory_loss: bool) -> Result<bool, VmmError> {
-        self.unpark(id, allow_memory_loss)
+        self.unpark(id, allow_memory_loss, false)
+    }
+
+    fn wake_managed(&self, id: Uuid, allow_memory_loss: bool) -> Result<bool, VmmError> {
+        self.unpark(id, allow_memory_loss, true)
     }
 
     fn sandbox_activity(&self, id: Uuid) -> Result<pp_api::power::SandboxActivity, VmmError> {
@@ -1612,12 +1620,24 @@ impl Vmm for Firecracker {
         self.sleep_available().then_some(self.wake_reserve_slots)
     }
 
-    fn sleep_inventory(&self) -> Result<BTreeMap<Uuid, pp_api::power::SleepState>, VmmError> {
-        Ok(self
-            .machines()?
-            .iter()
-            .filter_map(|(&id, vm)| vm.sleep_state().map(|state| (id, state)))
-            .collect())
+    fn power_inventory(&self) -> Result<crate::PowerInventory, VmmError> {
+        let machines = self.machines()?;
+        let mut inventory = crate::PowerInventory {
+            awake: Vec::new(),
+            sleeping: BTreeMap::new(),
+        };
+        for (&id, vm) in machines.iter() {
+            if vm.internal.load(Ordering::Acquire) || vm.exited.load(Ordering::Acquire) {
+                continue;
+            }
+            match vm.sleep_state() {
+                Some(state) => {
+                    inventory.sleeping.insert(id, state);
+                }
+                None => inventory.awake.push(id),
+            }
+        }
+        Ok(inventory)
     }
 
     fn snapshot(&self, id: Uuid) -> Result<Snapshot, VmmError> {
@@ -1718,16 +1738,7 @@ impl Vmm for Firecracker {
     }
 
     fn inventory(&self) -> Result<Vec<Uuid>, VmmError> {
-        Ok(self
-            .machines()?
-            .iter()
-            .filter_map(|(id, vm)| {
-                (!vm.internal.load(Ordering::Acquire)
-                    && !vm.exited.load(Ordering::Acquire)
-                    && vm.sleep_state().is_none())
-                .then_some(*id)
-            })
-            .collect())
+        Ok(self.power_inventory()?.awake)
     }
 
     fn reattached_paused(&self) -> Result<Vec<Uuid>, VmmError> {
@@ -4272,6 +4283,23 @@ mod tests {
         );
     }
 
+    #[test]
+    fn create_capacity_keeps_resources_for_a_parked_wake() {
+        let directory = tempfile::tempdir().unwrap();
+        let process = Process::new(Command::new("true").spawn().unwrap()).unwrap();
+        let sleeper = test_machine_with_process(directory.path(), process);
+        sleeper.sleep_phase.store(2, Ordering::Release);
+        let config = &sleeper.record.config;
+        let (usage, _) = create_commitments(
+            &numa::Topology::default(),
+            [&sleeper],
+            config,
+            wake_reservations([&sleeper], 1),
+        );
+        assert_eq!(usage.total.memory, memory_mib(&config.resources));
+        assert_eq!(usage.profile.memory, 0);
+    }
+
     fn test_machine_with_process(directory: &Path, process: Process) -> Machine {
         let profile = pp_profile::built_in_profiles().unwrap().remove(0);
         let id = Uuid::new_v4();
@@ -4303,6 +4331,7 @@ mod tests {
             },
             process: Mutex::new(Some(process)),
             lifecycle: Mutex::new(()),
+            sleep_lease_updates: Mutex::new(()),
             guest_operations: AtomicUsize::new(0),
             sleep_phase: std::sync::atomic::AtomicU8::new(0),
             sleep_demand: std::sync::atomic::AtomicU8::new(0),

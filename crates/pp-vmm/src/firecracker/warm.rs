@@ -1726,6 +1726,7 @@ mod tests {
             },
             process: Mutex::new(None),
             lifecycle: Mutex::new(()),
+            sleep_lease_updates: Mutex::new(()),
             guest_operations: 0.into(),
             sleep_phase: 0.into(),
             sleep_demand: 0.into(),

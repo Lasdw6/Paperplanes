@@ -49,6 +49,8 @@ pub struct SandboxPower {
     pub generation: u64,
     pub boot: u64,
     pub power: SleepState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wake_reason: Option<String>,
     pub snapshot_bytes: u64,
     pub pause_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]

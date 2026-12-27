@@ -687,6 +687,11 @@ impl Runtime {
                 self.resolve_hosted_lease(sandbox.id)?;
                 return self.observe_hosted_stop(sandbox.id);
             }
+            // The first inventory only identifies candidates. Confirm that
+            // this standalone sandbox is still missing before deleting it.
+            if self.live_inventory()?.contains(&sandbox.id) {
+                return Ok(());
+            }
             self.backend.delete(sandbox.id)?;
             self.mark_sandbox_dead(sandbox.id)
         };
@@ -1042,6 +1047,7 @@ impl Runtime {
             .sandbox_sleep_policy(sandbox.id)?
             .filter(|policy| policy.enabled)
             .ok_or(VmmError::SleepUnavailable)?;
+        drop(_guard);
         self.call_live_vm(NodeRequest::Sleep { id, policy })?;
         let power = self.power(id)?;
         let backup = self.backup_policy();
@@ -1073,6 +1079,7 @@ impl Runtime {
             .call_live_vm(NodeRequest::Wake {
                 id,
                 allow_memory_loss: hosted || allow_memory_loss,
+                management: hosted,
             })
             .map_err(|error| match error {
                 RuntimeError::Driver(VmmError::HostCapacity { .. }) => RuntimeError::WakeCapacity,
@@ -1081,12 +1088,12 @@ impl Runtime {
         let NodeReply::Woke(memory_restored) = reply else {
             return Err(VmmError::Driver("unexpected wake response".into()).into());
         };
-        let boot = self.power(id)?.boot;
+        let power = self.power(id)?;
         Ok(pp_api::power::WakeResult {
             sandbox,
             memory_restored,
-            boot,
-            reason: (!memory_restored && boot > 1).then(|| "memory_checkpoint_unavailable".into()),
+            boot: power.boot,
+            reason: power.wake_reason,
         })
     }
 
@@ -1192,19 +1199,16 @@ impl Runtime {
     }
 
     pub(crate) fn wake_for_request(&self, id: Uuid) -> Result<(u64, bool), RuntimeError> {
-        let current = self.power(id)?;
-        if current.power == pp_api::power::SleepState::Awake {
-            return Ok((current.boot, false));
-        }
-        let NodeReply::Woke(memory_restored) = self.call_live_vm(NodeRequest::Wake {
+        let NodeReply::Woke(_) = self.call_live_vm(NodeRequest::Wake {
             id,
             allow_memory_loss: true,
+            management: false,
         })?
         else {
             return Err(VmmError::Driver("unexpected wake response".into()).into());
         };
-        let boot = self.power(id)?.boot;
-        Ok((boot, !memory_restored && boot > 1))
+        let power = self.power(id)?;
+        Ok((power.boot, power.wake_reason.is_some()))
     }
 
     pub(crate) fn activity(

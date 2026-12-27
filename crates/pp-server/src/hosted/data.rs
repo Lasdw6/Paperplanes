@@ -42,6 +42,7 @@ struct DataState {
     verifier: Arc<Verifier>,
     active: Arc<Mutex<Vec<Active>>>,
     wake_holds: Arc<Mutex<WakeHolds>>,
+    upload_bodies: Arc<tokio::sync::Semaphore>,
     credentials: Arc<HostedDataCredentials>,
 }
 
@@ -123,6 +124,27 @@ struct RequestWake {
     ready: Mutex<Option<(u64, bool)>>,
 }
 
+impl RequestWake {
+    fn hold_for_power(
+        &self,
+        power: pp_api::power::SleepState,
+        holds: &Arc<Mutex<WakeHolds>>,
+        id: Uuid,
+    ) -> Result<bool, DataFailure> {
+        if power == pp_api::power::SleepState::Awake {
+            return Ok(false);
+        }
+        let mut permit = self
+            .permit
+            .lock()
+            .map_err(|_| DataFailure::wake_queue("hold_unavailable"))?;
+        if permit.is_none() {
+            *permit = Some(WakeHold::acquire(holds, id)?);
+        }
+        Ok(true)
+    }
+}
+
 const PREFIX: &str = "/data/v1/sandboxes/";
 const DPOP: &str = "dpop";
 const DPOP_NONCE: &str = "dpop-nonce";
@@ -179,6 +201,7 @@ pub fn hosted_routers(
         verifier: Arc::new(verifier),
         active: Arc::new(Mutex::new(Vec::new())),
         wake_holds: Arc::new(Mutex::new(WakeHolds::default())),
+        upload_bodies: Arc::new(tokio::sync::Semaphore::new(64)),
         credentials: Arc::new(config.data),
     };
     Ok(HostedRouters {
@@ -247,15 +270,6 @@ impl DataState {
             return Ok(());
         };
         let id = request.access.grant.target.sandbox_id;
-        {
-            let mut permit = wake_state
-                .permit
-                .lock()
-                .map_err(|_| DataFailure::wake_queue("hold_unavailable"))?;
-            if permit.is_none() {
-                *permit = Some(WakeHold::acquire(&self.wake_holds, id)?);
-            }
-        }
         let initial = Arc::clone(&request.access);
         let lease_ms = self
             .run(move |state| {
@@ -280,6 +294,7 @@ impl DataState {
             }
             let access = Arc::clone(&request.access);
             let revoked_now = revoked.clone();
+            let waiting = wake_state.clone();
             let wake = self.run(move |state| {
                 if *revoked_now.borrow() {
                     return Err(DataFailure::REVOKED);
@@ -289,7 +304,13 @@ impl DataState {
                     let store = runtime.read_store()?;
                     check_live_access(&store, &access, now_ms()?, true)?;
                 }
-                match runtime.wake_for_request(access.grant.target.sandbox_id) {
+                let power = runtime
+                    .power(id)
+                    .map_err(|_| DataFailure::wake_queue("wake_unavailable"))?;
+                if !waiting.hold_for_power(power.power, &state.wake_holds, id)? {
+                    return Ok(Ok((power.boot, power.wake_reason.is_some())));
+                }
+                match runtime.wake_for_request(id) {
                     Ok(ready) => Ok(Ok(ready)),
                     Err(RuntimeError::Driver(VmmError::SleepBusy)) => Ok(Err("waking")),
                     Err(RuntimeError::Driver(VmmError::HostCapacity { .. })) => Ok(Err("no_room")),
@@ -344,22 +365,10 @@ impl DataState {
         if request_access.wake.is_none() {
             return self.dispatch_guest(request_access, request, hold).await;
         }
-        let until = tokio::time::Instant::now() + hold;
-        loop {
-            let remaining = until.saturating_duration_since(tokio::time::Instant::now());
-            if remaining.is_zero() {
-                return Err(DataFailure::wake_queue("waking"));
-            }
-            // A sleep can start between the wake check and guest admission.
-            // SleepBusy from the node guarantees the guest call was never sent.
-            match self
-                .dispatch_guest(request_access.clone(), request.clone(), remaining)
-                .await
-            {
-                Err(DataFailure(_, _, _, Some(reason))) if reason == "sleep_transition" => {}
-                result => return result,
-            }
-        }
+        retry_sleep_dispatch(hold, |remaining| {
+            self.dispatch_guest(request_access.clone(), request.clone(), remaining)
+        })
+        .await
     }
 
     async fn dispatch_guest(
@@ -486,6 +495,24 @@ impl DataState {
     }
 }
 
+async fn retry_sleep_dispatch<T, F: std::future::Future<Output = Result<T, DataFailure>>>(
+    hold: Duration,
+    mut dispatch: impl FnMut(Duration) -> F,
+) -> Result<T, DataFailure> {
+    let until = tokio::time::Instant::now() + hold;
+    loop {
+        let remaining = until.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(DataFailure::wake_queue("waking"));
+        }
+        // SleepBusy is returned by the node before the guest call is sent.
+        match dispatch(remaining).await {
+            Err(DataFailure(_, _, _, Some(reason))) if reason == "sleep_transition" => {}
+            result => return result,
+        }
+    }
+}
+
 fn check_live_access(
     store: &Store,
     access: &Access,
@@ -577,7 +604,7 @@ async fn require_data_proof(
     {
         Some(Arc::new(RequestWake {
             until: tokio::time::Instant::now() + Duration::from_secs(30),
-            permit: Mutex::new(Some(WakeHold::acquire(&state.wake_holds, id)?)),
+            permit: Mutex::new(None),
             ready: Mutex::new(None),
         }))
     } else {
@@ -775,6 +802,10 @@ async fn write_file(
     {
         return Err(DataFailure::INVALID);
     }
+    let _upload = state
+        .upload_bodies
+        .try_acquire()
+        .map_err(|_| DataFailure::from(VmmError::GuestQueueFull))?;
     let body = Bytes::from_request(request, &());
     let body = match access.wake.as_ref() {
         Some(wake) => tokio::time::timeout_at(wake.until, body)

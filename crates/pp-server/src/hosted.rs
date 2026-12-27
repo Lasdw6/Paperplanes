@@ -544,6 +544,28 @@ fn check_power_target(state: &HostedState, target: &wire::Target) -> Result<(), 
     Ok(())
 }
 
+fn load_opt_in_power<T, E>(
+    requested: bool,
+    supported: impl FnOnce() -> bool,
+    power: impl FnOnce() -> Result<T, E>,
+) -> Result<Option<T>, E> {
+    if requested && supported() {
+        power().map(Some)
+    } else {
+        Ok(None)
+    }
+}
+
+#[test]
+fn capacity_never_queries_power_without_opt_in() {
+    let result = load_opt_in_power(false, || true, || Ok::<_, ()>(5));
+    assert_eq!(result, Ok(None));
+    assert_eq!(
+        load_opt_in_power(true, || true, || Ok::<_, ()>(5)),
+        Ok(Some(5))
+    );
+}
+
 async fn capacity(
     State(state): State<HostedState>,
     headers: HeaderMap,
@@ -557,11 +579,11 @@ async fn capacity(
         .app
         .run(move |runtime| {
             let capacity = runtime.hosted_capacity(&state.enrollment)?;
-            let power = if include_power && runtime.sleep_enabled() {
-                Some(runtime.power_capacity()?)
-            } else {
-                None
-            };
+            let power = load_opt_in_power(
+                include_power,
+                || runtime.sleep_enabled(),
+                || runtime.power_capacity(),
+            )?;
             Ok((capacity, power))
         })
         .await?;

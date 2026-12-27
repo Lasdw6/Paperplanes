@@ -67,12 +67,19 @@ impl Runtime {
                 .min_by_key(|(id, _)| schedule.attempts.get(id).copied())
         };
         if let Some((id, account)) = selected {
-            let result =
-                if policy.schedule_seconds.is_none() && self.parked_backup_epoch(id)?.is_none() {
-                    Ok(())
-                } else {
-                    self.capture_scoped(id, account).map(drop)
-                };
+            let result = if policy.schedule_seconds.is_none() {
+                self.parked_backup_epoch(id).and_then(|epoch| match epoch {
+                    Some(_) => self.capture_scoped(id, account).map(drop),
+                    None => Ok(()),
+                })
+            } else {
+                self.capture_scoped(id, account).map(drop)
+            };
+            if let Err(error) = &result
+                && !matches!(error, RuntimeError::Backup(BackupError::Busy))
+            {
+                tracing::warn!(sandbox = %id, %error, "scheduled backup deferred");
+            }
             if !matches!(result, Err(RuntimeError::Backup(BackupError::Busy))) {
                 self.backup
                     .lock()
@@ -179,10 +186,7 @@ impl Runtime {
                 id: snapshot,
                 hosted,
             }) {
-                Ok(Reply::Snapshot(snapshot))
-                    if snapshot.status != BackupStatus::Failed
-                        && snapshot.captured_at_ms >= epoch =>
-                {
+                Ok(Reply::Snapshot(snapshot)) if snapshot_covers_parking(&snapshot, epoch) => {
                     return Ok(snapshot);
                 }
                 Ok(_) | Err(RuntimeError::Backup(BackupError::Missing)) => {}
@@ -425,5 +429,37 @@ mod tests {
             .insert(first, Instant::now());
         assert!(runtime.take_stop_retry(first));
         assert!(!runtime.take_stop_retry(second));
+    }
+}
+
+fn snapshot_covers_parking(snapshot: &StateSnapshot, epoch: u64) -> bool {
+    snapshot.status != BackupStatus::Failed && snapshot.captured_at_ms >= epoch
+}
+
+#[cfg(test)]
+mod parked_tests {
+    use super::*;
+    #[test]
+    fn backup_captured_before_sleep_cannot_satisfy_the_parked_disk() {
+        let mut snapshot = StateSnapshot {
+            id: Uuid::new_v4(),
+            status: BackupStatus::Complete,
+            source: Sandbox {
+                id: Uuid::new_v4(),
+                profile_id: "agent".into(),
+                template_id: "agent".into(),
+                node_id: "node".into(),
+                state: pp_api::SandboxState::Running,
+                labels: Default::default(),
+                created_at_ms: 1,
+            },
+            captured_at_ms: 90,
+            uploaded_bytes: Some(0),
+            error: None,
+        };
+        assert!(!snapshot_covers_parking(&snapshot, 100));
+        assert!(snapshot_covers_parking(&snapshot, 90));
+        snapshot.status = BackupStatus::Failed;
+        assert!(!snapshot_covers_parking(&snapshot, 90));
     }
 }
