@@ -1,10 +1,12 @@
 //! Cross-node recovery of sandbox disks and catalog metadata.
 
+mod checks;
 mod extents;
 mod fence;
 mod incremental;
 mod s3;
 
+use checks::Checked;
 pub use fence::{clear_backup_registration, clear_local_backup_registration};
 use incremental::{Base, Bases};
 use pp_api::{
@@ -22,6 +24,7 @@ use std::{
     fs::File,
     io::{self, Read, Seek, SeekFrom, Write},
     num::{NonZeroU16, NonZeroU32, NonZeroU64},
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -221,6 +224,8 @@ pub(crate) enum Request {
         account: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         placement: Option<CapturePlacement>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        reuse_unchanged: bool,
     },
     MarkDeleted {
         account: String,
@@ -339,6 +344,7 @@ impl Manifest {
             status: BackupStatus::Complete,
             source: self.source,
             captured_at_ms: self.captured_at_ms,
+            checked_at_ms: None,
             uploaded_bytes: Some(self.uploaded_bytes),
             error: None,
         }
@@ -373,6 +379,7 @@ pub struct BackupService {
     bases: Mutex<Bases>,
     reads: Semaphore,
     self_test: Semaphore,
+    checks_dir: Option<PathBuf>,
     jobs: Mutex<VecDeque<StateSnapshot>>,
     recovery: Mutex<Recovery>,
     coordination_stale_seconds: NonZeroU32,
@@ -380,7 +387,11 @@ pub struct BackupService {
 }
 
 impl BackupService {
-    pub async fn load(host_rate: u64, host_restore_rate: u64) -> Option<Arc<Self>> {
+    pub async fn load(
+        state_dir: &Path,
+        host_rate: u64,
+        host_restore_rate: u64,
+    ) -> Option<Arc<Self>> {
         let (store, policy, rate, restore_rate, full_verify, stale_seconds) =
             match Config::from_env() {
                 Ok(None) => return None,
@@ -412,14 +423,16 @@ impl BackupService {
                     )
                 }
             };
-        let service = Arc::new(Self::new(
+        let mut service = Self::new(
             store,
             policy,
             rate,
             restore_rate,
             full_verify,
             stale_seconds,
-        ));
+        );
+        service.checks_dir = Some(state_dir.join("backup-checks"));
+        let service = Arc::new(service);
         if service.store.is_none() {
             service.record(
                 Err(BackupError::Unavailable),
@@ -470,6 +483,7 @@ impl BackupService {
             bases: Mutex::new(Bases::default()),
             reads: Semaphore::new(4),
             self_test: Semaphore::new(1),
+            checks_dir: None,
             jobs: Mutex::new(VecDeque::new()),
             recovery: Mutex::new(Recovery::default()),
             coordination_stale_seconds,
@@ -625,9 +639,10 @@ impl BackupService {
                 report_busy,
                 account,
                 placement,
+                reuse_unchanged,
             } => {
                 let result = self.check_account(account.as_deref()).and_then(|()| {
-                    self.capture(vmm, sandbox, guest, account, placement)
+                    self.capture(vmm, sandbox, guest, account, placement, reuse_unchanged)
                         .map(Reply::Snapshot)
                 });
                 if report_busy && matches!(result, Err(BackupError::Busy)) {
@@ -680,6 +695,7 @@ impl BackupService {
         guest: Guest,
         account: Option<String>,
         placement: Option<CapturePlacement>,
+        reuse_unchanged: bool,
     ) -> Result<StateSnapshot, BackupError> {
         self.store()?;
         let permit = Arc::clone(&self.transfer)
@@ -700,6 +716,7 @@ impl BackupService {
             status: BackupStatus::Pending,
             source,
             captured_at_ms,
+            checked_at_ms: None,
             uploaded_bytes: None,
             error: None,
         };
@@ -723,11 +740,12 @@ impl BackupService {
             let _permit = permit;
             let source_id = manifest.source.id;
             let base = service.bases().take(source_id);
-            let result = service.upload(
+            let result = service.complete_capture(
                 disk.file.as_file_mut(),
                 &mut manifest,
                 base.as_ref(),
                 placement.as_ref(),
+                reuse_unchanged,
             );
             drop(base);
             if let Ok(verified_at) = result
@@ -775,6 +793,124 @@ impl BackupService {
             .cloned()
     }
 
+    fn checked(&self, sandbox: Uuid) -> Option<Checked> {
+        Checked::load(self.checks_dir.as_deref()?, sandbox)
+    }
+
+    fn complete_capture(
+        &self,
+        file: &mut File,
+        manifest: &mut Manifest,
+        base: Option<&Base>,
+        placement: Option<&CapturePlacement>,
+        reuse_unchanged: bool,
+    ) -> Result<Instant, BackupError> {
+        let attempt = manifest.id;
+        let at = manifest.captured_at_ms;
+        if reuse_unchanged {
+            let checked = self.confirm_unchanged(file, manifest, base, placement);
+            if let Ok(Some((canonical, verified_at))) = checked {
+                self.save_check(attempt, &canonical, at)?;
+                *manifest = canonical;
+                self.record(Ok(()), RecoveryErrorClass::Backup);
+                tracing::info!(%attempt, snapshot = %manifest.id, checked_at_ms = at, "backup checked unchanged");
+                return Ok(verified_at);
+            }
+            if let Err(error) = checked {
+                self.record(Err(error), RecoveryErrorClass::Backup);
+                return Err(error);
+            }
+        }
+        let verified_at = self.upload(file, manifest, base, placement)?;
+        if let Err(error) = self.save_check(attempt, manifest, at) {
+            // Snapshot publication is already durable. A missing index forces a
+            // normal export next time instead of guessing that data is unchanged.
+            tracing::warn!(snapshot = %manifest.id, ?error, "could not save backup check index");
+        }
+        Ok(verified_at)
+    }
+
+    fn save_check(&self, attempt: Uuid, manifest: &Manifest, at: u64) -> Result<(), BackupError> {
+        self.checks_dir
+            .as_deref()
+            .map_or(Ok(()), |dir| Checked::save(dir, attempt, manifest, at))
+    }
+
+    fn confirm_unchanged(
+        &self,
+        file: &mut File,
+        request: &Manifest,
+        base: Option<&Base>,
+        placement: Option<&CapturePlacement>,
+    ) -> Result<Option<(Manifest, Instant)>, BackupError> {
+        let Some(last) = self.checked(request.source.id) else {
+            return Ok(None);
+        };
+        let source = request.account_id.as_ref().map(|_| request.source.id);
+        let generation = placement.map_or(INITIAL_GENERATION, |p| p.generation);
+        let Ok((previous, modified_ms)) = Handle::current().block_on(
+            self.store()?
+                .manifest_for_generation(last.snapshot, source, generation),
+        ) else {
+            return Ok(None);
+        };
+        if previous.source.id != request.source.id
+            || previous.disk != request.disk
+            || previous.source.profile_id != request.source.profile_id
+            || previous.source.template_id != request.source.template_id
+            || previous.source.labels != request.source.labels
+            || previous.guest != request.guest
+        {
+            return Ok(None);
+        }
+        // Standalone retention can remove all old snapshots. Refresh by the
+        // shortest supported age cutoff before relying on the existing copy.
+        if source.is_none()
+            && modified_ms.is_none_or(|modified| {
+                request.captured_at_ms.saturating_sub(modified) >= 86_400_000
+            })
+        {
+            return Ok(None);
+        }
+        let cached = base.filter(|base| {
+            base.manifest == previous && base.verified_at.elapsed() < self.full_verify
+        });
+        let changes =
+            cached.and_then(|base| extents::changed_chunks(&base.file, file, request.disk.bytes));
+        let verified_at = changes
+            .as_ref()
+            .and(cached)
+            .map_or_else(Instant::now, |base| base.verified_at);
+        let _priority = DiskPriority::idle();
+        let check = CreateCheck::new(
+            &self.stopping,
+            pp_vmm::create_clock_us() + MAX_TRANSFER.as_micros() as u64,
+        );
+        let mut io = Pacer::new(self.rate, check);
+        let mut chunks = previous.chunks.iter().peekable();
+        let mut next_data_offset = 0;
+        for index in 0..request.disk.bytes.div_ceil(CHUNK) {
+            io.check()?;
+            let old = chunks.next_if(|chunk| chunk.index == index);
+            if changes
+                .as_ref()
+                .is_some_and(|changed| !changed[index as usize])
+            {
+                continue;
+            }
+            let offset = index * CHUNK;
+            let len = (request.disk.bytes - offset).min(CHUNK) as usize;
+            let data = read_backup_chunk(file, &mut io, &mut next_data_offset, offset, len)?;
+            match (old, data) {
+                (None, None) => {}
+                (None, Some(data)) if data.iter().all(|&byte| byte == 0) => {}
+                (Some(old), Some(data)) if checksum(&data) == old.sha256 => {}
+                _ => return Ok(None),
+            }
+        }
+        Ok(Some((previous, verified_at)))
+    }
+
     fn lookup(&self, id: Uuid, source: Option<Uuid>) -> Result<StateSnapshot, BackupError> {
         let local = self
             .jobs
@@ -787,9 +923,23 @@ impl BackupService {
             return Ok(local);
         }
         let _permit = self.reads.try_acquire().map_err(|_| BackupError::Busy)?;
+        // Only automatic checks can converge on an existing snapshot. A local
+        // alias lets the release worker finish its pending check after a restart.
+        let checked = source.and_then(|source| self.checked(source));
+        let id_to_fetch = checked
+            .as_ref()
+            .filter(|check| check.attempt == id)
+            .map_or(id, |check| check.snapshot);
         let result = Handle::current()
-            .block_on(self.store()?.manifest(id, source))
-            .map(Manifest::summary);
+            .block_on(self.store()?.manifest(id_to_fetch, source))
+            .map(|manifest| {
+                let checked = checked.or_else(|| self.checked(manifest.source.id));
+                let mut summary = manifest.summary();
+                summary.checked_at_ms = checked
+                    .filter(|check| check.snapshot == summary.id)
+                    .map(|check| check.at_ms);
+                summary
+            });
         self.record_read_failure(&result);
         result
     }
@@ -914,23 +1064,11 @@ impl BackupService {
             }
             let offset = index * CHUNK;
             let len = (manifest.disk.bytes - offset).min(CHUNK) as usize;
-            if offset >= next_data_offset {
-                next_data_offset = next_data(file, offset)
-                    .map_err(|_| BackupError::Capture)?
-                    .unwrap_or(manifest.disk.bytes);
-            }
-            if next_data_offset >= offset + len as u64 {
+            let Some(chunk) = read_backup_chunk(file, &mut io, &mut next_data_offset, offset, len)?
+            else {
                 continue;
-            }
-            let mut chunk = vec![0; len];
-            file.seek(SeekFrom::Start(offset))
-                .map_err(|_| BackupError::Capture)?;
-            for block in chunk.chunks_mut(IO_BLOCK) {
-                io.charge(block.len())?;
-                file.read_exact(block).map_err(|_| BackupError::Capture)?;
-            }
+            };
             scanned_bytes += len as u64;
-            release_cache(file, offset, len);
             if chunk.iter().any(|&byte| byte != 0) {
                 let sha256 = checksum(&chunk);
                 network.charge(len)?;
@@ -1093,6 +1231,32 @@ impl BackupService {
         );
         Ok(())
     }
+}
+
+fn read_backup_chunk(
+    file: &mut File,
+    io: &mut Pacer<'_>,
+    next_data_offset: &mut u64,
+    offset: u64,
+    len: usize,
+) -> Result<Option<Vec<u8>>, BackupError> {
+    if offset >= *next_data_offset {
+        *next_data_offset = next_data(file, offset)
+            .map_err(|_| BackupError::Capture)?
+            .unwrap_or(u64::MAX);
+    }
+    if *next_data_offset >= offset + len as u64 {
+        return Ok(None);
+    }
+    let mut data = vec![0; len];
+    file.seek(SeekFrom::Start(offset))
+        .map_err(|_| BackupError::Capture)?;
+    for block in data.chunks_mut(IO_BLOCK) {
+        io.charge(block.len())?;
+        file.read_exact(block).map_err(|_| BackupError::Capture)?;
+    }
+    release_cache(file, offset, len);
+    Ok(Some(data))
 }
 
 fn verify_chunk(data: &[u8], len: usize, digest: &str) -> Result<(), BackupError> {

@@ -1946,6 +1946,13 @@ components:
           format: int64
           description: Unix milliseconds at which the disk was captured.
           minimum: 0
+        checked_at_ms:
+          type:
+          - integer
+          - 'null'
+          format: int64
+          description: Latest local check confirming these disk contents, when known.
+          minimum: 0
         error:
           oneOf:
           - type: 'null'

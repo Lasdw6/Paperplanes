@@ -394,6 +394,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
             let reaper = vmm.start_exit_reaper()?;
             vmm.prepare_warm_profiles(&profiles)?;
             let backup = pp_server::BackupService::load(
+                &state,
                 vmm.backup_bytes_per_second(),
                 vmm.restore_bytes_per_second(),
             )

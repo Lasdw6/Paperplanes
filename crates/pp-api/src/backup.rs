@@ -93,6 +93,9 @@ pub struct StateSnapshot {
     pub source: Sandbox,
     /// Unix milliseconds at which the disk was captured.
     pub captured_at_ms: u64,
+    /// Latest local check confirming these disk contents, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checked_at_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub uploaded_bytes: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

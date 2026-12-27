@@ -505,3 +505,82 @@ async fn minio_state_backup_round_trip_self_test_cleans_success_and_abandoned_ma
         saved
     );
 }
+
+#[tokio::test]
+#[ignore = "requires MinIO and PP_BACKUP_* settings"]
+async fn minio_state_backup_round_trip_idle_puts_and_restart_comparison() {
+    use std::sync::atomic::Ordering::Relaxed;
+
+    let store = create_bucket().await;
+    tokio::task::spawn_blocking(move || {
+        let dir = tempfile::tempdir().unwrap();
+        let build = || {
+            let mut service = BackupService::new(
+                Some(store.clone()),
+                Policy::default(),
+                1024 * CHUNK,
+                1024 * CHUNK,
+                DEFAULT_FULL_VERIFY,
+                DEFAULT_COORDINATION_STALE_SECONDS,
+            );
+            service.checks_dir = Some(dir.path().into());
+            service
+        };
+        let service = build();
+        let mut disk = tempfile::tempfile().unwrap();
+        let mut first = manifest();
+        first.account_id = Some(ACCOUNT.into());
+        disk.set_len(first.disk.bytes).unwrap();
+        std::io::Write::write_all(&mut disk, b"unchanged until the last check").unwrap();
+        service
+            .complete_capture(&mut disk, &mut first, None, None, false)
+            .unwrap();
+        let checkpoint = || store.put_requests.load(Relaxed);
+        let fresh = |at| {
+            let mut capture = manifest();
+            capture.source = first.source.clone();
+            capture.account_id = first.account_id.clone();
+            capture.captured_at_ms = at;
+            capture
+        };
+        let mut old_path = fresh(3);
+        let baseline = checkpoint();
+        service
+            .complete_capture(&mut disk, &mut old_path, None, None, false)
+            .unwrap();
+        let old_puts = checkpoint() - baseline;
+
+        // A new service has no in-memory reflink base. It must verify the full
+        // captured contents against the committed manifest selected by the index.
+        let service = build();
+        let mut unchanged = fresh(4);
+        let attempt = unchanged.id;
+        let baseline = checkpoint();
+        service
+            .complete_capture(&mut disk, &mut unchanged, None, None, true)
+            .unwrap();
+        let new_puts = checkpoint() - baseline;
+        println!("idle S3 PUT requests: before={old_puts}, after={new_puts}");
+        assert_eq!((old_puts, new_puts), (3, 0));
+        assert_eq!(unchanged.id, old_path.id);
+        let status = service.lookup(attempt, Some(first.source.id)).unwrap();
+        assert_eq!(status.id, old_path.id);
+        assert_eq!(status.captured_at_ms, 3);
+        assert_eq!(status.checked_at_ms, Some(4));
+
+        let service = build();
+        disk.rewind().unwrap();
+        std::io::Write::write_all(&mut disk, b"changed").unwrap();
+        let mut changed = fresh(5);
+        let id = changed.id;
+        let baseline = checkpoint();
+        service
+            .complete_capture(&mut disk, &mut changed, None, None, true)
+            .unwrap();
+        assert_eq!(changed.id, id);
+        assert_ne!(changed.chunks, unchanged.chunks);
+        assert!(checkpoint() - baseline >= 4);
+    })
+    .await
+    .unwrap();
+}

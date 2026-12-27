@@ -48,6 +48,8 @@ pub(super) struct S3 {
     host_id: String,
     prefix: String,
     encryption: Encryption,
+    #[cfg(test)]
+    put_requests: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 }
 
 #[derive(Default, Deserialize, Serialize)]
@@ -186,6 +188,8 @@ impl S3 {
             account: config.account,
             host_id: config.host_id,
             encryption: config.encryption,
+            #[cfg(test)]
+            put_requests: Default::default(),
         }
     }
 
@@ -254,6 +258,9 @@ impl S3 {
                 .server_side_encryption(ServerSideEncryption::AwsKms)
                 .ssekms_key_id(key),
         };
+        #[cfg(test)]
+        self.put_requests
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         match put
             .customize()
             .config_override(single_attempt())
@@ -304,6 +311,10 @@ impl S3 {
                 return Err(BackupError::Corrupt);
             }
             let etag = object.e_tag().map(str::to_owned);
+            let modified_ms = object
+                .last_modified()
+                .and_then(|time| time.to_millis().ok())
+                .and_then(|millis| u64::try_from(millis).ok());
             let generation = object.metadata().and_then(|m| m.get(GENERATION)).cloned();
             let modified_ms = object
                 .last_modified()
@@ -575,6 +586,19 @@ impl S3 {
         source: Option<Uuid>,
     ) -> Result<Manifest, BackupError> {
         self.read_manifest(id, source).await.map(|(m, _)| m)
+    }
+
+    pub(super) async fn manifest_for_generation(
+        &self,
+        id: Uuid,
+        source: Option<Uuid>,
+        generation: NonZeroU64,
+    ) -> Result<(Manifest, Option<u64>), BackupError> {
+        let (manifest, object) = self.read_manifest(id, source).await?;
+        if object.generation()? != generation {
+            return Err(BackupError::Missing);
+        }
+        Ok((manifest, object.modified_ms))
     }
 
     async fn read_manifest(
@@ -1361,6 +1385,7 @@ mod tests {
             host_id: "test-host".into(),
             prefix: "test/v1/".into(),
             encryption: Encryption::Bucket,
+            put_requests: Default::default(),
         }
     }
 

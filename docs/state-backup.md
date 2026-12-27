@@ -175,6 +175,19 @@ Staging the entire disk before boot keeps guest I/O independent of S3
 availability by the time the restore API returns.
 [Local export and restore measurements](benchmarks/2026-12-12-state-backup/README.md)
 
+Scheduled and lifecycle backups reuse a completed snapshot when its disk
+contents and restore metadata match. The node records the check locally,
+and snapshot detail reports <code>checked_at_ms</code> separately from
+<code>captured_at_ms</code>. A check on an unchanged disk writes nothing to
+S3. After a restart or loss of the private reflink, the node compares the
+captured contents against the committed chunk digests. A missing check
+record or an unavailable manifest takes the normal export path. Explicit
+capture requests still publish a new snapshot ID.
+
+The periodic scheduler selects running disks. Pause and stop transitions
+perform their own backup checks, so an idle paused or retained disk does
+not keep running scheduled exports.
+
 ## Hosted backup self-test
 
 Call <code>POST /hosted/v1/backup-self-test</code> with the local node

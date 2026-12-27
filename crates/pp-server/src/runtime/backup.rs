@@ -66,7 +66,7 @@ impl Runtime {
                 .min_by_key(|(id, _)| schedule.attempts.get(id).copied())
         };
         if let Some((id, account)) = selected {
-            let result = self.capture_scoped(id, account);
+            let result = self.capture_with_policy(id, account, true);
             if !matches!(result, Err(RuntimeError::Backup(BackupError::Busy))) {
                 self.backup
                     .lock()
@@ -102,6 +102,15 @@ impl Runtime {
         id: Uuid,
         account: Option<String>,
     ) -> Result<StateSnapshot, RuntimeError> {
+        self.capture_with_policy(id, account, false)
+    }
+
+    fn capture_with_policy(
+        &self,
+        id: Uuid,
+        account: Option<String>,
+        reuse_unchanged: bool,
+    ) -> Result<StateSnapshot, RuntimeError> {
         self.storage.require_available()?;
         let lock = self.sandbox_lock(id, "capture_backup")?;
         let _guard = lock
@@ -126,31 +135,7 @@ impl Runtime {
         if sandbox.state == pp_api::SandboxState::Dead {
             return Err(RuntimeError::SandboxDead);
         }
-        let target = if account.is_some() {
-            self.read_store()?.hosted_target(id)?
-        } else {
-            None
-        };
-        let previous = if let Some(target) = &target {
-            let store = self.store()?;
-            let previous = store.hosted_disk(target)?;
-            store.set_hosted_disk(target, pp_store::HostedDisk::Capture(None))?;
-            Some(previous)
-        } else {
-            None
-        };
-        let result = self.submit_capture(sandbox, account, false, None);
-        if let Some(target) = &target {
-            let state = match &result {
-                Ok(snapshot) => Some(pp_store::HostedDisk::Capture(Some(snapshot.id))),
-                Err(RuntimeError::Backup(BackupError::Busy | BackupError::Disabled)) => previous,
-                _ => None,
-            };
-            if let Some(state) = state {
-                self.store()?.set_hosted_disk(target, state)?;
-            }
-        }
-        result
+        self.submit_capture(sandbox, account, false, reuse_unchanged, None)
     }
 
     pub(super) fn capture_on_transition(&self, sandbox: &Sandbox) {
@@ -162,7 +147,7 @@ impl Runtime {
             if ensure_unprotected(sandbox).is_err() {
                 return Ok(());
             }
-            self.submit_capture(sandbox.clone(), account, true, None)
+            self.submit_capture(sandbox.clone(), account, true, true, None)
                 .map(drop)
         })();
         if let Err(error) = result {
@@ -175,6 +160,7 @@ impl Runtime {
         sandbox: Sandbox,
         account: Option<String>,
         report_busy: bool,
+        reuse_unchanged: bool,
         deadline: Option<Instant>,
     ) -> Result<StateSnapshot, RuntimeError> {
         let guest = self
@@ -206,6 +192,7 @@ impl Runtime {
                 report_busy,
                 account,
                 placement,
+                reuse_unchanged,
             },
             deadline,
         )? {

@@ -657,7 +657,7 @@ impl Store {
             "SELECT s.id, h.account_id FROM sandboxes s
              LEFT JOIN hosted_sandboxes h ON h.runtime_account_id = s.account_id AND h.sandbox_id = s.id
              WHERE s.account_id = ?1 AND s.deleted = 0 AND s.dead = 0 AND s.ready = 1
-               AND s.reclaiming = 0 AND s.unpublished_since_ms IS NULL
+               AND s.state = 'running' AND s.reclaiming = 0 AND s.unpublished_since_ms IS NULL
                AND (h.account_id IS NOT NULL) = ?2",
         )?;
         statement
