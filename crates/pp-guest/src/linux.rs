@@ -599,7 +599,7 @@ fn handle(request: Request, accepted: Instant, stream: &UnixStream) -> Reply {
             Ok(Reply::SleepActivity {
                 background_processes: background_processes().ok(),
                 network_may_be_active: tcp_may_be_active().ok(),
-                vmgenid: vmgenid_available(),
+                vmgenid: vmgenid_available(Path::new("/sys/bus")),
                 cpu_busy_percent: cpu_busy_percent().ok(),
             })
         }
@@ -641,9 +641,36 @@ fn handle(request: Request, accepted: Instant, stream: &UnixStream) -> Reply {
     })
 }
 
-fn vmgenid_available() -> bool {
-    // A bound driver is stronger evidence than the presence of a firmware node.
-    Path::new("/sys/bus/acpi/devices/VMGENCTR:00/driver").exists()
+fn vmgenid_available(sys_bus: &Path) -> bool {
+    // Older kernels bind the ACPI device directly. Kernels with the platform
+    // driver bind its platform child instead. A firmware node alone is insufficient.
+    ["acpi", "platform"].into_iter().any(|bus| {
+        fs::read_dir(sys_bus.join(bus).join("drivers/vmgenid")).is_ok_and(|entries| {
+            entries.flatten().any(|entry| {
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                (name.starts_with("VMGENCTR:") || name.starts_with("FCVMGID:"))
+                    && entry.file_type().is_ok_and(|kind| kind.is_symlink())
+                    && entry.path().is_dir()
+            })
+        })
+    })
+}
+
+#[test]
+fn vmgenid_requires_a_bound_acpi_or_platform_device() {
+    let sys_bus = tempfile::tempdir().unwrap();
+    for bus in ["acpi", "platform"] {
+        let driver = sys_bus.path().join(bus).join("drivers/vmgenid");
+        let device = sys_bus.path().join(bus).join("devices/VMGENCTR:01");
+        fs::create_dir_all(&driver).unwrap();
+        fs::create_dir_all(&device).unwrap();
+        assert!(!vmgenid_available(sys_bus.path()));
+        let binding = driver.join("VMGENCTR:01");
+        std::os::unix::fs::symlink(&device, &binding).unwrap();
+        assert!(vmgenid_available(sys_bus.path()));
+        fs::remove_file(binding).unwrap();
+    }
 }
 
 fn background_processes() -> io::Result<usize> {
