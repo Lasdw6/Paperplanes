@@ -20,6 +20,14 @@ pub(crate) struct SnapshotSource {
     pub snapshot_id: Uuid,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Trigger {
+    Request,
+    Schedule,
+    // Without a schedule, only sleeping disks are backed up.
+    Parked,
+}
+
 #[derive(Default)]
 pub(super) struct Schedule {
     policy: Policy,
@@ -52,7 +60,16 @@ impl Runtime {
         let scheduled = policy.schedule_seconds.is_some();
         self.storage.require_available()?;
         let now = Instant::now();
-        let candidates = self.read_store()?.backup_candidates(policy.hosted)?;
+        let trigger = if scheduled {
+            Trigger::Schedule
+        } else {
+            Trigger::Parked
+        };
+        let mut candidates = self.read_store()?.backup_candidates(policy.hosted)?;
+        if !scheduled {
+            let parked = self.parked_ids()?;
+            candidates.retain(|id, _| parked.contains(id));
+        }
         let selected = {
             let mut schedule = self.backup.lock().map_err(|_| RuntimeError::Poisoned)?;
             schedule
@@ -60,7 +77,6 @@ impl Runtime {
                 .retain(|id, _| candidates.contains_key(id));
             candidates
                 .into_iter()
-                .filter(|(_, candidate)| scheduled || candidate.paused_at_ms.is_none())
                 .filter(|(id, _)| schedule.next_due.get(id).is_none_or(|due| now >= *due))
                 .min_by_key(|(id, _)| schedule.next_due.get(id).copied())
         };
@@ -77,17 +93,7 @@ impl Runtime {
                 self.store()?.finish_paused_backup(id, paused_at_ms)?;
                 return Ok(());
             }
-            let result = if scheduled {
-                self.capture_with_policy(id, candidate.account, true)
-                    .map(drop)
-            } else {
-                self.parked_backup_epoch(id).and_then(|epoch| match epoch {
-                    Some(_) => self
-                        .capture_with_policy(id, candidate.account, true)
-                        .map(drop),
-                    None => Ok(()),
-                })
-            };
+            let result = self.capture_with_policy(id, candidate.account, trigger);
             if let Err(error) = &result
                 && !matches!(error, RuntimeError::Backup(BackupError::Busy))
             {
@@ -131,14 +137,14 @@ impl Runtime {
         id: Uuid,
         account: Option<String>,
     ) -> Result<StateSnapshot, RuntimeError> {
-        self.capture_with_policy(id, account, false)
+        self.capture_with_policy(id, account, Trigger::Request)
     }
 
     fn capture_with_policy(
         &self,
         id: Uuid,
         account: Option<String>,
-        reuse_unchanged: bool,
+        trigger: Trigger,
     ) -> Result<StateSnapshot, RuntimeError> {
         self.storage.require_available()?;
         let lock = self.sandbox_lock(id, "capture_backup")?;
@@ -164,8 +170,13 @@ impl Runtime {
         if sandbox.state == pp_api::SandboxState::Dead {
             return Err(RuntimeError::SandboxDead);
         }
+        let reuse_unchanged = trigger != Trigger::Request;
         if let Some(epoch) = self.parked_backup_epoch(id)? {
             return self.capture_parked(sandbox, account, epoch, reuse_unchanged);
+        }
+        if trigger == Trigger::Parked {
+            // It woke since it was selected, so nothing is due.
+            return Err(RuntimeError::Backup(BackupError::Busy));
         }
         self.track_hosted_capture(id, account.is_some(), || {
             self.submit_capture(sandbox, account, false, reuse_unchanged, None)
@@ -255,7 +266,14 @@ impl Runtime {
         reuse_unchanged: bool,
     ) -> Result<StateSnapshot, RuntimeError> {
         let id = sandbox.id;
-        if let Some(snapshot) = self.read_store()?.parked_backup_snapshot(id, epoch)? {
+        // An explicit request always gets a new backup. Otherwise one backup
+        // recorded for this sleep is enough, because the disk cannot change.
+        let recorded = if reuse_unchanged {
+            self.read_store()?.parked_backup_snapshot(id, epoch)?
+        } else {
+            None
+        };
+        if let Some(snapshot) = recorded {
             let hosted = if account.is_some() {
                 let target = self
                     .read_store()?
@@ -273,7 +291,7 @@ impl Runtime {
                 id: snapshot,
                 hosted,
             }) {
-                Ok(Reply::Snapshot(snapshot)) if snapshot_covers_parking(&snapshot, epoch) => {
+                Ok(Reply::Snapshot(snapshot)) if snapshot.status != BackupStatus::Failed => {
                     return Ok(snapshot);
                 }
                 Ok(_) | Err(RuntimeError::Backup(BackupError::Missing)) => {}
@@ -520,44 +538,5 @@ mod tests {
             .insert(first, Instant::now());
         assert!(runtime.take_stop_retry(first));
         assert!(!runtime.take_stop_retry(second));
-    }
-}
-
-fn snapshot_covers_parking(snapshot: &StateSnapshot, epoch: u64) -> bool {
-    // An unchanged disk keeps its older backup, confirmed again at checked_at_ms.
-    let confirmed_at_ms = snapshot.checked_at_ms.unwrap_or(0);
-    snapshot.status != BackupStatus::Failed && snapshot.captured_at_ms.max(confirmed_at_ms) >= epoch
-}
-
-#[cfg(test)]
-mod parked_tests {
-    use super::*;
-    #[test]
-    fn backup_captured_before_sleep_cannot_satisfy_the_parked_disk() {
-        let mut snapshot = StateSnapshot {
-            id: Uuid::new_v4(),
-            status: BackupStatus::Complete,
-            source: Sandbox {
-                id: Uuid::new_v4(),
-                profile_id: "agent".into(),
-                template_id: "agent".into(),
-                node_id: "node".into(),
-                state: pp_api::SandboxState::Running,
-                labels: Default::default(),
-                created_at_ms: 1,
-            },
-            captured_at_ms: 90,
-            checked_at_ms: None,
-            uploaded_bytes: Some(0),
-            error: None,
-        };
-        assert!(!snapshot_covers_parking(&snapshot, 100));
-        assert!(snapshot_covers_parking(&snapshot, 90));
-        snapshot.checked_at_ms = Some(99);
-        assert!(!snapshot_covers_parking(&snapshot, 100));
-        snapshot.checked_at_ms = Some(100);
-        assert!(snapshot_covers_parking(&snapshot, 100));
-        snapshot.status = BackupStatus::Failed;
-        assert!(!snapshot_covers_parking(&snapshot, 100));
     }
 }

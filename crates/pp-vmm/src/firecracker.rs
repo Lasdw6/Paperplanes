@@ -177,6 +177,8 @@ struct Machine {
     reserved_disk_mib: AtomicU64,
     sleep_image_mib: AtomicU64,
     verified_sleep_image: Mutex<Option<sleep::VerifiedImage>>,
+    // Boot-clock times of the current outage while reading the saved memory.
+    sleep_unreadable: Mutex<Option<sleep::Unreadable>>,
     retain_disk: AtomicBool,
     hosted: AtomicBool,
     lease_expired: AtomicBool,
@@ -654,6 +656,7 @@ impl Firecracker {
                 reserved_disk_mib: AtomicU64::new(0),
                 sleep_image_mib: AtomicU64::new(0),
                 verified_sleep_image: Mutex::new(None),
+                sleep_unreadable: Mutex::new(None),
                 retain_disk: AtomicBool::new(false),
                 hosted: AtomicBool::new(false),
                 lease_expired: AtomicBool::new(false),
@@ -853,6 +856,7 @@ impl Firecracker {
             reserved_disk_mib: AtomicU64::new(requested_disk),
             sleep_image_mib: AtomicU64::new(0),
             verified_sleep_image: Mutex::new(None),
+            sleep_unreadable: Mutex::new(None),
             retain_disk: AtomicBool::new(false),
             hosted: AtomicBool::new(false),
             lease_expired: AtomicBool::new(false),
@@ -4284,6 +4288,23 @@ mod tests {
     }
 
     #[test]
+    fn a_second_admit_keeps_a_request_that_already_started() {
+        let directory = tempfile::tempdir().unwrap();
+        let process = Process::new(Command::new("sleep").arg("30").spawn().unwrap()).unwrap();
+        let machine = test_machine_with_process(directory.path(), process);
+        machine
+            .guest_operations
+            .store(sleep::BLOCK_GUESTS, Ordering::Release);
+        machine.admit_guests();
+        let request = machine.claim_guest(None).unwrap();
+        machine.admit_guests();
+        assert_eq!(machine.guest_operations.load(Ordering::Acquire), 1);
+        drop(request);
+        assert!(machine.claim_guest(None).is_ok());
+        machine.terminate_process().unwrap();
+    }
+
+    #[test]
     fn create_capacity_keeps_resources_for_a_parked_wake() {
         let directory = tempfile::tempdir().unwrap();
         let process = Process::new(Command::new("true").spawn().unwrap()).unwrap();
@@ -4338,6 +4359,7 @@ mod tests {
             reserved_disk_mib: AtomicU64::new(0),
             sleep_image_mib: AtomicU64::new(0),
             verified_sleep_image: Mutex::new(None),
+            sleep_unreadable: Mutex::new(None),
             retain_disk: AtomicBool::new(false),
             hosted: AtomicBool::new(false),
             lease_expired: AtomicBool::new(false),

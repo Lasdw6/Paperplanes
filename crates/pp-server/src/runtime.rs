@@ -260,6 +260,11 @@ impl RuntimeError {
     }
 }
 
+fn is_parked(state: pp_api::power::SleepState) -> bool {
+    use pp_api::power::SleepState::{Asleep, Failed};
+    matches!(state, Asleep | Failed)
+}
+
 impl Runtime {
     pub(crate) fn new(
         mut store: Store,
@@ -1168,6 +1173,18 @@ impl Runtime {
         ))
     }
 
+    fn parked_ids(&self) -> Result<HashSet<Uuid>, RuntimeError> {
+        let NodeReply::Inventory { sleeping, .. } = self.backend.call(NodeRequest::Inventory)?
+        else {
+            return Err(VmmError::Driver("unexpected power inventory response".into()).into());
+        };
+        Ok(sleeping
+            .into_iter()
+            .filter(|(_, state)| is_parked(*state))
+            .map(|(id, _)| id)
+            .collect())
+    }
+
     pub(crate) fn power_capacity(&self) -> Result<pp_api::power::PowerCapacity, RuntimeError> {
         let NodeReply::Inventory {
             machines,
@@ -1178,15 +1195,7 @@ impl Runtime {
         else {
             return Err(VmmError::Driver("unexpected power inventory response".into()).into());
         };
-        let asleep = sleeping
-            .values()
-            .filter(|state| {
-                matches!(
-                    state,
-                    pp_api::power::SleepState::Asleep | pp_api::power::SleepState::Failed
-                )
-            })
-            .count();
+        let asleep = sleeping.values().filter(|state| is_parked(**state)).count();
         Ok(pp_api::power::PowerCapacity {
             active: machines.len() + sleeping.len() - asleep,
             asleep,

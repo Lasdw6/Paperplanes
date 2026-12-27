@@ -625,7 +625,7 @@ async fn authenticated_guest_queue_errors_release_the_active_registration() {
         verifier: Arc::clone(&verifier),
         active: Arc::new(Mutex::new(Vec::new())),
         wake_holds: Arc::new(Mutex::new(WakeHolds::default())),
-        upload_bodies: Arc::new(tokio::sync::Semaphore::new(64)),
+        upload_bodies: Arc::new(Mutex::new(WakeHolds::default())),
         credentials: Arc::new(HostedDataCredentials {
             trust_admin: RuntimeToken::new("signers").unwrap(),
             local_operator: RuntimeToken::new("operator").unwrap(),
@@ -967,21 +967,21 @@ fn wake_holds_cap_each_sandbox_and_total_and_release_dropped_requests() {
     let holds = Arc::new(Mutex::new(WakeHolds::default()));
     let sandbox = Uuid::new_v4();
     let mut first = (0..8)
-        .map(|_| WakeHold::acquire(&holds, sandbox).unwrap())
+        .map(|_| WakeHold::acquire(&holds, sandbox, WakeHold::SANDBOX_LIMIT).unwrap())
         .collect::<Vec<_>>();
     assert!(matches!(
-        WakeHold::acquire(&holds, sandbox),
+        WakeHold::acquire(&holds, sandbox, WakeHold::SANDBOX_LIMIT),
         Err(DataFailure(_, "guest_queue_timeout", _, _))
     ));
     drop(first.pop());
-    first.push(WakeHold::acquire(&holds, sandbox).unwrap());
+    first.push(WakeHold::acquire(&holds, sandbox, WakeHold::SANDBOX_LIMIT).unwrap());
 
     let host = (0..56)
-        .map(|_| WakeHold::acquire(&holds, Uuid::new_v4()).unwrap())
+        .map(|_| WakeHold::acquire(&holds, Uuid::new_v4(), WakeHold::SANDBOX_LIMIT).unwrap())
         .collect::<Vec<_>>();
-    assert!(WakeHold::acquire(&holds, Uuid::new_v4()).is_err());
+    assert!(WakeHold::acquire(&holds, Uuid::new_v4(), WakeHold::SANDBOX_LIMIT).is_err());
     drop(host);
-    assert!(WakeHold::acquire(&holds, Uuid::new_v4()).is_ok());
+    assert!(WakeHold::acquire(&holds, Uuid::new_v4(), WakeHold::SANDBOX_LIMIT).is_ok());
     drop(first);
     assert!(holds.lock().unwrap().per_sandbox.is_empty());
 }
@@ -1007,7 +1007,7 @@ fn awake_requests_do_not_consume_a_wake_hold() {
     let holds = Arc::new(Mutex::new(WakeHolds::default()));
     let id = Uuid::new_v4();
     let _saturated = (0..8)
-        .map(|_| WakeHold::acquire(&holds, id).unwrap())
+        .map(|_| WakeHold::acquire(&holds, id, WakeHold::SANDBOX_LIMIT).unwrap())
         .collect::<Vec<_>>();
     let request = RequestWake {
         until: tokio::time::Instant::now(),
@@ -1027,9 +1027,32 @@ fn awake_requests_do_not_consume_a_wake_hold() {
 }
 
 #[test]
-fn stalled_uploads_are_only_limited_when_sleep_is_enabled() {
-    let bodies = tokio::sync::Semaphore::new(1);
-    let _stalled = upload_permit(&bodies, true).unwrap();
-    assert!(upload_permit(&bodies, true).is_err());
-    assert!(upload_permit(&bodies, false).unwrap().is_none());
+fn stalled_uploads_are_limited_for_each_sandbox_and_only_with_sleep() {
+    let holds = Arc::new(Mutex::new(WakeHolds::default()));
+    let id = Uuid::new_v4();
+    let _stalled = (0..5)
+        .map(|_| upload_hold(&holds, id, Some(5)).unwrap())
+        .collect::<Vec<_>>();
+    assert!(upload_hold(&holds, id, Some(5)).is_err());
+    assert!(upload_hold(&holds, id, Some(6)).unwrap().is_some());
+    assert!(
+        upload_hold(&holds, Uuid::new_v4(), Some(5))
+            .unwrap()
+            .is_some()
+    );
+    assert!(upload_hold(&holds, id, None).unwrap().is_none());
+}
+
+#[test]
+fn a_disk_start_is_reported_to_data_clients() {
+    let mut headers = HeaderMap::new();
+    report_boot(&mut headers, 1, false);
+    assert_eq!(headers["paperplanes-boot"], "1");
+    assert!(!headers.contains_key("paperplanes-wake-reason"));
+    report_boot(&mut headers, 2, true);
+    assert_eq!(headers["paperplanes-boot"], "2");
+    assert_eq!(
+        headers["paperplanes-wake-reason"],
+        "memory_checkpoint_unavailable"
+    );
 }

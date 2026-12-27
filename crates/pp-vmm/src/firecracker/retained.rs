@@ -162,7 +162,9 @@ impl Firecracker {
                 if machine.sleep_capture_cancelled() {
                     return self.persist_lease_locked(id, &machine, lease);
                 }
-                if machine.sleep_capture_committed().map_err(driver_error)? {
+                if machine.sleep_verifying()
+                    || machine.sleep_capture_committed().map_err(driver_error)?
+                {
                     return self.renew_sleeping_lease(&machine, lease);
                 }
             }
@@ -434,7 +436,10 @@ fn verify_disk_missing(
             continue;
         }
         if physical == id || hosted_lease_sandbox(&jail)?.is_none_or(|sandbox| sandbox == id) {
-            return Err(io::Error::other("untracked jail may contain hosted disk"));
+            return Err(io::Error::other(format!(
+                "untracked jail may contain hosted disk: {}",
+                jail.display()
+            )));
         }
     }
     Ok(())
@@ -467,16 +472,19 @@ fn verify_quarantined_disk_missing(id: Uuid, instances: &Path, strict: bool) -> 
             (_, Ok(record)) if record.id == physical => match record.owner {
                 Some(MachineOwner::Internal) => continue,
                 Some(MachineOwner::Sandbox(sandbox)) => Some(sandbox),
-                None => None,
+                None => super::sleep::journal_sandbox(&path),
             },
-            _ => None,
+            _ => super::sleep::journal_sandbox(&path),
         };
         if logical == Some(id) || logical.is_none() && (strict || physical == id) {
             let root = path.join("root");
             if root.join(rootfs::UPPER).try_exists()?
                 || root.join(rootfs::LEGACY_ROOT).try_exists()?
             {
-                return Err(io::Error::other("quarantined sandbox disk needs recovery"));
+                return Err(io::Error::other(format!(
+                    "quarantined sandbox disk needs recovery: {}",
+                    path.display()
+                )));
             }
         }
     }

@@ -42,7 +42,7 @@ struct DataState {
     verifier: Arc<Verifier>,
     active: Arc<Mutex<Vec<Active>>>,
     wake_holds: Arc<Mutex<WakeHolds>>,
-    upload_bodies: Arc<tokio::sync::Semaphore>,
+    upload_bodies: Arc<Mutex<WakeHolds>>,
     credentials: Arc<HostedDataCredentials>,
 }
 
@@ -83,14 +83,19 @@ struct WakeHold {
 }
 
 impl WakeHold {
-    fn acquire(holds: &Arc<Mutex<WakeHolds>>, id: Uuid) -> Result<Self, DataFailure> {
+    const SANDBOX_LIMIT: usize = 8;
+
+    fn acquire(
+        holds: &Arc<Mutex<WakeHolds>>,
+        id: Uuid,
+        sandbox_limit: usize,
+    ) -> Result<Self, DataFailure> {
         const HOST_LIMIT: usize = 64;
-        const SANDBOX_LIMIT: usize = 8;
         let mut count = holds
             .lock()
             .map_err(|_| DataFailure::wake_queue("hold_unavailable"))?;
         if count.total >= HOST_LIMIT
-            || count.per_sandbox.get(&id).copied().unwrap_or(0) >= SANDBOX_LIMIT
+            || count.per_sandbox.get(&id).copied().unwrap_or(0) >= sandbox_limit
         {
             return Err(DataFailure::wake_queue("hold_limit"));
         }
@@ -139,7 +144,7 @@ impl RequestWake {
             .lock()
             .map_err(|_| DataFailure::wake_queue("hold_unavailable"))?;
         if permit.is_none() {
-            *permit = Some(WakeHold::acquire(holds, id)?);
+            *permit = Some(WakeHold::acquire(holds, id, WakeHold::SANDBOX_LIMIT)?);
         }
         Ok(true)
     }
@@ -201,7 +206,7 @@ pub fn hosted_routers(
         verifier: Arc::new(verifier),
         active: Arc::new(Mutex::new(Vec::new())),
         wake_holds: Arc::new(Mutex::new(WakeHolds::default())),
-        upload_bodies: Arc::new(tokio::sync::Semaphore::new(64)),
+        upload_bodies: Arc::new(Mutex::new(WakeHolds::default())),
         credentials: Arc::new(config.data),
     };
     Ok(HostedRouters {
@@ -626,15 +631,7 @@ async fn require_data_proof(
     if let Some(wake) = wake
         && let Some((boot, cold)) = *wake.ready.lock().map_err(|_| DataFailure::UNAVAILABLE)?
     {
-        response
-            .headers_mut()
-            .insert("paperplanes-boot", HeaderValue::from(boot));
-        if cold {
-            response.headers_mut().insert(
-                "paperplanes-wake-reason",
-                HeaderValue::from_static("memory_checkpoint_unavailable"),
-            );
-        }
+        report_boot(response.headers_mut(), boot, cold);
     }
     let check = state.run(move |state| {
         let store = state.host.app.runtime.read_store()?;
@@ -644,6 +641,18 @@ async fn require_data_proof(
         biased;
         _ = revoked.changed() => Err(DataFailure::REVOKED),
         result = check => result.map(|()| response),
+    }
+}
+
+// Repeated for the whole boot, so a client that missed one reply still learns
+// that running processes were lost.
+fn report_boot(headers: &mut HeaderMap, boot: u64, cold: bool) {
+    headers.insert("paperplanes-boot", HeaderValue::from(boot));
+    if cold {
+        headers.insert(
+            "paperplanes-wake-reason",
+            HeaderValue::from_static("memory_checkpoint_unavailable"),
+        );
     }
 }
 
@@ -802,7 +811,14 @@ async fn write_file(
     {
         return Err(DataFailure::INVALID);
     }
-    let _upload = upload_permit(&state.upload_bodies, access.wake.is_some())?;
+    let _upload = upload_hold(
+        &state.upload_bodies,
+        access.access.grant.target.sandbox_id,
+        access
+            .wake
+            .is_some()
+            .then(|| state.host.app.guests.sandbox_capacity()),
+    )?;
     let body = Bytes::from_request(request, &());
     let body = match access.wake.as_ref() {
         Some(wake) => tokio::time::timeout_at(wake.until, body)
@@ -826,14 +842,16 @@ async fn write_file(
     }
 }
 
-// Bounds the bodies buffered while sandboxes wake. Without sleep, uploads
-// reach guest admission directly and a stalled client cannot block others.
-fn upload_permit(
-    bodies: &tokio::sync::Semaphore,
-    sleep_enabled: bool,
-) -> Result<Option<tokio::sync::SemaphorePermit<'_>>, DataFailure> {
-    sleep_enabled
-        .then(|| bodies.try_acquire())
+// Bounds the bodies buffered while sandboxes wake, in total and for each
+// sandbox up to what the guest queue accepts. Without sleep, uploads reach guest admission directly and a
+// stalled client cannot block others.
+fn upload_hold(
+    holds: &Arc<Mutex<WakeHolds>>,
+    id: Uuid,
+    sandbox_limit: Option<usize>,
+) -> Result<Option<WakeHold>, DataFailure> {
+    sandbox_limit
+        .map(|limit| WakeHold::acquire(holds, id, limit))
         .transpose()
         .map_err(|_| VmmError::GuestQueueFull.into())
 }
