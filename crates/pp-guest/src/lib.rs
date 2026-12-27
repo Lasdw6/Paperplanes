@@ -21,12 +21,17 @@ pub const MAX_EXEC_TIMEOUT_MS: u32 = 300_000;
 pub const MAX_CONCURRENT_GUEST_OPERATIONS: usize = 16;
 pub const MAX_FRAME: usize = 2 * 1024 * 1024;
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum Request {
     Health,
-    SleepActivity { sync_disks: bool },
-    Wake { unix_ns: u64, seed: [u8; 32] },
+    SleepActivity {
+        sync_disks: bool,
+    },
+    Wake {
+        unix_ns: u64,
+        seed: [u8; 32],
+    },
     Exec {
         argv: Vec<String>,
         timeout_ms: Option<u32>,
@@ -98,14 +103,17 @@ pub enum Reply {
     Ok,
     SleepActivity {
         background_processes: Option<usize>,
-        network_may_be_active: bool,
+        network_may_be_active: Option<bool>,
         vmgenid: bool,
         cpu_busy_percent: Option<u8>,
     },
     ClonePrepared,
     ClonePreparedWithRecovery,
     CloneInitialized,
-    CloneInitConfirmed { machine_id: String, nonce: String },
+    CloneInitConfirmed {
+        machine_id: String,
+        nonce: String,
+    },
     CloneInitFailed(CloneInitStage),
     Exec(ExecReply),
     File(FileData),
@@ -177,7 +185,7 @@ fn deserialize_vm_counters<'de, D: serde::Deserializer<'de>>(
     }
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(transparent)]
 pub struct FileData(String);
 

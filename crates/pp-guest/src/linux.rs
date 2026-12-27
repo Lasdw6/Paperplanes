@@ -598,14 +598,14 @@ fn handle(request: Request, accepted: Instant, stream: &UnixStream) -> Reply {
             }
             Ok(Reply::SleepActivity {
                 background_processes: background_processes().ok(),
-                network_may_be_active: tcp_may_be_active(),
+                network_may_be_active: tcp_may_be_active().ok(),
                 vmgenid: vmgenid_available(),
                 cpu_busy_percent: cpu_busy_percent().ok(),
             })
         }
-        Request::Wake { unix_ns, seed } => {
-            reseed(seed).and_then(|()| set_clock(unix_ns)).map(|()| Reply::Ok)
-        }
+        Request::Wake { unix_ns, seed } => reseed(seed)
+            .and_then(|()| set_clock(unix_ns))
+            .map(|()| Reply::Ok),
         Request::Exec {
             argv,
             timeout_ms,
@@ -666,7 +666,9 @@ fn background_processes() -> io::Result<usize> {
         let (_, fields) = stat.rsplit_once(')').ok_or(io::ErrorKind::InvalidData)?;
         let mut fields = fields.split_ascii_whitespace();
         let state = fields.next().ok_or(io::ErrorKind::InvalidData)?;
-        let flags: u32 = fields.nth(5).and_then(|flags| flags.parse().ok())
+        let flags: u32 = fields
+            .nth(5)
+            .and_then(|flags| flags.parse().ok())
             .ok_or(io::ErrorKind::InvalidData)?;
         const PF_KTHREAD: u32 = 0x0020_0000;
         if state != "Z" && flags & PF_KTHREAD == 0 {
@@ -679,33 +681,64 @@ fn background_processes() -> io::Result<usize> {
 fn cpu_busy_percent() -> io::Result<u8> {
     fn sample() -> io::Result<(u64, u64)> {
         let stat = fs::read_to_string("/proc/stat")?;
-        let values = stat.lines().next().ok_or(io::ErrorKind::InvalidData)?
-            .split_ascii_whitespace().skip(1).take(8)
-            .map(str::parse::<u64>).collect::<Result<Vec<_>, _>>().map_err(io::Error::other)?;
+        let values = stat
+            .lines()
+            .next()
+            .ok_or(io::ErrorKind::InvalidData)?
+            .split_ascii_whitespace()
+            .skip(1)
+            .take(8)
+            .map(str::parse::<u64>)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(io::Error::other)?;
         let idle = *values.get(3).ok_or(io::ErrorKind::InvalidData)?;
         Ok((values.into_iter().sum(), idle))
     }
     let before = sample()?;
     std::thread::sleep(std::time::Duration::from_millis(100));
     let after = sample()?;
-    let elapsed = after.0.checked_sub(before.0).filter(|elapsed| *elapsed > 0)
+    let elapsed = after
+        .0
+        .checked_sub(before.0)
+        .filter(|elapsed| *elapsed > 0)
         .ok_or(io::ErrorKind::InvalidData)?;
-    let idle = after.1.checked_sub(before.1).filter(|idle| *idle <= elapsed)
+    let idle = after
+        .1
+        .checked_sub(before.1)
+        .filter(|idle| *idle <= elapsed)
         .ok_or(io::ErrorKind::InvalidData)?;
-    Ok(((elapsed-idle).saturating_mul(100).div_ceil(elapsed)) as u8)
+    Ok(((elapsed - idle).saturating_mul(100).div_ceil(elapsed)) as u8)
 }
 
-fn tcp_may_be_active() -> bool {
-    ["/proc/net/tcp", "/proc/net/tcp6"].into_iter().any(|path| {
-        match fs::read_to_string(path) {
-            Ok(sockets) => sockets.lines().skip(1).any(|line| {
-                !matches!(line.split_ascii_whitespace().nth(3), Some("06" | "0A"))
-            }),
+fn tcp_may_be_active() -> io::Result<bool> {
+    let mut active = false;
+    for path in ["/proc/net/tcp", "/proc/net/tcp6"] {
+        let sockets = match fs::read_to_string(path) {
+            Ok(sockets) => sockets,
             // An optional protocol may be absent from the guest kernel.
-            Err(error) if path.ends_with('6') && error.kind() == io::ErrorKind::NotFound => false,
-            Err(_) => true,
+            Err(error) if path.ends_with('6') && error.kind() == io::ErrorKind::NotFound => {
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
+        let mut lines = sockets.lines();
+        if !lines
+            .next()
+            .is_some_and(|header| header.split_ascii_whitespace().any(|label| label == "st"))
+        {
+            return Err(io::ErrorKind::InvalidData.into());
         }
-    })
+        for line in lines {
+            let state = line
+                .split_ascii_whitespace()
+                .nth(3)
+                .and_then(|state| u8::from_str_radix(state, 16).ok())
+                .filter(|state| (1..=12).contains(state))
+                .ok_or(io::ErrorKind::InvalidData)?;
+            active |= !matches!(state, 6 | 10);
+        }
+    }
+    Ok(active)
 }
 
 fn initialize_clone(

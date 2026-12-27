@@ -953,6 +953,16 @@ impl Network {
         )
     }
 
+    pub(super) fn set_host_link_up(&self, host: &HostNetwork, up: bool) -> io::Result<()> {
+        host.ip(&[
+            "link",
+            "set",
+            "dev",
+            &self.host_dev,
+            if up { "up" } else { "down" },
+        ])
+    }
+
     pub(super) fn fence_host_link(
         &self,
         host: &HostNetwork,

@@ -125,6 +125,26 @@ impl From<RuntimeError> for HttpError {
                 message: "sandbox capacity reached",
                 details: Some(details),
             },
+            RuntimeError::Driver(VmmError::SleepUnavailable) => Self::new(
+                StatusCode::NOT_IMPLEMENTED,
+                ErrorCode::NotImplemented,
+                "sleep is unavailable for this sandbox",
+            ),
+            RuntimeError::Driver(VmmError::SleepBusy) => Self::new(
+                StatusCode::CONFLICT,
+                ErrorCode::Conflict,
+                "sandbox is active or changing power state",
+            ),
+            RuntimeError::Driver(VmmError::WakeMemoryLossRequired) => Self::new(
+                StatusCode::CONFLICT,
+                ErrorCode::Conflict,
+                "wake requires permission to cold boot",
+            ),
+            RuntimeError::Driver(VmmError::BootConfirmationRequired) => Self::new(
+                StatusCode::CONFLICT,
+                ErrorCode::Conflict,
+                "waiting for placement confirmation after reboot",
+            ),
             RuntimeError::Driver(VmmError::GuestUnavailable) => Self::new(
                 StatusCode::NOT_IMPLEMENTED,
                 ErrorCode::NotImplemented,

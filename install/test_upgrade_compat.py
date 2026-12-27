@@ -19,6 +19,20 @@ spec.loader.exec_module(compat)
 
 
 class UpgradeCompatTest(unittest.TestCase):
+    def test_sleep_checkpoint_blocks_runtime_replacement(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            jail = root / "jails" / "firecracker" / "sandbox"
+            jail.mkdir(parents=True)
+            marker = jail / "sleep.json"
+            for phase in ("capturing", "asleep", "loading", "waking", "failed"):
+                with self.subTest(phase=phase):
+                    marker.write_text(json.dumps({"phase": phase}))
+                    with self.assertRaisesRegex(ValueError, "Wake or delete"):
+                        compat.require_no_sleep_checkpoints(root)
+            marker.write_text(json.dumps({"phase": "awake"}))
+            compat.require_no_sleep_checkpoints(root)
+
     def test_staged_executables_must_match_the_manifest(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)

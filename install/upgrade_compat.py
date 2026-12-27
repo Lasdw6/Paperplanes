@@ -140,6 +140,13 @@ def installed_kernel_digest(assets: Path) -> str:
     return digest_file(path)
 
 
+def require_no_sleep_checkpoints(sandbox_dir: Path) -> None:
+    for marker in (sandbox_dir / "jails").glob("*/*/sleep.json"):
+        journal = json.loads(marker.read_text(encoding="utf-8"))
+        if not isinstance(journal, dict) or journal.get("phase") != "awake":
+            raise ValueError("Wake or delete sleeping sandboxes before replacing the runtime")
+
+
 def verify_survivor_assets(sandbox_dir: Path, survivors: dict[str, str], release: ReleaseCompat) -> None:
     kernels = {}
     for instance in survivors.values():
@@ -278,6 +285,7 @@ def main(argv: list[str]) -> int:
     data, sandbox_dir, build = map(Path, argv[1:4])
     database = data / "server" / "runtime.sqlite3"
     try:
+        require_no_sleep_checkpoints(sandbox_dir)
         release = ReleaseCompat.load(build / "upgrade-compat.json")
         if ReleaseCompat.load(data / "assets" / "upgrade-compat.json") != release:
             raise ValueError("installed and candidate compatibility manifests differ")

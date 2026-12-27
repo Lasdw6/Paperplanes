@@ -90,10 +90,20 @@ pub(crate) enum NodeRequest {
         paused: bool,
     },
     SleepSupported,
-    Sleep { id: Uuid, policy: pp_profile::SleepPolicy },
-    Wake { id: Uuid, allow_memory_loss: bool },
-    Power { id: Uuid },
-    Activity { id: Uuid },
+    Sleep {
+        id: Uuid,
+        policy: pp_profile::SleepPolicy,
+    },
+    Wake {
+        id: Uuid,
+        allow_memory_loss: bool,
+    },
+    Power {
+        id: Uuid,
+    },
+    Activity {
+        id: Uuid,
+    },
     Delete {
         id: Uuid,
     },
@@ -169,6 +179,8 @@ pub(crate) enum NodeReply {
         machines: Vec<Uuid>,
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
         sleeping: BTreeMap<Uuid, pp_api::power::SleepState>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        wake_reserve_slots: Option<u32>,
         untracked_jails: Vec<Uuid>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         reattached_paused: Vec<Uuid>,
@@ -871,6 +883,7 @@ pub(crate) fn apply(
             return Ok(NodeReply::Inventory {
                 machines: vmm.inventory()?,
                 sleeping: vmm.sleep_inventory()?,
+                wake_reserve_slots: vmm.wake_reserve_slots(),
                 untracked_jails: vmm.untracked_jails()?,
                 reattached_paused: vmm.reattached_paused()?,
                 warm_pools: vmm.warm_pool_health(),
@@ -942,7 +955,10 @@ pub(crate) fn apply(
         NodeRequest::SetPaused { id, paused: false } => vmm.resume(id)?,
         NodeRequest::SleepSupported => return Ok(NodeReply::SleepSupported(vmm.sleep_available())),
         NodeRequest::Sleep { id, policy } => vmm.sleep(id, policy)?,
-        NodeRequest::Wake { id, allow_memory_loss } => return Ok(NodeReply::Woke(vmm.wake(id, allow_memory_loss)?)),
+        NodeRequest::Wake {
+            id,
+            allow_memory_loss,
+        } => return Ok(NodeReply::Woke(vmm.wake(id, allow_memory_loss)?)),
         NodeRequest::Power { id } => return Ok(NodeReply::Power(vmm.sandbox_power(id)?)),
         NodeRequest::Activity { id } => return Ok(NodeReply::Activity(vmm.sandbox_activity(id)?)),
         NodeRequest::Delete { id } => vmm.delete(id)?,

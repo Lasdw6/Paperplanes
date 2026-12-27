@@ -31,6 +31,16 @@
     "schema_version": {
       "$ref": "#/$defs/ProfileVersion"
     },
+    "sleep": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/SleepPolicy"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
     "start": {
       "$ref": "#/$defs/StartMode"
     }
@@ -377,6 +387,38 @@
         "memory_mb",
         "disk_mb",
         "shm_mb"
+      ]
+    },
+    "SleepPolicy": {
+      "type": "object",
+      "properties": {
+        "allow_background": {
+          "type": "boolean",
+          "default": false
+        },
+        "allow_connections": {
+          "type": "boolean",
+          "default": false
+        },
+        "enabled": {
+          "type": "boolean",
+          "default": false
+        },
+        "idle_seconds": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 1
+        },
+        "max_sleep_seconds": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 1
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "idle_seconds",
+        "max_sleep_seconds"
       ]
     },
     "StartMode": {

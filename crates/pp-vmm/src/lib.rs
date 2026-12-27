@@ -414,6 +414,10 @@ pub trait Vmm: Send + Sync {
     fn sandbox_power(&self, _id: Uuid) -> Result<pp_api::power::SandboxPower, VmmError> {
         Err(VmmError::SleepUnavailable)
     }
+    fn wake_reserve_slots(&self) -> Option<u32> {
+        None
+    }
+
     fn sleep_inventory(&self) -> Result<BTreeMap<Uuid, pp_api::power::SleepState>, VmmError> {
         Ok(BTreeMap::new())
     }

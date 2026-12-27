@@ -142,7 +142,10 @@ impl LeaseMonitor {
 
     pub(super) fn sleep_window(&self, id: Uuid) -> io::Result<Option<(VmLease, LeaseWindow, u64)>> {
         let state = self.shared.state.lock().map_err(lock_io_error)?;
-        Ok(state.entries.get(&id).filter(|entry| !entry.signalled)
+        Ok(state
+            .entries
+            .get(&id)
+            .filter(|entry| !entry.signalled)
             .map(|entry| (entry.cutoff.lease, entry.window, entry.cutoff.boot_ms)))
     }
 

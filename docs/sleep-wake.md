@@ -1,0 +1,65 @@
+# Same-host sandbox sleep
+
+Sleep is an explicit operation. Start the node with `--sleep-enabled` or
+`PP_NODE_SLEEP_ENABLED=true` and set the sandbox profile's `sleep` policy.
+The defaults keep sleep disabled. The guest needs agent protocol 8 and an
+active VMGenID driver. Use the runtime's pinned Firecracker and guest kernel.
+
+```json
+{
+  "enabled": true,
+  "idle_seconds": 300,
+  "allow_background": false,
+  "allow_connections": false,
+  "max_sleep_seconds": 3600
+}
+```
+
+The idle time is a policy for automatic scheduling. Explicit sleep checks
+current activity. It refuses active guest requests, including commands and
+file operations. The guest samples CPU usage, counts live userspace
+processes, and checks TCP connections. An unknown CPU or process report
+blocks sleep. An unknown TCP report also blocks sleep. Background timers and future UDP traffic cannot be inferred from a
+short sample. Use conservative settings for sandboxes that run unattended
+work. A TCP connection may need reconnecting after the network namespace
+is rebuilt.
+
+On the standalone API, use `POST /v0/sandboxes/{id}/sleep`,
+`POST /v0/sandboxes/{id}/wake` with `{"allow_memory_loss":false}`, and
+`GET /v0/sandboxes/{id}/power` or `/activity`. Authorized hosted lifecycle
+clients can use the equivalent management endpoints under
+`/hosted/v1/sandboxes`. Hosted inventory and capacity support the
+`power=1` query option. The sandbox lifecycle stays `running`. Hosted lifecycle clients can update a
+profile's stored policy with `PUT /hosted/v1/sleep-policy`.
+
+Sleep flushes the writable disk, pauses the VM, and syncs the image and
+journal before ending the Firecracker process. The sandbox keeps its disk
+and network slot identity. Wake restores a single-use memory image on the
+same boot, or uses the kept disk if the caller explicitly permits memory
+loss. Incompatible images are never sent to Firecracker. A cold boot
+increments `boot`. After a host reboot, wake remains blocked pending
+placement confirmation. While asleep, the sandbox consumes disk capacity
+and its lease continues to run. Wake can return a retryable capacity error. New creates leave room for one
+sleeping sandbox by default. Set `--wake-reserve-slots` or
+`PP_NODE_WAKE_RESERVE_SLOTS` to change that count.
+
+Memory files contain sandbox secrets. Put the sandbox filesystem on
+encrypted storage when required by your environment. The runtime writes the
+files with mode 0600 and deletes their names before resuming the restored
+VM. Firecracker can still map the unlinked memory file until it exits.
+Sleeping images are local only. Disk backup requests for sleeping sandboxes
+are refused. Wake or delete sleeping sandboxes before replacing the runtime.
+
+## Measuring on a real host
+
+Prepare disposable standalone sandboxes whose profile allows sleep and one
+additional neighbour on the same host. Run `python3 bench/sleep-wake.py
+--help` for arguments. Set `PP_BENCH_RUNTIME_TOKEN` in the environment. Pass
+one `--sandbox` for a single wake or multiple `--sandbox` arguments for
+concurrent wakes. Repeat for 1024, 2048, and 4096 MiB on each host and storage
+layout. Set the sample count high enough to report tail percentiles.
+
+The tool records checkpoint bytes, the interval from pausing through image
+sync and verification, request latency, and neighbour exec latencies against
+an idle baseline. It requires memory restore on every wake. Keep VM size,
+host type, and storage conditions in the run metadata.

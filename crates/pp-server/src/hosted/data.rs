@@ -182,19 +182,34 @@ impl DataState {
         .map_err(|_| DataFailure::UNAVAILABLE)?
     }
 
-    async fn hold_for_wake(&self, request: &RequestAccess, timeout: Duration) -> Result<(), DataFailure> {
+    async fn hold_for_wake(
+        &self,
+        request: &RequestAccess,
+        timeout: Duration,
+    ) -> Result<(), DataFailure> {
         if !self.host.app.runtime.sleep_enabled() {
             return Ok(());
         }
         let initial = Arc::clone(&request.access);
-        let lease_ms = self.run(move |state| {
-            check_live_access(&state.host.app.runtime.read_store()?, &initial, now_ms()?, true)
-        }).await?;
-        let until = tokio::time::Instant::now() + timeout.min(Duration::from_millis(
-            request.access.expires_at_ms.min(lease_ms).saturating_sub(now_ms()?)
-        ));
+        let lease_ms = self
+            .run(move |state| {
+                let store = state.host.app.runtime.read_store()?;
+                check_live_access(&store, &initial, now_ms()?, true)
+            })
+            .await?;
+        let until = tokio::time::Instant::now()
+            + timeout.min(Duration::from_millis(
+                request
+                    .access
+                    .expires_at_ms
+                    .min(lease_ms)
+                    .saturating_sub(now_ms()?),
+            ));
         let mut revoked = request.revoked.clone();
         loop {
+            if tokio::time::Instant::now() >= until {
+                return Err(DataFailure::wake_queue("waking"));
+            }
             let access = Arc::clone(&request.access);
             let revoked_now = revoked.clone();
             let wake = self.run(move |state| {
@@ -202,13 +217,22 @@ impl DataState {
                     return Err(DataFailure::REVOKED);
                 }
                 let runtime = &state.host.app.runtime;
-                check_live_access(&runtime.read_store()?, &access, now_ms()?, true)?;
+                {
+                    let store = runtime.read_store()?;
+                    check_live_access(&store, &access, now_ms()?, true)?;
+                }
                 match runtime.wake_for_request(access.grant.target.sandbox_id) {
                     Ok(()) => Ok(true),
                     Err(RuntimeError::Driver(VmmError::SleepBusy)) => Ok(false),
-                    Err(RuntimeError::Driver(VmmError::HostCapacity { .. })) => Err(DataFailure::wake_queue("no_room")),
-                    Err(RuntimeError::Driver(VmmError::BootConfirmationRequired)) => Err(DataFailure::wake_queue("waiting_for_boot_confirmation")),
-                    Err(RuntimeError::Driver(VmmError::WakeMemoryLossRequired)) => Err(DataFailure::wake_queue("memory_loss_requires_consent")),
+                    Err(RuntimeError::Driver(VmmError::HostCapacity { .. })) => {
+                        Err(DataFailure::wake_queue("no_room"))
+                    }
+                    Err(RuntimeError::Driver(VmmError::BootConfirmationRequired)) => {
+                        Err(DataFailure::wake_queue("waiting_for_boot_confirmation"))
+                    }
+                    Err(RuntimeError::Driver(VmmError::WakeMemoryLossRequired)) => {
+                        Err(DataFailure::wake_queue("memory_loss_requires_consent"))
+                    }
                     Err(RuntimeError::SandboxDead) => Err(DataFailure::HIDDEN),
                     Err(error) => Err(error.into()),
                 }
@@ -223,19 +247,59 @@ impl DataState {
             if ready {
                 return Ok(());
             }
-            tokio::time::sleep_until((tokio::time::Instant::now() + Duration::from_millis(50)).min(until)).await;
+            tokio::time::sleep_until(
+                (tokio::time::Instant::now() + Duration::from_millis(50)).min(until),
+            )
+            .await;
         }
     }
 
     async fn guest(
         &self,
         request_access: RequestAccess,
-        mut request: GuestRequest,
+        request: GuestRequest,
     ) -> Result<Reply, DataFailure> {
         let hold = match request {
-            GuestRequest::Exec { timeout_ms, .. } => Duration::from_millis(u64::from(pp_guest::exec_timeout(timeout_ms))).min(Duration::from_secs(30)),
+            GuestRequest::Exec { timeout_ms, .. } => {
+                Duration::from_millis(u64::from(pp_guest::exec_timeout(timeout_ms)))
+                    .min(Duration::from_secs(30))
+            }
             _ => Duration::from_secs(30),
         };
+        if !self.host.app.runtime.sleep_enabled() {
+            return self.dispatch_guest(request_access, request, hold).await;
+        }
+        let until = tokio::time::Instant::now() + hold;
+        // Sleep can begin between the power check and the guest admission gate.
+        // The node only returns SleepBusy before issuing the guest operation.
+        match self
+            .dispatch_guest(request_access.clone(), request.clone(), hold)
+            .await
+        {
+            Err(DataFailure(_, _, _, Some(reason))) if reason == "sleep_transition" => self
+                .dispatch_guest(
+                    request_access,
+                    request,
+                    until.saturating_duration_since(tokio::time::Instant::now()),
+                )
+                .await
+                .map_err(|error| {
+                    if error.3.as_deref() == Some("sleep_transition") {
+                        DataFailure::wake_queue("waking")
+                    } else {
+                        error
+                    }
+                }),
+            result => result,
+        }
+    }
+
+    async fn dispatch_guest(
+        &self,
+        request_access: RequestAccess,
+        mut request: GuestRequest,
+        hold: Duration,
+    ) -> Result<Reply, DataFailure> {
         self.hold_for_wake(&request_access, hold).await?;
         let RequestAccess { access, revoked } = request_access;
         let id = access.grant.target.sandbox_id;
@@ -674,7 +738,12 @@ impl DataFailure {
     );
 
     fn wake_queue(reason: &str) -> Self {
-        Self(StatusCode::SERVICE_UNAVAILABLE, "guest_queue_timeout", "Waiting for sandbox wake", Some(reason.into()))
+        Self(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "guest_queue_timeout",
+            "Waiting for sandbox wake",
+            Some(reason.into()),
+        )
     }
 
     fn nonce(value: &str) -> Self {
@@ -699,6 +768,7 @@ impl From<RuntimeError> for DataFailure {
 impl From<VmmError> for DataFailure {
     fn from(error: VmmError) -> Self {
         match error {
+            VmmError::SleepBusy => Self::wake_queue("sleep_transition"),
             VmmError::GuestBusy => Self(
                 StatusCode::CONFLICT,
                 "guest_busy",
@@ -745,7 +815,7 @@ impl IntoResponse for DataFailure {
                     .insert(header::WWW_AUTHENTICATE, header);
             }
             if let Some(value) = &self.3
-                && let Ok(header) = HeaderValue::from_str(&value)
+                && let Ok(header) = HeaderValue::from_str(value)
             {
                 response.headers_mut().insert(DPOP_NONCE, header);
             }
@@ -755,7 +825,9 @@ impl IntoResponse for DataFailure {
             if let Some(reason) = self.3
                 && let Ok(value) = HeaderValue::from_str(&reason)
             {
-                response.headers_mut().insert("x-paperplanes-queue-reason", value);
+                response
+                    .headers_mut()
+                    .insert("x-paperplanes-queue-reason", value);
             }
         }
         response

@@ -305,7 +305,10 @@ impl Runtime {
         let reservation_writer = ReservationWriter::start(Arc::clone(&store), Arc::clone(&storage))
             .map_err(StoreError::from)?;
         let sleep_enabled = matches!(&backend, Backend::Node(_))
-            && matches!(backend.call(NodeRequest::SleepSupported), Ok(NodeReply::SleepSupported(true)));
+            && matches!(
+                backend.call(NodeRequest::SleepSupported),
+                Ok(NodeReply::SleepSupported(true))
+            );
         let runtime = Self {
             store,
             reservation_writer,
@@ -478,6 +481,7 @@ impl Runtime {
             reattached_paused,
             warm_pools,
             backup,
+            ..
         } = node.call(NodeRequest::Inventory)?
         else {
             return Err(VmmError::Driver("invalid node inventory response".into()).into());
@@ -514,7 +518,10 @@ impl Runtime {
             .collect();
         let orphans: Vec<_> = orphan_ids.iter().map(|&id| (id, ())).collect();
         let orphan_error = self.reconcile_batch(&orphans, |id, ()| self.reconcile_orphan(id))?;
-        let machines: HashSet<_> = machines.into_iter().chain(sleeping.keys().copied()).collect();
+        let machines: HashSet<_> = machines
+            .into_iter()
+            .chain(sleeping.keys().copied())
+            .collect();
         let missing = active
             .iter()
             .filter(|sandbox| !machines.contains(&sandbox.id))
@@ -825,14 +832,19 @@ impl Runtime {
         let started_waiting = Instant::now();
         let _sandbox_lock = lock.lock().map_err(|_| RuntimeError::Poisoned)?;
         CreatePhase::record_debug(id, "admit_sandbox_lock_wait", started_waiting.elapsed());
+        let (parked, parked_profile, _) = self.sleeping_slot_credit(&profile.id)?;
         let waiting = Instant::now();
         let committed = self
             .reservation_writer
             .write(Write::Reserve {
                 request: prepared,
                 key: key.map(str::to_owned),
-                max_per_node: profile.admission.max_per_node.get(),
-                max_sandboxes: self.max_sandboxes.get(),
+                max_per_node: profile
+                    .admission
+                    .max_per_node
+                    .get()
+                    .saturating_add(parked_profile),
+                max_sandboxes: self.max_sandboxes.get().saturating_add(parked),
             })
             .map_err(|error| match error {
                 RuntimeError::Store(StoreError::Capacity(details)) => {
@@ -971,7 +983,11 @@ impl Runtime {
 
     fn live_inventory(&self) -> Result<Vec<Uuid>, RuntimeError> {
         match self.backend.call(NodeRequest::Inventory) {
-            Ok(NodeReply::Inventory { mut machines, sleeping, .. }) => {
+            Ok(NodeReply::Inventory {
+                mut machines,
+                sleeping,
+                ..
+            }) => {
                 machines.extend(sleeping.into_keys());
                 Ok(machines)
             }
@@ -1012,7 +1028,11 @@ impl Runtime {
         Ok(sandbox)
     }
 
-    pub(crate) fn sleep(&self, id: Uuid, hosted: bool) -> Result<pp_api::power::SandboxPower, RuntimeError> {
+    pub(crate) fn sleep(
+        &self,
+        id: Uuid,
+        hosted: bool,
+    ) -> Result<pp_api::power::SandboxPower, RuntimeError> {
         self.require_storage()?;
         let lock = self.sandbox_lock(id, "sleep")?;
         let _guard = lock.try_lock().map_err(|_| VmmError::SleepBusy)?;
@@ -1020,27 +1040,43 @@ impl Runtime {
         if sandbox.state != SandboxState::Running {
             return Err(RuntimeError::Conflict("sandbox must be running"));
         }
-        let policy = self.profiles.get(&sandbox.profile_id)
-            .and_then(|profile| profile.sleep).filter(|policy| policy.enabled)
+        let policy = self
+            .read_store()?
+            .profile_sleep_policy(&sandbox.profile_id)?
+            .filter(|policy| policy.enabled)
             .ok_or(VmmError::SleepUnavailable)?;
         self.call_live_vm(NodeRequest::Sleep { id, policy })?;
         self.power(id)
     }
 
-    pub(crate) fn wake(&self, id: Uuid, hosted: bool, allow_memory_loss: bool) -> Result<pp_api::power::WakeResult, RuntimeError> {
+    pub(crate) fn wake(
+        &self,
+        id: Uuid,
+        hosted: bool,
+        allow_memory_loss: bool,
+    ) -> Result<pp_api::power::WakeResult, RuntimeError> {
         self.require_storage()?;
         let lock = self.sandbox_lock(id, "wake")?;
         let _guard = lock.try_lock().map_err(|_| VmmError::SleepBusy)?;
         let sandbox = self.power_target(id, hosted)?;
-        let NodeReply::Woke(memory_restored) =
-            self.call_live_vm(NodeRequest::Wake { id, allow_memory_loss })?
+        let NodeReply::Woke(memory_restored) = self.call_live_vm(NodeRequest::Wake {
+            id,
+            allow_memory_loss,
+        })?
         else {
             return Err(VmmError::Driver("unexpected wake response".into()).into());
         };
-        Ok(pp_api::power::WakeResult { sandbox, memory_restored, boot: self.power(id)?.boot })
+        Ok(pp_api::power::WakeResult {
+            sandbox,
+            memory_restored,
+            boot: self.power(id)?.boot,
+        })
     }
 
-    pub(crate) fn standalone_power(&self, id: Uuid) -> Result<pp_api::power::SandboxPower, RuntimeError> {
+    pub(crate) fn standalone_power(
+        &self,
+        id: Uuid,
+    ) -> Result<pp_api::power::SandboxPower, RuntimeError> {
         self.power_target(id, false)?;
         self.power(id)
     }
@@ -1056,15 +1092,81 @@ impl Runtime {
         self.sleep_enabled
     }
 
+    fn sleeping_slot_credit(&self, profile: &str) -> Result<(u32, u32, u32), RuntimeError> {
+        if !self.sleep_enabled() {
+            return Ok((0, 0, 0));
+        }
+        let NodeReply::Inventory {
+            sleeping,
+            wake_reserve_slots,
+            ..
+        } = self.backend.call(NodeRequest::Inventory)?
+        else {
+            return Err(VmmError::Driver("unexpected sleep inventory response".into()).into());
+        };
+        let store = self.read_store()?;
+        let mut total = 0;
+        let mut same = 0;
+        for (id, state) in sleeping {
+            if matches!(
+                state,
+                pp_api::power::SleepState::Asleep | pp_api::power::SleepState::Failed
+            ) && let Some((sandbox, false)) = store.sandbox(id)?
+                && sandbox.state == SandboxState::Running
+                && sandbox.node_id == self.backend.id()
+            {
+                total += 1;
+                same += u32::from(sandbox.profile_id == profile);
+            }
+        }
+        Ok((
+            total,
+            same,
+            total.min(wake_reserve_slots.unwrap_or_default()),
+        ))
+    }
+
+    pub(crate) fn power_capacity(&self) -> Result<pp_api::power::PowerCapacity, RuntimeError> {
+        let NodeReply::Inventory {
+            machines,
+            sleeping,
+            wake_reserve_slots,
+            ..
+        } = self.backend.call(NodeRequest::Inventory)?
+        else {
+            return Err(VmmError::Driver("unexpected power inventory response".into()).into());
+        };
+        let asleep = sleeping
+            .values()
+            .filter(|state| {
+                matches!(
+                    state,
+                    pp_api::power::SleepState::Asleep | pp_api::power::SleepState::Failed
+                )
+            })
+            .count();
+        Ok(pp_api::power::PowerCapacity {
+            active: machines.len() + sleeping.len() - asleep,
+            asleep,
+            wake_reserve: asleep.min(wake_reserve_slots.unwrap_or_default() as usize),
+        })
+    }
+
     pub(crate) fn wake_for_request(&self, id: Uuid) -> Result<(), RuntimeError> {
         if self.power(id)?.power == pp_api::power::SleepState::Awake {
             return Ok(());
         }
-        self.call_live_vm(NodeRequest::Wake { id, allow_memory_loss: false })?;
+        self.call_live_vm(NodeRequest::Wake {
+            id,
+            allow_memory_loss: false,
+        })?;
         Ok(())
     }
 
-    pub(crate) fn activity(&self, id: Uuid) -> Result<pp_api::power::SandboxActivity, RuntimeError> {
+    pub(crate) fn activity(
+        &self,
+        id: Uuid,
+    ) -> Result<pp_api::power::SandboxActivity, RuntimeError> {
         self.power_target(id, false)?;
         match self.call_live_vm(NodeRequest::Activity { id })? {
             NodeReply::Activity(activity) => Ok(activity),

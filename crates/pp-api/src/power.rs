@@ -35,13 +35,12 @@ pub struct SandboxActivity {
     pub guest_operations: usize,
     /// Live guest processes other than the agent. Absent when unobservable.
     pub background_processes: Option<usize>,
-    /// A TCP connection exists in the guest or the connection state was unavailable.
-    pub network_may_be_active: bool,
+    /// An active TCP connection exists. Absent when the connection state is unavailable.
+    pub network_may_be_active: Option<bool>,
     pub vmgenid: bool,
     pub cpu_busy_percent: Option<u8>,
     pub changing_state: bool,
 }
-
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize, ToSchema)]
 pub struct SandboxPower {
@@ -51,4 +50,26 @@ pub struct SandboxPower {
     pub snapshot_bytes: u64,
     pub pause_ms: u64,
     pub waiting_for_boot_confirmation: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct HostedWake {
+    pub target: crate::hosted::Target,
+    #[serde(default)]
+    pub allow_memory_loss: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize, ToSchema)]
+pub struct PowerCapacity {
+    pub active: usize,
+    pub asleep: usize,
+    pub wake_reserve: usize,
+}
+
+#[derive(Debug, Serialize)]
+pub struct HostedCapacity {
+    #[serde(flatten)]
+    pub capacity: crate::hosted::AdmissionCapacity,
+    pub power: PowerCapacity,
 }

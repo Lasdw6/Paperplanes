@@ -1,0 +1,100 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Hosted runtime power extensions",
+  "$defs": {
+    "SandboxPower": {
+      "type": "object",
+      "properties": {
+        "generation": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "boot": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "power": {
+          "enum": [
+            "awake",
+            "falling_asleep",
+            "asleep",
+            "waking",
+            "wake_failed"
+          ]
+        },
+        "snapshot_bytes": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "pause_ms": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "waiting_for_boot_confirmation": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "generation",
+        "boot",
+        "power",
+        "snapshot_bytes",
+        "pause_ms",
+        "waiting_for_boot_confirmation"
+      ],
+      "additionalProperties": false
+    },
+    "PowerCapacity": {
+      "type": "object",
+      "properties": {
+        "active": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "asleep": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "wake_reserve": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "active",
+        "asleep",
+        "wake_reserve"
+      ],
+      "additionalProperties": false
+    },
+    "SleepPolicy": {
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "idle_seconds": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 4294967295
+        },
+        "allow_background": {
+          "type": "boolean"
+        },
+        "allow_connections": {
+          "type": "boolean"
+        },
+        "max_sleep_seconds": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 4294967295
+        }
+      },
+      "required": [
+        "idle_seconds",
+        "max_sleep_seconds"
+      ],
+      "additionalProperties": false
+    }
+  }
+}

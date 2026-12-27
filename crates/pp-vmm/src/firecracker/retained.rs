@@ -42,12 +42,18 @@ pub(super) fn hosted_lease_sandbox(jail: &Path) -> io::Result<Option<Uuid>> {
 }
 
 pub(super) fn update_waking_lease(
-    directory: &Path, boot_id: Uuid, lease: VmLease, expires_at_ms: u64,
+    directory: &Path,
+    boot_id: Uuid,
+    lease: VmLease,
+    expires_at_ms: u64,
 ) -> io::Result<()> {
     let path = directory.join(MARKER);
     let mut record: RetainedDisk = read_json(&path)?;
     record.lease = Some(lease);
-    record.boot_deadline = Some(BootDeadline { boot_id, expires_at_ms });
+    record.boot_deadline = Some(BootDeadline {
+        boot_id,
+        expires_at_ms,
+    });
     write_json(&path, &record)
 }
 

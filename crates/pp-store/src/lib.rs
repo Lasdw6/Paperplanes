@@ -363,7 +363,15 @@ impl Store {
              ON CONFLICT (account_id, id) DO UPDATE SET protocol_version = excluded.protocol_version",
             params![account_id, node.id, node.protocol_version],
         )?;
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS profile_sleep_policies (
+                account_id TEXT NOT NULL, profile_id TEXT NOT NULL, policy TEXT NOT NULL,
+                PRIMARY KEY (account_id, profile_id)
+            ) STRICT",
+        )?;
         for profile in profiles {
+            let mut definition = profile.clone();
+            definition.sleep = None;
             let existing: Option<String> = tx
                 .query_row(
                     "SELECT definition FROM profiles WHERE account_id = ?1 AND id = ?2",
@@ -372,23 +380,57 @@ impl Store {
                 )
                 .optional()?;
             if let Some(existing) = existing {
-                if &serde_json::from_str::<Profile>(&existing)? != profile {
+                if serde_json::from_str::<Profile>(&existing)? != definition {
                     return Err(StoreError::ProfileChanged(profile.id.clone()));
                 }
-                continue;
+            } else {
+                tx.execute(
+                    "INSERT INTO templates (account_id, id, image_ref, kernel_ref) VALUES (?1, ?2, ?3, ?4)",
+                    params![account_id, profile.id, profile.guest.image_ref, profile.guest.kernel_ref],
+                )?;
+                tx.execute(
+                    "INSERT INTO profiles (account_id, id, template_id, definition) VALUES (?1, ?2, ?2, ?3)",
+                    params![account_id, profile.id, serde_json::to_string(&definition)?],
+                )?;
             }
-
-            tx.execute(
-                "INSERT INTO templates (account_id, id, image_ref, kernel_ref) VALUES (?1, ?2, ?3, ?4)",
-                params![account_id, profile.id, profile.guest.image_ref, profile.guest.kernel_ref],
-            )?;
-            tx.execute(
-                "INSERT INTO profiles (account_id, id, template_id, definition) VALUES (?1, ?2, ?2, ?3)",
-                params![account_id, profile.id, serde_json::to_string(profile)?],
-            )?;
+            if let Some(policy) = profile.sleep {
+                tx.execute(
+                    "INSERT INTO profile_sleep_policies (account_id, profile_id, policy)
+                     VALUES (?1, ?2, ?3) ON CONFLICT DO NOTHING",
+                    params![account_id, profile.id, serde_json::to_string(&policy)?],
+                )?;
+            }
         }
         tx.commit()?;
         Ok(())
+    }
+
+    pub fn profile_sleep_policy(
+        &self,
+        id: &str,
+    ) -> Result<Option<pp_profile::SleepPolicy>, StoreError> {
+        let policy: Option<String> = self.find(
+            "SELECT policy FROM profile_sleep_policies WHERE account_id = ?1 AND profile_id = ?2",
+            id,
+            |row| row.get(0),
+        )?;
+        Ok(policy
+            .map(|value| serde_json::from_str(&value))
+            .transpose()?)
+    }
+
+    pub fn set_profile_sleep_policy(
+        &mut self,
+        id: &str,
+        policy: pp_profile::SleepPolicy,
+    ) -> Result<bool, StoreError> {
+        let changed = self.db.execute(
+            "INSERT INTO profile_sleep_policies (account_id, profile_id, policy)
+             SELECT account_id, id, ?3 FROM profiles WHERE account_id = ?1 AND id = ?2
+             ON CONFLICT (account_id, profile_id) DO UPDATE SET policy = excluded.policy",
+            params![self.account_id, id, serde_json::to_string(&policy)?],
+        )?;
+        Ok(changed == 1)
     }
 
     pub fn profile_definitions(&self) -> Result<Vec<Profile>, StoreError> {

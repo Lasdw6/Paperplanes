@@ -111,6 +111,9 @@ impl Runtime {
         if sandbox.state == pp_api::SandboxState::Dead {
             return Err(RuntimeError::SandboxDead);
         }
+        if self.sleep_enabled() && self.power(id)?.power != pp_api::power::SleepState::Awake {
+            return Err(RuntimeError::Conflict("wake the sandbox before backing up"));
+        }
         let target = if account.is_some() {
             self.read_store()?.hosted_target(id)?
         } else {

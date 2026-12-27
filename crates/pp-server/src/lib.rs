@@ -973,29 +973,42 @@ async fn sleep_sandbox(
     State(state): State<AppState>,
     ApiPath(id): ApiPath<Uuid>,
 ) -> Result<Json<pp_api::power::SandboxPower>, HttpError> {
-    state.mutate(move |runtime| runtime.sleep(id, false)).await.map(Json)
+    state
+        .mutate(move |runtime| runtime.sleep(id, false))
+        .await
+        .map(Json)
 }
 
 async fn wake_sandbox(
     State(state): State<AppState>,
     ApiPath(id): ApiPath<Uuid>,
-    ApiJson(request): ApiJson<pp_api::power::WakeSandbox>,
+    request: Result<Json<pp_api::power::WakeSandbox>, JsonRejection>,
 ) -> Result<Json<pp_api::power::WakeResult>, HttpError> {
-    state.mutate(move |runtime| runtime.wake(id, false, request.allow_memory_loss)).await.map(Json)
+    let Json(request) = request.map_err(|_| HttpError::bad_request("invalid wake payload"))?;
+    state
+        .mutate(move |runtime| runtime.wake(id, false, request.allow_memory_loss))
+        .await
+        .map(Json)
 }
 
 async fn sandbox_power(
     State(state): State<AppState>,
     ApiPath(id): ApiPath<Uuid>,
 ) -> Result<Json<pp_api::power::SandboxPower>, HttpError> {
-    state.run(move |runtime| runtime.standalone_power(id)).await.map(Json)
+    state
+        .run(move |runtime| runtime.standalone_power(id))
+        .await
+        .map(Json)
 }
 
 async fn sandbox_activity(
     State(state): State<AppState>,
     ApiPath(id): ApiPath<Uuid>,
 ) -> Result<Json<pp_api::power::SandboxActivity>, HttpError> {
-    state.run(move |runtime| runtime.activity(id)).await.map(Json)
+    state
+        .run(move |runtime| runtime.activity(id))
+        .await
+        .map(Json)
 }
 
 async fn delete_sandbox(
