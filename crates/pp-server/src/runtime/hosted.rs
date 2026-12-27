@@ -766,6 +766,7 @@ impl Runtime {
                     sandbox,
                     Some(target.account_id.clone()),
                     true,
+                    true,
                     Some(deadline),
                 )?;
                 self.store()?

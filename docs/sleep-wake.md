@@ -58,6 +58,10 @@ and its lease continues to run. Wake can return a retryable capacity error. New 
 sleeping sandbox by default. Set `--wake-reserve-slots` or
 `PP_NODE_WAKE_RESERVE_SLOTS` to change that count.
 
+Each sleep is backed up once when backups are on. If the disk of a hosted
+sandbox has not changed, the check confirms its last backup again instead of
+uploading a new one.
+
 Memory files contain sandbox secrets. Put the sandbox filesystem on
 encrypted storage when required by your environment. The runtime writes the
 files with mode 0600 and deletes their names before resuming the restored

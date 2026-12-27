@@ -1,10 +1,12 @@
 //! Cross-node recovery of sandbox disks and catalog metadata.
 
+mod checks;
 mod extents;
 mod fence;
 mod incremental;
 mod s3;
 
+use checks::Checked;
 pub use fence::{clear_backup_registration, clear_local_backup_registration};
 use incremental::{Base, Bases};
 use pp_api::{
@@ -22,6 +24,7 @@ use std::{
     fs::File,
     io::{self, Read, Seek, SeekFrom, Write},
     num::{NonZeroU16, NonZeroU32, NonZeroU64},
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -210,6 +213,9 @@ pub(crate) struct Placement {
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(tag = "operation", rename_all = "snake_case")]
 pub(crate) enum Request {
+    SelfTest {
+        account: String,
+    },
     Capture {
         sandbox: Sandbox,
         guest: Guest,
@@ -218,6 +224,12 @@ pub(crate) enum Request {
         account: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         placement: Option<CapturePlacement>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        reuse_unchanged: bool,
+    },
+    StandaloneChecked {
+        sandbox_id: Uuid,
+        paused_at_ms: u64,
     },
     MarkDeleted {
         account: String,
@@ -257,14 +269,36 @@ pub(crate) struct HostedSource {
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(tag = "kind", content = "value", rename_all = "snake_case")]
 pub(crate) enum Reply {
+    SelfTest(BackupSelfTest),
     Snapshot(StateSnapshot),
     List(StateSnapshots),
+    Checked(bool),
     Deleted,
     Error(BackupError),
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub(crate) enum BackupSelfTest {
+    Passed,
+    Failed { reason: BackupSelfTestFailure },
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum BackupSelfTestFailure {
+    NotConfigured,
+    Busy,
+    StorageUnreachable,
+    AccessDenied,
+    LocalIo,
+    RestoreMismatch,
+    Timeout,
+}
+
 #[derive(Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
+#[cfg_attr(test, derive(Clone))]
 struct Manifest {
     version: u32,
     id: Uuid,
@@ -280,6 +314,7 @@ struct Manifest {
 
 #[derive(Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
+#[cfg_attr(test, derive(Clone))]
 struct Chunk {
     index: u64,
     sha256: String,
@@ -316,6 +351,7 @@ impl Manifest {
             status: BackupStatus::Complete,
             source: self.source,
             captured_at_ms: self.captured_at_ms,
+            checked_at_ms: None,
             uploaded_bytes: Some(self.uploaded_bytes),
             error: None,
         }
@@ -338,6 +374,7 @@ struct Recovery {
     operations: RecoveryCheck<BackupStatus>,
     coordination: Option<Result<BackupCoordination, BackupError>>,
     coordination_failures: u32,
+    busy: Option<(Instant, Instant)>,
 }
 
 pub struct BackupService {
@@ -349,6 +386,10 @@ pub struct BackupService {
     transfer: Arc<Semaphore>,
     bases: Mutex<Bases>,
     reads: Semaphore,
+    self_test: Semaphore,
+    checks_dir: Option<PathBuf>,
+    #[cfg(test)]
+    unchanged_disk_reads: std::sync::atomic::AtomicUsize,
     jobs: Mutex<VecDeque<StateSnapshot>>,
     recovery: Mutex<Recovery>,
     coordination_stale_seconds: NonZeroU32,
@@ -356,7 +397,11 @@ pub struct BackupService {
 }
 
 impl BackupService {
-    pub async fn load(host_rate: u64, host_restore_rate: u64) -> Option<Arc<Self>> {
+    pub async fn load(
+        state_dir: &Path,
+        host_rate: u64,
+        host_restore_rate: u64,
+    ) -> Option<Arc<Self>> {
         let (store, policy, rate, restore_rate, full_verify, stale_seconds) =
             match Config::from_env() {
                 Ok(None) => return None,
@@ -388,14 +433,16 @@ impl BackupService {
                     )
                 }
             };
-        let service = Arc::new(Self::new(
+        let mut service = Self::new(
             store,
             policy,
             rate,
             restore_rate,
             full_verify,
             stale_seconds,
-        ));
+        );
+        service.checks_dir = Some(state_dir.join("backup-checks"));
+        let service = Arc::new(service);
         if service.store.is_none() {
             service.record(
                 Err(BackupError::Unavailable),
@@ -440,6 +487,10 @@ impl BackupService {
             transfer: Arc::new(Semaphore::new(1)),
             bases: Mutex::new(Bases::default()),
             reads: Semaphore::new(4),
+            self_test: Semaphore::new(1),
+            checks_dir: None,
+            #[cfg(test)]
+            unchanged_disk_reads: std::sync::atomic::AtomicUsize::new(0),
             jobs: Mutex::new(VecDeque::new()),
             recovery: Mutex::new(Recovery::default()),
             coordination_stale_seconds,
@@ -451,6 +502,26 @@ impl BackupService {
         self.stopping.store(true, Ordering::Release);
     }
 
+    pub(crate) async fn self_test(&self, account: Option<&str>) -> BackupSelfTest {
+        use BackupSelfTestFailure::*;
+        let Ok(store) = self.store() else {
+            return BackupSelfTest::Failed {
+                reason: NotConfigured,
+            };
+        };
+        if !self.policy.hosted
+            || account.is_some_and(|account| store.check_account(Some(account)).is_err())
+        {
+            return BackupSelfTest::Failed {
+                reason: NotConfigured,
+            };
+        }
+        let Ok(_permit) = self.self_test.try_acquire() else {
+            return BackupSelfTest::Failed { reason: Busy };
+        };
+        store.test_backup().await
+    }
+
     fn bases(&self) -> std::sync::MutexGuard<'_, Bases> {
         self.bases.lock().unwrap_or_else(|error| error.into_inner())
     }
@@ -460,6 +531,7 @@ impl BackupService {
             let registrations = self.store()?.registrations().await?;
             Ok(BackupCoordination {
                 gc_blocks_transfers: registrations.gc.is_some(),
+                gc_unconfirmed_write: registrations.unconfirmed_gc,
                 oldest_registration: registrations
                     .gc
                     .or_else(|| registrations.transfers.into_iter().next()),
@@ -467,14 +539,17 @@ impl BackupService {
         }
         .await;
         let failed = match &result {
-            Ok(coordination) => coordination
-                .oldest_registration
-                .as_ref()
-                .is_some_and(|entry| {
-                    entry
-                        .age_seconds
-                        .is_none_or(|age| age >= u64::from(self.coordination_stale_seconds.get()))
-                }),
+            Ok(coordination) => {
+                coordination.gc_unconfirmed_write
+                    || coordination
+                        .oldest_registration
+                        .as_ref()
+                        .is_some_and(|entry| {
+                            entry.age_seconds.is_none_or(|age| {
+                                age >= u64::from(self.coordination_stale_seconds.get())
+                            })
+                        })
+            }
             Err(_) => true,
         };
         let mut recovery = self
@@ -536,12 +611,59 @@ impl BackupService {
             .recovery
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        let health = &mut recovery.operations;
+        if matches!(result, Err(BackupError::Busy)) {
+            let now = Instant::now();
+            let grace = Duration::from_secs(5);
+            let (since, last) = recovery.busy.get_or_insert((now, now));
+            if now.duration_since(*last) > grace {
+                *since = now;
+            }
+            *last = now;
+            if now.duration_since(*since) >= grace {
+                recovery.operations.record_failure(
+                    BackupStatus::Failed,
+                    RecoveryErrorClass::Capacity,
+                    NonZeroU32::MIN,
+                );
+            }
+            return;
+        }
+        recovery.busy = None;
         match result {
-            Ok(()) => health.record_success(BackupStatus::Complete, pp_vmm::unix_millis().ok()),
+            Ok(()) => recovery
+                .operations
+                .record_success(BackupStatus::Complete, pp_vmm::unix_millis().ok()),
             Err(error) => {
-                health.record_failure(BackupStatus::Failed, class, NonZeroU32::MIN);
+                recovery
+                    .operations
+                    .record_failure(BackupStatus::Failed, class, NonZeroU32::MIN);
                 tracing::warn!(?error, "state backup operation failed");
+            }
+        }
+    }
+
+    async fn register_upload<'a>(
+        &self,
+        store: &'a S3,
+        host_id: Option<&str>,
+    ) -> Result<s3::Guard<'a>, BackupError> {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            match store.transfer_as(host_id).await {
+                Err(BackupError::Busy) if !self.stopping.load(Ordering::Acquire) => {
+                    self.record(Err(BackupError::Busy), RecoveryErrorClass::Capacity);
+                    let millis = 150 + u64::from(Uuid::new_v4().as_bytes()[0]);
+                    if tokio::time::timeout_at(
+                        deadline,
+                        tokio::time::sleep(Duration::from_millis(millis)),
+                    )
+                    .await
+                    .is_err()
+                    {
+                        return Err(BackupError::Busy);
+                    }
+                }
+                result => return result,
             }
         }
     }
@@ -552,15 +674,19 @@ impl BackupService {
 
     pub(crate) fn call(self: &Arc<Self>, vmm: &dyn Vmm, request: Request) -> Reply {
         let result = match request {
+            Request::SelfTest { account } => Ok(Reply::SelfTest(
+                Handle::current().block_on(self.self_test(Some(&account))),
+            )),
             Request::Capture {
                 sandbox,
                 guest,
                 report_busy,
                 account,
                 placement,
+                reuse_unchanged,
             } => {
                 let result = self.check_account(account.as_deref()).and_then(|()| {
-                    self.capture(vmm, sandbox, guest, account, placement)
+                    self.capture(vmm, sandbox, guest, account, placement, reuse_unchanged)
                         .map(Reply::Snapshot)
                 });
                 if report_busy && matches!(result, Err(BackupError::Busy)) {
@@ -568,6 +694,15 @@ impl BackupService {
                 }
                 result
             }
+            Request::StandaloneChecked {
+                sandbox_id,
+                paused_at_ms,
+            } => self.check_account(None).map(|()| {
+                Reply::Checked(
+                    self.checked(sandbox_id)
+                        .is_some_and(|checked| checked.at_ms > paused_at_ms),
+                )
+            }),
             Request::MarkDeleted { account, placement } => {
                 self.mark_retired(&account, &placement, None)
             }
@@ -613,6 +748,7 @@ impl BackupService {
         guest: Guest,
         account: Option<String>,
         placement: Option<CapturePlacement>,
+        reuse_unchanged: bool,
     ) -> Result<StateSnapshot, BackupError> {
         self.store()?;
         let permit = Arc::clone(&self.transfer)
@@ -633,6 +769,7 @@ impl BackupService {
             status: BackupStatus::Pending,
             source,
             captured_at_ms,
+            checked_at_ms: None,
             uploaded_bytes: None,
             error: None,
         };
@@ -656,11 +793,12 @@ impl BackupService {
             let _permit = permit;
             let source_id = manifest.source.id;
             let base = service.bases().take(source_id);
-            let result = service.upload(
+            let result = service.complete_capture(
                 disk.file.as_file_mut(),
                 &mut manifest,
                 base.as_ref(),
                 placement.as_ref(),
+                reuse_unchanged,
             );
             drop(base);
             if let Ok(verified_at) = result
@@ -708,6 +846,180 @@ impl BackupService {
             .cloned()
     }
 
+    fn checked(&self, sandbox: Uuid) -> Option<Checked> {
+        Checked::load(self.checks_dir.as_deref()?, sandbox)
+    }
+
+    fn complete_capture(
+        &self,
+        file: &mut File,
+        manifest: &mut Manifest,
+        base: Option<&Base>,
+        placement: Option<&CapturePlacement>,
+        reuse_unchanged: bool,
+    ) -> Result<Instant, BackupError> {
+        let attempt = manifest.id;
+        let at = manifest.captured_at_ms;
+        if reuse_unchanged {
+            let checked = self.confirm_unchanged(file, manifest, base, placement);
+            if let Ok(Some((canonical, verified_at, verified_at_ms))) = checked {
+                self.save_check(attempt, &canonical, at, verified_at_ms)?;
+                *manifest = canonical;
+                self.record(Ok(()), RecoveryErrorClass::Backup);
+                tracing::info!(%attempt, snapshot = %manifest.id, checked_at_ms = at, "backup checked unchanged");
+                return Ok(verified_at);
+            }
+            if let Err(error) = checked {
+                self.record(Err(error), RecoveryErrorClass::Backup);
+                return Err(error);
+            }
+        }
+        if let Some(dir) = &self.checks_dir {
+            Checked::clear(dir, manifest.source.id)?;
+        }
+        let verified_at = self.upload(file, manifest, base, placement)?;
+        let verified_at_ms = pp_vmm::unix_millis()
+            .unwrap_or(at)
+            .saturating_sub(verified_at.elapsed().as_millis() as u64);
+        if let Err(error) = self.save_check(attempt, manifest, at, verified_at_ms) {
+            // Snapshot publication is already durable. A missing index forces a
+            // normal export next time instead of guessing that data is unchanged.
+            tracing::warn!(snapshot = %manifest.id, ?error, "could not save backup check index");
+        }
+        Ok(verified_at)
+    }
+
+    fn save_check(
+        &self,
+        attempt: Uuid,
+        manifest: &Manifest,
+        at: u64,
+        verified_at_ms: u64,
+    ) -> Result<(), BackupError> {
+        self.checks_dir.as_deref().map_or(Ok(()), |dir| {
+            Checked::save(dir, attempt, manifest, at, verified_at_ms)
+        })
+    }
+
+    fn confirm_unchanged(
+        &self,
+        file: &mut File,
+        request: &Manifest,
+        base: Option<&Base>,
+        placement: Option<&CapturePlacement>,
+    ) -> Result<Option<(Manifest, Instant, u64)>, BackupError> {
+        let Some(last) = self.checked(request.source.id) else {
+            return Ok(None);
+        };
+        let source = request.account_id.as_ref().map(|_| request.source.id);
+        let generation = placement.map_or(INITIAL_GENERATION, |p| p.generation);
+        let Ok((previous, modified_ms)) = Handle::current().block_on(
+            self.store()?
+                .manifest_for_generation(last.snapshot, source, generation),
+        ) else {
+            return Ok(None);
+        };
+        if previous.source.id != request.source.id
+            || previous.disk != request.disk
+            || previous.source.profile_id != request.source.profile_id
+            || previous.source.template_id != request.source.template_id
+            || previous.source.state != request.source.state
+            || previous.source.labels != request.source.labels
+            || previous.guest != request.guest
+        {
+            return Ok(None);
+        }
+        // Keep standalone backups readable by maintenance binaries with
+        // their original age-only retention policy.
+        if source.is_none()
+            && modified_ms.is_none_or(|modified| {
+                request.captured_at_ms.saturating_sub(modified) >= 86_400_000
+            })
+        {
+            return Ok(None);
+        }
+        let now_ms = pp_vmm::unix_millis().map_err(|_| BackupError::Unavailable)?;
+        let recently_verified = last.verified_at_ms.and_then(|at| {
+            let age = Duration::from_millis(now_ms.checked_sub(at)?);
+            (age < self.full_verify).then_some((at, age))
+        });
+        let cached = base.filter(|base| {
+            recently_verified.is_some()
+                && base.manifest == previous
+                && base.verified_at.elapsed() < self.full_verify
+        });
+        let changes =
+            cached.and_then(|base| extents::changed_chunks(&base.file, file, request.disk.bytes));
+        let _priority = DiskPriority::idle();
+        let check = CreateCheck::new(
+            &self.stopping,
+            pp_vmm::create_clock_us() + MAX_TRANSFER.as_micros() as u64,
+        );
+        let mut io = Pacer::new(self.rate, check);
+        let mut chunks = previous.chunks.iter().peekable();
+        let mut next_data_offset = 0;
+        for index in 0..request.disk.bytes.div_ceil(CHUNK) {
+            io.check()?;
+            let old = chunks.next_if(|chunk| chunk.index == index);
+            if changes
+                .as_ref()
+                .is_some_and(|changed| !changed[index as usize])
+            {
+                continue;
+            }
+            let offset = index * CHUNK;
+            let len = (request.disk.bytes - offset).min(CHUNK) as usize;
+            #[cfg(test)]
+            self.unchanged_disk_reads.fetch_add(1, Ordering::Relaxed);
+            let data = read_backup_chunk(file, &mut io, &mut next_data_offset, offset, len)?;
+            match (old, data) {
+                (None, None) => {}
+                (None, Some(data)) if data.iter().all(|&byte| byte == 0) => {}
+                (Some(old), Some(data)) if checksum(&data) == old.sha256 => {}
+                _ => return Ok(None),
+            }
+        }
+        let (verified_at, verified_at_ms) = if let Some((at, age)) = recently_verified {
+            let instant = cached
+                .map_or_else(
+                    || Instant::now().checked_sub(age),
+                    |base| Some(base.verified_at),
+                )
+                .ok_or(BackupError::Unavailable)?;
+            (instant, at)
+        } else {
+            let store = self.store()?;
+            let verified = Handle::current().block_on(async {
+                let transfer = self
+                    .register_upload(store, placement.map(|p| p.host_id.as_str()))
+                    .await?;
+                let result = async {
+                    let current = store
+                        .manifest_for_generation(previous.id, source, generation)
+                        .await;
+                    match current {
+                        Ok((current, _)) if current == previous => {
+                            transfer.verify_manifest_chunks(&previous).await
+                        }
+                        Ok(_) | Err(BackupError::Missing) => Ok(false),
+                        Err(error) => Err(error),
+                    }
+                }
+                .await;
+                let released = transfer.release().await;
+                result.and_then(|exists| released.map(|()| exists))
+            })?;
+            if !verified {
+                return Ok(None);
+            }
+            (
+                Instant::now(),
+                pp_vmm::unix_millis().map_err(|_| BackupError::Unavailable)?,
+            )
+        };
+        Ok(Some((previous, verified_at, verified_at_ms)))
+    }
+
     fn lookup(&self, id: Uuid, source: Option<Uuid>) -> Result<StateSnapshot, BackupError> {
         let local = self
             .jobs
@@ -720,9 +1032,23 @@ impl BackupService {
             return Ok(local);
         }
         let _permit = self.reads.try_acquire().map_err(|_| BackupError::Busy)?;
+        // Only automatic checks can converge on an existing snapshot. A local
+        // alias lets the release worker finish its pending check after a restart.
+        let checked = source.and_then(|source| self.checked(source));
+        let id_to_fetch = checked
+            .as_ref()
+            .filter(|check| check.attempt == id)
+            .map_or(id, |check| check.snapshot);
         let result = Handle::current()
-            .block_on(self.store()?.manifest(id, source))
-            .map(Manifest::summary);
+            .block_on(self.store()?.manifest(id_to_fetch, source))
+            .map(|manifest| {
+                let checked = checked.or_else(|| self.checked(manifest.source.id));
+                let mut summary = manifest.summary();
+                summary.checked_at_ms = checked
+                    .filter(|check| check.snapshot == summary.id)
+                    .map(|check| check.at_ms);
+                summary
+            });
         self.record_read_failure(&result);
         result
     }
@@ -754,15 +1080,16 @@ impl BackupService {
         let started = Instant::now();
         let handle = Handle::current();
         let store = self.store()?;
-        let mut guard =
-            match handle.block_on(store.transfer_as(placement.map(|p| p.host_id.as_str()))) {
-                Ok(guard) => guard,
-                Err(BackupError::Busy) => return Err(BackupError::Busy),
-                Err(error) => {
-                    self.record(Err(error), RecoveryErrorClass::Backup);
-                    return Err(error);
-                }
-            };
+        let mut guard = match handle
+            .block_on(self.register_upload(store, placement.map(|p| p.host_id.as_str())))
+        {
+            Ok(guard) => guard,
+            Err(BackupError::Busy) => return Err(BackupError::Busy),
+            Err(error) => {
+                self.record(Err(error), RecoveryErrorClass::Backup);
+                return Err(error);
+            }
+        };
         let changes = base
             .filter(|base| base.manifest.disk == manifest.disk)
             .and_then(|base| {
@@ -847,23 +1174,11 @@ impl BackupService {
             }
             let offset = index * CHUNK;
             let len = (manifest.disk.bytes - offset).min(CHUNK) as usize;
-            if offset >= next_data_offset {
-                next_data_offset = next_data(file, offset)
-                    .map_err(|_| BackupError::Capture)?
-                    .unwrap_or(manifest.disk.bytes);
-            }
-            if next_data_offset >= offset + len as u64 {
+            let Some(chunk) = read_backup_chunk(file, &mut io, &mut next_data_offset, offset, len)?
+            else {
                 continue;
-            }
-            let mut chunk = vec![0; len];
-            file.seek(SeekFrom::Start(offset))
-                .map_err(|_| BackupError::Capture)?;
-            for block in chunk.chunks_mut(IO_BLOCK) {
-                io.charge(block.len())?;
-                file.read_exact(block).map_err(|_| BackupError::Capture)?;
-            }
+            };
             scanned_bytes += len as u64;
-            release_cache(file, offset, len);
             if chunk.iter().any(|&byte| byte != 0) {
                 let sha256 = checksum(&chunk);
                 network.charge(len)?;
@@ -998,9 +1313,7 @@ impl BackupService {
                 };
                 let (offset, len, digest, data) =
                     completed.map_err(|_| BackupError::Unavailable)??;
-                if data.len() != len || checksum(&data) != digest {
-                    return Err(BackupError::Corrupt);
-                }
+                verify_chunk(&data, len, &digest)?;
                 file.seek(SeekFrom::Start(offset))
                     .map_err(|_| BackupError::Capture)?;
                 for block in data.chunks(IO_BLOCK) {
@@ -1028,6 +1341,39 @@ impl BackupService {
         );
         Ok(())
     }
+}
+
+fn read_backup_chunk(
+    file: &mut File,
+    io: &mut Pacer<'_>,
+    next_data_offset: &mut u64,
+    offset: u64,
+    len: usize,
+) -> Result<Option<Vec<u8>>, BackupError> {
+    if offset >= *next_data_offset {
+        *next_data_offset = next_data(file, offset)
+            .map_err(|_| BackupError::Capture)?
+            .unwrap_or(u64::MAX);
+    }
+    if *next_data_offset >= offset + len as u64 {
+        return Ok(None);
+    }
+    let mut data = vec![0; len];
+    file.seek(SeekFrom::Start(offset))
+        .map_err(|_| BackupError::Capture)?;
+    for block in data.chunks_mut(IO_BLOCK) {
+        io.charge(block.len())?;
+        file.read_exact(block).map_err(|_| BackupError::Capture)?;
+    }
+    release_cache(file, offset, len);
+    Ok(Some(data))
+}
+
+fn verify_chunk(data: &[u8], len: usize, digest: &str) -> Result<(), BackupError> {
+    if data.len() != len || checksum(data) != digest {
+        return Err(BackupError::Corrupt);
+    }
+    Ok(())
 }
 
 pub(crate) enum RestoreError {
@@ -1159,27 +1505,71 @@ impl Drop for DiskPriority {
     }
 }
 
-#[derive(Debug, Serialize)]
-pub struct GarbageCollection {
-    expired_manifests: usize,
-    unreferenced_chunks: usize,
-    applied: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    registrations: Option<s3::Registrations>,
-}
+pub use s3::gc::{
+    CleanupPolicy, CleanupPreview, CleanupResult, CleanupStatus, CleanupStopReason, CleanupTiming,
+};
 
-pub async fn collect_backup_garbage(
-    retention_days: NonZeroU16,
-    apply: bool,
-    host_id: Option<&str>,
-) -> Result<GarbageCollection, BackupError> {
-    let mut config = Config::from_env()?.ok_or(BackupError::Disabled)?;
-    if apply {
-        config.host_id = cleanup_host(host_id)?.to_owned();
-    }
+pub async fn preview_backup_garbage(policy: CleanupPolicy) -> Result<CleanupPreview, BackupError> {
+    let config = Config::from_env()?.ok_or(BackupError::Disabled)?;
     let store = S3::new(config).await;
     let now = store.cleanup_now().await?;
-    store.gc(now, retention_days.get(), apply).await
+    store.preview_gc(now, policy).await
+}
+
+pub async fn apply_backup_garbage(
+    preview: CleanupPreview,
+    host_id: Option<&str>,
+    timing: CleanupTiming,
+    cancelled: &AtomicBool,
+) -> Result<CleanupResult, BackupError> {
+    let mut config = Config::from_env()?.ok_or(BackupError::Disabled)?;
+    config.host_id = cleanup_host(host_id)?.to_owned();
+    let store = S3::new(config).await;
+    let now = store.cleanup_now().await?;
+    Ok(store.apply_gc_until(now, preview, timing, cancelled).await)
+}
+
+/// Record that a standalone sandbox has been deleted in this backup prefix.
+pub async fn mark_standalone_backup_deleted(
+    sandbox_id: Uuid,
+    host_id: &str,
+) -> Result<(), BackupError> {
+    let mut config = Config::from_env()?.ok_or(BackupError::Disabled)?;
+    require_standalone_prefix(&config)?;
+    config.host_id = cleanup_host(Some(host_id))?.to_owned();
+    S3::new(config)
+        .await
+        .mark_retired(
+            &Placement {
+                sandbox_id,
+                generation: INITIAL_GENERATION,
+            },
+            None,
+        )
+        .await
+}
+
+pub async fn unmark_standalone_backup_deleted(
+    sandbox_id: Uuid,
+    host_id: &str,
+) -> Result<(), BackupError> {
+    let mut config = Config::from_env()?.ok_or(BackupError::Disabled)?;
+    require_standalone_prefix(&config)?;
+    config.host_id = cleanup_host(Some(host_id))?.to_owned();
+    S3::new(config)
+        .await
+        .unmark_deleted(&Placement {
+            sandbox_id,
+            generation: INITIAL_GENERATION,
+        })
+        .await
+}
+
+fn require_standalone_prefix(config: &Config) -> Result<(), BackupError> {
+    if config.account.is_some() || config.prefix.split('/').any(|segment| segment == "hosted") {
+        return Err(BackupError::Disabled);
+    }
+    Ok(())
 }
 
 fn cleanup_host(host: Option<&str>) -> Result<&str, BackupError> {
@@ -1199,6 +1589,77 @@ mod tests {
             cleanup_host(Some("maintenance.example")),
             Ok("maintenance.example")
         );
+    }
+
+    #[test]
+    fn standalone_deletion_markers_refuse_hosted_accounts_and_prefixes() {
+        let mut config = Config {
+            bucket: "test-backup".into(),
+            account: None,
+            host_id: "maintenance".into(),
+            prefix: "paperplanes".into(),
+            region: "us-east-1".into(),
+            endpoint: None,
+            encryption: Encryption::Bucket,
+            policy: Policy::default(),
+            rate: NonZeroU32::MIN,
+            restore_rate: NonZeroU32::MIN,
+            full_verify: DEFAULT_FULL_VERIFY,
+            coordination_stale_seconds: DEFAULT_COORDINATION_STALE_SECONDS,
+        };
+        assert_eq!(require_standalone_prefix(&config), Ok(()));
+        config.account = Some("known-account".into());
+        assert_eq!(
+            require_standalone_prefix(&config),
+            Err(BackupError::Disabled)
+        );
+        config.account = None;
+        config.prefix = "paperplanes/hosted/known-account".into();
+        assert_eq!(
+            require_standalone_prefix(&config),
+            Err(BackupError::Disabled)
+        );
+    }
+
+    #[test]
+    fn a_busy_backup_does_not_change_operation_health() {
+        let service = BackupService::new(
+            None,
+            Policy::default(),
+            MIB,
+            MIB,
+            DEFAULT_FULL_VERIFY,
+            DEFAULT_COORDINATION_STALE_SECONDS,
+        );
+        service.record(Ok(()), RecoveryErrorClass::Backup);
+        service.record(Err(BackupError::Busy), RecoveryErrorClass::Capacity);
+        let (_, health) = service.status(false);
+        assert_eq!(health.check.status, BackupStatus::Complete);
+        assert!(!health.check.degraded);
+        assert_eq!(health.check.consecutive_failures, 0);
+    }
+
+    #[test]
+    fn continued_storage_contention_degrades_backup_health_until_recovery() {
+        let service = BackupService::new(
+            None,
+            Policy::default(),
+            MIB,
+            MIB,
+            DEFAULT_FULL_VERIFY,
+            DEFAULT_COORDINATION_STALE_SECONDS,
+        );
+        service.record(Ok(()), RecoveryErrorClass::Backup);
+        service.record(Err(BackupError::Busy), RecoveryErrorClass::Capacity);
+        let now = Instant::now();
+        service.recovery.lock().unwrap().busy = Some((now - Duration::from_secs(6), now));
+        service.record(Err(BackupError::Busy), RecoveryErrorClass::Capacity);
+        let (_, health) = service.status(false);
+        assert_eq!(health.check.status, BackupStatus::Failed);
+        assert!(health.check.degraded);
+        service.record(Ok(()), RecoveryErrorClass::Backup);
+        let (_, health) = service.status(false);
+        assert!(!health.check.degraded);
     }
 
     #[test]

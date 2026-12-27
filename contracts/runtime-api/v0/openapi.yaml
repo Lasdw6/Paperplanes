@@ -1323,6 +1323,9 @@ components:
       properties:
         gc_blocks_transfers:
           type: boolean
+        gc_unconfirmed_write:
+          type: boolean
+          description: The cleaner kept its registration after an unconfirmed storage write.
         oldest_registration:
           oneOf:
           - type: 'null'
@@ -1945,6 +1948,13 @@ components:
           type: integer
           format: int64
           description: Unix milliseconds at which the disk was captured.
+          minimum: 0
+        checked_at_ms:
+          type:
+          - integer
+          - 'null'
+          format: int64
+          description: Latest local check confirming these disk contents, when known.
           minimum: 0
         error:
           oneOf:
