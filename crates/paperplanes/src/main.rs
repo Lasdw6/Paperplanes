@@ -538,7 +538,11 @@ async fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
                     retention_days: retain_days
                         .or_else(|| std::env::var("PP_BACKUP_RETENTION_DAYS").ok()?.parse().ok())
                         .unwrap_or(NonZeroU16::new(7).unwrap()),
-                    tiered_retention,
+                    tiered_retention: tiered_retention
+                        || matches!(
+                            std::env::var("PP_BACKUP_TIERED_RETENTION").as_deref(),
+                            Ok("1" | "true")
+                        ),
                 })
                 .await
                 {

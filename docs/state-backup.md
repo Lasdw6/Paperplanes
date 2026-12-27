@@ -292,8 +292,11 @@ removals account for more than half of stored snapshots or bytes. Old
 unreferenced chunks are excluded from that calculation. Retirement
 records can explain scheduled removal. For a first run, setting
 <code>PP_BACKUP_RETENTION_DAYS</code> to the manager's configured retention
-days establishes that untiered policy. Other first-run policies count
-live snapshot removals toward the snapshot threshold.
+days establishes that policy. Add <code>PP_BACKUP_TIERED_RETENTION=1</code>
+to establish the tiered schedule, which also makes it the default for
+previews. Other first-run policies count live snapshot removals toward the
+snapshot threshold. After the first apply, only an approved change can
+shorten the policy or enable tiers.
 The approved policy is stored in <code>maintenance/cleanup-policy.json</code>
 under the backup prefix. A shorter policy, enabling tiers after an
 earlier apply, or a missing policy with evidence of prior cleanup

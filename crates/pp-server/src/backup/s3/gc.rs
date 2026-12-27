@@ -1596,13 +1596,25 @@ impl PolicyObservation {
     }
 }
 
+// The manager's environment states the policy the operator configured. It can
+// establish a first policy, but never replace one an earlier apply recorded.
 fn policy_is_established(policy: CleanupPolicy, previous: Option<CleanupPolicy>) -> bool {
     previous.is_some()
-        || (!policy.tiered_retention
-            && std::env::var("PP_BACKUP_RETENTION_DAYS")
-                .ok()
-                .and_then(|value| value.parse().ok())
-                == Some(policy.retention_days))
+        || configured_policy(
+            std::env::var("PP_BACKUP_RETENTION_DAYS").ok().as_deref(),
+            std::env::var("PP_BACKUP_TIERED_RETENTION").ok().as_deref(),
+        ) == Some(policy)
+}
+
+fn configured_policy(days: Option<&str>, tiered: Option<&str>) -> Option<CleanupPolicy> {
+    Some(CleanupPolicy {
+        retention_days: days?.parse().ok()?,
+        tiered_retention: match tiered {
+            Some("1" | "true") => true,
+            Some("0" | "false") | None => false,
+            Some(_) => return None,
+        },
+    })
 }
 
 impl Coordination {
@@ -2232,6 +2244,30 @@ mod tests {
                     seconds_per_day[DAYS as usize - 1],
                 );
             }
+        }
+    }
+
+    #[test]
+    fn only_an_exactly_configured_policy_is_established_for_a_first_run() {
+        let policy = |days, tiered_retention| CleanupPolicy {
+            retention_days: NonZeroU16::new(days).unwrap(),
+            tiered_retention,
+        };
+        assert_eq!(configured_policy(Some("7"), None), Some(policy(7, false)));
+        assert_eq!(
+            configured_policy(Some("7"), Some("1")),
+            Some(policy(7, true))
+        );
+        assert_eq!(
+            configured_policy(Some("7"), Some("false")),
+            Some(policy(7, false))
+        );
+        for (days, tiered) in [
+            (None, Some("1")),
+            (Some("0"), Some("1")),
+            (Some("7"), Some("yes")),
+        ] {
+            assert_eq!(configured_policy(days, tiered), None);
         }
     }
 
