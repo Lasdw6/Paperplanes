@@ -716,6 +716,17 @@ impl Runtime {
         if !captured && owed {
             match self.hosted_disk_node(NodeRequest::HostedLeaseStatus { id }, deadline)? {
                 NodeReply::LeaseStatus(LeaseStatus::Missing) => {
+                    // Older nodes can report ordinary Missing. Only the distinct
+                    // confirmation response establishes that storage is absent.
+                    if !matches!(
+                        self.hosted_disk_node(
+                            NodeRequest::ConfirmHostedDiskMissing { id },
+                            deadline
+                        )?,
+                        NodeReply::HostedDiskMissing(true)
+                    ) {
+                        return Ok(false);
+                    }
                     self.store()?.set_hosted_disk(target, HostedDisk::Lost)?;
                     tracing::warn!(sandbox = %id, host = %target.host_id, "final hosted sandbox state lost");
                     return Ok(true);

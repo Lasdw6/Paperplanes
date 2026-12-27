@@ -160,31 +160,32 @@ impl Firecracker {
     }
 
     pub(super) fn retained_status(&self, id: Uuid) -> Result<LeaseStatus, VmmError> {
+        self.retained_status_with_untracked_jails(id, false)
+    }
+
+    pub(super) fn retained_status_with_untracked_jails(
+        &self,
+        id: Uuid,
+        check_untracked: bool,
+    ) -> Result<LeaseStatus, VmmError> {
         let _disks = self.retained.lock().map_err(lock_error)?;
-        let machines = self.machines()?;
-        // Keep the reservation charged until the exit reaper has verified
-        // process exit and completed disk and network retirement.
-        if machines.contains_key(&id) {
-            return Ok(LeaseStatus::Live);
-        }
+        let tracked = {
+            let machines = self.machines()?;
+            // The exit reaper must finish disk and network retirement first.
+            if machines.contains_key(&id) {
+                return Ok(LeaseStatus::Live);
+            }
+            check_untracked.then(|| machines.values().map(|machine| machine.record.id).collect())
+        };
         if let Some(record) = self.archived_disk_locked(id)? {
             return Ok(LeaseStatus::Retired {
                 lease: record.lease,
                 expired: record.expired,
             });
         }
-        self.verify_disk_missing(id, &machines)?;
+        verify_disk_missing(id, &self.retained_dir, &self.instances(), tracked.as_ref())
+            .map_err(driver_error)?;
         Ok(LeaseStatus::Missing)
-    }
-
-    fn verify_disk_missing(
-        &self,
-        id: Uuid,
-        machines: &HashMap<Uuid, Arc<Machine>>,
-    ) -> Result<(), VmmError> {
-        let tracked = machines.values().map(|machine| machine.record.id).collect();
-        verify_disk_missing(id, &self.retained_dir, &self.instances(), &tracked)
-            .map_err(driver_error)
     }
 
     fn archived_disk(&self, id: Uuid) -> Result<Option<RetainedDisk>, VmmError> {
@@ -330,13 +331,15 @@ fn verify_disk_missing(
     id: Uuid,
     retained: &Path,
     instances: &Path,
-    tracked: &HashSet<Uuid>,
+    tracked: Option<&HashSet<Uuid>>,
 ) -> io::Result<()> {
-    let dir = retained.join(id.to_string());
+    let name = id.to_string();
+    let dir = retained.join(&name);
     for path in [
         &dir,
         &dir.with_extension("deleting"),
         &dir.with_extension("delete.json"),
+        &instances.join(name),
     ] {
         match fs::symlink_metadata(path) {
             Ok(_) => return Err(io::Error::other("retained hosted disk needs recovery")),
@@ -344,6 +347,9 @@ fn verify_disk_missing(
             Err(error) => return Err(error),
         }
     }
+    let Some(tracked) = tracked else {
+        return Ok(());
+    };
     // A recovered jail can have a different physical UUID from the sandbox.
     // An untracked jail with a missing owner cannot establish absent storage.
     for (physical, jail) in vm_entries(instances)? {
@@ -468,7 +474,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn an_untracked_jail_or_incomplete_archive_prevents_missing_status() {
+    fn an_unrelated_jail_only_prevents_strict_missing_status() {
         let dir = tempfile::tempdir().unwrap();
         let retained = dir.path().join("retained");
         let instances = dir.path().join("instances");
@@ -476,18 +482,28 @@ mod tests {
         fs::create_dir(&instances).unwrap();
         let id = Uuid::new_v4();
         let tracked = HashSet::new();
-        assert!(verify_disk_missing(id, &retained, &instances, &tracked).is_ok());
+        assert!(verify_disk_missing(id, &retained, &instances, Some(&tracked)).is_ok());
         let jail = instances.join(Uuid::new_v4().to_string());
         fs::create_dir(&jail).unwrap();
-        assert!(verify_disk_missing(id, &retained, &instances, &tracked).is_err());
+        assert!(verify_disk_missing(id, &retained, &instances, None).is_ok());
+        assert!(verify_disk_missing(id, &retained, &instances, Some(&tracked)).is_err());
         fs::remove_dir(jail).unwrap();
         let archive = retained.join(id.to_string());
-        for path in [&archive, &archive.with_extension("deleting")] {
+        for path in [
+            &archive,
+            &archive.with_extension("deleting"),
+            &instances.join(id.to_string()),
+        ] {
             fs::create_dir(path).unwrap();
-            assert!(verify_disk_missing(id, &retained, &instances, &tracked).is_err());
+            assert!(verify_disk_missing(id, &retained, &instances, None).is_err());
+            assert!(verify_disk_missing(id, &retained, &instances, Some(&tracked)).is_err());
             fs::remove_dir(path).unwrap();
         }
-        assert!(verify_disk_missing(id, &retained, &instances, &tracked).is_ok());
+        let receipt = archive.with_extension("delete.json");
+        fs::write(&receipt, b"receipt").unwrap();
+        assert!(verify_disk_missing(id, &retained, &instances, None).is_err());
+        fs::remove_file(receipt).unwrap();
+        assert!(verify_disk_missing(id, &retained, &instances, Some(&tracked)).is_ok());
     }
 
     #[test]

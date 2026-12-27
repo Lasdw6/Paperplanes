@@ -441,6 +441,9 @@ pub trait Vmm: Send + Sync {
             "hosted leases are unavailable on this node".into(),
         ))
     }
+    fn confirm_hosted_disk_missing(&self, _id: Uuid) -> Result<bool, VmmError> {
+        Ok(false)
+    }
     fn retire(&self, _id: Uuid) -> Result<(), VmmError> {
         Err(VmmError::Driver(
             "hosted disk retirement is unavailable on this node".into(),

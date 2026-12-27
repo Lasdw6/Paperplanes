@@ -1580,6 +1580,8 @@ enum StopDiskCase {
     NoCapture,
     UncertainDisk,
     TimedOut,
+    OlderNode,
+    OwnerlessJail,
 }
 
 #[cfg(target_os = "linux")]
@@ -1619,6 +1621,18 @@ async fn a_lease_status_timeout_cannot_confirm_the_final_disk_is_missing() {
 }
 
 #[cfg(target_os = "linux")]
+#[tokio::test]
+async fn an_older_node_cannot_confirm_the_final_disk_is_missing() {
+    check_stop_disk_case(StopDiskCase::OlderNode).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn an_ownerless_jail_allows_stopping_but_holds_quota_until_it_is_removed() {
+    check_stop_disk_case(StopDiskCase::OwnerlessJail).await;
+}
+
+#[cfg(target_os = "linux")]
 async fn check_stop_disk_case(case: StopDiskCase) {
     use StopDiskCase::*;
     use axum::{Json, routing::post};
@@ -1636,13 +1650,22 @@ async fn check_stop_disk_case(case: StopDiskCase) {
     let uid = std::fs::metadata(&path).unwrap().uid();
     let old_snapshot = Arc::new(Mutex::new(Value::Null));
     let retry = Arc::new(AtomicBool::new(false));
+    let first_create = Arc::new(AtomicBool::new(true));
+    let ownerless = dir.path().join("ownerless-jail");
+    if case == OwnerlessJail {
+        std::fs::create_dir(&ownerless).unwrap();
+    }
     let attempts = Arc::new(AtomicUsize::new(0));
     let node = {
         let (old_snapshot, retry, attempts) =
             (old_snapshot.clone(), retry.clone(), attempts.clone());
+        let first_create = first_create.clone();
+        let ownerless = ownerless.clone();
         Router::new().route("/node", post(move |Json(frame): Json<Value>| {
             let (old_snapshot, retry, attempts) =
                 (old_snapshot.clone(), retry.clone(), attempts.clone());
+            let first_create = first_create.clone();
+            let ownerless = ownerless.clone();
             async move {
                 let input = &frame["message"];
                 let snapshot = || json!({"result":"backup","value":{
@@ -1654,11 +1677,18 @@ async fn check_stop_disk_case(case: StopDiskCase) {
                         "backup":[{"schedule_seconds":null,"on_pause":false,"on_stop":case != FailedRunningRelease,"hosted":true}, pp_api::BackupHealth::default()]}}),
                     "hosted_create" => json!({"result":"hosted_ready","value":{"ready_at_ms":budget().deadline_ms - 30_000}}),
                     "hosted_lease_status" => match case {
-                        CompletedRunningCapture | NoCapture => json!({"result":"lease_status","value":"Missing"}),
-                        UncertainDisk => json!({"result":"error","value":"untracked jail may contain hosted disk"}),
-                        TimedOut => std::future::pending().await,
+                        OwnerlessJail if first_create.load(Ordering::SeqCst) => json!({"result":"lease_status","value":"Live"}),
+                        CompletedRunningCapture | NoCapture | OlderNode | OwnerlessJail | TimedOut | UncertainDisk => json!({"result":"lease_status","value":"Missing"}),
                         FailedRunningRelease if !retry.load(Ordering::SeqCst) => json!({"result":"lease_status","value":"Live"}),
                         _ => json!({"result":"lease_status","value":{"Retired":{"lease":null,"expired":true}}}),
+                    },
+                    "confirm_hosted_disk_missing" => match case {
+                        CompletedRunningCapture | NoCapture => json!({"result":"hosted_disk_missing","value":true}),
+                        OwnerlessJail => json!({"result":"hosted_disk_missing","value":!ownerless.try_exists().unwrap()}),
+                        UncertainDisk => json!({"result":"error","value":"untracked jail may contain hosted disk"}),
+                        TimedOut => std::future::pending().await,
+                        OlderNode => return Err(StatusCode::UNPROCESSABLE_ENTITY),
+                        _ => panic!("unexpected disk absence check in {case:?}"),
                     },
                     "release_hosted_disk" if case == CompletedRunningCapture => {
                         // Accepting the stale completed capture would release the disk without a loss receipt.
@@ -1685,7 +1715,7 @@ async fn check_stop_disk_case(case: StopDiskCase) {
                     }
                     _ => panic!("unexpected node request in {case:?}: {frame}"),
                 };
-                Json(json!({"node_protocol_version":pp_api::NODE_PROTOCOL_VERSION,"message":result}))
+                Ok(Json(json!({"node_protocol_version":pp_api::NODE_PROTOCOL_VERSION,"message":result})))
             }
         }))
     };
@@ -1697,7 +1727,11 @@ async fn check_stop_disk_case(case: StopDiskCase) {
     drop(app);
     let mut store = open_store(&db).await;
     let mut source = store.sandbox(ready.target.sandbox_id).unwrap().unwrap().0;
-    store.finish_hosted_expiry(ready.target.sandbox_id).unwrap();
+    if case == OwnerlessJail {
+        first_create.store(false, Ordering::SeqCst);
+    } else {
+        store.finish_hosted_expiry(ready.target.sandbox_id).unwrap();
+    }
     let capture = uuid::Uuid::new_v4();
     let (disk, status) = match case {
         CompletedRunningCapture => (HostedDisk::Capture(Some(capture)), "complete"),
@@ -1721,7 +1755,7 @@ async fn check_stop_disk_case(case: StopDiskCase) {
     let expected = match case {
         CompletedRunningCapture | NoCapture => HostedDisk::Lost,
         WrongSandboxCapture | FailedRunningRelease => HostedDisk::Capture(None),
-        UncertainDisk | TimedOut => HostedDisk::Retained,
+        UncertainDisk | TimedOut | OlderNode | OwnerlessJail => HostedDisk::Retained,
     };
     assert_eq!(store.hosted_disk(&ready.target).unwrap(), expected);
     assert_eq!(
@@ -1748,6 +1782,23 @@ async fn check_stop_disk_case(case: StopDiskCase) {
             store.hosted_disk(&ready.target).unwrap(),
             HostedDisk::Capture(Some(_))
         ));
+    } else if case == OwnerlessJail {
+        let record = store.hosted_record(&ready.target).unwrap().unwrap();
+        assert_eq!(record.sandbox.state, wire::SandboxState::Stopped);
+        std::fs::remove_dir(ownerless).unwrap();
+        let app = open_stop_capture_fixture(&path, uid, store, true)
+            .await
+            .unwrap();
+        drop(app);
+        let store = open_store(&db).await;
+        assert_eq!(store.hosted_disk(&ready.target).unwrap(), HostedDisk::Lost);
+        assert_eq!(
+            store
+                .hosted_capacity_usage("acme", "host-1", "local-firecracker", "agent")
+                .unwrap()
+                .disk_mib,
+            0
+        );
     } else if lost {
         let app = open_stop_capture_fixture(&path, uid, store, false)
             .await
