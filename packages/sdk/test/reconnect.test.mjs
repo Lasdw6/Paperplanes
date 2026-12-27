@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { DpopKey, OutcomeUnknownError, PaperplanesClient } from '../dist/index.js';
 import { accountKey, bytes, credential, json, jsonBody, keyPair, listen, proof, tlsFixture } from './helpers.mjs';
 
@@ -82,14 +83,16 @@ async function setup(t, {
     baseUrl: control.url + '/v1', allowInsecureLoopback: true, apiKey,
     runtimeOrigins: { [old.url]: { ca: tls.cert }, ...(pinNew ? { [target.url]: { ca: tls.cert } } : {}) },
   });
-  t.after(() => client.close());
+  let closing;
+  const closeClient = () => closing ??= client.close();
+  t.after(closeClient);
   const requested = operations.slice();
   const runtime = startWithCreate
     ? (await client.createSandbox({ profile_id: 'agent', access: { operations: requested } }, { key })).runtime
     : startWithOpen ? client.openRuntime({ id, origin: old.url, grantId: 'old-grant', key })
       : await client.exchangeAccess(id, key, requested);
   requested.splice(0);
-  return { runtime, client, key, controlCalls, oldCalls, newCalls, old, target };
+  return { runtime, client, closeClient, key, controlCalls, oldCalls, newCalls, old, target };
 }
 
 for (const [label, status, code] of [
@@ -212,7 +215,7 @@ for (const gone of [false, true]) {
   });
 }
 
-test('concurrent failures share a refresh even when an old error arrives after the move', async t => {
+test('an old error arriving after a completed move causes a fresh lookup', async t => {
   const firstArrived = Promise.withResolvers();
   const secondArrived = Promise.withResolvers();
   const releaseFirst = Promise.withResolvers();
@@ -235,7 +238,7 @@ test('concurrent failures share a refresh even when an old error arrives after t
     releaseSecond.resolve();
   }
   assert.equal((await second).toString(), 'new host');
-  assert.deepEqual([controlCalls.length, oldCalls.length, newCalls.length], [2, 2, 2]);
+  assert.deepEqual([controlCalls.length, oldCalls.length, newCalls.length], [3, 2, 2]);
 });
 
 test('overlapping failures share an in-flight lookup and one operation cannot follow a second move', async t => {
@@ -258,6 +261,7 @@ test('overlapping failures share an in-flight lookup and one operation cannot fo
   const first = assert.rejects(runtime.downloadFile('/first'), { code: 'sandbox_moved' });
   const second = assert.rejects(runtime.downloadFile('/second'), { code: 'sandbox_moved' });
   await exchangeArrived.promise;
+  await sleep(50);
   release.resolve();
   await Promise.all([first, second]);
   assert.deepEqual([controlCalls.length, oldCalls.length, newCalls.length], [2, 2, 2]);
@@ -349,7 +353,7 @@ test('an unreachable old address triggers a lookup', async t => {
 
 test('a silent old address triggers a bounded lookup for the following call', async t => {
   const timeout = AbortSignal.timeout.bind(AbortSignal);
-  t.mock.method(AbortSignal, 'timeout', ms => timeout(ms === 60_000 ? 300 : ms === 70_000 ? 2000 : ms));
+  t.mock.method(AbortSignal, 'timeout', ms => timeout(ms === 60_000 ? 300 : ms));
   const { runtime, oldCalls, controlCalls } = await setup(t, { oldReply: () => {} });
   await assert.rejects(runtime.downloadFile('/silent'), error => error.code === 'transport_error' &&
     error.options.transport === 'timeout');
@@ -359,7 +363,7 @@ test('a silent old address triggers a bounded lookup for the following call', as
 
 test('a silent renewal preserves the SDK timeout error shape', async t => {
   const timeout = AbortSignal.timeout.bind(AbortSignal);
-  t.mock.method(AbortSignal, 'timeout', ms => timeout(ms === 30_000 ? 300 : ms === 40_000 ? 2000 : ms));
+  t.mock.method(AbortSignal, 'timeout', ms => timeout(ms === 30_000 ? 300 : ms));
   const { runtime, controlCalls } = await setup(t, {
     oldReply: () => {},
     refreshReply: (res, { initial }) => json(res, 200, initial()),
@@ -459,4 +463,139 @@ test('deleting a sandbox during lookup prevents a late grant from being installe
   await read;
   assert.equal(runtime.origin, old.url);
   assert.equal(newCalls.length, 0);
+});
+
+for (const [status, code] of [[404, 'not_found'], [410, 'lease_expired']]) {
+  test(`failed lookup cools down file reads with ${code} but a command still observes a move`, async t => {
+    const { runtime, controlCalls, newCalls } = await setup(t, {
+      oldReply: (_, res) => json(res, status, { code }),
+      refreshReply: (res, { count, moved }) => count === 2
+        ? json(res, 403, { error: { code: 'scope_required' } }) : json(res, 200, moved()),
+    });
+    await assert.rejects(runtime.downloadFile('/first'), error => error.code === code &&
+      error.reconnectError?.code === 'scope_required');
+    await assert.rejects(runtime.downloadFile('/second'), { code });
+    assert.equal(controlCalls.length, 2);
+    await assert.rejects(runtime.exec({ argv: ['edit'] }), OutcomeUnknownError);
+    assert.equal(controlCalls.length, 3);
+    assert.equal(newCalls.length, 0);
+  });
+}
+
+test('renewal bypasses a file-read quiet period', async t => {
+  const { runtime, controlCalls } = await setup(t, {
+    oldReply: (_, res) => json(res, 404, { code: 'not_found' }),
+    refreshReply: (res, { count, initial, moved }) => json(res, 200, count === 2 ? initial() : moved()),
+  });
+  await assert.rejects(runtime.downloadFile('/missing'), { code: 'not_found' });
+  await runtime.renew();
+  assert.equal(runtime.getBinding().generation, 2);
+  assert.equal(controlCalls.length, 3);
+});
+
+for (const [kind, waitMs] of [['missing', 2000], ['connection', 10_000]]) {
+  test(`the ${kind} lookup wait starts at the failure and is bounded`, async t => {
+    const calls = [];
+    const entered = Promise.withResolvers();
+    const timeout = AbortSignal.timeout.bind(AbortSignal);
+    t.mock.method(AbortSignal, 'timeout', ms => {
+      calls.push(ms);
+      return timeout(ms === waitMs ? 100 : ms === 30_000 ? 800 : ms);
+    });
+    const { runtime, controlCalls } = await setup(t, {
+      oldReply: (req, res) => kind === 'missing' ? json(res, 404, { code: 'not_found' }) : req.socket.destroy(),
+      refreshReply: () => entered.resolve(),
+    });
+    const checked = assert.rejects(runtime.downloadFile('/one'), error =>
+      error.code === (kind === 'missing' ? 'not_found' : 'transport_error') &&
+      error.reconnectError?.options.transport === 'timeout');
+    await entered.promise;
+    assert(calls.includes(waitMs));
+    await checked;
+    if (kind === 'missing') {
+      await assert.rejects(runtime.downloadFile('/two'), { code: 'not_found' });
+      assert.equal(controlCalls.length, 2);
+    }
+  });
+}
+
+for (const operation of ['read', 'exec', 'renew']) {
+  test(`cancellation during ${operation} lookup preserves the runtime failure`, async t => {
+    const entered = Promise.withResolvers();
+    const caller = new AbortController();
+    const { runtime } = await setup(t, {
+      oldReply: (_, res) => json(res, 404, { code: 'not_found' }),
+      refreshReply: () => entered.resolve(),
+    });
+    const call = operation === 'read' ? runtime.downloadFile('/missing', { signal: caller.signal })
+      : operation === 'exec' ? runtime.exec({ argv: ['write'] }, { signal: caller.signal })
+        : runtime.renew({ signal: caller.signal });
+    const checked = assert.rejects(call, error => operation === 'exec'
+      ? error instanceof OutcomeUnknownError && error.options.status === 404
+      : error.code === 'not_found' && error.options.status === 404);
+    await entered.promise;
+    caller.abort();
+    await checked;
+  });
+}
+
+test('closing a client aborts a hung placement lookup', async t => {
+  const entered = Promise.withResolvers();
+  const disconnected = Promise.withResolvers();
+  const { closeClient, runtime } = await setup(t, {
+    oldReply: (_, res) => json(res, 404, { code: 'not_found' }),
+    refreshReply: res => {
+      res.on('close', disconnected.resolve);
+      entered.resolve();
+    },
+  });
+  const checked = assert.rejects(runtime.downloadFile('/missing'), { code: 'not_found' });
+  await entered.promise;
+  await Promise.race([
+    Promise.all([closeClient(), disconnected.promise]),
+    sleep(1500).then(() => { throw new Error('Close left the lookup connected'); }),
+  ]);
+  await checked;
+});
+
+test('a connection failure starts a fresh lookup after an earlier unchanged result finished', async t => {
+  const arrived = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const { runtime, controlCalls } = await setup(t, {
+    oldReply: async (req, res) => {
+      if (new URL(req.url, 'https://fixture.test').searchParams.get('path') === '/slow') {
+        arrived.resolve();
+        await release.promise;
+        return req.socket.destroy();
+      }
+      return json(res, 404, { code: 'not_found' });
+    },
+    refreshReply: (res, { count, initial, moved }) => json(res, 200, count === 2 ? initial() : moved()),
+  });
+  const slow = runtime.downloadFile('/slow');
+  await arrived.promise;
+  await assert.rejects(runtime.downloadFile('/missing'), { code: 'not_found' });
+  release.resolve();
+  assert.equal((await slow).toString(), 'new host');
+  assert.equal(controlCalls.length, 3);
+});
+
+for (const operation of ['exec', 'upload']) {
+  test(`a connection refusal before ${operation} sends no request and can follow a move`, async t => {
+    const { runtime, old, oldCalls, newCalls } = await setup(t);
+    await old.close();
+    if (operation === 'exec') {
+      assert.equal((await runtime.exec({ argv: ['edit'] })).stdout, 'new host');
+    } else {
+      await runtime.uploadFile('/file', Buffer.from('fixture'));
+    }
+    assert.equal(oldCalls.length, 0);
+    assert.equal(newCalls.length, 1);
+  });
+}
+
+test('a null renewal challenge reports a typed invalid-response error', async t => {
+  const { runtime, controlCalls } = await setup(t, { oldReply: (_, res) => json(res, 200, null) });
+  await assert.rejects(runtime.renew(), { name: 'PaperplanesError', code: 'unexpected_response' });
+  assert.equal(controlCalls.length, 1);
 });

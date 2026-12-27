@@ -54,6 +54,10 @@ class RefusedMoveError(PaperplanesError):
     """A control reply named a placement the client cannot accept."""
 
 
+class RequestNotSentError(PaperplanesError):
+    """The transport failed before it could send an HTTP request."""
+
+
 class OutcomeUnknownError(PaperplanesError):
     def __init__(self, operation: str, failure: PaperplanesError, reconnect_error: PaperplanesError | None = None):
         self.operation = operation
@@ -240,7 +244,7 @@ class Transport:
                 headers: dict[str, str], body: bytes | None = None) -> Response:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
-            raise PaperplanesError("deadline_exceeded")
+            raise RequestNotSentError("deadline_exceeded")
         host = self._origin.hostname
         if host is None:
             raise ValueError("The transport requires a host")
@@ -250,6 +254,7 @@ class Transport:
                       http.client.HTTPConnection(*address, timeout=connect_timeout))
         status = None
         response_headers = {}
+        sent = self._control
         try:
             if not self._control:
                 connection.connect()
@@ -258,6 +263,7 @@ class Transport:
                     raise TimeoutError()
                 assert connection.sock is not None
                 connection.sock.settimeout(remaining)
+            sent = True
             connection.request(method, path, body=body, headers=headers)
             with connection.getresponse() as response:
                 status = response.status
@@ -280,8 +286,9 @@ class Transport:
                 diagnostic = "tls"
             else:
                 diagnostic = "unknown" if status is not None else None
-            raise PaperplanesError("transport_error", status=status, transport=diagnostic,
-                                   retry_after_ms=retry_after_ms(response_headers)) from None
+            failure = PaperplanesError if sent else RequestNotSentError
+            raise failure("transport_error", status=status, transport=diagnostic,
+                          retry_after_ms=retry_after_ms(response_headers)) from None
         finally:
             connection.close()
 

@@ -109,6 +109,7 @@ export class PaperplanesClient {
   readonly #bindings = new Map<string, { binding: RuntimeBinding }>();
   readonly #runtimes = new Map<string, RuntimeSandbox>();
   #closed = false;
+  readonly #lookupAbort = new AbortController();
 
   constructor(options: PaperplanesClientOptions) {
     if (!options.apiKey || !/^[!-~]+$/.test(options.apiKey)) throw new TypeError('An account API key is required');
@@ -319,6 +320,7 @@ export class PaperplanesClient {
 
   async close(): Promise<void> {
     this.#closed = true;
+    this.#lookupAbort.abort();
     await Promise.all([this.#control.close(), ...[...this.#data.values()].map(transport => transport.close())]);
   }
 
@@ -557,7 +559,7 @@ export class PaperplanesClient {
     entry.binding = binding;
     const runtime = new RuntimeSandbox(binding, transport, token, async (failed, signal) => {
       if (this.#bindings.get(id) !== entry) return;
-      const data = await this.#exchange(id, key, scopes, this.#signal({ signal }));
+      const data = await this.#exchange(id, key, scopes, this.#signal({ signal: AbortSignal.any([signal, this.#lookupAbort.signal]) }));
       if (this.#bindings.get(id) !== entry) return;
       const next = this.#placement(id, data, key);
       if (!next.token || next.token.expires <= Date.now()) {

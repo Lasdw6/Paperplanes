@@ -1,7 +1,7 @@
 import { addAbortListener } from 'node:events';
 import { setTimeout as delay } from 'node:timers/promises';
 import type { Response } from 'undici';
-import { diagnostic, OutcomeUnknownError, PaperplanesError, RefusedMoveError } from './errors.js';
+import { diagnostic, OutcomeUnknownError, PaperplanesError, RefusedMoveError, RequestNotSentError } from './errors.js';
 import { DpopKey } from './dpop.js';
 import { Transport } from './transport.js';
 import type { ExecRequest, ExecResult, RequestOptions } from './types.js';
@@ -28,7 +28,8 @@ const RENEWAL_BUDGET_MS = 30_000;
 const RESPONSE_BUDGET_MS = 30_000;
 const GUEST_QUEUE_RETRIES = 3;
 const LOOKUP_WAIT_MS = 10_000;
-const NOT_FOUND_COOLDOWN_MS = 30_000;
+const MISSING_LOOKUP_WAIT_MS = 2_000;
+const LOOKUP_COOLDOWN_MS = 30_000;
 export const MAX_RUNTIME_EXEC_BUDGET_MS = MAX_GUEST_EXEC_MS + RENEWAL_BUDGET_MS + RESPONSE_BUDGET_MS;
 
 type Token = { value: string; expires: number; renewAt: number };
@@ -71,9 +72,9 @@ export interface RuntimePlacement {
   token?: Token;
 }
 
-type Placement = RuntimePlacement & { renewing?: Promise<Token>; unchangedUntil?: number };
+type Placement = RuntimePlacement & { renewing?: Promise<Token>; quietUntil?: number };
 type Refresh = (binding: RuntimeBinding, signal: AbortSignal) => Promise<RuntimePlacement | false | undefined>;
-type RefreshAttempt = { placement: Placement; promise: Promise<boolean>; settled: boolean };
+type RefreshAttempt = { placement: Placement; promise: Promise<boolean> };
 
 async function waitFor<T>(work: Promise<T>, signal?: AbortSignal): Promise<T> {
   if (!signal) return work;
@@ -95,6 +96,11 @@ async function waitFor<T>(work: Promise<T>, signal?: AbortSignal): Promise<T> {
 function canReconnect(error: PaperplanesError): boolean {
   return error.code === 'sandbox_moved' || error.options.status === 404 || error.options.status === 410
     || (error.code === 'transport_error' && error.options.transport !== 'aborted');
+}
+
+function missingReply(error: PaperplanesError): boolean {
+  return (error.options.status === 404 && error.code !== 'sandbox_moved' && error.code !== 'transport_error')
+    || (error.options.status === 410 && error.code === 'lease_expired');
 }
 
 function timeoutError(): PaperplanesError {
@@ -152,7 +158,6 @@ export class RuntimeSandbox {
 
   async renew(options?: RequestOptions): Promise<void> {
     const deadline = AbortSignal.timeout(RENEWAL_BUDGET_MS);
-    const lookupDeadline = this.#refreshPlacement ? AbortSignal.timeout(RENEWAL_BUDGET_MS + LOOKUP_WAIT_MS) : deadline;
     const signal = withCaller(deadline, options?.signal);
     const placement = this.#placement;
     const seen = this.#refresh;
@@ -163,8 +168,7 @@ export class RuntimeSandbox {
       const error = deadline.aborted && (!(cause instanceof PaperplanesError) || cause.code === 'transport_error')
         ? timeoutError() : cause;
       if (!(error instanceof PaperplanesError) ||
-          !await this.#reconnect(placement, seen, error, withCaller(lookupDeadline, options?.signal))) {
-        options?.signal?.throwIfAborted();
+          !await this.#reconnect(placement, seen, error, false, options?.signal)) {
         throw error;
       }
     }
@@ -188,9 +192,10 @@ export class RuntimeSandbox {
       method: 'POST', headers: { 'Content-Type': 'application/json' }, body, signal,
     });
     if (!challenge.ok) throw await transport.error(challenge);
-    const { nonce, expires_at } = await transport.json<{ nonce: string; expires_at: string }>(challenge);
-    const expiry = Date.parse(expires_at);
-    if (!nonce || challenge.headers.get('dpop-nonce') !== nonce || !Number.isFinite(expiry) || expiry <= Date.now()) {
+    const bodyValue = await transport.json<{ nonce?: unknown; expires_at?: unknown } | null>(challenge);
+    const nonce = bodyValue?.nonce;
+    const expiry = typeof bodyValue?.expires_at === 'string' ? Date.parse(bodyValue.expires_at) : NaN;
+    if (typeof nonce !== 'string' || !nonce || challenge.headers.get('dpop-nonce') !== nonce || !Number.isFinite(expiry) || expiry <= Date.now()) {
       throw transport.invalid('Invalid runtime session challenge');
     }
     const url = this.#url(binding, 'sessions');
@@ -216,32 +221,40 @@ export class RuntimeSandbox {
   }
 
   async #reconnect(placement: Placement, seen: RefreshAttempt | undefined, failure: PaperplanesError,
-                   signal: AbortSignal): Promise<boolean> {
-    if (!this.#refreshPlacement || !canReconnect(failure) || signal.aborted) return false;
-    if (failure.options.status === 404 && failure.code !== 'sandbox_moved' && failure.code !== 'transport_error' &&
-        (placement.unchangedUntil ?? 0) > performance.now()) return false;
-
-    // An earlier lookup can overlap the send. Let it finish before making a fresh observation.
-    if (seen && this.#refresh === seen && !seen.settled) {
-      try { await waitFor(seen.promise, signal); } catch { /* The earlier result belongs to another send. */ }
-      if (signal.aborted) return false;
-    }
-    let attempt = this.#refresh;
-    if (attempt !== seen && this.#placement !== placement) return true;
-    if (attempt === seen || attempt?.placement !== placement) {
-      const promise = this.#refreshPlacement(placement.binding, AbortSignal.timeout(RENEWAL_BUDGET_MS)).then(next => {
-        if (next === false) placement.unchangedUntil = performance.now() + NOT_FOUND_COOLDOWN_MS;
-        if (!next) return false;
-        this.#placement = next;
-        return true;
-      }).finally(() => { created.settled = true; });
-      const created = { placement, promise, settled: false };
-      this.#refresh = attempt = created;
-    }
+                   fileRead: boolean, caller?: AbortSignal): Promise<boolean> {
+    const refresh = this.#refreshPlacement;
+    if (!refresh || !canReconnect(failure) || caller?.aborted) return false;
+    const missing = missingReply(failure);
+    if (fileRead && missing && (placement.quietUntil ?? 0) > performance.now()) return false;
+    const signal = withCaller(AbortSignal.timeout(missing ? MISSING_LOOKUP_WAIT_MS : LOOKUP_WAIT_MS), caller);
     try {
+      // Share pending lookups only if they began after the failed send.
+      let attempt = this.#refresh;
+      while (attempt && (attempt === seen || attempt.placement !== placement)) {
+        try { await waitFor(attempt.promise, signal); } catch (error) {
+          if (signal.aborted) throw error;
+        }
+        attempt = this.#refresh;
+      }
+      if (signal.aborted) throw signal.reason;
+      if (fileRead && missing && (placement.quietUntil ?? 0) > performance.now()) return false;
+
+      if (!attempt) {
+        const promise = refresh(placement.binding, AbortSignal.timeout(RENEWAL_BUDGET_MS)).then(next => {
+          if (next === false) placement.quietUntil = performance.now() + LOOKUP_COOLDOWN_MS;
+          if (!next) return false;
+          this.#placement = next;
+          return true;
+        }).catch(error => {
+          if (!(error instanceof RefusedMoveError)) placement.quietUntil = performance.now() + LOOKUP_COOLDOWN_MS;
+          throw error;
+        }).finally(() => { this.#refresh = undefined; });
+        this.#refresh = attempt = { placement, promise };
+      }
       return await waitFor(attempt.promise, signal);
     } catch (error) {
       if (error instanceof RefusedMoveError) throw error;
+      if (!caller?.aborted) placement.quietUntil = performance.now() + LOOKUP_COOLDOWN_MS;
       failure.reconnectError = error instanceof PaperplanesError ? error : new PaperplanesError(
         'transport_error', 'Runtime placement lookup failed', { plane: 'control', transport: diagnostic(error) },
       );
@@ -258,7 +271,6 @@ export class RuntimeSandbox {
     const expires = performance.now() + budget;
     const deadline = AbortSignal.timeout(budget);
     const signal = withCaller(deadline, options?.signal);
-    const lookupSignal = this.#refreshPlacement ? withCaller(AbortSignal.timeout(budget + LOOKUP_WAIT_MS), options?.signal) : signal;
     const mutation = method === 'GET' ? undefined : method === 'POST' ? 'exec' : 'uploadFile';
     let nonce: string | undefined;
     let retries = 0;
@@ -307,6 +319,7 @@ export class RuntimeSandbox {
       } catch (cause) {
         if (options?.signal?.aborted) throw cause;
         if (!(cause instanceof PaperplanesError) && !deadline.aborted && !(sent && status !== undefined)) throw cause;
+        if (cause instanceof RequestNotSentError) sent = false;
         const timedOut = deadline.aborted && (!(cause instanceof PaperplanesError) || cause.code === 'transport_error');
         const error = timedOut ? timeoutError() : cause instanceof PaperplanesError ? cause : new PaperplanesError(
           'transport_error', 'Paperplanes request failed', { plane: 'data', status, transport: diagnostic(cause) },
@@ -316,19 +329,19 @@ export class RuntimeSandbox {
         const uncertain = mutation && sent && error.code === 'transport_error' && error.options.transport !== 'tls';
         let moved: boolean;
         try {
-          moved = !refreshed && await this.#reconnect(placement, seen, error, lookupSignal);
+          moved = !refreshed && await this.#reconnect(
+            placement, seen, error, method === 'GET' && sent, options?.signal,
+          );
         } catch (refusal) {
-          options?.signal?.throwIfAborted();
           if (mutation && sent && !rejectedBeforeDispatch && refusal instanceof RefusedMoveError) {
             throw new OutcomeUnknownError(mutation, error, refusal);
           }
           throw refusal;
         }
-        options?.signal?.throwIfAborted();
-        if (uncertain || (moved && mutation && sent && !rejectedBeforeDispatch)) {
+        if (uncertain || ((moved || options?.signal?.aborted) && mutation && sent && !rejectedBeforeDispatch)) {
           throw new OutcomeUnknownError(mutation, error, error.reconnectError);
         }
-        if (!moved || deadline.aborted) throw error;
+        if (!moved || signal.aborted) throw error;
         refreshed = true;
         placement = this.#placement;
         nonce = undefined;

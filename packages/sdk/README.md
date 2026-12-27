@@ -226,10 +226,12 @@ was lost, the SDK throws `OutcomeUnknownError`. Its code is
 `transport_error` for transport failures and `outcome_unknown` otherwise. Check
 the sandbox before retrying the operation. A file or sandbox that is
 still missing continues to return `not_found`.
-After a lookup confirms the same placement, another 404 can trigger a new
-lookup after 30 seconds. Connection failures and explicit move responses can
-trigger a lookup immediately. If the lookup itself fails, the original runtime
-error carries the lookup error in `reconnectError`. A rejected placement is reported
+A file read that returns 404 or `410 lease_expired` waits up to two seconds
+for a placement lookup. After a lookup fails or confirms the same placement,
+those file reads skip lookups for 30 seconds. Commands, renewals, connection
+failures and explicit move responses bypass that quiet period. Other
+reconnect attempts wait up to ten seconds from the failure. If the lookup
+itself fails, the original runtime error carries the lookup error in `reconnectError`. A rejected placement is reported
 separately. If a write may have reached the old runtime, the SDK preserves the
 unknown outcome and attaches the rejected placement error.
 

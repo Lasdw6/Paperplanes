@@ -9,7 +9,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from ipaddress import ip_address
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from threading import Event, Thread
+from threading import Event, Thread, current_thread
 from time import monotonic, time
 from unittest.mock import patch
 
@@ -269,7 +269,7 @@ class ReconnectTest(unittest.TestCase):
                 self.assertEqual((len(self.control_calls), len(self.old_calls), len(self.new_calls)), (2, 1, 0))
                 self.doCleanups()
 
-    def test_late_old_failure_reuses_a_completed_move(self):
+    def test_late_old_failure_looks_up_again_after_a_completed_move(self):
         entered = Event(), Event()
         release = Event(), Event()
 
@@ -290,7 +290,7 @@ class ReconnectTest(unittest.TestCase):
             finally:
                 release[1].set()
             self.assertEqual(second.result(timeout=5), b"new host")
-        self.assertEqual((len(self.control_calls), len(self.old_calls), len(self.new_calls)), (2, 2, 2))
+        self.assertEqual((len(self.control_calls), len(self.old_calls), len(self.new_calls)), (3, 2, 2))
 
     def test_overlapping_failures_share_lookup_and_cannot_follow_second_move(self):
         second_arrived, exchange_arrived, release = Event(), Event(), Event()
@@ -471,6 +471,7 @@ class ReconnectTest(unittest.TestCase):
         def old_reply(request, _):
             if request.path.endswith("/session-challenges"):
                 self.assertTrue(read_arrived.wait(5))
+                return 404, {"code": "not_found"}
             else:
                 read_arrived.set()
                 self.assertTrue(lookup_started.wait(5))
@@ -482,14 +483,14 @@ class ReconnectTest(unittest.TestCase):
             return 200, moved()
 
         runtime = self.setup_reconnect(old_reply, refresh_reply=refresh_reply)
-        with patch("paperplanes.client._RENEWAL_SECONDS", 0.2), patch("paperplanes.client._LOOKUP_WAIT_SECONDS", 0.3):
+        with patch("paperplanes.client._RENEWAL_SECONDS", 0.2), patch("paperplanes.client._MISSING_LOOKUP_WAIT_SECONDS", 0.2):
             with ThreadPoolExecutor(max_workers=2) as pool:
                 first = pool.submit(runtime.renew)
                 second = pool.submit(runtime.download_file, "/follower")
                 try:
                     with self.assertRaises(PaperplanesError) as raised:
                         first.result(timeout=5)
-                    self.assertEqual(raised.exception.code, "sandbox_moved")
+                    self.assertEqual(raised.exception.code, "not_found")
                     self.assertEqual(raised.exception.reconnect_error.code, "deadline_exceeded")
                 finally:
                     release.set()
@@ -549,3 +550,151 @@ class ReconnectTest(unittest.TestCase):
             self.assertEqual(raised.exception.transport, "timeout")
             self.assertEqual(connection.call_args.kwargs["timeout"], 10)
             connection.return_value.request.assert_not_called()
+
+    def test_failed_lookup_quiet_period_is_limited_to_missing_file_reads(self):
+        for status, code in [(404, "not_found"), (410, "lease_expired")]:
+            with self.subTest(status=status):
+                runtime = self.setup_reconnect(
+                    lambda *_: (status, {"code": code}),
+                    refresh_reply=lambda _, moved: (
+                        (403, {"error": {"code": "scope_required"}})
+                        if len(self.control_calls) == 2 else (200, moved())
+                    ),
+                )
+                with self.assertRaises(PaperplanesError) as raised:
+                    runtime.download_file("/first")
+                self.assertEqual(raised.exception.reconnect_error.code, "scope_required")
+                with self.assertRaises(PaperplanesError) as raised:
+                    runtime.download_file("/second")
+                self.assertEqual(raised.exception.code, code)
+                self.assertEqual(len(self.control_calls), 2)
+                with self.assertRaises(OutcomeUnknownError):
+                    runtime.exec(["edit"])
+                self.assertEqual(len(self.control_calls), 3)
+                self.assertEqual(self.new_calls, [])
+                self.doCleanups()
+
+    def test_renewal_bypasses_the_file_read_quiet_period(self):
+        runtime = self.setup_reconnect(
+            lambda *_: (404, {"code": "not_found"}),
+            refresh_reply=lambda initial, moved: (200, initial() if len(self.control_calls) == 2 else moved()),
+        )
+        with self.assertRaises(PaperplanesError):
+            runtime.download_file("/missing")
+        runtime.renew()
+        self.assertEqual(runtime.binding.generation, 2)
+        self.assertEqual(len(self.control_calls), 3)
+
+    def test_hung_lookup_has_a_short_missing_file_wait_and_a_daemon_worker(self):
+        for kind, setting in [("missing", "_MISSING_LOOKUP_WAIT_SECONDS"), ("connection", "_LOOKUP_WAIT_SECONDS")]:
+            with self.subTest(kind=kind):
+                release = Event()
+                worker_states = []
+
+                def lookup(*_):
+                    release.wait(2)
+                    return 503, {"error": {"code": "host_unreachable"}}
+
+                runtime = self.setup_reconnect(
+                    lambda *_: (404, {"code": "not_found"}) if kind == "missing" else (None, b""),
+                    refresh_reply=lookup,
+                )
+                exchange = self.client._exchange
+
+                def exchange_in_worker(*args):
+                    worker_states.append(current_thread().daemon)
+                    return exchange(*args)
+
+                try:
+                    with patch.object(self.client, "_exchange", side_effect=exchange_in_worker):
+                        with patch(f"paperplanes.client.{setting}", 0.15):
+                            with self.assertRaises(PaperplanesError) as raised:
+                                runtime.download_file("/one")
+                            self.assertEqual(raised.exception.code,
+                                             "not_found" if kind == "missing" else "transport_error")
+                            self.assertEqual(raised.exception.reconnect_error.code, "deadline_exceeded")
+                            if kind == "missing":
+                                with self.assertRaises(PaperplanesError):
+                                    runtime.download_file("/two")
+                                self.assertEqual(len(self.control_calls), 2)
+                    self.assertEqual(worker_states, [True])
+                finally:
+                    release.set()
+                self.doCleanups()
+
+    def test_failed_lookup_thread_start_is_typed_and_can_be_retried(self):
+        runtime = self.setup_reconnect(lambda *_: (404, {"code": "not_found"}))
+        with patch("paperplanes.client.Thread") as worker:
+            worker.return_value.start.side_effect = RuntimeError("cannot start thread")
+            with self.assertRaises(PaperplanesError) as raised:
+                runtime.download_file("/first")
+        self.assertEqual(raised.exception.code, "not_found")
+        self.assertEqual(raised.exception.reconnect_error.code, "transport_error")
+        self.assertEqual(runtime.download_file("/second"), b"new host")
+        self.assertEqual(len(self.control_calls), 2)
+
+    def test_shared_renewal_outlives_its_first_waiter(self):
+        entered, release = Event(), Event()
+
+        def old_reply(request, _):
+            if request.path.endswith("/session-challenges"):
+                entered.set()
+                self.assertTrue(release.wait(5))
+                return (200, {"nonce": "fixture-nonce", "expires_at":
+                              (datetime.now(timezone.utc) + timedelta(seconds=30)).isoformat()},
+                        {"DPoP-Nonce": "fixture-nonce"})
+            return 200, self.issue(self.old, 1, "old-grant")
+
+        runtime = self.setup_reconnect(old_reply)
+        placement = runtime._placement
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            short = pool.submit(runtime._renew, placement, monotonic() + 0.2)
+            try:
+                self.assertTrue(entered.wait(5))
+                long = pool.submit(runtime._renew, placement, monotonic() + 4)
+                with self.assertRaises(PaperplanesError) as raised:
+                    short.result(timeout=1)
+                self.assertEqual(raised.exception.code, "deadline_exceeded")
+            finally:
+                release.set()
+            self.assertEqual(long.result(timeout=5).grant_id, "old-grant")
+        self.assertEqual(len(self.old_calls), 2)
+
+    def test_a_late_connection_error_looks_up_after_an_unchanged_lookup_finishes(self):
+        arrived, release = Event(), Event()
+
+        def old_reply(request, _):
+            if "slow" in request.path:
+                arrived.set()
+                self.assertTrue(release.wait(5))
+                return None, b""
+            return 404, {"code": "not_found"}
+
+        runtime = self.setup_reconnect(
+            old_reply, refresh_reply=lambda initial, moved:
+                (200, initial() if len(self.control_calls) == 2 else moved()),
+        )
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            read = pool.submit(runtime.download_file, "/slow")
+            try:
+                self.assertTrue(arrived.wait(5))
+                with self.assertRaises(PaperplanesError):
+                    runtime.download_file("/missing")
+            finally:
+                release.set()
+            self.assertEqual(read.result(timeout=5), b"new host")
+        self.assertEqual(len(self.control_calls), 3)
+
+    def test_connection_refusal_before_a_mutation_can_follow_a_move(self):
+        for operation in ["exec", "upload"]:
+            with self.subTest(operation=operation):
+                runtime = self.setup_reconnect(lambda *_: (200, b"old"))
+                self.old_server.shutdown()
+                self.old_server.server_close()
+                if operation == "exec":
+                    self.assertEqual(runtime.exec(["edit"])["stdout"], "new host")
+                else:
+                    runtime.upload_file("/file", b"fixture")
+                self.assertEqual(self.old_calls, [])
+                self.assertEqual(len(self.new_calls), 1)
+                self.doCleanups()

@@ -107,6 +107,9 @@ export class OutcomeUnknownError extends PaperplanesError {
 /** @internal A control reply named a placement the client cannot accept. */
 export class RefusedMoveError extends PaperplanesError {}
 
+/** @internal The transport established that no HTTP request bytes were sent. */
+export class RequestNotSentError extends PaperplanesError {}
+
 function record(value: unknown): Record<string, unknown> {
   return typeof value === 'object' && value !== null ? value as Record<string, unknown> : {};
 }

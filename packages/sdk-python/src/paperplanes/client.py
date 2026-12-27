@@ -10,7 +10,7 @@ from urllib.parse import urlencode
 from uuid import uuid4
 
 from ._protocol import (
-    ETAG, IDENTIFIER, SANDBOX_ID, Credential, DpopKey, OutcomeUnknownError, PaperplanesError, RefusedMoveError, Response, Transport,
+    ETAG, IDENTIFIER, SANDBOX_ID, Credential, DpopKey, OutcomeUnknownError, PaperplanesError, RefusedMoveError, RequestNotSentError, Response, Transport,
     checked_origin, epoch, json_bytes, matches, server_error, unpinned_runtime_error, valid_generation, with_nonce,
 )
 
@@ -482,7 +482,7 @@ class _Placement:
     transport: Transport
     token: Credential | None
     renewing: Future[Credential] | None = None
-    unchanged_until: float = 0
+    quiet_until: float = 0
 
 
 @dataclass(eq=False)
@@ -500,7 +500,13 @@ _RUNTIME_OVERHEAD_SECONDS = 60
 _RENEWAL_SECONDS = 30
 _LOOKUP_WAIT_SECONDS = 10
 _LOOKUP_BUDGET_SECONDS = 30
-_NOT_FOUND_COOLDOWN_SECONDS = 30
+_MISSING_LOOKUP_WAIT_SECONDS = 2
+_LOOKUP_COOLDOWN_SECONDS = 30
+
+
+def _missing_reply(error: PaperplanesError) -> bool:
+    return ((error.status == 404 and error.code not in ("sandbox_moved", "transport_error"))
+            or (error.status == 410 and error.code == "lease_expired"))
 
 
 class RuntimeSandbox:
@@ -527,35 +533,40 @@ class RuntimeSandbox:
         try:
             self._renew(placement, deadline)
         except PaperplanesError as error:
-            if not self._reconnect(placement, seen, error, deadline + _LOOKUP_WAIT_SECONDS):
+            if not self._reconnect(placement, seen, error):
                 raise
 
     def _renew(self, placement: _Placement, deadline: float) -> Credential:
         with self._lock:
             renewal = placement.renewing
-            owner = renewal is None
             if renewal is None:
                 renewal = placement.renewing = Future()
-        if owner:
-            try:
-                token = self._renew_once(placement, deadline)
-                binding = placement.binding
-                if binding.generation is None and token.generation is not None:
-                    if self._learn_generation:
-                        self._learn_generation(binding, token.generation)
-                    placement.binding = replace(binding, generation=token.generation)
-            except BaseException as error:
-                renewal.set_exception(error)
-            else:
-                placement.token = token
-                renewal.set_result(token)
-            finally:
-                with self._lock:
+                try:
+                    Thread(target=self._renew_shared, args=(placement, renewal), daemon=True).start()
+                except RuntimeError:
                     placement.renewing = None
+                    raise PaperplanesError("transport_error") from None
         try:
             return renewal.result(timeout=max(0, deadline - time.monotonic()))
         except FutureTimeout:
             raise PaperplanesError("deadline_exceeded") from None
+
+    def _renew_shared(self, placement: _Placement, renewal: Future[Credential]) -> None:
+        try:
+            token = self._renew_once(placement, time.monotonic() + _RENEWAL_SECONDS)
+            binding = placement.binding
+            if binding.generation is None and token.generation is not None:
+                if self._learn_generation:
+                    self._learn_generation(binding, token.generation)
+                placement.binding = replace(binding, generation=token.generation)
+        except BaseException as error:
+            renewal.set_exception(error)
+        else:
+            placement.token = token
+            renewal.set_result(token)
+        finally:
+            with self._lock:
+                placement.renewing = None
 
     @staticmethod
     def _renew_once(placement: _Placement, deadline: float) -> Credential:
@@ -583,54 +594,64 @@ class RuntimeSandbox:
         return token
 
     def _reconnect(self, placement: _Placement, seen: _RefreshAttempt | None, failure: PaperplanesError,
-                   deadline: float) -> bool:
+                   *, file_read: bool = False) -> bool:
         refresh = self._refresh
-        if refresh is None or not _can_reconnect(failure) or time.monotonic() >= deadline:
+        if refresh is None or not _can_reconnect(failure):
             return False
-        with self._lock:
-            if (failure.status == 404 and failure.code not in ("sandbox_moved", "transport_error")
-                    and placement.unchanged_until > time.monotonic()):
-                return False
-            earlier = seen if seen is self._attempt and seen and not seen.result.done() else None
-        if earlier is not None:
-            try:
-                earlier.result.result(timeout=max(0, deadline - time.monotonic()))
-            except (FutureTimeout, PaperplanesError):
-                # This observation belongs to a different send.
-                pass
-        with self._lock:
-            if time.monotonic() >= deadline:
-                return False
-            attempt = self._attempt
-            if attempt is not seen and self._placement is not placement:
-                return True
-            if attempt is None or attempt is seen or attempt.placement is not placement:
-                attempt = self._attempt = _RefreshAttempt(placement, Future())
-                Thread(target=self._lookup, args=(refresh, attempt), daemon=True).start()
+        missing = _missing_reply(failure)
+        deadline = time.monotonic() + (_MISSING_LOOKUP_WAIT_SECONDS if missing else _LOOKUP_WAIT_SECONDS)
         try:
+            while True:
+                with self._lock:
+                    if file_read and missing and placement.quiet_until > time.monotonic():
+                        return False
+                    attempt = self._attempt
+                    if attempt is None:
+                        if time.monotonic() >= deadline:
+                            raise FutureTimeout()
+                        attempt = self._attempt = _RefreshAttempt(placement, Future())
+                        try:
+                            Thread(target=self._lookup, args=(refresh, attempt), daemon=True).start()
+                        except RuntimeError:
+                            self._attempt = None
+                            failure.reconnect_error = PaperplanesError("transport_error")
+                            attempt.result.set_exception(failure.reconnect_error)
+                            return False
+                        break
+                    if attempt is not seen and attempt.placement is placement:
+                        break
+                # A lookup that predates the send may finish, but this call needs its own observation.
+                try:
+                    attempt.result.result(timeout=max(0, deadline - time.monotonic()))
+                except PaperplanesError:
+                    pass
             return attempt.result.result(timeout=max(0, deadline - time.monotonic()))
         except RefusedMoveError:
             raise
-        except PaperplanesError as error:
-            failure.reconnect_error = error
-            return False
-        except FutureTimeout:
-            failure.reconnect_error = PaperplanesError("deadline_exceeded")
+        except (PaperplanesError, FutureTimeout) as error:
+            with self._lock:
+                placement.quiet_until = time.monotonic() + _LOOKUP_COOLDOWN_SECONDS
+            failure.reconnect_error = error if isinstance(error, PaperplanesError) else PaperplanesError("deadline_exceeded")
             return False
 
     def _lookup(self, refresh: Callable[[RuntimeBinding, float], _Placement | bool | None],
                 attempt: _RefreshAttempt) -> None:
         try:
             updated = refresh(attempt.placement.binding, time.monotonic() + _LOOKUP_BUDGET_SECONDS)
+        except BaseException as error:
+            with self._lock:
+                if not isinstance(error, RefusedMoveError):
+                    attempt.placement.quiet_until = time.monotonic() + _LOOKUP_COOLDOWN_SECONDS
+                self._attempt = None
+                attempt.result.set_exception(error)
+        else:
             with self._lock:
                 if isinstance(updated, _Placement):
                     self._placement = updated
                 elif updated is False:
-                    attempt.placement.unchanged_until = time.monotonic() + _NOT_FOUND_COOLDOWN_SECONDS
-        except BaseException as error:
-            attempt.result.set_exception(error)
-        else:
-            attempt.result.set_result(isinstance(updated, _Placement))
+                    attempt.placement.quiet_until = time.monotonic() + _LOOKUP_COOLDOWN_SECONDS
+                self._attempt = None
+                attempt.result.set_result(isinstance(updated, _Placement))
 
     def _request(self, method: str, route: str, expected: int, *, path: str | None = None,
                  body: bytes | None = None, content_type: str | None = None, guest_seconds: float = 0) -> Response:
@@ -676,10 +697,11 @@ class RuntimeSandbox:
                 retries += 1
                 time.sleep(wait)
             except PaperplanesError as error:
-                uncertain = sent and error.code == "transport_error" and error.transport != "tls"
+                sent = sent and not isinstance(error, RequestNotSentError)
+                uncertain = sent and error.code == "transport_error"
                 rejected_before_dispatch = error.status == 410 and error.code == "sandbox_moved"
                 try:
-                    moved = not refreshed and self._reconnect(placement, seen, error, deadline + _LOOKUP_WAIT_SECONDS)
+                    moved = not refreshed and self._reconnect(placement, seen, error, file_read=method == "GET" and sent)
                 except RefusedMoveError as refusal:
                     if mutation and sent and not rejected_before_dispatch:
                         raise OutcomeUnknownError(mutation, error, refusal) from None
