@@ -156,13 +156,15 @@ Downloads and compilation use the locked, unprivileged
 <code>paperplanes-build</code> account. The installer uses root to preserve
 file ownership while assembling the ext4 image and to register the services.
 
-The release workflow attests each artifact and the checksum file. You can
-verify a downloaded artifact with
-<code>gh attestation verify FILE --repo Lasdw6/Paperplanes</code>.
+Every release includes `SHA256SUMS`, which covers each artifact. Releases
+through alpha.21 also have GitHub build attestations, which you can check with
+<code>gh attestation verify FILE --repo Lasdw6/Paperplanes</code>. Starting
+with alpha.23, releases are built from the tag on Depot and have no GitHub
+attestation. Pin the digest of `SHA256SUMS` when you install them.
 
 For release validation with a GitHub draft, download all staged assets
-to a trusted local directory and verify the attestation on `SHA256SUMS` before
-calculating its digest. Pass `--release-artifacts-dir DIRECTORY` and
+to a trusted local directory and compare `SHA256SUMS` with the checksums in the
+build log before calculating its digest. Pass `--release-artifacts-dir DIRECTORY` and
 `--release-checksums-sha256 DIGEST` with `--release vVERSION` to install those
 exact files. See the [release reliability checklist](reliability/README.md).
 

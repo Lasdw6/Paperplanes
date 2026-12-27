@@ -1,0 +1,57 @@
+name: Release
+
+on:
+  push:
+    tags: [v*]
+
+permissions:
+  contents: write
+
+jobs:
+  linux-amd64:
+    runs-on: depot-ubuntu-24.04-8
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        run: |
+          command -v rustup || curl --fail --silent --show-error --location --proto '=https' https://sh.rustup.rs |
+            sh -s -- -y --profile minimal --default-toolchain none
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          "$HOME/.cargo/bin/rustup" show || rustup show
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools e2fsprogs jq skopeo umoci xz-utils zstd
+      - name: Build and checksum release files
+        env:
+          CC_x86_64_unknown_linux_musl: musl-gcc
+        run: |
+          cargo build --locked --release --target x86_64-unknown-linux-musl -p paperplanes -p pp-guest
+          mkdir dist
+          cp target/x86_64-unknown-linux-musl/release/{paperplanes,pp-guest} dist/
+          dist/pp-guest --protocol-version > dist/guest-protocol
+          curl --fail --silent --show-error --location --proto '=https' "$(jq -er .kernel.url images/manifest.json)" -o dist/vmlinux
+          printf '%s  %s\n' "$(jq -er .kernel.sha256 images/manifest.json)" dist/vmlinux | sha256sum --check
+          curl --fail --silent --show-error --location --proto '=https' "$(jq -er .nodejs.url images/manifest.json)" -o "$RUNNER_TEMP/node.tar.xz"
+          sudo bash images/build-rootfs.sh dist/pp-guest "$RUNNER_TEMP/rootfs.ext4" "$RUNNER_TEMP/node.tar.xz"
+          sudo chown "$(id -u):$(id -g)" "$RUNNER_TEMP/rootfs.ext4"
+          zstd -T0 --no-progress "$RUNNER_TEMP/rootfs.ext4" -o dist/rootfs.ext4.zst
+          fc_version="$(jq -er .firecracker.version images/manifest.json)"
+          PYTHONPATH=install python3 install/generate_upgrade_compat.py dist dist/vmlinux dist/guest-protocol \
+            --firecracker-version "$fc_version"
+          python3 install/build_host_upgrade.py dist
+          (cd dist; sha256sum paperplanes pp-guest vmlinux rootfs.ext4.zst guest-protocol upgrade-compat.json \
+            paperplanes-host-upgrade-linux-x86_64.tar.gz > SHA256SUMS)
+          cat dist/SHA256SUMS
+      - name: Stage GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          release_args=(--verify-tag --generate-notes --draft)
+          if [[ "${GITHUB_REF_NAME%%+*}" == *-* ]]; then
+            release_args+=(--prerelease --latest=false)
+          fi
+          gh release create "$GITHUB_REF_NAME" dist/* "${release_args[@]}"
