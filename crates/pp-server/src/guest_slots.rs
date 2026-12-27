@@ -159,6 +159,11 @@ impl GuestSlots {
         self
     }
 
+    // Running plus waiting operations accepted for one sandbox.
+    pub(crate) fn sandbox_capacity(&self) -> usize {
+        self.sandbox_active_limit + self.sandbox_pending_limit
+    }
+
     fn claim(
         self: &Arc<Self>,
         id: Uuid,

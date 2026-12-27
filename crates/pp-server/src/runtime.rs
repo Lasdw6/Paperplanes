@@ -47,6 +47,8 @@ pub enum RuntimeError {
     BadRequest(&'static str),
     #[error("{0}")]
     Conflict(&'static str),
+    #[error("sandbox wake capacity exhausted")]
+    WakeCapacity,
     #[error("sandbox capacity reached")]
     Capacity(CapacityDetails),
     #[error("invalid profile {id}: {source}")]
@@ -112,6 +114,7 @@ pub(crate) struct Runtime {
     reconciliation_failure_threshold: NonZeroU32,
     storage: Arc<StorageHealth>,
     hosted_enabled: AtomicBool,
+    sleep_support: Mutex<Option<(Instant, bool)>>,
     release_hosted_disks: AtomicBool,
     release_cursor: Mutex<Uuid>,
 }
@@ -257,6 +260,11 @@ impl RuntimeError {
     }
 }
 
+fn is_parked(state: pp_api::power::SleepState) -> bool {
+    use pp_api::power::SleepState::{Asleep, Failed};
+    matches!(state, Asleep | Failed)
+}
+
 impl Runtime {
     pub(crate) fn new(
         mut store: Store,
@@ -320,6 +328,7 @@ impl Runtime {
             ),
             storage,
             hosted_enabled,
+            sleep_support: Mutex::new(None),
             release_hosted_disks: AtomicBool::new(false),
             release_cursor: Mutex::new(Uuid::nil()),
         };
@@ -469,10 +478,12 @@ impl Runtime {
         };
         let NodeReply::Inventory {
             machines,
+            sleeping,
             untracked_jails,
             reattached_paused,
             warm_pools,
             backup,
+            ..
         } = node.call(NodeRequest::Inventory)?
         else {
             return Err(VmmError::Driver("invalid node inventory response".into()).into());
@@ -503,12 +514,16 @@ impl Runtime {
         let orphan_ids: HashSet<_> = machines
             .iter()
             .chain(&untracked_jails)
+            .chain(sleeping.keys())
             .copied()
             .filter(|id| !known.contains(id))
             .collect();
         let orphans: Vec<_> = orphan_ids.iter().map(|&id| (id, ())).collect();
         let orphan_error = self.reconcile_batch(&orphans, |id, ()| self.reconcile_orphan(id))?;
-        let machines: HashSet<_> = machines.into_iter().collect();
+        let machines: HashSet<_> = machines
+            .into_iter()
+            .chain(sleeping.keys().copied())
+            .collect();
         let missing = active
             .iter()
             .filter(|sandbox| !machines.contains(&sandbox.id))
@@ -677,6 +692,11 @@ impl Runtime {
                 self.resolve_hosted_lease(sandbox.id)?;
                 return self.observe_hosted_stop(sandbox.id);
             }
+            // The first inventory only identifies candidates. Confirm that
+            // this standalone sandbox is still missing before deleting it.
+            if self.live_inventory()?.contains(&sandbox.id) {
+                return Ok(());
+            }
             self.backend.delete(sandbox.id)?;
             self.mark_sandbox_dead(sandbox.id)
         };
@@ -819,14 +839,19 @@ impl Runtime {
         let started_waiting = Instant::now();
         let _sandbox_lock = lock.lock().map_err(|_| RuntimeError::Poisoned)?;
         CreatePhase::record_debug(id, "admit_sandbox_lock_wait", started_waiting.elapsed());
+        let (parked, parked_profile, _) = self.sleeping_slot_credit(&profile.id)?;
         let waiting = Instant::now();
         let committed = self
             .reservation_writer
             .write(Write::Reserve {
                 request: prepared,
                 key: key.map(str::to_owned),
-                max_per_node: profile.admission.max_per_node.get(),
-                max_sandboxes: self.max_sandboxes.get(),
+                max_per_node: profile
+                    .admission
+                    .max_per_node
+                    .get()
+                    .saturating_add(parked_profile),
+                max_sandboxes: self.max_sandboxes.get().saturating_add(parked),
             })
             .map_err(|error| match error {
                 RuntimeError::Store(StoreError::Capacity(details)) => {
@@ -965,7 +990,14 @@ impl Runtime {
 
     fn live_inventory(&self) -> Result<Vec<Uuid>, RuntimeError> {
         match self.backend.call(NodeRequest::Inventory) {
-            Ok(NodeReply::Inventory { machines, .. }) => Ok(machines),
+            Ok(NodeReply::Inventory {
+                mut machines,
+                sleeping,
+                ..
+            }) => {
+                machines.extend(sleeping.into_keys());
+                Ok(machines)
+            }
             _ => Err(RuntimeError::StorageUnavailable),
         }
     }
@@ -987,6 +1019,211 @@ impl Runtime {
         match self.store()?.mark_sandbox_dead(id) {
             Ok(()) | Err(StoreError::SandboxMissing(_)) => Ok(()),
             Err(error) => Err(error.into()),
+        }
+    }
+
+    fn power_target(&self, id: Uuid, hosted: bool) -> Result<Sandbox, RuntimeError> {
+        let sandbox = self.stored_sandbox(id)?;
+        ensure_unprotected(&sandbox)?;
+        self.ensure_current_node(&sandbox)?;
+        if self.read_store()?.sandbox_is_hosted(id)? != hosted {
+            return Err(RuntimeError::NotFound("sandbox not found"));
+        }
+        if sandbox.state == SandboxState::Dead {
+            return Err(RuntimeError::SandboxDead);
+        }
+        Ok(sandbox)
+    }
+
+    pub(crate) fn sleep(
+        &self,
+        id: Uuid,
+        hosted: bool,
+    ) -> Result<pp_api::power::SandboxPower, RuntimeError> {
+        self.require_storage()?;
+        let lock = self.sandbox_lock(id, "sleep")?;
+        let _guard = lock.try_lock().map_err(|_| VmmError::SleepBusy)?;
+        let sandbox = self.power_target(id, hosted)?;
+        if sandbox.state != SandboxState::Running {
+            return Err(RuntimeError::Conflict("sandbox must be running"));
+        }
+        let policy = self
+            .read_store()?
+            .sandbox_sleep_policy(sandbox.id)?
+            .filter(|policy| policy.enabled)
+            .ok_or(VmmError::SleepUnavailable)?;
+        drop(_guard);
+        self.call_live_vm(NodeRequest::Sleep { id, policy })?;
+        let power = self.power(id)?;
+        let backup = self.backup_policy();
+        if power.parked_at_ms.is_some()
+            && backup.retention_days.is_some()
+            && backup.hosted == hosted
+            && let Err(error) = self.capture_newly_parked(sandbox, hosted)
+        {
+            tracing::warn!(sandbox = %id, %error, "parked disk backup will retry during maintenance");
+        }
+        Ok(power)
+    }
+
+    pub(crate) fn wake(
+        &self,
+        id: Uuid,
+        hosted: bool,
+        allow_memory_loss: bool,
+    ) -> Result<pp_api::power::WakeResult, RuntimeError> {
+        self.require_storage()?;
+        let lock = self.sandbox_lock(id, "wake")?;
+        let _guard = lock.try_lock().map_err(|_| VmmError::SleepBusy)?;
+        let sandbox = self.power_target(id, hosted)?;
+        let reply = self
+            .call_live_vm(NodeRequest::Wake {
+                id,
+                allow_memory_loss: hosted || allow_memory_loss,
+                management: hosted,
+            })
+            .map_err(|error| match error {
+                RuntimeError::Driver(VmmError::HostCapacity { .. }) => RuntimeError::WakeCapacity,
+                other => other,
+            })?;
+        let NodeReply::Woke(memory_restored) = reply else {
+            return Err(VmmError::Driver("unexpected wake response".into()).into());
+        };
+        let power = self.power(id)?;
+        Ok(pp_api::power::WakeResult {
+            sandbox,
+            memory_restored,
+            boot: power.boot,
+            reason: power.wake_reason,
+        })
+    }
+
+    pub(crate) fn standalone_power(
+        &self,
+        id: Uuid,
+    ) -> Result<pp_api::power::SandboxPower, RuntimeError> {
+        self.power_target(id, false)?;
+        self.power(id)
+    }
+
+    pub(crate) fn power(&self, id: Uuid) -> Result<pp_api::power::SandboxPower, RuntimeError> {
+        match self.call_live_vm(NodeRequest::Power { id })? {
+            NodeReply::Power(mut power) => {
+                if let Some(target) = self.read_store()?.hosted_target(id)? {
+                    power.generation = target.generation;
+                }
+                Ok(power)
+            }
+            _ => Err(VmmError::Driver("unexpected power response".into()).into()),
+        }
+    }
+
+    pub(crate) fn sleep_enabled(&self) -> bool {
+        if !matches!(&self.backend, Backend::Node(_)) {
+            return false;
+        }
+        let mut cache = self
+            .sleep_support
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if let Some((checked, supported)) = *cache
+            && checked.elapsed() < Duration::from_secs(2)
+        {
+            return supported;
+        }
+        let supported = matches!(
+            self.backend.call(NodeRequest::SleepSupported),
+            Ok(NodeReply::SleepSupported(true))
+        );
+        *cache = Some((Instant::now(), supported));
+        supported
+    }
+
+    fn sleeping_slot_credit(&self, profile: &str) -> Result<(u32, u32, u32), RuntimeError> {
+        if !self.sleep_enabled() {
+            return Ok((0, 0, 0));
+        }
+        let NodeReply::Inventory {
+            sleeping,
+            wake_reserve_slots,
+            ..
+        } = self.backend.call(NodeRequest::Inventory)?
+        else {
+            return Err(VmmError::Driver("unexpected sleep inventory response".into()).into());
+        };
+        let store = self.read_store()?;
+        let mut total = 0;
+        let mut same = 0;
+        for (id, state) in sleeping {
+            if matches!(
+                state,
+                pp_api::power::SleepState::Asleep | pp_api::power::SleepState::Failed
+            ) && let Some((sandbox, false)) = store.sandbox(id)?
+                && sandbox.state == SandboxState::Running
+                && sandbox.node_id == self.backend.id()
+            {
+                total += 1;
+                same += u32::from(sandbox.profile_id == profile);
+            }
+        }
+        Ok((
+            total,
+            same,
+            total.min(wake_reserve_slots.unwrap_or_default()),
+        ))
+    }
+
+    fn parked_ids(&self) -> Result<HashSet<Uuid>, RuntimeError> {
+        let NodeReply::Inventory { sleeping, .. } = self.backend.call(NodeRequest::Inventory)?
+        else {
+            return Err(VmmError::Driver("unexpected power inventory response".into()).into());
+        };
+        Ok(sleeping
+            .into_iter()
+            .filter(|(_, state)| is_parked(*state))
+            .map(|(id, _)| id)
+            .collect())
+    }
+
+    pub(crate) fn power_capacity(&self) -> Result<pp_api::power::PowerCapacity, RuntimeError> {
+        let NodeReply::Inventory {
+            machines,
+            sleeping,
+            wake_reserve_slots,
+            ..
+        } = self.backend.call(NodeRequest::Inventory)?
+        else {
+            return Err(VmmError::Driver("unexpected power inventory response".into()).into());
+        };
+        let asleep = sleeping.values().filter(|state| is_parked(**state)).count();
+        Ok(pp_api::power::PowerCapacity {
+            active: machines.len() + sleeping.len() - asleep,
+            asleep,
+            wake_reserve: asleep.min(wake_reserve_slots.unwrap_or_default() as usize),
+        })
+    }
+
+    pub(crate) fn wake_for_request(&self, id: Uuid) -> Result<(u64, bool), RuntimeError> {
+        let NodeReply::Woke(_) = self.call_live_vm(NodeRequest::Wake {
+            id,
+            allow_memory_loss: true,
+            management: false,
+        })?
+        else {
+            return Err(VmmError::Driver("unexpected wake response".into()).into());
+        };
+        let power = self.power(id)?;
+        Ok((power.boot, power.wake_reason.is_some()))
+    }
+
+    pub(crate) fn activity(
+        &self,
+        id: Uuid,
+    ) -> Result<pp_api::power::SandboxActivity, RuntimeError> {
+        self.power_target(id, false)?;
+        match self.call_live_vm(NodeRequest::Activity { id })? {
+            NodeReply::Activity(activity) => Ok(activity),
+            _ => Err(VmmError::Driver("unexpected activity response".into()).into()),
         }
     }
 

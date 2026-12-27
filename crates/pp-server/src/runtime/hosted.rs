@@ -178,12 +178,15 @@ impl Runtime {
         else {
             return Ok(None);
         };
-        let usage = self.read_store()?.hosted_capacity_usage(
+        let mut usage = self.read_store()?.hosted_capacity_usage(
             &enrollment.account_id,
             &enrollment.host_id,
             self.backend.id(),
             &profile.id,
         )?;
+        let (parked, parked_profile, reserve) = self.sleeping_slot_credit(&profile.id)?;
+        usage.active = usage.active.saturating_sub(parked);
+        usage.profile_active = usage.profile_active.saturating_sub(parked_profile);
         let server_limit = u64::from(self.max_sandboxes.get());
         let profile_limit = u64::from(profile.admission.max_per_node.get());
         let disk_limit = u64::from(enrollment.retained_disk_limit_mib.get());
@@ -208,7 +211,7 @@ impl Runtime {
             .headroom
             .slots
             .min(report.capacity.slots)
-            .min(server_limit.saturating_sub(u64::from(usage.active)))
+            .min(server_limit.saturating_sub(u64::from(usage.active) + u64::from(reserve)))
             .min(profile_limit.saturating_sub(u64::from(usage.profile_active)))
             .min(disk_remaining / disk_per_vm);
         if !usage.admitting {
@@ -318,9 +321,12 @@ impl Runtime {
         });
         let lock = self.sandbox_lock(id, "hosted_create")?;
         let _guard = lock.lock().map_err(|_| RuntimeError::Poisoned)?;
+        let (parked, parked_profile, _) = self.sleeping_slot_credit(&request.profile_id)?;
         let limits = HostedLimits {
-            max_per_node: profile.map_or(0, |profile| profile.admission.max_per_node.get()),
-            max_sandboxes: self.max_sandboxes.get(),
+            max_per_node: profile
+                .map_or(0, |profile| profile.admission.max_per_node.get())
+                .saturating_add(parked_profile),
+            max_sandboxes: self.max_sandboxes.get().saturating_add(parked),
             disk_mib: profile.map_or(0, |profile| profile.resources.disk_mb.get()),
             max_disk_mib: enrollment.retained_disk_limit_mib.get(),
         };

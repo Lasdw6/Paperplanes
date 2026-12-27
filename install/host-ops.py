@@ -28,7 +28,10 @@ from release_statement import (
     ARCHIVE_FORMAT, EXECUTOR_BUNDLE, EXECUTOR_FILES, MAX_EXECUTOR_BUNDLE, MAX_KEYS_FILE,
     RUNTIME_ARCHIVE, RUNTIME_FILES, ReleaseError, unpack, validate_keys, verify,
 )
-from upgrade_compat import NODE_PROTOCOL_REATTACH, ReleaseCompat, firecracker_version, installed_guest_protocol
+from upgrade_compat import (
+    NODE_PROTOCOL_REATTACH, ReleaseCompat, firecracker_version, installed_guest_protocol,
+    require_no_sleep_checkpoints,
+)
 from upgrade_node import node_call
 
 STATE = Path("/var/lib/paperplanes-host-ops")
@@ -76,6 +79,10 @@ OP_ERRORS = (OSError, ValueError, TypeError, RuntimeError, KeyError, sqlite3.Err
 
 class RetainedArchiveUncertain(RuntimeError):
     """The node is offline and restarting it could change an unverified archive."""
+
+
+class RetainedMountUnavailable(RetainedArchiveUncertain):
+    """The archive inventory could not be read and can be retried."""
 
 
 def run(*args, **kwargs):
@@ -747,14 +754,17 @@ def blockers(*, include_node=True, release=None, hold_supported=False, reasons=N
         return {"active": active, "retained": retained, "untracked": None}
     inventory = node_call("inventory", CONFIG / "node.token")
     machines, untracked = inventory["machines"], inventory["untracked_jails"]
-    if not isinstance(machines, list) or not isinstance(untracked, list):
+    sleeping = inventory.get("sleeping", {})
+    if not isinstance(machines, list) or not isinstance(untracked, list) or not isinstance(sleeping, dict):
         raise ValueError("Could not identify the node's sandbox and untracked jail inventory")
     for machine in machines:
         if not isinstance(machine, str) or machine not in active_sandboxes:
             note(f"{machine}: node still tracks a sandbox")
+    for sandbox in sleeping:
+        note(f"{sandbox}: node still tracks a sleeping sandbox")
     for directory in untracked:
         note(f"{directory}: untracked node jail")
-    return {"active": max(active, len(machines)),
+    return {"active": max(active, len(machines) + len(sleeping)),
             "retained": retained, "untracked": len(untracked)}
 
 
@@ -1047,6 +1057,8 @@ def check_offline_archives(release, *, hold_supported):
     reasons = []
     try:
         counts = blockers(include_node=False, release=release, hold_supported=hold_supported, reasons=reasons)
+    except OSError as error:
+        raise RetainedMountUnavailable(f"Could not read retained archives before restart: {error}") from error
     except OP_ERRORS as error:
         raise RetainedArchiveUncertain(f"Could not verify retained archives before restart: {error}") from error
     if any(counts.values()):
@@ -1076,8 +1088,8 @@ def restore(work, releases, baseline):
             owner = retained_hold_owner()
             if owner is not None and owner != work.name:
                 raise RetainedArchiveUncertain(f"{retained_hold_path()}: held by host operation {owner}")
-            check_offline_archives(ReleaseCompat.load(work / "upgrade-compat.json"),
-                                   hold_supported=owner == work.name)
+            if owner == work.name:
+                check_offline_archives(ReleaseCompat.load(work / "upgrade-compat.json"), hold_supported=True)
         start_runtime()
     if "pilot" in restore_files:
         run("systemctl", "restart", PILOT)
@@ -1150,7 +1162,8 @@ def execute(request, *, accepted_deadline=None):
     status = STATE / "status" / f"{operation}.json"
     previous = json.loads(status.read_text()) if status.exists() else "queued"
     work = STATE / "work" / operation
-    if previous in TERMINAL:
+    retry_retained_rollback = work / "retry-retained-rollback"
+    if previous in TERMINAL and not (previous == "recovery_required" and retry_retained_rollback.exists()):
         if (previous != "recovery_required" and work.exists()
                 and not (previous == "succeeded" and (work / "executor").is_dir())):
             shutil.rmtree(work)
@@ -1362,8 +1375,16 @@ def execute(request, *, accepted_deadline=None):
 
     def recover(reason):
         try:
+            if retry_retained_rollback.exists():
+                if retained_hold_owner() != operation:
+                    raise RetainedArchiveUncertain("The retained hold for the pending rollback is missing or changed")
+                # Leave the restored files alone while the mount is still unreadable.
+                check_offline_archives(ReleaseCompat.load(work / "upgrade-compat.json"), hold_supported=True)
             baseline = json.loads(prepared.read_text())
             restore(work, releases, baseline)
+        except RetainedMountUnavailable as error:
+            recovery_required(error, retry_rollback=True)
+            return
         except OP_ERRORS as error:
             recovery_required(error)
             return
@@ -1378,8 +1399,16 @@ def execute(request, *, accepted_deadline=None):
             progress("rolling_back")
         recover(reason)
 
-    def recovery_required(error):
-        print(f"Host operation {operation} needs operator recovery: {error}", file=sys.stderr)
+    def recovery_required(error, *, retry_rollback=False):
+        if retry_rollback:
+            save(retry_retained_rollback, True)
+            print(f"Host operation {operation} will retry rollback when the retained mount is readable: {error}",
+                  file=sys.stderr)
+        else:
+            if retry_retained_rollback.exists():
+                retry_retained_rollback.unlink()
+                sync_directory(work)
+            print(f"Host operation {operation} needs operator recovery: {error}", file=sys.stderr)
         if "runtime" in releases and (work / "db-ready").exists():
             try:
                 prevent_runtime_start()
@@ -1387,7 +1416,7 @@ def execute(request, *, accepted_deadline=None):
             except OP_ERRORS as fence_error:
                 print(f"Host operation {operation} could not stop the runtime: {fence_error}", file=sys.stderr)
         save(status.with_suffix(".result.json"),
-             {"phase": "recovery_required", "reason": str(error)}, 0o644)
+             {"phase": "recovery_required", "reason": "recovery_required" if retry_rollback else str(error)}, 0o644)
         progress("recovery_required")
 
     try:
@@ -1465,6 +1494,11 @@ def execute(request, *, accepted_deadline=None):
                 print(f"Host operation {operation} is waiting: {reason}", file=sys.stderr)
             if any(counts.values()):
                 return
+            try:
+                require_no_sleep_checkpoints(sandbox_path())
+            except ValueError:
+                finish("failed", "sleep_checkpoints_present")
+                return
         backup(work, releases)
         if expired():
             cancel()
@@ -1482,7 +1516,8 @@ def execute(request, *, accepted_deadline=None):
         elif expired():
             cancel()
     except RetainedArchiveUncertain as error:
-        if not (work / "db-ready").exists() and (STATE / "runtime-offline").exists():
+        if ((STATE / "runtime-offline").exists()
+                and (isinstance(error, RetainedMountUnavailable) or not (work / "db-ready").exists())):
             begin_rollback(str(error))
         else:
             recovery_required(error)

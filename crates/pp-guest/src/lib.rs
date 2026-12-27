@@ -12,6 +12,9 @@ pub const CONCURRENT_GUEST_PROTOCOL: u32 = 5;
 pub const ATOMIC_UPLOAD_PROTOCOL: u32 = 6;
 pub const INTERNET_DNS_PROTOCOL: u32 = 7;
 pub const GUEST_PROTOCOL: u32 = INTERNET_DNS_PROTOCOL;
+/// Version of the sleep messages, advertised in [`HealthReply`]. Sleep is not
+/// part of `GUEST_PROTOCOL`, so hosts can upgrade while older guests exist.
+pub const SLEEP_VERSION: u32 = 1;
 pub const INTERNET_RESOLV_CONF: &str = "nameserver 1.1.1.1\nnameserver 1.0.0.1\n";
 pub const MAX_FILE_BYTES: usize = 1024 * 1024;
 pub const MAX_EXEC_OUTPUT: usize = 128 * 1024;
@@ -20,10 +23,17 @@ pub const MAX_EXEC_TIMEOUT_MS: u32 = 300_000;
 pub const MAX_CONCURRENT_GUEST_OPERATIONS: usize = 16;
 pub const MAX_FRAME: usize = 2 * 1024 * 1024;
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum Request {
     Health,
+    SleepActivity {
+        sync_disks: bool,
+    },
+    Wake {
+        unix_ns: u64,
+        seed: [u8; 32],
+    },
     Exec {
         argv: Vec<String>,
         timeout_ms: Option<u32>,
@@ -89,14 +99,48 @@ impl Request {
     }
 }
 
+/// The health reply of a running guest. Older hosts read it as [`Reply::Ok`]
+/// and ignore `sleep`. Older guests omit `sleep`.
+#[derive(Debug, Deserialize, Serialize)]
+pub struct HealthReply {
+    status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sleep: Option<u32>,
+}
+
+impl HealthReply {
+    pub fn ready() -> Self {
+        Self {
+            status: "ok".into(),
+            sleep: Some(SLEEP_VERSION),
+        }
+    }
+
+    /// Guests drop unknown requests without a reply. Do not send
+    /// `SleepActivity` or `Wake` unless this is true for that VM.
+    pub fn supports_sleep(&self) -> bool {
+        self.status == "ok" && self.sleep == Some(SLEEP_VERSION)
+    }
+}
+
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(tag = "status", content = "value", rename_all = "snake_case")]
 pub enum Reply {
+    WakeReady,
     Ok,
+    SleepActivity {
+        background_processes: Option<usize>,
+        network_may_be_active: Option<bool>,
+        vmgenid: bool,
+        cpu_busy_percent: Option<u8>,
+    },
     ClonePrepared,
     ClonePreparedWithRecovery,
     CloneInitialized,
-    CloneInitConfirmed { machine_id: String, nonce: String },
+    CloneInitConfirmed {
+        machine_id: String,
+        nonce: String,
+    },
     CloneInitFailed(CloneInitStage),
     Exec(ExecReply),
     File(FileData),
@@ -168,7 +212,7 @@ fn deserialize_vm_counters<'de, D: serde::Deserializer<'de>>(
     }
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(transparent)]
 pub struct FileData(String);
 
@@ -227,6 +271,28 @@ pub fn exec_timeout(timeout_ms: Option<u32>) -> u32 {
 mod tests {
     use super::*;
     use serde_json::{from_value, json, to_value};
+
+    #[test]
+    fn health_advertises_sleep_without_breaking_older_peers() {
+        assert_eq!(GUEST_PROTOCOL, 7);
+        let ready = to_value(HealthReply::ready()).unwrap();
+        assert_eq!(ready, json!({"status": "ok", "sleep": 1}));
+        assert!(matches!(from_value(ready.clone()).unwrap(), Reply::Ok));
+        assert!(from_value::<HealthReply>(ready).unwrap().supports_sleep());
+        for unsupported in [
+            to_value(Reply::Ok).unwrap(),
+            json!({"status": "ok", "sleep": null}),
+            json!({"status": "ok", "sleep": 2}),
+            json!({"status": "failed", "sleep": 1}),
+        ] {
+            assert!(
+                !from_value::<HealthReply>(unsupported)
+                    .unwrap()
+                    .supports_sleep()
+            );
+        }
+        assert!(from_value::<HealthReply>(json!({"status": "ok", "sleep": "yes"})).is_err());
+    }
 
     #[test]
     fn clone_initialization_requires_a_clock_and_explicit_acknowledgement() {

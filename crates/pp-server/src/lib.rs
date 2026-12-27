@@ -520,12 +520,15 @@ fn runtime_state_with_gate(
                 let Some(runtime) = backup_runtime.upgrade() else {
                     break;
                 };
+                // Without a schedule, only sleeping disks need retries.
+                let policy = runtime.backup_policy();
                 if !upgrade_paused(backup_gate.as_deref().map(PathBuf::as_path))
-                    && runtime.backup_policy().schedule_seconds.is_some()
+                    && (policy.schedule_seconds.is_some() || policy.retention_days.is_some())
                 {
                     let _ = tokio::task::spawn_blocking(move || {
                         runtime
                             .tick_backup()
+                            .inspect_err(|error| tracing::warn!(%error, "backup check failed"))
                             .map_err(|error| runtime.observe_store_error(error))
                     })
                     .await;
@@ -648,6 +651,10 @@ fn v0_router(state: AppState, token: RuntimeToken) -> Router {
         )
         .route("/v0/sandboxes/{sandbox_id}/pause", post(pause_sandbox))
         .route("/v0/sandboxes/{sandbox_id}/resume", post(resume_sandbox))
+        .route("/v0/sandboxes/{sandbox_id}/sleep", post(sleep_sandbox))
+        .route("/v0/sandboxes/{sandbox_id}/wake", post(wake_sandbox))
+        .route("/v0/sandboxes/{sandbox_id}/power", get(sandbox_power))
+        .route("/v0/sandboxes/{sandbox_id}/activity", get(sandbox_activity))
         .route("/v0/sandboxes/{sandbox_id}/exec", post(exec))
         .route(
             "/v0/sandboxes/{sandbox_id}/files",
@@ -967,6 +974,48 @@ async fn resume_sandbox(
         .map(Json)
 }
 
+async fn sleep_sandbox(
+    State(state): State<AppState>,
+    ApiPath(id): ApiPath<Uuid>,
+) -> Result<Json<pp_api::power::SandboxPower>, HttpError> {
+    state
+        .mutate(move |runtime| runtime.sleep(id, false))
+        .await
+        .map(Json)
+}
+
+async fn wake_sandbox(
+    State(state): State<AppState>,
+    ApiPath(id): ApiPath<Uuid>,
+    request: Result<Json<pp_api::power::WakeSandbox>, JsonRejection>,
+) -> Result<Json<pp_api::power::WakeResult>, HttpError> {
+    let Json(request) = request.map_err(|_| HttpError::bad_request("invalid wake payload"))?;
+    state
+        .mutate(move |runtime| runtime.wake(id, false, request.allow_memory_loss))
+        .await
+        .map(Json)
+}
+
+async fn sandbox_power(
+    State(state): State<AppState>,
+    ApiPath(id): ApiPath<Uuid>,
+) -> Result<Json<pp_api::power::SandboxPower>, HttpError> {
+    state
+        .run(move |runtime| runtime.standalone_power(id))
+        .await
+        .map(Json)
+}
+
+async fn sandbox_activity(
+    State(state): State<AppState>,
+    ApiPath(id): ApiPath<Uuid>,
+) -> Result<Json<pp_api::power::SandboxActivity>, HttpError> {
+    state
+        .run(move |runtime| runtime.activity(id))
+        .await
+        .map(Json)
+}
+
 async fn delete_sandbox(
     State(state): State<AppState>,
     ApiPath(id): ApiPath<Uuid>,
@@ -1129,14 +1178,5 @@ async fn get_node(
 }
 
 fn machine_boot_id() -> Option<uuid::Uuid> {
-    #[cfg(target_os = "linux")]
-    {
-        std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
-            .ok()
-            .and_then(|id| id.trim().parse().ok())
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        None
-    }
+    pp_vmm::machine_boot_id().ok()
 }

@@ -87,9 +87,9 @@ hosted disks and create outcomes.
 ### Runtime capabilities
 
 Call `GET /hosted/v1/features` on the private management listener with the
-lifecycle credential. It returns `{"capabilities":[]}` when the runtime has no
-optional hosted capabilities available. A 404 from an earlier runtime also
-indicates no optional capabilities.
+lifecycle credential. It lists `backup_self_test`, plus `sandbox_sleep_wake`
+when the node supports sleep. A 404 from an earlier runtime indicates no
+optional capabilities.
 
 ### Finished sandbox disks
 
@@ -218,6 +218,12 @@ executor persists `staging`. Keep terminal status files across upgrades and
 recovery because Pilot uses them as receipts for spent operation IDs.
 
 ### Clear a recovery-required operation
+
+If the retained disk mount cannot be read during rollback, Pilot reports
+recovery required while the runtime stays fenced. Restore access to the mount
+and let the host operations timer retry the rollback. The executor verifies
+the retained archives before restarting the old runtime. Use the steps below
+if recovery still needs operator intervention.
 
 1. Stop `paperplanes-host-ops.timer` and `paperplanes-host-ops.service`. Read
    the operation ID from the request inside

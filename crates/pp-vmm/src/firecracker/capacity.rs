@@ -179,8 +179,27 @@ impl Memory {
         profile: &Commitment,
         config: &MachineConfig,
     ) -> Result<(), VmmError> {
+        self.check_with_swap(
+            cpus,
+            reserve,
+            policy,
+            (current, profile),
+            config,
+            self.swap_mib(policy, config),
+        )
+    }
+
+    pub(super) fn check_with_swap(
+        &self,
+        cpus: u64,
+        reserve: u64,
+        policy: Oversubscription,
+        (current, profile): (&Commitment, &Commitment),
+        config: &MachineConfig,
+        swap_mib: u64,
+    ) -> Result<(), VmmError> {
         let mut requested = Commitment::default();
-        requested.add(config, self.swap_mib(policy, config));
+        requested.add(config, swap_mib);
         let effective = policy.effective(config);
         policy.check_cpu(cpus, config, current.vcpus, profile.vcpus)?;
         check_commitment(

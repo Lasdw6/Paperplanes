@@ -293,6 +293,17 @@ impl BackupDisk {
 
 #[derive(Debug, Error)]
 pub enum VmmError {
+    #[error("sleep and wake are disabled on this node or unsupported by this guest")]
+    SleepUnavailable,
+    #[error("sandbox has active guest work")]
+    SleepBusy,
+    #[error("snapshot is unavailable or incompatible; explicit memory loss is required")]
+    WakeMemoryLossRequired,
+    #[error("sandbox could not start from disk after three attempts")]
+    ColdWakeExhausted,
+    #[error("the sandbox needs placement confirmation after a host reboot")]
+    BootConfirmationRequired,
+
     #[error(transparent)]
     InvalidVcpu(#[from] pp_profile::InvalidVcpu),
     #[error("VM {0} not found")]
@@ -339,6 +350,19 @@ pub enum LeaseStatus {
     Missing,
 }
 
+/// Resolve the current host boot from the kernel's boot ID.
+pub fn machine_boot_id() -> std::io::Result<Uuid> {
+    #[cfg(target_os = "linux")]
+    {
+        std::fs::read_to_string("/proc/sys/kernel/random/boot_id")?
+            .trim()
+            .parse()
+            .map_err(std::io::Error::other)
+    }
+    #[cfg(not(target_os = "linux"))]
+    Err(std::io::ErrorKind::Unsupported.into())
+}
+
 pub fn unix_millis() -> Result<u64, VmmError> {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -368,6 +392,11 @@ pub fn recovery_failure_threshold(variable: &str) -> NonZeroU32 {
 pub type GuestFuture<'a> = std::pin::Pin<
     Box<dyn std::future::Future<Output = Result<pp_guest::Reply, VmmError>> + Send + 'a>,
 >;
+
+pub struct PowerInventory {
+    pub awake: Vec<Uuid>,
+    pub sleeping: BTreeMap<Uuid, pp_api::power::SleepState>,
+}
 
 pub trait Vmm: Send + Sync {
     fn capabilities(&self) -> Capabilities;
@@ -401,6 +430,34 @@ pub trait Vmm: Send + Sync {
     }
     fn pause(&self, id: Uuid) -> Result<(), VmmError>;
     fn resume(&self, id: Uuid) -> Result<(), VmmError>;
+    fn sleep(&self, _id: Uuid, _policy: pp_profile::SleepPolicy) -> Result<(), VmmError> {
+        Err(VmmError::SleepUnavailable)
+    }
+    fn wake(&self, _id: Uuid, _allow_memory_loss: bool) -> Result<bool, VmmError> {
+        Err(VmmError::SleepUnavailable)
+    }
+    fn wake_managed(&self, id: Uuid, allow_memory_loss: bool) -> Result<bool, VmmError> {
+        self.wake(id, allow_memory_loss)
+    }
+    fn sandbox_activity(&self, _id: Uuid) -> Result<pp_api::power::SandboxActivity, VmmError> {
+        Err(VmmError::SleepUnavailable)
+    }
+    fn sleep_available(&self) -> bool {
+        false
+    }
+    fn sandbox_power(&self, _id: Uuid) -> Result<pp_api::power::SandboxPower, VmmError> {
+        Err(VmmError::SleepUnavailable)
+    }
+    fn wake_reserve_slots(&self) -> Option<u32> {
+        None
+    }
+
+    fn power_inventory(&self) -> Result<PowerInventory, VmmError> {
+        Ok(PowerInventory {
+            awake: self.inventory()?,
+            sleeping: BTreeMap::new(),
+        })
+    }
     /// Takes a snapshot while the VM is paused.
     fn snapshot(&self, id: Uuid) -> Result<Snapshot, VmmError>;
     /// Restores a snapshot as a paused VM.

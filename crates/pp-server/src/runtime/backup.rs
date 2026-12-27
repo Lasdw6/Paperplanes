@@ -20,6 +20,14 @@ pub(crate) struct SnapshotSource {
     pub snapshot_id: Uuid,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Trigger {
+    Request,
+    Schedule,
+    // Without a schedule, only sleeping disks are backed up.
+    Parked,
+}
+
 #[derive(Default)]
 pub(super) struct Schedule {
     policy: Policy,
@@ -44,12 +52,24 @@ impl Runtime {
 
     pub(crate) fn tick_backup(&self) -> Result<(), RuntimeError> {
         let policy = self.backup_policy();
-        let Some(interval) = policy.schedule_seconds else {
-            return Ok(());
+        let interval = match policy.schedule_seconds {
+            Some(interval) => interval.get(),
+            None if policy.retention_days.is_some() && self.sleep_enabled() => 30,
+            None => return Ok(()),
         };
+        let scheduled = policy.schedule_seconds.is_some();
         self.storage.require_available()?;
         let now = Instant::now();
-        let candidates = self.read_store()?.backup_candidates(policy.hosted)?;
+        let trigger = if scheduled {
+            Trigger::Schedule
+        } else {
+            Trigger::Parked
+        };
+        let mut candidates = self.read_store()?.backup_candidates(policy.hosted)?;
+        if !scheduled {
+            let parked = self.parked_ids()?;
+            candidates.retain(|id, _| parked.contains(id));
+        }
         let selected = {
             let mut schedule = self.backup.lock().map_err(|_| RuntimeError::Poisoned)?;
             schedule
@@ -73,11 +93,16 @@ impl Runtime {
                 self.store()?.finish_paused_backup(id, paused_at_ms)?;
                 return Ok(());
             }
-            let result = self.capture_with_policy(id, candidate.account, true);
+            let result = self.capture_with_policy(id, candidate.account, trigger);
+            if let Err(error) = &result
+                && !matches!(error, RuntimeError::Backup(BackupError::Busy))
+            {
+                tracing::warn!(sandbox = %id, %error, "scheduled backup deferred");
+            }
             let delay = if matches!(result, Err(RuntimeError::Backup(BackupError::Busy))) {
                 Duration::from_millis(300 + u64::from(Uuid::new_v4().as_bytes()[0]) * 6)
             } else {
-                Duration::from_secs(u64::from(interval.get()))
+                Duration::from_secs(u64::from(interval))
             };
             self.backup
                 .lock()
@@ -112,14 +137,14 @@ impl Runtime {
         id: Uuid,
         account: Option<String>,
     ) -> Result<StateSnapshot, RuntimeError> {
-        self.capture_with_policy(id, account, false)
+        self.capture_with_policy(id, account, Trigger::Request)
     }
 
     fn capture_with_policy(
         &self,
         id: Uuid,
         account: Option<String>,
-        reuse_unchanged: bool,
+        trigger: Trigger,
     ) -> Result<StateSnapshot, RuntimeError> {
         self.storage.require_available()?;
         let lock = self.sandbox_lock(id, "capture_backup")?;
@@ -144,6 +169,14 @@ impl Runtime {
         self.ensure_current_node(&sandbox)?;
         if sandbox.state == pp_api::SandboxState::Dead {
             return Err(RuntimeError::SandboxDead);
+        }
+        let reuse_unchanged = trigger != Trigger::Request;
+        if let Some(epoch) = self.parked_backup_epoch(id)? {
+            return self.capture_parked(sandbox, account, epoch, reuse_unchanged);
+        }
+        if trigger == Trigger::Parked {
+            // It woke since it was selected, so nothing is due.
+            return Err(RuntimeError::Backup(BackupError::Busy));
         }
         self.track_hosted_capture(id, account.is_some(), || {
             self.submit_capture(sandbox, account, false, reuse_unchanged, None)
@@ -182,6 +215,94 @@ impl Runtime {
             self.store()?.set_hosted_disk(&target, state)?;
         }
         result
+    }
+
+    fn parked_backup_epoch(&self, id: Uuid) -> Result<Option<u64>, RuntimeError> {
+        if !self.sleep_enabled() {
+            return Ok(None);
+        }
+        Ok(self.power(id)?.parked_at_ms)
+    }
+
+    // The sleep call runs without the sandbox lock. Take it again so a wake,
+    // a scheduled capture or the final release cannot interleave.
+    pub(super) fn capture_newly_parked(
+        &self,
+        sandbox: Sandbox,
+        hosted: bool,
+    ) -> Result<(), RuntimeError> {
+        let id = sandbox.id;
+        let lock = self.sandbox_lock(id, "capture_parked")?;
+        let _guard = lock
+            .try_lock()
+            .map_err(|_| RuntimeError::Backup(BackupError::Busy))?;
+        let account = self.read_store()?.hosted_backup_account(id)?;
+        if account.is_some() == hosted
+            && let Some(epoch) = self.parked_backup_epoch(id)?
+        {
+            self.capture_parked(sandbox, account, epoch, true)?;
+        }
+        Ok(())
+    }
+
+    fn capture_parked(
+        &self,
+        sandbox: Sandbox,
+        account: Option<String>,
+        epoch: u64,
+        reuse_unchanged: bool,
+    ) -> Result<StateSnapshot, RuntimeError> {
+        let id = sandbox.id;
+        self.track_hosted_capture(id, account.is_some(), || {
+            self.capture_parked_once(sandbox, account, epoch, reuse_unchanged)
+        })
+    }
+
+    fn capture_parked_once(
+        &self,
+        sandbox: Sandbox,
+        account: Option<String>,
+        epoch: u64,
+        reuse_unchanged: bool,
+    ) -> Result<StateSnapshot, RuntimeError> {
+        let id = sandbox.id;
+        // An explicit request always gets a new backup. Otherwise one backup
+        // recorded for this sleep is enough, because the disk cannot change.
+        let recorded = if reuse_unchanged {
+            self.read_store()?.parked_backup_snapshot(id, epoch)?
+        } else {
+            None
+        };
+        if let Some(snapshot) = recorded {
+            let hosted = if account.is_some() {
+                let target = self
+                    .read_store()?
+                    .hosted_target(id)?
+                    .ok_or(RuntimeError::NotFound("sandbox not found"))?;
+                Some(HostedSource {
+                    account_id: target.account_id,
+                    sandbox_id: id,
+                    host_id: Some(target.host_id),
+                })
+            } else {
+                None
+            };
+            match self.backup_call(Request::Get {
+                id: snapshot,
+                hosted,
+            }) {
+                Ok(Reply::Snapshot(snapshot)) if snapshot.status != BackupStatus::Failed => {
+                    return Ok(snapshot);
+                }
+                Ok(_) | Err(RuntimeError::Backup(BackupError::Missing)) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        // Only hosted lookups follow a finished check to the backup it confirmed.
+        let reuse_unchanged = reuse_unchanged && account.is_some();
+        let snapshot = self.submit_capture(sandbox, account, true, reuse_unchanged, None)?;
+        self.store()?.record_parked_backup(id, epoch, snapshot.id)?;
+        Ok(snapshot)
     }
 
     pub(super) fn capture_on_transition(&self, sandbox: &Sandbox) {

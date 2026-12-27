@@ -1,0 +1,104 @@
+# Same-host sandbox sleep
+
+Sleep is an explicit operation. Start the node with `--sleep-enabled` or
+`PP_NODE_SLEEP_ENABLED=true` and set the sandbox profile's `sleep` policy.
+The defaults keep sleep disabled. Profiles are copied into each new sandbox's
+policy when it is reserved. Updates apply to subsequent sandboxes. The guest
+needs agent protocol 7 and must report sleep support in its health reply. The
+activity report checks for a VMGenID driver on either the ACPI or platform
+bus. Firecracker 1.14.1 uses an older ACPI hardware ID. The pinned Linux
+6.1.155 guest bound its platform driver in the local KVM fixture. Wake
+requires the guest's reseed confirmation regardless of that binding.
+
+```json
+{
+  "enabled": true,
+  "idle_seconds": 300,
+  "allow_background": false,
+  "allow_connections": false,
+  "max_sleep_seconds": 3600
+}
+```
+
+The idle time is a policy for automatic scheduling. Explicit sleep checks
+current activity. It refuses active guest requests, including commands and
+file operations. The guest samples CPU usage, counts live userspace
+processes, and checks TCP connections. An unknown CPU or process report
+blocks sleep. An unknown TCP report also blocks sleep. Background timers and future UDP traffic cannot be inferred from a
+short sample. Use conservative settings for sandboxes that run unattended
+work. A TCP connection may need reconnecting after the network namespace
+is rebuilt.
+
+On the standalone API, use `POST /v0/sandboxes/{id}/sleep`,
+`POST /v0/sandboxes/{id}/wake` with `{"allow_memory_loss":false}`, and
+`GET /v0/sandboxes/{id}/power` or `/activity`. Authorized hosted lifecycle
+clients can use the equivalent management endpoints under
+`/hosted/v1/sandboxes`. Hosted inventory and capacity support the
+`power=1` query option, and `GET /hosted/v1/features` reports
+`sandbox_sleep_wake` when the node reports support. The sandbox lifecycle
+stays `running`. Hosted lifecycle clients can update a
+profile's stored policy with `PUT /hosted/v1/sleep-policy`.
+
+Sleep flushes the writable disk, pauses the VM, and syncs the image and
+journal before ending the Firecracker process. The sandbox keeps its disk
+and network slot identity. Wake restores a single-use memory image on the
+same boot. Hosted sandboxes automatically start from disk if the memory
+checkpoint is unusable. Standalone callers give explicit consent. The restored guest must acknowledge a forced kernel reseed with fresh
+host entropy and a synchronized clock before network and guest access
+reopen. If that acknowledgment fails, the runtime terminates the restored
+VM before allowing a disk boot. Hosted disk boots retry up to three times
+with growing delays. An explicit management wake can start a new attempt
+after those retries are exhausted. A cold boot increments `boot`. Data
+responses include `paperplanes-boot` and repeat `paperplanes-wake-reason`
+for that boot. A request waiting for wake can hold for up to 30 seconds,
+with at most eight holds per sandbox and 64 per host. While sleep is
+enabled, upload bodies are limited separately: 64 per host, and for each sandbox
+the running plus waiting operations its guest accepts. After a host
+reboot, a hosted sandbox stays asleep pending placement confirmation. A
+standalone sandbox starts from disk once its owner sends
+`"allow_memory_loss":true`. If the saved memory cannot be read for 20
+seconds, wake treats it as lost. A check that starts more than five minutes after
+the last error counts as a separate outage. Lease renewals continue while wake verifies
+the image. While asleep, the sandbox consumes disk capacity
+and its lease continues to run. Wake can return a retryable capacity error. New creates leave room for one
+sleeping sandbox by default. Set `--wake-reserve-slots` or
+`PP_NODE_WAKE_RESERVE_SLOTS` to change that count.
+
+Each sleep is backed up once when backups are on. If the disk of a hosted
+sandbox has not changed, the check confirms its last backup again instead of
+uploading a new one.
+
+Memory files contain sandbox secrets. Put the sandbox filesystem on
+encrypted storage when required by your environment. The runtime writes the
+files with mode 0600 and deletes their names before resuming the restored
+VM. Firecracker can still map the unlinked memory file until it exits.
+Sleeping images are local only. Configured backups clone the quiescent
+writable disk and upload it in the background. Sleeping lease expiry
+discards the memory image and retains the disk for final backup and release.
+Wake or delete sleeping sandboxes before replacing the runtime.
+
+At startup, a jail with damaged records is renamed to
+`<id>.quarantined-<id>` in the instances directory instead of being deleted.
+It keeps its disk. If its sandbox cannot be identified from any record, no
+hosted disk on that node can be confirmed missing, so quota stays held and a
+drained upgrade is refused. The error names the directory. Copy the disk you
+need from its `root` directory, move the quarantined directory out of the
+instances directory, then retry. The next check runs without a restart.
+
+Changing the `sleep` section in a profile file after the profile was first
+registered does not change the stored policy, including turning sleep off.
+Use `PUT /hosted/v1/sleep-policy`.
+
+## Measuring on a real host
+
+Prepare disposable standalone sandboxes whose profile allows sleep and one
+additional neighbour on the same host. Run `python3 bench/sleep-wake.py
+--help` for arguments. Set `PP_BENCH_RUNTIME_TOKEN` in the environment. Pass
+one `--sandbox` for a single wake or multiple `--sandbox` arguments for
+concurrent wakes. Repeat for 1024, 2048, and 4096 MiB on each host and storage
+layout. Set the sample count high enough to report tail percentiles.
+
+The tool records checkpoint bytes, the interval from pausing through image
+sync and verification, request latency, and neighbour exec latencies against
+an idle baseline. It requires memory restore on every wake. Keep VM size,
+host type, and storage conditions in the run metadata.

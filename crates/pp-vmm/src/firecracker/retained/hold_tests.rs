@@ -106,6 +106,10 @@ fn fixture_driver(path: &Path) -> Firecracker {
             vmm_version: FIRECRACKER_VERSION.into(),
             cpu_model: String::new(),
         },
+        sleep_enabled: false,
+        sleep_writer: Mutex::new(()),
+        wake_slots: AtomicUsize::new(0),
+        wake_reserve_slots: 0,
         _lock: tempfile::tempfile().unwrap(),
     }
 }

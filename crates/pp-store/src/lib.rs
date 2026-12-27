@@ -27,7 +27,7 @@ use std::time::{Duration, Instant};
 use thiserror::Error;
 use uuid::Uuid;
 
-pub const SCHEMA_VERSION: u32 = 12;
+pub const SCHEMA_VERSION: u32 = 13;
 
 pub struct BackupCandidate {
     pub account: Option<String>,
@@ -280,7 +280,7 @@ impl Store {
         db.pragma_update(None, "foreign_keys", true)?;
         let version = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
         match version {
-            0..=11 => {
+            0..=12 => {
                 let tx = db.transaction()?;
                 if version == 0 {
                     tx.execute_batch(include_str!("../migrations/0001_initial.sql"))?;
@@ -329,7 +329,10 @@ impl Store {
                 if version < 11 {
                     tx.execute_batch(include_str!("../migrations/0011_backup_retirements.sql"))?;
                 }
-                tx.execute_batch(include_str!("../migrations/0012_pause_backup.sql"))?;
+                if version < 12 {
+                    tx.execute_batch(include_str!("../migrations/0012_pause_backup.sql"))?;
+                }
+                tx.execute_batch(include_str!("../migrations/0013_sleep_policy.sql"))?;
                 tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
                 tx.commit()?;
             }
@@ -372,6 +375,8 @@ impl Store {
             params![account_id, node.id, node.protocol_version],
         )?;
         for profile in profiles {
+            let mut definition = profile.clone();
+            definition.sleep = None;
             let existing: Option<String> = tx
                 .query_row(
                     "SELECT definition FROM profiles WHERE account_id = ?1 AND id = ?2",
@@ -380,23 +385,96 @@ impl Store {
                 )
                 .optional()?;
             if let Some(existing) = existing {
-                if &serde_json::from_str::<Profile>(&existing)? != profile {
+                if serde_json::from_str::<Profile>(&existing)? != definition {
                     return Err(StoreError::ProfileChanged(profile.id.clone()));
                 }
-                continue;
+            } else {
+                tx.execute(
+                    "INSERT INTO templates (account_id, id, image_ref, kernel_ref) VALUES (?1, ?2, ?3, ?4)",
+                    params![account_id, profile.id, profile.guest.image_ref, profile.guest.kernel_ref],
+                )?;
+                tx.execute(
+                    "INSERT INTO profiles (account_id, id, template_id, definition) VALUES (?1, ?2, ?2, ?3)",
+                    params![account_id, profile.id, serde_json::to_string(&definition)?],
+                )?;
             }
-
-            tx.execute(
-                "INSERT INTO templates (account_id, id, image_ref, kernel_ref) VALUES (?1, ?2, ?3, ?4)",
-                params![account_id, profile.id, profile.guest.image_ref, profile.guest.kernel_ref],
-            )?;
-            tx.execute(
-                "INSERT INTO profiles (account_id, id, template_id, definition) VALUES (?1, ?2, ?2, ?3)",
-                params![account_id, profile.id, serde_json::to_string(profile)?],
-            )?;
+            if let Some(policy) = profile.sleep {
+                tx.execute(
+                    "INSERT INTO profile_sleep_policies (account_id, profile_id, policy)
+                     VALUES (?1, ?2, ?3) ON CONFLICT DO NOTHING",
+                    params![account_id, profile.id, serde_json::to_string(&policy)?],
+                )?;
+            }
         }
         tx.commit()?;
         Ok(())
+    }
+
+    pub fn sandbox_sleep_policy(
+        &self,
+        id: Uuid,
+    ) -> Result<Option<pp_profile::SleepPolicy>, StoreError> {
+        let policy: Option<String> = self.find(
+            "SELECT policy FROM sandbox_sleep_policies WHERE account_id = ?1 AND sandbox_id = ?2",
+            id,
+            |row| row.get(0),
+        )?;
+        Ok(policy
+            .map(|value| serde_json::from_str(&value))
+            .transpose()?)
+    }
+
+    pub fn parked_backup_snapshot(
+        &self,
+        id: Uuid,
+        epoch_ms: u64,
+    ) -> Result<Option<Uuid>, StoreError> {
+        Ok(self
+            .db
+            .query_row(
+                "SELECT backup_snapshot_id FROM sandbox_sleep_policies
+             WHERE account_id = ?1 AND sandbox_id = ?2 AND backup_epoch_ms = ?3",
+                params![
+                    self.account_id,
+                    id,
+                    i64::try_from(epoch_ms).map_err(|_| StoreError::Timestamp)?
+                ],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
+    pub fn record_parked_backup(
+        &mut self,
+        id: Uuid,
+        epoch_ms: u64,
+        snapshot: Uuid,
+    ) -> Result<(), StoreError> {
+        self.db.execute(
+            "UPDATE sandbox_sleep_policies SET backup_epoch_ms = ?3, backup_snapshot_id = ?4
+             WHERE account_id = ?1 AND sandbox_id = ?2",
+            params![
+                self.account_id,
+                id,
+                i64::try_from(epoch_ms).map_err(|_| StoreError::Timestamp)?,
+                snapshot
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_profile_sleep_policy(
+        &mut self,
+        id: &str,
+        policy: pp_profile::SleepPolicy,
+    ) -> Result<bool, StoreError> {
+        let changed = self.db.execute(
+            "INSERT INTO profile_sleep_policies (account_id, profile_id, policy)
+             SELECT account_id, id, ?3 FROM profiles WHERE account_id = ?1 AND id = ?2
+             ON CONFLICT (account_id, profile_id) DO UPDATE SET policy = excluded.policy",
+            params![self.account_id, id, serde_json::to_string(&policy)?],
+        )?;
+        Ok(changed == 1)
     }
 
     pub fn profile_definitions(&self) -> Result<Vec<Profile>, StoreError> {
@@ -929,6 +1007,12 @@ fn reserve<'a>(
         request.timestamp,
         key,
     ])?;
+    db.prepare_cached(
+        "INSERT INTO sandbox_sleep_policies (account_id, sandbox_id, policy)
+         SELECT account_id, ?2, policy FROM profile_sleep_policies
+         WHERE account_id = ?1 AND profile_id = ?3",
+    )?
+    .execute(params![account_id, sandbox.id, sandbox.profile_id])?;
     *total += 1;
     *on_node += 1;
     Ok(Reservation::New)
@@ -1121,6 +1205,65 @@ mod tests {
             .unwrap();
         store.register_catalog(&profiles, &node).unwrap();
         assert!(store.profile_definitions().unwrap().contains(profile));
+    }
+
+    #[test]
+    fn sleep_profile_changes_only_apply_to_new_reservations() {
+        let mut store = Store::in_memory("sleep-policy").unwrap();
+        let profiles = pp_profile::built_in_profiles().unwrap();
+        let node = Node {
+            id: "node".into(),
+            protocol_version: pp_api::NODE_PROTOCOL_VERSION.into(),
+            state: NodeState::Ready,
+        };
+        store.register_catalog(&profiles, &node).unwrap();
+        let original = Sandbox {
+            id: Uuid::new_v4(),
+            profile_id: "agent".into(),
+            template_id: "agent".into(),
+            node_id: node.id,
+            state: SandboxState::Running,
+            labels: Default::default(),
+            created_at_ms: IDEMPOTENCY_TTL_MS,
+        };
+        store
+            .reserve_sandbox(&PreparedReservation::new(&original).unwrap(), None, 3, 3)
+            .unwrap();
+        let policy = pp_profile::SleepPolicy {
+            enabled: true,
+            idle_seconds: std::num::NonZeroU32::MIN,
+            allow_background: false,
+            allow_connections: false,
+            max_sleep_seconds: std::num::NonZeroU32::new(60).unwrap(),
+        };
+        assert!(store.set_profile_sleep_policy("agent", policy).unwrap());
+        let new = Sandbox {
+            id: Uuid::new_v4(),
+            ..original.clone()
+        };
+        store
+            .reserve_sandbox(&PreparedReservation::new(&new).unwrap(), None, 3, 3)
+            .unwrap();
+        assert!(
+            store
+                .set_profile_sleep_policy(
+                    "agent",
+                    pp_profile::SleepPolicy {
+                        enabled: false,
+                        ..policy
+                    }
+                )
+                .unwrap()
+        );
+        assert_eq!(store.sandbox_sleep_policy(original.id).unwrap(), None);
+        assert_eq!(store.sandbox_sleep_policy(new.id).unwrap(), Some(policy));
+        let capture = Uuid::new_v4();
+        store.record_parked_backup(new.id, 1, capture).unwrap();
+        assert_eq!(
+            store.parked_backup_snapshot(new.id, 1).unwrap(),
+            Some(capture)
+        );
+        assert_eq!(store.parked_backup_snapshot(new.id, 2).unwrap(), None);
     }
 
     #[test]

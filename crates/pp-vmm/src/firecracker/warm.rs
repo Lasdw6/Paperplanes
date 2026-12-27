@@ -87,7 +87,8 @@ impl ProfileSlot {
             .as_ref()
             .is_some_and(|current| Arc::ptr_eq(current, base))
         {
-            if let Some(adoption) = cache.claim(id, &vmm.machines, check, abandon, || {
+            if let Some(adoption) = cache.claim(id, &vmm.machines, check, abandon, |machines| {
+                vmm.check_create_slots(machines)?;
                 vmm.check_warm_admission()
             })? {
                 return Ok(Some(adoption));
@@ -356,7 +357,7 @@ impl ProfileCache {
         machines: &Mutex<HashMap<Uuid, Arc<Machine>>>,
         check: CreateCheck<'_>,
         abandon: AbandonAdoption<'a>,
-        check_admission: impl Fn() -> Result<(), VmmError>,
+        check_admission: impl Fn(&HashMap<Uuid, Arc<Machine>>) -> Result<(), VmmError>,
     ) -> Result<Option<Adoption<'a>>, VmmError> {
         while let Some(pooled) = self.pool.last().copied() {
             let started = Instant::now();
@@ -371,7 +372,7 @@ impl ProfileCache {
             {
                 // The prepared VM already holds its disk commitment. A new
                 // customer still needs the configured physical free-space floor.
-                check_admission()?;
+                check_admission(&machines)?;
                 self.pool.pop();
                 // Transfer the reservation in memory before releasing either
                 // shared lock. The VM stays internal until its ownership is durable.
@@ -541,7 +542,8 @@ impl WarmStarts {
             {
                 cache.last_launch_or_eviction = Some(Instant::now());
                 cache
-                    .claim(id, &vmm.machines, check, &abandon, || {
+                    .claim(id, &vmm.machines, check, &abandon, |machines| {
+                        vmm.check_create_slots(machines)?;
                         vmm.check_warm_admission()
                     })?
                     .map(|adoption| (adoption, recovered.recoverable_init))
@@ -575,7 +577,8 @@ impl WarmStarts {
         let base = self.base(vmm, id, &config, &mut cache, prefetch_node(warmup), check)?;
         CreatePhase::record_debug(id, "warm_template_lookup", started.elapsed());
         check.check()?;
-        let adopted = cache.claim(id, &vmm.machines, check, &abandon, || {
+        let adopted = cache.claim(id, &vmm.machines, check, &abandon, |machines| {
+            vmm.check_create_slots(machines)?;
             vmm.check_warm_admission()
         })?;
         drop(cache);
@@ -622,7 +625,8 @@ impl WarmStarts {
                 .as_ref()
                 .is_some_and(|current| Arc::ptr_eq(current, &base))
             {
-                cache.claim(id, &vmm.machines, check, &abandon, || {
+                cache.claim(id, &vmm.machines, check, &abandon, |machines| {
+                    vmm.check_create_slots(machines)?;
                     vmm.check_warm_admission()
                 })?
             } else {
@@ -1722,8 +1726,14 @@ mod tests {
             },
             process: Mutex::new(None),
             lifecycle: Mutex::new(()),
+            sleep_lease_updates: Mutex::new(()),
             guest_operations: 0.into(),
+            sleep_phase: 0.into(),
+            sleep_demand: 0.into(),
             reserved_disk_mib: AtomicU64::new(0),
+            sleep_image_mib: AtomicU64::new(0),
+            verified_sleep_image: Mutex::new(None),
+            sleep_unreadable: Mutex::new(None),
             retain_disk: AtomicBool::new(false),
             hosted: AtomicBool::new(false),
             lease_expired: AtomicBool::new(false),
@@ -1835,7 +1845,7 @@ mod tests {
             .unwrap()
             .unwrap();
         let claimed = cache
-            .claim(sandbox, &machines, check, &ignore_abandon, || Ok(()))
+            .claim(sandbox, &machines, check, &ignore_abandon, |_| Ok(()))
             .unwrap()
             .unwrap()
             .persist(|_, _| Ok(()))
@@ -2019,7 +2029,7 @@ mod tests {
                         &machines,
                         CreateCheck::default(),
                         &abandon,
-                        || Ok(())
+                        |_| Ok(())
                     )
                     .unwrap()
                     .is_some()
@@ -2059,7 +2069,7 @@ mod tests {
         };
 
         let adoption = cache
-            .claim(sandbox, &machines, CreateCheck::default(), &abandon, || {
+            .claim(sandbox, &machines, CreateCheck::default(), &abandon, |_| {
                 Ok(())
             })
             .unwrap()
@@ -2114,7 +2124,7 @@ mod tests {
                     &machines,
                     CreateCheck::default(),
                     &ignore_abandon,
-                    || Ok(())
+                    |_| Ok(())
                 )
                 .unwrap()
                 .is_none()
@@ -2148,7 +2158,7 @@ mod tests {
                 &machines,
                 CreateCheck::default(),
                 &ignore_abandon,
-                || Ok(()),
+                |_| Ok(()),
             )
             .unwrap()
             .unwrap()
@@ -2182,7 +2192,7 @@ mod tests {
                 &machines,
                 CreateCheck::default(),
                 &ignore_abandon,
-                || Ok(()),
+                |_| Ok(()),
             )
             .unwrap()
             .unwrap();
@@ -2223,7 +2233,7 @@ mod tests {
                     &machines,
                     CreateCheck::new(&cancelled, expiry),
                     &ignore_abandon,
-                    || Ok(()),
+                    |_| Ok(()),
                 )
             });
             while create_clock_us() < expiry {
@@ -2242,7 +2252,7 @@ mod tests {
                 &machines,
                 CreateCheck::default(),
                 &ignore_abandon,
-                || Ok(()),
+                |_| Ok(()),
             )
             .unwrap()
             .unwrap()
@@ -2273,7 +2283,7 @@ mod tests {
             &machines,
             CreateCheck::default(),
             &ignore_abandon,
-            || super::super::check_capacity("disk", 64, 0, 1024),
+            |_| super::super::check_capacity("disk", 64, 0, 1024),
         );
         assert!(matches!(
             result,
@@ -2291,7 +2301,7 @@ mod tests {
                 &machines,
                 CreateCheck::default(),
                 &ignore_abandon,
-                || Ok(()),
+                |_| Ok(()),
             )
             .unwrap()
             .unwrap()

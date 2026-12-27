@@ -91,6 +91,9 @@ fn management_router(state: HostedState) -> Router {
         .route("/hosted/v1/snapshots/restore", post(restore_snapshot))
         .route("/hosted/v1/sandboxes/get", post(get_sandbox))
         .route("/hosted/v1/sandboxes/list", post(list))
+        .route("/hosted/v1/sandboxes/sleep", post(sleep))
+        .route("/hosted/v1/sandboxes/wake", post(wake))
+        .route("/hosted/v1/sleep-policy", put(set_sleep_policy))
         .route("/hosted/v1/sandboxes/delete", post(delete))
         .route("/hosted/v1/drain", put(drain))
         .layer(DefaultBodyLimit::max(64 * 1024))
@@ -447,9 +450,99 @@ async fn features(
     if !state.lifecycle.permits_admin(&headers) {
         return Err(HostedFailure::denied());
     }
+    let supported = state.app.run(|runtime| Ok(runtime.sleep_enabled())).await?;
     Ok(Json(Features {
-        capabilities: &["backup_self_test"],
+        capabilities: if supported {
+            &["backup_self_test", "sandbox_sleep_wake"]
+        } else {
+            &["backup_self_test"]
+        },
     }))
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SetSleepPolicy {
+    account_id: String,
+    host_id: String,
+    profile_id: String,
+    policy: pp_profile::SleepPolicy,
+}
+
+async fn set_sleep_policy(
+    State(state): State<HostedState>,
+    headers: HeaderMap,
+    input: Payload<SetSleepPolicy>,
+) -> HostedResponse<pp_profile::SleepPolicy> {
+    let request = payload(&state.lifecycle, &headers, input)?;
+    if !state.enrollment.owns(&request.account_id, &request.host_id)
+        || !state.enrollment.profiles.contains_key(&request.profile_id)
+    {
+        return Err(HostedFailure::hidden());
+    }
+    Ok(Json(
+        state
+            .app
+            .mutate(move |runtime| {
+                if !runtime.sleep_enabled() {
+                    return Err(pp_vmm::VmmError::SleepUnavailable.into());
+                }
+                if !runtime
+                    .store()?
+                    .set_profile_sleep_policy(&request.profile_id, request.policy)?
+                {
+                    return Err(RuntimeError::NotFound("profile not found"));
+                }
+                Ok(request.policy)
+            })
+            .await?,
+    ))
+}
+
+async fn sleep(
+    State(state): State<HostedState>,
+    headers: HeaderMap,
+    input: Payload<wire::Get>,
+) -> HostedResponse<pp_api::power::SandboxPower> {
+    let request = payload(&state.lifecycle, &headers, input)?;
+    check_power_target(&state, &request.target)?;
+    Ok(Json(
+        state
+            .app
+            .mutate(move |runtime| {
+                runtime.hosted_get(&request.target)?;
+                runtime.sleep(request.target.sandbox_id, true)
+            })
+            .await?,
+    ))
+}
+
+async fn wake(
+    State(state): State<HostedState>,
+    headers: HeaderMap,
+    input: Payload<pp_api::power::HostedWake>,
+) -> HostedResponse<pp_api::power::WakeResult> {
+    let request = payload(&state.lifecycle, &headers, input)?;
+    check_power_target(&state, &request.target)?;
+    Ok(Json(
+        state
+            .app
+            .mutate(move |runtime| {
+                runtime.hosted_get(&request.target)?;
+                runtime.wake(request.target.sandbox_id, true, request.allow_memory_loss)
+            })
+            .await?,
+    ))
+}
+
+fn check_power_target(state: &HostedState, target: &wire::Target) -> Result<(), HostedFailure> {
+    if !valid_target(target) {
+        return Err(HostedFailure::invalid());
+    }
+    if !state.enrollment.owns(&target.account_id, &target.host_id) {
+        return Err(HostedFailure::hidden());
+    }
+    Ok(())
 }
 
 async fn hosted_backup_self_test(
@@ -468,23 +561,62 @@ async fn hosted_backup_self_test(
     ))
 }
 
+fn load_opt_in_power<T, E>(
+    requested: bool,
+    supported: impl FnOnce() -> bool,
+    power: impl FnOnce() -> Result<T, E>,
+) -> Result<Option<T>, E> {
+    if requested && supported() {
+        power().map(Some)
+    } else {
+        Ok(None)
+    }
+}
+
+#[test]
+fn capacity_never_queries_power_without_opt_in() {
+    let result = load_opt_in_power(false, || true, || Ok::<_, ()>(5));
+    assert_eq!(result, Ok(None));
+    assert_eq!(
+        load_opt_in_power(true, || true, || Ok::<_, ()>(5)),
+        Ok(Some(5))
+    );
+}
+
 async fn capacity(
     State(state): State<HostedState>,
     headers: HeaderMap,
-) -> HostedResponse<pp_api::hosted::AdmissionCapacity> {
+    axum::extract::RawQuery(query): axum::extract::RawQuery,
+) -> Result<axum::response::Response, HostedFailure> {
     if !state.lifecycle.permits_admin(&headers) {
         return Err(HostedFailure::denied());
     }
-    state
+    let include_power = query_flag(query.as_deref(), "power=1");
+    let (capacity, power) = state
         .app
-        .run(move |runtime| runtime.hosted_capacity(&state.enrollment))
-        .await?
-        .map(Json)
-        .ok_or(HostedFailure(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "service_unavailable",
-            "host capacity unavailable",
-        ))
+        .run(move |runtime| {
+            let capacity = runtime.hosted_capacity(&state.enrollment)?;
+            let power = load_opt_in_power(
+                include_power,
+                || runtime.sleep_enabled(),
+                || runtime.power_capacity(),
+            )?;
+            Ok((capacity, power))
+        })
+        .await?;
+    let capacity = capacity.ok_or(HostedFailure(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "service_unavailable",
+        "host capacity unavailable",
+    ))?;
+    if let Some(power) = power {
+        return Ok(Json(pp_api::power::HostedCapacity { capacity, power }).into_response());
+    }
+    Ok(Json(capacity).into_response())
+}
+
+fn query_flag(query: Option<&str>, flag: &str) -> bool {
+    query.is_some_and(|query| query.split('&').any(|part| part == flag))
 }
 
 async fn list(
@@ -493,7 +625,9 @@ async fn list(
     axum::extract::RawQuery(query): axum::extract::RawQuery,
     input: Payload<wire::List>,
 ) -> HostedResponse<serde_json::Value> {
-    let include_release = query.as_deref() == Some("disk_released=1");
+    let include_power = query_flag(query.as_deref(), "power=1");
+    let include_release = query.as_deref() == Some("disk_released=1")
+        || (include_power && query_flag(query.as_deref(), "disk_released=1"));
     let request = payload(&state.lifecycle, &headers, input)?;
     let cursor = request
         .cursor
@@ -544,6 +678,21 @@ async fn list(
                                 && runtime.read_store()?.hosted_disk(&target)?.is_released()
                             {
                                 item["disk_released"] = true.into();
+                            }
+                            if include_power && runtime.sleep_enabled() {
+                                match runtime.power(*id) {
+                                    Ok(power) => {
+                                        let value = serde_json::to_value(power)
+                                            .map_err(pp_store::StoreError::from)?;
+                                        if let (Some(item), serde_json::Value::Object(power)) =
+                                            (item.as_object_mut(), value)
+                                        {
+                                            item.extend(power);
+                                        }
+                                    }
+                                    Err(RuntimeError::SandboxDead) => {}
+                                    Err(error) => return Err(error),
+                                }
                             }
                             bytes += serde_json::to_vec(&item)
                                 .map_err(pp_store::StoreError::from)?
