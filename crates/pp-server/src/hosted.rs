@@ -203,9 +203,7 @@ fn cap_budget(budget: &mut wire::Budget) -> Result<Instant, HostedFailure> {
 }
 
 fn valid_target(target: &wire::Target) -> bool {
-    identifier(&target.account_id)
-        && identifier(&target.host_id)
-        && target.generation == runtime::hosted::INITIAL_GENERATION
+    identifier(&target.account_id) && identifier(&target.host_id) && target.generation != 0
 }
 
 fn valid_attempt(attempt: &wire::Attempt) -> bool {

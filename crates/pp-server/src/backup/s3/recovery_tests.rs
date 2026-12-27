@@ -140,7 +140,7 @@ async fn minio_state_backup_round_trip_preserves_restore_sources() {
     }
 
     // Deleting a source generation cannot remove a different live generation's pin.
-    store.mark_deleted(&gen1).await.unwrap();
+    store.mark_retired(&gen1, None).await.unwrap();
     assert_eq!(
         maintenance
             .gc(later, 7, true)
@@ -150,7 +150,7 @@ async fn minio_state_backup_round_trip_preserves_restore_sources() {
         1
     );
     assert!(store.manifest(base.id, Some(sandbox)).await.is_ok());
-    store.mark_deleted(&gen2).await.unwrap();
+    store.mark_retired(&gen2, None).await.unwrap();
     assert_eq!(
         maintenance
             .gc(later, 7, true)
@@ -209,27 +209,28 @@ async fn backup_crash_worker() {
 
 fn signed_evidence(
     store: &S3,
-    entry: &ObservedRegistration,
-    cleanup: bool,
-    state: &str,
+    entry: &BackupRegistration,
+    proof: Value,
     key: &Ed25519KeyPair,
-) -> Result<Evidence, FenceError> {
+) -> Evidence {
     let now = pp_vmm::unix_millis().unwrap();
+    let owner = entry.owner.as_ref().unwrap();
     let bytes = serde_json::to_vec(&json!({
-        "version": 1,
+        "version": 2,
         "bucket": store.bucket,
         "prefix": store.prefix,
-        "holder": entry.registration.holder,
-        "cleanup": cleanup,
-        "owner": entry.owner,
-        "reference": "local child process observation",
-        "host_state": state,
-        "storage_quiesced": true,
+        "holder": entry.holder,
+        "cleanup": true,
+        "owner": {"host_id": owner.host_id, "boot_id": owner.boot_id},
+        "reference": "test authority",
+        "proof": proof,
+        "observed_at_ms": now - 900_000,
+        "waited_until_ms": now,
         "issued_at_ms": now,
         "expires_at_ms": now + 60_000,
     }))
     .unwrap();
-    Evidence::verify(key.public_key().as_ref(), &bytes, key.sign(&bytes).as_ref())
+    Evidence::verify(key.public_key().as_ref(), &bytes, key.sign(&bytes).as_ref()).unwrap()
 }
 
 #[tokio::test]
@@ -275,10 +276,12 @@ async fn minio_state_backup_round_trip_recovers_killed_workers() {
         } else {
             observed.transfers.into_iter().next().unwrap()
         };
-        assert_eq!(entry.registration.holder, holder);
+        assert_eq!(entry.holder, holder);
         assert_eq!(entry.owner.as_ref().unwrap().host_id, DEAD_HOST);
         assert!(matches!(
-            signed_evidence(&store, &entry, cleanup, "running", &key),
+            store
+                .clear_local_holder(holder, cleanup, std::future::ready(()))
+                .await,
             Err(FenceError::Unfenced)
         ));
         if cleanup {
@@ -293,10 +296,14 @@ async fn minio_state_backup_round_trip_recovers_killed_workers() {
 
         worker.0.kill().unwrap();
         assert!(!worker.0.wait().unwrap().success());
-        let proof = signed_evidence(&store, &entry, cleanup, "stopped", &key).unwrap();
-        store.clear_registration(&proof).await.unwrap();
+        store
+            .clear_local_holder(holder, cleanup, std::future::ready(()))
+            .await
+            .unwrap();
         assert!(matches!(
-            store.clear_registration(&proof).await,
+            store
+                .clear_local_holder(holder, cleanup, std::future::ready(()))
+                .await,
             Err(FenceError::Mismatch)
         ));
         let guard = store.transfer().await.unwrap();
@@ -330,11 +337,12 @@ async fn minio_state_backup_round_trip_recovers_killed_workers() {
         registrations = store.registrations().await.unwrap();
         let mut entry = registrations.gc.unwrap();
         assert!(entry.owner.is_none());
-        entry.owner = Some(Owner {
+        entry.owner = Some(BackupOwner {
             host_id: DEAD_HOST.into(),
             boot_id: None,
+            process: None,
         });
-        let proof = signed_evidence(&store, &entry, true, "stopped", &key).unwrap();
+        let proof = signed_evidence(&store, &entry, json!({"kind":"stopped"}), &key);
         assert!(matches!(
             store.clear_registration(&proof).await,
             Err(FenceError::Mismatch)
@@ -347,6 +355,35 @@ async fn minio_state_backup_round_trip_recovers_killed_workers() {
             .await
             .unwrap();
     }
+
+    // The signed authority can fence the recorded boot while this host is running
+    // under a different boot. Seed a registration older than the receipt's observation.
+    let old_boot = Uuid::new_v4();
+    let abandoned = Uuid::new_v4();
+    store
+        .update_coordination::<BackupError>(|state| {
+            state.gc = Some(Registration::Timed {
+                holder: abandoned,
+                started_at_ms: 1,
+                owner: Some(Owner {
+                    host_id: DEAD_HOST.into(),
+                    boot_id: Some(old_boot),
+                    extra: Default::default(),
+                }),
+                extra: Default::default(),
+            });
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let entry = store.registrations().await.unwrap().gc.unwrap();
+    let proof = signed_evidence(
+        &store,
+        &entry,
+        json!({"kind":"boot_ended", "current_boot_id":Uuid::new_v4()}),
+        &key,
+    );
+    store.clear_registration(&proof).await.unwrap();
 
     tokio::task::spawn_blocking(move || {
         let service = BackupService::new(
@@ -373,4 +410,49 @@ async fn minio_state_backup_round_trip_recovers_killed_workers() {
     })
     .await
     .unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires MinIO and PP_BACKUP_* settings"]
+async fn minio_state_backup_round_trip_generation_deletion_and_expiry_grace() {
+    let store = create_bucket().await;
+    let sandbox = Uuid::new_v4();
+    let oldest = snapshot(&store, &placement(sandbox, 1), 1, false).await;
+    let next = snapshot(&store, &placement(sandbox, 2), 2, true).await;
+    let current = snapshot(&store, &placement(sandbox, 3), 3, true).await;
+    let now = pp_vmm::unix_millis().unwrap();
+    let expiry = now + 2 * ORPHAN_GRACE_MS as u64;
+    let cutoff = expiry as i64 + 7 * ORPHAN_GRACE_MS;
+
+    store
+        .mark_retired(&placement(sandbox, 2), None)
+        .await
+        .unwrap();
+    store
+        .mark_retired(&placement(sandbox, 3), Some(expiry))
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .gc(cutoff - 1, 7, true)
+            .await
+            .unwrap()
+            .expired_manifests,
+        2
+    );
+    for m in [oldest, next] {
+        assert_eq!(
+            store.manifest(m.id, Some(sandbox)).await,
+            Err(BackupError::Missing)
+        );
+    }
+    assert!(store.manifest(current.id, Some(sandbox)).await.is_ok());
+    assert_eq!(
+        store.gc(cutoff, 7, true).await.unwrap().expired_manifests,
+        1
+    );
+    assert_eq!(
+        store.manifest(current.id, Some(sandbox)).await,
+        Err(BackupError::Missing)
+    );
 }

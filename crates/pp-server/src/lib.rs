@@ -16,7 +16,10 @@ mod reservation_writer;
 mod runtime;
 
 pub use auth::{InvalidToken, RuntimeToken};
-pub use backup::{BackupService, clear_backup_registration, collect_backup_garbage};
+pub use backup::{
+    BackupService, clear_backup_registration, clear_local_backup_registration,
+    collect_backup_garbage,
+};
 pub use http_timing::serve_api;
 pub use node::{
     NodeClient, degraded_upgrade_node_router, node_router, node_router_shared,
@@ -521,6 +524,28 @@ fn runtime_state_with_gate(
                     let _ = tokio::task::spawn_blocking(move || {
                         runtime
                             .tick_backup()
+                            .map_err(|error| runtime.observe_store_error(error))
+                    })
+                    .await;
+                }
+            }
+        });
+        let retirement_runtime = Arc::downgrade(&state.runtime);
+        let retirement_gate = gate.clone();
+        handle.spawn(async move {
+            let mut ticks = tokio::time::interval(Duration::from_secs(5));
+            ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                ticks.tick().await;
+                let Some(runtime) = retirement_runtime.upgrade() else {
+                    break;
+                };
+                if !upgrade_paused(retirement_gate.as_deref().map(PathBuf::as_path))
+                    && runtime.backup_policy().hosted
+                {
+                    let _ = tokio::task::spawn_blocking(move || {
+                        runtime
+                            .flush_backup_retirements()
                             .map_err(|error| runtime.observe_store_error(error))
                     })
                     .await;

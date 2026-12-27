@@ -5,7 +5,7 @@ mod fence;
 mod incremental;
 mod s3;
 
-pub use fence::clear_backup_registration;
+pub use fence::{clear_backup_registration, clear_local_backup_registration};
 use incremental::{Base, Bases};
 use pp_api::{
     BackupCoordination, BackupError, BackupHealth, BackupSettings, BackupStatus, RecoveryCheck,
@@ -222,6 +222,11 @@ pub(crate) enum Request {
     MarkDeleted {
         account: String,
         placement: Placement,
+    },
+    MarkExpired {
+        account: String,
+        placement: Placement,
+        expired_at_ms: u64,
     },
     Get {
         id: Uuid,
@@ -457,8 +462,7 @@ impl BackupService {
                 gc_blocks_transfers: registrations.gc.is_some(),
                 oldest_registration: registrations
                     .gc
-                    .or_else(|| registrations.transfers.into_iter().next())
-                    .map(|entry| entry.registration),
+                    .or_else(|| registrations.transfers.into_iter().next()),
             })
         }
         .await;
@@ -564,10 +568,14 @@ impl BackupService {
                 }
                 result
             }
-            Request::MarkDeleted { account, placement } => self
-                .check_account(Some(&account))
-                .and_then(|()| Handle::current().block_on(self.store()?.mark_deleted(&placement)))
-                .map(|()| Reply::Deleted),
+            Request::MarkDeleted { account, placement } => {
+                self.mark_retired(&account, &placement, None)
+            }
+            Request::MarkExpired {
+                account,
+                placement,
+                expired_at_ms,
+            } => self.mark_retired(&account, &placement, Some(expired_at_ms)),
             Request::Get { id, hosted } => self
                 .check_source(hosted.as_ref())
                 .and_then(|source| self.lookup(id, source).map(Reply::Snapshot)),
@@ -576,6 +584,17 @@ impl BackupService {
                 .and_then(|source| self.list(cursor, source).map(Reply::List)),
         };
         result.unwrap_or_else(Reply::Error)
+    }
+
+    fn mark_retired(
+        &self,
+        account: &str,
+        placement: &Placement,
+        expires: Option<u64>,
+    ) -> Result<Reply, BackupError> {
+        self.check_account(Some(account))?;
+        Handle::current().block_on(self.store()?.mark_retired(placement, expires))?;
+        Ok(Reply::Deleted)
     }
 
     fn check_account(&self, account: Option<&str>) -> Result<(), BackupError> {
@@ -1152,8 +1171,12 @@ pub struct GarbageCollection {
 pub async fn collect_backup_garbage(
     retention_days: NonZeroU16,
     apply: bool,
+    host_id: Option<&str>,
 ) -> Result<GarbageCollection, BackupError> {
-    let config = Config::from_env()?.ok_or(BackupError::Disabled)?;
+    let mut config = Config::from_env()?.ok_or(BackupError::Disabled)?;
+    if apply {
+        config.host_id = cleanup_host(host_id)?.to_owned();
+    }
     let now = pp_vmm::unix_millis().map_err(|_| BackupError::Unavailable)?;
     S3::new(config)
         .await
@@ -1161,9 +1184,24 @@ pub async fn collect_backup_garbage(
         .await
 }
 
+fn cleanup_host(host: Option<&str>) -> Result<&str, BackupError> {
+    host.filter(|host| crate::runtime::hosted::identifier(host))
+        .ok_or(BackupError::Unavailable)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cleanup_apply_requires_an_explicit_valid_host() {
+        assert_eq!(cleanup_host(None), Err(BackupError::Unavailable));
+        assert_eq!(cleanup_host(Some("host 1")), Err(BackupError::Unavailable));
+        assert_eq!(
+            cleanup_host(Some("maintenance.example")),
+            Ok("maintenance.example")
+        );
+    }
 
     #[test]
     fn failed_resume_keeps_recovery_degraded_after_other_backups_succeed() {

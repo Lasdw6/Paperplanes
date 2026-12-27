@@ -136,7 +136,10 @@ The runtime bundle must include its compatibility
 manifest and support `paperplanes check-state`.
 The executor checks disk space for staging and rollback, makes and checks a
 SQLite backup with the runtime stopped, then runs the release's migration on
-a throwaway copy. Before reopening it checks the running versions, runtime
+a throwaway copy. This release migrates the live SQLite database. After a
+successful upgrade, the previous runtime cannot open the migrated database
+and manual downgrade is unsupported. The installer can still roll back a
+failed upgrade using its pre-upgrade backup. Before reopening it checks the running versions, runtime
 health, enrolled identity, sandbox ceiling, and Pilot readiness.
 
 Pilot's local admin socket must report `hosted-reconciled` as the fifth line of

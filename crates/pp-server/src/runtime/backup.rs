@@ -220,30 +220,39 @@ impl Runtime {
         }
     }
 
-    pub(super) fn record_backup_deletion(
-        &self,
-        target: &pp_api::hosted::Target,
-        deadline: Instant,
-    ) {
-        if !self.backup_policy().hosted {
-            return;
-        }
-        let Ok(generation) = target.generation.try_into() else {
-            return;
-        };
-        let result = self.backup_call_until(
-            Request::MarkDeleted {
-                account: target.account_id.clone(),
-                placement: crate::backup::Placement {
-                    sandbox_id: target.sandbox_id,
-                    generation,
+    pub(crate) fn flush_backup_retirements(&self) -> Result<(), RuntimeError> {
+        self.storage.require_available()?;
+        let due = self
+            .read_store()?
+            .due_backup_retirements(super::now_ms()?)?;
+        for event in due {
+            let generation = event
+                .generation
+                .try_into()
+                .map_err(|_| RuntimeError::Backup(BackupError::Corrupt))?;
+            let placement = crate::backup::Placement {
+                sandbox_id: event.sandbox_id,
+                generation,
+            };
+            let account = event.account_id;
+            let request = match event.expired_at_ms {
+                Some(expired_at_ms) => Request::MarkExpired {
+                    account,
+                    placement,
+                    expired_at_ms,
                 },
-            },
-            Some(deadline),
-        );
-        if let Err(error) = result {
-            tracing::warn!(sandbox = %target.sandbox_id, %error, "backup retention could not record deletion");
+                None => Request::MarkDeleted { account, placement },
+            };
+            let result = self.backup_call(request);
+            if matches!(result, Ok(Reply::Deleted)) {
+                self.store()?.acknowledge_backup_retirement(event.id)?;
+            } else {
+                self.store()?
+                    .defer_backup_retirement(event.id, super::now_ms()?)?;
+                tracing::warn!(sandbox = %event.sandbox_id, ?result, "backup retention marker will be retried");
+            }
         }
+        Ok(())
     }
 
     pub(super) fn take_stop_retry(&self, id: Uuid) -> bool {

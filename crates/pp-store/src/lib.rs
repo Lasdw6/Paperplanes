@@ -4,8 +4,8 @@ mod hosted;
 mod hosted_data;
 mod teardown_fence;
 pub use hosted::{
-    HostedAdmission, HostedCapacityUsage, HostedDisk, HostedLeaseChange, HostedLimits,
-    HostedMutation, HostedReceipt, HostedRecord,
+    BackupRetirement, HostedAdmission, HostedCapacityUsage, HostedDisk, HostedLeaseChange,
+    HostedLimits, HostedMutation, HostedReceipt, HostedRecord,
 };
 pub use hosted_data::{JournalUpdate, NonceUse, ProofUse};
 pub use teardown_fence::{
@@ -27,7 +27,7 @@ use std::time::{Duration, Instant};
 use thiserror::Error;
 use uuid::Uuid;
 
-pub const SCHEMA_VERSION: u32 = 10;
+pub const SCHEMA_VERSION: u32 = 11;
 const IDEMPOTENCY_TTL_MS: u64 = 24 * 60 * 60 * 1_000;
 const SANDBOX_COLUMNS: &str = "id, profile_id, template_id, node_id,     CASE WHEN dead = 1 THEN 'dead' ELSE state END, labels, created_at_ms";
 const BUSY_TIMEOUT: Duration = Duration::from_secs(3);
@@ -275,7 +275,7 @@ impl Store {
         db.pragma_update(None, "foreign_keys", true)?;
         let version = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
         match version {
-            0..=9 => {
+            0..=10 => {
                 let tx = db.transaction()?;
                 if version == 0 {
                     tx.execute_batch(include_str!("../migrations/0001_initial.sql"))?;
@@ -321,6 +321,7 @@ impl Store {
                 if version < 10 {
                     tx.execute_batch(include_str!("../migrations/0010_hosted_boot.sql"))?;
                 }
+                tx.execute_batch(include_str!("../migrations/0011_backup_retirements.sql"))?;
                 tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
                 tx.commit()?;
             }

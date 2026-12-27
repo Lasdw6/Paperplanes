@@ -66,6 +66,24 @@ pub struct BackupRegistration {
     pub holder: Uuid,
     /// Age when observed. Null for registrations created without a timestamp.
     pub age_seconds: Option<u64>,
+    /// Identity of the process that registered this operation, when available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<BackupOwner>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize, ToSchema)]
+pub struct BackupOwner {
+    pub host_id: String,
+    pub boot_id: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process: Option<BackupProcess>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize, ToSchema)]
+pub struct BackupProcess {
+    pub pid: u32,
+    pub start_ticks: u64,
+    pub pid_namespace: u64,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize, ToSchema)]

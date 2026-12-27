@@ -989,11 +989,7 @@ impl Runtime {
             &digest,
         );
         match store.hosted_receipt(receipt)? {
-            HostedReceipt::Complete(outcome) => {
-                drop(store);
-                self.record_backup_deletion(&request.target, deadline);
-                return Ok(outcome);
-            }
+            HostedReceipt::Complete(outcome) => return Ok(outcome),
             HostedReceipt::Conflict => return Ok(reject("operation_conflict")),
             HostedReceipt::Missing => {
                 if Instant::now() >= deadline {
@@ -1023,7 +1019,6 @@ impl Runtime {
             observed_at: from_ms(now_ms()?)?,
         };
         self.store()?.finish_hosted_delete(id, receipt, &outcome)?;
-        self.record_backup_deletion(&request.target, deadline);
         Ok(outcome)
     }
 

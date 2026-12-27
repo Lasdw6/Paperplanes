@@ -39,6 +39,15 @@ pub enum HostedDisk {
     Released,
 }
 
+#[derive(Debug)]
+pub struct BackupRetirement {
+    pub id: i64,
+    pub account_id: String,
+    pub sandbox_id: Uuid,
+    pub generation: u64,
+    pub expired_at_ms: Option<u64>,
+}
+
 pub struct HostedRecord {
     pub sandbox: HostedSandbox,
     pub grant: Option<ContinuationGrant>,
@@ -607,8 +616,59 @@ impl Store {
             "DELETE FROM hosted_mutations WHERE account_id=?1 AND host_id=?2 AND purpose='disk-release' AND resource_id=?3",
             params![mutation.account_id, mutation.host_id, id.to_string()],
         )?;
+        tx.execute(
+            "INSERT OR IGNORE INTO backup_retirements
+             (runtime_account_id, account_id, sandbox_id, generation, expiry_ms)
+             SELECT runtime_account_id, account_id, sandbox_id,
+                    json_extract(summary, '$.target.generation'), 0
+             FROM hosted_sandboxes
+             WHERE runtime_account_id=?1 AND account_id=?2 AND host_id=?3 AND sandbox_id=?4
+               AND json_extract(summary, '$.state')='deleted'",
+            params![self.account_id, mutation.account_id, mutation.host_id, id],
+        )?;
         save_receipt(&tx, mutation, Some(serde_json::to_string(outcome)?))?;
         tx.commit()?;
+        Ok(())
+    }
+
+    pub fn due_backup_retirements(&self, now_ms: u64) -> Result<Vec<BackupRetirement>, StoreError> {
+        let now_ms = i64::try_from(now_ms).map_err(|_| StoreError::Timestamp)?;
+        Ok(self
+            .db
+            .prepare_cached(
+                "SELECT id, account_id, sandbox_id, generation, expiry_ms FROM backup_retirements
+             WHERE runtime_account_id=?1 AND next_attempt_ms<=?2
+             ORDER BY next_attempt_ms, id LIMIT 8",
+            )?
+            .query_map(params![self.account_id, now_ms], |row| {
+                let expiry = row.get::<_, i64>(4)? as u64;
+                Ok(BackupRetirement {
+                    id: row.get(0)?,
+                    account_id: row.get(1)?,
+                    sandbox_id: row.get(2)?,
+                    generation: row.get::<_, i64>(3)? as u64,
+                    expired_at_ms: (expiry != 0).then_some(expiry),
+                })
+            })?
+            .collect::<Result<_, _>>()?)
+    }
+
+    pub fn acknowledge_backup_retirement(&self, id: i64) -> Result<(), StoreError> {
+        self.db.execute(
+            "DELETE FROM backup_retirements WHERE runtime_account_id=?1 AND id=?2",
+            params![self.account_id, id],
+        )?;
+        Ok(())
+    }
+
+    pub fn defer_backup_retirement(&self, id: i64, now_ms: u64) -> Result<(), StoreError> {
+        let now_ms = i64::try_from(now_ms).map_err(|_| StoreError::Timestamp)?;
+        self.db.execute(
+            "UPDATE backup_retirements SET next_attempt_ms=?3 + MIN(300000, 5000 << MIN(attempts, 6)),
+                    attempts=MIN(attempts + 1, 6)
+             WHERE runtime_account_id=?1 AND id=?2",
+            params![self.account_id, id, now_ms],
+        )?;
         Ok(())
     }
 
@@ -658,15 +718,33 @@ impl Store {
     pub fn set_hosted_disk(&self, target: &Target, disk: HostedDisk) -> Result<(), StoreError> {
         if disk == HostedDisk::Released {
             let tx = self.db.unchecked_transaction()?;
-            tx.execute(
+            let released = tx.execute(
                 "UPDATE hosted_attempts AS a SET disk_mib=0
                  WHERE a.runtime_account_id=?1 AND a.account_id=?2 AND a.host_id=?3 AND a.sandbox_id=?4
+                   AND a.disk_mib>0
                    AND EXISTS (SELECT 1 FROM hosted_sandboxes h WHERE h.runtime_account_id=a.runtime_account_id
                      AND h.account_id=a.account_id AND h.host_id=a.host_id AND h.sandbox_id=a.sandbox_id
                      AND json_extract(h.summary,'$.target.generation')=?5
                      AND json_extract(h.summary,'$.state') IN ('expired','stopped'))",
                 params![self.account_id,target.account_id,target.host_id,target.sandbox_id,target.generation as i64],
             )?;
+            if released != 0 {
+                tx.execute(
+                    "INSERT OR IGNORE INTO backup_retirements
+                     (runtime_account_id, account_id, sandbox_id, generation, expiry_ms)
+                     SELECT runtime_account_id, account_id, sandbox_id, ?5, expires_at_ms
+                     FROM hosted_sandboxes
+                     WHERE runtime_account_id=?1 AND account_id=?2 AND host_id=?3 AND sandbox_id=?4
+                       AND json_extract(summary, '$.state')='expired' AND expires_at_ms>0",
+                    params![
+                        self.account_id,
+                        target.account_id,
+                        target.host_id,
+                        target.sandbox_id,
+                        target.generation as i64
+                    ],
+                )?;
+            }
             tx.execute(
                 "DELETE FROM hosted_mutations WHERE account_id=?1 AND host_id=?2 AND purpose='disk-release' AND resource_id=?3 AND mutation_id=?4",
                 params![target.account_id,target.host_id,target.sandbox_id.to_string(),target.generation.to_string()],

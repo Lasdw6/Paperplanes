@@ -1362,6 +1362,41 @@ components:
             - type: 'null'
             - $ref: '#/components/schemas/BackupSettings'
               description: Effective nonsecret host settings for a configured backup service.
+    BackupOwner:
+      type: object
+      required:
+      - host_id
+      properties:
+        boot_id:
+          type:
+          - string
+          - 'null'
+          format: uuid
+        host_id:
+          type: string
+        process:
+          oneOf:
+          - type: 'null'
+          - $ref: '#/components/schemas/BackupProcess'
+    BackupProcess:
+      type: object
+      required:
+      - pid
+      - start_ticks
+      - pid_namespace
+      properties:
+        pid:
+          type: integer
+          format: int32
+          minimum: 0
+        pid_namespace:
+          type: integer
+          format: int64
+          minimum: 0
+        start_ticks:
+          type: integer
+          format: int64
+          minimum: 0
     BackupRegistration:
       type: object
       required:
@@ -1378,6 +1413,11 @@ components:
           type: string
           format: uuid
           description: Unique ID of the registered operation.
+        owner:
+          oneOf:
+          - type: 'null'
+          - $ref: '#/components/schemas/BackupOwner'
+            description: Identity of the process that registered this operation, when available.
     BackupSettings:
       type: object
       required:
