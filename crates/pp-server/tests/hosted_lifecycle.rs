@@ -1790,6 +1790,32 @@ async fn a_retained_disk_finishes_its_owed_backup_after_the_runtime_reopens() {
 }
 
 #[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_completed_capture_cannot_release_a_retained_disk_during_cutover() {
+    let hold = "PP_ADDITIONAL_RETAINED_CUTOVER_HOLD";
+    if std::env::var_os(hold).is_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "a_completed_capture_cannot_release_a_retained_disk_during_cutover",
+                "--nocapture",
+            ])
+            .env(hold, dir.path().join("retained-cutover.json"))
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed; 0 failed"),
+            "{stdout}{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+    check_stop_disk_case(StopDiskCase::ArchiveAcrossRestart).await;
+}
+
+#[cfg(target_os = "linux")]
 async fn check_stop_disk_case(case: StopDiskCase) {
     use StopDiskCase::*;
     use axum::{Json, routing::post};
@@ -1949,6 +1975,30 @@ async fn check_stop_disk_case(case: StopDiskCase) {
         assert_eq!(retained.sandbox.target, ready.target);
         assert_eq!(retained.sandbox.state, wire::SandboxState::Expired);
         old_snapshot.lock().unwrap()["status"] = json!("complete");
+        let store = if let Some(hold) = std::env::var_os("PP_ADDITIONAL_RETAINED_CUTOVER_HOLD") {
+            std::fs::write(&hold, b"operation").unwrap();
+            let app = open_stop_capture_fixture(&path, uid, store, true)
+                .await
+                .unwrap();
+            drop(app);
+            let store = open_store(&db).await;
+            assert_eq!(attempts.load(Ordering::SeqCst), 0);
+            assert_eq!(
+                store.hosted_disk(&ready.target).unwrap(),
+                HostedDisk::Capture(Some(capture))
+            );
+            assert_eq!(
+                store
+                    .hosted_capacity_usage("acme", "host-1", "local-firecracker", "agent")
+                    .unwrap()
+                    .disk_mib,
+                u64::from(hosted_disk_mib())
+            );
+            std::fs::remove_file(hold).unwrap();
+            store
+        } else {
+            store
+        };
         let app = open_stop_capture_fixture(&path, uid, store, true)
             .await
             .unwrap();

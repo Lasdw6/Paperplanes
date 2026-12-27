@@ -539,17 +539,84 @@ def read_archive_record(path):
         return json.load(source)
 
 
-def check_retained_archive(path, sandbox, disk_mib, expires_at_ms):
+def retained_hold_path():
+    return CONFIG / "retained-cutover.json"
+
+
+def retained_hold_owner():
+    path = retained_hold_path()
+    try:
+        operation = read_archive_record(path)
+    except FileNotFoundError:
+        return None
+    if not isinstance(operation, str) or not OP_ID.fullmatch(operation):
+        raise RetainedArchiveUncertain(f"{path}: invalid retained cutover operation ID")
+    return operation
+
+
+def clear_retained_hold(operation):
+    owner = retained_hold_owner()
+    if owner is None:
+        return
+    if owner != operation:
+        raise RetainedArchiveUncertain(f"{retained_hold_path()}: held by host operation {owner}")
+    retained_hold_path().unlink()
+    sync_directory(CONFIG)
+
+
+def clear_orphaned_retained_hold(operation):
+    if not OP_ID.fullmatch(operation):
+        raise ValueError("Expected the operation ID printed in the retained cutover hold")
+    if any((STATE / name).exists() for name in ("active.json", "active-v2.json")):
+        raise RuntimeError("Resume or recover the active host operation before clearing its hold")
+    work = STATE / "work" / operation
+    status = STATE / "status" / f"{operation}.json"
+    if work.exists() or (status.exists() and json.loads(status.read_text()) not in TERMINAL - {"recovery_required"}):
+        raise RuntimeError("Recover the unfinished host operation before clearing its hold")
+    clear_retained_hold(operation)
+
+
+def supports_retained_hold(binary):
+    result = subprocess.run((binary, "version", "--retained-cutover-hold"),
+                            check=False, capture_output=True, text=True, timeout=15)
+    return result.returncode == 0 and result.stdout.strip() == "1"
+
+
+def retained_hold_supported(work):
+    if not (work / "paperplanes").is_file():
+        return False
+    return (supports_retained_hold(BIN / "paperplanes")
+            and supports_retained_hold(work / "paperplanes"))
+
+
+RETAINED_SCHEMA_GUIDANCE = (
+    "retaining disks requires the same SQLite schema and node protocol. "
+    "Let the final backup finish or configure a working backup bucket. "
+    "If the backup is done, enable finished-disk release. "
+    "Deleting the sandbox gives up its final state."
+)
+
+
+def check_retained_archive(path, sandbox, disk_mib):
     info = path.lstat()
     if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o022:
         raise ValueError(f"{path}: invalid retained sandbox directory")
-    marker = read_archive_record(path / "retain.json")
-    lease = marker["lease"]
-    if (marker["sandbox_id"] != sandbox or type(marker["disk_mib"]) is not int
-            or not disk_mib <= marker["disk_mib"] < (1 << 64)
-            or type(lease["revision"]) is not int or lease["revision"] < 1
-            or type(lease["expires_at_ms"]) is not int or lease["expires_at_ms"] != expires_at_ms):
-        raise ValueError(f"{path}: retained disk or lease does not match the runtime catalog")
+    marker_path = path / "retain.json"
+    try:
+        marker = read_archive_record(marker_path)
+    except ValueError as error:
+        raise ValueError(f"{marker_path}: {error}") from error
+    if not isinstance(marker, dict):
+        raise ValueError(f"{marker_path}: expected a retained disk record")
+    lease = marker.get("lease")
+    if not isinstance(lease, dict):
+        raise ValueError(f"{marker_path}: missing or invalid lease")
+    if (type(lease.get("revision")) is not int or not 1 <= lease["revision"] < (1 << 64)
+            or type(lease.get("expires_at_ms")) is not int or not 1 <= lease["expires_at_ms"] < (1 << 64)):
+        raise ValueError(f"{marker_path}: invalid lease revision or expiry")
+    if (marker.get("sandbox_id") != sandbox or type(marker.get("disk_mib")) is not int
+            or not disk_mib <= marker["disk_mib"] < (1 << 64)):
+        raise ValueError(f"{marker_path}: retained disk does not match the runtime catalog")
     record = read_archive_record(path / "vm.json")
     instance = UUID(record["id"])
     if instance.int == 0 or str(instance) != record["id"]:
@@ -573,7 +640,7 @@ def check_retained_archive(path, sandbox, disk_mib, expires_at_ms):
         raise ValueError(f"{writable}: missing or invalid retained writable disk")
 
 
-def blockers(*, include_node=True, release=None, reasons=None):
+def blockers(*, include_node=True, release=None, hold_supported=False, reasons=None):
     # Use one database snapshot for quota, lease intents and catalog ownership.
     with open_db(DATABASE) as db:
         db.execute("BEGIN")
@@ -585,7 +652,7 @@ def blockers(*, include_node=True, release=None, reasons=None):
             SELECT s.id, s.node_id, s.dead, s.ready, s.deleted, s.reclaiming,
                 CASE WHEN json_valid(s.labels) THEN json_type(s.labels, '$."ppr.ignore"') IS NOT NULL
                      ELSE 1 END AS protected,
-                h.account_id, h.host_id, h.summary, h.expires_at_ms, h.expiry_pending,
+                h.account_id, h.host_id, h.summary, h.expiry_pending,
                 a.disk_mib, l.sandbox_id IS NOT NULL AS pending_lease,
                 e.account_id IS NOT NULL AS enrolled
             FROM sandboxes s LEFT JOIN hosted_sandboxes h
@@ -648,7 +715,9 @@ def blockers(*, include_node=True, release=None, reasons=None):
                 if path is None:
                     raise ValueError("stopped sandbox has a disk charge but no retained archive")
                 if not allow_retained:
-                    raise ValueError(f"{path}: retaining disks requires the same SQLite schema and node protocol")
+                    raise ValueError(f"{path}: {RETAINED_SCHEMA_GUIDANCE}")
+                if not hold_supported:
+                    raise ValueError(f"{path}: the installed and candidate runtimes must both support the retained cutover hold")
                 receipt = db.execute("""
                     SELECT outcome FROM hosted_mutations WHERE account_id = ? AND host_id = ?
                     AND purpose = 'disk-release' AND resource_id = ? AND mutation_id = ?
@@ -662,7 +731,7 @@ def blockers(*, include_node=True, release=None, reasons=None):
                         if capture is not None and (not isinstance(capture, str)
                                                     or str(UUID(capture)) != capture or UUID(capture).int == 0):
                             raise ValueError("invalid final capture receipt")
-                check_retained_archive(path, sandbox, record["disk_mib"], record["expires_at_ms"])
+                check_retained_archive(path, sandbox, record["disk_mib"])
             except (OSError, TypeError, ValueError, AttributeError, KeyError) as error:
                 retained += 1
                 note(f"{sandbox}: {error}")
@@ -969,10 +1038,10 @@ def restore_database(original):
     atomic(DATABASE, prepare, 0o600)
 
 
-def check_offline_archives(release):
+def check_offline_archives(release, *, hold_supported):
     reasons = []
     try:
-        counts = blockers(include_node=False, release=release, reasons=reasons)
+        counts = blockers(include_node=False, release=release, hold_supported=hold_supported, reasons=reasons)
     except OP_ERRORS as error:
         raise RetainedArchiveUncertain(f"Could not verify retained archives before restart: {error}") from error
     if any(counts.values()):
@@ -998,10 +1067,12 @@ def restore(work, releases, baseline):
             path.unlink(missing_ok=True)
             sync_directory(path.parent)
     if "runtime" in releases:
-        if (STATE / "runtime-offline").exists():
-            # A schema-changing cutover never admits retained disks. A same-schema
-            # rollback can validate them against the live authorization catalog.
-            check_offline_archives(ReleaseCompat.load(work / "upgrade-compat.json"))
+        if "runtime" in restore_files:
+            owner = retained_hold_owner()
+            if owner is not None and owner != work.name:
+                raise RetainedArchiveUncertain(f"{retained_hold_path()}: held by host operation {owner}")
+            check_offline_archives(ReleaseCompat.load(work / "upgrade-compat.json"),
+                                   hold_supported=owner == work.name)
         start_runtime()
     if "pilot" in restore_files:
         run("systemctl", "restart", PILOT)
@@ -1013,11 +1084,12 @@ def apply(work, releases, baseline, progress, expired):
         progress("staging")
         return False
     if "runtime" in releases:
+        hold_supported = retained_hold_supported(work)
         prevent_runtime_start()
         run("systemctl", "stop", SERVER)
         release = ReleaseCompat.load(work / "upgrade-compat.json")
         reasons = []
-        counts = blockers(release=release, reasons=reasons)
+        counts = blockers(release=release, hold_supported=hold_supported, reasons=reasons)
         if any(counts.values()) or expired():
             for reason in reasons:
                 print(f"Runtime cutover is waiting: {reason}", file=sys.stderr)
@@ -1025,9 +1097,8 @@ def apply(work, releases, baseline, progress, expired):
             progress("draining")
             return False
         run("systemctl", "stop", SOCKET, NODE)
-        # Startup would consume a parked deletion receipt. Inspect again once
-        # both services are stopped and leave restart fenced if storage changed.
-        check_offline_archives(release)
+        # Inspect again after the old processes can no longer mutate storage.
+        check_offline_archives(release, hold_supported=hold_supported)
         preflight_space(work, releases)
         original = work / "old-runtime.sqlite3"
         backup_database(original)
@@ -1036,6 +1107,12 @@ def apply(work, releases, baseline, progress, expired):
             start_runtime()
             progress("draining")
             return False
+        holding_retained = bool(retained_archive_entries())
+        if holding_retained:
+            protected_directory(CONFIG)
+            if retained_hold_owner() is not None:
+                raise RetainedArchiveUncertain(f"{retained_hold_path()}: another retained cutover hold exists")
+            save(retained_hold_path(), work.name, 0o644)
         save(work / "db-ready", True)
         install(BIN / "paperplanes", work / "paperplanes", 0o755)
         install(ASSETS / "linux-x86_64.vmlinux", work / "vmlinux", 0o644)
@@ -1045,6 +1122,8 @@ def apply(work, releases, baseline, progress, expired):
         atomic(RUNTIME / "release", lambda temp: temp.write_text(releases["runtime"]["tag"] + "\n"), 0o644)
         if (work / "release-keys.json").is_file():
             install(RELEASE_KEYS, work / "release-keys.json", 0o600)
+        if holding_retained:
+            check_offline_archives(release, hold_supported=True)
         start_runtime()
     if "pilot" in releases:
         save(work / "pilot-ready", True)
@@ -1120,8 +1199,10 @@ def execute(request, *, accepted_deadline=None):
             cutoff = (json.loads(marker.read_text()) + MAX_DRAIN_SECONDS) * 1000
         return cutoff is not None and time.time() * 1000 >= cutoff
 
-    def finish(phase, reason, counts=None, await_pilot=False):
+    def finish(phase, reason, counts=None, await_pilot=False, blocker_reasons=()):
         result = {"phase": phase, "reason": reason, "blockers": counts}
+        if blocker_reasons:
+            result["blocker_reasons"] = blocker_reasons
         if await_pilot:
             result["await_pilot"] = True
         save(final, result)
@@ -1134,7 +1215,8 @@ def execute(request, *, accepted_deadline=None):
         if result["phase"] == "rolling_back":
             recover(result["reason"])
             return
-        await_pilot = result.pop("await_pilot", False)
+        committed = (work / "committed").exists()
+        await_pilot = result.pop("await_pilot", False) and not committed
         reopened = work / "reopened.json"
 
         def reopen_pending(error):
@@ -1196,6 +1278,21 @@ def execute(request, *, accepted_deadline=None):
                 save(final, result)
 
         try:
+            if "runtime" in releases and result["phase"] in {"succeeded", "rolled_back"}:
+                owner = retained_hold_owner()
+                if owner is not None and owner != operation:
+                    raise RetainedArchiveUncertain(f"{retained_hold_path()}: held by host operation {owner}")
+                if owner == operation and result["phase"] == "succeeded" and not committed:
+                    try:
+                        check_offline_archives(ReleaseCompat.load(work / "upgrade-compat.json"),
+                                               hold_supported=True)
+                    except RetainedArchiveUncertain as error:
+                        begin_rollback(str(error))
+                        return
+                    # Recovery must now finish forward, even if clearing the
+                    # hold or reopening admissions is interrupted.
+                    save(work / "committed", True)
+                clear_retained_hold(operation)
             if needs_reopen:
                 fd = os.open(SPOT_LOCK, os.O_CREAT | os.O_NOFOLLOW | os.O_RDWR, 0o600)
                 with os.fdopen(fd, "wb") as lock:
@@ -1224,19 +1321,25 @@ def execute(request, *, accepted_deadline=None):
 
     def cancel():
         counts = None
+        reasons = []
         if "runtime" in releases:
             release = None
+            capable = False
             try:
                 manifest = work / "upgrade-compat.json"
                 release = ReleaseCompat.load(manifest) if manifest.exists() else None
-                counts = blockers(release=release)
+                capable = retained_hold_supported(work) if release is not None else False
+                counts = blockers(release=release, hold_supported=capable, reasons=reasons)
             except OP_ERRORS as error:
                 print(f"Host operation {operation} could not count deadline blockers: {error}", file=sys.stderr)
                 try:
-                    counts = blockers(include_node=False, release=release)
-                except OP_ERRORS:
-                    pass
-        finish("failed", "deadline_expired", counts)
+                    reasons.clear()
+                    counts = blockers(include_node=False, release=release,
+                                      hold_supported=capable, reasons=reasons)
+                except OP_ERRORS as fallback:
+                    reasons.append(str(fallback))
+        reason = f"deadline_expired: {reasons[0]}" if reasons else "deadline_expired"
+        finish("failed", reason, counts, blocker_reasons=reasons)
 
     def recover(reason):
         try:
@@ -1249,6 +1352,8 @@ def execute(request, *, accepted_deadline=None):
         finish("rolled_back", reason, await_pilot=touched_files)
 
     def begin_rollback(reason):
+        if (work / "committed").exists():
+            return
         save(final, {"phase": "rolling_back", "reason": reason})
         if request.get("protocol") == PROTOCOL:
             progress("rolling_back")
@@ -1331,7 +1436,7 @@ def execute(request, *, accepted_deadline=None):
                 return
             reasons = []
             release = ReleaseCompat.load(work / "upgrade-compat.json")
-            counts = blockers(release=release, reasons=reasons)
+            counts = blockers(release=release, hold_supported=retained_hold_supported(work), reasons=reasons)
             if request.get("protocol") == PROTOCOL:
                 result = {"phase": "draining", "blockers": counts, "admission": "drained"}
                 if reasons:
@@ -1358,7 +1463,10 @@ def execute(request, *, accepted_deadline=None):
         elif expired():
             cancel()
     except RetainedArchiveUncertain as error:
-        recovery_required(error)
+        if not (work / "db-ready").exists() and (STATE / "runtime-offline").exists():
+            begin_rollback(str(error))
+        else:
+            recovery_required(error)
     except OP_ERRORS as error:
         print(f"Host operation {operation} failed: {error}", file=sys.stderr)
         if final.exists():
@@ -1545,6 +1653,11 @@ def poll_inbox():
         record = json.loads(active.read_text())
         request, accepted_deadline = record["request"], record["deadline_ms"]
     else:
+        owner = retained_hold_owner()
+        if owner is not None:
+            print(f"{retained_hold_path()}: orphaned hold for {owner}. Verify the archive and catalog, then run "
+                  f"sudo paperplanes-host-ops --clear-retained-hold {owner}", file=sys.stderr)
+            return
         if complete_executor_update():
             return
         request = read_request()
@@ -1572,11 +1685,12 @@ def poll_inbox():
 
 if __name__ == "__main__":
     args = sys.argv[1:]
-    if os.geteuid() != 0 or args not in ([], ["--enable"], ["--enable", "--guided"], ["--self-check"]):
-        sys.exit("Usage: sudo paperplanes-host-ops [--enable [--guided]]")
+    clear_hold = len(args) == 2 and args[0] == "--clear-retained-hold"
+    if os.geteuid() != 0 or (not clear_hold and args not in ([], ["--enable"], ["--enable", "--guided"], ["--self-check"])):
+        sys.exit("Usage: sudo paperplanes-host-ops [--enable [--guided] | --clear-retained-hold OPERATION]")
     if args == ["--self-check"]:
         executor_self_check()
-    elif args:
+    elif args and not clear_hold:
         guided = "--guided" in args
         if guided:
             data = sys.stdin.buffer.read(16385)
@@ -1584,7 +1698,7 @@ if __name__ == "__main__":
                 sys.exit("Guided host operations configuration is too large")
             prepare_guided_setup(json.loads(data))
         enable(guided=guided)
-    elif STATE.is_dir():
+    elif clear_hold or STATE.is_dir():
         protected_directory(STATE)
         fd = os.open(STATE / "executor.lock", os.O_CREAT | os.O_NOFOLLOW | os.O_WRONLY, 0o600)
         with os.fdopen(fd, "wb") as lock:
@@ -1592,4 +1706,7 @@ if __name__ == "__main__":
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
                 sys.exit(0)
-            poll_inbox()
+            if clear_hold:
+                clear_orphaned_retained_hold(args[1])
+            else:
+                poll_inbox()

@@ -135,15 +135,16 @@ class CutoverTest(unittest.TestCase):
         self.host_config = directory / "hosted.json"
         self.host_config.write_text(json.dumps({"enrollment": {"account_id": "a", "host_id": "h"}}))
         self.enterContext(patch.multiple(
-            ops, STATE=self.state, HOST_CONFIG=self.host_config, DATABASE=db_path, RUNTIME=directory, BIN=directory, ASSETS=directory,
+            ops, STATE=self.state, CONFIG=directory, HOST_CONFIG=self.host_config, DATABASE=db_path, RUNTIME=directory, BIN=directory, ASSETS=directory,
             SYSTEMD=directory, SPOT=directory / "spot", SPOT_LOCK=directory / "spot.lock",
             sandbox_path=Mock(return_value=self.sandboxes),
-            check_pins=Mock(return_value=set()), stage=self.stage,
+            check_pins=Mock(return_value=set()), stage=self.stage, supports_retained_hold=Mock(return_value=True),
             enrollment_state=Mock(return_value={"identity": {}}), version=Mock(return_value="1.0.0"),
             node_call=Mock(return_value=EMPTY_NODE), probe_pilot=Mock(return_value=True),
             run=self.systemctl, wait_healthy=self.healthy, test_migration=self.migration, cordon=self.cordon,
         ))
         self.enterContext(patch.object(ops.shutil, "chown"))
+        self.enterContext(patch.object(ops, "protected_directory"))
         for path in (directory / "paperplanes", directory / "pilot", directory / "release"):
             path.write_bytes(OLD)
         with ops.open_db(db_path, "rwc") as db:
@@ -361,7 +362,7 @@ class CutoverTest(unittest.TestCase):
         with ops.open_db(ops.DATABASE, "rw") as db, db:
             db.execute("INSERT INTO hosted_lease_changes VALUES ('a','h',?,'a','{}')", (sandbox.bytes,))
         reasons = []
-        self.assertEqual(ops.blockers(release=self.release_manifest(), reasons=reasons)["active"], 1)
+        self.assertEqual(ops.blockers(hold_supported=True, release=self.release_manifest(), reasons=reasons)["active"], 1)
         self.assertIn(str(sandbox), " ".join(reasons))
         self.execute()
         self.assertEqual(self.phase(), "draining")
@@ -375,27 +376,27 @@ class CutoverTest(unittest.TestCase):
                         replace(current, node_protocol="v2")):
             with self.subTest(release=release):
                 reasons = []
-                self.assertEqual(ops.blockers(release=release, reasons=reasons)["retained"], 1)
+                self.assertEqual(ops.blockers(hold_supported=True, release=release, reasons=reasons)["retained"], 1)
                 self.assertIn(str(archive), reasons[0])
                 self.assertIn("same SQLite schema and node protocol", reasons[0])
 
     def test_retained_archive_must_match_its_vm_owner_and_disk_size(self):
         sandbox, archive = self.seed_retained_disk()
         release = self.release_manifest()
-        self.assertEqual(ops.blockers(release=release)["retained"], 0)
+        self.assertEqual(ops.blockers(hold_supported=True, release=release)["retained"], 0)
         vm = json.loads((archive / "vm.json").read_text())
         ops.save(archive / "vm.json", {**vm, "owner": {"sandbox": str(uuid4())}})
         reasons = []
-        self.assertEqual(ops.blockers(release=release, reasons=reasons)["retained"], 1)
+        self.assertEqual(ops.blockers(hold_supported=True, release=release, reasons=reasons)["retained"], 1)
         self.assertIn(str(sandbox), reasons[0])
         self.assertIn("another sandbox", reasons[0])
         ops.save(archive / "vm.json", vm)
         (archive / "root" / "rootfs-upper.ext4").write_bytes(b"truncated")
         reasons = []
-        self.assertEqual(ops.blockers(release=release, reasons=reasons)["retained"], 1)
+        self.assertEqual(ops.blockers(hold_supported=True, release=release, reasons=reasons)["retained"], 1)
         self.assertIn("invalid retained writable disk", reasons[0])
 
-    def test_an_archive_deletion_receipt_after_node_stop_keeps_restart_fenced(self):
+    def test_an_archive_deletion_receipt_before_cutover_restarts_untouched_runtime(self):
         _, archive = self.seed_retained_disk()
         tombstone = archive.with_suffix(".delete.json")
 
@@ -405,13 +406,180 @@ class CutoverTest(unittest.TestCase):
 
         self.systemctl.side_effect = changed_archive
         self.execute()
+        self.assertEqual(self.phase(), "rolled_back")
+        self.assertIn(str(tombstone), json.loads(self.result.read_text())["reason"])
+        self.assertFalse((self.state / "runtime-offline").exists())
+        self.assertEqual(self.runtime.read_bytes(), OLD)
+        self.assertTrue(tombstone.exists())
+        self.assertTrue(archive.is_dir())
+        self.assertTrue(any(call.args[:2] == ("systemctl", "start")
+                            for call in self.systemctl.call_args_list))
+
+    def test_rollback_stays_offline_if_deletion_is_partly_finished_after_cutover(self):
+        _, archive = self.seed_retained_disk()
+        tombstone = archive.with_suffix(".delete.json")
+
+        def fail_after_delete(*_, rollback=False):
+            self.assertFalse(rollback)
+            self.assertEqual(ops.retained_hold_owner(), OPERATION)
+            tombstone.write_bytes((archive / "retain.json").read_bytes())
+            archive.rename(archive.with_suffix(".deleting"))
+            raise RuntimeError("candidate verification failed")
+
+        self.healthy.side_effect = fail_after_delete
+        self.execute()
         self.assertEqual(self.phase(), "recovery_required")
         self.assertIn(str(tombstone), json.loads(self.result.read_text())["reason"])
         self.assertTrue((self.state / "runtime-offline").exists())
+        self.assertEqual(ops.retained_hold_owner(), OPERATION)
         self.assertTrue(tombstone.exists())
-        self.assertTrue(archive.is_dir())
+        self.assertEqual(sum(call.args[:2] == ("systemctl", "start")
+                             for call in self.systemctl.call_args_list), 1)
+
+    def test_archive_change_after_replacing_files_keeps_restart_fenced(self):
+        _, archive = self.seed_retained_disk()
+        tombstone = archive.with_suffix(".delete.json")
+        install = ops.install
+
+        def install_then_change_archive(path, source, mode):
+            install(path, source, mode)
+            if path == self.runtime and path.read_bytes() == NEW:
+                tombstone.write_bytes((archive / "retain.json").read_bytes())
+
+        with patch.object(ops, "install", side_effect=install_then_change_archive):
+            self.execute()
+        self.assertEqual(self.phase(), "recovery_required")
+        self.assertEqual(self.runtime.read_bytes(), NEW)
+        self.assertEqual(ops.retained_hold_owner(), OPERATION)
+        self.assertTrue((self.state / "runtime-offline").exists())
+        self.assertIn(str(tombstone), json.loads(self.result.read_text())["reason"])
         self.assertFalse(any(call.args[:2] == ("systemctl", "start")
                              for call in self.systemctl.call_args_list))
+
+    def test_cutover_refuses_retained_disks_when_either_binary_lacks_the_hold(self):
+        self.seed_retained_disk()
+        for unsupported in (OLD, NEW):
+            with self.subTest(unsupported=unsupported):
+                ops.supports_retained_hold.side_effect = lambda path: path.read_bytes() != unsupported
+                self.execute()
+                self.assertEqual(self.phase(), "draining")
+                self.assertEqual(self.runtime.read_bytes(), OLD)
+                self.assertIsNone(ops.retained_hold_owner())
+
+    @unittest.skipUnless(hasattr(os, "fork"), "requires an isolated executor process")
+    def test_sigkill_after_commit_finishes_forward_before_reopening(self):
+        sandbox, archive = self.seed_retained_disk()
+        before = self.retained_state(sandbox, archive)
+        save = ops.save
+
+        def kill_after_commit(path, value, mode=0o600):
+            save(path, value, mode)
+            if path.name == "committed":
+                self.assertEqual(ops.retained_hold_owner(), OPERATION)
+                os.kill(os.getpid(), signal.SIGKILL)
+
+        child = os.fork()
+        if child == 0:
+            try:
+                with patch.object(ops, "save", side_effect=kill_after_commit):
+                    self.execute()
+            finally:
+                os._exit(1)
+        _, status = os.waitpid(child, 0)
+        self.assertEqual(os.waitstatus_to_exitcode(status), -signal.SIGKILL)
+        self.assertEqual(ops.retained_hold_owner(), OPERATION)
+        self.assertTrue(ops.already_draining())
+        with patch.object(ops, "restore", side_effect=AssertionError("attempted post-commit rollback")):
+            self.execute()
+        self.assertEqual(self.phase(), "succeeded")
+        self.assertEqual(self.runtime.read_bytes(), NEW)
+        self.assertEqual(self.retained_state(sandbox, archive), before)
+        self.assertIsNone(ops.retained_hold_owner())
+
+    def test_orphaned_hold_is_visible_and_can_only_be_cleared_with_its_operation_id(self):
+        ops.save(ops.retained_hold_path(), OPERATION, 0o644)
+        with patch.object(ops, "read_request", side_effect=AssertionError("started a new operation")), patch("sys.stderr") as stderr:
+            ops.poll_inbox()
+            self.assertIn(OPERATION, "".join(call.args[0] for call in stderr.write.call_args_list))
+        with self.assertRaises(ops.RetainedArchiveUncertain):
+            ops.clear_orphaned_retained_hold(str(uuid4()))
+        self.assertEqual(ops.retained_hold_owner(), OPERATION)
+        active = self.state / "active-v2.json"
+        ops.save(active, {})
+        with self.assertRaisesRegex(RuntimeError, "active host operation"):
+            ops.clear_orphaned_retained_hold(OPERATION)
+        active.unlink()
+        ops.clear_orphaned_retained_hold(OPERATION)
+        self.assertIsNone(ops.retained_hold_owner())
+
+    def test_retained_cutover_refuses_inconsistent_catalog_archive_and_node_inventory(self):
+        cases = [
+            ("missing archive", None, "stopped sandbox has a disk charge but no retained archive"),
+            ("expiry pending", "UPDATE hosted_sandboxes SET expiry_pending=1", "lease is still active or unresolved"),
+            ("protected", """UPDATE sandboxes SET labels='{"ppr.ignore":"true"}'""", "no verified stopped owner"),
+            ("not ready", "UPDATE sandboxes SET ready=0", "no verified stopped owner"),
+            ("deleted", """UPDATE sandboxes SET deleted=1;
+                        UPDATE hosted_sandboxes SET summary=json_set(summary,'$.state','stopped')""",
+             "no verified stopped owner"),
+            ("reclaiming", "UPDATE sandboxes SET reclaiming=1", "no verified stopped owner"),
+            ("wrong target", "UPDATE hosted_sandboxes SET summary=json_set(summary,'$.target.sandbox_id','another')",
+             "no verified stopped owner"),
+            ("wrong marker", None, "retained disk does not match the runtime catalog"),
+            ("null lease", None, "missing or invalid lease"),
+            ("missing lease", None, "missing or invalid lease"),
+            ("malformed expiry", None, "invalid lease revision or expiry"),
+            ("unknown receipt", "UPDATE hosted_mutations SET outcome='{}'", "uncertain disk release receipt"),
+            ("running machine", None, "node still tracks a sandbox"),
+            ("untracked jail", None, "untracked node jail"),
+        ]
+        for case, sql, reason in cases:
+            with self.subTest(case=case):
+                sandbox, archive = self.seed_retained_disk()
+                if sql:
+                    with ops.open_db(ops.DATABASE, "rw") as db, db:
+                        db.executescript(sql)
+                marker_path = archive / "retain.json"
+                if case == "missing archive":
+                    shutil.rmtree(archive)
+                elif case in {"wrong marker", "null lease", "missing lease", "malformed expiry"}:
+                    marker = json.loads(marker_path.read_text())
+                    if case == "wrong marker":
+                        marker["sandbox_id"] = str(uuid4())
+                    elif case == "null lease":
+                        marker["lease"] = None
+                    elif case == "missing lease":
+                        del marker["lease"]
+                    else:
+                        marker["lease"]["expires_at_ms"] = "not an integer"
+                    ops.save(marker_path, marker)
+                inventory = dict(EMPTY_NODE)
+                if case == "running machine":
+                    inventory["machines"] = [str(uuid4())]
+                if case == "untracked jail":
+                    inventory["untracked_jails"] = ["untracked"]
+                reasons = []
+                with patch.object(ops, "node_call", return_value=inventory):
+                    counts = ops.blockers(release=self.release_manifest(), hold_supported=True, reasons=reasons)
+                with ops.open_db(ops.DATABASE, "rw") as db, db:
+                    db.execute("DELETE FROM hosted_mutations")
+                    db.execute("DELETE FROM hosted_attempts")
+                    db.execute("DELETE FROM hosted_sandboxes")
+                    db.execute("DELETE FROM sandboxes")
+                if archive.exists():
+                    shutil.rmtree(archive)
+
+                self.assertTrue(any(counts.values()))
+                self.assertIn(reason, "\n".join(reasons))
+                if case in {"wrong marker", "null lease", "missing lease", "malformed expiry"}:
+                    self.assertIn(str(marker_path), reasons[0])
+
+    def test_a_different_valid_marker_expiry_does_not_override_verified_ownership(self):
+        _, archive = self.seed_retained_disk()
+        marker = archive / "retain.json"
+        record = json.loads(marker.read_text())
+        record["lease"]["expires_at_ms"] += 1000
+        ops.save(marker, record)
+        self.assertEqual(ops.blockers(release=self.release_manifest(), hold_supported=True)["retained"], 0)
 
     def test_all_runtime_tables_have_a_rollback_classification(self):
         with ops.open_db(ops.DATABASE) as db:
@@ -828,8 +996,13 @@ class CutoverTest(unittest.TestCase):
         with patch.object(ops.time, "time", return_value=2):
             self.execute()
         expected = {"active": 1, "retained": 1, "untracked": 0}
-        self.assertEqual(json.loads(self.result.read_text()),
-                         {"phase": "failed", "reason": "deadline_expired", "blockers": expected, "admission": "open"})
+        result = json.loads(self.result.read_text())
+        self.assertEqual(result["phase"], "failed")
+        self.assertEqual(result["blockers"], expected)
+        self.assertEqual(result["admission"], "open")
+        self.assertIn("deadline_expired:", result["reason"])
+        self.assertTrue(any("retained archive" in reason or "stopped owner" in reason
+                            for reason in result["blocker_reasons"]))
         self.assertEqual(ops.blockers(), expected)
         self.assertFalse(ops.already_draining())
 
@@ -972,7 +1145,7 @@ class CutoverTest(unittest.TestCase):
         self.assertEqual(self.phase(), "draining")
         with patch.object(ops.time, "time", return_value=7220):
             ops.poll_inbox()
-        self.assertEqual(json.loads(self.result.read_text())["reason"], "deadline_expired")
+        self.assertTrue(json.loads(self.result.read_text())["reason"].startswith("deadline_expired:"))
         self.assertFalse(ops.already_draining())
         self.assertEqual(ops.blockers()["retained"], 1)
 

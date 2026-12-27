@@ -211,6 +211,9 @@ enum Command {
         /// Report live-upgrade compatibility compiled into this executable.
         #[arg(long)]
         upgrade_compat: bool,
+        /// Report whether this build honors the retained-disk cutover hold.
+        #[arg(long, conflicts_with = "upgrade_compat")]
+        retained_cutover_hold: bool,
     },
 }
 
@@ -613,7 +616,14 @@ async fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
         Command::BackupClearLocalRegistration { holder, cleanup } => {
             pp_server::clear_local_backup_registration(holder.parse()?, cleanup).await?;
         }
-        Command::Version { upgrade_compat } => {
+        Command::Version {
+            upgrade_compat,
+            retained_cutover_hold,
+        } => {
+            if retained_cutover_hold {
+                println!("{}", u8::from(cfg!(target_os = "linux")));
+                return Ok(());
+            }
             #[cfg(target_os = "linux")]
             let node_protocol = pp_api::NODE_PROTOCOL_REATTACH;
             #[cfg(not(target_os = "linux"))]

@@ -90,6 +90,337 @@ async fn snapshot_with_id(
     manifest
 }
 
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+struct RetainedCaptureNode {
+    vm: pp_vmm::FakeVmm,
+    retired: std::sync::atomic::AtomicBool,
+    released: std::sync::atomic::AtomicBool,
+    captures: std::sync::atomic::AtomicUsize,
+}
+
+#[cfg(target_os = "linux")]
+impl pp_vmm::Vmm for RetainedCaptureNode {
+    fn capabilities(&self) -> pp_vmm::Capabilities {
+        self.vm.capabilities()
+    }
+
+    fn prepare_image(
+        &self,
+        guest: &pp_profile::Guest,
+    ) -> Result<pp_vmm::PreparedImage, pp_vmm::VmmError> {
+        self.vm.prepare_image(guest)
+    }
+
+    fn create(&self, id: Uuid, config: &pp_vmm::MachineConfig) -> Result<(), pp_vmm::VmmError> {
+        self.vm.create(id, config)
+    }
+
+    fn start(&self, id: Uuid) -> Result<(), pp_vmm::VmmError> {
+        self.vm.start(id)
+    }
+
+    fn pause(&self, id: Uuid) -> Result<(), pp_vmm::VmmError> {
+        self.vm.pause(id)
+    }
+
+    fn resume(&self, id: Uuid) -> Result<(), pp_vmm::VmmError> {
+        self.vm.resume(id)
+    }
+
+    fn snapshot(&self, id: Uuid) -> Result<pp_vmm::Snapshot, pp_vmm::VmmError> {
+        self.vm.snapshot(id)
+    }
+
+    fn restore(&self, id: Uuid, snapshot: &pp_vmm::Snapshot) -> Result<(), pp_vmm::VmmError> {
+        self.vm.restore(id, snapshot)
+    }
+
+    fn stop(&self, id: Uuid) -> Result<(), pp_vmm::VmmError> {
+        self.vm.stop(id)
+    }
+
+    fn destroy(&self, id: Uuid) -> Result<(), pp_vmm::VmmError> {
+        self.vm.destroy(id)
+    }
+
+    fn inventory(&self) -> Result<Vec<Uuid>, pp_vmm::VmmError> {
+        if self.retired.load(Ordering::Acquire) {
+            Ok(Vec::new())
+        } else {
+            self.vm.inventory()
+        }
+    }
+
+    fn install_hosted_lease(
+        &self,
+        id: Uuid,
+        seconds: u32,
+        maximum: u32,
+    ) -> Result<u64, pp_vmm::VmmError> {
+        self.vm.install_hosted_lease(id, seconds, maximum)
+    }
+
+    fn hosted_lease_status(&self, id: Uuid) -> Result<pp_vmm::LeaseStatus, pp_vmm::VmmError> {
+        if self.released.load(Ordering::Acquire) {
+            Ok(pp_vmm::LeaseStatus::Missing)
+        } else if self.retired.load(Ordering::Acquire) {
+            Ok(pp_vmm::LeaseStatus::Retired {
+                lease: None,
+                expired: true,
+            })
+        } else {
+            self.vm.hosted_lease_status(id)
+        }
+    }
+
+    fn capture_disk(
+        &self,
+        _: Uuid,
+    ) -> Result<(pp_vmm::BackupDisk, pp_vmm::DiskLayout, u64), pp_vmm::VmmError> {
+        use std::io::Write as _;
+        assert!(self.retired.load(Ordering::Acquire));
+        assert!(!self.released.load(Ordering::Acquire));
+        self.captures.fetch_add(1, Ordering::AcqRel);
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        let payload = b"retained data after replacement of the backup bucket";
+        file.write_all(payload).unwrap();
+        file.as_file().set_len(super::super::MIB).unwrap();
+        file.as_file_mut().rewind().unwrap();
+        Ok((
+            pp_vmm::BackupDisk::from_staged_file(file),
+            pp_vmm::DiskLayout {
+                bytes: super::super::MIB,
+                base_sha256: None,
+            },
+            1,
+        ))
+    }
+
+    fn release_hosted_disk(&self, _: Uuid) -> Result<bool, pp_vmm::VmmError> {
+        assert!(self.retired.load(Ordering::Acquire));
+        self.released.store(true, Ordering::Release);
+        Ok(true)
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires MinIO and PP_BACKUP_* settings"]
+async fn minio_state_backup_round_trip_replaces_a_lost_bucket_after_retained_cutover() {
+    use crate::{
+        HostedEnrollment, HostedProfile, RuntimeToken, node::NodeClient, runtime::Runtime,
+    };
+    use pp_api::hosted as wire;
+    use pp_store::{HostedDisk, Store};
+    use std::{collections::BTreeMap, num::NonZeroU32, sync::Arc, time::Instant};
+
+    let hold_env = "PP_ADDITIONAL_RETAINED_CUTOVER_HOLD";
+    let directory = tempfile::tempdir().unwrap();
+    let Some(hold) = std::env::var_os(hold_env) else {
+        let check = "backup::s3::recovery_tests::minio_state_backup_round_trip_replaces_a_lost_bucket_after_retained_cutover";
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", check, "--ignored", "--nocapture"])
+            .env(hold_env, directory.path().join("cutover"))
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed; 0 failed"),
+            "{stdout}{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    };
+    let old = create_bucket().await;
+    let new = create_bucket().await;
+    let mut profile = pp_profile::built_in_profiles().unwrap().remove(0);
+    profile.start = pp_profile::StartMode::Cold;
+    let enrollment = HostedEnrollment {
+        account_id: ACCOUNT.into(),
+        host_id: "replacement".into(),
+        data_origin: "https://host.example".into(),
+        trust_root_id: "root".into(),
+        profiles: BTreeMap::from([(
+            profile.id.clone(),
+            HostedProfile {
+                revision: "1".into(),
+                lease: wire::LeasePolicy {
+                    default_seconds: 60,
+                    maximum_seconds: 60,
+                },
+            },
+        )]),
+        retained_disk_limit_mib: NonZeroU32::MAX,
+        release_finished_disks: true,
+    };
+    let request = wire::Create {
+        attempt: wire::Attempt {
+            account_id: ACCOUNT.into(),
+            host_id: "replacement".into(),
+            operation_id: "op".into(),
+            attempt_key: "key".into(),
+        },
+        budget: wire::Budget {
+            deadline_ms: 1,
+            remaining_ms: 1,
+        },
+        profile_id: profile.id.clone(),
+        profile_revision: "1".into(),
+        metadata: BTreeMap::new(),
+        timeout_seconds: None,
+        binding: None,
+    };
+    let fixture = Arc::new(RetainedCaptureNode::default());
+    let serve = |name, backup| {
+        let fixture = fixture.clone();
+        let path = directory.path().join(name);
+        async move {
+            use std::os::unix::fs::MetadataExt;
+            let listener = tokio::net::UnixListener::bind(&path).unwrap();
+            let uid = std::fs::metadata(&path).unwrap().uid();
+            let server = tokio::spawn(async move {
+                let router = crate::node::node_router_with_backup(
+                    fixture,
+                    RuntimeToken::new("test-node").unwrap(),
+                    backup,
+                );
+                axum::serve(listener, router).await.unwrap();
+            });
+            ((path, uid), server)
+        }
+    };
+    let service = |store| {
+        Arc::new(BackupService::new(
+            Some(store),
+            Policy {
+                hosted: true,
+                on_stop: true,
+                ..Default::default()
+            },
+            64 * super::super::MIB,
+            64 * super::super::MIB,
+            DEFAULT_FULL_VERIFY,
+            DEFAULT_COORDINATION_STALE_SECONDS,
+        ))
+    };
+    let (address, old_node) = serve("old.sock", Some(service(old.clone()))).await;
+    let path = directory.path().join("catalog.sqlite3");
+    let runtime_at = |(socket, uid)| {
+        let listener = NodeClient::new(socket, uid, "test-node".into()).unwrap();
+        Runtime::new(
+            Store::open(&path, ACCOUNT).unwrap(),
+            std::slice::from_ref(&profile),
+            Some(listener),
+            NonZeroU32::MIN,
+        )
+        .unwrap()
+    };
+    let target = tokio::task::block_in_place(|| {
+        let runtime = runtime_at(address);
+        runtime.pin_hosted(&enrollment).unwrap();
+        let wire::CreateOutcome::Ready { sandbox, .. } = runtime
+            .hosted_create(
+                &enrollment,
+                request,
+                None,
+                Instant::now() + Duration::from_secs(25),
+            )
+            .unwrap()
+        else {
+            panic!("hosted sandbox was not created")
+        };
+        runtime
+            .store()
+            .unwrap()
+            .finish_hosted_expiry(sandbox.target.sandbox_id)
+            .unwrap();
+        sandbox.target
+    });
+    fixture.retired.store(true, Ordering::Release);
+    let saved = snapshot(&old, &placement(target.sandbox_id, 1), 1, true).await;
+    {
+        let store = Store::open(&path, ACCOUNT).unwrap();
+        store
+            .set_hosted_disk(&target, HostedDisk::Capture(Some(saved.id)))
+            .unwrap();
+    }
+    old_node.abort();
+    let objects = old
+        .client
+        .list_objects_v2()
+        .bucket(&old.bucket)
+        .send()
+        .await
+        .unwrap();
+    for object in objects.contents() {
+        old.delete(object.key().unwrap()).await.unwrap();
+    }
+    old.client
+        .delete_bucket()
+        .bucket(&old.bucket)
+        .send()
+        .await
+        .unwrap();
+
+    std::fs::write(&hold, b"operation").unwrap();
+    let (address, new_node) = serve("new.sock", Some(service(new.clone()))).await;
+    let runtime = tokio::task::block_in_place(|| Arc::new(runtime_at(address)));
+    tokio::task::block_in_place(|| {
+        runtime.enable_hosted_disk_release().unwrap();
+        assert_eq!(runtime.release_finished_hosted_disks().unwrap(), 0);
+        assert_eq!(
+            runtime.store().unwrap().hosted_disk(&target).unwrap(),
+            HostedDisk::Capture(Some(saved.id))
+        );
+    });
+    assert_eq!(fixture.captures.load(Ordering::Acquire), 0);
+    assert!(!fixture.released.load(Ordering::Acquire));
+
+    std::fs::remove_file(&hold).unwrap();
+    let new_id = tokio::task::block_in_place(|| {
+        let until = Instant::now() + Duration::from_secs(20);
+        let capture = loop {
+            assert!(Instant::now() < until, "retained backup was not replaced");
+            runtime.release_finished_hosted_disks().unwrap();
+            if let HostedDisk::Capture(Some(id)) =
+                runtime.store().unwrap().hosted_disk(&target).unwrap()
+                && id != saved.id
+            {
+                break id;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        while !runtime
+            .store()
+            .unwrap()
+            .hosted_disk(&target)
+            .unwrap()
+            .is_released()
+        {
+            assert!(
+                Instant::now() < until,
+                "finished replacement capture did not release the disk"
+            );
+            runtime.release_finished_hosted_disks().unwrap();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        capture
+    });
+    assert!(fixture.released.load(Ordering::Acquire));
+    assert_eq!(fixture.captures.load(Ordering::Acquire), 1);
+    let fresh = new.manifest(new_id, Some(target.sandbox_id)).await.unwrap();
+    assert_eq!(fresh.source.state, pp_api::SandboxState::Dead);
+    assert_eq!(fresh.chunks.len(), 1);
+    assert_eq!(fresh.disk.bytes, super::super::MIB);
+    let bytes = new
+        .get_chunk(&fresh.chunks[0].sha256, super::super::MIB as usize)
+        .await
+        .unwrap();
+    assert!(bytes.starts_with(b"retained data after replacement of the backup bucket"));
+    new_node.abort();
+}
+
 #[tokio::test]
 #[ignore = "requires MinIO and PP_BACKUP_* settings"]
 async fn minio_state_backup_round_trip_preserves_restore_sources() {

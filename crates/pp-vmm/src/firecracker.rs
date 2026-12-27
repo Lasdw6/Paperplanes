@@ -1593,6 +1593,11 @@ impl Vmm for Firecracker {
     }
 
     fn delete(&self, id: Uuid) -> Result<(), VmmError> {
+        if crate::retained_cutover_held() {
+            return Err(VmmError::Driver(
+                "retained disk cutover hold is active".into(),
+            ));
+        }
         self.remove_vm(id, true)?;
         let retained = self.retained_dir.join(id.to_string());
         if retained.exists() || retained.with_extension("delete.json").exists() {
