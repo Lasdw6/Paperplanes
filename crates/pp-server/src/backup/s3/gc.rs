@@ -1558,16 +1558,8 @@ fn diagnostic_key(key: &str) -> bool {
     let Some((host, path)) = key.split_once('/') else {
         return false;
     };
-    if !crate::runtime::hosted::identifier(host) {
-        return false;
-    }
-    match path.split_once('/') {
-        None => matches!(path, SELF_TEST_MANIFEST | SELF_TEST_CHUNK | SELF_TEST_LEASE),
-        Some((attempt, name)) => {
-            canonical::<Uuid>(attempt).is_some()
-                && matches!(name, SELF_TEST_MANIFEST | SELF_TEST_CHUNK | "pending")
-        }
-    }
+    crate::runtime::hosted::identifier(host)
+        && matches!(path, SELF_TEST_MANIFEST | SELF_TEST_CHUNK | SELF_TEST_LEASE)
 }
 
 fn is_retired_chunk(entry: &CleanupEntry) -> bool {

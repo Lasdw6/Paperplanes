@@ -554,7 +554,11 @@ async fn minio_state_backup_round_trip_self_test_reuses_a_fixed_prefix_and_leave
     let uploads: Vec<_> = entries
         .contents()
         .iter()
-        .filter(|object| object.key() != Some(unrelated.as_str()))
+        .filter(|object| {
+            object.key().is_some_and(|key| {
+                [manifest.as_str(), chunk.as_str(), lease.as_str()].contains(&key)
+            })
+        })
         .map(|object| object.last_modified().unwrap().to_millis().unwrap())
         .collect();
     let oldest = uploads.iter().min().unwrap();
@@ -568,20 +572,20 @@ async fn minio_state_backup_round_trip_self_test_reuses_a_fixed_prefix_and_leave
         .preview_gc(newest + ORPHAN_GRACE_MS + 1, cleanup_policy(7, false))
         .await
         .unwrap();
-    assert_eq!(just_expired.by_reason.expired.self_test_objects, 4);
+    assert_eq!(just_expired.by_reason.expired.self_test_objects, 3);
     let later = newest + 2 * ORPHAN_GRACE_MS;
     let stale = store
         .preview_gc(later, cleanup_policy(7, false))
         .await
         .unwrap();
-    assert_eq!(stale.by_reason.expired.self_test_objects, 4);
+    assert_eq!(stale.by_reason.expired.self_test_objects, 3);
     tokio::time::sleep(Duration::from_secs(1)).await;
     assert_eq!(
         restarted.test_backup().await,
         crate::backup::BackupSelfTest::Passed
     );
     let report = store.apply_gc(later, stale, CleanupTiming::default()).await;
-    assert_eq!(report.deleted.self_test_objects, 1);
+    assert_eq!(report.deleted.self_test_objects, 0);
     assert_eq!(report.skipped.self_test_objects, 3);
 
     let confirmed = store
@@ -593,8 +597,14 @@ async fn minio_state_backup_round_trip_self_test_reuses_a_fixed_prefix_and_leave
         .await;
     assert_eq!(report.deleted.self_test_objects, 3);
     let remaining = list().await.unwrap();
-    assert_eq!(remaining.contents().len(), 1);
-    assert_eq!(remaining.contents()[0].key(), Some(unrelated.as_str()));
+    assert_eq!(
+        remaining
+            .contents()
+            .iter()
+            .filter_map(|object| object.key())
+            .collect::<HashSet<_>>(),
+        HashSet::from([marker.as_str(), unrelated.as_str()]),
+    );
     assert_eq!(
         restarted
             .manifest(saved.id, Some(saved.source.id))
@@ -723,6 +733,148 @@ async fn minio_self_test_with_list_get_put_only() {
     assert_eq!(observed.stored.snapshots, 0);
     assert_eq!(observed.stored.chunks, 0);
     assert_eq!(observed.stored.self_test_objects, 3);
+}
+
+#[tokio::test]
+#[ignore = "requires disposable MinIO bucket and exact-key PP_BACKUP_TEST_CLEANER_* credentials"]
+async fn minio_state_backup_round_trip_exact_key_cleaner_recovers_after_crash() {
+    use super::gc::{CleanupStatus, CleanupTiming};
+    use aws_sdk_s3::config::Credentials;
+
+    let bucket = std::env::var("PP_BACKUP_TEST_CLEANER_BUCKET").unwrap();
+    let access_key = std::env::var("PP_BACKUP_TEST_CLEANER_ACCESS_KEY_ID").unwrap();
+    let secret = std::env::var("PP_BACKUP_TEST_CLEANER_SECRET_ACCESS_KEY").unwrap();
+    let root = open_store(bucket, DEAD_HOST).await;
+    let mut cleaner = root.clone();
+    cleaner.client = Client::from_conf(
+        root.client
+            .config()
+            .to_builder()
+            .credentials_provider(Credentials::new(
+                &access_key,
+                &secret,
+                None,
+                None,
+                "MinIO cleaner fixture",
+            ))
+            .build(),
+    );
+    let control = format!("{}{COORDINATION}", root.prefix);
+    let unlisted_key = format!("{}maintenance/outside-cleaner-policy", root.prefix);
+    assert!(matches!(
+        cleaner
+            .conditional_put(
+                &unlisted_key,
+                Vec::new(),
+                "application/octet-stream",
+                None,
+                None
+            )
+            .await,
+        Err(MutationError::Denied)
+    ));
+    assert_eq!(
+        cleaner.conditional_delete(&control, None).await,
+        Err(MutationError::Denied)
+    );
+
+    let policy = cleanup_policy(7, false);
+    let first = placement(Uuid::new_v4(), 1);
+    snapshot(&root, &first, 19, true).await;
+    root.mark_retired(&first, None).await.unwrap();
+    assert_eq!(
+        root.test_backup().await,
+        crate::backup::BackupSelfTest::Passed
+    );
+    let now = root.cleanup_now().await.unwrap() + 8 * ORPHAN_GRACE_MS;
+    let plan = cleaner.preview_gc(now, policy).await.unwrap();
+    let report = cleaner.apply_gc(now, plan, CleanupTiming::default()).await;
+    assert_eq!(
+        report.status,
+        CleanupStatus::Complete,
+        "{:?}",
+        report.reason
+    );
+    assert_eq!(report.deleted.snapshots, 1);
+    assert_eq!(report.deleted.chunks, 1);
+    assert_eq!(report.deleted.self_test_objects, 3);
+
+    let second = placement(Uuid::new_v4(), 1);
+    let saved = snapshot(&root, &second, 20, true).await;
+    root.mark_retired(&second, None).await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let marker = dir.path().join("manifest");
+    let mut worker = Worker(
+        Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "backup::s3::recovery_tests::backup_crash_worker",
+                "--ignored",
+            ])
+            .env("AWS_ACCESS_KEY_ID", &access_key)
+            .env("AWS_SECRET_ACCESS_KEY", &secret)
+            .env("PP_TEST_CRASH_BUCKET", &root.bucket)
+            .env("PP_TEST_CRASH_MARKER", &marker)
+            .env("PP_TEST_GC_STAGE", "manifest")
+            .env("PP_TEST_GC_NOW", now.to_string())
+            .spawn()
+            .unwrap(),
+    );
+    let holder = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            assert!(
+                worker.0.try_wait().unwrap().is_none(),
+                "restricted cleanup exited before checkpoint"
+            );
+            if let Ok(marker) = std::fs::read_to_string(&marker)
+                && let Ok(holder) = marker.parse::<Uuid>()
+            {
+                break holder;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    worker.0.kill().unwrap();
+    worker.0.wait().unwrap();
+    assert_eq!(
+        cleaner.registrations().await.unwrap().gc.unwrap().holder,
+        holder
+    );
+    assert_eq!(
+        root.manifest(saved.id, Some(second.sandbox_id)).await,
+        Err(BackupError::Missing)
+    );
+    assert!(
+        root.get_chunk(&saved.chunks[0].sha256, CHUNK as usize)
+            .await
+            .is_ok()
+    );
+    cleaner
+        .clear_local_holder(holder, true, std::future::ready(()))
+        .await
+        .unwrap();
+
+    let plan = cleaner.preview_gc(now, policy).await.unwrap();
+    assert_eq!(plan.by_reason.deleted.chunks, 1);
+    let report = cleaner.apply_gc(now, plan, CleanupTiming::default()).await;
+    assert_eq!(
+        report.status,
+        CleanupStatus::Complete,
+        "{:?}",
+        report.reason
+    );
+    assert_eq!(report.deleted.snapshots, 0);
+    assert_eq!(report.deleted.chunks, 1);
+    assert_eq!(
+        root.get_chunk(&saved.chunks[0].sha256, CHUNK as usize)
+            .await,
+        Err(BackupError::Corrupt)
+    );
+    assert!(cleaner.registrations().await.unwrap().gc.is_none());
+    let journal = format!("{}maintenance/cleanup-chunks-v1.json", root.prefix);
+    assert_eq!(cleaner.get(&journal, 1024).await, Err(BackupError::Missing));
 }
 
 #[tokio::test]

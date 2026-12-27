@@ -327,6 +327,28 @@ paperplanes backup-gc --retain-days 7 > backup-preview.json
 paperplanes backup-gc --apply --preview backup-preview.json --host-id maintenance-1
 ~~~
 
+Grant <code>s3:ListBucket</code> on the backup bucket and
+<code>s3:GetObject</code> on manifest objects and the four control objects
+below. <code>HeadObject</code> on a control object uses
+<code>s3:GetObject</code> authorization. These names are relative to the
+full backup prefix shown in the preview.
+
+| Control object | Mutation actions |
+| --- | --- |
+| <code>coordination.json</code> | <code>s3:PutObject</code> |
+| <code>maintenance/cleanup-started</code> | <code>s3:PutObject</code> |
+| <code>maintenance/cleanup-policy.json</code> | <code>s3:PutObject</code> |
+| <code>maintenance/cleanup-chunks-v1.json</code> | <code>s3:PutObject</code>, <code>s3:DeleteObject</code> |
+
+Grant <code>s3:DeleteObject</code> on eligible state data in
+<code>manifests/</code> and <code>chunks/</code>. For each host using
+backup self-test, also grant <code>s3:DeleteObject</code> on
+<code>self-test/&lt;host-id&gt;/manifest.json</code>,
+<code>self-test/&lt;host-id&gt;/chunk</code>, and
+<code>self-test/&lt;host-id&gt;/lease</code>. Cleanup uses a local manifest
+cache and the four fixed S3 control objects. It ignores other diagnostic
+names and nested self-test attempt directories.
+
 If transfers repeatedly change the inventory, cleanup briefly holds back
 new transfer registrations while existing transfers finish. The waiting
 flag expires automatically. The exclusive batch then reuses cached
