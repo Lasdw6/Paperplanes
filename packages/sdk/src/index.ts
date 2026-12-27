@@ -5,7 +5,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import type { Response } from 'undici';
 import { accountLocator, CreateHandle, CreateRecoveryError, createRefusals } from './create.js';
 import { DpopKey } from './dpop.js';
-import { decodeError, diagnostic, PaperplanesError, safeErrorId, type ErrorDetail, type Redactions } from './errors.js';
+import { decodeError, diagnostic, PaperplanesError, RefusedMoveError, safeErrorId, type ErrorDetail, type Redactions } from './errors.js';
 import {
   MAX_RUNTIME_EXEC_BUDGET_MS, RuntimeSandbox, readCredential, validGeneration, validIdentifier, validSandboxId,
   type DataCredential, type RuntimeBinding, type RuntimePlacement,
@@ -106,7 +106,7 @@ export class PaperplanesClient {
   readonly #allowedOrigins = new Map<string, { ca?: CertificateAuthority }>();
   readonly #data = new Map<string, Transport>();
   readonly #createAttempts = new Map<string, { preparedAt: number; key?: Promise<DpopKey> }>();
-  readonly #bindings = new Map<string, RuntimeBinding>();
+  readonly #bindings = new Map<string, { binding: RuntimeBinding }>();
   readonly #runtimes = new Map<string, RuntimeSandbox>();
   #closed = false;
 
@@ -296,7 +296,8 @@ export class PaperplanesClient {
     if (binding.generation !== undefined && !validGeneration(binding.generation)) throw new TypeError('Invalid placement generation');
     const transport = this.#runtimeTransport(binding.origin);
     const origin = binding.origin.replace(/\/$/, '');
-    const previous = this.#bindings.get(binding.id);
+    const entry = this.#bindings.get(binding.id);
+    const previous = entry?.binding;
     if (previous && (previous.key.thumbprint !== binding.key.thumbprint ||
         previous.origin !== origin || previous.grantId !== binding.grantId ||
         (binding.generation !== undefined && previous.generation !== undefined && previous.generation !== binding.generation))) {
@@ -304,8 +305,10 @@ export class PaperplanesClient {
     }
     const generation = previous?.generation ?? binding.generation;
     const current = { ...binding, origin, ...(generation === undefined ? {} : { generation }) };
-    const runtime = new RuntimeSandbox(current, transport);
-    this.#bindings.set(binding.id, current);
+    const registered = entry ?? { binding: current };
+    registered.binding = current;
+    const runtime = new RuntimeSandbox(current, transport, undefined, undefined, this.#rememberGeneration(registered));
+    this.#bindings.set(binding.id, registered);
     this.#runtimes.set(binding.id, runtime);
     return runtime;
   }
@@ -495,7 +498,7 @@ export class PaperplanesClient {
     const settings = this.#allowedOrigins.get(origin);
     if (!settings) {
       const safeOrigin = origin.toLowerCase().includes(this.#apiKey.toLowerCase()) ? undefined : origin;
-      throw new PaperplanesError('unexpected_response',
+      throw new RefusedMoveError('unexpected_response',
         safeOrigin
           ? `Pin the customer-verified runtime origin ${safeOrigin} in runtimeOrigins`
           : 'Pin the customer-verified HTTPS origin in runtimeOrigins',
@@ -517,26 +520,29 @@ export class PaperplanesClient {
     } catch {
       throw this.#control.invalid('Credential lacks a valid HTTPS runtime origin');
     }
+    const { grantId, generation, token } = readCredential(credential, id, key, this.#control);
     const transport = this.#runtimeTransport(credential.origin);
     // Use the enrolled origin verbatim in DPoP, even when TLS normalizes the authority.
     const origin = credential.origin;
     if (expectedOrigin && origin !== expectedOrigin) {
       throw this.#control.invalid('Credential changed the sandbox runtime origin');
     }
-    const { grantId, generation, token } = readCredential(credential, id, key, this.#control);
-    const prior = this.#bindings.get(id);
+    const prior = this.#bindings.get(id)?.binding;
     if (prior) {
       if (prior.key.thumbprint !== key.thumbprint) {
-        throw this.#control.invalid('Credential changed the sandbox client key');
+        throw new RefusedMoveError('unexpected_response', 'Credential changed the sandbox client key', { plane: 'control' });
       }
-      const previousGeneration = prior.generation ?? 1;
+      const changed = prior.origin !== origin || prior.grantId !== grantId;
+      const previousGeneration = prior.generation;
       const nextGeneration = generation ?? 1;
-      if (nextGeneration < previousGeneration ||
-          (nextGeneration === previousGeneration && (prior.origin !== origin || prior.grantId !== grantId))) {
-        throw this.#control.invalid('A changed runtime origin or grant requires a higher placement generation');
+      if ((previousGeneration !== undefined && nextGeneration < previousGeneration) ||
+          (changed && (previousGeneration === undefined || nextGeneration <= previousGeneration))) {
+        throw new RefusedMoveError('unexpected_response',
+          'A changed runtime origin or grant requires a known, higher placement generation', { plane: 'control' });
       }
     }
-    const binding = { id, origin, grantId, key, ...(generation === undefined ? {} : { generation }) };
+    const knownGeneration = generation ?? prior?.generation;
+    const binding = { id, origin, grantId, key, ...(knownGeneration === undefined ? {} : { generation: knownGeneration }) };
     return { binding, transport, token };
   }
 
@@ -547,19 +553,35 @@ export class PaperplanesClient {
     const placement = this.#placement(id, credential, key, expectedOrigin);
     const { binding, transport, token } = placement;
     const scopes = [...operations];
+    const entry = this.#bindings.get(id) ?? { binding };
+    entry.binding = binding;
     const runtime = new RuntimeSandbox(binding, transport, token, async (failed, signal) => {
+      if (this.#bindings.get(id) !== entry) return;
       const data = await this.#exchange(id, key, scopes, this.#signal({ signal }));
-      if (!this.#bindings.has(id)) return;
+      if (this.#bindings.get(id) !== entry) return;
       const next = this.#placement(id, data, key);
-      if ((next.binding.generation ?? 1) <= (failed.generation ?? 1)) return;
       if (!next.token || next.token.expires <= Date.now()) {
         throw this.#control.invalid('Access exchange returned an expired runtime credential');
       }
-      this.#bindings.set(id, next.binding);
+      if ((next.binding.generation ?? 1) <= (failed.generation ?? 1) &&
+          next.binding.origin === failed.origin && next.binding.grantId === failed.grantId) return false;
+      entry.binding = next.binding;
       return next;
-    });
-    this.#bindings.set(id, binding);
+    }, this.#rememberGeneration(entry));
+    this.#bindings.set(id, entry);
     this.#runtimes.set(id, runtime);
     return runtime;
+  }
+
+  #rememberGeneration(entry: { binding: RuntimeBinding }) {
+    return (binding: RuntimeBinding, generation: number) => {
+      const current = entry.binding;
+      if (this.#bindings.get(binding.id) !== entry || current.origin !== binding.origin ||
+          current.grantId !== binding.grantId || current.key.thumbprint !== binding.key.thumbprint) return;
+      if (current.generation !== undefined && current.generation !== generation) {
+        throw this.#control.invalid('Runtime returned a different placement generation');
+      }
+      entry.binding = { ...current, generation };
+    };
   }
 }

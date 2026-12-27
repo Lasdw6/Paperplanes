@@ -67,6 +67,8 @@ export interface ErrorDetail {
 }
 
 export class PaperplanesError extends Error {
+  reconnectError?: PaperplanesError;
+
   constructor(
     readonly code: ErrorCode,
     message: string,
@@ -88,20 +90,22 @@ export class PaperplanesError extends Error {
 }
 
 export class OutcomeUnknownError extends PaperplanesError {
-  declare readonly code: 'outcome_unknown';
-
   constructor(
     readonly operation: 'exec' | 'uploadFile',
     failure: PaperplanesError,
-    readonly reconnectError?: PaperplanesError,
+    reconnectError?: PaperplanesError,
   ) {
-    const reconnect = reconnectError ? ` Reconnect failed: ${reconnectError.message}` : '';
-    super('outcome_unknown', `The outcome of ${operation} is unknown. Check the sandbox before trying again.${reconnect}`, {
-      ...failure.options, runtimeOrigin: reconnectError?.options.runtimeOrigin,
+    const reconnect = reconnectError ? ` The reconnect attempt failed. ${reconnectError.message}` : '';
+    super(failure.code === 'transport_error' ? failure.code : 'outcome_unknown', `The outcome of ${operation} is unknown. Check the sandbox before trying again.${reconnect}`, {
+      ...failure.options, runtimeOrigin: reconnectError?.options.runtimeOrigin ?? failure.options.runtimeOrigin,
     });
     this.name = 'OutcomeUnknownError';
+    this.reconnectError = reconnectError;
   }
 }
+
+/** @internal A control reply named a placement the client cannot accept. */
+export class RefusedMoveError extends PaperplanesError {}
 
 function record(value: unknown): Record<string, unknown> {
   return typeof value === 'object' && value !== null ? value as Record<string, unknown> : {};

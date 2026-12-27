@@ -1,7 +1,7 @@
 import { addAbortListener } from 'node:events';
 import { setTimeout as delay } from 'node:timers/promises';
 import type { Response } from 'undici';
-import { diagnostic, OutcomeUnknownError, PaperplanesError } from './errors.js';
+import { diagnostic, OutcomeUnknownError, PaperplanesError, RefusedMoveError } from './errors.js';
 import { DpopKey } from './dpop.js';
 import { Transport } from './transport.js';
 import type { ExecRequest, ExecResult, RequestOptions } from './types.js';
@@ -11,7 +11,7 @@ export interface RuntimeBinding {
   origin: string;
   grantId: string;
   key: DpopKey;
-  /** Placement generation, when known. Legacy bindings refer to generation 1. */
+  /** Placement generation, when known. */
   generation?: number;
 }
 
@@ -27,6 +27,8 @@ const MAX_GUEST_EXEC_MS = 300_000;
 const RENEWAL_BUDGET_MS = 30_000;
 const RESPONSE_BUDGET_MS = 30_000;
 const GUEST_QUEUE_RETRIES = 3;
+const LOOKUP_WAIT_MS = 10_000;
+const NOT_FOUND_COOLDOWN_MS = 30_000;
 export const MAX_RUNTIME_EXEC_BUDGET_MS = MAX_GUEST_EXEC_MS + RENEWAL_BUDGET_MS + RESPONSE_BUDGET_MS;
 
 type Token = { value: string; expires: number; renewAt: number };
@@ -69,12 +71,16 @@ export interface RuntimePlacement {
   token?: Token;
 }
 
-type Placement = RuntimePlacement & { renewing?: Promise<Token> };
-type Refresh = (binding: RuntimeBinding, signal: AbortSignal) => Promise<RuntimePlacement | undefined>;
+type Placement = RuntimePlacement & { renewing?: Promise<Token>; unchangedUntil?: number };
+type Refresh = (binding: RuntimeBinding, signal: AbortSignal) => Promise<RuntimePlacement | false | undefined>;
 type RefreshAttempt = { placement: Placement; promise: Promise<boolean>; settled: boolean };
 
 async function waitFor<T>(work: Promise<T>, signal?: AbortSignal): Promise<T> {
   if (!signal) return work;
+  if (signal.aborted) {
+    void work.catch(() => {});
+    throw signal.reason;
+  }
   let listener: ReturnType<typeof addAbortListener> | undefined;
   try {
     const aborted = new Promise<never>((_, reject) => {
@@ -91,15 +97,26 @@ function canReconnect(error: PaperplanesError): boolean {
     || (error.code === 'transport_error' && error.options.transport !== 'aborted');
 }
 
+function timeoutError(): PaperplanesError {
+  return new PaperplanesError('transport_error', 'Paperplanes request failed', { plane: 'data', transport: 'timeout' });
+}
+
+function withCaller(deadline: AbortSignal, caller?: AbortSignal): AbortSignal {
+  return caller ? AbortSignal.any([deadline, caller]) : deadline;
+}
+
 export class RuntimeSandbox {
   #placement: Placement;
   readonly #refreshPlacement?: Refresh;
   #refresh?: RefreshAttempt;
+  readonly #learnGeneration?: (binding: RuntimeBinding, generation: number) => void;
 
   /** @internal Obtain a handle through PaperplanesClient. */
-  constructor(binding: RuntimeBinding, transport: Transport, token?: Token, refresh?: Refresh) {
+  constructor(binding: RuntimeBinding, transport: Transport, token?: Token, refresh?: Refresh,
+              learnGeneration?: (binding: RuntimeBinding, generation: number) => void) {
     this.#placement = { binding: { ...binding }, transport, token };
     this.#refreshPlacement = refresh;
+    this.#learnGeneration = learnGeneration;
   }
 
   get id(): string {
@@ -135,13 +152,21 @@ export class RuntimeSandbox {
 
   async renew(options?: RequestOptions): Promise<void> {
     const deadline = AbortSignal.timeout(RENEWAL_BUDGET_MS);
-    const signal = options?.signal ? AbortSignal.any([deadline, options.signal]) : deadline;
+    const lookupDeadline = this.#refreshPlacement ? AbortSignal.timeout(RENEWAL_BUDGET_MS + LOOKUP_WAIT_MS) : deadline;
+    const signal = withCaller(deadline, options?.signal);
     const placement = this.#placement;
-    const seen = this.#refresh?.settled ? this.#refresh : undefined;
+    const seen = this.#refresh;
     try {
       await this.#renew(placement, signal);
-    } catch (error) {
-      if (!(error instanceof PaperplanesError) || !await this.#reconnect(placement, seen, error, signal)) throw error;
+    } catch (cause) {
+      if (options?.signal?.aborted) throw cause;
+      const error = deadline.aborted && (!(cause instanceof PaperplanesError) || cause.code === 'transport_error')
+        ? timeoutError() : cause;
+      if (!(error instanceof PaperplanesError) ||
+          !await this.#reconnect(placement, seen, error, withCaller(lookupDeadline, options?.signal))) {
+        options?.signal?.throwIfAborted();
+        throw error;
+      }
     }
   }
 
@@ -182,6 +207,10 @@ export class RuntimeSandbox {
     if (grantId !== binding.grantId || (binding.generation !== undefined && (generation ?? 1) !== binding.generation) || token.expires <= Date.now()) {
       throw transport.invalid('Runtime returned an invalid continuation credential');
     }
+    if (binding.generation === undefined && generation !== undefined) {
+      this.#learnGeneration?.(binding, generation);
+      placement.binding = { ...binding, generation };
+    }
     placement.token = token;
     return token;
   }
@@ -189,13 +218,22 @@ export class RuntimeSandbox {
   async #reconnect(placement: Placement, seen: RefreshAttempt | undefined, failure: PaperplanesError,
                    signal: AbortSignal): Promise<boolean> {
     if (!this.#refreshPlacement || !canReconnect(failure) || signal.aborted) return false;
-    if (this.#placement !== placement) return true;
-    // Reuse a lookup that began after this operation started, even if it has already settled.
+    if (failure.options.status === 404 && failure.code !== 'sandbox_moved' && failure.code !== 'transport_error' &&
+        (placement.unchangedUntil ?? 0) > performance.now()) return false;
+
+    // An earlier lookup can overlap the send. Let it finish before making a fresh observation.
+    if (seen && this.#refresh === seen && !seen.settled) {
+      try { await waitFor(seen.promise, signal); } catch { /* The earlier result belongs to another send. */ }
+      if (signal.aborted) return false;
+    }
     let attempt = this.#refresh;
-    if (attempt?.placement !== placement || (attempt.settled && attempt === seen)) {
+    if (attempt !== seen && this.#placement !== placement) return true;
+    if (attempt === seen || attempt?.placement !== placement) {
       const promise = this.#refreshPlacement(placement.binding, AbortSignal.timeout(RENEWAL_BUDGET_MS)).then(next => {
-        if (next) this.#placement = next;
-        return next !== undefined;
+        if (next === false) placement.unchangedUntil = performance.now() + NOT_FOUND_COOLDOWN_MS;
+        if (!next) return false;
+        this.#placement = next;
+        return true;
       }).finally(() => { created.settled = true; });
       const created = { placement, promise, settled: false };
       this.#refresh = attempt = created;
@@ -203,13 +241,11 @@ export class RuntimeSandbox {
     try {
       return await waitFor(attempt.promise, signal);
     } catch (error) {
-      // A failed lookup must not replace a definitive runtime 404/410 with a control outage.
-      if (error instanceof PaperplanesError && error.options.plane === 'control' &&
-          (error.code !== 'unexpected_response' || (error.options.status ?? 0) >= 400) &&
-          (failure.options.status === 404 || (failure.options.status === 410 && failure.code !== 'sandbox_moved'))) {
-        return false;
-      }
-      throw error;
+      if (error instanceof RefusedMoveError) throw error;
+      failure.reconnectError = error instanceof PaperplanesError ? error : new PaperplanesError(
+        'transport_error', 'Runtime placement lookup failed', { plane: 'control', transport: diagnostic(error) },
+      );
+      return false;
     }
   }
 
@@ -221,8 +257,8 @@ export class RuntimeSandbox {
     const budget = guestTimeoutMs + RENEWAL_BUDGET_MS + RESPONSE_BUDGET_MS;
     const expires = performance.now() + budget;
     const deadline = AbortSignal.timeout(budget);
-    const signal = options?.signal ? AbortSignal.any([deadline, options.signal]) : deadline;
-    const seen = this.#refresh?.settled ? this.#refresh : undefined;
+    const signal = withCaller(deadline, options?.signal);
+    const lookupSignal = this.#refreshPlacement ? withCaller(AbortSignal.timeout(budget + LOOKUP_WAIT_MS), options?.signal) : signal;
     const mutation = method === 'GET' ? undefined : method === 'POST' ? 'exec' : 'uploadFile';
     let nonce: string | undefined;
     let retries = 0;
@@ -232,6 +268,7 @@ export class RuntimeSandbox {
       signal.throwIfAborted();
       const { binding, transport } = placement;
       let sent = false;
+      let seen = this.#refresh;
       let status: number | undefined;
       try {
         const now = Date.now();
@@ -241,6 +278,7 @@ export class RuntimeSandbox {
         if (path !== undefined) url.searchParams.set('path', path);
         const proof = await binding.key.proof(method, binding.origin + url.pathname, token.value, nonce);
         signal.throwIfAborted();
+        seen = this.#refresh;
         sent = true;
         const response = await transport.send(url, {
           method, body, signal,
@@ -267,24 +305,30 @@ export class RuntimeSandbox {
         if (status !== 401 || error.code !== 'use_dpop_nonce' || !challenge || nonce !== undefined) throw error;
         nonce = challenge;
       } catch (cause) {
-        if (!(cause instanceof PaperplanesError) && !(sent && status !== undefined)) throw cause;
-        const error = cause instanceof PaperplanesError ? cause : new PaperplanesError(
+        if (options?.signal?.aborted) throw cause;
+        if (!(cause instanceof PaperplanesError) && !deadline.aborted && !(sent && status !== undefined)) throw cause;
+        const timedOut = deadline.aborted && (!(cause instanceof PaperplanesError) || cause.code === 'transport_error');
+        const error = timedOut ? timeoutError() : cause instanceof PaperplanesError ? cause : new PaperplanesError(
           'transport_error', 'Paperplanes request failed', { plane: 'data', status, transport: diagnostic(cause) },
         );
+        // Only the protocol's authenticated 410 proves the old runtime rejected a mutation before dispatch.
+        const rejectedBeforeDispatch = error.options.status === 410 && error.code === 'sandbox_moved';
         const uncertain = mutation && sent && error.code === 'transport_error' && error.options.transport !== 'tls';
         let moved: boolean;
         try {
-          moved = !refreshed && await this.#reconnect(placement, seen, error, signal);
-        } catch (lookupError) {
-          if (uncertain) throw new OutcomeUnknownError(mutation, error, lookupError instanceof PaperplanesError ? lookupError : undefined);
-          throw lookupError;
+          moved = !refreshed && await this.#reconnect(placement, seen, error, lookupSignal);
+        } catch (refusal) {
+          options?.signal?.throwIfAborted();
+          if (mutation && sent && !rejectedBeforeDispatch && refusal instanceof RefusedMoveError) {
+            throw new OutcomeUnknownError(mutation, error, refusal);
+          }
+          throw refusal;
         }
-        // Only the protocol's authenticated 410 proves the old runtime rejected a mutation before dispatch.
-        const rejectedBeforeDispatch = error.options.status === 410 && error.code === 'sandbox_moved';
+        options?.signal?.throwIfAborted();
         if (uncertain || (moved && mutation && sent && !rejectedBeforeDispatch)) {
-          throw new OutcomeUnknownError(mutation, error);
+          throw new OutcomeUnknownError(mutation, error, error.reconnectError);
         }
-        if (!moved) throw error;
+        if (!moved || deadline.aborted) throw error;
         refreshed = true;
         placement = this.#placement;
         nonce = undefined;

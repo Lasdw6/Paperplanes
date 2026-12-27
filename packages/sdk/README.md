@@ -222,9 +222,17 @@ Configure each customer-verified destination as an exact HTTPS origin in
 A file read can resume on the new placement. A command or file write can
 resume if it had yet to be sent or if the runtime explicitly rejected it with
 `410 sandbox_moved` before dispatch. If the request may have run and its result
-was lost, the SDK throws `OutcomeUnknownError` with code `outcome_unknown`.
-Check the sandbox before retrying the operation. A file or sandbox that is
+was lost, the SDK throws `OutcomeUnknownError`. Its code is
+`transport_error` for transport failures and `outcome_unknown` otherwise. Check
+the sandbox before retrying the operation. A file or sandbox that is
 still missing continues to return `not_found`.
+After a lookup confirms the same placement, another 404 can trigger a new
+lookup after 30 seconds. Connection failures and explicit move responses can
+trigger a lookup immediately. If the lookup itself fails, the original runtime
+error carries the lookup error in `reconnectError`. A rejected placement is reported
+separately. If a write may have reached the old runtime, the SDK preserves the
+unknown outcome and attaches the rejected placement error.
+
 
 ### Local credential renewal
 

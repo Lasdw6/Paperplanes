@@ -10,14 +10,16 @@ from ipaddress import ip_address
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event, Thread
-from time import time
+from time import monotonic, time
+from unittest.mock import patch
 
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import NameOID
 
-from paperplanes import DpopKey, OutcomeUnknownError, PaperplanesClient, PaperplanesError
+from paperplanes import DpopKey, OutcomeUnknownError, PaperplanesClient, PaperplanesError, RuntimeBinding
+from paperplanes._protocol import Transport
 from test_client import SANDBOX_ID, SANDBOX_PATH, credential, jwt_payload
 
 
@@ -33,7 +35,7 @@ class FixtureHandler(BaseHTTPRequestHandler):
 
     def dispatch(self):
         body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
-        status, payload = self.server.reply(self, body)
+        status, payload, *extra = self.server.reply(self, body)
         if status is None:
             self.close_connection = True
             return
@@ -41,18 +43,21 @@ class FixtureHandler(BaseHTTPRequestHandler):
         self.send_response(status)
         if status == 201:
             self.send_header("ETag", '"1"')
+        for name, value in (extra[0] if extra else {}).items():
+            self.send_header(name, value)
         self.send_header("Content-Length", str(100 if payload == b'{"exit_code":' else len(encoded)))
         self.end_headers()
         if encoded:
             self.wfile.write(encoded)
 
-    do_GET = do_POST = do_PUT = dispatch
+    do_GET = do_POST = do_PUT = do_DELETE = dispatch
 
 
 class ReconnectTest(unittest.TestCase):
     def server(self, reply, tls=None):
         server = ThreadingHTTPServer(("127.0.0.1", 0), FixtureHandler)
         server.reply = reply
+        self.last_server = server
         if tls:
             server.socket = tls.wrap_socket(server.socket, server_side=True)
         thread = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
@@ -63,7 +68,7 @@ class ReconnectTest(unittest.TestCase):
         return f"{'https' if tls else 'http'}://127.0.0.1:{server.server_port}"
 
     def setup_reconnect(self, old_reply, *, new_reply=None, refresh_reply=None, generation=1, pin_new=True,
-                        create=False, lifetime=120):
+                        create=False, lifetime=120, legacy=False):
         temp = TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         directory = Path(temp.name)
@@ -96,6 +101,8 @@ class ReconnectTest(unittest.TestCase):
             tokens[result["access_token"]] = origin
             return result
 
+        self.issue = issue
+
         def data(calls, reply):
             def handle(request, body):
                 path = request.path.split("?")[0]
@@ -103,6 +110,9 @@ class ReconnectTest(unittest.TestCase):
                 if path == DATA_PATH + "/session-challenges":
                     self.assertIsNone(request.headers.get("Authorization"))
                     self.assertEqual(json.loads(body), {"grant_id": "old-grant"})
+                elif path == DATA_PATH + "/sessions":
+                    self.assertIsNone(request.headers.get("Authorization"))
+                    self.assertEqual(jwt_payload(request.headers["DPoP"])["nonce"], "fixture-nonce")
                 else:
                     authorization = request.headers["Authorization"]
                     self.assertTrue(authorization.startswith("DPoP "))
@@ -125,6 +135,7 @@ class ReconnectTest(unittest.TestCase):
             return handle
 
         self.old = self.server(data(self.old_calls, old_reply), tls)
+        self.old_server = self.last_server
         self.target = self.server(data(self.new_calls, new_reply), tls)
         def initial():
             return issue(self.old, generation, "old-grant", seconds=lifetime)
@@ -133,6 +144,9 @@ class ReconnectTest(unittest.TestCase):
             return issue(origin, gen, grant, **overrides)
 
         def control(request, body):
+            if request.command == "DELETE":
+                self.assertEqual(request.path, SANDBOX_PATH)
+                return 204, b""
             self.assertEqual(request.command, "POST")
             self.assertEqual(request.headers["Authorization"], f"Bearer {API_KEY}")
             header = request.headers["DPoP"].split(".")[0]
@@ -146,7 +160,7 @@ class ReconnectTest(unittest.TestCase):
                 return 201, {"id": SANDBOX_ID, "data_origin": self.old, "data": initial()}
             self.assertEqual(request.path, ACCESS_PATH)
             self.assertEqual(json.loads(body), {"operations": OPS})
-            if len(self.control_calls) == 1:
+            if len(self.control_calls) == 1 and not legacy:
                 return 200, initial()
             return refresh_reply(initial, moved) if refresh_reply else (200, moved())
 
@@ -157,7 +171,8 @@ class ReconnectTest(unittest.TestCase):
         requested = OPS.copy()
         self.runtime = (self.client.create_sandbox({"profile_id": "agent", "access": {"operations": requested}},
                                                    key=self.key).runtime if create
-                        else self.client.exchange_access(SANDBOX_ID, self.key, requested))
+                        else self.client.open_runtime(RuntimeBinding(SANDBOX_ID, self.old, "old-grant", self.key))
+                        if legacy else self.client.exchange_access(SANDBOX_ID, self.key, requested))
         requested.clear()
         return self.runtime
 
@@ -194,7 +209,7 @@ class ReconnectTest(unittest.TestCase):
                     else:
                         runtime.upload_file("/fixture", b"data")
                 error = raised.exception
-                self.assertEqual((error.code, error.operation, error.transport), ("outcome_unknown", operation, "connection"))
+                self.assertEqual((error.code, error.operation, error.transport), ("transport_error", operation, "connection"))
                 self.assertEqual((len(self.control_calls), len(self.old_calls), len(self.new_calls)), (2, 1, 0))
                 self.assertEqual(runtime.download_file("/fixture"), b"new host")
                 self.doCleanups()
@@ -214,7 +229,10 @@ class ReconnectTest(unittest.TestCase):
                                                refresh_reply=lambda _, moved: (200, moved(**overrides)))
                 with self.assertRaises(PaperplanesError) as raised:
                     runtime.download_file("/fixture")
-                self.assertEqual(raised.exception.code, "unexpected_response")
+                malformed = any(field in overrides for field in ("cnf", "sub")) or type(overrides.get("gen")) in (str, bool)
+                self.assertEqual(raised.exception.code, "sandbox_moved" if malformed else "unexpected_response")
+                if malformed:
+                    self.assertEqual(raised.exception.reconnect_error.code, "unexpected_response")
                 self.assertEqual(runtime.binding.origin, self.old)
                 self.assertEqual(self.new_calls, [])
                 self.doCleanups()
@@ -280,6 +298,7 @@ class ReconnectTest(unittest.TestCase):
         def old_reply(_, count):
             if count == 2:
                 second_arrived.set()
+            self.assertTrue(second_arrived.wait(5))
             return 410, {"code": "sandbox_moved"}
 
         def refresh_reply(_, moved):
@@ -291,10 +310,9 @@ class ReconnectTest(unittest.TestCase):
                                        refresh_reply=refresh_reply)
         with ThreadPoolExecutor(max_workers=2) as pool:
             first = pool.submit(runtime.download_file, "/first")
+            second = pool.submit(runtime.download_file, "/second")
             try:
                 self.assertTrue(exchange_arrived.wait(5))
-                second = pool.submit(runtime.download_file, "/second")
-                self.assertTrue(second_arrived.wait(5))
             finally:
                 release.set()
             for task in (first, second):
@@ -328,3 +346,206 @@ class ReconnectTest(unittest.TestCase):
             self.assertEqual(raised.exception.code, "unexpected_response")
         self.assertEqual(runtime.binding.generation, 1)
         self.assertEqual((len(self.control_calls), len(self.new_calls)), (3, 1))
+
+    def test_mutation_410_lease_expired_is_never_replayed(self):
+        runtime = self.setup_reconnect(lambda *_: (410, {"code": "lease_expired"}))
+        with self.assertRaises(OutcomeUnknownError):
+            runtime.exec(["edit"])
+        self.assertEqual((len(self.old_calls), len(self.new_calls)), (1, 0))
+
+    def test_mutation_409_sandbox_moved_is_never_replayed(self):
+        runtime = self.setup_reconnect(lambda *_: (409, {"code": "sandbox_moved"}))
+        with self.assertRaises(OutcomeUnknownError):
+            runtime.exec(["edit"])
+        self.assertEqual((len(self.old_calls), len(self.new_calls)), (1, 0))
+
+    def test_pin_refusal_after_read_404_and_write_404(self):
+        runtime = self.setup_reconnect(lambda *_: (404, {"code": "not_found"}), pin_new=False)
+        with self.assertRaises(PaperplanesError) as read:
+            runtime.download_file("/missing")
+        self.assertEqual(read.exception.runtime_origin, self.target)
+        with self.assertRaises(OutcomeUnknownError) as write:
+            runtime.upload_file("/out", b"write")
+        self.assertEqual(write.exception.status, 404)
+        self.assertEqual(write.exception.reconnect_error.runtime_origin, self.target)
+        self.assertEqual(self.new_calls, [])
+
+    def test_lookup_failure_attaches_to_original_runtime_error(self):
+        for status, code in [(503, "host_unreachable"), (403, "scope_required"), (200, None)]:
+            with self.subTest(status=status):
+                runtime = self.setup_reconnect(
+                    lambda *_: (404, {"code": "not_found"}),
+                    refresh_reply=lambda *_: (status, {"error": {"code": code}} if code
+                                              else {"origin": "https://malformed.example"}),
+                )
+                with self.assertRaises(PaperplanesError) as raised:
+                    runtime.download_file("/missing")
+                self.assertEqual((raised.exception.code, raised.exception.status), ("not_found", 404))
+                self.assertEqual(raised.exception.reconnect_error.code, code or "unexpected_response")
+                self.doCleanups()
+
+    def test_unchanged_404_cooldown_skips_repeated_lookups_but_does_not_hide_moves_or_drops(self):
+        def old_reply(_, count):
+            if count >= 4:
+                return None, b""
+            return 404, {"code": "sandbox_moved" if count == 3 else "not_found"}
+
+        runtime = self.setup_reconnect(old_reply, refresh_reply=lambda initial, moved:
+                                       (200, moved() if len(self.control_calls) == 4 else initial()))
+        for _ in range(2):
+            with self.assertRaises(PaperplanesError) as raised:
+                runtime.download_file("/missing")
+            self.assertEqual(raised.exception.code, "not_found")
+        self.assertEqual(len(self.control_calls), 2)
+        with self.assertRaises(PaperplanesError) as raised:
+            runtime.download_file("/moved")
+        self.assertEqual(raised.exception.code, "sandbox_moved")
+        self.assertEqual(len(self.control_calls), 3)
+        self.assertEqual(runtime.download_file("/new"), b"new host")
+        self.assertEqual(len(self.control_calls), 4)
+
+    def test_unreachable_old_address_triggers_lookup(self):
+        runtime = self.setup_reconnect(lambda *_: (200, b"old"))
+        self.old_server.shutdown()
+        self.old_server.server_close()
+        self.assertEqual(runtime.download_file("/fixture"), b"new host")
+        self.assertEqual(len(self.control_calls), 2)
+
+    def test_silent_old_address_triggers_bounded_lookup_for_next_call(self):
+        release = Event()
+        def old_reply(*_):
+            release.wait(3)
+            return None, b""
+        runtime = self.setup_reconnect(old_reply)
+        try:
+            with patch("paperplanes.client._RUNTIME_OVERHEAD_SECONDS", 0.3):
+                with self.assertRaises(PaperplanesError) as raised:
+                    runtime.download_file("/silent")
+            self.assertEqual((raised.exception.code, raised.exception.transport), ("transport_error", "timeout"))
+            self.assertEqual(runtime.download_file("/following"), b"new host")
+        finally:
+            release.set()
+        self.assertEqual((len(self.old_calls), len(self.control_calls)), (1, 2))
+
+    def test_deleted_sandbox_never_refreshes(self):
+        runtime = self.setup_reconnect(lambda *_: (404, {"code": "not_found"}))
+        self.client.delete_sandbox(SANDBOX_ID)
+        with self.assertRaises(PaperplanesError) as raised:
+            runtime.download_file("/deleted")
+        self.assertEqual(raised.exception.code, "not_found")
+        self.assertEqual((len(self.control_calls), len(self.new_calls)), (1, 0))
+
+    def test_lookup_started_before_a_later_send_is_not_reused(self):
+        looking_up, second_arrived, release = Event(), Event(), Event()
+
+        def old_reply(_, count):
+            if count == 2:
+                second_arrived.set()
+            return 410, {"code": "sandbox_moved"}
+
+        def refresh_reply(initial, moved):
+            if len(self.control_calls) == 2:
+                looking_up.set()
+                self.assertTrue(release.wait(5))
+                return 200, initial()
+            return 200, moved()
+
+        runtime = self.setup_reconnect(old_reply, refresh_reply=refresh_reply)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            first = pool.submit(runtime.download_file, "/first")
+            try:
+                self.assertTrue(looking_up.wait(5))
+                second = pool.submit(runtime.download_file, "/second")
+                self.assertTrue(second_arrived.wait(5))
+            finally:
+                release.set()
+            with self.assertRaises(PaperplanesError) as raised:
+                first.result(timeout=5)
+            self.assertEqual(raised.exception.code, "sandbox_moved")
+            self.assertEqual(second.result(timeout=5), b"new host")
+        self.assertEqual(len(self.control_calls), 3)
+
+    def test_shared_lookup_outlives_first_waiters_deadline(self):
+        read_arrived, lookup_started, release = Event(), Event(), Event()
+
+        def old_reply(request, _):
+            if request.path.endswith("/session-challenges"):
+                self.assertTrue(read_arrived.wait(5))
+            else:
+                read_arrived.set()
+                self.assertTrue(lookup_started.wait(5))
+            return 410, {"code": "sandbox_moved"}
+
+        def refresh_reply(_, moved):
+            lookup_started.set()
+            self.assertTrue(release.wait(5))
+            return 200, moved()
+
+        runtime = self.setup_reconnect(old_reply, refresh_reply=refresh_reply)
+        with patch("paperplanes.client._RENEWAL_SECONDS", 0.2), patch("paperplanes.client._LOOKUP_WAIT_SECONDS", 0.3):
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                first = pool.submit(runtime.renew)
+                second = pool.submit(runtime.download_file, "/follower")
+                try:
+                    with self.assertRaises(PaperplanesError) as raised:
+                        first.result(timeout=5)
+                    self.assertEqual(raised.exception.code, "sandbox_moved")
+                    self.assertEqual(raised.exception.reconnect_error.code, "deadline_exceeded")
+                finally:
+                    release.set()
+                self.assertEqual(second.result(timeout=5), b"new host")
+        self.assertEqual(len(self.control_calls), 2)
+
+    def test_legacy_renewal_learns_generation_and_refuses_a_downgrade(self):
+        renewed_generation = 3
+
+        def old_reply(request, _):
+            if request.path.endswith("/session-challenges"):
+                return (200, {"nonce": "fixture-nonce", "expires_at":
+                              (datetime.now(timezone.utc) + timedelta(seconds=30)).isoformat()},
+                        {"DPoP-Nonce": "fixture-nonce"})
+            return 200, self.issue(self.old, renewed_generation, "old-grant")
+
+        runtime = self.setup_reconnect(old_reply, legacy=True, refresh_reply=lambda _, moved: (200, moved(gen=2)))
+        self.assertIsNone(runtime.binding.generation)
+        with self.assertRaises(PaperplanesError):
+            self.client.exchange_access(SANDBOX_ID, self.key, OPS)
+        runtime.renew()
+        self.assertEqual(runtime.binding.generation, 3)
+        with self.assertRaises(PaperplanesError):
+            self.client.exchange_access(SANDBOX_ID, self.key, OPS)
+        renewed_generation = 2
+        with self.assertRaises(PaperplanesError):
+            runtime.renew()
+
+    def test_deleting_during_lookup_prevents_installing_its_late_grant(self):
+        looking_up, release = Event(), Event()
+
+        def refresh_reply(_, moved):
+            looking_up.set()
+            self.assertTrue(release.wait(5))
+            return 200, moved()
+
+        runtime = self.setup_reconnect(lambda *_: (410, {"code": "sandbox_moved"}), refresh_reply=refresh_reply)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            read = pool.submit(runtime.download_file, "/deleted")
+            try:
+                self.assertTrue(looking_up.wait(5))
+                self.client.delete_sandbox(SANDBOX_ID)
+            finally:
+                release.set()
+            with self.assertRaises(PaperplanesError) as raised:
+                read.result(timeout=5)
+            self.assertEqual(raised.exception.code, "sandbox_moved")
+        self.assertEqual(runtime.binding.origin, self.old)
+        self.assertEqual(self.new_calls, [])
+
+    def test_data_connection_has_a_separate_connect_timeout(self):
+        transport = Transport("https://runtime.example.invalid")
+        with patch("paperplanes._protocol.http.client.HTTPSConnection") as connection:
+            connection.return_value.connect.side_effect = TimeoutError
+            with self.assertRaises(PaperplanesError) as raised:
+                transport.request("GET", DATA_PATH, monotonic() + 50, {})
+            self.assertEqual(raised.exception.transport, "timeout")
+            self.assertEqual(connection.call_args.kwargs["timeout"], 10)
+            connection.return_value.request.assert_not_called()

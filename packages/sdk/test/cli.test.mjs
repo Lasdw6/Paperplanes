@@ -260,6 +260,12 @@ test('the built CLI keeps config, pins, recovery and access across processes', {
   const { sandbox, etag } = await ok(['create', '--profile', 'agent', '--lease', '60s']);
   assert.equal(etag, '"1"');
   assert.equal(api.attempts.size, 1);
+  if (process.platform !== 'win32') {
+    const root = join(dir, 'paperplanes-state');
+    const [scope] = await readdir(root);
+    const binding = JSON.parse(await readFile(join(root, scope, 'binding-' + sandbox.id + '.json'), 'utf8'));
+    assert.equal(binding.generation, 1);
+  }
   assert.deepEqual(await ok(['ls']), { items: [sandbox], next_cursor: null });
   assert.deepEqual(await ok(['info', sandbox.id]), { sandbox, etag });
   assert.equal((await ok(['profiles'])).items[0].id, 'agent');
@@ -494,6 +500,7 @@ test('Windows restricts new secret files and refuses files readable by other use
   assert.equal(created.code, 0, created.stderr);
   const sandboxId = JSON.parse(created.stdout).sandbox.id;
   const binding = join(stateDir, 'binding-' + sandboxId + '.json');
+  assert.equal(JSON.parse(await readFile(binding, 'utf8')).generation, 1);
   assert.doesNotMatch(accessList(binding), /BUILTIN\\Users/i);
   grant(binding, 'R');
   const exec = await call(['exec', sandboxId, ...failingGuest]);

@@ -10,7 +10,7 @@ const operations = ['exec', 'files:read', 'files:write'];
 
 async function setup(t, {
   oldReply, newReply, initialGeneration = 1, initialLifetime = 120, pinNew = true,
-  startWithCreate = false, refreshReply,
+  startWithCreate = false, startWithOpen = false, refreshReply,
 } = {}) {
   const tls = await tlsFixture(t);
   const signer = keyPair();
@@ -20,6 +20,7 @@ async function setup(t, {
   const oldCalls = [];
   const newCalls = [];
   const tokens = new Map();
+  const nonce = 'fixture-nonce';
   const issued = ({ origin, generation, grantId, lifetime = 120, claims = {} }) => {
     const token = credential(signer.privateKey, { typ: 'pp-bootstrap+jwt', alg: 'ES256', kid: 'fixture' }, {
       sub: id, cnf: { jkt: key.thumbprint }, grant_id: grantId,
@@ -35,6 +36,9 @@ async function setup(t, {
     if (url.pathname === prefix + '/session-challenges') {
       assert.equal(req.headers.authorization, undefined);
       assert.deepEqual(JSON.parse(body), { grant_id: 'old-grant' });
+    } else if (url.pathname === prefix + '/sessions') {
+      assert.equal(req.headers.authorization, undefined);
+      assert.equal(proof(req, url.origin + url.pathname, seen, undefined, nonce), key.thumbprint);
     } else {
       const token = req.headers.authorization?.slice('DPoP '.length);
       assert.equal(req.headers.authorization, `DPoP ${token}`);
@@ -42,7 +46,7 @@ async function setup(t, {
       assert.equal(proof(req, url.origin + url.pathname, seen, token), key.thumbprint);
     }
     calls.push({ method: req.method, path: url.pathname, body });
-    if (reply) return reply(req, res, calls.length);
+    if (reply) return reply(req, res, calls.length, { issued, nonce, origin: url.origin });
     if (req.method === 'GET') return res.writeHead(200).end('new host');
     if (req.method === 'PUT') return res.writeHead(204).end();
     return json(res, 200, { exit_code: 0, stdout: 'new host', stderr: '' });
@@ -54,6 +58,10 @@ async function setup(t, {
   });
   const moved = overrides => issued({ origin: target.url, generation: initialGeneration + 1, grantId: 'new-grant', ...overrides });
   const control = await listen(t, async (req, res) => {
+    if (req.method === 'DELETE') {
+      assert.equal(req.url, `/v1/sandboxes/${id}`);
+      return res.writeHead(204).end();
+    }
     assert.equal(req.method, 'POST');
     assert.equal(req.headers.authorization, `Bearer ${apiKey}`);
     assert.equal(proof(req, control.url + req.url, seen), key.thumbprint);
@@ -66,7 +74,7 @@ async function setup(t, {
     }
     assert.equal(req.url, `/v1/sandboxes/${id}/access-tokens`);
     assert.deepEqual(body, { operations });
-    if (controlCalls.length === 1) return json(res, 200, initial());
+    if (controlCalls.length === 1 && !startWithOpen) return json(res, 200, initial());
     if (refreshReply) return refreshReply(res, { initial, moved, old, count: controlCalls.length });
     return json(res, 200, moved());
   });
@@ -78,7 +86,8 @@ async function setup(t, {
   const requested = operations.slice();
   const runtime = startWithCreate
     ? (await client.createSandbox({ profile_id: 'agent', access: { operations: requested } }, { key })).runtime
-    : await client.exchangeAccess(id, key, requested);
+    : startWithOpen ? client.openRuntime({ id, origin: old.url, grantId: 'old-grant', key })
+      : await client.exchangeAccess(id, key, requested);
   requested.splice(0);
   return { runtime, client, key, controlCalls, oldCalls, newCalls, old, target };
 }
@@ -129,7 +138,7 @@ for (const operation of ['exec', 'uploadFile']) {
     });
     const call = operation === 'exec' ? runtime.exec({ argv: ['change-state'] }) : runtime.uploadFile('/fixture', Buffer.from('data'));
     await assert.rejects(call, error => error instanceof OutcomeUnknownError &&
-      error.code === 'outcome_unknown' && error.operation === operation && error.options.transport === 'connection');
+      error.code === 'transport_error' && error.operation === operation && error.options.transport === 'connection');
     assert.deepEqual([controlCalls.length, oldCalls.length, newCalls.length], [2, 1, 0]);
     assert.equal((await runtime.downloadFile('/fixture')).toString(), 'new host');
   });
@@ -158,7 +167,10 @@ for (const [label, overrides] of [
       oldReply: (_, res) => json(res, 410, { code: 'sandbox_moved' }),
       refreshReply: (res, { moved }) => json(res, 200, moved(overrides)),
     });
-    await assert.rejects(runtime.downloadFile('/fixture'), { code: 'unexpected_response' });
+    const malformed = ['invalid generation', 'different key', 'different sandbox'].includes(label);
+    await assert.rejects(runtime.downloadFile('/fixture'), error => malformed
+      ? error.code === 'sandbox_moved' && error.reconnectError?.code === 'unexpected_response'
+      : error.code === 'unexpected_response');
     assert.equal(runtime.origin, old.url);
     assert.equal(newCalls.length, 0);
   });
@@ -231,8 +243,9 @@ test('overlapping failures share an in-flight lookup and one operation cannot fo
   const exchangeArrived = Promise.withResolvers();
   const release = Promise.withResolvers();
   const { runtime, controlCalls, oldCalls, newCalls } = await setup(t, {
-    oldReply: (_, res, count) => {
+    oldReply: async (_, res, count) => {
       if (count === 2) secondArrived.resolve();
+      await secondArrived.promise;
       return json(res, 410, { code: 'sandbox_moved' });
     },
     newReply: (_, res) => json(res, 410, { code: 'sandbox_moved' }),
@@ -243,9 +256,8 @@ test('overlapping failures share an in-flight lookup and one operation cannot fo
     },
   });
   const first = assert.rejects(runtime.downloadFile('/first'), { code: 'sandbox_moved' });
-  await exchangeArrived.promise;
   const second = assert.rejects(runtime.downloadFile('/second'), { code: 'sandbox_moved' });
-  await secondArrived.promise;
+  await exchangeArrived.promise;
   release.resolve();
   await Promise.all([first, second]);
   assert.deepEqual([controlCalls.length, oldCalls.length, newCalls.length], [2, 2, 2]);
@@ -277,4 +289,174 @@ test('a delayed refresh cannot roll back a newer explicit exchange', async t => 
   await read;
   assert.equal(runtime.getBinding().generation, 1);
   assert.deepEqual([controlCalls.length, newCalls.length], [3, 1]);
+});
+
+for (const [status, code] of [[410, 'lease_expired'], [409, 'sandbox_moved']]) {
+  test(`a mutation answered with ${status} ${code} is never replayed`, async t => {
+    const { runtime, oldCalls, newCalls } = await setup(t, {
+      oldReply: (_, res) => json(res, status, { code }),
+    });
+    await assert.rejects(runtime.exec({ argv: ['edit'] }), OutcomeUnknownError);
+    assert.deepEqual([oldCalls.length, newCalls.length], [1, 0]);
+  });
+}
+
+test('a pin refusal propagates after a read 404 and preserves uncertainty after a write 404', async t => {
+  const { runtime, newCalls, target } = await setup(t, {
+    pinNew: false, oldReply: (_, res) => json(res, 404, { code: 'not_found' }),
+  });
+  await assert.rejects(runtime.downloadFile('/missing'), error => error.options.runtimeOrigin === target.url);
+  await assert.rejects(runtime.uploadFile('/out', Buffer.from('write')), error =>
+    error instanceof OutcomeUnknownError && error.options.status === 404 &&
+    error.reconnectError.options.runtimeOrigin === target.url);
+  assert.equal(newCalls.length, 0);
+});
+
+for (const [status, code] of [[503, 'host_unreachable'], [403, 'scope_required'], [200, undefined]]) {
+  test(`lookup reply ${status} preserves the original runtime error`, async t => {
+    const { runtime } = await setup(t, {
+      oldReply: (_, res) => json(res, 404, { code: 'not_found' }),
+      refreshReply: res => json(res, status, code ? { error: { code } } : { origin: 'https://malformed.example' }),
+    });
+    await assert.rejects(runtime.downloadFile('/missing'), error =>
+      error.code === 'not_found' && error.options.plane === 'data' &&
+      error.reconnectError?.code === (code ?? 'unexpected_response'));
+  });
+}
+
+test('a confirmed unchanged placement cools down 404 lookups, but a move or lost connection bypasses it', async t => {
+  const { runtime, controlCalls } = await setup(t, {
+    oldReply: (req, res, count) => {
+      if (count >= 4) return req.socket.destroy();
+      return json(res, 404, { code: count === 3 ? 'sandbox_moved' : 'not_found' });
+    },
+    refreshReply: (res, { count, initial, moved }) => json(res, 200, count === 4 ? moved() : initial()),
+  });
+  for (let n = 0; n < 2; n++) await assert.rejects(runtime.downloadFile('/missing'), { code: 'not_found' });
+  assert.equal(controlCalls.length, 2);
+  await assert.rejects(runtime.downloadFile('/moved'), { code: 'sandbox_moved' });
+  assert.equal(controlCalls.length, 3);
+  assert.equal((await runtime.downloadFile('/new')).toString(), 'new host');
+  assert.equal(controlCalls.length, 4);
+});
+
+test('an unreachable old address triggers a lookup', async t => {
+  const { runtime, old, controlCalls } = await setup(t);
+  await old.close();
+  assert.equal((await runtime.downloadFile('/fixture')).toString(), 'new host');
+  assert.equal(controlCalls.length, 2);
+});
+
+test('a silent old address triggers a bounded lookup for the following call', async t => {
+  const timeout = AbortSignal.timeout.bind(AbortSignal);
+  t.mock.method(AbortSignal, 'timeout', ms => timeout(ms === 60_000 ? 300 : ms === 70_000 ? 2000 : ms));
+  const { runtime, oldCalls, controlCalls } = await setup(t, { oldReply: () => {} });
+  await assert.rejects(runtime.downloadFile('/silent'), error => error.code === 'transport_error' &&
+    error.options.transport === 'timeout');
+  assert.equal((await runtime.downloadFile('/following')).toString(), 'new host');
+  assert.deepEqual([oldCalls.length, controlCalls.length], [1, 2]);
+});
+
+test('a silent renewal preserves the SDK timeout error shape', async t => {
+  const timeout = AbortSignal.timeout.bind(AbortSignal);
+  t.mock.method(AbortSignal, 'timeout', ms => timeout(ms === 30_000 ? 300 : ms === 40_000 ? 2000 : ms));
+  const { runtime, controlCalls } = await setup(t, {
+    oldReply: () => {},
+    refreshReply: (res, { initial }) => json(res, 200, initial()),
+  });
+  await assert.rejects(runtime.renew(), error => error.code === 'transport_error' && error.options.transport === 'timeout');
+  assert.equal(controlCalls.length, 2);
+});
+
+test('caller cancellation keeps the original abort diagnostic and does not look up a placement', async t => {
+  const arrived = Promise.withResolvers();
+  const abort = new AbortController();
+  const { runtime, controlCalls } = await setup(t, { oldReply: () => arrived.resolve() });
+  const command = assert.rejects(runtime.exec({ argv: ['write'] }, { signal: abort.signal }), error =>
+    !(error instanceof OutcomeUnknownError) && error.code === 'transport_error' && error.options.transport === 'aborted');
+  await arrived.promise;
+  abort.abort();
+  await command;
+  assert.equal(controlCalls.length, 1);
+});
+
+test('an access handle stops looking up a sandbox after a confirmed delete', async t => {
+  const { runtime, client, controlCalls, newCalls } = await setup(t, {
+    oldReply: (_, res) => json(res, 404, { code: 'not_found' }),
+  });
+  await client.deleteSandbox(id);
+  await assert.rejects(runtime.downloadFile('/deleted'), { code: 'not_found' });
+  assert.deepEqual([controlCalls.length, newCalls.length], [1, 0]);
+});
+
+test('a lookup started before a later send is not reused for that send', async t => {
+  const lookingUp = Promise.withResolvers();
+  const secondArrived = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const { runtime, controlCalls } = await setup(t, {
+    oldReply: (_, res, count) => {
+      if (count === 2) secondArrived.resolve();
+      return json(res, 410, { code: 'sandbox_moved' });
+    },
+    refreshReply: async (res, { count, initial, moved }) => {
+      if (count === 2) {
+        lookingUp.resolve();
+        await release.promise;
+        return json(res, 200, initial());
+      }
+      return json(res, 200, moved());
+    },
+  });
+  const first = assert.rejects(runtime.downloadFile('/first'), { code: 'sandbox_moved' });
+  await lookingUp.promise;
+  const second = runtime.downloadFile('/second');
+  await secondArrived.promise;
+  release.resolve();
+  await first;
+  assert.equal((await second).toString(), 'new host');
+  assert.equal(controlCalls.length, 3);
+});
+
+test('a legacy binding learns its generation from renewal and refuses older placements', async t => {
+  let renewedGeneration = 3;
+  const { runtime, client, key } = await setup(t, {
+    startWithOpen: true,
+    oldReply: (req, res, _, { issued, nonce, origin }) => {
+      if (req.url.endsWith('session-challenges')) {
+        return json(res, 200, { nonce, expires_at: new Date(Date.now() + 30_000).toISOString() }, { 'DPoP-Nonce': nonce });
+      }
+      return json(res, 200, issued({ origin, generation: renewedGeneration, grantId: 'old-grant' }));
+    },
+    refreshReply: (res, { moved }) => json(res, 200, moved({ generation: 2 })),
+  });
+  assert.equal(runtime.getBinding().generation, undefined);
+  await assert.rejects(client.exchangeAccess(id, key, operations), { code: 'unexpected_response' });
+  await runtime.renew();
+  assert.equal(runtime.getBinding().generation, 3);
+  await assert.rejects(client.exchangeAccess(id, key, operations), { code: 'unexpected_response' });
+  renewedGeneration = 2;
+  await assert.rejects(runtime.renew(), { code: 'unexpected_response' });
+});
+
+test('deleting a sandbox during lookup prevents a late grant from being installed', async t => {
+  const lookingUp = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const { runtime, client, old, newCalls } = await setup(t, {
+    oldReply: (_, res) => json(res, 410, { code: 'sandbox_moved' }),
+    refreshReply: async (res, { moved }) => {
+      lookingUp.resolve();
+      await release.promise;
+      return json(res, 200, moved());
+    },
+  });
+  const read = assert.rejects(runtime.downloadFile('/deleted'), { code: 'sandbox_moved' });
+  await lookingUp.promise;
+  try {
+    await client.deleteSandbox(id);
+  } finally {
+    release.resolve();
+  }
+  await read;
+  assert.equal(runtime.origin, old.url);
+  assert.equal(newCalls.length, 0);
 });

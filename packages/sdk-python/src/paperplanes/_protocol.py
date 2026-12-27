@@ -42,6 +42,7 @@ class PaperplanesError(Exception):
         self.runtime_origin = runtime_origin
         self.retry_after_ms = retry_after_ms
         self.operation_id = operation_id
+        self.reconnect_error: PaperplanesError | None = None
         message = f"Paperplanes request failed ({code})"
         if runtime_origin is not None:
             message += (f". Runtime origin {runtime_origin} needs a customer-verified pin. "
@@ -49,15 +50,20 @@ class PaperplanesError(Exception):
         super().__init__(message)
 
 
+class RefusedMoveError(PaperplanesError):
+    """A control reply named a placement the client cannot accept."""
+
+
 class OutcomeUnknownError(PaperplanesError):
     def __init__(self, operation: str, failure: PaperplanesError, reconnect_error: PaperplanesError | None = None):
         self.operation = operation
+        super().__init__(failure.code if failure.code == "transport_error" else "outcome_unknown",
+                         status=failure.status, transport=failure.transport,
+                         runtime_origin=reconnect_error.runtime_origin if reconnect_error else failure.runtime_origin)
         self.reconnect_error = reconnect_error
-        super().__init__("outcome_unknown", status=failure.status, transport=failure.transport,
-                         runtime_origin=reconnect_error.runtime_origin if reconnect_error else None)
         message = f"The outcome of {operation} is unknown. Check the sandbox before trying again."
         if reconnect_error:
-            message += f" Reconnect failed: {reconnect_error}"
+            message += f" The reconnect attempt failed with {reconnect_error}."
         self.args = (message,)
 
 
@@ -239,11 +245,19 @@ class Transport:
         if host is None:
             raise ValueError("The transport requires a host")
         address = (host, self._origin.port)
-        connection = (http.client.HTTPSConnection(*address, context=self._tls, timeout=remaining) if self._tls else
-                      http.client.HTTPConnection(*address, timeout=remaining))
+        connect_timeout = remaining if self._control else min(remaining, 10)
+        connection = (http.client.HTTPSConnection(*address, context=self._tls, timeout=connect_timeout) if self._tls else
+                      http.client.HTTPConnection(*address, timeout=connect_timeout))
         status = None
         response_headers = {}
         try:
+            if not self._control:
+                connection.connect()
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError()
+                assert connection.sock is not None
+                connection.sock.settimeout(remaining)
             connection.request(method, path, body=body, headers=headers)
             with connection.getresponse() as response:
                 status = response.status
