@@ -363,7 +363,7 @@ impl S3 {
         if proof.bucket != self.bucket || proof.prefix != self.prefix {
             return Err(FenceError::Mismatch);
         }
-        self.update_coordination(|state| {
+        self.update_coordination::<FenceError>(|state| {
             proof.check_expiry()?;
             let entries = if proof.cleanup {
                 state.gc.as_slice()
