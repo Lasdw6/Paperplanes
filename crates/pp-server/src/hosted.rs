@@ -789,10 +789,14 @@ async fn delete(
         }));
     }
     cap_budget(&mut request.budget)?;
-    let _activity = state
-        .app
-        .runtime
-        .track_idle_request(request.target.sandbox_id, true);
+    let _activity = if pp_vmm::retained_cutover_held() {
+        None
+    } else {
+        state
+            .app
+            .runtime
+            .track_idle_request(request.target.sandbox_id, true)
+    };
     Ok(Json(
         state
             .app

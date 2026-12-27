@@ -1273,7 +1273,8 @@ impl Firecracker {
         self.check_capture_cancelled(vm, automatic)?;
         if automatic.is_some()
             && ((before_pause && self.wake_slots.load(Ordering::Acquire) > 0)
-                || check_spot_drain().is_err())
+                || check_spot_drain().is_err()
+                || crate::retained_cutover_held())
         {
             return Err(VmmError::SleepBusy);
         }

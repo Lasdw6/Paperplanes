@@ -437,7 +437,7 @@ impl Runtime {
         gate: Option<&std::path::Path>,
     ) {
         let result = (|| {
-            if crate::upgrade_paused(gate) {
+            if crate::upgrade_paused(gate) || pp_vmm::retained_cutover_held() {
                 return Err(VmmError::SleepBusy.into());
             }
             let lock = self.sandbox_lock(id, "idle_sleep")?;
@@ -605,6 +605,7 @@ async fn run_scheduler(runtime: Weak<Runtime>, gate: Option<Arc<PathBuf>>) {
         if workers.len() < CONCURRENT_ATTEMPTS
             && runtime.idle_sleep.tracking.load(Ordering::Acquire)
             && !crate::upgrade_paused(gate.as_deref().map(PathBuf::as_path))
+            && !pp_vmm::retained_cutover_held()
         {
             workers.spawn_blocking(move || {
                 let now = Instant::now();

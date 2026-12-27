@@ -2723,56 +2723,7 @@ async fn idle_hosted_publish_drain_and_delete_keep_final_backup() {
         false,
     )
     .await;
-    let runtime = Arc::clone(&fixture.state.runtime);
-    let profile_id = fixture.profile_id.clone();
-    let target = spawn_blocking(move || {
-        let enrollment = HostedEnrollment {
-            account_id: "acct".into(),
-            host_id: "host".into(),
-            data_origin: "https://host.example".into(),
-            trust_root_id: "root".into(),
-            profiles: BTreeMap::from([(
-                profile_id.clone(),
-                HostedProfile {
-                    revision: "1".into(),
-                    lease: hosted::LeasePolicy {
-                        default_seconds: 120,
-                        maximum_seconds: 120,
-                    },
-                },
-            )]),
-            retained_disk_limit_mib: NonZeroU32::MAX,
-            release_finished_disks: false,
-        };
-        runtime.pin_hosted(&enrollment).unwrap();
-        let hosted::CreateOutcome::Ready { sandbox, .. } = runtime
-            .hosted_create(
-                &enrollment,
-                hosted::Create {
-                    attempt: hosted::Attempt {
-                        account_id: enrollment.account_id.clone(),
-                        host_id: enrollment.host_id.clone(),
-                        operation_id: "op".into(),
-                        attempt_key: "key".into(),
-                    },
-                    budget: idle_request_budget(),
-                    profile_id,
-                    profile_revision: "1".into(),
-                    metadata: BTreeMap::new(),
-                    timeout_seconds: None,
-                    binding: None,
-                },
-                None,
-                Instant::now() + Duration::from_secs(10),
-            )
-            .unwrap()
-        else {
-            panic!("expected hosted sandbox");
-        };
-        sandbox.target
-    })
-    .await
-    .unwrap();
+    let target = create_idle_hosted(&fixture).await;
     let id = target.sandbox_id;
     assert!(fixture.state.runtime.track_idle_request(id, true).is_some());
     assert!(
@@ -2834,6 +2785,174 @@ async fn idle_hosted_publish_drain_and_delete_keep_final_backup() {
     assert!(before_release.is_empty(), "{before_release:?}");
     assert!(matches!(
         delete.await.unwrap().unwrap(),
+        hosted::DeleteOutcome::Absent { .. }
+    ));
+    assert_eq!(
+        *fixture.control.events.lock().unwrap(),
+        [(id, "attempt_finished"), (id, "backup"), (id, "delete"),]
+    );
+}
+
+async fn create_idle_hosted(fixture: &IdleTestRuntime) -> hosted::Target {
+    let runtime = Arc::clone(&fixture.state.runtime);
+    let profile_id = fixture.profile_id.clone();
+    spawn_blocking(move || {
+        let enrollment = HostedEnrollment {
+            account_id: "acct".into(),
+            host_id: "host".into(),
+            data_origin: "https://host.example".into(),
+            trust_root_id: "root".into(),
+            profiles: BTreeMap::from([(
+                profile_id.clone(),
+                HostedProfile {
+                    revision: "1".into(),
+                    lease: hosted::LeasePolicy {
+                        default_seconds: 120,
+                        maximum_seconds: 120,
+                    },
+                },
+            )]),
+            retained_disk_limit_mib: NonZeroU32::MAX,
+            release_finished_disks: false,
+        };
+        runtime.pin_hosted(&enrollment).unwrap();
+        let hosted::CreateOutcome::Ready { sandbox, .. } = runtime
+            .hosted_create(
+                &enrollment,
+                hosted::Create {
+                    attempt: hosted::Attempt {
+                        account_id: enrollment.account_id.clone(),
+                        host_id: enrollment.host_id.clone(),
+                        operation_id: "op".into(),
+                        attempt_key: "key".into(),
+                    },
+                    budget: idle_request_budget(),
+                    profile_id,
+                    profile_revision: "1".into(),
+                    metadata: BTreeMap::new(),
+                    timeout_seconds: None,
+                    binding: None,
+                },
+                None,
+                Instant::now() + Duration::from_secs(10),
+            )
+            .unwrap()
+        else {
+            panic!("expected hosted sandbox");
+        };
+        sandbox.target
+    })
+    .await
+    .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn idle_hosted_delete_rechecks_the_cutover_hold_after_waiting() {
+    const HOLD: &str = "PP_ADDITIONAL_RETAINED_CUTOVER_HOLD";
+    const CHILD: &str = "PP_IDLE_DELETE_HOLD_TEST";
+    const CASE: &str =
+        "node::lifecycle_tests::idle_hosted_delete_rechecks_the_cutover_hold_after_waiting";
+    if std::env::var_os(CHILD).is_none() {
+        let directory = tempfile::tempdir().unwrap();
+        let report = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", CASE, "--nocapture"])
+            .env(CHILD, "1")
+            .env(HOLD, directory.path().join("hold"))
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&report.stdout);
+        assert!(
+            report.status.success() && stdout.contains("1 passed; 0 failed"),
+            "{stdout}{}",
+            String::from_utf8_lossy(&report.stderr),
+        );
+        return;
+    }
+    let marker = PathBuf::from(std::env::var_os(HOLD).unwrap());
+    let fixture = IdleTestRuntime::new(
+        Some(backup::Policy {
+            on_stop: true,
+            hosted: true,
+            ..Default::default()
+        }),
+        false,
+    )
+    .await;
+    let target = create_idle_hosted(&fixture).await;
+    let id = target.sandbox_id;
+    let delete = || {
+        let runtime = Arc::clone(&fixture.state.runtime);
+        let request = hosted::Delete {
+            target: target.clone(),
+            operation_id: "cutover-delete".into(),
+            originating_key_id: "key".into(),
+            budget: idle_request_budget(),
+        };
+        spawn_blocking(move || runtime.hosted_delete(request))
+    };
+
+    let (sleep, resume) = fixture.prepare(id).await;
+    fs::write(&marker, b"cutover").unwrap();
+    let rejected = tokio::time::timeout(Duration::from_secs(2), delete())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        rejected,
+        Err(RuntimeError::Conflict(
+            "retained disk cutover hold is active"
+        ))
+    ));
+    assert!(fixture.control.cancelled.lock().unwrap().is_empty());
+    assert!(fixture.control.preparing.lock().unwrap().contains(&id));
+
+    fs::remove_file(&marker).unwrap();
+    let rejected = delete();
+    fixture.cancellation().await;
+    fs::write(&marker, b"cutover").unwrap();
+    resume.send(()).unwrap();
+    sleep.await.unwrap();
+    assert!(matches!(
+        rejected.await.unwrap(),
+        Err(RuntimeError::Conflict(
+            "retained disk cutover hold is active"
+        ))
+    ));
+    assert_eq!(
+        *fixture.control.events.lock().unwrap(),
+        [(id, "attempt_finished")]
+    );
+    let runtime = Arc::clone(&fixture.state.runtime);
+    let lookup = target.clone();
+    spawn_blocking(move || {
+        let store = runtime.read_store().unwrap();
+        assert!(store.hosted_record(&lookup).unwrap().is_some());
+        let (_, deleted) = store.sandbox(id).unwrap().unwrap();
+        assert!(!deleted);
+        let receipt = store
+            .hosted_receipt::<hosted::DeleteOutcome>(pp_store::HostedMutation {
+                account_id: &lookup.account_id,
+                host_id: &lookup.host_id,
+                purpose: "delete",
+                resource: "",
+                id: "cutover-delete",
+                fingerprint: &[0; 32],
+            })
+            .unwrap();
+        assert!(matches!(receipt, pp_store::HostedReceipt::Missing));
+    })
+    .await
+    .unwrap();
+
+    fs::remove_file(&marker).unwrap();
+    fixture.control.events.lock().unwrap().clear();
+    let (sleep, resume) = fixture.prepare(id).await;
+    let deleted = delete();
+    fixture.cancellation().await;
+    resume.send(()).unwrap();
+    sleep.await.unwrap();
+    assert!(matches!(
+        deleted.await.unwrap().unwrap(),
         hosted::DeleteOutcome::Absent { .. }
     ));
     assert_eq!(

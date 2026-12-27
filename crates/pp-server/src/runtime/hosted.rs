@@ -1021,17 +1021,14 @@ impl Runtime {
         &self,
         mut request: wire::Delete,
     ) -> Result<wire::DeleteOutcome, RuntimeError> {
-        if pp_vmm::retained_cutover_held() {
-            return Err(RuntimeError::Conflict(
-                "retained disk cutover hold is active",
-            ));
-        }
+        ensure_hosted_delete_unheld()?;
         let id = request.target.sandbox_id;
         let deadline = deadline(&request.budget, now_ms()?);
         request.budget = EMPTY_BUDGET;
         let digest = fingerprint(&request)?;
         let lock = self.sandbox_lock(id, "hosted_delete")?;
         let _guard = lock.lock().map_err(|_| RuntimeError::Poisoned)?;
+        ensure_hosted_delete_unheld()?;
         self.storage.require_available()?;
         self.resolve_hosted_lease(id)?;
         let store = self.store()?;
@@ -1049,30 +1046,35 @@ impl Runtime {
             &request.operation_id,
             &digest,
         );
-        match store.hosted_receipt(receipt)? {
+        let needs_receipt = match store.hosted_receipt(receipt)? {
             HostedReceipt::Complete(outcome) => return Ok(outcome),
             HostedReceipt::Conflict => return Ok(reject("operation_conflict")),
-            HostedReceipt::Missing => {
-                if Instant::now() >= deadline {
-                    return Ok(reject("deadline_exceeded"));
-                }
-                if !store.begin_hosted_delete(receipt)? {
-                    return Ok(reject("operation_conflict"));
-                }
-            }
-            HostedReceipt::InProgress => {
-                if Instant::now() >= deadline {
-                    return Ok(reject("deadline_exceeded"));
-                }
-            }
+            HostedReceipt::Missing => true,
+            HostedReceipt::InProgress => false,
+        };
+        if Instant::now() >= deadline {
+            return Ok(reject("deadline_exceeded"));
         }
         let released = store.hosted_disk(&request.target)?.is_released();
         drop(store);
-        if record.sandbox.state != wire::SandboxState::Deleted {
+        let deleting = record.sandbox.state != wire::SandboxState::Deleted;
+        if deleting {
             self.wait_for_idle_sleep(id)?;
+        }
+        // The hold can become active while we wait for the node. A refused
+        // delete must leave the receipt, catalog and disk available for retry.
+        ensure_hosted_delete_unheld()?;
+        if Instant::now() >= deadline {
+            return Ok(reject("deadline_exceeded"));
+        }
+        if needs_receipt && !self.store()?.begin_hosted_delete(receipt)? {
+            return Ok(reject("operation_conflict"));
+        }
+        if deleting {
             if !released {
                 self.capture_on_hosted_stop(id);
             }
+            ensure_hosted_delete_unheld()?;
             self.backend.delete(id)?;
         }
         let outcome = wire::DeleteOutcome::Absent {
@@ -1124,6 +1126,15 @@ impl Runtime {
         }
         Ok(outcome)
     }
+}
+
+fn ensure_hosted_delete_unheld() -> Result<(), RuntimeError> {
+    if pp_vmm::retained_cutover_held() {
+        return Err(RuntimeError::Conflict(
+            "retained disk cutover hold is active",
+        ));
+    }
+    Ok(())
 }
 
 fn mutation<'a>(
