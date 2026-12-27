@@ -153,9 +153,30 @@ to the caller with the recovery handle, `operation_id`, and
 `retry_after_ms` when the server supplied a valid delay. Resume the existing
 create with its handle after the delay.
 
+### Reconnecting after a sandbox moves
+
+Runtime handles from create and `exchange_access()` keep their DPoP key and
+requested operations. A connection failure, HTTP 404 or 410, or `sandbox_moved`
+prompts a lookup through the existing access-token endpoint. Concurrent calls
+on the same handle share the lookup. Each operation makes at most one placement
+refresh and accepts a changed origin or grant only at a higher generation.
+Configure each customer-verified destination as an exact HTTPS origin in
+`runtime_origins`. A rejected destination is reported in
+`PaperplanesError.runtime_origin`.
+
+A file read can resume on the new placement. A command or file write can
+resume if it had yet to be sent or if the runtime explicitly rejected it with
+`410 sandbox_moved` before dispatch. If the request may have run and its result
+was lost, the SDK raises `OutcomeUnknownError` with code `outcome_unknown`.
+Check the sandbox before retrying the operation. A file or sandbox that is
+still missing continues to return `not_found`.
+
+### Local credential renewal
+
 The client refreshes direct credentials against the runtime. To continue after
 a restart, restore the original `RuntimeBinding` and P-256 key from a credential
-store and pass the binding to `client.open_runtime(binding)`. This renews
+store and pass the binding to `client.open_runtime(binding)`. Save the placement
+generation when present. This renews
 against the pinned runtime without a control-plane request. Both the original
 lease and local revocations apply.
 

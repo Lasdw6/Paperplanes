@@ -2,14 +2,16 @@
 
 import json
 import time
+from concurrent.futures import Future, TimeoutError as FutureTimeout
 from dataclasses import dataclass, replace
-from typing import TypedDict
+from threading import Lock
+from typing import Callable, TypedDict
 from urllib.parse import urlencode
 from uuid import uuid4
 
 from ._protocol import (
-    ETAG, IDENTIFIER, SANDBOX_ID, Credential, DpopKey, PaperplanesError, Response, Transport,
-    checked_origin, epoch, json_bytes, matches, server_error, unpinned_runtime_error, with_nonce,
+    ETAG, IDENTIFIER, SANDBOX_ID, Credential, DpopKey, OutcomeUnknownError, PaperplanesError, Response, Transport,
+    checked_origin, epoch, json_bytes, matches, server_error, unpinned_runtime_error, valid_generation, with_nonce,
 )
 
 
@@ -56,6 +58,7 @@ class RuntimeBinding:
     origin: str
     grant_id: str
     key: DpopKey
+    generation: int | None = None
 
 
 @dataclass(frozen=True, repr=False)
@@ -74,7 +77,7 @@ class CreateRecoveryError(PaperplanesError):
     def __init__(self, handle: CreateHandle, error: PaperplanesError):
         self.handle = handle
         operation_id = error.operation_id or handle.operation_id
-        if (not matches(_DIAGNOSTIC_OPERATION_ID, operation_id)
+        if (operation_id is None or not matches(_DIAGNOSTIC_OPERATION_ID, operation_id)
                 or (handle.idempotency_key and handle.idempotency_key.lower() in operation_id.lower())):
             operation_id = None
         super().__init__(error.code, status=error.status, transport=error.transport,
@@ -102,7 +105,7 @@ def _version(response: Response, status: int) -> SandboxVersion:
     response.expect(status)
     etag = response.headers.get("etag")
     sandbox = response.json()
-    if not matches(SANDBOX_ID, sandbox.get("id")) or not matches(ETAG, etag):
+    if not matches(SANDBOX_ID, sandbox.get("id")) or etag is None or not matches(ETAG, etag):
         raise PaperplanesError("unexpected_response", status=status)
     return SandboxVersion(sandbox, etag)
 
@@ -123,7 +126,7 @@ def _pending(response: Response) -> str:
     operation = response.json()
     operation_id = operation.get("id")
     state = operation.get("state")
-    if (response.headers.get("location") != "/v1/" + _operation_path(operation_id)
+    if (not isinstance(operation_id, str) or response.headers.get("location") != "/v1/" + _operation_path(operation_id)
             or not isinstance(state, str) or not state or state in ("failed", "succeeded")):
         raise PaperplanesError("unexpected_response", status=202)
     return operation_id
@@ -162,6 +165,7 @@ class PaperplanesClient:
             self._data[origin] = Transport(origin, ca)
         self._attempts: dict[str, CreateHandle] = {}
         self._bindings: dict[str, RuntimeBinding] = {}
+        self._binding_lock = Lock()
 
     def _send(self, method: str, route: str, deadline: float, *, body: bytes | None = None,
               headers: dict[str, str] | None = None, key: DpopKey | None = None) -> Response:
@@ -216,7 +220,7 @@ class PaperplanesClient:
             raise ValueError("A profile ID is required")
         if any(field in body for field in ("vcpu", "vcpu_count", "resources")):
             raise ValueError("Select vCPUs with profile_id")
-        previous = self._attempts.get(idempotency_key)
+        previous = self._attempts.get(idempotency_key) if idempotency_key is not None else None
         if "access" in body:
             if not self._data:
                 raise ValueError("Pin a runtime HTTPS origin before requesting data access")
@@ -301,7 +305,7 @@ class PaperplanesClient:
             if handle.key:
                 if not isinstance(data, dict) or data.get("origin") != sandbox.get("data_origin"):
                     raise PaperplanesError("unexpected_response")
-                runtime = self._connect(sandbox["id"], data, handle.key)
+                runtime = self._connect(sandbox["id"], data, handle.key, tuple(request["access"]["operations"]))
             return CreatedSandbox(sandbox, result.etag, runtime)
         except PaperplanesError as error:
             if error.code == "capacity_exhausted" and recovery.resource_id is None:
@@ -359,55 +363,158 @@ class PaperplanesClient:
                 raise PaperplanesError("unexpected_response")
         else:
             response.expect(204)
-        self._bindings.pop(sandbox_id, None)
+        with self._binding_lock:
+            self._bindings.pop(sandbox_id, None)
 
     def exchange_access(self, sandbox_id: str, key: DpopKey, operations: list[str]) -> "RuntimeSandbox":
         """Exchange account access for a runtime credential bound to the supplied key."""
         if not self._data:
             raise ValueError("Pin a runtime HTTPS origin before requesting data access")
-        route = f"{_sandbox_path(sandbox_id)}/access-tokens"
-        response = self._send("POST", route, time.monotonic() + self._timeout,
-                              body=json_bytes({"operations": operations}), key=key)
-        response.expect(200)
-        return self._connect(sandbox_id, response.json(), key, prior=self._bindings.get(sandbox_id))
+        scopes = tuple(operations)
+        data = self._exchange(sandbox_id, key, scopes, time.monotonic() + self._timeout)
+        return self._connect(sandbox_id, data, key, scopes)
 
-    def _connect(self, sandbox_id: str, data: dict, key: DpopKey,
-                 *, prior: RuntimeBinding | None = None) -> "RuntimeSandbox":
+    def _exchange(self, sandbox_id: str, key: DpopKey, operations: tuple[str, ...], deadline: float) -> dict:
+        route = f"{_sandbox_path(sandbox_id)}/access-tokens"
+        response = self._send("POST", route, deadline, body=json_bytes({"operations": operations}), key=key)
+        response.expect(200)
+        return response.json()
+
+    def _placement(self, sandbox_id: str, data: dict, key: DpopKey) -> "_Placement":
         origin = data.get("origin")
         if not isinstance(origin, str) or origin not in self._data:
+            if isinstance(origin, str) and self._api_key.lower() in origin.lower():
+                origin = None
             raise unpinned_runtime_error(origin)
         token = Credential.parse(data, sandbox_id, key)
-        if prior and (prior.origin != origin or prior.grant_id != token.grant_id
-                      or prior.key.thumbprint != key.thumbprint):
-            raise PaperplanesError("unexpected_response")
-        binding = RuntimeBinding(sandbox_id, origin, token.grant_id, key)
-        self._bindings[sandbox_id] = binding
-        return RuntimeSandbox(binding, self._data[origin], token)
+        prior = self._bindings.get(sandbox_id)
+        if prior:
+            if prior.key.thumbprint != key.thumbprint:
+                raise PaperplanesError("unexpected_response")
+            previous = prior.generation or 1
+            generation = token.generation or 1
+            if (generation < previous or
+                    (generation == previous and (prior.origin != origin or prior.grant_id != token.grant_id))):
+                raise PaperplanesError("unexpected_response")
+        binding = RuntimeBinding(sandbox_id, origin, token.grant_id, key, token.generation)
+        return _Placement(binding, self._data[origin], token)
+
+    def _connect(self, sandbox_id: str, data: dict, key: DpopKey, operations: tuple[str, ...]) -> "RuntimeSandbox":
+        def refresh(failed: RuntimeBinding, deadline: float) -> "_Placement | None":
+            data = self._exchange(sandbox_id, key, operations, min(deadline, time.monotonic() + self._timeout))
+            with self._binding_lock:
+                if sandbox_id not in self._bindings:
+                    return None
+                next_placement = self._placement(sandbox_id, data, key)
+                if (next_placement.binding.generation or 1) <= (failed.generation or 1):
+                    return None
+                self._bindings[sandbox_id] = next_placement.binding
+                return next_placement
+
+        with self._binding_lock:
+            placement = self._placement(sandbox_id, data, key)
+            self._bindings[sandbox_id] = placement.binding
+        return RuntimeSandbox(placement.binding, placement.transport, placement.token, _refresh=refresh)
 
     def open_runtime(self, binding: RuntimeBinding) -> "RuntimeSandbox":
         _sandbox_path(binding.sandbox_id)
-        if binding.origin not in self._data or not matches(IDENTIFIER, binding.grant_id):
-            raise ValueError("The continuation binding requires a pinned origin and a valid grant ID")
-        self._bindings[binding.sandbox_id] = binding
+        if binding.origin not in self._data:
+            origin = binding.origin if self._api_key.lower() not in binding.origin.lower() else None
+            pin_error = unpinned_runtime_error(origin)
+            if pin_error.runtime_origin:
+                raise ValueError(str(pin_error))
+            raise ValueError("Pin the customer-verified HTTPS origin in runtime_origins")
+        if not matches(IDENTIFIER, binding.grant_id):
+            raise ValueError("The continuation binding requires a valid grant ID")
+        if binding.generation is not None and not valid_generation(binding.generation):
+            raise ValueError("Invalid placement generation")
+        with self._binding_lock:
+            prior = self._bindings.get(binding.sandbox_id)
+            if prior:
+                if (prior.origin != binding.origin or prior.grant_id != binding.grant_id
+                        or prior.key.thumbprint != binding.key.thumbprint
+                        or (binding.generation is not None and prior.generation is not None
+                            and binding.generation != prior.generation)):
+                    raise ValueError("The sandbox already has a different runtime binding")
+                binding = replace(binding, generation=prior.generation or binding.generation)
+            self._bindings[binding.sandbox_id] = binding
         return RuntimeSandbox(binding, self._data[binding.origin])
 
 
-class RuntimeSandbox:
-    def __init__(self, binding: RuntimeBinding, transport: Transport, token: Credential | None = None):
-        self.binding = binding
-        self._transport = transport
-        self._token = token
+@dataclass(eq=False)
+class _Placement:
+    binding: RuntimeBinding
+    transport: Transport
+    token: Credential | None
+    renewing: Future[Credential] | None = None
 
-    def _path(self, route: str) -> str:
-        return f"/data/v1/sandboxes/{self.binding.sandbox_id}/{route}"
+
+@dataclass(eq=False)
+class _RefreshAttempt:
+    placement: _Placement
+    result: Future[bool]
+
+
+def _can_reconnect(error: PaperplanesError) -> bool:
+    return (error.code == "sandbox_moved" or error.status in (404, 410)
+            or (error.code == "transport_error" and error.transport != "aborted"))
+
+
+class RuntimeSandbox:
+    def __init__(self, binding: RuntimeBinding, transport: Transport, token: Credential | None = None, *,
+                 _refresh: Callable[[RuntimeBinding, float], _Placement | None] | None = None):
+        self._placement = _Placement(binding, transport, token)
+        self._refresh = _refresh
+        self._attempt: _RefreshAttempt | None = None
+        self._lock = Lock()
+
+    @property
+    def binding(self) -> RuntimeBinding:
+        return self._placement.binding
+
+    def _snapshot(self) -> tuple[_Placement, _RefreshAttempt | None]:
+        with self._lock:
+            seen = self._attempt if self._attempt and self._attempt.result.done() else None
+            return self._placement, seen
 
     def renew(self) -> None:
-        self._renew(time.monotonic() + 30)
+        deadline = time.monotonic() + 30
+        placement, seen = self._snapshot()
+        try:
+            self._renew(placement, deadline)
+        except PaperplanesError as error:
+            if not self._reconnect(placement, seen, error, deadline):
+                raise
 
-    def _renew(self, deadline: float) -> None:
-        body = json_bytes({"grant_id": self.binding.grant_id})
+    def _renew(self, placement: _Placement, deadline: float) -> Credential:
+        with self._lock:
+            renewal = placement.renewing
+            owner = renewal is None
+            if renewal is None:
+                renewal = placement.renewing = Future()
+        if owner:
+            try:
+                token = self._renew_once(placement, deadline)
+            except BaseException as error:
+                renewal.set_exception(error)
+            else:
+                placement.token = token
+                renewal.set_result(token)
+            finally:
+                with self._lock:
+                    placement.renewing = None
+        try:
+            return renewal.result(timeout=max(0, deadline - time.monotonic()))
+        except FutureTimeout:
+            raise PaperplanesError("deadline_exceeded") from None
+
+    @staticmethod
+    def _renew_once(placement: _Placement, deadline: float) -> Credential:
+        binding, transport = placement.binding, placement.transport
+        prefix = f"/data/v1/sandboxes/{binding.sandbox_id}"
+        body = json_bytes({"grant_id": binding.grant_id})
         headers = {"Content-Type": "application/json"}
-        response = self._transport.request("POST", self._path("session-challenges"), deadline, headers, body)
+        response = transport.request("POST", f"{prefix}/session-challenges", deadline, headers, body)
         response.expect(200, 201)
         challenge = response.json()
         nonce = challenge.get("nonce")
@@ -417,46 +524,104 @@ class RuntimeSandbox:
                 raise ValueError()
         except (AttributeError, KeyError, ValueError, TypeError, OverflowError):
             raise PaperplanesError("unexpected_response") from None
-        path = self._path("sessions")
-        headers["DPoP"] = self.binding.key.proof("POST", self.binding.origin + path, nonce=nonce)
-        response = self._transport.request("POST", path, deadline, headers, body)
+        path = f"{prefix}/sessions"
+        headers["DPoP"] = binding.key.proof("POST", binding.origin + path, nonce=nonce)
+        response = transport.request("POST", path, deadline, headers, body)
         response.expect(200, 201)
-        token = Credential.parse(response.json(), self.binding.sandbox_id, self.binding.key)
-        if token.grant_id != self.binding.grant_id:
+        token = Credential.parse(response.json(), binding.sandbox_id, binding.key)
+        if token.grant_id != binding.grant_id or (binding.generation is not None and (token.generation or 1) != binding.generation):
             raise PaperplanesError("unexpected_response")
-        self._token = token
+        return token
+
+    def _reconnect(self, placement: _Placement, seen: _RefreshAttempt | None, failure: PaperplanesError,
+                   deadline: float) -> bool:
+        if self._refresh is None or not _can_reconnect(failure) or time.monotonic() >= deadline:
+            return False
+        with self._lock:
+            if self._placement is not placement:
+                return True
+            # A lookup started during this operation is shared even after it settles.
+            attempt = self._attempt
+            owner = (attempt is None or attempt.placement is not placement
+                     or (attempt is seen and attempt.result.done()))
+            if owner:
+                attempt = self._attempt = _RefreshAttempt(placement, Future())
+        assert attempt is not None
+        if owner:
+            try:
+                updated = self._refresh(placement.binding, min(deadline, time.monotonic() + 30))
+            except BaseException as error:
+                attempt.result.set_exception(error)
+            else:
+                if updated is not None:
+                    with self._lock:
+                        self._placement = updated
+                attempt.result.set_result(updated is not None)
+        try:
+            return attempt.result.result(timeout=max(0, deadline - time.monotonic()))
+        except FutureTimeout:
+            raise PaperplanesError("deadline_exceeded") from None
+        except PaperplanesError as error:
+            rejected = failure.status == 404 or (failure.status == 410 and failure.code != "sandbox_moved")
+            if rejected and (error.code != "unexpected_response" or (error.status or 0) >= 400):
+                return False
+            raise
 
     def _request(self, method: str, route: str, expected: int, *, path: str | None = None,
                  body: bytes | None = None, content_type: str | None = None, guest_seconds: float = 0) -> Response:
         deadline = time.monotonic() + guest_seconds + 60
-        endpoint = self._path(route)
-        target = endpoint if path is None else endpoint + "?" + urlencode({"path": path})
+        placement, seen = self._snapshot()
         retries = 0
+        refreshed = False
+        mutation = {"POST": "exec", "PUT": "upload_file"}.get(method)
         while True:
-            if not self._token or self._token.expires <= time.time() + max(5, guest_seconds):
-                self._renew(min(deadline, time.monotonic() + 30))
-            token = self._token.token
-            headers = {"Authorization": f"DPoP {token}"}
-            if content_type is not None:
-                headers["Content-Type"] = content_type
+            binding, transport = placement.binding, placement.transport
+            endpoint = f"/data/v1/sandboxes/{binding.sandbox_id}/{route}"
+            target = endpoint if path is None else endpoint + "?" + urlencode({"path": path})
+            sent = False
+            try:
+                token = placement.token
+                if not token or token.expires <= time.time() + max(5, guest_seconds):
+                    token = self._renew(placement, min(deadline, time.monotonic() + 30))
+                headers = {"Authorization": f"DPoP {token.token}"}
+                if content_type is not None:
+                    headers["Content-Type"] = content_type
 
-            def send(nonce):
-                headers["DPoP"] = self.binding.key.proof(method, self.binding.origin + endpoint, token=token, nonce=nonce)
-                return self._transport.request(method, target, deadline, headers, body)
+                def send(nonce):
+                    nonlocal sent
+                    headers["DPoP"] = binding.key.proof(method, binding.origin + endpoint, token=token.token, nonce=nonce)
+                    sent = True
+                    return transport.request(method, target, deadline, headers, body)
 
-            response = with_nonce(send)
-            if response.status == expected:
-                return response
-            error = response.error()
-            retry_after = response.headers.get("retry-after")
-            if ((response.status, error.code) not in {(429, "guest_queue_full"), (503, "guest_queue_timeout")}
-                    or retries >= 3 or not matches(r"[0-9]+", retry_after)):
-                raise error
-            wait = float(retry_after)
-            if time.monotonic() + wait >= deadline:
-                raise error
-            retries += 1
-            time.sleep(wait)
+                response = with_nonce(send)
+                if response.status == expected:
+                    return response
+                error = response.error()
+                retry_after = response.headers.get("retry-after")
+                if ((response.status, error.code) not in {(429, "guest_queue_full"), (503, "guest_queue_timeout")}
+                        or retries >= 3 or retry_after is None or not matches(r"[0-9]+", retry_after)):
+                    raise error
+                wait = float(retry_after)
+                if time.monotonic() + wait >= deadline:
+                    raise error
+                retries += 1
+                time.sleep(wait)
+            except PaperplanesError as error:
+                uncertain = sent and error.code == "transport_error" and error.transport != "tls"
+                try:
+                    moved = not refreshed and self._reconnect(placement, seen, error, deadline)
+                except PaperplanesError as lookup_error:
+                    if mutation and uncertain:
+                        raise OutcomeUnknownError(mutation, error, lookup_error) from None
+                    raise
+                # The authenticated 410 proves the old runtime rejected the mutation before dispatch.
+                rejected_before_dispatch = error.status == 410 and error.code == "sandbox_moved"
+                if mutation and (uncertain or (moved and sent and not rejected_before_dispatch)):
+                    raise OutcomeUnknownError(mutation, error) from None
+                if not moved:
+                    raise
+                refreshed = True
+                placement = self._placement
 
     def exec(self, argv: list[str], *, timeout_ms: int = 30_000) -> dict:
         """Run a command. New guests include timed_out when the exit code is 124."""

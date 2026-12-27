@@ -7,7 +7,8 @@ import { accountLocator, CreateHandle, CreateRecoveryError, createRefusals } fro
 import { DpopKey } from './dpop.js';
 import { decodeError, diagnostic, PaperplanesError, safeErrorId, type ErrorDetail, type Redactions } from './errors.js';
 import {
-  MAX_RUNTIME_EXEC_BUDGET_MS, RuntimeSandbox, readCredential, validIdentifier, validSandboxId, type DataCredential, type RuntimeBinding,
+  MAX_RUNTIME_EXEC_BUDGET_MS, RuntimeSandbox, readCredential, validGeneration, validIdentifier, validSandboxId,
+  type DataCredential, type RuntimeBinding, type RuntimePlacement,
 } from './runtime.js';
 import { Transport, canonicalOrigin, refuseBunCa, retryAfterMs, type CertificateAuthority } from './transport.js';
 import type {
@@ -16,6 +17,7 @@ import type {
 } from './types.js';
 
 export { CreateHandle, CreateRecoveryError, DpopKey, PaperplanesError, RuntimeSandbox };
+export { OutcomeUnknownError } from './errors.js';
 export type { CreateHandleState } from './create.js';
 export type { RuntimeBinding, CertificateAuthority };
 export type { ControlErrorCode, DataErrorCode, ErrorCode, ErrorDetail, ErrorDetails, TransportDiagnostic } from './errors.js';
@@ -104,6 +106,7 @@ export class PaperplanesClient {
   readonly #allowedOrigins = new Map<string, { ca?: CertificateAuthority }>();
   readonly #data = new Map<string, Transport>();
   readonly #createAttempts = new Map<string, { preparedAt: number; key?: Promise<DpopKey> }>();
+  readonly #bindings = new Map<string, RuntimeBinding>();
   readonly #runtimes = new Map<string, RuntimeSandbox>();
   #closed = false;
 
@@ -207,7 +210,8 @@ export class PaperplanesClient {
         throw this.#control.invalid('Create returned an unexpected resource ID');
       }
       resourceId = sandbox.id;
-      const runtime = key && data ? this.#connect(sandbox.id, data, key, sandbox.data_origin) : undefined;
+      const runtime = key && data && input.access
+        ? this.#connect(sandbox.id, data, key, input.access.operations, sandbox.data_origin) : undefined;
       if (key && !runtime) throw this.#control.invalid('Create omitted the requested runtime credential');
       return { sandbox, etag, ...(runtime ? { runtime } : {}) };
     } catch (error) {
@@ -264,6 +268,7 @@ export class PaperplanesClient {
     const response = await this.#send(this.#sandboxPath(id), { method: 'DELETE', signal });
     if (response.status === 202) await this.#poll(response, signal, id);
     else await this.#expect(response, 204);
+    this.#bindings.delete(id);
     this.#runtimes.delete(id);
   }
 
@@ -271,25 +276,36 @@ export class PaperplanesClient {
     id: string, key: DpopKey, operations: readonly DataOperation[], options?: RequestOptions,
   ): Promise<RuntimeSandbox> {
     if (!this.#allowedOrigins.size) throw new TypeError('Pin a runtime origin before requesting data access');
+    const scopes = [...operations];
+    const credential = await this.#exchange(id, key, scopes, this.#signal(options));
+    return this.#connect(id, credential, key, scopes);
+  }
+
+  async #exchange(id: string, key: DpopKey, operations: readonly DataOperation[], signal: AbortSignal) {
     const response = await this.#send(`${this.#sandboxPath(id)}/access-tokens`, {
-      method: 'POST', key, body: JSON.stringify({ operations }), signal: this.#signal(options),
+      method: 'POST', key, body: JSON.stringify({ operations }), signal,
     });
     await this.#expect(response, 200);
-    return this.#connect(id, await this.#control.json<DataCredential & { origin: string }>(response), key);
+    return this.#control.json<DataCredential & { origin: string }>(response);
   }
 
   /** Reopen an existing binding without sending a control-plane request. */
   openRuntime(binding: RuntimeBinding): RuntimeSandbox {
     this.#sandboxPath(binding.id);
     if (!validIdentifier(binding.grantId)) throw new TypeError('Invalid continuation grant ID');
+    if (binding.generation !== undefined && !validGeneration(binding.generation)) throw new TypeError('Invalid placement generation');
     const transport = this.#runtimeTransport(binding.origin);
     const origin = binding.origin.replace(/\/$/, '');
-    const runtime = new RuntimeSandbox({ ...binding, origin }, transport);
-    const previous = this.#runtimes.get(binding.id)?.getBinding();
+    const previous = this.#bindings.get(binding.id);
     if (previous && (previous.key.thumbprint !== binding.key.thumbprint ||
-        previous.origin !== origin || previous.grantId !== binding.grantId)) {
+        previous.origin !== origin || previous.grantId !== binding.grantId ||
+        (binding.generation !== undefined && previous.generation !== undefined && previous.generation !== binding.generation))) {
       throw new TypeError('The sandbox already has a different runtime binding');
     }
+    const generation = previous?.generation ?? binding.generation;
+    const current = { ...binding, origin, ...(generation === undefined ? {} : { generation }) };
+    const runtime = new RuntimeSandbox(current, transport);
+    this.#bindings.set(binding.id, current);
     this.#runtimes.set(binding.id, runtime);
     return runtime;
   }
@@ -480,7 +496,10 @@ export class PaperplanesClient {
     if (!settings) {
       const safeOrigin = origin.toLowerCase().includes(this.#apiKey.toLowerCase()) ? undefined : origin;
       throw new PaperplanesError('unexpected_response',
-        'Runtime origin is outside the customer-pinned origins', { plane: 'control', runtimeOrigin: safeOrigin });
+        safeOrigin
+          ? `Pin the customer-verified runtime origin ${safeOrigin} in runtimeOrigins`
+          : 'Pin the customer-verified HTTPS origin in runtimeOrigins',
+        { plane: 'control', runtimeOrigin: safeOrigin });
     }
     let transport = this.#data.get(origin);
     if (!transport) {
@@ -490,20 +509,56 @@ export class PaperplanesClient {
     return transport;
   }
 
-  #connect(id: string, credential: DataCredential & { origin: string }, key: DpopKey, expectedOrigin?: string): RuntimeSandbox {
+  #placement(
+    id: string, credential: DataCredential & { origin: string }, key: DpopKey, expectedOrigin?: string,
+  ): RuntimePlacement {
+    try {
+      canonicalOrigin(credential.origin, 'data');
+    } catch {
+      throw this.#control.invalid('Credential lacks a valid HTTPS runtime origin');
+    }
     const transport = this.#runtimeTransport(credential.origin);
-    const prior = this.#runtimes.get(id)?.getBinding();
-    // The runtime compares htu with its enrolled origin verbatim, including an
-    // explicit default port. URL normalizes the authority for the TLS connection.
+    // Use the enrolled origin verbatim in DPoP, even when TLS normalizes the authority.
     const origin = credential.origin;
-    if ((expectedOrigin && origin !== expectedOrigin) || (prior && prior.origin !== origin)) {
+    if (expectedOrigin && origin !== expectedOrigin) {
       throw this.#control.invalid('Credential changed the sandbox runtime origin');
     }
-    const { grantId, token } = readCredential(credential, id, key, this.#control);
-    if (prior && (prior.grantId !== grantId || prior.key.thumbprint !== key.thumbprint)) {
-      throw this.#control.invalid('Credential changed the sandbox client binding');
+    const { grantId, generation, token } = readCredential(credential, id, key, this.#control);
+    const prior = this.#bindings.get(id);
+    if (prior) {
+      if (prior.key.thumbprint !== key.thumbprint) {
+        throw this.#control.invalid('Credential changed the sandbox client key');
+      }
+      const previousGeneration = prior.generation ?? 1;
+      const nextGeneration = generation ?? 1;
+      if (nextGeneration < previousGeneration ||
+          (nextGeneration === previousGeneration && (prior.origin !== origin || prior.grantId !== grantId))) {
+        throw this.#control.invalid('A changed runtime origin or grant requires a higher placement generation');
+      }
     }
-    const runtime = new RuntimeSandbox({ id, origin, grantId, key }, transport, token);
+    const binding = { id, origin, grantId, key, ...(generation === undefined ? {} : { generation }) };
+    return { binding, transport, token };
+  }
+
+  #connect(
+    id: string, credential: DataCredential & { origin: string }, key: DpopKey,
+    operations: readonly DataOperation[], expectedOrigin?: string,
+  ): RuntimeSandbox {
+    const placement = this.#placement(id, credential, key, expectedOrigin);
+    const { binding, transport, token } = placement;
+    const scopes = [...operations];
+    const runtime = new RuntimeSandbox(binding, transport, token, async (failed, signal) => {
+      const data = await this.#exchange(id, key, scopes, this.#signal({ signal }));
+      if (!this.#bindings.has(id)) return;
+      const next = this.#placement(id, data, key);
+      if ((next.binding.generation ?? 1) <= (failed.generation ?? 1)) return;
+      if (!next.token || next.token.expires <= Date.now()) {
+        throw this.#control.invalid('Access exchange returned an expired runtime credential');
+      }
+      this.#bindings.set(id, next.binding);
+      return next;
+    });
+    this.#bindings.set(id, binding);
     this.#runtimes.set(id, runtime);
     return runtime;
   }

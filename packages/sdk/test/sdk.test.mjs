@@ -81,7 +81,8 @@ test('public error codes match the OpenAPI and runtime schemas', () => {
   const codes = spec.components.schemas.ErrorDetail.oneOf.flatMap(item => item.properties.code.enum);
   assert.deepEqual([...CONTROL_ERROR_CODES].sort(), codes.sort());
   const runtimeCodes = runtimeSchema.$defs.DataError.properties.code.enum;
-  assert.deepEqual([...DATA_ERROR_CODES].sort(), runtimeCodes.sort());
+  // The SDK understands the move response ahead of its runtime rollout.
+  assert.deepEqual([...DATA_ERROR_CODES].sort(), [...new Set([...runtimeCodes, 'sandbox_moved'])].sort());
   checkSchema('Sandbox', sandbox);
   checkSchema('Operation', pending);
   checkSchema('Operation', reconciling);
@@ -313,6 +314,11 @@ test('ComputeSDK maps lifecycle and guest operations, with local renewal and no 
   const control = await listen(t, async (req, res) => {
     assert.equal(req.headers.authorization, `Bearer ${accountKey('account-key')}`);
     const url = new URL(req.url, control.url);
+    if (url.pathname === `/v1/sandboxes/${id}/access-tokens`) {
+      assert.equal(proof(req, url.origin + url.pathname, seen), thumbprint);
+      assert.deepEqual((await jsonBody(req)).operations, ['exec', 'files:read', 'files:write']);
+      return json(res, 200, { origin: data.url, ...signed(thumbprint, 'pp-bootstrap+jwt') });
+    }
     if (req.method === 'POST') {
       const body = await jsonBody(req);
       checkSchema('CreateSandbox', body);
@@ -408,7 +414,7 @@ test('control redirects and unpinned runtime destinations are rejected', async t
   await assert.rejects(client.getSandbox(id), { code: 'unexpected_response' });
   await assert.rejects(client.createSandbox({ profile_id: 'agent', access: { operations: ['exec'] } }), {
     code: 'unexpected_response',
-    message: 'Runtime origin is outside the customer-pinned origins',
+    message: 'Pin the customer-verified runtime origin https://unknown.example.invalid in runtimeOrigins',
   });
   assert.equal(forwarded, false);
 });

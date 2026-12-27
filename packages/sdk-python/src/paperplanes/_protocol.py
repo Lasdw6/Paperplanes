@@ -10,6 +10,7 @@ import ssl
 import time
 from dataclasses import dataclass
 from datetime import datetime
+from typing import cast
 from urllib.parse import urlsplit
 from uuid import uuid4
 
@@ -27,7 +28,7 @@ _ERROR_CODES = {
     "internal_error", "service_unavailable", "deadline_exceeded", "invalid_dpop_proof",
     "use_dpop_nonce", "create_no_effect", "capacity_exhausted", "no_eligible_host", "host_unreachable",
     "account_quota_exceeded", "invalid_token", "insufficient_scope", "grant_revoked", "lease_expired",
-    "result_unavailable", "guest_busy", "guest_queue_full", "guest_queue_timeout",
+    "result_unavailable", "guest_busy", "guest_queue_full", "guest_queue_timeout", "sandbox_moved",
 }
 
 
@@ -48,13 +49,29 @@ class PaperplanesError(Exception):
         super().__init__(message)
 
 
+class OutcomeUnknownError(PaperplanesError):
+    def __init__(self, operation: str, failure: PaperplanesError, reconnect_error: PaperplanesError | None = None):
+        self.operation = operation
+        self.reconnect_error = reconnect_error
+        super().__init__("outcome_unknown", status=failure.status, transport=failure.transport,
+                         runtime_origin=reconnect_error.runtime_origin if reconnect_error else None)
+        message = f"The outcome of {operation} is unknown. Check the sandbox before trying again."
+        if reconnect_error:
+            message += f" Reconnect failed: {reconnect_error}"
+        self.args = (message,)
+
+
+def valid_generation(value: object) -> bool:
+    return type(value) is int and 1 <= value <= 2**53 - 1
+
+
 def matches(pattern: str, value: object) -> bool:
     return isinstance(value, str) and re.fullmatch(pattern, value) is not None
 
 
 def retry_after_ms(headers: dict[str, str]) -> int | None:
     value = headers.get("retry-after")
-    if matches(r"[0-9]+", value):
+    if value is not None and matches(r"[0-9]+", value):
         return int(min(float(value) * 1000, _MAX_RETRY_AFTER_MS))
     return None
 
@@ -98,7 +115,7 @@ class DpopKey:
 
     @classmethod
     def from_pkcs8(cls, pem: bytes) -> "DpopKey":
-        return cls(serialization.load_pem_private_key(pem, password=None))
+        return cls(cast(ec.EllipticCurvePrivateKey, serialization.load_pem_private_key(pem, password=None)))
 
     def export_pkcs8(self) -> bytes:
         return self._key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
@@ -121,6 +138,7 @@ class Credential:
     token: str
     grant_id: str
     expires: int
+    generation: int | None = None
 
     @classmethod
     def parse(cls, value: dict, sandbox_id: str, key: DpopKey) -> "Credential":
@@ -132,13 +150,15 @@ class Credential:
             claims = json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
             expires = int(epoch(value["expires_at"]))
             grant_id = claims["grant_id"]
+            generation = claims.get("generation")
             if (claims["cnf"]["jkt"] != key.thumbprint or claims["sub"] != sandbox_id
-                    or not matches(IDENTIFIER, grant_id) or type(claims["exp"]) is not int
+                    or not matches(IDENTIFIER, grant_id) or ("generation" in claims and not valid_generation(generation))
+                    or type(claims["exp"]) is not int
                     or claims["exp"] != expires or expires <= time.time()):
                 raise ValueError()
         except (AttributeError, KeyError, TypeError, ValueError, OverflowError):
             raise PaperplanesError("unexpected_response") from None
-        return cls(token, grant_id, expires)
+        return cls(token, grant_id, expires, generation)
 
 
 @dataclass(frozen=True, repr=False)
@@ -215,7 +235,10 @@ class Transport:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise PaperplanesError("deadline_exceeded")
-        address = (self._origin.hostname, self._origin.port)
+        host = self._origin.hostname
+        if host is None:
+            raise ValueError("The transport requires a host")
+        address = (host, self._origin.port)
         connection = (http.client.HTTPSConnection(*address, context=self._tls, timeout=remaining) if self._tls else
                       http.client.HTTPConnection(*address, timeout=remaining))
         status = None
@@ -234,6 +257,7 @@ class Transport:
                     raise http.client.IncompleteRead(payload, response.length)
                 return Response(status, response_headers, payload, self._control)
         except (OSError, http.client.HTTPException, ValueError) as error:
+            diagnostic: str | None
             if isinstance(error, (ConnectionError, socket.gaierror, ssl.SSLEOFError, http.client.IncompleteRead)):
                 diagnostic = "connection"
             elif isinstance(error, TimeoutError):

@@ -143,7 +143,7 @@ async function apiFixture(t) {
     if (req.method === 'POST' && subresource === 'access-tokens') {
       const state = resources.get(id);
       assert(state);
-      assert.deepEqual(await jsonBody(req), { operations });
+      assert.deepEqual(await jsonBody(req), { operations: state.input.access.operations });
       assert.equal(proof(req, control.url + req.url, usedProofs), state.jkt);
       return json(res, 200, { ...issue(state), origin: data.url });
     }
