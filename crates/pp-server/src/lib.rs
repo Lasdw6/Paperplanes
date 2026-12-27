@@ -646,6 +646,10 @@ fn v0_router(state: AppState, token: RuntimeToken) -> Router {
         )
         .route("/v0/sandboxes/{sandbox_id}/pause", post(pause_sandbox))
         .route("/v0/sandboxes/{sandbox_id}/resume", post(resume_sandbox))
+        .route("/v0/sandboxes/{sandbox_id}/sleep", post(sleep_sandbox))
+        .route("/v0/sandboxes/{sandbox_id}/wake", post(wake_sandbox))
+        .route("/v0/sandboxes/{sandbox_id}/power", get(sandbox_power))
+        .route("/v0/sandboxes/{sandbox_id}/activity", get(sandbox_activity))
         .route("/v0/sandboxes/{sandbox_id}/exec", post(exec))
         .route(
             "/v0/sandboxes/{sandbox_id}/files",
@@ -963,6 +967,35 @@ async fn resume_sandbox(
         .mutate(move |runtime| runtime.set_state(id, SandboxState::Running))
         .await
         .map(Json)
+}
+
+async fn sleep_sandbox(
+    State(state): State<AppState>,
+    ApiPath(id): ApiPath<Uuid>,
+) -> Result<Json<pp_api::power::SandboxPower>, HttpError> {
+    state.mutate(move |runtime| runtime.sleep(id, false)).await.map(Json)
+}
+
+async fn wake_sandbox(
+    State(state): State<AppState>,
+    ApiPath(id): ApiPath<Uuid>,
+    ApiJson(request): ApiJson<pp_api::power::WakeSandbox>,
+) -> Result<Json<pp_api::power::WakeResult>, HttpError> {
+    state.mutate(move |runtime| runtime.wake(id, false, request.allow_memory_loss)).await.map(Json)
+}
+
+async fn sandbox_power(
+    State(state): State<AppState>,
+    ApiPath(id): ApiPath<Uuid>,
+) -> Result<Json<pp_api::power::SandboxPower>, HttpError> {
+    state.run(move |runtime| runtime.standalone_power(id)).await.map(Json)
+}
+
+async fn sandbox_activity(
+    State(state): State<AppState>,
+    ApiPath(id): ApiPath<Uuid>,
+) -> Result<Json<pp_api::power::SandboxActivity>, HttpError> {
+    state.run(move |runtime| runtime.activity(id)).await.map(Json)
 }
 
 async fn delete_sandbox(

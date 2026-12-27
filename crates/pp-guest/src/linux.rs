@@ -591,6 +591,21 @@ fn prefetch_node_binary(path: &Path) -> io::Result<()> {
 fn handle(request: Request, accepted: Instant, stream: &UnixStream) -> Reply {
     let result = match request {
         Request::Health => Ok(Reply::Ok),
+        Request::SleepActivity { sync_disks } => {
+            if sync_disks {
+                // The host also fsyncs the writable drive once the vCPUs stop.
+                unsafe { libc::sync() };
+            }
+            Ok(Reply::SleepActivity {
+                background_processes: background_processes().ok(),
+                network_may_be_active: tcp_may_be_active(),
+                vmgenid: vmgenid_available(),
+                cpu_busy_percent: cpu_busy_percent().ok(),
+            })
+        }
+        Request::Wake { unix_ns, seed } => {
+            reseed(seed).and_then(|()| set_clock(unix_ns)).map(|()| Reply::Ok)
+        }
         Request::Exec {
             argv,
             timeout_ms,
@@ -623,6 +638,73 @@ fn handle(request: Request, accepted: Instant, stream: &UnixStream) -> Reply {
         io::ErrorKind::NotFound => Reply::NotFound,
         io::ErrorKind::InvalidInput | io::ErrorKind::InvalidData => Reply::Invalid,
         _ => Reply::Failed,
+    })
+}
+
+fn vmgenid_available() -> bool {
+    // A bound driver is stronger evidence than the presence of a firmware node.
+    Path::new("/sys/bus/acpi/devices/VMGENCTR:00/driver").exists()
+}
+
+fn background_processes() -> io::Result<usize> {
+    let itself = std::process::id();
+    let mut count = 0;
+    for entry in fs::read_dir("/proc")? {
+        let entry = entry?;
+        let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
+            continue;
+        };
+        if pid == itself {
+            continue;
+        }
+        let stat = match fs::read(entry.path().join("stat")) {
+            Ok(stat) => stat,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
+        let stat = String::from_utf8_lossy(&stat);
+        let (_, fields) = stat.rsplit_once(')').ok_or(io::ErrorKind::InvalidData)?;
+        let mut fields = fields.split_ascii_whitespace();
+        let state = fields.next().ok_or(io::ErrorKind::InvalidData)?;
+        let flags: u32 = fields.nth(5).and_then(|flags| flags.parse().ok())
+            .ok_or(io::ErrorKind::InvalidData)?;
+        const PF_KTHREAD: u32 = 0x0020_0000;
+        if state != "Z" && flags & PF_KTHREAD == 0 {
+            count += 1;
+        }
+    }
+    Ok(count)
+}
+
+fn cpu_busy_percent() -> io::Result<u8> {
+    fn sample() -> io::Result<(u64, u64)> {
+        let stat = fs::read_to_string("/proc/stat")?;
+        let values = stat.lines().next().ok_or(io::ErrorKind::InvalidData)?
+            .split_ascii_whitespace().skip(1).take(8)
+            .map(str::parse::<u64>).collect::<Result<Vec<_>, _>>().map_err(io::Error::other)?;
+        let idle = *values.get(3).ok_or(io::ErrorKind::InvalidData)?;
+        Ok((values.into_iter().sum(), idle))
+    }
+    let before = sample()?;
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    let after = sample()?;
+    let elapsed = after.0.checked_sub(before.0).filter(|elapsed| *elapsed > 0)
+        .ok_or(io::ErrorKind::InvalidData)?;
+    let idle = after.1.checked_sub(before.1).filter(|idle| *idle <= elapsed)
+        .ok_or(io::ErrorKind::InvalidData)?;
+    Ok(((elapsed-idle).saturating_mul(100).div_ceil(elapsed)) as u8)
+}
+
+fn tcp_may_be_active() -> bool {
+    ["/proc/net/tcp", "/proc/net/tcp6"].into_iter().any(|path| {
+        match fs::read_to_string(path) {
+            Ok(sockets) => sockets.lines().skip(1).any(|line| {
+                !matches!(line.split_ascii_whitespace().nth(3), Some("06" | "0A"))
+            }),
+            // An optional protocol may be absent from the guest kernel.
+            Err(error) if path.ends_with('6') && error.kind() == io::ErrorKind::NotFound => false,
+            Err(_) => true,
+        }
     })
 }
 

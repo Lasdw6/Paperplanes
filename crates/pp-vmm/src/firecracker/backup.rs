@@ -76,6 +76,12 @@ impl Firecracker {
                 id,
                 operation: "capture disk during a lifecycle transition",
             })?;
+        if machine.sleep_state().is_some() {
+            return Err(VmmError::InvalidState {
+                id,
+                operation: "back up a sleeping sandbox",
+            });
+        }
         let config = &machine.record.config;
         let layout = DiskLayout {
             bytes: u64::from(config.resources.disk_mb.get()) * MIB,

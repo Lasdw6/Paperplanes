@@ -41,6 +41,16 @@ pub(super) fn hosted_lease_sandbox(jail: &Path) -> io::Result<Option<Uuid>> {
     Ok(Some(record.sandbox_id))
 }
 
+pub(super) fn update_waking_lease(
+    directory: &Path, boot_id: Uuid, lease: VmLease, expires_at_ms: u64,
+) -> io::Result<()> {
+    let path = directory.join(MARKER);
+    let mut record: RetainedDisk = read_json(&path)?;
+    record.lease = Some(lease);
+    record.boot_deadline = Some(BootDeadline { boot_id, expires_at_ms });
+    write_json(&path, &record)
+}
+
 impl Firecracker {
     pub(super) fn persist_initial_lease(
         &self,
@@ -104,6 +114,9 @@ impl Firecracker {
             Err(error) => return Err(error),
         };
         let _lifecycle = machine.lifecycle.lock().map_err(lock_error)?;
+        if machine.releases_compute() && !machine.removing.load(Ordering::Acquire) {
+            return self.renew_sleeping_lease(&machine, lease);
+        }
         let Some((current, _)) = self.leases.current(id).map_err(driver_error)? else {
             return self.acknowledge_expired_lease(id, lease);
         };

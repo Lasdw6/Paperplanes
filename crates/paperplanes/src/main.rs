@@ -163,6 +163,9 @@ enum Command {
         /// Maximum concurrent on-demand network setups.
         #[arg(long, default_value_t = network_setup_concurrency())]
         network_setup_concurrency: NonZeroUsize,
+        /// Enable explicit sleep for profiles that set a sleep policy.
+        #[arg(long, env = "PP_NODE_SLEEP_ENABLED", default_value_t = false)]
+        sleep_enabled: bool,
         /// Number of idle network stacks to prepare. Defaults to host and profile capacity.
         #[arg(long, value_parser = clap::value_parser!(u16).range(0..=i64::from(pp_vmm::firecracker::MAX_NETWORK_POOL_SIZE)))]
         network_pool_size: Option<u16>,
@@ -339,6 +342,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
             disk_active_sandboxes,
             disk_max_weight_vcpus,
             network_setup_concurrency,
+            sleep_enabled,
             network_pool_size,
             jailer,
             firecracker,
@@ -389,6 +393,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
                 Some(dir) => load_profiles(&dir)?,
                 None => pp_profile::built_in_profiles()?,
             };
+            vmm.set_sleep_enabled(sleep_enabled);
             vmm.prepare_network_pool(&profiles, network_pool_size)?;
             let vmm = std::sync::Arc::new(vmm);
             let reaper = vmm.start_exit_reaper()?;

@@ -282,6 +282,15 @@ pub struct BackupDisk {
 
 #[derive(Debug, Error)]
 pub enum VmmError {
+    #[error("sleep and wake are disabled on this node or unsupported by this guest")]
+    SleepUnavailable,
+    #[error("sandbox has active guest work")]
+    SleepBusy,
+    #[error("snapshot is unavailable or incompatible; explicit memory loss is required")]
+    WakeMemoryLossRequired,
+    #[error("the sandbox needs placement confirmation after a host reboot")]
+    BootConfirmationRequired,
+
     #[error(transparent)]
     InvalidVcpu(#[from] pp_profile::InvalidVcpu),
     #[error("VM {0} not found")]
@@ -390,6 +399,24 @@ pub trait Vmm: Send + Sync {
     }
     fn pause(&self, id: Uuid) -> Result<(), VmmError>;
     fn resume(&self, id: Uuid) -> Result<(), VmmError>;
+    fn sleep(&self, _id: Uuid, _policy: pp_profile::SleepPolicy) -> Result<(), VmmError> {
+        Err(VmmError::SleepUnavailable)
+    }
+    fn wake(&self, _id: Uuid, _allow_memory_loss: bool) -> Result<bool, VmmError> {
+        Err(VmmError::SleepUnavailable)
+    }
+    fn sandbox_activity(&self, _id: Uuid) -> Result<pp_api::power::SandboxActivity, VmmError> {
+        Err(VmmError::SleepUnavailable)
+    }
+    fn sleep_available(&self) -> bool {
+        false
+    }
+    fn sandbox_power(&self, _id: Uuid) -> Result<pp_api::power::SandboxPower, VmmError> {
+        Err(VmmError::SleepUnavailable)
+    }
+    fn sleep_inventory(&self) -> Result<BTreeMap<Uuid, pp_api::power::SleepState>, VmmError> {
+        Ok(BTreeMap::new())
+    }
     /// Takes a snapshot while the VM is paused.
     fn snapshot(&self, id: Uuid) -> Result<Snapshot, VmmError>;
     /// Restores a snapshot as a paused VM.

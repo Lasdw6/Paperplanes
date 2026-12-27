@@ -11,7 +11,8 @@ pub const CLONE_PROTOCOL: u32 = 4;
 pub const CONCURRENT_GUEST_PROTOCOL: u32 = 5;
 pub const ATOMIC_UPLOAD_PROTOCOL: u32 = 6;
 pub const INTERNET_DNS_PROTOCOL: u32 = 7;
-pub const GUEST_PROTOCOL: u32 = INTERNET_DNS_PROTOCOL;
+pub const SLEEP_PROTOCOL: u32 = 8;
+pub const GUEST_PROTOCOL: u32 = SLEEP_PROTOCOL;
 pub const INTERNET_RESOLV_CONF: &str = "nameserver 1.1.1.1\nnameserver 1.0.0.1\n";
 pub const MAX_FILE_BYTES: usize = 1024 * 1024;
 pub const MAX_EXEC_OUTPUT: usize = 128 * 1024;
@@ -24,6 +25,8 @@ pub const MAX_FRAME: usize = 2 * 1024 * 1024;
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum Request {
     Health,
+    SleepActivity { sync_disks: bool },
+    Wake { unix_ns: u64, seed: [u8; 32] },
     Exec {
         argv: Vec<String>,
         timeout_ms: Option<u32>,
@@ -93,6 +96,12 @@ impl Request {
 #[serde(tag = "status", content = "value", rename_all = "snake_case")]
 pub enum Reply {
     Ok,
+    SleepActivity {
+        background_processes: Option<usize>,
+        network_may_be_active: bool,
+        vmgenid: bool,
+        cpu_busy_percent: Option<u8>,
+    },
     ClonePrepared,
     ClonePreparedWithRecovery,
     CloneInitialized,

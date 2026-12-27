@@ -10,6 +10,7 @@ mod numa;
 mod reaper;
 mod retained;
 mod rootfs;
+mod sleep;
 mod socket;
 mod storage_command;
 mod upgrade_handoff;
@@ -117,6 +118,7 @@ pub struct Firecracker {
     launch_credits: Mutex<LaunchCredits>,
     fd_capacity: usize,
     metadata: SnapshotMetadata,
+    sleep_enabled: bool,
     _lock: File,
 }
 
@@ -166,6 +168,8 @@ struct Machine {
     process: Mutex<Option<Process>>,
     lifecycle: Mutex<()>,
     guest_operations: AtomicUsize,
+    sleep_phase: std::sync::atomic::AtomicU8,
+    sleep_demand: std::sync::atomic::AtomicU8,
     reserved_disk_mib: AtomicU64,
     retain_disk: AtomicBool,
     hosted: AtomicBool,
@@ -304,6 +308,9 @@ fn verify_startup_sandboxes_with_workers(
                         continue;
                     };
                     if validate_machine_record(&jail, id, &record).is_err() {
+                        continue;
+                    }
+                    if sleep::has_marker(&jail).unwrap_or(true) {
                         continue;
                     }
                     let device = record.network.identity().host_dev;
@@ -493,6 +500,10 @@ impl Firecracker {
         let boot_record = state.join("node-boot.json");
         let recovery_started = Instant::now();
         let network_pool = NetworkPool::new(Arc::clone(&host_network), MAX_SLOTS, UID_BASE);
+        let sleepers = fence_inventory_error(
+            sleep::recover(&instances, &cgroups, boot_id),
+            || host_network.fence_inventory_links(),
+        )?;
         let (handoff, previous_boot, rebooted, (survivors, departed)) = fence_inventory_error(
             (|| {
                 let handoff = UpgradeHandoff::for_startup(&state, boot_id, &upgrade_fence)?;
@@ -529,7 +540,17 @@ impl Firecracker {
             remove_jail(&instances.join(id.to_string()), *id, None)
         })?;
         cleanup_snapshot_staging(&snapshots)?;
-        for (_, record, _) in &survivors {
+        let mut occupied_slots = HashSet::new();
+        let mut identities = HashSet::new();
+        for (id, record, _) in &survivors {
+            occupied_slots.insert(record.slot);
+            identities.insert(*id);
+            network_pool.reserve_survivor(record.slot);
+        }
+        for (record, marker) in &sleepers {
+            if !occupied_slots.insert(record.slot) || !identities.insert(marker.id) {
+                return Err(io::Error::other("duplicate parked VM slot or identity"));
+            }
             network_pool.reserve_survivor(record.slot);
         }
         let warm = WarmStarts::open(warm_snapshots)?;
@@ -567,6 +588,7 @@ impl Firecracker {
                 vmm_version: version,
                 cpu_model,
             },
+            sleep_enabled: false,
             _lock: lock,
         };
         let attached = survivors
@@ -575,8 +597,9 @@ impl Firecracker {
                 matches!(record.owner, Some(MachineOwner::Sandbox(_))).then_some(*id)
             })
             .collect();
-        vmm.load_reattached(survivors)
-            .map_err(|error| io::Error::other(error.to_string()))?;
+        vmm.load_sleepers(sleepers).map_err(io::Error::other)?;
+        vmm.load_reattached(survivors).map_err(io::Error::other)?;
+        vmm.resume_interrupted_sleeps().map_err(io::Error::other)?;
         if let Some(handoff) = handoff {
             handoff.acknowledge(&state, attached)?;
         }
@@ -618,6 +641,8 @@ impl Firecracker {
                 )),
                 lifecycle: Mutex::new(()),
                 guest_operations: AtomicUsize::new(0),
+                sleep_phase: std::sync::atomic::AtomicU8::new(0),
+                sleep_demand: std::sync::atomic::AtomicU8::new(0),
                 reserved_disk_mib: AtomicU64::new(0),
                 retain_disk: AtomicBool::new(false),
                 hosted: AtomicBool::new(false),
@@ -650,7 +675,8 @@ impl Firecracker {
                     self.disk_rate_limit(&arc.record.config, 0)
                         .refillable_credit_mib
                 });
-            let reserved = adopted_disk_mib(&arc.record).map_err(driver_error)?;
+            let reserved = adopted_disk_mib(&arc.record).map_err(driver_error)?
+                + sleep::awake_image_mib(&arc.directory).map_err(driver_error)?;
             arc.reserved_disk_mib.store(reserved, Ordering::Release);
             self.grant_disk_credits(requested, true)
                 .map_err(driver_error)?;
@@ -752,7 +778,7 @@ impl Firecracker {
             {
                 let current = machines
                     .values()
-                    .filter(|vm| vm.warm_profile.as_deref() == Some(profile))
+                    .filter(|vm| !vm.releases_compute() && vm.warm_profile.as_deref() == Some(profile))
                     .count() as u32;
                 if current >= limit.get() {
                     return Err(VmmError::HostCapacity {
@@ -805,6 +831,8 @@ impl Firecracker {
             process: Mutex::new(None),
             lifecycle: Mutex::new(()),
             guest_operations: AtomicUsize::new(0),
+                sleep_phase: std::sync::atomic::AtomicU8::new(0),
+                sleep_demand: std::sync::atomic::AtomicU8::new(0),
             reserved_disk_mib: AtomicU64::new(requested_disk),
             retain_disk: AtomicBool::new(false),
             hosted: AtomicBool::new(false),
@@ -893,18 +921,18 @@ impl Firecracker {
         requested_disk: u64,
     ) -> Result<(u16, Network, bool, Option<u32>), VmmError> {
         let (usage, numa_usage) =
-            commitments(&self.numa, machines.values().map(Arc::as_ref), config);
+            create_commitments(&self.numa, machines.values().map(Arc::as_ref), config);
+        if largest_sleeper(machines.values().map(Arc::as_ref)).is_some() {
+            let active = machines.values().filter(|vm| !vm.releases_compute() && !vm.internal.load(Ordering::Acquire)).count() as u64;
+            let limit = u64::from(self.limits.max_sandboxes.get());
+            check_capacity("sandbox slots with wake reserve", limit.saturating_sub(active), active, 2)?;
+        }
         let numa_node = self
             .placement()
             .select(memory, &usage, &numa_usage, config, || {
                 self.numa.sample(memory)
             })?;
-        check_capacity(
-            "file descriptors",
-            self.fd_capacity.saturating_sub(machines.len()) as u64,
-            machines.len() as u64,
-            1,
-        )?;
+        self.check_active_fds(machines)?;
         self.check_disk(machines, requested_disk)?;
         self.network_pool
             .claim(id)
@@ -914,6 +942,11 @@ impl Firecracker {
                 limit: u32::from(MAX_SLOTS),
                 current: u32::from(MAX_SLOTS),
             })
+    }
+
+    fn check_active_fds(&self, machines: &HashMap<Uuid, Arc<Machine>>) -> Result<(), VmmError> {
+        let active = machines.values().filter(|machine| !machine.releases_compute()).count();
+        check_capacity("file descriptors", self.fd_capacity.saturating_sub(active) as u64, active as u64, 1)
     }
 
     fn placement(&self) -> Placement<'_> {
@@ -1504,6 +1537,30 @@ impl Vmm for Firecracker {
         Ok(())
     }
 
+    fn sleep(&self, id: Uuid, policy: pp_profile::SleepPolicy) -> Result<(), VmmError> {
+        self.park(id, policy)
+    }
+
+    fn wake(&self, id: Uuid, allow_memory_loss: bool) -> Result<bool, VmmError> {
+        self.unpark(id, allow_memory_loss)
+    }
+
+    fn sandbox_activity(&self, id: Uuid) -> Result<pp_api::power::SandboxActivity, VmmError> {
+        self.get_sleep_activity(id)
+    }
+
+    fn sleep_available(&self) -> bool {
+        self.checks_sleep_expiry()
+    }
+
+    fn sandbox_power(&self, id: Uuid) -> Result<pp_api::power::SandboxPower, VmmError> {
+        self.power(id)
+    }
+
+    fn sleep_inventory(&self) -> Result<BTreeMap<Uuid, pp_api::power::SleepState>, VmmError> {
+        Ok(self.machines()?.iter().filter_map(|(&id, vm)| vm.sleep_state().map(|state| (id, state))).collect())
+    }
+
     fn snapshot(&self, id: Uuid) -> Result<Snapshot, VmmError> {
         self.capture_snapshot(id, &self.snapshots, CreateCheck::default())
     }
@@ -1606,7 +1663,7 @@ impl Vmm for Firecracker {
             .machines()?
             .iter()
             .filter_map(|(id, vm)| {
-                (!vm.internal.load(Ordering::Acquire) && !vm.exited.load(Ordering::Acquire))
+                (!vm.internal.load(Ordering::Acquire) && !vm.exited.load(Ordering::Acquire) && vm.sleep_state().is_none())
                     .then_some(*id)
             })
             .collect())
@@ -1715,7 +1772,11 @@ impl Vmm for Firecracker {
                 launch_ceiling =
                     launch_ceiling.min(u64::from(limit.get()).saturating_sub(allocated as u64));
             }
-            let (usage, numa_usage) = commitments(&self.numa, active, config);
+            let (usage, numa_usage) = create_commitments(
+                &self.numa, active.into_iter().chain(
+                    largest_sleeper(machines.iter().map(|(_, vm, _)| vm.as_ref()))
+                ), config,
+            );
             let memory = memory_after_eviction(
                 memory,
                 &mut nodes,
@@ -1958,12 +2019,15 @@ impl Machine {
                 operation: "guest access during initialization",
             });
         }
-        let previous = self.guest_operations.fetch_add(1, Ordering::AcqRel);
-        let activity = GuestActivity(&self.guest_operations);
-        if previous >= self.guest_concurrency_limit().get() {
-            return Err(VmmError::GuestBusy);
+        if self.sleep_state().is_some() {
+            return Err(VmmError::InvalidState { id, operation: "access a sleeping sandbox" });
         }
-        Ok(activity)
+        self.guest_operations
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+                (current < self.guest_concurrency_limit().get()).then(|| current + 1)
+            })
+            .map_err(|_| VmmError::GuestBusy)?;
+        Ok(GuestActivity(&self.guest_operations))
     }
 
     fn exec_counters(&self, exec: bool) -> Option<host::ExecCounters> {
@@ -3194,6 +3258,28 @@ impl Placement<'_> {
     }
 }
 
+fn largest_sleeper<'a>(machines: impl IntoIterator<Item = &'a Machine>) -> Option<&'a Machine> {
+    machines.into_iter().filter(|vm| vm.releases_compute())
+        .max_by_key(|vm| {
+            let resources = &vm.record.config.resources;
+            (resources.memory_mb, resources.vcpus, vm.record.id)
+        })
+}
+
+fn create_commitments<'a>(
+    topology: &numa::Topology,
+    machines: impl Iterator<Item = &'a Machine> + Clone,
+    config: &MachineConfig,
+) -> (numa::Usage, HashMap<u32, numa::Usage>) {
+    let (mut usage, mut by_node) = commitments(topology, machines.clone(), config);
+    if let Some(vm) = largest_sleeper(machines) {
+        let record = &vm.record;
+        usage.total.add(&record.config, record.swap_mib);
+        topology.charge(&mut by_node, record.numa_node, &record.config, record.swap_mib, false);
+    }
+    (usage, by_node)
+}
+
 fn commitments<'a>(
     topology: &numa::Topology,
     machines: impl IntoIterator<Item = &'a Machine>,
@@ -3202,6 +3288,9 @@ fn commitments<'a>(
     let mut usage = numa::Usage::default();
     let mut numa_usage = HashMap::new();
     for machine in machines {
+        if machine.releases_compute() {
+            continue;
+        }
         let record = &machine.record;
         let existing = &record.config;
         let same_profile = matches_profile(config, existing);
@@ -3645,6 +3734,12 @@ fn startup_inventory(
     let mut survivors = Vec::new();
     let mut departed = Vec::new();
     for physical in ids {
+        if sleep::has_marker(&instances.join(physical.to_string()))? {
+            if expected.contains_key(&physical) || survivor_populated(cgroups, physical)? {
+                return Err(io::Error::other(format!("parked VM {physical} conflicts with live inventory")));
+            }
+            continue;
+        }
         if !survivor_populated(cgroups, physical)? {
             departed.push(physical);
             continue;
@@ -4011,6 +4106,8 @@ mod tests {
             process: Mutex::new(Some(process)),
             lifecycle: Mutex::new(()),
             guest_operations: AtomicUsize::new(0),
+                sleep_phase: std::sync::atomic::AtomicU8::new(0),
+                sleep_demand: std::sync::atomic::AtomicU8::new(0),
             reserved_disk_mib: AtomicU64::new(0),
             retain_disk: AtomicBool::new(false),
             hosted: AtomicBool::new(false),

@@ -2,7 +2,7 @@ use super::*;
 use crate::unix_millis;
 use std::sync::Condvar;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
 pub(super) struct LeaseWindow {
     pub wall_ms: u64,
     boot_ms: u64,
@@ -138,6 +138,12 @@ impl LeaseMonitor {
         );
         self.shared.changed.notify_one();
         Ok(true)
+    }
+
+    pub(super) fn sleep_window(&self, id: Uuid) -> io::Result<Option<(VmLease, LeaseWindow, u64)>> {
+        let state = self.shared.state.lock().map_err(lock_io_error)?;
+        Ok(state.entries.get(&id).filter(|entry| !entry.signalled)
+            .map(|entry| (entry.cutoff.lease, entry.window, entry.cutoff.boot_ms)))
     }
 
     pub(super) fn current(&self, id: Uuid) -> io::Result<Option<(VmLease, u64)>> {
