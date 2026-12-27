@@ -45,6 +45,7 @@ jobs:
           python3 install/build_host_upgrade.py dist
           (cd dist; sha256sum paperplanes pp-guest vmlinux rootfs.ext4.zst guest-protocol upgrade-compat.json \
             paperplanes-host-upgrade-linux-x86_64.tar.gz > SHA256SUMS)
+          cat dist/SHA256SUMS
       - name: Stage GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
