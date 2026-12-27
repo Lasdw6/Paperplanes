@@ -409,7 +409,16 @@ fn listen(template: bool, bootstrap: Option<CloneBootstrap>) -> io::Result<()> {
                             identity = None;
                         }
                         match request {
-                            Request::Exec { .. }
+                            Request::Health => {
+                                let _ = pp_guest::write_frame(
+                                    &mut stream,
+                                    &pp_guest::HealthReply::ready(),
+                                );
+                                continue;
+                            }
+                            // Sampling must not delay other requests.
+                            Request::SleepActivity { .. }
+                            | Request::Exec { .. }
                             | Request::Read { .. }
                             | Request::Write { .. }
                             | Request::WriteAtomic { .. }

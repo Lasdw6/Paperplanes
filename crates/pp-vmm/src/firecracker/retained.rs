@@ -423,6 +423,7 @@ fn verify_disk_missing(
             Err(error) => return Err(error),
         }
     }
+    verify_quarantined_disk_missing(id, instances, tracked.is_some())?;
     let Some(tracked) = tracked else {
         return Ok(());
     };
@@ -434,6 +435,49 @@ fn verify_disk_missing(
         }
         if physical == id || hosted_lease_sandbox(&jail)?.is_none_or(|sandbox| sandbox == id) {
             return Err(io::Error::other("untracked jail may contain hosted disk"));
+        }
+    }
+    Ok(())
+}
+
+// A quarantine is deliberately outside the live VM inventory. Absence from
+// that inventory is not proof that a hosted disk has been removed. The strict
+// check also refuses a set-aside disk whose sandbox cannot be identified.
+fn verify_quarantined_disk_missing(id: Uuid, instances: &Path, strict: bool) -> io::Result<()> {
+    for entry in fs::read_dir(instances)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some((physical, suffix)) = name
+            .to_str()
+            .and_then(|name| name.split_once(".quarantined-"))
+        else {
+            continue;
+        };
+        let Ok(physical) = Uuid::parse_str(physical) else {
+            continue;
+        };
+        if Uuid::parse_str(suffix).is_err() || !entry.file_type()?.is_dir() {
+            continue;
+        }
+        let path = entry.path();
+        let marker = hosted_lease_sandbox(&path);
+        let owner = read_json::<MachineRecord>(&path.join("vm.json"));
+        let logical = match (marker, owner) {
+            (Ok(Some(sandbox)), _) => Some(sandbox),
+            (_, Ok(record)) if record.id == physical => match record.owner {
+                Some(MachineOwner::Internal) => continue,
+                Some(MachineOwner::Sandbox(sandbox)) => Some(sandbox),
+                None => None,
+            },
+            _ => None,
+        };
+        if logical == Some(id) || logical.is_none() && (strict || physical == id) {
+            let root = path.join("root");
+            if root.join(rootfs::UPPER).try_exists()?
+                || root.join(rootfs::LEGACY_ROOT).try_exists()?
+            {
+                return Err(io::Error::other("quarantined sandbox disk needs recovery"));
+            }
         }
     }
     Ok(())
@@ -579,6 +623,43 @@ mod tests {
         fs::write(&receipt, b"receipt").unwrap();
         assert!(verify_disk_missing(id, &retained, &instances, None).is_err());
         fs::remove_file(receipt).unwrap();
+        assert!(verify_disk_missing(id, &retained, &instances, Some(&tracked)).is_ok());
+    }
+
+    #[test]
+    fn quarantined_disk_cannot_be_confirmed_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let retained = dir.path().join("retained");
+        let instances = dir.path().join("instances");
+        fs::create_dir(&retained).unwrap();
+        fs::create_dir(&instances).unwrap();
+        let id = Uuid::new_v4();
+        let other = Uuid::new_v4();
+        let tracked = HashSet::new();
+        let quarantine = instances.join(format!("{id}.quarantined-{}", Uuid::new_v4()));
+        let root = quarantine.join("root");
+        fs::create_dir_all(&root).unwrap();
+        let disk = root.join(rootfs::UPPER);
+        fs::write(&disk, b"retained disk").unwrap();
+        assert!(verify_disk_missing(id, &retained, &instances, None).is_err());
+        assert!(verify_disk_missing(other, &retained, &instances, None).is_ok());
+        // With no owner recorded, the disk could belong to any sandbox.
+        assert!(verify_disk_missing(other, &retained, &instances, Some(&tracked)).is_err());
+        write_json(
+            &quarantine.join(MARKER),
+            &RetainedDisk {
+                sandbox_id: id,
+                disk_mib: 32,
+                lease: None,
+                expired: false,
+                expiry_observed: false,
+                boot_deadline: None,
+            },
+        )
+        .unwrap();
+        assert!(verify_disk_missing(other, &retained, &instances, Some(&tracked)).is_ok());
+        assert!(verify_disk_missing(id, &retained, &instances, Some(&tracked)).is_err());
+        fs::remove_file(disk).unwrap();
         assert!(verify_disk_missing(id, &retained, &instances, Some(&tracked)).is_ok());
     }
 

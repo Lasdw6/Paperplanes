@@ -240,13 +240,13 @@ pub(super) enum GuestTiming<'a> {
     CloneInit(Uuid, &'a mut bool),
 }
 
-pub fn guest(
+pub fn guest<T: serde::de::DeserializeOwned>(
     socket: &Path,
     uid: u32,
     request: Request,
     timeout: Duration,
     mut timing: Option<GuestTiming<'_>>,
-) -> io::Result<Reply> {
+) -> io::Result<T> {
     let started = Instant::now();
     let mut stage = "unix_connect";
     let reply = (|| {
@@ -989,7 +989,7 @@ mod tests {
                 thread::sleep(Duration::from_millis(35));
             }
         });
-        let result = guest(
+        let result: io::Result<Reply> = guest(
             &path,
             unsafe { libc::geteuid() },
             Request::Health,

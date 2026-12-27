@@ -243,20 +243,20 @@ pub(super) fn recover(
     cgroups: &Path,
     boot_id: Uuid,
 ) -> io::Result<Vec<(MachineRecord, Journal)>> {
-    recover_old_quarantines(instances)?;
+    restore_quarantines(instances)?;
     let mut parked = Vec::new();
     for (physical, directory) in vm_entries(instances)? {
         match recover_one(&directory, cgroups, physical, boot_id) {
             Ok(Some(sleeper)) => parked.push(sleeper),
             Ok(None) => {}
-            Err(error) if error.kind() == io::ErrorKind::InvalidData => {
+            Err(error) if damaged_record(&error) => {
                 // Only a proven invalid record can change the recovery path. An
                 // I/O error leaves the jail in place for the next startup.
                 if survivor_populated(cgroups, physical)? {
                     host::remove_cgroup_at(&cgroups.join(physical.to_string()))?;
                 }
                 let trusted = discard_jailed_checkpoint(&directory)?;
-                if trusted && retained::hosted_lease_sandbox(&directory)?.is_some() {
+                if trusted && holds_hosted_disk(&directory)? {
                     // Startup inventories this as an ordinary departed jail.
                     // retain.json remains authoritative for its identity and lease.
                     unlink(&directory.join(JOURNAL))?;
@@ -291,7 +291,24 @@ fn discard_jailed_checkpoint(directory: &Path) -> io::Result<bool> {
     Ok(true)
 }
 
-fn recover_old_quarantines(instances: &Path) -> io::Result<()> {
+// serde and validation errors carry no OS error code. Filesystem errors do.
+fn damaged_record(error: &io::Error) -> bool {
+    error.raw_os_error().is_none()
+        && matches!(
+            error.kind(),
+            io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof | io::ErrorKind::Other
+        )
+}
+
+fn holds_hosted_disk(directory: &Path) -> io::Result<bool> {
+    match retained::hosted_lease_sandbox(directory) {
+        Ok(owner) => Ok(owner.is_some()),
+        Err(error) if damaged_record(&error) => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+fn restore_quarantines(instances: &Path) -> io::Result<()> {
     for entry in fs::read_dir(instances)? {
         let entry = entry?;
         let name = entry.file_name();
@@ -301,29 +318,31 @@ fn recover_old_quarantines(instances: &Path) -> io::Result<()> {
         else {
             continue;
         };
-        if Uuid::parse_str(id).is_err()
-            || Uuid::parse_str(suffix).is_err()
-            || !entry.file_type()?.is_dir()
-        {
+        if Uuid::parse_str(id).is_err() || Uuid::parse_str(suffix).is_err() {
             continue;
         }
-        let directory = entry.path();
-        let trusted = discard_jailed_checkpoint(&directory)?;
-        if trusted && retained::hosted_lease_sandbox(&directory)?.is_some() {
-            unlink(&directory.join(JOURNAL))?;
-            File::open(&directory)?.sync_all()?;
-            let original = instances.join(id);
-            if original.try_exists()? {
-                return Err(io::Error::new(
-                    io::ErrorKind::AlreadyExists,
-                    "quarantined disk conflicts with an existing jail",
-                ));
-            }
-            fs::rename(directory, original)?;
-            File::open(instances)?.sync_all()?;
+        // A folder that was already set aside must never stop the node.
+        if let Err(error) = restore_quarantine(instances, &entry.path(), &instances.join(id)) {
+            tracing::error!(path = %entry.path().display(), %error, "quarantined jail needs recovery");
         }
     }
     Ok(())
+}
+
+fn restore_quarantine(instances: &Path, directory: &Path, original: &Path) -> io::Result<()> {
+    if !discard_jailed_checkpoint(directory)? || !holds_hosted_disk(directory)? {
+        return Ok(());
+    }
+    if original.try_exists()? {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "quarantined disk conflicts with an existing jail",
+        ));
+    }
+    unlink(&directory.join(JOURNAL))?;
+    File::open(directory)?.sync_all()?;
+    fs::rename(directory, original)?;
+    File::open(instances)?.sync_all()
 }
 
 fn checkpoint_phase_after_departure(phase: Phase) -> Option<Phase> {
@@ -541,7 +560,19 @@ impl Machine {
         )
     }
 
+    // The only sender of SleepActivity. A VM reaches Wake only after this
+    // succeeds, so a guest that does not advertise sleep receives neither.
     fn sleep_probe(&self, sync_disks: bool) -> io::Result<SandboxActivity> {
+        let health: pp_guest::HealthReply = guest(
+            &self.root().join("run/guest.sock"),
+            self.uid(),
+            Request::Health,
+            Duration::from_secs(5),
+            None,
+        )?;
+        if !health.supports_sleep() {
+            return Err(io::ErrorKind::Unsupported.into());
+        }
         let reply = self.guest(
             Request::SleepActivity { sync_disks },
             Duration::from_secs(30),
@@ -888,7 +919,7 @@ impl Firecracker {
     fn check_sleep_enabled(&self, vm: &Machine) -> Result<(), VmmError> {
         if !self.sleep_enabled
             || !cfg!(target_arch = "x86_64")
-            || vm.record.config.image.agent_protocol < pp_guest::SLEEP_PROTOCOL
+            || vm.record.config.image.agent_protocol == 0
         {
             return Err(VmmError::SleepUnavailable);
         }
@@ -913,14 +944,20 @@ impl Firecracker {
         let lifecycle = vm.lifecycle.try_lock();
         let changing_state = lifecycle.is_err() || vm.sleep_state().is_some();
         let mut result = if count == 0 && !changing_state {
-            vm.sleep_probe(false).unwrap_or(SandboxActivity {
-                guest_operations: 0,
-                background_processes: None,
-                network_may_be_active: None,
-                vmgenid: false,
-                cpu_busy_percent: None,
-                changing_state,
-            })
+            match vm.sleep_probe(false) {
+                Ok(activity) => activity,
+                Err(error) if error.kind() == io::ErrorKind::Unsupported => {
+                    return Err(VmmError::SleepUnavailable);
+                }
+                Err(_) => SandboxActivity {
+                    guest_operations: 0,
+                    background_processes: None,
+                    network_may_be_active: None,
+                    vmgenid: false,
+                    cpu_busy_percent: None,
+                    changing_state,
+                },
+            }
         } else {
             SandboxActivity {
                 guest_operations: 0,
@@ -998,8 +1035,15 @@ impl Firecracker {
         vm: &Machine,
         policy: pp_profile::SleepPolicy,
     ) -> Result<(), VmmError> {
-        let activity = vm.sleep_probe(false).map_err(driver_error)?;
+        let activity = vm.sleep_probe(false).map_err(|error| match error.kind() {
+            io::ErrorKind::Unsupported => VmmError::SleepUnavailable,
+            _ => driver_error(error),
+        })?;
         if !idle_for_sleep(&activity, policy) {
+            #[cfg(test)]
+            if std::env::var_os("PP_SLEEP_TEST_FAULT").is_some() {
+                eprintln!("sleep admission refused before sync: {activity:?}");
+            }
             return Err(VmmError::SleepBusy);
         }
         let budget = &self.limits.disk_budget;
@@ -1070,6 +1114,10 @@ impl Firecracker {
             // Check again after guest sync, immediately before stopping vCPUs.
             let flushed = vm.sleep_probe(true).map_err(driver_error)?;
             if !idle_for_sleep(&flushed, policy) {
+                #[cfg(test)]
+                if std::env::var_os("PP_SLEEP_TEST_FAULT").is_some() {
+                    eprintln!("sleep admission refused after sync: {flushed:?}");
+                }
                 return Err(VmmError::SleepBusy);
             }
             if vm.sleep_capture_cancelled()
@@ -1157,7 +1205,8 @@ impl Firecracker {
                 self.fail_sleep(vm, journal)?;
                 return Err(io::ErrorKind::TimedOut.into());
             }
-            let timeout = Duration::from_secs(10);
+            // Giving up loses the guest's memory, so a slow disk gets a minute more.
+            let timeout = Duration::from_secs(60);
             let deadline = Instant::now() + timeout;
             let result = vm.checkpoint_api(
                 CheckpointCall::AbortCapture(timeout),
@@ -1773,6 +1822,44 @@ mod tests {
                 .inode,
             original
         );
+    }
+
+    // Run as root, or in a user namespace, to cover trusted jails as well.
+    #[test]
+    fn damaged_records_never_stop_startup() {
+        let root = tempfile::tempdir().unwrap();
+        let instances = root.path().join("instances");
+        let cgroups = root.path().join("cgroups");
+        fs::create_dir(&instances).unwrap();
+        fs::create_dir(&cgroups).unwrap();
+        let broken = Uuid::new_v4();
+        let jail = instances.join(broken.to_string());
+        let upper = jail.join("root").join(rootfs::UPPER);
+        fs::create_dir_all(upper.parent().unwrap()).unwrap();
+        fs::set_permissions(&jail, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(&upper, b"disk").unwrap();
+        for name in [JOURNAL, "vm.json", "retain.json"] {
+            fs::write(jail.join(name), b"{\"id\":").unwrap();
+            fs::set_permissions(jail.join(name), fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        for _ in 0..3 {
+            assert!(
+                recover(&instances, &cgroups, Uuid::nil())
+                    .unwrap()
+                    .is_empty()
+            );
+            assert!(vm_entries(&instances).unwrap().is_empty());
+        }
+        let preserved = fs::read_dir(&instances).unwrap().flatten().next().unwrap();
+        assert_eq!(
+            fs::read(preserved.path().join("root").join(rootfs::UPPER)).unwrap(),
+            b"disk"
+        );
+
+        assert!(damaged_record(&io::Error::other("invalid VM record")));
+        assert!(damaged_record(&io::ErrorKind::UnexpectedEof.into()));
+        assert!(!damaged_record(&io::Error::from_raw_os_error(libc::ENOSPC)));
+        assert!(!damaged_record(&io::Error::from_raw_os_error(libc::EIO)));
     }
 
     #[test]

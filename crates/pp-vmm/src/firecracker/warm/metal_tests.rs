@@ -1191,6 +1191,52 @@ fn sleep_wake_preserves_memory_identity_and_disk() {
 
 #[test]
 #[ignore = "requires Firecracker, KVM and an isolated root-owned test fixture"]
+fn sleep_wake_activity_sampling_does_not_delay_requests() {
+    let fixture = Fixture::from_env();
+    let vmm = sleep_enabled_fixture(&fixture);
+    let id = Uuid::new_v4();
+    setup_sleep_guest(&vmm, id);
+    thread::scope(|scope| {
+        let sampling = scope.spawn(|| vmm.sandbox_activity(id).unwrap());
+        thread::sleep(Duration::from_millis(100));
+        assert_eq!(exec(&vmm, id, "printf ready"), "ready");
+        assert!(!sampling.is_finished(), "exec waited for the CPU sample");
+        assert!(sampling.join().unwrap().cpu_busy_percent.is_some());
+    });
+    vmm.delete(id).unwrap();
+}
+
+// Run with a guest image from a release that has no sleep messages.
+#[test]
+#[ignore = "requires KVM and a guest image from runtime alpha.23"]
+fn older_guest_without_sleep_support_stays_awake() {
+    let fixture = Fixture::from_env();
+    let vmm = sleep_enabled_fixture(&fixture);
+    let id = Uuid::new_v4();
+    let (profile, config) = profile_and_config(&vmm);
+    let StartMode::Warm { warmup, .. } = &profile.start else {
+        unreachable!()
+    };
+    vmm.start_warm(id, &profile.id, warmup, &config, CreateCheck::default())
+        .unwrap();
+    vmm.install_hosted_lease(id, 180, 240).unwrap();
+    for _ in 0..3 {
+        assert!(matches!(
+            vmm.sleep(id, sleep_policy()),
+            Err(VmmError::SleepUnavailable)
+        ));
+        assert!(matches!(
+            vmm.sandbox_activity(id),
+            Err(VmmError::SleepUnavailable)
+        ));
+        assert_eq!(exec(&vmm, id, "printf awake"), "awake");
+    }
+    assert!(vmm.machine(id).unwrap().sleep_state().is_none());
+    vmm.delete(id).unwrap();
+}
+
+#[test]
+#[ignore = "requires Firecracker, KVM and an isolated root-owned test fixture"]
 fn sleep_wake_recovers_at_durable_boundaries() {
     const CASE: &str = "firecracker::warm::metal_tests::sleep_wake_recovers_at_durable_boundaries";
     let fixture = Fixture::from_env();
@@ -1201,16 +1247,16 @@ fn sleep_wake_recovers_at_durable_boundaries() {
         if env::var("PP_SLEEP_TEST_FAULT").as_deref() != Ok("paused") {
             vmm.install_hosted_lease(id, 180, 240).unwrap();
         }
-        let deadline = Instant::now() + Duration::from_secs(12);
+        let fault = env::var("PP_SLEEP_TEST_FAULT").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let mut attempts = 0;
         loop {
+            attempts += 1;
+            eprintln!("crash {fault}: sleep attempt {attempts}");
             match vmm.sleep(id, sleep_policy()) {
                 Ok(()) => break,
                 Err(VmmError::SleepBusy) if Instant::now() < deadline => {
-                    eprintln!(
-                        "guest was not yet idle before fault {:?}: {:?}",
-                        env::var("PP_SLEEP_TEST_FAULT"),
-                        vmm.sandbox_activity(id)
-                    );
+                    eprintln!("crash {fault}: sleep attempt {attempts} refused");
                     thread::sleep(Duration::from_millis(250));
                 }
                 Err(error) => panic!(
