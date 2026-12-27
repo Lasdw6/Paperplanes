@@ -227,15 +227,17 @@ recovery because Pilot uses them as receipts for spent operation IDs.
 2. Repair the files and database as a compatible pair while the runtime is
    stopped. Preserve or reconcile every authorization change in the live
    database before starting an older runtime. If that cannot be verified, keep
-   the host fenced. After verifying the database's persisted drain and the
-   compatible files, remove `/var/lib/paperplanes-host-ops/runtime-offline` if
-   present and start the runtime socket, node, and server. Verify runtime
-   health, enrollment, sandbox limits, and Pilot reconciliation.
-3. Resolve the failed operation in the control plane. Stop `pilot.service`
-   before clearing the inbox. If `inbox/request.json` exists, confirm its ID
-   matches the active record, then move it into `work/<id>/` for the recovery
-   record. Move the active record into that directory and keep the terminal
-   status.
-   Start Pilot and the host operations timer. Reopen with a fresh
-   `PUT /hosted/v1/drain` mutation only after readiness checks pass and any
-   later drain or teardown has been resolved.
+   the host fenced. Verify that the database still records the drain and that
+   the retained archives match the catalog.
+3. Resolve the failed operation in the control plane and stop
+   `pilot.service` before clearing the inbox. If `inbox/request.json`
+   exists, confirm its ID matches the active record, then move it into
+   `work/<id>/`. Move the active record into that directory and keep the
+   terminal status. If this operation left a retained-disk hold, run
+   `sudo paperplanes-host-ops --clear-retained-hold OPERATION` with its
+   operation ID while the runtime is still stopped.
+4. Remove `/var/lib/paperplanes-host-ops/runtime-offline` if present and
+   start the runtime socket, node, and server. Start Pilot and the host
+   operations timer. Verify runtime health, enrollment, sandbox limits, and
+   Pilot reconciliation. Reopen with a fresh `PUT /hosted/v1/drain` mutation
+   after readiness checks pass and any later drain or teardown is resolved.

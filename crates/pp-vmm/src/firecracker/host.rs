@@ -478,6 +478,17 @@ pub(super) struct VolumeIo {
 }
 
 impl VolumeIo {
+    #[cfg(test)]
+    pub(super) fn for_test() -> Self {
+        Self {
+            device: "0:0".into(),
+            read_mib_per_sec: NonZeroU32::MIN,
+            write_mib_per_sec: NonZeroU32::MIN,
+            read_iops: None,
+            write_iops: None,
+        }
+    }
+
     pub fn prepare(sandbox_dir: &Path, budget: &DiskBudget) -> io::Result<Self> {
         if ![budget.read_iops, budget.write_iops]
             .into_iter()

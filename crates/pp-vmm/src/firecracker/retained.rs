@@ -477,6 +477,9 @@ fn finish_delete(
 }
 
 #[cfg(test)]
+mod hold_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

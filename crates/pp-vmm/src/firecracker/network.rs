@@ -313,6 +313,11 @@ impl HostNetwork {
     }
 
     #[cfg(test)]
+    pub(super) fn for_test() -> Self {
+        Self::new(tempfile::tempfile().unwrap(), 1)
+    }
+
+    #[cfg(test)]
     pub(super) fn with_test_sandbox_limit(&self, max_sandboxes: u32) -> Self {
         Self::new(self.lock.try_clone().unwrap(), max_sandboxes)
     }

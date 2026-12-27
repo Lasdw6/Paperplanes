@@ -1,5 +1,7 @@
+import contextlib
 import hashlib
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
@@ -12,14 +14,25 @@ from dataclasses import replace
 from unittest.mock import Mock, patch
 from uuid import uuid4
 
+from jsonschema import Draft202012Validator
+
 from upgrade_compat import NODE_PROTOCOL_REATTACH
 
 spec = importlib.util.spec_from_file_location("host_ops", Path(__file__).with_name("host-ops.py"))
 ops = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(ops)
 
+PILOT_RESULT = Draft202012Validator(json.loads(
+    (Path(__file__).resolve().parents[1] / "contracts/pilot/host-operation-result-v1.schema.json").read_text()
+))
+
 
 class HostOperationsTest(unittest.TestCase):
+    @unittest.skipUnless(os.environ.get("PP_TEST_RUNTIME_BINARY"), "set PP_TEST_RUNTIME_BINARY to the built runtime")
+    def test_retained_hold_probe_runs_the_built_runtime(self):
+        binary = Path(os.environ["PP_TEST_RUNTIME_BINARY"]).resolve(strict=True)
+        self.assertTrue(ops.supports_retained_hold(binary))
+
     def test_shared_inbox_boundaries(self):
         vectors = json.loads(Path(__file__).with_name("host-upgrade-vectors.json").read_text())
         for vector in vectors["inbox_cases"]:
@@ -118,6 +131,14 @@ CATALOG_TABLES = {"templates", "profiles", "nodes", "backup_retirements"}
 
 class CutoverTest(unittest.TestCase):
     def setUp(self):
+        save = ops.save
+
+        def validate_published_result(path, value, mode=0o600):
+            if path.name.endswith(".result.json"):
+                PILOT_RESULT.validate(value)
+            save(path, value, mode)
+
+        self.enterContext(patch.object(ops, "save", side_effect=validate_published_result))
         directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.state = directory / "state"
         self.sandboxes = directory / "sandbox-disks"
@@ -456,6 +477,51 @@ class CutoverTest(unittest.TestCase):
         self.assertFalse(any(call.args[:2] == ("systemctl", "start")
                              for call in self.systemctl.call_args_list))
 
+    def test_retained_recovery_can_clear_hold_after_archiving_the_active_record(self):
+        sandbox, archive = self.seed_retained_disk()
+        before = self.retained_state(sandbox, archive)
+        self.request.update(protocol=2, account_id="a", host_id="h")
+        inbox = self.state / "inbox/request.json"
+        inbox.write_text(json.dumps(self.request))
+        self.healthy.side_effect = RuntimeError("verification failed")
+        with (patch.object(ops, "read_request", return_value=self.request),
+              patch.object(ops, "restore", side_effect=RuntimeError("rollback failed"))):
+            ops.poll_inbox()
+
+        active = self.state / "active-v2.json"
+        work = self.state / "work" / OPERATION
+        self.assertEqual(self.phase(), "recovery_required")
+        self.assertIn("rollback failed", self.result.read_text())
+        self.assertTrue((self.state / "runtime-offline").exists())
+        self.assertEqual(ops.retained_hold_owner(), OPERATION)
+        self.assertEqual(self.runtime.read_bytes(), NEW)
+        with self.assertRaisesRegex(RuntimeError, "active host operation"):
+            ops.clear_orphaned_retained_hold(OPERATION)
+
+        # Simulate the operator repairing the binary and checking the still
+        # drained catalog before making the runtime startable.
+        self.runtime.write_bytes(OLD)
+        with ops.open_db(ops.DATABASE) as db:
+            ops.check_database(db, self.manifest["state_schema"])
+        self.assertTrue(ops.already_draining())
+        self.assertEqual(self.retained_state(sandbox, archive), before)
+        inbox.rename(work / "inbox-request.json")
+        active.rename(work / active.name)
+        ops.clear_orphaned_retained_hold(OPERATION)
+        self.assertIsNone(ops.retained_hold_owner())
+        self.assertTrue((work / active.name).exists())
+        self.assertEqual(self.phase(), "recovery_required")
+        self.assertTrue((self.state / "runtime-offline").exists())
+
+    def test_unfinished_work_without_an_active_record_keeps_its_hold(self):
+        ops.save(ops.retained_hold_path(), OPERATION, 0o644)
+        work = self.state / "work" / OPERATION
+        work.mkdir()
+        ops.save(self.status, "verifying", 0o644)
+        with self.assertRaisesRegex(RuntimeError, "unfinished host operation"):
+            ops.clear_orphaned_retained_hold(OPERATION)
+        self.assertEqual(ops.retained_hold_owner(), OPERATION)
+
     def test_cutover_refuses_retained_disks_when_either_binary_lacks_the_hold(self):
         self.seed_retained_disk()
         for unsupported in (OLD, NEW):
@@ -509,6 +575,30 @@ class CutoverTest(unittest.TestCase):
         self.assertEqual(self.runtime.read_bytes(), NEW)
         self.assertEqual(self.retained_state(sandbox, archive), before)
         self.assertIsNone(ops.retained_hold_owner())
+
+    def test_retained_cutover_retries_a_transient_admission_check(self):
+        sandbox, archive = self.seed_retained_disk()
+        before = self.retained_state(sandbox, archive)
+        self.request.update(protocol=2, account_id="a", host_id="h")
+        with patch.object(ops, "admission_after_other_drain",
+                          side_effect=ops.sqlite3.OperationalError("database is locked")):
+            self.execute()
+
+        work = self.state / "work" / OPERATION
+        self.assertEqual(json.loads(self.result.read_text())["admission"], "reopen_pending")
+        self.assertEqual(self.runtime.read_bytes(), NEW)
+        self.assertTrue((work / "waiting-for-pilot").is_file())
+        self.assertFalse((work / "committed").exists())
+        self.assertEqual(ops.retained_hold_owner(), OPERATION)
+        self.assertTrue(ops.already_draining())
+
+        with patch.object(ops, "restore", side_effect=AssertionError("rolled back a verified upgrade")):
+            self.execute()
+        self.assertEqual(self.phase(), "succeeded")
+        self.assertEqual(self.runtime.read_bytes(), NEW)
+        self.assertEqual(self.retained_state(sandbox, archive), before)
+        self.assertIsNone(ops.retained_hold_owner())
+        self.assertFalse(ops.already_draining())
 
     @unittest.skipUnless(hasattr(os, "fork"), "requires an isolated executor process")
     def test_sigkill_during_resumed_retained_verification_restores_the_old_runtime(self):
@@ -671,6 +761,18 @@ class CutoverTest(unittest.TestCase):
         self.assertEqual(json.loads(self.result.read_bytes())["executor_update"], "pending")
         self.assertEqual(json.loads((self.state / ops.EXECUTOR_UPDATE).read_bytes()), OPERATION)
         self.assertTrue((self.state / "work" / OPERATION / "executor").is_dir())
+
+    def test_executor_update_completion_publishes_a_pilot_result(self):
+        self.request.update(protocol=2, account_id="a", host_id="h")
+        with patch.object(ops, "stage", side_effect=self.stage_executor):
+            self.execute()
+        result = json.loads(self.result.read_bytes())
+        self.assertEqual(result["executor_update"], "pending")
+        with (patch.object(ops, "executor_update_receipt", return_value=(OPERATION, self.result, result)),
+              patch.object(ops, "switch_executor", side_effect=RuntimeError("candidate self-check failed")),
+              patch.object(ops, "executor_selected", return_value=False)):
+            self.assertTrue(ops.complete_executor_update())
+        self.assertEqual(json.loads(self.result.read_bytes())["executor_update"], "failed")
 
     def test_rollback_discards_the_staged_executor(self):
         self.request.update(protocol=2, account_id="a", host_id="h")
@@ -1073,9 +1175,7 @@ class CutoverTest(unittest.TestCase):
         self.assertEqual(result["phase"], "failed")
         self.assertEqual(result["blockers"], expected)
         self.assertEqual(result["admission"], "open")
-        self.assertIn("deadline_expired:", result["reason"])
-        self.assertTrue(any("retained archive" in reason or "stopped owner" in reason
-                            for reason in result["blocker_reasons"]))
+        self.assertEqual(result["reason"], "deadline_expired")
         self.assertEqual(ops.blockers(), expected)
         self.assertFalse(ops.already_draining())
 
@@ -1088,16 +1188,17 @@ class CutoverTest(unittest.TestCase):
                             deadline_ms=int(now * 1000) + 10_000)
         self.execute()
         self.assertEqual(self.phase(), "draining")
-        with patch.object(ops.time, "time", return_value=now + 11):
+        with (patch.object(ops.time, "time", return_value=now + 11),
+              contextlib.redirect_stderr(io.StringIO()) as journal):
             self.execute()
         self.assertEqual(self.phase(), "failed")
         result = json.loads(self.result.read_text())
         self.assertEqual(result["blockers"]["retained"], 1)
-        self.assertIn(str(archive), result["reason"])
-        self.assertIn(str(archive), result["blocker_reasons"][0])
-        self.assertIn("working backup bucket", result["reason"])
-        self.assertIn("enable finished-disk release", result["reason"])
-        self.assertIn("gives up its final state", result["reason"])
+        self.assertEqual(result["reason"], "deadline_expired")
+        self.assertIn(str(archive), journal.getvalue())
+        self.assertIn("working backup bucket", journal.getvalue())
+        self.assertIn("enable finished-disk release", journal.getvalue())
+        self.assertIn("gives up its final state", journal.getvalue())
         self.assertEqual(self.retained_state(sandbox, archive), before)
         self.assertEqual(self.runtime.read_bytes(), OLD)
 
@@ -1240,7 +1341,7 @@ class CutoverTest(unittest.TestCase):
         self.assertEqual(self.phase(), "draining")
         with patch.object(ops.time, "time", return_value=7220):
             ops.poll_inbox()
-        self.assertTrue(json.loads(self.result.read_text())["reason"].startswith("deadline_expired:"))
+        self.assertEqual(json.loads(self.result.read_text())["reason"], "deadline_expired")
         self.assertFalse(ops.already_draining())
         self.assertEqual(ops.blockers()["retained"], 1)
 

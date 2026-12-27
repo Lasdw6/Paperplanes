@@ -965,20 +965,23 @@ release is enabled only when setup receives
 schema-changing upgrade when disk release is disabled.
 
 Unidentified or uncertain disks also block. The protocol 2 deadline defaults
-to two hours from the scheduled start or acceptance. Fleet reports the
-blockers and the archive path or lease reason when the deadline expires.
+to two hours from the scheduled start or acceptance. Fleet reports blocker
+counts at the deadline. The host operations journal records the archive paths
+and lease details.
 Runtime cutover causes a short service interruption. If verification fails,
 the host attempts rollback before reopening admission. Recovery can require
 a customer operator.
 
 If Fleet reports **Needs operator recovery**, keep the host drained. The
 operation journal and any backups are under `/var/lib/paperplanes-host-ops`.
-Use the journal to recover the services and confirm admissions before
-starting another rollout. For an orphaned retained-disk hold, the journal
+Follow the [operator recovery steps](hosted-runtime.md#clear-a-recovery-required-operation)
+before starting another rollout. For an orphaned retained-disk hold, the journal
 prints the operation ID from <code>/etc/paperplanes/retained-cutover.json</code>.
-After verifying the retained archives and catalog, use
+Verify the retained archives and catalog, then move the active operation record
+into its work directory. Keep the terminal status and work directory for
+investigation. Run
 <code>sudo paperplanes-host-ops --clear-retained-hold OPERATION</code> with
-that ID. The command checks that the operation has no unfinished work.
+that ID before restarting the runtime.
 Keep an operator Session Manager or SSH path available during the rollout.
 
 ## Enable Spot interruption handling

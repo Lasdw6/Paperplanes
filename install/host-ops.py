@@ -567,11 +567,16 @@ def clear_retained_hold(operation):
 def clear_orphaned_retained_hold(operation):
     if not OP_ID.fullmatch(operation):
         raise ValueError("Expected the operation ID printed in the retained cutover hold")
-    if any((STATE / name).exists() for name in ("active.json", "active-v2.json")):
+    if any(os.path.lexists(STATE / name) for name in ("active.json", "active-v2.json")):
         raise RuntimeError("Resume or recover the active host operation before clearing its hold")
     work = STATE / "work" / operation
     status = STATE / "status" / f"{operation}.json"
-    if work.exists() or (status.exists() and json.loads(status.read_text()) not in TERMINAL - {"recovery_required"}):
+    has_status = os.path.lexists(status)
+    phase = json.loads(status.read_text()) if has_status else None
+    # In operator recovery, keep the journal and receipt after moving the
+    # active record into the operation directory.
+    if phase != "recovery_required" and (os.path.lexists(work)
+                                         or (has_status and phase not in TERMINAL)):
         raise RuntimeError("Recover the unfinished host operation before clearing its hold")
     clear_retained_hold(operation)
 
@@ -1200,10 +1205,8 @@ def execute(request, *, accepted_deadline=None):
             cutoff = (json.loads(marker.read_text()) + MAX_DRAIN_SECONDS) * 1000
         return cutoff is not None and time.time() * 1000 >= cutoff
 
-    def finish(phase, reason, counts=None, await_pilot=False, blocker_reasons=()):
+    def finish(phase, reason, counts=None, await_pilot=False):
         result = {"phase": phase, "reason": reason, "blockers": counts}
-        if blocker_reasons:
-            result["blocker_reasons"] = blocker_reasons
         if await_pilot:
             result["await_pilot"] = True
         save(final, result)
@@ -1250,6 +1253,8 @@ def execute(request, *, accepted_deadline=None):
                     needs_reopen = False
             except OP_ERRORS as error:
                 reopen_pending(error)
+                if held_forward:
+                    save(waiting_for_pilot, True)
                 return
 
         if (await_pilot and (not approved or not marker.exists() or needs_reopen or SPOT.exists())
@@ -1351,8 +1356,9 @@ def execute(request, *, accepted_deadline=None):
                                       hold_supported=capable, reasons=reasons)
                 except OP_ERRORS as fallback:
                     reasons.append(str(fallback))
-        reason = f"deadline_expired: {reasons[0]}" if reasons else "deadline_expired"
-        finish("failed", reason, counts, blocker_reasons=reasons)
+        for reason in reasons:
+            print(f"Host operation {operation} deadline blocker: {reason}", file=sys.stderr)
+        finish("failed", "deadline_expired", counts)
 
     def recover(reason):
         try:
@@ -1718,6 +1724,8 @@ if __name__ == "__main__":
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
+                if clear_hold:
+                    sys.exit("The host operations executor is still active")
                 sys.exit(0)
             if clear_hold:
                 clear_orphaned_retained_hold(args[1])
