@@ -30,7 +30,7 @@ use uuid::Uuid;
 pub(super) mod gc;
 mod publication_history;
 mod retention;
-use publication_history::Publication;
+use publication_history::InventoryChange;
 mod self_test;
 
 const OP_TIMEOUT: Duration = Duration::from_secs(15);
@@ -172,8 +172,8 @@ pub(super) struct Guard<'a> {
     gc: bool,
     // An unacknowledged manifest PUT or GC DELETE may still take effect.
     unresolved_write: bool,
-    publication: Option<Publication>,
-    inventory_changed: bool,
+    change: Option<InventoryChange>,
+    needs_inventory_rescan: bool,
 }
 
 #[derive(Clone)]
@@ -613,8 +613,8 @@ impl S3 {
             id,
             gc,
             unresolved_write: false,
-            publication: None,
-            inventory_changed: false,
+            change: None,
+            needs_inventory_rescan: false,
         })
     }
 
@@ -799,16 +799,27 @@ impl S3 {
             None => self.placement_key(DELETIONS, placement),
             Some(at) => format!("{}/{at}", self.placement_key(EXPIRATIONS, placement)),
         };
-        // Retirement evidence participates in the cleanup revision, just like pins.
+        // Confirmed marker writes are recorded with the transfer release.
         let mut guard = self.transfer_as(None).await?;
-        guard.inventory_changed = true;
         let result = if self.account.is_none() && expired_at_ms.is_none() {
+            guard.needs_inventory_rescan = true;
             guard.refresh_standalone_marker(&key).await
         } else {
             let put = self
                 .conditional_put(&key, Vec::new(), "application/octet-stream", None, None)
                 .await;
-            guard.finish_mutation(put.map(drop))
+            guard.finish_mutation(put).map(|created| {
+                if created {
+                    let change = match expired_at_ms {
+                        None => InventoryChange::HostedDeletion,
+                        Some(_) => InventoryChange::Expiration {
+                            sandbox: placement.sandbox_id,
+                            generation: placement.generation,
+                        },
+                    };
+                    guard.record_change(change);
+                }
+            })
         };
         let release = guard.release().await;
         result.and(release)
@@ -816,7 +827,7 @@ impl S3 {
 
     pub(super) async fn unmark_deleted(&self, placement: &Placement) -> Result<(), BackupError> {
         let mut guard = self.transfer_as(None).await?;
-        guard.inventory_changed = true;
+        guard.needs_inventory_rescan = true;
         let key = self.placement_key(DELETIONS, placement);
         let result = guard.finish_mutation(self.delete(&key).await);
         let release = guard.release().await;
@@ -1085,7 +1096,6 @@ impl Guard<'_> {
         source: Uuid,
         snapshot: Uuid,
     ) -> Result<(), BackupError> {
-        self.inventory_changed = true;
         let key = format!(
             "{}/{source}/{snapshot}",
             self.store.placement_key(PINS, placement)
@@ -1096,7 +1106,13 @@ impl Guard<'_> {
             .store
             .conditional_put(&key, Vec::new(), "application/octet-stream", None, None)
             .await;
-        self.finish_mutation(result.map(drop))
+        if self.finish_mutation(result)? {
+            self.record_change(InventoryChange::Pin {
+                id: snapshot,
+                source,
+            });
+        }
+        Ok(())
     }
 
     pub(super) async fn commit(
@@ -1127,14 +1143,10 @@ impl Guard<'_> {
                     &stored == manifest && object.generation() == Ok(generation)
                 }))
         {
-            let publication = Publication {
+            self.record_change(InventoryChange::Published {
                 id: manifest.id,
                 source,
-            };
-            self.inventory_changed |= self
-                .publication
-                .is_some_and(|previous| previous != publication);
-            self.publication = Some(publication);
+            });
             return Ok(());
         }
         self.finish_mutation(put.and(Err(MutationError::Refused)))
@@ -1142,9 +1154,14 @@ impl Guard<'_> {
 
     #[cfg(test)]
     async fn delete(&mut self, key: &str) -> Result<(), BackupError> {
-        self.inventory_changed = true;
+        self.needs_inventory_rescan = true;
         let result = self.store.delete(key).await;
         self.finish_mutation(result)
+    }
+
+    fn record_change(&mut self, change: InventoryChange) {
+        self.needs_inventory_rescan |= self.change.is_some_and(|prior| prior != change);
+        self.change = Some(change);
     }
 
     fn finish_mutation<T>(&mut self, result: Result<T, MutationError>) -> Result<T, BackupError> {
@@ -1199,36 +1216,48 @@ impl Guard<'_> {
         let mut delay = Duration::from_millis(25);
         // The caller bounds this loop by the lock deadline.
         loop {
-            let (mut state, etag) = self.store.read_coordination(&key).await?;
-            let index = state
-                .entries(self.gc)
-                .iter()
-                .position(|entry| entry.holder() == self.id);
-            let Some(index) = index else {
-                // A release may have committed despite losing its reply.
-                return attempted.ok_or(BackupError::Corrupt);
-            };
-            if self.gc {
-                state.gc = None;
-            } else {
-                state.transfers.swap_remove(index);
-                if self.inventory_changed {
-                    state.invalidate_inventory();
-                } else if let Some(publication) = self.publication {
-                    state.record_publication(publication);
+            match self.store.read_coordination(&key).await {
+                Ok((mut state, etag)) => {
+                    let index = state
+                        .entries(self.gc)
+                        .iter()
+                        .position(|entry| entry.holder() == self.id);
+                    let Some(index) = index else {
+                        // A release may have committed despite losing its reply.
+                        return attempted.ok_or(BackupError::Corrupt);
+                    };
+                    if self.gc {
+                        state.gc = None;
+                    } else {
+                        state.transfers.swap_remove(index);
+                        if self.needs_inventory_rescan {
+                            state.invalidate_inventory();
+                        } else if let Some(change) = self.change {
+                            state.record_inventory_change(change);
+                        }
+                    }
+                    let body = state.encode_next_revision()?;
+                    let revision = state.revision;
+                    match self
+                        .store
+                        .conditional_put(&key, body, "application/json", etag.as_deref(), None)
+                        .await
+                    {
+                        Ok(true) => return Ok(revision),
+                        Ok(false)
+                        | Err(
+                            MutationError::Conflict
+                            | MutationError::SlowDown
+                            | MutationError::Denied,
+                        ) => {}
+                        Err(MutationError::Unconfirmed) => attempted = Some(revision),
+                        Err(error) => return Err(error.backup_error()),
+                    }
                 }
-            }
-            let body = state.encode_next_revision()?;
-            let revision = state.revision;
-            match self
-                .store
-                .conditional_put(&key, body, "application/json", etag.as_deref(), None)
-                .await
-            {
-                Ok(true) => return Ok(revision),
-                Ok(false) | Err(MutationError::Conflict | MutationError::SlowDown) => {}
-                Err(MutationError::Unconfirmed) => attempted = Some(revision),
-                Err(error) => return Err(error.backup_error()),
+                // A failed read cannot change ownership. Retry it, including
+                // temporary access refusals, within the same release deadline.
+                Err(BackupError::Unavailable | BackupError::Busy) => {}
+                Err(error) => return Err(error),
             }
             let jitter = Uuid::new_v4().as_u128() % (delay.as_millis() + 1);
             tokio::time::sleep(delay + Duration::from_millis(jitter as u64)).await;
@@ -1531,8 +1560,8 @@ mod tests {
                 id: Uuid::new_v4(),
                 gc: false,
                 unresolved_write: false,
-                inventory_changed: false,
-                publication: None,
+                needs_inventory_rescan: false,
+                change: None,
             };
             let placement = Placement {
                 sandbox_id: Uuid::new_v4(),
@@ -1553,8 +1582,8 @@ mod tests {
                 id: Uuid::new_v4(),
                 gc: false,
                 unresolved_write: false,
-                inventory_changed: false,
-                publication: None,
+                needs_inventory_rescan: false,
+                change: None,
             };
             assert_eq!(
                 guard.commit(&m, INITIAL_GENERATION).await,
@@ -1566,8 +1595,8 @@ mod tests {
                 id: Uuid::new_v4(),
                 gc: true,
                 unresolved_write: false,
-                inventory_changed: false,
-                publication: None,
+                needs_inventory_rescan: false,
+                change: None,
             };
             assert_eq!(guard.delete("sample").await, Err(BackupError::Unavailable));
             assert_eq!(guard.unresolved_write, ambiguous);
@@ -1648,8 +1677,8 @@ mod tests {
                 id: Uuid::new_v4(),
                 gc: false,
                 unresolved_write: false,
-                inventory_changed: false,
-                publication: None,
+                needs_inventory_rescan: false,
+                change: None,
             };
             let mut file = tempfile::tempfile().unwrap();
             service

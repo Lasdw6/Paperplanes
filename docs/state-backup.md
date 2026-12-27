@@ -262,12 +262,22 @@ removed its retired manifest.
 Exports and restores register in <code>coordination.json</code> at the
 root of the prefix. Cleanup reads the inventory without the lock, then
 uses the coordination revision to verify that the inventory is still
-current when it acquires the lock. Between batches, cleanup checks the
-completed publications recorded with transfer releases for any newly
-referenced chunks. It scans the inventory again without the lock if it
-cannot establish a continuous history. This can happen when the bounded
-history fills or an older runtime writes the coordination record. Each
-delete uses its approved ETag.
+current when it acquires the lock. A transfer records its confirmed
+publications or marker changes in a bounded history in the same
+conditional write that removes its registration. A publication protects its
+referenced chunks. A restore pin protects its source manifest and chunks.
+These protections only remove entries from the approved delete set.
+New hosted deletion markers can make more objects eligible for a fresh
+preview. Each delete uses its approved ETag.
+
+Cleanup rescans without the lock when another cleaner changes the
+inventory, a manifest disappears or changes during a scan, or the
+history has a gap. Older writers, unknown changes, and history overflow
+create gaps. Removing a deletion marker, refreshing a standalone
+marker, or fencing a registration also invalidates the history. A
+publication that cancels a retirement can protect earlier snapshots or
+pins, so cleanup rescans. An expiry marker also needs a rescan if the
+plan already relied on expiry for that placement.
 
 Cleanup releases the lock between batches to give exports and restores
 a chance to register. If transfers keep arriving while cleanup waits, a
@@ -306,10 +316,12 @@ the rest of its window on additional rounds.
 
 The following estimates use a 30-minute window including previews,
 about 161 seconds for two inventory listings of one million keys,
-and 50 ms manifest-read and delete latency with the runtime's batch
-concurrency. The model includes the 150 ms transfer window between
-batches, keeps 294 manifests per sandbox after steady cleanup, and
-scales listing time for inventories above one million keys. The outage
+and 50 ms manifest-read and delete latency. Eight concurrent deletes
+give a modeled rate of 160 deletes per second during requests, or about
+135 per second for full batches after the 150 ms transfer windows.
+Inventory time is counted separately. The model keeps 294 manifests per
+sandbox after steady cleanup and scales listing time for inventories
+above one million keys. The outage
 projection starts from 14 missed days of five-minute publications plus
 the first recovery day's arrivals.
 

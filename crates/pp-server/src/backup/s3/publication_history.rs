@@ -1,18 +1,31 @@
-//! A bounded publication history, carried atomically with transfer release.
+//! A bounded inventory history, carried atomically with transfer release.
 use super::{BackupError, COORDINATION_LIMIT, Coordination, Uuid};
 use serde::{Deserialize, Serialize};
-use std::collections::VecDeque;
+use std::{collections::VecDeque, num::NonZeroU64};
 
 // 100 sandboxes at five-minute intervals publish about 20 times a minute.
 // This covers several synchronized waves and a full scan of a large bucket,
 // without adding another storage write or object to a transfer.
 const LIMIT: usize = 512;
-const FIELD: &str = "publication_history_v1";
+const FIELD: &str = "inventory_history_v2";
+const LEGACY_FIELD: &str = "publication_history_v1";
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
-pub(super) struct Publication {
-    pub(super) id: Uuid,
-    pub(super) source: Option<Uuid>,
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub(super) enum InventoryChange {
+    Published {
+        id: Uuid,
+        source: Option<Uuid>,
+    },
+    HostedDeletion,
+    Pin {
+        id: Uuid,
+        source: Uuid,
+    },
+    Expiration {
+        sandbox: Uuid,
+        generation: NonZeroU64,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
@@ -26,7 +39,7 @@ pub(super) struct Watermark {
 pub(super) struct History {
     revision: Uuid,
     watermark: Watermark,
-    publications: VecDeque<Publication>,
+    changes: VecDeque<InventoryChange>,
 }
 
 impl History {
@@ -34,18 +47,14 @@ impl History {
         self.watermark
     }
 
-    pub(super) fn since(&self, prior: Watermark) -> Option<Vec<Publication>> {
+    pub(super) fn since(&self, prior: Watermark) -> Option<Vec<InventoryChange>> {
         if prior.epoch != self.watermark.epoch || prior.last_cleanup != self.watermark.last_cleanup
         {
             return None;
         }
-        let first = self
-            .watermark
-            .next
-            .checked_sub(self.publications.len() as u64)?;
+        let first = self.watermark.next.checked_sub(self.changes.len() as u64)?;
         let index = usize::try_from(prior.next.checked_sub(first)?).ok()?;
-        (index <= self.publications.len())
-            .then(|| self.publications.iter().skip(index).copied().collect())
+        (index <= self.changes.len()).then(|| self.changes.iter().skip(index).copied().collect())
     }
 }
 
@@ -54,8 +63,8 @@ impl Coordination {
         let history: History = serde_json::from_value(self.extra.get(FIELD)?.clone()).ok()?;
         // An older runtime may preserve unknown fields while changing the CAS revision.
         (history.revision == self.revision
-            && history.publications.len() <= LIMIT
-            && history.watermark.next >= history.publications.len() as u64)
+            && history.changes.len() <= LIMIT
+            && history.watermark.next >= history.changes.len() as u64)
             .then_some(history)
     }
 
@@ -69,13 +78,13 @@ impl Coordination {
         self.install_history(history);
     }
 
-    pub(super) fn record_publication(&mut self, publication: Publication) {
+    pub(super) fn record_inventory_change(&mut self, change: InventoryChange) {
         let mut history = self.current_history();
         if let Some(next) = history.watermark.next.checked_add(1) {
             history.watermark.next = next;
-            history.publications.push_back(publication);
-            if history.publications.len() > LIMIT {
-                history.publications.pop_front();
+            history.changes.push_back(change);
+            if history.changes.len() > LIMIT {
+                history.changes.pop_front();
             }
             self.install_history(history);
         } else {
@@ -84,6 +93,8 @@ impl Coordination {
     }
 
     pub(super) fn encode_next_revision(&mut self) -> Result<Vec<u8>, BackupError> {
+        // Readers that know only the publication field must take a fresh scan.
+        self.extra.remove(LEGACY_FIELD);
         let mut history = self.current_history();
         self.revision = Uuid::new_v4();
         history.revision = self.revision;
@@ -100,13 +111,11 @@ impl Coordination {
             // A burst of concurrent registrations can need space used by history.
             // Dropping a prefix is detectable using the sequence watermark.
             history = self.history().ok_or(BackupError::Corrupt)?;
-            if history.publications.is_empty() {
+            if history.changes.is_empty() {
                 return Err(BackupError::Limit);
             }
             let trim = (body.len() - COORDINATION_LIMIT).div_ceil(64);
-            history
-                .publications
-                .drain(..trim.min(history.publications.len()));
+            history.changes.drain(..trim.min(history.changes.len()));
         }
     }
 
@@ -118,7 +127,7 @@ impl Coordination {
                 next: 0,
                 last_cleanup: None,
             },
-            publications: VecDeque::new(),
+            changes: VecDeque::new(),
         })
     }
 
@@ -132,12 +141,12 @@ impl Coordination {
 mod tests {
     use super::*;
 
-    fn publish(state: &mut Coordination) -> Publication {
-        let publication = Publication {
+    fn publish(state: &mut Coordination) -> InventoryChange {
+        let publication = InventoryChange::Published {
             id: Uuid::new_v4(),
             source: Some(Uuid::new_v4()),
         };
-        state.record_publication(publication);
+        state.record_inventory_change(publication);
         state.encode_next_revision().unwrap();
         publication
     }
@@ -154,7 +163,45 @@ mod tests {
         let published = publish(&mut state);
         let next = state.history().unwrap();
         assert_eq!(next.since(before), None);
-        assert!(next.publications.contains(&published));
+        assert!(next.changes.contains(&published));
+    }
+
+    #[test]
+    fn a_version_two_writer_withdraws_the_previous_history_field() {
+        let mut state = Coordination::default();
+        let revision = Uuid::new_v4();
+        let old = Watermark {
+            epoch: Uuid::new_v4(),
+            next: 0,
+            last_cleanup: None,
+        };
+        state.revision = revision;
+        state.extra.insert(
+            LEGACY_FIELD.into(),
+            serde_json::json!({
+                "revision": revision, "watermark": old, "publications": []
+            }),
+        );
+        assert!(state.history().is_none());
+
+        state.record_inventory_change(InventoryChange::HostedDeletion);
+        let written = state.encode_next_revision().unwrap();
+        let record: serde_json::Value = serde_json::from_slice(&written).unwrap();
+        assert!(record.get(LEGACY_FIELD).is_none());
+        assert!(state.history().unwrap().since(old).is_none());
+    }
+
+    #[test]
+    fn an_unknown_inventory_event_invalidates_the_watermark() {
+        let mut state = Coordination::default();
+        publish(&mut state);
+        let before = state.history().unwrap().watermark();
+        state.extra.get_mut(FIELD).unwrap()["changes"][0]["kind"] =
+            serde_json::json!("a_future_change");
+
+        assert!(state.history().is_none());
+        state.encode_next_revision().unwrap();
+        assert!(state.history().unwrap().since(before).is_none());
     }
 
     #[test]
@@ -166,7 +213,7 @@ mod tests {
             publish(&mut state);
         }
         let history = state.history().unwrap();
-        assert_eq!(history.publications.len(), LIMIT);
+        assert_eq!(history.changes.len(), LIMIT);
         assert_eq!(history.since(before), None);
         let rescanned = history.watermark();
 

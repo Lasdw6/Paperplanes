@@ -1908,8 +1908,8 @@ async fn cleanup_delete_sends_the_approved_etag_and_honors_precondition_failure(
         id: Uuid::new_v4(),
         gc: true,
         unresolved_write: false,
-        publication: None,
-        inventory_changed: false,
+        change: None,
+        needs_inventory_rescan: false,
     };
     let mut approved = CleanupObject {
         key: "test/chunks/object".into(),
@@ -1962,8 +1962,8 @@ async fn cleanup_slowdown_is_refused_and_an_unclassified_503_is_unconfirmed() {
         id: Uuid::new_v4(),
         gc: true,
         unresolved_write: false,
-        publication: None,
-        inventory_changed: false,
+        change: None,
+        needs_inventory_rescan: false,
     };
     let mut approved = CleanupObject {
         key: "test/chunks/object".into(),

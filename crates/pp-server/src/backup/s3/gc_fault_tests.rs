@@ -1,5 +1,5 @@
 use super::{
-    gc::{CleanupPolicy, CleanupStatus, CleanupStopReason, CleanupTiming},
+    gc::{CleanupPolicy, CleanupResult, CleanupStatus, CleanupStopReason, CleanupTiming},
     recovery_tests::fixture_s3,
     *,
 };
@@ -12,6 +12,7 @@ use axum::{
     response::Response,
 };
 use std::{num::NonZeroU16, ops::Bound, sync::Mutex, time::Instant};
+use tokio::sync::Notify;
 
 const DATE: &str = "Wed, 21 Oct 2015 07:28:00 GMT";
 const RECENT_HTTP_DATE: &str = "Thu, 29 Oct 2015 07:28:00 GMT";
@@ -46,6 +47,12 @@ enum Fault {
     RefuseWithHealth,
 }
 
+#[derive(Default)]
+struct ScanPause {
+    reached: Notify,
+    resume: Notify,
+}
+
 struct MemoryBucket {
     target: Write,
     fault: Fault,
@@ -59,6 +66,11 @@ struct MemoryBucket {
     list_pages: usize,
     storage_date: &'static str,
     recent_manifests: std::collections::HashSet<String>,
+    list_dates: BTreeMap<String, &'static str>,
+    pause_chunks: Option<Arc<ScanPause>>,
+    drop_on_get: Option<String>,
+    refused_coordination_reads: usize,
+    refuse_reads: Option<(StatusCode, Instant, usize)>,
 }
 
 impl MemoryBucket {
@@ -148,6 +160,13 @@ async fn respond(State(state): State<Arc<Mutex<MemoryBucket>>>, request: Request
             .and_then(|value| value.parse::<usize>().ok())
             .unwrap_or(1000)
             .min(1000);
+        if prefix == "test/chunks/" && token.is_none() {
+            let pause = state.lock().unwrap().pause_chunks.take();
+            if let Some(pause) = pause {
+                pause.reached.notify_one();
+                pause.resume.notified().await;
+            }
+        }
         let mut bucket = state.lock().unwrap();
         if max > 1 {
             bucket.list_pages += 1;
@@ -176,7 +195,9 @@ async fn respond(State(state): State<Arc<Mutex<MemoryBucket>>>, request: Request
         let mut last = None;
         for (key, (etag, data)) in page.by_ref().take(max) {
             use std::fmt::Write as _;
-            let modified = if key.starts_with("test/chunks/ffffffff")
+            let modified = if let Some(date) = bucket.list_dates.get(key) {
+                date
+            } else if key.starts_with("test/chunks/ffffffff")
                 || bucket.recent_manifests.contains(key)
             {
                 RECENT_DATE
@@ -209,6 +230,24 @@ async fn respond(State(state): State<Arc<Mutex<MemoryBucket>>>, request: Request
     }
     let mut bucket = state.lock().unwrap();
     let key = path.strip_prefix("/local-bucket/").unwrap();
+    if request.method == Method::GET {
+        if bucket.drop_on_get.as_deref() == Some(key) {
+            bucket.drop_on_get = None;
+            bucket.objects.remove(key);
+        }
+        if key == "test/coordination.json"
+            && let Some((status, until, minimum)) = bucket.refuse_reads
+            && (Instant::now() < until || bucket.refused_coordination_reads < minimum)
+        {
+            bucket.refused_coordination_reads += 1;
+            let code = if status == StatusCode::FORBIDDEN {
+                "AccessDenied"
+            } else {
+                "SlowDown"
+            };
+            return error(status, code);
+        }
+    }
     let existing = bucket.objects.get(key);
     if matches!(request.method, Method::GET | Method::HEAD) {
         let modified = if bucket.recent_manifests.contains(key) {
@@ -317,6 +356,11 @@ async fn bucket(
         list_pages: 0,
         storage_date: DATE,
         recent_manifests: std::collections::HashSet::new(),
+        list_dates: BTreeMap::new(),
+        pause_chunks: None,
+        drop_on_get: None,
+        refused_coordination_reads: 0,
+        refuse_reads: None,
     }));
     {
         let mut bucket = state.lock().unwrap();
@@ -606,7 +650,13 @@ async fn retiring_an_uncertain_transfer_requires_a_fresh_inventory() {
                     .unwrap();
                 let recorded = history.since(before).unwrap();
                 assert_eq!(recorded.len(), 1);
-                assert_eq!(recorded[0].id, snapshot.id);
+                assert_eq!(
+                    recorded[0],
+                    InventoryChange::Published {
+                        id: snapshot.id,
+                        source: Some(snapshot.source.id)
+                    }
+                );
             }
             _ => unreachable!(),
         }
@@ -696,6 +746,286 @@ async fn an_upload_retries_registration_when_a_cleanup_batch_is_in_progress() {
 }
 
 #[tokio::test]
+async fn cleanup_and_transfer_release_retry_refused_reads() {
+    for status in [StatusCode::SERVICE_UNAVAILABLE, StatusCode::FORBIDDEN] {
+        for gc in [true, false] {
+            let (store, state, server) =
+                bucket(Write::ManifestPut, Fault::RefuseFor(Duration::ZERO)).await;
+            let guard = store.acquire(gc, None).await.unwrap();
+            // Refuse more than one standard SDK retry group before accepting
+            // the read. AccessDenied is not retried by the SDK itself.
+            state.lock().unwrap().refuse_reads =
+                Some((status, Instant::now() + Duration::from_secs(1), 4));
+            guard.release().await.unwrap();
+            let registrations = store.registrations().await.unwrap();
+            assert!(registrations.gc.is_none());
+            assert!(registrations.transfers.is_empty());
+            assert!(state.lock().unwrap().refused_coordination_reads >= 4);
+            server.abort();
+        }
+    }
+}
+
+#[tokio::test]
+async fn persistent_read_denial_leaves_the_registration_and_reports_failure_at_the_deadline() {
+    let (store, state, server) = bucket(Write::ManifestPut, Fault::RefuseFor(Duration::ZERO)).await;
+    let guard = store.transfer().await.unwrap();
+    let holder = guard.id;
+    state.lock().unwrap().refuse_reads = Some((StatusCode::FORBIDDEN, Instant::now(), usize::MAX));
+    let begin = tokio::time::Instant::now();
+    let deadline = begin + Duration::from_millis(250);
+    assert_eq!(
+        guard.release_revision_until(deadline).await,
+        Err(BackupError::Unavailable)
+    );
+    assert!(tokio::time::Instant::now() >= deadline);
+    {
+        let mut bucket = state.lock().unwrap();
+        assert!(bucket.refused_coordination_reads > 1);
+        bucket.refuse_reads = None;
+    }
+    assert_eq!(
+        store.registrations().await.unwrap().transfers[0].holder,
+        holder
+    );
+    server.abort();
+}
+
+fn fixture_snapshot(bucket: &MemoryBucket) -> Manifest {
+    let (_, body) = bucket
+        .objects
+        .iter()
+        .find_map(|(key, value)| key.starts_with("test/manifests/").then_some(value))
+        .unwrap();
+    serde_json::from_slice(body).unwrap()
+}
+
+async fn pause_after_reading_manifests(
+    store: &S3,
+    state: &Arc<Mutex<MemoryBucket>>,
+) -> (Arc<ScanPause>, tokio::task::JoinHandle<CleanupResult>) {
+    // Starting with a valid watermark distinguishes an incremental check
+    // from initializing the history format after the first scan.
+    store.transfer().await.unwrap().release().await.unwrap();
+    let preview = store.preview_gc(NOW, policy()).await.unwrap();
+    let pause = Arc::new(ScanPause::default());
+    state.lock().unwrap().pause_chunks = Some(pause.clone());
+    let store = store.clone();
+    let apply =
+        tokio::spawn(async move { store.apply_gc(NOW, preview, CleanupTiming::default()).await });
+    tokio::time::timeout(Duration::from_secs(5), pause.reached.notified())
+        .await
+        .unwrap();
+    (pause, apply)
+}
+
+#[tokio::test]
+async fn incremental_pin_keeps_the_approved_snapshot_and_its_chunks() {
+    let (store, state, server) = bucket(Write::ManifestPut, Fault::RefuseFor(Duration::ZERO)).await;
+    let snapshot = fixture_snapshot(&state.lock().unwrap());
+    let (pause, apply) = pause_after_reading_manifests(&store, &state).await;
+    let mut transfer = store.transfer().await.unwrap();
+    transfer
+        .pin_source(
+            &Placement {
+                sandbox_id: Uuid::new_v4(),
+                generation: INITIAL_GENERATION,
+            },
+            snapshot.source.id,
+            snapshot.id,
+        )
+        .await
+        .unwrap();
+    transfer.release().await.unwrap();
+    pause.resume.notify_one();
+    let result = apply.await.unwrap();
+    assert_eq!(result.status, CleanupStatus::Complete);
+    assert_eq!(result.deleted.snapshots, 0);
+    assert_eq!(result.deleted.chunks, 0);
+    let state = state.lock().unwrap();
+    assert_eq!(state.chunk_scans, 2);
+    assert!(
+        state
+            .objects
+            .contains_key(&store.manifest_key(snapshot.id, Some(snapshot.source.id)))
+    );
+    assert!(
+        state
+            .objects
+            .contains_key(&store.chunk_key(&snapshot.chunks[0].sha256))
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn unmarking_a_deleted_sandbox_rechecks_its_latest_snapshot() {
+    let (store, state, server) = bucket(Write::ManifestPut, Fault::RefuseFor(Duration::ZERO)).await;
+    let snapshot = fixture_snapshot(&state.lock().unwrap());
+    let (pause, apply) = pause_after_reading_manifests(&store, &state).await;
+    store
+        .unmark_deleted(&Placement {
+            sandbox_id: snapshot.source.id,
+            generation: INITIAL_GENERATION,
+        })
+        .await
+        .unwrap();
+    pause.resume.notify_one();
+    let result = apply.await.unwrap();
+    assert_eq!(result.status, CleanupStatus::Complete);
+    assert_eq!(result.deleted.snapshots, 0);
+    assert_eq!(result.deleted.chunks, 0);
+    assert_eq!(state.lock().unwrap().chunk_scans, 3);
+    server.abort();
+}
+
+fn expired_fixture(store: &S3, state: &mut MemoryBucket) -> Manifest {
+    let mut snapshot = fixture_snapshot(state);
+    snapshot.captured_at_ms = 200;
+    state.put(
+        store.manifest_key(snapshot.id, Some(snapshot.source.id)),
+        serde_json::to_vec(&snapshot).unwrap(),
+    );
+    let placement = Placement {
+        sandbox_id: snapshot.source.id,
+        generation: INITIAL_GENERATION,
+    };
+    state
+        .objects
+        .remove(&store.placement_key(DELETIONS, &placement));
+    let key = format!(
+        "{}/{}",
+        store.placement_key(EXPIRATIONS, &placement),
+        NOW - 8 * ORPHAN_GRACE_MS
+    );
+    state.put(key.clone(), Vec::new());
+    state.list_dates.insert(key, "2015-10-21T07:28:00.250Z");
+    snapshot
+}
+
+#[tokio::test]
+async fn a_publication_in_the_expiry_markers_second_rechecks_older_snapshot_protection() {
+    let (store, state, server) = bucket(Write::ManifestPut, Fault::RefuseFor(Duration::ZERO)).await;
+    let old = expired_fixture(&store, &mut state.lock().unwrap());
+    let (pause, apply) = pause_after_reading_manifests(&store, &state).await;
+    let mut new = old.clone();
+    new.id = Uuid::new_v4();
+    new.captured_at_ms = 1;
+    new.chunks.clear();
+    let mut transfer = store.transfer().await.unwrap();
+    transfer.commit(&new, INITIAL_GENERATION).await.unwrap();
+    state.lock().unwrap().list_dates.insert(
+        store.manifest_key(new.id, Some(new.source.id)),
+        "2015-10-21T07:28:00.800Z",
+    );
+    transfer.release().await.unwrap();
+    pause.resume.notify_one();
+    let result = apply.await.unwrap();
+    assert_eq!(result.status, CleanupStatus::Complete);
+    assert_eq!(result.deleted.snapshots, 0);
+    assert_eq!(result.deleted.chunks, 0);
+    assert_eq!(state.lock().unwrap().chunk_scans, 3);
+    server.abort();
+}
+
+#[tokio::test]
+async fn a_new_expiry_marker_rechecks_a_placement_already_eligible_for_expiry() {
+    let (store, state, server) = bucket(Write::ManifestPut, Fault::RefuseFor(Duration::ZERO)).await;
+    let old = expired_fixture(&store, &mut state.lock().unwrap());
+    let (pause, apply) = pause_after_reading_manifests(&store, &state).await;
+    store
+        .mark_retired(
+            &Placement {
+                sandbox_id: old.source.id,
+                generation: INITIAL_GENERATION,
+            },
+            Some(NOW as u64),
+        )
+        .await
+        .unwrap();
+    pause.resume.notify_one();
+    let result = apply.await.unwrap();
+    assert_eq!(result.status, CleanupStatus::Complete);
+    assert_eq!(result.deleted.snapshots, 0);
+    assert_eq!(result.deleted.chunks, 0);
+    assert_eq!(state.lock().unwrap().chunk_scans, 3);
+    server.abort();
+}
+
+#[tokio::test]
+async fn a_new_expiry_for_a_live_placement_does_not_restart_the_inventory_scan() {
+    let (store, state, server) = bucket(Write::ManifestPut, Fault::RefuseFor(Duration::ZERO)).await;
+    let (pause, apply) = pause_after_reading_manifests(&store, &state).await;
+    store
+        .mark_retired(
+            &Placement {
+                sandbox_id: Uuid::new_v4(),
+                generation: INITIAL_GENERATION,
+            },
+            Some(NOW as u64),
+        )
+        .await
+        .unwrap();
+    pause.resume.notify_one();
+    let result = apply.await.unwrap();
+    assert_eq!(result.status, CleanupStatus::Complete);
+    assert_eq!(result.deleted.chunks, 1);
+    assert_eq!(state.lock().unwrap().chunk_scans, 2);
+    server.abort();
+}
+
+#[tokio::test]
+async fn a_different_cleaners_batch_invalidates_a_previous_inventory() {
+    let (store, state, server) = bucket(Write::ManifestPut, Fault::RefuseFor(Duration::ZERO)).await;
+    let snapshot = fixture_snapshot(&state.lock().unwrap());
+    let (pause, apply) = pause_after_reading_manifests(&store, &state).await;
+    let mut other = store.acquire(true, None).await.unwrap();
+    other
+        .delete(&store.manifest_key(snapshot.id, Some(snapshot.source.id)))
+        .await
+        .unwrap();
+    other.release().await.unwrap();
+    pause.resume.notify_one();
+    let result = apply.await.unwrap();
+    assert_eq!(
+        result.status,
+        CleanupStatus::Complete,
+        "{:?}",
+        result.reason
+    );
+    assert_eq!(result.deleted.snapshots, 0);
+    assert_eq!(result.deleted.chunks, 1);
+    assert_eq!(state.lock().unwrap().chunk_scans, 3);
+    server.abort();
+}
+
+#[tokio::test]
+async fn cleanup_restarts_an_inventory_when_a_listed_manifest_disappears_before_get() {
+    for during_preview in [true, false] {
+        let (store, state, server) =
+            bucket(Write::ManifestPut, Fault::RefuseFor(Duration::ZERO)).await;
+        let snapshot = fixture_snapshot(&state.lock().unwrap());
+        let key = store.manifest_key(snapshot.id, Some(snapshot.source.id));
+        if during_preview {
+            state.lock().unwrap().drop_on_get = Some(key.clone());
+        }
+        let preview = store.preview_gc(NOW, policy()).await.unwrap();
+        if !during_preview {
+            state.lock().unwrap().drop_on_get = Some(key);
+        }
+        let result = store.apply_gc(NOW, preview, CleanupTiming::default()).await;
+        assert_eq!(
+            result.status,
+            CleanupStatus::Complete,
+            "{:?}",
+            result.reason
+        );
+        assert_eq!(result.deleted.snapshots, 0);
+        assert_eq!(result.deleted.chunks, 1);
+        server.abort();
+    }
+}
+
+#[tokio::test]
 async fn history_overflow_during_cleanup_costs_one_unlocked_rescan() {
     let (store, state, server) = bucket(Write::ManifestPut, Fault::RefuseFor(Duration::ZERO)).await;
     let transfer = store.transfer().await.unwrap();
@@ -716,7 +1046,7 @@ async fn history_overflow_during_cleanup_costs_one_unlocked_rescan() {
             // The log deliberately omits a prefix. The consumer must fetch no
             // individual entries from it, even if the remaining entries are valid.
             for _ in 0..513 {
-                state.record_publication(Publication {
+                state.record_inventory_change(InventoryChange::Published {
                     id: Uuid::new_v4(),
                     source: None,
                 });
@@ -931,6 +1261,131 @@ fn seed_fleet(
         );
     }
     published
+}
+
+#[derive(Clone, Copy, Debug)]
+enum MarkerTraffic {
+    RegularDeletes,
+    RandomDeletes,
+    Pins,
+}
+
+async fn mutate_inventory(
+    store: &S3,
+    traffic: MarkerTraffic,
+    kept: &Manifest,
+) -> Result<(), BackupError> {
+    let placement = Placement {
+        sandbox_id: Uuid::new_v4(),
+        generation: INITIAL_GENERATION,
+    };
+    match traffic {
+        MarkerTraffic::RegularDeletes | MarkerTraffic::RandomDeletes => {
+            store.mark_retired(&placement, None).await
+        }
+        MarkerTraffic::Pins => {
+            let mut transfer = store.transfer().await?;
+            let result = transfer
+                .pin_source(&placement, kept.source.id, kept.id)
+                .await;
+            let released = transfer.release().await;
+            result.and(released)
+        }
+    }
+}
+
+async fn cleanup_during_marker_traffic(traffic: MarkerTraffic) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let (store, state, server) = bucket(Write::ManifestPut, Fault::RefuseFor(Duration::ZERO)).await;
+    let kept = {
+        let mut bucket = state.lock().unwrap();
+        let kept = seed_fleet(&store, &mut bucket, 1, 1, 1500, 0, 0)
+            .pop()
+            .unwrap();
+        bucket.list_delay = Duration::from_millis(270);
+        kept
+    };
+    let mut transfer = store.transfer().await.unwrap();
+    transfer.commit(&kept, INITIAL_GENERATION).await.unwrap();
+    transfer.release().await.unwrap();
+
+    let preview = store.preview_gc(NOW, policy()).await.unwrap();
+    assert_eq!(preview.totals.chunks, 1500);
+    let working = Arc::new(AtomicBool::new(true));
+    let writer = tokio::spawn({
+        let store = store.clone();
+        let working = working.clone();
+        async move {
+            let mut completed = 0;
+            while working.load(Ordering::Acquire) {
+                let interval = match traffic {
+                    MarkerTraffic::RegularDeletes => 500,
+                    MarkerTraffic::RandomDeletes => 250 + (Uuid::new_v4().as_u128() % 1501) as u64,
+                    MarkerTraffic::Pins => 250,
+                };
+                tokio::time::sleep(Duration::from_millis(interval)).await;
+                while working.load(Ordering::Acquire) {
+                    match mutate_inventory(&store, traffic, &kept).await {
+                        Ok(()) => {
+                            completed += 1;
+                            break;
+                        }
+                        Err(BackupError::Busy) => {
+                            tokio::time::sleep(Duration::from_millis(30)).await
+                        }
+                        Err(error) => panic!("inventory change failed: {error:?}"),
+                    }
+                }
+            }
+            completed
+        }
+    });
+    let begin = Instant::now();
+    let result = store
+        .apply_gc(
+            NOW,
+            preview,
+            CleanupTiming {
+                lock_limit: Duration::from_secs(10),
+                run_limit: Duration::from_secs(20),
+            },
+        )
+        .await;
+    working.store(false, Ordering::Release);
+    let completed = writer.await.unwrap();
+    let state = state.lock().unwrap();
+    eprintln!(
+        "{traffic:?}: {} chunks and {completed} marker writes in {:?}; {} inventory scans",
+        result.deleted.chunks,
+        begin.elapsed(),
+        state.chunk_scans
+    );
+    assert_eq!(
+        result.status,
+        CleanupStatus::Complete,
+        "{:?}",
+        result.reason
+    );
+    assert_eq!(result.deleted.chunks, 1500);
+    assert_eq!(state.chunk_scans, 2);
+    assert_eq!(state.locked_inventory_pages, 0);
+    assert!(completed >= 2, "expected overlapping marker writes");
+    server.abort();
+}
+
+#[tokio::test]
+async fn cleanup_drains_1500_chunks_with_a_hosted_delete_every_half_second() {
+    cleanup_during_marker_traffic(MarkerTraffic::RegularDeletes).await;
+}
+
+#[tokio::test]
+async fn cleanup_drains_1500_chunks_with_random_hosted_deletion_intervals() {
+    cleanup_during_marker_traffic(MarkerTraffic::RandomDeletes).await;
+}
+
+#[tokio::test]
+async fn cleanup_drains_1500_chunks_with_frequent_restore_pins() {
+    cleanup_during_marker_traffic(MarkerTraffic::Pins).await;
 }
 
 async fn publish_during_cleanup(store: &S3, mut snapshot: Manifest) -> (bool, usize) {

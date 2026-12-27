@@ -872,9 +872,17 @@ impl S3 {
                 let store = self.clone();
                 let directory = cache.directory.path().to_owned();
                 tasks.spawn(async move {
-                    let (header, manifest) = store.listed_snapshot(&listed).await.inspect_err(|error| {
-                        tracing::error!(key = %object.key, ?error, "backup cleanup could not read manifest");
-                    })?;
+                    let (header, manifest) = match store.listed_snapshot(&listed).await {
+                        Ok(snapshot) => snapshot,
+                        // A cleaner may retire the listed object before GET.
+                        // Restart the unlocked scan so the new inventory and
+                        // coordination revision can be validated together.
+                        Err(BackupError::Missing) => return Err(BackupError::Busy),
+                        Err(error) => {
+                            tracing::error!(key = %object.key, ?error, "backup cleanup could not read manifest");
+                            return Err(error);
+                        }
+                    };
                     // Keep only one packed manifest per worker in memory. A
                     // changed coordination revision can reuse files whose
                     // exact object versions still appear in the next listing.
@@ -966,46 +974,76 @@ impl S3 {
         Ok(inventory)
     }
 
-    async fn protect_new_references(
+    async fn reconcile_inventory_changes(
         &self,
         session: &mut CleanupSession,
-        publications: Vec<Publication>,
+        changes: Vec<InventoryChange>,
     ) -> Result<bool, BackupError> {
-        if publications.is_empty() {
-            return Ok(true);
-        }
+        let mut live_manifests = HashSet::new();
         let mut live_chunks = HashSet::new();
-        for publication in publications {
-            let (manifest, object) = self
-                .read_manifest(publication.id, publication.source)
-                .await?;
-            let header = SnapshotHeader {
-                id: manifest.id,
-                source: publication.source,
-                generation: object.generation()?,
-                captured_at: manifest.captured_at_ms,
-                published_at: object
-                    .modified_ms
-                    .and_then(|ms| ms.try_into().ok())
-                    .ok_or(BackupError::Corrupt)?,
+        for change in changes {
+            let (id, source, published) = match change {
+                // A hosted deletion makes more objects eligible. Keep the
+                // existing delete set until another preview can approve them.
+                InventoryChange::HostedDeletion => continue,
+                InventoryChange::Expiration {
+                    sandbox,
+                    generation,
+                } => {
+                    // A newer marker can postpone clearance of an expiry the
+                    // plan already used. An otherwise new expiry only removes
+                    // protection, so the existing approvals remain conservative.
+                    if session.retired.reason(sandbox, generation) == Some(CleanupReason::Expired) {
+                        return Ok(false);
+                    }
+                    continue;
+                }
+                InventoryChange::Pin { id, source } => {
+                    if !live_manifests.insert(self.manifest_key(id, Some(source))) {
+                        continue;
+                    }
+                    (id, Some(source), false)
+                }
+                InventoryChange::Published { id, source } => (id, source, true),
             };
-            if session.retired.check_upload(manifest.source.id, &header) {
-                // A canceled retirement can restore protections on other
-                // manifests and pins. Recompute them in an unlocked scan.
-                return Ok(false);
+            let (manifest, object) = self.read_manifest(id, source).await?;
+            if published {
+                let header = SnapshotHeader {
+                    id,
+                    source,
+                    generation: object.generation()?,
+                    captured_at: manifest.captured_at_ms,
+                    // GET timestamps have second precision. Use the end of
+                    // that second when checking against a LIST timestamp.
+                    published_at: object
+                        .modified_ms
+                        .and_then(|ms| i64::try_from(ms).ok())
+                        .ok_or(BackupError::Corrupt)?
+                        .saturating_add(999),
+                };
+                if session.retired.check_upload(manifest.source.id, &header) {
+                    // Canceling a retirement can revive a placement's older
+                    // snapshots or source pins. A fresh scan is required.
+                    return Ok(false);
+                }
             }
             live_chunks.extend(manifest.chunks.into_iter().map(|chunk| chunk.sha256));
         }
-        // A new snapshot can displace retention winners, but cannot make a
-        // previously unprotected snapshot a winner under the same policy.
-        // Its references are the only new chunk protections.
+        if live_manifests.is_empty() && live_chunks.is_empty() {
+            return Ok(true);
+        }
+        // Within the same policy and retirement state a publication cannot
+        // turn a previously eligible manifest into a retention winner. Its
+        // chunk references, and a pin's manifest and references, can only
+        // subtract from the approved deletes.
         let prefix = format!("{}{CHUNKS}", self.prefix);
-        let keep = |object: &CleanupObject| {
-            object.kind != CleanupKind::Chunk
-                || !object
-                    .key
-                    .strip_prefix(&prefix)
-                    .is_some_and(|digest| live_chunks.contains(digest))
+        let keep = |object: &CleanupObject| match object.kind {
+            CleanupKind::Snapshot => !live_manifests.contains(&object.key),
+            CleanupKind::Chunk => !object
+                .key
+                .strip_prefix(&prefix)
+                .is_some_and(|digest| live_chunks.contains(digest)),
+            CleanupKind::SelfTest => true,
         };
         let count = session.selection.objects.len();
         session
@@ -1029,9 +1067,15 @@ impl S3 {
         let (coordination, _) = self.read_coordination(&key).await?;
         let previous = self.observe_cleanup_policy(&coordination).await?;
         let explained = self.read_chunk_journal().await?.0;
-        let selection = self
-            .inventory(now, policy, &mut ManifestCache::new()?)
-            .await?
+        let mut cache = ManifestCache::new()?;
+        let mut inventory = self.inventory(now, policy, &mut cache).await;
+        for _ in 0..2 {
+            if !matches!(inventory, Err(BackupError::Busy)) {
+                break;
+            }
+            inventory = self.inventory(now, policy, &mut cache).await;
+        }
+        let selection = inventory?
             .select(
                 now,
                 policy,
@@ -1215,13 +1259,13 @@ impl S3 {
                 if existing.revision == revision {
                     existing.watermark = watermark;
                     verified = true;
-                } else if let Some(publications) = existing
+                } else if let Some(changes) = existing
                     .watermark
                     .and_then(|old| history.as_ref()?.since(old))
                 {
                     match timeout_at(
                         total_deadline,
-                        self.protect_new_references(existing, publications),
+                        self.reconcile_inventory_changes(existing, changes),
                     )
                     .await
                     {
