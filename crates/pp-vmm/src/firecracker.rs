@@ -289,6 +289,7 @@ fn verify_startup_sandboxes_with_workers(
                 instances
             };
             let jobs = Mutex::new(vm_entries(&instances).unwrap_or_default().into_iter());
+            let off_policies = network::OffPolicyCache::default();
             let verify = || {
                 while Instant::now() < deadline {
                     let Some((id, jail)) = jobs
@@ -323,7 +324,12 @@ fn verify_startup_sandboxes_with_workers(
                             Instant::now() < deadline
                                 && socket::startup_peer_namespace(pid, record.uid).is_ok_and(
                                     |namespace| {
-                                        network::startup_off_rules_match(&namespace, index, egress)
+                                        network::startup_off_rules_match(
+                                            &namespace,
+                                            index,
+                                            egress,
+                                            &off_policies,
+                                        )
                                     },
                                 )
                         })
@@ -3385,10 +3391,14 @@ fn recover_networks(
     rebooted: bool,
     logical_cpus: u64,
 ) -> io::Result<()> {
-    if rebooted {
-        // Startup has already proved that there are no populated cgroups.
+    if rebooted || survivors.is_empty() {
+        // Startup has proved that no VM can use the old firewall. Remove
+        // stale links before replacing it, including a partial table left
+        // behind by an interrupted startup.
         host_network.remove_orphans()?;
-        return host_network.install();
+        host_network.install()?;
+        host_network.verify_survivor_networks(&[], &[], false)?;
+        return Ok(());
     }
     // Fence the whole cohort before reading shared state or attempting
     // repairs. A per-sandbox error must not leave a later link open.
@@ -3424,12 +3434,9 @@ fn recover_networks(
     }
     let orphans = match (|| {
         if !host_network.has_firewall()? {
-            if !survivors.is_empty() {
-                return Err(io::Error::other(
-                    "missing shared firewall for surviving VMs",
-                ));
-            }
-            host_network.install()?;
+            return Err(io::Error::other(
+                "missing shared firewall for surviving VMs",
+            ));
         }
         let mut departed_networks = Vec::new();
         for id in departed {
@@ -3473,6 +3480,7 @@ fn recover_networks(
             return Err(failure.unwrap_or(error));
         }
     };
+    let off_policies = network::OffPolicyCache::default();
     for (_, record, peer) in survivors {
         let mut egress = recovery_egress(record);
         if egress.mode == pp_profile::EgressMode::Internet {
@@ -3481,7 +3489,9 @@ fn recover_networks(
         if record.owner != Some(MachineOwner::Internal)
             && record.warm_profile.is_some()
             && record.clone_initialized.is_none()
-            && !record.network.closed_policy_matches(host_network, egress)
+            && !record
+                .network
+                .closed_policy_matches(host_network, egress, &off_policies)
         {
             // Older Off clones had no completion marker. Their finalized
             // live rules are evidence of initialization; missing rules aren't.
@@ -3489,13 +3499,13 @@ fn recover_networks(
         }
         let idle_clone =
             record.owner == Some(MachineOwner::Internal) && record.warm_profile.is_some();
-        if let Err(error) =
-            record
-                .network
-                .recover_closed_policy(host_network, egress, idle_clone, || {
-                    fence_surviving_link(host_network, record, peer)
-                })
-        {
+        if let Err(error) = record.network.recover_closed_policy(
+            host_network,
+            egress,
+            idle_clone,
+            &off_policies,
+            || fence_surviving_link(host_network, record, peer),
+        ) {
             tracing::warn!(sandbox = %record.id, %error, "could not recover closed sandbox firewall");
             failure.get_or_insert(error);
         }

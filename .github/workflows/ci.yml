@@ -162,6 +162,7 @@ jobs:
             mount -t tmpfs tmpfs /run
             mount -t sysfs sysfs /sys
             export PP_NETWORK_POOL_TEST=1
+            "$1" --ignored --exact firecracker::reattach_integration::startup_recovers_empty_and_partial_host_firewalls
             "$1" --ignored --exact firecracker::network::pool::tests::isolates_egress_between_claims_and_cleans_up_networks
             exec "$1" --ignored --exact firecracker::reattach_integration::survivor_and_new_vm_do_not_reuse_network_slots
           ' sh "$test_bin"
