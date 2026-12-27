@@ -678,6 +678,12 @@ impl Runtime {
         if disk == HostedDisk::Released {
             return Ok(false);
         }
+        // The runtime only supplies Dead to a capture request after the
+        // node confirmed the sandbox stopped. A scheduled export can still
+        // be pending when that happens, then complete with a Running source.
+        let stopped_capture = |snapshot: &pp_api::StateSnapshot| {
+            snapshot.source.id == id && snapshot.source.state == SandboxState::Dead
+        };
         let policy = self.backup_policy();
         let owed = (policy.hosted && policy.on_stop) || disk != HostedDisk::Retained;
         let captured = if let HostedDisk::Capture(Some(capture)) = disk {
@@ -693,7 +699,11 @@ impl Runtime {
                 },
                 Some(deadline),
             ) {
-                Ok(Reply::Snapshot(snapshot)) if snapshot.status == BackupStatus::Complete => true,
+                Ok(Reply::Snapshot(snapshot))
+                    if snapshot.status == BackupStatus::Complete && stopped_capture(&snapshot) =>
+                {
+                    true
+                }
                 Ok(Reply::Snapshot(snapshot)) if snapshot.status == BackupStatus::Pending => {
                     return Ok(false);
                 }
@@ -714,8 +724,10 @@ impl Runtime {
                     deadline,
                 )?
             {
-                self.store()?
-                    .set_hosted_disk(target, HostedDisk::Capture(Some(snapshot.id)))?;
+                if stopped_capture(&snapshot) {
+                    self.store()?
+                        .set_hosted_disk(target, HostedDisk::Capture(Some(snapshot.id)))?;
+                }
                 if snapshot.status == BackupStatus::Pending {
                     return Ok(false);
                 }
@@ -749,8 +761,10 @@ impl Runtime {
             }
             NodeReply::LeaseUpdated(false) => Ok(false),
             NodeReply::Backup(Reply::Snapshot(snapshot)) => {
-                self.store()?
-                    .set_hosted_disk(target, HostedDisk::Capture(Some(snapshot.id)))?;
+                if stopped_capture(&snapshot) {
+                    self.store()?
+                        .set_hosted_disk(target, HostedDisk::Capture(Some(snapshot.id)))?;
+                }
                 Ok(false)
             }
             _ => Err(VmmError::Driver("unexpected hosted disk release response".into()).into()),

@@ -1357,6 +1357,17 @@ async fn startup_does_not_release_a_recorded_capture_or_a_protected_or_local_san
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn a_failed_scheduled_capture_retries_and_only_completion_releases_the_disk() {
+    exercise_hosted_stop_capture(false).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn an_export_captured_while_running_cannot_release_the_stopped_disk() {
+    exercise_hosted_stop_capture(true).await;
+}
+
+#[cfg(target_os = "linux")]
+async fn exercise_hosted_stop_capture(during_export: bool) {
     use axum::{Json, routing::post};
     use std::os::unix::fs::MetadataExt;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1380,10 +1391,15 @@ async fn a_failed_scheduled_capture_retries_and_only_completion_releases_the_dis
                 let result = match input["operation"].as_str().unwrap() {
                     "describe" => json!({"result":"capabilities","value":{"pause":false,"snapshots":false,"vmm_version":"fixture","cpu_model":"fixture"}}),
                     "inventory" => json!({"result":"inventory","value":{"machines":[],"untracked_jails":[],
-                        "backup":[{"schedule_seconds":null,"on_pause":false,"on_stop":false,"hosted":true}, pp_api::BackupHealth::default()]}}),
+                        "backup":[{"schedule_seconds":null,"on_pause":false,"on_stop":during_export,"hosted":true}, pp_api::BackupHealth::default()]}}),
                     "hosted_create" => json!({"result":"hosted_ready","value":{"ready_at_ms":budget().deadline_ms - 30_000}}),
                     "backup" if input["request"]["operation"] == "capture" => {
                         attempts.fetch_add(1, Ordering::SeqCst);
+                        assert_eq!(input["request"]["sandbox"]["state"], "dead");
+                        if during_export && step == 0 {
+                            return Json(json!({"node_protocol_version":pp_api::NODE_PROTOCOL_VERSION,
+                                "message":{"result":"backup","value":{"kind":"error","value":"busy"}}}));
+                        }
                         let saved = json!({"id":uuid::Uuid::new_v4(),"status":"pending",
                             "source":input["request"]["sandbox"],"captured_at_ms":1});
                         *snapshot.lock().unwrap() = Some(saved.clone());
@@ -1392,8 +1408,26 @@ async fn a_failed_scheduled_capture_retries_and_only_completion_releases_the_dis
                     "backup" if input["request"]["operation"] == "get" => {
                         let mut saved = snapshot.lock().unwrap().clone().unwrap();
                         assert_eq!(input["request"]["id"], saved["id"]);
-                        saved["status"] = json!(match step { 0 | 1 => "pending", 2 => "failed", _ => "complete" });
+                        saved["status"] = json!(match (during_export, step) {
+                            (false, 0 | 1) => "pending",
+                            (false, 2) => "failed",
+                            (true, 0 | 1) => "pending",
+                            _ => "complete",
+                        });
                         json!({"result":"backup","value":{"kind":"snapshot","value":saved}})
+                    }
+                    "release_hosted_disk" if during_export => {
+                        if input["probe_only"] == true && step < 2 {
+                            let mut saved = snapshot.lock().unwrap().clone().unwrap();
+                            assert_eq!(saved["source"]["state"], "running");
+                            saved["status"] = json!("pending");
+                            json!({"result":"backup","value":{"kind":"snapshot","value":saved}})
+                        } else if input["probe_only"] == true {
+                            json!({"result":"lease_updated","value":false})
+                        } else {
+                            assert_eq!(input["captured"], true);
+                            json!({"result":"lease_updated","value":true})
+                        }
                     }
                     "release_hosted_disk" => {
                         if step == 0 {
@@ -1402,7 +1436,7 @@ async fn a_failed_scheduled_capture_retries_and_only_completion_releases_the_dis
                                 "message":{"result":"backup","value":{"kind":"snapshot","value":saved}}}));
                         }
                         assert!(step >= 3 && input["captured"] == true);
-                        if step == 3 {
+                        if !during_export && step == 3 {
                             // The node removed the disk, but the API's deadline expired before its reply.
                             tokio::time::sleep(Duration::from_secs(3)).await;
                         }
@@ -1444,8 +1478,13 @@ async fn a_failed_scheduled_capture_retries_and_only_completion_releases_the_dis
     let ready = ready(posted(&app, CREATE_PATH, MANAGEMENT, unique_create(0, 60)).await);
     drop(app);
     let mut store = open_store(&db).await;
+    let running = store.sandbox(ready.target.sandbox_id).unwrap().unwrap().0;
     store.finish_hosted_expiry(ready.target.sandbox_id).unwrap();
-    let source = store.sandbox(ready.target.sandbox_id).unwrap().unwrap().0;
+    let source = if during_export {
+        running
+    } else {
+        store.sandbox(ready.target.sandbox_id).unwrap().unwrap().0
+    };
     *snapshot.lock().unwrap() = Some(json!({
         "id":uuid::Uuid::new_v4(),"status":"failed","source":source,"captured_at_ms":1,
     }));
@@ -1466,11 +1505,12 @@ async fn a_failed_scheduled_capture_retries_and_only_completion_releases_the_dis
         u64::from(hosted_disk_mib())
     );
     drop(store);
-    for step in 0..=4 {
+    let final_step = if during_export { 3 } else { 4 };
+    for step in 0..=final_step {
         stage.store(step, Ordering::SeqCst);
         let started = std::time::Instant::now();
         let app = open(open_store(&db).await, true).await.unwrap();
-        if step == 3 {
+        if !during_export && step == 3 {
             assert!(
                 started.elapsed() < Duration::from_secs(2),
                 "{:?}",
@@ -1479,12 +1519,22 @@ async fn a_failed_scheduled_capture_retries_and_only_completion_releases_the_dis
         }
         let inventory = disk_inventory(&app, true).await;
         assert_eq!(inventory["items"][0]["state"], "expired");
-        assert_eq!(inventory["items"][0]["disk_released"] == true, step == 4);
         assert_eq!(
-            attempts.load(Ordering::SeqCst),
-            if step < 2 { 0 } else { 1 }
+            inventory["items"][0]["disk_released"] == true,
+            step == final_step
         );
-        if step == 4 {
+        if during_export {
+            assert_eq!(
+                attempts.load(Ordering::SeqCst),
+                if step < 2 { 1 } else { 2 }
+            );
+        } else {
+            assert_eq!(
+                attempts.load(Ordering::SeqCst),
+                if step < 2 { 0 } else { 1 }
+            );
+        }
+        if step == final_step {
             let deleted: DeleteOutcome = posted(
                 &app,
                 DELETE_PATH,
@@ -1498,7 +1548,10 @@ async fn a_failed_scheduled_capture_retries_and_only_completion_releases_the_dis
             )
             .await;
             assert!(matches!(deleted, DeleteOutcome::Absent { .. }));
-            assert_eq!(attempts.load(Ordering::SeqCst), 1);
+            assert_eq!(
+                attempts.load(Ordering::SeqCst),
+                if during_export { 2 } else { 1 }
+            );
         }
     }
     server.abort();
