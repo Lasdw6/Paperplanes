@@ -1,9 +1,11 @@
+mod firewall;
 mod internet;
 mod link_ioctl;
 mod pool;
 
 pub(super) use pool::NetworkPool;
 
+use firewall::Ruleset;
 use internet::{InternetBudget, InternetCapacity, tracking_policy};
 use link_ioctl::{fence_links_without_dump, link_is_up, lower_link, startup_interface_names};
 use pp_profile::{Egress, EgressMode};
@@ -65,50 +67,34 @@ pub(super) fn fence_unverified_startup_links(
     if devices.is_empty() {
         return Ok(());
     }
-    let rules = output(startup_command("nft").args([
-        "--stateless",
-        "--numeric-priority",
-        "list",
-        "ruleset",
-    ]));
-    if let Err(error) = &rules {
-        eprintln!("cannot read startup firewall state; fencing managed links: {error}");
-    }
-    let tables: BTreeMap<_, _> = rules
-        .as_deref()
-        .ok()
-        .and_then(|rules| std::str::from_utf8(rules).ok())
-        .into_iter()
-        .flat_map(|rules| rules.split_inclusive("\n}\n"))
-        .filter_map(|table| {
-            let table = table.trim_start();
-            let header = table.lines().next()?;
-            Some((
-                header.strip_prefix("table inet ")?.strip_suffix(" {")?,
-                table,
-            ))
-        })
-        .collect();
+    let cap = InternetBudget::new(max_sandboxes).usable_connections().ok();
     let mut unverified: BTreeSet<_> = devices.keys().cloned().collect();
-    if let Some(shared) = tables
-        .get(HOST_TABLE)
-        .and_then(|table| verified_shared_members(table))
+    let policies =
+        Ruleset::read(&mut startup_command("nft"), &["list", "ruleset"]).and_then(|actual| {
+            let mut rules = shared_firewall_rules(&format!("{SLOT_NETWORK}/{SLOT_PREFIX}"));
+            if let Some(cap) = cap {
+                for device in devices.keys() {
+                    let address = namespace_ip(device_slot(device).expect("managed device slot"));
+                    rules.push_str(&internet_guard_rules(device, address, cap));
+                }
+            }
+            let expected = Ruleset::render(&rules)?;
+            Ok((actual, expected))
+        });
+    if let Err(error) = &policies {
+        eprintln!("cannot verify startup firewall state; fencing managed links: {error}");
+    }
+    if let Ok((mut actual, mut expected)) = policies
+        && let Some(shared) = verified_shared_members(&mut actual, &mut expected)
     {
-        let cap = InternetBudget::new(max_sandboxes).usable_connections().ok();
         let candidates = devices
             .into_iter()
             .filter_map(|(device, index)| {
                 if !shared.covers(&device) {
                     return None;
                 }
-                let address = namespace_ip(device_slot(&device).expect("managed device slot"));
-                let guarded = cap.is_some_and(|cap| {
-                    tables
-                        .get(internet_guard_table(&device).as_str())
-                        .is_some_and(|actual| {
-                            matching_rules(actual, &internet_guard_rules(&device, address, cap))
-                        })
-                });
+                let guarded =
+                    actual.table_matches(&expected, "inet", &internet_guard_table(&device));
                 Some((device, (index, guarded)))
             })
             .collect();
@@ -208,69 +194,59 @@ fn verify_startup_link_names(
     Ok(())
 }
 
-struct SharedPolicy<'a> {
-    devices: BTreeSet<&'a str>,
-    links: BTreeSet<&'a str>,
+struct SharedPolicy {
+    devices: BTreeSet<String>,
+    links: BTreeSet<String>,
 }
 
-impl SharedPolicy<'_> {
+impl SharedPolicy {
     fn covers(&self, device: &str) -> bool {
         self.devices.contains(device) && self.links.contains(device)
     }
 }
 
-fn verified_shared_members(table: &str) -> Option<SharedPolicy<'_>> {
-    fn members<'a>(table: &'a str, name: &str) -> Option<&'a str> {
-        let (_, body) = table.split_once(&format!("set {name} {{"))?;
-        let (body, _) = body.split_once("\n\t}")?;
-        Some(
-            body.split_once("elements = {")
-                .and_then(|(_, elements)| elements.split_once('}'))
-                .map_or("", |(elements, _)| elements),
-        )
-    }
-    let devices = members(table, "sandbox_devices")?;
-    let links = members(table, "sandbox_links")?;
-    let mut tokens = table.split_whitespace();
-    let mut policy = Vec::new();
-    while let Some(token) = tokens.next() {
-        if token == "elements" && tokens.next() == Some("=") && tokens.next() == Some("{") {
-            for item in tokens.by_ref() {
-                if item == "}" {
-                    break;
+fn verified_shared_members(actual: &mut Ruleset, expected: &mut Ruleset) -> Option<SharedPolicy> {
+    let expected = expected.remove_table("inet", HOST_TABLE)?;
+    let mut actual = actual.remove_table("inet", HOST_TABLE)?;
+    let mut devices = BTreeSet::new();
+    let mut links = BTreeSet::new();
+    for object in &mut actual {
+        if object.kind != "set" {
+            continue;
+        }
+        let name = object.fields.get("name")?.as_str()?;
+        match name {
+            "sandbox_devices" => {
+                if let Some(elements) = object.fields.remove("elem") {
+                    for element in elements.as_array()? {
+                        let name = element.as_str()?;
+                        if !runtime_device(name) || !devices.insert(name.to_owned()) {
+                            return None;
+                        }
+                    }
                 }
             }
-        } else {
-            policy.push(token);
+            "sandbox_links" => {
+                if let Some(elements) = object.fields.remove("elem") {
+                    for element in elements.as_array()? {
+                        let [name, address] = element["concat"].as_array()?.as_slice() else {
+                            return None;
+                        };
+                        let name = name.as_str()?;
+                        if element.as_object()?.len() != 1
+                            || address.as_str()?.parse::<Ipv4Addr>().ok()?
+                                != namespace_ip(device_slot(name).ok()?)
+                            || !links.insert(name.to_owned())
+                        {
+                            return None;
+                        }
+                    }
+                }
+            }
+            _ => (),
         }
     }
-    if !policy
-        .into_iter()
-        .eq(shared_firewall_rules(&format!("{SLOT_NETWORK}/{SLOT_PREFIX}")).split_whitespace())
-    {
-        return None;
-    }
-    let devices = devices
-        .split(',')
-        .map(str::trim)
-        .filter(|name| !name.is_empty())
-        .map(|name| {
-            let name = name.strip_prefix('"')?.strip_suffix('"')?;
-            runtime_device(name).then_some(name)
-        })
-        .collect::<Option<_>>()?;
-    let links = links
-        .split(',')
-        .map(str::trim)
-        .filter(|link| !link.is_empty())
-        .map(|link| {
-            let (name, address) = link.split_once(" . ")?;
-            let name = name.strip_prefix('"')?.strip_suffix('"')?;
-            (address.parse::<Ipv4Addr>().ok()? == namespace_ip(device_slot(name).ok()?))
-                .then_some(name)
-        })
-        .collect::<Option<_>>()?;
-    Some(SharedPolicy { devices, links })
+    (actual == expected).then_some(SharedPolicy { devices, links })
 }
 
 /// Owns the host network and cgroups even when nodes use different state paths.
@@ -383,10 +359,10 @@ impl HostNetwork {
     }
 
     pub(super) fn has_firewall(&self) -> io::Result<bool> {
-        let tables = output(self.command("nft").args(["list", "tables"]))?;
-        let tables = std::str::from_utf8(&tables).map_err(io::Error::other)?;
-        let expected = format!("table inet {HOST_TABLE}");
-        Ok(tables.lines().any(|line| line == expected))
+        let tables = Ruleset::read(&mut self.command("nft"), &["list", "tables"])?;
+        Ok(tables
+            .table_names()
+            .any(|table| table == ("inet", HOST_TABLE)))
     }
 
     fn add_namespace(&self, name: &str) -> io::Result<()> {
@@ -424,16 +400,14 @@ impl HostNetwork {
         departed: &[Network],
         reclaim: bool,
     ) -> io::Result<OrphanNetworks> {
-        let table = output(self.command("nft").args([
-            "--stateless",
-            "--numeric-priority",
-            "list",
-            "table",
-            "inet",
-            HOST_TABLE,
-        ]))?;
-        let table = std::str::from_utf8(&table).map_err(io::Error::other)?;
-        let shared = verified_shared_members(table)
+        let mut actual = Ruleset::read(
+            &mut self.command("nft"),
+            &["list", "table", "inet", HOST_TABLE],
+        )?;
+        let mut expected = Ruleset::render(&shared_firewall_rules(&format!(
+            "{SLOT_NETWORK}/{SLOT_PREFIX}"
+        )))?;
+        let shared = verified_shared_members(&mut actual, &mut expected)
             .ok_or_else(|| io::Error::other("invalid live-upgrade shared host firewall"))?;
         let expected: BTreeSet<_> = networks
             .iter()
@@ -447,9 +421,8 @@ impl HostNetwork {
         let mut orphan_devices: BTreeSet<_> = shared
             .devices
             .union(&shared.links)
-            .copied()
-            .filter(|device| !expected.contains(device))
-            .map(str::to_owned)
+            .filter(|device| !expected.contains(device.as_str()))
+            .cloned()
             .collect();
         let devices = managed_names(Path::new("/sys/class/net"), runtime_device)?;
         let netns = Path::new("/run/netns");
@@ -562,14 +535,9 @@ impl HostNetwork {
                 self.remove_namespace(name)?;
             }
         }
-        let tables = output(self.command("nft").args(["list", "tables"]))?;
-        for line in std::str::from_utf8(&tables)
-            .map_err(io::Error::other)?
-            .lines()
-        {
-            let mut fields = line.split_whitespace();
-            if let (Some("table"), Some(family @ ("inet" | "ip")), Some(name), None) =
-                (fields.next(), fields.next(), fields.next(), fields.next())
+        let tables = Ruleset::read(&mut self.command("nft"), &["list", "tables"])?;
+        for (family, name) in tables.table_names() {
+            if matches!(family, "inet" | "ip")
                 && (runtime_name(name, "pp_")
                     || (family == "inet"
                         && (name == HOST_TABLE
@@ -621,18 +589,24 @@ impl HostNetwork {
             .env("LC_ALL", "C")
             .args(["-D", "-f", "ipv4", field, address])
             .output()?;
-        let stderr = String::from_utf8_lossy(&reply.stderr);
-        let no_entries = reply.status.code() == Some(1)
-            && stderr.lines().count() == 1
-            && stderr
-                .trim_end()
-                .ends_with(": 0 flow entries have been deleted.");
-        if !reply.status.success() && !no_entries {
-            return Err(io::Error::other(format!(
-                "could not clear conntrack for {address}: {stderr}"
-            )));
+        if reply.status.success() {
+            return Ok(());
         }
-        Ok(())
+        // conntrack returns 1 for both an empty deletion and an error.
+        // Verify that the same selector is empty instead of matching its prose.
+        if reply.status.code() == Some(1) {
+            let remaining = output(
+                self.command("conntrack")
+                    .args(["-L", "-f", "ipv4", field, address]),
+            )?;
+            if remaining.iter().all(u8::is_ascii_whitespace) {
+                return Ok(());
+            }
+        }
+        Err(io::Error::other(format!(
+            "could not clear conntrack for {address}: {}",
+            String::from_utf8_lossy(&reply.stderr).trim_end()
+        )))
     }
 }
 
@@ -907,14 +881,8 @@ impl Network {
         };
         let table = internet_guard_table(&self.host_dev);
         rules_match(
-            host.command("nft").args([
-                "--stateless",
-                "--numeric-priority",
-                "list",
-                "table",
-                "inet",
-                &table,
-            ]),
+            &mut host.command("nft"),
+            &["list", "table", "inet", &table],
             &self.internet_guard_policy(connections),
         ) && host.internet.reserve(&self.host_dev).is_ok()
     }
@@ -924,18 +892,9 @@ impl Network {
             return false;
         };
         rules_match(
-            host.command("ip").args([
-                "netns",
-                "exec",
-                &self.namespace,
-                "nft",
-                "--stateless",
-                "--numeric-priority",
-                "list",
-                "table",
-                "inet",
-                NAMESPACE_INTERNET_TABLE,
-            ]),
+            host.command("ip")
+                .args(["netns", "exec", &self.namespace, "nft"]),
+            &["list", "table", "inet", NAMESPACE_INTERNET_TABLE],
             &self.namespace_internet_policy(),
         ) && self.internet_egress_matches(host, connections)
     }
@@ -951,22 +910,12 @@ impl Network {
     }
 
     fn internet_egress_matches(&self, host: &HostNetwork, connections: u32) -> bool {
-        let rules = internet_egress_rules(connections)
-            .replace("{ new, established }", "{ established, new }");
-        let expected = format!("table inet paperplanes {{ chain egress {{ {rules} }} }}");
+        let rules = internet_egress_rules(connections);
+        let expected = format!("table inet paperplanes {{\nchain egress {{\n{rules}}}\n}}\n");
         rules_match(
-            host.command("ip").args([
-                "netns",
-                "exec",
-                &self.namespace,
-                "nft",
-                "--stateless",
-                "list",
-                "chain",
-                "inet",
-                "paperplanes",
-                "egress",
-            ]),
+            host.command("ip")
+                .args(["netns", "exec", &self.namespace, "nft"]),
+            &["list", "chain", "inet", "paperplanes", "egress"],
             &expected,
         )
     }
@@ -1508,11 +1457,10 @@ fn internet_connections(host: &HostNetwork, egress: &Egress) -> io::Result<u32> 
     Ok(0)
 }
 
-fn rules_match(command: &mut Command, expected: &str) -> bool {
-    output(command)
-        .ok()
-        .and_then(|rules| String::from_utf8(rules).ok())
-        .is_some_and(|rules| matching_rules(&rules, expected))
+fn rules_match(command: &mut Command, args: &[&str], expected: &str) -> bool {
+    Ruleset::read(command, args).is_ok_and(|actual| {
+        Ruleset::render_list(expected, args).is_ok_and(|expected| actual.matches(&expected))
+    })
 }
 
 fn closed_policy(egress: &Egress) -> io::Result<String> {
@@ -1544,7 +1492,7 @@ fn verify_off_rules(command: &mut Command, host_index: u64, expected: &str) -> b
     let result = output(command.args([
         "sh",
         "-ec",
-        "ip -j -d link show dev uplink; exec nft --stateless --numeric-priority list ruleset",
+        "ip -j -d link show dev uplink; exec nft --json --stateless --numeric-priority list ruleset",
     ]));
     result.is_ok_and(|result| {
         let Ok(result) = std::str::from_utf8(&result) else {
@@ -1556,15 +1504,14 @@ fn verify_off_rules(command: &mut Command, host_index: u64, expected: &str) -> b
         let Ok(links) = serde_json::from_str::<Vec<serde_json::Value>>(link) else {
             return false;
         };
-        links.first().is_some_and(|link| {
-            link["linkinfo"]["info_kind"] == "veth"
+        matches!(links.as_slice(), [link]
+            if link["ifname"] == UPLINK
+                && link["linkinfo"]["info_kind"] == "veth"
                 && link["link_index"].as_u64() == Some(host_index)
-        }) && matching_rules(rules, expected)
+        ) && Ruleset::parse(rules.as_bytes()).is_ok_and(|actual| {
+            Ruleset::render(expected).is_ok_and(|expected| actual.matches(&expected))
+        })
     })
-}
-
-fn matching_rules(rules: &str, expected: &str) -> bool {
-    rules.split_whitespace().eq(expected.split_whitespace())
 }
 
 fn internet_egress_rules(connections: u32) -> String {

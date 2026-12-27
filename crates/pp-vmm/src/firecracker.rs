@@ -3385,10 +3385,14 @@ fn recover_networks(
     rebooted: bool,
     logical_cpus: u64,
 ) -> io::Result<()> {
-    if rebooted {
-        // Startup has already proved that there are no populated cgroups.
+    if rebooted || survivors.is_empty() {
+        // Startup has proved that no VM can use the old firewall. Remove
+        // stale links before replacing it, including a partial table left
+        // behind by an interrupted startup.
         host_network.remove_orphans()?;
-        return host_network.install();
+        host_network.install()?;
+        host_network.verify_survivor_networks(&[], &[], false)?;
+        return Ok(());
     }
     // Fence the whole cohort before reading shared state or attempting
     // repairs. A per-sandbox error must not leave a later link open.
@@ -3424,12 +3428,9 @@ fn recover_networks(
     }
     let orphans = match (|| {
         if !host_network.has_firewall()? {
-            if !survivors.is_empty() {
-                return Err(io::Error::other(
-                    "missing shared firewall for surviving VMs",
-                ));
-            }
-            host_network.install()?;
+            return Err(io::Error::other(
+                "missing shared firewall for surviving VMs",
+            ));
         }
         let mut departed_networks = Vec::new();
         for id in departed {

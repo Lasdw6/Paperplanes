@@ -217,6 +217,39 @@ fn startup_fences_hosted_compute_after_the_watchdog_dies() {
 
 #[test]
 #[ignore = "requires root in a dedicated Linux mount and network namespace"]
+fn startup_recovers_empty_and_partial_host_firewalls() {
+    use std::process::Command;
+
+    assert_eq!(std::env::var("PP_NETWORK_POOL_TEST").as_deref(), Ok("1"));
+    let instances = tempfile::tempdir().unwrap();
+    let cgroups = tempfile::tempdir().unwrap();
+    let host = HostNetwork::lock(96).unwrap();
+    let nft = |args: &[&str]| {
+        assert!(Command::new("nft").args(args).status().unwrap().success());
+    };
+
+    assert!(!host.has_firewall().unwrap());
+    for stage in ["clean", "empty restart", "partial table"] {
+        if stage == "partial table" {
+            nft(&["delete", "table", "inet", "paperplanes_host"]);
+            nft(&["add", "table", "inet", "paperplanes_host"]);
+            assert!(host.verify_survivor_networks(&[], &[], true).is_err());
+        }
+        super::network::fence_unverified_startup_links(96, |_| {
+            panic!("empty startup must have no managed candidates")
+        })
+        .unwrap();
+        let (survivors, departed) =
+            startup_inventory(instances.path(), cgroups.path(), None, false).unwrap();
+        recover_networks(&host, instances.path(), &survivors, &departed, false, 2)
+            .unwrap_or_else(|error| panic!("{stage}: {error}"));
+        host.verify_survivor_networks(&[], &[], true)
+            .unwrap_or_else(|error| panic!("{stage}: {error}"));
+    }
+}
+
+#[test]
+#[ignore = "requires root in a dedicated Linux mount and network namespace"]
 fn survivor_and_new_vm_do_not_reuse_network_slots() {
     use std::{
         io::{Read, Write},
