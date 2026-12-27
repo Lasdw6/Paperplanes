@@ -28,7 +28,9 @@ use tokio::io::AsyncReadExt;
 use uuid::Uuid;
 
 pub(super) mod gc;
+mod publication_history;
 mod retention;
+use publication_history::Publication;
 mod self_test;
 
 const OP_TIMEOUT: Duration = Duration::from_secs(15);
@@ -59,6 +61,8 @@ pub(super) struct S3 {
 struct Coordination {
     // Every write changes the body, including transitions back to idle.
     revision: Uuid,
+    #[serde(skip)]
+    storage_now_ms: Option<u64>,
     gc: Option<Registration>,
     transfers: Vec<Registration>,
     #[serde(flatten)]
@@ -115,6 +119,16 @@ impl Registration {
         matches!(self, Self::Timed { extra, .. } if extra.get("unconfirmed_write") == Some(&serde_json::Value::Bool(true)))
     }
 
+    fn unconfirmed_cleanup(&self, now_ms: u64) -> bool {
+        self.unconfirmed_write()
+            || matches!(
+                self,
+                Self::Timed { extra, .. } if extra.get("cleanup_deadline_ms")
+                    .and_then(serde_json::Value::as_u64)
+                    .is_some_and(|deadline| now_ms > deadline.saturating_add(2_000))
+            )
+    }
+
     fn observed(self, now_ms: u64) -> BackupRegistration {
         BackupRegistration {
             holder: self.holder(),
@@ -158,6 +172,8 @@ pub(super) struct Guard<'a> {
     gc: bool,
     // An unacknowledged manifest PUT or GC DELETE may still take effect.
     unresolved_write: bool,
+    publication: Option<Publication>,
+    inventory_changed: bool,
 }
 
 #[derive(Clone)]
@@ -294,11 +310,14 @@ impl S3 {
 
     async fn get_object(&self, key: &str, limit: usize) -> Result<Object, BackupError> {
         tokio::time::timeout(OP_TIMEOUT, async {
+            let date = S3Date::default();
             let object = self
                 .client
                 .get_object()
                 .bucket(&self.bucket)
                 .key(key)
+                .customize()
+                .interceptor(date.clone())
                 .send()
                 .await
                 .map_err(|error| {
@@ -336,6 +355,9 @@ impl S3 {
                 etag,
                 generation,
                 modified_ms,
+                storage_now_ms: u64::try_from(date.0.load(Ordering::Relaxed))
+                    .ok()
+                    .filter(|&now| now != 0),
             })
         })
         .await
@@ -346,18 +368,20 @@ impl S3 {
         &self,
         key: &str,
     ) -> Result<(Coordination, Option<String>), BackupError> {
-        let (data, etag) = match self.get_object(key, COORDINATION_LIMIT).await {
+        let (data, etag, storage_now_ms) = match self.get_object(key, COORDINATION_LIMIT).await {
             Ok(Object {
                 data,
                 etag: Some(etag),
+                storage_now_ms,
                 ..
-            }) => (data, etag),
+            }) => (data, etag, storage_now_ms),
             Ok(_) => return Err(BackupError::Corrupt),
             Err(BackupError::Missing) => return Ok((Coordination::default(), None)),
             Err(error) => return Err(error),
         };
-        let state: Coordination =
+        let mut state: Coordination =
             serde_json::from_slice(&data).map_err(|_| BackupError::Corrupt)?;
+        state.storage_now_ms = storage_now_ms;
         if state.gc.is_some() && !state.transfers.is_empty() {
             return Err(BackupError::Corrupt);
         }
@@ -371,18 +395,7 @@ impl S3 {
         state
             .transfers
             .sort_unstable_by_key(|entry| (entry.started_at_ms(), entry.holder()));
-        Ok(Registrations {
-            unconfirmed_gc: state
-                .gc
-                .as_ref()
-                .is_some_and(Registration::unconfirmed_write),
-            gc: state.gc.map(|entry| entry.observed(now_ms)),
-            transfers: state
-                .transfers
-                .into_iter()
-                .map(|entry| entry.observed(now_ms))
-                .collect(),
-        })
+        Ok(state.observed(now_ms))
     }
 
     async fn update_coordination<E>(
@@ -406,11 +419,7 @@ impl S3 {
         for _ in 0..COORDINATION_ATTEMPTS {
             let (mut state, etag) = self.read_coordination(&key).await?;
             update(&mut state)?;
-            state.revision = Uuid::new_v4();
-            let body = serde_json::to_vec(&state).map_err(|_| BackupError::Corrupt)?;
-            if body.len() > COORDINATION_LIMIT {
-                return Err(BackupError::Limit.into());
-            }
+            let body = state.encode_next_revision()?;
             match self
                 .conditional_put(&key, body, "application/json", etag.as_deref(), None)
                 .await
@@ -489,6 +498,7 @@ impl S3 {
             } else {
                 state.transfers.swap_remove(index);
             }
+            state.invalidate_inventory();
             Ok(())
         })
         .await
@@ -517,8 +527,25 @@ impl S3 {
         expected: Option<Uuid>,
         retirement_proof: Option<&str>,
     ) -> Result<Guard<'_>, BackupError> {
+        self.acquire_with_deadline(gc, host_id, expected, retirement_proof, None)
+            .await
+    }
+
+    async fn acquire_with_deadline(
+        &self,
+        gc: bool,
+        host_id: Option<&str>,
+        expected: Option<Uuid>,
+        retirement_proof: Option<&str>,
+        lock_window: Option<Duration>,
+    ) -> Result<Guard<'_>, BackupError> {
         let id = Uuid::new_v4();
         let now = pp_vmm::unix_millis().map_err(|_| BackupError::Unavailable)?;
+        let storage_now = if lock_window.is_some() && expected == Some(Uuid::nil()) {
+            u64::try_from(self.cleanup_now().await?).map_err(|_| BackupError::Unavailable)?
+        } else {
+            now
+        };
         let entry = Registration::Timed {
             holder: id,
             started_at_ms: now,
@@ -544,7 +571,21 @@ impl S3 {
                     return Err(BackupError::Busy);
                 }
                 if gc {
-                    state.gc = Some(entry.clone());
+                    let mut entry = entry.clone();
+                    if let (Some(window), Registration::Timed { extra, .. }) =
+                        (lock_window, &mut entry)
+                    {
+                        let deadline = state
+                            .storage_now_ms
+                            .unwrap_or(storage_now)
+                            .saturating_add(u64::try_from(window.as_millis()).unwrap_or(u64::MAX));
+                        extra.insert(
+                            "cleanup_deadline_ms".to_owned(),
+                            serde_json::json!(deadline),
+                        );
+                    }
+                    state.gc = Some(entry);
+                    state.begin_cleanup_history(id);
                     state.clear_cleanup_waiting();
                     if let Some(proof) = retirement_proof {
                         state.remember_cleanup_proof(proof);
@@ -572,6 +613,8 @@ impl S3 {
             id,
             gc,
             unresolved_write: false,
+            publication: None,
+            inventory_changed: false,
         })
     }
 
@@ -758,6 +801,7 @@ impl S3 {
         };
         // Retirement evidence participates in the cleanup revision, just like pins.
         let mut guard = self.transfer_as(None).await?;
+        guard.inventory_changed = true;
         let result = if self.account.is_none() && expired_at_ms.is_none() {
             guard.refresh_standalone_marker(&key).await
         } else {
@@ -772,6 +816,7 @@ impl S3 {
 
     pub(super) async fn unmark_deleted(&self, placement: &Placement) -> Result<(), BackupError> {
         let mut guard = self.transfer_as(None).await?;
+        guard.inventory_changed = true;
         let key = self.placement_key(DELETIONS, placement);
         let result = guard.finish_mutation(self.delete(&key).await);
         let release = guard.release().await;
@@ -1040,6 +1085,7 @@ impl Guard<'_> {
         source: Uuid,
         snapshot: Uuid,
     ) -> Result<(), BackupError> {
+        self.inventory_changed = true;
         let key = format!(
             "{}/{source}/{snapshot}",
             self.store.placement_key(PINS, placement)
@@ -1081,6 +1127,14 @@ impl Guard<'_> {
                     &stored == manifest && object.generation() == Ok(generation)
                 }))
         {
+            let publication = Publication {
+                id: manifest.id,
+                source,
+            };
+            self.inventory_changed |= self
+                .publication
+                .is_some_and(|previous| previous != publication);
+            self.publication = Some(publication);
             return Ok(());
         }
         self.finish_mutation(put.and(Err(MutationError::Refused)))
@@ -1088,6 +1142,7 @@ impl Guard<'_> {
 
     #[cfg(test)]
     async fn delete(&mut self, key: &str) -> Result<(), BackupError> {
+        self.inventory_changed = true;
         let result = self.store.delete(key).await;
         self.finish_mutation(result)
     }
@@ -1141,25 +1196,30 @@ impl Guard<'_> {
     async fn try_release(&self) -> Result<Uuid, BackupError> {
         let key = format!("{}{COORDINATION}", self.store.prefix);
         let mut attempted = None;
-        for _ in 0..=COORDINATION_ATTEMPTS {
+        let mut delay = Duration::from_millis(25);
+        // The caller bounds this loop by the lock deadline.
+        loop {
             let (mut state, etag) = self.store.read_coordination(&key).await?;
             let index = state
                 .entries(self.gc)
                 .iter()
                 .position(|entry| entry.holder() == self.id);
             let Some(index) = index else {
-                // The last release may have committed even if its reply was lost.
-                // Reuse a scan only if we can prove the revision is ours.
+                // A release may have committed despite losing its reply.
                 return attempted.ok_or(BackupError::Corrupt);
             };
             if self.gc {
                 state.gc = None;
             } else {
                 state.transfers.swap_remove(index);
+                if self.inventory_changed {
+                    state.invalidate_inventory();
+                } else if let Some(publication) = self.publication {
+                    state.record_publication(publication);
+                }
             }
-            let revision = Uuid::new_v4();
-            state.revision = revision;
-            let body = serde_json::to_vec(&state).map_err(|_| BackupError::Corrupt)?;
+            let body = state.encode_next_revision()?;
+            let revision = state.revision;
             match self
                 .store
                 .conditional_put(&key, body, "application/json", etag.as_deref(), None)
@@ -1170,8 +1230,10 @@ impl Guard<'_> {
                 Err(MutationError::Unconfirmed) => attempted = Some(revision),
                 Err(error) => return Err(error.backup_error()),
             }
+            let jitter = Uuid::new_v4().as_u128() % (delay.as_millis() + 1);
+            tokio::time::sleep(delay + Duration::from_millis(jitter as u64)).await;
+            delay = (delay * 2).min(Duration::from_millis(500));
         }
-        Err(BackupError::Unavailable)
     }
 }
 
@@ -1180,6 +1242,7 @@ struct Object {
     etag: Option<String>,
     generation: Option<String>,
     modified_ms: Option<u64>,
+    storage_now_ms: Option<u64>,
 }
 
 impl Object {
@@ -1209,13 +1272,15 @@ struct Retired {
 }
 
 impl Retired {
-    fn check_upload(&mut self, sandbox: Uuid, snapshot: &SnapshotHeader) {
+    fn check_upload(&mut self, sandbox: Uuid, snapshot: &SnapshotHeader) -> bool {
+        let mut changed = false;
         if self
             .standalone_deleted
             .get(&sandbox)
             .is_some_and(|marker| snapshot.published_at >= *marker)
         {
             self.standalone_deleted.remove(&sandbox);
+            changed = true;
         }
         let placement = (sandbox, snapshot.generation);
         // LastModified is only precise to a second. A tie cannot prove that
@@ -1226,7 +1291,9 @@ impl Retired {
             .is_some_and(|marker| snapshot.published_at >= *marker)
         {
             self.expired.remove(&placement);
+            changed = true;
         }
+        changed
     }
 
     fn reason(&self, sandbox: Uuid, generation: NonZeroU64) -> Option<gc::CleanupReason> {
@@ -1305,7 +1372,22 @@ enum MutationError {
 
 impl MutationError {
     fn from_response(code: Option<&str>, status: Option<u16>) -> Self {
-        if code == Some("SlowDown") && status == Some(503) {
+        if matches!(status, Some(429))
+            || (matches!(status, Some(400 | 403 | 503))
+                && matches!(
+                    code,
+                    Some(
+                        "SlowDown"
+                            | "RequestLimitExceeded"
+                            | "Throttling"
+                            | "ThrottlingException"
+                            | "TooManyRequests"
+                            | "TooManyRequestsException"
+                            | "RequestThrottled"
+                            | "RequestThrottledException"
+                    )
+                ))
+        {
             return Self::SlowDown;
         }
         match status {
@@ -1374,6 +1456,31 @@ mod tests {
     };
 
     #[test]
+    fn throttle_responses_are_distinguished_from_ambiguous_server_failures() {
+        for (status, code) in [
+            (429, None),
+            (503, Some("SlowDown")),
+            (403, Some("RequestLimitExceeded")),
+            (400, Some("ThrottlingException")),
+        ] {
+            assert_eq!(
+                MutationError::from_response(code, Some(status)),
+                MutationError::SlowDown
+            );
+        }
+        for (status, code) in [
+            (503, None),
+            (503, Some("InternalError")),
+            (500, Some("SlowDown")),
+        ] {
+            assert_eq!(
+                MutationError::from_response(code, Some(status)),
+                MutationError::Unconfirmed
+            );
+        }
+    }
+
+    #[test]
     fn shared_coordination_preserves_future_fields_at_each_level() {
         let wire = json!({
             "revision": Uuid::new_v4(),
@@ -1424,6 +1531,8 @@ mod tests {
                 id: Uuid::new_v4(),
                 gc: false,
                 unresolved_write: false,
+                inventory_changed: false,
+                publication: None,
             };
             let placement = Placement {
                 sandbox_id: Uuid::new_v4(),
@@ -1444,6 +1553,8 @@ mod tests {
                 id: Uuid::new_v4(),
                 gc: false,
                 unresolved_write: false,
+                inventory_changed: false,
+                publication: None,
             };
             assert_eq!(
                 guard.commit(&m, INITIAL_GENERATION).await,
@@ -1455,6 +1566,8 @@ mod tests {
                 id: Uuid::new_v4(),
                 gc: true,
                 unresolved_write: false,
+                inventory_changed: false,
+                publication: None,
             };
             assert_eq!(guard.delete("sample").await, Err(BackupError::Unavailable));
             assert_eq!(guard.unresolved_write, ambiguous);
@@ -1535,6 +1648,8 @@ mod tests {
                 id: Uuid::new_v4(),
                 gc: false,
                 unresolved_write: false,
+                inventory_changed: false,
+                publication: None,
             };
             let mut file = tempfile::tempfile().unwrap();
             service

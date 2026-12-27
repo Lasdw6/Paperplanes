@@ -262,13 +262,20 @@ removed its retired manifest.
 Exports and restores register in <code>coordination.json</code> at the
 root of the prefix. Cleanup reads the inventory without the lock, then
 uses the coordination revision to verify that the inventory is still
-current when it acquires the lock. If a transfer changes the revision,
-cleanup relists and reuses manifest data for matching object versions.
-Each delete uses its approved ETag.
+current when it acquires the lock. Between batches, cleanup checks the
+completed publications recorded with transfer releases for any newly
+referenced chunks. It scans the inventory again without the lock if it
+cannot establish a continuous history. This can happen when the bounded
+history fills or an older runtime writes the coordination record. Each
+delete uses its approved ETag.
+
 Cleanup releases the lock between batches to give exports and restores
-a chance to register. Use <code>--lock-seconds</code> to change the
-60-second batch window or <code>--max-run-seconds</code> to change the
-30-minute total apply window.
+a chance to register. If transfers keep arriving while cleanup waits, a
+short coordination flag lets the transfers already registered finish
+before the next cleanup batch. Backup uploads retry a busy registration
+with jitter. Use <code>--lock-seconds</code> to change the 60-second batch
+window or <code>--max-run-seconds</code> to change the 30-minute total
+apply window.
 
 A preview lists up to 65,536 eligible object versions. Each manifest is
 included with the chunks that lose their final reference in that run.
@@ -276,9 +283,16 @@ Cleanup saves the verified explanations for that run before deleting
 manifests and deletes chunks only after the relevant manifest deletes
 are acknowledged. If the explanation list or the object cap would be
 exceeded, the preview takes fewer manifest groups. Old unreferenced
-chunks have a separate cap of 8,192 per run to bound delete requests
-without preventing an interrupted first upload from being cleaned up.
-The 24-hour orphan grace period still applies.
+chunks have a separate cap of 8,192 in each preview. Chunks approved
+with a retiring manifest or recorded in the cleanup journal stay
+eligible when that manifest has been removed. The 24-hour orphan grace
+period still applies.
+
+Cleanup duration depends on listing latency, how many keys the prefix
+contains, and how many object versions the preview approves. The local
+fleet tests exercise the real preview and apply paths with concurrent
+publications and a storage fixture that returns 1,000 keys per page
+after a 50 ms delay. The largest fixture contains about one million keys.
 
 Both preview and apply report <code>more_remaining</code>. After a
 successful apply with <code>more_remaining: true</code>, generate and
@@ -311,8 +325,10 @@ outcome and a stable reason code. Oversized previews report
 <code>preview_digest_mismatch</code>, both with exit status 2. If later
 batches detect a safety issue, the report includes deletes from prior
 batches. Exit status 3 indicates a safety stop, 4 indicates a blocked
-lock at the deadline, and 5 indicates the total time limit. A blocked
-result identifies the registrations observed at the lock deadline. On
+lock at the deadline, and 5 indicates the total time limit.
+<code>inventory_scan_timeout</code> identifies a run that spent its
+remaining time checking the inventory. A blocked result identifies the
+registrations observed at the lock deadline. On
 Ctrl-C or SIGTERM, apply finishes the in-flight deletes, releases the batch
 lock and reports exit status 6. If forced termination leaves an
 unconfirmed lock, use the fenced recovery procedure below before replaying
@@ -323,7 +339,8 @@ atomically. Keep current-key object lifecycle rules disabled and upgrade
 every server and maintenance binary sharing the bucket before applying
 cleanup. If a conditional write or lock release cannot be confirmed, the
 runtime reports that state and preserves the registration for fenced
-recovery rather than letting a transfer overlap an uncertain delete.
+recovery. Backup health also reports an overdue cleanup registration
+based on the storage clock, even if storage refused the health update.
 
 ~~~sh
 paperplanes backup-gc --retain-days 7 > backup-preview.json

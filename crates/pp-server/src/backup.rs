@@ -374,6 +374,7 @@ struct Recovery {
     operations: RecoveryCheck<BackupStatus>,
     coordination: Option<Result<BackupCoordination, BackupError>>,
     coordination_failures: u32,
+    busy: Option<(Instant, Instant)>,
 }
 
 pub struct BackupService {
@@ -610,13 +611,59 @@ impl BackupService {
             .recovery
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        let health = &mut recovery.operations;
+        if matches!(result, Err(BackupError::Busy)) {
+            let now = Instant::now();
+            let grace = Duration::from_secs(5);
+            let (since, last) = recovery.busy.get_or_insert((now, now));
+            if now.duration_since(*last) > grace {
+                *since = now;
+            }
+            *last = now;
+            if now.duration_since(*since) >= grace {
+                recovery.operations.record_failure(
+                    BackupStatus::Failed,
+                    RecoveryErrorClass::Capacity,
+                    NonZeroU32::MIN,
+                );
+            }
+            return;
+        }
+        recovery.busy = None;
         match result {
-            Ok(()) => health.record_success(BackupStatus::Complete, pp_vmm::unix_millis().ok()),
-            Err(BackupError::Busy) => {}
+            Ok(()) => recovery
+                .operations
+                .record_success(BackupStatus::Complete, pp_vmm::unix_millis().ok()),
             Err(error) => {
-                health.record_failure(BackupStatus::Failed, class, NonZeroU32::MIN);
+                recovery
+                    .operations
+                    .record_failure(BackupStatus::Failed, class, NonZeroU32::MIN);
                 tracing::warn!(?error, "state backup operation failed");
+            }
+        }
+    }
+
+    async fn register_upload<'a>(
+        &self,
+        store: &'a S3,
+        host_id: Option<&str>,
+    ) -> Result<s3::Guard<'a>, BackupError> {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            match store.transfer_as(host_id).await {
+                Err(BackupError::Busy) if !self.stopping.load(Ordering::Acquire) => {
+                    self.record(Err(BackupError::Busy), RecoveryErrorClass::Capacity);
+                    let millis = 150 + u64::from(Uuid::new_v4().as_bytes()[0]);
+                    if tokio::time::timeout_at(
+                        deadline,
+                        tokio::time::sleep(Duration::from_millis(millis)),
+                    )
+                    .await
+                    .is_err()
+                    {
+                        return Err(BackupError::Busy);
+                    }
+                }
+                result => return result,
             }
         }
     }
@@ -943,8 +990,8 @@ impl BackupService {
         } else {
             let store = self.store()?;
             let verified = Handle::current().block_on(async {
-                let transfer = store
-                    .transfer_as(placement.map(|p| p.host_id.as_str()))
+                let transfer = self
+                    .register_upload(store, placement.map(|p| p.host_id.as_str()))
                     .await?;
                 let result = async {
                     let current = store
@@ -1033,15 +1080,16 @@ impl BackupService {
         let started = Instant::now();
         let handle = Handle::current();
         let store = self.store()?;
-        let mut guard =
-            match handle.block_on(store.transfer_as(placement.map(|p| p.host_id.as_str()))) {
-                Ok(guard) => guard,
-                Err(BackupError::Busy) => return Err(BackupError::Busy),
-                Err(error) => {
-                    self.record(Err(error), RecoveryErrorClass::Backup);
-                    return Err(error);
-                }
-            };
+        let mut guard = match handle
+            .block_on(self.register_upload(store, placement.map(|p| p.host_id.as_str())))
+        {
+            Ok(guard) => guard,
+            Err(BackupError::Busy) => return Err(BackupError::Busy),
+            Err(error) => {
+                self.record(Err(error), RecoveryErrorClass::Backup);
+                return Err(error);
+            }
+        };
         let changes = base
             .filter(|base| base.manifest.disk == manifest.disk)
             .and_then(|base| {
@@ -1589,6 +1637,29 @@ mod tests {
         assert_eq!(health.check.status, BackupStatus::Complete);
         assert!(!health.check.degraded);
         assert_eq!(health.check.consecutive_failures, 0);
+    }
+
+    #[test]
+    fn continued_storage_contention_degrades_backup_health_until_recovery() {
+        let service = BackupService::new(
+            None,
+            Policy::default(),
+            MIB,
+            MIB,
+            DEFAULT_FULL_VERIFY,
+            DEFAULT_COORDINATION_STALE_SECONDS,
+        );
+        service.record(Ok(()), RecoveryErrorClass::Backup);
+        service.record(Err(BackupError::Busy), RecoveryErrorClass::Capacity);
+        let now = Instant::now();
+        service.recovery.lock().unwrap().busy = Some((now - Duration::from_secs(6), now));
+        service.record(Err(BackupError::Busy), RecoveryErrorClass::Capacity);
+        let (_, health) = service.status(false);
+        assert_eq!(health.check.status, BackupStatus::Failed);
+        assert!(health.check.degraded);
+        service.record(Ok(()), RecoveryErrorClass::Backup);
+        let (_, health) = service.status(false);
+        assert!(!health.check.degraded);
     }
 
     #[test]

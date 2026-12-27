@@ -23,7 +23,7 @@ pub(crate) struct SnapshotSource {
 #[derive(Default)]
 pub(super) struct Schedule {
     policy: Policy,
-    attempts: HashMap<Uuid, Instant>,
+    next_due: HashMap<Uuid, Instant>,
     stop_retries: HashMap<Uuid, Instant>,
 }
 
@@ -53,17 +53,12 @@ impl Runtime {
         let selected = {
             let mut schedule = self.backup.lock().map_err(|_| RuntimeError::Poisoned)?;
             schedule
-                .attempts
+                .next_due
                 .retain(|id, _| candidates.contains_key(id));
             candidates
                 .into_iter()
-                .filter(|(id, _)| {
-                    schedule.attempts.get(id).is_none_or(|attempt| {
-                        now.duration_since(*attempt)
-                            >= Duration::from_secs(u64::from(interval.get()))
-                    })
-                })
-                .min_by_key(|(id, _)| schedule.attempts.get(id).copied())
+                .filter(|(id, _)| schedule.next_due.get(id).is_none_or(|due| now >= *due))
+                .min_by_key(|(id, _)| schedule.next_due.get(id).copied())
         };
         if let Some((id, candidate)) = selected {
             if let Some(paused_at_ms) = candidate.paused_at_ms
@@ -79,13 +74,16 @@ impl Runtime {
                 return Ok(());
             }
             let result = self.capture_with_policy(id, candidate.account, true);
-            if !matches!(result, Err(RuntimeError::Backup(BackupError::Busy))) {
-                self.backup
-                    .lock()
-                    .map_err(|_| RuntimeError::Poisoned)?
-                    .attempts
-                    .insert(id, now);
-            }
+            let delay = if matches!(result, Err(RuntimeError::Backup(BackupError::Busy))) {
+                Duration::from_millis(300 + u64::from(Uuid::new_v4().as_bytes()[0]) * 6)
+            } else {
+                Duration::from_secs(u64::from(interval.get()))
+            };
+            self.backup
+                .lock()
+                .map_err(|_| RuntimeError::Poisoned)?
+                .next_due
+                .insert(id, now + delay);
         }
         Ok(())
     }

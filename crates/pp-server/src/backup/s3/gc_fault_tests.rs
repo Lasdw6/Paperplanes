@@ -11,9 +11,11 @@ use axum::{
     http::{Method, StatusCode, header},
     response::Response,
 };
-use std::{num::NonZeroU16, sync::Mutex};
+use std::{num::NonZeroU16, ops::Bound, sync::Mutex, time::Instant};
 
 const DATE: &str = "Wed, 21 Oct 2015 07:28:00 GMT";
+const RECENT_HTTP_DATE: &str = "Thu, 29 Oct 2015 07:28:00 GMT";
+const RECENT_DATE: &str = "2015-10-29T07:28:00.000Z";
 const LIST_DATE: &str = "2015-10-21T07:28:00.000Z";
 const NOW: i64 = 1_445_412_480_000 + 8 * ORPHAN_GRACE_MS;
 const ACCOUNT: &str = "fault-fixture";
@@ -25,6 +27,7 @@ enum Write {
     Policy,
     Journal,
     Snapshot,
+    ManifestPut,
     Chunk,
     ClearJournal,
     Release,
@@ -39,6 +42,8 @@ enum Fault {
     LoseReply,
     LoseBeforeCommit,
     ReleaseNeverConfirmed,
+    RefuseFor(Duration),
+    RefuseWithHealth,
 }
 
 struct MemoryBucket {
@@ -47,10 +52,23 @@ struct MemoryBucket {
     hits: usize,
     writes: Vec<Write>,
     objects: BTreeMap<String, (String, Vec<u8>)>,
+    first_refusal: Option<Instant>,
+    list_delay: Duration,
+    chunk_scans: usize,
+    locked_inventory_pages: usize,
+    list_pages: usize,
+    storage_date: &'static str,
+    recent_manifests: std::collections::HashSet<String>,
 }
 
 impl MemoryBucket {
     fn put(&mut self, key: String, data: Vec<u8>) {
+        if key.starts_with("test/manifests/")
+            && serde_json::from_slice::<Manifest>(&data)
+                .is_ok_and(|snapshot| snapshot.captured_at_ms == NOW as u64)
+        {
+            self.recent_manifests.insert(key.clone());
+        }
         self.objects
             .insert(key, (format!("\"{}\"", Uuid::new_v4()), data));
     }
@@ -80,6 +98,7 @@ impl MemoryBucket {
             (&Method::PUT, "test/maintenance/cleanup-policy.json") => Write::Policy,
             (&Method::PUT, "test/maintenance/cleanup-chunks-v1.json") => Write::Journal,
             (&Method::DELETE, "test/maintenance/cleanup-chunks-v1.json") => Write::ClearJournal,
+            (&Method::PUT, key) if key.starts_with("test/manifests/") => Write::ManifestPut,
             (&Method::DELETE, key) if key.starts_with("test/manifests/") => Write::Snapshot,
             (&Method::DELETE, key) if key.starts_with("test/chunks/") => Write::Chunk,
             _ => Write::Other,
@@ -108,40 +127,103 @@ fn error(status: StatusCode, code: &str) -> Response {
 
 async fn respond(State(state): State<Arc<Mutex<MemoryBucket>>>, request: Request) -> Response {
     let (request, body) = request.into_parts();
-    let body = to_bytes(body, 8 * 1024 * 1024).await.unwrap();
-    let mut bucket = state.lock().unwrap();
+    let body = to_bytes(body, 36 * 1024 * 1024).await.unwrap();
     let path = request.uri.path();
     if let Some(query) = request
         .uri
         .query()
         .filter(|query| query.contains("list-type=2"))
     {
-        let prefix = query
-            .split('&')
-            .find_map(|pair| pair.strip_prefix("prefix="))
-            .unwrap_or("")
-            .replace("%2F", "/");
-        let contents = bucket.objects.iter().filter(|(key, _)| key.starts_with(&prefix))
-            .map(|(key, (etag, data))| {
-                format!("<Contents><Key>{key}</Key><ETag>{etag}</ETag><LastModified>{LIST_DATE}</LastModified><Size>{}</Size></Contents>", data.len())
-            }).collect::<String>();
-        return reply(
-            StatusCode::OK,
-            format!(
-                "<ListBucketResult><IsTruncated>false</IsTruncated>{contents}</ListBucketResult>"
-            ),
-        );
+        let delay = state.lock().unwrap().list_delay;
+        tokio::time::sleep(delay).await;
+        let parameter = |name: &str| {
+            query.split('&').find_map(|pair| {
+                let (key, value) = pair.split_once('=')?;
+                (key == name).then(|| value.replace("%2F", "/"))
+            })
+        };
+        let prefix = parameter("prefix").unwrap_or_default();
+        let token = parameter("continuation-token");
+        let max = parameter("max-keys")
+            .and_then(|value| value.parse::<usize>().ok())
+            .unwrap_or(1000)
+            .min(1000);
+        let mut bucket = state.lock().unwrap();
+        if max > 1 {
+            bucket.list_pages += 1;
+            if prefix == "test/chunks/" && token.is_none() {
+                bucket.chunk_scans += 1;
+            }
+            if bucket
+                .objects
+                .get("test/coordination.json")
+                .is_some_and(|(_, data)| {
+                    !serde_json::from_slice::<serde_json::Value>(data).unwrap()["gc"].is_null()
+                })
+            {
+                bucket.locked_inventory_pages += 1;
+            }
+        }
+        let start = token
+            .as_ref()
+            .map_or(Bound::Included(&prefix), Bound::Excluded);
+        let mut page = bucket
+            .objects
+            .range::<String, _>((start, Bound::Unbounded))
+            .take_while(|(key, _)| key.starts_with(&prefix))
+            .peekable();
+        let mut contents = String::new();
+        let mut last = None;
+        for (key, (etag, data)) in page.by_ref().take(max) {
+            use std::fmt::Write as _;
+            let modified = if key.starts_with("test/chunks/ffffffff")
+                || bucket.recent_manifests.contains(key)
+            {
+                RECENT_DATE
+            } else {
+                LIST_DATE
+            };
+            write!(
+                contents,
+                "<Contents><Key>{key}</Key><ETag>{etag}</ETag><LastModified>{modified}</LastModified><Size>{}</Size></Contents>",
+                data.len()
+            ).unwrap();
+            last = Some(key);
+        }
+        let truncated = page.peek().is_some();
+        if let Some(last) = last.filter(|_| truncated) {
+            use std::fmt::Write as _;
+            write!(
+                contents,
+                "<NextContinuationToken>{last}</NextContinuationToken>"
+            )
+            .unwrap();
+        }
+        return Response::builder()
+            .status(StatusCode::OK)
+            .header(header::DATE, bucket.storage_date)
+            .body(Body::from(format!(
+                "<ListBucketResult><IsTruncated>{truncated}</IsTruncated>{contents}</ListBucketResult>"
+            )))
+            .unwrap();
     }
+    let mut bucket = state.lock().unwrap();
     let key = path.strip_prefix("/local-bucket/").unwrap();
     let existing = bucket.objects.get(key);
     if matches!(request.method, Method::GET | Method::HEAD) {
+        let modified = if bucket.recent_manifests.contains(key) {
+            RECENT_HTTP_DATE
+        } else {
+            DATE
+        };
         let Some((etag, data)) = existing else {
             return error(StatusCode::NOT_FOUND, "NoSuchKey");
         };
         return Response::builder()
             .status(StatusCode::OK)
             .header(header::ETAG, etag)
-            .header(header::LAST_MODIFIED, DATE)
+            .header(header::LAST_MODIFIED, modified)
+            .header(header::DATE, bucket.storage_date)
             .header(header::CONTENT_LENGTH, data.len())
             .body(if request.method == Method::HEAD {
                 Body::empty()
@@ -163,10 +245,26 @@ async fn respond(State(state): State<Arc<Mutex<MemoryBucket>>>, request: Request
     let write = bucket.write(key, &request.method, &body);
     bucket.writes.push(write);
     let mut fault = None;
-    if write == bucket.target && (bucket.hits == 0 || bucket.fault == Fault::ReleaseNeverConfirmed)
-    {
+    if write == bucket.target {
+        match bucket.fault {
+            Fault::RefuseFor(duration) => {
+                let since = bucket.first_refusal.get_or_insert_with(Instant::now);
+                if since.elapsed() < duration {
+                    fault = Some(Fault::SlowDown);
+                }
+            }
+            Fault::RefuseWithHealth => fault = Some(Fault::SlowDown),
+            other if bucket.hits == 0 || other == Fault::ReleaseNeverConfirmed => {
+                fault = Some(other);
+            }
+            _ => {}
+        }
+    }
+    if write == Write::Health && bucket.fault == Fault::RefuseWithHealth {
+        fault = Some(Fault::SlowDown);
+    }
+    if fault.is_some() {
         bucket.hits += 1;
-        fault = Some(bucket.fault);
     }
     if fault == Some(Fault::SlowDown) {
         return error(StatusCode::SERVICE_UNAVAILABLE, "SlowDown");
@@ -212,6 +310,13 @@ async fn bucket(
         hits: 0,
         writes: Vec::new(),
         objects: BTreeMap::new(),
+        first_refusal: None,
+        list_delay: Duration::ZERO,
+        chunk_scans: 0,
+        locked_inventory_pages: 0,
+        list_pages: 0,
+        storage_date: DATE,
+        recent_manifests: std::collections::HashSet::new(),
     }));
     {
         let mut bucket = state.lock().unwrap();
@@ -341,7 +446,16 @@ async fn cleanup_retries_a_lost_release_while_it_owns_the_lock_and_flags_exhaust
     for fault in [Fault::LoseBeforeCommit, Fault::ReleaseNeverConfirmed] {
         let (store, state, server) = bucket(Write::Release, fault).await;
         let preview = store.preview_gc(NOW, policy()).await.unwrap();
-        let report = store.apply_gc(NOW, preview, CleanupTiming::default()).await;
+        let report = store
+            .apply_gc(
+                NOW,
+                preview,
+                CleanupTiming {
+                    lock_limit: Duration::from_secs(4),
+                    run_limit: Duration::from_secs(15),
+                },
+            )
+            .await;
         let registrations = store.registrations().await.unwrap();
         let writes = &state.lock().unwrap().writes;
         assert!(
@@ -361,4 +475,657 @@ async fn cleanup_retries_a_lost_release_while_it_owns_the_lock_and_flags_exhaust
         }
         server.abort();
     }
+}
+
+#[tokio::test]
+async fn cleanup_release_survives_three_seconds_of_confirmed_throttling() {
+    let (store, state, server) =
+        bucket(Write::Release, Fault::RefuseFor(Duration::from_secs(3))).await;
+    let preview = store.preview_gc(NOW, policy()).await.unwrap();
+    let report = store
+        .apply_gc(
+            NOW,
+            preview,
+            CleanupTiming {
+                lock_limit: Duration::from_secs(15),
+                run_limit: Duration::from_secs(25),
+            },
+        )
+        .await;
+    assert_eq!(
+        report.status,
+        CleanupStatus::Complete,
+        "{:?}",
+        report.reason
+    );
+    assert!(state.lock().unwrap().hits > 1);
+    assert!(store.registrations().await.unwrap().gc.is_none());
+    server.abort();
+}
+
+#[tokio::test]
+async fn lock_deadline_reports_failed_release_even_when_health_write_is_refused() {
+    let (store, state, server) = bucket(Write::Release, Fault::RefuseWithHealth).await;
+    let preview = store.preview_gc(NOW, policy()).await.unwrap();
+    let report = store
+        .apply_gc(
+            NOW,
+            preview,
+            CleanupTiming {
+                lock_limit: Duration::from_secs(3),
+                run_limit: Duration::from_secs(10),
+            },
+        )
+        .await;
+    assert_eq!(report.status, CleanupStatus::Unconfirmed);
+    assert_eq!(report.reason, Some(CleanupStopReason::UnconfirmedLock));
+    {
+        let mut state = state.lock().unwrap();
+        assert!(state.writes.contains(&Write::Health));
+        let (_, body) = &state.objects["test/coordination.json"];
+        let body: serde_json::Value = serde_json::from_slice(body).unwrap();
+        assert!(body["gc"]["unconfirmed_write"].is_null());
+        assert_eq!(body["gc"]["cleanup_deadline_ms"], 1_445_412_483_000u64);
+        state.storage_date = "Wed, 21 Oct 2015 07:28:04 GMT";
+    }
+    assert!(!store.registrations().await.unwrap().unconfirmed_gc);
+    state.lock().unwrap().storage_date = "Wed, 21 Oct 2015 07:28:06 GMT";
+    assert!(store.registrations().await.unwrap().unconfirmed_gc);
+    server.abort();
+}
+
+#[tokio::test]
+async fn a_lost_lock_cannot_flag_a_new_holder_as_unconfirmed() {
+    let (store, state, server) = bucket(Write::ManifestPut, Fault::RefuseFor(Duration::ZERO)).await;
+    let guard = store.acquire(true, None).await.unwrap();
+    let stranger = Uuid::new_v4();
+    {
+        let mut state = state.lock().unwrap();
+        let (_, body) = &state.objects["test/coordination.json"];
+        let mut body: serde_json::Value = serde_json::from_slice(body).unwrap();
+        body["gc"]["holder"] = serde_json::json!(stranger);
+        body["revision"] = serde_json::json!(Uuid::new_v4());
+        state.put(
+            "test/coordination.json".into(),
+            serde_json::to_vec(&body).unwrap(),
+        );
+    }
+    assert_eq!(guard.release().await, Err(BackupError::Unavailable));
+    let registrations = store.registrations().await.unwrap();
+    assert!(registrations.gc.is_some());
+    assert!(!registrations.unconfirmed_gc);
+    assert!(!state.lock().unwrap().writes.contains(&Write::Health));
+    server.abort();
+}
+
+#[tokio::test]
+async fn retiring_an_uncertain_transfer_requires_a_fresh_inventory() {
+    for fault in [Fault::LoseBeforeCommit, Fault::LoseReply] {
+        let (store, _state, server) = bucket(Write::ManifestPut, fault).await;
+        let key = "test/coordination.json";
+        let mut transfer = store.transfer().await.unwrap();
+        let holder = transfer.id;
+        let before = store
+            .read_coordination(key)
+            .await
+            .unwrap()
+            .0
+            .history()
+            .unwrap()
+            .watermark();
+        let mut snapshot = manifest();
+        snapshot.account_id = Some(ACCOUNT.to_owned());
+        let committed = transfer.commit(&snapshot, INITIAL_GENERATION).await;
+        match fault {
+            Fault::LoseBeforeCommit => {
+                assert_eq!(committed, Err(BackupError::Unavailable));
+                assert_eq!(transfer.release().await, Err(BackupError::Unavailable));
+                assert!(matches!(
+                    store.acquire(true, None).await,
+                    Err(BackupError::Busy)
+                ));
+                store.clear_holder(holder, false, |_| Ok(())).await.unwrap();
+                let history = store
+                    .read_coordination(key)
+                    .await
+                    .unwrap()
+                    .0
+                    .history()
+                    .unwrap();
+                assert!(history.since(before).is_none());
+            }
+            Fault::LoseReply => {
+                committed.unwrap();
+                transfer.release().await.unwrap();
+                let history = store
+                    .read_coordination(key)
+                    .await
+                    .unwrap()
+                    .0
+                    .history()
+                    .unwrap();
+                let recorded = history.since(before).unwrap();
+                assert_eq!(recorded.len(), 1);
+                assert_eq!(recorded[0].id, snapshot.id);
+            }
+            _ => unreachable!(),
+        }
+        server.abort();
+    }
+}
+
+#[tokio::test]
+async fn a_backup_after_the_inventory_can_reuse_a_chunk_without_uploading_it() {
+    let (store, state, server) = bucket(Write::ManifestPut, Fault::RefuseFor(Duration::ZERO)).await;
+    // Initialize the coordination format before the scan.
+    store.transfer().await.unwrap().release().await.unwrap();
+    let preview = store.preview_gc(NOW, policy()).await.unwrap();
+    assert_eq!(preview.totals.chunks, 1);
+    let mut upload = store.transfer().await.unwrap();
+    let scans = state.lock().unwrap().chunk_scans;
+    let result = tokio::spawn({
+        let store = store.clone();
+        async move { store.apply_gc(NOW, preview, CleanupTiming::default()).await }
+    });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !state.lock().unwrap().writes.contains(&Write::Waiting) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(!state.lock().unwrap().writes.contains(&Write::Lock));
+
+    let mut snapshot = manifest();
+    snapshot.account_id = Some(ACCOUNT.to_owned());
+    let digest = "b".repeat(64);
+    snapshot.chunks = vec![Chunk {
+        index: 0,
+        sha256: digest.clone(),
+    }];
+    upload.commit(&snapshot, INITIAL_GENERATION).await.unwrap();
+    assert!(!state.lock().unwrap().writes.contains(&Write::Lock));
+    upload.release().await.unwrap();
+
+    let report = result.await.unwrap();
+    assert_eq!(
+        report.status,
+        CleanupStatus::Complete,
+        "{:?}",
+        report.reason
+    );
+    assert_eq!(report.deleted.snapshots, 1);
+    assert_eq!(report.deleted.chunks, 0);
+    let state = state.lock().unwrap();
+    assert!(state.objects.contains_key(&store.chunk_key(&digest)));
+    assert_eq!(state.chunk_scans, scans + 1);
+    assert_eq!(state.locked_inventory_pages, 0);
+    server.abort();
+}
+
+#[tokio::test]
+async fn an_upload_retries_registration_when_a_cleanup_batch_is_in_progress() {
+    use crate::backup::{
+        BackupService, DEFAULT_COORDINATION_STALE_SECONDS, DEFAULT_FULL_VERIFY, MIB, Policy,
+    };
+    let (store, _state, server) =
+        bucket(Write::ManifestPut, Fault::RefuseFor(Duration::ZERO)).await;
+    let service = BackupService::new(
+        Some(store.clone()),
+        Policy::default(),
+        MIB,
+        MIB,
+        DEFAULT_FULL_VERIFY,
+        DEFAULT_COORDINATION_STALE_SECONDS,
+    );
+    let cleanup = store.acquire(true, None).await.unwrap();
+    let upload = service.register_upload(&store, None);
+    tokio::pin!(upload);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(125), &mut upload)
+            .await
+            .is_err()
+    );
+    cleanup.release().await.unwrap();
+    let registered = tokio::time::timeout(Duration::from_secs(2), &mut upload)
+        .await
+        .expect("retry before the scheduled interval")
+        .unwrap();
+    registered.release().await.unwrap();
+    server.abort();
+}
+
+#[tokio::test]
+async fn history_overflow_during_cleanup_costs_one_unlocked_rescan() {
+    let (store, state, server) = bucket(Write::ManifestPut, Fault::RefuseFor(Duration::ZERO)).await;
+    let transfer = store.transfer().await.unwrap();
+    let preview = store.preview_gc(NOW, policy()).await.unwrap();
+    let apply = tokio::spawn({
+        let store = store.clone();
+        async move { store.apply_gc(NOW, preview, CleanupTiming::default()).await }
+    });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !state.lock().unwrap().writes.contains(&Write::Waiting) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    store
+        .update_coordination::<BackupError>(|state| {
+            // The log deliberately omits a prefix. The consumer must fetch no
+            // individual entries from it, even if the remaining entries are valid.
+            for _ in 0..513 {
+                state.record_publication(Publication {
+                    id: Uuid::new_v4(),
+                    source: None,
+                });
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+    transfer.release().await.unwrap();
+    let result = apply.await.unwrap();
+    assert_eq!(result.status, CleanupStatus::Complete);
+    assert_eq!(result.deleted.chunks, 1);
+    let state = state.lock().unwrap();
+    assert_eq!(state.chunk_scans, 3);
+    assert_eq!(state.locked_inventory_pages, 0);
+    server.abort();
+}
+#[tokio::test]
+async fn cleanup_persists_the_policy_before_the_started_marker_and_recovers_after_either_write() {
+    let (store, state, server) = bucket(Write::Policy, Fault::RefuseFor(Duration::ZERO)).await;
+    state.lock().unwrap().fault = Fault::RefuseWithHealth;
+    let preview = store.preview_gc(NOW, policy()).await.unwrap();
+    let blocked = store
+        .apply_gc(
+            NOW,
+            preview,
+            CleanupTiming {
+                lock_limit: Duration::from_secs(6),
+                run_limit: Duration::from_secs(2),
+            },
+        )
+        .await;
+    assert_eq!(blocked.deleted.snapshots, 0);
+    {
+        let mut state = state.lock().unwrap();
+        assert!(state.writes.contains(&Write::Policy));
+        assert!(!state.writes.contains(&Write::Started));
+        assert!(
+            !state
+                .objects
+                .contains_key("test/maintenance/cleanup-policy.json")
+        );
+        // This is the state left by a crash after the policy write and before
+        // the marker. The same policy can resume without a new approval.
+        state.put(
+            "test/maintenance/cleanup-policy.json".into(),
+            serde_json::to_vec(&policy()).unwrap(),
+        );
+        state.fault = Fault::RefuseFor(Duration::ZERO);
+    }
+    let preview = store.preview_gc(NOW, policy()).await.unwrap();
+    assert_eq!(preview.safety_stop, None);
+    let report = store.apply_gc(NOW, preview, CleanupTiming::default()).await;
+    assert_eq!(report.status, CleanupStatus::Complete);
+    let state = state.lock().unwrap();
+    let marker = state
+        .writes
+        .iter()
+        .position(|&write| write == Write::Started)
+        .unwrap();
+    let snapshot = state
+        .writes
+        .iter()
+        .position(|&write| write == Write::Snapshot)
+        .unwrap();
+    assert!(marker < snapshot);
+    assert!(
+        state
+            .objects
+            .contains_key("test/maintenance/cleanup-started")
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn a_lost_policy_requires_review_with_only_the_cleanup_proof_as_evidence() {
+    missing_policy_requires_approval("cleanup_retirement_proofs", serde_json::json!(["a-review"]))
+        .await;
+}
+
+#[tokio::test]
+async fn a_lost_policy_requires_review_with_only_the_legacy_policy_as_evidence() {
+    missing_policy_requires_approval(
+        "last_cleanup_policy",
+        serde_json::to_value(policy()).unwrap(),
+    )
+    .await;
+}
+
+async fn missing_policy_requires_approval(field: &str, evidence: serde_json::Value) {
+    let (store, state, server) = bucket(Write::ManifestPut, Fault::RefuseFor(Duration::ZERO)).await;
+    store
+        .update_coordination::<BackupError>(|state| {
+            state.extra.insert(field.to_owned(), evidence.clone());
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let preview = store.preview_gc(NOW, policy()).await.unwrap();
+    assert_eq!(
+        preview.safety_stop,
+        Some(CleanupStopReason::RetentionPolicyChanged)
+    );
+    let report = store.apply_gc(NOW, preview, CleanupTiming::default()).await;
+    assert_eq!(report.status, CleanupStatus::SafetyStop);
+    assert!(!state.lock().unwrap().writes.contains(&Write::Snapshot));
+    server.abort();
+}
+
+#[tokio::test]
+async fn cleanup_result_preserves_an_approved_previews_backlog() {
+    let (store, _state, server) =
+        bucket(Write::ManifestPut, Fault::RefuseFor(Duration::ZERO)).await;
+    let mut preview = store.preview_gc(NOW, policy()).await.unwrap();
+    assert!(!preview.more_remaining);
+    // This preview describes a page the operator approved out of an earlier,
+    // larger inventory. Current selection finds no other work.
+    preview.more_remaining = true;
+    let report = store.apply_gc(NOW, preview, CleanupTiming::default()).await;
+    assert_eq!(report.status, CleanupStatus::Complete);
+    assert_eq!(report.deleted.snapshots, 1);
+    assert_eq!(report.deleted.chunks, 1);
+    assert!(report.more_remaining);
+    server.abort();
+}
+
+#[tokio::test]
+async fn cleanup_reports_a_scan_timeout_before_taking_any_lock() {
+    let (store, state, server) = bucket(Write::ManifestPut, Fault::RefuseFor(Duration::ZERO)).await;
+    let preview = store.preview_gc(NOW, policy()).await.unwrap();
+    state.lock().unwrap().list_delay = Duration::from_millis(250);
+    let report = store
+        .apply_gc(
+            NOW,
+            preview,
+            CleanupTiming {
+                lock_limit: Duration::from_secs(3),
+                run_limit: Duration::from_millis(100),
+            },
+        )
+        .await;
+    assert_eq!(report.status, CleanupStatus::TimeLimit);
+    assert_eq!(report.reason, Some(CleanupStopReason::InventoryScanTimeout));
+    assert!(!state.lock().unwrap().writes.contains(&Write::Lock));
+    server.abort();
+}
+
+fn seed_fleet(
+    store: &S3,
+    state: &mut MemoryBucket,
+    sandboxes: usize,
+    expired_days: usize,
+    changes: usize,
+    other_keys: usize,
+    orphans: usize,
+) -> Vec<Manifest> {
+    let mut published = Vec::new();
+    state.objects.clear();
+    state.list_delay = Duration::from_millis(50);
+    let mut chunk_id = 0;
+    for sandbox in 0..sandboxes {
+        let mut expired = manifest();
+        expired.account_id = Some(ACCOUNT.to_owned());
+        let mut running = expired.clone();
+        running.source.id = Uuid::new_v4();
+        running.captured_at_ms = NOW as u64;
+        let protected = format!("{:064x}", (1u64 << 60) + sandbox as u64);
+        state.put(store.chunk_key(&protected), vec![1]);
+        running.chunks = vec![Chunk {
+            index: 0,
+            sha256: protected,
+        }];
+        published.push(running);
+        state.put(
+            store.placement_key(
+                DELETIONS,
+                &Placement {
+                    sandbox_id: expired.source.id,
+                    generation: INITIAL_GENERATION,
+                },
+            ),
+            Vec::new(),
+        );
+        expired.disk.bytes = changes as u64 * crate::backup::CHUNK;
+        for _ in 0..expired_days {
+            expired.id = Uuid::new_v4();
+            expired.chunks = (0..changes)
+                .map(|index| {
+                    chunk_id += 1;
+                    let sha256 = format!("{chunk_id:064x}");
+                    state.put(store.chunk_key(&sha256), vec![1]);
+                    Chunk {
+                        index: index.try_into().unwrap(),
+                        sha256,
+                    }
+                })
+                .collect();
+            state.put(
+                store.manifest_key(expired.id, Some(expired.source.id)),
+                serde_json::to_vec(&expired).unwrap(),
+            );
+        }
+    }
+    for _ in 0..orphans {
+        chunk_id += 1;
+        state.put(store.chunk_key(&format!("{chunk_id:064x}")), vec![1]);
+    }
+    for index in 0..other_keys {
+        state.objects.insert(
+            store.chunk_key(&format!("ffffffff{index:056x}")),
+            ("\"recent\"".into(), Vec::new()),
+        );
+    }
+    published
+}
+
+async fn publish_during_cleanup(store: &S3, mut snapshot: Manifest) -> (bool, usize) {
+    snapshot.id = Uuid::new_v4();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    let mut busy = 0;
+    loop {
+        match store.transfer().await {
+            Ok(mut guard) => {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                guard.commit(&snapshot, INITIAL_GENERATION).await.unwrap();
+                guard.release().await.unwrap();
+                return (true, busy);
+            }
+            Err(BackupError::Busy) if tokio::time::Instant::now() < deadline => {
+                busy += 1;
+                let delay = 35 + u64::from(Uuid::new_v4().as_bytes()[0]) / 3;
+                tokio::time::sleep(Duration::from_millis(delay)).await;
+            }
+            Err(BackupError::Busy) => return (false, busy + 1),
+            Err(error) => panic!("fleet registration failed: {error:?}"),
+        }
+    }
+}
+
+async fn run_cleanup_fleet(
+    sandboxes: usize,
+    expired_days: usize,
+    changes: usize,
+    recent_keys: usize,
+    orphans: usize,
+) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let (store, state, server) = bucket(Write::ManifestPut, Fault::RefuseFor(Duration::ZERO)).await;
+    let fleet = seed_fleet(
+        &store,
+        &mut state.lock().unwrap(),
+        sandboxes,
+        expired_days,
+        changes,
+        recent_keys,
+        orphans,
+    );
+    for snapshot in &fleet {
+        let mut guard = store.transfer().await.unwrap();
+        guard.commit(snapshot, INITIAL_GENERATION).await.unwrap();
+        guard.release().await.unwrap();
+    }
+    let mut remaining = sandboxes * expired_days * changes + orphans;
+    let begin = Instant::now();
+    for round in 0..if orphans > 8192 { 2 } else { 1 } {
+        let mut publications = tokio::task::JoinSet::new();
+        let working = Arc::new(AtomicBool::new(true));
+        let pace = if recent_keys > 10_000 {
+            Duration::from_secs(2)
+        } else {
+            Duration::from_millis(350)
+        };
+        for (worker, seeds) in fleet.chunks(fleet.len().div_ceil(6)).enumerate() {
+            let seeds = seeds.to_vec();
+            let store = store.clone();
+            let working = working.clone();
+            publications.spawn(async move {
+                tokio::time::sleep(Duration::from_millis(worker as u64 * 65)).await;
+                let mut done = 0;
+                let mut busy = 0;
+                let mut due = 0;
+                while working.load(Ordering::Acquire) {
+                    let (completed, retries) =
+                        publish_during_cleanup(&store, seeds[due % seeds.len()].clone()).await;
+                    due += 1;
+                    done += usize::from(completed);
+                    busy += retries;
+                    tokio::time::sleep(pace).await;
+                }
+                (due, done, busy)
+            });
+        }
+        let preview = store.preview_gc(NOW, policy()).await.unwrap();
+        assert_eq!(
+            preview.totals.chunks,
+            if round == 0 {
+                sandboxes * expired_days * changes + orphans.min(8192)
+            } else {
+                remaining
+            } as u64
+        );
+        let hold = if sandboxes == 100 {
+            // Keep one export in flight until cleanup asks for a turn. The
+            // other publishers continue submitting while that one drains.
+            Some(store.transfer().await.unwrap())
+        } else {
+            None
+        };
+        let drain = async {
+            if let Some(hold) = hold {
+                tokio::time::timeout(Duration::from_secs(10), async {
+                    while !state.lock().unwrap().writes.contains(&Write::Waiting) {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                })
+                .await
+                .expect("cleanup signaled waiting with an active publisher");
+                hold.release().await.unwrap();
+            }
+        };
+        let apply = store.apply_gc(
+            NOW,
+            preview,
+            CleanupTiming {
+                lock_limit: Duration::from_secs(30),
+                run_limit: Duration::from_secs(480),
+            },
+        );
+        let (report, ()) = tokio::join!(apply, drain);
+        working.store(false, Ordering::Release);
+        let mut totals = (0, 0, 0);
+        while let Some(counts) = publications.join_next().await {
+            let (due, done, busy) = counts.unwrap();
+            totals.0 += due;
+            totals.1 += done;
+            totals.2 += busy;
+        }
+        let state = state.lock().unwrap();
+        eprintln!(
+            "fleet {sandboxes}, backlog {expired_days} days, round {} in {:?}: deleted {} chunks and {} snapshots, {}/{} due publications completed, {} busy retries, {} list pages, {} full chunk scans",
+            round + 1,
+            begin.elapsed(),
+            report.deleted.chunks,
+            report.deleted.snapshots,
+            totals.1,
+            totals.0,
+            totals.2,
+            state.list_pages,
+            state.chunk_scans
+        );
+        assert_eq!(
+            report.status,
+            CleanupStatus::Complete,
+            "{:?}",
+            report.reason
+        );
+        let deleted = usize::try_from(report.deleted.chunks).unwrap();
+        assert!(deleted > 0 && deleted <= remaining);
+        remaining -= deleted;
+        assert_eq!(report.more_remaining, remaining != 0);
+        assert!(totals.0 > 0 && totals.1 * 4 >= totals.0 * 3);
+        assert_eq!(state.locked_inventory_pages, 0);
+        assert_eq!(
+            state.chunk_scans,
+            2 * (round + 1),
+            "should only scan in preview and initial apply"
+        );
+        assert!(state.list_pages > state.chunk_scans);
+        assert!(
+            state
+                .writes
+                .iter()
+                .filter(|&&write| write == Write::Lock)
+                .count()
+                > 1
+        );
+    }
+    assert_eq!(remaining, 0);
+    assert!(fleet.iter().all(|snapshot| {
+        let state = state.lock().unwrap();
+        state
+            .objects
+            .contains_key(&store.manifest_key(snapshot.id, Some(snapshot.source.id)))
+            && state
+                .objects
+                .contains_key(&store.chunk_key(&snapshot.chunks[0].sha256))
+    }));
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn cleanup_fleet_progress_with_paged_listings() {
+    run_cleanup_fleet(3, 1, 360, 0, 0).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+#[ignore = "timed local S3 fleet exercise"]
+async fn cleanup_fleet_twelve_sandboxes() {
+    run_cleanup_fleet(12, 1, 1000, 0, 0).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+#[ignore = "timed local S3 fleet exercise with one million keys"]
+async fn cleanup_fleet_fifty_sandboxes_after_fourteen_days() {
+    run_cleanup_fleet(50, 14, 18, 975_000, 8193).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+#[ignore = "timed local S3 fleet exercise"]
+async fn cleanup_fleet_one_hundred_sandboxes() {
+    run_cleanup_fleet(100, 1, 24, 0, 0).await;
 }

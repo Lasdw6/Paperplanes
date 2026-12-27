@@ -32,6 +32,7 @@ const WAITING_FIELD: &str = "cleanup_waiting_until_ms";
 const WAITING_MS: u64 = 5_000;
 const WAITING_CLOCK_SKEW_MS: u64 = 30_000;
 const FORCE_AFTER: usize = 3;
+use super::publication_history::Watermark;
 const LEGACY_POLICY_FIELD: &str = "last_cleanup_policy";
 const POLICY_KEY: &str = "maintenance/cleanup-policy.json";
 const CLEANUP_STARTED: &str = "maintenance/cleanup-started";
@@ -160,6 +161,7 @@ pub enum CleanupStopReason {
     RetentionPolicyChanged,
     CoordinationBusy,
     DeadlineReached,
+    InventoryScanTimeout,
     Interrupted,
     InvalidPreview,
     PreviewTooLarge,
@@ -441,6 +443,14 @@ struct Inventory {
     retired: Retired,
     pins: HashSet<(Uuid, Uuid)>,
     self_tests: Vec<CleanupObject>,
+}
+
+struct CleanupSession {
+    revision: Uuid,
+    watermark: Option<Watermark>,
+    selection: Selected,
+    retired: Retired,
+    needs_prune: bool,
 }
 
 struct Selected {
@@ -750,7 +760,10 @@ impl Inventory {
         extras.sort_unstable_by(|(a, _), (b, _)| object_age(a, b));
         let mut orphan_count = 0;
         for (object, reason) in extras {
-            let orphan = object.kind == CleanupKind::Chunk;
+            // Apply may encounter the chunk after its approved manifest was
+            // deleted. Orphan throttling is for new, unexplained preview work.
+            let orphan =
+                object.kind == CleanupKind::Chunk && reason.is_none() && approved.is_none();
             if orphan && orphan_count == MAX_PREVIEW_ORPHANS {
                 more_remaining = true;
                 continue;
@@ -953,6 +966,60 @@ impl S3 {
         Ok(inventory)
     }
 
+    async fn protect_new_references(
+        &self,
+        session: &mut CleanupSession,
+        publications: Vec<Publication>,
+    ) -> Result<bool, BackupError> {
+        if publications.is_empty() {
+            return Ok(true);
+        }
+        let mut live_chunks = HashSet::new();
+        for publication in publications {
+            let (manifest, object) = self
+                .read_manifest(publication.id, publication.source)
+                .await?;
+            let header = SnapshotHeader {
+                id: manifest.id,
+                source: publication.source,
+                generation: object.generation()?,
+                captured_at: manifest.captured_at_ms,
+                published_at: object
+                    .modified_ms
+                    .and_then(|ms| ms.try_into().ok())
+                    .ok_or(BackupError::Corrupt)?,
+            };
+            if session.retired.check_upload(manifest.source.id, &header) {
+                // A canceled retirement can restore protections on other
+                // manifests and pins. Recompute them in an unlocked scan.
+                return Ok(false);
+            }
+            live_chunks.extend(manifest.chunks.into_iter().map(|chunk| chunk.sha256));
+        }
+        // A new snapshot can displace retention winners, but cannot make a
+        // previously unprotected snapshot a winner under the same policy.
+        // Its references are the only new chunk protections.
+        let prefix = format!("{}{CHUNKS}", self.prefix);
+        let keep = |object: &CleanupObject| {
+            object.kind != CleanupKind::Chunk
+                || !object
+                    .key
+                    .strip_prefix(&prefix)
+                    .is_some_and(|digest| live_chunks.contains(digest))
+        };
+        let count = session.selection.objects.len();
+        session
+            .selection
+            .objects
+            .retain(|entry| keep(&entry.object));
+        session
+            .selection
+            .explained_chunks
+            .retain(|object, _| keep(object));
+        session.needs_prune |= count != session.selection.objects.len();
+        Ok(true)
+    }
+
     pub(in crate::backup) async fn preview_gc(
         &self,
         now: i64,
@@ -1062,15 +1129,16 @@ impl S3 {
             return result;
         };
         let total_deadline = Instant::now() + timing.run_limit;
-        let mut session: Option<(Uuid, Selected)> = None;
+        let mut session: Option<CleanupSession> = None;
         let mut explained_chunks = HashMap::new();
         let key = format!("{}{COORDINATION}", self.prefix);
         let mut policy_committed = false;
+        let mut started_recorded = false;
         let mut journal_committed = false;
         let mut blocked_since = None;
         let mut attempts = 0;
         let mut slowdown = 0;
-        while (!approved.is_empty() || !policy_committed || journal_committed)
+        while (!approved.is_empty() || !policy_committed || !started_recorded || journal_committed)
             && Instant::now() < total_deadline
             && !cancelled.load(Ordering::Acquire)
         {
@@ -1086,7 +1154,7 @@ impl S3 {
                     }
                     Err(_) => break,
                 };
-            if coordination.gc.is_some() || !coordination.transfers.is_empty() {
+            if coordination.gc.is_some() {
                 let blocked = *blocked_since.get_or_insert_with(Instant::now);
                 let until = (blocked + timing.lock_limit).min(total_deadline);
                 attempts += 1;
@@ -1094,9 +1162,6 @@ impl S3 {
                     result.registrations = Some(coordination.observed(now as u64));
                     result.stop(CleanupStatus::Blocked, CleanupStopReason::CoordinationBusy);
                     return result;
-                }
-                if attempts >= FORCE_AFTER && coordination.gc.is_none() {
-                    let _ = timeout_at(until, self.signal_cleanup_waiting()).await;
                 }
                 result.registrations = Some(coordination.observed(now as u64));
                 sleep_until_next_batch(until).await;
@@ -1141,56 +1206,48 @@ impl S3 {
                     explained_chunks.insert(entry.object.clone(), entry.reason);
                 }
             }
-            let forced = attempts >= FORCE_AFTER;
-            let forced_start = Instant::now();
-            let forced_end =
-                (blocked_since.unwrap_or(forced_start) + timing.lock_limit).min(total_deadline);
-            let forced_window = forced_end.saturating_duration_since(forced_start);
-            let forced_work_end = forced_end - (forced_window / 3).min(OP_TIMEOUT);
-            let mut early_guard = if forced {
-                if forced_work_end <= Instant::now() {
-                    result.registrations = Some(coordination.observed(now as u64));
-                    result.stop(CleanupStatus::Blocked, CleanupStopReason::CoordinationBusy);
-                    return result;
-                }
-                match timeout_at(
-                    forced_work_end,
-                    self.acquire_at(true, None, Some(revision), None),
-                )
-                .await
+            let history = coordination.history();
+            let watermark = history
+                .as_ref()
+                .map(super::publication_history::History::watermark);
+            let mut verified = false;
+            if let Some(existing) = session.as_mut() {
+                if existing.revision == revision {
+                    existing.watermark = watermark;
+                    verified = true;
+                } else if let Some(publications) = existing
+                    .watermark
+                    .and_then(|old| history.as_ref()?.since(old))
                 {
-                    Ok(Ok(guard)) => Some(guard),
-                    Ok(Err(BackupError::Busy)) => {
-                        let _ = timeout_at(forced_end, self.signal_cleanup_waiting()).await;
-                        sleep_until_next_batch(forced_end).await;
-                        continue;
-                    }
-                    _ => {
-                        result.stop(
-                            CleanupStatus::Unconfirmed,
-                            CleanupStopReason::UnconfirmedLock,
-                        );
-                        return result;
+                    match timeout_at(
+                        total_deadline,
+                        self.protect_new_references(existing, publications),
+                    )
+                    .await
+                    {
+                        Ok(Ok(true)) => {
+                            existing.revision = revision;
+                            existing.watermark = watermark;
+                            verified = true;
+                        }
+                        Ok(Ok(false) | Err(_)) => {}
+                        Err(_) => {
+                            result.stop(
+                                CleanupStatus::TimeLimit,
+                                CleanupStopReason::InventoryScanTimeout,
+                            );
+                            return result;
+                        }
                     }
                 }
-            } else {
-                None
-            };
-            if forced
-                || !session
-                    .as_ref()
-                    .is_some_and(|(expected, _)| *expected == revision)
-            {
-                let scan_deadline = if forced {
-                    forced_work_end
-                } else {
-                    total_deadline
-                };
-                let selection = timeout_at(scan_deadline, async {
-                    let journal = self.read_chunk_journal().await?.0;
-                    explained_chunks.extend(journal);
+            }
+            if !verified {
+                blocked_since = None;
+                attempts = 0;
+                let selection = timeout_at(total_deadline, async {
+                    explained_chunks.extend(self.read_chunk_journal().await?.0);
                     let inventory = self.inventory(now, preview.policy, &mut cache).await?;
-                    inventory
+                    let selected = inventory
                         .select(
                             now,
                             preview.policy,
@@ -1198,62 +1255,62 @@ impl S3 {
                             &explained_chunks,
                             policy_is_established(preview.policy, previous.approved),
                         )
-                        .await
+                        .await?;
+                    Ok::<_, BackupError>((selected, inventory.retired))
                 })
                 .await;
                 match selection {
-                    Ok(Ok(selection)) => {
-                        session = Some((revision, selection));
+                    Ok(Ok((selection, retired))) => {
+                        session = Some(CleanupSession {
+                            revision,
+                            watermark,
+                            selection,
+                            retired,
+                            needs_prune: true,
+                        });
                         journal_committed = false;
                     }
-                    failure => {
-                        if let Some(guard) = early_guard.take()
-                            && guard.release_revision_until(forced_end).await.is_err()
-                        {
-                            result.stop(
-                                CleanupStatus::Unconfirmed,
-                                CleanupStopReason::UnconfirmedLock,
-                            );
-                            return result;
-                        }
-                        match failure {
-                            Ok(Err(BackupError::Busy)) => {
-                                attempts += 1;
-                                continue;
-                            }
-                            Ok(Err(_)) => {
-                                result.stop(
-                                    CleanupStatus::StorageError,
-                                    CleanupStopReason::StorageUnavailable,
-                                );
-                                return result;
-                            }
-                            Err(_) => break,
-                            Ok(Ok(_)) => unreachable!(),
-                        }
+                    Ok(Err(BackupError::Busy)) => continue,
+                    Ok(Err(_)) => {
+                        result.stop(
+                            CleanupStatus::StorageError,
+                            CleanupStopReason::StorageUnavailable,
+                        );
+                        return result;
+                    }
+                    Err(_) => {
+                        result.stop(
+                            CleanupStatus::TimeLimit,
+                            CleanupStopReason::InventoryScanTimeout,
+                        );
+                        return result;
                     }
                 }
             }
-            let (_, selection) = session.as_mut().expect("inventory selected");
-            let start = if forced { forced_start } else { Instant::now() };
-            let end = if forced {
-                forced_end
-            } else {
-                (start + timing.lock_limit).min(total_deadline)
-            };
+            if !coordination.transfers.is_empty() {
+                let blocked = *blocked_since.get_or_insert_with(Instant::now);
+                let until = (blocked + timing.lock_limit).min(total_deadline);
+                attempts += 1;
+                result.registrations = Some(coordination.observed(now as u64));
+                if Instant::now() >= until {
+                    result.stop(CleanupStatus::Blocked, CleanupStopReason::CoordinationBusy);
+                    return result;
+                }
+                if attempts >= FORCE_AFTER {
+                    let _ = timeout_at(until, self.signal_cleanup_waiting()).await;
+                }
+                sleep_until_next_batch(until).await;
+                continue;
+            }
+
+            let session = session.as_mut().expect("inventory selected");
+            let selection = &mut session.selection;
+            let start = Instant::now();
+            let end = (start + timing.lock_limit).min(total_deadline);
             let window = end.saturating_duration_since(start);
             let release_margin = (window / 3).min(OP_TIMEOUT);
             let work_end = end - release_margin;
             if work_end <= Instant::now() || cancelled.load(Ordering::Acquire) {
-                if let Some(guard) = early_guard.take()
-                    && guard.release_revision_until(end).await.is_err()
-                {
-                    result.stop(
-                        CleanupStatus::Unconfirmed,
-                        CleanupStopReason::UnconfirmedLock,
-                    );
-                    return result;
-                }
                 break;
             }
             // Persist only explanations recomputed from live manifests. A later
@@ -1268,23 +1325,25 @@ impl S3 {
                     && safety_stop.is_none()
                     && valid_retirement_claims(&preview, selection)
             });
-            let acquired = match early_guard {
-                Some(guard) => Ok(Ok(guard)),
-                None => {
-                    timeout_at(
-                        work_end,
-                        self.acquire_at(true, None, Some(revision), certify),
-                    )
-                    .await
-                }
-            };
+            let acquired = timeout_at(
+                work_end,
+                self.acquire_with_deadline(true, None, Some(revision), certify, Some(window)),
+            )
+            .await;
             let mut guard = match acquired {
                 Ok(Ok(guard)) => guard,
                 Ok(Err(BackupError::Busy)) => {
-                    session = None;
-                    blocked_since.get_or_insert_with(Instant::now);
+                    let blocked = *blocked_since.get_or_insert_with(Instant::now);
+                    let until = (blocked + timing.lock_limit).min(total_deadline);
                     attempts += 1;
-                    sleep_until_next_batch(total_deadline).await;
+                    if Instant::now() >= until {
+                        result.stop(CleanupStatus::Blocked, CleanupStopReason::CoordinationBusy);
+                        return result;
+                    }
+                    if attempts >= FORCE_AFTER {
+                        let _ = timeout_at(until, self.signal_cleanup_waiting()).await;
+                    }
+                    sleep_until_next_batch(until).await;
                     continue;
                 }
                 _ => {
@@ -1301,6 +1360,7 @@ impl S3 {
             blocked_since = None;
             attempts = 0;
             let mut saw_slowdown = false;
+            let cleanup_id = guard.id;
             if let Some(reason) = safety_stop {
                 result.stop(CleanupStatus::SafetyStop, reason);
             } else {
@@ -1326,24 +1386,48 @@ impl S3 {
                         }
                     }
                 }
+                if policy_committed && !started_recorded && result.status == CleanupStatus::Complete
+                {
+                    match timeout_at(work_end, guard.save_cleanup_started()).await {
+                        Ok(Ok(())) => started_recorded = true,
+                        Ok(Err(BackupError::Busy)) => saw_slowdown = true,
+                        Ok(Err(_)) if !guard.unresolved_write => result.stop(
+                            CleanupStatus::StorageError,
+                            CleanupStopReason::StorageUnavailable,
+                        ),
+                        _ => {
+                            guard.unresolved_write = true;
+                            result.stop(
+                                CleanupStatus::Unconfirmed,
+                                CleanupStopReason::UnconfirmedLock,
+                            );
+                        }
+                    }
+                }
                 // Only after the revision has been verified under the lock can
                 // we discard stale approvals and remember retired chunk provenance.
-                let selected: HashSet<_> = selection
-                    .objects
-                    .iter()
-                    .map(|entry| &entry.object)
-                    .collect();
-                approved.retain(|object| {
-                    if selected.contains(object) {
-                        true
-                    } else {
-                        result.remaining.remove(object);
-                        result.skipped.add(object);
-                        false
-                    }
-                });
-                result.more_remaining =
-                    preview.more_remaining || !approved.is_empty() || selection.more_remaining;
+                if session.needs_prune {
+                    let selected: HashSet<_> = selection
+                        .objects
+                        .iter()
+                        .map(|entry| &entry.object)
+                        .collect();
+                    approved.retain(|object| {
+                        if selected.contains(object) {
+                            true
+                        } else {
+                            result.remaining.remove(object);
+                            result.skipped.add(object);
+                            false
+                        }
+                    });
+
+                    session.needs_prune = false;
+                }
+                result.more_remaining = preview.more_remaining
+                    || !approved.is_empty()
+                    || selection.more_remaining
+                    || result.skipped != CleanupTotals::default();
                 // Commit the explanations before a manifest can disappear. Exact
                 // object versions are revalidated and kept references always win.
                 if result.status == CleanupStatus::Complete && !saw_slowdown && !journal_committed {
@@ -1472,8 +1556,10 @@ impl S3 {
                     for entry in retry {
                         selection.objects.push_front(entry);
                     }
-                    result.more_remaining =
-                        preview.more_remaining || !approved.is_empty() || selection.more_remaining;
+                    result.more_remaining = preview.more_remaining
+                        || !approved.is_empty()
+                        || selection.more_remaining
+                        || result.skipped != CleanupTotals::default();
                 }
             }
 
@@ -1505,8 +1591,9 @@ impl S3 {
                 Ok(released) => {
                     #[cfg(test)]
                     cleanup_checkpoint("released", None).await;
-                    if let Some((expected, _)) = &mut session {
-                        *expected = released;
+                    session.revision = released;
+                    if let Some(watermark) = &mut session.watermark {
+                        watermark.last_cleanup = Some(cleanup_id);
                     }
                 }
                 _ if result.status == CleanupStatus::Unconfirmed => {}
@@ -1516,7 +1603,7 @@ impl S3 {
                 ),
             }
             if result.status != CleanupStatus::Complete
-                || (approved.is_empty() && policy_committed && !saw_slowdown)
+                || (approved.is_empty() && policy_committed && started_recorded && !saw_slowdown)
             {
                 return result;
             }
@@ -1529,7 +1616,7 @@ impl S3 {
                 sleep_until_next_batch(total_deadline).await;
             }
         }
-        if !approved.is_empty() || !policy_committed || journal_committed {
+        if !approved.is_empty() || !policy_committed || !started_recorded || journal_committed {
             if cancelled.load(Ordering::Acquire) {
                 result.stop(CleanupStatus::Cancelled, CleanupStopReason::Interrupted);
             } else if result.registrations.is_some() {
@@ -1650,12 +1737,15 @@ impl Coordination {
         }
     }
 
-    fn observed(self, now: u64) -> Registrations {
+    pub(super) fn observed(self, now: u64) -> Registrations {
+        // Registration ages use the existing local clock. Cleanup deadlines are
+        // recorded and checked against the storage clock.
+        let lease_clock = self.storage_now_ms.unwrap_or(now);
         Registrations {
             unconfirmed_gc: self
                 .gc
                 .as_ref()
-                .is_some_and(Registration::unconfirmed_write),
+                .is_some_and(|entry| entry.unconfirmed_cleanup(lease_clock)),
             gc: self.gc.map(|entry| entry.observed(now)),
             transfers: self
                 .transfers
@@ -1784,12 +1874,6 @@ impl Guard<'_> {
         policy: CleanupPolicy,
         etag: Option<&str>,
     ) -> Result<(), BackupError> {
-        let marker = format!("{}{CLEANUP_STARTED}", self.store.prefix);
-        let created = self
-            .store
-            .conditional_put(&marker, Vec::new(), "application/octet-stream", None, None)
-            .await;
-        self.finish_mutation(created)?;
         let key = format!("{}{POLICY_KEY}", self.store.prefix);
         let body = serde_json::to_vec(&policy).map_err(|_| BackupError::Corrupt)?;
         let saved = self
@@ -1799,6 +1883,16 @@ impl Guard<'_> {
         if !self.finish_mutation(saved)? {
             return Err(BackupError::Busy);
         }
+        Ok(())
+    }
+
+    async fn save_cleanup_started(&mut self) -> Result<(), BackupError> {
+        let marker = format!("{}{CLEANUP_STARTED}", self.store.prefix);
+        let created = self
+            .store
+            .conditional_put(&marker, Vec::new(), "application/octet-stream", None, None)
+            .await;
+        self.finish_mutation(created)?;
         Ok(())
     }
 
@@ -2005,6 +2099,9 @@ mod tests {
         let index = inventory.snapshots.len() - MAX_PREVIEW_OBJECTS;
         let digest = [42; 32];
         Arc::get_mut(&mut inventory.snapshots[index])
+            .unwrap()
+            .references = CachedReferences::Inline(Box::new([digest]));
+        Arc::get_mut(&mut inventory.snapshots[index + 1])
             .unwrap()
             .references = CachedReferences::Inline(Box::new([digest]));
         inventory.chunks.push((
@@ -2347,6 +2444,192 @@ mod tests {
             assert!(deleted > 15_000);
             assert_eq!(inventory.snapshots.len(), sandboxes.len());
         }
+    }
+
+    #[tokio::test]
+    async fn previously_approved_and_journaled_chunks_do_not_use_the_new_orphan_budget() {
+        let mut inventory = Inventory::default();
+        for i in 0..MAX_PREVIEW_ORPHANS + 2 {
+            let mut digest = [0; 32];
+            digest[..8].copy_from_slice(&(i as u64).to_le_bytes());
+            inventory.chunks.push((
+                digest,
+                CleanupObject {
+                    key: format!("chunks/{i:064x}"),
+                    etag: "stable".into(),
+                    bytes: 1,
+                    modified_at_ms: 0,
+                    kind: CleanupKind::Chunk,
+                },
+            ));
+        }
+        let policy = CleanupPolicy {
+            retention_days: NonZeroU16::MIN,
+            tiered_retention: false,
+        };
+        let now = 2 * ORPHAN_GRACE_MS;
+        let approved = inventory
+            .chunks
+            .iter()
+            .map(|(_, object)| object.clone())
+            .collect();
+        let apply = inventory
+            .select(now, policy, Some(&approved), &HashMap::new(), true)
+            .await
+            .unwrap();
+        assert_eq!(apply.objects.len(), MAX_PREVIEW_ORPHANS + 2);
+        assert!(!apply.more_remaining);
+
+        // Only one chunk carries a journal record. It leaves in addition
+        // to the entire orphan allowance, with one old orphan still to do.
+        let explained = HashMap::from([(
+            inventory.chunks.last().unwrap().1.clone(),
+            CleanupReason::Deleted,
+        )]);
+        let preview = inventory
+            .select(now, policy, None, &explained, true)
+            .await
+            .unwrap();
+        assert_eq!(preview.objects.len(), MAX_PREVIEW_ORPHANS + 1);
+        assert_eq!(
+            preview.objects.back().unwrap().reason,
+            CleanupReason::Deleted
+        );
+        assert!(preview.more_remaining);
+    }
+
+    fn shared_chunk_inventory(modified_at_ms: i64) -> (Inventory, CleanupPolicy) {
+        let digest = [42; 32];
+        let sandbox = Uuid::new_v4();
+        let mut inventory = Inventory::default();
+        inventory
+            .retired
+            .deleted
+            .insert(sandbox, INITIAL_GENERATION);
+        for age in 1..=2 {
+            let id = Uuid::from_u128(age as u128);
+            inventory.snapshots.push(Arc::new(Snapshot {
+                object: CleanupObject {
+                    key: format!("manifests/{id}.json"),
+                    etag: id.to_string(),
+                    bytes: 1,
+                    modified_at_ms: age,
+                    kind: CleanupKind::Snapshot,
+                },
+                header: SnapshotHeader {
+                    id,
+                    source: Some(sandbox),
+                    generation: INITIAL_GENERATION,
+                    captured_at: age as u64,
+                    published_at: age,
+                },
+                sandbox,
+                references: CachedReferences::Inline(Box::new([digest])),
+            }));
+        }
+        inventory.chunks.push((
+            digest,
+            CleanupObject {
+                key: format!("chunks/{}", "2a".repeat(32)),
+                etag: "chunk".into(),
+                bytes: 1,
+                modified_at_ms,
+                kind: CleanupKind::Chunk,
+            },
+        ));
+        let policy = CleanupPolicy {
+            retention_days: NonZeroU16::MIN,
+            tiered_retention: false,
+        };
+        (inventory, policy)
+    }
+
+    #[tokio::test]
+    async fn a_shared_chunk_within_the_grace_period_keeps_its_last_manifest() {
+        let now = 2 * ORPHAN_GRACE_MS;
+        let (inventory, policy) = shared_chunk_inventory(now - ORPHAN_GRACE_MS);
+        let selected = inventory
+            .select(now, policy, None, &HashMap::new(), true)
+            .await
+            .unwrap();
+        assert_eq!(selected.objects.len(), 1);
+        assert_eq!(selected.objects[0].object, inventory.snapshots[0].object);
+        let selected = inventory
+            .select(now + 1, policy, None, &HashMap::new(), true)
+            .await
+            .unwrap();
+        assert_eq!(selected.objects.len(), 3);
+        assert_eq!(selected.objects[2].object, inventory.chunks[0].1);
+    }
+
+    #[tokio::test]
+    async fn cleanup_never_retires_the_last_manifest_for_an_unapproved_chunk() {
+        let (inventory, policy) = shared_chunk_inventory(0);
+        let approved = inventory
+            .snapshots
+            .iter()
+            .map(|snap| snap.object.clone())
+            .collect();
+        let selected = inventory
+            .select(
+                2 * ORPHAN_GRACE_MS,
+                policy,
+                Some(&approved),
+                &HashMap::new(),
+                true,
+            )
+            .await
+            .unwrap();
+        assert_eq!(selected.objects.len(), 1);
+        assert_eq!(selected.objects[0].object, inventory.snapshots[0].object);
+    }
+
+    #[tokio::test]
+    async fn a_shared_chunk_is_eligible_only_with_its_last_manifest() {
+        let (inventory, policy) = shared_chunk_inventory(0);
+        let approved = HashSet::from([
+            inventory.snapshots[0].object.clone(),
+            inventory.chunks[0].1.clone(),
+        ]);
+        let selected = inventory
+            .select(
+                2 * ORPHAN_GRACE_MS,
+                policy,
+                Some(&approved),
+                &HashMap::new(),
+                true,
+            )
+            .await
+            .unwrap();
+        assert_eq!(selected.objects.len(), 1);
+        assert_eq!(selected.objects[0].object, inventory.snapshots[0].object);
+        let approved = HashSet::from([
+            inventory.snapshots[0].object.clone(),
+            inventory.snapshots[1].object.clone(),
+            inventory.chunks[0].1.clone(),
+        ]);
+        let selected = inventory
+            .select(
+                2 * ORPHAN_GRACE_MS,
+                policy,
+                Some(&approved),
+                &HashMap::new(),
+                true,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            selected
+                .objects
+                .into_iter()
+                .map(|entry| entry.object)
+                .collect::<Vec<_>>(),
+            [
+                inventory.snapshots[0].object.clone(),
+                inventory.snapshots[1].object.clone(),
+                inventory.chunks[0].1.clone(),
+            ]
+        );
     }
 
     #[test]
