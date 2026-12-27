@@ -1089,12 +1089,12 @@ def restore(work, releases, baseline):
             path.unlink(missing_ok=True)
             sync_directory(path.parent)
     if "runtime" in releases:
-        if "runtime" in restore_files:
-            owner = retained_hold_owner()
-            if owner is not None and owner != work.name:
-                raise RetainedArchiveUncertain(f"{retained_hold_path()}: held by host operation {owner}")
-            if owner == work.name:
-                check_offline_archives(ReleaseCompat.load(work / "upgrade-compat.json"), hold_supported=True)
+        owner = retained_hold_owner()
+        if owner is not None and owner != work.name:
+            raise RetainedArchiveUncertain(f"{retained_hold_path()}: held by host operation {owner}")
+        if owner == work.name:
+            # The hold can already exist when a cutover stops before db-ready.
+            check_offline_archives(ReleaseCompat.load(work / "upgrade-compat.json"), hold_supported=True)
         start_runtime()
     if "pilot" in restore_files:
         run("systemctl", "restart", PILOT)

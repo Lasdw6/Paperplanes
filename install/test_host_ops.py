@@ -919,6 +919,38 @@ class CutoverTest(unittest.TestCase):
         self.assertFalse(work.exists())
         self.assertEqual(self.retained_state(sandbox, archive), before)
 
+    def test_held_rollback_before_file_replacement_still_verifies_the_mount(self):
+        sandbox, archive = self.seed_retained_disk()
+        before = self.retained_state(sandbox, archive)
+        self.request.update(protocol=2, account_id="a", host_id="h")
+        save = ops.save
+
+        def interrupt_after_hold(path, value, mode=0o600):
+            save(path, value, mode)
+            if path == ops.retained_hold_path():
+                ops.sandbox_path.side_effect = PermissionError("sandbox mount unavailable")
+                raise RuntimeError("interrupted before file replacement")
+
+        with (patch.object(ops, "read_request", return_value=self.request),
+              patch.object(ops, "save", side_effect=interrupt_after_hold)):
+            ops.poll_inbox()
+
+        work = self.state / "work" / OPERATION
+        self.assertFalse((work / "db-ready").exists())
+        self.assertEqual(self.phase(), "recovery_required")
+        self.assertEqual(self.runtime.read_bytes(), OLD)
+        self.assertEqual(ops.retained_hold_owner(), OPERATION)
+        self.assertTrue((self.state / "runtime-offline").exists())
+        self.assertFalse(any(call.args[:2] == ("systemctl", "start")
+                             for call in self.systemctl.call_args_list))
+
+        ops.sandbox_path.side_effect = None
+        ops.poll_inbox()
+        self.assertEqual(self.phase(), "rolled_back")
+        self.assertIsNone(ops.retained_hold_owner())
+        self.assertFalse(ops.already_draining())
+        self.assertEqual(self.retained_state(sandbox, archive), before)
+
     def test_rollback_discards_the_staged_executor(self):
         self.request.update(protocol=2, account_id="a", host_id="h")
 
