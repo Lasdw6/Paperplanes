@@ -20,6 +20,7 @@ pub use backup::{
     BackupService, CleanupPolicy, CleanupPreview, CleanupResult, CleanupStatus, CleanupStopReason,
     CleanupTiming, apply_backup_garbage, clear_backup_registration,
     clear_local_backup_registration, mark_standalone_backup_deleted, preview_backup_garbage,
+    unmark_standalone_backup_deleted,
 };
 pub use http_timing::serve_api;
 pub use node::{

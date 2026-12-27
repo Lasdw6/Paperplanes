@@ -110,6 +110,10 @@ impl Registration {
         }
     }
 
+    fn unconfirmed_write(&self) -> bool {
+        matches!(self, Self::Timed { extra, .. } if extra.get("unconfirmed_write") == Some(&serde_json::Value::Bool(true)))
+    }
+
     fn observed(self, now_ms: u64) -> BackupRegistration {
         BackupRegistration {
             holder: self.holder(),
@@ -143,6 +147,8 @@ impl Owner {
 pub(super) struct Registrations {
     pub(super) gc: Option<BackupRegistration>,
     pub(super) transfers: Vec<BackupRegistration>,
+    #[serde(skip)]
+    pub(super) unconfirmed_gc: bool,
 }
 
 pub(super) struct Guard<'a> {
@@ -357,6 +363,10 @@ impl S3 {
             .transfers
             .sort_unstable_by_key(|entry| (entry.started_at_ms(), entry.holder()));
         Ok(Registrations {
+            unconfirmed_gc: state
+                .gc
+                .as_ref()
+                .is_some_and(Registration::unconfirmed_write),
             gc: state.gc.map(|entry| entry.observed(now_ms)),
             transfers: state
                 .transfers
@@ -499,9 +509,10 @@ impl S3 {
         retirement_proof: Option<&str>,
     ) -> Result<Guard<'_>, BackupError> {
         let id = Uuid::new_v4();
+        let now = pp_vmm::unix_millis().map_err(|_| BackupError::Unavailable)?;
         let entry = Registration::Timed {
             holder: id,
-            started_at_ms: pp_vmm::unix_millis().map_err(|_| BackupError::Unavailable)?,
+            started_at_ms: now,
             owner: Some(Owner {
                 host_id: host_id.unwrap_or(&self.host_id).to_owned(),
                 boot_id: crate::machine_boot_id(),
@@ -519,11 +530,13 @@ impl S3 {
                 if expected.is_some_and(|revision| revision != state.revision)
                     || state.gc.is_some()
                     || (gc && !state.transfers.is_empty())
+                    || (!gc && state.cleanup_waiting(now))
                 {
                     return Err(BackupError::Busy);
                 }
                 if gc {
                     state.gc = Some(entry.clone());
+                    state.clear_cleanup_waiting();
                     if let Some(proof) = retirement_proof {
                         state.remember_cleanup_proof(proof);
                     }
@@ -736,6 +749,14 @@ impl S3 {
         result.and(release)
     }
 
+    pub(super) async fn unmark_deleted(&self, placement: &Placement) -> Result<(), BackupError> {
+        let mut guard = self.transfer_as(None).await?;
+        let key = self.placement_key(DELETIONS, placement);
+        let result = guard.finish_mutation(self.delete(&key).await);
+        let release = guard.release().await;
+        result.and(release)
+    }
+
     fn placement_key(&self, kind: &str, placement: &Placement) -> String {
         format!(
             "{}{kind}{}/{}",
@@ -784,6 +805,16 @@ impl S3 {
                     match (kind, tail) {
                         (DELETIONS, None) => {
                             if published > cutoff {
+                                continue;
+                            }
+                            if self.account.is_none() {
+                                retired
+                                    .standalone_deleted
+                                    .entry(sandbox)
+                                    .and_modify(|previous| {
+                                        *previous = i64::max(*previous, published)
+                                    })
+                                    .or_insert(published);
                                 continue;
                             }
                             retired
@@ -869,7 +900,6 @@ impl S3 {
         }
     }
 
-    #[cfg(test)]
     async fn delete(&self, key: &str) -> Result<(), MutationError> {
         self.client
             .delete_object()
@@ -1005,6 +1035,20 @@ impl Guard<'_> {
 
     async fn release_revision(self) -> Result<Uuid, BackupError> {
         if self.unresolved_write {
+            if self.gc {
+                let update = self.store.update_coordination::<BackupError>(|state| {
+                    if let Some(Registration::Timed { holder, extra, .. }) = state.gc.as_mut()
+                        && *holder == self.id
+                    {
+                        extra.insert(
+                            "unconfirmed_write".to_owned(),
+                            serde_json::Value::Bool(true),
+                        );
+                    }
+                    Ok(())
+                });
+                let _ = tokio::time::timeout(Duration::from_secs(1), update).await;
+            }
             tracing::error!(operation = %self.id, gc = self.gc, "state backup coordination retained after an unacknowledged S3 write");
             return Err(BackupError::Unavailable);
         }
@@ -1063,14 +1107,19 @@ impl Object {
 #[derive(Default)]
 struct Retired {
     deleted: HashMap<Uuid, NonZeroU64>,
+    standalone_deleted: HashMap<Uuid, i64>,
     expired: HashMap<(Uuid, NonZeroU64), i64>,
 }
 
 impl Retired {
-    fn check_upload(&mut self, snapshot: &SnapshotHeader) {
-        let Some(sandbox) = snapshot.source else {
-            return;
-        };
+    fn check_upload(&mut self, sandbox: Uuid, snapshot: &SnapshotHeader) {
+        if self
+            .standalone_deleted
+            .get(&sandbox)
+            .is_some_and(|marker| snapshot.published_at >= *marker)
+        {
+            self.standalone_deleted.remove(&sandbox);
+        }
         let placement = (sandbox, snapshot.generation);
         // LastModified is only precise to a second. A tie cannot prove that
         // the upload preceded the expiry marker.
@@ -1084,10 +1133,11 @@ impl Retired {
     }
 
     fn reason(&self, sandbox: Uuid, generation: NonZeroU64) -> Option<gc::CleanupReason> {
-        if self
-            .deleted
-            .get(&sandbox)
-            .is_some_and(|through| generation <= *through)
+        if self.standalone_deleted.contains_key(&sandbox)
+            || self
+                .deleted
+                .get(&sandbox)
+                .is_some_and(|through| generation <= *through)
         {
             Some(gc::CleanupReason::Deleted)
         } else if self.expired.contains_key(&(sandbox, generation)) {
@@ -1686,10 +1736,22 @@ mod tests {
             assert_eq!(failed, Err(BackupError::Corrupt));
             service.record(failed, RecoveryErrorClass::Backup);
             assert!(service.status(false).1.check.degraded);
-            let expire = handle.block_on(store.gc(later, 1, true)).unwrap();
+            let policy = gc::CleanupPolicy {
+                retention_days: std::num::NonZeroU16::MIN,
+                tiered_retention: false,
+            };
+            let preview = handle.block_on(store.preview_gc(later, policy)).unwrap();
+            assert_eq!(
+                preview.safety_stop,
+                Some(gc::CleanupStopReason::RetentionPolicyChanged)
+            );
+            let bytes = serde_json::to_vec(&preview).unwrap();
+            let approved = gc::CleanupPreview::from_json(&bytes, Some(&checksum(&bytes))).unwrap();
+            let expire =
+                handle.block_on(store.apply_gc(later, approved, gc::CleanupTiming::default()));
             assert_eq!(expire.status, gc::CleanupStatus::Complete);
-            assert_eq!(expire.expired_manifests, 1);
-            assert_eq!(expire.unreferenced_chunks, 0);
+            assert_eq!(expire.deleted.snapshots, 1);
+            assert_eq!(expire.deleted.chunks, 0);
             assert_eq!(service.list(None, None).unwrap().items.len(), 1);
 
             let placement = Placement {

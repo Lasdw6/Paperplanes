@@ -1323,6 +1323,9 @@ components:
       properties:
         gc_blocks_transfers:
           type: boolean
+        gc_unconfirmed_write:
+          type: boolean
+          description: The cleaner kept its registration after an unconfirmed storage write.
         oldest_registration:
           oneOf:
           - type: 'null'

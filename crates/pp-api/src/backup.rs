@@ -58,6 +58,9 @@ pub struct BackupCoordination {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub oldest_registration: Option<BackupRegistration>,
     pub gc_blocks_transfers: bool,
+    /// The cleaner kept its registration after an unconfirmed storage write.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub gc_unconfirmed_write: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize, ToSchema)]

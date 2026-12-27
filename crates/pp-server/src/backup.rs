@@ -530,6 +530,7 @@ impl BackupService {
             let registrations = self.store()?.registrations().await?;
             Ok(BackupCoordination {
                 gc_blocks_transfers: registrations.gc.is_some(),
+                gc_unconfirmed_write: registrations.unconfirmed_gc,
                 oldest_registration: registrations
                     .gc
                     .or_else(|| registrations.transfers.into_iter().next()),
@@ -537,14 +538,17 @@ impl BackupService {
         }
         .await;
         let failed = match &result {
-            Ok(coordination) => coordination
-                .oldest_registration
-                .as_ref()
-                .is_some_and(|entry| {
-                    entry
-                        .age_seconds
-                        .is_none_or(|age| age >= u64::from(self.coordination_stale_seconds.get()))
-                }),
+            Ok(coordination) => {
+                coordination.gc_unconfirmed_write
+                    || coordination
+                        .oldest_registration
+                        .as_ref()
+                        .is_some_and(|entry| {
+                            entry.age_seconds.is_none_or(|age| {
+                                age >= u64::from(self.coordination_stale_seconds.get())
+                            })
+                        })
+            }
             Err(_) => true,
         };
         let mut recovery = self
@@ -609,6 +613,7 @@ impl BackupService {
         let health = &mut recovery.operations;
         match result {
             Ok(()) => health.record_success(BackupStatus::Complete, pp_vmm::unix_millis().ok()),
+            Err(BackupError::Busy) => {}
             Err(error) => {
                 health.record_failure(BackupStatus::Failed, class, NonZeroU32::MIN);
                 tracing::warn!(?error, "state backup operation failed");
@@ -1482,9 +1487,7 @@ pub async fn mark_standalone_backup_deleted(
     host_id: &str,
 ) -> Result<(), BackupError> {
     let mut config = Config::from_env()?.ok_or(BackupError::Disabled)?;
-    if config.account.is_some() {
-        return Err(BackupError::Disabled);
-    }
+    require_standalone_prefix(&config)?;
     config.host_id = cleanup_host(Some(host_id))?.to_owned();
     S3::new(config)
         .await
@@ -1496,6 +1499,29 @@ pub async fn mark_standalone_backup_deleted(
             None,
         )
         .await
+}
+
+pub async fn unmark_standalone_backup_deleted(
+    sandbox_id: Uuid,
+    host_id: &str,
+) -> Result<(), BackupError> {
+    let mut config = Config::from_env()?.ok_or(BackupError::Disabled)?;
+    require_standalone_prefix(&config)?;
+    config.host_id = cleanup_host(Some(host_id))?.to_owned();
+    S3::new(config)
+        .await
+        .unmark_deleted(&Placement {
+            sandbox_id,
+            generation: INITIAL_GENERATION,
+        })
+        .await
+}
+
+fn require_standalone_prefix(config: &Config) -> Result<(), BackupError> {
+    if config.account.is_some() || config.prefix.split('/').any(|segment| segment == "hosted") {
+        return Err(BackupError::Disabled);
+    }
+    Ok(())
 }
 
 fn cleanup_host(host: Option<&str>) -> Result<&str, BackupError> {

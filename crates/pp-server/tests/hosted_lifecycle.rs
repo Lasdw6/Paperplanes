@@ -1727,8 +1727,8 @@ async fn check_stop_disk_case(case: StopDiskCase) {
                         json!({"result":"lease_updated","value":true})
                     }
                     "release_hosted_disk" if retry.load(Ordering::SeqCst) => {
-                        assert_eq!(input["probe_only"], true);
-                        json!({"result":"lease_updated","value":false})
+                        assert_ne!(input["probe_only"], input["captured"]);
+                        json!({"result":"lease_updated","value":input["captured"]})
                     }
                     "release_hosted_disk" if matches!(case, WrongSandboxCapture | FailedRunningRelease) => {
                         assert_eq!(input["probe_only"], case == WrongSandboxCapture);
@@ -1813,6 +1813,23 @@ async fn check_stop_disk_case(case: StopDiskCase) {
             store.hosted_disk(&ready.target).unwrap(),
             HostedDisk::Capture(Some(_))
         ));
+        old_snapshot.lock().unwrap()["status"] = json!("complete");
+        let app = open_stop_capture_fixture(&path, uid, store, true)
+            .await
+            .unwrap();
+        drop(app);
+        let store = open_store(&db).await;
+        assert_eq!(
+            store.hosted_disk(&ready.target).unwrap(),
+            HostedDisk::Released
+        );
+        assert_eq!(
+            store
+                .hosted_capacity_usage("acme", "host-1", "local-firecracker", "agent")
+                .unwrap()
+                .disk_mib,
+            0
+        );
     } else if case == OwnerlessJail {
         let record = store.hosted_record(&ready.target).unwrap().unwrap();
         assert_eq!(record.sandbox.state, wire::SandboxState::Stopped);

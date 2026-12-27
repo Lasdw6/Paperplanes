@@ -157,4 +157,35 @@ mod tests {
         }
         assert_eq!(keep.retained(), HashSet::from([keys[1], keys[3], keys[4]]));
     }
+
+    #[test]
+    fn both_generations_keep_their_own_samples_in_the_same_hour() {
+        let now = 10 * DAY_MS;
+        let sandbox = Uuid::new_v4();
+        let mut keep = Keep::new(now, now - 7 * DAY_MS, true);
+        let mut winners = HashSet::new();
+        for generation in [NonZeroU64::MIN, NonZeroU64::new(2).unwrap()] {
+            for offset in [1, 2] {
+                let key = ManifestKey {
+                    id: Uuid::new_v4(),
+                    source: Some(sandbox),
+                };
+                let at = now - 3 * HOUR_MS + offset;
+                assert!(!keep.register(
+                    key,
+                    sandbox,
+                    generation,
+                    false,
+                    SnapshotTime {
+                        captured_at: at as u64,
+                        published_at: Some(at),
+                    }
+                ));
+                if offset == 2 {
+                    winners.insert(key);
+                }
+            }
+        }
+        assert_eq!(keep.retained(), winners);
+    }
 }

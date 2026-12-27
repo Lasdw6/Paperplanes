@@ -68,8 +68,8 @@ enum Command {
     },
     /// Preview cleanup in JSON or apply an approved preview in short exclusive batches.
     BackupGc {
-        #[arg(long, env = "PP_BACKUP_RETENTION_DAYS", default_value = "7")]
-        retain_days: NonZeroU16,
+        #[arg(long)]
+        retain_days: Option<NonZeroU16>,
         /// Apply only the object versions in the supplied preview.
         #[arg(long)]
         apply: bool,
@@ -94,6 +94,16 @@ enum Command {
     },
     /// Record a confirmed standalone sandbox deletion for backup retention.
     BackupMarkDeleted {
+        #[arg(long)]
+        sandbox_id: String,
+        #[arg(long, env = "PP_BACKUP_HOST_ID")]
+        host_id: String,
+        /// Runtime catalog used to verify the sandbox is absent or deleted.
+        #[arg(long, default_value = "paperplanes.sqlite3")]
+        database: PathBuf,
+    },
+    /// Undo a standalone sandbox deletion marker for future backup cleanup.
+    BackupUnmarkDeleted {
         #[arg(long)]
         sandbox_id: String,
         #[arg(long, env = "PP_BACKUP_HOST_ID")]
@@ -468,7 +478,11 @@ async fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
                 match (host_id.as_deref(), preview) {
                     (Some(host_id), Some(path)) => {
                         match read_cleanup_preview(&path, override_preview_digest.as_deref()) {
-                            Ok(preview) => {
+                            Ok(preview)
+                                if retain_days
+                                    .is_none_or(|days| days == preview.policy.retention_days)
+                                    && (!tiered_retention || preview.policy.tiered_retention) =>
+                            {
                                 use std::sync::{
                                     Arc,
                                     atomic::{AtomicBool, Ordering},
@@ -502,6 +516,10 @@ async fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
                                 watcher.abort();
                                 result
                             }
+                            Ok(_) => CleanupResult::stopped(
+                                CleanupStatus::InvalidPreview,
+                                CleanupStopReason::InvalidPreview,
+                            ),
                             Err(reason) => {
                                 CleanupResult::stopped(CleanupStatus::InvalidPreview, reason)
                             }
@@ -514,7 +532,9 @@ async fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
                 }
             } else {
                 match pp_server::preview_backup_garbage(CleanupPolicy {
-                    retention_days: retain_days,
+                    retention_days: retain_days
+                        .or_else(|| std::env::var("PP_BACKUP_RETENTION_DAYS").ok()?.parse().ok())
+                        .unwrap_or(NonZeroU16::new(7).unwrap()),
                     tiered_retention,
                 })
                 .await
@@ -540,11 +560,28 @@ async fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
         Command::BackupMarkDeleted {
             sandbox_id,
             host_id,
+            database,
         } => {
-            pp_server::mark_standalone_backup_deleted(sandbox_id.parse()?, &host_id)
+            let id = sandbox_id.parse()?;
+            if Store::has_undeleted_sandbox(&database, INSTALLATION_ACCOUNT, id)? {
+                return Err(
+                    io::Error::other("sandbox is still present in the runtime catalog").into(),
+                );
+            }
+            pp_server::mark_standalone_backup_deleted(id, &host_id)
                 .await
                 .map_err(|error| {
                     io::Error::other(format!("could not record backup deletion: {error:?}"))
+                })?;
+        }
+        Command::BackupUnmarkDeleted {
+            sandbox_id,
+            host_id,
+        } => {
+            pp_server::unmark_standalone_backup_deleted(sandbox_id.parse()?, &host_id)
+                .await
+                .map_err(|error| {
+                    io::Error::other(format!("could not undo backup deletion: {error:?}"))
                 })?;
         }
         Command::BackupClearRegistration {

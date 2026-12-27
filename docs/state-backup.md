@@ -270,15 +270,27 @@ a chance to register. Use <code>--lock-seconds</code> to change the
 60-second batch window or <code>--max-run-seconds</code> to change the
 30-minute total apply window.
 
-Apply stops before its first delete if the approved, eligible objects
-would remove the last snapshot of a live sandbox or account for more
-than half of the stored backup snapshots or bytes without an explanation.
-A retirement marker or a newer kept snapshot of the same sandbox and
-generation explains a scheduled removal. Chunks with no verified
-provenance remain subject to the safety threshold. To approve a percentage
-threshold exception for one reviewed preview, pass
-<code>--override-preview-digest</code> with the SHA-256 of that exact JSON file
-to <code>backup-gc --apply</code>. The last-live-snapshot safety stop still applies.
+A preview lists up to 4,096 eligible object versions, oldest first within
+the manifest and chunk phases. Run a fresh preview for the next batch.
+Cleanup commits verified chunk explanations before deleting manifests.
+Those explanations bind the bucket's exact chunk versions and carry forward
+to later previews after an interruption. Current manifest references still
+protect their chunks. A killed cleaner may leave an exclusive registration
+that needs the fenced recovery procedure before the next run.
+
+Apply keeps the latest snapshot of each live sandbox generation outside
+the deletion set. Apply stops before its first delete if unexplained
+removals account for more than half of stored snapshots or bytes. Retirement
+records can explain scheduled removal. For a first run, setting
+<code>PP_BACKUP_RETENTION_DAYS</code> to the manager's configured retention
+days establishes that untiered policy. Other first-run policies count
+live snapshot removals toward the snapshot threshold.
+A shorter policy or enabling tiers after an earlier apply returns
+<code>retention_policy_changed</code> with exit status 3. Approve that change
+or a percentage exception by passing <code>--override-preview-digest</code>
+with the SHA-256 of the exact preview. The protection for the latest live
+snapshot still applies. If supplied, retention flags on <code>--apply</code> must match
+the preview.
 Apply prints JSON with the deleted, skipped and remaining totals, the
 outcome and a stable reason code. Oversized previews report
 <code>preview_too_large</code> and digest mismatches report
@@ -303,6 +315,13 @@ recovery rather than letting a transfer overlap an uncertain delete.
 paperplanes backup-gc --retain-days 7 > backup-preview.json
 paperplanes backup-gc --apply --preview backup-preview.json --host-id maintenance-1
 ~~~
+
+If transfers repeatedly change the inventory, cleanup briefly holds back
+new transfer registrations while existing transfers finish. The waiting
+flag expires automatically. The exclusive batch then reuses cached
+manifest versions and relists before deleting. Run maintenance from the
+runtime data directory or set <code>PP_BACKUP_DATA_DIR</code> to that
+directory. Maintenance removes abandoned manifest caches on its next run.
 
 Pass <code>--tiered-retention</code> to preview a schedule that keeps
 every snapshot for two hours, the latest snapshot in each UTC hour
@@ -387,3 +406,11 @@ Restart the nodes after clearing the record.
 
 GC removes current objects. On a versioned bucket, space is freed only
 when the bucket lifecycle policy expires the noncurrent versions.
+
+
+The standalone deletion command checks the local runtime catalog read-only.
+Set <code>--database</code> to the server's catalog path if it differs
+from <code>paperplanes.sqlite3</code>. Cleanup ignores a standalone marker
+when a snapshot was published at or after the marker. To undo the marker
+for future cleanup, run <code>paperplanes backup-unmark-deleted
+--sandbox-id UUID --host-id maintenance-1</code>.
