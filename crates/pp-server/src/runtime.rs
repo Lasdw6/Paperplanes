@@ -1046,7 +1046,8 @@ impl Runtime {
         let power = self.power(id)?;
         let backup = self.backup_policy();
         if let Some(epoch) = power.parked_at_ms
-            && backup.retention_days.is_some() && backup.hosted == hosted
+            && backup.retention_days.is_some()
+            && backup.hosted == hosted
         {
             let account = self.read_store()?.hosted_backup_account(id)?;
             if account.is_some() == hosted
@@ -1099,7 +1100,12 @@ impl Runtime {
 
     pub(crate) fn power(&self, id: Uuid) -> Result<pp_api::power::SandboxPower, RuntimeError> {
         match self.call_live_vm(NodeRequest::Power { id })? {
-            NodeReply::Power(power) => Ok(power),
+            NodeReply::Power(mut power) => {
+                if let Some(target) = self.read_store()?.hosted_target(id)? {
+                    power.generation = target.generation;
+                }
+                Ok(power)
+            }
             _ => Err(VmmError::Driver("unexpected power response".into()).into()),
         }
     }

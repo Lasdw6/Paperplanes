@@ -514,26 +514,30 @@ pub(super) struct VerifiedImage {
     valid: bool,
 }
 
-fn verified_snapshot(vm: &Machine, journal: &Journal) -> io::Result<bool> {
-    let Some(digests) = &journal.digests else {
+fn verified_snapshot(
+    root: &Path,
+    cache: &Mutex<Option<VerifiedImage>>,
+    digests: Option<&[String; 2]>,
+) -> io::Result<bool> {
+    let Some(digests) = digests else {
         return Ok(false);
     };
     let stamps = [
-        ImageStamp::read(&vm.root().join(SLEEP_MEMORY))?,
-        ImageStamp::read(&vm.root().join(SLEEP_VMSTATE))?,
+        ImageStamp::read(&root.join(SLEEP_MEMORY))?,
+        ImageStamp::read(&root.join(SLEEP_VMSTATE))?,
     ];
-    let mut cached = vm.verified_sleep_image.lock().map_err(lock_io_error)?;
+    let mut cached = cache.lock().map_err(lock_io_error)?;
     if let Some(cached) = cached.as_ref()
         && cached.stamps == stamps
         && &cached.digests == digests
     {
         return Ok(cached.valid);
     }
-    let valid = &snapshot_digests(vm.root())? == digests;
+    let valid = &snapshot_digests(root)? == digests;
     if stamps
         != [
-            ImageStamp::read(&vm.root().join(SLEEP_MEMORY))?,
-            ImageStamp::read(&vm.root().join(SLEEP_VMSTATE))?,
+            ImageStamp::read(&root.join(SLEEP_MEMORY))?,
+            ImageStamp::read(&root.join(SLEEP_VMSTATE))?,
         ]
     {
         return Ok(false);
@@ -582,8 +586,18 @@ impl Firecracker {
             .map(|(id, vm)| (*id, Arc::clone(vm)))
             .collect::<Vec<_>>();
         for (id, vm) in machines {
-            let Some(mut journal) = read_journal(&vm.directory).map_err(driver_error)? else {
-                continue;
+            let mut journal = match read_journal(&vm.directory) {
+                Ok(Some(journal)) => journal,
+                Ok(None) => continue,
+                Err(error) => {
+                    vm.guest_operations.store(BLOCK_GUESTS, Ordering::Release);
+                    vm.set_sleep_state(Some(SleepState::Sleeping));
+                    tracing::error!(sandbox = %id, %error, "could not read recovered sleep journal");
+                    if let Err(error) = self.release_sleep_compute(&vm) {
+                        tracing::error!(sandbox = %id, %error, "could not fence bad sleep jail");
+                    }
+                    continue;
+                }
             };
             if journal.phase != Phase::AbortingCapture {
                 continue;
@@ -637,7 +651,10 @@ impl Firecracker {
                 .as_ref()
                 .filter(|_| vm.releases_compute())
                 .map_or(0, |journal| journal.memory_bytes + journal.state_bytes),
-            parked_at_ms: journal.as_ref().filter(|_| vm.releases_compute()).and_then(|journal| journal.parked_at_ms),
+            parked_at_ms: journal
+                .as_ref()
+                .filter(|_| vm.releases_compute())
+                .and_then(|journal| journal.parked_at_ms),
             waiting_for_boot_confirmation: journal.is_some_and(|journal| {
                 vm.sleep_state().is_some() && journal.compatibility.boot_id != self.boot_id
             }),
@@ -1015,7 +1032,12 @@ impl Firecracker {
         }
         let memory_restored = now < journal.asleep_until_ms
             && usable_snapshot(&vm, &journal, &compatibility)
-            && verified_snapshot(&vm, &journal).unwrap_or(false);
+            && verified_snapshot(
+                vm.root(),
+                &vm.verified_sleep_image,
+                journal.digests.as_ref(),
+            )
+            .unwrap_or(false);
         if !memory_restored && !allow_memory_loss {
             vm.set_sleep_state(prior);
             return Err(VmmError::WakeMemoryLossRequired);
@@ -1393,6 +1415,29 @@ mod tests {
         assert!(budget > Duration::from_secs(30));
         assert!(budget < MAX_CAPTURE_PAUSE);
         assert!(capture_pause_budget(4 * 1024, 25, 125) > MAX_CAPTURE_PAUSE);
+    }
+
+    #[test]
+    fn replacing_a_checkpoint_invalidates_cached_integrity() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        fs::write(root.join(SLEEP_MEMORY), b"memory").unwrap();
+        fs::write(root.join(SLEEP_VMSTATE), b"state").unwrap();
+        let expected = snapshot_digests(root).unwrap();
+        let cache = Mutex::new(None);
+        assert!(verified_snapshot(root, &cache, Some(&expected)).unwrap());
+        let original = cache.lock().unwrap().as_ref().unwrap().stamps[0]
+            .metadata
+            .inode;
+        fs::write(root.join("replacement"), b"tamper").unwrap();
+        fs::rename(root.join("replacement"), root.join(SLEEP_MEMORY)).unwrap();
+        assert!(!verified_snapshot(root, &cache, Some(&expected)).unwrap());
+        assert_ne!(
+            cache.lock().unwrap().as_ref().unwrap().stamps[0]
+                .metadata
+                .inode,
+            original
+        );
     }
 
     #[test]

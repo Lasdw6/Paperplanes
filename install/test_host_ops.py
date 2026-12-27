@@ -323,6 +323,8 @@ class CutoverTest(unittest.TestCase):
                 UPDATE hosted_sandboxes SET expires_at_ms=10, expiry_pending=1,
                     summary=json_set(summary,'$.target.generation',2) WHERE sandbox_id=CAST('sandbox' AS BLOB);
                 INSERT INTO hosted_lease_changes VALUES ('a','h',CAST('sandbox' AS BLOB),'a','{"expires_at_ms":10}');
+                INSERT INTO backup_retirements (runtime_account_id, account_id, sandbox_id, generation, expiry_ms)
+                    VALUES ('a','a',CAST('sandbox' AS BLOB),2,10);
                 UPDATE admission_control SET teardown_fence_token=X'01', teardown_fence_operation_id='teardown',
                     teardown_fence_expires_at_ms=500, teardown_destroy_started=1;
                 COMMIT;

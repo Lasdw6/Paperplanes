@@ -24,7 +24,6 @@ pub(crate) struct SnapshotSource {
 pub(super) struct Schedule {
     policy: Policy,
     attempts: HashMap<Uuid, Instant>,
-    parked_captures: HashMap<Uuid, (u64, Uuid)>,
     stop_retries: HashMap<Uuid, Instant>,
 }
 
@@ -58,23 +57,22 @@ impl Runtime {
             schedule
                 .attempts
                 .retain(|id, _| candidates.contains_key(id));
-            schedule.parked_captures.retain(|id, _| candidates.contains_key(id));
             candidates
                 .into_iter()
                 .filter(|(id, _)| {
                     schedule.attempts.get(id).is_none_or(|attempt| {
-                        now.duration_since(*attempt)
-                            >= Duration::from_secs(u64::from(interval))
+                        now.duration_since(*attempt) >= Duration::from_secs(u64::from(interval))
                     })
                 })
                 .min_by_key(|(id, _)| schedule.attempts.get(id).copied())
         };
         if let Some((id, account)) = selected {
-            let result = if policy.schedule_seconds.is_none() && self.parked_backup_epoch(id)?.is_none() {
-                Ok(())
-            } else {
-                self.capture_scoped(id, account).map(drop)
-            };
+            let result =
+                if policy.schedule_seconds.is_none() && self.parked_backup_epoch(id)?.is_none() {
+                    Ok(())
+                } else {
+                    self.capture_scoped(id, account).map(drop)
+                };
             if !matches!(result, Err(RuntimeError::Backup(BackupError::Busy))) {
                 self.backup
                     .lock()
@@ -157,18 +155,33 @@ impl Runtime {
     }
 
     pub(super) fn capture_parked(
-        &self, sandbox: Sandbox, account: Option<String>, epoch: u64,
+        &self,
+        sandbox: Sandbox,
+        account: Option<String>,
+        epoch: u64,
     ) -> Result<StateSnapshot, RuntimeError> {
         let id = sandbox.id;
-        let previous = self.backup.lock().map_err(|_| RuntimeError::Poisoned)?
-            .parked_captures.get(&id).copied();
-        if let Some((captured_epoch, snapshot)) = previous
-            && captured_epoch == epoch
-        {
-            let hosted = account.as_ref().map(|account_id| HostedSource { account_id: account_id.clone(), sandbox_id: id });
-            match self.backup_call(Request::Get { id: snapshot, hosted }) {
+        if let Some(snapshot) = self.read_store()?.parked_backup_snapshot(id, epoch)? {
+            let hosted = if account.is_some() {
+                let target = self
+                    .read_store()?
+                    .hosted_target(id)?
+                    .ok_or(RuntimeError::NotFound("sandbox not found"))?;
+                Some(HostedSource {
+                    account_id: target.account_id,
+                    sandbox_id: id,
+                    host_id: Some(target.host_id),
+                })
+            } else {
+                None
+            };
+            match self.backup_call(Request::Get {
+                id: snapshot,
+                hosted,
+            }) {
                 Ok(Reply::Snapshot(snapshot))
-                    if snapshot.status != BackupStatus::Failed && snapshot.captured_at_ms >= epoch =>
+                    if snapshot.status != BackupStatus::Failed
+                        && snapshot.captured_at_ms >= epoch =>
                 {
                     return Ok(snapshot);
                 }
@@ -177,8 +190,7 @@ impl Runtime {
             }
         }
         let snapshot = self.submit_capture(sandbox, account, true, None)?;
-        self.backup.lock().map_err(|_| RuntimeError::Poisoned)?
-            .parked_captures.insert(id, (epoch, snapshot.id));
+        self.store()?.record_parked_backup(id, epoch, snapshot.id)?;
         Ok(snapshot)
     }
 

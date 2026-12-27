@@ -145,6 +145,11 @@ impl From<RuntimeError> for HttpError {
                 ErrorCode::Conflict,
                 "wake requires permission to cold boot",
             ),
+            RuntimeError::Driver(VmmError::ColdWakeExhausted) => Self::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                ErrorCode::GuestQueueTimeout,
+                "sandbox could not start from disk after three attempts",
+            ),
             RuntimeError::Driver(VmmError::BootConfirmationRequired) => Self::new(
                 StatusCode::CONFLICT,
                 ErrorCode::Conflict,

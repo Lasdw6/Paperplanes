@@ -416,6 +416,45 @@ impl Store {
             .transpose()?)
     }
 
+    pub fn parked_backup_snapshot(
+        &self,
+        id: Uuid,
+        epoch_ms: u64,
+    ) -> Result<Option<Uuid>, StoreError> {
+        Ok(self
+            .db
+            .query_row(
+                "SELECT backup_snapshot_id FROM sandbox_sleep_policies
+             WHERE account_id = ?1 AND sandbox_id = ?2 AND backup_epoch_ms = ?3",
+                params![
+                    self.account_id,
+                    id,
+                    i64::try_from(epoch_ms).map_err(|_| StoreError::Timestamp)?
+                ],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
+    pub fn record_parked_backup(
+        &mut self,
+        id: Uuid,
+        epoch_ms: u64,
+        snapshot: Uuid,
+    ) -> Result<(), StoreError> {
+        self.db.execute(
+            "UPDATE sandbox_sleep_policies SET backup_epoch_ms = ?3, backup_snapshot_id = ?4
+             WHERE account_id = ?1 AND sandbox_id = ?2",
+            params![
+                self.account_id,
+                id,
+                i64::try_from(epoch_ms).map_err(|_| StoreError::Timestamp)?,
+                snapshot
+            ],
+        )?;
+        Ok(())
+    }
+
     pub fn set_profile_sleep_policy(
         &mut self,
         id: &str,
@@ -1134,7 +1173,9 @@ mod tests {
             labels: Default::default(),
             created_at_ms: IDEMPOTENCY_TTL_MS,
         };
-        store.reserve_sandbox(&PreparedReservation::new(&original).unwrap(), None, 3, 3).unwrap();
+        store
+            .reserve_sandbox(&PreparedReservation::new(&original).unwrap(), None, 3, 3)
+            .unwrap();
         let policy = pp_profile::SleepPolicy {
             enabled: true,
             idle_seconds: std::num::NonZeroU32::MIN,
@@ -1143,11 +1184,33 @@ mod tests {
             max_sleep_seconds: std::num::NonZeroU32::new(60).unwrap(),
         };
         assert!(store.set_profile_sleep_policy("agent", policy).unwrap());
-        let new = Sandbox { id: Uuid::new_v4(), ..original.clone() };
-        store.reserve_sandbox(&PreparedReservation::new(&new).unwrap(), None, 3, 3).unwrap();
-        assert!(store.set_profile_sleep_policy("agent", pp_profile::SleepPolicy { enabled: false, ..policy }).unwrap());
+        let new = Sandbox {
+            id: Uuid::new_v4(),
+            ..original.clone()
+        };
+        store
+            .reserve_sandbox(&PreparedReservation::new(&new).unwrap(), None, 3, 3)
+            .unwrap();
+        assert!(
+            store
+                .set_profile_sleep_policy(
+                    "agent",
+                    pp_profile::SleepPolicy {
+                        enabled: false,
+                        ..policy
+                    }
+                )
+                .unwrap()
+        );
         assert_eq!(store.sandbox_sleep_policy(original.id).unwrap(), None);
         assert_eq!(store.sandbox_sleep_policy(new.id).unwrap(), Some(policy));
+        let capture = Uuid::new_v4();
+        store.record_parked_backup(new.id, 1, capture).unwrap();
+        assert_eq!(
+            store.parked_backup_snapshot(new.id, 1).unwrap(),
+            Some(capture)
+        );
+        assert_eq!(store.parked_backup_snapshot(new.id, 2).unwrap(), None);
     }
 
     #[test]

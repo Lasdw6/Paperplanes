@@ -511,6 +511,41 @@ mod tests {
     }
 
     #[test]
+    fn wake_uses_the_original_numa_node_even_if_another_node_scores_higher() {
+        let fixtures = tempfile::tempdir().unwrap();
+        let topology = topology(fixtures.path(), 8388608, 0);
+        let samples = topology.sample(&mem(16384, 8192)).unwrap();
+        let config = config(1);
+        let usage = HashMap::new();
+        assert_eq!(
+            choose(&samples, &usage, Oversubscription::default(), &config).unwrap(),
+            Some(0)
+        );
+        assert!(
+            check_wake_node(
+                &samples,
+                &usage,
+                Oversubscription::default(),
+                &config,
+                Some(3),
+                0
+            )
+            .is_ok()
+        );
+        assert!(
+            check_wake_node(
+                &samples,
+                &usage,
+                Oversubscription::default(),
+                &config,
+                Some(4),
+                0
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
     fn excludes_offline_cpus_and_accepts_missing_online_file() {
         let fixtures = tempfile::tempdir().unwrap();
         let system = fixtures.path();

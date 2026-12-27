@@ -118,6 +118,7 @@ impl Drop for WakeHold {
 }
 
 struct RequestWake {
+    until: tokio::time::Instant,
     permit: Mutex<Option<WakeHold>>,
     ready: Mutex<Option<(u64, bool)>>,
 }
@@ -270,6 +271,7 @@ impl DataState {
                     .min(lease_ms)
                     .saturating_sub(now_ms()?),
             ));
+        let until = until.min(wake_state.until);
         let mut revoked = request.revoked.clone();
         let mut reason = "waking";
         loop {
@@ -375,8 +377,25 @@ impl DataState {
         let id = access.grant.target.sandbox_id;
         let exec = matches!(request, GuestRequest::Exec { .. });
         let token_deadline = access.expires_at_ms;
-        let dispatch_by = tokio::time::Instant::now()
+        let token_until = tokio::time::Instant::now()
             + Duration::from_millis(token_deadline.saturating_sub(now_ms()?));
+        let dispatch_by = wake
+            .as_ref()
+            .map_or(token_until, |wake| wake.until.min(token_until));
+        let dispatch_expired = || {
+            if dispatch_by < token_until {
+                DataFailure::wake_queue("dispatch_wait")
+            } else {
+                DataFailure::TOKEN
+            }
+        };
+        let admission_failed = |error| {
+            if wake.is_some() {
+                DataFailure::wake_queue("dispatch_unavailable")
+            } else {
+                DataFailure::from(error)
+            }
+        };
         let permit = tokio::time::timeout_at(
             dispatch_by,
             self.host
@@ -384,8 +403,8 @@ impl DataState {
                 .admit_guest(id, &request, std::future::ready(Ok(()))),
         )
         .await
-        .map_err(|_| DataFailure::TOKEN)?
-        .map_err(DataFailure::from)?;
+        .map_err(|_| dispatch_expired())?
+        .map_err(admission_failed)?;
         let (mut permit, deadline) = tokio::time::timeout_at(
             dispatch_by,
             self.run(move |state| {
@@ -396,7 +415,7 @@ impl DataState {
             }),
         )
         .await
-        .map_err(|_| DataFailure::TOKEN)??;
+        .map_err(|_| dispatch_expired())??;
         if *revoked.borrow() {
             return Err(DataFailure::REVOKED);
         }
@@ -435,7 +454,9 @@ impl DataState {
         // down too, so the monotonic deadline cannot grant a fractional ms.
         let dispatch_ms = remaining.min((token_deadline - now).saturating_sub(1));
         let dispatch_deadline_us = clock_us.saturating_add(dispatch_ms.saturating_mul(1000));
-        permit.dispatch().map_err(DataFailure::from)?;
+        permit
+            .dispatch()
+            .map_err(|error| admission_failed(error.into()))?;
         if let Some(wake) = &wake {
             wake.permit
                 .lock()
@@ -555,6 +576,7 @@ async fn require_data_proof(
         .await?
     {
         Some(Arc::new(RequestWake {
+            until: tokio::time::Instant::now() + Duration::from_secs(30),
             permit: Mutex::new(Some(WakeHold::acquire(&state.wake_holds, id)?)),
             ready: Mutex::new(None),
         }))
@@ -745,16 +767,22 @@ async fn write_file(
     State(state): State<DataState>,
     Extension(access): Extension<RequestAccess>,
     query: Result<Query<FileQuery>, QueryRejection>,
-    headers: HeaderMap,
-    body: Result<Bytes, axum::extract::rejection::BytesRejection>,
+    request: Request,
 ) -> Result<StatusCode, DataFailure> {
     let path = hosted_path(query)?;
-    if !single_header(&headers, header::CONTENT_TYPE.as_str())
+    if !single_header(request.headers(), header::CONTENT_TYPE.as_str())
         .is_some_and(|value| value.eq_ignore_ascii_case("application/octet-stream"))
     {
         return Err(DataFailure::INVALID);
     }
-    let body = body.map_err(|_| DataFailure::INVALID)?;
+    let body = Bytes::from_request(request, &());
+    let body = match access.wake.as_ref() {
+        Some(wake) => tokio::time::timeout_at(wake.until, body)
+            .await
+            .map_err(|_| DataFailure::wake_queue("upload_wait"))?,
+        None => body.await,
+    }
+    .map_err(|_| DataFailure::INVALID)?;
     match state
         .guest(
             access,

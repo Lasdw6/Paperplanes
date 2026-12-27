@@ -30,6 +30,10 @@
           "type": "integer",
           "minimum": 0
         },
+        "parked_at_ms": {
+          "type": "integer",
+          "minimum": 0
+        },
         "waiting_for_boot_confirmation": {
           "type": "boolean"
         }

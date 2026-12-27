@@ -494,10 +494,7 @@ impl Firecracker {
 
         let volume_io = VolumeIo::prepare(&sandbox_dir, &limits.disk_budget)?;
         let numa = numa::Topology::open(&host::cgroup_root(), limits.memory_reserve_mib)?;
-        let boot_id = fs::read_to_string("/proc/sys/kernel/random/boot_id")?
-            .trim()
-            .parse()
-            .map_err(io::Error::other)?;
+        let boot_id = crate::machine_boot_id()?;
         let logical_cpus = thread::available_parallelism()?.get() as u64;
         let host_network = Arc::new(HostNetwork::lock(limits.max_sandboxes.get())?);
         let upgrade_fence = database_dir.join(".paperplanes-upgrade");
@@ -4076,10 +4073,9 @@ fn cleanup_deleted_jails(instances: &Path) -> io::Result<()> {
             .to_str()
             .and_then(|name| name.strip_suffix(".deleting"))
             && id.parse::<Uuid>().is_ok()
+            && let Err(error) = fs::remove_dir_all(entry.path())
         {
-            if let Err(error) = fs::remove_dir_all(entry.path()) {
-                tracing::warn!(path = %entry.path().display(), %error, "could not remove deleted VM jail");
-            }
+            tracing::warn!(path = %entry.path().display(), %error, "could not remove deleted VM jail");
         }
     }
     File::open(instances)?.sync_all()

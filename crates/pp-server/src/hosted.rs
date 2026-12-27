@@ -449,7 +449,14 @@ async fn features(
     if !state.lifecycle.permits_admin(&headers) {
         return Err(HostedFailure::denied());
     }
-    Ok(Json(Features { capabilities: &[] }))
+    let supported = state.app.run(|runtime| Ok(runtime.sleep_enabled())).await?;
+    Ok(Json(Features {
+        capabilities: if supported {
+            &["sandbox_sleep_wake"]
+        } else {
+            &[]
+        },
+    }))
 }
 
 #[derive(serde::Deserialize)]

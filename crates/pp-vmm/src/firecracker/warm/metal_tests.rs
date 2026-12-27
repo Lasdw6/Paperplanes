@@ -1,10 +1,10 @@
 use super::*;
-use crate::{LeaseStatus, VmLease};
 use crate::firecracker::{
     DiskBudget, HostLimits,
     host::{LaunchCredits, cgroup_root, remove_cgroup_at},
     rootfs,
 };
+use crate::{LeaseStatus, VmLease};
 use std::{
     collections::HashSet,
     env,
@@ -1068,6 +1068,17 @@ fn sleep_wake_preserves_memory_identity_and_disk() {
     vmm.install_hosted_lease(id, 180, 240).unwrap();
     let original = fs::metadata(vm.root().join(rootfs::UPPER)).unwrap().ino();
     let disk_reservation = vm.reserved_disk_mib.load(Ordering::Acquire);
+    {
+        let _other_capture = vmm.sleep_writer.lock().unwrap();
+        assert!(matches!(
+            vmm.sleep(id, sleep_policy()),
+            Err(VmmError::SleepBusy)
+        ));
+        assert_eq!(
+            vmm.sandbox_power(id).unwrap().power,
+            pp_api::power::SleepState::Awake
+        );
+    }
     crate::firecracker::sleep::FAIL_SLEEP_SAVE.with(|inject| inject.set(true));
     assert!(vmm.sleep(id, sleep_policy()).is_err());
     crate::firecracker::sleep::FAIL_SLEEP_SAVE.with(|inject| inject.set(false));
@@ -1298,6 +1309,10 @@ fn sleep_wake_expires_hosted_lease_and_retries_retirement() {
     vmm.sleep(id, sleep_policy()).unwrap();
     let vm = vmm.machine(id).unwrap();
     let inode = fs::metadata(vm.root().join(rootfs::UPPER)).unwrap().ino();
+    if env::var_os("PP_SLEEP_XFS").is_some() {
+        let (_disk, layout, _) = vmm.capture_disk(id).unwrap();
+        assert!(layout.bytes > 0);
+    }
     let lease = VmLease {
         revision: 2,
         expires_at_ms: started + 18_000,
@@ -1324,6 +1339,10 @@ fn sleep_wake_expires_hosted_lease_and_retries_retirement() {
             .ino(),
         inode
     );
+    if env::var_os("PP_SLEEP_XFS").is_some() {
+        let (_disk, layout, _) = vmm.capture_disk(id).unwrap();
+        assert!(layout.bytes > 0);
+    }
     assert!(vmm.release_hosted_disk(id).unwrap());
     assert!(!archive.exists());
 }

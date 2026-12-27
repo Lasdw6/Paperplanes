@@ -339,6 +339,19 @@ pub enum LeaseStatus {
     Missing,
 }
 
+/// Resolve the current host boot from the kernel's boot ID.
+pub fn machine_boot_id() -> std::io::Result<Uuid> {
+    #[cfg(target_os = "linux")]
+    {
+        std::fs::read_to_string("/proc/sys/kernel/random/boot_id")?
+            .trim()
+            .parse()
+            .map_err(std::io::Error::other)
+    }
+    #[cfg(not(target_os = "linux"))]
+    Err(std::io::ErrorKind::Unsupported.into())
+}
+
 pub fn unix_millis() -> Result<u64, VmmError> {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

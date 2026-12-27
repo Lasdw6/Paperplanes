@@ -2,7 +2,9 @@
 
 Sleep is an explicit operation. Start the node with `--sleep-enabled` or
 `PP_NODE_SLEEP_ENABLED=true` and set the sandbox profile's `sleep` policy.
-The defaults keep sleep disabled. The guest needs agent protocol 8. The
+The defaults keep sleep disabled. Profiles are copied into each new sandbox's
+policy when it is reserved. Updates apply to subsequent sandboxes. The guest
+needs agent protocol 8. The
 activity report checks for a VMGenID driver on either the ACPI or platform
 bus. Firecracker 1.14.1 uses an older ACPI hardware ID. The pinned Linux
 6.1.155 guest bound its platform driver in the local KVM fixture. Wake
@@ -32,18 +34,23 @@ On the standalone API, use `POST /v0/sandboxes/{id}/sleep`,
 `GET /v0/sandboxes/{id}/power` or `/activity`. Authorized hosted lifecycle
 clients can use the equivalent management endpoints under
 `/hosted/v1/sandboxes`. Hosted inventory and capacity support the
-`power=1` query option. The sandbox lifecycle stays `running`. Hosted lifecycle clients can update a
+`power=1` query option, and `GET /hosted/v1/features` reports
+`sandbox_sleep_wake` when the node reports support. The sandbox lifecycle
+stays `running`. Hosted lifecycle clients can update a
 profile's stored policy with `PUT /hosted/v1/sleep-policy`.
 
 Sleep flushes the writable disk, pauses the VM, and syncs the image and
 journal before ending the Firecracker process. The sandbox keeps its disk
 and network slot identity. Wake restores a single-use memory image on the
-same boot, or uses the kept disk if the caller explicitly permits memory
-loss. The restored guest must acknowledge a forced kernel reseed with fresh
+same boot. Hosted sandboxes automatically start from disk if the memory
+checkpoint is unusable. Standalone callers give explicit consent. The restored guest must acknowledge a forced kernel reseed with fresh
 host entropy and a synchronized clock before network and guest access
 reopen. If that acknowledgment fails, the runtime terminates the restored
-VM and can boot again from disk with the caller's permission. Incompatible images are never sent to Firecracker. A cold boot
-increments `boot`. After a host reboot, wake remains blocked pending
+VM before allowing a disk boot. Hosted disk boots retry up to three times
+with growing delays. A cold boot increments `boot`. Data responses report
+`paperplanes-boot` and include `paperplanes-wake-reason` when the request
+triggered a disk boot. Authenticated requests can wait up to 30 seconds for
+wake, with at most eight holds per sandbox and 64 per host. After a host reboot, wake remains blocked pending
 placement confirmation. While asleep, the sandbox consumes disk capacity
 and its lease continues to run. Wake can return a retryable capacity error. New creates leave room for one
 sleeping sandbox by default. Set `--wake-reserve-slots` or
@@ -53,8 +60,10 @@ Memory files contain sandbox secrets. Put the sandbox filesystem on
 encrypted storage when required by your environment. The runtime writes the
 files with mode 0600 and deletes their names before resuming the restored
 VM. Firecracker can still map the unlinked memory file until it exits.
-Sleeping images are local only. Disk backup requests for sleeping sandboxes
-are refused. Wake or delete sleeping sandboxes before replacing the runtime.
+Sleeping images are local only. Configured backups clone the quiescent
+writable disk and upload it in the background. Sleeping lease expiry
+discards the memory image and retains the disk for final backup and release.
+Wake or delete sleeping sandboxes before replacing the runtime.
 
 ## Measuring on a real host
 
