@@ -258,6 +258,21 @@ paperplanes backup-gc --retain-days 7
 paperplanes backup-gc --retain-days 7 --apply --host-id maintenance-1
 ~~~
 
+Pass <code>--tiered-retention</code> to keep every snapshot from the last
+two hours, the latest snapshot in each UTC hour through 24 hours, and the
+latest snapshot on each UTC day through the retention limit. Sampling is
+per sandbox and generation. The latest live snapshot and pinned restore
+sources remain protected. Without that flag, age-based retention applies.
+
+The preview reports selected manifest and chunk counts and bytes. Bound
+an apply or preview with <code>--max-delete-objects</code> and
+<code>--max-delete-bytes</code>. Both limits include manifests and chunks.
+Cleanup retains the chunks referenced by any manifest deferred by a limit.
+
+~~~sh
+paperplanes backup-gc --tiered-retention --max-delete-objects 5000 --max-delete-bytes 1073741824
+~~~
+
 Registrations have no automatic expiry. A crashed transfer or an
 unacknowledged manifest write can leave a registration that blocks GC.
 Other exports and restores can still run. If GC itself loses its delete

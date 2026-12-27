@@ -584,3 +584,92 @@ async fn minio_state_backup_round_trip_idle_puts_and_restart_comparison() {
     .await
     .unwrap();
 }
+
+#[tokio::test]
+#[ignore = "requires MinIO and PP_BACKUP_* settings"]
+async fn minio_state_backup_round_trip_tiered_cleanup_respects_preview_and_delete_budgets() {
+    let store = create_bucket().await;
+    let source = placement(Uuid::new_v4(), 1);
+    let pinned = snapshot(&store, &source, 1, true).await;
+    let older = snapshot(&store, &source, 2, true).await;
+    let next = snapshot(&store, &source, 3, true).await;
+    let newest = snapshot(&store, &source, 4, true).await;
+    let mut transfer = store.transfer().await.unwrap();
+    transfer
+        .pin_source(&placement(Uuid::new_v4(), 1), source.sandbox_id, pinned.id)
+        .await
+        .unwrap();
+    transfer.release().await.unwrap();
+    let later = pp_vmm::unix_millis().unwrap() as i64 + 3 * ORPHAN_GRACE_MS;
+    let tiered = BackupGcOptions {
+        tiered_retention: true,
+        ..Default::default()
+    };
+    let capped = BackupGcOptions {
+        max_delete_objects: NonZeroU64::new(1),
+        ..tiered
+    };
+    let preview = store
+        .gc_with_options(later, 7, false, capped)
+        .await
+        .unwrap();
+    assert_eq!(
+        (preview.expired_manifests, preview.unreferenced_chunks),
+        (1, 0)
+    );
+    assert!(preview.expired_manifest_bytes.unwrap() > 0);
+    assert!(preview.limit_reached && !preview.applied);
+    assert_eq!(
+        store
+            .list(None, Some(source.sandbox_id))
+            .await
+            .unwrap()
+            .items
+            .len(),
+        4
+    );
+
+    let applied = store.gc_with_options(later, 7, true, capped).await.unwrap();
+    assert_eq!(
+        (applied.expired_manifests, applied.unreferenced_chunks),
+        (1, 0)
+    );
+    let remaining = store
+        .list(None, Some(source.sandbox_id))
+        .await
+        .unwrap()
+        .items;
+    assert_eq!(remaining.len(), 3);
+    for candidate in [&pinned, &older, &next, &newest] {
+        if remaining.contains(&candidate.id) {
+            assert!(
+                store
+                    .get_chunk(&candidate.chunks[0].sha256, CHUNK as usize)
+                    .await
+                    .is_ok()
+            );
+        }
+    }
+
+    let bytes = BackupGcOptions {
+        max_delete_bytes: NonZeroU64::new(1),
+        ..tiered
+    };
+    let limited = store.gc_with_options(later, 7, true, bytes).await.unwrap();
+    assert_eq!(
+        (limited.expired_manifests, limited.unreferenced_chunks),
+        (0, 0)
+    );
+    assert!(limited.limit_reached);
+    let rest = store.gc_with_options(later, 7, true, tiered).await.unwrap();
+    assert_eq!((rest.expired_manifests, rest.unreferenced_chunks), (1, 2));
+    assert_eq!(rest.unreferenced_chunk_bytes, Some(2 * CHUNK));
+    let remaining = store
+        .list(None, Some(source.sandbox_id))
+        .await
+        .unwrap()
+        .items;
+    assert_eq!(remaining.len(), 2);
+    assert!(remaining.contains(&pinned.id));
+    assert!(remaining.contains(&newest.id));
+}

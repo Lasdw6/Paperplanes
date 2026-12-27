@@ -10,7 +10,7 @@ use std::{
     error::Error,
     fs, io,
     net::SocketAddr,
-    num::{NonZeroU16, NonZeroU32},
+    num::{NonZeroU16, NonZeroU32, NonZeroU64},
     path::{Path, PathBuf},
     time::Instant,
 };
@@ -76,6 +76,15 @@ enum Command {
         /// Inventory ID of this host. Required when applying cleanup.
         #[arg(long, env = "PP_BACKUP_HOST_ID")]
         host_id: Option<String>,
+        /// Keep all snapshots for two hours, then hourly for one day and daily thereafter.
+        #[arg(long)]
+        tiered_retention: bool,
+        /// Maximum number of manifest and chunk objects to delete in this run.
+        #[arg(long)]
+        max_delete_objects: Option<NonZeroU64>,
+        /// Maximum total bytes of manifest and chunk objects to delete in this run.
+        #[arg(long)]
+        max_delete_bytes: Option<NonZeroU64>,
     },
     /// Clear a single backup registration with a trusted fencing receipt.
     BackupClearRegistration {
@@ -426,6 +435,9 @@ async fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
             retain_days,
             apply,
             host_id,
+            tiered_retention,
+            max_delete_objects,
+            max_delete_bytes,
         } => {
             if apply && host_id.is_none() {
                 return Err(io::Error::new(
@@ -434,9 +446,18 @@ async fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
                 )
                 .into());
             }
-            let result = pp_server::collect_backup_garbage(retain_days, apply, host_id.as_deref())
-                .await
-                .map_err(|error| io::Error::other(format!("backup GC failed: {error:?}")))?;
+            let result = pp_server::collect_backup_garbage(
+                retain_days,
+                apply,
+                host_id.as_deref(),
+                pp_server::BackupGcOptions {
+                    tiered_retention,
+                    max_delete_objects,
+                    max_delete_bytes,
+                },
+            )
+            .await
+            .map_err(|error| io::Error::other(format!("backup GC failed: {error:?}")))?;
             println!("{}", serde_json::to_string_pretty(&result)?);
         }
         Command::BackupClearRegistration {

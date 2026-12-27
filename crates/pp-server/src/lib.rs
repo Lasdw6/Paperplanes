@@ -17,7 +17,7 @@ mod runtime;
 
 pub use auth::{InvalidToken, RuntimeToken};
 pub use backup::{
-    BackupService, clear_backup_registration, clear_local_backup_registration,
+    BackupGcOptions, BackupService, clear_backup_registration, clear_local_backup_registration,
     collect_backup_garbage,
 };
 pub use http_timing::serve_api;

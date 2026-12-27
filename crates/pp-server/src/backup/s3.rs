@@ -1,15 +1,12 @@
 use super::{
-    Config, INITIAL_GENERATION, MANIFEST_LIMIT, Manifest, Placement,
+    BackupGcOptions, Config, INITIAL_GENERATION, MANIFEST_LIMIT, Manifest, Placement,
     fence::{Evidence, FenceError, local_process, require_local_exit},
 };
 use aws_config::{BehaviorVersion, Region, retry::RetryConfig, timeout::TimeoutConfig};
 use aws_sdk_s3::{
     Client,
-    config::{
-        ConfigBag, Intercept, RequestChecksumCalculation, ResponseChecksumValidation,
-        RuntimeComponents, interceptors::BeforeDeserializationInterceptorContextRef,
-    },
-    primitives::{ByteStream, DateTime, DateTimeFormat},
+    config::{RequestChecksumCalculation, ResponseChecksumValidation},
+    primitives::ByteStream,
     types::ServerSideEncryption,
 };
 use pp_api::{BackupError, BackupOwner, BackupProcess, BackupRegistration, StateSnapshots};
@@ -17,16 +14,15 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     num::NonZeroU64,
-    sync::{
-        Arc,
-        atomic::{AtomicI64, Ordering},
-    },
     time::Duration,
 };
 use tokio::io::AsyncReadExt;
 use uuid::Uuid;
 
+mod retention;
 mod self_test;
+
+use retention::{Budget, Keep, ManifestKey, SnapshotTime, Tallies};
 
 const OP_TIMEOUT: Duration = Duration::from_secs(15);
 const MANIFESTS: &str = "manifests/";
@@ -316,10 +312,6 @@ impl S3 {
                 .and_then(|time| time.to_millis().ok())
                 .and_then(|millis| u64::try_from(millis).ok());
             let generation = object.metadata().and_then(|m| m.get(GENERATION)).cloned();
-            let modified_ms = object
-                .last_modified()
-                .and_then(|date| date.to_millis().ok())
-                .and_then(|millis| u64::try_from(millis).ok());
             let mut data = Vec::new();
             object
                 .body
@@ -662,38 +654,36 @@ impl S3 {
         (self.manifest_key(id, source) == key).then_some((id, source))
     }
 
-    pub(super) async fn cleanup_now(&self) -> Result<i64, BackupError> {
-        let date = S3Date::default();
-        self.client
-            .list_objects_v2()
-            .bucket(&self.bucket)
-            .prefix(self.manifest_prefix(None))
-            .max_keys(1)
-            .customize()
-            .interceptor(date.clone())
-            .send()
-            .await
-            .map_err(|_| BackupError::Unavailable)?;
-        let now = date.0.load(Ordering::Relaxed);
-        (now > 0).then_some(now).ok_or(BackupError::Unavailable)
-    }
-
+    #[cfg(test)]
     pub(super) async fn gc(
         &self,
         now_ms: i64,
         retention_days: u16,
         apply: bool,
     ) -> Result<super::GarbageCollection, BackupError> {
+        self.gc_with_options(now_ms, retention_days, apply, BackupGcOptions::default())
+            .await
+    }
+
+    pub(super) async fn gc_with_options(
+        &self,
+        now_ms: i64,
+        retention_days: u16,
+        apply: bool,
+        options: BackupGcOptions,
+    ) -> Result<super::GarbageCollection, BackupError> {
         if apply {
             let mut guard = self.acquire(true, None).await?;
             let result = self
-                .scan_garbage(now_ms, retention_days, Some(&mut guard))
+                .scan_garbage(now_ms, retention_days, Some(&mut guard), options)
                 .await;
             let release = guard.release().await;
             result.and_then(|report| release.map(|()| report))
         } else {
             let registrations = self.registrations().await?;
-            let mut report = self.scan_garbage(now_ms, retention_days, None).await?;
+            let mut report = self
+                .scan_garbage(now_ms, retention_days, None, options)
+                .await?;
             report.registrations = Some(registrations);
             Ok(report)
         }
@@ -704,14 +694,22 @@ impl S3 {
         now_ms: i64,
         retention_days: u16,
         mut guard: Option<&mut Guard<'_>>,
+        options: BackupGcOptions,
     ) -> Result<super::GarbageCollection, BackupError> {
         let cutoff = now_ms.saturating_sub(i64::from(retention_days) * ORPHAN_GRACE_MS);
-        let mut retired = if self.account.is_some() {
-            self.retired_placements(cutoff).await?
+        let (retired, pins) = if self.account.is_some() {
+            let retired = self.retired_placements(cutoff).await?;
+            let pins = self.source_pins(&retired).await?;
+            (retired, pins)
         } else {
-            Retired::default()
+            (Retired::default(), HashSet::new())
         };
-        let mut snapshots = Vec::new();
+
+        // Validate every manifest before any deletion. Keep only identities
+        // for retention candidates and read the surviving references below.
+        let mut reachable = HashSet::new();
+        let mut pending = Vec::new();
+        let mut keep = Keep::new(now_ms, cutoff, options.tiered_retention);
         let mut pages = self
             .client
             .list_objects_v2()
@@ -721,60 +719,60 @@ impl S3 {
             .send();
         while let Some(page) = pages.next().await {
             let page = page.map_err(|_| BackupError::Unavailable)?;
-            for listed in page.contents() {
-                let (snapshot, _) = self.listed_snapshot(listed).await?;
-                retired.check_upload(&snapshot);
-                snapshots.push(snapshot);
+            for object in page.contents() {
+                let key = object.key().ok_or(BackupError::Corrupt)?;
+                let (id, source) = self.parse_manifest_key(key).ok_or(BackupError::Corrupt)?;
+                let (manifest, stored) = self.read_manifest(id, source).await?;
+                let generation = stored.generation()?;
+                let sandbox = manifest.source.id;
+                let live = source.map_or(options.tiered_retention, |_| {
+                    !retired.contains(sandbox, generation)
+                });
+                let pinned = source.is_some_and(|source| pins.contains(&(source, id)));
+                let at = object.last_modified().and_then(|at| at.to_millis().ok());
+                let entry = ManifestKey { id, source };
+                if keep.register(
+                    entry,
+                    sandbox,
+                    generation,
+                    live,
+                    SnapshotTime {
+                        captured_at: manifest.captured_at_ms,
+                        published_at: at,
+                    },
+                ) || pinned
+                {
+                    reachable.extend(manifest.chunks.into_iter().map(|chunk| chunk.sha256));
+                } else {
+                    pending.push((entry, object.size().and_then(|size| size.try_into().ok())));
+                }
             }
         }
-        let pins = if self.account.is_some() {
-            self.source_pins(&retired).await?
-        } else {
-            HashSet::new()
-        };
-        let mut latest = HashMap::new();
-        for (position, snapshot) in snapshots.iter().enumerate() {
-            if let Some(source) = snapshot.source
-                && !retired.contains(source, snapshot.generation)
-            {
-                let (published, captured) = latest
-                    .entry((source, snapshot.generation))
-                    .or_insert((position, position));
-                if snapshot.publish_order() > snapshots[*published].publish_order() {
-                    *published = position;
-                }
-                if snapshot.capture_order() > snapshots[*captured].capture_order() {
-                    *captured = position;
-                }
-            }
-        }
-        let latest: HashSet<_> = latest
-            .into_values()
-            .flat_map(|(published, captured)| [published, captured])
-            .collect();
 
-        // Only retain the compact union of hashes from surviving manifests.
-        // Check that each reread observes the exact version that won selection.
-        let mut reachable = HashSet::new();
+        let retained = keep.retained();
+        let mut budget = Budget::new(options);
+        let mut manifests = Tallies::default();
         let mut expired = Vec::new();
-        for (position, snapshot) in snapshots.iter().enumerate() {
-            let pinned = snapshot
-                .source
-                .is_some_and(|source| pins.contains(&(source, snapshot.id)));
-            if snapshot.published_at >= cutoff || pinned || latest.contains(&position) {
-                for chunk in self.read_same_snapshot(snapshot).await?.chunks {
-                    reachable.insert(compact_digest(&chunk.sha256).ok_or(BackupError::Corrupt)?);
-                }
+        for (entry, size) in pending {
+            if !retained.contains(&entry) && budget.reserve(size) {
+                manifests.add(size);
+                expired.push(entry);
             } else {
-                expired.push(self.manifest_key(snapshot.id, snapshot.source));
+                // A manifest deferred by the deletion limit still owns all
+                // its chunks. Read it before applying any part of the plan.
+                let manifest = self.manifest(entry.id, entry.source).await?;
+                reachable.extend(manifest.chunks.into_iter().map(|chunk| chunk.sha256));
             }
         }
         if let Some(guard) = guard.as_deref_mut() {
-            for key in &expired {
-                guard.delete(key).await?;
+            for entry in expired {
+                guard
+                    .delete(&self.manifest_key(entry.id, entry.source))
+                    .await?;
             }
         }
-        let mut garbage = 0;
+
+        let mut chunks = Tallies::default();
         let mut pages = self
             .client
             .list_objects_v2()
@@ -790,67 +788,32 @@ impl S3 {
                     .strip_prefix(&self.prefix)
                     .and_then(|key| key.strip_prefix(CHUNKS))
                     .ok_or(BackupError::Corrupt)?;
-                if compact_digest(digest).is_some_and(|digest| !reachable.contains(&digest))
+                let size = object.size().and_then(|size| size.try_into().ok());
+                if super::valid_digest(digest)
+                    && !reachable.contains(digest)
                     && object
                         .last_modified()
                         .and_then(|at| at.to_millis().ok())
                         .is_some_and(|at| at < now_ms.saturating_sub(ORPHAN_GRACE_MS))
+                    && budget.reserve(size)
                 {
                     if let Some(guard) = guard.as_deref_mut() {
                         guard.delete(key).await?;
                     }
-                    garbage += 1;
+                    chunks.add(size);
                 }
             }
         }
+
         Ok(super::GarbageCollection {
-            expired_manifests: expired.len(),
-            unreferenced_chunks: garbage,
+            expired_manifests: manifests.count,
+            expired_manifest_bytes: manifests.bytes,
+            unreferenced_chunks: chunks.count,
+            unreferenced_chunk_bytes: chunks.bytes,
+            limit_reached: budget.limited,
             applied: guard.is_some(),
             registrations: None,
         })
-    }
-
-    async fn listed_snapshot(
-        &self,
-        listed: &aws_sdk_s3::types::Object,
-    ) -> Result<(SnapshotHeader, Manifest), BackupError> {
-        let key = listed.key().ok_or(BackupError::Corrupt)?;
-        let (id, source) = self.parse_manifest_key(key).ok_or(BackupError::Corrupt)?;
-        let (manifest, stored) = self.read_manifest(id, source).await?;
-        let etag = listed
-            .e_tag()
-            .filter(|tag| !tag.is_empty())
-            .ok_or(BackupError::Corrupt)?;
-        let published_at = listed
-            .last_modified()
-            .and_then(|at| at.to_millis().ok())
-            .ok_or(BackupError::Corrupt)?;
-        if stored.etag.as_deref() != Some(etag) || !stored.was_published_at(published_at) {
-            return Err(BackupError::Busy);
-        }
-        Ok((
-            SnapshotHeader {
-                id,
-                source,
-                generation: stored.generation()?,
-                captured_at: manifest.captured_at_ms,
-                published_at,
-                etag: etag.to_owned(),
-            },
-            manifest,
-        ))
-    }
-
-    async fn read_same_snapshot(&self, snapshot: &SnapshotHeader) -> Result<Manifest, BackupError> {
-        let (manifest, stored) = self.read_manifest(snapshot.id, snapshot.source).await?;
-        if stored.etag.as_deref() != Some(&snapshot.etag)
-            || !stored.was_published_at(snapshot.published_at)
-            || stored.generation()? != snapshot.generation
-        {
-            return Err(BackupError::Busy);
-        }
-        Ok(manifest)
     }
 
     pub(super) async fn mark_retired(
@@ -862,15 +825,9 @@ impl S3 {
             None => self.placement_key(DELETIONS, placement),
             Some(at) => format!("{}/{at}", self.placement_key(EXPIRATIONS, placement)),
         };
-        // Expiry evidence is part of cleanup's inventory, so publish it
-        // as a transfer under the same coordination protocol.
-        let mut guard = self.transfer_as(None).await?;
-        let put = self
-            .conditional_put(&key, Vec::new(), "application/octet-stream", None, None)
-            .await;
-        let result = guard.finish_mutation(put.map(drop));
-        let release = guard.release().await;
-        result.and(release)
+        self.put(&key, Vec::new(), "application/octet-stream")
+            .await
+            .map(drop)
     }
 
     fn placement_key(&self, kind: &str, placement: &Placement) -> String {
@@ -898,7 +855,7 @@ impl S3 {
 
     async fn retired_placements(&self, cutoff: i64) -> Result<Retired, BackupError> {
         let mut retired = Retired::default();
-        let mut expiry_times = HashMap::<(Uuid, NonZeroU64), (i64, i64)>::new();
+        let mut expiry_times = HashMap::<(Uuid, NonZeroU64), i64>::new();
         for kind in [DELETIONS, EXPIRATIONS] {
             let mut pages = self
                 .client
@@ -926,18 +883,11 @@ impl S3 {
                             let at: i64 = canonical(time)
                                 .filter(|time| *time > 0)
                                 .ok_or(BackupError::Corrupt)?;
-                            let published = object
-                                .last_modified()
-                                .and_then(|at| at.to_millis().ok())
-                                .ok_or(BackupError::Corrupt)?;
-                            let grace_start = at.max(published);
+                            // In the event of conflicting evidence, use the later expiry.
                             expiry_times
                                 .entry((sandbox, generation))
-                                .and_modify(|(grace, upload)| {
-                                    *grace = (*grace).max(grace_start);
-                                    *upload = (*upload).max(published);
-                                })
-                                .or_insert((grace_start, published));
+                                .and_modify(|expiry| *expiry = (*expiry).max(at))
+                                .or_insert(at);
                         }
                         _ => return Err(BackupError::Corrupt),
                     }
@@ -946,9 +896,7 @@ impl S3 {
         }
         retired.expired = expiry_times
             .into_iter()
-            .filter_map(|(placement, (grace, marker))| {
-                (grace <= cutoff).then_some((placement, marker))
-            })
+            .filter_map(|(placement, at)| (at <= cutoff).then_some(placement))
             .collect();
         Ok(retired)
     }
@@ -1119,15 +1067,6 @@ struct Object {
 }
 
 impl Object {
-    fn was_published_at(&self, listed_millis: i64) -> bool {
-        // GET returns an HTTP date with second precision. LIST can retain
-        // fractional seconds, which still matter when selecting snapshots.
-        u64::try_from(listed_millis).is_ok_and(|listed| {
-            self.modified_ms
-                .is_some_and(|read| read / 1000 == listed / 1000)
-        })
-    }
-
     fn generation(&self) -> Result<NonZeroU64, BackupError> {
         self.generation
             .as_deref()
@@ -1140,87 +1079,15 @@ impl Object {
 #[derive(Default)]
 struct Retired {
     deleted: HashMap<Uuid, NonZeroU64>,
-    expired: HashMap<(Uuid, NonZeroU64), i64>,
+    expired: HashSet<(Uuid, NonZeroU64)>,
 }
 
 impl Retired {
-    fn check_upload(&mut self, snapshot: &SnapshotHeader) {
-        let Some(sandbox) = snapshot.source else {
-            return;
-        };
-        let placement = (sandbox, snapshot.generation);
-        // LastModified is only precise to a second. A tie cannot prove that
-        // the upload preceded the expiry marker.
-        if self
-            .expired
-            .get(&placement)
-            .is_some_and(|marker| snapshot.published_at >= *marker)
-        {
-            self.expired.remove(&placement);
-        }
-    }
-
     fn contains(&self, sandbox: Uuid, generation: NonZeroU64) -> bool {
         self.deleted
             .get(&sandbox)
             .is_some_and(|through| generation <= *through)
-            || self.expired.contains_key(&(sandbox, generation))
-    }
-}
-
-struct SnapshotHeader {
-    id: Uuid,
-    source: Option<Uuid>,
-    generation: NonZeroU64,
-    captured_at: u64,
-    published_at: i64,
-    etag: String,
-}
-
-impl SnapshotHeader {
-    fn publish_order(&self) -> (i64, u64, Uuid) {
-        (self.published_at, self.captured_at, self.id)
-    }
-
-    fn capture_order(&self) -> (u64, Uuid) {
-        (self.captured_at, self.id)
-    }
-}
-
-fn compact_digest(digest: &str) -> Option<[u8; 32]> {
-    if !super::valid_digest(digest) {
-        return None;
-    }
-    let mut compact = [0; 32];
-    for (byte, encoded) in compact.iter_mut().zip(digest.as_bytes().as_chunks::<2>().0) {
-        *byte = u8::from_str_radix(std::str::from_utf8(encoded).ok()?, 16).ok()?;
-    }
-    Some(compact)
-}
-
-#[derive(Clone, Debug, Default)]
-struct S3Date(Arc<AtomicI64>);
-
-impl Intercept for S3Date {
-    fn name(&self) -> &'static str {
-        "CleanupS3Date"
-    }
-
-    fn read_before_deserialization(
-        &self,
-        context: &BeforeDeserializationInterceptorContextRef<'_>,
-        _: &RuntimeComponents,
-        _: &mut ConfigBag,
-    ) -> Result<(), Box<dyn std::error::Error + Send + Sync + 'static>> {
-        let millis = context
-            .response()
-            .headers()
-            .get("date")
-            .and_then(|date| DateTime::from_str(date, DateTimeFormat::HttpDate).ok())
-            .and_then(|date| date.to_millis().ok())
-            .unwrap_or_default();
-        self.0.store(millis, Ordering::Relaxed);
-        Ok(())
+            || self.expired.contains(&(sandbox, generation))
     }
 }
 
